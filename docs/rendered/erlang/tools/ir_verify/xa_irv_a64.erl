@@ -702,8 +702,7 @@ xav_a64_adr_policy_err(Lbl, FnEntries, LocalLbls, StrictP, FnName, Idx) ->
             false -> case (al_truthy(xav_amir_rt_reserved_lbl_p(Lbl)) orelse al_truthy(xav_amir_rt_tramp_code_lbl_p(Lbl))) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime or trampoline label: " ++ Lbl);
                 false -> case (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
-                    (not al_truthy(xav_str_starts_with_p(Lbl, "rt_clo_"))) andalso
-                    (not al_truthy(xav_str_starts_with_p(Lbl, "rt_acr_clo_"))) andalso
+                    (not al_truthy(xav_a64_clo_lbl_p(Lbl))) andalso
                     ((not al_truthy(xav_amir_rt_callable_p(Lbl))) orelse (xav_amir_vec_scratch_size(Lbl) > 0))) of
                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime data or internal label: " ++ Lbl);
                     false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(Lbl)))) of
@@ -2624,14 +2623,19 @@ xav_a64_step_hp_pre(Ins, HpPre, Consts, Ubnds, Um, Wmask) ->
         false -> xav_a64_hp_pre_step(Ins, HpPre, Consts, Ubnds, Um, Wmask)
     end.
 
-%% True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
-%% object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
+%% True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
+%% `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
+%% whose tagged address `+ 4` is a real closure value.
 % local
 % -spec xav_a64_clo_lbl_p(any()) -> boolean().
 xav_a64_clo_lbl_p(Lbl) ->
     case is_list(Lbl) of
         true ->
-            case xav_str_starts_with_p(Lbl, "rt_clo_") of
+            case case al_truthy(xav_str_starts_with_p(Lbl, "rt_clo_")) of
+                true ->
+                    ((not (Lbl =:= "rt_clo_name")) andalso (not (Lbl =:= "rt_clo_name_in_table")));
+                false -> nil
+            end of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
                     case xav_str_starts_with_p(Lbl, "rt_acr_clo_") of

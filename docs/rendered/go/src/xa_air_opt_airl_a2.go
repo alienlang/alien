@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3311,6 +3311,28 @@ func xaAirDpVecKindP(fs any) any {
 	}
 }
 
+// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
+// local
+func xaAirDpPackedVecKindP(fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if (pairp(alHead(fs)) &&
+		alEqual(alStr(alHead(alHead(fs))), "kind") &&
+		pairp(alTail(alHead(fs))) &&
+		alTruthy(func() any {
+			k := alStr(nth(1, alHead(fs)))
+			return (alEqual(k, "i64-vec") ||
+				alEqual(k, "i32-vec") ||
+				alEqual(k, "f64-vec") ||
+				alEqual(k, "f32-vec") ||
+				alEqual(k, "u8-vec"))
+		}())) {
+		return true
+	} else {
+		return xaAirDpPackedVecKindP(alTail(fs))
+	}
+}
+
 // Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 func xaAirOptKbLowStep(m any, step int64) any {
 	if ((step >= 65536) || (!(alMod(m, alWrap((step * 2))) == 0))) {
@@ -3344,8 +3366,9 @@ func xaAirOptKbAlignHi(hi any, step any) any {
 }
 
 // Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-// and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
-func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any, valtbl any, addM0 any) any {
+// CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
+// regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
+func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any, valtbl any, ptrM any, addM0 any) any {
 	if (!(alTruthy(one) && alEqual(dty, "i64") && (facts == nil) && (attrs == nil))) {
 		return nil
 	} else if (alEqual(op, "l.load") &&
@@ -3357,12 +3380,31 @@ func xaAirOptDpFastSub(one any, op any, dty any, args any, facts any, attrs any,
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(2, args)), alSym("imm-i")) &&
 		(xaAirVOpArg1(nth(2, args)) == 3)) {
-		fs := xaAirVValFacts(xaAirVOpArg1(nth(1, args)), valtbl)
-		k := func() any { if alTruthy(xaAirDpVecKindP(fs)) { return xaAirDpLenIsFact(fs) }; return nil }()
-		if (k == nil) {
-			return nil
-		} else {
+		vn := xaAirVOpArg1(nth(1, args))
+		rv := func() any {
+			r := func() any { if (alLen(ptrM) > 0) { return alGet(ptrM, alCat("ref:", vn)) }; return nil }()
+			if (r == nil) {
+				return vn
+			} else {
+				return r
+			}
+		}()
+		fs := xaAirVValFacts(vn, valtbl)
+		vk := xaAirDpVecKindP(fs)
+		k := func() any { if alTruthy(vk) { return xaAirDpLenIsFact(fs) }; return nil }()
+		if (!(k == nil)) {
 			return alCons(alSym("imm"), k)
+		} else if (alTruthy(xaAirDpPackedVecKindP(fs)) ||
+			((alLen(ptrM) > 0) && (alHas(ptrM, alCat("s104:", vn)) || alHas(ptrM, alCat("s104:", rv))))) {
+			ck := alCat("vl:", rv)
+			hit := alGet(addM0, ck)
+			if (hit == nil) {
+				return alCons(alSym("rec"), ck)
+			} else {
+				return alCons(alSym("hit"), hit)
+			}
+		} else {
+			return nil
 		}
 	} else if (alEqual(op, "l.val.bits") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 		vn := xaAirVOpArg1(alHead(args))
@@ -6360,6 +6402,7 @@ func xaAirIpa2SoundnessStP() any {
 		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), "v"}, []any{alSym("imm-i"), 3}},
 		[]any{[]any{"len-of", "v"}},
 		nil,
+		map[any]any{},
 		map[any]any{},
 		map[any]any{},
 	) == nil)

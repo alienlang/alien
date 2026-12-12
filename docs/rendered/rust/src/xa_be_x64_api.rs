@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 127 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1075,7 +1075,7 @@ pub fn xa_be_x64_steady_prescan(xs: Val, prev: Val, stubs: Val, jccs: Val, flags
             let tgt = nth(1, ins);
             let f1 = (if ((!stringp(tgt)) || (!(string_find(tgt, "arena", 0) < 0))) { (flags | 4) } else { flags });
             let f2 = if (((f1 & 2) == 0) &&
-                    al_truthy(&(xa_be_x64_peep_rt_sv_p(tgt))) &&
+                    al_truthy(&(xa_be_x64_tco_rt_ok_p(tgt))) &&
                     (!(xa_be_x64_rtc_epi(if (pairp(tail(xs)) && al_truthy(&(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))) {
                         tail(tail(xs))
                     } else {
@@ -1148,6 +1148,13 @@ pub fn xa_be_x64_steady_peep(ir: Val, fr: Val, has_fp_get_p: Val, call_arity_m: 
     }
 }
 
+/// Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
+/// memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
+/// stay calls so runtime backtraces preserve the calling frame.
+pub fn xa_be_x64_tco_rt_ok_p(lbl: Val) -> Val {
+    (stringp(lbl) && ((lbl == "rt_alloc") || ((lbl == "rt_alloc_slow") || (lbl == "rt_b_cons"))))
+}
+
 /// True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 /// passing the same test), so a list without one is kept as is.
 pub fn xa_be_x64_rt_tailcall_any_p(xs: Val) -> Val {
@@ -1156,7 +1163,7 @@ pub fn xa_be_x64_rt_tailcall_any_p(xs: Val) -> Val {
     } else if al_truthy(&({
         let ins = head(xs);
         if (head(ins) == 9) {
-            if al_truthy(&(xa_be_x64_peep_rt_sv_p(nth(1, ins)))) {
+            if al_truthy(&(xa_be_x64_tco_rt_ok_p(nth(1, ins)))) {
                 {
                     let r1 = if (pairp(tail(xs)) && al_truthy(&(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))) {
                         tail(tail(xs))
@@ -1184,7 +1191,7 @@ pub fn xa_be_x64_rt_tailcall(xs: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let ins = head(xs);
-        if ((head(ins) == 9) && al_truthy(&(xa_be_x64_peep_rt_sv_p(nth(1, ins))))) {
+        if ((head(ins) == 9) && al_truthy(&(xa_be_x64_tco_rt_ok_p(nth(1, ins))))) {
             let r1 = if (pairp(tail(xs)) && al_truthy(&(xa_be_x64_rtc_mv_clear_p(nth(1, xs))))) {
                 tail(tail(xs))
             } else {

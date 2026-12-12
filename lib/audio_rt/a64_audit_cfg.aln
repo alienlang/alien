@@ -17,6 +17,7 @@
   (import audio_rt.a64_enc :as enc)
   (import audio_rt.a64_dec :as dec)
   (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.emit_a64_vec :as vec)
 
   ;; Decoded CFG, verified relocation map, frame size, prologue end, basic blocks, and CFG audit diagnostics.
   (struct CfgInfo
@@ -511,7 +512,8 @@
                 (dr (fx+ 3 (classify-loops p)))
                 (seg (fx+ 4 (process-extra-loops p (sc/program-banks p) 0)))
                 (fsl (frame-step-loops p (ir/kernel-steps k) 0 2048 0))
-                (fr (fx+ fsl (if (cfg-sfi-p p) 2 (cfg-cas-delta p fsl))))
+                (cd (cfg-cas-delta p fsl))
+                (fr (fx+ fsl (cond ((cfg-sfi-p p) 2) ((not (fx= cd 0)) cd) (t (vec/bulk-readout-extra-loops p)))))
                 (pr (periodic-step-loops (ir/kernel-steps k) 0)))
            (fx+ io (fx+ dr (fx+ seg (fx+ fr pr))))))
         (t 0))))

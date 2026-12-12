@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 9 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 10 fns, 0 structs | 0 effectful]
 
 /// Static error strings for invalid midstate/block arguments passed to HMAC-SHA256 and SHA-256 midstate builtins.
 pub fn xa_air_rt_w1d_hmac_data() -> Val {
@@ -20,6 +20,12 @@ pub fn xa_air_rt_w1d_hmac_data() -> Val {
             "rt_d_sha256_mid_bad_arg",
             "string",
             "bytes-sha256-from-midstate: invalid state, prefix, or output length\n"
+        ],
+        vec![
+            sym("data"),
+            "rt_d_sha256_slice_bad_arg",
+            "string",
+            "bytes-sha256-slice: invalid offset, length, or total size\n"
         ]
     ]
 }
@@ -1109,8 +1115,8 @@ fn xa_air_rt_w1d_sha256_midstate_routines() -> Val {
     ]
 }
 
-/// Finalize SHA-256 from precomputed 32-byte midstate over `hdr || msg` with total byte length `pfx + len(hdr) + len(msg)`,
-/// writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch with release stores + fence.
+/// Finalize SHA-256 from precomputed 32-byte midstate over `hdr || span[mp_i64..mp_i64+mlen)` with total byte length
+/// `pfx + len(hdr) + mlen`, writing `out_len` (`1..32`) bytes into `out_obj + 16` and scrubbing stack scratch.
 // local
 fn xa_air_rt_w1d_sha256_from_mid_raw_routine() -> Val {
     vec![
@@ -1120,7 +1126,8 @@ fn xa_air_rt_w1d_sha256_from_mid_raw_routine() -> Val {
             vec![
                 vec![sym("st_p"), sym("i64")],
                 vec![sym("hdr_obj"), sym("i64")],
-                vec![sym("msg_obj"), sym("i64")],
+                vec![sym("mp_i64"), sym("i64")],
+                vec![sym("mlen"), sym("i64")],
                 vec![sym("pfx"), sym("i64")],
                 vec![sym("out_obj"), sym("i64")]
             ],
@@ -1139,12 +1146,7 @@ fn xa_air_rt_w1d_sha256_from_mid_raw_routine() -> Val {
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("hdr_obj")], 8]
                     ],
-                    vec![sym("mp"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("+"), sym("msg_obj"), 16]]],
-                    vec![
-                        sym("mlen"),
-                        sym("i64"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("msg_obj")], 8]
-                    ],
+                    vec![sym("mp"), sym("ptr"), vec![sym("i64->ptr"), sym("mp_i64")]],
                     vec![
                         sym("olen"),
                         sym("i64"),
@@ -1163,20 +1165,10 @@ fn xa_air_rt_w1d_sha256_from_mid_raw_routine() -> Val {
                     ],
                     vec![sym("wipe_n"), sym("i64"), 96]
                 ],
-                vec![
-                    sym("vstore"),
-                    vec![sym("vec"), sym("i8"), 16],
-                    sym("scratch"),
-                    0,
-                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("sptr"), 0]
-                ],
-                vec![
-                    sym("vstore"),
-                    vec![sym("vec"), sym("i8"), 16],
-                    sym("scratch"),
-                    16,
-                    vec![sym("vload"), vec![sym("vec"), sym("i8"), 16], sym("sptr"), 16]
-                ],
+                vec![sym("store"), sym("i64"), sym("scratch"), 0, vec![sym("load"), sym("i64"), sym("sptr"), 0]],
+                vec![sym("store"), sym("i64"), sym("scratch"), 8, vec![sym("load"), sym("i64"), sym("sptr"), 8]],
+                vec![sym("store"), sym("i64"), sym("scratch"), 16, vec![sym("load"), sym("i64"), sym("sptr"), 16]],
+                vec![sym("store"), sym("i64"), sym("scratch"), 24, vec![sym("load"), sym("i64"), sym("sptr"), 24]],
                 vec![
                     sym("if"),
                     vec![sym("<"), sym("tot_tail"), 56],
@@ -1410,14 +1402,14 @@ fn xa_air_rt_w1d_sha256_from_mid_raw_routine() -> Val {
                                         sym("call-void"),
                                         "rt_sha256_blocks_shani",
                                         sym("scratch"),
-                                        vec![sym("+"), vec![sym("+"), sym("msg_obj"), 16], sym("mpos")],
+                                        vec![sym("+"), sym("mp_i64"), sym("mpos")],
                                         sym("nb")
                                     ],
                                     vec![
                                         sym("call-void"),
                                         "rt_w1d_sha256_blocks_scalar",
                                         sym("scratch"),
-                                        vec![sym("+"), vec![sym("+"), sym("msg_obj"), 16], sym("mpos")],
+                                        vec![sym("+"), sym("mp_i64"), sym("mpos")],
                                         sym("nb")
                                     ]
                                 ],
@@ -1664,6 +1656,7 @@ fn xa_air_rt_w1d_sha256_from_mid_builtin() -> Val {
                         vec![sym("os"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("st32")], 2]],
                         vec![sym("oh"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("hdr")], 2]],
                         vec![sym("om"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("msg")], 2]],
+                        vec![sym("ml"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("om")], 8]],
                         vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]]
                     ],
                     vec![
@@ -1671,7 +1664,8 @@ fn xa_air_rt_w1d_sha256_from_mid_builtin() -> Val {
                         "rt_w1d_sha256_from_mid_raw",
                         vec![sym("+"), sym("os"), 16],
                         sym("oh"),
-                        sym("om"),
+                        vec![sym("+"), sym("om"), 16],
+                        sym("ml"),
                         sym("pfx"),
                         sym("oo")
                     ]
@@ -1783,8 +1777,197 @@ fn xa_air_rt_w1d_sha256_from_mid_builtin() -> Val {
                                 "rt_w1d_sha256_from_mid_raw",
                                 vec![sym("+"), sym("os0"), 16],
                                 sym("oh0"),
-                                sym("om0"),
+                                vec![sym("+"), sym("om0"), 16],
+                                sym("mlen"),
                                 sym("pfx"),
+                                sym("hp0")
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Frameless tailcall entrypoint `bytes-sha256-slice(hdr, data, off, slen) -> str(32)` computing zero-copy
+/// SHA-256(hdr || data[off..off+slen)) via the shared SHA-NI / scalar streaming core.
+// local
+fn xa_air_rt_w1d_sha256_slice_builtin() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_w1d_sha256_slice_bad_arg",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_sha256_slice_bad_arg"]],
+            vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_w1d_sha256_slice_slow",
+            vec![
+                vec![sym("hdr"), sym("val")],
+                vec![sym("data"), sym("val")],
+                vec![sym("off_v"), sym("val")],
+                vec![sym("slen_v"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("off"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("off_v")], 3]],
+                    vec![sym("slen"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("slen_v")], 3]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("hl"),
+                                sym("i64"),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("hdr")], 2]],
+                                    8
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("call-void"),
+                            "rt_w1d_sb_charge",
+                            vec![sym("+"), 1, vec![sym("shr"), vec![sym("+"), vec![sym("+"), sym("hl"), sym("slen")], 8], 6]]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", 32]],
+                        vec![sym("oh"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("hdr")], 2]],
+                        vec![sym("od"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("data")], 2]],
+                        vec![sym("oo"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2]]
+                    ],
+                    vec![
+                        sym("tailcall"),
+                        "rt_w1d_sha256_from_mid_raw",
+                        vec![sym("val->i64"), vec![sym("data"), "rt_d_sha_h0"]],
+                        sym("oh"),
+                        vec![sym("+"), vec![sym("+"), sym("od"), 16], sym("off")],
+                        sym("slen"),
+                        0,
+                        sym("oo")
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_bytes_sha256_slice",
+            vec![
+                vec![sym("hdr"), sym("val")],
+                vec![sym("data"), sym("val")],
+                vec![sym("off_v"), sym("val")],
+                vec![sym("slen_v"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("wh"), sym("i64"), vec![sym("val->i64"), sym("hdr")]],
+                    vec![sym("wd"), sym("i64"), vec![sym("val->i64"), sym("data")]],
+                    vec![sym("wo"), sym("i64"), vec![sym("val->i64"), sym("off_v")]],
+                    vec![sym("wl"), sym("i64"), vec![sym("val->i64"), sym("slen_v")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("and"), sym("wh"), 7], 2],
+                        vec![sym("!="), vec![sym("and"), sym("wd"), 7], 2]
+                    ],
+                    vec![sym("tailcall"), "rt_w1d_err_not_str_val"]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("!="), vec![sym("and"), sym("wo"), 7], 0],
+                        vec![sym("!="), vec![sym("and"), sym("wl"), 7], 0]
+                    ],
+                    vec![sym("tailcall"), "rt_w1d_err_not_num_val"]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("oh0"), sym("i64"), vec![sym("-"), sym("wh"), 2]],
+                        vec![sym("od0"), sym("i64"), vec![sym("-"), sym("wd"), 2]],
+                        vec![sym("off"), sym("i64"), vec![sym("sar"), sym("wo"), 3]],
+                        vec![sym("slen"), sym("i64"), vec![sym("sar"), sym("wl"), 3]],
+                        vec![sym("hlen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("oh0")], 8]],
+                        vec![sym("dlen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("od0")], 8]]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("<"), sym("off"), 0],
+                            vec![sym("<"), sym("slen"), 0],
+                            vec![sym(">"), sym("off"), sym("dlen")],
+                            vec![sym(">"), sym("slen"), vec![sym("-"), sym("dlen"), sym("off")]],
+                            vec![sym(">"), vec![sym("+"), sym("hlen"), sym("slen")], 536870912]
+                        ],
+                        vec![sym("tailcall"), "rt_w1d_sha256_slice_bad_arg"]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("hp0"), sym("i64"), vec![sym("hp-get")]],
+                            vec![sym("lim"), sym("i64"), vec![sym("hl-get")]],
+                            vec![sym("nxt"), sym("i64"), vec![sym("+"), sym("hp0"), 56]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("or"),
+                                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                                vec![sym("!="), vec![sym("tc-load"), sym("arena-depth")], 0],
+                                vec![sym("u<"), sym("nxt"), sym("hp0")],
+                                vec![sym("u>"), sym("nxt"), sym("lim")]
+                            ],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1d_sha256_slice_slow",
+                                sym("hdr"),
+                                sym("data"),
+                                sym("off_v"),
+                                sym("slen_v")
+                            ]
+                        ],
+                        vec![sym("hp-set"), sym("nxt")],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("op"), sym("ptr"), vec![sym("i64->ptr"), sym("hp0")]]],
+                            vec![sym("store"), sym("i64"), sym("op"), 0, 14352],
+                            vec![sym("store"), sym("i64"), sym("op"), 8, 32],
+                            vec![sym("store"), sym("i64"), sym("op"), 48, 0],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1d_sha256_from_mid_raw",
+                                vec![sym("val->i64"), vec![sym("data"), "rt_d_sha_h0"]],
+                                sym("oh0"),
+                                vec![sym("+"), vec![sym("+"), sym("od0"), 16], sym("off")],
+                                sym("slen"),
+                                0,
                                 sym("hp0")
                             ]
                         ]
@@ -1805,7 +1988,8 @@ pub fn xa_air_rt_w1d_hmac_routines() -> Val {
             xa_air_rt_w1d_hmac_mac_builtin(),
             xa_air_rt_w1d_sha256_midstate_routines(),
             xa_air_rt_w1d_sha256_from_mid_raw_routine(),
-            xa_air_rt_w1d_sha256_from_mid_builtin()
+            xa_air_rt_w1d_sha256_from_mid_builtin(),
+            xa_air_rt_w1d_sha256_slice_builtin()
         ]
     )
 }

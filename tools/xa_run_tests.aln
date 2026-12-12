@@ -1055,7 +1055,7 @@
         "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_num.aln" "src/xa_air_rt_x64_tmpl_data.aln"
         "src/xa_air_rt_x64_tmpl_sys.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_par.aln"
         "src/xa_air_rt_x64_tmpl_pal.aln"
-        "src/xa_air_opt.aln" "src/xa_air_opt_b.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_ipa.aln" "src/xa_air_opt_ipa_ret.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a2.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_loop_vec.aln" "src/xa_air_opt_loop_vec_u8.aln" "src/xa_air_opt_loop_slp.aln" "src/xa_air_opt_loop_bw.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_x64_media_leaf.aln" "src/xa_be_x64_r5_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_peep.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_media_leaf.aln" "src/xa_be_a64_r5_leaf.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln" "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln" "src/xa_be_wasm_diet.aln" "src/xa_be_wasm_cfg.aln" "src/xa_be_wasm_media_leaf.aln" "src/xa_be_wasm_r5_leaf.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_b.aln" "src/xa_air_opt_airh.aln" "src/xa_air_opt_sroa.aln" "src/xa_air_opt_ipa.aln" "src/xa_air_opt_ipa_ret.aln" "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a2.aln" "src/xa_air_opt_licm.aln" "src/xa_air_opt_loop.aln" "src/xa_air_opt_loop_vec.aln" "src/xa_air_opt_loop_vec_u8.aln" "src/xa_air_opt_loop_slp.aln" "src/xa_air_opt_loop_bw.aln" "src/xa_air_opt_kb.aln" "src/xa_air_opt_airl_c.aln" "src/xa_air_opt_airl_b.aln" "src/xa_air_opt_pwf.aln" "src/xa_air_opt_selftest.aln" "src/xa_air_ra.aln" "src/xa_air_ra_live.aln" "src/xa_air_ra_alloc.aln" "src/xa_air_ra_emit.aln" "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln" "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln" "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln" "src/xa_be_x64_opts_b.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln" "src/xa_be_x64_selftest_a.aln" "src/xa_be_x64_selftest_b.aln" "src/xa_be_x64_leaf.aln" "src/xa_be_x64_media_leaf.aln" "src/xa_be_x64_r5_leaf.aln" "src/xa_be_a64.aln" "src/xa_be_a64_asm_a.aln" "src/xa_be_a64_asm_b.aln" "src/xa_be_a64_elf.aln" "src/xa_be_a64_abi.aln" "src/xa_be_a64_isel_a.aln" "src/xa_be_a64_isel_b.aln" "src/xa_be_a64_term.aln" "src/xa_be_a64_api_a.aln" "src/xa_be_a64_api_b.aln" "src/xa_be_a64_peep.aln" "src/xa_be_a64_prog_a.aln" "src/xa_be_a64_prog_b.aln" "src/xa_be_a64_media_leaf.aln" "src/xa_be_a64_r5_leaf.aln" "src/xa_be_a64_selftest_a.aln" "src/xa_be_a64_selftest_b.aln" "src/xa_be_wasm.aln" "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln" "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln" "src/xa_be_wasm_diet.aln" "src/xa_be_wasm_cfg.aln" "src/xa_be_wasm_media_leaf.aln" "src/xa_be_wasm_r5_leaf.aln"
         "src/xa_comp_mac.aln" "src/xa_comp_mac_struct.aln" "src/xa_comp_newtype.aln" "src/xa_comp_mac_match.aln" "src/xa_comp_mpat.aln" "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_expand_b.aln" "src/xa_comp_mac_hygiene.aln" "src/xa_comp_mac_module.aln" "src/xa_comp_traits.aln" "src/xa_comp_traits_mono.aln" "src/xa_comp_traits_prepass.aln" "src/xa_comp_traits_mp.aln" "src/xa_comp_traits_at.aln" "src/xa_comp_traits_xu.aln" "src/xa_comp_tref.aln" "src/xa_comp_trdyn.aln" "src/xa_comp_types.aln" "src/xa_comp_types_unify.aln" "src/xa_comp_types_join.aln" "src/xa_comp_types_bipoly.aln" "src/xa_comp_types_apply.aln" "src/xa_comp_types_chk.aln" "src/xa_comp_types_strict.aln" "src/xa_comp_nt_erase.aln" "src/xa_comp_o2.aln" "src/xa_comp_o2_rewrite.aln" "src/xa_comp_o2_fbip.aln" "src/xa_comp_o2_noalloc.aln" "src/xa_comp_caps.aln" "src/xa_comp_caps_check.aln" "src/xa_comp_borrow.aln" "src/xa_comp_effclaim.aln" "src/xa_comp_sym.aln" "src/xa_comp_vecn.aln" "src/xa_comp_vecn_lin.aln" "src/xa_comp_vecn_unify.aln" "src/xa_comp_refine.aln" "src/xa_comp_refine_ctr.aln" "src/xa_comp_rec.aln" "src/xa_comp_rec_ty.aln" "src/xa_comp_mty.aln"
         "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln" "src/xa_comp_mod_xao.aln" "src/xa_comp_mod_iface.aln" "src/xa_comp_mod_macro.aln" "src/xa_comp_mod_mprelude.aln" "src/xa_comp_mod_mir.aln" "src/xa_comp_mod_tramp.aln" "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln" "src/xa_comp_mod_obj.aln" "src/xa_comp_mod_freestanding.aln" "src/xa_comp_modscope.aln" "src/xa_comp_word.aln" "src/xa_comp_aead_x64.aln" "src/xa_comp_aead_simd_x64.aln" "src/xa_comp_aead_a64.aln" "src/xa_dwarf_cfi.aln" "src/xa_dwarf.aln" "src/xa_dwarf_obj.aln" "src/xa_dwarf_stmt.aln" "src/xa_dwarf_a64.aln" "src/xa_dwarf_loc.aln"
         "src/xa_acr_driver.aln" "src/xa_acr_x64_switch.aln" "src/xa_acr_a64_switch.aln"
@@ -1796,6 +1796,7 @@
       (xrt-cmd-job "p6-wasm-exact-liveness-size" "" (xrt-aln-script repo "tests/multi_target/p6_wasm_exact_liveness_size_test.aln" nil) env wd 120)
       (xrt-cmd-job "p7-wasm-loadx-memlim" "" (xrt-aln-script repo "tests/multi_target/p7_wasm_loadx_memlim_test.aln" nil) env wd 120)
       (xrt-cmd-job "wasm32-rt-diet" "" (xrt-aln-script repo "tests/multi_target/wasm32_rt_diet_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32_codegen_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32_simd_2x128_test.aln" nil) env wd 300)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/native_elf_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32_serial_par_r6_test.aln" nil) env wd 180)
@@ -1803,6 +1804,7 @@
       (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/w13a_csp_targets_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-neon-autovec" "" (xrt-aln-script repo "tests/multi_target/a64_neon_autovec_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-scalar-codegen" "" (xrt-aln-script repo "tests/multi_target/a64_scalar_codegen_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)
       (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
       (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/gc_los_nonmoving_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-hamt-str-perf" "" (xrt-aln-script repo "tests/multi_target/rt_hamt_str_perf_test.aln" nil) env wd 180)
@@ -1814,7 +1816,8 @@
       (xrt-cmd-job "p7-leaf-export-parity" "" (xrt-aln-script repo "tests/multi_target/p7_leaf_export_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "export-c-zerocopy-cstr" "" (xrt-aln-script repo "tests/multi_target/export_c_zerocopy_cstr_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_core_test.aln" nil) env wd 180)
-      (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_e2e_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "alien-s-freestanding-e2e" "" (xrt-aln-script repo "tests/multi_target/alien_s_freestanding_e2e_test.aln" nil) env wd 180)
+      (xrt-cmd-job "lib-cold-attach-syscall" "" (xrt-aln-script repo "tests/multi_target/lib_cold_attach_syscall_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)
@@ -1988,6 +1991,8 @@
       (vec repo need-cd "m8t1" (xrt-aln-script repo "tests/compiler/m8_irv_parity_wasm_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "m8-xao-wasm-stack-warn" ""
       (vec repo need-cd "m8t3" (xrt-aln-script repo "tests/multi_target/m8_xao_wasm_stack_warn_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "cache-conc-elf-parity" ""
+      (vec repo need-cd "ccelf" (xrt-aln-script repo "tests/multi_target/cache_concurrency_elf_parity_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p9-a64-lib-simd-ffi" ""
       (vec repo need-cd "p9a64lib" (xrt-aln-script repo "tests/multi_target/p9_a64_lib_simd_ffi_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p9-wasm-frame-f64-acr-obj" ""
@@ -2007,7 +2012,9 @@
     (xrt-mk-job 'temp-cmd "r434-frontend-soundness-hygiene" ""
       (vec repo need-cd "r434fe" (xrt-aln-script repo "tests/compiler/r434_frontend_soundness_hygiene_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o1-mv-leaf-abi-r4" ""
-      (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))))
+      (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "ra-coalesce-loop-spills" ""
+      (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))))
 
 ;; Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 ;; deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.

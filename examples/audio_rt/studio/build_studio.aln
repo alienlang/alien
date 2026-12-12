@@ -141,7 +141,7 @@
 (def- emit-worker-wasm ((stage-dir str) (src-aln str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((_chk (read-regular-source src-aln))
          (dst (sh/path-join stage-dir name))
-         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1"
                                "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
                                "--lib-dir" "lib" "--file" src-aln "--out-obj" dst) "")))
     (if (not (fx= (at r 0) 0))

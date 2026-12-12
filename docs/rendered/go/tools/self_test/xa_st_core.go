@@ -1271,6 +1271,7 @@ func xatCompilerModules() any {
 		"xa_air_opt_loop_slp",
 		"xa_air_opt_loop_bw",
 		"xa_air_opt_kb",
+		"xa_air_opt_airl_c",
 		"xa_air_opt_airl_b",
 		"xa_air_opt_pwf",
 		"xa_air_opt_selftest",

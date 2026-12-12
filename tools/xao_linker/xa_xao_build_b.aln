@@ -1,18 +1,212 @@
 ;;; tools/xao_linker/xa_xao_build_b.aln -- Contiguous companion shard split from tools/xao_linker/xa_xao_build.aln.
 
-;; Single-shell combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors in ONE /usr/bin/stat call.
-;; Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
-(def xal-preflight-build (cache-dir out-elf) (!fs-ro !exec !try)
+;; Parse an ASCII unsigned octal mode string (e.g. "700", "2700", "1777") into an integer, or -1 on invalid input.
+(def- xal-parse-octal-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 55))
+        (xal-parse-octal-loop s (fx+ i 1) n (fx+ (fxshl acc 3) (fx- c 48)))
+        -1))))
+
+;; Parse a non-empty octal permission string to an integer, returning -1 if malformed.
+(def- xal-parse-octal ((s str)) -> i64
+  (if (or (fx= (len s) 0) (fx> (len s) 6)) -1 (xal-parse-octal-loop s 0 (len s) 0)))
+
+;; Read the current process's effective UID decimal string from `/proc/self/status`, or nil on non-Linux hosts.
+(def- xal-read-proc-euid () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
+      nil
+      (let* ((txt (at r 1))
+             (n (len txt))
+             (pos (string-find txt "\nUid:\t" 0)))
+        (if (fx< pos 0)
+          nil
+          (let* ((p0 (fx+ pos 6))
+                 (t1 (bytes-find-byte txt p0 9)))
+            (if (or (fx< t1 0) (fx>= (fx+ t1 1) n))
+              nil
+              (let* ((p1 (fx+ t1 1))
+                     (t2 (bytes-find-byte txt p1 9))
+                     (euid (if (fx> t2 p1) (sub txt p1 t2) "")))
+                (if (and (fx> (len euid) 0) (xal-all-digits-slice euid 0 (len euid))) euid nil)))))))))
+
+;; Collect all ancestor directories of canonical absolute path `p` up to and including `"/"`.
+(def- xal-ancestors-list ((p str) (acc xal-StrList)) -> xal-StrList
+  (if (equal p "/")
+    (reverse (cons "/" acc))
+    (let* ((sl (xal-rfind-byte p 47 (fx- (len p) 1)))
+           (par (if (fx<= sl 0) "/" (sub p 0 sl))))
+      (xal-ancestors-list par (cons p acc)))))
+
+;; Join directory `dir` with each child entry name in `names`, returning reversed full paths.
+(def- xal-join-dir-entries ((dir str) (names xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null names)
+    (reverse acc)
+    (xal-join-dir-entries dir (cdr names) (cons (xal-path-join dir (car names)) acc))))
+
+;; Split non-empty `\n`-terminated lines from `/usr/bin/stat` stdout into a list of strings.
+(def- xal-split-stat-lines ((s str) (i i64) (n i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((nl (bytes-find-byte s i 10))
+           (end (if (fx< nl 0) n nl)))
+      (xal-split-stat-lines s (if (fx< nl 0) n (fx+ nl 1)) n (cons (sub s i end) acc)))))
+
+;; Take up to `k` elements from `xs`, returning `(cons taken-rev rest)`.
+(def- xal-take-batch ((xs xal-StrList) (k i64) (acc xal-StrList)) -> (pair xal-StrList xal-StrList)
+  (if (or (null xs) (fx<= k 0))
+    (cons (reverse acc) xs)
+    (xal-take-batch (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Run `/usr/bin/stat -c '%u|%a|%h|%d:%i:%s:%y:%z:%f|%F' -- ...` directly (no shell) in 1000-path chunks.
+(def- xal-stat-linux-batched ((paths xal-StrList) (acc-rev xal-StrList)) -> any (!fs-ro !exec !try)
+  (if (null paths)
+    (reverse acc-rev)
+    (let* ((sp (xal-take-batch paths 1000 nil))
+           (batch (car sp))
+           (ex (sys-exec (cons "/usr/bin/stat" (cons "-c" (cons "%u|%a|%h|%d:%i:%s:%y:%z:%f|%F" (cons "--" batch)))) "")))
+      (if (not (fx= (car ex) 0))
+        nil
+        (let* ((out (cadr ex))
+               (lines (xal-split-stat-lines out 0 (len out) nil)))
+          (if (not (fx= (xal-list-len lines) (xal-list-len batch)))
+            nil
+            (xal-stat-linux-batched (cdr sp) (xal-rev-append lines acc-rev))))))))
+
+;; Parse one `%u|%a|%h|%d:%i:%s:%y:%z:%f|%F` stat line into `#(uid mode-str mode-oct nlink sfp ftype)` or nil.
+(def- xal-parse-pf-stat ((ln str)) -> any
+  (let* ((n (len ln))
+         (p1 (bytes-find-byte ln 0 124))
+         (p2 (if (fx> p1 0) (bytes-find-byte ln (fx+ p1 1) 124) -1))
+         (p3 (if (fx> p2 p1) (bytes-find-byte ln (fx+ p2 1) 124) -1))
+         (p4 (if (fx> p3 p2) (bytes-find-byte ln (fx+ p3 1) 124) -1)))
+    (if (or (fx< p4 0) (fx>= (fx+ p4 1) n))
+      nil
+      (let* ((ms (sub ln (fx+ p1 1) p2))
+             (mo (xal-parse-octal ms)))
+        (if (fx< mo 0)
+          nil
+          (vec (sub ln 0 p1) ms mo (sub ln (fx+ p2 1) p3) (sub ln (fx+ p3 1) p4) (sub ln (fx+ p4 1) n)))))))
+
+;; True when stat `%F` describes a regular file (empty or non-empty).
+(def- xal-pf-reg-ftype-p ((ft str)) -> bool
+  (or (equal ft "regular file") (equal ft "regular empty file")))
+
+;; Validate `cnt` ancestor stat lines for ownership (`me` or root) and safe permissions; returns `'ok`, `bad-sym`, or `'fallback` (for UPG pgsafe).
+(def- xal-pf-check-ancs ((lines xal-StrList) (cnt i64) (me str) (bad-sym sym)) -> (pair sym xal-StrList)
+  (cond
+    ((fx<= cnt 0) (cons 'ok lines))
+    ((null lines) (cons 'fallback nil))
+    (t
+     (let ((rec (xal-parse-pf-stat (car lines))))
+       (cond
+         ((null rec) (cons 'fallback nil))
+         ((or (not (equal (at rec 5) "directory"))
+              (and (not (equal (at rec 0) me)) (not (equal (at rec 0) "0"))))
+          (cons bad-sym nil))
+         ((or (fx= (fxand (at rec 2) 18) 0) (not (fx= (fxand (at rec 2) 512) 0)))
+          (xal-pf-check-ancs (cdr lines) (fx- cnt 1) me bad-sym))
+         (t (cons 'fallback nil)))))))
+
+;; Validate all remaining cache-entry stat lines (regular file, owned by `me`, non-group/world-writable, nlink == 1).
+(def- xal-pf-check-entries ((lines xal-StrList) (me str)) -> sym
+  (if (null lines)
+    'ok
+    (let ((rec (xal-parse-pf-stat (car lines))))
+      (cond
+        ((null rec) 'fallback)
+        ((and (equal (at rec 0) me)
+              (fx= (fxand (at rec 2) 18) 0)
+              (equal (at rec 3) "1")
+              (xal-pf-reg-ftype-p (at rec 5)))
+         (xal-pf-check-entries (cdr lines) me))
+        (t 'bad-cache)))))
+
+;; Validate parsed stat lines for the zero-shell Linux preflight and return `(values status cdir kf sec sinfo comp-sfp)`.
+(def- xal-preflight-linux-verify ((cdir-r str) (kf-r str) (od-r str) (me str) (has-c bool) (nc i64) (nk i64) (no i64) (lines xal-StrList)) (!fs-ro !exec !try)
+  (let* ((r-cd (xal-parse-pf-stat (nth 0 lines)))
+         (r-kd (xal-parse-pf-stat (nth 1 lines)))
+         (r-kf (xal-parse-pf-stat (nth 2 lines)))
+         (r-od (xal-parse-pf-stat (nth 3 lines)))
+         (rem0 (cdr (cdr (cdr (cdr lines)))))
+         (r-cp (if has-c (xal-parse-pf-stat (car rem0)) nil))
+         (rem1 (if has-c (cdr rem0) rem0)))
+    (cond
+      ((or (null r-cd) (null r-kd) (null r-kf) (null r-od))
+       (values 'fallback nil nil nil nil nil))
+      ((not (and (equal (at r-cd 5) "directory") (equal (at r-cd 0) me)
+                 (or (equal (at r-cd 1) "700") (equal (at r-cd 1) "2700"))))
+       (values 'bad-cache nil nil nil nil nil))
+      ((not (and (equal (at r-kd 5) "directory") (equal (at r-kd 0) me)
+                 (fx= (fxand (at r-kd 2) 18) 0)))
+       (values 'bad-key nil nil nil nil nil))
+      ((not (and (equal (at r-kf 0) me) (fx= (fxand (at r-kf 2) 63) 0)
+                 (equal (at r-kf 3) "1") (xal-pf-reg-ftype-p (at r-kf 5))))
+       (values 'bad-key nil nil nil nil nil))
+      ((not (equal (at r-od 5) "directory"))
+       (values 'bad-out nil nil nil nil nil))
+      (t
+       (let* ((ac (xal-pf-check-ancs rem1 nc me 'bad-cache))
+              (ak (if (eq (car ac) 'ok) (xal-pf-check-ancs (cdr ac) nk me 'bad-key) ac))
+              (ao (if (eq (car ak) 'ok) (xal-pf-check-ancs (cdr ak) no me 'bad-out) ak))
+              (ae (if (eq (car ao) 'ok) (xal-pf-check-entries (cdr ao) me) (car ao))))
+         (if (not (eq ae 'ok))
+           (values ae nil nil nil nil nil)
+           (let* ((raw-sec (xal-read-input kf-r))
+                  (sec (if raw-sec (xal-trim-trail-lf raw-sec (len raw-sec)) nil))
+                  (comp-sfp (if (and r-cp (xal-pf-reg-ftype-p (at r-cp 5))) (at r-cp 4) nil)))
+             (cond
+               ((or (null sec) (fx< (len sec) 32))
+                (values 'bad-key nil nil nil nil nil))
+               ((and (equal (at r-od 0) me) (fx= (fxand (at r-od 2) 18) 0))
+                (values 'ok cdir-r kf-r sec (vec 'priv od-r "") comp-sfp))
+               (t
+                (let ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "--" (cat od-r "/.alien-xao.XXXXXXXX")) "")))
+                  (if (and (fx= (car mk) 0) (fx> (len (cadr mk)) 1))
+                    (values 'ok cdir-r kf-r sec (vec 'stage (xal-trim-trail-lf (cadr mk) (len (cadr mk)))) comp-sfp)
+                    (values 'bad-out nil nil nil nil nil))))))))))))
+
+;; Zero-shell Linux fast-path preflight using one direct `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
+;; Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
+(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (comp-r any) (me str)) (!fs-ro !exec !try)
+  (let* ((rd (xa-try (lambda () (sys-readdir cdir-r))))
+         (bad-pfx (or (not (null (xal-path-symlink-hit cdir-r)))
+                      (not (null (xal-path-symlink-hit raw-kd)))
+                      (not (null (xal-path-symlink-hit kdir-r))))))
+    (if (or bad-pfx (not (eq (at rd 0) 'ok)))
+      (values 'fallback nil nil nil nil nil)
+      (let ((ents (at rd 1)))
+        (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil)
+          (if (or need-tmp need-old)
+            (values 'fallback nil nil nil nil nil)
+            (let* ((anc-c (xal-ancestors-list cdir-r nil))
+                   (anc-k (xal-ancestors-list kdir-r nil))
+                   (anc-o (xal-ancestors-list od-r nil))
+                   (epaths (xal-join-dir-entries cdir-r ents nil))
+                   (has-c (and (stringp comp-r) (fx> (len comp-r) 0)))
+                   (core (if has-c (list cdir-r kdir-r kf-r od-r comp-r) (list cdir-r kdir-r kf-r od-r)))
+                   (all-p (append core (append anc-c (append anc-k (append anc-o epaths)))))
+                   (lines (xal-stat-linux-batched all-p nil)))
+              (if (null lines)
+                (values 'fallback nil nil nil nil nil)
+                (xal-preflight-linux-verify cdir-r kf-r od-r me has-c
+                  (xal-list-len anc-c) (xal-list-len anc-k) (xal-list-len anc-o) lines)))))))))
+
+;; Combined fast-path preflight verifying cache-dir, key-file, cache entries, out-dir ancestors, and optional compiler stat fp.
+;; Uses direct zero-shell `/usr/bin/stat` on Linux and falls back to the portable POSIX shell script on macOS/reap/UPG cases.
+(def- xal-preflight-build-ex (cache-dir out-elf comp-r) (!fs-ro !exec !try)
   (if (or (null cache-dir) (fx= (len cache-dir) 0) (xal-has-bad-ctrl-p cache-dir)
           (not (null (xal-path-symlink-hit cache-dir))))
-    (values 'bad-cache nil nil nil nil)
+    (values 'bad-cache nil nil nil nil nil)
     (let* ((env-buf (xal-read-proc-env))
            (cdir-clean (xal-strip-trail-slashes cache-dir))
            (cdir-lst (xal-lstat-or-err cdir-clean)))
       (cond
-        ((null env-buf) (values 'fallback nil nil nil nil))
+        ((null env-buf) (values 'fallback nil nil nil nil nil))
         ((or (eq cdir-lst 'err) (and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960)))
-         (values 'bad-cache nil nil nil nil))
+         (values 'bad-cache nil nil nil nil nil))
         (t
          (bind (raw-kf _exp-kf) (xal-default-key-from-env env-buf)
            (let* ((raw-kd (if (and raw-kf (fx> (len raw-kf) 1) (fx= (at raw-kf 0) 47))
@@ -30,90 +224,94 @@
                   (od-r (xal-realpath-missing raw-od))
                   (od-st (if od-r (xal-stat-quiet od-r) nil)))
              (cond
-               (kd-sym (values 'bad-key nil nil nil nil))
+               (kd-sym (values 'bad-key nil nil nil nil nil))
                ((or (null cdir-r) (null kdir-r) (null kf-r)
                     (null kf-lst) (not (fx= (fxand (nth 2 kf-lst) 61440) 32768))
                     (null od-r) (null od-st) (not (nth 3 od-st)))
-                (values 'fallback nil nil nil nil))
+                (values 'fallback nil nil nil nil nil))
                (t
-                (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r)
-                 (let* ((script
-                          (cat
-                            ;; C locale: byte-wise path/pattern handling (bash's multibyte matching dominated the run) and the
-                            ;; untranslated stat %F type names the checks compare against.
-                            "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
-                            "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
-                            (xal-bsd-host-script) (xal-chk-pfx-script)
-                            (xal-sh-me-script)
-                            (xal-pgsafe-defs-script)
-                            "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; "
-                            "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
-                          "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
-                          "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
-                          "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; "
-                          ;; Collect ancestors for cdir, kdir, odir into positional args
-                          "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
-                          "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
-                          "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
-                          "_n_e=0; _over=0; "
-                          "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do "
-                          ;; Only an unmatched glob (or a real entry with the literal pattern name) needs an existence probe.
-                          ;; A concurrently removed expanded entry makes the metadata batch fall back to the existing race path.
-                          "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; "
-                          "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; "
-                          "set -- \"$@\" \"$_e\"; done; "
-                          "if [ \"$_over\" -eq 1 ]; then exit 10; fi; "
-                          "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; "
-                          "_nl=$(printf '\\n_'); _nl=${_nl%_}; "
-                          ;; One pass over the stat lines (split on newlines with globbing off), checking each line against its own path in
-                          ;; $1: lines 1-4 are cdir/kdir/kf/odir, then the cdir/kdir/odir ancestors, then the cache entries. (Popping a
-                          ;; line queue with prefix/suffix pattern strips cost bash time quadratic in the number of cache entries.)
-                          "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; "
-                          "chk_anc() { [ \"$_f\" = directory ] || exit $2; "
-                          "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; "
-                          "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; "
-                          "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; "
-                          "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; "
-                          ;; 1. Core 4 paths: cdir (rc=11), kdir and key file (rc=12), odir (rc=13)
-                          "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; "
-                          "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; "
-                          "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && "
-                          "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; "
-                          "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; "
-                          ;; 2. cdir ancestors (rc=11), kdir ancestors (rc=12), odir ancestors (rc=13)
-                          "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; "
-                          "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; "
-                          "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; "
-                          ;; 3. Cache entries (rc=11)
-                          "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && "
-                          "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; "
-                          "shift; done; unset IFS; set +f; "
-                          "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; "
-                          ;; 4. Conditional reap only after all cache checks passed
-                          "directory=$cdir; "
-                          (if need-tmp (xal-reap-stale-tmps-script) "")
-                          (if need-old (xal-reap-old-format-script) "")
-                          ;; 5. Output staging decision: P if odir is user-owned non-group/world-writable, else S with mktemp -d
-                          "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then "
-                          "printf 'P%s' \"$odir\"; "
-                          "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"))
-                      (res (sys-exec (list "/bin/sh" "-c" script "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r) ""))
-                      (rc (car res))
-                      (out (cadr res)))
-                 (cond
-                   ((fx= rc 11) (values 'bad-cache nil nil nil nil))
-                   ((fx= rc 12) (values 'bad-key nil nil nil nil))
-                   ((fx= rc 13) (values 'bad-out nil nil nil nil))
-                   ((or (not (fx= rc 0)) (fx< (len out) 2)) (values 'fallback nil nil nil nil))
-                   (t
-                    (let* ((raw-sec (xal-read-input kf-r))
-                           (sec (if raw-sec (xal-trim-trail-lf raw-sec (len raw-sec)) nil))
-                           (tag (at out 0))
-                           (spath (sub out 1 (len out)))
-                           (sinfo (if (fx= tag 80) (vec 'priv spath "") (vec 'stage spath))))
-                      (if (or (null sec) (fx< (len sec) 32))
-                        (progn (xal-cleanup-stage-info sinfo) (values 'bad-key nil nil nil nil))
-                        (values 'ok cdir-r kf-r sec sinfo))))))))))))))))
+                (let ((me (xal-read-proc-euid)))
+                  (if (stringp me)
+                    (bind (lst ldir lkp lsec lsinfo lcfp)
+                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r comp-r me)
+                      (if (not (eq lst 'fallback))
+                        (values lst ldir lkp lsec lsinfo lcfp)
+                        (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r)))
+                    (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r))))))))))))
+
+;; Single-shell portable preflight fallback (used on macOS/BSD, UPG ancestors, reaping, or concurrent stat races).
+(def- xal-preflight-build-sh ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str)) (!fs-ro !exec !try)
+  (bind (need-tmp need-old) (xal-cache-reap-needs cdir-r)
+    (let* ((script
+             (cat
+               "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
+               "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; "
+               (xal-bsd-host-script) (xal-chk-pfx-script)
+               (xal-sh-me-script)
+               (xal-pgsafe-defs-script)
+               "chk_pfx \"$rc\" && { [ \"$rc\" = \"$cdir\" ] || chk_pfx \"$cdir\"; } || exit 11; "
+               "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; "
+               "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; "
+               "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; "
+               "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; "
+               "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+               "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+               "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; "
+               "_n_e=0; _over=0; "
+               "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do "
+               "case \"${_e##*/}\" in '*'|'.[!.]*'|'..?*') [ -e \"$_e\" ] || [ -L \"$_e\" ] || continue;; esac; "
+               "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; "
+               "set -- \"$@\" \"$_e\"; done; "
+               "if [ \"$_over\" -eq 1 ]; then exit 10; fi; "
+               "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; "
+               "_nl=$(printf '\\n_'); _nl=${_nl%_}; "
+               "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; "
+               "chk_anc() { [ \"$_f\" = directory ] || exit $2; "
+               "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; "
+               "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; "
+               "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; "
+               "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; "
+               "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && { [ \"$_a\" = 700 ] || [ \"$_a\" = 2700 ]; } || exit 11; "
+               "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; "
+               "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && "
+               "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; "
+               "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; "
+               "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; "
+               "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; "
+               "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; "
+               "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && "
+               "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; "
+               "shift; done; unset IFS; set +f; "
+               "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; "
+               "directory=$cdir; "
+               (if need-tmp (xal-reap-stale-tmps-script) "")
+               (if need-old (xal-reap-old-format-script) "")
+               "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then "
+               "printf 'P%s' \"$odir\"; "
+               "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi"))
+           (res (sys-exec (list "/bin/sh" "-c" script "_" cdir-clean cdir-r raw-kd kdir-r kf-r od-r) ""))
+           (rc (car res))
+           (out (cadr res)))
+      (cond
+        ((fx= rc 11) (values 'bad-cache nil nil nil nil nil))
+        ((fx= rc 12) (values 'bad-key nil nil nil nil nil))
+        ((fx= rc 13) (values 'bad-out nil nil nil nil nil))
+        ((or (not (fx= rc 0)) (fx< (len out) 2)) (values 'fallback nil nil nil nil nil))
+        (t
+         (let* ((raw-sec (xal-read-input kf-r))
+                (sec (if raw-sec (xal-trim-trail-lf raw-sec (len raw-sec)) nil))
+                (tag (at out 0))
+                (spath (sub out 1 (len out)))
+                (sinfo (if (fx= tag 80) (vec 'priv spath "") (vec 'stage spath))))
+           (if (or (null sec) (fx< (len sec) 32))
+             (progn (xal-cleanup-stage-info sinfo) (values 'bad-key nil nil nil nil nil))
+             (values 'ok cdir-r kf-r sec sinfo nil))))))))
+
+;; Single-shell/native combined fast-path preflight verifying cache-dir, key-file, cache entries, and out-dir ancestors.
+;; Returns (values status private-dir key-path secret stage-info) where status is 'ok, 'fallback, 'bad-cache, 'bad-key, or 'bad-out.
+(def xal-preflight-build (cache-dir out-elf) (!fs-ro !exec !try)
+  (bind (st dir kp sec sinfo _cfp) (xal-preflight-build-ex cache-dir out-elf nil)
+    (values st dir kp sec sinfo)))
 
 ;; Diagnose a --cache-dir that exists but cannot be searched, or that sits below a directory that cannot be searched,
 ;; returning a clear error string (nil when the directory is accessible or does not exist yet).
@@ -198,11 +396,49 @@
                                     (append (if lse (list lse) nil)
                                             (if dp (list dp) nil))))))))
 
+;; Derive the exact compiler cache key directly from a 32-byte raw SHA-256 digest (identical to `xal-compiler-cache-key-tc`).
+(def- xal-compiler-cache-key-sha ((target str) (tc-mode str) (raw-sha str)) -> str
+  (if (or (null tc-mode) (equal tc-mode ""))
+    (xal-hash16-multi (list (xal-cache-format-ver) target raw-sha))
+    (xal-hash16-multi (list (xal-cache-format-ver) target (cat "tc:" tc-mode) raw-sha))))
+
+;; Query one Linux path's `dev:ino:size:mtime_ns:ctime_ns:mode_hex` stat fingerprint via direct `/usr/bin/stat`, or nil.
+(def- xal-stat-fp-one ((path str)) -> any (!fs-ro !exec !try)
+  (let ((ex (sys-exec (list "/usr/bin/stat" "-c" "%d:%i:%s:%y:%z:%f" "--" path) "")))
+    (if (fx= (car ex) 0)
+      (let* ((out (cadr ex))
+             (s (xal-trim-trail-lf out (len out))))
+        (if (fx> (len s) 0) s nil))
+      nil)))
+
+;; Resolve the compiler's 32-byte raw SHA-256 digest via an HMAC-authenticated sidecar keyed by `(canon-path, stat-fp)`
+;; to avoid re-reading and hashing the 32 MiB compiler binary on warm links; returns `(values raw-sha bytes-or-nil err)`.
+(def- xal-resolve-comp-sha ((cache-dir str) (secret str) (compiler-bin str) (comp-r any) (comp-sfp any)) (!io !fs !try)
+  (let* ((comp-st0 (if (stringp comp-r) (xal-stat-quiet comp-r) nil))
+         (can-fp (and (stringp comp-r) (stringp comp-sfp) (not (null comp-st0))))
+         (fp-path (if can-fp
+                    (xal-path-join cache-dir (cat "_compfp_" (xal-hash16-multi (list "comp-fp-v1" comp-r comp-sfp)) ".fp"))
+                    nil))
+         (hit (if fp-path (xal-read-authentic secret fp-path) nil)))
+    (if (and (stringp hit) (fx= (len hit) 32) (equal comp-st0 (xal-stat-quiet comp-r)))
+      (values hit nil nil)
+      (let ((bytes (xal-read-input compiler-bin)))
+        (if (null bytes)
+          (values nil nil (cat "Cannot read native compiler: " compiler-bin))
+          (let ((raw-sha (sha256 bytes)))
+            (if (and fp-path (equal comp-st0 (xal-stat-quiet comp-r)))
+              (let ((_w (xa-try (lambda () (xal-atomic-write-auth secret raw-sha fp-path 384 "cfp"))))) nil)
+              nil)
+            (values raw-sha bytes nil)))))))
+
 ;; Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
-(def xal-rt-acr-key ((target str) (comp-key str) comp-bytes) -> str
-  (if (stringp comp-bytes)
-    (xal-hash16-multi (list (xal-cache-format-ver) target "acr-rt1" (sha256 comp-bytes)))
-    comp-key))
+(def xal-rt-acr-key ((target str) (comp-key str) comp-bytes-or-sha) -> str
+  (cond
+    ((and (stringp comp-bytes-or-sha) (fx= (len comp-bytes-or-sha) 32))
+     (xal-hash16-multi (list (xal-cache-format-ver) target "acr-rt1" comp-bytes-or-sha)))
+    ((stringp comp-bytes-or-sha)
+     (xal-hash16-multi (list (xal-cache-format-ver) target "acr-rt1" (sha256 comp-bytes-or-sha))))
+    (t comp-key)))
 
 ;; Probe before using the post-delimiter flag that older compilers would silently ignore.
 (def- xal-compiler-verify-ir-p ((compiler str)) -> bool !exec
@@ -219,8 +455,10 @@
        (values nil (cat "Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " target)))
       (cacc (values nil cacc))
       (t
-       (let ((bytes (xal-read-input compiler-bin)))
-         (if (null bytes)
+       (let* ((comp-st (xal-stat-quiet compiler-bin))
+              (comp-reg (and comp-st (not (nth 3 comp-st)) (fx= (fxand (nth 2 comp-st) 61440) 32768)))
+              (comp-r (if comp-reg (xal-realpath-missing compiler-bin) nil)))
+         (if (not comp-reg)
            (values nil (cat "Cannot read native compiler: " compiler-bin))
            ;; Run zero-fork alias checks BEFORE creating any cache/key/staging directories.
            (let ((pre-plan (xal-path-join cache-dir (xal-plan-file-name-for ntgt))))
@@ -238,8 +476,8 @@
                         (ierr (values nil ierr))
                         (ialias (values nil (cat "XAO output aliases a build input: " ialias)))
                         (t
-                         (bind (pstat pdir kp sec sinfo pre-key)
-                             (xal-preflight-and-key cache-dir out-elf ntgt tcm bytes (car wb-pair))
+                         (bind (pstat pdir kp sec sinfo comp-sfp)
+                             (xal-preflight-build-ex cache-dir out-elf comp-r)
                            (cond
                              ((eq pstat 'bad-cache)
                               (values nil "XAO cache must be a private, user-owned directory containing regular cache files"))
@@ -248,24 +486,36 @@
                              ((eq pstat 'bad-out)
                               (values nil "Cannot stage XAO output under an untrusted or inaccessible directory"))
                              ((eq pstat 'ok)
-                              (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes)))
-                                    (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil)))
-                                (xal-build-manifest-private
-                                  manifest-path out-elf
-                                  (vec nil key compiler-bin sec ntgt kp sdir bytes sinfo upaths tcm)
-                                  pdir wb-pair)))
+                              (bind (raw-sha bytes rerr) (xal-resolve-comp-sha pdir sec compiler-bin comp-r comp-sfp)
+                                (if rerr
+                                  (xal-fail-staged sinfo rerr)
+                                  (let* ((key (xal-compiler-cache-key-sha ntgt tcm raw-sha))
+                                         (sdir (if (and sinfo (eq (at sinfo 0) 'stage)) (at sinfo 1) nil))
+                                         (need-bytes (or (not (or (equal ntgt "x86_64-linux") (equal ntgt "aarch64-linux")))
+                                                         (xal-dbg-mode-p tcm)))
+                                         (eff-bytes (if (and need-bytes (null bytes)) (xal-read-input compiler-bin) bytes)))
+                                    (if (and need-bytes (null eff-bytes))
+                                      (xal-fail-staged sinfo (cat "Cannot read native compiler: " compiler-bin))
+                                      (xal-build-manifest-private
+                                        manifest-path out-elf
+                                        (vec nil key compiler-bin sec ntgt kp sdir eff-bytes sinfo upaths tcm raw-sha)
+                                        pdir wb-pair))))))
                              (t
-                              (let ((private-dir (xal-prepare-cache-dir cache-dir)))
-                                (if (null private-dir)
-                                  (values nil "XAO cache must be a private, user-owned directory containing regular cache files")
-                                  (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
-                                    (if serr
-                                      (values nil serr)
-                                      (let ((key (or pre-key (xal-compiler-cache-key-tc ntgt tcm bytes))))
-                                        (xal-build-manifest-private
-                                          manifest-path out-elf
-                                          (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm)
-                                          private-dir wb-pair)))))))))))))))))))))))
+                              (let ((bytes (xal-read-input compiler-bin)))
+                                (if (null bytes)
+                                  (values nil (cat "Cannot read native compiler: " compiler-bin))
+                                  (let ((private-dir (xal-prepare-cache-dir cache-dir)))
+                                    (if (null private-dir)
+                                      (values nil "XAO cache must be a private, user-owned directory containing regular cache files")
+                                      (bind (secret key-path serr) (xal-resolve-cache-secret-with-path)
+                                        (if serr
+                                          (values nil serr)
+                                          (let* ((raw-sha (sha256 bytes))
+                                                 (key (xal-compiler-cache-key-sha ntgt tcm raw-sha)))
+                                            (xal-build-manifest-private
+                                              manifest-path out-elf
+                                              (vec nil key compiler-bin secret ntgt key-path nil bytes nil upaths tcm raw-sha)
+                                              private-dir wb-pair)))))))))))))))))))))))))
 
 ;; Top-level incremental manifest builder defaulting to normal typechecking.
 (def xal-build-manifest-target (manifest-path out-elf compiler-bin cache-dir wb-pair target) (!io !fs !exec !actors !try)
@@ -462,39 +712,77 @@
           snap
           nil)))))
 
+;; Verify or materialize `_compiler_<comp-key>.bin` using an HMAC-authenticated stat sidecar so incremental builds
+;; skip re-reading and byte-comparing 65 MiB of compiler+snapshot bytes on every miss.
+(def- xal-ensure-cached-compiler-snap-fast (cache-dir secret comp-key compiler-label comp-bytes comp-raw-sha) (!io !fs !exec !try)
+  (let* ((snap (xal-path-join cache-dir (cat "_compiler_" comp-key ".bin")))
+         (sfp-path (xal-path-join cache-dir (cat "_compfp_snap_" comp-key ".fp")))
+         (st (xal-lstat-quiet snap))
+         (snap-ok (and st (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 64) 0))))
+         (auth (if (and snap-ok (stringp comp-raw-sha) (fx= (len comp-raw-sha) 32))
+                 (xal-read-authentic secret sfp-path)
+                 nil))
+         (live-sfp (if (stringp auth) (xal-stat-fp-one snap) nil)))
+    (if (and (stringp live-sfp)
+             (equal auth (cat live-sfp "\n" comp-raw-sha))
+             (equal st (xal-lstat-quiet snap)))
+      (values snap comp-bytes)
+      (let ((bytes (or comp-bytes (xal-read-input compiler-label))))
+        (if (or (null bytes)
+                (and (stringp comp-raw-sha) (fx= (len comp-raw-sha) 32) (not (equal (sha256 bytes) comp-raw-sha))))
+          (values nil nil)
+          (let ((s (xal-ensure-cached-compiler-snap cache-dir comp-key bytes)))
+            (if (and (stringp s) (stringp comp-raw-sha) (fx= (len comp-raw-sha) 32))
+              (let* ((st2 (xal-lstat-quiet s))
+                     (sfp2 (xal-stat-fp-one s)))
+                (if (and (stringp sfp2) st2 (equal st2 (xal-lstat-quiet s)))
+                  (let ((_w (xa-try (lambda () (xal-atomic-write-auth secret (cat sfp2 "\n" comp-raw-sha) sfp-path 384 "sfp"))))) nil)
+                  nil))
+              nil)
+            (values s bytes)))))))
+
 ;; Materialize the in-memory compiler bytes into a persistent content-addressed cache snapshot (or staging fallback) on plan miss, then run the build.
 (def xal-run-miss-with-compiler (user-paths fstats src-map mkey plan-path manifest-path out-elf
                                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode) (!io !fs !exec !actors !try)
+                                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha) (!io !fs !exec !actors !try)
   (cond
     ((not (null compiler-bin))
      (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
-       compiler-bin comp-bytes comp-key compiler-label secret target is-a64
+       compiler-bin (or comp-raw-sha comp-bytes) comp-key compiler-label secret target is-a64
        cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode))
-    ((null comp-bytes)
+    ((and (null comp-bytes) (null comp-raw-sha))
      (xal-fail-staged stage-info "Cannot write the native compiler snapshot"))
     (t
-     (let ((cached-snap (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes)))
+     (bind (cached-snap eff-bytes)
+         (xal-ensure-cached-compiler-snap-fast cache-dir secret comp-key compiler-label comp-bytes comp-raw-sha)
        (if cached-snap
          (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
-           cached-snap comp-bytes comp-key compiler-label secret target is-a64
+           cached-snap (or comp-raw-sha eff-bytes) comp-key compiler-label secret target is-a64
            cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
-         (bind (dir err) (xal-output-staging out-elf)
-           (if err
-             (xal-fail-staged stage-info err)
-             (let* ((snapshot (xal-path-join dir "compiler"))
-                    (written (xa-try (lambda () (bytes-write-file comp-bytes snapshot 448)))))
-               (if (eq (at written 0) 'ok)
-                 (bind (stats build-err)
-                     (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
-                       snapshot comp-bytes comp-key compiler-label secret target is-a64
-                       cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
-                   (xal-rm-temp-dir dir)
-                   (values stats build-err))
-                 (progn
-                   (xal-rm-temp-dir dir)
-                   (xal-cleanup-stage-info stage-info)
-                   (values nil "Cannot write the native compiler snapshot")))))))))))
+         (let* ((bytes0 (or eff-bytes (xal-read-input compiler-label)))
+                ;; Never run a compiler whose bytes differ from the digest the cache key was derived from.
+                (bytes (if (and (stringp bytes0) (stringp comp-raw-sha) (fx= (len comp-raw-sha) 32)
+                                (not (equal (sha256 bytes0) comp-raw-sha)))
+                         nil
+                         bytes0)))
+           (if (null bytes)
+             (xal-fail-staged stage-info "Native compiler changed during the XAO build; rerun alien-link")
+             (bind (dir err) (xal-output-staging out-elf)
+               (if err
+                 (xal-fail-staged stage-info err)
+                 (let* ((snapshot (xal-path-join dir "compiler"))
+                        (written (xa-try (lambda () (bytes-write-file bytes snapshot 448)))))
+                   (if (eq (at written 0) 'ok)
+                     (bind (stats build-err)
+                         (xal-run-miss-build user-paths fstats src-map mkey plan-path manifest-path out-elf
+                           snapshot (or comp-raw-sha bytes) comp-key compiler-label secret target is-a64
+                           cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)
+                       (xal-rm-temp-dir dir)
+                       (values stats build-err))
+                     (progn
+                       (xal-rm-temp-dir dir)
+                       (xal-cleanup-stage-info stage-info)
+                       (values nil "Cannot write the native compiler snapshot")))))))))))))
 
 ;; Run an incremental manifest build using a private compiler snapshot (lazy on plan hit), checking aliases, trying the XPL2 plan fast path, and linking.
 (def xal-build-manifest-private ((manifest-path str) (out-elf str) (compiler vec) (cache-dir str) (wb-pair xal-IntPair)) (!io !fs !exec !actors !try)
@@ -512,6 +800,7 @@
          (stage-info (vec-get-or compiler 8 nil))
          (pre-upaths (vec-get-or compiler 9 nil))
          (tc-mode (vec-get-or compiler 10 ""))
+         (comp-raw-sha (vec-get-or compiler 11 nil))
          (target (xal-norm-target (if (or (null raw-target) (equal raw-target "")) "x86_64-linux" raw-target)))
          (is-a64 (equal target "aarch64-linux")))
     (cond
@@ -563,7 +852,7 @@
                (xal-run-miss-with-compiler
                  user-paths fstats src-map mkey plan-path manifest-path out-elf
                  compiler-bin comp-bytes comp-key compiler-label secret target is-a64
-                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode)))))))))
+                 cache-dir nw bss-size t-tot0 t-scan0 stage-info tc-mode comp-raw-sha)))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Wave-T14: cross-unit constrained generic templates and template-instance COMDAT folding

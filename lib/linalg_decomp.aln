@@ -119,53 +119,53 @@
            (lu-find-pivot col used (fx+ r 1) n best-r best-v))))
       (t (lu-find-pivot col used (fx+ r 1) n best-r best-v))))
 
-  ;; Copies U[0..j, j] = col[piv[0..j]] into ucol, zeroes col[piv[0..j]], scales col in place to form L_col[j],
-  ;; and resumes lu-col-loop without cloning col or allocating a separate L buffer.
-  (def- lu-split-and-next ((atr f64-vec) (col !f64-vec) (ucol !f64-vec)
-                           (l-cols (!vec f64-vec)) (u-cols (!vec f64-vec))
-                           (piv !i64-vec) (used !i64-vec) (k i64) (j i64) (n i64)) -> (res/Result LuRaw str)
-    (if (fx<= k j)
-      (let* ((pr (i64-vec-ref piv k)) (v (f64-vec-ref col pr)))
-        (lu-split-and-next atr (f64-vec-set col pr 0.0) (f64-vec-set ucol k v)
-          l-cols u-cols piv used (fx+ k 1) j n))
-      (let ((pv (f64-vec-ref ucol j)))
-        (if (not (lc/f64-finite-p pv))
-          (res/Err "linalg: numeric overflow during LU factorization")
-          (let ((lcol (cond
-                        ((f64= pv 0.0) (f64-vec-make n 0.0))
-                        ((f64> (fabs pv) 1.0e-300) (flat-scale! col 0 0 n (f64/ 1.0 pv)))
-                        (t (flat-div! col 0 0 n pv)))))
-            (if (not (lc/f64-vec-all-finite-p lcol))
-              (res/Err "linalg: numeric overflow during LU factorization")
-              (lu-col-loop atr (vec-set l-cols j lcol) (vec-set u-cols j ucol) piv used (fx+ j 1) n)))))))
-
-  ;; Traces one cycle of permutation piv starting at cur, marking visited nodes and flipping par per edge.
-  (def- perm-cycle-loop ((piv &i64-vec) (vis !i64-vec) (cur i64) (i i64) (n i64) (par i64) (first bool)) -> i64
-    (if (not (fx= (i64-vec-ref vis cur) 0))
-      (perm-sign-loop piv vis (fx+ i 1) n par)
-      (perm-cycle-loop piv (i64-vec-set vis cur 1) (i64-vec-ref piv cur) i n
-        (if first par (fxxor par 1)) nil)))
-
-  ;; Computes exact permutation parity sign (+1 even, -1 odd) of piv[0..n-1] in O(n) time.
-  (def- perm-sign-loop ((piv &i64-vec) (vis !i64-vec) (i i64) (n i64) (par i64)) -> i64
+  ;; Computes exact permutation parity sign (+1 even, -1 odd) of piv[0..n-1] in O(n) time (pure self-tail, O(1) stack).
+  (def- perm-sign-loop ((piv &i64-vec) (vis !i64-vec) (i i64) (cur i64) (in-cyc bool) (first bool) (n i64) (par i64)) -> i64
     (cond
+      (in-cyc
+       (if (not (fx= (i64-vec-ref vis cur) 0))
+         (perm-sign-loop piv vis (fx+ i 1) 0 nil nil n par)
+         (perm-sign-loop piv (i64-vec-set vis cur 1) i (i64-vec-ref piv cur) t nil n
+                         (if first par (fxxor par 1)))))
       ((fx>= i n) (if (fx= par 0) 1 -1))
       ((not (fx= (i64-vec-ref vis i) 0))
-       (perm-sign-loop piv vis (fx+ i 1) n par))
-      (t (perm-cycle-loop piv vis i i n par t))))
+       (perm-sign-loop piv vis (fx+ i 1) 0 nil nil n par))
+      (t (perm-sign-loop piv vis i i t t n par))))
 
-  ;; Left-looking column LU loop keeping col, l-cols, u-cols, piv and used affine (zero redundant matrix copies).
+  ;; Left-looking column LU state machine (k < 0 = start col j, 0 <= k <= j = split U/L; pure self-tail, O(1) stack).
+  (def- lu-loop ((atr f64-vec) (col !f64-vec) (ucol !f64-vec) (l-cols (!vec f64-vec)) (u-cols (!vec f64-vec))
+                 (piv !i64-vec) (used !i64-vec) (k i64) (j i64) (n i64)) -> (res/Result LuRaw str)
+    (cond
+      ((fx< k 0)
+       (if (fx>= j n)
+         (let ((sgn (perm-sign-loop piv (i64-vec-make n 0) 0 0 nil nil n 0)))
+           (res/Ok (make-luraw n l-cols u-cols piv sgn)))
+         (let* (((col0 !f64-vec) (lc/copy-f64-into atr (fx* j n) (f64-vec-make n 0.0) 0 0 n))
+                ((col1 !f64-vec) (lu-apply-prev col0 l-cols piv 0 j))
+                (p (lu-find-pivot col1 used 0 n -1 0.0))
+                ((piv1 !i64-vec) (i64-vec-set piv j p))
+                ((used1 !i64-vec) (i64-vec-set used p 1)))
+           (lu-loop atr col1 (f64-vec-make n 0.0) l-cols u-cols piv1 used1 0 j n))))
+      ((fx<= k j)
+       (let* ((pr (i64-vec-ref piv k)) (v (f64-vec-ref col pr)))
+         (lu-loop atr (f64-vec-set col pr 0.0) (f64-vec-set ucol k v) l-cols u-cols piv used (fx+ k 1) j n)))
+      (t
+       (let ((pv (f64-vec-ref ucol j)))
+         (if (not (lc/f64-finite-p pv))
+           (res/Err "linalg: numeric overflow during LU factorization")
+           (let ((lcol (cond
+                         ((f64= pv 0.0) (f64-vec-make n 0.0))
+                         ((f64> (fabs pv) 1.0e-300) (flat-scale! col 0 0 n (f64/ 1.0 pv)))
+                         (t (flat-div! col 0 0 n pv)))))
+             (if (not (lc/f64-vec-all-finite-p lcol))
+               (res/Err "linalg: numeric overflow during LU factorization")
+               (lu-loop atr (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                        (vec-set l-cols j lcol) (vec-set u-cols j ucol) piv used -1 (fx+ j 1) n))))))))
+
+  ;; Left-looking column LU entrypoint preserving existing callers.
   (def- lu-col-loop ((atr f64-vec) (l-cols (!vec f64-vec)) (u-cols (!vec f64-vec))
                      (piv !i64-vec) (used !i64-vec) (j i64) (n i64)) -> (res/Result LuRaw str)
-    (if (fx>= j n)
-      (let ((sgn (perm-sign-loop piv (i64-vec-make n 0) 0 n 0)))
-        (res/Ok (make-luraw n l-cols u-cols piv sgn)))
-      (let* (((col0 !f64-vec) (lc/copy-f64-into atr (fx* j n) (f64-vec-make n 0.0) 0 0 n))
-             ((col1 !f64-vec) (lu-apply-prev col0 l-cols piv 0 j))
-             (p (lu-find-pivot col1 used 0 n -1 0.0))
-             ((piv1 !i64-vec) (i64-vec-set piv j p))
-             ((used1 !i64-vec) (i64-vec-set used p 1)))
-        (lu-split-and-next atr col1 (f64-vec-make n 0.0) l-cols u-cols piv1 used1 0 j n))))
+    (lu-loop atr (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) l-cols u-cols piv used -1 j n))
 
   ;; Runs validated left-looking column LU factorization on square matrix a.
   (def- lu-raw ((a lc/Matrix)) -> (res/Result LuRaw str)
@@ -882,58 +882,49 @@
           m
           (tql-find-split d e (fx+ m 1) n1)))))
 
-  ;; Chases one implicit QL Givens bulge from i = m-1 down to l, carrying cur = Q_col[i+1] in a parameter
-  ;; so each bulge step needs only 1 vec-ref + 1 affine vec-set instead of 2 each.
-  (def- tql-chase ((d !f64-vec) (e !f64-vec) (q-cols (!vec f64-vec)) (cur f64-vec)
-                   (i i64) (l i64) (m i64) (s f64) (c f64) (p f64) (g f64)
-                   (iter i64) (n i64)) -> (res/Result (pair f64-vec (vec f64-vec)) str)
-    (if (fx< i l)
-      (tql-outer-loop
-        (f64-vec-set d l (f64- (f64-vec-ref d l) p))
-        (f64-vec-set (f64-vec-set e l g) m 0.0)
-        (vec-set q-cols l cur) l (fx+ iter 1) n)
-      (let* ((ei (f64-vec-ref e i))
-             (f (f64* s ei))
-             (b (f64* c ei))
-             (r (lc/f64-hypot f g))
-             (i1 (fx+ i 1))
-             ((e1 !f64-vec) (f64-vec-set e i1 r)))
-        (if (f64= r 0.0)
-          (tql-outer-loop
-            (f64-vec-set d i1 (f64- (f64-vec-ref d i1) p))
-            (f64-vec-set e1 m 0.0)
-            (vec-set q-cols i1 cur) l (fx+ iter 1) n)
-          (let* ((ns (f64/ f r))
-                 (nc (f64/ g r))
-                 (g1 (f64- (f64-vec-ref d i1) p))
-                 (di (f64-vec-ref d i))
-                 (r2 (f64+ (f64* (f64- di g1) ns) (f64* 2.0 (f64* nc b))))
-                 (np (f64* ns r2))
-                 ((d1 !f64-vec) (f64-vec-set d i1 (f64+ g1 np)))
-                 (ng (f64- (f64* nc r2) b))
-                 (qi (vec-ref q-cols i))
-                 (nqi1 (f64-vec-axpy ns qi (f64-vec-scale cur nc)))
-                 (nqi (f64-vec-axpy (f64- 0.0 ns) cur (f64-vec-scale qi nc))))
-            (tql-chase d1 e1 (vec-set q-cols i1 nqi1) nqi (fx- i 1) l m ns nc np ng iter n))))))
+  ;; Pure self-tail-recursive implicit QL loop + bulge chase (chasing = t during chase; O(1) Wasm32 stack).
+  (def- tql-loop ((chasing bool) (d !f64-vec) (e !f64-vec) (q-cols (!vec f64-vec)) (cur f64-vec)
+                  (i i64) (l i64) (m i64) (s f64) (c f64) (p f64) (g f64)
+                  (iter i64) (n i64)) -> (res/Result (pair f64-vec (vec f64-vec)) str)
+    (cond
+      (chasing
+       (if (fx< i l)
+         (tql-loop nil (f64-vec-set d l (f64- (f64-vec-ref d l) p))
+                   (f64-vec-set (f64-vec-set e l g) m 0.0)
+                   (vec-set q-cols l cur) cur 0 l 0 0.0 0.0 0.0 0.0 (fx+ iter 1) n)
+         (let* ((ei (f64-vec-ref e i)) (f (f64* s ei)) (b (f64* c ei))
+                (r (lc/f64-hypot f g)) (i1 (fx+ i 1))
+                ((e1 !f64-vec) (f64-vec-set e i1 r)))
+           (if (f64= r 0.0)
+             (tql-loop nil (f64-vec-set d i1 (f64- (f64-vec-ref d i1) p))
+                       (f64-vec-set e1 m 0.0) (vec-set q-cols i1 cur) cur 0 l 0 0.0 0.0 0.0 0.0 (fx+ iter 1) n)
+             (let* ((ns (f64/ f r)) (nc (f64/ g r))
+                    (g1 (f64- (f64-vec-ref d i1) p)) (di (f64-vec-ref d i))
+                    (r2 (f64+ (f64* (f64- di g1) ns) (f64* 2.0 (f64* nc b))))
+                    (np (f64* ns r2))
+                    ((d1 !f64-vec) (f64-vec-set d i1 (f64+ g1 np)))
+                    (ng (f64- (f64* nc r2) b))
+                    (qi (vec-ref q-cols i))
+                    (nqi1 (f64-vec-axpy ns qi (f64-vec-scale cur nc)))
+                    (nqi (f64-vec-axpy (f64- 0.0 ns) cur (f64-vec-scale qi nc))))
+               (tql-loop t d1 e1 (vec-set q-cols i1 nqi1) nqi (fx- i 1) l m ns nc np ng iter n))))))
+      ((fx>= l n) (res/Ok (sort-val-cols d q-cols 0 n t)))
+      (t
+       (let ((nm (tql-find-split d e l (fx- n 1))))
+         (cond
+           ((fx= nm l) (tql-loop nil d e q-cols cur 0 (fx+ l 1) 0 0.0 0.0 0.0 0.0 0 n))
+           ((fx>= iter 80) (res/Err "linalg: sym-eig failed to converge"))
+           (t
+            (let* ((dl (f64-vec-ref d l)) (dl1 (f64-vec-ref d (fx+ l 1))) (el (f64-vec-ref e l))
+                   (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el))) (r0 (lc/f64-hypot g0 1.0))
+                   (ng (f64+ (f64- (f64-vec-ref d nm) dl) (f64/ el (f64+ g0 (lc/f64-copysign r0 g0)))))
+                   (qm (vec-ref q-cols nm)))
+              (tql-loop t d e q-cols qm (fx- nm 1) l nm 1.0 1.0 0.0 ng iter n))))))))
 
-  ;; Implicit QL outer loop threading affine d, e, q-cols with zero per-iteration cloning.
+  ;; Implicit QL outer entrypoint preserving existing callers.
   (def- tql-outer-loop ((d !f64-vec) (e !f64-vec) (q-cols (!vec f64-vec)) (l i64) (iter i64) (n i64))
     -> (res/Result (pair f64-vec (vec f64-vec)) str)
-    (if (fx>= l n)
-      (res/Ok (sort-val-cols d q-cols 0 n t))
-      (let ((m (tql-find-split d e l (fx- n 1))))
-        (cond
-          ((fx= m l) (tql-outer-loop d e q-cols (fx+ l 1) 0 n))
-          ((fx>= iter 80) (res/Err "linalg: sym-eig failed to converge"))
-          (t
-           (let* ((dl (f64-vec-ref d l))
-                  (dl1 (f64-vec-ref d (fx+ l 1)))
-                  (el (f64-vec-ref e l))
-                  (g0 (f64/ (f64- dl1 dl) (f64* 2.0 el)))
-                  (r0 (lc/f64-hypot g0 1.0))
-                  (g (f64+ (f64- (f64-vec-ref d m) dl) (f64/ el (f64+ g0 (lc/f64-copysign r0 g0)))))
-                  (qm (vec-ref q-cols m)))
-             (tql-chase d e q-cols qm (fx- m 1) l m 1.0 1.0 0.0 g iter n)))))))
+    (tql-loop nil d e q-cols (empty-f64v) 0 l 0 0.0 0.0 0.0 0.0 iter n))
 
   ;; Finds index in [j, n) with smallest (if asc-p) or largest (if not asc-p) value in borrowed vals.
   (def- find-extreme-idx ((vals &f64-vec) (j i64) (n i64) (asc-p bool) (best-i i64) (best-v f64)) -> i64
@@ -1032,62 +1023,59 @@
       (col-cos-scaled wp np wq nq (fx+ i 1) n
         (f64+ acc (f64* (f64/ (f64-vec-ref wp i) np) (f64/ (f64-vec-ref wq i) nq))))))
 
-  ;; Inner Jacobi loop with affine w-cols/v-cols (zero pointer-vec copies) and exact AVX2 column norms.
-  (def- jacobi-q-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
-                       (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
-                       (rot bool) (sw i64) (max-sw i64)) -> SvdResult
-    (if (fx>= q n)
-      (jacobi-sweep-p w-cols v-cols norms (fx+ p 1) m n rot sw max-sw)
-      (let* ((wq (vec-ref w-cols q))
-             (aqq (f64-vec-dot wq wq))
-             (use-raw (and (f64> app 1.0e-280) (f64> aqq 1.0e-280)))
-             (apq (if use-raw (f64-vec-dot wp wq) 0.0))
-             ;; Compute sqrt(app) * sqrt(aqq) instead of sqrt(app * aqq) to prevent overflow above 1e77.
-             (thresh (if use-raw (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq))) 0.0)))
-        (if use-raw
-          (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
-            (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
-            (jacobi-apply-rot w-cols v-cols norms wp wq (f64/ (f64- aqq app) (f64* 2.0 apq)) p q m n sw max-sw))
-          (let ((np (col-norm2 wp)) (nq (col-norm2 wq)))
-            (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
-              (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
-              (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
-                (if (not (f64> (fabs cpq) 1.0e-15))
-                  (jacobi-q-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
-                  (let ((tau (f64/ (f64- (f64/ nq np) (f64/ np nq)) (f64* 2.0 cpq))))
-                    (jacobi-apply-rot w-cols v-cols norms wp wq tau p q m n sw max-sw))))))))))
+  ;; Pure self-tail-recursive one-sided Jacobi SVD sweep loop (q < 0 starts column p; O(1) Wasm32 stack).
+  (def- jacobi-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
+                     (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
+                     (rot bool) (sw i64) (max-sw i64)) -> SvdResult
+    (cond
+      ((fx< q 0)
+       (if (fx>= p (fx- n 1))
+         (if (or (not rot) (fx>= (fx+ sw 1) max-sw))
+           (let (((s !f64-vec) (svd-exact-norms w-cols norms 0 n)))
+             (sort-svd-cols s w-cols v-cols 0 m n))
+           (jacobi-loop w-cols v-cols norms wp 0.0 0 -1 m n nil (fx+ sw 1) max-sw))
+         (let* ((wp0 (vec-ref w-cols p)) (app0 (f64-vec-dot wp0 wp0)))
+           (jacobi-loop w-cols v-cols norms wp0 app0 p (fx+ p 1) m n rot sw max-sw))))
+      ((fx>= q n)
+       (jacobi-loop w-cols v-cols norms wp app (fx+ p 1) -1 m n rot sw max-sw))
+      (t
+       (let* ((wq (vec-ref w-cols q))
+              (aqq (f64-vec-dot wq wq))
+              (use-raw (and (f64> app 1.0e-280) (f64> aqq 1.0e-280)))
+              (tau
+                (if use-raw
+                  (let* ((apq (f64-vec-dot wp wq))
+                         (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
+                    (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
+                      (f64/ 0.0 0.0)
+                      (f64/ (f64- aqq app) (f64* 2.0 apq))))
+                  (let ((np (col-norm2 wp)) (nq (col-norm2 wq)))
+                    (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
+                      (f64/ 0.0 0.0)
+                      (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
+                        (if (not (f64> (fabs cpq) 1.0e-15))
+                          (f64/ 0.0 0.0)
+                          (f64/ (f64- (f64/ nq np) (f64/ np nq)) (f64* 2.0 cpq)))))))))
+         (if (not (f64= tau tau))
+           (jacobi-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
+           (let* ((r (lc/f64-hypot 1.0 tau))
+                  (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                  (c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
+                  (s (f64* c tval))
+                  (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
+                  (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
+                  (npp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0))
+                  (vp (vec-ref v-cols p)) (vq (vec-ref v-cols q))
+                  (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c)))
+                  (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
+             (jacobi-loop (vec-set (vec-set w-cols p nwp) q nwq)
+                          (vec-set (vec-set v-cols p nvp) q nvq)
+                          norms nwp npp p (fx+ q 1) m n t sw max-sw)))))))
 
-  ;; Applies one Jacobi Givens rotation defined by tau to columns (p, q) of W and V and resumes jacobi-q-loop.
-  (def- jacobi-apply-rot ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
-                          (wp f64-vec) (wq f64-vec) (tau f64) (p i64) (q i64) (m i64) (n i64)
-                          (sw i64) (max-sw i64)) -> SvdResult
-    (let* ((r (lc/f64-hypot 1.0 tau))
-           (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-           (c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
-           (s (f64* c tval))
-           (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
-           (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
-           (npp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0))
-           (vp (vec-ref v-cols p))
-           (vq (vec-ref v-cols q))
-           (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c)))
-           (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
-      (jacobi-q-loop
-        (vec-set (vec-set w-cols p nwp) q nwq)
-        (vec-set (vec-set v-cols p nvp) q nvq)
-        norms
-        nwp npp p (fx+ q 1) m n t sw max-sw)))
-
-  ;; Runs cyclic Jacobi sweeps over 0 <= p < q < n, chaining directly into exact norm recompute, sort and U/Vt assembly.
+  ;; Cyclic Jacobi SVD sweep entrypoint preserving existing callers.
   (def- jacobi-sweep-p ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
                         (p i64) (m i64) (n i64) (rot bool) (sw i64) (max-sw i64)) -> SvdResult
-    (if (fx>= p (fx- n 1))
-      (if (or (not rot) (fx>= (fx+ sw 1) max-sw))
-        (let (((s !f64-vec) (svd-exact-norms w-cols norms 0 n)))
-          (sort-svd-cols s w-cols v-cols 0 m n))
-        (jacobi-sweep-p w-cols v-cols norms 0 m n nil (fx+ sw 1) max-sw))
-      (let* ((wp (vec-ref w-cols p)) (app (f64-vec-dot wp wp)))
-        (jacobi-q-loop w-cols v-cols norms wp app p (fx+ p 1) m n rot sw max-sw))))
+    (jacobi-loop w-cols v-cols norms (empty-f64v) 0.0 p -1 m n rot sw max-sw))
 
   ;; Computes exact Euclidean singular values s[j] = ||W_j||_2 into norms in place after Jacobi convergence.
   (def- svd-exact-norms ((w-cols (&vec f64-vec)) (dst !f64-vec) (j i64) (n i64)) -> !f64-vec

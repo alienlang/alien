@@ -825,26 +825,24 @@
   (def- line-err ((what str) (ln i64)) -> str
     (cat "diff: " what " at patch line " (str ln)))
 
-  ;; Applies a "\ No newline at end of file" marker to the last parsed line: strips its newline and records which
-  ;; file sides it ends.
-  (def- apply-marker ((s str) (e i64) (ln i64) (ol i64) (nl i64) (oe bool) (ne bool) (acc (list HLine)))
-                      -> (res/Result PBody str)
+  ;; Applies a "\ No newline at end of file" marker to the last parsed line, returning (values ok err oe1 ne1 acc1).
+  (def- apply-marker ((ln i64) (oe bool) (ne bool) (acc (list HLine))) -> (values bool str bool bool (list HLine))
     (if (null acc)
-      (res/Err (line-err "no-newline marker without a line" ln))
+      (values nil (line-err "no-newline marker without a line" ln) oe ne acc)
       (let* ((hl (car acc))
              (tx (hline-text hl))
              (n (len tx)))
         (cond
           ((or (fx= n 0) (not (fx= (byte tx (fx- n 1)) 10)))
-           (res/Err (line-err "repeated no-newline marker" ln)))
+           (values nil (line-err "repeated no-newline marker" ln) oe ne acc))
           ((fx= n 1)
-           (res/Err (line-err "no-newline marker on an empty line" ln)))
+           (values nil (line-err "no-newline marker on an empty line" ln) oe ne acc))
           (t
            (let ((cut (sub tx 0 (fx- n 1))))
              (match hl
-               ((HCtx _x) (parse-body s e (fx+ ln 1) ol nl t t (cons (HCtx cut) (cdr acc))))
-               ((HDel _x) (parse-body s e (fx+ ln 1) ol nl t ne (cons (HDel cut) (cdr acc))))
-               ((HAdd _x) (parse-body s e (fx+ ln 1) ol nl oe t (cons (HAdd cut) (cdr acc)))))))))))
+               ((HCtx _x) (values t "" t t (cons (HCtx cut) (cdr acc))))
+               ((HDel _x) (values t "" t ne (cons (HDel cut) (cdr acc))))
+               ((HAdd _x) (values t "" oe t (cons (HAdd cut) (cdr acc)))))))))))
 
   ;; Parses hunk body lines from offset i until ol old and nl new lines are read (plus a trailing marker); oe and ne
   ;; are set once a line without newline ended the old or new file, after which that side takes no more lines.
@@ -862,7 +860,8 @@
              (case (byte s i)
                (92
                 (if (and (fx= (byte s (fx+ i 1)) 32) (fx< (fx+ i 2) (fx- e 1)))
-                  (apply-marker s e ln ol nl oe ne acc)
+                  (bind (ok err oe1 ne1 acc1) (apply-marker ln oe ne acc)
+                    (if ok (parse-body s e (fx+ ln 1) ol nl oe1 ne1 acc1) (res/Err err)))
                   (res/Err (line-err "malformed no-newline marker" ln))))
                ((32 10)
                 (if (and (fx> ol 0) (fx> nl 0) (not oe) (not ne))
@@ -879,39 +878,44 @@
                   (res/Err (line-err "added line does not fit the hunk" ln))))
                (else (res/Err (line-err "malformed hunk line" ln))))))))))
 
-  ;; Parses the "@@ -os,oc +ns,nc @@heading" line at offset i and its body, then the hunks after it; po and pn are
-  ;; the old and new line indexes reached so far, so hunks must not overlap or go backwards.
-  (def- parse-hunk ((s str) (i i64) (ln i64) (po i64) (pn i64) (acc (list Hunk))) -> (res/Result (list Hunk) str)
+  ;; Parses one "@@ -os,oc +ns,nc @@heading" line at offset i and its body, returning (values ok err hunk next ln po1 pn1 eof).
+  (def- parse-one-hunk ((s str) (i i64) (ln i64) (po i64) (pn i64))
+    -> (values bool str (? Hunk) i64 i64 i64 i64 bool)
     (let ((e (line-next s i)))
       (if (fx< e 0)
-        (res/Err (line-err "patch ends without a newline" ln))
+        (values nil (line-err "patch ends without a newline" ln) nil 0 0 0 0 nil)
         (bind ((os i64) (i1 i64)) (parse-num s (fx+ i 4))
           (bind ((oc i64) (i2 i64)) (parse-count s i1)
             (if (not (string-eq-at s i2 " +"))
-              (res/Err (line-err "malformed hunk header" ln))
+              (values nil (line-err "malformed hunk header" ln) nil 0 0 0 0 nil)
               (bind ((ns i64) (i3 i64)) (parse-num s (fx+ i2 2))
                 (bind ((nc i64) (i4 i64)) (parse-count s i3)
                   (let ((oi (if (fx= oc 0) os (fx- os 1)))
                         (ni (if (fx= nc 0) ns (fx- ns 1))))
                     (cond
                       ((or (fx< os 0) (fx< oc 0) (fx< ns 0) (fx< nc 0) (not (string-eq-at s i4 " @@")) (fx> (fx+ i4 3) (fx- e 1)))
-                       (res/Err (line-err "malformed hunk header" ln)))
-                      ((and (fx= oc 0) (fx= nc 0)) (res/Err (line-err "empty hunk" ln)))
-                      ((or (fx< oi 0) (fx< ni 0)) (res/Err (line-err "hunk starts at line 0" ln)))
-                      ((or (fx< oi po) (fx< ni pn)) (res/Err (line-err "hunks overlap or are out of order" ln)))
+                       (values nil (line-err "malformed hunk header" ln) nil 0 0 0 0 nil))
+                      ((and (fx= oc 0) (fx= nc 0)) (values nil (line-err "empty hunk" ln) nil 0 0 0 0 nil))
+                      ((or (fx< oi 0) (fx< ni 0)) (values nil (line-err "hunk starts at line 0" ln) nil 0 0 0 0 nil))
+                      ((or (fx< oi po) (fx< ni pn)) (values nil (line-err "hunks overlap or are out of order" ln) nil 0 0 0 0 nil))
                       (t
-                       (ok-let ((pb (parse-body s e (fx+ ln 1) oc nc nil nil nil)))
-                         (parse-hunks s (pbody-next pb) (pbody-ln pb) (fx+ oi oc) (fx+ ni nc)
-                                      (or (pbody-oe pb) (pbody-ne pb))
-                                      (cons (make-hunk os oc ns nc (sub s (fx+ i4 3) (fx- e 1)) (pbody-lines pb)) acc))))))))))))))
+                       (match (parse-body s e (fx+ ln 1) oc nc nil nil nil)
+                         ((res/Err err) (values nil err nil 0 0 0 0 nil))
+                         ((res/Ok pb)
+                          (values t "" (make-hunk os oc ns nc (sub s (fx+ i4 3) (fx- e 1)) (pbody-lines pb))
+                                  (pbody-next pb) (pbody-ln pb) (fx+ oi oc) (fx+ ni nc)
+                                  (or (pbody-oe pb) (pbody-ne pb))))))))))))))))
 
-  ;; Parses the hunks from offset i to the end of the text; eof is set once a hunk ended a file.
+  ;; Parses the hunks from offset i to the end of the text; eof is set once a hunk ended a file (self-tail-recursive).
   (def- parse-hunks ((s str) (i i64) (ln i64) (po i64) (pn i64) (eof bool) (acc (list Hunk)))
                      -> (res/Result (list Hunk) str)
     (cond
       ((fx>= i (len s)) (res/Ok (reverse acc)))
       ((string-eq-at s i "@@ -")
-       (if eof (res/Err (line-err "hunk after the end of a file" ln)) (parse-hunk s i ln po pn acc)))
+       (if eof
+         (res/Err (line-err "hunk after the end of a file" ln))
+         (bind (ok err hk nx nln po1 pn1 eof1) (parse-one-hunk s i ln po pn)
+           (if (or (not ok) (null hk)) (res/Err err) (parse-hunks s nx nln po1 pn1 eof1 (cons hk acc))))))
       ((string-eq-at s i "--- ") (res/Err (line-err "second file header (multi-file patches are not supported)" ln)))
       (t (res/Err (line-err "unexpected text after hunk" ln)))))
 
@@ -982,22 +986,26 @@
             (ap-check-body text offs nlines (cdr hl) rev hno (fx+ k 1) (fx+ n 1)
               (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo)))
            (t (values nil 0 0 0 nil nil (hunk-err hno "context does not match" k)))))
-        ((HDel tx) (ap-check-line text offs nlines (cdr hl) rev hno k n total cap lo bo tx (not rev)))
-        ((HAdd tx) (ap-check-line text offs nlines (cdr hl) rev hno k n total cap lo bo tx rev)))))
-
-  ;; Pass 1 check of one removed or added hunk line.
-  (def- ap-check-line ((text str) (offs i64-vec) (nlines i64) (hl (list HLine)) (rev bool) (hno i64) (k i64) (n i64)
-                       (total i64) (cap i64) (lo bool) (bo bool) (tx str) (src bool))
-                      -> (values bool i64 i64 i64 bool bool str)
-    (cond
-      ((not (valid-line-p tx)) (values nil 0 0 0 nil nil "diff: invalid hunk line text"))
-      (src
-       (if (src-line-eq? text offs nlines k tx)
-         (ap-check-body text offs nlines hl rev hno (fx+ k 1) n total cap lo bo)
-         (values nil 0 0 0 nil nil (hunk-err hno "removed line does not match" k))))
-      (t
-       (ap-check-body text offs nlines hl rev hno k (fx+ n 1)
-         (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo)))))
+        ((HDel tx)
+         (cond
+           ((not (valid-line-p tx)) (values nil 0 0 0 nil nil "diff: invalid hunk line text"))
+           ((not rev)
+            (if (src-line-eq? text offs nlines k tx)
+              (ap-check-body text offs nlines (cdr hl) rev hno (fx+ k 1) n total cap lo bo)
+              (values nil 0 0 0 nil nil (hunk-err hno "removed line does not match" k))))
+           (t
+            (ap-check-body text offs nlines (cdr hl) rev hno k (fx+ n 1)
+              (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo)))))
+        ((HAdd tx)
+         (cond
+           ((not (valid-line-p tx)) (values nil 0 0 0 nil nil "diff: invalid hunk line text"))
+           (rev
+            (if (src-line-eq? text offs nlines k tx)
+              (ap-check-body text offs nlines (cdr hl) rev hno (fx+ k 1) n total cap lo bo)
+              (values nil 0 0 0 nil nil (hunk-err hno "removed line does not match" k))))
+           (t
+            (ap-check-body text offs nlines (cdr hl) rev hno k (fx+ n 1)
+              (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo))))))))
 
   ;; Pass 1 over all hunks: validates headers/body/counts and computes exact output size in O(1) per unchanged span.
   (def- ap-check-hunks ((text str) (offs i64-vec) (nlines i64) (hs (list Hunk)) (rev bool) (hno i64) (pos i64) (outn i64)

@@ -69,6 +69,7 @@ typedef struct {
     uint32_t tamper_dup_secret;
     uint32_t m5_test_mode;           /* 0=normal, 1=K8 M5c recovery BCB-RESET, 2=K9 M5c AOSPV2 rollover */
     uint8_t  m5_reimage_b[128];      /* K8 Slot-B re-image AOSC fixture (flags=4, active=1, Slot B PENDING tries=1) */
+    uint32_t use_tpm_nv_floor;       /* 1=K11 guest reads CTR-BOOT (0x01400001) directly over CRB MMIO into Root 3 */
 } BootMedia;
 
 /* Low-level COM1 serial output (0x3F8) */
@@ -279,8 +280,32 @@ void stage1_main(uint64_t media_phys) {
         return;
     }
 
-    /* Step 3: Formal Root 3 release admission via compiled Alien leaf s1_ba_release_admit */
+    /* Step 3: Formal Root 3 release admission via compiled Alien leaf s1_ba_release_admit.
+     * In K11 (use_tpm_nv_floor == 1), the bare-metal guest itself reads CTR-BOOT (0x01400001) directly from
+     * live libtpms over CRB MMIO (0xFED40000), ignoring untrusted BootMedia floor_svn, and retires CRB immediately. */
     for (int i = 0; i < 18; i++) wr_le64(admit_args + i * 8, (uint64_t)bm->release_admit_args[i]);
+    if (bm->use_tpm_nv_floor != 0u) {
+        for (int i = 0; i < 35; i++) tpm_cmd[i] = 0;
+        wr_be16(tpm_cmd + 0, 0x8002u);        /* TPM_ST_SESSIONS */
+        wr_be32(tpm_cmd + 2, 35u);
+        wr_be32(tpm_cmd + 6, 0x0000014Eu);    /* TPM_CC_NV_Read */
+        wr_be32(tpm_cmd + 10, 0x40000001u);   /* TPM_RH_OWNER */
+        wr_be32(tpm_cmd + 14, 0x01400001u);   /* CTR-BOOT NV index */
+        wr_be32(tpm_cmd + 18, 9u);            /* authSize */
+        wr_be32(tpm_cmd + 22, 0x40000009u);   /* TPM_RS_PW */
+        wr_be16(tpm_cmd + 31, 8u);            /* size = 8 */
+        wr_be16(tpm_cmd + 33, 0u);            /* offset = 0 */
+        uint32_t nv_rlen = 0;
+        int nv_rc = crb_xchg(tpm_cmd, 35u, tpm_rsp, 512u, &nv_rlen);
+        (void)tpm_retire_buffers(CRB_DATA_BUF, CRB_DATA_LEN);
+        if (nv_rc != 0 || nv_rlen < 24u || ((uint16_t)tpm_rsp[14] << 8 | tpm_rsp[15]) != 8u) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=NV_READ_FAIL\n");
+            return;
+        }
+        uint64_t nv_floor = 0;
+        for (int i = 0; i < 8; i++) nv_floor = (nv_floor << 8) | tpm_rsp[16 + i];
+        wr_le64(admit_args + 10 * 8, nv_floor);
+    }
     if (s1_ba_release_admit(admit_args, 144) != 1) {
         fail_retire_and_report("BPK_KVM_STAGE1 status=DENY_ROLLBACK\n");
         return;

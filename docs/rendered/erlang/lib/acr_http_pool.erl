@@ -2479,10 +2479,7 @@ pool_dispatch(Pool, Scheme, Origin, Host, Auth, Port, Method, Path, Headers, Bod
         true -> Path;
         false -> "/"
     end,
-    Tmo = case (TimeoutMs > 0) of
-        true -> TimeoutMs;
-        false -> httppoolopts_request_timeout_ms(httppool_opts(Pool))
-    end,
+    Tmo = clamp_pos(TimeoutMs, httppoolopts_request_timeout_ms(httppool_opts(Pool)), 1, 86400000),
     DeadlineNs = al_wrap((acr_net:acr_monotonic_ns() + al_wrap((Tmo * 1000000)))),
     case (not (al_truthy(acr_http_parse:http_token_range_p(Method, 0, al_len(Method))) andalso
         al_truthy(acr_http_parse:wire_atom_p(ReqPath)) andalso
@@ -2749,15 +2746,13 @@ httppoolrespex_with_head_bytes(Rec, Val) -> Rec#httppoolrespex{head_bytes = Val}
 httppoolrespex_body(#httppoolrespex{body = Val}) -> Val.
 httppoolrespex_with_body(Rec, Val) -> Rec#httppoolrespex{body = Val}.
 
-%% Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+%% Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+%% 16 MiB body cap, reuse allowed.
 % !caps: !io
 % -spec http_pool_req_opts_default(integer()) -> httppoolreqopts().
 http_pool_req_opts_default(TimeoutMs) ->
     make_httppoolreqopts(
-        al_wrap((acr_net:acr_monotonic_ns() + al_wrap((case (TimeoutMs > 0) of
-            true -> TimeoutMs;
-            false -> 10000
-        end * 1000000)))),
+        al_wrap((acr_net:acr_monotonic_ns() + al_wrap((clamp_pos(TimeoutMs, 10000, 1, 86400000) * 1000000)))),
         65536,
         16777216,
         nil

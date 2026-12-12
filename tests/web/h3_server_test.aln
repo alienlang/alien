@@ -104,6 +104,12 @@
       (is-err (h3s/h3-validate-fields (list (cons ":authority" "user@a.test")) t)))
     (check "invalid :authority slash rejected"
       (is-err (h3s/h3-validate-fields (list (cons ":authority" "a.test/x")) t)))
+    (check "invalid :authority colonless ipv6 [.] rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":authority" "[.]")) t)))
+    (check "invalid :authority colonless ipv6 [1234] rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":authority" "[1234]")) t)))
+    (check "invalid :authority leading-zero port rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":authority" "a.test:00443")) t)))
     (check "CRLF injection rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\r\nset-cookie: a=1")) t)))
     (check "bare LF rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\nx")) t)))
     (check "NUL rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" (cat "ok" (bytes-byte 0)))) t)))

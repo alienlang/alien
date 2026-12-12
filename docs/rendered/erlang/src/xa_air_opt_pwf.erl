@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 266 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 268 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_imm_p/2, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_bump/2, xa_air_pwf_use_stk/2, xa_air_pwf_use_insts/4, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_def_of/3, xa_air_pwf_irr_stk/3, xa_air_pwf_edges/3, xa_air_pwf_add_preds/3, xa_air_pwf_sw_edges/2, xa_air_pwf_sw_ops/4, xa_air_pwf_sw_in_p/1, xa_air_pwf_one_sw_p/2, xa_air_pwf_sw_irr/4, xa_air_pwf_cfg/6, xa_air_pwf_irr_insts/5, xa_air_pwf_sole_pred/2, xa_air_pwf_br_cond/2, xa_air_pwf_sb_check_p/3, xa_air_pwf_guard_p/6, xa_air_pwf_fail_kind/4, xa_air_pwf_skip_op_p/1, xa_air_pwf_skip_insts_ok_p/5, xa_air_pwf_local_uses/3, xa_air_pwf_skip_ok_p/4, xa_air_pwf_site_h/9, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_safe_inst_ro_p/2, xa_air_pwf_ro_insts_p/3, xa_air_pwf_ro_blks_p/3, xa_air_pwf_ro_fns/2, xa_air_pwf_xfer/5, xa_air_pwf_kill/2, xa_air_pwf_edge_st/3, xa_air_pwf_edge_sts/4, xa_air_pwf_all_same_p/3, xa_air_pwf_meet_keys/4, xa_air_pwf_arg_proof/3, xa_air_pwf_param_mode/6, xa_air_pwf_flag_args/5, xa_air_pwf_ekey/2, xa_air_pwf_fresh/2, xa_air_pwf_hdr_mode/2, xa_air_pwf_join_params/8, xa_air_pwf_new_flag/6, xa_air_pwf_join_vals/7, xa_air_pwf_cand_keys/3, xa_air_pwf_cand_add/3, xa_air_pwf_join/7, xa_air_pwf_outer_keys/4, xa_air_pwf_def_blks/4, xa_air_pwf_def_params/3, xa_air_pwf_def_insts/4, xa_air_pwf_pred_blks/3, xa_air_pwf_edge_srcs/2, xa_air_pwf_dom_info/4, xa_air_pwf_retreat_p/3, xa_air_pwf_unreach_p/2, xa_air_pwf_barrier_p/5, xa_air_pwf_carry_ok_p/5, xa_air_pwf_latches/4, xa_air_pwf_succ_map/3, xa_air_pwf_succ_add/3, xa_air_pwf_avoid_p/6, xa_air_pwf_site_hs/2, xa_air_pwf_set_of/2, xa_air_pwf_disp_in_p/2, xa_air_pwf_versioned_p/3, xa_air_pwf_every_hdrs/7, xa_air_pwf_walk/12, xa_air_pwf_decide/3, xa_air_pwf_wsite/2, xa_air_pwf_flag_map/2, xa_air_pwf_dec_flags/2, xa_air_pwf_arg_flags/2, xa_air_pwf_need/3, xa_air_pwf_bflags/3, xa_air_pwf_assoc/2, xa_air_pwf_rec_args/3, xa_air_pwf_ref_args/5, xa_air_pwf_rw_block/5, xa_air_pwf_carry_attrs/2, xa_air_pwf_flag_params/2, xa_air_pwf_rw_blocks/7, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_rw_site/5, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_walks/8, xa_air_pwf_sanitize/3, xa_air_pwf_sanitize_args/3, xa_air_pwf_run/4, xa_air_pwf_any_elim_p/1, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_entry_loop_p/4, xa_air_pwf_names_blk_p/2, xa_air_pwf_carry_map/5, xa_air_pwf_carry_add/2, xa_air_pwf_carry_names/2, xa_air_pwf_carry_idx/4, xa_air_pwf_drop_idx/4, xa_air_pwf_uncarry_targs/3, xa_air_pwf_uncarry_test/3, xa_air_pwf_uncarry_blocks/6, xa_air_pwf_zero_subst/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_site_p/1, xa_air_sbf_any_p/4, xa_air_sbf_alias_ops/1, xa_air_sbf_names_p/2, xa_air_sbf_in_p/2, xa_air_sbf_pkey/2, xa_air_sbf_add/3, xa_air_sbf_blkref_p/1, xa_air_sbf_use_stk/6, xa_air_sbf_vars/2, xa_air_sbf_arg_uses/6, xa_air_sbf_term_uses/5, xa_air_sbf_param_defs/4, xa_air_sbf_scan_insts/5, xa_air_sbf_scan/5, xa_air_sbf_def_links/2, xa_air_sbf_use_links/4, xa_air_sbf_class/6, xa_air_sbf_borrow_args_ok_p/4, xa_air_sbf_borrow_call_p/2, xa_air_sbf_escape_p/2, xa_air_sbf_any_escape_p/2, xa_air_sbf_use_in_p/3, xa_air_sbf_unseen/3, xa_air_sbf_mark/2, xa_air_sbf_reach_p/5, xa_air_sbf_live_after_p/6, xa_air_sbf_members_ok_p/6, xa_air_sbf_succ/6, xa_air_sbf_handlers/4, xa_air_sbf_demote/7, xa_air_sbf_rw_insts/6, xa_air_sbf_rw_blocks/5, xa_air_sbf_fn/1, xa_air_pwf_memo_occ_args/6, xa_air_pwf_memo_occ_ops/5, xa_air_pwf_memo_occ_insts/6, xa_air_pwf_memo_occ/5, xa_air_pwf_memo_group/2, xa_air_pwf_memo_ppos/3, xa_air_pwf_memo_bits_of_p/2, xa_air_pwf_memo_classify/6, xa_air_pwf_memo_raw_pos/5, xa_air_pwf_memo_pairs_ok_p/8, xa_air_pwf_memo_pairs_ops_p/6, xa_air_pwf_memo_test_pos/8, xa_air_pwf_memo_eq7_p/5, xa_air_pwf_memo_arms/9, xa_air_pwf_memo_join_p/8, xa_air_pwf_memo_same_args/6, xa_air_pwf_memo_only_p/5, xa_air_pwf_memo_blks/2, xa_air_pwf_memo_live_p/6, xa_air_pwf_memo_sole_pred_p/2, xa_air_pwf_memo_cand/9, xa_air_pwf_memo_plan/8, xa_air_pwf_memo_add/2, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_rw_args/4, xa_air_pwf_memo_rw_op/3, xa_air_pwf_memo_rw_ops/4, xa_air_pwf_memo_apply/7, xa_air_pwf_memo_names/2, xa_air_pwf_memo_run/6, xa_air_pwf_gc_tainted_opnd_p/2, xa_air_pwf_gc_any_tainted_p/2, xa_air_pwf_gc_raw_ty_p/1, xa_air_pwf_gc_low_imm_p/1, xa_air_pwf_gc_taints_p/5, xa_air_pwf_gc_taint_dsts/2, xa_air_pwf_gc_taint_insts/6, xa_air_pwf_gc_taint_params/3, xa_air_pwf_gc_taint_edges/4, xa_air_pwf_gc_np_insts/4, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint_blks/7, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_exposed_ops/4, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_ubdb/7, xa_air_pwf_gc_minus/3, xa_air_pwf_gc_out/3, xa_air_pwf_gc_top/5, xa_air_pwf_gc_live_round/6, xa_air_pwf_gc_param_set/2, xa_air_pwf_gc_live_fix/5, xa_air_pwf_gc_ubdm/4, xa_air_pwf_gc_unsafe_set/6, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_opt_kd_st_src/0, xa_air_opt_kd_selftest/0]).
+-export([xa_air_pwf_rt_kind/1, xa_air_pwf_subtag/1, xa_air_pwf_op/1, xa_air_pwf_dst/1, xa_air_pwf_var/1, xa_air_pwf_imm_p/2, xa_air_pwf_safe_op_p/1, xa_air_pwf_safe_inst_p/1, xa_air_pwf_bump/2, xa_air_pwf_use_stk/2, xa_air_pwf_use_insts/4, xa_air_pwf_uses/4, xa_air_pwf_defs/6, xa_air_pwf_def_of/3, xa_air_pwf_irr_stk/3, xa_air_pwf_edges/3, xa_air_pwf_add_preds/3, xa_air_pwf_sw_edges/2, xa_air_pwf_sw_ops/4, xa_air_pwf_sw_in_p/1, xa_air_pwf_one_sw_p/2, xa_air_pwf_sw_irr/4, xa_air_pwf_cfg/6, xa_air_pwf_irr_insts/5, xa_air_pwf_sole_pred/2, xa_air_pwf_br_cond/2, xa_air_pwf_sb_check_p/3, xa_air_pwf_guard_p/6, xa_air_pwf_fail_kind/4, xa_air_pwf_skip_op_p/1, xa_air_pwf_skip_insts_ok_p/5, xa_air_pwf_local_uses/3, xa_air_pwf_skip_ok_p/4, xa_air_pwf_site_h/9, xa_air_pwf_site/6, xa_air_pwf_sites/8, xa_air_pwf_any_probe_p/3, xa_air_pwf_safe_inst_ro_p/2, xa_air_pwf_ro_insts_p/3, xa_air_pwf_ro_blks_p/3, xa_air_pwf_ro_fns/2, xa_air_pwf_xfer/5, xa_air_pwf_kill/2, xa_air_pwf_edge_st/3, xa_air_pwf_edge_sts/4, xa_air_pwf_all_same_p/3, xa_air_pwf_meet_keys/4, xa_air_pwf_arg_proof/3, xa_air_pwf_param_mode/6, xa_air_pwf_flag_args/5, xa_air_pwf_ekey/2, xa_air_pwf_fresh/2, xa_air_pwf_hdr_mode/2, xa_air_pwf_join_params/8, xa_air_pwf_new_flag/6, xa_air_pwf_join_vals/7, xa_air_pwf_cand_keys/3, xa_air_pwf_cand_add/3, xa_air_pwf_join/7, xa_air_pwf_outer_keys/4, xa_air_pwf_def_blks/4, xa_air_pwf_def_params/3, xa_air_pwf_def_insts/4, xa_air_pwf_pred_blks/3, xa_air_pwf_edge_srcs/2, xa_air_pwf_dom_info/4, xa_air_pwf_retreat_p/3, xa_air_pwf_unreach_p/2, xa_air_pwf_barrier_p/5, xa_air_pwf_carry_ok_p/5, xa_air_pwf_latches/4, xa_air_pwf_succ_map/3, xa_air_pwf_succ_add/3, xa_air_pwf_avoid_p/6, xa_air_pwf_site_hs/2, xa_air_pwf_set_of/2, xa_air_pwf_disp_in_p/2, xa_air_pwf_versioned_p/3, xa_air_pwf_every_hdrs/7, xa_air_pwf_walk/12, xa_air_pwf_decide/3, xa_air_pwf_wsite/2, xa_air_pwf_flag_map/2, xa_air_pwf_dec_flags/2, xa_air_pwf_arg_flags/2, xa_air_pwf_need/3, xa_air_pwf_bflags/3, xa_air_pwf_assoc/2, xa_air_pwf_rec_args/3, xa_air_pwf_ref_args/5, xa_air_pwf_rw_block/5, xa_air_pwf_carry_attrs/2, xa_air_pwf_flag_params/2, xa_air_pwf_rw_blocks/7, xa_air_pwf_take/5, xa_air_pwf_sb_tail/3, xa_air_pwf_mark_cold/1, xa_air_pwf_cold_ids/3, xa_air_pwf_rw_site/5, xa_air_pwf_rw_sites/7, xa_air_pwf_assemble/6, xa_air_pwf_walks/8, xa_air_pwf_sanitize/3, xa_air_pwf_sanitize_args/3, xa_air_pwf_run/4, xa_air_pwf_any_elim_p/1, xa_air_opt_pwf_fn_ro/2, xa_air_opt_pwf_fn/1, xa_air_pwf_entry_loop_p/4, xa_air_pwf_names_blk_p/2, xa_air_pwf_carry_map/5, xa_air_pwf_carry_add/2, xa_air_pwf_carry_names/2, xa_air_pwf_carry_idx/4, xa_air_pwf_drop_idx/4, xa_air_pwf_uncarry_targs/3, xa_air_pwf_uncarry_test/3, xa_air_pwf_uncarry_blocks/6, xa_air_pwf_zero_subst/2, xa_air_pwf_uncarry_fn/1, xa_air_sbf_site_p/1, xa_air_sbf_any_p/4, xa_air_sbf_alias_ops/1, xa_air_sbf_names_p/2, xa_air_sbf_in_p/2, xa_air_sbf_pkey/2, xa_air_sbf_add/3, xa_air_sbf_blkref_p/1, xa_air_sbf_use_stk/6, xa_air_sbf_vars/2, xa_air_sbf_arg_uses/6, xa_air_sbf_term_uses/5, xa_air_sbf_param_defs/4, xa_air_sbf_scan_insts/5, xa_air_sbf_scan/5, xa_air_sbf_def_links/2, xa_air_sbf_use_links/4, xa_air_sbf_class/6, xa_air_sbf_borrow_args_ok_p/4, xa_air_sbf_borrow_call_p/2, xa_air_sbf_escape_p/2, xa_air_sbf_any_escape_p/2, xa_air_sbf_use_in_p/3, xa_air_sbf_unseen/3, xa_air_sbf_mark/2, xa_air_sbf_reach_p/5, xa_air_sbf_live_after_p/6, xa_air_sbf_members_ok_p/6, xa_air_sbf_succ/6, xa_air_sbf_handlers/4, xa_air_sbf_demote/7, xa_air_sbf_rw_insts/6, xa_air_sbf_rw_blocks/5, xa_air_sbf_fn/1, xa_air_pwf_memo_occ_args/6, xa_air_pwf_memo_occ_ops/5, xa_air_pwf_memo_occ_insts/6, xa_air_pwf_memo_occ/5, xa_air_pwf_memo_group/2, xa_air_pwf_memo_ppos/3, xa_air_pwf_memo_bits_of_p/2, xa_air_pwf_memo_classify/6, xa_air_pwf_memo_raw_pos/5, xa_air_pwf_memo_pairs_ok_p/8, xa_air_pwf_memo_pairs_ops_p/6, xa_air_pwf_memo_test_pos/8, xa_air_pwf_memo_eq7_p/5, xa_air_pwf_memo_arms/9, xa_air_pwf_memo_join_p/8, xa_air_pwf_memo_same_args/6, xa_air_pwf_memo_only_p/5, xa_air_pwf_memo_blks/2, xa_air_pwf_memo_live_p/6, xa_air_pwf_memo_sole_pred_p/2, xa_air_pwf_memo_cand/9, xa_air_pwf_memo_plan/8, xa_air_pwf_memo_add/2, xa_air_pwf_memo_set_nth/5, xa_air_pwf_memo_rw_args/4, xa_air_pwf_memo_rw_op/3, xa_air_pwf_memo_rw_ops/4, xa_air_pwf_memo_apply/7, xa_air_pwf_memo_names/2, xa_air_pwf_memo_run/6, xa_air_pwf_gc_tainted_opnd_p/2, xa_air_pwf_gc_any_tainted_p/2, xa_air_pwf_gc_raw_ty_p/1, xa_air_pwf_gc_low_imm_p/1, xa_air_pwf_gc_taints_p/5, xa_air_pwf_gc_taint_dsts/2, xa_air_pwf_gc_taint_insts/6, xa_air_pwf_gc_taint_params/3, xa_air_pwf_gc_taint_edges/4, xa_air_pwf_gc_np_insts/4, xa_air_pwf_gc_np_blks/4, xa_air_pwf_gc_taint_blks/7, xa_air_pwf_gc_taint/6, xa_air_pwf_gc_exposed_ops/4, xa_air_pwf_gc_def_dsts/2, xa_air_pwf_gc_ubdb/7, xa_air_pwf_gc_minus/3, xa_air_pwf_gc_out/3, xa_air_pwf_gc_top/5, xa_air_pwf_gc_live_round/6, xa_air_pwf_gc_param_set/2, xa_air_pwf_gc_live_fix/5, xa_air_pwf_gc_ubdm/4, xa_air_pwf_gc_unsafe_set/6, xa_air_pwf_gc_unsafe/4, xa_air_opt_l_dp_srng_binop/3, xa_air_opt_l_dp_bind_params/4, xa_air_opt_l_dp_loop_srng/5, xa_air_l_tag_mod_locals/4, xa_air_opt_kd_collect_seeds/2, xa_air_opt_kd_apply_one/2, xa_air_opt_kd_mod_pass/2, xa_air_opt_kd_st_src/0, xa_air_opt_kd_selftest/0]).
 
 %% Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
 xa_air_pwf_rt_kind(Rtn) ->
@@ -932,24 +932,10 @@ xa_air_pwf_ro_blks_p(Blocks, B, Nb) ->
             end
     end.
 
+%% Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 xa_air_pwf_ro_fns(Fns, Acc) ->
-    case (Fns =:= nil orelse Fns =:= []) of
-        true -> Acc;
-        false ->
-            Fn = al_car(Fns),
-            Blks = xa_air_fn_blocks(Fn),
-            Nb = case (is_tuple(Blks) andalso element(1, Blks) =:= al_vec) of
-                true -> al_len(Blks);
-                false -> 0
-            end,
-            xa_air_pwf_ro_fns(
-                al_cdr(Fns),
-                case ((Nb > 0) andalso al_truthy(xa_air_pwf_ro_blks_p(Blks, 0, Nb))) of
-                    true -> al_put(Acc, xa_air_fn_name(Fn), true);
-                    false -> Acc
-                end
-            )
-    end.
+    _ = Acc,
+    xa_air_pwf_ro_fns_gfp(Fns).
 
 %% Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 %% ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
@@ -1903,10 +1889,46 @@ xa_air_pwf_sb_tail(Insts, C, Uses) ->
         end
     end.
 
+%% Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+%% AIR-L `"cold"` queries in `loop_slp` untouched).
+xa_air_pwf_mark_cold(Blk) ->
+    At = xa_air_blk_attrs(Blk),
+    case al_truthy(xa_air_v_has_attr_p(At, "pwf-cold")) of
+        true -> Blk;
+        false ->
+            xa_air_mk_blk(
+                xa_air_blk_id(Blk),
+                xa_air_blk_name(Blk),
+                xa_air_blk_params(Blk),
+                xa_air_blk_insts(Blk),
+                xa_air_blk_term(Blk),
+                al_cons("pwf-cold", At)
+            )
+    end.
+
+%% Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+xa_air_pwf_cold_ids(Bs, Bv, Hmap) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Hmap;
+        false ->
+            Id = al_car(Bs),
+            Cur = maps:get(Id, Hmap, nil),
+            xa_air_pwf_cold_ids(
+                al_cdr(Bs),
+                Bv,
+                al_put(Hmap, Id, xa_air_pwf_mark_cold(
+                    case (Cur =:= nil orelse Cur =:= []) of
+                        true -> al_at(Bv, Id);
+                        false -> Cur
+                    end
+                ))
+            )
+    end.
+
 %% Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 %% `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-%% index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-%% `(fl new-h h2-or-nil)`.
+%% index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+%% check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 xa_air_pwf_rw_site(Dec, Bv, Uses, Fl, Nid) ->
     S = al_car(Dec),
     H = al_nth(0, S),
@@ -1955,24 +1977,31 @@ xa_air_pwf_rw_site(Dec, Bv, Uses, Fl, Nid) ->
                     nil,
                     xa_air_pwf_take(Insts, al_wrap((N - K)), N, nil, nil),
                     Term,
-                    nil
+                    ["pwf-cold"]
                 )
             ]
     end.
 
-%% Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-%% the new H2 blocks (reverse order, indices from `nid`).
+%% Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+%% probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 xa_air_pwf_rw_sites(Decs, Bv, Uses, Fl, Hmap, Extra, Nid) ->
     case (Decs =:= nil orelse Decs =:= []) of
         true -> [Fl, Hmap, Extra];
         false ->
-            R = xa_air_pwf_rw_site(al_car(Decs), Bv, Uses, Fl, Nid),
+            Dec = al_car(Decs),
+            S = al_car(Dec),
+            R = xa_air_pwf_rw_site(Dec, Bv, Uses, Fl, Nid),
+            Hm1 = al_put(Hmap, al_nth(0, S), al_nth(1, R)),
+            Hm2 = case al_null(al_nth(2, R)) of
+                true -> Hm1;
+                false -> xa_air_pwf_cold_ids(al_cons(al_nth(1, S), al_nth(6, S)), Bv, Hm1)
+            end,
             xa_air_pwf_rw_sites(
                 al_cdr(Decs),
                 Bv,
                 Uses,
                 al_nth(0, R),
-                al_put(Hmap, al_nth(0, al_car(al_car(Decs))), al_nth(1, R)),
+                Hm2,
                 case al_null(al_nth(2, R)) of
                     true -> Extra;
                     false -> al_cons(al_nth(2, R), Extra)
@@ -2088,29 +2117,64 @@ xa_air_pwf_sanitize_args(Args, Names, Acc) ->
             )
     end.
 
-%% Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-%% the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+%% Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+%% run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 xa_air_pwf_run(Fn, Blocks, Nb, RoFns) ->
-    Blkidx = xa_air_fn_blkidx(Fn),
-    Cfg = xa_air_pwf_cfg(Blocks, 0, Nb, Blkidx, #{}, #{}),
+    Blkidx0 = xa_air_fn_blkidx(Fn),
+    Cfg0 = xa_air_pwf_cfg(Blocks, 0, Nb, Blkidx0, #{}, #{}),
+    Preds0 = al_car(Cfg0),
+    Defs0 = xa_air_pwf_defs(Blocks, 0, Nb, nil, 0, #{}),
+    Uses0 = xa_air_pwf_uses(Blocks, 0, Nb, #{}),
+    Sites0 = xa_air_pwf_sites(Blocks, 0, Nb, Preds0, Defs0, Uses0, Blkidx0, nil),
+    FnC = case (xa_list_len(Sites0) >= 3) of
+        true -> xa_air_pwf_fuse_chains(Fn, Blocks, Nb, Blkidx0, Preds0, al_cdr(Cfg0), Uses0, Sites0);
+        false -> Fn
+    end,
+    Fused = (not (FnC =:= Fn)),
+    Fn_1 = FnC,
+    Blocks_1 = case al_truthy(Fused) of
+        true -> xa_air_fn_blocks(Fn_1);
+        false -> Blocks
+    end,
+    Nb_1 = case al_truthy(Fused) of
+        true -> al_len(Blocks_1);
+        false -> Nb
+    end,
+    Blkidx = case al_truthy(Fused) of
+        true -> xa_air_fn_blkidx(Fn_1);
+        false -> Blkidx0
+    end,
+    Cfg = case al_truthy(Fused) of
+        true -> xa_air_pwf_cfg(Blocks_1, 0, Nb_1, Blkidx, #{}, #{});
+        false -> Cfg0
+    end,
     Preds = al_car(Cfg),
-    Defs = xa_air_pwf_defs(Blocks, 0, Nb, nil, 0, #{}),
-    Uses = xa_air_pwf_uses(Blocks, 0, Nb, #{}),
-    Sites = xa_air_pwf_sites(Blocks, 0, Nb, Preds, Defs, Uses, Blkidx, nil),
+    Defs = case al_truthy(Fused) of
+        true -> xa_air_pwf_defs(Blocks_1, 0, Nb_1, nil, 0, #{});
+        false -> Defs0
+    end,
+    Uses = case al_truthy(Fused) of
+        true -> xa_air_pwf_uses(Blocks_1, 0, Nb_1, #{});
+        false -> Uses0
+    end,
+    Sites = case al_truthy(Fused) of
+        true -> xa_air_pwf_sites(Blocks_1, 0, Nb_1, Preds, Defs, Uses, Blkidx, nil);
+        false -> Sites0
+    end,
     Rr = case (Sites =:= nil orelse Sites =:= []) of
         true -> nil;
-        false -> xa_air_opt_blks_rpo(Blocks, Blkidx)
+        false -> xa_air_opt_blks_rpo(Blocks_1, Blkidx)
     end,
     Wr = case (Sites =:= nil orelse Sites =:= []) of
         true -> nil;
         false ->
             xa_air_pwf_walks(
                 Rr,
-                Blocks,
+                Blocks_1,
                 Preds,
                 al_cdr(Cfg),
                 xa_air_pwf_wsite(Sites, #{}),
-                [0, nil, xa_air_fn_valtbl(Fn), Blkidx, #{}],
+                [0, nil, xa_air_fn_valtbl(Fn_1), Blkidx, #{}],
                 Sites,
                 RoFns
             )
@@ -2120,15 +2184,25 @@ xa_air_pwf_run(Fn, Blocks, Nb, RoFns) ->
         false -> xa_air_pwf_decide(Sites, al_nth(0, Wr), nil)
     end,
     case (Decs =:= nil orelse Decs =:= []) of
-        true -> Fn;
+        true -> Fn_1;
         false ->
             Fl = al_nth(1, Wr),
             Fm = xa_air_pwf_flag_map(al_nth(1, Fl), #{}),
             Recs = xa_air_pwf_sanitize(al_nth(1, Fl), Fm, nil),
             Need = xa_air_pwf_need(xa_air_pwf_dec_flags(Decs, nil), xa_air_pwf_flag_map(Recs, #{}), #{}),
-            Bv = xa_air_list_to_vec(xa_air_pwf_rw_blocks(Blocks, 0, Nb, Blkidx, xa_air_pwf_bflags(Recs, Need, #{}), al_nth(2, Wr), nil)),
-            Sr = xa_air_pwf_rw_sites(Decs, Bv, Uses, Fl, #{}, nil, Nb),
-            Fn1 = xa_air_opt_rebuild_fn(Fn, xa_air_pwf_assemble(Bv, 0, Nb, al_nth(1, Sr), al_nth(2, Sr), nil)),
+            Bv = xa_air_list_to_vec(
+                xa_air_pwf_rw_blocks(
+                    Blocks_1,
+                    0,
+                    Nb_1,
+                    Blkidx,
+                    xa_air_pwf_bflags(Recs, Need, #{}),
+                    al_nth(2, Wr),
+                    nil
+                )
+            ),
+            Sr = xa_air_pwf_rw_sites(Decs, Bv, Uses, Fl, #{}, nil, Nb_1),
+            Fn1 = xa_air_opt_rebuild_fn(Fn_1, xa_air_pwf_assemble(Bv, 0, Nb_1, al_nth(1, Sr), al_nth(2, Sr), nil)),
             case al_truthy(xa_air_pwf_any_elim_p(Decs)) of
                 true -> xa_air_opt_l_cfg_dce(Fn1);
                 false -> Fn1

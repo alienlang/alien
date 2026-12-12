@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; `apply` must enforce nominal argument checks when an ADT parameter holds a newtype field.
+
+(newtype OrderId i64)
+(data MaybeOrder (NoO) (SomeO (o OrderId)))
+
+;; Extracts the nominal newtype payload from an ADT value.
+(def take-mo ((m MaybeOrder)) -> i64
+  (match m
+    ((NoO) 0)
+    ((SomeO o) (orderid-val o))))
+
+;; Entry attempting to forge `MaybeOrder` / `OrderId` from a raw vector via `apply`.
+(def main () -> i64
+  (let* ((real (SomeO (make-orderid 1)))
+         (fake (vec (at real 0) 999)))
+    (apply take-mo (list fake))))

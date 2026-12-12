@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 36 fns, 13 structs | 26 effectful]
-// effects: spawn=4
+// [Alien pure view (go) | 40 fns, 13 structs | 30 effectful]
+// effects: spawn=5
 package acr_session
 
 // Alien semantics helpers used below
@@ -265,15 +265,83 @@ func makeOffer(right bool) Offer {
 
 // The two wire types are fixed together so data receives infer the payload
 // from the endpoint, not from an unrelated caller-chosen return annotation.
+// gate is an endpoint-local sentinel actor retired synchronously the instant
+// this endpoint consumes its peer's terminal DOWN, cleanly separating an
+// already-consumed DOWN from one still in flight in rt_acr_reap_actor.
 type SessionPeer[Incoming any, Outgoing any] struct {
 	Local AlPid[SessionWire[Incoming]]
 	Remote AlPid[SessionWire[Outgoing]]
 	RemoteId AlPid[AlSym]
 	Capacity int64
+	Gate AlPid[AlSym]
 }
 
-func makeSessionpeer[Incoming any, Outgoing any](local AlPid[SessionWire[Incoming]], remote AlPid[SessionWire[Outgoing]], remoteId AlPid[AlSym], capacity int64) SessionPeer[Incoming, Outgoing] {
-	return SessionPeer[Incoming, Outgoing]{Local: local, Remote: remote, RemoteId: remoteId, Capacity: capacity}
+func makeSessionpeer[Incoming any, Outgoing any](local AlPid[SessionWire[Incoming]], remote AlPid[SessionWire[Outgoing]], remoteId AlPid[AlSym], capacity int64, gate AlPid[AlSym]) SessionPeer[Incoming, Outgoing] {
+	return SessionPeer[Incoming, Outgoing]{Local: local, Remote: remote, RemoteId: remoteId, Capacity: capacity, Gate: gate}
+}
+
+// Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
+// peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
+// local
+// !caps: !actors
+func sessionGateLoop(owner AlPid[AlSym]) bool {
+	__xar_msg := alRecv() // recv-match
+	if (__xar_msg == alSym("close")) {
+		return true
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		if alEqual(from, owner) {
+			return true
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Spawn a sentinel gate actor bound to owner's lifetime.
+// local
+// !caps: !actors
+func sessionSpawnGate(owner AlPid[AlSym]) AlPid[AlSym] {
+	return spawn(
+		func() any {
+			monitor(owner)
+			return sessionGateLoop(owner)
+		},
+		nil,
+	)
+}
+
+// Discard any unread mail in an exiting worker's private mailbox before retiring its gate
+// so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
+// local
+// !caps: !actors
+func sessionDrainAll() bool {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return true
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		return sessionDrainAll()
+	}
+}
+
+// Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
+// nil before returning and zero stale notices or live-actor slots remain.
+// local
+// !caps: !actors
+func sessionRetireGate(gate AlPid[AlSym]) bool {
+	if (!alTruthy(__acr_rt_pid_alive(gate))) {
+		return true
+	} else {
+		monitor(gate)
+		send(gate, alSym("close"))
+		awaitDown(gate)
+		return true
+	}
 }
 
 // Start a local typed worker with an explicit per-lane credit window.
@@ -285,12 +353,17 @@ func sessionSpawnBounded[Incoming any, Outgoing any, Ignored any](capacity int64
 	} else {
 		var ownerId AlPid[AlSym] = self()
 		var owner AlPid[SessionWire[Incoming]] = self()
+		ownerGate := sessionSpawnGate(ownerId)
 		rawPeer := spawn(
 			func() any {
 				monitor(owner)
 				var local AlPid[SessionWire[Outgoing]] = self()
+				var localId AlPid[AlSym] = self()
+				peerGate := sessionSpawnGate(localId)
 				send(local, SessionAck{From: ownerId, Count: capacity})
-				return worker(makeSessionpeer(local, owner, ownerId, capacity))
+				worker(makeSessionpeer(local, owner, ownerId, capacity, peerGate))
+				sessionDrainAll()
+				return sessionRetireGate(peerGate)
 			},
 			nil,
 		)
@@ -298,7 +371,7 @@ func sessionSpawnBounded[Incoming any, Outgoing any, Ignored any](capacity int64
 		var peer AlPid[SessionWire[Outgoing]] = rawPeer
 		monitor(peer)
 		send(owner, SessionAck{From: peerId, Count: capacity})
-		return makeSessionpeer(owner, peer, peerId, capacity)
+		return makeSessionpeer(owner, peer, peerId, capacity, ownerGate)
 	}
 }
 
@@ -459,13 +532,14 @@ func sessionReturnCredit[A any, B any](owner AlPid[SessionWire[A]], peer AlPid[S
 }
 
 // Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-// immediately if the peer is already dead with its DOWN previously consumed.
+// immediately if this endpoint's gate is already retired (peer DOWN already consumed).
 // local
 // !caps: !actors
 func sessionSpend[A any, B any](endpoint SessionPeer[A, B]) bool {
 	owner := sessionpeerLocal(endpoint)
 	peer := sessionpeerRemote(endpoint)
-	if (!(alEqual(self(), owner))) {
+	gate := sessionpeerGate(endpoint)
+	if ((!(alEqual(self(), owner))) || (!alTruthy(__acr_rt_pid_alive(gate)))) {
 		return nil
 	} else {
 		dead := func() any {
@@ -504,97 +578,44 @@ func sessionSpend[A any, B any](endpoint SessionPeer[A, B]) bool {
 		if alTruthy(dead) {
 			return nil
 		} else {
-			fast := func() any {
-				__xar_msg := alRecvTimeout(0) // recv-match
-				if __xar_msg == nil {
-					return alSym("none")
-				} else {
-					__xar_m := alAt(__xar_msg, 1)
-					if __xar_v, ok := __xar_m.(SessionAck); ok {
-						from := __xar_v.From
-						_ = from
-						count := __xar_v.Count
-						_ = count
-						if alEqual(from, peer) {
-							if (count > 1) {
-								send(owner, SessionAck{From: from, Count: alWrap((count - 1))})
-							}
-							return alSym("ok")
-						}
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(SessionAck); ok {
+				from := __xar_v.From
+				_ = from
+				count := __xar_v.Count
+				_ = count
+				if alEqual(from, peer) {
+					if (count > 1) {
+						send(owner, SessionAck{From: from, Count: alWrap((count - 1))})
 					}
-					if __xar_v, ok := __xar_m.(SessionPeerDown); ok {
-						from := __xar_v.From
-						_ = from
-						reason := __xar_v.Reason
-						_ = reason
-						if alEqual(from, peer) {
-							send(owner, SessionPeerDown{From: from, Reason: reason})
-							return alSym("dead")
-						}
-					}
-					if (alIsPair(__xar_m) &&
-						(alHead(__xar_m) == alSym("down")) &&
-						(alIsPair(alTail(__xar_m)) &&
-							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-						from := alHead(alTail(__xar_m))
-						_ = from
-						reason := alHead(alTail(alTail(__xar_m)))
-						_ = reason
-						if alEqual(from, peer) {
-							sessionDrainAcks(peer)
-							send(owner, SessionPeerDown{From: from, Reason: reason})
-							return alSym("dead")
-						}
-					}
+					return true
+				}
+			}
+			if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
+				from := __xar_v.From
+				_ = from
+				reason := __xar_v.Reason
+				_ = reason
+				if alEqual(from, peer) {
+					send(owner, SessionPeerDown{From: from, Reason: reason})
 					return nil
 				}
-			}()
-			if alEq(fast, alSym("ok")) {
-				return true
-			} else if alEq(fast, alSym("dead")) {
-				return nil
-			} else if (!alTruthy(__acr_rt_pid_alive(peer))) {
-				return nil
-			} else {
-				__xar_msg := alRecv() // recv-match
-				if __xar_v, ok := __xar_msg.(SessionAck); ok {
-					from := __xar_v.From
-					_ = from
-					count := __xar_v.Count
-					_ = count
-					if alEqual(from, peer) {
-						if (count > 1) {
-							send(owner, SessionAck{From: from, Count: alWrap((count - 1))})
-						}
-						return true
-					}
-				}
-				if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
-					from := __xar_v.From
-					_ = from
-					reason := __xar_v.Reason
-					_ = reason
-					if alEqual(from, peer) {
-						send(owner, SessionPeerDown{From: from, Reason: reason})
-						return nil
-					}
-				}
-				if (alIsPair(__xar_msg) &&
-					(alHead(__xar_msg) == alSym("down")) &&
-					(alIsPair(alTail(__xar_msg)) &&
-						(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-					from := alHead(alTail(__xar_msg))
-					_ = from
-					reason := alHead(alTail(alTail(__xar_msg)))
-					_ = reason
-					if alEqual(from, peer) {
-						sessionDrainAcks(peer)
-						send(owner, SessionPeerDown{From: from, Reason: reason})
-						return nil
-					}
-				}
-				panic("non-exhaustive")
 			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				from := alHead(alTail(__xar_msg))
+				_ = from
+				reason := alHead(alTail(alTail(__xar_msg)))
+				_ = reason
+				if alEqual(from, peer) {
+					sessionDrainAcks(peer)
+					send(owner, SessionPeerDown{From: from, Reason: reason})
+					return nil
+				}
+			}
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -618,109 +639,57 @@ func sessionRecv[A any, B any](endpoint SessionPeer[A, B]) SessionResult[A] {
 	peer := sessionpeerRemote(endpoint)
 	peerId := sessionpeerRemoteId(endpoint)
 	cap_2 := sessionpeerCapacity(endpoint)
+	gate := sessionpeerGate(endpoint)
 	if (!(alEqual(self(), owner))) {
 		return makeSessionclosed(alSym("not-owner"))
+	} else if (!alTruthy(__acr_rt_pid_alive(gate))) {
+		return makeSessionclosed(alSym("closed"))
 	} else {
-		queued := func() any {
-			__xar_msg := alRecvTimeout(0) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(SessionData); ok {
-					from := __xar_v.From
-					_ = from
-					value := __xar_v.Value
-					_ = value
-					if alEqual(from, peer) {
-						sessionReturnCredit(owner, peer, peerId, cap_2)
-						return makeSessionreply(value)
-					}
-				}
-				if __xar_v, ok := __xar_m.(Select); ok {
-					from := __xar_v.From
-					_ = from
-					if alEqual(from, peer) {
-						sessionReturnCredit(owner, peer, peerId, cap_2)
-						return makeSessionclosed(alSym("protocol"))
-					}
-				}
-				if __xar_v, ok := __xar_m.(SessionPeerDown); ok {
-					from := __xar_v.From
-					_ = from
-					reason := __xar_v.Reason
-					_ = reason
-					if alEqual(from, peer) {
-						sessionDrainAcks(peer)
-						return makeSessionclosed(reason)
-					}
-				}
-				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("down")) &&
-					(alIsPair(alTail(__xar_m)) &&
-						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-					from := alHead(alTail(__xar_m))
-					_ = from
-					reason := alHead(alTail(alTail(__xar_m)))
-					_ = reason
-					if alEqual(from, peer) {
-						sessionDrainAcks(peer)
-						return makeSessionclosed(reason)
-					}
-				}
-				return nil
+		__xar_msg := alRecv() // recv-match
+		if __xar_v, ok := __xar_msg.(SessionData); ok {
+			from := __xar_v.From
+			_ = from
+			value := __xar_v.Value
+			_ = value
+			if alEqual(from, peer) {
+				sessionReturnCredit(owner, peer, peerId, cap_2)
+				return makeSessionreply(value)
 			}
-		}()
-		if (!(queued == nil)) {
-			return queued
-		} else if (!alTruthy(__acr_rt_pid_alive(peer))) {
-			sessionDrainAcks(peer)
-			return makeSessionclosed(alSym("closed"))
-		} else {
-			__xar_msg := alRecv() // recv-match
-			if __xar_v, ok := __xar_msg.(SessionData); ok {
-				from := __xar_v.From
-				_ = from
-				value := __xar_v.Value
-				_ = value
-				if alEqual(from, peer) {
-					sessionReturnCredit(owner, peer, peerId, cap_2)
-					return makeSessionreply(value)
-				}
-			}
-			if __xar_v, ok := __xar_msg.(Select); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					sessionReturnCredit(owner, peer, peerId, cap_2)
-					return makeSessionclosed(alSym("protocol"))
-				}
-			}
-			if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
-				from := __xar_v.From
-				_ = from
-				reason := __xar_v.Reason
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					return makeSessionclosed(reason)
-				}
-			}
-			if (alIsPair(__xar_msg) &&
-				(alHead(__xar_msg) == alSym("down")) &&
-				(alIsPair(alTail(__xar_msg)) &&
-					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-				from := alHead(alTail(__xar_msg))
-				_ = from
-				reason := alHead(alTail(alTail(__xar_msg)))
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					return makeSessionclosed(reason)
-				}
-			}
-			panic("non-exhaustive")
 		}
+		if __xar_v, ok := __xar_msg.(Select); ok {
+			from := __xar_v.From
+			_ = from
+			if alEqual(from, peer) {
+				sessionReturnCredit(owner, peer, peerId, cap_2)
+				return makeSessionclosed(alSym("protocol"))
+			}
+		}
+		if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
+			from := __xar_v.From
+			_ = from
+			reason := __xar_v.Reason
+			_ = reason
+			if alEqual(from, peer) {
+				sessionDrainAcks(peer)
+				sessionRetireGate(gate)
+				return makeSessionclosed(reason)
+			}
+		}
+		if (alIsPair(__xar_msg) &&
+			(alHead(__xar_msg) == alSym("down")) &&
+			(alIsPair(alTail(__xar_msg)) &&
+				(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+			from := alHead(alTail(__xar_msg))
+			_ = from
+			reason := alHead(alTail(alTail(__xar_msg)))
+			_ = reason
+			if alEqual(from, peer) {
+				sessionDrainAcks(peer)
+				sessionRetireGate(gate)
+				return makeSessionclosed(reason)
+			}
+		}
+		panic("non-exhaustive")
 	}
 }
 
@@ -742,194 +711,31 @@ func sessionOffer[A any, B any](endpoint SessionPeer[A, B]) any /* Offer | Sessi
 	peer := sessionpeerRemote(endpoint)
 	peerId := sessionpeerRemoteId(endpoint)
 	cap_2 := sessionpeerCapacity(endpoint)
+	gate := sessionpeerGate(endpoint)
 	if (!(alEqual(self(), owner))) {
 		return makeSessionclosed(alSym("not-owner"))
-	} else {
-		queued := func() any {
-			__xar_msg := alRecvTimeout(0) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(Select); ok {
-					from := __xar_v.From
-					_ = from
-					right := __xar_v.Right
-					_ = right
-					if alEqual(from, peer) {
-						sessionReturnCredit(owner, peer, peerId, cap_2)
-						return makeOffer(right)
-					}
-				}
-				if __xar_v, ok := __xar_m.(SessionData); ok {
-					from := __xar_v.From
-					_ = from
-					if alEqual(from, peer) {
-						sessionReturnCredit(owner, peer, peerId, cap_2)
-						return makeSessionclosed(alSym("protocol"))
-					}
-				}
-				if __xar_v, ok := __xar_m.(SessionPeerDown); ok {
-					from := __xar_v.From
-					_ = from
-					reason := __xar_v.Reason
-					_ = reason
-					if alEqual(from, peer) {
-						sessionDrainAcks(peer)
-						return makeSessionclosed(reason)
-					}
-				}
-				if (alIsPair(__xar_m) &&
-					(alHead(__xar_m) == alSym("down")) &&
-					(alIsPair(alTail(__xar_m)) &&
-						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-					from := alHead(alTail(__xar_m))
-					_ = from
-					reason := alHead(alTail(alTail(__xar_m)))
-					_ = reason
-					if alEqual(from, peer) {
-						sessionDrainAcks(peer)
-						return makeSessionclosed(reason)
-					}
-				}
-				return nil
-			}
-		}()
-		if (!(queued == nil)) {
-			return queued
-		} else if (!alTruthy(__acr_rt_pid_alive(peer))) {
-			sessionDrainAcks(peer)
-			return makeSessionclosed(alSym("closed"))
-		} else {
-			__xar_msg := alRecv() // recv-match
-			if __xar_v, ok := __xar_msg.(Select); ok {
-				from := __xar_v.From
-				_ = from
-				right := __xar_v.Right
-				_ = right
-				if alEqual(from, peer) {
-					sessionReturnCredit(owner, peer, peerId, cap_2)
-					return makeOffer(right)
-				}
-			}
-			if __xar_v, ok := __xar_msg.(SessionData); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					sessionReturnCredit(owner, peer, peerId, cap_2)
-					return makeSessionclosed(alSym("protocol"))
-				}
-			}
-			if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
-				from := __xar_v.From
-				_ = from
-				reason := __xar_v.Reason
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					return makeSessionclosed(reason)
-				}
-			}
-			if (alIsPair(__xar_msg) &&
-				(alHead(__xar_msg) == alSym("down")) &&
-				(alIsPair(alTail(__xar_msg)) &&
-					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
-				from := alHead(alTail(__xar_msg))
-				_ = from
-				reason := alHead(alTail(alTail(__xar_msg)))
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					return makeSessionclosed(reason)
-				}
-			}
-			panic("non-exhaustive")
-		}
-	}
-}
-
-// Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
-// SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
-// local
-// !caps: !actors
-func sessionJoinPeer[M any](peer AlPid[M]) any /* bool | SessionClosed */ {
-	step := func() any {
-		__xar_msg := alRecvTimeout(0) // recv-match
-		if __xar_msg == nil {
-			return alSym("empty")
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(SessionPeerDown); ok {
-				from := __xar_v.From
-				_ = from
-				reason := __xar_v.Reason
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					if alEq(reason, alSym("normal")) {
-						return true
-					} else {
-						return makeSessionclosed(reason)
-					}
-				}
-			}
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("down")) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				from := alHead(alTail(__xar_m))
-				_ = from
-				reason := alHead(alTail(alTail(__xar_m)))
-				_ = reason
-				if alEqual(from, peer) {
-					sessionDrainAcks(peer)
-					if alEq(reason, alSym("normal")) {
-						return true
-					} else {
-						return makeSessionclosed(reason)
-					}
-				}
-			}
-			if __xar_v, ok := __xar_m.(SessionAck); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					return alSym("more")
-				}
-			}
-			if __xar_v, ok := __xar_m.(SessionPending); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					return alSym("more")
-				}
-			}
-			if __xar_v, ok := __xar_m.(SessionData); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					return alSym("more")
-				}
-			}
-			if __xar_v, ok := __xar_m.(Select); ok {
-				from := __xar_v.From
-				_ = from
-				if alEqual(from, peer) {
-					return alSym("more")
-				}
-			}
-			return nil
-		}
-	}()
-	if alEq(step, alSym("more")) {
-		return sessionJoinPeer(peer)
-	} else if (!(alEq(step, alSym("empty")))) {
-		return step
-	} else if (!alTruthy(__acr_rt_pid_alive(peer))) {
-		sessionDrainAcks(peer)
+	} else if (!alTruthy(__acr_rt_pid_alive(gate))) {
 		return makeSessionclosed(alSym("closed"))
 	} else {
 		__xar_msg := alRecv() // recv-match
+		if __xar_v, ok := __xar_msg.(Select); ok {
+			from := __xar_v.From
+			_ = from
+			right := __xar_v.Right
+			_ = right
+			if alEqual(from, peer) {
+				sessionReturnCredit(owner, peer, peerId, cap_2)
+				return makeOffer(right)
+			}
+		}
+		if __xar_v, ok := __xar_msg.(SessionData); ok {
+			from := __xar_v.From
+			_ = from
+			if alEqual(from, peer) {
+				sessionReturnCredit(owner, peer, peerId, cap_2)
+				return makeSessionclosed(alSym("protocol"))
+			}
+		}
 		if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
 			from := __xar_v.From
 			_ = from
@@ -937,11 +743,8 @@ func sessionJoinPeer[M any](peer AlPid[M]) any /* bool | SessionClosed */ {
 			_ = reason
 			if alEqual(from, peer) {
 				sessionDrainAcks(peer)
-				if alEq(reason, alSym("normal")) {
-					return true
-				} else {
-					return makeSessionclosed(reason)
-				}
+				sessionRetireGate(gate)
+				return makeSessionclosed(reason)
 			}
 		}
 		if (alIsPair(__xar_msg) &&
@@ -954,43 +757,82 @@ func sessionJoinPeer[M any](peer AlPid[M]) any /* bool | SessionClosed */ {
 			_ = reason
 			if alEqual(from, peer) {
 				sessionDrainAcks(peer)
-				if alEq(reason, alSym("normal")) {
-					return true
-				} else {
-					return makeSessionclosed(reason)
-				}
-			}
-		}
-		if __xar_v, ok := __xar_msg.(SessionAck); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, peer) {
-				return sessionJoinPeer(peer)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(SessionPending); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, peer) {
-				return sessionJoinPeer(peer)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(SessionData); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, peer) {
-				return sessionJoinPeer(peer)
-			}
-		}
-		if __xar_v, ok := __xar_msg.(Select); ok {
-			from := __xar_v.From
-			_ = from
-			if alEqual(from, peer) {
-				return sessionJoinPeer(peer)
+				sessionRetireGate(gate)
+				return makeSessionclosed(reason)
 			}
 		}
 		panic("non-exhaustive")
 	}
+}
+
+// Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
+// then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
+// local
+// !caps: !actors
+func sessionJoinPeer[M any](peer AlPid[M], gate AlPid[AlSym]) any /* bool | SessionClosed */ {
+	__xar_msg := alRecv() // recv-match
+	if __xar_v, ok := __xar_msg.(SessionPeerDown); ok {
+		from := __xar_v.From
+		_ = from
+		reason := __xar_v.Reason
+		_ = reason
+		if alEqual(from, peer) {
+			sessionDrainAcks(peer)
+			sessionRetireGate(gate)
+			if alEq(reason, alSym("normal")) {
+				return true
+			} else {
+				return makeSessionclosed(reason)
+			}
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		from := alHead(alTail(__xar_msg))
+		_ = from
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if alEqual(from, peer) {
+			sessionDrainAcks(peer)
+			sessionRetireGate(gate)
+			if alEq(reason, alSym("normal")) {
+				return true
+			} else {
+				return makeSessionclosed(reason)
+			}
+		}
+	}
+	if __xar_v, ok := __xar_msg.(SessionAck); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, peer) {
+			return sessionJoinPeer(peer, gate)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(SessionPending); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, peer) {
+			return sessionJoinPeer(peer, gate)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(SessionData); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, peer) {
+			return sessionJoinPeer(peer, gate)
+		}
+	}
+	if __xar_v, ok := __xar_msg.(Select); ok {
+		from := __xar_v.From
+		_ = from
+		if alEqual(from, peer) {
+			return sessionJoinPeer(peer, gate)
+		}
+	}
+	panic("non-exhaustive")
 }
 
 // Finish a local session cleanly when the owner ends on send/select, draining
@@ -998,10 +840,13 @@ func sessionJoinPeer[M any](peer AlPid[M]) any /* bool | SessionClosed */ {
 // !caps: !actors
 func sessionClose[A any, B any](endpoint SessionPeer[A, B]) any /* bool | SessionClosed */ {
 	peer := sessionpeerRemote(endpoint)
+	gate := sessionpeerGate(endpoint)
 	if (!(alEqual(self(), sessionpeerLocal(endpoint)))) {
 		return makeSessionclosed(alSym("not-owner"))
+	} else if (!alTruthy(__acr_rt_pid_alive(gate))) {
+		return makeSessionclosed(alSym("closed"))
 	} else {
-		return sessionJoinPeer(peer)
+		return sessionJoinPeer(peer, gate)
 	}
 }
 

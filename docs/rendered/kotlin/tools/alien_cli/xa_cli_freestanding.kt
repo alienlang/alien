@@ -90,6 +90,9 @@ fun xacFsFlagName(opts: XacOpts, k: String): String {
         k == "target-set" -> {
             return "--target"
         }
+        k == "freestanding" -> {
+            return "--freestanding"
+        }
         else -> {
             return xacFlagForKey(opts, k)
         }

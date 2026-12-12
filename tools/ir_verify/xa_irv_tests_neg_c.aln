@@ -1446,6 +1446,76 @@
       (list 9 "rt_w1d_val_to_low_u64") (list 1 7 0) (list 9 "rt_w1d_val_to_low_u64")
       (list 1 4 5) (list 19 5) (list 21))))
 
+;; Fail-closed MIR negative tests for rep movs, syscall rcx/r11 clobbers, mul/imul high rdx, CFI abs-imm stores, and lea amask tag bounds.
+(def- xav-air-neg-soundness-cases ()
+  (list
+    (xav-amir-neg "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01" 1 t
+      (list 0 "xfn_snd_01") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 6 4096) (list 4 7 8192) (list 4 1 1) (list 54)
+      (list 3 5 -16 6) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-rep-movsq-rdi-root" "xfn_snd_02" 1 t
+      (list 0 "xfn_snd_02") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 6 4096) (list 4 7 8192) (list 4 1 1) (list 55)
+      (list 3 5 -16 7) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-syscall-rcx-root" "xfn_snd_03" 1 t
+      (list 0 "xfn_snd_03") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 0 39) (list 4 1 0) (list 53)
+      (list 3 5 -16 1) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-syscall-r11-root" "xfn_snd_04" 1 t
+      (list 0 "xfn_snd_04") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 0 39) (list 4 11 0) (list 53)
+      (list 3 5 -16 11) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-mul-r-rdx-root" "xfn_snd_05" 1 t
+      (list 0 "xfn_snd_05") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 0 2305843009213693952) (list 4 1 8) (list 63 1)
+      (list 3 5 -16 2) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-imul-r-rdx-root" "xfn_snd_06" 1 t
+      (list 0 "xfn_snd_06") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 4 0 2305843009213693952) (list 4 1 8) (list 64 1)
+      (list 3 5 -16 2) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-cfi-mi64-abs-imm" "xfn_snd_07" 1 t
+      (list 0 "xfn_snd_07") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 142 5 -16 4194304) (list 2 0 5 -16) (list 2 1 0 0)
+      (list 1 11 1) (list 31 11 7) (list 10 11 4) (list 5 "ne" 1)
+      (list 1 10 1) (list 2 11 1 4) (list 59 11)
+      (list 0 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-cfi-gsi64-abs-imm" "xfn_snd_08" 0 t
+      (list 0 "xfn_snd_08") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+      (list 150 512 4194304) (list 70 0 512) (list 2 1 0 0)
+      (list 1 11 1) (list 31 11 7) (list 10 11 4) (list 5 "ne" 1)
+      (list 1 10 1) (list 2 11 1 4) (list 59 11)
+      (list 0 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-lea-amask-tag7" "xfn_snd_09" 1 t
+      (list 0 "xfn_snd_09") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 142 5 -16 7) (list 4 7 16) (list 9 "rt_alloc") (list 14 1 0 7)
+      (list 3 5 -16 1) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-lea-amask-neg1" "xfn_snd_10" 1 t
+      (list 0 "xfn_snd_10") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
+      (list 142 5 -16 7) (list 4 7 16) (list 9 "rt_alloc") (list 14 1 0 -1)
+      (list 3 5 -16 1) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Expected rejection reasons for `xav-air-neg-soundness-cases`.
+(def xav-air-neg-expected-soundness () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-rep-movsb-rsi-root" "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-rep-movsq-rdi-root" "xfn_snd_02@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-syscall-rcx-root" "xfn_snd_03@8: local code label escapes register file outside h.catch.enter handler slot")
+    (cons "air-mir-neg-syscall-r11-root" "xfn_snd_04@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-mul-r-rdx-root" "xfn_snd_05@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-imul-r-rdx-root" "xfn_snd_06@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-cfi-mi64-abs-imm" "xfn_snd_07@14: unverified call-r target r11")
+    (cons "air-mir-neg-cfi-gsi64-abs-imm" "xfn_snd_08@14: unverified call-r target r11")
+    (cons "air-mir-neg-lea-amask-tag7" "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-lea-amask-neg1" "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -1467,4 +1537,4 @@
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
       (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50)
-      (xav-air-neg-group-51) (xav-air-neg-u64-cases)) nil))
+      (xav-air-neg-group-51) (xav-air-neg-u64-cases) (xav-air-neg-soundness-cases)) nil))

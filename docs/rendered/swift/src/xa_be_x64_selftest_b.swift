@@ -2984,6 +2984,45 @@ func xaBeX64RawMvPeepSelftest() -> Any? {
     ]
     let rcsMv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, true)
     let rcsSv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, nil, nil, nil, nil)
+    let ppK63 = xaBeX64PostPeepRaw(
+        [
+            [0, "xfn_pp_k63"],
+            [4, 0, "9223372036854775808" /* BigInt */],
+            [28, 0, 0],
+            [5, "s", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
+    let ppK64 = xaBeX64PostPeepRaw(
+        [
+            [0, "xfn_pp_k64"],
+            [4, 0, "18446744073709551616" /* BigInt */],
+            [28, 0, 0],
+            [5, "e", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
+    let ppPos = xaBeX64PostPeepRaw(
+        [
+            [0, "xfn_pp_pos"],
+            [4, 0, 42],
+            [28, 0, 0],
+            [5, "s", 1],
+            [4, 0, 222],
+            [21],
+            [0, 1],
+            [4, 0, 111],
+            [21]
+        ]
+    )
     let ok = (xaBeX64IrHasExactOpP(lvMv, [4, 2, 16]) != nil &&
         xaBeX64IrHasExactOpP(lvMv, [4, 1, 24]) != nil &&
         xaBeX64IrHasExactOpP(lvMv, [4, 8, 32]) != nil &&
@@ -2991,7 +3030,12 @@ func xaBeX64RawMvPeepSelftest() -> Any? {
         xaBeX64IrHasExactOpP(rcsMv, [3, 5, -16, 3]) != nil &&
         !(xaBeX64IrHasExactOpP(rcsMv, [1, 8, 7]) != nil) &&
         !(xaBeX64IrHasExactOpP(rcsSv, [3, 5, -16, 3]) != nil) &&
-        xaBeX64IrHasExactOpP(rcsSv, [1, 8, 7]) != nil)
+        xaBeX64IrHasExactOpP(rcsSv, [1, 8, 7]) != nil &&
+        xaBeX64IrHasExactOpP(ppK63, [5, "s", 1]) != nil &&
+        xaBeX64IrHasExactOpP(ppK64, [5, "e", 1]) != nil &&
+        !(xaBeX64IrHasExactOpP(ppPos, [5, "s", 1]) != nil) &&
+        xaBeX64PeepStaticJcc("e", ["test-rr", 0, 0], [(0, "18446744073709551616" /* BigInt */)]) == "taken" &&
+        xaBeX64RtFixedArity1("rt_b_sys_random_bytes") == 1)
     if ok != nil {
         return true
     } else {

@@ -453,7 +453,8 @@
       (let ((r (car rows)))
         (commit-muts snap (cdr rows) (cons (MPut 1 (applied-row snap (int-at r 2) (int-at r 3) (int-at r 4))) (cons (MDel 2 (dbt/dbrow-pk r)) acc))))))
 
-  ;; COMMIT applies staged intents; with none staged it is 0 when committed here earlier, else 1 (aborted).
+  ;; COMMIT applies staged intents and records a durable commit decision on every participant (primary and secondary)
+  ;; so COMMIT retries stay idempotent and late retransmitted PREPAREs cannot re-stage or double-apply deltas.
   (def- plan-commit ((snap st/DbSnap) (gid i64) (b str)) -> Plan
     (if (not (fx= (len b) 8))
       (PlanReply 2 "")
@@ -463,15 +464,15 @@
           (let ((rows (txn-intents snap txid)))
             (if (null rows) (PlanReply (if (done-p snap txid) 0 1) "")
               (let ((ms (commit-muts snap rows nil)))
-                (PlanTxn (if (fx= (int-at (car rows) 5) gid) (cons (MPut 4 (decision-row txid 1 (int-at (car rows) 6))) ms) ms)
-                  nil "" nil))))))))
+                (PlanTxn (cons (MPut 4 (decision-row txid 1 (int-at (car rows) 6))) ms) nil "" nil))))))))
 
   ;; Intent deletes for rows.
   (def- del-muts ((tid i64) (rows (list dbt/DbRow)) (acc (list Mut))) -> (list Mut)
     (if (null rows) acc (del-muts tid (cdr rows) (cons (MDel tid (dbt/dbrow-pk (car rows))) acc))))
 
   ;; ABORT drops staged intents and records a durable abort tombstone at the primary participant (or when no intents
-  ;; are staged, so recovery/reaper fences a late PREPARE or COMMIT_LA); an already committed txid is refused (3).
+  ;; are staged, so recovery/reaper fences a late PREPARE or COMMIT_LA); secondary prepared intents drop without a
+  ;; tombstone so stale-view split/merge retries may reuse the txid; an already committed txid is refused (3).
   (def- plan-abort ((snap st/DbSnap) (gid i64) (b str)) -> Plan
     (if (not (fx= (len b) 8))
       (PlanReply 2 "")

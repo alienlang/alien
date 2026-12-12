@@ -79,6 +79,8 @@ private func xavA64PosCases() -> [Any] {
                     ["stp-pre", 29, 30, 31, -2],
                     ["mov-rr", 29, 31],
                     ["sub-i", 31, 31, 32],
+                    ["movz", 16, 2, 0],
+                    ["stur-x", 16, 29, -8],
                     ["stp-off", 20, 19, 29, -3],
                     ["mov-rr", 19, 0],
                     ["mov-rr", 20, 1],

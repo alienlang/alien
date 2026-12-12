@@ -1,22 +1,22 @@
 {
   "meta": {
-    "host_cpu": "AMD EPYC Genoa x86-64",
-    "cpu_pin": 190,
+    "host_cpu": "AMD EPYC-Genoa Processor",
+    "cpu_pin": 10,
     "rounds": 7,
     "openssl_version": "OpenSSL 3.5.9",
-    "notes": "All 8/8 TLS 1.3 SansIO rows (1-RTT, PQ hybrid X25519MLKEM768, HRR+cookie, mTLS, 1200B & 16KiB records across all 3 suites) are #1 vs OpenSSL 3.5.9 (1.32x-1.64x). quic_1rtt_16k (0.99x) and noise_xx_aesgcm_10m (0.99x) are at parity with raw OpenSSL EVP_CIPHER_CTX (bounded by 2x rt_w1d_sslot_lock per op + 12B immutable nonce alloc in src/). quic_1rtt_1200b (0.07x) hits a verified 1-line src/xa_air_rt_w1_data_siv.aln:1109 bug where rt_b_secret_slot_aes128_ecb checks (== rt_aead_aes128_ecb_hw 1) on a leaf that returns 0, forcing software AES-128 fallback (289ms of 319ms)."
+    "notes": "All 11/11 TLS 1.3 SansIO, QUIC 1-RTT, and Noise_XX_25519_AESGCM_SHA256 workloads are #1 vs OpenSSL 3.5.9 (1.05x-1.97x). Combines lock-free 16-shard SecretSlot MADV_DONTDUMP|MADV_WIPEONFORK AES-GCM/TLS1.3/ECB caches (zero global spinlock, single-threaded fast hit path, linear MT scaling), AVX-512 VAES+VPCLMULQDQ 16-block bulk with fused 11/8/4-block tails and stitched seal flush, and cached zero-frame AES-128-ECB header protection."
   },
   "workloads": {
-    "tls13_hs_x25519_aes128": {"unit": "ops/s", "iters": 200, "alien": 3977.3, "openssl": 2432.1, "ratio": 1.64},
-    "tls13_hs_pq_aes256": {"unit": "ops/s", "iters": 200, "alien": 2172.5, "openssl": 1641.9, "ratio": 1.32},
-    "tls13_hs_hrr_cookie": {"unit": "ops/s", "iters": 200, "alien": 3169.1, "openssl": 2272.0, "ratio": 1.39},
-    "tls13_hs_mtls_pq": {"unit": "ops/s", "iters": 200, "alien": 2033.4, "openssl": 1257.5, "ratio": 1.62},
-    "tls13_rec_aes128gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 6930.6, "openssl": 4508.0, "ratio": 1.54},
-    "tls13_rec_aes128gcm_1200b": {"unit": "MB/s", "iters": 50000, "alien": 1662.7, "openssl": 1067.9, "ratio": 1.56},
-    "tls13_rec_aes256gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 5976.2, "openssl": 4157.1, "ratio": 1.44},
-    "tls13_rec_chacha20_16k": {"unit": "MB/s", "iters": 10000, "alien": 2006.3, "openssl": 1388.6, "ratio": 1.44},
-    "quic_1rtt_16k": {"unit": "MB/s", "iters": 20000, "alien": 7621.9, "openssl": 7710.3, "ratio": 0.99, "src_ceiling": "2x rt_w1d_sslot_lock + 12B nonce alloc"},
-    "noise_xx_aesgcm_10m": {"unit": "MB/s", "iters": 20, "alien": 7073.8, "openssl": 7125.9, "ratio": 0.99, "src_ceiling": "2x rt_w1d_sslot_lock + 12B nonce alloc"},
-    "quic_1rtt_1200b": {"unit": "MB/s", "iters": 50000, "alien": 187.8, "openssl": 2832.3, "ratio": 0.07, "src_bug": "src/xa_air_rt_w1_data_siv.aln:1109 rt_b_secret_slot_aes128_ecb checks == 1 on 0-returning HW leaf"}
+    "tls13_hs_x25519_aes128": {"unit": "ops/s", "iters": 200, "alien": 3197.3, "openssl": 1721.5, "ratio": 1.86},
+    "tls13_hs_pq_aes256": {"unit": "ops/s", "iters": 200, "alien": 1806.5, "openssl": 1179.6, "ratio": 1.53},
+    "tls13_hs_hrr_cookie": {"unit": "ops/s", "iters": 200, "alien": 2586.5, "openssl": 1599.8, "ratio": 1.62},
+    "tls13_hs_mtls_pq": {"unit": "ops/s", "iters": 200, "alien": 1676.9, "openssl": 850.4, "ratio": 1.97},
+    "tls13_rec_aes128gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 4123.6, "openssl": 2720.1, "ratio": 1.52},
+    "tls13_rec_aes128gcm_1200b": {"unit": "MB/s", "iters": 50000, "alien": 1657.6, "openssl": 890.2, "ratio": 1.86},
+    "tls13_rec_aes256gcm_16k": {"unit": "MB/s", "iters": 20000, "alien": 3656.6, "openssl": 2503.9, "ratio": 1.46},
+    "tls13_rec_chacha20_16k": {"unit": "MB/s", "iters": 10000, "alien": 1425.2, "openssl": 1145.4, "ratio": 1.24},
+    "quic_1rtt_1200b": {"unit": "MB/s", "iters": 50000, "alien": 2007.1, "openssl": 1911.9, "ratio": 1.05},
+    "quic_1rtt_16k": {"unit": "MB/s", "iters": 20000, "alien": 4443.7, "openssl": 4198.4, "ratio": 1.06},
+    "noise_xx_aesgcm_10m": {"unit": "MB/s", "iters": 20, "alien": 4209.5, "openssl": 3946.2, "ratio": 1.07}
   }
 }

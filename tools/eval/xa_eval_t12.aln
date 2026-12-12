@@ -1989,7 +1989,9 @@
   (cond
     ((not (pairp vs)) t)
     ((pairp (car vs))
-     (progn (xae-t12-hy-chk-fields (cdr (car vs)) smap tpset ctx) (xae-t12-hy-chk-vars (cdr vs) smap tpset ctx)))
+     (progn
+       (xae-t12-hy-chk-fields (xae-rewrite-fields-type-promote (cdr (car vs)) smap tpset nil) smap tpset ctx)
+       (xae-t12-hy-chk-vars (cdr vs) smap tpset ctx)))
     (t (xae-t12-hy-chk-vars (cdr vs) smap tpset ctx))))
 
 ;; Hygiene of one `data` declaration.
@@ -2450,7 +2452,10 @@
 (def xae-t12-sc-push-vars (vs env stk smap)
   (cond
     ((not (pairp vs)) stk)
-    ((pairp (car vs)) (xae-t12-sc-push-vars (cdr vs) env (xae-t12-sc-push-fields (cdr (car vs)) env stk smap) smap))
+    ((pairp (car vs))
+     (xae-t12-sc-push-vars (cdr vs) env
+       (xae-t12-sc-push-fields (xae-rewrite-fields-type-promote (cdr (car vs)) smap (cdr env) nil) env stk smap)
+       smap))
     (t (xae-t12-sc-push-vars (cdr vs) env stk smap))))
 
 ;; Pushes a body: each leading `requires` / `ensures` / `decreases` clause (never the last form) under `env`, an
@@ -2544,7 +2549,10 @@
 (def xae-t12-sc-chk-variants (vs smap tps)
   (cond
     ((not (pairp vs)) t)
-    ((pairp (car vs)) (progn (xae-t12-sc-chk-fields (cdr (car vs)) smap tps) (xae-t12-sc-chk-variants (cdr vs) smap tps)))
+    ((pairp (car vs))
+     (progn
+       (xae-t12-sc-chk-fields (xae-rewrite-fields-type-promote (cdr (car vs)) smap tps nil) smap tps)
+       (xae-t12-sc-chk-variants (cdr vs) smap tps)))
     (t (xae-t12-sc-chk-variants (cdr vs) smap tps))))
 
 ;; Checks the parameter and return types of every required method of a trait body.

@@ -3628,7 +3628,7 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
             let dst = xav_i1(ins);
             let base = xav_i2(ins);
             let disp = xav_i3(ins);
-            if ((!((amask & xav_bitm(base)) == 0)) && (!((disp & 7) == 0))) {
+            if ((!((amask & xav_bitm(base)) == 0)) && numberp(disp) && (disp >= 1) && (disp <= 6)) {
                 (xav_vk_set(vk, dst, 1), rslots, xav_nfx_set(nfx, dst))
             } else if ((disp == -8) &&
                 (!prev_ins.is_none()) &&
@@ -3798,6 +3798,29 @@ fn xav_amir_update_vkind_b(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux:
                 }
             } else {
                 (vk, rslots, nfx)
+            }
+        }
+        63 | 64 => {
+            let r = xav_i1(ins);
+            if (al_truthy(&(xav_amir_adr_reg_p(0, amask, aux, fpm, cd))) ||
+                al_truthy(&(xav_amir_adr_reg_p(r, amask, aux, fpm, cd)))) {
+                (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
+            } else {
+                xav_update_vkind(
+                    ins,
+                    prev_ins,
+                    prev_vk,
+                    prev_nfx,
+                    rsp,
+                    framed,
+                    nslots,
+                    vk,
+                    rslots,
+                    None,
+                    nfx,
+                    code_lbls,
+                    fpm
+                )
             }
         }
         _ => {

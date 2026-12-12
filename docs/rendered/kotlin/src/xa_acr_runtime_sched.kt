@@ -825,13 +825,32 @@ private fun xaAcrRtSchedDeliveryWakeLoop(): Any? {
                                             listOf("call-void", "rt_acr_runq_push_locked", "w", "act")
                                         ),
                                         listOf(
-                                            "if",
+                                            "let",
+                                            listOf(listOf("w_cl1", "i64", 0L)),
+                                            listOf("if", listOf("==", "w", "cur_w"), xaAcrClLenSetForm("w", "w_cl1")),
                                             listOf(
-                                                "!=",
-                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
-                                                0L
-                                            ),
-                                            listOf("set!", "wake_peer", 1L)
+                                                "let",
+                                                listOf(listOf("ql", "i64", listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 152L), "w_cl1"))),
+                                                listOf(
+                                                    "if",
+                                                    listOf(
+                                                        "or",
+                                                        listOf("<=", "ql", 2L),
+                                                        listOf("==", listOf("and", "ql", 255L), 0L),
+                                                        listOf(
+                                                            "!=",
+                                                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                                            0L
+                                                        ),
+                                                        listOf(
+                                                            "<=",
+                                                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L),
+                                                            256L
+                                                        )
+                                                    ),
+                                                    listOf("set!", "wake_peer", 1L)
+                                                )
+                                            )
                                         ),
                                         listOf(
                                             "if",
@@ -990,7 +1009,7 @@ private fun xaAcrRtSchedDeliveryLocalFast(): Any? {
                             "if",
                             listOf(
                                 "or",
-                                listOf("<", "cdep1", 64L),
+                                listOf("<", "cdep1", 128L),
                                 listOf(
                                     "<=",
                                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_nworkers")), 0L),
@@ -1336,6 +1355,55 @@ private fun xaAcrRtSchedDelivery(): Any? {
                         listOf("handoff", "i64", 0L)
                     ),
                     xaAcrRtSchedDeliveryLocalFast(),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 128L), 0L),
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 144L), 0L),
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 16L), 4L),
+                            listOf(
+                                "or",
+                                listOf("==", "cur_w", 0L),
+                                listOf("!=", "widx", listOf("load", "i64", listOf("i64->ptr", "cur_w"), 72L)),
+                                listOf("!=", "cur_act", 0L)
+                            ),
+                            listOf(
+                                "==",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_sim_seed")), 0L),
+                                0L
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "!=",
+                                listOf(
+                                    "call",
+                                    "rt_acr_deliver_remote_lf",
+                                    "act",
+                                    "mlk",
+                                    listOf("+", "warr", listOf("*", "widx", 192L)),
+                                    "cur_w",
+                                    "cur_act",
+                                    "can_direct",
+                                    "payload",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", "cur_w", 0L),
+                                            listOf("==", "widx", listOf("load", "i64", listOf("i64->ptr", "cur_w"), 72L))
+                                        ),
+                                        1L,
+                                        0L
+                                    )
+                                ),
+                                0L
+                            ),
+                            listOf("ret", 1L)
+                        )
+                    ),
                     xaAcrRtSchedDeliveryWakeLoop(),
                     listOf("store-rel", "i64", listOf("i64->ptr", "mlk"), 0L, 0L),
                     listOf(
@@ -2290,7 +2358,8 @@ private fun xaAcrRtSchedWorkerSelectLocked(): Any? {
                                         "and",
                                         listOf("==", listOf("load", "i64", listOf("i64->ptr", "w"), 80L), 0L),
                                         listOf("==", listOf("load", "i64", listOf("i64->ptr", "w"), 8L), 0L),
-                                        listOf("!=", "cl_em", 0L)
+                                        listOf("!=", "cl_em", 0L),
+                                        listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
                                     )
                                 ),
                                 1L,
@@ -2333,7 +2402,8 @@ private fun xaAcrRtSchedWorkerSelectLocked(): Any? {
                             "and",
                             listOf("==", listOf("load", "i64", listOf("i64->ptr", "w"), 80L), 0L),
                             listOf("==", listOf("load", "i64", listOf("i64->ptr", "w"), 8L), 0L),
-                            listOf("!=", "cl_em", 0L)
+                            listOf("!=", "cl_em", 0L),
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
                         )
                     )
                 ),
@@ -2446,6 +2516,22 @@ private fun xaAcrRtSchedWorkerSelectLocked(): Any? {
                     ),
                     listOf(
                         "if",
+                        listOf(
+                            "and",
+                            listOf("==", "act", 0L),
+                            listOf("==", "pushed_timer", 0L),
+                            listOf("or", listOf(">=", "streak", 64L), listOf("==", listOf("and", "tk", 127L), 64L)),
+                            listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
+                        ),
+                        listOf(
+                            "progn",
+                            listOf("store-rel", "i64", listOf("i64->ptr", "w"), 0L, 0L),
+                            listOf("set!", "unlocked", 1L),
+                            listOf("set!", "act", listOf("call", "rt_acr_inbox_drain", "w", "tc"))
+                        )
+                    ),
+                    listOf(
+                        "if",
                         listOf("==", "act", 0L),
                         listOf(
                             "if",
@@ -2546,6 +2632,16 @@ private fun xaAcrRtSchedWorkerSelectLocked(): Any? {
                 "if",
                 listOf(
                     "and",
+                    listOf("==", "act", 0L),
+                    listOf("==", "sim", 0L),
+                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
+                ),
+                listOf("set!", "act", listOf("call", "rt_acr_inbox_drain", "w", "tc"))
+            ),
+            listOf(
+                "if",
+                listOf(
+                    "and",
                     listOf("!=", "pushed_timer", 0L),
                     listOf(
                         "or",
@@ -2625,6 +2721,39 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                 listOf("if", listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L), 1L, 0L)
             ),
             listOf(
+                "inb_chk",
+                "i64",
+                listOf(
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("==", listOf("and", "tk", 15L), 8L),
+                        listOf(
+                            "and",
+                            listOf("==", "rn_has", 0L),
+                            listOf("==", "cl_has", 0L),
+                            listOf("==", "ovf_has", 0L)
+                        )
+                    ),
+                    1L,
+                    0L
+                )
+            ),
+            listOf(
+                "inb_has",
+                "i64",
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("!=", "inb_chk", 0L),
+                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
+                    ),
+                    1L,
+                    0L
+                )
+            ),
+            listOf(
                 "need_tm",
                 "i64",
                 listOf(
@@ -2642,7 +2771,8 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                                     "and",
                                     listOf("==", "rn_has", 0L),
                                     listOf("==", "cl_has", 0L),
-                                    listOf("==", "ovf_has", 0L)
+                                    listOf("==", "ovf_has", 0L),
+                                    listOf("==", "inb_has", 0L)
                                 )
                             )
                         )
@@ -2670,6 +2800,7 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                         "and",
                         listOf("<", "streak", 64L),
                         listOf("!=", listOf("and", "tk", 15L), 0L),
+                        listOf("!=", listOf("and", "tk", 15L), 8L),
                         listOf("!=", "rn_has", 0L)
                     ),
                     listOf(
@@ -2681,6 +2812,16 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                             listOf("store", "i64", listOf("i64->ptr", "act"), 16L, 1L)
                         )
                     )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "act", 0L),
+                        listOf("or", listOf(">=", "streak", 64L), listOf("==", listOf("and", "tk", 15L), 8L)),
+                        listOf("!=", "inb_has", 0L)
+                    ),
+                    listOf("set!", "act", listOf("call", "rt_acr_inbox_drain", "w", "tc"))
                 ),
                 listOf(
                     "if",
@@ -2724,6 +2865,15 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                             listOf("store", "i64", listOf("i64->ptr", "act"), 16L, 1L)
                         )
                     )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "act", 0L),
+                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
+                    ),
+                    listOf("set!", "act", listOf("call", "rt_acr_inbox_drain", "w", "tc"))
                 ),
                 listOf(
                     "if",
@@ -2785,6 +2935,15 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                             listOf("store", "i64", listOf("i64->ptr", "act"), 16L, 1L)
                         )
                     )
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf("==", "act", 0L),
+                        listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
+                    ),
+                    listOf("set!", "act", listOf("call", "rt_acr_inbox_drain", "w", "tc"))
                 )
             ),
             xaAcrRtSchedWorkerSelectLocked()
@@ -2800,7 +2959,15 @@ private fun xaAcrRtSchedWorkerSelect(): Any? {
                         "and",
                         listOf("!=", "act", 0L),
                         listOf("==", "sim", 0L),
-                        listOf("or", listOf("==", listOf("and", "tk", 7L), 0L), listOf(">=", "streak", 32L)),
+                        listOf(
+                            "or",
+                            listOf("==", listOf("and", "tk", 7L), 0L),
+                            listOf(
+                                "and",
+                                listOf(">=", "streak", 32L),
+                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L)
+                            )
+                        ),
                         listOf(
                             "!=",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_reactor_wshards")), 0L),
@@ -2985,6 +3152,11 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                 0L
                             )
                         ),
+                        listOf(
+                            "local_inb",
+                            "i64",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L)
+                        ),
                         listOf("thx", "i64", listOf("load", "i64", listOf("i64->ptr", "w"), 24L)),
                         listOf(
                             "local_tm",
@@ -3020,6 +3192,7 @@ private fun xaAcrRtSchedWorkerIdle(): Any? {
                                 listOf("!=", "local_head", 0L),
                                 listOf("!=", "local_next", 0L),
                                 listOf("!=", "local_cl", 0L),
+                                listOf("!=", "local_inb", 0L),
                                 listOf("!=", "local_tm", 0L)
                             ),
                             listOf(
@@ -3855,94 +4028,9 @@ private fun xaAcrRtSchedWorkerDispatch(): Any? {
     )
 }
 
-// Build the adaptive post-run spin of an idle worker (W=1 too: native main is its own thread).
+// Build the adaptive post-run spin of an idle worker (delegated to xa-acr-links-worker-spin).
 private fun xaAcrRtSchedWorkerSpin(): Any? {
-    return listOf(
-        "if",
-        listOf("and", listOf("==", "act", 0L), listOf("!=", "ran", 0L), listOf("==", "sim", 0L)),
-        listOf(
-            "let",
-            listOf(listOf("spin_ok", "i64", 1L)),
-            listOf(
-                "impl",
-                listOf("acr-no-reactor", listOf("progn")),
-                listOf(
-                    "portable",
-                    listOf(
-                        "if",
-                        listOf(
-                            "or",
-                            listOf("!=", listOf("call", "rt_acr_reactor_shard_has_waiters", "w"), 0L),
-                            listOf("!=", listOf("load", "i64", listOf("i64->ptr", "pdl_i"), 0L), 0L)
-                        ),
-                        listOf("set!", "spin_ok", 0L)
-                    )
-                )
-            ),
-            listOf(
-                "if",
-                listOf("!=", "spin_ok", 0L),
-                listOf(
-                    "let",
-                    listOf(listOf("sp", "i64", 0L), listOf("spa", "i64", listOf("sym-addr", "acr_idle_spinner"))),
-                    listOf("xchg", "i64", listOf("i64->ptr", "spa"), 0L, "w"),
-                    listOf(
-                        "while",
-                        listOf("<", "sp", 4096L),
-                        listOf(
-                            "if",
-                            listOf(
-                                "or",
-                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 80L), 0L),
-                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
-                                listOf(
-                                    ">",
-                                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 128064L)), 0L),
-                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 127936L)), 0L)
-                                ),
-                                listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "spa"), 0L), "w")
-                            ),
-                            listOf("break")
-                        ),
-                        listOf("spin-hint"),
-                        listOf(
-                            "if",
-                            listOf("==", listOf("and", "sp", 255L), 255L),
-                            listOf(
-                                "progn",
-                                listOf("set!", "act", listOf("call", "rt_acr_try_steal", "w", 0L)),
-                                listOf("if", listOf("!=", "act", 0L), listOf("break"))
-                            )
-                        ),
-                        listOf("set!", "sp", listOf("+", "sp", 1L))
-                    ),
-                    listOf(
-                        "let-mv",
-                        listOf(listOf("_sp_old", "i64"), listOf("_sp_ok", "b1")),
-                        listOf("cas", "i64", listOf("i64->ptr", "spa"), 0L, "w", 0L),
-                        listOf(
-                            "if",
-                            listOf(
-                                "and",
-                                listOf("==", "act", 0L),
-                                listOf(
-                                    "or",
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 80L), 0L),
-                                    listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
-                                    listOf(
-                                        ">",
-                                        listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 128064L)), 0L),
-                                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 127936L)), 0L)
-                                    )
-                                )
-                            ),
-                            listOf("continue")
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xaAcrLinksWorkerSpin()
 }
 
 // Assemble the worker loop with the original lexical scopes.

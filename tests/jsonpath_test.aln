@@ -774,6 +774,13 @@
          (qopts (match (jp/jpath-opts 65536 1024 100000 1000000) ((res/Ok o) o) ((res/Err _) (jp/default-jpath-opts))))
          (q-not (cat "$[?" (rep "!(" 1000) "@.a==1" (rep ")" 1000) "]"))
          (q-and (cat "$[?" (rep "(@.a==1 && " 512) "@.a==1" (rep ")" 512) "]"))
+         (q-esc (cat "$[\"" (rep "\\n" 3000) "\"]"))
+         (q-segs (cat "$" (rep "[0]" 2000)))
+         (q-or (cat "$[?@.a==1" (rep "||@.a==1" 1500) "]"))
+         (flat4k (jp/JArr (vec-make 4000 (jp/JInt 1))))
+         (flat4k-objs (jp/JArr (vec-make 4000 (jp/JObj (map "a" (jp/JInt 1))))))
+         (flat3k-a (jp/JArr (vec-make 3000 (jp/JInt 1))))
+         (flat3k-b (jp/JArr (vec-make 3000 (jp/JInt 2))))
          (fdoc (jp/JArr (vec (jp/JObj (map "a" (jp/JInt 1)))))))
     (->> tl
       (ck "jpatch-diff at depth 1000 succeeds without stack overflow"
@@ -785,7 +792,23 @@
       (ck "jpath-query nested ENot depth 1000 succeeds without stack overflow"
         (match (jp/jpath-query-opts q-not fdoc qopts) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil)))
       (ck "jpath-query nested EAnd depth 512 succeeds without stack overflow"
-        (match (jp/jpath-query-opts q-and fdoc qopts) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil))))))
+        (match (jp/jpath-query-opts q-and fdoc qopts) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil)))
+      (ck "jval-from-json on flat 4000-item array succeeds in O(1) stack"
+        (match (jp/jval-from-json (vec-make 4000 1)) ((res/Ok (jp/JArr xs)) (fx= (len xs) 4000)) (_ nil)))
+      (ck "jval-equal? and jval-identical? on flat 4000-item arrays succeed in O(1) stack"
+        (and (jp/jval-equal? flat4k flat4k) (jp/jval-identical? flat4k flat4k)))
+      (ck "jpath-query $..* on flat 4000-item array succeeds in O(1) stack"
+        (match (jp/jpath-query "$..*" flat4k) ((res/Ok xs) (fx= (len xs) 4000)) ((res/Err _) nil)))
+      (ck "jpath-query $..a on flat 4000-object array succeeds in O(1) stack"
+        (match (jp/jpath-query "$..a" flat4k-objs) ((res/Ok xs) (fx= (len xs) 4000)) ((res/Err _) nil)))
+      (ck "jpatch-diff on flat 3000-item arrays succeeds in O(1) stack"
+        (match (jp/jpatch-diff flat3k-a flat3k-b) ((res/Ok ops) (fx= (len ops) 3000)) ((res/Err _) nil)))
+      (ck "jpath-compile on 3000-escape string literal succeeds in O(1) stack"
+        (match (jp/jpath-compile q-esc) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "jpath-compile on 2000-segment query succeeds in O(1) stack"
+        (match (jp/jpath-compile q-segs) ((res/Ok _) t) ((res/Err _) nil)))
+      (ck "jpath-compile on 1500-branch || filter succeeds in O(1) stack"
+        (match (jp/jpath-compile q-or) ((res/Ok _) t) ((res/Err _) nil))))))
 
 ;; Tail-recursively wraps v in k single-member JObj("a": ...) containers.
 (def- deep-jobj ((k i64) (v jp/JVal)) -> jp/JVal

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 65 fns, 14 structs | 52 effectful]
+% [Alien pure view (erlang) | 66 fns, 14 structs | 53 effectful]
 % effects: spawn=8
 -module(acr_otp).
 -export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, acr_otp_self_check/0, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
@@ -26,7 +26,7 @@
 %% -type dynsupreply(M) :: {dynsupstarted, integer(), pid() | nil} | {dynsuptermed, integer(), boolean()} | {dynsupchildren, integer(), list({atom(), pid()})} | {dynsupstopped, integer()}.
 
 %% Command messages accepted by a dynamic supervisor actor.
-%% -type dynsupcmd(M) :: {dynsupstartchild, integer(), pid(), atom()} | {dynsuptermchild, integer(), pid(), atom()} | {dynsupwhichchildren, integer(), pid()} | {dynsupstop, integer(), pid()}.
+%% -type dynsupcmd(M) :: {dynsupstartchild, integer(), pid(), atom()} | {dynsuptermchild, integer(), pid(), atom()} | {dynsupwhichchildren, integer(), pid()} | {dynsupstop, integer(), pid()} | {dynsupchildlinked, pid()}.
 
 %% Reply messages sent from a task pool back to a submitter (TpFull: queue at max-pending).
 %% -type taskpoolreply(R) :: {tpresult, integer(), R} | {tperror, integer()} | {tpfull, integer()}.
@@ -147,6 +147,17 @@ gen_flush_stale() ->
         true
     end.
 
+%% Consume a one-shot proxy's terminal DOWN so completed calls leave zero stale mail.
+% local
+% !caps: !actors
+% -spec otp_await_down(pid()) -> boolean().
+otp_await_down(P) ->
+    receive
+        [down, From, _] when (From =:= P) -> true
+    after 1000 ->
+        nil
+    end.
+
 %% Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
 % local
 % !caps: (!io !actors)
@@ -159,61 +170,93 @@ gen_proxy_wait(Srv, Ref, Mref, TimeoutMs) ->
         [({gencallreply, r2, reply})(':when', (r2 =:= Ref), al_cons(true, reply)), ([exit, p, '_'])(':when', (p =:= Srv), nil), ([':down', mr, '_', '_'])(':when', ((Mref > 0) andalso (mr =:= Mref)), nil)]
     ).
 
-%% One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
-%% forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
+%% One-shot call proxy: sends the request before linking srv (so a send failure such as full
+%% mailbox or unserializable payload can never propagate an abnormal exit signal into srv),
+%% then watches srv through a removable link (or cancellable remote monitor) and forwards one outcome.
 % local
 % !caps: (!io !actors)
 % -spec gen_call_proxy(pid(), Q, integer(), pid(), integer()) -> atom().
 gen_call_proxy(Srv, Req, Ref, Caller, TimeoutMs) ->
     acr_supervisor:trap_exit(true),
-    acr_supervisor:link(Srv),
     Me = self(),
-    Mref = receive
-        [exit, P, Why] when ((P =:= Srv) andalso (Why =:= noproc)) -> M = erlang:monitor(process, Srv),
-        case is_number(M) of
-            true -> al_wrap((M + 0));
-            false -> -1
-        end
-    after 0 ->
-        0
-    end,
-    case (Mref < 0) of
+    case (not al_truthy(a___acr_rt_pid_alive(Srv))) of
         true ->
             (Caller ! {gencallfailed, Ref}),
             noproc;
         false ->
             (Srv ! {gencall, Ref, Me, Req}),
-            Got = gen_proxy_wait(Srv, Ref, Mref, TimeoutMs),
-            case (Mref > 0) of
-                true -> otp_demonitor(Mref);
-                false -> acr_supervisor:unlink(Srv)
+            acr_supervisor:link(Srv),
+            Early = receive
+                {gencallreply, R2, Reply} when (R2 =:= Ref) -> al_cons(true, Reply)
+            after 0 ->
+                nil
             end,
-            case (Got =:= nil orelse Got =:= []) of
-                true -> (Caller ! {gencallfailed, Ref});
-                false -> (Caller ! {gencallreply, Ref, al_cdr(Got)})
-            end,
-            done
+            case (not (Early =:= nil orelse Early =:= [])) of
+                true ->
+                    acr_supervisor:unlink(Srv),
+                    (Caller ! {gencallreply, Ref, al_cdr(Early)}),
+                    done;
+                false ->
+                    Mref = receive
+                        [exit, P, Why] when ((P =:= Srv) andalso (Why =:= noproc)) -> M = erlang:monitor(process, Srv),
+                        case is_number(M) of
+                            true -> al_wrap((M + 0));
+                            false -> -1
+                        end
+                    after 0 ->
+                        0
+                    end,
+                    case (Mref < 0) of
+                        true ->
+                            Late = receive
+                                {gencallreply, R2_1, Reply_1} when (R2_1 =:= Ref) -> al_cons(true, Reply_1)
+                            after 0 ->
+                                nil
+                            end,
+                            case (Late =:= nil orelse Late =:= []) of
+                                true -> (Caller ! {gencallfailed, Ref});
+                                false -> (Caller ! {gencallreply, Ref, al_cdr(Late)})
+                            end,
+                            noproc;
+                        false ->
+                            Got = gen_proxy_wait(Srv, Ref, Mref, TimeoutMs),
+                            case (Mref > 0) of
+                                true -> otp_demonitor(Mref);
+                                false -> acr_supervisor:unlink(Srv)
+                            end,
+                            case (Got =:= nil orelse Got =:= []) of
+                                true -> (Caller ! {gencallfailed, Ref});
+                                false -> (Caller ! {gencallreply, Ref, al_cdr(Got)})
+                            end,
+                            done
+                    end
+            end
     end.
 
-%% Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
-%% list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
+%% Synchronous call with crash fast-fail and timeout; a monitored one-shot proxy keeps the server's
+%% monitor list bounded, absorbs late replies, and fast-fails if sending the request fails.
 % !caps: (!io !actors)
 % -spec gen_call(pid(), Q, integer()) -> R | nil.
 gen_call(Srv, Req, TimeoutMs) ->
-    gen_flush_stale(),
-    Me = self(),
-    Ref = otp_fresh_ref(),
-    Tms = case (TimeoutMs < 0) of
-        true -> -1;
-        false -> otp_clamp_ms(TimeoutMs)
-    end,
-    _P = spawn(fun() -> al_apply(fun() -> gen_call_proxy(Srv, Req, Ref, Me, Tms) end, nil) end),
-    recv_match_opt(
-        Tms,
-        al_wrap((Tms + 2000)),
-        nil,
-        [({gencallreply, r2, reply})(':when', (r2 =:= Ref), reply), ({gencallfailed, r2})(':when', (r2 =:= Ref), nil)]
-    ).
+    case (not al_truthy(a___acr_rt_pid_alive(Srv))) of
+        true -> nil;
+        false ->
+            gen_flush_stale(),
+            Me = self(),
+            Ref = otp_fresh_ref(),
+            Tms = case (TimeoutMs < 0) of
+                true -> -1;
+                false -> otp_clamp_ms(TimeoutMs)
+            end,
+            Proxy = spawn(fun() -> al_apply(fun() -> gen_call_proxy(Srv, Req, Ref, Me, Tms) end, nil) end),
+            erlang:monitor(process, Proxy),
+            recv_match_opt(
+                Tms,
+                al_wrap((Tms + 2000)),
+                nil,
+                [({gencallreply, r2, reply})(':when', (r2 =:= Ref), otp_await_down(Proxy), reply), ({gencallfailed, r2})(':when', (r2 =:= Ref), otp_await_down(Proxy), nil), ([down, p, '_'])(':when', (p =:= Proxy), nil)]
+            )
+    end.
 
 %% Asynchronous fire-and-forget cast to a gen-server.
 % !caps: !actors
@@ -280,15 +323,24 @@ dsup_prune_ts(Ts, Now, WindowNs, Acc) ->
         end
     end.
 
-%% Spawn a child that links itself to the supervisor before running its body, so a fast
-%% normal exit can never race the link into a spurious noproc crash report.
+%% Spawn a child that links itself to the supervisor and confirms the link before running its body,
+%% preventing both spurious noproc reports on fast normal exit and unlinked ghost children if killed
+%% immediately after dyn-sup-start-child returns.
 % local
 % !caps: (!actors !ef)
 % -spec dsup_spawn_child(pid(), fun((atom()) -> R), atom()) -> pid().
 dsup_spawn_child(SupSelf, Body, Cid) ->
     C = spawn(fun() -> al_apply(fun() -> acr_supervisor:link(SupSelf),
+    begin
+        Me = self(),
+        (SupSelf ! {dynsupchildlinked, Me})
+    end,
     Body(Cid) end, nil) end),
-    C.
+    receive
+        {dynsupchildlinked, P} when (P =:= C) -> C
+    after 5000 ->
+        C
+    end.
 
 %% Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
 % local
@@ -943,37 +995,64 @@ tp_proxy_wait(Pool, Ref, Mref, TimeoutMs) ->
         [({tpresult, r2, result})(':when', (r2 =:= Ref), {tpresult, Ref, result}), ({tperror, r2})(':when', (r2 =:= Ref), {tperror, Ref}), ({tpfull, r2})(':when', (r2 =:= Ref), {tpfull, Ref}), ([exit, p, '_'])(':when', (p =:= Pool), {tperror, Ref}), ([':down', mr, '_', '_'])(':when', ((Mref > 0) andalso (mr =:= Mref)), {tperror, Ref})]
     ).
 
-%% One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
-%% crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+%% One-shot submit proxy: sends TpSubmit before linking pool (so a send failure cannot propagate an
+%% abnormal exit into pool), then watches pool via a removable link or remote monitor.
 % local
 % !caps: (!io !actors)
 % -spec tp_submit_proxy(pid(), A, integer(), integer(), pid(), integer()) -> atom().
 tp_submit_proxy(Pool, Arg, Ref, Dl, Caller, TimeoutMs) ->
     acr_supervisor:trap_exit(true),
-    acr_supervisor:link(Pool),
     Me = self(),
-    Mref = receive
-        [exit, P, Why] when ((P =:= Pool) andalso (Why =:= noproc)) -> M = erlang:monitor(process, Pool),
-        case is_number(M) of
-            true -> al_wrap((M + 0));
-            false -> -1
-        end
-    after 0 ->
-        0
-    end,
-    case (Mref < 0) of
+    case (not al_truthy(a___acr_rt_pid_alive(Pool))) of
         true ->
             (Caller ! {tperror, Ref}),
             noproc;
         false ->
             (Pool ! {tpsubmit, Ref, Me, Arg, Dl}),
-            Rep = tp_proxy_wait(Pool, Ref, Mref, TimeoutMs),
-            case (Mref > 0) of
-                true -> otp_demonitor(Mref);
-                false -> acr_supervisor:unlink(Pool)
+            acr_supervisor:link(Pool),
+            Early = receive
+                {tpresult, R2, Result} when (R2 =:= Ref) -> {tpresult, Ref, Result};
+                {tperror, R2_1} when (R2_1 =:= Ref) -> {tperror, Ref};
+                {tpfull, R2_2} when (R2_2 =:= Ref) -> {tpfull, Ref}
+            after 0 ->
+                nil
             end,
-            (Caller ! Rep),
-            done
+            case (not (Early =:= nil orelse Early =:= [])) of
+                true ->
+                    acr_supervisor:unlink(Pool),
+                    (Caller ! Early),
+                    done;
+                false ->
+                    Mref = receive
+                        [exit, P, Why] when ((P =:= Pool) andalso (Why =:= noproc)) -> M = erlang:monitor(process, Pool),
+                        case is_number(M) of
+                            true -> al_wrap((M + 0));
+                            false -> -1
+                        end
+                    after 0 ->
+                        0
+                    end,
+                    case (Mref < 0) of
+                        true ->
+                            Late = receive
+                                {tpresult, R2_3, Result_1} when (R2_3 =:= Ref) -> {tpresult, Ref, Result_1};
+                                {tperror, R2_4} when (R2_4 =:= Ref) -> {tperror, Ref};
+                                {tpfull, R2_5} when (R2_5 =:= Ref) -> {tpfull, Ref}
+                            after 0 ->
+                                {tperror, Ref}
+                            end,
+                            (Caller ! Late),
+                            noproc;
+                        false ->
+                            Rep = tp_proxy_wait(Pool, Ref, Mref, TimeoutMs),
+                            case (Mref > 0) of
+                                true -> otp_demonitor(Mref);
+                                false -> acr_supervisor:unlink(Pool)
+                            end,
+                            (Caller ! Rep),
+                            done
+                    end
+            end
     end.
 
 %% Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
@@ -995,12 +1074,13 @@ task_pool_submit(Pool, Arg, TimeoutMs) ->
                 true -> 0;
                 false -> al_wrap((sys_time_ns() + al_wrap((Tms * 1000000))))
             end,
-            _P = spawn(fun() -> al_apply(fun() -> tp_submit_proxy(Pool, Arg, Ref, Dl, Me, Tms) end, nil) end),
+            Proxy = spawn(fun() -> al_apply(fun() -> tp_submit_proxy(Pool, Arg, Ref, Dl, Me, Tms) end, nil) end),
+            erlang:monitor(process, Proxy),
             recv_match_opt(
                 Tms,
                 al_wrap((Tms + 2000)),
                 nil,
-                [({tpresult, r2, result})(':when', (r2 =:= Ref), result), ({tperror, r2})(':when', (r2 =:= Ref), nil), ({tpfull, r2})(':when', (r2 =:= Ref), nil)]
+                [({tpresult, r2, result})(':when', (r2 =:= Ref), otp_await_down(Proxy), result), ({tperror, r2})(':when', (r2 =:= Ref), otp_await_down(Proxy), nil), ({tpfull, r2})(':when', (r2 =:= Ref), otp_await_down(Proxy), nil), ([down, p, '_'])(':when', (p =:= Proxy), nil)]
             )
     end.
 

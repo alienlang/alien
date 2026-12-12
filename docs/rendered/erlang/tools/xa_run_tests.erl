@@ -1678,6 +1678,7 @@ xrt_compiler_modules() ->
         "src/xa_air_opt_loop_slp.aln",
         "src/xa_air_opt_loop_bw.aln",
         "src/xa_air_opt_kb.aln",
+        "src/xa_air_opt_airl_c.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_pwf.aln",
         "src/xa_air_opt_selftest.aln",
@@ -2960,6 +2961,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "wasm32-codegen-opt",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/wasm32_codegen_opt_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "wasm32-simd-2x128",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),
@@ -3011,6 +3020,14 @@ xrt_mt_ml_jobs(Cfg) ->
             "a64-scalar-codegen",
             "",
             xrt_aln_script(Repo, "tests/multi_target/a64_scalar_codegen_test.aln", nil),
+            Env,
+            Wd,
+            300
+        ),
+        xrt_cmd_job(
+            "a64-branch-mulovf-pairing",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", nil),
             Env,
             Wd,
             300
@@ -3107,6 +3124,14 @@ xrt_mt_ml_jobs(Cfg) ->
             "alien-s-freestanding-e2e",
             "",
             xrt_aln_script(Repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
+            "lib-cold-attach-syscall",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nil),
             Env,
             Wd,
             180
@@ -3996,6 +4021,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "cache-conc-elf-parity",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "ccelf",
+                xrt_aln_script(Repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p9-a64-lib-simd-ffi",
             "",
             al_vec([
@@ -4111,6 +4148,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 NeedCd,
                 "o1mvleaf",
                 xrt_aln_script(Repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "ra-coalesce-loop-spills",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "racoal",
+                xrt_aln_script(Repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nil),
                 EnvS
             ])
         )

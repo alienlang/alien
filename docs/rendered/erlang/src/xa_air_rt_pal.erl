@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 36 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 37 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_pal_open_flag_bit/1, xa_air_rt_pal_zeros/2, xa_air_rt_pal_concat_rev/2, xa_air_rt_pal_concat/1, xa_air_rt_pal_data/0, xa_air_rt_pal_ext_names_loop/2, xa_air_rt_pal_str_in_p/2, xa_air_rt_pal_import_names/0, xa_air_rt_pal_core_routines/0, xa_air_rt_pal_sync_net_routines/0, xa_air_rt_pal_compat_routines/0, xa_air_rt_pal_a64_pthread_tramp_ir/0, xa_air_rt_pal_x64_pthread_tramp_ir/0, xa_air_rt_pal_drop_fallback_tramp/2, xa_air_rt_pal_routines/0]).
 
@@ -116,6 +116,9 @@ xa_air_rt_pal_data() ->
             "FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n"
         ],
         [data, "rt_d_ffi_bmi2_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+        [data, "rt_d_lib_pagesz", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+        [data, "rt_d_pal_main_stk_top", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+        [data, "rt_d_pal_auxv_cache", "raw", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
         [
             data,
             "rt_d_pow10_16",
@@ -1414,6 +1417,208 @@ xa_air_rt_pal_sync_net_spawn_tc() ->
         ]
     ].
 
+%% Cache OS page size and initial main-stack VMA end from auxv once per process (never reset on shutdown).
+% local
+xa_air_rt_pal_sync_net_auxv() ->
+    [
+        [
+            routine,
+            "rt_pal_auxv_query",
+            [[want_top, i64], [fp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard, 'no-tc'],
+            [
+                impl,
+                [static, [ret, 0]],
+                [apple, [ret, 0]],
+                [windows, [ret, 0]],
+                [
+                    'x86-64-linux',
+                    ['if', ['==', want_top, 0], [ret, 4096]],
+                    [
+                        'let*',
+                        [
+                            [tp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_pal_main_stk_top"]]]],
+                            [ctop, i64, ['load-acq', i64, tp, 0]]
+                        ],
+                        ['if', ['or', ['!=', ctop, 0], ['==', want_top, 2]], [ret, ctop]],
+                        [
+                            'let',
+                            [[execfn, i64, ['call-ext-raw', "getauxval", 0, 31]]],
+                            ['if', ['==', execfn, 0], [progn, ['store-rel', i64, tp, 0, 1], [ret, 1]]],
+                            [
+                                'if',
+                                ['and', ['u>', execfn, fp], ['u<', ['-', execfn, fp], 67108864]],
+                                [
+                                    'let',
+                                    [[p, i64, execfn], [n, i64, 0]],
+                                    [
+                                        while,
+                                        ['and', ['<', n, 4096], ['!=', [zext, i64, [load, i8, ['i64->ptr', p], 0]], 0]],
+                                        ['set!', p, ['+', p, 1]],
+                                        ['set!', n, ['+', n, 1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', n, 4096],
+                                        [
+                                            'let',
+                                            [['end', i64, ['+', p, 1]]],
+                                            [
+                                                'if',
+                                                ['u<=', 'end', -4096],
+                                                [
+                                                    'let',
+                                                    [[top, i64, ['and', ['+', 'end', 4095], -4096]]],
+                                                    ['if', ['u>', top, fp], [progn, ['store-rel', i64, tp, 0, top], [ret, top]]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, 0]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[cp, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_pal_auxv_cache"]]]]],
+                        [
+                            'if',
+                            ['==', want_top, 0],
+                            ['let', [[cpg, i64, ['load-acq', i64, cp, 0]]], ['if', ['!=', cpg, 0], [ret, cpg]]],
+                            [
+                                'let',
+                                [[ctop, i64, ['load-acq', i64, cp, 8]]],
+                                ['if', ['or', ['!=', ctop, 0], ['==', want_top, 2]], [ret, ctop]]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [
+                                [pth, ptr, [alloca, 16]],
+                                [buf, ptr, [alloca, 512]],
+                                [afd, i64, -4],
+                                [have, i64, 0],
+                                [pg, i64, 4096],
+                                [execfn, i64, 0],
+                                [done, i64, 0]
+                            ],
+                            [store, i32, pth, 0, [trunc, i32, 1869770799]],
+                            [store, i32, pth, 4, [trunc, i32, 1702047587]],
+                            [store, i32, pth, 8, [trunc, i32, 1630496364]],
+                            [store, i32, pth, 12, [trunc, i32, 7764085]],
+                            [while, ['==', afd, -4], ['set!', afd, [sys, openat, -100, ['ptr->i64', pth], 524288, 0]]],
+                            [
+                                'if',
+                                ['<', afd, 0],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['and', ['!=', afd, -24], ['!=', afd, -23], ['!=', afd, -12]],
+                                        [progn, ['store-rel', i64, cp, 0, 4096], ['if', ['!=', want_top, 0], ['store-rel', i64, cp, 8, 1]]]
+                                    ],
+                                    [ret, ['if', ['==', want_top, 0], 4096, 0]]
+                                ]
+                            ],
+                            [
+                                while,
+                                ['==', done, 0],
+                                [
+                                    'let',
+                                    [[nr, i64, [sys, read, afd, ['+', ['ptr->i64', buf], have], ['-', 512, have]]]],
+                                    ['if', ['==', nr, -4], [continue]],
+                                    ['if', ['<=', nr, 0], [break]],
+                                    ['set!', have, ['+', have, nr]],
+                                    [
+                                        'let',
+                                        [[off, i64, 0]],
+                                        [
+                                            while,
+                                            ['<=', ['+', off, 16], have],
+                                            [
+                                                'let*',
+                                                [
+                                                    [ep, ptr, ['i64->ptr', ['+', ['ptr->i64', buf], off]]],
+                                                    [at, i64, [load, i64, ep, 0]],
+                                                    [av, i64, [load, i64, ep, 8]]
+                                                ],
+                                                ['if', ['==', at, 6], ['set!', pg, av]],
+                                                ['if', ['==', at, 31], ['set!', execfn, av]],
+                                                ['if', ['==', at, 0], [progn, ['set!', done, 1], [break]]]
+                                            ],
+                                            ['set!', off, ['+', off, 16]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', done, 0],
+                                            [
+                                                'let',
+                                                [['rem', i64, ['-', have, off]]],
+                                                [
+                                                    'if',
+                                                    ['and', ['>', 'rem', 0], ['>', off, 0]],
+                                                    [memcpy, buf, ['i64->ptr', ['+', ['ptr->i64', buf], off]], 'rem']
+                                                ],
+                                                ['set!', have, 'rem']
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ['sys-void', close, afd],
+                            [
+                                'if',
+                                ['or', ['<', pg, 4096], ['>', pg, 65536], ['!=', ['and', pg, ['-', pg, 1]], 0]],
+                                ['set!', pg, 4096]
+                            ],
+                            ['store-rel', i64, cp, 0, pg],
+                            ['if', ['==', want_top, 0], [ret, pg]],
+                            ['if', ['==', execfn, 0], [progn, ['store-rel', i64, cp, 8, 1], [ret, 1]]],
+                            [
+                                'if',
+                                ['and', ['u>', execfn, fp], ['u<', ['-', execfn, fp], 67108864]],
+                                [
+                                    'let',
+                                    [[p, i64, execfn], [n, i64, 0]],
+                                    [
+                                        while,
+                                        ['and', ['<', n, 4096], ['!=', [zext, i64, [load, i8, ['i64->ptr', p], 0]], 0]],
+                                        ['set!', p, ['+', p, 1]],
+                                        ['set!', n, ['+', n, 1]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['<', n, 4096],
+                                        [
+                                            'let*',
+                                            [['end', i64, ['+', p, 1]], [pm, i64, ['-', pg, 1]]],
+                                            [
+                                                'if',
+                                                ['u<=', 'end', ['-', -1, pm]],
+                                                [
+                                                    'let',
+                                                    [[top, i64, ['and', ['+', 'end', pm], ['xor', pm, -1]]]],
+                                                    ['if', ['u>', top, fp], [progn, ['store-rel', i64, cp, 8, top], [ret, top]]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Expose thread identity, stack bounds, and scheduler yield.
 % local
 xa_air_rt_pal_sync_net_stack_and_yield() ->
@@ -1459,7 +1664,8 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                             [top, i64, ['call-ext-raw', "pthread_get_stackaddr_np", 0, self]],
                             [sz, i64, ['call-ext-raw', "pthread_get_stacksize_np", 0, self]]
                         ],
-                        ['if', ['and', ['u>', top, sz], ['u>', sz, 131072]], [ret, ['+', ['-', top, sz], 65536]]],
+                        ['if', ['and', ['u>', top, sz], ['u>=', sz, 131072]], [ret, ['+', ['-', top, sz], 65536]]],
+                        ['if', ['and', ['u>', top, sz], ['u>=', sz, 32768]], [ret, ['+', ['-', top, sz], [shr, sz, 1]]]],
                         [ret, ['-', ['fp-get'], 524288]]
                     ]
                 ],
@@ -1497,50 +1703,134 @@ xa_air_rt_pal_sync_net_stack_and_yield() ->
                     [
                         'let*',
                         [
+                            [fp, i64, ['fp-get']],
                             [self, i64, ['call-ext-raw', "pthread_self", 0]],
                             [top, i64, ['call-ext-raw', "pthread_get_stackaddr_np", 0, self]],
                             [sz, i64, ['call-ext-raw', "pthread_get_stacksize_np", 0, self]]
                         ],
-                        ['if', ['and', ['u>', top, sz], ['u>', sz, 131072]], [ret, ['+', ['-', top, sz], 65536]]],
-                        [ret, ['-', ['fp-get'], 524288]]
+                        [
+                            'if',
+                            ['and', ['u>', top, sz], ['!=', sz, 0]],
+                            [
+                                'let',
+                                [[base, i64, ['-', top, sz]]],
+                                [
+                                    'if',
+                                    ['and', ['u>', fp, base], ['u<', fp, top]],
+                                    [
+                                        progn,
+                                        ['if', ['u>=', sz, 131072], [ret, ['+', base, 65536]]],
+                                        ['if', ['u>=', sz, 32768], [ret, ['+', base, [shr, sz, 1]]]]
+                                    ]
+                                ],
+                                [ret, -1]
+                            ]
+                        ],
+                        [ret, ['-', fp, 524288]]
                     ]
                 ],
                 [
                     portable,
                     [
                         'let*',
-                        [
-                            [attr_i, i64, ['ptr->i64', [alloca, 64]]],
-                            [addr_i, i64, ['ptr->i64', [alloca, 8]]],
-                            [sz_i, i64, ['ptr->i64', [alloca, 8]]],
-                            [self, i64, ['call-ext-raw', "pthread_self", 0]],
-                            [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_getattr_np", 0, self, attr_i]]]]
-                        ],
+                        [[fp, i64, ['fp-get']], [ptop, i64, [call, "rt_pal_auxv_query", 2, 0]]],
                         [
                             'if',
-                            ['==', rc1, 0],
                             [
-                                'let',
+                                'or',
+                                ['==', ptop, 0],
+                                ['and', ['u>', ptop, 1], ['u<', fp, ptop], ['u<', ['-', ptop, fp], 67108864]]
+                            ],
+                            [
+                                'if',
+                                ['==', [sys, gettid], [sys, getpid]],
                                 [
+                                    'let*',
+                                    [[rlim, ptr, [alloca, 16]], [rrc, i64, [sys, prlimit64, 0, 3, 0, ['ptr->i64', rlim]]]],
                                     [
-                                        rc2,
-                                        i64,
-                                        [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_getstack", 0, attr_i, addr_i, sz_i]]]
-                                    ]
-                                ],
-                                ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
-                                [
-                                    'if',
-                                    ['==', rc2, 0],
-                                    [
-                                        'let',
-                                        [[base, i64, [load, i64, ['i64->ptr', addr_i], 0]], [sz, i64, [load, i64, ['i64->ptr', sz_i], 0]]],
-                                        ['if', ['and', ['!=', base, 0], ['u>', sz, 131072]], [ret, ['+', base, 65536]]]
+                                        'if',
+                                        ['==', rrc, 0],
+                                        [
+                                            'let',
+                                            [[slim, i64, ['and', [load, i64, rlim, 0], -4096]]],
+                                            [
+                                                'if',
+                                                ['and', ['u>=', slim, 32768], ['u<=', slim, 67108864]],
+                                                [
+                                                    'let',
+                                                    [[top, i64, ['if', ['u>', ptop, 1], ptop, [call, "rt_pal_auxv_query", 1, fp]]]],
+                                                    [
+                                                        'if',
+                                                        ['and', ['u>', top, 1], ['u>', top, slim]],
+                                                        [
+                                                            'let',
+                                                            [[bot, i64, ['-', top, slim]]],
+                                                            [
+                                                                'if',
+                                                                ['and', ['u<', fp, top], ['u>', fp, bot]],
+                                                                [ret, ['+', bot, ['if', ['u>=', slim, 131072], 65536, [shr, slim, 1]]]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
                                     ]
                                 ]
                             ]
                         ],
-                        [ret, ['-', ['fp-get'], 524288]]
+                        [
+                            'let*',
+                            [
+                                [attr_i, i64, ['ptr->i64', [alloca, 64]]],
+                                [addr_i, i64, ['ptr->i64', [alloca, 8]]],
+                                [sz_i, i64, ['ptr->i64', [alloca, 8]]],
+                                [self, i64, ['call-ext-raw', "pthread_self", 0]],
+                                [rc1, i64, [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_getattr_np", 0, self, attr_i]]]]
+                            ],
+                            [
+                                'if',
+                                ['==', rc1, 0],
+                                [
+                                    'let',
+                                    [
+                                        [
+                                            rc2,
+                                            i64,
+                                            [sext, i64, [trunc, i32, ['call-ext-raw', "pthread_attr_getstack", 0, attr_i, addr_i, sz_i]]]
+                                        ]
+                                    ],
+                                    ['call-ext-raw-void', "pthread_attr_destroy", 0, attr_i],
+                                    [
+                                        'if',
+                                        ['==', rc2, 0],
+                                        [
+                                            'let',
+                                            [[base, i64, [load, i64, ['i64->ptr', addr_i], 0]], [sz, i64, [load, i64, ['i64->ptr', sz_i], 0]]],
+                                            [
+                                                'if',
+                                                ['and', ['!=', base, 0], ['u<=', base, ['-', -1, sz]]],
+                                                [
+                                                    'let*',
+                                                    [['end', i64, ['+', base, sz]], [hi, i64, ['if', ['u<=', 'end', -4097], ['+', 'end', 4096], -1]]],
+                                                    [
+                                                        'if',
+                                                        ['and', ['u>', fp, base], ['u<', fp, hi]],
+                                                        [
+                                                            progn,
+                                                            ['if', ['u>=', sz, 131072], [ret, ['+', base, 65536]]],
+                                                            ['if', ['u>=', sz, 32768], [ret, ['+', base, [shr, sz, 1]]]]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [ret, -1]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [ret, ['-', fp, 524288]]
+                        ]
                     ]
                 ]
             ]
@@ -2378,9 +2668,10 @@ xa_air_rt_pal_sync_net_routines() ->
     _Th4 = xa_append_fast(xa_air_rt_pal_sync_net_sockaddr(), _Th3),
     _Th5 = xa_append_fast(xa_air_rt_pal_sync_net_futex(), _Th4),
     _Th6 = xa_append_fast(xa_air_rt_pal_sync_net_stack_and_yield(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_sync_net_spawn_tc(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_sync_net_trampoline(), _Th7),
-    xa_append_fast(xa_air_rt_pal_sync_net_threads(), _Th8).
+    _Th7 = xa_append_fast(xa_air_rt_pal_sync_net_auxv(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_sync_net_spawn_tc(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_sync_net_trampoline(), _Th8),
+    xa_append_fast(xa_air_rt_pal_sync_net_threads(), _Th9).
 
 %% Emit the cold stock Linux ELF64 vDSO resolver. Other targets never call these helpers.
 % local

@@ -492,12 +492,15 @@
     (ok-let ((n (dc/dec-from-int ctx (rat-num a))) (d (dc/dec-from-int ctx (rat-den a))))
       (dc/dec-div ctx n d)))
 
-  ;; The exact rational value of a decimal; Err when 10^|exponent| would exceed the digit limit.
+  ;; The exact rational value of a decimal; Err when the coefficient or scaled result would exceed the digit limit.
   (def rat-from-dec ((lim RatLimits) (d dc/Dec)) -> (r/Result Rat str)
-    (let* ((e (dc/dec-ex d)) (c (dc/dec-coef d)) (sc (if (fx= (dc/dec-sign d) 1) (- 0 c) c)))
+    (let* ((e (dc/dec-ex d)) (c (dc/dec-coef d)) (nd (dc/dec-nd d)) (mx (ratlimits-max-digits lim))
+           (sc (if (fx= (dc/dec-sign d) 1) (- 0 c) c)))
       (cond
         ((= c 0) (r/Ok (make-rat 0 1)))
-        ((> (iabs e) (ratlimits-max-digits lim)) (r/Err "rational: limit: exponent too large"))
+        ((fx> nd mx) (r/Err "rational: limit: too many digits"))
+        ((> (iabs e) mx) (r/Err "rational: limit: exponent too large"))
+        ((and (> e 0) (> (+ nd e) mx)) (r/Err "rational: limit: exponent too large"))
         ((>= e 0) (r/Ok (make-rat (* sc (dc/pow10 (ix e))) 1)))
         (t (r/Ok (canon sc (dc/pow10 (ix (- 0 e)))))))))
 

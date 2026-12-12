@@ -15,6 +15,7 @@
 (import game.net_frame_guard :as gnet)
 (import game.soa :as gsoa)
 (import game.procgen :as gproc)
+(import game.grid_path :as gpath)
 (import game.math3d :as gm3)
 
 (def- check-core-step () -> i64
@@ -146,6 +147,18 @@
       ((not (f64= (gm3/m3-proj-s nan 100.0) 250.0)) 622)
       ;; worlds.aln negative row modulo
       ((not (fx= (gworld/world-brick-color 0 -8) (gworld/world-brick-color 0 4))) 623)
+      ;; grid_path.aln 61-bit w*h overflow must fail closed to nil instead of trapping OOB
+      ((not (null (gpath/grid-bfs-next-step 1073741824 2147483648 (u8-vec-make 16 0) 0 0 1 0))) 624)
+      ;; core.aln 61-bit offset+length overflow must fail closed to empty vectors
+      ((not (fx= (len (gcore/ag-read-u8-vec-chk "abcd" 1 1152921504606846975 255)) 0)) 625)
+      ((not (fx= (f64-vec-len (gcore/ag-read-f64-vec-chk "abcdefgh" 0 144115188075855872 144115188075855872 0.0 1.0)) 0)) 626)
+      ;; collide.aln large finite radii (>= 1e155) must not suffer false-negative r^2 overflow
+      ((not (gcol/circle-circle-hit? 0.0 0.0 1.0e200 0.0 0.0 1.0e200)) 627)
+      ((gcol/circle-circle-hit? 0.0 0.0 1.0e200 3.0e200 0.0 1.0e200) 628)
+      ((not (gcol/circleaabbhit-hit (gcol/circle-aabb-test 0.0 0.0 1.0e200 0.0 0.0 10.0 10.0))) 629)
+      ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 0.0 0.0 1.0e200 2.0e200 0.0 10.0 10.0)) 630)
+      ;; draw.aln out-of-i32 header dimensions must fail closed to "" on finish without trapping in begin
+      ((not (fx= (len (gdraw/agdl-finish (gdraw/agdl-begin 4294967296 640 0 1 1 0 1024))) 0)) 631)
       (t 0))))
 
 (def main () -> i64

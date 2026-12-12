@@ -26,6 +26,7 @@
     redis-pool-cmd redis-pool-cmd-opts redis-pool-stats redis-pool-stop)
 
   (import acr_net :as net)
+  (import acr_ref :as ref)
   (import result)
 
   ;; ============================================================================
@@ -116,10 +117,15 @@
   ;; Handle wrapping a running Redis connection pool manager actor.
   (struct RedisPool ((actor (pid RedisPoolMsg))))
 
-  ;; Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-  ;; before each request, so a late reply to a timed-out request can never match a later one.
-  (def- fresh-ref () -> i64 !io
-    (sys-time-ns))
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
+  (def- fresh-ref () -> i64 (!io !actors)
+    (let ((r (ref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
 
   ;; ============================================================================
   ;; 3. RESP3 / RESP2 Encoder
@@ -850,17 +856,19 @@
                  ((:after 0) nil))))
       (if got (drain-conn-replies) t)))
 
-  ;; Emit a synchronous Redis connection-actor RPC: drain stale replies, send req, match reply on ref.
-  (defmacro conn-rpc (conn req-ctor req-args reply-ctor timeout-val)
-    (list 'progn
-      (list 'drain-conn-replies)
-      (list 'let (list (list 'actor (list 'redisconn-actor conn))
-                       (list 'ref (list 'fresh-ref))
-                       (list 'wait (list 'reply-wait-ms conn)))
-        (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
-        (list 'recv-match
-          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
-          (list '(:after wait) timeout-val)))))
+  ;; Emit a synchronous Redis connection-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
+  (defmacro conn-rpc (conn req-ctor req-args reply-ctor dead-val timeout-val)
+    (list 'let (list (list 'actor (list 'redisconn-actor conn)))
+      (list 'if '(not (__acr_rt_pid_alive actor))
+        dead-val
+        (list 'progn
+          (list 'drain-conn-replies)
+          (list 'let (list (list 'ref (list 'fresh-ref))
+                           (list 'wait (list 'reply-wait-ms conn)))
+            (list 'send 'actor (cons req-ctor (cons '(self) (cons 'ref req-args))))
+            (list 'recv-match
+              (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+              (list '(:after wait) timeout-val)))))))
 
   ;; Run a Redis command and match its RespVal against clauses, mapping RespError/RespBlobError/unexpected to Err.
   (defmacro redis-cmd-match (conn cmd-expr cmd-name &rest clauses)
@@ -874,7 +882,7 @@
 
   ;; Execute a raw Redis command (list of argument strings) and return the decoded RespVal.
   (def redis-cmd ((conn RedisConn) (args (list str))) -> (Result RespVal str) (!io !actors)
-    (conn-rpc conn RConnCmd (args) RConnValReply (Err "io: redis-cmd actor reply timeout")))
+    (conn-rpc conn RConnCmd (args) RConnValReply (Err "io: connection closed") (Err "io: redis-cmd actor reply timeout")))
 
   ;; Execute GET key, returning (Ok nil) on RESP null, (Ok val) on string, or (Err msg).
   (def redis-get ((conn RedisConn) (key str)) -> (Result (? str) str) (!io !actors)
@@ -899,11 +907,27 @@
 
   ;; Send a batch of Redis commands in a single TCP write and return all RespVal replies in order.
   (def redis-pipeline ((conn RedisConn) (cmds (list (list str)))) -> (Result (list RespVal) str) (!io !actors)
-    (conn-rpc conn RConnPipeline (cmds) RConnPipeReply (Err "io: redis-pipeline actor reply timeout")))
+    (conn-rpc conn RConnPipeline (cmds) RConnPipeReply (Err "io: connection closed")
+      (Err "io: redis-pipeline actor reply timeout")))
 
-  ;; Close the underlying Redis TCP connection and stop its connection actor.
+  ;; Close the underlying Redis TCP connection, stop its connection actor, and consume its DOWN so
+  ;; subsequent operations observe the closed actor immediately with zero stale mail.
   (def redis-close ((conn RedisConn)) -> bool (!io !actors)
-    (conn-rpc conn RConnClose () RConnCloseReply nil))
+    (let ((actor (redisconn-actor conn)))
+      (if (not (__acr_rt_pid_alive actor))
+        nil
+        (progn
+          (drain-conn-replies)
+          (let ((ref (fresh-ref))
+                (wait (reply-wait-ms conn)))
+            (monitor actor)
+            (send actor (RConnClose (self) ref))
+            (recv-match
+              ((RConnCloseReply r ok) :when (fx= r ref)
+               (recv-match ((list 'down p _) :when (equal p actor) t) ((:after 2000) nil))
+               ok)
+              ((list 'down p _) :when (equal p actor) nil)
+              ((:after wait) nil)))))))
 
   ;; ============================================================================
   ;; 7. ACR Pooled Async Redis Client
@@ -1194,26 +1218,32 @@
                  ((:after 0) nil))))
       (if got (drain-pool-replies) t)))
 
-  ;; Check out a pooled connection within timeout-ms. On timeout the request is cancelled with the
-  ;; pool (which dequeues it or reclaims a just-granted lease), so a timed-out caller never leaks a conn.
+  ;; Check out a pooled connection within timeout-ms. Fails immediately if the pool has exited; on
+  ;; timeout the request is cancelled with the pool (which dequeues it or reclaims a just-granted lease).
   (def redis-pool-checkout ((pool RedisPool) (timeout-ms i64)) -> (Result RedisConn str) (!io !actors)
-    (if (fx< timeout-ms 0)
-      (Err "pool: checkout timeout-ms must be >= 0")
-      (progn
-        (drain-pool-replies)
-        (let ((pactor (redispool-actor pool))
-              (ref (fresh-ref))
-              (me (self)))
-          (send pactor (RPoolCheckout me ref))
-          (recv-match
-            ((RPoolConnReply r res) :when (fx= r ref) res)
-            ((:after timeout-ms)
-             (send pactor (RPoolCancel me ref))
-             (recv-match
-               ((RPoolCancelAck r) :when (fx= r ref) t)
-               ((:after 5000) nil))
-             (drain-pool-replies)
-             (Err "pool: checkout timeout")))))))
+    (let ((pactor (redispool-actor pool)))
+      (cond
+        ((fx< timeout-ms 0) (Err "pool: checkout timeout-ms must be >= 0"))
+        ((not (__acr_rt_pid_alive pactor)) (Err "pool: stopped"))
+        (t
+         (drain-pool-replies)
+         (let ((ref (fresh-ref))
+               (me (self)))
+           (send pactor (RPoolCheckout me ref))
+           (recv-match
+             ((RPoolConnReply r res) :when (fx= r ref) res)
+             ((:after timeout-ms)
+              (if (__acr_rt_pid_alive pactor)
+                (progn
+                  (send pactor (RPoolCancel me ref))
+                  (recv-match
+                    ((RPoolCancelAck r) :when (fx= r ref) t)
+                    ((:after 5000) nil)))
+                nil)
+              (drain-pool-replies)
+              (if (__acr_rt_pid_alive pactor)
+                (Err "pool: checkout timeout")
+                (Err "pool: stopped")))))))))
 
   ;; Return a healthy checked-out connection to the pool.
   (def redis-pool-checkin ((pool RedisPool) (conn RedisConn)) -> bool !actors
@@ -1244,15 +1274,18 @@
   (def redis-pool-cmd ((pool RedisPool) (args (list str))) -> (Result RespVal str) (!io !actors)
     (redis-pool-cmd-opts pool args 30000))
 
-  ;; Emit a synchronous Redis pool-actor RPC: drain stale replies, send req, match reply on ref.
+  ;; Emit a synchronous Redis pool-actor RPC: fast-fail if dead, drain stale replies, send req, match on ref.
   (defmacro pool-rpc (pool req-ctor reply-ctor timeout-ms)
-    (list 'progn
-      (list 'drain-pool-replies)
-      (list 'let (list (list 'ref (list 'fresh-ref)))
-        (list 'send (list 'redispool-actor pool) (list req-ctor '(self) 'ref))
-        (list 'recv-match
-          (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
-          (list (list ':after timeout-ms) 'nil)))))
+    (list 'let (list (list 'pactor (list 'redispool-actor pool)))
+      (list 'if '(not (__acr_rt_pid_alive pactor))
+        nil
+        (list 'progn
+          (list 'drain-pool-replies)
+          (list 'let (list (list 'ref (list 'fresh-ref)))
+            (list 'send 'pactor (list req-ctor '(self) 'ref))
+            (list 'recv-match
+              (list (list reply-ctor 'r 'val) ':when '(fx= r ref) 'val)
+              (list (list ':after timeout-ms) 'nil)))))))
 
   ;; Query pool accounting, returning nil if the pool does not answer within 5 seconds.
   (def redis-pool-stats ((pool RedisPool)) -> (? RedisPoolStats) (!io !actors)

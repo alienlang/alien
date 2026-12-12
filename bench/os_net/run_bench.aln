@@ -68,11 +68,13 @@
     nil
     (let ((_r (run-cmd (list strip-bin-p path)))) nil)))
 
-;; Build argv prefixed with taskset -c 0 when taskset is available.
-(def- pin-argv ((taskset-bin (? str)) (argv (list (? str)))) -> (list (? str))
+;; Build argv prefixed with taskset -c <ALIEN_BENCH_CPU|0> when taskset is available.
+(def- pin-argv ((taskset-bin (? str)) (argv (list (? str)))) -> (list (? str)) !exec
   (if (null taskset-bin)
     argv
-    (cons taskset-bin (cons "-c" (cons "0" argv)))))
+    (let* ((env-cpu (sh/getenv "ALIEN_BENCH_CPU"))
+           (cpu (if (and (not (null env-cpu)) (fx> (len env-cpu) 0)) env-cpu "0")))
+      (cons taskset-bin (cons "-c" (cons cpu argv))))))
 
 ;; Decode JSON stdout of a benchmark subprocess into a map, or nil on error.
 (def- decode-json-map ((raw str)) -> (? (map str any))
@@ -209,6 +211,7 @@
          (stats-iters-ok-p (mget-map s1b "seg64"))
          (stats-iters-ok-p (mget-map s1b "seg1220"))
          (stats-iters-ok-p (mget-map s2 "http1_12hdr"))
+         (stats-iters-ok-p (mget-map s2 "http1_span_parse_12hdr"))
          (stats-iters-ok-p (mget-map s2 "h2_12hdr_16k"))
          (stats-iters-ok-p (mget-map s2 "h3_qpack_16k"))
          (stats-iters-ok-p (mget-map s3 "handshake"))
@@ -407,12 +410,12 @@
                 (mk-row id "ok" role "in-memory-codec" features artifacts
                         (put mm "stripped_bytes" sz))))))))))
 
-;; Run optional C11 -O3 -march=native llhttp HTTP/1.1 standalone callback+span comparator (Suite 2).
+;; Run optional C11 -O3 -march=native llhttp HTTP/1.1 zero-alloc response parser comparator (Suite 2, ranked vs alien_os_net_http1_span_parse).
 (def- run-c-llhttp ((tmp str) (gcc-p (? str)) (strip-p (? str)) (taskset-p (? str)))
   -> (map str any) (!exec !io !fs-ro)
   (run-c-codec-bench
-    tmp "c_llhttp" "llhttp" "llhttp" "standalone-codec" "http1_12hdr" gcc-p strip-p taskset-p
-    (list "http1_12hdr_req_resp" "callback_span_parser_no_gc_map" "gcc_O3_march_native")
+    tmp "c_llhttp" "llhttp" "llhttp" "ranked-codec" "http1_parse_12hdr" gcc-p strip-p taskset-p
+    (list "http1_12hdr_resp_parse" "callback_span_parser_no_gc_map" "gcc_O3_march_native")
     (list "bench/os_net/baselines/c_llhttp_bench.c" "llhttp")
     (lambda ((dir str) (out str)) -> (list (? str))
       (list "-O3" "-march=native" "-DNDEBUG" (cat "-I" dir "/include")
@@ -526,8 +529,10 @@
 
 ;; Render os-net-1-{light,dark}.svg (Suites 1-3: strictly matched 2-bar pairs + separated sections).
 (def- render-svg-1 ((dark bool) (a-s1a f64) (a-s1b f64) (a-h1 f64) (g-h1 f64)
-                    (a-h2 f64) (c-h2 f64) (a-tls-hs f64) (o-tls-hs-pq f64)
-                    (a-tls-seal f64) (o-tls-seal f64)) -> str
+                    (a-h1s f64) (c-h1s f64) (a-h2 f64) (c-h2 f64)
+                    (a-tls-hs f64) (o-tls-hs-pq f64)
+                    (a-tls-seal f64) (o-tls-seal f64)
+                    (a-tls-rw f64) (o-tls-rw f64)) -> str
   (let* ((bg (if dark "#161b22" "#f6f8fa"))
          (bdr (if dark "#30363d" "#d0d7de"))
          (fg (if dark "#f0f6fc" "#1f2328"))
@@ -538,12 +543,23 @@
          (c-sl (if dark "#94a3b8" "#475569"))
          (c-box (if dark "#0f3d3b" "#ccfbf1"))
          (c-bb (if dark "#14b8a6" "#5eead4"))
-         (h1-x (if (f64> g-h1 0.0) (fmt2 (f64/ a-h1 g-h1)) "n/a")))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 618\" width=\"390\" height=\"618\" role=\"img\" aria-label=\"AlienNet v3 Suites 1-3 Throughput\">\n"
+         (h1-x (if (f64> g-h1 0.0) (fmt2 (f64/ a-h1 g-h1)) "n/a"))
+         (p1-ok (and (f64> a-h1 0.0) (f64> g-h1 0.0)))
+         (p2-ok (and (f64> a-h1s 0.0) (f64> c-h1s 0.0)))
+         (p3-ok (and (f64> a-h2 0.0) (f64> c-h2 0.0)))
+         (p4-ok (and (f64> a-tls-seal 0.0) (f64> o-tls-seal 0.0)))
+         (p5-ok (and (f64> a-tls-rw 0.0) (f64> o-tls-rw 0.0)))
+         (tot-p (fx+ (if p1-ok 1 0) (fx+ (if p2-ok 1 0) (fx+ (if p3-ok 1 0) (fx+ (if p4-ok 1 0) (if p5-ok 1 0))))))
+         (win-p (fx+ (if (and p1-ok (f64> a-h1 g-h1)) 1 0)
+                     (fx+ (if (and p2-ok (f64> a-h1s c-h1s)) 1 0)
+                          (fx+ (if (and p3-ok (f64> a-h2 c-h2)) 1 0)
+                               (fx+ (if (and p4-ok (f64> a-tls-seal o-tls-seal)) 1 0)
+                                    (if (and p5-ok (f64> a-tls-rw o-tls-rw)) 1 0)))))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 738\" width=\"390\" height=\"738\" role=\"img\" aria-label=\"AlienNet v3 Suites 1-3 Throughput\">\n"
          "  <title>AlienNet v3 Suites 1-3 Throughput</title>\n"
          "  <desc>Pinned 1-core AlienNet v3 suites with strictly matched 2-bar pairs and separated boundaries.</desc>\n"
          "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
-         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"614.0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
+         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"734.0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"29.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">AlienNet v3: Ring, Codecs &amp; TLS 1.3</text>\n"
          "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\"" sub "\">Pinned 1-core | Matched pairs only</text>\n"
          "  <rect x=\"16.0\" y=\"59.0\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\"" c-al "\"/>\n"
@@ -561,20 +577,25 @@
                    (cat (fmt-ops a-s1b) " msg/s") a-s1b a-s1b fg trk c-al)
          "  <line x1=\"16.0\" y1=\"236.0\" x2=\"370.0\" y2=\"236.0\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
          "  <text x=\"16.0\" y=\"254.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" sub "\">Suite 2 &amp; 3: Matched Pairs (same work)</text>\n"
-         (svg-bar2 274 "HTTP/1.1 12-Header Req+Resp Codec"
+         (svg-bar2 274 "HTTP/1.1 12-Header Codec (vs Go)"
                    (cat (fmt-ops a-h1) " ops/s") (cat (fmt-ops g-h1) " ops/s") a-h1 g-h1 fg sub trk c-al c-bl)
-         (svg-bar2 334 "HTTP/2 HPACK Huffman + 16 KiB DATA"
+         (svg-bar2 334 "HTTP/1.1 12-Hdr Span Parse (vs C11 llhttp)"
+                   (cat (fmt-ops a-h1s) " ops/s") (cat (fmt-ops c-h1s) " ops/s") a-h1s c-h1s fg sub trk c-al c-sl)
+         (svg-bar2 394 "HTTP/2 HPACK Huffman + 16 KiB DATA"
                    (cat (fmt-ops a-h2) " ops/s") (cat (fmt-ops c-h2) " ops/s") a-h2 c-h2 fg sub trk c-al c-sl)
-         (svg-bar2 394 "TLS 1.3 16 KiB Seal-Only (encrypt only)"
+         (svg-bar2 454 "TLS 1.3 16 KiB Seal-Only (encrypt only)"
                    (cat (fmt1 a-tls-seal) " MiB/s") (cat (fmt1 o-tls-seal) " MiB/s") a-tls-seal o-tls-seal fg sub trk c-al c-sl)
-         "  <line x1=\"16.0\" y1=\"452.0\" x2=\"370.0\" y2=\"452.0\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
-         "  <text x=\"16.0\" y=\"470.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" sub "\">Standalone (unmatched scopes, unranked)</text>\n"
-         (svg-bar1 490 "Alien PQ Client-Only HS (X25519MLKEM768)"
+         (svg-bar2 514 "TLS 1.3 16 KiB Bidir Seal+Open"
+                   (cat (fmt1 a-tls-rw) " MiB/s") (cat (fmt1 o-tls-rw) " MiB/s") a-tls-rw o-tls-rw fg sub trk c-al c-sl)
+         "  <line x1=\"16.0\" y1=\"572.0\" x2=\"370.0\" y2=\"572.0\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"590.0\" font-size=\"13.0\" font-weight=\"700\" fill=\"" sub "\">Standalone (unmatched scopes, unranked)</text>\n"
+         (svg-bar1 610 "Alien PQ Client-Only HS (X25519MLKEM768)"
                    (cat (fmt-ops a-tls-hs) " client HS/s (PIN-verified)") a-tls-hs a-tls-hs fg trk c-al)
-         (svg-bar1 538 "OpenSSL 3.5 PQ Client+Server Pair HS"
+         (svg-bar1 658 "OpenSSL 3.5 PQ Client+Server Pair HS"
                    (cat (fmt-ops o-tls-hs-pq) " pair HS/s (X25519MLKEM768)") o-tls-hs-pq o-tls-hs-pq fg trk c-sl)
-         "  <rect x=\"16.0\" y=\"580.0\" width=\"354.0\" height=\"28.0\" rx=\"6\" fill=\"" c-box "\" stroke=\"" c-bb "\" stroke-width=\"0.9\"/>\n"
-         "  <text x=\"193.0\" y=\"599.0\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" c-al "\">HTTP/1.1 Codec: " h1-x "x vs Go (exact parity)</text>\n"
+         "  <rect x=\"16.0\" y=\"700.0\" width=\"354.0\" height=\"28.0\" rx=\"6\" fill=\"" c-box "\" stroke=\"" c-bb "\" stroke-width=\"0.9\"/>\n"
+         "  <text x=\"193.0\" y=\"719.0\" text-anchor=\"middle\" font-size=\"13.0\" font-weight=\"700\" fill=\"" c-al "\">"
+         (str win-p) "/" (str tot-p) " Ranked #1 | HTTP/1.1 " h1-x "x vs Go</text>\n"
          "</svg>\n")))
 
 ;; Render os-net-2-{light,dark}.svg (Suite 4: Uniform smaps_probe Pss & Wasm Bundles, unranked where unmatched).
@@ -689,10 +710,10 @@
                                (mget-map ossl-jm "record_16k_seal_only"))))
          (a-q1rtt-row (mk-row "alien_os_net_quic_1rtt_1200b_seal_open" "ok"
                               "standalone-quic-1rtt" "in-memory-bio"
-                              (list "quic_v1_rfc9001" "aes128_gcm_1rtt_aead_no_hp"
+                              (list "quic_v1_rfc9001" "aes128_gcm_1rtt_aead_plus_aes128_ecb_hp_apply_remove"
+                                    "advancing_pn_header_encoded" "cached_epoch_secret_slot"
                                     "1200b_payload_client_seal_server_open"
-                                    "per_call_key_iv_kdf"
-                                    "plaintext_verified" "live_acr_quic_sansio")
+                                    "plaintext_and_hp_unmask_verified" "live_acr_quic_sansio")
                               (list "lib/os_net_quic_v1.aln" "lib/acr_quic_sansio.aln")
                               (mget-map a-s3 "quic_1rtt_1200b_seal_open")))
          (o-rw-row (if (null ossl-jm)
@@ -753,6 +774,9 @@
                                   (list "http1_12hdr_req_resp" "preparsed_url" "go_ldflags_s_w")
                                   (list "bench/os_net/baselines/go_http_bench.go")
                                   (put (mget-map go-jm "http1_12hdr") "stripped_bytes" go-sz)))
+                        (mk-row "alien_os_net_http1_span_parse" "ok" "ranked-codec" "in-memory-codec"
+                                (list "http1_12hdr_resp_parse" "zero_alloc_swar_simd_spans" "rfc9110_strict")
+                                (list "lib/os_net_http1_codec.aln") (mget-map s2-al "http1_span_parse_12hdr"))
                         c-llhttp-row
                         (mk-row "alien_os_net_h2" "ok" "ranked-codec" "in-memory-codec"
                                 (list "h2_hpack_huffman" "h2_hpack_12hdr" "h2_data_16k" "rfc9113_strict")
@@ -881,6 +905,8 @@
          (a-s1b (mget-f64 (mget-map s1b-m "seg1220") "ops_per_sec"))
          (a-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_codec") "metrics") "ops_per_sec"))
          (g-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "go_net_http") "metrics") "ops_per_sec"))
+         (a-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "metrics") "ops_per_sec"))
+         (c-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_llhttp") "metrics") "ops_per_sec"))
          (a-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_h2") "metrics") "ops_per_sec"))
          (c-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_nghttp2") "metrics") "ops_per_sec"))
          (a-hs (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_handshake") "metrics") "ops_per_sec"))
@@ -888,6 +914,8 @@
          (o-hs-pq (mget-f64 (mget-map o-hs-m "handshake_x25519mlkem768") "ops_per_sec"))
          (a-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "metrics") "mib_per_sec"))
          (o-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "metrics") "mib_per_sec"))
+         (a-rw (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal_open") "metrics") "mib_per_sec"))
+         (o-rw (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_write_read") "metrics") "mib_per_sec"))
          (t1l-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T1-TLS-Live") "metrics") "pss_kb"))
          (t1c-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T1-TLS-CA") "metrics") "pss_kb"))
          (t2d-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T2-native-dualstack") "metrics") "pss_kb"))
@@ -896,8 +924,8 @@
          (os-pss (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "c_openssl3_bio_proc") "metrics") "pss_kb"))
          (wp-gz (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-prod") "metrics") "bundle_total_gzip_bytes"))
          (wv-gz (mget-i64 (mget-map (find-row doc "suite4_memory_and_size" "T3-Wasm-browser-v2") "metrics") "bundle_total_gzip_bytes")))
-    (vec (render-svg-1 nil a-s1a a-s1b a-h1 g-h1 a-h2 c-h2 a-hs o-hs-pq a-seal o-seal)
-         (render-svg-1 t a-s1a a-s1b a-h1 g-h1 a-h2 c-h2 a-hs o-hs-pq a-seal o-seal)
+    (vec (render-svg-1 nil a-s1a a-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-hs o-hs-pq a-seal o-seal a-rw o-rw)
+         (render-svg-1 t a-s1a a-s1b a-h1 g-h1 a-h1s c-h1s a-h2 c-h2 a-hs o-hs-pq a-seal o-seal a-rw o-rw)
          (render-svg-2 nil t1l-pss t1c-pss t2d-pss t2h-pss go-pss os-pss wp-gz wv-gz)
          (render-svg-2 t t1l-pss t1c-pss t2d-pss t2h-pss go-pss os-pss wp-gz wv-gz))))
 
@@ -957,18 +985,24 @@
              (readme (read-file "bench/os_net/README.md"))
              (a-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_codec") "metrics") "ops_per_sec"))
              (g-h1 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "go_net_http") "metrics") "ops_per_sec"))
+             (a-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_http1_span_parse") "metrics") "ops_per_sec"))
+             (c-h1s (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_llhttp") "metrics") "ops_per_sec"))
              (a-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "alien_os_net_h2") "metrics") "ops_per_sec"))
              (c-h2 (mget-f64 (mget-map (find-row doc "suite2_http_codecs" "c_nghttp2") "metrics") "ops_per_sec"))
              (a-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_tls_native_record_16k_seal") "metrics") "mib_per_sec"))
              (o-seal (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "c_openssl3_bio_record_16k_seal_only") "metrics") "mib_per_sec"))
+             (a-q1 (mget-f64 (mget-map (find-row doc "suite3_tls13_bio" "alien_os_net_quic_1rtt_1200b_seal_open") "metrics") "mib_per_sec"))
              (ok-r1 (check-readme-needle readme "alien H1 ops/s" (cat (fmt-ops a-h1) " ops/s")))
              (ok-r2 (check-readme-needle readme "go H1 ops/s" (cat (fmt-ops g-h1) " ops/s")))
+             (ok-r2s (check-readme-needle readme "alien H1 span ops/s" (cat (fmt-ops a-h1s) " ops/s")))
+             (ok-r2c1 (check-readme-needle readme "llhttp H1 span ops/s" (cat (fmt-ops c-h1s) " ops/s")))
              (ok-r2b (check-readme-needle readme "alien H2 ops/s" (cat (fmt-ops a-h2) " ops/s")))
              (ok-r2c (check-readme-needle readme "nghttp2 H2 ops/s" (cat (fmt-ops c-h2) " ops/s")))
              (ok-r3 (check-readme-needle readme "alien TLS seal MiB/s" (cat (fmt1 a-seal) " MiB/s")))
              (ok-r4 (check-readme-needle readme "openssl TLS seal MiB/s" (cat (fmt1 o-seal) " MiB/s")))
+             (ok-r5 (check-readme-needle readme "alien QUIC 1-RTT MiB/s" (cat (fmt1 a-q1) " MiB/s")))
              (ok-s4 (check-readme-s4-p readme doc)))
-        (if (and ok1 ok2 ok3 ok4 ok-r1 ok-r2 ok-r2b ok-r2c ok-r3 ok-r4 ok-s4)
+        (if (and ok1 ok2 ok3 ok4 ok-r1 ok-r2 ok-r2s ok-r2c1 ok-r2b ok-r2c ok-r3 ok-r4 ok-r5 ok-s4)
           (progn (print "[PASS] bench/os_net/run_bench.aln --check: SVGs and README match results.json") 0)
           (progn
             (if (not ok1) (print-err "[FAIL] --check: os-net-1-light.svg is stale") nil)

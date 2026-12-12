@@ -1457,7 +1457,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       case int64_t{4}:
       {
         return xa_dwc_st(
-          al_if((sp < a), [&]() { return int64_t{-1}; }, [&]() { return al_fx_sub(sp, a); }),
+          al_if(((sp < int64_t{0}) || (sp < a)), [&]() { return int64_t{-1}; }, [&]() { return al_fx_sub(sp, a); }),
           fp,
           sv
         );

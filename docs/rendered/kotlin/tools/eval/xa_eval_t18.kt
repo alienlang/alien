@@ -210,7 +210,7 @@ private fun xaeT18LeafTest(s: String, `val`: Any?): Any? {
         (s == "i64" || s == "fixnum") -> {
             return Pair("ok", (numberp(`val`) && !f64p(`val`) && xaeFix61p(`val`) != null))
         }
-        s == "int" -> {
+        (s == "int" || s == "integer") -> {
             return Pair("ok", (numberp(`val`) && !f64p(`val`)))
         }
         (s == "num" || s == "number") -> {
@@ -240,7 +240,7 @@ private fun xaeT18LeafTest(s: String, `val`: Any?): Any? {
         s == "pair" -> {
             return Pair("ok", pairp(`val`))
         }
-        (s == "vec" || s == "vector") -> {
+        (s == "vec" || s == "vector" || s == "tuple") -> {
             return Pair("ok", xaeVecp(`val`))
         }
         s == "pvec" -> {
@@ -374,8 +374,13 @@ private fun xaeT18CompoundTypeTest(ty: Any?, rawTy: Any?, `val`: Any?, smap: Any
         n < 0L -> {
             return xaeRaise("Match error: type pattern cannot test " + xaeFormatSexp(rawTy))
         }
-        (hs == "quote" && n == 1L && symbolp(args.first) && args.first != null) -> {
-            return `val` == args.first
+        (hs == "quote" && n == 1L) -> {
+            val qv = args.first
+            if (symbolp(qv) && qv != null && !(qv == true) && qv.toString().length > 0L) {
+                return `val` == qv
+            } else {
+                return xaeRaise("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal")
+            }
         }
         (hs == "?" && n == 1L) -> {
             return (`val` == null || xaeT18TypeTestP(args.first, `val`, smap, tpset))
@@ -519,8 +524,13 @@ private fun xaeT18ChkCompoundTy(ty: Any?, rawTy: Any?, nomP: Any?, refineP: Any?
         n < 0L -> {
             return xaeRaise("Match error: type pattern cannot test " + xaeFormatSexp(rawTy))
         }
-        (hs == "quote" && n == 1L && symbolp(args.first) && args.first != null) -> {
-            return true
+        (hs == "quote" && n == 1L) -> {
+            val qv = args.first
+            if (symbolp(qv) && qv != null && !(qv == true) && qv.toString().length > 0L) {
+                return true
+            } else {
+                return xaeRaise("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal")
+            }
         }
         (hs == "?" && n == 1L) -> {
             return recChk(args.first)
@@ -2323,6 +2333,17 @@ fun xaeT18bChkBiOpaque(h: String, args: Any?, env: Any?, tpset: Any?, ctx: Any?)
             h == "hash" ||
             h == "vec->list" ||
             h == "vec-slice" ||
+            h == "vec-sub" ||
+            h == "vec-append" ||
+            h == "vec-take" ||
+            h == "vec-drop" ||
+            h == "vec-tail" ||
+            h == "vec-copy" ||
+            h == "vec-concat" ||
+            h == "pvec-ref" ||
+            h == "pvec-get" ||
+            h == "pvec-get-or" ||
+            h == "pvec-len" ||
             h == "slice" ||
             h == "sub" ||
             h == "car" ||
@@ -2347,6 +2368,23 @@ fun xaeT18bChkBiOpaque(h: String, args: Any?, env: Any?, tpset: Any?, ctx: Any?)
             h == "vec-set" ||
             h == "vec-get-or") -> {
             return xaeT18bChkOpaqueArgs(args, 0L, 2L, env, tpset, ctx)
+        }
+        (h == "vec-push" || h == "pvec-push" || h == "pvec-set") -> {
+            return xaeT18bChkOpaqueArgs(args, 0L, 1L, env, tpset, ctx)
+        }
+        h == "pmap-vec" -> {
+            if (pairp(args) && pairp(args.second)) {
+                return xaeT18bChkOpaqueArgs(args.second, 0L, 1L, env, tpset, ctx)
+            } else {
+                return true
+            }
+        }
+        h == "pfold" -> {
+            if (pairp(args) && pairp(args.second) && pairp(cddr(args)) && pairp(cddr(args).second)) {
+                return xaeT18bChkOpaqueArgs(cddr(args).second, 0L, 1L, env, tpset, ctx)
+            } else {
+                return true
+            }
         }
         h == "map" -> {
             return xaeT18bChkOpaqueKeys(args, env, tpset, ctx)

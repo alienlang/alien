@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 18 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 32, suite entries 518-540 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -5664,6 +5664,285 @@ fn xav_air_neg_u64_cases() -> Val {
     ]
 }
 
+/// Fail-closed MIR negative tests for rep movs, syscall rcx/r11 clobbers, mul/imul high rdx, CFI abs-imm stores, and lea amask tag bounds.
+// local
+fn xav_air_neg_soundness_cases() -> Val {
+    vec![
+        xav_amir_neg(
+            "air-mir-neg-rep-movsb-rsi-root",
+            "xfn_snd_01",
+            1,
+            true,
+            vec![0, "xfn_snd_01"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 6, 4096],
+            vec![4, 7, 8192],
+            vec![4, 1, 1],
+            vec![54],
+            vec![3, 5, -16, 6],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-rep-movsq-rdi-root",
+            "xfn_snd_02",
+            1,
+            true,
+            vec![0, "xfn_snd_02"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 6, 4096],
+            vec![4, 7, 8192],
+            vec![4, 1, 1],
+            vec![55],
+            vec![3, 5, -16, 7],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-syscall-rcx-root",
+            "xfn_snd_03",
+            1,
+            true,
+            vec![0, "xfn_snd_03"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 0, 39],
+            vec![4, 1, 0],
+            vec![53],
+            vec![3, 5, -16, 1],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-syscall-r11-root",
+            "xfn_snd_04",
+            1,
+            true,
+            vec![0, "xfn_snd_04"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 0, 39],
+            vec![4, 11, 0],
+            vec![53],
+            vec![3, 5, -16, 11],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-mul-r-rdx-root",
+            "xfn_snd_05",
+            1,
+            true,
+            vec![0, "xfn_snd_05"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 0, 2305843009213693952],
+            vec![4, 1, 8],
+            vec![63, 1],
+            vec![3, 5, -16, 2],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-imul-r-rdx-root",
+            "xfn_snd_06",
+            1,
+            true,
+            vec![0, "xfn_snd_06"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![4, 0, 2305843009213693952],
+            vec![4, 1, 8],
+            vec![64, 1],
+            vec![3, 5, -16, 2],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-cfi-mi64-abs-imm",
+            "xfn_snd_07",
+            1,
+            true,
+            vec![0, "xfn_snd_07"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![142, 5, -16, 4194304],
+            vec![2, 0, 5, -16],
+            vec![2, 1, 0, 0],
+            vec![1, 11, 1],
+            vec![31, 11, 7],
+            vec![10, 11, 4],
+            vec![5, "ne", 1],
+            vec![1, 10, 1],
+            vec![2, 11, 1, 4],
+            vec![59, 11],
+            vec![0, 1],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-cfi-gsi64-abs-imm",
+            "xfn_snd_08",
+            0,
+            true,
+            vec![0, "xfn_snd_08"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![12, 4, 16],
+            vec![150, 512, 4194304],
+            vec![70, 0, 512],
+            vec![2, 1, 0, 0],
+            vec![1, 11, 1],
+            vec![31, 11, 7],
+            vec![10, 11, 4],
+            vec![5, "ne", 1],
+            vec![1, 10, 1],
+            vec![2, 11, 1, 4],
+            vec![59, 11],
+            vec![0, 1],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-lea-amask-tag7",
+            "xfn_snd_09",
+            1,
+            true,
+            vec![0, "xfn_snd_09"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![142, 5, -16, 7],
+            vec![4, 7, 16],
+            vec![9, "rt_alloc"],
+            vec![14, 1, 0, 7],
+            vec![3, 5, -16, 1],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-lea-amask-neg1",
+            "xfn_snd_10",
+            1,
+            true,
+            vec![0, "xfn_snd_10"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 16],
+            vec![142, 5, -16, 7],
+            vec![4, 7, 16],
+            vec![9, "rt_alloc"],
+            vec![14, 1, 0, -1],
+            vec![3, 5, -16, 1],
+            vec![4, 7, 7],
+            vec![4, 6, 7],
+            vec![9, "rt_b_cons"],
+            vec![4, 0, 7],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        )
+    ]
+}
+
+/// Expected rejection reasons for `xav-air-neg-soundness-cases`.
+pub fn xav_air_neg_expected_soundness() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-mir-neg-rep-movsb-rsi-root",
+            "xfn_snd_01@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-rep-movsq-rdi-root",
+            "xfn_snd_02@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-syscall-rcx-root",
+            "xfn_snd_03@8: local code label escapes register file outside h.catch.enter handler slot"
+        ),
+        cons(
+            "air-mir-neg-syscall-r11-root",
+            "xfn_snd_04@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-mul-r-rdx-root",
+            "xfn_snd_05@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-imul-r-rdx-root",
+            "xfn_snd_06@11: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons("air-mir-neg-cfi-mi64-abs-imm", "xfn_snd_07@14: unverified call-r target r11"),
+        cons("air-mir-neg-cfi-gsi64-abs-imm", "xfn_snd_08@14: unverified call-r target r11"),
+        cons(
+            "air-mir-neg-lea-amask-tag7",
+            "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-lea-amask-neg1",
+            "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        )
+    ]
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
     xav_amir_cat_segs(
@@ -5729,7 +6008,8 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_49(),
             xav_air_neg_group_50(),
             xav_air_neg_group_51(),
-            xav_air_neg_u64_cases()
+            xav_air_neg_u64_cases(),
+            xav_air_neg_soundness_cases()
         ],
         None
     )

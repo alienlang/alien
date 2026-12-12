@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 47 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 49 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -11,6 +11,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -786,53 +787,543 @@ def xal_format_sexp_lines(xs, acc) -> str:
     else:
         return xal_format_sexp_lines(tail(xs), cons("\n", cons(format_sexp(head(xs)), acc)))
 
-# Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
-# Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+# Load and merge all cached `.xpu` slices; returns `(values status pre-txt err upres-info)` where `upres-info` is
+# `#(upres-list types-list mods-list)` when `status` is `'full`, else nil.
+# local
 # !caps: (!fs-ro !try)
-def xal_upre_load_merge(entries, secret, tmap, mseen, mods_rev, macseen, items_rev, pub_set, ext_set, has_exp, need_full):
+def xal_upre_load_merge_ex(entries, secret, tmap, mseen, mods_rev, macseen, items_rev, pub_set, ext_set, has_exp, need_full, upres_rev):
     if (entries is None):
         types_list = (
             None
             if al_num_eq(al_len(tmap), 0)
             else xal_upre_types_list(xal_sort_str_list(map_keys(tmap)), tmap, None)
         )
+        mods_list = reverse(mods_rev)
         hit_pub = xal_upre_refs_hit_pub_p(map_keys(ext_set), pub_set)
         if (al_truthy(need_full) or al_truthy(hit_pub)):
-            return (sym("full"), "", None)
+            return (sym("full"), "", None, [reverse(upres_rev), types_list, mods_list])
         elif (not al_truthy(has_exp)):
-            i1 = (None if (mods_rev is None) else [[sym("xao-pre-mods"), reverse(mods_rev)]])
+            i1 = (None if (mods_list is None) else [[sym("xao-pre-mods"), mods_list]])
             i2 = (i1 if (types_list is None) else cons([sym("xao-pre-types"), types_list], i1))
             if (i2 is None):
-                return (sym("empty"), "", None)
+                return (sym("empty"), "", None, None)
             else:
-                return (sym("priv-only"), xal_format_sexp_lines(i2, None), None)
+                return (sym("priv-only"), xal_format_sexp_lines(i2, None), None, None)
         else:
             i0 = reverse(items_rev)
-            i1 = (i0 if (mods_rev is None) else cons([sym("xao-pre-mods"), reverse(mods_rev)], i0))
+            i1 = (i0 if (mods_list is None) else cons([sym("xao-pre-mods"), mods_list], i0))
             i2 = (i1 if (types_list is None) else cons([sym("xao-pre-types"), types_list], i1))
-            return (sym("ok"), xal_format_sexp_lines(i2, None), None)
+            return (sym("ok"), xal_format_sexp_lines(i2, None), None, None)
     else:
         ent = head(entries)
         txt = (tail(ent) if al_eq(head(ent), sym("hit")) else xal_read_authentic(secret, tail(ent)))
         if (txt is None):
-            return (sym("full"), "", ("Cannot read cached prelude slice: " + ("<hit>" if al_eq(head(ent), sym("hit")) else tail(ent))))
+            return (sym("full"), "", ("Cannot read cached prelude slice: " + ("<hit>" if al_eq(head(ent), sym("hit")) else tail(ent))), None)
         else:
             f = xal_parse_upre(txt)
             if (f is None):
-                return (sym("full"), "", "Malformed cached prelude slice")
+                return (sym("full"), "", "Malformed cached prelude slice", None)
             else:
                 tmap2 = xal_upre_merge_types(nth(1, f), tmap)
                 mseen2, mods2, merr = xal_upre_merge_mods(nth(2, f), mseen, mods_rev)
                 if al_truthy(merr):
-                    return (sym("full"), "", merr)
+                    return (sym("full"), "", merr, None)
                 else:
                     macseen2, items2, dup_p = xal_upre_merge_items(nth(4, f), macseen, items_rev, None)
                     pub2 = xal_upre_put_mod_pubs(nth(2, f), xal_upre_put_strs(nth(6, f), pub_set))
                     ext2 = xal_upre_put_strs(nth(7, f), ext_set)
-                    return xal_upre_load_merge(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (has_exp if al_truthy(has_exp) else al_bool((not (nth(3, f) is None)))), (need_full if al_truthy(need_full) else (True if (not (nth(5, f) is None)) else dup_p)))
+                    return xal_upre_load_merge_ex(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (has_exp if al_truthy(has_exp) else al_bool((not (nth(3, f) is None)))), (need_full if al_truthy(need_full) else (True if (not (nth(5, f) is None)) else dup_p)), cons(f, upres_rev))
+
+# Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+# Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+# !caps: (!fs-ro !try)
+def xal_upre_load_merge(entries, secret, tmap, mseen, mods_rev, macseen, items_rev, pub_set, ext_set, has_exp, need_full):
+    st, pt, err, _info = xal_upre_load_merge_ex(entries, secret, tmap, mseen, mods_rev, macseen, items_rev, pub_set, ext_set, has_exp, need_full, None)
+    return (st, pt, err)
+
+# Insert a lowercased token (plus `@t:` and slash-split components for `mod/sym`) into `tok-set`.
+# local
+def xal_pre_add_tok(tok: str, tok_set: XalStrset) -> XalStrset:
+    low = string_downcase(tok)
+    s1 = map_put(map_put(tok_set, low, True), ("@t:" + low), True)
+    sl = string_find(low, "/", 0)
+    if ((sl > 0) and (al_wrap((sl + 1)) < al_len(low))):
+        mod = al_sub(low, 0, sl)
+        mem = al_sub(low, al_wrap((sl + 1)), al_len(low))
+        return map_put(map_put(map_put(s1, mod, True), mem, True), ("@t:" + mem), True)
+    else:
+        return s1
+
+# Linearly scan all symbol tokens in Alien source `s` (skipping comments and string literals) into `tok-set`.
+# local
+def xal_pre_scan_toks(s: str, i: int, n: int, tok_set: XalStrset) -> XalStrset:
+    if (i >= n):
+        return tok_set
+    else:
+        c = al_at(s, i)
+        if al_truthy(xal_is_lisp_ws(c)):
+            return xal_pre_scan_toks(s, bytes_skip_ws(s, i), n, tok_set)
+        elif al_num_eq(c, 59):
+            nl = bytes_find_byte(s, al_wrap((i + 1)), 10)
+            if (nl < 0):
+                return tok_set
+            else:
+                return xal_pre_scan_toks(s, al_wrap((nl + 1)), n, tok_set)
+        elif al_num_eq(c, 34):
+            return xal_pre_scan_toks(s, xal_skip_lisp_str(s, al_wrap((i + 1)), n), n, tok_set)
+        elif al_num_eq(c, 124):
+            e = xal_skip_bar_sym(s, al_wrap((i + 1)), n)
+            raw = al_sub(s, i, e)
+            nm = xal_bar_name(raw)
+            return xal_pre_scan_toks(s, e, n, (xal_pre_add_tok(nm, tok_set) if (al_len(nm) > 0) else tok_set))
+        elif (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)):
+            return xal_pre_scan_toks(s, al_wrap((i + 2)), n, tok_set)
+        elif al_truthy(xal_is_lisp_delim(c)):
+            return xal_pre_scan_toks(s, al_wrap((i + 1)), n, tok_set)
+        else:
+            e, has_up = xal_scan_lisp_atom(s, i, n, None)
+            tok = al_sub(s, i, e)
+            return xal_pre_scan_toks(s, e, n, (
+                xal_pre_add_tok((string_downcase(tok) if al_truthy(has_up) else tok), tok_set)
+                if (al_len(tok) > 0)
+                else tok_set
+            ))
+
+# Return true if any symbol in AST worklist `stk` equals `target` (case-insensitively).
+# local
+def xal_pre_ast_has_sym_p(stk: list[Any], target: str) -> bool:
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (symbolp(x) and (not (x is None)) and al_equal(string_downcase(str(x)), target)):
+            return True
+        elif pairp(x):
+            return xal_pre_ast_has_sym_p(cons(head(x), cons(tail(x), rem)), target)
+        elif vecp(x):
+            return xal_pre_ast_has_sym_p(xal_pre_push_vec(x, 0, al_len(x), rem), target)
+        else:
+            return xal_pre_ast_has_sym_p(rem, target)
+
+# Push vector elements onto an iterative AST worklist.
+# local
+def xal_pre_push_vec(v: list[Any], i: int, n: int, stk: list[Any]) -> list[Any]:
+    if (i >= n):
+        return stk
+    else:
+        return xal_pre_push_vec(v, al_wrap((i + 1)), n, cons(al_at(v, i), stk))
+
+# Collect exported names of a `(module ...)` body from its `(export ...)` clauses (`'*` sentinel if wildcard).
+# local
+def xal_pre_mod_exp_set(body, acc):
+    if (not pairp(body)):
+        return acc
+    else:
+        f = head(body)
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "export")):
+            syms = tail(f)
+            if (pairp(syms) and symbolp(head(syms)) and al_equal(str(head(syms)), "*")):
+                return sym("star")
+            else:
+                return xal_pre_mod_exp_set(tail(body), xal_pre_put_syms(syms, acc))
+        else:
+            return xal_pre_mod_exp_set(tail(body), acc)
+
+# Insert lowercased symbols from `syms` into `acc`.
+# local
+def xal_pre_put_syms(syms, acc):
+    if (not pairp(syms)):
+        return acc
+    else:
+        s = head(syms)
+        return xal_pre_put_syms(tail(syms), (map_put(acc, string_downcase(str(s)), True) if (symbolp(s) and (not (s is None))) else acc))
+
+# Push elements of proper or dotted list `xs` onto AST worklist `stk` without treating list tails as call heads.
+# local
+def xal_pre_push_list(xs, stk: list[Any]) -> list[Any]:
+    if (xs is None):
+        return stk
+    elif pairp(xs):
+        return xal_pre_push_list(tail(xs), cons(head(xs), stk))
+    else:
+        return cons(xs, stk)
+
+# Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
+# ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+# local
+def xal_pre_ast_calls_sym_p(stk: list[Any]) -> bool:
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if pairp(x):
+            hd = head(x)
+            if (symbolp(hd) and (not (hd is None))):
+                hn = string_downcase(str(hd))
+                if (al_equal(hn, "sym") or al_equal(hn, "string-to-symbol")):
+                    return True
+                elif (al_equal(hn, "funcall") or al_equal(hn, "apply")):
+                    if (pairp(tail(x)) and
+                        symbolp(head(tail(x))) and
+                        (not (head(tail(x)) is None)) and
+                        al_truthy((
+                            lambda fn:
+                                (al_equal(fn, "sym") or al_equal(fn, "string-to-symbol"))
+                        )(string_downcase(str(head(tail(x))))))):
+                        return True
+                    else:
+                        return xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
+                else:
+                    return xal_pre_ast_calls_sym_p(xal_pre_push_list(tail(x), rem))
+            else:
+                return xal_pre_ast_calls_sym_p(cons(hd, xal_pre_push_list(tail(x), rem)))
+        elif vecp(x):
+            return xal_pre_ast_calls_sym_p(xal_pre_push_vec(x, 0, al_len(x), rem))
+        else:
+            return xal_pre_ast_calls_sym_p(rem)
+
+# Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+# local
+def xal_pre_forms_safe_p(forms, exp_set, in_mod: bool, has_priv: bool, has_sym: bool) -> tuple[bool, tuple[bool, bool]]:
+    if (not pairp(forms)):
+        return cons(al_bool((not (al_truthy(has_priv) and al_truthy(has_sym)))), cons(has_priv, has_sym))
+    else:
+        f = head(forms)
+        if (not (pairp(f) and symbolp(head(f)))):
+            return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([f])))
+        else:
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "module") and pairp(tail(f))):
+                es = xal_pre_mod_exp_set(tail(tail(f)), {})
+                sub = xal_pre_forms_safe_p(tail(tail(f)), es, True, None, None)
+                if (not al_truthy(head(sub))):
+                    return cons(None, cons(True, True))
+                else:
+                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, has_sym)
+            elif al_equal(hn, "defmacro"):
+                body = (tail(tail(tail(f))) if (pairp(tail(f)) and pairp(tail(tail(f)))) else None)
+                mn = (
+                    string_downcase(str(head(tail(f))))
+                    if (pairp(tail(f)) and symbolp(head(tail(f))) and (not (head(tail(f)) is None)))
+                    else ""
+                )
+                is_priv = (
+                    (al_bool((not al_eq(exp_set, sym("star")))) and al_bool((not (mn in exp_set))))
+                    if al_truthy(in_mod)
+                    else None
+                )
+                if al_truthy(xal_pre_ast_has_sym_p([body], "defmacro")):
+                    return cons(None, cons(True, True))
+                else:
+                    return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, (has_priv if al_truthy(has_priv) else is_priv), (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([body])))
+            else:
+                return xal_pre_forms_safe_p(tail(forms), exp_set, in_mod, has_priv, (has_sym if al_truthy(has_sym) else xal_pre_ast_calls_sym_p([f])))
+
+# True when unit source `src` is safe for filtered macro-prelude extraction.
+# local
+def xal_unit_safe_for_filtered_pre_p(src: str) -> bool:
+    if (not al_truthy(xal_may_have_defmacro_p(src))):
+        return True
+    else:
+        pr = try_parse_lisp(src)
+        return (
+            head(xal_pre_forms_safe_p(al_at(pr, 1), sym("star"), None, None, None))
+            if al_eq(al_at(pr, 0), sym("ok"))
+            else None
+        )
+
+# True when any `(name arity)` pair in `types` matches `tok-set`.
+# local
+def xal_pre_types_hit_p(ts, tok_set: XalStrset) -> bool:
+    if (not pairp(ts)):
+        return None
+    elif (pairp(head(ts)) and
+        stringp(head(head(ts))) and
+        al_truthy((
+            lambda nm:
+                (al_bool((nm in tok_set)) or al_bool((("@t:" + nm) in tok_set)))
+        )(string_downcase(head(head(ts)))))):
+        return True
+    else:
+        return xal_pre_types_hit_p(tail(ts), tok_set)
+
+# True when any module name or exported member in `mods` matches `tok-set`.
+# local
+def xal_pre_mods_hit_p(ms, tok_set: XalStrset) -> bool:
+    if (not pairp(ms)):
+        return None
+    else:
+        e = head(ms)
+        mnm = (string_downcase(head(e)) if (pairp(e) and stringp(head(e))) else "")
+        exps = (head(tail(e)) if (pairp(e) and pairp(tail(e))) else None)
+        if (((al_len(mnm) > 0) and (mnm in tok_set)) or
+            al_truthy(xal_pre_mod_exps_hit_p(mnm, exps, tok_set))):
+            return True
+        else:
+            return xal_pre_mods_hit_p(tail(ms), tok_set)
+
+# True when any exported symbol name in `exps` (bare or `mnm/exp`) hits `tok-set`.
+# local
+def xal_pre_mod_exps_hit_p(mnm: str, exps, tok_set: XalStrset) -> bool:
+    if (not pairp(exps)):
+        return None
+    elif (stringp(head(exps)) and
+        al_truthy((
+            lambda nm:
+                (
+                    al_bool((nm in tok_set)) or
+                    (al_bool(((mnm + "/" + nm) in tok_set)) or al_bool((("@t:" + mnm + "/" + nm) in tok_set)))
+                )
+        )(string_downcase(head(exps))))):
+        return True
+    else:
+        return xal_pre_mod_exps_hit_p(mnm, tail(exps), tok_set)
+
+# True when any public definition name in `pdefs` hits `tok-set`.
+# local
+def xal_pre_pdefs_hit_p(pdefs, tok_set: XalStrset) -> bool:
+    if (not pairp(pdefs)):
+        return None
+    elif (stringp(head(pdefs)) and (string_downcase(head(pdefs)) in tok_set)):
+        return True
+    else:
+        return xal_pre_pdefs_hit_p(tail(pdefs), tok_set)
+
+# True when cached `.xpu` record `u` exposes any type, module, or public definition referenced in `tok-set`.
+# local
+def xal_upre_hits_toks_p(u, tok_set: XalStrset) -> bool:
+    return al_or(
+        xal_pre_types_hit_p(nth(1, u), tok_set),
+        lambda: al_or(xal_pre_mods_hit_p(nth(2, u), tok_set), lambda: xal_pre_pdefs_hit_p(nth(6, u), tok_set))
+    )
+
+# Build index map `idx -> (cons src upre)` and seed initial macro-active unit indices from verified `.xpu` slices.
+# local
+def xal_pre_seed_active(srcs: XalStrlist, upres: list[Any], idx: int, umap: dict[int, Any], rset: dict[int, bool], wl: XalIntlist) -> list[Any]:
+    if ((srcs is None) or (upres is None)):
+        return [umap, rset, wl, idx]
+    else:
+        s = head(srcs)
+        u = head(upres)
+        act = (
+            al_bool((not (nth(3, u) is None))) or
+            (pairp(nth(4, u)) or (al_bool((not (nth(5, u) is None))) or pairp(nth(7, u))))
+        )
+        umap1 = map_put(umap, idx, cons(s, u))
+        rset1 = (map_put(rset, idx, True) if al_truthy(act) else rset)
+        wl1 = (cons(idx, wl) if al_truthy(act) else wl)
+        return xal_pre_seed_active(tail(srcs), tail(upres), al_wrap((idx + 1)), umap1, rset1, wl1)
+
+# Add exact compiler-computed `ext-refs` from a `need-full = nil` `.xpu` slice into `tok-set`.
+# local
+def xal_pre_add_ext_refs(refs, tok_set: XalStrset) -> XalStrset:
+    if (not pairp(refs)):
+        return tok_set
+    else:
+        return xal_pre_add_ext_refs(tail(refs), (xal_pre_add_tok(head(refs), tok_set) if stringp(head(refs)) else tok_set))
+
+# Add every symbol occurring anywhere in AST worklist `stk` (including inside quotes, matching `xa-xao-reach-all-ext` line 996) into `tok-set`.
+# local
+def xal_pre_add_ast_syms(stk: list[Any], tok_set: XalStrset) -> XalStrset:
+    if (stk is None):
+        return tok_set
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (symbolp(x) and (not (x is None))):
+            return xal_pre_add_ast_syms(rem, xal_pre_add_tok(str(x), tok_set))
+        elif pairp(x):
+            return xal_pre_add_ast_syms(cons(head(x), cons(tail(x), rem)), tok_set)
+        elif vecp(x):
+            return xal_pre_add_ast_syms(xal_pre_push_vec(x, 0, al_len(x), rem), tok_set)
+        else:
+            return xal_pre_add_ast_syms(rem, tok_set)
+
+# Collect imported module names and all symbols inside every `(defmacro ...)` body (for cross-unit macro chains) into `tok-set`.
+# local
+def xal_pre_add_form_imps_macs(forms, tok_set: XalStrset) -> XalStrset:
+    if (not pairp(forms)):
+        return tok_set
+    else:
+        f = head(forms)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "import") and symbolp(head(tail(f))) and (not (head(tail(f)) is None))):
+                return xal_pre_add_form_imps_macs(tail(forms), map_put(tok_set, string_downcase(str(head(tail(f)))), True))
+            elif al_equal(hn, "module"):
+                return xal_pre_add_form_imps_macs(tail(forms), xal_pre_add_form_imps_macs(tail(tail(f)), tok_set))
+            elif (al_equal(hn, "defmacro") and pairp(tail(tail(f)))):
+                return xal_pre_add_form_imps_macs(tail(forms), xal_pre_add_ast_syms([tail(tail(tail(f)))], tok_set))
+            else:
+                return xal_pre_add_form_imps_macs(tail(forms), tok_set)
+        else:
+            return xal_pre_add_form_imps_macs(tail(forms), tok_set)
+
+# Collect `(import <mod> ...)` names and `defmacro` body symbols of `s` into `tok-set`.
+# local
+def xal_pre_add_src_imps(s: str, tok_set: XalStrset) -> XalStrset:
+    pr = try_parse_lisp(s)
+    if al_eq(al_at(pr, 0), sym("ok")):
+        return xal_pre_add_form_imps_macs(al_at(pr, 1), tok_set)
+    else:
+        return tok_set
+
+# Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+# Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
+# plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
+# local
+def xal_pre_scan_wl(wl: XalIntlist, umap: dict[int, Any], tok_set: XalStrset, seed_p: bool) -> tuple[bool, XalStrset]:
+    if (wl is None):
+        return cons(True, tok_set)
+    else:
+        ent = umap.get(head(wl))
+        s = head(ent)
+        u = tail(ent)
+        if (not al_truthy(xal_unit_safe_for_filtered_pre_p(s))):
+            return cons(None, tok_set)
+        else:
+            ts1 = (
+                xal_pre_add_src_imps(s, xal_pre_add_ext_refs(nth(7, u), tok_set))
+                if (al_truthy(seed_p) and (nth(5, u) is None))
+                else xal_pre_scan_toks(s, xal_skip_shebang(s, al_len(s)), al_len(s), tok_set)
+            )
+            return xal_pre_scan_wl(tail(wl), umap, ts1, seed_p)
+
+# Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
+# local
+def xal_pre_pull_deps(i: int, n: int, umap: dict[int, Any], tok_set: XalStrset, rset: dict[int, bool], new_wl: XalIntlist) -> tuple[dict[int, bool], XalIntlist]:
+    if (i >= n):
+        return cons(rset, new_wl)
+    elif (i in rset):
+        return xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, rset, new_wl)
+    else:
+        u = tail(umap.get(i))
+        if al_truthy(xal_upre_hits_toks_p(u, tok_set)):
+            return xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, map_put(rset, i, True), cons(i, new_wl))
+        else:
+            return xal_pre_pull_deps(al_wrap((i + 1)), n, umap, tok_set, rset, new_wl)
+
+# Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+# local
+def xal_pre_closure_loop(wl: XalIntlist, n: int, umap: dict[int, Any], tok_set: XalStrset, rset: dict[int, bool], seed_p: bool) -> Any:
+    if (wl is None):
+        if (al_len(rset) < n):
+            return rset
+        else:
+            return None
+    else:
+        sc = xal_pre_scan_wl(wl, umap, tok_set, seed_p)
+        if (not al_truthy(head(sc))):
+            return None
+        else:
+            pr = xal_pre_pull_deps(0, n, umap, tail(sc), rset, None)
+            return xal_pre_closure_loop(tail(pr), n, umap, tail(sc), head(pr), None)
+
+# Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1.
+# local
+def xal_pre_skip_balanced(s: str, i: int, n: int, depth: int) -> int:
+    if (i >= n):
+        return -1
+    else:
+        c = al_at(s, i)
+        if al_truthy(xal_is_lisp_ws(c)):
+            return xal_pre_skip_balanced(s, bytes_skip_ws(s, i), n, depth)
+        elif al_num_eq(c, 59):
+            nl = bytes_find_byte(s, al_wrap((i + 1)), 10)
+            if (nl < 0):
+                return -1
+            else:
+                return xal_pre_skip_balanced(s, al_wrap((nl + 1)), n, depth)
+        elif al_num_eq(c, 34):
+            return xal_pre_skip_balanced(s, xal_skip_lisp_str(s, al_wrap((i + 1)), n), n, depth)
+        elif al_num_eq(c, 124):
+            return xal_pre_skip_balanced(s, xal_skip_bar_sym(s, al_wrap((i + 1)), n), n, depth)
+        elif al_num_eq(c, 40):
+            return xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+        elif al_num_eq(c, 41):
+            if (depth <= 1):
+                return al_wrap((i + 1))
+            else:
+                return xal_pre_skip_balanced(s, al_wrap((i + 1)), n, al_wrap((depth - 1)))
+        else:
+            return xal_pre_skip_balanced(s, al_wrap((i + 1)), n, depth)
+
+# Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue.
+# local
+def xal_pre_strip_hdrs(s: str, i: int, n: int) -> Any:
+    p = bytes_skip_ws(s, i)
+    if (p >= n):
+        return ""
+    elif (((al_wrap((p + 15)) <= n) and al_truthy(string_eq_at(s, p, "(xao-pre-types "))) or
+        ((al_wrap((p + 14)) <= n) and al_truthy(string_eq_at(s, p, "(xao-pre-mods ")))):
+        end = xal_pre_skip_balanced(s, al_wrap((p + 1)), n, 1)
+        if (end < 0):
+            return None
+        else:
+            return xal_pre_strip_hdrs(s, end, n)
+    else:
+        return al_sub(s, p, n)
+
+# Build filtered source list (`src_k` when `k` is in `rset`, `""` otherwise) and narrow memo key parts.
+# local
+def xal_pre_filter_inputs(srcs: XalStrlist, shas: XalStrlist, idx: int, rset: dict[int, bool], fsrcs_rev: XalStrlist, kparts_rev: XalStrlist) -> tuple[XalStrlist, XalStrlist]:
+    if (srcs is None):
+        return cons(reverse(fsrcs_rev), reverse(kparts_rev))
+    elif (idx in rset):
+        return xal_pre_filter_inputs(tail(srcs), tail(shas), al_wrap((idx + 1)), rset, cons(head(srcs), fsrcs_rev), cons((str(idx) + ":" + head(shas)), kparts_rev))
+    else:
+        return xal_pre_filter_inputs(tail(srcs), tail(shas), al_wrap((idx + 1)), rset, cons("", fsrcs_rev), kparts_rev)
+
+# Extract or reuse the filtered macro prelude memo over relevant subset `rset`, then splice full `.xpu` types/mods headers.
+# local
+# !caps: (!io !fs !exec !actors !try)
+def xal_prepare_macro_fstats_filtered(rset: dict[int, bool], all_types: list[Any], all_mods: list[Any], user_paths: XalStrlist, fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, comp_key: str, cache_dir: str, compiler_bin: str, secret: str, nw: int, ts: str):
+    fi = xal_pre_filter_inputs(srcs, src_shas, 0, rset, None, None)
+    fsrcs = head(fi)
+    memo_path = xal_path_join(
+        cache_dir,
+        ("xmq_" + xal_sha256_multi_hex(cons(comp_key, cons("xmpq2", cons(str(xal_list_len(srcs)), tail(fi))))) + ".xmq")
+    )
+    memo = xal_read_authentic(secret, memo_path)
+    raw_pre, perr = (
+    (memo, None)
+    if (not (memo is None))
+    else (
+        lambda pt, err:
+            (
+                (None, err)
+                if al_truthy(err)
+                else (
+                    lambda mw:
+                        ((
+                            None
+                            if (al_eq(al_at(mw, 0), sym("ok")) and al_truthy(al_at(mw, 1)))
+                            else xal_cleanup_atomic_tmps(memo_path, "xmq", ts)
+                        ), (pt, None))[-1]
+                )(xa_try((lambda : xal_atomic_write_auth_ts(secret, pt, memo_path, 420, "xmq", ts))))
+            )
+    )(*(xal_extract_macro_prelude(fsrcs, compiler_bin, cache_dir, ts)))
+)
+    if al_truthy(perr):
+        return (None, None, "", {}, {}, perr)
+    elif al_num_eq(al_len(raw_pre), 0):
+        return xal_macro_fstats_from_prelude("", user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+    else:
+        items_txt = xal_pre_strip_hdrs(raw_pre, 0, al_len(raw_pre))
+        if (items_txt is None):
+            return xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+        elif al_num_eq(al_len(items_txt), 0):
+            return xal_macro_fstats_from_prelude("", user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+        else:
+            t_hdr = ("" if (all_types is None) else (format_sexp([sym("xao-pre-types"), all_types]) + "\n"))
+            m_hdr = ("" if (all_mods is None) else (format_sexp([sym("xao-pre-mods"), all_mods]) + "\n"))
+            pre_txt = bytes_concat([t_hdr, m_hdr, items_txt])
+            return xal_macro_fstats_from_prelude(pre_txt, user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
 
 # When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
-# whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+# filtered or whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
 # and expand affected units in parallel (.xme).
 # !caps: (!io !fs !exec !actors !try)
 def xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_dir, compiler_bin, secret, nw):
@@ -855,7 +1346,7 @@ def xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_d
             elif al_truthy(uerr):
                 return (None, None, None, "", {}, {}, uerr)
             else:
-                ust, pre_txt, merr = xal_upre_load_merge(uentries, secret, {}, {}, None, {}, None, {}, {}, None, None)
+                ust, pre_txt, merr, uinfo = xal_upre_load_merge_ex(uentries, secret, {}, {}, None, {}, None, {}, {}, None, None, None)
                 if al_truthy(merr):
                     return (None, None, None, "", {}, {}, merr)
                 elif al_eq(ust, sym("empty")):
@@ -864,7 +1355,17 @@ def xal_prepare_macro_fstats_with(user_paths, fstats, src_map, comp_key, cache_d
                     eff_p, eff_f, pt, xme_m, xme_i, err = xal_macro_fstats_from_prelude(pre_txt, user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
                     return (eff_p, eff_f, None, pt, xme_m, xme_i, err)
                 else:
-                    eff_p, eff_f, pt, xme_m, xme_i, err = xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+                    seed = (xal_pre_seed_active(srcs, al_at(uinfo, 0), 0, {}, {}, None) if al_truthy(uinfo) else None)
+                    rset = (
+                        xal_pre_closure_loop(al_at(seed, 2), al_at(seed, 3), al_at(seed, 0), {}, al_at(seed, 1), True)
+                        if al_truthy(seed)
+                        else None
+                    )
+                    eff_p, eff_f, pt, xme_m, xme_i, err = (
+    xal_prepare_macro_fstats_filtered(rset, al_at(uinfo, 1), al_at(uinfo, 2), user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+    if al_truthy(rset)
+    else xal_prepare_macro_fstats_full(user_paths, fstats, src_shas, srcs, comp_key, cache_dir, compiler_bin, secret, nw, ts)
+)
                     return (eff_p, eff_f, (src_map if al_num_eq(al_len(pt), 0) else None), pt, xme_m, xme_i, err)
 
 # Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the

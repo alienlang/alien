@@ -1,4 +1,3 @@
-
 ;;; ---------------------------------------------------------------------------
 ;;; Cross-file .xao manifest defmacro prelude & authenticated .xme unit cache
 ;;; ---------------------------------------------------------------------------
@@ -514,45 +513,403 @@
     (bytes-concat (reverse acc))
     (xal-format-sexp-lines (cdr xs) (cons "\n" (cons (format-sexp (car xs)) acc)))))
 
-;; Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
-;; Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
-(def xal-upre-load-merge (entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full) (!fs-ro !try)
+;; Load and merge all cached `.xpu` slices; returns `(values status pre-txt err upres-info)` where `upres-info` is
+;; `#(upres-list types-list mods-list)` when `status` is `'full`, else nil.
+(def- xal-upre-load-merge-ex (entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full upres-rev) (!fs-ro !try)
   (if (null entries)
     (let* ((types-list (if (fx= (len tmap) 0) nil (xal-upre-types-list (xal-sort-str-list (map-keys tmap)) tmap nil)))
+           (mods-list (reverse mods-rev))
            (hit-pub (xal-upre-refs-hit-pub-p (map-keys ext-set) pub-set)))
       (cond
-        ((or need-full hit-pub) (values 'full "" nil))
+        ((or need-full hit-pub) (values 'full "" nil (vec (reverse upres-rev) types-list mods-list)))
         ((not has-exp)
-         (let* ((i1 (if (null mods-rev) nil (list (list 'xao-pre-mods (reverse mods-rev)))))
+         (let* ((i1 (if (null mods-list) nil (list (list 'xao-pre-mods mods-list))))
                 (i2 (if (null types-list) i1 (cons (list 'xao-pre-types types-list) i1))))
            (if (null i2)
-             (values 'empty "" nil)
-             (values 'priv-only (xal-format-sexp-lines i2 nil) nil))))
+             (values 'empty "" nil nil)
+             (values 'priv-only (xal-format-sexp-lines i2 nil) nil nil))))
         (t
          (let* ((i0 (reverse items-rev))
-                (i1 (if (null mods-rev) i0 (cons (list 'xao-pre-mods (reverse mods-rev)) i0)))
+                (i1 (if (null mods-list) i0 (cons (list 'xao-pre-mods mods-list) i0)))
                 (i2 (if (null types-list) i1 (cons (list 'xao-pre-types types-list) i1))))
-           (values 'ok (xal-format-sexp-lines i2 nil) nil)))))
+           (values 'ok (xal-format-sexp-lines i2 nil) nil nil)))))
     (let* ((ent (car entries))
            (txt (if (eq (car ent) 'hit) (cdr ent) (xal-read-authentic secret (cdr ent)))))
       (if (null txt)
-        (values 'full "" (cat "Cannot read cached prelude slice: " (if (eq (car ent) 'hit) "<hit>" (cdr ent))))
+        (values 'full "" (cat "Cannot read cached prelude slice: " (if (eq (car ent) 'hit) "<hit>" (cdr ent))) nil)
         (let ((f (xal-parse-upre txt)))
           (if (null f)
-            (values 'full "" "Malformed cached prelude slice")
+            (values 'full "" "Malformed cached prelude slice" nil)
             (let ((tmap2 (xal-upre-merge-types (nth 1 f) tmap)))
               (bind (mseen2 mods2 merr) (xal-upre-merge-mods (nth 2 f) mseen mods-rev)
                 (if merr
-                  (values 'full "" merr)
+                  (values 'full "" merr nil)
                   (bind (macseen2 items2 dup-p) (xal-upre-merge-items (nth 4 f) macseen items-rev nil)
                     (let ((pub2 (xal-upre-put-mod-pubs (nth 2 f) (xal-upre-put-strs (nth 6 f) pub-set)))
                           (ext2 (xal-upre-put-strs (nth 7 f) ext-set)))
-                      (xal-upre-load-merge (cdr entries) secret tmap2 mseen2 mods2 macseen2 items2 pub2 ext2
+                      (xal-upre-load-merge-ex (cdr entries) secret tmap2 mseen2 mods2 macseen2 items2 pub2 ext2
                         (or has-exp (not (null (nth 3 f))))
-                        (or need-full (not (null (nth 5 f))) dup-p)))))))))))))
+                        (or need-full (not (null (nth 5 f))) dup-p)
+                        (cons f upres-rev)))))))))))))
+
+;; Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
+;; Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
+(def xal-upre-load-merge (entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full) (!fs-ro !try)
+  (bind (st pt err _info)
+      (xal-upre-load-merge-ex entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full nil)
+    (values st pt err)))
+
+;; Insert a lowercased token (plus `@t:` and slash-split components for `mod/sym`) into `tok-set`.
+(def- xal-pre-add-tok ((tok str) (tok-set xal-StrSet)) -> xal-StrSet
+  (let* ((low (string-downcase tok))
+         (s1 (put (put tok-set low t) (cat "@t:" low) t))
+         (sl (string-find low "/" 0)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) (len low)))
+      (let ((mod (sub low 0 sl))
+            (mem (sub low (fx+ sl 1) (len low))))
+        (put (put (put s1 mod t) mem t) (cat "@t:" mem) t))
+      s1)))
+
+;; Linearly scan all symbol tokens in Alien source `s` (skipping comments and string literals) into `tok-set`.
+(def- xal-pre-scan-toks ((s str) (i i64) (n i64) (tok-set xal-StrSet)) -> xal-StrSet
+  (if (fx>= i n)
+    tok-set
+    (let ((c (at s i)))
+      (cond
+        ((xal-is-lisp-ws c) (xal-pre-scan-toks s (bytes-skip-ws s i) n tok-set))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0) tok-set (xal-pre-scan-toks s (fx+ nl 1) n tok-set))))
+        ((fx= c 34) (xal-pre-scan-toks s (xal-skip-lisp-str s (fx+ i 1) n) n tok-set))
+        ((fx= c 124)
+         (let* ((e (xal-skip-bar-sym s (fx+ i 1) n))
+                (raw (sub s i e))
+                (nm (xal-bar-name raw)))
+           (xal-pre-scan-toks s e n (if (fx> (len nm) 0) (xal-pre-add-tok nm tok-set) tok-set))))
+        ;; `,@` is one reader prefix: the byte after it starts a token, so a `|...|` there is a bar symbol.
+        ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (xal-pre-scan-toks s (fx+ i 2) n tok-set))
+        ((xal-is-lisp-delim c) (xal-pre-scan-toks s (fx+ i 1) n tok-set))
+        (t
+         (bind (e has-up) (xal-scan-lisp-atom s i n nil)
+           (let ((tok (sub s i e)))
+             (xal-pre-scan-toks s e n
+               (if (fx> (len tok) 0) (xal-pre-add-tok (if has-up (string-downcase tok) tok) tok-set) tok-set)))))))))
+
+;; Return true if any symbol in AST worklist `stk` equals `target` (case-insensitively).
+(def- xal-pre-ast-has-sym-p ((stk list) (target str)) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)) (equal (string-downcase (str x)) target)) t)
+        ((pairp x) (xal-pre-ast-has-sym-p (cons (car x) (cons (cdr x) rem)) target))
+        ((vecp x) (xal-pre-ast-has-sym-p (xal-pre-push-vec x 0 (vec-len x) rem) target))
+        (t (xal-pre-ast-has-sym-p rem target))))))
+
+;; Push vector elements onto an iterative AST worklist.
+(def- xal-pre-push-vec ((v vec) (i i64) (n i64) (stk list)) -> list
+  (if (fx>= i n) stk (xal-pre-push-vec v (fx+ i 1) n (cons (at v i) stk))))
+
+;; Collect exported names of a `(module ...)` body from its `(export ...)` clauses (`'*` sentinel if wildcard).
+(def- xal-pre-mod-exp-set (body acc)
+  (if (not (pairp body))
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "export"))
+        (let ((syms (cdr f)))
+          (if (and (pairp syms) (symbolp (car syms)) (equal (str (car syms)) "*"))
+            'star
+            (xal-pre-mod-exp-set (cdr body) (xal-pre-put-syms syms acc))))
+        (xal-pre-mod-exp-set (cdr body) acc)))))
+
+;; Insert lowercased symbols from `syms` into `acc`.
+(def- xal-pre-put-syms (syms acc)
+  (if (not (pairp syms))
+    acc
+    (let ((s (car syms)))
+      (xal-pre-put-syms (cdr syms)
+        (if (and (symbolp s) (not (null s))) (put acc (string-downcase (str s)) t) acc)))))
+
+;; Push elements of proper or dotted list `xs` onto AST worklist `stk` without treating list tails as call heads.
+(def- xal-pre-push-list (xs (stk list)) -> list
+  (cond
+    ((null xs) stk)
+    ((pairp xs) (xal-pre-push-list (cdr xs) (cons (car xs) stk)))
+    (t (cons xs stk))))
+
+;; Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
+;; ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
+(def- xal-pre-ast-calls-sym-p ((stk list)) -> bool
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((pairp x)
+         (let ((hd (car x)))
+           (if (and (symbolp hd) (not (null hd)))
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((or (equal hn "sym") (equal hn "string-to-symbol")) t)
+                 ((or (equal hn "funcall") (equal hn "apply"))
+                  (if (and (pairp (cdr x)) (symbolp (cadr x)) (not (null (cadr x)))
+                           (let ((fn (string-downcase (str (cadr x)))))
+                             (or (equal fn "sym") (equal fn "string-to-symbol"))))
+                    t
+                    (xal-pre-ast-calls-sym-p (xal-pre-push-list (cdr x) rem))))
+                 (t (xal-pre-ast-calls-sym-p (xal-pre-push-list (cdr x) rem)))))
+             (xal-pre-ast-calls-sym-p (cons hd (xal-pre-push-list (cdr x) rem))))))
+        ((vecp x) (xal-pre-ast-calls-sym-p (xal-pre-push-vec x 0 (vec-len x) rem)))
+        (t (xal-pre-ast-calls-sym-p rem))))))
+
+;; Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`.
+(def- xal-pre-forms-safe-p (forms exp-set (in-mod bool) (has-priv bool) (has-sym bool)) -> (pair bool (pair bool bool))
+  (if (not (pairp forms))
+    (cons (not (and has-priv has-sym)) (cons has-priv has-sym))
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv
+          (or has-sym (xal-pre-ast-calls-sym-p (list f))))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (equal hn "module") (pairp (cdr f)))
+             (let* ((es (xal-pre-mod-exp-set (cddr f) (map)))
+                    (sub (xal-pre-forms-safe-p (cddr f) es t nil nil)))
+               (if (not (car sub))
+                 (cons nil (cons t t))
+                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv has-sym))))
+            ((equal hn "defmacro")
+             (let* ((body (if (and (pairp (cdr f)) (pairp (cddr f))) (cdr (cddr f)) nil))
+                    (mn (if (and (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))) (string-downcase (str (cadr f))) ""))
+                    (is-priv (and in-mod (not (eq exp-set 'star)) (not (has exp-set mn)))))
+               (if (xal-pre-ast-has-sym-p (list body) "defmacro")
+                 (cons nil (cons t t))
+                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod (or has-priv is-priv)
+                   (or has-sym (xal-pre-ast-calls-sym-p (list body)))))))
+            (t
+             (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv
+               (or has-sym (xal-pre-ast-calls-sym-p (list f)))))))))))
+
+;; True when unit source `src` is safe for filtered macro-prelude extraction.
+(def- xal-unit-safe-for-filtered-pre-p ((src str)) -> bool
+  (if (not (xal-may-have-defmacro-p src))
+    t
+    (let ((pr (try-parse-lisp src)))
+      (and (eq (at pr 0) 'ok) (car (xal-pre-forms-safe-p (at pr 1) 'star nil nil nil))))))
+
+;; True when any `(name arity)` pair in `types` matches `tok-set`.
+(def- xal-pre-types-hit-p (ts (tok-set xal-StrSet)) -> bool
+  (cond
+    ((not (pairp ts)) nil)
+    ((and (pairp (car ts)) (stringp (car (car ts)))
+          (let ((nm (string-downcase (car (car ts)))))
+            (or (has tok-set nm) (has tok-set (cat "@t:" nm)))))
+     t)
+    (t (xal-pre-types-hit-p (cdr ts) tok-set))))
+
+;; True when any module name or exported member in `mods` matches `tok-set`.
+(def- xal-pre-mods-hit-p (ms (tok-set xal-StrSet)) -> bool
+  (if (not (pairp ms))
+    nil
+    (let* ((e (car ms))
+           (mnm (if (and (pairp e) (stringp (car e))) (string-downcase (car e)) ""))
+           (exps (if (and (pairp e) (pairp (cdr e))) (cadr e) nil)))
+      (if (or (and (fx> (len mnm) 0) (has tok-set mnm))
+              (xal-pre-mod-exps-hit-p mnm exps tok-set))
+        t
+        (xal-pre-mods-hit-p (cdr ms) tok-set)))))
+
+;; True when any exported symbol name in `exps` (bare or `mnm/exp`) hits `tok-set`.
+(def- xal-pre-mod-exps-hit-p ((mnm str) exps (tok-set xal-StrSet)) -> bool
+  (cond
+    ((not (pairp exps)) nil)
+    ((and (stringp (car exps))
+          (let ((nm (string-downcase (car exps))))
+            (or (has tok-set nm) (has tok-set (cat mnm "/" nm)) (has tok-set (cat "@t:" mnm "/" nm)))))
+     t)
+    (t (xal-pre-mod-exps-hit-p mnm (cdr exps) tok-set))))
+
+;; True when any public definition name in `pdefs` hits `tok-set`.
+(def- xal-pre-pdefs-hit-p (pdefs (tok-set xal-StrSet)) -> bool
+  (cond
+    ((not (pairp pdefs)) nil)
+    ((and (stringp (car pdefs)) (has tok-set (string-downcase (car pdefs)))) t)
+    (t (xal-pre-pdefs-hit-p (cdr pdefs) tok-set))))
+
+;; True when cached `.xpu` record `u` exposes any type, module, or public definition referenced in `tok-set`.
+(def- xal-upre-hits-toks-p (u (tok-set xal-StrSet)) -> bool
+  (or (xal-pre-types-hit-p (nth 1 u) tok-set)
+      (xal-pre-mods-hit-p (nth 2 u) tok-set)
+      (xal-pre-pdefs-hit-p (nth 6 u) tok-set)))
+
+;; Build index map `idx -> (cons src upre)` and seed initial macro-active unit indices from verified `.xpu` slices.
+(def- xal-pre-seed-active ((srcs xal-StrList) (upres list) (idx i64) (umap (map i64 any)) (rset (map i64 bool)) (wl xal-IntList)) -> vec
+  (if (or (null srcs) (null upres))
+    (vec umap rset wl idx)
+    (let* ((s (car srcs))
+           (u (car upres))
+           (act (or (not (null (nth 3 u))) (pairp (nth 4 u))
+                    (not (null (nth 5 u))) (pairp (nth 7 u))))
+           (umap1 (put umap idx (cons s u)))
+           (rset1 (if act (put rset idx t) rset))
+           (wl1 (if act (cons idx wl) wl)))
+      (xal-pre-seed-active (cdr srcs) (cdr upres) (fx+ idx 1) umap1 rset1 wl1))))
+
+;; Add exact compiler-computed `ext-refs` from a `need-full = nil` `.xpu` slice into `tok-set`.
+(def- xal-pre-add-ext-refs (refs (tok-set xal-StrSet)) -> xal-StrSet
+  (if (not (pairp refs))
+    tok-set
+    (xal-pre-add-ext-refs (cdr refs)
+      (if (stringp (car refs)) (xal-pre-add-tok (car refs) tok-set) tok-set))))
+
+;; Add every symbol occurring anywhere in AST worklist `stk` (including inside quotes, matching `xa-xao-reach-all-ext` line 996) into `tok-set`.
+(def- xal-pre-add-ast-syms ((stk list) (tok-set xal-StrSet)) -> xal-StrSet
+  (if (null stk)
+    tok-set
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x)))
+         (xal-pre-add-ast-syms rem (xal-pre-add-tok (str x) tok-set)))
+        ((pairp x) (xal-pre-add-ast-syms (cons (car x) (cons (cdr x) rem)) tok-set))
+        ((vecp x) (xal-pre-add-ast-syms (xal-pre-push-vec x 0 (vec-len x) rem) tok-set))
+        (t (xal-pre-add-ast-syms rem tok-set))))))
+
+;; Collect imported module names and all symbols inside every `(defmacro ...)` body (for cross-unit macro chains) into `tok-set`.
+(def- xal-pre-add-form-imps-macs (forms (tok-set xal-StrSet)) -> xal-StrSet
+  (if (not (pairp forms))
+    tok-set
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (equal hn "import") (symbolp (cadr f)) (not (null (cadr f))))
+             (xal-pre-add-form-imps-macs (cdr forms) (put tok-set (string-downcase (str (cadr f))) t)))
+            ((equal hn "module")
+             (xal-pre-add-form-imps-macs (cdr forms) (xal-pre-add-form-imps-macs (cddr f) tok-set)))
+            ((and (equal hn "defmacro") (pairp (cddr f)))
+             (xal-pre-add-form-imps-macs (cdr forms) (xal-pre-add-ast-syms (list (cdr (cddr f))) tok-set)))
+            (t (xal-pre-add-form-imps-macs (cdr forms) tok-set))))
+        (xal-pre-add-form-imps-macs (cdr forms) tok-set)))))
+
+;; Collect `(import <mod> ...)` names and `defmacro` body symbols of `s` into `tok-set`.
+(def- xal-pre-add-src-imps ((s str) (tok-set xal-StrSet)) -> xal-StrSet
+  (let ((pr (try-parse-lisp s)))
+    (if (eq (at pr 0) 'ok) (xal-pre-add-form-imps-macs (at pr 1) tok-set) tok-set)))
+
+;; Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
+;; Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
+;; plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
+(def- xal-pre-scan-wl ((wl xal-IntList) (umap (map i64 any)) (tok-set xal-StrSet) (seed-p bool)) -> (pair bool xal-StrSet)
+  (if (null wl)
+    (cons t tok-set)
+    (let* ((ent (get umap (car wl)))
+           (s (car ent))
+           (u (cdr ent)))
+      (if (not (xal-unit-safe-for-filtered-pre-p s))
+        (cons nil tok-set)
+        (let ((ts1 (if (and seed-p (null (nth 5 u)))
+                     (xal-pre-add-src-imps s (xal-pre-add-ext-refs (nth 7 u) tok-set))
+                     (xal-pre-scan-toks s (xal-skip-shebang s (len s)) (len s) tok-set))))
+          (xal-pre-scan-wl (cdr wl) umap ts1 seed-p))))))
+
+;; Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
+(def- xal-pre-pull-deps ((i i64) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (new-wl xal-IntList)) -> (pair (map i64 bool) xal-IntList)
+  (cond
+    ((fx>= i n) (cons rset new-wl))
+    ((has rset i) (xal-pre-pull-deps (fx+ i 1) n umap tok-set rset new-wl))
+    (t
+     (let ((u (cdr (get umap i))))
+       (if (xal-upre-hits-toks-p u tok-set)
+         (xal-pre-pull-deps (fx+ i 1) n umap tok-set (put rset i t) (cons i new-wl))
+         (xal-pre-pull-deps (fx+ i 1) n umap tok-set rset new-wl))))))
+
+;; Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present.
+(def- xal-pre-closure-loop ((wl xal-IntList) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (seed-p bool)) -> any
+  (if (null wl)
+    (if (fx< (map-len rset) n) rset nil)
+    (let ((sc (xal-pre-scan-wl wl umap tok-set seed-p)))
+      (if (not (car sc))
+        nil
+        (let ((pr (xal-pre-pull-deps 0 n umap (cdr sc) rset nil)))
+          (xal-pre-closure-loop (cdr pr) n umap (cdr sc) (car pr) nil))))))
+
+;; Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1.
+(def- xal-pre-skip-balanced ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (at s i)))
+      (cond
+        ((xal-is-lisp-ws c) (xal-pre-skip-balanced s (bytes-skip-ws s i) n depth))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte s (fx+ i 1) 10)))
+           (if (fx< nl 0) -1 (xal-pre-skip-balanced s (fx+ nl 1) n depth))))
+        ((fx= c 34) (xal-pre-skip-balanced s (xal-skip-lisp-str s (fx+ i 1) n) n depth))
+        ((fx= c 124) (xal-pre-skip-balanced s (xal-skip-bar-sym s (fx+ i 1) n) n depth))
+        ((fx= c 40) (xal-pre-skip-balanced s (fx+ i 1) n (fx+ depth 1)))
+        ((fx= c 41)
+         (if (fx<= depth 1) (fx+ i 1) (xal-pre-skip-balanced s (fx+ i 1) n (fx- depth 1))))
+        (t (xal-pre-skip-balanced s (fx+ i 1) n depth))))))
+
+;; Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue.
+(def- xal-pre-strip-hdrs ((s str) (i i64) (n i64)) -> any
+  (let ((p (bytes-skip-ws s i)))
+    (cond
+      ((fx>= p n) "")
+      ((or (and (fx<= (fx+ p 15) n) (string-eq-at s p "(xao-pre-types "))
+           (and (fx<= (fx+ p 14) n) (string-eq-at s p "(xao-pre-mods ")))
+       (let ((end (xal-pre-skip-balanced s (fx+ p 1) n 1)))
+         (if (fx< end 0) nil (xal-pre-strip-hdrs s end n))))
+      (t (sub s p n)))))
+
+;; Build filtered source list (`src_k` when `k` is in `rset`, `""` otherwise) and narrow memo key parts.
+(def- xal-pre-filter-inputs ((srcs xal-StrList) (shas xal-StrList) (idx i64) (rset (map i64 bool)) (fsrcs-rev xal-StrList) (kparts-rev xal-StrList)) -> (pair xal-StrList xal-StrList)
+  (cond
+    ((null srcs) (cons (reverse fsrcs-rev) (reverse kparts-rev)))
+    ((has rset idx)
+     (xal-pre-filter-inputs (cdr srcs) (cdr shas) (fx+ idx 1) rset
+       (cons (car srcs) fsrcs-rev)
+       (cons (cat (str idx) ":" (car shas)) kparts-rev)))
+    (t
+     (xal-pre-filter-inputs (cdr srcs) (cdr shas) (fx+ idx 1) rset
+       (cons "" fsrcs-rev) kparts-rev))))
+
+;; Extract or reuse the filtered macro prelude memo over relevant subset `rset`, then splice full `.xpu` types/mods headers.
+(def- xal-prepare-macro-fstats-filtered ((rset (map i64 bool)) (all-types list) (all-mods list) (user-paths xal-StrList) (fstats xal-VecList) (src-shas xal-StrList) (srcs xal-StrList) (comp-key str) (cache-dir str) (compiler-bin str) (secret str) (nw i64) (ts str)) (!io !fs !exec !actors !try)
+  (let* ((fi (xal-pre-filter-inputs srcs src-shas 0 rset nil nil))
+         (fsrcs (car fi))
+         (memo-path (xal-path-join cache-dir
+                      (cat "xmq_" (xal-sha256-multi-hex (cons comp-key (cons "xmpq2" (cons (str (xal-list-len srcs)) (cdr fi))))) ".xmq")))
+         (memo (xal-read-authentic secret memo-path)))
+    (bind (raw-pre perr)
+      (if (not (null memo))
+        (values memo nil)
+        (bind (pt err) (xal-extract-macro-prelude fsrcs compiler-bin cache-dir ts)
+          (if err
+            (values nil err)
+            (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pt memo-path 420 "xmq" ts)))))
+              (if (and (eq (at mw 0) 'ok) (at mw 1)) nil (xal-cleanup-atomic-tmps memo-path "xmq" ts))
+              (values pt nil)))))
+      (cond
+        (perr (values nil nil "" (map) (map) perr))
+        ((fx= (len raw-pre) 0)
+         (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+        (t
+         (let ((items-txt (xal-pre-strip-hdrs raw-pre 0 (len raw-pre))))
+           (cond
+             ((null items-txt)
+              (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+             ((fx= (len items-txt) 0)
+              (xal-macro-fstats-from-prelude "" user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+             (t
+              (let* ((t-hdr (if (null all-types) "" (cat (format-sexp (list 'xao-pre-types all-types)) "\n")))
+                     (m-hdr (if (null all-mods) "" (cat (format-sexp (list 'xao-pre-mods all-mods)) "\n")))
+                     (pre-txt (bytes-concat (list t-hdr m-hdr items-txt))))
+                (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))))))))))
 
 ;; When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
-;; whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+;; filtered or whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
 ;; and expand affected units in parallel (.xme).
 (def xal-prepare-macro-fstats-with (user-paths fstats src-map comp-key cache-dir compiler-bin secret nw) (!io !fs !exec !actors !try)
   (bind (has-mac herr) (xal-any-has-defmacro-loop-with fstats src-map)
@@ -573,7 +930,8 @@
                       (values eff-p eff-f (if (fx= (len pre-txt) 0) src-map nil) pre-txt xme-m xme-i err)))
                    (uerr (values nil nil nil "" (map) (map) uerr))
                    (t
-                    (bind (ust pre-txt merr) (xal-upre-load-merge uentries secret (map) (map) nil (map) nil (map) (map) nil nil)
+                    (bind (ust pre-txt merr uinfo)
+                        (xal-upre-load-merge-ex uentries secret (map) (map) nil (map) nil (map) (map) nil nil nil)
                       (cond
                         (merr (values nil nil nil "" (map) (map) merr))
                         ((eq ust 'empty)
@@ -583,9 +941,14 @@
                              (xal-macro-fstats-from-prelude pre-txt user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
                            (values eff-p eff-f nil pt xme-m xme-i err)))
                         (t
-                         (bind (eff-p eff-f pt xme-m xme-i err)
-                             (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
-                           (values eff-p eff-f (if (fx= (len pt) 0) src-map nil) pt xme-m xme-i err))))))))))))))))
+                         (let* ((seed (if uinfo (xal-pre-seed-active srcs (at uinfo 0) 0 (map) (map) nil) nil))
+                                (rset (if seed (xal-pre-closure-loop (at seed 2) (at seed 3) (at seed 0) (map) (at seed 1) t) nil)))
+                           (bind (eff-p eff-f pt xme-m xme-i err)
+                               (if rset
+                                 (xal-prepare-macro-fstats-filtered rset (at uinfo 1) (at uinfo 2)
+                                   user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
+                                 (xal-prepare-macro-fstats-full user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts))
+                             (values eff-p eff-f (if (fx= (len pt) 0) src-map nil) pt xme-m xme-i err)))))))))))))))))
 
 ;; Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
 ;; extraction is a pure function of the compiler and those sources, so a plan miss over unchanged sources (warm objects)

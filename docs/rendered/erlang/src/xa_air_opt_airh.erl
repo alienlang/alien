@@ -2484,7 +2484,8 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
                     true -> Cv_1 = xa_air_opt_h_resolve_cval(al_car(Args), CvalM),
                     case ((is_list(Cv_1) andalso Cv_1 =/= []) andalso
                         (al_car(Cv_1) =:= fix) andalso
-                        (Attrs =:= nil orelse Attrs =:= [])) of
+                        (Attrs =:= nil orelse Attrs =:= []) andalso
+                        al_truthy(xa_air_opt_h_refine_prefix_ok_p(Insts, al_wrap((I + 1)), N, al_put(CvalM, D0, Cv_1)))) of
                         true ->
                             xa_air_opt_h_cfold_insts(
                                 Insts,
@@ -3373,19 +3374,16 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                     (Nrets =< 4) andalso
                     al_truthy(case al_truthy(CompactP) of
                         true -> (Nb =< 3);
-                        false ->
-                            case al_truthy(PureP) of
-                                true ->
-                                    (Nb =< case (Nrets > 1) of
+                        false -> case al_truthy(PureP) of
+                            true -> (Nb =< case (Nrets > 1) of
                         true -> 12;
                         false -> 360
                     end);
-                                false ->
-                                    (Nb =< case (Nrets > 1) of
+                            false -> (Nb =< case (Nrets > 1) of
                         true -> 28;
                         false -> 36
                     end)
-                            end
+                        end
                     end)) of
                     true -> Blk0_1 = al_at(Blocks, 0),
                     Blkidx = xa_air_fn_blkidx(Fn),

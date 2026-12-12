@@ -417,10 +417,10 @@ def xa_air_ipa_f64_class(op, ctx):
             else:
                 return sym("f64")
 
-# True when an operand of box class `c` may travel as a raw `f64` lane: a fresh box or an `f64` datum (unboxing a box
-# that already exists and re-boxing it at the call site would add an allocation).
+# True when an operand of box class `c` may travel as a raw `f64` lane in an aggregate record: only a fresh private
+# box (`'fresh`) may be unboxed and re-boxed without breaking `eq` identity against interned `.rodata` `f64` datums.
 def xa_air_ipa_unboxable_p(c):
-    return (al_eq(c, sym("fresh")) or al_eq(c, sym("const")))
+    return al_eq(c, sym("fresh"))
 
 # Constant immediate a field operand stands for (a fixnum, symbol, nil or t immediate, or the `h.const` of one), or nil.
 def xa_air_ipa_const_imm(op, ctx):

@@ -7,6 +7,7 @@
 
 (import result :as res)
 (import audio_rt.ir :as ir)
+(import audio_rt.layout :as lay)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.kernels_w1 :as kw1)
@@ -488,7 +489,7 @@
 (def- neg-fn-flow ((role str) (p sc/Program) (ws (list i64)) (want str)) -> bool
   (let* ((bs (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
          (ci (cfg/audit-fn-cfg "neg_rt" role bs 0 t nil (map) p))
-         (fr (af/audit-fn-flow "neg_rt" role ci (map) p)))
+         (fr (af/audit-fn-flow "neg_rt" role ci (map) (map) p)))
     (any-has (append (cfg/cfginfo-errs ci) (av/a64flowres-errs fr)) want)))
 
 ;; Group 6: all 9 adversarial CFG/dataflow bypass PoCs are rejected with exact diagnostics.
@@ -719,7 +720,7 @@
 (def- clean-fn-flow ((role str) (p sc/Program) (ws (list i64))) -> bool
   (let* ((bs (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
          (ci (cfg/audit-fn-cfg "pos_rt" role bs 0 t nil (map) p))
-         (fr (af/audit-fn-flow "pos_rt" role ci (map) p)))
+         (fr (af/audit-fn-flow "pos_rt" role ci (map) (map) p)))
     (and (null (cfg/cfginfo-errs ci)) (null (av/a64flowres-errs fr)))))
 
 ;; `_process` function: exact prologue, body `b`, 20 counted loops, a landing `nop` (index `len(b) + 80`), exact epilogue.
@@ -804,6 +805,75 @@
          (neg-fn-flow "_process" p (proc-fn e-dcsum) "unproven")
          (neg-fn-flow "_process" p (proc-fn e-posf) "unproven"))))
 
+;; Find `.rodata` offset of decoded symbol `nm` in `ss`, or `-1`.
+(def- find-decsym-off ((ss (list od/DecSym)) (nm str)) -> i64
+  (cond
+    ((null ss) -1)
+    ((equal (od/decsym-name (car ss)) nm) (od/decsym-offset (car ss)))
+    (t (find-decsym-off (cdr ss) nm))))
+
+;; Group 11 (H1): `.rodata` `Lconst_*` certified 32-bit integer ranges must apply strictly to `EI32` tables
+;; (never `EI16`!) and must be derived directly from the audited object's actual `.rodata` bytes.
+(def- t-neg-h1-ro-const-ranges () -> bool
+  (let* ((r-c16 (ir/make-region "c16" (ir/EI16) 8 16 (ir/KConst) ""))
+         (r-c32 (ir/make-region "c32" (ir/EI32) 8 16 (ir/KConst) ""))
+         (r-st (ir/make-region "st" (ir/EF32) 16 16 (ir/KState) "n0"))
+         (body (list (ir/SLet "x" (ir/TF32) (ir/XLoad (ir/TF32) "st" (ir/IConst 0)))
+                     (ir/SOut 0 (ir/XVar "x"))))
+         (st (ir/make-step "n0" (ir/SKFrame) 1 1 body))
+         (k (ir/make-kernel "adsp_h1_ro" 16 1 1 (list 48000) 4 8 4 t 16384
+                            (list r-c16 r-c32 r-st) (list st)))
+         (cs (list (sc/make-constinit "c16" (list (ev/VI 1) (ev/VI 1) (ev/VI 1) (ev/VI 1)
+                                                  (ev/VI 1) (ev/VI 1) (ev/VI 1) (ev/VI 1)))
+                   (sc/make-constinit "c32" (list (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)
+                                                  (ev/VI 0) (ev/VI 1) (ev/VI 2) (ev/VI 3)))))
+         (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil))
+         (eb (must-elf p))
+         (st-off
+           (if-some (pl (lay/layout-find (sc/program-layout p) "st"))
+             (lay/placed-offset pl)
+             0)))
+    (match (od/decode-elf64-reloc eb)
+      ((res/Err _) nil)
+      ((res/Ok obj)
+       (let* ((got-bs (od/decobj-rodata obj))
+              (syms (od/decobj-syms obj))
+              (rgs (au/decode-ro-i32-ranges p syms ".rodata" t got-bs (map)))
+              ;; 1. `Lconst_c32` has exact range `[0, 3]`, while `EI16` `Lconst_c16` MUST NOT be present.
+              (ok-map (and (equal (map-get rgs "Lconst_c32") (cons 0 3))
+                           (null (map-get rgs "Lconst_c16"))))
+              ;; Helper: build synthetic `_prefault` loading `ldr w9, [sym]` and indexing `slab[st_off + x9*4]`.
+              (run-idx
+                (lambda ((sym str) (sz i64) (ro-rgs (map str (pair i64 i64)))) -> (list str)
+                  (let* ((ws (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0)
+                                   (enc/enc-ldr-imm 0 9 10 0)
+                                   (enc/enc-add-lsl 1 11 0 9 2)
+                                   (enc/enc-ldr-imm 0 12 11 st-off)
+                                   (enc/enc-ret 30)))
+                         (bs (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
+                         (rels (list (od/make-DecReloc ".text" 0 1 sym 275 0 t 2 t)
+                                     (od/make-DecReloc ".text" 4 1 sym 277 0 nil 2 t)))
+                         (rmap (map sym sz))
+                         (ci (cfg/audit-fn-cfg "h1_fn" "_prefault" bs 0 t rels rmap p))
+                         (fr (af/audit-fn-flow "h1_fn" "_prefault" ci rmap ro-rgs p)))
+                    (av/a64flowres-errs fr))))
+              ;; 2. Positive control: valid `EI32` `Lconst_c32` passes with `[0, 3]`.
+              (ok-c32 (null (funcall run-idx "Lconst_c32" 32 rgs)))
+              ;; 3. Negative control: 4-byte `ldr w9` from `EI16` `Lconst_c16` gets NO narrow range -> rejected!
+              (ok-c16 (any-has (funcall run-idx "Lconst_c16" 16 rgs) "unproven"))
+              ;; 4. Negative control: tampered `.rodata` (negative `-1` at `Lconst_c32`) -> omitted -> rejected!
+              (c32-off (find-decsym-off syms "Lconst_c32"))
+              (bs-neg (patch-u32 got-bs c32-off 4294967295))
+              (rgs-neg (au/decode-ro-i32-ranges p syms ".rodata" t bs-neg (map)))
+              (ok-neg (and (null (map-get rgs-neg "Lconst_c32"))
+                           (any-has (funcall run-idx "Lconst_c32" 32 rgs-neg) "unproven")))
+              ;; 5. Negative control: tampered `.rodata` (out-of-range `999999` at `Lconst_c32`) -> rejected OOB!
+              (bs-oob (patch-u32 got-bs c32-off 999999))
+              (rgs-oob (au/decode-ro-i32-ranges p syms ".rodata" t bs-oob (map)))
+              (ok-oob (and (equal (map-get rgs-oob "Lconst_c32") (cons 0 999999))
+                           (any-has (funcall run-idx "Lconst_c32" 32 rgs-oob) "exceeds slab bounds"))))
+         (and ok-map ok-c32 ok-c16 ok-neg ok-oob))))))
+
 ;; Return 0 when all groups pass, else 1-based index of first failing group.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
@@ -828,5 +898,6 @@
             (t-neg-redteam-flow)
             (t-neg-decoder-flow-hardening fp fp-e fp-m)
             (t-neg-w32-views (kw1/w1-gain-mix t))
-            (t-neg-protocol-w32 (kw1/w1-gain-mix t)))
+            (t-neg-protocol-w32 (kw1/w1-gain-mix t))
+            (t-neg-h1-ro-const-ranges))
       1)))

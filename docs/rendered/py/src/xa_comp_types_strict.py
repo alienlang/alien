@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -250,8 +250,68 @@ def xa_gtyp_type_has_fn_p(t0, subst):
     else:
         return xa_gtyp_type_has_fn_loop([d], subst)
 
-# Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
-# generic newtype application).
+# True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
+def xa_gtyp_nom_nt_p(t0, st0):
+    tbl = (None if (st0 is None) else xa_sb_get_val(" ?ntnoms", st0))
+    return (
+        (
+            lambda nm:
+                (al_bool((not (nm is None))) and al_bool((not (tbl.get(nm) is None))))
+        )(xa_gtyp_claim_nom_name(t0))
+        if (not (tbl is None))
+        else None
+    )
+
+# `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
+def xa_gtyp_with_nt_noms(keys, st0):
+    if (xa_nte_needed_p(st0) is None):
+        return st0
+    else:
+        tbl = xa_gtyp_nt_noms(keys, st0)
+        if (tbl is None):
+            return st0
+        else:
+            return map_put(st0, " ?ntnoms", tbl)
+
+# Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
+def xa_gtyp_nt_noms(keys, st0):
+    decls = xa_gtyp_claim_decls(keys, st0, None)
+    if (decls is None):
+        return None
+    else:
+        return xa_gtyp_nt_fix(decls, None, st0)
+
+# Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
+def xa_gtyp_nt_fix(decls, tbl, st0):
+    r = xa_gtyp_nt_pass(decls, tbl, st0, None, None)
+    if al_truthy(nth(0, r)):
+        return xa_gtyp_nt_fix(nth(2, r), nth(1, r), st0)
+    else:
+        return tbl
+
+# One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
+def xa_gtyp_nt_pass(decls, tbl, st0, moved, pend):
+    if (decls is None):
+        return [moved, tbl, pend]
+    else:
+        d = head(decls)
+        st1 = (st0 if (tbl is None) else map_put(st0, " ?ntnoms", tbl))
+        if al_truthy(xa_gtyp_any_nt_p(tail(d), st1)):
+            return xa_gtyp_nt_pass(tail(decls), xa_avl_put(head(d), True, tbl), st0, True, pend)
+        else:
+            return xa_gtyp_nt_pass(tail(decls), tbl, st0, moved, cons(d, pend))
+
+# True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
+def xa_gtyp_any_nt_p(ts, st0):
+    if (ts is None):
+        return None
+    elif al_truthy(xa_gtyp_type_has_nt_p(head(ts), st0, None)):
+        return True
+    else:
+        return xa_gtyp_any_nt_p(tail(ts), st0)
+
+# Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+# generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
 def xa_gtyp_type_has_nt_loop(stk, st0, subst):
     if (stk is None):
         return None
@@ -261,14 +321,15 @@ def xa_gtyp_type_has_nt_loop(stk, st0, subst):
         if (d is None):
             return xa_gtyp_type_has_nt_loop(rem, st0, subst)
         elif stringp(d):
-            if al_truthy(xa_nt_code_p(d)):
+            if (al_truthy(xa_nt_code_p(d)) or al_truthy(xa_gtyp_nom_nt_p(d, st0))):
                 return True
             else:
                 return xa_gtyp_type_has_nt_loop(rem, st0, subst)
         elif (not pairp(d)):
             return xa_gtyp_type_has_nt_loop(rem, st0, subst)
         elif (al_equal(head(d), "g") or al_equal(head(d), "m")):
-            if (stringp(nth(1, d)) and (not (xa_nt_rep(nth(1, d), st0) is None))):
+            if ((stringp(nth(1, d)) and (not (xa_nt_rep(nth(1, d), st0) is None))) or
+                al_truthy(xa_gtyp_nom_nt_p(d, st0))):
                 return True
             else:
                 s1 = xa_rev_prepend(nth(2, d), rem)
@@ -293,7 +354,8 @@ def xa_gtyp_type_has_nt_loop(stk, st0, subst):
         else:
             return xa_gtyp_type_has_nt_loop(rem, st0, subst)
 
-# True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+# True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+# declared fields; O(1) nil when the module declares no newtypes).
 def xa_gtyp_type_has_nt_p(t0, st0, subst):
     if (xa_nte_needed_p(st0) is None):
         return None
@@ -302,7 +364,7 @@ def xa_gtyp_type_has_nt_p(t0, st0, subst):
         if (d is None):
             return None
         elif stringp(d):
-            return xa_nt_code_p(d)
+            return al_or(xa_nt_code_p(d), lambda: xa_gtyp_nom_nt_p(d, st0))
         elif (not pairp(d)):
             return None
         else:

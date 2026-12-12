@@ -2863,10 +2863,12 @@ func xaAirRtW1dAeadAesDispatch() any {
 						[]any{alSym("!="), []any{alSym("and"), alSym("fl"), 2}, 0},
 						[]any{
 							alSym("let"),
-							[]any{[]any{alSym("ctx"), alSym("ptr"), []any{alSym("alloca"), 24}}},
+							[]any{[]any{alSym("ctx"), alSym("ptr"), []any{alSym("alloca"), 40}}},
 							[]any{alSym("store"), alSym("i64"), alSym("ctx"), 0, alSym("kp")},
 							[]any{alSym("store"), alSym("i64"), alSym("ctx"), 8, alSym("bp")},
 							[]any{alSym("store"), alSym("i64"), alSym("ctx"), 16, alSym("op")},
+							[]any{alSym("store"), alSym("i64"), alSym("ctx"), 24, 0},
+							[]any{alSym("store"), alSym("i64"), alSym("ctx"), 32, 0},
 							[]any{
 								alSym("let"),
 								[]any{

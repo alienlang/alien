@@ -116,37 +116,40 @@
   (defmacro swar7 (b)
     (* b 282578800148737))
 
-  ;; Scans seven printable ASCII lanes per word; a high bit, control byte, or DEL takes the scalar validator.
+  ;; Scans seven printable ASCII lanes per word; a high bit, control byte, or DEL runs scalar validate-step then resumes.
   (def- validate-swar ((s str) (i i64) (n i64)) -> str
-    (if (fx<= (fx+ i 7) n)
-      (let ((w (bytes-u56-at s i)))
-        (if (fx= (fxand (fxor w (fxor (fx- w (swar7 32)) (fx+ w (swar7 1)))) (swar7 128)) 0)
-          (validate-swar s (fx+ i 7) n)
-          (validate-step s i (fx+ i 7) n)))
-      (validate-step s i n n)))
-
-  ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.
-  (def- validate-step ((s str) (i i64) (lim i64) (n i64)) -> str
     (cond
       ((fx>= i n) "")
-      ((fx>= i lim) (validate-swar s i n))
+      ((fx<= (fx+ i 7) n)
+       (let ((w (bytes-u56-at s i)))
+         (if (fx= (fxand (fxor w (fxor (fx- w (swar7 32)) (fx+ w (swar7 1)))) (swar7 128)) 0)
+           (validate-swar s (fx+ i 7) n)
+           (bind (err ni) (validate-step s i (fx+ i 7) n)
+             (if (fx> (len err) 0) err (validate-swar s ni n))))))
+      (t (bind (err _ni) (validate-step s i n n) err))))
+
+  ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.
+  (def- validate-step ((s str) (i i64) (lim i64) (n i64)) -> (values str i64)
+    (cond
+      ((fx>= i n) (values "" n))
+      ((fx>= i lim) (values "" i))
       (t
        (let ((b (byte s i)))
          (cond
            ((or (and (fx>= b 32) (fx<= b 126)) (fx= b 9) (fx= b 10) (fx= b 13))
             (validate-step s (fx+ i 1) lim n))
-           ((fx< b 128) "yaml: forbidden control character in input")
+           ((fx< b 128) (values "yaml: forbidden control character in input" i))
            (t
             (let ((ulen (jscan/utf8-len s i n)))
               (cond
-                ((fx= ulen 0) "yaml: invalid UTF-8 byte sequence in input")
+                ((fx= ulen 0) (values "yaml: invalid UTF-8 byte sequence in input" i))
                 ((and (fx= ulen 2) (fx= b 194)
                       (let ((b1 (byte s (fx+ i 1))))
                         (and (fx>= b1 128) (fx<= b1 159) (not (fx= b1 133)))))
-                 "yaml: forbidden C1 control character in input")
+                 (values "yaml: forbidden C1 control character in input" i))
                 ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
                       (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191))))
-                 "yaml: forbidden non-character U+FFFE/U+FFFF in input")
+                 (values "yaml: forbidden non-character U+FFFE/U+FFFF in input" i))
                 (t (validate-step s (fx+ i ulen) lim n))))))))))
 
   ;; Validates UTF-8 and YAML 1.2 section 5.1 printable characters, returning (values err-or-empty no-cr?).
@@ -518,20 +521,21 @@
             j
             (find-dquote-stop s (fx+ j 1) n))))))
 
-  ;; Handles one double-quoted escape starting after '\' at p1, returning (values err next-p next-ls) via continuation.
-  (def- scan-dquote-esc ((s str) (p1 i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64) (sb !strbuf))
-    -> (values str str i64 i64)
+  ;; Decodes one double-quoted escape starting after '\' at p1, returning (values err cp next-p next-ls):
+  ;; cp >= 0 pushes UTF-8 code point, cp = -1 pushes nothing, cp <= -2 pushes (- -1 cp) newlines.
+  (def- decode-dquote-esc ((s str) (p1 i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64))
+    -> (values str i64 i64 i64)
     (if (fx>= p1 n)
-      (values "yaml: unterminated escape in double-quoted string" "" p1 ls)
+      (values "yaml: unterminated escape in double-quoted string" -1 p1 ls)
       (let ((e (byte s p1))
             (p2 (fx+ p1 1)))
         (cond
           ((or (fx= e 10) (fx= e 13))
            (let ((lp (consume-nl s p1 n no-cr)))
              (cond
-               ((fx>= lp n) (values "yaml: unterminated double-quoted string" "" lp lp))
+               ((fx>= lp n) (values "yaml: unterminated double-quoted string" -1 lp lp))
                ((or (doc-marker-at? s lp n 45) (doc-marker-at? s lp n 46))
-                (values "yaml: document marker inside double-quoted string" "" lp lp))
+                (values "yaml: document marker inside double-quoted string" -1 lp lp))
                (t
                 (let* ((sp (skip-spaces-idx s lp n))
                        (p3 (skip-hspace-idx s sp n)))
@@ -539,61 +543,67 @@
                     ((and (fx< p3 n) (nl-byte? (byte s p3)))
                      (bind (err breaks np nls) (scan-quoted-breaks s p3 n no-cr 1 in-flow? min-indent)
                        (if (fx> (len err) 0)
-                         (values err "" np nls)
-                         (scan-dquote-sb s np nls n no-cr in-flow? min-indent (push-repeat-byte! sb 10 (fx- breaks 1))))))
+                         (values err -1 np nls)
+                         (values "" (fx- 0 breaks) np nls))))
                     ((and (not in-flow?) (fx< p3 n) (fx< (fx- sp lp) (fx+ min-indent 1)))
                      (if (and (fx< sp n) (fx= (byte s sp) 9))
-                       (values "yaml: tab character not allowed in indentation" "" lp lp)
-                       (values "yaml: insufficient indentation in multiline double-quoted string" "" lp lp)))
-                    (t (scan-dquote-sb s p3 lp n no-cr in-flow? min-indent sb))))))))
-          ((fx= e 110) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 10)))
-          ((fx= e 116) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 9)))
-          ((fx= e 34)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 34)))
-          ((fx= e 92)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 92)))
-          ((fx= e 114) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 13)))
-          ((fx= e 48)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 0)))
-          ((fx= e 97)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 7)))
-          ((fx= e 98)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 8)))
-          ((fx= e 9)   (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 9)))
-          ((fx= e 118) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 11)))
-          ((fx= e 102) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 12)))
-          ((fx= e 101) (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 27)))
-          ((fx= e 32)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 32)))
-          ((fx= e 47)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (strbuf-push-byte! sb 47)))
-          ((fx= e 78)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (push-utf8! sb 133)))
-          ((fx= e 95)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (push-utf8! sb 160)))
-          ((fx= e 76)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (push-utf8! sb 8232)))
-          ((fx= e 80)  (scan-dquote-sb s p2 ls n no-cr in-flow? min-indent (push-utf8! sb 8233)))
+                       (values "yaml: tab character not allowed in indentation" -1 lp lp)
+                       (values "yaml: insufficient indentation in multiline double-quoted string" -1 lp lp)))
+                    (t (values "" -1 p3 lp))))))))
+          ((fx= e 110) (values "" 10 p2 ls))
+          ((fx= e 116) (values "" 9 p2 ls))
+          ((fx= e 34)  (values "" 34 p2 ls))
+          ((fx= e 92)  (values "" 92 p2 ls))
+          ((fx= e 114) (values "" 13 p2 ls))
+          ((fx= e 48)  (values "" 0 p2 ls))
+          ((fx= e 97)  (values "" 7 p2 ls))
+          ((fx= e 98)  (values "" 8 p2 ls))
+          ((fx= e 9)   (values "" 9 p2 ls))
+          ((fx= e 118) (values "" 11 p2 ls))
+          ((fx= e 102) (values "" 12 p2 ls))
+          ((fx= e 101) (values "" 27 p2 ls))
+          ((fx= e 32)  (values "" 32 p2 ls))
+          ((fx= e 47)  (values "" 47 p2 ls))
+          ((fx= e 78)  (values "" 133 p2 ls))
+          ((fx= e 95)  (values "" 160 p2 ls))
+          ((fx= e 76)  (values "" 8232 p2 ls))
+          ((fx= e 80)  (values "" 8233 p2 ls))
           ((fx= e 120)
            (let ((cp (parse-hex-n s p2 n 2 0)))
              (if (fx< cp 0)
-               (values "yaml: invalid \\xXX escape in double-quoted string" "" p1 ls)
-               (scan-dquote-sb s (fx+ p1 3) ls n no-cr in-flow? min-indent (push-utf8! sb cp)))))
+               (values "yaml: invalid \\xXX escape in double-quoted string" -1 p1 ls)
+               (values "" cp (fx+ p1 3) ls))))
           ((fx= e 117)
            (let ((u1 (parse-hex-n s p2 n 4 0)))
              (cond
-               ((fx< u1 0) (values "yaml: invalid \\uXXXX escape in double-quoted string" "" p1 ls))
+               ((fx< u1 0) (values "yaml: invalid \\uXXXX escape in double-quoted string" -1 p1 ls))
                ((and (fx>= u1 55296) (fx<= u1 56319))
                 (if (and (fx<= (fx+ p1 11) n) (fx= (byte s (fx+ p1 5)) 92) (fx= (byte s (fx+ p1 6)) 117))
                   (let ((u2 (parse-hex-n s (fx+ p1 7) n 4 0)))
                     (if (and (fx>= u2 56320) (fx<= u2 57343))
-                      (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
-                        (scan-dquote-sb s (fx+ p1 11) ls n no-cr in-flow? min-indent (push-utf8! sb cp)))
-                      (values "yaml: invalid low surrogate in double-quoted string" "" p1 ls)))
-                  (values "yaml: unpaired high surrogate in double-quoted string" "" p1 ls)))
+                      (values "" (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))) (fx+ p1 11) ls)
+                      (values "yaml: invalid low surrogate in double-quoted string" -1 p1 ls)))
+                  (values "yaml: unpaired high surrogate in double-quoted string" -1 p1 ls)))
                ((and (fx>= u1 56320) (fx<= u1 57343))
-                (values "yaml: unpaired low surrogate in double-quoted string" "" p1 ls))
-               (t (scan-dquote-sb s (fx+ p1 5) ls n no-cr in-flow? min-indent (push-utf8! sb u1))))))
+                (values "yaml: unpaired low surrogate in double-quoted string" -1 p1 ls))
+               (t (values "" u1 (fx+ p1 5) ls)))))
           ((fx= e 85)
            (let ((cp (parse-hex-n s p2 n 8 0)))
              (cond
-               ((fx< cp 0) (values "yaml: invalid \\UXXXXXXXX escape in double-quoted string" "" p1 ls))
+               ((fx< cp 0) (values "yaml: invalid \\UXXXXXXXX escape in double-quoted string" -1 p1 ls))
                ((or (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
-                (values "yaml: out-of-range Unicode scalar in \\UXXXXXXXX escape" "" p1 ls))
-               (t (scan-dquote-sb s (fx+ p1 9) ls n no-cr in-flow? min-indent (push-utf8! sb cp))))))
-          (t (values "yaml: invalid escape sequence in double-quoted string" "" p1 ls))))))
+                (values "yaml: out-of-range Unicode scalar in \\UXXXXXXXX escape" -1 p1 ls))
+               (t (values "" cp (fx+ p1 9) ls)))))
+          (t (values "yaml: invalid escape sequence in double-quoted string" -1 p1 ls))))))
 
-  ;; Continues scanning an escaped or multiline double-quoted string into sb in bulk SIMD spans.
+  ;; Appends decoded escape payload cp (>= 0 UTF-8 scalar, -1 noop, <= -2 repeats (- -1 cp) newlines) onto sb.
+  (def- push-dquote-esc! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx>= cp 0) (push-utf8! sb cp))
+      ((fx= cp -1) sb)
+      (t (push-repeat-byte! sb 10 (fx- -1 cp)))))
+
+  ;; Continues scanning an escaped or multiline double-quoted string into sb in bulk SIMD spans (self-tail-recursive).
   (def- scan-dquote-sb ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64) (sb !strbuf))
     -> (values str str i64 i64)
     (let ((j (find-dquote-stop s p n)))
@@ -605,7 +615,10 @@
              (values "" (strbuf-to-str (if (fx> j p) (strbuf-push-slice! sb s p j) sb)) (fx+ j 1) ls))
             ((fx= b 92)
              (let (((sb1 !strbuf) (if (fx> j p) (strbuf-push-slice! sb s p j) sb)))
-               (scan-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent sb1)))
+               (bind (err cp np nls) (decode-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent)
+                 (if (fx> (len err) 0)
+                   (values err "" np nls)
+                   (scan-dquote-sb s np nls n no-cr in-flow? min-indent (push-dquote-esc! sb1 cp))))))
             (t
              ;; Line break: drop unescaped trailing horizontal whitespace in s[p..j) before folding.
              (let* ((tr (trim-hspace-bwd s p j))
@@ -629,7 +642,10 @@
             ((fx= b 34) (values "" (sub s start j) (fx+ j 1) ls))
             ((fx= b 92)
              (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 32)) s start j)))
-               (scan-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent sb0)))
+               (bind (err cp np nls) (decode-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent)
+                 (if (fx> (len err) 0)
+                   (values err "" np nls)
+                   (scan-dquote-sb s np nls n no-cr in-flow? min-indent (push-dquote-esc! sb0 cp))))))
             (t
              (let* ((tr (trim-hspace-bwd s start j))
                     ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- tr start) 64)) s start tr)))

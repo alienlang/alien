@@ -435,7 +435,7 @@ fun xcaStepAlu(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         op == "subs-r" -> {
             val va0 = if (n == 31L || d == n) null else xcbVn(st, n)
             val needVn = (!(n == 31L) && !(d == n) && va0 == null)
-            val va = if (needVn != null) xcbFresh(idx) else va0
+            val va = if (needVn != null) "n" + idx.toString() else va0
             val st2 = if (needVn != null) xcbSetVn(st1, n, a, va) else st1
             return listOf(
                 c,
@@ -493,7 +493,7 @@ fun xcaStepAddi(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         val rn = nth(2L, ins)
         val va0 = if (rn == 31L || d == rn) null else xcbVn(st, rn)
         val needVn = (subP != null && !(rn == 31L) && !(d == rn) && va0 == null)
-        val va = if (needVn != null) xcbFresh(idx) else va0
+        val va = if (needVn != null) "n" + idx.toString() else va0
         val st2 = if (needVn != null) xcbSetVn(st1, rn, a, va) else st1
         return listOf(
             c,
@@ -549,7 +549,7 @@ fun xcaStepBfm(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val immr = nth(3L, ins)
     val imms = nth(4L, ins)
     val a = xcaRz(st, nth(2L, ins))
-    val vn = xcbVn(st, nth(2L, ins))
+    val vn = if (nth(2L, ins) == 31L) null else xcbVn(st, nth(2L, ins))
     val lslK = if (!(sg != null) && imms < 63L && (imms + 1L) == immr) 64L - immr else -1L
     val orig = if (sg != null && imms == 63L && immr == 3L && vn != null) st[3]["h" + vn.toString()] else null
     val nvn = if (orig == null) xcbFresh(idx) else orig
@@ -699,6 +699,9 @@ fun xcaStepMul(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             }
             (vsh != null && xctKnownP(b) != null) -> {
                 xcaVshiftK(op, a, xctKo(b) and (if (op == "rorv32") 31L else 63L))
+            }
+            (op == "asrv" && xctFx(a) != null) -> {
+                ((xctData(listOf(a, b))) + (4L to true))
             }
             (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(op.toString(), "crc32c") != null) -> {
                 xctZext(xctData(listOf(a, b)), 32L)

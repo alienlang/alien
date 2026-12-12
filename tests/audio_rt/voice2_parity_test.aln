@@ -59,6 +59,136 @@
                         "#pragma once\nnamespace absl{enum ConstInitType{kConstInit};}\n")))
     0))
 
+;; Bandlimited/colored speech + double-talk + abrupt echo-path delay-jump C++ helper (16 kHz & 48 kHz).
+(def- aec-colored-cc-src () -> str
+  (cat
+    "static int run_aec_colored_speech_epc(int sr){\n"
+    "  const int N=128,total=sr*6,nblk=total/N;\n"
+    "  static float far_b[48000*6],near_b[48000*6],snd_b[48000*6];\n"
+    "  uint32_t rng=123456789u;double lp1=0.0,lp2=0.0,alp=(sr==16000)?0.35:0.14;\n"
+    "  for(int i=0;i<total;i++){\n"
+    "    double t=(double)i/(double)sr,u=((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0;\n"
+    "    lp1+=alp*(u-lp1);lp2+=alp*(lp1-lp2);\n"
+    "    double env=0.5*(1.0+sin(6.283185307179586*2.5*t));\n"
+    "    double gate=(fmod(t,1.0)<0.78)?(0.25+0.75*env):0.005;\n"
+    "    double f0=150.0+25.0*sin(6.283185307179586*0.6*t);\n"
+    "    double fm=0.18*sin(6.283185307179586*f0*t)+0.14*sin(6.283185307179586*(3.0*f0+60.0)*t)\n"
+    "             +0.08*sin(6.283185307179586*1200.0*t)+0.04*sin(6.283185307179586*2200.0*t);\n"
+    "    far_b[i]=(float)(gate*(0.45*lp2+0.55*fm));\n"
+    "    near_b[i]=(t>=3.0&&t<4.2)?(float)(0.28*sin(6.283185307179586*610.0*t)+0.16*sin(6.283185307179586*1450.0*t)):0.0f;\n"
+    "  }\n"
+    "  int rc=(sr==16000)?adsp_w9_aec_16k_init(SLAB,16000):adsp_w9_aec_48k_init(SLAB,48000);\n"
+    "  if(rc!=0)return 40;\n"
+    "  double pre_m=0,pre_s=0,post_m=0,post_s=0,rec_m=0,rec_s=0,post_max=0,dt_dot=0,dt_sn=0;\n"
+    "  for(int b=0;b<nblk;b++){\n"
+    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
+    "    for(int j=0;j<N;j++){\n"
+    "      int i=b*N+j;double t=(double)i/(double)sr;far[j]=far_b[i];val[j]=1.0f;\n"
+    "      int dly=(t<4.2)?160:320;mic[j]=((i>=dly)?0.5f*far_b[i-dly]:0.0f)+near_b[i];\n"
+    "    }\n"
+    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
+    "    rc=(sr==16000)?adsp_w9_aec_16k_process(SLAB,ins,outs,N):adsp_w9_aec_48k_process(SLAB,ins,outs,N);\n"
+    "    if(rc!=0)return 41;\n"
+    "    for(int j=0;j<N;j++){\n"
+    "      int i=b*N+j;snd_b[i]=snd[j];double t=(double)i/(double)sr;\n"
+    "      if(t>=2.0&&t<3.0){pre_m+=(double)mic[j]*mic[j];pre_s+=(double)snd[j]*snd[j];}\n"
+    "      if(t>=3.1&&t<4.1&&i>=N){double s=near_b[i-N],y=snd[j];dt_dot+=s*y;dt_sn+=s*s;}\n"
+    "      if(t>=4.5&&t<5.5){post_m+=(double)mic[j]*mic[j];post_s+=(double)snd[j]*snd[j];\n"
+    "        double a=fabs((double)snd[j]);if(a>post_max)post_max=a;}\n"
+    "      if(t>=5.0&&t<5.8){rec_m+=(double)mic[j]*mic[j];rec_s+=(double)snd[j]*snd[j];}\n"
+    "    }\n"
+    "  }\n"
+    "  double alpha=dt_dot/(dt_sn+1e-12),dt_en=0;\n"
+    "  for(int i=N;i<total;i++){double t=(double)i/(double)sr;\n"
+    "    if(t>=3.1&&t<4.1){double e=(double)snd_b[i]-alpha*(double)near_b[i-N];dt_en+=e*e;}}\n"
+    "  double pre_e=10.0*log10(pre_m/(pre_s+1e-12)),dt_sd=10.0*log10((alpha*alpha*dt_sn)/(dt_en+1e-12));\n"
+    "  double post_e=10.0*log10(post_m/(post_s+1e-12)),rec_e=10.0*log10(rec_m/(rec_s+1e-12));\n"
+    "  double post_rms=sqrt(post_s/(double)sr);\n"
+  "  printf(\"AEC W9 colored sr=%d pre=%.2f dt=%.2f post=%.2f rec=%.2f rms=%.4f max=%.4f\\n\",sr,pre_e,dt_sd,post_e,rec_e,post_rms,post_max);\n"
+    "  return (pre_e>=35.0 && dt_sd>=8.0 && post_max<=1.5 && post_rms<=0.15 && post_e>=5.0 && rec_e>=25.0)?0:42;\n}\n"))
+
+;; H3 (main_div raw-mic fallback), M5 (mute/capture_validity=0 filter preservation), and M6 (delay-jump matrix + g=0.85).
+(def- aec-guard-regress-cc-src () -> str
+  (cat
+    "static int run_aec_guard_regressions(void){\n"
+    "  const int N=128;\n"
+    "  /* 1. H3: trigger mdiv_hi (main_div && dt_raw) -> output must match bounded raw mic with zero weight leakage! */\n"
+    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 50;\n"
+    "  static float ff[140*N];uint32_t rng=314159265u;\n"
+    "  for(int k=0;k<140*N;k++)ff[k]=(float)(0.45*(((double)(rng_n(&rng)&0xFFFFu)/32768.0)-1.0));\n"
+    "  float prev_mic[N]={0};double div_err=0.0,div_max=0.0;\n"
+    "  for(int b=0;b<115;b++){\n"
+    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
+    "    for(int i=0;i<N;i++){\n"
+    "      int k=b*N+i;far[i]=ff[k];val[i]=1.0f;\n"
+    "      if(b<100)mic[i]=(k>=48)?0.85f*ff[k-48]:0.0f;\n"
+    "      else mic[i]=0.02f*sinf(6.2831853f*500.0f*(float)k/16000.0f);\n"
+    "    }\n"
+    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
+    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 51;\n"
+    "    if(b==101){\n"
+    "      for(int i=0;i<N;i++){\n"
+    "        double d=fabs((double)snd[i]-(double)prev_mic[i]);if(d>div_err)div_err=d;\n"
+    "        double a=fabs((double)snd[i]);if(a>div_max)div_max=a;\n"
+    "      }\n"
+    "    }\n"
+    "    memcpy(prev_mic,mic,sizeof(prev_mic));\n"
+    "  }\n"
+    "  if(div_err>1e-3 || div_max>0.05){printf(\"FAIL H3 main_div err=%.5f max=%.5f\\n\",div_err,div_max);return 52;}\n"
+    "  /* 2. M5: capture_validity=0 mute with loud far-end must NOT wipe converged filters! */\n"
+    "  if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 53;\n"
+    "  double mute_m=0,mute_s=0;\n"
+    "  for(int b=0;b<145;b++){\n"
+    "    float mic[N],far[N],val[N],spk[N],snd[N];\n"
+    "    int muted=(b>=100&&b<130);\n"
+    "    for(int i=0;i<N;i++){\n"
+    "      int k=b*N+i;far[i]=ff[k];val[i]=muted?0.0f:1.0f;\n"
+    "      mic[i]=muted?0.0f:((k>=48)?0.65f*ff[k-48]:0.0f);\n"
+    "    }\n"
+    "    const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
+    "    if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 54;\n"
+    "    if(b>=132&&b<142){for(int i=0;i<N;i++){mute_m+=(double)mic[i]*mic[i];mute_s+=(double)snd[i]*snd[i];}}\n"
+    "  }\n"
+    "  double mute_erle=10.0*log10(mute_m/(mute_s+1e-12));\n"
+    "  if(mute_erle<20.0){printf(\"FAIL M5 mute_erle=%.2f\\n\",mute_erle);return 55;}\n"
+    "  /* 3. M6: colored-speech delay-jump matrix (80, 240, 400, 640 samples) + high echo gain g=0.85. */\n"
+    "  const int jumps[4]={80,240,400,640};\n"
+    "  const float gains[2]={0.50f,0.85f};\n"
+    "  const int sr=16000,tot=sr*5,nblk=tot/N;\n"
+    "  static float cfar[16000*5];uint32_t crng=987654321u;double lp1=0.0,lp2=0.0;\n"
+    "  for(int i=0;i<tot;i++){\n"
+    "    double t=(double)i/(double)sr,u=((double)(rng_n(&crng)&0xFFFFu)/32768.0)-1.0;\n"
+    "    lp1+=0.35*(u-lp1);lp2+=0.35*(lp1-lp2);\n"
+    "    double f0=150.0+25.0*sin(6.2831853*0.6*t);\n"
+    "    double fm=0.18*sin(6.2831853*f0*t)+0.14*sin(6.2831853*(3.0*f0+60.0)*t)+0.08*sin(6.2831853*1200.0*t);\n"
+    "    cfar[i]=(float)(0.45*lp2+0.55*fm);\n"
+    "  }\n"
+    "  for(int gi=0;gi<2;gi++){\n"
+    "    for(int ji=0;ji<4;ji++){\n"
+    "      if(adsp_w9_aec_16k_init(SLAB,16000)!=0)return 56;\n"
+    "      int d2=160+jumps[ji];float g=gains[gi];\n"
+    "      double rm=0,rs=0,omax=0;\n"
+    "      for(int b=0;b<nblk;b++){\n"
+    "        float mic[N],far[N],val[N],spk[N],snd[N];\n"
+    "        for(int i=0;i<N;i++){\n"
+    "          int k=b*N+i;double t=(double)k/(double)sr;far[i]=cfar[k];val[i]=1.0f;\n"
+    "          int d=(t<2.5)?160:d2;mic[i]=(k>=d)?g*cfar[k-d]:0.0f;\n"
+    "        }\n"
+    "        const float *ins[3]={mic,far,val};float *outs[2]={spk,snd};\n"
+    "        if(adsp_w9_aec_16k_process(SLAB,ins,outs,N)!=0)return 57;\n"
+    "        for(int i=0;i<N;i++){\n"
+    "          double t=(double)(b*N+i)/(double)sr;\n"
+    "          if(t>=2.6){double a=fabs((double)snd[i]);if(a>omax)omax=a;}\n"
+    "          if(t>=4.0&&t<4.9){rm+=(double)mic[i]*mic[i];rs+=(double)snd[i]*snd[i];}\n"
+    "        }\n"
+    "      }\n"
+    "      double rec=10.0*log10(rm/(rs+1e-12));\n"
+    "      if(omax>2.0 || rec<15.0){printf(\"FAIL M6 g=%.2f jump=%d max=%.3f rec=%.2f\\n\",g,jumps[ji],omax,rec);return 58;}\n"
+    "    }\n"
+    "  }\n"
+    "  printf(\"AEC W9 guards H3_err=%.6f M5_mute_erle=%.2f M6_matrix=8/8_ok\\n\",div_err,mute_erle);\n"
+    "  return 0;\n}\n"))
+
 ;; Echo-path-change divergence recovery (1x & +10 dB louder shifts) + quiet -3 dB & sustained double-talk C++ helpers.
 (def- aec-epc-cc-src () -> str
   (cat
@@ -190,7 +320,7 @@
     "#include \"modules/audio_processing/logging/apm_data_dumper.h\"\n"
     "extern \"C\" {\n"
     "#define DECL(P) int32_t P##_init(void*,uint32_t);int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
-    "DECL(adsp_agc2_16k) DECL(adsp_agc2_32k) DECL(adsp_agc2_48k) DECL(adsp_w9_aec_16k)\n}\n"
+    "DECL(adsp_agc2_16k) DECL(adsp_agc2_32k) DECL(adsp_agc2_48k) DECL(adsp_w9_aec_16k) DECL(adsp_w9_aec_48k)\n}\n"
     "static uint8_t SLAB[131072] __attribute__((aligned(128)));\n"
     "static uint32_t rng_n(uint32_t *s){uint32_t x=*s;x^=x<<13;x^=x>>17;x^=x<<5;*s=x;return x;}\n"
     "static int run_agc2_sr(int sr){\n"
@@ -284,6 +414,8 @@
     "  double sisdr=10.0*log10((alpha*alpha*dt_s_en)/(dt_e_en+1e-12));\n"
     "  printf(\"AEC W9 far_end_erle_db=%.2f dt_sisdr_db=%.2f\\n\",erle,sisdr);\n"
     "  return (erle>=20.0 && sisdr>=10.0)?0:14;\n}\n"
+    (aec-colored-cc-src)
+    (aec-guard-regress-cc-src)
     (aec-epc-cc-src)
     "int main(void){\n"
     "  int bad=0;\n"
@@ -292,6 +424,9 @@
     "  if(run_agc2_sr(48000)!=0)bad++;\n"
     "  if(run_aec_quality()!=0)bad++;\n"
     "  if(run_aec_echo_path_change()!=0)bad++;\n"
+    "  if(run_aec_colored_speech_epc(16000)!=0)bad++;\n"
+    "  if(run_aec_colored_speech_epc(48000)!=0)bad++;\n"
+    "  if(run_aec_guard_regressions()!=0)bad++;\n"
     "  return bad;\n}\n"))
 
 ;; Freestanding AArch64 / x86-64 driver verifying 0-ULP parity on AGC2, W9 AEC, and W10b voice chain.
@@ -349,7 +484,8 @@
            (_ (write-file drv (voice2-cc-src)))
            (bin (sh/path-join tdir "v2_par"))
            (c-objs (list (sh/path-join tdir "a16.o") (sh/path-join tdir "a32.o")
-                         (sh/path-join tdir "a48.o") (sh/path-join tdir "aec16.o")))
+                         (sh/path-join tdir "a48.o") (sh/path-join tdir "aec16.o")
+                         (sh/path-join tdir "aec48.o")))
            (c-ok (compile-cs cc c-files c-objs))
            (cc-srcs
              (list
@@ -429,13 +565,14 @@
       (progn (print "[SKIP] voice2_parity_test: clang/clang++ not found") 0)
       (let* ((tdir (sh/mktemp-dir "adsp_v2_par"))
              (c16 (sh/path-join tdir "a16.c")) (c32 (sh/path-join tdir "a32.c")) (c48 (sh/path-join tdir "a48.c"))
-             (caec (sh/path-join tdir "aec16.c")) (cw10 (sh/path-join tdir "w10b16.c"))
+             (caec (sh/path-join tdir "aec16.c")) (caec48 (sh/path-join tdir "aec48.c")) (cw10 (sh/path-join tdir "w10b16.c"))
              (_ (emit-c (kw5/agc2-standalone 16000 t) c16))
              (_ (emit-c (kw5/agc2-standalone 32000 t) c32))
              (_ (emit-c (kw5/agc2-standalone 48000 t) c48))
              (_ (emit-c (kw5/w9-aec 16000 t) caec))
+             (_ (emit-c (kw5/w9-aec 48000 t) caec48))
              (_ (emit-c (kw5/w10b-voice-chain 16000 t) cw10))
-             (r1 (run-agc2-aec cxx cc (find-webrtc) tdir (list c16 c32 c48 caec)))
+             (r1 (run-agc2-aec cxx cc (find-webrtc) tdir (list c16 c32 c48 caec caec48)))
              (r2 (run-v2-a64 cc tdir c16 caec cw10))
              (_ (sh/exec-cmd (list "rm" "-rf" tdir) "")))
         (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))

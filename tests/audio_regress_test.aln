@@ -364,6 +364,27 @@
                  (cons (equal nar16 (list 32767 -32768 32767 -32768))
                        "convert-bits 32->16 narrowing wrapped near 61-bit max")))))
 
+;; Fills a deterministic 16-bit waveform into a unique sample vector for multi-frame FLAC regression testing.
+(def- fill-wave ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill-wave (i64-vec-set v i (fxmod (fx* i 137) 1000)) (fx+ i 1) n)))
+
+;; Multi-frame FLAC decode (800 frames) must stay O(1) stack on Wasm32 --wasm-no-tail-call and round-trip cleanly.
+(def- check-w1 () -> str
+  (let* ((n (fx* 192 800))
+         (v (fill-wave (i64-vec-make n 0) 0 n)))
+    (match (pcm/pcm-int 44100 1 16 v)
+      ((res/Err e) (cat "w1 pcm-int failed: " e))
+      ((res/Ok p)
+       (match (fe/flac-encode-opts p (fe/with-blocksize (fe/enc-level 0) 192))
+         ((res/Err e) (cat "w1 flac-encode failed: " e))
+         ((res/Ok raw)
+          (match (flac/flac-decode raw)
+            ((res/Err e) (cat "w1 flac-decode failed: " e))
+            ((res/Ok p2)
+             (fails (list (cons (fx= (pcm/pcm-frames p2) n) "w1 decoded frame count mismatch")
+                          (cons (fx= (pcm/pcm-sample p2 0 0) (pcm/pcm-sample p 0 0)) "w1 first sample mismatch")
+                          (cons (fx= (pcm/pcm-sample p2 (fx- n 1) 0) (pcm/pcm-sample p (fx- n 1) 0)) "w1 last sample mismatch")))))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -373,7 +394,7 @@
   (let ((r (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
                                     ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h4") (check-h4))
                                     ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
-                                    ((equal name "l1") (check-l1))
+                                    ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1))
                                     (t "unknown check"))))))
     (cond ((equal name "h3") (check-h3))
           ((eq (at r 0) 'ok) (at r 1))
@@ -381,7 +402,7 @@
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)

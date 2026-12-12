@@ -73,7 +73,7 @@
   (def- fill-adv-go ((fp ttf/TtfFont) (c i64) (v !i64-vec)) -> i64-vec
     (if (fx>= c 127)
       v
-      (let ((w (int (f64+ (ttf/ttf-measure-text fp (bytes-byte c) 1000.0) 0.5))))
+      (let ((w (f64->int (f64+ (ttf/ttf-measure-text fp (bytes-byte c) 1000.0) 0.5))))
         (fill-adv-go fp (fx+ c 1) (i64-vec-set v c w)))))
 
   ;; Precomputed 128-entry ASCII advance table for fp, or nil when no TrueType font is loaded.
@@ -110,7 +110,7 @@
               (cond
                 ((null fp) (fx/ (fx* (fx* (ws/utf8-len txt 0 (len txt) 0) px) (if (fx= slot 2) 60 55)) 100))
                 ((and (not (null ap)) (atlas-has? ap fp px txt)) (fx/ (fx+ (ga/glyph-atlas-measure-q4 ap fp px txt) 8) 16))
-                (t (int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))))))
+                (t (f64->int (f64+ (ttf/ttf-measure-text fp txt (f64 px)) 0.5))))))))))
 
   ;; Width in CSS px of txt in font slot at px.
   (def measure ((f PaintFonts) (slot i64) (px i64) (txt str)) -> i64
@@ -580,17 +580,19 @@
                (if (fx> bpx 0) (surface-clip! b1 w h x0 y0 x1 y1 rad 0 bdr bpx clip) b1)))
             ((fx= k 10)
              (let ((svs (if sh nil (w15/v15-parse-box-shadows txt))))
-               (if (null svs) buf
-                 (if ul
-                   ;; Inset shadows sit strictly inside the padding box (inset by border width `bpx`) and clip to rounded corners!
-                   (let* ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx))
-                          (prad (ws/imax 0 (fx- rad bpx))))
-                     (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
-                       (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) prad svs op cx0 cy0 cx1 cy1)))
-                   (let* ((op-card? (and (fx= op 255) (fx= (fxand bg0 255) 255)))
-                          (hx0 (if op-card? (fx+ x0 rad) 0)) (hy0 (if op-card? (fx+ y0 rad) 0))
-                          (hx1 (if op-card? (fx- x1 rad) 0)) (hy1 (if op-card? (fx- y1 rad) 0)))
-                     (w15/v15-paint-shadows-mode! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) svs nil op cx0 cy0 cx1 cy1 hx0 hy0 hx1 hy1))))))
+               (cond
+                 ((null svs) buf)
+                 (ul
+                  ;; Inset shadows sit strictly inside the padding box (inset by border width `bpx`) and clip to rounded corners!
+                  (let* ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx))
+                         (prad (ws/imax 0 (fx- rad bpx))))
+                    (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
+                      (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) prad svs op cx0 cy0 cx1 cy1))))
+                 (t
+                  (let* ((op-card? (and (fx= op 255) (fx= (fxand bg0 255) 255)))
+                         (hx0 (if op-card? (fx+ x0 rad) 0)) (hy0 (if op-card? (fx+ y0 rad) 0))
+                         (hx1 (if op-card? (fx- x1 rad) 0)) (hy1 (if op-card? (fx- y1 rad) 0)))
+                    (w15/v15-paint-shadows-mode! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) svs nil op cx0 cy0 cx1 cy1 hx0 hy0 hx1 hy1))))))
             (t
              (let* ((r1 (if (fx= k 3) (ws/imin rad (fx/ (fx- y1 y0) 2)) rad))
                     ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 r1 bg bdr bpx clip))
@@ -676,7 +678,7 @@
                      ((equal tg "img")
                       (let* ((src (ws/trim (get-or attrs "src" ""))) (sl (len src)))
                         (if (and (fx>= sl 11) (fx<= sl (wm/WEB-INLINE-DATA-URI-CAP)) (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/"))
-                          (let ((dk (cat "idata:" (str di0))))
+                          (let ((dk (cat "idata:" (lim/lim-i64->str di0))))
                             (cond
                               ((has m dk) (make-preimgacc (if (has m src) m (put m src (get m dk))) c0 p0 at1 si0 (fx+ di0 1)))
                               ((has m src) (make-preimgacc m c0 p0 at1 si0 (fx+ di0 1)))
@@ -687,8 +689,8 @@
                               (t (make-preimgacc m c0 p0 at1 si0 (fx+ di0 1)))))
                           acc)))
                      ((equal tg "svg")
-                      (let* ((id-s (str (lh/legacynode-dom-id nd)))
-                             (inl-k (cat "inline-svg:" id-s)) (svg-k (cat "svg:" id-s)) (seq-k (cat "iseq:" (str si0))))
+                      (let* ((id-s (lim/lim-i64->str (lh/legacynode-dom-id nd)))
+                             (inl-k (cat "inline-svg:" id-s)) (svg-k (cat "svg:" id-s)) (seq-k (cat "iseq:" (lim/lim-i64->str si0))))
                         (cond
                           ((svg-node-unsafe? nd 0) (make-preimgacc m c0 p0 at1 (fx+ si0 1) di0))
                           ((has m seq-k) (make-preimgacc (put m inl-k (get m seq-k)) c0 p0 at1 (fx+ si0 1) di0))
@@ -803,7 +805,7 @@
       (cat "{\"kind\":\"" (wm/web-json-escape kind) "\"" act-ext ",\"ctl\":\"" (wm/web-json-escape id)
            "\",\"name\":\"" (wm/web-json-escape name) "\",\"form_action\":\"" (wm/web-json-escape act)
            "\",\"value\":\"" (wm/web-json-escape safe-val) "\",\"placeholder\":\"" (wm/web-json-escape ph)
-           "\",\"x\":" (str x) ",\"y\":" (str y) ",\"w\":" (str w) ",\"h\":" (str h) "}")))
+           "\",\"x\":" (lim/lim-i64->str x) ",\"y\":" (lim/lim-i64->str y) ",\"w\":" (lim/lim-i64->str w) ",\"h\":" (lim/lim-i64->str h) "}")))
 
   ;; Merge cached inline bitmaps from src into dst without overwriting explicit caller entries.
   (def merge-imgs ((dst (map str pt/BitmapAsset)) (src (map str pt/BitmapAsset)) (ks (list str))) -> (map str pt/BitmapAsset)
@@ -814,8 +816,8 @@
     (let ((safe-val (if (equal kind "password") "" val)))
       (cat "{\"ok\":true,\"action\":\"" action "\",\"ctl\":\"" (wm/web-json-escape id)
            "\",\"kind\":\"" (wm/web-json-escape kind) "\",\"name\":\"" (wm/web-json-escape name)
-           "\",\"value\":\"" (wm/web-json-escape safe-val) "\",\"x\":" (str x) ",\"y\":" (str y)
-           ",\"w\":" (str w) ",\"h\":" (str h) ",\"index\":" (str idx) ",\"count\":" (str n) "}")))
+           "\",\"value\":\"" (wm/web-json-escape safe-val) "\",\"x\":" (lim/lim-i64->str x) ",\"y\":" (lim/lim-i64->str y)
+           ",\"w\":" (lim/lim-i64->str w) ",\"h\":" (lim/lim-i64->str h) ",\"index\":" (lim/lim-i64->str idx) ",\"count\":" (lim/lim-i64->str n) "}")))
 
   ;; Find index of control with id == cur-ctl in cs, or -1 if absent.
   (def- find-ctl-idx-p ((cs (vec a)) (i i64) (n i64) (cur-ctl str) (gid (fn (a) str))) -> i64
@@ -829,13 +831,13 @@
                                 (gx (fn (a) i64)) (gy (fn (a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))) -> str
     (let ((n (len cs)))
       (cond
-        ((equal key "Escape") (cat "{\"ok\":true,\"action\":\"blur\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (str n) "}"))
+        ((equal key "Escape") (cat "{\"ok\":true,\"action\":\"blur\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (lim/lim-i64->str n) "}"))
         ((fx= n 0) "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":0}")
         (t
          (let* ((ci (if (fx= (len cur-ctl) 0) -1 (find-ctl-idx-p cs 0 n cur-ctl gid)))
                 (ent? (equal key "Enter")))
            (if (and ent? (fx< ci 0))
-             (cat "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (str n) "}")
+             (cat "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (lim/lim-i64->str n) "}")
              (let* ((idx (cond
                            ((equal key "Tab") (if (or (fx< ci 0) (fx>= (fx+ ci 1) n)) 0 (fx+ ci 1)))
                            ((equal key "Shift+Tab") (if (fx<= ci 0) (fx- n 1) (fx- ci 1)))
@@ -947,8 +949,8 @@
           (find-text-go-p bs (fx+ i 1) n qlo qlen cnt sc1 sb gx gy gw gh gt)
           (let* ((snip (if (fx> tlen 120) (sub txt 0 (utf8-cut-p txt 120)) txt))
                  ((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
-                 ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"x\":" (str (funcall gx bx)) ",\"y\":" (str (funcall gy bx))
-                                                         ",\"w\":" (str (funcall gw bx)) ",\"h\":" (str (funcall gh bx))
+                 ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"x\":" (lim/lim-i64->str (funcall gx bx)) ",\"y\":" (lim/lim-i64->str (funcall gy bx))
+                                                         ",\"w\":" (lim/lim-i64->str (funcall gw bx)) ",\"h\":" (lim/lim-i64->str (funcall gh bx))
                                                          ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
             (find-text-go-p bs (fx+ i 1) n qlo qlen (fx+ cnt 1) sc1 s2 gx gy gw gh gt))))))
 
@@ -1002,7 +1004,7 @@
       (cond ((fx= qlen 0) "{\"ok\":true,\"count\":0,\"matches\":[]}")
             ((fx> qlen 256) "{\"ok\":false,\"count\":0,\"matches\":[]}")
             (t (let ((r (find-text-go-p bs 0 (len bs) qlo qlen 0 0 (strbuf-new 256) gx gy gw gh gt)))
-                 (cat "{\"ok\":true,\"count\":" (str (car r)) ",\"matches\":[" (cdr r) "]}"))))))
+                 (cat "{\"ok\":true,\"count\":" (lim/lim-i64->str (car r)) ",\"matches\":[" (cdr r) "]}"))))))
 
   ;; Prepend/append synthetic `#text` nodes for matching `::before` / `::after` pseudo-element rules at exact sibling position.
   (def wrap-pseudo-kids-v13 ((hdoc (? h5/HtmlDoc)) (br (list (pair str str))) (ar (list (pair str str)))
@@ -1010,9 +1012,9 @@
     (let ((kids (lh/legacynode-children nd)))
       (if (and (null br) (null ar)) kids
         (let* ((tg (lh/legacynode-tag nd)) (as (lh/legacynode-attrs nd)) (id (get-or as "id" "")) (cls (get-or as "class" ""))
-               (nid (lh/legacynode-dom-id nd)) (par (if (or (null hdoc) (< nid 0)) -1 (h5/html-parent hdoc nid)))
-               (pc (if (or (null hdoc) (< par 0)) (cons 1 1) (w13/v13-pos-in-ids (h5/html-element-children hdoc par) nid 1 0)))
+               (nid (lh/legacynode-dom-id nd)) (par (if (or (null hdoc) (fx< nid 0)) -1 (h5/html-parent hdoc nid)))
+               (pc (if (or (null hdoc) (fx< par 0)) (cons 1 1) (w13/v13-pos-in-ids (h5/html-element-children hdoc par) nid 1 0)))
                (bt (w13/v13-match-pseudo-text-at br tg id cls as (car pc) (cdr pc)))
                (atxt (w13/v13-match-pseudo-text-at ar tg id cls as (car pc) (cdr pc)))
-               (k1 (if (> (len atxt) 0) (append kids (list (lh/make-legacynode "#text" (map) atxt nil -1))) kids)))
-          (if (> (len bt) 0) (cons (lh/make-legacynode "#text" (map) bt nil -1) k1) k1))))))
+               (k1 (if (fx> (len atxt) 0) (append kids (list (lh/make-legacynode "#text" (map) atxt nil -1))) kids)))
+          (if (fx> (len bt) 0) (cons (lh/make-legacynode "#text" (map) bt nil -1) k1) k1))))))

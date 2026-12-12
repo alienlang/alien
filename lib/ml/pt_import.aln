@@ -176,17 +176,26 @@
           (err "safetensors: header length out of bounds")
           (parse-header raw (fx+ 8 n))))))
 
-  ;; Opens a bounded regular file as an immutable snapshot, disallowing final-component symlinks.
+  ;; Scans s[i..n) for a NUL byte.
+  (def- has-nul-byte-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (has-nul-byte-p s (fx+ i 1) n))))
+
+  ;; Opens a bounded regular file via sys-lstat + read-file (stock + --acr compatible), disallowing final-component symlinks.
   (def- read-bounded! ((path str) (cap i64)) -> (pair sym any) (!fs-ro !try)
-    (let ((r (xa-try (lambda ()
-                      (let ((st (sys-lstat path)))
-                        (if (and st (fx= (fxand (nth 2 st) 61440) 32768)
-                                 (fx> (nth 0 st) 0) (fx<= (nth 0 st) cap))
-                          (mmap-file path) nil))))))
-      (cond
-        ((not (eq (at r 0) 'ok)) (err (cat path ": " (str (at r 1)))))
-        ((or (null (at r 1)) (fx> (len (at r 1)) cap)) (err (cat path ": expected a bounded regular file")))
-        (t (cons 'ok (at r 1))))))
+    (if (or (fx= (len path) 0) (has-nul-byte-p path 0 (len path)))
+      (err (cat path ": invalid path"))
+      (let ((r (xa-try (lambda ()
+                        (let ((st (sys-lstat path)))
+                          (if (and st (fx= (fxand (nth 2 st) 61440) 32768)
+                                   (fx> (nth 0 st) 0) (fx<= (nth 0 st) cap))
+                            (read-file path) nil))))))
+        (cond
+          ((not (eq (at r 0) 'ok)) (err (cat path ": " (str (at r 1)))))
+          ((or (null (at r 1)) (fx> (len (at r 1)) cap)) (err (cat path ": expected a bounded regular file")))
+          (t (cons 'ok (at r 1)))))))
 
   ;; Reads bounded JSON documents without running any external executable.
   (def read-json! ((path str)) -> (pair sym any) (!fs-ro !try)

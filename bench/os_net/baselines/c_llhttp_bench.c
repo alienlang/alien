@@ -1,13 +1,11 @@
 /*
- * bench/os_net/baselines/c_llhttp_bench.c -- Compiled C11 -O3 -march=native HTTP/1.1 comparator (llhttp).
+ * bench/os_net/baselines/c_llhttp_bench.c -- Compiled C11 -O3 -march=native HTTP/1.1 parser comparator (llhttp).
  *
- * Standalone zero-alloc callback+span HTTP/1.1 comparator (no GC immutable header map/list
- * allocation and no request-side RFC 9110 token/value validation):
- *   1. Builds the exact same 12-header HTTP/1.1 wire request as os-net-http1-codec-build-request
- *      (including Host, Connection: close, and Accept-Encoding: identity),
- *   2. Parses the 12-header HTTP/1.1 response + 42-byte JSON body via llhttp, extracting all 12
- *      (name, value) spans into an array and capturing the body span,
- *   3. Asserts HPE_OK, status == 200, header_count == 12, non-empty spans, and body_len == 42.
+ * Apples-to-apples zero-alloc HTTP/1.1 response span parser benchmark (matching llhttp's parser-only scope):
+ *   1. Parses the 12-header HTTP/1.1 response + 42-byte JSON body via llhttp_execute, extracting all 12
+ *      (name, value) spans into a stack array and capturing the body span,
+ *   2. Asserts HPE_OK, status == 200, header_count == 12, non-empty spans, and body_len == 42,
+ *   3. Emits JSON with `http1_parse_12hdr` (ranked apples-to-apples vs `alien_os_net_http1_span_parse`).
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -39,21 +37,6 @@ typedef struct {
     const char *val;
     size_t val_len;
 } hdr_t;
-
-static const hdr_t REQ_HDRS[12] = {
-    {"accept", 6, "application/json", 16},
-    {"accept-language", 15, "en-US,en;q=0.9", 14},
-    {"cache-control", 13, "no-store", 8},
-    {"user-agent", 10, "AlienBench/3.0", 14},
-    {"x-request-id", 12, "req-0001-abcdef-987654", 22},
-    {"x-client-version", 16, "3.0.0", 5},
-    {"x-trace-span", 12, "4bf92f3577b34da6a3ce929d0e0e4736", 32},
-    {"x-feature-flags", 15, "h2,h3,tls13,pqc", 15},
-    {"x-tenant-zone", 13, "lan-01", 6},
-    {"x-correlation", 13, "corr-12345678", 13},
-    {"x-content-digest", 16, "sha256-0123456789abcdef", 23},
-    {"x-bench-suite", 13, "os-net-v3-suite2", 16},
-};
 
 static const char RAW_RESP[] =
     "HTTP/1.1 200 OK\r\n"
@@ -116,36 +99,7 @@ static int on_message_complete(llhttp_t *p) {
     return 0;
 }
 
-static size_t build_http1_request(char *out, size_t cap) {
-    static const char req_line[] =
-        "GET /v1/items?limit=20&offset=0 HTTP/1.1\r\n"
-        "Host: api.lan\r\n"
-        "Connection: close\r\n"
-        "Accept-Encoding: identity\r\n";
-    size_t off = sizeof(req_line) - 1;
-    if (off >= cap) return 0;
-    memcpy(out, req_line, off);
-    for (int i = 0; i < 12; i++) {
-        size_t need = REQ_HDRS[i].name_len + 2 + REQ_HDRS[i].val_len + 2;
-        if (off + need + 2 > cap) return 0;
-        memcpy(out + off, REQ_HDRS[i].name, REQ_HDRS[i].name_len);
-        off += REQ_HDRS[i].name_len;
-        out[off++] = ':';
-        out[off++] = ' ';
-        memcpy(out + off, REQ_HDRS[i].val, REQ_HDRS[i].val_len);
-        off += REQ_HDRS[i].val_len;
-        out[off++] = '\r';
-        out[off++] = '\n';
-    }
-    out[off++] = '\r';
-    out[off++] = '\n';
-    return off;
-}
-
-static int run_step(const llhttp_settings_t *settings, char *req_buf, size_t req_cap) {
-    size_t n1 = build_http1_request(req_buf, req_cap);
-    if (n1 == 0) return -1;
-
+static int run_parse_step(const llhttp_settings_t *settings) {
     llhttp_t parser;
     parse_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -166,7 +120,7 @@ static int run_step(const llhttp_settings_t *settings, char *req_buf, size_t req
         }
         span_bytes += ctx.hdrs[i].name_len + ctx.hdrs[i].val_len;
     }
-    return (int)(n1 + ctx.body_len + span_bytes);
+    return (int)(ctx.body_len + span_bytes);
 }
 
 int main(void) {
@@ -178,11 +132,10 @@ int main(void) {
     settings.on_body = on_body;
     settings.on_message_complete = on_message_complete;
 
-    char req_buf[4096];
     volatile int sink = 0;
 
     for (int i = 0; i < WARMUP_ITERS; i++) {
-        int r = run_step(&settings, req_buf, sizeof(req_buf));
+        int r = run_parse_step(&settings);
         if (r <= 0) {
             fprintf(stderr, "c_llhttp_bench: warmup step failed (%d)\n", r);
             return 1;
@@ -194,7 +147,7 @@ int main(void) {
     uint64_t t_start = now_ns();
     for (int i = 0; i < MEAS_ITERS; i++) {
         uint64_t t0 = now_ns();
-        int r = run_step(&settings, req_buf, sizeof(req_buf));
+        int r = run_parse_step(&settings);
         uint64_t dt = now_ns() - t0;
         if (r <= 0) {
             fprintf(stderr, "c_llhttp_bench: measured step failed (%d)\n", r);
@@ -214,7 +167,7 @@ int main(void) {
     if (tot_s < 1e-7) tot_s = 1e-7;
     double ops = (double)MEAS_ITERS / tot_s;
 
-    printf("{\"http1_12hdr\":{\"iters\":%d,\"ok_iters\":%d,"
+    printf("{\"http1_parse_12hdr\":{\"iters\":%d,\"ok_iters\":%d,"
            "\"p50_us\":%.3f,\"p95_us\":%.3f,\"p99_us\":%.3f,\"ops_per_sec\":%.3f}}\n",
            MEAS_ITERS, MEAS_ITERS, p50_us, p95_us, p99_us, ops);
     return 0;

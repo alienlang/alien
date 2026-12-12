@@ -29,6 +29,8 @@ const ampk_tier ampk_tier_dotprod = {
     ampk_dot_q6_k_a8_256_dotprod,
     ampk_dot_q6_k_l3_a8_256_dotprod,
     ampk_dot_q6_k_mt_a8_256_dotprod,
+    ampk_dot_q4_k_4r_a8_256_dotprod,
+    ampk_dot_q6_k_4r_a8_256_dotprod,
     ampk_dot_f32_neon,
 };
 #else

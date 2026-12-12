@@ -1,0 +1,86 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression for Blocker 2B: non-power-of-2 strided Loop-BCE (`np2` + `lv_s0` displacement folding),
+;; normalized-index domination on positive and negative `i32-vec` indices, straight-line `strbuf-push-u56!`
+;; coalescing (fast path + mid-chain grow path), and bit-exact `(l.sar x 3)` cancellation.
+
+(def- stride6-sum ((s str) (i i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    acc
+    (let* ((a (bytes-u32-at s i))
+           (b (bytes-u32-at s (fx+ i 2))))
+      (stride6-sum s (fx+ i 6) lim (fx+ acc (fxand (fxxor a b) 65535))))))
+
+(def- norm-idx-rw ((m !i32-vec) (idx i64) (delta i64)) -> !i32-vec
+  (let* ((old (i32-vec-ref m idx))
+         (nv (fxand (fx+ old delta) 268435455)))
+    (i32-vec-set m idx nv)))
+
+(def- norm-idx-loop ((m !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    m
+    (let* ((v0 (i32-vec-ref m i))
+           (v1 (i32-vec-ref m (fx- -1 (fxand i 3))))
+           ((m !i32-vec) (i32-vec-set m i (fxand (fx+ v0 v1) 268435455))))
+      (norm-idx-loop (i32-vec-set m (fx- -1 (fxand i 3)) v0) (fx+ i 1) n))))
+
+(def- push-batch3 ((out !strbuf) (k i64) (n i64)) -> !strbuf
+  (if (fx>= k n)
+    out
+    (let* ((w0 (fxor 27417791616714049 (fxand k 7)))
+           (w1 (fxor 27700370416862785 (fxshl (fxand k 7) 16)))
+           (w2 (fxor 27982949217011521 (fxshl (fxand k 7) 32)))
+           ((out !strbuf) (strbuf-push-u56! out w0))
+           ((out !strbuf) (strbuf-push-u56! out w1))
+           ((out !strbuf) (strbuf-push-u56! out w2)))
+      (push-batch3 out (fx+ k 1) n))))
+
+(def- sum-i32 ((m &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32 m (fx+ i 1) n (fx+ acc (i32-vec-ref m i)))))
+
+;; Exit-block overflow pin for IV sar3 disp folding: after the last iteration (`i = 2^60 - 2 >= lim`),
+;; `(fx+ i 3)` wraps 61-bit signed fixnum to `-2^60 + 1`; `(l.sar (l.add ivx 24) 3)` must NOT fold to `(l.add sar0 3)`.
+(def- stride6-exit-wrap ((s str) (i i64) (lim i64) (base i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    (fx+ (fxand acc 255) (fx/ (fx+ i 3) 3))
+    (let* ((idx (fx- i base))
+           (a (bytes-u32-at s idx))
+           (b (bytes-u32-at s (fx+ idx 2))))
+      (stride6-exit-wrap s (fx+ i 6) lim base (fx+ acc (fxand (fxxor a b) 65535))))))
+
+;; Pre-guard spine-block overflow pin: header uses `i` while the loop guard sits in a deeper spine block,
+;; so the intermediate spine exit runs with `i = 2^60 - 2 >= lim` before the guard is checked.
+(def- stride6-spine-wrap ((s str) (i i64) (lim i64) (base i64) (cnt i64) (stop i64) (flag i64) (acc i64)) -> i64
+  (cond
+    ((fx= (fxand i 7) flag) -1)
+    ((fx= cnt stop) (fx+ (fxand acc 255) (fx/ (fx+ i 3) 3)))
+    ((fx>= i lim) acc)
+    (t
+        (let* ((idx (fx- i base))
+               (a (bytes-u32-at s idx))
+               (b (bytes-u32-at s (fx+ idx 2))))
+       (stride6-spine-wrap s (fx+ i 6) lim base (fx+ cnt 1) stop flag (fx+ acc (fxand (fxxor a b) 65535)))))))
+
+(def main () !io
+  (let* ((s "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCD")
+         (s2 (cat s s))
+         (lim (fx* (fx/ (fx- (len s) 1) 6) 6))
+         (r-str (stride6-sum s 0 lim 0))
+         ((m !i32-vec) (i32-vec-make 16 7))
+         ((m !i32-vec) (norm-idx-rw m 0 10))
+         ((m !i32-vec) (norm-idx-rw m -1 20))
+         ((m !i32-vec) (norm-idx-rw m -2 30))
+         ((m !i32-vec) (norm-idx-loop m 0 12))
+         (r-vec (sum-i32 m 0 16 0))
+         ;; Fast path (pre-allocated capacity) vs slow grow path (tiny initial capacity) must match identically.
+         (b-fast (strbuf-to-str (push-batch3 (strbuf-new 512) 0 10)))
+         (b-grow (strbuf-to-str (push-batch3 (strbuf-new 8) 0 10)))
+         (eq-sb (if (equal b-fast b-grow) 1 0))
+         (base 1152921504606846876)
+         (b0 1152921504606846878)
+         (lim6 1152921504606846969)
+         (r-ew (stride6-exit-wrap s2 b0 lim6 base 0))
+         (r-sp1 (stride6-spine-wrap s2 b0 lim6 base 0 16 5 0))
+         (r-sp2 (stride6-spine-wrap s2 b0 lim6 base 0 16 7 0)))
+    (print (list r-str r-vec (len b-fast) eq-sb (char-code-at b-fast 0) (char-code-at b-fast 209) r-ew r-sp1 r-sp2))))
+
+(main)

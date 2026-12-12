@@ -3488,7 +3488,7 @@ function xaeT12HyChkVars(vs, smap, tpset, ctx) {
   if ((!pairp(vs))) {
     return true;
   } else if (pairp(head(vs))) {
-    xaeT12HyChkFields(tail(head(vs)), smap, tpset, ctx);
+    xaeT12HyChkFields(xaeRewriteFieldsTypePromote(tail(head(vs)), smap, tpset, null), smap, tpset, ctx);
     return xaeT12HyChkVars(tail(vs), smap, tpset, ctx);
   } else {
     return xaeT12HyChkVars(tail(vs), smap, tpset, ctx);
@@ -4258,7 +4258,7 @@ function xaeT12ScPushVars(vs, env, stk, smap) {
   if ((!pairp(vs))) {
     return stk;
   } else if (pairp(head(vs))) {
-    return xaeT12ScPushVars(tail(vs), env, xaeT12ScPushFields(tail(head(vs)), env, stk, smap), smap);
+    return xaeT12ScPushVars(tail(vs), env, xaeT12ScPushFields(xaeRewriteFieldsTypePromote(tail(head(vs)), smap, tail(env), null), env, stk, smap), smap);
   } else {
     return xaeT12ScPushVars(tail(vs), env, stk, smap);
   }
@@ -4403,7 +4403,7 @@ function xaeT12ScChkVariants(vs, smap, tps) {
   if ((!pairp(vs))) {
     return true;
   } else if (pairp(head(vs))) {
-    xaeT12ScChkFields(tail(head(vs)), smap, tps);
+    xaeT12ScChkFields(xaeRewriteFieldsTypePromote(tail(head(vs)), smap, tps, null), smap, tps);
     return xaeT12ScChkVariants(tail(vs), smap, tps);
   } else {
     return xaeT12ScChkVariants(tail(vs), smap, tps);

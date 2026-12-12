@@ -5297,7 +5297,8 @@ def xav_air_neg_expected() -> XaiStrPairList:
             xav_air_neg_expected_group_15(),
             xav_air_neg_expected_group_16(),
             xav_air_neg_expected_group_17(),
-            xav_air_neg_expected_group_18()
+            xav_air_neg_expected_group_18(),
+            xav_air_neg_expected_soundness()
         ],
         None
     )

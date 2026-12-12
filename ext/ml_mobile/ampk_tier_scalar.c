@@ -462,6 +462,8 @@ const ampk_tier ampk_tier_scalar = {
     ampk_dot_q6_k_a8_256_scalar,
     ampk_dot_q6_k_l3_a8_256_scalar,
     ampk_dot_q6_k_mt_a8_256_scalar,
+    NULL,
+    NULL,
     ampk_dot_f32_scalar,
 };
 

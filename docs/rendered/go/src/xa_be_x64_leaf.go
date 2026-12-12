@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1394,8 +1394,8 @@ func xaBeX64LeafIndex(funcs any, irs any, m any) any {
 	}
 }
 
-// Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
-func xaBeX64LeafTrampTry(d any, flbl any, idx any, td any) any {
+// Build the verified register-only leaf body clone of export d (target label flbl) from idx for td, or nil.
+func xaBeX64LeafCloneTry(d any, flbl any, idx any, td any) any {
 	params := xaFfiExpParams(d)
 	retTy := alStr(xaFfiExpRet(d))
 	cSym := xaFfiExpCSym(d)
@@ -1413,42 +1413,53 @@ func xaBeX64LeafTrampTry(d any, flbl any, idx any, td any) any {
 			)
 		},
 	)
-	clone := func() any {
-		if (!alTruthy(nameOk)) {
-			return nil
-		} else if (alTruthy(hasF64) || alTruthy(win64P)) {
-			lfn := func() any {
-				if alTruthy(hasF64) {
-					return xaBeLeafUnboxAir(alHead(hit), params, retTy)
-				} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), params, retTy)) {
-					return alHead(hit)
-				} else {
-					return nil
-				}
-			}()
-			if (lfn == nil) {
-				return nil
+	if (!alTruthy(nameOk)) {
+		return nil
+	} else if (alTruthy(hasF64) || alTruthy(win64P)) {
+		lfn := func() any {
+			if alTruthy(hasF64) {
+				return xaBeLeafUnboxAir(alHead(hit), params, retTy)
+			} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), params, retTy)) {
+				return alHead(hit)
 			} else {
-				return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td)
+				return nil
 			}
-		} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), params, retTy)) {
-			return xaBeX64LeafCloneIrOpts(
-				alTail(hit),
-				flbl,
-				alCat(".Lleaf_", cSym),
-				alCat(".Llf_", alCat(cSym, "_")),
-				xaBeX64LeafFixRegs(params, 0, nil),
-				retTy,
-				nil,
-			)
-		} else {
+		}()
+		if (lfn == nil) {
 			return nil
+		} else {
+			return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td)
 		}
-	}()
+	} else if alTruthy(xaBeX64LeafAirOkP(alHead(hit), params, retTy)) {
+		return xaBeX64LeafCloneIrOpts(
+			alTail(hit),
+			flbl,
+			alCat(".Lleaf_", cSym),
+			alCat(".Llf_", alCat(cSym, "_")),
+			xaBeX64LeafFixRegs(params, 0, nil),
+			retTy,
+			nil,
+		)
+	} else {
+		return nil
+	}
+}
+
+// Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
+func xaBeX64LeafTrampTry(d any, flbl any, idx any, td any) any {
+	clone := xaBeX64LeafCloneTry(d, flbl, idx, td)
 	if (clone == nil) {
 		return nil
 	} else {
-		return xaBeX64LeafEmitTrampTd(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone, td)
+		return xaBeX64LeafEmitTrampTd(
+			xaFfiExpCSym(d),
+			flbl,
+			xaFfiExpParams(d),
+			alStr(xaFfiExpRet(d)),
+			xaFfiExpOnError(d),
+			clone,
+			td,
+		)
 	}
 }
 
