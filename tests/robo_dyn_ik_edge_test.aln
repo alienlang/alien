@@ -152,7 +152,25 @@
          (f64< (if (f64< e1 0.0) (f64- 0.0 e1) e1) 1.0e-15)
          (f64< (if (f64< e3 0.0) (f64- 0.0 e3) e3) 1.0e-15)
          (f64< (if (f64< e4 0.0) (f64- 0.0 e4) e4) 1.0e-15))))
+;; Verifies robo-aba handles subnormal child inertia (d < 2^-1022) without 1/d -> +Inf -> NaN poisoning in rank1-inplace!.
+(def- subnormal-aba-ok? () -> bool
+  (let* ((b0 (ok (s/robo-body (s/make-pose (s/robo-identity) (s/v3 0.0 0.0 0.0)) 1.0 (s/v3 0.0 0.0 0.0)
+                   (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)))))
+         (b1 (ok (s/robo-body (s/make-pose (s/robo-identity) (s/v3 0.5 0.0 0.0)) 1.0e-100 (s/v3 0.0 0.0 0.0)
+                   (f64-vec-from-list (list 1.0e-310 0.0 0.0 0.0 1.0e-310 0.0 0.0 0.0 1.0e-310)))))
+         (mod (ok (s/robo-model (s/robo-default-limits) (vec -1 0) (vec 3 3) (vec b0 b1))))
+         (q (f64-vec-make 2 0.0)) (dq (f64-vec-make 2 0.0))
+         (tau (f64-vec-from-list (list 1.0 1.0e-310)))
+         (g (f64-vec-from-list (list 0.0 0.0 -9.81)))
+         (ext (f64-vec-make 12 0.0)))
+    (match (d/robo-aba mod q dq tau g ext)
+      ((r/Ok qdd)
+       (and (s/lanes-finite? qdd)
+            (f64< (let ((d0 (f64- (f64-vec-ref qdd 0) 1.0))) (if (f64< d0 0.0) (f64- 0.0 d0) d0)) 1.0e-12)
+            (f64< (let ((d1 (f64-vec-ref qdd 1))) (if (f64< d1 0.0) (f64- 0.0 d1) d1)) 1.0e-12)))
+      ((r/Err _) nil))))
 ;; Test entry has no effects or catch-and-suppress paths.
 (def main () -> str
   (let ((f (fixtures)))
-    (if (seal-and-tiny-rot-ok? f) (loop f 0 17) (error "robo seal/tiny-rot regression failed"))))
+    (if (and (seal-and-tiny-rot-ok? f) (subnormal-aba-ok?)) (loop f 0 17)
+      (error "robo seal/tiny-rot/subnormal regression failed"))))
