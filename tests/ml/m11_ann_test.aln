@@ -704,6 +704,33 @@
     (assert-true "bitmap rejects near-max nbits cleanly" (eq (at (xa-try (lambda () (ann/ann-bitmap-from-ids '(0) 1152921504606846970))) 0) 'err)))
   (print "  [OK] pure ml.ann hardening regressions hold"))
 
+;; Verifies ANN_SAVE and ANN_LOAD enforce rt_path_guard confinement (root jail, no '..', no symlinks).
+(def test-path-guard! (sess tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Gate 10] ANN_SAVE / ANN_LOAD path-guard confinement...")
+  (let* ((real (sh/path-join tmpdir "pg_real"))
+         (dlink (sh/path-join tmpdir "pg_dirlink"))
+         (victim (sh/path-join real "victim.bin"))
+         (slink (sh/path-join tmpdir "pg_leaf.ann"))
+         (ok-ann (sh/path-join real "ok.ann"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" real) ""))
+         (_wv (write-file victim "keep"))
+         (_l1 (sh/exec-cmd (list "ln" "-s" real dlink) ""))
+         (_l2 (sh/exec-cmd (list "ln" "-s" victim slink) ""))
+         (flat (assert-ok "pg create flat" (art/ann-rt-create sess (ann/ann-flat-spec 'l2 4)))))
+    (assert-err-contains "save outside root" (art/ann-rt-save sess flat "/etc/alien_pg_deny.ann") "ERR_INVALID_ARG")
+    (assert-err-contains "save traversal" (art/ann-rt-save sess flat (cat tmpdir "/../pg_deny.ann")) "ERR_INVALID_ARG")
+    (assert-err-contains "save via dirlink" (art/ann-rt-save sess flat (sh/path-join dlink "x.ann")) "ERR_IO")
+    (assert-err-contains "save over leaf symlink" (art/ann-rt-save sess flat slink) "ERR_IO")
+    (assert-eq "leaf symlink target preserved" "keep" (read-file victim))
+    (assert-ok "save valid" (art/ann-rt-save sess flat ok-ann))
+    (assert-err-contains "load outside root" (art/ann-rt-load sess "/etc/passwd" nil) "ERR_INVALID_ARG")
+    (assert-err-contains "load traversal" (art/ann-rt-load sess (cat tmpdir "/../etc/passwd") nil) "ERR_INVALID_ARG")
+    (assert-err-contains "load via dirlink" (art/ann-rt-load sess (sh/path-join dlink "ok.ann") nil) "ERR_IO")
+    (let ((loaded (assert-ok "load valid" (art/ann-rt-load sess ok-ann nil))))
+      (assert-ok "free loaded" (art/ann-rt-free sess loaded)))
+    (assert-ok "free flat" (art/ann-rt-free sess flat))
+    (print "  [OK] ANN_SAVE / ANN_LOAD path-guard confinement holds")))
+
 ;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
@@ -740,6 +767,7 @@
                                    (test-errors! sess)
                                    (test-review-r1! sess rt-bin tmpdir)
                                    (test-pure-hardening!)
+                                   (test-path-guard! sess tmpdir)
                                    t)))
                         (_st (rt/rt-stop sess)))
                    (if (eq (at inner 0) 'ok) t (error (str (at inner 1))))))))
