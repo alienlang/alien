@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1310,6 +1310,15 @@ pub fn xa_gtyp_mk_nils(n: i64, acc: Vec<Val>) -> Vec<Val> {
         acc
     } else {
         xa_gtyp_mk_nils((n - 1), cons(None, acc))
+    }
+}
+
+/// Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
+pub fn xa_gtyp_bi_ret_type(hn: Val, argc: Val) -> Val {
+    if ((argc == 3) && (hn == "ffi-f64-dot-norm-ptr")) {
+        vec!["values", vec!["f64", "f64"], true]
+    } else {
+        xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc))
     }
 }
 
@@ -3092,7 +3101,7 @@ pub fn xa_gtyp_fn_ref_type(nm: Val, state: Val, dyn_: Val) -> Val {
         } else {
             let ar = head(binfo);
             let ps = xa_gtyp_bi_arg_types(bi, ar, 0, None);
-            let rt = xa_gtyp_norm_base(xa_typ_builtin_ret(bi, ar));
+            let rt = xa_gtyp_bi_ret_type(bi, ar);
             let rc = xa_op_required_cap(bi);
             let beff = if (!xa_fncap_ho_kind(bi).is_none()) {
                 None

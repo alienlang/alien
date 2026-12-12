@@ -1771,6 +1771,8 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         case 102:
             if (argc == 1 && hn == "ffi-ext-bytes-wrap") {
                 return 1
+            } else if (argc == 3 && (xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")) != nil) {
+                return "int"
             } else if ((hn == "fx-" && (argc == 1 || argc == 2)) ||
                 (argc == 2 &&
                     (xaStrIn(

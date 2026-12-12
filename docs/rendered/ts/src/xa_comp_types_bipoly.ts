@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1377,6 +1377,15 @@ export function xaGtypMkNils(n: bigint, acc: readonly unknown[]): readonly unkno
     return acc;
   } else {
     return xaGtypMkNils((n - 1n), cons(null, acc));
+  }
+}
+
+/** Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`. */
+export function xaGtypBiRetType(hn: unknown, argc: unknown): unknown {
+  if ((al_equal(argc, 3n) && al_equal(hn, "ffi-f64-dot-norm-ptr"))) {
+    return ["values", ["f64", "f64"], true];
+  } else {
+    return xaGtypNormBase(xaTypBuiltinRet(hn, argc));
   }
 }
 
@@ -3176,7 +3185,7 @@ export function xaGtypFnRefType(nm: unknown, state: unknown, dyn: unknown): unkn
     } else {
       const ar = head(binfo);
       const ps = xaGtypBiArgTypes(bi, ar, 0n, null);
-      const rt = xaGtypNormBase(xaTypBuiltinRet(bi, ar));
+      const rt = xaGtypBiRetType(bi, ar);
       const rc = xaOpRequiredCap(bi);
       const beff = (
         (!(xaFncapHoKind(bi) === null))

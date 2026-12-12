@@ -1006,12 +1006,16 @@ export function xaAirWproofSolveRels(rels: unknown, roots: unknown, pos: unknown
 
 /** True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly). */
 export function xaAirWproofRelEqP(d1: unknown, d2: unknown): unknown {
-  const a = xaAirLinSub(d1, d2, 0n);
-  const b = xaAirLinSub(d1, xaAirLinSub(cons(0n, null), d2, 0n), 0n);
-  return (
-    (pairp(a) && (al_bool((head(a) === 0n)) && al_bool((tail(a) === null)))) ||
-    (pairp(b) && (al_bool((head(b) === 0n)) && al_bool((tail(b) === null))))
-  );
+  if (((d1 === null) || (d2 === null))) {
+    return null;
+  } else {
+    const a = xaAirLinSub(d1, d2, 0n);
+    const b = xaAirLinSub(d1, xaAirLinSub(cons(0n, null), d2, 0n), 0n);
+    return (
+      (pairp(a) && (al_bool((head(a) === 0n)) && al_bool((tail(a) === null)))) ||
+      (pairp(b) && (al_bool((head(b) === 0n)) && al_bool((tail(b) === null))))
+    );
+  }
 }
 
 /** Member test of relation `d` in `ds` (as the same equation). */

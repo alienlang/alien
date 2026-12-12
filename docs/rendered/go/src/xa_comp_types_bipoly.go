@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1638,6 +1638,15 @@ func xaGtypMkNils(n int64, acc []any) []any {
 		return acc
 	} else {
 		return xaGtypMkNils((n - 1), alCons(nil, acc))
+	}
+}
+
+// Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
+func xaGtypBiRetType(hn any, argc any) any {
+	if (alEqual(argc, 3) && alEqual(hn, "ffi-f64-dot-norm-ptr")) {
+		return []any{"values", []any{"f64", "f64"}, true}
+	} else {
+		return xaGtypNormBase(xaTypBuiltinRet(hn, argc))
 	}
 }
 
@@ -3866,7 +3875,7 @@ func xaGtypFnRefType(nm any, state any, dyn any) any {
 		} else {
 			ar := alHead(binfo)
 			ps := xaGtypBiArgTypes(bi, ar, 0, nil)
-			rt := xaGtypNormBase(xaTypBuiltinRet(bi, ar))
+			rt := xaGtypBiRetType(bi, ar)
 			rc := xaOpRequiredCap(bi)
 			beff := func() any { if (!(xaFncapHoKind(bi) == nil)) { return nil }; return []any{"eff", func() any { if (rc == nil) { return 0 }; return xaCapOneMask(rc) }(), nil} }()
 			return alCons(xaGtypMkFn(ps, rt, beff), dyn)
