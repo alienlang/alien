@@ -88,6 +88,19 @@
        (let ((pr (run-script sess ln)))
          (repl-loop (car pr)))))))
 
+;; Safely read a regular AQL script file, rejecting missing files, stat errors (EACCES/ELOOP), directories, and FIFOs.
+(def- read-aql-file ((fp str)) -> (res/Result str str) (!fs-ro !try)
+  (let ((sr (xa-try (lambda () (sys-stat fp)))))
+    (if (not (eq (at sr 0) 'ok))
+      (res/Err (cat "cannot stat AQL file: " fp))
+      (let ((st (at sr 1)))
+        (cond
+          ((null st) (res/Err (cat "AQL file not found: " fp)))
+          ((not (fx= (fxand (nth 2 st) 61440) 32768)) (res/Err (cat "not a regular file: " fp)))
+          (t
+           (let ((rr (xa-try (lambda () (read-file fp)))))
+             (if (eq (at rr 0) 'ok) (res/Ok (str (at rr 1))) (res/Err (cat "cannot read AQL file: " fp))))))))))
+
 ;; Emit CLI usage diagnostic to stderr and return exit code 2.
 (def- cli-usage-err ((msg str)) -> i64 !io
   (progn (print-err (cat "alien-dw: error: " msg)) 2))
@@ -112,10 +125,9 @@
            ((null rest) (cli-usage-err (cat "missing file path operand for " flag)))
            ((not (null (cdr rest))) (cli-usage-err (cat "unexpected trailing argument: " (car (cdr rest)))))
            (t
-            (let* ((fp (car rest)) (rr (xa-try (lambda () (read-file fp)))))
-              (if (not (eq (at rr 0) 'ok))
-                (progn (print-err (cat "ERROR: cannot read AQL file: " fp)) 1)
-                (cdr (run-script sess (str (at rr 1)))))))))
+            (match (read-aql-file (car rest))
+              ((res/Err e) (progn (print-err (cat "ERROR: " e)) 1))
+              ((res/Ok src) (cdr (run-script sess src)))))))
         (t (cli-usage-err (cat "unknown argument: " flag)))))))
 
 ;; Strip optional leading `--call <fn> [--]` prefix for compatibility with `--call main -- -e '...'`.

@@ -356,9 +356,42 @@
          (bad-real2 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = .5" 1000)
                       ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
          (bad-real3 (match (sm/sql-exec-snap snap "SELECT id FROM items WHERE score = 1." 1000)
-                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil))))
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 6. LIMIT -0 fails closed with SqlBadExpr (5).
+         (bad-neg0-lim (match (sm/sql-exec-snap snap "SELECT id FROM items LIMIT -0" 1000)
+                         ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 7. Invalid UTF-8 string literal in WHERE fails closed with SqlBadExpr (5).
+         (bad-utf8-lit (match (sm/sql-exec-snap snap (cat "SELECT id FROM items WHERE name = '" (bytes-byte 255) "'") 1000)
+                         ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 8. Ambiguous unqualified column in JOIN (both items & tags have score) fails closed with SqlBadExpr (5).
+         (ambig-sel (match (sm/sql-exec-snap snap "SELECT score FROM items JOIN tags ON items.score = tags.score" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ambig-whr (match (sm/sql-exec-snap snap "SELECT id FROM items JOIN tags ON items.score = tags.score WHERE score = 1.5" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ambig-gb (match (sm/sql-exec-snap snap "SELECT COUNT(*) FROM items JOIN tags ON items.score = tags.score GROUP BY score" 1000)
+                     ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         (ambig-ord (match (sm/sql-exec-snap snap "SELECT items.score, tags.score FROM items JOIN tags ON items.score = tags.score ORDER BY score" 1000)
+                      ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 9. Direct group-rows-multi ignores NaN in SUM/MIN/MAX and canonicalizes -0.0 to +0.0.
+         (nan-v (f64/ 0.0 0.0))
+         (neg0-v (f64- 0.0 0.0))
+         (nan-rows (list (vec (dbt/DbInt 1) (dbt/DbReal 1.5))
+                         (vec (dbt/DbInt 1) (dbt/DbReal nan-v))
+                         (vec (dbt/DbInt 1) (dbt/DbReal 3.5))))
+         (nan-grs (sm/group-rows-multi nan-rows (list 0) (list (sm/SqlAggSum 1) (sm/SqlAggMin 1) (sm/SqlAggMax 1))))
+         (nan-ok (let ((ag (sm/sqlgrouprow-aggs (car nan-grs))))
+                   (and (equal (vec-ref ag 0) (dbt/DbReal 5.0))
+                        (equal (vec-ref ag 1) (dbt/DbReal 1.5))
+                        (equal (vec-ref ag 2) (dbt/DbReal 3.5)))))
+         (neg0-rows (list (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))
+                          (vec (dbt/DbInt 1) (dbt/DbReal neg0-v))))
+         (neg0-grs (sm/group-rows-multi neg0-rows (list 0) (list (sm/SqlAggSum 1))))
+         (neg0-ok (match (vec-ref (sm/sqlgrouprow-aggs (car neg0-grs)) 0)
+                    ((dbt/DbReal r) (and (f64= r 0.0) (= (f64->bits r) 0)))
+                    (_ nil))))
     (and join-ok join-rev-on real-lt real-gt real-ne real-is-null esc-quote neg-real
-         bad-real1 bad-real2 bad-real3)))
+         bad-real1 bad-real2 bad-real3 bad-neg0-lim bad-utf8-lit
+         ambig-sel ambig-whr ambig-gb ambig-ord nan-ok neg0-ok)))
 
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64

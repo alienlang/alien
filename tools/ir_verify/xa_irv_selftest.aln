@@ -2663,7 +2663,7 @@
            nil))))))
 
 ;; Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
-(def- xav-find-alien-cli ((comp str)) -> str (!fs-ro !exec)
+(def- xav-find-alien-cli ((comp str)) -> str (!fs-ro !exec !try)
   (let* ((i (xav-last-slash comp (fx- (len comp) 1)))
          (cdir
            (cond
@@ -2678,7 +2678,7 @@
       (t "build/alien"))))
 
 ;; Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
-(def- xav-write-gql-reg ((comp str) (td str)) -> str (!fs-ro !exec)
+(def- xav-write-gql-reg ((comp str) (td str)) -> str (!fs-ro !exec !try)
   (let* ((out-p (cat td "/reg_gql.aln"))
          (cli (xav-find-alien-cli comp)))
     (bind (_ok _out)
