@@ -24,7 +24,7 @@
     emit-mov-f32 emit-mov-f64 emit-v4-const-w emit-v4-const emit-pin-vconsts-for emit-bcast-ymm-regs
     pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
     ix-nonneg-p peel-ix-rec emit-clamp-gpr
-    reserved-ib-name-p fits-i32-p sum-ib-key iexpr-bounds expr-i32-bounds stmts-collect-ib simplify-iexpr iexpr-key ix-peel-const match-pack4-load collect-for-cse
+    reserved-ib-name-p fits-i32-p sum-ib-key iexpr-bounds expr-i32-bounds stmts-collect-ib simplify-iexpr iexpr-var-tok iexpr-key ix-peel-const match-pack4-load collect-for-cse
     const-icmp-val stmts-has-for-p build-reg-info prune-ixc peel-sib-scale stmts-uses-xvar-p
     stmts-mutated-vars
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs)
@@ -1282,8 +1282,6 @@
     (match ix
       ((ir/IConst c) (and (fx>= c 0) (fx<= c 2147483647)))
       ((ir/IVar vn) (or (map-get u32s vn) nil))
-      ((ir/IMulc c a) (and (fx>= c 0) (ix-nonneg-p u32s a)))
-      ((ir/IAdd a b) (and (ix-nonneg-p u32s a) (ix-nonneg-p u32s b)))
       ((ir/IMask k _) (fx<= k 31))
       ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx>= hi 0)))
       (_ nil)))
@@ -1508,11 +1506,14 @@
       ((ir/IMask k a) (ir/IMask k (simplify-iexpr ib a)))
       (_ ix)))
 
+  ;; Encode length-prefixed variable token so `iexpr-key` is injective across arbitrary variable names.
+  (def iexpr-var-tok ((nm str)) -> str (cat "$(" (str (len nm)) ":" nm ")"))
+
   ;; Canonical structural string key for `IExpr` CSE lookup.
   (def iexpr-key ((ix ir/IExpr)) -> str
     (match ix
       ((ir/IConst c) (cat "#" (str c)))
-      ((ir/IVar nm) (cat "$" nm))
+      ((ir/IVar nm) (iexpr-var-tok nm))
       ((ir/IAdd a b) (cat "(+" (iexpr-key a) "," (iexpr-key b) ")"))
       ((ir/IMulc c a) (cat "(*" (str c) "," (iexpr-key a) ")"))
       ((ir/IMask k a) (cat "(&" (str k) "," (iexpr-key a) ")"))
