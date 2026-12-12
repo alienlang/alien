@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import sjson :as sjson)
 
 ;; Benchmark arm specification: display name, command argv prefix, pin CPU spec, and inner repetitions.
 (struct Arm
@@ -207,39 +208,93 @@
       (print (cat row (cat " | `" (cat (get-or refs wl "-") "` |"))))
       (print-table-rows (cdr wls) arms res refs))))
 
-;; Runs C baseline under ASan + UBSan + LSan when a sanitizing compiler is available ([SKIP] otherwise).
-(def- run-c-sanitizer ((td str)) -> bool (!io !fs-ro !exec)
+;; Strip any local build suffix (+...) from a version string.
+(def- strip-plus ((v str)) -> str
+  (let ((p (string-find v "+" 0))) (if (fx< p 0) v (sub v 0 p))))
+
+;; Extract first 3 whitespace-separated tokens of a Go version line.
+(def- clean-go-ver ((line str)) -> str
+  (let ((xs (s/split-ws line)))
+    (if (fx>= (len xs) 3) (cat (nth 0 xs) " " (nth 1 xs) " " (nth 2 xs)) line)))
+
+;; Return portable compiler version line before any trailing parenthetical.
+(def- clean-san-ver ((cc str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list cc "--version") ""))
+         (line (if (fx= (at r 0) 0) (car (s/split-lines (s/trim (at r 1)))) ""))
+         (p (string-find line " (" 0)))
+    (if (fx< p 0) (s/trim line) (s/trim (sub line 0 p)))))
+
+;; Runs C baseline under ASan + UBSan + LSan when available, returning (passed . portable-version).
+(def- run-c-sanitizer ((td str)) -> (pair bool str) (!io !fs-ro !exec)
   (let* ((env-cc (sh/getenv "ALIEN_SANITIZER_CC"))
          (pr (if (and (stringp env-cc) (fx> (len env-cc) 0) (sh/exec-p env-cc))
                (cons 'ok env-cc)
                (sp/probe-sanitizer-cc 'asan-ubsan nil))))
     (if (not (eq (car pr) 'ok))
-      (progn (print (cat "[SKIP] bench/vision C ASan+UBSan+LSan check: " (cdr pr))) t)
-      (let* ((cc (cdr pr))
+      (progn (print (cat "[SKIP] bench/vision C ASan+UBSan+LSan check: " (cdr pr))) (cons t ""))
+      (let* ((cc (cdr pr)) (sver (clean-san-ver cc))
              (sbin (sh/path-join td "vis_c_san"))
              (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-no-pie" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror"
                                    "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                                    "-o" sbin "bench/vision/vision_c.c" "-lm") "")))
         (if (not (fx= (at b 0) 0))
-          (progn (print (cat "[FAIL] bench/vision C ASan+UBSan+LSan build failed on " (cat cc (cat ": " (at b 2))))) nil)
+          (progn (print (cat "[FAIL] bench/vision C ASan+UBSan+LSan build failed on " (cat sver (cat ": " (at b 2))))) (cons nil ""))
           (let ((r (sh/exec-in-dir "." (list (cons "ASAN_OPTIONS" "detect_leaks=1")
                                              (cons "UBSAN_OPTIONS" "halt_on_error=1"))
                                    (list sbin "all" "1") "")))
             (if (fx= (at r 0) 0)
-              (progn (print (cat "[PASS] bench/vision C baseline ASan+UBSan+LSan clean (" cc ")")) t)
-              (progn (print (cat "[FAIL] bench/vision C ASan+UBSan+LSan error: " (at r 2))) nil))))))))
+              (progn (print (cat "[PASS] bench/vision C baseline ASan+UBSan+LSan clean (" sver ")")) (cons t sver))
+              (progn (print (cat "[FAIL] bench/vision C ASan+UBSan+LSan error: " (at r 2))) (cons nil "")))))))))
 
-;; Prints host uptime snapshot.
-(def- print-uptime ((tag str)) -> i64 (!io !fs-ro !exec)
+;; Returns host uptime snapshot string.
+(def- read-uptime () -> str (!fs-ro !exec)
   (let ((up (sh/which "uptime")))
-    (if (null up)
-      (print (cat tag ": uptime unavailable"))
-      (let ((r (sh/exec-cmd (list up) "")))
-        (print (cat tag ": " (s/trim (at r 1))))))
-    0))
+    (if (null up) "uptime unavailable" (s/trim (at (sh/exec-cmd (list up) "") 1)))))
 
-;; Builds all 5 benchmark arms, runs sanitizer & exact checksum parity checks, executes interleaved rounds, and prints table.
-(def- run-bench ((rounds i64) (reps i64) (cpu1 str) (cpus8 str)) -> i64 (!io !fs !exec)
+;; Collect portable tool_versions map for vision arms.
+(def- vision-versions ((gcc (? str)) (gobin (? str)) (node str) (py str) (has-np bool) (san-ver str))
+  -> (map str any) !exec
+  (let* ((tv0 (put (map) "alien" "-O2 --strict-types"))
+         (tv1 (if (null gcc) tv0 (put tv0 "c" (car (s/split-lines (s/trim (at (sh/exec-cmd (list gcc "--version") "") 1)))))))
+         (tv2 (if (null gobin) tv1 (put tv1 "go" (clean-go-ver (s/trim (at (sh/exec-cmd (list gobin "version") "") 1))))))
+         (tv3 (if (fx= (len node) 0) tv2 (put tv2 "node" (cat "Node " (s/trim (at (sh/exec-cmd (list node "--version") "") 1))))))
+         (tv4 (if (not has-np) tv3
+                (let* ((pr (sh/exec-cmd (list py "-c" "import sys,numpy;print(sys.version.split()[0],numpy.__version__)") ""))
+                       (ps (if (fx= (at pr 0) 0) (s/split-ws (s/trim (at pr 1))) nil)))
+                  (if (fx>= (len ps) 2) (put tv3 "python" (cat "Python " (strip-plus (nth 0 ps)) " / NumPy " (nth 1 ps))) tv3)))))
+    (if (equal san-ver "") tv4 (put tv4 "sanitizer" san-ver))))
+
+;; Build JSON arms map for one workload from collected samples.
+(def- json-wl-arms ((wl str) (arms (list Arm)) (res (map str (list f64))) (acc (map str any))) -> (map str any)
+  (if (null arms) acc
+    (let* ((nm (arm-name (car arms))) (xs (reverse (get-or res (cat nm (cat "|" wl)) nil)))
+           (med (median-f64 xs)))
+      (json-wl-arms wl (cdr arms) res (put acc nm (put (put (map) "median_ms" med) "samples_ms" (apply vec xs)))))))
+
+;; Build JSON workloads map across all vision workloads.
+(def- json-workloads ((wls (list str)) (arms (list Arm)) (res (map str (list f64)))
+                      (refs (map str str)) (acc (map str any))) -> (map str any)
+  (if (null wls) acc
+    (let* ((wl (car wls)) (wobj (put (put (map) "checksum" (get-or refs wl "")) "arms" (json-wl-arms wl arms res (map)))))
+      (json-workloads (cdr wls) arms res refs (put acc wl wobj)))))
+
+;; Write structured results.json when --out-json or ALIEN_OUT_JSON is set.
+(def- maybe-write-json ((out-arg str) (cpu1 str) (cpus8 str) (rounds i64) (san-ok bool) (tv (map str any))
+                         (up-b str) (up-a str) (wls (list str)) (arms (list Arm))
+                         (res (map str (list f64))) (refs (map str str))) -> i64 (!fs !exec)
+  (let* ((env-p (sh/getenv "ALIEN_OUT_JSON"))
+         (path (cond ((fx> (len out-arg) 0) out-arg) ((and (stringp env-p) (fx> (len env-p) 0)) env-p) (t ""))))
+    (if (fx= (len path) 0) 0
+      (let ((doc (put (put (put (put (put (put (put (put (put (put (put (map) "schema" 1) "suite" "vision")
+                                                               "cpu" (int cpu1)) "cpu_8c" cpus8)
+                                                          "rounds" rounds) "timing_mode" "in_process_wall_ms")
+                                                "c_sanitizers" (sjson/json-bool san-ok))
+                                           "tool_versions" tv) "uptime_before" up-b) "uptime_after" up-a)
+                      "workloads" (json-workloads wls arms res refs (map)))))
+        (write-file path (cat (sjson/encode-pretty doc) "\n")) 0))))
+
+;; Builds all 5 benchmark arms, runs sanitizer & exact checksum parity checks, executes interleaved rounds, and prints/writes results.
+(def- run-bench ((rounds i64) (reps i64) (cpu1 str) (cpus8 str) (out-arg str)) -> i64 (!io !fs !exec)
   (let ((td (sh/mktemp-dir "vision_bench")))
     (if (null td)
       (progn (print "Error: mktemp-dir failed") 1)
@@ -249,14 +304,18 @@
              (go-bin (sh/path-join td "vis_go"))
              (b-aln (sh/exec-cmd (list alien "-O2" "--strict-types" "--lib-dir" "lib"
                                        "--file" "bench/vision/vision_alien.aln" "--bin" aln-bin) ""))
-             (gcc (sh/which "gcc"))
+             (gcc-env (sh/getenv "ALIEN_CC"))
+             (gcc (if (and (stringp gcc-env) (fx> (len gcc-env) 0) (sh/exec-p gcc-env)) gcc-env (sh/which "gcc")))
              (b-c (if (null gcc) (vec 1 "" "gcc not found")
                     (sh/exec-cmd (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
                                        "-o" c-bin "bench/vision/vision_c.c" "-lm") "")))
              (gobin (sh/which "go"))
              (b-go (if (null gobin) (vec 1 "" "go not found")
                      (sh/exec-cmd (list gobin "build" "-o" go-bin "bench/vision/vision_go.go") "")))
-             (node0 (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (sh/which "node")))
+             (node-env (sh/getenv "ALIEN_NODE_BIN"))
+             (node0 (cond ((and (stringp node-env) (fx> (len node-env) 0) (sh/exec-p node-env)) node-env)
+                          ((sh/exec-p "/usr/bin/node") "/usr/bin/node")
+                          (t (sh/which "node"))))
              (node (if (null node0) "" node0))
              (py0 (find-python))
              (py (if (null py0) "" py0))
@@ -266,7 +325,7 @@
              (wls (list "gauss" "canny" "lanczos" "cc_harris")))
         (if (not (fx= (at b-aln 0) 0))
           (progn (print (cat "[FAIL] Alien arm build failed: " (at b-aln 2))) (sh/rm-rf td) 1)
-          (let* ((san-ok (run-c-sanitizer td))
+          (let* ((san (run-c-sanitizer td))
                  (arms0 (list (make-arm "Alien -O2 (1c)" (list aln-bin "--call" "main" "--" "1c") cpu1 reps)
                               (make-arm "Alien -O2 (8c)" (list aln-bin "--call" "main" "--" "8c") cpus8 reps)))
                  (arms1 (if (fx= (at b-c 0) 0)
@@ -280,21 +339,26 @@
                           (progn (print "[SKIP] Node V8 arm: node not found") arms2)))
                  (arms4 (if has-np
                           (append arms3 (list (make-arm "Python/NumPy" (list py "bench/vision/vision_py.py") cpu1 1)))
-                          (progn (print "[SKIP] Python/NumPy arm: python3 with numpy not found") arms3))))
+                          (progn (print "[SKIP] Python/NumPy arm: python3 with numpy not found") arms3)))
+                 (up-b (read-uptime)))
             (print (cat "=== Pure Computer Vision 2048x2048 Benchmark (rounds=" (cat (str rounds)
                    (cat ", reps=" (cat (str reps) (cat ", cpu1=" (cat cpu1 (cat ", cpus8=" (cat cpus8 ") ===")))))))))
-            (print-uptime "uptime before")
+            (print (cat "uptime before: " up-b))
             (let ((vp (verify-all-arms arms4 taskset wls (map) t)))
-              (if (not (and san-ok (car vp)))
+              (if (not (and (car san) (car vp)))
                 (progn (print "[FAIL] Verification failed (checksum or sanitizer error)") (sh/rm-rf td) 1)
                 (progn
                   (print "[PASS] Exact 32-bit FNV-1a checksum parity verified across all arms & all 4 workloads")
-                  (let ((res (run-rounds arms4 taskset wls 0 rounds (map))))
-                    (print-uptime "uptime after")
+                  (let* ((res (run-rounds arms4 taskset wls 0 rounds (map)))
+                         (up-a (read-uptime))
+                         (tv (vision-versions gcc gobin node py has-np (cdr san))))
+                    (print (cat "uptime after: " up-a))
                     (print "")
                     (print (cat (fmt-header arms4 "| Workload (2048x2048)") " | Exact Hash |"))
                     (print (cat (fmt-sep arms4 "| ---") " | --- |"))
                     (print-table-rows wls arms4 res (cdr vp))
+                    (maybe-write-json out-arg cpu1 cpus8 rounds (and (car san) (not (equal (cdr san) "")))
+                                      tv up-b up-a wls arms4 res (cdr vp))
                     (sh/rm-rf td)
                     0))))))))))
 
@@ -304,5 +368,6 @@
          (rounds (parse-pos-int (cli-opt args "--rounds" "5") 5))
          (reps (parse-pos-int (cli-opt args "--reps" "1") 1))
          (cpu1 (cli-opt args "--cpu1" "0"))
-         (cpus8 (cli-opt args "--cpus8" "0-7")))
-    (run-bench rounds reps cpu1 cpus8)))
+         (cpus8 (cli-opt args "--cpus8" "0-7"))
+         (out-arg (cli-opt args "--out-json" "")))
+    (run-bench rounds reps cpu1 cpus8 out-arg)))
