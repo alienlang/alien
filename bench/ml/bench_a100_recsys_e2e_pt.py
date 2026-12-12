@@ -5,10 +5,58 @@ covering BOTH Serving Inference (p50/p99 us & QPS) and Full Training Step."""
 import argparse
 import datetime
 import json
+import math
 import subprocess
 import time
 import torch
 import torch.nn.functional as F
+
+
+def det_w(shape, seed, dt, requires_grad=False):
+    n = 1
+    for d in shape:
+        n *= d
+    idx = torch.arange(n, device="cuda", dtype=torch.int64)
+    vals = ((((idx * 31 + seed) % 97) - 48).to(torch.float32) / 1000.0).view(*shape).to(dt)
+    return vals.detach().requires_grad_(requires_grad)
+
+
+def sample_tensor_strided(t, max_k):
+    flat = t.float().reshape(-1)
+    n = flat.numel()
+    k = min(n, max_k)
+    step = n // k if k > 0 else 1
+    return flat[: k * step : step].cpu().tolist()
+
+
+def check_elemwise_parity(cell, name, pt_vals, aln_vals, rel_tol=0.05, abs_tol=2e-3, per_elem_rtol=0.15):
+    if not (isinstance(aln_vals, list) and len(aln_vals) == len(pt_vals) and len(pt_vals) > 0):
+        raise RuntimeError(
+            f"{cell} {name}: missing/mismatched parity vector len(pt)={len(pt_vals)} "
+            f"len(aln)={len(aln_vals) if isinstance(aln_vals, list) else None}"
+        )
+    se = 0.0
+    sr = 0.0
+    max_abs = 0.0
+    for i, (pv, av) in enumerate(zip(pt_vals, aln_vals)):
+        if not (math.isfinite(pv) and math.isfinite(av)):
+            raise RuntimeError(f"{cell} {name}[{i}]: non-finite parity value pt={pv} aln={av}")
+        d = abs(pv - av)
+        elem_lim = abs_tol + per_elem_rtol * max(abs(pv), abs(av))
+        if d > elem_lim:
+            raise RuntimeError(
+                f"{cell} {name}[{i}]: per-element parity failed pt={pv:.6f} aln={av:.6f} "
+                f"abs_err={d:.6f} > lim={elem_lim:.6f} (atol={abs_tol}, per_elem_rtol={per_elem_rtol})"
+            )
+        if d > max_abs:
+            max_abs = d
+        se += d * d
+        sr += pv * pv
+    rel_l2 = math.sqrt(se / max(sr, 1e-12))
+    if rel_l2 > rel_tol:
+        raise RuntimeError(
+            f"{cell} {name}: aggregate parity failed rel_l2={rel_l2:.6f} > rel_tol={rel_tol} (max_abs={max_abs:.6f})"
+        )
 
 
 def bench_pt_e2e(row, warmup=25, iters=120):
@@ -25,16 +73,16 @@ def bench_pt_e2e(row, warmup=25, iters=120):
     lo = torch.zeros((1, d_ple), device="cuda", dtype=torch.float32)
     iw = torch.ones((1, d_ple), device="cuda", dtype=torch.float32)
 
-    u0 = torch.full((d_ple, rank), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    v0 = torch.full((rank, d_ple), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    b0 = torch.zeros((d_ple,), device="cuda", dtype=dt, requires_grad=is_train)
-    u1 = torch.full((d_ple, rank), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    v1 = torch.full((rank, d_ple), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    b1 = torch.zeros((d_ple,), device="cuda", dtype=dt, requires_grad=is_train)
-    wq = torch.full((d_ple, d_attn), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    wk = torch.full((d_ple, d_attn), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    wv = torch.full((d_ple, d_attn), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
-    wh = torch.full((d_attn, nt), 0.02, device="cuda", dtype=dt, requires_grad=is_train)
+    u0 = det_w((d_ple, rank), 11, dt, requires_grad=is_train)
+    v0 = det_w((rank, d_ple), 17, dt, requires_grad=is_train)
+    b0 = det_w((d_ple,), 23, dt, requires_grad=is_train)
+    u1 = det_w((d_ple, rank), 29, dt, requires_grad=is_train)
+    v1 = det_w((rank, d_ple), 37, dt, requires_grad=is_train)
+    b1 = det_w((d_ple,), 41, dt, requires_grad=is_train)
+    wq = det_w((d_ple, d_attn), 43, dt, requires_grad=is_train)
+    wk = det_w((d_ple, d_attn), 53, dt, requires_grad=is_train)
+    wv = det_w((d_ple, d_attn), 59, dt, requires_grad=is_train)
+    wh = det_w((d_attn, nt), 67, dt, requires_grad=is_train)
 
     bi = torch.arange(b_req, device="cuda")[:, None]
     ki = torch.arange(l_seq, device="cuda")[None, :]
@@ -100,30 +148,50 @@ def bench_pt_e2e(row, warmup=25, iters=120):
             return mean_us, lats[50], lats[99]
         return mean_us, None, None
 
-    # Sampled numerical parity check against Alien output
+    # Unconditional fail-closed elementwise numerical parity check against Alien output
     ref_out = fwd_step()
     torch.cuda.synchronize()
     if not is_train:
+        if not ("alien_logits_sample" in row and "alien_sample_sum" in row and "alien_sample_0" in row):
+            raise RuntimeError(f"serve parity data missing on {row['cell']}")
+        check_elemwise_parity(
+            row["cell"], "logits", sample_tensor_strided(ref_out, 128), row["alien_logits_sample"],
+            rel_tol=0.05, abs_tol=1e-3, per_elem_rtol=0.10,
+        )
         flat = ref_out.float().reshape(-1)
         pt_s0 = float(flat[0].item())
         pt_ss = float(flat[:64].sum().item())
-        if "alien_sample_sum" in row:
-            aln_ss = float(row["alien_sample_sum"])
-            rel = abs(pt_ss - aln_ss) / max(abs(pt_ss), 1e-6)
-            assert rel < 0.05, f"serve parity mismatch on {row['cell']}: pt={pt_ss} aln={aln_ss} rel={rel}"
-            assert abs(pt_s0 - float(row["alien_sample_0"])) <= max(0.05 * abs(pt_s0), 1e-3), (
-                f"serve sample_0 mismatch on {row['cell']}: pt={pt_s0} aln={row['alien_sample_0']}"
-            )
+        aln_ss = float(row["alien_sample_sum"])
+        aln_s0 = float(row["alien_sample_0"])
+        if not (math.isfinite(pt_ss) and math.isfinite(aln_ss) and math.isfinite(pt_s0) and math.isfinite(aln_s0)):
+            raise RuntimeError(f"serve non-finite summary on {row['cell']}")
+        if abs(pt_ss - aln_ss) > max(0.05 * abs(pt_ss), 1e-2):
+            raise RuntimeError(f"serve parity mismatch on {row['cell']}: pt={pt_ss} aln={aln_ss}")
+        if abs(pt_s0 - aln_s0) > max(0.05 * abs(pt_s0), 2e-3):
+            raise RuntimeError(f"serve sample_0 mismatch on {row['cell']}: pt={pt_s0} aln={aln_s0}")
     else:
+        for req_key in (
+            "alien_loss", "alien_dwh_sum", "alien_dwh_sample",
+            "alien_du0_sample", "alien_dv0_sample", "alien_db0_sample",
+            "alien_du1_sample", "alien_dv1_sample", "alien_db1_sample",
+        ):
+            if req_key not in row:
+                raise RuntimeError(f"train parity key {req_key} missing on {row['cell']}")
         pt_loss = float(ref_out[0].float().item()) / float(n)
-        pt_dwh = float(ref_out[1].float().reshape(-1)[:64].sum().item())
-        if "alien_loss" in row:
-            aln_loss = float(row["alien_loss"])
-            rel_l = abs(pt_loss - aln_loss) / max(abs(pt_loss), 1e-6)
-            assert rel_l < 0.02, f"train loss parity mismatch on {row['cell']}: pt={pt_loss} aln={aln_loss} rel={rel_l}"
-            aln_dwh = float(row["alien_dwh_sum"])
-            rel_g = abs(pt_dwh - aln_dwh) / max(abs(pt_dwh), 1e-3)
-            assert rel_g < 0.05, f"train dwh parity mismatch on {row['cell']}: pt={pt_dwh} aln={aln_dwh} rel={rel_g}"
+        aln_loss = float(row["alien_loss"])
+        if not (math.isfinite(pt_loss) and math.isfinite(aln_loss)):
+            raise RuntimeError(f"train non-finite loss on {row['cell']}: pt={pt_loss} aln={aln_loss}")
+        rel_l = abs(pt_loss - aln_loss) / max(abs(pt_loss), 1e-6)
+        if rel_l >= 0.02:
+            raise RuntimeError(f"train loss parity mismatch on {row['cell']}: pt={pt_loss} aln={aln_loss} rel={rel_l}")
+        # Aggregate rel_l2 AND per-element parity on head grad + all 6 downstream DCN gradients
+        check_elemwise_parity(row["cell"], "d_wh", sample_tensor_strided(ref_out[1], 64), row["alien_dwh_sample"], rel_tol=0.05, abs_tol=0.20, per_elem_rtol=0.15)
+        check_elemwise_parity(row["cell"], "d_u0", sample_tensor_strided(ref_out[5], 64), row["alien_du0_sample"], rel_tol=0.05, abs_tol=0.01, per_elem_rtol=0.10)
+        check_elemwise_parity(row["cell"], "d_v0", sample_tensor_strided(ref_out[6], 64), row["alien_dv0_sample"], rel_tol=0.05, abs_tol=0.01, per_elem_rtol=0.10)
+        check_elemwise_parity(row["cell"], "d_b0", sample_tensor_strided(ref_out[7], 384), row["alien_db0_sample"], rel_tol=0.06, abs_tol=0.02, per_elem_rtol=0.15)
+        check_elemwise_parity(row["cell"], "d_u1", sample_tensor_strided(ref_out[8], 64), row["alien_du1_sample"], rel_tol=0.05, abs_tol=0.01, per_elem_rtol=0.10)
+        check_elemwise_parity(row["cell"], "d_v1", sample_tensor_strided(ref_out[9], 64), row["alien_dv1_sample"], rel_tol=0.05, abs_tol=0.01, per_elem_rtol=0.10)
+        check_elemwise_parity(row["cell"], "d_b1", sample_tensor_strided(ref_out[10], 384), row["alien_db1_sample"], rel_tol=0.10, abs_tol=0.02, per_elem_rtol=0.15)
     del ref_out
 
     pe, pe50, pe99 = run_and_time(fwd_step, False)
@@ -156,7 +224,8 @@ def main():
     for r in aln["rows"]:
         pe, pe50, pe99, pc, pc50, pc99 = bench_pt_e2e(r)
         au = r["alien_us"]
-        r2 = dict(r)
+        r2 = {k: v for k, v in r.items() if not k.endswith("_sample")}
+        r2["parity_verified"] = True
         r2["pt_eager_us"] = pe
         r2["pt_cudagraph_us"] = pc
         r2["speedup_vs_pt_eager"] = round(pe / au, 3)

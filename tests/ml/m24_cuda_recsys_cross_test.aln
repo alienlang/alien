@@ -264,23 +264,25 @@
          (ys (if pad-head (cons -777.0 xs) xs)))
     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-from-list ys) id))))
 
-;; Compares a SimBuf of f32 against an f64-vec oracle within tol.
+;; Compares a SimBuf of f32 against an f64-vec oracle within tol (rejects NaN/Inf).
 (def- check-simbuf-vs-f64 ((lbl str) (sb any) (ref f64-vec) (tol f64) (i i64) (n i64)) -> bool
   (if (fx>= i n) t
     (let* ((got (sim/buf-f32-ref sb i))
            (exp (f64-vec-ref ref i))
            (d0 (f64- got exp))
            (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
-      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " exp=" (str exp)) (not (f64> d tol)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " exp=" (str exp))
+                   (and (finite-f64-p got) (finite-f64-p exp) (diff-ok-p d tol)))
       (check-simbuf-vs-f64 lbl sb ref tol (fx+ i 1) n))))
 
-;; Checks every element in SimBuf[off..off+n) equals target within tol.
+;; Checks every element in SimBuf[off..off+n) equals target within tol (rejects NaN/Inf).
 (def- check-simbuf-const ((lbl str) (sb any) (want f64) (tol f64) (i i64) (end i64)) -> bool
   (if (fx>= i end) t
     (let* ((got (sim/buf-f32-ref sb i))
            (d0 (f64- got want))
            (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
-      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want)) (not (f64> d tol)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want))
+                   (and (finite-f64-p got) (finite-f64-p want) (diff-ok-p d tol)))
       (check-simbuf-const lbl sb want tol (fx+ i 1) end))))
 
 ;; Executes cross_fwd in ml.ptx_interp: +4B-misaligned D%4==0 scalar fallback, aligned control, and in-place 2-CTA vec stride.
@@ -907,11 +909,23 @@
 (def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (progn (unwrap "free" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
 
+;; True iff x is finite (neither NaN nor +/-Inf).
+(def- finite-f64-p ((x f64)) -> bool
+  (f64= (f64- x x) 0.0))
+
+;; True iff max-diff md is finite and <= tol.
+(def- diff-ok-p ((md f64) (tol f64)) -> bool
+  (and (finite-f64-p md) (not (f64> md tol))))
+
 (def- max-abs-diff ((got f32-vec) (ref f64-vec) (i i64) (n i64) (mx f64)) -> f64
   (if (fx>= i n) mx
-    (let* ((d (f64- (f32-vec-ref got i) (f64-vec-ref ref i)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff got ref (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+    (let ((a (f64 (f32-vec-ref got i)))
+          (b (f64-vec-ref ref i)))
+      (if (or (not (finite-f64-p a)) (not (finite-f64-p b)))
+        (f64/ 1.0 0.0)
+        (let* ((d (f64- a b))
+               (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+          (max-abs-diff got ref (fx+ i 1) n (if (f64> ad mx) ad mx)))))))
 
 (def- exact-equal-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
   (cond
@@ -927,7 +941,7 @@
            (got (download-as-f32! sess h dt))
            (ref (get ref-map nm))
            (md (max-abs-diff got ref 0 (len ref) 0.0)))
-      (assert-true (cat lbl " " nm " max_diff=" (str md) " tol=" (str tol)) (not (f64> md tol)))
+      (assert-true (cat lbl " " nm " max_diff=" (str md) " tol=" (str tol)) (diff-ok-p md tol))
       (check-outputs-parity! sess lbl dt (cdr names) (cdr hs) ref-map tol))))
 
 (def- check-outputs-bitexact! ((sess rt/RtSession) (lbl str) (dt sym) (names (list str))
@@ -1018,7 +1032,7 @@
            (ref (get ref-map nm))
            (tol (if (param-grad-name-p nm) grad-tol elem-tol))
            (md (max-abs-diff got ref 0 (len ref) 0.0)))
-      (assert-true (cat lbl " " nm " max_diff=" (str md) " tol=" (str tol)) (not (f64> md tol)))
+      (assert-true (cat lbl " " nm " max_diff=" (str md) " tol=" (str tol)) (diff-ok-p md tol))
       (check-outputs-parity-scaled! sess lbl dt (cdr names) (cdr hs) ref-map elem-tol grad-tol))))
 
 ;; Runs an L-layer Low-Rank DCN-V2 live CUDA-Graph parity + A/B/A bit-exactness test.
@@ -1081,12 +1095,33 @@
     (print (cat "  PASS " lbl))
     t))
 
-;; Max absolute difference between two f32-vecs over [i, n).
+;; Max absolute difference between two f32-vecs over [i, n), returning +Inf on any NaN/Inf.
 (def- max-abs-diff-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
   (if (fx>= i n) mx
-    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
-           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
-      (max-abs-diff-f32 a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+    (let ((va (f64 (f32-vec-ref a i)))
+          (vb (f64 (f32-vec-ref b i))))
+      (if (or (not (finite-f64-p va)) (not (finite-f64-p vb)))
+        (f64/ 1.0 0.0)
+        (let* ((d (f64- va vb))
+               (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+          (max-abs-diff-f32 a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))))
+
+;; Negative unit test: verifies both diff-check helpers reject NaN and Inf.
+(def- test-diff-checker-rejects-nan-inf! () -> bool
+  (let* ((nan-v (f64/ 0.0 0.0))
+         (inf-v (f64/ 1.0 0.0))
+         (v-nan (f32-vec-make 1 nan-v))
+         (v-one (f32-vec-make 1 1.0))
+         (v-inf (f32-vec-make 1 inf-v))
+         (r-one (f64-vec-make 1 1.0))
+         (r-nan (f64-vec-make 1 nan-v)))
+    (assert-true "diff-f32 rejects [NaN] vs [1.0]" (not (diff-ok-p (max-abs-diff-f32 v-nan v-one 0 1 0.0) 1.0)))
+    (assert-true "diff-f32 rejects [1.0] vs [NaN]" (not (diff-ok-p (max-abs-diff-f32 v-one v-nan 0 1 0.0) 1.0)))
+    (assert-true "diff-f32 rejects [+Inf] vs [+Inf]" (not (diff-ok-p (max-abs-diff-f32 v-inf v-inf 0 1 0.0) 1.0)))
+    (assert-true "diff-f64 rejects [NaN] vs [1.0]" (not (diff-ok-p (max-abs-diff v-nan r-one 0 1 0.0) 1.0)))
+    (assert-true "diff-f64 rejects [1.0] vs [NaN]" (not (diff-ok-p (max-abs-diff v-one r-nan 0 1 0.0) 1.0)))
+    (assert-true "diff-f32 accepts [1.0] vs [1.0]" (diff-ok-p (max-abs-diff-f32 v-one v-one 0 1 0.0) 0.0))
+    t))
 
 ;; Creates a cross-bwd + colsum_s2 plan with explicit grid.x (1 = multi-row, 3 = col-stride).
 (def- mk-mr-plan! ((sess rt/RtSession) (dts str) (kb i64) (ks i64) (bb i64) (dd i64) (sp i64) (gx i64)) -> i64
@@ -1133,7 +1168,7 @@
          (lbl (cat "mr_diff_" dts "_B" (str bb) "_D" (str dd) "_S" (str sp))))
     (assert-true (cat lbl " dz bitexact") (exact-equal-f32 dz1 dz3 0 tot))
     (assert-true (cat lbl " dx0 bitexact") (exact-equal-f32 dx1 dx3 0 tot))
-    (assert-true (cat lbl " db max_diff=" (str md) " tol=" (str db-tol)) (not (f64> md db-tol)))
+    (assert-true (cat lbl " db max_diff=" (str md) " tol=" (str db-tol)) (diff-ok-p md db-tol))
     (unwrap "mr-f1" (rt/rt-plan-free sess p1))
     (unwrap "mr-f3" (rt/rt-plan-free sess p3))
     (free-hs! sess (append ins (append o1 o3)))
@@ -1217,5 +1252,6 @@
 
 (def main () -> str (!io !fs !fs-ro !net !exec !try)
   (test-cpu-pure)
+  (test-diff-checker-rejects-nan-inf!)
   (if (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "") "1") (run-live-suite!) nil)
   "M24_CUDA_RECSYS_CROSS_PASS")

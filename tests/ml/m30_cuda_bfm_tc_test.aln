@@ -194,7 +194,7 @@
   t)
 
 ;; Gate 1c: 10-kernel catalog (sm_80 PTX x 6 arches + sm_90 PTX x 3 arches = 90 compiles) ptxas -v
-;; 0-stack/0-spill/0-warn plus sm_100 64-reg occupancy pins on bwd_dx.
+;; 0-stack/0-spill/0-warn plus sm_100 64-reg occupancy pins on all bwd_dx and bwd_dv_s1 variants.
 (def- find-ptxas () -> str (!io !fs !exec)
   (let* ((envp (sh/getenv-or "PTXAS_BIN" ""))
          (p0 (sh/which "ptxas")))
@@ -229,7 +229,9 @@
     (assert-true (cat "ptxas-regs " variant "/" arch "/" nm ": " comb) (fx> regs 0))
     (if (and (equal arch "sm_100")
              (or (equal nm "bfm_tc_bwd_dx_f16")
-                 (and (equal variant "sm_90") (equal nm "bfm_tc_bwd_dx_bf16"))))
+                 (equal nm "bfm_tc_bwd_dx_bf16")
+                 (equal nm "bfm_tc_bwd_dv_s1_f16")
+                 (equal nm "bfm_tc_bwd_dv_s1_bf16")))
       (assert-true (cat "ptxas-occ-64reg " variant "/" arch "/" nm " used=" (str regs)) (fx<= regs 64))
       t)
     1))
@@ -390,7 +392,7 @@
          (p-s1 (bfm/bfm-tc-bwd-dv-s1-ptx 'f16))
          (p-s2 (bfm/bfm-tc-bwd-dv-s2-ptx 'bf16))
          (pdx (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
-         (ps1 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16) "p_Sk" 1))
+         (ps1 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16) "p_Sk" 1))
          (ps2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4096 (map)) "p_N" 256) "p_Sk" 1)))
     (assert-true "g1d-fi-ok" (not (eval-guard-ptx p-fi pf 1 1 1 64)))
     (chk-null-ptrs! "g1d-fi" p-fi pf (list "x" "v" "out") 1 1 1 64)
@@ -399,7 +401,7 @@
     (assert-true "g1d-dx-ok" (not (eval-guard-ptx p-dx pdx 1 1 1 128)))
     (chk-null-ptrs! "g1d-dx" p-dx pdx (list "dy" "xv" "v" "x" "dx") 1 1 1 128)
     (assert-true "g1d-s1-ok" (not (eval-guard-ptx p-s1 ps1 1 1 1 128)))
-    (chk-null-ptrs! "g1d-s1" p-s1 ps1 (list "x" "dy" "xv" "part_va" "part_vb") 1 1 1 128)
+    (chk-null-ptrs! "g1d-s1" p-s1 ps1 (list "x" "dy" "xv" "part_va" "part_vb" "v") 1 1 1 128)
     (assert-true "g1d-s1-align-va" (eval-guard-ptx p-s1 (put ps1 "p_part_va" 4100) 1 1 1 128))
     (assert-true "g1d-s2-ok" (not (eval-guard-ptx p-s2 ps2 1 1 1 256)))
     (chk-null-ptrs! "g1d-s2" p-s2 ps2 (list "part_va" "part_vb" "v" "dv") 1 1 1 256)
@@ -415,7 +417,7 @@
            (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
            (pb1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
            (pb2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
-           (pb3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
+           (pb3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
            (pb4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
       (assert-true "g1d-host-elig-maxb" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
       (assert-true "g1d-parity-fwd" (not (eval-guard-ptx p-fi pb1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 64)))
@@ -428,7 +430,7 @@
            (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
            (pr1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
            (pr2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
-           (pr3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb")
+           (pr3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v")
                                                   (if (fx> (fx* sk (fx* dd rr)) ln) (fx* sk (fx* dd rr)) ln) (map))
                                    "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
            (pr4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
@@ -692,9 +694,9 @@
     (list (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256)))
   ;; 4. bwd_dv_s1: Sk=0 -> 719
   (check-trap-case! bin "trap-dv-s1-sk0" (bfm/bfm-tc-bwd-dv-s1-name 'bf16) (bfm/bfm-tc-bwd-dv-s1-ptx 'bf16) 128
-    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 s:u32:16 s:u32:16 s:u32:16 s:u32:1")
-    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 s:u32:16 s:u32:16 s:u32:16 s:u32:0")
-    (list (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256)))
+    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 10 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 r:bf16:p:3 s:u32:16 s:u32:16 s:u32:16 s:u32:1")
+    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 10 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 r:bf16:p:3 s:u32:16 s:u32:16 s:u32:16 s:u32:0")
+    (list (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256)))
   ;; 5. bwd_dv_s2: undersized dv slice (255 < 256) -> 719
   (check-trap-case! bin "trap-dv-s2-short" (bfm/bfm-tc-bwd-dv-s2-name 'f16) (bfm/bfm-tc-bwd-dv-s2-ptx 'f16) 256
     (list "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f16:p:2 w:f16:r:0 s:u32:256 s:u32:1")
@@ -722,6 +724,271 @@
               (got (f64 (f32-vec-ref go (fx+ (fx* b rr) r))))
               (d (f64- got ref)))
          (bfm-rows-err go x v dd rr rows (fx+ r 1) (f64+ se (f64* d d)) (f64+ sr (f64* ref ref)))))))
+
+;; Asserts every element of v[i..n) equals want within tol.
+(def- assert-all-close! ((lbl str) (v f32-vec) (i i64) (n i64) (want f64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let* ((got (f64 (f32-vec-ref v i)))
+           (d (f64- got want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want))
+                   (and (f64= (f64- got got) 0.0) (not (f64> ad tol))))
+      (assert-all-close! lbl v (fx+ i 1) n want tol))))
+
+;; Runs f16 BFM forward plan with constant X=xv, V=vv and asserts every output equals want.
+(def- check-f16-const-case! ((sess rt/RtSession) (lbl str) (bb i64) (dd i64) (rr i64)
+                             (xv f64) (vv f64) (want f64)) -> bool (!io !fs !net !try)
+  (let* ((cfg (rc/make-rcbfmcfg 'f16 bb dd rr))
+         (hx (upload-dt! sess 'f16 (f32-vec-make (fx* bb dd) xv)))
+         (hv (upload-dt! sess 'f16 (f32-vec-make (fx* dd rr) vv)))
+         (hf (unwrap (cat "hf-" lbl)
+               (rc/rc-bfm-fwd-plan-compile!
+                 (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                 (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                 cfg (put (put (map) "x" "p:0") "v" "p:1") 2)))
+         (of (unwrap (cat "rf-" lbl)
+               (rc/rc-plan-run! (lambda ((pid i64) (i (list i64)) (o (list i64))) (rt/rt-plan-run sess pid i o))
+                                hf (list hx hv) nil)))
+         (go (dl-f32! sess (at of 0))))
+    (assert-all-close! lbl go 0 (fx* bb rr) want 0.0)
+    (rt/rt-free sess (at of 0)) (rt/rt-free sess hx) (rt/rt-free sess hv)
+    (unwrap (cat "pf-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hf))
+    t))
+
+;; Runs 16-bit BFM train plan (fwd_train + bwd_dx + bwd_dv_s1 + bwd_dv_s2) with constant inputs
+;; and asserts every element of Y, dX, and dV matches the exact finite FP64 reference.
+(def- check-train-const-case! ((sess rt/RtSession) (lbl str) (dt sym) (bb i64) (dd i64) (rr i64)
+                               (xv f64) (vv f64) (dyv f64)
+                               (want-y f64) (want-dx f64) (want-dv f64)) -> bool (!io !fs !net !try)
+  (let* ((cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (hx (upload-dt! sess dt (f32-vec-make (fx* bb dd) xv)))
+         (hv (upload-dt! sess dt (f32-vec-make (fx* dd rr) vv)))
+         (hdy (upload-dt! sess dt (f32-vec-make (fx* bb rr) dyv)))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gy (dl-f32! sess (at otrn 0)))
+         (gdx (dl-f32! sess (at otrn 1)))
+         (gdv (dl-f32! sess (at otrn 2))))
+    (assert-all-close! (cat lbl "_Y") gy 0 (fx* bb rr) want-y 0.0)
+    (assert-all-close! (cat lbl "_dX") gdx 0 (fx* bb dd) want-dx 0.0)
+    (assert-all-close! (cat lbl "_dV") gdv 0 (fx* dd rr) want-dv 0.0)
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Fills column 0 of dY[b, 0] for b in [lo, hi) with val.
+(def- fill-dy-col0! ((v !f32-vec) (b i64) (hi i64) (rr i64) (val f64)) -> !f32-vec
+  (if (fx>= b hi) v
+    (let (((v1 !f32-vec) (put v (fx* b rr) val)))
+      (fill-dy-col0! v1 (fx+ b 1) hi rr val))))
+
+;; Fills column col of X[b, col] for b in [lo, hi) with val (row stride dd).
+(def- fill-x-col! ((v !f32-vec) (b i64) (hi i64) (dd i64) (col i64) (val f64)) -> !f32-vec
+  (if (fx>= b hi) v
+    (let (((v1 !f32-vec) (put v (fx+ (fx* b dd) col) val)))
+      (fill-x-col! v1 (fx+ b 1) hi dd col val))))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case where split 0 has cancelling
+;; (part_va, part_vb) = (2^67, 2^67) and split 1 has (0, 1) with V[0,0] = 1 -> dV[0,0] == -1.0.
+(def- check-dv-s2-split-cancel-small! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true "s2-small-sk2" (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (fill-x-col! x0 0 256 dd 0 1.0)))
+               (fill-x-col! x1 128 256 dd 1 1.0)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0)))
+               (put v1 rr -1.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (fill-dy-col0! y0 0 128 rr 1152921504606846976.0)))
+                (fill-dy-col0! y1 128 256 rr 0.0078125)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap "ht-s2-small"
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap "rt-s2-small" (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat "bf16_dv_s2_split_cancel_small dV[0,0]=" (str got0) " want=-1.0")
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 -1.0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap "pt-s2-small" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case where split 0 has (part_va, part_vb) = (2^55, 1)
+;; and split 1 has (-2^55, 0) with V[0,0] = 1 -> cross-split cancellation preserves -1.0 exactly.
+(def- check-dv-s2-cross-split-cancel! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true "s2-cross-sk2" (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (put x0 0 1.0))
+                    ((x2 !f32-vec) (put x1 1 1.0))
+                    ((x3 !f32-vec) (put x2 2048 1.0))
+                    ((x4 !f32-vec) (put x3 2049 1.0))
+                    ((x5 !f32-vec) (put x4 2064 1.0)))
+               (put x5 2065 -2.7755575615628914e-17)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0)))
+               (put v1 rr 36028797018963968.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (put y0 0 1.0))
+                     ((y2 !f32-vec) (put y1 2048 -1.0)))
+                (put y2 2064 1.0)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap "ht-s2-cross"
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap "rt-s2-cross" (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat "bf16_dv_s2_cross_split_cancel dV[0,0]=" (str got0) " want=-1.0")
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 -1.0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap "pt-s2-cross" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=384, D=16, R=16, Sk=3 train case where splits produce
+;; (2^110, -2^54), (-1, 2^54), and (-2^110, -1 + add-vb) with V[0,0] = 1 -> exact want0.
+(def- check-dv-s2-three-split-cancel! ((sess rt/RtSession) (lbl str) (add-vb f64)
+                                       (want0 f64)) -> bool (!io !fs !net !try)
+  (let* ((bb 384) (dd 16) (rr 16)
+         (p28 268435456.0) (m28 (f64/ 1.0 p28))
+         (p54 18014398509481984.0) (p56 72057594037927936.0)
+         (_sk (assert-true (cat lbl "-sk3") (fx= (bfm/bfm-tc-dv-splits bb dd rr) 3)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (put x0 0 1.0))
+                    ((x2 !f32-vec) (put x1 1 -1.0))
+                    ((x3 !f32-vec) (put x2 (fx* 128 dd) 1.0))
+                    ((x4 !f32-vec) (put x3 (fx+ (fx* 128 dd) 2) -1.0))
+                    ((x5 !f32-vec) (put x4 (fx* 129 dd) m28))
+                    ((x6 !f32-vec) (put x5 (fx+ (fx* 129 dd) 3) (f64- 0.0 p28)))
+                    ((x7 !f32-vec) (put x6 (fx* 256 dd) 1.0))
+                    ((x8 !f32-vec) (put x7 (fx+ (fx* 256 dd) 1) p54))
+                    ((x9 !f32-vec) (put x8 (fx* 288 dd) 1.0)))
+               (put x9 (fx+ (fx* 288 dd) 2) -1.0)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0))
+                    ((v2 !f32-vec) (put v1 rr p56))
+                    ((v3 !f32-vec) (put v2 (fx* 2 rr) 1.0)))
+               (put v3 (fx* 3 rr) 1.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (put y0 0 (f64- 0.0 p54)))
+                     ((y2 !f32-vec) (put y1 (fx* 128 rr) p54))
+                     ((y3 !f32-vec) (put y2 (fx* 129 rr) 1.0))
+                     ((y4 !f32-vec) (put y3 (fx* 256 rr) -1.0)))
+                (put y4 (fx* 288 rr) add-vb)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat lbl " dV[0,0]=" (str got0) " want=" (str want0))
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 want0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case with X=1, V[0,0]=v0, V[1,0]=-v0,
+;; dY[0..127,0]=dy0, dY[128..255,0]=dy1, and asserts exact dV[0,0] and dV[1,0].
+(def- check-dv-s2-case! ((sess rt/RtSession) (lbl str) (v0 f64) (dy0 f64) (dy1 f64)
+                         (want0 f64) (want1 f64)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true (cat lbl "-sk2") (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (f32-vec-make (fx* bb dd) 1.0))
+         (vv (let* (((d0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((d1 !f32-vec) (put d0 0 v0)))
+               (put d1 rr (f64- 0.0 v0))))
+         (vdy (let* (((d0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((d1 !f32-vec) (fill-dy-col0! d0 0 128 rr dy0)))
+                (fill-dy-col0! d1 128 256 rr dy1)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0)))
+         (got1 (f64 (f32-vec-ref gdv rr))))
+    (assert-true (cat lbl " dV[0,0]=" (str got0) " want=" (str want0))
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 want0)))
+    (assert-true (cat lbl " dV[1,0]=" (str got1) " want=" (str want1))
+                 (and (f64= (f64- got1 got1) 0.0) (f64= got1 want1)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Regression (bfm-sq-overflow): FP16 and BF16 BFM forward + full train where X^2 or V^2
+;; overflows 16-bit (or FP32 for BF16 2^64) while X*V = 1.0 is exact -> finite exact Y, dX, dV,
+;; plus Split-K dV stage-2 FP64 reduction (exact cancellation and unscaled-sum overflow).
+(def- check-sq-overflow! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((p64 18446744073709551616.0)
+         (m64 (f64/ 1.0 p64))
+         (p118 (f64* p64 18014398509481984.0))
+         (p120 (f64* p118 4.0)))
+    (check-f16-const-case! sess "f16_sq_ovf_B1_D16_R16" 1 16 16 256.0 0.00390625 120.0)
+    (check-f16-const-case! sess "f16_sq_ovf_B48_D96_R80" 48 96 80 256.0 0.00390625 4560.0)
+    (check-f16-const-case! sess "f16_norm_B1_D16_R16" 1 16 16 2.0 0.5 120.0)
+    ;; FP16 X^2 overflow: X=256 (X^2 overflows f16 -> dV must be 240.0, NOT -Inf)
+    (check-train-const-case! sess "f16_trn_xovf_B1_D16_R16" 'f16 1 16 16
+                             256.0 0.00390625 0.0625 120.0 0.05859375 240.0)
+    ;; FP16 V^2 overflow: V=256 (V^2 overflows f16 -> dX must be 3840.0, NOT -Inf)
+    (check-train-const-case! sess "f16_trn_vovf_B1_D16_R16" 'f16 1 16 16
+                             0.00390625 256.0 0.0625 120.0 3840.0 0.003662109375)
+    ;; FP16 Split-K (Sk=2) X^2 overflow: exercises b_start/b_end slice in bwd_dv_s1
+    (check-train-const-case! sess "f16_trn_xovf_sk_B256_D16_R16" 'f16 256 16 16
+                             256.0 0.00390625 0.00048828125 120.0 0.000457763671875 480.0)
+    ;; BF16 extreme-exponent V^2 overflow (2^128 overflows FP32): X=2^-64, V=2^64, dY=1 -> dX = 240 * 2^64
+    (check-train-const-case! sess "bf16_trn_vovf_B1_D16_R16" 'bf16 1 16 16
+                             m64 p64 1.0 120.0 (f64* 240.0 p64) (f64* 15.0 m64))
+    ;; BF16 extreme-exponent X^2 overflow (2^128 overflows FP32): X=2^64, V=2^-64, dY=1 -> dV = 15 * 2^64
+    (check-train-const-case! sess "bf16_trn_xovf_B1_D16_R16" 'bf16 1 16 16
+                             p64 m64 1.0 120.0 (f64* 240.0 m64) (f64* 15.0 p64))
+    ;; BF16 Split-K (Sk=2) extreme-exponent X^2 overflow: B=256, dY=2^-7, X=2^64, V=2^-64 -> dV = 30 * 2^64
+    (check-train-const-case! sess "bf16_trn_xovf_sk_B256_D16_R16" 'bf16 256 16 16
+                             p64 m64 0.0078125 120.0 (f64* 1.875 m64) (f64* 30.0 p64))
+    ;; BF16 Split-K (Sk=2) dV s2 cancellation: part_vb = +-2^125, V = +-16 -> dV = 0.0 (NOT +-Inf)
+    (check-dv-s2-case! sess "bf16_dv_s2_cancel" 16.0 p118 (f64- 0.0 p118) 0.0 0.0)
+    ;; BF16 Split-K (Sk=2) dV s2 unscaled-sum overflow: part_vb = 2^127 + 2^127, V = +-2^-64 -> dV = -+2^64
+    (check-dv-s2-case! sess "bf16_dv_s2_sum_ovf" m64 p120 p120 (f64- 0.0 p64) p64)
+    ;; BF16 Split-K (Sk=2) dV s2 per-split cancellation preserving small residual (-1.0)
+    (check-dv-s2-split-cancel-small! sess)
+    ;; BF16 Split-K (Sk=2) dV s2 cross-split cancellation ((2^55,1) + (-2^55,0) -> -1.0)
+    (check-dv-s2-cross-split-cancel! sess)
+    ;; BF16 Split-K (Sk=3) exact 3-split cancellation ((2^110,-2^54) + (-1,2^54) + (-2^110,-1|0) -> 0.0|-1.0)
+    (check-dv-s2-three-split-cancel! sess "bf16_dv_s2_3split_cancel_zero" 0.0 0.0)
+    (check-dv-s2-three-split-cancel! sess "bf16_dv_s2_3split_cancel_neg1" 1.0 -1.0)
+    t))
 
 ;; Exact benchmark shape 4096x1024x128 check with random det-f32 inputs and FP64 sampled-row oracle.
 (def- check-4096-sampled! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
@@ -771,6 +1038,7 @@
              (_c8 (check-live-case! sess "f16_B200_D176_R80"   'f16  200 176 80))
              (_cs1 (check-fwd-slow-path! sess "slow_bf16_B129_D112_R192" 'bf16 nil 129 112 192))
              (_cs2 (check-fwd-slow-path! sess "slow_f16_B200_D176_R80"   'f16  t   200 176 80))
+             (_cov (check-sq-overflow! sess))
              ;; Exact benchmark shape 4096x1024x128 random det-f32 parity check across 8 sampled rows x 128 cols
              (_c4k (check-4096-sampled! sess))
              (_p2a (print "[PASS] Gate 2a: live GPU FP64 parity (bf16/f16, fwd_infer+train, interior M/N+D%64!=0, forced L_FWD_SLOW)\n"))

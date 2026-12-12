@@ -1279,7 +1279,7 @@
            (p8 (mr/pe-klaunch "rc-plan" p7 kids (bfm/bfm-tc-bwd-dv-s1-name dt)
                               (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr) 128
                               (list (rd dt x-r) (rd dt dy-r) (rd dt xv-r)
-                                    (wr 'f32 pva-r) (wr 'f32 pvb-r)
+                                    (wr 'f32 pva-r) (wr 'f32 pvb-r) (rd dt v-r)
                                     (u32a bb) (u32a dd) (u32a rr) (u32a sk))))
            (p9 (mr/pe-alloc p8 dt dr nil))
            (dv-reg (mr/pe-last-reg p9))
