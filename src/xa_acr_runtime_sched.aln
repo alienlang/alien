@@ -272,8 +272,15 @@
                     (if (and (== w cur_w) (== sim_d 0) (== timed 0))
                       ,(xa-acr-cl-push-pub-form 'w 'act t)
                       (call-void "rt_acr_runq_push_locked" w act))
-                    (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
-                      (set! wake_peer 1))
+                    (let ((w_cl1 i64 0))
+                      (if (== w cur_w) ,(xa-acr-cl-len-set-form 'w 'w_cl1))
+                      (let ((ql i64 (+ (load i64 (i64->ptr w) 152) w_cl1)))
+                        ;; Preserve the Dekker StoreLoad fence on 0->1 and wake napping peers on ql == 2 / 256k without
+                        ;; reading remote Chase-Lev state when w != cur_w (FIFO depth w+152 <= 2 covers 0->1 and 1->2).
+                        (if (or (<= ql 2) (== (and ql 255) 0)
+                                (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+                                (<= (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256))
+                          (set! wake_peer 1))))
                     (if (and (!= w cur_w) (!= (load-acq i64 (i64->ptr w) 176) 0))
                       (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))))))))
           (if (== handoff 0) (store-rel i64 (i64->ptr w) 0 0))
