@@ -449,14 +449,25 @@
 ;; 3. Sorting, Query Parsing & Router Construction
 ;; ---------------------------------------------------------------------------
 
-;; Insert post row r into sorted list by col-idx (desc or asc).
-(def- sort-posts-ins ((r dbt/DbRow) (xs (list dbt/DbRow)) (col-idx i64) (desc bool)) -> (list dbt/DbRow)
+;; Prepend reversed prefix rows onto tail in O(1) Wasm32 stack.
+(def- rev-append-rows ((rev-pre (list dbt/DbRow)) (tail (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null rev-pre) tail (rev-append-rows (cdr rev-pre) (cons (car rev-pre) tail))))
+
+;; Tail-recursively insert post row r into sorted list by col-idx (desc or asc) with O(1) Wasm32 stack.
+(def- sort-posts-ins-go ((r dbt/DbRow) (xs (list dbt/DbRow)) (col-idx i64) (desc bool) (pre (list dbt/DbRow)))
+    -> (list dbt/DbRow)
   (if (null xs)
-    (list r)
+    (rev-append-rows pre (list r))
     (let* ((a (row-int r col-idx))
            (b (row-int (car xs) col-idx))
            (before (if desc (fx> a b) (fx< a b))))
-      (if before (cons r xs) (cons (car xs) (sort-posts-ins r (cdr xs) col-idx desc))))))
+      (if before
+        (rev-append-rows pre (cons r xs))
+        (sort-posts-ins-go r (cdr xs) col-idx desc (cons (car xs) pre))))))
+
+;; Insert post row r into sorted list by col-idx (desc or asc).
+(def- sort-posts-ins ((r dbt/DbRow) (xs (list dbt/DbRow)) (col-idx i64) (desc bool)) -> (list dbt/DbRow)
+  (sort-posts-ins-go r xs col-idx desc nil))
 
 ;; Insertion-sort loop for post rows by col-idx.
 (def- sort-posts-loop ((xs (list dbt/DbRow)) (col i64) (desc bool) (acc (list dbt/DbRow))) -> (list dbt/DbRow)

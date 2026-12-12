@@ -99,7 +99,8 @@
   (cond ((or (null args) (null (cdr args))) default) ((equal (car args) name) (car (cdr args))) (t (opt (cdr args) name default))))
 
 ;; First line of a file (uptime/load snapshot).
-(def- first-line ((path str)) -> str !fs-ro (if (sh/file-p path) (car (s/split-lines (read-file path))) "?"))
+(def- first-line ((path str)) -> str !fs-ro
+  (if (sh/file-p path) (let ((ls (s/split-lines (read-file path)))) (if (null ls) "?" (car ls))) "?"))
 
 ;; CPU model from /proc/cpuinfo.
 (def- cpu-model () -> str !fs-ro
