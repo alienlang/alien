@@ -632,12 +632,6 @@
       dst
       (gemm-copy-row-in src off (f64-vec-set dst j (f64-vec-ref src (fx+ off j))) (fx+ j 1) w)))
 
-  ;; Zero-fills w contiguous f64 lanes of dst[0..w) via 256-bit AVX2 stores.
-  (def- gemm-zero-row ((dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w)
-      dst
-      (gemm-zero-row (f64-vec-set dst j 0.0) (fx+ j 1) w)))
-
   ;; Context for L2-blocked 2x3 AVX2+FMA3 GEMM over B panel [k0..k0+kw, j0..j0+jw) and row strip [r0..r1).
   (struct GemmBlkCtx
     (a f64-vec)
@@ -685,7 +679,8 @@
              (r1 (f64-fma a10 v0 (f64-vec-ref c1 j))))
         (gemm-blk-2x1-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) jw))))
 
-  ;; L2-blocked k-driver stepping by 3 across kw panel rows, flushing c0/c1 to flat c and advancing i by 2.
+  ;; L2-blocked k-driver stepping by 3 across kw <= 192 panel rows and flushing c0/c1 to flat c.
+  ;; Returns the updated strip c so gemm-blk-i stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- gemm-blk-2x3-k ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64)
                         (c0 !f64-vec) (c1 !f64-vec)) -> !f64-vec
     (let ((kw (gemmblkctx-kw bc))
@@ -709,12 +704,11 @@
          (let* ((n (gemmblkctx-n bc))
                 (j0 (gemmblkctx-j0 bc))
                 (off0 (fx+ (fx* (fx- i (gemmblkctx-r0 bc)) n) j0))
-                ((c1f !f64-vec) (gemm-copy-row-out c0 c off0 0 jw))
-                ((c2f !f64-vec) (gemm-copy-row-out c1 c1f (fx+ off0 n) 0 jw)))
-           (gemm-blk-i bc c2f (fx+ i 2) c0 c1))))))
+                ((c1f !f64-vec) (gemm-copy-row-out c0 c off0 0 jw)))
+           (gemm-copy-row-out c1 c1f (fx+ off0 n) 0 jw))))))
 
-  ;; Zero-alloc row-strip loop accumulating one L2-resident B panel into all rows [r0..r1) of flat strip c.
-  (def- gemm-blk-i ((bc GemmBlkCtx) (c !f64-vec) (i i64) (s0 !f64-vec) (s1 !f64-vec)) -> !f64-vec
+  ;; Self-tail-recursive row-strip loop accumulating one L2-resident B panel into all rows [r0..r1) of flat strip c.
+  (def- gemm-blk-i ((bc GemmBlkCtx) (c !f64-vec) (i i64)) -> !f64-vec
     (let ((r1 (gemmblkctx-r1 bc))
           (n (gemmblkctx-n bc))
           (j0 (gemmblkctx-j0 bc))
@@ -724,12 +718,13 @@
       (cond
         ((fx<= (fx+ i 2) r1)
          (let* ((off0 (fx+ (fx* (fx- i r0) n) j0))
-                ((c0 !f64-vec) (if (fx= k0 0) (gemm-zero-row s0 0 jw) (gemm-copy-row-in c off0 s0 0 jw)))
-                ((c1 !f64-vec) (if (fx= k0 0) (gemm-zero-row s1 0 jw) (gemm-copy-row-in c (fx+ off0 n) s1 0 jw))))
-           (gemm-blk-2x3-k bc c i 0 c0 c1)))
+                ((c0 !f64-vec) (if (fx= k0 0) (f64-vec-make jw 0.0) (gemm-copy-row-in c off0 (f64-vec-make jw 0.0) 0 jw)))
+                ((c1 !f64-vec) (if (fx= k0 0) (f64-vec-make jw 0.0) (gemm-copy-row-in c (fx+ off0 n) (f64-vec-make jw 0.0) 0 jw)))
+                ((c2f !f64-vec) (gemm-blk-2x3-k bc c i 0 c0 c1)))
+           (gemm-blk-i bc c2f (fx+ i 2))))
         ((fx< i r1)
          (let* ((off0 (fx+ (fx* (fx- i r0) n) j0))
-                ((c0 !f64-vec) (if (fx= k0 0) (gemm-zero-row s0 0 jw) (gemm-copy-row-in c off0 s0 0 jw)))
+                ((c0 !f64-vec) (if (fx= k0 0) (f64-vec-make jw 0.0) (gemm-copy-row-in c off0 (f64-vec-make jw 0.0) 0 jw)))
                 (row (gemm-1x3-k (gemmblkctx-a bc) (gemmblkctx-bpanel bc) c0
                        (fx+ (fx* i (gemmblkctx-kk bc)) k0) 0 (gemmblkctx-kw bc) jw)))
            (gemm-copy-row-out row c off0 0 jw)))
@@ -744,7 +739,7 @@
              (kw (if (fx< rem 192) rem 192))
              (bp (gemm-pack-bpanel bd n j0 jw k0 0 kw (vec-make kw (f64-vec-make 0 0.0))))
              (bc (make-gemmblkctx ad bp kk n r0 r1 j0 jw k0 kw))
-             ((c1 !f64-vec) (gemm-blk-i bc c r0 (f64-vec-make jw 0.0) (f64-vec-make jw 0.0))))
+             ((c1 !f64-vec) (gemm-blk-i bc c r0)))
         (gemm-blk-k ad bd c1 r0 r1 kk n j0 jw (fx+ k0 kw)))))
 
   ;; J-block loop stepping jb=256 so each packed B panel (192x256 = 393 KiB) stays L2-resident across all M rows.
