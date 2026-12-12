@@ -1013,6 +1013,18 @@
                   "F10(2): os-net-quic-close selects seal-initial/seal-hs/seal-1rtt by state" ok)))
     ok))
 
+;; Spam NEW_CONNECTION_ID(seq=cur, rpt=0) + RETIRE_CONNECTION_ID(seq=cur) to verify total CID cap fails closed.
+(def- spam-retired-cids-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (cur i64) (end i64)) -> (res/Result qv1/QuicConn str)
+  (if (fx>= cur end) (res/Ok c)
+    (let* ((tok (cat "TOK" (rep-byte (fx+ 65 (fxmod cur 26)) 0 13 (strbuf-new 13))))
+           (cid (cat "CID" (rep-byte (fx+ 97 (fxmod cur 26)) 0 5 (strbuf-new 5)))))
+      (match (qv1/os-net-quic-apply-frame c port (qa/QUIC-SPACE-1RTT) (qv1/QFrmNewConnId cur 0 cid tok) (fx+ 200 cur))
+        ((res/Err e) (res/Err e))
+        ((res/Ok c1)
+         (match (qv1/os-net-quic-apply-frame c1 port (qa/QUIC-SPACE-1RTT) (qv1/QFrmRetireConnId cur) (fx+ 200 cur))
+           ((res/Err e) (res/Err e))
+           ((res/Ok c2) (spam-retired-cids-loop c2 port (fx+ cur 1) end))))))))
+
 ;; Rotate peer CIDs n times (seq = cur, rpt = cur) to verify O(1) bounded CID storage.
 (def- rotate-cids-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (cur i64) (end i64)) -> qv1/QuicConn
   (if (fx>= cur end)
@@ -1058,10 +1070,12 @@
          (sr-old (qv1/os-net-quic-check-stateless-reset
                    c-repl port 1 (cat (rep-byte 64 0 5 (strbuf-new 5)) "aaaaaaaaaaaaaaaa") 0))
          (c-rot (rotate-cids-loop c-est port 1 101))
+         (e-spam (spam-retired-cids-loop c-est port 1 40))
          (ok (chk (and (res/err-p e-rpt) (res/ok-p r-same) (res/err-p e-conf)
                        (not (cdr sr-old))
-                       (fx<= (len (qv1/quicconn-cids c-rot)) 2))
-                  "NEW_CONNECTION_ID enforces rpt<=seq, no conflict/resurrection, and O(1) list bound" ok))
+                       (fx<= (len (qv1/quicconn-cids c-rot)) 2)
+                       (res/err-p e-spam))
+                  "NEW_CONNECTION_ID enforces rpt<=seq, no conflict/resurrection, O(1) list bound, and rpt=0 retired cap" ok))
          ;; 3. CRYPTO frame offset & cap enforcement (off+len > 16384 rejected; retransmit ignored)
          (e-coff (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-HANDSHAKE)
                                               (qv1/QFrmCrypto 20000 "X") 60))
