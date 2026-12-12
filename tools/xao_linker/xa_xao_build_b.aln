@@ -186,27 +186,166 @@
     acc
     (let ((c (at txt i)))
       (cond
-        ((fx= c 10) acc)
+        ((or (fx= c 10) (fx= c 13)) acc)
         ((or (fx= c 44) (fx= c 9) (fx= c 32)) (xal-count-cpus-mask txt (fx+ i 1) n acc))
         (t
          (let ((pc (xal-hex-popcnt c)))
            (if (fx< pc 0) 0 (xal-count-cpus-mask txt (fx+ i 1) n (fx+ acc pc)))))))))
 
-;; Parse a non-negative ASCII integer from `txt[i..n)` after skipping spaces/tabs, returning -1 if absent.
-(def- xal-parse-mem-kb ((txt str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+;; True when ASCII byte `c` is space, tab, LF, or CR.
+(def- xal-cg-ws-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+;; Advance `i` past ASCII spaces and tabs in `txt[i..n)`.
+(def- xal-cg-skip-hws ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (at txt i) 32) (fx= (at txt i) 9)))
+    (xal-cg-skip-hws txt (fx+ i 1) n)
+    i))
+
+;; Advance `i` past ASCII whitespace (space, tab, LF, CR) in `txt[i..n)`.
+(def- xal-cg-skip-ws ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (xal-cg-ws-p (at txt i)))
+    (xal-cg-skip-ws txt (fx+ i 1) n)
+    i))
+
+;; True when `txt[i..n)` holds only ASCII whitespace (rejecting malformed trailing tokens).
+(def- xal-cg-trailing-ws-p ((txt str) (i i64) (n i64)) -> bool
+  (fx>= (xal-cg-skip-ws txt i n) n))
+
+;; Overflow-safe non-negative ASCII integer token parser returning `(cons val end-idx)`.
+;; Returns `val >= 0` for exact values <= 10^16, `-2` for valid integers > 10^16 (no 61-bit wrap or BigInt), and `-1` if malformed.
+(def xal-parse-u60-tok ((txt str) (i i64) (n i64) (acc i64) (seen bool) (ov bool)) -> (pair i64 i64)
   (if (fx>= i n)
-    (if seen acc -1)
+    (cons (if seen (if ov -2 acc) -1) i)
     (let ((c (at txt i)))
       (cond
-        ((and (not seen) (or (fx= c 32) (fx= c 9))) (xal-parse-mem-kb txt (fx+ i 1) n acc nil))
-        ((and (fx>= c 48) (fx<= c 57)) (xal-parse-mem-kb txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
-        (t (if seen acc -1))))))
+        ((and (fx>= c 48) (fx<= c 57))
+         (if (or ov (fx> acc 10000000000000000))
+           (xal-parse-u60-tok txt (fx+ i 1) n acc t t)
+           (xal-parse-u60-tok txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t nil)))
+        ((xal-cg-ws-p c) (cons (if seen (if ov -2 acc) -1) i))
+        (t (cons -1 i))))))
 
-;; Read one cgroup v2 limit file (`memory.max`) as a byte count, or -1 for `max`, a missing file or bad text.
-(def- xal-cg-read-limit ((path str)) -> i64 (!fs-ro !try)
+;; Parse one cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as exact bytes (`>= 0`),
+;; `-2` for valid overflow/unlimited values (> 10^16 bytes), or `-1` for `max`, empty, or malformed text.
+(def xal-parse-cg-mem-bytes ((txt str)) -> i64
+  (let* ((n (len txt))
+         (i0 (xal-cg-skip-ws txt 0 n)))
+    (if (fx>= i0 n)
+      -1
+      (let* ((pr (xal-parse-u60-tok txt i0 n 0 nil nil))
+             (v (car pr)))
+        (if (and (not (fx= v -1)) (xal-cg-trailing-ws-p txt (cdr pr) n)) v -1)))))
+
+;; Parse cgroup v2 `cpu.max` (`"<quota|max> <period>"`) into effective integer CPU count `>= 1`, or `-1` if unlimited/invalid.
+;; Clamps zero or fractional (< 1 CPU) quotas to `1` and rejects period `<= 0` without dividing by zero.
+(def xal-parse-cg2-cpu-max ((txt str)) -> i64
+  (let* ((n (len txt))
+         (i0 (xal-cg-skip-ws txt 0 n)))
+    (cond
+      ((fx>= i0 n) -1)
+      ((and (fx<= (fx+ i0 3) n) (string-eq-at txt i0 "max")
+            (or (fx= (fx+ i0 3) n) (xal-cg-ws-p (at txt (fx+ i0 3)))))
+       -1)
+      (t
+       (let* ((qr (xal-parse-u60-tok txt i0 n 0 nil nil))
+              (qv (car qr))
+              (i1 (cdr qr))
+              (i2 (xal-cg-skip-hws txt i1 n)))
+         (if (or (fx= qv -1) (fx= i2 i1) (fx>= i2 n))
+           -1
+           (let* ((pr (xal-parse-u60-tok txt i2 n 0 nil nil))
+                  (pv (car pr)))
+             (cond
+               ((or (fx<= pv 0) (not (xal-cg-trailing-ws-p txt (cdr pr) n))) -1)
+               ((fx= qv -2) -1)
+               (t (let ((cpus (fx/ qv pv))) (if (fx< cpus 1) 1 cpus)))))))))))
+
+;; Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` texts into effective CPU count `>= 1`, or `-1` if unlimited/invalid.
+;; Treats negative quotas (e.g. `-1`) and huge overflows as unlimited, clamps `0`/fractional quotas to `1`, and guards `period <= 0`.
+(def xal-parse-cg1-cpu-quota ((qtxt str) (ptxt str)) -> i64
+  (let* ((qn (len qtxt))
+         (qi (xal-cg-skip-ws qtxt 0 qn))
+         (pn (len ptxt))
+         (pi (xal-cg-skip-ws ptxt 0 pn)))
+    (cond
+      ((or (fx>= qi qn) (fx>= pi pn)) -1)
+      ((fx= (at qtxt qi) 45) -1)
+      (t
+       (let* ((qr (xal-parse-u60-tok qtxt qi qn 0 nil nil))
+              (qv (car qr))
+              (pr (xal-parse-u60-tok ptxt pi pn 0 nil nil))
+              (pv (car pr)))
+         (cond
+           ((or (fx= qv -1) (fx= qv -2) (not (xal-cg-trailing-ws-p qtxt (cdr qr) qn))) -1)
+           ((or (fx<= pv 0) (not (xal-cg-trailing-ws-p ptxt (cdr pr) pn))) -1)
+           (t (let ((cpus (fx/ qv pv))) (if (fx< cpus 1) 1 cpus)))))))))
+
+;; Trim trailing CR and `/` bytes from a cgroup relative path slice.
+(def- xal-cg-trim-end ((s str) (e i64)) -> i64
+  (if (and (fx> e 0) (or (fx= (at s (fx- e 1)) 13) (fx= (at s (fx- e 1)) 47)))
+    (xal-cg-trim-end s (fx- e 1))
+    e))
+
+;; Sanitize a relative cgroup path from `/proc/self/cgroup` into `""` (root) or `"/..."`, returning nil on traversal/NUL.
+(def xal-cg-sanitize-path ((raw str)) -> (? str)
+  (let* ((e (xal-cg-trim-end raw (len raw)))
+         (p (sub raw 0 e)))
+    (cond
+      ((fx= e 0) "")
+      ((not (fx= (at p 0) 47)) nil)
+      ((fx>= (bytes-find-byte p 0 0) 0) nil)
+      ((or (equal p "/..") (fx>= (string-find p "/../" 0) 0)
+           (and (fx>= e 3) (string-eq-at p (fx- e 3) "/..")))
+       nil)
+      (t p))))
+
+;; True when comma-separated cgroup v1 controller list `ctrls[i..n)` contains an exact match for `want`.
+(def- xal-cg-ctrl-has-p ((ctrls str) (i i64) (n i64) (want str)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((cm (bytes-find-byte ctrls i 44))
+           (end (if (fx< cm 0) n cm)))
+      (cond
+        ((and (fx= (fx- end i) (len want)) (string-eq-at ctrls i want)) t)
+        ((fx< cm 0) nil)
+        (t (xal-cg-ctrl-has-p ctrls (fx+ cm 1) n want))))))
+
+;; Extract the sanitized cgroup v2 (`0::`) relative path from `/proc/self/cgroup` text, or nil if absent/invalid.
+(def xal-cg-find-v2-path ((txt str)) -> (? str)
+  (let ((pos (if (string-eq-at txt 0 "0::")
+               0
+               (let ((p (string-find txt "\n0::" 0))) (if (fx< p 0) -1 (fx+ p 1))))))
+    (if (fx< pos 0)
+      nil
+      (let* ((st (fx+ pos 3))
+             (nl (bytes-find-byte txt st 10)))
+        (xal-cg-sanitize-path (sub txt st (if (fx< nl 0) (len txt) nl)))))))
+
+;; Scan `/proc/self/cgroup` lines `i..n` for a cgroup v1 hierarchy line naming controller `ctrl`, returning its sanitized path or nil.
+(def xal-cg-find-v1-path-loop ((txt str) (i i64) (n i64) (ctrl str)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let* ((nl (bytes-find-byte txt i 10))
+           (le (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (c1 (bytes-find-byte txt i 58))
+           (c2 (if (and (fx> c1 i) (fx< c1 le)) (bytes-find-byte txt (fx+ c1 1) 58) -1)))
+      (if (and (fx> c2 c1) (fx< c2 le)
+               (not (and (fx= (fx- c1 i) 1) (fx= (at txt i) 48)))
+               (xal-cg-ctrl-has-p txt (fx+ c1 1) c2 ctrl))
+        (xal-cg-sanitize-path (sub txt (fx+ c2 1) le))
+        (xal-cg-find-v1-path-loop txt nxt n ctrl)))))
+
+;; Extract the sanitized cgroup v1 relative path for controller `ctrl` from `/proc/self/cgroup` text, or nil if absent.
+(def xal-cg-find-v1-path ((txt str) (ctrl str)) -> (? str)
+  (xal-cg-find-v1-path-loop txt 0 (len txt) ctrl))
+
+;; Read one cgroup memory limit file as exact bytes (`>= 0`), or `-1` for `max`, overflow (> 10^16 B), missing, or bad text.
+(def- xal-cg-read-mem-limit ((path str)) -> i64 (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file path)))))
     (if (and (eq (at r 0) 'ok) (stringp (at r 1)))
-      (xal-parse-mem-kb (at r 1) 0 (len (at r 1)) 0 nil)
+      (let ((v (xal-parse-cg-mem-bytes (at r 1)))) (if (fx>= v 0) v -1))
       -1)))
 
 ;; Drop the last `/` component of cgroup path `cg`, reaching "" at the root.
@@ -214,58 +353,93 @@
   (let ((sl (xal-xif-last-slash cg 0 (len cg) -1)))
     (if (fx<= sl 0) "" (sub cg 0 sl))))
 
-;; Smallest cgroup v2 `memory.max` from `cg` up to the hierarchy root (levels without a limit are skipped), or -1.
-(def- xal-cg-mem-walk ((cg str) (best i64)) -> i64 (!fs-ro !try)
-  (let* ((v (xal-cg-read-limit (cat "/sys/fs/cgroup" cg "/memory.max")))
+;; Smallest finite cgroup memory limit (`base + cg + "/" + fname`) from `cg` up to root, or `-1`.
+(def- xal-cg-mem-walk ((base str) (cg str) (fname str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((v (xal-cg-read-mem-limit (cat base cg "/" fname)))
          (nb (if (and (fx>= v 0) (or (fx< best 0) (fx< v best))) v best)))
-    (if (equal cg "") nb (xal-cg-mem-walk (xal-cg-parent cg) nb))))
+    (if (equal cg "") nb (xal-cg-mem-walk base (xal-cg-parent cg) fname nb))))
 
-;; Effective cgroup v2 memory limit of this process in KiB (the `0::` line of `/proc/self/cgroup`), or -1 if none.
-(def- xal-cg-mem-limit-kb () -> i64 (!fs-ro !try)
+;; Smallest finite cgroup v2 `cpu.max` CPU count (`>= 1`) from `cg` up to root, or `-1`.
+(def- xal-cg2-cpu-walk ((cg str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file (cat "/sys/fs/cgroup" cg "/cpu.max")))))
+         (v (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (xal-parse-cg2-cpu-max (at r 1)) -1))
+         (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
+    (if (equal cg "") nb (xal-cg2-cpu-walk (xal-cg-parent cg) nb))))
+
+;; Smallest finite cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` CPU count (`>= 1`) from `cg` up to root, or `-1`.
+(def- xal-cg1-cpu-walk ((base str) (cg str) (best i64)) -> i64 (!fs-ro !try)
+  (let* ((rq (xa-try (lambda () (read-file (cat base cg "/cpu.cfs_quota_us")))))
+         (rp (if (and (eq (at rq 0) 'ok) (stringp (at rq 1)))
+               (xa-try (lambda () (read-file (cat base cg "/cpu.cfs_period_us"))))
+               (vec 'err "")))
+         (v (if (and (eq (at rq 0) 'ok) (stringp (at rq 1)) (eq (at rp 0) 'ok) (stringp (at rp 1)))
+              (xal-parse-cg1-cpu-quota (at rq 1) (at rp 1))
+              -1))
+         (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
+    (if (equal cg "") nb (xal-cg1-cpu-walk base (xal-cg-parent cg) nb))))
+
+;; Effective `(cons mem-kb cpu-quota)` from cgroup v2 (`memory.max`, `cpu.max`) with cgroup v1 fallback, or `(-1 . -1)`.
+(def- xal-cg-limits () -> (pair i64 i64) (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file "/proc/self/cgroup")))))
     (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
-      -1
+      (cons -1 -1)
       (let* ((txt (at r 1))
-             (pos (if (string-eq-at txt 0 "0::")
-                    0
-                    (let ((p (string-find txt "\n0::" 0))) (if (fx< p 0) -1 (fx+ p 1))))))
-        (if (fx< pos 0)
-          -1
-          (let* ((st (fx+ pos 3))
-                 (nl (bytes-find-byte txt st 10))
-                 (raw (sub txt st (if (fx< nl 0) (len txt) nl)))
-                 (lim (xal-cg-mem-walk (if (equal raw "/") "" raw) -1)))
-            (if (fx< lim 0) -1 (fx/ lim 1024))))))))
+             (v2 (xal-cg-find-v2-path txt))
+             (m2 (if (null v2) -1 (xal-cg-mem-walk "/sys/fs/cgroup" v2 "memory.max" -1)))
+             (c2 (if (null v2) -1 (xal-cg2-cpu-walk v2 -1)))
+             (m1 (if (fx>= m2 0)
+                   m2
+                   (let ((mp (xal-cg-find-v1-path txt "memory")))
+                     (if (null mp) -1 (xal-cg-mem-walk "/sys/fs/cgroup/memory" mp "memory.limit_in_bytes" -1)))))
+             (c1 (if (fx>= c2 1)
+                   c2
+                   (let ((cp (xal-cg-find-v1-path txt "cpu")))
+                     (if (null cp)
+                       -1
+                       (let ((q0 (xal-cg1-cpu-walk "/sys/fs/cgroup/cpu" cp -1)))
+                         (if (fx>= q0 1) q0 (xal-cg1-cpu-walk "/sys/fs/cgroup/cpu,cpuacct" cp -1))))))))
+        (cons (if (fx< m1 0) -1 (fx/ m1 1024)) c1)))))
 
-;; Return the default worker ceiling from the smaller of `/proc/meminfo` `MemAvailable:` and the cgroup v2
-;; `memory.max` limit (12 when >= 16 GiB, else 4), so a memory-capped container never gets more than the old default.
-(def- xal-default-worker-cap () -> i64 (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file "/proc/meminfo")))))
-    (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
-      4
-      (let* ((txt (at r 1))
-             (pos (string-find txt "\nMemAvailable:" 0))
-             (avail (if (fx< pos 0) -1 (xal-parse-mem-kb txt (fx+ pos 14) (len txt) 0 nil)))
-             (cg (xal-cg-mem-limit-kb))
-             (eff (if (and (fx>= cg 0) (or (fx< avail 0) (fx< cg avail))) cg avail)))
-        (if (fx>= eff 16777216) 12 4)))))
+;; Return the byte offset right after line-anchored `key` in `txt` (at offset 0 or after `\n`), or `-1`.
+(def- xal-find-line-val-pos ((txt str) (key str)) -> i64
+  (if (string-eq-at txt 0 key)
+    (len key)
+    (let ((p (string-find txt (cat "\n" key) 0)))
+      (if (fx< p 0) -1 (fx+ (fx+ p 1) (len key))))))
 
-;; Auto-scale default `--workers 0` from Linux `/proc/self/status` `Cpus_allowed:` and the memory ceiling, clamped to
-;; `1..12` with >= 16 GiB available (host and cgroup) or `1..4` otherwise (fallback `4`).
+;; Pure worker-count computation combining CPU affinity (`ncpu`), host `MemAvailable:` KiB (`avail-kb`, `-2` = >10^16, `-1` = unknown),
+;; cgroup memory KiB (`cg-mem-kb`, `-1` = none), and cgroup CPU quota (`cg-cpu`, `-1` = none); always returns `1..12`.
+(def xal-compute-default-workers ((ncpu i64) (avail-kb i64) (cg-mem-kb i64) (cg-cpu i64)) -> i64
+  (let* ((eff-mem (cond
+                    ((fx>= cg-mem-kb 0)
+                     (if (or (fx= avail-kb -1) (fx= avail-kb -2) (fx< cg-mem-kb avail-kb)) cg-mem-kb avail-kb))
+                    (t avail-kb)))
+         (cap (if (or (fx= eff-mem -2) (fx>= eff-mem 16777216)) 12 4))
+         (base-cpu (if (fx<= ncpu 0) 4 ncpu))
+         (eff-cpu (if (and (fx>= cg-cpu 1) (fx< cg-cpu base-cpu)) cg-cpu base-cpu))
+         (res (if (fx> eff-cpu cap) cap eff-cpu)))
+    (if (fx< res 1) 1 res)))
+
+;; Auto-scale default `--workers 0` from `/proc/self/status` `Cpus_allowed:`, `/proc/meminfo` `MemAvailable:`,
+;; and cgroup v2/v1 CPU & memory limits; always clamped to `1..12` (or `1..4` under < 16 GiB).
 (def xal-default-workers () -> i64 (!fs-ro !try)
-  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
-    (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
-      4
-      (let* ((txt (at r 1))
-             (pos (string-find txt "\nCpus_allowed:\t" 0)))
-        (if (fx< pos 0)
-          4
-          (let ((ncpu (xal-count-cpus-mask txt (fx+ pos 15) (len txt) 0))
-                (cap (xal-default-worker-cap)))
-            (cond
-              ((fx<= ncpu 0) 4)
-              ((fx> ncpu cap) cap)
-              (t ncpu))))))))
+  (let* ((rs (xa-try (lambda () (read-file "/proc/self/status"))))
+         (ncpu (if (and (eq (at rs 0) 'ok) (stringp (at rs 1)))
+                 (let* ((txt (at rs 1))
+                        (pos (xal-find-line-val-pos txt "Cpus_allowed:")))
+                   (if (fx< pos 0) 0 (xal-count-cpus-mask txt pos (len txt) 0)))
+                 0))
+         (rm (xa-try (lambda () (read-file "/proc/meminfo"))))
+         (avail (if (and (eq (at rm 0) 'ok) (stringp (at rm 1)))
+                  (let* ((txt (at rm 1))
+                         (pos (xal-find-line-val-pos txt "MemAvailable:")))
+                    (if (fx< pos 0)
+                      -1
+                      (let ((st (xal-cg-skip-hws txt pos (len txt))))
+                        (car (xal-parse-u60-tok txt st (len txt) 0 nil nil)))))
+                  -1))
+         (cg (xal-cg-limits)))
+    (xal-compute-default-workers ncpu avail (car cg) (cdr cg))))
 
 ;; Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
 (def- xal-dedup-paths ((xs xal-StrList) (seen xal-StrSet) (acc xal-StrList)) -> xal-StrList
