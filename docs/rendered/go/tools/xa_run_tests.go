@@ -4280,6 +4280,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"x64-avx2-u64-loop-vec",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"x64avx2u64",
+				xrtAlnScript(repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"r434-frontend-soundness-hygiene",
 			"",
 			[]any{

@@ -1952,6 +1952,9 @@ pub fn xa_be_x64_guard_selftest(cmod0: Val) -> Val {
         None,
         8208
     );
+    let ok_al16 = xa_be_x64_check_ir_full(vec![vec![51], vec![0, "rt_al16"], vec![21]], None, 0, true, 0);
+    let ok_al32 = xa_be_x64_check_ir_full(vec![vec![191], vec![0, "rt_al32"], vec![21]], None, 0, true, 0);
+    let bad_al = xa_be_x64_check_ir_full(vec![vec![51], vec![21]], None, 0, true, 0);
     let ok = if (!al_truthy(&(xa_air_err_p(cr)))) {
         if pairp(big_ir) {
             if al_truthy(&(xa_be_x64_chk_guard_at_p(tail(big_ir), 8208))) {
@@ -1963,7 +1966,19 @@ pub fn xa_be_x64_guard_selftest(cmod0: Val) -> Val {
                                     if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(sml_ir, vec![5, "b", "rt_sb_stack_err"]))))) {
                                         if head(bad_fast).is_none() {
                                             if head(bad_small).is_none() {
-                                                (if head(bad_skip).is_none() { head(ok_big) } else { None })
+                                                if head(bad_skip).is_none() {
+                                                    if al_truthy(&(head(ok_big))) {
+                                                        if al_truthy(&(head(ok_al16))) {
+                                                            (if al_truthy(&(head(ok_al32))) { head(bad_al).is_none() } else { None })
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }

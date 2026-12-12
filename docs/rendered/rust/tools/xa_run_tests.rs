@@ -3344,6 +3344,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "x64-avx2-u64-loop-vec", "", vec![
+            repo,
+            need_cd,
+            "x64avx2u64",
+            xrt_aln_script(repo, "tests/multi_target/x64_avx2_u64_loop_vec_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", vec![
             repo,
             need_cd,

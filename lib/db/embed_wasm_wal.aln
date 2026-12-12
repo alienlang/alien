@@ -146,8 +146,43 @@
   (def- checkpoint-row ((rows (map i64 dbt/DbRow)) (pk i64) (lo (? i64)) (hi (? i64)) (cols i64)) -> (? dbt/DbRow)
     (if (and (fixnump pk) (or (null lo) (fx< lo pk)) (or (null hi) (fx< pk hi)))
       (let ((row (get rows pk)))
-        (if (and row (equal pk (dbt/dbrow-pk row)) (fx= (len (dbt/dbrow-vals row)) cols)) row nil))
+        (if (and row (fx= pk (dbt/dbrow-pk row)) (fx= (len (dbt/dbrow-vals row)) cols)) row nil))
       nil))
+
+  ;; Unrolled 4-column integer packer avoiding recursive pack-values and polymorphic equality.
+  (def- pack-tree-4 ((out !strbuf) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree)
+                     (has-lo bool) (lo i64) (has-hi bool) (hi i64)) -> !strbuf
+    (match tree
+      (bt/OrdEmpty out)
+      ((bt/OrdNode _ _ key left right)
+       (let ((pk (bt/ordkey-pk key)))
+         (if (or (not (fixnump pk)) (and has-lo (fx<= pk lo)) (and has-hi (fx>= pk hi)))
+           (strbuf-clear! out)
+           (let ((row (get rows pk)))
+             (if (or (null row) (not (fx= pk (dbt/dbrow-pk row))))
+               (strbuf-clear! out)
+               (let (((first !strbuf) (pack-tree-4 out rows left has-lo lo t pk)))
+                 (if (fx= (strbuf-len first) 0) first
+                   (let ((vs (dbt/dbrow-vals row)))
+                     (if (not (fx= (len vs) 4)) (strbuf-clear! first)
+                       (match (at vs 0)
+                         ((dbt/DbInt v0)
+                          (match (at vs 1)
+                            ((dbt/DbInt v1)
+                             (match (at vs 2)
+                               ((dbt/DbInt v2)
+                                (match (at vs 3)
+                                  ((dbt/DbInt v3)
+                                   (if (and (fixnump v0) (fixnump v1) (fixnump v2) (fixnump v3))
+                                     (pack-tree-4
+                                       (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                         (strbuf-push-u64! (strbuf-push-u64! first pk) v0) v1) v2) v3)
+                                       rows right t pk has-hi hi)
+                                     (strbuf-clear! first)))
+                                  (_ (strbuf-clear! first))))
+                               (_ (strbuf-clear! first))))
+                            (_ (strbuf-clear! first))))
+                         (_ (strbuf-clear! first))))))))))))))
 
   ;; Stream the PK index after its table header. An empty builder signals fallback.
   (def- pack-tree ((out !strbuf) (rows (map i64 dbt/DbRow)) (tree bt/OrdTree) (cols i64)
@@ -161,6 +196,57 @@
              (if (fx= (strbuf-len first) 0) first
                (let (((next !strbuf) (pack-values (strbuf-push-u64! first pk) (dbt/dbrow-vals row) 0 cols)))
                  (if (fx= (strbuf-len next) 0) next (pack-tree next rows right cols pk hi))))))))))
+
+  ;; Append a 20-byte table header directly into an existing strbuf without intermediate strings.
+  (def- push-table-head! ((out !strbuf) (tid i64) (ver i64) (codec i64) (n i64) (size i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! out tid) ver) codec) n) size))
+
+  ;; Measure exact packed v3 base payload bytes if every nonempty table is fixed-width integer; else return -1.
+  (def- fast-packed-plan ((tables (map i64 st/TableData)) (ids (list i64)) (size i64) (count i64)) -> (pair i64 i64)
+    (if (null ids) (cons size count)
+      (let* ((tid (car ids)) (td (get tables tid)) (n (len (st/tabledata-rows td))))
+        (cond
+          ((not (fx= n (bt/ord-size (st/tabledata-pk-ord td)))) (cons -1 0))
+          ((fx= n 0) (fast-packed-plan tables (cdr ids) size count))
+          (t (let* ((schema (st/tabledata-schema td)) (ver (dbt/tableschema-version schema))
+                    (cols-list (dbt/tableschema-cols schema)) (cols (len cols-list))
+                    (width (fx* 8 (fx+ 1 cols))) (budget (fx- (WAL-MAX-BYTES) (fx+ size 20))))
+               (if (or (not (u32? tid)) (not (u32? ver)) (fx> cols 65535) (fx< budget 0)
+                       (fx> n (fx/ budget width)) (not (integer-columns? cols-list)))
+                 (cons -1 0)
+                 (fast-packed-plan tables (cdr ids) (fx+ size (fx+ 20 (fx* n width))) (fx+ count 1)))))))))
+
+  ;; Stream all nonempty integer tables directly into the single pre-sized checkpoint strbuf.
+  (def- pack-all-tables ((out !strbuf) (tables (map i64 st/TableData)) (ids (list i64))) -> !strbuf
+    (if (null ids) out
+      (let* ((tid (car ids)) (td (get tables tid)) (n (len (st/tabledata-rows td))))
+        (if (fx= n 0)
+          (pack-all-tables out tables (cdr ids))
+          (let* ((schema (st/tabledata-schema td)) (ver (dbt/tableschema-version schema))
+                 (cols (len (dbt/tableschema-cols schema))) (size (fx* n (fx* 8 (fx+ 1 cols))))
+                 (rows (st/tabledata-rows td)) (tree (st/tabledata-pk-ord td))
+                 ((s1 !strbuf) (push-table-head! out tid ver 1 n size))
+                 ((s2 !strbuf) (if (fx= cols 4)
+                                 (pack-tree-4 s1 rows tree nil 0 nil 0)
+                                 (pack-tree s1 rows tree cols nil nil))))
+            (if (fx= (strbuf-len s2) 0) s2 (pack-all-tables s2 tables (cdr ids))))))))
+
+  ;; Single-buffer fast path for fixed-width integer checkpoints: zero bytes-concat and zero intermediate copies.
+  (def- try-fast-checkpoint ((snap st/DbSnap) (schema i64) (generation i64) (ids (list i64))) -> (? str)
+    (let* ((tables (st/dbsnap-tables snap))
+           (plan (fast-packed-plan tables ids 4 0))
+           (base-payload (car plan)) (count (cdr plan)))
+      (if (or (fx< base-payload 0) (fx= count 0)) nil
+        (match (encode-header 3 schema generation (st/dbsnap-lsn snap) (fx+ base-payload 4))
+          ((res/Err _) nil)
+          ((res/Ok head)
+           (let* ((total-pre-crc (fx+ 36 base-payload))
+                  ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new total-pre-crc) head) count))
+                  ((sb1 !strbuf) (pack-all-tables sb0 tables ids)))
+             (if (not (fx= (strbuf-len sb1) total-pre-crc)) nil
+               (let* ((body (strbuf-to-str sb1))
+                      (crc (bytes-crc32c body 36 base-payload)))
+                 (cat body (bytes-u32 crc))))))))))
 
   ;; Keep canonical row chunks only until their bounded table section is assembled.
   (struct RowChunks (size i64) (count i64) (rev (list str)))
@@ -250,13 +336,16 @@
   (def wasm-wal-checkpoint ((snap st/DbSnap) (schema i64) (generation i64)) -> (res/Result str str)
     (if (not (and (u32? schema) (dbt/db-u60-valid-p generation) (dbt/db-u60-valid-p (st/dbsnap-lsn snap))))
       (res/Err "invalid checkpoint metadata")
-      (match (encode-base (st/dbsnap-tables snap) (map-keys (st/dbsnap-tables snap)) nil 4 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok bs)
-         (let ((base (sealed bs)) (version (if (fx= (len bs) 4) 2 3)))
-           (match (encode-header version schema generation (st/dbsnap-lsn snap) (len base))
-             ((res/Err e) (res/Err e))
-             ((res/Ok head) (res/Ok (cat head base)))))))))
+      (let* ((ids (map-keys (st/dbsnap-tables snap)))
+             (fast (try-fast-checkpoint snap schema generation ids)))
+        (if fast (res/Ok fast)
+          (match (encode-base (st/dbsnap-tables snap) ids nil 4 0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok bs)
+             (let ((base (sealed bs)) (version (if (fx= (len bs) 4) 2 3)))
+               (match (encode-header version schema generation (st/dbsnap-lsn snap) (len base))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok head) (res/Ok (cat head base)))))))))))
 
   ;; Start a new zero-LSN generation using the caller's empty schema template.
   (def wasm-wal-init ((template st/DbSnap) (schema i64) (generation i64)) -> (res/Result str str)
@@ -271,49 +360,71 @@
   (def- stamp ((snap st/DbSnap) (lsn i64)) -> st/DbSnap
     (st/make-dbsnap (st/dbsnap-db-uuid snap) lsn lsn (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap)))
 
-  ;; Decode and apply exactly one member, rejecting base deletes and duplicate base PKs.
-  (def- apply-op ((snap st/DbSnap) (bs str) (base? bool) (expected i64)) -> (res/Result st/DbSnap str)
-    (if (fx< (len bs) 8) (res/Err "truncated operation")
-      (let ((op (bytes-u32-at bs 0)) (tid (bytes-u32-at bs 4)))
-        (if (and (fx> expected 0) (not (fx= expected op))) (res/Err "frame/operation opcode mismatch")
-          (match (schema-version snap tid)
-            ((res/Err e) (res/Err e))
-            ((res/Ok ver)
-             (cond
-               ((fx= op 1)
-                (match (dbt/dec-dbrow (sub bs 8 (len bs)))
-                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
-                  ((res/Ok pr)
-                   (cond
-                     ((not (fx= ver (car pr))) (res/Err "row schema version mismatch"))
-                     ((and base? (res/ok-p (st/db-snap-get snap tid (dbt/dbrow-pk (cdr pr)))))
-                      (res/Err "duplicate checkpoint key"))
-                     (t (match (st/db-snap-put snap tid (cdr pr))
-                          ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))))
-               ((and (fx= op 2) (not base?) (fx= (len bs) 16))
-                (match (dbt/dec-i61 bs 8)
-                  ((res/Err e) (res/Err (dbt/db-err-msg e)))
-                  ((res/Ok pk) (match (st/db-snap-del snap tid pk)
-                                 ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))
-               (t (res/Err "invalid operation opcode or length")))))))))
+  ;; Decode and apply exactly one member from raw[off..end), avoiding intermediate string slices.
+  (def- apply-op-span ((snap st/DbSnap) (raw str) (off i64) (end i64) (base? bool) (expected i64)) -> (res/Result st/DbSnap str)
+    (let ((slen (fx- end off)))
+      (if (fx< slen 8) (res/Err "truncated operation")
+        (let ((op (bytes-u32-at raw off)) (tid (bytes-u32-at raw (fx+ off 4))))
+          (if (and (fx> expected 0) (not (fx= expected op))) (res/Err "frame/operation opcode mismatch")
+            (match (schema-version snap tid)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ver)
+               (cond
+                 ((fx= op 1)
+                  (match (dbt/dec-dbrow (sub raw (fx+ off 8) end))
+                    ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                    ((res/Ok pr)
+                     (cond
+                       ((not (fx= ver (car pr))) (res/Err "row schema version mismatch"))
+                       ((and base? (res/ok-p (st/db-snap-get snap tid (dbt/dbrow-pk (cdr pr)))))
+                        (res/Err "duplicate checkpoint key"))
+                       (t (match (st/db-snap-put snap tid (cdr pr))
+                            ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))))
+                 ((and (fx= op 2) (not base?) (fx= slen 16))
+                  (match (dbt/dec-i61 raw (fx+ off 8))
+                    ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                    ((res/Ok pk) (match (st/db-snap-del snap tid pk)
+                                   ((res/Err e) (res/Err (dbt/db-err-msg e))) ((res/Ok next) (res/Ok next))))))
+                 (t (res/Err "invalid operation opcode or length"))))))))))
 
-  ;; Apply members only within their declared lengths; an error discards the staged root.
-  (def- apply-members ((snap st/DbSnap) (bs str) (off i64) (count i64) (base? bool)) -> (res/Result st/DbSnap str)
+  ;; Apply members inside raw[off..end) without slicing per member; an error discards the staged root.
+  (def- apply-members-span ((snap st/DbSnap) (raw str) (off i64) (end i64) (count i64) (base? bool)) -> (res/Result st/DbSnap str)
     (cond
-      ((fx= count 0) (if (fx= off (len bs)) (res/Ok snap) (res/Err "batch trailing bytes")))
-      ((fx< (fx- (len bs) off) 4) (res/Err "truncated batch member length"))
-      (t (let* ((n (bytes-u32-at bs off)) (start (fx+ off 4)))
-           (if (or (fx< n 8) (fx> n (fx- (len bs) start))) (res/Err "invalid batch member length")
-             (match (apply-op snap (sub bs start (fx+ start n)) base? 0)
+      ((fx= count 0) (if (fx= off end) (res/Ok snap) (res/Err "batch trailing bytes")))
+      ((fx< (fx- end off) 4) (res/Err "truncated batch member length"))
+      (t (let* ((n (bytes-u32-at raw off)) (start (fx+ off 4)))
+           (if (or (fx< n 8) (fx> n (fx- end start))) (res/Err "invalid batch member length")
+             (match (apply-op-span snap raw start (fx+ start n) base? 0)
                ((res/Err e) (res/Err e))
-               ((res/Ok next) (apply-members next bs (fx+ start n) (fx- count 1) base?))))))))
+               ((res/Ok next) (apply-members-span next raw (fx+ start n) end (fx- count 1) base?))))))))
 
-  ;; Reject impossible counts before iterating and require exact batch consumption.
-  (def- apply-batch ((snap st/DbSnap) (bs str) (base? bool)) -> (res/Result st/DbSnap str)
-    (if (fx< (len bs) 4) (res/Err "truncated batch")
-      (let ((count (bytes-u32-at bs 0)))
-        (if (fx> count (fx/ (fx- (len bs) 4) 12)) (res/Err "impossible batch count")
-          (apply-members snap bs 4 count base?)))))
+  ;; Reject impossible counts before iterating and require exact batch consumption in raw[off..end).
+  (def- apply-batch-span ((snap st/DbSnap) (raw str) (off i64) (end i64) (base? bool)) -> (res/Result st/DbSnap str)
+    (let ((slen (fx- end off)))
+      (if (fx< slen 4) (res/Err "truncated batch")
+        (let ((count (bytes-u32-at raw off)))
+          (if (fx> count (fx/ (fx- slen 4) 12)) (res/Err "impossible batch count")
+            (apply-members-span snap raw (fx+ off 4) end count base?))))))
+
+  ;; Share low-tier boxes during 4-column packed checkpoint unpack to cut heap allocations.
+  (def- low-tiers () -> (vec dbt/DbVal)
+    (vec (dbt/DbInt 0) (dbt/DbInt 1) (dbt/DbInt 2) (dbt/DbInt 3)))
+
+  ;; Unrolled 4-column integer row unpacker avoiding per-row vec-make/DbNull and recursive loops.
+  (def- unpack-rows-4 ((raw str) (off i64) (i i64) (n i64) (prev i64) (tiers (vec dbt/DbVal))
+                       (out (!vec dbt/DbRow))) -> (res/Result (vec dbt/DbRow) str)
+    (if (fx= i n) (res/Ok out)
+      (let ((pk (bytes-i64-at raw off)))
+        (if (or (not (fixnump pk)) (and (fx> i 0) (fx<= pk prev))) (res/Err "invalid packed checkpoint key")
+          (let ((v0 (bytes-i64-at raw (fx+ off 8)))
+                (v1 (bytes-i64-at raw (fx+ off 16)))
+                (v2 (bytes-i64-at raw (fx+ off 24)))
+                (v3 (bytes-i64-at raw (fx+ off 32))))
+            (if (not (and (fixnump v0) (fixnump v1) (fixnump v2) (fixnump v3)))
+              (res/Err "invalid packed checkpoint value")
+              (let ((b3 (if (and (fx>= v3 0) (fx< v3 4)) (at tiers v3) (dbt/DbInt v3))))
+                (unpack-rows-4 raw (fx+ off 40) (fx+ i 1) n pk tiers
+                  (put out i (dbt/make-dbrow pk (vec (dbt/DbInt v0) (dbt/DbInt v1) (dbt/DbInt v2) b3)))))))))))
 
   ;; Fill the final value vector after the caller has checked the fixed row extent.
   (def- unpack-values ((raw str) (off i64) (i i64) (cols i64) (out (!vec dbt/DbVal))) -> (? (vec dbt/DbVal))
@@ -354,15 +465,20 @@
                       (general-rows raw next end (fx+ i 1) n ver cols pk (put out i row))))))))))))
 
   ;; Sanity-check row counts against the physical span before allocating a row vector.
-  (def- decode-table ((raw str) (off i64) (end i64) (codec i64) (n i64) (ver i64) (schema dbt/TableSchema))
-      -> (res/Result (vec dbt/DbRow) str)
-    (let* ((cols (len (dbt/tableschema-cols schema))) (size (fx- end off)) (width (fx* 8 (fx+ cols 1))))
+  (def- decode-table ((raw str) (off i64) (end i64) (codec i64) (n i64) (ver i64) (schema dbt/TableSchema)) -> (res/Result (vec dbt/DbRow) str)
+    (let* ((cols (len (dbt/tableschema-cols schema)))
+           (size (fx- end off))
+           (width (fx* 8 (fx+ cols 1))))
       (cond
         ((or (fx= n 0) (fx> cols 65535)) (res/Err "invalid checkpoint table dimensions"))
         ((fx= codec 1)
-         (if (or (not (integer-columns? (dbt/tableschema-cols schema))) (not (fx= size (fx* n width))))
-           (res/Err "invalid packed checkpoint extent or schema")
-           (unpack-rows raw off 0 n cols 0 (vec-make n (dbt/make-dbrow 0 (vec))))))
+         (cond
+           ((or (not (integer-columns? (dbt/tableschema-cols schema))) (not (fx= size (fx* n width))))
+            (res/Err "invalid packed checkpoint extent or schema"))
+           ((fx= cols 4)
+            (unpack-rows-4 raw off 0 n 0 (low-tiers) (vec-make n (dbt/make-dbrow 0 (vec)))))
+           (t
+            (unpack-rows raw off 0 n cols 0 (vec-make n (dbt/make-dbrow 0 (vec)))))))
         ((and (fx= codec 0) (fx<= n (fx/ size (fx+ 18 cols))))
          (general-rows raw off end 0 n ver cols 0 (vec-make n (dbt/make-dbrow 0 (vec)))))
         (t (res/Err "invalid checkpoint table codec or row count")))))
@@ -433,10 +549,11 @@
                        (t (let ((end (fx+ off (fx+ n 20))))
                             (if (not (fx= (bytes-u32-at raw end) (bytes-crc32c raw off (fx- end off))))
                               (res/Err "frame CRC mismatch")
-                              (let ((bs (sub raw (fx+ off 20) end)))
-                                (match (if (fx= op 3) (apply-batch snap bs nil) (apply-op snap bs nil op))
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok next) (replay-frames next raw (fx+ end 4) lsn)))))))))))))))))
+                              (match (if (fx= op 3)
+                                       (apply-batch-span snap raw (fx+ off 20) end nil)
+                                       (apply-op-span snap raw (fx+ off 20) end nil op))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok next) (replay-frames next raw (fx+ end 4) lsn))))))))))))))))
 
   ;; Validate identity and the entire mandatory base before allowing torn-tail recovery.
   (def wasm-wal-replay ((template st/DbSnap) (schema i64) (generation i64) (raw str))
@@ -466,7 +583,7 @@
                            (if (not (equal (st/dbsnap-tables empty) (st/dbsnap-tables template)))
                              (res/Err "schema template must be empty")
                              (match (if (fx= (bytes-u32-at raw 4) 2)
-                                      (apply-batch empty (sub raw 36 (fx- end 4)) t)
+                                      (apply-batch-span empty raw 36 (fx- end 4) t)
                                       (decode-base empty raw 36 (fx- end 4)))
                                ((res/Err e) (res/Err e))
                                ((res/Ok snap) (replay-frames snap raw end last))))))))))))))))))

@@ -2748,6 +2748,13 @@
            (st (xac-mac-record-done idx part txt nil amb-typs out-m clean-deps conflict-deps done-set)))
       (xac-mac-commit-wave (cdr jobs) res-m amb-typs (at st 0) (at st 1) (at st 2) (at st 3)))))
 
+;; Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+(def- xac-mac-fill-raw ((rem (list (pair i64 any))) (out-m (map i64 xac-StrPair))) -> (map i64 xac-StrPair)
+  (if (null rem)
+    out-m
+    (let ((ip (car rem)))
+      (xac-mac-fill-raw (cdr rem) (put out-m (car ip) (at (cdr ip) 0))))))
+
 ;; Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 (def- xac-macro-modules-waves ((runner any) (ctx any) (rem (list (pair i64 any))) (amb any) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet)) -> (map i64 xac-StrPair) (!fs !exec !try)
   (if (null rem)
@@ -2757,7 +2764,7 @@
            (later (at ws 5)))
       (if (null jobs)
         (if (or (null later) (fx= (len later) (len rem)))
-          (at ws 0)
+          (xac-mac-fill-raw later (at ws 0))
           (xac-macro-modules-waves runner ctx later amb (at ws 0) (at ws 1) (at ws 2) (at ws 3)))
         (let* ((res-m (xac-macro-run-wave runner ctx jobs (map)))
                (st (xac-mac-commit-wave jobs res-m (at amb 1) (at ws 0) (at ws 1) (at ws 2) (at ws 3))))

@@ -3077,13 +3077,12 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
             op_f = nth(2, args)
             dg = xa_be_a64_op_gpr_id(d0_xloc)
             dx = xa_be_a64_op_fpr_id(d0_xloc)
-            kt = (xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) if (dg >= 0) else None)
-            kf = (xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) if (dg >= 0) else None)
+            gpr_ok = al_bool((not al_truthy(xa_be_a64_rep_fp_simd_p(xa_air_ra_norm_rep(d0_ty)))))
+            kt = (xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) if al_truthy(gpr_ok) else None)
+            kf = (xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) if al_truthy(gpr_ok) else None)
             if al_equal(op_t, op_f):
                 return xa_be_a64_move_op_to_xloc(d0_xloc, op_t, loc_map, vmap, fr, None, data_map, st)
-            elif ((dg >= 0) and
-                (not al_truthy(xa_air_v_float_type_p(d0_ty))) and
-                (not (al_eq(head(kt), sym("mem")) and al_eq(head(kf), sym("mem"))))):
+            elif (al_truthy(gpr_ok) and (not (al_eq(head(kt), sym("mem")) and al_eq(head(kf), sym("mem"))))):
                 cg = (
                     xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr))
                     if al_eq(xa_air_v_op_tag(op_c), sym("var"))
@@ -3100,7 +3099,12 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
                             )(xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, __th_1))
                     )(st)
                 )
-                return xa_be_a64_emit_select_csel(dg, "ne", kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+                r_d = (dg if (dg >= 0) else 16)
+                st2 = xa_be_a64_emit_select_csel(r_d, "ne", kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+                if (dg >= 0):
+                    return st2
+                else:
+                    return xa_be_a64_store_gpr(d0_xloc, 16, st2)
             elif ((dx >= 0) and al_equal(str(d0_ty), "f64")):
                 cg = (
                     xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr))

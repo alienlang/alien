@@ -1999,6 +1999,9 @@ func xaBeX64GuardSelftest(cmod0 any) any {
 		nil,
 		8208,
 	)
+	okAl16 := xaBeX64CheckIrFull([]any{[]any{51}, []any{0, "rt_al16"}, []any{21}}, nil, 0, true, 0)
+	okAl32 := xaBeX64CheckIrFull([]any{[]any{191}, []any{0, "rt_al32"}, []any{21}}, nil, 0, true, 0)
+	badAl := xaBeX64CheckIrFull([]any{[]any{51}, []any{21}}, nil, 0, true, 0)
 	ok := alAnd(
 		(!alTruthy(xaAirErrP(cr))),
 		func() any {
@@ -2032,7 +2035,22 @@ func xaBeX64GuardSelftest(cmod0 any) any {
 																					return alAnd(
 																						(alHead(badSmall) == nil),
 																						func() any {
-																							return alAnd((alHead(badSkip) == nil), func() any { return alHead(okBig) })
+																							return alAnd(
+																								(alHead(badSkip) == nil),
+																								func() any {
+																									return alAnd(
+																										alHead(okBig),
+																										func() any {
+																											return alAnd(
+																												alHead(okAl16),
+																												func() any {
+																													return alAnd(alHead(okAl32), func() any { return (alHead(badAl) == nil) })
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
 																						},
 																					)
 																				},

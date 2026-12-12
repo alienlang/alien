@@ -2401,86 +2401,90 @@ xa_be_x64_sw_rewrite_pfx(Xs, Pro, Rem, AirLFn, Fr, SpillM, SvM, UseCntM, StubLbl
 %% straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 %% single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 xa_be_x64_shrink_wrap_ex(Ir, AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, Cmod) ->
-    case ((Ir =:= nil orelse Ir =:= []) orelse
-        al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
-        (not al_null(xa_be_x64_fr_prof_fid(Fr))) orelse
-        (xa_be_x64_fr_alloca_base(Fr) < 0) orelse
-        al_truthy(xa_cmod_sandbox_p(Cmod))) of
-        true -> al_cons(Ir, Cmod);
-        false ->
-            Sp = xa_be_x64_sw_split_pro(Ir, 0, nil, nil, 0, 0),
-            case (Sp =:= nil orelse Sp =:= []) of
-                true -> al_cons(Ir, Cmod);
-                false ->
-                    PrePro = al_nth(0, Sp),
-                    Pro = al_nth(1, Sp),
-                    Rest = al_nth(2, Sp),
-                    SpillM = al_nth(3, Sp),
-                    ForbidWm = (61496 bor SpillM),
-                    CandM = xa_be_x64_sw_prefix_cands(Rest, #{}, ForbidWm, 0, nil),
-                    case ((CandM =:= nil orelse CandM =:= []) orelse
-                        ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
-                            al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod))))) of
-                        true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
-                        false ->
-                            AllowEt = case al_truthy(NoguardP) of
-                                true ->
-                                    (is_list(FnLbl) andalso
-                                        (al_len(FnLbl) >= 3) andalso
-                                        (al_at(FnLbl, 0) =:= 114) andalso
-                                        (al_at(FnLbl, 1) =:= 116) andalso
-                                        (al_at(FnLbl, 2) =:= 95));
-                                false -> nil
-                            end,
-                            AllowSplit = (xa_list_len(Pro) =< 16),
-                            CleanExits = xa_be_x64_sw_collect_exits(Rest, Rest, CandM, AllowEt, AllowSplit, nil, #{}),
-                            case (al_len(CleanExits) =:= 0) of
-                                true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
-                                false ->
-                                    Cut = xa_be_x64_sw_scan_prefix(Rest, CleanExits, #{}, nil, ForbidWm, 0, AllowEt, nil, nil),
-                                    case (Cut =:= nil orelse Cut =:= []) of
-                                        true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
-                                        false ->
-                                            Rem = al_nth(1, Cut),
-                                            SunkMovs = al_nth(2, Cut),
-                                            Rw = xa_be_x64_sw_rewrite_pfx(
-                                                lists:reverse(al_nth(0, Cut)),
-                                                Pro,
-                                                Rem,
-                                                AirLFn,
-                                                Fr,
-                                                SpillM,
-                                                SvM,
-                                                UseCntM,
-                                                #{},
-                                                #{},
-                                                Cmod,
-                                                nil,
-                                                nil
-                                            ),
-                                            PfxRw = al_nth(0, Rw),
-                                            Stubs = al_nth(1, Rw),
-                                            InjM = al_nth(2, Rw),
-                                            Cmod1 = al_nth(3, Rw),
-                                            Rem1 = case (al_len(InjM) =:= 0) of
-                                                true -> Rem;
-                                                false -> xa_be_x64_sw_inject_lbls(Rem, 0, InjM, nil)
-                                            end,
-                                            BodyTail = case (Stubs =:= nil orelse Stubs =:= []) of
-                                                true -> Rem1;
-                                                false -> xa_append_fast(Rem1, Stubs)
-                                            end,
-                                            ProTail = case (SunkMovs =:= nil orelse SunkMovs =:= []) of
-                                                true -> BodyTail;
-                                                false -> xa_append_fast(SunkMovs, BodyTail)
-                                            end,
-                                            Ir1 = xa_append_fast(PrePro, xa_append_fast(PfxRw, xa_append_fast(Pro, ProTail))),
-                                            al_cons(Ir1, Cmod1)
-                                    end
-                            end
-                    end
-            end
-    end.
+    xa_be_x64_avx2_vec_wrap(
+        case ((Ir =:= nil orelse Ir =:= []) orelse
+            al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
+            (not al_null(xa_be_x64_fr_prof_fid(Fr))) orelse
+            (xa_be_x64_fr_alloca_base(Fr) < 0) orelse
+            al_truthy(xa_cmod_sandbox_p(Cmod))) of
+            true -> al_cons(Ir, Cmod);
+            false ->
+                Sp = xa_be_x64_sw_split_pro(Ir, 0, nil, nil, 0, 0),
+                case (Sp =:= nil orelse Sp =:= []) of
+                    true -> al_cons(Ir, Cmod);
+                    false ->
+                        PrePro = al_nth(0, Sp),
+                        Pro = al_nth(1, Sp),
+                        Rest = al_nth(2, Sp),
+                        SpillM = al_nth(3, Sp),
+                        ForbidWm = (61496 bor SpillM),
+                        CandM = xa_be_x64_sw_prefix_cands(Rest, #{}, ForbidWm, 0, nil),
+                        case ((CandM =:= nil orelse CandM =:= []) orelse
+                            ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
+                                al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod))))) of
+                            true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
+                            false ->
+                                AllowEt = case al_truthy(NoguardP) of
+                                    true ->
+                                        (is_list(FnLbl) andalso
+                                            (al_len(FnLbl) >= 3) andalso
+                                            (al_at(FnLbl, 0) =:= 114) andalso
+                                            (al_at(FnLbl, 1) =:= 116) andalso
+                                            (al_at(FnLbl, 2) =:= 95));
+                                    false -> nil
+                                end,
+                                AllowSplit = (xa_list_len(Pro) =< 16),
+                                CleanExits = xa_be_x64_sw_collect_exits(Rest, Rest, CandM, AllowEt, AllowSplit, nil, #{}),
+                                case (al_len(CleanExits) =:= 0) of
+                                    true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
+                                    false ->
+                                        Cut = xa_be_x64_sw_scan_prefix(Rest, CleanExits, #{}, nil, ForbidWm, 0, AllowEt, nil, nil),
+                                        case (Cut =:= nil orelse Cut =:= []) of
+                                            true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
+                                            false ->
+                                                Rem = al_nth(1, Cut),
+                                                SunkMovs = al_nth(2, Cut),
+                                                Rw = xa_be_x64_sw_rewrite_pfx(
+                                                    lists:reverse(al_nth(0, Cut)),
+                                                    Pro,
+                                                    Rem,
+                                                    AirLFn,
+                                                    Fr,
+                                                    SpillM,
+                                                    SvM,
+                                                    UseCntM,
+                                                    #{},
+                                                    #{},
+                                                    Cmod,
+                                                    nil,
+                                                    nil
+                                                ),
+                                                PfxRw = al_nth(0, Rw),
+                                                Stubs = al_nth(1, Rw),
+                                                InjM = al_nth(2, Rw),
+                                                Cmod1 = al_nth(3, Rw),
+                                                Rem1 = case (al_len(InjM) =:= 0) of
+                                                    true -> Rem;
+                                                    false -> xa_be_x64_sw_inject_lbls(Rem, 0, InjM, nil)
+                                                end,
+                                                BodyTail = case (Stubs =:= nil orelse Stubs =:= []) of
+                                                    true -> Rem1;
+                                                    false -> xa_append_fast(Rem1, Stubs)
+                                                end,
+                                                ProTail = case (SunkMovs =:= nil orelse SunkMovs =:= []) of
+                                                    true -> BodyTail;
+                                                    false -> xa_append_fast(SunkMovs, BodyTail)
+                                                end,
+                                                Ir1 = xa_append_fast(PrePro, xa_append_fast(PfxRw, xa_append_fast(Pro, ProTail))),
+                                                al_cons(Ir1, Cmod1)
+                                        end
+                                end
+                        end
+                end
+        end,
+        AirLFn,
+        Fr
+    ).
 
 %% Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.
 xa_be_x64_shrink_wrap(Ir, Fr, FnLbl, NoguardP, Cmod) ->

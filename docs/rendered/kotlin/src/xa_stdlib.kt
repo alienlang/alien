@@ -954,13 +954,13 @@ fun xaStdParseEnd(items: Any?, pfx: Any?, parents: Any?): Pair<String, Any?> {
     }
 }
 
-// Wraps pending prefixes and adds a non-dot value to the current frame.
+// Wraps pending prefixes and adds a non-dot value to the current frame (kept for bootstrap stdlib parity).
 fun xaStdAttach(`val`: Any?, s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: Long, parents: Any?): Pair<String, Any?> {
     val v = if (pfx == null) `val` else xaStdWrapQuotes(`val`, pfx)
     return xaStdParseLoop(s, idx, n, Pair(v, items), null, kind, parents)
 }
 
-// Closes the active frame, restoring the suspended list, prefixes, and delimiter kind.
+// Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 fun xaStdParseRparen(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: Long, parents: Any?): Pair<String, Any?> {
     when {
         parents == null -> {
@@ -981,7 +981,7 @@ fun xaStdParseRparen(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind
     }
 }
 
-// Reads an escaped string or symbol, interning only the latter, and resumes at the next byte.
+// Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 fun xaStdParseDelimited(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: Long, parents: Any?, cc: Long): Pair<String, Any?> {
     val (nidx, sv) = xaStdReadDelimited(s, idx, n, cc)
     if (nidx == null) {
@@ -992,6 +992,7 @@ fun xaStdParseDelimited(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, k
 }
 
 // Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
+// Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
 fun xaStdParseLoop(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: Long, parents: Any?): Pair<String, Any?> {
     val idx_2 = xaStdSkipWs(s, idx, n)
     if (idx_2 >= n) {
@@ -1008,7 +1009,25 @@ fun xaStdParseLoop(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: 
                 return xaStdParseLoop(s, next, n, null, null, 1L, Pair(Pair(Pair(kind, items), pfx), parents))
             }
             cc == 41L -> {
-                return xaStdParseRparen(s, next, n, items, pfx, kind, parents)
+                when {
+                    parents == null -> {
+                        return xaStdTokLoop(s, next, n, "Unexpected ')'")
+                    }
+                    pfx != null -> {
+                        return xaStdTokLoop(s, next, n, "Dangling quote before ')'")
+                    }
+                    (kind == 6L && xaStdDotPenultP(items) != null) -> {
+                        return xaStdTokLoop(s, next, n, "Dotted pair syntax not allowed inside vector literal")
+                    }
+                    else -> {
+                        val `val` = xaStdCloseFrame(kind, items)
+                        val parent = parents.first
+                        val head = parent.first
+                        val ppfx = parent.second
+                        val v = if (ppfx == null) `val` else xaStdWrapQuotes(`val`, ppfx)
+                        return xaStdParseLoop(s, next, n, Pair(v, head.second), null, head.first, parents.second)
+                    }
+                }
             }
             cc == 59L -> {
                 return xaStdParseLoop(s, xaStdSkipComment(s, next, n), n, items, pfx, kind, parents)
@@ -1030,7 +1049,14 @@ fun xaStdParseLoop(s: String, idx: Long, n: Long, items: Any?, pfx: Any?, kind: 
                 }
             }
             (cc == 34L || cc == 124L) -> {
-                return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc)
+                val (nidx, sv) = xaStdReadDelimited(s, next, n, cc)
+                if (nidx == null) {
+                    return listOf("err", sv)
+                } else {
+                    val `val` = if (cc == 124L) sym(sv) else sv
+                    val v = if (pfx == null) `val` else xaStdWrapQuotes(`val`, pfx)
+                    return xaStdParseLoop(s, nidx, n, Pair(v, items), null, kind, parents)
+                }
             }
             else -> {
                 val end = xaStdScanAtom(s, next, n)

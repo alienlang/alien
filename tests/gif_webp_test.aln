@@ -1460,6 +1460,42 @@
       ((res/Ok s) (and (fx<= (len s) 169) (img/image-equal? im (ok (webp/webp-lossless-decode s)))))
       ((res/Err _) nil))))
 
+;; Fills a 16-color palette-eligible RGBA buffer of n pixels for O(1)-stack pal-scan! verification.
+(def- fill-pal-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n) buf
+    (let* ((v (fxand (fx* (fxand i 15) 17) 255))
+           (o (fxshl i 2))
+           ((b1 !u8-vec) (u8-vec-set buf o v))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) (fxand (fx+ v 31) 255)))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) (fxand (fx+ v 67) 255))))
+      (fill-pal-big! (fx+ i 1) n (u8-vec-set b3 (fx+ o 3) 255)))))
+
+;; Fills a high-entropy varying-alpha RGBA buffer of n pixels for O(1)-stack emit-tok-s1 verification.
+(def- fill-alpha-big! ((i i64) (n i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n) buf
+    (let* ((x (fxand (fx+ (fx* i 1103515245) 12345) 2147483647))
+           (o (fxshl i 2))
+           ((b1 !u8-vec) (u8-vec-set buf o (fxand (fxshr x 16) 255)))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) (fxand (fxshr x 8) 255)))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) (fxand x 255))))
+      (fill-alpha-big! (fx+ i 1) n (u8-vec-set b3 (fx+ o 3) (fxand (fxshr x 20) 255))))))
+
+;; Verifies large palette-eligible & varying-alpha VP8L preset-0 round-trips stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- check-vp8l-large-stack-safe () -> bool
+  (let* ((lim (c/codec-default-limits))
+         (w 193) (h 113) (n (fx* w h))
+         (im-pal (ok (img/image-make w h 4 8 (fill-pal-big! 0 n (u8-vec-make (fxshl n 2) 0)))))
+         (im-alp (ok (img/image-make w h 4 8 (fill-alpha-big! 0 n (u8-vec-make (fxshl n 2) 0)))))
+         (o-pal (webp/webp-encode-opts 0 t t 16777216 100000000))
+         (o-alp (webp/webp-encode-opts 0 nil t 16777216 100000000))
+         (ok1 (match (webp/webp-lossless-encode-with-opts im-pal o-pal lim)
+                ((res/Ok s) (img/image-equal? im-pal (ok (webp/webp-lossless-decode s))))
+                ((res/Err _) nil)))
+         (ok2 (match (webp/webp-lossless-encode-with-opts im-alp o-alp lim)
+                ((res/Ok s) (img/image-equal? im-alp (ok (webp/webp-lossless-decode s))))
+                ((res/Err _) nil))))
+    (and ok1 ok2)))
+
 ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
 ;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.
 (def- vp8l-w4b-d-regressions () -> str
@@ -1471,6 +1507,7 @@
     ((not (check-w4b-pred-widths 1)) "pred-widths")
     ((not (check-w4b-budget-regressions)) "budget-regressions")
     ((not (check-vp8l-tight-match-cap)) "tight-match-cap")
+    ((not (check-vp8l-large-stack-safe)) "large-stack-safe")
     (t "OK")))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.

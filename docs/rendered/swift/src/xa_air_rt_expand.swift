@@ -3700,7 +3700,7 @@ private func xaAirRtSTryUnroll2x(_ iSym: Any?, _ k: Any?, _ bForm: Any?, _ bExp:
             let bot2 = ub.1
             let k2 = k * 2
             let inv1 = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
-            let wrapE = ((k & (k - 1)) == 0 ? ["+", bExp, k] : ["+", iSym, k])
+            let wrapE = ["+", iSym, k]
             let r1Body = r1.0.1.1
             let tail1 = (sb.0 != nil ? ["if", ["<=", iSym, inv1], ("progn", r1Body)] : ("while", (["<=", iSym, inv1], r1Body)))
             let u2If = ["if", [">=", bExp, k2], ["let", [[inv2, "i64", ["-", inv1, k]]], bot2]]
@@ -3760,8 +3760,7 @@ private func xaAirRtSTryZeroSlowAdd(_ x: Any?, _ env: Any?, _ env2: Any?, _ fs: 
                         return [u2, xaAirRtSJoin(fs, nth(1, r2)), nil, brk]
                     } else {
                         let invSym = stringToSymbol("xa-s-inv-" + String(depth) + "-0")
-                        let pow2P = (k & (k - 1)) == 0
-                        let wrapE = (pow2P != nil ? ["+", bExp, k] : ["+", iSym, k])
+                        let wrapE = ["+", iSym, k]
                         let exitChk = ["if", [">", iSym, invSym], ["progn", ["if", ["<", wrapE, 0], ["trap", "bounds"]], ["break"]]]
                         let botLoop = ("while", (["==", 1, 1], append(r2.0.1.1, [exitChk])))
                         let stmt = ["if", [">=", bExp, k], ["let", [[invSym, "i64", ["-", bExp, k]]], botLoop]]

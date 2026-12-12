@@ -3880,11 +3880,9 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 	hn := alVecRef(lp, 5)
 	fh := alGet(bmap, hn)
 	cb3a := func() any { if (wf == nil) { return cb2 }; return xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh) }()
-	cb3 := xaAirOptLoopTagBceFh(
-		xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, alVecRef(cl, 3)),
-		fh,
-		nil,
-	)
+	cb3b := xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, alVecRef(cl, 3))
+	cb3c := xaAirOptLoopFoldCksSar(cb3b, fh, alGet(bmap, nth(1, alVecRef(iv, 6))), cks, alVecRef(cl, 2), fx)
+	cb3 := xaAirOptLoopTagBceFh(cb3c, fh, nil)
 	dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
 	sp := xaAirOptLoopSplit(reverse(alVecRef(ms, 0)), alVecRef(cr, 2), nil)
 	tn := xaAirOptLoopFreshBlk(alVecRef(dk, 0), "_t", 0, alVecRef(fx, 1), alVecRef(cl, 3))

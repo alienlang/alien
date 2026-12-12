@@ -511,28 +511,40 @@
 (def- push-pairs ((sb !strbuf) (ps (list (pair i64 i64)))) -> !strbuf
   (if (null ps) sb (push-pairs (push-b91 (push-b91 sb (car (car ps)) 3) (cdr (car ps)) 3) (cdr ps))))
 
-;; Appends the aux record of cp: canonical length, compat length (0 = same as canonical), pair count, then the
-;; canonical decomposition, the compat decomposition and the composition pairs.
-(def- push-aux ((sb !strbuf) (dec (map i64 Dmap)) (cp i64) (ps (list (pair i64 i64)))) -> !strbuf
+;; Keeps only supplementary composition pairs (a >= 16384 or b >= 16384); BMP pairs live in comp-tbl.
+(def- supp-pairs ((a i64) (ps (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null ps) (reverse acc))
+    ((and (fx< a 16384) (fx< (car (car ps)) 16384)) (supp-pairs a (cdr ps) acc))
+    (t (supp-pairs a (cdr ps) (cons (car ps) acc)))))
+
+;; Encodes the aux record of cp: canonical length, compat length (0 = same as canonical), supplementary pair count,
+;; then canonical decomposition, compat decomposition and supplementary composition pairs.
+(def- encode-aux ((dec (map i64 Dmap)) (cp i64) (ps (list (pair i64 i64)))) -> str
   (let* ((d (get dec cp))
          (canon (if (and (not (null d)) (not (dmap-compat d))) (decompose dec cp nil) nil))
          (kd (if (null d) nil (decompose dec cp t)))
          (compat (if (and (not (null canon)) (equal kd canon)) nil kd)))
-    (push-pairs (push-cps (push-cps (push-b91 (push-b91 (push-b91 sb (length canon) 1) (length compat) 1)
-                                              (length ps) 1)
-                                    canon)
-                          compat)
-                ps)))
+    (strbuf-to-str
+      (push-pairs (push-cps (push-cps (push-b91 (push-b91 (push-b91 (strbuf-new 64) (length canon) 1) (length compat) 1)
+                                                (length ps) 1)
+                                      canon)
+                            compat)
+                  ps))))
 
-;; Builds the aux records of every code point with a decomposition or composition pairs.
-(def- aux-loop ((dec (map i64 Dmap)) (comps (map i64 (list (pair i64 i64)))) (cp i64) (arr !i64-vec) (sb !strbuf))
-               -> Aux
+;; Builds compacted, deduplicated aux records of every code point with a decomposition or supplementary pairs.
+(def- aux-loop ((dec (map i64 Dmap)) (comps (map i64 (list (pair i64 i64)))) (cp i64) (arr !i64-vec)
+                (seen (map str i64)) (sb !strbuf)) -> Aux
   (if (fx>= cp (ncp))
     (make-aux arr (strbuf-to-str sb))
-    (let ((ps (get-or comps cp nil)))
+    (let ((ps (supp-pairs cp (get-or comps cp nil) nil)))
       (if (and (null (get dec cp)) (null ps))
-        (aux-loop dec comps (fx+ cp 1) arr sb)
-        (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp (strbuf-len sb)) (push-aux sb dec cp ps))))))
+        (aux-loop dec comps (fx+ cp 1) arr seen sb)
+        (let* ((rec (encode-aux dec cp ps)) (hit (get seen rec)))
+          (if (null hit)
+            (let ((off (strbuf-len sb)))
+              (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp off) (put seen rec off) (strbuf-push-str! sb rec)))
+            (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp hit) seen sb)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; NFD fast path data
@@ -1088,13 +1100,21 @@
                                 (cat "    " (read-expr (cat "(" nm "-tbl)") "k" w) ")")
                                 "")))))
 
+;; 3-state normalization class of cp under form (0 NFC, 1 NFD): 36 clean boundary, 35 QC!=Yes, 37 mark QC=Yes.
+(def- norm-state-of ((np Nprops) (form i64) (cp i64)) -> i64
+  (let ((qc (i64-vec-ref (if (fx= form 0) (nprops-nfc np) (nprops-nfd np)) cp))
+        (ccc (i64-vec-ref (nprops-ccc np) cp)))
+    (cond ((not (fx= qc 0)) 35) ((fx= ccc 0) 36) (t 37))))
+
 ;; Source of lib/unicode_data_norm.aln.
 (def- emit-norm ((ud Ud) (np Nprops)) -> str
   (let* ((comps (comp-pairs (ud-dec ud) (nprops-fce np)))
+         (ok-inv (verify-norm-invariants np comps 0))
          (nc (nclass-loop np 0 (i64-vec-make (ncp) 0) (map) nil 0))
          (keys (nclasses-keys nc))
          (k (length keys))
-         (aux (aux-loop (ud-dec ud) comps 0 (i64-vec-make (ncp) 0) (push-b91 (strbuf-new 65536) 0 3)))
+         (aux (aux-loop (ud-dec ud) comps 0 (i64-vec-make (ncp) 0) (put (map) "###" 0)
+                        (push-b91 (strbuf-new 65536) 0 3)))
          (info (append (form-info keys 1 nil) (append (form-info keys 2 nil) (append (form-info keys 3 nil)
                                                                                      (form-info keys 4 nil))))))
     (render-module
@@ -1102,10 +1122,11 @@
         (list
           (header "lib/unicode_data_norm.aln"
                   "Internal to unicode: UAX #15 normalization classes, decompositions and primary composites.")
-          (list "(module unicode_data_norm"
+          (list (if ok-inv "(module unicode_data_norm" "")
                 "  (export norm-class norm-info norm-qbits norm-qbits-idx norm-qbits-leaf nfc-clean-w2 nfc-clean-w3 nfc-clean-w4 nfc-clean-t2"
                 "          nfc-clean-i3 nfc-clean-l3 nfd-clean-w2 nfd-clean-w3 nfd-clean-w4 nfd-clean-t2 nfd-clean-i3 nfd-clean-l3"
-                "          starter-w2 starter-w3 starter-w4 starter-t2 starter-i3 starter-l3 nfd-fast nfd-utf8 nfd-lv nfd-t"
+                "          nfc-state-w2 nfc-state-w3 nfd-state-w2 nfd-state-w3 starter-w4 nfd-fast nfd-utf8 nfd-lv nfd-t"
+                "          comp-tbl comp-probe comp-utf8 ccc-0300"
                 "          aux-of decomp-len decomp-cp comp-count"
                 "          comp-second comp-composite)"
                 "")
@@ -1120,11 +1141,11 @@
                 "  (def norm-info ((f i64) (k i64)) -> i64"
                 (cat "    (d2 (norm-info-tbl) (fxshl (fx+ (fx* f " (num k) ") k) 1)))")
                 "")
-          (bitset-defs "nfc-clean" "combining class 0 and NFC_QC Yes"
-                       (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 1) 1)))
-          (bitset-defs "nfd-clean" "combining class 0 and NFD_QC Yes"
-                       (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 2) 2)))
-          (bitset-defs "starter" "combining class 0" (lambda ((cp i64)) -> bool (fx= (i64-vec-ref (nprops-ccc np) cp) 0)))
+          (state3-defs "nfc" "NFC" "NFC_QC Yes" (lambda ((cp i64)) -> i64 (norm-state-of np 0 cp)))
+          (state3-defs "nfd" "NFD" "NFD_QC Yes" (lambda ((cp i64)) -> i64 (norm-state-of np 1 cp)))
+          (starter-w4-defs (lambda ((cp i64)) -> bool (fx= (i64-vec-ref (nprops-ccc np) cp) 0)))
+          (ccc-0300-defs (nprops-ccc np))
+          (comp-tbl-defs comps)
           (nfd-fast-defs ud)
           (qbits-defs "norm-qbits" (cat "Quick bits of the BMP scalar cp: bit f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD) is set when cp "
                                         "has combining class 0 and quick check Yes under f.")
@@ -1182,15 +1203,16 @@
       (map2-table cp-props sel (fx+ p 1) (if ok (push-utf8 sb (car m)) (strbuf-push-str! sb "##"))))))
 
 (def- emit-case ((cp-props Cprops)) -> str
-  (let ((c (build-case cp-props)))
+  (let ((ok-fast (verify-case-fast-invariants cp-props))
+        (c (build-case cp-props)))
     (render-module
       (concat-lines
         (list
           (header "lib/unicode_data_case.aln"
                   "Internal to unicode: simple and full case mappings, case folding and casing flags.")
-          (list "(module unicode_data_case"
+          (list (if ok-fast "(module unicode_data_case" "")
                 "  (export case-rec case-flags case-lower-delta case-upper-delta case-title-delta case-fold-delta"
-                "          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same-w2"
+                "          case-special special-len special-cp special-start special-cp-at case-qbits case-qbits-idx case-qbits-leaf fold-same-w2"
                 "          fold-same-w3 fold-same-w4 fold-same-t2 fold-same-i3 fold-same-l3 lower-same-w2 lower-same-w3"
                 "          lower-same-w4 lower-same-t2 lower-same-i3 lower-same-l3 upper-same-w2 upper-same-w3 upper-same-w4"
                 "          upper-same-t2 upper-same-i3 upper-same-l3 lower2 upper2 fold2)"
@@ -1266,7 +1288,15 @@
         ""
         "  ;; Code point i of full mapping kind at offset o."
         "  (def special-cp ((o i64) (kind i64) (i i64)) -> i64"
-        "    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i)))))"))
+        "    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i)))))"
+        ""
+        "  ;; Byte offset in special-data of the first code point of full mapping kind at offset o."
+        "  (def special-start ((o i64) (kind i64)) -> i64"
+        "    (fx+ (fx+ o 4) (fx* 3 (before o kind 0))))"
+        ""
+        "  ;; Code point i starting at precomputed special-data byte offset start."
+        "  (def special-cp-at ((start i64) (i i64)) -> i64"
+        "    (d3 (special-data) (fx+ start (fx* 3 i))))"))
 
 ;; Source of lib/unicode_data_seg.aln.
 (def- emit-seg ((sp Sprops)) -> str
@@ -1708,4 +1738,394 @@
 ;; Appends k copies of the one-digit value v.
 (def- push-digits-n ((sb !strbuf) (v i64) (k i64)) -> !strbuf
   (if (fx= k 0) sb (push-digits-n (push-b91 sb v 1) v (fx- k 1))))
+
+;; ---------------------------------------------------------------------------
+;; 3-state normalization word tables, starter-w4, ccc-0300 and comp-tbl
+;; ---------------------------------------------------------------------------
+
+;; Raises unless every composition pair (a, b) -> c satisfies the fast-path bounds relied on by unicode_norm:
+;; every second scalar b has NFD_QC = Yes, every BMP pair fits a < 16384, 768 <= b < 16384, 128 <= c < 16384
+;; (guaranteeing every nfc-try2 first-composite is < U+4000), and no supplementary pair collides with < 16384.
+(def- verify-comp-pairs ((nfd i64-vec) (a i64) (ps (list (pair i64 i64)))) -> bool
+  (if (null ps)
+    t
+    (let* ((b (car (car ps))) (c (cdr (car ps))) (bmp (and (fx< a 65536) (fx< b 65536))))
+      (cond
+        ((not (fx= (i64-vec-ref nfd b) 0)) (error "gen-unicode-tables: composition second has NFD_QC != Yes" b))
+        ((and bmp (or (fx>= a 16384) (fx< b 768) (fx>= b 16384) (fx< c 128) (fx>= c 16384)))
+         (error "gen-unicode-tables: BMP composition pair exceeds 14-bit comp-tbl bound" (list a b c)))
+        ((and (not bmp) (fx< a 16384) (fx< b 16384))
+         (error "gen-unicode-tables: non-BMP pair overlaps BMP comp-tbl domain" (list a b c)))
+        (t (verify-comp-pairs nfd a (cdr ps)))))))
+
+;; Verifies normalization invariants across all scalars: NFC_QC=No => NFD_QC!=Yes, exact NFD_QC!=Yes set in
+;; U+0300..U+036F ({832, 833, 835, 836}), and all composition pair bounds.
+(def- verify-norm-invariants ((np Nprops) (comps (map i64 (list (pair i64 i64)))) (cp i64)) -> bool
+  (if (fx>= cp (ncp))
+    t
+    (let ((q0 (i64-vec-ref (nprops-nfc np) cp))
+          (q1 (i64-vec-ref (nprops-nfd np) cp))
+          (ps (get-or comps cp nil)))
+      (cond
+        ((and (fx= q0 2) (fx= q1 0)) (error "gen-unicode-tables: NFC_QC=No with NFD_QC=Yes at" cp))
+        ((and (fx>= cp 768) (fx< cp 880)
+              (not (eq (not (fx= q1 0)) (or (fx= cp 832) (fx= cp 833) (fx= cp 835) (fx= cp 836)))))
+         (error "gen-unicode-tables: U+0300..U+036F NFD_QC!=Yes set changed at" cp))
+        ((not (verify-comp-pairs (nprops-nfd np) cp ps)) nil)
+        (t (verify-norm-invariants np comps (fx+ cp 1)))))))
+
+;; 3-state value for a three-byte scalar cp: 35 for overlongs (< 2048) and surrogates, else (st-of cp).
+(def- state3-val3 ((st-of (fn (i64) i64)) (cp i64)) -> i64
+  (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343))) 35 (funcall st-of cp)))
+
+;; 2048-byte 3-state table for two-byte UTF-8 sequences: 35 for overlong leads (< 128), else (st-of cp).
+(def- state3-t2 ((st-of (fn (i64) i64)) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5))))
+      (state3-t2 st-of (fx+ p 1) (strbuf-push-byte! sb (if (fx< cp 128) 35 (funcall st-of cp)))))))
+
+;; 64-byte leaf key for three-byte block cp..end under st-of.
+(def- state3-key3 ((st-of (fn (i64) i64)) (cp i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= cp end)
+    (strbuf-to-str sb)
+    (state3-key3 st-of (fx+ cp 1) end (strbuf-push-byte! sb (state3-val3 st-of cp)))))
+
+;; True when every byte of s from i is 36 ('$').
+(def- all-dollar? ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) t) ((fx= (byte s i) 36) (all-dollar? s (fx+ i 1))) (t nil)))
+
+;; Builds 64-CP three-byte 3-state blocks (index . leaves); fails if > 90 distinct leaf blocks are needed.
+(def- state3-blocks ((st-of (fn (i64) i64)) (b i64) (seen (map str i64)) (idx (list i64)) (leaves (list str))
+                     (k i64)) -> (pair (list i64) (list str))
+  (cond
+    ((fx> k 90) (error "gen-unicode-tables: more than 90 3-state leaf blocks"))
+    ((fx>= b 1024) (cons (reverse idx) (reverse leaves)))
+    (t (let* ((lo (fxshl b 6)) (key (state3-key3 st-of lo (fx+ lo 64) (strbuf-new 64))) (hit (get seen key)))
+         (cond
+           ((all-dollar? key 0) (state3-blocks st-of (fx+ b 1) seen (cons 35 idx) leaves k))
+           ((null hit)
+            (state3-blocks st-of (fx+ b 1) (put seen key k) (cons (leaf-char (leaf-slot k)) idx) (cons key leaves)
+                           (fx+ k 1)))
+           (t (state3-blocks st-of (fx+ b 1) seen (cons (leaf-char (leaf-slot hit)) idx) leaves k)))))))
+
+;; Simulated 3-state two-byte macro lookup for word w.
+(def- state3-sim2 ((m2 i64) (t2 str) (w i64)) -> i64
+  (if (fx> (fxand (fxshr m2 (fxand w 31)) 1) 0)
+    36
+    (byte t2 (fxor (fxand (fxshr w 3) 2016) (fxand w 31)))))
+
+;; Simulated 3-state three-byte macro lookup for word w.
+(def- state3-sim3 ((m3 i64) (i3 str) (l3 str) (w i64)) -> i64
+  (if (fx> (fxand (fxshr m3 (fxand w 15)) 1) 0)
+    36
+    (let ((r (byte i3 (idx3-pos w 6))))
+      (if (fx= r 35) 36 (byte l3 (fxor (fxshl (fx- r 36) 6) (leaf3-pos w 6)))))))
+
+;; Exhaustively verifies the 3-state two-byte table over all 2048 lead/continuation pairs (overlongs must give 35).
+(def- state3-check2 ((st-of (fn (i64) i64)) (m2 i64) (t2 str) (p i64)) -> bool
+  (if (fx>= p 2048)
+    t
+    (let* ((b5 (fxand p 31)) (c6 (fxshr p 5)) (cp (fxor (fxshl b5 6) c6))
+           (w (fxor (fxor 192 b5) (fxshl (fxor 128 c6) 8)))
+           (want (if (fx< cp 128) 35 (funcall st-of cp))))
+      (if (fx= (state3-sim2 m2 t2 w) want)
+        (state3-check2 st-of m2 t2 (fx+ p 1))
+        (error "gen-unicode-tables: 3-state two-byte mismatch at" cp)))))
+
+;; Exhaustively verifies the 3-state three-byte table over all 65536 patterns (overlongs and surrogates must give 35).
+(def- state3-check3 ((st-of (fn (i64) i64)) (m3 i64) (i3 str) (l3 str) (cp i64)) -> bool
+  (if (fx>= cp 65536)
+    t
+    (let ((w (fxor (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))
+                   (fxshl (fxor 128 (fxand cp 63)) 16))))
+      (if (fx= (state3-sim3 m3 i3 l3 w) (state3-val3 st-of cp))
+        (state3-check3 st-of m3 i3 l3 (fx+ cp 1))
+        (error "gen-unicode-tables: 3-state three-byte mismatch at" cp)))))
+
+;; Source lines of the exported 3-state and clean macros for form pfx ("nfc" or "nfd").
+(def- state3-macros ((pfx str) (up str) (qc-doc str) (m2 i64) (m3 i64) (m4 i64)) -> (list str)
+  (list (cat "  ;; 3-state " up " class of the two-byte sequence in the low bytes of word w: 36 clean, 35 stop, 37 mark QC=Yes.")
+        (cat "  (defmacro " pfx "-state-w2 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (if (fx> (fxand (fxshr " (num m2) " (fxand w# 31)) 1) 0)")
+        "         36"
+        (cat "         (byte (" pfx "-clean-t2) (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))))))")
+        ""
+        (cat "  ;; 3-state " up " class of the three-byte sequence in the low bytes of word w: 36 clean, 35 stop, 37 mark QC=Yes.")
+        (cat "  (defmacro " pfx "-state-w3 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (if (fx> (fxand (fxshr " (num m3) " (fxand w# 15)) 1) 0)")
+        "         36"
+        (cat "         (let ((r# (byte (" pfx "-clean-i3) (fxor (fxand (fxshr w# 4) 1008) (fxand w# 15)))))")
+        (cat "           (if (fx= r# 35) 36 (byte (" pfx "-clean-l3) (fxor (fxshl (fx- r# 36) 6) (fxand (fxshr w# 16) 63))))))))")
+        ""
+        (cat "  ;; True when combining class 0 and " qc-doc " holds for the two-byte sequence in the low bytes of word w.")
+        (cat "  (defmacro " pfx "-clean-w2 (w)")
+        (cat "    `(fx= (" pfx "-state-w2 ,w) 36))")
+        ""
+        (cat "  ;; True when combining class 0 and " qc-doc " holds for the three-byte sequence in the low bytes of word w.")
+        (cat "  (defmacro " pfx "-clean-w3 (w)")
+        (cat "    `(fx= (" pfx "-state-w3 ,w) 36))")
+        ""
+        (cat "  ;; True when combining class 0 and " qc-doc " holds for every code point of the 4096-code-point region of w.")
+        (cat "  (defmacro " pfx "-clean-w4 (w)")
+        "    `(let ((r# (fxor (fxshl (fxand ,w 7) 6) (fxand (fxshr ,w 8) 63))))"
+        (cat "       (and (fx>= r# 16) (fx< r# 48) (fx> (fxand (fxshr " (num m4) " (fx- r# 16)) 1) 0))))")
+        ""))
+
+;; Source lines of the verified 3-state normalization tables and macros for pfx ("nfc" or "nfd").
+(def- state3-defs ((pfx str) (up str) (qc-doc str) (st-of (fn (i64) i64))) -> (list str)
+  (let* ((clean? (lambda ((cp i64)) -> bool (fx= (funcall st-of cp) 36)))
+         (bl (state3-blocks st-of 0 (map) nil nil 0))
+         (iv (i64-vec-from-list (car bl)))
+         (i3 (bitset-idx-text iv 6 0 (strbuf-new 1024)))
+         (l3 (bitset-leaf-text (cdr bl) 0 64 (strbuf-new 8192)))
+         (t2 (state3-t2 st-of 0 (strbuf-new 2048)))
+         (m2 (bitset-mask2 clean? 0 0))
+         (m3 (bitset-mask3 clean? 0 0))
+         (m4 (bitset-mask4 clean? 16 0))
+         (ok (and (state3-check2 st-of m2 t2 0) (state3-check3 st-of m3 i3 l3 0) (bitset-check4 clean? m4 0))))
+    (concat-lines
+      (list (pub-lit-def (cat pfx "-clean-t2")
+                         (cat "Word 3-state table " pfx "-clean, two-byte sequences: '$' clean boundary, '#' QC!=Yes/overlong, '%' mark QC=Yes.")
+                         (if ok t2 ""))
+            (list "")
+            (pub-lit-def (cat pfx "-clean-i3")
+                         (cat "Word 3-state table " pfx "-clean, three-byte index (transposed): '#' all-clean 64-CP block, else 36 + leaf slot.")
+                         i3)
+            (list "")
+            (pub-lit-def (cat pfx "-clean-l3")
+                         (cat "Word 3-state table " pfx "-clean, three-byte leaf blocks of 64 bytes ('$' clean, '#' stop, '%' mark QC=Yes).")
+                         l3)
+            (list "")
+            (state3-macros pfx up qc-doc m2 m3 m4)))))
+
+;; Source lines for starter-w4 only (4-byte planes 1-2 starter region mask; 2/3-byte handled by 3-state tables).
+(def- starter-w4-defs ((pred (fn (i64) bool))) -> (list str)
+  (let* ((m4 (bitset-mask4 pred 16 0)) (ok (bitset-check4 pred m4 0)))
+    (list "  ;; True when combining class 0 holds for every code point of the 4096-code-point region of w (planes 1 and 2)."
+          "  (defmacro starter-w4 (w)"
+          "    `(let ((r# (fxor (fxshl (fxand ,w 7) 6) (fxand (fxshr ,w 8) 63))))"
+          (cat "       (and (fx>= r# 16) (fx< r# 48) (fx> (fxand (fxshr " (num (if ok m4 0)) " (fx- r# 16)) 1) 0))))")
+          "")))
+
+;; Removes adjacent duplicates from a sorted list of integers.
+(def- dedup-sorted ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc))
+        ((and (pairp acc) (fx= (car xs) (car acc))) (dedup-sorted (cdr xs) acc))
+        (t (dedup-sorted (cdr xs) (cons (car xs) acc)))))
+
+;; Maps each distinct value in xs to its 0-based rank.
+(def- rank-map-loop ((xs (list i64)) (k i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null xs) acc (rank-map-loop (cdr xs) (fx+ k 1) (put acc (car xs) k))))
+
+;; Collects CCC values for cp..end.
+(def- collect-cccs ((ccc i64-vec) (cp i64) (end i64) (acc (list i64))) -> (list i64)
+  (if (fx>= cp end) acc (collect-cccs ccc (fx+ cp 1) end (cons (i64-vec-ref ccc cp) acc))))
+
+;; Builds the 112-byte CCC rank string for U+0300..U+036F ('#' = 0, strictly increasing for nonzero CCC).
+(def- build-ccc-0300 ((ccc i64-vec) (rm (map i64 i64)) (cp i64) (sb !strbuf)) -> str
+  (if (fx>= cp 880)
+    (strbuf-to-str sb)
+    (let ((ch (fx+ 35 (get rm (i64-vec-ref ccc cp)))))
+      (if (or (fx= ch 92) (fx> ch 126))
+        (error "gen-unicode-tables: ccc-0300 rank byte out of safe range" ch)
+        (build-ccc-0300 ccc rm (fx+ cp 1) (strbuf-push-byte! sb ch))))))
+
+;; Verifies ccc-0300 preserves zero-ness and strict ordering across all pairs in U+0300..U+036F.
+(def- verify-ccc-0300 ((ccc i64-vec) (tbl str) (i i64) (j i64)) -> bool
+  (cond
+    ((fx>= i 112) t)
+    ((fx>= j 112) (verify-ccc-0300 ccc tbl (fx+ i 1) 0))
+    (t (let ((ci (i64-vec-ref ccc (fx+ 768 i))) (cj (i64-vec-ref ccc (fx+ 768 j)))
+             (ri (byte tbl i)) (rj (byte tbl j)))
+         (if (and (eq (fx= ci 0) (fx= ri 35)) (eq (fx< ci cj) (fx< ri rj)))
+           (verify-ccc-0300 ccc tbl i (fx+ j 1))
+           (error "gen-unicode-tables: ccc-0300 order mismatch at" (list i j)))))))
+
+;; Source lines for the 112-byte ccc-0300 rank table.
+(def- ccc-0300-defs ((ccc i64-vec)) -> (list str)
+  (let* ((uniq (dedup-sorted (msort (collect-cccs ccc 768 880 nil)) nil))
+         (rm (rank-map-loop uniq 0 (map)))
+         (tbl (build-ccc-0300 ccc rm 768 (strbuf-new 112)))
+         (ok (verify-ccc-0300 ccc tbl 0 0)))
+    (append (pub-lit-def "ccc-0300"
+                         "Order-preserving CCC rank table for U+0300..U+036F ('#' = 0, strictly increasing for nonzero CCC)."
+                         (if ok tbl ""))
+            (list ""))))
+
+;; One BMP primary composition pair (a, b) -> c.
+(struct Cpair (a i64) (b i64) (c i64))
+
+;; Priority bucket (0..3) placing common scripts first in comp-tbl so they land on probe 1.
+(def- comp-prio ((a i64)) -> i64
+  (cond
+    ((fx< a 256) 0)
+    ((or (and (fx>= a 880) (fx< a 1280)) (and (fx>= a 1536) (fx< a 1792)) (and (fx>= a 12352) (fx< a 12544))) 1)
+    ((or (and (fx>= a 256) (fx< a 592)) (and (fx>= a 7680) (fx< a 8192))) 2)
+    (t 3)))
+
+;; Appends all BMP pairs owned by starter a into bucketed lists (p0, p1, p2, p3).
+(def- collect-bmp-a ((a i64) (ps (list (pair i64 i64))) (b0 (list Cpair)) (b1 (list Cpair))
+                     (b2 (list Cpair)) (b3 (list Cpair))) -> (vec (list Cpair))
+  (if (null ps)
+    (vec b0 b1 b2 b3)
+    (let* ((b (car (car ps))) (c (cdr (car ps))) (p (comp-prio a)) (e (make-cpair a b c)))
+      (if (and (fx< a 16384) (fx< b 16384))
+        (collect-bmp-a a (cdr ps)
+                       (if (fx= p 0) (cons e b0) b0) (if (fx= p 1) (cons e b1) b1)
+                       (if (fx= p 2) (cons e b2) b2) (if (fx= p 3) (cons e b3) b3))
+        (collect-bmp-a a (cdr ps) b0 b1 b2 b3)))))
+
+;; Collects all BMP composition pairs in (prio, a, b) insertion order.
+(def- collect-bmp-pairs ((comps (map i64 (list (pair i64 i64)))) (a i64) (b0 (list Cpair)) (b1 (list Cpair))
+                         (b2 (list Cpair)) (b3 (list Cpair))) -> (list Cpair)
+  (if (fx>= a 16384)
+    (append (reverse b0) (append (reverse b1) (append (reverse b2) (reverse b3))))
+    (let ((ps (get-or comps a nil)))
+      (if (null ps)
+        (collect-bmp-pairs comps (fx+ a 1) b0 b1 b2 b3)
+        (let ((bs (collect-bmp-a a ps b0 b1 b2 b3)))
+          (collect-bmp-pairs comps (fx+ a 1) (at bs 0) (at bs 1) (at bs 2) (at bs 3)))))))
+
+;; Encodes one 8-byte comp-tbl slot for BMP pair (a, b) -> c: 5-byte 6-bit key + 2/3-byte UTF-8 composite.
+(def- encode-comp-slot ((a i64) (b i64) (c i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 8))
+         ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand a 63))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr a 6) 63))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxor (fxshr a 12) (fxshl (fxand b 15) 2)))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr b 4) 63))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fx+ 48 (fxshr b 10))))
+         ((sb !strbuf) (push-utf8 sb c))
+         ((sb !strbuf) (if (fx< c 2048) (strbuf-push-byte! sb 32) sb)))
+    (strbuf-to-str sb)))
+
+;; Finds the first empty ("00000   ") slot in 2048-slot vector slots starting at h.
+(def- comp-free-slot ((slots (&vec str)) (h i64)) -> i64
+  (if (equal (at slots h) "00000   ") h (comp-free-slot slots (fxand (fx+ h 1) 2047))))
+
+;; Inserts all BMP composition pairs into the 2048-slot open-addressed table (M = 1580702487, SH = 20).
+(def- fill-comp-slots ((ps (list Cpair)) (slots (!vec str))) -> (vec str)
+  (if (null ps)
+    slots
+    (let* ((e (car ps)) (a (cpair-a e)) (b (cpair-b e)) (c (cpair-c e))
+           (h0 (fxand (fxshr (fx* (fxor (fxshl a 14) b) 1580702487) 20) 2047))
+           (h (comp-free-slot slots h0)))
+      (fill-comp-slots (cdr ps) (vec-set slots h (encode-comp-slot a b c))))))
+
+;; Concatenates all 2048 8-byte slots into one 16384-byte UTF-8 string.
+(def- join-slots ((slots (vec str)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 2048) (strbuf-to-str sb) (join-slots slots (fx+ i 1) (strbuf-push-str! sb (at slots i)))))
+
+;; Escapes backslashes in s for an Alien string literal (asserts no '"' or control byte).
+(def- escape-bs ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b 34) (fx< b 32)) (error "gen-unicode-tables: unsafe byte in comp-tbl" b))
+        ((fx= b 92) (escape-bs s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) 92)))
+        (t (escape-bs s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Simulated comp-probe lookup on raw 16384-byte table tbl for verification.
+(def- sim-comp-probe ((tbl str) (want i64) (h i64)) -> i64
+  (let* ((off (fxshl h 3)) (w (bytes-u56-at tbl off)) (k (fxand w 1099511627775)))
+    (cond
+      ((fx= k want)
+       (let ((u16 (fxshr w 40)))
+         (if (fx< (fxand u16 255) 224)
+           (fxor (fxshl (fxand u16 31) 6) (fxand (fxshr u16 8) 63))
+           (fxor (fxor (fxshl (fxand u16 15) 12) (fxshl (fxand (fxshr u16 8) 63) 6))
+                 (fxand (byte tbl (fx+ off 7)) 63)))))
+      ((fx= k 206966894640) -1)
+      (t (sim-comp-probe tbl want (fxand (fx+ h 1) 2047))))))
+
+;; Verifies every BMP composition pair round-trips through sim-comp-probe.
+(def- verify-comp-tbl ((tbl str) (ps (list Cpair))) -> bool
+  (if (null ps)
+    t
+    (let* ((e (car ps)) (a (cpair-a e)) (b (cpair-b e)) (c (cpair-c e))
+           (want (fx+ 206966894640
+                      (fxor (fxor (fxand a 63) (fxshl (fxand (fxshr a 6) 63) 8))
+                            (fxor (fxshl (fxor (fxshr a 12) (fxshl (fxand b 15) 2)) 16)
+                                  (fxor (fxshl (fxand (fxshr b 4) 63) 24) (fxshl (fxshr b 10) 32))))))
+           (h (fxand (fxshr (fx* (fxor (fxshl a 14) b) 1580702487) 20) 2047)))
+      (if (fx= (sim-comp-probe tbl want h) c)
+        (verify-comp-tbl tbl (cdr ps))
+        (error "gen-unicode-tables: comp-tbl mismatch at" (list a b c))))))
+
+;; Source lines for comp-tbl, comp-probe and comp-utf8.
+(def- comp-tbl-defs ((comps (map i64 (list (pair i64 i64))))) -> (list str)
+  (let* ((ps (collect-bmp-pairs comps 0 nil nil nil nil))
+         (slots (fill-comp-slots ps (vec-make 2048 "00000   ")))
+         (raw (join-slots slots 0 (strbuf-new 16384)))
+         (ok (and (fx= (len raw) 16384) (verify-comp-tbl raw ps)))
+         (esc (escape-bs raw 0 (len raw) (strbuf-new 16500))))
+    (append
+      (pub-lit-def "comp-tbl"
+                   "Open-addressed 2048-slot (8 bytes/slot) BMP primary composition table: 5-byte key + 2/3-byte UTF-8 composite."
+                   (if ok esc ""))
+      (list ""
+            "  ;; Linear probe in comp-tbl from slot h for packed 5-byte key want; returns (utf8_le << 2) | byte_len, or -1."
+            "  (def comp-probe ((tbl str) (want i64) (h i64)) -> i64"
+            "    (let* ((off (fxshl h 3)) (w (bytes-u56-at tbl off)) (k (fxand w 1099511627775)))"
+            "      (cond"
+            "        ((fx= k want)"
+            "         (let ((u16 (fxshr w 40)))"
+            "           (if (fx< (fxand u16 255) 224)"
+            "             (fxor (fxshl u16 2) 2)"
+            "             (fxor (fxshl (fxor u16 (fxshl (byte tbl (fx+ off 7)) 16)) 2) 3))))"
+            "        ((fx= k 206966894640) -1)"
+            "        (t (comp-probe tbl want (fxand (fx+ h 1) 2047))))))"
+            ""
+            "  ;; Packed primary composite UTF-8 ((utf8_le << 2) | len) for BMP pair (a, b) with 0 <= a, b < 16384, or -1."
+            "  (defmacro comp-utf8 (a b)"
+            "    `(let ((a# ,a) (b# ,b))"
+            "       (comp-probe (comp-tbl)"
+            "         (fx+ 206966894640"
+            "              (fxor (fxor (fxand a# 63) (fxshl (fxand (fxshr a# 6) 63) 8))"
+            "                    (fxor (fxshl (fxor (fxshr a# 12) (fxshl (fxand b# 15) 2)) 16)"
+            "                          (fxor (fxshl (fxand (fxshr b# 4) 63) 24) (fxshl (fxshr b# 10) 32)))))"
+            "         (fxand (fxshr (fx* (fxor (fxshl a# 14) b#) 1580702487) 20) 2047))))"
+            ""))))
+
+;; Verifies even/odd Latin Extended Additional pairs in lo..hi (upper(odd) = cp - 1, lower/fold(even) = cp + 1).
+(def- verify-even-odd ((cp-props Cprops) (cp i64) (hi i64)) -> bool
+  (if (fx> cp hi)
+    t
+    (let ((f (full-of cp-props cp)))
+      (if (if (fx= (fxand cp 1) 1)
+            (and (equal (full-upper f) (list (fx- cp 1))) (equal (full-lower f) (list cp))
+                 (equal (full-fold f) (list cp)))
+            (and (equal (full-lower f) (list (fx+ cp 1))) (equal (full-fold f) (list (fx+ cp 1)))
+                 (equal (full-upper f) (list cp))))
+        (verify-even-odd cp-props (fx+ cp 1) hi)
+        (error "gen-unicode-tables: U+1E00..U+1EFF even/odd case invariant broke at" cp)))))
+
+;; Verifies Greek Extended +8/-8 lowercase/uppercase pair ranges lo..hi.
+(def- verify-greek8 ((cp-props Cprops) (cp i64) (hi i64)) -> bool
+  (if (fx> cp hi)
+    t
+    (let ((fl (full-of cp-props cp)) (fu (full-of cp-props (fx+ cp 8))))
+      (if (and (equal (full-upper fl) (list (fx+ cp 8))) (equal (full-lower fu) (list cp))
+               (equal (full-fold fu) (list cp)))
+        (verify-greek8 cp-props (fx+ cp 1) hi)
+        (error "gen-unicode-tables: Greek Extended +8/-8 case invariant broke at" cp)))))
+
+;; Verifies the U+00DF, U+1E00..U+1EFF and U+1F00..U+1F6F fast-path invariants relied on by unicode_case.
+(def- verify-case-fast-invariants ((cp-props Cprops)) -> bool
+  (let ((df (full-of cp-props 223)))
+    (and (if (and (equal (full-upper df) (list 83 83)) (equal (full-fold df) (list 115 115))
+                  (equal (full-lower df) (list 223)))
+           t
+           (error "gen-unicode-tables: U+00DF special case mapping changed"))
+         (verify-even-odd cp-props 7680 7829)
+         (verify-even-odd cp-props 7840 7935)
+         (verify-greek8 cp-props 7936 7943)
+         (verify-greek8 cp-props 7952 7957)
+         (verify-greek8 cp-props 7968 7975)
+         (verify-greek8 cp-props 7984 7991)
+         (verify-greek8 cp-props 8000 8005)
+         (verify-greek8 cp-props 8032 8039))))
 
