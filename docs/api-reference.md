@@ -2766,7 +2766,7 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
   - **Signature:** `(resolve-canonical workspace raw-path)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Validate path confinement against `workspace` root, resolving all symlinks to prevent escapes, returning `(cons t clean-path)` or `(cons nil err-msg)`.
-- **[`walk-files-safe`](../lib/fs_safe.aln#L443):**
+- **[`walk-files-safe`](../lib/fs_safe.aln#L446):**
   - **Signature:** `(walk-files-safe dir workspace)`
   - **Cap:** `!fs-ro !try`
   - **Description:** Recursively traverse directory `dir` confined strictly within `workspace`, collecting regular files while safely skipping escaping symlinks, dangling symlinks, and directory loops.
