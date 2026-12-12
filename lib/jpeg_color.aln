@@ -7,7 +7,7 @@
   (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
           assemble-jpeg-image decode-420-r5-direct
-          prog-ac-r5-scan prog-render-420-r5)
+          prog-idct-r5-hw-ok? prog-ac-r5-scan prog-render-420-r5)
 
   (import result :as res)
   (import image_ops :as ops)
@@ -1088,14 +1088,74 @@
              (y1 (if (fx< y10 h) y10 h)))
         (prog-strip-ranges h (fx+ k 1) ns (if (fx< y0 y1) (cons (cons y0 y1) acc) acc)))))
 
+  ;; Probes whether R5 flt=19 mode=2 AVX2 batched IDCT is active on this host (returns nil on Wasm32/AArch64/non-AVX2).
+  ;; Uses the exact production call shape of prog-render-420-strip (bw=1, ny=1, 64B dst, 128B coef, 192B qzz).
+  (def prog-idct-r5-hw-ok? () -> bool
+    (let* ((c (ops/freeze-u8-local (u8-vec-set (u8-vec-make 128 0) 0 8)))
+           (q (build-prog-qzz-u8 (i64-vec-make 64 1)))
+           ((out !u8-vec) (u8-vec-png-unfilter-row 19 2 (u8-vec-make 64 0) 1 c 0 q 0 1)))
+      (and (fx= (u8-vec-ref out 0) 129) (fx= (u8-vec-ref out 63) 129))))
+
+  ;; Sign-extends unsigned 16-bit lane u into signed [-32768, 32767].
+  (def- u16->s16 ((u i64)) -> i64
+    (if (fx>= u 32768) (fx- u 65536) u))
+
+  ;; True iff dequantized product u16->s16(u) * q fits exact AVX2 16-bit IDCT range [-1024, 1023] (zero vpmullw wrap).
+  (def- prog-coef-ok? ((u i64) (q i64)) -> bool
+    (if (fx= u 0)
+      t
+      (let ((p (fx* (u16->s16 u) q)))
+        (and (fx>= p -1024) (fx<= p 1023)))))
+
+  ;; Checks AC pairs k = 2, 4, ..., 62 of one 128-byte block; if any AC is nonzero, enforces [-1024, 1023] on all coeffs.
+  (def- prog-blk-ac-safe? ((c u8-vec) (qt i64-vec) (base i64) (k i64) (has-ac bool)) -> bool
+    (if (fx>= k 64)
+      (if has-ac
+        (prog-coef-ok? (fxand (u8-vec-u32-at c base) 65535) (i64-vec-ref qt 0))
+        t)
+      (let ((w (u8-vec-u32-at c (fx+ base (fxshl k 1)))))
+        (cond
+          ((fx= w 0) (prog-blk-ac-safe? c qt base (fx+ k 2) has-ac))
+          ((and (prog-coef-ok? (fxand w 65535) (i64-vec-ref qt k))
+                (prog-coef-ok? (fxshr w 16) (i64-vec-ref qt (fx+ k 1))))
+           (prog-blk-ac-safe? c qt base (fx+ k 2) t))
+          (t nil)))))
+
+  ;; Verifies every non-DC-only block in coefficient plane c[0..nblks) fits exact AVX2 16-bit dequant+IDCT bounds.
+  (def- prog-plane-safe? ((c u8-vec) (qt i64-vec) (bi i64) (nblks i64)) -> bool
+    (if (fx>= bi nblks)
+      t
+      (let* ((base (fxshl bi 7))
+             (ac1 (fxshr (u8-vec-u32-at c base) 16)))
+        (cond
+          ((and (fx= ac1 0) (prog-blk-ac-safe? c qt base 2 nil))
+           (prog-plane-safe? c qt (fx+ bi 1) nblks))
+          ((and (not (fx= ac1 0))
+                (prog-coef-ok? ac1 (i64-vec-ref qt 1))
+                (prog-blk-ac-safe? c qt base 2 t))
+           (prog-plane-safe? c qt (fx+ bi 1) nblks))
+          (t nil)))))
+
   ;; Renders full 4:2:0 progressive YCbCr image to RGB24 u8-vec using batched AVX2 IDCT (flt=19 m=2) + AVX2 flt=10.
-  ;; Returns empty u8-vec if DQT values exceed s16 range or dimensions fail exact 4:2:0 cw==(w+1)>>1 invariant.
+  ;; Returns empty u8-vec if HW IDCT is unavailable, dims exceed leaf bounds, or any dequantized block exceeds s16 IDCT range.
   (def prog-render-420-r5 ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                            (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
                            (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
-    (if (or (not (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))
+    (if (or (fx< w 1) (fx< h 1)
+            (fx< bw0 1) (fx> bw0 4096) (fx< bh0 1) (fx> bh0 4096)
+            (fx< bw1 1) (fx> bw1 4096) (fx< bh1 1) (fx> bh1 4096)
+            (fx> w (fxshl bw0 3)) (fx> h (fxshl bh0 3))
+            (fx> (fxshr (fx+ h 1) 1) (fxshl bh1 3))
+            (not (fx= (fxshl bw1 3) (fxshr (fx+ w 1) 1)))
+            (fx< (u8-vec-len c0) (fxshl (fx* bw0 bh0) 7))
+            (fx< (u8-vec-len c1) (fxshl (fx* bw1 bh1) 7))
+            (fx< (u8-vec-len c2) (fxshl (fx* bw1 bh1) 7))
             (not (qtab-s16-ok? qt0 0)) (not (qtab-s16-ok? qt1 0)) (not (qtab-s16-ok? qt2 0))
-            (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes)))
+            (fx> (fx* (fx* w h) 3) (ops/max-u8-vec-bytes))
+            (not (prog-idct-r5-hw-ok?))
+            (not (prog-plane-safe? c0 qt0 0 (fx* bw0 bh0)))
+            (not (prog-plane-safe? c1 qt1 0 (fx* bw1 bh1)))
+            (not (prog-plane-safe? c2 qt2 0 (fx* bw1 bh1))))
       (u8-vec-make 0 0)
       (let ((q0 (build-prog-qzz-u8 qt0)) (q1 (build-prog-qzz-u8 qt1)) (q2 (build-prog-qzz-u8 qt2)))
         (if (fx>= (fx* w h) 4194304)
