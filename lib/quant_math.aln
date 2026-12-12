@@ -3,9 +3,9 @@
 ;;; exp and log follow the fdlibm argument reductions and minimax coefficients (Copyright (C) 1993 by Sun
 ;;; Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. Permission to
 ;;; use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved.),
-;;; so both stay below one ulp. Binary scaling uses exact power-of-two products instead of exponent-bit edits and the
-;;; log reduction uses exact comparisons, so every result is bit-identical across -O1, -O2, GC heap sizes and the
-;;; x86-64 and AArch64 backends. Every function is total: NaN propagates and no input raises. Exported entrypoints
+;;; so both stay below one ulp. Binary scaling and normal-range log reduction use O(1) IEEE-754 u64 exponent-bit
+;;; manipulation with cold subnormal fallbacks, keeping every result bit-identical across -O1, -O2, GC heap sizes
+;;; and the x86-64 and AArch64 backends. Every function is total: NaN propagates and no input raises. Exported entrypoints
 ;;; inline fast paths directly so private qk-* kernels keep the unboxed internal calling convention without tail-call taint.
 (module quant_math
   (export finite? abs-f min-f max-f clamp-f inf nan scale2 exp log log1p veltkamp-hi trunc-int)

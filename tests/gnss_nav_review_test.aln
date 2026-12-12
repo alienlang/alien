@@ -65,9 +65,37 @@
                    (f64< (f64- g 9.7984884166413) 1.0e-13) (f64< (f64- 9.7984884166413 g) 1.0e-13))
             (cat "CONSTANTS_OK " (str s) " " (str g)) (cat "CONSTANTS_FAIL " (str s) " " (str g)))))))))
 
+;; Valid 15-lane orbital payload for constructing 3-slot GnssOrbit forgery probes.
+(def- valid-orbit-lanes () -> f64-vec
+  (fv 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8.0e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0))
+
+;; Rejects every 3-slot GnssOrbit forgery: non-f64-vec lanes, wrong length, NaN lane, and non-f64 cis.
+(def orbit-slot-forgeries () -> str
+  (let* ((tag (car (parse-lisp "__struct_gnss_ephem/gnssorbit")))
+         (v15 (valid-orbit-lanes)) (nan (f64/ 0.0 0.0))
+         (bad-str (vec tag "not-a-vec" 0.0))
+         (bad-vec (vec tag (vec 5150.0 0.015) 0.0))
+         (bad-short (vec tag (f64-vec-make 14 0.0) 0.0))
+         (bad-long (vec tag (f64-vec-make 16 0.0) 0.0))
+         (bad-nan0 (vec tag (f64-vec-set v15 0 nan) 0.0))
+         (bad-nan14 (vec tag (f64-vec-set v15 14 nan) 0.0))
+         (bad-cis-sym (vec tag v15 'bad))
+         (bad-cis-int (vec tag v15 1))
+         (ok (and (equal (reject-orbit bad-str) "REJECTED")
+                  (equal (reject-orbit bad-vec) "REJECTED")
+                  (equal (reject-orbit bad-short) "REJECTED")
+                  (equal (reject-orbit bad-long) "REJECTED")
+                  (equal (reject-orbit bad-nan0) "REJECTED")
+                  (equal (reject-orbit bad-nan14) "REJECTED")
+                  (equal (reject-orbit bad-cis-sym) "REJECTED")
+                  (equal (reject-orbit bad-cis-int) "REJECTED"))))
+    (if ok "SLOTS_REJECTED" "SLOTS_ACCEPTED")))
+
 ;; Emits a single exact transcript once all the independent regression checks pass.
 (def main () -> str
-  (let* ((one (boxed-first)) (last (boxed-last)) (p (tiny-pivot)) (m (tiny-mean)) (c (constants))
-         (ok (and (equal one "REJECTED") (equal last "REJECTED") (equal (sub p 0 8) "PIVOT_OK")
-                  (equal (sub m 0 7) "MEAN_OK") (equal (sub c 0 12) "CONSTANTS_OK"))))
-    (cat (if ok "ALL_TESTS_PASSED gnss_nav_review " "GNSS_REVIEW_FAIL ") one " " last " " p " " m " " c)))
+  (let* ((one (boxed-first)) (last (boxed-last)) (slots (orbit-slot-forgeries))
+         (p (tiny-pivot)) (m (tiny-mean)) (c (constants))
+         (ok (and (equal one "REJECTED") (equal last "REJECTED") (equal slots "SLOTS_REJECTED")
+                  (equal (sub p 0 8) "PIVOT_OK") (equal (sub m 0 7) "MEAN_OK")
+                  (equal (sub c 0 12) "CONSTANTS_OK"))))
+    (cat (if ok "ALL_TESTS_PASSED gnss_nav_review " "GNSS_REVIEW_FAIL ") one " " last " " slots " " p " " m " " c)))

@@ -120,12 +120,19 @@
       (61 (r/err-p (ins/gnss-eskf-track s a 0.0 0.0 q (car (parse-lisp "((0 . fix) . broken)")) l)))
       (62 (r/err-p (ins/gnss-eskf-track s (f64-vec-make 70 0.01) 0.0 0.0 q nil (vec '__struct_gnss_ephem/gnsslimits 3 225))))
       (63 (r/err-p (ins/gnss-eskf-init 9 (fixture-nominal f) (fixture-cov f) (vec '__struct_gnss_ephem/gnsslimits 9 80))))
-      (64 (r/err-p (ep/gnss-sat-ecef
-            (car (parse-lisp "#(__struct_gnss_ephem/gnssorbit malformed 0.015 0.0 0.1 0.0 0.0 1.0 -8e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0 0.0)"))
-            (fixture-clock f) 0.1)))
-      (t (r/err-p (ep/gnss-sat-ecef
-           (vec-set (car (parse-lisp "#(__struct_gnss_ephem/gnssorbit 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0 0.0)")) 16 w)
-           (fixture-clock f) 0.1))))))
+      (64 (let ((tag (car (parse-lisp "__struct_gnss_ephem/gnssorbit")))
+                (v15 (fv 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8.0e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0)))
+            (and (r/err-p (ep/gnss-sat-ecef (vec tag "bad" 0.0) (fixture-clock f) 0.1))
+                 (r/err-p (ep/gnss-sat-ecef (vec tag (vec 5150.0 0.015) 0.0) (fixture-clock f) 0.1))
+                 (r/err-p (ep/gnss-sat-ecef (vec tag (f64-vec-make 14 0.0) 0.0) (fixture-clock f) 0.1))
+                 (r/err-p (ep/gnss-sat-ecef (vec tag (f64-vec-set v15 0 (f64/ 0.0 0.0)) 0.0) (fixture-clock f) 0.1)))))
+      (t (let ((tag (car (parse-lisp "__struct_gnss_ephem/gnssorbit")))
+               (v15 (fv 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8.0e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (and (r/err-p (ep/gnss-sat-ecef (vec tag v15 'bad) (fixture-clock f) 0.1))
+                (r/err-p (ep/gnss-sat-ecef (vec tag v15 w) (fixture-clock f) 0.1))
+                (r/err-p (ep/gnss-sat-ecef
+                  (vec-set (car (parse-lisp "#(__struct_gnss_ephem/gnssorbit 5150.0 0.015 0.0 0.1 0.0 0.0 1.0 -8e-9 0.9 0.0 0.0 0.0 0.0 0.0 0.0 0.0)")) 16 w)
+                  (fixture-clock f) 0.1))))))))
 
 ;; Exercises each of 66 cases 800 times, with deterministic perturbations and wide-int cycling.
 (def- trials ((i i64) (seed i64) (f Fixture)) -> str

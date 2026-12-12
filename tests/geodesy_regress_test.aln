@@ -149,9 +149,37 @@
        (not (neg-zero? (e/geo-atan2 1.0e-320 1.0e300)))
        (not (neg-zero? (e/geo-atan 0.0)))))
 
+;; C99 atan2(±Inf, ±Inf) regression covering both exported geo-atan2 and the geo-atan2-m template (H1).
+(def atan2-inf-quadrants () -> bool
+  (let* ((pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         (q1 0.7853981633974483) (q2 2.356194490192345))
+    (and (f64= (e/geo-atan2 pinf ninf) q2)
+         (f64= (e/geo-atan2 ninf ninf) (f64- 0.0 q2))
+         (f64= (e/geo-atan2 pinf pinf) q1)
+         (f64= (e/geo-atan2 ninf pinf) (f64- 0.0 q1))
+         (f64= (e/geo-atan2-m pinf ninf atan-pos-r) q2)
+         (f64= (e/geo-atan2-m ninf ninf atan-pos-r) (f64- 0.0 q2)))))
+
+;; Ellipsoid axis range boundary [1e-100, 1e100] regression (M1).
+(def ellipsoid-axis-bounds () -> bool
+  (and (r/ok-p (e/geo-ellipsoid 9.99999e99 0.0))
+       (r/ok-p (e/geo-ellipsoid 1.0e100 0.0))
+       (r/ok-p (e/geo-ellipsoid 1.0e-100 0.0))
+       (r/err-p (e/geo-ellipsoid 1.000001e100 0.0))
+       (r/err-p (e/geo-ellipsoid 9.99999e-101 0.0))))
+
+;; Signed-zero preservation for geo-sincosd(-0.0) and geo-sincosd-m(-0.0, 0), keeping sin(-180) = +0.0 (L1).
+(def sincosd-signed-zero () -> bool
+  (bind ((s0 f64) (c0 f64)) (e/geo-sincosd -0.0)
+    (bind ((s1 f64) (c1 f64)) (e/geo-sincosd -180.0)
+      (and (neg-zero? s0) (f64= c0 1.0)
+           (neg-zero? (e/geo-sincosd-m -0.0 0))
+           (f64= s1 0.0) (not (neg-zero? s1)) (f64= c1 -1.0)))))
+
 ;; Require every regression and expose each check separately for baseline replay.
 (def main () -> str
   (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (prolate-near-symmetric) (webmerc-corners)
-           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval) (atan2-signed-zero))
+           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval) (atan2-signed-zero)
+           (atan2-inf-quadrants) (ellipsoid-axis-bounds) (sincosd-signed-zero))
     "GEODESY_REVIEW_OK ALL_TESTS_PASSED"
     (error "geodesy review regression failed")))
