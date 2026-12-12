@@ -726,6 +726,7 @@ static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, i
                                             : (use_v4 ? g_scale8.fn_add_f32_v4 : g_scale8.fn_add_f32);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
+        rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CUDA");
         snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE launch failed: %d", (int)r);
         return false;
@@ -1644,6 +1645,7 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         void *params[6] = { &oa->dev_ptr, &la->dev_ptr, &ob->dev_ptr, &lb->dev_ptr, &urows, &ud };
         CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
+            rt_cgraph_mark_failed(st);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "RING_ATTN_MERGE launch failed: %d", (int)r);
             return -1;
@@ -1689,6 +1691,7 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         CUresult r = st->cu.cuLaunchKernel(g_scale8.fn_lse_to_norm, gx, 1u, 1u, 256u, 1u, 1u, 0u,
                                            st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
+            rt_cgraph_mark_failed(st);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "RING_ATTN_LSE_TO_NORM launch failed: %d", (int)r);
             return -1;
@@ -1753,12 +1756,13 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
             snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ: element count overflow");
             return -1;
         }
-        uint64_t gx64 = (total + 255ULL) / 256ULL;
+        uint64_t gx64 = (total - 1ULL) / 256ULL + 1ULL;
         unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
         void *params[9] = { &sslot->dev_ptr, &dslot->dev_ptr, &ubh, &uss, &usd, &uso, &udo, &usc, &udw };
         CUresult r = st->cu.cuLaunchKernel(g_scale8.fn_slice_seq, gx, 1u, 1u, 256u, 1u, 1u, 0u,
                                            st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
+            rt_cgraph_mark_failed(st);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "RING_ATTN_SLICE_SEQ launch failed: %d", (int)r);
             return -1;

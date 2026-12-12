@@ -2525,6 +2525,249 @@ static void det_bwd_guard_cases(RtState *st) {
     st->deterministic = saved_det;
 }
 
+static unsigned r687_tmap_calls;
+static CUresult r687_stub_tmap_encode(
+    void *out, int dt, uint32_t rank, void *ptr,
+    const uint64_t *gdim, const uint64_t *gstr, const uint32_t *box,
+    const uint32_t *estr, int interleave, int swizzle, int l2, int oob
+) {
+    (void)out; (void)dt; (void)rank; (void)ptr; (void)gdim; (void)gstr;
+    (void)box; (void)estr; (void)interleave; (void)swizzle; (void)l2; (void)oob;
+    ++r687_tmap_calls;
+    return CUDA_SUCCESS;
+}
+
+static unsigned r687_launch_ex_calls;
+static CUresult r687_stub_launch_ex(
+    const RtFa4Cg2LaunchConfig *cfg, CUfunction fn, void **params, void **extra
+) {
+    (void)cfg; (void)fn; (void)params; (void)extra;
+    ++r687_launch_ex_calls;
+    return CUDA_SUCCESS;
+}
+
+static int r687_last_heur_req_p16, r687_last_heur_req_p;
+static int r687_heur_overflow_mode;
+static cublasStatus_t r687_stub_heur(
+    RtLtHandle h, RtLtOp op, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d,
+    RtLtPreference pref, int req, RtLtHeuristic *out, int *cnt
+) {
+    (void)h; (void)op; (void)a; (void)b; (void)c; (void)d;
+    bool is_p16 = (pref == (RtLtPreference)(uintptr_t)0x16);
+    if (is_p16) r687_last_heur_req_p16 = req;
+    else r687_last_heur_req_p = req;
+    int base = is_p16 ? 100 : 200;
+    for (int i = 0; i < req; ++i) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].algo.data[0] = (uint64_t)(base + i);
+        out[i].state = CUBLAS_STATUS_SUCCESS;
+        out[i].workspace_size = (size_t)(i == 0 ? 4096 : 0);
+    }
+    *cnt = r687_heur_overflow_mode ? (req + 100) : req;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t r687_stub_op_set(RtLtOp op, RtLtOpAttr attr, const void *buf, size_t sz) {
+    (void)op; (void)attr; (void)buf; (void)sz;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+/* Regressions for Blackwell 21a810f286 (FA4 CG2/B256/BWD nwork & TMA overflow, 64-cand BF16
+ * cuBLASLt heuristics, deterministic hot-tune has_det_algo & cgraph no-alloc, short sm_arch,
+ * and scale8 cgraph-failure marking). */
+static void blackwell_21a810_guard_cases(RtState *st) {
+    /* 1. FA4 nwork overflow & wraparound bypass (previously signed int64 UB wrapping to 16). */
+    int64_t nw = -1;
+    CHECK(!rt_fa4_checked_nwork(1369877, 841925761, 8192, 512, &nw));
+    CHECK(!rt_fa4_checked_nwork(1369877, 841925761, 8192, 256, &nw));
+    CHECK(!rt_fa4_checked_nwork(1369877, 841925761, 8192, 128, &nw));
+    CHECK(!rt_fa4_checked_nwork(1, 0x40000000, 512, 512, &nw));
+    CHECK(rt_fa4_checked_nwork(1, 0x3FFFFFFF, 512, 512, &nw) && nw == 0x3FFFFFFFLL);
+    CHECK(rt_fa4_checked_nwork(2, 4, 1024, 512, &nw) && nw == 16);
+
+    /* 2. FA4 TMA b_stride uint64 wraparound (h=2^30, seq=2^26 -> b_stride=0 < 2^40) & bh > INT32_MAX. */
+    RtFa4TensorMap tm;
+    memset(&tm, 0, sizeof(tm));
+    r687_tmap_calls = 0;
+    CHECK(!rt_fa4_cg2_encode_half_tmap(r687_stub_tmap_encode, &tm, (CUdeviceptr)256, 1, 1 << 30, 1 << 26, 1, 128u, 0));
+    CHECK(!rt_fa4_cg2_encode_half_tmap(r687_stub_tmap_encode, &tm, (CUdeviceptr)256, 65536, 65536, 128, 0, 128u, 0));
+    CHECK(!rt_fa4_cg2_encode_half_tmap(r687_stub_tmap_encode, NULL, (CUdeviceptr)256, 1, 1, 128, 0, 128u, 0));
+    CHECK(!rt_fa4_cg2_encode_half_tmap(r687_stub_tmap_encode, &tm, (CUdeviceptr)256, 1, 1, 128, 0, 0u, 0));
+    CHECK(r687_tmap_calls == 0);
+    CHECK(rt_fa4_cg2_encode_half_tmap(r687_stub_tmap_encode, &tm, (CUdeviceptr)256, 2, 8, 512, 1, 128u, 0));
+    CHECK(r687_tmap_calls == 1);
+
+    RtFlashFa4State fake_fs;
+    memset(&fake_fs, 0, sizeof(fake_fs));
+    fake_fs.tried = true;
+    fake_fs.ready = true;
+    fake_fs.bwd_ready = true;
+    fake_fs.cg2_ready = true;
+    fake_fs.num_sms = 152;
+    fake_fs.fn_tmap_encode = r687_stub_tmap_encode;
+    fake_fs.fn_launch_ex = r687_stub_launch_ex;
+    r687_tmap_calls = 0;
+    CHECK(!rt_fa4_encode_bf16_tmap(&fake_fs, &tm, (CUdeviceptr)256, 1, 1 << 30, 1 << 26, 1));
+    CHECK(!rt_fa4_encode_f32_dq_tmap(&fake_fs, &tm, (CUdeviceptr)256, 1, 1 << 29, 1 << 26, 1));
+    CHECK(!rt_fa4_encode_fp8_tmap(&fake_fs, &tm, (CUdeviceptr)256, 65536, 65536, 128));
+    CHECK(r687_tmap_calls == 0);
+
+    /* rt_fa4_cg2_enabled must reject non-positive nwork_clusters even when ALIEN_ML_FA4_CG2=1. */
+    const char *prev_cg2 = getenv("ALIEN_ML_FA4_CG2");
+    char saved_cg2[32] = {0};
+    if (prev_cg2) snprintf(saved_cg2, sizeof(saved_cg2), "%s", prev_cg2);
+    CHECK(setenv("ALIEN_ML_FA4_CG2", "1", 1) == 0);
+    CHECK(!rt_fa4_cg2_enabled(256, 0));
+    CHECK(!rt_fa4_cg2_enabled(512, -4));
+    CHECK(rt_fa4_cg2_enabled(256, 1));
+    if (prev_cg2) (void)setenv("ALIEN_ML_FA4_CG2", saved_cg2, 1);
+    else (void)unsetenv("ALIEN_ML_FA4_CG2");
+
+    /* Live dispatcher calls with synthetic ready FA4 state: overflow, NULL output, misaligned lse/norm/delta. */
+    RtFlashB128State fake_bs;
+    memset(&fake_bs, 0, sizeof(fake_bs));
+    fake_bs.fa4_state = &fake_fs;
+    void *saved_b128 = st->flash_b128_state;
+    bool saved_mock = st->cu.is_mock;
+    st->flash_b128_state = &fake_bs;
+    st->cu.is_mock = false;
+    r687_tmap_calls = 0;
+    r687_launch_ex_calls = 0;
+    CHECK(rt_fa4_sm100_try_bf16_fwd(st, 256, 512, 768, 1024, 1280, 1536,
+                                    1369877, 841925761, 1, 8192, 128, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_bf16_fwd(st, 256, 512, 768, 0, 1280, 0,
+                                    1, 8, 8, 512, 512, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_bf16_fwd(st, 256, 512, 768, 1024, 258, 0,
+                                    1, 8, 8, 512, 512, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_fp8_fwd(st, 256, 512, 768, 1024, 1280,
+                                   1369877, 841925761, 1, 8192, 128, 128, 0.0883883476f, 1.0f, 1,
+                                   code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_fp8_fwd(st, 256, 512, 768, 0, 1280,
+                                   1, 8, 8, 512, 512, 128, 0.0883883476f, 1.0f, 1,
+                                   code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_bf16_bwd(st, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304,
+                                    1369877, 841925761, 1, 512, 8192, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_bf16_bwd(st, 256, 512, 768, 1024, 0, 1536, 1792, 2048, 2304,
+                                    1, 8, 8, 512, 512, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(rt_fa4_sm100_try_bf16_bwd(st, 256, 512, 768, 1024, 1282, 1536, 1792, 2048, 2304,
+                                    1, 8, 8, 512, 512, 128, 0.0883883476f, 1, 0,
+                                    code, message, sizeof(message)) == 0);
+    CHECK(r687_tmap_calls == 0 && r687_launch_ex_calls == 0);
+    st->flash_b128_state = saved_b128;
+    st->cu.is_mock = saved_mock;
+
+    /* 3. cuBLASLt 64-candidate BF16/FP16 heuristics (no 32-cand truncation) + cnt clamping. */
+    struct RtCublasLt mock_lt;
+    memset(&mock_lt, 0, sizeof(mock_lt));
+    mock_lt.handle = (RtLtHandle)(uintptr_t)0x1;
+    mock_lt.pref = (RtLtPreference)(uintptr_t)0x32;
+    mock_lt.pref16 = (RtLtPreference)(uintptr_t)0x16;
+    mock_lt.heuristic = r687_stub_heur;
+    mock_lt.op_set = r687_stub_op_set;
+    RtLtEntry bf_entry;
+    memset(&bf_entry, 0, sizeof(bf_entry));
+    bf_entry.key.m = 128; bf_entry.key.n = 128; bf_entry.key.k = 128;
+    bf_entry.key.dtype = DT_BF16;
+    bf_entry.key.ep = RT_LT_NONE;
+    RtLtHeuristic cands[RT_LT_PLAIN_CANDIDATES];
+    int got_cnt = 0;
+    r687_last_heur_req_p16 = 0;
+    r687_last_heur_req_p = 0;
+    r687_heur_overflow_mode = 0;
+    CHECK(rt_lt_heuristics(&mock_lt, &bf_entry, cands, RT_LT_PLAIN_CANDIDATES, &got_cnt) == CUBLAS_STATUS_SUCCESS);
+    CHECK(got_cnt == RT_LT_PLAIN_CANDIDATES && r687_last_heur_req_p16 == 48 && r687_last_heur_req_p == 64);
+    r687_heur_overflow_mode = 1;
+    CHECK(rt_lt_heuristics(&mock_lt, &bf_entry, cands, RT_LT_PLAIN_CANDIDATES, &got_cnt) == CUBLAS_STATUS_SUCCESS);
+    CHECK(got_cnt == RT_LT_PLAIN_CANDIDATES);
+    r687_heur_overflow_mode = 0;
+
+    /* 4. rt_lt_maybe_tune_hot must populate det_algo / has_det_algo on cold-bucket entries,
+     * and rt_cublaslt_tune_pending_for_cgraph must not allocate scratch under SET_DETERMINISTIC 1. */
+    struct RtCublasLt *saved_lt = st->cublaslt;
+    bool saved_det = st->deterministic;
+    st->cublaslt = &mock_lt;
+    st->deterministic = false;
+    RtLtStreamBufs dummy_bufs;
+    memset(&dummy_bufs, 0, sizeof(dummy_bufs));
+    bf_entry.op = (RtLtOp)(uintptr_t)0x2;
+    bf_entry.used = 1;
+    mock_lt.clock = 1;
+    bf_entry.tune_done = false;
+    bf_entry.has_det_algo = false;
+    CHECK(rt_lt_maybe_tune_hot(st, &dummy_bufs, &bf_entry, true, NULL, NULL, NULL, NULL, NULL,
+                               code, message, sizeof(message)));
+    CHECK(bf_entry.has_det_algo && bf_entry.det_algo.data[0] == 100u && bf_entry.det_workspace_size == 4096u);
+
+    mock_lt.entries[0] = bf_entry;
+    mock_lt.entries[0].key.m = 2048; mock_lt.entries[0].key.n = 2048; mock_lt.entries[0].key.k = 2048;
+    mock_lt.entries[0].key.lda = 2048; mock_lt.entries[0].key.ldb = 2048; mock_lt.entries[0].key.ldc = 2048;
+    mock_lt.entries[0].tune_done = false;
+    mock_lt.entries[0].det_workspace_size = 0;
+    mock_lt.entries[0].workspace_size = 0;
+    uint64_t prev_scratch_allocs = st->lt_tune_scratch_allocs;
+    st->deterministic = true;
+    st->cu.is_mock = false;
+    CHECK(rt_cublaslt_tune_pending_for_cgraph(st));
+    CHECK(st->lt_tune_scratch_allocs == prev_scratch_allocs);
+    st->cu.is_mock = saved_mock;
+    st->deterministic = saved_det;
+    st->cublaslt = saved_lt;
+
+    /* 5. Short st->sm_arch must not read past NUL in rt_cuda_flash_prepare. */
+    RtState *short_st = (RtState *)calloc(1, sizeof(*short_st));
+    CHECK(short_st != NULL);
+    if (short_st) {
+        short_st->is_cuda = true;
+        short_st->cu.loaded = true;
+        short_st->cu.is_mock = false;
+        short_st->sm_arch[0] = '\0';
+        code[0] = message[0] = '\0';
+        CHECK(!rt_cuda_flash_prepare(short_st, code, message, sizeof(message)));
+        CHECK(strcmp(code, "ERR_UNSUPPORTED") == 0);
+        free(short_st);
+    }
+
+    /* 6. rt_cuda_8gpu_scale launch failure during CUDA Graph capture must mark capture failed. */
+    uint64_t s_oa = allocate(st, DT_F32, 64), s_la = allocate(st, DT_F32, 4);
+    uint64_t s_ob = allocate(st, DT_F32, 64), s_lb = allocate(st, DT_F32, 4);
+    uint64_t s_nm = allocate(st, DT_F32, 8);
+    char scmd[256], spay[64];
+    const char *scale_cmds[4];
+    char c0[128], c1[128], c2[128], c3[128];
+    snprintf(c0, sizeof(c0), "SCALE8_ADD_INPLACE %llu %llu 16", (unsigned long long)s_oa, (unsigned long long)s_ob);
+    snprintf(c1, sizeof(c1), "RING_ATTN_MERGE %llu %llu %llu %llu 4 16",
+             (unsigned long long)s_oa, (unsigned long long)s_la, (unsigned long long)s_ob, (unsigned long long)s_lb);
+    snprintf(c2, sizeof(c2), "RING_ATTN_LSE_TO_NORM %llu %llu 4 0",
+             (unsigned long long)s_la, (unsigned long long)s_nm);
+    snprintf(c3, sizeof(c3), "RING_ATTN_SLICE_SEQ %llu %llu 1 4 4 0 0 4 16",
+             (unsigned long long)s_oa, (unsigned long long)s_ob);
+    scale_cmds[0] = c0; scale_cmds[1] = c1; scale_cmds[2] = c2; scale_cmds[3] = c3;
+    CHECK(rt_scale8_ensure_mod(st, code, message, sizeof(message)));
+    for (int ci = 0; ci < 4; ++ci) {
+        CHECK(rt_cgraph_begin(st, code, message, sizeof(message)));
+        snprintf(scmd, sizeof(scmd), "REQ 1 %s", scale_cmds[ci]);
+        char *stoks[32], *ssave = NULL;
+        int sn = 0;
+        for (char *p = strtok_r(scmd, " ", &ssave); p && sn < 32; p = strtok_r(NULL, " ", &ssave))
+            stoks[sn++] = p;
+        fail_on = launches + 1;
+        CHECK(rt_cuda_8gpu_scale_try_dispatch(st, stoks[2], stoks, sn, spay, sizeof(spay),
+                                              code, message, sizeof(message)) == -1);
+        fail_on = 0;
+        int sgid = rt_cgraph_end(st, code, message, sizeof(message));
+        CHECK(sgid == -1 && !st->cu.is_capturing && !st->poisoned);
+        if (sgid > 0) CHECK(rt_cgraph_discard(st, rt_cgraph_lookup_slot(st, sgid)));
+    }
+    const uint64_t stemps[] = {s_oa, s_la, s_ob, s_lb, s_nm};
+    for (size_t i = 0; i < sizeof(stemps) / sizeof(stemps[0]); ++i)
+        rt_free_slot_idx(st, rt_handle_slot(stemps[i]));
+}
+
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -2549,6 +2792,7 @@ static void mock_cases(RtState *st) {
     r327_paged_and_xform_cases(st);
     pretrain_optim_safetensors_cases(st);
     det_bwd_guard_cases(st);
+    blackwell_21a810_guard_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 

@@ -23,6 +23,9 @@
 (import ml.cuda_sampling :as csmp)
 (import ml.cuda_streams :as cstr)
 (import ml.cuda_xform_ops :as cxf)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.ring_attn_8gpu :as ra)
+(import ml.cp_train_8gpu :as cp)
 
 ;; Asserts cond is true or raises a labeled failure.
 (def- assert-true ((label str) (ok bool)) -> bool
@@ -99,6 +102,14 @@
                               ((equal e1 "2") (cat "OK " rid " bogus\n"))
                               (t (cat "OK " rid " 1.2.3\n"))))
                       (_w (unix-write-bounded cfd resp 5000)))
+                 (mock-serve-loop cfd)))
+              ((or (equal verb "SCALE8_PREPARE") (equal verb "FLASH_ATTN_PREPARE")
+                   (equal verb "EVENT_FREE") (equal verb "SYNC"))
+               (let ((_w (unix-write-bounded cfd (cat "OK " rid "\n") 5000)))
+                 (mock-serve-loop cfd)))
+              ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP")
+                   (equal verb "ALLOC") (equal verb "FILL") (equal verb "EVENT_CREATE"))
+               (let ((_w (unix-write-bounded cfd (cat "OK " rid " 7\n") 5000)))
                  (mock-serve-loop cfd)))
               (t
                (let ((_w (unix-write-bounded cfd (cat "ERR " rid " " verb " ERR_UNSUPPORTED mock\n") 5000)))
@@ -394,6 +405,63 @@
     (assert-handles! "after test-other-cuda-wrappers!" sess-sock 0)
     (print "  [PASS] cuda_quant_w4_turbo, cuda_sampling, cuda_streams, cuda_xform_ops")))
 
+;; Asserts thunk raises under xa-try and returns the error payload.
+(def- assert-raises! ((label str) (f (fn () any (!io !fs !net !try)))) -> str (!io !fs !net !try)
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'err)
+      (str (at r 1))
+      (error (cat "FAIL [" label "]: expected raise, got " (format-sexp r))))))
+
+;; Verifies Ring-Attention and CP training wrappers reject invalid rank/world/shape before division
+;; and that ring-attn-with-io creates an isolated zero-copy view without mutating the original state.
+(def- test-ring-cp-guards! ((sess rt/RtSession) (mock-sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bad-cfg-s0 (ra/make-ringattncfg 1 4 2 0 64 t 0.125))
+         (bad-cfg-gqa (ra/make-ringattncfg 1 5 2 16 64 t 0.125))
+         (ok-cfg (ra/make-ringattncfg 1 4 2 16 64 t 0.125))
+         (ok-cfg-f32 (ra/make-ringattncfg 1 4 2 16 64 nil 0.125)))
+    (assert-raises! "ring-attn-new! world=0" (lambda () (ra/ring-attn-new! sess 0 0 0 ok-cfg nil)))
+    (assert-raises! "ring-attn-new! rank<0" (lambda () (ra/ring-attn-new! sess 0 -1 2 ok-cfg nil)))
+    (assert-raises! "ring-attn-new! rank>=world" (lambda () (ra/ring-attn-new! sess 0 2 2 ok-cfg nil)))
+    (assert-raises! "ring-attn-new! seq=0" (lambda () (ra/ring-attn-new! sess 0 0 2 bad-cfg-s0 nil)))
+    (assert-raises! "ring-attn-new! hq%hkv!=0" (lambda () (ra/ring-attn-new! sess 0 0 2 bad-cfg-gqa nil)))
+    (assert-raises! "split-zigzag! world=0"
+                    (lambda () (ra/ring-attn-split-zigzag! sess 1 2 3 1 4 16 64 0 0)))
+    (assert-raises! "split-zigzag! rank>=world"
+                    (lambda () (ra/ring-attn-split-zigzag! sess 1 2 3 1 4 16 64 2 2)))
+    (assert-raises! "split-zigzag! seq%2w!=0"
+                    (lambda () (ra/ring-attn-split-zigzag! sess 1 2 3 1 4 14 64 0 2)))
+    (assert-raises! "gather-zigzag! world=0"
+                    (lambda () (ra/ring-attn-gather-zigzag! sess 1 2 3 1 4 16 64 0 0)))
+    ;; ring-attn-with-io view isolation via real ring-attn-new! on mock-sess (bf16 and f32).
+    (let* ((rs-bf (ra/ring-attn-new! mock-sess 0 0 1 ok-cfg nil))
+           (v-bf (ra/ring-attn-with-io rs-bf 100 101 102 103))
+           (rs-f32 (ra/ring-attn-new! mock-sess 0 0 1 ok-cfg-f32 nil))
+           (v-f32 (ra/ring-attn-with-io rs-f32 200 201 202 203)))
+      (assert-eq "with-io bf16 o0" 100 (ra/ring-attn-o0 v-bf))
+      (assert-eq "with-io bf16 o1" 101 (ra/ring-attn-o1 v-bf))
+      (assert-eq "with-io bf16 lse0" 102 (ra/ring-attn-lse0 v-bf))
+      (assert-eq "with-io bf16 lse1" 103 (ra/ring-attn-lse1 v-bf))
+      (assert-eq "with-io orig unchanged" 7 (ra/ring-attn-o0 rs-bf))
+      (assert-eq "with-io f32 o0" 200 (ra/ring-attn-o0 v-f32))
+      (assert-eq "with-io f32 lse1" 203 (ra/ring-attn-lse1 v-f32))
+      (ra/ring-attn-free! rs-bf)
+      (ra/ring-attn-free! rs-f32))
+    ;; cp-init-mesh! and cp-engine-new! invalid mesh/batch/seq guards before division.
+    (assert-raises! "cp-init-mesh! neg factors"
+                    (lambda () (cp/cp-init-mesh! sess 0 4 -2 -2 1 29500 "t")))
+    (assert-raises! "cp-init-mesh! rank>=world"
+                    (lambda () (cp/cp-init-mesh! sess 4 4 4 1 1 29500 "t")))
+    (let* ((md (pt/make-ptmodel 'llama 64 64 1 2 2 128 32 10000.0 0.00001))
+           (bad-opts-nm (pt/make-ptopts 'single t 2 16 0 1 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 1))
+           (bad-opts-s0 (pt/make-ptopts 'single t 2 0 1 1 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 1))
+           (bad-mesh-dp0 (map "cp" 1 "cpr" 0 "tp" 1 "tpr" 0 "dp" 0 "dpr" 0 "world" 1 "rank" 0 "cp-pg" -1))
+           (ok-mesh (map "cp" 1 "cpr" 0 "tp" 1 "tpr" 0 "dp" 1 "dpr" 0 "world" 1 "rank" 0 "cp-pg" -1)))
+      (assert-raises! "cp-engine-new! dp=0" (lambda () (cp/cp-engine-new! sess bad-mesh-dp0 md bad-opts-s0)))
+      (assert-raises! "cp-engine-new! nm=0" (lambda () (cp/cp-engine-new! sess ok-mesh md bad-opts-nm)))
+      (assert-raises! "cp-engine-new! seq=0" (lambda () (cp/cp-engine-new! sess ok-mesh md bad-opts-s0))))
+    (print "  [PASS] ring_attn_8gpu & cp_train_8gpu guards")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
@@ -435,6 +503,7 @@
                                        (test-cuda-optim! sess-sock mock-sess)
                                        (test-cuda-paged-attn! sess-sock)
                                        (test-other-cuda-wrappers! sess-sock mock-sess)
+                                       (test-ring-cp-guards! sess-sock mock-sess)
                                        (assert-handles! "final sess" sess 0)
                                        (assert-handles! "final sess-sock" sess-sock 0)
                                        (print "PASS: m12_bh9_rt_wrappers_test")

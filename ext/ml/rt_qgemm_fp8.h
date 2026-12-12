@@ -82,7 +82,7 @@ static bool rt_fp8_cuda_ready(RtState *st, char *ec, char *eb, size_t ez) {
     if (st->cu.is_capturing)
         return rt_op_err(ec, eb, ez, "ERR_CUDA", "FP8 QGEMM must warm up before CUDA Graph capture");
     int arch = 0;
-    if (rt_parse_int(st->sm_arch + 3, &arch) &&
+    if (strncmp(st->sm_arch, "sm_", 3) == 0 && rt_parse_int(st->sm_arch + 3, &arch) &&
         rt_fp8_native_allowed(getenv("ALIEN_ML_FP8_NATIVE"), arch, st->cu.is_mock) &&
         rt_fp8_cuda_load(st, RT_CUDA_FP8_NATIVE_PTX, true)) return true;
     if (rt_fp8_cuda_load(st, RT_CUDA_FP8_PTX, false)) return true;
