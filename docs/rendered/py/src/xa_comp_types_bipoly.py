@@ -2585,6 +2585,13 @@ def xa_gtyp_bind_mvlet_slots(vars, ts, env, state, dyn):
             if ((declt is None) or al_equal(st, "__err__")):
                 return xa_gtyp_bind_mvlet_slots(tail(vars), rts, xa_gtyp_env_put(nm, declt, env), state, dyn)
             else:
+                dst = xa_gtyp_deref(st, head(dyn))
+                _sa = (
+                    raise_err(("Type error in " + (state[0] + (": bind variable " + (nm + (" expected " + (xa_gtyp_fmt_eval(declt, head(dyn), None) + ", got any")))))))
+                    if (al_truthy(state[10]) and (dst is None) and (xa_gtyp_ea_p(declt) is None))
+                    else True
+                )
+                _pe = xa_gtyp_strict_pid_chk_erasure(("bind " + nm), [st], [declt], state, dyn)
                 _bc = xa_gtrec_chk_binder_cast(st, declt, head(dyn), "bind binder")
                 _nt = xa_nt_gchk_refined(st, declt, state, dyn)
                 ur = xa_gtyp_unify_one(st, declt, dyn)
@@ -2602,7 +2609,8 @@ def xa_gtyp_bind_mvlet_slots(vars, ts, env, state, dyn):
 
 # Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 # any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-# annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+# annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+# `--strict-types`, no typed binder accepts an `any` producer.
 def xa_gtyp_bind_mvlet_any(vars, prod, env, state, dyn):
     if (vars is None):
         return cons(env, dyn)
@@ -2622,12 +2630,22 @@ def xa_gtyp_bind_mvlet_any(vars, prod, env, state, dyn):
             _nt = (True if al_equal(prod, "__err__") else xa_nt_gchk_refined(None, declt, state, dyn))
             _c = (
                 raise_err(("Type error in " + (state[0] + (": bind/mv-let binder " + (nm + (" expected " + (xa_gtyp_fmt_eval(declt, head(dyn), None) + ", got any")))))))
-                if ((not al_equal(prod, "__err__")) and al_truthy(xa_gtyp_eff_cast_bad_p(declt, head(dyn))))
+                if ((not al_equal(prod, "__err__")) and
+                    (al_truthy(xa_gtyp_eff_cast_bad_p(declt, head(dyn))) or
+                        (al_truthy(state[10]) and (not (declt is None)) and (xa_gtyp_ea_p(declt) is None))))
                 else True
             )
             return xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(nm, declt, env), state, dyn)
         else:
-            return xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(nm, None, env), state, dyn)
+            return xa_gtyp_bind_mvlet_any(tail(vars), prod, xa_gtyp_env_put(
+                nm,
+                (
+                    "__unk__"
+                    if (al_truthy(state[10]) and (prod is None) and (xa_gtyp_curfn_untyped_p(state) is None))
+                    else None
+                ),
+                env
+            ), state, dyn)
 
 # Type-checks `mv-let`/`bind` binders against producer type `pt`, enforcing slot arity on typed `bind`, declared
 # `-> (values ...)`, and `--strict-types` while keeping legacy untyped nil-padding semantics intact.

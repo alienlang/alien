@@ -3023,7 +3023,7 @@ fun xaMpatBindingForm(hn: Any?, args: Any?, gid: Any?): Any? {
             }
         }
         hn == "when-some" -> {
-            if (n < 1L) {
+            if (n < 2L) {
                 error("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
             } else {
                 return xaMpatIfSome("when-some", args.first, xaMacMkProgn(args.second), null, gid)
@@ -3042,7 +3042,7 @@ fun xaMpatBindingForm(hn: Any?, args: Any?, gid: Any?): Any? {
             }
         }
         else -> {
-            if (n < 2L) {
+            if (n < 3L) {
                 error("when-match: expected (when-match pattern expr body ...)")
             } else {
                 return Pair(listOf(

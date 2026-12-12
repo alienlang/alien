@@ -1481,6 +1481,8 @@ pub fn xa_gtyp_apply_args(ft: Val, rem_vals: Val, rem_orig: Val, env: Val, state
             }
         } else if ((npre > 0) && (npre <= want)) {
             vec![xa_append_fast(pvals, xa_gtyp_drop_n(npre, fps)), None, dyn_, None]
+        } else if (al_truthy(&(sp)) && (npre > want)) {
+            vec![pvals, porig, dyn_, true]
         } else {
             vec![fps, None, dyn_, None]
         }
@@ -1538,7 +1540,8 @@ pub fn xa_gtyp_apply_known_empty_p(rem_vals: Val, rem_orig: Val, env: Val, state
 /// Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 /// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 /// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-/// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+/// `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+/// callee parameters are concrete), and checks claims/effects.
 pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let ft0 = xa_gtyp_deref(head(arg_vals), head(dyn_));
     if (pairp(ft0) && (head(ft0) == "tp")) {
@@ -1566,22 +1569,38 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
         al_truthy(&(xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn_))))) {
         panic!("{}", concat("Type error in ", concat(state[0], concat(": cannot ", concat(hn, " untyped callable to typed (pid ...) argument under --strict-types")))));
     } else if (pairp(ft0) && (head(ft0) == "fn")) {
-        let strict_pid_args = if al_truthy(&(state[10])) {
-            xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn_))
-        } else {
-            None
-        };
+        let sp = state[10];
+        let strict_pid_args = (if al_truthy(&(sp)) { xa_gtyp_any_typed_pid_p(tail(arg_vals), head(dyn_)) } else { None });
         let strict_pid = if al_truthy(&(strict_pid_args)) {
             strict_pid_args
         } else {
             al_or(
-                (if al_truthy(&(state[10])) { xa_gtyp_any_typed_pid_p(nth(1, ft0), head(dyn_)) } else { None }),
-                || if al_truthy(&(state[10])) {
+                (if al_truthy(&(sp)) { xa_gtyp_any_typed_pid_p(nth(1, ft0), head(dyn_)) } else { None }),
+                || if al_truthy(&(sp)) {
                     xa_gtyp_type_has_tp_p(vec!["values", nth(1, ft0)], head(dyn_))
                 } else {
                     None
                 }
             )
+        };
+        let has_vn = xa_vlu_type_has_vn_p(ft0, head(dyn_));
+        let is_rest = (
+            pairp(args_orig) &&
+            (
+                symbolp(head(args_orig)) &&
+                (
+                    (!head(args_orig).is_none()) &&
+                    (!(xa_sb_get(concat(" ?rest:", head(args_orig).to_string()), state[3])).is_none())
+                )
+            )
+        );
+        let strict_mono = if al_truthy(&(sp)) {
+            (
+                has_vn.is_none() &&
+                (is_rest.is_none() && (xa_gtyp_has_uv_ge_p(nth(1, ft0), 0, head(dyn_))).is_none())
+            )
+        } else {
+            None
         };
         let _pe = if (al_truthy(&(strict_pid_args)) &&
                 al_truthy(&(xa_gtyp_type_has_bare_pid_p(vec!["values", nth(1, ft0)], head(dyn_))))) {
@@ -1601,7 +1620,7 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
                 xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
             } else {
                 let tl = xa_gtyp_deref(tail(xa_gtyp_split_last(tail(arg_vals), None)), head(dyn_));
-                let _rt = if (al_truthy(&(state[10])) && pairp(tl) && (head(tl) == "tp")) {
+                let _rt = if (al_truthy(&(sp)) && pairp(tl) && (head(tl) == "tp")) {
                     panic!("{}", concat("Type error in ", concat(state[0], concat(": ", concat(hn, concat(" spread argument must be a typed list under --strict-types, got ", xa_gtyp_fmt_eval(tl, head(dyn_), None)))))))
                 } else {
                     true
@@ -1609,10 +1628,18 @@ pub fn xa_gtyp_eval_apply_like(hn: Val, args_orig: Val, arg_vals: Val, env: Val,
                 let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
                 xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
             }
-        } } else { (if al_truthy(&(xa_vlu_type_has_vn_p(ft0, head(dyn_)))) { xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn_) } else { {
+        } } else { (if al_truthy(&(has_vn)) { xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn_) } else { (if al_truthy(&(strict_mono)) { {
+            let ap = xa_gtyp_apply_args(ft0, tail(arg_vals), rem_orig, env, state, dyn_);
+            if al_truthy(&(nth(3, ap))) {
+                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
+            } else {
+                let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
+                xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
+            }
+        } } else { {
             let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, dyn_);
             xa_gtyp_call_fn_type(hn, ft0, nth(1, ft0), None, env, state, dyn1)
-        } }) });
+        } }) }) });
         if (hn == "spawn") {
             cons("pid", tail(r))
         } else {

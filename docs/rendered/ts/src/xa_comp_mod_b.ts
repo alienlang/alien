@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1589,6 +1589,98 @@ function xaUmacFmrClr(rcls: unknown, sc: unknown, mode: unknown, wk: unknown): u
   }
 }
 
+/** Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution. */
+// local
+function xaUmacFmrSbn(bs: unknown, osc: unknown, nsc: unknown, racc: unknown, nb: unknown, rest: unknown, isif: unknown, lenx: unknown, wk: unknown): unknown {
+  if ((bs === null)) {
+    return xaRevPrepend(
+      racc,
+      cons(
+        [2n, nb, null],
+        (
+          (al_truthy(isif) && pairp(rest))
+            ? cons([0n, head(rest), nsc], xaUmacFmrXs(tail(rest), osc, cons([2n, lenx, null], wk)))
+            : xaUmacFmrXs(rest, nsc, cons([2n, lenx, null], wk))
+        )
+      )
+    );
+  } else {
+    const b = head(bs);
+    if ((pairp(b) && (xaUmacFwLen(b, 0n) === 2n))) {
+      return xaUmacFmrSbn(tail(bs), osc, xaUmacFwBindOne(head(b), nsc), cons([2n, 2n, null], cons([0n, nth(1n, b), nsc], cons([1n, head(b)], racc))), al_wrap((nb + 1n)), rest, isif, lenx, wk);
+    } else {
+      return xaUmacFmrSbn(tail(bs), osc, xaUmacFwBindOne(b, nsc), cons([1n, b], racc), al_wrap((nb + 1n)), rest, isif, lenx, wk);
+    }
+  }
+}
+
+/** Queue `if-some`/`when-some` onto the module-output resolution stack. */
+// local
+function xaUmacFmrSome(x: unknown, isif: unknown, sc: unknown, wk: unknown): unknown {
+  const lx = xaUmacFwLen(x, 0n);
+  if (((lx < 3n) || (pairp(nth(1n, x)) === null))) {
+    return cons([1n, x], wk);
+  } else {
+    const sp = nth(1n, x);
+    const rest = tail(tail(x));
+    if ((symbolp(head(sp)) && (xaUmacFwLen(sp, 0n) === 2n))) {
+      const bsc = xaUmacFwBindOne(head(sp), sc);
+      return cons(
+        [1n, head(x)],
+        cons(
+          [1n, head(sp)],
+          cons(
+            [0n, nth(1n, sp), sc],
+            cons(
+              [2n, 2n, null],
+              (
+                (al_truthy(isif) && pairp(rest))
+                  ? cons([0n, head(rest), bsc], xaUmacFmrXs(tail(rest), sc, cons([2n, lx, null], wk)))
+                  : xaUmacFmrXs(rest, bsc, cons([2n, lx, null], wk))
+              )
+            )
+          )
+        )
+      );
+    } else if ((xaUmacFwLen(sp, 0n) >= 0n)) {
+      return xaUmacFmrSbn(sp, sc, sc, [[1n, head(x)]], 0n, rest, isif, lx, wk);
+    } else {
+      return cons([1n, x], wk);
+    }
+  }
+}
+
+/** Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns. */
+// local
+function xaUmacFmrIfm(x: unknown, isif: unknown, sc: unknown, wk: unknown): unknown {
+  const lx = xaUmacFwLen(x, 0n);
+  if ((lx < 4n)) {
+    return cons([1n, x], wk);
+  } else {
+    const pat = nth(1n, x);
+    const psc = xaUmacFwPatLex(nth(1n, x), sc);
+    const rest = tail(tail(tail(x)));
+    if ((psc === null)) {
+      return null;
+    } else {
+      return cons(
+        [1n, head(x)],
+        cons(
+          [1n, pat],
+          cons(
+            [0n, nth(2n, x), sc],
+            (
+              (al_truthy(isif) && pairp(rest))
+                ? cons([0n, head(rest), psc], xaUmacFmrXs(tail(rest), sc, cons([2n, lx, null], wk)))
+                : xaUmacFmrXs(rest, psc, cons([2n, lx, null], wk))
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
 /** Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct. */
 // local
 function xaUmacFmrForm(x: unknown, hn: unknown, sc: unknown, wk: unknown): unknown {
@@ -1662,6 +1754,10 @@ function xaUmacFmrForm(x: unknown, hn: unknown, sc: unknown, wk: unknown): unkno
     } else {
       return cons([1n, x], wk);
     }
+  } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some"))) {
+    return xaUmacFmrSome(x, al_equal(hn, "if-some"), sc, wk);
+  } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
+    return xaUmacFmrIfm(x, al_equal(hn, "if-match"), sc, wk);
   } else if ((al_equal(hn, "def") ||
     al_equal(hn, "defun") ||
     al_equal(hn, "def-") ||

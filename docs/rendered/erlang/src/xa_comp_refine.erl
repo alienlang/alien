@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 247 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 249 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_rw_some_bnds/7, xa_ref_rw_some_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -284,6 +284,8 @@ xa_ref_fv_binder_head_p(S) ->
         "par-let",
         "bind",
         "mv-let",
+        "if-some",
+        "when-some",
         "case",
         "match",
         "recv-match",
@@ -530,20 +532,51 @@ xa_ref_fv_push_binder(E, Sc, Tn, Rem) ->
                     Tn,
                     xa_ref_fv_push_inits_seq(Bs, Sc, xa_ref_fv_push_body(al_cdr(al_cdr(E)), Nsc, Rem))
                 );
-                false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
-                    true -> xa_ref_fv_push_var_specs(
-                        Bs,
-                        Nsc,
+                false -> case ((Hs =:= "if-some") orelse (Hs =:= "when-some")) of
+                    true -> Sbs = case ((is_list(Bs) andalso Bs =/= []) andalso is_atom(al_car(Bs))) of
+                        true -> [Bs];
+                        false -> Bs
+                    end,
+                    Snsc = xa_ref_fv_add_names(Sbs, Sc),
+                    Rest = al_cdr(al_cdr(E)),
+                    ThenEs = case (Hs =:= "if-some") of
+                        true ->
+                            case (is_list(Rest) andalso Rest =/= []) of
+                                true -> [al_car(Rest)];
+                                false -> nil
+                            end;
+                        false -> Rest
+                    end,
+                    ElseEs = case ((Hs =:= "if-some") andalso (is_list(Rest) andalso Rest =/= [])) of
+                        true -> al_cdr(Rest);
+                        false -> nil
+                    end,
+                    xa_ref_fv_push_bnd_specs(
+                        Sbs,
+                        Sc,
+                        true,
                         Tn,
-                        al_cons(al_cons(xa_nth_safe(2, E), Sc), xa_ref_fv_push_body(al_cdr(al_cdr(al_cdr(E))), Nsc, Rem))
+                        xa_ref_fv_push_inits_seq(
+                            Sbs,
+                            Sc,
+                            xa_ref_fv_push_body(ThenEs, Snsc, xa_ref_fv_push_body(ElseEs, Sc, Rem))
+                        )
                     );
-                    false -> case (Hs =:= "cond") of
-                        true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 0, Tn, Rem);
-                        false -> case (Hs =:= "case") of
-                            true -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Tn, Rem));
-                            false -> case (Hs =:= "recv-match") of
-                                true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 2, Tn, Rem);
-                                false -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Tn, Rem))
+                    false -> case ((Hs =:= "bind") orelse (Hs =:= "mv-let")) of
+                        true -> xa_ref_fv_push_var_specs(
+                            Bs,
+                            Nsc,
+                            Tn,
+                            al_cons(al_cons(xa_nth_safe(2, E), Sc), xa_ref_fv_push_body(al_cdr(al_cdr(al_cdr(E))), Nsc, Rem))
+                        );
+                        false -> case (Hs =:= "cond") of
+                            true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 0, Tn, Rem);
+                            false -> case (Hs =:= "case") of
+                                true -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 1, Tn, Rem));
+                                false -> case (Hs =:= "recv-match") of
+                                    true -> xa_ref_fv_push_clauses(al_cdr(E), Sc, 2, Tn, Rem);
+                                    false -> al_cons(al_cons(Bs, Sc), xa_ref_fv_push_clauses(al_cdr(al_cdr(E)), Sc, 2, Tn, Rem))
+                                end
                             end
                         end
                     end
@@ -1297,16 +1330,23 @@ xa_ref_hy_chk_node(X, Hs, Env, Rtab, Tn) ->
             true -> xa_ref_hy_chk_let_bnds(xa_nth_safe(1, X), Hs, al_car(Env), Rtab, Tn, al_cdr(Env));
             false -> case (Hs =:= "let*") of
                 true -> xa_ref_hy_chk_seq_bnds(xa_nth_safe(1, X), al_car(Env), Rtab, Tn, al_cdr(Env));
-                false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
-                    true -> xa_ref_hy_chk_vars(
-                        xa_nth_safe(1, X),
-                        Hs,
-                        xa_ref_fv_add_names(xa_nth_safe(1, X), al_car(Env)),
-                        Rtab,
-                        Tn,
-                        al_cdr(Env)
-                    );
-                    false -> true
+                false -> case al_truthy(xa_str_in(Hs, "if-some", "when-some")) of
+                    true -> Bs = xa_nth_safe(1, X),
+                    case ((is_list(Bs) andalso Bs =/= []) andalso al_pairp(al_car(Bs))) of
+                        true -> xa_ref_hy_chk_seq_bnds(Bs, al_car(Env), Rtab, Tn, al_cdr(Env));
+                        false -> true
+                    end;
+                    false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
+                        true -> xa_ref_hy_chk_vars(
+                            xa_nth_safe(1, X),
+                            Hs,
+                            xa_ref_fv_add_names(xa_nth_safe(1, X), al_car(Env)),
+                            Rtab,
+                            Tn,
+                            al_cdr(Env)
+                        );
+                        false -> true
+                    end
                 end
             end
         end
@@ -1315,8 +1355,8 @@ xa_ref_hy_chk_node(X, Hs, Env, Rtab, Tn) ->
 %% Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 %% with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 %% parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-%% binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-%% inside a generic record alias's field spec nothing else did until a use expanded it.
+%% / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+%% (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 xa_ref_tp_chk_node(X, Hs, Tps, Rtab, Tn) ->
     case ((Hs =:= "lambda") andalso al_truthy(xa_ref_lam_form_p(X))) of
         true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(X))),
@@ -1331,9 +1371,16 @@ xa_ref_tp_chk_node(X, Hs, Tps, Rtab, Tn) ->
         end;
         false -> case al_truthy(xa_str_in(Hs, "let", "let*", "par-let")) of
             true -> xa_ref_tp_chk_bnds(xa_nth_safe(1, X), Tps, Rtab, Tn);
-            false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
-                true -> xa_ref_tp_chk_specs(xa_nth_safe(1, X), Tps, Rtab, Tn);
-                false -> true
+            false -> case al_truthy(xa_str_in(Hs, "if-some", "when-some")) of
+                true -> Bs = xa_nth_safe(1, X),
+                case ((is_list(Bs) andalso Bs =/= []) andalso al_pairp(al_car(Bs))) of
+                    true -> xa_ref_tp_chk_bnds(Bs, Tps, Rtab, Tn);
+                    false -> true
+                end;
+                false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
+                    true -> xa_ref_tp_chk_specs(xa_nth_safe(1, X), Tps, Rtab, Tn);
+                    false -> true
+                end
             end
         end
     end.
@@ -1594,23 +1641,50 @@ xa_ref_hy_push(X, Hs, Env, Tn, Stk) ->
                 Tn,
                 xa_ref_hy_push_seq(xa_nth_safe(1, X), Env, xa_ref_tail(2, X), Stk)
             );
-            false -> case (Hs =:= "lambda") of
-                true -> xa_ref_hy_push_lam(X, Env, Tn, Stk);
-                false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
-                    true -> Benv = xa_ref_hy_env_add(xa_nth_safe(1, X), Env),
-                    xa_ref_hy_push_var_specs(
-                        xa_nth_safe(1, X),
-                        Benv,
-                        Tn,
-                        al_cons(al_cons(xa_nth_safe(2, X), Env), xa_ref_hy_push_list(xa_ref_tail(3, X), Benv, Stk))
-                    );
-                    false -> case (Hs =:= "match") of
-                        true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_cls(xa_ref_tail(2, X), Env, Tn, Stk));
-                        false -> case (Hs =:= "recv-match") of
-                            true -> xa_ref_hy_push_cls(al_cdr(X), Env, Tn, Stk);
-                            false -> case (Hs =:= "case") of
-                                true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_case(xa_ref_tail(2, X), Env, Stk));
-                                false -> xa_ref_hy_push_list(X, Env, Stk)
+            false -> case al_truthy(xa_str_in(Hs, "if-some", "when-some")) of
+                true -> Bs0 = xa_nth_safe(1, X),
+                Sbs = case ((is_list(Bs0) andalso Bs0 =/= []) andalso is_atom(al_car(Bs0))) of
+                    true -> [Bs0];
+                    false -> Bs0
+                end,
+                Rest = xa_ref_tail(2, X),
+                ThenEs = case (Hs =:= "if-some") of
+                    true ->
+                        case (is_list(Rest) andalso Rest =/= []) of
+                            true -> [al_car(Rest)];
+                            false -> nil
+                        end;
+                    false -> Rest
+                end,
+                ElseEs = case ((Hs =:= "if-some") andalso (is_list(Rest) andalso Rest =/= [])) of
+                    true -> al_cdr(Rest);
+                    false -> nil
+                end,
+                xa_ref_hy_push_bnd_specs(
+                    Sbs,
+                    Env,
+                    true,
+                    Tn,
+                    xa_ref_hy_push_seq(Sbs, Env, ThenEs, xa_ref_hy_push_list(ElseEs, Env, Stk))
+                );
+                false -> case (Hs =:= "lambda") of
+                    true -> xa_ref_hy_push_lam(X, Env, Tn, Stk);
+                    false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
+                        true -> Benv = xa_ref_hy_env_add(xa_nth_safe(1, X), Env),
+                        xa_ref_hy_push_var_specs(
+                            xa_nth_safe(1, X),
+                            Benv,
+                            Tn,
+                            al_cons(al_cons(xa_nth_safe(2, X), Env), xa_ref_hy_push_list(xa_ref_tail(3, X), Benv, Stk))
+                        );
+                        false -> case (Hs =:= "match") of
+                            true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_cls(xa_ref_tail(2, X), Env, Tn, Stk));
+                            false -> case (Hs =:= "recv-match") of
+                                true -> xa_ref_hy_push_cls(al_cdr(X), Env, Tn, Stk);
+                                false -> case (Hs =:= "case") of
+                                    true -> al_cons(al_cons(xa_nth_safe(1, X), Env), xa_ref_hy_push_case(xa_ref_tail(2, X), Env, Stk));
+                                    false -> xa_ref_hy_push_list(X, Env, Stk)
+                                end
                             end
                         end
                     end
@@ -2849,8 +2923,69 @@ xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames, Tps) ->
             end
     end.
 
-%% Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-%% own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+%% Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+%% still short-circuits to `else` and later initializers never see an unvalidated value.
+xa_ref_rw_some_bnds(Bnds, Who, Rtab, Tnames, Tps, Bacc, Chg) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> al_cons(lists:reverse(Bacc), Chg);
+        false ->
+            B = al_car(Bnds),
+            case ((is_list(B) andalso B =/= []) andalso
+                al_truthy(xa_proper_list_p(B)) andalso
+                (xa_list_len(B) =:= 2) andalso
+                al_pairp(al_car(B)) andalso
+                al_truthy(xa_proper_list_p(al_car(B))) andalso
+                (xa_list_len(al_car(B)) =:= 2) andalso
+                is_atom(al_car(al_car(B))) andalso
+                (not al_null(al_car(al_car(B))))) of
+                true ->
+                    Nm = al_car(al_car(B)),
+                    R = xa_ref_type_pred(al_nth(1, al_car(B)), Nm, Rtab, Tnames, Tps, Who),
+                    case (R =:= nil orelse R =:= []) of
+                        true -> xa_ref_rw_some_bnds(al_cdr(Bnds), Who, Rtab, Tnames, Tps, al_cons(B, Bacc), Chg);
+                        false ->
+                            Wrapped = [
+                                'let',
+                                [['__xa_sv', al_nth(1, B)]],
+                                [
+                                    'if',
+                                    ['__xa_b_null', '__xa_sv'],
+                                    nil,
+                                    ['let', [[[Nm, al_car(R)], '__xa_sv']], xa_ref_mk_assert(al_cdr(R), Who, Nm), Nm]
+                                ]
+                            ],
+                            xa_ref_rw_some_bnds(
+                                al_cdr(Bnds),
+                                Who,
+                                Rtab,
+                                Tnames,
+                                Tps,
+                                al_cons([[Nm, al_car(R)], Wrapped], Bacc),
+                                true
+                            )
+                    end;
+                false -> xa_ref_rw_some_bnds(al_cdr(Bnds), Who, Rtab, Tnames, Tps, al_cons(B, Bacc), Chg)
+            end
+    end.
+
+%% Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+xa_ref_rw_some_form(Node, Hn, Rtab, Tnames, Tps) ->
+    case (al_null(xa_proper_list_p(Node)) orelse
+        (xa_list_len(Node) < 3) orelse
+        al_null(al_pairp(al_nth(1, Node))) orelse
+        al_null(xa_proper_list_p(al_nth(1, Node))) orelse
+        al_null(al_pairp(al_car(al_nth(1, Node))))) of
+        true -> Node;
+        false ->
+            R = xa_ref_rw_some_bnds(al_nth(1, Node), Hn, Rtab, Tnames, Tps, nil, nil),
+            case al_null(al_cdr(R)) of
+                true -> Node;
+                false -> [al_car(Node) | al_cons(al_car(R), al_cdr(al_cdr(Node)))]
+            end
+    end.
+
+%% Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+%% after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 %% parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 xa_ref_lam_fix(Node, Rtab, Tnames, Tps) ->
     case al_truthy(xa_ref_lam_form_p(Node)) of
@@ -2859,9 +2994,12 @@ xa_ref_lam_fix(Node, Rtab, Tnames, Tps) ->
             true -> Hn = xa_ref_low(al_car(Node)),
             case al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) of
                 true -> xa_ref_rw_let_form(Node, Hn, Rtab, Tnames, Tps);
-                false -> case al_truthy(xa_str_in(Hn, "bind", "mv-let")) of
-                    true -> xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames, Tps);
-                    false -> Node
+                false -> case al_truthy(xa_str_in(Hn, "if-some", "when-some")) of
+                    true -> xa_ref_rw_some_form(Node, Hn, Rtab, Tnames, Tps);
+                    false -> case al_truthy(xa_str_in(Hn, "bind", "mv-let")) of
+                        true -> xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames, Tps);
+                        false -> Node
+                    end
                 end
             end;
             false -> Node
@@ -3234,7 +3372,7 @@ xa_ref_has_upper_p(S, I, N) ->
     end.
 
 %% Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-%% 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+%% 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 xa_ref_lam_head_kind(C) ->
     case ((C =:= nil orelse C =:= []) orelse (not is_atom(C))) of
         true -> 0;
@@ -3246,25 +3384,31 @@ xa_ref_lam_head_kind(C) ->
                     true -> 3;
                     false -> case ((C =:= bind) orelse (C =:= 'mv-let')) of
                         true -> 4;
-                        false -> S = al_str(C),
-                        N = al_len(S),
-                        case ((N >= 3) andalso (N =< 10) andalso al_truthy(xa_ref_has_upper_p(S, 0, N))) of
-                            true ->
-                                Hs = string:lowercase(S),
-                                case al_truthy(xa_str_in(Hs, "quote", "quasiquote")) of
-                                    true -> 1;
-                                    false -> case (Hs =:= "lambda") of
-                                        true -> 2;
-                                        false -> case al_truthy(xa_str_in(Hs, "let", "let*", "par-let")) of
-                                            true -> 3;
-                                            false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
-                                                true -> 4;
-                                                false -> 0
+                        false -> case ((C =:= 'if-some') orelse (C =:= 'when-some')) of
+                            true -> 5;
+                            false -> S = al_str(C),
+                            N = al_len(S),
+                            case ((N >= 3) andalso (N =< 10) andalso al_truthy(xa_ref_has_upper_p(S, 0, N))) of
+                                true ->
+                                    Hs = string:lowercase(S),
+                                    case al_truthy(xa_str_in(Hs, "quote", "quasiquote")) of
+                                        true -> 1;
+                                        false -> case (Hs =:= "lambda") of
+                                            true -> 2;
+                                            false -> case al_truthy(xa_str_in(Hs, "let", "let*", "par-let")) of
+                                                true -> 3;
+                                                false -> case al_truthy(xa_str_in(Hs, "bind", "mv-let")) of
+                                                    true -> 4;
+                                                    false -> case al_truthy(xa_str_in(Hs, "if-some", "when-some")) of
+                                                        true -> 5;
+                                                        false -> 0
+                                                    end
+                                                end
                                             end
                                         end
-                                    end
-                                end;
-                            false -> 0
+                                    end;
+                                false -> 0
+                            end
                         end
                     end
                 end
@@ -3356,7 +3500,22 @@ xa_ref_node_refined_p(X, Hk) ->
                             end;
                         false -> nil
                     end;
-                    false -> nil
+                    false -> case (Hk =:= 5) of
+                        true -> case al_pairp(al_cdr(al_cdr(X))) of
+                            true ->
+                                case al_pairp(al_nth(1, X)) of
+                                    true ->
+                                        case al_pairp(al_car(al_nth(1, X))) of
+                                            true ->
+                                                xa_ref_bnds_refined_p(al_nth(1, X));
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> nil
+                    end
                 end
             end
         end

@@ -2986,7 +2986,7 @@ xa_mpat_binding_form(Hn, Args, Gid) ->
             end
         end;
         false -> case (Hn =:= "when-some") of
-            true -> case (N < 1) of
+            true -> case (N < 2) of
                 true -> error("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols");
                 false -> xa_mpat_if_some("when-some", al_car(Args), xa_mac_mk_progn(al_cdr(Args)), nil, Gid)
             end;
@@ -3007,7 +3007,7 @@ xa_mpat_binding_form(Hn, Args, Gid) ->
     ]
 ], Gid)
                 end;
-                false -> case (N < 2) of
+                false -> case (N < 3) of
                     true -> error("when-match: expected (when-match pattern expr body ...)");
                     false -> al_cons([match, al_nth(1, Args), [al_car(Args), xa_mac_mk_progn(al_cdr(al_cdr(Args)))], ['__xa_msyn', nil]], Gid)
                 end

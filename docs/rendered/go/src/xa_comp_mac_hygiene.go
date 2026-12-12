@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1919,7 +1919,7 @@ func xaModRwSomeEnts(bs any, lex any, env any, acc any) any {
 		b := alHead(bs)
 		lhs := func() any { if pairp(b) { return alHead(b) }; return nil }()
 		x := func() any { if pairp(lhs) { return alHead(lhs) }; return lhs }()
-		nlhs := func() any { if (pairp(lhs) && pairp(alTail(lhs))) { return []any{alHead(lhs), xaModRwType(nth(1, lhs), xaNthSafe(11, env), env)} }; return lhs }()
+		nlhs := xaModRwBndPair(b, lex, nil, env)
 		nb := func() any { if pairp(b) { return alCons(nlhs, xaModRwExprs(alTail(b), lex, env)) }; return b }()
 		return xaModRwSomeEnts(
 			alTail(bs),
@@ -3410,6 +3410,60 @@ func xaMtpCallHead(s any, sc any, env any) any {
 	}
 }
 
+// Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+func xaMtpSomeForm(f any, isIf any, sc any, mlex any, env any, tpset any) any {
+	if (pairp(alTail(f)) == nil) {
+		return xaMtpOpaque(f, mlex, env)
+	} else {
+		spec := nth(1, f)
+		rest := alTail(alTail(f))
+		if alTruthy(xaMtpHoleP(spec)) {
+			return alCons(alHead(f), alCons(xaMtpHole(spec, mlex, env), xaMtpList(rest, sc, mlex, env, tpset)))
+		} else if (pairp(spec) &&
+			(symbolp(alHead(spec)) || alTruthy(xaMtpHoleP(alHead(spec)))) &&
+			alTruthy(xaProperListP(spec)) &&
+			alEqual(xaListLen(spec), 2)) {
+			br := xaMtpBndsLoop([]any{spec}, sc, true, sc, mlex, env, tpset, nil)
+			nspec := alHead(alHead(br))
+			bsc := alTail(br)
+			if (alTruthy(isIf) && pairp(rest)) {
+				return alCons(alHead(f), alCons(nspec, alCons(xaMtpSub(alHead(rest), bsc, mlex, env, tpset), xaMtpList(alTail(rest), sc, mlex, env, tpset))))
+			} else {
+				return alCons(alHead(f), alCons(nspec, xaMtpList(rest, bsc, mlex, env, tpset)))
+			}
+		} else if (pairp(spec) && alTruthy(xaMtpBndsOk(spec))) {
+			br := xaMtpBndsLoop(spec, sc, true, sc, mlex, env, tpset, nil)
+			bsc := alTail(br)
+			if (alTruthy(isIf) && pairp(rest)) {
+				return alCons(alHead(f), alCons(alHead(br), alCons(xaMtpSub(alHead(rest), bsc, mlex, env, tpset), xaMtpList(alTail(rest), sc, mlex, env, tpset))))
+			} else {
+				return alCons(alHead(f), alCons(alHead(br), xaMtpList(rest, bsc, mlex, env, tpset)))
+			}
+		} else {
+			return xaMtpOpaque(f, mlex, env)
+		}
+	}
+}
+
+// Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+func xaMtpIfmatchForm(f any, isIf any, sc any, mlex any, env any, tpset any) any {
+	if ((pairp(alTail(f)) == nil) || (pairp(alTail(alTail(f))) == nil)) {
+		return xaMtpOpaque(f, mlex, env)
+	} else {
+		pat := nth(1, f)
+		nscrut := xaMtpSub(nth(2, f), sc, mlex, env, tpset)
+		rest := alTail(alTail(alTail(f)))
+		pr := func() any { if alTruthy(xaMtpPatHasHole([]any{pat})) { return alCons(xaMtpOpaque(pat, mlex, env), xaMtpPatSyms([]any{pat}, sc)) }; return xaModPatEval(pat, nil, env, sc, nil) }()
+		npat := alHead(pr)
+		psc := alTail(pr)
+		if (alTruthy(isIf) && pairp(rest)) {
+			return alCons(alHead(f), alCons(npat, alCons(nscrut, alCons(xaMtpSub(alHead(rest), psc, mlex, env, tpset), xaMtpList(alTail(rest), sc, mlex, env, tpset)))))
+		} else {
+			return alCons(alHead(f), alCons(npat, alCons(nscrut, xaMtpList(rest, psc, mlex, env, tpset))))
+		}
+	}
+}
+
 // Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 // type annotations and leaving binders, quotes, and decls intact.
 func xaMtpExprTp(f any, sc any, mlex any, env any, tpset any) any {
@@ -3446,6 +3500,10 @@ func xaMtpExprTp(f any, sc any, mlex any, env any, tpset any) any {
 			return xaMtpLambda(f, sc, mlex, env, tpset)
 		} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
 			return xaMtpBindForm(f, sc, mlex, env, tpset)
+		} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+			return xaMtpSomeForm(f, alEqual(hn, "if-some"), sc, mlex, env, tpset)
+		} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+			return xaMtpIfmatchForm(f, alEqual(hn, "if-match"), sc, mlex, env, tpset)
 		} else if (alEqual(hn, "def") ||
 			alEqual(hn, "defun") ||
 			alEqual(hn, "def-") ||

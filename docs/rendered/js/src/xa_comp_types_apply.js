@@ -1992,19 +1992,24 @@ function xaGtypEvalDiscardArgs(args, env, kstk, state, dyn) {
 }
 
 /**
- * Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
- * `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
- * unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
- * trusting a pure callback never leaves through it.
+ * Types `(catch-return body...)` and `(return-val e)` (`hn`): in gradual mode both return `any`, while under
+ * `--strict-types` `return-val` returns bottom `"__err__"` (never returns normally) and `catch-return` returns opaque
+ * `"__unk__"` so a dynamic `return-val` cannot forge a nominal, typed pid, or scalar return. The escaped value is
+ * always checked as an `any` argument (`xa-gtyp-chk-any-args`).
  */
 function xaGtypEvalEscape(hn, args, env, kstk, state, dyn) {
+  const ret = (
+    al_truthy(al_vec_ref(state, 10n))
+      ? (al_equal(hn, "return-val") ? "__err__" : "__unk__")
+      : null
+  );
   if ((args === null)) {
-    return xaGtypCont(null, env, kstk, state, dyn);
+    return xaGtypCont(ret, env, kstk, state, dyn);
   } else {
     return xaGtypEval(
       head(args),
       env,
-      cons([4n, xaGtypPushPairsEnv(tail(args), env), true, [12n, null, env, hn]], kstk),
+      cons([4n, xaGtypPushPairsEnv(tail(args), env), true, [12n, ret, env, hn]], kstk),
       state,
       dyn
     );

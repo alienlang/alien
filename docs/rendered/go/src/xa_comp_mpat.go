@@ -3072,7 +3072,7 @@ func xaMpatBindingForm(hn any, args any, gid any) any {
 			)
 		}
 	} else if alEqual(hn, "when-some") {
-		if (n < 1) {
+		if (n < 2) {
 			panic("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
 		} else {
 			return xaMpatIfSome("when-some", alHead(args), xaMacMkProgn(alTail(args)), nil, gid)
@@ -3089,7 +3089,7 @@ func xaMpatBindingForm(hn any, args any, gid any) any {
 			}, gid)
 		}
 	} else {
-		if (n < 2) {
+		if (n < 3) {
 			panic("when-match: expected (when-match pattern expr body ...)")
 		} else {
 			return alCons([]any{

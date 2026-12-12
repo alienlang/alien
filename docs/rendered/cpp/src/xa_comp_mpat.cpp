@@ -3846,7 +3846,7 @@ inline std::string al_string_downcase(std::string s) {
       );
     }
   } else if (al_equal(hn, "when-some")) {
-    if (n < int64_t{1}) {
+    if (n < int64_t{2}) {
       throw std::runtime_error(al_str("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols"));
     } else {
       return xa_mpat_if_some(
@@ -3872,7 +3872,7 @@ inline std::string al_string_downcase(std::string s) {
       ), gid);
     }
   } else {
-    if (n < int64_t{2}) {
+    if (n < int64_t{3}) {
       throw std::runtime_error(al_str("when-match: expected (when-match pattern expr body ...)"));
     } else {
       return al_cons(al_list(

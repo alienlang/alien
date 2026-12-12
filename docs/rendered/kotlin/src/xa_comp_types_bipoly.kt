@@ -3804,6 +3804,9 @@ fun xaGtypBindMvletSlots(vars: Any?, ts: Any?, env: Any?, state: Any?, dyn: Any?
             if (declt == null || st == "__err__") {
                 return xaGtypBindMvletSlots(vars.second, rts, xaGtypEnvPut(nm, declt, env), state, dyn)
             } else {
+                val dst = xaGtypDeref(st, dyn.first)
+                val _sa = if (state[10] != null && dst == null && xaGtypEaP(declt) == null) error("Type error in " + state[0] + ": bind variable " + nm + " expected " + xaGtypFmtEval(declt, dyn.first, null) + ", got any") else true
+                val _pe = xaGtypStrictPidChkErasure("bind " + nm, listOf(st), listOf(declt), state, dyn)
                 val _bc = xaGtrecChkBinderCast(st, declt, dyn.first, "bind binder")
                 val _nt = xaNtGchkRefined(st, declt, state, dyn)
                 val ur = xaGtypUnifyOne(st, declt, dyn)
@@ -3834,7 +3837,8 @@ fun xaGtypBindMvletSlots(vars: Any?, ts: Any?, env: Any?, state: Any?, dyn: Any?
 
 // Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 // any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+// `--strict-types`, no typed binder accepts an `any` producer.
 fun xaGtypBindMvletAny(vars: Any?, prod: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
     if (vars == null) {
         return Pair(env, dyn)
@@ -3848,10 +3852,28 @@ fun xaGtypBindMvletAny(vars: Any?, prod: Any?, env: Any?, state: Any?, dyn: Any?
             val declt = xaGtypRawEval(rawt, state[7], st0, null)
             val _rc = if (prod == "__err__") true else xaGtrecChkBinderCast(null, declt, dyn.first, "bind binder")
             val _nt = if (prod == "__err__") true else xaNtGchkRefined(null, declt, state, dyn)
-            val _c = if (!(prod == "__err__") && xaGtypEffCastBadP(declt, dyn.first) != null) error("Type error in " + state[0] + ": bind/mv-let binder " + nm + " expected " + xaGtypFmtEval(declt, dyn.first, null) + ", got any") else true
+            val _c = run {
+                if (!(prod == "__err__") &&
+                    (xaGtypEffCastBadP(declt, dyn.first) != null ||
+                        (state[10] != null && declt != null && xaGtypEaP(declt) == null))) {
+                    error("Type error in " + state[0] + ": bind/mv-let binder " + nm + " expected " + xaGtypFmtEval(declt, dyn.first, null) + ", got any")
+                } else {
+                    true
+                }
+            }
             return xaGtypBindMvletAny(vars.second, prod, xaGtypEnvPut(nm, declt, env), state, dyn)
         } else {
-            return xaGtypBindMvletAny(vars.second, prod, xaGtypEnvPut(nm, null, env), state, dyn)
+            return xaGtypBindMvletAny(
+                vars.second,
+                prod,
+                xaGtypEnvPut(
+                    nm,
+                    if (state[10] != null && prod == null && xaGtypCurfnUntypedP(state) == null) "__unk__" else null,
+                    env
+                ),
+                state,
+                dyn
+            )
         }
     }
 }

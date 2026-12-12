@@ -2994,6 +2994,13 @@ function xaGtypBindMvletSlots(vars, ts, env, state, dyn) {
       if (((declt === null) || al_equal(st, "__err__"))) {
         return xaGtypBindMvletSlots(tail(vars), rts, xaGtypEnvPut(nm, declt, env), state, dyn);
       } else {
+        const dst = xaGtypDeref(st, head(dyn));
+        const _sa = (
+          (al_truthy(al_vec_ref(state, 10n)) && (dst === null) && (xaGtypEaP(declt) === null))
+            ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind variable " + (nm + (" expected " + (xaGtypFmtEval(declt, head(dyn), null) + ", got any"))))))); })()
+            : true
+        );
+        const _pe = xaGtypStrictPidChkErasure(("bind " + nm), [st], [declt], state, dyn);
         const _bc = xaGtrecChkBinderCast(st, declt, head(dyn), "bind binder");
         const _nt = xaNtGchkRefined(st, declt, state, dyn);
         const ur = xaGtypUnifyOne(st, declt, dyn);
@@ -3013,7 +3020,8 @@ function xaGtypBindMvletSlots(vars, ts, env, state, dyn) {
 /**
  * Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
  * any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
- * annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+ * annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+ * `--strict-types`, no typed binder accepts an `any` producer.
  */
 function xaGtypBindMvletAny(vars, prod, env, state, dyn) {
   if ((vars === null)) {
@@ -3029,13 +3037,23 @@ function xaGtypBindMvletAny(vars, prod, env, state, dyn) {
       const _rc = (al_equal(prod, "__err__") ? true : xaGtrecChkBinderCast(null, declt, head(dyn), "bind binder"));
       const _nt = (al_equal(prod, "__err__") ? true : xaNtGchkRefined(null, declt, state, dyn));
       const _c = (
-        ((!(al_equal(prod, "__err__"))) && al_truthy(xaGtypEffCastBadP(declt, head(dyn))))
+        ((!(al_equal(prod, "__err__"))) &&
+          (al_truthy(xaGtypEffCastBadP(declt, head(dyn))) ||
+            (al_truthy(al_vec_ref(state, 10n)) && (!(declt === null)) && (xaGtypEaP(declt) === null))))
           ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let binder " + (nm + (" expected " + (xaGtypFmtEval(declt, head(dyn), null) + ", got any"))))))); })()
           : true
       );
       return xaGtypBindMvletAny(tail(vars), prod, xaGtypEnvPut(nm, declt, env), state, dyn);
     } else {
-      return xaGtypBindMvletAny(tail(vars), prod, xaGtypEnvPut(nm, null, env), state, dyn);
+      return xaGtypBindMvletAny(tail(vars), prod, xaGtypEnvPut(
+        nm,
+        (
+          (al_truthy(al_vec_ref(state, 10n)) && (prod === null) && (xaGtypCurfnUntypedP(state) === null))
+            ? "__unk__"
+            : null
+        ),
+        env
+      ), state, dyn);
     }
   }
 }

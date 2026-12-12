@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 124 fns, 0 structs | 11 effectful]
+// [Alien pure view (cpp) | 127 fns, 0 structs | 11 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2267,6 +2267,92 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+// local
+[[nodiscard]] AlVal xa_umac_fmr_sbn(auto bs, auto osc, auto nsc, auto racc, auto nb, auto rest, auto isif, auto lenx, auto wk) {
+  if (al_is_null(bs)) {
+    return xa_rev_prepend(
+      racc,
+      al_cons(al_list(int64_t{2}, nb, nullptr), al_if((al_truthy(isif) && al_is_pair(rest)), [&]() { return al_cons(al_list(int64_t{0}, al_head(rest), nsc), xa_umac_fmr_xs(al_tail(rest), osc, al_cons(al_list(int64_t{2}, lenx, nullptr), wk))); }, [&]() { return xa_umac_fmr_xs(rest, nsc, al_cons(al_list(int64_t{2}, lenx, nullptr), wk)); }))
+    );
+  } else {
+    const auto b = al_head(bs);
+    if (al_is_pair(b) && (xa_umac_fw_len(b, int64_t{0}) == int64_t{2})) {
+      return xa_umac_fmr_sbn(
+        al_tail(bs),
+        osc,
+        xa_umac_fw_bind_one(al_head(b), nsc),
+        al_cons(al_list(int64_t{2}, int64_t{2}, nullptr), al_cons(al_list(int64_t{0}, al_nth(int64_t{1}, b), nsc), al_cons(al_list(int64_t{1}, al_head(b)), racc))),
+        al_fx_add(nb, int64_t{1}),
+        rest,
+        isif,
+        lenx,
+        wk
+      );
+    } else {
+      return xa_umac_fmr_sbn(
+        al_tail(bs),
+        osc,
+        xa_umac_fw_bind_one(b, nsc),
+        al_cons(al_list(int64_t{1}, b), racc),
+        al_fx_add(nb, int64_t{1}),
+        rest,
+        isif,
+        lenx,
+        wk
+      );
+    }
+  }
+}
+
+/// Queue `if-some`/`when-some` onto the module-output resolution stack.
+// local
+[[nodiscard]] AlVal xa_umac_fmr_some(auto x, auto isif, auto sc, auto wk) {
+  const auto lx = xa_umac_fw_len(x, int64_t{0});
+  if ((lx < int64_t{3}) || al_is_null(al_is_pair(al_nth(int64_t{1}, x)))) {
+    return al_cons(al_list(int64_t{1}, x), wk);
+  } else {
+    const auto sp = al_nth(int64_t{1}, x);
+    const auto rest = al_tail(al_tail(x));
+    if (al_is_sym(al_head(sp)) && (xa_umac_fw_len(sp, int64_t{0}) == int64_t{2})) {
+      const auto bsc = xa_umac_fw_bind_one(al_head(sp), sc);
+      return al_cons(al_list(int64_t{1}, al_head(x)), al_cons(al_list(int64_t{1}, al_head(sp)), al_cons(al_list(int64_t{0}, al_nth(int64_t{1}, sp), sc), al_cons(al_list(int64_t{2}, int64_t{2}, nullptr), al_if((al_truthy(isif) && al_is_pair(rest)), [&]() { return al_cons(al_list(int64_t{0}, al_head(rest), bsc), xa_umac_fmr_xs(al_tail(rest), sc, al_cons(al_list(int64_t{2}, lx, nullptr), wk))); }, [&]() { return xa_umac_fmr_xs(rest, bsc, al_cons(al_list(int64_t{2}, lx, nullptr), wk)); })))));
+    } else if (xa_umac_fw_len(sp, int64_t{0}) >= int64_t{0}) {
+      return xa_umac_fmr_sbn(
+        sp,
+        sc,
+        sc,
+        al_list(al_list(int64_t{1}, al_head(x))),
+        int64_t{0},
+        rest,
+        isif,
+        lx,
+        wk
+      );
+    } else {
+      return al_cons(al_list(int64_t{1}, x), wk);
+    }
+  }
+}
+
+/// Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+// local
+[[nodiscard]] AlVal xa_umac_fmr_ifm(auto x, auto isif, auto sc, auto wk) {
+  const auto lx = xa_umac_fw_len(x, int64_t{0});
+  if (lx < int64_t{4}) {
+    return al_cons(al_list(int64_t{1}, x), wk);
+  } else {
+    const auto pat = al_nth(int64_t{1}, x);
+    const auto psc = xa_umac_fw_pat_lex(al_nth(int64_t{1}, x), sc);
+    const auto rest = al_tail(al_tail(al_tail(x)));
+    if (al_is_null(psc)) {
+      return nullptr;
+    } else {
+      return al_cons(al_list(int64_t{1}, al_head(x)), al_cons(al_list(int64_t{1}, pat), al_cons(al_list(int64_t{0}, al_nth(int64_t{2}, x), sc), al_if((al_truthy(isif) && al_is_pair(rest)), [&]() { return al_cons(al_list(int64_t{0}, al_head(rest), psc), xa_umac_fmr_xs(al_tail(rest), sc, al_cons(al_list(int64_t{2}, lx, nullptr), wk))); }, [&]() { return xa_umac_fmr_xs(rest, psc, al_cons(al_list(int64_t{2}, lx, nullptr), wk)); }))));
+    }
+  }
+}
+
 /// Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 // local
 [[nodiscard]] AlVal xa_umac_fmr_form(auto x, auto hn, auto sc, auto wk) {
@@ -2356,6 +2442,10 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     } else {
       return al_cons(al_list(int64_t{1}, x), wk);
     }
+  } else if (al_equal(hn, "if-some") || al_equal(hn, "when-some")) {
+    return xa_umac_fmr_some(x, al_equal(hn, "if-some"), sc, wk);
+  } else if (al_equal(hn, "if-match") || al_equal(hn, "when-match")) {
+    return xa_umac_fmr_ifm(x, al_equal(hn, "if-match"), sc, wk);
   } else if (al_equal(hn, "def") ||
     al_equal(hn, "defun") ||
     al_equal(hn, "def-") ||

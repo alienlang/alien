@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 249 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -292,6 +292,8 @@ def xa_ref_fv_binder_head_p(s):
         "par-let",
         "bind",
         "mv-let",
+        "if-some",
+        "when-some",
         "case",
         "match",
         "recv-match",
@@ -487,6 +489,13 @@ def xa_ref_fv_push_binder(e, sc, tn, rem):
         return xa_ref_fv_push_bnd_specs(bs, sc, None, tn, xa_ref_fv_push_inits(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)))
     elif al_equal(hs, "let*"):
         return xa_ref_fv_push_bnd_specs(bs, sc, True, tn, xa_ref_fv_push_inits_seq(bs, sc, xa_ref_fv_push_body(tail(tail(e)), nsc, rem)))
+    elif (al_equal(hs, "if-some") or al_equal(hs, "when-some")):
+        sbs = ([bs] if (pairp(bs) and symbolp(head(bs))) else bs)
+        snsc = xa_ref_fv_add_names(sbs, sc)
+        rest = tail(tail(e))
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
+        return xa_ref_fv_push_bnd_specs(sbs, sc, True, tn, xa_ref_fv_push_inits_seq(sbs, sc, xa_ref_fv_push_body(then_es, snsc, xa_ref_fv_push_body(else_es, sc, rem))))
     elif (al_equal(hs, "bind") or al_equal(hs, "mv-let")):
         return xa_ref_fv_push_var_specs(bs, nsc, tn, cons(cons(xa_nth_safe(2, e), sc), xa_ref_fv_push_body(tail(tail(tail(e))), nsc, rem)))
     elif al_equal(hs, "cond"):
@@ -1056,6 +1065,12 @@ def xa_ref_hy_chk_node(x, hs, env, rtab, tn):
         return xa_ref_hy_chk_let_bnds(xa_nth_safe(1, x), hs, head(env), rtab, tn, tail(env))
     elif al_equal(hs, "let*"):
         return xa_ref_hy_chk_seq_bnds(xa_nth_safe(1, x), head(env), rtab, tn, tail(env))
+    elif al_truthy(xa_str_in(hs, "if-some", "when-some")):
+        bs = xa_nth_safe(1, x)
+        if (pairp(bs) and pairp(head(bs))):
+            return xa_ref_hy_chk_seq_bnds(bs, head(env), rtab, tn, tail(env))
+        else:
+            return True
     elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
         return xa_ref_hy_chk_vars(xa_nth_safe(1, x), hs, xa_ref_fv_add_names(xa_nth_safe(1, x), head(env)), rtab, tn, tail(env))
     else:
@@ -1064,8 +1079,8 @@ def xa_ref_hy_chk_node(x, hs, env, rtab, tn):
 # Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 # with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 # parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-# binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-# inside a generic record alias's field spec nothing else did until a use expanded it.
+# / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+# (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 def xa_ref_tp_chk_node(x, hs, tps, rtab, tn):
     if (al_equal(hs, "lambda") and al_truthy(xa_ref_lam_form_p(x))):
         sig = xa_split_defun_sig(tail(tail(x)))
@@ -1080,6 +1095,12 @@ def xa_ref_tp_chk_node(x, hs, tps, rtab, tn):
         )
     elif al_truthy(xa_str_in(hs, "let", "let*", "par-let")):
         return xa_ref_tp_chk_bnds(xa_nth_safe(1, x), tps, rtab, tn)
+    elif al_truthy(xa_str_in(hs, "if-some", "when-some")):
+        bs = xa_nth_safe(1, x)
+        if (pairp(bs) and pairp(head(bs))):
+            return xa_ref_tp_chk_bnds(bs, tps, rtab, tn)
+        else:
+            return True
     elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
         return xa_ref_tp_chk_specs(xa_nth_safe(1, x), tps, rtab, tn)
     else:
@@ -1299,6 +1320,13 @@ def xa_ref_hy_push(x, hs, env, tn, stk):
         return xa_ref_hy_push_bnd_specs(xa_nth_safe(1, x), env, None, tn, xa_ref_hy_push_inits(xa_nth_safe(1, x), env, xa_ref_hy_push_list(xa_ref_tail(2, x), xa_ref_hy_env_add(xa_nth_safe(1, x), env), stk)))
     elif al_equal(hs, "let*"):
         return xa_ref_hy_push_bnd_specs(xa_nth_safe(1, x), env, True, tn, xa_ref_hy_push_seq(xa_nth_safe(1, x), env, xa_ref_tail(2, x), stk))
+    elif al_truthy(xa_str_in(hs, "if-some", "when-some")):
+        bs0 = xa_nth_safe(1, x)
+        sbs = ([bs0] if (pairp(bs0) and symbolp(head(bs0))) else bs0)
+        rest = xa_ref_tail(2, x)
+        then_es = (([head(rest)] if pairp(rest) else None) if al_equal(hs, "if-some") else rest)
+        else_es = (tail(rest) if (al_equal(hs, "if-some") and pairp(rest)) else None)
+        return xa_ref_hy_push_bnd_specs(sbs, env, True, tn, xa_ref_hy_push_seq(sbs, env, then_es, xa_ref_hy_push_list(else_es, env, stk)))
     elif al_equal(hs, "lambda"):
         return xa_ref_hy_push_lam(x, env, tn, stk)
     elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
@@ -2281,8 +2309,57 @@ def xa_ref_rw_bind_form(node, hn, rtab, tnames, tps):
         else:
             return cons(head(node), cons(head(r), cons(nth(2, node), xa_append_fast(tail(r), tail(tail(tail(node)))))))
 
-# Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-# own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+# Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+# still short-circuits to `else` and later initializers never see an unvalidated value.
+def xa_ref_rw_some_bnds(bnds, who, rtab, tnames, tps, bacc, chg):
+    if (pairp(bnds) is None):
+        return cons(reverse(bacc), chg)
+    else:
+        b = head(bnds)
+        if (pairp(b) and
+            al_truthy(xa_proper_list_p(b)) and
+            al_equal(xa_list_len(b), 2) and
+            pairp(head(b)) and
+            al_truthy(xa_proper_list_p(head(b))) and
+            al_equal(xa_list_len(head(b)), 2) and
+            symbolp(head(head(b))) and
+            (not (head(head(b)) is None))):
+            nm = head(head(b))
+            r = xa_ref_type_pred(nth(1, head(b)), nm, rtab, tnames, tps, who)
+            if (r is None):
+                return xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg)
+            else:
+                wrapped = [
+                    sym("let"),
+                    [[sym("__xa_sv"), nth(1, b)]],
+                    [
+                        sym("if"),
+                        [sym("__xa_b_null"), sym("__xa_sv")],
+                        None,
+                        [sym("let"), [[[nm, head(r)], sym("__xa_sv")]], xa_ref_mk_assert(tail(r), who, nm), nm]
+                    ]
+                ]
+                return xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons([[nm, head(r)], wrapped], bacc), True)
+        else:
+            return xa_ref_rw_some_bnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg)
+
+# Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+def xa_ref_rw_some_form(node, hn, rtab, tnames, tps):
+    if ((xa_proper_list_p(node) is None) or
+        (xa_list_len(node) < 3) or
+        (pairp(nth(1, node)) is None) or
+        (xa_proper_list_p(nth(1, node)) is None) or
+        (pairp(head(nth(1, node))) is None)):
+        return node
+    else:
+        r = xa_ref_rw_some_bnds(nth(1, node), hn, rtab, tnames, tps, None, None)
+        if (tail(r) is None):
+            return node
+        else:
+            return cons(head(node), cons(head(r), tail(tail(node))))
+
+# Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+# after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 # parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 def xa_ref_lam_fix(node, rtab, tnames, tps):
     if al_truthy(xa_ref_lam_form_p(node)):
@@ -2291,6 +2368,8 @@ def xa_ref_lam_fix(node, rtab, tnames, tps):
         hn = xa_ref_low(head(node))
         if al_truthy(xa_str_in(hn, "let", "let*", "par-let")):
             return xa_ref_rw_let_form(node, hn, rtab, tnames, tps)
+        elif al_truthy(xa_str_in(hn, "if-some", "when-some")):
+            return xa_ref_rw_some_form(node, hn, rtab, tnames, tps)
         elif al_truthy(xa_str_in(hn, "bind", "mv-let")):
             return xa_ref_rw_bind_form(node, hn, rtab, tnames, tps)
         else:
@@ -2588,7 +2667,7 @@ def xa_ref_has_upper_p(s, i, n):
         return xa_ref_has_upper_p(s, al_wrap((i + 1)), n)
 
 # Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-# 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+# 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 def xa_ref_lam_head_kind(c):
     if ((c is None) or (not symbolp(c))):
         return 0
@@ -2600,6 +2679,8 @@ def xa_ref_lam_head_kind(c):
         return 3
     elif (al_eq(c, sym("bind")) or al_eq(c, sym("mv-let"))):
         return 4
+    elif (al_eq(c, sym("if-some")) or al_eq(c, sym("when-some"))):
+        return 5
     else:
         s = str(c)
         n = al_len(s)
@@ -2613,6 +2694,8 @@ def xa_ref_lam_head_kind(c):
                 return 3
             elif al_truthy(xa_str_in(hs, "bind", "mv-let")):
                 return 4
+            elif al_truthy(xa_str_in(hs, "if-some", "when-some")):
+                return 5
             else:
                 return 0
         else:
@@ -2677,6 +2760,16 @@ def xa_ref_node_refined_p(x, hk):
     elif al_num_eq(hk, 4):
         return (
             (xa_ref_binders_refined_p(nth(1, x)) if pairp(tail(tail(tail(x)))) else None)
+            if pairp(tail(tail(x)))
+            else None
+        )
+    elif al_num_eq(hk, 5):
+        return (
+            (
+                (xa_ref_bnds_refined_p(nth(1, x)) if pairp(head(nth(1, x))) else None)
+                if pairp(nth(1, x))
+                else None
+            )
             if pairp(tail(tail(x)))
             else None
         )

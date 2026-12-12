@@ -3931,6 +3931,14 @@ xa_gtyp_bind_mvlet_slots(Vars, Ts, Env, State, Dyn) ->
                     case ((Declt =:= nil orelse Declt =:= []) orelse (St =:= "__err__")) of
                         true -> xa_gtyp_bind_mvlet_slots(al_cdr(Vars), Rts, xa_gtyp_env_put(Nm, Declt, Env), State, Dyn);
                         false ->
+                            Dst = xa_gtyp_deref(St, al_car(Dyn)),
+                            _Sa = case (al_truthy(al_at(State, 10)) andalso
+                                (Dst =:= nil orelse Dst =:= []) andalso
+                                al_null(xa_gtyp_ea_p(Declt))) of
+                                true -> error(("Type error in " ++ (al_at(State, 0) ++ (": bind variable " ++ (Nm ++ (" expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ ", got any")))))));
+                                false -> true
+                            end,
+                            _Pe = xa_gtyp_strict_pid_chk_erasure(("bind " ++ Nm), [St], [Declt], State, Dyn),
                             _Bc = xa_gtrec_chk_binder_cast(St, Declt, al_car(Dyn), "bind binder"),
                             _Nt = xa_nt_gchk_refined(St, Declt, State, Dyn),
                             Ur = xa_gtyp_unify_one(St, Declt, Dyn),
@@ -3967,7 +3975,8 @@ xa_gtyp_bind_mvlet_slots(Vars, Ts, Env, State, Dyn) ->
 
 %% Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 %% any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-%% annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+%% annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+%% `--strict-types`, no typed binder accepts an `any` producer.
 xa_gtyp_bind_mvlet_any(Vars, Prod, Env, State, Dyn) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> al_cons(Env, Dyn);
@@ -3988,12 +3997,32 @@ xa_gtyp_bind_mvlet_any(Vars, Prod, Env, State, Dyn) ->
                         true -> true;
                         false -> xa_nt_gchk_refined(nil, Declt, State, Dyn)
                     end,
-                    _C = case ((not (Prod =:= "__err__")) andalso al_truthy(xa_gtyp_eff_cast_bad_p(Declt, al_car(Dyn)))) of
+                    _C = case ((not (Prod =:= "__err__")) andalso
+                        (al_truthy(xa_gtyp_eff_cast_bad_p(Declt, al_car(Dyn))) orelse
+                            (al_truthy(al_at(State, 10)) andalso
+                                (not (Declt =:= nil orelse Declt =:= [])) andalso
+                                al_null(xa_gtyp_ea_p(Declt))))) of
                         true -> error(("Type error in " ++ (al_at(State, 0) ++ (": bind/mv-let binder " ++ (Nm ++ (" expected " ++ (xa_gtyp_fmt_eval(Declt, al_car(Dyn), nil) ++ ", got any")))))));
                         false -> true
                     end,
                     xa_gtyp_bind_mvlet_any(al_cdr(Vars), Prod, xa_gtyp_env_put(Nm, Declt, Env), State, Dyn);
-                false -> xa_gtyp_bind_mvlet_any(al_cdr(Vars), Prod, xa_gtyp_env_put(Nm, nil, Env), State, Dyn)
+                false ->
+                    xa_gtyp_bind_mvlet_any(
+                        al_cdr(Vars),
+                        Prod,
+                        xa_gtyp_env_put(
+                            Nm,
+                            case (al_truthy(al_at(State, 10)) andalso
+                                (Prod =:= nil orelse Prod =:= []) andalso
+                                al_null(xa_gtyp_curfn_untyped_p(State))) of
+                                true -> "__unk__";
+                                false -> nil
+                            end,
+                            Env
+                        ),
+                        State,
+                        Dyn
+                    )
             end
     end.
 
