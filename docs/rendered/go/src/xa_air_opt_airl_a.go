@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4169,6 +4169,150 @@ func xaAirPwfPtwTag(lfns any, acc any) any {
 	}
 }
 
+// Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+// local
+func xaAirPwfPtwHCsInsts(insts any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := xaAirPwfOp(ins)
+		args := xaAirInstArgs(ins)
+		cn := func() any { if (alEqual(op, "call") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return nil }()
+		return xaAirPwfPtwHCsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			func() any { if (cn == nil) { return acc }; return alCons(cn, acc) }(),
+		)
+	}
+}
+
+// Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+// local
+func xaAirPwfPtwHCsBlks(blks any, b any, nb any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		blk := alVecRef(blks, b)
+		ins := xaAirBlkInsts(blk)
+		a1 := xaAirPwfPtwHCsInsts(ins, 0, xaAirVNinsts(ins), acc)
+		term := xaAirBlkTerm(blk)
+		top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		cn := func() any { if (alEqual(top, "tailcall") && pairp(targs) && alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(targs))) }; return nil }()
+		return xaAirPwfPtwHCsBlks(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			func() any { if (cn == nil) { return a1 }; return alCons(cn, a1) }(),
+		)
+	}
+}
+
+// True when AIR-H block instructions have no obvious allocation/mutation ops.
+// local
+func xaAirPwfPtwHRoInstsP(insts any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		op := xaAirPwfOp(xaAirVInstAt(insts, i))
+		if (alEqual(op, "h.alloc") ||
+			alEqual(op, "l.alloc") ||
+			alEqual(op, "l.store") ||
+			alEqual(op, "l.storex") ||
+			alEqual(op, "l.store.wb") ||
+			alEqual(op, "call.ind") ||
+			alEqual(op, "call.clo") ||
+			alEqual(op, "h.box") ||
+			alEqual(op, "h.cons") ||
+			alEqual(op, "h.make-vec")) {
+			return nil
+		} else {
+			return xaAirPwfPtwHRoInstsP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+// local
+func xaAirPwfPtwHRoBlksP(blks any, b any, nb any) any {
+	if (b >= nb) {
+		return true
+	} else {
+		blk := alVecRef(blks, b)
+		ins := xaAirBlkInsts(blk)
+		if (alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) ||
+			(!(alTruthy(xaAirPwfPtwHRoInstsP(ins, 0, xaAirVNinsts(ins)))))) {
+			return nil
+		} else {
+			return xaAirPwfPtwHRoBlksP(blks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Index AIR-H functions by name in map `acc`.
+// local
+func xaAirPwfPtwHMap(fns any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		return xaAirPwfPtwHMap(alTail(fns), alPut(acc, xaAirFnName(alHead(fns)), alHead(fns)))
+	}
+}
+
+// Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+// local
+func xaAirPwfPtwFwdBfs(wl any, fmap any, sel any, budget any) any {
+	if ((wl == nil) || (budget <= 0)) {
+		return sel
+	} else {
+		fn := alGet(fmap, alHead(wl))
+		if (fn == nil) {
+			return xaAirPwfPtwFwdBfs(alTail(wl), fmap, sel, budget)
+		} else {
+			blks := xaAirFnBlocks(fn)
+			cs := xaAirPwfPtwHCsBlks(blks, 0, alLen(blks), nil)
+			return xaAirPwfPtwFwdPush(cs, alTail(wl), fmap, sel, budget)
+		}
+	}
+}
+
+// Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+// local
+func xaAirPwfPtwFwdPush(cs any, wl any, fmap any, sel any, budget any) any {
+	if ((cs == nil) || (budget <= 0)) {
+		return xaAirPwfPtwFwdBfs(wl, fmap, sel, budget)
+	} else {
+		c := alHead(cs)
+		cfn := func() any { if alHas(sel, c) { return nil }; return alGet(fmap, c) }()
+		ok := alAnd(
+			(!(cfn == nil)),
+			func() any {
+				return alAnd(
+					(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(cfn), "acr-preempt")))),
+					func() any {
+						return func() any {
+							bs := xaAirFnBlocks(cfn)
+							return alAnd(
+								vecp(bs),
+								func() any {
+									return alAnd((alLen(bs) > 0), func() any { return xaAirPwfPtwHRoBlksP(bs, 0, alLen(bs)) })
+								},
+							)
+						}()
+					},
+				)
+			},
+		)
+		if alTruthy(ok) {
+			return xaAirPwfPtwFwdPush(alTail(cs), alCons(c, wl), fmap, alPut(sel, c, true), alWrap((budget - 1)))
+		} else {
+			return xaAirPwfPtwFwdPush(alTail(cs), wl, fmap, sel, budget)
+		}
+	}
+}
+
 // Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 // only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 // retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
@@ -4179,7 +4323,8 @@ func xaAirPwfPtwParPrep(hfuncs any, dataKinds any, modData any, flm0 any) any {
 		return []any{hfuncs, nil, nil}
 	} else {
 		allM := nth(0, sc)
-		sel := xaAirPwfPtwBfs(seeds, nth(1, sc), allM, flm0, map[any]any{})
+		sel0 := xaAirPwfPtwBfs(seeds, nth(1, sc), allM, flm0, map[any]any{})
+		sel := func() any { if (alLen(sel0) == 0) { return sel0 }; return xaAirPwfPtwFwdBfs(mapKeys(sel0), xaAirPwfPtwHMap(hfuncs, map[any]any{}), sel0, 64) }()
 		if (alLen(sel) == 0) {
 			return []any{hfuncs, nil, nil}
 		} else {
@@ -6473,12 +6618,46 @@ func xaAirOptStScanIvSelftest() any {
 						}(),
 						"o2-interpass-fold-3hop-verified",
 					),
+					xaAirOptStHcheckBpCheck(),
 				},
 				xaAirOptStSrngBinopChecks(),
 			),
 			append(xaAirOptSuSelftest(), xaAirOptKdSelftest()),
 		)
 	}
+}
+
+// Verify `-O2` AIR-H inter-pass folding preserves `(kind u8-vec)` loop-header block params fed by `h.check` or `h.refine`.
+// local
+func xaAirOptStHcheckBpCheck() any {
+	return xaAirOptLicmStCheck(
+		func() any {
+			p := xaAirParseStr(alCat("(air-module o2hchk ", "(func h ((x val)) -> (val) (attrs (effects trap) loop-opt) ", "(block e ((x val)) (= (k1 val) (h.const (i 1))) (= (r val) (h.fx.add x k1)) (ret r))) ", "(func lp ((w val) (a val) (i val)) -> (val) (attrs (effects read alloc move hp trap div noreturn) loop-opt) ", "(block e ((w val) (a val) (i val)) (= (w1 val) (h.check (kind u8-vec) w)) ", "(= (i1 val) (h.check (kind fix) i)) (= (ok b1) (h.is (kind u8-vec) a)) (br ok e2 bad)) ", "(block bad () (trap (sym type))) ", "(block e2 () (= (a1 val) (h.refine a (fact (kind u8-vec)))) (jump body_0 w1 a1 i1)) ", "(block body_0 ((bp_w val ((kind u8-vec))) (bp_a val ((kind u8-vec))) (bp_i val (fix))) (attrs loop-header) ", "(= (k8 val) (h.const (i 8))) (= (c b1) (h.fx.ge bp_i k8)) (br c done step)) ", "(block done () (= (pr val) (h.cons bp_w bp_a)) (ret pr)) ", "(block step () (= (ni val) (call (sym h) bp_i)) (jump body_0 bp_w bp_a ni))))"))
+			hm := func() any { if (alHead(p) == nil) { return nil }; return alTail(p) }()
+			fs := func() any { if (hm == nil) { return nil }; return xaAirOptHInlineLocalFns(xaAirModFuncs(hm), map[any]any{}) }()
+			fl := func() any { if (fs == nil) { return nil }; return xaAirOptStFindFnLoop(fs, "lp") }()
+			bid := func() any { if (fl == nil) { return nil }; return alGet(xaAirFnBlkidx(fl), "body_0") }()
+			b0 := func() any { if numberp(bid) { return alVecRef(xaAirFnBlocks(fl), bid) }; return nil }()
+			vr := func() any { if (fs == nil) { return nil }; return xaAirVerifyMod(xaAirMkMod("o2hchk", nil, fs, nil)) }()
+			return alAnd(
+				(!(b0 == nil)),
+				func() any {
+					return alAnd(
+						(!(vr == nil)),
+						func() any {
+							return alAnd(
+								alHead(vr),
+								func() any {
+									return ((xaAirOptStCountCallee(fl, "h") == 0) && (xaListLen(xaAirBlkParams(b0)) == 3))
+								},
+							)
+						},
+					)
+				},
+			)
+		}(),
+		"o2-hcheck-hrefine-kind-bp-kept",
+	)
 }
 
 // W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
