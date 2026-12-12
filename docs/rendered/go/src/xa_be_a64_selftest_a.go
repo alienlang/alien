@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2881,16 +2881,156 @@ func xaBeA64TdX1617Selftest() any {
 		[]any{o4, o56, o57, o59, o59, o10},
 		[]any{iSt, []any{alSym("ldur-x"), 1, 21, 35}, []any{alSym("ldur-x"), 2, 21, 43}, iB},
 	)
-	return ((xaBeA64PeepFoldTailDiamond(br, tdX16, 10, ref, bm) == nil) &&
-		(xaBeA64PeepFoldTailDiamond(br, tdX17, 10, ref, bm) == nil) &&
-		(xaBeA64PeepFoldTailDiamond(br, tdMovk, 10, ref, bm) == nil) &&
-		pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10, ref, bm)) &&
-		pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10, ref, bm)) &&
-		pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10, ref, bm)) &&
-		alEqual(nth(1, ownRes), o6) &&
-		alEqual(nth(2, ownRes), o8) &&
-		alEqual(nth(1, ldRes), o56) &&
-		alEqual(nth(2, ldRes), o57))
+	return alAnd(
+		(xaBeA64PeepFoldTailDiamond(br, tdX16, 10, ref, bm) == nil),
+		func() any {
+			return alAnd(
+				(xaBeA64PeepFoldTailDiamond(br, tdX17, 10, ref, bm) == nil),
+				func() any {
+					return alAnd(
+						(xaBeA64PeepFoldTailDiamond(br, tdMovk, 10, ref, bm) == nil),
+						func() any {
+							return alAnd(
+								pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10, ref, bm)),
+								func() any {
+									return alAnd(
+										pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10, ref, bm)),
+										func() any {
+											return alAnd(
+												pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10, ref, bm)),
+												func() any {
+													return alAnd(
+														alEqual(nth(1, ownRes), o6),
+														func() any {
+															return alAnd(
+																alEqual(nth(2, ownRes), o8),
+																func() any {
+																	return alAnd(
+																		alEqual(nth(1, ldRes), o56),
+																		func() any {
+																			return alAnd(alEqual(nth(2, ldRes), o57), func() any { return xaBeA64ColdStubCselSelftest() })
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Verify A-CSP cold-range isolation across shrink-wrap early-ret + cold rt_div_zero stubs and 3/4-insn csneg/csinv folding.
+func xaBeA64ColdStubCselSelftest() any {
+	irCs := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("cmp-i"), 3, 0},
+		[]any{alSym("bcond"), "le", 13},
+		[]any{alSym("sbfm"), 2, 3, 3, 63},
+		[]any{alSym("cbz"), 2, 14},
+		[]any{alSym("sdiv"), 5, 4, 2},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 11},
+		[]any{alSym("bl"), "rt_err_not_num"},
+		[]any{alSym("brk"), 0},
+		[]any{alSym("lbl"), 13},
+		[]any{alSym("mov-rr"), 0, 2},
+		[]any{alSym("str-x"), 31, 28, 224},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 14},
+		[]any{alSym("stp-pre"), 29, 30, 31, -2},
+		[]any{alSym("mov-rr"), 29, 31},
+		[]any{alSym("bl"), "rt_div_zero"},
+		[]any{alSym("brk"), 0},
+	}
+	vCs := xaAirListToVec(irCs)
+	o02 := []any{0, 2, nil}
+	o41 := []any{4, 1, nil}
+	o42 := []any{4, 2, nil}
+	o80 := []any{8, 0, nil}
+	o42c := []any{4, 2, true}
+	osCs := []any{
+		alSym("pro"),
+		o02,
+		o02,
+		o41,
+		nil,
+		o42,
+		o42,
+		o80,
+		o80,
+		o80,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		o42c,
+		o42c,
+	}
+	posCs := alPut(alPut(alPut(map[any]any{}, 0, 0), 4, 1), 8, 2)
+	fin := xaBeA64EvFinalOwners(vCs, irCs, osCs, posCs)
+	irRt := []any{
+		[]any{alSym("lbl"), "f"},
+		[]any{alSym("cbz"), 0, 10},
+		[]any{alSym("cbz"), 1, 13},
+		[]any{alSym("ret")},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("bl"), "rt_div_zero"},
+		[]any{alSym("brk"), 0},
+		[]any{alSym("lbl"), 13},
+		[]any{alSym("mov-rr"), 0, 2},
+		[]any{alSym("ret")},
+	}
+	osRt := []any{alSym("pro"), o02, o41, o42, o42c, o42c, o42c, nil, nil, nil}
+	stRt := xaBeA64EvStubs(irRt, osRt, nil, nil, nil, xaBeA64EvBrOwners(irRt, osRt, map[any]any{}))
+	fNeg := xaBeA64PeepFoldCselFuse3(
+		[]any{alSym("neg-r"), 6, 1},
+		[]any{[]any{alSym("cmp-i"), 5, 0}, []any{alSym("csel"), 5, 1, 6, "eq"}, []any{alSym("ret")}},
+		[]any{64, 0, 0},
+	)
+	fImm4 := xaBeA64PeepFoldCselFuse3(
+		[]any{alSym("movz"), 4, 56, 0},
+		[]any{
+			[]any{alSym("movn"), 5, 55, 0},
+			[]any{alSym("cmp-r"), 0, 1},
+			[]any{alSym("csel"), 4, 4, 5, "eq"},
+			[]any{alSym("ret")},
+		},
+		[]any{48, 48, 16, 0},
+	)
+	fInv3 := xaBeA64PeepFoldCselFuse3(
+		[]any{alSym("movz"), 4, 42, 0},
+		[]any{[]any{alSym("movn"), 5, 42, 0}, []any{alSym("csel"), 4, 4, 5, "gt"}, []any{alSym("ret")}},
+		[]any{48, 16, 0},
+	)
+	return (alEqual(alAt(fin, 10), o80) &&
+		alEqual(alAt(fin, 13), o80) &&
+		alEqual(alAt(fin, 14), []any{4, 1, true}) &&
+		alEqual(alAt(fin, 18), []any{4, 1, true}) &&
+		alEqual(nth(7, stRt), []any{-1, -1, true}) &&
+		alEqual(nth(9, stRt), []any{-1, -1, true}) &&
+		pairp(fNeg) &&
+		alEqual(nth(1, fNeg), []any{alSym("cmp-i"), 5, 0}) &&
+		alEqual(nth(2, fNeg), []any{alSym("csneg"), 5, 1, 1, "eq"}) &&
+		pairp(fImm4) &&
+		alEqual(nth(1, fImm4), []any{alSym("movz"), 4, 56, 0}) &&
+		alEqual(nth(2, fImm4), []any{alSym("cmp-r"), 0, 1}) &&
+		alEqual(alHead(nth(3, fImm4)), []any{alSym("csneg"), 4, 4, 4, "eq"}) &&
+		pairp(fInv3) &&
+		alEqual(nth(1, fInv3), []any{alSym("movz"), 4, 42, 0}) &&
+		alEqual(nth(2, fInv3), []any{alSym("csinv"), 4, 4, 4, "gt"}))
 }
 
 // Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

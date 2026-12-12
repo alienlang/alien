@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4226,6 +4226,111 @@ function xaBeA64LhSelftestRun(ir: unknown): unknown {
     return null;
   } else {
     return rw;
+  }
+}
+
+/** Fold paired `movz`/`movn` constants (`a`, `b` differing by `-a`, `~a`, or `a+1`) + `csel` into `csneg`/`csinv`/`csinc`, or nil. */
+// local
+function xaBeA64PeepFoldCselImmOp(ins: unknown, o0: unknown, csel: unknown): unknown {
+  const op0 = head(ins);
+  const op1 = head(o0);
+  const a = nth(1n, ins);
+  const v = nth(2n, ins);
+  const sh0 = nth(3n, ins);
+  const b = nth(1n, o0);
+  const v2 = nth(2n, o0);
+  const sh1 = nth(3n, o0);
+  const dst = nth(1n, csel);
+  const r1 = nth(2n, csel);
+  const r2 = nth(3n, csel);
+  const cc = nth(4n, csel);
+  if ((!((a >= 0n) &&
+    (a <= 25n) &&
+    (b >= 0n) &&
+    (b <= 25n) &&
+    (!(a === b)) &&
+    al_equal(sh0, 0n) &&
+    al_equal(sh1, 0n) &&
+    (xaBeA64CcCode(cc) < 14n)))) {
+    return null;
+  } else {
+    const cop = ((al_eq(op0, sym("movz")) && al_eq(op1, sym("movn")) && (v > 0n) && (v2 === al_wrap((v - 1n)))) ? sym("csneg") : ((al_eq(op0, sym("movz")) && al_eq(op1, sym("movn")) && (v2 === v)) ? sym("csinv") : ((al_eq(op0, sym("movz")) && al_eq(op1, sym("movz")) && (v2 === al_wrap((v + 1n)))) ? sym("csinc") : ((al_eq(op0, sym("movn")) && al_eq(op1, sym("movz")) && (v2 === al_wrap((v + 1n)))) ? sym("csneg") : ((al_eq(op0, sym("movn")) && al_eq(op1, sym("movz")) && (v2 === v)) ? sym("csinv") : ((al_eq(op0, sym("movn")) && al_eq(op1, sym("movn")) && (v > 0n) && (v2 === al_wrap((v - 1n)))) ? sym("csinc") : null))))));
+    if ((cop === null)) {
+      return null;
+    } else if ((al_equal(r1, a) && al_equal(r2, b))) {
+      return [cop, dst, a, a, cc];
+    } else if ((al_equal(r1, b) && al_equal(r2, a))) {
+      return [cop, dst, a, a, xaBeA64InvertCc(cc)];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold 3/4-insn `neg-r`/`mvn-r`/`add-i 1` + pure `cmp` + `csel` and paired `movz`/`movn` + `[pure cmp]` + `csel` into `csneg`/`csinv`/`csinc`. */
+export function xaBeA64PeepFoldCselFuse3(ins: unknown, out: unknown, lout: unknown): unknown {
+  const op = head(ins);
+  const o0 = head(out);
+  const o1 = head(tail(out));
+  const tailOut = tail(tail(out));
+  const tailLout = tail(tail(lout));
+  const laft = head(tail(lout));
+  if ((al_eq(op, sym("neg-r")) || al_eq(op, sym("mvn-r")) || al_eq(op, sym("add-i")))) {
+    const d = nth(1n, ins);
+    if (((d >= 0n) &&
+      (d <= 25n) &&
+      al_truthy(xaBeA64PeepPureCmpP(head(o0))) &&
+      al_eq(head(o1), sym("csel")) &&
+      ((xaBeA64PeepLiveUd(o0, 0n, 0n, null) & xaBeA64PeepGbit(d)) === 0n) &&
+      (al_equal(nth(1n, o1), d) || ((laft & xaBeA64PeepGbit(d)) === 0n)))) {
+      const fused = xaBeA64PeepFoldCselOp(ins, o1);
+      if ((fused === null)) {
+        return null;
+      } else {
+        return [sym("cselcmp"), o0, fused, tailOut, tailLout, laft];
+      }
+    } else {
+      return null;
+    }
+  } else if (((al_eq(op, sym("movz")) || al_eq(op, sym("movn"))) &&
+    (al_eq(head(o0), sym("movz")) || al_eq(head(o0), sym("movn"))))) {
+    const b = nth(1n, o0);
+    if (((b >= 0n) &&
+      (b <= 25n) &&
+      al_eq(head(o1), sym("csel")) &&
+      (al_equal(nth(1n, o1), b) || ((laft & xaBeA64PeepGbit(b)) === 0n)))) {
+      const fused = xaBeA64PeepFoldCselImmOp(ins, o0, o1);
+      if ((fused === null)) {
+        return null;
+      } else {
+        return [sym("cselimm"), ins, fused, tailOut, tailLout, laft];
+      }
+    } else if (((b >= 0n) &&
+      (b <= 25n) &&
+      al_truthy(xaBeA64PeepPureCmpP(head(o1))) &&
+      pairp(tailOut) &&
+      al_eq(head(head(tailOut)), sym("csel")) &&
+      ((xaBeA64PeepLiveUd(o1, 0n, 0n, null) & xaBeA64PeepGbit(b)) === 0n) &&
+      al_truthy((() => {
+        const o2 = head(tailOut);
+        const lAft2 = head(tailLout);
+        return (al_equal(nth(1n, o2), b) || al_bool(((lAft2 & xaBeA64PeepGbit(b)) === 0n)));
+      })()))) {
+      const o2 = head(tailOut);
+      const fused = xaBeA64PeepFoldCselImmOp(ins, o0, o2);
+      if ((fused === null)) {
+        return null;
+      } else {
+        const lAft2 = head(tailLout);
+        const ud2 = xaBeA64PeepLiveUd(fused, 0n, 0n, null);
+        const lBef2 = ((lAft2 & (536870911n ^ (ud2 >> 29n))) | (ud2 & 536870911n));
+        return [sym("cselimm4"), ins, o1, cons(fused, tail(tailOut)), tailLout, lBef2];
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 
