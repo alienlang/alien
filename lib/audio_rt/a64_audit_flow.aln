@@ -922,6 +922,37 @@
   (def- upper-bound-of ((v av/AVal)) -> i64
     (match v ((av/AVConst c) (if (fx>= c 0) c -1)) ((av/AVRange _ h _ _) (if (fx< h 1073741824) h -1)) (_ -1)))
 
+  ;; Extract exact non-negative `[lo, hi]` interval from `AVal`, or `nil` if unbounded/dirty.
+  (def- aval-eq-bounds ((v av/AVal)) -> (? (pair i64 i64))
+    (match v
+      ((av/AVConst c) (if (fx>= c 0) (cons c c) nil))
+      ((av/AVRange lo hi _ _) (if (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824)) (cons lo hi) nil))
+      ((av/AVRange32 lo hi) (if (and (fx>= lo 0) (fx<= lo hi) (fx< hi 1073741824)) (cons lo hi) nil))
+      (_ nil)))
+
+  ;; Refine `vl` under equality `vl == vr`: only produces `AVConst k` when the intersection is a singleton `[k, k]`.
+  (def- refine-eq-val ((sf i64) (vl av/AVal) (vr av/AVal)) -> av/AVal
+    (if-some (rb (aval-eq-bounds vr))
+      (let* ((rlo (car rb))
+             (rhi (cdr rb))
+             (lb (aval-eq-bounds vl))
+             (nlo
+               (cond
+                 ((null lb) rlo)
+                 ((fx> (car lb) rlo) (car lb))
+                 (t rlo)))
+             (nhi
+               (cond
+                 ((null lb) rhi)
+                 ((fx< (cdr lb) rhi) (cdr lb))
+                 (t rhi))))
+        (cond
+          ((fx> nlo nhi) vl)
+          ((and (fx= sf 0) (dirty32-p vl)) (av/AVRange32 nlo nhi))
+          ((fx= nlo nhi) (av/AVConst nlo))
+          (t (av/AVRange nlo nhi 1 3))))
+      vl))
+
   ;; Propagate refined value `nv` of `lreg` to its intra-block copy/stack-reload origin (`SFor`/`SLoopExit`/`start-xf`).
   (def- apply-refined ((st av/BState) (nr (vec av/AVal)) (lreg i64)) -> av/BState
     (let ((nv (av/reg-get nr lreg))
@@ -1018,10 +1049,16 @@
                   ((and (equal role "_ring_push_n") (fx= cc (enc/CC-HI)) (fx= lreg 2) (equal rval (av/AVConst gg))
                         (not (dirty32-p lval)))
                    (cons (if taken-p st (st-regs st (av/reg-set regs 2 (av/AVRange 1 gg 1 3)))) o))
-                  ;; `table_set` / `bank_set` exact length equality `cmp w3, len; b.ne l_arg`
-                  ((and (fx= cc (enc/CC-NE)) (not taken-p) (fx>= hb 0))
-                   (cons (apply-refined st (av/reg-set regs lreg (if (and (fx= sf 0) (dirty32-p lval))
-                                                                   (av/AVRange32 hb hb) (av/AVConst hb))) lreg) o))
+                  ;; Equality refinement (`b.ne` fallthrough or `b.eq` taken): intersect ranges (singleton -> `AVConst`, else `AVRange`).
+                  ((or (and (fx= cc (enc/CC-NE)) (not taken-p))
+                       (and (fx= cc (enc/CC-EQ)) taken-p))
+                   (let* ((rv1 (if (and (fx= sf 0) (not (w32-exact-p rval))) (av/AVDirty32) rval))
+                          (nl (refine-eq-val sf lval rv1))
+                          (st1 (apply-refined st (av/reg-set regs lreg nl) lreg)))
+                     (if (fx>= rreg 0)
+                       (let ((nr (refine-eq-val sf rv1 lval)))
+                         (cons (apply-refined st1 (av/reg-set (av/bstate-regs st1) rreg nr) rreg) o))
+                       (cons st1 o))))
                   ;; Relational event-unit bound: `cmp j, usz/n_mem; b.cs exit` (`S-EV-IDX` or `S-EV-MEM`)
                   ((and (not taken-p) (fx= cc (enc/CC-CS)) (not (dirty32-p lval))
                         (or (equal rval (av/AVSym (av/S-EV-IDX))) (equal rval (av/AVSym (av/S-EV-MEM)))))
