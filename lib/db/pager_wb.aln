@@ -411,13 +411,15 @@
       (cons t acc)
       (let* ((hr (if (fx<= (fx+ off 32) size) (pread-or-nil wfd 32 off) nil))
              (hdr (if (null hr) "" hr))
-             (nw (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
+             (nw0 (if (fx= (len hdr) 32) (bytes-i64-at hdr 16) -1))
+             (nw (if (fixnump nw0) nw0 -1))
              (okh (and (fx> nw 0) (fx= (bytes-u32-at hdr 0) 827806785) (fx= (bytes-u32-at hdr 4) gen)
-                       (<= nw (fxshr (fx- size (fx+ off 32)) 3))))
+                       (fx<= nw (fxshr (fx- size (fx+ off 32)) 3))))
              (pr (if okh (pread-or-nil wfd (fx* nw 8) (fx+ off 32)) nil))
              (p (if (null pr) "" pr)))
         (if (and okh (fx= (len p) (fx* nw 8)) (fx= (bytes-u32-at hdr 24) (crc32c-str (crc32c-str 0 hdr 0 24) p 0 (len p))))
-          (stage-blocks wfd (fx+ off (fx+ 32 (fx* nw 8))) size ckpt gen (stage-recs p 0 nw ckpt acc))
+          (let ((sr (stage-recs p 0 nw ckpt acc)))
+            (if (car sr) (stage-blocks wfd (fx+ off (fx+ 32 (fx* nw 8))) size ckpt gen (cdr sr)) (cons nil nil)))
           (cons nil nil)))))
 
   ;; True when wfd at offset cand holds a complete APW1 WAL block with matching gen, first LSN > min-lsn, and valid CRC.
@@ -458,17 +460,29 @@
           ((fx>= (fx+ pos (len s)) size) nil)
           (t (wal-has-valid-block-after-p wfd (fx- (fx+ pos (len s)) 3) size gen min-lsn))))))
 
-  ;; Collect the buffered puts of one block payload p (nw words) from word w (records already checked by replay).
-  (def- stage-recs ((p str) (w i64) (nw i64) (ckpt i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (let* ((h (if (fx< w nw) (bytes-i64-at p (fx* w 8)) 0))
-           (ty (fxand h 255)) (sz (fxshr h 8))
-           (lsn (if (and (fx>= sz 5) (fx<= sz (fx- nw w))) (bytes-i64-at p (fx+ (fx* w 8) 8)) 0)))
-      (cond
-        ((or (fx< sz 3) (fx> sz (fx- nw w))) acc)
-        ((and (fx= ty 15) (fx> lsn ckpt))
-         (stage-recs p (fx+ w sz) nw ckpt (cons (cons (bytes-i64-at p (fx+ (fx* w 8) 24)) (bytes-i64-at p (fx+ (fx* w 8) 32))) acc)))
-        ((and (fx= ty 16) (fx> lsn ckpt)) (stage-recs p (fx+ w sz) nw ckpt nil))
-        (t (stage-recs p (fx+ w sz) nw ckpt acc)))))
+  ;; Collect the buffered puts of one block payload p (nw words) from word w, failing closed on non-fixnum words.
+  (def- stage-recs ((p str) (w i64) (nw i64) (ckpt i64) (acc (list (pair i64 i64)))) -> (pair bool (list (pair i64 i64)))
+    (if (fx>= w nw)
+      (cons t acc)
+      (let ((h0 (bytes-i64-at p (fx* w 8))))
+        (if (not (fixnump h0))
+          (cons nil nil)
+          (let* ((ty (fxand h0 255)) (sz (fxshr h0 8)))
+            (cond
+              ((or (fx< sz 3) (fx> sz (fx- nw w))) (cons nil nil))
+              ((and (fx= ty 15) (fx>= sz 5))
+               (let ((lsn0 (bytes-i64-at p (fx+ (fx* w 8) 8)))
+                     (k0 (bytes-i64-at p (fx+ (fx* w 8) 24)))
+                     (v0 (bytes-i64-at p (fx+ (fx* w 8) 32))))
+                 (if (not (and (fixnump lsn0) (fixnump k0) (fixnump v0)))
+                   (cons nil nil)
+                   (stage-recs p (fx+ w sz) nw ckpt (if (fx> lsn0 ckpt) (cons (cons k0 v0) acc) acc)))))
+              ((and (fx= ty 16) (fx>= sz 5))
+               (let ((lsn0 (bytes-i64-at p (fx+ (fx* w 8) 8))))
+                 (if (not (fixnump lsn0))
+                   (cons nil nil)
+                   (stage-recs p (fx+ w sz) nw ckpt (if (fx> lsn0 ckpt) nil acc)))))
+              (t (stage-recs p (fx+ w sz) nw ckpt acc))))))))
 
   ;; Store directory path bytes dir[i..) as 7-byte words from state word w (fixnum-safe for any byte value).
   (def dir-store ((st !i64-vec) (dir str) (i i64) (w i64)) -> !i64-vec
