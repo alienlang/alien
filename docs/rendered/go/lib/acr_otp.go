@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 14 structs | 52 effectful]
+// [Alien pure view (go) | 66 fns, 14 structs | 53 effectful]
 // effects: spawn=8
 package acr_otp
 
@@ -390,6 +390,29 @@ func genFlushStale[R any]() bool {
 	}
 }
 
+// Consume a one-shot proxy's terminal DOWN so completed calls leave zero stale mail.
+// local
+// !caps: !actors
+func otpAwaitDown[M any](p AlPid[M]) bool {
+	__xar_msg := alRecvTimeout(1000) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alHead(__xar_m) == alSym("down")) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			from := alHead(alTail(__xar_m))
+			_ = from
+			if alEqual(from, p) {
+				return true
+			}
+		}
+		panic("non-exhaustive")
+	}
+}
+
 // Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
 // local
 // !caps: (!io !actors)
@@ -404,81 +427,139 @@ func genProxyWait[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], ref int64, mr
 	)
 }
 
-// One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
-// forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
+// One-shot call proxy: sends the request before linking srv (so a send failure such as full
+// mailbox or unserializable payload can never propagate an abnormal exit signal into srv),
+// then watches srv through a removable link (or cancellable remote monitor) and forwards one outcome.
 // local
 // !caps: (!io !actors)
 func genCallProxy[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], req Q, ref int64, caller AlPid[GenReply[R]], timeoutMs int64) AlSym {
 	sup.trapExit(true)
-	sup.link(srv)
 	var me AlPid[GenReply[R]] = self()
-	mref := func() any {
-		__xar_msg := alRecvTimeout(0) // recv-match
-		if __xar_msg == nil {
-			return 0
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("exit")) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				why := alHead(alTail(alTail(__xar_m)))
-				_ = why
-				if (alEqual(p, srv) && alEq(why, alSym("noproc"))) {
-					m := monitor(srv)
-					if numberp(m) {
-						return alWrap((m + 0))
-					} else {
-						return -1
-					}
-				}
-			}
-			return nil
-		}
-	}()
-	if (mref < 0) {
+	if (!alTruthy(__acr_rt_pid_alive(srv))) {
 		send(caller, GenCallFailed{Ref: ref})
 		return alSym("noproc")
 	} else {
 		send(srv, GenCall{Ref: ref, ReplyTo: me, Req: req})
-		got := genProxyWait(srv, ref, mref, timeoutMs)
-		if (mref > 0) {
-			otpDemonitor(mref)
-		} else {
+		sup.link(srv)
+		early := func() any {
+			__xar_msg := alRecvTimeout(0) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(GenCallReply); ok {
+					r2 := __xar_v.Ref
+					_ = r2
+					reply := __xar_v.Val
+					_ = reply
+					if (r2 == ref) {
+						return alCons(true, reply)
+					}
+				}
+				return nil
+			}
+		}()
+		if (!(early == nil)) {
 			sup.unlink(srv)
-		}
-		if (got == nil) {
-			send(caller, GenCallFailed{Ref: ref})
+			send(caller, GenCallReply{Ref: ref, Val: alTail(early)})
+			return alSym("done")
 		} else {
-			send(caller, GenCallReply{Ref: ref, Val: alTail(got)})
+			mref := func() any {
+				__xar_msg := alRecvTimeout(0) // recv-match
+				if __xar_msg == nil {
+					return 0
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if (alIsPair(__xar_m) &&
+						(alHead(__xar_m) == alSym("exit")) &&
+						(alIsPair(alTail(__xar_m)) &&
+							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+						p := alHead(alTail(__xar_m))
+						_ = p
+						why := alHead(alTail(alTail(__xar_m)))
+						_ = why
+						if (alEqual(p, srv) && alEq(why, alSym("noproc"))) {
+							m := monitor(srv)
+							if numberp(m) {
+								return alWrap((m + 0))
+							} else {
+								return -1
+							}
+						}
+					}
+					return nil
+				}
+			}()
+			if (mref < 0) {
+				late := func() any {
+					__xar_msg := alRecvTimeout(0) // recv-match
+					if __xar_msg == nil {
+						return nil
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(GenCallReply); ok {
+							r2 := __xar_v.Ref
+							_ = r2
+							reply := __xar_v.Val
+							_ = reply
+							if (r2 == ref) {
+								return alCons(true, reply)
+							}
+						}
+						return nil
+					}
+				}()
+				if (late == nil) {
+					send(caller, GenCallFailed{Ref: ref})
+				} else {
+					send(caller, GenCallReply{Ref: ref, Val: alTail(late)})
+				}
+				return alSym("noproc")
+			} else {
+				got := genProxyWait(srv, ref, mref, timeoutMs)
+				if (mref > 0) {
+					otpDemonitor(mref)
+				} else {
+					sup.unlink(srv)
+				}
+				if (got == nil) {
+					send(caller, GenCallFailed{Ref: ref})
+				} else {
+					send(caller, GenCallReply{Ref: ref, Val: alTail(got)})
+				}
+				return alSym("done")
+			}
 		}
-		return alSym("done")
 	}
 }
 
-// Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
-// list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
+// Synchronous call with crash fast-fail and timeout; a monitored one-shot proxy keeps the server's
+// monitor list bounded, absorbs late replies, and fast-fails if sending the request fails.
 // !caps: (!io !actors)
 func genCall[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], req Q, timeoutMs int64) *R {
-	genFlushStale()
-	var me AlPid[GenReply[R]] = self()
-	ref_2 := otpFreshRef()
-	tms := func() any { if (timeoutMs < 0) { return -1 }; return otpClampMs(timeoutMs) }()
-	_p := spawn(
-		func() any {
-			return genCallProxy(srv, req, ref_2, me, tms)
-		},
-		nil,
-	)
-	return recvMatchOpt(
-		tms,
-		alWrap((tms + 2000)),
-		nil,
-		(GenCallReply{Ref: r2, Val: reply})(_when, (r2 == ref_2), reply),
-		(GenCallFailed{Ref: r2})(_when, (r2 == ref_2), nil),
-	)
+	if (!alTruthy(__acr_rt_pid_alive(srv))) {
+		return nil
+	} else {
+		genFlushStale()
+		var me AlPid[GenReply[R]] = self()
+		ref_2 := otpFreshRef()
+		tms := func() any { if (timeoutMs < 0) { return -1 }; return otpClampMs(timeoutMs) }()
+		proxy := spawn(
+			func() any {
+				return genCallProxy(srv, req, ref_2, me, tms)
+			},
+			nil,
+		)
+		monitor(proxy)
+		return recvMatchOpt(
+			tms,
+			alWrap((tms + 2000)),
+			nil,
+			(GenCallReply{Ref: r2, Val: reply})(_when, (r2 == ref_2), otpAwaitDown(proxy), reply),
+			(GenCallFailed{Ref: r2})(_when, (r2 == ref_2), otpAwaitDown(proxy), nil),
+			([]any{alSym("down"), p, _})(_when, alEqual(p, proxy), nil),
+		)
+	}
 }
 
 // Asynchronous fire-and-forget cast to a gen-server.
@@ -629,6 +710,12 @@ type DynSupStop[M any] struct {
 
 func (DynSupStop[M]) isDynSupCmd() {}
 
+type DynSupChildLinked[M any] struct {
+	Cpid AlPid[M]
+}
+
+func (DynSupChildLinked[M]) isDynSupCmd() {}
+
 // Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
 // the restart timestamps inside the sliding intensity window.
 type DsupState[M any] struct {
@@ -655,19 +742,37 @@ func dsupPruneTs(ts []int64, now int64, windowNs int64, acc []int64) []int64 {
 	}
 }
 
-// Spawn a child that links itself to the supervisor before running its body, so a fast
-// normal exit can never race the link into a spurious noproc crash report.
+// Spawn a child that links itself to the supervisor and confirms the link before running its body,
+// preventing both spurious noproc reports on fast normal exit and unlinked ghost children if killed
+// immediately after dyn-sup-start-child returns.
 // local
 // !caps: (!actors !ef)
 func dsupSpawnChild[M any, R any](supSelf AlPid[DynSupCmd[M]], body func(AlSym) R, cid AlSym) AlPid[M] {
 	var c AlPid[M] = spawn(
 		func() any {
 			sup.link(supSelf)
+			{
+				var me AlPid[M] = self()
+				send(supSelf, DynSupChildLinked{Cpid: me})
+			}
 			return body(cid)
 		},
 		nil,
 	)
-	return c
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return c
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(DynSupChildLinked); ok {
+			p := __xar_v.Cpid
+			_ = p
+			if alEqual(p, c) {
+				return c
+			}
+		}
+		panic("non-exhaustive")
+	}
 }
 
 // Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
@@ -1517,53 +1622,128 @@ func tpProxyWait[A any, R any](pool AlPid[TaskPoolCmd[A, R]], ref int64, mref in
 	)
 }
 
-// One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
-// crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+// One-shot submit proxy: sends TpSubmit before linking pool (so a send failure cannot propagate an
+// abnormal exit into pool), then watches pool via a removable link or remote monitor.
 // local
 // !caps: (!io !actors)
 func tpSubmitProxy[A any, R any](pool AlPid[TaskPoolCmd[A, R]], arg A, ref int64, dl int64, caller AlPid[TaskPoolReply[R]], timeoutMs int64) AlSym {
 	sup.trapExit(true)
-	sup.link(pool)
 	var me AlPid[TaskPoolReply[R]] = self()
-	mref := func() any {
-		__xar_msg := alRecvTimeout(0) // recv-match
-		if __xar_msg == nil {
-			return 0
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("exit")) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				why := alHead(alTail(alTail(__xar_m)))
-				_ = why
-				if (alEqual(p, pool) && alEq(why, alSym("noproc"))) {
-					m := monitor(pool)
-					if numberp(m) {
-						return alWrap((m + 0))
-					} else {
-						return -1
-					}
-				}
-			}
-			return nil
-		}
-	}()
-	if (mref < 0) {
+	if (!alTruthy(__acr_rt_pid_alive(pool))) {
 		send(caller, TpError{Ref: ref})
 		return alSym("noproc")
 	} else {
 		send(pool, TpSubmit{Ref: ref, Caller: me, Arg: arg, Deadline: dl})
-		rep := tpProxyWait(pool, ref, mref, timeoutMs)
-		if (mref > 0) {
-			otpDemonitor(mref)
-		} else {
+		sup.link(pool)
+		early := func() any {
+			__xar_msg := alRecvTimeout(0) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(TpResult); ok {
+					r2 := __xar_v.Ref
+					_ = r2
+					result := __xar_v.Val
+					_ = result
+					if (r2 == ref) {
+						return TpResult{Ref: ref, Val: result}
+					}
+				}
+				if __xar_v, ok := __xar_m.(TpError); ok {
+					r2 := __xar_v.Ref
+					_ = r2
+					if (r2 == ref) {
+						return TpError{Ref: ref}
+					}
+				}
+				if __xar_v, ok := __xar_m.(TpFull); ok {
+					r2 := __xar_v.Ref
+					_ = r2
+					if (r2 == ref) {
+						return TpFull{Ref: ref}
+					}
+				}
+				return nil
+			}
+		}()
+		if (!(early == nil)) {
 			sup.unlink(pool)
+			send(caller, early)
+			return alSym("done")
+		} else {
+			mref := func() any {
+				__xar_msg := alRecvTimeout(0) // recv-match
+				if __xar_msg == nil {
+					return 0
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if (alIsPair(__xar_m) &&
+						(alHead(__xar_m) == alSym("exit")) &&
+						(alIsPair(alTail(__xar_m)) &&
+							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+						p := alHead(alTail(__xar_m))
+						_ = p
+						why := alHead(alTail(alTail(__xar_m)))
+						_ = why
+						if (alEqual(p, pool) && alEq(why, alSym("noproc"))) {
+							m := monitor(pool)
+							if numberp(m) {
+								return alWrap((m + 0))
+							} else {
+								return -1
+							}
+						}
+					}
+					return nil
+				}
+			}()
+			if (mref < 0) {
+				late := func() any {
+					__xar_msg := alRecvTimeout(0) // recv-match
+					if __xar_msg == nil {
+						return TpError{Ref: ref}
+					} else {
+						__xar_m := alAt(__xar_msg, 1)
+						if __xar_v, ok := __xar_m.(TpResult); ok {
+							r2 := __xar_v.Ref
+							_ = r2
+							result := __xar_v.Val
+							_ = result
+							if (r2 == ref) {
+								return TpResult{Ref: ref, Val: result}
+							}
+						}
+						if __xar_v, ok := __xar_m.(TpError); ok {
+							r2 := __xar_v.Ref
+							_ = r2
+							if (r2 == ref) {
+								return TpError{Ref: ref}
+							}
+						}
+						if __xar_v, ok := __xar_m.(TpFull); ok {
+							r2 := __xar_v.Ref
+							_ = r2
+							if (r2 == ref) {
+								return TpFull{Ref: ref}
+							}
+						}
+						return nil
+					}
+				}()
+				send(caller, late)
+				return alSym("noproc")
+			} else {
+				rep := tpProxyWait(pool, ref, mref, timeoutMs)
+				if (mref > 0) {
+					otpDemonitor(mref)
+				} else {
+					sup.unlink(pool)
+				}
+				send(caller, rep)
+				return alSym("done")
+			}
 		}
-		send(caller, rep)
-		return alSym("done")
 	}
 }
 
@@ -1579,19 +1759,21 @@ func taskPoolSubmit[A any, R any](pool AlPid[TaskPoolCmd[A, R]], arg A, timeoutM
 		ref_2 := otpFreshRef()
 		tms := func() any { if (timeoutMs < 0) { return -1 }; return otpClampMs(timeoutMs) }()
 		dl := func() any { if (tms < 0) { return 0 }; return alWrap((sysTimeNs() + alWrap((tms * 1000000)))) }()
-		_p := spawn(
+		proxy := spawn(
 			func() any {
 				return tpSubmitProxy(pool, arg, ref_2, dl, me, tms)
 			},
 			nil,
 		)
+		monitor(proxy)
 		return recvMatchOpt(
 			tms,
 			alWrap((tms + 2000)),
 			nil,
-			(TpResult{Ref: r2, Val: result})(_when, (r2 == ref_2), result),
-			(TpError{Ref: r2})(_when, (r2 == ref_2), nil),
-			(TpFull{Ref: r2})(_when, (r2 == ref_2), nil),
+			(TpResult{Ref: r2, Val: result})(_when, (r2 == ref_2), otpAwaitDown(proxy), result),
+			(TpError{Ref: r2})(_when, (r2 == ref_2), otpAwaitDown(proxy), nil),
+			(TpFull{Ref: r2})(_when, (r2 == ref_2), otpAwaitDown(proxy), nil),
+			([]any{alSym("down"), p, _})(_when, alEqual(p, proxy), nil),
 		)
 	}
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3302,10 +3302,9 @@ function xaBeA64PpDeadAtLblP(r, lbl, lblM, linM) {
 
 /**
  * True when GPR `r` (`0..25`) is provably dead immediately before `xs` using bounded forward scan + `lbl-m`/`lin-m`.
- * At `ret`, only `x0` is live for single-return `no-tc` functions (`single-ret-p`), else all `x0..x7` stay live.
+ * At `ret`, only `x0` is live when `single-ret-p` or when `(str-x 31 28 224)` clears MV-return state (non-`raw-mv-p`).
  */
-// local
-function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, fuel) {
+function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, origSr, rawMvP, fuel) {
   if (((xs === null) || (fuel <= 0n) || (r < 0n) || (r > 25n))) {
     return null;
   } else {
@@ -3332,14 +3331,14 @@ function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, fuel) {
       }
       case sym("lbl"):
       {
-        return xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, al_wrap((fuel - 1n)));
+        return xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, origSr, rawMvP, al_wrap((fuel - 1n)));
       }
       case sym("bcond"):
       case sym("bcond-far"):
       {
         return (
           al_truthy(xaBeA64PpDeadAtLblP(r, nth(2n, ins), lblM, linM))
-            ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, al_wrap((fuel - 1n)))
+            ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, origSr, rawMvP, al_wrap((fuel - 1n)))
             : null
         );
       }
@@ -3352,7 +3351,7 @@ function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, fuel) {
           (!(head(tail(ins)) === r))
             ? (
               al_truthy(xaBeA64PpDeadAtLblP(r, nth(2n, ins), lblM, linM))
-                ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, al_wrap((fuel - 1n)))
+                ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, origSr, rawMvP, al_wrap((fuel - 1n)))
                 : null
             )
             : null
@@ -3367,7 +3366,7 @@ function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, fuel) {
           (!(head(tail(ins)) === r))
             ? (
               al_truthy(xaBeA64PpDeadAtLblP(r, nth(3n, ins), lblM, linM))
-                ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, al_wrap((fuel - 1n)))
+                ? xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, origSr, rawMvP, al_wrap((fuel - 1n)))
                 : null
             )
             : null
@@ -3378,12 +3377,16 @@ function xaBeA64PpDeadAfterP(r, xs, lblM, linM, callUseM, singleRetP, fuel) {
         const ud = xaBeA64PeepLiveUd(ins, 477630463n, 477626369n, callUseM);
         const u = (ud & 536870911n);
         const d = (ud >> 29n);
+        const sr1 = (((!al_truthy(rawMvP)) && al_equal(ins, [sym("str-x"), 31n, 28n, 224n])) ? true : ((al_eq(op, sym("bl")) ||
+          al_eq(op, sym("blr")) ||
+          ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) && al_equal(nth(2n, ins), 28n)) ||
+          (al_eq(op, sym("stp-off")) && al_equal(nth(3n, ins), 28n))) ? origSr : singleRetP));
         if ((!((u & rb) === 0n))) {
           return null;
         } else if ((!((d & rb) === 0n))) {
           return true;
         } else {
-          return xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, singleRetP, al_wrap((fuel - 1n)));
+          return xaBeA64PpDeadAfterP(r, tail(xs), lblM, linM, callUseM, sr1, origSr, rawMvP, al_wrap((fuel - 1n)));
         }
       }
     }
@@ -3463,9 +3466,12 @@ function xaBeA64PpRetgtStore(st, oldR, newR) {
   }
 }
 
-/** Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`). */
+/**
+ * Post-liveness AArch64 micro-peepholes (`mvn+and -> bic`, dead `sbfm`/`ubfm`/`movz 0` before narrow store, `cmp+bcond+sub -> subs+bcond`,
+ * `add1/neg/mvn + csel`, `cset+cmp0+csel*`, `cset+cbz/cbnz -> bcond/cbz/tbz`, `and+cmp0 -> tst/tbz`, and dead `add-i 16`).
+ */
 // local
-function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
+function xaBeA64PostPeepLoop(xs, lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -3484,7 +3490,11 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
           ((a === r) || (b === r))
             ? (
               (!((a === r) && (b === r)))
-                ? ((d === r) ? true : xaBeA64PpDeadAfterP(r, tail(r1), lblM, linM, callUseM, singleRetP, 12n))
+                ? (
+                  (d === r)
+                    ? true
+                    : xaBeA64PpDeadAfterP(r, tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+                )
                 : null
             )
             : null
@@ -3494,8 +3504,8 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
       const s = nth(2n, ins);
       const a2 = head(r1);
       const other = ((nth(3n, a2) === r) ? nth(2n, a2) : nth(3n, a2));
-      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons([sym("bic-r"), nth(1n, a2), other, s], acc));
-    } else if ((al_eq(op, sym("sbfm")) &&
+      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons([sym("bic-r"), nth(1n, a2), other, s], acc));
+    } else if (((al_eq(op, sym("sbfm")) || al_eq(op, sym("ubfm"))) &&
       (nth(3n, ins) === 0n) &&
       (nth(2n, ins) < 31n) &&
       ((nth(4n, ins) === 7n) || (nth(4n, ins) === 15n) || (nth(4n, ins) === 31n)) &&
@@ -3508,7 +3518,7 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
               (sb <= al_wrap((nth(4n, ins) + 1n)))
                 ? (
                   (!(xaBeA64PpRetgtStore(head(r1), nth(1n, ins), nth(2n, ins)) === null))
-                    ? xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, 12n)
+                    ? xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
                     : null
                 )
                 : null
@@ -3517,15 +3527,15 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
         );
       })()))) {
       const nst = xaBeA64PpRetgtStore(head(r1), nth(1n, ins), nth(2n, ins));
-      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons(nst, acc));
+      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(nst, acc));
     } else if ((al_eq(op, sym("movz")) &&
       al_equal(nth(2n, ins), 0n) &&
       al_equal(nth(3n, ins), 0n) &&
       pairp(r1) &&
       (!(xaBeA64PpRetgtStore(head(r1), nth(1n, ins), 31n) === null)) &&
-      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, 12n)))) {
+      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)))) {
       const nst = xaBeA64PpRetgtStore(head(r1), nth(1n, ins), 31n);
-      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons(nst, acc));
+      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(nst, acc));
     } else if ((al_eq(op, sym("cmp-i")) &&
       (nth(1n, ins) < 31n) &&
       pairp(r1) &&
@@ -3552,239 +3562,86 @@ function xaBeA64PostPeepLoop(xs, lblM, linM, callUseM, singleRetP, acc) {
       const r = nth(1n, ins);
       const k = nth(2n, ins);
       const br = head(r1);
-      return xaBeA64PostPeepLoop(tail(tail(r1)), lblM, linM, callUseM, singleRetP, cons(br, cons([sym("subs-i"), r, r, k], acc)));
+      return xaBeA64PostPeepLoop(tail(tail(r1)), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(br, cons([sym("subs-i"), r, r, k], acc)));
     } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("neg-r")) || al_eq(op, sym("mvn-r"))) &&
       pairp(r1) &&
       al_eq(head(head(r1)), sym("csel")) &&
       (!(xaBeA64PeepFoldCselOp(ins, head(r1)) === null)) &&
       (al_equal(nth(1n, head(r1)), nth(1n, ins)) ||
-        al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, 12n))))) {
-      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons(xaBeA64PeepFoldCselOp(ins, head(r1)), acc));
+        al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n))))) {
+      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(xaBeA64PeepFoldCselOp(ins, head(r1)), acc));
     } else if ((al_eq(op, sym("add-i")) &&
       al_equal(nth(3n, ins), 16n) &&
       (nth(1n, ins) < 26n) &&
-      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), r1, lblM, linM, callUseM, singleRetP, 48n)))) {
-      return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, acc);
-    } else {
-      return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, cons(ins, acc));
-    }
-  }
-}
-
-/** Count `(cons all-refs uncond-b-refs)` per label across an AArch64 IR list (including inline data label refs). */
-// local
-function xaBeA64RotCountRefs(xs, allM, bM) {
-  if ((xs === null)) {
-    return cons(allM, bM);
-  } else {
-    const ins = head(xs);
-    const op = head(ins);
-    const tgt = (() => {
-      switch (op) {
-        case sym("b"):
-        case sym("b-far"):
-        case sym("bl"):
-        case sym("u64-lbl"):
-        case sym("addr"):
-        {
-          return head(tail(ins));
-        }
-        case sym("bcond"):
-        case sym("bcond-far"):
-        case sym("cbz"):
-        case sym("cbz-far"):
-        case sym("cbnz"):
-        case sym("cbnz-far"):
-        case sym("adr-lbl"):
-        case sym("adr-lbl-add"):
-        case sym("adr-ldr-x"):
-        {
-          return nth(2n, ins);
-        }
-        case sym("tbz"):
-        case sym("tbz-far"):
-        case sym("tbnz"):
-        case sym("tbnz-far"):
-        case sym("adr-str-x"):
-        {
-          return nth(3n, ins);
-        }
-        default:
-        {
-          return null;
-        }
+      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), r1, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 48n)))) {
+      return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc);
+    } else if ((al_eq(op, sym("cset")) &&
+      (nth(1n, ins) < 31n) &&
+      (xaBeA64CcCode(nth(2n, ins)) < 14n) &&
+      pairp(r1) &&
+      (al_eq(head(head(r1)), sym("cbz")) || al_eq(head(head(r1)), sym("cbnz"))) &&
+      al_equal(nth(1n, head(r1)), nth(1n, ins)) &&
+      al_truthy(xaBeA64PpDeadAtLblP(nth(1n, ins), nth(2n, head(r1)), lblM, linM)) &&
+      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)))) {
+      const br = head(r1);
+      const tgt = nth(2n, br);
+      const effCc = (al_eq(head(br), sym("cbnz")) ? nth(2n, ins) : xaBeA64InvertCc(nth(2n, ins)));
+      const c0Br = (
+        (pairp(acc) &&
+          (!(flagM === null)) &&
+          al_truthy(xaBeA64PeepFlagsDeadBothP(tail(r1), tgt, flagM)))
+          ? xaBeA64PpCmp0Br(head(acc), effCc, tgt)
+          : null
+      );
+      if ((!(c0Br === null))) {
+        return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(c0Br, tail(acc)));
+      } else {
+        return xaBeA64PostPeepLoop(tail(r1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons([sym("bcond"), effCc, tgt], acc));
       }
-    })();
-    return xaBeA64RotCountRefs(tail(xs), (
-      (tgt === null)
-        ? allM
-        : mapPut(allM, tgt, al_wrap(((allM.has(tgt) ? (allM.get(tgt) ?? null) : 0n) + 1n)))
-    ), (
-      (al_eq(op, sym("b")) && (!(tgt === null)))
-        ? mapPut(bM, tgt, al_wrap(((bM.has(tgt) ? (bM.get(tgt) ?? null) : 0n) + 1n)))
-        : bM
-    ));
-  }
-}
-
-/** True when `ins` is a side-effect-free single-instruction flag setter safe to rotate to a loop back-edge. */
-// local
-function xaBeA64RotCmpP(ins) {
-  switch (head(ins)) {
-    case sym("cmp-r"):
-    case sym("cmp-i"):
-    case sym("cmn-i"):
-    case sym("cmp-i12"):
-    case sym("cmn-i12"):
-    case sym("tst-r"):
-    case sym("tst-bm"):
-    {
-      return true;
-    }
-    default:
-    {
-      return null;
-    }
-  }
-}
-
-/** True when `op` is an unconditional terminator so the next `(lbl ...)` is NOT entered by fallthrough. */
-// local
-function xaBeA64RotUncondTermP(op) {
-  switch (op) {
-    case sym("b"):
-    case sym("b-far"):
-    case sym("br"):
-    case sym("ret"):
-    case sym("brk"):
-    {
-      return true;
-    }
-    default:
-    {
-      return null;
-    }
-  }
-}
-
-/** True when `xs` contains `(b tgt)` later in the IR list (ensures `tgt` is a genuine loop back-edge). */
-// local
-function xaBeA64RotHasBAfterP(xs, tgt) {
-  if ((xs === null)) {
-    return null;
-  } else if ((al_eq(head(head(xs)), sym("b")) && al_equal(head(tail(head(xs))), tgt))) {
-    return true;
-  } else {
-    return xaBeA64RotHasBAfterP(tail(xs), tgt);
-  }
-}
-
-/**
- * Rotate single-pred top-tested loops into bottom-tested form: handles both `(b Lb) (lbl Lh) CMP (bcond cc Lx) (lbl Lb)`
- * (shrink-wrapped) and fallthrough `(lbl Lh) CMP (bcond cc Lx) ... (b Lh)`.
- */
-// local
-function xaBeA64RotCollect(xs, allRefs, bRefs, rotM, acc) {
-  if ((xs === null)) {
-    return cons(reverse(acc), rotM);
-  } else {
-    const ins = head(xs);
-    const r1 = tail(xs);
-    if ((al_eq(head(ins), sym("b")) &&
-      pairp(r1) &&
-      al_eq(head(head(r1)), sym("lbl")) &&
-      al_truthy((() => {
-        const lh = head(tail(head(r1)));
-        return (
-          al_truthy(xaBeA64PeepLocalLblP(lh))
-            ? (
-              al_bool(allRefs.has(lh)) &&
-              (
-                al_bool(((allRefs.get(lh) ?? null) === 1n)) &&
-                (al_bool(bRefs.has(lh)) && al_bool(((bRefs.get(lh) ?? null) === 1n)))
-              )
-            )
-            : null
-        );
-      })()) &&
-      pairp(tail(r1)) &&
-      al_truthy(xaBeA64RotCmpP(head(tail(r1)))) &&
-      pairp(tail(tail(r1))) &&
-      al_eq(head(nth(2n, r1)), sym("bcond")) &&
-      pairp(tail(tail(tail(r1)))) &&
-      al_eq(head(nth(3n, r1)), sym("lbl")) &&
-      al_equal(head(tail(ins)), head(tail(nth(3n, r1)))) &&
-      (!(al_equal(head(tail(head(r1))), head(tail(ins))))) &&
-      (!(al_equal(head(tail(head(r1))), nth(2n, nth(2n, r1))))) &&
-      al_truthy((() => {
-        const cc = nth(1n, nth(2n, r1));
-        return (al_bool((!(al_equal(cc, "al")))) && al_bool((!(al_equal(cc, "nv")))));
-      })()))) {
-      const lh = head(tail(head(r1)));
-      const cmpIns = head(tail(r1));
-      const brIns = nth(2n, r1);
-      const lb = head(tail(ins));
-      const invCc = xaBeA64InvertCc(nth(1n, brIns));
-      const lx = nth(2n, brIns);
-      return xaBeA64RotCollect(tail(tail(tail(r1))), allRefs, bRefs, mapPut(rotM, lh, [cmpIns, [sym("bcond"), invCc, lb], [sym("b"), lx]]), acc);
-    } else if ((al_eq(head(ins), sym("lbl")) &&
-      pairp(acc) &&
-      (!al_truthy(xaBeA64RotUncondTermP(head(head(acc))))) &&
-      al_truthy((() => {
-        const lh = head(tail(ins));
-        return (
-          al_truthy(xaBeA64PeepLocalLblP(lh))
-            ? (
-              al_bool(allRefs.has(lh)) &&
-              (
-                al_bool(((allRefs.get(lh) ?? null) === 1n)) &&
-                (al_bool(bRefs.has(lh)) && al_bool(((bRefs.get(lh) ?? null) === 1n)))
-              )
-            )
-            : null
-        );
-      })()) &&
-      pairp(r1) &&
-      al_truthy(xaBeA64RotCmpP(head(r1))) &&
-      pairp(tail(r1)) &&
-      al_eq(head(head(tail(r1))), sym("bcond")) &&
-      al_truthy((() => {
-        const cc = nth(1n, head(tail(r1)));
-        const lh = head(tail(ins));
-        return (
-          (!(al_equal(cc, "al")))
-            ? (
-              (!(al_equal(cc, "nv")))
-                ? ((!(al_equal(lh, nth(2n, head(tail(r1)))))) ? xaBeA64RotHasBAfterP(tail(tail(r1)), lh) : null)
+    } else if ((al_eq(op, sym("cset")) &&
+      (!(xaBeA64PpFoldCsetCsel(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP) === null)))) {
+      const ch = xaBeA64PpFoldCsetCsel(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      const outXs = head(ch);
+      const tail_2 = tail(ch);
+      const cs1 = head(outXs);
+      const cs2 = (
+        ((tail(outXs) === null) &&
+          pairp(acc) &&
+          al_eq(head(cs1), sym("csel")) &&
+          al_truthy((() => {
+            const p = head(acc);
+            return (
+              (al_eq(head(p), sym("add-i")) || al_eq(head(p), sym("neg-r")) || al_eq(head(p), sym("mvn-r")))
+                ? (
+                  (!(al_equal(nth(2n, p), nth(1n, ins))))
+                    ? (
+                      (!(xaBeA64PeepFoldCselOp(p, cs1) === null))
+                        ? (
+                          al_equal(nth(1n, cs1), nth(1n, p))
+                            ? true
+                            : xaBeA64PpDeadAfterP(nth(1n, p), tail_2, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 32n)
+                        )
+                        : null
+                    )
+                    : null
+                )
                 : null
-            )
-            : null
-        );
-      })()))) {
-      const lh = head(tail(ins));
-      const cmpIns = head(r1);
-      const brIns = head(tail(r1));
-      const invCc = xaBeA64InvertCc(nth(1n, brIns));
-      const lx = nth(2n, brIns);
-      return xaBeA64RotCollect(tail(tail(r1)), allRefs, bRefs, mapPut(rotM, lh, [cmpIns, [sym("bcond"), invCc, lh], [sym("b"), lx]]), cons(ins, cons(brIns, cons(cmpIns, acc))));
+            );
+          })()))
+          ? xaBeA64PeepFoldCselOp(head(acc), cs1)
+          : null
+      );
+      if ((!(cs2 === null))) {
+        return xaBeA64PostPeepLoop(tail_2, lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(cs2, tail(acc)));
+      } else {
+        return xaBeA64PostPeepLoop(tail_2, lblM, linM, flagM, callUseM, singleRetP, rawMvP, xaRevPrepend(outXs, acc));
+      }
+    } else if (((al_eq(op, sym("and-bm")) || al_eq(op, sym("and-bm0")) || al_eq(op, sym("and-r"))) &&
+      (!(xaBeA64PpFoldAndCmp0(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP) === null)))) {
+      const rw = xaBeA64PpFoldAndCmp0(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return xaBeA64PostPeepLoop(tail(rw), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(head(rw), acc));
     } else {
-      return xaBeA64RotCollect(r1, allRefs, bRefs, rotM, cons(ins, acc));
-    }
-  }
-}
-
-/** Substitute rotated `(b Lh)` back-edges using `rot-m` from `xa-be-a64-rot-collect`. */
-// local
-function xaBeA64RotApply(xs, rotM, acc) {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else {
-    const ins = head(xs);
-    if ((al_eq(head(ins), sym("b")) && rotM.has(head(tail(ins))))) {
-      const rep = (rotM.get(head(tail(ins))) ?? null);
-      return xaBeA64RotApply(tail(xs), rotM, cons(nth(2n, rep), cons(nth(1n, rep), cons(nth(0n, rep), acc))));
-    } else {
-      return xaBeA64RotApply(tail(xs), rotM, cons(ins, acc));
+      return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(ins, acc));
     }
   }
 }
@@ -4037,7 +3894,7 @@ function xaBeA64PpFixRetLive(rblks, acc) {
   }
 }
 
-/** Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation). */
+/** Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation). */
 // local
 function xaBeA64PostPeep(ir, callUseM, singleRetP, rawMvP) {
   const sp = xaBeA64PeepSplitBlksEx(
@@ -4065,17 +3922,20 @@ function xaBeA64PostPeep(ir, callUseM, singleRetP, rawMvP) {
       ? new Map()
       : xaBeA64PeepLiveSolve(revBlks, lblM, new Map(), 477626369n, callUseM, 8n)
   );
-  const ir1 = (al_truthy(ladrP) ? ir : xaBeA64PostPeepLoop(ir, lblM, linM, callUseM, singleRetP, null));
+  const flagM = (
+    al_truthy(ladrP)
+      ? null
+      : nth(1n, xaBeA64PeepLabelInfoEx(ir, new Map(), new Map(), new Map(), new Map(), new Map()))
+  );
+  const ir1 = (
+    al_truthy(ladrP)
+      ? ir
+      : xaBeA64PostPeepLoop(ir, lblM, linM, flagM, callUseM, singleRetP, rawMvP, null)
+  );
   if (al_truthy(ladrP)) {
     return ir1;
   } else {
-    const refs = xaBeA64RotCountRefs(ir1, new Map(), new Map());
-    const rc = xaBeA64RotCollect(ir1, head(refs), tail(refs), new Map(), null);
-    if ((al_len(tail(rc)) === 0n)) {
-      return ir1;
-    } else {
-      return xaBeA64RotApply(head(rc), tail(rc), null);
-    }
+    return xaBeA64RotRun(ir1);
   }
 }
 

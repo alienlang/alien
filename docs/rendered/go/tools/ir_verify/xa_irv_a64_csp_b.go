@@ -664,10 +664,26 @@ func xavA64CspArgRen(as any, ps []any, acc []any, ax []any, uniq bool) []any {
 					pairp(alTail(alHead(as))) &&
 					alTruthy(fixnump(alHead(alTail(alHead(as)))))) {
 					al := alAt(ax, 3)
+					pty := alTail(alHead(ps))
+					n := alHead(alTail(alHead(as)))
+					kw := func() any {
+						if alEqual(pty, "val") {
+							s := alWrap(alShl(n, 3))
+							if (alShr(s, 3) == n) {
+								return s
+							} else {
+								return nil
+							}
+						} else if alTruthy(member(pty, []any{"i64", "i32", "i16", "i8", "b1"})) {
+							return n
+						} else {
+							return nil
+						}
+					}()
 					tp := xavA64CspRoot(al, alHead(alHead(ps)), 16)
 					sl := alMapGetOr(alAt(ax, 6), alHead(alHead(ps)), -1)
-					if (!(sl == -1)) {
-						return alCons(alCons(sl, alCons(alCons(alSym("k"), alHead(alTail(alHead(as)))), alCons(alSym("v"), tp))), acc)
+					if ((!(sl == -1)) && alTruthy(fixnump(kw))) {
+						return alCons(alCons(sl, alCons(alCons(alSym("k"), kw), alCons(alSym("v"), tp))), acc)
 					} else {
 						return acc
 					}

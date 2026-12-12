@@ -3472,7 +3472,7 @@ template <typename M = AlVal>
 // effects: (!io !fs-ro !actors !try)
 [[nodiscard]] std::optional<HttpPoolResp> pool_dispatch(HttpPool pool, std::string scheme, std::string origin, std::string host, std::string auth, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, int64_t timeout_ms, std::unordered_map<AlSym, std::string> topts, int64_t cap) {
   const auto req_path = al_if((al_len(path) > int64_t{0}), [&]() { return path; }, [&]() { return "/"; });
-  const auto tmo = al_if((timeout_ms > int64_t{0}), [&]() { return timeout_ms; }, [&]() { return pool.opts.request_timeout_ms; });
+  const auto tmo = clamp_pos(timeout_ms, pool.opts.request_timeout_ms, int64_t{1}, int64_t{86400000});
   const auto deadline_ns = al_fx_add(net::acr_monotonic_ns(), al_fx_mul(tmo, int64_t{1000000}));
   if (!(al_truthy(hp::http_token_range_p(method, int64_t{0}, al_len(method))) &&
     al_truthy(hp::wire_atom_p(req_path)) &&
@@ -3802,11 +3802,12 @@ template <typename M = AlVal>
   }
 }
 
-/// Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+/// Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+/// 16 MiB body cap, reuse allowed.
 // effects: !io
 [[nodiscard]] HttpPoolReqOpts http_pool_req_opts_default(int64_t timeout_ms) {
   return make_httppoolreqopts(
-    al_fx_add(net::acr_monotonic_ns(), al_fx_mul(((timeout_ms > int64_t{0}) ? timeout_ms : int64_t{10000}), int64_t{1000000})),
+    al_fx_add(net::acr_monotonic_ns(), al_fx_mul(clamp_pos(timeout_ms, int64_t{10000}, int64_t{1}, int64_t{86400000}), int64_t{1000000})),
     int64_t{65536},
     int64_t{16777216},
     nullptr

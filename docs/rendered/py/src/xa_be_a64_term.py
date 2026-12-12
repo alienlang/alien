@@ -1745,7 +1745,10 @@ def xa_be_a64_lower_fused_br(bid, last_ins, term, next_bid, air_fn, ctx, st):
             data_map,
             st
         )
-        return xa_be_a64_emit_cc_br(head(res), bid, tbref, fbref, next_bid, air_fn, ctx, tail(res))
+        if al_equal(head(res), "never"):
+            return xa_be_a64_emit_jump_to_bref(bid, fbref, next_bid, air_fn, ctx, tail(res))
+        else:
+            return xa_be_a64_emit_cc_br(head(res), bid, tbref, fbref, next_bid, air_fn, ctx, tail(res))
 
 # Emit an inline trap call on AArch64, setting up an x29/x30 frame first when the enclosing function is frameless.
 def xa_be_a64_emit_trap_call(lbl, fr, st):

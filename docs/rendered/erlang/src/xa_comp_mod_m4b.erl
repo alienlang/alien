@@ -1292,10 +1292,10 @@ xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target,
             end
     end.
 
-%% Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-%% codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+%% Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+%% codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 % local
-xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, NhrCtx, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
+xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [Mod, Sst, Sdefs, JitP, BcloSeen, BcloAcc, RtAcc];
         false ->
@@ -1352,7 +1352,7 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                 nil,
                 Target,
                 nil,
-                nil,
+                PtwNogc,
                 NhrCtx
             ),
             case al_truthy(xa_air_err_p(Res)) of
@@ -1380,6 +1380,7 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                         Nsst,
                         Nsdefs,
                         Target,
+                        PtwNogc,
                         NhrCtx,
                         Jit1,
                         NbSeen,
@@ -1443,6 +1444,7 @@ xa_air_m4b_par_fused_chunk_loop_ex(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl
                 Sst,
                 Sdefs,
                 Target,
+                PtwNogc,
                 case (PtwNhr =:= nil orelse PtwNhr =:= []) of
                     true -> al_cons(local, xa_air_ra_target_x64_for_nhr(Target));
                     false -> al_cons(PtwNhr, xa_air_ra_target_x64_for_nhr(Target))

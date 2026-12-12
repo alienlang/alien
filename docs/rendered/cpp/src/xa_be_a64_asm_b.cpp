@@ -4201,6 +4201,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (d < int64_t{31}) &&
       (rn < int64_t{31}) &&
       al_is_pair(r1) &&
+      al_eq(al_head(al_head(r1)), al_sym("and-bm")) &&
+      al_equal(al_nth(int64_t{1}, al_head(r1)), d) &&
+      al_equal(al_nth(int64_t{2}, al_head(r1)), d) &&
+      al_truthy([&]() -> AlVal {
+        const auto ir1 = al_nth(int64_t{3}, al_head(r1));
+        const auto lo = al_if((ir1 == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(int64_t{64}, ir1); });
+        const auto hi = al_fx_add(lo, al_nth(int64_t{4}, al_head(r1)));
+        return ((lo <= lsl_k) && (hi < int64_t{63}));
+      }())) {
+      const auto ir1 = al_nth(int64_t{3}, al_head(r1));
+      const auto lo = al_if((ir1 == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(int64_t{64}, ir1); });
+      const auto hi = al_fx_add(lo, al_nth(int64_t{4}, al_head(r1)));
+      const auto repl = al_if((hi < lsl_k), [&]() { return al_list(al_sym("movz"), d, int64_t{0}, int64_t{0}); }, [&]() { return al_list(al_sym("ubfm"), d, rn, immr, al_fx_sub(hi, lsl_k)); });
+      return xa_be_a64_peep_run_r6(
+        al_cons(repl, al_tail(r1)),
+        cfg,
+        safe_slot_min,
+        fpd_env,
+        fpd1,
+        copy_m,
+        and_m,
+        slot_m,
+        qslot_m,
+        ext_m,
+        kt,
+        cmp_sig,
+        mvclr_p,
+        edge_m,
+        acc
+      );
+    } else if (al_truthy(is_lsl) &&
+      (d < int64_t{31}) &&
+      (rn < int64_t{31}) &&
+      al_is_pair(r1) &&
       (al_eq(al_head(al_head(r1)), al_sym("sbfm")) || al_eq(al_head(al_head(r1)), al_sym("ubfm"))) &&
       al_equal(al_nth(int64_t{1}, al_head(r1)), d) &&
       al_equal(al_nth(int64_t{2}, al_head(r1)), d) &&
@@ -8603,12 +8637,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 [[nodiscard]] AlVal xa_be_a64_tramp_shared_helpers() {
   const auto specs = xa_be_a64_tramp_tc_specs();
-  const auto a1 = xa_be_a64_tramp_save_tc_x9(specs, sexp(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_save")));
-  const auto a2 = xa_be_a64_tramp_rest_tc_x9(
-    specs,
-    al_cons(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_rest"), a1)
-  );
-  return al_reverse(a2);
+  [[maybe_unused]] const auto _x_th_1 = xa_be_a64_tramp_save_tc_x9(specs, sexp(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_save")));
+  [[maybe_unused]] const auto _x_th_2 = al_cons(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_rest"), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_tramp_rest_tc_x9(specs, _x_th_2);
+  return al_reverse(_x_th_3);
 }
 
 /// Emit inline or outlined AArch64 15-slot TC save onto `acc`.

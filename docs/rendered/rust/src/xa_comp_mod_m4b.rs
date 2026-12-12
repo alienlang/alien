@@ -1199,10 +1199,10 @@ fn xa_air_m4b_par_fused_be_loop(lfuncs: Val, fn_lbl_map: Val, data_map: Val, mod
     }
 }
 
-/// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-/// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+/// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+/// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
-fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, nhr_ctx: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
+fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, ptw_nogc: Val, nhr_ctx: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
     if hfuncs.is_none() {
         vec![mod_, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
@@ -1253,7 +1253,7 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
             None,
             target,
             None,
-            None,
+            ptw_nogc,
             nhr_ctx
         );
         if al_truthy(&(xa_air_err_p(res))) {
@@ -1268,7 +1268,7 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
-            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
+            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, ptw_nogc, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
         }
     }
 }
@@ -1311,7 +1311,7 @@ pub fn xa_air_m4b_par_fused_chunk_loop_ex(hfuncs: Val, data_kinds: Val, fn_lbl_m
     let ptw_nogc = (if pairp(ptw_facts) { head(ptw_facts) } else { None });
     let ptw_nhr = (if pairp(ptw_facts) { tail(ptw_facts) } else { None });
     if (xa_list_len(hfuncs) > 128) {
-        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, if ptw_nhr.is_none() {
+        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, ptw_nogc, if ptw_nhr.is_none() {
             cons(sym("local"), xa_air_ra_target_x64_for_nhr(target))
         } else {
             cons(ptw_nhr, xa_air_ra_target_x64_for_nhr(target))

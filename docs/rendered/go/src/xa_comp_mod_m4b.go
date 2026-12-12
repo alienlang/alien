@@ -1449,10 +1449,10 @@ func xaAirM4bParFusedBeLoop(lfuncs any, fnLblMap any, dataMap any, mod any, sst 
 	}
 }
 
-// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
+// Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+// codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 // local
-func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
+func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap any, bcloTbl any, mod any, sst any, sdefs any, target any, ptwNogc any, nhrCtx any, jitP any, bcloSeen any, bcloAcc any, rtSeen any, rtAcc any, pctx any, kdCtx any) any {
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
@@ -1482,7 +1482,18 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 			},
 		)
 		rr := func() any { if alTruthy(jit1) { return alCons(rtSeen, rtAcc) }; return xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc) }()
-		res := xaBeX64CompileFnWithFactsNhr(afn4, fnLblMap, dataMap, mod, nil, nil, target, nil, nil, nhrCtx)
+		res := xaBeX64CompileFnWithFactsNhr(
+			afn4,
+			fnLblMap,
+			dataMap,
+			mod,
+			nil,
+			nil,
+			target,
+			nil,
+			ptwNogc,
+			nhrCtx,
+		)
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -1505,6 +1516,7 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 				nsst,
 				nsdefs,
 				target,
+				ptwNogc,
 				nhrCtx,
 				jit1,
 				nbSeen,
@@ -1566,6 +1578,7 @@ func xaAirM4bParFusedChunkLoopEx(hfuncs any, dataKinds any, fnLblMap any, dataMa
 			sst,
 			sdefs,
 			target,
+			ptwNogc,
 			func() any { if (ptwNhr == nil) { return alCons(alSym("local"), xaAirRaTargetX64ForNhr(target)) }; return alCons(ptwNhr, xaAirRaTargetX64ForNhr(target)) }(),
 			jitP,
 			bcloSeen,

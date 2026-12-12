@@ -1091,7 +1091,7 @@
         ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b)
          (let* ((a (nth 1 ins)) (b (nth 2 ins))
                 (fp-base (or (xa-be-a64-peep-fpd-src-p b fpd) (fx= b 17)))
-                (na (if fp-base a (xa-be-a64-peep-cp-reg a copy-m)))
+                (na (if (and fp-base (not (fx= a 17))) a (xa-be-a64-peep-cp-reg a copy-m)))
                 (nb (xa-be-a64-peep-cp-reg b copy-m)))
            (if (and (fx= na a) (fx= nb b)) ins (list op na nb (nth 3 ins)))))
         ((str-rx str-rw str-rh str-rb)
@@ -1106,8 +1106,8 @@
         (stp-off
          (let* ((a (nth 1 ins)) (b (nth 2 ins)) (c (nth 3 ins))
                 (fp-base (or (xa-be-a64-peep-fpd-src-p c fpd) (fx= c 17)))
-                (na (if fp-base a (xa-be-a64-peep-cp-reg a copy-m)))
-                (nb (if fp-base b (xa-be-a64-peep-cp-reg b copy-m)))
+                (na (if (and fp-base (not (fx= a 17))) a (xa-be-a64-peep-cp-reg a copy-m)))
+                (nb (if (and fp-base (not (fx= b 17))) b (xa-be-a64-peep-cp-reg b copy-m)))
                 (nc (xa-be-a64-peep-cp-reg c copy-m)))
            (if (and (fx= na a) (fx= nb b) (fx= nc c)) ins (list 'stp-off na nb nc (nth 4 ins)))))
         ((ldp-off stp-d-off ldp-d-off stp-q-off ldp-q-off)
@@ -1690,9 +1690,18 @@
     (or (eq op 'ret)
         (and (eq op 'b) (stringp (nth 1 ins)) (not (xa-be-a64-peep-local-lbl-p (nth 1 ins)))))))
 
+;; True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
+(def- xa-be-a64-peep-epi-const-lbl-p (lbl)
+  (and (stringp lbl)
+       (or (equal lbl "rt_val_t")
+           (equal lbl "rt_val_empty_str")
+           (and (fx>= (len lbl) 5)
+                (let ((p5 (sub lbl 0 5)))
+                  (or (equal p5 "xsym_") (equal p5 "xstr_") (equal p5 "xbig_")))))))
+
 ;; Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 ;; returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-;; `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
+;; `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
 (def- xa-be-a64-peep-epi-match (term rev-pref)
   (cond
     ((and (pairp rev-pref) (equal (car rev-pref) '(ldp-post 29 30 31 2)))
@@ -1705,8 +1714,12 @@
          (list n has-clr (cons term core))
          nil)))
     ((and (eq (car term) 'ret) (pairp rev-pref) (equal (car rev-pref) '(str-x 31 28 224))
-          (pairp (cdr rev-pref)) (equal (cadr rev-pref) '(adr-ldr-x 0 "rt_val_t")))
-     (list 2 nil (list term '(adr-ldr-x 0 "rt_val_t") '(str-x 31 28 224))))
+          (pairp (cdr rev-pref)) (eq (car (cadr rev-pref)) 'adr-ldr-x) (equal (nth 1 (cadr rev-pref)) 0)
+          (xa-be-a64-peep-epi-const-lbl-p (nth 2 (cadr rev-pref))))
+     (list 2 nil (list term (cadr rev-pref) '(str-x 31 28 224))))
+    ((and (eq (car term) 'ret) (pairp rev-pref) (eq (car (car rev-pref)) 'adr-ldr-x)
+          (equal (nth 1 (car rev-pref)) 0) (xa-be-a64-peep-epi-const-lbl-p (nth 2 (car rev-pref))))
+     (list 1 nil (list term (car rev-pref))))
     (t nil)))
 
 ;; Scan `xs` to collect existing label names, per-core `(tot . clr)` occurrence counts, and deterministic key order.
