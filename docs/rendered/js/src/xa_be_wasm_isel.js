@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -1136,7 +1137,7 @@ function xaBeWasmEmitCall(ins, bi, ii, fx, mc, acc) {
     );
     const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, xaBeWasmSlotPre(dsk, fx, a0));
     const info = nth(3n, cr);
-    const a1 = ((!(dsk === null)) ? xaObjWasmMem(55n, 3n, al_wrap((8n * dsk)), xaBeWasmConv(nth(2n, cr), 126n, nth(0n, cr))) : (al_truthy(nth(4n, info)) ? (() => {
+    const a1 = ((!(dsk === null)) ? xaBeWasmSetPre(xaAirVDstName(head(ds)), dsk, nth(2n, cr), fx, nth(0n, cr)) : (al_truthy(nth(4n, info)) ? (() => {
       const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
       return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
     })() : xaBeWasmRecv(ds, nth(2n, cr), null, fx, nth(0n, cr))));
@@ -1189,7 +1190,7 @@ function xaBeWasmEmitCallClo(ins, bi, ii, fx, mc, acc) {
   const a3 = xaBeWasmClearStage(xaListLen(cargs), fx, xaObjWasmCallIndirect(xaBeWasmCloType(), head(r2)));
   const a4 = (
     (!(dsk === null))
-      ? xaObjWasmMem(55n, 3n, al_wrap((8n * dsk)), a3)
+      ? xaBeWasmSetPre(xaAirVDstName(head(ds)), dsk, 126n, fx, a3)
       : xaBeWasmRecv(ds, 126n, null, fx, a3)
   );
   return cons(xaBeWasmReloadAt(bi, ii, xs, fx, a4), tail(r2));
@@ -2632,5 +2633,1195 @@ function xaBeWasmHostEnter(fx, mc, acc) {
     i32(0n),
     gset(xaBeWasmGAct())
   );
+}
+
+/** Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks. */
+function xaBeWasmWslotId(sk, fx) {
+  if ((sk === null)) {
+    return null;
+  } else {
+    const wm = (fx.get("wslot-m") ?? null);
+    const ilb = (fx.get("in-loop-blks") ?? null);
+    const bi = (fx.get("cur-bi") ?? null);
+    if (((wm === null) ||
+      ((!(ilb === null)) && (!(bi === null)) && (!((ilb.get(bi) ?? null) === null))))) {
+      return null;
+    } else {
+      return (wm.get(sk) ?? null);
+    }
+  }
+}
+
+/** Single-level biased-memarg load stub `(base: i64) -> i64` at constant offset `off` for width `nb`. */
+function xaBeWasmLdKBody(off, nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      i64((off - 4096n)),
+      op(124n),
+      ltee(1n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(1n),
+      op(167n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg load stub `(base: i64, off: i64) -> i64` for width `nb`. */
+function xaBeWasmLdOBody(nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      lget(1n),
+      op(124n),
+      i64(4096n),
+      op(125n),
+      ltee(2n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(2n),
+      op(167n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg store stub `(base: i64, val: i64) -> ()` at constant offset `off` for width `nb`. */
+function xaBeWasmStKBody(off, nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      i64((off - 4096n)),
+      op(124n),
+      ltee(2n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(2n),
+      op(167n),
+      lget(1n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg store stub `(base: i64, off: i64, val: i64) -> ()` for width `nb`. */
+function xaBeWasmStOBody(nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      lget(1n),
+      op(124n),
+      i64(4096n),
+      op(125n),
+      ltee(3n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(3n),
+      op(167n),
+      lget(2n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg indexed load stub `(base: i64, idx: i64) -> i64` with shift `sh` and offset `off`. */
+function xaBeWasmLdxKBody(sh, off, nb, memop, al, mc) {
+  const idxA = (
+    (sh === 0n)
+      ? xaBeWasmAsm(null, lget(0n), lget(1n), op(124n))
+      : xaBeWasmAsm(null, lget(0n), lget(1n), i64(sh), op(134n), op(124n))
+  );
+  return [
+    [126n],
+    xaBeWasmAsm(
+      idxA,
+      i64((off - 4096n)),
+      op(124n),
+      ltee(2n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(2n),
+      op(167n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg indexed store stub `(base: i64, idx: i64, val: i64) -> ()` with shift `sh` and offset `off`. */
+function xaBeWasmStxKBody(sh, off, nb, memop, al, mc) {
+  const idxA = (
+    (sh === 0n)
+      ? xaBeWasmAsm(null, lget(0n), lget(1n), op(124n))
+      : xaBeWasmAsm(null, lget(0n), lget(1n), i64(sh), op(134n), op(124n))
+  );
+  return [
+    [126n],
+    xaBeWasmAsm(
+      idxA,
+      i64((off - 4096n)),
+      op(124n),
+      ltee(3n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(3n),
+      op(167n),
+      lget(2n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg indexed load stub `(base: i64, idx: i64, off: i64) -> i64` with shift `sh`. */
+function xaBeWasmLdxOBody(sh, nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      lget(1n),
+      i64(sh),
+      op(134n),
+      op(124n),
+      lget(2n),
+      op(124n),
+      i64(4096n),
+      op(125n),
+      ltee(3n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(3n),
+      op(167n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Single-level biased-memarg indexed store stub `(base: i64, idx: i64, off: i64, val: i64) -> ()` with shift `sh`. */
+function xaBeWasmStxOBody(sh, nb, memop, al, mc) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      lget(1n),
+      i64(sh),
+      op(134n),
+      op(124n),
+      lget(2n),
+      op(124n),
+      i64(4096n),
+      op(125n),
+      ltee(4n),
+      gget(xaBeWasmGLim(nb)),
+      op(86n),
+      trapIf("rt_wasm_oob_trap", mc),
+      lget(4n),
+      op(167n),
+      lget(3n),
+      mem(memop, al, 4096n)
+    )
+  ];
+}
+
+/** Resolve a specialized fixed-offset indexed load stub info for `(mty, scale, const-off)`, or nil. */
+function xaBeWasmLdxSpecStub(mty, sk, ok, mc) {
+  if ((ok === null)) {
+    return null;
+  } else if (((sk === 4n) && al_equal(mty, "i32") && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_ld32_x4_11", mc);
+  } else if (((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n) && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_ld64_x8_11", mc);
+  } else if (((sk === 1n) && al_equal(mty, "i8") && (ok === 14n))) {
+    return xaBeWasmFnInfo("__wasm_ld8_x1_14", mc);
+  } else if (((sk === 1n) && al_equal(mty, "i8") && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_ld8_x1_11", mc);
+  } else {
+    return null;
+  }
+}
+
+/** Resolve a general indexed load stub info for `(mty, scale)`, or nil. */
+function xaBeWasmLdxGenStub(mty, sk, mc) {
+  if (((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))) {
+    return xaBeWasmFnInfo("__wasm_ld64_x8", mc);
+  } else if (((sk === 4n) && al_equal(mty, "i32"))) {
+    return xaBeWasmFnInfo("__wasm_ld32_x4", mc);
+  } else {
+    return null;
+  }
+}
+
+/** Resolve a specialized fixed-offset indexed store stub info for `(mty, scale, const-off)`, or nil. */
+function xaBeWasmStxSpecStub(mty, sk, ok, mc) {
+  if ((ok === null)) {
+    return null;
+  } else if (((sk === 4n) && al_equal(mty, "i32") && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_st32_x4_11", mc);
+  } else if (((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n) && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_st64_x8_11", mc);
+  } else if (((sk === 1n) && al_equal(mty, "i8") && (ok === 11n))) {
+    return xaBeWasmFnInfo("__wasm_st8_x1_11", mc);
+  } else if (((sk === 1n) && al_equal(mty, "i8") && (ok === 19n))) {
+    return xaBeWasmFnInfo("__wasm_st8_x1_19", mc);
+  } else {
+    return null;
+  }
+}
+
+/** Resolve a general indexed store stub info for `(mty, scale)`, or nil. */
+function xaBeWasmStxGenStub(mty, sk, mc) {
+  if (((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))) {
+    return xaBeWasmFnInfo("__wasm_st64_x8", mc);
+  } else if (((sk === 4n) && al_equal(mty, "i32"))) {
+    return xaBeWasmFnInfo("__wasm_st32_x4", mc);
+  } else {
+    return null;
+  }
+}
+
+/** Record a named stub entry `(tag . aux)` into `m` when `nm` is registered in `mc`. */
+// local
+function xaBeWasmSpPut(nm, tag, auxNm, mc, m) {
+  const i0 = xaBeWasmFnInfo(nm, mc);
+  if ((i0 === null)) {
+    return m;
+  } else {
+    const aux = (
+      (auxNm === null)
+        ? null
+        : (() => {
+          const ia = xaBeWasmFnInfo(auxNm, mc);
+          if ((ia === null)) {
+            return null;
+          } else {
+            return nth(0n, ia);
+          }
+        })()
+    );
+    return mapPut(m, nth(0n, i0), cons(tag, aux));
+  }
+}
+
+/** Populate `__wasm_r0..15` rslot entries into stub-peephole map `m`. */
+// local
+function xaBeWasmSpRslots(k, mc, m) {
+  if ((k >= 16n)) {
+    return m;
+  } else {
+    return xaBeWasmSpRslots(al_wrap((k + 1n)), mc, xaBeWasmSpPut(("__wasm_r" + al_str(k)), sym("rslot"), null, mc, m));
+  }
+}
+
+/** Pure leaf body for multi-value fixnum-tag + overflow check `(x: i64) -> (cmp_i32, x << 3)` (`cmp` = 82 ne or 81 eq). */
+function xaBeWasmShl3ChkBody(cmp) {
+  return [
+    [126n],
+    xaBeWasmAsm(
+      null,
+      lget(0n),
+      i64(3n),
+      op(134n),
+      ltee(1n),
+      i64(3n),
+      op(135n),
+      lget(0n),
+      op(cmp),
+      lget(1n)
+    )
+  ];
+}
+
+/** Pure leaf body for outlined tag check `(x & 7) <cmp> k` (`cmp` = 81 eq or 82 ne). */
+function xaBeWasmTagChkBody(k, cmp) {
+  return [null, xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(k), op(cmp))];
+}
+
+/** Outlined tagged-vector writability wrapper `(v: i64) -> i64`: calls `rt_w1d_vec_writable(v - 5)`. */
+function xaBeWasmVecWrBody(mc) {
+  const wi = xaBeWasmFnInfo("rt_w1d_vec_writable", mc);
+  if ((wi === null)) {
+    return [null, xaObjWasmUnreachable(null)];
+  } else {
+    return [null, xaBeWasmAsm(null, lget(0n), i64(5n), op(125n), rcall(nth(0n, wi), mc))];
+  }
+}
+
+/**
+ * Mark every peephole-synthesizable target stub in `stub-m` live in `live-seen` so `finish-prep` builds its body
+ * (any stub remaining uncalled after rewriting is still dropped by `xa-obj-wasm-pp-shake` / `xa-be-wasm-shake-compact`).
+ */
+// local
+function xaBeWasmSpLiveLoop(ks, stubM, seen) {
+  if ((ks === null)) {
+    return seen;
+  } else {
+    const k = head(ks);
+    const v = (stubM.get(k) ?? null);
+    const seen1 = (numberp(v) ? mapPut(seen, v, true) : ((pairp(v) && numberp(tail(v))) ? mapPut(seen, tail(v), true) : seen));
+    return xaBeWasmSpLiveLoop(tail(ks), stubM, seen1);
+  }
+}
+
+/** Return `live-seen` augmented with peephole target stubs present in `stub-m`. */
+function xaBeWasmStubPeepLive(stubM, liveSeen) {
+  if (((stubM === null) || (al_len(stubM) === 0n))) {
+    return liveSeen;
+  } else {
+    return xaBeWasmSpLiveLoop(mapKeys(stubM), stubM, liveSeen);
+  }
+}
+
+/** Build module-level stub index map for pre-pp narrow-load, void-pro, compact tag-check, and post-coloring rslot passes. */
+function xaBeWasmStubPeepMap(mc) {
+  const m0 = (() => {
+    const __th_1 = new Map();
+    const __th_2 = xaBeWasmSpPut("__wasm_ld8", sym("ld8"), "__wasm_ld8u", mc, __th_1);
+    const __th_3 = xaBeWasmSpPut("__wasm_ld8_o", sym("ld8"), "__wasm_ld8u_o", mc, __th_2);
+    const __th_4 = xaBeWasmSpPut("__wasm_ld8_x1_14", sym("ld8"), "__wasm_ld8u_x1_14", mc, __th_3);
+    const __th_5 = xaBeWasmSpPut("__wasm_ld8_x1_11", sym("ld8"), "__wasm_ld8u_x1_11", mc, __th_4);
+    const __th_6 = xaBeWasmSpPut("__wasm_ld32", sym("ld32"), null, mc, __th_5);
+    const __th_7 = xaBeWasmSpPut("__wasm_ld32_o", sym("ld32"), null, mc, __th_6);
+    const __th_8 = xaBeWasmSpPut("__wasm_ld32_x4", sym("ld32"), null, mc, __th_7);
+    const __th_9 = xaBeWasmSpPut("__wasm_ld32_x4_11", sym("ld32"), null, mc, __th_8);
+    const __th_10 = xaBeWasmSpPut("__wasm_pro", sym("pro"), "__wasm_pro_v", mc, __th_9);
+    const __th_11 = xaBeWasmSpPut("__wasm_pro_ng", sym("pro"), "__wasm_pro_v_ng", mc, __th_10);
+    return xaBeWasmSpRslots(0n, mc, __th_11);
+  })();
+  if ((!(al_truthy(xaBeWasmO(mc, "compact"))))) {
+    return m0;
+  } else {
+    const wi = xaBeWasmFnInfo("rt_w1d_vec_writable", mc);
+    const vw = xaBeWasmFnInfo("__wasm_vec_wr", mc);
+    const m1 = (
+      ((!(wi === null)) && (!(vw === null)))
+        ? mapPut(m0, sym("vec-wr"), cons(nth(0n, wi), nth(0n, vw)))
+        : m0
+    );
+    const t1n = xaBeWasmFnInfo("__wasm_tag1_ne", mc);
+    const t1e = xaBeWasmFnInfo("__wasm_tag1_eq", mc);
+    const t5n = xaBeWasmFnInfo("__wasm_tag5_ne", mc);
+    const t5e = xaBeWasmFnInfo("__wasm_tag5_eq", mc);
+    const t2n = xaBeWasmFnInfo("__wasm_tag2_ne", mc);
+    const t2e = xaBeWasmFnInfo("__wasm_tag2_eq", mc);
+    const sn = xaBeWasmFnInfo("__wasm_shl3_ovf", mc);
+    const se = xaBeWasmFnInfo("__wasm_shl3_ok", mc);
+    const m2 = (
+      ((sn === null) || (se === null))
+        ? m1
+        : mapPut(mapPut(m1, sym("sh3n"), nth(0n, sn)), sym("sh3e"), nth(0n, se))
+    );
+    if (((t1n === null) ||
+      (t1e === null) ||
+      (t5n === null) ||
+      (t5e === null) ||
+      (t2n === null) ||
+      (t2e === null))) {
+      return m2;
+    } else {
+      return mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(m2, sym("t1n"), nth(0n, t1n)), sym("t1e"), nth(0n, t1e)), sym("t5n"), nth(0n, t5n)), sym("t5e"), nth(0n, t5e)), sym("t2n"), nth(0n, t2n)), sym("t2e"), nth(0n, t2e));
+    }
+  }
+}
+
+/** Fold `call __wasm_ld8*` + `i64.const 255; i64.and` -> `call __wasm_ld8u*`, drop redundant `extend{8,32}_s`, and unscale. */
+// local
+function xaBeWasmPeepStubCall(fi, ent, rest, acc) {
+  const tag = head(ent);
+  const sk1 = xaObjWasmPpSkipDbg(rest, null);
+  const r1 = head(sk1);
+  const d1 = tail(sk1);
+  const hit = ((al_eq(tag, sym("ld8")) &&
+    (!(tail(ent) === null)) &&
+    pairp(r1) &&
+    (!pairp(head(r1))) &&
+    (head(r1) === 66n)) ? (() => {
+    const sl = xaBeWasmPeepSleb(tail(r1), 0n, 1n);
+    const sk2 = (al_equal(head(sl), 255n) ? xaObjWasmPpSkipDbg(tail(sl), d1) : null);
+    const r2 = ((sk2 === null) ? null : head(sk2));
+    if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 131n))) {
+      return [tail(ent), tail(r2), tail(sk2)];
+    } else {
+      return null;
+    }
+  })() : ((al_eq(tag, sym("ld8")) && pairp(r1) && (!pairp(head(r1))) && (head(r1) === 194n)) ? [fi, tail(r1), d1] : ((al_eq(tag, sym("ld32")) && pairp(r1) && (!pairp(head(r1))) && (head(r1) === 196n)) ? [fi, tail(r1), d1] : null)));
+  const nfi = ((hit === null) ? fi : nth(0n, hit));
+  const after = ((hit === null) ? rest : nth(1n, hit));
+  const a1 = (
+    (hit === null)
+      ? xaObjWasmCall(nfi, acc)
+      : xaObjWasmPpRevcat(reverse(nth(2n, hit)), xaObjWasmCall(nfi, acc))
+  );
+  const un = xaBeWasmPeepNarrowUnscale(after, a1);
+  if ((!(un === null))) {
+    return cons(nth(0n, un), nth(2n, un));
+  } else {
+    return cons(after, a1);
+  }
+}
+
+/** Match compact `i64.const 7; i64.and; i64.const K; i64.{eq,ne}` (+ optional `i32.eqz`) -> `call __wasm_tagK_{eq,ne}`. */
+// local
+function xaBeWasmPeepTagChk(rest, stubM, acc) {
+  if ((((stubM.get(sym("t1n")) ?? null) === null) ||
+    (!(pairp(rest) && (!pairp(head(rest))) && (head(rest) === 7n))))) {
+    return null;
+  } else {
+    const sk1 = xaObjWasmPpSkipDbg(tail(rest), null);
+    const r1 = head(sk1);
+    if ((!(pairp(r1) && (!pairp(head(r1))) && (head(r1) === 131n)))) {
+      return null;
+    } else {
+      const sk2 = xaObjWasmPpSkipDbg(tail(r1), tail(sk1));
+      const r2 = head(sk2);
+      if ((!(pairp(r2) &&
+        (!pairp(head(r2))) &&
+        (head(r2) === 66n) &&
+        pairp(tail(r2)) &&
+        (!pairp(head(tail(r2))))))) {
+        return null;
+      } else {
+        const k = head(tail(r2));
+        const sk3 = xaObjWasmPpSkipDbg(tail(tail(r2)), tail(sk2));
+        const r3 = head(sk3);
+        if ((!(((k === 1n) || (k === 2n) || (k === 5n)) &&
+          pairp(r3) &&
+          (!pairp(head(r3))) &&
+          ((head(r3) === 81n) || (head(r3) === 82n))))) {
+          return null;
+        } else {
+          const op3 = head(r3);
+          const sk4 = xaObjWasmPpSkipDbg(tail(r3), tail(sk3));
+          const r4 = head(sk4);
+          const inv = (pairp(r4) && (al_bool((!pairp(head(r4)))) && al_bool((head(r4) === 69n))));
+          const eqp = (al_truthy(inv) ? al_bool((op3 === 82n)) : al_bool((op3 === 81n)));
+          const key = ((k === 1n) ? (al_truthy(eqp) ? sym("t1e") : sym("t1n")) : ((k === 5n) ? (al_truthy(eqp) ? sym("t5e") : sym("t5n")) : (al_truthy(eqp) ? sym("t2e") : sym("t2n"))));
+          const fi = (stubM.get(key) ?? null);
+          const after = (al_truthy(inv) ? tail(r4) : tail(r3));
+          const dbgs = (al_truthy(inv) ? tail(sk4) : tail(sk3));
+          return cons(after, xaObjWasmCall(fi, xaObjWasmPpRevcat(reverse(dbgs), acc)));
+        }
+      }
+    }
+  }
+}
+
+/** Match compact `i64.const 5; i64.sub; call rt_w1d_vec_writable` -> `call __wasm_vec_wr`. */
+// local
+function xaBeWasmPeepVecWr(rest, stubM, acc) {
+  const vw = (stubM.get(sym("vec-wr")) ?? null);
+  if (((vw === null) || (!(pairp(rest) && (!pairp(head(rest))) && (head(rest) === 5n))))) {
+    return null;
+  } else {
+    const sk1 = xaObjWasmPpSkipDbg(tail(rest), null);
+    const r1 = head(sk1);
+    if ((!(pairp(r1) && (!pairp(head(r1))) && (head(r1) === 125n)))) {
+      return null;
+    } else {
+      const sk2 = xaObjWasmPpSkipDbg(tail(r1), tail(sk1));
+      const r2 = head(sk2);
+      if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 16n))) {
+        const ul = xaObjWasmPpUleb(tail(r2), 0n, 1n);
+        if ((head(ul) === head(vw))) {
+          return cons(tail(ul), xaObjWasmCall(tail(vw), xaObjWasmPpRevcat(reverse(tail(sk2)), acc)));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Match either `local.tee v` (`34 v`) or `local.set v; local.get v` (`33 v; 32 v`) at head of `xs`: `(list v rest dbgs)` or nil. */
+// local
+function xaBeWasmMatchTee(xs) {
+  if (((xs === null) || pairp(head(xs)))) {
+    return null;
+  } else if ((head(xs) === 34n)) {
+    const u = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    return [head(u), tail(u), null];
+  } else if ((head(xs) === 33n)) {
+    const u1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const sk = xaObjWasmPpSkipDbg(tail(u1), null);
+    const r1 = head(sk);
+    if ((pairp(r1) && (!pairp(head(r1))) && (head(r1) === 32n))) {
+      const u2 = xaObjWasmPpUleb(tail(r1), 0n, 1n);
+      if ((head(u2) === head(u1))) {
+        return [head(u1), tail(u2), tail(sk)];
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Match compact `tee A; i64.const 3; i64.shl; tee B; i64.const 3; i64.shr_s; lget A; i64.{eq,ne}` (+ optional `i32.eqz`)
+ * -> `ltee A; call __wasm_shl3_{ok,ovf}; lset B` (`A` becomes dead and dropped by `pp-body-rw` when 1-use).
+ */
+// local
+function xaBeWasmPeepShl3Chk(a, rest, d0, stubM, acc) {
+  if (((stubM.get(sym("sh3n")) ?? null) === null)) {
+    return null;
+  } else {
+    const sk1 = xaObjWasmPpSkipDbg(rest, d0);
+    const r1 = head(sk1);
+    if ((!(pairp(r1) &&
+      (!pairp(head(r1))) &&
+      (head(r1) === 66n) &&
+      pairp(tail(r1)) &&
+      (!pairp(head(tail(r1)))) &&
+      (head(tail(r1)) === 3n)))) {
+      return null;
+    } else {
+      const sk2 = xaObjWasmPpSkipDbg(tail(tail(r1)), tail(sk1));
+      const r2 = head(sk2);
+      if ((!(pairp(r2) && (!pairp(head(r2))) && (head(r2) === 134n)))) {
+        return null;
+      } else {
+        const sk3 = xaObjWasmPpSkipDbg(tail(r2), tail(sk2));
+        const tb = xaBeWasmMatchTee(head(sk3));
+        if (((tb === null) || (nth(0n, tb) === a))) {
+          return null;
+        } else {
+          const b = nth(0n, tb);
+          const sk4 = xaObjWasmPpSkipDbg(nth(1n, tb), xaAppendFast(nth(2n, tb), tail(sk3)));
+          const r4 = head(sk4);
+          if ((!(pairp(r4) &&
+            (!pairp(head(r4))) &&
+            (head(r4) === 66n) &&
+            pairp(tail(r4)) &&
+            (!pairp(head(tail(r4)))) &&
+            (head(tail(r4)) === 3n)))) {
+            return null;
+          } else {
+            const sk5 = xaObjWasmPpSkipDbg(tail(tail(r4)), tail(sk4));
+            const r5 = head(sk5);
+            if ((!(pairp(r5) && (!pairp(head(r5))) && (head(r5) === 135n)))) {
+              return null;
+            } else {
+              const sk6 = xaObjWasmPpSkipDbg(tail(r5), tail(sk5));
+              const r6 = head(sk6);
+              if ((!(pairp(r6) && (!pairp(head(r6))) && (head(r6) === 32n)))) {
+                return null;
+              } else {
+                const ua = xaObjWasmPpUleb(tail(r6), 0n, 1n);
+                const sk7 = ((head(ua) === a) ? xaObjWasmPpSkipDbg(tail(ua), tail(sk6)) : null);
+                const r7 = ((sk7 === null) ? null : head(sk7));
+                if ((pairp(r7) && (!pairp(head(r7))) && ((head(r7) === 81n) || (head(r7) === 82n)))) {
+                  const op7 = head(r7);
+                  const sk8 = xaObjWasmPpSkipDbg(tail(r7), tail(sk7));
+                  const r8 = head(sk8);
+                  const inv = (pairp(r8) && (al_bool((!pairp(head(r8)))) && al_bool((head(r8) === 69n))));
+                  const eqp = (al_truthy(inv) ? al_bool((op7 === 82n)) : al_bool((op7 === 81n)));
+                  const fi = (stubM.get((al_truthy(eqp) ? sym("sh3e") : sym("sh3n"))) ?? null);
+                  const dbgs = (al_truthy(inv) ? tail(sk8) : tail(sk7));
+                  const __th_1 = acc;
+                  const __th_2 = xaObjWasmLocalTee(a, __th_1);
+                  const __th_3 = xaObjWasmPpRevcat(reverse(dbgs), __th_2);
+                  const __th_4 = xaObjWasmCall(fi, __th_3);
+                  const __th_5 = xaObjWasmLocalSet(b, __th_4);
+                  return cons((al_truthy(inv) ? tail(r8) : tail(r7)), __th_5);
+                } else {
+                  return null;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Pre-pp pass rewriting compact signed-load, void-prologue, tag-check (outside loops/rt), shl3-ovf, and vec-writable stubs. */
+// local
+function xaBeWasmPeepStubLoop(xs, stubM, outlP, cstk, ldepth, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(head(xs))) {
+    return xaBeWasmPeepStubLoop(tail(xs), stubM, outlP, cstk, ldepth, cons(head(xs), acc));
+  } else if ((head(xs) === 16n)) {
+    const ul = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const ent = (stubM.get(head(ul)) ?? null);
+    if (((!(ent === null)) && (al_eq(head(ent), sym("ld8")) || al_eq(head(ent), sym("ld32"))))) {
+      const m = xaBeWasmPeepStubCall(head(ul), ent, tail(ul), acc);
+      return xaBeWasmPeepStubLoop(head(m), stubM, outlP, cstk, ldepth, tail(m));
+    } else if (((!(ent === null)) && al_eq(head(ent), sym("pro")) && (!(tail(ent) === null)))) {
+      const sk = xaObjWasmPpSkipDbg(tail(ul), null);
+      const r1 = head(sk);
+      if ((pairp(r1) && (!pairp(head(r1))) && (head(r1) === 26n))) {
+        return xaBeWasmPeepStubLoop(tail(r1), stubM, outlP, cstk, ldepth, xaObjWasmPpRevcat(reverse(tail(sk)), xaObjWasmCall(tail(ent), acc)));
+      } else {
+        return xaBeWasmPeepStubLoop(tail(ul), stubM, outlP, cstk, ldepth, xaObjWasmCall(head(ul), acc));
+      }
+    } else {
+      const cp = xaObjWasmPpCopyImm(16n, tail(xs), cons(16n, acc));
+      return xaBeWasmPeepStubLoop(head(cp), stubM, outlP, cstk, ldepth, tail(cp));
+    }
+  } else if (((head(xs) === 33n) || (head(xs) === 34n))) {
+    const ta = ((al_truthy(outlP) && (ldepth === 0n)) ? xaBeWasmMatchTee(xs) : null);
+    const m = ((ta === null) ? null : xaBeWasmPeepShl3Chk(nth(0n, ta), nth(1n, ta), nth(2n, ta), stubM, acc));
+    if ((!(m === null))) {
+      return xaBeWasmPeepStubLoop(head(m), stubM, outlP, cstk, ldepth, tail(m));
+    } else {
+      const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), cons(head(xs), acc));
+      return xaBeWasmPeepStubLoop(head(cp), stubM, outlP, cstk, ldepth, tail(cp));
+    }
+  } else if ((head(xs) === 66n)) {
+    const m = al_or(
+      ((al_truthy(outlP) && (ldepth === 0n)) ? xaBeWasmPeepTagChk(tail(xs), stubM, acc) : null),
+      () => xaBeWasmPeepVecWr(tail(xs), stubM, acc)
+    );
+    if ((!(m === null))) {
+      return xaBeWasmPeepStubLoop(head(m), stubM, outlP, cstk, ldepth, tail(m));
+    } else {
+      const cp = xaObjWasmPpCopyImm(66n, tail(xs), cons(66n, acc));
+      return xaBeWasmPeepStubLoop(head(cp), stubM, outlP, cstk, ldepth, tail(cp));
+    }
+  } else {
+    const op = head(xs);
+    const cp = xaObjWasmPpCopyImm(op, tail(xs), cons(op, acc));
+    const cstk2 = ((op === 3n) ? cons(true, cstk) : (((op === 2n) || (op === 4n) || (op === 6n)) ? cons(null, cstk) : (((op === 11n) || (op === 24n)) ? (pairp(cstk) ? tail(cstk) : null) : cstk)));
+    const ld2 = ((op === 3n) ? al_wrap((ldepth + 1n)) : ((((op === 11n) || (op === 24n)) && pairp(cstk) && al_truthy(head(cstk))) ? al_wrap((ldepth - 1n)) : ldepth));
+    return xaBeWasmPeepStubLoop(head(cp), stubM, outlP, cstk2, ld2, tail(cp));
+  }
+}
+
+/** Run compact narrow-load / void-pro / tag-check / shl3 stub peephole on resolved forward body `xs`. */
+function xaBeWasmPeepStubLoads(xs, stubM, outlP) {
+  if (((stubM === null) || (al_len(stubM) === 0n))) {
+    return xs;
+  } else {
+    return xaBeWasmPeepStubLoop(xs, stubM, outlP, null, 0n, null);
+  }
+}
+
+/** Drop pure-push + non-trapping unary op + `drop` (preserving `(dbg src)` markers), or return nil. */
+function xaBeWasmPeepPushDrop(after, acc) {
+  const sk1 = xaObjWasmPpSkipDbg(after, acc);
+  const r1 = head(sk1);
+  if ((!(pairp(r1) &&
+    (!pairp(head(r1))) &&
+    al_truthy((() => {
+      const u = head(r1);
+      return (
+        al_bool((u === 69n)) ||
+        (
+          al_bool((u === 80n)) ||
+          (
+            al_bool((u === 167n)) ||
+            (
+              al_bool((u === 172n)) ||
+              (
+                al_bool((u === 173n)) ||
+                (al_bool((u === 194n)) || (al_bool((u === 195n)) || al_bool((u === 196n))))
+              )
+            )
+          )
+        )
+      );
+    })())))) {
+    return null;
+  } else {
+    const sk2 = xaObjWasmPpSkipDbg(tail(r1), tail(sk1));
+    const r2 = head(sk2);
+    if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 26n))) {
+      return cons(tail(r2), tail(sk2));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scan entry prefix (walking through leading unconditional `block <bt>` openers) for immutable-param copies. */
+// local
+function xaBeWasmCfEntryImm(xs, np, sc, tc, seen, imm) {
+  if ((xs === null)) {
+    return imm;
+  } else if (pairp(head(xs))) {
+    if (al_eq(head(head(xs)), sym("dbg"))) {
+      return xaBeWasmCfEntryImm(tail(xs), np, sc, tc, seen, imm);
+    } else {
+      return imm;
+    }
+  } else if ((head(xs) === 2n)) {
+    const cp = xaObjWasmPpCopyImm(2n, tail(xs), null);
+    return xaBeWasmCfEntryImm(head(cp), np, sc, tc, seen, imm);
+  } else if (al_truthy(xaObjWasmPpCopyBarrierP(head(xs)))) {
+    return imm;
+  } else if ((head(xs) === 32n)) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const v = head(r1);
+    const sk = xaObjWasmPpSkipDbg(tail(r1), null);
+    const r2 = head(sk);
+    if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 33n))) {
+      const d1 = xaObjWasmPpUleb(tail(r2), 0n, 1n);
+      const d = head(d1);
+      const u0 = (imm.get(v) ?? null);
+      const u = ((u0 === null) ? v : u0);
+      if (((d >= np) &&
+        (!(d === u)) &&
+        al_equal((sc.get(d) ?? null), 1n) &&
+        ((tc.get(d) ?? null) === null) &&
+        ((seen.get(d) ?? null) === null) &&
+        ((sc.get(u) ?? null) === null) &&
+        ((tc.get(u) ?? null) === null))) {
+        return xaBeWasmCfEntryImm(tail(d1), np, sc, tc, mapPut(seen, v, true), mapPut(imm, d, u));
+      } else {
+        return xaBeWasmCfEntryImm(tail(d1), np, sc, tc, mapPut(seen, v, true), imm);
+      }
+    } else {
+      return xaBeWasmCfEntryImm(tail(r1), np, sc, tc, mapPut(seen, v, true), imm);
+    }
+  } else {
+    const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), null);
+    return xaBeWasmCfEntryImm(head(cp), np, sc, tc, seen, imm);
+  }
+}
+
+/** Invalidate all straight-line copy entries whose key or source equals written local `w`. */
+// local
+function xaBeWasmCfKill(ks, w, av) {
+  if ((ks === null)) {
+    return av;
+  } else if (((head(ks) === w) || ((av.get(head(ks)) ?? null) === w))) {
+    return xaBeWasmCfKill(tail(ks), w, mapDel(av, head(ks)));
+  } else {
+    return xaBeWasmCfKill(tail(ks), w, av);
+  }
+}
+
+/** Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases. */
+// local
+function xaBeWasmCfRw(xs, imm, av, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(head(xs))) {
+    return xaBeWasmCfRw(tail(xs), imm, av, cons(head(xs), acc));
+  } else if ((head(xs) === 32n)) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const v = head(r1);
+    const u0 = (() => {
+      const h = (imm.get(v) ?? null);
+      if ((h === null)) {
+        return v;
+      } else {
+        return h;
+      }
+    })();
+    const u = (() => {
+      const h = (av.get(u0) ?? null);
+      if ((h === null)) {
+        return u0;
+      } else {
+        return h;
+      }
+    })();
+    const sk = xaObjWasmPpSkipDbg(tail(r1), null);
+    const r2 = head(sk);
+    if ((pairp(r2) && (!pairp(head(r2))) && ((head(r2) === 33n) || (head(r2) === 34n)))) {
+      const op2 = head(r2);
+      const d1 = xaObjWasmPpUleb(tail(r2), 0n, 1n);
+      const d = head(d1);
+      const da = xaBeWasmPcpEmitDbg(reverse(tail(sk)), acc);
+      if ((d === u)) {
+        return xaBeWasmCfRw(tail(d1), imm, av, ((op2 === 33n) ? da : xaObjWasmLocalGet(u, da)));
+      } else {
+        const av1 = mapPut(xaBeWasmCfKill(mapKeys(av), d, av), d, u);
+        const a1 = xaObjWasmOpU(op2, d, xaBeWasmPcpEmitDbg(reverse(tail(sk)), xaObjWasmLocalGet(u, acc)));
+        return xaBeWasmCfRw(tail(d1), imm, av1, a1);
+      }
+    } else {
+      return xaBeWasmCfRw(tail(r1), imm, av, xaObjWasmLocalGet(u, acc));
+    }
+  } else if (((head(xs) === 33n) || (head(xs) === 34n))) {
+    const r1 = xaObjWasmPpUleb(tail(xs), 0n, 1n);
+    const av1 = xaBeWasmCfKill(mapKeys(av), head(r1), av);
+    return xaBeWasmCfRw(tail(r1), imm, av1, xaObjWasmOpU(head(xs), head(r1), acc));
+  } else {
+    const op = head(xs);
+    const cp = xaObjWasmPpCopyImm(op, tail(xs), cons(op, acc));
+    const av1 = (al_truthy(xaObjWasmPpCopyBarrierP(op)) ? new Map() : av);
+    return xaBeWasmCfRw(head(cp), imm, av1, tail(cp));
+  }
+}
+
+/** Entry-prefix immutable-param copy propagation and straight-line basic-block copy forwarding (pre-pp). */
+function xaBeWasmPeepCopyFwd(xs, np) {
+  const cnt = xaBeWasmPeepCount(xs, new Map(), new Map(), new Map());
+  const imm = xaBeWasmCfEntryImm(xs, np, nth(1n, cnt), nth(2n, cnt), new Map(), new Map());
+  return xaBeWasmCfRw(xs, imm, new Map(), null);
+}
+
+/** Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1. */
+// local
+function xaBeWasmPcpSwapOp(op) {
+  const i = xaObjWasmPpSwapBinop(op);
+  if ((i >= 0n)) {
+    return i;
+  } else if (((op === 91n) || (op === 92n) || (op === 97n) || (op === 98n))) {
+    return op;
+  } else if (((op === 93n) || (op === 95n) || (op === 99n) || (op === 101n))) {
+    return al_wrap((op + 1n));
+  } else if (((op === 94n) || (op === 96n) || (op === 100n) || (op === 102n))) {
+    return al_wrap((op - 1n));
+  } else {
+    return -1n;
+  }
+}
+
+/** Count `(loc 32 v)` reads across post-coloring forward stream `xs`. */
+// local
+function xaBeWasmPcpGcnt(xs, m) {
+  if ((xs === null)) {
+    return m;
+  } else if (pairp(head(xs))) {
+    const x = head(xs);
+    return xaBeWasmPcpGcnt(tail(xs), ((al_eq(head(x), sym("loc")) && (nth(1n, x) === 32n)) ? xaObjWasmPpInc(m, nth(2n, x)) : m));
+  } else {
+    return xaBeWasmPcpGcnt(head(xaObjWasmPpCopyImm(head(xs), tail(xs), null)), m);
+  }
+}
+
+/** Match one non-writing, non-branching +1 stack push in post-coloring stream `xs` (not reading `x`): `(rest . rev)`. */
+// local
+function xaBeWasmPcpPush(xs, x, stubM) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const it = head(xs);
+    if (pairp(it)) {
+      if ((al_eq(head(it), sym("loc")) && (nth(1n, it) === 32n) && (!(nth(2n, it) === x)))) {
+        return cons(tail(xs), [it]);
+      } else if ((al_eq(head(it), sym("call")) &&
+        (nth(1n, it) === 16n) &&
+        (!(stubM === null)) &&
+        al_truthy((() => {
+          const e = (stubM.get(nth(2n, it)) ?? null);
+          return (pairp(e) && al_eq(head(e), sym("rslot")));
+        })()))) {
+        return cons(tail(xs), [it]);
+      } else {
+        return null;
+      }
+    } else if ((it === 65n)) {
+      const cp = xaObjWasmPpCopyImm(65n, tail(xs), [65n]);
+      const nx = xaBeWasmPcpNext(head(cp), null);
+      if (((!(nx === null)) &&
+        (!pairp(head(head(nx)))) &&
+        (head(head(nx)) >= 40n) &&
+        (head(head(nx)) <= 53n))) {
+        const lop = head(head(nx));
+        const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx)), tail(cp));
+        const cp2 = xaObjWasmPpCopyImm(lop, tail(head(nx)), cons(lop, a1));
+        return cons(head(cp2), tail(cp2));
+      } else {
+        return cons(head(cp), tail(cp));
+      }
+    } else if (((it === 66n) || (it === 67n) || (it === 68n) || (it === 35n))) {
+      const cp = xaObjWasmPpCopyImm(it, tail(xs), [it]);
+      return cons(head(cp), tail(cp));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Match `(loc 33 x); <push>; (loc 32 x); <swap-op>` in post-coloring stream: drop `set` when 1-use, else `tee`. */
+// local
+function xaBeWasmPcpSpg(rest, x, np, gcnt, stubM, acc) {
+  const nx1 = xaBeWasmPcpNext(rest, null);
+  if ((nx1 === null)) {
+    return null;
+  } else {
+    const p = xaBeWasmPcpPush(head(nx1), x, stubM);
+    if ((p === null)) {
+      return null;
+    } else {
+      const nx2 = xaBeWasmPcpNext(head(p), null);
+      if ((!((!(nx2 === null)) &&
+        pairp(head(head(nx2))) &&
+        al_eq(head(head(head(nx2))), sym("loc")) &&
+        (nth(1n, head(head(nx2))) === 32n) &&
+        (nth(2n, head(head(nx2))) === x)))) {
+        return null;
+      } else {
+        const nx3 = xaBeWasmPcpNext(tail(head(nx2)), null);
+        if ((!((!(nx3 === null)) && (!pairp(head(head(nx3))))))) {
+          return null;
+        } else {
+          const sw = xaBeWasmPcpSwapOp(head(head(nx3)));
+          if ((sw < 0n)) {
+            return null;
+          } else {
+            const a0 = (((x >= np) && al_equal((gcnt.get(x) ?? null), 1n)) ? acc : cons([sym("loc"), 34n, x], acc));
+            const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), a0);
+            const a2 = xaBeWasmPcpEmitDbg(reverse(tail(p)), a1);
+            const a3 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), a2);
+            const a4 = xaBeWasmPcpEmitDbg(reverse(tail(nx3)), a3);
+            return cons(tail(head(nx3)), cons(sw, a4));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Match `(const K); (loc 33 A); (const K); (loc 33 B)` -> `(const K); (loc 34 A); (loc 33 B)`. */
+// local
+function xaBeWasmPcpDupConst(op, rest, acc) {
+  const cp1 = xaObjWasmPpCopyImm(op, rest, [op]);
+  const nx1 = xaBeWasmPcpNext(head(cp1), null);
+  if ((!((!(nx1 === null)) &&
+    pairp(head(head(nx1))) &&
+    al_eq(head(head(head(nx1))), sym("loc")) &&
+    (nth(1n, head(head(nx1))) === 33n)))) {
+    return null;
+  } else {
+    const a = nth(2n, head(head(nx1)));
+    const nx2 = xaBeWasmPcpNext(tail(head(nx1)), null);
+    if ((!((!(nx2 === null)) && (!pairp(head(head(nx2)))) && (head(head(nx2)) === op)))) {
+      return null;
+    } else {
+      const cp2 = xaObjWasmPpCopyImm(op, tail(head(nx2)), [op]);
+      const nx3 = (al_equal(tail(cp1), tail(cp2)) ? xaBeWasmPcpNext(head(cp2), null) : null);
+      if (((!(nx3 === null)) &&
+        pairp(head(head(nx3))) &&
+        al_eq(head(head(head(nx3))), sym("loc")) &&
+        (nth(1n, head(head(nx3))) === 33n))) {
+        const b = nth(2n, head(head(nx3)));
+        const a1 = xaBeWasmPcpEmitDbg(reverse(tail(cp1)), acc);
+        const a2 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), a1);
+        const a3 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), cons([sym("loc"), 34n, a], a2));
+        const a4 = xaBeWasmPcpEmitDbg(reverse(tail(nx3)), a3);
+        return cons(tail(head(nx3)), cons([sym("loc"), 33n, b], a4));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Match `(loc 34 A); (loc 33 B); (loc 32 A|B)` -> `(loc 34 B); (loc 34 A)` or `(loc 34 A); (loc 34 B)`. */
+// local
+function xaBeWasmPcpTeeSetGet(a, rest, acc) {
+  const nx1 = xaBeWasmPcpNext(rest, null);
+  if ((!((!(nx1 === null)) &&
+    pairp(head(head(nx1))) &&
+    al_eq(head(head(head(nx1))), sym("loc")) &&
+    (nth(1n, head(head(nx1))) === 33n)))) {
+    return null;
+  } else {
+    const b = nth(2n, head(head(nx1)));
+    const nx2 = xaBeWasmPcpNext(tail(head(nx1)), null);
+    if ((!((!(nx2 === null)) &&
+      pairp(head(head(nx2))) &&
+      al_eq(head(head(head(nx2))), sym("loc")) &&
+      (nth(1n, head(head(nx2))) === 32n)))) {
+      return null;
+    } else {
+      const c = nth(2n, head(head(nx2)));
+      if (((c === a) && (!(a === b)))) {
+        const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), cons([sym("loc"), 34n, b], acc));
+        const a2 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), cons([sym("loc"), 34n, a], a1));
+        return cons(tail(head(nx2)), a2);
+      } else if ((c === b)) {
+        const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), cons([sym("loc"), 34n, a], acc));
+        const a2 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), cons([sym("loc"), 34n, b], a1));
+        return cons(tail(head(nx2)), a2);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Match `(loc 32 S); (loc 33 A); (loc 32 S); (loc 33 B)` (`A != S`) -> `(loc 32 S); (loc 34 A); (loc 33 B)`. */
+// local
+function xaBeWasmPcpDupGet(s, rest, acc) {
+  const nx1 = xaBeWasmPcpNext(rest, null);
+  if ((!((!(nx1 === null)) &&
+    pairp(head(head(nx1))) &&
+    al_eq(head(head(head(nx1))), sym("loc")) &&
+    (nth(1n, head(head(nx1))) === 33n) &&
+    (!(nth(2n, head(head(nx1))) === s))))) {
+    return null;
+  } else {
+    const a = nth(2n, head(head(nx1)));
+    const nx2 = xaBeWasmPcpNext(tail(head(nx1)), null);
+    if ((!((!(nx2 === null)) &&
+      pairp(head(head(nx2))) &&
+      al_eq(head(head(head(nx2))), sym("loc")) &&
+      (nth(1n, head(head(nx2))) === 32n) &&
+      (nth(2n, head(head(nx2))) === s)))) {
+      return null;
+    } else {
+      const nx3 = xaBeWasmPcpNext(tail(head(nx2)), null);
+      if (((!(nx3 === null)) &&
+        pairp(head(head(nx3))) &&
+        al_eq(head(head(head(nx3))), sym("loc")) &&
+        (nth(1n, head(head(nx3))) === 33n))) {
+        const b = nth(2n, head(head(nx3)));
+        const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), cons([sym("loc"), 32n, s], acc));
+        const a2 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), cons([sym("loc"), 34n, a], a1));
+        const a3 = xaBeWasmPcpEmitDbg(reverse(tail(nx3)), a2);
+        return cons(tail(head(nx3)), cons([sym("loc"), 33n, b], a3));
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Match surviving `i64.const 0; i64.ne` (`66 0 82`) -> `i64.eqz; i32.eqz` (or `i64.eqz` when followed by `i32.eqz`). */
+// local
+function xaBeWasmPcpI64ne0(rest, acc) {
+  if ((!(pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)))) {
+    return null;
+  } else {
+    const nx1 = xaBeWasmPcpNext(tail(rest), null);
+    if ((!((!(nx1 === null)) && (!pairp(head(head(nx1)))) && (head(head(nx1)) === 82n)))) {
+      return null;
+    } else {
+      const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), cons(80n, acc));
+      const nx2 = xaBeWasmPcpNext(tail(head(nx1)), null);
+      if (((!(nx2 === null)) && (!pairp(head(head(nx2)))) && (head(head(nx2)) === 69n))) {
+        return cons(tail(head(nx2)), xaBeWasmPcpEmitDbg(reverse(tail(nx2)), a1));
+      } else {
+        return cons(tail(head(nx1)), cons(69n, a1));
+      }
+    }
+  }
+}
+
+/** Match 0-arity pure producer `p-rev` followed by `(loc 33 X); <push Y>; (loc 32 X)` (`X >= np`, 1-use) -> `<push Y>; p-rev`. */
+// local
+function xaBeWasmPcpSinkSet(pRev, after, np, gcnt, stubM, acc) {
+  const nx1 = xaBeWasmPcpNext(after, null);
+  if ((!((!(nx1 === null)) &&
+    pairp(head(head(nx1))) &&
+    al_eq(head(head(head(nx1))), sym("loc")) &&
+    (nth(1n, head(head(nx1))) === 33n)))) {
+    return null;
+  } else {
+    const x = nth(2n, head(head(nx1)));
+    if ((!((x >= np) && al_equal((gcnt.get(x) ?? null), 1n)))) {
+      return null;
+    } else {
+      const nx2 = xaBeWasmPcpNext(tail(head(nx1)), null);
+      if ((nx2 === null)) {
+        return null;
+      } else {
+        const py = xaBeWasmPcpPush(head(nx2), x, stubM);
+        if ((py === null)) {
+          return null;
+        } else {
+          const nx3 = xaBeWasmPcpNext(head(py), null);
+          if (((!(nx3 === null)) &&
+            pairp(head(head(nx3))) &&
+            al_eq(head(head(head(nx3))), sym("loc")) &&
+            (nth(1n, head(head(nx3))) === 32n) &&
+            (nth(2n, head(head(nx3))) === x))) {
+            const a1 = xaBeWasmPcpEmitDbg(reverse(tail(nx1)), acc);
+            const a2 = xaBeWasmPcpEmitDbg(reverse(tail(nx2)), a1);
+            const a3 = xaBeWasmPcpEmitDbg(reverse(tail(py)), a2);
+            const a4 = xaBeWasmPcpEmitDbg(reverse(tail(nx3)), a3);
+            return cons(tail(head(nx3)), xaBeWasmPcpEmitDbg(reverse(pRev), a4));
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`. */
+// local
+function xaBeWasmPcpExtPass(xs, np, gcnt, stubM, acc, chg) {
+  if ((xs === null)) {
+    return cons(acc, chg);
+  } else {
+    const x = head(xs);
+    if (pairp(x)) {
+      if (al_eq(head(x), sym("loc"))) {
+        const op = nth(1n, x);
+        const v = nth(2n, x);
+        const m = ((op === 34n) ? xaBeWasmPcpTeeSetGet(v, tail(xs), acc) : ((op === 33n) ? xaBeWasmPcpSpg(tail(xs), v, np, gcnt, stubM, acc) : ((op === 32n) ? al_or(
+          xaBeWasmPcpDupGet(v, tail(xs), acc),
+          () => xaBeWasmPcpSinkSet([x], tail(xs), np, gcnt, stubM, acc)
+        ) : null)));
+        if ((!(m === null))) {
+          return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, tail(m), true);
+        } else {
+          return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cons(x, acc), chg);
+        }
+      } else {
+        return xaBeWasmPcpExtPass(tail(xs), np, gcnt, stubM, cons(x, acc), chg);
+      }
+    } else if (((x === 65n) || (x === 66n))) {
+      const cp0 = xaObjWasmPpCopyImm(x, tail(xs), [x]);
+      const m = al_or(
+        ((x === 66n) ? xaBeWasmPcpI64ne0(tail(xs), acc) : null),
+        () => al_or(
+          xaBeWasmPcpDupConst(x, tail(xs), acc),
+          () => xaBeWasmPcpSinkSet(tail(cp0), head(cp0), np, gcnt, stubM, acc)
+        )
+      );
+      if ((!(m === null))) {
+        return xaBeWasmPcpExtPass(head(m), np, gcnt, stubM, tail(m), true);
+      } else {
+        return xaBeWasmPcpExtPass(head(cp0), np, gcnt, stubM, xaBeWasmPcpEmitDbg(reverse(tail(cp0)), acc), chg);
+      }
+    } else {
+      const cp = xaObjWasmPpCopyImm(x, tail(xs), cons(x, acc));
+      return xaBeWasmPcpExtPass(head(cp), np, gcnt, stubM, tail(cp), chg);
+    }
+  }
+}
+
+/** Fixpoint driver for extended post-coloring peepholes on reversed `crev`. */
+// local
+function xaBeWasmPcpExtFix(crev, np, stubM, fuel) {
+  if ((fuel <= 0n)) {
+    return crev;
+  } else {
+    const fwd = reverse(crev);
+    const gcnt = xaBeWasmPcpGcnt(fwd, new Map());
+    const r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, null, null);
+    if ((!al_truthy(tail(r)))) {
+      return head(r);
+    } else {
+      return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(head(r)), np, stubM, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`. */
+function xaBeWasmPcpExt(crev, np, stubM) {
+  return xaBeWasmPcpExtFix(crev, np, stubM, 4n);
 }
 

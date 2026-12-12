@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_tco_rt_ok_p/1, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/6, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_bl/2, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw_ex/7, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/17, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_pp_dead_after_p/9, xa_be_a64_ra_remat_nhr_ipra/8, xa_be_a64_ra_remat_nhr/6, xa_be_a64_ra_remat_ipra/6, xa_be_a64_ra_remat/5, xa_be_a64_remat_st_loop/3, xa_be_a64_remat_selftest/0, xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra/10, xa_be_a64_compile_fn_ev/7, xa_be_a64_compile_fn_with_tgt_sv_nhr/9, xa_be_a64_compile_fn_with_tgt_ipra/9, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14]).
 
@@ -3074,6 +3074,7 @@ xa_be_a64_pp_dead_after_p(R, Xs, LblM, LinM, CallUseM, SingleRetP, OrigSr, RawMv
                 false -> (R > 7)
             end;
             brk -> true;
+            br -> nil;
             AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far' -> xa_be_a64_pp_dead_at_lbl_p(R, al_car(al_cdr(Ins)), LblM, LinM);
             lbl -> xa_be_a64_pp_dead_after_p(
                 R,
@@ -3533,7 +3534,57 @@ xa_be_a64_post_peep_loop(Xs, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, Ac
                                                     RawMvP,
                                                     al_cons(al_car(Rw), Acc)
                                                 );
-                                                false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, al_cons(Ins, Acc))
+                                                false -> case (al_truthy(case Op of
+                                                        AlCase_1 when AlCase_1 =:= 'orr-bm'; AlCase_1 =:= 'orr-bm0'; AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= sbfm; AlCase_1 =:= ubfm -> true;
+                                                        _ -> nil
+                                                    end) andalso
+                                                    (al_nth(1, Ins) < 29) andalso
+                                                    al_truthy(xa_be_a64_pp_dead_after_p(
+                                                        al_nth(1, Ins),
+                                                        R1,
+                                                        LblM,
+                                                        LinM,
+                                                        CallUseM,
+                                                        SingleRetP,
+                                                        SingleRetP,
+                                                        RawMvP,
+                                                        160
+                                                    ))) of
+                                                    true -> xa_be_a64_post_peep_loop(R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, Acc);
+                                                    false -> case al_truthy(begin
+                                                        Cg = xa_be_a64_pp_try_cset_gap(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                        (not (Cg =:= nil orelse Cg =:= []))
+                                                    end) of
+                                                        true -> Cg_1 = xa_be_a64_pp_try_cset_gap(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                        xa_be_a64_post_peep_loop(
+                                                            al_cdr(Cg_1),
+                                                            LblM,
+                                                            LinM,
+                                                            FlagM,
+                                                            CallUseM,
+                                                            SingleRetP,
+                                                            RawMvP,
+                                                            xa_rev_prepend(al_car(Cg_1), Acc)
+                                                        );
+                                                        false -> case al_truthy(begin
+                                                            Ex = xa_be_a64_pp_ext_rule(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                            (not (Ex =:= nil orelse Ex =:= []))
+                                                        end) of
+                                                            true -> Ex_1 = xa_be_a64_pp_ext_rule(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                                                            xa_be_a64_post_peep_loop(
+                                                                al_cons(al_car(Ex_1), al_cdr(Ex_1)),
+                                                                LblM,
+                                                                LinM,
+                                                                FlagM,
+                                                                CallUseM,
+                                                                SingleRetP,
+                                                                RawMvP,
+                                                                Acc
+                                                            );
+                                                            false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, al_cons(Ins, Acc))
+                                                        end
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -3706,10 +3757,11 @@ xa_be_a64_pp_fix_ret_live(Rblks, Acc) ->
             )
     end.
 
-%% Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+%% Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+%% `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
 % local
-xa_be_a64_post_peep(Ir, CallUseM, SingleRetP, RawMvP) ->
-    Sp = xa_be_a64_peep_split_blks_ex(
+xa_be_a64_post_peep_ex(Ir, CallUseM, SingleRetP, RawMvP, SafeMin, FpOnly) ->
+    Sp0 = xa_be_a64_peep_split_blks_ex(
         Ir,
         0,
         nil,
@@ -3725,29 +3777,112 @@ xa_be_a64_post_peep(Ir, CallUseM, SingleRetP, RawMvP) ->
         #{},
         nil
     ),
-    RevBlks0 = al_nth(0, Sp),
-    RevBlks = case al_truthy(SingleRetP) of
-        true -> xa_be_a64_pp_fix_ret_live(RevBlks0, nil);
-        false -> RevBlks0
-    end,
-    LblM = al_nth(1, Sp),
-    LadrP = al_nth(2, Sp),
-    LinM = case al_truthy(LadrP) of
-        true -> #{};
-        false -> xa_be_a64_peep_live_solve(RevBlks, LblM, #{}, 477626369, CallUseM, 8)
-    end,
-    FlagM = case al_truthy(LadrP) of
-        true -> nil;
-        false -> al_nth(1, xa_be_a64_peep_label_info_ex(Ir, #{}, #{}, #{}, #{}, #{}))
-    end,
-    Ir1 = case al_truthy(LadrP) of
-        true -> Ir;
-        false -> xa_be_a64_post_peep_loop(Ir, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, nil)
-    end,
+    LadrP = al_nth(2, Sp0),
     case al_truthy(LadrP) of
-        true -> Ir1;
-        false -> xa_be_a64_rot_run(Ir1)
+        true -> Ir;
+        false ->
+            Ir0 = xa_be_a64_pp_val_cse(Ir),
+            Sp = case (Ir0 =:= Ir) of
+                true -> Sp0;
+                false ->
+                    xa_be_a64_peep_split_blks_ex(
+                        Ir0,
+                        0,
+                        nil,
+                        nil,
+                        nil,
+                        0,
+                        0,
+                        477630463,
+                        477626369,
+                        CallUseM,
+                        RawMvP,
+                        nil,
+                        #{},
+                        nil
+                    )
+            end,
+            RevBlks0 = al_nth(0, Sp),
+            RevBlks = case al_truthy(SingleRetP) of
+                true -> xa_be_a64_pp_fix_ret_live(RevBlks0, nil);
+                false -> RevBlks0
+            end,
+            LblM = al_nth(1, Sp),
+            LinM = xa_be_a64_peep_live_solve(RevBlks, LblM, #{}, 477626369, CallUseM, 8),
+            FlagM = al_nth(1, xa_be_a64_peep_label_info_ex(Ir0, #{}, #{}, #{}, #{}, #{})),
+            Ir1 = xa_be_a64_post_peep_loop(Ir0, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP, nil),
+            Ir2 = xa_be_a64_pp_fwd_fp_reloads(Ir1, SafeMin),
+            Ir3 = xa_be_a64_pp_re_pair(Ir2, FpOnly, SafeMin),
+            Ir4 = xa_be_a64_rot_run(Ir3),
+            Sp2 = xa_be_a64_peep_split_blks_ex(
+                Ir4,
+                0,
+                nil,
+                nil,
+                nil,
+                0,
+                0,
+                477630463,
+                477626369,
+                CallUseM,
+                RawMvP,
+                nil,
+                #{},
+                nil
+            ),
+            Rb2 = case al_truthy(SingleRetP) of
+                true -> xa_be_a64_pp_fix_ret_live(al_nth(0, Sp2), nil);
+                false -> al_nth(0, Sp2)
+            end,
+            Lm2 = al_nth(1, Sp2),
+            Li2 = xa_be_a64_peep_live_solve(Rb2, Lm2, #{}, 477626369, CallUseM, 8),
+            Ir5 = xa_be_a64_pp_hoist_base_off(Ir4, Lm2, Li2, CallUseM, SingleRetP, RawMvP),
+            Sp3 = case (Ir5 =:= Ir4) of
+                true -> Sp2;
+                false ->
+                    xa_be_a64_peep_split_blks_ex(
+                        Ir5,
+                        0,
+                        nil,
+                        nil,
+                        nil,
+                        0,
+                        0,
+                        477630463,
+                        477626369,
+                        CallUseM,
+                        RawMvP,
+                        nil,
+                        #{},
+                        nil
+                    )
+            end,
+            Lm3 = case (Ir5 =:= Ir4) of
+                true -> Lm2;
+                false -> al_nth(1, Sp3)
+            end,
+            Li3 = case (Ir5 =:= Ir4) of
+                true -> Li2;
+                false ->
+                    xa_be_a64_peep_live_solve(
+                        case al_truthy(SingleRetP) of
+                            true -> xa_be_a64_pp_fix_ret_live(al_nth(0, Sp3), nil);
+                            false -> al_nth(0, Sp3)
+                        end,
+                        Lm3,
+                        #{},
+                        477626369,
+                        CallUseM,
+                        8
+                    )
+            end,
+            xa_be_a64_pp_hoist_arg_base(Ir5, Lm3, Li3, CallUseM, SingleRetP, RawMvP)
     end.
+
+%% Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
+% local
+xa_be_a64_post_peep(Ir, CallUseM, SingleRetP, RawMvP) ->
+    xa_be_a64_post_peep_ex(Ir, CallUseM, SingleRetP, RawMvP, 0, nil).
 
 %% Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
 % local
@@ -4298,7 +4433,18 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
             end,
             IrPp = case al_truthy(IsrP) of
                 true -> IrRelo;
-                false -> xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(IrRelo, CallUseM, SingleRetP, RawMvP), AirLFn)
+                false ->
+                    xa_be_a64_strip_sv_nomv(
+                        xa_be_a64_post_peep_ex(
+                            IrRelo,
+                            CallUseM,
+                            SingleRetP,
+                            RawMvP,
+                            SafeSlotMin,
+                            case HasVol of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> IsrP end
+                        ),
+                        AirLFn
+                    )
             end,
             NewCmod = al_cdr(SwRes),
             NGcSlots = xa_be_a64_fr_n_tot(Fr),

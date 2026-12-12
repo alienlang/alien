@@ -3775,17 +3775,31 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         ),
         al_list(
           "__wasm_pro",
-          al_list("i32", "i32", "i32"),
+          al_list("i32", "i32"),
           al_list("i32"),
-          al_list(int64_t{127}, int64_t{127}, int64_t{127}),
+          al_list(int64_t{127}, int64_t{127}),
           al_list(int64_t{127})
         ),
         al_list(
           "__wasm_pro_ng",
-          al_list("i32", "i32", "i32"),
+          al_list("i32", "i32"),
           al_list("i32"),
-          al_list(int64_t{127}, int64_t{127}, int64_t{127}),
+          al_list(int64_t{127}, int64_t{127}),
           al_list(int64_t{127})
+        ),
+        al_list(
+          "__wasm_pro_v",
+          al_list("i32", "i32"),
+          nullptr,
+          al_list(int64_t{127}, int64_t{127}),
+          nullptr
+        ),
+        al_list(
+          "__wasm_pro_v_ng",
+          al_list("i32", "i32"),
+          nullptr,
+          al_list(int64_t{127}, int64_t{127}),
+          nullptr
         ),
         al_list("__wasm_pro0", nullptr, nullptr, nullptr, nullptr),
         al_list("__wasm_pro0_ng", nullptr, nullptr, nullptr, nullptr),
@@ -4448,50 +4462,54 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
 }
 
-/// Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
-[[nodiscard]] AlVal xa_be_wasm_pro_body(auto ng, auto mc) {
+/// Body of an outlined shadow-stack frame prologue `(rb: i32, n: i32) -> i32` (or void when `void-p`) computing `tot = rb + 8*(n+2)`.
+[[nodiscard]] AlVal xa_be_wasm_pro_body(auto ng, auto void_p, auto mc) {
   const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
   const auto err = ((al_truthy(ng) || al_is_null(xa_be_wasm_fn_info("rt_sb_stack_err", mc))) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
+  const auto core = xa_be_wasm_asm(
+    nullptr,
+    gget(xa_be_wasm_g_ssp()),
+    lget(int64_t{1}),
+    i32(int64_t{3}),
+    op(int64_t{116}),
+    ltee(int64_t{4}),
+    lget(int64_t{0}),
+    op(int64_t{106}),
+    i32(int64_t{16}),
+    op(int64_t{106}),
+    op(int64_t{173}),
+    op(int64_t{125}),
+    ltee(int64_t{2}),
+    i64(lim),
+    op(int64_t{83}),
+    trap_if(err, mc),
+    lget(int64_t{2}),
+    op(int64_t{167}),
+    lget(int64_t{0}),
+    op(int64_t{106}),
+    ltee(int64_t{3}),
+    lget(int64_t{4}),
+    op(int64_t{106}),
+    ltee(int64_t{5}),
+    gget(xa_be_wasm_g_fp()),
+    mem(int64_t{55}, int64_t{3}, int64_t{8}),
+    lget(int64_t{5}),
+    lget(int64_t{1}),
+    op(int64_t{173}),
+    mem(int64_t{55}, int64_t{3}, int64_t{0}),
+    xa_be_wasm_pro_zero_slots(int64_t{3}, int64_t{1}, int64_t{4}),
+    lget(int64_t{5}),
+    i32(int64_t{8}),
+    op(int64_t{106}),
+    op(int64_t{173}),
+    gset(xa_be_wasm_g_fp()),
+    lget(int64_t{2}),
+    gset(xa_be_wasm_g_ssp()),
+    xa_be_wasm_set_tsb_opt(int64_t{3}, mc)
+  );
   return al_list(
     al_list(int64_t{126}, int64_t{127}, int64_t{127}, int64_t{127}),
-    xa_be_wasm_asm(
-      nullptr,
-      gget(xa_be_wasm_g_ssp()),
-      lget(int64_t{0}),
-      op(int64_t{173}),
-      op(int64_t{125}),
-      ltee(int64_t{3}),
-      i64(lim),
-      op(int64_t{83}),
-      trap_if(err, mc),
-      lget(int64_t{3}),
-      op(int64_t{167}),
-      lget(int64_t{1}),
-      op(int64_t{106}),
-      ltee(int64_t{4}),
-      lget(int64_t{2}),
-      i32(int64_t{3}),
-      op(int64_t{116}),
-      ltee(int64_t{5}),
-      op(int64_t{106}),
-      ltee(int64_t{6}),
-      gget(xa_be_wasm_g_fp()),
-      mem(int64_t{55}, int64_t{3}, int64_t{8}),
-      lget(int64_t{6}),
-      lget(int64_t{2}),
-      op(int64_t{173}),
-      mem(int64_t{55}, int64_t{3}, int64_t{0}),
-      xa_be_wasm_pro_zero_slots(int64_t{4}, int64_t{2}, int64_t{5}),
-      lget(int64_t{6}),
-      i32(int64_t{8}),
-      op(int64_t{106}),
-      op(int64_t{173}),
-      gset(xa_be_wasm_g_fp()),
-      lget(int64_t{3}),
-      gset(xa_be_wasm_g_ssp()),
-      xa_be_wasm_set_tsb_opt(int64_t{4}, mc),
-      lget(int64_t{4})
-    )
+    al_if(al_truthy(void_p), [&]() { return core; }, [&]() { return xa_obj_wasm_local_get(int64_t{3}, core); })
   );
 }
 
@@ -4534,16 +4552,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return xa_be_wasm_str_case(
     nm,
     "__wasm_ld64"(xa_be_wasm_ld64_k_body(int64_t{0}, mc)),
-    "__wasm_ld64_o"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        lget(int64_t{1}),
-        op(int64_t{124}),
-        rcall(xa_be_wasm_fidx("__wasm_ld64", mc), mc)
-      )
-    )),
+    "__wasm_ld64_o"(xa_be_wasm_ld_o_body(int64_t{8}, int64_t{41}, int64_t{3}, mc)),
     "__wasm_ld64_m5"(xa_be_wasm_ld64_k_body(int64_t{-5}, mc)),
     "__wasm_ld64_3"(xa_be_wasm_ld64_k_body(int64_t{3}, mc)),
     "__wasm_ld64_6"(xa_be_wasm_ld64_k_body(int64_t{6}, mc)),
@@ -4556,60 +4565,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "__wasm_ld64_19"(xa_be_wasm_ld64_k_body(int64_t{19}, mc)),
     "__wasm_ld64_24"(xa_be_wasm_ld64_k_body(int64_t{24}, mc)),
     "__wasm_ld64_27"(xa_be_wasm_ld64_k_body(int64_t{27}, mc)),
-    "__wasm_ld8"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        call_fn("__wasm_chk1", mc),
-        mem(int64_t{48}, int64_t{0}, int64_t{0})
-      )
-    )),
-    "__wasm_ld8_o"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        lget(int64_t{1}),
-        op(int64_t{124}),
-        call_fn("__wasm_chk1", mc),
-        mem(int64_t{48}, int64_t{0}, int64_t{0})
-      )
-    )),
-    "__wasm_st8"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        call_fn("__wasm_chk1", mc),
-        lget(int64_t{1}),
-        mem(int64_t{60}, int64_t{0}, int64_t{0})
-      )
-    )),
-    "__wasm_st8_o"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        lget(int64_t{1}),
-        op(int64_t{124}),
-        call_fn("__wasm_chk1", mc),
-        lget(int64_t{2}),
-        mem(int64_t{60}, int64_t{0}, int64_t{0})
-      )
-    )),
+    "__wasm_ld8"(xa_be_wasm_ld_k_body(int64_t{0}, int64_t{1}, int64_t{48}, int64_t{0}, mc)),
+    "__wasm_ld8_o"(xa_be_wasm_ld_o_body(int64_t{1}, int64_t{48}, int64_t{0}, mc)),
+    "__wasm_st8"(xa_be_wasm_st_k_body(int64_t{0}, int64_t{1}, int64_t{60}, int64_t{0}, mc)),
+    "__wasm_st8_o"(xa_be_wasm_st_o_body(int64_t{1}, int64_t{60}, int64_t{0}, mc)),
     "__wasm_st64"(xa_be_wasm_st64_k_body(int64_t{0}, mc)),
-    "__wasm_st64_o"(al_list(
-      nullptr,
-      xa_be_wasm_asm(
-        nullptr,
-        lget(int64_t{0}),
-        lget(int64_t{1}),
-        op(int64_t{124}),
-        lget(int64_t{2}),
-        rcall(xa_be_wasm_fidx("__wasm_st64", mc), mc)
-      )
-    )),
+    "__wasm_st64_o"(xa_be_wasm_st_o_body(int64_t{8}, int64_t{55}, int64_t{3}, mc)),
     "__wasm_st64_8"(xa_be_wasm_st64_k_body(int64_t{8}, mc)),
     "__wasm_st64_16"(xa_be_wasm_st64_k_body(int64_t{16}, mc)),
     "__wasm_st64_24"(xa_be_wasm_st64_k_body(int64_t{24}, mc)),
@@ -4633,8 +4594,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         op(int64_t{167})
       )
     )),
-    "__wasm_pro"(xa_be_wasm_pro_body(nullptr, mc)),
-    "__wasm_pro_ng"(xa_be_wasm_pro_body(true, mc)),
+    "__wasm_pro"(xa_be_wasm_pro_body(nullptr, nullptr, mc)),
+    "__wasm_pro_ng"(xa_be_wasm_pro_body(true, nullptr, mc)),
+    "__wasm_pro_v"(xa_be_wasm_pro_body(nullptr, true, mc)),
+    "__wasm_pro_v_ng"(xa_be_wasm_pro_body(true, true, mc)),
     "__wasm_pro0"(xa_be_wasm_pro0_body(nullptr, mc)),
     "__wasm_pro0_ng"(xa_be_wasm_pro0_body(true, mc)),
     "__wasm_epi"(al_list(

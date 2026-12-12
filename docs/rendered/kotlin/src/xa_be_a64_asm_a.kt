@@ -2762,6 +2762,9 @@ private fun xaBeA64PeepPairAt(xs: Any?, fpOnly: Any?, x16Ok: Any?, x17Ok: Any?):
                 (!(fpOnly != null) && (xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)) != null) -> {
                     return xaBeA64PeepPairCopy16(xs, x16Ok, x17Ok)
                 }
+                (!(fpOnly != null) && (xaBeA64PairGap1Store(xs, x17Ok)) != null) -> {
+                    return xaBeA64PairGap1Store(xs, x17Ok)
+                }
                 (pairp(r2) && (xaBeA64PeepMidCandP(m0, i1)) != null) -> {
                     return ((xaBeA64PeepPairOverOne(i0, m0, r1)) != null ||
                         (pairp(r2.second) &&

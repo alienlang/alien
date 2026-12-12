@@ -637,6 +637,8 @@ func xaBeWasmDietStubSpecs() any {
 			[]any{126},
 		},
 		[]any{"__wasm_st64_x8", []any{"i64", "i64", "i64", "i64"}, nil, []any{126, 126, 126, 126}, nil},
+		[]any{"__wasm_ld64_x8_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_st64_x8_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
 		[]any{
 			"__wasm_ld32_x4",
 			[]any{"i64", "i64", "i64"},
@@ -645,6 +647,25 @@ func xaBeWasmDietStubSpecs() any {
 			[]any{126},
 		},
 		[]any{"__wasm_st32_x4", []any{"i64", "i64", "i64", "i64"}, nil, []any{126, 126, 126, 126}, nil},
+		[]any{"__wasm_ld32_x4_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_st32_x4_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
+		[]any{"__wasm_ld8u", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
+		[]any{"__wasm_ld8u_o", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_ld8_x1_14", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_ld8u_x1_14", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_ld8_x1_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_ld8u_x1_11", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
+		[]any{"__wasm_st8_x1_11", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
+		[]any{"__wasm_st8_x1_19", []any{"i64", "i64", "i64"}, nil, []any{126, 126, 126}, nil},
+		[]any{"__wasm_tag1_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_tag1_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_tag5_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_tag5_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_tag2_ne", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_tag2_eq", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+		[]any{"__wasm_vec_wr", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
+		[]any{"__wasm_shl3_ovf", []any{"i64"}, []any{"i32", "i64"}, []any{126}, []any{127, 126}},
+		[]any{"__wasm_shl3_ok", []any{"i64"}, []any{"i32", "i64"}, []any{126}, []any{127, 126}},
 		[]any{"__wasm_sdiv", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
 		[]any{"__wasm_udiv", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
 		[]any{"__wasm_srem", []any{"i64", "i64"}, []any{"i64"}, []any{126, 126}, []any{126}},
@@ -689,6 +710,10 @@ func xaBeWasmDietStubSpecs() any {
 		[]any{"__wasm_w9", []any{"i64"}, nil, []any{126}, nil},
 		[]any{"__wasm_w10", []any{"i64"}, nil, []any{126}, nil},
 		[]any{"__wasm_w11", []any{"i64"}, nil, []any{126}, nil},
+		[]any{"__wasm_w12", []any{"i64"}, nil, []any{126}, nil},
+		[]any{"__wasm_w13", []any{"i64"}, nil, []any{126}, nil},
+		[]any{"__wasm_w14", []any{"i64"}, nil, []any{126}, nil},
+		[]any{"__wasm_w15", []any{"i64"}, nil, []any{126}, nil},
 	}
 }
 
@@ -798,6 +823,10 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		"__wasm_w9"(xaBeWasmWslotBody(9)),
 		"__wasm_w10"(xaBeWasmWslotBody(10)),
 		"__wasm_w11"(xaBeWasmWslotBody(11)),
+		"__wasm_w12"(xaBeWasmWslotBody(12)),
+		"__wasm_w13"(xaBeWasmWslotBody(13)),
+		"__wasm_w14"(xaBeWasmWslotBody(14)),
+		"__wasm_w15"(xaBeWasmWslotBody(15)),
 		"__wasm_pro_nat"(xaBeWasmProNatBody(nil, mc)),
 		"__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
 		"__wasm_epi_ssp"(
@@ -809,86 +838,35 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 		"__wasm_pro_ssp384"(xaBeWasmProSsp384Body(nil, mc)),
 		"__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
 		"__wasm_epi_ssp384"([]any{nil, xaBeWasmAsm(nil, gget(xaBeWasmGSsp()), i64(384), op(124), gset(xaBeWasmGSsp()))}),
-		"__wasm_ld32"([]any{nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk4", mc), mem(52, 2, 0))}),
-		"__wasm_ld32_o"(
-			[]any{
-				nil,
-				xaBeWasmAsm(nil, lget(0), lget(1), op(124), callFn("__wasm_chk4", mc), mem(52, 2, 0)),
-			},
-		),
-		"__wasm_st32"([]any{nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk4", mc), lget(1), mem(62, 2, 0))}),
-		"__wasm_st32_o"(
-			[]any{
-				nil,
-				xaBeWasmAsm(nil, lget(0), lget(1), op(124), callFn("__wasm_chk4", mc), lget(2), mem(62, 2, 0)),
-			},
-		),
-		"__wasm_ld64_x8"(
-			[]any{
-				nil,
-				xaBeWasmAsm(
-					nil,
-					lget(0),
-					lget(1),
-					i64(3),
-					op(134),
-					op(124),
-					lget(2),
-					op(124),
-					rcall(xaBeWasmFidx("__wasm_ld64", mc), mc),
-				),
-			},
-		),
-		"__wasm_st64_x8"(
-			[]any{
-				nil,
-				xaBeWasmAsm(
-					nil,
-					lget(0),
-					lget(1),
-					i64(3),
-					op(134),
-					op(124),
-					lget(2),
-					op(124),
-					lget(3),
-					rcall(xaBeWasmFidx("__wasm_st64", mc), mc),
-				),
-			},
-		),
-		"__wasm_ld32_x4"(
-			[]any{
-				nil,
-				xaBeWasmAsm(
-					nil,
-					lget(0),
-					lget(1),
-					i64(2),
-					op(134),
-					op(124),
-					lget(2),
-					op(124),
-					rcall(xaBeWasmFidx("__wasm_ld32", mc), mc),
-				),
-			},
-		),
-		"__wasm_st32_x4"(
-			[]any{
-				nil,
-				xaBeWasmAsm(
-					nil,
-					lget(0),
-					lget(1),
-					i64(2),
-					op(134),
-					op(124),
-					lget(2),
-					op(124),
-					lget(3),
-					rcall(xaBeWasmFidx("__wasm_st32", mc), mc),
-				),
-			},
-		),
+		"__wasm_ld32"(xaBeWasmLdKBody(0, 4, 52, 2, mc)),
+		"__wasm_ld32_o"(xaBeWasmLdOBody(4, 52, 2, mc)),
+		"__wasm_st32"(xaBeWasmStKBody(0, 4, 62, 2, mc)),
+		"__wasm_st32_o"(xaBeWasmStOBody(4, 62, 2, mc)),
+		"__wasm_ld64_x8"(xaBeWasmLdxOBody(3, 8, 41, 3, mc)),
+		"__wasm_st64_x8"(xaBeWasmStxOBody(3, 8, 55, 3, mc)),
+		"__wasm_ld64_x8_11"(xaBeWasmLdxKBody(3, 11, 8, 41, 3, mc)),
+		"__wasm_st64_x8_11"(xaBeWasmStxKBody(3, 11, 8, 55, 3, mc)),
+		"__wasm_ld32_x4"(xaBeWasmLdxOBody(2, 4, 52, 2, mc)),
+		"__wasm_st32_x4"(xaBeWasmStxOBody(2, 4, 62, 2, mc)),
+		"__wasm_ld32_x4_11"(xaBeWasmLdxKBody(2, 11, 4, 52, 2, mc)),
+		"__wasm_st32_x4_11"(xaBeWasmStxKBody(2, 11, 4, 62, 2, mc)),
+		"__wasm_ld8u"(xaBeWasmLdKBody(0, 1, 49, 0, mc)),
+		"__wasm_ld8u_o"(xaBeWasmLdOBody(1, 49, 0, mc)),
+		"__wasm_ld8_x1_14"(xaBeWasmLdxKBody(0, 14, 1, 48, 0, mc)),
+		"__wasm_ld8u_x1_14"(xaBeWasmLdxKBody(0, 14, 1, 49, 0, mc)),
+		"__wasm_ld8_x1_11"(xaBeWasmLdxKBody(0, 11, 1, 48, 0, mc)),
+		"__wasm_ld8u_x1_11"(xaBeWasmLdxKBody(0, 11, 1, 49, 0, mc)),
+		"__wasm_st8_x1_11"(xaBeWasmStxKBody(0, 11, 1, 60, 0, mc)),
+		"__wasm_st8_x1_19"(xaBeWasmStxKBody(0, 19, 1, 60, 0, mc)),
+		"__wasm_tag1_ne"(xaBeWasmTagChkBody(1, 82)),
+		"__wasm_tag1_eq"(xaBeWasmTagChkBody(1, 81)),
+		"__wasm_tag5_ne"(xaBeWasmTagChkBody(5, 82)),
+		"__wasm_tag5_eq"(xaBeWasmTagChkBody(5, 81)),
+		"__wasm_tag2_ne"(xaBeWasmTagChkBody(2, 82)),
+		"__wasm_tag2_eq"(xaBeWasmTagChkBody(2, 81)),
+		"__wasm_vec_wr"(xaBeWasmVecWrBody(mc)),
+		"__wasm_shl3_ovf"(xaBeWasmShl3ChkBody(82)),
+		"__wasm_shl3_ok"(xaBeWasmShl3ChkBody(81)),
 		"__wasm_udiv"(
 			[]any{
 				nil,
@@ -1154,7 +1132,7 @@ func xaBeWasmDivremDiet(ins any, kind any, fx any, mc any, acc any) any {
 	}
 }
 
-// Compact `l.loadx` lowering using outlined `__wasm_ld64_x8` / `__wasm_ld32_x4` when scale matches 8 / 4.
+// Compact `l.loadx` lowering using outlined single-level indexed stubs (`_11`/`_14` fixed-offset and general).
 func xaBeWasmEmitLoadxDiet(ins any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	ty := xaBeWasmImmType(args)
@@ -1167,29 +1145,30 @@ func xaBeWasmEmitLoadxDiet(ins any, fx any, mc any, acc any) any {
 	scale := nth(2, rest)
 	off := func() any { if (xaListLen(rest) >= 4) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
 	sk := func() any { if alEq(xaAirVOpTag(scale), alSym("imm-i")) { return xaAirVOpArg1(scale) }; return 0 }()
-	x8Info := func() any { if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8)) { return xaBeWasmFnInfo("__wasm_ld64_x8", mc) }; return nil }()
-	x4Info := func() any { if ((sk == 4) && alEqual(mty, "i32")) { return xaBeWasmFnInfo("__wasm_ld32_x4", mc) }; return nil }()
-	stub := func() any { if (!(x8Info == nil)) { return x8Info }; return x4Info }()
-	if (!(stub == nil)) {
+	ok := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaAirVOpArg1(off) }; return nil }()
+	spec := xaBeWasmLdxSpecStub(mty, sk, ok, mc)
+	stub := func() any { if (!(spec == nil)) { return nil }; return xaBeWasmLdxGenStub(mty, sk, mc) }()
+	if (!(spec == nil)) {
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
+		r1 := xaBeWasmOp(nth(1, rest), 126, nil, fx, alTail(r0), alHead(r0))
+		return alCons(xaBeWasmSetPre(dn, dsk, 126, fx, xaObjWasmCall(nth(0, spec), alHead(r1))), alTail(r1))
+	} else if (!(stub == nil)) {
 		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, a0)
 		r1 := xaBeWasmOp(nth(1, rest), 126, nil, fx, alTail(r0), alHead(r0))
 		r2 := xaBeWasmOp(off, 126, nil, fx, alTail(r1), alHead(r1))
 		return alCons(xaBeWasmSetPre(dn, dsk, 126, fx, xaObjWasmCall(nth(0, stub), alHead(r2))), alTail(r2))
+	} else if (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil)) {
+		r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
+		return alCons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
 	} else {
-		chkP := (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil))
-		if alTruthy(chkP) {
-			r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
-			return alCons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
-		} else {
-			r := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
-			return alCons(xaBeWasmSetPre(
-				dn,
-				dsk,
-				xaBeWasmMemVt(mty),
-				fx,
-				xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
-			), alTail(r))
-		}
+		r := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0)
+		return alCons(xaBeWasmSetPre(
+			dn,
+			dsk,
+			xaBeWasmMemVt(mty),
+			fx,
+			xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), alHead(r)),
+		), alTail(r))
 	}
 }
 
@@ -1293,7 +1272,7 @@ func xaBeWasmFcmpDiet(ins any, fx any, mc any, acc any) any {
 	}
 }
 
-// Compact `l.storex` lowering using outlined `__wasm_st64_x8` / `__wasm_st32_x4` when scale matches 8 / 4.
+// Compact `l.storex` lowering using outlined single-level indexed stubs (`_11`/`_19` fixed-offset and general).
 func xaBeWasmEmitStorexDiet(ins any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	ty := xaBeWasmImmType(args)
@@ -1304,26 +1283,28 @@ func xaBeWasmEmitStorexDiet(ins any, fx any, mc any, acc any) any {
 	off := func() any { if (n >= 5) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx) }; return ty }()
 	sk := func() any { if alEq(xaAirVOpTag(scale), alSym("imm-i")) { return xaAirVOpArg1(scale) }; return 0 }()
-	x8Info := func() any { if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8)) { return xaBeWasmFnInfo("__wasm_st64_x8", mc) }; return nil }()
-	x4Info := func() any { if ((sk == 4) && alEqual(mty, "i32")) { return xaBeWasmFnInfo("__wasm_st32_x4", mc) }; return nil }()
-	stub := func() any { if (!(x8Info == nil)) { return x8Info }; return x4Info }()
-	if (!(stub == nil)) {
+	ok := func() any { if alEq(xaAirVOpTag(off), alSym("imm-i")) { return xaAirVOpArg1(off) }; return nil }()
+	spec := xaBeWasmStxSpecStub(mty, sk, ok, mc)
+	stub := func() any { if (!(spec == nil)) { return nil }; return xaBeWasmStxGenStub(mty, sk, mc) }()
+	if (!(spec == nil)) {
+		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
+		r1 := xaBeWasmOp(nth(1, rest), 126, nil, fx, alTail(r0), alHead(r0))
+		r2 := xaBeWasmOp(vop, 126, nil, fx, alTail(r1), alHead(r1))
+		return alCons(xaObjWasmCall(nth(0, spec), alHead(r2)), alTail(r2))
+	} else if (!(stub == nil)) {
 		r0 := xaBeWasmOp(nth(0, rest), 126, nil, fx, mc, acc)
 		r1 := xaBeWasmOp(nth(1, rest), 126, nil, fx, alTail(r0), alHead(r0))
 		r2 := xaBeWasmOp(off, 126, nil, fx, alTail(r1), alHead(r1))
 		r3 := xaBeWasmOp(vop, 126, nil, fx, alTail(r2), alHead(r2))
 		return alCons(xaObjWasmCall(nth(0, stub), alHead(r3)), alTail(r3))
+	} else if (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil)) {
+		r0 := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
+		r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
+		return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
 	} else {
-		chkP := (!(xaBeWasmFnInfo("__wasm_chk8", mc) == nil))
-		if alTruthy(chkP) {
-			r0 := xaBeWasmAddrx(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
-			r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
-		} else {
-			r0 := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
-			r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), alHead(r1)), alTail(r1))
-		}
+		r0 := xaBeWasmAddrxB(nth(0, rest), nth(1, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc)
+		r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx, alTail(r0), alHead(r0))
+		return alCons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), alHead(r1)), alTail(r1))
 	}
 }
 

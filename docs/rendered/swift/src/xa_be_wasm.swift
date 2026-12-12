@@ -2057,8 +2057,10 @@ func xaBeWasmCompactSpecs() -> Any? {
                 ["__wasm_chk8", ["i64"], ["i32"], [126], [127]],
                 ["__wasm_chk16", ["i64"], ["i32"], [126], [127]],
                 ["__wasm_chk16_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
-                ["__wasm_pro", ["i32", "i32", "i32"], ["i32"], [127, 127, 127], [127]],
-                ["__wasm_pro_ng", ["i32", "i32", "i32"], ["i32"], [127, 127, 127], [127]],
+                ["__wasm_pro", ["i32", "i32"], ["i32"], [127, 127], [127]],
+                ["__wasm_pro_ng", ["i32", "i32"], ["i32"], [127, 127], [127]],
+                ["__wasm_pro_v", ["i32", "i32"], nil, [127, 127], nil],
+                ["__wasm_pro_v_ng", ["i32", "i32"], nil, [127, 127], nil],
                 ["__wasm_pro0", nil, nil, nil, nil],
                 ["__wasm_pro0_ng", nil, nil, nil, nil],
                 ["__wasm_epi", nil, nil, nil, nil],
@@ -2558,51 +2560,52 @@ func xaBeWasmSt64KBody(_ off: Any?, _ mc: Any?) -> Any? {
     ]
 }
 
-/// Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
-func xaBeWasmProBody(_ ng: Any?, _ mc: Any?) -> Any? {
+/// Body of an outlined shadow-stack frame prologue `(rb: i32, n: i32) -> i32` (or void when `void-p`) computing `tot = rb + 8*(n+2)`.
+func xaBeWasmProBody(_ ng: Any?, _ voidP: Any?, _ mc: Any?) -> Any? {
     let lim = (ng != nil ? xaBeWasmShadowLoMc(mc) : xaBeWasmShadowSoftMc(mc))
     let err = ((ng != nil || (xaBeWasmFnInfo("rt_sb_stack_err", mc)) == nil) ? "rt_wasm_stack_trap" : "rt_sb_stack_err")
-    return [
-        [126, 127, 127, 127],
-        xaBeWasmAsm(
-            nil,
-            gget(xaBeWasmGSsp()),
-            lget(0),
-            op(173),
-            op(125),
-            ltee(3),
-            i64(lim),
-            op(83),
-            trapIf(err, mc),
-            lget(3),
-            op(167),
-            lget(1),
-            op(106),
-            ltee(4),
-            lget(2),
-            i32(3),
-            op(116),
-            ltee(5),
-            op(106),
-            ltee(6),
-            gget(xaBeWasmGFp()),
-            mem(55, 3, 8),
-            lget(6),
-            lget(2),
-            op(173),
-            mem(55, 3, 0),
-            xaBeWasmProZeroSlots(4, 2, 5),
-            lget(6),
-            i32(8),
-            op(106),
-            op(173),
-            gset(xaBeWasmGFp()),
-            lget(3),
-            gset(xaBeWasmGSsp()),
-            xaBeWasmSetTsbOpt(4, mc),
-            lget(4)
-        )
-    ]
+    let core = xaBeWasmAsm(
+        nil,
+        gget(xaBeWasmGSsp()),
+        lget(1),
+        i32(3),
+        op(116),
+        ltee(4),
+        lget(0),
+        op(106),
+        i32(16),
+        op(106),
+        op(173),
+        op(125),
+        ltee(2),
+        i64(lim),
+        op(83),
+        trapIf(err, mc),
+        lget(2),
+        op(167),
+        lget(0),
+        op(106),
+        ltee(3),
+        lget(4),
+        op(106),
+        ltee(5),
+        gget(xaBeWasmGFp()),
+        mem(55, 3, 8),
+        lget(5),
+        lget(1),
+        op(173),
+        mem(55, 3, 0),
+        xaBeWasmProZeroSlots(3, 1, 4),
+        lget(5),
+        i32(8),
+        op(106),
+        op(173),
+        gset(xaBeWasmGFp()),
+        lget(2),
+        gset(xaBeWasmGSsp()),
+        xaBeWasmSetTsbOpt(3, mc)
+    )
+    return [[126, 127, 127, 127], (voidP != nil ? core : xaObjWasmLocalGet(3, core))]
 }
 
 /// Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
@@ -2644,7 +2647,7 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
     return xaBeWasmStrCase(
         nm,
         "__wasm_ld64"(xaBeWasmLd64KBody(0, mc)),
-        "__wasm_ld64_o"([nil, xaBeWasmAsm(nil, lget(0), lget(1), op(124), rcall(xaBeWasmFidx("__wasm_ld64", mc), mc))]),
+        "__wasm_ld64_o"(xaBeWasmLdOBody(8, 41, 3, mc)),
         "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5, mc)),
         "__wasm_ld64_3"(xaBeWasmLd64KBody(3, mc)),
         "__wasm_ld64_6"(xaBeWasmLd64KBody(6, mc)),
@@ -2657,22 +2660,12 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
         "__wasm_ld64_19"(xaBeWasmLd64KBody(19, mc)),
         "__wasm_ld64_24"(xaBeWasmLd64KBody(24, mc)),
         "__wasm_ld64_27"(xaBeWasmLd64KBody(27, mc)),
-        "__wasm_ld8"([nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk1", mc), mem(48, 0, 0))]),
-        "__wasm_ld8_o"([nil, xaBeWasmAsm(nil, lget(0), lget(1), op(124), callFn("__wasm_chk1", mc), mem(48, 0, 0))]),
-        "__wasm_st8"([nil, xaBeWasmAsm(nil, lget(0), callFn("__wasm_chk1", mc), lget(1), mem(60, 0, 0))]),
-        "__wasm_st8_o"(
-            [
-                nil,
-                xaBeWasmAsm(nil, lget(0), lget(1), op(124), callFn("__wasm_chk1", mc), lget(2), mem(60, 0, 0))
-            ]
-        ),
+        "__wasm_ld8"(xaBeWasmLdKBody(0, 1, 48, 0, mc)),
+        "__wasm_ld8_o"(xaBeWasmLdOBody(1, 48, 0, mc)),
+        "__wasm_st8"(xaBeWasmStKBody(0, 1, 60, 0, mc)),
+        "__wasm_st8_o"(xaBeWasmStOBody(1, 60, 0, mc)),
         "__wasm_st64"(xaBeWasmSt64KBody(0, mc)),
-        "__wasm_st64_o"(
-            [
-                nil,
-                xaBeWasmAsm(nil, lget(0), lget(1), op(124), lget(2), rcall(xaBeWasmFidx("__wasm_st64", mc), mc))
-            ]
-        ),
+        "__wasm_st64_o"(xaBeWasmStOBody(8, 55, 3, mc)),
         "__wasm_st64_8"(xaBeWasmSt64KBody(8, mc)),
         "__wasm_st64_16"(xaBeWasmSt64KBody(16, mc)),
         "__wasm_st64_24"(xaBeWasmSt64KBody(24, mc)),
@@ -2698,8 +2691,10 @@ func xaBeWasmCompactStubBody(_ nm: Any?, _ mc: Any?) -> Any? {
                 )
             ]
         ),
-        "__wasm_pro"(xaBeWasmProBody(nil, mc)),
-        "__wasm_pro_ng"(xaBeWasmProBody(true, mc)),
+        "__wasm_pro"(xaBeWasmProBody(nil, nil, mc)),
+        "__wasm_pro_ng"(xaBeWasmProBody(true, nil, mc)),
+        "__wasm_pro_v"(xaBeWasmProBody(nil, true, mc)),
+        "__wasm_pro_v_ng"(xaBeWasmProBody(true, true, mc)),
         "__wasm_pro0"(xaBeWasmPro0Body(nil, mc)),
         "__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)),
         "__wasm_epi"(

@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 127 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,6 +12,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1029,7 +1031,7 @@ def xa_be_wasm_emit_call(ins, bi, ii, fx, mc, acc):
         )
         cr = xa_be_wasm_emit_call_core(nm, tail(args), fx, mc, xa_be_wasm_slot_pre(dsk, fx, a0))
         info = nth(3, cr)
-        a1 = (xa_obj_wasm_mem(55, 3, al_wrap((8 * dsk)), xa_be_wasm_conv(nth(2, cr), 126, nth(0, cr))) if (not (dsk is None)) else ((
+        a1 = (xa_be_wasm_set_pre(xa_air_v_dst_name(head(ds)), dsk, nth(2, cr), fx, nth(0, cr)) if (not (dsk is None)) else ((
             lambda p:
                 xa_be_wasm_native_pad(tail(p), xa_be_wasm_info_nres(info), fx, xa_be_wasm_native_recv(head(p), fx, nth(0, cr)))
         )(xa_be_wasm_native_pops(xa_be_wasm_info_rvts(info), ds, None)) if al_truthy(nth(4, info)) else xa_be_wasm_recv(ds, nth(2, cr), None, fx, nth(0, cr))))
@@ -1080,7 +1082,7 @@ def xa_be_wasm_emit_call_clo(ins, bi, ii, fx, mc, acc):
     r2 = xa_be_wasm_clo_callee(head(args), xa_list_len(cargs), None, fx, tail(r1), xa_be_wasm_slot_pre(dsk, fx, head(r1)))
     a3 = xa_be_wasm_clear_stage(xa_list_len(cargs), fx, xa_obj_wasm_call_indirect(xa_be_wasm_clo_type(), head(r2)))
     a4 = (
-        xa_obj_wasm_mem(55, 3, al_wrap((8 * dsk)), a3)
+        xa_be_wasm_set_pre(xa_air_v_dst_name(head(ds)), dsk, 126, fx, a3)
         if (not (dsk is None))
         else xa_be_wasm_recv(ds, 126, None, fx, a3)
     )
@@ -2575,4 +2577,1071 @@ def xa_be_wasm_host_enter(fx, mc, acc):
         i32(0),
         gset(xa_be_wasm_g_act())
     )
+
+# Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.
+def xa_be_wasm_wslot_id(sk, fx):
+    if (sk is None):
+        return None
+    else:
+        wm = fx.get("wslot-m")
+        ilb = fx.get("in-loop-blks")
+        bi = fx.get("cur-bi")
+        if ((wm is None) or ((not (ilb is None)) and (not (bi is None)) and (not (ilb.get(bi) is None)))):
+            return None
+        else:
+            return wm.get(sk)
+
+# Single-level biased-memarg load stub `(base: i64) -> i64` at constant offset `off` for width `nb`.
+def xa_be_wasm_ld_k_body(off, nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            i64((off - 4096)),
+            op(124),
+            ltee(1),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(1),
+            op(167),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg load stub `(base: i64, off: i64) -> i64` for width `nb`.
+def xa_be_wasm_ld_o_body(nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            lget(1),
+            op(124),
+            i64(4096),
+            op(125),
+            ltee(2),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(2),
+            op(167),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg store stub `(base: i64, val: i64) -> ()` at constant offset `off` for width `nb`.
+def xa_be_wasm_st_k_body(off, nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            i64((off - 4096)),
+            op(124),
+            ltee(2),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(2),
+            op(167),
+            lget(1),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg store stub `(base: i64, off: i64, val: i64) -> ()` for width `nb`.
+def xa_be_wasm_st_o_body(nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            lget(1),
+            op(124),
+            i64(4096),
+            op(125),
+            ltee(3),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(3),
+            op(167),
+            lget(2),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg indexed load stub `(base: i64, idx: i64) -> i64` with shift `sh` and offset `off`.
+def xa_be_wasm_ldx_k_body(sh, off, nb, memop, al, mc):
+    idx_a = (
+        xa_be_wasm_asm(None, lget(0), lget(1), op(124))
+        if al_num_eq(sh, 0)
+        else xa_be_wasm_asm(None, lget(0), lget(1), i64(sh), op(134), op(124))
+    )
+    return [
+        [126],
+        xa_be_wasm_asm(
+            idx_a,
+            i64((off - 4096)),
+            op(124),
+            ltee(2),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(2),
+            op(167),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg indexed store stub `(base: i64, idx: i64, val: i64) -> ()` with shift `sh` and offset `off`.
+def xa_be_wasm_stx_k_body(sh, off, nb, memop, al, mc):
+    idx_a = (
+        xa_be_wasm_asm(None, lget(0), lget(1), op(124))
+        if al_num_eq(sh, 0)
+        else xa_be_wasm_asm(None, lget(0), lget(1), i64(sh), op(134), op(124))
+    )
+    return [
+        [126],
+        xa_be_wasm_asm(
+            idx_a,
+            i64((off - 4096)),
+            op(124),
+            ltee(3),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(3),
+            op(167),
+            lget(2),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg indexed load stub `(base: i64, idx: i64, off: i64) -> i64` with shift `sh`.
+def xa_be_wasm_ldx_o_body(sh, nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            lget(1),
+            i64(sh),
+            op(134),
+            op(124),
+            lget(2),
+            op(124),
+            i64(4096),
+            op(125),
+            ltee(3),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(3),
+            op(167),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Single-level biased-memarg indexed store stub `(base: i64, idx: i64, off: i64, val: i64) -> ()` with shift `sh`.
+def xa_be_wasm_stx_o_body(sh, nb, memop, al, mc):
+    return [
+        [126],
+        xa_be_wasm_asm(
+            None,
+            lget(0),
+            lget(1),
+            i64(sh),
+            op(134),
+            op(124),
+            lget(2),
+            op(124),
+            i64(4096),
+            op(125),
+            ltee(4),
+            gget(xa_be_wasm_g_lim(nb)),
+            op(86),
+            trap_if("rt_wasm_oob_trap", mc),
+            lget(4),
+            op(167),
+            lget(3),
+            mem(memop, al, 4096)
+        )
+    ]
+
+# Resolve a specialized fixed-offset indexed load stub info for `(mty, scale, const-off)`, or nil.
+def xa_be_wasm_ldx_spec_stub(mty, sk, ok, mc):
+    if (ok is None):
+        return None
+    elif (al_num_eq(sk, 4) and al_equal(mty, "i32") and al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_ld32_x4_11", mc)
+    elif (al_num_eq(sk, 8) and
+        al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
+        al_num_eq(xa_be_wasm_mem_width(mty), 8) and
+        al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_ld64_x8_11", mc)
+    elif (al_num_eq(sk, 1) and al_equal(mty, "i8") and al_num_eq(ok, 14)):
+        return xa_be_wasm_fn_info("__wasm_ld8_x1_14", mc)
+    elif (al_num_eq(sk, 1) and al_equal(mty, "i8") and al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_ld8_x1_11", mc)
+    else:
+        return None
+
+# Resolve a general indexed load stub info for `(mty, scale)`, or nil.
+def xa_be_wasm_ldx_gen_stub(mty, sk, mc):
+    if (al_num_eq(sk, 8) and
+        al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
+        al_num_eq(xa_be_wasm_mem_width(mty), 8)):
+        return xa_be_wasm_fn_info("__wasm_ld64_x8", mc)
+    elif (al_num_eq(sk, 4) and al_equal(mty, "i32")):
+        return xa_be_wasm_fn_info("__wasm_ld32_x4", mc)
+    else:
+        return None
+
+# Resolve a specialized fixed-offset indexed store stub info for `(mty, scale, const-off)`, or nil.
+def xa_be_wasm_stx_spec_stub(mty, sk, ok, mc):
+    if (ok is None):
+        return None
+    elif (al_num_eq(sk, 4) and al_equal(mty, "i32") and al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_st32_x4_11", mc)
+    elif (al_num_eq(sk, 8) and
+        al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
+        al_num_eq(xa_be_wasm_mem_width(mty), 8) and
+        al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_st64_x8_11", mc)
+    elif (al_num_eq(sk, 1) and al_equal(mty, "i8") and al_num_eq(ok, 11)):
+        return xa_be_wasm_fn_info("__wasm_st8_x1_11", mc)
+    elif (al_num_eq(sk, 1) and al_equal(mty, "i8") and al_num_eq(ok, 19)):
+        return xa_be_wasm_fn_info("__wasm_st8_x1_19", mc)
+    else:
+        return None
+
+# Resolve a general indexed store stub info for `(mty, scale)`, or nil.
+def xa_be_wasm_stx_gen_stub(mty, sk, mc):
+    if (al_num_eq(sk, 8) and
+        al_num_eq(xa_be_wasm_mem_vt(mty), 126) and
+        al_num_eq(xa_be_wasm_mem_width(mty), 8)):
+        return xa_be_wasm_fn_info("__wasm_st64_x8", mc)
+    elif (al_num_eq(sk, 4) and al_equal(mty, "i32")):
+        return xa_be_wasm_fn_info("__wasm_st32_x4", mc)
+    else:
+        return None
+
+# Record a named stub entry `(tag . aux)` into `m` when `nm` is registered in `mc`.
+# local
+def xa_be_wasm_sp_put(nm, tag, aux_nm, mc, m):
+    i0 = xa_be_wasm_fn_info(nm, mc)
+    if (i0 is None):
+        return m
+    else:
+        aux = (
+            None
+            if (aux_nm is None)
+            else (lambda ia: (None if (ia is None) else nth(0, ia)))(xa_be_wasm_fn_info(aux_nm, mc))
+        )
+        return map_put(m, nth(0, i0), cons(tag, aux))
+
+# Populate `__wasm_r0..15` rslot entries into stub-peephole map `m`.
+# local
+def xa_be_wasm_sp_rslots(k, mc, m):
+    if (k >= 16):
+        return m
+    else:
+        return xa_be_wasm_sp_rslots(al_wrap((k + 1)), mc, xa_be_wasm_sp_put(("__wasm_r" + str(k)), sym("rslot"), None, mc, m))
+
+# Pure leaf body for multi-value fixnum-tag + overflow check `(x: i64) -> (cmp_i32, x << 3)` (`cmp` = 82 ne or 81 eq).
+def xa_be_wasm_shl3_chk_body(cmp):
+    return [
+        [126],
+        xa_be_wasm_asm(None, lget(0), i64(3), op(134), ltee(1), i64(3), op(135), lget(0), op(cmp), lget(1))
+    ]
+
+# Pure leaf body for outlined tag check `(x & 7) <cmp> k` (`cmp` = 81 eq or 82 ne).
+def xa_be_wasm_tag_chk_body(k, cmp):
+    return [None, xa_be_wasm_asm(None, lget(0), i64(7), op(131), i64(k), op(cmp))]
+
+# Outlined tagged-vector writability wrapper `(v: i64) -> i64`: calls `rt_w1d_vec_writable(v - 5)`.
+def xa_be_wasm_vec_wr_body(mc):
+    wi = xa_be_wasm_fn_info("rt_w1d_vec_writable", mc)
+    if (wi is None):
+        return [None, xa_obj_wasm_unreachable(None)]
+    else:
+        return [None, xa_be_wasm_asm(None, lget(0), i64(5), op(125), rcall(nth(0, wi), mc))]
+
+# Mark every peephole-synthesizable target stub in `stub-m` live in `live-seen` so `finish-prep` builds its body
+# (any stub remaining uncalled after rewriting is still dropped by `xa-obj-wasm-pp-shake` / `xa-be-wasm-shake-compact`).
+# local
+def xa_be_wasm_sp_live_loop(ks, stub_m, seen):
+    if (ks is None):
+        return seen
+    else:
+        k = head(ks)
+        v = stub_m.get(k)
+        seen1 = (map_put(seen, v, True) if numberp(v) else (map_put(seen, tail(v), True) if (pairp(v) and numberp(tail(v))) else seen))
+        return xa_be_wasm_sp_live_loop(tail(ks), stub_m, seen1)
+
+# Return `live-seen` augmented with peephole target stubs present in `stub-m`.
+def xa_be_wasm_stub_peep_live(stub_m, live_seen):
+    if ((stub_m is None) or al_num_eq(al_len(stub_m), 0)):
+        return live_seen
+    else:
+        return xa_be_wasm_sp_live_loop(map_keys(stub_m), stub_m, live_seen)
+
+# Build module-level stub index map for pre-pp narrow-load, void-pro, compact tag-check, and post-coloring rslot passes.
+def xa_be_wasm_stub_peep_map(mc):
+    m0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            xa_be_wasm_sp_rslots(0, mc, __th_11)
+                                                                                    )(xa_be_wasm_sp_put("__wasm_pro_ng", sym("pro"), "__wasm_pro_v_ng", mc, __th_10))
+                                                                            )(xa_be_wasm_sp_put("__wasm_pro", sym("pro"), "__wasm_pro_v", mc, __th_9))
+                                                                    )(xa_be_wasm_sp_put("__wasm_ld32_x4_11", sym("ld32"), None, mc, __th_8))
+                                                            )(xa_be_wasm_sp_put("__wasm_ld32_x4", sym("ld32"), None, mc, __th_7))
+                                                    )(xa_be_wasm_sp_put("__wasm_ld32_o", sym("ld32"), None, mc, __th_6))
+                                            )(xa_be_wasm_sp_put("__wasm_ld32", sym("ld32"), None, mc, __th_5))
+                                    )(xa_be_wasm_sp_put("__wasm_ld8_x1_11", sym("ld8"), "__wasm_ld8u_x1_11", mc, __th_4))
+                            )(xa_be_wasm_sp_put("__wasm_ld8_x1_14", sym("ld8"), "__wasm_ld8u_x1_14", mc, __th_3))
+                    )(xa_be_wasm_sp_put("__wasm_ld8_o", sym("ld8"), "__wasm_ld8u_o", mc, __th_2))
+            )(xa_be_wasm_sp_put("__wasm_ld8", sym("ld8"), "__wasm_ld8u", mc, __th_1))
+    )({})
+    if (not al_truthy(xa_be_wasm_o(mc, "compact"))):
+        return m0
+    else:
+        wi = xa_be_wasm_fn_info("rt_w1d_vec_writable", mc)
+        vw = xa_be_wasm_fn_info("__wasm_vec_wr", mc)
+        m1 = (
+            map_put(m0, sym("vec-wr"), cons(nth(0, wi), nth(0, vw)))
+            if ((not (wi is None)) and (not (vw is None)))
+            else m0
+        )
+        t1n = xa_be_wasm_fn_info("__wasm_tag1_ne", mc)
+        t1e = xa_be_wasm_fn_info("__wasm_tag1_eq", mc)
+        t5n = xa_be_wasm_fn_info("__wasm_tag5_ne", mc)
+        t5e = xa_be_wasm_fn_info("__wasm_tag5_eq", mc)
+        t2n = xa_be_wasm_fn_info("__wasm_tag2_ne", mc)
+        t2e = xa_be_wasm_fn_info("__wasm_tag2_eq", mc)
+        sn = xa_be_wasm_fn_info("__wasm_shl3_ovf", mc)
+        se = xa_be_wasm_fn_info("__wasm_shl3_ok", mc)
+        m2 = (
+            m1
+            if ((sn is None) or (se is None))
+            else map_put(map_put(m1, sym("sh3n"), nth(0, sn)), sym("sh3e"), nth(0, se))
+        )
+        if ((t1n is None) or
+            (t1e is None) or
+            (t5n is None) or
+            (t5e is None) or
+            (t2n is None) or
+            (t2e is None)):
+            return m2
+        else:
+            return map_put(map_put(map_put(map_put(map_put(map_put(m2, sym("t1n"), nth(0, t1n)), sym("t1e"), nth(0, t1e)), sym("t5n"), nth(0, t5n)), sym("t5e"), nth(0, t5e)), sym("t2n"), nth(0, t2n)), sym("t2e"), nth(0, t2e))
+
+# Fold `call __wasm_ld8*` + `i64.const 255; i64.and` -> `call __wasm_ld8u*`, drop redundant `extend{8,32}_s`, and unscale.
+# local
+def xa_be_wasm_peep_stub_call(fi, ent, rest, acc):
+    tag = head(ent)
+    sk1 = xa_obj_wasm_pp_skip_dbg(rest, None)
+    r1 = head(sk1)
+    d1 = tail(sk1)
+    hit = ((
+        lambda sl:
+            (
+                lambda sk2:
+                    (
+                        lambda r2:
+                            (
+                                [tail(ent), tail(r2), tail(sk2)]
+                                if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 131))
+                                else None
+                            )
+                    )((None if (sk2 is None) else head(sk2)))
+            )((xa_obj_wasm_pp_skip_dbg(tail(sl), d1) if al_equal(head(sl), 255) else None))
+    )(xa_be_wasm_peep_sleb(tail(r1), 0, 1)) if (al_eq(tag, sym("ld8")) and
+        (not (tail(ent) is None)) and
+        pairp(r1) and
+        (not pairp(head(r1))) and
+        al_num_eq(head(r1), 66)) else ([fi, tail(r1), d1] if (al_eq(tag, sym("ld8")) and pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 194)) else ([fi, tail(r1), d1] if (al_eq(tag, sym("ld32")) and pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 196)) else None)))
+    nfi = (fi if (hit is None) else nth(0, hit))
+    after = (rest if (hit is None) else nth(1, hit))
+    a1 = (
+        xa_obj_wasm_call(nfi, acc)
+        if (hit is None)
+        else xa_obj_wasm_pp_revcat(reverse(nth(2, hit)), xa_obj_wasm_call(nfi, acc))
+    )
+    un = xa_be_wasm_peep_narrow_unscale(after, a1)
+    if (not (un is None)):
+        return cons(nth(0, un), nth(2, un))
+    else:
+        return cons(after, a1)
+
+# Match compact `i64.const 7; i64.and; i64.const K; i64.{eq,ne}` (+ optional `i32.eqz`) -> `call __wasm_tagK_{eq,ne}`.
+# local
+def xa_be_wasm_peep_tag_chk(rest, stub_m, acc):
+    if ((stub_m.get(sym("t1n")) is None) or
+        (not (pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 7)))):
+        return None
+    else:
+        sk1 = xa_obj_wasm_pp_skip_dbg(tail(rest), None)
+        r1 = head(sk1)
+        if (not (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 131))):
+            return None
+        else:
+            sk2 = xa_obj_wasm_pp_skip_dbg(tail(r1), tail(sk1))
+            r2 = head(sk2)
+            if (not (pairp(r2) and
+                (not pairp(head(r2))) and
+                al_num_eq(head(r2), 66) and
+                pairp(tail(r2)) and
+                (not pairp(head(tail(r2)))))):
+                return None
+            else:
+                k = head(tail(r2))
+                sk3 = xa_obj_wasm_pp_skip_dbg(tail(tail(r2)), tail(sk2))
+                r3 = head(sk3)
+                if (not ((al_num_eq(k, 1) or al_num_eq(k, 2) or al_num_eq(k, 5)) and
+                    pairp(r3) and
+                    (not pairp(head(r3))) and
+                    (al_num_eq(head(r3), 81) or al_num_eq(head(r3), 82)))):
+                    return None
+                else:
+                    op3 = head(r3)
+                    sk4 = xa_obj_wasm_pp_skip_dbg(tail(r3), tail(sk3))
+                    r4 = head(sk4)
+                    inv = (pairp(r4) and (al_bool((not pairp(head(r4)))) and al_bool(al_num_eq(head(r4), 69))))
+                    eqp = (al_bool(al_num_eq(op3, 82)) if al_truthy(inv) else al_bool(al_num_eq(op3, 81)))
+                    key = ((sym("t1e") if al_truthy(eqp) else sym("t1n")) if al_num_eq(k, 1) else ((sym("t5e") if al_truthy(eqp) else sym("t5n")) if al_num_eq(k, 5) else (sym("t2e") if al_truthy(eqp) else sym("t2n"))))
+                    fi = stub_m.get(key)
+                    after = (tail(r4) if al_truthy(inv) else tail(r3))
+                    dbgs = (tail(sk4) if al_truthy(inv) else tail(sk3))
+                    return cons(after, xa_obj_wasm_call(fi, xa_obj_wasm_pp_revcat(reverse(dbgs), acc)))
+
+# Match compact `i64.const 5; i64.sub; call rt_w1d_vec_writable` -> `call __wasm_vec_wr`.
+# local
+def xa_be_wasm_peep_vec_wr(rest, stub_m, acc):
+    vw = stub_m.get(sym("vec-wr"))
+    if ((vw is None) or (not (pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 5)))):
+        return None
+    else:
+        sk1 = xa_obj_wasm_pp_skip_dbg(tail(rest), None)
+        r1 = head(sk1)
+        if (not (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 125))):
+            return None
+        else:
+            sk2 = xa_obj_wasm_pp_skip_dbg(tail(r1), tail(sk1))
+            r2 = head(sk2)
+            if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 16)):
+                ul = xa_obj_wasm_pp_uleb(tail(r2), 0, 1)
+                if al_num_eq(head(ul), head(vw)):
+                    return cons(tail(ul), xa_obj_wasm_call(tail(vw), xa_obj_wasm_pp_revcat(reverse(tail(sk2)), acc)))
+                else:
+                    return None
+            else:
+                return None
+
+# Match either `local.tee v` (`34 v`) or `local.set v; local.get v` (`33 v; 32 v`) at head of `xs`: `(list v rest dbgs)` or nil.
+# local
+def xa_be_wasm_match_tee(xs):
+    if ((xs is None) or pairp(head(xs))):
+        return None
+    elif al_num_eq(head(xs), 34):
+        u = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        return [head(u), tail(u), None]
+    elif al_num_eq(head(xs), 33):
+        u1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        sk = xa_obj_wasm_pp_skip_dbg(tail(u1), None)
+        r1 = head(sk)
+        if (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 32)):
+            u2 = xa_obj_wasm_pp_uleb(tail(r1), 0, 1)
+            if al_num_eq(head(u2), head(u1)):
+                return [head(u1), tail(u2), tail(sk)]
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
+# Match compact `tee A; i64.const 3; i64.shl; tee B; i64.const 3; i64.shr_s; lget A; i64.{eq,ne}` (+ optional `i32.eqz`)
+# -> `ltee A; call __wasm_shl3_{ok,ovf}; lset B` (`A` becomes dead and dropped by `pp-body-rw` when 1-use).
+# local
+def xa_be_wasm_peep_shl3_chk(a, rest, d0, stub_m, acc):
+    if (stub_m.get(sym("sh3n")) is None):
+        return None
+    else:
+        sk1 = xa_obj_wasm_pp_skip_dbg(rest, d0)
+        r1 = head(sk1)
+        if (not (pairp(r1) and
+            (not pairp(head(r1))) and
+            al_num_eq(head(r1), 66) and
+            pairp(tail(r1)) and
+            (not pairp(head(tail(r1)))) and
+            al_num_eq(head(tail(r1)), 3))):
+            return None
+        else:
+            sk2 = xa_obj_wasm_pp_skip_dbg(tail(tail(r1)), tail(sk1))
+            r2 = head(sk2)
+            if (not (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 134))):
+                return None
+            else:
+                sk3 = xa_obj_wasm_pp_skip_dbg(tail(r2), tail(sk2))
+                tb = xa_be_wasm_match_tee(head(sk3))
+                if ((tb is None) or al_num_eq(nth(0, tb), a)):
+                    return None
+                else:
+                    b = nth(0, tb)
+                    sk4 = xa_obj_wasm_pp_skip_dbg(nth(1, tb), xa_append_fast(nth(2, tb), tail(sk3)))
+                    r4 = head(sk4)
+                    if (not (pairp(r4) and
+                        (not pairp(head(r4))) and
+                        al_num_eq(head(r4), 66) and
+                        pairp(tail(r4)) and
+                        (not pairp(head(tail(r4)))) and
+                        al_num_eq(head(tail(r4)), 3))):
+                        return None
+                    else:
+                        sk5 = xa_obj_wasm_pp_skip_dbg(tail(tail(r4)), tail(sk4))
+                        r5 = head(sk5)
+                        if (not (pairp(r5) and (not pairp(head(r5))) and al_num_eq(head(r5), 135))):
+                            return None
+                        else:
+                            sk6 = xa_obj_wasm_pp_skip_dbg(tail(r5), tail(sk5))
+                            r6 = head(sk6)
+                            if (not (pairp(r6) and (not pairp(head(r6))) and al_num_eq(head(r6), 32))):
+                                return None
+                            else:
+                                ua = xa_obj_wasm_pp_uleb(tail(r6), 0, 1)
+                                sk7 = (xa_obj_wasm_pp_skip_dbg(tail(ua), tail(sk6)) if al_num_eq(head(ua), a) else None)
+                                r7 = (None if (sk7 is None) else head(sk7))
+                                if (pairp(r7) and (not pairp(head(r7))) and (al_num_eq(head(r7), 81) or al_num_eq(head(r7), 82))):
+                                    op7 = head(r7)
+                                    sk8 = xa_obj_wasm_pp_skip_dbg(tail(r7), tail(sk7))
+                                    r8 = head(sk8)
+                                    inv = (pairp(r8) and (al_bool((not pairp(head(r8)))) and al_bool(al_num_eq(head(r8), 69))))
+                                    eqp = (al_bool(al_num_eq(op7, 82)) if al_truthy(inv) else al_bool(al_num_eq(op7, 81)))
+                                    fi = stub_m.get((sym("sh3e") if al_truthy(eqp) else sym("sh3n")))
+                                    dbgs = (tail(sk8) if al_truthy(inv) else tail(sk7))
+                                    __th_1 = acc
+                                    __th_2 = xa_obj_wasm_local_tee(a, __th_1)
+                                    __th_3 = xa_obj_wasm_pp_revcat(reverse(dbgs), __th_2)
+                                    __th_4 = xa_obj_wasm_call(fi, __th_3)
+                                    __th_5 = xa_obj_wasm_local_set(b, __th_4)
+                                    return cons((tail(r8) if al_truthy(inv) else tail(r7)), __th_5)
+                                else:
+                                    return None
+
+# Pre-pp pass rewriting compact signed-load, void-prologue, tag-check (outside loops/rt), shl3-ovf, and vec-writable stubs.
+# local
+def xa_be_wasm_peep_stub_loop(xs, stub_m, outl_p, cstk, ldepth, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(head(xs)):
+        return xa_be_wasm_peep_stub_loop(tail(xs), stub_m, outl_p, cstk, ldepth, cons(head(xs), acc))
+    elif al_num_eq(head(xs), 16):
+        ul = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        ent = stub_m.get(head(ul))
+        if ((not (ent is None)) and (al_eq(head(ent), sym("ld8")) or al_eq(head(ent), sym("ld32")))):
+            m = xa_be_wasm_peep_stub_call(head(ul), ent, tail(ul), acc)
+            return xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+        elif ((not (ent is None)) and al_eq(head(ent), sym("pro")) and (not (tail(ent) is None))):
+            sk = xa_obj_wasm_pp_skip_dbg(tail(ul), None)
+            r1 = head(sk)
+            if (pairp(r1) and (not pairp(head(r1))) and al_num_eq(head(r1), 26)):
+                return xa_be_wasm_peep_stub_loop(tail(r1), stub_m, outl_p, cstk, ldepth, xa_obj_wasm_pp_revcat(reverse(tail(sk)), xa_obj_wasm_call(tail(ent), acc)))
+            else:
+                return xa_be_wasm_peep_stub_loop(tail(ul), stub_m, outl_p, cstk, ldepth, xa_obj_wasm_call(head(ul), acc))
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(16, tail(xs), cons(16, acc))
+            return xa_be_wasm_peep_stub_loop(head(cp), stub_m, outl_p, cstk, ldepth, tail(cp))
+    elif (al_num_eq(head(xs), 33) or al_num_eq(head(xs), 34)):
+        ta = (xa_be_wasm_match_tee(xs) if (al_truthy(outl_p) and al_num_eq(ldepth, 0)) else None)
+        m = (
+            None
+            if (ta is None)
+            else xa_be_wasm_peep_shl3_chk(nth(0, ta), nth(1, ta), nth(2, ta), stub_m, acc)
+        )
+        if (not (m is None)):
+            return xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
+            return xa_be_wasm_peep_stub_loop(head(cp), stub_m, outl_p, cstk, ldepth, tail(cp))
+    elif al_num_eq(head(xs), 66):
+        m = al_or(
+            (
+                xa_be_wasm_peep_tag_chk(tail(xs), stub_m, acc)
+                if (al_truthy(outl_p) and al_num_eq(ldepth, 0))
+                else None
+            ),
+            lambda: xa_be_wasm_peep_vec_wr(tail(xs), stub_m, acc)
+        )
+        if (not (m is None)):
+            return xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(66, tail(xs), cons(66, acc))
+            return xa_be_wasm_peep_stub_loop(head(cp), stub_m, outl_p, cstk, ldepth, tail(cp))
+    else:
+        op = head(xs)
+        cp = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, acc))
+        cstk2 = (cons(True, cstk) if al_num_eq(op, 3) else (cons(None, cstk) if (al_num_eq(op, 2) or al_num_eq(op, 4) or al_num_eq(op, 6)) else ((tail(cstk) if pairp(cstk) else None) if (al_num_eq(op, 11) or al_num_eq(op, 24)) else cstk)))
+        ld2 = (al_wrap((ldepth + 1)) if al_num_eq(op, 3) else (al_wrap((ldepth - 1)) if ((al_num_eq(op, 11) or al_num_eq(op, 24)) and pairp(cstk) and al_truthy(head(cstk))) else ldepth))
+        return xa_be_wasm_peep_stub_loop(head(cp), stub_m, outl_p, cstk2, ld2, tail(cp))
+
+# Run compact narrow-load / void-pro / tag-check / shl3 stub peephole on resolved forward body `xs`.
+def xa_be_wasm_peep_stub_loads(xs, stub_m, outl_p):
+    if ((stub_m is None) or al_num_eq(al_len(stub_m), 0)):
+        return xs
+    else:
+        return xa_be_wasm_peep_stub_loop(xs, stub_m, outl_p, None, 0, None)
+
+# Drop pure-push + non-trapping unary op + `drop` (preserving `(dbg src)` markers), or return nil.
+def xa_be_wasm_peep_push_drop(after, acc):
+    sk1 = xa_obj_wasm_pp_skip_dbg(after, acc)
+    r1 = head(sk1)
+    if (not (pairp(r1) and
+        (not pairp(head(r1))) and
+        al_truthy((
+            lambda u:
+                (
+                    al_bool(al_num_eq(u, 69)) or
+                    (
+                        al_bool(al_num_eq(u, 80)) or
+                        (
+                            al_bool(al_num_eq(u, 167)) or
+                            (
+                                al_bool(al_num_eq(u, 172)) or
+                                (
+                                    al_bool(al_num_eq(u, 173)) or
+                                    (al_bool(al_num_eq(u, 194)) or (al_bool(al_num_eq(u, 195)) or al_bool(al_num_eq(u, 196))))
+                                )
+                            )
+                        )
+                    )
+                )
+        )(head(r1))))):
+        return None
+    else:
+        sk2 = xa_obj_wasm_pp_skip_dbg(tail(r1), tail(sk1))
+        r2 = head(sk2)
+        if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 26)):
+            return cons(tail(r2), tail(sk2))
+        else:
+            return None
+
+# Scan entry prefix (walking through leading unconditional `block <bt>` openers) for immutable-param copies.
+# local
+def xa_be_wasm_cf_entry_imm(xs, np, sc, tc, seen, imm):
+    if (xs is None):
+        return imm
+    elif pairp(head(xs)):
+        if al_eq(head(head(xs)), sym("dbg")):
+            return xa_be_wasm_cf_entry_imm(tail(xs), np, sc, tc, seen, imm)
+        else:
+            return imm
+    elif al_num_eq(head(xs), 2):
+        cp = xa_obj_wasm_pp_copy_imm(2, tail(xs), None)
+        return xa_be_wasm_cf_entry_imm(head(cp), np, sc, tc, seen, imm)
+    elif al_truthy(xa_obj_wasm_pp_copy_barrier_p(head(xs))):
+        return imm
+    elif al_num_eq(head(xs), 32):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        v = head(r1)
+        sk = xa_obj_wasm_pp_skip_dbg(tail(r1), None)
+        r2 = head(sk)
+        if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 33)):
+            d1 = xa_obj_wasm_pp_uleb(tail(r2), 0, 1)
+            d = head(d1)
+            u0 = imm.get(v)
+            u = (v if (u0 is None) else u0)
+            if ((d >= np) and
+                (not al_num_eq(d, u)) and
+                al_equal(sc.get(d), 1) and
+                (tc.get(d) is None) and
+                (seen.get(d) is None) and
+                (sc.get(u) is None) and
+                (tc.get(u) is None)):
+                return xa_be_wasm_cf_entry_imm(tail(d1), np, sc, tc, map_put(seen, v, True), map_put(imm, d, u))
+            else:
+                return xa_be_wasm_cf_entry_imm(tail(d1), np, sc, tc, map_put(seen, v, True), imm)
+        else:
+            return xa_be_wasm_cf_entry_imm(tail(r1), np, sc, tc, map_put(seen, v, True), imm)
+    else:
+        cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)
+        return xa_be_wasm_cf_entry_imm(head(cp), np, sc, tc, seen, imm)
+
+# Invalidate all straight-line copy entries whose key or source equals written local `w`.
+# local
+def xa_be_wasm_cf_kill(ks, w, av):
+    if (ks is None):
+        return av
+    elif (al_num_eq(head(ks), w) or al_num_eq(av.get(head(ks)), w)):
+        return xa_be_wasm_cf_kill(tail(ks), w, map_del(av, head(ks)))
+    else:
+        return xa_be_wasm_cf_kill(tail(ks), w, av)
+
+# Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+# local
+def xa_be_wasm_cf_rw(xs, imm, av, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(head(xs)):
+        return xa_be_wasm_cf_rw(tail(xs), imm, av, cons(head(xs), acc))
+    elif al_num_eq(head(xs), 32):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        v = head(r1)
+        u0 = (lambda h: (v if (h is None) else h))(imm.get(v))
+        u = (lambda h: (u0 if (h is None) else h))(av.get(u0))
+        sk = xa_obj_wasm_pp_skip_dbg(tail(r1), None)
+        r2 = head(sk)
+        if (pairp(r2) and (not pairp(head(r2))) and (al_num_eq(head(r2), 33) or al_num_eq(head(r2), 34))):
+            op2 = head(r2)
+            d1 = xa_obj_wasm_pp_uleb(tail(r2), 0, 1)
+            d = head(d1)
+            da = xa_be_wasm_pcp_emit_dbg(reverse(tail(sk)), acc)
+            if al_num_eq(d, u):
+                return xa_be_wasm_cf_rw(tail(d1), imm, av, (da if al_num_eq(op2, 33) else xa_obj_wasm_local_get(u, da)))
+            else:
+                av1 = map_put(xa_be_wasm_cf_kill(map_keys(av), d, av), d, u)
+                a1 = xa_obj_wasm_op_u(op2, d, xa_be_wasm_pcp_emit_dbg(reverse(tail(sk)), xa_obj_wasm_local_get(u, acc)))
+                return xa_be_wasm_cf_rw(tail(d1), imm, av1, a1)
+        else:
+            return xa_be_wasm_cf_rw(tail(r1), imm, av, xa_obj_wasm_local_get(u, acc))
+    elif (al_num_eq(head(xs), 33) or al_num_eq(head(xs), 34)):
+        r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
+        av1 = xa_be_wasm_cf_kill(map_keys(av), head(r1), av)
+        return xa_be_wasm_cf_rw(tail(r1), imm, av1, xa_obj_wasm_op_u(head(xs), head(r1), acc))
+    else:
+        op = head(xs)
+        cp = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, acc))
+        av1 = ({} if al_truthy(xa_obj_wasm_pp_copy_barrier_p(op)) else av)
+        return xa_be_wasm_cf_rw(head(cp), imm, av1, tail(cp))
+
+# Entry-prefix immutable-param copy propagation and straight-line basic-block copy forwarding (pre-pp).
+def xa_be_wasm_peep_copy_fwd(xs, np):
+    cnt = xa_be_wasm_peep_count(xs, {}, {}, {})
+    imm = xa_be_wasm_cf_entry_imm(xs, np, nth(1, cnt), nth(2, cnt), {}, {})
+    return xa_be_wasm_cf_rw(xs, imm, {}, None)
+
+# Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.
+# local
+def xa_be_wasm_pcp_swap_op(op):
+    i = xa_obj_wasm_pp_swap_binop(op)
+    if (i >= 0):
+        return i
+    elif (al_num_eq(op, 91) or al_num_eq(op, 92) or al_num_eq(op, 97) or al_num_eq(op, 98)):
+        return op
+    elif (al_num_eq(op, 93) or al_num_eq(op, 95) or al_num_eq(op, 99) or al_num_eq(op, 101)):
+        return al_wrap((op + 1))
+    elif (al_num_eq(op, 94) or al_num_eq(op, 96) or al_num_eq(op, 100) or al_num_eq(op, 102)):
+        return al_wrap((op - 1))
+    else:
+        return -1
+
+# Count `(loc 32 v)` reads across post-coloring forward stream `xs`.
+# local
+def xa_be_wasm_pcp_gcnt(xs, m):
+    if (xs is None):
+        return m
+    elif pairp(head(xs)):
+        x = head(xs)
+        return xa_be_wasm_pcp_gcnt(tail(xs), (
+            xa_obj_wasm_pp_inc(m, nth(2, x))
+            if (al_eq(head(x), sym("loc")) and al_num_eq(nth(1, x), 32))
+            else m
+        ))
+    else:
+        return xa_be_wasm_pcp_gcnt(head(xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), None)), m)
+
+# Match one non-writing, non-branching +1 stack push in post-coloring stream `xs` (not reading `x`): `(rest . rev)`.
+# local
+def xa_be_wasm_pcp_push(xs, x, stub_m):
+    if (xs is None):
+        return None
+    else:
+        it = head(xs)
+        if pairp(it):
+            if (al_eq(head(it), sym("loc")) and al_num_eq(nth(1, it), 32) and (not al_num_eq(nth(2, it), x))):
+                return cons(tail(xs), [it])
+            elif (al_eq(head(it), sym("call")) and
+                al_num_eq(nth(1, it), 16) and
+                (not (stub_m is None)) and
+                al_truthy((lambda e: (pairp(e) and al_eq(head(e), sym("rslot"))))(stub_m.get(nth(2, it))))):
+                return cons(tail(xs), [it])
+            else:
+                return None
+        elif al_num_eq(it, 65):
+            cp = xa_obj_wasm_pp_copy_imm(65, tail(xs), [65])
+            nx = xa_be_wasm_pcp_next(head(cp), None)
+            if ((not (nx is None)) and
+                (not pairp(head(head(nx)))) and
+                (head(head(nx)) >= 40) and
+                (head(head(nx)) <= 53)):
+                lop = head(head(nx))
+                a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx)), tail(cp))
+                cp2 = xa_obj_wasm_pp_copy_imm(lop, tail(head(nx)), cons(lop, a1))
+                return cons(head(cp2), tail(cp2))
+            else:
+                return cons(head(cp), tail(cp))
+        elif (al_num_eq(it, 66) or al_num_eq(it, 67) or al_num_eq(it, 68) or al_num_eq(it, 35)):
+            cp = xa_obj_wasm_pp_copy_imm(it, tail(xs), [it])
+            return cons(head(cp), tail(cp))
+        else:
+            return None
+
+# Match `(loc 33 x); <push>; (loc 32 x); <swap-op>` in post-coloring stream: drop `set` when 1-use, else `tee`.
+# local
+def xa_be_wasm_pcp_spg(rest, x, np, gcnt, stub_m, acc):
+    nx1 = xa_be_wasm_pcp_next(rest, None)
+    if (nx1 is None):
+        return None
+    else:
+        p = xa_be_wasm_pcp_push(head(nx1), x, stub_m)
+        if (p is None):
+            return None
+        else:
+            nx2 = xa_be_wasm_pcp_next(head(p), None)
+            if (not ((not (nx2 is None)) and
+                pairp(head(head(nx2))) and
+                al_eq(head(head(head(nx2))), sym("loc")) and
+                al_num_eq(nth(1, head(head(nx2))), 32) and
+                al_num_eq(nth(2, head(head(nx2))), x))):
+                return None
+            else:
+                nx3 = xa_be_wasm_pcp_next(tail(head(nx2)), None)
+                if (not ((not (nx3 is None)) and (not pairp(head(head(nx3)))))):
+                    return None
+                else:
+                    sw = xa_be_wasm_pcp_swap_op(head(head(nx3)))
+                    if (sw < 0):
+                        return None
+                    else:
+                        a0 = (acc if ((x >= np) and al_equal(gcnt.get(x), 1)) else cons([sym("loc"), 34, x], acc))
+                        a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), a0)
+                        a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(p)), a1)
+                        a3 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), a2)
+                        a4 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx3)), a3)
+                        return cons(tail(head(nx3)), cons(sw, a4))
+
+# Match `(const K); (loc 33 A); (const K); (loc 33 B)` -> `(const K); (loc 34 A); (loc 33 B)`.
+# local
+def xa_be_wasm_pcp_dup_const(op, rest, acc):
+    cp1 = xa_obj_wasm_pp_copy_imm(op, rest, [op])
+    nx1 = xa_be_wasm_pcp_next(head(cp1), None)
+    if (not ((not (nx1 is None)) and
+        pairp(head(head(nx1))) and
+        al_eq(head(head(head(nx1))), sym("loc")) and
+        al_num_eq(nth(1, head(head(nx1))), 33))):
+        return None
+    else:
+        a = nth(2, head(head(nx1)))
+        nx2 = xa_be_wasm_pcp_next(tail(head(nx1)), None)
+        if (not ((not (nx2 is None)) and (not pairp(head(head(nx2)))) and al_num_eq(head(head(nx2)), op))):
+            return None
+        else:
+            cp2 = xa_obj_wasm_pp_copy_imm(op, tail(head(nx2)), [op])
+            nx3 = (xa_be_wasm_pcp_next(head(cp2), None) if al_equal(tail(cp1), tail(cp2)) else None)
+            if ((not (nx3 is None)) and
+                pairp(head(head(nx3))) and
+                al_eq(head(head(head(nx3))), sym("loc")) and
+                al_num_eq(nth(1, head(head(nx3))), 33)):
+                b = nth(2, head(head(nx3)))
+                a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(cp1)), acc)
+                a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), a1)
+                a3 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), cons([sym("loc"), 34, a], a2))
+                a4 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx3)), a3)
+                return cons(tail(head(nx3)), cons([sym("loc"), 33, b], a4))
+            else:
+                return None
+
+# Match `(loc 34 A); (loc 33 B); (loc 32 A|B)` -> `(loc 34 B); (loc 34 A)` or `(loc 34 A); (loc 34 B)`.
+# local
+def xa_be_wasm_pcp_tee_set_get(a, rest, acc):
+    nx1 = xa_be_wasm_pcp_next(rest, None)
+    if (not ((not (nx1 is None)) and
+        pairp(head(head(nx1))) and
+        al_eq(head(head(head(nx1))), sym("loc")) and
+        al_num_eq(nth(1, head(head(nx1))), 33))):
+        return None
+    else:
+        b = nth(2, head(head(nx1)))
+        nx2 = xa_be_wasm_pcp_next(tail(head(nx1)), None)
+        if (not ((not (nx2 is None)) and
+            pairp(head(head(nx2))) and
+            al_eq(head(head(head(nx2))), sym("loc")) and
+            al_num_eq(nth(1, head(head(nx2))), 32))):
+            return None
+        else:
+            c = nth(2, head(head(nx2)))
+            if (al_num_eq(c, a) and (not al_num_eq(a, b))):
+                a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), cons([sym("loc"), 34, b], acc))
+                a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), cons([sym("loc"), 34, a], a1))
+                return cons(tail(head(nx2)), a2)
+            elif al_num_eq(c, b):
+                a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), cons([sym("loc"), 34, a], acc))
+                a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), cons([sym("loc"), 34, b], a1))
+                return cons(tail(head(nx2)), a2)
+            else:
+                return None
+
+# Match `(loc 32 S); (loc 33 A); (loc 32 S); (loc 33 B)` (`A != S`) -> `(loc 32 S); (loc 34 A); (loc 33 B)`.
+# local
+def xa_be_wasm_pcp_dup_get(s, rest, acc):
+    nx1 = xa_be_wasm_pcp_next(rest, None)
+    if (not ((not (nx1 is None)) and
+        pairp(head(head(nx1))) and
+        al_eq(head(head(head(nx1))), sym("loc")) and
+        al_num_eq(nth(1, head(head(nx1))), 33) and
+        (not al_num_eq(nth(2, head(head(nx1))), s)))):
+        return None
+    else:
+        a = nth(2, head(head(nx1)))
+        nx2 = xa_be_wasm_pcp_next(tail(head(nx1)), None)
+        if (not ((not (nx2 is None)) and
+            pairp(head(head(nx2))) and
+            al_eq(head(head(head(nx2))), sym("loc")) and
+            al_num_eq(nth(1, head(head(nx2))), 32) and
+            al_num_eq(nth(2, head(head(nx2))), s))):
+            return None
+        else:
+            nx3 = xa_be_wasm_pcp_next(tail(head(nx2)), None)
+            if ((not (nx3 is None)) and
+                pairp(head(head(nx3))) and
+                al_eq(head(head(head(nx3))), sym("loc")) and
+                al_num_eq(nth(1, head(head(nx3))), 33)):
+                b = nth(2, head(head(nx3)))
+                a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), cons([sym("loc"), 32, s], acc))
+                a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), cons([sym("loc"), 34, a], a1))
+                a3 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx3)), a2)
+                return cons(tail(head(nx3)), cons([sym("loc"), 33, b], a3))
+            else:
+                return None
+
+# Match surviving `i64.const 0; i64.ne` (`66 0 82`) -> `i64.eqz; i32.eqz` (or `i64.eqz` when followed by `i32.eqz`).
+# local
+def xa_be_wasm_pcp_i64ne0(rest, acc):
+    if (not (pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0))):
+        return None
+    else:
+        nx1 = xa_be_wasm_pcp_next(tail(rest), None)
+        if (not ((not (nx1 is None)) and (not pairp(head(head(nx1)))) and al_num_eq(head(head(nx1)), 82))):
+            return None
+        else:
+            a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), cons(80, acc))
+            nx2 = xa_be_wasm_pcp_next(tail(head(nx1)), None)
+            if ((not (nx2 is None)) and (not pairp(head(head(nx2)))) and al_num_eq(head(head(nx2)), 69)):
+                return cons(tail(head(nx2)), xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), a1))
+            else:
+                return cons(tail(head(nx1)), cons(69, a1))
+
+# Match 0-arity pure producer `p-rev` followed by `(loc 33 X); <push Y>; (loc 32 X)` (`X >= np`, 1-use) -> `<push Y>; p-rev`.
+# local
+def xa_be_wasm_pcp_sink_set(p_rev, after, np, gcnt, stub_m, acc):
+    nx1 = xa_be_wasm_pcp_next(after, None)
+    if (not ((not (nx1 is None)) and
+        pairp(head(head(nx1))) and
+        al_eq(head(head(head(nx1))), sym("loc")) and
+        al_num_eq(nth(1, head(head(nx1))), 33))):
+        return None
+    else:
+        x = nth(2, head(head(nx1)))
+        if (not ((x >= np) and al_equal(gcnt.get(x), 1))):
+            return None
+        else:
+            nx2 = xa_be_wasm_pcp_next(tail(head(nx1)), None)
+            if (nx2 is None):
+                return None
+            else:
+                py = xa_be_wasm_pcp_push(head(nx2), x, stub_m)
+                if (py is None):
+                    return None
+                else:
+                    nx3 = xa_be_wasm_pcp_next(head(py), None)
+                    if ((not (nx3 is None)) and
+                        pairp(head(head(nx3))) and
+                        al_eq(head(head(head(nx3))), sym("loc")) and
+                        al_num_eq(nth(1, head(head(nx3))), 32) and
+                        al_num_eq(nth(2, head(head(nx3))), x)):
+                        a1 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx1)), acc)
+                        a2 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx2)), a1)
+                        a3 = xa_be_wasm_pcp_emit_dbg(reverse(tail(py)), a2)
+                        a4 = xa_be_wasm_pcp_emit_dbg(reverse(tail(nx3)), a3)
+                        return cons(tail(head(nx3)), xa_be_wasm_pcp_emit_dbg(reverse(p_rev), a4))
+                    else:
+                        return None
+
+# Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
+# local
+def xa_be_wasm_pcp_ext_pass(xs, np, gcnt, stub_m, acc, chg):
+    if (xs is None):
+        return cons(acc, chg)
+    else:
+        x = head(xs)
+        if pairp(x):
+            if al_eq(head(x), sym("loc")):
+                op = nth(1, x)
+                v = nth(2, x)
+                m = (xa_be_wasm_pcp_tee_set_get(v, tail(xs), acc) if al_num_eq(op, 34) else (xa_be_wasm_pcp_spg(tail(xs), v, np, gcnt, stub_m, acc) if al_num_eq(op, 33) else (al_or(
+                    xa_be_wasm_pcp_dup_get(v, tail(xs), acc),
+                    lambda: xa_be_wasm_pcp_sink_set([x], tail(xs), np, gcnt, stub_m, acc)
+                ) if al_num_eq(op, 32) else None)))
+                if (not (m is None)):
+                    return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, tail(m), True)
+                else:
+                    return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cons(x, acc), chg)
+            else:
+                return xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cons(x, acc), chg)
+        elif (al_num_eq(x, 65) or al_num_eq(x, 66)):
+            cp0 = xa_obj_wasm_pp_copy_imm(x, tail(xs), [x])
+            m = al_or(
+                (xa_be_wasm_pcp_i64ne0(tail(xs), acc) if al_num_eq(x, 66) else None),
+                lambda: al_or(
+                    xa_be_wasm_pcp_dup_const(x, tail(xs), acc),
+                    lambda: xa_be_wasm_pcp_sink_set(tail(cp0), head(cp0), np, gcnt, stub_m, acc)
+                )
+            )
+            if (not (m is None)):
+                return xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, tail(m), True)
+            else:
+                return xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, xa_be_wasm_pcp_emit_dbg(reverse(tail(cp0)), acc), chg)
+        else:
+            cp = xa_obj_wasm_pp_copy_imm(x, tail(xs), cons(x, acc))
+            return xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, tail(cp), chg)
+
+# Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
+# local
+def xa_be_wasm_pcp_ext_fix(crev, np, stub_m, fuel):
+    if (fuel <= 0):
+        return crev
+    else:
+        fwd = reverse(crev)
+        gcnt = xa_be_wasm_pcp_gcnt(fwd, {})
+        r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, None, None)
+        if (not al_truthy(tail(r))):
+            return head(r)
+        else:
+            return xa_be_wasm_pcp_ext_fix(xa_be_wasm_post_color_peep(head(r)), np, stub_m, al_wrap((fuel - 1)))
+
+# Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
+def xa_be_wasm_pcp_ext(crev, np, stub_m):
+    return xa_be_wasm_pcp_ext_fix(crev, np, stub_m, 4)
 

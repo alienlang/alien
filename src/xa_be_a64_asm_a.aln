@@ -1469,6 +1469,8 @@
               (p (cons r2 (list p)))
               ((and (not fp-only) (xa-be-a64-peep-pair-copy16 xs x16-ok x17-ok))
                (xa-be-a64-peep-pair-copy16 xs x16-ok x17-ok))
+              ((and (not fp-only) (xa-be-a64-pair-gap1-store xs x17-ok))
+               (xa-be-a64-pair-gap1-store xs x17-ok))
               ((and (pairp r2) (xa-be-a64-peep-mid-cand-p m0 i1))
                (or (xa-be-a64-peep-pair-over-one i0 m0 r1)
                    (and (pairp (cdr r2)) (xa-be-a64-peep-mid-cand-p m0 (car r2))

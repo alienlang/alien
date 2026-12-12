@@ -4921,19 +4921,25 @@ fun xaBeWasmSlotOf(name: Any?, fx_2: Any?): Any? {
     }
 }
 
-// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 fun xaBeWasmSlotPre(sk: Any?, fx_2: Any?, acc: Any?): Any? {
-    if (sk == null) {
+    if (sk == null || (xaBeWasmWslotId(sk, fx_2)) != null) {
         return acc
     } else {
         return xaObjWasmLocalGet(fx_2["tsb"], acc)
     }
 }
 
-// Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+// Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 fun xaBeWasmSetPre(name: Any?, sk: Any?, from: Any?, fx_2: Any?, acc: Any?): Any? {
     if (sk != null) {
-        return xaObjWasmMem(55L, 3L, 8L * sk, xaBeWasmConv(from, 126L, acc))
+        val wf = xaBeWasmWslotId(sk, fx_2)
+        val a1 = xaBeWasmConv(from, 126L, acc)
+        if (wf != null) {
+            return xaObjWasmCall(wf, a1)
+        } else {
+            return xaObjWasmMem(55L, 3L, 8L * sk, a1)
+        }
     } else {
         return xaObjWasmLocalSet(xaBeWasmLoc(name, fx_2), xaBeWasmConv(from, xaBeWasmLvt(name, fx_2), acc))
     }
@@ -4942,13 +4948,20 @@ fun xaBeWasmSetPre(name: Any?, sk: Any?, from: Any?, fx_2: Any?, acc: Any?): Any
 // Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 fun xaBeWasmSetFromLocal(name: Any?, srcLoc: Any?, fx_2: Any?, acc: Any?): Any? {
     val sk = xaBeWasmSlotOf(name, fx_2)
-    if (sk != null) {
-        return xaObjWasmMem(55L, 3L, 8L * sk, xaObjWasmLocalGet(srcLoc, xaObjWasmLocalGet(fx_2["tsb"], acc)))
-    } else {
-        return xaObjWasmLocalSet(
-            xaBeWasmLoc(name, fx_2),
-            xaBeWasmConv(126L, xaBeWasmLvt(name, fx_2), xaObjWasmLocalGet(srcLoc, acc))
-        )
+    val wf = xaBeWasmWslotId(sk, fx_2)
+    when {
+        wf != null -> {
+            return xaObjWasmCall(wf, xaObjWasmLocalGet(srcLoc, acc))
+        }
+        sk != null -> {
+            return xaObjWasmMem(55L, 3L, 8L * sk, xaObjWasmLocalGet(srcLoc, xaObjWasmLocalGet(fx_2["tsb"], acc)))
+        }
+        else -> {
+            return xaObjWasmLocalSet(
+                xaBeWasmLoc(name, fx_2),
+                xaBeWasmConv(126L, xaBeWasmLvt(name, fx_2), xaObjWasmLocalGet(srcLoc, acc))
+            )
+        }
     }
 }
 
@@ -5254,8 +5267,9 @@ fun xaBeWasmPeepExtZ(rest: Any?, acc: Any?): Any? {
     }
 }
 
-// Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-fun xaBeWasmPeepIfBr(rest: Any?, acc: Any?): Any? {
+// Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+// else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+fun xaBeWasmPeepIfBr(rest: Any?, prevOp: Any?, acc: Any?): Any? {
     if (!(pairp(rest) && !pairp(rest.first) && rest.first == 64L)) {
         return null
     } else {
@@ -5269,10 +5283,16 @@ fun xaBeWasmPeepIfBr(rest: Any?, acc: Any?): Any? {
             val sk2 = xaObjWasmPpSkipDbg(ul.second, sk1.second)
             val r2 = sk2.first
             if (pairp(r2) && !pairp(r2.first) && r2.first == 11L) {
-                if (lvl == 0L) {
-                    return Pair(r2.second, Pair(26L, sk2.second))
-                } else {
-                    return Pair(r2.second, xaObjWasmBrIf(lvl - 1L, sk2.second))
+                when {
+                    lvl == 0L -> {
+                        return listOf(r2.second, null, Pair(26L, sk2.second))
+                    }
+                    lvl == 1L -> {
+                        return listOf(Pair(13L, Pair(0L, r2.second)), prevOp, sk2.second)
+                    }
+                    else -> {
+                        return listOf(r2.second, null, xaObjWasmBrIf(lvl - 1L, sk2.second))
+                    }
                 }
             } else {
                 return null

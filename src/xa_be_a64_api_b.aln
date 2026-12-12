@@ -1719,6 +1719,8 @@
        (case op
          (ret (if single-ret-p (not (fx= r 0)) (fx> r 7)))
          (brk t)
+         ;; Indirect `br` (jump-table dispatch) has unknown successors: never prove `r` dead across it.
+         (br nil)
          ((b b-far) (xa-be-a64-pp-dead-at-lbl-p r (cadr ins) lbl-m lin-m))
          (lbl (xa-be-a64-pp-dead-after-p r (cdr xs) lbl-m lin-m call-use-m single-ret-p orig-sr raw-mv-p (fx- fuel 1)))
          ((bcond bcond-far)
@@ -1864,6 +1866,22 @@
               (not (null (xa-be-a64-pp-fold-and-cmp0 ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p))))
          (let ((rw (xa-be-a64-pp-fold-and-cmp0 ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
            (xa-be-a64-post-peep-loop (cdr rw) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (cons (car rw) acc))))
+        ;; (10a) Dead pure constant/shift/add def orphaned by bitmask propagation or CSE.
+        ((and (case op ((orr-bm orr-bm0 movz movn add-i sub-i sbfm ubfm) t) (else nil))
+              (fx< (nth 1 ins) 29)
+              (xa-be-a64-pp-dead-after-p (nth 1 ins) r1 lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 160))
+         (xa-be-a64-post-peep-loop r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p acc))
+        ;; (10b) Non-adjacent `(cset r cc); <1..3 non-flag ops>; (cmp-i r 0); (csel dst a b ne/eq)` -> skip `cset` + `cmp-i`.
+        ((let ((cg (xa-be-a64-pp-try-cset-gap ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (not (null cg)))
+         (let ((cg (xa-be-a64-pp-try-cset-gap ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (xa-be-a64-post-peep-loop (cdr cg) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (xa-rev-prepend (car cg) acc))))
+        ;; (10c) CFG-liveness extensions: bitmask fold, shift-ALU/ubfx/sbfx/ror, mul->madd/msub, tst->tbz/tbnz, mov retarget/ldrx.
+        ;; Re-feeds the single emitted op onto the front of `tail` (strictly shrinking length) so E1->E4/E5 cascade in one pass.
+        ((let ((ex (xa-be-a64-pp-ext-rule ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (not (null ex)))
+         (let ((ex (xa-be-a64-pp-ext-rule ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p)))
+           (xa-be-a64-post-peep-loop (cons (car ex) (cdr ex)) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p acc)))
         (t (xa-be-a64-post-peep-loop r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (cons ins acc)))))))
 
 ;; True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
@@ -1961,17 +1979,41 @@
                 b)
               acc)))))
 
-;; Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+;; Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+;; `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
+(def- xa-be-a64-post-peep-ex (ir call-use-m single-ret-p raw-mv-p safe-min fp-only)
+  (let* ((sp0 (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
+         (ladr-p (nth 2 sp0)))
+    (if ladr-p
+      ir
+      (let* ((ir0 (xa-be-a64-pp-val-cse ir))
+             (sp (if (eq ir0 ir) sp0
+                   (xa-be-a64-peep-split-blks-ex ir0 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
+             (rev-blks0 (nth 0 sp))
+             (rev-blks (if single-ret-p (xa-be-a64-pp-fix-ret-live rev-blks0 nil) rev-blks0))
+             (lbl-m (nth 1 sp))
+             (lin-m (xa-be-a64-peep-live-solve rev-blks lbl-m (map) 477626369 call-use-m 8))
+             (flag-m (nth 1 (xa-be-a64-peep-label-info-ex ir0 (map) (map) (map) (map) (map))))
+             (ir1 (xa-be-a64-post-peep-loop ir0 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p nil))
+             (ir2 (xa-be-a64-pp-fwd-fp-reloads ir1 safe-min))
+             (ir3 (xa-be-a64-pp-re-pair ir2 fp-only safe-min))
+             (ir4 (xa-be-a64-rot-run ir3))
+             (sp2 (xa-be-a64-peep-split-blks-ex ir4 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
+             (rb2 (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp2) nil) (nth 0 sp2)))
+             (lm2 (nth 1 sp2))
+             (li2 (xa-be-a64-peep-live-solve rb2 lm2 (map) 477626369 call-use-m 8))
+             (ir5 (xa-be-a64-pp-hoist-base-off ir4 lm2 li2 call-use-m single-ret-p raw-mv-p))
+             (sp3 (if (eq ir5 ir4) sp2
+                    (xa-be-a64-peep-split-blks-ex ir5 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil)))
+             (lm3 (if (eq ir5 ir4) lm2 (nth 1 sp3)))
+             (li3 (if (eq ir5 ir4) li2
+                    (xa-be-a64-peep-live-solve (if single-ret-p (xa-be-a64-pp-fix-ret-live (nth 0 sp3) nil) (nth 0 sp3))
+                      lm3 (map) 477626369 call-use-m 8))))
+        (xa-be-a64-pp-hoist-arg-base ir5 lm3 li3 call-use-m single-ret-p raw-mv-p)))))
+
+;; Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
 (def- xa-be-a64-post-peep (ir call-use-m single-ret-p raw-mv-p)
-  (let* ((sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
-         (rev-blks0 (nth 0 sp))
-         (rev-blks (if single-ret-p (xa-be-a64-pp-fix-ret-live rev-blks0 nil) rev-blks0))
-         (lbl-m (nth 1 sp))
-         (ladr-p (nth 2 sp))
-         (lin-m (if ladr-p (map) (xa-be-a64-peep-live-solve rev-blks lbl-m (map) 477626369 call-use-m 8)))
-         (flag-m (if ladr-p nil (nth 1 (xa-be-a64-peep-label-info-ex ir (map) (map) (map) (map) (map)))))
-         (ir1 (if ladr-p ir (xa-be-a64-post-peep-loop ir lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p nil))))
-    (if ladr-p ir1 (xa-be-a64-rot-run ir1))))
+  (xa-be-a64-post-peep-ex ir call-use-m single-ret-p raw-mv-p 0 nil))
 
 ;; Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
 (def- xa-be-a64-fmls-lane (is i k ety dst off uses)
@@ -2231,7 +2273,7 @@
              (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
                                 (xa-be-a64-no-mv-fwd-blks-p blks 0 nblks)))
              (ir-pp (if isr-p ir-relo
-                      (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep ir-relo call-use-m single-ret-p raw-mv-p) air-l-fn)))
+                      (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep-ex ir-relo call-use-m single-ret-p raw-mv-p safe-slot-min (or has-vol isr-p)) air-l-fn)))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))

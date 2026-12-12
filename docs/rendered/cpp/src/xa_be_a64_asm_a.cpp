@@ -3307,6 +3307,8 @@ template <typename V = AlVal>
         return al_cons(r2, al_list(p));
       } else if ((!al_truthy(fp_only)) && al_truthy(xa_be_a64_peep_pair_copy16(xs, x16_ok, x17_ok))) {
         return xa_be_a64_peep_pair_copy16(xs, x16_ok, x17_ok);
+      } else if ((!al_truthy(fp_only)) && al_truthy(xa_be_a64_pair_gap1_store(xs, x17_ok))) {
+        return xa_be_a64_pair_gap1_store(xs, x17_ok);
       } else if (al_is_pair(r2) && al_truthy(xa_be_a64_peep_mid_cand_p(m0, i1))) {
         return al_or(
           xa_be_a64_peep_pair_over_one(i0, m0, r1),

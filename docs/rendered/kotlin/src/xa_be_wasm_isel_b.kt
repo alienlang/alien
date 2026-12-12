@@ -376,7 +376,7 @@ fun xaBeWasmPro(fx: Any?, mc: Any?, acc: Any?): Any? {
             }
             outP != null -> {
                 val pinfo = xaBeWasmFnInfo(if (ng != null) "__wasm_pro_ng" else "__wasm_pro", mc)
-                val a0 = xaBeWasmAsm(acc, i32(tot), i32(rb), i32(n), call(nth(0L, pinfo)))
+                val a0 = xaBeWasmAsm(acc, i32(rb), i32(n), call(nth(0L, pinfo)))
                 if (rb > 0L && fx["alloca"].size > 0L) {
                     return xaBeWasmAsm(a0, ltee(fx["tsb"]), i32(rb), op(107L), lset(fx["tlow"]))
                 } else {
@@ -1802,7 +1802,6 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val framed = if (coldWrap != null) null else ((k + s) > 0L || r > 0L || (nth(3L, scan)) != null || nat > 0L)
     val ng = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
     val sspOnly = (framed != null &&
-        !(rtP != null) &&
         !(hasHnd != null) &&
         !((nth(3L, scan)) != null) &&
         (k + s) == 0L &&
@@ -1920,7 +1919,7 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
                 (xaBeWasmFnInfo("__wasm_epi1", mc)) != null &&
                 (xaBeWasmFnInfo(if (ng_2 != null) "__wasm_pro_ng" else "__wasm_pro", mc)) != null &&
                 (xaBeWasmFnInfo(if (ng_2 != null) "__wasm_pro0_ng" else "__wasm_pro0", mc)) != null) {
-                xaBeWasmSlotFidxMap("__wasm_w", 0L, 12L, mc, emptyMap())
+                xaBeWasmSlotFidxMap("__wasm_w", 0L, 16L, mc, emptyMap())
             } else {
                 null
             }
@@ -3526,7 +3525,7 @@ fun xaBeWasmStampImmFns(fns: Any?, immFns: Any?, emptyNg: Any?, acc: Any?): Any?
     }
 }
 
-// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+// Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 // using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 fun xaBeWasmSyncTsbFromFp(tmp: Any?, acc: Any?): Any? {
     return xaBeWasmAsm(
@@ -3538,11 +3537,9 @@ fun xaBeWasmSyncTsbFromFp(tmp: Any?, acc: Any?): Any? {
         lget(tmp),
         i32(8L),
         op(107L),
+        ltee(tmp),
         lget(tmp),
-        i32(8L),
-        op(107L),
-        mem(41L, 3L, 0L),
-        op(167L),
+        mem(40L, 2L, 0L),
         i32(3L),
         op(116L),
         op(107L),
@@ -3890,10 +3887,10 @@ fun xaBeWasmNatPatchSpec(fx: Any?, mc: Any?): Any? {
             return listOf("ssp", nat, 0L, 0L, pf, ef, null)
         }
         (xaBeWasmO(mc, "compact")) != null -> {
-            val n = fx["N"]
             val rb0 = fx["rb-alloca"]
             val pf = nth(0L, xaBeWasmFnInfo(if (ng != null) "__wasm_pro_ng" else "__wasm_pro", mc))
-            return listOf("pro", nat, (8L * (n + 2L)) + rb0, rb0, pf, null, fx["alloca"].size > 0L)
+            val pvi = xaBeWasmFnInfo(if (ng != null) "__wasm_pro_v_ng" else "__wasm_pro_v", mc)
+            return listOf("pro", nat, 0L, rb0, pf, if (pvi == null) null else nth(0L, pvi), fx["alloca"].size > 0L)
         }
         else -> {
             return null
@@ -4032,53 +4029,49 @@ private fun xaBeWasmPnSsp(xs: Any?, old: Any?, new: Any?, pf: Any?, ef: Any?, pc
     }
 }
 
-// Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
-private fun xaBeWasmPnPro(xs: Any?, oldTot: Any?, oldRb: Any?, newTot: Any?, newRb: Any?, pf: Any?, hasAl: Any?, acc: Any?): Any? {
+// Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
+private fun xaBeWasmPnPro(xs: Any?, oldRb: Any?, newRb: Any?, pf: Any?, pfv: Any?, hasAl: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return null
         }
         pairp(xs.first) -> {
-            return xaBeWasmPnPro(xs.second, oldTot, oldRb, newTot, newRb, pf, hasAl, Pair(xs.first, acc))
+            return xaBeWasmPnPro(xs.second, oldRb, newRb, pf, pfv, hasAl, Pair(xs.first, acc))
         }
         xs.first == 65L -> {
-            val m1 = xaBeWasmPnI32(xs, oldTot, null)
-            if (m1 == null) {
+            val m2 = xaBeWasmPnI32(xs, oldRb, null)
+            if (m2 == null) {
                 val cp = xaObjWasmPpCopyImm(65L, xs.second, Pair(65L, acc))
-                return xaBeWasmPnPro(cp.first, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.second)
+                return xaBeWasmPnPro(cp.first, oldRb, newRb, pf, pfv, hasAl, cp.second)
             } else {
-                val m2 = xaBeWasmPnI32(m1.first, oldRb, null)
-                if (m2 == null) {
+                val sk3 = xaBeWasmPnDbg(m2.first, null)
+                val r3 = sk3.first
+                val sl3 = if (pairp(r3) && !pairp(r3.first) && r3.first == 65L) xaBeWasmPeepSleb(r3.second, 0L, 1L) else null
+                val m4a = if (sl3 == null) null else xaBeWasmPnCall(sl3.second, pf, null)
+                val m4b = if (m4a != null || sl3 == null || pfv == null) null else xaBeWasmPnCall(sl3.second, pfv, null)
+                val m4 = if (m4a != null) m4a else m4b
+                val cf = if (m4a != null) pf else pfv
+                if (m4 == null) {
                     val cp = xaObjWasmPpCopyImm(65L, xs.second, Pair(65L, acc))
-                    return xaBeWasmPnPro(cp.first, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.second)
+                    return xaBeWasmPnPro(cp.first, oldRb, newRb, pf, pfv, hasAl, cp.second)
                 } else {
-                    val sk3 = xaBeWasmPnDbg(m2.first, null)
-                    val r3 = sk3.first
-                    val sl3 = if (pairp(r3) && !pairp(r3.first) && r3.first == 65L) xaBeWasmPeepSleb(r3.second, 0L, 1L) else null
-                    val m4 = if (sl3 == null) null else xaBeWasmPnCall(sl3.second, pf, null)
-                    if (m4 == null) {
-                        val cp = xaObjWasmPpCopyImm(65L, xs.second, Pair(65L, acc))
-                        return xaBeWasmPnPro(cp.first, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.second)
+                    val a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(m2.second), acc))
+                    val a3 = xaObjWasmI32Const(sl3.first, xaBeWasmPcpEmitDbg(reverse(sk3.second), a2))
+                    val a4 = Pair(listOf("call", 16L, cf), xaBeWasmPcpEmitDbg(reverse(m4.second), a3))
+                    if (!(hasAl != null)) {
+                        return xaRevPrepend(m4.first, a4)
                     } else {
-                        val a1 = xaObjWasmI32Const(newTot, xaBeWasmPcpEmitDbg(reverse(m1.second), acc))
-                        val a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(m2.second), a1))
-                        val a3 = xaObjWasmI32Const(sl3.first, xaBeWasmPcpEmitDbg(reverse(sk3.second), a2))
-                        val a4 = Pair(listOf("call", 16L, pf), xaBeWasmPcpEmitDbg(reverse(m4.second), a3))
-                        if (!(hasAl != null)) {
-                            return xaRevPrepend(m4.first, a4)
-                        } else {
-                            val sk5 = xaBeWasmPnDbg(m4.first, a4)
-                            val r5 = sk5.first
-                            if (pairp(r5) && pairp(r5.first) && r5.first.first == "loc" && nth(1L, r5.first) == 34L) {
-                                val m6 = xaBeWasmPnI32(r5.second, oldRb, Pair(r5.first, sk5.second))
-                                if (m6 == null) {
-                                    return null
-                                } else {
-                                    return xaRevPrepend(m6.first, xaObjWasmI32Const(newRb, m6.second))
-                                }
-                            } else {
+                        val sk5 = xaBeWasmPnDbg(m4.first, a4)
+                        val r5 = sk5.first
+                        if (pairp(r5) && pairp(r5.first) && r5.first.first == "loc" && nth(1L, r5.first) == 34L) {
+                            val m6 = xaBeWasmPnI32(r5.second, oldRb, Pair(r5.first, sk5.second))
+                            if (m6 == null) {
                                 return null
+                            } else {
+                                return xaRevPrepend(m6.first, xaObjWasmI32Const(newRb, m6.second))
                             }
+                        } else {
+                            return null
                         }
                     }
                 }
@@ -4086,7 +4079,7 @@ private fun xaBeWasmPnPro(xs: Any?, oldTot: Any?, oldRb: Any?, newTot: Any?, new
         }
         else -> {
             val cp = xaObjWasmPpCopyImm(xs.first, xs.second, Pair(xs.first, acc))
-            return xaBeWasmPnPro(cp.first, oldTot, oldRb, newTot, newRb, pf, hasAl, cp.second)
+            return xaBeWasmPnPro(cp.first, oldRb, newRb, pf, pfv, hasAl, cp.second)
         }
     }
 }
@@ -4108,11 +4101,10 @@ fun xaBeWasmPatchNat(crev: Any?, np: Any?, nloc: Any?, spec: Any?): Any? {
                 } else {
                     xaBeWasmPnPro(
                         reverse(crev),
-                        nth(2L, spec) + oldNat,
                         nth(3L, spec) + oldNat,
-                        nth(2L, spec) + exactNat,
                         nth(3L, spec) + exactNat,
                         nth(4L, spec),
+                        nth(5L, spec),
                         nth(6L, spec),
                         null
                     )

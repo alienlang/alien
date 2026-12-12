@@ -6380,12 +6380,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       } else if ((op == int64_t{91}) || (op == int64_t{92}) || (op == int64_t{97}) || (op == int64_t{98})) {
         return xa_be_wasm_peep_feq_eqz(op, rest, acc);
       } else if (op == int64_t{4}) {
-        const auto m0 = xa_be_wasm_peep_if_br(rest, acc);
-        if (al_is_null(m0)) {
-          return nullptr;
-        } else {
-          return al_list(al_head(m0), nullptr, al_tail(m0));
-        }
+        return xa_be_wasm_peep_if_br(rest, prev_op, acc);
       } else if (op == int64_t{13}) {
         const auto m0 = xa_be_wasm_peep_brif0_br(rest, cstk, prev_op, acc);
         if (al_is_null(m0)) {
@@ -6420,8 +6415,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto after = al_head(xa_obj_wasm_pp_copy_imm(op, rest, nullptr));
       const auto sk = xa_obj_wasm_pp_skip_dbg(after, acc);
       const auto r = al_head(sk);
-      if (al_is_pair(r) && (!al_is_pair(al_head(r))) && (al_head(r) == int64_t{26})) {
-        return xa_be_wasm_peep_bytes(al_tail(r), nullptr, cstk, al_tail(sk));
+      const auto pd = al_if((al_is_pair(r) && (!al_is_pair(al_head(r))) && (al_head(r) == int64_t{26})), [&]() { return al_cons(al_tail(r), al_tail(sk)); }, [&]() { return xa_be_wasm_peep_push_drop(after, acc); });
+      if (!al_is_null(pd)) {
+        return xa_be_wasm_peep_bytes(al_head(pd), nullptr, cstk, al_tail(pd));
       } else {
         const auto cp = xa_obj_wasm_pp_copy_imm(op, rest, al_cons(op, acc));
         return xa_be_wasm_peep_bytes(al_head(cp), nullptr, cstk, al_tail(cp));
@@ -6452,9 +6448,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 [[nodiscard]] AlVal xa_be_wasm_peep_opt(auto body, auto np) {
-  const auto cnt = xa_be_wasm_peep_count(body, AlMap{}, AlMap{}, AlMap{});
+  const auto b0 = xa_be_wasm_peep_copy_fwd(body, np);
+  const auto cnt = xa_be_wasm_peep_count(b0, AlMap{}, AlMap{}, AlMap{});
   const auto b1 = xa_be_wasm_peep_dead_rw(
-    body,
+    b0,
     np,
     al_nth(int64_t{0}, cnt),
     al_nth(int64_t{1}, cnt),
@@ -7031,12 +7028,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
+/// Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 // local
-[[nodiscard]] AlVal xa_be_wasm_finish_one(auto r, auto tidx, auto amap, auto thunks, auto trap_fn) {
+[[nodiscard]] AlVal xa_be_wasm_finish_one(auto r, auto tidx, auto amap, auto thunks, auto trap_fn, auto stub_m) {
   const auto np = xa_obj_wasm_len(al_nth(int64_t{1}, r));
-  const auto res0 = xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, thunks, nullptr);
-  const auto res1 = xa_be_wasm_peep_opt(res0, np);
+  const auto res0 = xa_be_wasm_peep_opt(
+    xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, thunks, nullptr),
+    np
+  );
+  const auto fnm = al_nth(int64_t{0}, r);
+  const auto res1 = [&]() -> AlVal {
+    if (al_is_str(fnm) && al_string_eq_at(fnm, int64_t{0}, "__wasm_")) {
+      return res0;
+    } else {
+      return xa_be_wasm_peep_stub_loads(
+        res0,
+        stub_m,
+        (!(al_is_str(fnm) && al_string_eq_at(fnm, int64_t{0}, "rt_")))
+      );
+    }
+  }();
   const auto rw = xa_obj_wasm_pp_body_rw(res1, np, al_nth(int64_t{3}, r), al_nth(int64_t{2}, r), trap_fn);
   const auto cp = xa_be_wasm_color_locals_map(
     al_head(rw),
@@ -7044,7 +7055,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{1}, r),
     al_nth(int64_t{3}, r)
   );
-  const auto crev = xa_be_wasm_post_color_peep(al_head(cp));
+  const auto crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_head(cp)), np, stub_m);
   const auto cmap = al_tail(cp);
   const auto lr = xa_obj_wasm_pp_relocal(crev, np, al_nth(int64_t{3}, r));
   const auto nspec = al_if(al_is_pair(al_tail(al_tail(al_tail(al_tail(al_tail(r)))))), [&]() { return al_nth(int64_t{5}, r); }, [&]() { return nullptr; });
@@ -7092,7 +7103,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 // local
-[[nodiscard]] AlVal xa_be_wasm_finish_loop(auto items, auto amap, auto thunks, auto trap_fn, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_finish_loop(auto items, auto amap, auto thunks, auto trap_fn, auto stub_m, auto acc) {
   if (al_is_null(items)) {
     return al_reverse(acc);
   } else {
@@ -7102,12 +7113,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       amap,
       thunks,
       trap_fn,
+      stub_m,
       al_cons(al_cons(al_nth(int64_t{0}, it), xa_be_wasm_finish_one(
         al_nth(int64_t{2}, it),
         al_nth(int64_t{1}, it),
         amap,
         thunks,
-        trap_fn
+        trap_fn,
+        stub_m
       )), acc)
     );
   }
@@ -7121,6 +7134,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{0}, sh),
     al_nth(int64_t{1}, sh),
     al_nth(int64_t{2}, sh),
+    al_nth(int64_t{3}, sh),
     nullptr
   );
 }
@@ -7149,11 +7163,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 [[nodiscard]] AlVal xa_be_wasm_finish_funcs_live_par(auto recs, auto idx, auto thunk_base, auto live_seen, auto amap, auto mc) {
+  const auto stub_m = xa_be_wasm_stub_peep_map(mc);
+  const auto seen2 = xa_be_wasm_stub_peep_live(stub_m, live_seen);
   const auto prep = xa_be_wasm_finish_prep(
     recs,
     idx,
     thunk_base,
-    live_seen,
+    seen2,
     mc,
     int64_t{0},
     nullptr,
@@ -7175,11 +7191,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         amap,
         thunks,
         trap_fn,
+        stub_m,
         nullptr
       );
     } else {
       const auto buckets = xa_air_opt_par_lpt_buckets(witems, nw);
-      const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_list(amap, thunks, trap_fn), nullptr);
+      const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_list(amap, thunks, trap_fn, stub_m), nullptr);
       const auto res_vec = al_pmap(xa_be_wasm_finish_chunk, tasks);
       return xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, int64_t{0}, al_len(res_vec), nullptr));
     }
