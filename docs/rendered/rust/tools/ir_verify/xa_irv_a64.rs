@@ -989,8 +989,7 @@ fn xav_a64_adr_policy_err(lbl: Val, fn_entries: XaiStrSet, local_lbls: XaiStrSet
         al_truthy(&(xav_amir_rt_tramp_code_lbl_p(lbl)))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of runtime or trampoline label: ", lbl)
     } else if (al_truthy(&(xav_str_starts_with_p(lbl, "rt_"))) &&
-        (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_clo_"))))) &&
-        (!(al_truthy(&(xav_str_starts_with_p(lbl, "rt_acr_clo_"))))) &&
+        (!al_truthy(&(xav_a64_clo_lbl_p(lbl)))) &&
         ((!al_truthy(&(xav_amir_rt_callable_p(lbl)))) || (xav_amir_vec_scratch_size(lbl) > 0))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden adr-lbl of runtime data or internal label: ", lbl)
     } else if (al_truthy(&(strict_p)) && (!al_truthy(&(xav_amir_clo_strict_unpriv_p(lbl))))) {
@@ -2802,13 +2801,18 @@ fn xav_a64_step_hp_pre(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap
     }
 }
 
-/// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
-/// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
+/// True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
+/// `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
+/// whose tagged address `+ 4` is a real closure value.
 // local
 fn xav_a64_clo_lbl_p(lbl: Val) -> bool {
     if stringp(lbl) {
         al_or(
-            xav_str_starts_with_p(lbl, "rt_clo_"),
+            if al_truthy(&(xav_str_starts_with_p(lbl, "rt_clo_"))) {
+                ((!(lbl == "rt_clo_name")) && (!(lbl == "rt_clo_name_in_table")))
+            } else {
+                None
+            },
             || al_or(xav_str_starts_with_p(lbl, "rt_acr_clo_"), || xav_sclo_lbl_p(lbl))
         )
     } else {

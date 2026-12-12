@@ -1937,11 +1937,14 @@ pub fn xav_rt_nonfx_ret_p(tgt: Val) -> Val {
 pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i64, rsp: i64, framed: bool, nslots: i64, vk: i64, rslots: XaiRslotsMap, r10_alloc: bool, nfx: i64, code_lbls: XaiStrSet, fpm: XaiFpMap) -> Val {
     let op = head(ins);
     match op {
-        38 | 40 | 42 | 56 | 69 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 183 | 235 | 236 | 245 | 246 | 247 => {
+        38 | 40 | 42 | 56 | 69 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 177 | 183 | 235 | 236 | 245 | 246 | 247 => {
             let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
-        53 | 227 | 228 | 229 => {
+        53 => {
+            (xav_vk_set(xav_vk_set(xav_vk_set(vk, 0, 2), 1, 2), 11, 2), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, 0), 1), 11))
+        }
+        227 | 228 | 229 => {
             (xav_vk_set(vk, 0, 2), rslots, xav_nfx_clr(nfx, 0))
         }
         35 | 36 => {
@@ -2036,10 +2039,18 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let is_ptr_tag = if al_truthy(&(is_static_tag)) {
                 is_static_tag
             } else {
-                if ((base == 12) && (!(lo == 0))) {
+                if ((base == 12) && numberp(disp) && (disp >= 1) && (disp <= 6)) {
                     true
                 } else {
-                    (if (base == 10) { (if (!(lo == 0)) { r10_alloc } else { None }) } else { None })
+                    if (base == 10) {
+                        if numberp(disp) {
+                            (if (disp >= 1) { (if (disp <= 6) { r10_alloc } else { None }) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
             };
             let k = (if al_truthy(&(is_ptr_tag)) { 1 } else { (if ((base == 12) && (lo == 0)) { 2 } else { (if (bk == 2) { 2 } else { (if (!(lo == 0)) { 2 } else { (if (al_truthy(&(bnfx)) && (!(disp == 0))) { 2 } else { (if (bk == 1) { 1 } else { 3 }) }) }) }) }) });
@@ -2356,6 +2367,12 @@ fn xav_update_vkind_alu(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let s = nth(3, ins);
             (xav_vk_set(vk, d, xav_vk_join1(xav_vk_get(vk, d), xav_vk_get(vk, s))), rslots, xav_nfx_put(nfx, d, al_or(xav_nfx_p(nfx, d), || xav_nfx_p(nfx, s))))
         }
+        54 | 55 => {
+            (xav_vk_set(xav_vk_set(xav_vk_set(vk, 1, 2), 6, 2), 7, 2), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, 1), 6), 7))
+        }
+        243 | 244 => {
+            (xav_vk_set(xav_vk_set(vk, 1, 2), 7, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 1), 7))
+        }
         63 | 64 => {
             let r = nth(1, ins);
             let k = if ((xav_vk_get(vk, 0) == 2) ||
@@ -2366,7 +2383,7 @@ fn xav_update_vkind_alu(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             } else {
                 3
             };
-            (xav_vk_set(xav_vk_set(vk, 0, k), 2, k), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
+            (xav_vk_set(xav_vk_set(vk, 0, k), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
         }
         104 => {
             (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))

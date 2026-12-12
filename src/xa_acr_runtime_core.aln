@@ -2026,8 +2026,8 @@
 ;; Emit runqueue accounting and ready-actor selection.
 (def- xa-acr-rt-core-runqueue-pop ()
   '(
-    ;; Account n actors leaving w's runq (caller holds w.lock); bump the drain epoch w+160 only when BOTH w+152
-    ;; and w's Split Chase-Lev deque are empty, so thieves see a steady epoch while any local backlog persists.
+    ;; Account n actors leaving w's runq (caller holds w.lock); bump the drain epoch w+160 only when w+152,
+    ;; w's Split Chase-Lev deque, and w's MPSC inbox are all empty.
     (routine "rt_acr_runq_dec_locked" ((w i64) (n i64)) -> ()
       (attrs noguard)
       (let ((l i64 (- (load i64 (i64->ptr w) 152) n)))
@@ -2035,9 +2035,9 @@
         (if (== l 0)
           (let ((stc i64 (load-acq i64 (i64->ptr w) 48)))
             (if (or (== stc 0)
-                    (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0)
-                        (load-acq i64 (i64->ptr (+ stc 127936)) 0)))
-              (store-rel i64 (i64->ptr w) 160 (+ (load i64 (i64->ptr w) 160) 1)))))))
+                    (and (<= (load-acq i64 (i64->ptr (+ stc 128064)) 0) (load-acq i64 (i64->ptr (+ stc 127936)) 0))
+                         (== (load-acq i64 (i64->ptr (+ stc 130304)) 0) 0)))
+              (xadd i64 (i64->ptr w) 160 1))))))
 
     ;; Pop one runnable actor while the caller holds w.lock. Normal mode keeps
     ;; runnext/FIFO behavior; simulator mode chooses a seeded queue position.
@@ -2105,9 +2105,10 @@
     (routine "rt_acr_wake_sleeping_peer" ((skip_w i64)) -> ()
       (attrs noguard)
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0) (ret))
-      (let ((cl_q i64 0))
+      (let ((cl_q i64 0) (stc_q i64 (load-acq i64 (i64->ptr skip_w) 48)))
         ,(xa-acr-cl-len-set-form 'skip_w 'cl_q)
-        (let ((ql i64 (+ (load-acq i64 (i64->ptr skip_w) 152) cl_q)))
+        (let ((ql i64 (+ (+ (load-acq i64 (i64->ptr skip_w) 152) cl_q)
+                         (if (and (!= stc_q 0) (!= (load-acq i64 (i64->ptr (+ stc_q 130304)) 0) 0)) 1 0))))
           (if (<= ql 0) (ret))
           (if (and (!= ql 2) (or (< ql 256) (!= (and ql 255) 0)))
             (progn
@@ -2130,7 +2131,8 @@
         (let ((ql i64 (+ (load-acq i64 (i64->ptr w) 152) cl_q)))
           (if (<= ql 0) (ret))
           (fence)
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+          (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0)
+                   (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
             (tailcall "rt_acr_signal_sleeping_peer" w))
           (if (<= ql 1) (ret))
           (let ((ep i64 (load-acq i64 (i64->ptr w) 160))
@@ -2156,7 +2158,7 @@
         (fence)
         (while (< k nw)
           (let ((peer i64 (+ warr (* k 192))))
-            (if (and (!= peer w) (!= (load-acq i64 (i64->ptr peer) 80) 0)) (ret 1)))
+            (if (and (!= peer w) (or (!= (load-acq i64 (i64->ptr peer) 80) 0) (!= (load-acq i64 (i64->ptr peer) 152) 0))) (ret 1)))
           (set! k (+ k 1)))
         (ret 0)))
 
@@ -2202,7 +2204,8 @@
                                 (- (load-acq i64 (i64->ptr (+ v_stc 128000)) 0)
                                    (load-acq i64 (i64->ptr (+ v_stc 127936)) 0)) 0))
                    (v_cl i64 (if (> v_cl0 0) v_cl0 0))
-                   (vlen i64 (+ v_cl (load-acq i64 (i64->ptr victim) 152)))
+                   (v_inb i64 (if (and (!= v_stc 0) (!= (load-acq i64 (i64->ptr (+ v_stc 130304)) 0) 0)) 1 0))
+                   (vlen i64 (+ (+ v_cl v_inb) (load-acq i64 (i64->ptr victim) 152)))
                    (vrn_h i64 (if (> vlen 0) 0 (load-acq i64 (i64->ptr victim) 80)))
                    ;; 256 x 16B steal snapshots at sched TC+114688..118783 (4 KiB, disjoint from symbol caches and magazines).
                    (snap i64 (+ (+ stc 114688) (shl (and vid 255) 4)))
@@ -2226,6 +2229,9 @@
                         (if (or (< now t0) (>= (- now t0) 200000)) (set! go 1)))))))
               (if (and (!= go 0) (> v_cl 0) (!= v_stc 0))
                 ,(xa-acr-cl-steal-victim-form 'w 'wid 'victim 'v_stc 'v_cl 'snap))
+              (if (and (!= go 0) (!= v_inb 0) (!= v_stc 0))
+                (let ((isa i64 (call "rt_acr_inbox_steal" w wid victim v_stc snap)))
+                  (if (!= isa 0) (ret isa))))
               (if (and (!= go 0)
                        (or (!= (load-acq i64 (i64->ptr victim) 8) 0)
                            (!= (load-acq i64 (i64->ptr victim) 80) 0))

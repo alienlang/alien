@@ -3146,13 +3146,11 @@ def xav_amir_cfi_sib_forged_p(st: XaiAmirSt, base: int, idx: int) -> bool:
 def xav_cfi_src_bits(a: int, r: int) -> int:
     return ((1 if al_truthy(xav_cfi_has_p(a, 0, r)) else 0) | (2 if al_truthy(xav_cfi_has_p(a, 16, r)) else 0))
 
-# F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+# F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+# static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 # local
 def xav_cfi_imm_bits(imm) -> int:
-    if (numberp(imm) and (not f64p(imm)) and al_equal((imm % 8), 4)):
-        return 1
-    else:
-        return 0
+    return ((1 if (numberp(imm) and (not f64p(imm)) and al_equal((imm % 8), 4)) else 0) | (2 if al_truthy(xav_cfi_abs_imm_p(imm)) else 0))
 
 # True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
 # below mmap_min_addr, so nil, small fixnums and other small constants that merge with pointers stay clean).
@@ -3300,7 +3298,7 @@ def xav_amir_cfi_regs(ins: list[Any], prev_ins, st: XaiAmirSt, fxp: int, nvk: in
         )
         return (xav_cfa_put(a0, d, al_bool((not al_num_eq((bits & 1), 0))), al_bool((not al_num_eq((bits & 2), 0))), None), xav_cfb_put(b0, d, None, None, al_equal(off, 328), None))
     elif al_equal(__xar_case_k, 4):
-        return (xav_cfa_put(a0, d, al_bool(al_num_eq(xav_cfi_imm_bits(xav_i2(ins)), 1)), xav_cfi_abs_imm_p(xav_i2(ins)), None), b0)
+        return (xav_cfa_put(a0, d, al_bool((not al_num_eq((xav_cfi_imm_bits(xav_i2(ins)) & 1), 0))), xav_cfi_abs_imm_p(xav_i2(ins)), None), b0)
     elif al_equal(__xar_case_k, 148):
         return (xav_cfa_put(a0, d, al_bool((not al_truthy(dfx))), xav_cfi_has_p(a, 16, xav_i2(ins)), None), b0)
     elif al_equal(__xar_case_k, 16):
@@ -3335,8 +3333,8 @@ def xav_amir_cfi_tag_a(ins: list[Any], prev_ins, st: XaiAmirSt, a: int, a0: int,
         return a0
     elif al_truthy(xav_amir_static_tag_p(prev_ins, base, k, code_lbls)):
         return xav_cfa_put(a0, d, None, True, None)
-    elif ((not al_num_eq((al_at(st, 3) & xav_bit(base)), 0)) and (not al_num_eq((k & 7), 0))):
-        return xav_cfa_put(a0, d, al_bool(al_num_eq((k & 7), 4)), None, None)
+    elif ((not al_num_eq((al_at(st, 3) & xav_bit(base)), 0)) and (k >= 1) and (k <= 6)):
+        return xav_cfa_put(a0, d, al_bool(al_num_eq(k, 4)), None, None)
     elif (al_num_eq(op, 14) and al_equal(k, 0)):
         return xav_cfa_put(a0, d, (xav_cfi_has_p(a, 0, base) if (not al_truthy(dfx)) else None), xav_cfi_has_p(a, 16, base), xav_cfi_has_p(a, 32, base))
     else:
