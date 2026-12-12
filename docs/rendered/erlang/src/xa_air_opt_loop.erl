@@ -2733,9 +2733,28 @@ xa_air_opt_loop_bce_cond_ex(Cks, Fcks, Wf, Lp, Iv, Fx, Dk, TrapOk) ->
                 true -> al_cdr(Dv);
                 false -> xa_air_opt_loop_good("l.eq", al_car(Dv), ['imm-i', 0], al_cdr(Dv), Fx)
             end,
+            LimT0 = begin
+                Lv = xa_air_opt_loop_imm(Lim),
+                case is_number(Lv) of
+                    true -> (al_mod(Lv, 8) == 0);
+                    false -> xa_air_opt_tag0_i64_p(al_at(Iv, 4), Fx)
+                end
+            end,
             T0S8 = case al_truthy(Pval) of
                 true ->
-                    ((C =:= 8) andalso (al_at(Iv, 4) =:= "lt") andalso (al_car(B0) =:= ['imm-i', 0]));
+                    case (C =:= 8) of
+                        true ->
+                            case (not al_truthy(al_at(Iv, 13))) of
+                                true ->
+                                    case (al_at(Iv, 14) =:= 0) of
+                                        true ->
+                                            case (al_car(B0) =:= ['imm-i', 0]) of true -> LimT0; false -> nil end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
                 false -> nil
             end,
             Lm1 = case al_truthy(T0S8) of
@@ -5615,6 +5634,13 @@ al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end;
 al_div(A, B) when is_float(A), is_float(B) ->
     A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

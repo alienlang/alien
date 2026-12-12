@@ -1056,9 +1056,10 @@ function xaAirOptLSlInlineFn(fn: unknown, cands: unknown): unknown {
     const nb = al_len(blks);
     const selfNm = al_str(xaAirFnName(fn));
     const callerVt = xaAirFnValtbl(fn);
+    const callerBi = xaAirFnBlkidx(fn);
     const rets = xaAirFnRets(fn);
     const callerRet = ((pairp(rets) && (tail(rets) === null)) ? al_str(head(rets)) : null);
-    const pfx0 = xaAirOptLSlFreshPfx("_sl", mapKeys(callerVt), mapKeys(xaAirFnBlkidx(fn)), 0n);
+    const pfx0 = xaAirOptLSlFreshPfx("_sl", ((callerVt === null) ? null : mapKeys(callerVt)), ((callerBi === null) ? null : mapKeys(callerBi)), 0n);
     const r = xaAirOptLSlBlks(blks, 0n, nb, cands, selfNm, callerVt, callerRet, pfx0, new Map(), 0n, null, null);
     if ((nth(2n, r) === null)) {
       return fn;
@@ -1416,7 +1417,9 @@ function xaAirOptLSlTailLoopFn(fn: unknown, lcands: unknown): unknown {
     const selfNm = al_str(xaAirFnName(fn));
     const rets = xaAirFnRets(fn);
     const cret = ((pairp(rets) && (tail(rets) === null)) ? al_str(head(rets)) : null);
-    const pfx0 = xaAirOptLSlFreshPfx("_lp", mapKeys(xaAirFnValtbl(fn)), mapKeys(xaAirFnBlkidx(fn)), 0n);
+    const vt = xaAirFnValtbl(fn);
+    const bi = xaAirFnBlkidx(fn);
+    const pfx0 = xaAirOptLSlFreshPfx("_lp", ((vt === null) ? null : mapKeys(vt)), ((bi === null) ? null : mapKeys(bi)), 0n);
     const r = xaAirOptLSlTlScan(blks, 0n, nb, lcands, selfNm, cret, pfx0, nb, 0n, null, null, null);
     if ((nth(2n, r) === null)) {
       return fn;

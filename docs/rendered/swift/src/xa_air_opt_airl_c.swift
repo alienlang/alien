@@ -995,9 +995,15 @@ private func xaAirOptLSlInlineFn(_ fn: Any?, _ cands: Any?) -> Any? {
         let nb = Int64(blks.count)
         let selfNm = String(xaAirFnName(fn))
         let callerVt = xaAirFnValtbl(fn)
+        let callerBi = xaAirFnBlkidx(fn)
         let rets = xaAirFnRets(fn)
         let callerRet = ((pairp(rets) && rets.1 == nil) ? String(rets.0) : nil)
-        let pfx0 = xaAirOptLSlFreshPfx("_sl", mapKeys(callerVt), mapKeys(xaAirFnBlkidx(fn)), 0)
+        let pfx0 = xaAirOptLSlFreshPfx(
+            "_sl",
+            (callerVt == nil ? nil : mapKeys(callerVt)),
+            (callerBi == nil ? nil : mapKeys(callerBi)),
+            0
+        )
         let r = xaAirOptLSlBlks(blks, 0, nb, cands, selfNm, callerVt, callerRet, pfx0, [:], 0, nil, nil)
         if (nth(2, r)) == nil {
             return fn
@@ -1326,7 +1332,9 @@ private func xaAirOptLSlTailLoopFn(_ fn: Any?, _ lcands: Any?) -> Any? {
         let selfNm = String(xaAirFnName(fn))
         let rets = xaAirFnRets(fn)
         let cret = ((pairp(rets) && rets.1 == nil) ? String(rets.0) : nil)
-        let pfx0 = xaAirOptLSlFreshPfx("_lp", mapKeys(xaAirFnValtbl(fn)), mapKeys(xaAirFnBlkidx(fn)), 0)
+        let vt = xaAirFnValtbl(fn)
+        let bi = xaAirFnBlkidx(fn)
+        let pfx0 = xaAirOptLSlFreshPfx("_lp", (vt == nil ? nil : mapKeys(vt)), (bi == nil ? nil : mapKeys(bi)), 0)
         let r = xaAirOptLSlTlScan(blks, 0, nb, lcands, selfNm, cret, pfx0, nb, 0, nil, nil, nil)
         if (nth(2, r)) == nil {
             return fn
