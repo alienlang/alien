@@ -4912,20 +4912,21 @@ private fun xaBeX64LfSink1(ins: Any?, xs: Any?, cnt: Any?, moved: Any?, acc: Any
     }
 }
 
-// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 private fun xaBeX64LfNormLeas(xs: Any?, cnt: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
         val ins = xs.first
         val r1 = xs.second
-        val hoistP = (ins.first == 14L &&
-            nth(2L, ins) == cnt &&
-            run {
-                val d = nth(1L, ins)
-                val k = nth(3L, ins)
-                ((d == cnt && k == 256L) || (!(d == cnt) && (k == 64L || k == 128L || k == 192L)))
-            })
+        val hoistP = ((ins.first == 14L &&
+                nth(2L, ins) == cnt &&
+                run {
+                    val d = nth(1L, ins)
+                    val k = nth(3L, ins)
+                    ((d == cnt && k == 256L) || (!(d == cnt) && (k == 64L || k == 128L || k == 192L)))
+                }) ||
+            (ins.first == 11L && nth(1L, ins) == cnt && (nth(2L, ins) == 256L || nth(2L, ins) == 32L)))
         if (hoistP != null) {
             val sr = xaBeX64LfSink1(ins, r1, cnt, null, null)
             if (sr.first != null) {
