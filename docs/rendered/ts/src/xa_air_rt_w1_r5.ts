@@ -6568,7 +6568,7 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine(): unknown {
           ],
           [
             sym("if"),
-            [sym("and"), [sym("=="), sym("sl_mode"), 0n], [sym("!="), sym("use_hw"), 0n]],
+            [sym("!="), sym("use_hw"), 0n],
             [
               sym("impl"),
               [sym("wasm32"), [sym("progn")]],
@@ -6577,8 +6577,19 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine(): unknown {
               [
                 sym("portable"),
                 [
-                  sym("let"),
+                  sym("let*"),
                   [
+                    [sym("ft"), sym("i64"), [sym("if"), [sym("=="), sym("rb"), 2n], 1n, 0n]],
+                    [
+                      sym("base_p"),
+                      sym("i64"),
+                      [
+                        sym("if"),
+                        [sym("!="), sym("sl_mode"), 0n],
+                        [sym("+"), sym("dp_b"), [sym("*"), sym("sz"), sym("st")]],
+                        sym("dp_b")
+                      ]
+                    ],
                     [
                       sym("cmd"),
                       sym("i64"),
@@ -6588,12 +6599,16 @@ function xaAirRtW1r5Vp8LpfPlaneRoutine(): unknown {
                         [
                           sym("or"),
                           [sym("shl"), [sym("if"), [sym("!="), sym("is_y"), 0n], 1n, 0n], 20n],
-                          [sym("or"), [sym("shl"), sym("mbw"), 21n], [sym("shl"), sym("mbh"), 32n]]
+                          [
+                            sym("or"),
+                            [sym("shl"), sym("mbw"), 21n],
+                            [sym("or"), [sym("shl"), sym("rows"), 32n], [sym("shl"), sym("ft"), 43n]]
+                          ]
                         ]
                       ]
                     ]
                   ],
-                  [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("dp_b"), sym("st"), sym("mp_b")],
+                  [sym("call-void"), "rt_r5_vp8_lpf_hw", sym("cmd"), sym("base_p"), sym("st"), sym("mp_b")],
                   [sym("ret"), sym("out")]
                 ]
               ]
