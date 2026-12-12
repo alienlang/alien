@@ -335,7 +335,8 @@
              (pq (fx+ (fx* p n) k)) (br (f64-vec-ref a pq)))
         (if (or (f64= br 0.0) (not (fin? br))) (f64-vec-set a (fx+ nn (fxshl n 1)) 0.0)
           (let* (((a1 !f64-vec) (if (fx= k p) a (swap-rows a q pq (fx- (fx- n k) 1))))
-                 (invb (if (fx> n 1) (f64/ 1.0 br) 0.0)) (fok (and (fx> n 1) (fin? invb) (not (f64= invb 0.0))))
+                 (abr (absf br)) (fok (and (fx> n 1) (f64> abr 1.0e-300) (f64< abr 1.0e300)))
+                 (invb (if fok (f64/ 1.0 br) 0.0))
                  ((a2 !f64-vec) (put2 a1 (fx+ nn k) (if fok invb 0.0) (fx+ (fx+ nn n) k) (f64 p)))
                  (k1 (fx+ k 1)) (cnt (fx- n k1)))
             (if (and fok (fx>= cnt 16))
@@ -1162,8 +1163,8 @@
                (rtol (directcfg-rtol cfg)) (atol (directcfg-atol cfg)) (sqn (directcfg-sqn cfg))
                (sc0 (f64+ atol (f64* (absf (f64-vec-ref y 0)) rtol)))
                (sc1 (f64+ atol (f64* (absf (f64-vec-ref y 1)) rtol)))
-               (f0p (f64> sc0 1.0e-300)) (is0 (if f0p (f64/ 1.0 sc0) 0.0))
-               (f1p (f64> sc1 1.0e-300)) (is1 (if f1p (f64/ 1.0 sc1) 0.0))
+               (f0p (and (f64> sc0 1.0e-300) (f64< sc0 1.0e300))) (is0 (if f0p (f64/ 1.0 sc0) 0.0))
+               (f1p (and (f64> sc1 1.0e-300) (f64< sc1 1.0e300))) (is1 (if f1p (f64/ 1.0 sc1) 0.0))
                (t10 (mix 0.09443876248897524 dp0 -0.1412552950209542 dq0 0.03002919410514742 dr0))
                (t20 (mix 0.2502131229653333 dp0 0.20412935229379994 dq0 -0.3829421127572619 dr0))
                (t30 (mix 1.0 dp0 1.0 dq0 0.0 dr0))
@@ -1218,7 +1219,7 @@
                (m1 (mix 0.09443876248897524 p -0.1412552950209542 q 0.03002919410514742 r))
                (m2 (mix 0.2502131229653333 p 0.20412935229379994 q -0.3829421127572619 r))
                (m3 (mix 1.0 p 1.0 q 0.0 r))
-               (fast (f64> sc 1.0e-300)) (invs (if fast (f64/ 1.0 sc) 0.0))
+               (fast (and (f64> sc 1.0e-300) (f64< sc 1.0e300))) (invs (if fast (f64/ 1.0 sc) 0.0))
                (q1 (if fast (f64* m1 invs) (f64/ m1 sc)))
                (q2 (if fast (f64* m2 invs) (f64/ m2 sc)))
                (q3 (if fast (f64* m3 invs) (f64/ m3 sc)))
@@ -1240,14 +1241,13 @@
            (a10 (f64- 0.0 (f64* z (f64-vec-ref j 2)))) (a11 (f64- (gamma) (f64* z (f64-vec-ref j 3))))
            (sw (f64> (absf a10) (absf a00)))
            (u00 (if sw a10 a00)) (u01 (if sw a11 a01)) (r10 (if sw a00 a10)) (r11 (if sw a01 a11))
-           (inv0 (f64/ 1.0 u00))
-           (f0 (and (fin? u00) (not (f64= u00 0.0)) (fin? inv0) (not (f64= inv0 0.0)))))
+           (au0 (absf u00)) (f0 (and (f64> au0 1.0e-300) (f64< au0 1.0e300))))
       (if (not f0) (lu-re (matrix-re-into-ref j mass z 2 4 ar) 0 2 4 t)
-        (let* ((l10 (f64* r10 inv0)) (u11 (f64- r11 (f64* l10 u01))) (inv1 (f64/ 1.0 u11))
-               (f1 (and (fin? u11) (not (f64= u11 0.0)) (fin? inv1) (not (f64= inv1 0.0))
+        (let* ((inv0 (f64/ 1.0 u00)) (l10 (f64* r10 inv0)) (u11 (f64- r11 (f64* l10 u01))) (au1 (absf u11))
+               (f1 (and (f64> au1 1.0e-300) (f64< au1 1.0e300)
                         (fin? (f64+ (f64+ (f64- u00 u00) (f64- u01 u01)) (f64+ (f64- l10 l10) (f64- u11 u11)))))))
           (if (not f1) (lu-re (matrix-re-into-ref j mass z 2 4 ar) 0 2 4 t)
-            (put3 (put3 (put3 ar 0 u00 1 u01 2 l10) 3 u11 4 inv0 5 inv1) 6 (if sw 1.0 0.0) 7 1.0 8 2.0))))))
+            (put3 (put3 (put3 ar 0 u00 1 u01 2 l10) 3 u11 4 inv0 5 (f64/ 1.0 u11)) 6 (if sw 1.0 0.0) 7 1.0 8 2.0))))))
 
   ;; Real LU refactorization in place into ar (register-only 2x2 fast path when n=2 and mass is identity).
   (def- factor-re! ((j &f64-vec) (mass f64-vec) (z f64) (n i64) (nn i64) (ar !f64-vec)) -> !f64-vec
@@ -1502,22 +1502,68 @@
       (fd-col! ft f0 d0 col (fx+ i 1) n
         (f64-vec-set j (fx+ (fx* i n) col) (f64/ (f64- (f64-vec-ref ft i) (f64-vec-ref f0 i)) d0)))))
 
-  ;; Computes finite-difference Jacobian columns with disjoint stage-y and ftmp buffers (matching stiff_core step).
+  ;; True when no row changed by more than four ulps of its magnitude, indicating a rounding-lost FD probe.
+  (def- fd-lost? ((ft &f64-vec) (f0 &f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (let ((a (f64-vec-ref f0 i)) (b (f64-vec-ref ft i)))
+        (and (f64-le (absf (f64- b a)) (f64* 8.881784197001252e-16 (maxf (absf a) (absf b))))
+          (fd-lost? ft f0 (fx+ i 1) n)))))
+
+  ;; Widest allowed FD column probe sqrt(eps) * max(||y||_inf, 1), matching stiff_core/widen-cap.
+  (def- fd-widen-cap ((y &f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n) (f64* 1.4901161193847656e-8 (maxf best 1.0))
+      (fd-widen-cap y (fx+ i 1) n (maxf best (absf (f64-vec-ref y i))))))
+
+  ;; True when every difference quotient (ft[i] - f0[i]) / d0 for a widened column probe is finite.
+  (def- fd-quots-ok? ((ft &f64-vec) (f0 &f64-vec) (d0 f64) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+      (and (fin? (f64/ (f64- (f64-vec-ref ft i) (f64-vec-ref f0 i)) d0))
+           (fd-quots-ok? ft f0 d0 (fx+ i 1) n))))
+
+  ;; Cold-path FD probe widening for one rounding-lost column, mirroring stiff_core/widen without extra overhead on resolved columns.
+  (def- fd-widen-col ((rhs RadauDirectRhs) (t0 f64) (y f64-vec) (f0 f64-vec) (col i64) (n i64)
+                      (v f64) (base f64) (m f64) (cap f64) (j !f64-vec) (sy f64-vec) (ft f64-vec)) -> !f64-vec
+    (if (or (f64> m 3.0e14) (not (f64< (f64* base (f64* m 1.52587890625e-5)) cap)))
+      j
+      (let* ((d (minf cap (f64* base m)))
+             (a (if (f64< v 0.0) (f64- v d) (f64+ v d)))
+             (p
+               (cond
+                 ((fin? a) a)
+                 ((f64< v 0.0) (f64+ v d))
+                 (t (f64- v d))))
+             (d0 (f64- p v)))
+        (if (or (f64= d0 0.0) (not (fin? p)))
+          j
+          (let* ((sy1 (f64-vec-set sy col p))
+                 (ft1 (rhs t0 sy1 0 ft 0)))
+            (if (or (not (fx= (f64-vec-len ft1) n)) (not (finite-prefix? ft1 n)) (not (fd-quots-ok? ft1 f0 d0 0 n)))
+              j
+              (let (((j1 !f64-vec) (fd-col! ft1 f0 d0 col 0 n j)))
+                (if (fd-lost? ft1 f0 0 n)
+                  (fd-widen-col rhs t0 y f0 col n v base (f64* m 65536.0) cap j1 (f64-vec-set sy1 col v) ft1)
+                  j1))))))))
+
+  ;; Computes finite-difference Jacobian columns with disjoint stage-y and ftmp buffers (matching stiff_core step and widening).
   (def- fd-direct-loop ((rhs RadauDirectRhs) (t0 f64) (y f64-vec) (f0 f64-vec) (atol f64) (col i64) (n i64)
                         (j !f64-vec) (sy f64-vec) (ft f64-vec)) -> !f64-vec
     (if (fx>= col n)
       (if (finite-prefix? j (fx* n n)) j (f64-vec-make 0 0.0))
       (let* ((v (f64-vec-ref y col)) (av (absf v)) (sc (if (f64> av atol) av atol))
              (d1 (f64* 1.4901161193847656e-8 sc)) (d (if (f64> d1 5.0e-324) d1 5.0e-324))
-             (p (if (f64> v 1.0) (f64- v d) (f64+ v d))) (d0 (f64- p v)))
+             (a (if (f64> v 1.0) (f64- v d) (f64+ v d))) (p (if (fin? a) a (f64- v d))) (d0 (f64- p v)))
         (if (or (f64= d0 0.0) (not (fin? p)))
           (f64-vec-make 0 0.0)
           (let* ((sy1 (f64-vec-set sy col p))
                  (ft1 (rhs t0 sy1 0 ft 0)))
-            (if (or (fx< (f64-vec-len ft1) n) (not (finite-prefix? ft1 n)))
+            (if (or (not (fx= (f64-vec-len ft1) n)) (not (finite-prefix? ft1 n)))
               (f64-vec-make 0 0.0)
-              (fd-direct-loop rhs t0 y f0 atol (fx+ col 1) n
-                (fd-col! ft1 f0 d0 col 0 n j) (f64-vec-set sy1 col v) ft1)))))))
+              (let* (((j1 !f64-vec) (fd-col! ft1 f0 d0 col 0 n j))
+                     (sy2 (f64-vec-set sy1 col v))
+                     ((j2 !f64-vec) (if (fd-lost? ft1 f0 0 n)
+                                      (fd-widen-col rhs t0 y f0 col n v d 65536.0 (fd-widen-cap y 0 n 0.0) j1 sy2 ft1)
+                                      j1)))
+                (fd-direct-loop rhs t0 y f0 atol (fx+ col 1) n j2 sy2 ft1))))))))
 
   ;; Evaluates either exact (validated length == n*n and finite) or finite-difference Jacobian into j.
   (def- eval-direct-jac! ((rhs RadauDirectRhs) (jac RadauDirectJac) (exact bool) (t0 f64)
@@ -1529,18 +1575,18 @@
           (f64-vec-make 0 0.0)))
       (fd-direct-loop rhs t0 y f0 atol 0 n j (copy-into! y 0 (f64-vec-make n 0.0) 0 0 n) (f64-vec-make n 0.0))))
 
-  ;; Inline finiteness check for 3 stage RHS vectors: zero function calls for n=2/n=3.
+  ;; Inline exact-length and finiteness check for 3 stage RHS vectors: zero function calls for n=2/n=3.
   (defmacro rhs3-ok? (r1 r2 r3 n)
     `(if (fx= ,n 2)
-       (and (fx>= (f64-vec-len ,r1) 2) (fx>= (f64-vec-len ,r2) 2) (fx>= (f64-vec-len ,r3) 2)
+       (and (fx= (f64-vec-len ,r1) 2) (fx= (f64-vec-len ,r2) 2) (fx= (f64-vec-len ,r3) 2)
             (let ((a0 (f64-vec-ref ,r1 0)) (a1 (f64-vec-ref ,r1 1))
                   (b0 (f64-vec-ref ,r2 0)) (b1 (f64-vec-ref ,r2 1))
                   (c0 (f64-vec-ref ,r3 0)) (c1 (f64-vec-ref ,r3 1)))
               (f64= (f64+ (f64+ (f64+ (f64- a0 a0) (f64- a1 a1)) (f64+ (f64- b0 b0) (f64- b1 b1)))
                           (f64+ (f64- c0 c0) (f64- c1 c1))) 0.0)))
-       (and (fx>= (f64-vec-len ,r1) ,n) (finite-prefix? ,r1 ,n)
-            (fx>= (f64-vec-len ,r2) ,n) (finite-prefix? ,r2 ,n)
-            (fx>= (f64-vec-len ,r3) ,n) (finite-prefix? ,r3 ,n))))
+       (and (fx= (f64-vec-len ,r1) ,n) (finite-prefix? ,r1 ,n)
+            (fx= (f64-vec-len ,r2) ,n) (finite-prefix? ,r2 ,n)
+            (fx= (f64-vec-len ,r3) ,n) (finite-prefix? ,r3 ,n))))
 
   ;; Evaluates one simplified Newton iteration using arena-local temporaries (inline n=2 stage args, zero finite-from? calls).
   (def- direct-newt ((cfg DirectCfg) (y f64-vec) (ar &f64-vec) (ac &f64-vec) (piv &i32-vec)
@@ -1577,7 +1623,7 @@
                 (c1 (f64+ y1 (mix 1.0 w1 1.0 w4 0.0 w5))))
            (if (not (f64= (f64+ (f64+ (f64+ (f64- a0 a0) (f64- a1 a1)) (f64+ (f64- b0 b0) (f64- b1 b1)))
                                 (f64+ (f64- c0 c0) (f64- c1 c1))) 0.0))
-             (f64-vec-set ws 14 -1.0)
+             (f64-vec-set ws 14 -2.0)
              (let* ((s1 (put2 (f64-vec-make 2 0.0) 0 a0 1 a1))
                     (s2 (put2 (f64-vec-make 2 0.0) 0 b0 1 b1))
                     (s3 (put2 (f64-vec-make 2 0.0) 0 c0 1 c1))
@@ -1599,7 +1645,7 @@
         (t
          (bind (s1 s2 s3) (stage-args y ws (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 0.0)
            (if (or (fx= (f64-vec-len s1) 0) (fx= (f64-vec-len s2) 0) (fx= (f64-vec-len s3) 0))
-             (f64-vec-set ws (fx+ n6 2) -1.0)
+             (f64-vec-set ws (fx+ n6 2) -2.0)
              (let* ((r1 (rhs ta s1 0 fb 0)) (r2 (rhs tb s2 0 fb 0)) (r3 (rhs t1 s3 0 fb 0)))
                (if (not (rhs3-ok? r1 r2 r3 n))
                  (f64-vec-set ws (fx+ n6 2) -1.0)
@@ -1634,8 +1680,8 @@
         (let ((sy1 (add-y-to-vec-ref! y w1 (fx* 5 n) (f64-vec-make n 0.0) 0 n)))
           (if (not (finite-prefix? sy1 n)) w1
             (let ((fp ((directcfg-rhs cfg) t0 sy1 0 fb 0)))
-              (if (or (fx< (f64-vec-len fp) n) (not (finite-prefix? fp n)))
-                (f64-vec-make 0 0.0)
+              (if (or (not (fx= (f64-vec-len fp) n)) (not (finite-prefix? fp n)))
+                w1
                 (est-step2! ar piv y yn h rtol atol n nn sqn (copy-into! fp 0 w1 (fx+ n6 3) 0 n)))))))))
 
   ;; Writes y[i] + ws[off+i] into fresh unique out[0..n).
@@ -1686,28 +1732,29 @@
                     ((w1 !f64-vec) (direct-newt cfg y ar1 ac1 piv1 w0 fb 1 0.0 z t0 t1))
                     (itf (f64-vec-ref w1 (fx+ (fx* 6 n) 2))))
                (cond
-                 ((f64< itf 0.0) (save-st y f0 j ct1 st -3.0 t0 h prev-h prev-e age fac-ok fac-h rejected))
+                 ((f64< itf 0.0)
+                  (save-st y f0 j ct1 st (if (f64< itf -1.5) -5.0 -3.0) t0 h prev-h prev-e age fac-ok fac-h rejected))
                  ((f64= itf 0.0)
                   (if (fx> age 0)
                     (direct-chunk cfg t0 h prev-h prev-e -1 nil 0.0 rejected (fx- left 1) ct1 piv1 y f0 fb j w1 ar1 ac1 st)
                     (direct-chunk cfg t0 (f64* ah 0.5) prev-h prev-e age nil 0.0 t (fx- left 1) (i32-vec-set ct1 1 (fx+ rj0 1)) piv1 y f0 fb j w1 ar1 ac1 st)))
                  (t
                   (let* ((iters (f64->int itf))
-                         (yn1 (make-yn-into! y w1 (f64-vec-make n 0.0) 0 n))
-                         (fn1 ((directcfg-rhs cfg) t1 yn1 0 fb 0)))
-                    (cond
-                      ((or (fx< (f64-vec-len fn1) n) (not (finite-prefix? fn1 n)))
-                       (save-st y f0 j ct1 st -3.0 t0 h prev-h prev-e age fac-ok fac-h rejected))
-                      ((not (constraints-off? mass fn1 yn1 j (directcfg-rtol cfg) (directcfg-atol cfg) 0 n))
-                       (if (fx> age 0)
-                         (direct-chunk cfg t0 h prev-h prev-e -1 nil 0.0 rejected (fx- left 1) ct1 piv1 y f0 fb j w1 ar1 ac1 st)
-                         (direct-chunk cfg t0 (f64* ah 0.5) prev-h prev-e age nil 0.0 t (fx- left 1) (i32-vec-set ct1 1 (fx+ rj0 1)) piv1 y f0 fb j w1 ar1 ac1 st)))
-                      (t
-                       (let* ((retry (or rejected (fx= ac0 0)))
-                              ((w2 !f64-vec) (direct-est cfg ar1 piv1 t0 y f0 yn1 z retry w1 fb)))
-                         (if (fx= (f64-vec-len w2) 0)
-                           (save-st y f0 j ct1 st -3.0 t0 h prev-h prev-e age fac-ok fac-h rejected)
-                           (let ((err (f64-vec-ref w2 (fx* 6 n))))
+                         (yn1 (make-yn-into! y w1 (f64-vec-make n 0.0) 0 n)))
+                    (if (not (finite-prefix? yn1 n))
+                      (save-st y f0 j ct1 st -5.0 t0 h prev-h prev-e age fac-ok fac-h rejected)
+                      (let ((fn1 ((directcfg-rhs cfg) t1 yn1 0 fb 0)))
+                        (cond
+                          ((or (not (fx= (f64-vec-len fn1) n)) (not (finite-prefix? fn1 n)))
+                           (save-st y f0 j ct1 st -3.0 t0 h prev-h prev-e age fac-ok fac-h rejected))
+                          ((not (constraints-off? mass fn1 yn1 j (directcfg-rtol cfg) (directcfg-atol cfg) 0 n))
+                           (if (fx> age 0)
+                             (direct-chunk cfg t0 h prev-h prev-e -1 nil 0.0 rejected (fx- left 1) ct1 piv1 y f0 fb j w1 ar1 ac1 st)
+                             (direct-chunk cfg t0 (f64* ah 0.5) prev-h prev-e age nil 0.0 t (fx- left 1) (i32-vec-set ct1 1 (fx+ rj0 1)) piv1 y f0 fb j w1 ar1 ac1 st)))
+                          (t
+                           (let* ((retry (or rejected (fx= ac0 0)))
+                                  ((w2 !f64-vec) (direct-est cfg ar1 piv1 t0 y f0 yn1 z retry w1 fb))
+                                  (err (f64-vec-ref w2 (fx* 6 n))))
                              (if (and (fin? err) (not (f64> err 1.0)))
                                (let* (((ct2 !i32-vec) (i32-vec-set ct1 0 (fx+ ac0 1)))
                                       (ratio (predict ah prev-h err prev-e iters rejected))
@@ -1748,6 +1795,7 @@
         ((f64= code -1.0) (r/Err "radau: step limit reached"))
         ((f64= code -2.0) (r/Err "radau: step underflow"))
         ((f64= code -4.0) (r/Err "stiff: invalid Jacobian output"))
+        ((f64= code -5.0) (r/Err "stiff: unrepresentable stage"))
         (t (r/Err "stiff: invalid RHS output")))))
 
   ;; Shared checked entrypoint for zero-alloc direct Radau IIA solvers (validates inputs, RHS, and Jacobian).
@@ -1764,7 +1812,7 @@
              (let* ((n (f64-vec-len y0)) (nn (fx* n n)) (rtol (raw (at o 0))) (atol (raw (at o 1)))
                     (h (s/initial-step t0 t1 o 0.001))
                     (f0r (rhs t0 y0 0 (f64-vec-make n 0.0) 0)))
-               (if (or (fx< (f64-vec-len f0r) n) (not (finite-prefix? f0r n)))
+               (if (or (not (fx= (f64-vec-len f0r) n)) (not (finite-prefix? f0r n)))
                  (r/Err "stiff: invalid RHS output")
                  (let (((j !f64-vec) (eval-direct-jac! rhs jac exact t0 y0 f0r atol n nn (f64-vec-make nn 0.0))))
                    (cond
