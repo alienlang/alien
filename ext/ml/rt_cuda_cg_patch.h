@@ -209,8 +209,11 @@ static void rt_cgp_poison_range(RtCgPatch *p, CUdeviceptr lo, CUdeviceptr hi, in
 /* Appends a site for buffer b; false only on host allocation failure. */
 static bool rt_cgp_add_site(RtCgPatch *p, int node, uint32_t where, int b, uint64_t delta) {
     if (p->n_sites == p->cap_sites) {
+        if (p->cap_sites < 0 || p->cap_sites > INT_MAX / 2) return false;
         int cap = p->cap_sites ? p->cap_sites * 2 : 64;
-        RtCgpSite *ns = (RtCgpSite *)realloc(p->sites, (size_t)cap * sizeof(*ns));
+        size_t sbytes = 0;
+        if (__builtin_mul_overflow((size_t)cap, sizeof(RtCgpSite), &sbytes)) return false;
+        RtCgpSite *ns = (RtCgpSite *)realloc(p->sites, sbytes);
         if (!ns) return false;
         p->sites = ns;
         p->cap_sites = cap;
@@ -223,8 +226,11 @@ static bool rt_cgp_add_site(RtCgPatch *p, int node, uint32_t where, int b, uint6
 /* Reserves the next node record; NULL only on host allocation failure. */
 static RtCgpNode *rt_cgp_new_node(RtCgPatch *p, RtCgNode node, int type) {
     if (p->n_nodes == p->cap_nodes) {
+        if (p->cap_nodes < 0 || p->cap_nodes > INT_MAX / 2) return NULL;
         int cap = p->cap_nodes ? p->cap_nodes * 2 : 32;
-        RtCgpNode *nn = (RtCgpNode *)realloc(p->nodes, (size_t)cap * sizeof(*nn));
+        size_t nbytes = 0;
+        if (__builtin_mul_overflow((size_t)cap, sizeof(RtCgpNode), &nbytes)) return NULL;
+        RtCgpNode *nn = (RtCgpNode *)realloc(p->nodes, nbytes);
         if (!nn) return NULL;
         p->nodes = nn;
         p->cap_nodes = cap;
