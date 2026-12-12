@@ -1,7 +1,7 @@
 ;;; Opt-in inverted path/value index over AJNB v1. Hashes select candidates only.
 (module db.jsonb_gin
   (export JsonbGinIdx jsonb-gin-build jsonb-gin-contains jsonb-gin-has-key jsonb-gin-doc-count
-          jsonb-gin-put jsonb-gin-del
+          jsonb-gin-exact-p jsonb-gin-put jsonb-gin-del
           JsonbMultiExprIdx jsonb-gin-add-composite-path jsonb-multi-expr-idx-build
           jsonb-multi-expr-idx-put jsonb-multi-expr-idx-del jsonb-multi-expr-idx-key
           jsonb-multi-expr-idx-lookup-key jsonb-multi-expr-idx-lookup)
@@ -9,6 +9,12 @@
 
   ;; Skip the fixed AJNB header when walking the binary document.
   (def- AJNB-ROOT () -> i64 8)
+
+  ;; Maximum canonical key-slab byte budget (16 MiB, well below Alien's 256 MiB string limit).
+  (def- GIN-KEY-SLAB-MAX () -> i64 16777216)
+
+  ;; Maximum canonical length for a single exact GIN key before falling back to hash-only indexing.
+  (def- GIN-KEY-MAX () -> i64 4096)
 
   ;; Reserve enough initial posting slots without underallocating small builds.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -144,46 +150,86 @@
            ((sb1 !strbuf) (strbuf-push-str! sb0 prefix)))
       (strbuf-to-str (push-scalar-key sb1 s off))))
 
-  ;; Extract (hash . canonical-key) pairs for indexing a document into the exact GIN table.
+  ;; Byte length of the canonical scalar leaf encoding at offset off in s.
+  (def- scalar-key-len ((s str) (off i64)) -> i64
+    (let ((tag (byte s off)))
+      (cond
+        ((fx< tag 3) 1)
+        ((or (fx= tag 3) (fx= tag 4)) 9)
+        ((fx= tag 5) (fx+ 5 (bytes-u32-at s (fx+ off 1))))
+        (t 0))))
+
+  ;; Extract (hash . canonical-key) pairs within the single-key and 16 MiB slab byte budgets.
+  ;; Returns (values entries exact-ok used-bytes); aborts immediately without copying if a cap is hit.
   (def- extract-entries ((s str) (off i64) (ph i64) (prefix str) (top? bool)
-                          (acc (list (pair i64 str)))) -> (list (pair i64 str))
+                          (acc (list (pair i64 str))) (used i64)) -> (values (list (pair i64 str)) bool i64)
     (let ((tag (byte s off)))
       (if (fx< tag 6)
-        (cons (cons (scalar-leaf-hash s off ph) (key-with-scalar prefix s off)) acc)
-        (let* ((n (bytes-u32-at s (fx+ off 5)))
-               (tb (fx+ tag 247))
-               (out (cons (cons (hash-nz (hash-mix-byte ph tb)) (key-with-byte prefix tb)) acc)))
-          (if (fx= tag 7)
-            (extract-obj-entries s off ph prefix top? 0 n out)
-            (extract-arr-entries s off ph (hash-mix-byte ph 91) (key-with-byte prefix 91) top? 0 n out))))))
+        (let ((klen (fx+ (len prefix) (scalar-key-len s off))))
+          (if (or (fx> klen (GIN-KEY-MAX)) (fx> (fx+ used klen) (GIN-KEY-SLAB-MAX)))
+            (values nil nil used)
+            (values (cons (cons (scalar-leaf-hash s off ph) (key-with-scalar prefix s off)) acc) t (fx+ used klen))))
+        (let ((tb-len (fx+ (len prefix) 1)))
+          (if (or (fx> tb-len (GIN-KEY-MAX)) (fx> (fx+ used tb-len) (GIN-KEY-SLAB-MAX)))
+            (values nil nil used)
+            (let* ((n (bytes-u32-at s (fx+ off 5)))
+                   (tb (fx+ tag 247))
+                   (out (cons (cons (hash-nz (hash-mix-byte ph tb)) (key-with-byte prefix tb)) acc))
+                   (u1 (fx+ used tb-len)))
+              (if (fx= tag 7)
+                (extract-obj-entries s off ph prefix top? 0 n out u1)
+                (extract-arr-entries s off ph (hash-mix-byte ph 91) (key-with-byte prefix 91) top? 0 n out u1))))))))
 
-  ;; Extract (hash . canonical-key) pairs for object fields, plus top-level key-existence entries.
+  ;; Extract (hash . canonical-key) pairs for object fields, checking key budgets before copying prefixes.
   (def- extract-obj-entries ((s str) (off i64) (ph i64) (prefix str) (top? bool)
-                              (i i64) (cnt i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (fx>= i cnt) acc
+                              (i i64) (cnt i64) (acc (list (pair i64 str))) (used i64))
+      -> (values (list (pair i64 str)) bool i64)
+    (if (fx>= i cnt)
+      (values acc t used)
       (let* ((eptr (fx+ (fx+ off 9) (fxshl i 3)))
              (koff (fx+ off (bytes-u32-at s eptr)))
              (voff (fx+ off (bytes-u32-at s (fx+ eptr 4))))
              (klen (bytes-u32-at s koff))
-             (kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen)
-                    (hash-mix-u32 (hash-mix-byte ph 46) klen)))
-             (kpfx (key-with-seg prefix s (fx+ koff 4) klen))
-             (out (if top? (cons (cons (hash-nz (hash-mix-byte kph 255)) (key-with-byte kpfx 255)) acc) acc)))
-        (extract-obj-entries s off ph prefix top? (fx+ i 1) cnt (extract-entries s voff kph kpfx nil out)))))
+             (plen (fx+ (len prefix) (fx+ 5 klen))))
+        (if (or (fx> (fx+ plen 16) (GIN-KEY-MAX)) (fx> (fx+ used (if top? (fx+ plen 1) plen)) (GIN-KEY-SLAB-MAX)))
+          (values nil nil used)
+          (let* ((kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen)
+                        (hash-mix-u32 (hash-mix-byte ph 46) klen)))
+                 (kpfx (key-with-seg prefix s (fx+ koff 4) klen))
+                 (out (if top? (cons (cons (hash-nz (hash-mix-byte kph 255)) (key-with-byte kpfx 255)) acc) acc))
+                 (u1 (if top? (fx+ used (fx+ plen 1)) used)))
+            (bind ((out2 (list (pair i64 str))) (ok bool) (u2 i64))
+                (extract-entries s voff kph kpfx nil out u1)
+              (if (not ok)
+                (values nil nil u2)
+                (extract-obj-entries s off ph prefix top? (fx+ i 1) cnt out2 u2))))))))
 
-  ;; Extract (hash . canonical-key) pairs for array elements, plus top-level string key-existence entries.
+  ;; Extract (hash . canonical-key) pairs for array elements, checking key budgets before copying strings.
   (def- extract-arr-entries ((s str) (off i64) (ph i64) (aph i64) (apfx str) (top? bool)
-                              (i i64) (cnt i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (fx>= i cnt) acc
-      (let* ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2)))))
-             (out (if (and top? (fx= (byte s eoff) 5))
-                    (let* ((slen (bytes-u32-at s (fx+ eoff 1)))
-                           (kph (hash-mix-slice s (fx+ eoff 5) (fx+ (fx+ eoff 5) slen)
-                                  (hash-mix-u32 (hash-mix-byte ph 46) slen)))
-                           (kpfx (key-with-seg "" s (fx+ eoff 5) slen)))
-                      (cons (cons (hash-nz (hash-mix-byte kph 255)) (key-with-byte kpfx 255)) acc))
-                    acc)))
-        (extract-arr-entries s off ph aph apfx top? (fx+ i 1) cnt (extract-entries s eoff aph apfx nil out)))))
+                              (i i64) (cnt i64) (acc (list (pair i64 str))) (used i64))
+      -> (values (list (pair i64 str)) bool i64)
+    (if (fx>= i cnt)
+      (values acc t used)
+      (let ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2))))))
+        (if (and top? (fx= (byte s eoff) 5))
+          (let* ((slen (bytes-u32-at s (fx+ eoff 1)))
+                 (tlen (fx+ 6 slen)))
+            (if (or (fx> tlen (GIN-KEY-MAX)) (fx> (fx+ used tlen) (GIN-KEY-SLAB-MAX)))
+              (values nil nil used)
+              (let* ((kph (hash-mix-slice s (fx+ eoff 5) (fx+ (fx+ eoff 5) slen)
+                            (hash-mix-u32 (hash-mix-byte ph 46) slen)))
+                     (kpfx (key-with-seg "" s (fx+ eoff 5) slen))
+                     (out (cons (cons (hash-nz (hash-mix-byte kph 255)) (key-with-byte kpfx 255)) acc)))
+                (bind ((out2 (list (pair i64 str))) (ok bool) (u2 i64))
+                    (extract-entries s eoff aph apfx nil out (fx+ used tlen))
+                  (if (not ok)
+                    (values nil nil u2)
+                    (extract-arr-entries s off ph aph apfx top? (fx+ i 1) cnt out2 u2))))))
+          (bind ((out2 (list (pair i64 str))) (ok bool) (u2 i64))
+              (extract-entries s eoff aph apfx nil acc used)
+            (if (not ok)
+              (values nil nil u2)
+              (extract-arr-entries s off ph aph apfx top? (fx+ i 1) cnt out2 u2)))))))
 
   ;; GIN-style inverted path index over a vector of jb/Jsonb documents.
   (struct JsonbGinIdx
@@ -205,6 +251,10 @@
   ;; Number of indexed JSONB documents.
   (def jsonb-gin-doc-count ((gin JsonbGinIdx)) -> i64
     (jsonbginidx-n-docs gin))
+
+  ;; True when the GIN holds a packed exact canonical key slab (nil when hash-only fallback is active).
+  (def jsonb-gin-exact-p ((gin JsonbGinIdx)) -> bool
+    (fx> (len (jsonbginidx-key-off gin)) 0))
 
   ;; Copy first n lanes of src i32-vec into dst !i32-vec.
   (def- gi32-copy ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -267,25 +317,25 @@
           (i32-vec-set out c (i32-vec-ref rdoc i))))))
 
   ;; Pack unique key strings kstrs[0..nk) into one contiguous key slab and offset table.
-  ;; Returns an empty offset vector if total bytes would overflow signed 32-bit offsets.
+  ;; Returns an empty offset vector if total bytes exceed GIN-KEY-SLAB-MAX (16 MiB).
   (def- pack-key-slab ((kstrs (vec str)) (i i64) (nk i64) (sb !strbuf) (koff !i32-vec)) -> (pair str i32-vec)
     (if (fx>= i nk)
       (cons (strbuf-to-str sb) (i32-vec-set koff nk (strbuf-len sb)))
       (let* ((ks (vec-ref kstrs i))
              (pos (strbuf-len sb)))
-        (if (fx>= (fx+ pos (len ks)) 2147483647)
+        (if (fx> (fx+ pos (len ks)) (GIN-KEY-SLAB-MAX))
           (cons "" (i32-vec-make 0 0))
           (pack-key-slab kstrs (fx+ i 1) nk (strbuf-push-str! sb ks) (i32-vec-set koff i pos))))))
 
   ;; Finalize JsonbGinIdx once all documents have been scanned into affine build buffers.
   (def- gin-finalize ((docs (vec jb/Jsonb)) (n i64) (nk i64) (df i32-vec)
                       (ht-h i64-vec) (ht-k i32-vec) (ht-mask i64)
-                      (kstrs (vec str)) (has-coll bool)
+                      (kstrs (vec str)) (exact-ok bool) (has-coll bool)
                       (rkid i32-vec) (rdoc i32-vec) (rl i64)) -> JsonbGinIdx
     (let* ((poff (gin-prefix-sum df 0 nk 0 (i32-vec-make (fx+ nk 1) 0)))
            ((cur !i32-vec) (gi32-copy poff 0 nk (i32-vec-make nk 0)))
            (posts (gin-scatter rkid rdoc 0 rl cur (i32-vec-make rl 0)))
-           (kpr (if (fx> nk 268435455)
+           (kpr (if (or (not exact-ok) (fx> nk 268435455))
                   (cons "" (i32-vec-make 0 0))
                   (pack-key-slab kstrs 0 nk (strbuf-new (imax 64 (fx* nk 24))) (i32-vec-make (fx+ nk 1) 0)))))
       (make-jsonbginidx n docs ht-h ht-k ht-mask (car kpr) (cdr kpr) has-coll poff posts (map) (map) nil nil)))
@@ -302,19 +352,84 @@
            (gin-find-slot-exact ht-h ht-k kstrs ht-mask h kstr (fxand (fx+ slot 1) ht-mask) t)))
         (t (gin-find-slot-exact ht-h ht-k kstrs ht-mask h kstr (fxand (fx+ slot 1) ht-mask) coll)))))
 
+  ;; Linear-probe borrowed ht-h by 56-bit hash only when exact key-slab capture is disabled.
+  (def- gin-find-slot-hash ((ht-h &i64-vec) (ht-mask i64) (h i64) (slot i64)) -> i64
+    (let ((sh (i64-vec-ref ht-h slot)))
+      (if (or (fx= sh 0) (fx= sh h))
+        slot
+        (gin-find-slot-hash ht-h ht-mask h (fxand (fx+ slot 1) ht-mask)))))
+
+  ;; Hash-only fallback GIN builder used once canonical key bytes exceed GIN-KEY-MAX or GIN-KEY-SLAB-MAX.
+  (def- gin-build-hash-loop ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64)) (has-hs bool)
+                             (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
+                             (has-coll bool) (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64))
+      -> JsonbGinIdx
+    (cond
+      ((not has-hs)
+       (if (fx>= d n)
+         (gin-finalize docs n nk df ht-h ht-k ht-mask (vec-make 0 "") nil has-coll rkid rdoc rl)
+         (let ((dhs (extract-hashes (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 t nil nil)))
+           (gin-build-hash-loop docs d n dhs t nk kcap df ht-h ht-k ht-mask has-coll sgen rkid rdoc rl rcap))))
+      ((null hs)
+       (gin-build-hash-loop docs (fx+ d 1) n nil nil nk kcap df ht-h ht-k ht-mask has-coll sgen rkid rdoc rl rcap))
+      (t
+       (let* ((h (car hs))
+              (slot (gin-find-slot-hash ht-h ht-mask h (fxand h ht-mask)))
+              (sh (i64-vec-ref ht-h slot)))
+         (cond
+           ((fx= sh h)
+            (let ((kid (i32-vec-ref ht-k slot)))
+              (cond
+                ((fx= (i32-vec-ref sgen kid) d)
+                 (gin-build-hash-loop docs d n (cdr hs) t nk kcap df ht-h ht-k ht-mask has-coll sgen rkid rdoc rl rcap))
+                ((fx>= (fx+ rl 1) rcap)
+                 (let ((nrc (fx* rcap 2)))
+                   (gin-build-hash-loop docs d n hs t nk kcap df ht-h ht-k ht-mask has-coll sgen
+                                        (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+                (t
+                 (gin-build-hash-loop docs d n (cdr hs) t nk kcap
+                                      (i32-vec-set df kid (fx+ (i32-vec-ref df kid) 1))
+                                      ht-h ht-k ht-mask has-coll (i32-vec-set sgen kid d)
+                                      (i32-vec-set rkid rl kid) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))
+           ((fx>= (fx+ nk 1) kcap)
+            (let ((nc (fx* kcap 2)))
+              (gin-build-hash-loop docs d n hs t nk nc (gi32-grow df nk nc 0)
+                                   ht-h ht-k ht-mask has-coll
+                                   (gi32-grow sgen nk nc -1) rkid rdoc rl rcap)))
+           ((fx>= (fx* (fx+ nk 1) 2) (fx+ ht-mask 1))
+            (let* ((ocap (fx+ ht-mask 1))
+                   (nc (fx* ocap 2))
+                   (nm (fx- nc 1))
+                   (pr (gin-rehash-loop ht-h ht-k 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nm))
+                   ((nh !i64-vec) (gi64-copy (car pr) 0 nc (i64-vec-make nc 0)))
+                   ((nk-v !i32-vec) (gi32-copy (cdr pr) 0 nc (i32-vec-make nc 0))))
+              (gin-build-hash-loop docs d n hs t nk kcap df nh nk-v nm has-coll sgen rkid rdoc rl rcap)))
+           ((fx>= (fx+ rl 1) rcap)
+            (let ((nrc (fx* rcap 2)))
+              (gin-build-hash-loop docs d n hs t nk kcap df ht-h ht-k ht-mask has-coll sgen
+                                   (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+           (t
+            (gin-build-hash-loop docs d n (cdr hs) t (fx+ nk 1) kcap
+                                 (i32-vec-set df nk 1) (i64-vec-set ht-h slot h) (i32-vec-set ht-k slot nk) ht-mask
+                                 has-coll
+                                 (i32-vec-set sgen nk d) (i32-vec-set rkid rl nk) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))))
+
   ;; Single pure self-tail-recursive GIN index builder over docs[d..n) and per-doc (hash . key) entries.
   (def- gin-build-loop ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list (pair i64 str))) (has-hs bool)
                         (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
-                        (kstrs (!vec str)) (has-coll bool)
+                        (kstrs (!vec str)) (slab-bytes i64) (has-coll bool)
                         (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
     (cond
       ((not has-hs)
        (if (fx>= d n)
-         (gin-finalize docs n nk df ht-h ht-k ht-mask kstrs has-coll rkid rdoc rl)
-         (let ((dhs (extract-entries (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 "" t nil)))
-           (gin-build-loop docs d n dhs t nk kcap df ht-h ht-k ht-mask kstrs has-coll sgen rkid rdoc rl rcap))))
+         (gin-finalize docs n nk df ht-h ht-k ht-mask kstrs t has-coll rkid rdoc rl)
+         (bind ((dhs (list (pair i64 str))) (ok bool) (_u i64))
+             (extract-entries (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 "" t nil slab-bytes)
+           (if ok
+             (gin-build-loop docs d n dhs t nk kcap df ht-h ht-k ht-mask kstrs slab-bytes has-coll sgen rkid rdoc rl rcap)
+             (gin-build-hash-loop docs d n nil nil nk kcap df ht-h ht-k ht-mask has-coll sgen rkid rdoc rl rcap)))))
       ((null hs)
-       (gin-build-loop docs (fx+ d 1) n nil nil nk kcap df ht-h ht-k ht-mask kstrs has-coll sgen rkid rdoc rl rcap))
+       (gin-build-loop docs (fx+ d 1) n nil nil nk kcap df ht-h ht-k ht-mask kstrs slab-bytes has-coll sgen rkid rdoc rl rcap))
       (t
        (let* ((ent (car hs)) (h (car ent)) (kstr (cdr ent)))
          (bind ((slot i64) (coll bool))
@@ -325,20 +440,20 @@
                 (let ((kid (i32-vec-ref ht-k slot)))
                   (cond
                     ((fx= (i32-vec-ref sgen kid) d)
-                     (gin-build-loop docs d n (cdr hs) t nk kcap df ht-h ht-k ht-mask kstrs coll sgen rkid rdoc rl rcap))
+                     (gin-build-loop docs d n (cdr hs) t nk kcap df ht-h ht-k ht-mask kstrs slab-bytes coll sgen rkid rdoc rl rcap))
                     ((fx>= (fx+ rl 1) rcap)
                      (let ((nrc (fx* rcap 2)))
-                       (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask kstrs coll sgen
+                       (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask kstrs slab-bytes coll sgen
                                        (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
                     (t
                      (gin-build-loop docs d n (cdr hs) t nk kcap
                                      (i32-vec-set df kid (fx+ (i32-vec-ref df kid) 1))
-                                     ht-h ht-k ht-mask kstrs coll (i32-vec-set sgen kid d)
+                                     ht-h ht-k ht-mask kstrs slab-bytes coll (i32-vec-set sgen kid d)
                                      (i32-vec-set rkid rl kid) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))
                ((fx>= (fx+ nk 1) kcap)
                 (let ((nc (fx* kcap 2)))
                   (gin-build-loop docs d n hs t nk nc (gi32-grow df nk nc 0)
-                                  ht-h ht-k ht-mask (gstr-grow kstrs nk nc) coll
+                                  ht-h ht-k ht-mask (gstr-grow kstrs nk nc) slab-bytes coll
                                   (gi32-grow sgen nk nc -1) rkid rdoc rl rcap)))
                ((fx>= (fx* (fx+ nk 1) 2) (fx+ ht-mask 1))
                 (let* ((ocap (fx+ ht-mask 1))
@@ -347,15 +462,15 @@
                        (pr (gin-rehash-loop ht-h ht-k 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nm))
                        ((nh !i64-vec) (gi64-copy (car pr) 0 nc (i64-vec-make nc 0)))
                        ((nk-v !i32-vec) (gi32-copy (cdr pr) 0 nc (i32-vec-make nc 0))))
-                  (gin-build-loop docs d n hs t nk kcap df nh nk-v nm kstrs coll sgen rkid rdoc rl rcap)))
+                  (gin-build-loop docs d n hs t nk kcap df nh nk-v nm kstrs slab-bytes coll sgen rkid rdoc rl rcap)))
                ((fx>= (fx+ rl 1) rcap)
                 (let ((nrc (fx* rcap 2)))
-                  (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask kstrs coll sgen
+                  (gin-build-loop docs d n hs t nk kcap df ht-h ht-k ht-mask kstrs slab-bytes coll sgen
                                   (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
                (t
                 (gin-build-loop docs d n (cdr hs) t (fx+ nk 1) kcap
                                 (i32-vec-set df nk 1) (i64-vec-set ht-h slot h) (i32-vec-set ht-k slot nk) ht-mask
-                                (vec-set kstrs nk kstr) coll
+                                (vec-set kstrs nk kstr) (fx+ slab-bytes (len kstr)) coll
                                 (i32-vec-set sgen nk d) (i32-vec-set rkid rl nk) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))))))
 
   ;; Build a GIN-style path index over a vector of jb/Jsonb documents (doc_id = 0..n-1).
@@ -369,7 +484,7 @@
                (init-raw (imax 1024 (fx* n 16))))
           (gin-build-loop docs 0 n nil nil 0 init-kcap (i32-vec-make init-kcap 0)
             (i64-vec-make init-ht 0) (i32-vec-make init-ht 0) (fx- init-ht 1)
-            (vec-make init-kcap "") nil
+            (vec-make init-kcap "") 0 nil
             (i32-vec-make init-kcap -1)
             (i32-vec-make init-raw 0) (i32-vec-make init-raw 0) 0 init-raw)))))
 
@@ -670,7 +785,8 @@
         ((fx= tag 7) (and (fx= rem 1) (fx= (byte ks pos) 254)))
         (t nil))))
 
-  ;; Zero-allocation exact verification of canonical key slab[ks..ke) against object path (pk12, pmore) + leaf voff.
+  ;; Exact verification of canonical key slab[ks..ke) against object path (pk12, pmore) + leaf voff
+  ;; (zero-recheck on pure-object queries; zero-alloc for depth <= 2 non-integral-float paths).
   (def- key-eq-obj-leaf? ((slab str) (ks i64) (ke i64) (raw str) (pk12 i64) (pmore (list i64)) (voff i64)) -> bool
     (let* ((k1 (fx- (fxand pk12 268435455) 1))
            (k2 (fx- (fxand (fxshr pk12 28) 268435455) 1))

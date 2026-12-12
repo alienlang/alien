@@ -1224,15 +1224,18 @@ verify-web-core: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/web/AlienWebSafety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebSafety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebSafety.lean
 
-# Verify AlienDB safety proofs (model proofs + live alien-lean extracted-code proofs).
-verify-db: build/alien-compiler build/alien build/alien-lean build/alien-run
+# Verify AlienDB safety proofs (10 contract proofs + model proofs + live alien-lean extracted-code proofs).
+verify-db: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f tests/db/verify_txns.aln ] || { echo "ERROR: missing tests/db/verify_txns.aln" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbSafety.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbSafety.lean" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbSafetyContract.txt ] || { echo "ERROR: missing bench/verify/db/AlienDbSafetyContract.txt" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbExtracted.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtracted.lean" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbExtractedProof.lean ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedProof.lean" >&2; exit 1; }; \
 	[ -f bench/verify/db/AlienDbExtractedContract.txt ] || { echo "ERROR: missing bench/verify/db/AlienDbExtractedContract.txt" >&2; exit 1; }; \
+	build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify-native --json; \
+	build/alien --strict-types --caps none --file tests/db/verify_txns.aln --verify --json; \
 	./bench/verify/db/check-db-extraction.aln --check; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
