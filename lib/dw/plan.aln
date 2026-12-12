@@ -463,6 +463,22 @@
   (def- proj-identity-p ((proj (pvec i64)) (i i64) (n i64)) -> bool
     (cond ((fx= n 0) t) ((fx>= i n) t) ((not (fx= (pvec-ref proj i) i)) nil) (t (proj-identity-p proj (fx+ i 1) n))))
 
+  ;; True iff evaluating plan pl cannot raise an expression, predicate, or aggregate runtime error.
+  (def- plan-total-p ((pl DwPlan)) -> bool
+    (match pl
+      ((PlanEmpty _) t)
+      ((PlanScan _ _ mp) (or (null mp) (dw-pred-total-p mp)))
+      ((PlanFilter inp pr) (and (dw-pred-total-p pr) (plan-total-p inp)))
+      ((PlanProject inp es _) (and (exprs-all-total-p es 0 (pvec-len es)) (plan-total-p inp)))
+      ((PlanSort inp _) (plan-total-p inp))
+      ((PlanTopN inp _ _ _) (plan-total-p inp))
+      ((PlanLimit inp _ _) (plan-total-p inp))
+      ((PlanDistinct inp) (plan-total-p inp))
+      ((PlanSetOp _ l r) (and (plan-total-p l) (plan-total-p r)))
+      ((PlanHashJoin _ l r _ _ resid _)
+       (and (or (null resid) (dw-pred-total-p resid)) (plan-total-p l) (plan-total-p r)))
+      (_ nil)))
+
   ;; Apply verified single-pass bottom-up relational rewrites preserving 3VL, bag & error semantics.
   (def dw-optimize-plan ((pl DwPlan)) -> DwPlan
     (match pl
@@ -496,7 +512,7 @@
        (let ((opt-in (dw-optimize-plan inp)))
          (cond
            ((match pred (PredTrue t) (_ nil)) opt-in)
-           ((and (pred-unsat-p pred) (dw-pred-total-p pred))
+           ((and (pred-unsat-p pred) (dw-pred-total-p pred) (plan-total-p opt-in))
             (PlanEmpty (let ((k (plan-col-count opt-in))) (if (fx< k 0) 0 k))))
            (t
             (match opt-in
