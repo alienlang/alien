@@ -685,13 +685,13 @@
           ((and (fx= (inventry-attachment (car inv)) aid) (fx= (inventry-attach-epoch (car inv)) aep)) t)
           (t (inv-has-pair (cdr inv) aid aep))))
 
+  ;; Tail-recursive loop behind inputd-router-intersect-auth (O(1) stack).
+  (def- intersect-auth-loop ((ra (list (pair i64 i64))) (inv (list InvEntry)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ra) (reverse acc)
+      (intersect-auth-loop (cdr ra) inv (if (inv-has-pair inv (car (car ra)) (cdr (car ra))) (cons (car ra) acc) acc))))
   ;; Intersect router's authorization list with inventory entries (never takes the union).
-  (def inputd-router-intersect-auth ((router-auth (list (pair i64 i64))) (inv (list InvEntry)))
-      -> (list (pair i64 i64))
-    (cond ((null router-auth) nil)
-          ((inv-has-pair inv (car (car router-auth)) (cdr (car router-auth)))
-           (cons (car router-auth) (inputd-router-intersect-auth (cdr router-auth) inv)))
-          (t (inputd-router-intersect-auth (cdr router-auth) inv))))
+  (def inputd-router-intersect-auth ((router-auth (list (pair i64 i64))) (inv (list InvEntry))) -> (list (pair i64 i64))
+    (intersect-auth-loop router-auth inv nil))
 
   ;; Handle seq-reset-request{boot_id, retired_seq_epoch, request_id} with kernel-issued new-epoch:
   ;; scopes resync dedup to the new epoch, embeds the immutable cut inventory payload into REC-INVENTORY,
@@ -720,12 +720,14 @@
              (p2 (emit-rec (car p1) iv)))
         (make-inputdres (car p2) t "" (list (cdr p1) (cdr p2))))))
 
+  ;; Tail-recursive loop behind filter-retain (O(1) stack).
+  (def- filter-retain-loop ((buf (list InputRecord)) (lo i64) (hi i64) (acc (list InputRecord))) -> (list InputRecord)
+    (if (null buf) (reverse acc)
+      (let ((r (car buf)))
+        (filter-retain-loop (cdr buf) lo hi (if (and (fx>= (inputrecord-in-seq r) lo) (fx<= (inputrecord-in-seq r) hi)) (cons r acc) acc)))))
   ;; Collect retained records with in_seq in [lo-seq, hi-seq] for retransmission.
   (def- filter-retain ((buf (list InputRecord)) (lo-seq i64) (hi-seq i64)) -> (list InputRecord)
-    (cond ((null buf) nil)
-          ((and (fx>= (inputrecord-in-seq (car buf)) lo-seq) (fx<= (inputrecord-in-seq (car buf)) hi-seq))
-           (cons (car buf) (filter-retain (cdr buf) lo-seq hi-seq)))
-          (t (filter-retain (cdr buf) lo-seq hi-seq))))
+    (filter-retain-loop buf lo-seq hi-seq nil))
   ;; Handle seq-reset-ack{boot_id, producer_inc, seq_epoch, request_id, next_in_seq, adv_seen}:
   ;; freezes retain_last on first ack, retransmits [next_in_seq, retain_last], releases once wm-advertised.
   (def inputd-handle-seq-reset-ack ((st InputdState) (boot-id i64) (prod-inc i64) (seq-ep i64)
