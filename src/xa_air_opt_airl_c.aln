@@ -1,7 +1,6 @@
 ;;; xa_air_opt_airl_c.aln -- AIR-L demanded-mask elimination, pure-ALU straight-line/loop-tail inlining, and if-conversion.
 ;;; Runs on AIR-L inside xa-air-opt-l-fn (xa_air_opt_airl_b.aln) and xa-comp-rec (xa_comp_rec.aln).
 
-
 ;;; ============================================================================
 ;;; Demanded Low-Bits Redundant-Mask Elimination (Post-Loop-Unroll)
 ;;; ============================================================================
@@ -107,10 +106,11 @@
   (if (fx>= b nb)
     lzm
     (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (l1 (xa-air-opt-l-dm-lz-insts insts 0 (vec-len insts) valtbl lzm))
-           (l2 (xa-air-opt-l-dm-lz-guard blk blocks blkidx l1)))
-      (xa-air-opt-l-dm-lz-blks blocks (fx+ b 1) nb blkidx valtbl l2))))
+           (insts (xa-air-blk-insts blk)))
+      (->> lzm
+        (xa-air-opt-l-dm-lz-insts insts 0 (vec-len insts) valtbl)
+        (xa-air-opt-l-dm-lz-guard blk blocks blkidx)
+        (xa-air-opt-l-dm-lz-blks blocks (fx+ b 1) nb blkidx valtbl)))))
 
 ;; Merge demand `d` into demand map `dm` for SSA var `nm` (`'all` dominates); returns `(dm . changed)`.
 (def- xa-air-opt-l-dm-add (dm nm d chg)
@@ -400,7 +400,7 @@
   (let* ((blks (xa-air-fn-blocks fn))
          (nb (vec-len blks))
          (attrs (xa-air-fn-attrs fn)))
-    (if (or (fx<= nb 0) (xa-air-v-has-attr-p attrs "entry") (not (fx= (xa-list-len (xa-air-fn-rets fn)) 1)))
+    (if (or (fx<= nb 0) (not (mapp (xa-air-fn-blkidx fn))) (xa-air-v-has-attr-p attrs "entry") (not (fx= (xa-list-len (xa-air-fn-rets fn)) 1)))
       nil
       (let ((r (xa-air-opt-l-sl-peel-guards 0 blks (xa-air-fn-blkidx fn) 8 (map) nil)))
         (if (null r) nil (list fn (nth 0 r) (nth 1 r) (nth 2 r)))))))
@@ -603,7 +603,9 @@
 
 ;; Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 (def- xa-air-opt-l-sl-inline-fn (fn cands)
-  (if (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
+  (if (or (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
+          (not (mapp (xa-air-fn-valtbl fn)))
+          (not (mapp (xa-air-fn-blkidx fn))))
     fn
     (let* ((blks (xa-air-fn-blocks fn))
            (nb (vec-len blks))
@@ -801,6 +803,8 @@
 ;; Splice pure-scalar multi-block loop tailcalls and single-site non-tail loop calls into `fn`.
 (def- xa-air-opt-l-sl-tail-loop-fn (fn lcands)
   (if (or (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
+          (not (mapp (xa-air-fn-valtbl fn)))
+          (not (mapp (xa-air-fn-blkidx fn)))
           (fx> (vec-len (xa-air-fn-blocks fn)) 56))
     fn
     (let* ((blks (xa-air-fn-blocks fn))
@@ -900,7 +904,6 @@
                          (car (xa-air-opt-l-sl-mod-sweep (car s1) cands1 nil nil)))))))))
     (xa-air-opt-l-sl-tl-iter fns1 4)))
 
-
 ;;; ============================================================================
 ;;; 9. Pure-ALU Diamond/Triangle/2-Ret If-Conversion -> l.select
 ;;; ============================================================================
@@ -992,7 +995,10 @@
       (if (stringp t0)
         t0
         (let ((ty (xa-air-v-op-type opnd valtbl)))
-          (if (null ty) nil (if (stringp ty) ty (str ty))))))))
+          (cond
+            ((null ty) nil)
+            ((stringp ty) ty)
+            (t (str ty))))))))
 
 ;; First fresh SSA name `ic_s_<n>` absent from `valtbl`, `blkidx`, and `used`.
 (def- xa-air-opt-l-ic-fresh (n valtbl blkidx used)
@@ -1027,28 +1033,28 @@
 ;; Build select instructions and final arg list for join parameters `jps`, true-args `tas`, false-args `fas`.
 ;; Returns `(list sel-insts-fwd final-args next-n used1)` or nil if any operand pair is incompatible.
 (def- xa-air-opt-l-ic-build-sels (c-op jps tas fas src valtbl blkidx tm fm n used sels args)
-  (if (null jps)
-    (list (reverse sels) (reverse args) n used)
-    (if (or (null tas) (null fas))
-      nil
-      (let* ((ta (car tas))
-             (fa (car fas))
-             (pty (if (stringp (car jps)) (car jps) (str (xa-air-v-param-type (car jps))))))
-        (if (equal ta fa)
-          (xa-air-opt-l-ic-build-sels c-op (cdr jps) (cdr tas) (cdr fas) src valtbl blkidx tm fm n used sels (cons ta args))
-          (let ((tt (xa-air-opt-l-ic-var-ty ta valtbl tm))
-                (ft (xa-air-opt-l-ic-var-ty fa valtbl tm)))
-            (if (and (stringp tt) (stringp ft) (equal tt pty) (equal ft pty) (xa-air-opt-l-ic-sel-ty-p pty))
-              (let* ((fr (xa-air-opt-l-ic-fresh n valtbl blkidx used))
-                     (snm (car fr))
-                     (fcts (if (and (equal pty "val")
-                                    (xa-air-opt-l-ic-fix-p ta valtbl fm)
-                                    (xa-air-opt-l-ic-fix-p fa valtbl fm))
-                             (list "fix") nil))
-                     (si (xa-air-mk-inst (list (list snm pty)) "l.select" (list c-op ta fa) fcts src nil)))
-                (xa-air-opt-l-ic-build-sels c-op (cdr jps) (cdr tas) (cdr fas) src valtbl blkidx tm
-                  (if (pairp fcts) (put fm snm t) fm) (cdr fr) (put used snm t) (cons si sels) (cons (list 'var snm) args)))
-              nil)))))))
+  (cond
+    ((null jps) (list (reverse sels) (reverse args) n used))
+    ((or (null tas) (null fas)) nil)
+    (t
+     (let* ((ta (car tas))
+            (fa (car fas))
+            (pty (if (stringp (car jps)) (car jps) (str (xa-air-v-param-type (car jps))))))
+       (if (equal ta fa)
+         (xa-air-opt-l-ic-build-sels c-op (cdr jps) (cdr tas) (cdr fas) src valtbl blkidx tm fm n used sels (cons ta args))
+         (let ((tt (xa-air-opt-l-ic-var-ty ta valtbl tm))
+               (ft (xa-air-opt-l-ic-var-ty fa valtbl tm)))
+           (if (and (stringp tt) (stringp ft) (equal tt pty) (equal ft pty) (xa-air-opt-l-ic-sel-ty-p pty))
+             (let* ((fr (xa-air-opt-l-ic-fresh n valtbl blkidx used))
+                    (snm (car fr))
+                    (fcts (if (and (equal pty "val")
+                                   (xa-air-opt-l-ic-fix-p ta valtbl fm)
+                                   (xa-air-opt-l-ic-fix-p fa valtbl fm))
+                            (list "fix") nil))
+                    (si (xa-air-mk-inst (list (list snm pty)) "l.select" (list c-op ta fa) fcts src nil)))
+               (xa-air-opt-l-ic-build-sels c-op (cdr jps) (cdr tas) (cdr fas) src valtbl blkidx tm
+                 (if (pairp fcts) (put fm snm t) fm) (cdr fr) (put used snm t) (cons si sels) (cons (list 'var snm) args)))
+             nil)))))))
 
 ;; Append stripped instructions from `vec[i..n-1]` onto reversed accumulator `acc`.
 (def- xa-air-opt-l-ic-push-arm (v i n acc)
@@ -1081,16 +1087,18 @@
                 (or (fx= ne 0) (not (xa-air-opt-l-ic-vec-uses-p e-insts 0 ne c-name))))))
     (if hoist-before-cmp
       (let* ((a0 (xa-air-opt-l-ic-push-vec p-insts 0 (fx- np 1) nil))
-             (a1 (if (fx= nt 0) a0 (xa-air-opt-l-ic-push-arm t-insts 0 nt a0)))
-             (a2 (if (fx= ne 0) a1 (xa-air-opt-l-ic-push-arm e-insts 0 ne a1)))
-             (a3 (cons last-i a2))
-             (a4 (xa-air-opt-l-ic-push-list sel-insts a3)))
-        (xa-air-list-to-vec (reverse a4)))
+             (a1 (if (fx= nt 0) a0 (xa-air-opt-l-ic-push-arm t-insts 0 nt a0))))
+        (->> (if (fx= ne 0) a1 (xa-air-opt-l-ic-push-arm e-insts 0 ne a1))
+          (cons last-i)
+          (xa-air-opt-l-ic-push-list sel-insts)
+          reverse
+          xa-air-list-to-vec))
       (let* ((a0 (xa-air-opt-l-ic-push-vec p-insts 0 np nil))
-             (a1 (if (fx= nt 0) a0 (xa-air-opt-l-ic-push-arm t-insts 0 nt a0)))
-             (a2 (if (fx= ne 0) a1 (xa-air-opt-l-ic-push-arm e-insts 0 ne a1)))
-             (a3 (xa-air-opt-l-ic-push-list sel-insts a2)))
-        (xa-air-list-to-vec (reverse a3))))))
+             (a1 (if (fx= nt 0) a0 (xa-air-opt-l-ic-push-arm t-insts 0 nt a0))))
+        (->> (if (fx= ne 0) a1 (xa-air-opt-l-ic-push-arm e-insts 0 ne a1))
+          (xa-air-opt-l-ic-push-list sel-insts)
+          reverse
+          xa-air-list-to-vec)))))
 
 ;; True when block `blk` (id `bid`) is a valid single-predecessor pure-ALU arm (`<= 5` insts, no params/attrs).
 (def- xa-air-opt-l-ic-valid-arm-p (blk bid p-id ic dead mod-m)
