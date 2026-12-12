@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,453 public / 13,304 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **216** Lean 4 proof files prove **10,470 public / 13,321 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -530,8 +530,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 18
-  - **Public Theorems:** 1,705
-  - **Total Theorems:** 1,871
+  - **Public Theorems:** 1,722
+  - **Total Theorems:** 1,888
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including `ChaseLevDequeSafety.lean` with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -713,8 +713,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **216**
-  - **Public Theorems:** **10,453**
-  - **Total Theorems:** **13,304**
+  - **Public Theorems:** **10,470**
+  - **Total Theorems:** **13,321**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
