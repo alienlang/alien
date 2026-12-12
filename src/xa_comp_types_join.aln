@@ -164,8 +164,8 @@
       ((not (null (xa-gtyp-num-join-base s1 s2))) (xa-gtyp-num-join-base s1 s2))
       ((or (and (equal s1 "pair") (equal s2 "list"))
            (and (equal s2 "pair") (equal s1 "list"))) "list")
-      ((or (and (equal s1 "vec") (xa-typ-is-struct-p s2))
-           (and (equal s2 "vec") (xa-typ-is-struct-p s1))) "vec")
+      ((or (and (equal s1 "vec") (xa-typ-is-struct-p s2) (null (xa-trdyn-cty-name s2)))
+           (and (equal s2 "vec") (xa-typ-is-struct-p s1) (null (xa-trdyn-cty-name s1)))) "vec")
       (t nil))))
 
 ;; Join arm for two `(tp ...)` type parameters: identical name keeps matching refined kind, otherwise closes

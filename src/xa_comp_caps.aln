@@ -1351,7 +1351,7 @@
                   (and (null (xa-fncap-lam-has-eff-param-p (nth 0 lh)))
                     (xa-fncap-var-direct-loop (xa-push-exprs-with nil nil body) nm))))
             (let* ((lh (xa-parse-lambda-hdr (cdr rhs)))
-                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) obnd))
+                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) (xa-fncap-noret obnd effctx)))
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
@@ -1379,7 +1379,7 @@
                     (let ((s0 (xa-fncap-direct-push-letstar tail body nm nil nil)))
                       (and (not (eq s0 'bad)) (xa-fncap-var-direct-loop s0 nm))))))
             (let* ((lh (xa-parse-lambda-hdr (cdr rhs)))
-                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) cbnd))
+                   (lbnd (xa-fncap-bind-lam-params (nth 0 lh) (xa-fncap-noret cbnd effctx)))
                    (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
                    (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8)))
                    (stk1 (xa-push-exprs-with lbnd stk (nth 4 lh))))
@@ -1387,6 +1387,46 @@
             (xa-fncap-scan-letstar-bnds tail body
               (xa-fncap-put-bnd nm (xa-fncap-let-bnd-val b rhs cbnd funs effctx) cbnd)
               funs st (cons (cons rhs (xa-fncap-noret cbnd effctx)) stk) effctx)))))))
+
+;; Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+(def xa-fncap-push-seq (bnd stk exprs effctx)
+  (if (or (null (xa-nth-safe 4 effctx)) (xa-sb-has-p " ?noret" bnd))
+    (xa-push-exprs-with bnd stk exprs)
+    (xa-fncap-push-body-loop bnd (xa-fncap-noret bnd effctx) exprs stk)))
+
+;; Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
+;; non-final body expressions are marked outside return position (`?noret`).
+(def xa-fncap-push-cond-ret (cls bnd stk effctx)
+  (if (null (pairp cls))
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl)
+                 (if (null (cdr cl))
+                   (cons (cons (car cl) bnd) stk)
+                   (cons (cons (car cl) (xa-fncap-noret bnd effctx))
+                     (xa-fncap-push-seq bnd stk (cdr cl) effctx)))
+                 stk)))
+      (xa-fncap-push-cond-ret (cdr cls) bnd s1 effctx))))
+
+;; Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+(def xa-fncap-push-case-ret (cls bnd stk effctx)
+  (if (null (pairp cls))
+    stk
+    (let* ((cl (car cls))
+           (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
+      (xa-fncap-push-case-ret (cdr cls) bnd s1 effctx))))
+
+;; Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+(def xa-fncap-push-if-ret (args bnd stk effctx)
+  (if (null (pairp args))
+    stk
+    (let ((skip-test (and (symbolp (car args))
+                       (xa-sb-has-p " ?has_eff_bnd" bnd)
+                       (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))))
+      (if skip-test
+        (xa-fncap-push-exprs bnd stk (cdr args))
+        (cons (cons (car args) (xa-fncap-noret bnd effctx))
+          (xa-fncap-push-exprs bnd stk (cdr args)))))))
 
 ;; Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 (def xa-fncap-values-comps (rawret)
@@ -1475,13 +1515,13 @@
                   (let* ((bnds (car args))
                          (body (cdr args))
                          (lr (xa-fncap-scan-let-bnds bnds bnds body bnd bnd funs st rem effctx)))
-                    (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
+                    (xa-fncap-scan-loop (xa-fncap-push-seq (nth 0 lr) (nth 2 lr) body effctx) funs (nth 1 lr) effctx))))
                (let*
                 (if (or (null (pairp args)) (null (pairp (cdr args))))
                   (xa-fncap-scan-loop rem funs st effctx)
                   (let* ((body (cdr args))
                          (lr (xa-fncap-scan-letstar-bnds (car args) body bnd funs st rem effctx)))
-                    (xa-fncap-scan-loop (xa-push-exprs-with (nth 0 lr) (nth 2 lr) body) funs (nth 1 lr) effctx))))
+                    (xa-fncap-scan-loop (xa-fncap-push-seq (nth 0 lr) (nth 2 lr) body effctx) funs (nth 1 lr) effctx))))
                ((mv-let bind)
                 (if (or (null (pairp args))
                       (null (pairp (cdr args)))
@@ -1491,7 +1531,8 @@
                          (_nvok (xa-chk-binder-not-values-loop (car args)))
                          (nbnd (xa-sym-set-add-list (xa-pure-param-names (car args) nil) bnd))
                          (st1 (if (xa-pure-typed-binder-p (car args)) (xa-fncap-st-uniq-bit st 10) st))
-                         (s1 (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx)) (xa-push-exprs-with nbnd rem (cdr (cdr args))))))
+                         (s1 (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx))
+                               (xa-fncap-push-seq nbnd rem (cdr (cdr args)) effctx))))
                     (xa-fncap-scan-loop s1 funs st1 effctx))))
                (lambda
                 (if (null (pairp args))
@@ -1506,32 +1547,31 @@
                          (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
                     (xa-fncap-scan-loop rem funs (xa-fncap-st-esclam st2 nbnd (nth 4 lh)) effctx))))
                (cond
-                (xa-fncap-scan-loop (xa-fncap-push-cond args bnd rem) funs st effctx))
+                (xa-fncap-scan-loop (xa-fncap-push-cond-ret args bnd rem effctx) funs st effctx))
                (case
                 (if (null (pairp args))
                   (xa-fncap-scan-loop rem funs st effctx)
-                  (let ((s1 (cons (cons (car args) bnd) rem)))
-                    (xa-fncap-scan-loop (xa-fncap-push-case (cdr args) bnd s1) funs st effctx))))
+                  (let ((s1 (cons (cons (car args) (xa-fncap-noret bnd effctx)) rem)))
+                    (xa-fncap-scan-loop (xa-fncap-push-case-ret (cdr args) bnd s1 effctx) funs st effctx))))
                (if
-                (let ((s1 (if (and (pairp args) (symbolp (car args))
-                                   (xa-sb-has-p " ?has_eff_bnd" bnd)
-                                   (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
-                            (xa-fncap-push-exprs bnd rem (cdr args))
-                            (xa-fncap-push-exprs bnd rem args))))
-                  (xa-fncap-scan-loop s1 funs st effctx)))
-               ((and or progn catch-return return-val)
+                (xa-fncap-scan-loop (xa-fncap-push-if-ret args bnd rem effctx) funs st effctx))
+               ((and progn catch-return)
+                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs st effctx))
+               (or
                 (xa-fncap-scan-loop (xa-fncap-push-exprs bnd rem args) funs st effctx))
+               (return-val
+                (xa-fncap-scan-loop (xa-fncap-push-exprs (xa-fncap-noret bnd effctx) rem args) funs st effctx))
                (values
                 (xa-fncap-scan-loop (xa-fncap-push-values args bnd rem effctx) funs st effctx))
                (with-arena
-                (xa-fncap-scan-loop (xa-push-exprs-with bnd rem args) funs (xa-fncap-st-uniq st) effctx))
+                (xa-fncap-scan-loop (xa-fncap-push-seq bnd rem args effctx) funs (xa-fncap-st-uniq st) effctx))
                (else
                 (let ((hn (str hd)))
                   (if (and (fx> (len hn) 0) (fx= (at hn 0) 95))
                     (cond
                       ((equal hn "__xa_vec_lit") (xa-fncap-scan-loop rem funs st effctx))
                       ((equal hn "__xa_setq")
-                       (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) bnd) rem) rem)))
+                       (let ((s1 (if (pairp (cdr args)) (cons (cons (nth 1 args) (xa-fncap-noret bnd effctx)) rem) rem)))
                          (xa-fncap-scan-loop s1 funs (xa-fncap-st-uniq-bit st 4) effctx)))
                       ((and (xa-nt-cast-head-p hn) (pairp (cdr args)))
                        (xa-fncap-scan-loop (cons (cons (nth 1 args) bnd) rem) funs st effctx))
@@ -1543,7 +1583,7 @@
                               (st1 (xa-fncap-st-uniq-bit st bits)))
                          (xa-fncap-scan-loop s1 funs st1 effctx)))
                       ((equal hn "__xa_while")
-                       (xa-fncap-scan-loop (xa-push-exprs-with bnd rem args) funs st effctx))
+                       (xa-fncap-scan-loop (xa-push-exprs-with (xa-fncap-noret bnd effctx) rem args) funs st effctx))
                       (t (xa-fncap-scan-call hn args bnd rem funs st effctx)))
                     (xa-fncap-scan-call hn args bnd rem funs st effctx))))))))))))
 
