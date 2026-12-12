@@ -665,10 +665,10 @@
         (if (equal out "") (sh/with-temp-dir "mobile-test" (lambda ((dir str)) (test-suite dir quick)))
           (test-suite out quick))))))
 
-;; Map --profile name to ARM64 surface profile ID (returns -1 on unknown name).
+;; Map explicit --profile name to ARM64 surface profile ID (returns -1 on unknown or empty name).
 (def- parse-arm64-profile ((name str)) -> i64
   (cond
-    ((or (equal name "") (equal name "wave3") (equal name "wave3-v1") (equal name "1"))
+    ((or (equal name "wave3") (equal name "wave3-v1") (equal name "1"))
      (arm64/AM-ARM64-PROFILE-WAVE3-V1))
     ((or (equal name "legacy") (equal name "legacy-v1") (equal name "0"))
      (arm64/AM-ARM64-PROFILE-LEGACY-V1))
@@ -685,7 +685,9 @@
             (out (get-or opts "--out" ""))
             (has-prof (has opts "--profile"))
             (direct (has opts "--direct-arm64"))
-            (prof (parse-arm64-profile (get-or opts "--profile" ""))))
+            (prof (if (has opts "--profile")
+                    (parse-arm64-profile (get-or opts "--profile" ""))
+                    (arm64/AM-ARM64-PROFILE-WAVE3-V1))))
         (cond
           ((< prof 0) (fail (cat "build: unknown --profile " (get-or opts "--profile" ""))))
           ((and has-prof

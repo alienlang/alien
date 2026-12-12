@@ -52,19 +52,21 @@
     "alien_tcp_push_ms": 0.32
   },
   "wasm32_web_pwa": {
-    "vm_wasm_gzip_bytes": 43704,
-    "core_consolidated_mjs_gzip9_bytes": 17911,
+    "wasm_clang": "clang 21.1.0",
+    "vm_wasm_raw_bytes": 93841,
+    "vm_wasm_gzip_bytes": 43696,
+    "core_consolidated_mjs_gzip9_bytes": 17900,
     "alienpic_ambc_gzip_bytes": 9910,
     "app_glue_css_gzip_bytes": 5819,
-    "cold_shell_total_gzip_bytes": 66378,
+    "cold_shell_total_gzip_bytes": 66357,
     "wasm_static_stack_audit_bytes": 13536,
     "direct_wasm32_aot": {
       "compiler": "lib/touch/aot_wasm32{,_enc,_opt,_eq,_link,_stubs}.aln (zero clang, --caps none --strict-types)",
-      "aot_core_wasm_raw_bytes": 67072,
-      "aot_core_wasm_gzip9_bytes": 30969,
+      "aot_core_wasm_raw_bytes": 67033,
+      "aot_core_wasm_gzip9_bytes": 30959,
       "alienpic_aot_wasm_raw_bytes": 31768,
       "alienpic_aot_wasm_gzip9_bytes": 11679,
-      "combined_core_plus_alienpic_gzip9_bytes": 42648,
+      "combined_core_plus_alienpic_gzip9_bytes": 42638,
       "lazy_alienpic_db_wasm_raw_bytes": 172512,
       "lazy_alienpic_db_wasm_gzip9_bytes": 72891,
       "counter_aot_wasm_gzip9_bytes": 1222,
@@ -83,8 +85,8 @@
       "bun_1_3_flex500_speedup_vs_wasm_vm": 1.57
     },
     "pure_wasm32_diet": {
-      "ui_codec_rec_moves_gzip9_bytes": 18022,
-      "ui_codec_rw_pr_ambs_gzip9_bytes": 20179,
+      "ui_codec_rec_moves_gzip9_bytes": 17208,
+      "ui_codec_rw_pr_ambs_gzip9_bytes": 19358,
       "cap_bytes": 24576,
       "poly_rt_hits": 0
     }

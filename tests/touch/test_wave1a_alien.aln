@@ -1311,10 +1311,11 @@
          (mix-s1 (w28-commit (car mps1) (app/patchenvelope-pending-token (cdr mps1)) "r1-mix sc1"))
          (mix-ll-f (car (cdr (rec/mountednode-children (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot mix-f1)))))))
          (mix-ll-s (car (cdr (rec/mountednode-children (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot mix-s1)))))))
-         ;; 7. encode-ambp-admitted-n rejects undercount and overcount hints fail-closed.
+         ;; 7. encode-ambp-admitted-n rejects undercount, overcount, and negative hints fail-closed.
          (pkt1 (cod/make-ambppacket 0 1 1 (list (cod/BpSetRoot 1))))
          (enc-under (cod/encode-ambp-admitted-n 0 pkt1 0))
-         (enc-over (cod/encode-ambp-admitted-n 0 pkt1 2)))
+         (enc-over (cod/encode-ambp-admitted-n 0 pkt1 2))
+         (enc-neg (cod/encode-ambp-admitted-n 0 pkt1 -1)))
     (progn
       (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1))
                           (app/patchenvelope-patch-bytes (cdr ps1)))
@@ -1349,6 +1350,8 @@
                    "encode-ambp-admitted-n rejects undercount hint with AM_ERR_FRAME_LIMIT")
       (assert-true (match enc-over ((res/Err e) (= e (p/AM-ERR-INVALID))) (_ nil))
                    "encode-ambp-admitted-n rejects overcount hint with AM_ERR_INVALID")
+      (assert-true (match enc-neg ((res/Err e) (= e (p/AM-ERR-INVALID))) (_ nil))
+                   "encode-ambp-admitted-n rejects negative hint with AM_ERR_INVALID")
       0)))
 
 ;; Build n BpCreate ops for testing stack-safe AMBP encoding of large structural frames.
