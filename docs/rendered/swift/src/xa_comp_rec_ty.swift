@@ -867,14 +867,14 @@ func xaGtrecReadType(_ f: Any?) -> Any? {
 }
 
 /// Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-func xaGtrecJoinAll(_ fields: Any?, _ acc: Any?, _ dyn: Any?) -> Any? {
+func xaGtrecJoinAll(_ fields: Any?, _ acc: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
     if fields == nil {
         return ((acc == "none" ? "nil" : acc), dyn)
     } else if acc == "none" {
-        return xaGtrecJoinAll(fields.1, nth(2, fields.0), dyn)
+        return xaGtrecJoinAll(fields.1, nth(2, fields.0), dyn, strictP)
     } else {
-        let jr = xaGtypJoin2Strict(acc, nth(2, fields.0), dyn, nil)
-        return xaGtrecJoinAll(fields.1, jr.0, jr.1)
+        let jr = xaGtypJoin2Strict(acc, nth(2, fields.0), dyn, strictP)
+        return xaGtrecJoinAll(fields.1, jr.0, jr.1, strictP)
     }
 }
 
@@ -940,7 +940,7 @@ func xaGtrecOpGet(_ fv: Any?, _ kt: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     } else if xaGtrecFOpen(fv) != nil {
         return (nil, dyn)
     } else {
-        let jr = xaGtrecJoinAll(fs, "none", dyn)
+        let jr = xaGtrecJoinAll(fs, "none", dyn, state[10])
         return (xaGtypMkOpt(jr.0), jr.1)
     }
 }
@@ -976,13 +976,14 @@ func xaGtrecOpGetOr(_ fv: Any?, _ kt: Any?, _ dt: Any?, _ state: Any?, _ dyn: An
     let k = xaGtrecKeyLit(kt, dyn.0)
     let fs = xaGtrecFFields(fv)
     let dd = xaGtypDeref(dt, dyn.0)
-    if (k == nil && xaGtrecFOpen(fv) != nil && state[10] != nil) {
+    let sp = state[10]
+    if (k == nil && xaGtrecFOpen(fv) != nil && sp != nil) {
         return xaGtrecErr(state, "dynamic-key read of an open record is any, rejected under --strict-types")
     } else if k == nil {
         if xaGtrecFOpen(fv) != nil {
             return (nil, dyn)
         } else {
-            return xaGtrecJoinAll(fs, dt, dyn)
+            return xaGtrecJoinAll(fs, dt, dyn, sp)
         }
     } else if (xaGtrecField(fs, k)) == nil {
         if xaGtrecFRigidP(fv) != nil {
@@ -995,9 +996,9 @@ func xaGtrecOpGetOr(_ fv: Any?, _ kt: Any?, _ dt: Any?, _ state: Any?, _ dyn: An
         let ft = nth(2, f)
         let fit = (dd == "nil" ? dyn : xaGtrecFits(dt, ft, dyn))
         if ((nth(1, f)) == nil && xaGtypJaWashP(dt, ft, dyn.0) != nil) {
-            return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+            return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
         } else if (fit == nil && xaGtrecFRigidP(fv) == nil && (xaGtypEffCastBadP(ft, dyn.0)) == nil) {
-            return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+            return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
         } else if fit == nil {
             return xaGtrecErr(
                 state,
@@ -1039,12 +1040,12 @@ func xaGtrecPutRigidKeys(_ ks: Any?, _ fv: Any?, _ vt: Any?, _ state: Any?, _ dy
 }
 
 /// Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-func xaGtrecWidenMap(_ fs: Any?, _ kt: Any?, _ vt: Any?, _ dyn: Any?) -> Any? {
+func xaGtrecWidenMap(_ fs: Any?, _ kt: Any?, _ vt: Any?, _ dyn: Any?, _ strictP: Any?) -> Any? {
     if xaGtrecNegClaimP(fs, dyn.0) != nil {
         fatalError("Type error: a record whose fields make a negative effect claim cannot widen to a map")
     } else {
-        let jk = xaGtypJoin2Strict(kt, "sym", dyn, nil)
-        let jv = (vt == "none" ? xaGtrecJoinAll(fs, "none", jk.1) : xaGtrecJoinAll(fs, vt, jk.1))
+        let jk = xaGtypJoin2Strict(kt, "sym", dyn, strictP)
+        let jv = (vt == "none" ? xaGtrecJoinAll(fs, "none", jk.1, strictP) : xaGtrecJoinAll(fs, vt, jk.1, strictP))
         return (["g", "map", [jk.0, jv.0]], jv.1)
     }
 }
@@ -1069,7 +1070,7 @@ func xaGtrecOpPut(_ t0: Any?, _ fv: Any?, _ kt: Any?, _ vt: Any?, _ state: Any?,
             nth(3, fv)
         ), dyn)
     } else {
-        return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn)
+        return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn, state[10])
     }
 }
 
@@ -1082,7 +1083,7 @@ func xaGtrecOpDel(_ t0: Any?, _ fv: Any?, _ kt: Any?, _ state: Any?, _ dyn: Any?
     if (k == nil && xaGtrecFRigidP(fv) != nil) {
         return xaGtrecErr(state, "del on a record needs a declared key, got " + xaGtypFmtEval(kt, dyn.0, nil))
     } else if k == nil {
-        return xaGtrecWidenMap(fs, kt, "none", dyn)
+        return xaGtrecWidenMap(fs, kt, "none", dyn, state[10])
     } else if (f == nil && xaGtrecFRigidP(fv) != nil) {
         return xaGtrecNoKey(state, k, fs)
     } else if f == nil {

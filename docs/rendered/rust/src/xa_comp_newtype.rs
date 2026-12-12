@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -417,7 +417,7 @@ pub fn xa_nt_chk_field(rest: Val) -> Val {
     }
 }
 
-/// Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+/// Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 pub fn xa_nt_len_slot(t0: Val) -> Val {
     let hn0 = xa_nt_head_name(t0);
     let hn = if (stringp(hn0) && (hn0.len() > 1) && (al_at(hn0, 0) == 33)) {
@@ -427,13 +427,29 @@ pub fn xa_nt_len_slot(t0: Val) -> Val {
     };
     if hn.is_none() {
         None
-    } else if ((hn == "vec") && (xa_list_len(t0) == 3)) {
+    } else if (al_truthy(&(xa_str_in(hn, "vec", "vector"))) && (xa_list_len(t0) == 3)) {
         nth(2, t0)
     } else if (al_truthy(&(xa_str_in(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec"))) &&
         (xa_list_len(t0) == 2)) {
         nth(1, t0)
     } else {
         None
+    }
+}
+
+/// Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+pub fn xa_nt_chk_len_expr(stk: Val, tps: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let e = head(stk);
+        if (symbolp(e) && (!e.is_none()) && al_truthy(&(member(string_downcase(e.to_string()), tps)))) {
+            xa_nt_err(concat("length parameter ", concat(format_sexp(e), " is not supported in a newtype header")))
+        } else if pairp(e) {
+            xa_nt_chk_len_expr(cons(head(e), cons(tail(e), tail(stk))), tps)
+        } else {
+            xa_nt_chk_len_expr(tail(stk), tps)
+        }
     }
 }
 
@@ -444,9 +460,8 @@ pub fn xa_nt_chk_no_len_param(stk: Val, tps: Val) -> Val {
     } else {
         let t0 = head(stk);
         let ls = xa_nt_len_slot(t0);
-        if (symbolp(ls) && (!ls.is_none()) && al_truthy(&(member(string_downcase(ls.to_string()), tps)))) {
-            xa_nt_err(concat("length parameter ", concat(format_sexp(ls), " is not supported in a newtype header")))
-        } else if (pairp(t0) && al_truthy(&(xa_proper_list_p(t0)))) {
+        let _l = (if ls.is_none() { true } else { xa_nt_chk_len_expr(vec![ls], tps) });
+        if (pairp(t0) && al_truthy(&(xa_proper_list_p(t0)))) {
             xa_nt_chk_no_len_param(xa_rev_prepend(t0, tail(stk)), tps)
         } else {
             xa_nt_chk_no_len_param(tail(stk), tps)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 89 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -768,10 +768,10 @@ def xa_ref_wr_wrap(expr, etype, cx, hs, nm):
             ("Contract violation: " + (hs + (" element written into " + (str(nm) + " failed refinement check"))))
         ]
 
-# Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-# `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-# binder in scope with a refined-element container type, so the written key and element are checked; every other
-# node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+# Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+# `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+# `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+# key and element are checked; every other node is returned unchanged.
 def xa_ref_wr_fix(node, env, cx):
     hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
     if (al_equal(hs, "funcall") and
@@ -783,46 +783,96 @@ def xa_ref_wr_fix(node, env, cx):
     else:
         return xa_ref_wr_fix_direct(node, env, cx)
 
-# `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
-# container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-# see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
-def xa_ref_wr_fix_direct(node, env, cx):
-    hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
-    n = (
-        xa_list_len(node)
-        if al_truthy(xa_str_in(hs, "vec-set", "put", "map-put", "pvec-set", "pvec-push", "map-merge"))
-        else 0
-    )
-    c = (nth(1, node) if (n > 2) else None)
+# Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+def xa_ref_wr_recv_parts(c, hs, env, cx):
     rc = xa_ref_wr_recv(c)
     ty = (
         xa_sb_get_val(xa_ref_low(rc), env)
         if (symbolp(rc) and (not (rc is None)) and (xa_sb_get_val(hs, env) is None))
         else None
     )
-    parts = (
-        None
-        if ((ty is None) or al_equal(ty, " ?sh"))
-        else xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx))
+    if ((ty is None) or al_equal(ty, " ?sh")):
+        return None
+    else:
+        return cons(rc, xa_ref_wr_parts(ty, nth(0, cx), nth(1, cx)))
+
+# Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+# refined binder of matching container kind `want` (`"vec"` or `"map"`).
+def xa_ref_wr_merge_fix(node, hs, want, env, cx):
+    a = nth(1, node)
+    b = nth(2, node)
+    pa = xa_ref_wr_recv_parts(a, hs, env, cx)
+    pb = xa_ref_wr_recv_parts(b, hs, env, cx)
+    a_ok = (
+        al_bool((not (pa is None))) and
+        (al_bool((not (tail(pa) is None))) and al_equal(nth(0, tail(pa)), want))
     )
-    kind = ("" if (parts is None) else nth(0, parts))
-    if (al_equal(n, 4) and al_equal(kind, "vec") and al_truthy(xa_str_in(hs, "vec-set", "put"))):
-        return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
-    elif (al_equal(n, 4) and al_equal(kind, "map") and al_truthy(xa_str_in(hs, "put", "map-put"))):
+    b_ok = (
+        al_bool((not (pb is None))) and
+        (al_bool((not (tail(pb) is None))) and al_equal(nth(0, tail(pb)), want))
+    )
+    if (al_truthy(a_ok) and al_truthy(b_ok)):
         return [
             head(node),
-            c,
-            xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
-            xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
+            xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)),
+            xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))
         ]
-    elif (al_equal(n, 4) and al_equal(kind, "pvec") and al_equal(hs, "pvec-set")):
-        return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
-    elif (al_equal(n, 3) and al_equal(kind, "pvec") and al_equal(hs, "pvec-push")):
-        return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
-    elif (al_equal(n, 3) and al_equal(kind, "map") and al_equal(hs, "map-merge")):
-        return [head(node), c, xa_ref_wr_wrap_all(nth(2, node), parts, cx, hs, rc)]
+    elif al_truthy(a_ok):
+        return [head(node), a, xa_ref_wr_wrap_all(b, tail(pa), cx, hs, head(pa))]
+    elif al_truthy(b_ok):
+        return [head(node), xa_ref_wr_wrap_all(a, tail(pb), cx, hs, head(pb)), b]
     else:
         return node
+
+# `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
+# container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
+# see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
+def xa_ref_wr_fix_direct(node, env, cx):
+    hs = (xa_ref_low(head(node)) if (pairp(node) and symbolp(head(node))) else "")
+    n = (
+        xa_list_len(node)
+        if al_truthy(xa_str_in(
+            hs,
+            "vec-set",
+            "vec-push",
+            "vec-append",
+            "put",
+            "map-put",
+            "pvec-set",
+            "pvec-push",
+            "map-merge"
+        ))
+        else 0
+    )
+    if (al_equal(n, 3) and al_equal(hs, "vec-append")):
+        return xa_ref_wr_merge_fix(node, hs, "vec", env, cx)
+    elif (al_equal(n, 3) and al_equal(hs, "map-merge")):
+        return xa_ref_wr_merge_fix(node, hs, "map", env, cx)
+    elif (n <= 2):
+        return node
+    else:
+        c = nth(1, node)
+        rp = xa_ref_wr_recv_parts(c, hs, env, cx)
+        rc = (None if (rp is None) else head(rp))
+        parts = (None if (rp is None) else tail(rp))
+        kind = ("" if (parts is None) else nth(0, parts))
+        if (al_equal(n, 4) and al_equal(kind, "vec") and al_truthy(xa_str_in(hs, "vec-set", "put"))):
+            return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+        elif (al_equal(n, 3) and al_equal(kind, "vec") and al_equal(hs, "vec-push")):
+            return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+        elif (al_equal(n, 4) and al_equal(kind, "map") and al_truthy(xa_str_in(hs, "put", "map-put"))):
+            return [
+                head(node),
+                c,
+                xa_ref_wr_wrap(nth(2, node), nth(1, parts), cx, hs, rc),
+                xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)
+            ]
+        elif (al_equal(n, 4) and al_equal(kind, "pvec") and al_equal(hs, "pvec-set")):
+            return [head(node), c, nth(2, node), xa_ref_wr_wrap(nth(3, node), nth(2, parts), cx, hs, rc)]
+        elif (al_equal(n, 3) and al_equal(kind, "pvec") and al_equal(hs, "pvec-push")):
+            return [head(node), c, xa_ref_wr_wrap(nth(2, node), nth(2, parts), cx, hs, rc)]
+        else:
+            return node
 
 # Wraps a whole merged-in map `expr` in a `__xa_contract_check` of the refined map's all-entries predicate.
 def xa_ref_wr_wrap_all(expr, parts, cx, hs, nm):

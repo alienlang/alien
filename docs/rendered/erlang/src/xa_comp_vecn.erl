@@ -497,7 +497,10 @@ xa_gtyp_unify_vn(T1, T2, Rem, Subst, N) ->
         end;
         false -> case al_truthy(xa_gtyp_vn_p(T1)) of
             true -> case (T2 =:= al_nth(1, T1)) of
-                true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                true -> case al_null(xa_gtyp_eff_claim_neg_p(al_nth(2, T1), Subst)) of
+                    true -> xa_gtyp_unify_loop_n(Rem, Subst, N);
+                    false -> al_cons(nil, Subst)
+                end;
                 false -> case ((al_nth(1, T1) =:= "vec") andalso
                     (is_list(T2) andalso T2 =/= []) andalso
                     (al_car(T2) =:= "g") andalso

@@ -1234,14 +1234,14 @@ func xaGtrecReadType(f any) any {
 }
 
 // Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-func xaGtrecJoinAll(fields any, acc any, dyn any) any {
+func xaGtrecJoinAll(fields any, acc any, dyn any, strictP any) any {
 	if (fields == nil) {
 		return alCons(func() any { if alEq(acc, alSym("none")) { return "nil" }; return acc }(), dyn)
 	} else if alEq(acc, alSym("none")) {
-		return xaGtrecJoinAll(alTail(fields), nth(2, alHead(fields)), dyn)
+		return xaGtrecJoinAll(alTail(fields), nth(2, alHead(fields)), dyn, strictP)
 	} else {
-		jr := xaGtypJoin2Strict(acc, nth(2, alHead(fields)), dyn, nil)
-		return xaGtrecJoinAll(alTail(fields), alHead(jr), alTail(jr))
+		jr := xaGtypJoin2Strict(acc, nth(2, alHead(fields)), dyn, strictP)
+		return xaGtrecJoinAll(alTail(fields), alHead(jr), alTail(jr), strictP)
 	}
 }
 
@@ -1307,7 +1307,7 @@ func xaGtrecOpGet(fv any, kt any, state any, dyn any) any {
 	} else if alTruthy(xaGtrecFOpen(fv)) {
 		return alCons(nil, dyn)
 	} else {
-		jr := xaGtrecJoinAll(fs, alSym("none"), dyn)
+		jr := xaGtrecJoinAll(fs, alSym("none"), dyn, alVecRef(state, 10))
 		return alCons(xaGtypMkOpt(alHead(jr)), alTail(jr))
 	}
 }
@@ -1343,13 +1343,14 @@ func xaGtrecOpGetOr(fv any, kt any, dt any, state any, dyn any) any {
 	k := xaGtrecKeyLit(kt, alHead(dyn))
 	fs := xaGtrecFFields(fv)
 	dd := xaGtypDeref(dt, alHead(dyn))
-	if ((k == nil) && alTruthy(xaGtrecFOpen(fv)) && alTruthy(alVecRef(state, 10))) {
+	sp := alVecRef(state, 10)
+	if ((k == nil) && alTruthy(xaGtrecFOpen(fv)) && alTruthy(sp)) {
 		return xaGtrecErr(state, "dynamic-key read of an open record is any, rejected under --strict-types")
 	} else if (k == nil) {
 		if alTruthy(xaGtrecFOpen(fv)) {
 			return alCons(nil, dyn)
 		} else {
-			return xaGtrecJoinAll(fs, dt, dyn)
+			return xaGtrecJoinAll(fs, dt, dyn, sp)
 		}
 	} else if (xaGtrecField(fs, k) == nil) {
 		if alTruthy(xaGtrecFRigidP(fv)) {
@@ -1362,9 +1363,9 @@ func xaGtrecOpGetOr(fv any, kt any, dt any, state any, dyn any) any {
 		ft := nth(2, f)
 		fit := func() any { if alEqual(dd, "nil") { return dyn }; return xaGtrecFits(dt, ft, dyn) }()
 		if ((nth(1, f) == nil) && alTruthy(xaGtypJaWashP(dt, ft, alHead(dyn)))) {
-			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
 		} else if ((fit == nil) && (xaGtrecFRigidP(fv) == nil) && (xaGtypEffCastBadP(ft, alHead(dyn)) == nil)) {
-			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, nil)
+			return xaGtypJoin2Strict(xaGtrecReadType(f), dt, dyn, sp)
 		} else if (fit == nil) {
 			return xaGtrecErr(
 				state,
@@ -1406,12 +1407,12 @@ func xaGtrecPutRigidKeys(ks any, fv any, vt any, state any, dyn any) any {
 }
 
 // Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-func xaGtrecWidenMap(fs any, kt any, vt any, dyn any) any {
+func xaGtrecWidenMap(fs any, kt any, vt any, dyn any, strictP any) any {
 	if alTruthy(xaGtrecNegClaimP(fs, alHead(dyn))) {
 		panic("Type error: a record whose fields make a negative effect claim cannot widen to a map")
 	} else {
-		jk := xaGtypJoin2Strict(kt, "sym", dyn, nil)
-		jv := func() any { if alEq(vt, alSym("none")) { return xaGtrecJoinAll(fs, alSym("none"), alTail(jk)) }; return xaGtrecJoinAll(fs, vt, alTail(jk)) }()
+		jk := xaGtypJoin2Strict(kt, "sym", dyn, strictP)
+		jv := func() any { if alEq(vt, alSym("none")) { return xaGtrecJoinAll(fs, alSym("none"), alTail(jk), strictP) }; return xaGtrecJoinAll(fs, vt, alTail(jk), strictP) }()
 		return alCons([]any{"g", "map", []any{alHead(jk), alHead(jv)}}, alTail(jv))
 	}
 }
@@ -1439,7 +1440,7 @@ func xaGtrecOpPut(t0 any, fv any, kt any, vt any, state any, dyn any) any {
 			nth(3, fv),
 		), dyn)
 	} else {
-		return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn)
+		return xaGtrecWidenMap(xaGtrecFFields(fv), kt, pv, dyn, alVecRef(state, 10))
 	}
 }
 
@@ -1455,7 +1456,7 @@ func xaGtrecOpDel(t0 any, fv any, kt any, state any, dyn any) any {
 			alCat("del on a record needs a declared key, got ", xaGtypFmtEval(kt, alHead(dyn), nil)),
 		)
 	} else if (k == nil) {
-		return xaGtrecWidenMap(fs, kt, alSym("none"), dyn)
+		return xaGtrecWidenMap(fs, kt, alSym("none"), dyn, alVecRef(state, 10))
 	} else if ((f == nil) && alTruthy(xaGtrecFRigidP(fv))) {
 		return xaGtrecNoKey(state, k, fs)
 	} else if (f == nil) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -278,8 +278,81 @@ pub fn xa_gtyp_type_has_fn_p(t0: Val, subst: Val) -> Val {
     }
 }
 
-/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
-/// generic newtype application).
+/// True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
+pub fn xa_gtyp_nom_nt_p(t0: Val, st0: Val) -> Val {
+    let tbl = (if st0.is_none() { None } else { xa_sb_get_val(" ?ntnoms", st0) });
+    if (!tbl.is_none()) {
+        {
+            let nm = xa_gtyp_claim_nom_name(t0);
+            ((!nm.is_none()) && (!tbl.get(nm).is_none()))
+        }
+    } else {
+        None
+    }
+}
+
+/// `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
+pub fn xa_gtyp_with_nt_noms(keys: Val, st0: Val) -> Val {
+    if xa_nte_needed_p(st0).is_none() {
+        st0
+    } else {
+        let tbl = xa_gtyp_nt_noms(keys, st0);
+        if tbl.is_none() {
+            st0
+        } else {
+            map_put(st0, " ?ntnoms", tbl)
+        }
+    }
+}
+
+/// Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
+pub fn xa_gtyp_nt_noms(keys: Val, st0: Val) -> Val {
+    let decls = xa_gtyp_claim_decls(keys, st0, None);
+    if decls.is_none() {
+        None
+    } else {
+        xa_gtyp_nt_fix(decls, None, st0)
+    }
+}
+
+/// Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
+pub fn xa_gtyp_nt_fix(decls: Val, tbl: Val, st0: Val) -> Val {
+    let r = xa_gtyp_nt_pass(decls, tbl, st0, None, None);
+    if al_truthy(&(nth(0, r))) {
+        xa_gtyp_nt_fix(nth(2, r), nth(1, r), st0)
+    } else {
+        tbl
+    }
+}
+
+/// One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
+pub fn xa_gtyp_nt_pass(decls: Val, tbl: Val, st0: Val, moved: Val, pend: Val) -> Val {
+    if decls.is_none() {
+        vec![moved, tbl, pend]
+    } else {
+        let d = head(decls);
+        let st1 = (if tbl.is_none() { st0 } else { map_put(st0, " ?ntnoms", tbl) });
+        if al_truthy(&(xa_gtyp_any_nt_p(tail(d), st1))) {
+            xa_gtyp_nt_pass(tail(decls), xa_avl_put(head(d), true, tbl), st0, true, pend)
+        } else {
+            xa_gtyp_nt_pass(tail(decls), tbl, st0, moved, cons(d, pend))
+        }
+    }
+}
+
+/// True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
+pub fn xa_gtyp_any_nt_p(ts: Val, st0: Val) -> Val {
+    if ts.is_none() {
+        None
+    } else if al_truthy(&(xa_gtyp_type_has_nt_p(head(ts), st0, None))) {
+        true
+    } else {
+        xa_gtyp_any_nt_p(tail(ts), st0)
+    }
+}
+
+/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+/// generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
 pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
     if stk.is_none() {
         None
@@ -289,7 +362,7 @@ pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
         if d.is_none() {
             xa_gtyp_type_has_nt_loop(rem, st0, subst)
         } else if stringp(d) {
-            if al_truthy(&(xa_nt_code_p(d))) {
+            if (al_truthy(&(xa_nt_code_p(d))) || al_truthy(&(xa_gtyp_nom_nt_p(d, st0)))) {
                 true
             } else {
                 xa_gtyp_type_has_nt_loop(rem, st0, subst)
@@ -297,7 +370,8 @@ pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
         } else if (!pairp(d)) {
             xa_gtyp_type_has_nt_loop(rem, st0, subst)
         } else if ((head(d) == "g") || (head(d) == "m")) {
-            if (stringp(nth(1, d)) && (!(xa_nt_rep(nth(1, d), st0)).is_none())) {
+            if ((stringp(nth(1, d)) && (!(xa_nt_rep(nth(1, d), st0)).is_none())) ||
+                al_truthy(&(xa_gtyp_nom_nt_p(d, st0)))) {
                 true
             } else {
                 let s1 = xa_rev_prepend(nth(2, d), rem);
@@ -326,7 +400,8 @@ pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
     }
 }
 
-/// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+/// True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+/// declared fields; O(1) nil when the module declares no newtypes).
 pub fn xa_gtyp_type_has_nt_p(t0: Val, st0: Val, subst: Val) -> Val {
     if xa_nte_needed_p(st0).is_none() {
         None
@@ -335,7 +410,7 @@ pub fn xa_gtyp_type_has_nt_p(t0: Val, st0: Val, subst: Val) -> Val {
         if d.is_none() {
             None
         } else if stringp(d) {
-            xa_nt_code_p(d)
+            al_or(xa_nt_code_p(d), || xa_gtyp_nom_nt_p(d, st0))
         } else if (!pairp(d)) {
             None
         } else {

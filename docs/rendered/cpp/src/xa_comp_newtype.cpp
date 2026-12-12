@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -935,19 +935,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+/// Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 [[nodiscard]] AlVal xa_nt_len_slot(auto t0) {
   const auto hn0 = xa_nt_head_name(t0);
   const auto hn = al_if((al_is_str(hn0) && (al_len(hn0) > int64_t{1}) && al_equal(al_at_c<0>(hn0), int64_t{33})), [&]() { return al_sub(hn0, int64_t{1}, al_len(hn0)); }, [&]() { return hn0; });
   if (al_is_null(hn)) {
     return nullptr;
-  } else if (al_equal(hn, "vec") && al_equal(xa_list_len(t0), int64_t{3})) {
+  } else if (al_truthy(xa_str_in(hn, "vec", "vector")) && al_equal(xa_list_len(t0), int64_t{3})) {
     return al_nth(int64_t{2}, t0);
   } else if (al_truthy(xa_str_in(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
     al_equal(xa_list_len(t0), int64_t{2})) {
     return al_nth(int64_t{1}, t0);
   } else {
     return nullptr;
+  }
+}
+
+/// Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+[[nodiscard]] AlVal xa_nt_chk_len_expr(auto stk, auto tps) {
+  if (al_is_null(stk)) {
+    return true;
+  } else {
+    const auto e = al_head(stk);
+    if (al_is_sym(e) &&
+      (!al_is_null(e)) &&
+      al_truthy(al_member(al_string_downcase(al_str(e)), tps))) {
+      return xa_nt_err(al_cat("length parameter ", al_cat(al_format_sexp(e), " is not supported in a newtype header")));
+    } else if (al_is_pair(e)) {
+      return xa_nt_chk_len_expr(al_cons(al_head(e), al_cons(al_tail(e), al_tail(stk))), tps);
+    } else {
+      return xa_nt_chk_len_expr(al_tail(stk), tps);
+    }
   }
 }
 
@@ -958,11 +976,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto t0 = al_head(stk);
     const auto ls = xa_nt_len_slot(t0);
-    if (al_is_sym(ls) &&
-      (!al_is_null(ls)) &&
-      al_truthy(al_member(al_string_downcase(al_str(ls)), tps))) {
-      return xa_nt_err(al_cat("length parameter ", al_cat(al_format_sexp(ls), " is not supported in a newtype header")));
-    } else if (al_is_pair(t0) && al_truthy(xa_proper_list_p(t0))) {
+    [[maybe_unused]] const auto _l = al_if(al_is_null(ls), [&]() { return true; }, [&]() { return xa_nt_chk_len_expr(al_list(ls), tps); });
+    if (al_is_pair(t0) && al_truthy(xa_proper_list_p(t0))) {
       return xa_nt_chk_no_len_param(xa_rev_prepend(t0, al_tail(stk)), tps);
     } else {
       return xa_nt_chk_no_len_param(al_tail(stk), tps);
