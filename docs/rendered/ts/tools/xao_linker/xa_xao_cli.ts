@@ -3374,7 +3374,10 @@ export function xalRunSelfTestAll(comp: string): unknown {
       xalStNameEscape(),
       () => al_or(
         xalStCacheChecks(),
-        () => al_or(xalStA64Tests(), () => al_or(xalStDbgParity(), () => xalStCgroupWorkers()))
+        () => al_or(
+          xalStA64Tests(),
+          () => al_or(xalStDbgParity(), () => al_or(xalStCgroupWorkers(), () => xalStCompErrOrder()))
+        )
       )
     )
   );

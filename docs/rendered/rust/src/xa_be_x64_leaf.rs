@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4768,6 +4768,16 @@ pub fn xa_be_x64_fpx_preconds(rt_mod: Val) -> Val {
     p
 }
 
+/// Re-coalesce newly split block fragments `cur` back to `prev` so no alloc-batch span crosses an FPX split/call.
+// local
+fn xa_be_x64_fpx_fix_batches(cur: Val, prev: Val, acc: Val) -> Val {
+    if al_eq(cur, prev) {
+        xa_rev_prepend(acc, prev)
+    } else {
+        xa_be_x64_fpx_fix_batches(tail(cur), prev, cons(head(xa_air_opt_l_coalesce_blk(head(cur))), acc))
+    }
+}
+
 /// Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 // local
 fn xa_be_x64_fpx_rewrite_blocks(bs: Val, b: Val, fn_: Val, flags: Val, n: Val, rev: Val) -> Val {
@@ -4777,7 +4787,15 @@ fn xa_be_x64_fpx_rewrite_blocks(bs: Val, b: Val, fn_: Val, flags: Val, n: Val, r
         let blk = xa_air_v_blk_at(bs, b);
         let is = xa_air_blk_insts(blk);
         let r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is), fn_, blk, flags, n, None, rev);
-        xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn_, flags, al_at(r, 0), al_at(r, 1))
+        let rev1 = al_at(r, 1);
+        let rev2 = if (pairp(rev1) &&
+                (!(al_eq(tail(rev1), rev))) &&
+                al_truthy(&(xa_air_opt_l_has_batch_attr_p(is, 0, is.len())))) {
+            xa_be_x64_fpx_fix_batches(rev1, rev, None)
+        } else {
+            rev1
+        };
+        xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn_, flags, al_at(r, 0), rev2)
     }
 }
 
