@@ -4724,6 +4724,7 @@ private fun xaAirRaLxRefillLoop(pairs: Any?, cx: Any?, locMap: Any?, occ: Any?, 
             val fi = xaAirRaLxCandIdx(iv[6], cx[5], elig1)
             val tl = if (iv[7] == null) null else locMap[iv[7]]
             val ti = if (stringp(tl)) xaAirRaLxCandIdx(tl, cx[5], elig1) else -1L
+            val pi = if (elig1 == 0L) -1L else xaAirRaLxPartnerW(iv, elig1, occ, rs, s, 0L, locMap, cx[5], cx)
             val r0 = run {
                 when {
                     (fi >= 0L && (xaAirRaLxFitsAllP(occ[fi.toInt()], rs)) != null) -> {
@@ -4731,6 +4732,9 @@ private fun xaAirRaLxRefillLoop(pairs: Any?, cx: Any?, locMap: Any?, occ: Any?, 
                     }
                     (ti >= 0L && (xaAirRaLxFitsAllP(occ[ti.toInt()], rs)) != null) -> {
                         ti
+                    }
+                    pi >= 0L -> {
+                        pi
                     }
                     !(elig1 == 0L) -> {
                         xaAirRaLxRefillPick(cands, elig1, occ, rs)
@@ -5146,13 +5150,21 @@ fun xaAirRaDensityLen(w: Long, rlen: Long): Long {
 }
 
 // Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+// too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+// density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 fun xaAirRaEvictOneW(ent: Any?, s: Long, hotEnd: Long, ivLen: Long, ivD: Long, ivW: Long, weightM: Any?): Long {
     val other = ent.second.second
     val w = xaAirRaIvWeight(other[0], weightM)
     val olen = xaAirRaRangesLenHot(ent.second.first, s, hotEnd)
     val ow = xaAirRaDensityLen(w, olen)
     when {
+        (w < 100L &&
+            ivW >= 100L &&
+            xaAirRaRepKind(other[1]) == "raw-int" &&
+            !(other[1] == "ptr") &&
+            !(other.size > 4L && other[4] != null)) -> {
+            return ow
+        }
         (w < ivW && (ow < ivD || (olen >= ivLen && ow <= ivD))) -> {
             return ow
         }

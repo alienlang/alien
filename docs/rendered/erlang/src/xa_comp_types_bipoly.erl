@@ -1649,7 +1649,10 @@ xa_gtyp_mk_nils(N, Acc) ->
 xa_gtyp_bi_ret_type(Hn, Argc) ->
     case ((Argc =:= 3) andalso (Hn =:= "ffi-f64-dot-norm-ptr")) of
         true -> ["values", ["f64", "f64"], true];
-        false -> xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc))
+        false -> case ((Argc =:= 2) andalso (Hn =:= "mod")) of
+            true -> "int";
+            false -> xa_gtyp_norm_base(xa_typ_builtin_ret(Hn, Argc))
+        end
     end.
 
 %% Collects expected normalized parameter types for a fixed-arity builtin used as a first-class value.

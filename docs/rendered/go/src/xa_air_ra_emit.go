@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -377,8 +377,7 @@ func xaAirRaFastScanInsts(minsts any, i any, n any, blkStart any, bid any, idMap
 		astkNext := func() any {
 			if alTruthy(aenterP) {
 				rid0 := alGet(idMap, xaAirRaArenaIdKey(bid, i))
-				rid := func() any { if (rid0 == nil) { return 1 }; return rid0 }()
-				return alCons(rid, astkAfterExit)
+				return alCons(func() any { if (rid0 == nil) { return 1 }; return rid0 }(), astkAfterExit)
 			} else {
 				return astkAfterExit
 			}
@@ -1078,37 +1077,54 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 	}
 }
 
-// Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
-func xaAirRaChkBucketSorted(sortedIvs any, prevIv any, loc any, adjM any, ccm any, errs any) any {
+// Filters `act` down to intervals still unexpired at `s` (`end >= s`, order unimportant for set-wise checks).
+// local
+func xaAirRaChkActLive(act any, s int64, acc any) any {
+	if (act == nil) {
+		return acc
+	} else if (alVecRef(alHead(act), 3) >= s) {
+		return xaAirRaChkActLive(alTail(act), s, alCons(alHead(act), acc))
+	} else {
+		return xaAirRaChkActLive(alTail(act), s, acc)
+	}
+}
+
+// Checks `cur` (ranges `crs`) against every unexpired interval in `act` for exact range overlap on `loc`.
+// local
+func xaAirRaChkActErrs(act any, cur any, crs any, loc any, adjM any, ccm any, errs any) any {
+	if (act == nil) {
+		return errs
+	} else {
+		p := alHead(act)
+		ov := alAnd(
+			xaAirRaRangesMeetP(xaAirRaIvRanges(p), crs),
+			func() any {
+				return ((!((alVecRef(cur, 2) == alVecRef(p, 3)) && alHas(adjM, alCons(alVecRef(cur, 0), alVecRef(p, 0))))) &&
+					(!((!(ccm == nil)) &&
+						(xaAirRaChkCls(alVecRef(cur, 0), ccm) == xaAirRaChkCls(alVecRef(p, 0), ccm)))))
+			},
+		)
+		return xaAirRaChkActErrs(
+			alTail(act),
+			cur,
+			crs,
+			loc,
+			adjM,
+			ccm,
+			func() any { if alTruthy(ov) { return alCons(alCat("overlap at loc ", alCat(formatSexp(loc), alCat(" between vregs ", alCat(alStr(alVecRef(p, 0)), alCat(" and ", alStr(alVecRef(cur, 0))))))), errs) }; return errs }(),
+		)
+	}
+}
+
+// Checks a location's start-sorted interval list for exact live-range overlaps (tolerating edge-copy touches and copy classes).
+func xaAirRaChkBucketSorted(sortedIvs any, act any, loc any, adjM any, ccm any, errs any) any {
 	if (sortedIvs == nil) {
 		return errs
 	} else {
 		cur := alHead(sortedIvs)
-		if ((!(prevIv == nil)) &&
-			(alVecRef(cur, 2) <= alVecRef(prevIv, 3)) &&
-			(!((alVecRef(cur, 2) == alVecRef(prevIv, 3)) &&
-				alHas(adjM, alCons(alVecRef(cur, 0), alVecRef(prevIv, 0))))) &&
-			(!((!(ccm == nil)) &&
-				(xaAirRaChkCls(alVecRef(cur, 0), ccm) == xaAirRaChkCls(alVecRef(prevIv, 0), ccm))))) {
-			return xaAirRaChkBucketSorted(
-				alTail(sortedIvs),
-				func() any { if (alVecRef(cur, 3) >= alVecRef(prevIv, 3)) { return cur }; return prevIv }(),
-				loc,
-				adjM,
-				ccm,
-				alCons(alCat("overlap at loc ", alCat(formatSexp(loc), alCat(" between vregs ", alCat(alStr(alVecRef(prevIv, 0)), alCat(" and ", alStr(alVecRef(cur, 0))))))), errs),
-			)
-		} else {
-			return xaAirRaChkBucketSorted(
-				alTail(sortedIvs),
-				func() any { if ((prevIv == nil) || (alVecRef(cur, 3) >= alVecRef(prevIv, 3))) { return cur }; return prevIv }(),
-				loc,
-				adjM,
-				ccm,
-				errs,
-			)
-		}
+		act1 := xaAirRaChkActLive(act, alVecRef(cur, 2), nil)
+		errs1 := xaAirRaChkActErrs(act1, cur, xaAirRaIvRanges(cur), loc, adjM, ccm, errs)
+		return xaAirRaChkBucketSorted(alTail(sortedIvs), alCons(cur, act1), loc, adjM, ccm, errs1)
 	}
 }
 
@@ -1150,10 +1166,14 @@ func xaAirRaChkAllBuckets(keys any, buckets any, adjM any, ccm any, errs any) an
 		return errs
 	} else {
 		loc := alHead(keys)
-		ivs := alGet(buckets, loc)
-		sorted := xaAirRaSort(ivs, alSym("iv-start"))
-		errs1 := xaAirRaChkBucketSorted(sorted, nil, loc, adjM, ccm, errs)
-		return xaAirRaChkAllBuckets(alTail(keys), buckets, adjM, ccm, errs1)
+		sorted := xaAirRaSort(alGet(buckets, loc), alSym("iv-start"))
+		return xaAirRaChkAllBuckets(
+			alTail(keys),
+			buckets,
+			adjM,
+			ccm,
+			xaAirRaChkBucketSorted(sorted, nil, loc, adjM, ccm, errs),
+		)
 	}
 }
 
@@ -5746,61 +5766,102 @@ func xaAirRaRecoalHasRegP(ps any, regS any, locMap any) any {
 	}
 }
 
-// First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+// Looks up total edge weight of register index `r` in `(idx . w)` list `ws` (0 if absent).
 // local
-func xaAirRaRecoalPick(ps any, cur int64, elig any, occ any, rs any, softv any, vid int64, locMap any, idxM any) any {
-	if (ps == nil) {
-		return -1
+func xaAirRaRecoalRegW(ws any, r int64) int64 {
+	if (ws == nil) {
+		return 0
+	} else if (alHead(alHead(ws)) == r) {
+		return alTail(alHead(ws))
 	} else {
-		l := alGet(locMap, alHead(ps))
-		r := func() any { if stringp(l) { return alGet(idxM, l) }; return nil }()
-		if ((!(r == nil)) &&
-			(!(r == cur)) &&
-			(!((elig & alWrap(alShl(1, r))) == 0)) &&
+		return xaAirRaRecoalRegW(alTail(ws), r)
+	}
+}
+
+// Picks the heaviest register `r != cur` from `(idx . w)` list `ws` beating `best-w` that fits `rs` without soft hit.
+// local
+func xaAirRaRecoalBest(ws any, cur int64, occ any, rs any, softv any, vid int64, best int64, bestW int64) int64 {
+	if (ws == nil) {
+		return best
+	} else {
+		r := alHead(alHead(ws))
+		w := alTail(alHead(ws))
+		if ((!(r == cur)) &&
+			(w > bestW) &&
 			alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, r), rs)) &&
 			((softv == nil) ||
 				(alVecRef(softv, r) == nil) ||
 				(!(alTruthy(xaAirRaSoftHitP(alVecRef(softv, r), vid, rs)))))) {
-			return r
+			return xaAirRaRecoalBest(alTail(ws), cur, occ, rs, softv, vid, r, w)
 		} else {
-			return xaAirRaRecoalPick(alTail(ps), cur, elig, occ, rs, softv, vid, locMap, idxM)
+			return xaAirRaRecoalBest(alTail(ws), cur, occ, rs, softv, vid, best, bestW)
 		}
 	}
 }
 
-// Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
-// freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+// Post-scan weighted edge-copy re-coalescing: moves non-fixed intervals (whose tie hints are unsatisfied and have no
+// coalesced tie-child) into an already-used `ein`/`eout` partner register strictly increasing total coalesced edge weight.
 func xaAirRaLxRecoalLoop(ivs any, cx any, locMap any, occ any, used int64) any {
 	if (ivs == nil) {
 		return locMap
 	} else {
 		iv := alHead(ivs)
 		vid := alVecRef(iv, 0)
+		ein := xaAirRaIvEin(iv)
 		eout := xaAirRaIvEout(iv)
+		ecw := func() any { if (alLen(cx) > 14) { return alVecRef(cx, 14) }; return nil }()
 		curS := func() any {
-			if ((!(eout == nil)) &&
+			if ((!(ecw == nil)) &&
+				((!(ein == nil)) || (!(eout == nil))) &&
 				(alVecRef(iv, 2) >= 0) &&
 				(alVecRef(iv, 6) == nil) &&
-				(alVecRef(iv, 7) == nil) &&
-				(xaAirRaIvTied2(iv) == nil) &&
-				(xaAirRaIvCroot(iv) == nil) &&
-				(!(alHas(alVecRef(cx, 13), vid)))) {
+				(xaAirRaIvCroot(iv) == nil)) {
 				return alGet(locMap, vid)
 			} else {
 				return nil
 			}
 		}()
+		t0 := alVecRef(iv, 7)
+		t2 := xaAirRaIvTied2(iv)
 		if ((!stringp(curS)) ||
-			alTruthy(xaAirRaRecoalHasRegP(xaAirRaIvEin(iv), curS, locMap)) ||
-			alTruthy(xaAirRaRecoalHasRegP(eout, curS, locMap)) ||
+			((!(t0 == nil)) && alEqual(alGet(locMap, t0), curS)) ||
+			((!(t2 == nil)) && alEqual(alGet(locMap, t2), curS)) ||
 			((alLen(cx) > 16) && alTruthy(xaAirRaRecoalHasRegP(alGet(alVecRef(cx, 16), vid), curS, locMap)))) {
 			return xaAirRaLxRecoalLoop(alTail(ivs), cx, locMap, occ, used)
 		} else {
 			code := xaAirRaLxCandCode(iv, alVecRef(cx, 3))
 			cur := alGet(alVecRef(cx, 5), curS)
+			pmask := alVecRef(cx, 7)
+			cmask := func() any {
+				if (code == nil) {
+					return 0
+				} else if ((code == 1) && alHas(alVecRef(cx, 13), xaAirRaIvClass(iv))) {
+					return xaAirRaBmAndnot(alVecRef(pmask, 1), alVecRef(pmask, 0))
+				} else {
+					return alVecRef(pmask, code)
+				}
+			}()
+			elig := func() any { if ((code == nil) || (cur == nil)) { return 0 }; return (xaAirRaBmAndnot(cmask, xaAirRaLxClobMask(iv, cx)) & used) }()
 			rs := xaAirRaIvRanges(iv)
-			elig := func() any { if ((code == nil) || (cur == nil)) { return 0 }; return (xaAirRaBmAndnot(alVecRef(alVecRef(cx, 7), code), xaAirRaLxClobMask(iv, cx)) & used) }()
-			r := func() any { if (elig == 0) { return -1 }; return xaAirRaRecoalPick(eout, cur, elig, occ, rs, alVecRef(cx, 11), vid, locMap, alVecRef(cx, 5)) }()
+			wmask := func() any { if (elig == 0) { return 0 }; return (elig | alWrap(alShl(1, cur))) }()
+			ws := func() any {
+				if (elig == 0) {
+					return nil
+				} else {
+					return xaAirRaPwAdd(
+						eout,
+						vid,
+						nil,
+						locMap,
+						alVecRef(cx, 5),
+						ecw,
+						wmask,
+						xaAirRaPwAdd(ein, vid, true, locMap, alVecRef(cx, 5), ecw, wmask, nil),
+					)
+				}
+			}()
+			cw := func() any { if (ws == nil) { return 0 }; return xaAirRaRecoalRegW(ws, cur) }()
+			r := func() any { if (ws == nil) { return -1 }; return xaAirRaRecoalBest(ws, cur, occ, rs, alVecRef(cx, 11), vid, -1, cw) }()
 			if (r < 0) {
 				return xaAirRaLxRecoalLoop(alTail(ivs), cx, locMap, occ, used)
 			} else {

@@ -4089,28 +4089,36 @@ pub fn xa_air_ra_lx_conflicts(occ: Val, rs: Val, s: i64, acc: Val) -> Val {
     }
 }
 
-/// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+/// Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
 // local
-fn xa_air_ra_evict_many_loop(occ: Val, rs: Val, s: i64, hot_end: i64, weight_m: Val, wsum: i64, lsum: i64, mend: i64) -> Val {
+fn xa_air_ra_evict_many_loop(occ: Val, rs: Val, s: i64, hot_end: i64, weight_m: Val, wsum: i64, lsum: i64, mend: i64, keep: Val) -> Val {
     if occ.is_none() {
-        vec![wsum, lsum, mend]
+        vec![wsum, lsum, mend, keep]
     } else if ((head(head(occ)) >= s) && al_truthy(&(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs)))) {
         let ent = head(occ);
         let other = tail(tail(ent));
         let w = xa_air_ra_iv_weight(other[0], weight_m);
         let rl = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end);
-        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)))
+        let k1 = if al_truthy(&(keep)) {
+            keep
+        } else {
+            al_or(
+                (if (other.len() > 4) { other[4] } else { None }),
+                || ((other[1] == "ptr") || (!(al_eq(xa_air_ra_rep_kind(other[1]), sym("raw-int")))))
+            )
+        };
+        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)), k1)
     } else {
-        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend)
+        xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend, keep)
     }
 }
 
 /// Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 pub fn xa_air_ra_evict_many(occ: Val, rs: Val, s: i64, hot_end: i64, iv_d: i64, iv_w: i64, weight_m: Val) -> Val {
-    let sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1);
+    let sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1, None);
     let ws = sm[0];
     let ow = xa_air_ra_density_len(ws, sm[1]);
-    if ((ws < iv_w) && (ow < iv_d)) {
+    if (((ws < 100) && (iv_w >= 100) && (!al_truthy(&(sm[3])))) || ((ws < iv_w) && (ow < iv_d))) {
         cons(ow, sm[2])
     } else {
         None

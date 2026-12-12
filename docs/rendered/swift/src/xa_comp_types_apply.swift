@@ -1485,6 +1485,8 @@ private func xaGtypApcvBiSlow(_ hn: Any?, _ args_orig: Any?, _ arg_vals: Any?, _
             } else if (xaStrIn(hn, "+", "-", "*", "/")) != nil {
                 let dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1)
                 return ((argc > 0 ? xaGtypNumResType(arg_vals, dyn2.0, "i64") : "i64"), dyn2)
+            } else if (hn == "mod" && argc == 2) {
+                return (xaGtypNumResType(arg_vals, dyn1.0, "i64"), dyn1)
             } else if (xaStrIn(hn, "<", "<=", ">", ">=", "=")) != nil {
                 let dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1)
                 return ("bool", dyn2)

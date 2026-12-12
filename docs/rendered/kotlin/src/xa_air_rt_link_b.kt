@@ -395,8 +395,8 @@ fun xaAirRtCompactObjAltsExt(uRefs: Any?, extraRoots: Any?, libP: Any?, hasFfi: 
             xaAppendFast(
                 listOf(
                     Pair("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
-                    Pair("rt_w2p_sbin_drop", "rt_lib_stop_threads_nopar"),
-                    Pair("rt_w2p_sbin_release_all_tc", "rt_lib_stop_threads_nopar"),
+                    Pair("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
+                    Pair("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
                     Pair("rt_w2p_sym_young_clear", "rt_lib_stop_threads_nopar")
                 ),
                 xaAppendFast(xaAirRtCompactNoparAlts(), a0)

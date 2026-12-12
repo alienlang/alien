@@ -1474,6 +1474,8 @@ fn xa_gtyp_apcv_bi_slow(hn: Val, args_orig: Val, arg_vals: Val, env: Val, state:
             } else if al_truthy(&(xa_str_in(hn, "+", "-", "*", "/"))) {
                 let dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1);
                 cons((if (argc > 0) { xa_gtyp_num_res_type(arg_vals, head(dyn2), "i64") } else { "i64" }), dyn2)
+            } else if ((hn == "mod") && (argc == 2)) {
+                cons(xa_gtyp_num_res_type(arg_vals, head(dyn1), "i64"), dyn1)
             } else if al_truthy(&(xa_str_in(hn, "<", "<=", ">", ">=", "="))) {
                 let dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1);
                 cons("bool", dyn2)

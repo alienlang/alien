@@ -157,12 +157,15 @@
                                            (s/contains (at ls 1) "(\"csp-vec-loop\" (x64 0 10 0 0 3 72 1020) (a64 0 0 0 0 0 80 0))"))
                                       "RA-stats: four-lane-mix (a64 0 loop-movs/spills), hot-cold-join & csp-vec-loop hold" (at ls 1))))))))))
 
-;; Direct RA unit tests for fused-b1 zeroing, pwf_ ordering, x86-64 const decay, and 32x/0.25x eviction bounds.
+;; Direct RA unit tests for fused-b1 zeroing, pwf_ ordering, x86-64 const decay, eviction bounds, and spill reuse.
 (def- check-ra-extra-units ((comp str)) -> i64 (!io !exec)
-  (let ((st (sh/exec-cmd (list comp "--call" "xa-air-ra-weight-evict-selftest") "")))
-    (ck (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "(t t t t t t t t t)"))
-        "RA-unit: fused-b1 zero, pwf_ order, x64 l.add const decay, and 32x/0.25x eviction bounds hold"
-        (at st 1))))
+  (let ((st (sh/exec-cmd (list comp "--call" "xa-air-ra-weight-evict-selftest") ""))
+        (sr (sh/exec-cmd (list comp "--call" "xa-air-ra-spill-reuse-selftest") "")))
+    (fx+ (ck (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "(t t t t t t t t t)"))
+             "RA-unit: fused-b1 zero, pwf_ order, x64 l.add const decay, and 32x/0.25x eviction bounds hold" (at st 1))
+         (ck (and (fx= (at sr 0) 0) (equal (s/trim (at sr 1)) "(t t t)"))
+             "RA-unit: hole-aware spill reuse, GC/raw isolation, copy-class hull guard & cold-vs-loop density hold"
+             (cat (at sr 1) (at sr 2))))))
 
 ;; Verifies AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
 (def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)

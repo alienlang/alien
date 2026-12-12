@@ -4470,7 +4470,12 @@ function xaAirRaLxRefillLoop(pairs, cx, locMap, occ, used, rem) {
       const fi = xaAirRaLxCandIdx(al_vec_ref(iv, 6n), al_vec_ref(cx, 5n), elig1);
       const tl = ((al_vec_ref(iv, 7n) === null) ? null : (locMap.get(al_vec_ref(iv, 7n)) ?? null));
       const ti = (stringp(tl) ? xaAirRaLxCandIdx(tl, al_vec_ref(cx, 5n), elig1) : -1n);
-      const r0 = (((fi >= 0n) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, fi), rs))) ? fi : (((ti >= 0n) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, ti), rs))) ? ti : ((!(elig1 === 0n)) ? xaAirRaLxRefillPick(cands, elig1, occ, rs) : -1n)));
+      const pi = (
+        (elig1 === 0n)
+          ? -1n
+          : xaAirRaLxPartnerW(iv, elig1, occ, rs, s, 0n, locMap, al_vec_ref(cx, 5n), cx)
+      );
+      const r0 = (((fi >= 0n) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, fi), rs))) ? fi : (((ti >= 0n) && al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, ti), rs))) ? ti : ((pi >= 0n) ? pi : ((!(elig1 === 0n)) ? xaAirRaLxRefillPick(cands, elig1, occ, rs) : -1n))));
       const r = (
         ((r0 < 0n) && (w >= 40n) && (!(elig === elig1)))
           ? xaAirRaLxRefillPick(cands, elig, occ, rs)
@@ -4892,7 +4897,8 @@ function xaAirRaDensityLen(w, rlen) {
 
 /**
  * Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
- * too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+ * too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+ * density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
  */
 /** @param {bigint} s @param {bigint} hotEnd @param {bigint} ivLen @param {bigint} ivD @param {bigint} ivW @returns {bigint} */
 function xaAirRaEvictOneW(ent, s, hotEnd, ivLen, ivD, ivW, weightM) {
@@ -4900,7 +4906,13 @@ function xaAirRaEvictOneW(ent, s, hotEnd, ivLen, ivD, ivW, weightM) {
   const w = xaAirRaIvWeight(al_vec_ref(other, 0n), weightM);
   const olen = xaAirRaRangesLenHot(head(tail(ent)), s, hotEnd);
   const ow = xaAirRaDensityLen(w, olen);
-  if (((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD))))) {
+  if (((w < 100n) &&
+    (ivW >= 100n) &&
+    al_eq(xaAirRaRepKind(al_vec_ref(other, 1n)), sym("raw-int")) &&
+    (!(al_equal(al_vec_ref(other, 1n), "ptr"))) &&
+    (!((al_len(other) > 4n) && al_truthy(al_vec_ref(other, 4n)))))) {
+    return ow;
+  } else if (((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD))))) {
     return ow;
   } else if (((w <= al_wrap((ivW * 2n))) && (olen >= al_wrap((ivLen * 32n))) && (al_wrap((ow * 4n)) < ivD))) {
     return ow;

@@ -1117,7 +1117,7 @@ xa_typ_eval_call(Hn0, Args, Env, Kstk, State) ->
                                                                                 false -> case ((Hn =:= "int") andalso (Argc =:= 1)) of
                                                                                     true -> xa_typ_eval(al_car(Args), Env, al_cons([8], Kstk), State);
                                                                                     false -> case ((Argc =:= 2) andalso
-                                                                                        ((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*") orelse (Hn =:= "/"))) of
+                                                                                        ((Hn =:= "+") orelse (Hn =:= "-") orelse (Hn =:= "*") orelse (Hn =:= "/") orelse (Hn =:= "mod"))) of
                                                                                         true -> xa_typ_eval(al_car(Args), Env, al_cons([9, al_nth(1, Args), Env], Kstk), State);
                                                                                         false -> case al_truthy(xa_vlu_bi_p(Hn, Argc)) of
                                                                                             true -> xa_typ_eval(

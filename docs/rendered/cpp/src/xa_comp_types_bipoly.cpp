@@ -2259,6 +2259,8 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_gtyp_bi_ret_type(auto hn, auto argc) {
   if (al_equal(argc, int64_t{3}) && al_equal(hn, "ffi-f64-dot-norm-ptr")) {
     return al_list("values", al_list("f64", "f64"), true);
+  } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "mod")) {
+    return "int";
   } else {
     return xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc));
   }

@@ -5086,11 +5086,14 @@ func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem
 			fi := xaAirRaLxCandIdx(alVecRef(iv, 6), alVecRef(cx, 5), elig1)
 			tl := func() any { if (alVecRef(iv, 7) == nil) { return nil }; return alGet(locMap, alVecRef(iv, 7)) }()
 			ti := func() any { if stringp(tl) { return xaAirRaLxCandIdx(tl, alVecRef(cx, 5), elig1) }; return -1 }()
+			pi := func() any { if (elig1 == 0) { return -1 }; return xaAirRaLxPartnerW(iv, elig1, occ, rs, s, 0, locMap, alVecRef(cx, 5), cx) }()
 			r0 := func() any {
 				if ((fi >= 0) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, fi), rs))) {
 					return fi
 				} else if ((ti >= 0) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, ti), rs))) {
 					return ti
+				} else if (pi >= 0) {
+					return pi
 				} else if (!(elig1 == 0)) {
 					return xaAirRaLxRefillPick(cands, elig1, occ, rs)
 				} else {
@@ -5586,13 +5589,20 @@ func xaAirRaDensityLen(w int64, rlen int64) int64 {
 }
 
 // Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+// too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+// density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 func xaAirRaEvictOneW(ent any, s int64, hotEnd int64, ivLen int64, ivD int64, ivW int64, weightM any) int64 {
 	other := alTail(alTail(ent))
 	w := xaAirRaIvWeight(alVecRef(other, 0), weightM)
 	olen := xaAirRaRangesLenHot(alHead(alTail(ent)), s, hotEnd)
 	ow := xaAirRaDensityLen(w, olen)
-	if ((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD)))) {
+	if ((w < 100) &&
+		(ivW >= 100) &&
+		alEq(xaAirRaRepKind(alVecRef(other, 1)), alSym("raw-int")) &&
+		(!(alEqual(alVecRef(other, 1), "ptr"))) &&
+		(!((alLen(other) > 4) && alTruthy(alVecRef(other, 4))))) {
+		return ow
+	} else if ((w < ivW) && ((ow < ivD) || ((olen >= ivLen) && (ow <= ivD)))) {
 		return ow
 	} else if ((w <= alWrap((ivW * 2))) && (olen >= alWrap((ivLen * 32))) && (alWrap((ow * 4)) < ivD)) {
 		return ow

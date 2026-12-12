@@ -3518,26 +3518,37 @@ def xa_air_ra_lx_conflicts(occ, rs, s: int, acc):
     else:
         return xa_air_ra_lx_conflicts(tail(occ), rs, s, acc)
 
-# Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+# Sums weight, hot active length from `s`, max span end, and `ptr`/safepoint-crossing flag across conflicts in `occ`.
 # local
-def xa_air_ra_evict_many_loop(occ, rs, s: int, hot_end: int, weight_m, wsum: int, lsum: int, mend: int):
+def xa_air_ra_evict_many_loop(occ, rs, s: int, hot_end: int, weight_m, wsum: int, lsum: int, mend: int, keep):
     if (occ is None):
-        return [wsum, lsum, mend]
+        return [wsum, lsum, mend, keep]
     elif ((head(head(occ)) >= s) and al_truthy(xa_air_ra_ranges_meet_p(head(tail(head(occ))), rs))):
         ent = head(occ)
         other = tail(tail(ent))
         w = xa_air_ra_iv_weight(other[0], weight_m)
         rl = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end)
-        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)))
+        k1 = (
+            keep
+            if al_truthy(keep)
+            else al_or(
+                (other[4] if (al_len(other) > 4) else None),
+                lambda: (
+                    al_equal(other[1], "ptr") or
+                    al_bool((not al_eq(xa_air_ra_rep_kind(other[1]), sym("raw-int"))))
+                )
+            )
+        )
+        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, al_wrap((wsum + w)), al_wrap((lsum + rl)), xa_air_ra_max2(mend, head(ent)), k1)
     else:
-        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend)
+        return xa_air_ra_evict_many_loop(tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend, keep)
 
 # Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
 def xa_air_ra_evict_many(occ, rs, s: int, hot_end: int, iv_d: int, iv_w: int, weight_m):
-    sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1)
+    sm = xa_air_ra_evict_many_loop(occ, rs, s, hot_end, weight_m, 0, 0, -1, None)
     ws = sm[0]
     ow = xa_air_ra_density_len(ws, sm[1])
-    if ((ws < iv_w) and (ow < iv_d)):
+    if (((ws < 100) and (iv_w >= 100) and (not al_truthy(sm[3]))) or ((ws < iv_w) and (ow < iv_d))):
         return cons(ow, sm[2])
     else:
         return None

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 262 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -130,13 +130,7 @@ pub fn xa_air_ra_parcopy_filter_self(copies: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let p = head(copies);
-        let d = head(p);
-        let s = tail(p);
-        if (d == s) {
-            xa_air_ra_parcopy_filter_self(tail(copies), acc)
-        } else {
-            xa_air_ra_parcopy_filter_self(tail(copies), cons(p, acc))
-        }
+        xa_air_ra_parcopy_filter_self(tail(copies), (if (head(p) == tail(p)) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -250,8 +244,7 @@ pub fn xa_air_ra_parcopy_src_counts(rem: Val, counts: Val) -> Val {
     } else {
         let s = tail(head(rem));
         let c0 = counts.get(s);
-        let c = (if c0.is_none() { 0 } else { c0 });
-        xa_air_ra_parcopy_src_counts(tail(rem), map_put(counts, s, al_wrap((c + 1))))
+        xa_air_ra_parcopy_src_counts(tail(rem), map_put(counts, s, al_wrap(((if c0.is_none() { 0 } else { c0 }) + 1))))
     }
 }
 
@@ -261,10 +254,8 @@ pub fn xa_air_ra_parcopy_find_ready(rem: Val, counts: Val, prev_rev: Val) -> Val
         None
     } else {
         let p = head(rem);
-        let d = head(p);
-        let c0 = counts.get(d);
-        let c = (if c0.is_none() { 0 } else { c0 });
-        if (c == 0) {
+        let c0 = counts.get(head(p));
+        if ((if c0.is_none() { 0 } else { c0 }) == 0) {
             cons(p, xa_rev_prepend(prev_rev, tail(rem)))
         } else {
             xa_air_ra_parcopy_find_ready(tail(rem), counts, cons(p, prev_rev))
@@ -315,11 +306,7 @@ pub fn xa_air_ra_parcopy_rewrite_src(rem: Val, old_src: Val, new_src: Val, acc: 
         reverse(acc)
     } else {
         let p = head(rem);
-        if (tail(p) == old_src) {
-            xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(cons(head(p), new_src), acc))
-        } else {
-            xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons(p, acc))
-        }
+        xa_air_ra_parcopy_rewrite_src(tail(rem), old_src, new_src, cons((if (tail(p) == old_src) { cons(head(p), new_src) } else { p }), acc))
     }
 }
 
@@ -1065,29 +1052,147 @@ pub fn xa_air_ra_lx_pick_free(cands: Val, active: Val, rs: Val, s: Val, cm: Val,
     }
 }
 
-/// Moves stack slots whose active intervals ended strictly before `s` from the active min-heap to the free-slot heap.
-pub fn xa_air_ra_expire_slots(act_heap: Val, free_heap: Val, s: Val) -> Val {
-    if (act_heap.is_none() || (xa_air_ra_heap_min_key(act_heap) >= s)) {
-        cons(act_heap, free_heap)
+/// Lazy-deletion expiration for a hole-aware spill bank `#(act free nx end-m occ-m arid-m)`: moves slots whose
+/// current `end-m` ended strictly before `s` to `free` (marking `end-m = -2` and clearing `occ-m`/`arid-m`).
+// local
+fn xa_air_ra_sb_expire(act: Val, free: Val, nx: i64, end_m: Val, occ_m: Val, arid_m: Val, s: i64) -> Val {
+    if (act.is_none() || (xa_air_ra_heap_min_key(act) >= s)) {
+        vec![act, free, nx, end_m, occ_m, arid_m]
     } else {
-        let slot = xa_air_ra_heap_min_val(act_heap);
-        xa_air_ra_expire_slots(xa_air_ra_heap_pop(act_heap), xa_air_ra_heap_push(free_heap, slot, slot), s)
+        let k = xa_air_ra_heap_min_key(act);
+        let slot = xa_air_ra_heap_min_val(act);
+        let act1 = xa_air_ra_heap_pop(act);
+        let cur = end_m.get(slot);
+        if (numberp(cur) && (cur == k)) {
+            xa_air_ra_sb_expire(act1, xa_air_ra_heap_push(free, slot, slot), nx, map_put(end_m, slot, -2), map_del(occ_m, slot), map_del(arid_m, slot), s)
+        } else {
+            xa_air_ra_sb_expire(act1, free, nx, end_m, occ_m, arid_m, s)
+        }
     }
 }
 
-/// Allocates the lowest-indexed recycled stack slot available at `s`, or allocates a fresh slot index.
-pub fn xa_air_ra_alloc_slot(act_heap: Val, free_heap: Val, next_idx: Val, s: Val, e: Val) -> Val {
-    let exp = xa_air_ra_expire_slots(act_heap, free_heap, s);
-    let act1 = head(exp);
-    let free1 = tail(exp);
-    if (!free1.is_none()) {
-        let slot = xa_air_ra_heap_min_val(free1);
-        let free2 = xa_air_ra_heap_pop(free1);
-        let act2 = xa_air_ra_heap_push(act1, e, slot);
-        vec![slot, act2, free2, next_idx]
+/// Pops the lowest-index still-free (`end-m == -2`) slot from `free`, skipping entries already taken by coalescing.
+// local
+fn xa_air_ra_sb_pop_free(free: Val, end_m: Val) -> Val {
+    if free.is_none() {
+        cons(-1, None)
     } else {
-        let act2 = xa_air_ra_heap_push(act1, e, next_idx);
-        vec![next_idx, act2, free1, al_wrap((next_idx + 1))]
+        let slot = xa_air_ra_heap_min_val(free);
+        let f1 = xa_air_ra_heap_pop(free);
+        if (end_m.get(slot) == -2) {
+            cons(slot, f1)
+        } else {
+            xa_air_ra_sb_pop_free(f1, end_m)
+        }
+    }
+}
+
+/// Commits spilled interval `iv` (ranges `rs`, `[s, e]`, arena-born `arid-p`) into `slot` of bank `bk`; returns `(slot . bk1)`.
+// local
+fn xa_air_ra_sb_commit(bk: Val, slot: i64, iv: Val, rs: Val, s: i64, e: i64, arid_p: Val) -> Val {
+    let act = bk[0];
+    let free = bk[1];
+    let nx = bk[2];
+    let end_m = bk[3];
+    let occ_m = bk[4];
+    let arid_m = bk[5];
+    let oe0 = end_m.get(slot);
+    let oe = (if numberp(oe0) { oe0 } else { -2 });
+    let ne = (if ((oe == -2) || (e > oe)) { e } else { oe });
+    let act1 = (if ((oe == -2) || (ne > oe)) { xa_air_ra_heap_push(act, ne, slot) } else { act });
+    let occ0 = (if ((oe == -2) || (s < 0)) { None } else { xa_air_ra_occ_live(occ_m.get(slot), s, None) });
+    let occ1 = (if (s < 0) { occ_m } else { map_put(occ_m, slot, cons(cons(e, cons(rs, iv)), occ0)) });
+    cons(
+        slot,
+        vec![
+            act1,
+            free,
+            (if (slot >= nx) { al_wrap((slot + 1)) } else { nx }),
+            map_put(end_m, slot, ne),
+            occ1,
+            (if al_truthy(&(arid_p)) { map_put(arid_m, slot, true) } else { arid_m })
+        ]
+    )
+}
+
+/// Finds an already-assigned same-bank spill slot among edge-copy partners `ps` whose ranges do not meet `rs`, or -1.
+// local
+fn xa_air_ra_sb_partner(ps: Val, locs: Val, gc_p: Val, rs: Val, s: i64, end_m: Val, occ_m: Val, arid_m: Val) -> i64 {
+    if ps.is_none() {
+        -1
+    } else {
+        let pl = locs.get(head(ps));
+        let same = (if al_truthy(&(gc_p)) { xa_air_ra_gc_slot_p(pl) } else { xa_air_ra_raw_slot_p(pl) });
+        let slot = (if al_truthy(&(same)) { nth(1, pl) } else { -1 });
+        let oe = (if (slot >= 0) { end_m.get(slot) } else { None });
+        let ok = if (slot >= 0) {
+            if (oe == -2) {
+                true
+            } else {
+                if al_truthy(&(gc_p)) {
+                    (if (!arid_m.contains_key(slot)) { xa_air_ra_lx_fits_p(occ_m.get(slot), rs, s) } else { None })
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            slot
+        } else {
+            xa_air_ra_sb_partner(tail(ps), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+        }
+    }
+}
+
+/// Scans active GC slots `[i, lim)` for a dead-interval lifetime-hole fit (disjoint ranges), or -1.
+// local
+fn xa_air_ra_sb_hole(i: i64, lim: i64, gc_p: Val, rs: Val, s: i64, occ_m: Val, arid_m: Val) -> i64 {
+    if ((!al_truthy(&(gc_p))) || (i >= lim)) {
+        -1
+    } else if ((!arid_m.contains_key(i)) && al_truthy(&(xa_air_ra_lx_fits_p(occ_m.get(i), rs, s)))) {
+        i
+    } else {
+        xa_air_ra_sb_hole(al_wrap((i + 1)), lim, gc_p, rs, s, occ_m, arid_m)
+    }
+}
+
+/// Allocates a same-bank spill slot: optional partner coalescing, expired-slot reuse, optional bounded hole reuse, or fresh.
+// local
+fn xa_air_ra_sb_alloc(bk: Val, iv: Val, rs: Val, s: i64, e: i64, gc_p: Val, locs: Val, hole_ok: Val) -> Val {
+    let arid_p = (if al_truthy(&(gc_p)) { ((iv.len() > 8) && (!iv[8].is_none())) } else { None });
+    let bk1 = xa_air_ra_sb_expire(bk[0], bk[1], bk[2], bk[3], bk[4], bk[5], s);
+    let nx = bk1[2];
+    let end_m = bk1[3];
+    let occ_m = bk1[4];
+    let arid_m = bk1[5];
+    let p0 = if ((!al_truthy(&(hole_ok))) || (s < 0) || al_truthy(&(arid_p))) {
+        -1
+    } else {
+        xa_air_ra_sb_partner(xa_air_ra_iv_ein(iv), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+    };
+    let ps = if ((!al_truthy(&(hole_ok))) || (p0 >= 0) || (s < 0) || al_truthy(&(arid_p))) {
+        p0
+    } else {
+        xa_air_ra_sb_partner(xa_air_ra_iv_eout(iv), locs, gc_p, rs, s, end_m, occ_m, arid_m)
+    };
+    if (ps >= 0) {
+        xa_air_ra_sb_commit(bk1, ps, iv, rs, s, e, arid_p)
+    } else {
+        let pf = xa_air_ra_sb_pop_free(bk1[1], end_m);
+        let fs = head(pf);
+        let bk2 = vec![bk1[0], tail(pf), nx, end_m, occ_m, arid_m];
+        if (fs >= 0) {
+            xa_air_ra_sb_commit(bk2, fs, iv, rs, s, e, arid_p)
+        } else {
+            let hs = if ((!al_truthy(&(hole_ok))) || (s < 0) || al_truthy(&(arid_p)) || (nx <= 0)) {
+                -1
+            } else {
+                xa_air_ra_sb_hole(0, xa_air_ra_min2(nx, 32), gc_p, rs, s, occ_m, arid_m)
+            };
+            xa_air_ra_sb_commit(bk2, (if (hs >= 0) { hs } else { nx }), iv, rs, s, e, arid_p)
+        }
     }
 }
 
@@ -1109,7 +1214,8 @@ fn xa_air_ra_spill_cc_key(iv: Val, allow_gc_p: Val) -> Val {
     }
 }
 
-/// Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+/// Precompute `(max-end . multi-p)` per `(cls . bank)` so multi-member copy classes reserve their full `[s, e_cls]`
+/// span while single-member intervals keep their exact hole-aware live ranges for dead-interval slot reuse.
 // local
 fn xa_air_ra_spill_cc_ends(ivs: Val, allow_gc_p: Val, acc: Val) -> Val {
     if ivs.is_none() {
@@ -1119,43 +1225,45 @@ fn xa_air_ra_spill_cc_ends(ivs: Val, allow_gc_p: Val, acc: Val) -> Val {
         let k = xa_air_ra_spill_cc_key(iv, allow_gc_p);
         let e = iv[3];
         let cur = (if k.is_none() { None } else { acc.get(k) });
-        xa_air_ra_spill_cc_ends(tail(ivs), allow_gc_p, (if ((!k.is_none()) && (cur.is_none() || (e > cur))) { map_put(acc, k, e) } else { acc }))
+        xa_air_ra_spill_cc_ends(tail(ivs), allow_gc_p, (if k.is_none() { acc } else { (if cur.is_none() { map_put(acc, k, cons(e, None)) } else { map_put(acc, k, cons((if (e > head(cur)) { e } else { head(cur) }), true)) }) }))
     }
 }
 
-/// Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
-/// across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
-pub fn xa_air_ra_pack_spill_slots(ivs: Val, allow_gc_p: Val, locs: Val, ga: Val, gf: Val, gn: Val, ra: Val, rf: Val, rn: Val, sizes: Val, cends: Val, cslots: Val) -> Val {
+/// Pack spill homes by strictly separated GC/raw banks with optional partner/hole reuse, expired reuse, and copy-class sharing.
+pub fn xa_air_ra_pack_spill_slots(ivs: Val, allow_gc_p: Val, locs: Val, gbk: Val, rbk: Val, sizes: Val, cends: Val, cslots: Val, hole_ok: Val) -> Val {
     if ivs.is_none() {
-        vec![locs, gn, rn, sizes]
+        vec![locs, gbk[2], rbk[2], sizes]
     } else {
         let iv = head(ivs);
         let vid = iv[0];
         let rk = xa_air_ra_rep_kind(iv[1]);
         let s = iv[2];
-        let ck = xa_air_ra_spill_cc_key(iv, allow_gc_p);
+        let ck0 = xa_air_ra_spill_cc_key(iv, allow_gc_p);
+        let ce = (if ck0.is_none() { None } else { cends.get(ck0) });
+        let ck = (if (pairp(ce) && al_truthy(&(tail(ce)))) { ck0 } else { None });
         let hit = (if ck.is_none() { None } else { cslots.get(ck) });
         if (!hit.is_none()) {
-            xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, hit), ga, gf, gn, ra, rf, rn, sizes, cends, cslots)
+            xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, hit), gbk, rbk, sizes, cends, cslots, hole_ok)
         } else {
             let e0 = iv[3];
-            let e = (if ((!ck.is_none()) && cends.contains_key(ck)) { cends.get(ck) } else { e0 });
+            let e = (if ck.is_none() { e0 } else { head(ce) });
+            let rs = (if ck.is_none() { xa_air_ra_iv_ranges(iv) } else { vec![cons(s, e)] });
             if (al_truthy(&(allow_gc_p)) && al_eq(rk, sym("val"))) {
-                let a = xa_air_ra_alloc_slot(ga, gf, gn, s, e);
+                let a = xa_air_ra_sb_alloc(gbk, iv, rs, s, e, true, locs, hole_ok);
                 let loc = vec![sym("gc-slot"), head(a)];
-                xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), nth(1, a), nth(2, a), nth(3, a), ra, rf, rn, sizes, cends, (if ck.is_none() { cslots } else { map_put(cslots, ck, loc) }))
+                xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), tail(a), rbk, sizes, cends, (if ck.is_none() { cslots } else { map_put(cslots, ck, loc) }), hole_ok)
             } else {
-                let a = xa_air_ra_alloc_slot(ra, rf, rn, s, e);
+                let a = xa_air_ra_sb_alloc(rbk, iv, rs, s, e, None, locs, hole_ok);
                 let slot = head(a);
                 let loc = vec![sym("raw-slot"), slot];
-                xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), ga, gf, gn, nth(1, a), nth(2, a), nth(3, a), (if al_eq(rk, sym("simd")) { map_put(sizes, slot, 16) } else { sizes }), cends, (if ck.is_none() { cslots } else { map_put(cslots, ck, loc) }))
+                xa_air_ra_pack_spill_slots(tail(ivs), allow_gc_p, map_put(locs, vid, loc), gbk, tail(a), (if al_eq(rk, sym("simd")) { map_put(sizes, slot, 16) } else { sizes }), cends, (if ck.is_none() { cslots } else { map_put(cslots, ck, loc) }), hole_ok)
             }
         }
     }
 }
 
-/// Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
-pub fn xa_air_ra_lx_spill_homes(st: Val, allow_gc_p: Val) -> Val {
+/// Build the final spill map with optional hole/partner reuse (`hole-ok = nil` on AArch64 to preserve `[A-CSP]` anchor proofs).
+pub fn xa_air_ra_lx_spill_homes_opt(st: Val, allow_gc_p: Val, hole_ok: Val) -> Val {
     let spills = st[2];
     let locs = st[0];
     if spills.is_none() {
@@ -1163,8 +1271,231 @@ pub fn xa_air_ra_lx_spill_homes(st: Val, allow_gc_p: Val) -> Val {
     } else {
         let sorted = xa_air_ra_sort(spills, sym("iv-start"));
         let cends = xa_air_ra_spill_cc_ends(sorted, allow_gc_p, HashMap::new());
-        xa_air_ra_pack_spill_slots(sorted, allow_gc_p, locs, None, None, 0, None, None, 0, HashMap::new(), cends, HashMap::new())
+        let ebk = vec![None, None, 0, HashMap::new(), HashMap::new(), HashMap::new()];
+        xa_air_ra_pack_spill_slots(sorted, allow_gc_p, locs, ebk, ebk, HashMap::new(), cends, HashMap::new(), hole_ok)
     }
+}
+
+/// Build the final spill map with hole/partner reuse enabled (default x86-64/Wasm32 and selftests).
+pub fn xa_air_ra_lx_spill_homes(st: Val, allow_gc_p: Val) -> Val {
+    xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, true)
+}
+
+/// Unit selftest for hole-aware GC spill reuse, GC/raw isolation, copy-class hull guard, cold eviction, and bucket verifier.
+pub fn xa_air_ra_spill_reuse_selftest() -> Val {
+    let h0 = vec![
+        0,
+        "val",
+        0,
+        50,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(0, 10), cons(40, 50)],
+        None
+    ];
+    let h1 = vec![
+        1,
+        "val",
+        15,
+        30,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(15, 30)],
+        None
+    ];
+    let h2 = vec![
+        2,
+        "i64",
+        15,
+        30,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(15, 30)],
+        None
+    ];
+    let r1 = xa_air_ra_lx_spill_homes(vec![HashMap::new(), None, vec![h0, h1, h2], None, 0], true);
+    let c1 = vec![
+        1,
+        "val",
+        20,
+        30,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(20, 30)],
+        0
+    ];
+    let c2 = vec![
+        2,
+        "val",
+        15,
+        35,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(15, 35)],
+        None
+    ];
+    let r2 = xa_air_ra_lx_spill_homes(vec![HashMap::new(), None, vec![h0, c1, c2], None, 0], true);
+    let wm90 = map_put(HashMap::new(), 0, 90);
+    let wm100 = map_put(HashMap::new(), 0, 100);
+    let e_sh = cons(29, cons(vec![cons(10, 29)], vec![0, "i64", 10, 29, None]));
+    let e_lg = cons(209, cons(vec![cons(10, 209)], vec![0, "i64", 10, 209, None]));
+    let e_ptr = cons(29, cons(vec![cons(10, 29)], vec![0, "ptr", 10, 29, None]));
+    let d_sh = xa_air_ra_evict_one_w(e_sh, 10, 500, 200, 1000, 200, wm90);
+    let d_lg = xa_air_ra_evict_one_w(e_lg, 10, 500, 200, 1000, 200, wm90);
+    let d_no = xa_air_ra_evict_one_w(e_sh, 10, 500, 200, 1000, 200, wm100);
+    let d_pt = xa_air_ra_evict_one_w(e_ptr, 10, 500, 200, 1000, 200, wm90);
+    let ov = vec![
+        3,
+        "i64",
+        35,
+        45,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(35, 45)],
+        None
+    ];
+    let tc = vec![
+        4,
+        "i64",
+        50,
+        60,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        vec![cons(50, 60)],
+        None
+    ];
+    vec![
+        (
+            (r1[1] == 1) &&
+            (
+                (r1[2] == 1) &&
+                (
+                    (r1[0].get(0) == vec![sym("gc-slot"), 0]) &&
+                    ((r1[0].get(1) == vec![sym("gc-slot"), 0]) && (r1[0].get(2) == vec![sym("raw-slot"), 0]))
+                )
+            )
+        ),
+        (
+            (r2[1] == 2) &&
+            (
+                (r2[2] == 0) &&
+                (
+                    (r2[0].get(0) == vec![sym("gc-slot"), 0]) &&
+                    ((r2[0].get(1) == vec![sym("gc-slot"), 0]) && (r2[0].get(2) == vec![sym("gc-slot"), 1]))
+                )
+            )
+        ),
+        (
+            (d_lg > 0) &&
+            (
+                (d_sh > d_lg) &&
+                (
+                    (d_no == -1) &&
+                    (
+                        (d_pt == -1) &&
+                        (
+                            (xa_air_ra_chk_bucket_sorted(
+                                vec![h0, h1],
+                                None,
+                                vec![sym("raw-slot"), 0],
+                                HashMap::new(),
+                                None,
+                                None
+                            )).is_none() &&
+                            (
+                                pairp(
+                                    xa_air_ra_chk_bucket_sorted(
+                                        vec![h0, ov],
+                                        None,
+                                        vec![sym("raw-slot"), 0],
+                                        HashMap::new(),
+                                        None,
+                                        None
+                                    )
+                                ) &&
+                                (
+                                    pairp(
+                                        xa_air_ra_chk_bucket_sorted(
+                                            vec![h0, tc],
+                                            None,
+                                            vec![sym("raw-slot"), 0],
+                                            HashMap::new(),
+                                            None,
+                                            None
+                                        )
+                                    ) &&
+                                    (xa_air_ra_chk_bucket_sorted(
+                                        vec![h0, tc],
+                                        None,
+                                        vec![sym("raw-slot"), 0],
+                                        map_put(HashMap::new(), cons(4, 0), true),
+                                        None,
+                                        None
+                                    )).is_none()
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    ]
 }
 
 /// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
@@ -1267,8 +1598,7 @@ pub fn xa_air_ra_w_blks(ord: Val, blks: Val, dv: Val, wm: Val) -> Val {
     }
 }
 
-/// Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place. A vid outside the vector
-/// names no vreg record (the length covers every vreg id), so it owns no interval and its weight is never read.
+/// Dense twin of xa-air-ra-w-add on a unique vid-indexed weight vector, updated in place.
 // local
 // !unique: wm: !i64-vec, -> !i64-vec
 fn xa_air_ra_wv_add(vid: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
@@ -1287,11 +1617,11 @@ fn xa_air_ra_wv_opnds(opnds: Val, delta: Val, wm: Vec<i64>) -> Vec<i64> {
         wm
     } else {
         let vid = head(opnds)[1];
-        if (numberp(vid) && (vid >= 0) && (vid < wm.len())) {
-            xa_air_ra_wv_opnds(tail(opnds), delta, i64_vec_set(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta))))
+        xa_air_ra_wv_opnds(tail(opnds), delta, if (numberp(vid) && (vid >= 0) && (vid < wm.len())) {
+            i64_vec_set(wm, vid, al_wrap((al_vec_ref(wm, vid) + delta)))
         } else {
-            xa_air_ra_wv_opnds(tail(opnds), delta, wm)
-        }
+            wm
+        })
     }
 }
 
@@ -3726,7 +4056,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, None, xa_air_ra_ivinfo_safepoints(ivinfo));
         let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
         let st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, None, sorted_ivs), target, None);
-        let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
+        let homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, (!(xa_air_ra_tgt_name(target) == "aarch64")));
         xa_air_ra_finalize_frame_and_res_used(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], true, need_moves_p, st[4])
     } else {
         let order = xa_air_ra_lin_order(mfn);
@@ -3752,7 +4082,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
                 mfn[2].len(),
                 sorted_ivs
             ), target, vec![sym("lazy"), order, mfn[3], mfn[2]]);
-            let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
+            let homes = xa_air_ra_lx_spill_homes_opt(st, allow_gc_p, (!(xa_air_ra_tgt_name(target) == "aarch64")));
             xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
         }
     }

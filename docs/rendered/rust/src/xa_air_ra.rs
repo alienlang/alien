@@ -4212,7 +4212,12 @@ fn xa_air_ra_lx_refill_loop(pairs: Val, cx: Val, loc_map: Val, occ: Val, used: i
             let fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], elig1);
             let tl = (if iv[7].is_none() { None } else { loc_map.get(iv[7]) });
             let ti = (if stringp(tl) { xa_air_ra_lx_cand_idx(tl, cx[5], elig1) } else { -1 });
-            let r0 = (if ((fi >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs)))) { fi } else { (if ((ti >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs)))) { ti } else { (if (!(elig1 == 0)) { xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) } else { -1 }) }) });
+            let pi = if (elig1 == 0) {
+                -1
+            } else {
+                xa_air_ra_lx_partner_w(iv, elig1, occ, rs, s, 0, loc_map, cx[5], cx)
+            };
+            let r0 = (if ((fi >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs)))) { fi } else { (if ((ti >= 0) && al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, ti), rs)))) { ti } else { (if (pi >= 0) { pi } else { (if (!(elig1 == 0)) { xa_air_ra_lx_refill_pick(cands, elig1, occ, rs) } else { -1 }) }) }) });
             let r = if ((r0 < 0) && (w >= 40) && (!(elig == elig1))) {
                 xa_air_ra_lx_refill_pick(cands, elig, occ, rs)
             } else {
@@ -4614,13 +4619,20 @@ pub fn xa_air_ra_density_len(w: i64, rlen: i64) -> i64 {
 }
 
 /// Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
-/// too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need >= 32x range and < 0.25x density.
+/// too valuable: cold non-loop raw-int non-ptr victims (`w < 100`) yield to loop-live intervals (`iv-w >= 100`) by
+/// density `ow`; cheaper victims evict on lower density; heavier ones need >= 32x range & < 0.25x density.
 pub fn xa_air_ra_evict_one_w(ent: Val, s: i64, hot_end: i64, iv_len: i64, iv_d: i64, iv_w: i64, weight_m: Val) -> i64 {
     let other = tail(tail(ent));
     let w = xa_air_ra_iv_weight(other[0], weight_m);
     let olen = xa_air_ra_ranges_len_hot(head(tail(ent)), s, hot_end);
     let ow = xa_air_ra_density_len(w, olen);
-    if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
+    if ((w < 100) &&
+        (iv_w >= 100) &&
+        al_eq(xa_air_ra_rep_kind(other[1]), sym("raw-int")) &&
+        (!(other[1] == "ptr")) &&
+        (!((other.len() > 4) && al_truthy(&(other[4]))))) {
+        ow
+    } else if ((w < iv_w) && ((ow < iv_d) || ((olen >= iv_len) && (ow <= iv_d)))) {
         ow
     } else if ((w <= al_wrap((iv_w * 2))) && (olen >= al_wrap((iv_len * 32))) && (al_wrap((ow * 4)) < iv_d)) {
         ow

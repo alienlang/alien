@@ -1091,7 +1091,11 @@ export function xaTypEvalCall(hn0: unknown, args: unknown, env: unknown, kstk: u
     } else if ((al_equal(hn, "int") && al_equal(argc, 1n))) {
       return xaTypEval(head(args), env, cons([8n], kstk), state);
     } else if ((al_equal(argc, 2n) &&
-      (al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/")))) {
+      (al_equal(hn, "+") ||
+        al_equal(hn, "-") ||
+        al_equal(hn, "*") ||
+        al_equal(hn, "/") ||
+        al_equal(hn, "mod")))) {
       return xaTypEval(head(args), env, cons([9n, nth(1n, args), env], kstk), state);
     } else if (al_truthy(xaVluBiP(hn, argc))) {
       return xaTypEval(head(args), env, cons([16n, ((al_equal(hn, "vec-append") && al_equal(argc, 2n)) ? nth(1n, args) : null), env], kstk), state);
