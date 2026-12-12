@@ -237,6 +237,39 @@
     ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
     (t (proc-field (cdr lines) key))))
 
+;; Strip build or URL suffixes from a compiler version banner.
+(def- clean-ver ((ln str)) -> str
+  (let* ((p0 (string-find ln "(" 0))
+         (s0 (if (and (fx>= p0 0) (or (fx>= (string-find ln "://" p0) 0) (fx>= (string-find ln "/" p0) 0)))
+               (s/trim (sub ln 0 p0)) ln))
+         (i (string-find s0 "+" 0)))
+    (if (fx>= i 0) (s/trim (sub s0 0 i)) s0)))
+
+;; Build and run raft_c.c under ASan+UBSan+LSan, verifying its canonical commit-log SHA-256 against ref.
+(def- run-c-sanitizers ((src str) (dir str) (o Options) (ref str)) -> str (!io !fs-ro !exec)
+  (let* ((env0 (sh/getenv-or "ALIEN_SANITIZER_CC" ""))
+         (env1 (if (not (equal env0 "")) env0 (sh/getenv-or "ALIEN_SAN_CC" "clang")))
+         (cc (locate env1)) (bin (cat dir "/raft_c_san")))
+    (if (equal cc "")
+      (progn (print "  [SKIP] C ASan+UBSan+LSan: sanitizer compiler not found") "[SKIP] sanitizer compiler not found")
+      (let ((r (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined"
+                                  "-fno-sanitize-recover=all" "-no-pie" "-Wall" "-Wextra" "-Werror"
+                                  "-o" bin (cat src "/raft_c.c")) "")))
+        (if (not (= (at r 0) 0))
+          (progn (print "  [SKIP] C ASan+UBSan+LSan: sanitizer runtimes unavailable")
+                 "[SKIP] sanitizer runtimes unavailable")
+          (let* ((ver (clean-ver (probe-version cc (list "--version"))))
+                 (path (cat dir "/commit100k.c_san.out"))
+                 (cmd (list "/usr/bin/taskset" "-c" (options-cpu o) "/usr/bin/env" "-u" "NODE_OPTIONS" "LC_ALL=C"
+                            "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1" "UBSAN_OPTIONS=halt_on_error=1"
+                            "/usr/bin/timeout" "-k" "2" "600" bin "commit100k" (str (options-entries o)) "1" path)))
+            (checked cmd "c-san verification")
+            (let ((sha (s/bytes-to-hex (sha256 (read-file path)))))
+              (if (and (not (equal ref "")) (not (equal sha ref)))
+                (error (cat "c-san SHA-256 mismatch: " sha " expected " ref))
+                (progn (print (cat "  [OK] c-san ASan+UBSan+LSan clean (" ver ")"))
+                       (cat "clean (" ver ")"))))))))))
+
 ;; Build arms, verify deterministic commit-log SHA-256 across all arms, run rounds, and write JSON results.
 (def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((timer (build-timer src dir))
@@ -248,7 +281,8 @@
                          " uptime: " up-start))))
     (bind ((elig (list Arm)) (skips (list any)) (shas (map str str)) (ref str))
       (select-arms as dir o "" nil nil (map))
-      (let* ((timings (run-rounds elig dir timer o (options-rounds o) (map)))
+      (let* ((san (run-c-sanitizers src dir o ref))
+             (timings (run-rounds elig dir timer o (options-rounds o) (map)))
              (up-end (if (equal up "") "unknown" (checked (list up) "uptime")))
              (arm-rows (rows elig timings shas (options-entries o) (c-kernel timings)))
              (_e (print (cat "[INFO] uptime at end: " up-end))))
@@ -261,6 +295,7 @@
                                "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
                                "cpu_pin" (options-cpu o) "rounds" (options-rounds o) "reps" (options-reps o)
                                "uptime_start" up-start "uptime_end" up-end
+                               "c_asan_ubsan_lsan" san
                                "output_sha256" ref "skips" (apply vec skips) "arms" (apply vec arm-rows)))
                         "\n")
                    nil))
