@@ -1547,7 +1547,8 @@
       (xa-air-opt-l-dp-srng-unshl3-var (nth 2 cinfo) ptr-m
         (xa-air-opt-l-dp-srng-unshl3-var (nth 1 cinfo) ptr-m s1)))))
 
-;; True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0.
+;; True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+;; Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 (def xa-air-opt-dp-len-pres-rt-p (rtn)
   (and (stringp rtn)
        (or (equal rtn "rt_fbip_u8_vec_set") (equal rtn "rt_b_u8_vec_set")
@@ -1560,8 +1561,7 @@
            (equal rtn "rt_fbip_i64_vec_set") (equal rtn "rt_b_i64_vec_set")
            (equal rtn "rt_fbip_f64_vec_set") (equal rtn "rt_b_f64_vec_set")
            (equal rtn "rt_fbip_i32_vec_set") (equal rtn "rt_b_i32_vec_set")
-           (equal rtn "rt_fbip_f32_vec_set") (equal rtn "rt_b_f32_vec_set")
-           (equal rtn "rt_fbip_vec_set") (equal rtn "rt_b_vec_set"))))
+           (equal rtn "rt_fbip_f32_vec_set") (equal rtn "rt_b_f32_vec_set"))))
 
 ;; Resolve `v` through `ref:` in `pm` (returns `v` when absent).
 (def xa-air-opt-dp-ref-get (v pm)
@@ -1650,25 +1650,25 @@
       nil)))
 
 ;; Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`.
-(def- xa-air-pwf-p-tail (p v blocks blkidx preds)
+(def- xa-air-pwf-p-tail (p v blocks blkidx preds irr)
   (let ((jp1 (xa-air-pwf-jump-tgt (vec-ref blocks p) blkidx 1)))
     (if (and (pairp jp1) (numberp (car jp1)) (equal (xa-air-pwf-var (car (cdr jp1))) v))
       (cons (car jp1) nil)
       (let* ((jp0 (xa-air-pwf-jump-tgt (vec-ref blocks p) blkidx 0))
              (p2 (if (and (pairp jp0) (numberp (car jp0))) (car jp0) nil))
-             (ep (if (null p2) nil (xa-air-pwf-sole-pred preds p2)))
+             (ep (if (or (null p2) (has irr p2)) nil (xa-air-pwf-sole-pred preds p2)))
              (b2 (if (and (pairp ep) (fx= (nth 0 ep) p)) (vec-ref blocks p2) nil))
              (jp2 (if (null b2) nil (xa-air-pwf-jump-tgt b2 blkidx 1))))
         (if (and (pairp jp2) (numberp (car jp2)) (equal (xa-air-pwf-var (car (cdr jp2))) v)
-                 (null (xa-air-blk-params b2))
+                 (null (xa-air-blk-params b2)) (not (xa-air-v-has-attr-p (xa-air-blk-attrs b2) "handler"))
                  (xa-air-pwf-chain-insts-ok-p (xa-air-blk-insts b2) 0 (xa-air-v-ninsts (xa-air-blk-insts b2))))
           (cons (car jp2) p2)
           nil)))))
 
 ;; Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`.
-(def- xa-air-pwf-site-join (s blocks blkidx preds)
+(def- xa-air-pwf-site-join (s blocks blkidx preds irr)
   (let* ((p (nth 2 s)) (f (nth 3 s)) (v (nth 4 s))
-         (pt (xa-air-pwf-p-tail p v blocks blkidx preds))
+         (pt (xa-air-pwf-p-tail p v blocks blkidx preds irr))
          (jf (xa-air-pwf-jump-tgt (vec-ref blocks f) blkidx 1)))
     (if (and (pairp pt) (pairp jf) (numberp (car jf)) (equal (car pt) (car jf)))
       (let* ((j (car pt))
@@ -1676,14 +1676,15 @@
              (ps (xa-air-blk-params jb))
              (es (get preds j)))
         (if (and (fx= (xa-list-len ps) 1) (equal (str (xa-air-v-param-type (car ps))) "val")
-                 (fx= (xa-list-len es) 2) (not (xa-air-v-has-attr-p (xa-air-blk-attrs jb) "handler")))
+                 (fx= (xa-list-len es) 2) (not (has irr j))
+                 (not (xa-air-v-has-attr-p (xa-air-blk-attrs jb) "handler")))
           (list j (xa-air-v-param-name (car ps)) (cdr pt))
           nil))
       nil)))
 
 ;; Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil.
-(def- xa-air-pwf-chain-next (s blocks blkidx preds uses hsite)
-  (let ((jn (xa-air-pwf-site-join s blocks blkidx preds)))
+(def- xa-air-pwf-chain-next (s blocks blkidx preds irr uses hsite)
+  (let ((jn (xa-air-pwf-site-join s blocks blkidx preds irr)))
     (if (null jn)
       nil
       (let* ((j (nth 0 jn)) (vj (nth 1 jn)) (jb (vec-ref blocks j))
@@ -1694,15 +1695,17 @@
                    ((xa-air-pwf-chain-insts-ok-p ji 0 jni)
                     (let* ((jt (xa-air-pwf-jump-tgt jb blkidx 0))
                            (t0 (if (pairp jt) (car jt) nil))
-                           (ep (if (numberp t0) (xa-air-pwf-sole-pred preds t0) nil)))
+                           (ep (if (and (numberp t0) (not (has irr t0))) (xa-air-pwf-sole-pred preds t0) nil)))
                       (if (and (numberp t0) (not (null (get hsite t0))) (pairp ep) (fx= (nth 0 ep) j)
-                               (null (xa-air-blk-params (vec-ref blocks t0))))
+                               (null (xa-air-blk-params (vec-ref blocks t0)))
+                               (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks t0)) "handler")))
                         t0 nil)))
                    (t nil)))
              (s2 (if (null h2) nil (get hsite h2))))
-        (if (or (null s2) (fx= h2 (nth 0 s)) (not (equal (nth 4 s2) vj)) (not (eq (nth 5 s2) (nth 5 s))))
+        (if (or (null s2) (fx= h2 (nth 0 s)) (not (equal (nth 4 s2) vj)) (not (eq (nth 5 s2) (nth 5 s)))
+                (has irr (nth 2 s2)) (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks (nth 2 s2))) "handler"))
           nil
-          (let* ((jn2 (xa-air-pwf-site-join s2 blocks blkidx preds))
+          (let* ((jn2 (xa-air-pwf-site-join s2 blocks blkidx preds irr))
                  (hb2 (vec-ref blocks h2)) (hi2 (xa-air-blk-insts hb2)) (hn2 (xa-air-v-ninsts hi2))
                  (k2 (xa-air-pwf-sb-tail hi2 (xa-air-pwf-var (car (xa-air-term-args (xa-air-blk-term hb2)))) uses))
                  (pi2 (xa-air-blk-insts (vec-ref blocks (nth 2 s2)))))
@@ -1717,14 +1720,14 @@
   (if (null sites) m (xa-air-pwf-hsite-map (cdr sites) (put m (nth 0 (car sites)) (car sites)))))
 
 ;; Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`.
-(def- xa-air-pwf-chain-edges (sites blocks blkidx preds uses hsite nm pm)
+(def- xa-air-pwf-chain-edges (sites blocks blkidx preds irr uses hsite nm pm)
   (if (null sites)
     (cons nm pm)
     (let* ((s (car sites))
-           (nx (xa-air-pwf-chain-next s blocks blkidx preds uses hsite)))
+           (nx (xa-air-pwf-chain-next s blocks blkidx preds irr uses hsite)))
       (if (null nx)
-        (xa-air-pwf-chain-edges (cdr sites) blocks blkidx preds uses hsite nm pm)
-        (xa-air-pwf-chain-edges (cdr sites) blocks blkidx preds uses hsite
+        (xa-air-pwf-chain-edges (cdr sites) blocks blkidx preds irr uses hsite nm pm)
+        (xa-air-pwf-chain-edges (cdr sites) blocks blkidx preds irr uses hsite
           (put nm (nth 0 s) nx) (put pm (nth 0 (car nx)) t))))))
 
 ;; Follow chain links from `s` into `((s j-in j-out p2-extra) ...)`, returning list in order.
@@ -1771,21 +1774,25 @@
         (xa-air-pwf-chain-noesc-p (cdr steps) blocks uses lu)
         nil))))
 
-;; Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`.
+;; Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`.
 (def- xa-air-pwf-clone-insts (insts i n sub fl acc)
   (if (fx>= i n)
     (list acc sub fl)
     (let* ((ins (xa-air-v-inst-at insts i))
            (ds (xa-air-inst-dsts ins))
-           (nargs (xa-air-opt-subst-ops (xa-air-inst-args ins) sub nil)))
+           (nargs (xa-air-opt-subst-ops (xa-air-inst-args ins) sub nil))
+           (fs (xa-air-inst-facts ins))
+           (nfs (if (and (pairp fs) (xa-air-opt-subst-facts-need-p fs sub))
+                  (xa-air-opt-subst-facts fs sub nil)
+                  fs)))
       (if (null ds)
         (xa-air-pwf-clone-insts insts (fx+ i 1) n sub fl
-          (cons (xa-air-mk-inst nil (xa-air-inst-op ins) nargs (xa-air-inst-facts ins)
+          (cons (xa-air-mk-inst nil (xa-air-inst-op ins) nargs nfs
                   (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc))
         (let* ((d0 (car ds)) (old (xa-air-v-dst-name d0))
                (fr (xa-air-pwf-fresh "pfc_" fl)) (nw (car fr))
                (ni (xa-air-mk-inst (list (list nw (xa-air-v-dst-type d0))) (xa-air-inst-op ins)
-                     nargs (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                     nargs nfs (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
           (xa-air-pwf-clone-insts insts (fx+ i 1) n (put sub old (list 'var nw)) (cdr fr) (cons ni acc)))))))
 
 ;; Append cloned `J_prev`/`H_i`/`P_i`/`P_extra` instructions of `steps` onto `acc` (reversed), mapping `v_i -> v0`.
@@ -1810,20 +1817,20 @@
       (xa-air-pwf-fuse-steps (cdr steps) blocks uses v0 (nth 1 r3) (nth 2 r3) (nth 0 r3) (nth 2 st)))))
 
 ;; Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`).
-(def- xa-air-pwf-fuse-loop (sites blocks blkidx preds uses nm pm hmap fl)
+(def- xa-air-pwf-fuse-loop (sites blocks blkidx preds irr uses nm pm hmap fl)
   (if (null sites)
     (cons hmap fl)
     (let* ((s (car sites)) (h (nth 0 s)))
       (if (or (has pm h) (not (has nm h)))
-        (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds uses nm pm hmap fl)
+        (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds irr uses nm pm hmap fl)
         (let ((steps (xa-air-pwf-chain-walk s nm (put (map) h t) nil)))
           (if (fx< (xa-list-len steps) 2)
-            (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds uses nm pm hmap fl)
+            (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds irr uses nm pm hmap fl)
             (let* ((cbs (xa-air-pwf-chain-blks steps nil))
                    (lu (xa-air-pwf-local-uses blocks cbs (map)))
-                   (jn1 (xa-air-pwf-site-join s blocks blkidx preds)))
+                   (jn1 (xa-air-pwf-site-join s blocks blkidx preds irr)))
               (if (or (null jn1) (not (xa-air-pwf-chain-noesc-p steps blocks uses lu)))
-                (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds uses nm pm hmap fl)
+                (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds irr uses nm pm hmap fl)
                 (let* ((p1 (if (null (nth 2 jn1)) (nth 2 s) (nth 2 jn1)))
                        (pb1 (vec-ref blocks p1)) (pi1 (xa-air-blk-insts pb1))
                        (v0 (nth 4 s))
@@ -1836,16 +1843,16 @@
                        (np1 (xa-air-mk-blk p1 (xa-air-blk-name pb1) (xa-air-blk-params pb1)
                               (xa-air-list-to-vec (reverse (nth 0 fr))) nterm (xa-air-blk-attrs pb1)))
                        (hm1 (put (xa-air-pwf-cold-ids cbs blocks hmap) p1 np1)))
-                  (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds uses nm pm hm1 (nth 1 fr)))))))))))
+                  (xa-air-pwf-fuse-loop (cdr sites) blocks blkidx preds irr uses nm pm hm1 (nth 1 fr)))))))))))
 
 ;; Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
 ;; (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
-(def xa-air-pwf-fuse-chains (fn blocks nb blkidx preds uses sites)
+(def xa-air-pwf-fuse-chains (fn blocks nb blkidx preds irr uses sites)
   (let* ((hsite (xa-air-pwf-hsite-map sites (map)))
-         (ep (xa-air-pwf-chain-edges sites blocks blkidx preds uses hsite (map) (map))))
+         (ep (xa-air-pwf-chain-edges sites blocks blkidx preds irr uses hsite (map) (map))))
     (if (fx= (map-len (car ep)) 0)
       fn
-      (let ((fr (xa-air-pwf-fuse-loop sites blocks blkidx preds uses (car ep) (cdr ep) (map)
+      (let ((fr (xa-air-pwf-fuse-loop sites blocks blkidx preds irr uses (car ep) (cdr ep) (map)
                   (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)))))
         (if (fx= (map-len (car fr)) 0)
           fn
@@ -2918,5 +2925,7 @@
   (if (or (pairp sites) (not (pairp (cdr vps))))
     (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)
     (let ((sub (xa-air-ptw-filter-vps vps (xa-air-ptw-caller-used cs cands vps (map)) nil)))
-      (if (pairp sub) sub
-        (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))))
+      (cond
+        ((pairp sub) sub)
+        ((and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps)
+        (t pl0)))))
