@@ -3221,10 +3221,14 @@ function xaAirRtSUnrollBodyOkP(wl: unknown, v: unknown, lim: bigint): unknown {
             sym("load-u16"),
             sym("load-u32"),
             sym("load-u64"),
-            sym("put-u8!"),
+            sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-xadd-u64!"),
+            sym("atomic-cas-u64!")
           ]
         )) &&
         pairp(tail(f)) &&
@@ -3255,10 +3259,14 @@ function xaAirRtSSubstKeepN(hd: unknown): unknown {
       sym("load-u16"),
       sym("load-u32"),
       sym("load-u64"),
-      sym("put-u8!"),
+      sym("put!"),
       sym("put-u16!"),
       sym("put-u32!"),
-      sym("put-u64!")
+      sym("put-u64!"),
+      sym("atomic-load-acq-u64"),
+      sym("atomic-store-rel-u64!"),
+      sym("atomic-xadd-u64!"),
+      sym("atomic-cas-u64!")
     ]
   ))) {
     return 2n;
@@ -3293,7 +3301,7 @@ function xaAirRtSPushTaggedRev(rxs: unknown, rest: unknown): unknown {
   }
 }
 
-/** Pushes `let`/`let*` binding pairs `(name init)` so each `name` stays `'lit` and each `init` substitutes as `'down`. */
+/** Pushes `let`/`let*` bindings `(name [ty] init)` so `name`/`ty` stay `'lit` and `init` substitutes as `'down`. */
 // local
 function xaAirRtSPushBinds(binds: unknown, rest: unknown): unknown {
   return xaAirRtSPushBindsRev(reverse(binds), cons(cons(sym("up"), xaListLen(binds)), rest));
@@ -3308,7 +3316,10 @@ function xaAirRtSPushBindsRev(rbs: unknown, rest: unknown): unknown {
     const b = head(rbs);
     return xaAirRtSPushBindsRev(tail(rbs), (
       (pairp(b) && pairp(tail(b)))
-        ? xaAirRtSPushForm(b, 1n, cons(cons(sym("up"), xaListLen(b)), rest))
+        ? (() => {
+          const n = xaListLen(b);
+          return xaAirRtSPushForm(b, ((n >= 3n) ? 2n : 1n), cons(cons(sym("up"), n), rest));
+        })()
         : cons(cons(sym("lit"), b), rest)
     ));
   }

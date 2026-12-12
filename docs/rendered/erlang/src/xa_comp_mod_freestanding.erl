@@ -2344,7 +2344,7 @@ xa_fs_x64_peep_mul10(Xs, Acc) ->
                                                                                                                                             true ->
                                                                                                                                                 case (is_list(I7) andalso I7 =/= []) of
                                                                                                                                                     true ->
-                                                                                                                                                        case ((al_car(I7) =:= 5) orelse (al_car(I7) =:= 6) orelse (al_car(I7) =:= 76)) of
+                                                                                                                                                        case (al_car(I7) =:= 76) of
                                                                                                                                                             true ->
                                                                                                                                                                 case ((al_nth(1, I7) =:= "e") orelse
                                                                                                                                                                     (al_nth(1, I7) =:= "ne") orelse
@@ -5005,6 +5005,7 @@ xa_fs_hl_pre_defs(Iv, I, N, M) ->
             Args = xa_air_inst_args(Ins),
             K = case ((Op =:= "l.add") andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
+                (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
                 (is_list(Args) andalso Args =/= []) andalso
                 al_pairp(al_cdr(Args)) andalso
                 (al_nth(1, Args) =:= ['imm-i', 0]) andalso
@@ -5037,14 +5038,15 @@ xa_fs_hl_pick_best(Ks, CntM, Taken, BestK, BestW) ->
     end.
 
 %% Select up to `rem` constants to hoist into preheader, reusing preheader defs in `pre-m` when present.
+%% Returns `(list km pins-km pins id)` where `pins-km` holds only newly prepended constants (dominating all of `pre`).
 % local
-xa_fs_hl_pick_n(Ks, CntM, PreM, Valtbl, Rem, Id, Km, InsAcc) ->
+xa_fs_hl_pick_n(Ks, CntM, PreM, Valtbl, Rem, Id, Km, Pkm, InsAcc) ->
     case (Rem =< 0) of
-        true -> [Km, lists:reverse(InsAcc), Id];
+        true -> [Km, Pkm, lists:reverse(InsAcc), Id];
         false ->
             Bk = xa_fs_hl_pick_best(Ks, CntM, Km, nil, 0),
             case (Bk =:= nil orelse Bk =:= []) of
-                true -> [Km, lists:reverse(InsAcc), Id];
+                true -> [Km, Pkm, lists:reverse(InsAcc), Id];
                 false -> case maps:is_key(Bk, PreM) of
                     true -> xa_fs_hl_pick_n(
                         Ks,
@@ -5054,6 +5056,7 @@ xa_fs_hl_pick_n(Ks, CntM, PreM, Valtbl, Rem, Id, Km, InsAcc) ->
                         al_wrap((Rem - 1)),
                         Id,
                         al_put(Km, Bk, maps:get(Bk, PreM, nil)),
+                        Pkm,
                         InsAcc
                     );
                     false -> Fr = xa_air_opt_fresh_var("_fshk_", Id, Valtbl),
@@ -5067,6 +5070,7 @@ xa_fs_hl_pick_n(Ks, CntM, PreM, Valtbl, Rem, Id, Km, InsAcc) ->
                         al_wrap((Rem - 1)),
                         al_cdr(Fr),
                         al_put(Km, Bk, Vn),
+                        al_put(Pkm, Bk, Vn),
                         al_cons(Mi, InsAcc)
                     )
                 end
@@ -5183,17 +5187,23 @@ xa_fs_hl_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, 
                     );
                 false ->
                     Cr = xa_fs_hl_count_blks(Bids, Bm, IsX64, #{}, nil),
-                    E0 = maps:get(0, Bm, nil),
-                    Pm0 = xa_fs_hl_pre_defs(E0, 0, al_len(E0), #{}),
-                    PreM = case (is_number(Pre) andalso (not (Pre =:= 0))) of
-                        true ->
-                            Pv0 = maps:get(Pre, Bm, nil),
-                            xa_fs_hl_pre_defs(Pv0, 0, al_len(Pv0), Pm0);
-                        false -> Pm0
+                    PreM = case (Pre =:= entry) of
+                        true -> #{};
+                        false ->
+                            E0 = maps:get(0, Bm, nil),
+                            Pm0 = xa_fs_hl_pre_defs(E0, 0, al_len(E0), #{}),
+                            case (is_number(Pre) andalso (not (Pre =:= 0))) of
+                                true ->
+                                    Pv0 = maps:get(Pre, Bm, nil),
+                                    xa_fs_hl_pre_defs(Pv0, 0, al_len(Pv0), Pm0);
+                                false -> Pm0
+                            end
                     end,
-                    Pr = xa_fs_hl_pick_n(al_cdr(Cr), al_car(Cr), PreM, Valtbl, 4, Id, #{}, nil),
+                    Pr = xa_fs_hl_pick_n(al_cdr(Cr), al_car(Cr), PreM, Valtbl, 4, Id, #{}, #{}, nil),
                     Km = al_nth(0, Pr),
-                    Pins = al_nth(1, Pr),
+                    Pkm = al_nth(1, Pr),
+                    Pins = al_nth(2, Pr),
+                    Nid = al_nth(3, Pr),
                     case (al_len(Km) =:= 0) of
                         true ->
                             xa_fs_hl_loops(
@@ -5207,7 +5217,7 @@ xa_fs_hl_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, 
                                 Valtbl,
                                 Bm,
                                 EntryIns,
-                                al_nth(2, Pr),
+                                Nid,
                                 IsX64,
                                 Chg
                             );
@@ -5225,7 +5235,7 @@ xa_fs_hl_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, 
                                     Valtbl,
                                     Bm1,
                                     EntryIns,
-                                    al_nth(2, Pr),
+                                    Nid,
                                     IsX64,
                                     true
                                 );
@@ -5241,12 +5251,12 @@ xa_fs_hl_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, 
                                         Valtbl,
                                         Bm1,
                                         xa_append_fast(EntryIns, Pins),
-                                        al_nth(2, Pr),
+                                        Nid,
                                         IsX64,
                                         true
                                     );
                                     false -> Pv = maps:get(Pre, Bm1, nil),
-                                    PvRw = xa_fs_hl_rw_insts(Pv, 0, al_len(Pv), IsX64, Km, nil, nil),
+                                    PvRw = xa_fs_hl_rw_insts(Pv, 0, al_len(Pv), IsX64, Pkm, nil, nil),
                                     Pv2 = case (PvRw =:= nil orelse PvRw =:= []) of
                                         true -> Pv;
                                         false -> PvRw
@@ -5263,7 +5273,7 @@ xa_fs_hl_loops(Hdrs, Hm, PredsM, Rn, Rpo, Blocks, Blkidx, Valtbl, Bm, EntryIns, 
                                         Valtbl,
                                         al_put(Bm1, Pre, Npv),
                                         EntryIns,
-                                        al_nth(2, Pr),
+                                        Nid,
                                         IsX64,
                                         true
                                     )
@@ -5292,13 +5302,14 @@ xa_fs_hl_lca(A, B, Idom, Rn) ->
         end
     end.
 
-%% Collect per-constant `(lca-blk . use-count)` across all blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
+%% Collect per-constant `(lca-blk . use-count)` across reachable blocks `b..nb-1` for both `l.add (imm-i k) 0` and big `imm-i k`.
 % local
 xa_fs_hl_scan_const_blks(Bm, B, Nb, IsX64, Idom, Rn, LcaM, CntM, Ks) ->
     case (B >= Nb) of
         true -> [LcaM, CntM, Ks];
-        false ->
-            Iv = maps:get(B, Bm, nil),
+        false -> case (not maps:is_key(B, Rn)) of
+            true -> xa_fs_hl_scan_const_blks(Bm, al_wrap((B + 1)), Nb, IsX64, Idom, Rn, LcaM, CntM, Ks);
+            false -> Iv = maps:get(B, Bm, nil),
             Cm = al_car(xa_fs_hl_count_insts(Iv, 0, al_len(Iv), IsX64, #{}, nil)),
             Pm = xa_fs_hl_pre_defs(Iv, 0, al_len(Iv), #{}),
             R = xa_fs_hl_upd_blks(xa_append_fast(maps:keys(Cm), maps:keys(Pm)), B, Idom, Rn, LcaM, CntM, Ks),
@@ -5313,6 +5324,7 @@ xa_fs_hl_scan_const_blks(Bm, B, Nb, IsX64, Idom, Rn, LcaM, CntM, Ks) ->
                 al_nth(1, R),
                 al_nth(2, R)
             )
+        end
     end.
 
 %% Update `(lca-m cnt-m ks)` with every constant in `ck` seen in block `b`.
@@ -5380,6 +5392,7 @@ xa_fs_hl_drop_dups(Iv, I, N, Km, Acc, Subst) ->
             Args = xa_air_inst_args(Ins),
             K = case ((Op =:= "l.add") andalso
                 (is_list(Dsts) andalso Dsts =/= []) andalso
+                (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
                 (is_list(Args) andalso Args =/= []) andalso
                 al_pairp(al_cdr(Args)) andalso
                 (al_nth(1, Args) =:= ['imm-i', 0]) andalso
