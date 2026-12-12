@@ -2029,6 +2029,13 @@
 (def- xav-a64-gc-andbm-fix-p ((immr i64) (imms i64)) -> bool
   (and (fx>= immr 1) (fx<= immr 61) (fx>= imms 0) (fx< imms immr)))
 
+;; True when a 64-bit `N=0` repeating bitmask immediate `(immr, imms)` has low 3 bits `000` (32/16/8/4-bit elements).
+(def- xav-a64-gc-bm0-fix-p ((immr i64) (imms i64)) -> bool
+  (or (and (fx>= immr 1) (fx<= immr 29) (fx>= imms 0) (fx< imms immr))
+      (and (fx>= immr 1) (fx<= immr 13) (fx>= imms 32) (fx< (fx- imms 32) immr))
+      (and (fx>= immr 1) (fx<= immr 5) (fx>= imms 48) (fx< (fx- imms 48) immr))
+      (and (fx= immr 1) (fx= imms 56))))
+
 ;; True when `(ubfm rd rn immr imms)` is a `ubfiz`/`lsl` left-inserting by `64 - immr >= 3` bits (`1 <= immr <= 61`, `0 <= imms < immr`).
 (def- xav-a64-gc-ubfm-fix-p ((immr i64) (imms i64)) -> bool
   (and (fx>= immr 1) (fx<= immr 61) (fx>= imms 0) (fx< imms immr)))
@@ -2430,10 +2437,12 @@
        (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
          (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
            (let* ((is-pf (and (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix)))
-                  (s1 (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2))
-                  (inm (fxor (if (and (fx>= r1 0) (fx< r1 31)) (fxor (xav-bit r1) (get-or om r1 0)) 0)
-                             (if (and (fx>= r2 0) (fx< r2 31)) (fxor (xav-bit r2) (get-or om r2 0)) 0))))
-             (if (and (fx>= rd 0) (fx< rd 31) (not (fx= inm 0)) (fx= (fxand inm (xav-bit rd)) 0))
+                  (inm0 (fxor (if (and (fx>= r1 0) (fx< r1 31)) (fxor (xav-bit r1) (get-or om r1 0)) 0)
+                              (if (and (fx>= r2 0) (fx< r2 31)) (fxor (xav-bit r2) (get-or om r2 0)) 0)))
+                  (inm1 (if (fx= inm0 0) 0 (xav-a64-gc-expand-copies (map-keys om) om inm0 inm0)))
+                  (inm (if (and (fx>= rd 0) (fx< rd 31)) (fxand inm1 (fxxor (xav-bit rd) -1)) inm1))
+                  (s1 (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))
+             (if (and (fx>= rd 0) (fx< rd 31) (not (fx= inm 0)))
                (put s1 15 (put (at s1 15) rd inm))
                s1)))))
       ((or (eq op 'orr-bm) (eq op 'eor-bm))
@@ -2442,18 +2451,11 @@
            (let* ((m8 (xav-a64-gc-andbm-fix-p ir is))
                   (is-pf (and m8 (xav-a64-gc-reg-pfix-p rn pfix))))
              (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
-      ((or (eq op 'add-r-lsl) (eq op 'sub-r-lsl) (eq op 'orr-r-lsl) (eq op 'eor-r-lsl) (eq op 'and-r-lsl))
-       (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)) (sh (xav-i4 ins)))
-         (if (not (and (fixnump rd) (fixnump r1) (fixnump r2) (fixnump sh))) st0
-           (let* ((r2-pf (or (fx>= sh 3) (xav-a64-gc-reg-pfix-p r2 pfix)))
-                  (is-pf (if (eq op 'and-r-lsl) (or (xav-a64-gc-reg-pfix-p r1 pfix) r2-pf)
-                           (and (xav-a64-gc-reg-pfix-p r1 pfix) r2-pf))))
-             (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
-      ((or (eq op 'madd) (eq op 'msub))
-       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (rm (xav-i3 ins)) (ra (xav-i4 ins)))
-         (if (not (and (fixnump rd) (fixnump rn) (fixnump rm) (fixnump ra))) st0
-           (let* ((prod-pf (or (xav-a64-gc-reg-pfix-p rn pfix) (xav-a64-gc-reg-pfix-p rm pfix)))
-                  (is-pf (and prod-pf (xav-a64-gc-reg-pfix-p ra pfix))))
+      ((or (eq op 'orr-bm0) (eq op 'eor-bm0) (eq op 'and-bm0))
+       (let ((rd (xav-i1 ins)) (rn (xav-i2 ins)) (ir (xav-i3 ins)) (is (xav-i4 ins)))
+         (if (not (and (fixnump rd) (fixnump rn) (fixnump ir) (fixnump is))) st0
+           (let* ((m8 (xav-a64-gc-bm0-fix-p ir is))
+                  (is-pf (if (eq op 'and-bm0) (or m8 (xav-a64-gc-reg-pfix-p rn pfix)) (and m8 (xav-a64-gc-reg-pfix-p rn pfix)))))
              (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
       ((or (eq op 'add-r) (eq op 'sub-r) (eq op 'adds-r) (eq op 'subs-r) (eq op 'eor-r) (eq op 'and-r) (eq op 'mul))
        (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
@@ -2583,7 +2585,8 @@
            (let* ((keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0)))
                   (ncfxm (if keep-ci (at st0 12) 0))
                   (ncinv (if keep-ci (at st0 13) -2))
-                  (orig (if (and (fx>= rs 0) (fx< rs 31) (has om (fx+ rs 256))) (get om (fx+ rs 256)) rs))
+                  (orig0 (if (and (fx>= rs 0) (fx< rs 31) (has om (fx+ rs 256))) (get om (fx+ rs 256)) rs))
+                  (orig (if (fx= orig0 rd) rs orig0))
                   (s1 (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-reg-tag-p rs rr) (xav-a64-gc-reg-nfx-p rs nfx)
                         (xav-a64-gc-reg-pfix-p rs pfix)
                         (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0)))
@@ -2603,11 +2606,12 @@
                                 (fx= (get-or om 131 -1) rd)
                                 (not (fx= (fxand (get-or om 129 0) (xav-bit rd)) 0))
                                 (xav-a64-gc-reg-pfix-p r1 pfix)))
-                  (ci (at st0 13)) (cf (at st0 12))
-                  (r1-fx (and (fx= ci -1) (or (equal cc "eq") (equal cc "e")) (fx>= r1 0) (fx< r1 26)
-                              (fx= (fxand am (xav-bit r1)) 0) (not (fx= (fxand cf (xav-bit r1)) 0))))
-                  (r2-fx (and (fx= ci -1) (equal cc "ne") (fx>= r2 0) (fx< r2 26)
-                              (fx= (fxand am (xav-bit r2)) 0) (not (fx= (fxand cf (xav-bit r2)) 0))))
+                  (fxm (if (and (fx= (at st0 13) -1) (not (fx= (at st0 12) 0)))
+                         (fxand (xav-a64-gc-expand-copies (map-keys om) om (at st0 12) (at st0 12))
+                           (fxxor (fxor am 2080374784) -1))
+                         0))
+                  (r1-fx (and (or (equal cc "eq") (equal cc "e")) (fx>= r1 0) (fx< r1 26) (not (fx= (fxand fxm (xav-bit r1)) 0))))
+                  (r2-fx (and (equal cc "ne") (fx>= r2 0) (fx< r2 26) (not (fx= (fxand fxm (xav-bit r2)) 0))))
                   (is-pf (or mv-keep (and (or r1-fx (xav-a64-gc-reg-pfix-p r1 pfix))
                                           (or r2-fx (xav-a64-gc-reg-pfix-p r2 pfix)))))
                   (is-tag (or mv-keep (and (or r1-fx (xav-a64-gc-reg-tag-p r1 rr))
