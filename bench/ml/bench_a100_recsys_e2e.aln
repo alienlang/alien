@@ -164,6 +164,29 @@
 (def- sum-prefix-f32 ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
   (if (fx>= i n) acc (sum-prefix-f32 v (fx+ i 1) n (f64+ acc (f64 (f32-vec-ref v i))))))
 
+;; Fills deterministic nonuniform weights matching bench_a100_recsys_e2e_pt.py det_w(n, seed).
+(def- fill-det-w ((dst !f32-vec) (i i64) (n i64) (seed i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (let* ((m (fxmod (fx+ (fx* i 31) seed) 97))
+           (v (f64/ (f64 (fx- m 48)) 1000.0)))
+      (fill-det-w (f32-vec-set dst i v) (fx+ i 1) n seed))))
+
+;; Uploads a deterministic nonuniform bf16 weight tensor matching PyTorch det_w(n, seed).
+(def- mk-det-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (upload-bf16! sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-det-w d 0 n seed))))
+
+;; Formats up to k evenly-strided elements of v as a JSON float array.
+(def- sample-f32-loop ((v f32-vec) (i i64) (k i64) (step i64) (acc (list str))) -> (list str)
+  (if (fx>= i k) (reverse acc)
+    (sample-f32-loop v (fx+ i 1) k step (cons (str (f64 (f32-vec-ref v (fx* i step)))) acc))))
+
+;; Returns a JSON float array of up to max-k evenly-strided elements from v.
+(def- sample-f32-json ((v f32-vec) (max-k i64)) -> str
+  (let* ((n (len v))
+         (k (if (fx< n max-k) n max-k))
+         (step (if (fx> k 0) (fx/ n k) 1)))
+    (cat "[" (string-join (sample-f32-loop v 0 k step nil) ",") "]")))
+
 (def- fill-ple-idx ((dst !i32-vec) (i i64) (n i64) (d-raw i64)) -> i32-vec
   (if (fx>= i n) dst (fill-ple-idx (i32-vec-set dst i (fxmod i d-raw)) (fx+ i 1) n d-raw)))
 
@@ -254,17 +277,17 @@
          (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
          (hlo (mk-dev! sess 'f32 d-ple 0.0))
          (hiw (mk-dev! sess 'f32 d-ple 1.0))
-         (hu0 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
-         (hv0 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
-         (hb0 (mk-dev! sess 'bf16 d-ple 0.0))
-         (hu1 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
-         (hv1 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
-         (hb1 (mk-dev! sess 'bf16 d-ple 0.0))
-         (hwq (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
-         (hwk (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
-         (hwv (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hu0 (mk-det-bf16! sess (fx* d-ple rank) 11))
+         (hv0 (mk-det-bf16! sess (fx* rank d-ple) 17))
+         (hb0 (mk-det-bf16! sess d-ple 23))
+         (hu1 (mk-det-bf16! sess (fx* d-ple rank) 29))
+         (hv1 (mk-det-bf16! sess (fx* rank d-ple) 37))
+         (hb1 (mk-det-bf16! sess d-ple 41))
+         (hwq (mk-det-bf16! sess (fx* d-ple d-attn) 43))
+         (hwk (mk-det-bf16! sess (fx* d-ple d-attn) 53))
+         (hwv (mk-det-bf16! sess (fx* d-ple d-attn) 59))
          (hm  (unwrap "hm" (rt/rt-upload-f32 sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-varlen-mask d b-req l-seq 0 0)))))
-         (hwh (mk-dev! sess 'bf16 (fx* d-attn nt) 0.02))
+         (hwh (mk-det-bf16! sess (fx* d-attn nt) 67))
          (in-hs (list hx hci hlo hiw hu0 hv0 hb0 hu1 hv1 hb1 hwq hwk hwv hm hwh))
          (wo (run-iters! sess pid in-hs nil 0 25))
          (_s0 (unwrap "sy0" (rt/rt-sync sess)))
@@ -285,7 +308,8 @@
          (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0))
          (log-f32 (download-as-f32! sess (at mo2 0) nil))
          (samp0 (f64 (f32-vec-ref log-f32 0)))
-         (sampsum (sum-prefix-f32 log-f32 0 (if (fx< (len log-f32) 64) (len log-f32) 64) 0.0)))
+         (sampsum (sum-prefix-f32 log-f32 0 (if (fx< (len log-f32) 64) (len log-f32) 64) 0.0))
+         (log-js (sample-f32-json log-f32 128)))
     (free-hs! sess (append in-hs mo2))
     (unwrap "pf" (rt/rt-plan-free sess pid))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"serve\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
@@ -293,7 +317,7 @@
          ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str mean-us)
          ",\"alien_p50_us\":" (str p50-us) ",\"alien_p99_us\":" (str p99-us)
          ",\"alien_req_qps\":" (str qps) ",\"alien_sample_0\":" (str samp0)
-         ",\"alien_sample_sum\":" (str sampsum) "}")))
+         ",\"alien_sample_sum\":" (str sampsum) ",\"alien_logits_sample\":" log-js "}")))
 
 ;; Builds and benchmarks fused E2E Training Step (PLE -> 2L SiLU DCN-V2 -> Q/K/V -> Listwise Attn -> Head -> Multi-Task Masked BCE + full backward!).
 (def- bench-train! ((sess rt/RtSession) (cell str) (b-req i64) (l-seq i64) (iters i64)) -> str (!io !fs !net !try)
@@ -369,10 +393,12 @@
          (l9 (rebase-tail (drop-n (rc/rcplan-lines p-dcn-b) fwd-k) fwd-k off1 off9 nil))
          (o-du0 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 2) fwd-k)))
          (o-dv0 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 3) fwd-k)))
+         (o-db0 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 4) fwd-k)))
          (o-du1 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 5) fwd-k)))
          (o-dv1 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 6) fwd-k)))
+         (o-db1 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 7) fwd-k)))
          (all-lines (append l0 (append l1 (append l2 (append l3 (append l4 (append l5 (append l6 (append l7 (append l8 l9))))))))))
-         (outs (list o-loss o-dwh o-dwq o-dwk o-dwv o-du0 o-dv0 o-du1 o-dv1))
+         (outs (list o-loss o-dwh o-dwq o-dwk o-dwv o-du0 o-dv0 o-db0 o-du1 o-dv1 o-db1))
          (t-c0 (sys-time-ns))
          (pid (unwrap "pcreate-tr" (rt/rt-plan-create sess 18 outs all-lines)))
          (t-c1 (sys-time-ns))
@@ -380,17 +406,17 @@
          (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
          (hlo (mk-dev! sess 'f32 d-ple 0.0))
          (hiw (mk-dev! sess 'f32 d-ple 1.0))
-         (hu0 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
-         (hv0 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
-         (hb0 (mk-dev! sess 'bf16 d-ple 0.0))
-         (hu1 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
-         (hv1 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
-         (hb1 (mk-dev! sess 'bf16 d-ple 0.0))
-         (hwq (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
-         (hwk (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
-         (hwv (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hu0 (mk-det-bf16! sess (fx* d-ple rank) 11))
+         (hv0 (mk-det-bf16! sess (fx* rank d-ple) 17))
+         (hb0 (mk-det-bf16! sess d-ple 23))
+         (hu1 (mk-det-bf16! sess (fx* d-ple rank) 29))
+         (hv1 (mk-det-bf16! sess (fx* rank d-ple) 37))
+         (hb1 (mk-det-bf16! sess d-ple 41))
+         (hwq (mk-det-bf16! sess (fx* d-ple d-attn) 43))
+         (hwk (mk-det-bf16! sess (fx* d-ple d-attn) 53))
+         (hwv (mk-det-bf16! sess (fx* d-ple d-attn) 59))
          (hm  (unwrap "hm" (rt/rt-upload-f32 sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-varlen-mask d b-req l-seq 0 0)))))
-         (hwh (mk-dev! sess 'bf16 (fx* d-attn nt) 0.02))
+         (hwh (mk-det-bf16! sess (fx* d-attn nt) 67))
          (hy  (upload-bf16! sess (let (((d !f32-vec) (f32-vec-make (fx* n nt) 0.0))) (fill-det-y d 0 (fx* n nt)))))
          (hrw (mk-dev! sess 'f32 n 1.0))
          (htw (mk-dev! sess 'f32 nt 1.0))
@@ -406,15 +432,35 @@
          (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0))
          (loss-v (download-as-f32! sess (at mo 0) t))
          (dwh-v (download-as-f32! sess (at mo 1) nil))
+         (du0-v (download-as-f32! sess (at mo 5) nil))
+         (dv0-v (download-as-f32! sess (at mo 6) nil))
+         (db0-v (download-as-f32! sess (at mo 7) nil))
+         (du1-v (download-as-f32! sess (at mo 8) nil))
+         (dv1-v (download-as-f32! sess (at mo 9) nil))
+         (db1-v (download-as-f32! sess (at mo 10) nil))
          (aloss (f64 (f32-vec-ref loss-v 0)))
-         (adwh (sum-prefix-f32 dwh-v 0 (if (fx< (len dwh-v) 64) (len dwh-v) 64) 0.0)))
+         (adwh (sum-prefix-f32 dwh-v 0 (if (fx< (len dwh-v) 64) (len dwh-v) 64) 0.0))
+         (dwh-js (sample-f32-json dwh-v 64))
+         (du0-js (sample-f32-json du0-v 64))
+         (dv0-js (sample-f32-json dv0-v 64))
+         (db0-js (sample-f32-json db0-v 384))
+         (du1-js (sample-f32-json du1-v 64))
+         (dv1-js (sample-f32-json dv1-v 64))
+         (db1-js (sample-f32-json db1-v 384)))
     (free-hs! sess (append in-hs mo))
     (unwrap "pf" (rt/rt-plan-free sess pid))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"train\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
          ",\"seq_len\":" (str l-seq) ",\"cands\":" (str n) ",\"n_tasks\":" (str nt)
          ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us)
          ",\"alien_cands_per_sec\":" (str cands-s) ",\"alien_loss\":" (str aloss)
-         ",\"alien_dwh_sum\":" (str adwh) "}")))
+         ",\"alien_dwh_sum\":" (str adwh)
+         ",\"alien_dwh_sample\":" dwh-js
+         ",\"alien_du0_sample\":" du0-js
+         ",\"alien_dv0_sample\":" dv0-js
+         ",\"alien_db0_sample\":" db0-js
+         ",\"alien_du1_sample\":" du1-js
+         ",\"alien_dv1_sample\":" dv1-js
+         ",\"alien_db1_sample\":" db1-js "}")))
 
 (def main () -> i64 (!io !fs !net !exec !try)
   (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_recsys_e2e.json"))
