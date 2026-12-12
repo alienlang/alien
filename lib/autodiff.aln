@@ -186,10 +186,10 @@
   ;; Scales a dual number by a scalar constant without allocating a dummy constant Dual.
   (def dual-scale ((s f64) (x Dual)) -> Dual
     (make-dual (f64* s (dual-val x)) (f64* s (dual-dot x))))
-  ;; Squares a dual number using 2*a*u with one fewer multiply than dual-mul.
+  ;; Squares a dual number using 2*(a*u) with one fewer multiply than dual-mul and exact overflow parity.
   (def dual-sq ((x Dual)) -> Dual
-    (let ((a (dual-val x)) (u (dual-dot x)))
-      (make-dual (f64* a a) (f64* (f64+ a a) u))))
+    (let* ((a (dual-val x)) (au (f64* a (dual-dot x))))
+      (make-dual (f64* a a) (f64+ au au))))
   ;; Adds a scalar constant to a dual number without allocating a dummy constant Dual.
   (def dual-add-const ((x Dual) (c f64)) -> Dual
     (make-dual (f64+ (dual-val x) c) (dual-dot x)))
@@ -296,10 +296,11 @@
   (def hyper-scale ((s f64) (x HyperDual)) -> HyperDual
     (make-hyperdual (f64* s (hyperdual-v x)) (f64* s (hyperdual-d1 x))
       (f64* s (hyperdual-d2 x)) (f64* s (hyperdual-d12 x))))
-  ;; Squares a hyper-dual number using 2*a factors with fewer multiplies than hyper-mul.
+  ;; Squares a hyper-dual number with fewer multiplies than hyper-mul and exact overflow parity.
   (def hyper-sq ((x HyperDual)) -> HyperDual
-    (let* ((a (hyperdual-v x)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x)) (w (hyperdual-d12 x)) (a2 (f64+ a a)))
-      (make-hyperdual (f64* a a) (f64* a2 u) (f64* a2 v) (f64+ (f64* a2 w) (f64* (f64+ u u) v)))))
+    (let* ((a (hyperdual-v x)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x)) (w (hyperdual-d12 x))
+           (au (f64* a u)) (av (f64* a v)) (aw (f64* a w)) (uv (f64* u v)))
+      (make-hyperdual (f64* a a) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv)))))
   ;; Computes c - x for scalar constant c and hyper-dual x without allocating a dummy constant HyperDual.
   (def hyper-rsub-const ((c f64) (x HyperDual)) -> HyperDual
     (make-hyperdual (f64- c (hyperdual-v x)) (f64- 0.0 (hyperdual-d1 x))
@@ -408,7 +409,7 @@
         (gradient f x base 0 (len x) (f64-vec-make (len x) 0.0)))
       (res/Err "autodiff: invalid gradient input")))
 
-  ;; Fuses validity check, primal capture (on column 0), and column scatter in one pass.
+  ;; Fuses validity check, primal capture (on column 0), and column scatter in one pass before looping columns j >= 1.
   (def- scatter-col0 ((f DualVecFn) (x f64-vec) (base (vec Dual)) (y (vec Dual)) (i i64) (m i64) (n i64) (pos i64)
                       (primal !f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
     (if (fx= i m) (columns f x base 1 m n primal out)
@@ -417,17 +418,16 @@
           (scatter-col0 f x base y (fx+ i 1) m n (fx+ pos n) (f64-vec-set primal i v) (f64-vec-set out pos t0))
           (res/Err "autodiff: invalid callback output")))))
 
-  ;; Fuses validity check and Jacobian column scatter in one pass.
-  (def- scatter-col ((f DualVecFn) (x f64-vec) (base (vec Dual)) (y (vec Dual)) (j i64) (i i64) (m i64) (n i64) (pos i64)
-                     (primal f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
-    (if (fx= i m) (columns f x base (fx+ j 1) m n primal out)
+  ;; Fuses validity check and Jacobian column scatter in one self-tail-recursive pass; returns empty vec on invalid output.
+  (def- scatter-col ((y (vec Dual)) (i i64) (m i64) (n i64) (pos i64)
+                     (out !f64-vec)) -> !f64-vec
+    (if (fx= i m) out
       (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
         (if (and (fin? v) (fin? t0))
-          (scatter-col f x base y j (fx+ i 1) m n (fx+ pos n) primal (f64-vec-set out pos t0))
-          (res/Err "autodiff: invalid callback output")))))
+          (scatter-col y (fx+ i 1) m n (fx+ pos n) (f64-vec-set out pos t0))
+          (f64-vec-make 0 0.0)))))
 
-  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero (each seeded input is
-  ;; one functional put on the shared base).
+  ;; Assembles the Jacobian in n evaluations and captures their shared primal at column zero (O(1) Wasm32 stack).
   (def- columns ((f DualVecFn) (x f64-vec) (base (vec Dual)) (j i64) (m i64) (n i64)
                  (primal f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
     (if (fx= j n)
@@ -438,7 +438,11 @@
            (res/Err "autodiff: invalid callback output"))
           ((fx= j 0)
            (scatter-col0 f x base ys 0 m n 0 (f64-vec-make m 0.0) out))
-          (t (scatter-col f x base ys j 0 m n j primal out))))))
+          (t
+           (let (((o1 !f64-vec) (scatter-col ys 0 m n j out)))
+             (if (fx= (f64-vec-len o1) 0)
+               (res/Err "autodiff: invalid callback output")
+               (columns f x base (fx+ j 1) m n primal o1))))))))
 
   ;; Extracts primals and column-0 tangents in one pass, keeping primal failure distinct from tangent failure.
   (def- unpack-col0-checked ((y (vec Dual)) (i i64) (m i64) (vals !f64-vec) (c0 !f64-vec) (ok bool)) -> (res/Result EvalCol0 str)
