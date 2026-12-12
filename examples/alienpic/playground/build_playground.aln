@@ -99,7 +99,7 @@
       (need (<= (cdr ix) end) "Wasm export index truncated")
       (wasm-parse-exports b (cdr ix) end (- rem 1) (cons (cons nm kd) acc)))))
 
-;; Validate custom section name against forbidden debug, provenance, and dynamic-linking metadata.
+;; Validate custom section: when allow-name is nil (all 7 final artifacts), reject EVERY custom section (id == 0).
 (def- wasm-check-custom ((b str) (body i64) (end i64) (allow-name bool)) -> bool
   (let* ((nl (wasm-u32-leb b body end 1 0))
          (ns (cdr nl))
@@ -112,7 +112,8 @@
     (need (not (equal cname "linking")) "forbidden Wasm custom section: linking")
     (need (not (equal cname "dylink")) "forbidden Wasm custom section: dylink")
     (need (not (equal cname "dylink.0")) "forbidden Wasm custom section: dylink.0")
-    (need (or allow-name (not (equal cname "name"))) "unexpected unstripped Wasm custom section: name")
+    (need (and allow-name (equal cname "name"))
+      (cat "unexpected Wasm custom section: " cname))
     t))
 
 ;; Walk every section of a Wasm binary, enforcing canonical order, 0 imports, memory/table/start bounds, and exports.

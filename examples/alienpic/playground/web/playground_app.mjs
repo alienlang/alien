@@ -67,6 +67,7 @@ async function fetchText(url) {
 /** Simple promise RPC wrapper for ML and LLM ES-module Web Workers. */
 function makeWorkerRpc(worker) {
   let nextId = 1;
+  let closed = false;
   const inflight = new Map();
   worker.onmessage = (ev) => {
     const m = ev.data || {};
@@ -76,19 +77,27 @@ function makeWorkerRpc(worker) {
     p.resolve(m);
   };
   worker.onerror = (err) => {
+    closed = true;
     for (const [, p] of inflight) p.reject(new Error(err?.message || "Worker error"));
     inflight.clear();
   };
   return {
     call(payload, transfer = []) {
+      if (closed) return Promise.reject(new Error("Worker terminated"));
       const id = nextId++;
       return new Promise((resolve, reject) => {
         inflight.set(id, { resolve, reject });
-        if (transfer && transfer.length > 0) worker.postMessage({ ...payload, id }, transfer);
-        else worker.postMessage({ ...payload, id });
+        try {
+          if (transfer && transfer.length > 0) worker.postMessage({ ...payload, id }, transfer);
+          else worker.postMessage({ ...payload, id });
+        } catch (err) {
+          inflight.delete(id);
+          reject(err);
+        }
       });
     },
     terminate() {
+      closed = true;
       for (const [, p] of inflight) p.reject(new Error("Worker terminated"));
       inflight.clear();
       worker.terminate();
@@ -239,12 +248,24 @@ export async function bootPlayground() {
   let whReady = false;
   let whSummary = null;
   let mlRpc = null;
+  let mlPendingRpc = null;
+  let mlEverInitialized = false;
   let mlReady = false;
   let mlLastPackB64 = "";
+  let activeCheckpointRev = 0;
+  let mlCheckpointLock = Promise.resolve();
+  function withMlCheckpointLock(fn) {
+    const run = mlCheckpointLock.then(fn, fn);
+    mlCheckpointLock = run.catch(() => {});
+    return run;
+  }
   let mlRankMode = "off";
   let mlLastEval = null;
   let mlTrainHistory = [];
   let cachedMlSplit = null;
+  let cachedMlSplitCatalogRev = -1;
+  let cachedMlSplitMaxTrain = 0;
+  let cachedMlSplitMaxVal = 0;
   let llmRpc = null;
   let llmLoaded = false;
   let llmGenerating = false;
@@ -267,6 +288,83 @@ export async function bootPlayground() {
       "/data/packs/manifest.json": packsManifestText,
     },
     onStateChange: (snap) => osUi?.refresh(snap),
+    onBootChange: ({ bootId: nextBootId, faulted = false } = {}) => {
+      try { clearPendingConfirmCards(); } catch { /* ignore */ }
+      // Terminate both any active AND any in-flight pending old-boot ML worker immediately on boot change or terminal fault!
+      // Only spawn a replacement ML worker after a verified live boot (!faulted).
+      try {
+        mlReady = false;
+        if (mlRpc) { mlRpc.terminate(); mlRpc = null; }
+        if (mlPendingRpc) { mlPendingRpc.terminate(); mlPendingRpc = null; }
+        mlLastEval = null;
+        mlTrainHistory = [];
+        mlMetricsEl.textContent = faulted
+          ? "AlienOS kernel faulted (halted fail-closed)."
+          : "AlienOS rebooted; reloading ML checkpoint...";
+        mlChart.replaceChildren();
+        mlLog.textContent = "";
+        if (mlRankMode !== "off") host?.pushFeedToVm?.().catch(() => {});
+        if (!faulted && mlEverInitialized && mlLastPackB64) {
+          const bId = Number(nextBootId || osHost.getBootId());
+          const wGen = osHost.getDomainGen("alienml");
+          const freshW = new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
+          const freshRpc = makeWorkerRpc(freshW);
+          mlPendingRpc = freshRpc;
+          freshRpc.call({
+            type: "INIT",
+            wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
+            packB64: mlLastPackB64,
+            bootId: bId,
+            workerGen: wGen,
+          }).then(async (initR) => {
+            if (mlPendingRpc === freshRpc) mlPendingRpc = null;
+            if (initR?.ok && osHost.getBootId() === bId && osHost.getDomainGen("alienml") === wGen) {
+              if (mlRpc && mlRpc !== freshRpc) mlRpc.terminate();
+              mlRpc = freshRpc;
+              mlReady = true;
+              const reloadCkptRev = ++activeCheckpointRev;
+              const evalGate = osHost.checkMlRead("reboot_eval");
+              const liveCatRev = whClient.getState().catalogRev;
+              if (!evalGate.ok) {
+                mlMetricsEl.textContent = `Alien-ML reloaded (eval hidden: ${evalGate.error})`;
+              } else if (cachedMlSplit?.val?.length && cachedMlSplitCatalogRev === liveCatRev) {
+                const ev = await freshRpc.call({
+                  type: "EVAL_SPLIT",
+                  packB64: mlLastPackB64,
+                  expectBootId: bId,
+                  expectWorkerGen: wGen,
+                  rows: cachedMlSplit.val,
+                }).catch(() => null);
+                if (ev?.ok && ev.data && activeCheckpointRev === reloadCkptRev && mlRpc === freshRpc && osHost.getBootId() === bId && osHost.getDomainGen("alienml") === wGen && whClient.getState().catalogRev === liveCatRev) {
+                  const dispGate = osHost.checkMlRead("reboot_eval_display");
+                  if (!dispGate.ok) {
+                    mlMetricsEl.textContent = `Alien-ML reloaded (eval hidden: ${dispGate.error})`;
+                  } else if (activeCheckpointRev === reloadCkptRev && mlRpc === freshRpc && osHost.getBootId() === bId) {
+                    mlLastEval = ev.data;
+                    mlTrainHistory = [{
+                      step: 0,
+                      loss: Number.isFinite(ev.data.eng_logloss) ? ev.data.eng_logloss : 0.55,
+                      auc: Number.isFinite(ev.data.eng_auc) ? ev.data.eng_auc : 0.72,
+                    }];
+                    renderMlEval(ev.data);
+                  }
+                } else if (mlRpc === freshRpc && activeCheckpointRev === reloadCkptRev) {
+                  mlMetricsEl.textContent = "Alien-ML checkpoint reloaded (validation unavailable)";
+                }
+              } else {
+                mlMetricsEl.textContent = "Alien-ML checkpoint reloaded (click Eval to score validation split)";
+              }
+              if (mlRankMode !== "off" && mlRpc === freshRpc) host?.pushFeedToVm?.().catch(() => {});
+            } else {
+              freshRpc.terminate();
+            }
+          }).catch(() => {
+            if (mlPendingRpc === freshRpc) mlPendingRpc = null;
+            freshRpc.terminate();
+          });
+        }
+      } catch { /* ignore */ }
+    },
     onDomainCrashRequest: (dom) => handleCrashDomain(dom),
     isDomainLazyIdle: (dom) => {
       if (dom === "alienai") return !llmLoaded;
@@ -281,7 +379,10 @@ export async function bootPlayground() {
     wasmUrl: meta("ap-warehouse-wasm") || "./alienpic_warehouse.wasm",
     framedReadOnly: framed,
     onStatus: (m) => setStatus("busy", m),
-    osCheckOp: (op) => (WH_WRITE_OPS.has(op) ? osHost.checkDwWrite(op) : osHost.checkDwRead(op)),
+    osCheckOp: (op, meta = {}) => {
+      const dom = meta && Object.prototype.hasOwnProperty.call(meta, "callerDomain") ? meta.callerDomain : "workbench";
+      return WH_WRITE_OPS.has(op) ? osHost.checkDwWrite(op, dom) : osHost.checkDwRead(op, dom);
+    },
     osTransfer: async ({ src, dst, label, bytes, stagePost, releasePost, discardPost }) => {
       const txBuf = bytes.slice().buffer;
       const xfer = await osHost.transferLinearBuffer({
@@ -314,8 +415,9 @@ export async function bootPlayground() {
       }).catch(() => {});
     },
     osGate: {
-      checkDbRead: (label) => osHost.checkDbRead(label),
-      checkDbWrite: (label) => osHost.checkDbWrite(label),
+      getBootId: () => osHost.getBootId(),
+      checkDbRead: (label, dom = "workbench") => osHost.checkDbRead(label, dom),
+      checkDbWrite: (label, dom = "workbench") => osHost.checkDbWrite(label, dom),
       authorizeConfirmedLike: (rec) => osHost.authorizeConfirmedLike(rec),
       authorizeConfirmedDraft: (rec) => osHost.authorizeConfirmedDraft(rec),
     },
@@ -335,27 +437,50 @@ export async function bootPlayground() {
     mlRankPill.classList.toggle("pg-ml-pill-on", mlRankMode !== "off");
   }
 
-  async function rankFeedCandidates(posts, feedData) {
-    if (mlRankMode === "off" || !mlReady || !mlRpc || posts.length === 0) return null;
-    const mlGate = osHost.checkMlRead("score_online");
-    if (!mlGate.ok) return null;
-    const cands = await engine.getFeedCandidates({});
+  async function rankFeedCandidates(posts, feedData, callerDomain = "alienpic-ui", modeOverride = null) {
+    const effMode = modeOverride !== null ? modeOverride : mlRankMode;
+    if (effMode === "off" || !mlReady || !mlRpc || !mlLastPackB64 || posts.length === 0) return null;
+    const mlGate = osHost.checkMlRead("score_online", callerDomain);
+    if (!mlGate.ok) return { denied: true, error: mlGate.error || "ERR_CAP_DENIED" };
+    const cands = await engine.getFeedCandidates({ callerDomain });
     if (!cands.ok || !cands.posts?.length) return null;
+    // Re-authorize the same caller immediately before dispatching the ML RPC (closes await TOCTOU)!
+    const mlGatePost = osHost.checkMlRead("score_online_exec", callerDomain);
+    if (!mlGatePost.ok) return { denied: true, error: mlGatePost.error || "ERR_CAP_DENIED" };
+    if (!mlReady || !mlRpc || !mlLastPackB64) return null;
     const byId = new Map(posts.map((p) => [p.id, p]));
     const scoringPosts = cands.posts.filter((c) => byId.has(c.id));
     if (scoringPosts.length === 0) return null;
-    const res = await mlRpc.call({
+    const scoreRpc = mlRpc;
+    const scoreCkptRev = activeCheckpointRev;
+    const res = await scoreRpc.call({
       type: "SCORE_ONLINE",
-      mode: mlRankMode,
+      packB64: mlLastPackB64,
+      mode: effMode,
       explorerWorld: "Europa",
       nowUnix: cands.now_unix || Math.floor(Date.now() / 1000),
       posts: scoringPosts,
     });
+    // Synchronously re-check caller ML read authority & checkpoint/worker identity AFTER awaiting SCORE_ONLINE!
+    const mlGateDisp = osHost.checkMlRead("score_online_display", callerDomain);
+    if (!mlGateDisp.ok) return { denied: true, error: mlGateDisp.error || "ERR_CAP_DENIED" };
+    if (!mlReady || mlRpc !== scoreRpc || activeCheckpointRev !== scoreCkptRev) return null;
     if (!res.ok || !res.data?.scores) return null;
     const scoreMap = new Map();
     for (const s of res.data.scores) scoreMap.set(s.id, s.score_pm | 0);
     const ordered = [...posts].sort((a, b) => (scoreMap.get(b.id) ?? 0) - (scoreMap.get(a.id) ?? 0));
-    return { posts: ordered, scoreMap };
+    return {
+      posts: ordered,
+      scoreMap,
+      validateCommit: () => {
+        const g = osHost.checkMlRead("score_online_commit", callerDomain);
+        if (!g.ok) return { ok: false, denied: true, error: g.error || "ERR_CAP_DENIED" };
+        if (!mlReady || mlRpc !== scoreRpc || activeCheckpointRev !== scoreCkptRev) {
+          return { ok: false, denied: false, error: "stale scoring checkpoint" };
+        }
+        return { ok: true };
+      },
+    };
   }
 
   const files = {
@@ -405,6 +530,7 @@ export async function bootPlayground() {
       assetBase: meta("ap-assets"),
       onOpenSsr: (pid) => { switchInsp("ssr"); refreshSsr(pid); },
       onRankFeed: rankFeedCandidates,
+      onCheckDbRead: (dom) => osHost.checkDbRead("feed_commit", dom),
       onOpenAiPanel: () => switchInsp("ai"),
       onPrefillUpload: (api, deadApi) => {
         if (api) uploadComposer = api;
@@ -438,24 +564,62 @@ export async function bootPlayground() {
       renderWhSummary(whSummary);
 
       const mlW = new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
-      mlRpc = makeWorkerRpc(mlW);
+      const bootRpc = makeWorkerRpc(mlW);
+      mlPendingRpc = bootRpc;
       mlLastPackB64 = bytesToBase64(recPack.bytes);
-      const initMl = await mlRpc.call({
+      mlEverInitialized = true;
+      const bootBId = osHost.getBootId();
+      const bootGen = osHost.getDomainGen("alienml");
+      const initMl = await bootRpc.call({
         type: "INIT",
         wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
         packB64: mlLastPackB64,
-        workerGen: osHost.getDomainGen("alienml"),
+        bootId: bootBId,
+        workerGen: bootGen,
       });
-      if (initMl.ok) {
+      if (mlPendingRpc === bootRpc) mlPendingRpc = null;
+      if (initMl.ok && osHost.getBootId() === bootBId && osHost.getDomainGen("alienml") === bootGen) {
+        if (mlRpc && mlRpc !== bootRpc) mlRpc.terminate();
+        mlRpc = bootRpc;
         mlReady = true;
-        cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
-        const ev = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
-        if (ev.ok && ev.data) {
-          mlLastEval = ev.data;
-          mlTrainHistory = [{ step: 0, loss: ev.data.eng_logloss || 0.55, auc: ev.data.eng_auc || 0.72 }];
-          renderMlEval(ev.data);
+        const bootCkptRev = ++activeCheckpointRev;
+        const bootCatRev = whClient.getState().catalogRev;
+        const split = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
+        cachedMlSplit = split;
+        cachedMlSplitCatalogRev = bootCatRev;
+        cachedMlSplitMaxTrain = 220;
+        cachedMlSplitMaxVal = 130;
+        if (activeCheckpointRev === bootCkptRev && mlRpc === bootRpc && osHost.getBootId() === bootBId && osHost.getDomainGen("alienml") === bootGen && whClient.getState().catalogRev === bootCatRev) {
+          const bootMlGate = osHost.checkMlRead("boot_eval");
+          if (!bootMlGate.ok) {
+            mlMetricsEl.textContent = `Alien-ML ready (eval hidden: ${bootMlGate.error})`;
+          } else {
+            const ev = await bootRpc.call({
+              type: "EVAL_SPLIT",
+              packB64: mlLastPackB64,
+              expectBootId: bootBId,
+              expectWorkerGen: bootGen,
+              rows: split.val || [],
+            });
+            if (ev.ok && ev.data && activeCheckpointRev === bootCkptRev && mlRpc === bootRpc && osHost.getBootId() === bootBId && osHost.getDomainGen("alienml") === bootGen && whClient.getState().catalogRev === bootCatRev) {
+              const dispGate = osHost.checkMlRead("boot_eval_display");
+              if (!dispGate.ok) {
+                mlMetricsEl.textContent = `Alien-ML ready (eval hidden: ${dispGate.error})`;
+              } else if (activeCheckpointRev === bootCkptRev && mlRpc === bootRpc && osHost.getBootId() === bootBId) {
+                mlLastEval = ev.data;
+                mlTrainHistory = [{
+                  step: 0,
+                  loss: Number.isFinite(ev.data.eng_logloss) ? ev.data.eng_logloss : 0.55,
+                  auc: Number.isFinite(ev.data.eng_auc) ? ev.data.eng_auc : 0.72,
+                }];
+                renderMlEval(ev.data);
+              }
+            }
+          }
         }
         osUi?.refresh();
+      } else {
+        bootRpc.terminate();
       }
     } catch (e) {
       whStats.textContent = `Warehouse/ML init note: ${e?.message || e}`;
@@ -570,9 +734,17 @@ export async function bootPlayground() {
     replayTape: () => (host && currentAmbc ? hotReloadReplayTape(host, currentAmbc, RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE) : -1),
   };
 
-  function applyActiveTab(source) {
-    const tab = activeTab;
+  const tabRev = { ui: 0, backend: 0, aql: 0, wh: 0, ml: 0 };
+
+  function applyActiveTab(source, explicitTab = null) {
+    const tab = explicitTab || activeTab;
+    const scheduledRev = tabRev[tab];
     const next = applyChain.then(async () => {
+      if (tabRev[tab] !== scheduledRev) return;
+      if (framed && (tab === "ui" || tab === "backend" || tab === "ml")) {
+        setStatus("err", "Framed read-only preview: code edits and live reloads are disabled inside an iframe.");
+        return;
+      }
       files[tab] = source;
       if (tab === "ui") {
         if (!framed) {
@@ -669,14 +841,34 @@ export async function bootPlayground() {
     highlightEl: doc.getElementById("pg-highlight"),
     highlightCodeEl: doc.getElementById("pg-highlight-code"),
     gutterEl: doc.getElementById("pg-gutter"),
-    onRun: (v) => applyActiveTab(v),
-    onChange: (v) => {
-      files[activeTab] = v;
-      if (!framed && autoChk.checked && (activeTab === "ui" || activeTab === "backend" || activeTab === "ml")) {
-        applyActiveTab(v);
+    readOnly: framed,
+    getContext: () => activeTab,
+    onInput: (v, editTab) => {
+      const targetTab = editTab || activeTab;
+      if (framed || targetTab !== activeTab) return;
+      tabRev[targetTab]++;
+      files[targetTab] = v;
+    },
+    onRun: (v) => applyActiveTab(v, activeTab),
+    onChange: (v, scheduledTab) => {
+      const targetTab = scheduledTab || activeTab;
+      if (framed || targetTab !== activeTab) return;
+      files[targetTab] = v;
+      if (autoChk.checked && (targetTab === "ui" || targetTab === "backend" || targetTab === "ml")) {
+        applyActiveTab(v, targetTab);
       }
     },
   });
+  if (framed) {
+    for (const id of [
+      "pg-preset", "pg-revert-tab-btn", "pg-reset-db-btn",
+      "pg-wh-dl50k-btn", "pg-wh-import-input", "pg-wh-reset-btn",
+      "pg-ml-train-btn", "pg-ml-import-input", "pg-auto-reload",
+    ]) {
+      const el = doc.getElementById(id);
+      if (el) el.disabled = true;
+    }
+  }
   editor.setValue(files.ui, "aln");
   setStatus("ok", "Ready: edit Web, DB, Warehouse, or ML tabs live in WebAssembly!",
     `${initAmbc.length} B AMBC · schema ${currentSchemaHash.slice(0, 8)}`);
@@ -696,8 +888,15 @@ export async function bootPlayground() {
     }
   }
 
-  function switchTab(tab) {
-    files[activeTab] = editor.getValue();
+  function switchTab(tab, { saveCurrent = true } = {}) {
+    editor.cancelPending();
+    if (saveCurrent) {
+      const curVal = editor.getValue();
+      if (curVal !== files[activeTab]) {
+        tabRev[activeTab]++;
+        files[activeTab] = curVal;
+      }
+    }
     activeTab = tab;
     if (tab === "ui" || tab === "backend") activeStack = "web";
     else if (tab === "aql") activeStack = "db";
@@ -773,17 +972,28 @@ export async function bootPlayground() {
 
   // Warehouse 50K optional pack download, local .alndw import, and Reset Deltas
   doc.getElementById("pg-wh-dl50k-btn").addEventListener("click", async (ev) => {
+    if (framed) { setStatus("err", "Optional pack downloads disabled in framed read-only preview."); return; }
+    const preAuth = osHost.checkDwWrite("wh_dl_50k_preflight");
+    if (!preAuth.ok) { setStatus("err", `AlienOS denied 50K Warehouse pack load: ${preAuth.error}`); return; }
     const btn = ev.currentTarget;
     btn.disabled = true;
     try {
       setStatus("busy", "Downloading & SHA-256 verifying 50K AlienDW packs (692 KiB)...");
+      const liveCacheGate = () => {
+        const g = osHost.checkDwWrite("wh_dl_50k_cache");
+        if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED");
+      };
       const [a10k, e40k] = await Promise.all([
-        packs.loadPack("account_events_10k", { optional: true }),
-        packs.loadPack("engagement_events_40k", { optional: true }),
+        packs.loadPack("account_events_10k", { optional: true, preCacheCheck: liveCacheGate }),
+        packs.loadPack("engagement_events_40k", { optional: true, preCacheCheck: liveCacheGate }),
       ]);
       whSummary = await whClient.loadPacks({ accountBytes: a10k.bytes, engagementBytes: e40k.bytes });
       renderWhSummary(whSummary);
-      cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 280, maxVal: 160 });
+      const dlCatRev = whClient.getState().catalogRev;
+      cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 480, maxVal: 160 });
+      cachedMlSplitCatalogRev = dlCatRev;
+      cachedMlSplitMaxTrain = 480;
+      cachedMlSplitMaxVal = 160;
       btn.textContent = "50K Pack Active";
       setStatus("ok", `Loaded 50K AlienDW pack (${whSummary.engagement_rows} engagement + ${whSummary.account_rows} account rows, SHA-256 verified)`);
     } catch (e) {
@@ -796,11 +1006,18 @@ export async function bootPlayground() {
     const f = ev.target.files?.[0];
     ev.target.value = "";
     if (!f) return;
+    if (framed) { setStatus("err", "Local ALNDW1 imports disabled in framed read-only preview."); return; }
+    const preAuth = osHost.checkDwWrite("wh_import_preflight");
+    if (!preAuth.ok) { setStatus("err", `AlienOS denied ALNDW1 import: ${preAuth.error}`); return; }
     try {
       setStatus("busy", `Validating local ALNDW1 pack ${f.name} (TrustUntrusted)...`);
       const rec = await packs.readLocalImportFile(f, "alndw");
       const { validation, summary } = await whClient.validateAndImportPack(rec.bytes);
       whSummary = summary;
+      cachedMlSplit = null;
+      cachedMlSplitCatalogRev = -1;
+      cachedMlSplitMaxTrain = 0;
+      cachedMlSplitMaxVal = 0;
       renderWhSummary(whSummary);
       setStatus("ok", `Imported ${f.name} -> ${validation.table} (${validation.rows} rows, CRC32C verified)`);
     } catch (e) {
@@ -828,58 +1045,201 @@ export async function bootPlayground() {
     if (!mlReady || !mlRpc || !whReady) { setStatus("busy", "ML/Warehouse Workers still initializing..."); return; }
     const mlGate = osHost.checkMlWrite("train_browser");
     if (!mlGate.ok) { setStatus("err", `AlienOS denied ML training: ${mlGate.error}`); return; }
+    const trainBootId = osHost.getBootId();
+    const trainWorkerGen = osHost.getDomainGen("alienml");
+    const trainStartCkptRev = activeCheckpointRev;
+    const trainRpc = mlRpc;
     const btn = ev.currentTarget;
     btn.disabled = true;
     switchInsp("ml");
     try {
       const modelSrc = activeTab === "ml" ? editor.getValue() : files.ml;
-      const chk = await mlRpc.call({ type: "CHECK_CONFIG", modelSrc });
+      const chk = await trainRpc.call({ type: "CHECK_CONFIG", modelSrc });
       if (!chk.ok) throw new Error(chk.error || "Invalid model.aln");
       const cfg = chk.data;
-      if (!cachedMlSplit) cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
-      const initR = await mlRpc.call({
+      const maxTr = Math.min(1200, Math.max(100, cfg.train_rows || 480));
+      const maxVa = 160;
+      const curCatRev = whClient.getState().catalogRev;
+      let runSplit = cachedMlSplit;
+      if (!runSplit || cachedMlSplitCatalogRev !== curCatRev || cachedMlSplitMaxTrain !== maxTr || cachedMlSplitMaxVal !== maxVa) {
+        runSplit = await whClient.extractMlSplit({ maxTrain: maxTr, maxVal: maxVa });
+        cachedMlSplit = runSplit;
+        cachedMlSplitCatalogRev = curCatRev;
+        cachedMlSplitMaxTrain = maxTr;
+        cachedMlSplitMaxVal = maxVa;
+      }
+      const initGate = osHost.checkMlWrite("train_init");
+      if (!initGate.ok) throw new Error(`AlienOS revoked ML write before init: ${initGate.error}`);
+      if (mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+        throw new Error("alienml domain or OS boot changed before training init");
+      }
+      const initR = await trainRpc.call({
         type: "INIT_PACK",
+        staged: true,
+        expectBootId: trainBootId,
+        expectWorkerGen: trainWorkerGen,
         modelSrc,
-        worldPriorsJson: JSON.stringify(cachedMlSplit.world_priors || {}),
+        worldPriorsJson: JSON.stringify(runSplit.world_priors || {}),
         seed: 42,
       });
       if (!initR.ok) throw new Error(initR.error || "INIT_PACK failed");
+      if (mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+        throw new Error("Training aborted: OS boot or alienml generation changed during INIT_PACK");
+      }
       let ownedModelGen = initR.modelGen;
 
-      const steps = Math.min(30, Math.max(2, cfg.epochs || cfg.steps || 10));
+      const epochs = Math.min(30, Math.max(1, cfg.epochs || 1));
       const bsz = Math.min(64, Math.max(16, cfg.batch_size || 48));
-      const maxTr = Math.min(1200, Math.max(100, cfg.train_rows || 480));
-      const trRows = (cachedMlSplit.train || []).slice(0, maxTr);
-      const valRows = cachedMlSplit.val || [];
-      mlTrainHistory = [];
-      const lines = [`Training ${cfg.arch} (lr=${cfg.lr}, opt=${cfg.optimizer}, ${steps} epochs, ${trRows.length} rows)...`];
+      const trRows = runSplit.train || [];
+      const valRows = runSplit.val || [];
+      if (trRows.length === 0) throw new Error("No training rows available from Warehouse");
+      // Keep staged run progress strictly separate from committed mlTrainHistory / mlLastEval until atomic commit succeeds!
+      const stagedHistory = [];
+      const lines = [`Training ${cfg.arch} (lr=${cfg.lr}, opt=${cfg.optimizer}, ${epochs} epoch(s), ${trRows.length} rows, batch=${bsz})...`];
       mlLog.textContent = lines.join("\n");
 
-      for (let s = 0; s < steps; s++) {
-        const start = (s * bsz) % Math.max(1, trRows.length);
-        const batch = [];
-        for (let i = 0; i < bsz && trRows.length > 0; i++) batch.push(trRows[(start + i) % trRows.length]);
-        const tr = await mlRpc.call({
-          type: "TRAIN_STEP",
-          expectModelGen: ownedModelGen,
-          batch,
-          lr: cfg.lr,
-          optimizer: cfg.optimizer,
-        });
-        if (!tr.ok) throw new Error(tr.error || "TRAIN_STEP failed");
-        ownedModelGen = tr.modelGen;
-        const evR = await mlRpc.call({ type: "EVAL_SPLIT", rows: valRows });
-        if (evR.ok && evR.data) {
-          mlLastEval = evR.data;
-          mlTrainHistory.push({ step: s + 1, loss: tr.data.eng_loss, auc: evR.data.eng_auc });
-          renderMlEval(evR.data);
-          lines.push(`step ${s + 1}/${steps}: eng_loss=${tr.data.eng_loss.toFixed(3)} · val_eng_auc=${evR.data.eng_auc.toFixed(3)} · val_vir_auc=${evR.data.vir_auc.toFixed(3)} (${tr.ms.toFixed(0)} ms)`);
+      let stepIdx = 0;
+      let finalEpochEval = null;
+      for (let ep = 0; ep < epochs; ep++) {
+        finalEpochEval = null;
+        const epGate = osHost.checkMlWrite(`train_ep${ep + 1}`);
+        if (!epGate.ok) throw new Error(`AlienOS revoked ML write at epoch ${ep + 1}: ${epGate.error}`);
+        let epLossWeighted = 0;
+        let epRowCount = 0;
+        let epBatches = 0;
+        let epMs = 0;
+        for (let off = 0; off < trRows.length; off += bsz) {
+          // Verify live kernel W slot on every batch via non-mutating fs_stat (instant revocation without audit bloat).
+          const wSlot = osHost.findSlot("workbench", "o_ml", 2);
+          const statChk = wSlot ? osHost.execAs("workbench", "fs_stat", [wSlot, "/dev/ml/weights"]) : { ok: false, error: "ERR_REVOKED" };
+          if (!statChk.ok) throw new Error(`AlienOS revoked ML write during training: ${statChk.error || "ERR_REVOKED"}`);
+          if (mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+            throw new Error("Training aborted: alienml domain or OS boot changed mid-run");
+          }
+          const batch = trRows.slice(off, Math.min(trRows.length, off + bsz));
+          const tr = await trainRpc.call({
+            type: "TRAIN_STEP",
+            staged: true,
+            expectBootId: trainBootId,
+            expectWorkerGen: trainWorkerGen,
+            expectModelGen: ownedModelGen,
+            batch,
+            lr: cfg.lr,
+            optimizer: cfg.optimizer,
+          });
+          if (!tr.ok) throw new Error(tr.error || "TRAIN_STEP failed");
+          // Re-verify live worker, bootId & generation AFTER reply before accepting completion!
+          if (mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+            throw new Error("Training aborted: OS boot or alienml generation changed while TRAIN_STEP was in flight");
+          }
+          ownedModelGen = tr.modelGen;
+          stepIdx++;
+          epLossWeighted += tr.data.eng_loss * batch.length;
+          epRowCount += batch.length;
+          epBatches++;
+          epMs += tr.ms || 0;
+        }
+        const evalGate = osHost.checkMlRead(`train_ep${ep + 1}_eval`);
+        if (evalGate.ok && valRows.length > 0 && whClient.getState().catalogRev === curCatRev) {
+          const evR = await trainRpc.call({
+            type: "EVAL_SPLIT",
+            staged: true,
+            expectBootId: trainBootId,
+            expectWorkerGen: trainWorkerGen,
+            expectModelGen: ownedModelGen,
+            rows: valRows,
+          });
+          // Any failed attempted evaluation (e.g. non-finite logits or superseded stage) aborts training instead of committing!
+          if (!evR.ok || !evR.data) {
+            throw new Error(evR.error || "Staged epoch validation failed");
+          }
+          if (evR.modelGen !== ownedModelGen || activeCheckpointRev !== trainStartCkptRev || mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+            throw new Error("Training aborted: checkpoint, domain, or OS boot changed during validation");
+          }
+          const epDispGate = osHost.checkMlRead(`train_ep${ep + 1}_eval_display`);
+          if (!epDispGate.ok) {
+            lines.length = 0;
+            mlMetricsEl.textContent = `Alien-ML metrics hidden (${epDispGate.error})`;
+            mlChart.replaceChildren();
+            lines.push(`epoch ${ep + 1}/${epochs} (${epBatches} batches, step=${stepIdx}): eval hidden (${epDispGate.error})`);
+          } else if (whClient.getState().catalogRev === curCatRev) {
+            finalEpochEval = evR.data;
+            const avgLoss = epLossWeighted / Math.max(1, epRowCount);
+            stagedHistory.push({ step: ep + 1, loss: avgLoss, auc: evR.data.eng_auc });
+            lines.push(`epoch ${ep + 1}/${epochs} (${epBatches} batches, step=${stepIdx}): eng_loss=${avgLoss.toFixed(3)} · val_eng_auc=${evR.data.eng_auc.toFixed(3)} · val_vir_auc=${evR.data.vir_auc.toFixed(3)} (${epMs.toFixed(0)} ms)`);
+          } else {
+            lines.push(`epoch ${ep + 1}/${epochs} (${epBatches} batches, step=${stepIdx}): eval skipped (Warehouse catalog superseded)`);
+          }
+          mlLog.textContent = lines.slice(-10).join("\n");
+        } else {
+          if (!evalGate.ok) {
+            lines.length = 0;
+            mlMetricsEl.textContent = `Alien-ML metrics hidden (${evalGate.error})`;
+            mlChart.replaceChildren();
+          }
+          const skipWhy = !evalGate.ok ? evalGate.error : (valRows.length === 0 ? "empty validation split" : "Warehouse catalog superseded");
+          lines.push(`epoch ${ep + 1}/${epochs} (${epBatches} batches, step=${stepIdx}): eval skipped (${skipWhy})`);
           mlLog.textContent = lines.slice(-10).join("\n");
         }
       }
-      if (mlRankMode !== "off") await host?.pushFeedToVm?.();
-      setStatus("ok", `Trained ${cfg.arch} in browser: val Eng AUC=${mlLastEval?.eng_auc?.toFixed(3)} vs base ${mlLastEval?.base_eng_auc?.toFixed(3)}`);
+      // Serialize active checkpoint publication against concurrent imports via withMlCheckpointLock!
+      // Authoritative active checkpoint lives strictly in host mlLastPackB64 (passed on every EVAL_SPLIT/SCORE_ONLINE/EXPORT),
+      // so the final capability check + publication is ONE synchronous zero-await host step with zero worker-commit TOCTOU!
+      await withMlCheckpointLock(async () => {
+        // Phase 1: Validate staged pack inside worker WITHOUT mutating activePackB64!
+        const prepR = await trainRpc.call({
+          type: "PREPARE_STAGED",
+          expectBootId: trainBootId,
+          expectWorkerGen: trainWorkerGen,
+          expectModelGen: ownedModelGen,
+        });
+        if (!prepR.ok || prepR.modelGen !== ownedModelGen || !prepR.pack_b64) {
+          throw new Error(prepR.error || "Training aborted: staged checkpoint failed prepare validation");
+        }
+        // Phase 2: One synchronous, zero-await live write capability + checkpoint-rev + boot + gen check IMMEDIATELY before authoritative publication!
+        const commitGate = osHost.checkMlWrite("train_commit");
+        if (!commitGate.ok) throw new Error(`AlienOS revoked ML write before commit: ${commitGate.error}`);
+        if (activeCheckpointRev !== trainStartCkptRev || mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+          throw new Error("Training aborted: active checkpoint, OS boot, or alienml generation changed before commit");
+        }
+        const dispGate = osHost.checkMlRead("train_commit_eval_display");
+        if (activeCheckpointRev !== trainStartCkptRev || mlRpc !== trainRpc || osHost.getBootId() !== trainBootId || osHost.getDomainGen("alienml") !== trainWorkerGen) {
+          throw new Error("Training aborted: OS boot or alienml generation changed during commit check");
+        }
+        activeCheckpointRev++;
+        mlLastPackB64 = prepR.pack_b64;
+        const evalFresh = finalEpochEval && dispGate.ok && whClient.getState().catalogRev === curCatRev;
+        if (evalFresh) {
+          mlTrainHistory = stagedHistory;
+          mlLastEval = finalEpochEval;
+          renderMlEval(finalEpochEval);
+        } else {
+          mlLastEval = null;
+          mlTrainHistory = [];
+          mlMetricsEl.textContent = dispGate.ok
+            ? `arch=${cfg.arch} · committed (validation unavailable)`
+            : `arch=${cfg.arch} · committed (eval hidden: ${dispGate.error})`;
+          mlChart.replaceChildren();
+          if (!dispGate.ok) mlLog.textContent = `Trained ${cfg.arch} committed (metrics hidden: ${dispGate.error})`;
+        }
+        // Free worker staged buffer asynchronously; host mlLastPackB64 is already the authoritative active checkpoint!
+        trainRpc.call({ type: "DISCARD_STAGED" }).catch(() => {});
+        const evalSummary = evalFresh
+          ? `val Eng AUC=${finalEpochEval.eng_auc.toFixed(3)} vs base ${finalEpochEval.base_eng_auc.toFixed(3)}`
+          : (dispGate.ok ? "validation unavailable" : "metrics hidden (ML read revoked)");
+        setStatus("ok", `Trained ${cfg.arch} in browser (${epochs} epoch(s), ${stepIdx} batches): ${evalSummary}`);
+        if (mlRankMode !== "off") host?.pushFeedToVm?.().catch(() => {});
+      });
     } catch (e) {
+      if (mlRpc === trainRpc) trainRpc.call({ type: "DISCARD_STAGED" }).catch(() => {});
+      const abortDispGate = osHost.checkMlRead("train_abort_display");
+      if (abortDispGate.ok && mlLastEval) {
+        renderMlEval(mlLastEval);
+      } else if (!abortDispGate.ok) {
+        mlMetricsEl.textContent = `Alien-ML metrics hidden (${abortDispGate.error})`;
+        mlChart.replaceChildren();
+      }
+      mlLog.textContent = `Training aborted (live checkpoint untouched): ${e?.message || e}`;
       setStatus("err", `ML training error: ${e?.message || e}`);
     } finally {
       btn.disabled = false;
@@ -890,24 +1250,67 @@ export async function bootPlayground() {
     if (!mlReady || !mlRpc || !whReady) return;
     const mlGate = osHost.checkMlRead("eval_split");
     if (!mlGate.ok) { setStatus("err", `AlienOS denied ML eval: ${mlGate.error}`); return; }
+    const evalRpc = mlRpc;
+    const evalBootId = osHost.getBootId();
+    const evalGen = osHost.getDomainGen("alienml");
+    const evalCkptRev = activeCheckpointRev;
     switchInsp("ml");
-    if (!cachedMlSplit) cachedMlSplit = await whClient.extractMlSplit({ maxTrain: 220, maxVal: 130 });
-    const ev = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
-    if (ev.ok && ev.data) {
-      mlLastEval = ev.data;
-      renderMlEval(ev.data);
-      mlLog.textContent = JSON.stringify(ev.data, null, 2);
-      setStatus("ok", `Val Eval: Eng AUC=${ev.data.eng_auc.toFixed(3)}, Vir AUC=${ev.data.vir_auc.toFixed(3)}`, `${ev.ms.toFixed(1)} ms`);
+    try {
+      const evalMaxTr = 220;
+      const evalMaxVa = 130;
+      const curCatRev = whClient.getState().catalogRev;
+      let evalSplit = cachedMlSplit;
+      if (!evalSplit || cachedMlSplitCatalogRev !== curCatRev || cachedMlSplitMaxTrain !== evalMaxTr || cachedMlSplitMaxVal !== evalMaxVa) {
+        evalSplit = await whClient.extractMlSplit({ maxTrain: evalMaxTr, maxVal: evalMaxVa });
+        cachedMlSplit = evalSplit;
+        cachedMlSplitCatalogRev = curCatRev;
+        cachedMlSplitMaxTrain = evalMaxTr;
+        cachedMlSplitMaxVal = evalMaxVa;
+      }
+      const postGate = osHost.checkMlRead("eval_split_exec");
+      if (!postGate.ok) { setStatus("err", `AlienOS denied ML eval: ${postGate.error}`); return; }
+      if (!mlReady || activeCheckpointRev !== evalCkptRev || mlRpc !== evalRpc || osHost.getBootId() !== evalBootId || osHost.getDomainGen("alienml") !== evalGen || whClient.getState().catalogRev !== curCatRev) {
+        setStatus("err", "ML eval cancelled: checkpoint, worker, OS boot, or Warehouse catalog changed.");
+        return;
+      }
+      const ev = await evalRpc.call({
+        type: "EVAL_SPLIT",
+        packB64: mlLastPackB64,
+        expectBootId: evalBootId,
+        expectWorkerGen: evalGen,
+        rows: evalSplit.val || [],
+      });
+      if (!mlReady || activeCheckpointRev !== evalCkptRev || mlRpc !== evalRpc || osHost.getBootId() !== evalBootId || osHost.getDomainGen("alienml") !== evalGen || whClient.getState().catalogRev !== curCatRev) {
+        setStatus("err", "ML eval cancelled: checkpoint, worker, OS boot, or Warehouse catalog changed.");
+        return;
+      }
+      if (ev.ok && ev.data) {
+        const dispGate = osHost.checkMlRead("eval_split_display");
+        if (!dispGate.ok) {
+          setStatus("err", `AlienOS denied ML eval display: ${dispGate.error}`);
+          return;
+        }
+        if (!mlReady || activeCheckpointRev !== evalCkptRev || mlRpc !== evalRpc || osHost.getBootId() !== evalBootId || osHost.getDomainGen("alienml") !== evalGen || whClient.getState().catalogRev !== curCatRev) {
+          setStatus("err", "ML eval cancelled: checkpoint, worker, OS boot, or Warehouse catalog changed.");
+          return;
+        }
+        mlLastEval = ev.data;
+        renderMlEval(ev.data);
+        mlLog.textContent = JSON.stringify(ev.data, null, 2);
+        setStatus("ok", `Val Eval: Eng AUC=${ev.data.eng_auc.toFixed(3)}, Vir AUC=${ev.data.vir_auc.toFixed(3)}`, `${ev.ms.toFixed(1)} ms`);
+      } else {
+        setStatus("err", `ML eval failed: ${ev.error || "unknown error"}`);
+      }
+    } catch (e) {
+      setStatus("err", `ML eval cancelled: ${e?.message || e}`);
     }
   });
 
   doc.getElementById("pg-ml-export-btn").addEventListener("click", async () => {
-    if (!mlReady || !mlRpc) return;
+    if (!mlReady || !mlRpc || !mlLastPackB64) return;
     const mlGate = osHost.checkMlRead("export_alnm");
     if (!mlGate.ok) { setStatus("err", `AlienOS denied ML export: ${mlGate.error}`); return; }
-    const r = await mlRpc.call({ type: "GET_PACK" });
-    if (!r.ok || !r.pack_b64) return;
-    const bytes = base64ToBytes(r.pack_b64);
+    const bytes = base64ToBytes(mlLastPackB64);
     const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
     const a = mkEl(doc, "a");
     a.href = url;
@@ -921,36 +1324,90 @@ export async function bootPlayground() {
     const f = ev.target.files?.[0];
     ev.target.value = "";
     if (!f || !mlReady || !mlRpc) return;
+    // Preflight auth & read local file OUTSIDE withMlCheckpointLock so a slow/stalled file read never blocks training or reboots!
+    let rec;
     try {
       const mlGate = osHost.checkMlWrite("import_alnm");
       if (!mlGate.ok) throw new Error(mlGate.error || "ERR_CAP_DENIED");
-      const rec = await packs.readLocalImportFile(f, "alnm");
-      const packB64 = bytesToBase64(rec.bytes);
-      const txBuf = rec.bytes.slice().buffer;
-      const xfer = await osHost.transferLinearBuffer({
-        src: "workbench",
-        dst: "alienml",
-        label: f.name,
-        byteLen: txBuf.byteLength,
-        onDetachPost: async (xid) => {
-          const sr = await mlRpc.call({ type: "STAGE_TRANSFER", xid, op: "SET_PACK", transferBuf: txBuf }, [txBuf]);
-          if (!sr?.ok) throw new Error(sr?.error || "ML STAGE_TRANSFER failed");
-        },
-        onDiscard: (xid) => mlRpc.call({ type: "IPC_DISCARD", xid }),
-        onRelease: (xid) => mlRpc.call({ type: "IPC_RELEASE", xid }),
-      });
-      const r = xfer.result;
-      if (!r?.ok) throw new Error(r?.error || "Invalid ALNM1 pack");
-      mlLastPackB64 = packB64;
-      if (cachedMlSplit) {
-        const evR = await mlRpc.call({ type: "EVAL_SPLIT", rows: cachedMlSplit.val || [] });
-        if (evR.ok && evR.data) renderMlEval(evR.data);
-      }
-      if (mlRankMode !== "off") await host?.pushFeedToVm?.();
-      setStatus("ok", `Imported ALNM1 weights ${f.name} via AlienOS Linear IPC (${rec.bytes.length} B, CRC32C verified)`);
+      rec = await packs.readLocalImportFile(f, "alnm");
     } catch (e) {
       setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
+      return;
     }
+    await withMlCheckpointLock(async () => {
+      try {
+        if (!mlReady || !mlRpc) throw new Error("Alien-ML worker not ready");
+        // Re-authorize live write capability & capture live worker/boot/gen under the lock before staging transfer!
+        const stageGate = osHost.checkMlWrite("import_stage");
+        if (!stageGate.ok) throw new Error(stageGate.error || "ERR_CAP_DENIED");
+        const impRpc = mlRpc;
+        const impBootId = osHost.getBootId();
+        const impGen = osHost.getDomainGen("alienml");
+        const packB64 = bytesToBase64(rec.bytes);
+        const txBuf = rec.bytes.slice().buffer;
+        const xfer = await osHost.transferLinearBuffer({
+          src: "workbench",
+          dst: "alienml",
+          label: f.name,
+          byteLen: txBuf.byteLength,
+          onDetachPost: async (xid) => {
+            const sr = await impRpc.call({ type: "STAGE_TRANSFER", xid, op: "VALIDATE_PACK", transferBuf: txBuf }, [txBuf]);
+            if (!sr?.ok) throw new Error(sr?.error || "ML STAGE_TRANSFER failed");
+          },
+          onDiscard: (xid) => impRpc.call({ type: "IPC_DISCARD", xid }),
+          onRelease: (xid) => impRpc.call({ type: "IPC_RELEASE", xid }),
+        });
+        const r = xfer.result;
+        if (!r?.ok) throw new Error(r?.error || "Invalid ALNM1 pack");
+        // Final synchronous zero-await write capability + worker + boot + gen check IMMEDIATELY before authoritative publication!
+        const commitGate = osHost.checkMlWrite("import_commit");
+        if (!commitGate.ok) throw new Error(commitGate.error || "ERR_CAP_DENIED");
+        if (mlRpc !== impRpc || osHost.getBootId() !== impBootId || osHost.getDomainGen("alienml") !== impGen) {
+          throw new Error("Import aborted: alienml worker or OS boot changed during transfer");
+        }
+        const impCkptRev = ++activeCheckpointRev;
+        mlLastPackB64 = packB64;
+        mlLastEval = null;
+        mlTrainHistory = [];
+        // Immediately clear prior checkpoint's rendered metrics, chart, and Eval log at commit point BEFORE awaiting EVAL_SPLIT!
+        mlMetricsEl.textContent = "Imported ALNM1 checkpoint; evaluating...";
+        mlChart.replaceChildren();
+        mlLog.textContent = "";
+        const liveCatRev = whClient.getState().catalogRev;
+        const readGate = osHost.checkMlRead("import_eval");
+        if (readGate.ok && cachedMlSplit?.val?.length && cachedMlSplitCatalogRev === liveCatRev && mlRpc === impRpc && osHost.getBootId() === impBootId && osHost.getDomainGen("alienml") === impGen) {
+          const evR = await impRpc.call({
+            type: "EVAL_SPLIT",
+            packB64,
+            expectBootId: impBootId,
+            expectWorkerGen: impGen,
+            rows: cachedMlSplit.val,
+          }).catch(() => null);
+          if (evR?.ok && evR.data && activeCheckpointRev === impCkptRev && mlRpc === impRpc && whClient.getState().catalogRev === liveCatRev) {
+            const dispGate = osHost.checkMlRead("import_eval_display");
+            if (!dispGate.ok) {
+              mlMetricsEl.textContent = `Imported ALNM1 checkpoint (eval hidden: ${dispGate.error})`;
+              mlChart.replaceChildren();
+            } else if (activeCheckpointRev === impCkptRev && mlRpc === impRpc && osHost.getBootId() === impBootId) {
+              mlLastEval = evR.data;
+              renderMlEval(evR.data);
+            }
+          } else if (activeCheckpointRev === impCkptRev && mlRpc === impRpc && osHost.getBootId() === impBootId) {
+            mlMetricsEl.textContent = "Imported ALNM1 checkpoint (validation unavailable)";
+            mlChart.replaceChildren();
+          }
+        } else if (activeCheckpointRev === impCkptRev && mlRpc === impRpc && osHost.getBootId() === impBootId) {
+          mlMetricsEl.textContent = readGate.ok
+            ? "Imported ALNM1 checkpoint (click Eval to score validation split)"
+            : `Imported ALNM1 checkpoint (eval hidden: ${readGate.error})`;
+          mlChart.replaceChildren();
+        }
+        if (mlRankMode !== "off") host?.pushFeedToVm?.().catch(() => {});
+        setStatus("ok", `Imported ALNM1 weights ${f.name} via AlienOS Linear IPC (${rec.bytes.length} B, CRC32C verified)`);
+      } catch (e) {
+        setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
+      }
+    });
   });
 
   // AlienAI On-Demand Unloadable Mini-GPT Agentic Assistant
@@ -1027,33 +1484,100 @@ export async function bootPlayground() {
     const a = validated.action;
     const args = validated.normalizedArgs;
     if (a === "filter_world") {
+      const dbGate = osHost.checkDbRead("agent_filter_world", "alienai");
+      if (!dbGate.ok) { appendAiMsg(`AlienOS denied alienai filter_world: ${dbGate.error}`); return; }
       const worlds = ["All", "Europa", "Mars", "Kepler", "Pandora", "Titan", "Gliese"];
       const idx = Math.max(0, worlds.indexOf(args.world));
-      host?.syncWorldFilterToVm?.(idx);
       const q = args.world === "All" ? `sort=${args.sort}` : `world=${encodeURIComponent(args.world)}&sort=${args.sort}`;
-      await host?.pushFeedToVm?.(q);
-      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+      const r = await host?.pushFeedToVm?.(q, {
+        callerDomain: "alienai",
+        beforeCommit: () => osHost.checkDbRead("agent_filter_world_commit", "alienai"),
+        onCommit: () => host?.syncWorldFilterToVm?.(idx),
+      });
+      if (!r || r.status !== 200) {
+        appendAiMsg(`AlienOS denied alienai feed read: ${r?.body || "unavailable"}`);
+        return;
+      }
+      if (r.applied) {
+        appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+      } else {
+        appendAiMsg(`Superseded read-only tool (newer feed refresh won): ${validated.summary}`);
+      }
     } else if (a === "query_warehouse_preset") {
+      if (!whReady) { appendAiMsg("Warehouse Worker still booting..."); return; }
       const aql = WAREHOUSE_PRESETS[args.preset] || WAREHOUSE_PRESETS.funnel;
-      switchTab("wh");
-      editor.setValue(aql, "aln");
-      await applyActiveTab(aql);
-      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+      switchInsp("wh");
+      try {
+        const res = await whClient.queryAql(aql, { callerDomain: "alienai" });
+        // Re-check caller DW read authority synchronously immediately before rendering results!
+        const dwDispGate = osHost.checkDwRead("agent_wh_display", "alienai");
+        if (!dwDispGate.ok) {
+          appendAiMsg(`AlienOS denied alienai Warehouse display: ${dwDispGate.error}`);
+          return;
+        }
+        renderTableInto(whOut, res);
+        if (!res.ok) { appendAiMsg(`Warehouse tool error: ${res.error}`); return; }
+        appendAiMsg(`Executed read-only tool (dom:alienai): ${validated.summary} (${(res.rows || []).length} rows)`);
+      } catch (e) {
+        appendAiMsg(`AlienOS denied alienai Warehouse query: ${e?.message || e}`);
+      }
     } else if (a === "query_db_preset") {
       const aql = DB_PRESETS[args.preset] || DB_PRESETS.summary;
-      switchTab("aql");
-      editor.setValue(aql, "aln");
-      await applyActiveTab(aql);
-      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+      switchInsp("db");
+      const r = await engine.request({
+        method: "POST",
+        path: "/api/aql",
+        body: JSON.stringify({ aql }),
+        callerDomain: "alienai",
+      });
+      const dbDispGate = osHost.checkDbRead("agent_db_display", "alienai");
+      if (!dbDispGate.ok) {
+        appendAiMsg(`AlienOS denied alienai DB display: ${dbDispGate.error}`);
+        return;
+      }
+      let parsed;
+      try { parsed = JSON.parse(r.body); } catch { parsed = { ok: false, error: r.body || `HTTP ${r.status}` }; }
+      renderTableInto(sqlOut, parsed);
+      if (!parsed.ok) {
+        appendAiMsg(`AlienOS / AlienDB denied alienai query: ${parsed.error}`);
+        return;
+      }
+      appendAiMsg(`Executed read-only tool (dom:alienai): ${validated.summary} (${parsed.affected} row(s))`);
     } else if (a === "inspect_ml") {
+      const mlGate = osHost.checkMlRead("agent_inspect_ml", "alienai");
+      if (!mlGate.ok) { appendAiMsg(`AlienOS denied alienai ML inspect: ${mlGate.error}`); return; }
       switchTab("ml");
       switchInsp("ml");
       appendAiMsg(`Executed read-only tool: ${validated.summary}`);
     } else if (a === "set_ml_rank") {
-      mlRankMode = args.mode;
-      updateMlPill();
-      await host?.pushFeedToVm?.();
-      appendAiMsg(`Executed read-only tool: ${validated.summary}`);
+      const mlGate = osHost.checkMlRead("agent_set_ml_rank", "alienai");
+      if (!mlGate.ok) { appendAiMsg(`AlienOS denied alienai ML rank: ${mlGate.error}`); return; }
+      const dbGate = osHost.checkDbRead("agent_set_ml_rank_feed", "alienai");
+      if (!dbGate.ok) { appendAiMsg(`AlienOS denied alienai feed read for ML rank: ${dbGate.error}`); return; }
+      // Stage args.mode via rankMode override; reauthorize alienai ML read synchronously after the last await via beforeCommit
+      // (covering "off" as well as "engagement"/"virality") and publish mlRankMode + pill ONLY inside the winning feed commit!
+      const r = await host?.pushFeedToVm?.(undefined, {
+        callerDomain: "alienai",
+        rankMode: args.mode,
+        beforeCommit: () => {
+          const mg = osHost.checkMlRead("agent_set_ml_rank_commit", "alienai");
+          if (!mg.ok) return mg;
+          return osHost.checkDbRead("agent_set_ml_rank_db_commit", "alienai");
+        },
+        onCommit: () => {
+          mlRankMode = args.mode;
+          updateMlPill();
+        },
+      });
+      if (!r || r.status !== 200) {
+        appendAiMsg(`AlienOS denied alienai ML rank refresh: ${r?.body || "unavailable"}`);
+        return;
+      }
+      if (r.applied) {
+        appendAiMsg(`Executed read-only tool (dom:alienai): ${validated.summary}`);
+      } else {
+        appendAiMsg(`Superseded ML rank refresh (newer feed refresh won): ${validated.summary}`);
+      }
     }
   }
 
@@ -1064,6 +1588,7 @@ export async function bootPlayground() {
       llmGenId: genId,
       aiGen: osHost.getDomainGen("alienai"),
       uiGen: osHost.getDomainGen("alienpic-ui"),
+      osBootId: osHost.getBootId(),
     });
     const card = mkEl(doc, "div", "pg-ai-confirm");
     const info = mkEl(doc, "span", "", `Confirm mutating tool: ${validated.summary} (${JSON.stringify(validated.normalizedArgs)})`);
@@ -1175,9 +1700,11 @@ export async function bootPlayground() {
   // Topbar actions
   doc.getElementById("pg-run-btn").addEventListener("click", () => applyActiveTab(editor.getValue()));
   doc.getElementById("pg-revert-tab-btn").addEventListener("click", () => {
+    if (framed) { setStatus("err", "Revert disabled in framed read-only preview."); return; }
+    tabRev[activeTab]++;
     files[activeTab] = presets.default[activeTab];
     editor.setValue(files[activeTab], "aln");
-    applyActiveTab(files[activeTab]);
+    applyActiveTab(files[activeTab], activeTab);
   });
   doc.getElementById("pg-reset-db-btn").addEventListener("click", async () => {
     if (framed) { setStatus("err", "Reset disabled in framed read-only preview."); return; }
@@ -1227,8 +1754,11 @@ export async function bootPlayground() {
     netDetail.textContent = `GET ${raw}  [${r.status}]  route=${r.route}  (${r.ms.toFixed(1)} ms)\n\n${pretty}`;
   });
   doc.getElementById("pg-preset").addEventListener("change", async (ev) => {
+    if (framed) { setStatus("err", "Presets are disabled in framed read-only preview."); return; }
     const p = presets[ev.target.value];
     if (!p) return;
+    editor.cancelPending();
+    for (const k of ["ui", "backend", "aql", "wh", "ml"]) tabRev[k]++;
     files.ui = p.ui;
     files.backend = p.backend;
     files.aql = p.aql;
@@ -1244,8 +1774,8 @@ export async function bootPlayground() {
       applyChain = applyChain.then(() => applyUiSource(nextUi));
       await applyChain;
     }
-    switchTab(p.tab);
-    await applyActiveTab(files[p.tab]);
+    switchTab(p.tab, { saveCurrent: false });
+    await applyActiveTab(files[p.tab], p.tab);
     if (p.tab === "ui" || p.mlMode) {
       await host?.pushFeedToVm?.();
     } else if (p.testPath) {
@@ -1288,24 +1818,108 @@ export async function bootPlayground() {
       return r;
     }
     if (dom === "alienml") {
-      return osHost.crashDomain("alienml", async ({ phase, newGen }) => {
+      let stagedRpc = null;
+      let stagedBootId = 0;
+      const r = await osHost.crashDomain("alienml", async ({ phase, newGen }) => {
         if (phase === "crash") {
           mlReady = false;
+          mlLastEval = null;
+          mlTrainHistory = [];
+          mlMetricsEl.textContent = "Alien-ML domain crashed; respawning replacement checkpoint...";
+          mlChart.replaceChildren();
+          mlLog.textContent = "";
           if (mlRpc) { mlRpc.terminate(); mlRpc = null; }
+          if (mlPendingRpc) { mlPendingRpc.terminate(); mlPendingRpc = null; }
+          // Clear ML-ranked feed asynchronously on crash so failed/slow feed refresh never blocks supervisor recovery!
+          if (mlRankMode !== "off") host?.pushFeedToVm?.().catch(() => {});
         } else if (phase === "recover") {
+          if (!mlLastPackB64) return;
+          stagedBootId = osHost.getBootId();
           const mlW = new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
-          mlRpc = makeWorkerRpc(mlW);
-          if (mlLastPackB64) {
-            const initR = await mlRpc.call({
+          const recRpc = makeWorkerRpc(mlW);
+          stagedRpc = recRpc;
+          // Register in mlPendingRpc BEFORE awaiting INIT so onBootChange immediately terminates & cancels a stalled respawn!
+          mlPendingRpc = recRpc;
+          try {
+            const initR = await recRpc.call({
               type: "INIT",
               wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm",
               packB64: mlLastPackB64,
+              bootId: stagedBootId,
               workerGen: newGen,
             });
-            if (initR.ok) mlReady = true;
+            if (!initR?.ok) {
+              recRpc.terminate();
+              stagedRpc = null;
+              throw new Error(initR?.error || "ML replacement worker INIT failed");
+            }
+          } finally {
+            if (mlPendingRpc === recRpc) mlPendingRpc = null;
           }
         }
       });
+      // Check ML read capability BEFORE publishing worker so a synchronous trap inside checkMlRead cannot tear down a just-published worker!
+      if (r.ok && stagedRpc && mlLastPackB64 && osHost.getBootId() === stagedBootId) {
+        const mlReadGate = osHost.checkMlRead("respawn_eval");
+        if (osHost.getBootId() !== stagedBootId || osHost.getDomainGen("alienml") !== r.newGen) {
+          stagedRpc.terminate();
+          stagedRpc = null;
+          return { ok: false, error: "ERR_REBOOTED: OS boot or domain gen changed before publishing ML worker" };
+        }
+        if (mlRpc && mlRpc !== stagedRpc) mlRpc.terminate();
+        const publishedRpc = stagedRpc;
+        mlRpc = publishedRpc;
+        mlReady = true;
+        const respawnCkptRev = ++activeCheckpointRev;
+        const liveCatRev = whClient.getState().catalogRev;
+        if (!mlReadGate.ok) {
+          mlMetricsEl.textContent = `Alien-ML respawned (eval hidden: ${mlReadGate.error})`;
+        } else if (cachedMlSplit?.val?.length && cachedMlSplitCatalogRev === liveCatRev) {
+          // Run post-respawn validation asynchronously so handleCrashDomain returns immediately at worker publication
+          // (no post-publication Wasm calls or awaits before returning ok!).
+          const valSnap = cachedMlSplit.val;
+          publishedRpc.call({
+            type: "EVAL_SPLIT",
+            packB64: mlLastPackB64,
+            expectBootId: stagedBootId,
+            expectWorkerGen: r.newGen,
+            rows: valSnap,
+          }).then((evR) => {
+            if (evR?.ok && evR.data && activeCheckpointRev === respawnCkptRev && mlRpc === publishedRpc && osHost.getBootId() === stagedBootId && whClient.getState().catalogRev === liveCatRev) {
+              const dispGate = osHost.checkMlRead("respawn_eval_display");
+              if (!dispGate.ok) {
+                mlMetricsEl.textContent = `Alien-ML respawned (eval hidden: ${dispGate.error})`;
+                mlChart.replaceChildren();
+              } else if (activeCheckpointRev === respawnCkptRev && mlRpc === publishedRpc && osHost.getBootId() === stagedBootId) {
+                mlLastEval = evR.data;
+                mlTrainHistory = [{
+                  step: 0,
+                  loss: Number.isFinite(evR.data.eng_logloss) ? evR.data.eng_logloss : 0.55,
+                  auc: Number.isFinite(evR.data.eng_auc) ? evR.data.eng_auc : 0.72,
+                }];
+                renderMlEval(evR.data);
+              }
+            } else if (mlRpc === publishedRpc && activeCheckpointRev === respawnCkptRev) {
+              mlMetricsEl.textContent = "Alien-ML respawned (validation unavailable)";
+            }
+          }).catch(() => {
+            if (mlRpc === publishedRpc && activeCheckpointRev === respawnCkptRev) {
+              mlMetricsEl.textContent = "Alien-ML respawned (validation unavailable)";
+            }
+          });
+        } else {
+          mlMetricsEl.textContent = "Alien-ML respawned (click Eval to score validation split)";
+        }
+        if (mlRankMode !== "off" && mlRpc === publishedRpc) host?.pushFeedToVm?.().catch(() => {});
+        return r;
+      } else if (stagedRpc) {
+        stagedRpc.terminate();
+        stagedRpc = null;
+        if (r.ok) {
+          return { ok: false, error: "ERR_REBOOTED: replacement ML worker discarded after boot change" };
+        }
+      }
+      return r;
     }
     if (dom === "alienai") {
       return osHost.crashDomain("alienai", async ({ phase }) => {
@@ -1336,11 +1950,25 @@ export async function bootPlayground() {
     onOpenVfsFile: (vfsPath) => {
       const r = osHost.vfsRead("workbench", vfsPath);
       if (!r.ok) { setStatus("err", `VFS read failed: ${r.error}`); return; }
-      if (vfsPath === "/apps/alienpic/ui.aln") { files.ui = r.content; switchTab("ui"); }
-      else if (vfsPath === "/apps/alienpic/backend.aln") { files.backend = r.content; switchTab("backend"); }
-      else if (vfsPath === "/apps/alienpic/model.aln") { files.ml = r.content; switchTab("ml"); }
-      else if (vfsPath === "/apps/alienpic/aql/console.aql") { files.aql = r.content; switchTab("aql"); }
-      else if (vfsPath === "/apps/alienpic/aql/warehouse.aql") { files.wh = r.content; switchTab("wh"); }
+      const targetTab =
+        vfsPath === "/apps/alienpic/ui.aln" ? "ui"
+        : vfsPath === "/apps/alienpic/backend.aln" ? "backend"
+        : vfsPath === "/apps/alienpic/model.aln" ? "ml"
+        : vfsPath === "/apps/alienpic/aql/console.aql" ? "aql"
+        : vfsPath === "/apps/alienpic/aql/warehouse.aql" ? "wh"
+        : null;
+      if (targetTab) {
+        if (targetTab !== activeTab) {
+          const curVal = editor.getValue();
+          if (curVal !== files[activeTab]) {
+            tabRev[activeTab]++;
+            files[activeTab] = curVal;
+          }
+        }
+        tabRev[targetTab]++;
+        files[targetTab] = r.content;
+        switchTab(targetTab, { saveCurrent: false });
+      }
       setStatus("ok", `Opened ${vfsPath} from AlienOS canonical VFS`);
     },
     onCrashDomain: (dom) => handleCrashDomain(dom),
@@ -1359,7 +1987,11 @@ export async function bootPlayground() {
     files[activeTab] = editor.getValue();
     const wsMode = doc.getElementById("pg-root")?.dataset?.osMode || "playground";
     const snap = { tab: activeTab, ws: wsMode };
-    snap[activeTab] = files[activeTab];
+    // Omit fields identical to baseline preset so sharing unchanged workspaces produces a tiny hash,
+    // while edited buffers (including full 20.7 KiB ui.aln) fit cleanly under the 32 KiB / 28 KiB caps!
+    if (files[activeTab] !== presets.default[activeTab]) {
+      snap[activeTab] = files[activeTab];
+    }
     const hash = await encodeShareHash(snap);
     const baseHref = win.location ? `${win.location.origin}${win.location.pathname}${win.location.search}` : "";
     const fullUrl = `${baseHref}${hash}`;

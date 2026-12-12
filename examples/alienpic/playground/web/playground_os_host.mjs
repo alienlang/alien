@@ -209,6 +209,7 @@ export async function createAlienOsHost({
   framedReadOnly = false,
   initialFiles = {},
   onStateChange = null,
+  onBootChange = null,
   onDomainCrashRequest = null,
   isDomainLazyIdle = null,
 } = {}) {
@@ -246,9 +247,16 @@ export async function createAlienOsHost({
   let cachedSnapshot = null;
   let slotIndex = new Map(); // `${dom}:${obj}` -> [capRow, ...]
   const opRevokedObjs = new Set();
+  const opRevokedSlots = new Set();
+  const defaultSlotIds = new Set();
   const ipcHistory = [];
   const ipcLocks = new Map();
   const crashLocks = new Map();
+
+  function capIdentityKey(c) {
+    if (!c) return "";
+    return `${c.owner}|${c.obj}|${Number(c.rights || 0)}|${String(c.prefix || "")}`;
+  }
 
   function allocBytes(cur, bytes, label) {
     const n = Math.max(1, bytes.length);
@@ -334,8 +342,8 @@ export async function createAlienOsHost({
       exp = instantiateOsExports();
       trapRecoveryCount++;
       bootId++;
-      // If framed_ro was latched after an operator object revocation, re-revoke first then immediately re-latch RO.
-      const deferLatch = roLatched && opRevokedObjs.size > 0;
+      // If framed_ro was latched after an operator object/slot revocation, re-revoke first then immediately re-latch RO.
+      const deferLatch = roLatched && (opRevokedObjs.size > 0 || opRevokedSlots.size > 0);
       const booted = callOsBoot(bootId, (roLatched && !deferLatch) ? 1 : 0, manifestText);
       if (!booted.ok) {
         throw new Error(`ERR_TRAP_RECOVERY: AlienOS kernel failed re-boot: ${booted.error || reason}`);
@@ -343,8 +351,11 @@ export async function createAlienOsHost({
       bootId = Number(booted.boot_id || bootId);
       principals = booted.principals || {};
       slotIndex = new Map();
+      cachedSnapshot = null;
+      defaultSlotIds.clear();
       ipcHistory.length = 0;
-      refreshSnapshot();
+      const recBootSnap = refreshSnapshot({ notify: false, strict: true });
+      for (const cid of Object.keys(recBootSnap?.caps || {})) defaultSlotIds.add(cid);
       if (recoveryNestedTrap) {
         throw new Error(`snapshot trapped during recovery (${reason})`);
       }
@@ -357,17 +368,37 @@ export async function createAlienOsHost({
           throw new Error(`re-revoke ${obj} failed during recovery: ${rv.error || "trapped"}`);
         }
       }
+      // Fail-closed re-enforcement of every individually revoked durable capability slot on the freshly recovered kernel!
+      if (opRevokedSlots.size > 0) {
+        const snapNow = refreshSnapshot({ notify: false, strict: true });
+        if (recoveryNestedTrap) throw new Error("pre-slot-revoke snapshot trapped during recovery");
+        for (const key of [...opRevokedSlots]) {
+          const matches = Object.values(snapNow.caps || {}).filter((c) => c.valid && capIdentityKey(c) === key);
+          for (const mc of matches) {
+            const rv = execAs("init", "cap_revoke", [mc.id, "slot"]);
+            if (!rv.ok || recoveryNestedTrap) {
+              throw new Error(`re-revoke slot ${key} (${mc.id}) failed during recovery: ${rv.error || "trapped"}`);
+            }
+          }
+        }
+        const verifySnap = refreshSnapshot({ notify: false, strict: true });
+        if (recoveryNestedTrap) throw new Error("post-slot-revoke verification snapshot trapped during recovery");
+        for (const key of [...opRevokedSlots]) {
+          const residual = Object.values(verifySnap.caps || {}).some((c) => c.valid && capIdentityKey(c) === key);
+          if (residual) throw new Error(`revoked durable slot ${key} remained valid after trap recovery`);
+        }
+      }
       if (deferLatch) {
         const lr = execAs("init", "latch_ro", []);
         if (!lr.ok || recoveryNestedTrap) {
           throw new Error(`re-latch framed_ro failed during recovery: ${lr.error || "trapped"}`);
         }
       }
-      if (opRevokedObjs.size > 0 || deferLatch) {
-        refreshSnapshot();
-        if (recoveryNestedTrap) throw new Error("post-revoke snapshot trapped during recovery");
-      }
+      const finalSnap = refreshSnapshot({ notify: false, strict: true });
+      if (recoveryNestedTrap) throw new Error("post-recovery snapshot trapped");
       kernelFaulted = false;
+      try { onStateChange?.(finalSnap); } catch { /* ignore */ }
+      try { onBootChange?.({ bootId, reason: "trap_recovery" }); } catch { /* ignore */ }
       return {
         ok: false,
         recovered: true,
@@ -377,11 +408,14 @@ export async function createAlienOsHost({
         effects: [],
       };
     } catch (recErr) {
-      // Fail closed: never leave a poisoned or un-revoked kernel instance reachable!
+      // Fail closed: never leave a poisoned or un-revoked kernel instance reachable, and notify consumers of terminal fault!
       exp = null;
       kernelFaulted = true;
       principals = {};
       slotIndex = new Map();
+      defaultSlotIds.clear();
+      cachedSnapshot = null;
+      try { onBootChange?.({ bootId, reason: "trap_recovery_failed", faulted: true }); } catch { /* ignore */ }
       return {
         ok: false,
         recovered: false,
@@ -475,7 +509,8 @@ export async function createAlienOsHost({
   }
 
   /** Refresh the complete kernel snapshot via paginated `< 8 KiB` `snapshot` calls (zero stale shadow state!). */
-  function refreshSnapshot({ notify = true } = {}) {
+  function refreshSnapshot({ notify = true, strict = false } = {}) {
+    const snapBootId = bootId;
     // Bootstrap init's & kernel's o_sysinfo slots on first boot (or after reboot when slotIndex is empty)
     if (!findSlot("init", "o_sysinfo", OS_R) || !findSlot("kernel", "o_sysinfo", OS_R)) {
       for (let i = 1; i <= 40; i++) {
@@ -503,6 +538,25 @@ export async function createAlienOsHost({
     const vfsRes = drainSnapshotTable("vfs");
     const audRes = drainSnapshotTable("audit");
     const clkRes = execAs("init", "clock_ns", []);
+    if (strict && (!domRes.ok || !objRes.ok || !capRes.ok || !frRes.ok || !vfsRes.ok || !audRes.ok || !clkRes.ok || bootId !== snapBootId || kernelFaulted)) {
+      throw new Error(`ERR_SNAPSHOT_INCOMPLETE: ${domRes.error || objRes.error || capRes.error || frRes.error || vfsRes.error || audRes.error || clkRes.error || (bootId !== snapBootId ? "boot changed during snapshot" : "partial snapshot")}`);
+    }
+    // On any cross-boot change or kernel fault during a non-strict scan, discard in-progress dead-boot tables unconditionally!
+    if (bootId !== snapBootId || kernelFaulted) {
+      return cachedSnapshot || {
+        boot_id: bootId,
+        tick: 0,
+        framed_ro: roLatched,
+        domains: {},
+        objects: {},
+        caps: {},
+        frames: {},
+        vfs_files: [],
+        vfs_redacted: true,
+        ipc: [],
+        audit: [],
+      };
+    }
     const tick = clkRes.ok ? Math.floor(Number(clkRes.output || 0) / 1000000) : 1;
 
     rebuildSlotIndex(capRes.rows);
@@ -606,7 +660,24 @@ export async function createAlienOsHost({
     throw new Error(`ERR_BOOT: ${bootResp?.error || "AlienOS boot failed"}`);
   }
   principals = bootResp.principals || {};
-  refreshSnapshot({ notify: false });
+  try {
+    const initSnap = refreshSnapshot({ notify: false, strict: true });
+    for (const cid of Object.keys(initSnap?.caps || {})) defaultSlotIds.add(cid);
+  } catch {
+    // If a transient trap during initial snapshot already recovered cleanly onto a fresh boot (> 1), preserve it;
+    // otherwise halt fail-closed with zero exposed snapshot!
+    if (!kernelFaulted && bootId > 1 && cachedSnapshot) {
+      defaultSlotIds.clear();
+      for (const cid of Object.keys(cachedSnapshot.caps || {})) defaultSlotIds.add(cid);
+    } else {
+      exp = null;
+      kernelFaulted = true;
+      principals = {};
+      slotIndex = new Map();
+      defaultSlotIds.clear();
+      cachedSnapshot = null;
+    }
+  }
 
   // --- Subsystem Capability Gates (REAL in-kernel fs_read / CAS fs_write enforcement!) ---
 
@@ -628,28 +699,46 @@ export async function createAlienOsHost({
     return w.ok ? { ok: true, rev: w.output } : { ok: false, error: w.error || "ERR_CAP_DENIED" };
   }
 
-  function checkDbRead(label = "db_read") {
-    return gateRead("workbench", "o_db", "/dev/db/status");
+  function resolveGateDomain(dom) {
+    if (dom === undefined) return "workbench";
+    if (typeof dom !== "string" || dom.length === 0) return "";
+    return Object.prototype.hasOwnProperty.call(principals, dom) ? dom : "";
   }
 
-  function checkDbWrite(label = "db_write") {
-    return gateWrite("workbench", "o_db", "/dev/db/tx", `op=${label}`);
+  function checkDbRead(label = "db_read", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateRead(d, "o_db", "/dev/db/status");
   }
 
-  function checkDwRead(label = "dw_read") {
-    return gateRead("workbench", "o_dw", "/dev/dw/status");
+  function checkDbWrite(label = "db_write", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateWrite(d, "o_db", "/dev/db/tx", `op=${label}`);
   }
 
-  function checkDwWrite(label = "dw_write") {
-    return gateWrite("workbench", "o_dw", "/dev/dw/catalog", `op=${label}`);
+  function checkDwRead(label = "dw_read", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateRead(d, "o_dw", "/dev/dw/status");
   }
 
-  function checkMlRead(label = "ml_read") {
-    return gateRead("workbench", "o_ml", "/dev/ml/status");
+  function checkDwWrite(label = "dw_write", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateWrite(d, "o_dw", "/dev/dw/catalog", `op=${label}`);
   }
 
-  function checkMlWrite(label = "ml_write") {
-    return gateWrite("workbench", "o_ml", "/dev/ml/weights", `op=${label}`);
+  function checkMlRead(label = "ml_read", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateRead(d, "o_ml", "/dev/ml/status");
+  }
+
+  function checkMlWrite(label = "ml_write", dom = "workbench") {
+    const d = resolveGateDomain(dom);
+    if (!d) return { ok: false, error: `ERR_UNKNOWN_DOMAIN: ${dom}` };
+    return gateWrite(d, "o_ml", "/dev/ml/weights", `op=${label}`);
   }
 
   /**
@@ -903,9 +992,67 @@ export async function createAlienOsHost({
         refreshSnapshot();
         return { ok: false, error: fin.error || "ERR_RESPAWN" };
       }
+      if (bootId !== crashBootId) {
+        return { ok: false, error: "ERR_REBOOTED: kernel rebooted during domain_finish_respawn" };
+      }
+      // Re-enforce any recorded durable revoked slot identities on dom fail-closed BEFORE publishing the respawned principal!
+      if (opRevokedSlots.size > 0) {
+        try {
+          const postRespawnSnap = refreshSnapshot({ notify: false, strict: true });
+          if (bootId !== crashBootId) throw new Error("kernel rebooted during post-respawn snapshot");
+          for (const c of Object.values(postRespawnSnap.caps || {})) {
+            if (c.valid && c.owner === dom && opRevokedSlots.has(capIdentityKey(c))) {
+              const rv = execAs("init", "cap_revoke", [c.id, "slot"]);
+              if (!rv.ok || bootId !== crashBootId) {
+                throw new Error(`re-revoke ${c.id} on ${dom} failed: ${rv.error || "ERR_REVOKE"}`);
+              }
+            }
+          }
+          const verifySnap = refreshSnapshot({ notify: false, strict: true });
+          if (bootId !== crashBootId) throw new Error("kernel rebooted during post-respawn verification");
+          for (const c of Object.values(verifySnap.caps || {})) {
+            if (c.valid && c.owner === dom && opRevokedSlots.has(capIdentityKey(c))) {
+              throw new Error(`revoked slot ${capIdentityKey(c)} remained valid on ${dom} after respawn`);
+            }
+          }
+        } catch (revErr) {
+          // Fence cleanup strictly to crashBootId so an old-boot trap recovery never fails dom in the replacement boot!
+          if (bootId === crashBootId) {
+            execAs("init", "domain_fail", [dom]);
+            refreshSnapshot();
+          }
+          return { ok: false, outcome: bootId === crashBootId ? "FAILED" : "REBOOTED", error: `ERR_RESPAWN_REVOKE: ${String(revErr?.message || revErr)}` };
+        }
+      }
+      if (bootId !== crashBootId) {
+        return { ok: false, error: "ERR_REBOOTED: kernel rebooted before publishing respawned principal" };
+      }
+      // Take STRICT final respawn snapshot BEFORE notifying, recording defaultSlotIds, or returning ok!
+      let finalRespawnSnap;
+      try {
+        finalRespawnSnap = refreshSnapshot({ notify: false, strict: true });
+      } catch (snapErr) {
+        if (bootId === crashBootId && !kernelFaulted) {
+          execAs("init", "domain_fail", [dom]);
+          refreshSnapshot();
+        }
+        return { ok: false, error: `ERR_RESPAWN_SNAPSHOT: ${String(snapErr?.message || snapErr)}` };
+      }
+      if (kernelFaulted || bootId !== crashBootId) {
+        return { ok: false, error: "ERR_REBOOTED: kernel faulted or rebooted during final respawn snapshot" };
+      }
       // Broker refreshes ONLY the respawned domain's principal from kernel response!
       principals[dom] = fin.output;
-      refreshSnapshot();
+      // Track newly re-minted manifest default slot IDs on dom so subsequent revokeSlot() calls remain durable across trap recovery!
+      for (const c of Object.values(finalRespawnSnap?.caps || {})) {
+        if (c.valid && c.owner === dom && ((Number(c.flags || 0) & 1) === 0)) {
+          const ik = capIdentityKey(c);
+          if (manifest.default_caps.some((d) => capIdentityKey(d) === ik)) {
+            defaultSlotIds.add(c.id);
+          }
+        }
+      }
+      try { onStateChange?.(finalRespawnSnap); } catch { /* ignore */ }
       return {
         ok: true,
         dom,
@@ -932,11 +1079,77 @@ export async function createAlienOsHost({
   }
 
   function revokeSlot(cid) {
+    // Take a STRICT complete capability snapshot BEFORE revoking so sibling-grant detection and durable recording
+    // never rely on an incomplete scan and are fenced to revokeBootId before any post-revoke Wasm call can trap!
+    const revokeBootId = bootId;
+    let liveSnap;
+    try {
+      liveSnap = refreshSnapshot({ notify: false, strict: true });
+    } catch (e) {
+      return { ok: false, error: `ERR_REVOKE_SNAPSHOT: ${String(e?.message || e)}` };
+    }
+    if (bootId !== revokeBootId || kernelFaulted) {
+      return { ok: false, error: "ERR_REBOOTED: kernel state changed before slot revocation" };
+    }
+    const beforeCap = liveSnap?.caps?.[cid] || null;
+    if (!beforeCap) {
+      return { ok: false, error: `ERR_CAP_INSPECT: capability slot ${cid} not found in live kernel snapshot` };
+    }
+    const idKey = capIdentityKey(beforeCap);
+    // Track exact default slot membership via defaultSlotIds so revoking a derived duplicate slot NEVER adds to opRevokedSlots
+    // even if a simultaneous trap fires during the post-revoke snapshot!
+    const isDefaultSlot = Boolean(
+      beforeCap.valid &&
+      ((Number(beforeCap.flags || 0) & 1) === 0) &&
+      defaultSlotIds.has(cid) &&
+      manifest.default_caps.some((d) => capIdentityKey(d) === idKey)
+    );
     const r = execAs("init", "cap_revoke", [cid, "slot"]);
-    refreshSnapshot();
-    return r.ok
-      ? { ok: true, message: `Revoked capability slot ${cid}` }
-      : { ok: false, error: r.error };
+    if (!r.ok || bootId !== revokeBootId || kernelFaulted) {
+      refreshSnapshot();
+      return { ok: false, error: r.error || "ERR_REVOKE" };
+    }
+    // Record immediately (zero Wasm calls before refreshSnapshot!) ONLY if cid itself was an actual manifest default grant;
+    // keep recorded permanently until explicit restoreDefaults() or rebootOs() (never removed by a surviving derived sibling!).
+    let recordedDurable = false;
+    if (isDefaultSlot) {
+      defaultSlotIds.delete(cid);
+      opRevokedSlots.add(idKey);
+      recordedDurable = true;
+    }
+    let afterSnap;
+    try {
+      afterSnap = refreshSnapshot({ notify: true, strict: true });
+    } catch (e) {
+      // If a trap fired during the post-revoke snapshot and recoverFromTrap succeeded onto a newer boot,
+      // re-verify strictly against the recovered kernel (otherwise fail closed immediately!).
+      if (!kernelFaulted && bootId !== revokeBootId) {
+        try {
+          afterSnap = refreshSnapshot({ notify: false, strict: true });
+        } catch (e2) {
+          return { ok: false, error: `ERR_REVOKE_VERIFY: incomplete recovered snapshot (${String(e2?.message || e2)})` };
+        }
+      } else {
+        return { ok: false, error: `ERR_REVOKE_VERIFY: incomplete post-revoke snapshot (${String(e?.message || e)})` };
+      }
+    }
+    if (kernelFaulted) {
+      return { ok: false, error: "ERR_KERNEL_FAULTED: kernel faulted while verifying slot revocation" };
+    }
+    // Verify live grant state before returning success: on the same boot ensure cid itself is no longer valid;
+    // on a recovered boot ensure the recorded default grant remained revoked!
+    if (bootId === revokeBootId) {
+      const targetStillValid = Boolean(afterSnap?.caps?.[cid]?.valid);
+      if (targetStillValid) {
+        return { ok: false, error: `ERR_REVOKE_VERIFY: revoked slot ${cid} remained valid` };
+      }
+    } else if (recordedDurable) {
+      const residual = Object.values(afterSnap.caps || {}).some((c) => c.valid && capIdentityKey(c) === idKey);
+      if (residual) {
+        return { ok: false, error: `ERR_REVOKE_VERIFY: revoked default grant ${idKey} remained valid` };
+      }
+    }
+    return { ok: true, message: `Revoked capability slot ${cid}` };
   }
 
   function restoreDefaults() {
@@ -957,8 +1170,13 @@ export async function createAlienOsHost({
       const parentSlot = findSlot("init", dcap.obj, OS_G);
       if (!parentSlot) continue;
       const d = execAs("init", "cap_derive", [parentSlot, dcap.owner, dcap.rights, 0, "", dcap.prefix || ""]);
-      if (d.ok) minted++;
-      else if (!firstErr) firstErr = d.error || "ERR_DERIVE";
+      if (d.ok) {
+        minted++;
+        if (typeof d.output === "string" && d.output) defaultSlotIds.add(d.output);
+        opRevokedSlots.delete(capIdentityKey(dcap));
+      } else if (!firstErr) {
+        firstErr = d.error || "ERR_DERIVE";
+      }
     }
     refreshSnapshot();
     if (minted === 0 && firstErr) return { ok: false, error: firstErr };
@@ -975,13 +1193,45 @@ export async function createAlienOsHost({
   function rebootOs() {
     const nextBootId = bootId + 1;
     const r = execAs("init", "reboot", [nextBootId]);
-    if (!r.ok) return { ok: false, error: r.error || "ERR_REBOOT" };
-    bootId = Number(r.output?.boot_id || nextBootId);
+    if (!r.ok || kernelFaulted) return { ok: false, error: r.error || "ERR_REBOOT" };
+    const targetBootId = Number(r.output?.boot_id || nextBootId);
+    bootId = targetBootId;
     principals = r.output?.principals || {};
     slotIndex = new Map();
     opRevokedObjs.clear();
+    opRevokedSlots.clear();
+    defaultSlotIds.clear();
     ipcHistory.length = 0;
-    refreshSnapshot();
+    let snap;
+    try {
+      snap = refreshSnapshot({ notify: false, strict: true });
+    } catch (snapErr) {
+      if (kernelFaulted) {
+        return { ok: false, faulted: true, error: "ERR_KERNEL_FAULTED: kernel faulted during post-reboot snapshot" };
+      }
+      if (bootId !== targetBootId) {
+        return { ok: false, recovered: true, bootId, error: "ERR_WASM_TRAP_RECOVERED: post-reboot snapshot trapped and recovered onto new boot" };
+      }
+      // Fail closed on non-trapping incomplete post-reboot snapshot: halt kernel and invalidate old-boot consumers!
+      exp = null;
+      kernelFaulted = true;
+      principals = {};
+      slotIndex = new Map();
+      defaultSlotIds.clear();
+      cachedSnapshot = null;
+      try { onBootChange?.({ bootId, reason: "reboot_faulted", faulted: true }); } catch { /* ignore */ }
+      return { ok: false, faulted: true, error: `ERR_REBOOT_SNAPSHOT: ${String(snapErr?.message || snapErr)}` };
+    }
+    if (kernelFaulted) {
+      return { ok: false, faulted: true, error: "ERR_KERNEL_FAULTED: kernel faulted during post-reboot snapshot" };
+    }
+    // If post-reboot refreshSnapshot() triggered trap recovery, recoverFromTrap already advanced bootId and fired onBootChange.
+    if (bootId !== targetBootId) {
+      return { ok: false, recovered: true, bootId, error: "ERR_WASM_TRAP_RECOVERED: post-reboot snapshot trapped and recovered onto new boot" };
+    }
+    for (const cid of Object.keys(snap?.caps || {})) defaultSlotIds.add(cid);
+    try { onStateChange?.(snap); } catch { /* ignore */ }
+    try { onBootChange?.({ bootId, reason: "reboot" }); } catch { /* ignore */ }
     return {
       ok: true,
       bootId,

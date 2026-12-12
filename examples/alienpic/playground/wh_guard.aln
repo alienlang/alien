@@ -7,7 +7,7 @@
 
 (module wh_guard
   (export
-    WH-MAX-AQL-BYTES WH-MAX-SCAN-ROWS WH-MAX-PROJ-COLS WH-MAX-AGGS WH-MAX-WINS
+    WH-MAX-AQL-BYTES WH-MAX-AQL-NODES WH-MAX-SCAN-ROWS WH-MAX-DIM-ROWS WH-MAX-PROJ-COLS WH-MAX-AGGS WH-MAX-WINS
     WH-MAX-WIN-ROWS WH-MAX-CTES WH-MAX-AQL-DEPTH WH-MAX-MEM-BUDGET
     PlanSummary make-plansummary plansummary-rows plansummary-slot-str-max plansummary-slot-is-str
     plansummary-join-count plansummary-cte-count plansummary-cte-bytes
@@ -23,8 +23,14 @@
   ;; Hard AlienQL text length cap (16 KiB).
   (def WH-MAX-AQL-BYTES () -> i64 16384)
 
+  ;; Hard AlienQL AST node count cap before binding (bounds predicate width & Wasm32 stack depth).
+  (def WH-MAX-AQL-NODES () -> i64 512)
+
   ;; Maximum rows permitted in any single scanned table or set-op union (65,536 base stripe + 1,000 live delta).
   (def WH-MAX-SCAN-ROWS () -> i64 66536)
+
+  ;; Maximum rows permitted on the right-hand users_dim hash-join build side (matches Lean model).
+  (def WH-MAX-DIM-ROWS () -> i64 4096)
 
   ;; Maximum columns allowed in any physical PlanProject / PlanWindow / PlanHashJoin / PlanScan output.
   (def WH-MAX-PROJ-COLS () -> i64 24)
@@ -254,11 +260,29 @@
                (t (res/Err "wh_guard: expected AlienQL (query ...), (with ...), or (union|union-all|intersect|except ...) form"))))))
         (_ (res/Err "wh_guard: AlienQL query must be a parenthesized list")))))
 
-  ;; Validate pre-optimization AlienQL S-expr join & CTE policy before dw-aql-bind-sexp can fold :where false -> PlanEmpty.
+  ;; Iteratively count S-expression nodes using an explicit worklist stack (O(1) Wasm32 stack, bounded by WH-MAX-AQL-NODES).
+  (def- count-sexp-nodes-wl ((wl (list aql/AqlSexp)) (cnt i64) (cap i64)) -> (res/Result i64 str)
+    (cond
+      ((fx> cnt cap) (res/Err "wh_guard: AlienQL AST complexity exceeds cap of 512 nodes"))
+      ((null wl) (res/Ok cnt))
+      (t
+       (let ((cur (car wl)) (rest (cdr wl)))
+         (match cur
+           ((aql/SList xs) (count-sexp-nodes-wl (append-list-rev xs rest) (fx+ cnt 1) cap))
+           (_ (count-sexp-nodes-wl rest (fx+ cnt 1) cap)))))))
+
+  ;; Prepend list xs in reverse order onto worklist accumulator acc (O(1) stack).
+  (def- append-list-rev ((xs (list aql/AqlSexp)) (acc (list aql/AqlSexp))) -> (list aql/AqlSexp)
+    (if (null xs) acc (append-list-rev (cdr xs) (cons (car xs) acc))))
+
+  ;; Validate pre-optimization AlienQL S-expr AST complexity, join & CTE policy before dw-aql-bind-sexp runs.
   (def guard-aql-sexp ((sx aql/AqlSexp)) -> (res/Result bool str)
-    (match (guard-aql-sexp-rec sx (map) 0)
+    (match (count-sexp-nodes-wl (list sx) 0 (WH-MAX-AQL-NODES))
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (res/Ok t))))
+      ((res/Ok _)
+       (match (guard-aql-sexp-rec sx (map) 0)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok t))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bottom-Up Per-Slot String Bound & Row-Count Analysis Over DwPlan
@@ -728,6 +752,13 @@
                                  (pvec-select all-max proj 0 nproj (pvec-empty))
                                  (pvec-select all-str proj 0 nproj (pvec-empty)) 0 0 0))))))))))))))
 
+  ;; Sum conservative per-row bytes across all output columns of a PlanSummary (2x string width accounts for both flattened build column & group-key string copy).
+  (def- summary-row-bytes-loop ((ms (pvec i64)) (is (pvec bool)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((cb (if (pvec-ref is i) (fx+ (fx* (pvec-ref ms i) 2) 64) 16)))
+        (summary-row-bytes-loop ms is (fx+ i 1) n (fx+ acc cb)))))
+
   ;; Walk and validate every operator in DwPlan (including Wave 8 PlanDistinct/PlanSetOp/PlanWindow/PlanWith).
   (def- guard-dw-plan-rec ((tables (map str dwc/DwTable)) (ctes (map str PlanSummary))
                            (seen-lc (map str bool)) (pl dwp/DwPlan)) -> (res/Result PlanSummary str)
@@ -781,6 +812,13 @@
                   (res/Err "wh_guard: JOIN must use solely 1 hash-key pair (user_id = users_dim.user_id)"))
                  ((not (right-key-is-users-pk-p rp (pvec-ref rks 0)))
                   (res/Err "wh_guard: right-hand JOIN key must resolve strictly to users_dim.user_id"))
+                 ((fx> (plansummary-rows rs) (WH-MAX-DIM-ROWS))
+                  (res/Err (cat "wh_guard: right-hand users_dim rows (" (str (plansummary-rows rs)) ") exceeds cap of 4096")))
+                 ((let* ((rbytes (summary-row-bytes-loop (plansummary-slot-str-max rs) (plansummary-slot-is-str rs)
+                                   0 (pvec-len (plansummary-slot-str-max rs)) 64))
+                         (rbudget (fx* (plansummary-rows rs) rbytes)))
+                    (fx> rbudget (WH-MAX-MEM-BUDGET)))
+                  (res/Err "wh_guard: right-hand JOIN build memory budget exceeded (> 16 MiB)"))
                  (t
                   (let* ((full-om (pvec-concat (plansummary-slot-str-max ls) (plansummary-slot-str-max rs)
                                     0 (pvec-len (plansummary-slot-str-max rs))))

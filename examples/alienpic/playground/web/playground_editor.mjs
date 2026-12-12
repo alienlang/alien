@@ -215,9 +215,36 @@ export function buildPresets(defaultUiSrc, defaultBackendSrc, defaultModelSrc = 
 }
 
 /** Wire up the code editor textarea, syntax highlight overlay, line gutter, and hotkeys. */
-export function createCodeEditor({ doc, textarea, highlightEl, highlightCodeEl, gutterEl, onRun, onChange }) {
+export function createCodeEditor({ doc, textarea, highlightEl, highlightCodeEl, gutterEl, readOnly = false, getContext = null, onInput = null, onRun, onChange }) {
   let lang = "aln";
   let timer = null;
+  let isReadOnly = Boolean(readOnly);
+
+  function applyReadOnlyAttr() {
+    textarea.readOnly = isReadOnly;
+    if (typeof textarea.setAttribute === "function") {
+      textarea.setAttribute("aria-readonly", isReadOnly ? "true" : "false");
+    }
+  }
+  applyReadOnlyAttr();
+
+  function cancelPending() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function scheduleChange() {
+    if (isReadOnly) return;
+    cancelPending();
+    const snapVal = textarea.value;
+    const snapCtx = typeof getContext === "function" ? getContext() : undefined;
+    timer = setTimeout(() => {
+      timer = null;
+      onChange?.(snapVal, snapCtx);
+    }, 350);
+  }
 
   function render() {
     const val = textarea.value;
@@ -237,36 +264,44 @@ export function createCodeEditor({ doc, textarea, highlightEl, highlightCodeEl, 
   textarea.addEventListener("scroll", syncScroll);
   textarea.addEventListener("input", () => {
     render();
-    clearTimeout(timer);
-    timer = setTimeout(() => onChange?.(textarea.value), 350);
+    if (!isReadOnly) onInput?.(textarea.value, typeof getContext === "function" ? getContext() : undefined);
+    scheduleChange();
   });
 
   textarea.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
       ev.preventDefault();
-      clearTimeout(timer);
+      cancelPending();
       onRun?.(textarea.value);
       return;
     }
     if (ev.key === "Tab") {
+      if (isReadOnly) return;
       ev.preventDefault();
       const s = textarea.selectionStart;
       const e = textarea.selectionEnd;
       textarea.value = textarea.value.slice(0, s) + "  " + textarea.value.slice(e);
       textarea.selectionStart = textarea.selectionEnd = s + 2;
       render();
-      clearTimeout(timer);
-      timer = setTimeout(() => onChange?.(textarea.value), 350);
+      onInput?.(textarea.value, typeof getContext === "function" ? getContext() : undefined);
+      scheduleChange();
     }
   });
 
   return {
     setValue(text, newLang = lang) {
+      cancelPending();
       lang = newLang;
       textarea.value = text;
       render();
       syncScroll();
     },
+    setReadOnly(flag) {
+      isReadOnly = Boolean(flag);
+      if (isReadOnly) cancelPending();
+      applyReadOnlyAttr();
+    },
+    cancelPending,
     getValue: () => textarea.value,
   };
 }
