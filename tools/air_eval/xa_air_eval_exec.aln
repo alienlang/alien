@@ -1063,6 +1063,7 @@
     (t nil)))
 
 ;; Horizontally reduces SIMD lanes via add, mul, min, max, and, or, or xor for `v.reduce`.
+;; Float add/mul accumulate in f64 (one final f32 rounding in the caller), and float min/max propagate NaN from any lane.
 (def xaire-simd-reduce-loop ((rop str) (ety str) (elems xaae-any-list) (acc any))
   (if (null elems)
     acc
@@ -1073,16 +1074,26 @@
              (cond
                ((equal rop "mul")
                 (if is-fl
-                  (let ((r (f64* acc x))) (if (equal ety "f32") (xaire-round-f32 r) r))
+                  (f64* acc x)
                   (xaire-int-wrap (* acc x) (xaire-type-bits ety))))
                ((equal rop "min")
                 (cond
-                  (is-fl (if (f64< x acc) x acc))
+                  (is-fl
+                   (cond
+                     ((not (f64= acc acc)) acc)
+                     ((not (f64= x x)) x)
+                     ((f64< x acc) x)
+                     (t acc)))
                   ((< x acc) x)
                   (t acc)))
                ((equal rop "max")
                 (cond
-                  (is-fl (if (f64> x acc) x acc))
+                  (is-fl
+                   (cond
+                     ((not (f64= acc acc)) acc)
+                     ((not (f64= x x)) x)
+                     ((f64> x acc) x)
+                     (t acc)))
                   ((> x acc) x)
                   (t acc)))
                ((equal rop "and") (xaire-int-wrap (xaire-u64-and acc x) (xaire-type-bits ety)))
@@ -1090,7 +1101,7 @@
                ((equal rop "xor") (xaire-int-wrap (xaire-u64-xor acc x) (xaire-type-bits ety)))
                (t
                 (if is-fl
-                  (let ((r (f64+ acc x))) (if (equal ety "f32") (xaire-round-f32 r) r))
+                  (f64+ acc x)
                   (xaire-int-wrap (+ acc x) (xaire-type-bits ety)))))))
       (xaire-simd-reduce-loop rop ety (cdr elems) nxt))))
 
@@ -1622,7 +1633,8 @@
                     (if (not (xaire-simd-reduce-op-ok-p rop is-fl))
                       (xaire-trap "type" (cat "v.reduce invalid reduction op " rop))
                       (let* ((init (if is-fl (xaire-simd-lane-to-f64 ety (car es)) (car es)))
-                             (red (xaire-simd-reduce-loop rop ety (cdr es) init))
+                             (red0 (xaire-simd-reduce-loop rop ety (cdr es) init))
+                             (red (if (equal ety "f32") (xaire-round-f32 red0) red0))
                              (res (if is-fl (xaire-mk-f64 red) (xaire-mk-int-typed red ety))))
                         (xaire-finish1 st dsts res facts)))))))))))
 

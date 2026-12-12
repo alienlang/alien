@@ -2206,3 +2206,43 @@
          (pairp tc-r) (<= (car tc-r) 0) (>= (cdr tc-r) 2)
          (null pl-fs)
          sv-ok kd-ok)))
+
+;; True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+(def xa-air-v-fcmp-pred-ok-p (pred) -> bool
+  (let ((p (string-downcase (str pred))))
+    (or (equal p "eq") (equal p "ne") (equal p "lt") (equal p "le") (equal p "gt") (equal p "ge")
+        (equal p "oeq") (equal p "one") (equal p "olt") (equal p "ole") (equal p "ogt") (equal p "oge")
+        (equal p "ueq") (equal p "une") (equal p "ult") (equal p "ule") (equal p "ugt") (equal p "uge")
+        (equal p "ord") (equal p "uno")
+        (equal p "==") (equal p "!=") (equal p "<") (equal p "<=") (equal p ">") (equal p ">="))))
+
+;; Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
+(def xa-air-v-check-idx-tail (rem has-val-p valtbl fn-name blk-name src opstr errs)
+  (let* ((nrem (xa-list-len rem))
+         (has-sc (fx>= nrem (if has-val-p 4 3)))
+         (has-off (fx>= nrem (if has-val-p 5 4)))
+         (sty (if has-sc (xa-air-v-op-type (nth 2 rem) valtbl) nil))
+         (oty (if has-off (xa-air-v-op-type (nth 3 rem) valtbl) nil))
+         (e1 (if (or (not has-sc) (and (not (null sty)) (xa-air-v-type-is-p sty "i64")))
+               errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " scale must be i64")))))
+    (if (or (not has-off) (and (not (null oty)) (xa-air-v-type-is-p oty "i64")))
+      e1 (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " offset must be i64")))))
+
+;; Reject writes or atomic RMWs targeting static read-only `(data ...)` in unprivileged AIR modules.
+(def xa-air-v-check-mut-base (base-op priv-p fn-name blk-name src opstr errs)
+  (if (and (null priv-p) (eq (xa-air-v-op-tag base-op) 'imm-data))
+    (xa-air-v-push-err errs fn-name blk-name src (cat opstr " illegal on immutable static data base"))
+    errs))
+
+;; Check typing of `l.fcmp` (valid IEEE-754 predicate, 1 b1 dst, matching float operands).
+(def xa-air-v-check-fcmp (args ndsts d0ty valtbl fn-name blk-name src errs)
+  (let* ((has-p (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
+         (rem (if has-p (cdr args) args))
+         (a0ty (if (pairp rem) (xa-air-v-op-type (nth 0 rem) valtbl) nil))
+         (a1ty (if (and (pairp rem) (pairp (cdr rem))) (xa-air-v-op-type (nth 1 rem) valtbl) nil))
+         (e0 (if (or (not has-p) (xa-air-v-fcmp-pred-ok-p (xa-air-v-op-arg1 (car args))))
+               errs (xa-air-v-push-err errs fn-name blk-name src "l.fcmp unknown predicate")))
+         (e1 (if (and (fx= ndsts 1) (xa-air-v-type-is-p d0ty "b1"))
+               e0 (xa-air-v-push-err e0 fn-name blk-name src "l.fcmp must produce 1 b1 dst"))))
+    (if (and (xa-air-v-float-type-p a0ty) (xa-air-v-float-type-p a1ty) (xa-air-type-eq-p a0ty a1ty))
+      e1 (xa-air-v-push-err e1 fn-name blk-name src "l.fcmp expects matching float operands"))))
