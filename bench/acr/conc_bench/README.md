@@ -30,7 +30,7 @@ All six implementations build and run with **zero external packages** (language 
    - C pthreads and Rust `std::thread` run `N=1,000` (checksum `500500`). The OS-limit label identifies this smaller configured workload, not a measured maximum thread count.
 5. **Median run & kernel-measured RSS**:
    - Each `(workload, language)` cell reports the median run by `elapsed_ns`. The default is 3 runs; the published run uses 5. The runner checks every sample before selecting the median and saves only the median to JSON.
-   - Actor workloads report peak RSS from `/usr/bin/time -f "__VMHWM_KB__=%M"`. HTTP sums `/proc/<pid>/status` `VmHWM` across the server tree (primary and workers for Node.js), excluding any timeout supervisor.
+   - Actor workloads report peak RSS from `/usr/bin/time -f "__VMHWM_KB__=%M"`. HTTP sums per-process `VmHWM` across the server tree. For Node.js cluster, this can count shared pages more than once and combine peaks from different times.
 
 ## Workloads & Verified Checksums
 
@@ -53,71 +53,76 @@ All six implementations build and run with **zero external packages** (language 
 - **`http_ka`:**
   - **Parameters:** `64` clients x `200` keep-alive reqs = `12,800` reqs
   - **Verified Checksum:** `39129600`
-  - **Primary Metric:** `req/sec`, `p50_us`, `p99_us`
+  - **Primary Metric:** `req/sec` (secondary: `p50_us`, `p99_us`)
 - **`http_ka_varied`:**
   - **Parameters:** as `http_ka`, each request with a unique `X-Request-Id`
   - **Verified Checksum:** `39129600`
-  - **Primary Metric:** `req/sec`, `p50_us`, `p99_us`
+  - **Primary Metric:** `req/sec` (secondary: `p50_us`, `p99_us`)
 
-## Current results (median of 5, `W=4`, `b5344cf4d`)
+## Current results (median of 5, `W=4`, `a3bc8eee5f`)
 
-Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window). The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
+Linux x86-64, AMD EPYC Genoa, 166 logical CPUs. The stock runner, all six arms and the shared Go load generator inherit one 16-CPU `taskset` mask. This is the count recorded as `host_cpus` in [results.json](results.json).
 
-- **Actors:** Alien leads the primary metric on all four workloads (`pingpong` **70.98 ns/hop**, `ring` **95.47 ns/hop**, `fanout` **37.37 ms**, `churn` **0.46 µs/actor**).
-- **Fan-out memory:** Alien uses **0.61 KiB/actor** at 50,000 actors (vs Go `2.80`, Node.js `2.86`, Erlang `3.97 KiB/actor`). C (`39.85 ms`) and Rust (`49.79 ms`) run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
-- **HTTP/1.1:** On repeated-request `http_ka`, Alien hits **679,602.7 req/s** (**1.11x** C `epoll` `612,396.5`, **2.82x** Erlang `240,742.9`, **3.16x** Go `214,939.3`, and **6.89x** Node.js `98,657.2`; Rust `std` leads at `758,359.4`). On unique-request-ID `http_ka_varied`, Alien hits **638,209.9 req/s** (**1.06x** C `epoll` `599,555.8`, **2.90x** Go `219,768.8`, **2.99x** Erlang `213,519.2`, and **6.54x** Node.js `97,610.0`; Rust `std` leads at `733,129.1`).
+Each selected CPU was below 5% busy in three consecutive 3-second `/proc/stat` windows before launch. The mask uses one logical CPU per core as reported by Linux. SMT siblings outside the mask were active, so this is not an exclusive-host measurement.
+
+The runner takes five consecutive samples per language in a fixed order. Servers share the mask with the load generator. Rust led both HTTP rows in the [preceding, unpinned 192-CPU run](https://github.com/alienlang/alien/blob/a3bc8eee5f/bench/acr/conc_bench/results.json). Different affinity and host conditions prevent attributing the change in rank to the runtime alone. The varied workload also sends more header bytes, so the two modes do not isolate parser caching costs.
+
+All **180 samples** across **36 cells** match their expected checksums with zero failures or skips. The runner saves one elapsed-time median sample per cell. Reported latency and memory come from that same sample.
+
+- **Ping-pong:** **54.25 ns/hop** (**3.10x** Go).
+- **1,000-actor ring:** **120.57 ns/hop** (**1.75x** Go).
+- **50,000-actor fan-out:** **40.70 ms** (**2.65x** Go). C and Rust run 1,000 threads and are not ranked against the 50,000-actor arms.
+- **Fan-out peak RSS:** **0.69 KiB/actor** (**4.08x** less peak RSS than Go).
+- **Churn:** **0.45 µs/actor** (**1.57x** Node.js by elapsed time).
+- **Repeated HTTP:** **494,551.4 req/s** (**1.18x** C `epoll`, **1.36x** Rust `std`).
+- **Varied HTTP:** **451,124.6 req/s** (**1.17x** C `epoll`, **1.22x** Rust `std`).
+- **Latency caveat:** Throughput leads do not imply p50 or p99 leads. C leads p99 on repeated HTTP; Rust leads p50 on both.
 
 <details>
-<summary>Six-language medians (`b5344cf4d`, 192-CPU Genoa)</summary>
+<summary>Six-language medians (16 pinned CPUs)</summary>
 
-- **`pingpong`:**
-  - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **70.98** (14.19)
-  - **Go (`go1.27.3`):** 158.16 (31.63)
-  - **Erlang (`OTP-27`):** 370.61 (74.12)
-  - **Node.js (`v22.23.4`):** 136.45 (27.29)
-  - **C (`pthreads`/`epoll`):** 6,032.28 (1,206.46)
-  - **Rust (`std`):** 6,868.19 (1,373.64)
-- **`ring`:**
-  - **Metric:** ns/hop (wall ms)
-  - **Alien ACR:** **95.47** (9.54)
-  - **Go (`go1.27.3`):** 192.40 (19.24)
-  - **Erlang (`OTP-27`):** 483.13 (48.31)
-  - **Node.js (`v22.23.4`):** 243.58 (24.36)
-  - **C (`pthreads`/`epoll`):** 14,423.47 (1,442.35)
-  - **Rust (`std`):** 14,379.87 (1,437.99)
-- **`fanout`:**
-  - **Metric:** wall ms / VmHWM KiB (KiB/actor)
-  - **Alien ACR:** **37.37** / 30,720 (0.61)
-  - **Go (`go1.27.3`):** 101.80 / 139,860 (2.80)
-  - **Erlang (`OTP-27`):** 236.40 / 198,288 (3.97)
-  - **Node.js (`v22.23.4`):** 126.73 / 143,240 (2.86)
-  - **C (`pthreads`/`epoll`):** 39.85 / 3,072 (3.07), N=1k
-  - **Rust (`std`):** 49.79 / 4,620 (4.62), N=1k
-- **`churn`:**
-  - **Metric:** µs/actor (wall ms)
-  - **Alien ACR:** **0.46** (4.65)
-  - **Go (`go1.27.3`):** 0.93 (9.29)
-  - **Erlang (`OTP-27`):** 3.42 (34.16)
-  - **Node.js (`v22.23.4`):** 0.75 (7.45)
-  - **C (`pthreads`/`epoll`):** 21.07 (210.72)
-  - **Rust (`std`):** 31.43 (314.34)
-- **`http_ka`:**
-  - **Metric:** req/s (p50 / p99 µs)
-  - **Alien ACR:** **679,602.7** (82.9 / 212.1)
-  - **Go (`go1.27.3`):** 214,939.3 (227.3 / 1,078.7)
-  - **Erlang (`OTP-27`):** 240,742.9 (254.2 / 426.5)
-  - **Node.js (`v22.23.4`):** 98,657.2 (438.8 / 2,066.8)
-  - **C (`pthreads`/`epoll`):** 612,396.5 (70.1 / 194.5)
-  - **Rust (`std`):** **758,359.4** (66.5 / 232.1)
-- **`http_ka_varied`:**
-  - **Metric:** req/s (p50 / p99 µs)
-  - **Alien ACR:** **638,209.9** (84.8 / 241.1)
-  - **Go (`go1.27.3`):** 219,768.8 (219.5 / 1,053.7)
-  - **Erlang (`OTP-27`):** 213,519.2 (240.3 / 498.6)
-  - **Node.js (`v22.23.4`):** 97,610.0 (442.2 / 1,989.8)
-  - **C (`pthreads`/`epoll`):** 599,555.8 (79.6 / 229.9)
-  - **Rust (`std`):** **733,129.1** (66.8 / 298.4)
+- **`pingpong`**, ns/hop (wall ms):
+  - **Alien ACR:** **54.25** (10.85)
+  - **Go:** 168.29 (33.66)
+  - **Erlang:** 234.05 (46.81)
+  - **Node.js:** 231.74 (46.35)
+  - **C:** 9,175.38 (1,835.08)
+  - **Rust:** 9,043.81 (1,808.76)
+- **`ring`**, ns/hop (wall ms):
+  - **Alien ACR:** **120.57** (12.05)
+  - **Go:** 210.73 (21.07)
+  - **Erlang:** 400.67 (40.07)
+  - **Node.js:** 358.77 (35.88)
+  - **C:** 14,896.83 (1,489.68)
+  - **Rust:** 17,090.37 (1,709.04)
+- **`fanout`**, wall ms / VmHWM KiB (KiB/actor):
+  - **Alien ACR:** **40.70** / 34,528 (0.69)
+  - **Go:** 108.05 / 140,904 (2.82)
+  - **Erlang:** 278.76 / 195,460 (3.91)
+  - **Node.js:** 124.99 / 182,620 (3.65)
+  - **C:** 42.24 / 7,972 (7.97), N=1k
+  - **Rust:** 52.94 / 9,336 (9.34), N=1k
+- **`churn`**, µs/actor (wall ms):
+  - **Alien ACR:** **0.45** (4.50)
+  - **Go:** 1.06 (10.63)
+  - **Erlang:** 3.64 (36.42)
+  - **Node.js:** 0.71 (7.07)
+  - **C:** 24.51 (245.09)
+  - **Rust:** 33.05 (330.46)
+- **`http_ka`**, req/s (elapsed ms; p50 / p99 µs):
+  - **Alien ACR:** **494,551.4** (25.88; 114.4 / 303.6)
+  - **Go:** 164,666.5 (77.73; 294.2 / 1,536.0)
+  - **Erlang:** 181,148.7 (70.66; 294.6 / 564.5)
+  - **Node.js:** 84,123.2 (152.16; 450.4 / 3,077.4)
+  - **C:** 418,190.1 (30.61; 107.1 / 290.0)
+  - **Rust:** 362,490.4 (35.31; 56.0 / 1,366.9)
+- **`http_ka_varied`**, req/s (elapsed ms; p50 / p99 µs):
+  - **Alien ACR:** **451,124.6** (28.37; 119.9 / 339.8)
+  - **Go:** 166,105.7 (77.06; 293.6 / 1,531.8)
+  - **Erlang:** 170,247.4 (75.18; 288.4 / 695.3)
+  - **Node.js:** 75,438.5 (169.67; 497.5 / 3,657.5)
+  - **C:** 386,060.2 (33.16; 120.7 / 420.2)
+  - **Rust:** 369,325.3 (34.66; 65.5 / 1,449.3)
 
 </details>
 
@@ -165,12 +170,16 @@ The baseline is the [published Wave 11 `b429e9642` scorecard](https://github.com
 
 ## How to Reproduce
 
-```bash
-# Full 6-language benchmark suite (median of 3 runs, W=4 workers, saves bench/acr/conc_bench/results.json)
-./bench/acr/conc_bench/run_conc_bench.sh
+Use a clean checkout of `a3bc8eee5f` with the [native bootstrap compiler](../../../docs/language-intro.md#quickstart) installed. Rebuild the compiler and tools in that checkout rather than reusing another revision's `build/alien`.
 
-# Use the published run count without updating tracked results or charts
-RUNS=5 WORKERS=4 UPDATE_BENCH_DOCS=0 OUT_JSON="$(mktemp)" ./bench/acr/conc_bench/run_conc_bench.sh
+```bash
+make -j4 compiler NO_CACHE=1 && make -j4 tools
+
+# Select a fresh 16-CPU mask on your host; the recorded run used this mask.
+IDLE16=13,15,25,31,35,37,45,49,57,61,63,115,131,139,149,155
+command -v taskset >/dev/null && [ "$(taskset -c "$IDLE16" nproc)" = 16 ] || exit 1
+RUNS=5 WORKERS=4 UPDATE_BENCH_DOCS=0 OUT_JSON="$(mktemp)" \
+  taskset -c "$IDLE16" bash bench/acr/conc_bench/run_conc_bench.sh
 
 # Syntax check Node.js and runner scripts, and format check the Alien benchmark source
 node --check bench/acr/conc_bench/bench_node.js

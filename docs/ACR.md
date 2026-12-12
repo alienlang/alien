@@ -502,31 +502,38 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [six-language concurrency results](../bench/acr/conc_bench/results.json) (`W=4`, five rounds, 192 logical CPUs) verify checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for complete language-by-language numbers:
+The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.sh) checks all 180 samples across five rounds (`W=4`). The six arms and shared HTTP client inherit the same 16-CPU mask. The [results JSON](../bench/acr/conc_bench/results.json) stores one elapsed-time median run per cell.
 
-- **Ping-pong:** **70.98 ns/hop** (fastest of all six languages).
-- **1,000-actor ring:** **95.47 ns/hop** (peak RSS **12,288 KiB**).
-- **50,000-actor fan-out:** **37.37 ms** wall time at **0.61 KiB/actor**.
-- **Actor churn:** **0.46 µs/actor** (**4.65 ms**).
-- **HTTP/1.1 keep-alive (`http_ka`):**
-  - Alien ACR: **679,602.7 req/s** (**1.11x** C `epoll` **612,396.5 req/s**; Rust `std` leads at **758,359.4 req/s**).
-  - Ahead of Erlang (**240,742.9**), Go (**214,939.3**), and Node.js (**98,657.2 req/s**).
-- **HTTP/1.1 unique request IDs (`http_ka_varied`):**
-  - Alien ACR: **638,209.9 req/s** (**1.06x** C `epoll` **599,555.8 req/s**; Rust `std` leads at **733,129.1 req/s**).
-  - Ahead of Go (**219,768.8**), Erlang (**213,519.2**), and Node.js (**97,610.0 req/s**).
+- **Ping-pong:** **54.25 ns/hop** (**3.10x** Go).
+- **1,000-actor ring:** **120.57 ns/hop** (**1.75x** Go).
+- **50,000-actor fan-out:** **40.70 ms** wall time (**2.65x** Go).
+- **Fan-out memory:** **0.69 KiB/actor** (**4.08x** less peak RSS than Go).
+- **Actor churn:** **0.45 µs/actor** (**1.57x** Node.js by elapsed time).
+- **HTTP/1.1 keep-alive (`http_ka`):** **494,551.4 req/s** (**1.18x** C `epoll`, **1.36x** Rust `std`).
+- **HTTP/1.1 unique request IDs (`http_ka_varied`):** **451,124.6 req/s** (**1.17x** C `epoll`, **1.22x** Rust `std`).
 
 ### Protocol and actor scale benchmark
 
 The [protocol scorecard](../bench/acr/proto_bench/README.md) records **155 checksum-verified samples** across ten default workloads and 31 implemented cells with zero failures or skips (default `epoll` backend):
 
-- **HTTPS keep-alive:** **240,470.71 req/s** at **14,628 KiB** peak server RSS (below Go's **15,924 KiB**).
-- **Fresh TLS 1.3 handshakes:** **3,741.52 req/s**.
-- **TLS 1.3 resumption (`https-psk`):** **5,353.94 req/s** vs Go **4,293.03** and Node.js **1,056.03** (X25519, `TLS_AES_128_GCM_SHA256`, 256 resumed connections; includes native client overhead).
-- **gRPC over TLS:** **138,348.28 calls/s** (**737.11 µs** p99 vs Go's **2,244.21 µs**).
-- **gRPC over h2c:** **162,741.44 calls/s**.
-- **Raft consensus (in-process):** **95,010.15 commits/s** vs Go **81,217.00** and Erlang **69,605.12**.
-- **Actor scale memory:** **0.83 KiB/actor** (100k), **0.73 KiB/actor** (250k), **0.65 KiB/actor** (500k live actors).
-- **QUIC / HTTP/3 showcase (Alien-only):** **13,153.26 GETs/s** and **5,133.91** 8 KiB echoes/s over loopback.
+- **HTTPS keep-alive:** **237,954.43 req/s** (**1.58x** Go).
+- **HTTPS server peak RSS:** **24,136 KiB**, above Go's **16,044 KiB**.
+- **Fresh TLS 1.3 handshakes:** **4,032.86 req/s** (**1.30x** Go).
+- **TLS 1.3 resumption:** **5,816.82 req/s** (**1.50x** Go, **5.73x** Node.js). Rates include native client overhead.
+- **gRPC over TLS:** **113,420.00 calls/s** (**1.91x** Go).
+- **gRPC over h2c:** **162,094.98 calls/s** (**2.55x** Go).
+- **Raft consensus (in-process):** **83,076.82 commits/s** (**1.33x** Go, **1.49x** Erlang).
+- **Actor scale, total wall time vs Node.js:**
+  - **100k:** **147.23 ms** (**1.56x** faster).
+  - **250k:** **325.52 ms** (**1.54x** faster).
+  - **500k:** **663.38 ms** (**1.57x** faster).
+- **Actor scale, peak memory vs Node.js:**
+  - **100k:** **0.73 KiB/actor** (**3.07x** less).
+  - **250k:** **0.67 KiB/actor** (**2.63x** less).
+  - **500k:** **0.63 KiB/actor** (**2.21x** less).
+- **HTTP/3 loopback (Alien-only, unranked):**
+  - **21,453.84 GETs/s**.
+  - **7,493.88** 8 KiB echoes/s.
 
 The shared TLS client offers hybrid `X25519MLKEM768` and `X25519` shares (HTTPS/gRPC probes negotiate ChaCha20-Poly1305 on Alien/Go and AES-256-GCM on Node.js); these are stack-default results rather than cipher-matched ablations.
 
