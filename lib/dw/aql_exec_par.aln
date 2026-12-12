@@ -276,10 +276,11 @@
                         (w (au/dw-clamp-workers nw nw0)))
                    (pex/dw-par-grp-blks w sc work pred gpl))))))))))
 
-  ;; Helper: build range-pruned stripe worklist for probe side using build HT [bmin..bmax] (100% sound for INNER/SEMI!).
+  ;; Helper: build range-pruned stripe worklist for probe side using build HT [bmin..bmax] (100% sound for INNER/SEMI
+  ;; when lpred is null or total; never adds PredBetween pruning when lpred can fail!).
   (def- probe-range-work ((ltbl c/DwTable) (lpred (? p/DwPred)) (lk i64) (bmin i64) (bmax i64) (use-rng bool))
                           -> (pvec (pair c/DwChunk (? p/DwPred)))
-    (if (not use-rng)
+    (if (or (not use-rng) (and (not (null lpred)) (not (p/dw-pred-total-p lpred))))
       (sv/dw-vec-collect-stripe-work ltbl lpred)
       (let* ((rp (p/PredBetween (p/ExprCol lk) (p/ExprLit (s/DwValI64 bmin)) (p/ExprLit (s/DwValI64 bmax))))
              (p2 (if (null lpred) rp (p/PredAnd lpred rp))))
@@ -1443,7 +1444,9 @@
                     (fx< (fx* rrows 4) (c/dwtable-total-rows ltbl))
                     (or (null lpred2) (fx<= (fx- bmax bmin) 262144)))))
       (if (fx<= nw0 0)
-        (res/Ok (cons t (if (fx= mode 0) (fj/dw-fj1-fin-rows 0 faggs (fj/dw-fj-state-merge nil) jsc rsc rcols gcs 0 nil 0 keys lim off) nil)))
+        (let* ((na (pvec-len faggs))
+               (zst (fj/make-dwfjstate (f64-vec-make na 0.0) (i64-vec-make na 0) (i64-vec-make na 0) (u8-vec-make 1 0) 1 na)))
+          (res/Ok (cons t (if (fx= mode 0) (fj/dw-fj1-fin-rows 0 faggs zst jsc rsc rcols gcs 0 nil 0 keys lim off) nil))))
         (let* ((m1m (if (and (fx= mode 2) (null post) (not (null uix)) (not (null keys)) (not (null rid-gcs))
                              (sj/dw-semi-sorted-asc-p ltbl lk))
                       (fj/dw-fj-match-m1m-cols faggs (s/dw-schema-col-count lsc)) nil))
@@ -1623,7 +1626,11 @@
                                   (match res-sts
                                     ((res/Err e) (res/Err e))
                                     ((res/Ok sts)
-                                     (let* ((st (fj/dw-fj-state-merge sts))
+                                     (let* ((na (pvec-len faggs))
+                                            (st (if (null sts)
+                                                  (fj/make-dwfjstate (f64-vec-make (fx* na ns) 0.0) (i64-vec-make (fx* na ns) 0)
+                                                                     (i64-vec-make (fx* na ns) 0) (u8-vec-make ns 0) ns na)
+                                                  (fj/dw-fj-state-merge sts)))
                                             (rs (cond ((fx= ng 0) (fj/dw-fj-finalize-global faggs st))
                                                       ((fx= ng 1) (fj/dw-fj-finalize-direct1 faggs st min0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols jsc) g0))))
                                                       (t (fj/dw-fj-finalize-direct2 faggs st min0 (s/dwcoldef-type (pvec-ref (s/dwschema-cols jsc) g0))
