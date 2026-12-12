@@ -215,6 +215,23 @@
       ((r/Ok ch) (and (fx= (f64-vec-len (mc/mcmcchain-draws ch)) 600) (fx> (mc/mcmcchain-accepted ch) 200)))
       ((r/Err _) nil))))
 
+;; Verifies hmm-baum-welch falls back to log space when small probabilities (< 1e-40) would underflow linear alpha.
+(def- bw-underflow-ok? () -> bool
+  (let* ((l (p/prob-limits))
+         (pi (f64-vec-from-list '(1.0 1e-200)))
+         (a (f64-vec-from-list '(1.0 0.0 0.0 1.0)))
+         (b (f64-vec-from-list '(1e-49 1.0 1e-130 1.0)))
+         (m (h/make-hmm pi a (h/hmm-categorical 2 b)))
+         (obs (h/hmm-symbols (i32-vec-from-list '(0 1)))))
+    (match (h/hmm-baum-welch m obs 1 0.0 1e-6 l)
+      ((r/Err _) nil)
+      ((r/Ok fit)
+       (match (h/hmm-categorical-parameters (h/hmmfit-model fit))
+         ((r/None) nil)
+         ((r/Some pr)
+          (let* ((em (cdr pr)) (b10 (f64-vec-ref em 2)) (d (f64- b10 0.5)))
+            (and (f64< d 1e-6) (f64> d -1e-6)))))))))
+
 ;; Runs every invalid trial under a pure compilation; any raise fails the enclosing process.
 (def main () -> str
   (let ((review (main-review)))
@@ -224,6 +241,7 @@
       ((not (ties)) "tie witness regression")
       ((not (below-floor?)) "variance floor regression")
       ((not (hmc-chunk-ok?)) "hmc multi-chunk arena regression")
+      ((not (bw-underflow-ok?)) "hmm baum-welch linear underflow regression")
       ((or (fx< (len review) 14) (not (equal (sub review 0 14) "PROB_REVIEW_OK"))) review)
       (t (let ((done (fuzz 0 60000 (rng/rng-from-seed 9037021))))
            (if (fx= done 60000) "PROB_EDGE_OK 60000 invalid trials; 0 raises"
