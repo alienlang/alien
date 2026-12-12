@@ -104,9 +104,34 @@
     (and (r/err-p (v/vib-complex-solve a b1 4 1 l))
          (r/err-p (v/vib-complex-solve a b2 4 2 l)))))
 
-;; Reports all six independent outcomes even when running on the pre-fix implementation.
+;; Verifies vib-pencil-sweep-into (dense solve parity, hostile inputs, stale-status clearing) and vib-eig-imag.
+(def- sweep-and-eig? ((l v/VibLimits)) -> bool
+  (let* ((m (diag 2 1.0 (f64-vec-make 4 0.0) 0)) (k (diag 2 4.0 (f64-vec-make 4 0.0) 0))
+         (z (f64-vec-make 4 0.0)) (fr (fv 1.0)) (rhs (fv 1.0 0.0 0.0 0.0))
+         (o1 (v/vib-pencil-sweep-into m z k z 2 fr rhs l (f64-vec-make 5 0.0)))
+         (stale (v/vib-pencil-sweep-into m z k z 2 fr (fv 5.0 0.0 0.0) l (f64-vec-set (f64-vec-make 5 0.0) 4 1.0)))
+         (bad-n (v/vib-pencil-sweep-into m z k z 0 fr rhs l (f64-vec-set (f64-vec-make 5 0.0) 4 1.0)))
+         (sing (v/vib-pencil-sweep-into m z k z 2 (fv 2.0) rhs l (f64-vec-set (f64-vec-make 5 0.0) 4 1.0)))
+         (bad-eig0 (o/vib-eig-imag (f64-vec-make 4 0.0) 0))
+         (bad-eign (o/vib-eig-imag (f64-vec-from-list (list 0.0 (f64/ 0.0 0.0) 1.0 0.0)) 2)))
+    (and (f64= (f64-vec-ref o1 4) 1.0)
+         (f64< (f64* (f64- (f64-vec-ref o1 0) (f64/ 1.0 3.0)) (f64- (f64-vec-ref o1 0) (f64/ 1.0 3.0))) 1.0e-26)
+         (f64= (f64-vec-ref stale 4) 0.0)
+         (f64= (f64-vec-ref bad-n 4) 0.0)
+         (f64= (f64-vec-ref sing 4) 0.0)
+         (r/err-p bad-eig0) (r/err-p bad-eign)
+         (match (o/vib-eig-imag (f64-vec-from-list (list 0.0 -3.0 3.0 0.0)) 2)
+           ((r/Err _) nil)
+           ((r/Ok im)
+            (and (fx= (len im) 1)
+                 (let ((a (f64-vec-ref im 0)))
+                   (f64< (f64* (f64- a 3.0) (f64- a 3.0)) 1.0e-24))))))))
+
+;; Reports all seven independent outcomes even when running on the pre-fix implementation.
 (def main () -> str
   (let* ((l (v/vib-default-limits)) (m (modal-scales? l)) (c (free-free? l)) (u (singular? l))
-         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)) (np (nan-pivot? l)))
+         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)) (np (nan-pivot? l))
+         (se (sweep-and-eig? l)))
     (cat "VIB_REVIEW modal=" (str m) " free-free=" (str c) " singular=" (str u) " bandwidth=" (str b)
-      " isotropic=" (str iso) " nan-pivot=" (str np) (if (and m c u b iso np) " ALL_TESTS_PASSED" " REGRESSION"))))
+      " isotropic=" (str iso) " nan-pivot=" (str np) " sweep-eig=" (str se)
+      (if (and m c u b iso np se) " ALL_TESTS_PASSED" " REGRESSION"))))
