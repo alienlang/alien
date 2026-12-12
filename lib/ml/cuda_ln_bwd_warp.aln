@@ -38,11 +38,11 @@
     (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
 
   ;; Concatenates (gen i) for i in [0, n) in order.
-  (def- for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+  (def- (for-n !e) ((n i64) (gen (fn (i64) (list str) !e))) -> (list str) !e
     (for-acc 0 n gen nil))
 
   ;; Tail loop of for-n.
-  (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+  (def- (for-acc !e) ((i i64) (n i64) (gen (fn (i64) (list str) !e)) (acc (list (list str)))) -> (list str) !e
     (if (fx>= i n) (flat-rev acc nil) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
 
   ;; Flattens a reversed list of string lists in forward order.
