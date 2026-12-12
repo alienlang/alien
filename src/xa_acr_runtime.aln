@@ -36,7 +36,8 @@
 ;;; (8 slots, +127680 replacement cursor, +127688 MRU slot), +127696 lane node magazine (pop-head, +127704 ret-head,
 ;;; +127712 ret-tail, +127720 ret-count), +127728 template baselines (8 x 8 B), +127792 old-gen slab magazines (6 x 16 B: 64K/128K/256K/512K/1M/2M),
 ;;; +127936..+130175 Split Chase-Lev work-stealing deque (64 B cache-line aligned: +127936 CL_TOP, +127944 CL_STOLEN,
-;;; +128000 CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128080 CL_SKIP_EP, +128128..+130175 CL_BUF[256]); actor
+;;; +128000 CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128080 CL_SKIP_EP, +128104 reactor poll clock-throttle counter,
+;;; +128128..+130175 CL_BUF[256]); +130304..+130319 lock-free MPSC remote inbox (+130304 INBOX_HEAD, +130312 INBOX_LD); actor
 ;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
 ;;; the rest is free.
 ;;; ============================================================================
@@ -1203,8 +1204,9 @@
                     (store i64 (i64->ptr act) 128 dl)
                     (if (== (call "rt_acr_timer_insert_locked" w act dl) 0)
                       (progn
-                        (store i64 (i64->ptr act) 16 0)
-                        (store i64 (i64->ptr act) 128 0)
+                        (store-rel i64 (i64->ptr act) 16 0)
+                        (fence)
+                        (store-rel i64 (i64->ptr act) 128 0)
                         (call-void "rt_acr_runq_push_locked" w act)
                         (set! requeued 1)))))
                 (let ((ke i64 (+ (+ stc 126488) (shl kept 5))))
@@ -1318,48 +1320,35 @@
 
 ;; Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).
 (def- xa-acr-rt-abi-mailbox-pop-batch ()
-  '(let ((sp i64 (load i64 (i64->ptr act) 232)))
-    (if (!= sp 0)
-      (if (!= (and sp 1) 0)
-        (let* ((c i64 (- sp 1))
-               (word i64 (load i64 (i64->ptr c) 8))
-               (nx i64 (load i64 (i64->ptr c) 0)))
-          (if (!= nx 0)
-            (progn
-              (store i64 (i64->ptr act) 232 (or nx 1))
-              (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1)))
-            (progn
-              (store-rel i64 (i64->ptr act) 224 0)
-              (store i64 (i64->ptr act) 232 0)))
-          (call-void "rt_acr_mlane_ret_one" c)
-          (if (== (and word 7) 0) (ret (i64->val word) 1))
-          (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
-          (ret (if (== word 6) (true) (i64->val word)) 1))
-        (let* ((ri i64 (load i64 (i64->ptr sp) 24))
-               (word i64 (loadx i64 (i64->ptr sp) ri 8 40))
-               (next_i i64 (+ ri 1))
-               (p_car i64 0)
-               (p_cdr i64 0))
-          (if (== word 4)
-            (progn
-              (set! p_car (loadx i64 (i64->ptr sp) (+ ri 1) 8 40))
-              (set! p_cdr (loadx i64 (i64->ptr sp) (+ ri 2) 8 40))
-              (set! next_i (+ ri 3))))
-          (if (< next_i (load i64 (i64->ptr sp) 32))
-            (progn
-              (store i64 (i64->ptr sp) 24 next_i)
-              (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1)))
-            (progn
-              (store-rel i64 (i64->ptr act) 224 0)
-              (store i64 (i64->ptr act) 232 0)
-              (call-void "rt_acr_msg_free" sp)))
-          (if (== word 4)
-            (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
-                  (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
-              (ret (call "rt_b_cons" vc vd) 1)))
-          (if (== (and word 7) 2)
-            (ret (call "rt_acr_decode_local_down" word) 1))
-          (ret (if (== word 6) (true) (i64->val word)) 1))))))
+  `(progn
+     ,(xa-acr-links-recv-pbatch-form t)
+     (let ((sp i64 (load i64 (i64->ptr act) 232)))
+       (if (and (!= sp 0) (== (and sp 1) 0))
+         (let* ((ri i64 (load i64 (i64->ptr sp) 24))
+                (word i64 (loadx i64 (i64->ptr sp) ri 8 40))
+                (next_i i64 (+ ri 1))
+                (p_car i64 0)
+                (p_cdr i64 0))
+           (if (== word 4)
+             (progn
+               (set! p_car (loadx i64 (i64->ptr sp) (+ ri 1) 8 40))
+               (set! p_cdr (loadx i64 (i64->ptr sp) (+ ri 2) 8 40))
+               (set! next_i (+ ri 3))))
+           (if (< next_i (load i64 (i64->ptr sp) 32))
+             (progn
+               (store i64 (i64->ptr sp) 24 next_i)
+               (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1)))
+             (progn
+               (store-rel i64 (i64->ptr act) 224 0)
+               (store i64 (i64->ptr act) 232 0)
+               (call-void "rt_acr_msg_free" sp)))
+           (if (== word 4)
+             (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
+                   (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
+               (ret (call "rt_b_cons" vc vd) 1)))
+           (if (== (and word 7) 2)
+             (ret (call "rt_acr_decode_local_down" word) 1))
+           (ret (if (== word 6) (true) (i64->val word)) 1))))))
 
 ;; Assemble the mailbox receive loop with its original lock and retry scopes.
 (def- xa-acr-rt-abi-mailbox-recv ()
@@ -1600,29 +1589,9 @@
           (store i64 (i64->ptr cur_w) 104 act)
           (store i64 (i64->ptr cur_w) 112 lid)
           (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached))))
-      ;; Commit point: publish in hash table, then increment load, enqueue & wake under w.lock.
+      ;; Commit point: publish in hash table, then enqueue lock-free (Split Chase-Lev / MPSC remote inbox) or locked.
       (call-void "rt_acr_tbl_insert" act)
-      (if (!= (xchg i64 (i64->ptr w) 0 1) 0)
-        (call-void "rt_spin_lock" w))
-      (store i64 (i64->ptr w) 56 (+ (load i64 (i64->ptr w) 56) 1))
-      (call-void "rt_acr_runq_push_locked" w act)
-      (let ((sim_main b1 (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
-                               (== (load i64 (i64->ptr (+ (tc-load base) 122888)) 0) 0)
-                               (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)))
-            (ql i64 (load i64 (i64->ptr w) 152)))
-        ;; Batch native-main simulator spawns until its first blocking wait (rt_acr_sim_release);
-        ;; this removes host timing from the initial ready set.
-        (let ((wake i64 (if (or sim_main (== w cur_w) (== (load-acq i64 (i64->ptr w) 176) 0))
-                          0 (call "rt_acr_claim_worker_wake_ex" w))))
-          (store-rel i64 (i64->ptr w) 0 0)
-          (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake))
-          ;; Preserve the Dekker StoreLoad fence on 0->1 and wake napping peers on ql == 2 / 256k (1..4 / 16k at <= 256 live).
-          (if (and (or (> ql 1) (== wake 0))
-                   (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
-                       (if (> (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256)
-                         (or (<= ql 2) (== (and ql 255) 0))
-                         (or (<= ql 4) (== (and ql 15) 0)))))
-            (call-void "rt_acr_wake_sleeping_peer" w))))
+      (call-void "rt_acr_spawn_enqueue" w cur_w act)
       (ret pid_val))))
 
 ;; Emit worker-local live-actor credit reservation, cold reclaim, and sticky peer placement helpers for rt_acr_spawn.
@@ -1840,8 +1809,13 @@
                 (let* ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
                        (warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
                        (widx i64 (if (!= cur_w 0) (load i64 (i64->ptr cur_w) 72) 0)))
-                  (if (and (> nw 1) (or (== cur_w 0) (>= (load-acq i64 (i64->ptr cur_w) 152) 64)))
-                    (set! widx (call "rt_acr_spawn_pick_w" cur_w nw warr widx)))
+                  (let ((cdep_s i64 0))
+                    (if (!= cur_w 0)
+                      (let ((cl_ds0 i64 0))
+                        ,(xa-acr-cl-owner-depth-form 'cur_w 'cl_ds0)
+                        (set! cdep_s (+ (load-acq i64 (i64->ptr cur_w) 152) cl_ds0))))
+                    (if (and (> nw 1) (or (== cur_w 0) (>= cdep_s 64)))
+                      (set! widx (call "rt_acr_spawn_pick_w" cur_w nw warr widx))))
                   (let* ((w i64 (+ warr (* widx 192)))
                          (stk_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
                          (nur_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
@@ -2317,7 +2291,7 @@
 
 ;; Emit packed-vector receive wrappers and the plain receive fast path.
 (def- xa-acr-rt-abi-recv ()
-  '(
+  `(
     ;; Receive the next message as a uniquely owned packed vector of subtag sub (136 i64-vec, 56 f64-vec): ms < 0
     ;; waits forever, otherwise up to ms milliseconds. A timeout or a message of another kind raises an error.
     (routine "rt_acr_recv_vec_kind" ((ms val) (sub i64)) -> (val)
@@ -2350,6 +2324,12 @@
       (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" -1)
         (ret mv)))
 
+    ;; Cold recv path for a non-empty act+232: pop the odd-tagged private glane batch, else take the slow path.
+    (routine "rt_acr_recv_pbatch" () -> (val)
+      (let ((act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
+        ,(xa-acr-links-recv-pbatch-form nil)
+        (tailcall "rt_acr_recv_slow")))
+
     ;; (recv) -> pop next message from root-stash (unwrapping its per-message envelope) or mailbox, parking cleanly.
     (routine "rt_acr_recv" () -> (val)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 32) 0))
@@ -2381,9 +2361,9 @@
                     (if (== (and word 7) 0) (ret (i64->val word)))
                     (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word)))
                     (ret (if (== word 6) (true) (i64->val word))))))
-              (if (and (== (load i64 (i64->ptr act) 232) 0)
-                       (<= (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
-                           (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0)))
+              (if (!= (load i64 (i64->ptr act) 232) 0) (tailcall "rt_acr_recv_pbatch"))
+              (if (<= (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
+                      (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0))
                 (let ((mlk i64 (+ act 64)))
                   (if (!= (xchg i64 (i64->ptr mlk) 0 1) 0)
                     (call-void "rt_spin_lock" mlk))
@@ -2922,6 +2902,7 @@
       (list "rt_acr_recv_i64_vec" (list "val") (list "val"))
       (list "rt_acr_recv_f64_vec" (list "val") (list "val"))
       (list "rt_acr_recv_slow" nil (list "val"))
+      (list "rt_acr_recv_pbatch" nil (list "val"))
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_ok_cons" (list "val") (list "val"))

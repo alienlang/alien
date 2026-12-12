@@ -5365,7 +5365,8 @@ export function xavAirNegExpected(): XaiStrPairList {
       xavAirNegExpectedGroup15(),
       xavAirNegExpectedGroup16(),
       xavAirNegExpectedGroup17(),
-      xavAirNegExpectedGroup18()
+      xavAirNegExpectedGroup18(),
+      xavAirNegExpectedSoundness()
     ],
     null
   );

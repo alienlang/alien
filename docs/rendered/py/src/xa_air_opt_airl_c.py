@@ -164,9 +164,10 @@ def xa_air_opt_l_dm_lz_blks(blocks, b, nb, blkidx, valtbl, lzm):
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        l1 = xa_air_opt_l_dm_lz_insts(insts, 0, al_len(insts), valtbl, lzm)
-        l2 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, l1)
-        return xa_air_opt_l_dm_lz_blks(blocks, al_wrap((b + 1)), nb, blkidx, valtbl, l2)
+        __th_1 = lzm
+        __th_2 = xa_air_opt_l_dm_lz_insts(insts, 0, al_len(insts), valtbl, __th_1)
+        __th_3 = xa_air_opt_l_dm_lz_guard(blk, blocks, blkidx, __th_2)
+        return xa_air_opt_l_dm_lz_blks(blocks, al_wrap((b + 1)), nb, blkidx, valtbl, __th_3)
 
 # Merge demand `d` into demand map `dm` for SSA var `nm` (`'all` dominates); returns `(dm . changed)`.
 # local
@@ -590,6 +591,7 @@ def xa_air_opt_l_sl_cand_desc(fn):
     nb = al_len(blks)
     attrs = xa_air_fn_attrs(fn)
     if ((nb <= 0) or
+        (not mapp(xa_air_fn_blkidx(fn))) or
         al_truthy(xa_air_v_has_attr_p(attrs, "entry")) or
         (not al_num_eq(xa_list_len(xa_air_fn_rets(fn)), 1))):
         return None
@@ -910,7 +912,9 @@ def xa_air_opt_l_sl_flatten_sm(ks, sm, lim, out):
 # Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup.
 # local
 def xa_air_opt_l_sl_inline_fn(fn, cands):
-    if (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"))):
+    if ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"))) or
+        (not mapp(xa_air_fn_valtbl(fn))) or
+        (not mapp(xa_air_fn_blkidx(fn)))):
         return fn
     else:
         blks = xa_air_fn_blocks(fn)
@@ -1209,6 +1213,8 @@ def xa_air_opt_l_sl_find_nt_loop(insts, i, n, lcands, self_nm):
 # local
 def xa_air_opt_l_sl_tail_loop_fn(fn, lcands):
     if ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt"))) or
+        (not mapp(xa_air_fn_valtbl(fn))) or
+        (not mapp(xa_air_fn_blkidx(fn))) or
         (al_len(xa_air_fn_blocks(fn)) > 56)):
         return fn
     else:
@@ -1748,16 +1754,18 @@ def xa_air_opt_l_ic_splice_insts(p_insts, c_name, t_insts, e_insts, sel_insts):
     if al_truthy(hoist_before_cmp):
         a0 = xa_air_opt_l_ic_push_vec(p_insts, 0, al_wrap((np - 1)), None)
         a1 = (a0 if al_num_eq(nt, 0) else xa_air_opt_l_ic_push_arm(t_insts, 0, nt, a0))
-        a2 = (a1 if al_num_eq(ne, 0) else xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1))
-        a3 = cons(last_i, a2)
-        a4 = xa_air_opt_l_ic_push_list(sel_insts, a3)
-        return xa_air_list_to_vec(reverse(a4))
+        __th_1 = (a1 if al_num_eq(ne, 0) else xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1))
+        __th_2 = cons(last_i, __th_1)
+        __th_3 = xa_air_opt_l_ic_push_list(sel_insts, __th_2)
+        __th_4 = reverse(__th_3)
+        return xa_air_list_to_vec(__th_4)
     else:
         a0 = xa_air_opt_l_ic_push_vec(p_insts, 0, np, None)
         a1 = (a0 if al_num_eq(nt, 0) else xa_air_opt_l_ic_push_arm(t_insts, 0, nt, a0))
-        a2 = (a1 if al_num_eq(ne, 0) else xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1))
-        a3 = xa_air_opt_l_ic_push_list(sel_insts, a2)
-        return xa_air_list_to_vec(reverse(a3))
+        __th_1 = (a1 if al_num_eq(ne, 0) else xa_air_opt_l_ic_push_arm(e_insts, 0, ne, a1))
+        __th_2 = xa_air_opt_l_ic_push_list(sel_insts, __th_1)
+        __th_3 = reverse(__th_2)
+        return xa_air_list_to_vec(__th_3)
 
 # True when block `blk` (id `bid`) is a valid single-predecessor pure-ALU arm (`<= 5` insts, no params/attrs).
 # local

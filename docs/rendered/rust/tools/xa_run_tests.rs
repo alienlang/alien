@@ -3281,6 +3281,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             xrt_aln_script(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "cache-conc-elf-parity", "", vec![
+            repo,
+            need_cd,
+            "ccelf",
+            xrt_aln_script(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", vec![
             repo,
             need_cd,

@@ -547,6 +547,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xav_cfm_drop_g(auto m0, std::vector<AlVal> ks, auto m);
 [[nodiscard]] bool xav_cfm_eq_loop(std::vector<AlVal> ks, auto a, auto b);
 [[nodiscard]] XaiAmirSt xav_amir_st_cfi_of(XaiAmirSt dst, XaiAmirSt src);
+[[nodiscard]] bool xav_cfi_abs_imm_p(auto imm);
 [[nodiscard]] int64_t xav_amir_cfi_tag_a(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, int64_t a, int64_t a0, bool dfx, XaiStrSet code_lbls);
 [[nodiscard]] int64_t xav_amir_cfi_tick_b(std::vector<AlVal> ins, int64_t b, int64_t b0);
 [[nodiscard]] bool xav_amir_cfi_regs_op_p(int64_t op);
@@ -4380,14 +4381,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return ((xav_cfi_has_p(a, int64_t{0}, r) ? int64_t{1} : int64_t{0}) | (xav_cfi_has_p(a, int64_t{16}, r) ? int64_t{2} : int64_t{0}));
 }
 
-/// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+/// F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+/// static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 // local
 [[nodiscard]] int64_t xav_cfi_imm_bits(auto imm) {
-  if (al_is_int(imm) && (!al_is_f64(imm)) && al_equal(al_mod(imm, int64_t{8}), int64_t{4})) {
-    return int64_t{1};
-  } else {
-    return int64_t{0};
-  }
+  return (((al_is_int(imm) && (!al_is_f64(imm)) && al_equal(al_mod(imm, int64_t{8}), int64_t{4})) ? int64_t{1} : int64_t{0}) | (xav_cfi_abs_imm_p(imm) ? int64_t{2} : int64_t{0}));
 }
 
 /// True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
@@ -4716,7 +4714,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return std::make_tuple(xav_cfa_put(
           a0,
           d,
-          (xav_cfi_imm_bits(xav_i2(ins)) == int64_t{1}),
+          (!((xav_cfi_imm_bits(xav_i2(ins)) & int64_t{1}) == int64_t{0})),
           xav_cfi_abs_imm_p(xav_i2(ins)),
           false
         ), b0);
@@ -4788,8 +4786,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return a0;
   } else if (al_truthy(xav_amir_static_tag_p(prev_ins, base, k, code_lbls))) {
     return xav_cfa_put(a0, d, false, true, false);
-  } else if ((!((al_at_c<3>(st) & xav_bit(base)) == int64_t{0})) && (!((k & int64_t{7}) == int64_t{0}))) {
-    return xav_cfa_put(a0, d, ((k & int64_t{7}) == int64_t{4}), false, false);
+  } else if ((!((al_at_c<3>(st) & xav_bit(base)) == int64_t{0})) &&
+    (k >= int64_t{1}) &&
+    (k <= int64_t{6})) {
+    return xav_cfa_put(a0, d, (k == int64_t{4}), false, false);
   } else if ((op == int64_t{14}) && al_equal(k, int64_t{0})) {
     return xav_cfa_put(
       a0,

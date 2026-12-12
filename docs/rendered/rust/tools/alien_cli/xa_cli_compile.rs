@@ -829,21 +829,23 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
             } else {
                 {
                     let man_opt = opts.get("manifest");
+                    let mtxt = if man_opt.is_none() {
+                        {
+                            let xfiles = opts.get("xao-files");
+                            if xfiles.is_none() {
+                                concat(opts.get("file"), "\n")
+                            } else {
+                                concat(string_join(xfiles, "\n"), "\n")
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     xac_let_ok_with(
                         e(xac_err_opts(opts, "compile", e, 1, t0)),
-                        (tmp_dir((if man_opt.is_none() { xac_mktemp_dir("xa_cli_man") } else { cons(true, None) })))(),
+                        (man_stage((if man_opt.is_none() { xac_stage_source(mtxt) } else { cons(true, None) })))(),
                         {
-                            let tmp_man = (if man_opt.is_none() { xac_path_join(tmp_dir, "tmp.manifest") } else { None });
-                            let man_path = (if man_opt.is_none() { tmp_man } else { man_opt });
-                            if (!tmp_man.is_none()) {
-                                let xfiles = opts.get("xao-files");
-                                let mtxt = if xfiles.is_none() {
-                                    concat(opts.get("file"), "\n")
-                                } else {
-                                    concat(string_join(xfiles, "\n"), "\n")
-                                };
-                                write_file(tmp_man, mtxt);
-                            }
+                            let man_path = (if man_opt.is_none() { tail(man_stage) } else { man_opt });
                             let workers_s = opts.get("workers");
                             let r0 = reverse(
                                 vec![
@@ -887,7 +889,7 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
                             let err = nth(2, ex);
-                            xac_rm_temp_dir(tmp_dir);
+                            xac_cleanup_source_stage(man_stage);
                             if ((!(rc == 0)) &&
                                 al_truthy(&(xac_elf_exe_target_p(opts))) &&
                                 al_truthy(&(opts.get("xao-nan-fallback"))) &&

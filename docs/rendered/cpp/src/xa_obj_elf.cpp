@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 148 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -587,32 +587,32 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Return the byte offset inside .text of a text relocation record.
 [[nodiscard]] AlVal xa_obj_tr_off(auto r) {
-  return al_nth(int64_t{0}, r);
+  return al_head(r);
 }
 
 /// Return the relocation kind symbol (x64-plt32, x64-pc32, a64-call26, a64-adrp, etc.).
 [[nodiscard]] AlVal xa_obj_tr_kind(auto r) {
-  return al_nth(int64_t{1}, r);
+  return al_head(al_tail(r));
 }
 
 /// Return the target section/binding symbol (ext, text, data, bss).
 [[nodiscard]] AlVal xa_obj_tr_skind(auto r) {
-  return al_nth(int64_t{2}, r);
+  return al_head(al_tail(al_tail(r)));
 }
 
 /// Return the logical target symbol name string.
 [[nodiscard]] AlVal xa_obj_tr_sname(auto r) {
-  return al_nth(int64_t{3}, r);
+  return al_head(al_tail(al_tail(al_tail(r))));
 }
 
 /// Return the signed byte addend of a text relocation record.
 [[nodiscard]] AlVal xa_obj_tr_addend(auto r) {
-  return al_nth(int64_t{4}, r);
+  return al_head(al_tail(al_tail(al_tail(al_tail(r)))));
 }
 
 /// Return the byte offset of the instruction immediately following this relocation.
 [[nodiscard]] AlVal xa_obj_tr_nextoff(auto r) {
-  return al_nth(int64_t{5}, r);
+  return al_head(al_tail(al_tail(al_tail(al_tail(al_tail(r))))));
 }
 
 /// Construct one .data 64-bit pointer relocation record: (off sym-kind sym-name addend).
@@ -622,22 +622,22 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Return the byte offset inside .data of a data relocation record.
 [[nodiscard]] AlVal xa_obj_dr_off(auto r) {
-  return al_nth(int64_t{0}, r);
+  return al_head(r);
 }
 
 /// Return the target section/binding symbol (ext, text, data, bss).
 [[nodiscard]] AlVal xa_obj_dr_skind(auto r) {
-  return al_nth(int64_t{1}, r);
+  return al_head(al_tail(r));
 }
 
 /// Return the logical target symbol name string.
 [[nodiscard]] AlVal xa_obj_dr_sname(auto r) {
-  return al_nth(int64_t{2}, r);
+  return al_head(al_tail(al_tail(r)));
 }
 
 /// Return the signed byte addend of a data relocation record.
 [[nodiscard]] AlVal xa_obj_dr_addend(auto r) {
-  return al_nth(int64_t{3}, r);
+  return al_head(al_tail(al_tail(al_tail(r))));
 }
 
 /// Construct one symbol definition record: (name sec off size kind).
@@ -647,35 +647,36 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 
 /// Return the symbol name string of a symbol definition record.
 [[nodiscard]] AlVal xa_obj_sym_name(auto s) {
-  return al_nth(int64_t{0}, s);
+  return al_head(s);
 }
 
 /// Return the section symbol (text, data, bss) of a symbol definition record.
 [[nodiscard]] AlVal xa_obj_sym_sec(auto s) {
-  return al_nth(int64_t{1}, s);
+  return al_head(al_tail(s));
 }
 
 /// Return the section-relative byte offset of a symbol definition record.
 [[nodiscard]] AlVal xa_obj_sym_off(auto s) {
-  return al_nth(int64_t{2}, s);
+  return al_head(al_tail(al_tail(s)));
 }
 
 /// Return the byte size of a symbol definition record.
 [[nodiscard]] AlVal xa_obj_sym_size(auto s) {
-  return al_nth(int64_t{3}, s);
+  return al_head(al_tail(al_tail(al_tail(s))));
 }
 
 /// Return the symbol kind (func or obj) of a symbol definition record.
 [[nodiscard]] AlVal xa_obj_sym_kind(auto s) {
-  return al_nth(int64_t{4}, s);
+  return al_head(al_tail(al_tail(al_tail(al_tail(s)))));
 }
 
 /// Return the optional human-readable display name of a symbol definition record, falling back to its internal name.
 [[nodiscard]] AlVal xa_obj_sym_display_name(auto s) {
-  if (xa_list_len(s) >= int64_t{6}) {
-    return al_nth(int64_t{5}, s);
+  const auto t5 = al_tail(al_tail(al_tail(al_tail(al_tail(s)))));
+  if (al_is_pair(t5)) {
+    return al_head(t5);
   } else {
-    return al_nth(int64_t{0}, s);
+    return al_head(s);
   }
 }
 
@@ -929,17 +930,27 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Repeat a 16-byte zero block `k` times onto reversed chunk list `acc` and join with a trailing `rem`-byte slice.
+// local
+[[nodiscard]] AlVal xa_obj_elf_zeros_rep(auto z16, auto k, auto rem, auto acc) {
+  if (k <= int64_t{0}) {
+    return al_bytes_concat(al_if((rem > int64_t{0}), [&]() { return al_cons(al_sub(z16, int64_t{0}, rem), acc); }, [&]() { return acc; }));
+  } else {
+    return xa_obj_elf_zeros_rep(z16, al_fx_sub(k, int64_t{1}), rem, al_cons(z16, acc));
+  }
+}
+
 /// Return a flat string of n zero bytes (used for small ELF section alignment pads).
 [[nodiscard]] AlVal xa_obj_elf_zeros_str(auto n) {
   if (n <= int64_t{0}) {
     return "";
   } else {
-    return xa_obj_elf_blist_str_loop(
-      xa_obj_elf_push_zeros(n, nullptr),
-      nullptr,
-      int64_t{0},
-      nullptr
-    );
+    const auto z16 = al_bytes_concat(al_list(al_bytes_u64(int64_t{0}), al_bytes_u64(int64_t{0})));
+    if (n <= int64_t{16}) {
+      return al_sub(z16, int64_t{0}, n);
+    } else {
+      return xa_obj_elf_zeros_rep(z16, al_shr(n, int64_t{4}), (n & int64_t{15}), nullptr);
+    }
   }
 }
 
@@ -1039,6 +1050,52 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Merge two ascending string lists using xa-str-cmp, dropping duplicates.
+// local
+[[nodiscard]] AlVal xa_obj_elf_merge_strs(auto a, auto b, auto acc) {
+  if (al_is_null(a)) {
+    return xa_rev_prepend(acc, b);
+  } else if (al_is_null(b)) {
+    return xa_rev_prepend(acc, a);
+  } else {
+    const auto c = xa_str_cmp(al_head(a), al_head(b));
+    if (c < int64_t{0}) {
+      return xa_obj_elf_merge_strs(al_tail(a), b, al_cons(al_head(a), acc));
+    } else if (c > int64_t{0}) {
+      return xa_obj_elf_merge_strs(a, al_tail(b), al_cons(al_head(b), acc));
+    } else {
+      return xa_obj_elf_merge_strs(al_tail(a), al_tail(b), al_cons(al_head(a), acc));
+    }
+  }
+}
+
+/// One pairwise merge pass over a list of ascending string runs.
+// local
+[[nodiscard]] AlVal xa_obj_elf_merge_str_runs(auto runs, auto acc) {
+  if (al_is_null(runs)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_tail(runs))) {
+    return al_reverse(al_cons(al_head(runs), acc));
+  } else {
+    return xa_obj_elf_merge_str_runs(
+      al_tail(al_tail(runs)),
+      al_cons(xa_obj_elf_merge_strs(al_head(runs), al_head(al_tail(runs)), nullptr), acc)
+    );
+  }
+}
+
+/// Bottom-up O(N log N) merge sort of a string run list down to one ascending duplicate-free run.
+// local
+[[nodiscard]] AlVal xa_obj_elf_sort_str_runs(auto runs) {
+  if (al_is_null(runs)) {
+    return nullptr;
+  } else if (al_is_null(al_tail(runs))) {
+    return al_head(runs);
+  } else {
+    return xa_obj_elf_sort_str_runs(xa_obj_elf_merge_str_runs(runs, nullptr));
+  }
+}
+
 /// Insert string into sorted unique list using xa-str-cmp.
 [[nodiscard]] AlVal xa_obj_elf_insert_sorted(auto s, auto xs, auto acc) {
   if (al_is_null(xs)) {
@@ -1052,15 +1109,13 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Deduplicate and sort external symbol name strings deterministically.
+/// Deduplicate and sort external symbol name strings deterministically in O(N log N) time.
 [[nodiscard]] AlVal xa_obj_elf_sort_unique_strs(auto xs, auto acc) {
-  if (al_is_null(xs)) {
-    return acc;
+  const auto s = xa_obj_elf_sort_str_runs(xa_obj_elf_singletons(xs, nullptr));
+  if (al_is_null(acc)) {
+    return s;
   } else {
-    return xa_obj_elf_sort_unique_strs(
-      al_tail(xs),
-      xa_obj_elf_insert_sorted(al_head(xs), acc, nullptr)
-    );
+    return xa_obj_elf_merge_strs(s, acc, nullptr);
   }
 }
 
@@ -2061,6 +2116,449 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   return al_list(sec, al, szm);
 }
 
+/// Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics.
+// local
+[[nodiscard]] AlVal xa_obj_elf_shndx_name(auto shndx) {
+  if (shndx == int64_t{1}) {
+    return "text";
+  } else if (shndx == int64_t{2}) {
+    return "data";
+  } else {
+    return "bss";
+  }
+}
+
+/// Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets.
+// local
+[[nodiscard]] AlVal xa_obj_elf_index_locals_fast(auto defs, auto text_sz, auto data_sz, auto bss_sz, auto m, auto foffs) {
+  if (al_is_null(defs)) {
+    return al_cons(m, foffs);
+  } else {
+    const auto d = al_head(defs);
+    const auto nm = al_head(d);
+    const auto r1 = al_tail(d);
+    const auto sec = al_head(r1);
+    const auto r2 = al_tail(r1);
+    const auto off = al_head(r2);
+    const auto r3 = al_tail(r2);
+    const auto sz = al_head(r3);
+    const auto kind = al_head(al_tail(r3));
+    const auto shndx = xa_obj_elf_sec_shndx(sec);
+    const auto lim = [&]() -> AlVal {
+      if (shndx == int64_t{1}) {
+        return text_sz;
+      } else if (shndx == int64_t{2}) {
+        return data_sz;
+      } else {
+        return bss_sz;
+      }
+    }();
+    if ((off < int64_t{0}) || (off > lim) || (sz < int64_t{0}) || ((off + sz) > lim)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: local symbol out of section bounds: ", nm)));
+    } else {
+      const auto foffs1 = [&]() -> AlVal {
+        if ((shndx == int64_t{1}) &&
+          (xa_obj_elf_sym_type(kind) == int64_t{2}) &&
+          al_is_str(nm) &&
+          (!((al_len(nm) >= int64_t{1}) && (al_at_c<0>(nm) == int64_t{46})))) {
+          return al_cons(off, foffs);
+        } else {
+          return foffs;
+        }
+      }();
+      return xa_obj_elf_index_locals_fast(
+        al_tail(defs),
+        text_sz,
+        data_sz,
+        bss_sz,
+        al_put(m, nm, al_cons(shndx, off)),
+        foffs1
+      );
+    }
+  }
+}
+
+/// Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`.
+// local
+[[nodiscard]] AlVal xa_obj_elf_check_globals_fast(auto defs, auto text_sz, auto data_sz, auto bss_sz, auto seen, auto foffs) {
+  if (al_is_null(defs)) {
+    return al_cons(seen, foffs);
+  } else {
+    const auto d = al_head(defs);
+    const auto nm = al_head(d);
+    const auto r1 = al_tail(d);
+    const auto sec = al_head(r1);
+    const auto r2 = al_tail(r1);
+    const auto off = al_head(r2);
+    const auto r3 = al_tail(r2);
+    const auto sz = al_head(r3);
+    const auto kind = al_head(al_tail(r3));
+    const auto shndx = xa_obj_elf_sec_shndx(sec);
+    const auto lim = [&]() -> AlVal {
+      if (shndx == int64_t{1}) {
+        return text_sz;
+      } else if (shndx == int64_t{2}) {
+        return data_sz;
+      } else {
+        return bss_sz;
+      }
+    }();
+    if (al_has(seen, nm)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: duplicate global symbol: ", nm)));
+    } else if ((off < int64_t{0}) || (off > lim) || (sz < int64_t{0}) || ((off + sz) > lim)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: global symbol out of section bounds: ", nm)));
+    } else {
+      const auto foffs1 = [&]() -> AlVal {
+        if ((shndx == int64_t{1}) &&
+          (xa_obj_elf_sym_type(kind) == int64_t{2}) &&
+          al_is_str(nm) &&
+          (!((al_len(nm) >= int64_t{1}) && (al_at_c<0>(nm) == int64_t{46})))) {
+          return al_cons(off, foffs);
+        } else {
+          return foffs;
+        }
+      }();
+      return xa_obj_elf_check_globals_fast(
+        al_tail(defs),
+        text_sz,
+        data_sz,
+        bss_sz,
+        al_put(seen, nm, true),
+        foffs1
+      );
+    }
+  }
+}
+
+/// Fused single-pass defined-symbol emitter: optionally filters locals, sizes zero-size entry funcs (honoring explicit-sz-m),
+/// interns names into `.strtab`, and packs 24-byte `Elf64_Sym` chunks without intermediate list or state-tuple allocations.
+// local
+[[nodiscard]] AlVal xa_obj_elf_emit_syms_fast(auto defs, auto bind, auto gseen, auto nxt, auto explicit_sz_m, auto filter_p, auto om, auto str_off, auto sblk, auto sn, auto sdone, auto yblk, auto yn, auto ydone, auto cnt, auto nul) {
+  if (al_is_null(defs)) {
+    return al_list(cnt, om, str_off, sblk, sn, sdone, yblk, yn, ydone);
+  } else {
+    const auto d = al_head(defs);
+    const auto nm = al_head(d);
+    if (al_truthy(filter_p) && (al_has(gseen, nm) || al_truthy(xa_obj_elf_private_lbl_p(nm)))) {
+      return xa_obj_elf_emit_syms_fast(
+        al_tail(defs),
+        bind,
+        gseen,
+        nxt,
+        explicit_sz_m,
+        filter_p,
+        om,
+        str_off,
+        sblk,
+        sn,
+        sdone,
+        yblk,
+        yn,
+        ydone,
+        cnt,
+        nul
+      );
+    } else {
+      const auto r1 = al_tail(d);
+      const auto shndx = xa_obj_elf_sec_shndx(al_head(r1));
+      const auto r2 = al_tail(r1);
+      const auto off = al_head(r2);
+      const auto r3 = al_tail(r2);
+      const auto sz0 = al_head(r3);
+      const auto r4 = al_tail(r3);
+      const auto stt = xa_obj_elf_sym_type(al_head(r4));
+      const auto dnm = al_if(((bind == int64_t{0}) && al_is_pair(al_tail(r4))), [&]() { return al_head(al_tail(r4)); }, [&]() { return nm; });
+      const auto ex = al_if(((!al_is_null(explicit_sz_m)) && al_has(explicit_sz_m, nm)), [&]() { return al_get(explicit_sz_m, nm); }, [&]() { return nullptr; });
+      const auto nx = [&]() -> AlVal {
+        if (al_is_null(ex) &&
+          al_equal(sz0, int64_t{0}) &&
+          (stt == int64_t{2}) &&
+          (shndx == int64_t{1}) &&
+          al_is_str(nm) &&
+          (!((al_len(nm) >= int64_t{1}) && (al_at_c<0>(nm) == int64_t{46})))) {
+          return al_get(nxt, off);
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto sz = [&]() -> AlVal {
+        if (al_is_int(ex)) {
+          return ex;
+        } else if (al_is_int(nx) && (nx > off)) {
+          return (nx - off);
+        } else {
+          return sz0;
+        }
+      }();
+      const auto hit = al_get(om, dnm);
+      const auto st_name = al_if(al_is_null(hit), [&]() { return str_off; }, [&]() { return hit; });
+      const auto om1 = al_if(al_is_null(hit), [&]() { return al_put(om, dnm, str_off); }, [&]() { return om; });
+      const auto str_off1 = al_if(al_is_null(hit), [&]() { return al_fx_add(str_off, al_fx_add(al_len(dnm), int64_t{1})); }, [&]() { return str_off; });
+      const auto sflush = (al_is_null(hit) && (sn >= int64_t{1024}));
+      const auto sdone1 = al_if(al_truthy(sflush), [&]() { return xa_obj_elf_close_blk(sblk, sdone); }, [&]() { return sdone; });
+      const auto sblk0 = al_if(al_truthy(sflush), [&]() { return nullptr; }, [&]() { return sblk; });
+      const auto sblk1 = al_if(al_is_null(hit), [&]() { return al_cons(nul, al_cons(dnm, sblk0)); }, [&]() { return sblk; });
+      const auto sn1 = al_if(al_is_null(hit), [&]() { return al_fx_add(al_if(al_truthy(sflush), [&]() { return int64_t{0}; }, [&]() { return sn; }), int64_t{2}); }, [&]() { return sn; });
+      const auto yflush = (yn >= int64_t{512});
+      const auto ydone1 = al_if(al_truthy(yflush), [&]() { return xa_obj_elf_close_blk(yblk, ydone); }, [&]() { return ydone; });
+      const auto yblk0 = al_if(al_truthy(yflush), [&]() { return nullptr; }, [&]() { return yblk; });
+      const auto w1 = ((al_shl(bind, int64_t{4}) | stt) | al_shl(shndx, int64_t{16}));
+      const auto yblk1 = al_cons(al_bytes_u64(sz), al_cons(al_bytes_u64(off), al_cons(al_bytes_u32(w1), al_cons(al_bytes_u32(st_name), yblk0))));
+      return xa_obj_elf_emit_syms_fast(
+        al_tail(defs),
+        bind,
+        gseen,
+        nxt,
+        explicit_sz_m,
+        filter_p,
+        om1,
+        str_off1,
+        sblk1,
+        sn1,
+        sdone1,
+        yblk1,
+        al_fx_add(al_if(al_truthy(yflush), [&]() { return int64_t{0}; }, [&]() { return yn; }), int64_t{1}),
+        ydone1,
+        al_fx_add(cnt, int64_t{1}),
+        nul
+      );
+    }
+  }
+}
+
+/// Fused single-pass external undefined symbol emitter: indexes `ext-idx-m`, interns names, and packs `Elf64_Sym` chunks.
+// local
+[[nodiscard]] AlVal xa_obj_elf_emit_exts_fast(auto exts, auto idx, auto ext_idx_m, auto om, auto str_off, auto sblk, auto sn, auto sdone, auto yblk, auto yn, auto ydone, auto nul) {
+  if (al_is_null(exts)) {
+    return al_list(
+      ext_idx_m,
+      xa_obj_elf_join_done(xa_obj_elf_close_blk(yblk, ydone)),
+      xa_obj_elf_join_done(xa_obj_elf_close_blk(sblk, sdone)),
+      str_off
+    );
+  } else {
+    const auto nm = al_head(exts);
+    const auto hit = al_get(om, nm);
+    const auto st_name = al_if(al_is_null(hit), [&]() { return str_off; }, [&]() { return hit; });
+    const auto om1 = al_if(al_is_null(hit), [&]() { return al_put(om, nm, str_off); }, [&]() { return om; });
+    const auto str_off1 = al_if(al_is_null(hit), [&]() { return al_fx_add(str_off, al_fx_add(al_len(nm), int64_t{1})); }, [&]() { return str_off; });
+    const auto sflush = (al_is_null(hit) && (sn >= int64_t{1024}));
+    const auto sdone1 = al_if(al_truthy(sflush), [&]() { return xa_obj_elf_close_blk(sblk, sdone); }, [&]() { return sdone; });
+    const auto sblk0 = al_if(al_truthy(sflush), [&]() { return nullptr; }, [&]() { return sblk; });
+    const auto sblk1 = al_if(al_is_null(hit), [&]() { return al_cons(nul, al_cons(nm, sblk0)); }, [&]() { return sblk; });
+    const auto sn1 = al_if(al_is_null(hit), [&]() { return al_fx_add(al_if(al_truthy(sflush), [&]() { return int64_t{0}; }, [&]() { return sn; }), int64_t{2}); }, [&]() { return sn; });
+    const auto yflush = (yn >= int64_t{512});
+    const auto ydone1 = al_if(al_truthy(yflush), [&]() { return xa_obj_elf_close_blk(yblk, ydone); }, [&]() { return ydone; });
+    const auto yblk0 = al_if(al_truthy(yflush), [&]() { return nullptr; }, [&]() { return yblk; });
+    const auto z8 = al_bytes_u64(int64_t{0});
+    const auto yblk1 = al_cons(z8, al_cons(z8, al_cons(al_bytes_u32(int64_t{16}), al_cons(al_bytes_u32(st_name), yblk0))));
+    return xa_obj_elf_emit_exts_fast(
+      al_tail(exts),
+      al_fx_add(idx, int64_t{1}),
+      al_put(ext_idx_m, nm, idx),
+      om1,
+      str_off1,
+      sblk1,
+      sn1,
+      sdone1,
+      yblk1,
+      al_fx_add(al_if(al_truthy(yflush), [&]() { return int64_t{0}; }, [&]() { return yn; }), int64_t{1}),
+      ydone1,
+      nul
+    );
+  }
+}
+
+/// Resolve an internal relocation against the compact `name -> (shndx . off)` map with exact section validation.
+// local
+[[nodiscard]] AlVal xa_obj_elf_resolve_local_fast(auto skind, auto sname, auto local_m) {
+  const auto lr = al_get(local_m, sname);
+  if (al_is_null(lr)) {
+    throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: unresolved internal reloc symbol: ", sname)));
+  } else {
+    const auto want = xa_obj_elf_sec_shndx(skind);
+    if (!(al_head(lr) == want)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: section mismatch for symbol ", al_cat(sname, al_cat(": expected ", al_cat(al_str(skind), al_cat(", got ", xa_obj_elf_shndx_name(al_head(lr)))))))));
+    } else {
+      return lr;
+    }
+  }
+}
+
+/// Fused zero-tuple x86-64 `.rela.text` emitter writing directly to bounded 512-entry blocks.
+// local
+[[nodiscard]] AlVal xa_obj_elf_emit_x64_trelocs_fast(auto trelocs, auto text_sz, auto local_m, auto ext_idx_m, auto blk, auto nblk, auto done) {
+  if (al_is_null(trelocs)) {
+    return xa_obj_elf_join_done(xa_obj_elf_close_blk(blk, done));
+  } else {
+    const auto r = al_head(trelocs);
+    const auto off = al_head(r);
+    const auto r1 = al_tail(r);
+    const auto kind = al_head(r1);
+    const auto r2 = al_tail(r1);
+    const auto skind = al_head(r2);
+    const auto r3 = al_tail(r2);
+    const auto sname = al_head(r3);
+    const auto r4 = al_tail(r3);
+    const auto addend = al_head(r4);
+    const auto nextoff = al_head(al_tail(r4));
+    const auto delta = al_if((nextoff > off), [&]() { return al_fx_sub(nextoff, off); }, [&]() { return int64_t{4}; });
+    if ((off < int64_t{0}) || ((off + int64_t{4}) > text_sz)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: ", al_str(off))));
+    } else {
+      const auto rtype = [&]() -> AlVal {
+        if (al_eq(kind, al_sym("x64-plt32")) || al_equal(kind, "x64-plt32")) {
+          return int64_t{4};
+        } else if (al_eq(kind, al_sym("x64-pc32")) || al_equal(kind, "x64-pc32")) {
+          return int64_t{2};
+        } else {
+          throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: unsupported x86-64 text reloc kind: ", al_str(kind))));
+        }
+      }();
+      const auto is_ext = (al_eq(skind, al_sym("ext")) || al_equal(skind, "ext"));
+      const auto lr = al_if(al_truthy(is_ext), [&]() { return nullptr; }, [&]() { return xa_obj_elf_resolve_local_fast(skind, sname, local_m); });
+      const auto sidx = al_if(al_truthy(is_ext), [&]() { return xa_obj_elf_resolve_ext(sname, ext_idx_m); }, [&]() { return al_head(lr); });
+      const auto ra = al_if(al_truthy(is_ext), [&]() { return al_fx_sub(addend, delta); }, [&]() { return al_fx_sub((al_tail(lr) + addend), delta); });
+      [[maybe_unused]] const auto _chk = xa_obj_elf_chk_pic_addend(ra, sname);
+      const auto flush = (nblk >= int64_t{512});
+      const auto done1 = al_if(al_truthy(flush), [&]() { return xa_obj_elf_close_blk(blk, done); }, [&]() { return done; });
+      const auto blk0 = al_if(al_truthy(flush), [&]() { return nullptr; }, [&]() { return blk; });
+      const auto blk1 = al_cons(al_bytes_u64(ra), al_cons(al_bytes_u32(sidx), al_cons(al_bytes_u32(rtype), al_cons(al_bytes_u64(off), blk0))));
+      return xa_obj_elf_emit_x64_trelocs_fast(
+        al_tail(trelocs),
+        text_sz,
+        local_m,
+        ext_idx_m,
+        blk1,
+        al_fx_add(al_if(al_truthy(flush), [&]() { return int64_t{0}; }, [&]() { return nblk; }), int64_t{1}),
+        done1
+      );
+    }
+  }
+}
+
+/// Map an AArch64 relocation kind to `(rtype . allow-ext-p)`, failing closed on unsupported kinds.
+// local
+[[nodiscard]] AlVal xa_obj_elf_a64_kind_info(auto kind) {
+  if (al_eq(kind, al_sym("a64-call26")) || al_equal(kind, "a64-call26")) {
+    return al_cons(int64_t{283}, true);
+  } else if (al_eq(kind, al_sym("a64-jump26")) || al_equal(kind, "a64-jump26")) {
+    return al_cons(int64_t{282}, true);
+  } else if (al_eq(kind, al_sym("a64-adrp")) || al_equal(kind, "a64-adrp")) {
+    return al_cons(int64_t{275}, nullptr);
+  } else if (al_eq(kind, al_sym("a64-add-lo12")) || al_equal(kind, "a64-add-lo12")) {
+    return al_cons(int64_t{277}, nullptr);
+  } else if (al_eq(kind, al_sym("a64-ldst64-lo12")) || al_equal(kind, "a64-ldst64-lo12")) {
+    return al_cons(int64_t{286}, nullptr);
+  } else if (al_eq(kind, al_sym("a64-ldst32-lo12")) || al_equal(kind, "a64-ldst32-lo12")) {
+    return al_cons(int64_t{285}, nullptr);
+  } else if (al_eq(kind, al_sym("a64-ldst16-lo12")) || al_equal(kind, "a64-ldst16-lo12")) {
+    return al_cons(int64_t{284}, nullptr);
+  } else if (al_eq(kind, al_sym("a64-ldst8-lo12")) || al_equal(kind, "a64-ldst8-lo12")) {
+    return al_cons(int64_t{278}, nullptr);
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: unsupported AArch64 text reloc kind: ", al_str(kind))));
+  }
+}
+
+/// Fused zero-tuple AArch64 `.rela.text` emitter writing directly to bounded 512-entry blocks.
+// local
+[[nodiscard]] AlVal xa_obj_elf_emit_a64_trelocs_fast(auto trelocs, auto text_sz, auto local_m, auto ext_idx_m, auto blk, auto nblk, auto done) {
+  if (al_is_null(trelocs)) {
+    return xa_obj_elf_join_done(xa_obj_elf_close_blk(blk, done));
+  } else {
+    const auto r = al_head(trelocs);
+    const auto off = al_head(r);
+    const auto r1 = al_tail(r);
+    const auto kind = al_head(r1);
+    const auto r2 = al_tail(r1);
+    const auto skind = al_head(r2);
+    const auto r3 = al_tail(r2);
+    const auto sname = al_head(r3);
+    const auto addend = al_head(al_tail(r3));
+    if ((off < int64_t{0}) ||
+      ((off + int64_t{4}) > text_sz) ||
+      (!((off & int64_t{3}) == int64_t{0}))) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: ", al_str(off))));
+    } else {
+      const auto ki = xa_obj_elf_a64_kind_info(kind);
+      const auto rtype = al_head(ki);
+      const auto is_ext = al_and(
+        al_tail(ki),
+        [&]() -> AlVal {
+          return (al_eq(skind, al_sym("ext")) || al_equal(skind, "ext"));
+        }
+      );
+      const auto lr = al_if(al_truthy(is_ext), [&]() { return nullptr; }, [&]() { return xa_obj_elf_resolve_local_fast(skind, sname, local_m); });
+      const auto sidx = al_if(al_truthy(is_ext), [&]() { return xa_obj_elf_resolve_ext(sname, ext_idx_m); }, [&]() { return al_head(lr); });
+      const auto ra = al_if(al_truthy(is_ext), [&]() { return addend; }, [&]() { return (al_tail(lr) + addend); });
+      [[maybe_unused]] const auto _align = [&]() -> AlVal {
+        if ((rtype == int64_t{286}) && (!((ra & int64_t{7}) == int64_t{0}))) {
+          throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: misaligned 8B target for a64-ldst64-lo12: ", sname)));
+        } else if ((rtype == int64_t{285}) && (!((ra & int64_t{3}) == int64_t{0}))) {
+          throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: misaligned 4B target for a64-ldst32-lo12: ", sname)));
+        } else if ((rtype == int64_t{284}) && (!((ra & int64_t{1}) == int64_t{0}))) {
+          throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: misaligned 2B target for a64-ldst16-lo12: ", sname)));
+        } else {
+          return nullptr;
+        }
+      }();
+      [[maybe_unused]] const auto _chk = xa_obj_elf_chk_pic_addend(ra, sname);
+      const auto flush = (nblk >= int64_t{512});
+      const auto done1 = al_if(al_truthy(flush), [&]() { return xa_obj_elf_close_blk(blk, done); }, [&]() { return done; });
+      const auto blk0 = al_if(al_truthy(flush), [&]() { return nullptr; }, [&]() { return blk; });
+      const auto blk1 = al_cons(al_bytes_u64(ra), al_cons(al_bytes_u32(sidx), al_cons(al_bytes_u32(rtype), al_cons(al_bytes_u64(off), blk0))));
+      return xa_obj_elf_emit_a64_trelocs_fast(
+        al_tail(trelocs),
+        text_sz,
+        local_m,
+        ext_idx_m,
+        blk1,
+        al_fx_add(al_if(al_truthy(flush), [&]() { return int64_t{0}; }, [&]() { return nblk; }), int64_t{1}),
+        done1
+      );
+    }
+  }
+}
+
+/// Fused zero-tuple `.rela.data` emitter writing directly to bounded 512-entry blocks.
+// local
+[[nodiscard]] AlVal xa_obj_elf_emit_drelocs_fast(auto drelocs, auto rtype_s, auto data_sz, auto local_m, auto ext_idx_m, auto blk, auto nblk, auto done) {
+  if (al_is_null(drelocs)) {
+    return xa_obj_elf_join_done(xa_obj_elf_close_blk(blk, done));
+  } else {
+    const auto r = al_head(drelocs);
+    const auto off = al_head(r);
+    const auto r1 = al_tail(r);
+    const auto skind = al_head(r1);
+    const auto r2 = al_tail(r1);
+    const auto sname = al_head(r2);
+    const auto addend = al_head(al_tail(r2));
+    if ((off < int64_t{0}) || ((off + int64_t{8}) > data_sz)) {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: data reloc offset out of bounds: ", al_str(off))));
+    } else {
+      const auto is_ext = (al_eq(skind, al_sym("ext")) || al_equal(skind, "ext"));
+      const auto lr = al_if(al_truthy(is_ext), [&]() { return nullptr; }, [&]() { return xa_obj_elf_resolve_local_fast(skind, sname, local_m); });
+      const auto sidx = al_if(al_truthy(is_ext), [&]() { return xa_obj_elf_resolve_ext(sname, ext_idx_m); }, [&]() { return al_head(lr); });
+      const auto ra = al_if(al_truthy(is_ext), [&]() { return addend; }, [&]() { return (al_tail(lr) + addend); });
+      const auto flush = (nblk >= int64_t{512});
+      const auto done1 = al_if(al_truthy(flush), [&]() { return xa_obj_elf_close_blk(blk, done); }, [&]() { return done; });
+      const auto blk0 = al_if(al_truthy(flush), [&]() { return nullptr; }, [&]() { return blk; });
+      const auto blk1 = al_cons(xa_obj_elf_u64_str(ra), al_cons(al_bytes_u32(sidx), al_cons(rtype_s, al_cons(al_bytes_u64(off), blk0))));
+      return xa_obj_elf_emit_drelocs_fast(
+        al_tail(drelocs),
+        rtype_s,
+        data_sz,
+        local_m,
+        ext_idx_m,
+        blk1,
+        al_fx_add(al_if(al_truthy(flush), [&]() { return int64_t{0}; }, [&]() { return nblk; }), int64_t{1}),
+        done1
+      );
+    }
+  }
+}
+
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 [[nodiscard]] AlVal xa_obj_elf_emit(auto bundle0) {
@@ -2104,97 +2602,129 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     }
   }());
   const auto ext_syms = xa_obj_elf_sort_unique_strs(raw_exts, nullptr);
-  const auto local_m = xa_obj_elf_index_locals(local_defs, text_sz, data_sz, bss_sz, AlMap{});
-  const auto gseen = xa_obj_elf_check_globals(global_defs, text_sz, data_sz, bss_sz, AlMap{});
-  (void)(xa_obj_elf_check_exts(ext_syms, gseen));
-  const auto nxt = xa_obj_elf_next_map(
-    xa_obj_elf_sort_ints(xa_obj_elf_func_offs(local_defs, xa_obj_elf_func_offs(global_defs, nullptr))),
+  const auto gpair = xa_obj_elf_check_globals_fast(global_defs, text_sz, data_sz, bss_sz, AlMap{}, nullptr);
+  const auto gseen = al_head(gpair);
+  const auto lpair = xa_obj_elf_index_locals_fast(
+    local_defs,
     text_sz,
-    AlMap{}
+    data_sz,
+    bss_sz,
+    AlMap{},
+    al_tail(gpair)
   );
-  const auto emit_locals = xa_obj_elf_size_funcs_ex(
-    xa_obj_elf_filter_locals(local_defs, gseen, nullptr),
+  const auto local_m = al_head(lpair);
+  (void)(xa_obj_elf_check_exts(ext_syms, gseen));
+  const auto nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(al_tail(lpair)), text_sz, AlMap{});
+  const auto nul = al_bytes_byte(int64_t{0});
+  const auto z8 = al_bytes_u64(int64_t{0});
+  const auto z4 = al_bytes_u32(int64_t{0});
+  const auto sym0_blk = al_list(
+    z8,
+    z8,
+    al_bytes_u32(int64_t{196611}),
+    z4,
+    z8,
+    z8,
+    al_bytes_u32(int64_t{131075}),
+    z4,
+    z8,
+    z8,
+    al_bytes_u32(int64_t{65539}),
+    z4,
+    z8,
+    z8,
+    z4,
+    z4
+  );
+  const auto loc_r = xa_obj_elf_emit_syms_fast(
+    local_defs,
+    int64_t{0},
+    gseen,
     nxt,
     explicit_sz_m,
-    nullptr
-  );
-  const auto str_st0 = al_list(AlMap{}, int64_t{1}, al_list(al_bytes_byte(int64_t{0})), int64_t{1}, nullptr);
-  const auto sym0 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_list(nullptr, int64_t{0}, nullptr);
-    [[maybe_unused]] const auto _x_th_2 = xa_obj_elf_symblk_push(
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      int64_t{0},
-      _x_th_1
-    );
-    [[maybe_unused]] const auto _x_th_3 = xa_obj_elf_symblk_push(
-      int64_t{0},
-      int64_t{3},
-      int64_t{0},
-      int64_t{1},
-      int64_t{0},
-      int64_t{0},
-      _x_th_2
-    );
-    [[maybe_unused]] const auto _x_th_4 = xa_obj_elf_symblk_push(
-      int64_t{0},
-      int64_t{3},
-      int64_t{0},
-      int64_t{2},
-      int64_t{0},
-      int64_t{0},
-      _x_th_3
-    );
-    return xa_obj_elf_symblk_push(
-      int64_t{0},
-      int64_t{3},
-      int64_t{0},
-      int64_t{3},
-      int64_t{0},
-      int64_t{0},
-      _x_th_4
-    );
-  }();
-  const auto loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, int64_t{0}, sym0, str_st0);
-  const auto first_global = al_fx_add(int64_t{4}, xa_list_len(emit_locals));
-  const auto glob_r = xa_obj_elf_emit_def_syms_blk(
-    xa_obj_elf_size_funcs_ex(global_defs, nxt, explicit_sz_m, nullptr),
+    true,
+    AlMap{},
     int64_t{1},
-    al_head(loc_r),
-    al_tail(loc_r)
+    al_list(nul),
+    int64_t{1},
+    nullptr,
+    sym0_blk,
+    int64_t{4},
+    nullptr,
+    int64_t{0},
+    nul
   );
-  const auto ext_start = al_fx_add(first_global, xa_list_len(global_defs));
-  const auto ext_r = xa_obj_elf_emit_ext_syms_blk(
+  const auto first_global = al_fx_add(int64_t{4}, al_head(loc_r));
+  const auto glob_r = xa_obj_elf_emit_syms_fast(
+    global_defs,
+    int64_t{1},
+    gseen,
+    nxt,
+    explicit_sz_m,
+    nullptr,
+    al_nth(int64_t{1}, loc_r),
+    al_nth(int64_t{2}, loc_r),
+    al_nth(int64_t{3}, loc_r),
+    al_nth(int64_t{4}, loc_r),
+    al_nth(int64_t{5}, loc_r),
+    al_nth(int64_t{6}, loc_r),
+    al_nth(int64_t{7}, loc_r),
+    al_nth(int64_t{8}, loc_r),
+    int64_t{0},
+    nul
+  );
+  const auto ext_start = al_fx_add(first_global, al_head(glob_r));
+  const auto ext_r = xa_obj_elf_emit_exts_fast(
     ext_syms,
     ext_start,
     AlMap{},
-    al_head(glob_r),
-    al_tail(glob_r)
+    al_nth(int64_t{1}, glob_r),
+    al_nth(int64_t{2}, glob_r),
+    al_nth(int64_t{3}, glob_r),
+    al_nth(int64_t{4}, glob_r),
+    al_nth(int64_t{5}, glob_r),
+    al_nth(int64_t{6}, glob_r),
+    al_nth(int64_t{7}, glob_r),
+    al_nth(int64_t{8}, glob_r),
+    nul
   );
-  const auto ext_idx_m = al_nth(int64_t{0}, ext_r);
-  const auto sym_str = xa_obj_elf_blk_finish(al_nth(int64_t{1}, ext_r));
-  const auto str_st_final = al_nth(int64_t{2}, ext_r);
-  const auto str_sz = al_nth(int64_t{1}, str_st_final);
-  const auto str_str = xa_obj_elf_strtab_finish(str_st_final);
+  const auto ext_idx_m = al_head(ext_r);
+  const auto sym_str = al_head(al_tail(ext_r));
+  const auto str_str = al_head(al_tail(al_tail(ext_r)));
+  const auto str_sz = al_head(al_tail(al_tail(al_tail(ext_r))));
   const auto sym_sz = al_len(sym_str);
-  const auto rt_str = xa_obj_elf_emit_trelocs_str(
-    trelocs,
-    is_x64,
-    text_sz,
-    local_m,
-    ext_idx_m,
-    al_list(nullptr, int64_t{0}, nullptr)
-  );
-  const auto rd_str = xa_obj_elf_emit_drelocs_str(
+  const auto rt_str = [&]() -> AlVal {
+    if (al_truthy(is_x64)) {
+      return xa_obj_elf_emit_x64_trelocs_fast(
+        trelocs,
+        text_sz,
+        local_m,
+        ext_idx_m,
+        nullptr,
+        int64_t{0},
+        nullptr
+      );
+    } else {
+      return xa_obj_elf_emit_a64_trelocs_fast(
+        trelocs,
+        text_sz,
+        local_m,
+        ext_idx_m,
+        nullptr,
+        int64_t{0},
+        nullptr
+      );
+    }
+  }();
+  const auto rd_str = xa_obj_elf_emit_drelocs_fast(
     drelocs,
-    (al_truthy(is_x64) ? int64_t{1} : int64_t{257}),
+    al_bytes_u32((al_truthy(is_x64) ? int64_t{1} : int64_t{257})),
     data_sz,
     local_m,
     ext_idx_m,
-    al_list(nullptr, int64_t{0}, nullptr)
+    nullptr,
+    int64_t{0},
+    nullptr
   );
   const auto rt_sz = al_len(rt_str);
   const auto rd_sz = al_len(rd_str);
