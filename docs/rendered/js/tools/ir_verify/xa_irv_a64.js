@@ -4872,8 +4872,8 @@ function xavA64StepSa(ins, st, wmask, csa, xstrB) {
       );
       return ((al_truthy(lSa) ? (sa0 | w30) : sa0) | al_wrap(((al_truthy(lHi) ? (hi0 | w30) : hi0) << 30n)));
     } else if ((al_eq(op, sym("and-bm")) &&
-      (xavI4(ins) <= 7n) &&
-      (al_wrap((xavI4(ins) + (al_wrap((64n - xavI3(ins))) & 63n))) < 12n))) {
+      (xavI4(ins) <= 15n) &&
+      ((al_wrap((xavI4(ins) + (al_wrap((64n - xavI3(ins))) & 63n))) < 16n) || (xavI3(ins) === 61n)))) {
       return (sa0 | al_wrap((hi0 << 30n)));
     } else {
       const rm = xavA64GprValReadMask(ins);

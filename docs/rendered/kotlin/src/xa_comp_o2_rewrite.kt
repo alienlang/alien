@@ -4675,7 +4675,7 @@ private fun xaAirR1SbrUserMovesP(insts: List<Any?>, i: Long, n: Long, tb: Long, 
 }
 
 // Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
-private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, nb: Long, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, kept: Any?, chg: Any?): Any? {
+private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, rawM: Any?, nb: Long, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, kept: Any?, chg: Any?): Any? {
     if (i < 0L) {
         return listOf(xaAirListToVec(kept), taken, sinkM, csubM, chg)
     } else {
@@ -4687,7 +4687,8 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
         val can = (dn != null &&
             !csubM.containsKey(b) &&
             xaAirR1PureSinkOpP(op) != null &&
-            (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != null)
+            (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != null &&
+            !((xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM)) != null))
         when {
             (can != null &&
                 lca != null &&
@@ -4706,6 +4707,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     idom,
                     lhM,
                     vt,
+                    rawM,
                     nb,
                     taken,
                     (sinkM + (lca to Pair(ins, sinkM[lca]))),
@@ -4768,6 +4770,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     idom,
                     lhM,
                     vt,
+                    rawM,
                     nb,
                     (taken + (dn2 to true)),
                     sm2,
@@ -4788,6 +4791,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
                     idom,
                     lhM,
                     vt,
+                    rawM,
                     nb,
                     taken,
                     sinkM,
@@ -4801,7 +4805,7 @@ private fun xaAirR1SbrScan(blocks: List<Any?>, insts: List<Any?>, i: Long, b: Lo
     }
 }
 
-private fun xaAirR1SbrBlks(blocks: List<Any?>, rrpo: Any?, nb: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, edits: Any?, chg: Any?): Any? {
+private fun xaAirR1SbrBlks(blocks: List<Any?>, rrpo: Any?, nb: Long, lm: Any?, um: Any?, idom: Any?, lhM: Any?, vt: Any?, rawM: Any?, taken: Any?, sinkM: Any?, csubM: Any?, sunkFrom: Any?, edits: Any?, chg: Any?): Any? {
     if (rrpo == null) {
         return listOf(edits, sinkM, csubM, chg)
     } else {
@@ -4818,6 +4822,7 @@ private fun xaAirR1SbrBlks(blocks: List<Any?>, rrpo: Any?, nb: Long, lm: Any?, u
             idom,
             lhM,
             vt,
+            rawM,
             nb,
             taken,
             sinkM,
@@ -4850,6 +4855,7 @@ private fun xaAirR1SbrBlks(blocks: List<Any?>, rrpo: Any?, nb: Long, lm: Any?, u
             idom,
             lhM,
             vt,
+            rawM,
             nth(1L, r),
             nth(2L, r),
             nth(3L, r),
@@ -4877,6 +4883,7 @@ private fun xaAirOptR1SinkBrOnce(fn: Any?): Any? {
             val lhM = xaAirR1LhSet(blocks, 0L, nb, emptyMap())
             val lm = xaAirR1LcaBlks(blocks, 0L, nb, emptyMap(), idom)
             val um = xaAirR1UsesBlks(blocks, 0L, nb, emptyMap())
+            val rawM = xaAirR3sdRawBlks(rpo, blocks, vt, emptyMap())
             val r = xaAirR1SbrBlks(
                 blocks,
                 reverse(rpo),
@@ -4886,6 +4893,7 @@ private fun xaAirOptR1SinkBrOnce(fn: Any?): Any? {
                 idom,
                 lhM,
                 vt,
+                rawM,
                 emptyMap(),
                 emptyMap(),
                 emptyMap(),

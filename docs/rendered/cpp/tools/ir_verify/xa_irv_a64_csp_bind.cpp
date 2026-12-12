@@ -1800,7 +1800,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-/// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+/// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_refine_tag0(std::vector<AlVal> st, int64_t r, AlMap gcs) {
   if ((r < int64_t{0}) || (r >= int64_t{31})) {
@@ -1813,7 +1813,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return st;
     } else if (al_is_pair(xav_a64_csp_tnames(cur))) {
       const auto nw = al_cons(al_sym("f0"), al_tail(cur));
-      return xav_a64_csp_st_map_regs(
+      const auto s1 = xav_a64_csp_st_map_regs(
         st,
         int64_t{0},
         [=](auto x) -> AlVal {
@@ -1824,6 +1824,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
           }
         }
       );
+      const auto sm = al_at_c<64>(s1);
+      const auto sm1 = al_map_fold([=](AlMap m, int64_t k, auto v) -> AlMap {
+        if (al_equal(v, cur)) {
+          return al_put(m, k, nw);
+        } else {
+          return m;
+        }
+      }, sm, sm);
+      return al_put(s1, int64_t{64}, sm1);
     } else if (xav_a64_csp_tag0_p(cur, gcs)) {
       return st;
     } else {
@@ -6222,7 +6231,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto afp = xav_a64_fp_caller_union(fp0, fp1, fph);
     const auto tr_raw = al_if((al_len(sv) >= int64_t{8}), [&]() { return al_at_c<7>(sv); }, [&]() { return int64_t{8589934591LL}; });
-    const auto tcrd = (tr_raw & int64_t{8589934591LL});
+    const auto tcrd = ((tr_raw & int64_t{8589934591LL}) | al_shl((al_shr(tr_raw, int64_t{51}) & int64_t{255}), int64_t{51}));
     const auto tsink = xav_a64_sa_tsink_mask(tr_raw);
     const auto [atc, ptcr] = xav_a64_sa_tc_arg_for(tc, tcrd, int64_t{0}, int64_t{0}, tc_probe);
     const auto [atc_st, _ps] = [&]() -> std::tuple<AlVal, AlVal> {
@@ -6421,12 +6430,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
-/// and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+/// Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+/// probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
 [[nodiscard]] int64_t xav_a64_sa_tsink_mask(int64_t tr) {
   const auto lo = al_if((!((tr & int64_t{2199023255552LL}) == int64_t{0})), [&]() { return (al_shr(tr, int64_t{33}) & int64_t{255}); }, [&]() { return (tr & int64_t{255}); });
   const auto hi = al_if((!((tr & int64_t{1125899906842624LL}) == int64_t{0})), [&]() { return al_shl((al_shr(tr, int64_t{42}) & int64_t{255}), int64_t{8}); }, [&]() { return (tr & int64_t{65280}); });
-  return (lo | (hi | (tr & int64_t{8589869056LL})));
+  const auto hn = al_shl((al_shr(tr, int64_t{51}) & int64_t{255}), int64_t{51});
+  return (lo | (hi | (hn | (tr & int64_t{8589869056LL}))));
 }
 
 /// Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
