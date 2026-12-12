@@ -750,20 +750,36 @@
     (xa-tref-subst-body (nth 7 g) effenv)))
 
 ;; Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-;; type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
-;; variable that happens to be spelled `!e` keeps its name.
+;; type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
+;; Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
 (def xa-tref-subst-body (x sigma)
   (cond
     ((or (null sigma) (null (pairp x))) x)
     ((xa-trdyn-head-p x "quote") x)
+    ((and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (xa-proper-list-p x))
+     (cons (car x) (cons (xa-tref-subst (nth 1 x) sigma) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     ((and (xa-trdyn-head-p x "lambda") (pairp (cdr x)) (xa-proper-list-p x))
      (let* ((body (nth 4 (xa-parse-lambda-hdr (cdr x))))
             (nh (- (xa-list-len x) (xa-list-len body))))
        (xa-tref-drop-pure-clause
          (xa-append-fast (xa-tref-subst (xa-tref-take x nh nil) sigma) (xa-tref-subst-body-elems body sigma nil)) nil)))
-    ((and (or (xa-trdyn-head-p x "let") (xa-trdyn-head-p x "let*")) (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+    ((and (or (xa-trdyn-head-p x "let") (xa-trdyn-head-p x "let*") (xa-trdyn-head-p x "par-let"))
+       (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
      (cons (car x) (cons (xa-tref-subst-bnds (nth 1 x) sigma nil) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
+    ((and (or (xa-trdyn-head-p x "bind") (xa-trdyn-head-p x "mv-let")) (pairp (cdr x)) (xa-proper-list-p (nth 1 x)))
+     (cons (car x) (cons (xa-tref-subst-params (nth 1 x) sigma nil) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     (t (xa-tref-subst-body-elems x sigma nil))))
+
+;; Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
+(def xa-tref-subst-params (ps sigma acc)
+  (if (null (pairp ps))
+    (xa-rev-prepend acc ps)
+    (let ((p (car ps)))
+      (xa-tref-subst-params (cdr ps) sigma
+        (cons (if (and (pairp p) (pairp (cdr p)))
+                (cons (car p) (cons (xa-tref-subst (nth 1 p) sigma) (xa-tref-subst-body-elems (cdr (cdr p)) sigma nil)))
+                p)
+          acc)))))
 
 ;; `xa-tref-subst-body` over each element of a list (a dotted tail kept as written).
 (def xa-tref-subst-body-elems (xs sigma acc)
