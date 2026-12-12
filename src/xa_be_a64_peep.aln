@@ -2831,12 +2831,12 @@
     ((and (eq (car (at v s)) 'csel) (equal (nth 2 (at v s)) k)) s)
     (t (xa-be-a64-ev-recv-csel v (fx+ s 1) e k))))
 
-;; `(def ...)` texts on `acc` of the results `dsts` (positions from `i`) of a multi-result AIR call whose hot machine
-;; call is `hc` = `(j . path)` in the hot run `h`: the receive `csel` selecting its ABI register (xa-be-a64-ev-recv-csel),
-;; else the last write of the result's RA register (its ABI result register
-;; when it has none, a spilled result) after the call in the run (a receive `csel`, a capture move), else the first
-;; write of its ABI result register after the call (the receive `csel` of the count check), else the call itself for an
-;; ABI result register (`x<g>` / `d<f>`, the GPR and FP result counts so far).
+;; True when `ins` is a multi-value receive `csel` selecting a different ABI result register (`rn != k`).
+(def- xa-be-a64-ev-other-mv-csel-p (ins k)
+  (and (pairp ins) (eq (car ins) 'csel) (equal (nth 3 ins) 16) (equal (nth 4 ins) "gt") (not (equal (nth 2 ins) k))))
+
+;; Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
+;; receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
 (def xa-be-a64-ev-mv-defs (h v dsts hc bind i g f acc claimed)
   (if (or (null dsts) (fx< (car hc) 0))
     (cons acc claimed)
@@ -2847,10 +2847,11 @@
            (abi (cat (if fp-p "d" "x") (str k)))
            (rloc (xa-be-a64-ev-ra-reg bind (xa-air-v-dst-name d)))
            (rl (if (equal rloc "") (if (fx< k 8) abi "") rloc))
-           ;; the multi-value receive: the `csel` of the count check selecting the ABI register (or nil) defines it
            (jc (if (or fp-p (fx>= k 8)) -1 (xa-be-a64-ev-recv-csel v (fx+ cj 1) (nth 2 h) k)))
-           (j1 (cond ((fx>= jc 0) jc) ((equal rl "") -1) (t (xa-be-a64-ev-last-def v (fx+ cj 1) (nth 2 h) rl))))
-           (j (if (or (fx>= j1 0) (fx>= k 8)) j1 (xa-be-a64-ev-first-def v (fx+ cj 1) (nth 2 h) abi)))
+           (j1a (cond ((fx>= jc 0) jc) ((equal rl "") -1) (t (xa-be-a64-ev-last-def v (fx+ cj 1) (nth 2 h) rl))))
+           (j1 (if (and (fx< jc 0) (fx>= j1a 0) (xa-be-a64-ev-other-mv-csel-p (at v j1a) k)) -1 j1a))
+           (ja (if (or (fx>= j1 0) (fx>= k 8)) j1 (xa-be-a64-ev-first-def v (fx+ cj 1) (nth 2 h) abi)))
+           (j (if (and (fx< jc 0) (fx>= ja 0) (xa-be-a64-ev-other-mv-csel-p (at v ja) k)) -1 ja))
            (rl (cond ((fx>= jc 0) (cat "x" (str (nth 1 (at v jc))))) ((fx= j j1) rl) (t abi)))
            (txt (cond
                   ((fx>= j 0) (xa-cat4 (str j) (cat " " (str i)) ")) " (xa-ir-sexp-esc rl)))
