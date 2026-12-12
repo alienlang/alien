@@ -26,8 +26,9 @@
     scan-autolink-uri-end scan-email-autolink skip-link-ws shortcut-label-valid-p parse-link-dest parse-link-title
     try-parse-autolink parse-inline-link-tail))
   (import markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
-    rfind-byte normalize-code-span inline-special-p scan-plain-inline count-trailing-spaces repeat-byte-loop d-base
-    match-delims-loop has-inline-syntax-p flat-inline-ok? all-space-p))
+    rfind-byte normalize-code-span inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
+    verify-flat-link count-trailing-spaces repeat-byte-loop d-base
+    match-delims-loop has-inline-syntax-p flat-inline-ok? flat-inline-kind all-space-p))
   (import markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
     ITokLinkClose ITokImgOpen ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
@@ -152,9 +153,13 @@
     (let ((n (len s)))
       (cond ((fx= n 0) sb) ((fx> n (fx- cap (strbuf-len sb))) (sb-err-cap sb)) (t (strbuf-push-str! sb s)))))
 
+  ;; Appends HTML-clean slice s[lo..hi) to sb within cap, clearing sb to len 0 on overflow.
+  (def- sb-push-slice ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64)) -> !strbuf
+    (let ((n (fx- hi lo)))
+      (cond ((fx<= n 0) sb) ((fx> n (fx- cap (strbuf-len sb))) (sb-err-cap sb)) (t (strbuf-push-slice! sb s lo hi)))))
+
   ;; Broadcasts an 8-bit byte across seven lanes of an Alien fixnum for bounded SWAR7 HTML scanning.
-  (defmacro swar7 (b)
-    (* b 282578800148737))
+  (defmacro swar7 (b) (* b 282578800148737))
 
   ;; Pushes one possibly-HTML-escapable byte c onto sb within cap, clearing sb to len 0 on overflow.
   (def- sb-push-esc-byte ((sb !strbuf) (c i64) (cap i64)) -> !strbuf
@@ -174,20 +179,14 @@
               ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39)) i)
               (t (scan-html-tail s (fx+ i 1) end))))))
 
-  ;; Bounded SWAR7 + i64-ctz scan for HTML special bytes (& < > " ') inside slice s[i..end) (never reads past end).
+  ;; Branchless UTF-8-safe borrow-free SWAR7 + i64-ctz scan for HTML specials (& < > " ') inside s[i..end).
   (def- scan-html-swar7 ((s str) (i i64) (end i64)) -> i64
     (if (fx<= (fx+ i 7) end)
-      (let ((w (bytes-u56-at s i)))
-        ;; Fast 3-op reject when all 7 bytes are in 63..127 (all ASCII letters): zero HTML specials possible.
-        (if (fx= (fxand (fxor (fx- w (swar7 63)) w) (swar7 128)) 0)
-          (scan-html-swar7 s (fx+ i 7) end)
-          (let* ((x0 (fxxor w (swar7 38))) (h0 (fxand (fx- x0 (swar7 1)) (fxxor x0 -1)))
-                 (x1 (fxxor w (swar7 60))) (h1 (fxand (fx- x1 (swar7 1)) (fxxor x1 -1)))
-                 (x2 (fxxor w (swar7 62))) (h2 (fxand (fx- x2 (swar7 1)) (fxxor x2 -1)))
-                 (x3 (fxxor w (swar7 34))) (h3 (fxand (fx- x3 (swar7 1)) (fxxor x3 -1)))
-                 (x4 (fxxor w (swar7 39))) (h4 (fxand (fx- x4 (swar7 1)) (fxxor x4 -1)))
-                 (m (fxand (fxor (fxor (fxor h0 h1) (fxor h2 h3)) h4) (swar7 128))))
-            (if (fx= m 0) (scan-html-swar7 s (fx+ i 7) end) (fx+ i (fxshr (i64-ctz m) 3))))))
+      (let* ((w (bytes-u56-at s i)) (lo (fxand w (swar7 127))) (hi (fxor lo (swar7 2)))
+             (t0 (fx+ (fxxor lo (swar7 34)) (swar7 127))) (t1 (fx+ (fxxor lo (swar7 38)) (swar7 127)))
+             (t2 (fx+ (fxxor lo (swar7 39)) (swar7 127))) (t3 (fx+ (fxxor hi (swar7 62)) (swar7 127)))
+             (m (fxand (fxxor (fxand (fxand t0 t1) (fxand t2 t3)) -1) (fxand (fxxor w -1) (swar7 128)))))
+        (if (fx= m 0) (scan-html-swar7 s (fx+ i 7) end) (fx+ i (fxshr (i64-ctz m) 3))))
       (scan-html-tail s i end)))
 
   ;; Escapes s[i..n) into sb using SIMD bytes-find-html-special (full-string >= 16 B) or bounded SWAR7 (sub-slices).
@@ -1736,47 +1735,50 @@
                   ((HLeaf leaf) (render-leaf-block leaf sb opts depth)))))
            (if (fx<= (strbuf-len s1) 2) s1 (render-hblocks (cdr blocks) s1 opts depth bare)))))))
 
-  ;; Pure Wasm32-clean zero-allocation streaming HTML renderer for flat inline strings using SIMD escaping.
-  (def- render-flat-inline-local ((s str) (pos i64) (n i64) (last-gt i64) (sb !strbuf) (cap i64)) -> !strbuf
-    (cond
-      ((or (fx>= pos n) (fx<= (strbuf-len sb) 2)) sb)
-      (t
-       (let ((c (byte s pos)))
-         (cond
-           ((not (inline-special-p c))
-            (let ((j (scan-plain-inline s pos n)))
-              (render-flat-inline-local s j n last-gt (sb-push-escaped-range sb s pos j cap) cap)))
-           ((fx= c 42)
-            (let* ((k (count-byte-run s pos n 42)) (r1 (fx+ pos k)) (q (bytes-find-byte-in s r1 n 42)))
-              (sb-seq sb cap (raw (if (fx= k 2) "<strong>" "<em>"))
-                (render-flat-inline-local s r1 q last-gt sb cap)
-                (raw (if (fx= k 2) "</strong>" "</em>"))
-                (render-flat-inline-local s (fx+ q k) n last-gt sb cap))))
-           ((fx= c 96)
-            (let ((q (if (fx< (fx+ pos 1) n) (bytes-find-byte-in s (fx+ pos 1) n 96) -1)))
-              (if (fx< q 0)
-                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-byte sb 96 cap) cap)
-                (let* ((c0 (fx+ pos 1))
-                       (trim? (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32) (not (all-space-p s c0 q))))
-                       (lo (if trim? (fx+ c0 1) c0)) (hi (if trim? (fx- q 1) q)))
-                  (sb-seq sb cap "<code>" (sb-push-escaped-range sb s lo hi cap) "</code>"
-                    (render-flat-inline-local s (fx+ q 1) n last-gt sb cap))))))
-           ((fx= c 38)
-            (let ((ent (try-decode-entity s pos n)))
-              (if (not (null ent))
-                (render-flat-inline-local s (at ent 1) n last-gt (sb-push-escaped sb (at ent 0) cap) cap)
-                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-str sb "&amp;" cap) cap))))
-           ((fx= c 92)
-            (if (and (fx< (fx+ pos 1) n) (ascii-punct-p (byte s (fx+ pos 1))))
-              (render-flat-inline-local s (fx+ pos 2) n last-gt (sb-push-esc-byte sb (byte s (fx+ pos 1)) cap) cap)
-              (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-byte sb 92 cap) cap)))
-           ((fx= c 60)
-            (let ((al (try-parse-autolink s pos n last-gt)))
-              (if (not (null al))
-                (sb-seq sb cap "<a href=\"" (esc (at al 0)) "\">" (esc (at al 1)) "</a>"
-                  (render-flat-inline-local s (at al 2) n last-gt sb cap))
-                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-str sb "&lt;" cap) cap))))
-           (t (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-esc-byte sb c cap) cap)))))))
+  ;; Pure Wasm32-clean zero-allocation streaming HTML renderer using fused scan-flat-clean.
+  (def- render-flat-inline-local ((s str) (pos i64) (n i64) (last-gt i64) (hb bool) (sb !strbuf) (cap i64)) -> !strbuf
+    (if (or (fx>= pos n) (fx<= (strbuf-len sb) 2)) sb
+      (let ((c (byte s pos)))
+        (cond
+          ((not (flat-clean-special-p c))
+           (let ((j (scan-flat-clean s pos n))) (render-flat-inline-local s j n last-gt hb (sb-push-slice sb s pos j cap) cap)))
+          ((fx= c 42)
+           (let* ((k (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 42)) 2 1))
+                  (r1 (fx+ pos k)) (q (bytes-find-byte-in s r1 n 42)))
+             (sb-seq sb cap (raw (if (fx= k 2) "<strong>" "<em>"))
+               (render-flat-inline-local s r1 q last-gt hb sb cap) (raw (if (fx= k 2) "</strong>" "</em>"))
+               (render-flat-inline-local s (fx+ q k) n last-gt hb sb cap))))
+          ((fx= c 96)
+           (let ((q (if (fx< (fx+ pos 1) n) (bytes-find-byte-in s (fx+ pos 1) n 96) -1)))
+             (if (fx< q 0) (render-flat-inline-local s (fx+ pos 1) n last-gt hb (sb-push-byte sb 96 cap) cap)
+               (let* ((c0 (fx+ pos 1))
+                      (trim? (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32) (not (all-space-p s c0 q))))
+                      (lo (if trim? (fx+ c0 1) c0)) (hi (if trim? (fx- q 1) q)))
+                 (sb-seq sb cap "<code>" (sb-push-escaped-range sb s lo hi cap) "</code>"
+                   (render-flat-inline-local s (fx+ q 1) n last-gt hb sb cap))))))
+          ((fx= c 91)
+           (let* ((pk (verify-flat-link s pos n)) (rb (fxand pk 134217727)) (rp (fxshr pk 27))
+                  (url (sub s (fx+ rb 2) rp)) (safe (if (md-safe-url? url) url "")))
+             (sb-seq sb cap "<a href=\"" (raw safe) "\">" (render-flat-inline-local s (fx+ pos 1) rb last-gt hb sb cap) "</a>"
+               (render-flat-inline-local s (fx+ rp 1) n last-gt hb sb cap))))
+          ((fx= c 38)
+           (let ((ent (try-decode-entity s pos n)))
+             (if (not (null ent)) (render-flat-inline-local s (at ent 1) n last-gt hb (sb-push-escaped sb (at ent 0) cap) cap)
+               (render-flat-inline-local s (fx+ pos 1) n last-gt hb (sb-push-str sb "&amp;" cap) cap))))
+          ((fx= c 92)
+           (if (and (fx< (fx+ pos 1) n) (ascii-punct-p (byte s (fx+ pos 1))))
+             (render-flat-inline-local s (fx+ pos 2) n last-gt hb (sb-push-esc-byte sb (byte s (fx+ pos 1)) cap) cap)
+             (render-flat-inline-local s (fx+ pos 1) n last-gt hb (sb-push-byte sb 92 cap) cap)))
+          ((fx= c 60)
+           (let ((al (try-parse-autolink s pos n last-gt)))
+             (if (not (null al))
+               (sb-seq sb cap "<a href=\"" (esc (at al 0)) "\">" (esc (at al 1)) "</a>"
+                 (render-flat-inline-local s (at al 2) n last-gt hb sb cap))
+               (render-flat-inline-local s (fx+ pos 1) n last-gt hb (sb-push-str sb "&lt;" cap) cap))))
+          ((fx= c 10)
+           (render-flat-inline-local s (skip-hws-fwd s (fx+ pos 1) n) n last-gt hb
+             (if hb (sb-push-str sb "<br />\n" cap) (sb-push-byte sb 10 cap)) cap))
+          (t (render-flat-inline-local s (fx+ pos 1) n last-gt hb (sb-push-esc-byte sb c cap) cap))))))
 
   ;; Renders a raw inline string directly into sb, streaming plain and flat-syntax strings with zero allocations.
   (def- render-raw-inline ((raw str) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
@@ -1784,17 +1786,17 @@
       (cond
         ((fx> depth md) (sb-err-depth sb))
         ((fx= n 0) sb)
-        (t
-         (let ((first (scan-plain-inline raw 0 n)))
-           (cond
-             ((fx>= first n) (sb-push-escaped-range sb raw 0 n cap))
-             ((and (fx< depth md) (flat-inline-ok? raw first n))
-              (let* ((last-gt (if (fx>= (bytes-find-byte-in raw first n 60) 0) (rfind-byte raw (fx- n 1) 62) -1))
-                     ((sb1 !strbuf) (if (fx> first 0) (sb-push-escaped-range sb raw 0 first cap) sb)))
-                (render-flat-inline-local raw first n last-gt sb1 cap)))
-             (t (bind (inls err) (parse-inlines-from raw first n refs depth md)
-                  (cond ((fx= err 2) (sb-err-depth sb)) ((fx= err 4) (sb-err-delims sb))
-                        (t (render-inlines inls sb opts depth)))))))))))
+        (t (let ((first (scan-flat-clean raw 0 n)))
+             (if (fx>= first n) (sb-push-str sb raw cap)
+               (let ((fk (if (fx< depth md) (flat-inline-kind raw first n (fx< (fx+ depth 1) md)) 0)))
+                 (if (fx> fk 0)
+                   (let* ((last-gt (if (fx= fk 2) (rfind-byte raw (fx- n 1) 62) -1))
+                          ((sb1 !strbuf) (if (fx> first 0) (sb-push-slice sb raw 0 first cap) sb)))
+                     (render-flat-inline-local raw first n last-gt (mdopts-hard-breaks opts) sb1 cap))
+                   (let ((syn (if (inline-special-p (byte raw first)) first (scan-plain-inline raw first n))))
+                     (bind (inls err) (parse-inlines-from raw syn n refs depth md)
+                       (cond ((fx= err 2) (sb-err-depth sb)) ((fx= err 4) (sb-err-delims sb))
+                             (t (render-inlines inls sb opts depth)))))))))))))
 
   ;; Renders one row of raw GFM table cells directly into sb in 3 sb-seq steps per cell.
   (def- render-raw-table-cells ((cells (list str)) (aligns (list MdAlign)) (th? bool)

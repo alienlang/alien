@@ -1,15 +1,16 @@
 ;; Markdown backtick indexing, 4-byte LUT inline scanning, SWAR rfind, and zero-pvec bit-packed delimiter matching.
 (module markdown_inline
-  (import markdown_text :only (count-byte-run ascii-punct-p ws-p fail-sb sb-push-escaped
+  (import markdown_text :only (count-byte-run ascii-punct-p alnum-p ws-p skip-hws-fwd fail-sb sb-push-escaped
     sb-push-escaped-range try-decode-entity))
   (import markdown_links :only (try-parse-autolink))
   (export BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span rfind-byte normalize-code-span
-    inline-special-p scan-plain-inline count-trailing-spaces repeat-byte-loop d-base match-delims-loop
-    has-inline-syntax-p flat-inline-ok? all-space-p render-flat-inline)
+    inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p verify-flat-link
+    count-trailing-spaces repeat-byte-loop d-base match-delims-loop
+    has-inline-syntax-p flat-inline-ok? flat-inline-kind all-space-p render-flat-inline)
 
-  ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
-  (defmacro swar4 (b)
-    (* b 16843009))
+  ;; Broadcasts an 8-bit byte constant across all seven lanes of a 56-bit fixnum SWAR mask (zero BigInt).
+  (defmacro swar7 (b)
+    (* b 282578800148737))
 
   ;; Generates a 256-byte RO-data lookup table marking inline syntax bytes (\n ! & * < [ \ ] _ ` ~) as 1.
   (defmacro make-inline-lut ()
@@ -95,21 +96,21 @@
       ((fx= (byte s i) ch) i)
       (t (rfind-byte1 s (fx- i 1) lo ch))))
 
-  ;; SWAR 4-byte backward search for byte ch down to lo (inclusive).
+  ;; SWAR 7-byte backward search for byte ch down to lo (inclusive).
   (def- rfind-byte-swar ((s str) (i i64) (lo i64) (ch i64) (mask i64)) -> i64
-    (if (fx>= (fx- i 3) lo)
-      (let* ((p (fx- i 3))
-             (x (fxxor (bytes-u32-at s p) mask)))
-        (if (fx= (fxand (fxand (fx- x (swar4 1)) (fxxor x -1)) (swar4 128)) 0)
-          (rfind-byte-swar s (fx- i 4) lo ch mask)
+    (if (fx>= (fx- i 6) lo)
+      (let* ((p (fx- i 6))
+             (x (fxxor (bytes-u56-at s p) mask)))
+        (if (fx= (fxand (fxand (fx- x (swar7 1)) (fxxor x -1)) (swar7 128)) 0)
+          (rfind-byte-swar s (fx- i 7) lo ch mask)
           (rfind-byte1 s i p ch)))
       (rfind-byte1 s i lo ch)))
 
-  ;; Finds the rightmost occurrence of byte ch in s[0..i], or -1 if absent, using 4-byte SWAR.
+  ;; Finds the rightmost occurrence of byte ch in s[0..i], or -1 if absent, using 7-byte SWAR.
   (def- rfind-byte ((s str) (i i64) (ch i64)) -> i64
     (if (fx< i 0)
       -1
-      (rfind-byte-swar s i 0 ch (fx* ch 16843009))))
+      (rfind-byte-swar s i 0 ch (fx* ch 282578800148737))))
 
   ;; Normalizes a matched code span per CommonMark: LF -> space, strip one outer space pair when non-blank.
   (def- normalize-code-span ((raw str)) -> str
@@ -145,21 +146,122 @@
       (scan-plain-inline1 s (fx+ i 1) n lut)
       i))
 
-  ;; Scans forward in s from i eight bytes per iteration using inline-lut until hitting an inline syntax byte or n.
-  (def- scan-plain-inline4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 8) n)
-      (let ((a (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))))
-            (b (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
-                     (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))))
-        (if (fx= (fxor a b) 0)
-          (scan-plain-inline4 s (fx+ i 8) n lut)
-          (scan-plain-inline1 s (if (fx= a 0) (fx+ i 4) i) n lut)))
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz scanner for plain inline text (catches \n ! & * < [ \ ] _ ` ~ in one word).
+  (def- scan-plain-inline7 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (lo (fxand w (swar7 127)))
+             (t0 (fx+ lo (swar7 96)))
+             (t1 (fxor (fxxor (fx+ lo (swar7 37)) -1) (fx+ lo (swar7 31))))
+             (t2 (fx+ (fxxor lo (swar7 33)) (swar7 127)))
+             (t3 (fx+ (fxxor lo (swar7 38)) (swar7 127)))
+             (t4 (fx+ (fxxor lo (swar7 42)) (swar7 127)))
+             (t5 (fx+ (fxxor lo (swar7 60)) (swar7 127)))
+             (t6 (fxxor (fx+ lo (swar7 2)) -1))
+             (m (fxand (fxxor (fxand (fxand (fxand t0 t1) (fxand t2 t3)) (fxand (fxand t4 t5) t6)) -1)
+                       (fxand (fxxor w -1) (swar7 128)))))
+        (if (fx= m 0)
+          (scan-plain-inline7 s (fx+ i 7) n lut)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx= (byte lut (byte s hit)) 0)
+              (scan-plain-inline7 s (fx+ hit 1) n lut)
+              hit))))
       (scan-plain-inline1 s i n lut)))
+
+  ;; Generates a 256-byte RO-data LUT marking inline syntax + HTML special bytes (\n ! " & ' * < > [ \ ] _ ` ~) as 1.
+  (defmacro make-flat-clean-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256)
+                  (bytes-concat (reverse acc))
+                  (let ((v (if (or (= i 10) (= i 33) (= i 34) (= i 38) (= i 39) (= i 42) (= i 60) (= i 62)
+                                   (= i 91) (= i 92) (= i 93) (= i 95) (= i 96) (= i 126))
+                             1
+                             0)))
+                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 256-byte fused inline+HTML special table.
+  (def- flat-clean-lut () -> str (make-flat-clean-lut))
+
+  ;; True when byte c is an inline syntax byte or HTML-escapable byte (\n ! " & ' * < > [ \ ] _ ` ~).
+  (def- flat-clean-special-p ((c i64)) -> bool
+    (not (fx= (byte (flat-clean-lut) c) 0)))
+
+  ;; Scalar tail for fused scan-flat-clean7 (< 7 bytes remaining).
+  (def- scan-flat-clean1 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
+      (scan-flat-clean1 s (fx+ i 1) n lut)
+      i))
+
+  ;; 4-byte unrolled LUT scanner for plain HTML-clean runs (zero 64-bit immediates, full-speed ASCII and UTF-8/CJK).
+  ;; Stops at any inline syntax or HTML-escapable byte (\n ! " & ' * < > [ \ ] _ ` ~); skipped bytes are HTML-safe.
+  (def- scan-flat-clean7 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 4) n)
+      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3)))))
+               0)
+        (scan-flat-clean7 s (fx+ i 4) n lut)
+        (scan-flat-clean1 s i n lut))
+      (scan-flat-clean1 s i n lut)))
+
+  ;; Scans forward in s from i until hitting any inline syntax or HTML-escapable byte (\n ! " & ' * < > [ \ ] _ ` ~).
+  (def- scan-flat-clean ((s str) (i i64) (n i64)) -> i64
+    (scan-flat-clean7 s i n (flat-clean-lut)))
+
+  ;; Scans simple ASCII URL bytes (33..126 except ( ) < > \ & " ') until ')' or invalid byte; returns ')' pos or -1.
+  (def- scan-simple-url ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 41) i)
+          ((or (fx<= b 32) (fx>= b 127) (fx= b 40) (fx= b 60) (fx= b 62) (fx= b 92)
+               (fx= b 38) (fx= b 34) (fx= b 39))
+           -1)
+          (t (scan-simple-url s (fx+ i 1) end))))))
+
+  ;; Scans a flat link label inside `[...]` allowing plain text, single-backtick spans (no LF), intraword '_', and literal '!'.
+  ;; Returns ']' offset on success or -1 if complex/nested/too long (> 999 B).
+  (def- scan-flat-link-label ((s str) (i i64) (l0 i64) (n i64) (lut str)) -> i64
+    (let ((p (flat-inline-skip7 s i n lut)))
+      (cond
+        ((or (fx>= p n) (fx> (fx- p l0) 999)) -1)
+        ((fx= (byte s p) 93) p)
+        (t (let ((v (byte lut (byte s p))))
+             (cond
+               ((fx= v 2)
+                (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 96))
+                  -1
+                  (let ((q (if (fx< (fx+ p 1) n) (bytes-find-byte-in s (fx+ p 1) n 96) -1)))
+                    (if (or (fx< q 0) (and (fx< (fx+ q 1) n) (fx= (byte s (fx+ q 1)) 96))
+                            (fx>= (bytes-find-byte-in s (fx+ p 1) q 10) 0))
+                      -1
+                      (scan-flat-link-label s (fx+ q 1) l0 n lut)))))
+               ((fx= v 6)
+                (if (and (fx> p 0) (fx< (fx+ p 1) n) (alnum-p (byte s (fx- p 1))) (alnum-p (byte s (fx+ p 1))))
+                  (scan-flat-link-label s (fx+ p 1) l0 n lut)
+                  -1))
+               ((fx= v 9)
+                (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 91))
+                  -1
+                  (scan-flat-link-label s (fx+ p 1) l0 n lut)))
+               (t -1)))))))
+
+  ;; Verifies a flat inline link `[label](simple-url)` at '[' offset pos (allows plain text and single-backtick code spans).
+  ;; Returns packed (rb | (rp << 27)) on match, or -1 when complex/invalid (zero bind/tuple allocation).
+  (def- verify-flat-link ((s str) (pos i64) (n i64)) -> i64
+    (let* ((l0 (fx+ pos 1))
+           (rb (scan-flat-link-label s l0 l0 n (flat-check-lut))))
+      (if (and (fx> rb l0) (fx< (fx+ rb 2) n) (fx= (byte s (fx+ rb 1)) 40))
+        (let* ((u0 (fx+ rb 2))
+               (ulim (if (fx< (fx+ u0 2048) n) (fx+ u0 2048) n))
+               (rp (scan-simple-url s u0 ulim)))
+          (if (fx> rp u0) (fxor rb (fxshl rp 27)) -1))
+        -1)))
 
   ;; Scans forward in s from i until hitting an inline syntax byte or n.
   (def- scan-plain-inline ((s str) (i i64) (n i64)) -> i64
-    (scan-plain-inline4 s i n (inline-lut)))
+    (scan-plain-inline7 s i n (inline-lut)))
 
   ;; Counts trailing ASCII spaces at the end of string s.
   (def- count-trailing-spaces ((s str) (i i64) (acc i64)) -> i64
@@ -275,17 +377,21 @@
                 (match-delims-loop a c-next ov-open rem-depth))))))))
 
   ;; Generates a 256-byte RO-data LUT for flat inline verification:
-  ;; 1 = complex (\n ! [ ] _ ~), 2 = backtick `, 3 = *, 4 = \, 5 = <, 0 = plain/entity.
+  ;; 1 = complex (] ~), 2 = backtick `, 3 = *, 4 = \, 5 = <, 6 = _, 7 = \n, 8 = [, 9 = !, 0 = plain/entity.
   (defmacro make-flat-check-lut ()
     (let ((go (lambda (self i acc)
                 (if (= i 256)
                   (bytes-concat (reverse acc))
                   (let ((v (cond
-                             ((or (= i 10) (= i 33) (= i 91) (= i 93) (= i 95) (= i 126)) 1)
+                             ((or (= i 93) (= i 126)) 1)
                              ((= i 96) 2)
                              ((= i 42) 3)
                              ((= i 92) 4)
                              ((= i 60) 5)
+                             ((= i 95) 6)
+                             ((= i 10) 7)
+                             ((= i 91) 8)
+                             ((= i 33) 9)
                              (t 0))))
                     (self self (+ i 1) (cons (bytes-byte v) acc)))))))
       (go go 0 nil)))
@@ -293,95 +399,160 @@
   ;; Static 256-byte LUT classifying bytes for direct zero-alloc flat HTML inline rendering.
   (def- flat-check-lut () -> str (make-flat-check-lut))
 
-  ;; Checks CommonMark left-flanking and right-flanking flags for a '*' run s[pos..run-end).
-  (def- star-flank-flags ((s str) (pos i64) (run-end i64) (n i64)) -> (values bool bool)
+  ;; Checks CommonMark left-flanking (bit 0) and right-flanking (bit 1) flags for a '*' run s[pos..run-end).
+  ;; Packs both booleans in one i64 (0..3) to avoid multi-value bind overhead.
+  (def- star-flank-bits ((s str) (pos i64) (run-end i64) (n i64)) -> i64
     (let* ((bc (if (fx> pos 0) (byte s (fx- pos 1)) 32))
            (ac (if (fx< run-end n) (byte s run-end) 32))
            (b-ws (ws-p bc))
            (a-ws (ws-p ac))
            (b-p (ascii-punct-p bc))
-           (a-p (ascii-punct-p ac)))
-      (values (and (not a-ws) (or (not a-p) b-ws b-p))
-              (and (not b-ws) (or (not b-p) a-ws a-p)))))
+           (a-p (ascii-punct-p ac))
+           (lf (and (not a-ws) (or (not a-p) b-ws b-p)))
+           (rf (and (not b-ws) (or (not b-p) a-ws a-p))))
+      (fxor (if lf 1 0) (if rf 2 0))))
 
-  ;; True when every byte in s[i..end) has class 0 in lut, scanning 8 bytes per iteration.
-  (def- all-flat-class0? ((s str) (i i64) (end i64) (lut str)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) end)
-       (and (fx= (fxor (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                             (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3)))))
-                       (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
-                             (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))) 0)
-            (all-flat-class0? s (fx+ i 8) end lut)))
-      ((fx>= i end) t)
-      ((fx= (byte lut (byte s i)) 0) (all-flat-class0? s (fx+ i 1) end lut))
-      (t nil)))
+  ;; Fast inline count of 1, 2, or >=3 consecutive occurrences of byte ch starting at pos (avoids count-byte-run call).
+  (def- count-123 ((s str) (pos i64) (n i64) (ch i64)) -> i64
+    (let ((p1 (fx+ pos 1)))
+      (if (and (fx< p1 n) (fx= (byte s p1) ch))
+        (let ((p2 (fx+ pos 2)))
+          (if (and (fx< p2 n) (fx= (byte s p2) ch)) 3 2))
+        1)))
 
-  ;; Verifies that a '*' run at pos opens a clean, non-nested *x* or **x** span whose body has only class-0 bytes,
-  ;; returning end offset (q + k) on success or -1 otherwise.
-  (def- verify-flat-star-pair ((s str) (pos i64) (n i64) (lut str)) -> i64
-    (let* ((k (count-byte-run s pos n 42))
-           (r1 (fx+ pos k)))
-      (if (fx> k 2)
-        -1
-        (bind (lf1 rf1) (star-flank-flags s pos r1 n)
-          (if (or (not lf1) rf1)
-            -1
-            (let ((q (if (fx< r1 n) (bytes-find-byte-in s r1 n 42) -1)))
-              (if (or (fx<= q r1) (not (fx= (count-byte-run s q n 42) k)))
-                -1
-                (bind (lf2 rf2) (star-flank-flags s q (fx+ q k) n)
-                  (if (or (not rf2) lf2 (not (all-flat-class0? s r1 q lut)))
-                    -1
-                    (fx+ q k))))))))))
-
-  ;; Skips 8-byte plain ASCII runs in flat-inline-ok?, returning the first index with a special byte or <8-byte tail.
-  (def- flat-inline-skip4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 8) n)
-      (let ((a (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))))
-            (b (fxor (fxor (byte lut (byte s (fx+ i 4))) (byte lut (byte s (fx+ i 5))))
-                     (fxor (byte lut (byte s (fx+ i 6))) (byte lut (byte s (fx+ i 7)))))))
-        (cond
-          ((fx= (fxor a b) 0) (flat-inline-skip4 s (fx+ i 8) n lut))
-          ((fx= a 0) (fx+ i 4))
-          (t i)))
-      i))
-
-  ;; Self-tail-recursive flat-inline eligibility scanner: skips 4-byte plain runs, verifies single-backtick spans,
-  ;; clean */** pairs (<= 500k delimiters), escapes, and '<' in O(1) stack on Wasm32.
-  (def- flat-inline-ok-loop ((s str) (i i64) (n i64) (lut str) (seen-lt bool) (dcnt i64) (skip4 bool)) -> bool
-    (let ((p (if skip4 (flat-inline-skip4 s i n lut) i)))
-      (if (fx>= p n)
+  ;; True when s[i..end) is flat inside *...* (plain/entity, single-backtick code, intraword '_', literal '!',
+  ;; or a verified flat link when allow-link? holds, ensuring depth+1 < max-depth).
+  (def- star-body-flat? ((s str) (i i64) (end i64) (n i64) (lut str) (allow-link? bool)) -> bool
+    (let ((p (flat-inline-skip7 s i end lut)))
+      (if (fx>= p end)
         t
         (let ((v (byte lut (byte s p))))
           (cond
-            ((fx= v 0) (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil))
-            ((fx= v 1) nil)
+            ((fx= v 2)
+             (if (and (fx< (fx+ p 1) end) (fx= (byte s (fx+ p 1)) 96))
+               nil
+               (let ((q (if (fx< (fx+ p 1) end) (bytes-find-byte-in s (fx+ p 1) end 96) -1)))
+                 (if (or (fx< q 0) (and (fx< (fx+ q 1) n) (fx= (byte s (fx+ q 1)) 96))
+                         (fx>= (bytes-find-byte-in s (fx+ p 1) q 10) 0))
+                   nil
+                   (star-body-flat? s (fx+ q 1) end n lut allow-link?)))))
+            ((fx= v 6)
+             (if (and (fx> p 0) (fx< (fx+ p 1) n) (alnum-p (byte s (fx- p 1))) (alnum-p (byte s (fx+ p 1))))
+               (star-body-flat? s (fx+ p 1) end n lut allow-link?)
+               nil))
+            ((fx= v 8)
+             (if (not allow-link?)
+               nil
+               (let ((pk (verify-flat-link s p end)))
+                 (if (fx>= pk 0) (star-body-flat? s (fx+ (fxshr pk 27) 1) end n lut allow-link?) nil))))
+            ((fx= v 9)
+             (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 91))
+               nil
+               (star-body-flat? s (fx+ p 1) end n lut allow-link?)))
+            (t nil))))))
+
+  ;; Verifies that a '*' run at pos opens a clean, non-nested *x* or **x** span whose body is flat,
+  ;; returning end offset (q + k) on success or -1 otherwise.
+  (def- verify-flat-star-pair ((s str) (pos i64) (n i64) (lut str) (allow-link? bool)) -> i64
+    (let* ((k (count-123 s pos n 42))
+           (r1 (fx+ pos k)))
+      (cond
+        ((fx> k 2) -1)
+        ((not (fx= (star-flank-bits s pos r1 n) 1)) -1)
+        (t
+         (let ((q (if (fx< r1 n) (bytes-find-byte-in s r1 n 42) -1)))
+           (cond
+             ((or (fx<= q r1) (not (fx= (count-123 s q n 42) k))) -1)
+             ((or (not (fx= (star-flank-bits s q (fx+ q k) n) 2))
+                  (not (star-body-flat? s r1 q n lut allow-link?)))
+              -1)
+             (t (fx+ q k))))))))
+
+  ;; Scalar tail for flat-inline-skip7.
+  (def- flat-inline-skip1 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
+      (flat-inline-skip1 s (fx+ i 1) n lut)
+      i))
+
+  ;; Borrow-free 7-byte SWAR7 + i64-ctz skip for flat-inline class-0 runs (all bytes except \n ! * < [ \ ] _ ` ~).
+  (def- flat-inline-skip7 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (lo (fxand w (swar7 127)))
+             (t0 (fx+ lo (swar7 96)))
+             (t1 (fxor (fxxor (fx+ lo (swar7 37)) -1) (fx+ lo (swar7 31))))
+             (t2 (fx+ (fxxor lo (swar7 33)) (swar7 127)))
+             (t4 (fx+ (fxxor lo (swar7 42)) (swar7 127)))
+             (t5 (fx+ (fxxor lo (swar7 60)) (swar7 127)))
+             (t6 (fxxor (fx+ lo (swar7 2)) -1))
+             (m (fxand (fxxor (fxand (fxand (fxand t0 t1) (fxand t2 t4)) (fxand t5 t6)) -1)
+                       (fxand (fxxor w -1) (swar7 128)))))
+        (if (fx= m 0)
+          (flat-inline-skip7 s (fx+ i 7) n lut)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (fx= (byte lut (byte s hit)) 0)
+              (flat-inline-skip7 s (fx+ hit 1) n lut)
+              hit))))
+      (flat-inline-skip1 s i n lut)))
+
+  ;; Self-tail-recursive flat-inline eligibility scanner (SWAR7): returns 0=not-flat, 1=flat-no-lt, 2=flat-has-lt.
+  ;; Accepts plain text, single backticks, clean */** pairs, escapes, '<', intraword '_', clean soft '\n', literal '!',
+  ;; and (when allow-link? holds) flat `[label](url)` links (plus nested links in `**...**` when allow-nested? holds).
+  (def- flat-inline-ok-loop ((s str) (i i64) (n i64) (lut str) (seen-lt bool) (dcnt i64)
+                              (allow-link? bool) (allow-nested? bool)) -> i64
+    (let ((p (flat-inline-skip7 s i n lut)))
+      (if (fx>= p n)
+        (if seen-lt 2 1)
+        (let ((v (byte lut (byte s p))))
+          (cond
+            ((fx= v 1) 0)
             ((fx= v 2)
              (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 96))
-               nil
+               0
                (let ((q (if (fx< (fx+ p 1) n) (bytes-find-byte-in s (fx+ p 1) n 96) -1)))
                  (cond
-                   ((fx< q 0) (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil))
-                   ((or (not (fx= (count-byte-run s q n 96) 1))
+                   ((fx< q 0) (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt allow-link? allow-nested?))
+                   ((or (and (fx< (fx+ q 1) n) (fx= (byte s (fx+ q 1)) 96))
                         (fx>= (bytes-find-byte-in s (fx+ p 1) q 10) 0))
-                    nil)
-                   (t (flat-inline-ok-loop s (fx+ q 1) n lut seen-lt dcnt t))))))
+                    0)
+                   (t (flat-inline-ok-loop s (fx+ q 1) n lut seen-lt dcnt allow-link? allow-nested?))))))
             ((fx= v 3)
              (if (or seen-lt (fx> (fx+ dcnt 2) 500000))
-               nil
-               (let ((nxt (verify-flat-star-pair s p n lut)))
-                 (if (fx< nxt 0) nil (flat-inline-ok-loop s nxt n lut nil (fx+ dcnt 2) t)))))
+               0
+               (let ((nxt (verify-flat-star-pair s p n lut (and allow-link? allow-nested?))))
+                 (if (fx< nxt 0) 0 (flat-inline-ok-loop s nxt n lut nil (fx+ dcnt 2) allow-link? allow-nested?)))))
             ((fx= v 4)
              (if (and (fx< (fx+ p 1) n) (ascii-punct-p (byte s (fx+ p 1))))
-               (flat-inline-ok-loop s (fx+ p 2) n lut seen-lt dcnt t)
-               (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil)))
-            (t (flat-inline-ok-loop s (fx+ p 1) n lut t dcnt nil)))))))
+               (flat-inline-ok-loop s (fx+ p 2) n lut seen-lt dcnt allow-link? allow-nested?)
+               (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt allow-link? allow-nested?)))
+            ((fx= v 5) (flat-inline-ok-loop s (fx+ p 1) n lut t dcnt allow-link? allow-nested?))
+            ((fx= v 6)
+             (if (and (fx> p 0) (fx< (fx+ p 1) n) (alnum-p (byte s (fx- p 1))) (alnum-p (byte s (fx+ p 1))))
+               (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt allow-link? allow-nested?)
+               0))
+            ((fx= v 7)
+             (if (and (fx> p 0) (let ((pb (byte s (fx- p 1)))) (and (not (fx= pb 32)) (not (fx= pb 9)) (not (fx= pb 92)))))
+               (flat-inline-ok-loop s (skip-hws-fwd s (fx+ p 1) n) n lut seen-lt dcnt allow-link? allow-nested?)
+               0))
+            ((fx= v 8)
+             (if (or seen-lt (not allow-link?))
+               0
+               (let ((pk (verify-flat-link s p n)))
+                 (if (fx>= pk 0)
+                   (flat-inline-ok-loop s (fx+ (fxshr pk 27) 1) n lut seen-lt dcnt allow-link? allow-nested?)
+                   0))))
+            (t
+             (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 91))
+               0
+               (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt allow-link? allow-nested?))))))))
 
-  ;; True when s[i..n) has only plain text, single backticks, escapes, entities, '<', and <= 250k clean */** pairs.
+  ;; Returns 0 if s[i..n) needs full inline parser, 1 if flat with no '<', 2 if flat with '<' (includes flat links).
+  (def- flat-inline-kind ((s str) (i i64) (n i64) (allow-nested? bool)) -> i64
+    (flat-inline-ok-loop s i n (flat-check-lut) nil 0 t allow-nested?))
+
+  ;; True when s[i..n) is accepted by the exported render-flat-inline helper (excludes '[' links).
   (def- flat-inline-ok? ((s str) (i i64) (n i64)) -> bool
-    (flat-inline-ok-loop s i n (flat-check-lut) nil 0 t))
+    (fx> (flat-inline-ok-loop s i n (flat-check-lut) nil 0 nil nil) 0))
 
   ;; True when s[i..n) contains any inline syntax byte other than LF (10), using 4-byte LUT skipping.
   (def- has-inline-syntax-p ((s str) (i i64) (n i64)) -> bool
@@ -450,4 +621,6 @@
                       ((sb5 !strbuf) (push-lit-cap sb4 "</a>" cap)))
                  (render-flat-inline s (at al 2) n last-gt sb5 cap))
                (render-flat-inline s (fx+ pos 1) n last-gt (push-lit-cap sb "&lt;" cap) cap))))
+          ((fx= c 10)
+           (render-flat-inline s (skip-hws-fwd s (fx+ pos 1) n) n last-gt (push-b-cap sb 10 cap) cap))
           (t (render-flat-inline s (fx+ pos 1) n last-gt (sb-push-escaped-range sb s pos (fx+ pos 1) cap) cap)))))))
