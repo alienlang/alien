@@ -1759,7 +1759,7 @@
 ;; Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 (def xa-be-wasm-q-check-cap (nslots mc)
   (let ((need (fx* 8 (fx+ nslots 2)))
-        (avail (fx- (fx- (xa-be-wasm-shadow-hi mc) (xa-be-wasm-shadow-soft)) 16384)))
+        (avail (fx- (fx- (xa-be-wasm-shadow-hi mc) (xa-be-wasm-shadow-soft-mc mc)) 16384)))
     (if (fx> need avail)
       (error (cat "unsupported on wasm32: quoted literal requires " (str nslots)
                " startup shadow slots (exceeds shadow stack capacity)"))
