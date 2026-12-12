@@ -1194,10 +1194,30 @@
     (rt/rt-free sess ix)
     (print "  [OK] masked BF16 preserves zero-gradient bits")))
 
+;; Verifies HYBRID_TBE_CREATE enforces rt_path_guard confinement (root jail, no '..', no intermediate symlinks).
+(def- test-path-guard! ((sess rt/RtSession) (tmpdir str)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((real (sh/path-join tmpdir "ht_pg_real"))
+         (dlink (sh/path-join tmpdir "ht_pg_dirlink"))
+         (wf (sh/path-join real "w.bin"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" real) ""))
+         (_ww (write-file wf (bytes-from-tvec (u8-vec-make 64 0) 0 64)))
+         (_ln (sh/exec-cmd (list "ln" "-s" real dlink) "")))
+    (assert-err-contains "hybrid outside root"
+                         (hrt/hybrid-tbe-create! sess (ht/make-hybridtbeconfig 4 2 2 'f32 'ro "/etc/passwd" "-"))
+                         "ERR_INVALID_ARG")
+    (assert-err-contains "hybrid traversal"
+                         (hrt/hybrid-tbe-create! sess (ht/make-hybridtbeconfig 4 2 2 'f32 'ro (cat tmpdir "/../etc/passwd") "-"))
+                         "ERR_INVALID_ARG")
+    (assert-err-contains "hybrid via dirlink"
+                         (hrt/hybrid-tbe-create! sess (ht/make-hybridtbeconfig 4 2 2 'f32 'ro (sh/path-join dlink "w.bin") "-"))
+                         "ERR_IO")
+    (print "  [OK] HYBRID_TBE_CREATE path-guard confinement holds")))
+
 ;; Runs every gate for backend, reporting skips for unavailable pieces.
 (def run-gates! (sess backend tmpdir) (!io !fs !fs-ro !net !exec !try)
   (test-validation)
   (test-daemon-validation! sess)
+  (test-path-guard! sess tmpdir)
   (test-ram-parity! sess 'f32)
   (test-ram-parity! sess 'bf16)
   (test-wide-multi-block! sess 'f32)
