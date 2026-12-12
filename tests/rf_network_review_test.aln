@@ -155,11 +155,15 @@
                     (f64< (max-diff8 r2 (ref-repeat s s 1) 0 0.0) 1e-14)
                     (f64< (max-diff8 r3 (ref-repeat s s 2) 0 0.0) 1e-14)
                     (f64< (max-diff8 r10 (ref-repeat s s 9) 0 0.0) 1e-14)))
+         ;; Extreme-magnitude slow-path repeat stays strictly O(1) stack on Wasm32 --wasm-no-tail-call.
+         (sext (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 8 0.0) 0 1e100) 2 1.0) 4 1.0) 6 1e100))
+         (rext (ok (net/rf-cascade-repeat sext 2000)))
+         (ok-ext (and (f64= (f64-vec-ref rext 0) 1e100) (f64= (f64-vec-ref rext 6) 1e100)))
          (ok-r (and (r/err-p (net/rf-cascade-repeat s 0))
                     (r/err-p (net/rf-cascade-repeat s -3))
                     (r/err-p (net/rf-cascade-repeat s 1000001))
                     (r/err-p (net/rf-cascade-repeat (f64-vec-make 6 0.0) 2)))))
-    (if (and ok-p ok-r) "RF_CASCADE_REPEAT_OK" (error "rf-cascade-repeat parity or rejection failed"))))
+    (if (and ok-p ok-ext ok-r) "RF_CASCADE_REPEAT_OK" (error "rf-cascade-repeat parity or rejection failed"))))
 
 ;; All seven independent probes also run as one transcript in the library package gate.
 (def main () -> str
