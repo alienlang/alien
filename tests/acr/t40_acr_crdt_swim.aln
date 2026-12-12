@@ -500,6 +500,20 @@
     (assert-ok "#11 wide merge with dups" (equal (crdt/mvreg-merge w d) (crdt/mvreg-merge d w))))
   t)
 
+;; Populates a GCounter with n distinct replicas for O(N) join-chunks wire round-trip testing.
+(def- fill-gcounter-n ((gc crdt/GCounter) (i i64) (n i64)) -> crdt/GCounter
+  (if (fx>= i n) gc (fill-gcounter-n (crdt/gcounter-inc gc (cat "r" (str i)) (fx+ i 1)) (fx+ i 1) n)))
+
+;; Regression: join-chunks encodes a 2,500-replica GCounter in linear O(N) time and round-trips cleanly.
+(def- reg-wire-linear-chunks () -> bool
+  (let* ((gc (fill-gcounter-n (crdt/gcounter-new) 0 2500))
+         (wire (crdt/gcounter-encode gc))
+         (dec (crdt/gcounter-decode wire)))
+    (assert-ok "reg-wire-linear-chunks: round-trip equal" (and (not (null dec)) (equal dec gc)))
+    (assert-ok "reg-wire-linear-chunks: value sum exact"
+      (if (null dec) nil (fx= (crdt/gcounter-value dec) 3126250)))
+    t))
+
 ;; Run every pure CRDT adversarial-review regression.
 (def- run-crdt-regressions () -> bool
   (reg-negative-components)
@@ -509,6 +523,7 @@
   (reg-saturation)
   (reg-mv-normalize)
   (reg-mv-bounds)
+  (reg-wire-linear-chunks)
   t)
 
 ;; ---------------------------------------------------------------------------
