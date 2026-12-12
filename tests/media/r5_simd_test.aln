@@ -1036,7 +1036,27 @@
       (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 576460752320200703)) "flt16 nmcu=2^59+2^24-1")
       (chk-err (lambda () (u8-vec-png-unfilter-row 16 0 d4k 16 s4k 16 t19k 384 1152921504606846975)) "flt16 nmcu=2^60-1")
       (chk-err (lambda () (u8-vec-png-unfilter-row 13 0 (u8-vec-make 32 0) 0 "hello" 5 (u8-vec-make 16384 0) 0 0)) "flt13 small dst")
-      (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 32 0) 0 (i32-vec-make 4 0) 0 d4k 0 4)) "flt14 small dst"))
+      (chk-err (lambda () (u8-vec-png-unfilter-row 14 0 (u8-vec-make 32 0) 0 (i32-vec-make 4 0) 0 d4k 0 4)) "flt14 small dst")
+      ;; Wave 20 audit regressions (Codex H1 wrap-free y0 in flt=17, H2 negative nblks in flt=19, M3 byte-unit overlap in flt=12, flt=20 bounds).
+      (let* (((ov0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 16 0) 0 305419896) 4 2271560481))
+             (ov1 (u8-vec-png-unfilter-row 12 0 ov0 4 ov0 0 d4k 0 2)))
+        (chk (and (fx= (u8-vec-u32-at ov1 4) 305419896) (fx= (u8-vec-u32-at ov1 8) 2271560481)) "flt12 u8-vec overlap clone"))
+      (let* ((v17 (u8-vec-make 20616 0))
+             ((vh !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 20616 0) 120 1) 124 136))
+             ((st17 !u8-vec) (u8-vec-make 8272 0))
+             ;; y0 = 2^60 would wrap y0*w0 if not checked via udiv first; status at +72 must remain 0!
+             ((st17b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 st17 8220 268435456) 8224 2048))
+             ((st17c !u8-vec) (u8-vec-set-u32 st17b 8240 16384))
+             (r17 (u8-vec-png-unfilter-row 17 0 st17c 8192 "0123456789abcdef0123456789abcdef" 32 vh 136 0)))
+        (chk (fx= (u8-vec-u32-at r17 8264) 0) "flt17 y0 wrap rejected"))
+      (let* (((p19 !u8-vec) (u8-vec-make 256 0))
+             ;; nblks = -1023 (0xFFFFFC01) with cbw=1024 would wrap (+ nblks (- cbw 1)) to 0; status must remain 0!
+             ((p19b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 p19 224 4294966273) 228 4294967295))
+             (r19 (u8-vec-png-unfilter-row 19 0 p19b 192 "0123456789abcdef" 16 (u8-vec-make 4608 0) 0 0)))
+        (chk (fx= (u8-vec-u32-at r19 248) 0) "flt19 neg nblks rejected"))
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 2 d4k 0 d4k 16 d4k 0 24)) "flt20 m2 bad blk")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 3 d4k 0 d4k 16 d4k 0 24)) "flt20 m3 bad blk")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 20 4 d4k 0 d4k 16 d4k 0 0)) "flt20 bad mode"))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.
