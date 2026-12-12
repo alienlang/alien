@@ -2,6 +2,7 @@
 (import result :as r)
 (import pelec_conv :as c)
 (import pelec_motor :as m)
+(import pelec_pwm :as p)
 
 ;; Fixtures are valid unless the assertion explicitly supplies a malformed reader value.
 (def- (ok a) ((v (r/Result a str))) -> a
@@ -77,9 +78,60 @@
          (p (ok (c/pelec-dcdc-steady x))) (eta (c/pelecdc-efficiency p)))
     (if (and (f64> eta 0.0) (not (f64> eta 1.0))) (f64->bits eta) (error "efficiency exceeded one"))))
 
+;; Builds a small non-uniform angle vector covering all 6 SVPWM sectors and negative/large angles.
+(def- fill-angles ((i i64) (n i64) (out f64-vec)) -> f64-vec
+  (if (fx= i n) out (fill-angles (fx+ i 1) n (f64-vec-set out i (f64- (f64* 0.13 (f64 i)) 4.0)))))
+
+;; Builds packed interleaved [va, vb, vc, ...] spanning linear and over-modulated operating points.
+(def- fill-abc3 ((i i64) (n i64) (out f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let* ((x (f64* 0.09 (f64 i))) (j (fx* i 3))
+           (va (f64* 310.0 (f64- (f64* 0.5 x) (f64* 0.02 (f64* x x)))))
+           (vb (f64* 310.0 (f64- (f64* 0.5 (f64+ x 2.1)) (f64* 0.02 (f64* (f64+ x 2.1) (f64+ x 2.1))))))
+           (vc (f64* 310.0 (f64- (f64* 0.5 (f64+ x 4.2)) (f64* 0.02 (f64* (f64+ x 4.2) (f64+ x 4.2)))))))
+      (fill-abc3 (fx+ i 1) n (f64-vec-set (f64-vec-set (f64-vec-set out j va) (fx+ j 1) vb) (fx+ j 2) vc)))))
+
+;; Extracts lane off from packed stride-3 vector ab0 into a flat length-n f64-vec.
+(def- lane3 ((src f64-vec) (off i64) (i i64) (n i64) (out f64-vec)) -> f64-vec
+  (if (fx= i n) out (lane3 src off (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src (fx+ (fx* i 3) off))))))
+
+;; Verifies every new batch Clarke-Park-SVPWM API against scalar oracles and error guards.
+(def pwm-batch-parity () -> bool
+  (let* ((n 137) (lim (p/pelec-default-limits)) (th (fill-angles 0 n (f64-vec-make n 0.0)))
+         (rot (ok (p/pelec-rotor-batch th lim))) (sw (ok (p/pelec-rotor-sweep -4.0 0.13 n lim)))
+         (abc (fill-abc3 0 n (f64-vec-make (fx* n 3) 0.0)))
+         (ab0 (ok (p/pelec-clarke-batch abc 'amplitude lim)))
+         (dq0 (ok (p/pelec-park-rotor-batch ab0 rot lim)))
+         (ab2 (ok (p/pelec-inverse-park-rotor-batch dq0 sw lim)))
+         (abc2 (ok (p/pelec-inverse-clarke-batch ab2 'amplitude lim)))
+         (abc3 (ok (p/pelec-dq0-to-abc-batch dq0 rot 'amplitude lim)))
+         (al (lane3 ab0 0 0 n (f64-vec-make n 0.0))) (be (lane3 ab0 1 0 n (f64-vec-make n 0.0)))
+         (dut (ok (p/pelec-svpwm-batch al be 400.0 lim)))
+         (max-err
+          (let ((go (lambda (self i e)
+                      (if (fx= i n) e
+                        (let* ((j (fx* i 3)) (k (fx* i 4))
+                               (s-ab (ok (p/pelec-clarke (ok (p/pelec-frame (f64-vec-ref abc j) (f64-vec-ref abc (fx+ j 1)) (f64-vec-ref abc (fx+ j 2)))) 'amplitude)))
+                               (s-dq (ok (p/pelec-park s-ab (f64-vec-ref th i))))
+                               (s-sv (ok (p/pelec-svpwm (f64-vec-ref al i) (f64-vec-ref be i) 400.0)))
+                               (d0 (f64- (f64-vec-ref dq0 j) (p/pelecframe-x s-dq)))
+                               (d1 (f64- (f64-vec-ref abc2 j) (f64-vec-ref abc3 j)))
+                               (d2 (f64- (f64-vec-ref dut k) (p/pelecduties-a s-sv)))
+                               (d3 (f64- (f64-vec-ref dut (fx+ k 3)) (f64 (p/pelecduties-sector s-sv))))
+                               (m0 (f64+ (f64* d0 d0) (f64+ (f64* d1 d1) (f64+ (f64* d2 d2) (f64* d3 d3))))))
+                          (self self (fx+ i 1) (if (f64> m0 e) m0 e)))))))
+            (go go 0 0.0))))
+    (and (f64< max-err 1.0e-22)
+         (fx= (len (ok (p/pelec-rotor-sweep 0.0 0.1 0 lim))) 0)
+         (reject (p/pelec-rotor-sweep 0.0 0.1 -1 lim) "negative-length sweep accepted")
+         (reject (p/pelec-rotor-sweep (f64/ 0.0 0.0) 0.1 4 lim) "NaN sweep accepted")
+         (reject (p/pelec-svpwm-batch al be 0.0 lim) "zero vdc batch accepted")
+         (reject (p/pelec-clarke-batch (f64-vec-make 4 0.0) 'amplitude lim) "non-multiple-of-3 clarke accepted")
+         (reject (p/pelec-park-rotor-batch ab0 (f64-vec-make 4 0.0) lim) "mismatched rotor length accepted"))))
+
 ;; Records numerical outputs in the parity transcript, not just successful assertions.
 (def main () -> (pair str (list int))
-  (if (and (pmsm-forgery) (im-forgery) (diode-conduction))
+  (if (and (pmsm-forgery) (im-forgery) (diode-conduction) (pwm-batch-parity))
     (cons "PELEC_REVIEW_OK ALL_TESTS_PASSED"
       (append (switched-boundary) (list (stiff-quadrature) (stiff-buck) (efficiency-bound))))
     (error "pelec review regression")))
