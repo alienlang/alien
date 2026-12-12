@@ -2718,7 +2718,12 @@ private fun xavT2StepStoreX64(ins: Any?, idx: Long, mkind: Long, base: Long, dis
                         val sk = "f:" + (nth(3L, ins)).toString()
                         (td + ("m:" + lo.toString() to if (tmap.containsKey(sk)) tmap[sk] else "inst:" + idx.toString()))
                     }
-                    (op == 142L && width == 8L && xavListLen(ins) >= 4L && (fixnump(nth(3L, ins))) != null) -> {
+                    (op == 142L &&
+                        width == 8L &&
+                        xavListLen(ins) >= 4L &&
+                        (fixnump(nth(3L, ins))) != null &&
+                        nth(3L, ins) >= -2147483648L &&
+                        nth(3L, ins) <= 2147483647L) -> {
                         (td + ("m:" + lo.toString() to "imm:" + (nth(3L, ins)).toString()))
                     }
                     else -> {

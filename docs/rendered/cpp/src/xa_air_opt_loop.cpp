@@ -6873,10 +6873,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto h = al_head(hdrs);
-    const auto key = al_cat(al_str(kind), al_cat(":", xa_air_blk_name(al_vec_ref(al_at_c<0>(fx), h))));
+    const auto hn = xa_air_blk_name(al_vec_ref(al_at_c<0>(fx), h));
+    const auto bi = al_at_c<1>(fx);
+    const auto key = al_cat(al_str(kind), al_cat(":", hn));
     const auto bce = (al_eq(kind, al_sym("bce")) || al_eq(kind, al_sym("mbce")));
+    const auto skip = al_or(
+      al_has(done, key),
+      [&]() -> AlVal {
+        return al_or(
+          al_and(
+            bce,
+            [&]() -> AlVal {
+              return (al_has(bi, al_cat(hn, "_lf0")) ||
+                al_has(bi, al_cat(hn, "_lvd0")) ||
+                al_has(bi, al_cat(hn, "_lve0")));
+            }
+          ),
+          [&]() -> AlVal {
+            return (al_eq(kind, al_sym("unroll")) &&
+              (al_has(bi, al_cat(hn, "_lu0")) || al_has(bi, al_cat(hn, "_lvd0"))));
+          }
+        );
+      }
+    );
     const auto ls = al_get(al_at_c<6>(fx), h);
-    const auto lp = al_if(al_has(done, key), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec_n(h, fx, (al_truthy(bce) ? int64_t{128} : int64_t{24})); });
+    const auto lp = al_if(al_truthy(skip), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec_n(h, fx, (al_truthy(bce) ? int64_t{128} : int64_t{24})); });
     const auto iv = [&]() -> AlVal {
       if (al_is_null(lp)) {
         return nullptr;
@@ -6896,8 +6917,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         );
       }
     }();
-    if (al_has(done, key)) {
-      return xa_air_opt_loop_try(kind, al_tail(hdrs), fn, fx, done);
+    if (al_truthy(skip)) {
+      return xa_air_opt_loop_try(kind, al_tail(hdrs), fn, fx, al_put(done, key, true));
     } else if (al_eq(kind, al_sym("mbce")) &&
       al_is_null(lp) &&
       al_is_pair(al_tail(ls)) &&
