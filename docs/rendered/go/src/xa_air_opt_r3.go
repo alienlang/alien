@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1131,19 +1131,55 @@ func xaAirR3sdUblks(blocks []any, b int64, nb int64, idom any, um any) any {
 	}
 }
 
+// Mark every SSA var referenced in a pinned op's operands or `imm-fact` payload as un-sinkable (`-1`).
+// local
+func xaAirR3sdPinFact(stk any, um any) any {
+	if (stk == nil) {
+		return um
+	} else {
+		x := alHead(stk)
+		tl := alTail(stk)
+		if pairp(x) {
+			return xaAirR3sdPinFact(alCons(alHead(x), alCons(alTail(x), tl)), um)
+		} else if stringp(x) {
+			return xaAirR3sdPinFact(tl, alPut(um, x, -1))
+		} else if symbolp(x) {
+			return xaAirR3sdPinFact(tl, alPut(um, alStr(x), -1))
+		} else {
+			return xaAirR3sdPinFact(tl, um)
+		}
+	}
+}
+
+// Mark all operands of a pinned instruction (`h.refine`) as un-sinkable (`-1`) so defs never sink past it.
+// local
+func xaAirR3sdPinOps(ops any, um any) any {
+	if (ops == nil) {
+		return um
+	} else {
+		o := alHead(ops)
+		tg := xaAirVOpTag(o)
+		if alEq(tg, alSym("var")) {
+			return xaAirR3sdPinOps(alTail(ops), alPut(um, xaAirVOpArg1(o), -1))
+		} else if alEq(tg, alSym("imm-fact")) {
+			return xaAirR3sdPinOps(alTail(ops), xaAirR3sdPinFact([]any{xaAirVOpArg1(o)}, um))
+		} else {
+			return xaAirR3sdPinOps(alTail(ops), um)
+		}
+	}
+}
+
 // local
 func xaAirR3sdUinsts(iv []any, i int64, n int64, b int64, idom any, um any) any {
 	if (i >= n) {
 		return um
 	} else {
-		return xaAirR3sdUinsts(
-			iv,
-			alWrap((i + 1)),
-			n,
-			b,
-			idom,
-			xaAirR3sdMarkOps(xaAirInstArgs(alVecRef(iv, i)), b, idom, um),
-		)
+		ins := alVecRef(iv, i)
+		op := alStr(xaAirInstOp(ins))
+		info := xaAirOpInfo(op)
+		pinned := (alEqual(op, "h.refine") || ((!(info == nil)) && (!((nth(5, info) & 4) == 0))))
+		u1 := func() any { if alTruthy(pinned) { return xaAirR3sdPinOps(xaAirInstArgs(ins), um) }; return xaAirR3sdMarkOps(xaAirInstArgs(ins), b, idom, um) }()
+		return xaAirR3sdUinsts(iv, alWrap((i + 1)), n, b, idom, u1)
 	}
 }
 
@@ -1286,6 +1322,21 @@ func xaAirR3sdPass(rpo any, blocks []any, idom any, instTgts any, um any, frefs 
 				alTail(r),
 				alOr(chg, func() any { return bchg }),
 			)
+		}
+	}
+}
+
+// True when no block in `blocks[b..nb)` contains an arena/catch region op (prevents sinking across `h.arena.exit`).
+// local
+func xaAirR3sdNoRegBlks(blocks []any, b int64, nb int64) any {
+	if (b >= nb) {
+		return true
+	} else {
+		iv := xaAirBlkInsts(alVecRef(blocks, b))
+		if alTruthy(xaAirR2rlNoRegP(iv, 0, alLen(iv))) {
+			return xaAirR3sdNoRegBlks(blocks, alWrap((b + 1)), nb)
+		} else {
+			return nil
 		}
 	}
 }
@@ -1835,7 +1886,11 @@ func xaAirOptR2PostModLoop(fns any, acc any) any {
 
 func xaAirOptR3SinkDomFn(fn any) any {
 	if ((!alTruthy(xaAirOptLoopEnabledP(fn))) ||
-		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-export"))) {
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-export")) ||
+		alTruthy(func() any {
+			blks := xaAirFnBlocks(fn)
+			return (!(alTruthy(xaAirR3sdNoRegBlks(blks, 0, alLen(blks)))))
+		}())) {
 		return fn
 	} else {
 		return xaAirR3sdRounds(fn, 3)
@@ -6384,8 +6439,9 @@ func xaAirR3wgB0Ult(iv []any, i int64, n int64, b0 int64, dposM any, idom any, n
 						)
 					},
 				)
+				pfx := xaAirOptLicmSinkPfx(iv, 0, n)
 				return []any{
-					func() any { if (alTruthy(bDom) && alTruthy(lDom)) { return 0 }; return i }(),
+					func() any { if (alTruthy(bDom) && alTruthy(lDom)) { return pfx }; return i }(),
 					base,
 					lim,
 					lk,

@@ -2780,6 +2780,7 @@ func xaO2AttachF64abi(_ mod: Any?) -> Any? {
     }
 }
 
+/// --- -O2 Exact Multi-Value Producer Detector ---
 /// Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
 func xaO2MvLastExpr(_ xs: Any?) -> Any? {
     if xs.1 == nil {
@@ -2804,8 +2805,7 @@ func xaCaseIsDefHeadP(_ hd: Any?) -> Any? {
     }
 }
 
-/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-/// `t` default.
+/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`.
 func xaO2MvPushCond(_ cls: Any?, _ curfn: Any?, _ depth: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if cls == nil {
         return nil
@@ -2848,18 +2848,13 @@ func xaO2MvPushCase(_ cls: Any?, _ hasdef: Any?, _ curfn: Any?, _ depth: Any?, _
     }
 }
 
-/// Single-value return inference for undeclared callees: true when every tail
-/// leaf of the (transitively inlined) body yields exactly one value. Forms that
-/// may return several values (funcall, apply, nonlocal returns, ...) and
-/// unknown shapes fail closed.
 /// Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 func xaO2SingleRetOpaqueP(_ hn: Any?) -> Any? {
     let bn = xaBiName(hn)
     return (bn == "funcall" || bn == "apply" || bn == "catch-return" || bn == "return-val")
 }
 
-/// Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-/// declared arity or transitive body inspection with cycle guard.
+/// Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check.
 func xaO2SingleRetCallTarget(_ hn: Any?, _ checkArity: Any?, _ argc: Any?, _ stk: Any?, _ seen: Any?, _ tables: Any?) -> Any? {
     let frec = xaSbGetVal(hn, tables.0)
     let declared = xaSbGetVal(hn, nth(2, tables))
@@ -2886,8 +2881,7 @@ func xaO2SingleRetCallTarget(_ hn: Any?, _ checkArity: Any?, _ argc: Any?, _ stk
     }
 }
 
-/// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-/// body inspection with cycle guard.
+/// Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection.
 func xaO2SingleRetCall(_ hn: Any?, _ args: Any?, _ stk: Any?, _ seen: Any?, _ tables: Any?) -> Any? {
     return xaO2SingleRetCallTarget(hn, true, xaListLen(args), stk, seen, tables)
 }
@@ -2901,8 +2895,7 @@ func xaO2SingleRetPush(_ args: Any?, _ curfn: Any?, _ shad: Any?, _ stk: Any?) -
     }
 }
 
-/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-/// (failing closed on opaque ops).
+/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops).
 func xaO2SingleRetLoop(_ stk: Any?, _ seen: Any?, _ tables: Any?) -> Any? {
     if stk == nil {
         return true
@@ -3064,6 +3057,7 @@ func xaO2FunctionSingleRetP(_ callee: Any?, _ funs: Any?, _ globs: Any?, _ retcn
     }
 }
 
+/// === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
 /// Drop element at index `drop-i` from list `xs`.
 private func xaAirR1DropNth(_ xs: Any?, _ i: Int64, _ dropI: Int64, _ acc: Any?) -> Any? {
     if xs == nil {
@@ -3343,6 +3337,7 @@ func xaAirOptR1DedupPhiFn(_ fn: Any?) -> Any? {
     }
 }
 
+/// --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
 /// Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
 private func xaAirR1LhOpsOkP(_ `as`: Any?, _ pnm: Any?, _ hnm: Any?, _ okSlots: Any?) -> Any? {
     if `as` == nil {
@@ -3425,9 +3420,7 @@ private func xaAirR1LhCheckP(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ pnm: An
     }
 }
 
-/// Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
-/// cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
-/// use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
+/// Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only.
 private func xaAirR1LhArgCancellableP(_ arg: Any?, _ defM: Any?) -> Any? {
     if !(xaAirVOpTag(arg) == "var") {
         return nil
@@ -3599,8 +3592,7 @@ private func xaAirR1LhUnboxBargs(_ bargs: Any?, _ i: Int64, _ rmap: Any?, _ pmap
     }
 }
 
-/// Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
-/// so exit-only unboxing never bloats or runs inside a hot loop header.
+/// Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers.
 private func xaAirR1LhRwTasG(_ tas: Any?, _ hnm: Any?, _ rmap: Any?, _ pmap: Any?, _ defM: Any?, _ pfx: Any?, _ ei: Int64, _ isBr: Any?, _ vt: Any?, _ taken: Any?, _ blkidx: Any?, _ tb: Any?, _ nid: Int64, _ exAcc: Any?, _ tAcc: Any?, _ ebAcc: Any?) -> Any? {
     if tas == nil {
         return [reverse(tAcc), exAcc, taken, tb, nid, ebAcc]
@@ -3957,6 +3949,7 @@ func xaAirOptR1UnboxLhFn(_ fn: Any?) -> Any? {
     }
 }
 
+/// === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) ===
 private func xaAirR1Lca2(_ a: Int64, _ b: Int64, _ idom: Any?, _ nb: Int64) -> Int64 {
     if a == b {
         return a
@@ -4075,8 +4068,7 @@ private func xaAirR1LhSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ m: Any?) -
     }
 }
 
-/// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
-/// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+/// True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.
 private func xaAirR1SbrUserMovesP(_ insts: [Any], _ i: Int64, _ n: Int64, _ tb: Int64, _ dset: Any?, _ lm: Any?, _ vt: Any?) -> Any? {
     if i >= n {
         return nil
@@ -4097,8 +4089,7 @@ private func xaAirR1SbrUserMovesP(_ insts: [Any], _ i: Int64, _ n: Int64, _ tb: 
     }
 }
 
-/// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
-/// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
+/// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ nb: Int64, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
     if i < 0 {
         return [xaAirListToVec(kept), taken, sinkM, csubM, chg]
@@ -4315,8 +4306,8 @@ private func xaAirOptR1SinkBrOnce(_ fn: Any?) -> Any? {
     }
 }
 
-/// True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
-/// subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+/// === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+/// True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
 private func xaAirR1Lim56P(_ v: Any?, _ lenM: Any?, _ defM: Any?) -> Any? {
     return ((lenM.index(forKey: v) != nil) ||
         ({
@@ -4352,9 +4343,7 @@ private func xaAirR1Lim56P(_ v: Any?, _ lenM: Any?, _ defM: Any?) -> Any? {
         }()) != nil)
 }
 
-/// True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
-/// (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
-/// and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
+/// True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass).
 private func xaAirR1UaBlkOkP(_ blocks: [Any], _ nb: Int64, _ blk: [Any], _ b: Int64, _ dn: Any?, _ safeM: Any?, _ lenM: Any?, _ defM: Any?) -> Any? {
     if (safeM.index(forKey: b) != nil) {
         return true
@@ -4479,8 +4468,7 @@ private func xaAirR1UaAllOkP(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ dn: Any
     }
 }
 
-/// Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
-/// and `b` ends with `(br (l.ult dn lim56) T F)`.
+/// Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`.
 private func xaAirR1UaRwBlk(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: Any?, _ predCnt: Any?, _ idom: Any?, _ lenM: Any?, _ defM: Any?, _ swM: Any?) -> Any? {
     let blk = blocks[b]
     let insts = xaAirBlkInsts(blk)
@@ -4650,6 +4638,7 @@ func xaAirOptR1SinkBrFn(_ fn: Any?) -> Any? {
     }
 }
 
+/// === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) ===
 private func xaAirR1UtOkInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ v: Any?, _ s: Any?, _ b: Int64, _ db: Int64, _ idom: Any?, _ nb: Int64) -> Any? {
     if i >= n {
         return true
@@ -4898,6 +4887,7 @@ func xaAirOptR1UntagUseFn(_ fn: Any?) -> Any? {
     }
 }
 
+/// === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
 /// Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
 private func xaAirR1L2MatchLd2At(_ insts: [Any], _ off: Int64, _ pnm: Any?) -> Any? {
     if Int64(insts.count) < (off + 2) {
@@ -5090,9 +5080,7 @@ private func xaAirR1L2PlainBlkP(_ blk: Any?, _ instTgts: Any?) -> Any? {
         !(instTgts.index(forKey: String(xaAirBlkName(blk))) != nil))
 }
 
-/// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-/// neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
-/// `B2`/`B3` lie strictly in blocks dominated by `B3`).
+/// Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses).
 private func xaAirR1L2Find(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ blkidx: Any?, _ idom: Any?, _ predsM: Any?, _ instTgts: Any?, _ lenM: Any?, _ vdb: Any?) -> Any? {
     if b >= nb {
         return nil
