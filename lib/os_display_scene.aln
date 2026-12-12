@@ -86,7 +86,7 @@
     (cat code ": " detail))
 
   ;; Shared typed Result error helpers (shrinks repeated inline cat/Err call sites in Wasm32).
-  (def e-comp () -> (res/Result (vec any) str) (res/Err "ERR_COMPOSITOR: invalid"))
+  (def (e-comp a) () -> (res/Result a str) (res/Err "ERR_COMPOSITOR: invalid"))
 
   ;; Map lookup with a default.
   (def- get-or ((m (map i64 i64)) (k i64) (d i64)) -> i64
@@ -410,7 +410,7 @@
                                        (vec-ref rs (fx+ i 2))) (vec-ref rs (fx+ i 3))))))
 
   ;; True when each flattened rectangle of rs from i has fixnum coordinates inside (sx, sy, sw, sh).
-  (def- rects-in-p ((rs (vec any)) (n i64) (i i64) (sx i64) (sy i64) (sw i64) (sh i64)) -> bool
+  (def- rects-in-p ((rs (vec i64)) (n i64) (i i64) (sx i64) (sy i64) (sw i64) (sh i64)) -> bool
     (or (fx>= i n)
         (let ((x (vec-ref rs i)) (y (vec-ref rs (fx+ i 1)))
               (w (vec-ref rs (fx+ i 2))) (h (vec-ref rs (fx+ i 3))))
