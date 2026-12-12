@@ -50,9 +50,11 @@
   (let ((p (locate tool)))
     (if (equal p "") (error (cat "[SKIP] graphnet bench: " tool " not found")) p)))
 
-;; Keep only the first line of a compiler or interpreter version banner.
+;; Keep only the first line of a compiler or interpreter version banner without build suffixes.
 (def- version ((bin str) (opt str)) -> str !exec
-  (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+  (let* ((ln (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Build independent rivals offline; cap Go build parallelism and keep caches in scratch.
 (def- compiled ((name str) (tool str) (src str) (dir str)) -> (list Arm) (!io !fs-ro !exec)
@@ -86,8 +88,8 @@
       (compiled "c" (let ((env-cc (sh/getenv-or "ALIEN_CC" ""))) (if (not (equal env-cc "")) env-cc "gcc")) (cat src "/baseline.c") dir)
       (compiled "rust" "rustc" (cat src "/baseline.rs") dir)
       (compiled "go" "go" (cat src "/baseline.go") dir)
-      (interpreted "node" (sh/getenv-or "GRAPHNET_NODE" "/usr/bin/node") (list (cat src "/baseline.js")))
-      (interpreted "python" (sh/getenv-or "GRAPHNET_PYTHON" "/usr/bin/python3") (list "-I" (cat src "/baseline.py"))))))
+      (interpreted "node" (sh/getenv-or "GRAPHNET_NODE" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node")) (list (cat src "/baseline.js")))
+      (interpreted "python" (sh/getenv-or "GRAPHNET_PYTHON" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3")) (list "-I" (cat src "/baseline.py"))))))
 
 ;; Leave timeout and affinity setup outside the wait4 measurement.
 (def- pinned ((cpu str) (argv (list str)) (alloc bool)) -> (list str)

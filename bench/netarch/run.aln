@@ -41,9 +41,11 @@
   (let ((p (locate tool)))
     (if (equal p "") (error (cat "[SKIP] netarch bench: " tool " not found")) p)))
 
-;; Cap optional tool banners at one line without embedding installation paths.
+;; Cap optional tool banners at one line without installation paths or build suffixes.
 (def- version ((bin str) (opt str)) -> str !exec
-  (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+  (let* ((ln (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Build the native comparators offline using system libraries and an isolated Go cache.
 (def- compiled ((name str) (tool str) (src str) (dir str)) -> (list Arm) (!io !fs-ro !exec)
@@ -76,8 +78,8 @@
             (list (make-arm "alien" (list native) "-O2 --strict-types" t))
             (compiled "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/baseline.c") dir)
             (compiled "go" "go" (cat src "/baseline.go") dir)
-            (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")))
-            (interpreted "python" "/usr/bin/python3" (list "-I" (cat src "/baseline.py"))))))
+            (interpreted "node" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node") (list (cat src "/baseline.js")))
+            (interpreted "python" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3") (list "-I" (cat src "/baseline.py"))))))
 
 ;; Leave timeouts and affinity setup outside the wait4 measurement.
 (def- pinned ((cpu str) (argv (list str)) (alloc bool)) -> (list str)
