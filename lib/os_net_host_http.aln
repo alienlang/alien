@@ -628,32 +628,90 @@
       (if (or (not is-https) (null pins))
         (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen
                           (abi/NetErrClean) "ERR_PERM")
-        (match (qh/os-net-quic-host-execute-h3-with-io
-                 peer-ip port (url/parsedurl-host pu) method req-path hdrs body tls-mode
-                 allow-q family timeout-ms auth-tx auth-close pins kex-pol seed
-                 (hs/hostloopstate-quic-port hst) (hs/hostloopstate-quic-udp-fn hst))
+        ;; Perform QUIC+TLS handshake first, commit broker S6 admission BEFORE sending the HTTP/3 request,
+        ;; and only then transmit on the verified session (reporting NetErrIndeterminate on post-TX loss).
+        (match (qh/os-net-quic-host-handshake-h3
+                 peer-ip port (url/parsedurl-host pu) tls-mode allow-q family timeout-ms auth-tx
+                 pins kex-pol seed (hs/hostloopstate-quic-port hst) (hs/hostloopstate-quic-udp-fn hst))
           ((res/Err e)
            (let ((nres (if (or (equal e "ERR_PERM") (equal e "ERR_NOSYS")
                                (equal e "ERR_ARG") (equal e "ERR_RIGHTS"))
                          (abi/NetErrClean) (abi/NetErrReset))))
              (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen nres e)))
-          ((res/Ok qresp)
-           (let* ((alpn-ok (if (equal (qh/quich3hostresp-alpn qresp) (qh/QUIC-H3-ALPN)) 1 0))
+          ((res/Ok ses)
+           (let* ((alpn-ok (if (equal (qh/quich3session-alpn ses) (qh/QUIC-H3-ALPN)) 1 0))
                   (s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen
-                                                 (qh/quich3hostresp-tls-ver qresp)
-                                                 (qh/quich3hostresp-chain-ok qresp)
-                                                 (qh/quich3hostresp-san-ok qresp)
-                                                 (qh/quich3hostresp-pin-ok qresp)
-                                                 (qh/quich3hostresp-kex-hybrid qresp)
+                                                 (qh/quich3session-tls-ver ses)
+                                                 (qh/quich3session-chain-ok ses)
+                                                 (qh/quich3session-san-ok ses)
+                                                 (qh/quich3session-pin-ok ses)
+                                                 (qh/quich3session-kex-hybrid ses)
                                                  alpn-ok
-                                                 (qh/quich3hostresp-resumed qresp)
-                                                 (qh/quich3hostresp-key-ok qresp))))
+                                                 (qh/quich3session-resumed ses)
+                                                 (qh/quich3session-key-ok ses))))
              (if (not (pipe/piperesult-ok s6))
-               (let ((hst-r (retire-conn-in-host
-                              (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
-                 (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
-               (host-finish-h3-resp (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
-                                    dom-id op-id handle handle-gen conn-id hop timeout-ms qresp))))))))
+               (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                      (hst-r (retire-conn-in-host
+                               (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
+                 (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean) (pipe/piperesult-code s6)))
+               (let* ((p-s6 (pipe/piperesult-pipe s6))
+                      (eff-to (if (fx> timeout-ms 0) timeout-ms 5000)))
+                 ;; Pre-build exact immutable RFC 9114 QPACK HEADERS frame for S8 framing reserve+claim,
+                 ;; and reserve+claim body separately for S8 payload ledger; always retire tickets on every exit.
+                 (match (qh/os-net-quic-host-build-h3-head-unit ses method req-path hdrs)
+                   ((res/Err e)
+                    (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                           (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst p-s6) conn-id)))
+                      (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean) e)))
+                   ((res/Ok frm-unit)
+                    (let ((rsv-f (pipe/net-s8-tx-reserve p-s6 conn-id t frm-unit)))
+                      (if (not (pipe/piperesult-ok rsv-f))
+                        (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                               (hst-r (retire-conn-in-host
+                                        (hs/os-net-host-loop-with-pipe hst (pipe/piperesult-pipe rsv-f)) conn-id)))
+                          (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean) (pipe/piperesult-code rsv-f)))
+                        (let* ((tid-f (pipe/piperesult-ticket-id rsv-f))
+                               (clm-f (pipe/net-s8-htx-claim (pipe/piperesult-pipe rsv-f) conn-id tid-f)))
+                          (if (not (pipe/piperesult-ok clm-f))
+                            (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                                   (p-cln (pipe/net-s8-tx-retire (pipe/piperesult-pipe clm-f) conn-id tid-f))
+                                   (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst p-cln) conn-id)))
+                              (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean)
+                                                (pipe/piperesult-code clm-f)))
+                            (let* ((p-f (pipe/piperesult-pipe clm-f))
+                                   (has-b (fx> (len body) 0))
+                                   (rsv-b (if has-b (pipe/net-s8-tx-reserve p-f conn-id nil body) nil))
+                                   (b-ok (or (not has-b) (pipe/piperesult-ok rsv-b))))
+                              (if (not b-ok)
+                                (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                                       (p-cln (pipe/net-s8-tx-retire (pipe/piperesult-pipe rsv-b) conn-id tid-f))
+                                       (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst p-cln) conn-id)))
+                                  (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean)
+                                                    (pipe/piperesult-code rsv-b)))
+                                (let* ((tid-b (if has-b (pipe/piperesult-ticket-id rsv-b) -1))
+                                       (clm-b (if has-b (pipe/net-s8-htx-claim (pipe/piperesult-pipe rsv-b) conn-id tid-b) nil))
+                                       (c-ok (or (not has-b) (pipe/piperesult-ok clm-b))))
+                                  (if (not c-ok)
+                                    (let* ((_sc (qh/os-net-quic-host-scrub-session ses))
+                                           (p-c1 (pipe/net-s8-tx-retire (pipe/piperesult-pipe clm-b) conn-id tid-f))
+                                           (p-c2 (pipe/net-s8-tx-retire p-c1 conn-id tid-b))
+                                           (hst-r (retire-conn-in-host (hs/os-net-host-loop-with-pipe hst p-c2) conn-id)))
+                                      (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrClean)
+                                                        (pipe/piperesult-code clm-b)))
+                                    (let ((p-clm (if has-b (pipe/piperesult-pipe clm-b) p-f)))
+                                      (match (qh/os-net-quic-host-send-h3-on-conn
+                                               ses auth-tx auth-close method req-path hdrs body eff-to)
+                                        ((res/Err e)
+                                         (let* ((p-r1 (pipe/net-s8-tx-retire p-clm conn-id tid-f))
+                                                (p-r2 (if has-b (pipe/net-s8-tx-retire p-r1 conn-id tid-b) p-r1))
+                                                (hst-clm (hs/os-net-host-loop-with-pipe hst p-r2)))
+                                           (publish-term-err (retire-conn-in-host hst-clm conn-id) dom-id handle handle-gen
+                                                             (abi/NetErrIndeterminate) e)))
+                                        ((res/Ok qresp)
+                                         (let* ((p-r1 (pipe/net-s8-tx-retire p-clm conn-id tid-f))
+                                                (p-r2 (if has-b (pipe/net-s8-tx-retire p-r1 conn-id tid-b) p-r1))
+                                                (hst-ret (hs/os-net-host-loop-with-pipe hst p-r2)))
+                                           (host-finish-h3-resp hst-ret dom-id op-id handle handle-gen conn-id hop timeout-ms qresp)))))))))))))))))))))))
 
   ;; Adjust per-domain buffer pool reservation by delta bytes (positive to reserve, negative to release).
   (def- h2-adjust-dom-pool ((hst hs/HostLoopState) (handle i64) (delta i64)) -> hs/HostLoopState
@@ -724,7 +782,7 @@
            (cond
              ((null st)
               (let ((_cl (th/os-net-tls-close h1))) (res/Err (cons p1 (abi/net-err-proto)))))
-             ((not (fx= (h2/h2stream-rst-err st) 0))
+             ((or (h2/h2stream-was-reset st) (not (fx= (h2/h2stream-rst-err st) 0)))
               (let ((_cl (th/os-net-tls-close h1))) (res/Err (cons p1 (abi/net-err-reset)))))
              ((h2/h2stream-end-stream-recv st)
               (let* ((dr (h2/os-net-h2-consume-stream-body conn1 sid))

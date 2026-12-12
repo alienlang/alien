@@ -997,13 +997,13 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - `os-net-policy-validate` (`aosn1_demo_t2h`): **529.72 ns** p50 (`581.70 ns` p99).
     - `os-net-http1-resp-feed` (200 OK head + body): **893.27 ns** p50 (`950.36 ns` p99).
     - Comparative AlienNet v3 suites (all 5/5 ranked pairs **100% #1**; [`bench/os_net/results.json`](../bench/os_net/results.json), [Suite README](../bench/os_net/README.md)):
-      - Userspace dual-stack TCP/IPv6 ring **1.90M seg/s** (`0.371 us` p50, **2,209.9 MiB/s** at 1,220 B; loopback **2.25M msg/s**, **2,614.5 MiB/s**).
-      - Matched HTTP/1.1 12-header allocating codec **569.6k ops/s** (`1.512 us` p50, **10.11x** faster than Go `net/http` `56.3k ops/s` / `13.63 us`).
-      - Matched HTTP/1.1 12-header zero-alloc response span parser **1.85M ops/s** (`0.410 us` p50, **1.24x** faster than C11 `llhttp` `1.50M ops/s` / `0.611 us`, ASCII-only non-chunked strict validation).
-      - Matched HTTP/2 12-header HPACK Huffman + 16 KiB DATA frame **236.2k ops/s** (**3,690.5 MiB/s**, `3.695 us` p50, **1.37x** faster than inline C11 `nghttp2` `171.8k ops/s` / `2,684.9 MiB/s` / `5.650 us`).
-      - Pure HTTP/3 + QPACK **435.8k ops/s** (**6,809.4 MiB/s**, **1.60x** faster than C11 `ls-qpack` `272.9k` / `4,263.8 MiB/s`).
-      - Matched 16 KiB TLS 1.3 record seal-only **6,993.2 MiB/s** (`2.033 us` p50, **1.37x** faster than OpenSSL 3.5 BIO `5,095.5 MiB/s` / `2.844 us`; wrapper `0.080 us`) and bidirectional 16 KiB seal+open **3,208.0 MiB/s** (`4.506 us` p50, **1.39x** faster than OpenSSL 3.5 BIO `2,306.1 MiB/s` / `6.900 us`).
-      - Live pure sans-I/O QUIC v1 1-RTT 1,200 B payload client-seal + advancing PN + AES-128-ECB HP apply/remove + server-open (`acr_quic_sansio` cached per-epoch `Qso1RttKeys` `SecretSlot`) **1.01M ops/s** (**1,159.3 MiB/s**, `0.901 us` p50); `T2-quic-h3` `11.83 MiB` stripped; `T3-Wasm` + JS bridge bundles **160.6-168.0 KiB** gzipped.
+      - Userspace dual-stack TCP/IPv6 ring **2.39M seg/s** (`0.351 us` p50, **2,782.1 MiB/s** at 1,220 B; loopback **2.43M msg/s**, **2,827.0 MiB/s**).
+      - Matched HTTP/1.1 12-header allocating codec **602.4k ops/s** (`1.493 us` p50, **7.82x** faster than Go `net/http` `77.0k ops/s` / `9.58 us`).
+      - Matched HTTP/1.1 12-header zero-alloc response span parser **2.20M ops/s** (`0.410 us` p50, **1.64x** faster than C11 `llhttp` `1.34M ops/s` / `0.681 us`, ASCII-only non-chunked strict validation).
+      - Matched HTTP/2 12-header HPACK Huffman + 16 KiB DATA frame **249.7k ops/s** (**3,901.2 MiB/s**, `3.886 us` p50, **1.22x** faster than inline C11 `nghttp2` `204.1k ops/s` / `3,188.3 MiB/s` / `4.757 us`).
+      - Pure HTTP/3 + QPACK **321.0k ops/s** (**5,015.4 MiB/s**, **1.05x** faster than C11 `ls-qpack` `306.3k` / `4,785.8 MiB/s`).
+      - Matched 16 KiB TLS 1.3 record seal-only **7,155.8 MiB/s** (`2.043 us` p50, **1.35x** faster than OpenSSL 3.5 BIO `5,313.9 MiB/s` / `2.834 us`; wrapper `0.060 us`) and bidirectional 16 KiB seal+open **3,093.5 MiB/s** (`4.678 us` p50, **1.14x** faster than OpenSSL 3.5 BIO `2,716.4 MiB/s` / `5.599 us`).
+      - Live pure sans-I/O QUIC v1 1-RTT 1,200 B payload client-seal + advancing PN + AES-128-ECB HP apply/remove + server-open (`acr_quic_sansio` cached per-epoch `Qso1RttKeys` `SecretSlot`) **1.32M ops/s** (**1,509.7 MiB/s**, `0.701 us` p50); `T2-quic-h3` `12.57 MiB` stripped; `T3-Wasm` + JS bridge bundles **147.6-153.9 KiB** gzipped.
     - `net-broker-admit` (`S0..S1` request and name-gate admission): **1.66 us** p50 (`1.88 us` p99).
     - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,051.5 KiB` `.text` / `527.2 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
     - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
