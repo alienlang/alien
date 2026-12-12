@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -61,7 +61,6 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
-func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1713,41 +1712,6 @@ func xaAirRaWDenseLen(vregs any, i any, n any, hi any) any {
 		} else {
 			return -1
 		}
-	}
-}
-
-// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
-// local
-// !unique: wm: !i64-vec, -> !i64-vec
-func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
-	if (i >= n) {
-		return wm
-	} else {
-		vr := alVecRef(vregs, i)
-		vid := alVecRef(vr, 0)
-		nm := alVecRef(vr, 1)
-		return xaAirRaWvDepriPwf(
-			vregs,
-			alWrap((i + 1)),
-			n,
-			func() any {
-				if (stringp(nm) &&
-					(alLen(nm) >= 4) &&
-					alTruthy(stringEqAt(nm, 0, "pwf_")) &&
-					numberp(vid) &&
-					(vid >= 0) &&
-					(vid < alLen(wm))) {
-					cur := alVecRef(wm, vid)
-					return i64VecSet(
-						wm,
-						vid,
-						func() any { if (cur > 8) { return alShr(cur, 3) }; return func() any { if (cur > 0) { return 1 }; return 0 }() }(),
-					)
-				} else {
-					return wm
-				}
-			}(),
-		)
 	}
 }
 

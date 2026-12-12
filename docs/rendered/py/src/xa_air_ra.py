@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 302 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 303 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4049,6 +4049,29 @@ def xa_air_ra_density_len(w: int, rlen: int) -> int:
         return 0
     else:
         return al_wrap((al_wrap((w * 1024)) // (al_wrap((16 + rlen)) if (rlen > 0) else 16)))
+
+# Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+# !unique: wm: !i64-vec, -> !i64-vec
+def xa_air_ra_wv_depri_pwf(vregs, i: int, n: int, wm: list[int]) -> list[int]:
+    if (i >= n):
+        return wm
+    else:
+        vr = al_vec_ref(vregs, i)
+        vid = vr[0]
+        nm = vr[1]
+        return xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, (
+            (
+                lambda cur:
+                    i64_vec_set(wm, vid, ((cur >> 3) if (cur > 8) else (1 if (cur > 0) else 0)))
+            )(al_vec_ref(wm, vid))
+            if (stringp(nm) and
+                (al_len(nm) >= 4) and
+                al_truthy(string_eq_at(nm, 0, "pwf_")) and
+                numberp(vid) and
+                (vid >= 0) and
+                (vid < al_len(wm)))
+            else wm
+        ))
 
 # Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
 # too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.

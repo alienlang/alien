@@ -3508,32 +3508,63 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Emit catch-handler landing-pad prologue: restore callee-saved roots from the counted frame
-/// and receive single- or multi-value caught payloads while clearing the MV marker.
+/// Emit catch-handler landing-pad prologue: restore callee-saved roots, scrub non-payload caller-saved regs
+/// (TC catch pointers and dead thrower regs), and receive caught payloads while clearing the MV marker.
 [[nodiscard]] AlVal xa_be_x64_emit_handler_entry(auto blk, auto ctx, auto st) {
   const auto fr = al_at_c<4>(ctx);
   const auto loc_map = al_at_c<2>(ctx);
   const auto vmap = al_at_c<3>(ctx);
   const auto params = xa_air_blk_params(blk);
   const auto np = xa_list_len(params);
-  const auto st1 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), int64_t{0}, st);
+  const auto st0 = xa_be_x64_restore_roots_counted(xa_be_x64_fr_saved_roots(fr), int64_t{0}, st);
+  const auto st1 = xa_be_x64_emit_seq(
+    sexp(
+      sexp(int64_t{163}, int64_t{6}, int64_t{6}),
+      sexp(int64_t{163}, int64_t{7}, int64_t{7}),
+      sexp(int64_t{163}, int64_t{9}, int64_t{9}),
+      sexp(int64_t{163}, int64_t{10}, int64_t{10})
+    ),
+    st0
+  );
   if (np == int64_t{0}) {
-    return xa_be_x64_emit(al_list(int64_t{150}, int64_t{224}, int64_t{0}), st1);
+    return xa_be_x64_emit_seq(
+      sexp(
+        sexp(int64_t{163}, int64_t{1}, int64_t{1}),
+        sexp(int64_t{163}, int64_t{2}, int64_t{2}),
+        sexp(int64_t{163}, int64_t{8}, int64_t{8}),
+        sexp(int64_t{150}, int64_t{224}, int64_t{0})
+      ),
+      st1
+    );
   } else if (np == int64_t{1}) {
     const auto p0 = al_head(params);
     const auto pname = xa_air_v_param_name(p0);
     const auto live0 = xa_be_x64_vname_live_p(pname, vmap, xa_be_x64_fr_live_m(fr));
-    const auto st2 = al_if(al_truthy(live0), [&]() { return xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), int64_t{0}, st1); }, [&]() { return st1; });
+    const auto st1b = xa_be_x64_emit_seq(
+      sexp(
+        sexp(int64_t{163}, int64_t{1}, int64_t{1}),
+        sexp(int64_t{163}, int64_t{2}, int64_t{2}),
+        sexp(int64_t{163}, int64_t{8}, int64_t{8})
+      ),
+      st1
+    );
+    const auto st2 = al_if(al_truthy(live0), [&]() { return xa_be_x64_store_gpr(xa_be_x64_vreg_loc(pname, loc_map, vmap, fr), int64_t{0}, st1b); }, [&]() { return st1b; });
     return xa_be_x64_emit(al_list(int64_t{150}, int64_t{224}, int64_t{0}), st2);
   } else {
     const auto hp = xa_be_x64_collect_handler_params(params, loc_map, vmap, fr, nullptr, nullptr, nullptr);
-    return xa_be_x64_emit_mv_gpr_recv_core(
+    const auto st2 = xa_be_x64_emit_mv_gpr_recv_core(
       al_nth(int64_t{0}, hp),
       al_nth(int64_t{1}, hp),
       al_nth(int64_t{2}, hp),
       fr,
       nullptr,
       st1
+    );
+    return xa_be_x64_scrub_unused_mv_regs(
+      al_nth(int64_t{1}, hp),
+      al_nth(int64_t{2}, hp),
+      int64_t{0},
+      st2
     );
   }
 }

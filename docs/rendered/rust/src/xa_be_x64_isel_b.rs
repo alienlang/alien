@@ -109,28 +109,31 @@ pub fn xa_be_x64_emit_catch_enter(args: Val, blk_lbl_map: Val, bmap: Val, st: Va
     let le_r = xa_be_x64_new_lbl(".Lcte_", tail(lp_r));
     let lerr = head(le_r);
     let __th_1 = tail(le_r);
-    let __th_2 = xa_be_x64_emit(vec![70, 1, 208], __th_1);
-    let __th_3 = xa_be_x64_emit(vec![10, 1, 0], __th_2);
+    let __th_2 = xa_be_x64_emit(vec![70, 10, 208], __th_1);
+    let __th_3 = xa_be_x64_emit(vec![10, 10, 0], __th_2);
     let __th_4 = xa_be_x64_emit(vec![5, "e", lzer], __th_3);
-    let __th_5 = xa_be_x64_emit(vec![14, 2, 1, 32], __th_4);
+    let __th_5 = xa_be_x64_emit(vec![14, 11, 10, 32], __th_4);
     let __th_6 = xa_be_x64_emit(vec![70, 0, 0], __th_5);
     let __th_7 = xa_be_x64_emit(vec![11, 0, 63392], __th_6);
-    let __th_8 = xa_be_x64_emit(vec![22, 2, 0], __th_7);
+    let __th_8 = xa_be_x64_emit(vec![22, 11, 0], __th_7);
     let __th_9 = xa_be_x64_emit(vec![5, "ae", lerr], __th_8);
     let __th_10 = xa_be_x64_emit_cold(vec![0, lerr], __th_9);
     let __th_11 = xa_be_x64_emit_cold(vec![9, "rt_err_catch_depth"], __th_10);
     let __th_12 = xa_be_x64_emit_cold(vec![75], __th_11);
     let __th_13 = xa_be_x64_emit(vec![7, lpush], __th_12);
     let __th_14 = xa_be_x64_emit(vec![0, lzer], __th_13);
-    let __th_15 = xa_be_x64_emit(vec![70, 2, 0], __th_14);
-    let __th_16 = xa_be_x64_emit(vec![11, 2, 8704], __th_15);
+    let __th_15 = xa_be_x64_emit(vec![70, 11, 0], __th_14);
+    let __th_16 = xa_be_x64_emit(vec![11, 11, 8704], __th_15);
     let __th_17 = xa_be_x64_emit(vec![0, lpush], __th_16);
-    let __th_18 = xa_be_x64_emit(vec![3, 2, 0, 1], __th_17);
-    let __th_19 = xa_be_x64_emit(vec![3, 2, 8, 5], __th_18);
-    let __th_20 = xa_be_x64_emit(vec![3, 2, 16, 4], __th_19);
+    let __th_18 = xa_be_x64_emit(vec![3, 11, 0, 10], __th_17);
+    let __th_19 = xa_be_x64_emit(vec![3, 11, 8, 5], __th_18);
+    let __th_20 = xa_be_x64_emit(vec![3, 11, 16, 4], __th_19);
     let __th_21 = xa_be_x64_emit(vec![15, 0, hlbl], __th_20);
-    let __th_22 = xa_be_x64_emit(vec![3, 2, 24, 0], __th_21);
-    xa_be_x64_emit(vec![71, 208, 2], __th_22)
+    let __th_22 = xa_be_x64_emit(vec![3, 11, 24, 0], __th_21);
+    let __th_23 = xa_be_x64_emit(vec![71, 208, 11], __th_22);
+    let __th_24 = xa_be_x64_emit(vec![163, 0, 0], __th_23);
+    let __th_25 = xa_be_x64_emit(vec![163, 10, 10], __th_24);
+    xa_be_x64_emit(vec![163, 11, 11], __th_25)
 }
 
 /// Lower l.clz via `bsr` + `xor 63` with an explicit zero branch returning 64 (baseline x86-64, no LZCNT required).

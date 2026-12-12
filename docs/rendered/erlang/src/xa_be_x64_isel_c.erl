@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_wide_ty_p/1, xa_be_x64_wide_ops_p/2, xa_be_x64_wide_params_p/1, xa_be_x64_wide_tys_p/1, xa_be_x64_wide_dsts_p/1, xa_be_x64_call_op_p/1, xa_be_x64_wide_abi_site/1, xa_be_x64_wide_abi_blks/4, xa_be_x64_wide_abi_insts/4, xa_be_x64_cas64_p/1, xa_be_x64_emit_cas64_core/10, xa_be_x64_lower_inst/5, xa_be_x64_lower_inst_op/8, xa_be_x64_sys_num/1, xa_be_x64_lower_inst_op_lr/19, xa_be_x64_lower_inst_op_lb/19, xa_be_x64_lower_inst_op_lc/19, xa_be_x64_lower_inst_op_lf/19, xa_be_x64_lower_inst_op_lm/19, xa_be_x64_lower_inst_op_lx/19, xa_be_x64_lower_inst_op_lz/19, xa_be_x64_lower_inst_op_lu/19, xa_be_x64_emit_divrem_signed/5, xa_be_x64_lower_inst_op_lp/19, xa_be_x64_lower_inst_op_ln/19, xa_be_x64_lower_inst_op_lt/19, xa_be_x64_lower_inst_op_ls/19, xa_be_x64_lower_inst_op_la/19, xa_be_x64_lower_inst_op_ll/19, xa_be_x64_lower_inst_op_v/19, xa_be_x64_lower_inst_op_h/19, xa_be_x64_lower_call_op/11]).
+-export([xa_be_x64_wide_ty_p/1, xa_be_x64_wide_ops_p/2, xa_be_x64_wide_params_p/1, xa_be_x64_wide_tys_p/1, xa_be_x64_wide_dsts_p/1, xa_be_x64_call_op_p/1, xa_be_x64_wide_abi_site/1, xa_be_x64_wide_abi_blks/4, xa_be_x64_wide_abi_insts/4, xa_be_x64_cas64_p/1, xa_be_x64_emit_cas64_core/10, xa_be_x64_lower_inst/5, xa_be_x64_lower_inst_op/8, xa_be_x64_sys_num/1, xa_be_x64_lower_inst_op_lr/19, xa_be_x64_lower_inst_op_lb/19, xa_be_x64_lower_inst_op_lc/19, xa_be_x64_lower_inst_op_lf/19, xa_be_x64_lower_inst_op_lm/19, xa_be_x64_lower_inst_op_lx/19, xa_be_x64_lower_inst_op_lz/19, xa_be_x64_lower_inst_op_lu/19, xa_be_x64_emit_divrem_signed/5, xa_be_x64_lower_inst_op_lp/19, xa_be_x64_lower_inst_op_ln/19, xa_be_x64_lower_inst_op_lt/19, xa_be_x64_lower_inst_op_ls/19, xa_be_x64_lower_inst_op_la/19, xa_be_x64_lower_inst_op_ll/19, xa_be_x64_lower_inst_op_v/19, xa_be_x64_lower_inst_op_h/19, xa_be_x64_scrub_unused_mv_regs/4, xa_be_x64_lower_call_op/11]).
 
 %% Whether an AIR type is a vector wider than 16 bytes (a 256-bit AVX value).
 xa_be_x64_wide_ty_p(Ty) ->
@@ -2507,7 +2507,8 @@ xa_be_x64_lower_inst_op_h(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, 
                                     true -> _Th1 = St,
                                     _Th2 = xa_be_x64_emit([70, 11, 208], _Th1),
                                     _Th3 = xa_be_x64_emit([2, 11, 11, 0], _Th2),
-                                    xa_be_x64_emit([71, 208, 11], _Th3);
+                                    _Th4 = xa_be_x64_emit([71, 208, 11], _Th3),
+                                    xa_be_x64_emit([163, 11, 11], _Th4);
                                     false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
                                 end
                             end
@@ -2516,6 +2517,38 @@ xa_be_x64_lower_inst_op_h(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts, 
                 end
             end
         end
+    end.
+
+%% Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+xa_be_x64_scrub_unused_mv_regs(Xlocs, Lives, Mask, St) ->
+    case (Xlocs =:= nil orelse Xlocs =:= []) of
+        true ->
+            St1 = case ((Mask band 2) =:= 0) of
+                true -> xa_be_x64_emit([163, 1, 1], St);
+                false -> St
+            end,
+            St2 = case ((Mask band 4) =:= 0) of
+                true -> xa_be_x64_emit([163, 2, 2], St1);
+                false -> St1
+            end,
+            case ((Mask band 256) =:= 0) of
+                true -> xa_be_x64_emit([163, 8, 8], St2);
+                false -> St2
+            end;
+        false ->
+            G = case al_truthy(al_car(Lives)) of
+                true -> xa_be_x64_op_gpr_id(al_car(Xlocs));
+                false -> -1
+            end,
+            xa_be_x64_scrub_unused_mv_regs(
+                al_cdr(Xlocs),
+                al_cdr(Lives),
+                case (G >= 0) of
+                    true -> (Mask bor al_wrap((1 bsl (G band 63))));
+                    false -> Mask
+                end,
+                St
+            )
     end.
 
 %% `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` (argument setup, call, results; see
