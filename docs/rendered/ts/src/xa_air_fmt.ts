@@ -4328,6 +4328,7 @@ function xaAirR2jFind(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx:
         const tps = xaAirBlkParams(tblk);
         if ((al_truthy(xaAirVHasAttrP(tat, "handler")) ||
           al_truthy(xaAirVHasAttrP(tat, "loop-header")) ||
+          al_truthy(xaAirOptLScStartsPinnedP(xaAirBlkInsts(tblk))) ||
           ((maxBi >= 0n) && (al_len(xaAirBlkInsts(tblk)) > maxBi)) ||
           (!(xaListLen(tps) === xaListLen(nth(2n, bref)))) ||
           (!(al_truthy(xaAirR2NoFrefsP(mapKeys(xaAirOptLoopDset(tps, new Map())), frefs)))))) {
@@ -4408,6 +4409,7 @@ function xaAirR2rlPureInstsP(insts: readonly unknown[], i: bigint, n: bigint): u
   } else {
     const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
     if ((al_truthy(xaAirVAnyCallOpP(op)) ||
+      al_equal(op, "h.refine") ||
       al_equal(op, "l.alloc") ||
       al_equal(op, "l.alloc.clo") ||
       al_equal(op, "h.arena.enter") ||

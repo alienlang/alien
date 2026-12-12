@@ -3876,6 +3876,7 @@ def xa_air_r2j_find(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt, inst_t
                 tps = xa_air_blk_params(tblk)
                 if (al_truthy(xa_air_v_has_attr_p(tat, "handler")) or
                     al_truthy(xa_air_v_has_attr_p(tat, "loop-header")) or
+                    al_truthy(xa_air_opt_l_sc_starts_pinned_p(xa_air_blk_insts(tblk))) or
                     ((max_bi >= 0) and (al_len(xa_air_blk_insts(tblk)) > max_bi)) or
                     (not al_num_eq(xa_list_len(tps), xa_list_len(nth(2, bref)))) or
                     (not al_truthy(xa_air_r2_no_frefs_p(map_keys(xa_air_opt_loop_dset(tps, {})), frefs)))):
@@ -3947,6 +3948,7 @@ def xa_air_r2rl_pure_insts_p(insts: list[Any], i: int, n: int):
     else:
         op = str(xa_air_inst_op(al_vec_ref(insts, i)))
         if (al_truthy(xa_air_v_any_call_op_p(op)) or
+            al_equal(op, "h.refine") or
             al_equal(op, "l.alloc") or
             al_equal(op, "l.alloc.clo") or
             al_equal(op, "h.arena.enter") or

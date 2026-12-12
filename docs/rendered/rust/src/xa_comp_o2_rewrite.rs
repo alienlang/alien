@@ -2668,6 +2668,7 @@ pub fn xa_o2_attach_f64abi(mod_: Val) -> Val {
     }
 }
 
+/// --- -O2 Exact Multi-Value Producer Detector ---
 /// Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
 pub fn xa_o2_mv_last_expr(xs: Val) -> Val {
     if tail(xs).is_none() {
@@ -2692,8 +2693,7 @@ pub fn xa_case_is_def_head_p(hd: Val) -> Val {
     }
 }
 
-/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
-/// `t` default.
+/// Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`.
 pub fn xa_o2_mv_push_cond(cls: Val, curfn: Val, depth: Val, shad: Val, stk: Val) -> Val {
     if cls.is_none() {
         None
@@ -2736,18 +2736,13 @@ pub fn xa_o2_mv_push_case(cls: Val, hasdef: Val, curfn: Val, depth: Val, shad: V
     }
 }
 
-/// Single-value return inference for undeclared callees: true when every tail
-/// leaf of the (transitively inlined) body yields exactly one value. Forms that
-/// may return several values (funcall, apply, nonlocal returns, ...) and
-/// unknown shapes fail closed.
 /// Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
 pub fn xa_o2_single_ret_opaque_p(hn: Val) -> Val {
     let bn = xa_bi_name(hn);
     ((bn == "funcall") || ((bn == "apply") || ((bn == "catch-return") || (bn == "return-val"))))
 }
 
-/// Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
-/// declared arity or transitive body inspection with cycle guard.
+/// Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check.
 pub fn xa_o2_single_ret_call_target(hn: Val, check_arity: Val, argc: Val, stk: Val, seen: Val, tables: Val) -> Val {
     let frec = xa_sb_get_val(hn, head(tables));
     let declared = xa_sb_get_val(hn, nth(2, tables));
@@ -2776,8 +2771,7 @@ pub fn xa_o2_single_ret_call_target(hn: Val, check_arity: Val, argc: Val, stk: V
     }
 }
 
-/// Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
-/// body inspection with cycle guard.
+/// Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection.
 pub fn xa_o2_single_ret_call(hn: Val, args: Val, stk: Val, seen: Val, tables: Val) -> Val {
     xa_o2_single_ret_call_target(hn, true, xa_list_len(args), stk, seen, tables)
 }
@@ -2791,8 +2785,7 @@ pub fn xa_o2_single_ret_push(args: Val, curfn: Val, shad: Val, stk: Val) -> Val 
     }
 }
 
-/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
-/// (failing closed on opaque ops).
+/// Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops).
 pub fn xa_o2_single_ret_loop(stk: Val, seen: Val, tables: Val) -> Val {
     if stk.is_none() {
         true
@@ -2951,6 +2944,7 @@ pub fn xa_o2_function_single_ret_p(callee: Val, funs: Val, globs: Val, retcnts: 
     }
 }
 
+/// === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
 /// Drop element at index `drop-i` from list `xs`.
 // local
 fn xa_air_r1_drop_nth(xs: Val, i: i64, drop_i: i64, acc: Val) -> Val {
@@ -3271,6 +3265,7 @@ pub fn xa_air_opt_r1_dedup_phi_fn(fn_: Val) -> Val {
     }
 }
 
+/// --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
 /// Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
 // local
 fn xa_air_r1_lh_ops_ok_p(as_: Val, pnm: Val, hnm: Val, ok_slots: Val) -> Val {
@@ -3365,9 +3360,7 @@ fn xa_air_r1_lh_check_p(blocks: Vec<Val>, b: i64, nb: i64, pnm: Val, hnm: Val, o
     }
 }
 
-/// Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
-/// cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
-/// use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
+/// Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only.
 // local
 fn xa_air_r1_lh_arg_cancellable_p(arg: Val, def_m: Val) -> Val {
     if (!(al_eq(xa_air_v_op_tag(arg), sym("var")))) {
@@ -3572,8 +3565,7 @@ fn xa_air_r1_lh_unbox_bargs(bargs: Val, i: i64, rmap: Val, pmap: Val, def_m: Val
     }
 }
 
-/// Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
-/// so exit-only unboxing never bloats or runs inside a hot loop header.
+/// Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers.
 // local
 fn xa_air_r1_lh_rw_tas_g(tas: Val, hnm: Val, rmap: Val, pmap: Val, def_m: Val, pfx: Val, ei: i64, is_br: Val, vt: Val, taken: Val, blkidx: Val, tb: Val, nid: i64, ex_acc: Val, t_acc: Val, eb_acc: Val) -> Val {
     if tas.is_none() {
@@ -3822,6 +3814,7 @@ pub fn xa_air_opt_r1_unbox_lh_fn(fn_: Val) -> Val {
     }
 }
 
+/// === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) ===
 // local
 fn xa_air_r1_lca2(a: i64, b: i64, idom: Val, nb: i64) -> i64 {
     if (a == b) {
@@ -3936,8 +3929,7 @@ fn xa_air_r1_lh_set(blocks: Vec<Val>, b: i64, nb: i64, m: Val) -> Val {
     }
 }
 
-/// True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
-/// use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
+/// True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`.
 // local
 fn xa_air_r1_sbr_user_moves_p(insts: Vec<Val>, i: i64, n: i64, tb: i64, dset: Val, lm: Val, vt: Val) -> Val {
     if (i >= n) {
@@ -3959,8 +3951,7 @@ fn xa_air_r1_sbr_user_moves_p(insts: Vec<Val>, i: i64, n: i64, tb: i64, dset: Va
     }
 }
 
-/// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
-/// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
+/// Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
 // local
 fn xa_air_r1_sbr_scan(blocks: Vec<Val>, insts: Vec<Val>, i: i64, b: i64, lm: Val, um: Val, idom: Val, lh_m: Val, vt: Val, nb: i64, taken: Val, sink_m: Val, csub_m: Val, sunk_from: Val, kept: Val, chg: Val) -> Val {
     if (i < 0) {
@@ -4153,8 +4144,8 @@ fn xa_air_opt_r1_sink_br_once(fn_: Val) -> Val {
     }
 }
 
-/// True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
-/// subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+/// === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+/// True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
 // local
 fn xa_air_r1_lim56_p(v: Val, len_m: Val, def_m: Val) -> Val {
     if len_m.contains_key(v) {
@@ -4228,9 +4219,7 @@ fn xa_air_r1_lim56_p(v: Val, len_m: Val, def_m: Val) -> Val {
     }
 }
 
-/// True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
-/// (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
-/// and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
+/// True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass).
 // local
 fn xa_air_r1_ua_blk_ok_p(blocks: Vec<Val>, nb: i64, blk: Vec<Val>, b: i64, dn: Val, safe_m: Val, len_m: Val, def_m: Val) -> Val {
     if safe_m.contains_key(b) {
@@ -4418,8 +4407,7 @@ fn xa_air_r1_ua_all_ok_p(blocks: Vec<Val>, b: i64, nb: i64, dn: Val, safe_m: Val
     }
 }
 
-/// Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
-/// and `b` ends with `(br (l.ult dn lim56) T F)`.
+/// Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`.
 // local
 fn xa_air_r1_ua_rw_blk(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, pred_cnt: Val, idom: Val, len_m: Val, def_m: Val, sw_m: Val) -> Val {
     let blk = al_vec_ref(blocks, b);
@@ -4611,6 +4599,7 @@ pub fn xa_air_opt_r1_sink_br_fn(fn_: Val) -> Val {
     }
 }
 
+/// === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) ===
 // local
 fn xa_air_r1_ut_ok_insts(insts: Vec<Val>, i: i64, n: i64, v: Val, s: Val, b: i64, db: i64, idom: Val, nb: i64) -> Val {
     if (i >= n) {
@@ -4842,6 +4831,7 @@ pub fn xa_air_opt_r1_untag_use_fn(fn_: Val) -> Val {
     }
 }
 
+/// === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
 /// Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
 // local
 fn xa_air_r1_l2_match_ld2_at(insts: Vec<Val>, off: i64, pnm: Val) -> Val {
@@ -5044,9 +5034,7 @@ fn xa_air_r1_l2_plain_blk_p(blk: Val, inst_tgts: Val) -> Val {
     )
 }
 
-/// Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
-/// neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
-/// `B2`/`B3` lie strictly in blocks dominated by `B3`).
+/// Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses).
 // local
 fn xa_air_r1_l2_find(blocks: Vec<Val>, b: i64, nb: i64, blkidx: Val, idom: Val, preds_m: Val, inst_tgts: Val, len_m: Val, vdb: Val) -> Val {
     if (b >= nb) {

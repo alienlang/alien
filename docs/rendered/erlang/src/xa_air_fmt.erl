@@ -4647,6 +4647,7 @@ xa_air_r2j_find(Blocks, B, Nb, Blkidx, PredCnt, InstTgts, Frefs, MaxBi) ->
                             Tps = xa_air_blk_params(Tblk),
                             case (al_truthy(xa_air_v_has_attr_p(Tat, "handler")) orelse
                                 al_truthy(xa_air_v_has_attr_p(Tat, "loop-header")) orelse
+                                al_truthy(xa_air_opt_l_sc_starts_pinned_p(xa_air_blk_insts(Tblk))) orelse
                                 ((MaxBi >= 0) andalso (al_len(xa_air_blk_insts(Tblk)) > MaxBi)) orelse
                                 (not (xa_list_len(Tps) =:= xa_list_len(al_nth(2, Bref)))) orelse
                                 (not al_truthy(xa_air_r2_no_frefs_p(maps:keys(xa_air_opt_loop_dset(Tps, #{})), Frefs)))) of
@@ -4726,6 +4727,7 @@ xa_air_r2rl_pure_insts_p(Insts, I, N) ->
         false ->
             Op = al_str(xa_air_inst_op(al_at(Insts, I))),
             case (al_truthy(xa_air_v_any_call_op_p(Op)) orelse
+                (Op =:= "h.refine") orelse
                 (Op =:= "l.alloc") orelse
                 (Op =:= "l.alloc.clo") orelse
                 (Op =:= "h.arena.enter") orelse

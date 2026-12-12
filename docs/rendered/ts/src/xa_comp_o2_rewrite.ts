@@ -2756,7 +2756,10 @@ export function xaO2AttachF64abi(mod: unknown): unknown {
   }
 }
 
-/** Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis. */
+/**
+ * --- -O2 Exact Multi-Value Producer Detector ---
+ * Returns the tail (result-producing) expression of a non-empty sequence for multi-value return analysis.
+ */
 export function xaO2MvLastExpr(xs: unknown): unknown {
   if ((tail(xs) === null)) {
     return head(xs);
@@ -2780,10 +2783,7 @@ export function xaCaseIsDefHeadP(hd: unknown): unknown {
   }
 }
 
-/**
- * Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks a
- * `t` default.
- */
+/** Queues `cond` clause tail expressions for exact multi-value checking, failing if the final clause lacks `t`. */
 export function xaO2MvPushCond(cls: unknown, curfn: unknown, depth: unknown, shad: unknown, stk: unknown): unknown {
   if ((cls === null)) {
     return null;
@@ -2826,13 +2826,7 @@ export function xaO2MvPushCase(cls: unknown, hasdef: unknown, curfn: unknown, de
   }
 }
 
-/**
- * Single-value return inference for undeclared callees: true when every tail
- * leaf of the (transitively inlined) body yields exactly one value. Forms that
- * may return several values (funcall, apply, nonlocal returns, ...) and
- * unknown shapes fail closed.
- * Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference.
- */
+/** Forms (`funcall`, `apply`, `catch-return`, `return-val`) treated as opaque/multi-value in single-return inference. */
 export function xaO2SingleRetOpaqueP(hn: unknown): unknown {
   const bn = xaBiName(hn);
   return (
@@ -2841,10 +2835,7 @@ export function xaO2SingleRetOpaqueP(hn: unknown): unknown {
   );
 }
 
-/**
- * Checks whether a direct or known-fn indirect call in tail position provably returns 1 value using
- * declared arity or transitive body inspection with cycle guard.
- */
+/** Checks whether a direct/known-fn tail call provably returns 1 value via declared arity or cycle-guarded body check. */
 export function xaO2SingleRetCallTarget(hn: unknown, checkArity: unknown, argc: unknown, stk: unknown, seen: unknown, tables: unknown): unknown {
   const frec = xaSbGetVal(hn, head(tables));
   const declared = xaSbGetVal(hn, nth(2n, tables));
@@ -2869,10 +2860,7 @@ export function xaO2SingleRetCallTarget(hn: unknown, checkArity: unknown, argc: 
   }
 }
 
-/**
- * Checks whether a direct call in tail position provably returns 1 value using declared arity or transitive
- * body inspection with cycle guard.
- */
+/** Checks whether a direct tail call provably returns 1 value via declared arity or transitive body inspection. */
 export function xaO2SingleRetCall(hn: unknown, args: unknown, stk: unknown, seen: unknown, tables: unknown): unknown {
   return xaO2SingleRetCallTarget(hn, true, xaListLen(args), stk, seen, tables);
 }
@@ -2886,10 +2874,7 @@ export function xaO2SingleRetPush(args: unknown, curfn: unknown, shad: unknown, 
   }
 }
 
-/**
- * Explicit-stack verifier proving every tail leaf of an undeclared callee returns exactly one value
- * (failing closed on opaque ops).
- */
+/** Explicit-stack verifier proving every tail leaf of an undeclared callee returns 1 value (failing closed on opaque ops). */
 export function xaO2SingleRetLoop(stk: unknown, seen: unknown, tables: unknown): unknown {
   if ((stk === null)) {
     return true;
@@ -3048,7 +3033,10 @@ export function xaO2FunctionSingleRetP(callee: unknown, funs: unknown, globs: un
   }
 }
 
-/** Drop element at index `drop-i` from list `xs`. */
+/**
+ * === Post-PWF R1-D: Derived block-param elimination (`xa-air-opt-r1-dedup-phi-fn`) & loop-header fixnum unboxing (`xa-air-opt-r1-unbox-lh-fn`) ===
+ * Drop element at index `drop-i` from list `xs`.
+ */
 // local
 function xaAirR1DropNth(xs: unknown, i: bigint, dropI: bigint, acc: unknown): unknown {
   if ((xs === null)) {
@@ -3333,7 +3321,10 @@ export function xaAirOptR1DedupPhiFn(fn: unknown): unknown {
   }
 }
 
-/** Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`. */
+/**
+ * --- General non-counted loop-header `val (fix)` -> `i64` raw parameter unboxer ---
+ * Check that `pnm` is ONLY used in `l.val.bits pnm` or pass-through into `hnm` at any `fix`-typed slot in `ok-slots`.
+ */
 // local
 function xaAirR1LhOpsOkP(as: unknown, pnm: unknown, hnm: unknown, okSlots: unknown): unknown {
   if ((as === null)) {
@@ -3422,11 +3413,7 @@ function xaAirR1LhCheckP(blocks: readonly unknown[], b: bigint, nb: bigint, pnm:
   }
 }
 
-/**
- * Profitability check: true if any `b in bmap` is used in `(l.sar b 3)`, OR if at least one non-self incoming arg
- * cancels `shl 3` (e.g. `l.fix.word (l.shl _ 3)` or `l.fix.word (l.and (l.shl _ 3) _)` or `h.const`) AND every
- * use of `b in bmap` is a compare/sar/and (never an uncancelled hot `l.add`/`l.sub`).
- */
+/** Profitability: true if any `b in bmap` feeds `(l.sar b 3)`, or an incoming arg cancels `shl 3` with cmp/sar/and uses only. */
 // local
 function xaAirR1LhArgCancellableP(arg: unknown, defM: unknown): unknown {
   if ((!(al_eq(xaAirVOpTag(arg), sym("var"))))) {
@@ -3606,10 +3593,7 @@ function xaAirR1LhUnboxBargs(bargs: unknown, i: bigint, rmap: unknown, pmap: unk
   }
 }
 
-/**
- * Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
- * so exit-only unboxing never bloats or runs inside a hot loop header.
- */
+/** Rewrite `tas` for `hnm`, splitting conditional `br` arms that need unboxing `ex` into edge blocks off hot loop headers. */
 // local
 function xaAirR1LhRwTasG(tas: unknown, hnm: unknown, rmap: unknown, pmap: unknown, defM: unknown, pfx: unknown, ei: bigint, isBr: unknown, vt: unknown, taken: unknown, blkidx: unknown, tb: unknown, nid: bigint, exAcc: unknown, tAcc: unknown, ebAcc: unknown): unknown {
   if ((tas === null)) {
@@ -3854,6 +3838,7 @@ export function xaAirOptR1UnboxLhFn(fn: unknown): unknown {
   }
 }
 
+/** === R1-E: LCA-dominator pure non-val-arg branch sinking (`xa-air-opt-r1-sink-br-fn`, sinks `l.shl/add/sub/and/fix.word` to use LCA) === */
 // local
 function xaAirR1Lca2(a: bigint, b: bigint, idom: unknown, nb: bigint): bigint {
   if ((a === b)) {
@@ -3964,10 +3949,7 @@ function xaAirR1LhSet(blocks: readonly unknown[], b: bigint, nb: bigint, m: unkn
   }
 }
 
-/**
- * True when an instruction of block `tb` (`insts[i..n)`) reads a var of `dset` and is itself a sink candidate whose result's
- * use LCA (`lm`) lies outside `tb`: it may move out of `tb` this round, past the clone the `l.shl` rule substitutes in `tb`.
- */
+/** True when an inst in `tb` (`insts[i..n)`) reads `dset` and is itself a sink candidate with use LCA outside `tb`. */
 // local
 function xaAirR1SbrUserMovesP(insts: readonly unknown[], i: bigint, n: bigint, tb: bigint, dset: unknown, lm: unknown, vt: unknown): unknown {
   if ((i >= n)) {
@@ -3989,10 +3971,7 @@ function xaAirR1SbrUserMovesP(insts: readonly unknown[], i: bigint, n: bigint, t
   }
 }
 
-/**
- * Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
- * non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
- */
+/** Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks. */
 // local
 function xaAirR1SbrScan(blocks: readonly unknown[], insts: readonly unknown[], i: bigint, b: bigint, lm: unknown, um: unknown, idom: unknown, lhM: unknown, vt: unknown, nb: bigint, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, kept: unknown, chg: unknown): unknown {
   if ((i < 0n)) {
@@ -4179,8 +4158,8 @@ function xaAirOptR1SinkBrOnce(fn: unknown): unknown {
 }
 
 /**
- * True when `v` is proven in `[0, 2^56)`: either directly in `len-m` (object length `< 2^56`), or saturating
- * subtraction `(l.select c (l.sub ln rhs) (i 0))` where `c = (l.uge ln rhs)` on the exact same `ln in len-m` and `rhs`.
+ * === R1-F: Exact `l.ult`-guarded `(l.sar (l.add (l.shl x 3) (i 8*K)) 3) -> (l.add x (i K))` for `sw(x)<=61, 1<=K<=16, lim<2^56` ===
+ * True when `v` is proven in `[0, 2^56)` (directly in `len-m` or saturating `l.select (l.uge ln rhs) (l.sub ln rhs) 0`).
  */
 // local
 function xaAirR1Lim56P(v: unknown, lenM: unknown, defM: unknown): unknown {
@@ -4255,11 +4234,7 @@ function xaAirR1Lim56P(v: unknown, lenM: unknown, defM: unknown): unknown {
   );
 }
 
-/**
- * True when block `b` only uses `dn` safely: either `b` is dominated by a `true`-arm of `(br (l.ult dn lim56) T F)`
- * (passed in `safe-m`), OR every instruction in `b` using `dn` is `(l.ult dn lim56)` or `(l.add dn len)` -> `(l.ult _ len)`,
- * and `b`'s terminator only passes `dn` on the true-arm of `(br (l.ult dn lim56) (T ... dn ...) F)`.
- */
+/** True when `b` only uses `dn` safely (dominated by `safe-m` or only in `l.ult dn lim56` / wrap-len check + true-arm pass). */
 // local
 function xaAirR1UaBlkOkP(blocks: readonly unknown[], nb: bigint, blk: readonly unknown[], b: bigint, dn: unknown, safeM: unknown, lenM: unknown, defM: unknown): unknown {
   if (safeM.has(b)) {
@@ -4441,10 +4416,7 @@ function xaAirR1UaAllOkP(blocks: readonly unknown[], b: bigint, nb: bigint, dn: 
   }
 }
 
-/**
- * Scan block `b` for `dn = (l.sar v 3)` where `v = (l.add (l.shl x 3) (i 8*K))`, `sw(x) <= 61`, `1 <= K <= 16`,
- * and `b` ends with `(br (l.ult dn lim56) T F)`.
- */
+/** Scan `b` for `dn = (l.sar (l.add (l.shl x 3) (i 8*K)) 3)` with `sw(x)<=61, 1<=K<=16` ending in `(br (l.ult dn lim56) T F)`. */
 // local
 function xaAirR1UaRwBlk(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx: unknown, predCnt: unknown, idom: unknown, lenM: unknown, defM: unknown, swM: unknown): unknown {
   const blk = al_vec_ref(blocks, b);
@@ -4628,6 +4600,7 @@ export function xaAirOptR1SinkBrFn(fn: unknown): unknown {
   }
 }
 
+/** === R1-G: Multi-use untagged-mirror rewrite (`xa-air-opt-r1-untag-use-fn`, rewrites dominated `l.and/xor v 8*M` to `s=sar v 3`) === */
 // local
 function xaAirR1UtOkInsts(insts: readonly unknown[], i: bigint, n: bigint, v: unknown, s: unknown, b: bigint, db: bigint, idom: unknown, nb: bigint): unknown {
   if ((i >= n)) {
@@ -4859,7 +4832,10 @@ export function xaAirOptR1UntagUseFn(fn: unknown): unknown {
   }
 }
 
-/** Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`. */
+/**
+ * === R1-H: Speculative 2-load window fusion (`xa-air-opt-r1-load2-win-fn`, fuses B1->B2->B3 checks into `x <u max(len-K, 0)`) ===
+ * Match `(ld = l.loadx ty m p S D; ex = l.sext/l.zext i64 ld)` at indices `off, off+1` of `insts`.
+ */
 // local
 function xaAirR1L2MatchLd2At(insts: readonly unknown[], off: bigint, pnm: unknown): unknown {
   if ((al_len(insts) < al_wrap((off + 2n)))) {
@@ -5061,11 +5037,7 @@ function xaAirR1L2PlainBlkP(blk: unknown, instTgts: unknown): unknown {
   );
 }
 
-/**
- * Find one `B1 -> B2 -> B3` 2-load window candidate (requiring `B1` dominates `B2`/`B3`, `mvar` dominates `B1`,
- * neither `B2` nor `B3` is a loop-header/handler or re-entered from `b3dom`, and all uses of `ex1`/`ex2` outside
- * `B2`/`B3` lie strictly in blocks dominated by `B3`).
- */
+/** Find one `B1 -> B2 -> B3` 2-load window candidate (dominance, non-loop/non-reentered B2/B3, and B3-dominated ex1/ex2 uses). */
 // local
 function xaAirR1L2Find(blocks: readonly unknown[], b: bigint, nb: bigint, blkidx: unknown, idom: unknown, predsM: unknown, instTgts: unknown, lenM: unknown, vdb: unknown): unknown {
   if ((b >= nb)) {
