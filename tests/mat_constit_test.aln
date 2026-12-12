@@ -529,13 +529,37 @@
          (e-sub (near (f64/ (f64-vec-ref (car sub-eig) 0) 1.0e-315) 1.0 1e-9 "subnormal sym3-eigen"))
          (tiny-inv (ok (pl/mat-stress-invariants (fvec 2.0e-200 -1.0e-200 -1.0e-200 0.0 0.0 0.0))))
          (e-tq (near (f64/ (pl/stressinvariants-q tiny-inv) 3.0e-200) 1.0 1e-12 "tiny stress q"))
-         (e-tl (near (pl/stressinvariants-lode tiny-inv) -0.5235987755982988 1e-12 "tiny stress lode")))
+         (e-tl (near (pl/stressinvariants-lode tiny-inv) -0.5235987755982988 1e-12 "tiny stress lode"))
+         ;; H1: Ogden batch-vs-single tangent parity on rotated uniaxial and 1..5 ULP near-degenerate stretches.
+         (f-rot (fvec 0.6788814585910039 0.4914490482870021 0.5638542522024308
+                      -0.2315447326815622 0.7094404815583999 -0.4914490482870021
+                      -1.084208006772121 0.15621397278974342 0.45801417493545593))
+         (e-rot (vnear (hy/hyperbatch-tangent (ok (hy/mat-hyper-eval-batch og3 f-rot (hy/mat-default-limits))))
+                       (hy/hyperresult-tangent (ok (hy/mat-hyper-eval og3 f-rot))) 1e-13 nil 0 0.0 "H1 ogden rot"))
+         (b1u (f64* 0.9 (f64+ 1.0 2.220446049250313e-16)))
+         (f-1u (fvec 1.2 0.0 0.0 0.0 0.9 0.0 0.0 0.0 b1u))
+         (e-1u (vnear (hy/hyperbatch-tangent (ok (hy/mat-hyper-eval-batch og3 f-1u (hy/mat-default-limits))))
+                      (hy/hyperresult-tangent (ok (hy/mat-hyper-eval og3 f-1u))) 1e-13 nil 0 0.0 "H1 ogden +1ulp"))
+         (bm2u (f64* 0.9 (f64- 1.0 4.440892098500626e-16)))
+         (f-m2u (fvec 1.2 0.0 0.0 0.0 0.9 0.0 0.0 0.0 bm2u))
+         (e-m2u (vnear (hy/hyperbatch-tangent (ok (hy/mat-hyper-eval-batch og3 f-m2u (hy/mat-default-limits))))
+                       (hy/hyperresult-tangent (ok (hy/mat-hyper-eval og3 f-m2u))) 1e-13 nil 0 0.0 "H1 ogden -2ulp"))
+         ;; M2: tiny Prony weights (1e-300, 1e-310, 5e-324) must succeed cleanly in mat-visco-history.
+         (pm-t1 (ok (vi/mat-prony-model 1.0 2.0 (fvec 1e-310 0.3) (fvec 0.5 2.0) (hy/mat-default-limits))))
+         (pm-t2 (ok (vi/mat-prony-model 1.0 2.0 (fvec 5e-324 0.3) (fvec 0.5 2.0) (hy/mat-default-limits))))
+         (vh-t1 (ok (vi/mat-visco-history pm-t1 (ok (vi/mat-visco-state-zero pm-t1))
+                      (f64-vec-make 60 0.001) (f64-vec-make 10 0.1) (hy/mat-default-limits))))
+         (vh-t2 (ok (vi/mat-visco-history pm-t2 (ok (vi/mat-visco-state-zero pm-t2))
+                      (f64-vec-make 60 0.001) (f64-vec-make 10 0.1) (hy/mat-default-limits))))
+         (e-vt (near (f64-vec-ref (vi/viscohistory-dissipations vh-t1) 9)
+                     (f64-vec-ref (vi/viscohistory-dissipations vh-t2) 9) 1e-15 "M2 tiny prony")))
     (if (not (and m1b-err m2c-err m4-err m4-big-err dp-err))
       (error "Review regression Err check failed")
       (cat "REVIEW_REGRESS_OK h1=" (str (maxf e-h1a (maxf e-h1b e-h1c)))
            " m1=" (str e-m1a) " m2=" (str (maxf e-m2a e-m2b))
            " denc=" (str e-denc) " m3=" (str (maxf e-m3a e-m3b)) " ov=" (str e-ov)
-           " sub=" (str (maxf e-sub (maxf e-tq e-tl)))))))
+           " sub=" (str (maxf e-sub (maxf e-tq e-tl)))
+           " ognd=" (str (maxf e-rot (maxf e-1u e-m2u))) " vt=" (str e-vt)))))
 
 ;; Execute all three constitutive oracle suites plus review regressions for cross-target SHA-256 parity.
 (def main () -> str
