@@ -45762,33 +45762,34 @@
     (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))
 
 ;; Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-;; conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+;; conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+;; delegating to unboxed lowering when `elidebox` hits.
 (def xa-air-h2l-emit-f64-num (num-op dst facts attrs st)
-  (let* ((src (xa-air-h2l-st-src st))
-         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list num-op) st))
-         (w (car wr))
-         (tgr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var w) (list 'imm-i 7)) (cdr wr)))
-         (ifr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 0)) (cdr tgr)))
-         (brf (xa-air-h2l-fresh-blk (cdr ifr)))
-         (fblk (car brf))
-         (brs (xa-air-h2l-fresh-blk (cdr brf)))
-         (sblk (car brs))
-         (brj (xa-air-h2l-fresh-blk (cdr brs)))
-         (jblk (car brj))
-         (fvr (xa-air-h2l-fresh-val (cdr brj)))
-         (f_res (car fvr))
-         (st1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) fblk nil sblk nil src) (cdr fvr)))
-         (st2 (xa-air-h2l-open-blk fblk nil nil st1))
-         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var w) (list 'imm-i 3)) st2))
-         (cvr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.i64" (list (list 'var (car sr))) (cdr sr)))
-         (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cvr)) src) (cdr cvr)))
-         (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
-         (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") num-op) st4))
-         (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
-         (st6 (xa-air-h2l-open-blk jblk (list (list f_res "f64" nil)) nil st5)))
-    (if (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st6)))
-      (xa-air-h2l-st-set-f64map st6 (xa-sb-put dst f_res (xa-air-h2l-st-f64map st6)))
-      (cdr (xa-air-h2l-box-f64-to f_res dst facts attrs st6)))))
+  (if (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st)))
+    (xa-air-h2l-emit-f64-dyn-unboxed-ex num-op dst t st)
+    (let* ((src (xa-air-h2l-st-src st))
+           (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list num-op) st))
+           (w (car wr))
+           (tgr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var w) (list 'imm-i 7)) (cdr wr)))
+           (ifr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 0)) (cdr tgr)))
+           (brf (xa-air-h2l-fresh-blk (cdr ifr)))
+           (fblk (car brf))
+           (brs (xa-air-h2l-fresh-blk (cdr brf)))
+           (sblk (car brs))
+           (brj (xa-air-h2l-fresh-blk (cdr brs)))
+           (jblk (car brj))
+           (rvr (if (null dst) (xa-air-h2l-fresh-val (cdr brj)) (cons dst (cdr brj))))
+           (r_dst (car rvr))
+           (st1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) fblk nil sblk nil src) (cdr rvr)))
+           (st2 (xa-air-h2l-open-blk fblk nil nil st1))
+           (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var w) (list 'imm-i 3)) st2))
+           (cvr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.i64" (list (list 'var (car sr))) (cdr sr)))
+           (bxr (xa-air-h2l-box-f64-to (car cvr) nil nil nil (cdr cvr)))
+           (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car bxr)) src) (cdr bxr)))
+           (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
+           (cr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym "rt_b_f64_i64") num-op) st4))
+           (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
+      (xa-air-h2l-open-blk jblk (list (list r_dst "val" nil)) nil st5))))
 
 ;; Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 ;; fixnum convert or cold `rt_f64_from_i64_u` when `num-only-p`, else cold `rt_b_f64` + `rt_f64_unbox`).
@@ -46546,8 +46547,22 @@
          (kfix1
           (xa-air-h2l-emit-f64-from-fix (nth 1 args) b-const dst facts attrs st0))
          (kf64
-          (let ((fr (xa-air-h2l-unbox-f64-chk (nth 1 args) t nil src st0)))
-            (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr)))))
+          (let* ((a1 (nth 1 args))
+                 (elide-d (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0))))
+                 (is-var (eq (xa-air-v-op-tag a1) 'var))
+                 (elide-s (and is-var (xa-sb-has-p (xa-air-v-op-arg1 a1) (xa-air-h2l-st-elidebox st0)))))
+            (cond
+              ((null dst) st0)
+              ((and is-var (not elide-d) (not elide-s))
+               (let* ((brj (xa-air-h2l-fresh-blk st0))
+                      (jblk (car brj))
+                      (st1 (xa-air-h2l-close-blk
+                             (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 a1)) src) (cdr brj)))
+                      (st2 (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st1)))
+                 (if (null uvf) st2 (xa-air-h2l-st-set-f64map st2 (xa-sb-put dst uvf (xa-air-h2l-st-f64map st2))))))
+              (t
+               (let ((fr (xa-air-h2l-unbox-f64-chk a1 t nil src st0)))
+                 (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr))))))))
          ((and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))
           (xa-air-h2l-emit-f64-dyn-unboxed-ex (nth 1 args) dst num-p st0))
          (num-p
@@ -145283,7 +145298,8 @@ RH U2 ^ !RH0 xA8w
           (let* ((ins (xa-air-ipa-def-inst nm vt blocks))
                  (args (if (null ins) nil (xa-air-inst-args ins))))
             (not (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                      (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")))))
+                      (or (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64")
+                          (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_f64_i64"))))))
          (t t))))))
 
 ;; Classifies a freshly allocated `f64` box operand as `'fresh` only when its entire use chain is single-use, else `'f64`.

@@ -5368,7 +5368,8 @@ function xaAirIpaChainUniqP(op, vt, blocks, inc1, uc, fuel) {
       const args = ((ins === null) ? null : xaAirInstArgs(ins));
       return al_bool((!(pairp(args) &&
         al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
-        al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64"))));
+        (al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64") ||
+          al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64_i64")))));
     } else {
       return true;
     }
