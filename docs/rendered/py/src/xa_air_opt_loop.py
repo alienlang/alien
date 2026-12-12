@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 263 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2681,80 +2681,6 @@ def xa_air_opt_loop_fold_iv_sar(cblks, fh, iv, fn, fx, rids, bmap, taken):
                 return xa_air_opt_loop_iv_sar_ins_hdr(head(rw), fh, ivx, sar0, None)
             else:
                 return cblks
-
-# Rewrite the cloned `l.eq`/`l.ne` loop guard `cn` in `gbn` to `l.uge`/`l.ult` (with IV `xn` on the left) once the
-# fast-clone dispatch proved `0 <= b0 < lim`, `lim + c > lim`, and `(lim - b0) & (c - 1) = 0` (exact landing):
-# bit-exact on every iteration and exposes `0 <=u iv <u lim` directly to AIR-L and MIR verifiers.
-# local
-def xa_air_opt_loop_eq2u_insts(insts, i: int, n: int, cn, xn, eop, nop, acc):
-    if (i >= n):
-        return xa_air_list_to_vec(reverse(acc))
-    else:
-        ins = al_vec_ref(insts, i)
-        ds = xa_air_inst_dsts(ins)
-        d0 = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
-        op = (xa_air_opt_licm_opstr(xa_air_inst_op(ins)) if al_equal(d0, cn) else None)
-        as_ = (xa_air_inst_args(ins) if al_equal(op, eop) else None)
-        nins = (xa_air_mk_inst(ds, nop, as_, xa_air_inst_facts(ins), xa_air_inst_src(ins), None) if (al_num_eq(xa_list_len(as_), 2) and
-            al_truthy(xa_air_opt_licm_var_p(nth(0, as_))) and
-            al_equal(nth(1, nth(0, as_)), xn)) else (xa_air_mk_inst(
-            ds,
-            nop,
-            [nth(1, as_), nth(0, as_)],
-            xa_air_inst_facts(ins),
-            xa_air_inst_src(ins),
-            None
-        ) if (al_num_eq(xa_list_len(as_), 2) and
-            al_truthy(xa_air_opt_licm_var_p(nth(1, as_))) and
-            al_equal(nth(1, nth(1, as_)), xn)) else ins))
-        return xa_air_opt_loop_eq2u_insts(insts, al_wrap((i + 1)), n, cn, xn, eop, nop, cons(nins, acc))
-
-# local
-def xa_air_opt_loop_eq2u_blks(blks, gbn, cn, xn, eop, nop, acc):
-    if (blks is None):
-        return reverse(acc)
-    else:
-        b = head(blks)
-        b1 = (
-            (
-                lambda is_:
-                    xa_air_mk_blk(
-                        xa_air_blk_id(b),
-                        xa_air_blk_name(b),
-                        xa_air_blk_params(b),
-                        xa_air_opt_loop_eq2u_insts(is_, 0, al_len(is_), cn, xn, eop, nop, None),
-                        xa_air_blk_term(b),
-                        xa_air_blk_attrs(b)
-                    )
-            )(xa_air_blk_insts(b))
-            if al_equal(xa_air_blk_name(b), gbn)
-            else b
-        )
-        return xa_air_opt_loop_eq2u_blks(tail(blks), gbn, cn, xn, eop, nop, cons(b1, acc))
-
-# local
-def xa_air_opt_loop_eq_to_u(cblks, lp, iv, dk, fx, blocks, bmap, vmap):
-    gbn = (
-        bmap.get(xa_air_blk_name(al_vec_ref(blocks, iv[12])))
-        if (al_truthy(iv[15]) and (iv[13] is None) and al_num_eq(iv[14], 0))
-        else None
-    )
-    cv = (None if (gbn is None) else vmap.get(iv[10]))
-    cn = (nth(1, cv) if al_truthy(xa_air_opt_licm_var_p(cv)) else None)
-    x = iv[3]
-    xn = (
-        (
-            lambda rx:
-                (nth(1, rx) if al_truthy(xa_air_opt_licm_var_p(rx)) else nth(1, x))
-        )(vmap.get(nth(1, x)))
-        if ((not (cn is None)) and al_truthy(xa_air_opt_licm_var_p(x)))
-        else None
-    )
-    if (xn is None):
-        return cblks
-    else:
-        inv = iv[11]
-        return xa_air_opt_loop_eq2u_blks(cblks, gbn, cn, xn, ("l.eq" if al_truthy(inv) else "l.ne"), ("l.uge" if al_truthy(inv) else "l.ult"), None)
 
 # Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
 # local

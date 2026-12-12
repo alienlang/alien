@@ -2332,7 +2332,11 @@ inline AlVal al_unquote(AlVal x) { return x; }
       sexp(
         al_sym("let"),
         sexp(
-          sexp(al_sym("buf"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{24})),
+          sexp(
+            al_sym("buf_i"),
+            al_sym("i64"),
+            sexp(al_sym("ptr->i64"), sexp(al_sym("alloca"), int64_t{24}))
+          ),
           sexp(al_sym("i"), al_sym("i64"), int64_t{24}),
           sexp(al_sym("v"), al_sym("i64"), al_sym("u"))
         ),
@@ -2345,7 +2349,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
             sexp(
               al_sym("store"),
               al_sym("i8"),
-              al_sym("buf"),
+              sexp(al_sym("i64->ptr"), al_sym("buf_i")),
               int64_t{23},
               sexp(al_sym("trunc"), al_sym("i8"), int64_t{48})
             )
@@ -2363,7 +2367,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
               sexp(
                 al_sym("store"),
                 al_sym("i8"),
-                al_sym("buf"),
+                sexp(al_sym("i64->ptr"), al_sym("buf_i")),
                 al_sym("i"),
                 sexp(al_sym("trunc"), al_sym("i8"), sexp(al_sym("+"), int64_t{48}, al_sym("r")))
               ),
@@ -2387,7 +2391,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
                 int64_t{16}
               )
             ),
-            sexp(al_sym("ptr+"), al_sym("buf"), al_sym("i")),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("buf_i"), al_sym("i"))),
             al_sym("n")
           ),
           sexp(al_sym("ret"), al_sym("s"))

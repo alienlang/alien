@@ -1928,7 +1928,7 @@ func xaAirRtCoreIoErrPart4() any {
 			[]any{
 				alSym("let"),
 				[]any{
-					[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 24}},
+					[]any{alSym("buf_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 24}}},
 					[]any{alSym("i"), alSym("i64"), 24},
 					[]any{alSym("v"), alSym("i64"), alSym("u")},
 				},
@@ -1938,7 +1938,13 @@ func xaAirRtCoreIoErrPart4() any {
 					[]any{
 						alSym("progn"),
 						[]any{alSym("set!"), alSym("i"), 23},
-						[]any{alSym("store"), alSym("i8"), alSym("buf"), 23, []any{alSym("trunc"), alSym("i8"), 48}},
+						[]any{
+							alSym("store"),
+							alSym("i8"),
+							[]any{alSym("i64->ptr"), alSym("buf_i")},
+							23,
+							[]any{alSym("trunc"), alSym("i8"), 48},
+						},
 					},
 					[]any{
 						alSym("while"),
@@ -1953,7 +1959,7 @@ func xaAirRtCoreIoErrPart4() any {
 							[]any{
 								alSym("store"),
 								alSym("i8"),
-								alSym("buf"),
+								[]any{alSym("i64->ptr"), alSym("buf_i")},
 								alSym("i"),
 								[]any{alSym("trunc"), alSym("i8"), []any{alSym("+"), 48, alSym("r")}},
 							},
@@ -1973,7 +1979,7 @@ func xaAirRtCoreIoErrPart4() any {
 							alSym("i64->ptr"),
 							[]any{alSym("+"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}, 16},
 						},
-						[]any{alSym("ptr+"), alSym("buf"), alSym("i")},
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("buf_i"), alSym("i")}},
 						alSym("n"),
 					},
 					[]any{alSym("ret"), alSym("s")},
