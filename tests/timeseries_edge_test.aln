@@ -81,8 +81,23 @@
     (let* ((x (fxmod (fx+ (fx* s 1664525) 1013904223) 4294967296)) (n (fxmod (fx/ x 256) 17)))
       (if (exercise x n lim) (run (fx+ i 1) x lim) (error (cat "malformed case accepted at " (str i)))))))
 
+;; Verifies linear Kalman filtering over 6,000 steps runs in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- kalman-deep-stack ((lim ts/TsLimits)) -> bool
+  (let* ((one (f64-vec-make 1 1.0)) (q (f64-vec-make 1 0.1)) (init (k/make-gaussian (f64-vec-make 1 0.0) one))
+         (y (f64-vec-make 6000 1.0)))
+    (match (k/kalman-filter (k/make-linearmodel 1 1 one one q one) init y lim)
+      ((res/Err _) nil)
+      ((res/Ok tr)
+       (and (fx= (k/filterresult-length tr) 6000)
+            (f64= (f64- (k/filterresult-loglik tr) (k/filterresult-loglik tr)) 0.0)
+            (match (k/kalman-filtered tr 5999)
+              ((res/None) nil)
+              ((res/Some g) (let ((m (f64-vec-ref (k/gaussian-mean g) 0)))
+                              (and (f64> m 0.99) (f64< m 1.01))))))))))
+
 ;; Emits a stable marker only after the randomized and explicit edge controls pass.
 (def main () -> str
   (let ((lim (ts/ts-default-limits)))
-    (if (and (controls lim) (expensive-change lim) (run 0 723290421 lim)) "TIMESERIES_EDGE_OK TRIALS=50000 ALL_TESTS_PASSED"
+    (if (and (controls lim) (expensive-change lim) (kalman-deep-stack lim) (run 0 723290421 lim))
+      "TIMESERIES_EDGE_OK TRIALS=50000 ALL_TESTS_PASSED"
       (error "edge controls failed"))))
