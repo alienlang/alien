@@ -133,8 +133,35 @@
                                                      ((fx< k 61) (gas-trial k j)) (t (valid-trial k j lim w s)))))
       (if good (trials (fx+ i 1) lim w xy s) (error (cat "unexpected result at hostile case " (str k) " iteration " (str j)))))))
 
+;; Deterministic LCG helper for exact singular integer matrix regression cases.
+(def- reg-lcg ((s i64)) -> i64
+  (fxand (fx+ (fxand (fx* (fxand s 4294967295) 69069) 9007199254740991) 12345) 9007199254740991))
+
+;; Fill an n x (n+3) matrix with small integers in [-2, 2].
+(def- reg-fill-int ((a !f64-vec) (i i64) (tot i64) (seed i64)) -> !f64-vec
+  (if (fx>= i tot) a
+    (let* ((s (reg-lcg seed)) (x (f64 (fx- (fxmod (fxshr s 25) 5) 2))))
+      (reg-fill-int (f64-vec-set a i x) (fx+ i 1) tot s))))
+
+;; Set column dst = 2 * col c0 so the integer system is exactly singular.
+(def- reg-dep-col ((a !f64-vec) (dst i64) (c0 i64) (r i64) (n i64) (cols i64)) -> !f64-vec
+  (if (fx>= r n) a
+    (let ((x (f64* 2.0 (f64-vec-ref a (fx+ (fx* r cols) c0)))))
+      (reg-dep-col (f64-vec-set a (fx+ (fx* r cols) dst) x) dst c0 (fx+ r 1) n cols))))
+
+;; Verify exact rank-deficient integer systems return Err "aero: singular dense system" (no FMA pivot residue).
+(def- singular-int-ok? ((n i64) (seed i64) (lim p/AeroLimits)) -> bool
+  (let* ((cols (fx+ n 3))
+         ((a0 !f64-vec) (reg-fill-int (f64-vec-make (fx* n cols) 0.0) 0 (fx* n cols) seed))
+         ((a1 !f64-vec) (reg-dep-col a0 (fxmod (fx+ seed 2) n) (fxmod seed n) 0 n cols)))
+    (match (p/aero-dense-solve a1 n 3 lim)
+      ((r/Err e) (equal e "aero: singular dense system"))
+      ((r/Ok _) nil))))
+
 ;; The corpus is exactly the same under the default heap and GC64K.
 (def main () -> str
   (let* ((lim (p/aero-default-limits)) (w (ok (v/aero-vlm-wing 8.0 1.0 0.5 0.18 -0.05 0.1 'trapezoid)))
          (xy (ok (p/aero-naca4 2412 12 lim))) (s (ok (p/aero-panel-solve xy 0.1 lim))))
-    (trials 0 lim w xy s)))
+    (if (and (singular-int-ok? 9 309 lim) (singular-int-ok? 11 311 lim) (singular-int-ok? 16 316 lim))
+      (trials 0 lim w xy s)
+      (error "aero singular integer dense regression failed"))))
