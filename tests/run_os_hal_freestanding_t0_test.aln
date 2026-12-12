@@ -689,6 +689,28 @@
                       "[PASS] NEG-10: red-zone -8192(%rsp), hal_spi_nor_page_program, and cross-fn cond-branch >4 KiB (x64) rejected")) t)
       (progn (print-err "[FAIL] NEG-10: red-zone, spi_nor, or cross-fn cond-branch not rejected") nil))))
 
+;; NEG-11: x86-64 frame-pointer red-zone (-8192(%rbp)) and AArch64 negative post-index [sp], #-N must be rejected.
+(def- run-neg11-rbp-and-a64-postidx ((clang str) (lld str) (work str) (has-a64 bool)) -> bool (!io !fs !exec)
+  (let* ((ok-rbp (audit-asm-must-fail clang lld work "neg11rbp" "x64"
+                   (cat ".text\n.globl _start\n.type _start, %function\n_start:\n"
+                        "  push %rbp\n  mov %rsp, %rbp\n  movq %rax, -8192(%rbp)\n  pop %rbp\n  ret\n")
+                   "red-zone"))
+         (ok-al (if (not has-a64)
+                  t
+                  (audit-asm-must-fail clang lld work "neg11al" "a64"
+                    ".text\n.globl _start\n.type _start, %function\n_start:\n  ldp x0, x1, [sp], #-512\n  ret\n"
+                    "post-index")))
+         (ok-as (if (not has-a64)
+                  t
+                  (audit-asm-must-fail clang lld work "neg11as" "a64"
+                    ".text\n.globl _start\n.type _start, %function\n_start:\n  str x0, [sp], #-256\n  ret\n"
+                    "post-index"))))
+    (if (and ok-rbp ok-al ok-as)
+      (progn (print (if has-a64
+                      "[PASS] NEG-11: x64 -8192(%rbp) red-zone and a64 negative [sp], #-N post-index (ldp+str) rejected"
+                      "[PASS] NEG-11: x64 -8192(%rbp) red-zone rejected")) t)
+      (progn (print-err "[FAIL] NEG-11: %rbp red-zone or a64 negative post-index not rejected") nil))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Main Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -772,7 +794,8 @@
                        (n7 (run-neg7-indirect clang lld work has-a64))
                        (n8 (run-neg8-tailcall clang lld work))
                        (n9 (run-neg9-unmodelled clang lld work has-a64))
-                       (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64)))
-                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10)
+                       (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64))
+                       (n11 (run-neg11-rbp-and-a64-postidx clang lld work has-a64)))
+                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11)
                     (progn (print "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ===") 0)
                     (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))
