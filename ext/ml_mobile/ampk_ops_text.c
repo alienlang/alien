@@ -704,6 +704,40 @@ int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32
 
 typedef struct { const ampk_model *m; ten_ref wt; const float *bias; uint32_t v_in, v_out, n_rows; const uint8_t *single_in; float *single_out; int check_finite; } matmul_ctx;
 
+/* Record worker stack depth once per batched matmul call on non-zero worker threads. */
+static inline void matmul_probe_sp(const matmul_ctx *c, uint32_t tid, const void *addr) {
+    if (c->m->record_sp && c->m->pool && tid > 0u) c->m->record_sp(c->m->pool, tid, (uintptr_t)addr);
+}
+
+/* Shared row-pointer gather helper for matmul workers (compact cold helper). */
+#if defined(__clang__)
+__attribute__((noinline, minsize))
+#else
+__attribute__((noinline))
+#endif
+static void matmul_fill_ptrs(const matmul_ctx *c, uint32_t t0, uint32_t mt,
+                             const uint8_t **a_ptrs, float **out_ptrs) {
+    for (uint32_t t = 0u; t < mt; t++) {
+        a_ptrs[t] = c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0 + t);
+        if (out_ptrs) out_ptrs[t] = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + t);
+    }
+}
+
+/* Shared bias + check_finite output store for matmul workers (compact cold helper). */
+#if defined(__clang__)
+__attribute__((noinline, minsize))
+#else
+__attribute__((noinline))
+#endif
+static int matmul_store_rows(const matmul_ctx *c, float *out_p, uint32_t r0, const float *y, uint32_t cnt) {
+    for (uint32_t i = 0u; i < cnt; i++) {
+        float v = c->bias ? (y[i] + c->bias[r0 + i]) : y[i];
+        if (c->check_finite && !ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
+        out_p[r0 + i] = v;
+    }
+    return AMPK_OK;
+}
+
 /* 4-row x 6/3-token tiled F16 MATMUL fast path (0-ULP bit-exact, [begin, end4) multiple of 4). */
 AMPK_COLD_OP
 static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t end4) {
@@ -715,20 +749,17 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
 #if defined(__aarch64__)
         for (; t0 + 3u <= c->n_rows; t0 += 6u) {
             uint32_t mt = (c->n_rows - t0 < 6u) ? (c->n_rows - t0) : 6u;
+            const uint8_t *a_raw[6];
+            float *out_ptrs[6];
             const float *f_ptrs[6];
             float y24[24];
-            for (uint32_t tk = 0u; tk < 6u; tk++) {
-                uint32_t ti = (tk < mt) ? (t0 + tk) : t0;
-                f_ptrs[tk] = (const float *)(const void *)(c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, ti));
-            }
+            matmul_fill_ptrs(c, t0, mt, a_raw, out_ptrs);
+            for (uint32_t tk = 0u; tk < 6u; tk++) f_ptrs[tk] = (const float *)(const void *)a_raw[(tk < mt) ? tk : 0u];
             dot_f16_f32_4x6_neon(w4, w_stride, f_ptrs, k, y24);
             for (uint32_t tk = 0u; tk < mt; tk++) {
-                float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + tk);
-                for (uint32_t ri = 0u; ri < 4u; ri++) {
-                    float y = c->bias ? (y24[ri * 6u + tk] + c->bias[r + ri]) : y24[ri * 6u + tk];
-                    if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                    out_p[r + ri] = y;
-                }
+                float y4[4] = {y24[0u * 6u + tk], y24[1u * 6u + tk], y24[2u * 6u + tk], y24[3u * 6u + tk]};
+                int rc = matmul_store_rows(c, out_ptrs[tk], r, y4, 4u);
+                if (rc != AMPK_OK) return rc;
             }
             if (mt < 6u) { t0 += mt; break; }
         }
@@ -742,32 +773,28 @@ static int matmul_f16_4x3_worker(const matmul_ctx *c, uint32_t begin, uint32_t e
             ampk_dot_f16_f32_4x3(w4, w_stride, f_ptrs, k, y12);
             for (uint32_t tk = 0u; tk < 3u; tk++) {
                 float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + tk);
-                for (uint32_t ri = 0u; ri < 4u; ri++) {
-                    float y = c->bias ? (y12[ri * 3u + tk] + c->bias[r + ri]) : y12[ri * 3u + tk];
-                    if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                    out_p[r + ri] = y;
-                }
+                float y4[4] = {y12[0u * 3u + tk], y12[1u * 3u + tk], y12[2u * 3u + tk], y12[3u * 3u + tk]};
+                int rc = matmul_store_rows(c, out_p, r, y4, 4u);
+                if (rc != AMPK_OK) return rc;
             }
         }
 #endif
         for (; t0 < c->n_rows; t0++) {
             const float *xp = (const float *)(const void *)(c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0));
             float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0);
-            for (uint32_t ri = 0u; ri < 4u; ri++) {
-                float y = text_dot_f16_f32(w4 + (uint64_t)ri * w_stride, xp, k);
-                if (c->bias) y = y + c->bias[r + ri];
-                if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                out_p[r + ri] = y;
-            }
+            float y4[4];
+            for (uint32_t ri = 0u; ri < 4u; ri++) y4[ri] = text_dot_f16_f32(w4 + (uint64_t)ri * w_stride, xp, k);
+            int rc = matmul_store_rows(c, out_p, r, y4, 4u);
+            if (rc != AMPK_OK) return rc;
         }
     }
     return AMPK_OK;
 }
 
 /* 4-row strided Q4_K / Q6_K MATMUL fast path (0-ULP bit-exact, [begin, end4) multiple of 4).
- * Row-outer with 16-token tiles keeps weight rows streamed once from DRAM/L2 while reusing A8_256 across 4 rows. */
+ * When n_rows >= 8, processes up to 16 row-groups (64 rows) x 8 tokens over shared pre-packed A8_256. */
 AMPK_COLD_OP
-static int matmul_qk_4r_worker(const matmul_ctx *c, uint32_t begin, uint32_t end4, ampk_dot_qk_4r_fn fn) {
+static int matmul_qk_4r_worker(const matmul_ctx *c, uint32_t tid, uint32_t begin, uint32_t end4, ampk_dot_qk_4r_fn fn) {
     uint32_t k = c->wt.d0, nb256 = k / 256u;
     int l3 = (c->wt.layout == AMPK_LAYOUT_SPLIT), is_q4 = (c->wt.dt == AMPK_DT_Q4_K);
     size_t hs = l3 ? (is_q4 ? AMPK_Q4_K_HDR_BYTES : AMPK_Q6_K_HDR_BYTES) : (is_q4 ? AMPK_Q4_K_BYTES : AMPK_Q6_K_BYTES);
@@ -775,31 +802,48 @@ static int matmul_qk_4r_worker(const matmul_ctx *c, uint32_t begin, uint32_t end
     size_t h_rs = (size_t)nb256 * hs, q_rs = (size_t)nb256 * qs;
     const uint8_t *h_base = l3 ? c->wt.s : (is_q4 ? c->wt.q : (c->wt.q + 192u));
     const uint8_t *q_base = l3 ? c->wt.q : (is_q4 ? (c->wt.q + 16u) : c->wt.q);
+    uint32_t t0_start = 0u;
+    if (c->n_rows >= 8u) {
+        for (; t0_start + 8u <= c->n_rows; t0_start += 8u) {
+            const uint8_t *a_ptrs[8];
+            float *out_ptrs[8];
+            matmul_fill_ptrs(c, t0_start, 8u, a_ptrs, out_ptrs);
+            for (uint32_t r = begin; r < end4; r += 64u) {
+                uint32_t n_rg = ((end4 - r) < 64u) ? ((end4 - r) / 4u) : 16u;
+                float y512[512];
+                if (t0_start == 0u && r == begin) matmul_probe_sp(c, tid, &y512[0]);
+                fn(h_base + (uint64_t)r * h_rs, hs, h_rs, q_base + (uint64_t)r * q_rs, qs, q_rs,
+                   n_rg, a_ptrs, 8u, nb256, y512);
+                for (uint32_t gi = 0u; gi < n_rg; gi++) {
+                    for (uint32_t tk = 0u; tk < 8u; tk++) {
+                        int rc = matmul_store_rows(c, out_ptrs[tk], r + gi * 4u, y512 + (size_t)gi * 32u + tk * 4u, 4u);
+                        if (rc != AMPK_OK) return rc;
+                    }
+                }
+            }
+        }
+        if (t0_start == c->n_rows) return AMPK_OK;
+    }
     for (uint32_t r = begin; r < end4; r += 4u) {
         const uint8_t *hr = h_base + (uint64_t)r * h_rs;
         const uint8_t *qr = q_base + (uint64_t)r * q_rs;
 #if defined(__GNUC__) || defined(__clang__)
         if (r + 4u < end4) {
-            __builtin_prefetch(qr + 4u * q_rs, 0, 0);
-            __builtin_prefetch(qr + 5u * q_rs, 0, 0);
-            __builtin_prefetch(hr + 4u * h_rs, 0, 0);
+            __builtin_prefetch(qr + 4u * q_rs, 0, 0); __builtin_prefetch(qr + 5u * q_rs, 0, 0);
+            __builtin_prefetch(qr + 6u * q_rs, 0, 0); __builtin_prefetch(qr + 7u * q_rs, 0, 0);
+            __builtin_prefetch(hr + 4u * h_rs, 0, 0); __builtin_prefetch(hr + 6u * h_rs, 0, 0);
         }
 #endif
-        for (uint32_t t0 = 0u; t0 < c->n_rows; t0 += 16u) {
+        for (uint32_t t0 = t0_start; t0 < c->n_rows; t0 += 16u) {
             uint32_t mt = (c->n_rows - t0 < 16u) ? (c->n_rows - t0) : 16u;
             const uint8_t *a_ptrs[16];
+            float *out_ptrs[16];
             float y64[64];
+            matmul_fill_ptrs(c, t0, mt, a_ptrs, out_ptrs);
+            fn(hr, hs, h_rs, qr, qs, q_rs, 1u, a_ptrs, mt, nb256, y64);
             for (uint32_t tk = 0u; tk < mt; tk++) {
-                a_ptrs[tk] = c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0 + tk);
-            }
-            fn(hr, hs, h_rs, qr, qs, q_rs, a_ptrs, mt, nb256, y64);
-            for (uint32_t tk = 0u; tk < mt; tk++) {
-                float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + tk);
-                for (uint32_t ri = 0u; ri < 4u; ri++) {
-                    float y = c->bias ? (y64[tk * 4u + ri] + c->bias[r + ri]) : y64[tk * 4u + ri];
-                    if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                    out_p[r + ri] = y;
-                }
+                int rc = matmul_store_rows(c, out_ptrs[tk], r, y64 + tk * 4u, 4u);
+                if (rc != AMPK_OK) return rc;
             }
         }
     }
@@ -808,7 +852,7 @@ static int matmul_qk_4r_worker(const matmul_ctx *c, uint32_t begin, uint32_t end
 
 /* Row-outer helper for Layout 0/3 (F32, F16, Q8_0, Q4_0, Q4_K, Q6_K) keeping weight rows L1-hot. */
 AMPK_COLD_OP
-static int matmul_rows_worker(const matmul_ctx *c, uint32_t begin, uint32_t end) {
+static int matmul_rows_worker(const matmul_ctx *c, uint32_t tid, uint32_t begin, uint32_t end) {
     const ampk_tier *tier = c->m->tier;
     uint32_t k = c->wt.d0, nb32 = k / 32u, nb256 = k / 256u;
     int l3 = (c->wt.layout == AMPK_LAYOUT_SPLIT);
@@ -820,12 +864,12 @@ static int matmul_rows_worker(const matmul_ctx *c, uint32_t begin, uint32_t end)
         r = end4;
     } else if (c->wt.dt == AMPK_DT_Q4_K && tier->dot_q4_k_4r && end - begin >= 4u) {
         uint32_t end4 = begin + ((end - begin) & ~3u);
-        int rc = matmul_qk_4r_worker(c, begin, end4, tier->dot_q4_k_4r);
+        int rc = matmul_qk_4r_worker(c, tid, begin, end4, tier->dot_q4_k_4r);
         if (rc != AMPK_OK) return rc;
         r = end4;
     } else if (c->wt.dt == AMPK_DT_Q6_K && tier->dot_q6_k_4r && end - begin >= 4u) {
         uint32_t end4 = begin + ((end - begin) & ~3u);
-        int rc = matmul_qk_4r_worker(c, begin, end4, tier->dot_q6_k_4r);
+        int rc = matmul_qk_4r_worker(c, tid, begin, end4, tier->dot_q6_k_4r);
         if (rc != AMPK_OK) return rc;
         r = end4;
     }
@@ -833,12 +877,11 @@ static int matmul_rows_worker(const matmul_ctx *c, uint32_t begin, uint32_t end)
         for (uint32_t t0 = 0u; t0 < c->n_rows; t0 += 4u) {
             uint32_t mt = (c->n_rows - t0 < 4u) ? (c->n_rows - t0) : 4u;
             const uint8_t *a_ptrs[4];
+            float *out_ptrs[4];
             const float *f_ptrs[4];
             float y4[4];
-            for (uint32_t tk = 0u; tk < mt; tk++) {
-                a_ptrs[tk] = c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0 + tk);
-                f_ptrs[tk] = (const float *)(const void *)a_ptrs[tk];
-            }
+            matmul_fill_ptrs(c, t0, mt, a_ptrs, out_ptrs);
+            for (uint32_t tk = 0u; tk < mt; tk++) f_ptrs[tk] = (const float *)(const void *)a_ptrs[tk];
             if (c->wt.dt == AMPK_DT_F32) {
                 const float *wr = (const float *)(const void *)(c->wt.q + (uint64_t)r * 4u * k);
                 if (mt == 1u) y4[0] = tier->dot_f32(wr, f_ptrs[0], k);
@@ -864,10 +907,8 @@ static int matmul_rows_worker(const matmul_ctx *c, uint32_t begin, uint32_t end)
                 return AMPK_ERR_UNSUPPORTED;
             }
             for (uint32_t tk = 0u; tk < mt; tk++) {
-                float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + tk);
-                float y = c->bias ? (y4[tk] + c->bias[r]) : y4[tk];
-                if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                out_p[r] = y;
+                int rc = matmul_store_rows(c, out_ptrs[tk], r, &y4[tk], 1u);
+                if (rc != AMPK_OK) return rc;
             }
         }
     }
@@ -877,35 +918,53 @@ static int matmul_rows_worker(const matmul_ctx *c, uint32_t begin, uint32_t end)
 /* Compute one row-group item (1 row for layout 0/3, 4 rows for layout 1, 8 rows for layout 2). */
 AMPK_COLD_OP
 static int matmul_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
-    (void)tid;
     const matmul_ctx *c = (const matmul_ctx *)p;
     const ampk_tier *tier = c->m->tier;
     uint32_t k = c->wt.d0, nr = c->wt.rows, nb32 = k / 32u;
     if (c->wt.layout == AMPK_LAYOUT_I8) {
         uint64_t q_rg_bytes = (uint64_t)nb32 * 8u * (c->wt.dt == AMPK_DT_Q4_0 ? 16u : 32u);
         uint64_t s_rg_bytes = (uint64_t)nb32 * 8u * 2u;
-        for (uint32_t t0 = 0; t0 < c->n_rows; t0 += 16u) {
+        uint32_t t0 = 0u;
+        if (c->wt.dt == AMPK_DT_Q8_0 && tier->dot_q8_0_l2_rg && c->n_rows >= 4u) {
+            uint32_t t0_end = c->n_rows & ~3u;
+            uint32_t rg_step = (nb32 <= 32u) ? 16u : 8u;
+            for (uint32_t rg = begin; rg < end; rg += rg_step) {
+                uint32_t n_rg = (end - rg < rg_step) ? (end - rg) : rg_step;
+                const uint8_t *wqb = c->wt.q + (uint64_t)rg * q_rg_bytes;
+                const uint8_t *wsb = c->wt.s + (uint64_t)rg * s_rg_bytes;
+                for (uint32_t tk0 = 0u; tk0 < t0_end; tk0 += 4u) {
+                    const uint8_t *a_ptrs[4];
+                    float *out_ptrs[4];
+                    matmul_fill_ptrs(c, tk0, 4u, a_ptrs, out_ptrs);
+                    float y512[512];
+                    if (rg == begin && tk0 == 0u) matmul_probe_sp(c, tid, &y512[0]);
+                    tier->dot_q8_0_l2_rg(wqb, wsb, (size_t)q_rg_bytes, (size_t)s_rg_bytes, n_rg, a_ptrs, 4u, nb32, y512);
+                    for (uint32_t ri = 0u; ri < n_rg; ri++) {
+                        uint32_t r0 = (rg + ri) * 8u, cnt = (nr - r0 < 8u) ? (nr - r0) : 8u;
+                        for (uint32_t t = 0u; t < 4u; t++) {
+                            int rc = matmul_store_rows(c, out_ptrs[t], r0, y512 + (size_t)ri * 32u + t * 8u, cnt);
+                            if (rc != AMPK_OK) return rc;
+                        }
+                    }
+                }
+            }
+            t0 = t0_end;
+        }
+        for (; t0 < c->n_rows; t0 += 16u) {
             uint32_t mt = (c->n_rows - t0 < 16u) ? (c->n_rows - t0) : 16u;
             const uint8_t *a_ptrs[16];
             float *out_ptrs[16];
-            for (uint32_t t = 0; t < mt; t++) {
-                a_ptrs[t] = c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0 + t);
-                out_ptrs[t] = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + t);
-            }
+            matmul_fill_ptrs(c, t0, mt, a_ptrs, out_ptrs);
             for (uint32_t rg = begin; rg < end; rg++) {
                 const uint8_t *wq = c->wt.q + (uint64_t)rg * q_rg_bytes;
                 const uint8_t *ws = c->wt.s + (uint64_t)rg * s_rg_bytes;
-                uint32_t r0 = rg * 8u;
+                uint32_t r0 = rg * 8u, cnt = (nr - r0 < 8u) ? (nr - r0) : 8u;
                 float y128[128];
                 if (c->wt.dt == AMPK_DT_Q4_0) tier->dot_q4_0_l2(wq, ws, a_ptrs, mt, nb32, y128);
                 else tier->dot_q8_0_l2(wq, ws, a_ptrs, mt, nb32, y128);
                 for (uint32_t t = 0; t < mt; t++) {
-                    float *out_p = out_ptrs[t];
-                    for (uint32_t l = 0; l < 8u && r0 + l < nr; l++) {
-                        float y = c->bias ? (y128[t * 8u + l] + c->bias[r0 + l]) : y128[t * 8u + l];
-                        if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                        out_p[r0 + l] = y;
-                    }
+                    int rc = matmul_store_rows(c, out_ptrs[t], r0, y128 + t * 8u, cnt);
+                    if (rc != AMPK_OK) return rc;
                 }
             }
         }
@@ -924,31 +983,24 @@ static int matmul_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
                 float y4[4];
                 if (c->wt.dt == AMPK_DT_Q4_0) tier->dot_q4_0_l1(wq, ws, in_p, nb32, y4);
                 else tier->dot_q8_0_l1(wq, ws, in_p, nb32, y4);
-                for (uint32_t l = 0; l < 4u && r0 + l < nr; l++) {
-                    float y = c->bias ? (y4[l] + c->bias[r0 + l]) : y4[l];
-                    if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                    out_p[r0 + l] = y;
-                }
+                int rc = matmul_store_rows(c, out_p, r0, y4, (nr - r0 < 4u) ? (nr - r0) : 4u);
+                if (rc != AMPK_OK) return rc;
             } else {
                 for (uint32_t t0 = 0u; t0 < c->n_rows; t0 += 4u) {
                     uint32_t mt = (c->n_rows - t0 < 4u) ? (c->n_rows - t0) : 4u;
                     const uint8_t *a_ptrs[4];
+                    float *out_ptrs[4];
                     float y16[16];
-                    for (uint32_t tk = 0u; tk < mt; tk++) {
-                        a_ptrs[tk] = c->single_in ? c->single_in : view_buf_row(c->m, c->v_in, t0 + tk);
-                    }
+                    matmul_fill_ptrs(c, t0, mt, a_ptrs, out_ptrs);
                     if (c->wt.dt == AMPK_DT_Q8_0) {
                         tier->dot_q8_0_l1_mt(wq, ws, a_ptrs, mt, nb32, y16);
                     } else {
                         tier->dot_q4_0_l1_mt(wq, ws, a_ptrs, mt, nb32, y16);
                     }
+                    uint32_t cnt = (nr - r0 < 4u) ? (nr - r0) : 4u;
                     for (uint32_t tk = 0u; tk < mt; tk++) {
-                        float *out_p = c->single_out ? c->single_out : (float *)(void *)view_buf_row(c->m, c->v_out, t0 + tk);
-                        for (uint32_t l = 0; l < 4u && r0 + l < nr; l++) {
-                            float y = c->bias ? (y16[tk * 4u + l] + c->bias[r0 + l]) : y16[tk * 4u + l];
-                            if (c->check_finite && !ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                            out_p[r0 + l] = y;
-                        }
+                        int rc = matmul_store_rows(c, out_ptrs[tk], r0, y16 + tk * 4u, cnt);
+                        if (rc != AMPK_OK) return rc;
                     }
                 }
             }
@@ -960,9 +1012,9 @@ static int matmul_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
         (c->wt.dt == AMPK_DT_Q6_K && tier->dot_q6_k_4r)) {
         uint32_t r0 = begin * 4u, r1 = end * 4u;
         if (r1 > nr) r1 = nr;
-        return matmul_rows_worker(c, r0, r1);
+        return matmul_rows_worker(c, tid, r0, r1);
     }
-    return matmul_rows_worker(c, begin, end);
+    return matmul_rows_worker(c, tid, begin, end);
 }
 
 /* Dispatch parallel work through pool if multi-threaded, or directly inline on thread 0. */
