@@ -150,16 +150,22 @@ fun xavDefaultCfg(): XaiCfgMap {
     return m_25
 }
 
-// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+// Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 fun xavParsePosIntLoop(s: String, i: Long, n: Long, acc: Long): Any? {
-    if (i >= n) {
-        return acc
-    } else {
-        val c = s[i.toInt()]
-        if (c >= 48L && c <= 57L) {
-            return xavParsePosIntLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
-        } else {
+    when {
+        acc > 16L -> {
             return null
+        }
+        i >= n -> {
+            return acc
+        }
+        else -> {
+            val c = s[i.toInt()]
+            if (c >= 48L && c <= 57L) {
+                return xavParsePosIntLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+            } else {
+                return null
+            }
         }
     }
 }

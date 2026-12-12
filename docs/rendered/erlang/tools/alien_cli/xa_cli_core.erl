@@ -798,15 +798,20 @@ xac_format_ms(DtNs) ->
     Frac = al_mod(Tenths, 10),
     (al_str(Whole) ++ "." ++ al_str(Frac)).
 
-%% Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-% -spec xac_parse_uint_loop(string(), integer(), integer(), any()) -> any().
+%% Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+% -spec xac_parse_uint_loop(string(), integer(), integer(), integer()) -> any().
 xac_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> xac_parse_uint_loop(S, al_wrap((I + 1)), N, ((Acc * 10) + al_wrap((C - 48))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> nil;
+                        false -> xac_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> nil
             end
     end.
@@ -1934,7 +1939,11 @@ xac_take_uint(Flag, Rest, Opts, Key) ->
             Raw = al_car(Rest),
             Val = xac_parse_uint(Raw),
             case (Val =:= nil orelse Val =:= []) of
-                true -> al_cons(nil, ("invalid non-negative integer for " ++ Flag ++ ": " ++ Raw));
+                true ->
+                    case ((Key =:= "max-bytes") orelse (Key =:= "max-steps") orelse (Key =:= "timeout-ms")) of
+                        true -> al_cons(nil, (Flag ++ " must be a positive decimal integer (in 61-bit range): " ++ Raw));
+                        false -> al_cons(nil, ("invalid non-negative integer for " ++ Flag ++ ": " ++ Raw))
+                    end;
                 false -> xac_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, Raw))
             end
     end.

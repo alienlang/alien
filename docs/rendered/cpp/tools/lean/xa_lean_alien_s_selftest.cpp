@@ -995,6 +995,20 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       return xal_str_contains_p(al_read_file(pure_p), "(def f");
     }
   );
+  const auto col_dir = al_cat(as_dir, "/c:dir");
+  const auto col_src = al_cat(col_dir, "/col_src.aln");
+  [[maybe_unused]] const auto _mkc = al_sys_mkdir(col_dir);
+  [[maybe_unused]] const auto _wc = al_write_file(col_src, src);
+  const auto ex_cali = xal_as_exec_self(
+    std::vector<std::string>{
+      "--alien-s",
+      "--source",
+      al_cat(col_src, ":add_one"),
+      "--out",
+      col_src,
+    }
+  );
+  const auto cali_ok = ((!(al_nth(int64_t{0}, ex_cali) == int64_t{0})) && al_equal(al_read_file(col_src), src));
   const auto ex_dir = xal_as_exec_self(std::vector<std::string>{"--file", pure_p, "--out", as_dir});
   const auto dir_ok = ((!(al_nth(int64_t{0}, ex_dir) == int64_t{0})) &&
     (!(al_truthy(xal_str_contains_p(al_nth(int64_t{2}, ex_dir), "Backtrace")))));
@@ -1024,7 +1038,12 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
                               return al_and(
                                 sym_ok,
                                 [&]() -> AlVal {
-                                  return al_and(ali_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                  return al_and(
+                                    ali_ok,
+                                    [&]() -> AlVal {
+                                      return al_and(cali_ok, [&]() -> AlVal { return al_and(dir_ok, [&]() -> AlVal { return dd_ok; }); });
+                                    }
+                                  );
                                 }
                               );
                             }

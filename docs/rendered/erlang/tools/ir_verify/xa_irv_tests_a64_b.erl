@@ -5901,6 +5901,9 @@ xav_fs_test_cli_guards() ->
         xav_default_cfg()
     ),
     C16 = xav_parse_args_loop(["--strict-unpriv", "--allow-priv-isa"], xav_default_cfg()),
+    C17 = xav_parse_args_loop(["--jobs", "2305843009213693953"], xav_default_cfg()),
+    C18 = xav_parse_args_loop(["--jobs", "99999999999999999999999"], xav_default_cfg()),
+    C19 = xav_parse_args_loop(["--jobs", "8"], xav_default_cfg()),
     case al_truthy(al_car(C1)) of
         true -> "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed";
         false -> case al_truthy(al_car(C2)) of
@@ -5935,7 +5938,16 @@ xav_fs_test_cli_guards() ->
                                                                 true -> "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed";
                                                                 false -> case al_truthy(al_car(C16)) of
                                                                     true -> "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed";
-                                                                    false -> nil
+                                                                    false -> case al_truthy(al_car(C17)) of
+                                                                        true -> "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed";
+                                                                        false -> case al_truthy(al_car(C18)) of
+                                                                            true -> "cli-jobs failed: huge --jobs unexpectedly parsed";
+                                                                            false -> case (al_null(al_car(C19)) orelse (not (maps:get("jobs", al_cdr(C19), nil) =:= 8))) of
+                                                                                true -> "cli-jobs failed: valid --jobs 8 rejected";
+                                                                                false -> nil
+                                                                            end
+                                                                        end
+                                                                    end
                                                                 end
                                                             end
                                                         end

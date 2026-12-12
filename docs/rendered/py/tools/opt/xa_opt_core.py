@@ -515,14 +515,18 @@ def xao_format_ms(dt_ns):
     frac = (tenths % 10)
     return (str(whole) + "." + str(frac))
 
-# Accumulate an unsigned decimal integer from ASCII digit bytes, returning nil on invalid bytes.
+# Accumulate an unsigned decimal integer in signed 61-bit fixnum range, returning nil on invalid bytes or overflow.
 def xao_parse_uint_loop(s, i, n, acc):
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return xao_parse_uint_loop(s, al_wrap((i + 1)), n, ((acc * 10) + al_wrap((c - 48))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return None
+            else:
+                return xao_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return None
 

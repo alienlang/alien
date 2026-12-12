@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3746,6 +3746,17 @@ def xav_a64_disc_pick_reg(ca: XaiIntIntMap, cb: XaiIntIntMap, r: int, want_a: bo
         else:
             return xav_a64_disc_pick_reg(ca, cb, al_wrap((r + 1)), want_a, want_b, both_p)
 
+# Remove all discriminant-correlation keys (`100..104`) from `consts` map `c`.
+def xav_a64_del_disc_consts(c: XaiIntIntMap) -> XaiIntIntMap:
+    c0 = (map_del(c, 100) if (100 in c) else c)
+    c1 = (map_del(c0, 101) if (101 in c0) else c0)
+    c2 = (map_del(c1, 102) if (102 in c1) else c1)
+    c3 = (map_del(c2, 103) if (103 in c2) else c2)
+    if (104 in c3):
+        return map_del(c3, 104)
+    else:
+        return c3
+
 # Record or preserve diamond discriminant correlation `(100 -> k-err, 101 -> tgt, 102 -> dreg, optional 103 -> sw)` in
 # `consts`: `tgt < 0` or `sw < 0` names a unique `eslots` word and `tgt > 0` names a 30-bit GPR `sa-m` mask whose taint
 # holds only when `dreg == k-err`.
@@ -3753,104 +3764,15 @@ def xav_a64_merge_disc_consts(c0: XaiIntIntMap, ca: XaiIntIntMap, cb: XaiIntIntM
     if (al_num_eq(al_len(ca), 0) and al_num_eq(al_len(cb), 0)):
         return c0
     else:
-        c1a = (map_del(map_del((map_del(c0, 102) if (102 in c0) else c0), 100), 101) if (100 in c0) else c0)
-        c1 = (map_del(c1a, 103) if (103 in c1a) else c1a)
+        c1 = xav_a64_del_disc_consts(c0)
         sa_a = ((saa & 1073741823) | (saa >> 30))
         sa_b = ((sab & 1073741823) | (sab >> 30))
-        if ((100 in ca) and
-            (101 in ca) and
-            al_truthy((
-                lambda k:
-                    (
-                        lambda w:
-                            (
-                                lambda dr:
-                                    (
-                                        lambda hbd:
-                                            (
-                                                True
-                                                if ((100 in cb) and
-                                                    (101 in cb) and
-                                                    al_num_eq(cb.get(100), k) and
-                                                    al_num_eq(cb.get(101), w) and
-                                                    al_num_eq(al_map_get_or(cb, 102, 0), dr))
-                                                else al_or(
-                                                    (
-                                                        al_bool(al_num_eq((al_map_get_or(eb, w, 0) & 18), 0))
-                                                        if (w < 0)
-                                                        else al_bool(al_num_eq((sa_b & w), 0))
-                                                    ),
-                                                    lambda: (al_bool(al_num_eq(cb.get(dr), k)) if al_truthy(hbd) else None)
-                                                )
-                                            )
-                                    )((xav_a64_k48_p(cb.get(dr)) if (dr in cb) else None))
-                            )(al_map_get_or(ca, 102, 0))
-                    )(ca.get(101))
-            )(ca.get(100)))):
-            k = ca.get(100)
-            dr = al_map_get_or(ca, 102, 0)
-            m = map_put(map_put(map_put(c1, 100, k), 101, ca.get(101)), 102, dr)
-            if ((103 in ca) and
-                al_truthy((
-                    lambda sw:
-                        (
-                            True
-                            if ((103 in cb) and al_num_eq(cb.get(103), sw))
-                            else (
-                                True
-                                if al_num_eq((al_map_get_or(eb, sw, 0) & 18), 0)
-                                else (
-                                    (al_bool(al_num_eq(cb.get(dr), k)) if al_truthy(xav_a64_k48_p(cb.get(dr))) else None)
-                                    if (dr in cb)
-                                    else None
-                                )
-                            )
-                        )
-                )(ca.get(103)))):
-                return map_put(m, 103, ca.get(103))
-            else:
-                return m
-        elif ((100 in cb) and
-            (101 in cb) and
-            al_truthy((
-                lambda k:
-                    (
-                        lambda w:
-                            (
-                                lambda dr:
-                                    (
-                                        lambda had:
-                                            al_or(
-                                                (
-                                                    al_bool(al_num_eq((al_map_get_or(ea, w, 0) & 18), 0))
-                                                    if (w < 0)
-                                                    else al_bool(al_num_eq((sa_a & w), 0))
-                                                ),
-                                                lambda: (al_bool(al_num_eq(ca.get(dr), k)) if al_truthy(had) else None)
-                                            )
-                                    )((xav_a64_k48_p(ca.get(dr)) if (dr in ca) else None))
-                            )(al_map_get_or(cb, 102, 0))
-                    )(cb.get(101))
-            )(cb.get(100)))):
-            k = cb.get(100)
-            dr = al_map_get_or(cb, 102, 0)
-            m = map_put(map_put(map_put(c1, 100, k), 101, cb.get(101)), 102, dr)
-            if ((103 in cb) and
-                al_truthy((
-                    lambda sw:
-                        (
-                            True
-                            if al_num_eq((al_map_get_or(ea, sw, 0) & 18), 0)
-                            else (
-                                (al_bool(al_num_eq(ca.get(dr), k)) if al_truthy(xav_a64_k48_p(ca.get(dr))) else None)
-                                if (dr in ca)
-                                else None
-                            )
-                        )
-                )(cb.get(103)))):
-                return map_put(m, 103, cb.get(103))
-            else:
-                return m
+        ka = xav_a64_merge_disc_keep(c1, ca, cb, eb, sa_b)
+        kb = (xav_a64_merge_disc_keep(c1, cb, ca, ea, sa_a) if (ka is None) else None)
+        if (not (ka is None)):
+            return ka
+        elif (not (kb is None)):
+            return kb
         else:
             wa = xav_a64_disc_uniq_slot(ea, eb)
             wb = xav_a64_disc_uniq_slot(eb, ea)
@@ -3882,132 +3804,139 @@ def xav_a64_merge_disc_consts(c0: XaiIntIntMap, ca: XaiIntIntMap, cb: XaiIntIntM
                 else:
                     return c1
 
-# Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw)` in `consts` when `dreg` is written, a tracked GPR in
-# `tgt > 0` is written (preserving `mov-rr`/`csel` aliases and recording frame spills into `103`), or `sp`/a store
-# invalidates `tgt < 0` or `103`.
+# Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw, 104 -> dmask)` in `consts` when all discriminant copies
+# are written (tracking `mov-rr` copies of `dreg` in `104`), a tracked GPR in `tgt > 0` is written (preserving `mov-rr`/
+# `csel` aliases and recording frame spills into `103`), or `sp`/a store invalidates `tgt < 0` or `103`.
 def xav_a64_inval_disc_consts(c: XaiIntIntMap, ins: list[Any], st: list[Any], wmask: int, nsp: int) -> XaiIntIntMap:
     w = c.get(101)
     dr = al_map_get_or(c, 102, 0)
-    drb = xav_bit(dr)
+    dm0 = al_map_get_or(c, 104, xav_bit(dr))
     op = head(ins)
-    c1 = (
-        map_del(c, 103)
-        if ((103 in c) and
-            al_truthy((
-                lambda sw:
-                    (
-                        True
-                        if (nsp > sw)
-                        else (
-                            lambda is_st, base, lo, hi:
-                                (
-                                    (
-                                        lambda is_stk, boff:
-                                            (
-                                                (al_bool((al_wrap((boff + lo)) < al_wrap((sw + 8)))) and al_bool((al_wrap((boff + hi)) > sw)))
-                                                if al_truthy(is_stk)
-                                                else None
-                                            )
-                                    )(*(xav_a64_stk_base_off(base, st)))
-                                    if al_truthy(is_st)
-                                    else None
-                                )
-                        )(*(xav_a64_store_span(ins)))
-                    )
-            )(c.get(103))))
-        else c
+    mv_ok = (
+        (
+            (
+                (
+                    al_bool((xav_i1(ins) >= 0)) and
+                    (al_bool((xav_i1(ins) < 30)) and (al_bool((xav_i2(ins) >= 0)) and al_bool((xav_i2(ins) < 30))))
+                )
+                if al_truthy(fixnump(xav_i2(ins)))
+                else None
+            )
+            if al_truthy(fixnump(xav_i1(ins)))
+            else None
+        )
+        if al_eq(op, sym("mov-rr"))
+        else None
     )
-    c2 = (
-        map_put(c1, 103, al_wrap((al_at(st, 3) + xav_i3(ins))))
-        if ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
+    dm = (
+        (dm0 | xav_bit(xav_i1(ins)))
+        if (al_truthy(mv_ok) and (not al_num_eq((dm0 & xav_bit(xav_i2(ins))), 0)))
+        else (dm0 & (wmask ^ 1073741823))
+    )
+    if al_num_eq(dm, 0):
+        return xav_a64_del_disc_consts(c)
+    else:
+        dr1 = (dr if (not al_num_eq((dm & xav_bit(dr)), 0)) else xav_a64_first_bit(dm, 0))
+        c0a = (c if al_num_eq(dr1, dr) else map_put(c, 102, dr1))
+        c0 = (map_put(c0a, 104, dm) if (not al_num_eq(dm, xav_bit(dr1))) else (map_del(c0a, 104) if (104 in c0a) else c0a))
+        c1 = (
+            map_del(c0, 103)
+            if ((103 in c0) and
+                al_truthy((
+                    lambda sw:
+                        (
+                            True
+                            if (nsp > sw)
+                            else (
+                                lambda is_st, base, lo, hi:
+                                    (
+                                        (
+                                            lambda is_stk, boff:
+                                                (
+                                                    (al_bool((al_wrap((boff + lo)) < al_wrap((sw + 8)))) and al_bool((al_wrap((boff + hi)) > sw)))
+                                                    if al_truthy(is_stk)
+                                                    else None
+                                                )
+                                        )(*(xav_a64_stk_base_off(base, st)))
+                                        if al_truthy(is_st)
+                                        else None
+                                    )
+                            )(*(xav_a64_store_span(ins)))
+                        )
+                )(c0.get(103))))
+            else c0
+        )
+        c2 = (
+            map_put(c1, 103, al_wrap((al_at(st, 3) + xav_i3(ins))))
+            if ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
+                (w > 0) and
+                al_truthy(al_at(st, 1)) and
+                al_equal(xav_i2(ins), 29) and
+                al_truthy(fixnump(xav_i3(ins))) and
+                (xav_i3(ins) < 0) and
+                al_truthy(fixnump(xav_i1(ins))) and
+                (xav_i1(ins) >= 0) and
+                (xav_i1(ins) < 30) and
+                (not al_num_eq((w & xav_bit(xav_i1(ins))), 0)))
+            else c1
+        )
+        if (al_truthy(mv_ok) and (w > 0) and (not al_num_eq((w & xav_bit(xav_i2(ins))), 0))):
+            return map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
+        elif (al_eq(op, sym("csel")) and
             (w > 0) and
-            al_truthy(al_at(st, 1)) and
-            al_equal(xav_i2(ins), 29) and
-            al_truthy(fixnump(xav_i3(ins))) and
-            (xav_i3(ins) < 0) and
             al_truthy(fixnump(xav_i1(ins))) and
+            al_truthy(fixnump(xav_i2(ins))) and
+            al_truthy(fixnump(xav_i3(ins))) and
             (xav_i1(ins) >= 0) and
             (xav_i1(ins) < 30) and
-            (not al_num_eq((w & xav_bit(xav_i1(ins))), 0)))
-        else c1
-    )
-    if (al_eq(op, sym("mov-rr")) and
-        (w > 0) and
-        al_num_eq((wmask & drb), 0) and
-        al_truthy(fixnump(xav_i1(ins))) and
-        al_truthy(fixnump(xav_i2(ins))) and
-        (xav_i1(ins) >= 0) and
-        (xav_i1(ins) < 30) and
-        (xav_i2(ins) >= 0) and
-        (xav_i2(ins) < 30) and
-        (not al_num_eq((w & xav_bit(xav_i2(ins))), 0))):
-        return map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
-    elif (al_eq(op, sym("csel")) and
-        (w > 0) and
-        al_num_eq((wmask & drb), 0) and
-        al_truthy(fixnump(xav_i1(ins))) and
-        al_truthy(fixnump(xav_i2(ins))) and
-        al_truthy(fixnump(xav_i3(ins))) and
-        (xav_i1(ins) >= 0) and
-        (xav_i1(ins) < 30) and
-        (xav_i2(ins) >= 0) and
-        (xav_i2(ins) < 30) and
-        (xav_i3(ins) >= 0) and
-        (xav_i3(ins) < 30) and
-        al_truthy((
-            lambda sa:
-                (
+            (xav_i2(ins) >= 0) and
+            (xav_i2(ins) < 30) and
+            (xav_i3(ins) >= 0) and
+            (xav_i3(ins) < 30) and
+            al_truthy((
+                lambda sa:
                     (
-                        al_bool((not al_num_eq((w & xav_bit(xav_i2(ins))), 0))) and
-                        al_bool(al_num_eq((sa & xav_bit(xav_i3(ins))), 0))
-                    ) or
-                    (
-                        al_bool((not al_num_eq((w & xav_bit(xav_i3(ins))), 0))) and
-                        al_bool(al_num_eq((sa & xav_bit(xav_i2(ins))), 0))
+                        (
+                            al_bool((not al_num_eq((w & xav_bit(xav_i2(ins))), 0))) and
+                            al_bool(al_num_eq((sa & xav_bit(xav_i3(ins))), 0))
+                        ) or
+                        (
+                            al_bool((not al_num_eq((w & xav_bit(xav_i3(ins))), 0))) and
+                            al_bool(al_num_eq((sa & xav_bit(xav_i2(ins))), 0))
+                        )
                     )
-                )
-        )(((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30))))):
-        return map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
-    elif (not al_num_eq((wmask & drb), 0)):
-        d0 = map_del(map_del((map_del(c2, 102) if (102 in c2) else c2), 100), 101)
-        if (103 in d0):
-            return map_del(d0, 103)
-        else:
-            return d0
-    elif (w > 0):
-        if al_num_eq((wmask & w), 0):
-            return c2
-        else:
-            nw = (w & (wmask ^ 1073741823))
-            if (nw > 0):
-                return map_put(c2, 101, nw)
-            elif (103 in c2):
-                return map_put(map_del(c2, 103), 101, c2.get(103))
+            )(((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30))))):
+            return map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
+        elif (w > 0):
+            if al_num_eq((wmask & w), 0):
+                return c2
             else:
-                return map_del(map_del((map_del(c2, 102) if (102 in c2) else c2), 100), 101)
-    elif ((nsp > w) or
-        al_truthy((
-            lambda is_st, base, lo, hi:
-                (
+                nw = (w & (wmask ^ 1073741823))
+                if (nw > 0):
+                    return map_put(c2, 101, nw)
+                elif (103 in c2):
+                    return map_put(map_del(c2, 103), 101, c2.get(103))
+                else:
+                    return xav_a64_del_disc_consts(c2)
+        elif ((nsp > w) or
+            al_truthy((
+                lambda is_st, base, lo, hi:
                     (
-                        lambda is_stk, boff:
-                            (
-                                (al_bool((al_wrap((boff + lo)) < al_wrap((w + 8)))) and al_bool((al_wrap((boff + hi)) > w)))
-                                if al_truthy(is_stk)
-                                else None
-                            )
-                    )(*(xav_a64_stk_base_off(base, st)))
-                    if al_truthy(is_st)
-                    else None
-                )
-        )(*(xav_a64_store_span(ins))))):
-        d0 = map_del(map_del((map_del(c2, 102) if (102 in c2) else c2), 100), 101)
-        if (103 in d0):
-            return map_del(d0, 103)
+                        (
+                            lambda is_stk, boff:
+                                (
+                                    (al_bool((al_wrap((boff + lo)) < al_wrap((w + 8)))) and al_bool((al_wrap((boff + hi)) > w)))
+                                    if al_truthy(is_stk)
+                                    else None
+                                )
+                        )(*(xav_a64_stk_base_off(base, st)))
+                        if al_truthy(is_st)
+                        else None
+                    )
+            )(*(xav_a64_store_span(ins))))):
+            return xav_a64_del_disc_consts(c2)
         else:
-            return d0
-    else:
-        return c2
+            return c2
 
 # Drop both `sa-m` halves for every register in `rm` and clear `eslots` bit 2 on `slot-w` (when `< 0`) on `st`.
 def xav_a64_st_drop_sa_mask(st: list[Any], rm: int, slot_w: int) -> list[Any]:
@@ -4120,18 +4049,44 @@ def xav_a64_sa_disc_clear(imap: list[Any], s: int, i0: int, st: list[Any], sums:
             a = xav_i1(ins1)
             b = xav_i2(ins1)
             consts = al_at(st, 13)
-            dr = (al_map_get_or(consts, 102, 0) if ((100 in consts) and (101 in consts)) else 0)
-            rc = (b if al_equal(a, dr) else (a if al_equal(b, dr) else (b if al_equal(a, 0) else (a if al_equal(b, 0) else -1))))
+            dm_dr = (
+                al_map_get_or(consts, 104, xav_bit(al_map_get_or(consts, 102, 0)))
+                if ((100 in consts) and (101 in consts))
+                else 0
+            )
+            a_dr = (
+                (
+                    al_bool((a >= 0)) and
+                    (al_bool((a < 30)) and al_bool((not al_num_eq((dm_dr & xav_bit(a)), 0))))
+                )
+                if al_truthy(fixnump(a))
+                else None
+            )
+            b_dr = (
+                (
+                    al_bool((b >= 0)) and
+                    (al_bool((b < 30)) and al_bool((not al_num_eq((dm_dr & xav_bit(b)), 0))))
+                )
+                if al_truthy(fixnump(b))
+                else None
+            )
+            rc = (b if al_truthy(a_dr) else (a if al_truthy(b_dr) else (b if al_equal(a, 0) else (a if al_equal(b, 0) else -1))))
             if ((rc < 0) or (not (rc in consts)) or (not al_truthy(xav_a64_k48_p(consts.get(rc))))):
                 return (0, 0)
             else:
                 k_test = consts.get(rc)
                 from_c = (
-                    al_bool((100 in consts)) and
                     (
-                        al_bool((101 in consts)) and
-                        ((al_equal(a, dr) or al_equal(b, dr)) and al_bool((not al_num_eq(consts.get(100), k_test))))
+                        (
+                            al_bool((not al_num_eq(consts.get(100), k_test)))
+                            if al_truthy((a_dr if al_truthy(a_dr) else b_dr))
+                            else None
+                        )
+                        if (101 in consts)
+                        else None
                     )
+                    if (100 in consts)
+                    else None
                 )
                 t1 = (consts.get(101) if al_truthy(from_c) else 0)
                 rm0 = (t1 if (al_truthy(from_c) and (t1 > 0)) else 0)
@@ -4230,11 +4185,13 @@ def xav_a64_step_consts_extra(op: str, ins: list[Any], st: list[Any], ctx: list[
         elif (stringp(xav_i1(ins)) and (not al_num_eq((csa & 2199023255552), 0))):
             sv = al_map_get_or(al_at(al_at(ctx, 9), 0), xav_i1(ins), None)
             if (vecp(sv) and (al_len(sv) >= 7) and al_truthy(xav_a64_k48_p(al_at(sv, 6)))):
-                return map_put(map_put(nconsts1, 100, al_at(sv, 6)), 101, 2)
+                return map_put(map_put(xav_a64_del_disc_consts(nconsts1), 100, al_at(sv, 6)), 101, 2)
             else:
                 return nconsts1
         else:
             return nconsts1
+    elif al_equal(__xar_case_k, sym("csel")):
+        return xav_a64_csel_disc_consts(ins, st, ctx, nconsts1, idx)
     elif al_equal(__xar_case_k, sym("cset")):
         d = xav_i1(ins)
         cc = xav_i2(ins)
@@ -4960,7 +4917,11 @@ def xav_a64_sa_x1d_keep(k: int, rm: int, dr: int, g_oth: int, h0_oth: bool, x0_o
     if al_truthy((
         (al_bool(al_num_eq(x0_oth, k)) if al_truthy(h0_oth) else None)
         if al_num_eq(dr, 0)
-        else (al_bool(al_num_eq(so_oth.get(390), k)) if al_truthy(h1_oth) else None)
+        else (
+            (al_bool(al_num_eq(so_oth.get(390), k)) if al_truthy(h1_oth) else None)
+            if al_num_eq(dr, 1)
+            else None
+        )
     )):
         return rm
     elif (al_truthy(p1_oth) and

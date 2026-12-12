@@ -3072,7 +3072,7 @@ private func xavA64StepInst(_ ins: [Any], _ st: [Any], _ fnEntries: XaiStrSet, _
                 let nconsts = ({
                     let nc1 = ((!(nonstGpr != nil) && (nconsts1.index(forKey: 4000) != nil)) ? xavA64ConstsSlotInval(nconsts1, ins, st) : nconsts1)
                     switch op {
-                    case "bl", "cset", "stur-x", "str-x", "stp-off", "ldur-x", "ldr-x", "ldp-off", "adr-lbl-add":
+                    case "bl", "csel", "cset", "stur-x", "str-x", "stp-off", "ldur-x", "ldr-x", "ldp-off", "adr-lbl-add":
                         return xavA64StepConstsExtra(op, ins, st, ctx, csa, nc1, idx)
                     default:
                         return nc1

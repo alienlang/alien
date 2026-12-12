@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2765,17 +2765,37 @@ def xa_air_opt_ll_arg_facts(opnd, valtbl, blocks):
                         al_equal(rn, "rt_b_bytes_skip_ws") or
                         al_equal(rn, "rt_b_bytes_scan_atom") or
                         al_equal(rn, "rt_b_bytes_find_json_special")) else (["kind", "f64-vec"] if (al_equal(rn, "rt_fbip_f64_vec_set") or al_equal(rn, "rt_b_f64_vec_set")) else (["kind", "f32-vec"] if (al_equal(rn, "rt_fbip_f32_vec_set") or al_equal(rn, "rt_b_f32_vec_set")) else (["kind", "i64-vec"] if (al_equal(rn, "rt_fbip_i64_vec_set") or al_equal(rn, "rt_b_i64_vec_set")) else (["kind", "i32-vec"] if (al_equal(rn, "rt_fbip_i32_vec_set") or al_equal(rn, "rt_b_i32_vec_set")) else (["kind", "u8-vec"] if (al_equal(rn, "rt_fbip_u8_vec_set") or al_equal(rn, "rt_b_u8_vec_set")) else xa_air_opt_h_def_proven_fact(op, as_)))))))
-            )(str(xa_air_v_op_arg1(head(as_)))) if (al_equal(op, "call.rt") and pairp(as_) and al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))) else xa_air_opt_h_def_proven_fact(op, as_))
-            if (pf is None):
-                return fs
+            )(str(xa_air_v_op_arg1(head(as_)))) if (al_equal(op, "call.rt") and pairp(as_) and al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))) else (["range", xa_air_v_op_arg1(head(as_)), xa_air_v_op_arg1(head(as_))] if (al_equal(op, "h.const") and
+                pairp(as_) and
+                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) and
+                al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(as_))))) else xa_air_opt_h_def_proven_fact(op, as_)))
+            fs1 = (fs if (pf is None) else xa_air_opt_facts_add(fs, pf))
+            if (pairp(pf) and al_equal(head(pf), "range")):
+                return xa_air_opt_facts_add(fs1, "fix")
             else:
-                return xa_air_opt_facts_add(fs, pf)
+                return fs1
         else:
             return fs
     else:
         return None
 
-# Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
+# local
+def xa_air_opt_ll_facts_cover_p(need, have):
+    if (need is None):
+        return True
+    elif al_truthy(xa_air_opt_licm_facts_sub_p([head(need)], have)):
+        return xa_air_opt_ll_facts_cover_p(tail(need), have)
+    elif (pairp(head(need)) and
+        al_equal(str(head(head(need))), "range") and
+        al_num_eq(xa_list_len(head(need)), 3)):
+        hr = xa_air_opt_bw_range_fact(have)
+        if ((not (hr is None)) and (nth(1, head(need)) <= head(hr)) and (tail(hr) <= nth(2, head(need)))):
+            return xa_air_opt_ll_facts_cover_p(tail(need), have)
+        else:
+            return None
+    else:
+        return None
+
 def xa_air_opt_ll_args_ok_p(cargs, cparams, valtbl, blocks):
     if ((cargs is None) and (cparams is None)):
         return True
@@ -2785,29 +2805,23 @@ def xa_air_opt_ll_args_ok_p(cargs, cparams, valtbl, blocks):
         a = head(cargs)
         p = head(cparams)
         aty = xa_air_v_op_type(a, valtbl)
-        pty = xa_air_v_param_type(p)
         pfs = xa_air_v_param_facts(p)
         if ((not (aty is None)) and
-            al_truthy(xa_air_type_eq_p(aty, pty)) and
+            al_truthy(xa_air_type_eq_p(aty, xa_air_v_param_type(p))) and
             ((pfs is None) or
-                al_truthy(xa_air_opt_licm_facts_sub_p(pfs, xa_air_opt_ll_arg_facts(a, valtbl, blocks))))):
+                al_truthy(xa_air_opt_ll_facts_cover_p(pfs, xa_air_opt_ll_arg_facts(a, valtbl, blocks))))):
             return xa_air_opt_ll_args_ok_p(tail(cargs), tail(cparams), valtbl, blocks)
         else:
             return None
 
-# Verifies every `ret` operand in `cblocks` covers every fact in `need-facts` (so `post_bname`'s param stays sound).
 # local
 def xa_air_opt_ll_rets_cover_p(cblocks: list[Any], b: int, nb: int, cvaltbl, need_facts):
     if ((need_facts is None) or (b >= nb)):
         return True
     else:
         tm = xa_air_blk_term(al_vec_ref(cblocks, b))
-        top = ("" if (tm is None) else xa_air_opt_licm_opstr(xa_air_term_op(tm)))
-        if al_equal(top, "ret"):
-            if al_truthy(xa_air_opt_licm_facts_sub_p(
-                need_facts,
-                xa_air_opt_ll_arg_facts(head(xa_air_term_args(tm)), cvaltbl, cblocks)
-            )):
+        if ((not (tm is None)) and al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "ret")):
+            if al_truthy(xa_air_opt_ll_facts_cover_p(need_facts, xa_air_opt_ll_arg_facts(head(xa_air_term_args(tm)), cvaltbl, cblocks))):
                 return xa_air_opt_ll_rets_cover_p(cblocks, al_wrap((b + 1)), nb, cvaltbl, need_facts)
             else:
                 return None
@@ -2833,7 +2847,6 @@ def xa_air_opt_ll_ren_maps(cblocks: list[Any], b: int, nb: int, pfx, vren, bren)
         v2 = xa_air_opt_ll_ren_is(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), pfx, v1)
         return xa_air_opt_ll_ren_maps(cblocks, al_wrap((b + 1)), nb, pfx, v2, map_put(bren, xa_air_blk_name(blk), (pfx + xa_air_blk_name(blk))))
 
-# Adds parameter/dst name renamings `nm -> (var pfx++nm)` to `vren`.
 # local
 def xa_air_opt_ll_ren_ps(ps, pfx, vren):
     if (ps is None):
@@ -2842,7 +2855,6 @@ def xa_air_opt_ll_ren_ps(ps, pfx, vren):
         nm = head(head(ps))
         return xa_air_opt_ll_ren_ps(tail(ps), pfx, map_put(vren, nm, [sym("var"), (pfx + nm)]))
 
-# Adds instruction dst renamings across `insts[i..n)` to `vren`.
 # local
 def xa_air_opt_ll_ren_is(insts: list[Any], i: int, n: int, pfx, vren):
     if (i >= n):
@@ -4544,8 +4556,15 @@ def xa_air_opt_sb_mk_bypass(ed, idx: int, plan, pfx):
         blk2 = xa_air_mk_blk(-1, b2_nm, None, [i_sh, i_fv], xa_air_mk_term("jump", [href_new], None, None), None)
         return cons(b0_nm, [blk0, blk1, blk2, fb_blk])
     elif al_truthy(need_b2):
-        blk2 = xa_air_mk_blk(-1, b2_nm, None, [], xa_air_mk_term("jump", [href_new], None, None), None)
-        return cons(b0_nm, [blk0, blk1, blk2, fb_blk])
+        return cons(
+            b0_nm,
+            [
+                blk0,
+                blk1,
+                xa_air_mk_blk(-1, b2_nm, None, [], xa_air_mk_term("jump", [href_new], None, None), None),
+                fb_blk
+            ]
+        )
     else:
         return cons(b0_nm, [blk0, blk1, fb_blk])
 
@@ -4680,12 +4699,8 @@ def xa_air_opt_sb_rounds(fn, rem: int, done_j):
         return fn
     else:
         pri = xa_air_opt_blks_pri(blocks, blkidx)
-        preds_m = nth(0, pri)
-        rpo = nth(1, pri)
-        idom = nth(2, pri)
         pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, {})
-        def_m = xa_air_opt_sb_defs_bs(blocks, 0, nb, {})
-        res = xa_air_opt_sb_try_rpo(fn, rpo, blocks, blkidx, preds_m, pred_cnt, idom, def_m, xa_air_fn_valtbl(fn), done_j)
+        res = xa_air_opt_sb_try_rpo(fn, nth(1, pri), blocks, blkidx, nth(0, pri), pred_cnt, nth(2, pri), xa_air_opt_sb_defs_bs(blocks, 0, nb, {}), xa_air_fn_valtbl(fn), done_j)
         if (res is None):
             return fn
         else:
@@ -4699,4 +4714,578 @@ def xa_air_opt_l_str_bypass_fn(fn):
         return fn
     else:
         return xa_air_opt_sb_rounds(fn, 4, {})
+
+# True when any function in `fns` contains an AIR-H `h.str.len` or `h.fx.sub` instruction (fast skip on AIR-L modules).
+# local
+def xa_air_ipa_hrel_any_h_p(fns):
+    if (fns is None):
+        return None
+    else:
+        blks = xa_air_fn_blocks(head(fns))
+        nb = al_len(blks)
+        if al_truthy(xa_air_ipa_hrel_any_blks(blks, 0, nb)):
+            return True
+        else:
+            return xa_air_ipa_hrel_any_h_p(tail(fns))
+
+# Returns true if any block in `blks[b..nb)` contains an AIR-H opcode eligible for `hrel` IPA.
+# local
+def xa_air_ipa_hrel_any_blks(blks, b: int, nb: int):
+    if (b >= nb):
+        return None
+    else:
+        is_ = xa_air_blk_insts(al_vec_ref(blks, b))
+        if al_truthy(xa_air_ipa_hrel_any_is(is_, 0, al_len(is_))):
+            return True
+        else:
+            return xa_air_ipa_hrel_any_blks(blks, al_wrap((b + 1)), nb)
+
+# Scans one instruction vector for `h.fx.*`, `h.str.len`, or `h.refine` opcodes.
+# local
+def xa_air_ipa_hrel_any_is(is_, i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        op = str(xa_air_inst_op(al_vec_ref(is_, i)))
+        if (al_equal(op, "h.str.len") or al_equal(op, "h.fx.sub")):
+            return True
+        else:
+            return xa_air_ipa_hrel_any_is(is_, al_wrap((i + 1)), n)
+
+# Map AIR-H fixnum comparison opcode to AIR-L equivalent for `xa-air-ipa-lr-edge-rm`, else nil.
+# local
+def xa_air_ipa_hrel_cmp(op):
+    if al_equal(op, "h.fx.gt"):
+        return "l.gt"
+    elif al_equal(op, "h.fx.ge"):
+        return "l.ge"
+    elif al_equal(op, "h.fx.lt"):
+        return "l.lt"
+    elif al_equal(op, "h.fx.le"):
+        return "l.le"
+    elif al_equal(op, "h.fx.eq"):
+        return "l.eq"
+    elif al_equal(op, "h.fx.ne"):
+        return "l.ne"
+    else:
+        return None
+
+# Range-only argument merger for AIR-H IPA (never touches `plen`, avoiding spurious length-change flags).
+# local
+def xa_air_ipa_hrel_merge_args(tgt, blk_edge_p, args, ps, idx: int, vrm, nprng, widen_p, chg):
+    if (ps is None):
+        return cons(nprng, chg)
+    else:
+        p = head(ps)
+        pn = xa_air_v_param_name(p)
+        pty = str(xa_air_v_param_type(p))
+        pfs = xa_air_v_param_facts(p)
+        k = (tgt + ":" + str(idx))
+        has_a = pairp(args)
+        a = (head(args) if al_truthy(has_a) else None)
+        self_id = (
+            (
+                (al_eq(xa_air_v_op_tag(a), sym("var")) and al_equal(xa_air_v_op_arg1(a), pn))
+                if al_truthy(has_a)
+                else None
+            )
+            if al_truthy(blk_edge_p)
+            else None
+        )
+        old_r = nprng.get(k)
+        new_r = (old_r if al_truthy(self_id) else (xa_air_ipa_lr_rng_join(
+            old_r,
+            (xa_air_ipa_lr_val_rng(a, vrm) if al_truthy(has_a) else sym("top")),
+            widen_p
+        ) if (al_equal(pty, "val") and (al_truthy(blk_edge_p) or al_truthy(xa_air_v_has_fact_p(pfs, "fix")))) else sym("top")))
+        r_chg = al_bool((not al_equal(old_r, new_r)))
+        return xa_air_ipa_hrel_merge_args(tgt, blk_edge_p, (tail(args) if al_truthy(has_a) else None), tail(ps), al_wrap((idx + 1)), vrm, (map_put(nprng, k, new_r) if al_truthy(r_chg) else nprng), widen_p, (chg if al_truthy(chg) else r_chg))
+
+# Merges call-site arguments into candidate `tgt`'s parameter range map during AIR-H IPA.
+# local
+def xa_air_ipa_hrel_merge_site(tgt, args, cands, vrm, nprng, widen_p, chg):
+    cfn = cands.get(tgt)
+    r1 = (
+        cons(nprng, chg)
+        if (cfn is None)
+        else xa_air_ipa_hrel_merge_args(tgt, None, args, xa_air_fn_params(cfn), 0, vrm, nprng, widen_p, chg)
+    )
+    pt = xa_air_wproof_partner(tgt)
+    pfn = (None if (pt is None) else cands.get(pt))
+    if (pfn is None):
+        return r1
+    else:
+        return xa_air_ipa_hrel_merge_args(pt, None, args, xa_air_fn_params(pfn), 0, vrm, head(r1), widen_p, tail(r1))
+
+# Transfer one AIR-H block's instructions for relational `len-sub` + interval IPA.
+# local
+def xa_air_ipa_hrel_insts(insts, i: int, n: int, valtbl, cands, vrm, st, cm, nprng, nrel, widen_p, chg):
+    if (i >= n):
+        return [vrm, st, cm, nprng, nrel, chg]
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        dsts = xa_air_inst_dsts(ins)
+        one = (pairp(dsts) and al_bool((tail(dsts) is None)))
+        d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
+        is_call = (
+            (al_equal(op, "call") or al_equal(op, "call.u")) and
+            (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+        )
+        tgt = (str(xa_air_v_op_arg1(head(args))) if al_truthy(is_call) else None)
+        mr = (
+            cons(nprng, chg)
+            if (tgt is None)
+            else xa_air_ipa_hrel_merge_site(tgt, tail(args), cands, vrm, nprng, widen_p, chg)
+        )
+        lr = (
+            cons(nrel, tail(mr))
+            if (tgt is None)
+            else xa_air_ipa_lsub_site(tgt, tail(args), cands, st, nrel, tail(mr))
+        )
+        rtn = (
+            str(xa_air_v_op_arg1(head(args)))
+            if (al_equal(op, "call.rt") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
+            else ""
+        )
+        pvlen_p = (
+            True
+            if al_equal(rtn, "rt_b_i32_vec_len")
+            else (
+                True
+                if al_equal(rtn, "rt_b_i64_vec_len")
+                else (
+                    True
+                    if al_equal(rtn, "rt_b_u8_vec_len")
+                    else (
+                        True
+                        if al_equal(rtn, "rt_b_f64_vec_len")
+                        else (
+                            True
+                            if al_equal(rtn, "rt_b_f32_vec_len")
+                            else (
+                                (
+                                    (
+                                        (
+                                            lambda fs:
+                                                al_or(xa_air_opt_licm_str_kind_p(fs), lambda: xa_air_opt_licm_pvec_kind_p(fs))
+                                        )(xa_air_v_val_facts(xa_air_v_op_arg1(nth(1, args)), valtbl))
+                                        if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))
+                                        else None
+                                    )
+                                    if pairp(tail(args))
+                                    else None
+                                )
+                                if al_equal(rtn, "rt_b_len")
+                                else None
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        ctz_p = (
+            al_equal(rtn, "rt_b_i64_ctz") or
+            (
+                al_equal(rtn, "rt_b_i64_clz") or
+                (
+                    al_equal(rtn, "rt_b_i64_popcnt") or
+                    (
+                        al_equal(rtn, "rt_b_u64_ctz") or
+                        (al_equal(rtn, "rt_b_u64_clz") or al_equal(rtn, "rt_b_u64_popcnt"))
+                    )
+                )
+            )
+        )
+        vrm1 = (vrm if (not al_truthy(one)) else ((
+            lambda k:
+                (
+                    map_put(vrm, d0, cons(k, k))
+                    if (al_truthy(xa_air_opt_kb_word_p(k)) and
+                        (k >= -1152921504606846976) and
+                        (k <= 1152921504606846975))
+                    else vrm
+                )
+        )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.const") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-i"))) else (map_put(vrm, d0, cons(0, 1152921504606846975)) if (al_equal(op, "h.str.len") or al_truthy(pvlen_p)) else (map_put(vrm, d0, cons(0, 64)) if al_truthy(ctz_p) else (map_put(vrm, d0, cons(-2147483648, 2147483647)) if al_equal(rtn, "rt_b_i32_vec_ref") else (map_put(vrm, d0, cons(0, 255)) if (al_equal(rtn, "rt_b_u8_vec_ref") or
+            al_equal(rtn, "rt_b_char_code_at") or
+            al_equal(rtn, "rt_b_bytes_u8_at")) else (map_put(vrm, d0, cons(0, 65535)) if al_equal(rtn, "rt_b_bytes_u16_at") else (map_put(vrm, d0, cons(0, 4294967295)) if al_equal(rtn, "rt_b_bytes_u32_at") else ((
+            lambda r:
+                (map_put(vrm, d0, r) if (al_eq(r, sym("bot")) or pairp(r)) else vrm)
+        )(xa_air_ipa_lr_val_rng(head(args), vrm)) if (al_equal(op, "h.refine") and pairp(args)) else ((
+            lambda ra, rb:
+                (map_put(vrm, d0, sym("bot")) if (al_eq(ra, sym("bot")) or al_eq(rb, sym("bot"))) else ((
+                    lambda sp:
+                        (
+                            lambda lo0:
+                                (
+                                    lambda hi0:
+                                        (
+                                            map_put(vrm, d0, cons(lo0, hi0))
+                                            if ((lo0 >= -1152921504606846976) and (hi0 <= 1152921504606846975))
+                                            else vrm
+                                        )
+                                )(((tail(ra) - head(rb)) if al_truthy(sp) else (tail(ra) + tail(rb))))
+                        )(((head(ra) - tail(rb)) if al_truthy(sp) else (head(ra) + head(rb))))
+                )(al_equal(op, "h.fx.sub")) if (pairp(ra) and
+                    pairp(rb) and
+                    (not (head(ra) is None)) and
+                    (not (tail(ra) is None)) and
+                    (not (head(rb) is None)) and
+                    (not (tail(rb) is None))) else vrm))
+        )(xa_air_ipa_lr_val_rng(nth(0, args), vrm), xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if ((al_equal(op, "h.fx.add") or al_equal(op, "h.fx.sub")) and pairp(args) and pairp(tail(args))) else ((
+            lambda ra, rb:
+                (map_put(vrm, d0, sym("bot")) if (al_eq(ra, sym("bot")) or al_eq(rb, sym("bot"))) else ((
+                    lambda lo0, hi0:
+                        (map_put(vrm, d0, cons(lo0, hi0)) if al_truthy(xa_air_ipa_lr_rng_ok_p(lo0, hi0)) else vrm)
+                )((None if (head(ra) is None) else xa_air_dp_sar_exact(head(ra), head(rb))), (None if (tail(ra) is None) else xa_air_dp_sar_exact(tail(ra), head(rb)))) if (pairp(ra) and
+                    pairp(rb) and
+                    (not (head(rb) is None)) and
+                    al_equal(head(rb), tail(rb)) and
+                    (head(rb) >= 0) and
+                    (head(rb) <= 60)) else vrm))
+        )(xa_air_ipa_lr_val_rng(nth(0, args), vrm), xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if (al_equal(op, "h.fx.shr") and pairp(args) and pairp(tail(args))) else ((
+            lambda r0:
+                (
+                    lambda r1:
+                        (
+                            lambda nn0:
+                                (
+                                    lambda nn1:
+                                        (
+                                            lambda hi0:
+                                                (
+                                                    lambda hi1:
+                                                        (
+                                                            lambda nhi:
+                                                                (map_put(vrm, d0, cons(0, nhi)) if (al_truthy(nn0) or al_truthy(nn1)) else vrm)
+                                                        )(((hi0 if (hi0 < hi1) else hi1) if ((not (hi0 is None)) and (not (hi1 is None))) else (hi0 if (not (hi0 is None)) else hi1)))
+                                                )((tail(r1) if (al_truthy(nn1) and (not (tail(r1) is None))) else None))
+                                        )((tail(r0) if (al_truthy(nn0) and (not (tail(r0) is None))) else None))
+                                )((pairp(r1) and (al_bool((not (head(r1) is None))) and al_bool((head(r1) >= 0)))))
+                        )((pairp(r0) and (al_bool((not (head(r0) is None))) and al_bool((head(r0) >= 0)))))
+                )(xa_air_ipa_lr_val_rng(nth(1, args), vrm))
+        )(xa_air_ipa_lr_val_rng(nth(0, args), vrm)) if (al_equal(op, "h.fx.and") and pairp(args) and pairp(tail(args))) else vrm))))))))))))
+        st1 = (st if (not al_truthy(one)) else (map_put(st, ("lbv:" + d0), cons(xa_air_opt_dp_ref_get(xa_air_v_op_arg1(head(args)), st), 0)) if (al_equal(op, "h.str.len") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else (map_put(st, ("lbv:" + d0), cons(xa_air_opt_dp_ref_get(xa_air_v_op_arg1(nth(1, args)), st), 0)) if (al_truthy(pvlen_p) and pairp(tail(args)) and al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) else ((
+            lambda av:
+                (
+                    lambda s1:
+                        (lambda lb: (s1 if (lb is None) else map_put(s1, ("lbv:" + d0), lb)))(st.get(("lbv:" + av)))
+                )(map_put(st, ("ref:" + d0), xa_air_opt_dp_ref_get(av, st)))
+        )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else ((
+            lambda lb, rb:
+                (
+                    map_put(st, ("lbv:" + d0), cons(head(lb), (tail(lb) + head(rb))))
+                    if (pairp(lb) and
+                        pairp(rb) and
+                        (not (head(rb) is None)) and
+                        al_equal(head(rb), tail(rb)) and
+                        ((tail(lb) + head(rb)) >= 0) and
+                        ((tail(lb) + head(rb)) <= 64))
+                    else st
+                )
+        )(st.get(("lbv:" + xa_air_v_op_arg1(nth(0, args)))), xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if (al_equal(op, "h.fx.sub") and
+            pairp(args) and
+            pairp(tail(args)) and
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var"))) else st)))))
+        cop = (xa_air_ipa_hrel_cmp(op) if (al_truthy(one) and pairp(args) and pairp(tail(args))) else None)
+        cm1 = (cm if (cop is None) else map_put(cm, d0, [cop, nth(0, args), nth(1, args)]))
+        return xa_air_ipa_hrel_insts(insts, al_wrap((i + 1)), n, valtbl, cands, vrm1, st1, cm1, head(mr), head(lr), widen_p, tail(lr))
+
+# Push one block-ref edge for AIR-H relational + interval IPA (back-edges to `b=0` merge into `nprng`/`nrel` too!).
+# local
+def xa_air_ipa_hrel_push(nm, op, blkidx, blks, cands, vrm, st, nprng, nbrng, nrel, pst, widen_p, chg):
+    if (not al_eq(xa_air_v_op_tag(op), sym("blk-ref"))):
+        return [nprng, nbrng, nrel, pst, chg]
+    else:
+        tbn = str(xa_air_v_op_arg1(op))
+        tbi = blkidx.get(tbn)
+        if (tbi is None):
+            return [nprng, nbrng, nrel, pst, chg]
+        else:
+            ea = xa_air_v_op_arg2(op)
+            bps = xa_air_blk_params(al_vec_ref(blks, tbi))
+            b0_c = (al_bool(al_num_eq(tbi, 0)) and al_bool((nm in cands)))
+            mr = (
+                xa_air_ipa_hrel_merge_args(nm, True, ea, bps, 0, vrm, nprng, widen_p, chg)
+                if al_truthy(b0_c)
+                else xa_air_ipa_hrel_merge_args((nm + ":" + tbn), True, ea, bps, 0, vrm, nbrng, widen_p, chg)
+            )
+            lr = (
+                xa_air_ipa_lsub_site(nm, ea, cands, st, nrel, tail(mr))
+                if al_truthy(b0_c)
+                else cons(nrel, tail(mr))
+            )
+            old = pst.get(tbi)
+            pst1 = (map_put(pst, tbi, cons(vrm, st)) if (old is None) else (pst if al_eq(old, sym("multi")) else map_put(pst, tbi, sym("multi"))))
+            return [
+                (head(mr) if al_truthy(b0_c) else nprng),
+                (nbrng if al_truthy(b0_c) else head(mr)),
+                head(lr),
+                pst1,
+                tail(lr)
+            ]
+
+# Pushes every `sw-arm` and `default` target of an AIR-H `switch` terminator through `xa-air-ipa-hrel-push`.
+# local
+def xa_air_ipa_hrel_push_sw(ops, nm, blkidx, blks, cands, vr1, st1, np1, nbrng, nr1, pst, widen_p, ch1):
+    if (ops is None):
+        return [np1, nbrng, nr1, pst, ch1]
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        tgt = (nth(2, op) if al_eq(tg, sym("sw-arm")) else (op if al_eq(tg, sym("blk-ref")) else None))
+        if (tgt is None):
+            return xa_air_ipa_hrel_push_sw(tail(ops), nm, blkidx, blks, cands, vr1, st1, np1, nbrng, nr1, pst, widen_p, ch1)
+        else:
+            e = xa_air_ipa_hrel_push(nm, tgt, blkidx, blks, cands, vr1, st1, np1, nbrng, nr1, pst, widen_p, ch1)
+            return xa_air_ipa_hrel_push_sw(tail(ops), nm, blkidx, blks, cands, vr1, st1, nth(0, e), nth(1, e), nth(2, e), nth(3, e), widen_p, nth(4, e))
+
+# Transfer one AIR-H function in RPO during one IPA round.
+# local
+def xa_air_ipa_hrel_rpo(fn, rpo, pi, cands, prng, brng, rel_m, pst, ex, nprng, nbrng, nrel, widen_p, chg):
+    if (rpo is None):
+        return [nprng, nbrng, nrel, chg]
+    else:
+        b = head(rpo)
+        nm = str(xa_air_fn_name(fn))
+        blks = xa_air_fn_blocks(fn)
+        blk = al_vec_ref(blks, b)
+        bn = str(xa_air_blk_name(blk))
+        idom = nth(1, pi)
+        be_m = nth(2, pi)
+        it = nth(3, pi)
+        is_be = al_bool((b in be_m))
+        bad = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), lambda: al_bool((bn in it)))
+        p0 = pst.get(b)
+        inh = (None if al_truthy(bad) else (p0 if ((not al_truthy(is_be)) and pairp(p0)) else ((lambda d: (None if (d is None) else ex.get(d)))(idom.get(b)) if (b > 0) else None)))
+        v0 = (head(inh) if pairp(inh) else {})
+        s0 = (tail(inh) if pairp(inh) else {})
+        v1 = (tail(xa_air_ipa_lr_load_entry(
+            nm,
+            (al_bool((nm in cands)) and al_bool((not al_truthy(bad)))),
+            xa_air_blk_params(blk),
+            0,
+            {},
+            prng,
+            {},
+            v0
+        )) if al_num_eq(b, 0) else (tail(xa_air_ipa_lr_load_bp((nm + ":" + (bn + ":")), bad, xa_air_blk_params(blk), 0, {}, brng, {}, v0)) if al_truthy(is_be) else tail(xa_air_ipa_lr_load_bp((nm + ":" + (bn + ":")), bad, xa_air_blk_params(blk), 0, {}, nbrng, {}, v0))))
+        s1 = (
+            xa_air_ipa_lsub_seed_ps(nm, xa_air_blk_params(blk), 0, xa_air_blk_params(blk), rel_m, True, s0)
+            if (al_num_eq(b, 0) and (nm in cands) and (not al_truthy(bad)))
+            else s0
+        )
+        ir = xa_air_ipa_hrel_insts(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), xa_air_fn_valtbl(fn), cands, v1, s1, {}, nprng, nrel, widen_p, chg)
+        vr1 = nth(0, ir)
+        st1 = nth(1, ir)
+        cm1 = nth(2, ir)
+        np1 = nth(3, ir)
+        nr1 = nth(4, ir)
+        ch1 = nth(5, ir)
+        ex1 = map_put(ex, b, cons(vr1, st1))
+        tm = xa_air_blk_term(blk)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        tas = (None if (tm is None) else xa_air_term_args(tm))
+        if (al_equal(top, "br") and pairp(tas) and pairp(tail(tas)) and pairp(tail(tail(tas)))):
+            ci = (
+                cm1.get(xa_air_v_op_arg1(nth(0, tas)))
+                if al_eq(xa_air_v_op_tag(nth(0, tas)), sym("var"))
+                else None
+            )
+            vt = xa_air_ipa_lr_edge_rm(ci, True, vr1, {})
+            vf = xa_air_ipa_lr_edge_rm(ci, None, vr1, {})
+            e1 = xa_air_ipa_hrel_push(nm, nth(1, tas), xa_air_fn_blkidx(fn), blks, cands, vt, st1, np1, nbrng, nr1, pst, widen_p, ch1)
+            e2 = xa_air_ipa_hrel_push(nm, nth(2, tas), xa_air_fn_blkidx(fn), blks, cands, vf, st1, nth(0, e1), nth(1, e1), nth(2, e1), nth(3, e1), widen_p, nth(4, e1))
+            return xa_air_ipa_hrel_rpo(fn, tail(rpo), pi, cands, prng, brng, rel_m, nth(3, e2), ex1, nth(0, e2), nth(1, e2), nth(2, e2), widen_p, nth(4, e2))
+        elif (al_equal(top, "jump") and pairp(tas)):
+            e1 = xa_air_ipa_hrel_push(nm, nth(0, tas), xa_air_fn_blkidx(fn), blks, cands, vr1, st1, np1, nbrng, nr1, pst, widen_p, ch1)
+            return xa_air_ipa_hrel_rpo(fn, tail(rpo), pi, cands, prng, brng, rel_m, nth(3, e1), ex1, nth(0, e1), nth(1, e1), nth(2, e1), widen_p, nth(4, e1))
+        elif (al_equal(top, "switch") and pairp(tas)):
+            e1 = xa_air_ipa_hrel_push_sw(tail(tas), nm, xa_air_fn_blkidx(fn), blks, cands, vr1, st1, np1, nbrng, nr1, pst, widen_p, ch1)
+            return xa_air_ipa_hrel_rpo(fn, tail(rpo), pi, cands, prng, brng, rel_m, nth(3, e1), ex1, nth(0, e1), nth(1, e1), nth(2, e1), widen_p, nth(4, e1))
+        elif ((al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+            pairp(tas) and
+            al_eq(xa_air_v_op_tag(head(tas)), sym("imm-sym"))):
+            tgt = str(xa_air_v_op_arg1(head(tas)))
+            mr = xa_air_ipa_hrel_merge_site(tgt, tail(tas), cands, vr1, np1, widen_p, ch1)
+            lr = xa_air_ipa_lsub_site(tgt, tail(tas), cands, st1, nr1, tail(mr))
+            return xa_air_ipa_hrel_rpo(fn, tail(rpo), pi, cands, prng, brng, rel_m, pst, ex1, head(mr), nbrng, head(lr), widen_p, tail(lr))
+        else:
+            return xa_air_ipa_hrel_rpo(fn, tail(rpo), pi, cands, prng, brng, rel_m, pst, ex1, np1, nbrng, nr1, widen_p, ch1)
+
+# Runs one whole-module AIR-H relational and interval IPA transfer round across `fns`.
+# local
+def xa_air_ipa_hrel_round(fns, pris, cands, prng, brng, rel_m, nprng, nbrng, nrel, widen_p, chg):
+    if (fns is None):
+        return [nprng, nbrng, nrel, chg]
+    else:
+        fn = head(fns)
+        pi = pris.get(str(xa_air_fn_name(fn)))
+        r = (
+            [nprng, nbrng, nrel, chg]
+            if (pi is None)
+            else xa_air_ipa_hrel_rpo(fn, nth(0, pi), pi, cands, prng, brng, rel_m, {}, {}, nprng, nbrng, nrel, widen_p, chg)
+        )
+        return xa_air_ipa_hrel_round(tail(fns), pris, cands, prng, brng, rel_m, nth(0, r), nth(1, r), nth(2, r), widen_p, nth(3, r))
+
+# Narrows converged AIR-H parameter and block-parameter intervals up to `rem` rounds.
+# local
+def xa_air_ipa_hrel_narrow(fns, pris, cands, prng, brng, rel_m, rem: int):
+    if (rem <= 0):
+        return cons(prng, rel_m)
+    else:
+        nr = xa_air_ipa_hrel_round(fns, pris, cands, prng, brng, rel_m, {}, {}, rel_m, None, None)
+        pr1 = xa_air_ipa_lr_narrow_inter(map_keys(prng), prng, nth(0, nr), {})
+        br1 = (None if (pr1 is None) else xa_air_ipa_lr_narrow_inter(map_keys(brng), brng, nth(1, nr), {}))
+        if ((pr1 is None) or (br1 is None)):
+            return cons({}, rel_m)
+        else:
+            return xa_air_ipa_hrel_narrow(fns, pris, cands, pr1, br1, rel_m, al_wrap((rem - 1)))
+
+# Iterates AIR-H relational and interval IPA to fixpoint (fail-closed at 36 rounds) then narrows.
+# local
+def xa_air_ipa_hrel_fp(fns, pris, cands, prng, brng, rel_m, rnd: int):
+    if (rnd >= 36):
+        return None
+    else:
+        r = xa_air_ipa_hrel_round(fns, pris, cands, prng, brng, rel_m, prng, brng, rel_m, al_bool((rnd >= 12)), None)
+        if al_truthy(nth(3, r)):
+            return xa_air_ipa_hrel_fp(fns, pris, cands, nth(0, r), nth(1, r), nth(2, r), al_wrap((rnd + 1)))
+        else:
+            return xa_air_ipa_hrel_narrow(fns, pris, cands, nth(0, r), nth(1, r), nth(2, r), 8)
+
+# Whole-module AIR-H relational `len(s) - K` + `(range lo hi)` IPA (returns `(prng . lsub)` or nil).
+def xa_air_ipa_hrel_mod(fns, data):
+    if ((fns is None) or (not al_truthy(xa_air_ipa_hrel_any_h_p(fns)))):
+        return None
+    else:
+        sc = xa_air_ipa2_scan_fns(fns, xa_air_ipa2_scan_data(data, {}), {})
+        cands = xa_air_ipa2_build_cands(fns, head(sc), tail(sc), {})
+        if al_num_eq(al_len(cands), 0):
+            return None
+        else:
+            res = xa_air_ipa_hrel_fp(fns, xa_air_ipa_lr_pris(fns, {}), cands, {}, {}, {}, 0)
+            if ((res is None) or (al_num_eq(al_len(head(res)), 0) and al_num_eq(al_len(tail(res)), 0))):
+                return None
+            else:
+                return res
+
+# Intra-procedural AIR-L interval propagation for already-loop-converted candidate `fn` (`b0` params already stamped).
+# local
+def xa_air_ipa_hrel_loop_fp(fns, pris, blen, brng, rnd: int):
+    if (rnd >= 24):
+        return None
+    else:
+        r = xa_air_ipa_lr_round(
+            fns,
+            pris,
+            {},
+            {},
+            {},
+            {},
+            blen,
+            {},
+            brng,
+            {},
+            {},
+            {},
+            blen,
+            {},
+            brng,
+            {},
+            al_bool((rnd >= 8)),
+            None
+        )
+        if al_truthy(nth(6, r)):
+            return xa_air_ipa_hrel_loop_fp(fns, pris, nth(2, r), nth(4, r), al_wrap((rnd + 1)))
+        else:
+            return nth(4, xa_air_ipa_lr_narrow(fns, pris, {}, {}, {}, {}, nth(2, r), {}, nth(4, r), {}, 6))
+
+# Stamps intra-procedural AIR-L loop-header parameter ranges onto an already-loop-converted candidate.
+# local
+def xa_air_ipa_hrel_stamp_loops(fn):
+    nm = str(xa_air_fn_name(fn))
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    pris = xa_air_ipa_lr_pris([fn], {})
+    pi = pris.get(nm)
+    if ((pi is None) or al_num_eq(al_len(nth(2, pi)), 0)):
+        return fn
+    else:
+        brng = xa_air_ipa_hrel_loop_fp([fn], pris, {}, {}, 0)
+        if ((brng is None) or al_num_eq(al_len(brng), 0)):
+            return fn
+        else:
+            ed = xa_air_ipa_lr_stamp_blks(nm, blks, 1, nb, True, nth(3, pi), {}, {}, {}, brng, {})
+            if al_num_eq(al_len(ed), 0):
+                return fn
+            else:
+                return xa_air_opt_rebuild_fn(fn, xa_air_opt_h_merge_blks(blks, 0, nb, ed, None))
+
+# Apply converged AIR-H `(prng . lsub)` seeds under key `knm` (base fn name for `__pwf` twins) to AIR-L candidate `fn`.
+def xa_air_ipa_hrel_apply_one(fn, knm, hrel):
+    blks = xa_air_fn_blocks(fn)
+    nb = al_len(blks)
+    if (al_num_eq(nb, 0) or (not al_truthy(xa_air_opt_loop_enabled_p(fn)))):
+        return fn
+    else:
+        b0 = blks[0]
+        b0n = str(xa_air_blk_name(b0))
+        it = xa_air_dbp_inst_tgts_blks(blks, 0, nb, {})
+        if (al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b0), "handler")) or (b0n in it)):
+            return fn
+        else:
+            prng = head(hrel)
+            rel_m = tail(hrel)
+            fp_r = xa_air_ipa_lr_stamp_ps(xa_air_fn_params(fn), knm, 0, {}, prng, None, None)
+            bp_r = xa_air_ipa_lr_stamp_ps(xa_air_blk_params(b0), knm, 0, {}, prng, None, None)
+            rseed = xa_air_ipa_lsub_seed_ps(knm, head(bp_r), 0, head(bp_r), rel_m, None, {})
+            has_rel = al_bool((al_len(rseed) > 0))
+            if ((not al_truthy(tail(fp_r))) and (not al_truthy(tail(bp_r))) and (not al_truthy(has_rel))):
+                return fn
+            else:
+                nb0 = (
+                    xa_air_mk_blk(
+                        0,
+                        xa_air_blk_name(b0),
+                        head(bp_r),
+                        xa_air_blk_insts(b0),
+                        xa_air_blk_term(b0),
+                        xa_air_blk_attrs(b0)
+                    )
+                    if al_truthy(tail(bp_r))
+                    else b0
+                )
+                nblks = (
+                    xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nb0), None)
+                    if al_truthy(tail(bp_r))
+                    else blks
+                )
+                fn1 = (
+                    xa_air_opt_rebuild_fn(
+                        xa_air_mk_fn(
+                            xa_air_fn_name(fn),
+                            head(fp_r),
+                            xa_air_fn_rets(fn),
+                            xa_air_fn_effects(fn),
+                            xa_air_fn_caps(fn),
+                            nblks,
+                            {},
+                            None,
+                            {},
+                            xa_air_fn_attrs(fn)
+                        ),
+                        nblks
+                    )
+                    if (al_truthy(tail(fp_r)) or al_truthy(tail(bp_r)))
+                    else fn
+                )
+                fn2 = (xa_air_ipa_hrel_stamp_loops(fn1) if (nb > 1) else fn1)
+                if al_truthy(has_rel):
+                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core_rel(xa_air_opt_l_sr(fn2), rseed))
+                elif (al_truthy(tail(fp_r)) or al_truthy(tail(bp_r))):
+                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core(xa_air_opt_l_sr(fn2)))
+                else:
+                    return fn2
 

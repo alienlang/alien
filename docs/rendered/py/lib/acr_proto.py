@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 4 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 5 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -913,88 +913,114 @@ def acr_proto__proto_skip_field(buf: str, pos: int, wire_type: int) -> Result[in
     else:
         return err("skip: unsupported wire type")
 
-# Decode one field value given validated field number and wire type and tail-continue msg loop.
+# Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+# stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+@dataclass(frozen=True)
+class AcrProto__PbFieldOk:
+    field: AcrProto__ProtoField
+    next: int
+
+@dataclass(frozen=True)
+class AcrProto__PbFieldErr:
+    err: str
+
+AcrProto__PbFieldRes = AcrProto__PbFieldOk | AcrProto__PbFieldErr
+
+# Decode one field value given validated field number and wire type, returning PbFieldRes.
 # local
-def acr_proto__decode_field_and_continue(buf: str, n: int, pos: int, fnum: int, wtype: int, count: int, acc: list[AcrProto__ProtoField]) -> Result[list[AcrProto__ProtoField], str]:
+def acr_proto__decode_field_value(buf: str, n: int, pos: int, fnum: int, wtype: int) -> AcrProto__PbFieldRes:
     if al_num_eq(wtype, 0):
         if (pos >= n):
-            return err("varint: truncated input")
+            return AcrProto__PbFieldErr("varint: truncated input")
         else:
             b0 = al_at(buf, pos)
             if (b0 < 128):
-                return acr_proto__decode_msg_loop(buf, n, al_wrap((pos + 1)), al_wrap((count + 1)), cons(acr_proto__make_protofield(fnum, 0, AcrProto__PbVarint(acr_proto__make_protou64(0, b0))), acc))
+                return AcrProto__PbFieldOk(
+                    acr_proto__make_protofield(fnum, 0, AcrProto__PbVarint(acr_proto__make_protou64(0, b0))),
+                    al_wrap((pos + 1))
+                )
             else:
                 p1 = al_wrap((pos + 1))
                 if (p1 >= n):
-                    return err("varint: truncated input")
+                    return AcrProto__PbFieldErr("varint: truncated input")
                 else:
                     b1 = al_at(buf, p1)
                     if (b1 < 128):
-                        return acr_proto__decode_msg_loop(buf, n, al_wrap((pos + 2)), al_wrap((count + 1)), cons(
+                        return AcrProto__PbFieldOk(
                             acr_proto__make_protofield(
                                 fnum,
                                 0,
                                 AcrProto__PbVarint(acr_proto__make_protou64(0, ((b0 & 127) | al_wrap((b1 << 7)))))
                             ),
-                            acc
-                        ))
+                            al_wrap((pos + 2))
+                        )
                     else:
                         __xar_m = acr_proto__proto_decode_varint_u64(buf, pos)
                         if False:
-                            return err(e)
+                            return AcrProto__PbFieldErr(e)
                         elif False:
-                            return acr_proto__decode_msg_loop(buf, n, tail(p), al_wrap((count + 1)), cons(acr_proto__make_protofield(fnum, 0, AcrProto__PbVarint(head(p))), acc))
+                            return AcrProto__PbFieldOk(acr_proto__make_protofield(fnum, 0, AcrProto__PbVarint(head(p))), tail(p))
                         else:
                             return None
     elif al_num_eq(wtype, 1):
         if (not al_truthy(acr_proto__span_ok(pos, 8, n))):
-            return err("fixed64: truncated input")
+            return AcrProto__PbFieldErr("fixed64: truncated input")
         else:
             lo = bytes_u32_at(buf, pos)
             hi = bytes_u32_at(buf, al_wrap((pos + 4)))
-            return acr_proto__decode_msg_loop(buf, n, al_wrap((pos + 8)), al_wrap((count + 1)), cons(
+            return AcrProto__PbFieldOk(
                 acr_proto__make_protofield(fnum, 1, AcrProto__PbFixed64(acr_proto__make_protou64(hi, lo))),
-                acc
-            ))
+                al_wrap((pos + 8))
+            )
     elif al_num_eq(wtype, 2):
         if (pos >= n):
-            return err("varint: truncated input")
+            return AcrProto__PbFieldErr("varint: truncated input")
         else:
             b0 = al_at(buf, pos)
             if (b0 < 128):
                 start = al_wrap((pos + 1))
                 end = al_wrap((start + b0))
                 if (end > n):
-                    return err("proto: truncated length-delimited field")
+                    return AcrProto__PbFieldErr("proto: truncated length-delimited field")
                 else:
-                    return acr_proto__decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(acr_proto__make_protofield(fnum, 2, AcrProto__PbBytes(al_sub(buf, start, end))), acc))
+                    return AcrProto__PbFieldOk(
+                        acr_proto__make_protofield(fnum, 2, AcrProto__PbBytes(al_sub(buf, start, end))),
+                        end
+                    )
             else:
                 __xar_m = acr_proto__proto_decode_varint_u64(buf, pos)
                 if False:
-                    return err(e)
+                    return AcrProto__PbFieldErr(e)
                 elif False:
                     u = head(p)
                     start = tail(p)
                     if ((not al_num_eq(acr_proto__protou64_hi(u), 0)) or (acr_proto__protou64_lo(u) > 16777216)):
-                        return err("proto: length-delimited field exceeds 16 MiB bound")
+                        return AcrProto__PbFieldErr("proto: length-delimited field exceeds 16 MiB bound")
                     else:
                         end = al_wrap((start + acr_proto__protou64_lo(u)))
                         if (end > n):
-                            return err("proto: truncated length-delimited field")
+                            return AcrProto__PbFieldErr("proto: truncated length-delimited field")
                         else:
-                            return acr_proto__decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(acr_proto__make_protofield(fnum, 2, AcrProto__PbBytes(al_sub(buf, start, end))), acc))
+                            return AcrProto__PbFieldOk(
+                                acr_proto__make_protofield(fnum, 2, AcrProto__PbBytes(al_sub(buf, start, end))),
+                                end
+                            )
                 else:
                     return None
     elif al_num_eq(wtype, 5):
         if (not al_truthy(acr_proto__span_ok(pos, 4, n))):
-            return err("fixed32: truncated input")
+            return AcrProto__PbFieldErr("fixed32: truncated input")
         else:
-            return acr_proto__decode_msg_loop(buf, n, al_wrap((pos + 4)), al_wrap((count + 1)), cons(acr_proto__make_protofield(fnum, 5, AcrProto__PbFixed32(bytes_u32_at(buf, pos))), acc))
+            return AcrProto__PbFieldOk(
+                acr_proto__make_protofield(fnum, 5, AcrProto__PbFixed32(bytes_u32_at(buf, pos))),
+                al_wrap((pos + 4))
+            )
     else:
-        return err("proto: unsupported wire type")
+        return AcrProto__PbFieldErr("proto: unsupported wire type")
 
 # Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-# single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+# single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+# (O(1) stack on Wasm32 --wasm-no-tail-call).
 # local
 def acr_proto__decode_msg_loop(buf: str, n: int, pos: int, count: int, acc: list[AcrProto__ProtoField]) -> Result[list[AcrProto__ProtoField], str]:
     if al_num_eq(pos, n):
@@ -1016,13 +1042,21 @@ def acr_proto__decode_msg_loop(buf: str, n: int, pos: int, count: int, acc: list
                 (not al_num_eq(wtype, 5))):
                 return err("tag: invalid wire type")
             else:
-                return acr_proto__decode_field_and_continue(buf, n, al_wrap((pos + 1)), fnum, wtype, count, acc)
+                match acr_proto__decode_field_value(buf, n, al_wrap((pos + 1)), fnum, wtype):
+                    case AcrProto__PbFieldErr(e):
+                        return err(e)
+                    case AcrProto__PbFieldOk(fld, nxt):
+                        return acr_proto__decode_msg_loop(buf, n, nxt, al_wrap((count + 1)), cons(fld, acc))
         else:
             __xar_m = acr_proto__proto_decode_tag(buf, pos)
             if False:
                 return err(e)
             elif False:
-                return acr_proto__decode_field_and_continue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc)
+                match acr_proto__decode_field_value(buf, n, tail(tp), head(head(tp)), tail(head(tp))):
+                    case AcrProto__PbFieldErr(e):
+                        return err(e)
+                    case AcrProto__PbFieldOk(fld, nxt):
+                        return acr_proto__decode_msg_loop(buf, n, nxt, al_wrap((count + 1)), cons(fld, acc))
             else:
                 return None
 

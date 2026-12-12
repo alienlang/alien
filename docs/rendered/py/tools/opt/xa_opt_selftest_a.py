@@ -2807,6 +2807,7 @@ def xao_st_n07_as_only(laws, tmp_dir, rel_root, empty_dir, body_src):
 def xao_st_n07_cli_lib_dir(laws, tmp_dir, lib1, lib2):
     cli_res = xao_parse_args_loop(["--lib-dir", lib1, "--lib-dir", lib2, "--file", "a.aln"], xao_default_opts())
     cli_miss = xao_parse_args_loop(["--lib-dir"], xao_default_opts())
+    cli_ovf = xao_parse_args_loop(["--iters", "2305843009213693954"], xao_default_opts())
     cli_ok = (
         (
             al_equal(reverse(tail(cli_res).get("lib-dirs")), [lib1, lib2]) and
@@ -2814,7 +2815,19 @@ def xao_st_n07_cli_lib_dir(laws, tmp_dir, lib1, lib2):
                 al_bool((xao_validate_lib_dirs([lib1, lib2]) is None)) and
                 (
                     al_bool((not (xao_validate_lib_dirs([xao_path_join(tmp_dir, "no-such-dir")]) is None))) and
-                    al_bool((head(cli_miss) is None))
+                    (
+                        al_bool((head(cli_miss) is None)) and
+                        (
+                            al_bool((head(cli_ovf) is None)) and
+                            (
+                                al_equal(xao_parse_uint("000100"), 100) and
+                                (
+                                    al_equal(xao_parse_uint("1152921504606846975"), 1152921504606846975) and
+                                    al_bool((xao_parse_uint("1152921504606846976") is None))
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )

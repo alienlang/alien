@@ -525,6 +525,12 @@ xal_as_st_cli_check(AsDir, Src) ->
             xal_str_contains_p(read_file(PureP), "(def f");
         false -> nil
     end,
+    ColDir = (AsDir ++ "/c:dir"),
+    ColSrc = (ColDir ++ "/col_src.aln"),
+    _Mkc = sys_mkdir(ColDir),
+    _Wc = write_file(ColSrc, Src),
+    ExCali = xal_as_exec_self(["--alien-s", "--source", (ColSrc ++ ":add_one"), "--out", ColSrc]),
+    CaliOk = ((not (al_nth(0, ExCali) =:= 0)) andalso (read_file(ColSrc) =:= Src)),
     ExDir = xal_as_exec_self(["--file", PureP, "--out", AsDir]),
     DirOk = ((not (al_nth(0, ExDir) =:= 0)) andalso
         (not al_truthy(xal_str_contains_p(al_nth(2, ExDir), "Backtrace")))),
@@ -548,7 +554,11 @@ xal_as_st_cli_check(AsDir, Src) ->
                                                                 true ->
                                                                     case al_truthy(AliOk) of
                                                                         true ->
-                                                                            case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                            case al_truthy(CaliOk) of
+                                                                                true ->
+                                                                                    case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                                false -> nil
+                                                                            end;
                                                                         false -> nil
                                                                     end;
                                                                 false -> nil

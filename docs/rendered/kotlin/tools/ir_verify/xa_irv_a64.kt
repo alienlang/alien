@@ -3660,7 +3660,7 @@ private fun xavA64StepInst(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet
                 val nconsts = run {
                     val nc1 = if (!(nonstGpr != null) && nconsts1.containsKey(4000L)) xavA64ConstsSlotInval(nconsts1, ins, st) else nconsts1
                     when (op) {
-                        "bl", "cset", "stur-x", "str-x", "stp-off", "ldur-x", "ldr-x", "ldp-off", "adr-lbl-add" -> {
+                        "bl", "csel", "cset", "stur-x", "str-x", "stp-off", "ldur-x", "ldr-x", "ldp-off", "adr-lbl-add" -> {
                             xavA64StepConstsExtra(op, ins, st, ctx, csa, nc1, idx)
                         }
                         else -> {

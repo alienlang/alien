@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 282 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2081,11 +2081,7 @@ function xaAirPwfAnyElimP(decs) {
 function xaAirOptPwfFnRo(fn, roFns) {
   const blocks = xaAirFnBlocks(fn);
   const nb = (vecp(blocks) ? al_len(blocks) : 0n);
-  if (((nb < 4n) || (!(al_truthy(xaAirPwfAnyProbeP(blocks, 0n, nb)))))) {
-    return fn;
-  } else if ((!(al_truthy(xaAirPwfEntryLoopP(blocks, 0n, nb, xaAirBlkName(al_vec_ref(blocks, 0n))))))) {
-    return xaAirPwfRun(fn, blocks, nb, roFns);
-  } else {
+  const res = (((nb < 4n) || (!(al_truthy(xaAirPwfAnyProbeP(blocks, 0n, nb))))) ? fn : ((!(al_truthy(xaAirPwfEntryLoopP(blocks, 0n, nb, xaAirBlkName(al_vec_ref(blocks, 0n)))))) ? xaAirPwfRun(fn, blocks, nb, roFns) : (() => {
     const fn1 = xaAirOptRebuildFn(
       fn,
       xaAirListToVec(
@@ -2104,6 +2100,12 @@ function xaAirOptPwfFnRo(fn, roFns) {
     } else {
       return fn2;
     }
+  })()));
+  const nm = al_str(xaAirFnName(res));
+  if ((al_truthy(xaAirOptLoopEnabledP(res)) && al_equal(nm, xaAirOptKdBaseNm(nm)))) {
+    return xaAirOptLShlFactorFn(res);
+  } else {
+    return res;
   }
 }
 
@@ -4902,96 +4904,68 @@ function xaAirOptKdApplyModFns(fns, kdCtx, acc) {
   }
 }
 
-/** Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data. */
+/**
+ * Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data,
+ * attaching AIR-H relational `(prng . lsub)` IPA seeds under `'__hrel_ipa__` in `esc-m` when `fns` are AIR-H.
+ */
 function xaAirOptKdCollectSeeds(fns, data) {
-  return xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, new Map()), new Map());
-}
-
-/** Stamp `"fix"` onto any `val` param whose closed-world KD seed is a singleton tagged-fixnum constant `(w . w)` with `(w & 7) == 0`. */
-// local
-function xaAirOptKdStampFixPs(ps, tup, acc, chg) {
-  if (((ps === null) || (tup === null))) {
-    return cons(reverse(acc), chg);
+  const sr = xaAirOptKdScanFns(fns, xaAirOptKdScanDataStk(data, new Map()), new Map());
+  const hr = xaAirIpaHrelMod(fns, data);
+  if ((hr === null)) {
+    return sr;
   } else {
-    const p = head(ps);
-    const iv = head(tup);
-    const fs = xaAirVParamFacts(p);
-    const addP = (
-      pairp(iv) &&
-      (
-        al_equal(al_str(xaAirVParamType(p)), "val") &&
-        (
-          al_bool((head(iv) === tail(iv))) &&
-          (
-            al_bool((xaAirOptKbAnd(head(iv), 7n) === 0n)) &&
-            al_bool((!(al_truthy(xaAirVHasFactP(fs, "fix")))))
-          )
-        )
-      )
-    );
-    const np = (al_truthy(addP) ? [xaAirVParamName(p), xaAirVParamType(p), cons("fix", fs)] : p);
-    return xaAirOptKdStampFixPs(tail(ps), tail(tup), cons(np, acc), (al_truthy(chg) ? chg : addP));
+    return cons(mapPut(head(sr), sym("__hrel_ipa__"), hr), tail(sr));
   }
 }
 
-/** Sync proven singleton-fixnum KD entry seeds onto `fn` and entry-block params when entry has no internal predecessors. */
+/** Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key. */
 // local
-function xaAirOptKdStampFixFn(fn, tup) {
-  const blks = xaAirFnBlocks(fn);
-  const nb = al_len(blks);
-  if (((nb === 0n) || al_truthy(xaAirOptHInlineEntryHasPredP(blks, 0n, nb, xaAirFnBlkidx(fn))))) {
-    return fn;
+function xaAirOptKdBaseNm(nm) {
+  const n = al_len(nm);
+  if (((n > 5n) && al_truthy(stringEqAt(nm, al_wrap((n - 5n)), "__pwf")))) {
+    return al_sub(nm, 0n, al_wrap((n - 5n)));
   } else {
-    const b0 = al_vec_ref(blks, 0n);
-    const fp = xaAirOptKdStampFixPs(xaAirFnParams(fn), tup, null, null);
-    const bp = xaAirOptKdStampFixPs(xaAirBlkParams(b0), tup, null, null);
-    if (((!al_truthy(tail(fp))) && (!al_truthy(tail(bp))))) {
-      return fn;
-    } else {
-      const nb0 = xaAirMkBlk(0n, xaAirBlkName(b0), head(bp), xaAirBlkInsts(b0), xaAirBlkTerm(b0), xaAirBlkAttrs(b0));
-      const nblks = xaAirOptHMergeBlks(blks, 0n, nb, mapPut(new Map(), 0n, nb0), null);
-      const fn1 = xaAirMkFn(
-        xaAirFnName(fn),
-        head(fp),
-        xaAirFnRets(fn),
-        xaAirFnEffects(fn),
-        xaAirFnCaps(fn),
-        nblks,
-        new Map(),
-        null,
-        new Map(),
-        xaAirFnAttrs(fn)
-      );
-      return xaAirOptRebuildFn(fn1, nblks);
-    }
+    return nm;
   }
 }
 
-/** Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`. */
+/** Apply `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp and AIR-H relational/range seeds if present) to one AIR-L function `fn`. */
 function xaAirOptKdApplyOne(fn, kdCtx) {
-  if (((kdCtx === null) || (al_len(tail(kdCtx)) === 0n))) {
+  if ((kdCtx === null)) {
     return fn;
   } else {
     const nm = al_str(xaAirFnName(fn));
-    const tup = (
-      (al_truthy(xaAirOptKdModLocalOkP(fn)) && (!head(kdCtx).has(nm)) && tail(kdCtx).has(nm))
-        ? (tail(kdCtx).get(nm) ?? null)
+    const bnm = xaAirOptKdBaseNm(nm);
+    const okEsc = (al_bool((!head(kdCtx).has(nm))) && al_bool((!head(kdCtx).has(bnm))));
+    const okMl = (al_truthy(okEsc) ? xaAirOptKdModLocalOkP(fn) : null);
+    const fn1 = (
+      ((!al_truthy(okMl)) || (al_len(tail(kdCtx)) === 0n) || (!tail(kdCtx).has(nm)))
+        ? fn
+        : (() => {
+          const tup = (tail(kdCtx).get(nm) ?? null);
+          if ((pairp(tup) &&
+            (xaListLen(tup) === xaListLen(xaAirFnParams(fn))) &&
+            al_truthy(xaAirOptKdHasNonnilP(tup)))) {
+            const f0 = xaAirOptKdFnSeeded(fn, tup);
+            if (al_eq(f0, fn)) {
+              return fn;
+            } else {
+              return xaAirOptKdStampFixFn(f0, tup);
+            }
+          } else {
+            return fn;
+          }
+        })()
+    );
+    const hr = (
+      (al_truthy(okEsc) && (al_truthy(okMl) || (!(al_equal(nm, bnm)))))
+        ? (head(kdCtx).get(sym("__hrel_ipa__")) ?? null)
         : null
     );
-    const ok = (
-      pairp(tup)
-        ? ((xaListLen(tup) === xaListLen(xaAirFnParams(fn))) ? xaAirOptKdHasNonnilP(tup) : null)
-        : null
-    );
-    if ((!al_truthy(ok))) {
-      return fn;
+    if ((hr === null)) {
+      return fn1;
     } else {
-      const fn1 = xaAirOptKdFnSeeded(fn, tup);
-      if (al_eq(fn1, fn)) {
-        return fn;
-      } else {
-        return xaAirOptKdStampFixFn(fn1, tup);
-      }
+      return xaAirIpaHrelApplyOne(fn1, bnm, hr);
     }
   }
 }
@@ -5155,6 +5129,260 @@ function xaAirOptKdStHoistSub64Ok() {
   } else {
     const fn0 = head(xaAirModFuncs(tail(p1)));
     return (al_eq(xaAirOptLHoistImm64Fn(fn0), fn0) && al_eq(xaBeA64HoistLoopConsts(fn0), fn0));
+  }
+}
+
+/** Meet two relational `len-sub` entries `(s_idx . K)` (`nil` = top, `'bot` = conflict). */
+// local
+function xaAirIpaLsubMeet(old, new_) {
+  if ((old === null)) {
+    return new_;
+  } else if ((al_eq(old, sym("bot")) || al_eq(new_, sym("bot")))) {
+    return sym("bot");
+  } else if ((pairp(old) && pairp(new_) && (head(old) === head(new_)))) {
+    return cons(head(old), ((tail(old) < tail(new_)) ? tail(old) : tail(new_)));
+  } else {
+    return sym("bot");
+  }
+}
+
+/** Find arg index `si` in `args` whose `ref:` root in `st` equals `rv`, or -1. */
+// local
+/** @param {bigint} si */
+function xaAirIpaLsubFindRef(args, si, rv, st) {
+  if ((args === null)) {
+    return -1n;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    al_equal(xaAirOptDpRefGet(xaAirVOpArg1(head(args)), st), rv))) {
+    return si;
+  } else {
+    return xaAirIpaLsubFindRef(tail(args), al_wrap((si + 1n)), rv, st);
+  }
+}
+
+/** Merge one call/tailcall site's `lbv:` bounds into candidate `tgt` (and its wproof partner if any). */
+// local
+/** @param {bigint} j */
+function xaAirIpaLsubMergeArgs(tgt, allArgs, rem, j, st, nrel, chg) {
+  if ((rem === null)) {
+    return cons(nrel, chg);
+  } else {
+    const a = head(rem);
+    const k = (tgt + ":" + al_str(j));
+    const old = (nrel.get(k) ?? null);
+    const lbv = (al_eq(xaAirVOpTag(a), sym("var")) ? (st.get(("lbv:" + xaAirVOpArg1(a))) ?? null) : null);
+    const si = (pairp(lbv) ? xaAirIpaLsubFindRef(allArgs, 0n, head(lbv), st) : -1n);
+    const nv = (
+      al_eq(lbv, sym("top"))
+        ? old
+        : xaAirIpaLsubMeet(old, ((si >= 0n) ? cons(si, tail(lbv)) : sym("bot")))
+    );
+    const c1 = al_bool((!(al_equal(old, nv))));
+    return xaAirIpaLsubMergeArgs(tgt, allArgs, tail(rem), al_wrap((j + 1n)), st, (al_truthy(c1) ? mapPut(nrel, k, nv) : nrel), (al_truthy(chg) ? chg : c1));
+  }
+}
+
+/** Public site merger for relational `len-sub` IPA (`xa-air-ipa-lsub-mod` and `xa-air-ipa-hrel-mod`). */
+function xaAirIpaLsubSite(tgt, args, cands, st, nrel, chg) {
+  const r1 = (cands.has(tgt) ? xaAirIpaLsubMergeArgs(tgt, args, args, 0n, st, nrel, chg) : cons(nrel, chg));
+  const pt = xaAirWproofPartner(tgt);
+  if (((!(pt === null)) && cands.has(pt))) {
+    return xaAirIpaLsubMergeArgs(pt, args, args, 0n, st, head(r1), tail(r1));
+  } else {
+    return r1;
+  }
+}
+
+/** Seed block-0 `lbv:` entries for candidate `fn` from `rel-m` (`top-p` seeds unseen fixnum params as `'top` during fixpoint). */
+/** @param {bigint} j */
+function xaAirIpaLsubSeedPs(nm, ps, j, allPs, relM, topP, st) {
+  if ((ps === null)) {
+    return st;
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    const v = (relM.get((nm + ":" + al_str(j))) ?? null);
+    const fixP = xaAirVHasFactP(xaAirVParamFacts(p), "fix");
+    const sp = (
+      (al_truthy(fixP) && pairp(v) && (head(v) >= 0n) && (head(v) < xaListLen(allPs)))
+        ? nth(head(v), allPs)
+        : null
+    );
+    const ok = (
+      (!(sp === null))
+        ? (() => {
+          const sfs = xaAirVParamFacts(sp);
+          return al_or(xaAirOptLicmStrKindP(sfs), () => xaAirOptLicmPvecKindP(sfs));
+        })()
+        : null
+    );
+    const st1 = (al_truthy(ok) ? mapPut(st, ("lbv:" + pn), cons(xaAirVParamName(sp), tail(v))) : ((al_truthy(topP) && al_truthy(fixP) && (v === null)) ? mapPut(st, ("lbv:" + pn), sym("top")) : st));
+    return xaAirIpaLsubSeedPs(nm, tail(ps), al_wrap((j + 1n)), allPs, relM, topP, st1);
+  }
+}
+
+/** Transfer instructions of one block for relational `len-sub` IPA. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaAirIpaLsubInsts(insts, i, n, valtbl, cands, st, nrel, chg) {
+  if ((i >= n)) {
+    return [st, nrel, chg];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
+    const d0 = (al_truthy(one) ? xaAirVDstName(head(dsts)) : null);
+    const dty = (al_truthy(one) ? al_str(xaAirVDstType(head(dsts))) : "");
+    const st1 = ((!al_truthy(one)) ? st : ((al_equal(op, "h.refine") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? (() => {
+      const av = xaAirVOpArg1(head(args));
+      const s1 = mapPut(st, ("ref:" + d0), xaAirOptDpRefGet(av, st));
+      const lb = (st.get(("lbv:" + av)) ?? null);
+      if ((lb === null)) {
+        return s1;
+      } else {
+        return mapPut(s1, ("lbv:" + d0), lb);
+      }
+    })() : xaAirOptDpTrackRel(d0, dty, op, args, valtbl, st)));
+    const mr = (
+      ((al_equal(op, "call") || al_equal(op, "call.u")) &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? xaAirIpaLsubSite(al_str(xaAirVOpArg1(head(args))), tail(args), cands, st1, nrel, chg)
+        : cons(nrel, chg)
+    );
+    return xaAirIpaLsubInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, st1, head(mr), tail(mr));
+  }
+}
+
+/** Whole-module relational `len-sub` IPA fixpoint (`lim <= len(s) - K`, `0 <= K <= 64`) over non-escaping `cands`. */
+function xaAirIpaLsubMod(fns, pris, cands) {
+  return xaAirIpaLsubFp(fns, pris, cands, new Map(), 0n);
+}
+
+/** Iterates AIR-L inter-procedural `len(s) - K` relational fixpoint (fail-closed at 12 rounds). */
+// local
+/** @param {bigint} rnd */
+function xaAirIpaLsubFp(fns, pris, cands, relM, rnd) {
+  if ((rnd >= 12n)) {
+    return new Map();
+  } else {
+    const r = xaAirIpaLsubRound(fns, pris, cands, relM, relM, null);
+    if (al_truthy(tail(r))) {
+      return xaAirIpaLsubFp(fns, pris, cands, head(r), al_wrap((rnd + 1n)));
+    } else {
+      return head(r);
+    }
+  }
+}
+
+/** Runs one whole-module AIR-L `len(s) - K` propagation round across all functions. */
+// local
+function xaAirIpaLsubRound(fns, pris, cands, relM, nrel, chg) {
+  if ((fns === null)) {
+    return cons(nrel, chg);
+  } else {
+    const fn = head(fns);
+    const pi = (pris.get(al_str(xaAirFnName(fn))) ?? null);
+    const blks = xaAirFnBlocks(fn);
+    const pc = (
+      (pi === null)
+        ? null
+        : xaAirOptLDpPredCounts(blks, 0n, al_len(blks), xaAirFnBlkidx(fn), new Map())
+    );
+    const r = (
+      (pi === null)
+        ? cons(nrel, chg)
+        : xaAirIpaLsubRpo(fn, nth(0n, pi), pi, pc, cands, relM, new Map(), nrel, chg)
+    );
+    return xaAirIpaLsubRound(tail(fns), pris, cands, relM, head(r), tail(r));
+  }
+}
+
+/** Merges any terminator edges (`jump`/`br`/`switch`) targeting block 0 (`b0n`) into `rel-m` for candidate `nm`. */
+// local
+function xaAirIpaLsubB0Ops(ops, nm, b0n, cands, st, nrel, chg) {
+  if ((ops === null)) {
+    return cons(nrel, chg);
+  } else {
+    const op = head(ops);
+    const tg = xaAirVOpTag(op);
+    if ((al_eq(tg, sym("blk-ref")) && al_equal(al_str(xaAirVOpArg1(op)), b0n))) {
+      const r = xaAirIpaLsubSite(nm, xaAirVOpArg2(op), cands, st, nrel, chg);
+      return xaAirIpaLsubB0Ops(tail(ops), nm, b0n, cands, st, head(r), tail(r));
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaAirIpaLsubB0Ops(cons(nth(2n, op), tail(ops)), nm, b0n, cands, st, nrel, chg);
+    } else {
+      return xaAirIpaLsubB0Ops(tail(ops), nm, b0n, cands, st, nrel, chg);
+    }
+  }
+}
+
+/** Propagates `len(s) - K` relational facts across one function's RPO blocks, call sites, and block-0 back-edges. */
+// local
+function xaAirIpaLsubRpo(fn, rpo, pi, predCnt, cands, relM, exM, nrel, chg) {
+  if ((rpo === null)) {
+    return cons(nrel, chg);
+  } else {
+    const b = head(rpo);
+    const blks = xaAirFnBlocks(fn);
+    const blk = al_vec_ref(blks, b);
+    const bn = al_str(xaAirBlkName(blk));
+    const b0n = al_str(xaAirBlkName(al_vec_ref(blks, 0n)));
+    const idom = nth(1n, pi);
+    const beM = nth(2n, pi);
+    const it = nth(3n, pi);
+    const nm = al_str(xaAirFnName(fn));
+    const bad = al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"), () => al_bool(it.has(bn)));
+    const d = (((b > 0n) && (!al_truthy(bad))) ? (idom.get(b) ?? null) : null);
+    const st0 = (al_truthy(bad) ? new Map() : ((b === 0n) ? (
+      cands.has(nm)
+        ? xaAirIpaLsubSeedPs(nm, xaAirBlkParams(blk), 0n, xaAirBlkParams(blk), relM, true, new Map())
+        : new Map()
+    ) : ((d === null) ? new Map() : (() => {
+      const dst = (() => {
+        const v = (exM.get(d) ?? null);
+        if ((v === null)) {
+          return new Map();
+        } else {
+          return v;
+        }
+      })();
+      const bps = xaAirBlkParams(blk);
+      const ea = (pairp(bps) ? xaAirOptDpPredEargs(d, bn, blks) : null);
+      const aps = (pairp(ea) ? xaAirIpaLsubPreds(blks, 0n, al_len(blks), bn, null) : null);
+      const pcOk = (pairp(aps) && al_equal((predCnt.get(b) ?? null), xaListLen(aps)));
+      if ((pairp(ea) && al_truthy(pcOk) && (tail(aps) === null))) {
+        return xaAirOptDpBindRel(bps, ea, 0n, null, bn, blks, dst, dst);
+      } else if ((pairp(ea) &&
+        al_truthy(pcOk) &&
+        beM.has(b) &&
+        al_truthy(xaAirOptLDpAllEntryOrBeP(aps, d, b, idom)))) {
+        return xaAirOptDpBindRel(bps, ea, 0n, xaAirOptLDpBackPreds(aps, d, null), bn, blks, dst, dst);
+      } else {
+        return dst;
+      }
+    })())));
+    const ir = xaAirIpaLsubInsts(xaAirBlkInsts(blk), 0n, al_len(xaAirBlkInsts(blk)), xaAirFnValtbl(fn), cands, st0, nrel, chg);
+    const tm = xaAirBlkTerm(blk);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const tas = ((tm === null) ? null : xaAirTermArgs(tm));
+    const mr = (((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+      pairp(tas) &&
+      al_eq(xaAirVOpTag(head(tas)), sym("imm-sym"))) ? xaAirIpaLsubSite(al_str(xaAirVOpArg1(head(tas))), tail(tas), cands, nth(0n, ir), nth(1n, ir), nth(2n, ir)) : ((cands.has(nm) && (al_equal(top, "jump") || al_equal(top, "br") || al_equal(top, "switch"))) ? xaAirIpaLsubB0Ops(tas, nm, b0n, cands, nth(0n, ir), nth(1n, ir), nth(2n, ir)) : cons(nth(1n, ir), nth(2n, ir))));
+    return xaAirIpaLsubRpo(fn, tail(rpo), pi, predCnt, cands, relM, mapPut(exM, b, nth(0n, ir)), head(mr), tail(mr));
+  }
+}
+
+/** Builds block predecessor-count map for single-predecessor relational inheritance. */
+// local
+/** @param {bigint} b @param {bigint} nb */
+function xaAirIpaLsubPreds(blks, b, nb, bn, acc) {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    return xaAirIpaLsubPreds(blks, al_wrap((b + 1n)), nb, bn, ((xaAirOptDpPredEargs(b, bn, blks) === null) ? acc : cons(b, acc)));
   }
 }
 

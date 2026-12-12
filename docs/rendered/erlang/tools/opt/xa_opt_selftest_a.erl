@@ -2484,12 +2484,17 @@ xao_st_n07_as_only(Laws, TmpDir, RelRoot, EmptyDir, BodySrc) ->
 xao_st_n07_cli_lib_dir(Laws, TmpDir, Lib1, Lib2) ->
     CliRes = xao_parse_args_loop(["--lib-dir", Lib1, "--lib-dir", Lib2, "--file", "a.aln"], xao_default_opts()),
     CliMiss = xao_parse_args_loop(["--lib-dir"], xao_default_opts()),
+    CliOvf = xao_parse_args_loop(["--iters", "2305843009213693954"], xao_default_opts()),
     CliOk = case al_truthy(al_car(CliRes)) of
         true ->
             ((lists:reverse(maps:get("lib-dirs", al_cdr(CliRes), nil)) =:= [Lib1, Lib2]) andalso
                 al_null(xao_validate_lib_dirs([Lib1, Lib2])) andalso
                 (not al_null(xao_validate_lib_dirs([xao_path_join(TmpDir, "no-such-dir")]))) andalso
-                al_null(al_car(CliMiss)));
+                al_null(al_car(CliMiss)) andalso
+                al_null(al_car(CliOvf)) andalso
+                (xao_parse_uint("000100") =:= 100) andalso
+                (xao_parse_uint("1152921504606846975") =:= 1152921504606846975) andalso
+                al_null(xao_parse_uint("1152921504606846976")));
         false -> nil
     end,
     R4 = xao_st_report(

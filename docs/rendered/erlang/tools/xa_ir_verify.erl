@@ -142,17 +142,19 @@ xav_default_cfg() ->
     M_24 = al_put(M_23, "leaves", nil),
     M_24.
 
-%% Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+%% Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 % -spec xav_parse_pos_int_loop(string(), integer(), integer(), integer()) -> any().
 xav_parse_pos_int_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false ->
-            C = al_at(S, I),
+    case (Acc > 16) of
+        true -> nil;
+        false -> case (I >= N) of
+            true -> Acc;
+            false -> C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
                 true -> xav_parse_pos_int_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
                 false -> nil
             end
+        end
     end.
 
 %% Map a supported hosted or freestanding `--target` triple string to `(arch . fs-target-p)`, or nil when unknown.

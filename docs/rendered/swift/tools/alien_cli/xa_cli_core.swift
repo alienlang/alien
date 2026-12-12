@@ -778,14 +778,19 @@ func xacFormatMs(_ dtNs: Int64) -> String {
     return String(whole) + "." + String(frac)
 }
 
-/// Tail-recursively parse unsigned base-10 ASCII digits, returning nil on non-digits.
-func xacParseUintLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Any?) -> Any {
+/// Tail-recursively parse unsigned base-10 ASCII digits in signed 61-bit fixnum range, returning nil on non-digits or overflow.
+func xacParseUintLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Any {
     if i >= n {
         return acc
     } else {
         let c = s[i]
         if (c >= 48 && c <= 57) {
-            return xacParseUintLoop(s, i + 1, n, (acc * 10) + (c - 48))
+            let d = c - 48
+            if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                return nil
+            } else {
+                return xacParseUintLoop(s, i + 1, n, (acc * 10) + d)
+            }
         } else {
             return nil
         }
@@ -1840,7 +1845,11 @@ func xacTakeUint(_ flag: String, _ rest: XacStrList, _ opts: XacOpts, _ key: Str
         let raw = rest.0
         let val = xacParseUint(raw)
         if val == nil {
-            return (nil, "invalid non-negative integer for " + flag + ": " + raw)
+            if (key == "max-bytes" || key == "max-steps" || key == "timeout-ms") {
+                return (nil, flag + " must be a positive decimal integer (in 61-bit range): " + raw)
+            } else {
+                return (nil, "invalid non-negative integer for " + flag + ": " + raw)
+            }
         } else {
             return xacParseArgsLoop(rest.1, opts.merging([key: raw]) { _, new in new })
         }

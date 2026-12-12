@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3716,7 +3716,6 @@ function xaAirIpaLrLenMeet(a, b) {
  * Join two half-bounded signed intervals (`'bot` = unseen, `(lo . hi)` where `nil` = `±∞`, `'top` = `(-∞, +∞)`).
  * Sound directional widening sends any moving bound directly to `nil` (`±∞`), never a fake finite cap.
  */
-// local
 /** @param {boolean} widenP */
 function xaAirIpaLrRngJoin(a, b, widenP) {
   if (((a === null) || al_eq(a, sym("bot")))) {
@@ -3735,8 +3734,16 @@ function xaAirIpaLrRngJoin(a, b, widenP) {
     if (((!al_truthy(loMoved)) && (!al_truthy(hiMoved)))) {
       return a;
     } else {
-      const nlo = (((lo1 === null) || (lo2 === null)) ? null : (al_truthy(loMoved) ? (al_truthy(widenP) ? ((lo2 >= -1048576n) ? -1048576n : null) : lo2) : lo1));
-      const nhi = (((hi1 === null) || (hi2 === null)) ? null : (al_truthy(hiMoved) ? (al_truthy(widenP) ? ((hi2 <= 1048576n) ? 1048576n : null) : hi2) : hi1));
+      const nlo = (((lo1 === null) || (lo2 === null)) ? null : (al_truthy(loMoved) ? (
+        al_truthy(widenP)
+          ? ((lo2 >= -1048576n) ? -1048576n : ((lo2 >= -2147483648n) ? -2147483648n : ((lo2 >= -1152921504606846976n) ? -1152921504606846976n : null)))
+          : lo2
+      ) : lo1));
+      const nhi = (((hi1 === null) || (hi2 === null)) ? null : (al_truthy(hiMoved) ? (
+        al_truthy(widenP)
+          ? ((hi2 <= 1048576n) ? 1048576n : ((hi2 <= 2147483647n) ? 2147483647n : ((hi2 <= 1152921504606846975n) ? 1152921504606846975n : null)))
+          : hi2
+      ) : hi1));
       if (((nlo === null) && (nhi === null))) {
         return sym("top");
       } else {
@@ -3747,7 +3754,6 @@ function xaAirIpaLrRngJoin(a, b, widenP) {
 }
 
 /** True when half-bounded interval `v` has finite `lo <= hi` (or at least one side unbounded). */
-// local
 function xaAirIpaLrRngOkP(lo, hi) {
   return (
     al_bool((!((lo === null) && (hi === null)))) &&
@@ -3832,7 +3838,6 @@ function xaAirIpaLrI64Rng(op, rm, addkM) {
 }
 
 /** Evaluate a `val` fixnum operand's half-bounded untagged integer interval (`'bot`, `(lo . hi)`, or `'top`) under `vrm`. */
-// local
 function xaAirIpaLrValRng(op, vrm) {
   if (al_eq(xaAirVOpTag(op), sym("var"))) {
     const v = (vrm.get(xaAirVOpArg1(op)) ?? null);
@@ -3867,7 +3872,6 @@ function xaAirIpaLrValLen(op, lm) {
  * Refine half-bounded interval `rm` along true (`pol=t`) or false (`pol=nil`) branch edge of `(op a b)`.
  * Never fabricates a finite bound on an unbounded (`nil`) side except from an explicit comparison bound.
  */
-// local
 function xaAirIpaLrEdgeRm(ci, pol, rm, addkM) {
   if ((!pairp(ci))) {
     return rm;
@@ -3970,7 +3974,6 @@ function xaAirIpaLrSyncVrm(ci, rm, vbitsM, vrm) {
 }
 
 /** Load block 0 entry params from frozen `(plen-m prng-m)` into `(lm vrm)`; unseen candidate params stay `'top`/`'bot`. */
-// local
 /** @param {bigint} idx */
 function xaAirIpaLrLoadEntry(nm, isCand, ps, idx, plenM, prngM, lm, vrm) {
   if ((ps === null)) {
@@ -3995,7 +3998,6 @@ function xaAirIpaLrLoadEntry(nm, isCand, ps, idx, plenM, prngM, lm, vrm) {
 }
 
 /** Load non-entry block params from `(blen-m brng-m)`; handler blocks ALWAYS load conservative `'bot`-len / `'top`-range! */
-// local
 /** @param {bigint} idx */
 function xaAirIpaLrLoadBp(pfx, isHandler, ps, idx, blenM, brngM, lm, vrm) {
   if ((al_truthy(isHandler) || (ps === null))) {
@@ -4009,7 +4011,7 @@ function xaAirIpaLrLoadBp(pfx, isHandler, ps, idx, blenM, brngM, lm, vrm) {
     const lv = (blenM.get(k) ?? null);
     const rv = (brngM.get(k) ?? null);
     const lm1 = ((pairp(lv) && al_eq(head(lv), sym("len"))) ? mapPut(lm, pn, lv) : ((((lv === null) || al_eq(lv, sym("top"))) && al_equal(pty, "val")) ? mapPut(lm, pn, sym("top")) : lm));
-    const vrm1 = (pairp(rv) ? mapPut(vrm, pn, rv) : ((((rv === null) || al_eq(rv, sym("bot"))) && al_truthy(xaAirVHasFactP(pfs, "fix"))) ? mapPut(vrm, pn, sym("bot")) : vrm));
+    const vrm1 = (pairp(rv) ? mapPut(vrm, pn, rv) : ((((rv === null) || al_eq(rv, sym("bot"))) && al_equal(pty, "val")) ? mapPut(vrm, pn, sym("bot")) : vrm));
     return xaAirIpaLrLoadBp(pfx, null, tail(ps), al_wrap((idx + 1n)), blenM, brngM, lm1, vrm1);
   }
 }
@@ -4018,7 +4020,6 @@ function xaAirIpaLrLoadBp(pfx, isHandler, ps, idx, blenM, brngM, lm, vrm) {
  * Merge one call (`blk-edge-p = nil`) or intra-function block edge (`blk-edge-p = t`) into `(nplen nprng chg)`.
  * `self-id` (`x := x`) is ONLY permitted on intra-function block edges (never across distinct functions!).
  */
-// local
 /** @param {bigint} idx */
 function xaAirIpaLrMergeCall(tgt, blkEdgeP, args, ps, idx, lm, vrm, nplen, nprng, widenP, chg) {
   if ((ps === null)) {
@@ -4040,7 +4041,7 @@ function xaAirIpaLrMergeCall(tgt, blkEdgeP, args, ps, idx, lm, vrm, nplen, nprng
     const newL = (al_truthy(selfId) ? oldL : (al_equal(pty, "val") ? xaAirIpaLrLenMeet(oldL, (al_truthy(hasA) ? xaAirIpaLrValLen(a, lm) : sym("bot"))) : sym("bot")));
     const lChg = al_bool((!(al_equal(oldL, newL))));
     const oldR = (nprng.get(k) ?? null);
-    const newR = (al_truthy(selfId) ? oldR : ((al_equal(pty, "val") && al_truthy(xaAirVHasFactP(pfs, "fix"))) ? xaAirIpaLrRngJoin(oldR, (al_truthy(hasA) ? xaAirIpaLrValRng(a, vrm) : sym("top")), widenP) : sym("top")));
+    const newR = (al_truthy(selfId) ? oldR : ((al_equal(pty, "val") && (al_truthy(blkEdgeP) || al_truthy(xaAirVHasFactP(pfs, "fix")))) ? xaAirIpaLrRngJoin(oldR, (al_truthy(hasA) ? xaAirIpaLrValRng(a, vrm) : sym("top")), widenP) : sym("top")));
     const rChg = al_bool((!(al_equal(oldR, newR))));
     return xaAirIpaLrMergeCall(tgt, blkEdgeP, (al_truthy(hasA) ? tail(args) : null), tail(ps), al_wrap((idx + 1n)), lm, vrm, (al_truthy(lChg) ? mapPut(nplen, k, newL) : nplen), (al_truthy(rChg) ? mapPut(nprng, k, newR) : nprng), widenP, (al_truthy(chg) ? chg : (al_truthy(lChg) ? lChg : rChg)));
   }
@@ -4050,7 +4051,6 @@ function xaAirIpaLrMergeCall(tgt, blkEdgeP, args, ps, idx, lm, vrm, nplen, nprng
  * Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
  * later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
  */
-// local
 function xaAirIpaLrMergeSite(tgt, args, cands, lm, vrm, nplen, nprng, widenP, chg) {
   const cfn = (cands.get(tgt) ?? null);
   const mr1 = (
@@ -4178,6 +4178,13 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm
       } else {
         return vrm;
       }
+    })() : ((al_equal(op, "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) ? (() => {
+      const vr = xaAirIpaLrRngJoin(xaAirIpaLrValRng(nth(1n, args), vrm), xaAirIpaLrValRng(nth(2n, args), vrm), null);
+      if ((al_eq(vr, sym("bot")) || pairp(vr))) {
+        return mapPut(vrm, d0, vr);
+      } else {
+        return vrm;
+      }
     })() : ((!(cfn === null)) ? (() => {
       const rr = (rrngM.get(tgt) ?? null);
       if (((rr === null) || al_eq(rr, sym("bot")))) {
@@ -4187,7 +4194,7 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm
       } else {
         return vrm;
       }
-    })() : vrm)))));
+    })() : vrm))))));
     const vbits1 = (
       (al_truthy(one) &&
         al_equal(op, "l.val.bits") &&
@@ -4238,62 +4245,7 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm
       } else {
         return rm;
       }
-    })() : ((al_equal(op, "l.load") &&
-      (xaListLen(args) === 3n) &&
-      al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")) &&
-      al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "i64") &&
-      al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
-      (xaAirVOpArg1(nth(2n, args)) === 3n)) ? (() => {
-      const lv = xaAirIpaLrValLen(nth(1n, args), lm1);
-      if ((pairp(lv) && al_eq(head(lv), sym("len")))) {
-        return mapPut(rm, d0, cons(tail(lv), tail(lv)));
-      } else if (rm.has(d0)) {
-        return mapDel(rm, d0);
-      } else {
-        return rm;
-      }
-    })() : ((al_equal(op, "l.shl") &&
-      pairp(args) &&
-      pairp(tail(args)) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-      (xaAirVOpArg1(nth(1n, args)) === 3n)) ? (() => {
-      const ra = xaAirIpaLrI64Rng(nth(0n, args), rm, addkM);
-      if (al_eq(ra, sym("bot"))) {
-        return mapPut(rm, d0, sym("bot"));
-      } else if ((pairp(ra) && (!(head(ra) === null)) && (!(tail(ra) === null)))) {
-        const lo0 = (head(ra) * 8n);
-        const hi0 = (tail(ra) * 8n);
-        if (((lo0 >= -4611686018427387904n) && (hi0 <= 4611686018427387903n))) {
-          return mapPut(rm, d0, cons(lo0, hi0));
-        } else {
-          return rm;
-        }
-      } else {
-        return rm;
-      }
-    })() : (((al_equal(op, "l.add") || al_equal(op, "l.sub")) && pairp(args) && pairp(tail(args))) ? (() => {
-      const ra = xaAirIpaLrI64Rng(nth(0n, args), rm, addkM);
-      const rb = xaAirIpaLrI64Rng(nth(1n, args), rm, addkM);
-      if ((al_eq(ra, sym("bot")) || al_eq(rb, sym("bot")))) {
-        return mapPut(rm, d0, sym("bot"));
-      } else if ((pairp(ra) &&
-        pairp(rb) &&
-        (!(head(ra) === null)) &&
-        (!(tail(ra) === null)) &&
-        (!(head(rb) === null)) &&
-        (!(tail(rb) === null)))) {
-        const subP = al_equal(op, "l.sub");
-        const lo0 = (al_truthy(subP) ? (head(ra) - tail(rb)) : (head(ra) + head(rb)));
-        const hi0 = (al_truthy(subP) ? (tail(ra) - head(rb)) : (tail(ra) + tail(rb)));
-        if (((lo0 >= -4611686018427387904n) && (hi0 <= 4611686018427387903n))) {
-          return mapPut(rm, d0, cons(lo0, hi0));
-        } else {
-          return rm;
-        }
-      } else {
-        return rm;
-      }
-    })() : rm)))));
+    })() : xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM)));
     const cmp1 = (
       (al_truthy(one) &&
         pairp(args) &&
@@ -4308,6 +4260,139 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, lpres, rlenM, rrngM, lm, rm
         : cmpM
     );
     return xaAirIpaLrInsts(insts, al_wrap((i + 1n)), n, valtbl, cands, lpres, rlenM, rrngM, lm1, rm1, vrm1, vbits1, addk1, cmp1, nth(0n, mr), nth(1n, mr), widenP, nth(2n, mr));
+  }
+}
+
+/** Interval transfer for one `i64`-producing AIR-L instruction (load len, bitops, shifts, add/sub, sext/zext, select). */
+// local
+function xaAirIpaLrI64Op(d0, op, args, valtbl, lm1, rm, addkM) {
+  if ((al_equal(op, "l.load") &&
+    (xaListLen(args) === 3n) &&
+    al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")) &&
+    al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "i64") &&
+    al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")))) {
+    const off = xaAirVOpArg1(nth(2n, args));
+    if ((off === 3n)) {
+      const lv = xaAirIpaLrValLen(nth(1n, args), lm1);
+      if (al_eq(lv, sym("top"))) {
+        return mapPut(rm, d0, sym("bot"));
+      } else if ((pairp(lv) && al_eq(head(lv), sym("len")))) {
+        return mapPut(rm, d0, cons(tail(lv), tail(lv)));
+      } else if (al_truthy(xaAirOptLicmVecLenArgsP(args, valtbl))) {
+        return mapPut(rm, d0, cons(0n, 1152921504606846975n));
+      } else {
+        return rm;
+      }
+    } else if (((off === 6n) && al_truthy(xaAirOptLicmVecLenArgsP(args, valtbl)))) {
+      return mapPut(rm, d0, cons(0n, 1152921504606846975n));
+    } else {
+      return rm;
+    }
+  } else if ((al_equal(op, "l.ctz") || al_equal(op, "l.clz") || al_equal(op, "l.popcnt"))) {
+    return mapPut(rm, d0, cons(0n, 64n));
+  } else if ((al_equal(op, "l.sext") || al_equal(op, "l.zext"))) {
+    const s = ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type"))) ? nth(1n, args) : head(args));
+    const sty = ((s === null) ? "" : al_str(xaAirVOpType(s, valtbl)));
+    const sp = al_equal(op, "l.sext");
+    if (((!al_truthy(sp)) && al_equal(sty, "b1"))) {
+      return mapPut(rm, d0, cons(0n, 1n));
+    } else if (al_equal(sty, "i8")) {
+      return mapPut(rm, d0, (al_truthy(sp) ? cons(-128n, 127n) : cons(0n, 255n)));
+    } else if (al_equal(sty, "i16")) {
+      return mapPut(rm, d0, (al_truthy(sp) ? cons(-32768n, 32767n) : cons(0n, 65535n)));
+    } else if (al_equal(sty, "i32")) {
+      return mapPut(rm, d0, (al_truthy(sp) ? cons(-2147483648n, 2147483647n) : cons(0n, 4294967295n)));
+    } else {
+      return rm;
+    }
+  } else if ((al_equal(op, "l.and") && pairp(args) && pairp(tail(args)))) {
+    const a0 = nth(0n, args);
+    const a1 = nth(1n, args);
+    const r0 = xaAirIpaLrI64Rng(a0, rm, addkM);
+    const r1 = xaAirIpaLrI64Rng(a1, rm, addkM);
+    const k = ((al_eq(xaAirVOpTag(a1), sym("imm-i")) &&
+      al_truthy(xaAirOptKbWordP(xaAirVOpArg1(a1))) &&
+      (xaAirVOpArg1(a1) >= 0n)) ? xaAirVOpArg1(a1) : ((al_eq(xaAirVOpTag(a0), sym("imm-i")) &&
+      al_truthy(xaAirOptKbWordP(xaAirVOpArg1(a0))) &&
+      (xaAirVOpArg1(a0) >= 0n)) ? xaAirVOpArg1(a0) : null));
+    const nn0 = (pairp(r0) && (al_bool((!(head(r0) === null))) && al_bool((head(r0) >= 0n))));
+    const nn1 = (pairp(r1) && (al_bool((!(head(r1) === null))) && al_bool((head(r1) >= 0n))));
+    const nhi = (((!(k === null)) && al_truthy(nn0) && (!(tail(r0) === null))) ? ((tail(r0) < k) ? tail(r0) : k) : (((!(k === null)) && al_truthy(nn1) && (!(tail(r1) === null))) ? ((tail(r1) < k) ? tail(r1) : k) : ((!(k === null)) ? k : ((al_truthy(nn0) && (!(tail(r0) === null))) ? tail(r0) : ((al_truthy(nn1) && (!(tail(r1) === null))) ? tail(r1) : null)))));
+    if (((!(nhi === null)) || al_truthy(nn0) || al_truthy(nn1))) {
+      return mapPut(rm, d0, cons(0n, nhi));
+    } else {
+      return rm;
+    }
+  } else if ((al_equal(op, "l.sar") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+    al_truthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1n, args)))))) {
+    const ra = xaAirIpaLrI64Rng(nth(0n, args), rm, addkM);
+    const k = xaAirOptKbShcount(xaAirVOpArg1(nth(1n, args)));
+    if (al_eq(ra, sym("bot"))) {
+      return mapPut(rm, d0, sym("bot"));
+    } else if (pairp(ra)) {
+      const lo0 = ((head(ra) === null) ? null : xaAirDpSarExact(head(ra), k));
+      const hi0 = ((tail(ra) === null) ? null : xaAirDpSarExact(tail(ra), k));
+      if (al_truthy(xaAirIpaLrRngOkP(lo0, hi0))) {
+        return mapPut(rm, d0, cons(lo0, hi0));
+      } else {
+        return rm;
+      }
+    } else {
+      return rm;
+    }
+  } else if ((al_equal(op, "l.shl") &&
+    pairp(args) &&
+    pairp(tail(args)) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+    (xaAirVOpArg1(nth(1n, args)) === 3n))) {
+    const ra = xaAirIpaLrI64Rng(nth(0n, args), rm, addkM);
+    if (al_eq(ra, sym("bot"))) {
+      return mapPut(rm, d0, sym("bot"));
+    } else if ((pairp(ra) && (!(head(ra) === null)) && (!(tail(ra) === null)))) {
+      const lo0 = (head(ra) * 8n);
+      const hi0 = (tail(ra) * 8n);
+      if (((lo0 >= -9223372036854775808n) && (hi0 <= 9223372036854775807n))) {
+        return mapPut(rm, d0, cons(lo0, hi0));
+      } else {
+        return rm;
+      }
+    } else {
+      return rm;
+    }
+  } else if (((al_equal(op, "l.add") || al_equal(op, "l.sub")) && pairp(args) && pairp(tail(args)))) {
+    const ra = xaAirIpaLrI64Rng(nth(0n, args), rm, addkM);
+    const rb = xaAirIpaLrI64Rng(nth(1n, args), rm, addkM);
+    if ((al_eq(ra, sym("bot")) || al_eq(rb, sym("bot")))) {
+      return mapPut(rm, d0, sym("bot"));
+    } else if ((pairp(ra) &&
+      pairp(rb) &&
+      (!(head(ra) === null)) &&
+      (!(tail(ra) === null)) &&
+      (!(head(rb) === null)) &&
+      (!(tail(rb) === null)))) {
+      const subP = al_equal(op, "l.sub");
+      const lo0 = (al_truthy(subP) ? (head(ra) - tail(rb)) : (head(ra) + head(rb)));
+      const hi0 = (al_truthy(subP) ? (tail(ra) - head(rb)) : (tail(ra) + tail(rb)));
+      if (((lo0 >= -9223372036854775808n) && (hi0 <= 9223372036854775807n))) {
+        return mapPut(rm, d0, cons(lo0, hi0));
+      } else {
+        return rm;
+      }
+    } else {
+      return rm;
+    }
+  } else if ((al_equal(op, "l.select") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+    const r = xaAirIpaLrRngJoin(xaAirIpaLrI64Rng(nth(1n, args), rm, addkM), xaAirIpaLrI64Rng(nth(2n, args), rm, addkM), null);
+    if ((al_eq(r, sym("bot")) || pairp(r))) {
+      return mapPut(rm, d0, r);
+    } else {
+      return rm;
+    }
+  } else {
+    return rm;
   }
 }
 
@@ -4524,7 +4609,6 @@ function xaAirIpaLrFnRpo(fn, rpo, pi, cands, lpres, plen, rlen, blen, prng, brng
  * Build map `fn-name -> (list rpo idom be-m inst-tgts)` once before the AIR-L IPA fixpoint loop.
  * Functions with non-handler `h.case` targets include all body-referenced blocks in `rpo` with empty conservative `idom`.
  */
-// local
 function xaAirIpaLrPris(fns, acc) {
   if ((fns === null)) {
     return acc;
@@ -4558,7 +4642,6 @@ function xaAirIpaLrPris(fns, acc) {
 }
 
 /** One synchronous IPA round over all module functions. */
-// local
 function xaAirIpaLrRound(fns, pris, cands, lpres, plen, rlen, blen, prng, brng, rrng, nplen, nrlen, nblen, nprng, nbrng, nrrng, widenP, chg) {
   if ((fns === null)) {
     return [nplen, nrlen, nblen, nprng, nbrng, nrrng, chg];
@@ -4576,7 +4659,6 @@ function xaAirIpaLrRound(fns, pris, cands, lpres, plen, rlen, blen, prng, brng, 
 }
 
 /** Sound Cousot narrowing loop (`rem` steps) `X_{k+1} = X_k ∩ F(X_k)` from verified post-fixpoint `X_0`. */
-// local
 /** @param {bigint} rem */
 function xaAirIpaLrNarrow(fns, pris, cands, lpres, plen, rlen, blen, prng, brng, rrng, rem) {
   if ((rem <= 0n)) {
@@ -4594,11 +4676,11 @@ function xaAirIpaLrNarrow(fns, pris, cands, lpres, plen, rlen, blen, prng, brng,
   }
 }
 
-/** Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..27, then 6 Cousot narrowing steps). */
+/** Iterate AIR-L IPA fixpoint (exact rounds 0..11, directional widening 12..35, then 8 Cousot narrowing steps). */
 // local
 /** @param {bigint} rnd */
 function xaAirIpaLrFixpoint(fns, pris, cands, lpres, plen, rlen, blen, prng, brng, rrng, rnd) {
-  if ((rnd >= 28n)) {
+  if ((rnd >= 36n)) {
     return null;
   } else {
     const widenP = al_bool((rnd >= 12n));
@@ -4657,7 +4739,6 @@ function xaAirIpaLrDropRng(fs, acc) {
 }
 
 /** Stamp converged `(len-is K)` and `(range lo hi)` onto param list `ps` under `key-pfx`. */
-// local
 /** @param {bigint} idx */
 function xaAirIpaLrStampPs(ps, keyPfx, idx, lenM, rngM, acc, chg) {
   if ((ps === null)) {
@@ -4697,7 +4778,6 @@ function xaAirIpaLrStampPs(ps, keyPfx, idx, lenM, rngM, acc, chg) {
 }
 
 /** Stamp converged facts onto non-entry, non-handler, non-`inst-tgts` blocks (params + call-result lengths/ranges) of `fn`. */
-// local
 /** @param {bigint} b @param {bigint} nb */
 function xaAirIpaLrStampBlks(nm, blks, b, nb, isCand, instTgts, rlen, rrng, blen, brng, edits) {
   if ((b >= nb)) {
@@ -4724,9 +4804,9 @@ function xaAirIpaLrStampBlks(nm, blks, b, nb, isCand, instTgts, rlen, rrng, blen
   }
 }
 
-/** Stamp converged facts onto entry/loop params and call-result lengths/ranges, re-running `xa-air-opt-l-fn-pre` when changed. */
+/** Stamp converged facts onto entry/loop params and call-result lengths/ranges, applying `rel-m` `len-sub` seeds via `dom-prop`. */
 // local
-function xaAirIpaLrApplyFns(fns, pris, cands, plen, rlen, blen, prng, brng, rrng, acc) {
+function xaAirIpaLrApplyFns(fns, pris, cands, plen, rlen, blen, prng, brng, rrng, relM, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
@@ -4738,10 +4818,16 @@ function xaAirIpaLrApplyFns(fns, pris, cands, plen, rlen, blen, prng, brng, rrng
     const blks = xaAirFnBlocks(fn);
     const nb = al_len(blks);
     if ((nb === 0n)) {
-      return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn, acc));
+      return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, relM, cons(fn, acc));
     } else {
       const b0 = al_vec_ref(blks, 0n);
       const b0Ok = (al_truthy(isCand) ? al_bool((!instTgts.has(al_str(xaAirBlkName(b0))))) : null);
+      const rseed = (
+        al_truthy(b0Ok)
+          ? xaAirIpaLsubSeedPs(nm, xaAirBlkParams(b0), 0n, xaAirBlkParams(b0), relM, null, new Map())
+          : new Map()
+      );
+      const hasRel = al_bool((al_len(rseed) > 0n));
       const fpR = (
         al_truthy(b0Ok)
           ? xaAirIpaLrStampPs(xaAirFnParams(fn), nm, 0n, plen, prng, null, null)
@@ -4760,30 +4846,42 @@ function xaAirIpaLrApplyFns(fns, pris, cands, plen, rlen, blen, prng, brng, rrng
           : new Map()
       );
       const edits = xaAirIpaLrStampBlks(nm, blks, 1n, nb, isCand, instTgts, rlen, rrng, blen, brng, ed0);
-      if (((!al_truthy(tail(fpR))) && (al_len(edits) === 0n))) {
-        return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn, acc));
+      if (((!al_truthy(tail(fpR))) && (al_len(edits) === 0n) && (!al_truthy(hasRel)))) {
+        return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, relM, cons(fn, acc));
       } else {
         const nblks = ((al_len(edits) === 0n) ? blks : xaAirOptHMergeBlks(blks, 0n, nb, edits, null));
-        const fn1 = xaAirMkFn(
-          xaAirFnName(fn),
-          head(fpR),
-          xaAirFnRets(fn),
-          xaAirFnEffects(fn),
-          xaAirFnCaps(fn),
-          nblks,
-          new Map(),
-          null,
-          new Map(),
-          xaAirFnAttrs(fn)
+        const fn1 = (
+          ((!al_truthy(tail(fpR))) && (al_len(edits) === 0n))
+            ? fn
+            : xaAirOptRebuildFn(
+              xaAirMkFn(
+                xaAirFnName(fn),
+                head(fpR),
+                xaAirFnRets(fn),
+                xaAirFnEffects(fn),
+                xaAirFnCaps(fn),
+                nblks,
+                new Map(),
+                null,
+                new Map(),
+                xaAirFnAttrs(fn)
+              ),
+              nblks
+            )
         );
-        const fn2 = xaAirOptUnboxTagIvFn(xaAirOptDropDeadBpFn(xaAirOptLicmFn(xaAirOptLFnPre(xaAirOptRebuildFn(fn1, nblks)))));
-        return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, cons(fn2, acc));
+        const fn1r = (al_truthy(hasRel) ? xaAirOptLDomPropCoreRel(fn1, rseed) : fn1);
+        const fn2 = (
+          (al_eq(fn1r, fn) && (!al_truthy(tail(fpR))) && (al_len(edits) === 0n))
+            ? fn
+            : xaAirOptUnboxTagIvFn(xaAirOptDropDeadBpFn(xaAirOptLicmFn(xaAirOptLFnPre(fn1r))))
+        );
+        return xaAirIpaLrApplyFns(tail(fns), pris, cands, plen, rlen, blen, prng, brng, rrng, relM, cons(fn2, acc));
       }
     }
   }
 }
 
-/** Whole-module AIR-L IPA pass inferring exact `(len-is K)` and `(range lo hi)` for non-escaping `mod-local` functions. */
+/** Whole-module AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds. */
 function xaAirIpaLenRangeLMod(fns, modData) {
   if ((fns === null)) {
     return fns;
@@ -4801,10 +4899,11 @@ function xaAirIpaLenRangeLMod(fns, modData) {
           ? xaAirIpaLrLenOnlyFp(fns, pris, cands, lpres, new Map(), new Map(), new Map(), 0n)
           : fxp0
       );
-      if ((fxp === null)) {
+      const relM = xaAirIpaLsubMod(fns, pris, cands);
+      if (((fxp === null) && (al_len(relM) === 0n))) {
         return fns;
       } else {
-        return xaAirIpaLrApplyFns(fns, pris, cands, nth(0n, fxp), nth(1n, fxp), nth(2n, fxp), nth(3n, fxp), nth(4n, fxp), nth(5n, fxp), null);
+        return xaAirIpaLrApplyFns(fns, pris, cands, ((fxp === null) ? new Map() : nth(0n, fxp)), ((fxp === null) ? new Map() : nth(1n, fxp)), ((fxp === null) ? new Map() : nth(2n, fxp)), ((fxp === null) ? new Map() : nth(3n, fxp)), ((fxp === null) ? new Map() : nth(4n, fxp)), ((fxp === null) ? new Map() : nth(5n, fxp)), relM, null);
       }
     }
   }

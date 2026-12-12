@@ -626,9 +626,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   return m_25;
 }
 
-/// Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
+/// Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow.
 [[nodiscard]] AlVal xav_parse_pos_int_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
-  if (i >= n) {
+  if (acc > int64_t{16}) {
+    return nullptr;
+  } else if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);

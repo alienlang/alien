@@ -3146,7 +3146,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] std::string xae_t18b_dyn_unnom(std::string s) {
   const auto c = (((al_len(s) > int64_t{2}) && (al_at_c<0>(s) == int64_t{124})) ? al_string_find(s, ":", int64_t{1}) : int64_t{-1});
   const auto n = al_if((c > int64_t{1}), [&]() { return xae_parse_uint_loop(s, int64_t{1}, c, int64_t{0}); }, [&]() { return int64_t{-1}; });
-  if ((n >= int64_t{0}) && (al_fx_add(c, al_fx_add(int64_t{1}, n)) <= al_len(s))) {
+  if ((n >= int64_t{0}) && (n <= al_fx_sub(al_len(s), al_fx_add(c, int64_t{1})))) {
     return al_sub(s, al_fx_add(c, int64_t{1}), al_fx_add(c, al_fx_add(int64_t{1}, n)));
   } else {
     return s;

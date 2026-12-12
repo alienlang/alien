@@ -3,6 +3,16 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+}
 
 /** Suite 20: Wave-T18 Pillar B reference-evaluator tests, split into focused groups below the function cap. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
@@ -247,11 +257,48 @@ function xaeTestT18bDynRt() {
                   ["hit", "/d/b", 42n],
                   xaeMakeEnv()
                 ))
-                  ? xaeAssertErrMsg(
-                    "t18b-dyn-forged-rt-guard",
-                    "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
-                    "Runtime type error",
-                    xaeMakeEnv()
+                  ? (
+                    al_truthy(xaeAssertErrMsg(
+                      "t18b-dyn-forged-rt-guard",
+                      "(trait (Step s) (step ((x s)) -> i64))\n       (def use-d ((d (dyn Step))) -> i64 (step d))\n       (use-d (vec 'wrong 1 2))",
+                      "Runtime type error",
+                      xaeMakeEnv()
+                    ))
+                      ? (
+                        al_truthy(xaeAssertErrMsg(
+                          "t18b-dyn-unnom-fixnum-wrap-rej",
+                          "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|2305843009213693956:step\") 1 (lambda ((a any)) -> i64 99)))",
+                          "does not implement trait step",
+                          xaeMakeEnv()
+                        ))
+                          ? (
+                            al_truthy(xaeAssertErrMsg(
+                              "t18b-dyn-unnom-max-fixnum-add-overflow-rej",
+                              "(trait (Step s) (step ((x s)) -> i64))\n       (def run ((x any)) -> i64 (step x))\n       (run (vec (sym \"__struct_ dyn:|1152921504606846975:step\") 1 (lambda ((a any)) -> i64 99)))",
+                              "does not implement trait step",
+                              xaeMakeEnv()
+                            ))
+                              ? (
+                                al_bool((xaeParseUintLoop("1152921504606846975", 0n, 19n, 0n) === 1152921504606846975n)) &&
+                                (
+                                  al_bool((xaeParseUintLoop("1152921504606846976", 0n, 19n, 0n) === -1n)) &&
+                                  (
+                                    al_bool((xaeParseUintLoop("2305843009213693956", 0n, 19n, 0n) === -1n)) &&
+                                    (
+                                      al_equal(xaeT18bDynUnnom("|2305843009213693956:step"), "|2305843009213693956:step") &&
+                                      (
+                                        al_equal(xaeT18bDynUnnom("|1152921504606846975:step"), "|1152921504606846975:step") &&
+                                        al_bool((!(al_truthy(xaeTypeOkP("vecn:2305843009213693954", [1n, 2n], new Map())))))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
                   )
                   : null
               )

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5529,7 +5529,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect incoming edges to target block `hname`: returns list of `(from-bid . arg-at-pos)`.
-// local
 [[nodiscard]] AlVal xa_air_uiv_in_edges(auto blks, int64_t b, int64_t nb, auto hname, int64_t pos, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -5794,13 +5793,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         sars
       );
     } else if (al_truthy(one) &&
-      al_equal(op, "l.sub") &&
-      al_is_pair(args) &&
-      al_is_pair(al_tail(args)) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
-      al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), iv_bits) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
-      (xa_air_v_op_arg1(al_nth(int64_t{1}, args)) == int64_t{8})) {
+      ((al_equal(op, "l.sub") &&
+          al_is_pair(args) &&
+          al_is_pair(al_tail(args)) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), iv_bits) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
+          (xa_air_v_op_arg1(al_nth(int64_t{1}, args)) == int64_t{8})) ||
+        (al_equal(op, "l.add") &&
+          al_is_pair(args) &&
+          al_is_pair(al_tail(args)) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), iv_bits) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, args)), iv_bits)))) {
       return xa_air_uiv_chk_insts(
         insts,
         al_fx_add(i, int64_t{1}),
@@ -5811,7 +5817,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         valtbl,
         blks,
         step_op,
-        al_cons(d0, sub8_m),
+        al_cons(al_cons(d0, (al_equal(op, "l.add") ? al_sym("dbl") : al_sym("sub1"))), sub8_m),
         cmps,
         sars
       );
@@ -5874,6 +5880,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Lookup `vn` in `sub8-m` alist `((name . kind) ...)`, returning `'sub1`/`'dbl` or nil.
+// local
+[[nodiscard]] AlVal xa_air_uiv_sub8_kind(auto vn, auto sub8_m) {
+  if (al_is_null(sub8_m)) {
+    return nullptr;
+  } else if (al_equal(al_head(al_head(sub8_m)), vn)) {
+    return al_tail(al_head(sub8_m));
+  } else {
+    return xa_air_uiv_sub8_kind(vn, al_tail(sub8_m));
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_uiv_sub8_names(auto sub8_m, auto acc) {
+  if (al_is_null(sub8_m)) {
+    return acc;
+  } else {
+    return xa_air_uiv_sub8_names(al_tail(sub8_m), al_cons(al_head(al_head(sub8_m)), acc));
+  }
+}
+
 /// Verify that every use of each `sub8` temp in `sub8-m` is strictly `(l.sar sub8 3)` (no other uses).
 // local
 [[nodiscard]] AlVal xa_air_uiv_check_sub8s(auto blks, int64_t b, int64_t nb, auto sub8_m, auto sar_m) {
@@ -5888,7 +5915,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       const auto tm = xa_air_blk_term(blk);
       const auto targs = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
-      if (al_truthy(xa_air_uiv_any_in_ops_p(targs, sub8_m))) {
+      if (al_truthy(xa_air_uiv_any_in_ops_p(targs, xa_air_uiv_sub8_names(sub8_m, nullptr)))) {
         return nullptr;
       } else {
         return xa_air_uiv_check_sub8s(blks, al_fx_add(b, int64_t{1}), nb, sub8_m, r);
@@ -5919,7 +5946,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto op = al_str(xa_air_inst_op(ins));
     const auto args = xa_air_inst_args(ins);
     const auto dsts = xa_air_inst_dsts(ins);
-    if (!(al_truthy(xa_air_uiv_any_in_ops_p(args, sub8_m)))) {
+    const auto snames = xa_air_uiv_sub8_names(sub8_m, nullptr);
+    if (!(al_truthy(xa_air_uiv_any_in_ops_p(args, snames)))) {
       return xa_air_uiv_chk_sub8_insts(insts, al_fx_add(i, int64_t{1}), n, sub8_m, sar_m);
     } else if (al_is_pair(dsts) &&
       al_is_null(al_tail(dsts)) &&
@@ -5927,7 +5955,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_is_pair(args) &&
       al_is_pair(al_tail(args)) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
-      al_truthy(xa_air_h2l_bce_mem_p(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), sub8_m)) &&
+      (!(al_is_null(xa_air_uiv_sub8_kind(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), sub8_m)))) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
       (xa_air_v_op_arg1(al_nth(int64_t{1}, args)) == int64_t{3})) {
       return xa_air_uiv_chk_sub8_insts(
@@ -5935,7 +5963,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_fx_add(i, int64_t{1}),
         n,
         sub8_m,
-        al_put(sar_m, xa_air_v_dst_name(al_head(dsts)), true)
+        al_put(sar_m, xa_air_v_dst_name(al_head(dsts)), xa_air_uiv_sub8_kind(xa_air_v_op_arg1(al_nth(int64_t{0}, args)), sub8_m))
       );
     } else {
       return nullptr;
@@ -6024,9 +6052,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
+/// True when alist `sub8-m` contains any `'dbl` `(l.add iv-bits iv-bits)` entry.
 // local
-[[nodiscard]] AlVal xa_air_uiv_nowrap_p(auto iv_fs, auto step_src, auto valtbl) {
+[[nodiscard]] AlVal xa_air_uiv_has_dbl_p(auto sub8_m) {
+  if (al_is_null(sub8_m)) {
+    return nullptr;
+  } else if (al_eq(al_tail(al_head(sub8_m)), al_sym("dbl"))) {
+    return true;
+  } else {
+    return xa_air_uiv_has_dbl_p(al_tail(sub8_m));
+  }
+}
+
+/// Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, `iv - step`, and (when `has-dbl`) 64-bit `2 * (iv * 8)` (`|iv| <= 2^59 - 1`).
+// local
+[[nodiscard]] AlVal xa_air_uiv_nowrap_p(auto iv_fs, auto step_src, auto valtbl, auto has_dbl) {
   const auto ir = xa_air_opt_kb_param_rng(iv_fs);
   const auto sr = xa_air_uiv_src_rng(step_src, valtbl);
   return (al_is_pair(ir) &&
@@ -6035,7 +6075,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ((al_head(ir) + al_head(sr)) >= int64_t{-576460752303423488LL}) &&
     ((al_tail(ir) + al_tail(sr)) <= int64_t{576460752303423487LL}) &&
     ((al_head(ir) - al_tail(sr)) >= int64_t{-576460752303423488LL}) &&
-    ((al_tail(ir) - al_head(sr)) <= int64_t{576460752303423487LL}));
+    ((al_tail(ir) - al_head(sr)) <= int64_t{576460752303423487LL}) &&
+    ((!al_truthy(has_dbl)) ||
+      ((al_head(ir) >= int64_t{-576460752303423487LL}) &&
+        (al_tail(ir) <= int64_t{576460752303423487LL}))));
 }
 
 /// True when `opnd` is loop-invariant wrt loop header `hbid` (defined in `pre-bid` or an immediate, or `l.val.bits` of a
@@ -6154,7 +6197,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_truthy(one) &&
       (al_equal(d0, iv_bits) ||
         al_equal(d0, back_var) ||
-        al_truthy(xa_air_h2l_bce_mem_p(d0, sub8_m)))) {
+        (!(al_is_null(xa_air_uiv_sub8_kind(d0, sub8_m)))))) {
       return xa_air_uiv_rw_insts(
         insts,
         al_fx_add(i, int64_t{1}),
@@ -6193,12 +6236,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_cons(nins, acc)
       );
     } else if (al_truthy(one) && (!(al_is_null(al_get(sar_m, d0))))) {
+      const auto sk = al_get(sar_m, d0);
       const auto nins = [&]() -> AlVal {
-        if (al_eq(al_get(sar_m, d0), al_sym("id"))) {
+        if (al_eq(sk, al_sym("id"))) {
           return xa_air_mk_inst(
             dsts,
             "l.or",
             al_list(al_list(al_sym("var"), iv_u), al_list(al_sym("imm-i"), int64_t{0})),
+            nullptr,
+            xa_air_inst_src(ins),
+            nullptr
+          );
+        } else if (al_eq(sk, al_sym("dbl"))) {
+          return xa_air_mk_inst(
+            dsts,
+            "l.add",
+            al_list(al_list(al_sym("var"), iv_u), al_list(al_sym("var"), iv_u)),
             nullptr,
             xa_air_inst_src(ins),
             nullptr
@@ -6271,7 +6324,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Replace element at 0-based index `pos` in list `xs` with `v`.
-// local
 [[nodiscard]] AlVal xa_air_uiv_set_nth(auto xs, int64_t pos, auto v, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
@@ -6352,7 +6404,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collect all variable names referenced inside relational facts across `fn` (params + insts).
-// local
 [[nodiscard]] AlVal xa_air_uiv_fact_refs(auto fn, auto blks, int64_t b, int64_t nb, auto acc) {
   if (b >= nb) {
     return acc;
@@ -6460,9 +6511,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         if (al_is_null(sar_m) ||
           al_is_null(step_src) ||
           al_is_null(lim_r) ||
-          (!(al_truthy(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl)))) ||
+          (!(al_truthy(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl, xa_air_uiv_has_dbl_p(sub8_m))))) ||
           (!(al_truthy(xa_air_uiv_no_fact_refs_p(
-            al_cons(iv, al_cons(iv_bits, al_cons(add_var, al_cons(back_var, sub8_m)))),
+            al_cons(iv, al_cons(iv_bits, al_cons(add_var, al_cons(back_var, xa_air_uiv_sub8_names(sub8_m, nullptr))))),
             frefs
           )))) ||
           (!(al_truthy(xa_air_uiv_fresh_names_p(iv, al_tail(lim_r), valtbl)))) ||
@@ -6542,7 +6593,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Find the single `l.val.bits(iv)` instruction defining `iv-bits` in `insts`.
-// local
 [[nodiscard]] AlVal xa_air_uiv_find_vbits(auto insts, int64_t i, int64_t n, auto iv) {
   if (i >= n) {
     return nullptr;

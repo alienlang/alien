@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 4 structs | 0 effectful]
+// [Alien pure view (js) | 90 fns, 5 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1184,39 +1184,52 @@ function acr_proto__protoSkipField(buf, pos, wireType) {
   }
 }
 
-/** Decode one field value given validated field number and wire type and tail-continue msg loop. */
+/**
+ * Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+ * stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+ */
+/** @typedef {{ tag: "AcrProto__PbFieldOk", field: AcrProto__ProtoField, next: bigint } | { tag: "AcrProto__PbFieldErr", err: string }} AcrProto__PbFieldRes */
+/** @param {AcrProto__ProtoField} field @param {bigint} next @returns {AcrProto__PbFieldRes} */
+function AcrProto__PbFieldOk(field, next) { return { tag: "AcrProto__PbFieldOk", field, next }; }
+/** @param {string} err @returns {AcrProto__PbFieldRes} */
+function AcrProto__PbFieldErr(err) { return { tag: "AcrProto__PbFieldErr", err }; }
+
+/** Decode one field value given validated field number and wire type, returning PbFieldRes. */
 // local
-/** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} fnum @param {bigint} wtype @param {bigint} count @param {readonly AcrProto__ProtoField[]} acc @returns {Result<readonly AcrProto__ProtoField[], string>} */
-function acr_proto__decodeFieldAndContinue(buf, n, pos, fnum, wtype, count, acc) {
+/** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} fnum @param {bigint} wtype @returns {AcrProto__PbFieldRes} */
+function acr_proto__decodeFieldValue(buf, n, pos, fnum, wtype) {
   if ((wtype === 0n)) {
     if ((pos >= n)) {
-      return err("varint: truncated input");
+      return AcrProto__PbFieldErr("varint: truncated input");
     } else {
       const b0 = al_at(buf, pos);
       if ((b0 < 128n)) {
-        return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 1n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(acr_proto__makeProtou64(0n, b0))), acc));
+        return AcrProto__PbFieldOk(
+          acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(acr_proto__makeProtou64(0n, b0))),
+          al_wrap((pos + 1n))
+        );
       } else {
         const p1 = al_wrap((pos + 1n));
         if ((p1 >= n)) {
-          return err("varint: truncated input");
+          return AcrProto__PbFieldErr("varint: truncated input");
         } else {
           const b1 = al_at(buf, p1);
           if ((b1 < 128n)) {
-            return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 2n)), al_wrap((count + 1n)), cons(
+            return AcrProto__PbFieldOk(
               acr_proto__makeProtofield(
                 fnum,
                 0n,
                 AcrProto__PbVarint(acr_proto__makeProtou64(0n, ((b0 & 127n) | al_wrap((b1 << 7n)))))
               ),
-              acc
-            ));
+              al_wrap((pos + 2n))
+            );
           } else {
             const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
             if (false) {
-              return err(e);
+              return AcrProto__PbFieldErr(e);
             }
             if (false) {
-              return acr_proto__decodeMsgLoop(buf, n, tail(p), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(head(p))), acc));
+              return AcrProto__PbFieldOk(acr_proto__makeProtofield(fnum, 0n, AcrProto__PbVarint(head(p))), tail(p));
             }
             return null;
           }
@@ -1225,41 +1238,50 @@ function acr_proto__decodeFieldAndContinue(buf, n, pos, fnum, wtype, count, acc)
     }
   } else if ((wtype === 1n)) {
     if ((!(al_truthy(acr_proto__spanOk(pos, 8n, n))))) {
-      return err("fixed64: truncated input");
+      return AcrProto__PbFieldErr("fixed64: truncated input");
     } else {
       const lo = bytesU32At(buf, pos);
       const hi = bytesU32At(buf, al_wrap((pos + 4n)));
-      return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 8n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 1n, AcrProto__PbFixed64(acr_proto__makeProtou64(hi, lo))), acc));
+      return AcrProto__PbFieldOk(
+        acr_proto__makeProtofield(fnum, 1n, AcrProto__PbFixed64(acr_proto__makeProtou64(hi, lo))),
+        al_wrap((pos + 8n))
+      );
     }
   } else if ((wtype === 2n)) {
     if ((pos >= n)) {
-      return err("varint: truncated input");
+      return AcrProto__PbFieldErr("varint: truncated input");
     } else {
       const b0 = al_at(buf, pos);
       if ((b0 < 128n)) {
         const start = al_wrap((pos + 1n));
         const end = al_wrap((start + b0));
         if ((end > n)) {
-          return err("proto: truncated length-delimited field");
+          return AcrProto__PbFieldErr("proto: truncated length-delimited field");
         } else {
-          return acr_proto__decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))), acc));
+          return AcrProto__PbFieldOk(
+            acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))),
+            end
+          );
         }
       } else {
         const __xar_m = acr_proto__protoDecodeVarintU64(buf, pos);
         if (false) {
-          return err(e);
+          return AcrProto__PbFieldErr(e);
         }
         if (false) {
           const u = head(p);
           const start = tail(p);
           if (((!(acr_proto__protou64Hi(u) === 0n)) || (acr_proto__protou64Lo(u) > 16777216n))) {
-            return err("proto: length-delimited field exceeds 16 MiB bound");
+            return AcrProto__PbFieldErr("proto: length-delimited field exceeds 16 MiB bound");
           } else {
             const end = al_wrap((start + acr_proto__protou64Lo(u)));
             if ((end > n)) {
-              return err("proto: truncated length-delimited field");
+              return AcrProto__PbFieldErr("proto: truncated length-delimited field");
             } else {
-              return acr_proto__decodeMsgLoop(buf, n, end, al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))), acc));
+              return AcrProto__PbFieldOk(
+                acr_proto__makeProtofield(fnum, 2n, AcrProto__PbBytes(al_sub(buf, start, end))),
+                end
+              );
             }
           }
         }
@@ -1268,18 +1290,22 @@ function acr_proto__decodeFieldAndContinue(buf, n, pos, fnum, wtype, count, acc)
     }
   } else if ((wtype === 5n)) {
     if ((!(al_truthy(acr_proto__spanOk(pos, 4n, n))))) {
-      return err("fixed32: truncated input");
+      return AcrProto__PbFieldErr("fixed32: truncated input");
     } else {
-      return acr_proto__decodeMsgLoop(buf, n, al_wrap((pos + 4n)), al_wrap((count + 1n)), cons(acr_proto__makeProtofield(fnum, 5n, AcrProto__PbFixed32(bytesU32At(buf, pos))), acc));
+      return AcrProto__PbFieldOk(
+        acr_proto__makeProtofield(fnum, 5n, AcrProto__PbFixed32(bytesU32At(buf, pos))),
+        al_wrap((pos + 4n))
+      );
     }
   } else {
-    return err("proto: unsupported wire type");
+    return AcrProto__PbFieldErr("proto: unsupported wire type");
   }
 }
 
 /**
  * Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
- * single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+ * single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+ * (O(1) stack on Wasm32 --wasm-no-tail-call).
  */
 // local
 /** @param {string} buf @param {bigint} n @param {bigint} pos @param {bigint} count @param {readonly AcrProto__ProtoField[]} acc @returns {Result<readonly AcrProto__ProtoField[], string>} */
@@ -1300,7 +1326,17 @@ function acr_proto__decodeMsgLoop(buf, n, pos, count, acc) {
       } else if (((!(wtype === 0n)) && (!(wtype === 1n)) && (!(wtype === 2n)) && (!(wtype === 5n)))) {
         return err("tag: invalid wire type");
       } else {
-        return acr_proto__decodeFieldAndContinue(buf, n, al_wrap((pos + 1n)), fnum, wtype, count, acc);
+        const __xar_m = acr_proto__decodeFieldValue(buf, n, al_wrap((pos + 1n)), fnum, wtype);
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFieldErr")) {
+          const e = __xar_m.err;
+          return err(e);
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrProto__PbFieldOk")) {
+          const fld = __xar_m.field;
+          const nxt = __xar_m.next;
+          return acr_proto__decodeMsgLoop(buf, n, nxt, al_wrap((count + 1n)), cons(fld, acc));
+        }
+        return null;
       }
     } else {
       const __xar_m = acr_proto__protoDecodeTag(buf, pos);
@@ -1308,7 +1344,17 @@ function acr_proto__decodeMsgLoop(buf, n, pos, count, acc) {
         return err(e);
       }
       if (false) {
-        return acr_proto__decodeFieldAndContinue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc);
+        const __xar_m_2 = acr_proto__decodeFieldValue(buf, n, tail(tp), head(head(tp)), tail(head(tp)));
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrProto__PbFieldErr")) {
+          const e = __xar_m_2.err;
+          return err(e);
+        }
+        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "AcrProto__PbFieldOk")) {
+          const fld = __xar_m_2.field;
+          const nxt = __xar_m_2.next;
+          return acr_proto__decodeMsgLoop(buf, n, nxt, al_wrap((count + 1n)), cons(fld, acc));
+        }
+        return null;
       }
       return null;
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2773,8 +2773,7 @@ function xaAirDbpRwBlks(blks: unknown, b: bigint, nb: bigint, dropM: unknown, ac
 }
 
 /** Collect incoming edges to target block `hname`: returns list of `(from-bid . arg-at-pos)`. */
-// local
-function xaAirUivInEdges(blks: unknown, b: bigint, nb: bigint, hname: unknown, pos: bigint, acc: unknown): unknown {
+export function xaAirUivInEdges(blks: unknown, b: bigint, nb: bigint, hname: unknown, pos: bigint, acc: unknown): unknown {
   if ((b >= nb)) {
     return reverse(acc);
   } else {
@@ -2941,14 +2940,21 @@ function xaAirUivChkInsts(insts: unknown, i: bigint, n: bigint, iv: unknown, ivB
       al_truthy(xaAirUivFixBitsP(nth(1n, args), valtbl, blks)))) {
       return xaAirUivChkInsts(insts, al_wrap((i + 1n)), n, iv, ivBits, backVar, valtbl, blks, stepOp, sub8M, cons(cons(d0, nth(1n, args)), cmps), sars);
     } else if ((al_truthy(one) &&
-      al_equal(op, "l.sub") &&
-      pairp(args) &&
-      pairp(tail(args)) &&
-      al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
-      al_equal(xaAirVOpArg1(nth(0n, args)), ivBits) &&
-      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
-      (xaAirVOpArg1(nth(1n, args)) === 8n))) {
-      return xaAirUivChkInsts(insts, al_wrap((i + 1n)), n, iv, ivBits, backVar, valtbl, blks, stepOp, cons(d0, sub8M), cmps, sars);
+      ((al_equal(op, "l.sub") &&
+          pairp(args) &&
+          pairp(tail(args)) &&
+          al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
+          al_equal(xaAirVOpArg1(nth(0n, args)), ivBits) &&
+          al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+          (xaAirVOpArg1(nth(1n, args)) === 8n)) ||
+        (al_equal(op, "l.add") &&
+          pairp(args) &&
+          pairp(tail(args)) &&
+          al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
+          al_equal(xaAirVOpArg1(nth(0n, args)), ivBits) &&
+          al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+          al_equal(xaAirVOpArg1(nth(1n, args)), ivBits))))) {
+      return xaAirUivChkInsts(insts, al_wrap((i + 1n)), n, iv, ivBits, backVar, valtbl, blks, stepOp, cons(cons(d0, (al_equal(op, "l.add") ? sym("dbl") : sym("sub1"))), sub8M), cmps, sars);
     } else if ((al_truthy(one) &&
       al_equal(op, "l.sar") &&
       pairp(args) &&
@@ -2992,6 +2998,27 @@ function xaAirUivChkInsts(insts: unknown, i: bigint, n: bigint, iv: unknown, ivB
   }
 }
 
+/** Lookup `vn` in `sub8-m` alist `((name . kind) ...)`, returning `'sub1`/`'dbl` or nil. */
+// local
+function xaAirUivSub8Kind(vn: unknown, sub8M: unknown): unknown {
+  if ((sub8M === null)) {
+    return null;
+  } else if (al_equal(head(head(sub8M)), vn)) {
+    return tail(head(sub8M));
+  } else {
+    return xaAirUivSub8Kind(vn, tail(sub8M));
+  }
+}
+
+// local
+function xaAirUivSub8Names(sub8M: unknown, acc: unknown): unknown {
+  if ((sub8M === null)) {
+    return acc;
+  } else {
+    return xaAirUivSub8Names(tail(sub8M), cons(head(head(sub8M)), acc));
+  }
+}
+
 /** Verify that every use of each `sub8` temp in `sub8-m` is strictly `(l.sar sub8 3)` (no other uses). */
 // local
 function xaAirUivCheckSub8s(blks: unknown, b: bigint, nb: bigint, sub8M: unknown, sarM: unknown): unknown {
@@ -3006,7 +3033,7 @@ function xaAirUivCheckSub8s(blks: unknown, b: bigint, nb: bigint, sub8M: unknown
     } else {
       const tm = xaAirBlkTerm(blk);
       const targs = ((tm === null) ? null : xaAirTermArgs(tm));
-      if (al_truthy(xaAirUivAnyInOpsP(targs, sub8M))) {
+      if (al_truthy(xaAirUivAnyInOpsP(targs, xaAirUivSub8Names(sub8M, null)))) {
         return null;
       } else {
         return xaAirUivCheckSub8s(blks, al_wrap((b + 1n)), nb, sub8M, r);
@@ -3037,7 +3064,8 @@ function xaAirUivChkSub8Insts(insts: unknown, i: bigint, n: bigint, sub8M: unkno
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
     const dsts = xaAirInstDsts(ins);
-    if ((!(al_truthy(xaAirUivAnyInOpsP(args, sub8M))))) {
+    const snames = xaAirUivSub8Names(sub8M, null);
+    if ((!(al_truthy(xaAirUivAnyInOpsP(args, snames))))) {
       return xaAirUivChkSub8Insts(insts, al_wrap((i + 1n)), n, sub8M, sarM);
     } else if ((pairp(dsts) &&
       (tail(dsts) === null) &&
@@ -3045,10 +3073,10 @@ function xaAirUivChkSub8Insts(insts: unknown, i: bigint, n: bigint, sub8M: unkno
       pairp(args) &&
       pairp(tail(args)) &&
       al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
-      al_truthy(xaAirH2lBceMemP(xaAirVOpArg1(nth(0n, args)), sub8M)) &&
+      (!(xaAirUivSub8Kind(xaAirVOpArg1(nth(0n, args)), sub8M) === null)) &&
       al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
       (xaAirVOpArg1(nth(1n, args)) === 3n))) {
-      return xaAirUivChkSub8Insts(insts, al_wrap((i + 1n)), n, sub8M, mapPut(sarM, xaAirVDstName(head(dsts)), true));
+      return xaAirUivChkSub8Insts(insts, al_wrap((i + 1n)), n, sub8M, mapPut(sarM, xaAirVDstName(head(dsts)), xaAirUivSub8Kind(xaAirVOpArg1(nth(0n, args)), sub8M)));
     } else {
       return null;
     }
@@ -3127,9 +3155,21 @@ function xaAirUivSrcRng(src: unknown, valtbl: unknown): unknown {
   }
 }
 
-/** Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range. */
+/** True when alist `sub8-m` contains any `'dbl` `(l.add iv-bits iv-bits)` entry. */
 // local
-function xaAirUivNowrapP(ivFs: unknown, stepSrc: unknown, valtbl: unknown): unknown {
+function xaAirUivHasDblP(sub8M: unknown): unknown {
+  if ((sub8M === null)) {
+    return null;
+  } else if (al_eq(tail(head(sub8M)), sym("dbl"))) {
+    return true;
+  } else {
+    return xaAirUivHasDblP(tail(sub8M));
+  }
+}
+
+/** Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, `iv - step`, and (when `has-dbl`) 64-bit `2 * (iv * 8)` (`|iv| <= 2^59 - 1`). */
+// local
+function xaAirUivNowrapP(ivFs: unknown, stepSrc: unknown, valtbl: unknown, hasDbl: unknown): unknown {
   const ir = xaAirOptKbParamRng(ivFs);
   const sr = xaAirUivSrcRng(stepSrc, valtbl);
   return (
@@ -3144,7 +3184,13 @@ function xaAirUivNowrapP(ivFs: unknown, stepSrc: unknown, valtbl: unknown): unkn
             al_bool(((tail(ir) + tail(sr)) <= 576460752303423487n)) &&
             (
               al_bool(((head(ir) - tail(sr)) >= -576460752303423488n)) &&
-              al_bool(((tail(ir) - head(sr)) <= 576460752303423487n))
+              (
+                al_bool(((tail(ir) - head(sr)) <= 576460752303423487n)) &&
+                (
+                  al_bool((!al_truthy(hasDbl))) ||
+                  (al_bool((head(ir) >= -576460752303423487n)) && al_bool((tail(ir) <= 576460752303423487n)))
+                )
+              )
             )
           )
         )
@@ -3241,17 +3287,14 @@ function xaAirUivRwInsts(insts: unknown, i: bigint, n: bigint, ivBits: unknown, 
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
     const d0 = (al_truthy(one) ? xaAirVDstName(head(dsts)) : null);
     if ((al_truthy(one) &&
-      (al_equal(d0, ivBits) || al_equal(d0, backVar) || al_truthy(xaAirH2lBceMemP(d0, sub8M))))) {
+      (al_equal(d0, ivBits) || al_equal(d0, backVar) || (!(xaAirUivSub8Kind(d0, sub8M) === null))))) {
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, acc);
     } else if ((al_truthy(one) && al_equal(d0, addVar))) {
       const nins = xaAirMkInst(dsts, xaAirInstOp(ins), [[sym("var"), ivU], stepU], null, xaAirInstSrc(ins), null);
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, cons(nins, acc));
     } else if ((al_truthy(one) && (!((sarM.get(d0) ?? null) === null)))) {
-      const nins = (
-        al_eq((sarM.get(d0) ?? null), sym("id"))
-          ? xaAirMkInst(dsts, "l.or", [[sym("var"), ivU], [sym("imm-i"), 0n]], null, xaAirInstSrc(ins), null)
-          : xaAirMkInst(dsts, "l.sub", [[sym("var"), ivU], [sym("imm-i"), 1n]], null, xaAirInstSrc(ins), null)
-      );
+      const sk = (sarM.get(d0) ?? null);
+      const nins = (al_eq(sk, sym("id")) ? xaAirMkInst(dsts, "l.or", [[sym("var"), ivU], [sym("imm-i"), 0n]], null, xaAirInstSrc(ins), null) : (al_eq(sk, sym("dbl")) ? xaAirMkInst(dsts, "l.add", [[sym("var"), ivU], [sym("var"), ivU]], null, xaAirInstSrc(ins), null) : xaAirMkInst(dsts, "l.sub", [[sym("var"), ivU], [sym("imm-i"), 1n]], null, xaAirInstSrc(ins), null)));
       return xaAirUivRwInsts(insts, al_wrap((i + 1n)), n, ivBits, ivU, addVar, stepU, backVar, sub8M, sarM, cmpM, cons(nins, acc));
     } else if ((al_truthy(one) && (!((cmpM.get(d0) ?? null) === null)))) {
       const nins = xaAirMkInst(
@@ -3270,8 +3313,7 @@ function xaAirUivRwInsts(insts: unknown, i: bigint, n: bigint, ivBits: unknown, 
 }
 
 /** Replace element at 0-based index `pos` in list `xs` with `v`. */
-// local
-function xaAirUivSetNth(xs: unknown, pos: bigint, v: unknown, acc: unknown): unknown {
+export function xaAirUivSetNth(xs: unknown, pos: bigint, v: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return reverse(acc);
   } else if ((pos === 0n)) {
@@ -3325,8 +3367,7 @@ function xaAirUivRwTops(ops: unknown, hname: unknown, pos: bigint, newOp: unknow
 }
 
 /** Collect all variable names referenced inside relational facts across `fn` (params + insts). */
-// local
-function xaAirUivFactRefs(fn: unknown, blks: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
+export function xaAirUivFactRefs(fn: unknown, blks: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -3414,8 +3455,8 @@ function xaAirUivTryParam(fn: unknown, blks: unknown, hbid: unknown, preBid: unk
         if (((sarM === null) ||
           (stepSrc === null) ||
           (limR === null) ||
-          (!(al_truthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl)))) ||
-          (!(al_truthy(xaAirUivNoFactRefsP(cons(iv, cons(ivBits, cons(addVar, cons(backVar, sub8M)))), frefs)))) ||
+          (!(al_truthy(xaAirUivNowrapP(ivFs, stepSrc, valtbl, xaAirUivHasDblP(sub8M))))) ||
+          (!(al_truthy(xaAirUivNoFactRefsP(cons(iv, cons(ivBits, cons(addVar, cons(backVar, xaAirUivSub8Names(sub8M, null))))), frefs)))) ||
           (!(al_truthy(xaAirUivFreshNamesP(iv, tail(limR), valtbl)))) ||
           (!(al_truthy(xaAirUivSingleUseP(blks, 0n, al_len(blks), addVar, backVar, 0n, 0n)))))) {
           return null;
@@ -3461,8 +3502,7 @@ function xaAirUivFreshLimsP(iv: unknown, lims: unknown, k: bigint, valtbl: unkno
 }
 
 /** Find the single `l.val.bits(iv)` instruction defining `iv-bits` in `insts`. */
-// local
-function xaAirUivFindVbits(insts: unknown, i: bigint, n: bigint, iv: unknown): unknown {
+export function xaAirUivFindVbits(insts: unknown, i: bigint, n: bigint, iv: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else {

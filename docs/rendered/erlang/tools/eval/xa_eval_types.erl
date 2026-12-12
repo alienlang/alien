@@ -2374,7 +2374,7 @@ xae_fix64p(V) ->
         (V >= -9223372036854775808) andalso
         (V =< 9223372036854775807)).
 
-%% Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+%% Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 % -spec xae_parse_uint_loop(string(), integer(), integer(), integer()) -> integer().
 xae_parse_uint_loop(S, I, N, Acc) ->
     case (I >= N) of
@@ -2382,7 +2382,12 @@ xae_parse_uint_loop(S, I, N, Acc) ->
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> xae_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> -1;
+                        false -> xae_parse_uint_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> -1
             end
     end.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 90 fns, 4 structs | 0 effectful]
+// [Alien pure view (cpp) | 90 fns, 5 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -462,10 +462,18 @@ struct GrpcFrame {
   return GrpcFrame{std::move(compressed), std::move(payload)};
 }
 
-struct ProtoU64;
-struct ProtoField;
-struct GrpcFrame;
-[[nodiscard]] Result<std::vector<ProtoField>, std::string> decode_msg_loop(std::string buf, int64_t n, int64_t pos, int64_t count, std::vector<ProtoField> acc);
+/// Single decoded Protobuf field result returned to decode-msg-loop so the message decoder loop
+/// stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+struct PbFieldOk {
+  ProtoField field;
+  int64_t next;
+};
+
+struct PbFieldErr {
+  std::string err;
+};
+
+using PbFieldRes = std::variant<PbFieldOk, PbFieldErr>;
 
 /// Protobuf wire type 0: varint (int32, int64, uint32, uint64, sint32, sint64, bool, enum).
 [[nodiscard]] int64_t pb_wire_varint() {
@@ -1596,53 +1604,35 @@ struct GrpcFrame;
   }
 }
 
-/// Decode one field value given validated field number and wire type and tail-continue msg loop.
+/// Decode one field value given validated field number and wire type, returning PbFieldRes.
 // local
-[[nodiscard]] Result<std::vector<ProtoField>, std::string> decode_field_and_continue(std::string buf, int64_t n, int64_t pos, int64_t fnum, int64_t wtype, int64_t count, std::vector<ProtoField> acc) {
+[[nodiscard]] PbFieldRes decode_field_value(std::string buf, int64_t n, int64_t pos, int64_t fnum, int64_t wtype) {
   if (wtype == int64_t{0}) {
     if (pos >= n) {
-      return err("varint: truncated input");
+      return PbFieldErr{"varint: truncated input"};
     } else {
       const auto b0 = al_at(buf, pos);
       if (b0 < int64_t{128}) {
-        return decode_msg_loop(
-          buf,
-          n,
-          al_fx_add(pos, int64_t{1}),
-          al_fx_add(count, int64_t{1}),
-          al_cons(make_protofield(fnum, int64_t{0}, PbVarint{make_protou64(int64_t{0}, b0)}), acc)
-        );
+        return PbFieldOk{make_protofield(fnum, int64_t{0}, PbVarint{make_protou64(int64_t{0}, b0)}), al_fx_add(pos, int64_t{1})};
       } else {
         const auto p1 = al_fx_add(pos, int64_t{1});
         if (p1 >= n) {
-          return err("varint: truncated input");
+          return PbFieldErr{"varint: truncated input"};
         } else {
           const auto b1 = al_at(buf, p1);
           if (b1 < int64_t{128}) {
-            return decode_msg_loop(
-              buf,
-              n,
-              al_fx_add(pos, int64_t{2}),
-              al_fx_add(count, int64_t{1}),
-              al_cons(make_protofield(
-                fnum,
-                int64_t{0},
-                PbVarint{make_protou64(int64_t{0}, ((b0 & int64_t{127}) | al_shl(b1, int64_t{7})))}
-              ), acc)
-            );
+            return PbFieldOk{make_protofield(
+              fnum,
+              int64_t{0},
+              PbVarint{make_protou64(int64_t{0}, ((b0 & int64_t{127}) | al_shl(b1, int64_t{7})))}
+            ), al_fx_add(pos, int64_t{2})};
           } else {
             (void)(proto_decode_varint_u64(buf, pos));
             if (false) {
-              return err(e);
+              return PbFieldErr{e};
             }
             if (false) {
-              return decode_msg_loop(
-                buf,
-                n,
-                al_tail(p),
-                al_fx_add(count, int64_t{1}),
-                al_cons(make_protofield(fnum, int64_t{0}, PbVarint{al_head(p)}), acc)
-              );
+              return PbFieldOk{make_protofield(fnum, int64_t{0}, PbVarint{al_head(p)}), al_tail(p)};
             }
             return {};
           }
@@ -1651,59 +1641,41 @@ struct GrpcFrame;
     }
   } else if (wtype == int64_t{1}) {
     if (!(span_ok(pos, int64_t{8}, n))) {
-      return err("fixed64: truncated input");
+      return PbFieldErr{"fixed64: truncated input"};
     } else {
       const auto lo = al_bytes_u32_at(buf, pos);
       const auto hi = al_bytes_u32_at(buf, al_fx_add(pos, int64_t{4}));
-      return decode_msg_loop(
-        buf,
-        n,
-        al_fx_add(pos, int64_t{8}),
-        al_fx_add(count, int64_t{1}),
-        al_cons(make_protofield(fnum, int64_t{1}, PbFixed64{make_protou64(hi, lo)}), acc)
-      );
+      return PbFieldOk{make_protofield(fnum, int64_t{1}, PbFixed64{make_protou64(hi, lo)}), al_fx_add(pos, int64_t{8})};
     }
   } else if (wtype == int64_t{2}) {
     if (pos >= n) {
-      return err("varint: truncated input");
+      return PbFieldErr{"varint: truncated input"};
     } else {
       const auto b0 = al_at(buf, pos);
       if (b0 < int64_t{128}) {
         const auto start = al_fx_add(pos, int64_t{1});
         const auto end = al_fx_add(start, b0);
         if (end > n) {
-          return err("proto: truncated length-delimited field");
+          return PbFieldErr{"proto: truncated length-delimited field"};
         } else {
-          return decode_msg_loop(
-            buf,
-            n,
-            end,
-            al_fx_add(count, int64_t{1}),
-            al_cons(make_protofield(fnum, int64_t{2}, PbBytes{al_sub(buf, start, end)}), acc)
-          );
+          return PbFieldOk{make_protofield(fnum, int64_t{2}, PbBytes{al_sub(buf, start, end)}), end};
         }
       } else {
         (void)(proto_decode_varint_u64(buf, pos));
         if (false) {
-          return err(e);
+          return PbFieldErr{e};
         }
         if (false) {
           const auto u = al_head(p);
           const auto start = al_tail(p);
           if ((!(u.hi == int64_t{0})) || (u.lo > int64_t{16777216})) {
-            return err("proto: length-delimited field exceeds 16 MiB bound");
+            return PbFieldErr{"proto: length-delimited field exceeds 16 MiB bound"};
           } else {
             const auto end = al_fx_add(start, u.lo);
             if (end > n) {
-              return err("proto: truncated length-delimited field");
+              return PbFieldErr{"proto: truncated length-delimited field"};
             } else {
-              return decode_msg_loop(
-                buf,
-                n,
-                end,
-                al_fx_add(count, int64_t{1}),
-                al_cons(make_protofield(fnum, int64_t{2}, PbBytes{al_sub(buf, start, end)}), acc)
-              );
+              return PbFieldOk{make_protofield(fnum, int64_t{2}, PbBytes{al_sub(buf, start, end)}), end};
             }
           }
         }
@@ -1712,23 +1684,18 @@ struct GrpcFrame;
     }
   } else if (wtype == int64_t{5}) {
     if (!(span_ok(pos, int64_t{4}, n))) {
-      return err("fixed32: truncated input");
+      return PbFieldErr{"fixed32: truncated input"};
     } else {
-      return decode_msg_loop(
-        buf,
-        n,
-        al_fx_add(pos, int64_t{4}),
-        al_fx_add(count, int64_t{1}),
-        al_cons(make_protofield(fnum, int64_t{5}, PbFixed32{al_bytes_u32_at(buf, pos)}), acc)
-      );
+      return PbFieldOk{make_protofield(fnum, int64_t{5}, PbFixed32{al_bytes_u32_at(buf, pos)}), al_fx_add(pos, int64_t{4})};
     }
   } else {
-    return err("proto: unsupported wire type");
+    return PbFieldErr{"proto: unsupported wire type"};
   }
 }
 
 /// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
-/// single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
+/// single-byte tags (field numbers 1..15) while staying strictly self-tail-recursive
+/// (O(1) stack on Wasm32 --wasm-no-tail-call).
 // local
 [[nodiscard]] Result<std::vector<ProtoField>, std::string> decode_msg_loop(std::string buf, int64_t n, int64_t pos, int64_t count, std::vector<ProtoField> acc) {
   if (pos == n) {
@@ -1750,23 +1717,35 @@ struct GrpcFrame;
         (!(wtype == int64_t{5}))) {
         return err("tag: invalid wire type");
       } else {
-        return decode_field_and_continue(buf, n, al_fx_add(pos, int64_t{1}), fnum, wtype, count, acc);
+        const auto xar_m = decode_field_value(buf, n, al_fx_add(pos, int64_t{1}), fnum, wtype);
+        if (const auto* xar_v = al_get_if<PbFieldErr>(xar_m)) {
+          const auto e = xar_v->err;
+          return err(e);
+        }
+        if (const auto* xar_v = al_get_if<PbFieldOk>(xar_m)) {
+          const auto fld = xar_v->field;
+          const auto nxt = xar_v->next;
+          return decode_msg_loop(buf, n, nxt, al_fx_add(count, int64_t{1}), al_cons(fld, acc));
+        }
+        return {};
       }
     } else {
-      (void)(proto_decode_tag(buf, pos));
+      const auto xar_m = proto_decode_tag(buf, pos);
       if (false) {
         return err(e);
       }
       if (false) {
-        return decode_field_and_continue(
-          buf,
-          n,
-          al_tail(tp),
-          al_head(al_head(tp)),
-          al_tail(al_head(tp)),
-          count,
-          acc
-        );
+        const auto xar_m_2 = decode_field_value(buf, n, al_tail(tp), al_head(al_head(tp)), al_tail(al_head(tp)));
+        if (const auto* xar_v = al_get_if<PbFieldErr>(xar_m_2)) {
+          const auto e = xar_v->err;
+          return err(e);
+        }
+        if (const auto* xar_v = al_get_if<PbFieldOk>(xar_m_2)) {
+          const auto fld = xar_v->field;
+          const auto nxt = xar_v->next;
+          return decode_msg_loop(buf, n, nxt, al_fx_add(count, int64_t{1}), al_cons(fld, acc));
+        }
+        return {};
       }
       return {};
     }

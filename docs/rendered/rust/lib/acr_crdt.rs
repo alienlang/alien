@@ -211,13 +211,13 @@ pub mod acr_crdt {
         msort_str_all(msort_str_init(xs, None))
     }
 
-    /// Join a reversed list of string chunks into one string.
+    /// Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
     // local
     fn join_chunks(chunks: Vec<String>, acc: String) -> String {
-        if chunks.is_none() {
-            acc
+        if (acc.len() == 0) {
+            bytes_concat(reverse(chunks))
         } else {
-            join_chunks(tail(chunks), concat(head(chunks), acc))
+            bytes_concat(reverse(cons(acc, chunks)))
         }
     }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3884,6 +3884,57 @@ pub fn xa_air_ptw_infer_caller_pl(cs: Val, cands: Val, vps: Val, pl0: Val, sites
             vps
         } else {
             pl0
+        }
+    }
+}
+
+/// Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds).
+pub fn xa_air_opt_dp_bind_rel(params: Val, ea: Val, j: i64, bps: Val, tname: Val, blocks: Val, pm0: Val, pm: Val) -> Val {
+    if (params.is_none() || ea.is_none()) {
+        pm
+    } else {
+        let pn = xa_air_v_param_name(head(params));
+        let a = head(ea);
+        let ok = if (xa_air_v_param_type(head(params)).to_string() == "val") {
+            if al_eq(xa_air_v_op_tag(a), sym("var")) {
+                (if bps.is_none() { true } else { xa_air_opt_dp_all_be_id_p(bps, j, pn, tname, blocks) })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let av = (if al_truthy(&(ok)) { xa_air_v_op_arg1(a) } else { None });
+        let pm1 = if av.is_none() {
+            pm
+        } else {
+            map_put(pm, concat("ref:", pn), xa_air_opt_dp_ref_get(av, pm0))
+        };
+        let lbv = (if av.is_none() { None } else { pm0.get(concat("lbv:", av)) });
+        let pm2 = (if lbv.is_none() { pm1 } else { map_put(pm1, concat("lbv:", pn), lbv) });
+        xa_air_opt_dp_bind_rel(tail(params), tail(ea), al_wrap((j + 1)), bps, tname, blocks, pm0, pm2)
+    }
+}
+
+/// True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`.
+// local
+fn xa_air_opt_dp_all_be_id_p(bps: Val, j: i64, pn: Val, tname: Val, blocks: Val) -> Val {
+    if bps.is_none() {
+        true
+    } else {
+        let ea = xa_air_opt_dp_pred_eargs(head(bps), tname, blocks);
+        if pairp(ea) {
+            if (j < xa_list_len(ea)) {
+                if (nth(j, ea) == vec![sym("var"), pn]) {
+                    xa_air_opt_dp_all_be_id_p(tail(bps), j, pn, tname, blocks)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 }

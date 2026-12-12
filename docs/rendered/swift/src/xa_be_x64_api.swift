@@ -2285,7 +2285,17 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
     let swRes = (isrP != nil ? ccwRes : xaBeX64ShrinkWrapEx(ccwRes.0, airLFn, fr, fnLbl, noguardP, svM, useCntM, ccwRes.1))
     let fxRes = xaBeX64FixExtJcc(swRes.0, fr, swRes.1, !(irRcs == irPeep))
     let irDead = xaBeX64DropDeadBlks(fxRes.0, nil)
-    let irClean = (isrP != nil ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet))
+    let irClean0 = (isrP != nil ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet))
+    let irClean = ({
+        if (isrP != nil ||
+            xaCmodSandboxP(fxRes.1) != nil ||
+            (xaAirVHasAttrP(xaAirFnAttrs(airLFn), "ffi-export")) != nil ||
+            (stringp(fnLbl) && Int64(fnLbl.count) >= 3 && (stringEqAt(fnLbl, 0, "rt_")) != nil)) {
+            return irClean0
+        } else {
+            return xaBeX64PpR2Pass(irClean0)
+        }
+    }())
     return xaDwsX64FinishFn(
         xaBeX64GuardSink(irClean, fxRes.1),
         dbgM,
@@ -2295,7 +2305,7 @@ func xaBeX64EmitFnBodySvTd(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap
         vmap,
         fr,
         !(irRcs == irPeep),
-        !(irClean == irDead),
+        !(irClean0 == irDead),
         fxRes.1
     )
 }

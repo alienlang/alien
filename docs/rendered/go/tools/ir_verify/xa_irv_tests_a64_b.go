@@ -7328,6 +7328,9 @@ func xavFsTestCliGuards() *string {
 		xavDefaultCfg(),
 	)
 	c16 := xavParseArgsLoop([]any{"--strict-unpriv", "--allow-priv-isa"}, xavDefaultCfg())
+	c17 := xavParseArgsLoop([]any{"--jobs", "2305843009213693953"}, xavDefaultCfg())
+	c18 := xavParseArgsLoop([]any{"--jobs", "99999999999999999999999"}, xavDefaultCfg())
+	c19 := xavParseArgsLoop([]any{"--jobs", "8"}, xavDefaultCfg())
 	if alTruthy(alHead(c1)) {
 		return "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed"
 	} else if alTruthy(alHead(c2)) {
@@ -7362,6 +7365,12 @@ func xavFsTestCliGuards() *string {
 		return "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed"
 	} else if alTruthy(alHead(c16)) {
 		return "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed"
+	} else if alTruthy(alHead(c17)) {
+		return "cli-jobs failed: 61-bit wraparound --jobs 2305843009213693953 unexpectedly parsed"
+	} else if alTruthy(alHead(c18)) {
+		return "cli-jobs failed: huge --jobs unexpectedly parsed"
+	} else if ((alHead(c19) == nil) || (!(alGet(alTail(c19), "jobs") == 8))) {
+		return "cli-jobs failed: valid --jobs 8 rejected"
 	} else {
 		return nil
 	}

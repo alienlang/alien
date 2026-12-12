@@ -82,9 +82,10 @@ fun xaireParseCli(args: XaaeStrList, cfg: XaaeStrMap): XaaeParseRes {
                 if (rem == null) {
                     return Pair(null, "missing value for --fuel")
                 } else {
-                    val fv = xaireParseIntStr(rem.first)
-                    if (fv == null || fv < 0L) {
-                        return Pair(null, "invalid --fuel value: " + rem.first)
+                    val fs = rem.first
+                    val fv = if (fs.size > 19L) null else xaireParseIntStr(fs)
+                    if (fv == null || !(fixnump(fv) != null) || fv < 0L) {
+                        return Pair(null, "invalid --fuel value: " + fs)
                     } else {
                         return xaireParseCli(rem.second, (cfg + ("fuel" to fv)))
                     }

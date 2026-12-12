@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2631,7 +2631,6 @@ def xa_air_dbp_rw_blks(blks, b: int, nb: int, drop_m, acc):
         ))
 
 # Collect incoming edges to target block `hname`: returns list of `(from-bid . arg-at-pos)`.
-# local
 def xa_air_uiv_in_edges(blks, b: int, nb: int, hname, pos: int, acc):
     if (b >= nb):
         return reverse(acc)
@@ -2782,14 +2781,21 @@ def xa_air_uiv_chk_insts(insts, i: int, n: int, iv, iv_bits, back_var, valtbl, b
             al_truthy(xa_air_uiv_fix_bits_p(nth(1, args), valtbl, blks))):
             return xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, sub8_m, cons(cons(d0, nth(1, args)), cmps), sars)
         elif (al_truthy(one) and
-            al_equal(op, "l.sub") and
-            pairp(args) and
-            pairp(tail(args)) and
-            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) and
-            al_equal(xa_air_v_op_arg1(nth(0, args)), iv_bits) and
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
-            al_num_eq(xa_air_v_op_arg1(nth(1, args)), 8)):
-            return xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, cons(d0, sub8_m), cmps, sars)
+            ((al_equal(op, "l.sub") and
+                    pairp(args) and
+                    pairp(tail(args)) and
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(nth(0, args)), iv_bits) and
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                    al_num_eq(xa_air_v_op_arg1(nth(1, args)), 8)) or
+                (al_equal(op, "l.add") and
+                    pairp(args) and
+                    pairp(tail(args)) and
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(nth(0, args)), iv_bits) and
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                    al_equal(xa_air_v_op_arg1(nth(1, args)), iv_bits)))):
+            return xa_air_uiv_chk_insts(insts, al_wrap((i + 1)), n, iv, iv_bits, back_var, valtbl, blks, step_op, cons(cons(d0, (sym("dbl") if al_equal(op, "l.add") else sym("sub1"))), sub8_m), cmps, sars)
         elif (al_truthy(one) and
             al_equal(op, "l.sar") and
             pairp(args) and
@@ -2830,6 +2836,23 @@ def xa_air_uiv_chk_insts(insts, i: int, n: int, iv, iv_bits, back_var, valtbl, b
         else:
             return None
 
+# Lookup `vn` in `sub8-m` alist `((name . kind) ...)`, returning `'sub1`/`'dbl` or nil.
+# local
+def xa_air_uiv_sub8_kind(vn, sub8_m):
+    if (sub8_m is None):
+        return None
+    elif al_equal(head(head(sub8_m)), vn):
+        return tail(head(sub8_m))
+    else:
+        return xa_air_uiv_sub8_kind(vn, tail(sub8_m))
+
+# local
+def xa_air_uiv_sub8_names(sub8_m, acc):
+    if (sub8_m is None):
+        return acc
+    else:
+        return xa_air_uiv_sub8_names(tail(sub8_m), cons(head(head(sub8_m)), acc))
+
 # Verify that every use of each `sub8` temp in `sub8-m` is strictly `(l.sar sub8 3)` (no other uses).
 # local
 def xa_air_uiv_check_sub8s(blks, b: int, nb: int, sub8_m, sar_m):
@@ -2844,7 +2867,7 @@ def xa_air_uiv_check_sub8s(blks, b: int, nb: int, sub8_m, sar_m):
         else:
             tm = xa_air_blk_term(blk)
             targs = (None if (tm is None) else xa_air_term_args(tm))
-            if al_truthy(xa_air_uiv_any_in_ops_p(targs, sub8_m)):
+            if al_truthy(xa_air_uiv_any_in_ops_p(targs, xa_air_uiv_sub8_names(sub8_m, None))):
                 return None
             else:
                 return xa_air_uiv_check_sub8s(blks, al_wrap((b + 1)), nb, sub8_m, r)
@@ -2869,7 +2892,8 @@ def xa_air_uiv_chk_sub8_insts(insts, i: int, n: int, sub8_m, sar_m):
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
         dsts = xa_air_inst_dsts(ins)
-        if (not al_truthy(xa_air_uiv_any_in_ops_p(args, sub8_m))):
+        snames = xa_air_uiv_sub8_names(sub8_m, None)
+        if (not al_truthy(xa_air_uiv_any_in_ops_p(args, snames))):
             return xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, sar_m)
         elif (pairp(dsts) and
             (tail(dsts) is None) and
@@ -2877,10 +2901,10 @@ def xa_air_uiv_chk_sub8_insts(insts, i: int, n: int, sub8_m, sar_m):
             pairp(args) and
             pairp(tail(args)) and
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) and
-            al_truthy(xa_air_h2l_bce_mem_p(xa_air_v_op_arg1(nth(0, args)), sub8_m)) and
+            (not (xa_air_uiv_sub8_kind(xa_air_v_op_arg1(nth(0, args)), sub8_m) is None)) and
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
             al_num_eq(xa_air_v_op_arg1(nth(1, args)), 3)):
-            return xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, map_put(sar_m, xa_air_v_dst_name(head(dsts)), True))
+            return xa_air_uiv_chk_sub8_insts(insts, al_wrap((i + 1)), n, sub8_m, map_put(sar_m, xa_air_v_dst_name(head(dsts)), xa_air_uiv_sub8_kind(xa_air_v_op_arg1(nth(0, args)), sub8_m)))
         else:
             return None
 
@@ -2944,9 +2968,19 @@ def xa_air_uiv_src_rng(src, valtbl):
     else:
         return None
 
-# Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, and `iv - step` using header param range and `step-src` range.
+# True when alist `sub8-m` contains any `'dbl` `(l.add iv-bits iv-bits)` entry.
 # local
-def xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl):
+def xa_air_uiv_has_dbl_p(sub8_m):
+    if (sub8_m is None):
+        return None
+    elif al_eq(tail(head(sub8_m)), sym("dbl")):
+        return True
+    else:
+        return xa_air_uiv_has_dbl_p(tail(sub8_m))
+
+# Prove zero 61-bit wraparound for `iv - 1`, `iv + step`, `iv - step`, and (when `has-dbl`) 64-bit `2 * (iv * 8)` (`|iv| <= 2^59 - 1`).
+# local
+def xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl, has_dbl):
     ir = xa_air_opt_kb_param_rng(iv_fs)
     sr = xa_air_uiv_src_rng(step_src, valtbl)
     return (
@@ -2961,7 +2995,13 @@ def xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl):
                         al_bool(((tail(ir) + tail(sr)) <= 576460752303423487)) and
                         (
                             al_bool(((head(ir) - tail(sr)) >= -576460752303423488)) and
-                            al_bool(((tail(ir) - head(sr)) <= 576460752303423487))
+                            (
+                                al_bool(((tail(ir) - head(sr)) <= 576460752303423487)) and
+                                (
+                                    al_bool((not al_truthy(has_dbl))) or
+                                    (al_bool((head(ir) >= -576460752303423487)) and al_bool((tail(ir) <= 576460752303423487)))
+                                )
+                            )
                         )
                     )
                 )
@@ -3052,7 +3092,9 @@ def xa_air_uiv_rw_insts(insts, i: int, n: int, iv_bits, iv_u, add_var, step_u, b
         one = (pairp(dsts) and al_bool((tail(dsts) is None)))
         d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
         if (al_truthy(one) and
-            (al_equal(d0, iv_bits) or al_equal(d0, back_var) or al_truthy(xa_air_h2l_bce_mem_p(d0, sub8_m)))):
+            (al_equal(d0, iv_bits) or
+                al_equal(d0, back_var) or
+                (not (xa_air_uiv_sub8_kind(d0, sub8_m) is None)))):
             return xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, acc)
         elif (al_truthy(one) and al_equal(d0, add_var)):
             nins = xa_air_mk_inst(
@@ -3065,25 +3107,29 @@ def xa_air_uiv_rw_insts(insts, i: int, n: int, iv_bits, iv_u, add_var, step_u, b
             )
             return xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         elif (al_truthy(one) and (not (sar_m.get(d0) is None))):
-            nins = (
-                xa_air_mk_inst(
-                    dsts,
-                    "l.or",
-                    [[sym("var"), iv_u], [sym("imm-i"), 0]],
-                    None,
-                    xa_air_inst_src(ins),
-                    None
-                )
-                if al_eq(sar_m.get(d0), sym("id"))
-                else xa_air_mk_inst(
-                    dsts,
-                    "l.sub",
-                    [[sym("var"), iv_u], [sym("imm-i"), 1]],
-                    None,
-                    xa_air_inst_src(ins),
-                    None
-                )
-            )
+            sk = sar_m.get(d0)
+            nins = (xa_air_mk_inst(
+                dsts,
+                "l.or",
+                [[sym("var"), iv_u], [sym("imm-i"), 0]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            ) if al_eq(sk, sym("id")) else (xa_air_mk_inst(
+                dsts,
+                "l.add",
+                [[sym("var"), iv_u], [sym("var"), iv_u]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            ) if al_eq(sk, sym("dbl")) else xa_air_mk_inst(
+                dsts,
+                "l.sub",
+                [[sym("var"), iv_u], [sym("imm-i"), 1]],
+                None,
+                xa_air_inst_src(ins),
+                None
+            )))
             return xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(nins, acc))
         elif (al_truthy(one) and (not (cmp_m.get(d0) is None))):
             nins = xa_air_mk_inst(
@@ -3099,7 +3145,6 @@ def xa_air_uiv_rw_insts(insts, i: int, n: int, iv_bits, iv_u, add_var, step_u, b
             return xa_air_uiv_rw_insts(insts, al_wrap((i + 1)), n, iv_bits, iv_u, add_var, step_u, back_var, sub8_m, sar_m, cmp_m, cons(ins, acc))
 
 # Replace element at 0-based index `pos` in list `xs` with `v`.
-# local
 def xa_air_uiv_set_nth(xs, pos: int, v, acc):
     if (xs is None):
         return reverse(acc)
@@ -3145,7 +3190,6 @@ def xa_air_uiv_rw_tops(ops, hname, pos: int, new_op, acc):
             return xa_air_uiv_rw_tops(tail(ops), hname, pos, new_op, cons(op, acc))
 
 # Collect all variable names referenced inside relational facts across `fn` (params + insts).
-# local
 def xa_air_uiv_fact_refs(fn, blks, b: int, nb: int, acc):
     if (b >= nb):
         return acc
@@ -3226,8 +3270,8 @@ def xa_air_uiv_try_param(fn, blks, hbid, pre_bid, pos: int, valtbl):
                 if ((sar_m is None) or
                     (step_src is None) or
                     (lim_r is None) or
-                    (not al_truthy(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl))) or
-                    (not al_truthy(xa_air_uiv_no_fact_refs_p(cons(iv, cons(iv_bits, cons(add_var, cons(back_var, sub8_m)))), frefs))) or
+                    (not al_truthy(xa_air_uiv_nowrap_p(iv_fs, step_src, valtbl, xa_air_uiv_has_dbl_p(sub8_m)))) or
+                    (not al_truthy(xa_air_uiv_no_fact_refs_p(cons(iv, cons(iv_bits, cons(add_var, cons(back_var, xa_air_uiv_sub8_names(sub8_m, None))))), frefs))) or
                     (not al_truthy(xa_air_uiv_fresh_names_p(iv, tail(lim_r), valtbl))) or
                     (not al_truthy(xa_air_uiv_single_use_p(blks, 0, al_len(blks), add_var, back_var, 0, 0)))):
                     return None
@@ -3268,7 +3312,6 @@ def xa_air_uiv_fresh_lims_p(iv, lims, k: int, valtbl):
             return xa_air_uiv_fresh_lims_p(iv, tail(lims), al_wrap((k + 1)), valtbl)
 
 # Find the single `l.val.bits(iv)` instruction defining `iv-bits` in `insts`.
-# local
 def xa_air_uiv_find_vbits(insts, i: int, n: int, iv):
     if (i >= n):
         return None

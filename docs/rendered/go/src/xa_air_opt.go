@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4438,6 +4438,58 @@ func xaAirPtwInferCallerPl(cs any, cands any, vps any, pl0 any, sites any, nnp a
 		} else {
 			return pl0
 		}
+	}
+}
+
+// Propagate `ref:`/`lbv:` on single-pred params (`bps` = nil) or loop-invariant header params (`bps` = back-edge preds).
+func xaAirOptDpBindRel(params any, ea any, j int64, bps any, tname any, blocks any, pm0 any, pm any) any {
+	if ((params == nil) || (ea == nil)) {
+		return pm
+	} else {
+		pn := xaAirVParamName(alHead(params))
+		a := alHead(ea)
+		ok := alAnd(
+			alEqual(alStr(xaAirVParamType(alHead(params))), "val"),
+			func() any {
+				return alAnd(
+					alEq(xaAirVOpTag(a), alSym("var")),
+					func() any {
+						return alOr((bps == nil), func() any { return xaAirOptDpAllBeIdP(bps, j, pn, tname, blocks) })
+					},
+				)
+			},
+		)
+		av := func() any { if alTruthy(ok) { return xaAirVOpArg1(a) }; return nil }()
+		pm1 := func() any { if (av == nil) { return pm }; return alPut(pm, alCat("ref:", pn), xaAirOptDpRefGet(av, pm0)) }()
+		lbv := func() any { if (av == nil) { return nil }; return alGet(pm0, alCat("lbv:", av)) }()
+		pm2 := func() any { if (lbv == nil) { return pm1 }; return alPut(pm1, alCat("lbv:", pn), lbv) }()
+		return xaAirOptDpBindRel(alTail(params), alTail(ea), alWrap((j + 1)), bps, tname, blocks, pm0, pm2)
+	}
+}
+
+// True when every back-edge pred in `bps` passes `(var pn)` unchanged at param index `j` of `tname`.
+// local
+func xaAirOptDpAllBeIdP(bps any, j int64, pn any, tname any, blocks any) any {
+	if (bps == nil) {
+		return true
+	} else {
+		ea := xaAirOptDpPredEargs(alHead(bps), tname, blocks)
+		return alAnd(
+			pairp(ea),
+			func() any {
+				return alAnd(
+					(j < xaListLen(ea)),
+					func() any {
+						return alAnd(
+							alEqual(nth(j, ea), []any{alSym("var"), pn}),
+							func() any {
+								return xaAirOptDpAllBeIdP(alTail(bps), j, pn, tname, blocks)
+							},
+						)
+					},
+				)
+			},
+		)
 	}
 }
 

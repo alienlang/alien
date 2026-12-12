@@ -2335,7 +2335,7 @@ pub fn xae_t18b_dyn_nom(tname: String) -> String {
 pub fn xae_t18b_dyn_unnom(s: String) -> String {
     let c = (if ((s.len() > 2) && (al_at(s, 0) == 124)) { string_find(s, ":", 1) } else { -1 });
     let n = (if (c > 1) { xae_parse_uint_loop(s, 1, c, 0) } else { -1 });
-    if ((n >= 0) && (al_wrap((c + al_wrap((1 + n)))) <= s.len())) {
+    if ((n >= 0) && (n <= al_wrap((s.len() - al_wrap((c + 1)))))) {
         (&s[al_wrap((c + 1))..al_wrap((c + al_wrap((1 + n))))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         s

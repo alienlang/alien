@@ -333,6 +333,21 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline int64_t al_len(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
+  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
+  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
+  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
+  else { (void)c; return 0; }
+}
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
@@ -441,9 +456,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       if (al_is_null(rem)) {
         return al_cons(nullptr, "missing value for --fuel");
       } else {
-        const auto fv = xaire_parse_int_str(al_head(rem));
-        if (al_is_null(fv) || (fv < int64_t{0})) {
-          return al_cons(nullptr, al_cat("invalid --fuel value: ", al_head(rem)));
+        const auto fs = al_head(rem);
+        const auto fv = al_if((al_len(fs) > int64_t{19}), [&]() { return nullptr; }, [&]() { return xaire_parse_int_str(fs); });
+        if (al_is_null(fv) || (!al_truthy(fixnump(fv))) || (fv < int64_t{0})) {
+          return al_cons(nullptr, al_cat("invalid --fuel value: ", fs));
         } else {
           return xaire_parse_cli(al_tail(rem), al_put(cfg, "fuel", fv));
         }

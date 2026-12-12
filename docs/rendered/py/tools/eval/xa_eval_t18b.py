@@ -2019,7 +2019,7 @@ def xae_t18b_dyn_nom(tname: str) -> str:
 def xae_t18b_dyn_unnom(s: str) -> str:
     c = (string_find(s, ":", 1) if ((al_len(s) > 2) and al_num_eq(al_at(s, 0), 124)) else -1)
     n = (xae_parse_uint_loop(s, 1, c, 0) if (c > 1) else -1)
-    if ((n >= 0) and (al_wrap((c + al_wrap((1 + n)))) <= al_len(s))):
+    if ((n >= 0) and (n <= al_wrap((al_len(s) - al_wrap((c + 1)))))):
         return al_sub(s, al_wrap((c + 1)), al_wrap((c + al_wrap((1 + n)))))
     else:
         return s

@@ -5505,6 +5505,7 @@ function xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, idx, nex
           );
           switch (op) {
             case sym("bl"):
+            case sym("csel"):
             case sym("cset"):
             case sym("stur-x"):
             case sym("str-x"):

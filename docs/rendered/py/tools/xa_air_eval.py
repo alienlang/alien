@@ -30,6 +30,8 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 
 # Prints `alien-air-eval` CLI usage and supported flags to stdout and returns exit code 0.
 # !caps: !io
@@ -98,9 +100,10 @@ def xaire_parse_cli(args: XaaeStrList, cfg: XaaeStrMap) -> XaaeParseRes:
             if (rem is None):
                 return cons(None, "missing value for --fuel")
             else:
-                fv = xaire_parse_int_str(head(rem))
-                if ((fv is None) or (fv < 0)):
-                    return cons(None, ("invalid --fuel value: " + head(rem)))
+                fs = head(rem)
+                fv = (None if (al_len(fs) > 19) else xaire_parse_int_str(fs))
+                if ((fv is None) or (not al_truthy(fixnump(fv))) or (fv < 0)):
+                    return cons(None, ("invalid --fuel value: " + fs))
                 else:
                     return xaire_parse_cli(tail(rem), map_put(cfg, "fuel", fv))
         elif al_equal(a, "--expect-trap"):

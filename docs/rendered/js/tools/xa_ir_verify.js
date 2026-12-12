@@ -199,10 +199,12 @@ function xavDefaultCfg() {
   return m_25;
 }
 
-/** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
+/** Parse a strictly positive decimal integer string for --jobs (capped at 16 to avoid 61-bit wraparound), returning nil on non-digits or overflow. */
 /** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc */
 function xavParsePosIntLoop(s, i, n, acc) {
-  if ((i >= n)) {
+  if ((acc > 16n)) {
+    return null;
+  } else if ((i >= n)) {
     return acc;
   } else {
     const c = al_at(s, i);

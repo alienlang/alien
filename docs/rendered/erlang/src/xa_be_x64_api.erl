@@ -2617,9 +2617,16 @@ end, al_nth(1, ColdFirst), true);
     end,
     FxRes = xa_be_x64_fix_ext_jcc(al_car(SwRes), Fr, al_cdr(SwRes), (not (IrRcs =:= IrPeep))),
     IrDead = xa_be_x64_drop_dead_blks(al_car(FxRes), nil),
-    IrClean = case al_truthy(IsrP) of
+    IrClean0 = case al_truthy(IsrP) of
         true -> IrDead;
         false -> xa_be_x64_compact_raw_frame(IrDead, AirLFn, Fr, NoguardP, HasFpGet)
+    end,
+    IrClean = case (al_truthy(IsrP) orelse
+        al_truthy(xa_cmod_sandbox_p(al_cdr(FxRes))) orelse
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "ffi-export")) orelse
+        (is_list(FnLbl) andalso (al_len(FnLbl) >= 3) andalso al_truthy(string_eq_at(FnLbl, 0, "rt_")))) of
+        true -> IrClean0;
+        false -> xa_be_x64_pp_r2_pass(IrClean0)
     end,
     xa_dws_x64_finish_fn(
         xa_be_x64_guard_sink(IrClean, al_cdr(FxRes)),
@@ -2630,7 +2637,7 @@ end, al_nth(1, ColdFirst), true);
         Vmap,
         Fr,
         (not (IrRcs =:= IrPeep)),
-        (not (IrClean =:= IrDead)),
+        (not (IrClean0 =:= IrDead)),
         al_cdr(FxRes)
     ).
 

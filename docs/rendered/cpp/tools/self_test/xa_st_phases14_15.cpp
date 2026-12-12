@@ -687,6 +687,21 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         ),
         ("positive decimal")(),
         "SecA5 --max-bytes huge"
+      ),
+      _fail(
+        cli_bin("--file", "a.aln", "--workers", "2305843009213693954", "--json"),
+        ("invalid non-negative integer")(),
+        "SecA5 --workers fixnum overflow"
+      ),
+      _fail(
+        cli_bin("--file", "a.aln", "--bench", "2305843009213693954", "--json"),
+        ("invalid non-negative integer")(),
+        "SecA5 --bench fixnum overflow"
+      ),
+      _fail(
+        cli_bin("--file", "a.aln", "--gc-size", "99999999999999999999", "--json"),
+        ("invalid --gc-size")(),
+        "SecA5 --gc-size fixnum overflow"
       )
     );
   }

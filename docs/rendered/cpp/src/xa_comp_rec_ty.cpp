@@ -1,4 +1,5 @@
-// [Alien pure view (cpp) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 252 fns, 0 structs | 0 effectful]
+// effects: pmap=1
 
 #include <any>
 #include <cstddef>
@@ -542,6 +543,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_sbb_insts_uses_any_p(std::vector<AlVal> insts, int64_t i, int64_t n, auto dset);
 [[nodiscard]] AlVal xa_air_bp_objlen_insts(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t b, auto valtbl, auto m);
 [[nodiscard]] AlVal xa_air_r1_shl3_var(auto opnd, auto def_m, auto sw_m);
+[[nodiscard]] AlVal xa_air_r2_s3f_cinsts(std::vector<AlVal> insts, int64_t i, int64_t n, auto def_m, auto sw_m, auto m8_m, auto s3e_m, auto cnt_m);
+[[nodiscard]] AlVal xa_air_r2tc_find_inst(std::vector<AlVal> insts, int64_t i, int64_t n, auto fname, int64_t np, int64_t nret);
 
 /// True for a reserved record term name (`" rec:<shape>"`).
 [[nodiscard]] AlVal xa_gtrec_name_p(auto nm) {
@@ -6019,7 +6022,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
     al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, as))))) {
     const auto k = xa_air_v_op_arg1(al_nth(int64_t{1}, as));
-    return al_cons(al_if(((k >= int64_t{1}) && (k <= int64_t{63})), [&]() { return al_fx_sub(int64_t{64}, k); }, [&]() { return int64_t{64}; }), nullptr);
+    const auto w0 = xa_air_r1_op_sw(al_nth(int64_t{0}, as), sw_m);
+    return al_cons([&]() -> AlVal {
+      if ((k >= int64_t{1}) && (k <= int64_t{63})) {
+        const auto w1 = al_fx_sub(w0, k);
+        if (w1 < int64_t{1}) {
+          return int64_t{1};
+        } else {
+          return w1;
+        }
+      } else {
+        return int64_t{64};
+      }
+    }(), nullptr);
   } else if (al_equal(op, "l.shr") &&
     (na == int64_t{2}) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
@@ -6029,10 +6044,66 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(op, "l.val.bits") &&
     (na == int64_t{1}) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var"))) {
-    return al_cons(int64_t{64}, xa_air_opt_tags_has_p(
-      xa_air_v_val_facts(xa_air_v_op_arg1(al_nth(int64_t{0}, as)), vt),
-      "fix"
+    const auto fs = xa_air_v_val_facts(xa_air_v_op_arg1(al_nth(int64_t{0}, as)), vt);
+    const auto is_fix = xa_air_opt_tags_has_p(fs, "fix");
+    const auto rg = al_if(al_truthy(is_fix), [&]() { return xa_air_opt_bw_range_fact(fs); }, [&]() { return nullptr; });
+    const auto sw = [&]() -> AlVal {
+      if ((!al_is_null(rg)) &&
+        al_truthy(xa_air_s3_fixnum_p(al_head(rg))) &&
+        al_truthy(xa_air_s3_fixnum_p(al_tail(rg))) &&
+        (al_head(rg) >= int64_t{-1000000000000LL}) &&
+        (al_tail(rg) <= int64_t{1000000000000LL})) {
+        const auto wa = xa_air_r1_imm_sw(al_fx_mul(al_head(rg), int64_t{8}));
+        const auto wb = xa_air_r1_imm_sw(al_fx_mul(al_tail(rg), int64_t{8}));
+        if (wa >= wb) {
+          return wa;
+        } else {
+          return wb;
+        }
+      } else {
+        return int64_t{64};
+      }
+    }();
+    return al_cons(sw, is_fix);
+  } else if (al_equal(op, "l.mul") &&
+    (na == int64_t{2}) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
+    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, as))))) {
+    const auto k = xa_air_v_op_arg1(al_nth(int64_t{1}, as));
+    const auto wk = xa_air_r1_imm_sw(k);
+    const auto wa = xa_air_r1_op_sw(al_nth(int64_t{0}, as), sw_m);
+    return al_cons(al_if(((wa <= int64_t{62}) && (al_fx_add(wa, wk) <= int64_t{63})), [&]() { return al_fx_add(wa, wk); }, [&]() { return int64_t{64}; }), al_or(
+      ((k & int64_t{7}) == int64_t{0}),
+      [&]() -> AlVal {
+        return xa_air_r1_op_m8_p(al_nth(int64_t{0}, as), m8_m);
+      }
     ));
+  } else if ((al_equal(op, "l.rem") || al_equal(op, "l.urem")) &&
+    (na == int64_t{2}) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
+    al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, as))))) {
+    const auto d = xa_air_v_op_arg1(al_nth(int64_t{1}, as));
+    return al_cons(al_if(((d >= int64_t{1}) && (d <= int64_t{1073741823})), [&]() { return xa_air_r1_imm_sw(d); }, [&]() { return int64_t{64}; }), nullptr);
+  } else if (al_equal(op, "l.select") && (na == int64_t{3})) {
+    const auto wa = xa_air_r1_op_sw(al_nth(int64_t{1}, as), sw_m);
+    const auto wb = xa_air_r1_op_sw(al_nth(int64_t{2}, as), sw_m);
+    const auto m8 = al_and(
+      xa_air_r1_op_m8_p(al_nth(int64_t{1}, as), m8_m),
+      [&]() -> AlVal {
+        return xa_air_r1_op_m8_p(al_nth(int64_t{2}, as), m8_m);
+      }
+    );
+    return al_cons([&]() -> AlVal {
+      if ((wa <= int64_t{63}) && (wb <= int64_t{63})) {
+        if (wa >= wb) {
+          return wa;
+        } else {
+          return wb;
+        }
+      } else {
+        return int64_t{64};
+      }
+    }(), m8);
   } else if (al_equal(op, "l.shl") &&
     (na == int64_t{2}) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
@@ -6335,7 +6406,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Map `var -> single-pred true-branch block id` for every `(br (l.ult var obj_len) T F)` where `pred-cnt[T] == 1`.
+/// Map `var -> single-pred true-branch block id` for `(br (l.ult var L) T F)` where `0 < L < 2^56` (`len-m` or imm).
+/// NOTE: `ult-m` is used strictly to prove `0 <= var < 2^56` (no 64-bit signed overflow on small `+k`), NEVER as an object bound!
 // local
 [[nodiscard]] AlVal xa_air_r1_collect_ult(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto blkidx, auto pred_cnt, auto len_m, auto ult_m) {
   if (b >= nb) {
@@ -6360,17 +6432,63 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto ld = xa_air_inst_dsts(last);
       const auto la = xa_air_inst_args(last);
       const auto tas = xa_air_term_args(tm);
-      const auto ok = (al_equal(al_str(xa_air_inst_op(last)), "l.ult") &&
-        al_is_pair(ld) &&
-        al_is_null(al_tail(ld)) &&
-        (xa_list_len(la) == int64_t{2}) &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, la)), al_sym("var")) &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, la)), al_sym("var")) &&
-        al_has(len_m, xa_air_v_op_arg1(al_nth(int64_t{1}, la))) &&
-        (xa_list_len(tas) == int64_t{3}) &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, tas)), al_sym("var")) &&
-        al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, tas)), xa_air_v_dst_name(al_head(ld))) &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, tas)), al_sym("blk-ref")));
+      const auto lim_ok = al_and(
+        (xa_list_len(la) == int64_t{2}),
+        [&]() -> AlVal {
+          return al_or(
+            (al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, la)), al_sym("var")) &&
+              al_has(len_m, xa_air_v_op_arg1(al_nth(int64_t{1}, la)))),
+            [&]() -> AlVal {
+              return al_and(
+                al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, la)), al_sym("imm-i")),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, la))),
+                    [&]() -> AlVal {
+                      return ((xa_air_v_op_arg1(al_nth(int64_t{1}, la)) > int64_t{0}) &&
+                        (xa_air_v_op_arg1(al_nth(int64_t{1}, la)) < int64_t{72057594037927936LL}));
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      const auto ok = al_and(
+        al_equal(al_str(xa_air_inst_op(last)), "l.ult"),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_pair(ld),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_null(al_tail(ld)),
+                [&]() -> AlVal {
+                  return al_and(
+                    (xa_list_len(la) == int64_t{2}),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, la)), al_sym("var")),
+                        [&]() -> AlVal {
+                          return al_and(
+                            lim_ok,
+                            [&]() -> AlVal {
+                              return ((xa_list_len(tas) == int64_t{3}) &&
+                                al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, tas)), al_sym("var")) &&
+                                al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, tas)), xa_air_v_dst_name(al_head(ld))) &&
+                                al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, tas)), al_sym("blk-ref")));
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
       const auto tid = al_if(al_truthy(ok), [&]() { return al_get(blkidx, xa_air_v_op_arg1(al_nth(int64_t{1}, tas))); }, [&]() { return nullptr; });
       const auto vx = al_if(al_truthy(ok), [&]() { return xa_air_v_op_arg1(al_nth(int64_t{0}, la)); }, [&]() { return nullptr; });
       const auto ult1 = [&]() -> AlVal {
@@ -6502,22 +6620,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else if ((al_equal(op, "l.add") || al_equal(op, "l.sub")) &&
       (xa_list_len(as) == int64_t{2}) &&
       al_equal(al_get(al_at_c<7>(ctx), v), int64_t{1}) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var")) &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
-      al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, as)))) &&
-      ((xa_air_v_op_arg1(al_nth(int64_t{1}, as)) & int64_t{7}) == int64_t{0}) &&
-      (xa_air_v_op_arg1(al_nth(int64_t{1}, as)) >= int64_t{-8388608}) &&
-      (xa_air_v_op_arg1(al_nth(int64_t{1}, as)) <= int64_t{8388608})) {
-      const auto bv = xa_air_v_op_arg1(al_nth(int64_t{0}, as));
-      const auto k = al_shr(xa_air_v_op_arg1(al_nth(int64_t{1}, as)), int64_t{3});
-      const auto s = xa_air_r1_dom_s3(bv, b, idx, self_dn, ctx);
-      if ((!al_is_null(s)) &&
-        al_truthy(xa_air_r1_ult_dom_p(s, b, al_at_c<5>(ctx), al_at_c<4>(ctx), al_at_c<6>(ctx)))) {
-        return al_list(al_sym("bin"), op, al_list(al_sym("var"), s), al_list(al_sym("imm"), k));
-      } else if (al_equal(op, "l.add")) {
-        return xa_air_r1_dom_s3a_list(al_get(al_at_c<10>(ctx), bv), k, b, idx, self_dn, ctx);
-      } else {
+      ((al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var")) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i"))) ||
+        (al_equal(op, "l.add") &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("imm-i")) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("var"))))) {
+      const auto swp = al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("imm-i"));
+      const auto vop = al_if(al_truthy(swp), [&]() { return al_nth(int64_t{1}, as); }, [&]() { return al_nth(int64_t{0}, as); });
+      const auto iop = al_if(al_truthy(swp), [&]() { return al_nth(int64_t{0}, as); }, [&]() { return al_nth(int64_t{1}, as); });
+      const auto ik = xa_air_v_op_arg1(iop);
+      if (!(al_truthy(xa_air_s3_fixnum_p(ik)) &&
+        ((ik & int64_t{7}) == int64_t{0}) &&
+        (ik >= int64_t{-8388608}) &&
+        (ik <= int64_t{8388608}))) {
         return nullptr;
+      } else {
+        const auto bv = xa_air_v_op_arg1(vop);
+        const auto k = al_shr(ik, int64_t{3});
+        const auto s = xa_air_r1_dom_s3(bv, b, idx, self_dn, ctx);
+        const auto narrow_ok = (al_has(al_at_c<2>(ctx), bv) && (xa_air_r1_op_sw(vop, al_at_c<1>(ctx)) <= int64_t{61}));
+        if ((!al_is_null(s)) &&
+          (al_truthy(narrow_ok) ||
+            al_truthy(xa_air_r1_ult_dom_p(s, b, al_at_c<5>(ctx), al_at_c<4>(ctx), al_at_c<6>(ctx))))) {
+          return al_list(al_sym("bin"), op, al_list(al_sym("var"), s), al_list(al_sym("imm"), k));
+        } else if (al_equal(op, "l.add")) {
+          return xa_air_r1_dom_s3a_list(al_get(al_at_c<10>(ctx), bv), k, b, idx, self_dn, ctx);
+        } else {
+          return nullptr;
+        }
       }
     } else if (allow_dom == int64_t{1}) {
       const auto s = xa_air_r1_dom_s3(v, b, idx, self_dn, ctx);
@@ -6941,27 +7071,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto s = xa_air_v_op_arg1(sc);
       const auto d0 = xa_air_v_op_arg1(dp);
       const auto dins = al_get(al_at_c<0>(ctx), xa_air_v_op_arg1(idx));
+      const auto dop = al_if(al_is_null(dins), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(dins)); });
       if (al_is_null(dins) ||
-        (!(al_equal(al_str(xa_air_inst_op(dins)), "l.add"))) ||
+        (!(al_equal(dop, "l.add") || al_equal(dop, "l.sub"))) ||
         (!((s == int64_t{1}) || (s == int64_t{2}) || (s == int64_t{4}) || (s == int64_t{8}))) ||
         (d0 < int64_t{0})) {
         return nullptr;
       } else {
         const auto das = xa_air_inst_args(dins);
         if (!((xa_list_len(das) == int64_t{2}) &&
-          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("var")) &&
-          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, das)), al_sym("imm-i")) &&
-          al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, das)))))) {
+          ((al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("var")) &&
+              al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, das)), al_sym("imm-i")) &&
+              al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, das))))) ||
+            (al_equal(dop, "l.add") &&
+              al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("imm-i")) &&
+              al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, das)), al_sym("var")) &&
+              al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{0}, das)))))))) {
           return nullptr;
         } else {
-          const auto x = xa_air_v_op_arg1(al_nth(int64_t{0}, das));
-          const auto k = xa_air_v_op_arg1(al_nth(int64_t{1}, das));
+          const auto swp = al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("imm-i"));
+          const auto x = xa_air_v_op_arg1(al_if(al_truthy(swp), [&]() { return al_nth(int64_t{1}, das); }, [&]() { return al_nth(int64_t{0}, das); }));
+          const auto kraw = xa_air_v_op_arg1(al_if(al_truthy(swp), [&]() { return al_nth(int64_t{0}, das); }, [&]() { return al_nth(int64_t{1}, das); }));
+          const auto k = al_if(al_equal(dop, "l.sub"), [&]() { return al_fx_sub(int64_t{0}, kraw); }, [&]() { return kraw; });
           const auto d1 = al_fx_add(d0, al_fx_mul(s, k));
-          if ((k >= int64_t{1}) &&
-            (k <= int64_t{32}) &&
-            (d1 >= d0) &&
+          if ((k >= int64_t{-64}) &&
+            (k <= int64_t{128}) &&
+            (!(k == int64_t{0})) &&
+            (d1 >= int64_t{0}) &&
             (d1 <= int64_t{255}) &&
-            (al_truthy(is_ld) ||
+            ((xa_air_r1_op_sw(al_list(al_sym("var"), x), al_at_c<1>(ctx)) <= int64_t{61}) ||
               al_truthy(xa_air_r1_ult_dom_p(x, b, al_at_c<5>(ctx), al_at_c<4>(ctx), al_at_c<6>(ctx))))) {
             return xa_air_mk_inst(
               xa_air_inst_dsts(ins),
@@ -7255,15 +7393,636 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Factor `(l.sar (l.add/l.sub v (i 8*K)) 3)` when `sw(v) <= 61` and `m8(v)` and `v` has `>= 2` such shifted uses
+/// and no dominating `(l.sar v 3)` yet: insert ONE `(= _r2s_v (l.sar v 3))` right after `v`'s definition so R1-A
+/// immediately collapses every `lea + sar` into constant `l.loadx`/`l.storex` displacements!
+// local
+[[nodiscard]] AlVal xa_air_r2_s3f_count(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto def_m, auto sw_m, auto m8_m, auto s3e_m, auto cnt_m) {
+  if (b >= nb) {
+    return cnt_m;
+  } else {
+    return xa_air_r2_s3f_count(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      def_m,
+      sw_m,
+      m8_m,
+      s3e_m,
+      xa_air_r2_s3f_cinsts(
+        xa_air_blk_insts(al_vec_ref(blocks, b)),
+        int64_t{0},
+        al_len(xa_air_blk_insts(al_vec_ref(blocks, b))),
+        def_m,
+        sw_m,
+        m8_m,
+        s3e_m,
+        cnt_m
+      )
+    );
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2_s3f_cinsts(std::vector<AlVal> insts, int64_t i, int64_t n, auto def_m, auto sw_m, auto m8_m, auto s3e_m, auto cnt_m) {
+  if (i >= n) {
+    return cnt_m;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto as = xa_air_inst_args(ins);
+    const auto ok = (al_equal(al_str(xa_air_inst_op(ins)), "l.sar") &&
+      (xa_list_len(as) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, as)), al_sym("var")) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, as)), al_sym("imm-i")) &&
+      al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, as)), int64_t{3}));
+    const auto di = al_if(al_truthy(ok), [&]() { return al_get(def_m, xa_air_v_op_arg1(al_nth(int64_t{0}, as))); }, [&]() { return nullptr; });
+    const auto dop = al_if(al_is_null(di), [&]() { return ""; }, [&]() { return al_str(xa_air_inst_op(di)); });
+    const auto das = al_if(al_is_null(di), [&]() { return nullptr; }, [&]() { return xa_air_inst_args(di); });
+    const auto bv = [&]() -> AlVal {
+      if ((al_equal(dop, "l.add") || al_equal(dop, "l.sub")) &&
+        (xa_list_len(das) == int64_t{2}) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("var")) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, das)), al_sym("imm-i")) &&
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, das)))) &&
+        ((xa_air_v_op_arg1(al_nth(int64_t{1}, das)) & int64_t{7}) == int64_t{0})) {
+        return xa_air_v_op_arg1(al_nth(int64_t{0}, das));
+      } else if (al_equal(dop, "l.add") &&
+        (xa_list_len(das) == int64_t{2}) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, das)), al_sym("imm-i")) &&
+        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, das)), al_sym("var")) &&
+        al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{0}, das)))) &&
+        ((xa_air_v_op_arg1(al_nth(int64_t{0}, das)) & int64_t{7}) == int64_t{0})) {
+        return xa_air_v_op_arg1(al_nth(int64_t{1}, das));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto good = ((!al_is_null(bv)) &&
+      al_is_null(al_get(s3e_m, bv)) &&
+      al_has(m8_m, bv) &&
+      (xa_air_r1_op_sw(al_list(al_sym("var"), bv), sw_m) <= int64_t{61}));
+    const auto c1 = [&]() -> AlVal {
+      if (al_truthy(good)) {
+        const auto old = al_get(cnt_m, bv);
+        return al_put(cnt_m, bv, al_if(al_is_null(old), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(old, int64_t{1}); }));
+      } else {
+        return cnt_m;
+      }
+    }();
+    return xa_air_r2_s3f_cinsts(insts, al_fx_add(i, int64_t{1}), n, def_m, sw_m, m8_m, s3e_m, c1);
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2_s3f_ins_blk(std::vector<AlVal> insts, int64_t i, int64_t n, auto want_m, auto vt, auto acc, auto chg) {
+  if (i >= n) {
+    return al_cons(al_if(al_truthy(chg), [&]() { return xa_air_list_to_vec(al_reverse(acc)); }, [&]() { return insts; }), chg);
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto dn = al_if((al_is_pair(ds) && al_is_null(al_tail(ds))), [&]() { return xa_air_v_dst_name(al_head(ds)); }, [&]() { return nullptr; });
+    const auto hit = ((!al_is_null(dn)) && al_has(want_m, dn));
+    if (!al_truthy(hit)) {
+      return xa_air_r2_s3f_ins_blk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        want_m,
+        vt,
+        al_cons(ins, acc),
+        chg
+      );
+    } else {
+      const auto snm = al_get(want_m, dn);
+      const auto sins = xa_air_mk_inst(
+        al_list(al_list(snm, "i64")),
+        "l.sar",
+        al_list(al_list(al_sym("var"), dn), al_list(al_sym("imm-i"), int64_t{3})),
+        nullptr,
+        nullptr,
+        nullptr
+      );
+      return xa_air_r2_s3f_ins_blk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        want_m,
+        vt,
+        al_cons(sins, al_cons(ins, acc)),
+        true
+      );
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2_s3f_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto want_m, auto vt, auto acc, auto chg) {
+  if (b >= nb) {
+    return al_cons(xa_air_list_to_vec(al_reverse(acc)), chg);
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto r = xa_air_r2_s3f_ins_blk(
+      xa_air_blk_insts(blk),
+      int64_t{0},
+      al_len(xa_air_blk_insts(blk)),
+      want_m,
+      vt,
+      nullptr,
+      nullptr
+    );
+    const auto nbk = [&]() -> AlVal {
+      if (al_truthy(al_tail(r))) {
+        return xa_air_mk_blk(
+          b,
+          xa_air_blk_name(blk),
+          xa_air_blk_params(blk),
+          al_head(r),
+          xa_air_blk_term(blk),
+          xa_air_blk_attrs(blk)
+        );
+      } else {
+        return blk;
+      }
+    }();
+    return xa_air_r2_s3f_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      want_m,
+      vt,
+      al_cons(nbk, acc),
+      al_or(chg, [&]() -> AlVal { return al_tail(r); })
+    );
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2_s3f_want(auto ks, auto cnt_m, auto vt, auto taken, auto m) {
+  if (al_is_null(ks)) {
+    return m;
+  } else {
+    const auto k = al_head(ks);
+    if (al_get(cnt_m, k) >= int64_t{2}) {
+      const auto snm = xa_air_opt_loop_fresh_blk(al_cat("_r2s_", k), "", int64_t{0}, vt, taken);
+      return xa_air_r2_s3f_want(al_tail(ks), cnt_m, vt, al_put(taken, snm, true), al_put(m, k, snm));
+    } else {
+      return xa_air_r2_s3f_want(al_tail(ks), cnt_m, vt, taken, m);
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2_s3_factor_fn(auto fn) {
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
+  const auto vt = xa_air_fn_valtbl(fn);
+  const auto sc = xa_air_r1_scan_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}, AlMap{}, AlMap{});
+  const auto p1 = xa_air_r1_prop_blks(blocks, int64_t{0}, nb, AlMap{}, AlMap{}, vt);
+  const auto cnt_m = xa_air_r2_s3f_count(
+    blocks,
+    int64_t{0},
+    nb,
+    al_nth(int64_t{0}, sc),
+    al_head(p1),
+    al_tail(p1),
+    al_nth(int64_t{2}, sc),
+    AlMap{}
+  );
+  const auto want_m = xa_air_r2_s3f_want(al_map_keys(cnt_m), cnt_m, vt, AlMap{}, AlMap{});
+  if (al_len(want_m) == int64_t{0}) {
+    return fn;
+  } else {
+    const auto r = xa_air_r2_s3f_blks(blocks, int64_t{0}, nb, want_m, vt, nullptr, nullptr);
+    if (al_truthy(al_tail(r))) {
+      return xa_air_opt_rebuild_fn(fn, al_head(r));
+    } else {
+      return fn;
+    }
+  }
+}
+
 [[nodiscard]] AlVal xa_air_opt_r1_sar3_fn(auto fn) {
   if (!al_truthy(xa_air_opt_loop_enabled_p(fn))) {
     return fn;
   } else {
-    const auto f1 = xa_air_opt_r1_sar3_once(fn);
-    if (al_eq(f1, fn)) {
+    const auto f0 = xa_air_r2_s3_factor_fn(fn);
+    const auto f1 = xa_air_opt_r1_sar3_once(f0);
+    if (al_eq(f1, f0) && al_eq(f0, fn)) {
       return fn;
     } else {
       return xa_air_opt_r1_sar3_once(f1);
+    }
+  }
+}
+
+/// True when `iv[i..end-1]` consists exclusively of strictly pure, non-trapping scalar instructions.
+// local
+[[nodiscard]] AlVal xa_air_r2tc_pure_prefix_p(std::vector<AlVal> iv, int64_t i, int64_t end) {
+  if (i >= end) {
+    return true;
+  } else {
+    const auto op = al_str(xa_air_inst_op(al_vec_ref(iv, i)));
+    if (al_equal(op, "l.val.bits") ||
+      al_equal(op, "l.eq") ||
+      al_equal(op, "l.ne") ||
+      al_equal(op, "l.lt") ||
+      al_equal(op, "l.le") ||
+      al_equal(op, "l.gt") ||
+      al_equal(op, "l.ge") ||
+      al_equal(op, "l.add") ||
+      al_equal(op, "l.sub") ||
+      al_equal(op, "l.bitcast") ||
+      al_equal(op, "h.const")) {
+      return xa_air_r2tc_pure_prefix_p(iv, al_fx_add(i, int64_t{1}), end);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// True when every operand in `ops` is an immediate or a direct `(var p)` belonging to entry parameter set `pset`.
+// local
+[[nodiscard]] AlVal xa_air_r2tc_args_in_params_p(auto ops, auto pset) {
+  if (al_is_null(ops)) {
+    return true;
+  } else {
+    const auto tg = xa_air_v_op_tag(al_head(ops));
+    if (al_eq(tg, al_sym("imm-i")) ||
+      al_eq(tg, al_sym("imm-f")) ||
+      al_eq(tg, al_sym("imm-nil")) ||
+      al_eq(tg, al_sym("imm-t")) ||
+      al_eq(tg, al_sym("imm-sym")) ||
+      (al_eq(tg, al_sym("var")) && al_has(pset, xa_air_v_op_arg1(al_head(ops))))) {
+      return xa_air_r2tc_args_in_params_p(al_tail(ops), pset);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Match a self-recursive function whose entry block has a strictly pure prefix ending in `br (l.eq (l.val.bits p_k) K) base rec`
+/// where `base` is empty and ends in `tailcall`/`tailcall.u` using ONLY entry parameters or immediates.
+// local
+[[nodiscard]] AlVal xa_air_r2tc_match(auto fn) {
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
+  const auto bi = xa_air_fn_blkidx(fn);
+  if ((nb < int64_t{3}) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "wproof-body"))) {
+    return nullptr;
+  } else {
+    const auto b0 = al_at_c<0>(blocks);
+    const auto iv0 = xa_air_blk_insts(b0);
+    const auto n0 = al_len(iv0);
+    const auto tm0 = xa_air_blk_term(b0);
+    if (al_is_null(tm0) ||
+      (!(al_equal(al_str(xa_air_term_op(tm0)), "br"))) ||
+      (n0 < int64_t{2}) ||
+      (n0 > int64_t{4}) ||
+      (!(al_truthy(xa_air_r2tc_pure_prefix_p(iv0, int64_t{0}, al_fx_sub(n0, int64_t{1})))))) {
+      return nullptr;
+    } else {
+      const auto ci = al_vec_ref(iv0, al_fx_sub(n0, int64_t{1}));
+      const auto cop = al_str(xa_air_inst_op(ci));
+      const auto cas = xa_air_inst_args(ci);
+      const auto tas = xa_air_term_args(tm0);
+      const auto ok = al_and(
+        al_equal(cop, "l.eq"),
+        [&]() -> AlVal {
+          return al_and(
+            (xa_list_len(cas) == int64_t{2}),
+            [&]() -> AlVal {
+              return al_and(
+                al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, cas)), al_sym("var")),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, cas)), al_sym("imm-i")),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_air_s3_fixnum_p(xa_air_v_op_arg1(al_nth(int64_t{1}, cas))),
+                        [&]() -> AlVal {
+                          return ((xa_list_len(tas) >= int64_t{3}) &&
+                            al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, tas)), al_sym("var")) &&
+                            al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, tas)), xa_air_v_dst_name(al_head(xa_air_inst_dsts(ci)))) &&
+                            al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, tas)), al_sym("blk-ref")) &&
+                            al_is_null(al_nth(int64_t{2}, al_nth(int64_t{1}, tas))));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      const auto bid = al_if(al_truthy(ok), [&]() { return al_get(bi, al_str(xa_air_v_op_arg1(al_nth(int64_t{1}, tas)))); }, [&]() { return nullptr; });
+      const auto bb = al_if(al_is_null(bid), [&]() { return nullptr; }, [&]() { return al_vec_ref(blocks, bid); });
+      const auto tmb = al_if(al_is_null(bb), [&]() { return nullptr; }, [&]() { return xa_air_blk_term(bb); });
+      const auto tcop = al_if(al_is_null(tmb), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tmb)); });
+      const auto pset = xa_air_opt_loop_dset(xa_air_blk_params(b0), AlMap{});
+      const auto tc_ok = al_and(
+        (!al_is_null(bb)),
+        [&]() -> AlVal {
+          return al_and(
+            (al_len(xa_air_blk_insts(bb)) == int64_t{0}),
+            [&]() -> AlVal {
+              return al_and(
+                (al_equal(tcop, "tailcall") || al_equal(tcop, "tailcall.u")),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_pair(xa_air_term_args(tmb)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_eq(xa_air_v_op_tag(al_head(xa_air_term_args(tmb))), al_sym("imm-sym")),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (!(al_equal(al_str(xa_air_v_op_arg1(al_head(xa_air_term_args(tmb)))), al_str(xa_air_fn_name(fn))))),
+                            [&]() -> AlVal {
+                              return xa_air_r2tc_args_in_params_p(al_tail(xa_air_term_args(tmb)), pset);
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      const auto pidx = [&]() -> AlVal {
+        if (al_truthy(tc_ok)) {
+          return xa_air_r2rl_param_of(
+            xa_air_v_op_arg1(al_nth(int64_t{0}, cas)),
+            xa_air_blk_params(b0),
+            iv0,
+            iv0,
+            int64_t{0}
+          );
+        } else {
+          return int64_t{-1};
+        }
+      }();
+      if (pidx < int64_t{0}) {
+        return nullptr;
+      } else {
+        return al_list(
+          pidx,
+          xa_air_v_op_arg1(al_nth(int64_t{1}, cas)),
+          xa_air_term_args(tmb),
+          xa_air_term_attrs(tmb),
+          bid,
+          (al_equal(tcop, "tailcall.u") ? "call.u" : "call")
+        );
+      }
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2tc_find_call(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto fname, int64_t np, int64_t nret, int64_t skip_b) {
+  if (b >= nb) {
+    return nullptr;
+  } else if ((b == skip_b) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "handler"))) {
+    return xa_air_r2tc_find_call(blocks, al_fx_add(b, int64_t{1}), nb, fname, np, nret, skip_b);
+  } else {
+    const auto iv = xa_air_blk_insts(al_vec_ref(blocks, b));
+    const auto hit = xa_air_r2tc_find_inst(iv, int64_t{0}, al_len(iv), fname, np, nret);
+    if (al_is_null(hit)) {
+      return xa_air_r2tc_find_call(blocks, al_fx_add(b, int64_t{1}), nb, fname, np, nret, skip_b);
+    } else {
+      return al_cons(b, hit);
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2tc_find_inst(std::vector<AlVal> insts, int64_t i, int64_t n, auto fname, int64_t np, int64_t nret) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    if ((al_equal(op, "call") || al_equal(op, "call.u")) &&
+      (xa_list_len(ds) == nret) &&
+      al_is_pair(as) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("imm-sym")) &&
+      al_equal(al_str(xa_air_v_op_arg1(al_head(as))), fname) &&
+      (xa_list_len(al_tail(as)) == np)) {
+      return al_list(i, ins);
+    } else {
+      return xa_air_r2tc_find_inst(insts, al_fx_add(i, int64_t{1}), n, fname, np, nret);
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_air_r2tc_fresh_dsts(auto ds, auto pfx, int64_t k, auto vt, auto taken, auto dacc, auto vacc) {
+  if (al_is_null(ds)) {
+    return al_list(al_reverse(dacc), al_reverse(vacc), taken);
+  } else {
+    const auto d = al_head(ds);
+    const auto nm = xa_air_opt_loop_fresh_blk(pfx, "", k, vt, taken);
+    return xa_air_r2tc_fresh_dsts(
+      al_tail(ds),
+      pfx,
+      al_fx_add(k, int64_t{1}),
+      vt,
+      al_put(taken, nm, true),
+      al_cons(al_list(nm, xa_air_v_dst_type(d)), dacc),
+      al_cons(al_list(al_sym("var"), nm), vacc)
+    );
+  }
+}
+
+[[nodiscard]] AlVal xa_air_opt_r2_rec_tc_peel_fn(auto fn) {
+  const auto sp = xa_air_r2tc_match(fn);
+  if (al_is_null(sp)) {
+    return fn;
+  } else {
+    const auto blocks = xa_air_fn_blocks(fn);
+    const auto nb = al_len(blocks);
+    const auto vt = xa_air_fn_valtbl(fn);
+    const auto bi = xa_air_fn_blkidx(fn);
+    const auto site = xa_air_r2tc_find_call(
+      blocks,
+      int64_t{1},
+      nb,
+      al_str(xa_air_fn_name(fn)),
+      xa_list_len(xa_air_fn_params(fn)),
+      xa_list_len(xa_air_fn_rets(fn)),
+      al_nth(int64_t{4}, sp)
+    );
+    if (al_is_null(site)) {
+      return fn;
+    } else {
+      const auto pidx = al_nth(int64_t{0}, sp);
+      const auto kval = al_nth(int64_t{1}, sp);
+      const auto tc_args = al_nth(int64_t{2}, sp);
+      const auto tc_attrs = al_nth(int64_t{3}, sp);
+      const auto bid = al_nth(int64_t{0}, site);
+      const auto idx = al_nth(int64_t{1}, site);
+      const auto cins = al_nth(int64_t{2}, site);
+      const auto cds = xa_air_inst_dsts(cins);
+      const auto cargs = al_tail(xa_air_inst_args(cins));
+      const auto blk = al_vec_ref(blocks, bid);
+      const auto iv = xa_air_blk_insts(blk);
+      const auto ni = al_len(iv);
+      const auto ps0 = xa_air_blk_params(al_at_c<0>(blocks));
+      const auto pmap = xa_air_r2j_bind_params(ps0, cargs, AlMap{});
+      const auto argk = al_nth(pidx, cargs);
+      const auto is_val = al_equal(al_str(xa_air_v_param_type(al_nth(pidx, ps0))), "val");
+      const auto vb = xa_air_opt_loop_fresh_blk("_tcb_", "", int64_t{0}, vt, AlMap{});
+      const auto cm = xa_air_opt_loop_fresh_blk("_tcc_", "", int64_t{0}, vt, al_put(AlMap{}, vb, true));
+      const auto tk0 = al_put(al_put(AlMap{}, vb, true), cm, true);
+      const auto df = xa_air_r2tc_fresh_dsts(cds, "_tcf_", int64_t{0}, vt, tk0, nullptr, nullptr);
+      const auto ds = xa_air_r2tc_fresh_dsts(
+        cds,
+        "_tcs_",
+        int64_t{0},
+        vt,
+        al_nth(int64_t{2}, df),
+        nullptr,
+        nullptr
+      );
+      const auto fnm = xa_air_opt_loop_fresh_blk("tc_fast_", "", int64_t{0}, bi, AlMap{});
+      const auto snm = xa_air_opt_loop_fresh_blk("tc_slow_", "", int64_t{0}, bi, al_put(AlMap{}, fnm, true));
+      const auto cnm = xa_air_opt_loop_fresh_blk(
+        "tc_cont_",
+        "",
+        int64_t{0},
+        bi,
+        al_put(al_put(AlMap{}, fnm, true), snm, true)
+      );
+      const auto pre_is = al_reverse(xa_air_opt_gvn_prefix(iv, int64_t{0}, idx, nullptr));
+      const auto chk_is = [&]() -> AlVal {
+        if (al_truthy(is_val)) {
+          return al_list(
+            xa_air_mk_inst(
+              al_list(al_list(vb, "i64")),
+              "l.val.bits",
+              al_list(argk),
+              nullptr,
+              nullptr,
+              nullptr
+            ),
+            xa_air_mk_inst(
+              al_list(al_list(cm, "b1")),
+              "l.eq",
+              al_list(al_list(al_sym("var"), vb), al_list(al_sym("imm-i"), kval)),
+              nullptr,
+              nullptr,
+              nullptr
+            )
+          );
+        } else {
+          return al_list(
+            xa_air_mk_inst(
+              al_list(al_list(cm, "b1")),
+              "l.eq",
+              al_list(argk, al_list(al_sym("imm-i"), kval)),
+              nullptr,
+              nullptr,
+              nullptr
+            )
+          );
+        }
+      }();
+      const auto nb_hd = xa_air_mk_blk(
+        bid,
+        xa_air_blk_name(blk),
+        xa_air_blk_params(blk),
+        xa_air_list_to_vec(xa_append_fast(pre_is, chk_is)),
+        xa_air_mk_term(
+          "br",
+          al_list(
+            al_list(al_sym("var"), cm),
+            al_list(al_sym("blk-ref"), fnm, nullptr),
+            al_list(al_sym("blk-ref"), snm, nullptr)
+          ),
+          nullptr,
+          nullptr
+        ),
+        xa_air_blk_attrs(blk)
+      );
+      const auto f_args = al_cons(al_head(tc_args), xa_air_opt_subst_ops(al_tail(tc_args), pmap, nullptr));
+      const auto f_attrs = [&]() -> AlVal {
+        const auto mva = xa_air_v_get_attr(xa_air_inst_attrs(cins), "mv-exact");
+        if (al_is_null(mva)) {
+          return tc_attrs;
+        } else {
+          return al_cons(al_list("mv-exact", mva), tc_attrs);
+        }
+      }();
+      const auto nb_f = xa_air_mk_blk(
+        int64_t{-1},
+        fnm,
+        nullptr,
+        xa_air_list_to_vec(
+          al_list(
+            xa_air_mk_inst(
+              al_nth(int64_t{0}, df),
+              al_nth(int64_t{5}, sp),
+              f_args,
+              nullptr,
+              xa_air_inst_src(cins),
+              f_attrs
+            )
+          )
+        ),
+        xa_air_mk_term(
+          "jump",
+          al_list(al_list(al_sym("blk-ref"), cnm, al_nth(int64_t{1}, df))),
+          nullptr,
+          nullptr
+        ),
+        nullptr
+      );
+      const auto nb_s = xa_air_mk_blk(
+        int64_t{-1},
+        snm,
+        nullptr,
+        xa_air_list_to_vec(
+          al_list(
+            xa_air_mk_inst(
+              al_nth(int64_t{0}, ds),
+              xa_air_inst_op(cins),
+              xa_air_inst_args(cins),
+              xa_air_inst_facts(cins),
+              xa_air_inst_src(cins),
+              xa_air_inst_attrs(cins)
+            )
+          )
+        ),
+        xa_air_mk_term(
+          "jump",
+          al_list(al_list(al_sym("blk-ref"), cnm, al_nth(int64_t{1}, ds))),
+          nullptr,
+          nullptr
+        ),
+        nullptr
+      );
+      const auto nb_c = xa_air_mk_blk(
+        int64_t{-1},
+        cnm,
+        cds,
+        xa_air_r1_vec_slice(iv, al_fx_add(idx, int64_t{1}), ni, nullptr),
+        xa_air_blk_term(blk),
+        xa_air_r2u_strip_lh(xa_air_blk_attrs(blk), nullptr)
+      );
+      const auto blks1 = xa_air_r2_apply_edits(blocks, int64_t{0}, nb, al_put(AlMap{}, bid, nb_hd), nullptr);
+      return xa_air_opt_l_fn_core(
+        xa_air_opt_rebuild_fn(
+          fn,
+          xa_air_opt_l_append_blks(blks1, int64_t{0}, nb, al_list(nb_f, nb_s, nb_c), nullptr)
+        )
+      );
     }
   }
 }

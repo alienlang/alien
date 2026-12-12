@@ -303,6 +303,21 @@ xat_sec_toolchain_a5(CliBin) ->
                     CliBin("--eval-fast", "(def sq (x) x)", "--run", "sq", "--max-bytes", "99999999999999999999", "--json"),
                     ("positive decimal")(),
                     "SecA5 --max-bytes huge"
+                ),
+                a__fail(
+                    CliBin("--file", "a.aln", "--workers", "2305843009213693954", "--json"),
+                    ("invalid non-negative integer")(),
+                    "SecA5 --workers fixnum overflow"
+                ),
+                a__fail(
+                    CliBin("--file", "a.aln", "--bench", "2305843009213693954", "--json"),
+                    ("invalid non-negative integer")(),
+                    "SecA5 --bench fixnum overflow"
+                ),
+                a__fail(
+                    CliBin("--file", "a.aln", "--gc-size", "99999999999999999999", "--json"),
+                    ("invalid --gc-size")(),
+                    "SecA5 --gc-size fixnum overflow"
                 )
             )
         end

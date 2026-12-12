@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 264 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4119,4 +4119,433 @@ def xa_air_opt_kb_sp_guard(tst, env, thn_b, st):
         return xa_air_opt_kb_sp_add(v, (sym("ost") if al_truthy(orp) else sym("st")), head(s), tail(s), None, thn_b, st)
     else:
         return st
+
+# True when `op` is a 100% pure, non-memory, non-trapping AIR-L op safe to sink down the dominator tree.
+# local
+def xa_air_cs_pure_op_p(op):
+    n = al_len(op)
+    if (n < 4):
+        return None
+    else:
+        c0 = al_at(op, 0)
+        c2 = al_at(op, 2)
+        if al_num_eq(c0, 104):
+            return al_equal(op, "h.const")
+        elif (not (al_num_eq(c0, 108) and al_num_eq(al_at(op, 1), 46))):
+            return None
+        elif al_num_eq(c2, 97):
+            return (al_equal(op, "l.add") or al_equal(op, "l.and"))
+        elif al_num_eq(c2, 101):
+            return al_equal(op, "l.eq")
+        elif al_num_eq(c2, 102):
+            return al_equal(op, "l.fix.word")
+        elif al_num_eq(c2, 103):
+            return (al_equal(op, "l.gt") or al_equal(op, "l.ge"))
+        elif al_num_eq(c2, 108):
+            return (al_equal(op, "l.lt") or al_equal(op, "l.le"))
+        elif al_num_eq(c2, 110):
+            return (al_equal(op, "l.ne") or (al_equal(op, "l.neg") or al_equal(op, "l.not")))
+        elif al_num_eq(c2, 111):
+            return al_equal(op, "l.or")
+        elif al_num_eq(c2, 115):
+            return (
+                al_equal(op, "l.shl") or
+                (
+                    al_equal(op, "l.sar") or
+                    (al_equal(op, "l.shr") or (al_equal(op, "l.sub") or al_equal(op, "l.sext")))
+                )
+            )
+        elif al_num_eq(c2, 116):
+            return al_equal(op, "l.trunc")
+        elif al_num_eq(c2, 117):
+            return (
+                al_equal(op, "l.ult") or
+                (al_equal(op, "l.ule") or (al_equal(op, "l.ugt") or al_equal(op, "l.uge")))
+            )
+        elif al_num_eq(c2, 118):
+            return al_equal(op, "l.val.bits")
+        elif al_num_eq(c2, 120):
+            return al_equal(op, "l.xor")
+        elif al_num_eq(c2, 122):
+            return al_equal(op, "l.zext")
+        else:
+            return None
+
+# Count `'var` operands in `ops`.
+# local
+def xa_air_cs_var_cnt(ops, acc: int):
+    if (ops is None):
+        return acc
+    elif al_eq(xa_air_v_op_tag(head(ops)), sym("var")):
+        return xa_air_cs_var_cnt(tail(ops), al_wrap((acc + 1)))
+    else:
+        return xa_air_cs_var_cnt(tail(ops), acc)
+
+# Update `ub-m` (`var -> (map blk-id -> count)`) adding `delta` (`+1` or `-1`) at block `b` for each `'var` in `ops`.
+# local
+def xa_air_cs_add_ops(ops, b: int, delta: int, ub_m):
+    if (ops is None):
+        return ub_m
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        if al_eq(tg, sym("var")):
+            vn = xa_air_v_op_arg1(op)
+            bm0 = ub_m.get(vn)
+            bm = ({} if (bm0 is None) else bm0)
+            c0 = (lambda v: (0 if (v is None) else v))(bm.get(b))
+            c1 = al_wrap((c0 + delta))
+            bm1 = (map_del(bm, b) if (c1 <= 0) else map_put(bm, b, c1))
+            return xa_air_cs_add_ops(tail(ops), b, delta, map_put(ub_m, vn, bm1))
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_cs_add_ops(xa_append_fast(nth(2, op), tail(ops)), b, delta, ub_m)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_cs_add_ops(cons(nth(2, op), tail(ops)), b, delta, ub_m)
+        else:
+            return xa_air_cs_add_ops(tail(ops), b, delta, ub_m)
+
+# Build initial `ub-m` across all blocks in `rpo`.
+# local
+def xa_air_cs_build_ub(rpo, blocks: list[Any], ub_m):
+    if (rpo is None):
+        return ub_m
+    else:
+        b = head(rpo)
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        m1 = xa_air_cs_build_ub_is(iv, 0, al_len(iv), b, ub_m)
+        tm = xa_air_blk_term(blk)
+        m2 = (m1 if (tm is None) else xa_air_cs_add_ops(xa_air_term_args(tm), b, 1, m1))
+        return xa_air_cs_build_ub(tail(rpo), blocks, m2)
+
+# Records per-block operand use counts from instruction vector `iv` into `ub-m`.
+# local
+def xa_air_cs_build_ub_is(iv: list[Any], i: int, n: int, b: int, ub_m):
+    if (i >= n):
+        return ub_m
+    else:
+        return xa_air_cs_build_ub_is(iv, al_wrap((i + 1)), n, b, xa_air_cs_add_ops(xa_air_inst_args(al_vec_ref(iv, i)), b, 1, ub_m))
+
+# Collect natural-loop back-edge sources grouped by header block ID `h -> (list u ...)`.
+# local
+def xa_air_cs_back_edges(rpo, blocks: list[Any], blkidx, idom, acc):
+    if (rpo is None):
+        return acc
+    else:
+        u = head(rpo)
+        tm = xa_air_blk_term(al_vec_ref(blocks, u))
+        acc1 = (acc if (tm is None) else xa_air_cs_be_ops(xa_air_term_args(tm), u, blkidx, idom, acc))
+        return xa_air_cs_back_edges(tail(rpo), blocks, blkidx, idom, acc1)
+
+# Collects retreating back-edges `b -> h` from terminator operands `ops` using dominator relation `idom`.
+# local
+def xa_air_cs_be_ops(ops, u: int, blkidx, idom, acc):
+    if (ops is None):
+        return acc
+    else:
+        op = head(ops)
+        tg = xa_air_v_op_tag(op)
+        if al_eq(tg, sym("blk-ref")):
+            h = blkidx.get(str(xa_air_v_op_arg1(op)))
+            return xa_air_cs_be_ops(tail(ops), u, blkidx, idom, (
+                map_put(acc, h, cons(u, acc.get(h)))
+                if ((not (h is None)) and al_truthy(xa_air_v_dom_p(h, u, idom)))
+                else acc
+            ))
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_cs_be_ops(cons(nth(2, op), tail(ops)), u, blkidx, idom, acc)
+        else:
+            return xa_air_cs_be_ops(tail(ops), u, blkidx, idom, acc)
+
+# Compute exact natural-loop nesting depth per block ID from header -> back-edge-srcs map `be-m`.
+# local
+def xa_air_cs_loop_depths(hdrs, be_m, preds_m, dm):
+    if (hdrs is None):
+        return dm
+    else:
+        h = head(hdrs)
+        body = xa_air_cs_loop_bfs(be_m.get(h), h, preds_m, map_put({}, h, True))
+        return xa_air_cs_loop_depths(tail(hdrs), be_m, preds_m, xa_air_cs_inc_depth(map_keys(body), dm))
+
+# Computes the natural-loop block set of header `h` by reverse BFS from its back-edge sources.
+# local
+def xa_air_cs_loop_bfs(wl, h: int, preds_m, seen):
+    if (wl is None):
+        return seen
+    else:
+        x = head(wl)
+        if (x in seen):
+            return xa_air_cs_loop_bfs(tail(wl), h, preds_m, seen)
+        else:
+            return xa_air_cs_loop_bfs(xa_append_fast(preds_m.get(x), tail(wl)), h, preds_m, map_put(seen, x, True))
+
+# Increments loop nesting depth in `dm` for every block in one natural loop body.
+# local
+def xa_air_cs_inc_depth(ks, dm):
+    if (ks is None):
+        return dm
+    else:
+        k = head(ks)
+        return xa_air_cs_inc_depth(tail(ks), map_put(dm, k, al_wrap(((lambda v: (0 if (v is None) else v))(dm.get(k)) + 1))))
+
+# Dominator-tree LCA of block IDs `a` and `b` using `idom` and `rpo-pos`.
+# local
+def xa_air_cs_lca2(a: int, b: int, idom, rpo_pos):
+    if al_num_eq(a, b):
+        return a
+    elif (rpo_pos.get(a) > rpo_pos.get(b)):
+        return xa_air_cs_lca2(idom.get(a), b, idom, rpo_pos)
+    else:
+        return xa_air_cs_lca2(a, idom.get(b), idom, rpo_pos)
+
+# Computes the dominator-tree LCA of a non-empty list of user block ids.
+# local
+def xa_air_cs_lca_list(bs, cur, idom, rpo_pos):
+    if (bs is None):
+        return cur
+    else:
+        return xa_air_cs_lca_list(tail(bs), xa_air_cs_lca2(cur, head(bs), idom, rpo_pos), idom, rpo_pos)
+
+# Sink pure instructions in reverse-RPO + reverse-inst order down to their dominator-tree LCA target `T`.
+# True when `iv` contains a `call.rt` to `rt_fbip_*_vec_set` (never sink into PTW vector-set fallback blocks before PTW runs!).
+# local
+def xa_air_cs_has_fbip_p(iv: list[Any], i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(iv, i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(op, "call.rt") and
+            pairp(as_) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
+            al_truthy((
+                lambda rn:
+                    (
+                        al_equal(rn, "rt_fbip_i32_vec_set") or
+                        (
+                            al_equal(rn, "rt_fbip_i64_vec_set") or
+                            (
+                                al_equal(rn, "rt_fbip_u8_vec_set") or
+                                (
+                                    al_equal(rn, "rt_fbip_f64_vec_set") or
+                                    (al_equal(rn, "rt_fbip_f32_vec_set") or al_equal(rn, "rt_fbip_vec_set"))
+                                )
+                            )
+                        )
+                    )
+            )(str(xa_air_v_op_arg1(head(as_)))))):
+            return True
+        else:
+            return xa_air_cs_has_fbip_p(iv, al_wrap((i + 1)), n)
+
+# True when `attrs` contains only ordinary fixnum/tag0 annotations (excludes CT/secret or special attributes).
+# local
+def xa_air_cs_attrs_ok_p(attrs):
+    if (attrs is None):
+        return True
+    elif (pairp(head(attrs)) and
+        al_truthy((
+            lambda k:
+                (al_equal(k, "k0") or (al_equal(k, "k1") or al_equal(k, "tag0")))
+        )(str(head(head(attrs)))))):
+        return xa_air_cs_attrs_ok_p(tail(attrs))
+    else:
+        return None
+
+# True when any block in `blocks[b..nb)` contains `h.arena.exit` (prevents sinking any load across an arena exit).
+# local
+def xa_air_cs_has_aexit_p(blocks: list[Any], b: int, nb: int):
+    if (b >= nb):
+        return None
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blocks, b))
+        if al_truthy(xa_air_cs_blk_aexit_p(iv, 0, al_len(iv))):
+            return True
+        else:
+            return xa_air_cs_has_aexit_p(blocks, al_wrap((b + 1)), nb)
+
+# Scans one block's instructions for `h.arena.exit`.
+# local
+def xa_air_cs_blk_aexit_p(iv: list[Any], i: int, n: int):
+    if (i >= n):
+        return None
+    elif al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(iv, i))), "h.arena.exit"):
+        return True
+    else:
+        return xa_air_cs_blk_aexit_p(iv, al_wrap((i + 1)), n)
+
+# Walks blocks in reverse RPO, sinking eligible pure instructions toward their user-block LCA.
+# local
+def xa_air_cs_rrpo(rrpo, blocks: list[Any], valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, keep_m, chg):
+    if (rrpo is None):
+        return [sunk_m, keep_m, chg]
+    else:
+        b = head(rrpo)
+        blk = al_vec_ref(blocks, b)
+        iv = xa_air_blk_insts(blk)
+        db = (lambda v: (0 if (v is None) else v))(dm.get(b))
+        r = xa_air_cs_scan_blk(iv, al_wrap((al_len(iv) - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, None, None)
+        return xa_air_cs_rrpo(tail(rrpo), blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, nth(0, r), nth(1, r), (map_put(keep_m, b, nth(2, r)) if al_truthy(nth(3, r)) else keep_m), (chg if al_truthy(chg) else nth(3, r)))
+
+# Scans block `b` backward and sinks pure single-result instructions into dominated colder/lower-depth blocks.
+# local
+def xa_air_cs_scan_blk(iv: list[Any], i: int, b: int, db: int, blocks: list[Any], valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, kept, bchg):
+    if (i < 0):
+        return [ub_m, sunk_m, kept, bchg]
+    else:
+        ins = al_vec_ref(iv, i)
+        dsts = xa_air_inst_dsts(ins)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        imm_str_len = (
+            (
+                (
+                    (
+                        xa_air_opt_licm_vec_len_args_p(as_, valtbl)
+                        if al_equal(nth(2, as_), [sym("imm-i"), 6])
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(as_), 3)
+                    else None
+                )
+                if al_equal(op, "l.load")
+                else None
+            )
+            if (not al_truthy(has_aexit))
+            else None
+        )
+        one = (
+            (
+                (
+                    (
+                        al_or(xa_air_cs_pure_op_p(op), lambda: imm_str_len)
+                        if al_truthy(xa_air_cs_attrs_ok_p(xa_air_inst_attrs(ins)))
+                        else None
+                    )
+                    if (xa_air_inst_facts(ins) is None)
+                    else None
+                )
+                if (tail(dsts) is None)
+                else None
+            )
+            if pairp(dsts)
+            else None
+        )
+        d0 = (xa_air_v_dst_name(head(dsts)) if al_truthy(one) else None)
+        dty = (str(xa_air_v_dst_type(head(dsts))) if al_truthy(one) else "")
+        bm = (ub_m.get(d0) if (al_truthy(one) and (not (d0 in frefs))) else None)
+        uks = (map_keys(bm) if ((not (bm is None)) and (al_len(bm) > 0)) else None)
+        tgt = (xa_air_cs_lca_list(tail(uks), head(uks), idom, rpo_pos) if pairp(uks) else None)
+        dt = (9999 if (tgt is None) else (lambda v: (0 if (v is None) else v))(dm.get(tgt)))
+        tblk = (None if (tgt is None) else al_vec_ref(blocks, tgt))
+        tattrs = (None if (tblk is None) else xa_air_blk_attrs(tblk))
+        ok = (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        True
+                                        if (dt < db)
+                                        else al_or(xa_air_v_has_attr_p(tattrs, "cold"), lambda: xa_air_v_has_attr_p(tattrs, "pwf-cold"))
+                                    )
+                                    if (not al_truthy(xa_air_cs_has_fbip_p(xa_air_blk_insts(tblk), 0, al_len(xa_air_blk_insts(tblk)))))
+                                    else None
+                                )
+                                if (not al_truthy(xa_air_v_has_attr_p(tattrs, "handler")))
+                                else None
+                            )
+                            if al_truthy((nomv if al_truthy(nomv) else (al_bool((dt < db)) or al_bool((not al_equal(dty, "val"))))))
+                            else None
+                        )
+                        if al_truthy(xa_air_v_dom_p(b, tgt, idom))
+                        else None
+                    )
+                    if (dt <= db)
+                    else None
+                )
+                if (not al_num_eq(tgt, b))
+                else None
+            )
+            if (not (tgt is None))
+            else None
+        )
+        if al_truthy(ok):
+            ub1 = xa_air_cs_add_ops(as_, tgt, 1, xa_air_cs_add_ops(as_, b, -1, ub_m))
+            sm1 = map_put(sunk_m, tgt, cons(ins, sunk_m.get(tgt)))
+            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub1, sm1, kept, True)
+        else:
+            return xa_air_cs_scan_blk(iv, al_wrap((i - 1)), b, db, blocks, valtbl, nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, sunk_m, cons(ins, kept), bchg)
+
+# Rebuilds the block vector by removing sunk instructions from source blocks and prepending them at targets.
+# local
+def xa_air_cs_rebuild_blks(blocks: list[Any], b: int, nb: int, sunk_m, keep_m, acc):
+    if (b >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = al_vec_ref(blocks, b)
+        sk = sunk_m.get(b)
+        has_k = al_bool((b in keep_m))
+        return xa_air_cs_rebuild_blks(blocks, al_wrap((b + 1)), nb, sunk_m, keep_m, cons(
+            (
+                blk
+                if ((sk is None) and (not al_truthy(has_k)))
+                else (
+                    lambda body:
+                        (
+                            lambda nins:
+                                xa_air_mk_blk(
+                                    b,
+                                    xa_air_blk_name(blk),
+                                    xa_air_blk_params(blk),
+                                    nins,
+                                    xa_air_blk_term(blk),
+                                    xa_air_blk_attrs(blk)
+                                )
+                        )(xa_air_list_to_vec((body if (sk is None) else xa_append_fast(sk, body))))
+                )((
+                        keep_m.get(b)
+                        if al_truthy(has_k)
+                        else reverse(xa_air_opt_gvn_prefix(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), None))
+                    ))
+            ),
+            acc
+        ))
+
+# `-O2` general pure cold/exit code sinking pass: sinks pure non-memory ops to dominator-tree LCA (`depth[T] <= depth[B]`).
+def xa_air_opt_l_cold_sink_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = (al_len(blocks) if vecp(blocks) else 0)
+    if ((nb <= 2) or
+        (not al_truthy(xa_air_opt_loop_enabled_p(fn))) or
+        al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb))):
+        return fn
+    else:
+        blkidx = xa_air_fn_blkidx(fn)
+        pri = xa_air_opt_blks_pri(blocks, blkidx)
+        preds_m = nth(0, pri)
+        rpo = nth(1, pri)
+        idom = nth(2, pri)
+        if al_truthy(xa_air_opt_rpo_has_hcase_p(rpo, blocks)):
+            return fn
+        else:
+            rpo_pos = xa_air_opt_build_rpo_num(rpo, 0, {})
+            be_m = xa_air_cs_back_edges(rpo, blocks, blkidx, idom, {})
+            dm = xa_air_cs_loop_depths(map_keys(be_m), be_m, preds_m, {})
+            frefs = xa_air_uiv_fact_refs(fn, blocks, 0, nb, xa_air_dbp_mark_pfacts(xa_air_fn_params(fn), {}))
+            ub_m = xa_air_cs_build_ub(rpo, blocks, {})
+            nomv = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "sv-nomv")
+            has_aexit = xa_air_cs_has_aexit_p(blocks, 0, nb)
+            r = xa_air_cs_rrpo(reverse(rpo), blocks, xa_air_fn_valtbl(fn), nomv, has_aexit, idom, rpo_pos, dm, frefs, ub_m, {}, {}, None)
+            if (not al_truthy(nth(2, r))):
+                return fn
+            else:
+                return xa_air_opt_rebuild_fn_bi(
+                    fn,
+                    xa_air_cs_rebuild_blks(blocks, 0, nb, nth(0, r), nth(1, r), None),
+                    blkidx
+                )
 

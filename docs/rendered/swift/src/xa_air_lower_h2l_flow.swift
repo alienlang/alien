@@ -24,7 +24,7 @@ func xaAirH2lF64SiteP(_ op: Any?, _ args: Any?) -> Any? {
                 let callee = String(xaAirVOpArg1(args.0))
                 return (callee == "rt_b_at" ||
                     callee == "rt_b_f32_vec_ref" ||
-                    stringEqAt(callee, 0, "rt_b_f64") != nil ||
+                    (stringEqAt(callee, 0, "rt_b_f64")) != nil ||
                     callee == "rt_b_bits_to_f64" ||
                     callee == "rt_ffi_read_f64" ||
                     callee == "rt_ffi_read_f32" ||
@@ -68,7 +68,7 @@ private func xaAirH2lPropSinglePred(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ema
         let nkm = ({
             if (pairp(edge) &&
                 edge.0 < b &&
-                !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil) &&
+                !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil) &&
                 !(irefs.index(forKey: bname) != nil) &&
                 xaListLen(ps) == xaListLen(edge.1)) {
                 return xaAirH2lPropParamKinds(ps, edge.1, kindMap)
@@ -151,9 +151,9 @@ func xaAirH2lMpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?, _ iref
         let edges = xaSbGetVal(bname, emap)
         let ok = (pairp(ps) &&
             pairp(edges) &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil) &&
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil) &&
             (xaSbGetVal(bname, irefs)) == nil &&
-            xaAirH2lMpEdgesArityP(edges, xaListLen(ps)) != nil)
+            (xaAirH2lMpEdgesArityP(edges, xaListLen(ps))) != nil)
         return xaAirH2lMpCands(
             blocks,
             b + 1,
@@ -174,7 +174,7 @@ func xaAirH2lMpCsetParams(_ ps: Any?, _ kindMap: Any?, _ acc: Any?) -> Any? {
         return xaAirH2lMpCsetParams(
             ps.1,
             kindMap,
-            ((xaSbHasP(pnm, kindMap) != nil || !(String(nth(1, ps.0)) == "val")) ? acc : xaSbPut(pnm, true, acc))
+            (((xaSbHasP(pnm, kindMap)) != nil || !(String(nth(1, ps.0)) == "val")) ? acc : xaSbPut(pnm, true, acc))
         )
     }
 }
@@ -270,7 +270,7 @@ func xaAirH2lMpArgKind(_ a: Any?, _ kindMap: Any?, _ cset: Any?, _ pk: Any?) -> 
             let p = xaSbGetVal(vn, pk)
             if p != nil {
                 return p
-            } else if xaSbHasP(vn, cset) != nil {
+            } else if (xaSbHasP(vn, cset)) != nil {
                 return "top"
             } else {
                 return "none"
@@ -328,7 +328,7 @@ func xaAirH2lMpUpdateParams(_ ps: Any?, _ j: Any?, _ edges: Any?, _ kindMap: Any
         return (pk, changed)
     } else {
         let pnm = nth(0, ps.0)
-        if !(xaSbHasP(pnm, cset) != nil) {
+        if !((xaSbHasP(pnm, cset)) != nil) {
             return xaAirH2lMpUpdateParams(ps.1, j + 1, edges, kindMap, cset, pk, changed)
         } else {
             let cur0 = xaSbGetVal(pnm, pk)
@@ -445,11 +445,11 @@ func xaAirH2lIsF64ConsumerOpP(_ op: Any?, _ args: Any?, _ dsts: Any?, _ attrs: A
             xaAirVOpType(nth(2, args), valtbl) == "val" &&
             xaAirVOpType(nth(3, args), valtbl) == "val") {
             return "f64-set"
-        } else if xaAirH2lWordPushfP(cname, args, valtbl, nth(0, dsts.0)) != nil {
+        } else if (xaAirH2lWordPushfP(cname, args, valtbl, nth(0, dsts.0))) != nil {
             return "f64-push"
-        } else if xaAirH2lWordF2bP(cname, args, valtbl, nth(0, dsts.0)) != nil {
+        } else if (xaAirH2lWordF2bP(cname, args, valtbl, nth(0, dsts.0))) != nil {
             return "sqrt"
-        } else if xaAirH2lF2iP(cname, args, valtbl, nth(0, dsts.0)) != nil {
+        } else if (xaAirH2lF2iP(cname, args, valtbl, nth(0, dsts.0))) != nil {
             return "sqrt"
         } else if ((xaAirH2lF64BinLop(cname) != nil || xaAirH2lF64CmpPred(cname) != nil) &&
             xaListLen(args) == 3 &&
@@ -484,37 +484,37 @@ func xaAirH2lIsF64BoxCandP(_ op: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: A
             let cname = String(xaAirVOpArg1(nth(0, args)))
             let ca = xaAirVGetAttr(attrs, "cap")
             if ((ca == nil || String(ca.1) == "ffi") &&
-                (xaAirH2lFfiF64ReadP(cname, args, valtbl) != nil ||
-                    xaAirH2lFfiF64DotP(cname, args, nth(0, dsts.0), valtbl) != nil)) {
+                ((xaAirH2lFfiF64ReadP(cname, args, valtbl)) != nil ||
+                    (xaAirH2lFfiF64DotP(cname, args, nth(0, dsts.0), valtbl)) != nil)) {
                 return true
             } else if ca != nil {
                 return nil
-            } else if xaAirH2lFmaInlineP(cname, args, origArgs, kmap) != nil {
+            } else if (xaAirH2lFmaInlineP(cname, args, origArgs, kmap)) != nil {
                 return true
             } else if (xaAirH2lF64BinLop(cname) != nil &&
                 xaListLen(args) == 3 &&
                 xaAirVOpType(nth(1, args), valtbl) == "val" &&
                 xaAirVOpType(nth(2, args), valtbl) == "val") {
-                return ((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
-                        xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil) &&
-                    (xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64") != nil ||
-                        xaAirH2lOpIsKindP(nth(2, args), kmap, "f64") != nil))
+                return (((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64")) != nil ||
+                        (xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")) != nil) &&
+                    ((xaAirH2lOpIsKindP(nth(2, origArgs), kmap, "f64")) != nil ||
+                        (xaAirH2lOpIsKindP(nth(2, args), kmap, "f64")) != nil))
             } else if (cname == "rt_b_f64_sqrt" &&
                 xaListLen(args) == 2 &&
                 xaAirVOpType(nth(1, args), valtbl) == "val") {
-                return (xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64") != nil ||
-                    xaAirH2lOpIsKindP(nth(1, args), kmap, "f64") != nil)
+                return ((xaAirH2lOpIsKindP(nth(1, origArgs), kmap, "f64")) != nil ||
+                    (xaAirH2lOpIsKindP(nth(1, args), kmap, "f64")) != nil)
             } else if ((cname == "rt_b_f64" || cname == "rt_b_f64_i64") &&
                 xaListLen(args) == 2 &&
                 xaAirVOpType(nth(1, args), valtbl) == "val") {
                 return true
-            } else if xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)) != nil {
+            } else if (xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl))) != nil {
                 return true
-            } else if xaAirH2lF64vRedP(cname, args, nth(0, dsts.0), valtbl) != nil {
+            } else if (xaAirH2lF64vRedP(cname, args, nth(0, dsts.0), valtbl)) != nil {
                 return true
-            } else if xaAirH2lWordF64P(cname, args, valtbl) != nil {
+            } else if (xaAirH2lWordF64P(cname, args, valtbl)) != nil {
                 return true
-            } else if xaAirH2lWordB2fP(cname, args, valtbl) != nil {
+            } else if (xaAirH2lWordB2fP(cname, args, valtbl)) != nil {
                 return true
             } else {
                 return nil
@@ -610,11 +610,11 @@ func xaAirH2lMarkF64Arg(_ opnd: Any?, _ origOpnd: Any?, _ b: Any?, _ otherOp: An
     } else {
         let vn = xaAirVOpArg1(opnd)
         let db = xaSbGetVal(vn, defBlk)
-        if ((db == nil || db > b) && !(xaSbHasP(vn, pbox) != nil)) {
+        if ((db == nil || db > b) && !((xaSbHasP(vn, pbox)) != nil)) {
             return xaSbPut(vn, true, mb0)
         } else if (isBin != nil &&
-            !(xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64") != nil ||
-                xaAirH2lOpIsKindP(otherOp, kmap, "f64") != nil)) {
+            !((xaAirH2lOpIsKindP(otherOrigOp, kmap, "f64")) != nil ||
+                (xaAirH2lOpIsKindP(otherOp, kmap, "f64")) != nil)) {
             return xaSbPut(vn, true, mb0)
         } else {
             return mb0
@@ -634,12 +634,13 @@ func xaAirH2lScanF64UsesInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ 
         let origArgs = xaAirInstArgs(ins)
         let args = xaAirH2lSubstOps(origArgs, subst)
         let ckind = ({
-            if (op == "h.check" && xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap) != nil) {
+            if (op == "h.check" &&
+                (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap)) != nil) {
                 return "skip"
             } else if (op == "call.rt" &&
                 pairp(dsts) &&
                 (xaAirVGetAttr(xaAirInstAttrs(ins), "cap")) == nil &&
-                xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap) != nil) {
+                (xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap)) != nil) {
                 return "fma"
             } else {
                 return xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
@@ -752,7 +753,7 @@ func xaAirH2lFpMarkEdgeArgs(_ args: Any?, _ qs: Any?, _ b: Any?, _ subst: Any?, 
         let q = (pairp(qs) ? qs.0 : nil)
         let rv = (xaAirVOpTag(a) == "var" ? xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0) : nil)
         let db = (rv == nil ? nil : xaSbGetVal(rv, defBlk))
-        let keep = (rv != nil && pairp(q) && xaSbHasP(nth(0, q), conv) != nil && db != nil && db <= b)
+        let keep = (rv != nil && pairp(q) && (xaSbHasP(nth(0, q), conv)) != nil && db != nil && db <= b)
         return xaAirH2lFpMarkEdgeArgs(
             args.1,
             (pairp(qs) ? qs.1 : nil),
@@ -970,8 +971,8 @@ private func xaAirH2lFpEdgesOkP(_ edges: Any?, _ ps: Any?, _ blocks: Any?, _ kma
         let term = xaAirBlkTerm(blocks[edge.0])
         return (xaListLen(args) == xaListLen(ps) &&
             xaAirH2lFpAllVarsP(args) != nil &&
-            (String(xaAirTermOp(term)) == "jump" || xaAirH2lFpArgsKnownP(args, ps, kmap) != nil) &&
-            xaAirH2lFpEdgesOkP(edges.1, ps, blocks, kmap) != nil)
+            (String(xaAirTermOp(term)) == "jump" || (xaAirH2lFpArgsKnownP(args, ps, kmap)) != nil) &&
+            (xaAirH2lFpEdgesOkP(edges.1, ps, blocks, kmap)) != nil)
     }
 }
 
@@ -1014,10 +1015,10 @@ private func xaAirH2lFpCands(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ emap: Any?
         let edges = xaSbGetVal(bname, emap)
         let ok = (pairp(ps) &&
             pairp(edges) &&
-            (xaAirVHasAttrP(attrs, "loop-header") != nil || pairp(edges.1)) &&
-            !(xaAirVHasAttrP(attrs, "handler") != nil) &&
+            ((xaAirVHasAttrP(attrs, "loop-header")) != nil || pairp(edges.1)) &&
+            !((xaAirVHasAttrP(attrs, "handler")) != nil) &&
             (xaSbGetVal(bname, irefs)) == nil &&
-            xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap) != nil)
+            (xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap)) != nil)
         return xaAirH2lFpCands(
             blocks,
             b + 1,
@@ -1043,7 +1044,7 @@ func xaAirH2lFpBadOps(_ stk: Any?, _ cands: Any?, _ bad: Any?) -> Any? {
             return xaAirH2lFpBadOps(
                 rem,
                 cands,
-                (xaSbHasP(nth(1, o), cands) != nil ? xaSbPut(nth(1, o), true, bad) : bad)
+                ((xaSbHasP(nth(1, o), cands)) != nil ? xaSbPut(nth(1, o), true, bad) : bad)
             )
         } else if o.0 == "blk-ref" {
             return xaAirH2lFpBadOps(xaAppendFast(nth(2, o), rem), cands, bad)
@@ -1059,9 +1060,9 @@ func xaAirH2lFpBadOps(_ stk: Any?, _ cands: Any?, _ bad: Any?) -> Any? {
 /// runtime fallback would need the box).
 func xaAirH2lFpBinOpnd(_ opnd: Any?, _ other: Any?, _ otherOrig: Any?, _ cands: Any?, _ kmap: Any?, _ bad: Any?) -> Any? {
     if (xaAirVOpTag(opnd) == "var" &&
-        xaSbHasP(xaAirVOpArg1(opnd), cands) != nil &&
-        !(xaAirH2lOpIsKindP(other, kmap, "f64") != nil ||
-            xaAirH2lOpIsKindP(otherOrig, kmap, "f64") != nil)) {
+        (xaSbHasP(xaAirVOpArg1(opnd), cands)) != nil &&
+        !((xaAirH2lOpIsKindP(other, kmap, "f64")) != nil ||
+            (xaAirH2lOpIsKindP(otherOrig, kmap, "f64")) != nil)) {
         return xaSbPut(xaAirVOpArg1(opnd), true, bad)
     } else {
         return bad
@@ -1079,11 +1080,12 @@ func xaAirH2lFpScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ v
         let origArgs = xaAirInstArgs(ins)
         let args = xaAirH2lSubstOps(origArgs, subst)
         let ck = ({
-            if (op == "h.check" && xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap) != nil) {
+            if (op == "h.check" &&
+                (xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap)) != nil) {
                 return "skip"
             } else if !(op == "h.refine") {
                 return xaAirH2lIsF64ConsumerOpP(op, args, xaAirInstDsts(ins), xaAirInstAttrs(ins), valtbl)
-            } else if xaAirH2lRefineNarrowsP(origArgs, kmap) != nil {
+            } else if (xaAirH2lRefineNarrowsP(origArgs, kmap)) != nil {
                 return nil
             } else {
                 return "skip"
@@ -1122,9 +1124,9 @@ func xaAirH2lFpEdgeUses(_ args: Any?, _ qs: Any?, _ cands: Any?, _ bad: Any?, _ 
         let a = args.0
         let q = (pairp(qs) ? qs.0 : nil)
         let v = (xaAirVOpTag(a) == "var" ? xaAirVOpArg1(a) : nil)
-        if (v == nil || !(xaSbHasP(v, cands) != nil)) {
+        if (v == nil || !((xaSbHasP(v, cands)) != nil)) {
             return xaAirH2lFpEdgeUses(args.1, (pairp(qs) ? qs.1 : nil), cands, bad, deps)
-        } else if (pairp(q) && xaSbHasP(nth(0, q), cands) != nil) {
+        } else if (pairp(q) && (xaSbHasP(nth(0, q), cands)) != nil) {
             return xaAirH2lFpEdgeUses(args.1, qs.1, cands, bad, xaSbPut(v, (nth(0, q), xaSbGetVal(v, deps)), deps))
         } else {
             return xaAirH2lFpEdgeUses(args.1, (pairp(qs) ? qs.1 : nil), cands, xaSbPut(v, true, bad), deps)
@@ -1189,11 +1191,11 @@ func xaAirH2lFpErPass(_ blocks: Any?, _ b: Any?, _ exitsOnly: Any?, _ er: Any?, 
         let term = xaAirBlkTerm(blk)
         let top = (term == nil ? "" : String(xaAirTermOp(term)))
         let inP = (term != nil &&
-            !(xaSbHasP(bname, er) != nil) &&
+            !((xaSbHasP(bname, er)) != nil) &&
             (xaAirH2lFpExitOpP(top) != nil ||
                 (!(exitsOnly != nil) &&
                     (top == "jump" || top == "br" || top == "switch") &&
-                    xaAirH2lFpAllInP(xaAirH2lFpBlkSuccs(blk), er) != nil)))
+                    (xaAirH2lFpAllInP(xaAirH2lFpBlkSuccs(blk), er)) != nil)))
         return xaAirH2lFpErPass(
             blocks,
             b - 1,
@@ -1220,7 +1222,7 @@ func xaAirH2lFpEr(_ blocks: Any?, _ nb: Any?, _ irefs: Any?, _ er: Any?) -> Any?
 func xaAirH2lFpErReach(_ stk: Any?, _ blocks: Any?, _ bidx: Any?, _ er: Any?, _ seen: Any?) -> Any? {
     if stk == nil {
         return seen
-    } else if (xaSbHasP(stk.0, seen) != nil || !(xaSbHasP(stk.0, er) != nil) || bidx[stk.0] == nil) {
+    } else if ((xaSbHasP(stk.0, seen)) != nil || !((xaSbHasP(stk.0, er)) != nil) || bidx[stk.0] == nil) {
         return xaAirH2lFpErReach(stk.1, blocks, bidx, er, seen)
     } else {
         return xaAirH2lFpErReach(
@@ -1238,7 +1240,7 @@ func xaAirH2lFpErReach(_ stk: Any?, _ blocks: Any?, _ bidx: Any?, _ er: Any?, _ 
 func xaAirH2lFpEvs(_ b: Any?, _ mat: Any?, _ r1: Any?) -> Any? {
     let ms = xaSbGetVal(b, mat)
     let rv = xaSbGetVal(b, r1)
-    if (rv == nil || xaAirH2lFpNameInP(rv, ms) != nil) {
+    if (rv == nil || (xaAirH2lFpNameInP(rv, ms)) != nil) {
         return ms
     } else {
         return (rv, ms)
@@ -1369,9 +1371,9 @@ func xaAirH2lFpAlClash1(_ u: Any?, _ vs: Any?, _ al: Any?, _ cands: Any?, _ ercs
 func xaAirH2lFpResolve(_ xs: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
-    } else if !(xaSbHasP(xs.0, cands) != nil) {
+    } else if !((xaSbHasP(xs.0, cands)) != nil) {
         return xaAirH2lFpResolve(xs.1, cands, ercs, (acc.0, xaSbPut(xs.0, true, acc.1)))
-    } else if xaSbHasP(xs.0, ercs) != nil {
+    } else if (xaSbHasP(xs.0, ercs)) != nil {
         return xaAirH2lFpResolve(xs.1, cands, ercs, acc)
     } else {
         return xaAirH2lFpResolve(xs.1, cands, ercs, (xaSbPut(xs.0, true, acc.0), acc.1))
@@ -1382,7 +1384,7 @@ func xaAirH2lFpResolve(_ xs: Any?, _ cands: Any?, _ ercs: Any?, _ acc: Any?) -> 
 func xaAirH2lFpInter(_ xs: Any?, _ m: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
-    } else if xaSbHasP(xs.0, m) != nil {
+    } else if (xaSbHasP(xs.0, m)) != nil {
         return xaAirH2lFpInter(xs.1, m, (xs.0, acc))
     } else {
         return xaAirH2lFpInter(xs.1, m, acc)
@@ -1404,7 +1406,7 @@ func xaAirH2lFpDropName(_ p: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
 func xaAirH2lFpAncMap(_ ps: Any?, _ rdeps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
-    } else if xaSbHasP(ps.0, acc) != nil {
+    } else if (xaSbHasP(ps.0, acc)) != nil {
         return xaAirH2lFpAncMap(ps.1, rdeps, acc)
     } else {
         return xaAirH2lFpAncMap(ps.1, rdeps, xaSbPut(ps.0, xaAirH2lFpAnc([ps.0], rdeps, [:]), acc))
@@ -1415,7 +1417,7 @@ func xaAirH2lFpAncMap(_ ps: Any?, _ rdeps: Any?, _ acc: Any?) -> Any? {
 func xaAirH2lFpAnc(_ stk: Any?, _ rdeps: Any?, _ seen: Any?) -> Any? {
     if stk == nil {
         return seen
-    } else if xaSbHasP(stk.0, seen) != nil {
+    } else if (xaSbHasP(stk.0, seen)) != nil {
         return xaAirH2lFpAnc(stk.1, rdeps, seen)
     } else {
         return xaAirH2lFpAnc(xaRevPrepend(xaSbGetVal(stk.0, rdeps), stk.1), rdeps, xaSbPut(stk.0, true, seen))
@@ -1463,7 +1465,7 @@ func xaAirH2lFpEdgePairs(_ ps: Any?, _ args: Any?, _ cands: Any?, _ acc: Any?) -
             ps.1,
             args.1,
             cands,
-            ((xaSbHasP(nth(0, ps.0), cands) != nil && xaAirVOpTag(args.0) == "var") ? ((nth(0, ps.0), xaAirVOpArg1(args.0)), acc) : acc)
+            (((xaSbHasP(nth(0, ps.0), cands)) != nil && xaAirVOpTag(args.0) == "var") ? ((nth(0, ps.0), xaAirVOpArg1(args.0)), acc) : acc)
         )
     }
 }
@@ -1484,7 +1486,7 @@ func xaAirH2lFpRdeps(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap:
             ncap,
             mat,
             ({
-                if xaSbHasP(nth(1, e), er) != nil {
+                if (xaSbHasP(nth(1, e), er)) != nil {
                     return xaAirH2lFpRdepsPairs(
                         xaAirH2lFpEdgePairs(xaSbGetVal(nth(1, e), bpm), nth(2, e), cands, nil),
                         ncap,
@@ -1503,7 +1505,7 @@ func xaAirH2lFpRdeps(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap:
 func xaAirH2lFpRdepsPairs(_ prs: Any?, _ ncap: Any?, _ rb: Any?, _ acc: Any?) -> Any? {
     if prs == nil {
         return acc
-    } else if (xaSbHasP(prs.0.1, ncap) != nil && !(xaAirH2lFpNameInP(prs.0.1, rb) != nil)) {
+    } else if ((xaSbHasP(prs.0.1, ncap)) != nil && !((xaAirH2lFpNameInP(prs.0.1, rb)) != nil)) {
         return xaAirH2lFpRdepsPairs(
             prs.1,
             ncap,
@@ -1543,7 +1545,7 @@ func xaAirH2lFpAlPass(_ es: Any?, _ bpm: Any?, _ er: Any?, _ cands: Any?, _ ncap
         return (al, changed)
     } else {
         let tn = nth(1, es.0)
-        let prs = (xaSbHasP(tn, er) != nil ? nil : xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2, es.0), cands, nil))
+        let prs = ((xaSbHasP(tn, er)) != nil ? nil : xaAirH2lFpEdgePairs(xaSbGetVal(tn, bpm), nth(2, es.0), cands, nil))
         let r = xaAirH2lFpAlEdge(prs, prs, ncap, dmap, blkidx[tn], idom, al, nil)
         return xaAirH2lFpAlPass(
             es.1,
@@ -1570,7 +1572,7 @@ func xaAirH2lFpAlEdge(_ ps: Any?, _ prs: Any?, _ ncap: Any?, _ dmap: Any?, _ ti:
         let r1 = xaAirH2lFpAlR1(y, a, prs, ncap, al, changed)
         let am = xaSbGetVal(a, r1.0)
         let zs = ({
-            if !(xaSbHasP(a, ncap) != nil) {
+            if !((xaSbHasP(a, ncap)) != nil) {
                 return nil
             } else if am == nil {
                 return [a]
@@ -1593,7 +1595,7 @@ func xaAirH2lFpAlR1(_ y: Any?, _ a: Any?, _ qs: Any?, _ ncap: Any?, _ al: Any?, 
             if y == qs.0.0 {
                 return nil
             } else if a == a2 {
-                if xaSbHasP(a, ncap) != nil {
+                if (xaSbHasP(a, ncap)) != nil {
                     return xaSbPut(a, true, [:])
                 } else {
                     return nil
@@ -1619,8 +1621,8 @@ func xaAirH2lFpAlR2(_ y: Any?, _ a: Any?, _ zs: Any?, _ prs: Any?, _ dmap: Any?,
             if (d == nil ||
                 ti == nil ||
                 d == ti ||
-                !(xaAirVDomP(d, ti, idom) != nil) ||
-                xaAirH2lFpPairNameP(z, prs) != nil) {
+                !((xaAirVDomP(d, ti, idom)) != nil) ||
+                (xaAirH2lFpPairNameP(z, prs)) != nil) {
                 return nil
             } else if z == a {
                 return xaSbPut(a, true, [:])
@@ -1670,7 +1672,7 @@ func xaAirH2lFpCandBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cands: Any?, _ 
 func xaAirH2lFpCandBlkPs(_ ps: Any?, _ b: Any?, _ inEr: Any?, _ cands: Any?, _ dmap: Any?, _ ercs: Any?) -> Any? {
     if ps == nil {
         return (dmap, ercs)
-    } else if xaSbHasP(nth(0, ps.0), cands) != nil {
+    } else if (xaSbHasP(nth(0, ps.0), cands)) != nil {
         return xaAirH2lFpCandBlkPs(
             ps.1,
             b,
@@ -1773,7 +1775,7 @@ func xaAirH2lFpScanBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ subst: Any?, _ 
             r.1,
             (ret1 != nil ? xaSbPut(rv, true, rets) : rets),
             ((bm == nil || Int64(bm.count) == 0) ? mat : xaSbPut(xaAirBlkName(blk), mapKeys(bm), mat)),
-            ((ret1 != nil && xaSbHasP(rv, cands) != nil) ? xaSbPut(xaAirBlkName(blk), rv, r1) : r1)
+            ((ret1 != nil && (xaSbHasP(rv, cands)) != nil) ? xaSbPut(xaAirBlkName(blk), rv, r1) : r1)
         )
     }
 }
@@ -1805,7 +1807,7 @@ func xaAirH2lFpKeep(_ names: Any?, _ bad: Any?, _ deps: Any?, _ acc: Any?) -> An
             names.1,
             bad,
             deps,
-            (xaSbHasP(names.0, bad) != nil ? acc : xaSbPut(names.0, true, acc))
+            ((xaSbHasP(names.0, bad)) != nil ? acc : xaSbPut(names.0, true, acc))
         )
     }
 }
@@ -1818,7 +1820,7 @@ func xaAirH2lFpPrune(_ names: Any?, _ deps: Any?, _ keep: Any?, _ changed: Any?)
         let v = names.0
         let ds = xaSbGetVal(v, deps)
         let ok = xaAirH2lFpAllInP(ds, keep)
-        if (ok != nil || !(xaSbHasP(v, keep) != nil)) {
+        if (ok != nil || !((xaSbHasP(v, keep)) != nil)) {
             return xaAirH2lFpPrune(names.1, deps, keep, changed)
         } else {
             return xaAirH2lFpPrune(names.1, deps, keep.filter { $0.key != v }, true)
@@ -1830,7 +1832,7 @@ func xaAirH2lFpPrune(_ names: Any?, _ deps: Any?, _ keep: Any?, _ changed: Any?)
 func xaAirH2lFpAllInP(_ xs: Any?, _ m: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xaSbHasP(xs.0, m) != nil {
+    } else if (xaSbHasP(xs.0, m)) != nil {
         return xaAirH2lFpAllInP(xs.1, m)
     } else {
         return nil
@@ -1863,9 +1865,9 @@ func xaAirH2lFpMemoPass(_ names: Any?, _ deps: Any?, _ keep: Any?, _ memo: Any?,
         return (memo, changed)
     } else {
         let v = names.0
-        if (xaSbHasP(v, memo) != nil ||
-            !(xaSbHasP(v, keep) != nil) ||
-            !(xaAirH2lFpAnyInP(xaSbGetVal(v, deps), memo) != nil)) {
+        if ((xaSbHasP(v, memo)) != nil ||
+            !((xaSbHasP(v, keep)) != nil) ||
+            !((xaAirH2lFpAnyInP(xaSbGetVal(v, deps), memo)) != nil)) {
             return xaAirH2lFpMemoPass(names.1, deps, keep, memo, changed)
         } else {
             return xaAirH2lFpMemoPass(names.1, deps, keep, xaSbPut(v, true, memo), true)
@@ -1877,7 +1879,7 @@ func xaAirH2lFpMemoPass(_ names: Any?, _ deps: Any?, _ keep: Any?, _ memo: Any?,
 func xaAirH2lFpAnyInP(_ xs: Any?, _ m: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xaSbHasP(xs.0, m) != nil {
+    } else if (xaSbHasP(xs.0, m)) != nil {
         return true
     } else {
         return xaAirH2lFpAnyInP(xs.1, m)
@@ -1892,7 +1894,7 @@ func xaAirH2lFpOnlyKept(_ names: Any?, _ keep: Any?, _ acc: Any?) -> Any? {
         return xaAirH2lFpOnlyKept(
             names.1,
             keep,
-            (xaSbHasP(names.0, keep) != nil ? xaSbPut(names.0, true, acc) : acc)
+            ((xaSbHasP(names.0, keep)) != nil ? xaSbPut(names.0, true, acc) : acc)
         )
     }
 }
@@ -1935,7 +1937,7 @@ func xaAirH2lFpNames(_ names: Any?, _ memo: Any?, _ conv: Any?, _ seed: Any?, _ 
         return ((conv, seed), st)
     } else {
         let rr = xaAirH2lFreshVal(st)
-        let mr = (xaSbHasP(names.0, memo) != nil ? xaAirH2lFreshVal(rr.1) : (nil, rr.1))
+        let mr = ((xaSbHasP(names.0, memo)) != nil ? xaAirH2lFreshVal(rr.1) : (nil, rr.1))
         return xaAirH2lFpNames(
             names.1,
             memo,
@@ -1976,7 +1978,7 @@ func xaAirH2lFpEdgeArg(_ a: Any?, _ conv: Any?, _ wantMemo: Any?, _ st: Any?) ->
     let uv = xaSbGetVal(v, xaAirH2lStF64map(st))
     if c != nil {
         return ((["var", c.0], (wantMemo != nil ? ["var", c.1] : nil)), st)
-    } else if (uv != nil && xaSbHasP(v, xaAirH2lStElidebox(st)) != nil) {
+    } else if (uv != nil && (xaSbHasP(v, xaAirH2lStElidebox(st))) != nil) {
         if wantMemo != nil {
             let nr = xaAirH2lEmitFresh("val", "h.const", [["imm-nil"]], st)
             return ((["var", uv], ["var", nr.0]), nr.1)
@@ -1999,7 +2001,7 @@ func xaAirH2lFpEdgeArgs(_ args: Any?, _ qs: Any?, _ conv: Any?, _ racc: Any?, _ 
     } else {
         let a = args.0
         let q = (pairp(qs) ? qs.0 : nil)
-        if (pairp(q) && xaSbHasP(nth(0, q), conv) != nil) {
+        if (pairp(q) && (xaSbHasP(nth(0, q), conv)) != nil) {
             let wm = ((xaSbGetVal(nth(0, q), conv)).1) != nil
             let r = xaAirH2lFpEdgeArg(a, conv, wm, st)
             return xaAirH2lFpEdgeArgs(args.1, qs.1, conv, (r.0.0, racc), (wm != nil ? (r.0.1, macc) : macc), r.1)
@@ -2066,7 +2068,7 @@ func xaAirH2lFpClose(_ term: Any?, _ conv: Any?, _ bpm: Any?, _ st: Any?) -> Any
 func xaAirH2lFpMatBlk(_ ps: Any?, _ conv: Any?, _ st: Any?) -> Any? {
     if ps == nil {
         return st
-    } else if xaSbHasP(ps.0, conv) != nil {
+    } else if (xaSbHasP(ps.0, conv)) != nil {
         return xaAirH2lFpMatBlk(ps.1, conv, xaAirH2lFpMatOne(ps.0, xaSbGetVal(ps.0, conv), st))
     } else {
         return xaAirH2lFpMatBlk(ps.1, conv, st)
@@ -2157,7 +2159,7 @@ func xaAirH2lBlksLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?, _ f
 func xaAirH2lFpMatVt(_ ps: Any?, _ subst: Any?, _ valtbl: Any?) -> Any? {
     if ps == nil {
         return valtbl
-    } else if xaSbHasP(ps.0, subst) != nil {
+    } else if (xaSbHasP(ps.0, subst)) != nil {
         return xaAirH2lFpMatVt(
             ps.1,
             subst,
@@ -2340,7 +2342,7 @@ func xaAirH2lVsNegIdx(_ io: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
 /// typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 /// (root = its result, k = its length).
 func xaAirH2lVsDesc(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
-    if !(op == "call.rt" || op == "h.str.len" || stringEqAt(op, 0, "h.vec.") != nil) {
+    if !(op == "call.rt" || op == "h.str.len" || (stringEqAt(op, 0, "h.vec.")) != nil) {
         return nil
     } else {
         let args = xaAirInstArgs(ins)
@@ -2425,11 +2427,11 @@ func xaAirH2lVsDesc(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, _ bl
 
 /// In-place FBIP updates disable vector read reuse, but not length facts or header-subtag checks.
 func xaAirH2lVsFbipP(_ op: Any?, _ args: Any?) -> Any? {
-    return ((Int64(op.count) >= 6 && stringEqAt(op, Int64(op.count) - 6, ".reuse") != nil) ||
+    return ((Int64(op.count) >= 6 && (stringEqAt(op, Int64(op.count) - 6, ".reuse")) != nil) ||
         (op == "call.rt" &&
             pairp(args) &&
             xaAirVOpTag(args.0) == "imm-sym" &&
-            stringEqAt(String(xaAirVOpArg1(args.0)), 0, "rt_fbip_") != nil))
+            (stringEqAt(String(xaAirVOpArg1(args.0)), 0, "rt_fbip_")) != nil))
 }
 
 /// Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads).
@@ -2931,7 +2933,9 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
         let c0 = (Int64(op.count) > 0 ? charCodeAt(op, 0) : 0)
         let d = ({
             if ((c0 == 99 && op == "call.rt") ||
-                (c0 == 104 && Int64(op.count) >= 6 && (stringEqAt(op, 0, "h.vec.") != nil || op == "h.str.len"))) {
+                (c0 == 104 &&
+                    Int64(op.count) >= 6 &&
+                    ((stringEqAt(op, 0, "h.vec.")) != nil || op == "h.str.len"))) {
                 return xaAirH2lVsDesc(op, ins, subst, valtbl, blocks)
             } else {
                 return nil
@@ -2974,7 +2978,7 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                 let nplain = (isConstVec != nil ? xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, plain) : plain)
                 let nvne = ((Int64(vne.count) > 0 && xaAirH2lVsCallClobbersP(ins) != nil) ? [:] : vne)
                 let dr = (Int64(nplain.count) == 0 ? nil : xaAirH2lVsDynVecRoot(ins, subst))
-                let pi = ((dr != nil && xaSbHasP(dr, nplain) != nil) ? xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, acc[4]) : acc[4])
+                let pi = ((dr != nil && (xaSbHasP(dr, nplain)) != nil) ? xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, acc[4]) : acc[4])
                 let nacc = ({
                     if (ct == nil && pi == acc[4]) {
                         return acc
@@ -3016,7 +3020,7 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                     )
                 } else if ((c0 == 104 && (op == "h.vec.ref" || op == "h.str.byte")) || (c0 == 99 && op == "call.rt")) {
                     let vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
-                    let nacc2 = ((vr != nil && xaAirH2lBceInbP(vr.0, vr.1, ml) != nil) ? vecSet(nacc, 1, xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, nacc[1])) : nacc)
+                    let nacc2 = ((vr != nil && (xaAirH2lBceInbP(vr.0, vr.1, ml)) != nil) ? vecSet(nacc, 1, xaSbPut(((isv != nil ? ins[1] : xaAirInstDsts(ins)).0).0, true, nacc[1])) : nacc)
                     return xaAirH2lVsInsts(
                         insts,
                         i + 1,
@@ -3066,7 +3070,7 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                     tag == "A" ||
                     tag == "T" ||
                     tag == "G" ||
-                    (tag == "R" && !(xaAirH2lVsReuseP(tag, root, ml) != nil))) {
+                    (tag == "R" && !((xaAirH2lVsReuseP(tag, root, ml)) != nil))) {
                     return nil
                 } else if (xaSbGetVal(key, avail)) != nil {
                     return xaSbGetVal(key, avail)
@@ -3077,7 +3081,7 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                 }
             }())
             let lenof = (kt == nil ? acc[2] : xaSbPut(dst, (root, kt), acc[2]))
-            let pi = ((!(tag == "V") && xaSbHasP(root, plain) != nil) ? xaSbPut(dst, true, acc[4]) : acc[4])
+            let pi = ((!(tag == "V") && (xaSbHasP(root, plain)) != nil) ? xaSbPut(dst, true, acc[4]) : acc[4])
             if tag == "V" {
                 let vargs = xaAirInstArgs(ins)
                 let ev = ((cseOk != nil && k <= 12) ? xaAirH2lVsVnArgs(vargs, subst, acc[0], nil) : nil)
@@ -3177,7 +3181,7 @@ func xaAirH2lVsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtb
                     blocks,
                     dataMap,
                     cseOk,
-                    ((cseOk != nil && xaAirH2lVsReuseP(tag, root, ml) != nil) ? xaSbPut(key, dst, avail) : avail),
+                    ((cseOk != nil && (xaAirH2lVsReuseP(tag, root, ml)) != nil) ? xaSbPut(key, dst, avail) : avail),
                     xaAirH2lVsRaise((tag == "A" ? akey : root), k + 1, ml),
                     plain,
                     vne,
@@ -3203,7 +3207,7 @@ func xaAirH2lBceMemP(_ s: Any?, _ xs: Any?) -> Any? {
 func xaAirH2lBceAnyMemP(_ xs: Any?, _ ys: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xaAirH2lBceMemP(xs.0, ys) != nil {
+    } else if (xaAirH2lBceMemP(xs.0, ys)) != nil {
         return true
     } else {
         return xaAirH2lBceAnyMemP(xs.1, ys)
@@ -3214,7 +3218,7 @@ func xaAirH2lBceAnyMemP(_ xs: Any?, _ ys: Any?) -> Any? {
 func xaAirH2lBceUnion(_ xs: Any?, _ ys: Any?) -> Any? {
     if ys == nil {
         return xs
-    } else if xaAirH2lBceMemP(ys.0, xs) != nil {
+    } else if (xaAirH2lBceMemP(ys.0, xs)) != nil {
         return xaAirH2lBceUnion(xs, ys.1)
     } else {
         return xaAirH2lBceUnion((ys.0, xs), ys.1)
@@ -3277,7 +3281,7 @@ func xaAirH2lBceMinlen(_ r: Any?, _ ml: Any?) -> Any? {
 /// Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 func xaAirH2lBceAddUb(_ i: Any?, _ r: Any?, _ ml: Any?) -> Any? {
     let cur = xaSbGetVal("B|" + i, ml)
-    let ml1 = (xaAirH2lBceMemP(r, cur) != nil ? ml : xaSbPut("B|" + i, (r, cur), ml))
+    let ml1 = ((xaAirH2lBceMemP(r, cur)) != nil ? ml : xaSbPut("B|" + i, (r, cur), ml))
     return xaAirLinUbClosure(i, r, ml1)
 }
 
@@ -3448,8 +3452,8 @@ func xaAirH2lBceAddFact(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, 
             k >= 0 &&
             k <= 1024 &&
             xr != nil &&
-            xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml) != nil &&
-            xaAirH2lBceBoundedP(xr, ml) != nil) {
+            (xaAirH2lBceGe0P(x, subst, valtbl, blocks, ml)) != nil &&
+            (xaAirH2lBceBoundedP(xr, ml)) != nil) {
             return xaAirH2lBceAddGe0(dsts.0.0, ml)
         } else {
             return ml
@@ -3497,10 +3501,10 @@ func xaAirH2lBceInbP(_ r: Any?, _ i: Any?, _ ml: Any?) -> Any? {
         ({
             let bi = xaSbGetVal("B|" + i, ml)
             let cls = xaAirH2lBceClass(r, ml)
-            return (xaAirH2lBceAnyMemP(bi, cls) != nil ||
+            return ((xaAirH2lBceAnyMemP(bi, cls)) != nil ||
                 (pairp(bi) &&
                     (xaSbGetVal(" lin?|" + r, ml)) != nil &&
-                    xaAirLinBfs(bi, nil, cls, ml, [:], 32) != nil) ||
+                    (xaAirLinBfs(bi, nil, cls, ml, [:], 32)) != nil) ||
                 ({
                     let k = xaSbGetVal("K|" + i, ml)
                     let m = xaAirH2lBceMinlen(r, ml)
@@ -3521,7 +3525,7 @@ func xaAirH2lBceInst(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?, _ b
         xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
     )
     let vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks)
-    if (vr != nil && xaAirH2lBceInbP(vr.0, vr.1, ml1) != nil) {
+    if (vr != nil && (xaAirH2lBceInbP(vr.0, vr.1, ml1)) != nil) {
         return (ml1, vecSet(acc, 1, xaSbPut(xaAirInstDsts(ins).0.0, true, acc[1])))
     } else {
         return (ml1, acc)
@@ -3561,10 +3565,10 @@ func xaAirH2lBceInductParams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ preds: Any?
         let p = ps.0
         let pn = xaAirVParamName(p)
         let vp = (pn != nil && String(xaAirVParamType(p)) == "val")
-        let r = ((!(vp != nil) || xaSbHasP(pn, deny) != nil) ? (nil, nil) : xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, nil))
+        let r = ((!(vp != nil) || (xaSbHasP(pn, deny)) != nil) ? (nil, nil) : xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, nil))
         let ml1 = (r.0 != nil ? xaAirH2lBceAddGe0(pn, ml) : ml)
         let obl1 = (r.0 != nil ? xaAppendFast(r.1, obl) : obl)
-        let lr = ((!(vp != nil) || xaSbHasP("L|" + pn, deny) != nil) ? (ml1, obl1) : xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml1, obl1))
+        let lr = ((!(vp != nil) || (xaSbHasP("L|" + pn, deny)) != nil) ? (ml1, obl1) : xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml1, obl1))
         return xaAirH2lBceInductParams(
             ps.1,
             j + 1,
@@ -3610,12 +3614,12 @@ func xaAirH2lBceInductArgs(_ eds: Any?, _ j: Any?, _ pn: Any?, _ pend: Any?, _ s
         if a == nil {
             return (nil, nil)
         } else if pend != nil {
-            if xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1, pend)) != nil {
+            if (xaAirH2lBceGe0P(a, subst, valtbl, blocks, nth(1, pend))) != nil {
                 return xaAirH2lBceInductArgs(eds.1, j, pn, pend, subst, valtbl, blocks, acc)
             } else {
                 return (nil, nil)
             }
-        } else if xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks) != nil {
+        } else if (xaAirH2lBceBackArgP(a, pn, subst, valtbl, blocks)) != nil {
             return xaAirH2lBceInductArgs(eds.1, j, pn, pend, subst, valtbl, blocks, ([ed.0, pn, a], acc))
         } else {
             return (nil, nil)
@@ -3869,7 +3873,7 @@ private func xaAirLinPutGe(_ p: Any?, _ q: Any?, _ ml: Any?) -> Any? {
     } else {
         let k = " lin:" + q
         let cur = xaSbGetVal(k, ml)
-        let ml1 = ((xaAirH2lBceMemP(p, cur) != nil || xaListLen(cur) >= 16) ? ml : xaSbPut(k, (p, cur), ml))
+        let ml1 = (((xaAirH2lBceMemP(p, cur)) != nil || xaListLen(cur) >= 16) ? ml : xaSbPut(k, (p, cur), ml))
         return xaSbPut(" lin?|" + p, true, xaSbPut(" lin?|" + q, true, ml1))
     }
 }
@@ -3971,13 +3975,13 @@ private func xaAirLinBfs(_ stk: Any?, _ i: Any?, _ targets: Any?, _ ml: Any?, _ 
     } else {
         let x = stk.0
         let rem = stk.1
-        if xaSbHasP(x, seen) != nil {
+        if (xaSbHasP(x, seen)) != nil {
             return xaAirLinBfs(rem, i, targets, ml, seen, steps)
-        } else if (i == nil && xaAirH2lBceMemP(x, targets) != nil) {
+        } else if (i == nil && (xaAirH2lBceMemP(x, targets)) != nil) {
             return true
         } else {
             let cur = (i == nil ? nil : xaSbGetVal("B|" + i, ml))
-            let ml1 = ((i == nil || xaAirH2lBceMemP(x, cur) != nil || xaListLen(cur) >= 32) ? ml : xaSbPut("B|" + i, (x, cur), ml))
+            let ml1 = ((i == nil || (xaAirH2lBceMemP(x, cur)) != nil || xaListLen(cur) >= 32) ? ml : xaSbPut("B|" + i, (x, cur), ml))
             let s1 = xaAppendFast(xaAirH2lBceClass(x, ml1), xaAppendFast(xaSbGetVal(" lin:" + x, ml1), rem))
             return xaAirLinBfs(s1, i, targets, ml1, xaSbPut(x, true, seen), steps - 1)
         }
@@ -4121,7 +4125,7 @@ func xaAirH2lBceLenExact(_ kt: Any?, _ root: Any?, _ ins: Any?, _ valtbl: Any?, 
         return xaAirH2lVsExactAnyKind(root, ml)
     } else if (xaAirH2lVsExactGet(root, kt, ml)) != nil {
         return xaAirH2lVsExactGet(root, kt, ml)
-    } else if xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks) != nil {
+    } else if (xaAirH2lBceKindProvenP(xaAirH2lBceKtKind(kt), ins, valtbl, blocks)) != nil {
         return xaAirH2lVsExactAnyKind(root, ml)
     } else {
         return nil
@@ -4154,7 +4158,7 @@ func xaAirH2lBceKindProvenP(_ k: Any?, _ ins: Any?, _ valtbl: Any?, _ blocks: An
     let kf = ["kind", k]
     if vn == nil {
         return nil
-    } else if xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl)) != nil {
+    } else if (xaAirH2lBceMemFactP(kf, xaAirVValFacts(vn, valtbl))) != nil {
         return true
     } else {
         let d = xaAirH2lVsDefInst(vn, valtbl, blocks)
@@ -4217,7 +4221,7 @@ func xaAirH2lVsFwdEdgeP(_ ps: Any?, _ d: Any?, _ b: Any?, _ idom: Any?, _ seenD:
         } else {
             return xaAirH2lVsFwdEdgeP(ps.1, d, b, idom, true)
         }
-    } else if xaAirH2lVsDomBelowP(ps.0, b, d, idom, 100000) != nil {
+    } else if (xaAirH2lVsDomBelowP(ps.0, b, d, idom, 100000)) != nil {
         return xaAirH2lVsFwdEdgeP(ps.1, d, b, idom, seenD)
     } else {
         return nil
@@ -4238,7 +4242,7 @@ func xaAirH2lVsWalk(_ rpo: Any?, _ blocks: Any?, _ idom: Any?, _ predsM: Any?, _
         let ml0 = (base == nil ? [:] : nth(1, base))
         let plain0 = (base == nil ? [:] : nth(2, base))
         let ps = (base == nil ? nil : xaSbGetVal(b, predsM))
-        let singleP = (pairp(ps) && xaAirH2lVsFwdEdgeP(ps, d, b, idom, nil) != nil)
+        let singleP = (pairp(ps) && (xaAirH2lVsFwdEdgeP(ps, d, b, idom, nil)) != nil)
         let ml1 = (singleP != nil ? xaAirH2lVsEdgeFact(d, b, blocks, subst, valtbl, acc[2], ml0) : ml0)
         let mlp = xaAirH2lBceParamFacts(xaAirBlkParams(blocks[b]), nil, ml1)
         let ir = (b == 0 ? (mlp, obl) : xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, mlp, obl))
@@ -4334,7 +4338,7 @@ func xaAirH2lVsAnalyze(_ fn: Any?, _ subst: Any?, _ valtbl: Any?, _ dataMap: Any
 /// True when vector read `dst` operates on a value proven to be a plain subtag-104 boxed vector.
 func xaAirH2lVsPlainP(_ dst: Any?, _ st: Any?) -> Any? {
     let vs = xaAirH2lStVs(st)
-    return (vs != nil && dst != nil && xaSbHasP(dst, vs[8]) != nil)
+    return (vs != nil && dst != nil && (xaSbHasP(dst, vs[8])) != nil)
 }
 
 /// Published header subtag of vector root `v-op` visible in the current block, or nil.
@@ -4387,7 +4391,7 @@ func xaAirH2lVsNegk(_ dst: Any?, _ st: Any?) -> Any? {
 /// True when element read `dst` was proven in bounds of the plain-vector length.
 func xaAirH2lVsInbP(_ dst: Any?, _ st: Any?) -> Any? {
     let vs = xaAirH2lStVs(st)
-    return (vs != nil && dst != nil && xaSbHasP(dst, vs[1]) != nil)
+    return (vs != nil && dst != nil && (xaSbHasP(dst, vs[1])) != nil)
 }
 
 /// Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
@@ -4465,7 +4469,7 @@ func xaAirH2lFuseCand(_ blk: Any?, _ blkidx: Any?, _ emap: Any?, _ irefs: Any?) 
                 return (pairp(edges) && edges.1 == nil)
             }()) &&
             (xaSbGetVal(nth(1, tref), irefs)) == nil &&
-            xaSbHasP(nth(1, tref), blkidx) != nil) {
+            (xaSbHasP(nth(1, tref), blkidx)) != nil) {
             return [
                 xaAirVOpArg1(cop),
                 nth(1, iargs),
@@ -4537,7 +4541,7 @@ func xaAirH2lFuseCountOps(_ ops: Any?, _ cset: Any?, _ acc: Any?) -> Any? {
             return xaAirH2lFuseCountOps(
                 ops.1,
                 cset,
-                (xaSbHasP(nm, cset) != nil ? xaSbPut(nm, 1 + ((xaSbHasP(nm, acc) != nil ? xaSbGetVal(nm, acc) : 0)), acc) : acc)
+                ((xaSbHasP(nm, cset)) != nil ? xaSbPut(nm, 1 + (((xaSbHasP(nm, acc)) != nil ? xaSbGetVal(nm, acc) : 0)), acc) : acc)
             )
         } else if o.0 == "blk-ref" {
             return xaAirH2lFuseCountOps(xaAppendFast(nth(2, o), ops.1), cset, acc)
@@ -4675,7 +4679,7 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
     }())
     let hasReg = nth(1, meta)
     let hasF64 = nth(4, sr)
-    let hasClaim = (nth(5, sr) != nil || xaAirWproofTbl(dataMap) != nil)
+    let hasClaim = ((nth(5, sr)) != nil || xaAirWproofTbl(dataMap) != nil)
     let vsr = ((hasReg != nil || Int64(escan.1.count) > 0) ? nil : xaAirH2lVsAnalyze(fn, sr.0, valtbl, dataMap, nth(2, meta)))
     let subst0 = (vsr == nil ? sr.0 : xaAirH2lVsMergeSubst(mapKeys(vsr.0), vsr.0, sr.0))
     let em0 = [:]
@@ -4685,9 +4689,9 @@ func xaAirH2lFnCore(_ fn: Any?, _ fnBase: Any?, _ dataMap: Any?) -> Any? {
     let bpm = nth(2, fsel)
     let pbox = nth(2, finfo)
     let elideM = ((nth(1, finfo)) == nil ? em0 : xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4, fsel)))
-    let o2P = (xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt") != nil &&
-        !(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact") != nil))
-    let uvals0 = (nth(6, sr) != nil ? xaAirH2lReserveParams(fparams, valtbl) : nil)
+    let o2P = ((xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")) != nil &&
+        !((xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != nil))
+    let uvals0 = ((nth(6, sr)) != nil ? xaAirH2lReserveParams(fparams, valtbl) : nil)
     let st0a = xaAirH2lStSetO2(
         xaAirH2lStSetElidebox(
             xaAirH2lStSetKinds(xaAirH2lMkSt(uvals0, blkidx, subst0), kmap1, dataMap),

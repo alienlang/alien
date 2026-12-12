@@ -788,14 +788,14 @@ fn xal_validate_out_path(out_path: Val, inputs: Val) -> Val {
     }
 }
 
-/// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split).
 // local
 fn xal_source_paths(srcs: Val, acc: Val) -> Val {
     if srcs.is_none() {
         reverse(acc)
     } else {
         let s = head(srcs);
-        let c = bytes_find_byte(s, 0, 58);
+        let c = xal_as_rfind_byte(s, al_wrap((s.len() - 1)), 58);
         let p = if (c > 0) {
             (&s[0..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {

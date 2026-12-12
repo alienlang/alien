@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4200,6 +4200,19 @@ fn xav_a64_disc_pick_reg(ca: XaiIntIntMap, cb: XaiIntIntMap, r: i64, want_a: boo
     }
 }
 
+/// Remove all discriminant-correlation keys (`100..104`) from `consts` map `c`.
+pub fn xav_a64_del_disc_consts(c: XaiIntIntMap) -> XaiIntIntMap {
+    let c0 = (if c.contains_key(100) { map_del(c, 100) } else { c });
+    let c1 = (if c0.contains_key(101) { map_del(c0, 101) } else { c0 });
+    let c2 = (if c1.contains_key(102) { map_del(c1, 102) } else { c1 });
+    let c3 = (if c2.contains_key(103) { map_del(c2, 103) } else { c2 });
+    if c3.contains_key(104) {
+        map_del(c3, 104)
+    } else {
+        c3
+    }
+}
+
 /// Record or preserve diamond discriminant correlation `(100 -> k-err, 101 -> tgt, 102 -> dreg, optional 103 -> sw)` in
 /// `consts`: `tgt < 0` or `sw < 0` names a unique `eslots` word and `tgt > 0` names a 30-bit GPR `sa-m` mask whose taint
 /// holds only when `dreg == k-err`.
@@ -4207,90 +4220,15 @@ pub fn xav_a64_merge_disc_consts(c0: XaiIntIntMap, ca: XaiIntIntMap, cb: XaiIntI
     if ((ca.len() == 0) && (cb.len() == 0)) {
         c0
     } else {
-        let c1a = if c0.contains_key(100) {
-            map_del(map_del((if c0.contains_key(102) { map_del(c0, 102) } else { c0 }), 100), 101)
-        } else {
-            c0
-        };
-        let c1 = (if c1a.contains_key(103) { map_del(c1a, 103) } else { c1a });
+        let c1 = xav_a64_del_disc_consts(c0);
         let sa_a = ((saa & 1073741823) | (saa >> 30));
         let sa_b = ((sab & 1073741823) | (sab >> 30));
-        if (ca.contains_key(100) &&
-            ca.contains_key(101) &&
-            al_truthy(&({
-                let k = ca.get(100);
-                let w = ca.get(101);
-                let dr = al_map_get_or(ca, 102, 0);
-                let hbd = (if cb.contains_key(dr) { xav_a64_k48_p(cb.get(dr)) } else { None });
-                if (cb.contains_key(100) &&
-                        cb.contains_key(101) &&
-                        (cb.get(100) == k) &&
-                        (cb.get(101) == w) &&
-                        (al_map_get_or(cb, 102, 0) == dr)) {
-                    true
-                } else {
-                    al_or(
-                        (if (w < 0) { ((al_map_get_or(eb, w, 0) & 18) == 0) } else { ((sa_b & w) == 0) }),
-                        || (if al_truthy(&(hbd)) { (cb.get(dr) == k) } else { None })
-                    )
-                }
-            }))) {
-            let k = ca.get(100);
-            let dr = al_map_get_or(ca, 102, 0);
-            let m = map_put(map_put(map_put(c1, 100, k), 101, ca.get(101)), 102, dr);
-            if (ca.contains_key(103) &&
-                al_truthy(&({
-                    let sw = ca.get(103);
-                    if (cb.contains_key(103) && (cb.get(103) == sw)) {
-                        true
-                    } else {
-                        if ((al_map_get_or(eb, sw, 0) & 18) == 0) {
-                            true
-                        } else {
-                            if cb.contains_key(dr) {
-                                (if al_truthy(&(xav_a64_k48_p(cb.get(dr)))) { (cb.get(dr) == k) } else { None })
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                }))) {
-                map_put(m, 103, ca.get(103))
-            } else {
-                m
-            }
-        } else if (cb.contains_key(100) &&
-            cb.contains_key(101) &&
-            al_truthy(&({
-                let k = cb.get(100);
-                let w = cb.get(101);
-                let dr = al_map_get_or(cb, 102, 0);
-                let had = (if ca.contains_key(dr) { xav_a64_k48_p(ca.get(dr)) } else { None });
-                al_or(
-                    (if (w < 0) { ((al_map_get_or(ea, w, 0) & 18) == 0) } else { ((sa_a & w) == 0) }),
-                    || (if al_truthy(&(had)) { (ca.get(dr) == k) } else { None })
-                )
-            }))) {
-            let k = cb.get(100);
-            let dr = al_map_get_or(cb, 102, 0);
-            let m = map_put(map_put(map_put(c1, 100, k), 101, cb.get(101)), 102, dr);
-            if (cb.contains_key(103) &&
-                al_truthy(&({
-                    let sw = cb.get(103);
-                    if ((al_map_get_or(ea, sw, 0) & 18) == 0) {
-                        true
-                    } else {
-                        if ca.contains_key(dr) {
-                            (if al_truthy(&(xav_a64_k48_p(ca.get(dr)))) { (ca.get(dr) == k) } else { None })
-                        } else {
-                            None
-                        }
-                    }
-                }))) {
-                map_put(m, 103, cb.get(103))
-            } else {
-                m
-            }
+        let ka = xav_a64_merge_disc_keep(c1, ca, cb, eb, sa_b);
+        let kb = (if ka.is_none() { xav_a64_merge_disc_keep(c1, cb, ca, ea, sa_a) } else { None });
+        if (!ka.is_none()) {
+            ka
+        } else if (!kb.is_none()) {
+            kb
         } else {
             let wa = xav_a64_disc_uniq_slot(ea, eb);
             let wb = xav_a64_disc_uniq_slot(eb, ea);
@@ -4325,130 +4263,133 @@ pub fn xav_a64_merge_disc_consts(c0: XaiIntIntMap, ca: XaiIntIntMap, cb: XaiIntI
     }
 }
 
-/// Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw)` in `consts` when `dreg` is written, a tracked GPR in
-/// `tgt > 0` is written (preserving `mov-rr`/`csel` aliases and recording frame spills into `103`), or `sp`/a store
-/// invalidates `tgt < 0` or `103`.
+/// Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw, 104 -> dmask)` in `consts` when all discriminant copies
+/// are written (tracking `mov-rr` copies of `dreg` in `104`), a tracked GPR in `tgt > 0` is written (preserving `mov-rr`/
+/// `csel` aliases and recording frame spills into `103`), or `sp`/a store invalidates `tgt < 0` or `103`.
 pub fn xav_a64_inval_disc_consts(c: XaiIntIntMap, ins: Vec<Val>, st: Vec<Val>, wmask: i64, nsp: i64) -> XaiIntIntMap {
     let w = c.get(101);
     let dr = al_map_get_or(c, 102, 0);
-    let drb = xav_bit(dr);
+    let dm0 = al_map_get_or(c, 104, xav_bit(dr));
     let op = head(ins);
-    let c1 = if (c.contains_key(103) &&
-            al_truthy(&({
-                let sw = c.get(103);
-                if (nsp > sw) {
-                    true
-                } else {
-                    {
-                        let (is_st, base, lo, hi) = xav_a64_store_span(ins);
-                        if al_truthy(&(is_st)) {
-                            {
-                                let (is_stk, boff) = xav_a64_stk_base_off(base, st);
-                                if al_truthy(&(is_stk)) {
-                                    ((al_wrap((boff + lo)) < al_wrap((sw + 8))) && (al_wrap((boff + hi)) > sw))
-                                } else {
-                                    None
+    let mv_ok = if al_eq(op, sym("mov-rr")) {
+        if al_truthy(&(fixnump(xav_i1(ins)))) {
+            if al_truthy(&(fixnump(xav_i2(ins)))) {
+                ((xav_i1(ins) >= 0) && ((xav_i1(ins) < 30) && ((xav_i2(ins) >= 0) && (xav_i2(ins) < 30))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let dm = if (al_truthy(&(mv_ok)) && (!((dm0 & xav_bit(xav_i2(ins))) == 0))) {
+        (dm0 | xav_bit(xav_i1(ins)))
+    } else {
+        (dm0 & (wmask ^ 1073741823))
+    };
+    if (dm == 0) {
+        xav_a64_del_disc_consts(c)
+    } else {
+        let dr1 = (if (!((dm & xav_bit(dr)) == 0)) { dr } else { xav_a64_first_bit(dm, 0) });
+        let c0a = (if (dr1 == dr) { c } else { map_put(c, 102, dr1) });
+        let c0 = (if (!(dm == xav_bit(dr1))) { map_put(c0a, 104, dm) } else { (if c0a.contains_key(104) { map_del(c0a, 104) } else { c0a }) });
+        let c1 = if (c0.contains_key(103) &&
+                al_truthy(&({
+                    let sw = c0.get(103);
+                    if (nsp > sw) {
+                        true
+                    } else {
+                        {
+                            let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+                            if al_truthy(&(is_st)) {
+                                {
+                                    let (is_stk, boff) = xav_a64_stk_base_off(base, st);
+                                    if al_truthy(&(is_stk)) {
+                                        ((al_wrap((boff + lo)) < al_wrap((sw + 8))) && (al_wrap((boff + hi)) > sw))
+                                    } else {
+                                        None
+                                    }
                                 }
+                            } else {
+                                None
                             }
+                        }
+                    }
+                }))) {
+            map_del(c0, 103)
+        } else {
+            c0
+        };
+        let c2 = if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+                (w > 0) &&
+                al_truthy(&(al_at(st, 1))) &&
+                (xav_i2(ins) == 29) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (xav_i3(ins) < 0) &&
+                al_truthy(&(fixnump(xav_i1(ins)))) &&
+                (xav_i1(ins) >= 0) &&
+                (xav_i1(ins) < 30) &&
+                (!((w & xav_bit(xav_i1(ins))) == 0))) {
+            map_put(c1, 103, al_wrap((al_at(st, 3) + xav_i3(ins))))
+        } else {
+            c1
+        };
+        if (al_truthy(&(mv_ok)) && (w > 0) && (!((w & xav_bit(xav_i2(ins))) == 0))) {
+            map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
+        } else if (al_eq(op, sym("csel")) &&
+            (w > 0) &&
+            al_truthy(&(fixnump(xav_i1(ins)))) &&
+            al_truthy(&(fixnump(xav_i2(ins)))) &&
+            al_truthy(&(fixnump(xav_i3(ins)))) &&
+            (xav_i1(ins) >= 0) &&
+            (xav_i1(ins) < 30) &&
+            (xav_i2(ins) >= 0) &&
+            (xav_i2(ins) < 30) &&
+            (xav_i3(ins) >= 0) &&
+            (xav_i3(ins) < 30) &&
+            al_truthy(&({
+                let sa = ((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30));
+                (
+                    ((!((w & xav_bit(xav_i2(ins))) == 0)) && ((sa & xav_bit(xav_i3(ins))) == 0)) ||
+                    ((!((w & xav_bit(xav_i3(ins))) == 0)) && ((sa & xav_bit(xav_i2(ins))) == 0))
+                )
+            }))) {
+            map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
+        } else if (w > 0) {
+            if ((wmask & w) == 0) {
+                c2
+            } else {
+                let nw = (w & (wmask ^ 1073741823));
+                if (nw > 0) {
+                    map_put(c2, 101, nw)
+                } else if c2.contains_key(103) {
+                    map_put(map_del(c2, 103), 101, c2.get(103))
+                } else {
+                    xav_a64_del_disc_consts(c2)
+                }
+            }
+        } else if ((nsp > w) ||
+            al_truthy(&({
+                let (is_st, base, lo, hi) = xav_a64_store_span(ins);
+                if al_truthy(&(is_st)) {
+                    {
+                        let (is_stk, boff) = xav_a64_stk_base_off(base, st);
+                        if al_truthy(&(is_stk)) {
+                            ((al_wrap((boff + lo)) < al_wrap((w + 8))) && (al_wrap((boff + hi)) > w))
                         } else {
                             None
                         }
                     }
+                } else {
+                    None
                 }
             }))) {
-        map_del(c, 103)
-    } else {
-        c
-    };
-    let c2 = if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
-            (w > 0) &&
-            al_truthy(&(al_at(st, 1))) &&
-            (xav_i2(ins) == 29) &&
-            al_truthy(&(fixnump(xav_i3(ins)))) &&
-            (xav_i3(ins) < 0) &&
-            al_truthy(&(fixnump(xav_i1(ins)))) &&
-            (xav_i1(ins) >= 0) &&
-            (xav_i1(ins) < 30) &&
-            (!((w & xav_bit(xav_i1(ins))) == 0))) {
-        map_put(c1, 103, al_wrap((al_at(st, 3) + xav_i3(ins))))
-    } else {
-        c1
-    };
-    if (al_eq(op, sym("mov-rr")) &&
-        (w > 0) &&
-        ((wmask & drb) == 0) &&
-        al_truthy(&(fixnump(xav_i1(ins)))) &&
-        al_truthy(&(fixnump(xav_i2(ins)))) &&
-        (xav_i1(ins) >= 0) &&
-        (xav_i1(ins) < 30) &&
-        (xav_i2(ins) >= 0) &&
-        (xav_i2(ins) < 30) &&
-        (!((w & xav_bit(xav_i2(ins))) == 0))) {
-        map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
-    } else if (al_eq(op, sym("csel")) &&
-        (w > 0) &&
-        ((wmask & drb) == 0) &&
-        al_truthy(&(fixnump(xav_i1(ins)))) &&
-        al_truthy(&(fixnump(xav_i2(ins)))) &&
-        al_truthy(&(fixnump(xav_i3(ins)))) &&
-        (xav_i1(ins) >= 0) &&
-        (xav_i1(ins) < 30) &&
-        (xav_i2(ins) >= 0) &&
-        (xav_i2(ins) < 30) &&
-        (xav_i3(ins) >= 0) &&
-        (xav_i3(ins) < 30) &&
-        al_truthy(&({
-            let sa = ((al_at(st, 25) & 1073741823) | (al_at(st, 25) >> 30));
-            (
-                ((!((w & xav_bit(xav_i2(ins))) == 0)) && ((sa & xav_bit(xav_i3(ins))) == 0)) ||
-                ((!((w & xav_bit(xav_i3(ins))) == 0)) && ((sa & xav_bit(xav_i2(ins))) == 0))
-            )
-        }))) {
-        map_put(c2, 101, (w | xav_bit(xav_i1(ins))))
-    } else if (!((wmask & drb) == 0)) {
-        let d0 = map_del(map_del((if c2.contains_key(102) { map_del(c2, 102) } else { c2 }), 100), 101);
-        if d0.contains_key(103) {
-            map_del(d0, 103)
+            xav_a64_del_disc_consts(c2)
         } else {
-            d0
-        }
-    } else if (w > 0) {
-        if ((wmask & w) == 0) {
             c2
-        } else {
-            let nw = (w & (wmask ^ 1073741823));
-            if (nw > 0) {
-                map_put(c2, 101, nw)
-            } else if c2.contains_key(103) {
-                map_put(map_del(c2, 103), 101, c2.get(103))
-            } else {
-                map_del(map_del((if c2.contains_key(102) { map_del(c2, 102) } else { c2 }), 100), 101)
-            }
         }
-    } else if ((nsp > w) ||
-        al_truthy(&({
-            let (is_st, base, lo, hi) = xav_a64_store_span(ins);
-            if al_truthy(&(is_st)) {
-                {
-                    let (is_stk, boff) = xav_a64_stk_base_off(base, st);
-                    if al_truthy(&(is_stk)) {
-                        ((al_wrap((boff + lo)) < al_wrap((w + 8))) && (al_wrap((boff + hi)) > w))
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        }))) {
-        let d0 = map_del(map_del((if c2.contains_key(102) { map_del(c2, 102) } else { c2 }), 100), 101);
-        if d0.contains_key(103) {
-            map_del(d0, 103)
-        } else {
-            d0
-        }
-    } else {
-        c2
     }
 }
 
@@ -4569,20 +4510,39 @@ pub fn xav_a64_sa_disc_clear(imap: Vec<Val>, s: i64, i0: i64, st: Vec<Val>, sums
             let a = xav_i1(ins1);
             let b = xav_i2(ins1);
             let consts = al_at(st, 13);
-            let dr = if (consts.contains_key(100) && consts.contains_key(101)) {
-                al_map_get_or(consts, 102, 0)
+            let dm_dr = if (consts.contains_key(100) && consts.contains_key(101)) {
+                al_map_get_or(consts, 104, xav_bit(al_map_get_or(consts, 102, 0)))
             } else {
                 0
             };
-            let rc = (if (a == dr) { b } else { (if (b == dr) { a } else { (if (a == 0) { b } else { (if (b == 0) { a } else { -1 }) }) }) });
+            let a_dr = if al_truthy(&(fixnump(a))) {
+                ((a >= 0) && ((a < 30) && (!((dm_dr & xav_bit(a)) == 0))))
+            } else {
+                None
+            };
+            let b_dr = if al_truthy(&(fixnump(b))) {
+                ((b >= 0) && ((b < 30) && (!((dm_dr & xav_bit(b)) == 0))))
+            } else {
+                None
+            };
+            let rc = (if al_truthy(&(a_dr)) { b } else { (if al_truthy(&(b_dr)) { a } else { (if (a == 0) { b } else { (if (b == 0) { a } else { -1 }) }) }) });
             if ((rc < 0) || (!consts.contains_key(rc)) || (!al_truthy(&(xav_a64_k48_p(consts.get(rc)))))) {
                 (0, 0)
             } else {
                 let k_test = consts.get(rc);
-                let from_c = (
-                    consts.contains_key(100) &&
-                    (consts.contains_key(101) && (((a == dr) || (b == dr)) && (!(consts.get(100) == k_test))))
-                );
+                let from_c = if consts.contains_key(100) {
+                    if consts.contains_key(101) {
+                        if al_truthy(&((if al_truthy(&(a_dr)) { a_dr } else { b_dr }))) {
+                            (!(consts.get(100) == k_test))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let t1 = (if al_truthy(&(from_c)) { consts.get(101) } else { 0 });
                 let rm0 = (if (al_truthy(&(from_c)) && (t1 > 0)) { t1 } else { 0 });
                 let so0 = (if (al_truthy(&(from_c)) && (t1 < 0)) { t1 } else { (if (al_truthy(&(from_c)) && consts.contains_key(103)) { consts.get(103) } else { 0 }) });
@@ -4697,13 +4657,15 @@ pub fn xav_a64_step_consts_extra(op: Symbol, ins: Vec<Val>, st: Vec<Val>, ctx: V
         } else if (stringp(xav_i1(ins)) && (!((csa & 2199023255552) == 0))) {
             let sv = al_map_get_or(al_at(al_at(ctx, 9), 0), xav_i1(ins), None);
             if (vecp(sv) && (sv.len() >= 7) && al_truthy(&(xav_a64_k48_p(al_at(sv, 6))))) {
-                map_put(map_put(nconsts1, 100, al_at(sv, 6)), 101, 2)
+                map_put(map_put(xav_a64_del_disc_consts(nconsts1), 100, al_at(sv, 6)), 101, 2)
             } else {
                 nconsts1
             }
         } else {
             nconsts1
         }
+    } else if __xar_case_k == sym("csel") {
+        xav_a64_csel_disc_consts(ins, st, ctx, nconsts1, idx)
     } else if __xar_case_k == sym("cset") {
         let d = xav_i1(ins);
         let cc = xav_i2(ins);
@@ -5508,7 +5470,11 @@ fn xav_a64_sa_x1d_keep(k: i64, rm: i64, dr: i64, g_oth: i64, h0_oth: bool, x0_ot
     if al_truthy(&(if (dr == 0) {
         (if al_truthy(&(h0_oth)) { (x0_oth == k) } else { None })
     } else {
-        (if al_truthy(&(h1_oth)) { (so_oth.get(390) == k) } else { None })
+        if (dr == 1) {
+            (if al_truthy(&(h1_oth)) { (so_oth.get(390) == k) } else { None })
+        } else {
+            None
+        }
     })) {
         rm
     } else if (al_truthy(&(p1_oth)) && (so_oth.get(391) == k) && (al_map_get_or(so_oth, 393, 1) == dr)) {

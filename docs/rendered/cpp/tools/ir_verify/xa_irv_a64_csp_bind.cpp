@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 193 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5183,6 +5183,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Remove all discriminant-correlation keys (`100..104`) from `consts` map `c`.
+[[nodiscard]] XaiIntIntMap xav_a64_del_disc_consts(XaiIntIntMap c) {
+  const auto c0 = al_if(al_has(c, int64_t{100}), [&]() { return al_del(c, int64_t{100}); }, [&]() { return c; });
+  const auto c1 = al_if(al_has(c0, int64_t{101}), [&]() { return al_del(c0, int64_t{101}); }, [&]() { return c0; });
+  const auto c2 = al_if(al_has(c1, int64_t{102}), [&]() { return al_del(c1, int64_t{102}); }, [&]() { return c1; });
+  const auto c3 = al_if(al_has(c2, int64_t{103}), [&]() { return al_del(c2, int64_t{103}); }, [&]() { return c2; });
+  if (al_has(c3, int64_t{104})) {
+    return al_del(c3, int64_t{104});
+  } else {
+    return c3;
+  }
+}
+
 /// Record or preserve diamond discriminant correlation `(100 -> k-err, 101 -> tgt, 102 -> dreg, optional 103 -> sw)` in
 /// `consts`: `tgt < 0` or `sw < 0` names a unique `eslots` word and `tgt > 0` names a 30-bit GPR `sa-m` mask whose taint
 /// holds only when `dreg == k-err`.
@@ -5190,96 +5203,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if ((al_len(ca) == int64_t{0}) && (al_len(cb) == int64_t{0})) {
     return c0;
   } else {
-    const auto c1a = al_if(al_has(c0, int64_t{100}), [&]() { return al_del(al_del(al_if(al_has(c0, int64_t{102}), [&]() { return al_del(c0, int64_t{102}); }, [&]() { return c0; }), int64_t{100}), int64_t{101}); }, [&]() { return c0; });
-    const auto c1 = al_if(al_has(c1a, int64_t{103}), [&]() { return al_del(c1a, int64_t{103}); }, [&]() { return c1a; });
+    const auto c1 = xav_a64_del_disc_consts(c0);
     const auto sa_a = ((saa & int64_t{1073741823}) | al_shr(saa, int64_t{30}));
     const auto sa_b = ((sab & int64_t{1073741823}) | al_shr(sab, int64_t{30}));
-    if (al_has(ca, int64_t{100}) &&
-      al_has(ca, int64_t{101}) &&
-      al_truthy([&]() -> AlVal {
-        const auto k = al_get(ca, int64_t{100});
-        const auto w = al_get(ca, int64_t{101});
-        const auto dr = al_map_get_or(ca, int64_t{102}, int64_t{0});
-        const auto hbd = al_and(al_has(cb, dr), [&]() -> AlVal { return xav_a64_k48_p(al_get(cb, dr)); });
-        return al_or(
-          (al_has(cb, int64_t{100}) &&
-            al_has(cb, int64_t{101}) &&
-            (al_get(cb, int64_t{100}) == k) &&
-            (al_get(cb, int64_t{101}) == w) &&
-            (al_map_get_or(cb, int64_t{102}, int64_t{0}) == dr)),
-          [&]() -> AlVal {
-            return al_or(
-              ((w < int64_t{0}) ? ((al_map_get_or(eb, w, int64_t{0}) & int64_t{18}) == int64_t{0}) : ((sa_b & w) == int64_t{0})),
-              [&]() -> AlVal {
-                return al_and(hbd, [&]() -> AlVal { return (al_get(cb, dr) == k); });
-              }
-            );
-          }
-        );
-      }())) {
-      const auto k = al_get(ca, int64_t{100});
-      const auto dr = al_map_get_or(ca, int64_t{102}, int64_t{0});
-      const auto m = al_put(al_put(al_put(c1, int64_t{100}, k), int64_t{101}, al_get(ca, int64_t{101})), int64_t{102}, dr);
-      if (al_has(ca, int64_t{103}) &&
-        al_truthy([&]() -> AlVal {
-          const auto sw = al_get(ca, int64_t{103});
-          return al_or(
-            (al_has(cb, int64_t{103}) && (al_get(cb, int64_t{103}) == sw)),
-            [&]() -> AlVal {
-              return al_or(
-                ((al_map_get_or(eb, sw, int64_t{0}) & int64_t{18}) == int64_t{0}),
-                [&]() -> AlVal {
-                  return al_and(
-                    al_has(cb, dr),
-                    [&]() -> AlVal {
-                      return al_and(xav_a64_k48_p(al_get(cb, dr)), [&]() -> AlVal { return (al_get(cb, dr) == k); });
-                    }
-                  );
-                }
-              );
-            }
-          );
-        }())) {
-        return al_put(m, int64_t{103}, al_get(ca, int64_t{103}));
-      } else {
-        return m;
-      }
-    } else if (al_has(cb, int64_t{100}) &&
-      al_has(cb, int64_t{101}) &&
-      al_truthy([&]() -> AlVal {
-        const auto k = al_get(cb, int64_t{100});
-        const auto w = al_get(cb, int64_t{101});
-        const auto dr = al_map_get_or(cb, int64_t{102}, int64_t{0});
-        const auto had = al_and(al_has(ca, dr), [&]() -> AlVal { return xav_a64_k48_p(al_get(ca, dr)); });
-        return al_or(
-          ((w < int64_t{0}) ? ((al_map_get_or(ea, w, int64_t{0}) & int64_t{18}) == int64_t{0}) : ((sa_a & w) == int64_t{0})),
-          [&]() -> AlVal {
-            return al_and(had, [&]() -> AlVal { return (al_get(ca, dr) == k); });
-          }
-        );
-      }())) {
-      const auto k = al_get(cb, int64_t{100});
-      const auto dr = al_map_get_or(cb, int64_t{102}, int64_t{0});
-      const auto m = al_put(al_put(al_put(c1, int64_t{100}, k), int64_t{101}, al_get(cb, int64_t{101})), int64_t{102}, dr);
-      if (al_has(cb, int64_t{103}) &&
-        al_truthy([&]() -> AlVal {
-          const auto sw = al_get(cb, int64_t{103});
-          return al_or(
-            ((al_map_get_or(ea, sw, int64_t{0}) & int64_t{18}) == int64_t{0}),
-            [&]() -> AlVal {
-              return al_and(
-                al_has(ca, dr),
-                [&]() -> AlVal {
-                  return al_and(xav_a64_k48_p(al_get(ca, dr)), [&]() -> AlVal { return (al_get(ca, dr) == k); });
-                }
-              );
-            }
-          );
-        }())) {
-        return al_put(m, int64_t{103}, al_get(cb, int64_t{103}));
-      } else {
-        return m;
-      }
+    const auto ka = xav_a64_merge_disc_keep(c1, ca, cb, eb, sa_b);
+    const auto kb = al_if(al_is_null(ka), [&]() { return xav_a64_merge_disc_keep(c1, cb, ca, ea, sa_a); }, [&]() { return nullptr; });
+    if (!al_is_null(ka)) {
+      return ka;
+    } else if (!al_is_null(kb)) {
+      return kb;
     } else {
       const auto wa = xav_a64_disc_uniq_slot(ea, eb);
       const auto wb = xav_a64_disc_uniq_slot(eb, ea);
@@ -5316,139 +5248,152 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw)` in `consts` when `dreg` is written, a tracked GPR in
-/// `tgt > 0` is written (preserving `mov-rr`/`csel` aliases and recording frame spills into `103`), or `sp`/a store
-/// invalidates `tgt < 0` or `103`.
+/// Invalidate `(100 -> k-err, 101 -> tgt, 102 -> dreg, 103 -> sw, 104 -> dmask)` in `consts` when all discriminant copies
+/// are written (tracking `mov-rr` copies of `dreg` in `104`), a tracked GPR in `tgt > 0` is written (preserving `mov-rr`/
+/// `csel` aliases and recording frame spills into `103`), or `sp`/a store invalidates `tgt < 0` or `103`.
 [[nodiscard]] XaiIntIntMap xav_a64_inval_disc_consts(XaiIntIntMap c, std::vector<AlVal> ins, std::vector<AlVal> st, int64_t wmask, int64_t nsp) {
   const auto w = al_get(c, int64_t{101});
   const auto dr = al_map_get_or(c, int64_t{102}, int64_t{0});
-  const auto drb = xav_bit(dr);
+  const auto dm0 = al_map_get_or(c, int64_t{104}, xav_bit(dr));
   const auto op = al_head(ins);
-  const auto c1 = [&]() -> AlVal {
-    if (al_has(c, int64_t{103}) &&
+  const auto mv_ok = al_and(
+    al_eq(op, al_sym("mov-rr")),
+    [&]() -> AlVal {
+      return al_and(
+        fixnump(xav_i1(ins)),
+        [&]() -> AlVal {
+          return al_and(
+            fixnump(xav_i2(ins)),
+            [&]() -> AlVal {
+              return ((xav_i1(ins) >= int64_t{0}) &&
+                (xav_i1(ins) < int64_t{30}) &&
+                (xav_i2(ins) >= int64_t{0}) &&
+                (xav_i2(ins) < int64_t{30}));
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto dm = al_if((al_truthy(mv_ok) && (!((dm0 & xav_bit(xav_i2(ins))) == int64_t{0}))), [&]() { return (dm0 | xav_bit(xav_i1(ins))); }, [&]() { return (dm0 & (wmask ^ int64_t{1073741823})); });
+  if (dm == int64_t{0}) {
+    return xav_a64_del_disc_consts(c);
+  } else {
+    const auto dr1 = al_if((!((dm & xav_bit(dr)) == int64_t{0})), [&]() { return dr; }, [&]() { return xav_a64_first_bit(dm, int64_t{0}); });
+    const auto c0a = al_if((dr1 == dr), [&]() { return c; }, [&]() { return al_put(c, int64_t{102}, dr1); });
+    const auto c0 = [&]() -> AlVal {
+      if (!(dm == xav_bit(dr1))) {
+        return al_put(c0a, int64_t{104}, dm);
+      } else if (al_has(c0a, int64_t{104})) {
+        return al_del(c0a, int64_t{104});
+      } else {
+        return c0a;
+      }
+    }();
+    const auto c1 = [&]() -> AlVal {
+      if (al_has(c0, int64_t{103}) &&
+        al_truthy([&]() -> AlVal {
+          const auto sw = al_get(c0, int64_t{103});
+          return al_or(
+            (nsp > sw),
+            [&]() -> AlVal {
+              return [&]() -> AlVal {
+                const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
+                return al_and(
+                  is_st,
+                  [&]() -> AlVal {
+                    return [&]() -> AlVal {
+                      const auto [is_stk, boff] = xav_a64_stk_base_off(base, st);
+                      return al_and(
+                        is_stk,
+                        [&]() -> AlVal {
+                          return ((al_fx_add(boff, lo) < al_fx_add(sw, int64_t{8})) && (al_fx_add(boff, hi) > sw));
+                        }
+                      );
+                    }();
+                  }
+                );
+              }();
+            }
+          );
+        }())) {
+        return al_del(c0, int64_t{103});
+      } else {
+        return c0;
+      }
+    }();
+    const auto c2 = [&]() -> AlVal {
+      if ((al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) &&
+        (w > int64_t{0}) &&
+        al_truthy(al_at_c<1>(st)) &&
+        al_equal(xav_i2(ins), int64_t{29}) &&
+        al_truthy(fixnump(xav_i3(ins))) &&
+        (xav_i3(ins) < int64_t{0}) &&
+        al_truthy(fixnump(xav_i1(ins))) &&
+        (xav_i1(ins) >= int64_t{0}) &&
+        (xav_i1(ins) < int64_t{30}) &&
+        (!((w & xav_bit(xav_i1(ins))) == int64_t{0}))) {
+        return al_put(c1, int64_t{103}, al_fx_add(al_at_c<3>(st), xav_i3(ins)));
+      } else {
+        return c1;
+      }
+    }();
+    if (al_truthy(mv_ok) && (w > int64_t{0}) && (!((w & xav_bit(xav_i2(ins))) == int64_t{0}))) {
+      return al_put(c2, int64_t{101}, (w | xav_bit(xav_i1(ins))));
+    } else if (al_eq(op, al_sym("csel")) &&
+      (w > int64_t{0}) &&
+      al_truthy(fixnump(xav_i1(ins))) &&
+      al_truthy(fixnump(xav_i2(ins))) &&
+      al_truthy(fixnump(xav_i3(ins))) &&
+      (xav_i1(ins) >= int64_t{0}) &&
+      (xav_i1(ins) < int64_t{30}) &&
+      (xav_i2(ins) >= int64_t{0}) &&
+      (xav_i2(ins) < int64_t{30}) &&
+      (xav_i3(ins) >= int64_t{0}) &&
+      (xav_i3(ins) < int64_t{30}) &&
       al_truthy([&]() -> AlVal {
-        const auto sw = al_get(c, int64_t{103});
-        return al_or(
-          (nsp > sw),
+        const auto sa = ((al_at_c<25>(st) & int64_t{1073741823}) | al_shr(al_at_c<25>(st), int64_t{30}));
+        return (((!((w & xav_bit(xav_i2(ins))) == int64_t{0})) &&
+            ((sa & xav_bit(xav_i3(ins))) == int64_t{0})) ||
+          ((!((w & xav_bit(xav_i3(ins))) == int64_t{0})) &&
+            ((sa & xav_bit(xav_i2(ins))) == int64_t{0})));
+      }())) {
+      return al_put(c2, int64_t{101}, (w | xav_bit(xav_i1(ins))));
+    } else if (w > int64_t{0}) {
+      if ((wmask & w) == int64_t{0}) {
+        return c2;
+      } else {
+        const auto nw = (w & (wmask ^ int64_t{1073741823}));
+        if (nw > int64_t{0}) {
+          return al_put(c2, int64_t{101}, nw);
+        } else if (al_has(c2, int64_t{103})) {
+          return al_put(al_del(c2, int64_t{103}), int64_t{101}, al_get(c2, int64_t{103}));
+        } else {
+          return xav_a64_del_disc_consts(c2);
+        }
+      }
+    } else if ((nsp > w) ||
+      al_truthy([&]() -> AlVal {
+        const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
+        return al_and(
+          is_st,
           [&]() -> AlVal {
             return [&]() -> AlVal {
-              const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
+              const auto [is_stk, boff] = xav_a64_stk_base_off(base, st);
               return al_and(
-                is_st,
+                is_stk,
                 [&]() -> AlVal {
-                  return [&]() -> AlVal {
-                    const auto [is_stk, boff] = xav_a64_stk_base_off(base, st);
-                    return al_and(
-                      is_stk,
-                      [&]() -> AlVal {
-                        return ((al_fx_add(boff, lo) < al_fx_add(sw, int64_t{8})) && (al_fx_add(boff, hi) > sw));
-                      }
-                    );
-                  }();
+                  return ((al_fx_add(boff, lo) < al_fx_add(w, int64_t{8})) && (al_fx_add(boff, hi) > w));
                 }
               );
             }();
           }
         );
       }())) {
-      return al_del(c, int64_t{103});
+      return xav_a64_del_disc_consts(c2);
     } else {
-      return c;
-    }
-  }();
-  const auto c2 = [&]() -> AlVal {
-    if ((al_eq(op, al_sym("stur-x")) || al_eq(op, al_sym("str-x"))) &&
-      (w > int64_t{0}) &&
-      al_truthy(al_at_c<1>(st)) &&
-      al_equal(xav_i2(ins), int64_t{29}) &&
-      al_truthy(fixnump(xav_i3(ins))) &&
-      (xav_i3(ins) < int64_t{0}) &&
-      al_truthy(fixnump(xav_i1(ins))) &&
-      (xav_i1(ins) >= int64_t{0}) &&
-      (xav_i1(ins) < int64_t{30}) &&
-      (!((w & xav_bit(xav_i1(ins))) == int64_t{0}))) {
-      return al_put(c1, int64_t{103}, al_fx_add(al_at_c<3>(st), xav_i3(ins)));
-    } else {
-      return c1;
-    }
-  }();
-  if (al_eq(op, al_sym("mov-rr")) &&
-    (w > int64_t{0}) &&
-    ((wmask & drb) == int64_t{0}) &&
-    al_truthy(fixnump(xav_i1(ins))) &&
-    al_truthy(fixnump(xav_i2(ins))) &&
-    (xav_i1(ins) >= int64_t{0}) &&
-    (xav_i1(ins) < int64_t{30}) &&
-    (xav_i2(ins) >= int64_t{0}) &&
-    (xav_i2(ins) < int64_t{30}) &&
-    (!((w & xav_bit(xav_i2(ins))) == int64_t{0}))) {
-    return al_put(c2, int64_t{101}, (w | xav_bit(xav_i1(ins))));
-  } else if (al_eq(op, al_sym("csel")) &&
-    (w > int64_t{0}) &&
-    ((wmask & drb) == int64_t{0}) &&
-    al_truthy(fixnump(xav_i1(ins))) &&
-    al_truthy(fixnump(xav_i2(ins))) &&
-    al_truthy(fixnump(xav_i3(ins))) &&
-    (xav_i1(ins) >= int64_t{0}) &&
-    (xav_i1(ins) < int64_t{30}) &&
-    (xav_i2(ins) >= int64_t{0}) &&
-    (xav_i2(ins) < int64_t{30}) &&
-    (xav_i3(ins) >= int64_t{0}) &&
-    (xav_i3(ins) < int64_t{30}) &&
-    al_truthy([&]() -> AlVal {
-      const auto sa = ((al_at_c<25>(st) & int64_t{1073741823}) | al_shr(al_at_c<25>(st), int64_t{30}));
-      return (((!((w & xav_bit(xav_i2(ins))) == int64_t{0})) &&
-          ((sa & xav_bit(xav_i3(ins))) == int64_t{0})) ||
-        ((!((w & xav_bit(xav_i3(ins))) == int64_t{0})) &&
-          ((sa & xav_bit(xav_i2(ins))) == int64_t{0})));
-    }())) {
-    return al_put(c2, int64_t{101}, (w | xav_bit(xav_i1(ins))));
-  } else if (!((wmask & drb) == int64_t{0})) {
-    const auto d0 = al_del(al_del(al_if(al_has(c2, int64_t{102}), [&]() { return al_del(c2, int64_t{102}); }, [&]() { return c2; }), int64_t{100}), int64_t{101});
-    if (al_has(d0, int64_t{103})) {
-      return al_del(d0, int64_t{103});
-    } else {
-      return d0;
-    }
-  } else if (w > int64_t{0}) {
-    if ((wmask & w) == int64_t{0}) {
       return c2;
-    } else {
-      const auto nw = (w & (wmask ^ int64_t{1073741823}));
-      if (nw > int64_t{0}) {
-        return al_put(c2, int64_t{101}, nw);
-      } else if (al_has(c2, int64_t{103})) {
-        return al_put(al_del(c2, int64_t{103}), int64_t{101}, al_get(c2, int64_t{103}));
-      } else {
-        return al_del(al_del(al_if(al_has(c2, int64_t{102}), [&]() { return al_del(c2, int64_t{102}); }, [&]() { return c2; }), int64_t{100}), int64_t{101});
-      }
     }
-  } else if ((nsp > w) ||
-    al_truthy([&]() -> AlVal {
-      const auto [is_st, base, lo, hi] = xav_a64_store_span(ins);
-      return al_and(
-        is_st,
-        [&]() -> AlVal {
-          return [&]() -> AlVal {
-            const auto [is_stk, boff] = xav_a64_stk_base_off(base, st);
-            return al_and(
-              is_stk,
-              [&]() -> AlVal {
-                return ((al_fx_add(boff, lo) < al_fx_add(w, int64_t{8})) && (al_fx_add(boff, hi) > w));
-              }
-            );
-          }();
-        }
-      );
-    }())) {
-    const auto d0 = al_del(al_del(al_if(al_has(c2, int64_t{102}), [&]() { return al_del(c2, int64_t{102}); }, [&]() { return c2; }), int64_t{100}), int64_t{101});
-    if (al_has(d0, int64_t{103})) {
-      return al_del(d0, int64_t{103});
-    } else {
-      return d0;
-    }
-  } else {
-    return c2;
   }
 }
 
@@ -5590,11 +5535,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto a = xav_i1(ins1);
       const auto b = xav_i2(ins1);
       const auto consts = al_at_c<13>(st);
-      const auto dr = al_if((al_has(consts, int64_t{100}) && al_has(consts, int64_t{101})), [&]() { return al_map_get_or(consts, int64_t{102}, int64_t{0}); }, [&]() { return int64_t{0}; });
+      const auto dm_dr = al_if((al_has(consts, int64_t{100}) && al_has(consts, int64_t{101})), [&]() { return al_map_get_or(consts, int64_t{104}, xav_bit(al_map_get_or(consts, int64_t{102}, int64_t{0}))); }, [&]() { return int64_t{0}; });
+      const auto a_dr = al_and(
+        fixnump(a),
+        [&]() -> AlVal {
+          return ((a >= int64_t{0}) && (a < int64_t{30}) && (!((dm_dr & xav_bit(a)) == int64_t{0})));
+        }
+      );
+      const auto b_dr = al_and(
+        fixnump(b),
+        [&]() -> AlVal {
+          return ((b >= int64_t{0}) && (b < int64_t{30}) && (!((dm_dr & xav_bit(b)) == int64_t{0})));
+        }
+      );
       const auto rc = [&]() -> AlVal {
-        if (al_equal(a, dr)) {
+        if (al_truthy(a_dr)) {
           return b;
-        } else if (al_equal(b, dr)) {
+        } else if (al_truthy(b_dr)) {
           return a;
         } else if (al_equal(a, int64_t{0})) {
           return b;
@@ -5610,10 +5567,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return std::make_tuple(int64_t{0}, int64_t{0});
       } else {
         const auto k_test = al_get(consts, rc);
-        const auto from_c = (al_has(consts, int64_t{100}) &&
-          al_has(consts, int64_t{101}) &&
-          (al_equal(a, dr) || al_equal(b, dr)) &&
-          (!(al_get(consts, int64_t{100}) == k_test)));
+        const auto from_c = al_and(
+          al_has(consts, int64_t{100}),
+          [&]() -> AlVal {
+            return al_and(
+              al_has(consts, int64_t{101}),
+              [&]() -> AlVal {
+                return al_and(
+                  al_or(a_dr, [&]() -> AlVal { return b_dr; }),
+                  [&]() -> AlVal {
+                    return (!(al_get(consts, int64_t{100}) == k_test));
+                  }
+                );
+              }
+            );
+          }
+        );
         const auto t1 = al_if(al_truthy(from_c), [&]() { return al_get(consts, int64_t{101}); }, [&]() { return int64_t{0}; });
         const auto rm0 = al_if((al_truthy(from_c) && (t1 > int64_t{0})), [&]() { return t1; }, [&]() { return int64_t{0}; });
         const auto so0 = [&]() -> AlVal {
@@ -5759,13 +5728,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if (al_is_str(xav_i1(ins)) && (!((csa & int64_t{2199023255552LL}) == int64_t{0}))) {
       const auto sv = al_map_get_or(al_at_c<0>(al_at_c<9>(ctx)), xav_i1(ins), nullptr);
       if (al_is_vec(sv) && (al_len(sv) >= int64_t{7}) && al_truthy(xav_a64_k48_p(al_at_c<6>(sv)))) {
-        return al_put(al_put(nconsts1, int64_t{100}, al_at_c<6>(sv)), int64_t{101}, int64_t{2});
+        return al_put(al_put(xav_a64_del_disc_consts(nconsts1), int64_t{100}, al_at_c<6>(sv)), int64_t{101}, int64_t{2});
       } else {
         return nconsts1;
       }
     } else {
       return nconsts1;
     }
+  } else if (al_equal(xar_case_k, al_sym("csel"))) {
+    return xav_a64_csel_disc_consts(ins, st, ctx, nconsts1, idx);
   } else if (al_equal(xar_case_k, al_sym("cset"))) {
     const auto d = xav_i1(ins);
     const auto cc = xav_i2(ins);
@@ -6630,7 +6601,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Compute preserved `392` mask for `(k, rm, dr)` from one side against the other side's `(g-oth, h0-oth, x0-oth, h1-oth, x1-oth, p1-oth, so-oth)`.
 // local
 [[nodiscard]] int64_t xav_a64_sa_x1d_keep(int64_t k, int64_t rm, int64_t dr, int64_t g_oth, bool h0_oth, int64_t x0_oth, bool h1_oth, bool p1_oth, auto so_oth) {
-  if (al_truthy(al_if((dr == int64_t{0}), [&]() { return al_and(h0_oth, [&]() -> AlVal { return (x0_oth == k); }); }, [&]() { return al_and(h1_oth, [&]() -> AlVal { return (al_get(so_oth, int64_t{390}) == k); }); }))) {
+  if (al_truthy([&]() -> AlVal {
+    if (dr == int64_t{0}) {
+      return al_and(h0_oth, [&]() -> AlVal { return (x0_oth == k); });
+    } else {
+      return al_and(
+        (dr == int64_t{1}),
+        [&]() -> AlVal {
+          return al_and(h1_oth, [&]() -> AlVal { return (al_get(so_oth, int64_t{390}) == k); });
+        }
+      );
+    }
+  }())) {
     return rm;
   } else if (p1_oth &&
     (al_get(so_oth, int64_t{391}) == k) &&

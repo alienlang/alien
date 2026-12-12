@@ -406,13 +406,13 @@ func sortStrings(xs []string) []string {
 	return msortStrAll(msortStrInit(xs, nil))
 }
 
-// Join a reversed list of string chunks into one string.
+// Join a reversed list of string chunks into one string in O(N) total time via bytes-concat.
 // local
 func joinChunks(chunks []string, acc string) string {
-	if (chunks == nil) {
-		return acc
+	if (alLen(acc) == 0) {
+		return bytesConcat(reverse(chunks))
 	} else {
-		return joinChunks(alTail(chunks), alCat(alHead(chunks), acc))
+		return bytesConcat(reverse(alCons(acc, chunks)))
 	}
 }
 

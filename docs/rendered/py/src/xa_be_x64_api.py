@@ -2106,10 +2106,18 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
     )
     fx_res = xa_be_x64_fix_ext_jcc(head(sw_res), fr, tail(sw_res), al_bool((not al_eq(ir_rcs, ir_peep))))
     ir_dead = xa_be_x64_drop_dead_blks(head(fx_res), None)
-    ir_clean = (
+    ir_clean0 = (
         ir_dead
         if al_truthy(isr_p)
         else xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
+    )
+    ir_clean = (
+        ir_clean0
+        if (al_truthy(isr_p) or
+            al_truthy(xa_cmod_sandbox_p(tail(fx_res))) or
+            al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "ffi-export")) or
+            (stringp(fn_lbl) and (al_len(fn_lbl) >= 3) and al_truthy(string_eq_at(fn_lbl, 0, "rt_"))))
+        else xa_be_x64_pp_r2_pass(ir_clean0)
     )
     return xa_dws_x64_finish_fn(
         xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
@@ -2120,7 +2128,7 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         vmap,
         fr,
         al_bool((not al_eq(ir_rcs, ir_peep))),
-        al_bool((not al_eq(ir_clean, ir_dead))),
+        al_bool((not al_eq(ir_clean0, ir_dead))),
         tail(fx_res)
     )
 

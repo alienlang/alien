@@ -78,7 +78,7 @@ func xaEuvLoop(_ stk: Any?, _ vname: Any?) -> Any? {
                 } else if hn == "let" {
                     let bnds = args.0
                     let s1 = xaPushMcRhss(bnds, rem)
-                    if xaEuvBndsHasP(bnds, vname) != nil {
+                    if (xaEuvBndsHasP(bnds, vname)) != nil {
                         return xaEuvLoop(s1, vname)
                     } else {
                         return xaEuvLoop(xaRevPrepend(args.1, s1), vname)
@@ -87,13 +87,13 @@ func xaEuvLoop(_ stk: Any?, _ vname: Any?) -> Any? {
                     return xaEuvLoop(xaEuvPushLetstar(args.0, args.1, rem, vname), vname)
                 } else if hn == "mv-let" {
                     let s1 = (nth(1, args), rem)
-                    if xaEuvSymInListP(args.0, vname) != nil {
+                    if (xaEuvSymInListP(args.0, vname)) != nil {
                         return xaEuvLoop(s1, vname)
                     } else {
                         return xaEuvLoop(xaRevPrepend(args.1.1, s1), vname)
                     }
                 } else if hn == "lambda" {
-                    if xaEuvSymInListP(args.0, vname) != nil {
+                    if (xaEuvSymInListP(args.0, vname)) != nil {
                         return xaEuvLoop(rem, vname)
                     } else {
                         return xaEuvLoop(xaRevPrepend(args.1, rem), vname)
@@ -301,7 +301,7 @@ func xaO2CcScan(_ stk: Any?, _ curfn: Any?, _ funs: Any?, _ cnts: Any?) -> Any? 
                 } else if hn == "lambda" {
                     return xaO2CcScan(xaRevPrepend(args.1, rem), curfn, funs, cnts)
                 } else {
-                    let ncnts = ((!(hn == curfn) && xaSbHasP(hn, funs) != nil) ? xaO2CcInc(hn, cnts) : cnts)
+                    let ncnts = ((!(hn == curfn) && (xaSbHasP(hn, funs)) != nil) ? xaO2CcInc(hn, cnts) : cnts)
                     return xaO2CcScan(xaRevPrepend(args, rem), curfn, funs, ncnts)
                 }
             }
@@ -492,7 +492,7 @@ func xaO2ScCond(_ cls: Any?, _ shads: Any?, _ inLam: Any?, _ kstk: Any?, _ slnam
         if pairp(cl0) == nil {
             return nil
         } else {
-            let isdef = (cls.1 == nil && xaCondIsDefaultP(cl0.0, xaAvlGet("t", shads.1)) != nil)
+            let isdef = (cls.1 == nil && (xaCondIsDefaultP(cl0.0, xaAvlGet("t", shads.1))) != nil)
             return xaO2ScEval(
                 cl0.0,
                 shads,
@@ -580,7 +580,7 @@ func xaO2ScConsumerP(_ hn: Any?, _ args: Any?, _ slname: Any?, _ immShad: Any?, 
         } else if (argc == 2 && (hn == "map-get" || hn == "get")) {
             return xaO2IsVarP(nth(1, args), slname)
         } else if (argc == 2 && hn == "slice-eq") {
-            return (xaO2IsVarP(args.0, slname) != nil || xaO2IsVarP(nth(1, args), slname) != nil)
+            return ((xaO2IsVarP(args.0, slname)) != nil || (xaO2IsVarP(nth(1, args), slname)) != nil)
         } else {
             return nil
         }
@@ -591,13 +591,13 @@ func xaO2ScConsumerP(_ hn: Any?, _ args: Any?, _ slname: Any?, _ immShad: Any?, 
 /// bounds-check (`mode=2`).
 func xaO2ScConsumer(_ hn: Any?, _ args: Any?, _ shads: Any?, _ inLam: Any?, _ kstk: Any?, _ slname: Any?, _ sn: Any?, _ `in`: Any?, _ jn: Any?) -> Any? {
     let immShad = shads.0
-    if (inLam != nil || xaO2AnyShadP(immShad, sn, `in`, jn) != nil) {
+    if (inLam != nil || (xaO2AnyShadP(immShad, sn, `in`, jn)) != nil) {
         return nil
     } else if (hn == "slice-to-symbol" || hn == "slice-to-string" || hn == "sym" || hn == "str") {
         return xaO2ScCont((0, 2), kstk, slname, sn, `in`, jn)
     } else if (hn == "map-get" || hn == "get") {
         return xaO2ScEval(args.0, shads, inLam, ([12], kstk), slname, sn, `in`, jn)
-    } else if xaO2IsVarP(args.0, slname) != nil {
+    } else if (xaO2IsVarP(args.0, slname)) != nil {
         return xaO2ScEval(nth(1, args), shads, inLam, ([12], kstk), slname, sn, `in`, jn)
     } else {
         return xaO2ScEval(args.0, shads, inLam, ([12], kstk), slname, sn, `in`, jn)
@@ -612,7 +612,7 @@ func xaO2ScEval(_ expr: Any?, _ shads: Any?, _ inLam: Any?, _ kstk: Any?, _ slna
     if symbolp(expr) {
         if (String(expr) == slname && (xaSbHasP(slname, immShad)) == nil) {
             if (inLam != nil ||
-                xaO2AnyShadP(immShad, sn, `in`, jn) != nil ||
+                (xaO2AnyShadP(immShad, sn, `in`, jn)) != nil ||
                 (xaO2ShadowedP("slice", opShad)) != nil) {
                 return nil
             } else {
@@ -634,7 +634,7 @@ func xaO2ScEval(_ expr: Any?, _ shads: Any?, _ inLam: Any?, _ kstk: Any?, _ slna
                 return xaO2ScCont((0, 1), kstk, slname, sn, `in`, jn)
             } else if (hn == slname && (xaSbHasP(slname, immShad)) == nil) {
                 return nil
-            } else if xaO2ScConsumerP(hn, args, slname, immShad, opShad) != nil {
+            } else if (xaO2ScConsumerP(hn, args, slname, immShad, opShad)) != nil {
                 return xaO2ScConsumer(hn, args, shads, inLam, kstk, slname, sn, `in`, jn)
             } else {
                 return xaO2ScForm(hn, args, shads, inLam, kstk, slname, sn, `in`, jn)
@@ -778,7 +778,7 @@ func xaO2ScForm(_ hn: Any?, _ args: Any?, _ shads: Any?, _ inLam: Any?, _ kstk: 
     } else if hn == "values" {
         return xaO2ScSeq(args, (0, 1), shads, inLam, true, true, kstk, slname, sn, `in`, jn)
     } else {
-        let istf = ((xaO2ShadowedP(hn, opShad)) == nil && xaO2TrapfreeOpP(hn, xaListLen(args)) != nil)
+        let istf = ((xaO2ShadowedP(hn, opShad)) == nil && (xaO2TrapfreeOpP(hn, xaListLen(args))) != nil)
         return xaO2ScSeq(args, (0, 1), shads, inLam, true, istf, kstk, slname, sn, `in`, jn)
     }
 }
@@ -801,11 +801,11 @@ func xaO2ScCont(_ val: Any?, _ kstk: Any?, _ slname: Any?, _ sn: Any?, _ `in`: A
                 let todo = nth(2, fr)
                 if todo == nil {
                     let res = ({
-                        if nth(5, fr) != nil {
+                        if (nth(5, fr)) != nil {
                             return (nacc.0, ({
                                 if nacc.1 == 2 {
                                     return 2
-                                } else if (nacc.1 == 1 && nth(6, fr) != nil) {
+                                } else if (nacc.1 == 1 && (nth(6, fr)) != nil) {
                                     return 1
                                 } else {
                                     return 0
@@ -876,7 +876,7 @@ func xaO2ScCont(_ val: Any?, _ kstk: Any?, _ slname: Any?, _ sn: Any?, _ `in`: A
         } else if kind == 6 {
             return xaO2ScEval(nth(1, fr), nth(2, fr), nth(3, fr), ([15, val], rem), slname, sn, `in`, jn)
         } else if kind == 7 {
-            if nth(3, fr) != nil {
+            if (nth(3, fr)) != nil {
                 return xaO2ScSeq(
                     nth(1, fr),
                     (0, 1),
@@ -1014,7 +1014,7 @@ func xaO2SrwEval(_ expr: Any?, _ shads: Any?, _ kstk: Any?, _ slname: Any?, _ s:
             let hn = String(hd)
             if (hn == "quote" || hn == "__xa_vec_lit") {
                 return xaO2SrwCont(expr, kstk, slname, s, i, j)
-            } else if xaO2ScConsumerP(hn, args, slname, immShad, opShad) != nil {
+            } else if (xaO2ScConsumerP(hn, args, slname, immShad, opShad)) != nil {
                 return xaO2SrwConsumer(hn, args, shads, kstk, slname, s, i, j)
             } else {
                 return xaO2SrwForm(hd, hn, args, shads, kstk, slname, s, i, j)
@@ -1032,7 +1032,7 @@ func xaO2SrwConsumer(_ hn: Any?, _ args: Any?, _ shads: Any?, _ kstk: Any?, _ sl
         return xaO2SrwCont(["__xa_str_range_to_str", s, i, j], kstk, slname, s, i, j)
     } else if (hn == "map-get" || hn == "get") {
         return xaO2SrwEval(args.0, shads, ([6, s, i, j], kstk), slname, s, i, j)
-    } else if xaO2IsVarP(args.0, slname) != nil {
+    } else if (xaO2IsVarP(args.0, slname)) != nil {
         return xaO2SrwEval(nth(1, args), shads, ([7, s, i, j], kstk), slname, s, i, j)
     } else {
         return xaO2SrwEval(args.0, shads, ([7, s, i, j], kstk), slname, s, i, j)
@@ -1203,7 +1203,7 @@ func xaO2PureAtomLexP(_ e: Any?, _ lex: Any?) -> Any? {
 func xaO2AllPureLexP(_ xs: Any?, _ lex: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xaO2PureAtomLexP(xs.0, lex) != nil {
+    } else if (xaO2PureAtomLexP(xs.0, lex)) != nil {
         return xaO2AllPureLexP(xs.1, lex)
     } else {
         return nil
@@ -1246,7 +1246,7 @@ func xaO2SimplifyIf(_ hd: Any?, _ args: Any?, _ argc: Any?, _ shad: Any?) -> Any
     if argc == 2 {
         let tst = args.0
         let thn = nth(1, args)
-        if xaO2IsTrueLitP(tst, shad) != nil {
+        if (xaO2IsTrueLitP(tst, shad)) != nil {
             return thn
         } else if xaO2IsFalseLitP(tst) != nil {
             return nil
@@ -1256,7 +1256,7 @@ func xaO2SimplifyIf(_ hd: Any?, _ args: Any?, _ argc: Any?, _ shad: Any?) -> Any
                 return (hd, args)
             } else {
                 let x = na.0
-                if xaO2IsTrueLitP(x, shad) != nil {
+                if (xaO2IsTrueLitP(x, shad)) != nil {
                     return nil
                 } else if xaO2IsFalseLitP(x) != nil {
                     return thn
@@ -1269,7 +1269,7 @@ func xaO2SimplifyIf(_ hd: Any?, _ args: Any?, _ argc: Any?, _ shad: Any?) -> Any
         let tst = args.0
         let thn = nth(1, args)
         let els = nth(2, args)
-        if xaO2IsTrueLitP(tst, shad) != nil {
+        if (xaO2IsTrueLitP(tst, shad)) != nil {
             return thn
         } else if xaO2IsFalseLitP(tst) != nil {
             return els
@@ -1279,7 +1279,7 @@ func xaO2SimplifyIf(_ hd: Any?, _ args: Any?, _ argc: Any?, _ shad: Any?) -> Any
                 return (hd, args)
             } else {
                 let x = na.0
-                if xaO2IsTrueLitP(x, shad) != nil {
+                if (xaO2IsTrueLitP(x, shad)) != nil {
                     return els
                 } else if xaO2IsFalseLitP(x) != nil {
                     return thn
@@ -1405,12 +1405,12 @@ func xaO2SimplifySra(_ hd: Any?, _ hn: Any?, _ args: Any?, _ argc: Any?, _ shad:
             let a = nth(1, inner)
             let b = nth(2, inner)
             if hn == "car" {
-                if xaO2PureAtomLexP(b, shad) != nil {
+                if (xaO2PureAtomLexP(b, shad)) != nil {
                     return a
                 } else {
                     return (hd, args)
                 }
-            } else if xaO2PureAtomLexP(a, shad) != nil {
+            } else if (xaO2PureAtomLexP(a, shad)) != nil {
                 return b
             } else {
                 return (hd, args)
@@ -1436,7 +1436,10 @@ func xaO2SimplifySra(_ hd: Any?, _ hn: Any?, _ args: Any?, _ argc: Any?, _ shad:
             }()) != nil) {
             let vargs = varg.1
             let minidx = ((hn == "__xa_raw_f64_ref" || hn == "__xa_raw_i64_ref") ? 1 : 0)
-            if (numberp(idx) && idx >= minidx && idx < xaListLen(vargs) && xaO2AllPureLexP(vargs, shad) != nil) {
+            if (numberp(idx) &&
+                idx >= minidx &&
+                idx < xaListLen(vargs) &&
+                (xaO2AllPureLexP(vargs, shad)) != nil) {
                 return nth(idx, vargs)
             } else {
                 return (hd, args)
@@ -1453,7 +1456,7 @@ func xaO2SimplifySra(_ hd: Any?, _ hn: Any?, _ args: Any?, _ argc: Any?, _ shad:
                 String(varg.0) == "__xa_raw_f64_struct" ||
                 String(varg.0) == "__xa_raw_i64_struct")) {
             let vargs = varg.1
-            if xaO2AllPureLexP(vargs, shad) != nil {
+            if (xaO2AllPureLexP(vargs, shad)) != nil {
                 return xaListLen(vargs)
             } else {
                 return (hd, args)
@@ -1558,7 +1561,7 @@ func xaO2BshadLoop(_ stk: Any?, _ acc: Any?) -> Any? {
 
 /// Matches a 3-arg `(slice s i j)` subexpression only when neither the consumer op nor `slice` is shadowed.
 func xaO2SliceCallSh(_ expr: Any?, _ hn: Any?, _ shad: Any?) -> Any? {
-    if (xaO2ShadowedP(hn, shad) != nil || xaO2ShadowedP("slice", shad) != nil) {
+    if ((xaO2ShadowedP(hn, shad)) != nil || (xaO2ShadowedP("slice", shad)) != nil) {
         return nil
     } else {
         return xaO2SliceCallP(expr)
@@ -1591,7 +1594,7 @@ func xaO2SimplifySliceCall(_ hd: Any?, _ hn: Any?, _ args: Any?, _ argc: Any?, _
         }
     } else if (argc == 2 && hn == "slice-eq") {
         let sl1 = xaO2SliceCallSh(args.0, hn, shad)
-        if ((sl1 == nil) == nil && xaO2TrapfreePureP(nth(1, args), shad) != nil) {
+        if ((sl1 == nil) == nil && (xaO2TrapfreePureP(nth(1, args), shad)) != nil) {
             return xaAppendFast(("__xa_str_range_eq", sl1), [nth(1, args)])
         } else {
             let sl2 = xaO2SliceCallSh(nth(1, args), hn, shad)
@@ -1678,7 +1681,7 @@ func xaO2SimplifyAndLoop(_ xs: Any?, _ acc: Any?, _ shad: Any?) -> Any? {
             } else {
                 return ("and", reverse((x, acc)))
             }
-        } else if xaO2IsTrueLitP(x, shad) != nil {
+        } else if (xaO2IsTrueLitP(x, shad)) != nil {
             return xaO2SimplifyAndLoop(xs.1, acc, shad)
         } else if xaO2IsFalseLitP(x) != nil {
             if acc == nil {
@@ -1711,7 +1714,7 @@ func xaO2SimplifyOrLoop(_ xs: Any?, _ acc: Any?, _ shad: Any?) -> Any? {
             }
         } else if xaO2IsFalseLitP(x) != nil {
             return xaO2SimplifyOrLoop(xs.1, acc, shad)
-        } else if xaO2IsTrueLitP(x, shad) != nil {
+        } else if (xaO2IsTrueLitP(x, shad)) != nil {
             if acc == nil {
                 return x
             } else {
@@ -1819,7 +1822,7 @@ func xaO2SimplifyCall(_ hd: Any?, _ args: Any?, _ shad: Any?) -> Any? {
     if ((hn == "if") == nil &&
         (hn == "and") == nil &&
         (hn == "or") == nil &&
-        xaO2ShadowedP(hn, shad) != nil) {
+        (xaO2ShadowedP(hn, shad)) != nil) {
         return (hd, args)
     } else {
         return xaO2SimplifyCallCore(hd, args, shad)
@@ -1836,7 +1839,7 @@ func xaO2SimplifyCallCore(_ hd: Any?, _ args: Any?, _ shad: Any?) -> Any? {
         return xaO2SimplifyAnd(args, shad)
     } else if hn == "or" {
         return xaO2SimplifyOr(args, shad)
-    } else if xaAvlGet(hn, shad) != nil {
+    } else if (xaAvlGet(hn, shad)) != nil {
         return (hd, args)
     } else if hn == "eq" {
         return xaO2SimplifyEq(hd, args, argc, shad)
@@ -1921,7 +1924,7 @@ func xaO2LetOtherBindsP(_ bnds: Any?, _ idx: Any?, _ cur: Any?, _ nm: Any?) -> A
 /// Builtins (`list`, `vec`, `cons`, `eq`, type predicates) guaranteed never to raise a runtime error
 /// regardless of operand values.
 func xaO2TrapfreeOpP(_ hn: Any?, _ argc: Any?) -> Any? {
-    if xaStrIn(hn, "list", "vec") != nil {
+    if (xaStrIn(hn, "list", "vec")) != nil {
         return true
     } else if argc == 1 {
         return xaStrIn(
@@ -1943,20 +1946,20 @@ func xaO2TrapfreeOpP(_ hn: Any?, _ argc: Any?) -> Any? {
     } else if argc == 3 {
         return xaStrIn(hn, "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")
     } else {
-        return (argc == 2 && xaStrIn(hn, "cons", "eq") != nil)
+        return (argc == 2 && (xaStrIn(hn, "cons", "eq")) != nil)
     }
 }
 
 /// Checks whether an expression is a trap-free pure atom or single-level trap-free builtin call over pure lexical atoms.
 func xaO2TrapfreePureP(_ expr: Any?, _ lex: Any?) -> Any? {
-    if xaO2PureAtomLexP(expr, lex) != nil {
+    if (xaO2PureAtomLexP(expr, lex)) != nil {
         return true
     } else if (pairp(expr) && symbolp(expr.0)) {
         let hn = String(expr.0)
         let args = expr.1
         return ((xaO2ShadowedP(hn, lex)) == nil &&
-            xaO2TrapfreeOpP(hn, xaListLen(args)) != nil &&
-            xaO2AllPureLexP(args, lex) != nil)
+            (xaO2TrapfreeOpP(hn, xaListLen(args))) != nil &&
+            (xaO2AllPureLexP(args, lex)) != nil)
     } else {
         return nil
     }
@@ -1966,7 +1969,7 @@ func xaO2TrapfreePureP(_ expr: Any?, _ lex: Any?) -> Any? {
 func xaO2FunsPureRawP(_ fname: Any?, _ funs: Any?, _ fncaps: Any?, _ globs: Any?, _ tfn: Any?) -> Any? {
     if (fname == nil || Int64(fname.count) == 0) {
         return nil
-    } else if xaTraceMatchesP(tfn, fname) != nil {
+    } else if (xaTraceMatchesP(tfn, fname)) != nil {
         return nil
     } else {
         let frec = xaSbGetVal(fname, funs)
@@ -2008,7 +2011,7 @@ func xaO2TfTypMatchP(_ arg: Any?, _ atyp: Any?, _ pt: Any?, _ stypes: Any?) -> A
 /// Checks whether a type denotes a non-generic 1–6 field all-`i64` raw struct (whose fields can hold full
 /// 64-bit ints, not just 61-bit fixnums).
 func xaO2RawI64StructP(_ tp: Any?, _ stypes: Any?) -> Any? {
-    if (stringp(tp) == nil || stypes == nil || xaTypStypesGenericP(tp, stypes) != nil) {
+    if (stringp(tp) == nil || stypes == nil || (xaTypStypesGenericP(tp, stypes)) != nil) {
         return nil
     } else {
         let rec = xaTypStypesRec(tp, stypes)
@@ -2031,7 +2034,8 @@ func xaO2RawI64CtorBodyP(_ fname: Any?, _ body: Any?, _ typtbl: Any?) -> Any? {
         let stypes = typtbl.1.0
         let fhit = xaSbGetVal(fname, ftypes)
         let rt = (fhit == nil ? 0 : fhit.1)
-        return ((xaO2RawI64StructP(rt, stypes)) != nil && xaTypStypesHasRi64CtorP(fname, body, stypes) != nil)
+        return ((xaO2RawI64StructP(rt, stypes)) != nil &&
+            (xaTypStypesHasRi64CtorP(fname, body, stypes)) != nil)
     }
 }
 
@@ -2092,7 +2096,7 @@ func xaO2SfFxOpP(_ hn: Any?, _ argc: Any?) -> Any? {
         return (argc == 1 || argc == 2)
     } else {
         return (argc == 2 &&
-            xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi") != nil)
+            (xaStrIn(hn, "fx+", "fx*", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "fxmulhi")) != nil)
     }
 }
 
@@ -2101,7 +2105,7 @@ func xaO2SfSmallIntBiP(_ hn: Any?, _ argc: Any?) -> Any? {
     return ((argc == 1 && hn == "char-code") ||
         (argc == 2 &&
             (xaWordPure2P(hn) != nil ||
-                xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte") != nil)))
+                (xaStrIn(hn, "i32-vec-ref", "u8-vec-ref", "char-code-at", "byte")) != nil)))
 }
 
 /// Collects `cond` branch tails up to an unconditional default (`t`/`else`/`otherwise`) for strict-fixnum proof.
@@ -2115,8 +2119,8 @@ func xaO2SfCondExprs(_ cls: Any?, _ lex: Any?, _ funs: Any?, _ globs: Any?, _ ac
         } else {
             let tst = cl.0
             let nacc = (xaTypLastExpr(cl.1), acc)
-            if (xaCondIsDefaultP(tst, xaAvlGet("t", lex)) != nil ||
-                xaO2TfCondKwP(tst, lex, funs, globs) != nil) {
+            if ((xaCondIsDefaultP(tst, xaAvlGet("t", lex))) != nil ||
+                (xaO2TfCondKwP(tst, lex, funs, globs)) != nil) {
                 return reverse(nacc)
             } else {
                 return xaO2SfCondExprs(cls.1, lex, funs, globs, nacc)
@@ -2135,7 +2139,7 @@ func xaO2SfEval(_ expr: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ kstk: 
     } else if symbolp(expr) {
         let nm = String(expr)
         let mset = nth(3, nth(1, sfctx))
-        return xaO2SfCont(((xaSbHasP(nm, mset)) == nil && xaO2BceAvlTrue(nm, sfenv) != nil), kstk, sfctx)
+        return xaO2SfCont(((xaSbHasP(nm, mset)) == nil && (xaO2BceAvlTrue(nm, sfenv)) != nil), kstk, sfctx)
     } else if (pairp(expr) == nil || xaProperListP(expr) == nil || symbolp(expr.0) == nil) {
         return xaO2SfCont(nil, kstk, sfctx)
     } else {
@@ -2240,7 +2244,7 @@ func xaO2SfEval(_ expr: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ kstk: 
                 return xaO2SfEval(xaTypLastExpr(args.1.1), nsf, nlex, ntenv, kstk, sfctx)
             }
         } else if (hn == "or" ||
-            (xaO2SfFxOpP(hn, argc) != nil &&
+            ((xaO2SfFxOpP(hn, argc)) != nil &&
                 (xaSbHasP(hn, lex)) == nil &&
                 (xaSbHasP(hn, nth(5, nth(1, sfctx)))) == nil)) {
             if args == nil {
@@ -2260,12 +2264,12 @@ func xaO2SfEval(_ expr: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ kstk: 
                 let fthit = xaSbGetVal(hn, ftypes)
                 let okfn = (totalset != nil &&
                     !(hn == tstate.0) &&
-                    xaSbHasP(hn, totalset) != nil &&
+                    (xaSbHasP(hn, totalset)) != nil &&
                     argc == nth(1, frec) &&
                     fthit != nil &&
                     fthit.1 == 1)
                 return xaO2SfCont(okfn, kstk, sfctx)
-            } else if xaO2ShadowedP(hn, lex) != nil {
+            } else if (xaO2ShadowedP(hn, lex)) != nil {
                 return xaO2SfCont(nil, kstk, sfctx)
             } else if (argc == 1 && xaO2SfLenOpP(hn) != nil) {
                 return xaO2SfCont(xaO2TfLenTypP(hn, xaTypInferVal(args.0, tenv, tstate)), kstk, sfctx)
@@ -2401,7 +2405,7 @@ func xaO2TfFxOpP(_ hn: Any?, _ argc: Any?) -> Any? {
         return (argc == 1 || argc == 2)
     } else {
         return (argc == 2 &&
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "fx+",
                 "fx*",
@@ -2416,7 +2420,7 @@ func xaO2TfFxOpP(_ hn: Any?, _ argc: Any?) -> Any? {
                 "fxshl",
                 "fxshr",
                 "fxmulhi"
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -2441,14 +2445,14 @@ func xaO2TfLenTypP(_ hn: Any?, _ ty: Any?) -> Any? {
 /// Checks whether a builtin call is statically trap-free given its argument types and strict-fixnum proofs
 /// (excluding `equal`).
 func xaO2TfSafeBiP(_ hn: Any?, _ args: Any?, _ argc: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ tstate: Any?, _ totalset: Any?, _ globs: Any?) -> Any? {
-    if xaO2TrapfreeOpP(hn, argc) != nil {
+    if (xaO2TrapfreeOpP(hn, argc)) != nil {
         return true
     } else if (argc == 1 &&
-        xaStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp") != nil) {
+        (xaStrIn(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp")) != nil) {
         return true
-    } else if (argc == 1 && xaO2TfLenTypP(hn, xaTypInferVal(args.0, tenv, tstate)) != nil) {
+    } else if (argc == 1 && (xaO2TfLenTypP(hn, xaTypInferVal(args.0, tenv, tstate))) != nil) {
         return true
-    } else if xaO2TfFxOpP(hn, argc) != nil {
+    } else if (xaO2TfFxOpP(hn, argc)) != nil {
         return xaO2TfAllFixnumP(args, sfenv, lex, tenv, tstate, totalset, globs)
     } else {
         return nil
@@ -2459,7 +2463,7 @@ func xaO2TfSafeBiP(_ hn: Any?, _ args: Any?, _ argc: Any?, _ sfenv: Any?, _ lex:
 func xaO2TfAllFixnumP(_ args: Any?, _ sfenv: Any?, _ lex: Any?, _ tenv: Any?, _ tstate: Any?, _ totalset: Any?, _ globs: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xaO2StrictFixnumP(args.0, sfenv, lex, tenv, tstate, totalset, globs) != nil {
+    } else if (xaO2StrictFixnumP(args.0, sfenv, lex, tenv, tstate, totalset, globs)) != nil {
         return xaO2TfAllFixnumP(args.1, sfenv, lex, tenv, tstate, totalset, globs)
     } else {
         return nil
@@ -2496,7 +2500,7 @@ func xaO2TfPushCond(_ cls: Any?, _ lex: Any?, _ tenv: Any?, _ sfenv: Any?, _ fun
         if (pairp(cl) == nil || xaProperListP(cl) == nil) {
             return nil
         } else {
-            let s1 = (xaO2TfCondKwP(cl.0, lex, funs, globs) != nil ? xaO2TfPushXs(cl.1, lex, tenv, sfenv, stk) : xaO2TfPushXs(cl, lex, tenv, sfenv, stk))
+            let s1 = ((xaO2TfCondKwP(cl.0, lex, funs, globs)) != nil ? xaO2TfPushXs(cl.1, lex, tenv, sfenv, stk) : xaO2TfPushXs(cl, lex, tenv, sfenv, stk))
             return xaO2TfPushCond(cls.1, lex, tenv, sfenv, funs, globs, s1)
         }
     }
@@ -2757,7 +2761,7 @@ func xaO2TfLoop(_ stk: Any?, _ totalset: Any?, _ tstate: Any?, _ funs: Any?, _ f
                     } else {
                         let fthit = xaSbGetVal(hn, ftypes)
                         let ptypes = (fthit == nil ? nil : fthit.0)
-                        if xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, globs) != nil {
+                        if (xaO2TfArgsMatchP(args, ptypes, sfenv, lex, tenv, tstate, totalset, globs)) != nil {
                             return xaO2TfLoop(
                                 xaO2TfPushXs(args, lex, tenv, sfenv, rem),
                                 totalset,
@@ -2773,7 +2777,7 @@ func xaO2TfLoop(_ stk: Any?, _ totalset: Any?, _ tstate: Any?, _ funs: Any?, _ f
                         }
                     }
                 } else if ((xaO2ShadowedP(hn, lex)) == nil &&
-                    xaO2TfSafeBiP(hn, args, argc, sfenv, lex, tenv, tstate, totalset, globs) != nil) {
+                    (xaO2TfSafeBiP(hn, args, argc, sfenv, lex, tenv, tstate, totalset, globs)) != nil) {
                     return xaO2TfLoop(
                         xaO2TfPushXs(args, lex, tenv, sfenv, rem),
                         totalset,
@@ -2817,7 +2821,7 @@ func xaO2CseRawStructP(_ tp: Any?, _ typtbl: Any?) -> Any? {
         return nil
     } else {
         let stypes = typtbl.1.0
-        if (stypes == nil || xaTypStypesGenericP(tp, stypes) != nil) {
+        if (stypes == nil || (xaTypStypesGenericP(tp, stypes)) != nil) {
             return nil
         } else {
             let rec = xaTypStypesRec(tp, stypes)
@@ -2921,16 +2925,16 @@ func xaO2CseBi2P(_ hn: Any?, _ args: Any?, _ rtenv: Any?, _ mset: Any?, _ ctxinf
     if hn == "at" {
         let t0 = xaO2RwInferTyp(args.0, rtenv, mset, ctxinfo)
         let hasraw = xaO2CtxHasrawP(ctxinfo)
-        return (xaStrIn(t0, "str", "slice", "i32-vec", "u8-vec", "map") != nil ||
+        return ((xaStrIn(t0, "str", "slice", "i32-vec", "u8-vec", "map")) != nil ||
             (t0 == "vec" && hasraw == nil) ||
-            xaO2CseBoxedStructOrAdtP(t0, nth(3, ctxinfo)) != nil)
+            (xaO2CseBoxedStructOrAdtP(t0, nth(3, ctxinfo))) != nil)
     } else if hn == "vec-ref" {
         let t0 = xaO2RwInferTyp(args.0, rtenv, mset, ctxinfo)
         let hasraw = xaO2CtxHasrawP(ctxinfo)
-        return ((t0 == "vec" && hasraw == nil) || xaO2CseBoxedStructOrAdtP(t0, nth(3, ctxinfo)) != nil)
+        return ((t0 == "vec" && hasraw == nil) || (xaO2CseBoxedStructOrAdtP(t0, nth(3, ctxinfo))) != nil)
     } else {
         return (xaWordPure2P(hn) != nil ||
-            xaStrIn(
+            (xaStrIn(
                 hn,
                 "char-code-at",
                 "byte",
@@ -2967,7 +2971,7 @@ func xaO2CseBi2P(_ hn: Any?, _ args: Any?, _ rtenv: Any?, _ mset: Any?, _ ctxinf
                 "bytes-u32-at",
                 "bytes-crc32c",
                 "bytes-find-html-special"
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -2988,10 +2992,10 @@ func xaO2CseOpOkP(_ opname: Any?, _ args: Any?, _ argc: Any?, _ oshad: Any?, _ r
                 return nil
             } else {
                 let noalloc0 = xaNthSafe(5, ctxinfo)
-                return (xaSbHasP(opname, noalloc0) != nil &&
-                    xaO2FunctionSingleRetP(opname, funs, nth(7, ctxinfo), xaNthSafe(9, ctxinfo)) != nil)
+                return ((xaSbHasP(opname, noalloc0)) != nil &&
+                    (xaO2FunctionSingleRetP(opname, funs, nth(7, ctxinfo), xaNthSafe(9, ctxinfo))) != nil)
             }
-        } else if xaO2ShadowedP(opname, oshad) != nil {
+        } else if (xaO2ShadowedP(opname, oshad)) != nil {
             return nil
         } else {
             let binfo = xaBuiltinInfo(opname)
@@ -3068,7 +3072,7 @@ func xaO2CseArgsInfo(_ args: Any?, _ vname: Any?, _ rtenv: Any?, _ oshad: Any?, 
 func xaO2CseOtherBindsP(_ watched: Any?, _ allb: Any?, _ idx: Any?, _ cur: Any?) -> Any? {
     if watched == nil {
         return nil
-    } else if xaO2LetOtherBindsP(allb, idx, cur, watched.0) != nil {
+    } else if (xaO2LetOtherBindsP(allb, idx, cur, watched.0)) != nil {
         return true
     } else {
         return xaO2CseOtherBindsP(watched.1, allb, idx, cur)
@@ -3094,7 +3098,7 @@ func xaO2CsePushLetstar(_ bnds: Any?, _ body: Any?, _ shad: Any?, _ stk: Any?, _
         let b0 = bnds.0
         let s1 = ((nth(1, b0), shad), stk)
         let nshad = xaAvlPut(String(xaMacBndVar(b0)), true, shad)
-        if xaO2CseAnyShadP(watched, nshad) != nil {
+        if (xaO2CseAnyShadP(watched, nshad)) != nil {
             return s1
         } else {
             return xaO2CsePushLetstar(bnds.1, body, nshad, s1, watched)
@@ -3111,9 +3115,9 @@ func xaO2CseOccursLoop(_ stk: Any?, _ rhs: Any?, _ watched: Any?) -> Any? {
         let rem = stk.1
         let expr = top.0
         let shad = top.1
-        if (pairp(expr) == nil || xaO2CseAnyShadP(watched, shad) != nil) {
+        if (pairp(expr) == nil || (xaO2CseAnyShadP(watched, shad)) != nil) {
             return xaO2CseOccursLoop(rem, rhs, watched)
-        } else if xaAstEqualP(expr, rhs) != nil {
+        } else if (xaAstEqualP(expr, rhs)) != nil {
             return true
         } else {
             let hd = expr.0
@@ -3128,18 +3132,18 @@ func xaO2CseOccursLoop(_ stk: Any?, _ rhs: Any?, _ watched: Any?) -> Any? {
                     let bnds = args.0
                     let nshad = xaSymSetAddList(xaO2LetBndNames(bnds, nil), shad)
                     let s1 = xaPushLetRhss(bnds, shad, rem)
-                    let s2 = (xaO2CseAnyShadP(watched, nshad) != nil ? s1 : xaPushExprsWith(nshad, s1, args.1))
+                    let s2 = ((xaO2CseAnyShadP(watched, nshad)) != nil ? s1 : xaPushExprsWith(nshad, s1, args.1))
                     return xaO2CseOccursLoop(s2, rhs, watched)
                 } else if hn == "let*" {
                     return xaO2CseOccursLoop(xaO2CsePushLetstar(args.0, args.1, shad, rem, watched), rhs, watched)
                 } else if hn == "mv-let" {
                     let nshad = xaSymSetAddList(args.0, shad)
                     let s1 = ((nth(1, args), shad), rem)
-                    let s2 = (xaO2CseAnyShadP(watched, nshad) != nil ? s1 : xaPushExprsWith(nshad, s1, args.1.1))
+                    let s2 = ((xaO2CseAnyShadP(watched, nshad)) != nil ? s1 : xaPushExprsWith(nshad, s1, args.1.1))
                     return xaO2CseOccursLoop(s2, rhs, watched)
                 } else if hn == "lambda" {
                     let nshad = xaSymSetAddList(args.0, shad)
-                    let s1 = (xaO2CseAnyShadP(watched, nshad) != nil ? rem : xaPushExprsWith(nshad, rem, args.1))
+                    let s1 = ((xaO2CseAnyShadP(watched, nshad)) != nil ? rem : xaPushExprsWith(nshad, rem, args.1))
                     return xaO2CseOccursLoop(s1, rhs, watched)
                 } else if hn == "cond" {
                     return xaO2CseOccursLoop(xaPushCondClauses(args, shad, rem), rhs, watched)
@@ -3177,7 +3181,7 @@ func xaO2CseRwClauses(_ cls: Any?, _ shad: Any?, _ kstk: Any?, _ rhs: Any?, _ re
 /// Explicit-stack CSE rewriter for `let*` stopping substitution once any watched name is shadowed.
 func xaO2CseRwLetstar(_ bnds: Any?, _ body: Any?, _ shad: Any?, _ kstk: Any?, _ rhs: Any?, _ repl: Any?, _ watched: Any?) -> Any? {
     if bnds == nil {
-        if xaO2CseAnyShadP(watched, shad) != nil {
+        if (xaO2CseAnyShadP(watched, shad)) != nil {
             return xaO2CseRwCont(("let*", (nil, body)), kstk, rhs, repl, watched)
         } else {
             return xaO2CseRwList(body, shad, ([1, ["let*", nil]], kstk), rhs, repl, watched)
@@ -3198,9 +3202,9 @@ func xaO2CseRwLetstar(_ bnds: Any?, _ body: Any?, _ shad: Any?, _ kstk: Any?, _ 
 /// Explicit-stack `-O2` CSE rewriter substituting matching unshadowed subexpressions with the dominating
 /// variable `repl`.
 func xaO2CseRwEval(_ expr: Any?, _ shad: Any?, _ kstk: Any?, _ rhs: Any?, _ repl: Any?, _ watched: Any?) -> Any? {
-    if (pairp(expr) == nil || xaO2CseAnyShadP(watched, shad) != nil) {
+    if (pairp(expr) == nil || (xaO2CseAnyShadP(watched, shad)) != nil) {
         return xaO2CseRwCont(expr, kstk, rhs, repl, watched)
-    } else if xaAstEqualP(expr, rhs) != nil {
+    } else if (xaAstEqualP(expr, rhs)) != nil {
         return xaO2CseRwCont(repl, kstk, rhs, repl, watched)
     } else {
         let hd = expr.0
@@ -3252,7 +3256,7 @@ func xaO2CseRwForm(_ hd: Any?, _ hn: Any?, _ args: Any?, _ shad: Any?, _ kstk: A
         return xaO2CseRwEval(nth(1, args), shad, ([8, vars, args.1.1, nshad], kstk), rhs, repl, watched)
     } else if hn == "lambda" {
         let nshad = xaSymSetAddList(args.0, shad)
-        if xaO2CseAnyShadP(watched, nshad) != nil {
+        if (xaO2CseAnyShadP(watched, nshad)) != nil {
             return xaO2CseRwCont((hd, args), kstk, rhs, repl, watched)
         } else {
             return xaO2CseRwList(args.1, nshad, ([1, [hd, args.0]], kstk), rhs, repl, watched)
@@ -3294,7 +3298,7 @@ func xaO2CseRwCont(_ val: Any?, _ kstk: Any?, _ rhs: Any?, _ repl: Any?, _ watch
             if btodo == nil {
                 let rbnds = reverse(ndone)
                 let fshad = (isstar != nil ? nshad : xaSymSetAddList(xaO2LetBndNames(rbnds, nil), cshad))
-                if xaO2CseAnyShadP(watched, fshad) != nil {
+                if (xaO2CseAnyShadP(watched, fshad)) != nil {
                     return xaO2CseRwCont((hd, (rbnds, body)), rem, rhs, repl, watched)
                 } else {
                     return xaO2CseRwList(body, fshad, ([1, [hd, rbnds]], rem), rhs, repl, watched)
@@ -3341,7 +3345,7 @@ func xaO2CseRwCont(_ val: Any?, _ kstk: Any?, _ rhs: Any?, _ repl: Any?, _ watch
             let vars = nth(1, fr)
             let body = nth(2, fr)
             let nshad = nth(3, fr)
-            if xaO2CseAnyShadP(watched, nshad) != nil {
+            if (xaO2CseAnyShadP(watched, nshad)) != nil {
                 return xaO2CseRwCont(("mv-let", (vars, (val, body))), rem, rhs, repl, watched)
             } else {
                 return xaO2CseRwList(body, nshad, ([1, ["mv-let", vars, val]], rem), rhs, repl, watched)
@@ -3474,7 +3478,7 @@ func xaO2TryCseIn(_ vname: Any?, _ rhs: Any?, _ scope: Any?, _ allb: Any?, _ idx
                 return nil
             } else {
                 let watched = ai.1
-                if (isstar == nil && xaO2CseOtherBindsP(watched, allb, idx, 0) != nil) {
+                if (isstar == nil && (xaO2CseOtherBindsP(watched, allb, idx, 0)) != nil) {
                     return nil
                 } else if (ctxinfo != nil &&
                     (xaSbGetVal(opname, nth(1, ctxinfo))) != nil &&
@@ -3483,7 +3487,7 @@ func xaO2TryCseIn(_ vname: Any?, _ rhs: Any?, _ scope: Any?, _ allb: Any?, _ idx
                         return xaO2CseScopeHasFfiP(chk, nth(1, ctxinfo), ctxinfo)
                     }()) != nil) {
                     return nil
-                } else if xaO2CseOccursLoop(xaPushExprsWith(nil, nil, scope), rhs, watched) != nil {
+                } else if (xaO2CseOccursLoop(xaPushExprsWith(nil, nil, scope), rhs, watched)) != nil {
                     return xaO2CseRwList(scope, nil, nil, rhs, sym(vname), watched)
                 } else {
                     return nil
@@ -3597,7 +3601,7 @@ func xaO2UniqBndsAdd(_ bnds: Any?, _ acc: Any?) -> Any? {
         let b = bnds.0
         return xaO2UniqBndsAdd(
             bnds.1,
-            ((pairp(b) && pairp(b.1) && xaUqWrapP(nth(1, b)) != nil && (nth(1, nth(1, b))) != nil) ? xaAvlPut(String(xaMacBndVar(b)), true, acc) : acc)
+            ((pairp(b) && pairp(b.1) && (xaUqWrapP(nth(1, b))) != nil && (nth(1, nth(1, b))) != nil) ? xaAvlPut(String(xaMacBndVar(b)), true, acc) : acc)
         )
     }
 }
@@ -3650,19 +3654,19 @@ func xaO2VarNotBoundLoop(_ stk: Any?, _ yn: Any?) -> Any? {
                 if (hn == "quote" || hn == "__xa_vec_lit") {
                     return xaO2VarNotBoundLoop(rem, yn)
                 } else if (hn == "let" || hn == "let*") {
-                    if xaEuvBndsHasP(args.0, yn) != nil {
+                    if (xaEuvBndsHasP(args.0, yn)) != nil {
                         return nil
                     } else {
                         return xaO2VarNotBoundLoop(xaRevPrepend(args.1, xaPushMcRhss(args.0, rem)), yn)
                     }
                 } else if hn == "mv-let" {
-                    if xaEuvSymInListP(args.0, yn) != nil {
+                    if (xaEuvSymInListP(args.0, yn)) != nil {
                         return nil
                     } else {
                         return xaO2VarNotBoundLoop((nth(1, args), xaRevPrepend(args.1.1, rem)), yn)
                     }
                 } else if hn == "lambda" {
-                    if xaEuvSymInListP(args.0, yn) != nil {
+                    if (xaEuvSymInListP(args.0, yn)) != nil {
                         return nil
                     } else {
                         return xaO2VarNotBoundLoop(xaRevPrepend(args.1, rem), yn)
@@ -3754,7 +3758,7 @@ func xaO2SubstEval(_ expr: Any?, _ shad: Any?, _ kstk: Any?, _ vname: Any?, _ re
 /// Identifies control/internal heads (`if`, `progn`, `and`, `or`, `__xa_*`) that are never substituted as
 /// call-position variables.
 func xaO2NoncallHeadP(_ hn: Any?) -> Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             hn,
             "if",
             "progn",
@@ -3765,7 +3769,7 @@ func xaO2NoncallHeadP(_ hn: Any?) -> Any? {
             "with-arena",
             "catch-return",
             "return-val"
-        ) != nil ||
+        )) != nil ||
         xaInternalOpNameP(hn) != nil)
 }
 
@@ -3914,14 +3918,14 @@ func xaO2LetBndNames(_ bnds: Any?, _ acc: Any?) -> Any? {
 
 /// Attempts `-O2` copy/constant propagation for a single parallel `let` binding, respecting shadowing and mutation.
 func xaO2TryCopyPropLet(_ vname: Any?, _ rhs: Any?, _ allb: Any?, _ idx: Any?, _ body: Any?, _ mset: Any?, _ globs: Any?, _ tshad: Any?, _ lex: Any?) -> Any? {
-    if ((xaSbHasP(vname, mset)) != nil || xaO2LetOtherBindsP(allb, idx, 0, vname) != nil) {
+    if ((xaSbHasP(vname, mset)) != nil || (xaO2LetOtherBindsP(allb, idx, 0, vname)) != nil) {
         return nil
     } else if (xaO2CopyPropRhsP(rhs, vname, mset, globs, tshad, lex)) == nil {
         return nil
     } else {
         let yn = xaO2CopyPropSymName(rhs)
         if (yn == nil ||
-            ((xaO2LetOtherBindsP(allb, idx, 0, yn)) == nil && xaO2VarNotBoundInP(body, yn) != nil)) {
+            ((xaO2LetOtherBindsP(allb, idx, 0, yn)) == nil && (xaO2VarNotBoundInP(body, yn)) != nil)) {
             return (true, xaO2SubstExprs(body, vname, rhs))
         } else {
             return nil
@@ -3937,7 +3941,7 @@ func xaO2TryCopyPropLetstar(_ vname: Any?, _ rhs: Any?, _ scope: Any?, _ mset: A
         return nil
     } else {
         let yn = xaO2CopyPropSymName(rhs)
-        if (yn == nil || xaO2VarNotBoundInP(scope, yn) != nil) {
+        if (yn == nil || (xaO2VarNotBoundInP(scope, yn)) != nil) {
             return (true, xaO2SubstExprs(scope, vname, rhs))
         } else {
             return nil
@@ -3951,7 +3955,7 @@ func xaO2AllTrapfreePureRhssP(_ bnds: Any?, _ shad: Any?) -> Any? {
         return true
     } else {
         let b = bnds.0
-        if (pairp(b) && pairp(b.1) && xaO2TrapfreePureP(nth(1, b), shad) != nil) {
+        if (pairp(b) && pairp(b.1) && (xaO2TrapfreePureP(nth(1, b), shad)) != nil) {
             return xaO2AllTrapfreePureRhssP(bnds.1, shad)
         } else {
             return nil
@@ -3972,9 +3976,9 @@ func xaO2TrySinkSlice(_ vname: Any?, _ rhs: Any?, _ scope: Any?, _ mset: Any?, _
             let s = nth(0, sl)
             let i = nth(1, sl)
             let j = nth(2, sl)
-            if (xaO2SimpleImmP(s, vname, mset, globs, rhsShad) != nil &&
-                xaO2SimpleImmP(i, vname, mset, globs, rhsShad) != nil &&
-                xaO2SimpleImmP(j, vname, mset, globs, rhsShad) != nil) {
+            if ((xaO2SimpleImmP(s, vname, mset, globs, rhsShad)) != nil &&
+                (xaO2SimpleImmP(i, vname, mset, globs, rhsShad)) != nil &&
+                (xaO2SimpleImmP(j, vname, mset, globs, rhsShad)) != nil) {
                 let sn = xaO2ImmName(s)
                 let `in` = xaO2ImmName(i)
                 let jn = xaO2ImmName(j)
@@ -4117,9 +4121,9 @@ func xaGtypF64pKind(_ tp0: Any?, _ subst: Any?) -> Any? {
     let `in` = (isopt != nil ? xaGtypDeref(nth(1, tp), subst) : tp)
     if (isopt != nil && pairp(`in`) && `in`.0 == "?") {
         return xaGtypF64pKind(`in`, subst)
-    } else if xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst)) != nil {
+    } else if (xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst))) != nil {
         return "keep"
-    } else if (`in` == nil || `in` == 0 || xaStrIn(`in`, "f64", "float", "any", "__err__", "num") != nil) {
+    } else if (`in` == nil || `in` == 0 || (xaStrIn(`in`, "f64", "float", "any", "__err__", "num")) != nil) {
         return "f64"
     } else if (pairp(`in`) && `in`.0 == "uv") {
         if isopt != nil {
@@ -4128,7 +4132,7 @@ func xaGtypF64pKind(_ tp0: Any?, _ subst: Any?) -> Any? {
             return "keep"
         }
     } else if pairp(`in`) {
-        if xaStrIn(`in`.0, "g", "fn", "h", "values") != nil {
+        if (xaStrIn(`in`.0, "g", "fn", "h", "values")) != nil {
             return "dead"
         } else {
             return "keep"

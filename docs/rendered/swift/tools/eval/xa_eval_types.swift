@@ -2022,14 +2022,19 @@ func xaeFix64p(_ v: Any?) -> Any? {
     return (numberp(v) && !f64p(v) && v >= -9223372036854775808 && v <= 9223372036854775807)
 }
 
-/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits.
+/// Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits or fixnum overflow.
 func xaeParseUintLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Int64 {
     if i >= n {
         return acc
     } else {
         let c = s[i]
         if (c >= 48 && c <= 57) {
-            return xaeParseUintLoop(s, i + 1, n, (acc * 10) + (c - 48))
+            let d = c - 48
+            if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                return -1
+            } else {
+                return xaeParseUintLoop(s, i + 1, n, (acc * 10) + d)
+            }
         } else {
             return -1
         }

@@ -1415,7 +1415,13 @@ private func xaireTests22Audit(_ acc: XaaeStList) -> XaaeStList {
 private func xaireTests23Vred(_ acc: XaaeStList) -> XaaeStList {
     let m68a = "(air-module st68a (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (z f64) (l.bitcast (type f64) (i 0)))\n                 (= (nan f64) (l.fdiv z z))\n                 (= (five f64) (l.cvt.f64.i64 (i 5)))\n                 (l.store (type f64) buf (i 0) five)\n                 (l.store (type f64) buf (i 8) nan)\n                 (= (v (vec f64 2)) (v.load (type (vec f64 2)) buf (i 0)))\n                 (= (rmin f64) (v.reduce (sym min) (type (vec f64 2)) v))\n                 (= (rmax f64) (v.reduce (sym max) (type (vec f64 2)) v))\n                 (= (c1 b1) (l.fcmp (sym uno) rmin rmin))\n                 (= (c2 b1) (l.fcmp (sym uno) rmax rmax))\n                 (= (i1 i64) (l.zext (type i64) c1))\n                 (= (i2 i64) (l.zext (type i64) c2))\n                 (= (s i64) (l.add i1 i2))\n                 (ret s))))"
     let m68b = "(air-module st68b (attrs privileged)\n             (func xa_main () -> (i64) (attrs (effects read write) noguard)\n               (block entry ()\n                 (= (buf ptr) (l.alloca (i 16)))\n                 (= (a f32) (l.cvt.f32.f64 (f 16777216.0)))\n                 (= (b f32) (l.cvt.f32.f64 (f 0.5)))\n                 (l.store (type f32) buf (i 0) a)\n                 (l.store (type f32) buf (i 4) b)\n                 (l.store (type f32) buf (i 8) b)\n                 (l.store (type f32) buf (i 12) b)\n                 (= (v (vec f32 4)) (v.load (type (vec f32 4)) buf (i 0)))\n                 (= (r f32) (v.reduce (sym add) (type (vec f32 4)) v))\n                 (= (d f64) (l.cvt.f64.f32 r))\n                 (= (w i64) (l.cvt.i64.f64 d))\n                 (ret w))))"
-    let __th_1 = acc
+    let fBig = xaireParseCli(["--fuel", "99999999999999999999999"], xaireDefaultCfg())
+    let fOvf = xaireParseCli(["--fuel", "1152921504606846976"], xaireDefaultCfg())
+    let fNeg = xaireParseCli(["--fuel", "-5"], xaireDefaultCfg())
+    let fOk = xaireParseCli(["--fuel", "1000"], xaireDefaultCfg())
+    let cliOk = (fBig.0 == nil && fOvf.0 == nil && fNeg.0 == nil && fOk.0 != nil && fOk.1["fuel"] == 1000)
+    let acc_2 = (["68c.cli_fuel_bigint_reject", cliOk, (cliOk != nil ? "ok" : "bad"), "ok"], acc)
+    let __th_1 = acc_2
     let __th_2 = xaireStCheck("68a.vreduce_nan_minmax", m68a, "xa_main", nil, 10000, nil, "done", "2", __th_1)
     return xaireStCheck(
         "68b.vreduce_f32_single_round",

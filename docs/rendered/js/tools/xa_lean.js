@@ -834,14 +834,14 @@ function xalValidateOutPath(outPath, inputs) {
   }
 }
 
-/** Extract path portion from `--source <path[:defs]>` entries for output alias checking. */
+/** Extract path portion from `--source <path[:defs]>` entries for output alias checking (matching `xal-as-parse-source-spec` last-colon split). */
 // local
 function xalSourcePaths(srcs, acc) {
   if ((srcs === null)) {
     return reverse(acc);
   } else {
     const s = head(srcs);
-    const c = bytesFindByte(s, 0n, 58n);
+    const c = xalAsRfindByte(s, al_wrap((al_len(s) - 1n)), 58n);
     const p = ((c > 0n) ? al_sub(s, 0n, c) : s);
     return xalSourcePaths(tail(srcs), cons(p, cons(s, acc)));
   }
