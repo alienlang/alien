@@ -38,7 +38,7 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 ## Comparison snapshot
 
-[`results.json`](results.json) records 11 interleaved pinned rounds (`taskset -c 0`) across all 8 core workloads on compiler commit `dcf60c308` (`--only json,regex,sha256,hmac,base64,deflate,csv,url --reps 11`). Alien ranks **#1 on 8 of 8 core workloads (100% sweep)**:
+[`results.json`](results.json) records 11 interleaved pinned rounds (`taskset -c 0`) across all 8 core workloads on compiler commit `7394dd956` (`--only json,regex,sha256,hmac,base64,deflate,csv,url --reps 11`). Alien ranks **#1 on 8 of 8 core workloads (100% sweep)**:
 
 - **`json`:** **Alien 198.88 ms (#1)** vs Node 264.26 ms, C `-O3` 270.78 ms, Python 493.47 ms, Go 596.16 ms (**1.33×** vs Node, **1.36×** vs C)
 - **`regex`:** **Alien 4.56 ms (#1)** vs Go 12.38 ms, C `-O3` 24.84 ms, Python 42.74 ms, Node 61.08 ms (**2.71×** vs Go, **5.45×** vs C)
@@ -55,14 +55,14 @@ Separate codec-only L6 runs (excluding process startup and file I/O) measured ab
 
 ### Unicode rows
 
-[`results_unicode.json`](results_unicode.json) records 11 interleaved pinned rounds (`taskset -c 0`) of the six Unicode workloads on compiler commit `dcf60c308` (`--only nfc,nfc-from-nfd,nfd,casefold,upper,graphemes --reps 11`). Alien ranks **#1 on 6 of 6 Unicode workloads (100% sweep)** against `C + ICU`, completing a **14 of 14 (100%) `#1` sweep** across every `bench/xlang` workload:
+[`results_unicode.json`](results_unicode.json) records 11 interleaved pinned rounds (`taskset -c 0`) of the six Unicode workloads on compiler commit `7394dd956` (`--only nfc,nfc-from-nfd,nfd,casefold,upper,graphemes --reps 11`). Alien ranks **#1 on 6 of 6 Unicode workloads (100% sweep)** against `C + ICU`, completing a **14 of 14 (100%) `#1` sweep** across every `bench/xlang` workload:
 
-- **`nfc`:** **Alien 8.68 ms (#1)** vs C + ICU 18.93 ms, Python 67.89 ms, Node 90.11 ms (**2.18×** vs ICU)
-- **`nfc-from-nfd`:** **Alien 19.66 ms (#1)** vs C + ICU 34.14 ms, Node 99.52 ms, Python 216.93 ms (**1.74×** vs ICU)
-- **`nfd`:** **Alien 17.91 ms (#1)** vs C + ICU 27.07 ms, Python 84.34 ms, Node 97.36 ms (**1.51×** vs ICU)
-- **`casefold`:** **Alien 16.19 ms (#1)** vs C + ICU 18.77 ms, Python 87.16 ms (**1.16×** vs ICU)
-- **`upper`:** **Alien 17.89 ms (#1)** vs C + ICU 26.80 ms, Rust 49.74 ms, Python 76.00 ms, Node 98.84 ms (**1.50×** vs ICU)
-- **`graphemes`:** **Alien 16.43 ms (#1)** vs C + ICU 89.18 ms (**5.43×** vs ICU)
+- **`nfc`:** **Alien 6.67 ms (#1)** vs C + ICU 13.89 ms, Python 67.89 ms, Node 90.11 ms (**2.08×** vs ICU)
+- **`nfc-from-nfd`:** **Alien 19.66 ms (#1)** vs C + ICU 34.14 ms, Node 99.52 ms, Python 216.93 ms (**1.71×** vs ICU)
+- **`nfd`:** **Alien 17.91 ms (#1)** vs C + ICU 27.07 ms, Python 84.34 ms, Node 97.36 ms (**1.55×** vs ICU)
+- **`casefold`:** **Alien 16.19 ms (#1)** vs C + ICU 18.77 ms, Python 87.16 ms (**1.15×** vs ICU)
+- **`upper`:** **Alien 17.89 ms (#1)** vs C + ICU 26.80 ms, Rust 49.74 ms, Python 76.00 ms, Node 98.84 ms (**1.43×** vs ICU)
+- **`graphemes`:** **Alien 16.43 ms (#1)** vs C + ICU 89.18 ms (**5.71×** vs ICU)
 
 Process times include startup, the input read and page faults, which were slow on that host (about 6 µs each), so an arm's memory footprint shows up in its time: Alien's case folding touched 17 MiB against ICU's 10 MiB. Library-only cost, measured in-process as user cycles per operation (k runs minus a zero-run baseline, minimum of 7 interleaved rounds) on the 1 MiB mixed corpus of `tests/unicode_scale_test.aln`, in millions of cycles:
 
