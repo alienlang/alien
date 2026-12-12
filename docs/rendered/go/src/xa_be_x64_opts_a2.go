@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1070,7 +1070,7 @@ func xaBeX64DssIntraRev(rxs any, gcFloor any, safeSlotMin any, pinM any, deadM a
 		case 39, 136, 144, 96, 115:
 			d1 := func() any { if ((nth(1, ins) == 5) && alHas(deadM, nth(2, ins))) { return alDel(deadM, nth(2, ins)) }; return deadM }()
 			return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, d1, alCons(ins, acc), chg)
-		case 0, 5, 6, 7, 8, 9, 20, 21, 51, 59, 60, 63, 64, 65, 66, 67, 68, 72, 73, 74, 75, 186, 191, 238:
+		case 0, 5, 6, 7, 8, 9, 15, 20, 21, 51, 53, 54, 55, 59, 60, 63, 64, 65, 66, 67, 68, 71, 72, 73, 74, 75, 186, 191, 238, 243, 244:
 			return xaBeX64DssIntraRev(
 				rest,
 				gcFloor,
@@ -1383,7 +1383,43 @@ func xaBeX64DssRebuild(blks []any, sum []any, b int64, sm any, allM int64, lin a
 	}
 }
 
-// Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+// True when any string operand of `args` is a local label defined in `lbl-m`.
+// local
+func xaBeX64DssArgsRefLblP(args any, lblM any) any {
+	if (args == nil) {
+		return nil
+	} else if (stringp(alHead(args)) && alHas(lblM, alHead(args))) {
+		return true
+	} else {
+		return xaBeX64DssArgsRefLblP(alTail(args), lblM)
+	}
+}
+
+// True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+// (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+// or updates the catch stack (`op 71` `mov gs:[208], r`).
+// local
+func xaBeX64DssHasAddrLblP(xs any, lblM any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
+			return xaBeX64DssHasAddrLblP(alTail(xs), lblM)
+		} else if (((op == 71) && (nth(1, ins) == 208)) ||
+			(((op == 15) || (op == 16)) && alHas(lblM, nth(2, ins))) ||
+			(((op == 17) || (op == 47)) && (alHas(lblM, nth(1, ins)) || alHas(lblM, nth(2, ins)))) ||
+			alTruthy(xaBeX64DssArgsRefLblP(alTail(ins), lblM))) {
+			return true
+		} else {
+			return xaBeX64DssHasAddrLblP(alTail(xs), lblM)
+		}
+	}
+}
+
+// Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+// (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 // local
 func xaBeX64DssCfg(ir any, gcFloor any, safeSlotMin any, usedM any, pinM any) any {
 	sb := xaBeX64DssSlotBits(mapKeys(usedM), gcFloor, safeSlotMin, pinM, 0, map[any]any{})
@@ -1402,9 +1438,7 @@ func xaBeX64DssCfg(ir any, gcFloor any, safeSlotMin any, usedM any, pinM any) an
 		blks := alHead(sp)
 		lblM := alTail(sp)
 		nb := alLen(blks)
-		sum := xaBeX64DssPrep(blks, 0, nb, lblM, sm, allM, nil)
-		lin := xaBeX64DssFp(sum, nb, allM, 32, i64VecMake(nb, 0))
-		if (lin == nil) {
+		if alTruthy(xaBeX64DssHasAddrLblP(ir, lblM)) {
 			r := xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, map[any]any{}, nil, nil)
 			if alTruthy(alTail(r)) {
 				return alHead(r)
@@ -1412,18 +1446,29 @@ func xaBeX64DssCfg(ir any, gcFloor any, safeSlotMin any, usedM any, pinM any) an
 				return ir
 			}
 		} else {
-			res := xaBeX64DssRebuild(blks, sum, alWrap((nb - 1)), sm, allM, lin, nil, nil)
-			if alTruthy(alTail(res)) {
-				return alHead(res)
+			sum := xaBeX64DssPrep(blks, 0, nb, lblM, sm, allM, nil)
+			lin := xaBeX64DssFp(sum, nb, allM, 32, i64VecMake(nb, 0))
+			if (lin == nil) {
+				r := xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, map[any]any{}, nil, nil)
+				if alTruthy(alTail(r)) {
+					return alHead(r)
+				} else {
+					return ir
+				}
 			} else {
-				return ir
+				res := xaBeX64DssRebuild(blks, sum, alWrap((nb - 1)), sm, allM, lin, nil, nil)
+				if alTruthy(alTail(res)) {
+					return alHead(res)
+				} else {
+					return ir
+				}
 			}
 		}
 	}
 }
 
 // Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 func xaBeX64DeadSlotStores(ir any, fr any, safeSlotMin any, hasFpGetP any) any {
 	gcFloor := func() any { if alTruthy(xaBeX64FrCountedP(fr)) { return alWrap((-8 - alWrap((8 * xaBeX64FrNTot(fr))))) }; return -8 }()
 	if (alTruthy(hasFpGetP) ||

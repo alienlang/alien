@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 167 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 169 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan_ex/4, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slot_dead_p/2, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13]).
 
@@ -991,7 +991,7 @@ xa_be_x64_dss_intra_rev(Rxs, GcFloor, SafeSlotMin, PinM, DeadM, Acc, Chg) ->
                     false -> DeadM
                 end,
                 xa_be_x64_dss_intra_rev(Rest, GcFloor, SafeSlotMin, PinM, D1_5, al_cons(Ins, Acc), Chg);
-                AlCase_8 when AlCase_8 =:= 0; AlCase_8 =:= 5; AlCase_8 =:= 6; AlCase_8 =:= 7; AlCase_8 =:= 8; AlCase_8 =:= 9; AlCase_8 =:= 20; AlCase_8 =:= 21; AlCase_8 =:= 51; AlCase_8 =:= 59; AlCase_8 =:= 60; AlCase_8 =:= 63; AlCase_8 =:= 64; AlCase_8 =:= 65; AlCase_8 =:= 66; AlCase_8 =:= 67; AlCase_8 =:= 68; AlCase_8 =:= 72; AlCase_8 =:= 73; AlCase_8 =:= 74; AlCase_8 =:= 75; AlCase_8 =:= 186; AlCase_8 =:= 191; AlCase_8 =:= 238 -> xa_be_x64_dss_intra_rev(
+                AlCase_8 when AlCase_8 =:= 0; AlCase_8 =:= 5; AlCase_8 =:= 6; AlCase_8 =:= 7; AlCase_8 =:= 8; AlCase_8 =:= 9; AlCase_8 =:= 15; AlCase_8 =:= 20; AlCase_8 =:= 21; AlCase_8 =:= 51; AlCase_8 =:= 53; AlCase_8 =:= 54; AlCase_8 =:= 55; AlCase_8 =:= 59; AlCase_8 =:= 60; AlCase_8 =:= 63; AlCase_8 =:= 64; AlCase_8 =:= 65; AlCase_8 =:= 66; AlCase_8 =:= 67; AlCase_8 =:= 68; AlCase_8 =:= 71; AlCase_8 =:= 72; AlCase_8 =:= 73; AlCase_8 =:= 74; AlCase_8 =:= 75; AlCase_8 =:= 186; AlCase_8 =:= 191; AlCase_8 =:= 238; AlCase_8 =:= 243; AlCase_8 =:= 244 -> xa_be_x64_dss_intra_rev(
                     Rest,
                     GcFloor,
                     SafeSlotMin,
@@ -1305,7 +1305,42 @@ xa_be_x64_dss_rebuild(Blks, Sum, B, Sm, AllM, Lin, Acc, Chg) ->
             xa_be_x64_dss_rebuild(Blks, Sum, al_wrap((B - 1)), Sm, AllM, Lin, al_car(R), al_cdr(R))
     end.
 
-%% Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+%% True when any string operand of `args` is a local label defined in `lbl-m`.
+% local
+xa_be_x64_dss_args_ref_lbl_p(Args, LblM) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case (is_list(al_car(Args)) andalso maps:is_key(al_car(Args), LblM)) of
+            true -> true;
+            false -> xa_be_x64_dss_args_ref_lbl_p(al_cdr(Args), LblM)
+        end
+    end.
+
+%% True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+%% (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+%% or updates the catch stack (`op 71` `mov gs:[208], r`).
+% local
+xa_be_x64_dss_has_addr_lbl_p(Xs, LblM) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 0) orelse (Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 7) orelse (Op =:= 8)) of
+                true -> xa_be_x64_dss_has_addr_lbl_p(al_cdr(Xs), LblM);
+                false -> case (((Op =:= 71) andalso (al_nth(1, Ins) =:= 208)) orelse
+                    (((Op =:= 15) orelse (Op =:= 16)) andalso maps:is_key(al_nth(2, Ins), LblM)) orelse
+                    (((Op =:= 17) orelse (Op =:= 47)) andalso
+                        (maps:is_key(al_nth(1, Ins), LblM) orelse maps:is_key(al_nth(2, Ins), LblM))) orelse
+                    al_truthy(xa_be_x64_dss_args_ref_lbl_p(al_cdr(Ins), LblM))) of
+                    true -> true;
+                    false -> xa_be_x64_dss_has_addr_lbl_p(al_cdr(Xs), LblM)
+                end
+            end
+    end.
+
+%% Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+%% (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 % local
 xa_be_x64_dss_cfg(Ir, GcFloor, SafeSlotMin, UsedM, PinM) ->
     Sb = xa_be_x64_dss_slot_bits(maps:keys(UsedM), GcFloor, SafeSlotMin, PinM, 0, #{}),
@@ -1324,9 +1359,7 @@ xa_be_x64_dss_cfg(Ir, GcFloor, SafeSlotMin, UsedM, PinM) ->
             Blks = al_car(Sp),
             LblM = al_cdr(Sp),
             Nb = al_len(Blks),
-            Sum = xa_be_x64_dss_prep(Blks, 0, Nb, LblM, Sm, AllM, nil),
-            Lin = xa_be_x64_dss_fp(Sum, Nb, AllM, 32, al_vec(lists:duplicate(Nb, 0))),
-            case (Lin =:= nil orelse Lin =:= []) of
+            case al_truthy(xa_be_x64_dss_has_addr_lbl_p(Ir, LblM)) of
                 true ->
                     R_1 = xa_be_x64_dss_intra_rev(lists:reverse(Ir), GcFloor, SafeSlotMin, PinM, #{}, nil, nil),
                     case al_truthy(al_cdr(R_1)) of
@@ -1334,16 +1367,27 @@ xa_be_x64_dss_cfg(Ir, GcFloor, SafeSlotMin, UsedM, PinM) ->
                         false -> Ir
                     end;
                 false ->
-                    Res = xa_be_x64_dss_rebuild(Blks, Sum, al_wrap((Nb - 1)), Sm, AllM, Lin, nil, nil),
-                    case al_truthy(al_cdr(Res)) of
-                        true -> al_car(Res);
-                        false -> Ir
+                    Sum = xa_be_x64_dss_prep(Blks, 0, Nb, LblM, Sm, AllM, nil),
+                    Lin = xa_be_x64_dss_fp(Sum, Nb, AllM, 32, al_vec(lists:duplicate(Nb, 0))),
+                    case (Lin =:= nil orelse Lin =:= []) of
+                        true ->
+                            R_2 = xa_be_x64_dss_intra_rev(lists:reverse(Ir), GcFloor, SafeSlotMin, PinM, #{}, nil, nil),
+                            case al_truthy(al_cdr(R_2)) of
+                                true -> al_car(R_2);
+                                false -> Ir
+                            end;
+                        false ->
+                            Res = xa_be_x64_dss_rebuild(Blks, Sum, al_wrap((Nb - 1)), Sm, AllM, Lin, nil, nil),
+                            case al_truthy(al_cdr(Res)) of
+                                true -> al_car(Res);
+                                false -> Ir
+                            end
                     end
             end
     end.
 
 %% Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-%% globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+%% globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 xa_be_x64_dead_slot_stores(Ir, Fr, SafeSlotMin, HasFpGetP) ->
     GcFloor = case al_truthy(xa_be_x64_fr_counted_p(Fr)) of
         true -> al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(Fr)))));

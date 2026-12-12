@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -984,9 +984,13 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 7n:
       case 8n:
       case 9n:
+      case 15n:
       case 20n:
       case 21n:
       case 51n:
+      case 53n:
+      case 54n:
+      case 55n:
       case 59n:
       case 60n:
       case 63n:
@@ -995,6 +999,7 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 66n:
       case 67n:
       case 68n:
+      case 71n:
       case 72n:
       case 73n:
       case 74n:
@@ -1002,6 +1007,8 @@ function xaBeX64DssIntraRev(rxs, gcFloor, safeSlotMin, pinM, deadM, acc, chg) {
       case 186n:
       case 191n:
       case 238n:
+      case 243n:
+      case 244n:
       {
         return xaBeX64DssIntraRev(rest, gcFloor, safeSlotMin, pinM, ((al_len(deadM) === 0n) ? deadM : new Map()), cons(ins, acc), chg);
       }
@@ -1314,7 +1321,47 @@ function xaBeX64DssRebuild(blks, sum_2, b, sm, allM, lin, acc, chg) {
   }
 }
 
-/** Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE. */
+/** True when any string operand of `args` is a local label defined in `lbl-m`. */
+// local
+function xaBeX64DssArgsRefLblP(args, lblM) {
+  if ((args === null)) {
+    return null;
+  } else if ((stringp(head(args)) && lblM.has(head(args)))) {
+    return true;
+  } else {
+    return xaBeX64DssArgsRefLblP(tail(args), lblM);
+  }
+}
+
+/**
+ * True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+ * (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+ * or updates the catch stack (`op 71` `mov gs:[208], r`).
+ */
+// local
+function xaBeX64DssHasAddrLblP(xs, lblM) {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 5n) || (op === 6n) || (op === 7n) || (op === 8n))) {
+      return xaBeX64DssHasAddrLblP(tail(xs), lblM);
+    } else if ((((op === 71n) && (nth(1n, ins) === 208n)) ||
+      (((op === 15n) || (op === 16n)) && lblM.has(nth(2n, ins))) ||
+      (((op === 17n) || (op === 47n)) && (lblM.has(nth(1n, ins)) || lblM.has(nth(2n, ins)))) ||
+      al_truthy(xaBeX64DssArgsRefLblP(tail(ins), lblM)))) {
+      return true;
+    } else {
+      return xaBeX64DssHasAddrLblP(tail(xs), lblM);
+    }
+  }
+}
+
+/**
+ * Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+ * (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
+ */
 // local
 function xaBeX64DssCfg(ir, gcFloor, safeSlotMin, usedM, pinM) {
   const sb = xaBeX64DssSlotBits(mapKeys(usedM), gcFloor, safeSlotMin, pinM, 0n, new Map());
@@ -1333,9 +1380,7 @@ function xaBeX64DssCfg(ir, gcFloor, safeSlotMin, usedM, pinM) {
     const blks = head(sp);
     const lblM = tail(sp);
     const nb = al_len(blks);
-    const sum_2 = xaBeX64DssPrep(blks, 0n, nb, lblM, sm, allM, null);
-    const lin = xaBeX64DssFp(sum_2, nb, allM, 32n, new Array(al_idx(nb)).fill(0n));
-    if ((lin === null)) {
+    if (al_truthy(xaBeX64DssHasAddrLblP(ir, lblM))) {
       const r = xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, new Map(), null, null);
       if (al_truthy(tail(r))) {
         return head(r);
@@ -1343,11 +1388,22 @@ function xaBeX64DssCfg(ir, gcFloor, safeSlotMin, usedM, pinM) {
         return ir;
       }
     } else {
-      const res = xaBeX64DssRebuild(blks, sum_2, al_wrap((nb - 1n)), sm, allM, lin, null, null);
-      if (al_truthy(tail(res))) {
-        return head(res);
+      const sum_2 = xaBeX64DssPrep(blks, 0n, nb, lblM, sm, allM, null);
+      const lin = xaBeX64DssFp(sum_2, nb, allM, 32n, new Array(al_idx(nb)).fill(0n));
+      if ((lin === null)) {
+        const r = xaBeX64DssIntraRev(reverse(ir), gcFloor, safeSlotMin, pinM, new Map(), null, null);
+        if (al_truthy(tail(r))) {
+          return head(r);
+        } else {
+          return ir;
+        }
       } else {
-        return ir;
+        const res = xaBeX64DssRebuild(blks, sum_2, al_wrap((nb - 1n)), sm, allM, lin, null, null);
+        if (al_truthy(tail(res))) {
+          return head(res);
+        } else {
+          return ir;
+        }
       }
     }
   }
@@ -1355,7 +1411,7 @@ function xaBeX64DssCfg(ir, gcFloor, safeSlotMin, usedM, pinM) {
 
 /**
  * Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
- * globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+ * globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
  */
 function xaBeX64DeadSlotStores(ir, fr, safeSlotMin, hasFpGetP) {
   const gcFloor = (al_truthy(xaBeX64FrCountedP(fr)) ? al_wrap((-8n - al_wrap((8n * xaBeX64FrNTot(fr))))) : -8n);
