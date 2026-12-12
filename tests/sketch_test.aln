@@ -306,10 +306,56 @@
                 (equal (ok (sk/cms-add-batch c keys)) (ok (sk/cms-add-batch c flat))))
       "packed signed integer boundaries")))
 
+;; Build a zero-filled byte string of length n for empty dense HLL wire fixtures.
+(def- zero-bytes ((n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx<= n 0) (strbuf-to-str sb))
+    ((fx>= n 8) (zero-bytes (fx- n 8) (strbuf-push-u64! sb 0)))
+    (t (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0)))))
+
+;; Construct an empty dense HLL++ state at precision p (4..18) via hll-deserialize.
+(def- empty-dense-hll ((p i64) (seed i64)) -> i64-vec
+  (let ((m (fxshl 1 p)))
+    (ok (sk/hll-deserialize
+          (cat "HLL1" (bytes-byte p) (bytes-byte 1) (bytes-u32 seed) (bytes-u32 0) (bytes-u32 m)
+               (zero-bytes m (strbuf-new m)))))))
+
+;; Fill an i64-vec with fixnum keys [start .. start+n).
+(def- range-i64-vec ((start i64) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (range-i64-vec start (fx+ i 1) n (put v i (fx+ start i)))))
+
+;; Fill a boxed vec with fixnum keys [start .. start+n).
+(def- range-box-vec ((start i64) (i i64) (n i64) (v (!vec int))) -> (vec int)
+  (if (fx>= i n) v (range-box-vec start (fx+ i 1) n (put v i (fx+ start i)))))
+
+;; True when any register in v[i..e) is non-zero.
+(def- any-nonzero-lane? ((v i64-vec) (i i64) (e i64)) -> bool
+  (cond ((fx>= i e) nil) ((not (fx= (at v i) 0)) t) (t (any-nonzero-lane? v (fx+ i 1) e))))
+
+;; Verify HLL++ p=17 and p=18 dense range/batch fast paths preserve all 17/18 register index bits (no 65535 mask).
+(def- hll-high-precision-checks () -> bool
+  (let* ((d17 (empty-dense-hll 17 42)) (d18 (empty-dense-hll 18 99))
+         (ki (range-i64-vec -250 0 500 (i64-vec-make 500 0)))
+         (kb (range-box-vec -250 0 500 (vec-make 500 0)))
+         (r17 (ok (sk/hll-add-range d17 -250 500)))
+         (i17 (ok (sk/hll-add-batch d17 ki)))
+         (b17 (ok (sk/hll-add-batch d17 kb)))
+         (r18 (ok (sk/hll-add-range d18 -250 500)))
+         (i18 (ok (sk/hll-add-batch d18 ki)))
+         (b18 (ok (sk/hll-add-batch d18 kb))))
+    (check (and (equal (ok (sk/hll-serialize r17)) (ok (sk/hll-serialize b17)))
+                (equal (ok (sk/hll-serialize i17)) (ok (sk/hll-serialize b17)))
+                (any-nonzero-lane? r17 (fx+ 5 65536) (len r17))
+                (equal (ok (sk/hll-serialize r18)) (ok (sk/hll-serialize b18)))
+                (equal (ok (sk/hll-serialize i18)) (ok (sk/hll-serialize b18)))
+                (any-nonzero-lane? r18 (fx+ 5 131072) (len r18)))
+      "hll p=17/18 dense fast-path register indexing")))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
            (hostile-checks) (corrupt-checks) (wide-candidate-checks) (small-bloom-checks)
            (td-exact-merge-checks) (td-capacity-checks) (rv-boundary-checks) (untouched-checks)
-           (td-streaming-accuracy-checks) (td-singleton-cdf-checks) (packed-boundaries))
+           (td-streaming-accuracy-checks) (td-singleton-cdf-checks) (packed-boundaries)
+           (hll-high-precision-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
