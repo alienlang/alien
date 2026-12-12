@@ -82,13 +82,19 @@
   (def h3-state-score ((st HyperionState)) -> i64 (i32-vec-ref (hyperionstate-sc st) 1))
 
   (def- seed-obs ((ob f64-vec) (i i64) (s i64)) -> f64-vec
-    (if (fx>= i 14) ob
-      (let* ((s1 (gcore/ag-rng-next s)) (s2 (gcore/ag-rng-next s1))
+    (if (fx>= i 14)
+      ob
+      (let* ((s1 (gcore/ag-rng-next s))
+             (s2 (gcore/ag-rng-next s1))
              (o (fx* i 8))
              (lane (f64- (f64* (gcore/ag-rng-f64 s1) 4.4) 2.2))
              (z (f64+ 8.0 (f64* (gcore/ag-i64->f64 i) 3.4)))
              (k (fxmod i 3))
-             (hy (if (fx= k 0) 1.55 (if (fx= k 1) 0.95 0.65)))
+             (hy
+               (cond
+                 ((fx= k 0) 1.55)
+                 ((fx= k 1) 0.95)
+                 (t 0.65)))
              (y (if (fx= k 2) 0.25 (f64- hy 1.55))))
         (seed-obs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ob
                     o 1.0) (fx+ o 1) lane) (fx+ o 2) y) (fx+ o 3) z) (fx+ o 4) 0.42) (fx+ o 5) hy) (fx+ o 6) (gcore/ag-i64->f64 k)) (fx+ o 7) 1.0)
@@ -105,9 +111,32 @@
                       (fx+ o 6) 0.0) (fx+ o 7) (gcore/ag-i64->f64 (fxmod i 2)))
                     (fx+ i 1) s1))))
 
+  ;; Saturating i32 addition bounded to [0, 2147483647] so i32-vec-set never traps on high counters.
+  (def- sat-i32-add ((a i64) (b i64)) -> i64
+    (let ((s (fx+ a b)))
+      (cond
+        ((fx> s 2147483647) 2147483647)
+        ((fx< s 0) 0)
+        (t s))))
+
+  ;; Overflow-free f64 remainder for scroll offsets (avoids f64->int trap on huge restored floats).
+  (def- safe-fmod ((v f64) (m f64)) -> f64
+    (let ((q (f64/ v m)))
+      (if (or (not (f64= (f64- q q) 0.0)) (f64< q -4.5e15) (f64> q 4.5e15))
+        0.0
+        (f64- v (f64* (gcore/ag-i64->f64 (f64->int q)) m)))))
+
   (def h3-init ((seed i64) (vw i64) (vh i64)) -> HyperionState
-    (let* ((w (if (fx< vw 160) 360 vw))
-           (h (if (fx< vh 160) 640 vh))
+    (let* ((w
+             (cond
+               ((fx< vw 160) 360)
+               ((fx> vw 8192) 8192)
+               (t vw)))
+           (h
+             (cond
+               ((fx< vh 160) 640)
+               ((fx> vh 8192) 8192)
+               (t vh)))
            (s0 (if (fx= seed 0) 20263000 (fxand seed 2147483647)))
            (sc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 24 0)
                  3 (u32->i32 s0)) 4 (u32->i32 s0)) 6 1) 10 w) 11 h))
@@ -152,35 +181,41 @@
           (step-obs (f64-vec-set ob (fx+ o 3) z1) (fx+ i 1) dz rng)))))
 
   (def- step-gates ((st HyperionState) (i i64) (dz f64) (spin f64) (sx f64) (sy f64) (rng i64)) -> HyperionState
-    (if (fx>= i 4) st
-      (let* ((gt (hyperionstate-gates st)) (o (fx* i 8))
-             (gx (f64-vec-ref gt (fx+ o 1))) (gy (f64-vec-ref gt (fx+ o 2)))
+    (if (fx>= i 4)
+      st
+      (let* ((gt (hyperionstate-gates st))
+             (o (fx* i 8))
+             (gx (f64-vec-ref gt (fx+ o 1)))
+             (gy (f64-vec-ref gt (fx+ o 2)))
              (z1 (f64- (f64-vec-ref gt (fx+ o 3)) dz))
              (ang (f64+ (f64-vec-ref gt (fx+ o 5)) spin))
              (passed (f64-vec-ref gt (fx+ o 6)))
              (hit (and (not (f64> passed 0.0)) (f64< z1 2.2) (f64> z1 0.8)
                        (f64< (gcore/ag-f64-abs (f64- sx gx)) 1.55) (f64< (gcore/ag-f64-abs (f64- sy gy)) 1.45))))
-        (if (f64< z1 0.7)
-          (let* ((r1 (gcore/ag-rng-next (fx+ rng (fx* i 53))))
-                 (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 2.4))
-                 (g1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set gt (fx+ o 1) nx) (fx+ o 3) (f64+ z1 52.0)) (fx+ o 5) ang) (fx+ o 6) 0.0)))
-            (step-gates (make-hyperionstate (hyperionstate-sc st) (hyperionstate-sf st) (hyperionstate-obs st) g1
-                                            (hyperionstate-lasers st) (hyperionstate-shards st) (hyperionstate-params st))
-                        (fx+ i 1) dz spin sx sy r1))
-          (if hit
-            (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st))
-                   (g1 (f64-vec-set (f64-vec-set (f64-vec-set gt (fx+ o 3) z1) (fx+ o 5) ang) (fx+ o 6) 1.0))
-                   (combo (fx+ (i32-vec-ref sc 6) 1))
-                   (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc
-                          1 (fx+ (i32-vec-ref sc 1) (fx* 250 combo))) 5 (fx+ (i32-vec-ref sc 5) 1)) 6 combo) 8 45) 9 3))
-                   (sf1 (f64-vec-set (f64-vec-set sf 6 (f64+ (f64-vec-ref sf 6) 3.5)) 7 1.0))
-                   (sh1 (burst-shards (hyperionstate-shards st) 0 gx gy 2.5 (f64-vec-ref gt (fx+ o 7)) rng)))
-              (step-gates (make-hyperionstate sc1 sf1 (hyperionstate-obs st) g1 (hyperionstate-lasers st) sh1 (hyperionstate-params st))
-                          (fx+ i 1) dz spin sx sy rng))
-            (step-gates (make-hyperionstate (hyperionstate-sc st) (hyperionstate-sf st) (hyperionstate-obs st)
-                                            (f64-vec-set (f64-vec-set gt (fx+ o 3) z1) (fx+ o 5) ang)
-                                            (hyperionstate-lasers st) (hyperionstate-shards st) (hyperionstate-params st))
-                        (fx+ i 1) dz spin sx sy rng))))))
+        (cond
+          ((f64< z1 0.7)
+           (let* ((r1 (gcore/ag-rng-next (fx+ rng (fx* i 53))))
+                  (nx (f64* (f64- (gcore/ag-rng-f64 r1) 0.5) 2.4))
+                  (g1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set gt (fx+ o 1) nx) (fx+ o 3) (f64+ z1 52.0)) (fx+ o 5) ang) (fx+ o 6) 0.0)))
+             (step-gates (make-hyperionstate (hyperionstate-sc st) (hyperionstate-sf st) (hyperionstate-obs st) g1
+                                             (hyperionstate-lasers st) (hyperionstate-shards st) (hyperionstate-params st))
+                         (fx+ i 1) dz spin sx sy r1)))
+          (hit
+           (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st))
+                  (g1 (f64-vec-set (f64-vec-set (f64-vec-set gt (fx+ o 3) z1) (fx+ o 5) ang) (fx+ o 6) 1.0))
+                  (combo (sat-i32-add (i32-vec-ref sc 6) 1))
+                  (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc
+                         1 (sat-i32-add (i32-vec-ref sc 1) (fx* 250 (if (fx> combo 1000) 1000 combo))))
+                         5 (sat-i32-add (i32-vec-ref sc 5) 1)) 6 combo) 8 45) 9 3))
+                  (sf1 (f64-vec-set (f64-vec-set sf 6 (f64+ (f64-vec-ref sf 6) 3.5)) 7 1.0))
+                  (sh1 (burst-shards (hyperionstate-shards st) 0 gx gy 2.5 (f64-vec-ref gt (fx+ o 7)) rng)))
+             (step-gates (make-hyperionstate sc1 sf1 (hyperionstate-obs st) g1 (hyperionstate-lasers st) sh1 (hyperionstate-params st))
+                         (fx+ i 1) dz spin sx sy rng)))
+          (t
+           (step-gates (make-hyperionstate (hyperionstate-sc st) (hyperionstate-sf st) (hyperionstate-obs st)
+                                           (f64-vec-set (f64-vec-set gt (fx+ o 3) z1) (fx+ o 5) ang)
+                                           (hyperionstate-lasers st) (hyperionstate-shards st) (hyperionstate-params st))
+                       (fx+ i 1) dz spin sx sy rng))))))
 
   (def- step-lasers ((ls f64-vec) (i i64) (dt f64)) -> f64-vec
     (if (fx>= i 18) ls
@@ -203,31 +238,35 @@
                            (fx+ o 1) nx) (fx+ o 2) ny) (fx+ o 3) nz) (fx+ i 1) dt dz))))))
 
   (def- resolve-laser-hits ((st HyperionState) (oi i64) (li i64)) -> HyperionState
-    (if (fx>= oi 14) st
-      (let* ((ob (hyperionstate-obs st)) (oo (fx* oi 8)))
-        (if (or (not (f64> (f64-vec-ref ob oo) 0.0)) (f64< (f64-vec-ref ob (fx+ oo 6)) 1.5))
-          (resolve-laser-hits st (fx+ oi 1) 0)
-          (if (fx>= li 18)
-            (resolve-laser-hits st (fx+ oi 1) 0)
-            (let* ((ls (hyperionstate-lasers st)) (lo (fx* li 6)))
-              (if (not (f64> (f64-vec-ref ls lo) 0.0))
-                (resolve-laser-hits st oi (fx+ li 1))
-                (let* ((dx (gcore/ag-f64-abs (f64- (f64-vec-ref ob (fx+ oo 1)) (f64-vec-ref ls (fx+ lo 1)))))
-                       (dz (gcore/ag-f64-abs (f64- (f64-vec-ref ob (fx+ oo 3)) (f64-vec-ref ls (fx+ lo 3))))))
-                  (if (and (f64< dx 0.95) (f64< dz 2.2))
-                    (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st))
-                           (ob1 (f64-vec-set ob oo 0.0)) (ls1 (f64-vec-set ls lo 0.0))
-                           (sh1 (burst-shards (hyperionstate-shards st) 0
-                                  (f64-vec-ref ob (fx+ oo 1)) (f64-vec-ref ob (fx+ oo 2))
-                                  (f64-vec-ref ob (fx+ oo 3)) 1.0 (u32-at sc 4)))
-                           (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc 1 (fx+ (i32-vec-ref sc 1) 150)) 9 2) 18 (fx+ (i32-vec-ref sc 18) 1)))
-                           (sf1 (f64-vec-set sf 6 (f64+ (f64-vec-ref sf 6) 2.6))))
-                      (resolve-laser-hits (make-hyperionstate sc1 sf1 ob1 (hyperionstate-gates st) ls1 sh1 (hyperionstate-params st))
-                                          (fx+ oi 1) 0))
-                    (resolve-laser-hits st oi (fx+ li 1)))))))))))
+    (if (fx>= oi 14)
+      st
+      (let* ((ob (hyperionstate-obs st))
+             (oo (fx* oi 8)))
+        (cond
+          ((or (not (f64> (f64-vec-ref ob oo) 0.0)) (f64< (f64-vec-ref ob (fx+ oo 6)) 1.5))
+           (resolve-laser-hits st (fx+ oi 1) 0))
+          ((fx>= li 18) (resolve-laser-hits st (fx+ oi 1) 0))
+          (t
+           (let* ((ls (hyperionstate-lasers st)) (lo (fx* li 6)))
+             (if (not (f64> (f64-vec-ref ls lo) 0.0))
+               (resolve-laser-hits st oi (fx+ li 1))
+               (let* ((dx (gcore/ag-f64-abs (f64- (f64-vec-ref ob (fx+ oo 1)) (f64-vec-ref ls (fx+ lo 1)))))
+                      (dz (gcore/ag-f64-abs (f64- (f64-vec-ref ob (fx+ oo 3)) (f64-vec-ref ls (fx+ lo 3))))))
+                 (if (and (f64< dx 0.95) (f64< dz 2.2))
+                   (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st))
+                          (ob1 (f64-vec-set ob oo 0.0)) (ls1 (f64-vec-set ls lo 0.0))
+                          (sh1 (burst-shards (hyperionstate-shards st) 0
+                                 (f64-vec-ref ob (fx+ oo 1)) (f64-vec-ref ob (fx+ oo 2))
+                                 (f64-vec-ref ob (fx+ oo 3)) 1.0 (u32-at sc 4)))
+                          (sc1 (i32-vec-set (i32-vec-set (i32-vec-set sc 1 (sat-i32-add (i32-vec-ref sc 1) 150)) 9 2) 18 (sat-i32-add (i32-vec-ref sc 18) 1)))
+                          (sf1 (f64-vec-set sf 6 (f64+ (f64-vec-ref sf 6) 2.6))))
+                     (resolve-laser-hits (make-hyperionstate sc1 sf1 ob1 (hyperionstate-gates st) ls1 sh1 (hyperionstate-params st))
+                                         (fx+ oi 1) 0))
+                   (resolve-laser-hits st oi (fx+ li 1)))))))))))
 
   (def- step-one ((st HyperionState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride))) -> HyperionState
-    (let* ((sc0 (hyperionstate-sc st)) (sf0 (hyperionstate-sf st))
+    (let* ((sc0 (hyperionstate-sc st))
+           (sf0 (hyperionstate-sf st))
            (p (match ov-opt ((r/None) (hyperionstate-params st)) ((r/Some ov) (gcore/agoverride-params ov))))
            (mg (match ov-opt ((r/None) (u32-at sc0 16)) ((r/Some ov) (gcore/agoverride-gen ov))))
            (has-ov (match ov-opt ((r/None) (i32-vec-ref sc0 17)) ((r/Some _) 1)))
@@ -237,21 +276,34 @@
            (rng1 (gcore/ag-rng-next (fx+ (u32-at sc0 4) tick)))
            (vw-i (if (fx< (gcore/aginput-vw in) 160) (i32-vec-ref sc0 10) (gcore/aginput-vw in)))
            (vh-i (if (fx< (gcore/aginput-vh in) 160) (i32-vec-ref sc0 11) (gcore/aginput-vh in)))
-           (vw (gcore/ag-i64->f64 vw-i)) (vh (gcore/ag-i64->f64 vh-i))
-           (sx0 (f64-vec-ref sf0 0)) (sy0 (f64-vec-ref sf0 1))
+           (vw (gcore/ag-i64->f64 vw-i))
+           (vh (gcore/ag-i64->f64 vh-i))
+           (sx0 (f64-vec-ref sf0 0))
+           (sy0 (f64-vec-ref sf0 1))
            (kd (gcore/aginput-keys-down in))
            (pf (gcore/aginput-ptr-flags in))
-           (ptx (gcore/aginput-ptr-x in)) (pty (gcore/aginput-ptr-y in))
+           (ptx (gcore/aginput-ptr-x in))
+           (pty (gcore/aginput-ptr-y in))
            (has-ptr (not (fx= (fxand pf 1) 0)))
            (dx-k (f64- (if (not (fx= (fxand kd 8) 0)) 1.0 0.0) (if (not (fx= (fxand kd 4) 0)) 1.0 0.0)))
            (dy-k (f64- (if (not (fx= (fxand kd 1) 0)) 1.0 0.0) (if (not (fx= (fxand kd 2) 0)) 1.0 0.0)))
            (has-key (or (not (f64= dx-k 0.0)) (not (f64= dy-k 0.0))))
-           (target-x (if has-ptr (gcore/ag-f64-clamp (f64* (f64- (f64/ ptx vw) 0.5) 4.4) -2.1 2.1)
-                       (if has-key (gcore/ag-f64-clamp (f64+ sx0 (f64* (f64* dx-k (f64-vec-ref p 12)) dt)) -2.1 2.1)
-                         (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.036)) 1.35))))
-           (target-y (if has-ptr (gcore/ag-f64-clamp (f64- 0.65 (f64* (f64/ pty vh) 1.75)) -0.95 0.75)
-                       (if has-key (gcore/ag-f64-clamp (f64+ sy0 (f64* (f64* dy-k 2.6) dt)) -0.95 0.75)
-                         (f64+ -0.25 (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 tick) 0.05)) 0.36)))))
+           (target-x
+             (cond
+               (has-ptr
+                (gcore/ag-f64-clamp (f64* (f64- (f64/ ptx vw) 0.5) 4.4) -2.1 2.1))
+               (has-key
+                (gcore/ag-f64-clamp (f64+ sx0 (f64* (f64* dx-k (f64-vec-ref p 12)) dt)) -2.1 2.1))
+               (t
+                (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.036)) 1.35))))
+           (target-y
+             (cond
+               (has-ptr
+                (gcore/ag-f64-clamp (f64- 0.65 (f64* (f64/ pty vh) 1.75)) -0.95 0.75))
+               (has-key
+                (gcore/ag-f64-clamp (f64+ sy0 (f64* (f64* dy-k 2.6) dt)) -0.95 0.75))
+               (t
+                (f64+ -0.25 (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 tick) 0.05)) 0.36)))))
            (sx (f64+ sx0 (f64* (f64- target-x sx0) 0.18)))
            (sy (f64+ sy0 (f64* (f64- target-y sy0) 0.18)))
            (svx (f64/ (f64- sx sx0) dt))
@@ -278,7 +330,7 @@
            (zone (fxmod (fx/ tick 450) 3))
            (sc1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
                   (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sc0
-                    0 (u32->i32 tick)) 1 (fx+ (i32-vec-ref sc0 1) 4)) 2 zone) 4 (u32->i32 rng1))
+                    0 (u32->i32 tick)) 1 (sat-i32-add (i32-vec-ref sc0 1) 4)) 2 zone) 4 (u32->i32 rng1))
                     7 fcd1) 8 boost1) 9 (if do-fire 1 0)) 10 vw-i) 11 vh-i)
                     15 (u32->i32 cseq)) 16 (u32->i32 mg)) 17 has-ov))
            (sf1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set sf0
@@ -313,7 +365,7 @@
       (let* ((ang (f64* (gcore/ag-i64->f64 i) 2.39996323))
              (rad (f64+ 0.45 (f64* (gcore/ag-i64->f64 (fxmod (fx* i 7) 13)) 0.14)))
              (raw (f64+ zscr (f64* (gcore/ag-i64->f64 i) 1.37)))
-             (z0 (f64- 26.0 (f64- raw (f64* (gcore/ag-i64->f64 (f64->int (f64/ raw 24.0))) 24.0))))
+             (z0 (f64- 26.0 (safe-fmod raw 24.0)))
              (z1 (if (f64< z0 1.2) 1.2 z0))
              (z2 (f64+ z1 (f64* 2.2 slen)))
              (wx (f64* (gcore/ag-cos ang) (f64* rad 3.6)))
@@ -351,12 +403,23 @@
 
   (def- emit-obs-slice ((db gdraw/AgDrawBuf) (i i64) (zlo f64) (zhi f64) (ob f64-vec)
                         (cx f64) (cy f64) (focal f64) (cr f64) (sr f64) (os f64)) -> gdraw/AgDrawBuf
-    (if (fx>= i 14) db
-      (let* ((o (fx* i 8)) (act (f64-vec-ref ob o)) (z (f64-vec-ref ob (fx+ o 3))))
+    (if (fx>= i 14)
+      db
+      (let* ((o (fx* i 8))
+             (act (f64-vec-ref ob o))
+             (z (f64-vec-ref ob (fx+ o 3))))
         (if (and (f64> act 0.0) (not (f64< z zlo)) (f64< z zhi))
-          (let* ((k (f64->int (f64-vec-ref ob (fx+ o 6))))
-                 (base (if (fx= k 0) 259419903 (if (fx= k 1) 2116210431 3188866303)))
-                 (rim  (if (fx= k 0) 886282751 (if (fx= k 1) 3900307967 4218521087)))
+          (let* ((k (f64->int (gcore/ag-f64-clamp (f64-vec-ref ob (fx+ o 6)) 0.0 2.0)))
+                 (base
+                   (cond
+                     ((fx= k 0) 259419903)
+                     ((fx= k 1) 2116210431)
+                     (t 3188866303)))
+                 (rim
+                   (cond
+                     ((fx= k 0) 886282751)
+                     ((fx= k 1) 3900307967)
+                     (t 4218521087)))
                  (dn (m3/m3-emit-box db (f64-vec-ref ob (fx+ o 1)) (f64-vec-ref ob (fx+ o 2)) z
                        (f64* (f64-vec-ref ob (fx+ o 4)) os) (f64* (f64-vec-ref ob (fx+ o 5)) os)
                        0.48 cx cy focal cr sr base rim 185608447 46.0)))
@@ -406,10 +469,14 @@
             (emit-3d-shards (gdraw/agdl-circle db 1 px py rad col 0) sh (fx+ i 1) cx cy focal cr sr))))))
 
   (def h3-render ((st HyperionState)) -> str
-    (let* ((sc (hyperionstate-sc st)) (sf (hyperionstate-sf st)) (p (hyperionstate-params st))
+    (let* ((sc (hyperionstate-sc st))
+           (sf (hyperionstate-sf st))
+           (p (hyperionstate-params st))
            (tick (u32-at sc 0))
-           (vw-i (i32-vec-ref sc 10)) (vh-i (i32-vec-ref sc 11))
-           (vw (gcore/ag-i64->f64 vw-i)) (vh (gcore/ag-i64->f64 vh-i))
+           (vw-i (i32-vec-ref sc 10))
+           (vh-i (i32-vec-ref sc 11))
+           (vw (gcore/ag-i64->f64 vw-i))
+           (vh (gcore/ag-i64->f64 vh-i))
            (sh (f64-vec-ref sf 6))
            (shx (f64* (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 2.1)) sh))
            (shy (f64* (gcore/ag-cos (f64* (gcore/ag-i64->f64 tick) 2.5)) sh))
@@ -417,15 +484,32 @@
            (cy (f64+ (f64* vh 0.36) shy))
            (focal (f64-vec-ref p 2))
            (roll (f64-vec-ref sf 4))
-           (cr (gcore/ag-cos roll)) (sr (gcore/ag-sin roll))
+           (cr (gcore/ag-cos roll))
+           (sr (gcore/ag-sin roll))
            (zscr (f64-vec-ref sf 5))
-           (zoff-g (f64- zscr (f64* (gcore/ag-i64->f64 (f64->int (f64/ zscr 3.0))) 3.0)))
-           (zoff-w (f64- zscr (f64* (gcore/ag-i64->f64 (f64->int (f64/ zscr 5.2))) 5.2)))
+           (zoff-g (safe-fmod zscr 3.0))
+           (zoff-w (safe-fmod zscr 5.2))
            (zone (i32-vec-ref sc 2))
-           (bg-top (if (fx= zone 0) 84417791 (if (fx= zone 1) 369567999 68429055)))
-           (bg-bot (if (fx= zone 0) 371083519 (if (fx= zone 1) 873548543 187386879)))
-           (acc (if (fx= zone 0) 584314623 (if (fx= zone 1) 4101158655 886282751)))
-           (glw (if (fx= zone 0) 2824206335 (if (fx= zone 1) 951974143 280592895)))
+           (bg-top
+             (cond
+               ((fx= zone 0) 84417791)
+               ((fx= zone 1) 369567999)
+               (t 68429055)))
+           (bg-bot
+             (cond
+               ((fx= zone 0) 371083519)
+               ((fx= zone 1) 873548543)
+               (t 187386879)))
+           (acc
+             (cond
+               ((fx= zone 0) 584314623)
+               ((fx= zone 1) 4101158655)
+               (t 886282751)))
+           (glw
+             (cond
+               ((fx= zone 0) 2824206335)
+               ((fx= zone 1) 951974143)
+               (t 280592895)))
            (ship-sx (m3/m3-proj-x (f64-vec-ref sf 0) (f64-vec-ref sf 1) 2.25 cx focal cr sr))
            (ship-sy (m3/m3-proj-y (f64-vec-ref sf 0) (f64-vec-ref sf 1) 2.25 cy focal cr sr))
            (boost (if (fx> (i32-vec-ref sc 8) 0) 1.0 0.25))
@@ -510,8 +594,13 @@
                       (params (match ov-opt ((r/Some ov) (gcore/agoverride-params ov)) ((r/None) (gcore/ag-param-contract-defaults contract))))
                       (mgen (match ov-opt ((r/Some ov) (gcore/agoverride-gen ov)) ((r/None) 0)))
                       (vw (bytes-u32-at body 24)) (vh (bytes-u32-at body 28))
+                      (score (gcore/agsnapshotheader-score h))
+                      (gates (bytes-u32-at body 8)) (combo (bytes-u32-at body 12))
+                      (fcd (bytes-u32-at body 16)) (boost (bytes-u32-at body 20))
                       (zone (gcore/agsnapshotheader-world-id h)))
-                 (if (or (fx< zone 0) (fx>= zone 3) (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192))
+                 (if (or (fx< zone 0) (fx>= zone 3) (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
+                         (fx> score 2147483647) (fx> gates 2147483647) (fx> combo 2147483647)
+                         (fx> fcd 2147483647) (fx> boost 2147483647))
                    (r/Err (gcore/ag-err-bad-input))
                    (let ((o1 (fx+ 32 (fx* 16 8)))
                          (o2 (fx+ 32 (fx* (fx+ 16 no) 8)))
@@ -552,5 +641,4 @@
                                                       15 (u32->i32 (gcore/agsnapshotheader-commit-seq h)))
                                                       16 (u32->i32 mgen))
                                                       17 (if has-agov 1 0))))
-                                      (r/Ok (make-hyperionstate sc sf ob gt ls sh params)))))))))))))))))))))))
-)
+                                      (r/Ok (make-hyperionstate sc sf ob gt ls sh params))))))))))))))))))))))))

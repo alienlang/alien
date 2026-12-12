@@ -80,8 +80,19 @@
              (let* ((p-a (pr/pr-render (step-pr p1 20)))
                     (p-b (pr/pr-render (step-pr pr-r 20)))
                     (h-a (h3/h3-render (step-h3 h1 20)))
-                    (h-b (h3/h3-render (step-h3 h3-r 20))))
+                    (h-b (h3/h3-render (step-h3 h3-r 20)))
+                    ;; Regression: huge vw/vh clamp + score >= 2^31 snapshot rejection without i32-vec-set trap.
+                    (h-big (h3/h3-init 1 3000000000 3000000000))
+                    (p-big (pr/pr-init 1 3000000000 3000000000))
+                    (h-evil (gcore/ag-encode-agst (h3/h3-schema-hash) 0 2147483648 0 0 0 0 (h3/h3-fixed-dt-us) 0 ""
+                                                  (gcore/ag-agst-body h-snap)))
+                    (p-evil (gcore/ag-encode-agst (pr/pr-schema-hash) 0 2147483648 0 0 0 0 (pr/pr-fixed-dt-us) 0 ""
+                                                  (gcore/ag-agst-body p-snap))))
                (cond
                  ((not (gcore/ag-bytes-eq? p-a p-b)) (fail 19))
                  ((not (gcore/ag-bytes-eq? h-a h-b)) (fail 20))
+                 ((not (fx= (h3/h3-state-tick h-big) 0)) (fail 21))
+                 ((not (fx= (pr/pr-state-tick p-big) 0)) (fail 22))
+                 ((not (r/err-p (h3/h3-restore h-evil))) (fail 23))
+                 ((not (r/err-p (pr/pr-restore p-evil))) (fail 24))
                  (t 0)))))))))))

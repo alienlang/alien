@@ -712,7 +712,27 @@
          (check-silk-rt-case 1 (toc/BwWb) 16000 480 6 t)
          (check-silk-rt-case 2 (toc/BwWb) 6000 960 6 nil)
          (check-silk-exact-edges)
-         multi-ogg-ok)))
+         multi-ogg-ok
+         ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.
+         (let* ((tb (ogg/ogg-crc32-table))
+                (crc-safe (and (fx= (ogg/ogg-crc32 tb "abc" -1 2) 0)
+                               (fx= (ogg/ogg-crc32 tb "abc" 0 10) 0)
+                               (fx= (ogg/ogg-crc32-page tb "short" 0 5) 0)
+                               (fx= (ogg/ogg-crc32-page tb "short" -1 27) 0)))
+                (head-safe (and (res/err-p (ogg/ogg-build-opus-head 1 -1 48000 0))
+                                (res/err-p (ogg/ogg-build-opus-head 1 65536 48000 0))
+                                (res/err-p (ogg/ogg-build-opus-head 1 312 -1 0))
+                                (res/err-p (ogg/ogg-build-opus-head 1 312 48000 40000))))
+                (mux-safe (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+                            ((res/Ok e0)
+                             (match (opus/opus-encode-packet e0 (f64-vec-make 960 0.0) 960)
+                               ((res/Ok ep)
+                                (let ((pkt (opus/opusencodedpacket-bytes ep)))
+                                  (and (res/err-p (ogg/ogg-mux-opus 1 312 48000 0 42 "v" (list pkt pkt) 100))
+                                       (res/err-p (ogg/ogg-mux-opus 1 312 48000 0 42 "v" (list pkt) 1152921504606846975)))))
+                               (_ nil)))
+                            (_ nil))))
+           (and crc-safe head-safe mux-safe)))))
 
 ;; Run all 6 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
 (def main () -> i64
