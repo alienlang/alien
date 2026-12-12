@@ -433463,8 +433463,12 @@ RH U2 ^ !RH0 xA8w
                           0 (call "rt_acr_claim_worker_wake_ex" w))))
           (store-rel i64 (i64->ptr w) 0 0)
           (if (!= wake 0) (call-void "rt_acr_signal_worker" w wake))
+          ;; Preserve the Dekker StoreLoad fence on 0->1 and wake napping peers on ql == 2 / 256k (1..4 / 16k at <= 256 live).
           (if (and (or (> ql 1) (== wake 0))
-                   (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
+                   (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+                       (if (> (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256)
+                         (or (<= ql 2) (== (and ql 255) 0))
+                         (or (<= ql 4) (== (and ql 15) 0)))))
             (call-void "rt_acr_wake_sleeping_peer" w))))
       (ret pid_val))))
 
@@ -438111,8 +438115,15 @@ RH U2 ^ !RH0 xA8w
                     (if (and (== w cur_w) (== sim_d 0) (== timed 0))
                       ,(xa-acr-cl-push-pub-form 'w 'act t)
                       (call-void "rt_acr_runq_push_locked" w act))
-                    (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
-                      (set! wake_peer 1))
+                    (let ((w_cl1 i64 0))
+                      (if (== w cur_w) ,(xa-acr-cl-len-set-form 'w 'w_cl1))
+                      (let ((ql i64 (+ (load i64 (i64->ptr w) 152) w_cl1)))
+                        ;; Preserve the Dekker StoreLoad fence on 0->1 and wake napping peers on ql == 2 / 256k without
+                        ;; reading remote Chase-Lev state when w != cur_w (FIFO depth w+152 <= 2 covers 0->1 and 1->2).
+                        (if (or (<= ql 2) (== (and ql 255) 0)
+                                (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+                                (<= (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 256))
+                          (set! wake_peer 1))))
                     (if (and (!= w cur_w) (!= (load-acq i64 (i64->ptr w) 176) 0))
                       (set! need_wake (call "rt_acr_claim_worker_wake_ex" w))))))))
           (if (== handoff 0) (store-rel i64 (i64->ptr w) 0 0))
@@ -461293,10 +461304,39 @@ RH U2 ^ !RH0 xA8w
        (error "acr-x64-android-selftest: Linux ACR IR lost its GS poll / ARCH_SET_GS fallback (detector broken)"))
       (t "acr-x64-android-selftest ok (tc-r15 switch + poll, zero %gs / arch_prctl / blocked syscalls)"))))
 
+;; True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
+(def- xa-acr-c-form-has-sub-p (wl needle)
+  (cond
+    ((null wl) nil)
+    ((equal (car wl) needle) t)
+    ((pairp (car wl)) (xa-acr-c-form-has-sub-p (cons (car (car wl)) (cons (cdr (car wl)) (cdr wl))) needle))
+    (t (xa-acr-c-form-has-sub-p (cdr wl) needle))))
+
+;; Find named `(routine name ...)` form in `forms`, or nil.
+(def- xa-acr-c-find-routine (forms name)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (equal (str (car (car forms))) "routine") (equal (nth 1 (car forms)) name))
+     (car forms))
+    (t (xa-acr-c-find-routine (cdr forms) name))))
+
+;; Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
+(def- xa-acr-c-check-dekker-peer-wake ()
+  (let* ((rforms (xa-acr-man-rt-forms (xa-acr-rt-manifest)))
+         (sp (xa-acr-c-find-routine rforms "rt_acr_spawn"))
+         (dl (xa-acr-c-find-routine rforms "rt_acr_deliver_msg"))
+         (ql-pat '(<= ql 2)))
+    (if (not (and (not (null sp)) (not (null dl))
+                  (xa-acr-c-form-has-sub-p (list sp) ql-pat)
+                  (xa-acr-c-form-has-sub-p (list dl) ql-pat)))
+      (error "acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
+      t)))
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 ;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
-  (let* ((r1 (xa-acr-selftest-manifest))
+  (let* ((_dk (xa-acr-c-check-dekker-peer-wake))
+         (r1 (xa-acr-selftest-manifest))
          (_1 (xa-acr-c-show-selftest r1))
          (r2 (xa-acr-selftest-asm-signature))
          (_2 (xa-acr-c-show-selftest r2))

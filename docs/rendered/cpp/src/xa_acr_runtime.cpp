@@ -6945,14 +6945,40 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
                 sexp(al_sym("=="), al_sym("wake"), int64_t{0})
               ),
               sexp(
-                al_sym("!="),
+                al_sym("or"),
                 sexp(
-                  al_sym("load-acq"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_idle_sleepers")),
+                  al_sym("!="),
+                  sexp(
+                    al_sym("load-acq"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_idle_sleepers")),
+                    int64_t{0}
+                  ),
                   int64_t{0}
                 ),
-                int64_t{0}
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym(">"),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("i64"),
+                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_live_actors")),
+                      int64_t{0}
+                    ),
+                    int64_t{256}
+                  ),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("<="), al_sym("ql"), int64_t{2}),
+                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ql"), int64_t{255}), int64_t{0})
+                  ),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("<="), al_sym("ql"), int64_t{4}),
+                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("ql"), int64_t{15}), int64_t{0})
+                  )
+                )
               )
             ),
             sexp(al_sym("call-void"), "rt_acr_wake_sleeping_peer", al_sym("w"))
