@@ -367,14 +367,22 @@
 (def- rep-csv ((unit str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-csv unit (fx- n 1) (strbuf-push-str! sb unit))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on 3,000/4,000-row quoted flat parse and std/generic formatting.
+;; Verifies O(1) Wasm32 shadow-stack depth on 4,500-row quoted flat parse (13,500 quoted cells), 4,000-row alpha/beta, escaped quotes, and formatting.
 (def- wasm-stack-tests ((o csv/CsvOpts)) -> bool
-  (let* ((qsrc (rep-csv "\"a\",\"b\"\n" 3000 (strbuf-new 32768)))
+  (let* ((qsrc (rep-csv "\"a\",\"b\",\"c\"\n" 4500 (strbuf-new 65536)))
+         (esrc (rep-csv "\"a\"\"x\",\"b\"\n" 3000 (strbuf-new 40960)))
          (qsrc4k (rep-csv "\"alpha\",\"beta\"\n" 4000 (strbuf-new 65536)))
          (rows (vec-make 3000 (vec "a" "b")))
          (gen-o (csv/csvopts-with-delimiter o ";")))
     (and (match (csv/csv-parse-flat-opts qsrc o)
-           ((res/Ok ft) (fx= (csv/csvflat-nrows ft) 3000))
+           ((res/Ok ft) (and (fx= (csv/csvflat-nrows ft) 4500)
+                             (equal (csv/csvflat-row-str ft 4499)
+                               (cat "a" (bytes-byte 31) "b" (bytes-byte 31) "c" (bytes-byte 31) (bytes-byte 30)))))
+           ((res/Err _) nil))
+         (match (csv/csv-parse-flat-opts esrc o)
+           ((res/Ok ft) (and (fx= (csv/csvflat-nrows ft) 3000)
+                             (equal (csv/csvflat-row-str ft 2999)
+                               (cat "a\"x" (bytes-byte 31) "b" (bytes-byte 31) (bytes-byte 30)))))
            ((res/Err _) nil))
          (match (csv/csv-parse-flat-opts qsrc4k o)
            ((res/Ok ft) (fx= (csv/csvflat-nrows ft) 4000))
