@@ -1179,7 +1179,11 @@
 
   ;; --- Pure DOM text, stylesheet join, integer math and UTF-8 helpers ---
 
-  ;; Collapsed-text accumulator over a node list using !strbuf (stops past cap bytes).
+  ;; Prepend reversed node list onto tail in O(1) stack.
+  (def- rev-append-ln ((rev (list lh/LegacyNode)) (tail (list lh/LegacyNode))) -> (list lh/LegacyNode)
+    (if (null rev) tail (rev-append-ln (cdr rev) (cons (car rev) tail))))
+
+  ;; Collapsed-text accumulator over a node list using !strbuf (O(1) stack, stops past cap bytes).
   (def- text-go ((ns (list lh/LegacyNode)) (sb !strbuf) (cur i64) (cap i64)) -> !strbuf
     (cond
       ((or (null ns) (fx>= cur cap)) sb)
@@ -1187,9 +1191,7 @@
        (let ((t0 (lh/legacynode-text (car ns))))
          (text-go (cdr ns) (strbuf-push-str! sb t0) (fx+ cur (len t0)) cap)))
       ((or (skip-tag? (lh/legacynode-tag (car ns))) (equal (lh/legacynode-tag (car ns)) "svg")) (text-go (cdr ns) sb cur cap))
-      (t (let* (((s1 !strbuf) (text-go (lh/legacynode-children (car ns)) sb cur cap))
-                (n1 (strbuf-len s1)))
-           (text-go (cdr ns) s1 n1 cap)))))
+      (t (text-go (rev-append-ln (reverse (lh/legacynode-children (car ns))) (cdr ns)) sb cur cap))))
 
   ;; Collapsed text content of a subtree (bounded to cap bytes, linear O(N) via !strbuf).
   (def text-of-cap ((nd lh/LegacyNode) (cap i64)) -> str
@@ -1199,14 +1201,14 @@
   ;; Collapsed text content of a subtree (bounded to 4 KiB).
   (def text-of ((nd lh/LegacyNode)) -> str (text-of-cap nd 4096))
 
-  ;; Fast zero-alloc text length estimate of a node list, stopping once acc exceeds cap.
+  ;; Fast O(1)-stack text length estimate of a node list, stopping once acc exceeds cap.
   (def text-len-cap ((ns (list lh/LegacyNode)) (acc i64) (cap i64)) -> i64
     (cond
       ((or (null ns) (fx> acc cap)) acc)
       ((equal (lh/legacynode-tag (car ns)) "#text")
        (text-len-cap (cdr ns) (fx+ acc (len (lh/legacynode-text (car ns)))) cap))
       ((or (skip-tag? (lh/legacynode-tag (car ns))) (equal (lh/legacynode-tag (car ns)) "svg")) (text-len-cap (cdr ns) acc cap))
-      (t (text-len-cap (cdr ns) (text-len-cap (lh/legacynode-children (car ns)) acc cap) cap))))
+      (t (text-len-cap (rev-append-ln (reverse (lh/legacynode-children (car ns))) (cdr ns)) acc cap))))
 
   ;; Concatenate style sheets with newlines in O(N) via !strbuf.
   (def- join-css-go ((xs (list str)) (first bool) (sb !strbuf)) -> str

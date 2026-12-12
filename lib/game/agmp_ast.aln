@@ -538,79 +538,94 @@
                     (r/None)
                     (r/Some (make-agmpparseres (AgmpVar tok) p1))))))))))))
 
-  (def- expr-list-nodes ((es (list AgmpExpr)) (acc i64)) -> i64
-    (if (null es) acc (expr-list-nodes (cdr es) (fx+ acc (agmp-expr-nodes (car es))))))
+  ;; Prepend reversed expression list onto worklist in O(1) stack.
+  (def- rev-append-exprs ((rev (list AgmpExpr)) (tail (list AgmpExpr))) -> (list AgmpExpr)
+    (if (null rev) tail (rev-append-exprs (cdr rev) (cons (car rev) tail))))
+
+  ;; O(1)-stack iterative AST node counter.
+  (def- expr-nodes-loop ((stk (list AgmpExpr)) (acc i64)) -> i64
+    (if (null stk)
+      acc
+      (let ((e (car stk)) (rest (cdr stk)) (a1 (fx+ acc 1)))
+        (match e
+          ((AgmpNum _) (expr-nodes-loop rest a1))
+          ((AgmpVar _) (expr-nodes-loop rest a1))
+          ((AgmpLet _ v b) (expr-nodes-loop (cons v (cons b rest)) a1))
+          ((AgmpIf c t0 f0) (expr-nodes-loop (cons c (cons t0 (cons f0 rest))) a1))
+          ((AgmpSeq es) (expr-nodes-loop (rev-append-exprs (reverse es) rest) a1))
+          ((AgmpUnOp _ a) (expr-nodes-loop (cons a rest) a1))
+          ((AgmpBinOp _ a b) (expr-nodes-loop (cons a (cons b rest)) a1))
+          ((AgmpClamp x lo hi) (expr-nodes-loop (cons x (cons lo (cons hi rest))) a1))
+          ((AgmpTel _) (expr-nodes-loop rest a1))
+          ((AgmpParam _) (expr-nodes-loop rest a1))
+          ((AgmpSetParam _ v) (expr-nodes-loop (cons v rest) a1))
+          ((AgmpSpawn _ _ x y vx vy aux)
+           (expr-nodes-loop (cons x (cons y (cons vx (cons vy (cons aux rest))))) a1))
+          ((AgmpFx _ _ x y sz) (expr-nodes-loop (cons x (cons y (cons sz rest))) a1))
+          ((AgmpRepeat _ b) (expr-nodes-loop (cons b rest) a1))))))
 
   (def agmp-expr-nodes ((e AgmpExpr)) -> i64
-    (match e
-      ((AgmpNum _) 1)
-      ((AgmpVar _) 1)
-      ((AgmpLet _ v b) (fx+ 1 (fx+ (agmp-expr-nodes v) (agmp-expr-nodes b))))
-      ((AgmpIf c t0 f0) (fx+ 1 (fx+ (agmp-expr-nodes c) (fx+ (agmp-expr-nodes t0) (agmp-expr-nodes f0)))))
-      ((AgmpSeq es) (fx+ 1 (expr-list-nodes es 0)))
-      ((AgmpUnOp _ a) (fx+ 1 (agmp-expr-nodes a)))
-      ((AgmpBinOp _ a b) (fx+ 1 (fx+ (agmp-expr-nodes a) (agmp-expr-nodes b))))
-      ((AgmpClamp x lo hi) (fx+ 1 (fx+ (agmp-expr-nodes x) (fx+ (agmp-expr-nodes lo) (agmp-expr-nodes hi)))))
-      ((AgmpTel _) 1)
-      ((AgmpParam _) 1)
-      ((AgmpSetParam _ v) (fx+ 1 (agmp-expr-nodes v)))
-      ((AgmpSpawn _ _ x y vx vy aux)
-       (fx+ 1 (fx+ (agmp-expr-nodes x) (fx+ (agmp-expr-nodes y)
-               (fx+ (agmp-expr-nodes vx) (fx+ (agmp-expr-nodes vy) (agmp-expr-nodes aux)))))))
-      ((AgmpFx _ _ x y sz) (fx+ 1 (fx+ (agmp-expr-nodes x) (fx+ (agmp-expr-nodes y) (agmp-expr-nodes sz)))))
-      ((AgmpRepeat _ b) (fx+ 1 (agmp-expr-nodes b)))))
+    (expr-nodes-loop (list e) 0))
 
   ;; Returns the larger of two fixnums for AST height computation.
   (def- max2 ((a i64) (b i64)) -> i64
     (if (fx> a b) a b))
 
-  ;; Computes the maximum AST height across a list of expressions.
-  (def- expr-list-depth ((es (list AgmpExpr)) (acc i64)) -> i64
-    (if (null es) acc (expr-list-depth (cdr es) (max2 acc (agmp-expr-depth (car es))))))
+  ;; Push all elements of es at depth d onto depth worklist in O(1) stack.
+  (def- push-depth-list ((es (list AgmpExpr)) (d i64) (stk (list (pair AgmpExpr i64)))) -> (list (pair AgmpExpr i64))
+    (if (null es) stk (push-depth-list (cdr es) d (cons (cons (car es) d) stk))))
+
+  ;; O(1)-stack iterative AST height computation.
+  (def- expr-depth-loop ((stk (list (pair AgmpExpr i64))) (best i64)) -> i64
+    (if (null stk)
+      best
+      (let* ((it (car stk)) (e (car it)) (d (cdr it)) (rest (cdr stk)) (b1 (max2 best d)) (nd (fx+ d 1)))
+        (match e
+          ((AgmpNum _) (expr-depth-loop rest b1))
+          ((AgmpVar _) (expr-depth-loop rest b1))
+          ((AgmpLet _ v b) (expr-depth-loop (cons (cons v nd) (cons (cons b nd) rest)) b1))
+          ((AgmpIf c t0 f0) (expr-depth-loop (cons (cons c nd) (cons (cons t0 nd) (cons (cons f0 nd) rest))) b1))
+          ((AgmpSeq es) (expr-depth-loop (push-depth-list es nd rest) b1))
+          ((AgmpUnOp _ a) (expr-depth-loop (cons (cons a nd) rest) b1))
+          ((AgmpBinOp _ a b) (expr-depth-loop (cons (cons a nd) (cons (cons b nd) rest)) b1))
+          ((AgmpClamp x lo hi) (expr-depth-loop (cons (cons x nd) (cons (cons lo nd) (cons (cons hi nd) rest))) b1))
+          ((AgmpTel _) (expr-depth-loop rest b1))
+          ((AgmpParam _) (expr-depth-loop rest b1))
+          ((AgmpSetParam _ v) (expr-depth-loop (cons (cons v nd) rest) b1))
+          ((AgmpSpawn _ _ x y vx vy aux)
+           (expr-depth-loop (cons (cons x nd) (cons (cons y nd) (cons (cons vx nd) (cons (cons vy nd) (cons (cons aux nd) rest))))) b1))
+          ((AgmpFx _ _ x y sz) (expr-depth-loop (cons (cons x nd) (cons (cons y nd) (cons (cons sz nd) rest))) b1))
+          ((AgmpRepeat _ b) (expr-depth-loop (cons (cons b nd) rest) b1))))))
 
   ;; Computes the post-desugaring AST height (leaf = 1), matching agmp-eval recursion depth.
   (def agmp-expr-depth ((e AgmpExpr)) -> i64
-    (match e
-      ((AgmpNum _) 1)
-      ((AgmpVar _) 1)
-      ((AgmpLet _ v b) (fx+ 1 (max2 (agmp-expr-depth v) (agmp-expr-depth b))))
-      ((AgmpIf c t0 f0) (fx+ 1 (max2 (agmp-expr-depth c) (max2 (agmp-expr-depth t0) (agmp-expr-depth f0)))))
-      ((AgmpSeq es) (fx+ 1 (expr-list-depth es 0)))
-      ((AgmpUnOp _ a) (fx+ 1 (agmp-expr-depth a)))
-      ((AgmpBinOp _ a b) (fx+ 1 (max2 (agmp-expr-depth a) (agmp-expr-depth b))))
-      ((AgmpClamp x lo hi) (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth lo) (agmp-expr-depth hi)))))
-      ((AgmpTel _) 1)
-      ((AgmpParam _) 1)
-      ((AgmpSetParam _ v) (fx+ 1 (agmp-expr-depth v)))
-      ((AgmpSpawn _ _ x y vx vy aux)
-       (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth y)
-               (max2 (agmp-expr-depth vx) (max2 (agmp-expr-depth vy) (agmp-expr-depth aux)))))))
-      ((AgmpFx _ _ x y sz) (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth y) (agmp-expr-depth sz)))))
-      ((AgmpRepeat _ b) (fx+ 1 (agmp-expr-depth b)))))
+    (expr-depth-loop (list (cons e 1)) 0))
 
-  ;; Checks that every list element AST node satisfies index and repeat bounds.
-  (def- expr-list-bounds-ok? ((es (list AgmpExpr))) -> bool
-    (if (null es) t (and (agmp-ast-bounds-ok? (car es)) (expr-list-bounds-ok? (cdr es)))))
+  ;; O(1)-stack iterative AST index and repeat bounds validator.
+  (def- expr-bounds-loop ((stk (list AgmpExpr))) -> bool
+    (if (null stk)
+      t
+      (let ((e (car stk)) (rest (cdr stk)))
+        (match e
+          ((AgmpNum _) (expr-bounds-loop rest))
+          ((AgmpVar _) (expr-bounds-loop rest))
+          ((AgmpLet _ v b) (expr-bounds-loop (cons v (cons b rest))))
+          ((AgmpIf c t0 f0) (expr-bounds-loop (cons c (cons t0 (cons f0 rest)))))
+          ((AgmpSeq es) (expr-bounds-loop (rev-append-exprs (reverse es) rest)))
+          ((AgmpUnOp _ a) (expr-bounds-loop (cons a rest)))
+          ((AgmpBinOp _ a b) (expr-bounds-loop (cons a (cons b rest))))
+          ((AgmpClamp x lo hi) (expr-bounds-loop (cons x (cons lo (cons hi rest)))))
+          ((AgmpTel idx) (and (fx>= idx 0) (fx< idx 64) (expr-bounds-loop rest)))
+          ((AgmpParam idx) (and (fx>= idx 0) (fx< idx 64) (expr-bounds-loop rest)))
+          ((AgmpSetParam idx v) (and (fx>= idx 0) (fx< idx 64) (expr-bounds-loop (cons v rest))))
+          ((AgmpSpawn _ _ x y vx vy aux)
+           (expr-bounds-loop (cons x (cons y (cons vx (cons vy (cons aux rest)))))))
+          ((AgmpFx _ _ x y sz) (expr-bounds-loop (cons x (cons y (cons sz rest)))))
+          ((AgmpRepeat cnt b) (and (fx>= cnt 0) (fx<= cnt 1024) (expr-bounds-loop (cons b rest))))))))
 
   ;; Returns true when all tel/param indices are in [0, 63] and repeat counts are in [0, 1024].
   (def agmp-ast-bounds-ok? ((e AgmpExpr)) -> bool
-    (match e
-      ((AgmpNum _) t)
-      ((AgmpVar _) t)
-      ((AgmpLet _ v b) (and (agmp-ast-bounds-ok? v) (agmp-ast-bounds-ok? b)))
-      ((AgmpIf c t0 f0) (and (agmp-ast-bounds-ok? c) (agmp-ast-bounds-ok? t0) (agmp-ast-bounds-ok? f0)))
-      ((AgmpSeq es) (expr-list-bounds-ok? es))
-      ((AgmpUnOp _ a) (agmp-ast-bounds-ok? a))
-      ((AgmpBinOp _ a b) (and (agmp-ast-bounds-ok? a) (agmp-ast-bounds-ok? b)))
-      ((AgmpClamp x lo hi) (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? lo) (agmp-ast-bounds-ok? hi)))
-      ((AgmpTel idx) (and (fx>= idx 0) (fx< idx 64)))
-      ((AgmpParam idx) (and (fx>= idx 0) (fx< idx 64)))
-      ((AgmpSetParam idx v) (and (fx>= idx 0) (fx< idx 64) (agmp-ast-bounds-ok? v)))
-      ((AgmpSpawn _ _ x y vx vy aux)
-       (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? y)
-            (agmp-ast-bounds-ok? vx) (agmp-ast-bounds-ok? vy) (agmp-ast-bounds-ok? aux)))
-      ((AgmpFx _ _ x y sz) (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? y) (agmp-ast-bounds-ok? sz)))
-      ((AgmpRepeat cnt b) (and (fx>= cnt 0) (fx<= cnt 1024) (agmp-ast-bounds-ok? b)))))
+    (expr-bounds-loop (list e)))
 
   ;; Parses AGMP source enforcing the 16 KiB length cap, 512 AST node cap, and 32 post-desugar depth cap.
   (def agmp-parse-source ((src str)) -> (r/Option AgmpExpr)
