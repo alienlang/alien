@@ -4503,7 +4503,7 @@ fn xa_be_x64_lf_sink1(ins: Val, xs: Val, cnt: Val, moved: Val, acc: Val) -> Val 
     }
 }
 
-/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 // local
 fn xa_be_x64_lf_norm_leas(xs: Val, cnt: Val, acc: Val) -> Val {
     if xs.is_none() {
@@ -4511,19 +4511,22 @@ fn xa_be_x64_lf_norm_leas(xs: Val, cnt: Val, acc: Val) -> Val {
     } else {
         let ins = head(xs);
         let r1 = tail(xs);
-        let hoist_p = if (head(ins) == 14) {
-            if (nth(2, ins) == cnt) {
-                {
-                    let d = nth(1, ins);
-                    let k = nth(3, ins);
-                    (((d == cnt) && (k == 256)) || ((!(d == cnt)) && ((k == 64) || ((k == 128) || (k == 192)))))
+        let hoist_p = al_or(
+            if (head(ins) == 14) {
+                if (nth(2, ins) == cnt) {
+                    {
+                        let d = nth(1, ins);
+                        let k = nth(3, ins);
+                        (((d == cnt) && (k == 256)) || ((!(d == cnt)) && ((k == 64) || ((k == 128) || (k == 192)))))
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            },
+            || ((head(ins) == 11) && ((nth(1, ins) == cnt) && ((nth(2, ins) == 256) || (nth(2, ins) == 32))))
+        );
         if al_truthy(&(hoist_p)) {
             let sr = xa_be_x64_lf_sink1(ins, r1, cnt, None, None);
             if al_truthy(&(head(sr))) {
