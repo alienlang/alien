@@ -1,0 +1,195 @@
+#!/usr/bin/env alien-run
+;;; bench/awfy/run.aln -- Reproducible 6-runtime Are We Fast Yet (11-benchmark) suite runner.
+;;; Compiles and benchmarks Alien (-O2), C++ (clang++ -O3 -ffp-contract=off), Rust (rustc -O),
+;;; Go (go build), Node.js (V8), and Bun (JSC) across all 11 canonical AWFY workloads, asserting
+;;; 100% checksum verification on every run, writing bench/awfy/results.json, and refreshing SVGs.
+;;; Usage: ./build/alien-run bench/awfy/run.aln [--rounds N]
+
+(import sh :as sh)
+(import str :as s)
+
+(def- parse-rounds ((args (list str)) (r i64)) -> i64
+  (cond
+    ((null args) r)
+    ((and (equal (car args) "--rounds") (pairp (cdr args)))
+     (parse-rounds (cdr (cdr args)) (int (car (cdr args)))))
+    (t (parse-rounds (cdr args) r))))
+
+(def- first-line ((x str)) -> str
+  (let ((i (string-find x "\n" 0)))
+    (s/trim (if (fx< i 0) x (sub x 0 i)))))
+
+(def- cmd-ver ((cmd (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (first-line (if (fx> (len (at r 1)) 0) (at r 1) (at r 2)))
+      "unknown")))
+
+(def- parse-result-field ((out str) (key str)) -> str
+  (let* ((k (cat key "="))
+         (p (string-find out k 0)))
+    (if (fx< p 0)
+      (error (cat "missing " key " in: " out))
+      (let* ((st (fx+ p (len k)))
+             (sp (string-find out " " st))
+             (nl (string-find out "\n" st))
+             (en (cond
+                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                   ((fx>= sp 0) sp)
+                   ((fx>= nl 0) nl)
+                   (t (len out)))))
+        (s/trim (sub out st en))))))
+
+(def- run-arm ((cmd (list str))) -> f64 (!io !exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "bench failed rc=" (str (at r 0)) ": " (at r 1) (at r 2)))
+      (let* ((out (at r 1))
+             (ver (parse-result-field out "verify"))
+             (med (int (parse-result-field out "median_us"))))
+        (if (not (equal ver "OK"))
+          (error (cat "checksum verify failed: " out))
+          (f64/ (f64 med) 1000.0))))))
+
+(def- fmt3 ((v f64)) -> str
+  (let* ((n (int (f64+ (f64* v 1000.0) 0.5)))
+         (w (fx/ n 1000))
+         (f (fxmod n 1000)))
+    (cat (str w) "." (cond ((fx< f 10) (cat "00" (str f))) ((fx< f 100) (cat "0" (str f))) (t (str f))))))
+
+(def- build-alien-all ((ks (list any)) (work str)) -> i64 (!io !exec)
+  (if (null ks)
+    0
+    (let* ((nm (nth 0 (car ks)))
+           (src (cat "bench/awfy/aln/" nm ".aln"))
+           (bin (cat work "/aln_" nm))
+           (r (sh/exec-cmd (list "build/alien" "--file" src "-O2" "--out-elf" bin) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "alien build failed for " nm ": " (at r 1) (at r 2)))
+        (build-alien-all (cdr ks) work)))))
+
+(def- pow-int ((x f64) (n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc (pow-int x (fx- n 1) (f64* acc x))))
+
+(def- nth-root-bisect ((p f64) (n i64) (lo f64) (hi f64) (left i64)) -> f64
+  (if (fx<= left 0)
+    (f64* 0.5 (f64+ lo hi))
+    (let* ((mid (f64* 0.5 (f64+ lo hi)))
+           (mp (pow-int mid n 1.0)))
+      (if (f64> mp p)
+        (nth-root-bisect p n lo mid (fx- left 1))
+        (nth-root-bisect p n mid hi (fx- left 1))))))
+
+(def- geomean-prod ((p f64) (n i64)) -> f64
+  (nth-root-bisect p n 0.001 1000.0 64))
+
+(def- run-kernels ((ks (list any)) (work str) (rounds i64) (acc (list str)) (g-cpp f64) (g-rs f64) (g-go f64) (g-v8 f64) (g-bun f64) (cnt i64)) -> (list any) (!io !exec)
+  (if (null ks)
+    (list (reverse acc) g-cpp g-rs g-go g-v8 g-bun cnt)
+    (let* ((k (car ks))
+           (nm (nth 0 k))
+           (inner (nth 1 k))
+           (rs (str rounds))
+           (ins (str inner))
+           (ta (run-arm (list (cat work "/aln_" nm) rs ins)))
+           (tc (run-arm (list (cat work "/awfy_cpp") nm rs ins)))
+           (tr (run-arm (list (cat work "/awfy_rs") nm rs ins)))
+           (tg (run-arm (list (cat work "/awfy_go") nm rs ins)))
+           (tv (run-arm (list "node" "bench/awfy/js/awfy.mjs" nm rs ins)))
+           (tb (run-arm (list "bun" "bench/awfy/js/awfy.mjs" nm rs ins)))
+           (rc (f64/ tc ta)) (rr (f64/ tr ta)) (rg (f64/ tg ta)) (rv (f64/ tv ta)) (rb (f64/ tb ta))
+           (row (cat "    {\"id\":\"" nm "\",\"inner\":" ins
+                     ",\"alien_ms\":" (fmt3 ta)
+                     ",\"cpp_ms\":" (fmt3 tc)
+                     ",\"rust_ms\":" (fmt3 tr)
+                     ",\"go_ms\":" (fmt3 tg)
+                     ",\"node_ms\":" (fmt3 tv)
+                     ",\"bun_ms\":" (fmt3 tb)
+                     ",\"vs_cpp\":" (fmt3 rc)
+                     ",\"vs_rust\":" (fmt3 rr)
+                     ",\"vs_go\":" (fmt3 rg)
+                     ",\"vs_node\":" (fmt3 rv)
+                     ",\"vs_bun\":" (fmt3 rb) "}"))
+           (_ (print (cat "  " nm ": Alien=" (fmt3 ta) "ms C++=" (fmt3 tc) "ms Rust=" (fmt3 tr)
+                          "ms Go=" (fmt3 tg) "ms Node=" (fmt3 tv) "ms Bun=" (fmt3 tb) "ms"))))
+      (run-kernels (cdr ks) work rounds (cons row acc)
+        (f64* g-cpp rc) (f64* g-rs rr) (f64* g-go rg) (f64* g-v8 rv) (f64* g-bun rb) (fx+ cnt 1)))))
+
+(def- join-lines ((xs (list str)) (sep str) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((equal acc "") (join-lines (cdr xs) sep (car xs)))
+    (t (join-lines (cdr xs) sep (cat acc sep (car xs))))))
+
+(def- json-esc ((x str)) -> str
+  (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rounds (parse-rounds (cdr (sys-argv)) 7))
+         (work (sh/mktemp-dir "alien-awfy-"))
+         (ks (list
+               (list "Richards" 10)
+               (list "DeltaBlue" 12000)
+               (list "NBody" 250000)
+               (list "Mandelbrot" 500)
+               (list "Sieve" 3000)
+               (list "Queens" 1000)
+               (list "Permute" 1000)
+               (list "Towers" 600)
+               (list "Bounce" 1500)
+               (list "List" 1500)
+               (list "Storage" 1000)))
+         (_ (build-alien-all ks work))
+         (rc1 (sh/exec-cmd (list "clang++" "-O3" "-ffp-contract=off" "-std=c++17" "bench/awfy/cpp/awfy.cpp" "-o" (cat work "/awfy_cpp")) ""))
+         (_ (if (not (fx= (at rc1 0) 0)) (error (cat "clang++ build failed: " (at rc1 2))) 0))
+         (rr1 (sh/exec-cmd (list "rustc" "-O" "bench/awfy/rs/awfy.rs" "-o" (cat work "/awfy_rs")) ""))
+         (_ (if (not (fx= (at rr1 0) 0)) (error (cat "rustc build failed: " (at rr1 2))) 0))
+         (rg1 (sh/exec-cmd (list "go" "build" "-o" (cat work "/awfy_go") "bench/awfy/go/awfy.go") ""))
+         (_ (if (not (fx= (at rg1 0) 0)) (error (cat "go build failed: " (at rg1 2))) 0))
+         (res (run-kernels ks work rounds nil 1.0 1.0 1.0 1.0 1.0 0))
+         (rows (nth 0 res))
+         (nc (nth 6 res))
+         (gm-cpp (geomean-prod (nth 1 res) nc))
+         (gm-rs  (geomean-prod (nth 2 res) nc))
+         (gm-go  (geomean-prod (nth 3 res) nc))
+         (gm-v8  (geomean-prod (nth 4 res) nc))
+         (gm-bun (geomean-prod (nth 5 res) nc))
+         (sha (cmd-ver (list "git" "rev-parse" "--short" "HEAD")))
+         (arch (cmd-ver (list "uname" "-m")))
+         (v-cpp (cmd-ver (list "clang++" "--version")))
+         (v-rs  (cmd-ver (list "rustc" "--version")))
+         (v-go  (cmd-ver (list "go" "version")))
+         (v-v8  (cmd-ver (list "node" "--version")))
+         (v-bun (cmd-ver (list "bun" "--version")))
+         (js (cat
+               "{\n"
+               "  \"schema\": \"alien-awfy-bench/1\",\n"
+               "  \"commit\": \"" (json-esc sha) "\",\n"
+               "  \"arch\": \"" (json-esc arch) "\",\n"
+               "  \"rounds\": " (str rounds) ",\n"
+               "  \"warmup\": 3,\n"
+               "  \"toolchains\": {\n"
+               "    \"cpp\": \"" (json-esc v-cpp) "\",\n"
+               "    \"rust\": \"" (json-esc v-rs) "\",\n"
+               "    \"go\": \"" (json-esc v-go) "\",\n"
+               "    \"node\": \"" (json-esc v-v8) "\",\n"
+               "    \"bun\": \"" (json-esc v-bun) "\"\n"
+               "  },\n"
+               "  \"geomean_vs_alien\": {\n"
+               "    \"cpp\": " (fmt3 gm-cpp) ",\n"
+               "    \"rust\": " (fmt3 gm-rs) ",\n"
+               "    \"go\": " (fmt3 gm-go) ",\n"
+               "    \"node\": " (fmt3 gm-v8) ",\n"
+               "    \"bun\": " (fmt3 gm-bun) "\n"
+               "  },\n"
+               "  \"benchmarks\": [\n"
+               (join-lines rows ",\n" "") "\n"
+               "  ]\n"
+               "}\n"))
+         (_ (write-file "bench/awfy/results.json" js))
+         (_ (sh/rm-rf work))
+         (_ (print (cat "[OK] wrote bench/awfy/results.json (geomean vs Alien: C++=" (fmt3 gm-cpp) "x Rust=" (fmt3 gm-rs) "x Go=" (fmt3 gm-go) "x Node=" (fmt3 gm-v8) "x Bun=" (fmt3 gm-bun) "x)")))
+         (gc (sh/exec-cmd (list "./build/alien-run" "bench/awfy/gen_charts.aln" "--root" ".") "")))
+    (if (fx= (at gc 0) 0)
+      (progn (print "[OK] regenerated docs/assets/bench/awfy-*.svg") 0)
+      (error (cat "gen_charts failed: " (at gc 1) (at gc 2))))))
