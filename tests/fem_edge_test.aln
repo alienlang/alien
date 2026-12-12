@@ -228,10 +228,25 @@
          (u (sp/solveresult-x sol)))
     (all-pos-zero? u 0 (f64-vec-len u))))
 
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack for fem-assemble-transport (5,000 tris), heat load (5,000 tris),
+;; and 4,000-step heat time stepping.
+(def- wasm-stack-regress-ok ((lim m/FemLimits)) -> bool
+  (let* ((m50 (ok (m/fem-mesh-rect 50 50 0.0 0.0 1.0 1.0 lim)))
+         (bcs (anchored))
+         (tr (ok (f/fem-assemble-transport m50 lim f/fem-one f/fem-one f/fem-zero f/fem-zero f/fem-one bcs)))
+         (src (r/Some (lambda ((_x f64) (_y f64) (_t f64)) -> f64 1.0)))
+         (u50 (f64-vec-make (m/fem-node-count m50) 0.0))
+         (h1 (ok (f/fem-solve-heat m50 lim f/fem-one f/fem-one bcs src u50 0.001 1 'be 'lumped (sp/solve-opts 1.0e-8 1.0e-8 500 30))))
+         (m2 (ok (m/fem-mesh-rect 2 2 0.0 0.0 1.0 1.0 lim)))
+         (u2 (f64-vec-make (m/fem-node-count m2) 0.0))
+         (h4k (ok (f/fem-solve-heat m2 lim f/fem-one f/fem-one bcs (r/None) u2 0.001 4000 'be 'lumped (sp/solve-opts 1.0e-8 1.0e-8 200 30)))))
+    (and (fx= (sp/csrmatrix-nrows (car tr)) (m/fem-node-count m50))
+         (fx= (sp/solveresult-status h1) 0) (fx= (sp/solveresult-status h4k) 0))))
+
 ;; Runs the named regressions and 52,000 randomized challenges in one process.
 (def main () -> str
   (let* ((lim (m/fem-limits)) (mesh (ok (m/fem-mesh-rect 2 2 0.0 0.0 1.0 1.0 lim))))
     (if (and (explicit-cases mesh lim) (wide-and-polish-cases mesh lim) (disjoint lim)
-             (pcg-overflow-rejected lim) (spmv-signed-zero-ok lim) (fuzz mesh lim 0 731199))
+             (pcg-overflow-rejected lim) (spmv-signed-zero-ok lim) (wasm-stack-regress-ok lim) (fuzz mesh lim 0 731199))
       "FEM_EDGE_OK 52000 trials, zero raises"
       (error "FEM edge suite failed"))))
