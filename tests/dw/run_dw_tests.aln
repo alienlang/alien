@@ -3948,6 +3948,38 @@
          (q-dist2 "(query :from li :select (sd) :where (= sd 800) :distinct t)")
          (d2-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-dist2))
          (d2-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-dist2))
+         ;; 5) R7 Codex H1/H2/M1/M2 + Opus M1: LEFT JOIN agg CTE max-steps=1 -> DwErrStepLimit, cap0=257 LIMIT-1 agg CTE -> 0.0,
+         ;;    plain top-level GROUP BY cancellation -> 0.0, DISTINCT(UNION ALL) & nested WITH preserve DwValI32 at T=1 == T=8!
+         (q-lj-agg-step "(with ((j (query :from co :join ((left co :on (= co.o_ok co.o_ok))) :group (o_ok) :select ((as (count o_ok) c))))) (query :from j :select (o_ok c)))")
+         (lj-agg-step-ok (and (match (dw.aql_exec_par/dw-aql-exec-par 1 cfg-s1 tabs q-lj-agg-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))
+                              (match (dw.aql_exec_par/dw-aql-exec-par 8 cfg-s1 tabs q-lj-agg-step) ((result/Err (dw.schema/DwErrStepLimit _)) t) (_ nil))))
+         (st-266 (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-li
+                   (pvec-push (pvec-empty)
+                     (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                       (list (dw.column/ChunkI64 (i64-vec-make 1 1) nil) (dw.column/ChunkI64 (i64-vec-make 1 10) nil)
+                             (dw.column/ChunkI32 (i32-vec-make 1 800) nil) (dw.column/ChunkI32 (i32-vec-make 1 266) nil)
+                             (dw.column/ChunkF64 (f64-vec-make 1 0.0) nil) (dw.column/ChunkF64 (f64-vec-make 1 0.0) nil))))) 0))
+         (tbl-q5c-257 (dw.column/dw-table-from-stripes sc-li (pvec-push (pvec-push (pvec-push (pvec-empty) st-a) st-b) st-266)))
+         (tabs-257 (map-put tabs "li" tbl-q5c-257))
+         (al257-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-257 q-agg-lim))
+         (al257-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-257 q-agg-lim))
+         (pg-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5c "(query :from li :group (qty) :select ((as (sum ep) s)))"))
+         (pg-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5c "(query :from li :group (qty) :select ((as (sum ep) s)))"))
+         (q-dist-ua (cat "(union " q-agg-proj " " q-agg-proj ")"))
+         (dua-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-dist-ua))
+         (dua-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-dist-ua))
+         (q-nested-with "(with ((outer (with ((lig (query :from li :group (qty) :select ((as (sum ep) s))))) (query :from lig :select (qty))))) (query :from outer :select (qty) :order ((asc qty)) :limit 1))")
+         (nw-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs q-nested-with))
+         (nw-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs q-nested-with))
+         (r7-ok (and lj-agg-step-ok
+                     (equal al257-1 al257-8)
+                     (match al257-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
+                     (equal pg-1 pg-8)
+                     (match pg-1 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
+                     (equal dua-1 dua-8)
+                     (match dua-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI32 v) (fx= v 10)) (_ nil))) (_ nil))
+                     (equal nw-1 nw-8)
+                     (match nw-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI32 v) (fx= v 10)) (_ nil))) (_ nil))))
          (agg-cte-ok (and (equal ap-1 ap-8)
                           (match ap-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValI32 v) (fx= v 10)) (_ nil))) (_ nil))
                           (equal au-1 au-8)
@@ -3957,7 +3989,7 @@
                                   (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 400.0)) (_ nil))))
                             (_ nil))
                           (equal ah-1 (result/Ok nil)) (equal ah-8 (result/Ok nil))
-                          lj-step-ok
+                          lj-step-ok r7-ok
                           (equal al-1 al-8)
                           (match al-1 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 0.0)) (_ nil))) (_ nil))
                           (equal ua-1 ua-8)
