@@ -5752,14 +5752,27 @@ function xaAirIpaHrelInsts(insts, i, n, valtbl, cands, vrm, st, cm, nprng, nrel,
       pairp(tail(args)) &&
       al_eq(xaAirVOpTag(nth(0n, args)), sym("var"))) ? (() => {
       const lb = (st.get(("lbv:" + xaAirVOpArg1(nth(0n, args)))) ?? null);
+      const ra = xaAirIpaLrValRng(nth(0n, args), vrm);
       const rb = xaAirIpaLrValRng(nth(1n, args), vrm);
-      if ((pairp(lb) &&
-        pairp(rb) &&
-        (!(head(rb) === null)) &&
-        al_equal(head(rb), tail(rb)) &&
-        ((tail(lb) + head(rb)) >= 0n) &&
-        ((tail(lb) + head(rb)) <= 64n))) {
-        return mapPut(st, ("lbv:" + d0), cons(head(lb), (tail(lb) + head(rb))));
+      const k = ((pairp(rb) && (!(head(rb) === null)) && al_equal(head(rb), tail(rb))) ? head(rb) : null);
+      const noWrap = (
+        al_bool((!(k === null))) &&
+        (
+          pairp(ra) &&
+          (
+            al_bool((!(head(ra) === null))) &&
+            (
+              al_bool(((head(ra) - k) >= -1152921504606846976n)) &&
+              (
+                al_bool((k >= 0n)) ||
+                (al_bool((!(tail(ra) === null))) && al_bool(((tail(ra) - k) <= 1152921504606846975n)))
+              )
+            )
+          )
+        )
+      );
+      if ((pairp(lb) && al_truthy(noWrap) && ((tail(lb) + k) >= 0n) && ((tail(lb) + k) <= 64n))) {
+        return mapPut(st, ("lbv:" + d0), cons(head(lb), (tail(lb) + k)));
       } else {
         return st;
       }

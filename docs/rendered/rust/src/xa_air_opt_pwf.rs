@@ -2007,7 +2007,7 @@ pub fn xa_air_opt_pwf_fn_ro(fn_: Val, ro_fns: Val) -> Val {
         }
     } }) });
     let nm = xa_air_fn_name(res).to_string();
-    if (al_truthy(&(xa_air_opt_loop_enabled_p(res))) && (nm == xa_air_opt_kd_base_nm(nm))) {
+    if (al_truthy(&(xa_air_opt_loop_enabled_p(res))) && (nm == xa_air_opt_kd_pwf_owner(res, nm))) {
         xa_air_opt_l_shl_factor_fn(res)
     } else {
         res
@@ -4788,12 +4788,17 @@ pub fn xa_air_opt_kd_collect_seeds(fns: Val, data: Val) -> Val {
     }
 }
 
-/// Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
+/// Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
 // local
-fn xa_air_opt_kd_base_nm(nm: Val) -> Val {
+fn xa_air_opt_kd_pwf_owner(fn_: Val, nm: Val) -> Val {
     let n = nm.len();
     if ((n > 5) && al_truthy(&(string_eq_at(nm, al_wrap((n - 5)), "__pwf")))) {
-        (&nm[0..al_wrap((n - 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        let base = (&nm[0..al_wrap((n - 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if (xa_air_v_get_attr(xa_air_fn_attrs(fn_), "ipa-owner") == cons(true, base)) {
+            base
+        } else {
+            nm
+        }
     } else {
         nm
     }
@@ -4805,7 +4810,7 @@ pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
         fn_
     } else {
         let nm = xa_air_fn_name(fn_).to_string();
-        let bnm = xa_air_opt_kd_base_nm(nm);
+        let bnm = xa_air_opt_kd_pwf_owner(fn_, nm);
         let ok_esc = ((!head(kd_ctx).contains_key(nm)) && (!head(kd_ctx).contains_key(bnm)));
         let ok_ml = (if al_truthy(&(ok_esc)) { xa_air_opt_kd_mod_local_ok_p(fn_) } else { None });
         let fn1 = if ((!al_truthy(&(ok_ml))) || (tail(kd_ctx).len() == 0) || (!tail(kd_ctx).contains_key(nm))) {
@@ -4827,11 +4832,7 @@ pub fn xa_air_opt_kd_apply_one(fn_: Val, kd_ctx: Val) -> Val {
                 }
             }
         };
-        let hr = if (al_truthy(&(ok_esc)) && (al_truthy(&(ok_ml)) || (!(nm == bnm)))) {
-            head(kd_ctx).get(sym("__hrel_ipa__"))
-        } else {
-            None
-        };
+        let hr = (if al_truthy(&(ok_ml)) { head(kd_ctx).get(sym("__hrel_ipa__")) } else { None });
         if hr.is_none() {
             fn1
         } else {
