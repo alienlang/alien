@@ -588,9 +588,9 @@
 
 ;; True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
 (def xa-air-wproof-rel-eq-p (d1 d2)
-  (let ((a (xa-air-lin-sub d1 d2 0))
-        (b (xa-air-lin-sub d1 (xa-air-lin-sub (cons 0 nil) d2 0) 0)))
-    (or (and (pairp a) (= (car a) 0) (null (cdr a))) (and (pairp b) (= (car b) 0) (null (cdr b))))))
+  (if (or (null d1) (null d2)) nil
+    (let ((a (xa-air-lin-sub d1 d2 0)) (b (xa-air-lin-sub d1 (xa-air-lin-sub (cons 0 nil) d2 0) 0)))
+      (or (and (pairp a) (= (car a) 0) (null (cdr a))) (and (pairp b) (= (car b) 0) (null (cdr b)))))))
 
 ;; Member test of relation `d` in `ds` (as the same equation).
 (def xa-air-wproof-rel-mem-p (d ds)
