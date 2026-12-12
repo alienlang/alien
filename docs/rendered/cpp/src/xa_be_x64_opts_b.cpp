@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 170 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -389,6 +389,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
   return a;
+}
+template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    for (const auto& e : xs) { if (al_equal(x, e)) return true; }
+    return false;
+  } else { (void)x; (void)xs; return false; }
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -4617,6 +4623,74 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_be_x64_sw_readloop_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
     }
   }
+}
+
+/// Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+[[nodiscard]] AlVal xa_be_x64_lr_selftest() {
+  const auto a = sexp(
+    sexp(int64_t{18}, int64_t{5}),
+    sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+    sexp(int64_t{20}, int64_t{0}),
+    sexp(int64_t{12}, int64_t{4}, int64_t{32}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{7}),
+    sexp(int64_t{4}, int64_t{6}, int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+    sexp(int64_t{0}, int64_t{1}),
+    sexp(int64_t{2}, int64_t{2}, int64_t{5}, int64_t{-24}),
+    sexp(int64_t{11}, int64_t{2}, int64_t{1}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}),
+    sexp(int64_t{22}, int64_t{2}, int64_t{6}),
+    sexp(int64_t{5}, "ge", int64_t{2}),
+    sexp(int64_t{11}, int64_t{0}, int64_t{1}),
+    sexp(int64_t{7}, int64_t{1}),
+    sexp(int64_t{0}, int64_t{2}),
+    sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+    sexp(int64_t{19}, int64_t{5}),
+    sexp(int64_t{21})
+  );
+  const auto b = sexp(
+    sexp(int64_t{18}, int64_t{5}),
+    sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+    sexp(int64_t{20}, int64_t{0}),
+    sexp(int64_t{12}, int64_t{4}, int64_t{32}),
+    sexp(int64_t{4}, int64_t{6}, int64_t{10}),
+    sexp(int64_t{4}, int64_t{0}, int64_t{0}),
+    sexp(int64_t{0}, int64_t{1}),
+    sexp(int64_t{1}, int64_t{2}, int64_t{7}),
+    sexp(int64_t{11}, int64_t{2}, int64_t{1}),
+    sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}),
+    sexp(int64_t{22}, int64_t{2}, int64_t{6}),
+    sexp(int64_t{5}, "ge", int64_t{2}),
+    sexp(int64_t{11}, int64_t{0}, int64_t{1}),
+    sexp(int64_t{11}, int64_t{7}, int64_t{1}),
+    sexp(int64_t{7}, int64_t{1}),
+    sexp(int64_t{0}, int64_t{2}),
+    sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-24}),
+    sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+    sexp(int64_t{19}, int64_t{5}),
+    sexp(int64_t{21})
+  );
+  const auto ra = xa_be_x64_liveness_opt_r3(
+    a,
+    xa_be_x64_collect_ref_lbls(a, AlMap{}),
+    nullptr,
+    nullptr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  const auto rb = xa_be_x64_liveness_opt_r3(
+    b,
+    xa_be_x64_collect_ref_lbls(b, AlMap{}),
+    nullptr,
+    nullptr,
+    int64_t{-1000000000},
+    nullptr
+  );
+  return al_list(
+    al_is_null(al_member(sexp(int64_t{0}, ".Llrx_1"), ra)),
+    (!(al_is_null(al_member(sexp(int64_t{5}, "l", ".Llrb_1"), al_member(sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}), al_tail(al_member(sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}), ra))))))),
+    al_equal(al_head(al_tail(al_member(sexp(int64_t{0}, ".Llrx_1"), rb))), sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{2}))
+  );
 }
 
 /// Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
