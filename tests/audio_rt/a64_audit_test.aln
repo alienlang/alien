@@ -970,8 +970,17 @@
          (e-csel-w (list (enc/enc-movz 1 5 10 0) (enc/enc-subs-reg 0 31 3 5)
                          (enc/enc-csel 1 7 3 5 (enc/CC-CC))
                          (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
-         ;; R3 Neon CRIT-3: `cbnz x6, +1; cmp x6, #16; b.ge exit; add x8, x0, x6; ldr w9, [x8]`
-         (e-cbnz-t (list (enc/enc-cbnz 1 6 1) (enc/enc-subs-imm 1 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+         ;; R3 Neon CRIT-3: `cbnz x6, +2; ret; cmp x6, #16; b.ge +3; add x8, x0, x6; ldr w9, [x8]; ret` (distinct zero/nonzero edges!)
+         (e-cbnz-t (list (enc/enc-cbnz 1 6 2) (enc/enc-ret 30)
+                         (enc/enc-subs-imm 1 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
+                         (enc/enc-add-reg 1 8 0 6) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         ;; R4 CRIT-1/H1: `AVU32` non-zero `[1, 4294967295]` + signed `CC-GT` csel & signed `b.ge` MUST reject!
+         (e-u32-gt (list (enc/enc-ldr-imm 0 3 0 0) (enc/enc-cbz 0 3 6)
+                         (enc/enc-movz 0 5 10 0) (enc/enc-subs-reg 0 31 3 5)
+                         (enc/enc-csel 0 7 5 3 (enc/CC-GT))
+                         (enc/enc-add-reg 1 8 0 7) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
+         (e-u32-ge (list (enc/enc-ldr-imm 0 6 0 0) (enc/enc-cbz 0 6 5)
+                         (enc/enc-subs-imm 0 31 6 16 0) (enc/enc-bcond (enc/CC-GE) 3)
                          (enc/enc-add-reg 1 8 0 6) (enc/enc-ldr-imm 0 9 8 0) (enc/enc-ret 30)))
          ;; R3 Sol HIGH-3: real branch at #0 targeting #-1 (`b -4; ret`) MUST be rejected by CFG audit!
          (e-br-m1 (list (enc/enc-b -1) (enc/enc-ret 30)))
@@ -979,6 +988,8 @@
                     (neg-fn-flow "_process" fp e-r32-lt "unproven")
                     (neg-fn-flow "_process" fp e-csel-w "unproven")
                     (neg-fn-flow "_prefault" fp e-cbnz-t "unproven")
+                    (neg-fn-flow "_prefault" fp e-u32-gt "exceeds slab bounds")
+                    (neg-fn-flow "_prefault" fp e-u32-ge "exceeds slab bounds")
                     (neg-fn-flow "_prefault" fp e-br-m1 "cross-function branch")))
          ;; 2. Opus HIGH-1 + Sol HIGH-2: stale NZCmp after overwriting compared register or `subs` (`rd==rn` and `rd==rm`).
          (e-nz-ld0 (list (enc/enc-movz 1 5 0 0) (enc/enc-subs-reg 1 31 6 5) (enc/enc-ldr-imm 1 5 0 0)
@@ -1014,13 +1025,16 @@
              ((res/Ok eobj)
               (let* ((secs (od/decobj-secs eobj))
                      (ro-si (find-sec-idx secs ".rodata" 0))
+                     (tx-si (find-sec-idx secs ".text" 0))
                      (s-sym (find-sec secs ".symtab"))
                      (sy-ro (find-sym (od/decobj-syms eobj) "Lconst_ct64"))
                      (shoff (rd32 fp-e 40))
                      (e-bad-al (if (fx< ro-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* ro-si 64) 48)) 80)))
+                     (e-bad-tx (if (fx< tx-si 0) "" (patch-u32 fp-e (fx+ shoff (fx+ (fx* tx-si 64) 48)) 12)))
                      (e-bad-ty (if (or (null s-sym) (null sy-ro)) ""
                                  (patch-byte fp-e (fx+ (od/decsec-offset s-sym) (fx+ (fx* (od/decsym-idx sy-ro) 24) 4)) 2))))
                 (and (neg-elf fp e-bad-al "power-of-two")
+                     (neg-elf fp e-bad-tx "invalid .text section attributes")
                      (neg-elf fp e-bad-ty "must be STT_OBJECT")))))))
     (and ok-1 ok-2 ok-3 ok-4)))
 
