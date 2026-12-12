@@ -1,0 +1,46 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Positive AOT/eval parity: singleton sym reachability, generic `pack-dyn !e`, affine newtype in `par-let`, and `integer`/`tuple` type patterns.
+
+(newtype Buf !vec val)
+
+(trait (Src a !e)
+  (read-src ((self a)) -> i64 !e))
+
+(struct S (v i64))
+
+(impl (Src S !io)
+  ;; Returns the wrapped value under `!io`.
+  (def read-src ((self S)) -> i64 !io
+    (S-v self)))
+
+;; Packs a constrained generic value into `(dyn (Src !e))` substituting `!e` in body and return type.
+(def (box-it a !e :where (Src a !e)) ((x a)) -> (dyn (Src !e))
+  (pack-dyn (Src !e) x))
+
+;; Matches distinct singleton symbols without falsely marking arm 2 unreachable.
+(def sym-tag ((x sym)) -> i64
+  (match x
+    ((: y 'foo) 1)
+    ((: z 'bar) 2)
+    (_ 3)))
+
+;; Uses an affine newtype binder in `par-let` with an in-place update.
+(def par-buf () -> i64
+  (par-let (((b Buf) (make-Buf (vec 1 2 3))))
+    (let (((v1 !vec) (vec-set (Buf-val b) 0 99)))
+      (vec-ref v1 0))))
+
+;; Tests `integer` and `tuple` type patterns identically in AOT and alien-eval.
+(def tpat-ok ((x any) (y any)) -> i64
+  (+ (match x
+       ((: _ integer) 10)
+       (_ 0))
+     (match y
+       ((: _ tuple) 5)
+       (_ 0))))
+
+;; Entry combining all positive checks (2 + 11 + 99 + 15 = 127).
+(def main () -> i64 !io
+  (let ((d (box-it (make-S 11))))
+    (+ (+ (sym-tag 'bar) (read-src d))
+       (+ (par-buf) (tpat-ok 42 (vec 1 2))))))
