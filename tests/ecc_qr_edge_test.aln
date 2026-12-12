@@ -163,6 +163,32 @@
        (_ nil)))
     (_ nil)))
 
+;; Builds a 2952-byte v40 bitstream of 1312 empty numeric segments (18 bits each) + zero terminator.
+(def- v40-empty-seg-stream ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 1312)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 0)))
+      (strbuf-to-str sb1))
+    ;; 1312 pairs of 9 bytes = 4 empty numeric segments (mode=1, 14-bit count=0 -> 18 bits each; 4*18 = 72 bits = 9 bytes).
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb 16))
+           ((s2 !strbuf) (strbuf-push-byte! s1 0))
+           ((s3 !strbuf) (strbuf-push-byte! s2 4))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           ((s5 !strbuf) (strbuf-push-byte! s4 1))
+           ((s6 !strbuf) (strbuf-push-byte! s5 0))
+           ((s7 !strbuf) (strbuf-push-byte! s6 0))
+           ((s8 !strbuf) (strbuf-push-byte! s7 64))
+           ((s9 !strbuf) (strbuf-push-byte! s8 0)))
+      (v40-empty-seg-stream (fx+ i 4) s9))))
+
+;; Verifies v40 QR with 1312 empty numeric segments and full v40 serpentine route complete in O(1) stack.
+(def- v40-many-segments? () -> bool
+  (let* ((stream (v40-empty-seg-stream 0 (strbuf-new 2960)))
+         (route (q/qr-route (q/qr-layout 40 0) (q/qr-template 40 177))))
+    (and (fx> (i32-vec-len route) 20000)
+         (match (seg/qr-segments stream 40 4096)
+           ((r/Ok out) (equal out ""))
+           ((r/Err _) nil)))))
+
 ;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
 (def main () -> str
   (let ((none (i64-vec-make 0 0)))
@@ -170,6 +196,7 @@
       ((not (rs-edges? none)) "FAIL RS edges")
       ((not (capacity? (qr/qr-default-limits))) "FAIL QR capacity limits")
       ((not (segment-edges?)) "FAIL QR segment limits")
+      ((not (v40-many-segments?)) "FAIL v40 many-segments O(1) stack")
       ((not (m1-format)) "FAIL dual-copy QR format recovery")
       ((not (format-fallback?)) "FAIL QR format candidate fallback")
       ((not (m1-version)) "FAIL dual-copy QR version recovery")
