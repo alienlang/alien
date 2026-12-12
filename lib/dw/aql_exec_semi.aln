@@ -10,10 +10,10 @@
   (export
     dw-semi-key-range dw-semi-bits-slice dw-semi-bits-merge dw-semi-filter-slice
     dw-semi-mode dw-semi-int-key-p dw-semi-exact-reductions-p dw-semi-scan-source dw-semi-inline-build
-    DwUniqIdx dw-uniq-idx-build
-    dw-semi-sorted-asc-p dw-semi-key-split
-    dw-probe-cols-p dw-mp-slice
-    DwMpBuild dwmpbuild-ix dwmpbuild-lk dwmpbuild-nrows dwmpbuild-sc
+    DwUniqIdx dwuniqidx-bmin dwuniqidx-bmax dwuniqidx-dir dw-uniq-idx-build
+    dw-semi-sorted-asc-p dw-semi-key-split dw-semi-tbl-chunks
+    dw-probe-cols-p dw-mp-slice dw-mp-ix-filter-item dw-mp-flatten-col
+    DwMpBuild dwmpbuild-ix dwmpbuild-lk dwmpbuild-nrows dwmpbuild-sc dwmpbuild-rcols
     dw-mp-build dw-mp-sort-probe-order dw-mp-join-schema dw-mp-join-slice)
 
   (import result :as res)
@@ -506,9 +506,13 @@
       (fx- (i32-vec-ref (dwuniqidx-dir ix) (fx- k (dwuniqidx-bmin ix))) 1)))
 
   ;; All chunks of a table in stripe order.
-  (def- tbl-chunks ((sts (pvec c/DwStripe)) (si i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (def dw-semi-tbl-chunks ((sts (pvec c/DwStripe)) (si i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
     (if (fx>= si (pvec-len sts)) acc
-      (tbl-chunks sts (fx+ si 1) (append-chs (c/dwstripe-chunks (pvec-ref sts si)) 0 acc))))
+      (dw-semi-tbl-chunks sts (fx+ si 1) (append-chs (c/dwstripe-chunks (pvec-ref sts si)) 0 acc))))
+
+  ;; Internal alias for dw-semi-tbl-chunks.
+  (def- tbl-chunks ((sts (pvec c/DwStripe)) (si i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (dw-semi-tbl-chunks sts si acc))
 
   ;; Append chunks [i..) of chs onto acc.
   (def- append-chs ((chs (pvec c/DwChunk)) (i i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
@@ -577,8 +581,8 @@
                      (ix-narrow-col (pvec-ref ixs j) (pvec-ref (c/dwchunk-cols ch) (pvec-ref lks j)) (c/dwselvec-idx sel) (c/dwselvec-len sel)))))
 
   ;; Filter + multi-index probe one work item: index probes first when the stripe predicate is total.
-  (def- ix-filter-item ((sc s/DwSchema) (ixs (pvec DwUniqIdx)) (lks (pvec i64)) (ch c/DwChunk) (spred (? p/DwPred)))
-                       -> (res/Result c/DwSelVec s/DwErr)
+  (def dw-mp-ix-filter-item ((sc s/DwSchema) (ixs (pvec DwUniqIdx)) (lks (pvec i64)) (ch c/DwChunk) (spred (? p/DwPred)))
+                            -> (res/Result c/DwSelVec s/DwErr)
     (let ((nr (c/dwchunk-rows ch)))
       (cond
         ((fx= nr 0) (res/Ok (sel-none)))
@@ -589,6 +593,11 @@
         (t (match (es/dw-filter-chunk-all sc ch spred)
              ((res/Err e) (res/Err e))
              ((res/Ok s1) (res/Ok (ix-narrow-all ixs lks ch 0 s1))))))))
+
+  ;; Internal alias for dw-mp-ix-filter-item.
+  (def- ix-filter-item ((sc s/DwSchema) (ixs (pvec DwUniqIdx)) (lks (pvec i64)) (ch c/DwChunk) (spred (? p/DwPred)))
+                       -> (res/Result c/DwSelVec s/DwErr)
+    (dw-mp-ix-filter-item sc ixs lks ch spred))
 
   ;; Restrict the index-only join chain to projections entirely from its base probe.
   (def dw-probe-cols-p ((cols (pvec i64)) (nc i64) (i i64)) -> bool
@@ -709,7 +718,7 @@
           (_ nil)))))
 
   ;; Flatten column ci of chs (nrows > 0) into one contiguous DwColChunk (nil on unsupported column type).
-  (def- flatten-col ((chs (pvec c/DwChunk)) (ci i64) (nrows i64)) -> (? c/DwColChunk)
+  (def dw-mp-flatten-col ((chs (pvec c/DwChunk)) (ci i64) (nrows i64)) -> (? c/DwColChunk)
     (if (fx= (pvec-len chs) 1)
       (pvec-ref (c/dwchunk-cols (pvec-ref chs 0)) ci)
       (let* ((bm (if (any-valid-bm-p chs ci 0) (flat-bm-chs chs ci 0 0 (i64-vec-make (c/dw-valid-words nrows) 0)) nil))
@@ -721,6 +730,10 @@
           ((c/ChunkF32 _ _) (let ((v (flat-f32-chs chs ci 0 0 (f32-vec-make nrows 0.0)))) (if (null v) nil (c/ChunkF32 v bm))))
           ((c/ChunkBool _ _) (let ((v (flat-u8-chs chs ci 0 0 (u8-vec-make nrows 0)))) (if (null v) nil (c/ChunkBool v bm))))
           (_ nil)))))
+
+  ;; Internal alias for dw-mp-flatten-col.
+  (def- flatten-col ((chs (pvec c/DwChunk)) (ci i64) (nrows i64)) -> (? c/DwColChunk)
+    (dw-mp-flatten-col chs ci nrows))
 
   ;; Flatten all columns [ci..nc) of chs into acc.
   (def- flatten-cols-lp ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (nrows i64) (acc (pvec c/DwColChunk)))

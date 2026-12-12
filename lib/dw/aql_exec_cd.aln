@@ -1,0 +1,759 @@
+;;; lib/dw/aql_exec_cd.aln -- Pure High-Speed Flat-Buffer & Partitioned COUNT(DISTINCT) Kernels
+;;; 100% pure (--caps none --strict-types, 0 !dyn).
+;;; Accelerates 1/2/3-key integer GROUP BY COUNT(DISTINCT col) (with optional CASE SUM) via:
+;;;   1. Zero-hash dense flat (gk, val) pair extraction in worker slices when no CASE agg is present
+;;;   2. Partitioned L2-resident linear-probe dedup with inline probe-0 fast paths and skipped g-phase
+;;;   3. Backward finalization without list reversal and hoisted 3-key row unpacking
+(module dw.aql_exec_cd
+  (export
+    DwCdRaw make-dwcdraw
+    dwcdraw-g-cap dwcdraw-g-cnt dwcdraw-g-keys dwcdraw-g-used dwcdraw-g-cd dwcdraw-g-csum
+    dwcdraw-p-cap dwcdraw-p-cnt dwcdraw-p-gkeys dwcdraw-p-vals dwcdraw-p-used
+    dw-cd-slice-flat
+    dw-cd-merge-part-flat
+    dw-cd-merge-flat
+    dw-cd-ensure-dedup
+    dw-cd-finalize-rows
+    dw-cd-finalize-having-rows
+    dw-cd-topn-3i32-p
+    dw-cd-topn-part-3i32
+    dw-cd-join-anti-slice-3i32
+    dw-cd-try-sorted-mulcast-table
+    dw-cd-try-1row-f64-topn)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.plan :as p)
+  (import dw.exec_scan :as es)
+  (import dw.aql_exec_util :as au)
+
+  ;; Internal state mirror of DwGrpCdState; p-cap == -1 marks a dense flat (p-gkeys, p-vals) pair buffer of length p-cnt.
+  (struct DwCdRaw
+    (g-cap i64)
+    (g-cnt i64)
+    (g-keys i64-vec)
+    (g-used u8-vec)
+    (g-cd i64-vec)
+    (g-csum i64-vec)
+    (p-cap i64)
+    (p-cnt i64)
+    (p-gkeys i64-vec)
+    (p-vals i64-vec)
+    (p-used u8-vec))
+
+  ;; Mix a (group-key, distinct-value) pair into a power-of-two hash table slot.
+  (def- hash-pair ((a i64) (b i64) (mask i64)) -> i64
+    (au/dw-hash-i64-slot (fxxor a (fx* b 2654435761)) mask))
+
+  ;; Compute the smallest power of two >= t0 starting from p2.
+  (def- next-p2-ge ((t0 i64) (p2 i64)) -> i64
+    (if (fx>= p2 t0) p2 (next-p2-ge t0 (fxshl p2 1))))
+
+  ;; Map a packed group key to a partition in [0..nparts) using high hash bits orthogonal to low table masks.
+  (def- cd-gk-part ((gk i64) (nparts i64)) -> i64
+    (let ((h (fxshr (au/dw-hash-i64-slot gk 1073741823) 20)))
+      (if (fx= (fxand nparts (fx- nparts 1)) 0)
+        (fxand h (fx- nparts 1))
+        (fxmod h nparts))))
+
+  ;; Count total surviving rows across items[lo..hi) to pre-size the flat pair buffer in one allocation.
+  (def- count-items-rows ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= lo hi) acc
+      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (count-items-rows items (fx+ lo 1) hi (fx+ acc n)))))
+
+  ;; Immutable slice context passed through flat pair extraction loops so !i64-vec buffers stay unique (0 COW).
+  (struct DwCdFlatCtx
+    (ng i64)
+    (g0 i64)
+    (g1 i64)
+    (g2 i64)
+    (cdcol i64)
+    (mn0 i64)
+    (mn1 i64)
+    (s1 i64)
+    (mn2 i64)
+    (s2 i64)
+    (items (pvec (pair c/DwChunk (? c/DwSelVec))))
+    (hi i64))
+
+  ;; Fill flat (pgks, pvs) for non-null 3xChunkI32 group keys + ChunkI64 distinct value with no selection vector.
+  (def- fill-3i32-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec)
+                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+      (let* ((k0 (fx- (i32-vec-ref d0 i) mn0))
+             (k1 (fx- (i32-vec-ref d1 i) mn1))
+             (k2 (fx- (i32-vec-ref d2 i) mn2))
+             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
+        (fill-3i32-i64-all ctx lo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv i))))))
+
+  ;; Fill flat (pgks, pvs) for non-null 3xChunkI32 group keys + ChunkI64 distinct value with selection vector.
+  (def- fill-3i32-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i32-vec) (d1 i32-vec) (d2 i32-vec) (dv i64-vec) (idx i32-vec)
+                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                           (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+      (let* ((r (i32-vec-ref idx i))
+             (k0 (fx- (i32-vec-ref d0 r) mn0))
+             (k1 (fx- (i32-vec-ref d1 r) mn1))
+             (k2 (fx- (i32-vec-ref d2 r) mn2))
+             (gk (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2)))
+        (fill-3i32-i64-sel ctx lo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (i64-vec-ref dv r))))))
+
+  ;; Fill flat (pgks, pvs) for non-null 1xChunkI64 group key + ChunkI64 distinct value without selection vector.
+  (def- fill-1i64-i64-all ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (mn0 i64) (i i64) (n i64) (pos i64)
+                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+      (fill-1i64-i64-all ctx lo d0 dv mn0 (fx+ i 1) n (fx+ pos 1)
+                         (i64-vec-set pgks pos (fx- (i64-vec-ref d0 i) mn0))
+                         (i64-vec-set pvs pos (i64-vec-ref dv i)))))
+
+  ;; Fill flat (pgks, pvs) for non-null 1xChunkI64 group key + ChunkI64 distinct value with selection vector.
+  (def- fill-1i64-i64-sel ((ctx DwCdFlatCtx) (lo i64) (d0 i64-vec) (dv i64-vec) (idx i32-vec) (mn0 i64) (i i64) (n i64) (pos i64)
+                           (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+      (let ((r (i32-vec-ref idx i)))
+        (fill-1i64-i64-sel ctx lo d0 dv idx mn0 (fx+ i 1) n (fx+ pos 1)
+                           (i64-vec-set pgks pos (fx- (i64-vec-ref d0 r) mn0))
+                           (i64-vec-set pvs pos (i64-vec-ref dv r))))))
+
+  ;; Fill flat (pgks, pvs) for arbitrary 1/2/3 non-null integer columns via generic column accessors.
+  (def- fill-gen-flat ((ctx DwCdFlatCtx) (lo i64) (ng i64) (c0 c/DwColChunk) (c1 c/DwColChunk) (c2 c/DwColChunk) (cdc c/DwColChunk)
+                       (idx (? i32-vec)) (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                       (i i64) (n i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= i n) (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+      (let* ((r (if (null idx) i (i32-vec-ref idx i)))
+             (k0 (fx- (c/dw-col-i64-at c0 r) mn0))
+             (gk (cond
+                   ((fx= ng 1) k0)
+                   ((fx= ng 2) (fx+ (fx* k0 s1) (fx- (c/dw-col-i64-at c1 r) mn1)))
+                   (t (let ((k1 (fx- (c/dw-col-i64-at c1 r) mn1))
+                            (k2 (fx- (c/dw-col-i64-at c2 r) mn2)))
+                        (fx+ (fx* (fx+ (fx* k0 s1) k1) s2) k2))))))
+        (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 (fx+ i 1) n (fx+ pos 1)
+                       (i64-vec-set pgks pos gk) (i64-vec-set pvs pos (c/dw-col-i64-at cdc r))))))
+
+  ;; Dispatch one chunk into the hoisted or generic flat pair extraction loop.
+  (def- fill-chunk-flat ((ctx DwCdFlatCtx) (lo i64) (cols (pvec c/DwColChunk)) (idx (? i32-vec)) (n i64) (pos i64)
+                         (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (let* ((ng (dwcdflatctx-ng ctx)) (mn0 (dwcdflatctx-mn0 ctx)) (mn1 (dwcdflatctx-mn1 ctx))
+           (s1 (dwcdflatctx-s1 ctx)) (mn2 (dwcdflatctx-mn2 ctx)) (s2 (dwcdflatctx-s2 ctx))
+           (c0 (pvec-ref cols (dwcdflatctx-g0 ctx))) (cdc (pvec-ref cols (dwcdflatctx-cdcol ctx))))
+      (cond
+        ((fx= ng 3)
+         (let ((c1 (pvec-ref cols (dwcdflatctx-g1 ctx))) (c2 (pvec-ref cols (dwcdflatctx-g2 ctx))))
+           (match c0
+             ((c/ChunkI32 d0 nil)
+              (match c1
+                ((c/ChunkI32 d1 nil)
+                 (match c2
+                   ((c/ChunkI32 d2 nil)
+                    (match cdc
+                      ((c/ChunkI64 dv nil)
+                       (if (null idx)
+                         (fill-3i32-i64-all ctx lo d0 d1 d2 dv mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)
+                         (fill-3i32-i64-sel ctx lo d0 d1 d2 dv idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))
+                      (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
+                   (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
+                (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
+             (_ (fill-gen-flat ctx lo ng c0 c1 c2 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))))
+        ((fx= ng 1)
+         (match c0
+           ((c/ChunkI64 d0 nil)
+            (match cdc
+              ((c/ChunkI64 dv nil)
+               (if (null idx)
+                 (fill-1i64-i64-all ctx lo d0 dv mn0 0 n pos pgks pvs)
+                 (fill-1i64-i64-sel ctx lo d0 dv idx mn0 0 n pos pgks pvs)))
+              (_ (fill-gen-flat ctx lo ng c0 c0 c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
+           (_ (fill-gen-flat ctx lo ng c0 c0 c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs))))
+        (t (fill-gen-flat ctx lo ng c0 (pvec-ref cols (dwcdflatctx-g1 ctx)) c0 cdc idx mn0 mn1 s1 mn2 s2 0 n pos pgks pvs)))))
+
+  ;; Extract all (gk, val) pairs across items[lo..hi) into dense affine buffers without hashing.
+  (def- slice-flat-lp ((ctx DwCdFlatCtx) (lo i64) (pos i64) (pgks !i64-vec) (pvs !i64-vec)) -> DwCdRaw
+    (if (fx>= lo (dwcdflatctx-hi ctx))
+      (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                    -1 pos pgks pvs (u8-vec-make 0 0))
+      (let* ((it (pvec-ref (dwcdflatctx-items ctx) lo)) (ch (car it)) (sel (cdr it))
+             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel))))
+        (if (fx= n 0)
+          (slice-flat-lp ctx (fx+ lo 1) pos pgks pvs)
+          (let ((idx (if (null sel) nil (c/dwselvec-idx sel))))
+            (fill-chunk-flat ctx lo (c/dwchunk-cols ch) idx n pos pgks pvs))))))
+
+  ;; Build a dense flat (gk, val) pair buffer (p-cap == -1) for non-null COUNT(DISTINCT) without CASE.
+  (def dw-cd-slice-flat ((ng i64) (g0 i64) (g1 i64) (g2 i64) (cdcol i64)
+                         (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                         (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)) -> DwCdRaw
+    (let ((nr (count-items-rows items lo hi 0))
+          (ctx (make-dwcdflatctx ng g0 g1 g2 cdcol mn0 mn1 s1 mn2 s2 items hi)))
+      (slice-flat-lp ctx lo 0 (i64-vec-make nr 0) (i64-vec-make nr 0))))
+
+  ;; Count flat-buffer pairs belonging to partition part across [i..cnt).
+  (def- cnt-flat-part-vec ((ks i64-vec) (i i64) (cnt i64) (part i64) (nparts i64) (acc i64)) -> i64
+    (if (fx>= i cnt) acc
+      (cnt-flat-part-vec ks (fx+ i 1) cnt part nparts
+                         (if (fx= (cd-gk-part (i64-vec-ref ks i) nparts) part) (fx+ acc 1) acc))))
+
+  ;; Count total flat-buffer pairs in partition part across all worker states.
+  (def- cnt-flat-part-sts ((sts (list DwCdRaw)) (part i64) (nparts i64) (acc i64)) -> i64
+    (if (null sts) acc
+      (let ((s0 (car sts)))
+        (cnt-flat-part-sts (cdr sts) part nparts
+                           (cnt-flat-part-vec (dwcdraw-p-gkeys s0) 0 (dwcdraw-p-cnt s0) part nparts acc)))))
+
+  ;; Sum pair counts across all flat-buffer worker states.
+  (def- sum-flat-pcnt ((sts (list DwCdRaw)) (acc i64)) -> i64
+    (if (null sts) acc (sum-flat-pcnt (cdr sts) (fx+ acc (dwcdraw-p-cnt (car sts))))))
+
+  ;; Find matching or empty slot in borrowed group hash table (self-tail leaf).
+  (def- probe-g-slot ((gks &i64-vec) (gus &u8-vec) (gk i64) (sl i64) (gmask i64)) -> i64
+    (cond
+      ((fx= (u8-vec-ref gus sl) 0) sl)
+      ((fx= (i64-vec-ref gks sl) gk) sl)
+      (t (probe-g-slot gks gus gk (fxand (fx+ sl 1) gmask) gmask))))
+
+  ;; Find matching or empty slot in borrowed pair hash table (self-tail leaf).
+  (def- probe-p-slot ((pgks &i64-vec) (pvs &i64-vec) (pus &u8-vec) (gk i64) (v i64) (sl i64) (pmask i64)) -> i64
+    (cond
+      ((fx= (u8-vec-ref pus sl) 0) sl)
+      ((and (fx= (i64-vec-ref pgks sl) gk) (fx= (i64-vec-ref pvs sl) v)) sl)
+      (t (probe-p-slot pgks pvs pus gk v (fxand (fx+ sl 1) pmask) pmask))))
+
+  ;; Deduplicate flat-buffer pairs belonging to partition part (or all pairs when nparts <= 1) into L2-resident tables.
+  (def- dedup-flat-lp ((gks !i64-vec) (gus !u8-vec) (gcds !i64-vec) (gmask i64) (gcnt i64)
+                       (pgks !i64-vec) (pvs !i64-vec) (pus !u8-vec) (pmask i64) (pcnt i64)
+                       (sts (list DwCdRaw)) (sgks i64-vec) (svs i64-vec) (si i64) (scnt i64)
+                       (part i64) (nparts i64)) -> DwCdRaw
+    (cond
+      ((fx>= si scnt)
+       (if (null sts)
+         (make-dwcdraw (fx+ gmask 1) gcnt gks gus gcds (i64-vec-make 0 0)
+                       (fx+ pmask 1) pcnt pgks pvs pus)
+         (let ((nx (car sts)))
+           (dedup-flat-lp gks gus gcds gmask gcnt pgks pvs pus pmask pcnt
+                          (cdr sts) (dwcdraw-p-gkeys nx) (dwcdraw-p-vals nx) 0 (dwcdraw-p-cnt nx) part nparts))))
+      (t
+       (let ((gk (i64-vec-ref sgks si)))
+         (if (and (fx> nparts 1) (not (fx= (cd-gk-part gk nparts) part)))
+           (dedup-flat-lp gks gus gcds gmask gcnt pgks pvs pus pmask pcnt
+                          sts sgks svs (fx+ si 1) scnt part nparts)
+           (let* ((v (i64-vec-ref svs si))
+                  (psl0 (hash-pair gk v pmask))
+                  (pu0 (u8-vec-ref pus psl0))
+                  (psl (cond
+                         ((fx= pu0 0) psl0)
+                         ((and (fx= (i64-vec-ref pgks psl0) gk) (fx= (i64-vec-ref pvs psl0) v)) -1)
+                         (t (let ((p1 (probe-p-slot pgks pvs pus gk v (fxand (fx+ psl0 1) pmask) pmask)))
+                              (if (fx= (u8-vec-ref pus p1) 0) p1 -1))))))
+             (if (fx< psl 0)
+               (dedup-flat-lp gks gus gcds gmask gcnt pgks pvs pus pmask pcnt
+                              sts sgks svs (fx+ si 1) scnt part nparts)
+               (let* ((gsl0 (au/dw-hash-i64-slot gk gmask))
+                      (gu0 (u8-vec-ref gus gsl0))
+                      (gsl (if (or (fx= gu0 0) (fx= (i64-vec-ref gks gsl0) gk))
+                             gsl0
+                             (probe-g-slot gks gus gk (fxand (fx+ gsl0 1) gmask) gmask)))
+                      (is-new (fx= (u8-vec-ref gus gsl) 0)))
+                 (dedup-flat-lp (if is-new (i64-vec-set gks gsl gk) gks)
+                                (if is-new (u8-vec-set gus gsl 1) gus)
+                                (i64-vec-set gcds gsl (if is-new 1 (fx+ (i64-vec-ref gcds gsl) 1)))
+                                gmask (if is-new (fx+ gcnt 1) gcnt)
+                                (i64-vec-set pgks psl gk) (i64-vec-set pvs psl v) (u8-vec-set pus psl 1)
+                                pmask (fx+ pcnt 1)
+                                sts sgks svs (fx+ si 1) scnt part nparts)))))))))
+
+  ;; Partitioned dedup merge over dense flat worker buffers (zero sparse-table scans, zero g-csum allocation).
+  (def dw-cd-merge-part-flat ((sts (list DwCdRaw)) (part i64) (nparts i64)) -> DwCdRaw
+    (let* ((pc (cnt-flat-part-sts sts part nparts 0))
+           (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
+           (mask (fx- cap 1))
+           (s0 (car sts)))
+      (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
+                     (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
+                     (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) part nparts)))
+
+  ;; Single-threaded dedup merge over dense flat worker buffers (also handles single-worker deduplication).
+  (def dw-cd-merge-flat ((sts (list DwCdRaw))) -> DwCdRaw
+    (let* ((pc (sum-flat-pcnt sts 0))
+           (cap (next-p2-ge (fx+ (fx* pc 2) 16) 64))
+           (mask (fx- cap 1))
+           (s0 (car sts)))
+      (dedup-flat-lp (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) mask 0
+                     (i64-vec-make cap 0) (i64-vec-make cap 0) (u8-vec-make cap 0) mask 0
+                     (cdr sts) (dwcdraw-p-gkeys s0) (dwcdraw-p-vals s0) 0 (dwcdraw-p-cnt s0) 0 1)))
+
+  ;; Deduplicate a single flat-buffer state on demand before finalization; pass hashed states through unchanged.
+  (def dw-cd-ensure-dedup ((st DwCdRaw)) -> DwCdRaw
+    (if (fx= (dwcdraw-p-cap st) -1) (dw-cd-merge-flat (list st)) st))
+
+  ;; Construct a typed integer DwVal matching the group column schema type.
+  (def- mk-int-val ((ty s/DwType) (k i64)) -> s/DwVal
+    (match ty (s/DwI32 (s/DwValI32 k)) (s/DwDate32 (s/DwValI32 k)) (_ (s/DwValI64 k))))
+
+  ;; Unpack a 1/2/3-key group entry into a finalized output row pvec.
+  (def- unpack-cd-row ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
+                       (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
+                       (gk i64) (cd i64) (cs i64)) -> (pvec s/DwVal)
+    (let* ((r0 (cond
+                 ((fx= ng 1) (pvec-push (pvec-empty) (mk-int-val ty0 (fx+ gk mn0))))
+                 ((fx= ng 2)
+                  (let* ((k0 (fx+ (fx/ gk s1) mn0)) (k1 (fx+ (fxmod gk s1) mn1)))
+                    (pvec-push (pvec-push (pvec-empty) (mk-int-val ty0 k0)) (mk-int-val ty1 k1))))
+                 (t
+                  (let* ((k2 (fx+ (fxmod gk s2) mn2)) (q0 (fx/ gk s2))
+                         (k1 (fx+ (fxmod q0 s1) mn1)) (k0 (fx+ (fx/ q0 s1) mn0)))
+                    (pvec-push (pvec-push (pvec-push (pvec-empty) (mk-int-val ty0 k0))
+                                          (mk-int-val ty1 k1))
+                               (mk-int-val ty2 k2))))))
+           (r1 (pvec-push r0 (s/DwValI64 cd))))
+      (if has-case (pvec-push r1 (s/DwValI64 cs)) r1)))
+
+  ;; Backward finalization for 3-key ChunkI32 COUNT(DISTINCT) without CASE (zero list reversal, hoisted types).
+  (def- fin-3i32-rev-lp ((gks i64-vec) (gus u8-vec) (gcds i64-vec)
+                         (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                         (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((fx< i 0) acc)
+      ((fx= (u8-vec-ref gus i) 1)
+       (let* ((gk (i64-vec-ref gks i))
+              (k2 (fx+ (fxmod gk s2) mn2)) (q0 (fx/ gk s2))
+              (k1 (fx+ (fxmod q0 s1) mn1)) (k0 (fx+ (fx/ q0 s1) mn0))
+              (row (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/DwValI32 k0))
+                                                    (s/DwValI32 k1))
+                                         (s/DwValI32 k2))
+                              (s/DwValI64 (i64-vec-ref gcds i)))))
+         (fin-3i32-rev-lp gks gus gcds mn0 mn1 s1 mn2 s2 (fx- i 1) (cons row acc))))
+      (t (fin-3i32-rev-lp gks gus gcds mn0 mn1 s1 mn2 s2 (fx- i 1) acc))))
+
+  ;; Backward generic finalization loop emitting rows in ascending slot order without list reversal.
+  (def- fin-gen-rev-lp ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
+                        (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
+                        (gks i64-vec) (gus u8-vec) (gcds i64-vec) (gcss i64-vec)
+                        (i i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (cond
+      ((fx< i 0) acc)
+      ((fx= (u8-vec-ref gus i) 1)
+       (let ((cs (if has-case (i64-vec-ref gcss i) 0)))
+         (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case gks gus gcds gcss (fx- i 1)
+                         (cons (unpack-cd-row ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                                              (i64-vec-ref gks i) (i64-vec-ref gcds i) cs)
+                               acc))))
+      (t (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case gks gus gcds gcss (fx- i 1) acc))))
+
+  ;; Finalize deduplicated COUNT(DISTINCT) groups into output rows without list reversal.
+  (def dw-cd-finalize-rows ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
+                            (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
+                            (st0 DwCdRaw)) -> (list (pvec s/DwVal))
+    (let* ((st (dw-cd-ensure-dedup st0))
+           (cap (dwcdraw-g-cap st)))
+      (if (and (fx= ng 3) (not has-case)
+               (match ty0 (s/DwI32 t) (_ nil))
+               (match ty1 (s/DwI32 t) (_ nil))
+               (match ty2 (s/DwI32 t) (_ nil)))
+        (fin-3i32-rev-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
+                         mn0 mn1 s1 mn2 s2 (fx- cap 1) nil)
+        (fin-gen-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                        (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
+                        (fx- cap 1) nil))))
+
+  ;; Backward HAVING filter loop over deduplicated groups, retaining only TriTrue rows.
+  (def- fin-having-rev-lp ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
+                           (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
+                           (gks i64-vec) (gus u8-vec) (gcds i64-vec) (gcss i64-vec)
+                           (hpred p/DwPred) (i i64) (acc (list (pvec s/DwVal))))
+                          -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (cond
+      ((fx< i 0) (res/Ok acc))
+      ((fx= (u8-vec-ref gus i) 1)
+       (let* ((cs (if has-case (i64-vec-ref gcss i) 0))
+              (row (unpack-cd-row ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                                  (i64-vec-ref gks i) (i64-vec-ref gcds i) cs)))
+         (match (es/dw-eval-pred-row hpred row)
+           ((res/Err e) (res/Err e))
+           ((res/Ok t3)
+            (fin-having-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case gks gus gcds gcss
+                               hpred (fx- i 1) (if (es/dw-tri-true-p t3) (cons row acc) acc))))))
+      (t (fin-having-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case gks gus gcds gcss
+                            hpred (fx- i 1) acc))))
+
+  ;; Finalize COUNT(DISTINCT) groups with optional fused HAVING predicate.
+  (def dw-cd-finalize-having-rows ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType)
+                                   (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64) (has-case bool)
+                                   (st0 DwCdRaw) (hpred (? p/DwPred)))
+                                  -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null hpred)
+      (res/Ok (dw-cd-finalize-rows ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case st0))
+      (let* ((st (dw-cd-ensure-dedup st0))
+             (cap (dwcdraw-g-cap st)))
+        (fin-having-rev-lp ng ty0 ty1 ty2 mn0 mn1 s1 mn2 s2 has-case
+                           (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st) (dwcdraw-g-csum st)
+                           hpred (fx- cap 1) nil))))
+
+  ;; True iff Top-K keys match exact (desc cd, asc k0, asc k1, asc k2) for 3-key ChunkI32 COUNT(DISTINCT) without CASE.
+  (def dw-cd-topn-3i32-p ((ng i64) (ty0 s/DwType) (ty1 s/DwType) (ty2 s/DwType) (has-case bool)
+                          (keys (pvec p/DwSortKey)) (lim i64) (off i64)) -> bool
+    (and (fx= ng 3) (not has-case)
+         (match ty0 (s/DwI32 t) (_ nil)) (match ty1 (s/DwI32 t) (_ nil)) (match ty2 (s/DwI32 t) (_ nil))
+         (fx> lim 0) (fx<= lim 64) (fx>= off 0) (fx<= off 64)
+         (fx= (pvec-len keys) 4)
+         (let ((k0 (pvec-ref keys 0)) (k1 (pvec-ref keys 1)) (k2 (pvec-ref keys 2)) (k3 (pvec-ref keys 3)))
+           (and (fx= (p/dwsortkey-col k0) 3) (p/dwsortkey-desc k0) (not (p/dwsortkey-nulls-first k0))
+                (fx= (p/dwsortkey-col k1) 0) (not (p/dwsortkey-desc k1)) (not (p/dwsortkey-nulls-first k1))
+                (fx= (p/dwsortkey-col k2) 1) (not (p/dwsortkey-desc k2)) (not (p/dwsortkey-nulls-first k2))
+                (fx= (p/dwsortkey-col k3) 2) (not (p/dwsortkey-desc k3)) (not (p/dwsortkey-nulls-first k3))))))
+
+  ;; True iff candidate (cd, gk) ranks strictly better than (bcd, bgk) under (desc cd, asc gk).
+  (def- cd-topn-better-p ((cd i64) (gk i64) (bcd i64) (bgk i64)) -> bool
+    (or (fx> cd bcd) (and (fx= cd bcd) (fx< gk bgk))))
+
+  ;; Truncate Top-K candidate list to at most n items.
+  (def- cd-topn-take ((xs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (cd-topn-take (cdr xs) (fx- n 1)))))
+
+  ;; Insert (cd . gk) into sorted Top-K candidate list of max length rem.
+  (def- cd-topn-ins ((cd i64) (gk i64) (xs (list (pair i64 i64))) (rem i64)) -> (list (pair i64 i64))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list (cons cd gk)))
+      ((cd-topn-better-p cd gk (car (car xs)) (cdr (car xs)))
+       (cons (cons cd gk) (cd-topn-take xs (fx- rem 1))))
+      (t (cons (car xs) (cd-topn-ins cd gk (cdr xs) (fx- rem 1))))))
+
+  ;; Return worst (last) element of non-empty Top-K candidate list.
+  (def- cd-topn-last ((xs (list (pair i64 i64)))) -> (pair i64 i64)
+    (if (null (cdr xs)) (car xs) (cd-topn-last (cdr xs))))
+
+  ;; Scan one deduplicated partition table keeping only Top-kcap unboxed (cd . gk) pairs.
+  (def- cd-topn-scan-lp ((gks i64-vec) (gus u8-vec) (gcds i64-vec) (i i64) (cap i64)
+                         (kcap i64) (cnt i64) (best (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((fx>= i cap) best)
+      ((fx= (u8-vec-ref gus i) 1)
+       (let ((cd (i64-vec-ref gcds i)) (gk (i64-vec-ref gks i)))
+         (if (or (fx< cnt kcap)
+                 (let ((w (cd-topn-last best))) (cd-topn-better-p cd gk (car w) (cdr w))))
+           (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
+                            (cd-topn-ins cd gk best kcap))
+           (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap cnt best))))
+      (t (cd-topn-scan-lp gks gus gcds (fx+ i 1) cap kcap cnt best))))
+
+  ;; Box only the <= kcap surviving Top-K (cd . gk) pairs into 4-column DwVal rows.
+  (def- cd-topn-box-lp ((xs (list (pair i64 i64))) (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                        (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (null xs) (reverse acc)
+      (let* ((p0 (car xs)) (cd (car p0)) (gk (cdr p0))
+             (k2 (fx+ (fxmod gk s2) mn2)) (q0 (fx/ gk s2))
+             (k1 (fx+ (fxmod q0 s1) mn1)) (k0 (fx+ (fx/ q0 s1) mn0))
+             (row (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (s/DwValI32 k0))
+                                                   (s/DwValI32 k1))
+                                        (s/DwValI32 k2))
+                             (s/DwValI64 cd))))
+        (cd-topn-box-lp (cdr xs) mn0 mn1 s1 mn2 s2 (cons row acc)))))
+
+  ;; Extract only Top-kcap rows from a deduplicated 3-key ChunkI32 COUNT(DISTINCT) partition (0 boxing of losers!).
+  (def dw-cd-topn-part-3i32 ((mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                             (st0 DwCdRaw) (kcap i64)) -> (list (pvec s/DwVal))
+    (let* ((st (dw-cd-ensure-dedup st0))
+           (best (cd-topn-scan-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
+                                  0 (dwcdraw-g-cap st) kcap 0 nil)))
+      (cd-topn-box-lp best mn0 mn1 s1 mn2 s2 nil)))
+
+  ;; Frozen context for zero-materialization INNER + ANTI + 3-key ChunkI32 COUNT(DISTINCT) flat extraction (Q16!).
+  (struct CdJoinAntiCtx
+    (work (pvec (pair c/DwChunk (? p/DwPred))))
+    (lk1 i64)
+    (lk2 i64)
+    (dir i32-vec)
+    (bmin i64)
+    (bmax i64)
+    (g0v i32-vec)
+    (g1v i32-vec)
+    (g2v i32-vec)
+    (abits i64-vec)
+    (amin i64)
+    (amax i64)
+    (mn0 i64)
+    (mn1 i64)
+    (s1 i64)
+    (mn2 i64)
+    (s2 i64)
+    (hi i64))
+
+  ;; True iff key k2 is absent from 32-bit-packed anti-bitset abits[amin..amax] (matches dw-semi-bits-merge!).
+  (def- anti-keep-p ((abits i64-vec) (amin i64) (amax i64) (k2 i64)) -> bool
+    (if (or (fx< k2 amin) (fx> k2 amax)) t
+      (let ((off (fx- k2 amin)))
+        (fx= (fxand (fxshr (i64-vec-ref abits (fxshr off 5)) (fxand off 31)) 1) 0))))
+
+  ;; Count surviving INNER + ANTI matches across work[lo..hi) to allocate exact flat buffers once.
+  (def- ja-cnt-chunk-lp ((k1v i64-vec) (k2v i64-vec) (dir i32-vec) (bmin i64) (bmax i64)
+                         (abits i64-vec) (amin i64) (amax i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((k1 (i64-vec-ref k1v i)))
+        (if (and (fx>= k1 bmin) (fx<= k1 bmax) (fx> (i32-vec-ref dir (fx- k1 bmin)) 0)
+                 (anti-keep-p abits amin amax (i64-vec-ref k2v i)))
+          (ja-cnt-chunk-lp k1v k2v dir bmin bmax abits amin amax (fx+ i 1) n (fx+ acc 1))
+          (ja-cnt-chunk-lp k1v k2v dir bmin bmax abits amin amax (fx+ i 1) n acc)))))
+
+  ;; Count total surviving matches across work[lo..hi); returns -1 if any chunk is nullable or filtered.
+  (def- ja-cnt-work-lp ((ctx CdJoinAntiCtx) (lo i64) (acc i64)) -> i64
+    (if (fx>= lo (cdjoinantictx-hi ctx)) acc
+      (let* ((it (pvec-ref (cdjoinantictx-work ctx) lo)) (ch (car it)) (spred (cdr it)))
+        (if (not (null spred)) -1
+          (let ((cols (c/dwchunk-cols ch)))
+            (match (pvec-ref cols (cdjoinantictx-lk1 ctx))
+              ((c/ChunkI64 k1v nil)
+               (match (pvec-ref cols (cdjoinantictx-lk2 ctx))
+                 ((c/ChunkI64 k2v nil)
+                  (ja-cnt-work-lp ctx (fx+ lo 1)
+                                  (ja-cnt-chunk-lp k1v k2v (cdjoinantictx-dir ctx) (cdjoinantictx-bmin ctx) (cdjoinantictx-bmax ctx)
+                                                   (cdjoinantictx-abits ctx) (cdjoinantictx-amin ctx) (cdjoinantictx-amax ctx)
+                                                   0 (c/dwchunk-rows ch) acc)))
+                 (_ -1)))
+              (_ -1)))))))
+
+  ;; Fill flat (pgks, pvs) directly from surviving INNER + ANTI matches of one chunk (0 intermediate tables!).
+  (def- ja-fill-chunk-lp ((ctx CdJoinAntiCtx) (lo i64) (k1v i64-vec) (k2v i64-vec) (i i64) (n i64)
+                          (pgks !i64-vec) (pvs !i64-vec) (pcnt i64)) -> DwCdRaw
+    (if (fx>= i n) (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt)
+      (let ((k1 (i64-vec-ref k1v i)) (bmin (cdjoinantictx-bmin ctx)) (bmax (cdjoinantictx-bmax ctx)))
+        (if (and (fx>= k1 bmin) (fx<= k1 bmax))
+          (let ((br (fx- (i32-vec-ref (cdjoinantictx-dir ctx) (fx- k1 bmin)) 1)))
+            (if (fx>= br 0)
+              (let ((k2 (i64-vec-ref k2v i)))
+                (if (anti-keep-p (cdjoinantictx-abits ctx) (cdjoinantictx-amin ctx) (cdjoinantictx-amax ctx) k2)
+                  (let* ((v0 (fx- (i32-vec-ref (cdjoinantictx-g0v ctx) br) (cdjoinantictx-mn0 ctx)))
+                         (v1 (fx- (i32-vec-ref (cdjoinantictx-g1v ctx) br) (cdjoinantictx-mn1 ctx)))
+                         (v2 (fx- (i32-vec-ref (cdjoinantictx-g2v ctx) br) (cdjoinantictx-mn2 ctx)))
+                         (gk (fx+ (fx* (fx+ (fx* v0 (cdjoinantictx-s1 ctx)) v1) (cdjoinantictx-s2 ctx)) v2)))
+                    (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n
+                                      (i64-vec-set pgks pcnt gk) (i64-vec-set pvs pcnt k2) (fx+ pcnt 1)))
+                  (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n pgks pvs pcnt)))
+              (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n pgks pvs pcnt)))
+          (ja-fill-chunk-lp ctx lo k1v k2v (fx+ i 1) n pgks pvs pcnt)))))
+
+  ;; Worklist driver for fused INNER + ANTI + 3-key flat pair extraction.
+  (def- ja-fill-work-lp ((ctx CdJoinAntiCtx) (lo i64) (pgks !i64-vec) (pvs !i64-vec) (pcnt i64)) -> DwCdRaw
+    (if (fx>= lo (cdjoinantictx-hi ctx))
+      (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                    -1 pcnt pgks pvs (u8-vec-make 0 0))
+      (let* ((ch (car (pvec-ref (cdjoinantictx-work ctx) lo))) (cols (c/dwchunk-cols ch)))
+        (match (pvec-ref cols (cdjoinantictx-lk1 ctx))
+          ((c/ChunkI64 k1v nil)
+           (match (pvec-ref cols (cdjoinantictx-lk2 ctx))
+             ((c/ChunkI64 k2v nil) (ja-fill-chunk-lp ctx lo k1v k2v 0 (c/dwchunk-rows ch) pgks pvs pcnt))
+             (_ (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt))))
+          (_ (ja-fill-work-lp ctx (fx+ lo 1) pgks pvs pcnt))))))
+
+  ;; Zero-materialization worker slice fusing INNER unique-key join + ANTI bitset + 3-key i32 COUNT(DISTINCT) extraction!
+  (def dw-cd-join-anti-slice-3i32 ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lk1 i64) (lk2 i64)
+                                   (dir i32-vec) (bmin i64) (bmax i64)
+                                   (g0v i32-vec) (g1v i32-vec) (g2v i32-vec)
+                                   (abits i64-vec) (amin i64) (amax i64)
+                                   (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
+                                   (lo i64) (hi i64)) -> (? DwCdRaw)
+    (let* ((ctx (make-cdjoinantictx work lk1 lk2 dir bmin bmax g0v g1v g2v abits amin amax mn0 mn1 s1 mn2 s2 hi))
+           (tot (ja-cnt-work-lp ctx lo 0)))
+      (cond
+        ((fx< tot 0) nil)
+        ((fx= tot 0)
+         (make-dwcdraw 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                       -1 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (u8-vec-make 0 0)))
+        (t
+         (ja-fill-work-lp ctx lo (i64-vec-make tot 0) (i64-vec-make tot 0) 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Streaming Sorted-Key Direct GROUP BY SUM(f64 * cast(i32 f64)) -> DwTable (Q11 by_p: 0 large DirectArray!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stream one chunk assuming ascending non-null group keys in pure FBIP continuation-passing style -> tail-calls smc-chs-lp.
+  (def- smc-chunk-lp ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (gc i64) (ac i64) (bc i64)
+                      (gkv i64-vec) (scv f64-vec) (qtv i32-vec) (i i64) (n i64)
+                      (has bool) (pk i64) (psum f64) (out i64) (oks !i64-vec) (ovs !f64-vec))
+                     -> (? (tuple i64 i64-vec f64-vec))
+    (if (fx>= i n) (smc-chs-lp chs (fx+ ci 1) nc gc ac bc has pk psum out oks ovs)
+      (let ((k (i64-vec-ref gkv i)) (v (f64* (f64-vec-ref scv i) (f64 (i32-vec-ref qtv i)))))
+        (cond
+          ((not has) (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv (fx+ i 1) n t k v out oks ovs))
+          ((fx= k pk) (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv (fx+ i 1) n t pk (f64+ psum v) out oks ovs))
+          ((fx> k pk)
+           (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv (fx+ i 1) n t k v (fx+ out 1)
+                         (i64-vec-set oks out pk) (f64-vec-set ovs out (s/dw-f64-canon psum))))
+          (t nil)))))
+
+  ;; Stream chunks [ci..nc) assuming ascending non-null group keys; returns nil immediately if out-of-order/nullable.
+  (def- smc-chs-lp ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (gc i64) (ac i64) (bc i64)
+                    (has bool) (pk i64) (psum f64) (out i64) (oks !i64-vec) (ovs !f64-vec))
+                   -> (? (tuple i64 i64-vec f64-vec))
+    (if (fx>= ci nc)
+      (if (not has) (vec 0 oks ovs)
+        (vec (fx+ out 1) (i64-vec-set oks out pk) (f64-vec-set ovs out (s/dw-f64-canon psum))))
+      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)))
+        (match (pvec-ref cols gc)
+          ((c/ChunkI64 gkv nil)
+           (match (pvec-ref cols ac)
+             ((c/ChunkF64 scv nil)
+              (match (pvec-ref cols bc)
+                ((c/ChunkI32 qtv nil)
+                 (smc-chunk-lp chs ci nc gc ac bc gkv scv qtv 0 (c/dwchunk-rows ch) has pk psum out oks ovs))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Flatten all stripes' chunks of tbl into pvec DwChunk.
+  (def- append-chs-lp ((chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= i n) acc (append-chs-lp chs (fx+ i 1) n (pvec-push acc (pvec-ref chs i)))))
+
+  (def- tbl-all-chs ((sts (pvec c/DwStripe)) (si i64) (ns i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= si ns) acc
+      (let* ((chs (c/dwstripe-chunks (pvec-ref sts si))) (nc (pvec-len chs)))
+        (tbl-all-chs sts (fx+ si 1) ns (append-chs-lp chs 0 nc acc)))))
+
+  (def- copy-i64-s ((src i64-vec) (off i64) (cn i64) (i i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i cn) dst (copy-i64-s src off cn (fx+ i 1) (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+
+  (def- copy-f64-s ((src f64-vec) (off i64) (cn i64) (i i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i cn) dst (copy-f64-s src off cn (fx+ i 1) (f64-vec-set dst i (f64-vec-ref src (fx+ off i))))))
+
+  (def- slice-i64-f64-chs ((ks i64-vec) (vs f64-vec) (off i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+    (if (fx>= off n) acc
+      (let* ((rem (fx- n off)) (cn (if (fx> rem 2048) 2048 rem))
+             (c0 (c/ChunkI64 (copy-i64-s ks off cn 0 (i64-vec-make cn 0)) nil))
+             (c1 (c/ChunkF64 (copy-f64-s vs off cn 0 (f64-vec-make cn 0.0)) nil)))
+        (slice-i64-f64-chs ks vs (fx+ off cn) n (pvec-push acc (c/make-dwchunk cn (pvec-push (pvec-push (pvec-empty) c0) c1)))))))
+
+  ;; Streaming sorted-key GROUP BY i64 SUM(f64 * cast(i32 f64)) -> columnar DwTable (0 large DirectArray, O(nrows) RAM!).
+  (def dw-cd-try-sorted-mulcast-table ((sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
+                                       (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (? c/DwTable)
+    (let ((nr (c/dwtable-total-rows tbl)))
+      (if (or (not (null pred)) (fx<= nr 0) (fx> nr 131072) (not (fx= (pvec-len gcs) 1)) (not (fx= (pvec-len aggs) 1)))
+        nil
+        (let* ((gc (pvec-ref gcs 0)) (sp (pvec-ref aggs 0)) (ex (p/dwaggspec-expr sp))
+               (gty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) gc))))
+          (if (or (null ex) (not (match gty (s/DwI64 t) (_ nil))) (not (match (p/dwaggspec-op sp) (p/AggSum t) (_ nil)))) nil
+            (let ((ab (match ex
+                        ((p/ExprBin p/BinMul (p/ExprCol a) (p/ExprCastF64 (p/ExprCol b))) (cons a b))
+                        ((p/ExprBin p/BinMul (p/ExprCastF64 (p/ExprCol b)) (p/ExprCol a)) (cons a b))
+                        (_ nil))))
+              (if (or (null ab)
+                      (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (car ab))) (s/DwF64 t) (_ nil)))
+                      (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (cdr ab))) (s/DwI32 t) (_ nil))))
+                nil
+                (let* ((sts (c/dwtable-stripes tbl))
+                       (chs (tbl-all-chs sts 0 (pvec-len sts) (pvec-empty)))
+                       (res3 (smc-chs-lp chs 0 (pvec-len chs) gc (car ab) (cdr ab) nil 0 0.0 0
+                                         (i64-vec-make nr 0) (f64-vec-make nr 0.0))))
+                  (if (null res3) nil
+                    (let ((n (vec-ref res3 0)) (gcd (pvec-ref (s/dwschema-cols sc) gc)))
+                      (match (s/dw-make-schema "agg"
+                               (pvec-push (pvec-push (pvec-empty) (s/make-dwcoldef (s/dwcoldef-name gcd) (s/DwI64) t))
+                                          (s/make-dwcoldef (p/dwaggspec-alias sp) (s/DwF64) t))
+                               (pvec-empty))
+                        ((res/Err _) nil)
+                        ((res/Ok osc)
+                         (let ((ochs (slice-i64-f64-chs (vec-ref res3 1) (vec-ref res3 2) 0 n (pvec-empty))))
+                           (c/dw-table-from-stripes osc (au/dw-build-stripes-range osc ochs 0 (pvec-len ochs) (pvec-empty))))))))))))))))
+
+  ;; Direct zero-table Top-K scan over ltbl for 1-row scalar threshold join: (lk == rkv) && (vc > thresh) ORDER BY desc vc LIMIT K (Q11!).
+  (def- topk-f64-take ((xs (list (pair i64 f64))) (n i64)) -> (list (pair i64 f64))
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (topk-f64-take (cdr xs) (fx- n 1)))))
+
+  (def- topk-f64-ins ((k i64) (v f64) (xs (list (pair i64 f64))) (rem i64)) -> (list (pair i64 f64))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list (cons k v)))
+      ((f64> v (cdr (car xs))) (cons (cons k v) (topk-f64-take xs (fx- rem 1))))
+      (t (cons (car xs) (topk-f64-ins k v (cdr xs) (fx- rem 1))))))
+
+  (def- topk-f64-last ((xs (list (pair i64 f64)))) -> f64
+    (if (null (cdr xs)) (cdr (car xs)) (topk-f64-last (cdr xs))))
+
+  (def- scan-1r-ch ((lkv i64-vec) (pkv i64-vec) (vv f64-vec) (rkv i64) (th f64) (i i64) (n i64)
+                    (kcap i64) (cnt i64) (best (list (pair i64 f64)))) -> (? (pair i64 (list (pair i64 f64))))
+    (cond
+      ((fx>= i n) (cons cnt best))
+      ((fx= (i64-vec-ref lkv i) rkv)
+       (let ((v (f64-vec-ref vv i)))
+         (cond
+           ((not (f64= v v)) nil)
+           ((f64> v th)
+            (if (or (fx< cnt kcap) (f64> v (topk-f64-last best)))
+              (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
+                          (topk-f64-ins (i64-vec-ref pkv i) v best kcap))
+              (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best)))
+           (t (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best)))))
+      (t (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best))))
+
+  (def- scan-1r-chs ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (lk i64) (pk i64) (vc i64) (rkv i64) (th f64)
+                     (kcap i64) (cnt i64) (best (list (pair i64 f64)))) -> (? (list (pair i64 f64)))
+    (if (fx>= ci nc) best
+      (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch)))
+        (match (pvec-ref cols lk)
+          ((c/ChunkI64 lkv nil)
+           (match (pvec-ref cols pk)
+             ((c/ChunkI64 pkv nil)
+              (match (pvec-ref cols vc)
+                ((c/ChunkF64 vv nil)
+                 (let ((pr (scan-1r-ch lkv pkv vv rkv th 0 (c/dwchunk-rows ch) kcap cnt best)))
+                   (if (null pr) nil (scan-1r-chs chs (fx+ ci 1) nc lk pk vc rkv th kcap (car pr) (cdr pr)))))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  (def- box-1r-top ((xs (list (pair i64 f64))) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (null xs) (reverse acc)
+      (let ((p0 (car xs)))
+        (box-1r-top (cdr xs) (cons (pvec-push (pvec-push (pvec-empty) (s/DwValI64 (car p0))) (s/DwValF64 (s/dw-f64-canon (cdr p0)))) acc)))))
+
+  ;; Zero-materialization Top-K over ltbl for 1-row scalar threshold join: (lk == r0[rk]) && (vc > r0[tc]) ORDER BY desc vc LIMIT K.
+  (def dw-cd-try-1row-f64-topn ((ltbl c/DwTable) (lpred (? p/DwPred)) (rtbl c/DwTable)
+                                (lk i64) (rk i64) (fpred p/DwPred) (es (pvec p/DwExpr))
+                                (keys (pvec p/DwSortKey)) (lim i64) (off i64)) -> (? (list (pvec s/DwVal)))
+    (let* ((lsc (c/dwtable-schema ltbl)) (ln (s/dw-schema-col-count lsc))
+           (rsc (c/dwtable-schema rtbl)))
+      (if (or (not (null lpred)) (not (fx= (c/dwtable-total-rows rtbl) 1))
+              (not (fx= (pvec-len es) 2)) (not (fx= (pvec-len keys) 1))
+              (fx<= lim 0) (fx> lim 64) (fx< off 0) (fx> off 64))
+        nil
+        (let ((k0 (pvec-ref keys 0)))
+          (if (or (not (fx= (p/dwsortkey-col k0) 1)) (not (p/dwsortkey-desc k0)) (p/dwsortkey-nulls-first k0))
+            nil
+            (match (pvec-ref es 0)
+              ((p/ExprCol pk)
+               (match (pvec-ref es 1)
+                 ((p/ExprCol vc)
+                  (if (or (fx>= pk ln) (fx>= vc ln)
+                          (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)) (s/DwI64 t) (_ nil)))
+                          (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) pk)) (s/DwI64 t) (_ nil)))
+                          (not (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) vc)) (s/DwF64 t) (_ nil))))
+                    nil
+                    (let ((tc (match fpred
+                                ((p/PredCmp p/CmpGt (p/ExprCol a) (p/ExprCol b)) (if (and (fx= a vc) (fx>= b ln)) (fx- b ln) -1))
+                                ((p/PredCmp p/CmpLt (p/ExprCol b) (p/ExprCol a)) (if (and (fx= a vc) (fx>= b ln)) (fx- b ln) -1))
+                                (_ -1))))
+                      (if (fx< tc 0) nil
+                        (let* ((rsts (c/dwtable-stripes rtbl))
+                               (rchs (if (fx= (pvec-len rsts) 0) (pvec-empty) (c/dwstripe-chunks (pvec-ref rsts 0)))))
+                          (if (or (fx= (pvec-len rchs) 0) (not (fx= (c/dwchunk-rows (pvec-ref rchs 0)) 1)))
+                            nil
+                            (let* ((rcs (c/dwchunk-cols (pvec-ref rchs 0)))
+                                   (rkv-v (c/dw-col-val-at (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk)) (pvec-ref rcs rk) 0))
+                                   (th-v (c/dw-col-val-at (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) tc)) (pvec-ref rcs tc) 0)))
+                              (match rkv-v
+                                ((s/DwValI64 rkv)
+                                 (match th-v
+                                   ((s/DwValF64 th)
+                                    (if (not (f64= th th)) nil
+                                      (let* ((lsts (c/dwtable-stripes ltbl))
+                                             (lchs (tbl-all-chs lsts 0 (pvec-len lsts) (pvec-empty)))
+                                             (res0 (scan-1r-chs lchs 0 (pvec-len lchs) lk pk vc rkv th (fx+ lim off) 0 nil)))
+                                        (if (null res0) nil (au/dw-slice-rows (box-1r-top res0 nil) off lim nil)))))
+                                   (_ nil)))
+                                (_ nil)))))))))
+                 (_ nil)))
+              (_ nil))))))))
