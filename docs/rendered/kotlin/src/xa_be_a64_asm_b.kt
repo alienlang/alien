@@ -4457,8 +4457,9 @@ private fun xaBeA64PeepRunR6G6(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                     val curC = if (!(hasMovk != null) && cval != null && d < 31L && kt.first != null) xaBeA64PeepAlGet(d, kt.first) else null
                     val sig = if (d < 31L && !(d == 29L)) listOf(-1L, op, imm, hw) else null
                     val cur = if (sig == null || andM == null) null else xaBeA64PeepAlGet(d, andM)
-                    if ((sig != null && cur == sig) ||
-                        (!(hasMovk != null) && cval != null && numberp(curC) && curC == cval)) {
+                    if (!(op == "movz" && d == 0L && pairp(r1) && r1.first == listOf("bl", "rt_alloc")) &&
+                        ((sig != null && cur == sig) ||
+                            (!(hasMovk != null) && cval != null && numberp(curC) && curC == cval))) {
                         return xaBeA64PeepRunR6(
                             r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qslotM, extM, kt,
                             cmpSig, mvclrP, edgeM, acc

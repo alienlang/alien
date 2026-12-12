@@ -3183,6 +3183,26 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 		} else {
 			return xavA64CspStepMem(st, ins, j, cx)
 		}
+	case alSym("csinc"), alSym("csinv"):
+		a := xavA64CspGtok(st, xavI2(ins), nil)
+		b := xavA64CspGtok(st, xavI3(ins), nil)
+		if (pairp(b) &&
+			alEq(alHead(b), alSym("k")) &&
+			alTruthy(fixnump(alTail(b))) &&
+			(alTail(b) >= -140737488355328) &&
+			(alTail(b) < 140737488355327)) {
+			return xavA64CspGset(
+				st,
+				d,
+				xavA64CspCselTok(
+					a,
+					alCons(alSym("k"), func() any { if alEq(op, alSym("csinc")) { return alWrap((alTail(b) + 1)) }; return (alTail(b) ^ -1) }()),
+					alAt(cx, 6),
+				),
+			)
+		} else {
+			return xavA64CspStepMem(st, ins, j, cx)
+		}
 	case alSym("orr-r-lsl"), alSym("add-r-lsl"), alSym("sub-r-lsl"), alSym("eor-r-lsl"), alSym("and-r-lsl"):
 		a := xavA64CspGtok(st, xavI2(ins), nil)
 		b := xavA64CspGtok(st, xavI3(ins), nil)

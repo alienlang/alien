@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5994,6 +5994,41 @@ func xavA64GcStepGprAlu(ins []any, st0 []any) []any {
 	}
 }
 
+// Step `csinc`/`csinv` for AArch64 R1-R4 GC-root verification: proves a GC-safe tagged result only when `r2` holds an
+// exact tracked 48-bit constant whose transformed value (`v2 + 1` or `~v2`) passes `xav-a64-gc-const-tag-p` alongside tagged `r1`.
+// local
+func xavA64GcStepCsop(op AlSym, ins []any, st0 []any) []any {
+	rd := xavI1(ins)
+	r1 := xavI2(ins)
+	r2 := xavI3(ins)
+	if (!(alTruthy(fixnump(rd)) && alTruthy(fixnump(r1)) && alTruthy(fixnump(r2)))) {
+		return st0
+	} else {
+		cs := alAt(st0, 9)
+		v2 := func() any {
+			if (r2 == 31) {
+				return 0
+			} else if alHas(cs, r2) {
+				return alGet(cs, r2)
+			} else {
+				return nil
+			}
+		}()
+		v2p := func() any { if (alTruthy(fixnump(v2)) && (v2 >= -140737488355328) && (v2 < 140737488355327)) { return func() any { if alEq(op, alSym("csinc")) { return alWrap((v2 + 1)) }; return (v2 ^ -1) }() }; return nil }()
+		r2Tag := alAnd(fixnump(v2p), func() any { return xavA64GcConstTagP(v2p) })
+		r2Fx := alAnd(fixnump(v2p), func() any { return ((v2p & 7) == 0) })
+		isTag := alAnd(xavA64GcRegTagP(r1, alAt(st0, 4)), func() any { return r2Tag })
+		isPf := alAnd(xavA64GcRegPfixP(r1, alAt(st0, 14)), func() any { return r2Fx })
+		isNfx := alAnd(
+			isTag,
+			func() any {
+				return alOr(xavA64GcRegNfxP(r1, alAt(st0, 5)), func() any { return (!alTruthy(r2Fx)) })
+			},
+		)
+		return xavA64GcUpdGpr(st0, rd, isTag, isNfx, isPf, nil, nil, 0, -2)
+	}
+}
+
 // Step constant/move/select/immediate GPR updates for AArch64 R1-R4 value-kind verification.
 // local
 func xavA64GcStepGpr(ins []any, st0 []any) []any {
@@ -6154,6 +6189,8 @@ func xavA64GcStepGpr(ins []any, st0 []any) []any {
 			isPf := alAnd(xavA64GcRegPfixP(r1, pfix), func() any { return xavA64GcRegPfixP(r2, pfix) })
 			return xavA64GcUpdGpr(st0, rd, isPf, nil, isPf, nil, nil, 0, -2)
 		}
+	} else if (alEq(op, alSym("csinc")) || alEq(op, alSym("csinv"))) {
+		return xavA64GcStepCsop(op, ins, st0)
 	} else if alEq(op, alSym("adr-ldr-x")) {
 		if alTruthy(fixnump(xavI1(ins))) {
 			return xavA64GcUpdGpr(st0, xavI1(ins), true, nil, nil, nil, nil, 0, -2)

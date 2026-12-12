@@ -2978,6 +2978,23 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                 return xavA64CspStepMem(st, ins, j, cx)
             }
         }
+        "csinc", "csinv" -> {
+            val a = xavA64CspGtok(st, xavI2(ins), null)
+            val b = xavA64CspGtok(st, xavI3(ins), null)
+            if (pairp(b) &&
+                b.first == "k" &&
+                fixnump(b.second) != null &&
+                b.second >= -140737488355328L &&
+                b.second < 140737488355327L) {
+                return xavA64CspGset(
+                    st,
+                    d,
+                    xavA64CspCselTok(a, Pair("k", if (op == "csinc") b.second + 1L else b.second xor -1L), cx[6])
+                )
+            } else {
+                return xavA64CspStepMem(st, ins, j, cx)
+            }
+        }
         "orr-r-lsl", "add-r-lsl", "sub-r-lsl", "eor-r-lsl", "and-r-lsl" -> {
             val a = xavA64CspGtok(st, xavI2(ins), null)
             val b = xavA64CspGtok(st, xavI3(ins), null)
