@@ -279,14 +279,14 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 - **L1-sized columnar chunks & direct `io_uring` Parquet pushdown ([`format.aln`](../lib/dw/format.aln), [`parquet_scan.aln`](../lib/dw/parquet_scan.aln)):**
   - Immutable CRC32C `ALNDW1` stripes split into 2,048-row packed vectors with zone maps and 256-bit Split-Block Bloom Filters.
-  - Pure zero-C `io_uring` Parquet scanning reads only the `~4 KiB` footer (**0.246 ms**) and streams projected columns in `<= 384 KiB/worker` bounded memory.
+  - Pure zero-C `io_uring` Parquet scanning reads only the `~4 KiB` footer (**0.31 ms**) and streams projected multi-page V1 PLAIN columns with zero extra `bytes-to-vec` copies and `<= 384 KiB/worker` bounded memory (**5/5 `#1`** on 6M-row Parquet vs DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, and `chdb` 4.5.1).
 - **Staged compilation, 150 public (159 total) Lean-proved rewrites & GPU VRAM -> ML bridge:**
-  - 22-query Dynamic AlienQL TPC-H SF1 (`T=8`): **489.1 ms** (**2.57x** DuckDB, **1.35x** DataFusion).
+  - **53/53 `#1`** across Core 1M (`13/13`), TPC-H SF1 (`22/22`), ClickBench 1M (`13/13`), and Parquet 6M (`5/5`): 22-query Dynamic AlienQL TPC-H SF1 (`T=8`) completes in **312.0 ms** (**2.52x** DuckDB 2.0.1 `785.6 ms`, **3.74x** DataFusion 55.0.0 `1,166.2 ms`), and ClickBench 1M totals **7.87 ms** (**8.1x** DuckDB 2.0.1).
   - Streaming disk spill (8M rows / 3M groups): **850.0 ms** at **107.7 MB** RSS where DuckDB OOMs at `48-128 MB`.
   - 26 PTX GPU SQL kernels (8xA100): **1.86 ms** for 1B-row Q6 (**537B rows/s**).
   - Out-of-VRAM 10B-row GPU scan (8xA100): **1.98 s** with zero OOM.
   - Zero-copy DLPack VRAM -> Alien-ML bridge: **11.7x** faster than PCIe host bounce.
-  - `AlienDW-Lite` Wasm: **38.5 KiB** gzipped (**>420x** smaller than DuckDB-Wasm).
+  - `AlienDW-Lite` Wasm: **16.2 KiB** gzipped (`42.2 KiB` raw, **>800x** smaller than ~35 MiB DuckDB-Wasm).
 
 ### AlienDB and AlienDB Mobile ([`ALIEN-DB-GUIDE.md`](ALIEN-DB-GUIDE.md), [`ALIEN-DB-MOBILE-GUIDE.md`](ALIEN-DB-MOBILE-GUIDE.md))
 
