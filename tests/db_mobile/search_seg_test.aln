@@ -1151,7 +1151,30 @@
                          (ok-bdm 1211)
                          (t 0))))))))))))))
 
-;; Run all 12 verification groups; return 0 on full pass or non-zero group failure code.
+;; Build n rows with distinct terms for 5,000-term Wasm32 --wasm-no-tail-call stack-safety regression.
+(def- mk-many-fts-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((w (cat "w" (str i) "z")))
+      (mk-many-fts-rows (fx+ i 1) n (cons (cons (fx+ i 1) (mk-row w "" nil 0)) acc)))))
+
+;; Group 13: 5,000-term CompactSeg build and multi-block ADMF verify stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- g13-wasm-stack-safety () -> i64
+  (let* ((sd (mk-def 13 1 nil nil))
+         (rows (mk-many-fts-rows 0 5000 nil)))
+    (match (srch/search-bulk-load sd rows)
+      ((res/Err _) 1301)
+      ((res/Ok idx)
+       (match (sseg/search-index-encode-segs idx)
+         ((res/Err _) 1302)
+         ((res/Ok ps)
+          (if (null ps)
+            1303
+            (match (sseg/search-seg-open (sseg/persistedsearchseg-seg-bytes (car ps)))
+              ((res/Err _) 1304)
+              ((res/Ok v) (if (fx>= (sseg/search-seg-view-block-count v) 312) 0 1305))))))))))
+
+;; Run all 13 verification groups; return 0 on full pass or non-zero group failure code.
 (def main () -> i64
   (let ((r1 (g1-admf-roundtrip-and-adms)))
     (if (not (fx= r1 0))
@@ -1187,4 +1210,7 @@
                                             (if (not (fx= r10 0))
                                               r10
                                               (let ((r11 (g11-lean-admf-fixture-parity)))
-                                                (if (not (fx= r11 0)) r11 (g12-m5-fast-reopen-and-prefix))))))))))))))))))))))))))
+                                                (if (not (fx= r11 0))
+                                                  r11
+                                                  (let ((r12 (g12-m5-fast-reopen-and-prefix)))
+                                                    (if (not (fx= r12 0)) r12 (g13-wasm-stack-safety))))))))))))))))))))))))))))

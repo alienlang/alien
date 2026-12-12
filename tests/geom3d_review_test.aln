@@ -1,10 +1,12 @@
 ;;; Regressions for exact-zero contours and scale-safe closed-mesh processing.
 (import geom3d_core :as g)
 (import geom3d_cube :as cube)
+(import geom3d_hull :as hull)
 (import geom3d_mesh :as p)
 (import geom3d_orient :as o)
 (import geom3d_sdf :as s)
 (import mesh :as m)
+(import ml.math_pure :as mp)
 (import result :as r)
 
 ;; The third incident face at a zero node must participate in fan-root selection.
@@ -128,8 +130,32 @@
          (not (o/collinear? pinf pinf p0))
          qem-ok)))
 
+;; Builds n Fibonacci-sphere points in packed XYZ order for large convex-hull stack-safety regression.
+(def- mk-fib-sphere ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((fi (f64 i)) (fn (f64 n))
+           (y (f64- 1.0 (f64* 2.0 (f64/ (f64+ fi 0.5) fn))))
+           (rad (f64sqrt (f64- 1.0 (f64* y y))))
+           (th (f64* fi 2.399963229728653))
+           (o (fx* i 3)))
+      (mk-fib-sphere (fx+ i 1) n
+        (f64-vec-set (f64-vec-set (f64-vec-set out o (f64* (mp/cos th) rad)) (fx+ o 1) y) (fx+ o 2) (f64* (mp/sin th) rad))))))
+
+;; Regression: Marching Cubes (geom3d_sdf + geom3d_cube) and convex hull (geom3d_hull) stay O(1) stack on Wasm32.
+(def review-wasm-stack-safety () -> bool
+  (let* ((lim (g/geom3d-default-limits))
+         (mc-ok (match (s/geom3d-marching-cubes (s/SdfSphere 0.7) (g/make-point3 -1.0 -1.0 -1.0)
+                         (g/make-point3 1.0 1.0 1.0) 48 48 48 lim)
+                  ((r/Err _) nil)
+                  ((r/Ok mesh) (fx> (m/mesh-tri-count mesh) 1000))))
+         (pts (mk-fib-sphere 0 1500 (f64-vec-make (fx* 1500 3) 0.0)))
+         (hull-ok (match (hull/geom3d-convex-hull pts lim)
+                    ((r/Err _) nil)
+                    ((r/Ok h) (= (hull/hull-euler h) 2)))))
+    (and mc-ok hull-ok)))
+
 ;; The package gate runs the same regression entry on both native and AArch64 binaries.
 (def main () -> str
   (if (and (review-corner) (review-orphan) (review-tiny-taubin) (review-tiny-qem) (review-qem-offset)
-           (review-cube-yface) (review-validated-exports) (review-qem-orient-hard))
+           (review-cube-yface) (review-validated-exports) (review-qem-orient-hard) (review-wasm-stack-safety))
     "GEOM3D_REVIEW_OK ALL_TESTS_PASSED" (error "geometry review regression")))

@@ -443,44 +443,39 @@
                   (values t tm (fx+ p2 slen))))))))))
 
   ;; Verify all term blocks, 12-byte block-index entries, 4-byte alignment zero-pads, postings & exact pref12 stream
-  ;; using one combined affine !i32-vec st (len=2*nd+4), returning 0 on ok or SearchSegErr code (8..10).
+  ;; Finalize term-block verification after all blocks b=0..nb-1: verify padding and flush open prefixes.
+  (def- finish-term-blocks ((raw ext-bytes) (nd i64) (tb-base i64) (bi-base i64) (po-base i64) (pi-base i64)
+                            (pd-base i64) (pd-end i64) (np12 i64) (exp-tb-off i64) (exp-po-off i64)
+                            (cp1 (? str)) (g1 i64) (c1 i64) (cp2 (? str)) (g2 i64) (c2 i64)
+                            (seen i64) (st !i32-vec)) -> i64
+    (let* ((b2 (fx* nd 2))
+           (tb-end (fx+ tb-base exp-tb-off)) (tb-pad (pad4-len exp-tb-off))
+           (po-end (fx+ po-base exp-po-off)) (po-pad (pad4-len exp-po-off)))
+      (cond
+        ((or (not (fx= (fx+ tb-end tb-pad) bi-base)) (not (all-zero-p raw tb-end bi-base))) 8)
+        ((or (not (fx= (fx+ po-end po-pad) pi-base)) (not (all-zero-p raw po-end pi-base))) 9)
+        (t
+         (let* (((s1 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp1 st 0 g1 c1 seen b2))
+                (ok1 (fx= (i32-vec-ref s1 b2) 1))
+                (seen1 (i32-vec-ref s1 (fx+ b2 3))))
+           (if (not ok1)
+             10
+             (let* (((s2 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp2 s1 nd g2 c2 seen1 b2))
+                    (ok2 (fx= (i32-vec-ref s2 b2) 1))
+                    (seen2 (i32-vec-ref s2 (fx+ b2 3))))
+               (if (and ok2 (fx= seen2 np12)) 0 10))))))))
+
+  ;; Entry wrapper launching the single self-tail-recursive term-block + entry verifier (0 mutual recursion).
   (def- verify-term-blocks ((raw ext-bytes) (b i64) (nb i64) (nt i64) (nd i64) (nf i64) (max-mask i64)
                             (tb-base i64) (bi-base i64) (po-base i64) (pi-base i64) (pd-base i64)
                             (pd-end i64) (np12 i64) (exp-tb-off i64) (exp-po-off i64) (has-prev bool)
                             (prev-tm str) (cp1 (? str)) (g1 i64) (c1 i64) (cp2 (? str)) (g2 i64) (c2 i64)
                             (seen i64) (st !i32-vec)) -> i64
-    (let ((b2 (fx* nd 2)))
-      (if (fx>= b nb)
-        (let* ((tb-end (fx+ tb-base exp-tb-off)) (tb-pad (pad4-len exp-tb-off))
-               (po-end (fx+ po-base exp-po-off)) (po-pad (pad4-len exp-po-off)))
-          (cond
-            ((or (not (fx= (fx+ tb-end tb-pad) bi-base)) (not (all-zero-p raw tb-end bi-base))) 8)
-            ((or (not (fx= (fx+ po-end po-pad) pi-base)) (not (all-zero-p raw po-end pi-base))) 9)
-            (t
-             (let* (((s1 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp1 st 0 g1 c1 seen b2))
-                    (ok1 (fx= (i32-vec-ref s1 b2) 1))
-                    (seen1 (i32-vec-ref s1 (fx+ b2 3))))
-               (if (not ok1)
-                 10
-                 (let* (((s2 !i32-vec) (flush-open-pref raw pi-base pd-base pd-end np12 cp2 s1 nd g2 c2 seen1 b2))
-                        (ok2 (fx= (i32-vec-ref s2 b2) 1))
-                        (seen2 (i32-vec-ref s2 (fx+ b2 3))))
-                   (if (and ok2 (fx= seen2 np12)) 0 10)))))))
-        (let* ((ioff (fx+ bi-base (fx* b (ADMF-BLOCK-IDX-STRIDE))))
-               (boff (ext-bytes-u32-at raw ioff)) (len0 (ext-bytes-u32-at raw (fx+ ioff 4)))
-               (hdr0 (ext-bytes-u8-at raw (fx+ ioff 8))) (ecnt (ext-bytes-u8-at raw (fx+ ioff 9)))
-               (rem (fx- nt (fx* b (ADMF-BLOCK-SIZE))))
-               (exp-ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE))))
-          (if (or (not (fx= boff exp-tb-off)) (not (fx= ecnt exp-ecnt))
-                  (fx< len0 1) (fx> len0 (ADMF-MAX-TERM-BYTES))
-                  (not (fx= hdr0 (uvarint-hdr-len len0)))
-                  (not (all-zero-p raw (fx+ ioff 10) (fx+ ioff 12))))
-            8
-            (verify-blk-entry-step raw b nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end np12
-                                   (fx+ tb-base boff) exp-po-off 0 ecnt has-prev prev-tm len0 hdr0
-                                   cp1 g1 c1 cp2 g2 c2 seen st))))))
+    (verify-blk-entry-step raw b nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end np12
+                           (fx+ tb-base exp-tb-off) exp-po-off 0 0 has-prev prev-tm 0 0
+                           cp1 g1 c1 cp2 g2 c2 seen st))
 
-  ;; Tail-recursive inner entry loop for verify-term-blocks (avoids returning !i32-vec inside values).
+  ;; Strictly self-tail-recursive block + entry loop over all nb term blocks (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- verify-blk-entry-step ((raw ext-bytes) (b i64) (nb i64) (nt i64) (nd i64) (nf i64) (max-mask i64)
                                (tb-base i64) (bi-base i64) (po-base i64) (pi-base i64) (pd-base i64)
                                (pd-end i64) (np12 i64) (tb-pos i64) (exp-po-off i64) (j i64) (ecnt i64)
@@ -488,8 +483,22 @@
                                (cp1 (? str)) (g1 i64) (c1 i64) (cp2 (? str)) (g2 i64) (c2 i64)
                                (seen i64) (st !i32-vec)) -> i64
     (if (fx>= j ecnt)
-      (verify-term-blocks raw (fx+ b 1) nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end np12
-                          (fx- tb-pos tb-base) exp-po-off has-prev prev-tm cp1 g1 c1 cp2 g2 c2 seen st)
+      (if (fx>= b nb)
+        (finish-term-blocks raw nd tb-base bi-base po-base pi-base pd-base pd-end np12
+                            (fx- tb-pos tb-base) exp-po-off cp1 g1 c1 cp2 g2 c2 seen st)
+        (let* ((ioff (fx+ bi-base (fx* b (ADMF-BLOCK-IDX-STRIDE))))
+               (boff (ext-bytes-u32-at raw ioff)) (len0 (ext-bytes-u32-at raw (fx+ ioff 4)))
+               (hdr0 (ext-bytes-u8-at raw (fx+ ioff 8))) (necnt (ext-bytes-u8-at raw (fx+ ioff 9)))
+               (rem (fx- nt (fx* b (ADMF-BLOCK-SIZE))))
+               (exp-ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE))))
+          (if (or (not (fx= boff (fx- tb-pos tb-base))) (not (fx= necnt exp-ecnt))
+                  (fx< len0 1) (fx> len0 (ADMF-MAX-TERM-BYTES))
+                  (not (fx= hdr0 (uvarint-hdr-len len0)))
+                  (not (all-zero-p raw (fx+ ioff 10) (fx+ ioff 12))))
+            8
+            (verify-blk-entry-step raw (fx+ b 1) nb nt nd nf max-mask tb-base bi-base po-base pi-base pd-base pd-end
+                                   np12 (fx+ tb-base boff) exp-po-off 0 necnt has-prev prev-tm len0 hdr0
+                                   cp1 g1 c1 cp2 g2 c2 seen st))))
       (bind (tok tm p2) (decode-verify-blk-term raw tb-pos bi-base j has-prev prev-tm exp-len0 exp-hdr0)
         (if (not tok)
           8
