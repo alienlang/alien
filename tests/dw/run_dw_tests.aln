@@ -4461,6 +4461,7 @@
          (funcall c5-zero-ok c5-1) (equal c5-1 c5-8) (equal c5-8 c5r-1) (equal c5r-1 c5r-8)
          c5cte-ok c5w-ok cte-i32-ok agg-cte-ok q6-sort-ok lim1-ok
          top0-ok q6-match-ok contra-ok (d2q1-min-guard-ok) deep-so-ok
+         (test-r594-dw-parity cfg sc-li tbl-co tbl-s2)
          (match r6-8 ((result/Ok (cons r nil)) (match (pvec-ref r 0) ((dw.schema/DwValF64 v) (f64= v 12.0)) (_ nil))) (_ nil))
          (match r5-8 ((result/Ok (cons r nil)) (match (pvec-ref r 1) ((dw.schema/DwValF64 v) (f64= v 188.0)) (_ nil))) (_ nil)))))
 
@@ -4485,6 +4486,58 @@
          (equal (dw.aql_exec_par/dw-par-eval-plan 8 cfg em pl-r) (result/Ok nil))
          (equal (dw.aql_exec_vec/dw-vec-eval-plan cfg em pl-r) (result/Ok nil))
          (equal (dw.ref_eval/dw-ref-eval-plan cfg em pl-r) (result/Ok nil)))))
+
+;; Repeat stripe `st` `n` times onto `acc` for multi-block cancellation regression fixtures.
+(def- rep-st-r594 ((st dw.column/DwStripe) (n i64) (acc (list dw.column/DwStripe))) -> (list dw.column/DwStripe)
+  (if (fx<= n 0) acc (rep-st-r594 st (fx- n 1) (cons st acc))))
+
+;; Verify T=1 == T=2 == T=4/8 parity for filtered global m1m/generic/sorted aggs, aggregate CTE DwValI32, and Q5/Q6 CTE/SetOp.
+(def- test-r594-dw-parity ((cfg dw.schema/DwExecConfig) (sc dw.schema/DwSchema)
+                           (tbl-co dw.column/DwTable) (tbl-s2 dw.column/DwTable)) -> bool !actors
+  (let* ((mk1 (lambda ((ep f64) (disc f64)) -> dw.column/DwStripe
+                (let ((ch (dw.column/make-dwchunk 1 (dw.schema/dw-pvec-from-list
+                            (list (dw.column/ChunkI64 (i64-vec-make 1 1) nil) (dw.column/ChunkI64 (i64-vec-make 1 10) nil)
+                                  (dw.column/ChunkI32 (i32-vec-make 1 800) nil) (dw.column/ChunkI32 (i32-vec-make 1 10) nil)
+                                  (dw.column/ChunkF64 (f64-vec-make 1 ep) nil) (dw.column/ChunkF64 (f64-vec-make 1 disc) nil))))))
+                  (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0))))
+         (s0 (funcall mk1 0.0 0.0)) (s1 (funcall mk1 1.0 0.0)) (s2 (funcall mk1 1e16 0.0)) (s3 (funcall mk1 -1e16 0.0))
+         (tbl4 (dw.column/dw-table-from-stripes sc (dw.schema/dw-pvec-from-list (list s0 s1 s2 s3))))
+         (tabs4 (map-put (map-put (map-put (make-map) "li" tbl4) "co" tbl-co) "s2" tbl-s2))
+         (q6-128 (dw.column/dw-table-from-stripes sc (dw.schema/dw-pvec-from-list
+                   (cons (funcall mk1 0.0 1.0) (cons (funcall mk1 1.0 1.0)
+                     (cons (funcall mk1 1e16 1.0) (cons (funcall mk1 -1e16 1.0) (rep-st-r594 (funcall mk1 0.0 1.0) 124 nil))))))))
+         (q5-128 (dw.column/dw-table-from-stripes sc (dw.schema/dw-pvec-from-list
+                   (cons s0 (cons s1 (cons s2 (cons s3 (rep-st-r594 s0 124 nil))))))))
+         (tabs-q6 (map-put (make-map) "li" q6-128))
+         (tabs-q5 (map-put (map-put (map-put (make-map) "li" q5-128) "co" tbl-co) "s2" tbl-s2))
+         (qa1 "(with ((lig (query :from li :group (sd) :select ((as (sum ep) s))))) (query :from lig :select (sd s)))")
+         (a1-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs4 qa1))
+         (a1-8 (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs4 qa1))
+         (a1-ok (and (equal a1-1 a1-8)
+                     (match a1-1 ((result/Ok (cons row nil)) (match (pvec-ref row 0) ((dw.schema/DwValI32 v) (fx= v 800)) (_ nil))) (_ nil))))
+         (q6-s "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 1.0) (<= disc 1.0) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
+         (q5-s "(query :from li :join ((inner co :on (= li.ok co.o_ok)) (inner s2 :on (= li.sk s2.s_sk))) :where (= co.c_nat s2.s_nat) :group (c_nat) :select ((as (sum (* ep (- 1.0 disc))) rev)))")
+         (qa2 (cat "(with ((q6c " q6-s ")) (query :from q6c :select (rev)))"))
+         (qa2b (cat "(with ((q5c " q5-s ")) (query :from q5c :select (c_nat rev)))"))
+         (qa3 (cat "(union-all " q6-s " " q6-s ")"))
+         (qa3b (cat "(union-all " q5-s " " q5-s ")"))
+         (qb1 "(query :from li :where (>= sd 730) :select ((as (sum ep) s)))")
+         (qb2 "(query :from li :where (>= sd 730) :select ((as (sum (* ep (- 1.0 disc))) s)))")
+         (qb3 "(query :from li :where (>= sd 730) :select ((as (sum ep) s)) :order ((asc s)))")
+         (b1-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs4 qb1))
+         (b2-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs4 qb2))
+         (b3-1 (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs4 qb3)))
+    (and a1-ok
+         (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6 qa2) (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6 qa2))
+         (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5 qa2b) (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5 qa2b))
+         (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q6 qa3) (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q6 qa3))
+         (equal (dw.aql_exec_par/dw-aql-exec-par 1 cfg tabs-q5 qa3b) (dw.aql_exec_par/dw-aql-exec-par 8 cfg tabs-q5 qa3b))
+         (equal b1-1 (dw.aql_exec_par/dw-aql-exec-par 2 cfg tabs4 qb1))
+         (equal b1-1 (dw.aql_exec_par/dw-aql-exec-par 4 cfg tabs4 qb1))
+         (equal b2-1 (dw.aql_exec_par/dw-aql-exec-par 2 cfg tabs4 qb2))
+         (equal b2-1 (dw.aql_exec_par/dw-aql-exec-par 4 cfg tabs4 qb2))
+         (equal b3-1 (dw.aql_exec_par/dw-aql-exec-par 2 cfg tabs4 qb3))
+         (equal b3-1 (dw.aql_exec_par/dw-aql-exec-par 4 cfg tabs4 qb3)))))
 
 ;; Run the M1a through Wave 10 verification suites.
 ;; ---------------------------------------------------------------------------

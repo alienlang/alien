@@ -852,6 +852,8 @@
          (fp (cat dir "/q6_cancel_9rg.parquet"))
          (q "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 0.5) (<= disc 1.5) (< qty 24)) :select ((as (sum (* ep disc)) rev)))")
          (q-fb "(query :from li :where (and (>= sd 730) (< sd 1095) (< qty 24)) :select ((as (sum ep) s)))")
+         (q-s "(query :from li :where (and (>= sd 730) (< sd 1095) (>= disc 0.5) (<= disc 1.5) (< qty 24)) :select ((as (sum (* ep disc)) rev)) :order ((asc rev)))")
+         (q-fbs "(query :from li :where (and (>= sd 730) (< sd 1095) (< qty 24)) :select ((as (sum ep) s)) :order ((asc s)))")
          (cfg (s/dw-default-config))
          (val1-p (lambda ((r (res/Result aql/DwAqlResult s/DwErr))) -> bool
                    (match r
@@ -869,10 +871,28 @@
               (r8 (pqs/dw-parquet-query-file 8 cfg fp "li" q))
               (f1 (pqs/dw-parquet-query-file 1 cfg fp "li" q-fb))
               (f2 (pqs/dw-parquet-query-file 2 cfg fp "li" q-fb))
-              (f8 (pqs/dw-parquet-query-file 8 cfg fp "li" q-fb)))
-         (check "MP-14: end-to-end 9-RG Parquet Q6 & non-lockstep fallback cancellation T=1 == T=2 == T=8 == 1.0"
+              (f8 (pqs/dw-parquet-query-file 8 cfg fp "li" q-fb))
+              (rs1 (pqs/dw-parquet-query-file 1 cfg fp "li" q-s))
+              (rs2 (pqs/dw-parquet-query-file 2 cfg fp "li" q-s))
+              (rs8 (pqs/dw-parquet-query-file 8 cfg fp "li" q-s))
+              (fs1 (pqs/dw-parquet-query-file 1 cfg fp "li" q-fbs))
+              (fs2 (pqs/dw-parquet-query-file 2 cfg fp "li" q-fbs))
+              (fs8 (pqs/dw-parquet-query-file 8 cfg fp "li" q-fbs))
+              (tbl4 (c/dw-table-from-stripes sc (s/dw-pvec-from-list (list (mk-st 0.0) (mk-st 1.0) (mk-st 1e16) (mk-st -1e16)))))
+              (fp4 (cat dir "/qfb_cancel_4rg.parquet"))
+              (ok4 (match (cpq/dw-table->parquet tbl4 (cpq/PQ-CODEC-NONE) 1)
+                     ((res/Err _) nil)
+                     ((res/Ok b4)
+                      (let* ((_w4 (write-file fp4 b4))
+                             (a1 (pqs/dw-parquet-query-file 1 cfg fp4 "li" q-fbs))
+                             (a2 (pqs/dw-parquet-query-file 2 cfg fp4 "li" q-fbs))
+                             (a4 (pqs/dw-parquet-query-file 4 cfg fp4 "li" q-fbs)))
+                        (and (res/ok-p a1) (equal a1 a2) (equal a2 a4)))))))
+         (check "MP-14: end-to-end 9-RG & 4-RG Parquet Q6/fallback/sorted cancellation T=1 == T=2 == T=8"
                 (and (funcall val1-p r1) (equal r1 r2) (equal r2 r8)
-                     (funcall val1-p f1) (equal f1 f2) (equal f2 f8))))))))
+                     (funcall val1-p f1) (equal f1 f2) (equal f2 f8)
+                     (funcall val1-p rs1) (equal rs1 rs2) (equal rs2 rs8)
+                     (funcall val1-p fs1) (equal fs1 fs2) (equal fs2 fs8) ok4)))))))
 
 ;; Repeat a page string n times into a single chunk string (tail-recursive, O(1) stack).
 (def- rep-page-str ((s str) (n i64) (sb !strbuf)) -> str
