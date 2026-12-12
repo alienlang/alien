@@ -676,7 +676,7 @@ def xa_air_opt_l_idx_fold_storex(ins, args, add_m):
 
 # Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 # local
-def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, sar3_m, bsar_m, acc, chg):
+def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, sar3_m, bsar_m, safe_m, acc, chg):
     if (i >= n):
         return cons((xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), chg)
     else:
@@ -687,7 +687,7 @@ def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, sar3
         dsts = xa_air_inst_dsts(ins)
         rw0 = (None if al_num_eq(al_len(add_m), 0) else (xa_air_opt_l_idx_fold_loadx(ins, args, add_m) if al_equal(op, "l.loadx") else (xa_air_opt_l_idx_fold_storex(ins, args, add_m) if al_equal(op, "l.storex") else None)))
         sr = (
-            xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m)
+            xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m, safe_m, valtbl)
             if ((rw0 is None) and
                 (al_len(sar3_m) > 0) and
                 (al_equal(op, "l.loadx") or al_equal(op, "l.storex")))
@@ -737,8 +737,9 @@ def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, sar3
             pairp(dsts) and
             (tail(dsts) is None) and
             al_equal(xa_air_v_dst_type(head(dsts)), "i64")) else sar3_m))
+        nsafe = xa_air_opt_l_idx_safe_track(op, args, dsts, safe_m, valtbl)
         nbsar = ({} if al_truthy(is_bar) else bsar1)
-        return xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
+        return xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nsafe, nacc, chg1)
 
 # Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 # local
@@ -748,7 +749,7 @@ def xa_air_opt_l_idx_blks(blocks: list[Any], b: int, nb: int, valtbl, acc, chg):
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r0 = xa_air_opt_l_idx_insts(insts, 0, al_len(insts), valtbl, {}, {}, {}, None, None)
+        r0 = xa_air_opt_l_idx_insts(insts, 0, al_len(insts), valtbl, {}, {}, {}, {}, None, None)
         r1 = xa_air_opt_l_sink_cmp_sel(head(r0), 0, al_len(head(r0)), None, None)
         bchg = al_or(tail(r0), lambda: tail(r1))
         nblk = (
