@@ -224,9 +224,20 @@
   ;; n copies of v.
   (def- copies ((v Val) (n i64) (acc (list Val))) -> (list Val) (if (fx<= n 0) acc (copies v (fx- n 1) (cons v acc))))
 
+  ;; Tail-recursively prepends reversed prefix `pre` onto `tail`.
+  (def- rev-app-val ((pre (list Val)) (tail (list Val))) -> (list Val)
+    (if (null pre) tail (rev-app-val (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive loop for replacing element i in xs with v.
+  (def- replace-at-loop ((xs (list Val)) (i i64) (v Val) (pre (list Val))) -> (list Val)
+    (cond
+      ((null xs) (reverse pre))
+      ((fx= i 0) (rev-app-val pre (cons v (cdr xs))))
+      (t (replace-at-loop (cdr xs) (fx- i 1) v (cons (car xs) pre)))))
+
   ;; The list with element i replaced by v.
   (def- replace-at ((xs (list Val)) (i i64) (v Val)) -> (list Val)
-    (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (replace-at (cdr xs) (fx- i 1) v)))))
+    (replace-at-loop xs i v nil))
 
   ;; The pairwise horizontal sum of lanes with the lane addition add: lanes pair up until one remains.
   (def- hsum ((add (fn (Val Val) Val)) (ls (list Val))) -> Val
@@ -395,11 +406,19 @@
   ;; xs without its first n elements.
   (def- drop-n ((xs (list (pair str Val))) (n i64)) -> (list (pair str Val)) (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
 
+  ;; Tail-recursively prepends reversed env prefix `pre` onto `tail`.
+  (def- rev-app-env ((pre (list (pair str Val))) (tail (list (pair str Val)))) -> (list (pair str Val))
+    (if (null pre) tail (rev-app-env (cdr pre) (cons (car pre) tail))))
+
+  ;; Tail-recursive loop updating the nearest binding of n to v.
+  (def- set-env-loop ((env (list (pair str Val))) (n str) (v Val) (pre (list (pair str Val)))) -> (list (pair str Val))
+    (cond ((null env) (error (cat "audio_rt.eval: assignment to unbound '" n "'")))
+          ((equal (car (car env)) n) (rev-app-env pre (cons (cons n v) (cdr env))))
+          (t (set-env-loop (cdr env) n v (cons (car env) pre)))))
+
   ;; env with the nearest binding of n set to v.
   (def- set-env ((env (list (pair str Val))) (n str) (v Val)) -> (list (pair str Val))
-    (cond ((null env) (error (cat "audio_rt.eval: assignment to unbound '" n "'")))
-          ((equal (car (car env)) n) (cons (cons n v) (cdr env)))
-          (t (cons (car env) (set-env (cdr env) n v)))))
+    (set-env-loop env n v nil))
 
   ;; Execute one statement.
   (def- exec1 ((c Ctx) (s St) (st ir/Stmt)) -> St
@@ -523,9 +542,15 @@
   (def- union ((xs (list str)) (ys (list str))) -> (list str)
     (cond ((null xs) ys) ((null (member (car xs) ys)) (union (cdr xs) (cons (car xs) ys))) (t (union (cdr xs) ys))))
 
+  ;; Tail-recursive accumulator for intersection of two line lists.
+  (def- inter-loop ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((null (member (car xs) ys)) (inter-loop (cdr xs) ys acc))
+          (t (inter-loop (cdr xs) ys (cons (car xs) acc)))))
+
   ;; The intersection of two line lists.
   (def- inter ((xs (list str)) (ys (list str))) -> (list str)
-    (cond ((null xs) nil) ((null (member (car xs) ys)) (inter (cdr xs) ys)) (t (cons (car xs) (inter (cdr xs) ys)))))
+    (inter-loop xs ys nil))
 
   ;; The write sets after an order walk, or the offending line in err ("" when none).
   (struct Ord (w Wsets) (err str))

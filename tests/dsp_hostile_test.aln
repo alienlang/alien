@@ -460,6 +460,21 @@
                     ((res/Err _) nil))))
     (and mel-ok ola-ok poly-ok)))
 
+;; Subnormal mel filterbank resolution returns Err without trapping f64->int; 61-bit dsp-copy-range and dsp-gcd never wrap negative.
+(def- reg-r659-mel-and-61b () -> bool
+  (let* ((mel-ok (match (dsx/dsp-mel-filterbank 1.0e-320 1048576 16 0.0 5.0e-321 nil t)
+                   ((res/Err _) t)
+                   ((res/Ok _) nil)))
+         (v (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
+         (cr-ok (and (fx= (f64-vec-len (dc/dsp-copy-range v -1152921504606846970 100)) 0)
+                     (fx= (f64-vec-len (dc/dsp-copy-range v -5 10)) 5)
+                     (fx= (f64-vec-len (dc/dsp-copy-range v 3 1152921504606846975)) 7)))
+         (g0 (dc/dsp-gcd -1152921504606846976 0))
+         (g1 (dc/dsp-gcd -1152921504606846976 12))
+         (g2 (dc/dsp-gcd 12 -1152921504606846976))
+         (g3 (dc/dsp-gcd -1152921504606846976 -1)))
+    (and mel-ok cr-ok (fx> g0 0) (fx= g1 4) (fx= g2 4) (fx= g3 1))))
+
 ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
 (def- reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
   (let* ((r (xa-try f))
@@ -490,8 +505,10 @@
                                            (let ((v (dc/dsp-bessel-i0e 5.0e307)))
                                              (and (dc/dsp-finite-p v)
                                                   (f64< (dc/dsp-fabs (f64- (f64/ v 5.641895835477563e-155) 1.0)) 1.0e-12)))))
-                                (reg-run "Wasm32 O(1)-stack mel/ola4s/polyphase resample"
-                                         (lambda () -> bool (reg-wasm-o1-stack))))))))))
+                                (fx+ (reg-run "Wasm32 O(1)-stack mel/ola4s/polyphase resample"
+                                              (lambda () -> bool (reg-wasm-o1-stack)))
+                                     (reg-run "mel subnormal fdelta and 61-bit copy-range/gcd"
+                                              (lambda () -> bool (reg-r659-mel-and-61b)))))))))))
 
 ;; Entry point: regressions, crafted sweep plus 52,000 mutated calls; prints the tallies and DSP_HOSTILE_OK.
 (def main () -> str (!io !try)

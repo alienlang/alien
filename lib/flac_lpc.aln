@@ -38,13 +38,27 @@
   (def f64-round-int ((x f64)) -> i64
     (if (f64< x 0.0) (fx- (f64-floor-int (f64+ (f64* x -1.0) 0.5))) (f64-floor-int (f64+ x 0.5))))
 
+  ;; Scales step upward by powers of two until 2*step would overflow or exceed finite a.
+  (def- cos-red-up ((a f64) (step f64)) -> f64
+    (let ((nxt (f64* step 2.0)))
+      (if (or (not (f64= (f64- nxt nxt) 0.0)) (f64> nxt a)) step (cos-red-up a nxt))))
+
+  ;; Reduces finite a >= tp into [0, tp) by binary subtraction of powers-of-two multiples of tp.
+  (def- cos-red-down ((a f64) (step f64) (tp f64)) -> f64
+    (cond
+      ((f64< a tp) a)
+      ((not (f64< a step)) (cos-red-down (f64- a step) (f64* step 0.5) tp))
+      (t (cos-red-down a (f64* step 0.5) tp))))
+
   ;; cos(x) by reduction to [0, pi] and the identity cos(x) = -cos(pi - x) above pi / 2 (NaN on non-finite input).
   (def f64-cos ((x f64)) -> f64
     (if (not (f64= (f64- x x) 0.0))
       (f64/ 0.0 0.0)
       (let* ((pi 3.141592653589793) (tp 6.283185307179586)
              (a (if (f64< x 0.0) (f64* x -1.0) x))
-             (r (f64- a (f64* tp (f64 (f64-floor-int (f64/ a tp))))))
+             (r (if (f64< a 2.8e16)
+                  (f64- a (f64* tp (f64 (f64-floor-int (f64/ a tp)))))
+                  (cos-red-down a (cos-red-up a tp) tp)))
              (m (if (f64> r pi) (f64- tp r) r)))
         (if (f64> m 1.5707963267948966)
           (f64* -1.0 (cos-series (let ((y (f64- pi m))) (f64* y y)) 12 1.0))
@@ -236,9 +250,9 @@
       (let ((b (f64* 0.5 (f64-log2 (f64/ (f64* err 0.5) (f64 (if (fx< n 1) 1 n)))))))
         (if (f64< b 0.0) 0.0 b))))
 
-  ;; The order (1..order of ls) minimizing expected residual bits plus overhead bits per coefficient.
+  ;; The order (1..order of ls, or 0 when ls is empty) minimizing expected residual bits plus overhead bits per coefficient.
   (def best-order ((ls LpcSet) (n i64) (overhead i64)) -> i64
-    (best-loop ls n overhead 1 1 1.0e300))
+    (if (fx<= (lpcset-order ls) 0) 0 (best-loop ls n overhead 1 1 1.0e300)))
 
   ;; Scans orders o.. keeping the cheapest.
   (def- best-loop ((ls LpcSet) (n i64) (overhead i64) (o i64) (best i64) (bits f64)) -> i64
