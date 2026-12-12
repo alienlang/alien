@@ -1500,7 +1500,40 @@
       (list 0 "xfn_snd_10") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16)
       (list 142 5 -16 7) (list 4 7 16) (list 9 "rt_alloc") (list 14 1 0 -1)
       (list 3 5 -16 1) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
-      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; Fused `or+test` fixnum guard where slot [rbp-56] is overwritten by non-fixnum rsi before `or+test` -> MUST reject.
+    (xav-amir-neg "air-mir-neg-fx-guard-or-killed-slot" "xfn_snd_11" 2 t
+      (list 0 "xfn_snd_11") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+      (list 4 6 7) (list 3 5 -56 2) (list 3 5 -64 0) (list 3 5 -56 6)
+      (list 1 0 2) (list 2 11 5 -64) (list 25 0 11) (list 13 0 7) (list 5 "ne" 9)
+      (list 2 0 5 -56) (list 2 11 5 -64) (list 24 0 11) (list 3 5 -24 0) (list 9 "rt_b_cons")
+      (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    ;; Interprocedural fn-fx-ret MUST reject a callee returning nil on one arm, so caller sub into GC slot fails R1.
+    (cons "air-mir-neg-fxret-nonfx-branch"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_snd_12_cal" 0 80 t
+            (list (list 0 "xfn_snd_12_cal") (list 10 7 0) (list 5 "e" 1)
+                  (list 163 0 0) (list 21)
+                  (list 0 1) (list 4 0 7) (list 21)))
+          (list "xfn_snd_12" 2 80 t
+            (list (list 0 "xfn_snd_12") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 32)
+                  (list 4 7 7) (list 4 6 7) (list 9 "xfn_snd_12_cal") (list 4 1 3) (list 37 1 0) (list 3 5 -24 1)
+                  (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+                  (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+    ;; Interprocedural fn-fx-ret MUST reject a callee with an unproven tail jump to rt_b_cons.
+    (cons "air-mir-neg-fxret-nonfx-tail"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list
+          (list "xfn_snd_13_cal" 0 80 t
+            (list (list 0 "xfn_snd_13_cal") (list 10 7 0) (list 5 "e" 1)
+                  (list 163 0 0) (list 21)
+                  (list 0 1) (list 4 7 7) (list 4 6 7) (list 7 "rt_b_cons")))
+          (list "xfn_snd_13" 2 80 t
+            (list (list 0 "xfn_snd_13") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 32)
+                  (list 4 7 7) (list 4 6 7) (list 9 "xfn_snd_13_cal") (list 4 1 3) (list 37 1 0) (list 3 5 -24 1)
+                  (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
+                  (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))))
 
 ;; Expected rejection reasons for `xav-air-neg-soundness-cases`.
 (def xav-air-neg-expected-soundness () -> xai-str-pair-list
@@ -1514,7 +1547,10 @@
     (cons "air-mir-neg-cfi-mi64-abs-imm" "xfn_snd_07@14: unverified call-r target r11")
     (cons "air-mir-neg-cfi-gsi64-abs-imm" "xfn_snd_08@14: unverified call-r target r11")
     (cons "air-mir-neg-lea-amask-tag7" "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-lea-amask-neg1" "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
+    (cons "air-mir-neg-lea-amask-neg1" "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-fx-guard-or-killed-slot" "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-fxret-nonfx-branch" "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-fxret-nonfx-tail" "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
 
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
