@@ -721,7 +721,7 @@
 
   ;; Try emitting `SFor vn n body` as a hoisted-base-pointer NEON GEMV (2x unrolled), bulk copy, xcorr, `TF32x4` dot, or copy/zero loop.
   (def try-emit-gemv-for ((b buf/A64Buf) (p sc/Program) (blk-rns (list str)) (env (map str ra/LocSlot))
-                          (v3-ok bool) (vn str) (n i64) (body (list ir/Stmt))
+                          (v3-ok bool) (x456-ok bool) (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> (? buf/A64Buf)
     (if-some (bc (try-emit-copy-zero-for b p vn n body))
       bc
@@ -729,9 +729,9 @@
         bk
         (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
           bd
-          (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
+          (if-some (b4 (if x456-ok (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn) nil))
             b4
-            (if-some (bx (try-emit-xcorr-multi-for b p env v3-ok vn n body eval-ix-fn))
+            (if-some (bx (if x456-ok (try-emit-xcorr-multi-for b p env v3-ok vn n body eval-ix-fn) nil))
               bx
               (if (or (fx< n 2) (fx> n 4095) (null body) (null (cdr body)))
                 nil
@@ -755,7 +755,7 @@
                                     (b0 (emit-inv-ptr b 1 w-off inv eval-ix-fn))
                                     (b1 (buf/b-add-off b0 0 19 src-off 16))
                                     (b2a (buf/b-mov-u32 (buf/b-mov-u32 b1 0 2 0) 0 3 (fx* stride (if u2 8 4))))
-                                    (b2 (if u2 (buf/b-mov-u32 b2a 0 4 (fx* stride 4)) b2a))
+                                    (b2 (if u2 (buf/b-mov-u32 b2a 0 8 (fx* stride 4)) b2a))
                                     (hp (emit-loop-hdr b2 trips))
                                     (b3 (car hp)) (l-top (car (cdr hp))) (l-end (cdr (cdr hp)))
                                     (b4 (buf/buf-emit b3 (enc/enc-lsl-imm 1 17 2 (if u2 3 2))))
@@ -769,7 +769,7 @@
                                           (let* ((ba (emit-gemv-muls-v b7 steps 1 2 fused))
                                                  (bb (buf/buf-emit ba (enc/enc-vdup-4s-elem 1 0 1)))
                                                  (bc2 (if (fx= stride 0) bb
-                                                        (buf/buf-emit bb (enc/enc-add-reg 1 16 16 4)))))
+                                                        (buf/buf-emit bb (enc/enc-add-reg 1 16 16 8)))))
                                             (emit-gemv-muls-v bc2 steps 1 2 fused))
                                           (emit-gemv-muls b7 steps fused))))
                                (emit-loop-latch b8 l-top l-end))))
