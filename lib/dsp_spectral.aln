@@ -278,7 +278,7 @@
       (let* ((p0 (fx* k nc)) (p1 (fx* (fx+ k q2) nc)) (d0 (fx* (fxshl k 1) nc)))
         (col-r2-plane src (row-sub-src src p0 p1 (row-add-src src p0 p1 dst d0 0 nc) (fx+ d0 nc) 0 nc) q2 nc (fx+ k 1)))))
 
-  ;; Twiddle-free AVX2 Radix-4 stage 0 real plane reusing L1 scratch (t0, t1) (100% 256-bit AVX2!).
+  ;; Twiddle-free AVX2 Radix-4 stage 0 real plane reusing L1 scratch (t0, t1).
   (def- col-r4-s0-re ((sre &f64-vec) (sim &f64-vec) (dre !f64-vec) (t0 !f64-vec) (t1 !f64-vec)
                       (q4 i64) (nc i64) (inv bool) (k i64)) -> !f64-vec
     (if (fx>= k q4) dre
@@ -292,7 +292,7 @@
              ((r4 !f64-vec) (if inv (l1-add-into u0 u1 r3 d3 0 nc) (l1-sub-into u0 u1 r3 d3 0 nc))))
         (col-r4-s0-re sre sim r4 u0 u1 q4 nc inv (fx+ k 1)))))
 
-  ;; Twiddle-free AVX2 Radix-4 stage 0 imag plane reusing L1 scratch (t0, t1) (100% 256-bit AVX2!).
+  ;; Twiddle-free AVX2 Radix-4 stage 0 imag plane reusing L1 scratch (t0, t1).
   (def- col-r4-s0-im ((sre &f64-vec) (sim &f64-vec) (dim !f64-vec) (t0 !f64-vec) (t1 !f64-vec)
                       (q4 i64) (nc i64) (inv bool) (k i64)) -> !f64-vec
     (if (fx>= k q4) dim
@@ -442,11 +442,11 @@
           (f64-vec-set (f64-vec-set wim k (f64+ pei por)) mk (f64- por pei))
           (fx+ k 1) kh h st b out a1r a1i a2r a2i a3r a3i))))
 
-  ;; Immutable state shared across all blocks of zero-alloc 4-step AVX2 overlap-add convolution.
+  ;; Immutable state shared across all blocks of 4-step AVX2 overlap-add convolution.
   (struct Ola4sState (x f64-vec) (nb i64) (l i64) (m i64) (n i64) (total i64)
                      (hre f64-vec) (him f64-vec) (tc f64-vec) (ts f64-vec) (fp Fft4sPlan))
 
-  ;; Defines constant-width 2x-unrolled 256-bit AVX2 2-store complex multiply steps (ymm=24!) for nc in {128, 256}.
+  ;; Defines constant-width 2x-unrolled 256-bit AVX2 2-store complex multiply steps for nc in {128, 256}.
   (defmacro def-ola4s-cmul (n1 n2 n3 nc-c)
     `(progn
        (def- ,n1 ((sre !f64-vec) (sim !f64-vec) (p1 i64) (w1r f64) (w1i f64)
@@ -559,7 +559,7 @@
           (f64-vec-set a3i c (f64+ (f64* w3i xr) (f64* w3r xi)))
           (fx+ c 1) nc st b phase out dre dim a1r a1i a2r a2i wr wi nr s q4 step inv k j))))
 
-  ;; Runs one Radix-4 column stage (s, q4, step) inside the zero-alloc 4-step FFT state machine (100% 256-bit AVX2).
+  ;; Runs one Radix-4 column stage (s, q4, step) inside the 4-step FFT state machine.
   (def- ola4s-r4-stage ((st Ola4sState) (b i64) (phase i64) (out !f64-vec)
                        (sre !f64-vec) (sim !f64-vec) (dre !f64-vec) (dim !f64-vec)
                        (a1r !f64-vec) (a1i !f64-vec) (a2r !f64-vec) (a2i !f64-vec) (a3r !f64-vec) (a3i !f64-vec)
@@ -664,7 +664,7 @@
       (ola4s-col-start st b 2 out wre wim fre fim a1r a1i a2r a2i a3r a3i
                        (fft4splan-wr-nr fp) (fft4splan-wi-nr fp) (fft4splan-nr fp) (fft4splan-nc fp) t)))
 
-  ;; Drives blocks b..nb-1 through zero-alloc 4-step AVX2 overlap-add convolution.
+  ;; Drives blocks b..nb-1 through 4-step AVX2 overlap-add convolution.
   (def- ola4s-next-block ((st Ola4sState) (b i64) (out !f64-vec)
                           (are !f64-vec) (aim !f64-vec) (bre !f64-vec) (bim !f64-vec)
                           (a1r !f64-vec) (a1i !f64-vec) (a2r !f64-vec) (a2i !f64-vec) (a3r !f64-vec) (a3i !f64-vec))
@@ -786,7 +786,7 @@
            (hs (ola4s-kernel-spec h0 fp (car tw) (cdr tw))))
       (make-ola4sstate x nb l m n total (car hs) (cdr hs) (car tw) (cdr tw) fp)))
 
-  ;; Entry point for zero-alloc 4-step AVX2 sequential overlap-add (L2-resident 1-block 4-step AVX2).
+  ;; Entry point for 4-step AVX2 sequential overlap-add (L2-resident 1-block 4-step AVX2).
   (def- ola-seq-4s ((st Ola4sState) (out !f64-vec)) -> f64-vec
     (let* ((fp (ola4sstate-fp st)) (h (fft4splan-h fp)) (nc (fft4splan-nc fp)))
       (ola4s-next-block st 0 out (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0)
@@ -813,16 +813,12 @@
                     (lambda ((b i64)) -> f64-vec
                       (let* ((start (fx* b l)) (cnt (if (fx< (fx+ start l) n) l (fx- n start)))
                              (keep (if (fx< (fx+ start m) tot) m (fx- tot start)))
-                             (one (make-ola4sstate (ola4sstate-x st) (fx+ b 1) l m n (fx+ start keep)
-                                                   (ola4sstate-hre st) (ola4sstate-him st) (ola4sstate-tc st) (ola4sstate-ts st) fp))
                              (blk-st (make-ola4sstate (dc/dsp-copy-range (ola4sstate-x st) start cnt) 1 m m cnt keep
                                                       (ola4sstate-hre st) (ola4sstate-him st) (ola4sstate-tc st) (ola4sstate-ts st) fp)))
-                        (if (fx>= (f64-vec-len (ola4sstate-x one)) 0)
-                          (ola4s-next-block blk-st 0 (f64-vec-make keep 0.0)
-                            (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0)
-                            (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) (f64-vec-make nc 0.0)
-                            (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) (f64-vec-make nc 0.0))
-                          (f64-vec-make 0 0.0))))
+                        (ola4s-next-block blk-st 0 (f64-vec-make keep 0.0)
+                          (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0) (f64-vec-make h 0.0)
+                          (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) (f64-vec-make nc 0.0)
+                          (f64-vec-make nc 0.0) (f64-vec-make nc 0.0) (f64-vec-make nc 0.0))))
                     (index-vec (fx- nb 1) nil))))
       (ola4s-gather parts (f64-vec-make tot 0.0) 0 nb l m tot)))
 
@@ -1288,7 +1284,7 @@
              ((out1 !f64-vec) (mel-b-scatter mb1 out (fx+ base-off b) nm cnt 0)))
         (mel-b-bands pw fb spans nb nm cnt (fx+ b 1) mb1 out1 base-off))))
 
-  ;; Immutable state for zero-alloc 64-frame batched 256-bit AVX2 mel spectrogram reading directly from unpadded x.
+  ;; Immutable state for 64-frame batched 256-bit AVX2 mel spectrogram reading directly from unpadded x.
   (struct MelBatch (x f64-vec) (win f64-vec) (tw (pair f64-vec f64-vec)) (hop i64) (fb f64-vec) (spans i64-vec)
                    (nb i64) (nm i64) (m i64) (wr f64-vec) (wi f64-vec) (f0 i64) (f1 i64))
 
@@ -1348,7 +1344,7 @@
           (f64-vec-set a3i c (f64+ (f64* w3i xr) (f64* w3r xi)))
           (fx+ c 1) st f cnt out dre dim a1r a1i a2r a2i pw mb s q4 step k j))))
 
-  ;; Runs Radix-4 Stockham stages of the 64-frame batched m-point FFT (100% 256-bit AVX2), then unpacks power and mel.
+  ;; Runs Radix-4 Stockham stages of the 64-frame batched m-point FFT, then unpacks power and mel.
   (def- mel-b-r4-stage ((st MelBatch) (f i64) (cnt i64) (out !f64-vec)
                         (sre !f64-vec) (sim !f64-vec) (dre !f64-vec) (dim !f64-vec)
                         (a1r !f64-vec) (a1i !f64-vec) (a2r !f64-vec) (a2i !f64-vec) (a3r !f64-vec) (a3i !f64-vec)
@@ -1396,7 +1392,7 @@
                                          cnt 0 mb out (fx* (fx- f (melbatch-f0 st)) (melbatch-nm st)))))
       (mel-b-next st (fx+ f cnt) out1 zre zim fre fim a1r a1i a2r a2i a3r a3i pw1 (f64-vec-make 64 0.0))))
 
-  ;; Drives batches of 64 frames through zero-alloc 256-bit AVX2 STFT + mel filterbank (directly from unpadded x).
+  ;; Drives batches of 64 frames through 256-bit AVX2 STFT + mel filterbank (directly from unpadded x).
   (def- mel-b-next ((st MelBatch) (f i64) (out !f64-vec)
                     (are !f64-vec) (aim !f64-vec) (bre !f64-vec) (bim !f64-vec)
                     (a1r !f64-vec) (a1i !f64-vec) (a2r !f64-vec) (a2i !f64-vec) (a3r !f64-vec) (a3i !f64-vec)
