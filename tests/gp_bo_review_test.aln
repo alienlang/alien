@@ -143,9 +143,40 @@
     (if (and (f64< ep 2.0e-15) (f64< el 5.0e-16)) "R104_OK"
       (cat "R104_FAIL pi_relative_error=" (str ep) " log_ei_relative_error=" (str el)))))
 
+;; Verifies M5: direct parity and bounds rejection of gp-gram-m52-iso-2d-dot! and gp-predict-pair-2d!.
+(def main-w3d () -> str
+  (let* ((lim (k/gp-limits-default))
+         (ker (match (k/gp-kernel lim 'matern52 2 nil (f64-vec-from-list (list 0.2 -0.3))) ((r/Ok v) v) ((r/Err e) (error e))))
+         (x (f64-vec-from-list (list 0.0 0.0 1.0 0.5 -0.4 0.8 0.3 -0.7)))
+         (y (f64-vec-from-list (list 1.0 -0.5 0.7 0.2)))
+         (fit (match (g/gp-fit lim ker 4 x y 1.0e-3 0.0) ((r/Ok m) m) ((r/Err e) (error e))))
+         (q (f64-vec-from-list (list 0.25 -0.15 -0.6 0.4)))
+         (ref (match (g/gp-predict lim fit 2 q nil) ((r/Ok p) p) ((r/Err e) (error e))))
+         (alp (f64-vec-from-list (list 0.4 -0.2 0.3 0.1)))
+         ((buf !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0) 8 0.25) 9 -0.15) 10 -0.6) 11 0.4))
+         (gb (k/gp-gram-m52-iso-2d-dot! ker x alp 4 buf))
+         (gref (match (k/gp-gram lim ker 2 q 4 x) ((r/Ok v) v) ((r/Err e) (error e))))
+         (d0 (f64+ (f64+ (f64* (f64-vec-ref gref 0) 0.4) (f64* (f64-vec-ref gref 1) -0.2))
+               (f64+ (f64* (f64-vec-ref gref 2) 0.3) (f64* (f64-vec-ref gref 3) 0.1))))
+         (gok (and (f64= (f64-vec-ref gb 11) 1.0)
+                   (f64< (rel-err (f64-vec-ref gb 0) (f64-vec-ref gref 0)) 1.0e-13)
+                   (f64< (rel-err (f64-vec-ref gb 7) (f64-vec-ref gref 7)) 1.0e-13)
+                   (f64< (rel-err (f64-vec-ref gb 8) d0) 1.0e-13)))
+         ((pbuf !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0) 8 0.25) 9 -0.15) 10 -0.6) 11 0.4))
+         (pb (g/gp-predict-pair-2d! lim fit pbuf))
+         (rm (g/gpprediction-mean ref)) (rv (g/gpprediction-variance ref))
+         (pok (and (f64< (rel-err (f64-vec-ref pb 8) (f64-vec-ref rm 0)) 1.0e-12)
+                   (f64< (rel-err (f64-vec-ref pb 9) (f64-vec-ref rv 0)) 1.0e-12)
+                   (f64< (rel-err (f64-vec-ref pb 10) (f64-vec-ref rm 1)) 1.0e-12)
+                   (f64< (rel-err (f64-vec-ref pb 11) (f64-vec-ref rv 1)) 1.0e-12)))
+         ((nbuf !f64-vec) (f64-vec-set (f64-vec-make 12 0.0) 8 (f64 "nan")))
+         (rej (not (k/gp-finite? (f64-vec-ref (g/gp-predict-pair-2d! lim fit nbuf) 9)))))
+    (if (and gok pok rej) "W3D_OK" (cat "W3D_FAIL g=" (str gok) " p=" (str pok) " rej=" (str rej)))))
+
 ;; Reports an exact, portable transcript after all regression assertions pass.
 (def main () -> str
-  (let ((a (main-h1)) (b (main-h2)) (c (main-m3)) (d (main-r16)) (e (main-r104)))
-    (if (and (string-eq-at a 0 "H1_OK") (string-eq-at b 0 "H2_OK")
-             (string-eq-at c 0 "M3_OK") (string-eq-at d 0 "R16_OK") (string-eq-at e 0 "R104_OK"))
-      "GP_BO_REVIEW_OK H1 H2 M3 R104 ALL_TESTS_PASSED" (cat a " | " b " | " c " | " d " | " e))))
+  (let ((a (main-h1)) (b (main-h2)) (c (main-m3)) (d (main-r16)) (e (main-r104)) (f (main-w3d)))
+    (if (and (string-eq-at a 0 "H1_OK") (string-eq-at b 0 "H2_OK") (string-eq-at c 0 "M3_OK")
+             (string-eq-at d 0 "R16_OK") (string-eq-at e 0 "R104_OK") (string-eq-at f 0 "W3D_OK"))
+      "GP_BO_REVIEW_OK H1 H2 M3 R104 ALL_TESTS_PASSED"
+      (cat a " | " b " | " c " | " d " | " e " | " f))))
