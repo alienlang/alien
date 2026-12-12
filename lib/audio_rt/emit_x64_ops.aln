@@ -935,7 +935,7 @@
     (match e
       ((ir/XF32 bits) (f32-finite-p bits))
       ((ir/XF64 v) (f64-finite-p v))
-      ((ir/XVar nm) (or (map-get nn nm) nil))
+      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn nm) nil)))
       ((ir/XGuard _ _ r) (expr-non-nan-p nn r))
       ((ir/XFUn op _ a)
        (match op ((ir/FFlush) (expr-non-nan-p nn a)) ((ir/FAbs) (expr-non-nan-p nn a))
@@ -976,7 +976,7 @@
   (def- expr-in-s12-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
       ((ir/XF32 bits) (f32-safe-s12-p bits))
-      ((ir/XVar nm) (or (map-get nn (cat "__s12_" nm)) nil))
+      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__s12_" nm)) nil)))
       ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a)))
       ((ir/XExtract _ _ a) (expr-in-s12-p nn a))
       ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-s12-p nn a) (expr-in-s12-p nn v)))
@@ -1004,7 +1004,7 @@
       (t
        (match e
          ((ir/XF32 bits) (f32-safe-s14-p bits))
-         ((ir/XVar nm) (or (map-get nn (cat "__s14_" nm)) nil))
+         ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__s14_" nm)) nil)))
          ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a)))
          ((ir/XExtract _ _ a) (expr-in-s14-p nn a))
          ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-s14-p nn a) (expr-in-s14-p nn v)))
@@ -1045,7 +1045,7 @@
       (t
        (match e
          ((ir/XF32 bits) (f32-safe-i32-p bits))
-         ((ir/XVar nm) (or (map-get nn (cat "__i32_" nm)) nil))
+         ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (or (map-get nn (cat "__i32_" nm)) nil)))
          ((ir/XSplat ty a) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a)))
          ((ir/XExtract _ _ a) (expr-in-i32-range-p nn a))
          ((ir/XInsert ty _ a v) (and (f32-or-v4-ty-p ty) (expr-in-i32-range-p nn a) (expr-in-i32-range-p nn v)))
@@ -1073,10 +1073,11 @@
 
   ;; Update non-NaN, s12-range, s14-range, and i32-range facts for binding `nm = e`.
   (def nn-update-var ((nn (map str bool)) (nm str) (e ir/Expr)) -> (map str bool)
-    (let* ((n0 (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)))
-           (n1 (if (expr-in-s12-p nn e) (map-put n0 (cat "__s12_" nm) t) (map-del n0 (cat "__s12_" nm))))
-           (n2 (if (expr-in-s14-p nn e) (map-put n1 (cat "__s14_" nm) t) (map-del n1 (cat "__s14_" nm)))))
-      (if (expr-in-i32-range-p nn e) (map-put n2 (cat "__i32_" nm) t) (map-del n2 (cat "__i32_" nm)))))
+    (if (reserved-ib-name-p nm) nn
+      (let* ((n0 (if (expr-non-nan-p nn e) (map-put nn nm t) (map-del nn nm)))
+             (n1 (if (expr-in-s12-p nn e) (map-put n0 (cat "__s12_" nm) t) (map-del n0 (cat "__s12_" nm))))
+             (n2 (if (expr-in-s14-p nn e) (map-put n1 (cat "__s14_" nm) t) (map-del n1 (cat "__s14_" nm)))))
+        (if (expr-in-i32-range-p nn e) (map-put n2 (cat "__i32_" nm) t) (map-del n2 (cat "__i32_" nm))))))
 
   ;; Map scalar `ICmp` opcode to x86-64 condition code (with `invert = t` for branch-if-false).
   (def icmp-to-cc ((op ir/ICmp) (invert bool)) -> i64
@@ -1282,10 +1283,8 @@
     (match ix
       ((ir/IConst c) (and (fx>= c 0) (fx<= c 2147483647)))
       ((ir/IVar vn) (or (map-get u32s vn) nil))
-      ((ir/IMulc c a) (and (fx>= c 0) (ix-nonneg-p u32s a)))
-      ((ir/IAdd a b) (and (ix-nonneg-p u32s a) (ix-nonneg-p u32s b)))
-      ((ir/IMask k _) (fx<= k 31))
-      ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx>= hi 0)))
+      ((ir/IMask k _) (and (fx>= k 0) (fx<= k 31)))
+      ((ir/IClamp lo hi _) (and (fx>= lo 0) (fx<= lo hi) (fx<= hi 2147483647)))
       (_ nil)))
 
   ;; Peel non-negative constant element addend from `ix`.
