@@ -778,7 +778,11 @@ xav_amir_effectful_builtin_suffix_p(Suf) ->
                                                         case string_eq_at(Suf, 0, "sleep") of
                                                             AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
                                                             _ ->
-                                                                string_eq_at(Suf, 0, "secret_slot_random")
+                                                                case string_eq_at(Suf, 0, "secret_slot_random") of
+                                                                    AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                                                    _ ->
+                                                                        string_eq_at(Suf, 0, "secret_slot_from_ffi")
+                                                                end
                                                         end
                                                 end
                                         end
@@ -786,34 +790,34 @@ xav_amir_effectful_builtin_suffix_p(Suf) ->
                         end
                 end;
                 116 -> case string_eq_at(Suf, 0, "tcp_") of
-                    AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                    AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
                     _ ->
                         case string_eq_at(Suf, 0, "tcp6_") of
-                            AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                            AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
                             _ ->
                                 string_eq_at(Suf, 0, "trap_exit")
                         end
                 end;
                 117 -> case string_eq_at(Suf, 0, "udp_") of
-                    AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                    AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
                     _ ->
                         case string_eq_at(Suf, 0, "unix_") of
-                            AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
+                            AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
                             _ ->
                                 case string_eq_at(Suf, 0, "uring_") of
-                                    AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
+                                    AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
                                     _ ->
                                         string_eq_at(Suf, 0, "unlink")
                                 end
                         end
                 end;
                 119 -> case string_eq_at(Suf, 0, "write_") of
-                    AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
+                    AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
                     _ ->
                         string_eq_at(Suf, 0, "wall_")
                 end;
                 120 -> case string_eq_at(Suf, 0, "xa_jit_") of
-                    AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
+                    AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
                     _ ->
                         string_eq_at(Suf, 0, "xa_try")
                 end;
@@ -1546,6 +1550,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_secret_slot_aes128_ecb") orelse
                                     (Nm =:= "rt_b_secret_slot_ct_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_concat") orelse
+                                    (Nm =:= "rt_b_secret_slot_from_ffi") orelse
                                     al_truthy(xav_str_starts_with_p(Nm, "rt_b_strbuf_push_"))) of
                                     true -> 2;
                                     false -> case ((Nm =:= "rt_b_symbolp") orelse

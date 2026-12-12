@@ -610,6 +610,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if (al_equal(name, "secret-slot-from-bytes")) {
     return al_list(int64_t{1}, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes");
+  } else if (al_equal(name, "secret-slot-from-ffi")) {
+    return al_list(int64_t{2}, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi");
   } else if (al_equal(name, "secret-slot-random")) {
     return al_list(int64_t{1}, "rt_b_secret_slot_random", "rt_clo_secret_slot_random");
   } else if (al_equal(name, "secret-slot-len")) {
@@ -939,7 +941,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(argc, int64_t{1}) &&
     al_truthy(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))) {
     return int64_t{1};
-  } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "secret-slot-concat")) {
+  } else if (al_equal(argc, int64_t{2}) &&
+    al_truthy(xa_str_in(hn, "secret-slot-concat", "secret-slot-from-ffi"))) {
     return int64_t{1};
   } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "secret-slot-slice")) {
     return int64_t{1};
@@ -1058,6 +1061,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "str";
   } else if (al_equal(argc, int64_t{1}) && al_equal(hn, "secret-slot-from-bytes")) {
     return "str";
+  } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "secret-slot-from-ffi")) {
+    return "int";
   } else if (al_equal(argc, int64_t{1}) &&
     al_truthy(xa_str_in(
       hn,
@@ -1335,6 +1340,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "rt_b_adler32_update",
       "rt_b_adler32_combine",
       "rt_b_secret_slot_from_bytes",
+      "rt_b_secret_slot_from_ffi",
       "rt_b_secret_slot_random",
       "rt_b_secret_slot_len",
       "rt_b_secret_slot_slice",
@@ -1559,6 +1565,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       "rt_b_secret_slot_aes128_ecb",
                       "rt_b_secret_slot_ct_eq",
                       "rt_b_secret_slot_concat",
+                      "rt_b_secret_slot_from_ffi",
                       "rt_ext_bytes_u8_at",
                       "rt_ext_bytes_u16_at",
                       "rt_ext_bytes_u32_at",

@@ -110,6 +110,9 @@ fun xaWordBuiltinInfo(name: Any?): Any? {
         name == "secret-slot-from-bytes" -> {
             return listOf(1L, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes")
         }
+        name == "secret-slot-from-ffi" -> {
+            return listOf(2L, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi")
+        }
         name == "secret-slot-random" -> {
             return listOf(1L, "rt_b_secret_slot_random", "rt_clo_secret_slot_random")
         }
@@ -516,7 +519,7 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
             (xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")) != null) -> {
             return 1L
         }
-        (argc == 2L && hn == "secret-slot-concat") -> {
+        (argc == 2L && (xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi")) != null) -> {
             return 1L
         }
         (argc == 3L && hn == "secret-slot-slice") -> {
@@ -658,6 +661,9 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         }
         (argc == 1L && hn == "secret-slot-from-bytes") -> {
             return "str"
+        }
+        (argc == 2L && hn == "secret-slot-from-ffi") -> {
+            return "int"
         }
         (argc == 1L &&
             (xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")) != null) -> {
@@ -970,6 +976,7 @@ fun xaWordRtKind(rtn: Any?): Any? {
                 "rt_b_adler32_update",
                 "rt_b_adler32_combine",
                 "rt_b_secret_slot_from_bytes",
+                "rt_b_secret_slot_from_ffi",
                 "rt_b_secret_slot_random",
                 "rt_b_secret_slot_len",
                 "rt_b_secret_slot_slice",
@@ -1151,6 +1158,7 @@ fun xaWordRtArity2P(rtn: Any?): Any? {
             "rt_b_secret_slot_aes128_ecb",
             "rt_b_secret_slot_ct_eq",
             "rt_b_secret_slot_concat",
+            "rt_b_secret_slot_from_ffi",
             "rt_ext_bytes_u8_at",
             "rt_ext_bytes_u16_at",
             "rt_ext_bytes_u32_at",

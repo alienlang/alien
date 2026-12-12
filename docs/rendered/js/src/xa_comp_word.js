@@ -137,6 +137,8 @@ function xaWordBuiltinInfo(name) {
     return [4n, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"];
   } else if (al_equal(name, "secret-slot-from-bytes")) {
     return [1n, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"];
+  } else if (al_equal(name, "secret-slot-from-ffi")) {
+    return [2n, "rt_b_secret_slot_from_ffi", "rt_clo_secret_slot_from_ffi"];
   } else if (al_equal(name, "secret-slot-random")) {
     return [1n, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"];
   } else if (al_equal(name, "secret-slot-len")) {
@@ -458,7 +460,7 @@ function xaWordRetType(hn, argc) {
   } else if ((al_equal(argc, 1n) &&
     al_truthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
     return 1n;
-  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-concat"))) {
+  } else if ((al_equal(argc, 2n) && al_truthy(xaStrIn(hn, "secret-slot-concat", "secret-slot-from-ffi")))) {
     return 1n;
   } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-slice"))) {
     return 1n;
@@ -576,6 +578,8 @@ function xaWordArgType(hn, argc, idx) {
     return "str";
   } else if ((al_equal(argc, 1n) && al_equal(hn, "secret-slot-from-bytes"))) {
     return "str";
+  } else if ((al_equal(argc, 2n) && al_equal(hn, "secret-slot-from-ffi"))) {
+    return "int";
   } else if ((al_equal(argc, 1n) &&
     al_truthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")))) {
     return 1n;
@@ -846,6 +850,7 @@ function xaWordRtKind(rtn) {
       "rt_b_adler32_update",
       "rt_b_adler32_combine",
       "rt_b_secret_slot_from_bytes",
+      "rt_b_secret_slot_from_ffi",
       "rt_b_secret_slot_random",
       "rt_b_secret_slot_len",
       "rt_b_secret_slot_slice",
@@ -1063,6 +1068,7 @@ function xaWordRtArity2P(rtn) {
                   "rt_b_secret_slot_aes128_ecb",
                   "rt_b_secret_slot_ct_eq",
                   "rt_b_secret_slot_concat",
+                  "rt_b_secret_slot_from_ffi",
                   "rt_ext_bytes_u8_at",
                   "rt_ext_bytes_u16_at",
                   "rt_ext_bytes_u32_at",

@@ -2436,6 +2436,9 @@ fun xaOpRequiredCap(hname0: Any?): Any? {
                         nm == "secret-slot-random") -> {
                         return "fs-ro"
                     }
+                    nm == "secret-slot-from-ffi" -> {
+                        return "ffi"
+                    }
                     (nm == "sys-mkdir" || nm == "sys-rename" || nm == "sys-unlink") -> {
                         return "fs-rw"
                     }

@@ -962,7 +962,8 @@ func xavAmirEffectfulBuiltinSuffixP(suf string) bool {
 				alTruthy(stringEqAt(suf, 0, "send")) ||
 				alTruthy(stringEqAt(suf, 0, "self")) ||
 				alTruthy(stringEqAt(suf, 0, "sleep")) ||
-				alTruthy(stringEqAt(suf, 0, "secret_slot_random")))
+				alTruthy(stringEqAt(suf, 0, "secret_slot_random")) ||
+				alTruthy(stringEqAt(suf, 0, "secret_slot_from_ffi")))
 		case 116:
 			return (alTruthy(stringEqAt(suf, 0, "tcp_")) ||
 				alTruthy(stringEqAt(suf, 0, "tcp6_")) ||
@@ -1672,6 +1673,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_secret_slot_aes128_ecb") ||
 			alEqual(nm, "rt_b_secret_slot_ct_eq") ||
 			alEqual(nm, "rt_b_secret_slot_concat") ||
+			alEqual(nm, "rt_b_secret_slot_from_ffi") ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_"))) {
 			return 2
 		} else if (alEqual(nm, "rt_b_symbolp") ||

@@ -297,6 +297,7 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-state-set"):
     case sym("ffi-secret-alloc"):
     case sym("ffi-zeroize!"):
+    case sym("secret-slot-from-ffi"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + al_str(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
@@ -1813,6 +1814,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-state-set"),
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
+    sym("secret-slot-from-ffi"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),
@@ -1945,6 +1947,7 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-state-set"),
     sym("ffi-secret-alloc"),
     sym("ffi-zeroize!"),
+    sym("secret-slot-from-ffi"),
     sym("sys-fd-read-ptr"),
     sym("sys-fd-read-exact-ptr"),
     sym("sys-fd-write-ptr"),

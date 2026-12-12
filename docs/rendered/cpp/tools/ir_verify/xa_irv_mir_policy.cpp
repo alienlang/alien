@@ -1438,7 +1438,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_string_eq_at(suf, int64_t{0}, "send") ||
             al_string_eq_at(suf, int64_t{0}, "self") ||
             al_string_eq_at(suf, int64_t{0}, "sleep") ||
-            al_string_eq_at(suf, int64_t{0}, "secret_slot_random"));
+            al_string_eq_at(suf, int64_t{0}, "secret_slot_random") ||
+            al_string_eq_at(suf, int64_t{0}, "secret_slot_from_ffi"));
         }
         case int64_t{116}:
         {
@@ -2320,6 +2321,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_equal(nm, "rt_b_secret_slot_concat") ||
+        al_equal(nm, "rt_b_secret_slot_from_ffi") ||
         al_truthy(xav_str_starts_with_p(nm, "rt_b_strbuf_push_"))) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_symbolp") ||

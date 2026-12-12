@@ -3634,6 +3634,8 @@ func xaAirLRtBuiltinHi(_ hn: Any?) -> Any? {
         return [1, 1, "rt_b_sys_random_bytes", "fs-ro"]
     } else if hn == "secret-slot-random" {
         return [1, 1, "rt_b_secret_slot_random", "fs-ro"]
+    } else if hn == "secret-slot-from-ffi" {
+        return [2, 2, "rt_b_secret_slot_from_ffi", "ffi"]
     } else if hn == "sys-fd-read-ptr" {
         return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if hn == "sys-fd-read-exact-ptr" {

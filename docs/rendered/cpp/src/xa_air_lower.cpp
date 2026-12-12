@@ -5048,6 +5048,8 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{1}, int64_t{1}, "rt_b_sys_random_bytes", "fs-ro");
   } else if (al_equal(hn, "secret-slot-random")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_b_secret_slot_random", "fs-ro");
+  } else if (al_equal(hn, "secret-slot-from-ffi")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_b_secret_slot_from_ffi", "ffi");
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return al_list(int64_t{3}, int64_t{3}, "rt_b_sys_fd_read_ptr", "io+ffi");
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {
