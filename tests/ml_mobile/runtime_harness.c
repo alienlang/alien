@@ -690,6 +690,29 @@ static int cmd_admission(const char *pkg_path) {
     ampk_test_ledger_totals(&r0, &rcg0);
     free(raw);
     if (r0 != 0u || rcg0 != 0u) return 1;
+#if defined(__linux__)
+    /* Regression: mountinfo cgroup2 line straddling a 4096-byte read() boundary and EOF without LF. */
+    {
+        int pfd[2];
+        if (pipe(pfd) != 0) return 1;
+        const char *dummy = "22 1 0:21 / /proc rw,nosuid - proc proc rw\n";
+        size_t dlen = strlen(dummy);
+        size_t written = 0u;
+        while (written + dlen <= 4070u) {
+            if (write(pfd[1], dummy, dlen) != (ssize_t)dlen) { close(pfd[0]); close(pfd[1]); return 1; }
+            written += dlen;
+        }
+        const char *cg_line = "35 28 0:30 /sub /sys/fs/cgroup/ rw,nosuid - cgroup2 cgroup2 rw";
+        if (write(pfd[1], cg_line, strlen(cg_line)) != (ssize_t)strlen(cg_line)) {
+            close(pfd[0]); close(pfd[1]); return 1;
+        }
+        close(pfd[1]);
+        char mnt[256] = {0}, root[256] = {0};
+        int found = ampk_test_find_cgroup2_mount_fd(pfd[0], mnt, sizeof(mnt), root, sizeof(root));
+        close(pfd[0]);
+        if (found != 1 || strcmp(mnt, "/sys/fs/cgroup") != 0 || strcmp(root, "/sub") != 0) return 1;
+    }
+#endif
     printf("[PASS] admission: budget, ceiling, double-subtraction, mid-flight cgroup limit, mapped B_cg, clean ledger\n");
     return 0;
 }

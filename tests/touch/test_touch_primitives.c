@@ -81,6 +81,36 @@ static void layout_vectors(void) {
     const AmPrimSection extremes[] = {{1, INT64_MIN, INT64_MAX}, {2, INT64_MAX, INT64_MAX}};
     AmPrimPinned h;
     need(am_prim_sticky_header(extremes, 2, INT64_MIN, &h) && h.id == 1 && h.y == 0, "extreme sticky gap");
+    /* NULL-pointer fail-closed guards across public C APIs. */
+    am_prim_masonry(NULL, heights, 4, 2, 100, 8, 8, tiles, starts, indices, heap);
+    AmPrimMasonry zm;
+    memset(&zm, 0x5A, sizeof(zm));
+    am_prim_masonry(&zm, NULL, 4, 2, 100, 8, 8, tiles, starts, indices, heap);
+    need(zm.count == 0 && zm.columns == 0 && zm.tiles == NULL, "NULL heights must zero-init masonry");
+    need(!am_prim_masonry_item(NULL, 0, &r) && !am_prim_masonry_item(&m, 0, NULL) && !am_prim_masonry_item(&zm, 0, &r),
+         "NULL masonry_item must return false");
+    AmPrimRange nmw = am_prim_masonry_window(NULL, 0, 100, 0);
+    AmPrimRange ncw = am_prim_masonry_column_window(NULL, 0, 0, 100, 0);
+    need(nmw.first == 0 && nmw.end == 0 && ncw.first == 0 && ncw.end == 0, "NULL masonry window must return {0,0}");
+    need(am_prim_masonry_column_index(NULL, 0, 0) == -1 && am_prim_masonry_column_index(&zm, 0, 0) == -1,
+         "NULL masonry_column_index must return -1");
+    need(!am_prim_sticky_header(NULL, 1, 0, &h) && !am_prim_sticky_header(sections, 1, 0, NULL),
+         "NULL sticky_header must return false");
+    AmPrimMeasure tm;
+    need(!am_prim_measure_clusters(NULL, 1, 100, 2, NULL, 0, &tm) &&
+         !am_prim_measure_clusters(NULL, 0, 100, 2, NULL, 1, &tm) &&
+         !am_prim_measure_clusters(NULL, 0, 100, 2, NULL, 0, NULL),
+         "NULL measure_clusters must return false");
+    size_t acnt = 99;
+    AmPrimNode aroot = {1, 0, 0, 0, 100, 100, AM_PRIM_CONTROL, 0, true, NULL, 1};
+    need(!am_prim_focus_order(NULL, NULL, NULL, 0, NULL, 0, &acnt) &&
+         !am_prim_focus_order(&aroot, NULL, NULL, 0, NULL, 0, NULL) &&
+         !am_prim_focus_order(&aroot, NULL, NULL, 1, NULL, 1, &acnt),
+         "NULL focus_order must return false");
+    need(!am_prim_lint_a11y(NULL, NULL, NULL, 0, NULL, 0, &acnt) &&
+         !am_prim_lint_a11y(&aroot, NULL, NULL, 0, NULL, 0, NULL) &&
+         !am_prim_lint_a11y(&aroot, NULL, NULL, 1, NULL, 1, &acnt),
+         "NULL lint_a11y must return false");
 }
 
 static void gesture_vectors(void) {
