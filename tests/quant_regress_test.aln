@@ -245,9 +245,33 @@
     (want (f64= (okv (qt/bs-price 'put 100.0 100.0 100.0 10.0 10.0 0.2) "put") 0.0) "put with both legs 0")
     "l3-underflow"))
 
+;; Verifies unified zero-divsd Sterbenz log1p and branchless clamp-f across IEEE-754 boundaries.
+(def check-log1p-sterbenz () -> str
+  (progn
+    (want (not (f64= (qm/log1p (qm/nan)) (qm/log1p (qm/nan)))) "log1p NaN")
+    (want (not (f64= (qm/log1p -1.5) (qm/log1p -1.5))) "log1p < -1")
+    (want (not (f64= (qm/log1p (f64- 0.0 (qm/inf))) (qm/log1p (f64- 0.0 (qm/inf))))) "log1p -Inf")
+    (want (f64= (qm/log1p (qm/inf)) (qm/inf)) "log1p +Inf")
+    (want (f64= (qm/log1p -1.0) (f64- 0.0 (qm/inf))) "log1p -1.0")
+    (want (= (f64->bits (qm/log1p -0.0)) (f64->bits -0.0)) "log1p -0.0 sign")
+    (want (= (f64->bits (qm/log1p 0.0)) (f64->bits 0.0)) "log1p +0.0 sign")
+    (want (f64= (qm/log1p 5e-324) 5e-324) "log1p subnormal+")
+    (want (f64= (qm/log1p -5e-324) -5e-324) "log1p subnormal-")
+    (want (near? (qm/log1p 1e-16) 1e-16 1e-31) "log1p 1e-16")
+    (want (near? (qm/log1p 0.0078125) 0.007782140442054949 1e-17) "log1p 1/128")
+    (want (near? (qm/log1p -0.0078125) -0.007843177461025893 1e-17) "log1p -1/128")
+    (want (near? (qm/log1p 0.9921875) 0.689233281238809 1e-15) "log1p 1-1/128")
+    (want (near? (qm/log1p 1e300) 690.7755278982137 1e-12) "log1p 1e300")
+    (want (f64= (qm/clamp-f (qm/nan) 0.0 10.0) 0.0) "clamp-f NaN")
+    (want (f64= (qm/clamp-f -1.0 0.0 10.0) 0.0) "clamp-f lo")
+    (want (f64= (qm/clamp-f 15.0 0.0 10.0) 10.0) "clamp-f hi")
+    (want (f64= (qm/clamp-f 3.5 0.0 10.0) 3.5) "clamp-f mid")
+    "log1p-sterbenz"))
+
 ;; Runs every check (the review's 2 critical, 8 high, 4 medium and 3 low findings).
 (def main () -> str
-  (let ((ids (list (check-c1-gray) (check-c1-scale2) (check-c2-skip) (check-c2-advance) (check-c2-state) (check-h1-negative-par)
+  (let ((_l (check-log1p-sterbenz))
+        (ids (list (check-c1-gray) (check-c1-scale2) (check-c2-skip) (check-c2-advance) (check-c2-state) (check-h1-negative-par)
                    (check-h2-breached-expiry) (check-h2-breached-expiry-pde) (check-h3-low-vol) (check-h3-tiny-vol) (check-h4-non-psd)
                    (check-h5-negative-rate) (check-h6-drift) (check-h7-tail-count) (check-h8-tiny-iv) (check-h8-bounds)
                    (check-m1-peclet) (check-m2-extreme-pnl) (check-m3-richardson) (check-m4-bridge) (check-l1-periods)
