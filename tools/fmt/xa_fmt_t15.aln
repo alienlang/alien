@@ -231,11 +231,15 @@
             (let ((rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) on-same-col nil)))
               (xaf-emit-close (cat "(" pre-s " " w-s " " c0-same rest-s) trail on-same-col))
             (let* ((wcol (fx+ col 2))
-                   (wtr (xaf-emit-triv (xaf-item-triv w-it) wcol nil))
-                   (ccol (fx+ wcol (fx+ (len w-s) 1)))
-                   (c0-s (xaf-t18b-emit-trait-hdr-item src c0 ccol))
-                   (rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol nil)))
-              (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol)))))))))
+                   (wtr (xaf-emit-triv (xaf-item-triv w-it) wcol nil)))
+              (if (or (fx> (len (xaf-item-eol w-it)) 0) (not (null (xaf-item-triv c0))))
+                (let* ((ccol (fx+ wcol 2))
+                       (all-s (xaf-t15-emit-where-ctrs src ctrs ccol nil)))
+                  (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s all-s) trail ccol))
+                (let* ((ccol (fx+ wcol (fx+ (len w-s) 1)))
+                       (c0-s (xaf-t18b-emit-trait-hdr-item src c0 ccol))
+                       (rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol nil)))
+                  (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol)))))))))))
 
 ;;; ============================================================================
 ;;; Wave-T15 self-test suite
@@ -392,6 +396,20 @@
           "                  &open r))\n"
           "(def (f a b :where (Convert a b)) ((x a)) -> b ; return-only\n"
           "  (let ((y (convert x))) (let ((z y)) z)))\n")
+        all)
+      (xaf-st-cmt-ok "t15-where-eol-and-c0-leading-comments-preserved"
+        (cat
+          "(def (load-a s :where ; where eol\n"
+          "  (Store s\n"
+          "    (!io !fs))\n"
+          "  (Show s)) ((x s)) -> str\n"
+          "  (store-get x))\n"
+          "(def (load-b s :where\n"
+          "  ; c0 leading\n"
+          "  (Show s)\n"
+          "  (Store s\n"
+          "    (!io !fs))) ((x s)) -> str\n"
+          "  (store-get x))\n")
         all)
       (let* ((pad (xaf-st-repeat 60 ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" nil))
              (big-src (cat pad s-rec-long)))
