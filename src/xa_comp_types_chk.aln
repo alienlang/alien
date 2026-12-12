@@ -830,9 +830,15 @@
         ((or (equal hn "__xa_contract_fail") (equal hn "__xa_b_error"))
          (cons rem (cdr (xa-gtyp-eval expr env nil state dyn))))
         ((equal hn "__xa_uniq")
-         (if (and (pairp (cdr args)) (pairp (cdr (cdr args))))
-           (cons rem (xa-gtyp-chk-ret expr env exp state dyn))
-           (cons (if (pairp (cdr args)) (cons (list (nth 1 args) env exp) rem) rem) dyn)))
+         (let ((mspec (xa-mty-marker-spec args)))
+           (cond
+             ((and (pairp mspec) (equal (str (car mspec)) "__xa_mexh") (pairp (cdr args)))
+              (let* ((r (xa-mty-sync (nth 1 mspec) env state dyn))
+                     (_a (xa-mty-analyze (car r) (nth 2 mspec) (nth 3 mspec) (xa-mty-cx state (cdr r)))))
+                (cons (cons (list (nth 1 args) env exp) rem) (cdr r))))
+             ((and (pairp (cdr args)) (pairp (cdr (cdr args))))
+              (cons rem (xa-gtyp-chk-ret expr env exp state dyn)))
+             (t (cons (if (pairp (cdr args)) (cons (list (nth 1 args) env exp) rem) rem) dyn)))))
         (t (cons rem (xa-gtyp-chk-ret expr env exp state dyn))))
       (cons rem (xa-gtyp-chk-ret expr env exp state dyn)))))
 
