@@ -159,6 +159,76 @@
          (ok-sol (r/ok-p (h/plasma-mhd-solve-1d u 4 0.0 g 1.0 1.0e-201 0.4 'outflow 1 lim))))
     (and ok-sp1 ok-sp2 ok-sol)))
 
+;; Checks atomic plasma-vay-push-batch parity vs single-particle push plus fail-closed hostile/empty/partial cases.
+(def- vay-batch-ok? ((p o/PlasmaParticle)) -> bool
+  (let* ((s0 (fv 0.1 0.2 0.3 0.25 -0.15 0.4))
+         (s1 (fv -0.2 0.1 -0.1 0.3 0.2 -0.25))
+         (eb0 (fv 0.012 -0.008 0.005 -0.00045 -0.0009 1.00135))
+         (eb1 (fv 0.012 -0.008 0.005 0.0003 -0.00015 1.00015))
+         (st (fv 0.1 0.2 0.3 0.25 -0.15 0.4 -0.2 0.1 -0.1 0.3 0.2 -0.25))
+         (fl (fv 0.012 -0.008 0.005 -0.00045 -0.0009 1.00135 0.012 -0.008 0.005 0.0003 -0.00015 1.00015))
+         (bad-st (f64-vec-set (f64-vec-make 18 0.25) 15 (f64/ 0.0 0.0)))
+         (eb18 (f64-vec-make 18 0.5))
+         (ok-match
+           (match (o/plasma-vay-push s0 eb0 p 0.0125)
+             ((r/Err _) nil)
+             ((r/Ok r0)
+              (match (o/plasma-vay-push s1 eb1 p 0.0125)
+                ((r/Err _) nil)
+                ((r/Ok r1)
+                 (match (o/plasma-vay-push-batch st fl 2 p 0.0125)
+                   ((r/Err _) nil)
+                   ((r/Ok rb)
+                    (and (fx= (len rb) 12)
+                         (f64= (lane rb 0) (lane r0 0)) (f64= (lane rb 5) (lane r0 5))
+                         (f64= (lane rb 6) (lane r1 0)) (f64= (lane rb 11) (lane r1 5))))))))))
+         (ok-zero (match (o/plasma-vay-push-batch (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0 p 0.01)
+                    ((r/Ok v) (fx= (len v) 0)) ((r/Err _) nil)))
+         ;; Partial failure on particle 2 must return Err without mutating bad-st[0..11] or poisoning bad-st[0].
+         (ok-atomic (match (o/plasma-vay-push-batch bad-st eb18 3 p 0.01)
+                      ((r/Err _) (and (f64= (lane bad-st 0) 0.25) (f64= (lane bad-st 6) 0.25)))
+                      ((r/Ok _) nil)))
+         ;; Empty buffer with count=3, negative count, wide int, forged particle, and NaN dt must all return Err.
+         (ok-empty (match (o/plasma-vay-push-batch (f64-vec-make 0 0.0) eb18 3 p 0.01)
+                     ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-neg (match (o/plasma-vay-push-batch st fl -1 p 0.01) ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-wide (match (o/plasma-vay-push-batch st fl 1000000000000000000000 p 0.01) ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-forged (match (o/plasma-vay-push-batch st fl 2 (vec 1 2 3) 0.01) ((r/Err _) t) ((r/Ok _) nil)))
+         (ok-nan-dt (match (o/plasma-vay-push-batch st fl 2 p (f64/ 0.0 0.0)) ((r/Err _) t) ((r/Ok _) nil))))
+    (and ok-match ok-zero ok-atomic ok-empty ok-neg ok-wide ok-forged ok-nan-dt)))
+
+;; Checks plasma-mhd-steps-1d matches repeated plasma-mhd-step-1d and rejects invalid step counts/limits.
+(def- mhd-steps-ok? () -> bool
+  (let* ((lim (o/plasma-default-limits))
+         (prim (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0 1.0
+                                        1.0 0.0 0.0 0.0 1.0 0.0 1.0
+                                        0.125 0.0 0.0 0.0 -1.0 0.0 0.1
+                                        0.125 0.0 0.0 0.0 -1.0 0.0 0.1))))
+    (match (h/plasma-mhd-init-1d prim 4 0.75 2.0 lim)
+      ((r/Err _) nil)
+      ((r/Ok u0)
+       (let* ((ok-zero (match (h/plasma-mhd-steps-1d u0 4 0.75 2.0 0.25 0.01 'outflow 0 lim)
+                         ((r/Ok v) (f64= (lane v 0) (lane u0 0))) ((r/Err _) nil)))
+              (ok-neg (match (h/plasma-mhd-steps-1d u0 4 0.75 2.0 0.25 0.01 'outflow -1 lim)
+                        ((r/Err _) t) ((r/Ok _) nil)))
+              (ok-wide (match (h/plasma-mhd-steps-1d u0 4 0.75 2.0 0.25 0.01 'outflow 1000000000000000000000 lim)
+                         ((r/Err _) t) ((r/Ok _) nil)))
+              (ok-parity
+                (match (h/plasma-mhd-step-1d u0 4 0.75 2.0 0.25 0.01 'outflow lim)
+                  ((r/Err _) nil)
+                  ((r/Ok s1)
+                   (match (h/plasma-mhd-step-1d (car s1) 4 0.75 2.0 0.25 0.01 'outflow lim)
+                     ((r/Err _) nil)
+                     ((r/Ok s2)
+                      (match (h/plasma-mhd-steps-1d u0 4 0.75 2.0 0.25 0.01 'outflow 2 lim)
+                        ((r/Err _) nil)
+                        ((r/Ok sb)
+                         (and (fx= (len sb) 28)
+                              (near? (lane sb 0) (lane (car s2) 0) 1.0e-15)
+                              (near? (lane sb 6) (lane (car s2) 6) 1.0e-15)
+                              (near? (lane sb 27) (lane (car s2) 27) 1.0e-15))))))))))
+         (and ok-zero ok-neg ok-wide ok-parity))))))
+
 ;; Show every individual witness on red and green; no early exit can conceal a failure behind another.
 (def main () -> str
   (match (o/plasma-particle 1.0 1.0 1.0)
@@ -189,10 +259,13 @@
             (o (subnormal-mhd?))
             (q (alternating-mhd-stack?))
             (xsp (extreme-speed-mhd?))
+            (rb (vay-batch-ok? p))
+            (ms (mhd-steps-ok?))
             (result (cat "tail=" (str a) " ion=" (str b) " neutral=" (str c) " electric=" (str e)
                       " scaled-u=" (str f) " scaled-B=" (str g) " cayley=" (str h) " subluminal=" (str i)
                       " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l)
                       " hi-gamma-vay=" (str m) " oblique-vay=" (str n) " mhd-subnormal=" (str o)
-                      " mhd-alt-stack=" (str q) " mhd-extreme-speed=" (str xsp))))
-       (if (and a b c e f g h i j k l m n o q xsp) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
+                      " mhd-alt-stack=" (str q) " mhd-extreme-speed=" (str xsp)
+                      " vay-batch=" (str rb) " mhd-steps=" (str ms))))
+       (if (and a b c e f g h i j k l m n o q xsp rb ms) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
          (cat "PLASMA_REVIEW_FAIL " result))))))
