@@ -516,7 +516,49 @@
     "    (print r)\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 14 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 14: R1 sinking/dedup-phi into `h.refine`-headed blocks & multi-inst `licm_pre0` countdown tagged-IV unboxing.
+(def- suite-r1-refine-uiv-src () -> str
+  (cat
+    "(def- sink-into-refine ((x any) (k i64) (flag bool)) -> i64\n"
+    "  (let* ((s1 (fx+ (fxshl k 2) 7))\n"
+    "         (s2 (fxand (fxxor s1 15) 255)))\n"
+    "    (if flag\n"
+    "      (if (vecp x)\n"
+    "        (fx+ (at x (fxand k 1)) (fx+ s1 s2))\n"
+    "        (if (pairp x) (fx+ (car x) s1) (fx- s2 3)))\n"
+    "      (if (stringp x) (fx+ (len x) s2) (fx+ s1 1)))))\n"
+    "(def- sink-refine-loop ((xs (vec any)) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((el (at xs i))\n"
+    "           (d1 (fx+ (fxshl i 1) 3))\n"
+    "           (d2 (fxand (fx+ d1 5) 63)))\n"
+    "      (if (pairp el)\n"
+    "        (sink-refine-loop xs (fx+ i 1) n (fx+ acc (fx+ (car el) (fx+ d1 d2))))\n"
+    "        (if (stringp el)\n"
+    "          (sink-refine-loop xs (fx+ i 1) n (fx+ acc (fx+ (len el) d2)))\n"
+    "          (sink-refine-loop xs (fx+ i 1) n (fx+ acc d1)))))))\n"
+    "(def- push-octal-loop ((sb !strbuf) (v i64) (shift i64)) -> !strbuf\n"
+    "  (if (fx< shift 0) sb\n"
+    "    (push-octal-loop (strbuf-push-byte! sb (fx+ 48 (fxand (fxshr v shift) 7))) v (fx- shift 3))))\n"
+    "(def- licm-down-mix ((v i64) (salt i64) (shift i64) (acc i64)) -> i64\n"
+    "  (if (fx< shift 0) acc\n"
+    "    (let* ((inv (fx- (fxshl (fxand salt 15) 2) 1))\n"
+    "           (dig (fxand (fxshr v shift) 7)))\n"
+    "      (licm-down-mix v salt (fx- shift 3) (fx+ (fx* acc 8) (fx+ dig inv))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((iv (vec 10 20))\n"
+    "         (r1 (fx+ (sink-into-refine iv 3 t)\n"
+    "                  (fx+ (sink-into-refine (cons 5 6) 4 t)\n"
+    "                       (fx+ (sink-into-refine \"abcd\" 5 nil) (sink-into-refine 9 6 nil)))))\n"
+    "         (xs (vec (cons 11 1) \"hello\" 0 (cons 22 2)))\n"
+    "         (r2 (sink-refine-loop xs 0 4 0))\n"
+    "         (o1 (strbuf-to-str (push-octal-loop (strbuf-new 32) 493 15)))\n"
+    "         (o2 (strbuf-to-str (push-octal-loop (strbuf-new 32) 4095 18)))\n"
+    "         (r3 (licm-down-mix 493 5 15 0)))\n"
+    "    (print (cat \"R1REF:\" (str r1) \":\" (str r2) \":\" o1 \":\" o2 \":\" (str r3)))\n"
+    "    0))\n"))
+
+;; Entry point: verify headroom splits and run all 15 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -540,8 +582,9 @@
              (fw (run-diff-suite alien tdir "wproof_ipa_partner" (suite-wproof-ipa-src) "WPIPA:125:107" t qemu node))
              (fu (run-diff-suite alien tdir "u64_div_arena" (suite-u64-arena-src) "U64AR:14:2:1844674407370955161:5" t qemu node))
              (fc2 (run-diff-suite alien tdir "clo_remslot" (suite-clo-remslot-src) "360" t qemu node))
+             (fr (run-diff-suite alien tdir "r1_refine_uiv" (suite-r1-refine-uiv-src) "R1REF:151:89:000755:0007777:712024" t qemu node))
              (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd))))
-                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu fc2)))))))))))
+                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 fr))))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
