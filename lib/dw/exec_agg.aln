@@ -1410,52 +1410,37 @@
                (_ (vec 0 0 nil nil)))))
           (_ (vec 0 0 nil nil))))))
 
-  ;; Positive-only PerfectHashAggregate tight inner loop (6 params in GPRs, zero seen u8-vec writes!).
-  (def- q3-dense-row0-pos ((ctx Q3DenseCtx) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                           (sums !f64-vec)) -> f64-vec
-    (if (fx>= i n)
-      (q3-dense-chunks-pos (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                           (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                           (q3densectx-key-c ctx) (q3densectx-amt-c ctx) 0 sums)
+  ;; Positive-only PerfectHashAggregate tight inner loop for base-k == 0 (returns !f64-vec, 0 mutual recursion!).
+  (def- q3-dense-row0-pos ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= i n) sums
       (let* ((idx (i64-vec-ref ks i))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
-        (q3-dense-row0-pos ctx ks vs (fx+ i 1) n s1))))
+        (q3-dense-row0-pos ks vs (fx+ i 1) n s1))))
 
-  ;; Positive-only PerfectHashAggregate tight inner loop for arbitrary base-k (zero seen writes!).
-  (def- q3-dense-row-pos ((ctx Q3DenseCtx) (base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
-                          (sums !f64-vec)) -> f64-vec
-    (if (fx>= i n)
-      (q3-dense-chunks-pos (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                           (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                           (q3densectx-key-c ctx) (q3densectx-amt-c ctx) base-k sums)
+  ;; Positive-only PerfectHashAggregate tight inner loop for arbitrary base-k (returns !f64-vec, 0 mutual recursion!).
+  (def- q3-dense-row-pos ((base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= i n) sums
       (let* ((idx (fx- (i64-vec-ref ks i) base-k))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i)))))
-        (q3-dense-row-pos ctx base-k ks vs (fx+ i 1) n s1))))
+        (q3-dense-row-pos base-k ks vs (fx+ i 1) n s1))))
 
-  ;; Chunk driver for positive-only PerfectHashAggregate across stripes.
-  (def- q3-dense-chunks-pos ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                             (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                             (key-c i64) (amt-c i64) (base-k i64)
-                             (sums !f64-vec)) -> f64-vec
-    (if (fx>= ci nc)
-      (q3-dense-stripes-pos stripes (fx+ si 1) ns key-c amt-c base-k sums)
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (ctx (make-q3densectx stripes si ns chs ci nc key-c amt-c)))
-        (if (fx= base-k 0)
-          (q3-dense-row0-pos ctx ks vs 0 (c/dwchunk-rows ch) sums)
-          (q3-dense-row-pos ctx base-k ks vs 0 (c/dwchunk-rows ch) sums)))))
-
-  ;; Stripe driver for positive-only PerfectHashAggregate.
+  ;; Unified self-tail stripe+chunk driver for positive-only PerfectHashAggregate (O(1) Wasm32 stack!).
   (def- q3-dense-stripes-pos ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                              (key-c i64) (amt-c i64) (base-k i64)
-                              (sums !f64-vec)) -> f64-vec
-    (if (fx>= si ns)
-      sums
-      (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
-        (q3-dense-chunks-pos stripes si ns chs 0 (pvec-len chs) key-c amt-c base-k sums))))
+                              (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                              (key-c i64) (amt-c i64) (base-k i64) (sums !f64-vec)) -> f64-vec
+    (cond
+      ((fx< ci nc)
+       (let* ((ch (pvec-ref chs ci)) (cols (c/dwchunk-cols ch))
+              (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+              (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+              ((s1 !f64-vec) (if (fx= base-k 0)
+                               (q3-dense-row0-pos ks vs 0 (c/dwchunk-rows ch) sums)
+                               (q3-dense-row-pos base-k ks vs 0 (c/dwchunk-rows ch) sums))))
+         (q3-dense-stripes-pos stripes si ns chs (fx+ ci 1) nc key-c amt-c base-k s1)))
+      ((fx>= si ns) sums)
+      (t
+       (let ((nchs (c/dwstripe-chunks (pvec-ref stripes si))))
+         (q3-dense-stripes-pos stripes (fx+ si 1) ns nchs 0 (pvec-len nchs) key-c amt-c base-k sums)))))
 
   ;; Compact context for Q3 PerfectHashAggregate inner loop (8 params in GPRs, zero hashing, zero spills!).
   (struct Q3DenseCtx
@@ -1468,54 +1453,70 @@
     (key-c i64)
     (amt-c i64))
 
-  ;; PerfectHashAggregate tight inner loop (8 register-resident params; base-k == 0 skips even the subtraction!).
+  ;; Self-tail leaf finding next chunk (si, chs, ci, nc) across stripes for Q3 PerfectHashAggregate (O(1) stack).
+  (def- q3-next-chunk ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
+                       (chs (pvec c/DwChunk)) (ci i64) (nc i64)) -> (? (tuple i64 (pvec c/DwChunk) i64 i64))
+    (cond
+      ((fx< ci nc) (vec si chs ci nc))
+      ((fx>= si ns) nil)
+      (t (let ((nchs (c/dwstripe-chunks (pvec-ref stripes si))))
+           (q3-next-chunk stripes (fx+ si 1) ns nchs 0 (pvec-len nchs))))))
+
+  ;; PerfectHashAggregate tight inner loop (base-k == 0, self-tail across all chunks & stripes -> O(1) Wasm32 stack!).
   (def- q3-dense-row0 ((ctx Q3DenseCtx) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                       (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= i n)
-      (q3-dense-chunks (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                       (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                       (q3densectx-key-c ctx) (q3densectx-amt-c ctx) 0 sums seen)
+      (let ((nx (q3-next-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
+                               (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx))))
+        (if (null nx)
+          (cons sums seen)
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (kc (q3densectx-key-c ctx)) (ac (q3densectx-amt-c ctx))
+                 (nks (match (pvec-ref cols kc) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                 (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
+            (q3-dense-row0 (make-q3densectx (q3densectx-stripes ctx) si1 (q3densectx-ns ctx) chs1 ci1 nc1 kc ac)
+                           nks nvs 0 (c/dwchunk-rows ch) sums seen))))
       (let* ((idx (i64-vec-ref ks i))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
              ((u1 !u8-vec) (u8-vec-set seen idx 1)))
         (q3-dense-row0 ctx ks vs (fx+ i 1) n s1 u1))))
 
-  ;; PerfectHashAggregate tight inner loop for arbitrary base-k (idx = k - base-k).
+  ;; PerfectHashAggregate tight inner loop for arbitrary base-k (self-tail across all chunks & stripes -> O(1) stack!).
   (def- q3-dense-row ((ctx Q3DenseCtx) (base-k i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64)
                      (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
     (if (fx>= i n)
-      (q3-dense-chunks (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
-                       (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx)
-                       (q3densectx-key-c ctx) (q3densectx-amt-c ctx) base-k sums seen)
+      (let ((nx (q3-next-chunk (q3densectx-stripes ctx) (q3densectx-si ctx) (q3densectx-ns ctx)
+                               (q3densectx-chs ctx) (fx+ (q3densectx-ci ctx) 1) (q3densectx-nc ctx))))
+        (if (null nx)
+          (cons sums seen)
+          (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
+                 (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+                 (kc (q3densectx-key-c ctx)) (ac (q3densectx-amt-c ctx))
+                 (nks (match (pvec-ref cols kc) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+                 (nvs (match (pvec-ref cols ac) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0)))))
+            (q3-dense-row (make-q3densectx (q3densectx-stripes ctx) si1 (q3densectx-ns ctx) chs1 ci1 nc1 kc ac)
+                          base-k nks nvs 0 (c/dwchunk-rows ch) sums seen))))
       (let* ((idx (fx- (i64-vec-ref ks i) base-k))
              ((s1 !f64-vec) (f64-vec-set sums idx (f64+ (f64-vec-ref sums idx) (f64-vec-ref vs i))))
              ((u1 !u8-vec) (u8-vec-set seen idx 1)))
         (q3-dense-row ctx base-k ks vs (fx+ i 1) n s1 u1))))
 
-  ;; Chunk driver for PerfectHashAggregate across stripes.
-  (def- q3-dense-chunks ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
-                         (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                         (key-c i64) (amt-c i64) (base-k i64)
-                         (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx>= ci nc)
-      (q3-dense-stripes stripes (fx+ si 1) ns key-c amt-c base-k sums seen)
-      (let* ((ch (pvec-ref chs ci))
-             (cols (c/dwchunk-cols ch))
-             (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
-             (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
-             (ctx (make-q3densectx stripes si ns chs ci nc key-c amt-c)))
-        (if (fx= base-k 0)
-          (q3-dense-row0 ctx ks vs 0 (c/dwchunk-rows ch) sums seen)
-          (q3-dense-row ctx base-k ks vs 0 (c/dwchunk-rows ch) sums seen)))))
-
-  ;; Stripe driver for PerfectHashAggregate.
+  ;; One-shot stripe entry for PerfectHashAggregate (0 mutual recursion -> O(1) Wasm32 stack!).
   (def- q3-dense-stripes ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
                           (key-c i64) (amt-c i64) (base-k i64)
                           (sums !f64-vec) (seen !u8-vec)) -> (pair f64-vec u8-vec)
-    (if (fx>= si ns)
-      (cons sums seen)
-      (let ((chs (c/dwstripe-chunks (pvec-ref stripes si))))
-        (q3-dense-chunks stripes si ns chs 0 (pvec-len chs) key-c amt-c base-k sums seen))))
+    (let ((nx (q3-next-chunk stripes si ns (pvec-empty) 0 0)))
+      (if (null nx)
+        (cons sums seen)
+        (let* ((si1 (vec-ref nx 0)) (chs1 (vec-ref nx 1)) (ci1 (vec-ref nx 2)) (nc1 (vec-ref nx 3))
+               (ch (pvec-ref chs1 ci1)) (cols (c/dwchunk-cols ch))
+               (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
+               (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
+               (ctx (make-q3densectx stripes si1 ns chs1 ci1 nc1 key-c amt-c)))
+          (if (fx= base-k 0)
+            (q3-dense-row0 ctx ks vs 0 (c/dwchunk-rows ch) sums seen)
+            (q3-dense-row ctx base-k ks vs 0 (c/dwchunk-rows ch) sums seen))))))
 
   ;; Execute Q3 high-card GROUP BY i64-key -> SUM(f64) + deterministic Top-K (rev DESC, key ASC).
   ;; 3-tier adaptive executor:
@@ -1536,7 +1537,7 @@
         ((and (vec-ref bnds 2) (vec-ref bnds 3))
          (let* ((mn (vec-ref bnds 0))
                 (span (fx+ (fx- (vec-ref bnds 1) mn) 1))
-                (sums (q3-dense-stripes-pos stripes 0 ns key-c amt-c mn (s/dw-make-f64-vec-mut span 0.0)))
+                (sums (q3-dense-stripes-pos stripes 0 ns (pvec-empty) 0 0 key-c amt-c mn (s/dw-make-f64-vec-mut span 0.0)))
                 (kl (if (fx> k span) span k)))
            (if (or (fx<= k 0) (fx<= span 0))
              nil

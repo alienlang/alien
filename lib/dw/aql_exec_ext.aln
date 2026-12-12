@@ -123,24 +123,26 @@
     (has-null bool)
     (bits i64-vec))
 
-  (def- scan-minmax-col-ch ((chs (pvec c/DwChunk)) (rk i64) (ci i64) (nc i64)
-                            (mn i64) (mx i64) (seen i64) (hn bool)) -> (tuple i64 i64 i64 bool)
-    (if (fx>= ci nc) (vec mn mx seen hn)
-      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (col (pvec-ref (c/dwchunk-cols ch) rk)))
-        (scan-minmax-col-rows chs rk ci nc col 0 nr mn mx seen hn))))
-
-  (def- scan-minmax-col-rows ((chs (pvec c/DwChunk)) (rk i64) (ci i64) (nc i64)
-                              (col c/DwColChunk) (r i64) (nr i64)
+  ;; Scan integer key bounds across one column chunk (self-tail leaf, zero mutual recursion -> O(1) Wasm32 stack).
+  (def- scan-minmax-col-rows ((col c/DwColChunk) (r i64) (nr i64)
                               (mn i64) (mx i64) (seen i64) (hn bool)) -> (tuple i64 i64 i64 bool)
     (cond
-      ((fx>= r nr) (scan-minmax-col-ch chs rk (fx+ ci 1) nc mn mx seen hn))
+      ((fx>= r nr) (vec mn mx seen hn))
       ((not (c/dw-valid-get (c/dw-col-valid col) r))
-       (scan-minmax-col-rows chs rk ci nc col (fx+ r 1) nr mn mx seen t))
+       (scan-minmax-col-rows col (fx+ r 1) nr mn mx seen t))
       (t
        (let* ((k (c/dw-col-i64-at col r))
               (mn1 (if (or (fx= seen 0) (fx< k mn)) k mn))
               (mx1 (if (or (fx= seen 0) (fx> k mx)) k mx)))
-         (scan-minmax-col-rows chs rk ci nc col (fx+ r 1) nr mn1 mx1 (fx+ seen 1) hn)))))
+         (scan-minmax-col-rows col (fx+ r 1) nr mn1 mx1 (fx+ seen 1) hn)))))
+
+  ;; Scan integer key bounds across chunks [ci..nc) (pure self-tail loop, O(1) Wasm32 stack).
+  (def- scan-minmax-col-ch ((chs (pvec c/DwChunk)) (rk i64) (ci i64) (nc i64)
+                            (mn i64) (mx i64) (seen i64) (hn bool)) -> (tuple i64 i64 i64 bool)
+    (if (fx>= ci nc) (vec mn mx seen hn)
+      (let* ((ch (pvec-ref chs ci)) (nr (c/dwchunk-rows ch)) (col (pvec-ref (c/dwchunk-cols ch) rk))
+             (res (scan-minmax-col-rows col 0 nr mn mx seen hn)))
+        (scan-minmax-col-ch chs rk (fx+ ci 1) nc (vec-ref res 0) (vec-ref res 1) (vec-ref res 2) (vec-ref res 3)))))
 
   (def- stripe-key-bounds ((sts (pvec c/DwStripe)) (rk i64) (si i64) (ns i64)
                            (mn i64) (mx i64) (seen i64) (hn bool)) -> (tuple i64 i64 i64 bool)

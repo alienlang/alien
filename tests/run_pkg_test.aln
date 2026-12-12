@@ -2535,7 +2535,7 @@
 ;; Build tests/dw/dw_r60_regress_test.aln for AArch64 -O2 and run it under qemu-aarch64 when available.
 (def run-dw-r60-a64 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (run-dw-a64 repo-dir alien tmp-dir "dw_r60" "tests/dw/dw_r60_regress_test.aln"
-    "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" tally))
+    "ALIEN-DW R60 REGRESSION SUITE: 13 / 13 PASS" tally))
 
 ;; Return the last non-empty trimmed line of `lines`, or "".
 (def- last-nonempty-trimmed ((lines (list str)) (last str)) -> str
@@ -2619,7 +2619,7 @@
       (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "dw_r87" "tests/dw/dw_r87_multimodal_regress_test.aln")
     (run-modes repo-dir alien "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln"
-      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" (all-modes))
+      (list "--strict-types") "ALIEN-DW R60 REGRESSION SUITE: 13 / 13 PASS" (all-modes))
     (run-dw-r60-a64 repo-dir alien tmp-dir)
     (run-modes repo-dir alien "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln"
       (list "--strict-types" "--caps" "none") "DW_W6D_R56_OK ALL_TESTS_PASSED" (all-modes))
