@@ -612,6 +612,19 @@
                (snappy-fast-tail s (fx+ at k) end (strbuf-push-slice! out s at (fx+ at k)) (fx+ o k) n))))
           (t (strbuf-new 0))))))
 
+  ;; Coalesce consecutive kind-1 Snappy copies with identical distance d into a single strbuf-push-backref!.
+  (def- snappy-k1-run ((s str) (p i64) (lim4 i64) (d i64) (tot-k i64) (rem i64)) -> (values i64 i64)
+    (if (fx> p lim4)
+      (values p tot-k)
+      (let* ((w (bytes-u32-at s p)) (tag (fxand w 255)))
+        (if (and (fx= (fxand tag 3) 1)
+                 (fx= (fxor (fxshl (fxand tag 224) 3) (fxand (fxshr w 8) 255)) d))
+          (let ((k (fx+ 4 (fxand (fxshr tag 2) 7))))
+            (if (fx<= k (fx- rem tot-k))
+              (snappy-k1-run s (fx+ p 2) lim4 d (fx+ tot-k k) rem)
+              (values p tot-k)))
+          (values p tot-k)))))
+
   ;; Run-coalescing raw Snappy interior decoder (kind-2 first for Parquet PLAIN pages; falls back on kind 3 / error).
   (def- snappy-fast-replay ((s str) (p i64) (end i64) (lim4 i64) (out !strbuf) (o i64) (n i64)) -> !strbuf
     (if (fx> p lim4)
@@ -622,20 +635,27 @@
            (let ((k (fx+ 1 (fxshr tag 2))) (d (fxand (fxshr w 8) 65535)) (rem (fx- n o)))
              (if (or (fx= d 0) (fx> d o) (fx> k rem)) (strbuf-new 0)
                (let ((p1 (fx+ p 3)))
-                 (if (and (fx<= p1 lim4) (fx= (fxand (bytes-u32-at s p1) 3) 2)
-                          (fx= (fxand (fxshr (bytes-u32-at s p1) 8) 65535) d))
-                   (bind ((p2 i64) (tk i64)) (snappy-k2-run s p1 lim4 d (fxor 254 (fxshl d 8)) k rem)
-                     (snappy-fast-replay s p2 end lim4 (strbuf-push-backref! out d tk) (fx+ o tk) n))
-                   (let (((o2 !strbuf)
-                          (if (and (fx> k 32) (fx>= d 16))
-                            (strbuf-push-backref! (strbuf-push-backref! out d 32) d (fx- k 32))
-                            (strbuf-push-backref! out d k))))
-                     (snappy-fast-replay s p1 end lim4 o2 (fx+ o k) n)))))))
+                 (if (fx<= p1 lim4)
+                   (let ((w1 (bytes-u32-at s p1)))
+                     (if (and (fx= (fxand w1 3) 2) (fx= (fxand (fxshr w1 8) 65535) d))
+                       (bind ((p2 i64) (tk i64)) (snappy-k2-run s p1 lim4 d (fxor 254 (fxshl d 8)) k rem)
+                         (snappy-fast-replay s p2 end lim4 (strbuf-push-backref! out d tk) (fx+ o tk) n))
+                       (let (((o2 !strbuf)
+                              (if (and (fx> k 32) (fx>= d 16))
+                                (strbuf-push-backref! (strbuf-push-backref! out d 32) d (fx- k 32))
+                                (strbuf-push-backref! out d k))))
+                         (snappy-fast-replay s p1 end lim4 o2 (fx+ o k) n))))
+                   (snappy-fast-replay s p1 end lim4 (strbuf-push-backref! out d k) (fx+ o k) n))))))
           ((fx= kind 1)
            (let ((k (fx+ 4 (fxand (fxshr tag 2) 7)))
-                 (d (fxor (fxshl (fxand tag 224) 3) (fxand (fxshr w 8) 255))))
-             (if (or (fx= d 0) (fx> d o) (fx> k (fx- n o))) (strbuf-new 0)
-               (snappy-fast-replay s (fx+ p 2) end lim4 (strbuf-push-backref! out d k) (fx+ o k) n))))
+                 (d (fxor (fxshl (fxand tag 224) 3) (fxand (fxshr w 8) 255)))
+                 (rem (fx- n o)))
+             (if (or (fx= d 0) (fx> d o) (fx> k rem)) (strbuf-new 0)
+               (let ((p1 (fx+ p 2)))
+                 (if (fx<= p1 lim4)
+                   (bind ((p2 i64) (tk i64)) (snappy-k1-run s p1 lim4 d k rem)
+                     (snappy-fast-replay s p2 end lim4 (strbuf-push-backref! out d tk) (fx+ o tk) n))
+                   (snappy-fast-replay s p1 end lim4 (strbuf-push-backref! out d k) (fx+ o k) n))))))
           ((fx= kind 0)
            (if (fx< tag 240)
              (let ((at (fx+ p 1)) (k (fx+ (fxshr tag 2) 1)))
@@ -752,6 +772,21 @@
            (fx+ d0 dl)
            -1)))
       (t -1)))
+
+  ;; Validate and skip one V1 PLAIN data page without decompressing it (0 Snappy work on non-matching boundary pages!).
+  ;; Returns (next-pos, raw) when header is valid and nv == expect-nv, or (-1, 0) to fall back.
+  (def- skip-one-plain-page ((raw-s str) (pos i64) (end i64) (ldef i64) (elem-sz i64) (expect-nv i64) (rem-raw i64))
+                            -> (values i64 i64)
+    (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
+      (parse-ph1 raw-s pos end 0 -1 -1 -1 -1 -1 -1 nil)
+      (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0))
+              (not (fx= nv expect-nv)) (and (fx= ldef 1) (not (fx= de 3)))
+              (fx< csz 0) (fx> csz (fx- end q)))
+        (values -1 0)
+        (let* ((data-sz (fx* nv elem-sz)) (max-raw (fx+ data-sz (fx+ 20 nv))))
+          (if (or (fx< raw data-sz) (fx> raw max-raw) (fx> raw rem-raw))
+            (values -1 0)
+            (values (fx+ q csz) raw))))))
 
   ;; Parse, inflate, and validate one V1 PLAIN non-null data page at `raw-s[pos..end)`.
   ;; Returns (next-pos, nv, raw, buf, vstart, stop) on success, or (-1, 0, 0, nil, 0, 0) on any violation.
@@ -1219,29 +1254,30 @@
       nil
       (stream-glob-m1m-lp rows 0 lo0 hi0 re ce 0 0 rd cd 0 0 rf cf 0 0 0.0 0)))
 
-  ;; Unfiltered Q6 inner loop over L2-hot page vectors (PQ3 interior RG, 100% BCE-elided, bit-exact, 10 args).
-  (def- q6-all-vec-lp ((vd f64-vec) (vq i32-vec) (ve f64-vec)
+  ;; Unfiltered Q6 inner loop reading extendedprice lazily from inflated page `be` ONLY on ~12% matching rows (0 f64-vec copy!).
+  (def- q6-all-vec-lp ((vd f64-vec) (vq i32-vec) (be str) (oe i64)
                        (dlo f64) (dhi f64) (qhi i64) (i i64) (n i64) (acc f64) (cnt i64)) -> (values f64 i64)
     (if (fx>= i n) (values acc cnt)
       (let ((d (f64-vec-ref vd i)))
         (if (and (or (f64> d dlo) (f64= d dlo)) (or (f64< d dhi) (f64= d dhi)) (fx<= (i32-vec-ref vq i) qhi))
-          (q6-all-vec-lp vd vq ve dlo dhi qhi (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref ve i) d)) (fx+ cnt 1))
-          (q6-all-vec-lp vd vq ve dlo dhi qhi (fx+ i 1) n acc cnt)))))
+          (q6-all-vec-lp vd vq be oe dlo dhi qhi (fx+ i 1) n
+                         (f64+ acc (f64* (bytes-f64-at be (fx+ oe (fxshl i 3))) d)) (fx+ cnt 1))
+          (q6-all-vec-lp vd vq be oe dlo dhi qhi (fx+ i 1) n acc cnt)))))
 
-  ;; Filtered Q6 inner loop over L2-hot page vectors (PQ3 boundary RG partial page, 100% BCE-elided).
-  (def- q6-filt-vec-lp ((vf i32-vec) (lo0 i64) (hi0 i64) (vd f64-vec) (vq i32-vec) (ve f64-vec)
+  ;; Filtered Q6 inner loop reading extendedprice lazily from inflated page `be` ONLY on matching rows.
+  (def- q6-filt-vec-lp ((vf i32-vec) (lo0 i64) (hi0 i64) (vd f64-vec) (vq i32-vec) (be str) (oe i64)
                         (dlo f64) (dhi f64) (qhi i64) (i i64) (n i64) (acc f64) (cnt i64)) -> (values f64 i64)
     (if (fx>= i n) (values acc cnt)
       (let ((v (i32-vec-ref vf i)))
         (if (or (fx< v lo0) (fx> v hi0))
-          (q6-filt-vec-lp vf lo0 hi0 vd vq ve dlo dhi qhi (fx+ i 1) n acc cnt)
+          (q6-filt-vec-lp vf lo0 hi0 vd vq be oe dlo dhi qhi (fx+ i 1) n acc cnt)
           (let ((d (f64-vec-ref vd i)))
             (if (and (or (f64> d dlo) (f64= d dlo)) (or (f64< d dhi) (f64= d dhi)) (fx<= (i32-vec-ref vq i) qhi))
-              (q6-filt-vec-lp vf lo0 hi0 vd vq ve dlo dhi qhi (fx+ i 1) n
-                              (f64+ acc (f64* (f64-vec-ref ve i) d)) (fx+ cnt 1))
-              (q6-filt-vec-lp vf lo0 hi0 vd vq ve dlo dhi qhi (fx+ i 1) n acc cnt)))))))
+              (q6-filt-vec-lp vf lo0 hi0 vd vq be oe dlo dhi qhi (fx+ i 1) n
+                              (f64+ acc (f64* (bytes-f64-at be (fx+ oe (fxshl i 3))) d)) (fx+ cnt 1))
+              (q6-filt-vec-lp vf lo0 hi0 vd vq be oe dlo dhi qhi (fx+ i 1) n acc cnt)))))))
 
-  ;; Lockstep page loop for `dw-pq-fast-stream-glob-q6-rg` (PQ3).
+  ;; Lockstep page loop for `dw-pq-fast-stream-glob-q6-rg` (PQ3): checks filter page FIRST to skip empty boundary pages!
   (def- stream-glob-q6-lp ((rows i64) (got i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (qhi i64)
                            (rd str) (cd m/Chunk) (pd i64) (cmd i64)
                            (rq str) (cq m/Chunk) (pq i64) (cmq i64)
@@ -1252,47 +1288,58 @@
       (if (and (fx= pd (len rd)) (fx= pq (len rq)) (fx= pe (len re)) (or (null rf) (fx= pf (len rf)))) (cons acc cnt) nil)
       (let ((rem (fx- rows got))
             (cap (s/DW-MAX-COL-UNCOMP)))
-        (bind ((npd i64) (nvd i64) (rwd i64) (bd (? str)) (od i64) (_d i64))
-          (inflate-one-plain-page rd pd (len rd) (m/chunk-codec cd) (m/leaf-def (m/chunk-leaf cd)) 8 rem (fx- cap cmd))
-          (if (or (fx< npd 0) (null bd)) nil
-            (bind ((npq i64) (nvq i64) (rwq i64) (bq (? str)) (oq i64) (_q i64))
-              (inflate-one-plain-page rq pq (len rq) (m/chunk-codec cq) (m/leaf-def (m/chunk-leaf cq)) 4 rem (fx- cap cmq))
-              (if (or (fx< npq 0) (null bq) (not (fx= nvq nvd))) nil
-                (bind ((npe i64) (nve i64) (rwe i64) (be (? str)) (oe i64) (_e i64))
-                  (inflate-one-plain-page re pe (len re) (m/chunk-codec ce) (m/leaf-def (m/chunk-leaf ce)) 8 rem (fx- cap cme))
-                  (cond
-                    ((or (fx< npe 0) (null be) (not (fx= nve nvd))) nil)
-                    ((or (null rf) (null cf))
-                     (bind ((acc2 f64) (cnt2 i64))
-                       (q6-all-vec-lp (bytes-to-f64-vec bd od nvd) (bytes-to-i32-vec bq oq nvd)
-                                      (bytes-to-f64-vec be oe nvd) dlo dhi qhi 0 nvd acc cnt)
-                       (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
-                                          rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf pf cmf acc2 cnt2)))
-                    (t
-                     (bind ((npf i64) (nvf i64) (rwf i64) (bf (? str)) (of i64) (_f i64))
-                       (inflate-one-plain-page rf pf (len rf) (m/chunk-codec cf) (m/leaf-def (m/chunk-leaf cf)) 4 rem (fx- cap cmf))
-                       (if (or (fx< npf 0) (null bf) (not (fx= nvf nvd))) nil
-                         (let* ((vf (bytes-to-i32-vec bf of nvd))
-                                (fst (i32v-rng-status vf nvd lo0 hi0)))
-                           (cond
-                             ((fx= fst 0)
-                              (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
-                                                 rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe)
-                                                 rf cf npf (fx+ cmf rwf) acc cnt))
-                             ((fx= fst 2)
-                              (bind ((acc2 f64) (cnt2 i64))
-                                (q6-all-vec-lp (bytes-to-f64-vec bd od nvd) (bytes-to-i32-vec bq oq nvd)
-                                               (bytes-to-f64-vec be oe nvd) dlo dhi qhi 0 nvd acc cnt)
-                                (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
-                                                   rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe)
-                                                   rf cf npf (fx+ cmf rwf) acc2 cnt2)))
-                             (t
-                              (bind ((acc2 f64) (cnt2 i64))
-                                (q6-filt-vec-lp vf lo0 hi0 (bytes-to-f64-vec bd od nvd) (bytes-to-i32-vec bq oq nvd)
-                                                (bytes-to-f64-vec be oe nvd) dlo dhi qhi 0 nvd acc cnt)
-                                (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
-                                                   rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe)
-                                                   rf cf npf (fx+ cmf rwf) acc2 cnt2)))))))))))))))))
+        (if (and (not (null rf)) (not (null cf)))
+          (bind ((npf i64) (nvf i64) (rwf i64) (bf (? str)) (of i64) (_f i64))
+            (inflate-one-plain-page rf pf (len rf) (m/chunk-codec cf) (m/leaf-def (m/chunk-leaf cf)) 4 rem (fx- cap cmf))
+            (if (or (fx< npf 0) (null bf))
+              nil
+              (let* ((vf (bytes-to-i32-vec bf of nvf))
+                     (fst (i32v-rng-status vf nvf lo0 hi0)))
+                (if (fx= fst 0)
+                  (bind ((npd i64) (rwd i64)) (skip-one-plain-page rd pd (len rd) (m/leaf-def (m/chunk-leaf cd)) 8 nvf (fx- cap cmd))
+                    (if (fx< npd 0) nil
+                      (bind ((npq i64) (rwq i64)) (skip-one-plain-page rq pq (len rq) (m/leaf-def (m/chunk-leaf cq)) 4 nvf (fx- cap cmq))
+                        (if (fx< npq 0) nil
+                          (bind ((npe i64) (rwe i64)) (skip-one-plain-page re pe (len re) (m/leaf-def (m/chunk-leaf ce)) 8 nvf (fx- cap cme))
+                            (if (fx< npe 0) nil
+                              (stream-glob-q6-lp rows (fx+ got nvf) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
+                                                 rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf npf (fx+ cmf rwf) acc cnt)))))))
+                  (bind ((npd i64) (nvd i64) (rwd i64) (bd (? str)) (od i64) (_d i64))
+                    (inflate-one-plain-page rd pd (len rd) (m/chunk-codec cd) (m/leaf-def (m/chunk-leaf cd)) 8 rem (fx- cap cmd))
+                    (if (or (fx< npd 0) (null bd) (not (fx= nvd nvf)))
+                      nil
+                      (bind ((npq i64) (nvq i64) (rwq i64) (bq (? str)) (oq i64) (_q i64))
+                        (inflate-one-plain-page rq pq (len rq) (m/chunk-codec cq) (m/leaf-def (m/chunk-leaf cq)) 4 rem (fx- cap cmq))
+                        (if (or (fx< npq 0) (null bq) (not (fx= nvq nvf)))
+                          nil
+                          (bind ((npe i64) (nve i64) (rwe i64) (be (? str)) (oe i64) (_e i64))
+                            (inflate-one-plain-page re pe (len re) (m/chunk-codec ce) (m/leaf-def (m/chunk-leaf ce)) 8 rem (fx- cap cme))
+                            (cond
+                              ((or (fx< npe 0) (null be) (not (fx= nve nvf)))
+                               nil)
+                              ((fx= fst 2)
+                               (bind ((acc2 f64) (cnt2 i64))
+                                 (q6-all-vec-lp (bytes-to-f64-vec bd od nvf) (bytes-to-i32-vec bq oq nvf) be oe dlo dhi qhi 0 nvf acc cnt)
+                                 (stream-glob-q6-lp rows (fx+ got nvf) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
+                                                    rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf npf (fx+ cmf rwf) acc2 cnt2)))
+                              (t
+                               (bind ((acc2 f64) (cnt2 i64))
+                                 (q6-filt-vec-lp vf lo0 hi0 (bytes-to-f64-vec bd od nvf) (bytes-to-i32-vec bq oq nvf) be oe dlo dhi qhi 0 nvf acc cnt)
+                                 (stream-glob-q6-lp rows (fx+ got nvf) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
+                                                    rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf npf (fx+ cmf rwf) acc2 cnt2)))))))))))))
+          (bind ((npd i64) (nvd i64) (rwd i64) (bd (? str)) (od i64) (_d i64))
+            (inflate-one-plain-page rd pd (len rd) (m/chunk-codec cd) (m/leaf-def (m/chunk-leaf cd)) 8 rem (fx- cap cmd))
+            (if (or (fx< npd 0) (null bd)) nil
+              (bind ((npq i64) (nvq i64) (rwq i64) (bq (? str)) (oq i64) (_q i64))
+                (inflate-one-plain-page rq pq (len rq) (m/chunk-codec cq) (m/leaf-def (m/chunk-leaf cq)) 4 rem (fx- cap cmq))
+                (if (or (fx< npq 0) (null bq) (not (fx= nvq nvd))) nil
+                  (bind ((npe i64) (nve i64) (rwe i64) (be (? str)) (oe i64) (_e i64))
+                    (inflate-one-plain-page re pe (len re) (m/chunk-codec ce) (m/leaf-def (m/chunk-leaf ce)) 8 rem (fx- cap cme))
+                    (if (or (fx< npe 0) (null be) (not (fx= nve nvd))) nil
+                      (bind ((acc2 f64) (cnt2 i64))
+                        (q6-all-vec-lp (bytes-to-f64-vec bd od nvd) (bytes-to-i32-vec bq oq nvd) be oe dlo dhi qhi 0 nvd acc cnt)
+                        (stream-glob-q6-lp rows (fx+ got nvd) lo0 hi0 dlo dhi qhi rd cd npd (fx+ cmd rwd)
+                                           rq cq npq (fx+ cmq rwq) re ce npe (fx+ cme rwe) rf cf pf cmf acc2 cnt2))))))))))))
 
   ;; Zero-copy lockstep page-streaming Q6 RG evaluator (PQ3).
   (def dw-pq-fast-stream-glob-q6-rg ((rows i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (qhi i64)
