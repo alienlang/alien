@@ -1115,9 +1115,10 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Inline 32-bit SWAR big-endian refill for progressive AC scans (r12=bb, r13=bc, rbx=src, rbp=src_safe_end).
+;; Caps r13 <= 60 (fast <= 59, slow <= 60) so bb < 2^60 always fits lossless in Alien's 61-bit signed fixnum!
 (def- xa-r5p-ac-refill (acc lbl-ok lbl-sl lbl-lp lbl-ff lbl-dn)
   (xa-asm acc
-    (cmp-ri 13 31) (jcc "ae" lbl-ok)
+    (cmp-ri 13 28) (jcc "ae" lbl-ok)
     (cmp-rr 3 5) (jcc "a" lbl-sl)
     (mov-rm32 0 3 0) (bswap32 0)
     (mov-rr 6 0) (mov-ri 11 -1) (shl-ri 11 32) (shr-ri 11 32) (xor-rr 6 11)
@@ -1127,7 +1128,7 @@
     (label lbl-sl)
     (mov-rm 2 4 40)
     (label lbl-lp)
-    (cmp-ri 13 56) (jcc "a" lbl-dn)
+    (cmp-ri 13 52) (jcc "a" lbl-dn)
     (cmp-rr 3 2) (jcc "ae" lbl-dn)
     (movzx-rm8 0 3 0) (add-ri 3 1)
     (cmp-ri 0 255) (jcc "ne" lbl-ff)
@@ -1140,61 +1141,72 @@
     (label lbl-ok)))
 
 ;; Inline 10-bit fast + 1..16-bit canonical slow AC Huffman decode from r15 ([0..4095]=10b fast, [4096..]=slow).
-;; Returns sym (0..255) in rax(0), consumes bits from (r12, r13); jumps to Lr5jp_rb on error/EOF.
-(def- xa-r5p-ac-huff (acc pfx)
+;; Returns sym (0..255) in rax(0), consumes bits from (r12, r13); jumps to lbl-rb on error/EOF.
+(def- xa-r5p-ac-huff (acc pfx lbl-rb)
   (let* ((a0 (xa-r5p-ac-refill acc (cat pfx "_ok") (cat pfx "_sl") (cat pfx "_lp") (cat pfx "_ff") (cat pfx "_dn")))
          (a1 (xa-asm a0
                (cmp-ri 13 10) (jcc "b" (cat pfx "_sw"))
                (mov-rr 1 13) (sub-ri 1 10) (mov-rr 0 12) (shr-rcl 0) (and-ri 0 1023)
                (shl-ri 0 2) (add-rr 0 15) (mov-rm32 0 0 0)
                (cmp-ri 0 0) (jcc "e" (cat pfx "_sw"))
-               (mov-rr 1 0) (and-ri 1 31) (cmp-rr 1 13) (jcc "a" "Lr5jp_rb")
+               (mov-rr 1 0) (and-ri 1 31) (cmp-rr 1 13) (jcc "a" lbl-rb)
                (sub-rr 13 1) (shr-ri 0 6) (jmp (cat pfx "_gt"))
                (label (cat pfx "_sw"))
                (mov-ri 6 1)
                (label (cat pfx "_sp"))
-               (cmp-ri 6 16) (jcc "a" "Lr5jp_rb")
-               (cmp-rr 6 13) (jcc "a" "Lr5jp_rb")
+               (cmp-ri 6 16) (jcc "a" lbl-rb)
+               (cmp-rr 6 13) (jcc "a" lbl-rb)
                (mov-rr 1 13) (sub-rr 1 6) (mov-rr 0 12) (shr-rcl 0)
                (mov-rr 1 6) (mov-ri 2 1) (shl-rcl 2) (sub-ri 2 1) (and-rr 0 2)
                (mov-rr 2 6) (sub-ri 2 1) (shl-ri 2 2) (add-rr 2 15) (mov-rm32 11 2 4096) (movsx-rr 32 11 11)
                (cmp-rr 0 11) (jcc "ge" (cat pfx "_sn"))
                (sub-rr 13 6)
                (mov-rm32 11 2 4160) (movsx-rr 32 11 11) (add-rr 0 11)
-               (cmp-ri 0 0) (jcc "l" "Lr5jp_rb") (cmp-ri 0 255) (jcc "a" "Lr5jp_rb")
+               (cmp-ri 0 0) (jcc "l" lbl-rb) (cmp-ri 0 255) (jcc "a" lbl-rb)
                (add-rr 0 15) (movzx-rm8 0 0 4224) (jmp (cat pfx "_gt"))
                (label (cat pfx "_sn")) (add-ri 6 1) (jmp (cat pfx "_sp"))
                (label (cat pfx "_gt")))))
     a1))
 
+;; Save 128B block snapshot from [r7+0..127] into [rsp+192..319] for exact atomic rollback on EOF/marker/error.
+(def- xa-r5p-snap-blk (acc)
+  (xa-asm acc
+    (movdqu-xm 0 7 0) (movdqu-xm 1 7 16) (movdqu-xm 2 7 32) (movdqu-xm 3 7 48)
+    (movdqu-mx 4 192 0) (movdqu-mx 4 208 1) (movdqu-mx 4 224 2) (movdqu-mx 4 240 3)
+    (movdqu-xm 0 7 64) (movdqu-xm 1 7 80) (movdqu-xm 2 7 96) (movdqu-xm 3 7 112)
+    (movdqu-mx 4 256 0) (movdqu-mx 4 272 1) (movdqu-mx 4 288 2) (movdqu-mx 4 304 3)))
+
 ;; Emit Progressive AC First (ah==0) block body: r7(rdi)=bptr, r14=eb, [rsp+48]=ss, [rsp+56]=se, [rsp+64]=al.
 (def- xa-r5p-ac-first-onto (acc)
-  (let* ((a0 (xa-asm acc
+  (let* ((a0 (xa-asm (xa-r5p-snap-blk (xa-asm acc
                (label "Lr5jp_f0")
                (cmp-ri 14 0) (jcc "le" "Lr5jp_f0_go")
                (sub-ri 14 1) (jmp "Lr5jp_next")
-               (label "Lr5jp_f0_go")
+               (label "Lr5jp_f0_go")))
                (mov-rm 8 4 48)
                (label "Lr5jp_f0_lp")
                (mov-rm 0 4 56) (cmp-rr 8 0) (jcc "g" "Lr5jp_next")))
-         (a1 (xa-r5p-ac-huff a0 "Lr5jpf"))
-         (a2 (xa-asm a1
-               (mov-rr 9 0) (and-ri 9 15) (shr-ri 0 4)
-               (cmp-ri 9 0) (jcc "ne" "Lr5jp_f0_nz")
-               ;; sz == 0: r==15 => ZRL (k+=16, must stay <= se); r<15 => EOBn!
-               (cmp-ri 0 15) (jcc "ne" "Lr5jp_f0_eb")
-               (add-ri 8 16) (mov-rm 6 4 56) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb") (jmp "Lr5jp_f0_lp")
-               (label "Lr5jp_f0_eb")
-               (cmp-ri 0 0) (jcc "e" "Lr5jp_next")
-               (cmp-rr 0 13) (jcc "a" "Lr5jp_rb")
-               (sub-rr 13 0) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6)
-               (mov-rr 1 0) (mov-ri 11 1) (shl-rcl 11) (mov-rr 14 11) (sub-ri 11 1) (and-rr 6 11)
+         (a1 (xa-r5p-ac-huff a0 "Lr5jpf" "Lr5jp_rb_r"))
+         (a2a (xa-asm a1
+                (mov-rr 9 0) (and-ri 9 15) (shr-ri 0 4)
+                (cmp-ri 9 0) (jcc "ne" "Lr5jp_f0_nz")
+                ;; sz == 0: r==15 => ZRL (k+=16, must stay <= se); r<15 => EOBn!
+                (cmp-ri 0 15) (jcc "ne" "Lr5jp_f0_eb")
+                (add-ri 8 16) (mov-rm 6 4 56) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb_r") (jmp "Lr5jp_f0_lp")
+                (label "Lr5jp_f0_eb")
+                (cmp-ri 0 0) (jcc "e" "Lr5jp_next")
+                (mov-rr 9 0)))
+         (a2b (xa-r5p-ac-refill a2a "Lr5jpfe_ok" "Lr5jpfe_sl" "Lr5jpfe_lp" "Lr5jpfe_ff" "Lr5jpfe_dn"))
+         (a2 (xa-asm a2b
+               (cmp-rr 9 13) (jcc "a" "Lr5jp_rb_r")
+               (sub-rr 13 9) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6)
+               (mov-rr 1 9) (mov-ri 11 1) (shl-rcl 11) (mov-rr 14 11) (sub-ri 11 1) (and-rr 6 11)
                (add-rr 14 6) (sub-ri 14 1) (jmp "Lr5jp_next")
                ;; sz in 1..10: k+=r (<=se), read sz bits, branchless sign-extend, shift << al, store s16!
                (label "Lr5jp_f0_nz")
-               (cmp-ri 9 10) (jcc "a" "Lr5jp_rb")
-               (add-rr 8 0) (mov-rm 6 4 56) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb")
-               (cmp-rr 9 13) (jcc "a" "Lr5jp_rb")
+               (cmp-ri 9 10) (jcc "a" "Lr5jp_rb_r")
+               (add-rr 8 0) (mov-rm 6 4 56) (cmp-rr 8 6) (jcc "g" "Lr5jp_rb_r")
+               (cmp-rr 9 13) (jcc "a" "Lr5jp_rb_r")
                (sub-rr 13 9) (mov-rr 1 13) (mov-rr 0 12) (shr-rcl 0)
                (mov-rr 1 9) (mov-ri 11 1) (shl-rcl 11) (sub-ri 11 1) (and-rr 0 11)
                (mov-rr 1 9) (sub-ri 1 1) (mov-ri 6 1) (shl-rcl 6)
@@ -1205,6 +1217,7 @@
     a2))
 
 ;; Fast 1-bit refill for AC Refine loops: skips refill completely whenever r13 >= 1 (97% of all refine bits!).
+;; Slow loop caps r13 <= 60 so bb < 2^60 fits lossless in Alien's 61-bit signed fixnum.
 (def- xa-r5p-ac-refill1 (acc lbl-ok lbl-sl lbl-lp lbl-ff lbl-dn)
   (xa-asm acc
     (cmp-ri 13 1) (jcc "ae" lbl-ok)
@@ -1217,7 +1230,7 @@
     (label lbl-sl)
     (mov-rm 2 4 40)
     (label lbl-lp)
-    (cmp-ri 13 56) (jcc "a" lbl-dn)
+    (cmp-ri 13 52) (jcc "a" lbl-dn)
     (cmp-rr 3 2) (jcc "ae" lbl-dn)
     (movzx-rm8 0 3 0) (add-ri 3 1)
     (cmp-ri 0 255) (jcc "ne" lbl-ff)
@@ -1232,38 +1245,37 @@
 ;; Emit Progressive AC Refine (ah>0) block body: r7(rdi)=bptr, r14=eb, [rsp+48]=ss, [rsp+56]=se, [rsp+72]=p1v, [rsp+80]=m1v.
 ;; Preserves snapshot of block coeffs in [rsp+192..319] lazily (skipped on all-zero EOBRUN blocks for +15ms win!).
 (def- xa-r5p-ac-ref-onto (acc)
-  (let* ((a0 (xa-asm acc
+  (let* ((a0 (xa-asm (xa-r5p-snap-blk (xa-asm acc
                (label "Lr5jp_r0")
                (mov-rm 8 4 48)
-               (cmp-ri 14 0) (jcc "g" "Lr5jp_r_tail_nosnap")
-               (movdqu-xm 0 7 0) (movdqu-xm 1 7 16) (movdqu-xm 2 7 32) (movdqu-xm 3 7 48)
-               (movdqu-mx 4 192 0) (movdqu-mx 4 208 1) (movdqu-mx 4 224 2) (movdqu-mx 4 240 3)
-               (movdqu-xm 0 7 64) (movdqu-xm 1 7 80) (movdqu-xm 2 7 96) (movdqu-xm 3 7 112)
-               (movdqu-mx 4 256 0) (movdqu-mx 4 272 1) (movdqu-mx 4 288 2) (movdqu-mx 4 304 3)
+               (cmp-ri 14 0) (jcc "g" "Lr5jp_r_tail_nosnap")))
                (label "Lr5jp_r_lp")
                (mov-rm 0 4 56) (cmp-rr 8 0) (jcc "g" "Lr5jp_next")))
-         (a1 (xa-r5p-ac-huff a0 "Lr5jpr"))
-         (a2 (xa-asm a1
-               (mov-rr 9 0) (and-ri 9 15) (shr-ri 0 4)
-               (cmp-ri 9 1) (jcc "a" "Lr5jp_rb_r")
-               (cmp-ri 9 0) (jcc "e" "Lr5jp_r_sz0")
-               ;; sz == 1: read 1 sign bit -> nv in [rsp+88] = bit ? p1v : m1v, then refine + count r zeros!
-               (cmp-ri 13 1) (jcc "b" "Lr5jp_rb_r")
-               (sub-ri 13 1) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6) (and-ri 6 1)
-               (mov-rm 11 4 72) (mov-rm 2 4 80) (cmp-ri 6 0) (cmovcc "e" 11 2) (mov-mr 4 88 11)
-               (mov-rr 9 0) (mov-ri 10 1) (jmp "Lr5jp_r_sc")
-               (label "Lr5jp_r_sz0")
-               (cmp-ri 0 15) (jcc "ne" "Lr5jp_r_eb")
-               ;; ZRL: refine + skip 16 zeros (r=15, insert=0).
-               (mov-ri 9 15) (xor-rr 10 10) (jmp "Lr5jp_r_sc")
-               ;; EOBn: eb = (1<<r) + extra_r_bits, then refine remaining [k..se] and eb--.
-               (label "Lr5jp_r_eb")
-               (cmp-ri 0 0) (jcc "ne" "Lr5jp_r_ebr")
-               (mov-ri 14 1) (jmp "Lr5jp_r_tail")
-               (label "Lr5jp_r_ebr")
-               (cmp-rr 0 13) (jcc "a" "Lr5jp_rb_r")
-               (sub-rr 13 0) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6)
-               (mov-rr 1 0) (mov-ri 11 1) (shl-rcl 11) (mov-rr 14 11) (sub-ri 11 1) (and-rr 6 11)
+         (a1 (xa-r5p-ac-huff a0 "Lr5jpr" "Lr5jp_rb_r"))
+         (a2a (xa-asm a1
+                (mov-rr 9 0) (and-ri 9 15) (shr-ri 0 4)
+                (cmp-ri 9 1) (jcc "a" "Lr5jp_rb_r")
+                (cmp-ri 9 0) (jcc "e" "Lr5jp_r_sz0")
+                ;; sz == 1: read 1 sign bit -> nv in [rsp+88] = bit ? p1v : m1v, then refine + count r zeros!
+                (cmp-ri 13 1) (jcc "b" "Lr5jp_rb_r")
+                (sub-ri 13 1) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6) (and-ri 6 1)
+                (mov-rm 11 4 72) (mov-rm 2 4 80) (cmp-ri 6 0) (cmovcc "e" 11 2) (mov-mr 4 88 11)
+                (mov-rr 9 0) (mov-ri 10 1) (jmp "Lr5jp_r_sc")
+                (label "Lr5jp_r_sz0")
+                (cmp-ri 0 15) (jcc "ne" "Lr5jp_r_eb")
+                ;; ZRL: refine + skip 16 zeros (r=15, insert=0).
+                (mov-ri 9 15) (xor-rr 10 10) (jmp "Lr5jp_r_sc")
+                ;; EOBn: eb = (1<<r) + extra_r_bits, then refine remaining [k..se] and eb--.
+                (label "Lr5jp_r_eb")
+                (cmp-ri 0 0) (jcc "ne" "Lr5jp_r_ebr")
+                (mov-ri 14 1) (jmp "Lr5jp_r_tail")
+                (label "Lr5jp_r_ebr")
+                (mov-rr 9 0)))
+         (a2b (xa-r5p-ac-refill a2a "Lr5jpre_ok" "Lr5jpre_sl" "Lr5jpre_lp" "Lr5jpre_ff" "Lr5jpre_dn"))
+         (a2 (xa-asm a2b
+               (cmp-rr 9 13) (jcc "a" "Lr5jp_rb_r")
+               (sub-rr 13 9) (mov-rr 1 13) (mov-rr 6 12) (shr-rcl 6)
+               (mov-rr 1 9) (mov-ri 11 1) (shl-rcl 11) (mov-rr 14 11) (sub-ri 11 1) (and-rr 6 11)
                (add-rr 14 6) (jmp "Lr5jp_r_tail")
                ;; Zero-skip + nonzero-refine scan: r9=zeros_to_skip, r10=1 if insert nv([rsp+88]), 0 if ZRL.
                (label "Lr5jp_r_sc")
@@ -1390,6 +1402,10 @@
                (label "Lr5jp_ok")
                (mov-ri 7 1)
                (label "Lr5jp_fin")
+               ;; Mask r12 to low r13 bits (0..60) so st[+8] never leaks dirty high bits into Alien's 61-bit fixnum.
+               (cmp-ri 13 0) (jcc "ne" "Lr5jp_mk") (xor-rr 12 12) (jmp "Lr5jp_mkd")
+               (label "Lr5jp_mk") (mov-rr 1 13) (mov-ri 0 1) (shl-rcl 0) (sub-ri 0 1) (and-rr 12 0)
+               (label "Lr5jp_mkd")
                (mov-rm 8 4 16) (mov-rm 2 4 8) (sub-rr 3 2)
                (mov-mr 8 0 3) (mov-mr 8 8 12) (mov-mr 8 16 13)
                (mov-rm 0 4 112) (mov-mr 8 24 0)

@@ -1030,6 +1030,82 @@
       0)
     (chk (equal (u8->str c-m7) (u8->str c-ref)) "flt20 m7 whole-plane LPF parity")))
 
+;; Fill u32 entries [i..end) in affine u8-vec table with val for Wave 23 Huffman regression fixtures.
+(def- w23-fill-u32! ((tb !u8-vec) (i i64) (end i64) (val i64)) -> !u8-vec
+  (if (fx>= i end) tb
+    (w23-fill-u32! (u8-vec-set-u32 tb (fxshl i 2) val) (fx+ i 1) end val)))
+
+;; Initialize 16 slow-table maxcode s32 entries at byte offset off to -1 (unmatched).
+(def- w23-slow-neg! ((tb !u8-vec) (off i64) (i i64)) -> !u8-vec
+  (if (fx>= i 16) tb
+    (w23-slow-neg! (u8-vec-set-u32 tb (fx+ off (fxshl i 2)) 4294967295) off (fx+ i 1))))
+
+;; Write a little-endian 64-bit integer into affine u8-vec v at byte offset o.
+(def- w23-put-s64! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
+
+;; Read a little-endian 64-bit integer via Alien 61-bit fixnum ops matching lib/jpeg_color.aln get-s64-le.
+(def- w23-get-s64 ((v u8-vec) (o i64)) -> i64
+  (fxor (u8-vec-u32-at v o) (fxshl (u8-vec-u32-at v (fx+ o 4)) 32)))
+
+;; Build minimal 19456B flt=16 table with 1b/2b/8b fused DC, 1b EOB AC, and 16-bit slow DC code 0xFFFE -> sym 1.
+(def- mk-w23-jdec-tab () -> u8-vec
+  (let* (((t0 !u8-vec) (w23-fill-u32! (w23-fill-u32! (u8-vec-make 19456 0) 0 512 2097185) 512 768 2098210))
+         ((t1 !u8-vec) (w23-fill-u32! (w23-fill-u32! t0 768 1016 2096162) 1016 1020 2097192))
+         ((t2 !u8-vec) (w23-fill-u32! (w23-fill-u32! t1 1024 2048 1) 2048 2560 2097185))
+         ((t3 !u8-vec) (w23-fill-u32! (w23-fill-u32! (w23-fill-u32! t2 2560 2816 2098210) 2816 3064 2096162) 3064 3068 2097192))
+         ((t4 !u8-vec) (w23-fill-u32! t3 3072 4096 1))
+         ((t5 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 t4 16384 (fxshl 16 16)) 16640 (fxshl 16 16)))
+         ((t6 !u8-vec) (w23-slow-neg! (w23-slow-neg! (w23-slow-neg! (w23-slow-neg! t5 16896 0) 17408 0) 17920 0) 18432 0))
+         ((t7 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 t6 (fx+ 16896 60) 65535) (fx+ 16896 124) (fxand -65534 4294967295))))
+    (u8-vec-set t7 (fx+ 16896 128) 1)))
+
+;; Wave 23 red-team regressions: flt=19 atomic AC refine rollback, full 8b prm bounds, bc<=60 cap & flt=16 MSB bc<=60/16b codes.
+(def- test-w23-audit-fixes () -> i64
+  (let* (;; 1. flt=19 mode=1 atomic rollback on symbol-2 EOF inside xa-r5p-ac-huff + full 8-bit se=65/al=16 rejection + bc<=60.
+         ((ht0 !u8-vec) (w23-fill-u32! (w23-fill-u32! (u8-vec-make 4608 0) 0 512 (fxor (fxshl 1 6) 1)) 512 768 2))
+         (ht (w23-slow-neg! ht0 4096 0))
+         (d-rb (u8->str (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 127) 1 254) 2 255) 3 217)))
+         (prm1 (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 1 24) (fxshl 1 40))))))
+         ((c0 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-make 192 0) 2 4) 6 (fxand -4 65535)))
+         ((c1 !u8-vec) (w23-put-s64! (w23-put-s64! c0 160 1) 176 prm1))
+         (o-rb (u8-vec-png-unfilter-row 19 1 c1 128 d-rb 4 ht 0 0))
+         (prm-se (fxor 1 (fxor (fxshl 65 8) (fxor (fxshl 1 24) (fxshl 1 40)))))
+         (prm-al (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 16 16) (fxor (fxshl 1 24) (fxshl 1 40))))))
+         (o-se (u8-vec-png-unfilter-row 19 1 (w23-put-s64! (w23-put-s64! (u8-vec-make 192 0) 160 1) 176 prm-se) 128 d-rb 4 ht 0 0))
+         (o-al (u8-vec-png-unfilter-row 19 1 (w23-put-s64! (w23-put-s64! (u8-vec-make 192 0) 160 1) 176 prm-al) 128 d-rb 4 ht 0 0))
+         (d-ff (u8->str (u8-vec-set (u8-vec-set (u8-vec-make 12 18) 0 170) 1 255)))
+         (prm2 (fxor 1 (fxor (fxshl 63 8) (fxor (fxshl 1 16) (fxor (fxshl 2 24) (fxshl 2 40))))))
+         ((e0 !u8-vec) (w23-put-s64! (w23-put-s64! (w23-put-s64! (u8-vec-set-u16 (u8-vec-make 320 0) 2 4) 288 2) 296 2) 304 prm2))
+         (o-bc (u8-vec-png-unfilter-row 19 1 e0 256 (cat (sub d-ff 0 2) (bytes-byte 0) (sub d-ff 3 12)) 12 ht 0 0))
+         ;; 2. flt=16 MSB jdec1080 bc<=60 cap across MCU row handoff + 16-bit slow Huffman code (-1/+1) + mid-word EOI rollback.
+         (jtab (mk-w23-jdec-tab))
+         (d-j0 (cat (bytes-byte 0) (bytes-byte 255) (bytes-byte 0) (u8->str (u8-vec-make 9 0))))
+         (bb0 (fxor (fxshl 254 24) (fxshl 1 22)))
+         ((s0 !u8-vec) (w23-put-s64! (w23-put-s64! (u8-vec-make 448 0) 392 bb0) 400 42))
+         (jr0 (u8-vec-png-unfilter-row 16 0 s0 16 d-j0 12 jtab 384 1))
+         (jpos1 (w23-get-s64 jr0 384)) (jbb1 (w23-get-s64 jr0 392)) (jbc1 (w23-get-s64 jr0 400))
+         ((s1 !u8-vec) (w23-put-s64! (w23-put-s64! (w23-put-s64! (u8-vec-make 448 0) 384 jpos1) 392 jbb1) 400 jbc1))
+         (jr1 (u8-vec-png-unfilter-row 16 0 s1 16 d-j0 12 jtab 384 1))
+         (d-16n (cat (bytes-byte 255) (bytes-byte 0) (bytes-byte 254) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))
+         (d-16p (cat (bytes-byte 255) (bytes-byte 0) (bytes-byte 254) (bytes-byte 128) (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))
+         (d-16t (cat (bytes-byte 255) (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))
+         (j16n (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 d-16n 7 jtab 384 1))
+         (j16p (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 d-16p 7 jtab 384 1))
+         (j16t (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 d-16t 4 jtab 384 1)))
+    (chk (and (fx= (u8-vec-u16-at o-rb 2) 4) (fx= (u8-vec-u16-at o-rb 4) 0) (fx= (u8-vec-u16-at o-rb 6) 65532))
+         "w23 flt19 m1 atomic rollback")
+    (chk (and (fx= (w23-get-s64 o-se 184) 0) (fx= (w23-get-s64 o-al 184) 0)) "w23 flt19 full 8b se/al bounds")
+    (if (not (fx= (w23-get-s64 o-bc 312) 0))
+      (chk (and (fx<= (w23-get-s64 o-bc 272) 60) (fx= (fxshr (u8-vec-u32-at o-bc 268) 28) 0)) "w23 flt19 bc<=60")
+      0)
+    (if (fx= (w23-get-s64 jr0 432) 1)
+      (chk (and (fx<= jbc1 60) (fx= (u8-vec-ref jr1 0) 130)
+                (fx= (u8-vec-ref j16n 0) 126) (fx= (u8-vec-ref j16p 0) 130)
+                (fx= (w23-get-s64 j16t 440) 1)) "w23 flt16 MSB bc<=60 & 16b slow")
+      0)
+    0))
+
 ;; Test 6: Wave 18 extended R5 ops (flt 7/8 pal8 bulk+str+low/high alpha, flt 9/10/11 scalar-verified, flt 12, fdct OOB).
 (def- test-w18-ext () -> str (!try)
   (let* ((pt-rgb (mk-pal8-lut 200 nil 0 (u8-vec-make 1024 255)))
@@ -1160,7 +1236,8 @@
       (let* ((cs16 (u8-vec-make 384 128))
              (o16 (u8-vec-png-unfilter-row 10 11 (u8-vec-make 768 0) 0 cs16 (fxor 0 (fxor (fxshl 16 8) (fxshl 16 24))) cs16 8 16)))
         (chk (and (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt10 b11 w=16 parity"))
-      (test-w21-audit-fixes))
+      (test-w21-audit-fixes)
+      (test-w23-audit-fixes))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.

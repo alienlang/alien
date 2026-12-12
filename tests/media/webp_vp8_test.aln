@@ -1110,9 +1110,12 @@
                                   ((res/Ok yuv) (and (fx= (vd/vp8yuv-width yuv) 16) (fx= (vd/vp8yuv-height yuv) 16)))
                                   ((res/Err _) nil))
                                 "VP8 16x16 working bytes 4396 pass")
-                         (check (match (vd/vp8-decode-yuv-limits vp8-wide 0 (len vp8-wide) 16383 16383 8388608 500000)
-                                  ((res/Err e) (equal e "webp: VP8 working bytes exceed limits")) ((res/Ok _) nil))
-                                "VP8 16383x1 working bytes 500000 reject")))))
+                         (fx+ (check (match (vd/vp8-decode-yuv-limits vp8-wide 0 (len vp8-wide) 16383 16383 8388608 500000)
+                                       ((res/Err e) (equal e "webp: VP8 working bytes exceed limits")) ((res/Ok _) nil))
+                                     "VP8 16383x1 working bytes 500000 reject")
+                              (check (and (fx= (u8-vec-len (lf/vp8-loop-filter-y! (u8-vec-make 0 0) (u8-vec-make 0 0) 0 0 nil)) 0)
+                                          (fx= (u8-vec-len (lf/vp8-loop-filter-uv! (u8-vec-make 0 0) (u8-vec-make 0 0) 0 0)) 0))
+                                     "VP8 loop-filter zero-dim no-op"))))))
     (fx+ f-mf (fx+ f-pc (fx+ f-mb f-wb)))))
 
 ;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
