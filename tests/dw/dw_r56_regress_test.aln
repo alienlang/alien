@@ -11,6 +11,8 @@
 (import dw.aql_exec_agg :as av)
 (import dw.aql_exec_ext :as ext)
 (import dw.aql_exec_semi :as sj)
+(import dw.aql_exec_cd :as cd)
+(import dw.aql_exec_fused_join :as fj)
 (import dw.aql_exec_util :as au)
 (import dw.aql_exec_vec :as vec)
 (import dw.sql_render :as sr)
@@ -531,15 +533,58 @@
     (and (not (null rp)) (not (null lp)) (null rp-nil) (null rp-impure)
          (null mb-dup) mp-ok cd-ok)))
 
-;; Direct smoke checks on dw.aql_exec_agg, dw.aql_exec_semi, and dw.aql_exec_util.
+;; Direct smoke & edge-case checks on dw.aql_exec_{agg,semi,util,cd,fused_join}.
 (def exec-helper-smoke () -> bool
-  (let ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
-        (inl (sj/dw-semi-inline-build (tables) "c0" 1 (p/PlanScan "t" (pvec-empty) nil) (p/PlanScan "t" (pvec-empty) nil)))
-        (sl (au/dw-hash-i64-slot 42 63)))
+  (let* ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
+         (inl (sj/dw-semi-inline-build (tables) "c0" 1 (p/PlanScan "t" (pvec-empty) nil) (p/PlanScan "t" (pvec-empty) nil)))
+         (sl (au/dw-hash-i64-slot 42 63))
+         (sc-mc (match (s/dw-make-schema "mc"
+                         (s/dw-pvec-from-list (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                                                    (s/make-dwcoldef "c" (s/DwF64) nil)
+                                                    (s/make-dwcoldef "q" (s/DwI32) nil)))
+                         (pvec-empty))
+                  ((res/Ok x) x) ((res/Err _) (error "mc"))))
+         (r-asc (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValF64 2.5) (s/DwValI32 4)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValF64 1.5) (s/DwValI32 2)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValF64 3.0) (s/DwValI32 5))))))
+         (r-uns (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValF64 3.0) (s/DwValI32 5)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValF64 2.5) (s/DwValI32 4))))))
+         (t-asc (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc-mc r-asc 0))
+         (t-uns (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc-mc r-uns 0))
+         (ag-mc (s/dw-pvec-from-list
+                  (list (p/make-dwaggspec (p/AggSum) -1
+                                          (p/ExprBin (p/BinMul) (p/ExprCol 1) (p/ExprCastF64 (p/ExprCol 2))) "val"))))
+         (gc0 (s/dw-pvec-from-list (list 0)))
+         (sm-ok (let ((mt (cd/dw-cd-try-sorted-mulcast-table sc-mc t-asc nil gc0 ag-mc)))
+                  (and (not (null mt)) (fx= (c/dwtable-total-rows mt) 2))))
+         (sm-rej (null (cd/dw-cd-try-sorted-mulcast-table sc-mc t-uns nil gc0 ag-mc)))
+         (faggs (fj/dw-fj-compile-aggs sc-mc ag-mc))
+         (fj-ok (and (not (null faggs)) (fx= (pvec-len faggs) 1)))
+         (r0 (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValF64 99.5))))
+         (sp (au/dw-subst-1row-pred (p/PredCmp (p/CmpGt) (p/ExprCol 2) (p/ExprCol 4)) 3 r0))
+         (sp-ok (match sp ((p/PredCmp p/CmpGt (p/ExprCol 2) (p/ExprLit (s/DwValF64 v))) (f64= v 99.5)) (_ nil)))
+         ;; Regression for CRITICAL #1: anti-bitset uses 32-bit words (offset 40 -> word 1 bit 8 MUST be excluded!).
+         (sc-ja (match (s/dw-make-schema "ja"
+                         (s/dw-pvec-from-list (list (s/make-dwcoldef "k1" (s/DwI64) nil)
+                                                    (s/make-dwcoldef "k2" (s/DwI64) nil)))
+                         (pvec-empty))
+                  ((res/Ok x) x) ((res/Err _) (error "ja"))))
+         (ja-rows (s/dw-pvec-from-list
+                    (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 40)))
+                          (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 41))))))
+         (ja-tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc-ja ja-rows 0))
+         (ja-work (vec/dw-vec-collect-stripe-work ja-tbl nil))
+         (abits (i64-vec-set (i64-vec-make 2 0) 1 256))
+         (dir1 (i32-vec-set (i32-vec-make 2 0) 1 1))
+         (gv1 (i32-vec-make 1 0))
+         (ja-res (cd/dw-cd-join-anti-slice-3i32 ja-work 0 1 dir1 0 1 gv1 gv1 gv1 abits 0 63 0 0 1 0 1 0 (pvec-len ja-work)))
+         (ja-ok (and (not (null ja-res))
+                     (fx= (cd/dwcdraw-p-cnt ja-res) 1)
+                     (fx= (i64-vec-ref (cd/dwcdraw-p-vals ja-res) 0) 41))))
     (and (match fk ((av/F64Col 2) t) (_ nil))
-      (null inl)
-      (fx>= sl 0)
-      (fx<= sl 63))))
+      (null inl) (fx>= sl 0) (fx<= sl 63) sm-ok sm-rej fj-ok sp-ok ja-ok)))
 
 ;; Verify AQL binder/parser bounds, float overflow/precision, lag/lead defaults, and set-op arity checks.
 (def aql-wire-regress () -> bool
