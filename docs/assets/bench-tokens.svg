@@ -11,9 +11,9 @@
   <text x="36.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Est. LLM Tokens (code bytes / 4)</text>
   <text x="36.0" y="97.0" font-size="10" fill="#57606a">Fewer tokens = smaller agent context &amp; lower latency</text>
   <text x="36.0" y="116.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien</text>
-  <text x="388.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">11,964 tok</text>
+  <text x="388.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">12,151 tok</text>
   <rect x="36.0" y="121.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="36.0" y="121.5" width="186.8" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="36.0" y="121.5" width="189.7" height="9.5" rx="3" fill="#0f766e"/>
   <text x="36.0" y="144.0" font-size="10.6" font-weight="600" fill="#57606a">Python</text>
   <text x="388.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">12,326 tok</text>
   <rect x="36.0" y="149.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
@@ -39,14 +39,14 @@
   <rect x="36.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="36.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#475569"/>
   <rect x="36.0" y="320.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="212.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">34% fewer vs Go · 46% vs Rust · 47% vs C</text>
+  <text x="212.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">33% fewer vs Go · 45% vs Rust · 46% vs C</text>
   <rect x="418.0" y="60.0" width="380.0" height="290.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="432.0" y="82.0" font-size="12.5" font-weight="700" fill="#1f2328">Non-Comment Code LOC</text>
   <text x="432.0" y="97.0" font-size="10" fill="#57606a">S-expressions + 1-token defaults + GC (no boilerplate)</text>
   <text x="432.0" y="116.0" font-size="10.6" font-weight="700" fill="#1f2328">Alien</text>
-  <text x="784.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">1,177 LOC</text>
+  <text x="784.0" y="116.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">1,191 LOC</text>
   <rect x="432.0" y="121.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
-  <rect x="432.0" y="121.5" width="139.5" height="9.5" rx="3" fill="#0f766e"/>
+  <rect x="432.0" y="121.5" width="141.2" height="9.5" rx="3" fill="#0f766e"/>
   <text x="432.0" y="144.0" font-size="10.6" font-weight="600" fill="#57606a">Python</text>
   <text x="784.0" y="144.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">1,356 LOC</text>
   <rect x="432.0" y="149.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
@@ -72,7 +72,7 @@
   <rect x="432.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#eaeef2"/>
   <rect x="432.0" y="289.5" width="352.0" height="9.5" rx="3" fill="#0284c7"/>
   <rect x="432.0" y="320.0" width="352.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="608.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">49% less vs Rust · 54% vs C · 60% vs Go</text>
-  <text x="22" y="372" font-size="9.2" fill="#57606a">Gzip code entropy: Alien 9.1 KB · Python 10.4 KB · Erlang 11.0 KB · Rust 15.0 KB · Node.js 15.6 KB · Go 17.5 KB · C11 17.9 KB</text>
-  <text x="22" y="388" font-size="9.2" fill="#6e7781">Lex tokens (parens counted): Python 10.4k · Alien 12.6k · Erlang 17.4k · Rust 17.5k · Node.js 18.9k · Go 20.1k · C11 20.9k</text>
+  <text x="608.0" y="334.0" text-anchor="middle" font-size="9.8" font-weight="700" fill="#0f766e">49% less vs Rust · 53% vs C · 60% vs Go</text>
+  <text x="22" y="372" font-size="9.2" fill="#57606a">Gzip code entropy: Alien 9.2 KB · Python 10.4 KB · Erlang 11.0 KB · Rust 15.0 KB · Node.js 15.6 KB · Go 17.5 KB · C11 17.9 KB</text>
+  <text x="22" y="388" font-size="9.2" fill="#6e7781">Lex tokens (parens counted): Python 10.4k · Alien 12.8k · Erlang 17.4k · Rust 17.5k · Node.js 18.9k · Go 20.1k · C11 20.9k</text>
 </svg>
