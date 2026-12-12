@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_dw_rels_check/2, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_var_p/1, xa_be_leaf_op_immi_p/2, xa_be_leaf_op_ty_p/2, xa_be_leaf_ub_resolve/3, xa_be_leaf_ub_op_ok_p/1, xa_be_leaf_ub_chk_ssa/6, xa_be_leaf_ub_chk_insts/4, xa_be_leaf_ub_seed/5, xa_be_leaf_ub_var_imm/2, xa_be_leaf_ub_scan_inst/3, xa_be_leaf_ub_scan_insts/5, xa_be_leaf_ub_scan_blks/7, xa_be_leaf_ub_allocs_ok_p/2, xa_be_leaf_ub_edges/8, xa_be_leaf_ub_bparams/5, xa_be_leaf_ub_bparam_collect/4, xa_be_leaf_ub_rw_op/4, xa_be_leaf_ub_rw_ops/4, xa_be_leaf_ub_rw_eargs/6, xa_be_leaf_ub_rw_bref/5, xa_be_leaf_ub_rw_term/6, xa_be_leaf_ub_rw_params/3, xa_be_leaf_ub_rw_insts/9, xa_be_leaf_ub_rw_blks/15, xa_be_leaf_ub_params_match_p/2, xa_be_leaf_ub_params_ffi_ok_p/2, xa_be_leaf_ub_add_vtype/2, xa_be_leaf_ub_param_kinds/2, xa_be_leaf_ub_param_tys/2, xa_be_leaf_ub_vt_insts/4, xa_be_leaf_ub_build_vt/7, xa_be_leaf_ub_op_kind/2, xa_be_leaf_ub_op_ty_str/2, xa_be_leaf_ub_all_raw_int_p/4, xa_be_leaf_ub_eargs_ok_p/5, xa_be_leaf_ub_edge_ok_p/6, xa_be_leaf_ub_v_inst_p/3, xa_be_leaf_ub_v_insts/6, xa_be_leaf_ub_verify_blks/14, xa_be_leaf_ub_verify_fn/4, xa_be_leaf_ub_rets_f64_p/5, xa_be_leaf_unbox_air/3, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone/5, xa_be_leaf_ut_peel/7, xa_be_leaf_ut_reach/5, xa_be_leaf_ut_cfg_ok_p/3, xa_be_leaf_untag_air/3, xa_be_x64_leaf_untag_clone_try/4, xa_be_a64_leaf_untag_clone_try/3]).
+-export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_dw_rels_check/2, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_var_p/1, xa_be_leaf_op_immi_p/2, xa_be_leaf_op_ty_p/2, xa_be_leaf_ub_resolve/3, xa_be_leaf_ub_op_ok_p/1, xa_be_leaf_ub_chk_ssa/6, xa_be_leaf_ub_chk_insts/4, xa_be_leaf_ub_seed/5, xa_be_leaf_ub_var_imm/2, xa_be_leaf_ub_scan_inst/3, xa_be_leaf_ub_scan_insts/5, xa_be_leaf_ub_scan_blks/7, xa_be_leaf_ub_allocs_ok_p/2, xa_be_leaf_ub_edges/8, xa_be_leaf_ub_bparams/5, xa_be_leaf_ub_bparam_collect/4, xa_be_leaf_ub_rw_op/4, xa_be_leaf_ub_rw_ops/4, xa_be_leaf_ub_rw_eargs/6, xa_be_leaf_ub_rw_bref/5, xa_be_leaf_ub_rw_term/6, xa_be_leaf_ub_rw_params/3, xa_be_leaf_ub_rw_insts/9, xa_be_leaf_ub_rw_blks/15, xa_be_leaf_ub_params_match_p/2, xa_be_leaf_ub_params_ffi_ok_p/2, xa_be_leaf_ub_add_vtype/2, xa_be_leaf_ub_param_kinds/2, xa_be_leaf_ub_param_tys/2, xa_be_leaf_ub_vt_insts/4, xa_be_leaf_ub_build_vt/7, xa_be_leaf_ub_op_kind/2, xa_be_leaf_ub_op_ty_str/2, xa_be_leaf_ub_all_raw_int_p/4, xa_be_leaf_ub_eargs_ok_p/5, xa_be_leaf_ub_edge_ok_p/6, xa_be_leaf_ub_v_inst_p/3, xa_be_leaf_ub_v_insts/6, xa_be_leaf_ub_verify_blks/14, xa_be_leaf_ub_verify_fn/4, xa_be_leaf_ub_rets_f64_p/5, xa_be_leaf_unbox_air/3, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone_opts/8, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone_opts/6, xa_be_a64_leaf_compile_clone/5, xa_be_leaf_ut_peel/7, xa_be_leaf_ut_reach/5, xa_be_leaf_ut_cfg_ok_p/3, xa_be_leaf_untag_air/3, xa_be_x64_leaf_untag_clone_try/4, xa_be_a64_leaf_untag_clone_try/3]).
 
 %% Return byte length of a raw section payload (list of byte ints or binary string).
 xa_obj_coff_payload_len(Payload) ->
@@ -3064,8 +3064,9 @@ xa_be_x64_leaf_r11_dead_wl(Wl, R, Tails, Seen) ->
 xa_be_x64_leaf_r11_dead_p(Xs, R, Tails, Seen) ->
     xa_be_x64_leaf_r11_dead_wl([Xs], R, Tails, Seen).
 
-%% Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
-xa_be_x64_leaf_compile_clone(Lfn, Flbl, CSym, Params, RetTy, Win64P, Td) ->
+%% Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+%% When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
+xa_be_x64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Params, RetTy, Win64P, Td, UntagP) ->
     RaTgt = case al_truthy(Win64P) of
         true -> xa_be_x64_leaf_ra_tgt_win64();
         false -> xa_be_x64_leaf_ra_tgt_sysv()
@@ -3086,20 +3087,28 @@ xa_be_x64_leaf_compile_clone(Lfn, Flbl, CSym, Params, RetTy, Win64P, Td) ->
                         Flbl,
                         (".Lleaf_" ++ CSym),
                         (".Llf_" ++ (CSym ++ "_")),
-                        xa_be_x64_leaf_fix_regs_td(
-                            Params,
-                            case al_truthy(Win64P) of
-                                true -> [1, 2, 8, 9];
-                                false -> [7, 6, 2, 1, 8, 9]
-                            end,
-                            0,
-                            nil
-                        ),
+                        case al_truthy(UntagP) of
+                            true -> nil;
+                            false ->
+                                xa_be_x64_leaf_fix_regs_td(
+                                    Params,
+                                    case al_truthy(Win64P) of
+                                        true -> [1, 2, 8, 9];
+                                        false -> [7, 6, 2, 1, 8, 9]
+                                    end,
+                                    0,
+                                    nil
+                                )
+                        end,
                         RetTy,
                         Win64P
                     )
             end
     end.
+
+%% Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+xa_be_x64_leaf_compile_clone(Lfn, Flbl, CSym, Params, RetTy, Win64P, Td) ->
+    xa_be_x64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Params, RetTy, Win64P, Td, nil).
 
 %% AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
 xa_be_a64_leaf_ra_tgt() ->
@@ -3180,8 +3189,9 @@ xa_be_a64_leaf_ra_tgt() ->
         ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
     ).
 
-%% Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
-xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Ps, Rt) ->
+%% Compile an unboxed or untagged AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+%% When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `tst xN, #7`).
+xa_be_a64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Ps, Rt, UntagP) ->
     Fm = al_put(#{}, xa_air_fn_name(Lfn), [Flbl, ""]),
     Cr = xa_be_a64_compile_fn_with_tgt_sv_nhr(
         Lfn,
@@ -3208,13 +3218,20 @@ xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Ps, Rt) ->
                         Ir,
                         Flbl,
                         CSym,
-                        xa_be_a64_leaf_fix_regs(Ps, 0, nil),
+                        case al_truthy(UntagP) of
+                            true -> nil;
+                            false -> xa_be_a64_leaf_fix_regs(Ps, 0, nil)
+                        end,
                         al_car(Rc),
                         al_cdr(Rc),
                         Rt
                     )
             end
     end.
+
+%% Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Ps, Rt) ->
+    xa_be_a64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Ps, Rt, nil).
 
 %% True when every FFI parameter in `params` is a 61-bit range-checked `i64`/`int`.
 % local
@@ -3484,24 +3501,23 @@ xa_be_leaf_ut_cmp_bound(Cn, WantT, Fdef, PAl) ->
                     Rx = xa_be_leaf_ut_root(xa_air_v_op_arg1(al_nth(0, As)), Fdef, PAl, 12),
                     case ((Q =:= nil orelse Q =:= []) orelse (Q < -1000000000) orelse (Q > 1000000000)) of
                         true -> nil;
-                        false ->
-                            case ((al_truthy(WantT) andalso (Op =:= "l.lt")) orelse
-                                ((not al_truthy(WantT)) andalso (Op =:= "l.ge"))) of
-                                true -> [Rx, hi, (Q - 1)];
-                                false -> case ((al_truthy(WantT) andalso (Op =:= "l.le")) orelse
-                                    ((not al_truthy(WantT)) andalso (Op =:= "l.gt"))) of
-                                    true -> [Rx, hi, Q];
-                                    false -> case ((al_truthy(WantT) andalso (Op =:= "l.gt")) orelse
-                                        ((not al_truthy(WantT)) andalso (Op =:= "l.le"))) of
-                                        true -> [Rx, lo, (Q + 1)];
-                                        false -> case ((al_truthy(WantT) andalso (Op =:= "l.ge")) orelse
-                                            ((not al_truthy(WantT)) andalso (Op =:= "l.lt"))) of
-                                            true -> [Rx, lo, Q];
-                                            false -> nil
-                                        end
+                        false -> case ((al_truthy(WantT) andalso (Op =:= "l.lt")) orelse
+                            ((not al_truthy(WantT)) andalso (Op =:= "l.ge"))) of
+                            true -> [Rx, hi, (Q - 1)];
+                            false -> case ((al_truthy(WantT) andalso (Op =:= "l.le")) orelse
+                                ((not al_truthy(WantT)) andalso (Op =:= "l.gt"))) of
+                                true -> [Rx, hi, Q];
+                                false -> case ((al_truthy(WantT) andalso (Op =:= "l.gt")) orelse
+                                    ((not al_truthy(WantT)) andalso (Op =:= "l.le"))) of
+                                    true -> [Rx, lo, (Q + 1)];
+                                    false -> case ((al_truthy(WantT) andalso (Op =:= "l.ge")) orelse
+                                        ((not al_truthy(WantT)) andalso (Op =:= "l.lt"))) of
+                                        true -> [Rx, lo, Q];
+                                        false -> nil
                                     end
                                 end
                             end
+                        end
                     end
             end
     end.
@@ -4603,7 +4619,7 @@ xa_be_x64_leaf_untag_clone_try(D, Flbl, Idx, Td) ->
             Lfn = xa_be_leaf_untag_air(al_car(Hit), Params, RetTy),
             case (Lfn =:= nil orelse Lfn =:= []) of
                 true -> nil;
-                false -> xa_be_x64_leaf_compile_clone(Lfn, Flbl, CSym, Params, "void", nil, Td)
+                false -> xa_be_x64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Params, "void", nil, Td, true)
             end;
         false -> nil
     end.
@@ -4624,7 +4640,7 @@ xa_be_a64_leaf_untag_clone_try(D, Flbl, Idx) ->
             Lfn = xa_be_leaf_untag_air(al_car(Hit), Params, RetTy),
             case (Lfn =:= nil orelse Lfn =:= []) of
                 true -> nil;
-                false -> xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Params, "void")
+                false -> xa_be_a64_leaf_compile_clone_opts(Lfn, Flbl, CSym, Params, "void", true)
             end;
         false -> nil
     end.
