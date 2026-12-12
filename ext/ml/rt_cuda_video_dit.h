@@ -23497,6 +23497,12 @@ static int rt_vd_tproj(RtState *st, char **a, char *errcode, char *errbuf, size_
 }
 
 /* VD_SCHED steps shift -> "steps=N t=t0,t1,... sigma=s0,s1,..." (synchronous host computation) */
+static size_t rt_vd_fmt_advance(size_t o, size_t psz, int r) {
+    if (r <= 0 || o >= psz) return o;
+    size_t n = (size_t)r;
+    return n < psz - o ? o + n : psz;
+}
+
 static int rt_vd_sched_verb(char **a, char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     int steps = 0;
     double shift = 0.0;
@@ -23506,10 +23512,13 @@ static int rt_vd_sched_verb(char **a, char *payload, size_t psz, char *errcode, 
     }
     RtVdSched s;
     rt_vd_sched(steps, shift, &s);
-    size_t o = (size_t)snprintf(payload, psz, "steps=%d t=", steps);
-    for (int i = 0; i < steps && o < psz; ++i) o += (size_t)snprintf(payload + o, psz - o, i ? ",%lld" : "%lld", (long long)s.ts[i]);
-    if (o < psz) o += (size_t)snprintf(payload + o, psz - o, " sigma=");
-    for (int i = 0; i <= steps && o < psz; ++i) o += (size_t)snprintf(payload + o, psz - o, i ? ",%.8f" : "%.8f", s.sig[i]);
+    size_t o = 0;
+    if (psz > 0) o = rt_vd_fmt_advance(o, psz, snprintf(payload, psz, "steps=%d t=", steps));
+    for (int i = 0; i < steps && o < psz; ++i)
+        o = rt_vd_fmt_advance(o, psz, snprintf(payload + o, psz - o, i ? ",%lld" : "%lld", (long long)s.ts[i]));
+    if (o < psz) o = rt_vd_fmt_advance(o, psz, snprintf(payload + o, psz - o, " sigma="));
+    for (int i = 0; i <= steps && o < psz; ++i)
+        o = rt_vd_fmt_advance(o, psz, snprintf(payload + o, psz - o, i ? ",%.8f" : "%.8f", s.sig[i]));
     return 1;
 }
 
@@ -23581,9 +23590,18 @@ static void rt_vd_be32(uint8_t *p, uint32_t v) {
 
 /* Builds the PNG image of rgb [h, w, 3] into a malloc'ed buffer (*len bytes). */
 static uint8_t *rt_vd_png_encode(const uint8_t *rgb, uint32_t w, uint32_t h, size_t *len) {
-    size_t raw = (size_t)h * (3u * (size_t)w + 1u), nblk = (raw + 65534) / 65535;
-    size_t zlen = 2 + raw + nblk * 5 + 4, total = 8 + 25 + (12 + zlen) + 12;
-    if (zlen > 0x7fffffffu) return NULL;
+    if (!rgb || !len || w == 0u || h == 0u) return NULL;
+    size_t row = 0, raw = 0, nblk_hdr = 0, zlen = 0, total = 0;
+    if (__builtin_mul_overflow((size_t)w, (size_t)3u, &row) ||
+        __builtin_add_overflow(row, (size_t)1u, &row) ||
+        __builtin_mul_overflow((size_t)h, row, &raw) ||
+        raw > 0x7ffffff0u) return NULL;
+    size_t nblk = (raw + 65534u) / 65535u;
+    if (__builtin_mul_overflow(nblk, (size_t)5u, &nblk_hdr) ||
+        __builtin_add_overflow(raw, nblk_hdr, &zlen) ||
+        __builtin_add_overflow(zlen, (size_t)6u, &zlen) ||
+        zlen > 0x7fffffffu ||
+        __builtin_add_overflow(zlen, (size_t)57u, &total)) return NULL;
     uint8_t *png = (uint8_t *)malloc(total), *q = png;
     if (!png) return NULL;
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
@@ -23733,17 +23751,22 @@ static void rt_vd_median_cut(uint32_t *px, uint32_t n, uint8_t *pal) {
 typedef struct { uint8_t *p; size_t n, cap; bool bad; } RtVdBuf;
 
 static void rt_vd_put(RtVdBuf *b, const void *src, size_t n) {
-    if (b->bad) return;
-    if (b->n + n > b->cap) {
-        size_t cap = b->cap ? b->cap : 1 << 20;
-        while (cap < b->n + n) cap *= 2;
+    if (b->bad || n == 0) return;
+    size_t need = 0;
+    if (__builtin_add_overflow(b->n, n, &need)) { b->bad = true; return; }
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : (size_t)1u << 20;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2u) { cap = need; break; }
+            cap *= 2u;
+        }
         uint8_t *p = (uint8_t *)realloc(b->p, cap);
         if (!p) { b->bad = true; return; }
         b->p = p;
         b->cap = cap;
     }
     memcpy(b->p + b->n, src, n);
-    b->n += n;
+    b->n = need;
 }
 
 typedef struct { RtVdBuf *out; uint8_t blk[256]; int nblk; uint32_t acc; int nbits; } RtVdBits;
