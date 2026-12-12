@@ -189,9 +189,10 @@ function xaAirOptLDmLzBlks(blocks: unknown, b: unknown, nb: unknown, blkidx: unk
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const l1 = xaAirOptLDmLzInsts(insts, 0n, al_len(insts), valtbl, lzm);
-    const l2 = xaAirOptLDmLzGuard(blk, blocks, blkidx, l1);
-    return xaAirOptLDmLzBlks(blocks, al_wrap((b + 1n)), nb, blkidx, valtbl, l2);
+    const __th_1 = lzm;
+    const __th_2 = xaAirOptLDmLzInsts(insts, 0n, al_len(insts), valtbl, __th_1);
+    const __th_3 = xaAirOptLDmLzGuard(blk, blocks, blkidx, __th_2);
+    return xaAirOptLDmLzBlks(blocks, al_wrap((b + 1n)), nb, blkidx, valtbl, __th_3);
   }
 }
 
@@ -676,6 +677,7 @@ function xaAirOptLSlCandDesc(fn: unknown): unknown {
   const nb = al_len(blks);
   const attrs = xaAirFnAttrs(fn);
   if (((nb <= 0n) ||
+    (!mapp(xaAirFnBlkidx(fn))) ||
     al_truthy(xaAirVHasAttrP(attrs, "entry")) ||
     (!(xaListLen(xaAirFnRets(fn)) === 1n)))) {
     return null;
@@ -1045,7 +1047,9 @@ function xaAirOptLSlFlattenSm(ks: unknown, sm: unknown, lim: unknown, out: unkno
 /** Inline straight-line pure-ALU helpers across one caller function, then run demanded-mask cleanup. */
 // local
 function xaAirOptLSlInlineFn(fn: unknown, cands: unknown): unknown {
-  if ((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt"))))) {
+  if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) ||
+    (!mapp(xaAirFnValtbl(fn))) ||
+    (!mapp(xaAirFnBlkidx(fn))))) {
     return fn;
   } else {
     const blks = xaAirFnBlocks(fn);
@@ -1402,6 +1406,8 @@ function xaAirOptLSlFindNtLoop(insts: unknown, i: unknown, n: unknown, lcands: u
 // local
 function xaAirOptLSlTailLoopFn(fn: unknown, lcands: unknown): unknown {
   if (((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")))) ||
+    (!mapp(xaAirFnValtbl(fn))) ||
+    (!mapp(xaAirFnBlkidx(fn))) ||
     (al_len(xaAirFnBlocks(fn)) > 56n))) {
     return fn;
   } else {
@@ -2010,16 +2016,18 @@ function xaAirOptLIcSpliceInsts(pInsts: unknown, cName: unknown, tInsts: unknown
   if (al_truthy(hoistBeforeCmp)) {
     const a0 = xaAirOptLIcPushVec(pInsts, 0n, al_wrap((np - 1n)), null);
     const a1 = ((nt === 0n) ? a0 : xaAirOptLIcPushArm(tInsts, 0n, nt, a0));
-    const a2 = ((ne === 0n) ? a1 : xaAirOptLIcPushArm(eInsts, 0n, ne, a1));
-    const a3 = cons(lastI, a2);
-    const a4 = xaAirOptLIcPushList(selInsts, a3);
-    return xaAirListToVec(reverse(a4));
+    const __th_1 = ((ne === 0n) ? a1 : xaAirOptLIcPushArm(eInsts, 0n, ne, a1));
+    const __th_2 = cons(lastI, __th_1);
+    const __th_3 = xaAirOptLIcPushList(selInsts, __th_2);
+    const __th_4 = reverse(__th_3);
+    return xaAirListToVec(__th_4);
   } else {
     const a0 = xaAirOptLIcPushVec(pInsts, 0n, np, null);
     const a1 = ((nt === 0n) ? a0 : xaAirOptLIcPushArm(tInsts, 0n, nt, a0));
-    const a2 = ((ne === 0n) ? a1 : xaAirOptLIcPushArm(eInsts, 0n, ne, a1));
-    const a3 = xaAirOptLIcPushList(selInsts, a2);
-    return xaAirListToVec(reverse(a3));
+    const __th_1 = ((ne === 0n) ? a1 : xaAirOptLIcPushArm(eInsts, 0n, ne, a1));
+    const __th_2 = xaAirOptLIcPushList(selInsts, __th_1);
+    const __th_3 = reverse(__th_2);
+    return xaAirListToVec(__th_3);
   }
 }
 
