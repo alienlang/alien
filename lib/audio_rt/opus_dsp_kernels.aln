@@ -160,45 +160,47 @@
                   (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0m") (ir/XVar "t1m")))))))))))
 
   ;; Emit 4-wide `TF32x4` radix-4 stage (`q >= 4`, `tw-off` offset into `tw-rn`).
-  ;; Loads `t0r/t0m` after `cmul 1..3` to cut peak XMM pressure by 2 regs, and omits trivial `j` loop when `q == 4`.
   (def- emit-stage-r4-v4 ((fused bool) (n4 i64) (q i64) (tw-off i64) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
     (let* ((v4 (ir/TF32x4))
            (nb (fx/ n4 (fxshl q 2)))
-           (q4p (fx= q 4))
-           (j4 (if q4p (ir/IConst 0) (ir/IMulc 4 (ir/IVar "j"))))
-           (i0 (if q4p (ir/IMulc (fxshl q 2) (ir/IVar "b"))
-                 (ir/IAdd (ir/IMulc (fxshl q 2) (ir/IVar "b")) j4)))
+           (j4 (ir/IMulc 4 (ir/IVar "j")))
+           (i0 (ir/IAdd (ir/IMulc (fxshl q 2) (ir/IVar "b")) j4))
            (i1 (ir/IAdd i0 (ir/IConst q)))
            (i2 (ir/IAdd i0 (ir/IConst (fxshl q 1))))
-           (i3 (ir/IAdd i0 (ir/IConst (fx* 3 q))))
-           (tw-ix (lambda ((off i64)) -> ir/IExpr
-                    (if q4p (ir/IConst off) (ir/IAdd (ir/IConst off) j4))))
-           (inner
-             (append
-               (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1 (tw-ix tw-off) (tw-ix (fx+ tw-off q)))
-               (append
-                 (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2 (tw-ix (fx+ tw-off (fx* 2 q))) (tw-ix (fx+ tw-off (fx* 3 q))))
-                 (append
-                   (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3 (tw-ix (fx+ tw-off (fx* 4 q))) (tw-ix (fx+ tw-off (fx* 5 q))))
-                   (list
-                     (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0))
-                     (ir/SLet "a0r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "t2r")))
-                     (ir/SLet "a0m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "t2m")))
-                     (ir/SLet "a1r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0r") (ir/XVar "t2r")))
-                     (ir/SLet "a1m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0m") (ir/XVar "t2m")))
-                     (ir/SLet "a2r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t3r")))
-                     (ir/SLet "a2m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t3m")))
-                     (ir/SLet "a3r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t3r")))
-                     (ir/SLet "a3m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t3m")))
-                     (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0r") (ir/XVar "a2r")))
-                     (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0m") (ir/XVar "a2m")))
-                     (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a1r") (ir/XVar "a3m")))
-                     (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "a1m") (ir/XVar "a3r")))
-                     (ir/SStore v4 re-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "a0r") (ir/XVar "a2r")))
-                     (ir/SStore v4 im-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "a0m") (ir/XVar "a2m")))
-                     (ir/SStore v4 re-rn i3 (ir/XFBin (ir/FSub) v4 (ir/XVar "a1r") (ir/XVar "a3m")))
-                     (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a1m") (ir/XVar "a3r")))))))))
-      (ir/SFor "b" nb (if q4p inner (list (ir/SFor "j" (fxshr q 2) inner))))))
+           (i3 (ir/IAdd i0 (ir/IConst (fx* 3 q)))))
+      (ir/SFor "b" nb
+        (list
+          (ir/SFor "j" (fxshr q 2)
+            (append
+              (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
+              (append
+                (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                              (ir/IAdd (ir/IConst tw-off) j4) (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
+                (append
+                  (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
+                  (append
+                    (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3
+                                  (ir/IAdd (ir/IConst (fx+ tw-off (fx* 4 q))) j4)
+                                  (ir/IAdd (ir/IConst (fx+ tw-off (fx* 5 q))) j4))
+                    (list
+                      (ir/SLet "a0r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "t2r")))
+                      (ir/SLet "a0m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "t2m")))
+                      (ir/SLet "a1r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0r") (ir/XVar "t2r")))
+                      (ir/SLet "a1m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t0m") (ir/XVar "t2m")))
+                      (ir/SLet "a2r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t3r")))
+                      (ir/SLet "a2m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t3m")))
+                      (ir/SLet "a3r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t3r")))
+                      (ir/SLet "a3m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t3m")))
+                      (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0r") (ir/XVar "a2r")))
+                      (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0m") (ir/XVar "a2m")))
+                      (ir/SStore v4 re-rn i1 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a1r") (ir/XVar "a3m")))
+                      (ir/SStore v4 im-rn i1 (ir/XFBin (ir/FSub) v4 (ir/XVar "a1m") (ir/XVar "a3r")))
+                      (ir/SStore v4 re-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "a0r") (ir/XVar "a2r")))
+                      (ir/SStore v4 im-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "a0m") (ir/XVar "a2m")))
+                      (ir/SStore v4 re-rn i3 (ir/XFBin (ir/FSub) v4 (ir/XVar "a1r") (ir/XVar "a3m")))
+                      (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a1m") (ir/XVar "a3r")))))))))))))
 
   ;; Emit 4-wide `TF32x4` radix-3 stage (`q >= 4`, `tw-off` offset into `tw-rn`).
   (def- emit-stage-r3-v4 ((fused bool) (n4 i64) (q i64) (tw-off i64) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
@@ -214,29 +216,29 @@
         (list
           (ir/SFor "j" (fxshr q 2)
             (append
-              (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
-                            (ir/IAdd (ir/IConst tw-off) j4) (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
+              (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
               (append
-                (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
-                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
-                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
-                (list
-                  (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0))
-                  (ir/SLet "u1r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
-                  (ir/SLet "u1m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
-                  (ir/SLet "u2r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
-                  (ir/SLet "u2m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
-                  (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "u1r")))
-                  (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "u1m")))
-                  (ir/SLet "mr" v4 (fmac fused v4 t half (ir/XVar "u1r") (ir/XVar "t0r")))
-                  (ir/SLet "mm" v4 (fmac fused v4 t half (ir/XVar "u1m") (ir/XVar "t0m")))
-                  (ir/SStore v4 re-rn i1 (fmac fused v4 nil s3 (ir/XVar "u2m") (ir/XVar "mr")))
-                  (ir/SStore v4 im-rn i1 (fmac fused v4 t s3 (ir/XVar "u2r") (ir/XVar "mm")))
-                  (ir/SStore v4 re-rn i2 (fmac fused v4 t s3 (ir/XVar "u2m") (ir/XVar "mr")))
-                  (ir/SStore v4 im-rn i2 (fmac fused v4 nil s3 (ir/XVar "u2r") (ir/XVar "mm")))))))))))
+                (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                              (ir/IAdd (ir/IConst tw-off) j4) (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
+                (append
+                  (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
+                  (list
+                    (ir/SLet "u1r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
+                    (ir/SLet "u1m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
+                    (ir/SLet "u2r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t2r")))
+                    (ir/SLet "u2m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t2m")))
+                    (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XVar "u1r")))
+                    (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XVar "u1m")))
+                    (ir/SLet "mr" v4 (fmac fused v4 t half (ir/XVar "u1r") (ir/XVar "t0r")))
+                    (ir/SLet "mm" v4 (fmac fused v4 t half (ir/XVar "u1m") (ir/XVar "t0m")))
+                    (ir/SStore v4 re-rn i1 (fmac fused v4 nil s3 (ir/XVar "u2m") (ir/XVar "mr")))
+                    (ir/SStore v4 im-rn i1 (fmac fused v4 t s3 (ir/XVar "u2r") (ir/XVar "mm")))
+                    (ir/SStore v4 re-rn i2 (fmac fused v4 t s3 (ir/XVar "u2m") (ir/XVar "mr")))
+                    (ir/SStore v4 im-rn i2 (fmac fused v4 nil s3 (ir/XVar "u2r") (ir/XVar "mm"))))))))))))
 
   ;; Emit 4-wide `TF32x4` radix-5 final stage (`nb = 1`, `q = n4 / 5 >= 12`).
-  ;; Loads `t0r/t0m` after `u1..u4` (when `t1..t4` die) so all 10 live `TF32x4` values fit in `xmm4..xmm15` with zero spills!
   (def- emit-stage-r5-v4 ((fused bool) (q i64) (tw-off i64) (re-rn str) (im-rn str) (tw-rn str)) -> ir/Stmt
     (let* ((v4 (ir/TF32x4))
            (j4 (ir/IMulc 4 (ir/IVar "j")))
@@ -249,31 +251,32 @@
            (s51 (kf32x4 0.9510565162951535)) (s52 (kf32x4 0.5877852522924731)))
       (ir/SFor "j" (fxshr q 2)
         (append
-          (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
-                        (ir/IAdd (ir/IConst tw-off) j4) (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
+          (list (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0)))
           (append
-            (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
-                          (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
-                          (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
+            (emit-cmul-v4 fused "1" re-rn im-rn tw-rn i1
+                          (ir/IAdd (ir/IConst tw-off) j4) (ir/IAdd (ir/IConst (fx+ tw-off q)) j4))
             (append
-              (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3
-                            (ir/IAdd (ir/IConst (fx+ tw-off (fx* 4 q))) j4)
-                            (ir/IAdd (ir/IConst (fx+ tw-off (fx* 5 q))) j4))
+              (emit-cmul-v4 fused "2" re-rn im-rn tw-rn i2
+                            (ir/IAdd (ir/IConst (fx+ tw-off (fx* 2 q))) j4)
+                            (ir/IAdd (ir/IConst (fx+ tw-off (fx* 3 q))) j4))
               (append
-                (emit-cmul-v4 fused "4" re-rn im-rn tw-rn i4
-                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 6 q))) j4)
-                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 7 q))) j4))
-                (list
-                  (ir/SLet "u1r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
-                  (ir/SLet "u1m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
-                  (ir/SLet "u2r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
-                  (ir/SLet "u2m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
-                  (ir/SLet "u3r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
-                  (ir/SLet "u3m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
-                  (ir/SLet "u4r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
-                  (ir/SLet "u4m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
-                  (ir/SLet "t0r" v4 (ir/XLoad v4 re-rn i0)) (ir/SLet "t0m" v4 (ir/XLoad v4 im-rn i0))
-                  (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XFBin (ir/FAdd) v4 (ir/XVar "u1r") (ir/XVar "u2r"))))
+                (emit-cmul-v4 fused "3" re-rn im-rn tw-rn i3
+                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 4 q))) j4)
+                              (ir/IAdd (ir/IConst (fx+ tw-off (fx* 5 q))) j4))
+                (append
+                  (emit-cmul-v4 fused "4" re-rn im-rn tw-rn i4
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 6 q))) j4)
+                                (ir/IAdd (ir/IConst (fx+ tw-off (fx* 7 q))) j4))
+                  (list
+                    (ir/SLet "u1r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
+                    (ir/SLet "u1m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
+                    (ir/SLet "u2r" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
+                    (ir/SLet "u2m" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
+                    (ir/SLet "u3r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1r") (ir/XVar "t4r")))
+                    (ir/SLet "u3m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t1m") (ir/XVar "t4m")))
+                    (ir/SLet "u4r" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2r") (ir/XVar "t3r")))
+                    (ir/SLet "u4m" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "t2m") (ir/XVar "t3m")))
+                    (ir/SStore v4 re-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0r") (ir/XFBin (ir/FAdd) v4 (ir/XVar "u1r") (ir/XVar "u2r"))))
                     (ir/SStore v4 im-rn i0 (ir/XFBin (ir/FAdd) v4 (ir/XVar "t0m") (ir/XFBin (ir/FAdd) v4 (ir/XVar "u1m") (ir/XVar "u2m"))))
                     (ir/SLet "m1r" v4 (fmac fused v4 nil c52 (ir/XVar "u2r") (fmac fused v4 nil c51 (ir/XVar "u1r") (ir/XVar "t0r"))))
                     (ir/SLet "m1m" v4 (fmac fused v4 nil c52 (ir/XVar "u2m") (fmac fused v4 nil c51 (ir/XVar "u1m") (ir/XVar "t0m"))))
@@ -290,7 +293,7 @@
                     (ir/SStore v4 re-rn i2 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2r") (ir/XVar "n2m")))
                     (ir/SStore v4 im-rn i2 (ir/XFBin (ir/FSub) v4 (ir/XVar "m2m") (ir/XVar "n2r")))
                     (ir/SStore v4 re-rn i3 (ir/XFBin (ir/FSub) v4 (ir/XVar "m2r") (ir/XVar "n2m")))
-                    (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2m") (ir/XVar "n2r")))))))))))
+                    (ir/SStore v4 im-rn i3 (ir/XFBin (ir/FAdd) v4 (ir/XVar "m2m") (ir/XVar "n2r"))))))))))))
 
   ;; Emit all mixed-radix stages for `n4 in {60, 120, 240, 480}` in sequence.
   (def- emit-fft-stages-loop ((fused bool) (n4 i64) (rads (list i64)) (q i64) (tw-off i64)
@@ -342,7 +345,7 @@
            (n4q (fxshr n4 2))
            (k4 (ir/IMulc 4 (ir/IClamp 0 (fx- n4q 1) (ir/IAdd (ir/IConst (fx- n4q 1)) (ir/IMulc -1 (ir/IVar "i"))))))
            (p0 (ir/IAdd (ir/IConst 60) (ir/IMulc 8 (ir/IVar "i"))))
-           (p1 (ir/IClamp 60 (fx+ 52 blk-sz) (ir/IAdd (ir/IConst (fx+ 60 (fx- blk-sz 8))) (ir/IMulc -8 (ir/IVar "i"))))))
+           (p1 (ir/IClamp 60 (fx+ 58 blk-sz) (ir/IAdd (ir/IConst (fx+ 60 (fx- blk-sz 2))) (ir/IMulc -8 (ir/IVar "i"))))))
       (ir/SFor "i" (fxshr half-n4 2)
         (list
           (ir/SLet "r0" v4 (ir/XLoad v4 "im" i4))
@@ -369,14 +372,14 @@
           (ir/SStore f32 "tmp" (ir/IAdd p0 (ir/IConst 5)) (ir/XExtract v4 1 (ir/XVar "yi1")))
           (ir/SStore f32 "tmp" (ir/IAdd p0 (ir/IConst 6)) (ir/XExtract v4 3 (ir/XVar "yr0")))
           (ir/SStore f32 "tmp" (ir/IAdd p0 (ir/IConst 7)) (ir/XExtract v4 0 (ir/XVar "yi1")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 6)) (ir/XExtract v4 3 (ir/XVar "yr1")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 7)) (ir/XExtract v4 0 (ir/XVar "yi0")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 4)) (ir/XExtract v4 2 (ir/XVar "yr1")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 5)) (ir/XExtract v4 1 (ir/XVar "yi0")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 2)) (ir/XExtract v4 1 (ir/XVar "yr1")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 3)) (ir/XExtract v4 2 (ir/XVar "yi0")))
-          (ir/SStore f32 "tmp" p1 (ir/XExtract v4 0 (ir/XVar "yr1")))
-          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 1)) (ir/XExtract v4 3 (ir/XVar "yi0")))))))
+          (ir/SStore f32 "tmp" p1 (ir/XExtract v4 3 (ir/XVar "yr1")))
+          (ir/SStore f32 "tmp" (ir/IAdd p1 (ir/IConst 1)) (ir/XExtract v4 0 (ir/XVar "yi0")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 58 blk-sz) (ir/IAdd p1 (ir/IConst -2))) (ir/XExtract v4 2 (ir/XVar "yr1")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 59 blk-sz) (ir/IAdd p1 (ir/IConst -1))) (ir/XExtract v4 1 (ir/XVar "yi0")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 58 blk-sz) (ir/IAdd p1 (ir/IConst -4))) (ir/XExtract v4 1 (ir/XVar "yr1")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 59 blk-sz) (ir/IAdd p1 (ir/IConst -3))) (ir/XExtract v4 2 (ir/XVar "yi0")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 58 blk-sz) (ir/IAdd p1 (ir/IConst -6))) (ir/XExtract v4 0 (ir/XVar "yr1")))
+          (ir/SStore f32 "tmp" (ir/IClamp 60 (fx+ 59 blk-sz) (ir/IAdd p1 (ir/IConst -5))) (ir/XExtract v4 3 (ir/XVar "yi0")))))))
 
   ;; Emit scalar IMDCT post-rotation (for `blk-sz = 120` where `half-n4 = 30`).
   (def- emit-imdct-post-scalar ((fused bool) (blk-sz i64) (n4 i64) (half-n4 i64)) -> ir/Stmt
@@ -695,7 +698,7 @@
            (pre-rot (list (emit-mdct-pre-r4 fused n4)))
            (i4 (ir/IMulc 4 (ir/IVar "i")))
            (i8 (ir/IMulc 8 (ir/IVar "i")))
-           (rev0 (ir/IClamp 0 (fx- blk-sz 7) (ir/IAdd (ir/IConst (fx- blk-sz 7)) (ir/IMulc -8 (ir/IVar "i")))))
+           (rev0 (ir/IClamp 0 (fx- blk-sz 1) (ir/IAdd (ir/IConst (fx- blk-sz 1)) (ir/IMulc -8 (ir/IVar "i")))))
            (post-rot
              (list
                (ir/SFor "i" (fxshr n4 2)
@@ -712,10 +715,13 @@
                    (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yr")) (kf32 0.0))))
                    (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yr")) (kf32 0.0))))
                    (ir/SStore f32 "out_b" (ir/IAdd i8 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yr")) (kf32 0.0))))
-                   (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 6)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yi")) (kf32 0.0))))
-                   (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 4)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yi")) (kf32 0.0))))
-                   (ir/SStore f32 "out_b" (ir/IAdd rev0 (ir/IConst 2)) (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yi")) (kf32 0.0))))
-                   (ir/SStore f32 "out_b" rev0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yi")) (kf32 0.0))))))
+                   (ir/SStore f32 "out_b" rev0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 0 (ir/XVar "yi")) (kf32 0.0))))
+                   (ir/SStore f32 "out_b" (ir/IClamp 0 (fx- blk-sz 1) (ir/IAdd rev0 (ir/IConst -2)))
+                              (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 1 (ir/XVar "yi")) (kf32 0.0))))
+                   (ir/SStore f32 "out_b" (ir/IClamp 0 (fx- blk-sz 1) (ir/IAdd rev0 (ir/IConst -4)))
+                              (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 2 (ir/XVar "yi")) (kf32 0.0))))
+                   (ir/SStore f32 "out_b" (ir/IClamp 0 (fx- blk-sz 1) (ir/IAdd rev0 (ir/IConst -6)))
+                              (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XExtract v4 3 (ir/XVar "yi")) (kf32 0.0))))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (body (append load-stmts
                          (append (emit-mdct-fold fused blk-sz n4)
@@ -810,16 +816,15 @@
                        (ir/SStore v4 "y2_b" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))
                        (ir/SStore v4 "y3_b" (ir/IMulc 4 (ir/IVar "z")) (kf32x4 0.0))))
                (ir/SFor "i" 256
-                 (list (ir/SStore f32 "y0_b" (ir/IVar "i")
-                                  (ir/XGuard f32 (ir/XBlockIn 1 (ir/IVar "i")) (kf32 0.0)))))
-               (ir/SFor "i" 253
                  (list
-                   (ir/SStore f32 "y1_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 1))))
-                   (ir/SStore f32 "y2_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))
-                   (ir/SStore f32 "y3_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 3))))))
-               (ir/SStore f32 "y1_b" (ir/IConst 253) (ir/XLoad f32 "y0_b" (ir/IConst 254)))
-               (ir/SStore f32 "y1_b" (ir/IConst 254) (ir/XLoad f32 "y0_b" (ir/IConst 255)))
-               (ir/SStore f32 "y2_b" (ir/IConst 253) (ir/XLoad f32 "y0_b" (ir/IConst 255)))
+                   (ir/SLet "yv" f32 (ir/XGuard f32 (ir/XBlockIn 1 (ir/IVar "i")) (kf32 0.0)))
+                   (ir/SStore f32 "y0_b" (ir/IVar "i") (ir/XVar "yv"))))
+               (ir/SFor "i" 255
+                 (list (ir/SStore f32 "y1_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 1))))))
+               (ir/SFor "i" 254
+                 (list (ir/SStore f32 "y2_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
+               (ir/SFor "i" 253
+                 (list (ir/SStore f32 "y3_b" (ir/IVar "i") (ir/XLoad f32 "y0_b" (ir/IAdd (ir/IVar "i") (ir/IConst 3))))))
                (ir/SFor "lg" 4
                  (list
                    (ir/SLet "a0" v4 (kf32x4 0.0))

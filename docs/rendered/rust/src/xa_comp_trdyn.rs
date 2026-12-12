@@ -2416,15 +2416,15 @@ pub fn xa_trdyn_cty_name(t0: Val) -> Val {
     }
 }
 
-/// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
-/// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+/// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
+/// `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 pub fn xa_trdyn_cty_find(stk: Val, n: Val) -> Val {
     if (stk.is_none() || (n > 256)) {
         None
     } else if (!xa_trdyn_cty_name(head(stk)).is_none()) {
         xa_trdyn_cty_name(head(stk))
     } else if (pairp(head(stk)) &&
-        al_truthy(&(xa_str_in(head(head(stk)), "or", "ja"))) &&
+        (head(head(stk)) == "or") &&
         pairp(tail(head(stk))) &&
         pairp(nth(1, head(stk)))) {
         xa_trdyn_cty_find(xa_append_fast(nth(1, head(stk)), tail(stk)), (n + 1))
@@ -2464,17 +2464,6 @@ pub fn xa_trdyn_bi_opaque(hn: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val 
         "hash",
         "vec->list",
         "vec-slice",
-        "vec-sub",
-        "vec-append",
-        "vec-take",
-        "vec-drop",
-        "vec-tail",
-        "vec-copy",
-        "vec-concat",
-        "pvec-ref",
-        "pvec-get",
-        "pvec-get-or",
-        "pvec-len",
         "slice",
         "sub",
         "car",
@@ -2502,23 +2491,6 @@ pub fn xa_trdyn_bi_opaque(hn: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val 
         "vec-get-or"
     ))) {
         xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 2)
-    } else if al_truthy(&(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set"))) {
-        xa_trdyn_opaque_args(hn, arg_vals, state, dyn_, 0, 1)
-    } else if (hn == "pmap-vec") {
-        if (pairp(arg_vals) && pairp(tail(arg_vals))) {
-            xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn_)), state)
-        } else {
-            true
-        }
-    } else if (hn == "pfold") {
-        if (pairp(arg_vals) &&
-            pairp(tail(arg_vals)) &&
-            pairp(tail(tail(arg_vals))) &&
-            pairp(tail(tail(tail(arg_vals))))) {
-            xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(3, arg_vals), head(dyn_)), state)
-        } else {
-            true
-        }
     } else if (hn == "map") {
         xa_trdyn_opaque_keys(hn, arg_vals, state, dyn_)
     } else {
@@ -2531,7 +2503,7 @@ pub fn xa_trdyn_opaque_args(hn: Val, vals: Val, state: Val, dyn_: Val, i: Val, l
     if (pairp(vals).is_none() || (i >= lim)) {
         true
     } else {
-        let _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(head(vals), head(dyn_)), state);
+        let _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(head(vals), head(dyn_)), state);
         xa_trdyn_opaque_args(hn, tail(vals), state, dyn_, (i + 1), lim)
     }
 }
@@ -2541,7 +2513,7 @@ pub fn xa_trdyn_opaque_keys(hn: Val, vals: Val, state: Val, dyn_: Val) -> Val {
     if pairp(vals).is_none() {
         true
     } else {
-        let _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(head(vals), head(dyn_)), state);
+        let _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(head(vals), head(dyn_)), state);
         xa_trdyn_opaque_keys(hn, (if pairp(tail(vals)) { tail(tail(vals)) } else { None }), state, dyn_)
     }
 }

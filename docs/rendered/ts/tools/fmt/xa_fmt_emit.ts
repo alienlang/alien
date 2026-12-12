@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -60,22 +60,16 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /**
  * Scan string literal state across [i, end)
- * Tail-recursive counter for leading ASCII spaces on a line.
+ * Count leading ASCII space characters on a line to compute relative indentation shifts.
  */
-// local
-function xafCountLeadSpacesLoop(s: string, i: bigint, n: bigint, acc: bigint): bigint {
-  if ((i >= n)) {
-    return acc;
-  } else if ((al_at(s, i) === 32n)) {
-    return xafCountLeadSpacesLoop(s, al_wrap((i + 1n)), n, al_wrap((acc + 1n)));
-  } else {
-    return acc;
-  }
-}
-
-/** Count leading ASCII space characters on a line to compute relative indentation shifts. */
 export function xafCountLeadSpaces(s: unknown, i: unknown, n: unknown): unknown {
-  return xafCountLeadSpacesLoop(s, i, n, 0n);
+  if ((i >= n)) {
+    return 0n;
+  } else if ((al_at(s, i) === 32n)) {
+    return al_wrap((1n + xafCountLeadSpaces(s, al_wrap((i + 1n)), n)));
+  } else {
+    return 0n;
+  }
 }
 
 /** Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched. */

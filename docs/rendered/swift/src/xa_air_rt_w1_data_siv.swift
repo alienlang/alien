@@ -861,39 +861,26 @@ private func xaAirRtW1dSslotRead() -> Any? {
                             [
                                 "portable",
                                 [
-                                    "if",
-                                    ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0], 0],
+                                    "while",
+                                    ["==", 1, 1],
                                     [
-                                        "if",
-                                        ["==", ["load", "i64", "sp", 0], "gen"],
+                                        "let",
+                                        [["s1", "i64", ["load-acq", "i64", "sp", 112]]],
+                                        ["if", ["!=", ["and", "s1", 1], 0], ["progn", ["spin-hint"], ["continue"]]],
                                         [
                                             "let",
-                                            [["ln", "i64", ["load", "i64", "sp", 8]]],
-                                            ["if", ["and", [">=", "ln", 1], ["<=", "ln", 96]], ["ret", "ln"]]
-                                        ]
-                                    ],
-                                    [
-                                        "while",
-                                        ["==", 1, 1],
-                                        [
-                                            "let",
-                                            [["s1", "i64", ["load-acq", "i64", "sp", 112]]],
-                                            ["if", ["!=", ["and", "s1", 1], 0], ["progn", ["spin-hint"], ["continue"]]],
+                                            [["n", "i64", -1]],
                                             [
-                                                "let",
-                                                [["n", "i64", -1]],
+                                                "if",
+                                                ["==", ["load", "i64", "sp", 0], "gen"],
                                                 [
-                                                    "if",
-                                                    ["==", ["load", "i64", "sp", 0], "gen"],
-                                                    [
-                                                        "let",
-                                                        [["ln", "i64", ["load", "i64", "sp", 8]]],
-                                                        ["if", ["and", [">=", "ln", 1], ["<=", "ln", 96]], ["set!", "n", "ln"]]
-                                                    ]
-                                                ],
-                                                ["impl", ["x86-64", ["progn"]], ["portable", ["fence"]]],
-                                                ["if", ["==", ["load-acq", "i64", "sp", 112], "s1"], ["ret", "n"]]
-                                            ]
+                                                    "let",
+                                                    [["ln", "i64", ["load", "i64", "sp", 8]]],
+                                                    ["if", ["and", [">=", "ln", 1], ["<=", "ln", 96]], ["set!", "n", "ln"]]
+                                                ]
+                                            ],
+                                            ["fence"],
+                                            ["if", ["==", ["load-acq", "i64", "sp", 112], "s1"], ["ret", "n"]]
                                         ]
                                     ]
                                 ],
@@ -945,48 +932,31 @@ private func xaAirRtW1dSslotRead() -> Any? {
                             [
                                 "portable",
                                 [
-                                    "if",
-                                    ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0], 0],
+                                    "while",
+                                    ["==", 1, 1],
                                     [
-                                        "if",
-                                        ["==", ["load", "i64", "sp", 0], "gen"],
+                                        "let",
+                                        [["s1", "i64", ["load-acq", "i64", "sp", 112]]],
+                                        ["if", ["!=", ["and", "s1", 1], 0], ["progn", ["spin-hint"], ["continue"]]],
                                         [
                                             "let",
-                                            [["ln", "i64", ["load", "i64", "sp", 8]]],
+                                            [["n", "i64", -1]],
                                             [
                                                 "if",
-                                                ["and", [">=", "ln", 1], ["<=", "ln", 96]],
-                                                ["progn", ["memcpy", "dst", ["ptr+", "sp", 16], "ln"], ["ret", "ln"]]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        "while",
-                                        ["==", 1, 1],
-                                        [
-                                            "let",
-                                            [["s1", "i64", ["load-acq", "i64", "sp", 112]]],
-                                            ["if", ["!=", ["and", "s1", 1], 0], ["progn", ["spin-hint"], ["continue"]]],
-                                            [
-                                                "let",
-                                                [["n", "i64", -1]],
+                                                ["==", ["load", "i64", "sp", 0], "gen"],
                                                 [
-                                                    "if",
-                                                    ["==", ["load", "i64", "sp", 0], "gen"],
+                                                    "let",
+                                                    [["ln", "i64", ["load", "i64", "sp", 8]]],
                                                     [
-                                                        "let",
-                                                        [["ln", "i64", ["load", "i64", "sp", 8]]],
-                                                        [
-                                                            "if",
-                                                            ["and", [">=", "ln", 1], ["<=", "ln", 96]],
-                                                            ["progn", ["memcpy", "dst", ["ptr+", "sp", 16], "ln"], ["set!", "n", "ln"]]
-                                                        ]
+                                                        "if",
+                                                        ["and", [">=", "ln", 1], ["<=", "ln", 96]],
+                                                        ["progn", ["memcpy", "dst", ["ptr+", "sp", 16], "ln"], ["set!", "n", "ln"]]
                                                     ]
-                                                ],
-                                                ["impl", ["x86-64", ["progn"]], ["portable", ["fence"]]],
-                                                ["if", ["==", ["load-acq", "i64", "sp", 112], "s1"], ["ret", "n"]],
-                                                ["call-void", "rt_w1d_aead_zero_buf", "dst", 96]
-                                            ]
+                                                ]
+                                            ],
+                                            ["fence"],
+                                            ["if", ["==", ["load-acq", "i64", "sp", 112], "s1"], ["ret", "n"]],
+                                            ["call-void", "rt_w1d_aead_zero_buf", "dst", 96]
                                         ]
                                     ]
                                 ],
@@ -1413,10 +1383,10 @@ private func xaAirRtW1dSslotBuiltins() -> Any? {
                                                     [["sbase", "i64", ["+", "ctbl", ["shl", "sh", 15]]], ["k", "i64", 0]],
                                                     [
                                                         "while",
-                                                        ["<", "k", 16],
+                                                        ["<", "k", 4],
                                                         [
                                                             "let",
-                                                            [["ep", "ptr", ["i64->ptr", ["+", "sbase", ["shl", "k", 11]]]]],
+                                                            [["ep", "ptr", ["i64->ptr", ["+", "sbase", ["shl", ["and", ["+", "h", "k"], 15], 11]]]]],
                                                             ["call-void", "rt_w1d_sslot_ent_lock", "ep"],
                                                             [
                                                                 "if",
@@ -1520,11 +1490,6 @@ private func xaAirRtW1dSslotGcmSync() -> Any? {
                 [
                     "portable",
                     [
-                        "if",
-                        ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0], 0],
-                        ["ret"]
-                    ],
-                    [
                         "while",
                         ["==", 1, 1],
                         [
@@ -1545,19 +1510,7 @@ private func xaAirRtW1dSslotGcmSync() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
-            [
-                "impl",
-                ["wasm32", ["ret"]],
-                [
-                    "portable",
-                    [
-                        "if",
-                        ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0], 0],
-                        ["ret"]
-                    ],
-                    ["store-rel", "i64", "e", 56, 0]
-                ]
-            ]
+            ["impl", ["wasm32", ["ret"]], ["portable", ["store-rel", "i64", "e", 56, 0]]]
         ],
         [
             "routine",
@@ -1686,69 +1639,45 @@ private func xaAirRtW1dSslotGcmAcq() -> Any? {
             ["attrs", "noguard"],
             ["store", "i64", "info", 0, 0],
             ["store", "i64", "info", 8, 0],
-            ["if", ["<=", "h", 0], ["ret", -1]],
             [
-                "let*",
+                "let",
+                [["wantk", "i64", ["if", ["==", "alg", 1], 16, 32]]],
+                ["if", ["!=", ["call", "rt_w1d_sslot_meta_len", "h"], "wantk"], ["ret", -1]],
                 [
-                    ["wantk", "i64", ["if", ["or", ["==", "alg", 1], ["==", "alg", 5]], 16, 32]],
-                    ["idx", "i64", ["and", "h", 4095]],
-                    ["gen", "i64", ["shr", "h", 12]],
-                    ["hdr", "ptr", ["i64->ptr", ["call", "rt_w1d_sslot_hdr"]]],
-                    ["tbl", "i64", ["load-acq", "i64", "hdr", 8]],
-                    ["hasc", "i64", 0]
-                ],
-                [
-                    "impl",
-                    ["x86-64", ["set!", "hasc", 1]],
-                    ["aarch64", ["if", ["!=", "alg", 5], ["set!", "hasc", 1]]],
-                    ["portable", ["set!", "hasc", 0]]
-                ],
-                ["if", ["or", ["<=", "gen", 0], ["==", "tbl", 0]], ["ret", -1]],
-                [
-                    "let",
-                    [["sp", "ptr", ["i64->ptr", ["+", "tbl", ["shl", "idx", 7]]]]],
+                    "let*",
                     [
-                        "if",
-                        ["and", ["!=", "hasc", 0], ["!=", ["and", "fl", 2], 0]],
+                        ["idx", "i64", ["and", "h", 4095]],
+                        ["gen", "i64", ["shr", "h", 12]],
+                        ["hdr", "ptr", ["i64->ptr", ["call", "rt_w1d_sslot_hdr"]]],
+                        ["tbl", "i64", ["load-acq", "i64", "hdr", 8]]
+                    ],
+                    ["if", ["==", "tbl", 0], ["ret", -1]],
+                    [
+                        "let",
+                        [["sp", "ptr", ["i64->ptr", ["+", "tbl", ["shl", "idx", 7]]]]],
                         [
-                            "let*",
+                            "if",
+                            ["and", ["!=", ["call", "rt_w1d_sslot_gcm_has_cache"], 0], ["!=", ["and", "fl", 2], 0]],
                             [
-                                ["c0", "i64", ["load-acq", "i64", "hdr", 32]],
-                                ["ctbl", "i64", ["if", ["!=", "c0", 0], "c0", ["call", "rt_w1d_sslot_gcm_table"]]]
-                            ],
-                            [
-                                "if",
-                                ["!=", "ctbl", 0],
+                                "let",
+                                [["ctbl", "i64", ["call", "rt_w1d_sslot_gcm_table"]]],
                                 [
-                                    "let",
-                                    [["sh", "i64", 0], ["st_p", "i64", 1], ["k", "i64", 0]],
+                                    "if",
+                                    ["!=", "ctbl", 0],
                                     [
-                                        "impl",
-                                        ["wasm32", ["progn"]],
+                                        "let*",
                                         [
-                                            "portable",
-                                            [
-                                                "let",
-                                                [["b", "i64", ["tc-load", "base"]]],
-                                                ["set!", "sh", ["and", ["+", ["shr", "b", 14], ["shr", "b", 18]], 15]]
-                                            ],
-                                            [
-                                                "if",
-                                                ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0], 0],
-                                                ["set!", "st_p", 0]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        "let",
-                                        [["sbase", "i64", ["+", "ctbl", ["shl", "sh", 15]]]],
+                                            ["sh", "i64", ["call", "rt_w1d_sslot_shard"]],
+                                            ["sbase", "i64", ["+", "ctbl", ["shl", "sh", 15]]],
+                                            ["k", "i64", 0]
+                                        ],
                                         [
                                             "while",
                                             ["<", "k", 4],
                                             [
                                                 "let*",
                                                 [
-                                                    ["ep", "i64", ["+", "sbase", ["shl", ["and", ["+", ["+", "h", "alg"], "k"], 15], 11]]],
+                                                    ["ep", "i64", ["+", "sbase", ["shl", ["and", ["+", "h", "k"], 15], 11]]],
                                                     ["e", "ptr", ["i64->ptr", "ep"]]
                                                 ],
                                                 [
@@ -1763,50 +1692,39 @@ private func xaAirRtW1dSslotGcmAcq() -> Any? {
                                                         ]
                                                     ],
                                                     [
-                                                        "if",
-                                                        ["!=", "st_p", 0],
+                                                        "progn",
+                                                        ["call-void", "rt_w1d_sslot_ent_lock", "e"],
                                                         [
                                                             "if",
-                                                            ["==", ["load", "i64", "sp", 0], "gen"],
-                                                            ["progn", ["store", "i64", "info", 0, "ep"], ["store", "i64", "info", 8, 2], ["ret", "wantk"]],
-                                                            ["ret", -1]
-                                                        ],
-                                                        [
-                                                            "progn",
-                                                            ["call-void", "rt_w1d_sslot_ent_lock", "e"],
                                                             [
-                                                                "if",
+                                                                "and",
+                                                                ["==", ["load", "i64", "e", 0], "h"],
                                                                 [
                                                                     "and",
-                                                                    ["==", ["load", "i64", "e", 0], "h"],
-                                                                    [
-                                                                        "and",
-                                                                        ["==", ["load", "i64", "e", 8], "alg"],
-                                                                        ["and", ["==", ["load", "i64", "e", 24], "fl"], ["==", ["load", "i64", "e", 16], 2]]
-                                                                    ]
-                                                                ],
-                                                                [
-                                                                    "if",
-                                                                    ["==", ["load-acq", "i64", "sp", 0], "gen"],
-                                                                    [
-                                                                        "progn",
-                                                                        ["store", "i64", "e", 32, ["+", ["load", "i64", "e", 32], 1]],
-                                                                        ["call-void", "rt_w1d_sslot_ent_unlock", "e"],
-                                                                        ["store", "i64", "info", 0, "ep"],
-                                                                        ["store", "i64", "info", 8, 2],
-                                                                        ["ret", "wantk"]
-                                                                    ],
-                                                                    ["progn", ["call-void", "rt_w1d_sslot_ent_unlock", "e"], ["ret", -1]]
+                                                                    ["==", ["load", "i64", "e", 8], "alg"],
+                                                                    ["and", ["==", ["load", "i64", "e", 24], "fl"], ["==", ["load", "i64", "e", 16], 2]]
                                                                 ]
                                                             ],
-                                                            ["call-void", "rt_w1d_sslot_ent_unlock", "e"]
-                                                        ]
+                                                            [
+                                                                "if",
+                                                                ["==", ["load-acq", "i64", "sp", 0], "gen"],
+                                                                [
+                                                                    "progn",
+                                                                    ["store", "i64", "e", 32, ["+", ["load", "i64", "e", 32], 1]],
+                                                                    ["call-void", "rt_w1d_sslot_ent_unlock", "e"],
+                                                                    ["store", "i64", "info", 0, "ep"],
+                                                                    ["store", "i64", "info", 8, 2],
+                                                                    ["ret", "wantk"]
+                                                                ],
+                                                                ["progn", ["call-void", "rt_w1d_sslot_ent_unlock", "e"], ["ret", -1]]
+                                                            ]
+                                                        ],
+                                                        ["call-void", "rt_w1d_sslot_ent_unlock", "e"]
                                                     ]
                                                 ]
                                             ],
                                             ["set!", "k", ["+", "k", 1]]
                                         ],
-                                        ["if", ["!=", ["call", "rt_w1d_sslot_meta_len", "h"], "wantk"], ["ret", -1]],
                                         ["call-void", "rt_w1d_sslot_mark_shard", "sh"],
                                         ["set!", "k", 0],
                                         [
@@ -1815,7 +1733,7 @@ private func xaAirRtW1dSslotGcmAcq() -> Any? {
                                             [
                                                 "let*",
                                                 [
-                                                    ["ep", "i64", ["+", "sbase", ["shl", ["and", ["+", ["+", "h", "alg"], "k"], 15], 11]]],
+                                                    ["ep", "i64", ["+", "sbase", ["shl", ["and", ["+", "h", "k"], 15], 11]]],
                                                     ["e", "ptr", ["i64->ptr", "ep"]]
                                                 ],
                                                 [
@@ -1848,7 +1766,7 @@ private func xaAirRtW1dSslotGcmAcq() -> Any? {
                                                                     ],
                                                                     [
                                                                         "progn",
-                                                                        ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96],
+                                                                        ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 32],
                                                                         ["call-void", "rt_w1d_sslot_ent_unlock", "e"],
                                                                         ["ret", -1]
                                                                     ]
@@ -1864,16 +1782,16 @@ private func xaAirRtW1dSslotGcmAcq() -> Any? {
                                     ]
                                 ]
                             ]
-                        ]
-                    ],
-                    [
-                        "let",
-                        [["got", "i64", ["call", "rt_w1d_sslot_read", "h", "kbuf"]]],
+                        ],
                         [
-                            "if",
-                            ["==", "got", "wantk"],
-                            ["ret", "wantk"],
-                            ["progn", ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96], ["ret", -1]]
+                            "let",
+                            [["got", "i64", ["call", "rt_w1d_sslot_read", "h", "kbuf"]]],
+                            [
+                                "if",
+                                ["==", "got", "wantk"],
+                                ["ret", "wantk"],
+                                ["progn", ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 32], ["ret", -1]]
+                            ]
                         ]
                     ]
                 ]
@@ -1940,37 +1858,8 @@ private func xaAirRtW1dSslotAead() -> Any? {
                             ["store", "i64", "ctx", 104, 0],
                             [
                                 "let",
-                                [
-                                    [
-                                        "ok",
-                                        "i64",
-                                        [
-                                            "if",
-                                            ["!=", ["and", "fl", 2], 0],
-                                            [
-                                                "if",
-                                                ["==", "alg", 1],
-                                                ["call", "rt_aead_aes128_gcm_hw", ["ptr->i64", "ctx"]],
-                                                ["call", "rt_aead_aes256_gcm_hw", ["ptr->i64", "ctx"]]
-                                            ],
-                                            ["call", "rt_w1d_aes_gcm_sw", "ctx", ["if", ["==", "alg", 1], 10, 14]]
-                                        ]
-                                    ],
-                                    ["mc", "i64", 0]
-                                ],
-                                [
-                                    "impl",
-                                    ["wasm32", ["progn"]],
-                                    [
-                                        "portable",
-                                        ["set!", "mc", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0]]
-                                    ]
-                                ],
-                                [
-                                    "if",
-                                    ["and", ["!=", "cep", 0], ["or", ["!=", "cmode", 2], ["!=", "mc", 0]]],
-                                    ["call-void", "rt_w1d_sslot_gcm_release", "cep", "cmode"]
-                                ],
+                                [["ok", "i64", ["call", "rt_w1d_aes_gcm_dispatch", "ctx", ["if", ["==", "alg", 1], 10, 14]]]],
+                                ["if", ["!=", "cep", 0], ["call-void", "rt_w1d_sslot_gcm_release", "cep", "cmode"]],
                                 ["if", ["!=", "cmode", 2], ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 32]],
                                 ["ret", "ok"]
                             ]
@@ -2350,31 +2239,14 @@ private func xaAirRtW1dSslotAeadInto() -> Any? {
                         ],
                         [
                             "let",
-                            [
-                                ["sb", "i64", ["tc-load", "sandbox"]],
-                                ["reuse", "i64", 0],
-                                ["obj", "i64", 0],
-                                ["dobj", "i64", ["-", ["val->i64", "dst"], 5]]
-                            ],
+                            [["sb", "i64", ["tc-load", "sandbox"]], ["reuse", "i64", 0], ["obj", "i64", 0]],
                             [
                                 "if",
                                 [
                                     "and",
                                     ["!=", "affine", 0],
                                     ["!=", "sb", 2],
-                                    [
-                                        "or",
-                                        [
-                                            "and",
-                                            ["==", ["tc-load", "arena-base"], 0],
-                                            [
-                                                "and",
-                                                ["u>=", "dobj", ["tc-load", "nursery-start"]],
-                                                ["u<", "dobj", ["tc-load", "nursery-end"]]
-                                            ]
-                                        ],
-                                        ["==", ["call", "rt_w1d_vec_writable", "dobj"], 1]
-                                    ]
+                                    ["==", ["call", "rt_w1d_vec_writable", ["-", ["val->i64", "dst"], 5]], 1]
                                 ],
                                 [
                                     "if",
@@ -2911,11 +2783,7 @@ private func xaAirRtW1dSslotTls13Ops() -> Any? {
                         [
                             "trunc",
                             "i32",
-                            [
-                                "xor",
-                                ["zext", "i64", ["load", "i32", "ivbuf", 4]],
-                                ["zext", "i64", ["bswap32", ["trunc", "i32", ["shr", "seq", 32]]]]
-                            ]
+                            ["xor", ["load", "i32", "ivbuf", 4], ["bswap32", ["trunc", "i32", ["shr", "seq", 32]]]]
                         ]
                     ],
                     [
@@ -2923,15 +2791,7 @@ private func xaAirRtW1dSslotTls13Ops() -> Any? {
                         "i32",
                         "nonce",
                         8,
-                        [
-                            "trunc",
-                            "i32",
-                            [
-                                "xor",
-                                ["zext", "i64", ["load", "i32", "ivbuf", 8]],
-                                ["zext", "i64", ["bswap32", ["trunc", "i32", "seq"]]]
-                            ]
-                        ]
+                        ["trunc", "i32", ["xor", ["load", "i32", "ivbuf", 8], ["bswap32", ["trunc", "i32", "seq"]]]]
                     ],
                     [
                         "let",
@@ -3632,79 +3492,47 @@ private func xaAirRtW1dSslotKdf() -> Any? {
                     [
                         ["h", "i64", ["sar", "wh", 3]],
                         ["out", "val", ["call", "rt_str_alloc", 16]],
+                        ["kbuf", "ptr", ["alloca", 96]],
+                        ["klen", "i64", ["call", "rt_w1d_sslot_read", "h", "kbuf"]],
                         ["op", "i64", ["+", ["-", ["val->i64", "out"], 2], 16]],
                         ["bp", "i64", ["+", ["-", ["val->i64", "blk"], 2], 16]],
-                        ["fl", "i64", ["call", "rt_w1d_aead_hw_flags"]],
-                        ["kbuf", "ptr", ["alloca", 96]],
-                        ["info", "ptr", ["alloca", 16]]
+                        ["done", "i64", 0]
                     ],
                     [
                         "if",
-                        ["!=", ["and", "fl", 2], 0],
+                        ["!=", "klen", 16],
                         [
-                            "let",
-                            [["klen", "i64", ["call", "rt_w1d_sslot_gcm_acquire", "h", 5, "fl", "kbuf", "info"]]],
-                            [
-                                "if",
-                                ["!=", "klen", 16],
-                                [
-                                    "progn",
-                                    ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96],
-                                    ["call-void", "rt_fatal_str", ["data", "rt_d_sslot_bad"]],
-                                    ["ret", [nil]]
-                                ]
-                            ],
-                            [
-                                "let",
-                                [
-                                    ["cep", "i64", ["load", "i64", "info", 0]],
-                                    ["cmode", "i64", ["load", "i64", "info", 8]],
-                                    ["ctx", "ptr", ["alloca", 40]],
-                                    ["mc", "i64", 0]
-                                ],
-                                ["store", "i64", "ctx", 0, ["ptr->i64", "kbuf"]],
-                                ["store", "i64", "ctx", 8, "bp"],
-                                ["store", "i64", "ctx", 16, "op"],
-                                ["store", "i64", "ctx", 24, "cep"],
-                                ["store", "i64", "ctx", 32, "cmode"],
-                                ["call", "rt_aead_aes128_ecb_hw", ["ptr->i64", "ctx"]],
-                                [
-                                    "impl",
-                                    ["wasm32", ["progn"]],
-                                    [
-                                        "portable",
-                                        ["set!", "mc", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_multicore_active"]], 0]]
-                                    ]
-                                ],
-                                [
-                                    "if",
-                                    ["and", ["!=", "cep", 0], ["or", ["!=", "cmode", 2], ["!=", "mc", 0]]],
-                                    ["call-void", "rt_w1d_sslot_gcm_release", "cep", "cmode"]
-                                ],
-                                ["if", ["!=", "cmode", 2], ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 16]],
-                                ["ret", "out"]
-                            ]
+                            "progn",
+                            ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96],
+                            ["call-void", "rt_fatal_str", ["data", "rt_d_sslot_bad"]],
+                            ["ret", [nil]]
                         ]
                     ],
                     [
-                        "let",
-                        [["klen", "i64", ["call", "rt_w1d_sslot_read", "h", "kbuf"]], ["rk", "ptr", ["alloca", 176]]],
+                        "if",
+                        ["!=", ["and", ["call", "rt_w1d_aead_hw_flags"], 2], 0],
                         [
-                            "if",
-                            ["!=", "klen", 16],
-                            [
-                                "progn",
-                                ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96],
-                                ["call-void", "rt_fatal_str", ["data", "rt_d_sslot_bad"]],
-                                ["ret", [nil]]
-                            ]
-                        ],
-                        ["call-void", "rt_w1d_aes128_expand_sw", ["ptr->i64", "kbuf"], "rk"],
-                        ["call-void", "rt_w1d_aes_enc_sw", "rk", 10, "bp", "op"],
-                        ["call-void", "rt_w1d_aead_zero_buf", "rk", 176],
-                        ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 16],
-                        ["ret", "out"]
-                    ]
+                            "let",
+                            [["ctx", "ptr", ["alloca", 24]]],
+                            ["store", "i64", "ctx", 0, ["ptr->i64", "kbuf"]],
+                            ["store", "i64", "ctx", 8, "bp"],
+                            ["store", "i64", "ctx", 16, "op"],
+                            ["if", ["==", ["call", "rt_aead_aes128_ecb_hw", ["ptr->i64", "ctx"]], 0], ["set!", "done", 1]]
+                        ]
+                    ],
+                    [
+                        "if",
+                        ["==", "done", 0],
+                        [
+                            "let",
+                            [["rk", "ptr", ["alloca", 176]]],
+                            ["call-void", "rt_w1d_aes128_expand_sw", ["ptr->i64", "kbuf"], "rk"],
+                            ["call-void", "rt_w1d_aes_enc_sw", "rk", 10, "bp", "op"],
+                            ["call-void", "rt_w1d_aead_zero_buf", "rk", 176]
+                        ]
+                    ],
+                    ["call-void", "rt_w1d_aead_zero_buf", "kbuf", 96],
+                    ["ret", "out"]
                 ]
             ]
         ],

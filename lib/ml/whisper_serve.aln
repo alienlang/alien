@@ -60,10 +60,6 @@
                          (n-mels i64) (max-src i64) (max-tgt i64) (vocab i64)) -> WhConfig
     (make-whconfig enc-l dec-l dim heads (fx/ dim heads) ffn n-mels max-src max-tgt vocab (align16 vocab) 0.00001))
 
-  ;; True when v is a fixnum within [lo, hi] (guards against BigInts and out-of-range config dimensions).
-  (def- wh-cfg-range-p ((v any) (lo i64) (hi i64)) -> bool
-    (and (fixnump v) (fx>= v lo) (fx<= v hi)))
-
   ;; Parses a HuggingFace Whisper config.json string into (ok . WhConfig) or (err . msg).
   (def wh-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
@@ -81,11 +77,7 @@
                    (ms (sj/jget-int m "max_source_positions" 1500))
                    (mt (sj/jget-int m "max_target_positions" 448))
                    (v (sj/jget-int m "vocab_size" 51866)))
-              (if (or (not (wh-cfg-range-p el 1 1024)) (not (wh-cfg-range-p dl 1 1024))
-                      (not (wh-cfg-range-p d 64 65536)) (not (wh-cfg-range-p nh 1 1024))
-                      (not (wh-cfg-range-p ffn 1 1048576)) (not (wh-cfg-range-p nm 1 4096))
-                      (not (wh-cfg-range-p ms 1 65536)) (not (wh-cfg-range-p mt 1 65536))
-                      (not (wh-cfg-range-p v 1 16777216)) (not (fx= (fxmod d nh) 0)))
+              (if (or (fx< el 1) (fx< dl 1) (fx< d 64) (fx< nh 1) (not (fx= (fxmod d nh) 0)))
                 (cons 'err "wh-parse-config-json: invalid Whisper config fields")
                 (cons 'ok (make-whconfig el dl d nh (fx/ d nh) ffn nm ms mt v (align16 v) 0.00001)))))))))
 

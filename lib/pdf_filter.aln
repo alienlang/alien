@@ -120,24 +120,25 @@
   ;; Absolute value of a fixnum.
   (def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- x) x))
 
-  ;; Strictly self-tail-recursive PNG predictor loop over all rows and columns (O(1) stack under --wasm-no-tail-call).
-  ;; Rows alternate between the two halves of win; i == -1 starts the next row by reading and validating its filter byte.
-  (def- png-loop ((data str) (n i64) (row i64) (rows i64) (rb i64) (bpp i64) (win !u8-vec) (sb !strbuf)
-                  (src i64) (cur i64) (prev i64) (ft i64) (i i64)) -> (r/Result str str)
-    (cond
-      ((fx< i 0)
-       (if (fx>= row rows) (r/Ok (strbuf-to-str sb))
-         (let* ((s0 (fx* row (fx+ rb 1))) (ft0 (byte data s0)) (c0 (if (fx= (fxand row 1) 0) 0 rb))
-                (p0 (if (fx= c0 0) rb 0)))
-           (if (fx> ft0 4) (r/Err "pdf: unsupported PNG predictor filter")
-             (png-loop data n row rows rb bpp win sb s0 c0 p0 ft0 0)))))
-      ((fx>= i rb) (png-loop data n (fx+ row 1) rows rb bpp win sb src cur prev ft -1))
-      (t (let* ((raw (if (fx< (fx+ src (fx+ i 1)) n) (byte data (fx+ src (fx+ i 1))) 0))
-                (left (if (fx>= i bpp) (u8-vec-ref win (fx+ cur (fx- i bpp))) 0))
-                (up (u8-vec-ref win (fx+ prev i)))
-                (ul (if (fx>= i bpp) (u8-vec-ref win (fx+ prev (fx- i bpp))) 0))
-                (v (fxand (fx+ raw (case ft ((1) left) ((2) up) ((3) (fxshr (fx+ left up) 1)) ((4) (paeth left up ul)) (else 0))) 255)))
-           (png-loop data n row rows rb bpp (u8-vec-set win (fx+ cur i) v) (strbuf-push-byte! sb v) src cur prev ft (fx+ i 1))))))
+  ;; Decodes one PNG row of rb bytes from data[src] (filter byte at src) into the window half at cur, reading the
+  ;; previous row from the other half and pushing each decoded byte to the output; then continues with the next row.
+  (def- png-row ((data str) (n i64) (row i64) (rows i64) (rb i64) (bpp i64) (win !u8-vec) (sb !strbuf) (src i64)
+                 (cur i64) (prev i64) (ft i64) (i i64)) -> (r/Result str str)
+    (if (fx>= i rb) (png-rows data n (fx+ row 1) rows rb bpp win sb)
+      (let* ((raw (if (fx< (fx+ src (fx+ i 1)) n) (byte data (fx+ src (fx+ i 1))) 0))
+             (left (if (fx>= i bpp) (u8-vec-ref win (fx+ cur (fx- i bpp))) 0))
+             (up (u8-vec-ref win (fx+ prev i)))
+             (ul (if (fx>= i bpp) (u8-vec-ref win (fx+ prev (fx- i bpp))) 0))
+             (v (fxand (fx+ raw (case ft ((1) left) ((2) up) ((3) (fxshr (fx+ left up) 1)) ((4) (paeth left up ul)) (else 0))) 255)))
+        (png-row data n row rows rb bpp (u8-vec-set win (fx+ cur i) v) (strbuf-push-byte! sb v) src cur prev ft (fx+ i 1)))))
+
+  ;; Row loop of png-unpredict: rows alternate between the two halves of the window.
+  (def- png-rows ((data str) (n i64) (row i64) (rows i64) (rb i64) (bpp i64) (win !u8-vec) (sb !strbuf)) -> (r/Result str str)
+    (if (fx>= row rows) (r/Ok (strbuf-to-str sb))
+      (let* ((src (fx* row (fx+ rb 1))) (ft (byte data src)) (cur (if (fx= (fxand row 1) 0) 0 rb))
+             (prev (if (fx= cur 0) rb 0)))
+        (if (fx> ft 4) (r/Err "pdf: unsupported PNG predictor filter")
+          (png-row data n row rows rb bpp win sb src cur prev ft 0)))))
 
   ;; Reverses PNG prediction (filter byte per row: None, Sub, Up, Average, Paeth). A short final row is padded with
   ;; zeros, as pypdf does. bpp is max(1, ceil(colors * bpc / 8)).
@@ -149,7 +150,7 @@
           ((fx= n 0) (r/Ok ""))
           ((fx> (fx+ rb 1) n) (r/Err "pdf: predictor row longer than the data"))
           ((fx> (fx* rows rb) max-out) (r/Err (too-big)))
-          (t (png-loop data n 0 rows rb bpp (u8-vec-make (fx* 2 rb) 0) (strbuf-new (fx* rows rb)) 0 0 0 0 -1))))))
+          (t (png-rows data n 0 rows rb bpp (u8-vec-make (fx* 2 rb) 0) (strbuf-new (fx* rows rb))))))))
 
   ;; Predictor parameters in range: 1..16777216 columns, 1..16 colors, 1..16 bits per component.
   (def- predictor-parms-ok? ((cols i64) (colors i64) (bpc i64)) -> bool

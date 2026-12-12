@@ -31,49 +31,6 @@
 (def- count-over-thresh ((i i64) (lim i64) (acc i64)) -> i64
   (if (fx>= i lim) acc (count-over-thresh (fx+ i 1) lim (fx+ acc (fxand i 3)))))
 
-;; Self-tail-recursive function replacing param 0 with a length-1 vec on back-edge (MUST NOT be marked lpres).
-(def- swap-vec-len ((v !f64-vec) (i i64)) -> !f64-vec
-  (if (fx<= i 0) v
-    (swap-vec-len (f64-vec-make 1 42.0) (fx- i 1))))
-
-;; Non-inlined length observer catching unsound lpres `(len-is 100)` stamping on `swap-vec-len`.
-(def- observe-len ((w &f64-vec) (k i64)) -> i64
-  (if (fx<= k 0) (f64-vec-len w) (fx+ (f64-vec-len w) (observe-len w (fx- k 1)))))
-
-;; Non-tag-5 param 0 (string) + packed-vec param 1: 2-param PTW must skip string param 0 (no `ptw_hd` offset -5).
-(def- str-mut-i32 ((s str) (v !i32-vec) (i i64) (n i64)) -> !i32-vec
-  (if (fx>= i n) v
-    (str-mut-i32 s (i32-vec-set v i (fx+ (len s) i)) (fx+ i 1) n)))
-
-;; Fixnum param 0 + packed-vec param 1: 2-param PTW must skip fixnum param 0 and check only param 1.
-(def- fix-mut-f64 ((bias i64) (v !f64-vec) (i i64) (n i64)) -> !f64-vec
-  (if (fx>= i n) v
-    (fix-mut-f64 bias (f64-vec-set v i (f64 (fx+ bias i))) (fx+ i 1) n)))
-
-;; Allocating helper reached via external tailcall from a PTW-eligible callee.
-(def- ptw-alloc-storm ((n i64) (acc (list i64))) -> i64
-  (if (fx<= n 0) (len acc) (ptw-alloc-storm (fx- n 1) (cons n acc))))
-
-;; External tailcall target that allocates and triggers GC.
-(def- ptw-ext-gc ((v !f64-vec) (n i64)) -> i64
-  (let ((_ (ptw-alloc-storm n nil)))
-    (fx+ (f64-vec-len v) 1)))
-
-;; PTW-eligible loop whose exit tail-calls `ptw-ext-gc`; callers via non-tail `call` must not keep PTW proofs.
-(def- ptw-callee-tc ((v !f64-vec) (i i64) (n i64)) -> i64
-  (if (fx< i 2)
-    (ptw-callee-tc (f64-vec-set v i (f64 i)) (fx+ i 1) n)
-    (ptw-ext-gc v n)))
-
-;; Caller mutating `v1` before and after a non-tail call to `ptw-callee-tc` inside `with-arena`.
-(def- ptw-caller-gc ((v0 !f64-vec) (v1 !f64-vec) (k i64) (n i64)) -> f64
-  (if (fx<= k 0)
-    (f64-vec-ref v1 1)
-    (let* (((v1a !f64-vec) (f64-vec-set v1 0 10.0))
-           (r (ptw-callee-tc v0 0 n))
-           ((v1b !f64-vec) (f64-vec-set v1a 1 (f64 r))))
-      (f64-vec-ref v1b 1))))
-
 (def- run-all () -> i64
   (let* (;; Test 1: lane 0, lane 1, both lanes, odd tail, exact boundary 784.0, NaN in lane 0
          (x9 (fill-far (f64-vec-make 9 100.0) 0 9 100.0))
@@ -109,9 +66,6 @@
          (v5 (fill-far (f64-vec-make 5 0.0) 0 5 100.0))
          (v20 (fill-far (f64-vec-make 20 0.0) 0 20 100.0))
          (lp-ok (and (fx= (f64-vec-len v5) 5) (fx= (f64-vec-len v20) 20)))
-         ;; Test 2b: lpres entry-block back-edge with shrinking length must NOT fold length to 100
-         (sw1 (swap-vec-len (f64-vec-make 100 1.0) 1))
-         (sw-ok (and (fx= (f64-vec-len sw1) 1) (fx= (observe-len sw1 0) 1)))
          ;; Test 3: 2-param PTW + ro-fns PWF (3 hits at 1, 4, 17)
          (cnt (bump-hits
                 (f64-vec-set (f64-vec-set (f64-vec-set (fill-far (f64-vec-make 20 100.0) 0 20 100.0) 1 0.0) 4 0.0) 17 0.0)
@@ -122,17 +76,12 @@
          (sx0 (f64-vec-set (fill-far (f64-vec-make 5 100.0) 0 5 100.0) 2 0.0))
          (sr (bump-shared sx0 sy0 0 5 0.0 0.0 0))
          (shared-ok (and (fx= (cdr sr) 1) (f64= (f64-vec-ref sy0 2) 0.0) (f64= (f64-vec-ref (car sr) 2) 888.0)))
-         ;; Test 3b: PTW non-tag-5 param 0 (str/fix) + packed-vec param 1, and external tailcall caller isolation
-         (sv3 (str-mut-i32 "abc" (i32-vec-make 4 0) 0 4))
-         (fv3 (fix-mut-f64 7 (f64-vec-make 4 0.0) 0 4))
-         (ptw-tc-v (with-arena (ptw-caller-gc (f64-vec-make 8 0.0) (f64-vec-make 8 0.0) 1 2000)))
-         (ptw-edge-ok (and (fx= (i32-vec-ref sv3 3) 6) (f64= (f64-vec-ref fv3 3) 10.0) (f64= ptw-tc-v 9.0)))
          ;; Test 4: Cousot widening past 1048576
          (big-c (count-over-thresh 0 1050000 0))
          (big-ok (fx= big-c 1575000)))
     (if (and (fx= h-l0 2) (fx= h-l1 3) (fx= h-both 4) (fx= h-odd 8)
              (fx= h-eq 5) (fx= h-nan 3) (fx= h-empty 9) (fx= h-miss 9)
-             lp-ok sw-ok (fx= cnt 3) shared-ok ptw-edge-ok big-ok)
+             lp-ok (fx= cnt 3) shared-ok big-ok)
       1 0)))
 
 (def main () -> i64

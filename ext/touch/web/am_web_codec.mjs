@@ -1,15 +1,10 @@
 import * as AM from "./am_web_protocol.mjs";
 export {AM};
-const QN=AM.AM_Q4_COORD_MIN,QX=AM.AM_Q4_COORD_MAX;
-const q4=(v,m=QN)=>v>=m&&v<=QX,M=Math;
+const QN=AM.AM_Q4_COORD_MIN,QX=AM.AM_Q4_COORD_MAX,q4=(v,m=QN)=>v>=m&&v<=QX,M=Math;
 export const cl=(v,a,b)=>(v>a?(v<b?v:b):a),nf=(v)=>(v-v===0?+v:0);
 const isI32=(v)=>typeof v==="number"&&(v|0)===v,fin=(v)=>M.round(nf(v));
-export const viewCount=AM.amProfileViewCount;
-export const propIsI32=AM.amProfilePropI32Admitted;
-export const propIsStr=AM.amProfilePropStrAdmitted;
-export const evAdmitted=AM.amProfileEventAdmitted;
-export const effAdmitted=AM.amProfileEffectAdmitted;
-export const capMask=AM.amProfileCapMask;
+export const viewCount=AM.amProfileViewCount,propIsI32=AM.amProfilePropI32Admitted,propIsStr=AM.amProfilePropStrAdmitted;
+export const evAdmitted=AM.amProfileEventAdmitted,effAdmitted=AM.amProfileEffectAdmitted,capMask=AM.amProfileCapMask;
 export const evBindable=(p,k)=>AM.amProfileEventBindable(p,p>1?12:0,k);
 const R={3:[16,4096],4:[100,900],5:[0,QX],6:[0,QX],8:[0,255],10:[0,1],11:[0,1],12:[0,1],14:[0,65535],15:[0,2],17:[0,QX],19:[0,256],20:[0,1],21:[0,2],22:[0,7],23:[16,4096],24:[QN,QX],25:[QN,QX],26:[-5760,5760],27:[0,1e4],28:[0,3],29:[0,2],30:[0,4],31:[0,4],32:[0,1]};
 export const propValid=(p,id,v)=>propIsI32(p,id)&&isI32(v)&&(!R[id]||(v>=R[id][0]&&v<=R[id][1]));

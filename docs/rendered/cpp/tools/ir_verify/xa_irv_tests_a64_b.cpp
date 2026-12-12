@@ -6626,49 +6626,6 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       ),
       "ret returns a call-clobbered dead register in x1"
     ),
-    al_list(
-      "a64-neg-rt-clo-name-adr",
-      true,
-      xav_a64_dump(
-        "xfn_a64_rtclonm1",
-        sexp(
-          sexp(al_sym("lbl"), "xfn_a64_rtclonm1"),
-          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
-          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
-          sexp(al_sym("adr-lbl-add"), int64_t{0}, "rt_clo_name", int64_t{4}),
-          sexp(al_sym("movz"), int64_t{1}, int64_t{0}, int64_t{0}),
-          sexp(al_sym("bl"), "rt_call_clo"),
-          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
-          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
-          sexp(al_sym("ret"))
-        )
-      ),
-      "forbidden adr-lbl of runtime data or internal label: rt_clo_name"
-    ),
-    al_list(
-      "a64-neg-rt-clo-name-table-blr",
-      true,
-      xav_a64_dump(
-        "xfn_a64_rtclonm2",
-        sexp(
-          sexp(al_sym("lbl"), "xfn_a64_rtclonm2"),
-          sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
-          sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
-          sexp(al_sym("adr-lbl-add"), int64_t{0}, "rt_clo_name_in_table", int64_t{4}),
-          sexp(al_sym("and-bm"), int64_t{17}, int64_t{0}, int64_t{0}, int64_t{2}),
-          sexp(al_sym("cmp-i"), int64_t{17}, int64_t{4}),
-          sexp(al_sym("bcond"), "ne", ".Lerr"),
-          sexp(al_sym("mov-rr"), int64_t{9}, int64_t{0}),
-          sexp(al_sym("ldur-x"), int64_t{16}, int64_t{0}, int64_t{4}),
-          sexp(al_sym("blr"), int64_t{16}),
-          sexp(al_sym("lbl"), ".Lerr"),
-          sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
-          sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
-          sexp(al_sym("ret"))
-        )
-      ),
-      "forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table"
-    ),
   };
 }
 

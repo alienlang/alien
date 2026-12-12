@@ -195,10 +195,6 @@
            (reverse acc))
           (t (collect-decl-idents s0 (fx+ i 1) depth 0 nil acc))))))
 
-  ;; True when trimmed line is the canonical AM namespace re-export (`export { AM };` or compact `export {AM};`).
-  (def- export-am-line? ((ln str)) -> bool
-    (or (equal ln "export { AM };") (equal ln "export {AM};")))
-
   ;; Collect top-level exported identifiers (const/let including multi-decl, function, async function, class, export { AM };).
   (def- collect-exports ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (res/Result (list str) str)
     (if (null lines)
@@ -211,7 +207,7 @@
               (collect-exports (cdr lines) nil acc)
               (let ((nxt (scan-backticks raw 0 nil 0)))
                 (cond
-                  ((export-am-line? ln)
+                  ((or (equal ln "export { AM };") (equal ln "export {AM};"))
                    (collect-exports (cdr lines) nxt (cons "AM" acc)))
                   ((str-starts-with ln "export const ")
                    (let ((ids (collect-decl-idents (sub ln 13 (len ln)) 0 0 0 t nil)))
@@ -303,7 +299,7 @@
              (t (res/Err (cat "web_bundle: unsupported import binding: " ln))))))
         ((str-starts-with ln "import ")
          (res/Err (cat "web_bundle: unsupported import form: " ln)))
-        ((export-am-line? ln) (res/Ok ""))
+        ((or (equal ln "export { AM };") (equal ln "export {AM};")) (res/Ok ""))
         ((or (str-starts-with ln "export const ")
              (str-starts-with ln "export let ")
              (str-starts-with ln "export function ")
@@ -810,7 +806,7 @@
 
   ;; Check whether a consumer module uses AM dynamically (AM[ / AM?. / bare AM) or shadows AM as a parameter/local.
   (def- am-unsafe-use-line? ((ln str)) -> bool
-    (if (or (str-starts-with ln "import ") (export-am-line? ln) (str-starts-with ln "//"))
+    (if (or (str-starts-with ln "import ") (equal ln "export { AM };") (equal ln "export {AM};") (str-starts-with ln "//"))
       nil
       (let ((n (len ln)))
         (am-unsafe-scan ln 0 n))))
@@ -832,49 +828,16 @@
       ((am-unsafe-use-line? (str-trim (car lines))) t)
       (t (am-unsafe-use-lines? (cdr lines)))))
 
-  ;; True iff a named-import specifier list inside `{ ... }` contains only plain identifiers separated by commas/spaces
-  ;; (no `as` aliasing, comments, wildcards, or non-identifier tokens).
-  (def- plain-named-imports? ((s str) (i i64) (n i64)) -> bool
-    (if (>= i n)
-      t
-      (let ((c (byte s i)))
-        (cond
-          ((or (= c 32) (= c 44)) (plain-named-imports? s (fx+ i 1) n))
-          ((wlex/ident-byte? c)
-           (let ((id (wlex/first-ident (sub s i n) 0)))
-             (if (or (= (len id) 0) (equal id "as"))
-               nil
-               (plain-named-imports? s (fx+ i (len id)) n))))
-          (t nil)))))
-
-  ;; True iff a line referencing ./am_web_codec.mjs is strictly `import {<plain idents>} from "./am_web_codec.mjs";`.
-  (def- safe-codec-import-line? ((ln str)) -> bool
-    (let* ((pfx "import {")
-           (sfx "} from \"./am_web_codec.mjs\";")
-           (pl (len pfx))
-           (sl (len sfx))
-           (n (len ln)))
-      (and (str-starts-with ln pfx)
-           (>= n (fx+ pl sl))
-           (equal (sub ln (fx- n sl) n) sfx)
-           (plain-named-imports? (sub ln pl (fx- n sl)) 0 (fx- (fx- n sl) pl)))))
-
-  ;; Check whether any consumer module references ./am_web_protocol.mjs using anything
-  ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or accesses ./am_web_codec.mjs
-  ;; via namespace import, export-star, dynamic import, or aliased AM binding (which can expose AM[key]).
+  ;; Check whether any consumer module imports from ./am_web_protocol.mjs using anything
+  ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or uses dynamic/shadowed/template AM.
   (def- proto-fold-safe-lines? ((lines (list str))) -> bool
     (if (null lines) t
       (let ((ln (str-trim (car lines))))
-        (cond
-          ((or (str-contains ln "\"./am_web_protocol.mjs\"") (str-contains ln "'./am_web_protocol.mjs'"))
-           (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
-             (proto-fold-safe-lines? (cdr lines))
-             nil))
-          ((or (str-contains ln "\"./am_web_codec.mjs\"") (str-contains ln "'./am_web_codec.mjs'"))
-           (if (safe-codec-import-line? ln)
-             (proto-fold-safe-lines? (cdr lines))
-             nil))
-          (t (proto-fold-safe-lines? (cdr lines)))))))
+        (if (and (str-starts-with ln "import ") (str-contains ln "\"./am_web_protocol.mjs\""))
+          (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
+            (proto-fold-safe-lines? (cdr lines))
+            nil)
+          (proto-fold-safe-lines? (cdr lines))))))
 
   (def- proto-fold-safe-mods? ((mods (list (pair str str)))) -> bool
     (if (null mods) t
@@ -991,7 +954,8 @@
     (if (null lines) nil
       (let ((ln (str-trim (car lines))))
         (cond
-          ((or (equal ln "") (str-starts-with ln "//") (str-starts-with ln "import ") (export-am-line? ln))
+          ((or (equal ln "") (str-starts-with ln "//") (str-starts-with ln "import ")
+               (equal ln "export { AM };") (equal ln "export {AM};"))
            (body-uses-am? (cdr lines)))
           ((contains-word? ln "AM" 0) t)
           (t (body-uses-am? (cdr lines)))))))
@@ -1250,69 +1214,36 @@
     (and (>= (len s0) 2) (let ((c0 (byte s0 0))) (and (>= c0 65) (<= c0 90)))
          (all-caps-ident-loop? s0 1)))
 
-  ;; Parse one binding item "<id> = AM.<fn>" -> id (or "").
-  (def- parse-am-alias-item ((item str)) -> str
-    (let* ((body (str-trim item))
-           (eq (str-index-of body "=")))
-      (if (< eq 0) ""
-        (let* ((lhs (str-trim (sub body 0 eq)))
-               (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
-          (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs)
-                   (str-starts-with rhs "AM.")
-                   (let ((fn (sub rhs 3 (len rhs))))
-                     (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
-            lhs
-            "")))))
-
-  ;; Parse comma-separated pure "<id> = AM.<fn>" items; returns list of (id . raw-item) iff EVERY item matches.
-  (def- parse-export-am-alias-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null items) (reverse acc)
-      (let* ((it (str-trim (car items)))
-             (id (parse-am-alias-item it)))
-        (if (= (len id) 0) nil
-          (parse-export-am-alias-items (cdr items) (cons (cons id it) acc))))))
-
-  ;; Parse top-level "export const <id1> = AM.<fn1>[, ...];" -> list of (id . raw-item) or nil.
-  (def- parse-export-am-aliases ((ln str)) -> (list (pair str str))
+  ;; Parse a pure single-binding alias line "export const <id> = AM.<fn>;" -> id (or "").
+  (def- parse-export-am-alias ((ln str)) -> str
     (if (and (str-starts-with ln "export const ") (str-ends-with ln ";"))
-      (let ((body (str-trim (sub ln 13 (fx- (len ln) 1)))))
-        (parse-export-am-alias-items (str-split-comma body) nil))
-      nil))
+      (let* ((body (str-trim (sub ln 13 (fx- (len ln) 1))))
+             (eq (str-index-of body "=")))
+        (if (< eq 0) ""
+          (let* ((lhs (str-trim (sub body 0 eq)))
+                 (rhs (str-trim (sub body (fx+ eq 1) (len body)))))
+            (if (and (> (len lhs) 0) (equal (wlex/first-ident lhs 0) lhs)
+                     (str-starts-with rhs "AM.")
+                     (let ((fn (sub rhs 3 (len rhs))))
+                       (and (> (len fn) 0) (equal (wlex/first-ident fn 0) fn))))
+              lhs
+              ""))))
+      ""))
 
   ;; Count whole-word occurrences of nm in lines.
   (def- count-word-in-lines ((lines (list str)) (nm str) (acc i64)) -> i64
     (if (null lines) acc
       (count-word-in-lines (cdr lines) nm (fx+ acc (if (contains-word? (car lines) nm 0) 1 0)))))
 
-  ;; Filter parsed AM alias pairs, keeping only bindings used externally or elsewhere in the module.
-  (def- keep-live-am-alias-items ((all (list str)) (pairs (list (pair str str))) (used (map str bool))
-                                  (acc (list str))) -> (list str)
-    (if (null pairs) (reverse acc)
-      (let* ((p (car pairs))
-             (id (car p))
-             (dead (and (not (has used id)) (= (count-word-in-lines all id 0) 1))))
-        (keep-live-am-alias-items all (cdr pairs) used (if dead acc (cons (cdr p) acc))))))
-
-  ;; Join non-empty string list with "," separator.
-  (def- join-comma-items ((xs (list str)) (first bool) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (let (((s1 !strbuf) (if first sb (strbuf-push-str! sb ","))))
-        (join-comma-items (cdr xs) nil (strbuf-push-str! s1 (car xs))))))
-
-  ;; Drop dead bindings from top-level "export const <id> = AM.<fn>[, ...];" lines when unused externally & internally.
+  ;; Drop top-level "export const <id> = AM.<fn>;" lines when <id> is unused both externally and internally.
   (def- prune-dead-am-aliases-lines ((all (list str)) (lines (list str)) (used (map str bool))
                                      (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
       (let* ((raw (car lines))
-             (pairs (parse-export-am-aliases (str-trim raw))))
-        (if (null pairs)
-          (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc))
-          (let ((kept (keep-live-am-alias-items all pairs used nil)))
-            (cond
-              ((null kept) (prune-dead-am-aliases-lines all (cdr lines) used acc))
-              ((= (len kept) (len pairs)) (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc)))
-              (t (prune-dead-am-aliases-lines all (cdr lines) used
-                   (cons (cat "export const " (join-comma-items kept t (strbuf-new 64)) ";") acc)))))))))
+             (id (parse-export-am-alias (str-trim raw))))
+        (if (and (> (len id) 0) (not (has used id)) (= (count-word-in-lines all id 0) 1))
+          (prune-dead-am-aliases-lines all (cdr lines) used acc)
+          (prune-dead-am-aliases-lines all (cdr lines) used (cons raw acc))))))
 
   (def- prune-dead-am-aliases-mods ((mods (list (pair str str))) (used-by-mod (map str (map str bool))))
       -> (list (pair str str))
@@ -1339,37 +1270,15 @@
             (cons lhs rhs)
             (cons "" ""))))))
 
-  ;; Split comma-separated declarators into leading pure ALL_CAPS integer bindings + remaining raw items.
-  ;; Respects nested parens/brackets/braces and quotes so arrows/calls with commas stay intact.
-  (def- split-top-comma ((s0 str) (i i64) (start i64) (depth i64) (acc (list str))) -> (list str)
-    (let ((n (len s0)))
-      (if (>= i n)
-        (reverse (cons (sub s0 start n) acc))
-        (let ((c (byte s0 i)))
-          (cond
-            ((or (= c 34) (= c 39))
-             (split-top-comma s0 (wlex/scan-quoted-end s0 (fx+ i 1) c) start depth acc))
-            ((= c 96)
-             (split-top-comma s0 (wlex/scan-template-end s0 (fx+ i 1) 0) start depth acc))
-            ((or (= c 40) (= c 91) (= c 123))
-             (split-top-comma s0 (fx+ i 1) start (fx+ depth 1) acc))
-            ((or (= c 41) (= c 93) (= c 125))
-             (split-top-comma s0 (fx+ i 1) start (if (> depth 0) (fx- depth 1) 0) acc))
-            ((and (= c 44) (= depth 0))
-             (split-top-comma s0 (fx+ i 1) (fx+ i 1) 0 (cons (sub s0 start i) acc)))
-            (t (split-top-comma s0 (fx+ i 1) start depth acc)))))))
-
-  ;; Split items into leading ALL_CAPS integer (name . lit) pairs and remaining non-int items.
-  (def- split-leading-int-items ((items (list str)) (acc (list (pair str str)))) -> (pair (list (pair str str)) (list str))
-    (if (null items) (cons (reverse acc) nil)
+  ;; Parse comma-separated ALL_CAPS integer bindings; all items must match.
+  (def- parse-local-int-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null items) (reverse acc)
       (let ((kv (parse-local-int-item (car items))))
-        (if (= (len (car kv)) 0)
-          (cons (reverse acc) items)
-          (split-leading-int-items (cdr items) (cons kv acc))))))
+        (if (= (len (car kv)) 0) nil
+          (parse-local-int-items (cdr items) (cons kv acc))))))
 
-  ;; Parse top-level "[export ]const A = 1, B = 2[, rest...];" -> (kvs . remainder-const-line-or-"") or (nil . "").
-  ;; Leading unimported ALL_CAPS integer declarators may be split off a local `const` line while preserving order & TDZ.
-  (def- parse-local-int-const-line ((ln str) (used (map str bool))) -> (pair (list (pair str str)) str)
+  ;; Parse top-level "[export ]const A = 1, B = 2;" line where every declarator is an unimported ALL_CAPS integer.
+  (def- parse-local-int-const-line ((ln str) (used (map str bool))) -> (list (pair str str))
     (let* ((is-exp (str-starts-with ln "export const "))
            (is-loc (str-starts-with ln "const "))
            (pfx
@@ -1379,14 +1288,9 @@
                (t 0))))
       (if (and (> pfx 0) (str-ends-with ln ";"))
         (let* ((body (str-trim (sub ln pfx (fx- (len ln) 1))))
-               (sp (split-leading-int-items (split-top-comma body 0 0 0 nil) nil))
-               (kvs (car sp))
-               (rem (cdr sp)))
-          (cond
-            ((or (null kvs) (and is-exp (or (not (null rem)) (any-kv-in-map? kvs used)))) (cons nil ""))
-            ((null rem) (cons kvs ""))
-            (t (cons kvs (cat "const " (join-comma-items rem t (strbuf-new 64)) ";")))))
-        (cons nil ""))))
+               (kvs (parse-local-int-items (str-split-comma body) nil)))
+          (if (or (null kvs) (and is-exp (any-kv-in-map? kvs used))) nil kvs))
+        nil)))
 
   (def- any-kv-in-map? ((kvs (list (pair str str))) (m (map str bool))) -> bool
     (cond ((null kvs) nil) ((has m (car (car kvs))) t) (t (any-kv-in-map? (cdr kvs) m))))
@@ -1400,16 +1304,8 @@
   ;; True when a leading prelude line executes no user code (blank, // comment, static import, export { AM };).
   (def- prelude-pass-line? ((tln str)) -> bool
     (or (equal tln "") (str-starts-with tln "//") (str-starts-with tln "import ")
-        (export-am-line? tln)))
-
-  ;; Format integer (name . lit) pairs back into a minimal "const A=1,B=2;" declaration.
-  (def- format-int-const-line ((kvs (list (pair str str))) (first bool) (sb !strbuf)) -> str
-    (if (null kvs) (strbuf-to-str (strbuf-push-str! sb ";"))
-      (let* ((kv (car kvs))
-             ((s1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
-             ((s2 !strbuf) (strbuf-push-str! s1 (car kv)))
-             ((s3 !strbuf) (strbuf-push-str! s2 "=")))
-        (format-int-const-line (cdr kvs) nil (strbuf-push-str! s3 (cdr kv))))))
+        (equal tln "export { AM };")
+        (equal tln "export {AM};")))
 
   ;; Collect top-level ALL_CAPS integer const declarations strictly in the leading module prelude
   ;; (stopping at the first non-prelude line so TDZ semantics and declaration positions are preserved).
@@ -1421,16 +1317,10 @@
       (cons consts (cons (reverse prelude) nil))
       (let* ((raw (car lines))
              (tln (str-trim raw))
-             (pr (parse-local-int-const-line tln used))
-             (kvs (car pr))
-             (rem-ln (cdr pr)))
+             (kvs (parse-local-int-const-line tln used)))
         (cond
-          ((and (not (null kvs)) (= (len rem-ln) 0))
-           (split-prelude-int-consts (cdr lines) used (put-kvs kvs consts) (cons (cons raw kvs) prelude)))
           ((not (null kvs))
-           (let ((int-ln (format-int-const-line kvs t (strbuf-push-str! (strbuf-new 64) "const "))))
-             (cons (put-kvs kvs consts)
-                   (cons (reverse (cons (cons int-ln kvs) prelude)) (cons rem-ln (cdr lines))))))
+           (split-prelude-int-consts (cdr lines) used (put-kvs kvs consts) (cons (cons raw kvs) prelude)))
           ((prelude-pass-line? tln)
            (split-prelude-int-consts (cdr lines) used consts (cons (cons raw nil) prelude)))
           (t

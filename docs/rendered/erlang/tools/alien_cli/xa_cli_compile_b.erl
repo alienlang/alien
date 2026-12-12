@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 75 fns, 0 structs | 29 effectful]
+% [Alien pure view (erlang) | 65 fns, 0 structs | 27 effectful]
 % effects: sys-exec=2
 -module(alien_mod).
--export([xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_fast_scan_imports/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
+-export([xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
 
 %% Return true iff source text src contains none of the conservative actor/import/socket needles.
 % -spec xac_acr_no_needles_p(string(), xac_strlist()) -> boolean().
@@ -98,7 +98,6 @@ xac_mc_hashed_opt_keys() ->
         "check-contracts",
         "lib",
         "lib-prefix",
-        "freestanding",
         "minos",
         "sdk-version",
         "android-api",
@@ -326,8 +325,7 @@ xac_mc_art_write(Dir, Path, Key, Payload) ->
             end
     end.
 
-%% Atomically publish a Layer-3 cache hit via zero-fork CSPRNG sibling staging + `sys-rename` when the parent directory
-%% is safe (falling back to a private staging dir), never following output symlinks.
+%% Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
 % local
 % !caps: (!io !fs !exec !try)
 % -spec xac_mc_publish_hit(xac_opts(), string(), any(), integer()) -> integer().
@@ -341,283 +339,31 @@ xac_mc_publish_hit(Opts, ArtHit, Bpair, T0) ->
         true -> 420;
         false -> 493
     end,
-    Pdir = xac_dirname(OutP),
-    Uuid = case al_truthy(xac_staging_dir_safe_for_file_p(Pdir)) of
-        true -> xac_read_proc_uuid();
-        false -> nil
-    end,
-    FastTmp = case al_truthy(Uuid) of
-        true -> xac_path_join(Pdir, (".alien-out." ++ Uuid));
-        false -> nil
-    end,
-    case (is_list(FastTmp) andalso al_null(xac_try_lstat(FastTmp))) of
-        true ->
-            Wr = al_try(fun() -> case al_truthy(bytes_write_file(ArtHit, FastTmp, Mode)) of
-        true ->
-            sys_rename(FastTmp, OutP);
-        false -> nil
-    end end),
-            Ok = case (al_at(Wr, 0) =:= ok) of true -> al_at(Wr, 1); false -> nil end,
-            _Ul = case al_truthy(Ok) of
-                true -> nil;
-                false -> al_try(fun() -> sys_unlink(FastTmp) end)
-            end,
+    xac_let_ok_with(
+        e(
+            begin
+                xac_cleanup_bundle(Bpair),
+                xac_err_opts(Opts, "compile", e, 1, T0)
+            end
+        ),
+        (tmp_dir(xac_build_staging_dir(OutP)))(),
+        begin
+            Staged = xac_path_join('tmp-dir', "out.bin"),
+            Wr = al_try(fun() -> case al_truthy(bytes_write_file(ArtHit, Staged, Mode)) of
+                true ->
+                    sys_rename(Staged, OutP);
+                false -> nil
+            end end),
+            _Rm = xac_rm_temp_dir('tmp-dir'),
             _Cb = xac_cleanup_bundle(Bpair),
-            case al_truthy(Ok) of
+            case ((al_at(Wr, 0) =:= ok) andalso al_truthy(al_at(Wr, 1))) of
                 true ->
                     xac_emit_build_ok_sized(Opts, OutP, "mod-cache", "", T0, al_len(ArtHit)),
                     0;
                 false -> xac_err_opts(Opts, "compile", ("could not publish output: " ++ OutP), 1, T0)
-            end;
-        false ->
-            xac_let_ok_with(
-                e(
-                    begin
-                        xac_cleanup_bundle(Bpair),
-                        xac_err_opts(Opts, "compile", e, 1, T0)
-                    end
-                ),
-                (tmp_dir(xac_build_staging_dir(OutP)))(),
-                begin
-                    Staged = xac_path_join('tmp-dir', "out.bin"),
-                    Wr_1 = al_try(fun() -> case al_truthy(bytes_write_file(ArtHit, Staged, Mode)) of
-                        true ->
-                            sys_rename(Staged, OutP);
-                        false -> nil
-                    end end),
-                    _Rm = xac_rm_temp_dir('tmp-dir'),
-                    _Cb_1 = xac_cleanup_bundle(Bpair),
-                    case ((al_at(Wr_1, 0) =:= ok) andalso al_truthy(al_at(Wr_1, 1))) of
-                        true ->
-                            xac_emit_build_ok_sized(Opts, OutP, "mod-cache", "", T0, al_len(ArtHit)),
-                            0;
-                        false -> xac_err_opts(Opts, "compile", ("could not publish output: " ++ OutP), 1, T0)
-                    end
-                end
-            )
-    end.
-
-%% Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass, compile, and publish Layer-3 artifact.
-% local
-% !caps: (!io !fs !net !exec !try)
-% -spec xac_compile_staged_miss(xac_opts(), string(), string(), integer(), any(), any(), any(), any(), string(), any(), any()) -> integer().
-xac_compile_staged_miss(EffOpts, Compiler, SelfDir, T0, McDir, CompFp, ArtKey, ArtPath, EffWorkPath, Bpair, DirectStage) ->
-    OptsMc = case (is_list(McDir) andalso is_list(CompFp)) of
-        true -> al_put(al_put(EffOpts, "_mc-dir", McDir), "_mc-comp-fp", CompFp);
-        false -> EffOpts
-    end,
-    OptsW = al_put(al_put(OptsMc, "orig-file", xac_orig_label(EffOpts, "file")), "file", EffWorkPath),
-    Rc = case al_truthy(maps:get("opt", OptsW, nil)) of
-        true ->
-            xac_let_tagged(
-                e(
-                    begin
-                        xac_cleanup_source_stage(DirectStage),
-                        xac_cleanup_bundle(Bpair),
-                        xac_err_opts(OptsW, "opt", e, 1, T0)
-                    end
-                ),
-                expanded,
-                'mac-path',
-                mpair,
-                xac_macro_source_input(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair, true),
-                xac_let_ok_with(
-                    e(
-                        begin
-                            xac_cleanup_mac(mpair),
-                            xac_cleanup_source_stage(DirectStage),
-                            xac_cleanup_bundle(Bpair),
-                            xac_err_opts(OptsW, "opt", e, 1, T0)
-                        end
-                    ),
-                    (opt_pair(xac_run_egraph_opt(OptsW, SelfDir, 'mac-path')))(),
-                    begin
-                        R2 = xac_do_compile_with(al_put(OptsW, "file", al_cdr('opt-pair')), Compiler, SelfDir, T0),
-                        xac_cleanup_opt_pair('opt-pair'),
-                        xac_cleanup_mac(mpair),
-                        xac_cleanup_source_stage(DirectStage),
-                        xac_cleanup_bundle(Bpair),
-                        R2
-                    end
-                )
-            );
-        false ->
-            Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), EffWorkPath, Bpair),
-            Mpair = case (al_car(Mac) =:= expanded) of
-                true -> al_cdr(Mac);
-                false -> nil
-            end,
-            RunOpts = case al_truthy(Mpair) of
-                true -> al_put(OptsW, "file", al_cdr(Mpair));
-                false -> OptsW
-            end,
-            R2_1 = xac_do_compile_with(RunOpts, Compiler, SelfDir, T0),
-            xac_cleanup_mac(Mpair),
-            xac_cleanup_source_stage(DirectStage),
-            xac_cleanup_bundle(Bpair),
-            R2_1
-    end,
-    case ((Rc =:= 0) andalso is_list(ArtPath) andalso is_list(ArtKey) andalso is_list(McDir)) of
-        true ->
-            OutP = case maps:get("out-obj", EffOpts, nil) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    maps:get("bin", EffOpts, nil)
-            end,
-            Rd = al_try(fun() -> read_file(OutP) end),
-            case ((al_at(Rd, 0) =:= ok) andalso is_list(al_at(Rd, 1))) of
-                true -> xac_mc_art_write(McDir, ArtPath, ArtKey, al_at(Rd, 1));
-                false -> nil
-            end;
-        false -> nil
-    end,
-    Rc.
-
-%% Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
-% local
-% !caps: (!io !fs !net !exec !try)
-% -spec xac_do_compile_bundled(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
-xac_do_compile_bundled(EffOpts, FileP, Compiler, SelfDir, T0, LibOk) ->
-    McRes = xac_mc_resolve_dir_checked(EffOpts),
-    case (al_car(McRes) =:= err) of
-        true -> xac_err_opts(EffOpts, "compile", al_cdr(McRes), 1, T0);
-        false ->
-            McDir = case (al_car(McRes) =:= ok) of
-                true -> al_cdr(McRes);
-                false -> nil
-            end,
-            Fps = case is_list(McDir) of
-                true -> xac_mc_dual_fps(McDir, Compiler);
-                false -> nil
-            end,
-            CompRec = case al_truthy(Fps) of
-                true -> al_at(Fps, 0);
-                false -> nil
-            end,
-            CompFp = case al_truthy(CompRec) of
-                true -> al_at(CompRec, 2);
-                false -> nil
-            end,
-            SelfFp = case al_truthy(Fps) of
-                true -> al_at(Fps, 1);
-                false -> nil
-            end,
-            PreMc = case (is_list(McDir) andalso is_list(SelfFp)) of
-                true -> [ok | al_cons(McDir, SelfFp)];
-                false -> [off]
-            end,
-            ArtElig = case is_list(SelfFp) of
-                true ->
-                    case is_list(CompFp) of true -> xac_mc_art_eligible_p(EffOpts); false -> nil end;
-                false -> nil
-            end,
-            Bres = xac_prepare_bundle_src_ex(
-                EffOpts,
-                FileP,
-                LibOk,
-                SelfDir,
-                al_cons(nil, Compiler),
-                PreMc,
-                CompRec,
-                (not al_truthy(ArtElig))
-            ),
-            case (al_car(Bres) =:= err) of
-                true -> xac_err_opts(EffOpts, "compile", al_cdr(Bres), 1, T0);
-                false -> case ((al_car(Bres) =:= raw) orelse (al_car(Bres) =:= 'direct-src')) of
-                    true -> IsDir = (al_car(Bres) =:= 'direct-src'),
-                    RawSrc = case al_truthy(IsDir) of
-                        true -> al_cdr(al_cdr(Bres));
-                        false -> al_at(al_cdr(Bres), 2)
-                    end,
-                    ArtKey = xac_mc_art_key(EffOpts, McDir, SelfFp, CompFp, SelfDir, RawSrc),
-                    ArtPath = case is_list(ArtKey) of
-                        true -> xac_path_join(McDir, ("art_" ++ ArtKey ++ ".mc3"));
-                        false -> nil
-                    end,
-                    ArtHit = case is_list(ArtPath) of
-                        true -> xac_mc_art_read(ArtPath, ArtKey);
-                        false -> nil
-                    end,
-                    case is_list(ArtHit) of
-                        true -> xac_mc_publish_hit(EffOpts, ArtHit, nil, T0);
-                        false ->
-                            Mv = case al_truthy(IsDir) of
-                                true -> nil;
-                                false ->
-                                    Rv = al_cdr(Bres),
-                                    xac_finish_bundle_macros(
-                                        EffOpts,
-                                        SelfDir,
-                                        al_cons(nil, Compiler),
-                                        CompRec,
-                                        al_at(Rv, 0),
-                                        al_at(Rv, 1)
-                                    )
-                            end,
-                            WorkSrc = case al_truthy(IsDir) of
-                                true -> RawSrc;
-                                false -> al_at(Mv, 3)
-                            end,
-                            StRes = case ((not al_truthy(IsDir)) orelse is_list(ArtKey)) of
-                                true -> xac_stage_source(WorkSrc);
-                                false -> [true]
-                            end,
-                            case (not al_truthy(al_car(StRes))) of
-                                true -> xac_err_opts(EffOpts, "compile", al_cdr(StRes), 1, T0);
-                                false ->
-                                    StPair = al_cdr(StRes),
-                                    Bpair = case al_truthy(IsDir) of
-                                        true -> nil;
-                                        false -> al_cons(al_vec([StPair, al_at(Mv, 0), al_at(Mv, 1), al_at(Mv, 2)]), al_cdr(StPair))
-                                    end,
-                                    DirectStage = case al_truthy(IsDir) of
-                                        true -> StPair;
-                                        false -> nil
-                                    end,
-                                    EffWorkPath = case al_truthy(StPair) of
-                                        true -> al_cdr(StPair);
-                                        false -> al_car(al_cdr(Bres))
-                                    end,
-                                    xac_compile_staged_miss(
-                                        EffOpts,
-                                        Compiler,
-                                        SelfDir,
-                                        T0,
-                                        McDir,
-                                        CompFp,
-                                        ArtKey,
-                                        ArtPath,
-                                        EffWorkPath,
-                                        Bpair,
-                                        DirectStage
-                                    )
-                            end
-                    end;
-                    false -> IsB = (al_car(Bres) =:= bundled),
-                    Bpair_1 = case al_truthy(IsB) of
-                        true -> al_cdr(Bres);
-                        false -> nil
-                    end,
-                    WorkPath = case al_truthy(IsB) of
-                        true -> al_cdr(Bpair_1);
-                        false -> al_cdr(Bres)
-                    end,
-                    xac_compile_staged_miss(
-                        EffOpts,
-                        Compiler,
-                        SelfDir,
-                        T0,
-                        McDir,
-                        CompFp,
-                        nil,
-                        nil,
-                        WorkPath,
-                        Bpair_1,
-                        nil
-                    )
-                end
             end
-    end.
+        end
+    ).
 
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 % local
@@ -721,7 +467,136 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                         end
                     end
             end;
-        false -> xac_do_compile_bundled(EffOpts, FileP, Compiler, SelfDir, T0, LibOk)
+        false ->
+            McRes = xac_mc_resolve_dir_checked(EffOpts),
+            case (al_car(McRes) =:= err) of
+                true -> xac_err_opts(EffOpts, "compile", al_cdr(McRes), 1, T0);
+                false ->
+                    xac_let_tagged(
+                        e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
+                        bundled,
+                        'work-path',
+                        bpair,
+                        xac_prepare_bundled_file_ex(EffOpts, FileP, LibOk, SelfDir, al_cons(nil, Compiler)),
+                        begin
+                            McDir = case (al_car(McRes) =:= ok) of
+                                true -> al_cdr(McRes);
+                                false -> nil
+                            end,
+                            CompFp = case is_list(McDir) of
+                                true -> xac_mc_comp_fp(McDir, Compiler);
+                                false -> nil
+                            end,
+                            SelfFp = case is_list(CompFp) of
+                                true -> xac_mc_self_fp(McDir);
+                                false -> nil
+                            end,
+                            WorkSrc = case (is_list(SelfFp) andalso al_truthy(xac_mc_art_eligible_p(EffOpts))) of
+                                true -> read_file('work-path');
+                                false -> nil
+                            end,
+                            ArtKey = case is_list(WorkSrc) of
+                                true -> xac_mc_art_key(EffOpts, McDir, SelfFp, CompFp, SelfDir, WorkSrc);
+                                false -> nil
+                            end,
+                            ArtPath = case is_list(ArtKey) of
+                                true -> xac_path_join(McDir, ("art_" ++ ArtKey ++ ".mc3"));
+                                false -> nil
+                            end,
+                            ArtHit = case is_list(ArtPath) of
+                                true -> xac_mc_art_read(ArtPath, ArtKey);
+                                false -> nil
+                            end,
+                            case is_list(ArtHit) of
+                                true -> xac_mc_publish_hit(EffOpts, ArtHit, bpair, T0);
+                                false ->
+                                    StRes = case ((bpair =:= nil orelse bpair =:= []) andalso is_list(ArtKey)) of
+                                        true -> xac_stage_source(WorkSrc);
+                                        false -> [true]
+                                    end,
+                                    case (not al_truthy(al_car(StRes))) of
+                                        true -> xac_err_opts(EffOpts, "compile", al_cdr(StRes), 1, T0);
+                                        false ->
+                                            DirectStage = al_cdr(StRes),
+                                            EffWorkPath = case al_truthy(DirectStage) of
+                                                true -> al_cdr(DirectStage);
+                                                false -> 'work-path'
+                                            end,
+                                            OptsMc = case (is_list(McDir) andalso is_list(CompFp)) of
+                                                true -> al_put(al_put(EffOpts, "_mc-dir", McDir), "_mc-comp-fp", CompFp);
+                                                false -> EffOpts
+                                            end,
+                                            OptsW = al_put(al_put(OptsMc, "orig-file", xac_orig_label(EffOpts, "file")), "file", EffWorkPath),
+                                            Rc = case al_truthy(maps:get("opt", OptsW, nil)) of
+                                                true ->
+                                                    xac_let_tagged(
+                                                        e(
+                                                            begin
+                                                                xac_cleanup_source_stage(DirectStage),
+                                                                xac_cleanup_bundle(bpair),
+                                                                xac_err_opts(OptsW, "opt", e, 1, T0)
+                                                            end
+                                                        ),
+                                                        expanded,
+                                                        'mac-path',
+                                                        mpair,
+                                                        xac_macro_source_input(OptsW, al_cons(nil, Compiler), EffWorkPath, bpair, true),
+                                                        xac_let_ok_with(
+                                                            e(
+                                                                begin
+                                                                    xac_cleanup_mac(mpair),
+                                                                    xac_cleanup_source_stage(DirectStage),
+                                                                    xac_cleanup_bundle(bpair),
+                                                                    xac_err_opts(OptsW, "opt", e, 1, T0)
+                                                                end
+                                                            ),
+                                                            (opt_pair(xac_run_egraph_opt(OptsW, SelfDir, 'mac-path')))(),
+                                                            begin
+                                                                R2 = xac_do_compile_with(al_put(OptsW, "file", al_cdr('opt-pair')), Compiler, SelfDir, T0),
+                                                                xac_cleanup_opt_pair('opt-pair'),
+                                                                xac_cleanup_mac(mpair),
+                                                                xac_cleanup_source_stage(DirectStage),
+                                                                xac_cleanup_bundle(bpair),
+                                                                R2
+                                                            end
+                                                        )
+                                                    );
+                                                false ->
+                                                    Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), EffWorkPath, bpair),
+                                                    Mpair = case (al_car(Mac) =:= expanded) of
+                                                        true -> al_cdr(Mac);
+                                                        false -> nil
+                                                    end,
+                                                    RunOpts = case al_truthy(Mpair) of
+                                                        true -> al_put(OptsW, "file", al_cdr(Mpair));
+                                                        false -> OptsW
+                                                    end,
+                                                    R2_1 = xac_do_compile_with(RunOpts, Compiler, SelfDir, T0),
+                                                    xac_cleanup_mac(Mpair),
+                                                    xac_cleanup_source_stage(DirectStage),
+                                                    xac_cleanup_bundle(bpair),
+                                                    R2_1
+                                            end,
+                                            case ((Rc =:= 0) andalso is_list(ArtPath)) of
+                                                true ->
+                                                    OutP = case maps:get("out-obj", EffOpts, nil) of
+                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                        _ ->
+                                                            maps:get("bin", EffOpts, nil)
+                                                    end,
+                                                    Rd = al_try(fun() -> read_file(OutP) end),
+                                                    case ((al_at(Rd, 0) =:= ok) andalso is_list(al_at(Rd, 1))) of
+                                                        true -> xac_mc_art_write(McDir, ArtPath, ArtKey, al_at(Rd, 1));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end,
+                                            Rc
+                                    end
+                            end
+                        end
+                    )
+            end
     end.
 
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
@@ -1796,370 +1671,6 @@ xac_parse_lisp(Src) ->
 % -spec xac_is_ws(integer()) -> boolean().
 xac_is_ws(Cc) ->
     ((Cc =:= 32) orelse (Cc =:= 9) orelse (Cc =:= 10) orelse (Cc =:= 13)).
-
-%% Skip whitespace and `;...\n` comments in raw Alien source bytes.
-% local
-% -spec xac_fs_skip_ws(string(), integer(), integer()) -> integer().
-xac_fs_skip_ws(S, I, N) ->
-    P = bytes_skip_ws(S, I),
-    case ((P < N) andalso (al_at(S, P) =:= 59)) of
-        true ->
-            Nl = bytes_find_byte(S, al_wrap((P + 1)), 10),
-            case (Nl < 0) of
-                true -> N;
-                false -> xac_fs_skip_ws(S, al_wrap((Nl + 1)), N)
-            end;
-        false -> P
-    end.
-
-%% Skip a `"..."` or `|...|` literal body starting after the opening quote `q`, returning index after closing `q` or -1.
-% local
-% -spec xac_fs_skip_lit(string(), integer(), integer(), integer()) -> integer().
-xac_fs_skip_lit(S, I, N, Q) ->
-    case (I >= N) of
-        true -> -1;
-        false ->
-            C = al_at(S, I),
-            case (C =:= 92) of
-                true -> case (al_wrap((I + 1)) < N) of
-                    true -> xac_fs_skip_lit(S, al_wrap((I + 2)), N, Q);
-                    false -> -1
-                end;
-                false -> case (C =:= Q) of
-                    true -> al_wrap((I + 1));
-                    false -> xac_fs_skip_lit(S, al_wrap((I + 1)), N, Q)
-                end
-            end
-    end.
-
-%% Skip balanced `(...)` bytes starting at `i` with open `depth`, returning index after matching `)` or -1 on syntax/dot edge cases.
-% local
-% -spec xac_fs_skip_balanced(string(), integer(), integer(), integer()) -> integer().
-xac_fs_skip_balanced(S, I, N, Depth) ->
-    case (I >= N) of
-        true -> -1;
-        false ->
-            C = al_at(S, I),
-            case ((C =:= 32) orelse (C =:= 9) orelse (C =:= 10) orelse (C =:= 13)) of
-                true -> xac_fs_skip_balanced(S, bytes_skip_ws(S, I), N, Depth);
-                false -> case (C =:= 59) of
-                    true -> Nl = bytes_find_byte(S, al_wrap((I + 1)), 10),
-                    case (Nl < 0) of
-                        true -> -1;
-                        false -> xac_fs_skip_balanced(S, al_wrap((Nl + 1)), N, Depth)
-                    end;
-                    false -> case (C =:= 34) of
-                        true -> E = xac_fs_skip_lit(S, al_wrap((I + 1)), N, 34),
-                        case (E < 0) of
-                            true -> -1;
-                            false -> xac_fs_skip_balanced(S, E, N, Depth)
-                        end;
-                        false -> case (C =:= 124) of
-                            true -> E_1 = xac_fs_skip_lit(S, al_wrap((I + 1)), N, 124),
-                            case (E_1 < 0) of
-                                true -> -1;
-                                false -> xac_fs_skip_balanced(S, E_1, N, Depth)
-                            end;
-                            false -> case (C =:= 40) of
-                                true -> xac_fs_skip_balanced(S, al_wrap((I + 1)), N, al_wrap((Depth + 1)));
-                                false -> case (C =:= 41) of
-                                    true -> case (Depth =< 1) of
-                                        true -> al_wrap((I + 1));
-                                        false -> xac_fs_skip_balanced(S, al_wrap((I + 1)), N, al_wrap((Depth - 1)))
-                                    end;
-                                    false -> case ((C =:= 39) orelse (C =:= 96) orelse (C =:= 44)) of
-                                        true -> J = case ((C =:= 44) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 64)) of
-                                            true -> al_wrap((I + 2));
-                                            false -> al_wrap((I + 1))
-                                        end,
-                                        Q = xac_fs_skip_ws(S, J, N),
-                                        case ((Q >= N) orelse (al_at(S, Q) =:= 41)) of
-                                            true -> -1;
-                                            false -> xac_fs_skip_balanced(S, J, N, Depth)
-                                        end;
-                                        false -> case (C =:= 35) of
-                                            true -> case ((al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 40)) of
-                                                true -> xac_fs_skip_balanced(S, al_wrap((I + 2)), N, al_wrap((Depth + 1)));
-                                                false ->
-                                                    E_2 = bytes_scan_atom(S, I),
-                                                    case (E_2 =< I) of
-                                                        true -> -1;
-                                                        false -> xac_fs_skip_balanced(S, E_2, N, Depth)
-                                                    end
-                                            end;
-                                            false -> E_3 = bytes_scan_atom(S, I),
-                                            case ((al_wrap((E_3 - I)) =:= 1) andalso (C =:= 46)) of
-                                                true -> -1;
-                                                false -> xac_fs_skip_balanced(S, E_3, N, Depth)
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Skip one S-expression datum starting at non-whitespace `i`, returning index after datum or -1 on malformed input.
-% local
-% -spec xac_fs_skip_datum(string(), integer(), integer()) -> integer().
-xac_fs_skip_datum(S, I, N) ->
-    P = xac_fs_skip_ws(S, I, N),
-    case (P >= N) of
-        true -> -1;
-        false ->
-            C = al_at(S, P),
-            case (C =:= 41) of
-                true -> -1;
-                false -> case (C =:= 40) of
-                    true -> xac_fs_skip_balanced(S, al_wrap((P + 1)), N, 1);
-                    false -> case (C =:= 34) of
-                        true -> xac_fs_skip_lit(S, al_wrap((P + 1)), N, 34);
-                        false -> case (C =:= 124) of
-                            true -> xac_fs_skip_lit(S, al_wrap((P + 1)), N, 124);
-                            false -> case ((C =:= 39) orelse (C =:= 96)) of
-                                true -> xac_fs_skip_datum(S, al_wrap((P + 1)), N);
-                                false -> case (C =:= 44) of
-                                    true -> Nx = case ((al_wrap((P + 1)) < N) andalso (al_at(S, al_wrap((P + 1))) =:= 64)) of
-                                        true -> al_wrap((P + 2));
-                                        false -> al_wrap((P + 1))
-                                    end,
-                                    xac_fs_skip_datum(S, Nx, N);
-                                    false -> case ((C =:= 35) andalso (al_wrap((P + 1)) < N) andalso (al_at(S, al_wrap((P + 1))) =:= 40)) of
-                                        true -> xac_fs_skip_balanced(S, al_wrap((P + 2)), N, 1);
-                                        false -> E = bytes_scan_atom(S, P),
-                                        case ((E =< P) orelse ((al_wrap((E - P)) =:= 1) andalso (C =:= 46))) of
-                                            true -> -1;
-                                            false -> E
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Parse a single isolated `(import ...)` slice with `xac-parse-lisp` and validate it via `xac-check-import-form`.
-% local
-% -spec xac_fs_parse_import(string(), any(), xac_strset(), xac_strlist()) -> list().
-xac_fs_parse_import(Slice, CurMod, Seen, ImpsRev) ->
-    Pr = xac_parse_lisp(Slice),
-    case (not (al_truthy(al_car(Pr)) andalso al_pairp(al_cdr(Pr)) andalso al_null(al_cdr(al_cdr(Pr))))) of
-        true -> al_vec([fallback, nil, nil]);
-        false ->
-            Ir = xac_check_import_form(al_car(al_cdr(Pr)), CurMod, Seen, ImpsRev),
-            case al_truthy(al_car(Ir)) of
-                true -> al_vec([ok, al_car(al_cdr(Ir)), al_cdr(al_cdr(Ir))]);
-                false -> al_vec([err, al_cdr(Ir), nil])
-            end
-    end.
-
-%% Scan immediate children of `(module <name> ...)` for `(import ...)` forms without constructing a full AST.
-% local
-% -spec xac_fs_mod_body(string(), integer(), integer(), string(), xac_strset(), xac_strlist()) -> list().
-xac_fs_mod_body(S, I, N, CurMod, Seen, ImpsRev) ->
-    P = xac_fs_skip_ws(S, I, N),
-    case (P >= N) of
-        true -> al_vec([fallback, 0, nil, nil]);
-        false ->
-            C = al_at(S, P),
-            case (C =:= 41) of
-                true -> al_vec([ok, al_wrap((P + 1)), Seen, ImpsRev]);
-                false -> case (C =:= 40) of
-                    true -> Hp = xac_fs_skip_ws(S, al_wrap((P + 1)), N),
-                    case (Hp >= N) of
-                        true -> al_vec([fallback, 0, nil, nil]);
-                        false ->
-                            Hc = al_at(S, Hp),
-                            case (Hc =:= 124) of
-                                true -> al_vec([fallback, 0, nil, nil]);
-                                false -> case ((Hc =:= 41) orelse
-                                    (Hc =:= 40) orelse
-                                    (Hc =:= 34) orelse
-                                    (Hc =:= 39) orelse
-                                    (Hc =:= 96) orelse
-                                    (Hc =:= 44) orelse
-                                    (Hc =:= 35)) of
-                                    true -> End = xac_fs_skip_balanced(S, al_wrap((P + 1)), N, 1),
-                                    case (End < 0) of
-                                        true -> al_vec([fallback, 0, nil, nil]);
-                                        false -> xac_fs_mod_body(S, End, N, CurMod, Seen, ImpsRev)
-                                    end;
-                                    false -> He = bytes_scan_atom(S, Hp),
-                                    Hlen = al_wrap((He - Hp)),
-                                    Hd = case (Hlen =:= 6) of
-                                        true -> string:lowercase(al_sub(S, Hp, He));
-                                        false -> ""
-                                    end,
-                                    case (Hd =:= "module") of
-                                        true -> al_vec([fallback, 0, nil, nil]);
-                                        false -> case (Hd =:= "import") of
-                                            true -> End_1 = xac_fs_skip_balanced(S, He, N, 1),
-                                            case (End_1 < 0) of
-                                                true -> al_vec([fallback, 0, nil, nil]);
-                                                false ->
-                                                    Ir = xac_fs_parse_import(al_sub(S, P, End_1), CurMod, Seen, ImpsRev),
-                                                    case (al_at(Ir, 0) =:= ok) of
-                                                        true -> xac_fs_mod_body(S, End_1, N, CurMod, al_at(Ir, 1), al_at(Ir, 2));
-                                                        false -> case (al_at(Ir, 0) =:= err) of
-                                                            true -> al_vec([err, 0, al_at(Ir, 1), nil]);
-                                                            false -> al_vec([fallback, 0, nil, nil])
-                                                        end
-                                                    end
-                                            end;
-                                            false -> End_2 = xac_fs_skip_balanced(S, He, N, 1),
-                                            case (End_2 < 0) of
-                                                true -> al_vec([fallback, 0, nil, nil]);
-                                                false -> xac_fs_mod_body(S, End_2, N, CurMod, Seen, ImpsRev)
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                    end;
-                    false -> End_3 = xac_fs_skip_datum(S, P, N),
-                    case (End_3 < 0) of
-                        true -> al_vec([fallback, 0, nil, nil]);
-                        false -> xac_fs_mod_body(S, End_3, N, CurMod, Seen, ImpsRev)
-                    end
-                end
-            end
-    end.
-
-%% Scan top-level forms in raw source bytes, extracting inline module names, imports, and single-module flag without full AST allocation.
-% local
-% -spec xac_fs_top(string(), integer(), integer(), xac_strset(), xac_strset(), xac_strlist(), integer(), boolean()) -> list().
-xac_fs_top(S, I, N, Inlines, Seen, ImpsRev, TopCnt, FirstMod) ->
-    P = xac_fs_skip_ws(S, I, N),
-    case (P >= N) of
-        true ->
-            al_vec([
-                ok,
-                Inlines,
-                lists:reverse(ImpsRev),
-                case (TopCnt =:= 1) of true -> FirstMod; false -> nil end
-            ]);
-        false ->
-            C = al_at(S, P),
-            case (C =:= 41) of
-                true -> al_vec([fallback, nil, nil, nil]);
-                false -> case (C =:= 40) of
-                    true -> Hp = xac_fs_skip_ws(S, al_wrap((P + 1)), N),
-                    case (Hp >= N) of
-                        true -> al_vec([fallback, nil, nil, nil]);
-                        false ->
-                            Hc = al_at(S, Hp),
-                            case (Hc =:= 124) of
-                                true -> al_vec([fallback, nil, nil, nil]);
-                                false -> case ((Hc =:= 41) orelse
-                                    (Hc =:= 40) orelse
-                                    (Hc =:= 34) orelse
-                                    (Hc =:= 39) orelse
-                                    (Hc =:= 96) orelse
-                                    (Hc =:= 44) orelse
-                                    (Hc =:= 35)) of
-                                    true -> End = xac_fs_skip_balanced(S, al_wrap((P + 1)), N, 1),
-                                    case (End < 0) of
-                                        true -> al_vec([fallback, nil, nil, nil]);
-                                        false -> xac_fs_top(S, End, N, Inlines, Seen, ImpsRev, al_wrap((TopCnt + 1)), FirstMod)
-                                    end;
-                                    false -> He = bytes_scan_atom(S, Hp),
-                                    Hlen = al_wrap((He - Hp)),
-                                    Hd = case (Hlen =:= 6) of
-                                        true -> string:lowercase(al_sub(S, Hp, He));
-                                        false -> ""
-                                    end,
-                                    case (Hd =:= "import") of
-                                        true -> End_1 = xac_fs_skip_balanced(S, He, N, 1),
-                                        case (End_1 < 0) of
-                                            true -> al_vec([fallback, nil, nil, nil]);
-                                            false ->
-                                                Ir = xac_fs_parse_import(al_sub(S, P, End_1), nil, Seen, ImpsRev),
-                                                case (al_at(Ir, 0) =:= ok) of
-                                                    true -> xac_fs_top(S, End_1, N, Inlines, al_at(Ir, 1), al_at(Ir, 2), al_wrap((TopCnt + 1)), FirstMod);
-                                                    false -> case (al_at(Ir, 0) =:= err) of
-                                                        true -> al_vec([err, al_at(Ir, 1), nil, nil]);
-                                                        false -> al_vec([fallback, nil, nil, nil])
-                                                    end
-                                                end
-                                        end;
-                                        false -> case (Hd =:= "module") of
-                                            true -> Np = xac_fs_skip_ws(S, He, N),
-                                            Nc = case (Np < N) of
-                                                true -> al_at(S, Np);
-                                                false -> 0
-                                            end,
-                                            case ((Np >= N) orelse
-                                                al_truthy(xac_is_delim(Nc)) orelse
-                                                (Nc =:= 34) orelse
-                                                (Nc =:= 124) orelse
-                                                (Nc =:= 39) orelse
-                                                (Nc =:= 96) orelse
-                                                (Nc =:= 44)) of
-                                                true -> al_vec([fallback, nil, nil, nil]);
-                                                false ->
-                                                    Ne = bytes_scan_atom(S, Np),
-                                                    Npr = xac_parse_lisp(al_sub(S, Np, Ne)),
-                                                    Msym = case (al_truthy(al_car(Npr)) andalso
-                                                        al_pairp(al_cdr(Npr)) andalso
-                                                        al_null(al_cdr(al_cdr(Npr))) andalso
-                                                        is_atom(al_car(al_cdr(Npr))) andalso
-                                                        (not al_null(al_car(al_cdr(Npr))))) of
-                                                        true -> al_car(al_cdr(Npr));
-                                                        false -> nil
-                                                    end,
-                                                    case (Msym =:= nil orelse Msym =:= []) of
-                                                        true -> al_vec([fallback, nil, nil, nil]);
-                                                        false ->
-                                                            Mnm = al_str(Msym),
-                                                            Mb = xac_fs_mod_body(S, Ne, N, Mnm, Seen, ImpsRev),
-                                                            case (al_at(Mb, 0) =:= ok) of
-                                                                true -> xac_fs_top(
-                                                                    S,
-                                                                    al_at(Mb, 1),
-                                                                    N,
-                                                                    al_put(Inlines, Mnm, true),
-                                                                    al_at(Mb, 2),
-                                                                    al_at(Mb, 3),
-                                                                    al_wrap((TopCnt + 1)),
-                                                                    case FirstMod of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (TopCnt =:= 0) end
-                                                                );
-                                                                false -> case (al_at(Mb, 0) =:= err) of
-                                                                    true -> al_vec([err, al_at(Mb, 2), nil, nil]);
-                                                                    false -> al_vec([fallback, nil, nil, nil])
-                                                                end
-                                                            end
-                                                    end
-                                            end;
-                                            false -> End_2 = xac_fs_skip_balanced(S, He, N, 1),
-                                            case (End_2 < 0) of
-                                                true -> al_vec([fallback, nil, nil, nil]);
-                                                false -> xac_fs_top(S, End_2, N, Inlines, Seen, ImpsRev, al_wrap((TopCnt + 1)), FirstMod)
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                    end;
-                    false -> End_3 = xac_fs_skip_datum(S, P, N),
-                    case (End_3 < 0) of
-                        true -> al_vec([fallback, nil, nil, nil]);
-                        false -> xac_fs_top(S, End_3, N, Inlines, Seen, ImpsRev, al_wrap((TopCnt + 1)), FirstMod)
-                    end
-                end
-            end
-    end.
-
-%% Zero-AST fast import/module header scanner returning `#('ok inlines imps single-p)`, `#('err msg ...)`, or `#('fallback ...)`.
-% -spec xac_fast_scan_imports(string()) -> list().
-xac_fast_scan_imports(Txt) ->
-    N = al_len(Txt),
-    Start = xac_skip_shebang(Txt, N),
-    xac_fs_top(Txt, Start, N, #{}, #{}, nil, 0, nil).
 
 %% Check whether a byte terminates an Alien Lisp symbol token (whitespace, parens, comment, quote, comma, backquote).
 % -spec xac_is_delim(integer()) -> boolean().

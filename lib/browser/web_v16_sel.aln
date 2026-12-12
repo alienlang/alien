@@ -202,8 +202,8 @@
                  (let* ((a (cdr ap)) (b (cdr bp)) (diff (fx- idx b)))
                    (cond
                      ((fx= a 0) (fx= idx b))
-                     ((fx> a 0) (and (fx>= diff 0) (fx= (fxmod diff a) 0)))
-                     (t (and (fx<= diff 0) (fx= (fxmod (fx- 0 diff) (fx- 0 a)) 0)))))))))))))
+                     ((fx> a 0) (and (fx>= diff 0) (fx= (mod diff a) 0)))
+                     (t (and (fx<= diff 0) (fx= (mod (fx- 0 diff) (fx- 0 a)) 0)))))))))))))
 
   (def- unquote-css ((raw str)) -> str
     (let* ((s (trim raw)) (n (len s)))

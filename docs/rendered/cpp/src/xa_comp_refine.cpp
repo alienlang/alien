@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 246 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -297,13 +297,6 @@ template <typename T> inline bool al_is_str(const T& x) {
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
   else if constexpr (requires { x.is_str(); }) return x.is_str();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
-  else { (void)x; return false; }
-}
-template <typename T> inline bool al_is_int(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
-  else if constexpr (requires { x.is_int(); }) return x.is_int();
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -3246,42 +3239,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return al_cons(al_head(f), al_cons(hdr, al_cons(nps, nrest)));
 }
 
-/// Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
-/// nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
-[[nodiscard]] AlVal xa_ref_promote_fields(auto fs, auto tnames, auto tpset, auto acc) {
-  if (al_is_null(fs)) {
-    return al_reverse(acc);
-  } else if (!al_is_pair(fs)) {
-    return xa_rev_prepend(acc, fs);
-  } else {
-    const auto sp = al_head(fs);
-    const auto bare = (al_is_sym(sp) && (!al_is_null(sp)) && (!(al_eq(sp, true))));
-    if (al_is_null(bare)) {
-      return xa_ref_promote_fields(al_tail(fs), tnames, tpset, al_cons(sp, acc));
-    } else {
-      const auto fnm = xa_ref_low(sp);
-      const auto ar = xa_sb_get_val(fnm, tnames);
-      const auto prom = [&]() -> AlVal {
-        if (al_is_int(ar)) {
-          return al_equal(ar, int64_t{0});
-        } else if ((!(al_is_null(xa_sb_has_p(fnm, tpset)))) &&
-          (al_len(fnm) > int64_t{0}) &&
-          (!(al_equal(al_at_c<0>(fnm), int64_t{33})))) {
-          return true;
-        } else {
-          return xa_mac_promotable_builtin_p(fnm);
-        }
-      }();
-      return xa_ref_promote_fields(
-        al_tail(fs),
-        tnames,
-        tpset,
-        al_cons(al_if(al_truthy(prom), [&]() { return al_list(al_sym(fnm), sp); }, [&]() { return sp; }), acc)
-      );
-    }
-  }
-}
-
 /// Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 /// predicate the generated constructor, updater and accessor read. The old grouped field list
 /// `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -3290,8 +3247,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tpset = xa_ref_hdr_tpset(hdr);
   const auto ctx = al_cat("struct ", al_nth(int64_t{0}, xa_parse_type_hdr(hdr, "Struct error")));
-  const auto fs0 = al_if(al_truthy(xa_ref_struct_grouped_p(f, tnames, tpset)), [&]() { return al_nth(int64_t{2}, f); }, [&]() { return al_tail(al_tail(f)); });
-  const auto fs = xa_ref_promote_fields(fs0, tnames, tpset, nullptr);
+  const auto fs = al_if(al_truthy(xa_ref_struct_grouped_p(f, tnames, tpset)), [&]() { return al_nth(int64_t{2}, f); }, [&]() { return al_tail(al_tail(f)); });
   [[maybe_unused]] const auto _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx);
   return al_cons(al_head(f), al_cons(hdr, xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, nullptr)));
 }
@@ -3364,9 +3320,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(al_is_pair(v))) {
     return v;
   } else {
-    const auto fs = xa_ref_promote_fields(al_tail(v), tnames, tpset, nullptr);
-    [[maybe_unused]] const auto _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx);
-    return al_cons(al_head(v), xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, nullptr));
+    [[maybe_unused]] const auto _hy = xa_ref_hy_chk_fields(al_tail(v), rtab, tnames, tpset, ctx);
+    return al_cons(al_head(v), xa_ref_rw_binders(al_tail(v), rtab, tnames, tpset, ctx, nullptr));
   }
 }
 

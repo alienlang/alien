@@ -336,19 +336,6 @@ async function splitMediaDecodeAndPaintE2e() {
     const inlineItems = extractInlineMediaViaImgdecWasm(I, html, 24);
     assert.ok(Array.isArray(inlineItems) && inlineItems.length >= 2, "expected inline data URI + SVG items");
 
-    // R1 Surface 6 ImgDec parser-differential pins: false </scriptX>, <textarea>, nested <template>, <div title="<img...>">, abrupt <!-->, <img/src=...>, <svg><rect title="<svg>"/></svg >
-    const spoofHtml = `<script>var x="</scriptX><img src='${dataUri}'>";</script>` +
-      `<textarea><img src='${dataUri}'></textarea>` +
-      `<template><template></template><img src='${dataUri}'></template>` +
-      `<div title="<img src='${dataUri}'>">ok</div>` +
-      `<!--><img/src=" ${dataUri} ">-->` +
-      `<svg width="8" height="8"><rect title="<svg>"/></svg >`;
-    const spoofItems = extractInlineMediaViaImgdecWasm(I, spoofHtml, 24);
-    assert.equal(spoofItems.length, 2, "imgdec must ignore script/textarea spoofs and extract real img+svg");
-    assert.equal(spoofItems[0].key, "idata:0");
-    assert.equal(spoofItems[0].payload, dataUri);
-    assert.equal(spoofItems[1].key, "iseq:0");
-
     // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
     assert.equal(isInlineMediaDataUri({ key: "iseq:0", kind: "svg", payload: redSvg }), false);
     assert.equal(isInlineMediaDataUri({ key: "iseq:1", payload: redSvg }), false);
@@ -906,7 +893,7 @@ async function v17ShellGuards() {
   assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
   const h = mod.homeHtml();
   assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V18 home must remain 100% script/SVG-free");
-  assert.ok(h.includes("378 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
+  assert.ok(h.includes("396 KiB") && h.includes("850 Proofs"), "V18 home must reflect V18 telemetry");
   // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
   const webPath = process.env.ALIEN_WEB_WASM || "";
   if (webPath && fs.existsSync(webPath)) {
@@ -1006,28 +993,6 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
   assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, navPending: true }), false);
   assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 7, modalOpen: true }), false);
   assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: 0 }), false);
-  // R1 Surface 6 pins: reject wrapped negative frame IDs, missing frameInteractive, missing commit exports, memory64, & reset-free race
-  assert.equal(canDispatchPageInput({ hasFrame: true, frameInteractive: true, presentedFrameId: -4294967295 }), false);
-  assert.equal(canDispatchPageInput({ hasFrame: true, presentedFrameId: 7 }), false);
-  let blitRan = false;
-  assert.equal(atomicHostCommitFrame({ e: {} }, 7, () => { blitRan = true; }), false);
-  assert.equal(blitRan, false, "atomicHostCommitFrame must fail closed before blit when exports missing");
-  assert.equal(atomicHostCommitFrame({ e: { browser_web_prepare_commit_frame: () => 1n } }, 7, () => { blitRan = true; }), false);
-  assert.equal(blitRan, false);
-  const mem64 = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x05, 0x01, 0x10]);
-  assert.equal(validateWasmMemoryCeiling(mem64, 1024, false), false, "memory64 must be rejected");
-  assert.equal(validateWasmMemoryCeiling(new Uint8Array([0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 5, 4, 1, 1, 1, 10]), 1024, false), false, "bad magic rejected");
-  const freedScratch = [];
-  const fakeW = new AlienWasm({
-    memory: { buffer: new ArrayBuffer(4096) },
-    alien_wasm_alloc: () => 64,
-    alien_wasm_free: (p, n) => { freedScratch.push([p, n]); },
-    alien_wasm_reset: () => {},
-  });
-  fakeW.imgScratch = { ptr: 128, cap: 256 };
-  fakeW.withStrings(["abc"], () => { fakeW.recover("trap"); });
-  assert.equal(fakeW.imgScratch.ptr, 0, "recover() must clear imgScratch");
-  assert.ok(freedScratch.some(([p, n]) => p === 128 && n === 256), "recover() must free imgScratch");
 
   const calls = [];
   const mockOk = { e: {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1214,16 +1214,6 @@ func xaBeX64CompileFnRaSvTdIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any
 	)
 }
 
-// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
-// local
-func xaBeX64NhrUnionNogc(ks any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		return xaBeX64NhrUnionNogc(alTail(ks), alPut(acc, alHead(ks), true))
-	}
-}
-
 // Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target0 any, svM any, td any, nogcFns any, nhrCtx any, ipraM any) any {
 	if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(airLFn0), "x64-hw-leaf")) &&
@@ -1284,13 +1274,7 @@ func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			if (!alTruthy(isNhr)) {
 				return nogcFns
 			} else if (nogcFns == nil) {
-				if alTruthy(xaCmodMapP(nhrTag)) {
-					return nhrTag
-				} else {
-					return alPut(map[any]any{}, fn0Name, true)
-				}
-			} else if alTruthy(xaCmodMapP(nhrTag)) {
-				return xaBeX64NhrUnionNogc(mapKeys(nhrTag), nogcFns)
+				return alPut(map[any]any{}, fn0Name, true)
 			} else if alHas(nogcFns, fn0Name) {
 				return nogcFns
 			} else {
@@ -2681,103 +2665,5 @@ func xaBeX64DedupLeaR11(ir any) any {
 	} else {
 		return ir
 	}
-}
-
-// Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
-// local
-func xaBeX64LblTailMap(xs any, m any) any {
-	if (xs == nil) {
-		return m
-	} else {
-		ins := alHead(xs)
-		return xaBeX64LblTailMap(
-			alTail(xs),
-			func() any { if (alHead(ins) == 0) { return alPut(m, nth(1, ins), alTail(xs)) }; return m }(),
-		)
-	}
-}
-
-// Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
-// local
-func xaBeX64R11DeadWl(cur any, wl any, lblM any, defs any, seen any, budget int64) any {
-	if (budget <= 0) {
-		return nil
-	} else if (cur == nil) {
-		if (wl == nil) {
-			return true
-		} else {
-			return xaBeX64R11DeadWl(alHead(wl), alTail(wl), lblM, defs, seen, alWrap((budget - 1)))
-		}
-	} else {
-		ins := alHead(cur)
-		op := alHead(ins)
-		b1 := alWrap((budget - 1))
-		if (op == 0) {
-			lbl := nth(1, ins)
-			if alHas(seen, lbl) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-			} else {
-				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, alPut(seen, lbl, true), b1)
-			}
-		} else if (op == 21) {
-			return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-		} else if ((op == 7) || (op == 8)) {
-			tgt := nth(1, ins)
-			if alHas(lblM, tgt) {
-				if alHas(seen, tgt) {
-					return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-				} else {
-					return xaBeX64R11DeadWl(alGet(lblM, tgt), wl, lblM, defs, alPut(seen, tgt, true), b1)
-				}
-			} else if alTruthy(xaBeX64R11ExtClobberP(tgt, defs)) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-			} else {
-				return nil
-			}
-		} else if ((op == 5) || (op == 6)) {
-			tgt := nth(2, ins)
-			if alHas(lblM, tgt) {
-				wl1 := func() any { if alHas(seen, tgt) { return wl }; return alCons(alGet(lblM, tgt), wl) }()
-				s1 := func() any { if alHas(seen, tgt) { return seen }; return alPut(seen, tgt, true) }()
-				return xaBeX64R11DeadWl(alTail(cur), wl1, lblM, defs, s1, b1)
-			} else if alTruthy(xaBeX64R11ExtClobberP(tgt, defs)) {
-				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, seen, b1)
-			} else {
-				return nil
-			}
-		} else if (op == 9) {
-			if alTruthy(xaBeX64R11ExtClobberP(nth(1, ins), defs)) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-			} else {
-				return nil
-			}
-		} else if ((op == 78) || (op == 139)) {
-			if (nth(2, ins) == 11) {
-				return nil
-			} else {
-				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, seen, b1)
-			}
-		} else {
-			u := xaBeX64LvStep(ins, 0, nil, nil, nil, 61759)
-			a := xaBeX64LvStep(ins, 131071, nil, nil, nil, 61759)
-			if (!((u & 2048) == 0)) {
-				return nil
-			} else if ((a & 2048) == 0) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
-			} else {
-				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, seen, b1)
-			}
-		}
-	}
-}
-
-// True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
-func xaBeX64R11DeadCfgP(xs any, lblM any, defs any) any {
-	return xaBeX64R11DeadWl(xs, nil, lblM, defs, map[any]any{}, 96)
-}
-
-// Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
-func xaBeX64TcOvfLblTails(ir any) any {
-	return xaBeX64LblTailMap(ir, map[any]any{})
 }
 

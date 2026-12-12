@@ -754,24 +754,21 @@
   ;; Marker loop and final plane/color assembly
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds the next marker byte after pos, skipping 0xFF fill bytes and stuffed 0xFF 0x00 pairs; returns (cons mk next-pos).
-  ;; Strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call on long 0xFF 0x00 runs).
-  (def- next-marker-loop ((data str) (n i64) (pos i64) (after-scan bool) (in-ff bool)) -> (pair i64 i64)
-    (cond
-      ((fx>= pos n) (cons -1 pos))
-      (in-ff
-       (let ((b (byte data pos)))
-         (cond
-           ((fx= b 255) (next-marker-loop data n (fx+ pos 1) after-scan t))
-           ((fx= b 0) (next-marker-loop data n (fx+ pos 1) t nil))
-           (t (cons b (fx+ pos 1))))))
-      ((fx= (byte data pos) 255) (next-marker-loop data n (fx+ pos 1) after-scan t))
-      (after-scan (next-marker-loop data n (fx+ pos 1) t nil))
-      (t (cons -2 pos))))
-
   ;; Finds the next marker byte after pos, skipping 0xFF fill bytes; returns (cons marker-byte pos-after-marker).
   (def- next-marker ((data str) (n i64) (pos i64) (after-scan bool)) -> (pair i64 i64)
-    (next-marker-loop data n pos after-scan nil))
+    (cond
+      ((fx>= pos n) (cons -1 pos))
+      ((fx= (byte data pos) 255) (skip-ff-marker data n (fx+ pos 1)))
+      (after-scan (next-marker data n (fx+ pos 1) t))
+      (t (cons -2 pos))))
+
+  ;; Skips repeated 0xFF fill bytes to read the marker code.
+  (def- skip-ff-marker ((data str) (n i64) (pos i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= pos n) (cons -1 pos))
+      ((fx= (byte data pos) 255) (skip-ff-marker data n (fx+ pos 1)))
+      ((fx= (byte data pos) 0) (next-marker data n (fx+ pos 1) t))
+      (t (cons (byte data pos) (fx+ pos 1)))))
 
   ;; Finalizes baseline planes at EOI: merges any affine in-place buffers c0..c3 over st.planes, 128-filling unvisited comps.
   (def- finalize-base-plane ((st JpegSt) (ci i64) (c !i32-vec)) -> i32-vec
@@ -783,24 +780,25 @@
            ;; Four packed 128 bytes = 0x80808080 = -2139062144 (matches libjpeg's 128 neutral sample for missing scans).
            (freeze-i32 (i32-vec-make (fx+ (fxshl nblks 4) 4) -2139062144))))))
 
-  ;; Strictly self-tail-recursive budgeted marker scanner (O(1) stack under --wasm-no-tail-call on long 0xFF 0x00 runs).
-  (def- next-marker-budget-loop ((data str) (n i64) (pos i64) (after-scan bool) (in-ff bool) (rw i64)) -> (values i64 i64 i64)
+  ;; Budgeted marker scanner for marker-loop when rem-work >= 0 (charges every scanned byte; returns mk=-3 on exhaustion).
+  (def- next-marker-budget ((data str) (n i64) (pos i64) (after-scan bool) (rw i64)) -> (values i64 i64 i64)
     (cond
       ((fx>= pos n) (values -1 pos rw))
       ((fx< rw 1) (values -3 pos 0))
-      (in-ff
-       (let ((b (byte data pos)) (rw1 (fx- rw 1)))
-         (cond
-           ((fx= b 255) (next-marker-budget-loop data n (fx+ pos 1) after-scan t rw1))
-           ((fx= b 0) (next-marker-budget-loop data n (fx+ pos 1) t nil rw1))
-           (t (values b (fx+ pos 1) rw1)))))
-      ((fx= (byte data pos) 255) (next-marker-budget-loop data n (fx+ pos 1) after-scan t (fx- rw 1)))
-      (after-scan (next-marker-budget-loop data n (fx+ pos 1) t nil (fx- rw 1)))
+      ((fx= (byte data pos) 255) (skip-ff-budget data n (fx+ pos 1) (fx- rw 1)))
+      (after-scan (next-marker-budget data n (fx+ pos 1) t (fx- rw 1)))
       (t (values -2 pos (fx- rw 1)))))
 
-  ;; Budgeted marker scanner for marker-loop when rem-work >= 0 (charges every scanned byte; returns mk=-3 on exhaustion).
-  (def- next-marker-budget ((data str) (n i64) (pos i64) (after-scan bool) (rw i64)) -> (values i64 i64 i64)
-    (next-marker-budget-loop data n pos after-scan nil rw))
+  ;; Skips repeated 0xFF fill bytes under work budget (0xFF 0x00 switches to post-scan scanning matching skip-ff-marker).
+  (def- skip-ff-budget ((data str) (n i64) (pos i64) (rw i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= pos n) (values -1 pos rw))
+      ((fx< rw 1) (values -3 pos 0))
+      (t (let ((b (byte data pos)) (rw1 (fx- rw 1)))
+           (cond
+             ((fx= b 255) (skip-ff-budget data n (fx+ pos 1) rw1))
+             ((fx= b 0) (next-marker-budget data n (fx+ pos 1) t rw1))
+             (t (values b (fx+ pos 1) rw1)))))))
 
   ;; Processes JPEG markers sequentially until EOI (0xD9), keeping working buffers c0..c3 affine and lazy (zero SOF alloc).
   ;; When prog-only is true, enforces SOF2 progressive-only; when rem-work >= 0, charges every marker, byte, DHT, and scan.

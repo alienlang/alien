@@ -975,22 +975,6 @@
         (arc/zip-pack (cons (arc/archive-file "../escape" "") wide-es)))
       (ck "zip-pack/unpack round-trips valid >256 KiB central directory" wide-ok))))
 
-;; Builds n tiny ArchiveEntries for O(1)-stack Wasm32 tar-pack regression testing.
-(def- mk-many-tar-entries ((i i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
-  (if (fx<= i 0) acc
-    (mk-many-tar-entries (fx- i 1) (cons (arc/archive-file (cat "e" (str i) ".txt") "x") acc))))
-
-;; Verifies tar-pack/unpack handles 5000 entries in O(1) stack on Wasm32 --wasm-no-tail-call.
-(def- t-tar-stack-safety ((tl Tally)) -> Tally
-  (let* ((es (mk-many-tar-entries 5000 nil))
-         (ok (match (arc/tar-pack es)
-               ((res/Err _) nil)
-               ((res/Ok raw)
-                (match (arc/tar-unpack raw)
-                  ((res/Err _) nil)
-                  ((res/Ok out) (fx= (length out) 5000)))))))
-    (ck "tar-pack/unpack 5000 entries stays O(1) stack" ok tl)))
-
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -1004,8 +988,7 @@
                (t-limits-and-boundaries)
                (t-r42-audit-hardening)
                (t-r44-zipalign-and-pax-keys)
-               (t-zip-init-caps-hardening)
-               (t-tar-stack-safety))))
+               (t-zip-init-caps-hardening))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "

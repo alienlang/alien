@@ -865,10 +865,6 @@ export function xaeDispatchPure1(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBHmacSha256(argVals, genv);
     }
-    case sym("bytes-sha256-slice"):
-    {
-      return xaeBBytesSha256Slice(argVals, genv);
-    }
     case sym("char-code"):
     {
       return xaeBCharCode(argVals, genv);
@@ -1399,7 +1395,6 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     case sym("u8-vec-eq-range"):
     case sym("sha256"):
     case sym("hmac-sha256"):
-    case sym("bytes-sha256-slice"):
     {
       if ((xaeGenvTryDepth(genv) > 0n)) {
         return xaeDispatchLeaf(bname, argVals, genv);
@@ -1540,7 +1535,6 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("string-downcase"),
     sym("sha256"),
     sym("hmac-sha256"),
-    sym("bytes-sha256-slice"),
     sym("char-code"),
     sym("string-to-symbol"),
     sym("symbol-to-string"),

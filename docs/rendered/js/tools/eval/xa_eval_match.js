@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 225 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -99,10 +99,7 @@ function xaeSmvDeclLoop(forms, tbl) {
         : ""
     );
     const hdr = (al_equal(hn, "") ? null : xaeSmvTypeHdr(head(tail(f))));
-    return xaeSmvDeclLoop(tail(forms), ((hdr === null) ? tbl : ((al_equal(hn, "struct") ||
-      al_equal(hn, "defstruct") ||
-      al_equal(hn, "data") ||
-      al_equal(hn, "newtype")) ? xaeSmvAddTps(mapPut(tbl, ("n:" + head(hdr)), xaeProperListLenLoop(tail(hdr), 0n)), tail(hdr)) : ((al_equal(hn, "type") && (xaeProperListLenLoop(f, 0n) === 3n)) ? mapPut(mapPut(tbl, ("t:" + head(hdr)), [tail(hdr), nth(2n, f)]), " al", true) : tbl))));
+    return xaeSmvDeclLoop(tail(forms), ((hdr === null) ? tbl : ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data")) ? xaeSmvAddTps(mapPut(tbl, ("n:" + head(hdr)), xaeProperListLenLoop(tail(hdr), 0n)), tail(hdr)) : ((al_equal(hn, "type") && (xaeProperListLenLoop(f, 0n) === 3n)) ? mapPut(mapPut(tbl, ("t:" + head(hdr)), [tail(hdr), nth(2n, f)]), " al", true) : tbl))));
   } else {
     return tbl;
   }
@@ -217,35 +214,8 @@ function xaeSmvVariants(vars, sub, tbl, acc) {
 }
 
 /**
- * True when bare variant field symbol `sp` auto-promotes to a typed field (0-arity declared type, in-scope value
- * generic parameter, or nullary builtin value type), matching `xae-rewrite-fields-type-promote` and the AOT compiler.
- */
-/** @returns {boolean} */
-function xaeSmvBarePromP(sp, sub, tbl) {
-  if (((sp === null) || al_eq(sp, true))) {
-    return null;
-  } else {
-    const low = stringDowncase(al_str(sp));
-    const nar = (tbl.get(("n:" + low)) ?? null);
-    const tal = (tbl.get(("t:" + low)) ?? null);
-    const sar = xaeLookupTdeclArity(low, (tbl.get(" smap") ?? null));
-    if ((!(nar === null))) {
-      return al_bool((nar === 0n));
-    } else if ((!(tal === null))) {
-      return al_bool((al_at(tal, 0n) === null));
-    } else if ((!(sar === null))) {
-      return al_bool((sar === 0n));
-    } else if ((sub.has(low) && (al_len(low) > 0n) && (!(al_at(low, 0n) === 33n)))) {
-      return true;
-    } else {
-      return xaePromotableBuiltinP(sp);
-    }
-  }
-}
-
-/**
- * Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after bare-symbol
- * auto-promotion and the compiler's alias pass, or `bad` for a malformed spec.
+ * Field types of a variant's field specs (0 for an untyped field, as xa-mac-struct-rawftypes) after the compiler's
+ * alias pass, or `bad` for a malformed spec.
  */
 function xaeSmvRawFtypes(specs, sub, tbl, acc) {
   if ((specs === null)) {
@@ -253,7 +223,7 @@ function xaeSmvRawFtypes(specs, sub, tbl, acc) {
   } else {
     const sp = head(specs);
     if ((symbolp(sp) && (!(sp === null)))) {
-      return xaeSmvRawFtypes(tail(specs), sub, tbl, cons((al_truthy(xaeSmvBarePromP(sp, sub, tbl)) ? xaeSmvExpandType(sp, sub, tbl) : 0n), acc));
+      return xaeSmvRawFtypes(tail(specs), sub, tbl, cons(0n, acc));
     } else if ((pairp(sp) && symbolp(head(sp)) && pairp(tail(sp)) && (tail(tail(sp)) === null))) {
       return xaeSmvRawFtypes(tail(specs), sub, tbl, cons(xaeSmvExpandType(head(tail(sp)), sub, tbl), acc));
     } else {

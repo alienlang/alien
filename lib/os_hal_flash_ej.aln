@@ -516,8 +516,7 @@
           (and (fx= k (fx+ 10 step)) (fx= (ejrecord-block r) seg) (fx= (ejrecord-a r) 0) (fx= (ejrecord-b r) 0))
           (and (fx>= k 3) (fx<= k 9))))))
 
-  ;; Merge bounded forward scans in one self-tail-recursive loop (O(1) stack on Wasm32 --wasm-no-tail-call),
-  ;; detecting conflicting mirror copies before advancing even when one lane alone would be valid.
+  ;; Merge bounded forward scans. The first pass summarizes; the second folds only the selected segment.
   (def- merge-lanes ((p EjPool) (seg i64) (snap i64) (a EjCursor) (b EjCursor) (m EjMerge)) -> (res/Result EjMerge str)
     (let ((ra (cursor-next p (lane-off p seg 0) a)))
       (if (res/err-p ra) (res/Err (res/err-err ra))
@@ -525,26 +524,27 @@
           (if (res/err-p rb) (res/Err (res/err-err rb))
             (let* ((ca (res/ok-val ra)) (cb (res/ok-val rb)) (sa (ejcursor-raw ca)) (sb (ejcursor-raw cb)))
               (if (and (fx= (len sa) 0) (fx= (len sb) 0)) (res/Ok m)
-                (let* ((inf 281474976710656) (na (if (fx= (len sa) 0) inf (ej-uint sa 8 6)))
-                       (nb (if (fx= (len sb) 0) inf (ej-uint sb 8 6))) (raw (if (fx<= na nb) sa sb))
-                       (rr (ej-decode-record raw)) (st (ejgeometry-stride (ejpool-geometry p)))
-                       (conf (or (ejmerge-confirm m) (confirm-copy-p (ejcursor-raw ca) seg snap)
-                                 (confirm-copy-p (ejcursor-raw cb) seg snap)))
-                       (ok (and (not (ejmerge-invalid m)) (res/ok-p rr) (or (fx<> na nb) (equal sa sb))
-                                (append-shape-p (res/ok-val rr) seg snap (ejmerge-top m)))))
-                  (if (not ok)
-                    (if (res/some-p (ejmerge-state m)) (res/Err "ERR_CORRUPT")
-                      (merge-lanes p seg snap (cursor-pop ca raw st) (cursor-pop cb raw st)
-                                   (make-ejmerge (ejmerge-top m) conf t (res/None))))
-                    (let* ((rec (res/ok-val rr)) (top (ejrecord-seq rec)) (r (ejmerge-state m)))
-                      (match r
-                        ((res/None) (merge-lanes p seg snap (cursor-pop ca raw st) (cursor-pop cb raw st)
-                                                 (make-ejmerge top conf nil r)))
-                        ((res/Some state)
-                         (let ((rf (fold state rec seg)))
-                           (if (res/err-p rf) (res/Err (res/err-err rf))
-                             (merge-lanes p seg snap (cursor-pop ca raw st) (cursor-pop cb raw st)
-                               (make-ejmerge top conf nil (res/Some (res/ok-val rf))))))))))))))))))
+                (merge-step p seg snap ca cb sa sb m))))))))
+
+  ;; Detect conflicting mirror copies before advancing even if one lane alone would be valid.
+  (def- merge-step ((p EjPool) (seg i64) (snap i64) (a EjCursor) (b EjCursor) (sa str) (sb str) (m EjMerge)) -> (res/Result EjMerge str)
+    (let* ((inf 281474976710656) (na (if (fx= (len sa) 0) inf (ej-uint sa 8 6)))
+           (nb (if (fx= (len sb) 0) inf (ej-uint sb 8 6))) (raw (if (fx<= na nb) sa sb))
+           (rr (ej-decode-record raw)) (st (ejgeometry-stride (ejpool-geometry p)))
+           (conf (or (ejmerge-confirm m) (confirm-copy-p (ejcursor-raw a) seg snap) (confirm-copy-p (ejcursor-raw b) seg snap)))
+           (ok (and (not (ejmerge-invalid m)) (res/ok-p rr) (or (fx<> na nb) (equal sa sb))
+                    (append-shape-p (res/ok-val rr) seg snap (ejmerge-top m)))))
+      (if (not ok)
+        (if (res/some-p (ejmerge-state m)) (res/Err "ERR_CORRUPT")
+          (merge-lanes p seg snap (cursor-pop a raw st) (cursor-pop b raw st) (make-ejmerge (ejmerge-top m) conf t (res/None))))
+        (let* ((rec (res/ok-val rr)) (top (ejrecord-seq rec)) (r (ejmerge-state m)))
+          (match r
+            ((res/None) (merge-lanes p seg snap (cursor-pop a raw st) (cursor-pop b raw st) (make-ejmerge top conf nil r)))
+            ((res/Some state)
+             (let ((rf (fold state rec seg)))
+               (if (res/err-p rf) (res/Err (res/err-err rf))
+                 (merge-lanes p seg snap (cursor-pop a raw st) (cursor-pop b raw st)
+                   (make-ejmerge top conf nil (res/Some (res/ok-val rf))))))))))))
 
   ;; Start both append lanes beyond the verified snapshot's complete padded span.
   (def- merge-start ((p EjPool) (seg i64) (snap i64) (n i64) (r (res/Option EjReplay))) -> (res/Result EjMerge str)
@@ -1744,19 +1744,18 @@
   ;; session-authorized INTENT->DONE key-write permit and rejects provisioning-blank erase_gen=1 FRESH blocks.
   (def ej-key-write-preflight-ok-p ((off i64) (n i64) (eb i64) (is-genesis-writer bool)
                                     (is-prov-blank-fresh bool) (has-session-erase-permit bool)) -> (res/Result bool str)
-    (cond
-      ((or (fx<= eb 0) (fx< off 0) (fx< n 0)) (res/Err "ERR_ARG"))
-      ((fx= n 0) (res/Ok t))
-      (t
-       (let* ((b0 (fx/ off eb))
-              (b1 (fx/ (fx+ off (fx- n 1)) eb))
-              (hits-key (and (fx<= b0 3) (fx>= b1 2))))
-         (cond
-           ((not hits-key) (res/Ok t))
-           (is-genesis-writer (if is-prov-blank-fresh (res/Ok t) (res/Err "ERR_KIND")))
-           (is-prov-blank-fresh (res/Err "ERR_KIND"))
-           (has-session-erase-permit (res/Ok t))
-           (t (res/Err "ERR_KIND")))))))
+    (if (or (fx<= eb 0) (fx< off 0) (fx< n 0))
+      (res/Err "ERR_ARG")
+      (if (fx= n 0) (res/Ok t)
+        (let* ((b0 (fx/ off eb))
+               (b1 (fx/ (fx+ off (fx- n 1)) eb))
+               (hits-key (and (fx<= b0 3) (fx>= b1 2))))
+          (cond
+            ((not hits-key) (res/Ok t))
+            (is-genesis-writer (if is-prov-blank-fresh (res/Ok t) (res/Err "ERR_KIND")))
+            (is-prov-blank-fresh (res/Err "ERR_KIND"))
+            (has-session-erase-permit (res/Ok t))
+            (t (res/Err "ERR_KIND")))))))
 
   ;; Live executor whole-write preflight over every key block k in {2, 3} intersected by [off, off + n),
   ;; invoked BEFORE evidence reads, rotation, or first PROG reservation.

@@ -1,11 +1,10 @@
 ;;; lib/ml/recsys_serve_fs.aln -- Minimal POSIX path, stat, env, and exec helpers for RecSys serving.
 ;;;
-;;; Replaces the full lib/sh.aln import in lean serving/training binaries with compact, ACR-safe
-;;; primitives for regular-file reads, atomic writes, temp dirs, path queries, and subprocess exec.
+;;; Replaces the full lib/sh.aln import in live serving binaries with just the 10 tiny primitives
+;;; needed for daemon launching, bundle path resolution, and session-dir cleanup.
 
 (module ml.recsys_serve_fs
-  (export path-join dirname basename getenv exists-p file-p dir-p symlink-p exec-p
-          sys-which abs-path rand-hex read-regular-file! write-atomic mkdir-p mktemp-dir rm-rf exec-cmd)
+  (export path-join basename getenv file-p exec-p sys-which abs-path mkdir-p rm-rf exec-cmd)
 
   ;; Scans s[i..n) for byte target.
   (def- has-byte-p ((s str) (i i64) (n i64) (target i64)) -> bool
@@ -41,45 +40,17 @@
         (strip-trail-slash (sub s 0 (fx- n 1)))
         s)))
 
-  ;; Returns the parent directory component of p (POSIX dirname semantics).
-  (def dirname ((p str)) -> str
-    (let* ((s (strip-trail-slash p))
-           (idx (last-slash s (fx- (len s) 1))))
-      (cond
-        ((fx< idx 0) ".")
-        ((fx= idx 0) "/")
-        (t (sub s 0 idx)))))
-
   ;; Returns the final path component of p.
   (def basename ((p str)) -> str
     (let* ((s (strip-trail-slash p))
            (idx (last-slash s (fx- (len s) 1))))
       (if (fx< idx 0) s (sub s (fx+ idx 1) (len s)))))
 
-  ;; Returns t iff p exists (following symlinks).
-  (def exists-p ((p (? str))) -> bool !fs-ro
-    (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p)))
-         (not (null (sys-stat p)))))
-
   ;; Returns t iff p exists and is a regular file (S_IFREG).
   (def file-p ((p (? str))) -> bool !fs-ro
     (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
       (let ((st (sys-stat p)))
         (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
-      nil))
-
-  ;; Returns t iff p exists and is a directory (S_IFDIR).
-  (def dir-p ((p (? str))) -> bool !fs-ro
-    (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
-      (let ((st (sys-stat p)))
-        (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
-      nil))
-
-  ;; Returns t iff p is a symbolic link (S_IFLNK, without following it).
-  (def symlink-p ((p (? str))) -> bool !fs-ro
-    (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
-      (let ((st (sys-lstat p)))
-        (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960)))
       nil))
 
   ;; Returns t iff p exists, is a regular file (S_IFREG), and has an execute bit set.
@@ -157,118 +128,6 @@
           (sys-mkdir p)
           (let ((st2 (sys-stat p)))
             (and (not (null st2)) (fx= (fxand (nth 2 st2) 61440) 16384)))))))
-
-  ;; Converts a 4-bit nibble 0..15 to its lowercase ASCII hex byte.
-  (def- hex-nibble ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-  ;; Encodes raw[i..n) into lowercase hex byte strings in reverse order.
-  (def- bytes-hex-loop ((raw str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((b (byte raw i)))
-        (bytes-hex-loop raw (fx+ i 1) n
-                        (cons (bytes-byte (hex-nibble (fxand b 15)))
-                              (cons (bytes-byte (hex-nibble (fxshr b 4))) acc))))))
-
-  ;; Accumulates lowercase hex chunks from OS CSPRNG reads.
-  (def- rand-hex-loop ((rem i64) (acc (list str))) -> str !fs-ro
-    (if (fx<= rem 0)
-      (bytes-concat (reverse acc))
-      (let* ((n (if (fx> rem 256) 256 rem))
-             (chunk (bytes-hex-loop (sys-random-bytes n) 0 n nil)))
-        (rand-hex-loop (fx- rem n) (cons chunk acc)))))
-
-  ;; Produces a lowercase cryptographic random hex string of 2*n-bytes chars (max 1 MiB).
-  (def rand-hex ((n-bytes i64)) -> str !fs-ro
-    (cond
-      ((fx<= n-bytes 0) "")
-      ((fx> n-bytes 1048576) (error "rand-hex: n-bytes exceeds maximum"))
-      (t (rand-hex-loop n-bytes nil))))
-
-  ;; Reads a bounded regular file via sys-stat + read-file (ACR-safe, blocks FIFOs/devices and /proc size bypasses).
-  (def read-regular-file! ((path str) (max-bytes i64)) -> (pair sym any) (!fs-ro !try)
-    (if (or (fx= (len path) 0) (has-nul-p path 0 (len path)) (fx< max-bytes 0))
-      (cons 'err "invalid path or size limit")
-      (let ((sr (xa-try (lambda () (sys-stat path)))))
-        (cond
-          ((not (eq (at sr 0) 'ok)) (cons 'err (cat "stat failed: " (str (at sr 1)))))
-          ((null (at sr 1)) (cons 'err "file not found"))
-          (t
-           (let* ((st (at sr 1))
-                  (fsize (nth 0 st))
-                  (mode (nth 2 st)))
-             (cond
-               ((not (fx= (fxand mode 61440) 32768)) (cons 'err "not a regular file"))
-               ((or (< fsize 0) (> fsize max-bytes)) (cons 'err "file exceeds maximum size limit"))
-               (t
-                (let ((rr (xa-try (lambda () (read-file path)))))
-                  (cond
-                    ((not (eq (at rr 0) 'ok)) (cons 'err (cat "read failed: " (str (at rr 1)))))
-                    ((fx> (len (at rr 1)) max-bytes) (cons 'err "file exceeds maximum size limit"))
-                    (t (cons 'ok (at rr 1)))))))))))))
-
-  ;; Refuses symlink/dir destinations or missing parents and chooses a fresh sibling temp path.
-  (def- atomic-tmp-path ((path str)) -> (? str) !fs-ro
-    (if (or (symlink-p path) (dir-p path))
-      nil
-      (let* ((parent (dirname path))
-             (tmp (path-join parent (cat ".tmp." (rand-hex 8)))))
-        (if (or (not (dir-p parent)) (exists-p tmp) (symlink-p tmp)) nil tmp))))
-
-  ;; Fails closed (returns t) if path is a symlink or sys-lstat raises.
-  (def- symlink-or-err-p ((path str)) -> bool (!fs-ro !try)
-    (let ((r (xa-try (lambda () (symlink-p path)))))
-      (if (eq (at r 0) 'ok) (if (at r 1) t nil) t)))
-
-  ;; Atomically writes content to path via a sibling temp file and sys-rename, rejecting symlinks and bad modes.
-  (def write-atomic ((path (? str)) (content (? str)) (mode (? i64))) -> bool (!fs !try)
-    (let ((mm (cond
-                ((null mode) 420)
-                ((and (numberp mode) (not (f64p mode)) (>= mode 0) (<= mode 511)) mode)
-                (t nil))))
-      (if (and (not (null mm)) (stringp path) (fx> (len path) 0)
-               (not (has-nul-p path 0 (len path)))
-               (not (fx= (byte path (fx- (len path) 1)) 47))
-               (stringp content))
-        (let ((pre (xa-try (lambda () (atomic-tmp-path path)))))
-          (if (or (not (eq (at pre 0) 'ok)) (null (at pre 1)))
-            nil
-            (let* ((tmp (at pre 1))
-                   (wr (xa-try (lambda () (bytes-write-file content tmp mm)))))
-              (cond
-                ((not (eq (at wr 0) 'ok)) (progn (sys-unlink tmp) nil))
-                ((and (not (symlink-or-err-p path)) (sys-rename tmp path)) t)
-                (t (progn (sys-unlink tmp) nil))))))
-        nil)))
-
-  ;; Validates a safe temp-directory prefix ([A-Za-z0-9._-], non-empty, not '.' or '..', <= 64 bytes).
-  (def- valid-pfx-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46) (fx= b 95))
-          (valid-pfx-loop s (fx+ i 1) n)
-          nil))))
-
-  ;; Strips a single trailing LF or CRLF from s.
-  (def- chomp-nl ((s str)) -> str
-    (let ((n (len s)))
-      (cond
-        ((and (fx>= n 2) (fx= (byte s (fx- n 2)) 13) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 2)))
-        ((and (fx>= n 1) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)))
-        (t s))))
-
-  ;; Creates a private mode-0700 temporary directory under $TMPDIR or /tmp, returning its path or nil.
-  (def mktemp-dir ((prefix (? str))) -> (? str) !exec
-    (let ((pfx (if (and (stringp prefix) (fx> (len prefix) 0)) prefix "alien")))
-      (if (or (fx> (len pfx) 64) (equal pfx ".") (equal pfx "..") (not (valid-pfx-loop pfx 0 (len pfx))))
-        nil
-        (let* ((script "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod -- 700 \"$d\" && printf '%s' \"$d\"")
-               (ex (sys-exec (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" script "_" pfx) ""))
-               (out (chomp-nl (cadr ex))))
-          (if (and (fx= (car ex) 0) (fx> (len out) 0)) out nil)))))
 
   ;; Removes a temporary session directory safely via rm -rf --, rejecting root and dot targets.
   (def rm-rf ((p (? str))) -> bool (!fs-ro !exec)

@@ -7707,7 +7707,7 @@ function xaAirRtW1dU82dB(): unknown {
                   sym("i64"),
                   [sym("i64->ptr"), sym("obj")],
                   0n,
-                  [sym("or"), [sym("shl"), sym("total"), 8n], 248n]
+                  [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0n], -5n]
                 ]
               ]
             ]
@@ -7982,7 +7982,7 @@ function xaAirRtW1dU82dB(): unknown {
                   sym("i64"),
                   [sym("i64->ptr"), sym("obj")],
                   0n,
-                  [sym("or"), [sym("shl"), sym("total"), 8n], 248n]
+                  [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("src")], 0n], -5n]
                 ]
               ]
             ]

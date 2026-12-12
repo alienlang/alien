@@ -665,8 +665,6 @@ def xa_mty_tm_covers_p(tm, m, cls, ex, cx):
         return None
     elif al_equal(cls, "R"):
         return xa_mty_sub_p(m, tm, cx)
-    elif (al_equal(cls, "SYM") and al_truthy(xa_sym_lit_p(tm))):
-        return None
     elif (al_equal(cls, "VEC") and (not (xa_mty_nom(tm) is None))):
         return None
     elif (al_equal(cls, "MAP") and
@@ -2092,18 +2090,13 @@ def xa_mty_msrc(sdxs, env, state, dyn, acc):
         r = xa_mty_sync(head(sdxs), env, state, dyn)
         return xa_mty_msrc(tail(sdxs), env, state, tail(r), cons(head(r), acc))
 
-# Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
-# and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
+# Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+# default never binds as a refined newtype); returns `(type . dyn)`.
 def xa_mty_eval_dflt(spec, e, env, state, dyn):
     mr = xa_mty_sync(nth(1, spec), env, state, dyn)
     fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_nth_safe(4, spec), xa_mty_cx(state, tail(mr)))
     exp = head(fr)
     dr = xa_mty_sync(e, env, state, tail(fr))
-    _bc = (
-        True
-        if ((exp is None) or al_equal(head(dr), "__err__"))
-        else xa_gtrec_chk_binder_cast(head(dr), exp, head(tail(dr)), "record pattern default")
-    )
     _nt = (True if (exp is None) else xa_nt_gchk_refined(head(dr), exp, state, tail(dr)))
     if (exp is None):
         return dr

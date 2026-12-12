@@ -4012,40 +4012,39 @@ pub fn xa_air_h2l_emit_f64_to_int(rtn: Val, x_op: Val, kf: Val, dst: Val, st: Va
 }
 
 /// Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-/// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
-/// delegating to unboxed lowering when `elidebox` hits.
+/// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
 pub fn xa_air_h2l_emit_f64_num(num_op: Val, dst: Val, facts: Val, attrs: Val, st: Val) -> Val {
-    if ((!dst.is_none()) && al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st))))) {
-        xa_air_h2l_emit_f64_dyn_unboxed_ex(num_op, dst, true, st)
+    let src = xa_air_h2l_st_src(st);
+    let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![num_op], st);
+    let w = head(wr);
+    let tgr = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), w], vec![sym("imm-i"), 7]], tail(wr));
+    let ifr = xa_air_h2l_emit_fresh(
+        "b1",
+        "l.eq",
+        vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 0]],
+        tail(tgr)
+    );
+    let brf = xa_air_h2l_fresh_blk(tail(ifr));
+    let fblk = head(brf);
+    let brs = xa_air_h2l_fresh_blk(tail(brf));
+    let sblk = head(brs);
+    let brj = xa_air_h2l_fresh_blk(tail(brs));
+    let jblk = head(brj);
+    let fvr = xa_air_h2l_fresh_val(tail(brj));
+    let f_res = head(fvr);
+    let st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), fblk, None, sblk, None, src), tail(fvr));
+    let st2 = xa_air_h2l_open_blk(fblk, None, None, st1);
+    let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), w], vec![sym("imm-i"), 3]], st2);
+    let cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", vec![vec![sym("var"), head(sr)]], tail(sr));
+    let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cvr)], src), tail(cvr));
+    let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
+    let uvr = xa_air_h2l_emit_fresh("f64", "call.rt", vec![vec![sym("imm-sym"), "rt_f64_unbox"], num_op], st4);
+    let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(uvr)], src), tail(uvr));
+    let st6 = xa_air_h2l_open_blk(jblk, vec![vec![f_res, "f64", None]], None, st5);
+    if ((!dst.is_none()) && al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st6))))) {
+        xa_air_h2l_st_set_f64map(st6, xa_sb_put(dst, f_res, xa_air_h2l_st_f64map(st6)))
     } else {
-        let src = xa_air_h2l_st_src(st);
-        let wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![num_op], st);
-        let w = head(wr);
-        let tgr = xa_air_h2l_emit_fresh("i64", "l.and", vec![vec![sym("var"), w], vec![sym("imm-i"), 7]], tail(wr));
-        let ifr = xa_air_h2l_emit_fresh(
-            "b1",
-            "l.eq",
-            vec![vec![sym("var"), head(tgr)], vec![sym("imm-i"), 0]],
-            tail(tgr)
-        );
-        let brf = xa_air_h2l_fresh_blk(tail(ifr));
-        let fblk = head(brf);
-        let brs = xa_air_h2l_fresh_blk(tail(brf));
-        let sblk = head(brs);
-        let brj = xa_air_h2l_fresh_blk(tail(brs));
-        let jblk = head(brj);
-        let rvr = (if dst.is_none() { xa_air_h2l_fresh_val(tail(brj)) } else { cons(dst, tail(brj)) });
-        let r_dst = head(rvr);
-        let st1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(head(ifr), fblk, None, sblk, None, src), tail(rvr));
-        let st2 = xa_air_h2l_open_blk(fblk, None, None, st1);
-        let sr = xa_air_h2l_emit_fresh("i64", "l.sar", vec![vec![sym("var"), w], vec![sym("imm-i"), 3]], st2);
-        let cvr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.i64", vec![vec![sym("var"), head(sr)]], tail(sr));
-        let bxr = xa_air_h2l_box_f64_to(head(cvr), None, None, None, tail(cvr));
-        let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(bxr)], src), tail(bxr));
-        let st4 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], st3);
-        let cr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), "rt_b_f64_i64"], num_op], st4);
-        let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(cr)], src), tail(cr));
-        xa_air_h2l_open_blk(jblk, vec![vec![r_dst, "val", None]], None, st5)
+        tail(xa_air_h2l_box_f64_to(f_res, dst, facts, attrs, st6))
     }
 }
 
@@ -5689,30 +5688,8 @@ fn xa_air_h2l_lower_rt_number(ins: Val, dsts: Val, orig_args: Val, args: Val, fa
         if al_truthy(&(kfix1)) {
             xa_air_h2l_emit_f64_from_fix(nth(1, args), b_const, dst, facts, attrs, st0)
         } else if al_truthy(&(kf64)) {
-            let a1 = nth(1, args);
-            let elide_d = (if (!dst.is_none()) { xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0)) } else { None });
-            let is_var = al_eq(xa_air_v_op_tag(a1), sym("var"));
-            let elide_s = if al_truthy(&(is_var)) {
-                xa_sb_has_p(xa_air_v_op_arg1(a1), xa_air_h2l_st_elidebox(st0))
-            } else {
-                None
-            };
-            if dst.is_none() {
-                st0
-            } else if (al_truthy(&(is_var)) && (!al_truthy(&(elide_d))) && (!al_truthy(&(elide_s)))) {
-                let brj = xa_air_h2l_fresh_blk(st0);
-                let jblk = head(brj);
-                let st1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![xa_air_v_op_arg1(a1)], src), tail(brj));
-                let st2 = xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st1);
-                if uvf.is_none() {
-                    st2
-                } else {
-                    xa_air_h2l_st_set_f64map(st2, xa_sb_put(dst, uvf, xa_air_h2l_st_f64map(st2)))
-                }
-            } else {
-                let fr = xa_air_h2l_unbox_f64_chk(a1, true, None, src, st0);
-                tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
-            }
+            let fr = xa_air_h2l_unbox_f64_chk(nth(1, args), true, None, src, st0);
+            tail(xa_air_h2l_box_f64_to(head(fr), dst, facts, attrs, tail(fr)))
         } else if ((!dst.is_none()) && al_truthy(&(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st0))))) {
             xa_air_h2l_emit_f64_dyn_unboxed_ex(nth(1, args), dst, num_p, st0)
         } else if al_truthy(&(num_p)) {

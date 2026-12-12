@@ -719,7 +719,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         else:
             return xa_be_a64_rt_fixed_arity_1_g2(rt_name)
 
-# Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
+# Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 # respect the function size cap; it also holds the original fallback.
 # local
 def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
@@ -739,6 +739,7 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         elif (al_equal(rt_name, "rt_b_bytes_i64_at") or
             al_equal(rt_name, "rt_b_bytes_u32_at") or
             al_equal(rt_name, "rt_b_bytes_u64_at") or
+            al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
             al_equal(rt_name, "rt_b_char_code_at") or
             al_equal(rt_name, "rt_b_f32_vec_make") or
             al_equal(rt_name, "rt_b_i32_vec_make") or
@@ -848,11 +849,6 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             return -1
     elif al_equal(__xar_case_k, 24):
         if al_equal(rt_name, "rt_arena_unwind_to_depth"):
-            return 2
-        else:
-            return -1
-    elif al_equal(__xar_case_k, 25):
-        if al_equal(rt_name, "rt_b_bytes_find_non_ascii"):
             return 2
         else:
             return -1

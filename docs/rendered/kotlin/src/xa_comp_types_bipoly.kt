@@ -4434,15 +4434,13 @@ fun xaGtypApplyVecElem(args_orig: Any?, arg_vals: Any?, env: Any?, state: Any?, 
 }
 
 // Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-// claim (`xa-gtyp-eff-claim-p`), owing one (`xa-gtyp-eff-claim-neg-p`), or under `--strict-types` carrying a typed
-// `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`) is kept. A missing key yields `nil`, through which no callback
-// or `send` can forge the protocol, so typed-map lookups stay usable while preserving effect and actor contracts.
+// claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+// which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+// unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
 fun xaGtypGetClaimVal(vt: Any?, subst: Any?): Any? {
     val r = xaGtypResolveEval(vt, subst, null)
     if (r != null &&
-        (xaGtypEffClaimP(listOf(r), subst, 0L) != null ||
-            xaGtypEffClaimNegP(r, subst) != null ||
-            (xaGtypSubstStrictP(subst) != null && xaGtypTypeHasTypedPidP(r, subst) != null))) {
+        (xaGtypEffClaimP(listOf(r), subst, 0L) != null || xaGtypEffClaimNegP(r, subst) != null)) {
         return r
     } else {
         return null

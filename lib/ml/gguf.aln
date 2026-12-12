@@ -10,7 +10,6 @@
 
 (module ml.gguf
   (import str :as s)
-  (import ml.recsys_serve_fs :as rfs)
   (import ml.bin_codec :as bc)
   (import ml.runtime :as rt)
   (import ml.quant :as quant)
@@ -217,14 +216,10 @@
            (placed (place-infos (car ir) base align size (map) nil)))
       (make-gguffile path size ver (car kr) (car placed) (cdr placed))))
 
-  ;; Reads a regular file below the 512 MiB snapshot cap (stock + --acr compatible) and parses it, returning (ok . GgufFile).
+  ;; Reads a file below the runtime's 512 MiB snapshot cap and parses it, returning (ok . GgufFile).
   (def gguf-open ((path str)) -> (pair sym any) (!fs-ro !try)
-    (let ((mr (rfs/read-regular-file! path 536870888)))
-      (if (not (eq (car mr) 'ok))
-        (cons 'err (cat "gguf-open " path ": " (str (cdr mr))))
-        (let* ((buf (cdr mr))
-               (r (xa-try (lambda () (gguf-parse path buf (len buf))))))
-          (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (cat "gguf-open " path ": " (str (at r 1)))))))))
+    (let ((r (xa-try (lambda () (let ((buf (mmap-file path))) (gguf-parse path buf (len buf)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (cat "gguf-open " path ": " (str (at r 1)))))))
 
   ;; Downloads the first n bytes of path through the daemon (FILE_READ), returning (ok . bytes).
   (def- read-prefix! ((sess rt/RtSession) (path str) (n i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)

@@ -1996,10 +1996,7 @@ pub fn xa_air_opt_h_cfold_insts(insts: Val, i: Val, n: Val, cval_m: Val, cb1_m: 
             xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (if cv.is_none() { cval_m } else { map_put(cval_m, d0, cv) }), cb1_m, cons(ins, acc), chg)
         } else if ((opstr == "h.refine") && stringp(d0) && pairp(args)) {
             let cv = xa_air_opt_h_resolve_cval(head(args), cval_m);
-            if (pairp(cv) &&
-                al_eq(head(cv), sym("fix")) &&
-                attrs.is_none() &&
-                al_truthy(&(xa_air_opt_h_refine_prefix_ok_p(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv))))) {
+            if (pairp(cv) && al_eq(head(cv), sym("fix")) && attrs.is_none()) {
                 xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv), cb1_m, cons(
                     xa_air_mk_inst(dsts, "h.const", vec![vec![sym("imm-i"), tail(cv)]], vec!["fix"], src, None),
                     acc
@@ -2835,7 +2832,15 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         } else if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "opt-size"))))) &&
             (nb >= 2) &&
             (nrets <= 4) &&
-            al_truthy(&((if al_truthy(&(compact_p)) { (nb <= 3) } else { (if al_truthy(&(pure_p)) { (nb <= (if (nrets > 1) { 12 } else { 360 })) } else { (nb <= (if (nrets > 1) { 28 } else { 36 })) }) })))) {
+            al_truthy(&(if al_truthy(&(compact_p)) {
+                (nb <= 3)
+            } else {
+                if al_truthy(&(pure_p)) {
+                    (nb <= (if (nrets > 1) { 12 } else { 360 }))
+                } else {
+                    (nb <= (if (nrets > 1) { 28 } else { 36 }))
+                }
+            }))) {
             let blk0 = blocks[0];
             let blkidx = xa_air_fn_blkidx(fn_);
             if (xa_list_len(xa_air_blk_params(blk0)) == xa_list_len(xa_air_fn_params(fn_))) {

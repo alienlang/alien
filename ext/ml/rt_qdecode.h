@@ -918,18 +918,11 @@ static bool rt_qd_op_file_read(RtState *st, const char *path, int64_t offset, co
         if (*c < 0x20 || *c == 0x7f) return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "FILE_READ path contains a control byte");
     if (__builtin_mul_overflow((size_t)numel, rt_dtype_size(dt), &nbytes) || nbytes == 0 || nbytes > RT_MAX_SLOT_BYTES)
         return rt_qd_err(errcode, errbuf, errsz, "OVERFLOW", "FILE_READ size overflow or exceeds the slot limit");
-    RtPathRef ref;
-    const char *pcode = NULL, *pmsg = NULL;
-    if (!rt_pg_resolve(st, path, false, &ref, &pcode, &pmsg)) {
-        const char *code = (pcode && strcmp(pcode, "ERR_IO") == 0) ? "IO_ERROR" : "BAD_ARGS";
-        return rt_qd_err(errcode, errbuf, errsz, code, pmsg ? pmsg : "FILE_READ path rejected");
-    }
-    int fd = rt_pg_open_read(&ref);
-    rt_pg_release(&ref);
-    if (fd < 0) return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", RT_PG_MSG_OPEN);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return rt_qd_err(errcode, errbuf, errsz, "IO_ERROR", "FILE_READ cannot open file");
     struct stat sb;
-    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 ||
-        (uint64_t)offset > (uint64_t)sb.st_size || nbytes > (uint64_t)sb.st_size - (uint64_t)offset) {
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || (uint64_t)offset > (uint64_t)sb.st_size ||
+        nbytes > (uint64_t)sb.st_size - (uint64_t)offset) {
         close(fd);
         return rt_qd_err(errcode, errbuf, errsz, "BAD_ARGS", "FILE_READ range is not inside a regular file");
     }

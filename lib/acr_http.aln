@@ -1838,24 +1838,6 @@
          'stopped)
         (_ (pool-actor-loop limit idle-ns idle pending hits misses next-sweep seq)))))
 
-  ;; Wait up to rem-ms for a matching HttpPoolReply from pool, fast-failing if pool dies mid-RPC (zero leaked monitors).
-  (def- pool-await-reply ((pool (pid HttpPoolCmd)) (nonce i64) (slice i64) (rem i64)) -> (? HttpPoolReply) !actors
-    (let* ((w (if (fx< rem slice) rem slice))
-           (got (recv-match
-                  ((HttpPoolSocket from tag cn fd) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolSocket from tag cn fd))
-                  ((HttpPoolReturned from tag) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolReturned from tag))
-                  ((HttpPoolCounts from tag c) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolCounts from tag c))
-                  ((:after w) nil))))
-      (cond
-        ((not (null got)) got)
-        ((fx<= (fx- rem w) 0) nil)
-        ((__acr_rt_pid_alive pool) (pool-await-reply pool nonce (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
-        (t (recv-match
-             ((HttpPoolSocket from tag cn fd) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolSocket from tag cn fd))
-             ((HttpPoolReturned from tag) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolReturned from tag))
-             ((HttpPoolCounts from tag c) :when (and (equal from pool) (fx= tag nonce)) (HttpPoolCounts from tag c))
-             ((:after 0) nil))))))
-
   ;; Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
   (def- pool-caller-exchange ((pool (pid HttpPoolCmd)) (key str) (cached (? i64)) (host str) (port i64)
                               (method str) (wire str) (timeout-ms i64)) -> (? HttpClientResp) (!io !actors)
@@ -1874,15 +1856,11 @@
            (retain (and (not (null fresh)) (at result 1)))
            (hit (and clean (at first 2) (not (null (at first 0))))))
       (if (and (not (null fresh)) (not retain)) (net/acr-tcp-close fresh) nil)
-      (if (not (__acr_rt_pid_alive pool))
-        (if (and retain (not (null fresh))) (net/acr-tcp-close fresh) nil)
-        (let ((nonce (net/acr-monotonic-ns)))
-          (send pool (HttpPoolCheckin (self) nonce key (if retain fresh nil) hit (or (not clean) retry)))
-          (if (and (null (pool-await-reply pool nonce 25 2000))
-                retain
-                (not (null fresh)))
-            (net/acr-tcp-close fresh)
-            nil)))
+      (let ((nonce (net/acr-monotonic-ns)))
+        (send pool (HttpPoolCheckin (self) nonce key (if retain fresh nil) hit (or (not clean) retry)))
+        (recv-match
+          ((HttpPoolReturned from tag) :when (and (equal from pool) (fx= tag nonce)) t)
+          ((:after 2000) (progn (if (and retain (not (null fresh))) (net/acr-tcp-close fresh) nil) nil))))
       (at result 0)))
 
   ;; Starts a bounded per-origin idle pool; caller actors perform exchanges concurrently.
@@ -1898,9 +1876,8 @@
   (def- (pool-request-impl k u) ((pool (pid HttpPoolCmd)) (host str) (port i64) (method str) (path str)
                                  (headers (? (map k u))) (body str) (timeout-ms i64)) -> (? HttpClientResp) (!io !actors)
     (let ((req-path (if (fx> (len path) 0) path "/")))
-      (if (or (not (__acr_rt_pid_alive pool))
-              (not (and (http-token-range-p method 0 (len method)) (wire-atom-p req-path) (wire-atom-p host)
-                        (or (null headers) (hc/pool-headers-safe-p headers (map-keys headers))))))
+      (if (not (and (http-token-range-p method 0 (len method)) (wire-atom-p req-path) (wire-atom-p host)
+                    (or (null headers) (hc/pool-headers-safe-p headers (map-keys headers)))))
         nil
         (let* ((wire (hc/format-http-request-wire host port method req-path headers body t))
                (nonce (net/acr-monotonic-ns))
@@ -1908,19 +1885,16 @@
                (io-ms (cond ((fx< timeout-ms 0) 15000) ((fx> timeout-ms 86400000) 86400000) (t timeout-ms)))
                (deadline (fx+ nonce 2000000000)))
           (send pool (HttpPoolCheckout (self) nonce key deadline))
-          (let ((rep (pool-await-reply pool nonce 25 2000)))
-            (if (null rep)
-              nil
-              (match rep
-                ((HttpPoolSocket _ _ claim-nonce fd)
-                 (if (fx>= (net/acr-monotonic-ns) (fx- deadline 50000000))
-                   (progn
-                     (if (not (null fd)) (send pool (HttpPoolRelease (self) claim-nonce)) nil)
-                     nil)
-                   (progn
-                     (if (not (null fd)) (send pool (HttpPoolClaim (self) claim-nonce)) nil)
-                     (pool-caller-exchange pool key fd host port method wire io-ms))))
-                (_ nil))))))))
+          (recv-match
+            ((HttpPoolSocket from tag claim-nonce fd) :when (and (equal from pool) (fx= tag nonce))
+             (if (fx>= (net/acr-monotonic-ns) (fx- deadline 50000000))
+               (progn
+                 (if (not (null fd)) (send pool (HttpPoolRelease (self) claim-nonce)) nil)
+                 nil)
+               (progn
+                 (if (not (null fd)) (send pool (HttpPoolClaim (self) claim-nonce)) nil)
+                 (pool-caller-exchange pool key fd host port method wire io-ms))))
+            ((:after 2000) nil))))))
 
   ;; Returns the response or nil; rejects caller Transfer-Encoding, Content-Length and Connection headers.
   (def (acr-http-pool-request k u) ((pool (pid HttpPoolCmd)) (host str) (port i64) (method str) (path str)
@@ -1928,27 +1902,18 @@
                                    -> (? HttpClientResp) (!io !actors)
     (pool-request-impl pool host port method path headers body timeout-ms))
 
-  ;; Returns counts of reused, newly opened, and currently cached sockets (zero map if pool is stopped).
+  ;; Returns counts of reused, newly opened, and currently cached sockets.
   (def acr-http-pool-stats ((pool (pid HttpPoolCmd))) -> (map sym i64) (!io !actors)
-    (if (not (__acr_rt_pid_alive pool))
-      (map 'hits 0 'misses 0 'idle 0)
-      (let ((nonce (sys-time-ns)))
-        (send pool (HttpPoolStats (self) nonce))
-        (let ((rep (pool-await-reply pool nonce 25 2000)))
-          (if (null rep)
-            (map 'hits 0 'misses 0 'idle 0)
-            (match rep ((HttpPoolCounts _ _ counts) counts) (_ (map 'hits 0 'misses 0 'idle 0))))))))
+    (let ((nonce (sys-time-ns)))
+      (send pool (HttpPoolStats (self) nonce))
+      (recv-match
+        ((HttpPoolCounts from tag counts) :when (and (equal from pool) (fx= tag nonce)) counts)
+        ((:after 2000) (map 'hits 0 'misses 0 'idle 0)))))
 
-  ;; Stops the pool, releasing idle sockets and consuming its DOWN notice before returning (zero stale mail).
+  ;; Stops the pool, releasing idle sockets before acknowledging completion.
   (def acr-http-pool-stop ((pool (pid HttpPoolCmd))) -> bool (!io !actors)
-    (if (not (__acr_rt_pid_alive pool))
-      nil
-      (let ((nonce (sys-time-ns)))
-        (monitor pool)
-        (send pool (HttpPoolStop (self) nonce))
-        (recv-match
-          ((HttpPoolStopped from tag) :when (and (equal from pool) (fx= tag nonce))
-           (recv-match ((list 'down p _) :when (equal p pool) t) ((:after 2000) nil))
-           t)
-          ((list 'down p _) :when (equal p pool) nil)
-          ((:after 2000) nil))))))
+    (let ((nonce (sys-time-ns)))
+      (send pool (HttpPoolStop (self) nonce))
+      (recv-match
+        ((HttpPoolStopped from tag) :when (and (equal from pool) (fx= tag nonce)) t)
+        ((:after 2000) nil)))))

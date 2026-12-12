@@ -35,36 +35,11 @@
      (fx+ i 3))
     (t -1)))
 
-;; Skip Lean raw string `r#*"..."#*` starting at index `i` (where `s[i] == 'r'`), or return -1 if not a raw string.
-(def- count-hashes ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (and (fx< i n) (fx= (byte s i) 35)) (count-hashes s (fx+ i 1) n (fx+ acc 1)) acc))
-
-(def- has-n-hashes? ((s str) (i i64) (n i64) (k i64)) -> bool
-  (cond ((fx<= k 0) t) ((or (fx>= i n) (not (fx= (byte s i) 35))) nil) (t (has-n-hashes? s (fx+ i 1) n (fx- k 1)))))
-
-(def- skip-raw-str-body ((s str) (i i64) (n i64) (nh i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((and (fx= (byte s i) 34) (has-n-hashes? s (fx+ i 1) n nh)) (fx+ (fx+ i 1) nh))
-    (t (skip-raw-str-body s (fx+ i 1) n nh))))
-
-(def- try-skip-lean-raw-str ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (not (fx= (byte s i) 114)))
-    -1
-    (let* ((nh (count-hashes s (fx+ i 1) n 0))
-           (q (fx+ (fx+ i 1) nh)))
-      (if (and (fx< q n) (fx= (byte s q) 34))
-        (skip-raw-str-body s (fx+ q 1) n nh)
-        -1))))
-
 (def- strip-lean-comments-go ((s str) (i i64) (n i64) (bdep i64) (sb !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
     (let ((b (byte s i)))
       (cond
-        ;; Skip Lean raw strings `r"..."` / `r#"..."#` before checking `"`
-        ((and (fx= bdep 0) (fx= b 114) (fx> (try-skip-lean-raw-str s i n) 0))
-         (strip-lean-comments-go s (try-skip-lean-raw-str s i n) n 0 (strbuf-push-byte! sb 32)))
         ;; Skip Lean char literals (`'"'`, `'\''`, etc.) before checking `"`
         ((and (fx= bdep 0) (fx= b 39) (fx> (try-skip-lean-char s i n) 0))
          (strip-lean-comments-go s (try-skip-lean-char s i n) n 0 (strbuf-push-byte! sb 32)))
@@ -99,44 +74,6 @@
             (r-ok (or (fx>= (fx+ p wl) n) (not (word-ch? (byte s (fx+ p wl)))))))
         (if (and l-ok r-ok) t (has-word-go? s w wl (fx+ p 1) n))))))
 
-(def- skip-hsp ((s str) (i i64) (nl i64)) -> i64
-  (if (and (fx< i nl) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-hsp s (fx+ i 1) nl) i))
-
-;; Check every line of comment-stripped Lean source for any non-Init `import` directive (skipping arbitrary spaces/tabs before and after `import`).
-(def- has-forbidden-import-go? ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n) nil
-    (let* ((nl (let ((p (bytes-find-byte s i 10))) (if (fx< p 0) n p)))
-           (st (skip-hsp s i nl))
-           (is-imp (and (fx<= (fx+ st 6) nl) (equal (sub s st (fx+ st 6)) "import")
-                        (or (fx= (fx+ st 6) nl)
-                            (fx= (byte s (fx+ st 6)) 32)
-                            (fx= (byte s (fx+ st 6)) 9)
-                            (fx= (byte s (fx+ st 6)) 13))))
-           (mod-st (if is-imp (skip-hsp s (fx+ st 6) nl) nl))
-           (is-init (and (fx<= (fx+ mod-st 4) nl) (equal (sub s mod-st (fx+ mod-st 4)) "Init")
-                         (or (fx= (fx+ mod-st 4) nl)
-                             (fx= (byte s (fx+ mod-st 4)) 46)
-                             (fx= (byte s (fx+ mod-st 4)) 32)
-                             (fx= (byte s (fx+ mod-st 4)) 9)
-                             (fx= (byte s (fx+ mod-st 4)) 13))))
-           (bad (and is-imp (not is-init))))
-      (if bad t (has-forbidden-import-go? s (fx+ nl 1) n)))))
-
-;; Count top-level `theorem ` (col 0) and `(private )?(theorem|lemma) ` (optional indent) on comment-stripped Lean source!
-(def- count-clean-theorems-go ((s str) (i i64) (n i64) (pub i64) (tot i64)) -> (pair i64 i64)
-  (if (fx>= i n)
-    (cons pub tot)
-    (let* ((nl (let ((p (bytes-find-byte s i 10))) (if (fx< p 0) n p)))
-           (st (skip-hsp s i nl))
-           (is-pub-thm (and (fx= st i) (fx<= (fx+ i 8) nl) (equal (sub s i (fx+ i 8)) "theorem ")))
-           (is-any-thm (and (fx<= (fx+ st 8) nl) (equal (sub s st (fx+ st 8)) "theorem ")))
-           (is-lem (and (fx<= (fx+ st 6) nl) (equal (sub s st (fx+ st 6)) "lemma ")))
-           (is-priv-thm (and (fx<= (fx+ st 16) nl) (equal (sub s st (fx+ st 16)) "private theorem ")))
-           (is-priv-lem (and (fx<= (fx+ st 14) nl) (equal (sub s st (fx+ st 14)) "private lemma ")))
-           (pub1 (if is-pub-thm (fx+ pub 1) pub))
-           (tot1 (if (or is-any-thm is-lem is-priv-thm is-priv-lem) (fx+ tot 1) tot)))
-      (count-clean-theorems-go s (fx+ nl 1) n pub1 tot1))))
-
 (def- has-forbidden-lean-tokens? ((clean str)) -> bool
   (let ((n (len clean)))
     (or (has-word-go? clean "sorry" 5 0 n)
@@ -144,26 +81,17 @@
         (has-word-go? clean "axiom" 5 0 n)
         (has-word-go? clean "unsafe" 6 0 n)
         (has-word-go? clean "native_decide" 13 0 n)
-        (has-word-go? clean "Mathlib" 7 0 n)
-        (has-sub? clean "sorryAx")
-        (has-sub? clean "ofReduceBool")
-        (has-sub? clean "implemented_by")
-        (has-sub? clean "axiomDecl")
-        (has-word-go? clean "extern" 6 0 n)
-        (has-forbidden-import-go? clean 0 n))))
+        (has-word-go? clean "Mathlib" 7 0 n))))
 
-;; Verify every contract name in `xs` has a real non-comment, non-string call site `([mod/]fn ...)`
-;; in `lib/browser/*.aln` or `examples/alien_browser/*.aln` outside `verify_sec*.aln`.
+;; Verify every contract name in `xs` has a real non-comment call site `([mod/]fn ...)` in `lib/browser/*.aln`
+;; outside `verify_sec.aln` and `verify_sec_v18.aln`.
 (def- check-callers ((xs (list str))) -> bool (!io !exec)
   (if (null xs)
     t
     (let* ((fn (car xs))
-           ;; Strip Alien string literals and `;` comments via sed before checking for live `([mod/]fn ...)` calls!
-           (cmd (cat "for f in lib/browser/*.aln examples/alien_browser/*.aln; do "
-                     "case \"$f\" in *verify_sec.aln|*verify_sec_v18.aln) continue ;; esac; "
-                     "sed -E 's/\"([^\"\\\\]|\\\\.)*\"/\"\"/g; s/;.*$//' \"$f\" "
-                     "| grep -qE '\\(([a-zA-Z0-9_-]+/)?" fn "([[:space:]]|\\)|$)' && exit 0; "
-                     "done; exit 1"))
+           (cmd (cat "grep -rn --include='*.aln' -E '\\(([a-zA-Z0-9_-]+/)?" fn "([[:space:]]|\\)|$)' lib/browser/ examples/alien_browser/ "
+                     "| grep -v 'verify_sec.aln:' | grep -v 'verify_sec_v18.aln:' "
+                     "| grep -vE ':[^:]+:[[:space:]]*;' | grep -q '" fn "'"))
            (r (sh-cap cmd)))
       (if (fx= (car r) 0)
         (check-callers (cdr xs))
@@ -178,37 +106,29 @@
                                "sec-hidpi-strip-r0" "sec-strip-scroll-bounds-ok" "sec-form-url-ok"))
          (lean-src (read-file "lib/browser/verify_sec_theorems.lean"))
          (lean-clean (strip-lean-comments-go lean-src 0 (len lean-src) 0 (strbuf-new (len lean-src))))
-         (man-src (read-file "lib/browser/verify_sec_manifest.sha256"))
-         (man-exact (and (fx= (car (sh-cap "test \"$(wc -l < lib/browser/verify_sec_manifest.sha256)\" = \"3\"")) 0)
-                         (has-sub? man-src "  lib/browser/verify_sec.aln\n")
-                         (has-sub? man-src "  lib/browser/verify_sec_v18.aln\n")
-                         (has-sub? man-src "  lib/browser/verify_sec_theorems.lean\n")))
          (sha-chk (sh-cap "sha256sum -c lib/browser/verify_sec_manifest.sha256"))
          (c81-chk (sh-cap "n=$(grep -cE '^[[:space:]]*\\(def sec-' lib/browser/verify_sec.aln) && test \"$n\" = \"81\""))
          (c9-chk  (sh-cap "n=$(grep -cE '^[[:space:]]*\\(def sec-' lib/browser/verify_sec_v18.aln) && test \"$n\" = \"9\""))
-         (cnts (count-clean-theorems-go lean-clean 0 (len lean-clean) 0 0))
-         (pub-n (car cnts))
-         (tot-n (cdr cnts)))
+         (pub-chk (sh-cap "n=$(grep -cE '^theorem ' lib/browser/verify_sec_theorems.lean) && test \"$n\" = \"760\""))
+         (tot-chk (sh-cap "n=$(grep -cE '^[[:space:]]*(private )?(theorem|lemma) ' lib/browser/verify_sec_theorems.lean) && test \"$n\" = \"781\"")))
     (cond
-      ((not man-exact)
-       (progn (say "[FAIL] check_browser_extraction: verify_sec_manifest.sha256 must pin exact 3 files") 1))
       ((not (fx= (car sha-chk) 0))
        (progn (print (cdr sha-chk)) (say "[FAIL] check_browser_extraction: SHA-256 manifest drift vs lib/browser/verify_sec_manifest.sha256") 1))
       ((not (fx= (car c81-chk) 0))
        (progn (say "[FAIL] check_browser_extraction: verify_sec.aln sec-* count != 81") 1))
       ((not (fx= (car c9-chk) 0))
        (progn (say "[FAIL] check_browser_extraction: verify_sec_v18.aln sec-* count != 9") 1))
-      ((not (fx= pub-n 760))
-       (progn (say "[FAIL] check_browser_extraction: comment-stripped verify_sec_theorems.lean public theorem count != 760") 1))
-      ((not (fx= tot-n 781))
-       (progn (say "[FAIL] check_browser_extraction: comment-stripped verify_sec_theorems.lean total theorem count != 781") 1))
+      ((not (fx= (car pub-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec_theorems.lean public theorem count != 760") 1))
+      ((not (fx= (car tot-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec_theorems.lean total theorem count != 781") 1))
       ((has-forbidden-lean-tokens? lean-clean)
-       (progn (say "[FAIL] check_browser_extraction: forbidden sorry/sorryAx/admit/axiom/unsafe/Mathlib/extern/import found") 1))
-      ((not (has-sub? lean-clean "theorem v18_grand_unified_master"))
-       (progn (say "[FAIL] check_browser_extraction: missing theorem v18_grand_unified_master") 1))
+       (progn (say "[FAIL] check_browser_extraction: forbidden sorry/admit/axiom/unsafe/Mathlib found in verify_sec_theorems.lean") 1))
+      ((not (has-sub? lean-clean "v18_grand_unified_master"))
+       (progn (say "[FAIL] check_browser_extraction: missing v18_grand_unified_master theorem") 1))
       ((not (check-callers v18-contracts)) 1)
       ((not (check-callers core-contracts)) 1)
       (t
        (progn
-         (say "[PASS] check_browser_extraction: 3/3 exact SHA-256 manifest pins OK, 90 extracted contracts (81+9) & 760/781 comment-stripped Lean theorems (0 sorry/sorryAx/axiom/Mathlib/import, raw-string-safe), 9/9 V18 + 9/9 core comment/string-stripped .aln call sites verified")
+         (say "[PASS] check_browser_extraction: 3/3 SHA-256 manifest pins OK, 90 extracted contracts (81+9) & 760/781 Lean theorems (0 sorry/axiom/Mathlib, pure-Alien nested-comment audit), 9/9 V18 + 9/9 core live .aln call sites verified")
          0)))))

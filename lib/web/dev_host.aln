@@ -42,11 +42,10 @@
   (def dev-host-default-cfg () -> DevHostCfg
     (make-devhostcfg (map) (map) nil nil nil "/__alien_dev/ws"))
 
-  ;; True iff s is a strict decimal TCP port number in 1..65535 without leading zeros.
+  ;; True iff s is a strict decimal TCP port number in 1..65535.
   (def- valid-port-str-p ((s str)) -> bool
-    (and (fx> (len s) 0) (not (fx= (byte s 0) 48))
-         (let ((p (wt/parse-nonneg-i64-strict s)))
-           (and (not (null p)) (fx>= p 1) (fx<= p 65535)))))
+    (let ((p (wt/parse-nonneg-i64-strict s)))
+      (and (not (null p)) (fx>= p 1) (fx<= p 65535))))
 
   ;; True iff host is a loopback Host header (localhost, 127.0.0.1, or [::1], with optional :port).
   (def dev-host-valid-host-p ((host str)) -> bool
@@ -59,17 +58,11 @@
         ((and (fx> n 6) (string-eq-at h 0 "[::1]:")) (valid-port-str-p (sub h 6 n)))
         (t nil))))
 
-  ;; Validate that req carries at most one loopback Host header agreeing with any non-empty authority (blocks DNS rebinding).
+  ;; Validate that req carries an allowed loopback Host header or authority (blocks DNS rebinding).
   (def- req-host-ok-p ((req wt/WebReq)) -> bool
-    (let* ((hs (wt/req-headers-all req "host"))
-           (au (wt/trim-ows (wt/webreq-authority req))))
-      (cond
-        ((null hs) (dev-host-valid-host-p au))
-        ((not (null (cdr hs))) nil)
-        (t
-         (let ((h (wt/trim-ows (car hs))))
-           (and (dev-host-valid-host-p h)
-                (or (fx= (len au) 0) (equal (wt/ascii-lower h) (wt/ascii-lower au)))))))))
+    (let* ((h0 (wt/req-header-get req "host"))
+           (h (if (null h0) (wt/webreq-authority req) h0)))
+      (dev-host-valid-host-p h)))
 
   ;; Check whether path ends with lowercase ASCII suffix suf.
   (def- ends-with-ci-p ((path str) (suf str)) -> bool

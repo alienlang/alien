@@ -2497,13 +2497,13 @@ def xa_umac_decl_cand_p(s, n: int) -> bool:
     else:
         return None
 
-# Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
+# Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
 # local
-def xa_umac_ps_sym(x, fl: int) -> int:
+def xa_umac_ps_sym(x, in_q, fl: int) -> int:
     s = str(x)
     n = al_len(s)
     if ((n >= 2) and al_num_eq(al_at(s, 0), 95) and al_num_eq(al_at(s, 1), 95)):
-        fl1 = (fl | 2)
+        fl1 = (fl if al_truthy(in_q) else (fl | 2))
         if ((n >= 7) and
             al_num_eq(al_at(s, 4), 95) and
             al_truthy((
@@ -2520,15 +2520,19 @@ def xa_umac_ps_sym(x, fl: int) -> int:
         return fl
 
 # Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-# (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
-# heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
+# (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
+# `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
+# atoms from masking subsequent elements.
 # local
-def xa_umac_ps_walk(x, is_hd, stk, fl: int) -> int:
+def xa_umac_ps_walk(x, in_q, is_hd, stk, fl: int) -> int:
     if pairp(x):
         hd = head(x)
         tl = tail(x)
-        if pairp(hd):
+        if (al_truthy(is_hd) and (not al_truthy(in_q)) and al_eq(hd, sym("quote"))):
+            return xa_umac_ps_walk(tl, True, None, stk, fl)
+        elif pairp(hd):
             hd0 = head(hd)
+            is_q = (al_bool((not al_truthy(in_q))) and al_eq(hd0, sym("quote")))
             fl1 = (
                 (
                     lambda s:
@@ -2537,68 +2541,73 @@ def xa_umac_ps_walk(x, is_hd, stk, fl: int) -> int:
                                 (
                                     lambda fl0:
                                         ((fl0 | 4) if al_truthy(xa_umac_decl_cand_p(s, n)) else fl0)
-                                )(xa_umac_ps_sym(hd0, fl))
+                                )(xa_umac_ps_sym(hd0, None, fl))
                         )(al_len(s))
                 )(str(hd0))
-                if (symbolp(hd0) and (not (hd0 is None)))
+                if ((not al_truthy(in_q)) and (not al_truthy(is_q)) and symbolp(hd0) and (not (hd0 is None)))
                 else fl
             )
-            return xa_umac_ps_walk((tail(hd) if symbolp(hd0) else hd), al_bool((not symbolp(hd0))), (stk if (tl is None) else cons(cons(tl, None), stk)), fl1)
+            if al_truthy(is_q):
+                return xa_umac_ps_walk(tail(hd), True, None, (stk if (tl is None) else cons([tl, None, None], stk)), fl1)
+            else:
+                return xa_umac_ps_walk((tail(hd) if ((not al_truthy(in_q)) and symbolp(hd0)) else hd), in_q, al_bool((not ((not al_truthy(in_q)) and symbolp(hd0)))), (stk if (tl is None) else cons([tl, in_q, None], stk)), fl1)
         elif (symbolp(hd) and (not (hd is None))):
-            fl0 = xa_umac_ps_sym(hd, fl)
+            fl0 = xa_umac_ps_sym(hd, in_q, fl)
             fl1 = (
                 (fl0 | 4)
-                if (al_truthy(is_hd) and al_truthy(xa_umac_decl_cand_p(str(hd), al_len(str(hd)))))
+                if (al_truthy(is_hd) and
+                    (not al_truthy(in_q)) and
+                    al_truthy(xa_umac_decl_cand_p(str(hd), al_len(str(hd)))))
                 else fl0
             )
-            return xa_umac_ps_walk(tl, None, stk, fl1)
+            return xa_umac_ps_walk(tl, in_q, None, stk, fl1)
         elif vecp(hd):
-            return xa_umac_ps_walk(tl, None, xa_umac_push_vec_q(hd, 0, al_len(hd), stk), (fl | 1))
+            return xa_umac_ps_walk(tl, in_q, None, xa_umac_push_vec_q(hd, 0, al_len(hd), in_q, stk), (fl | 1))
         elif f64p(hd):
-            return xa_umac_ps_walk(tl, None, stk, (fl | 1))
+            return xa_umac_ps_walk(tl, in_q, None, stk, (fl | 1))
         else:
-            return xa_umac_ps_walk(tl, None, stk, fl)
+            return xa_umac_ps_walk(tl, in_q, None, stk, fl)
     elif (symbolp(x) and (not (x is None))):
-        fl1 = xa_umac_ps_sym(x, fl)
+        fl1 = xa_umac_ps_sym(x, in_q, fl)
         if (stk is None):
             return fl1
         else:
             it = head(stk)
-            return xa_umac_ps_walk(head(it), tail(it), tail(stk), fl1)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
     elif vecp(x):
-        s1 = xa_umac_push_vec_q(x, 0, al_len(x), stk)
+        s1 = xa_umac_push_vec_q(x, 0, al_len(x), in_q, stk)
         fl1 = (fl | 1)
         if (s1 is None):
             return fl1
         else:
             it = head(s1)
-            return xa_umac_ps_walk(head(it), tail(it), tail(s1), fl1)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(s1), fl1)
     elif f64p(x):
         fl1 = (fl | 1)
         if (stk is None):
             return fl1
         else:
             it = head(stk)
-            return xa_umac_ps_walk(head(it), tail(it), tail(stk), fl1)
+            return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl1)
     elif (stk is None):
         return fl
     else:
         it = head(stk)
-        return xa_umac_ps_walk(head(it), tail(it), tail(stk), fl)
+        return xa_umac_ps_walk(nth(0, it), nth(1, it), nth(2, it), tail(stk), fl)
 
-# Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
+# Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
 # local
-def xa_umac_push_vec_q(v, i: int, n: int, stk):
+def xa_umac_push_vec_q(v, i: int, n: int, in_q, stk):
     if (i >= n):
         return stk
     else:
-        return xa_umac_push_vec_q(v, al_wrap((i + 1)), n, cons(cons(al_at(v, i), True), stk))
+        return xa_umac_push_vec_q(v, al_wrap((i + 1)), n, in_q, cons([al_at(v, i), in_q, True], stk))
 
 # Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
 # local
 def xa_umac_prescan_top_stk(forms, in_mod, stk, fl: int) -> int:
     if (not pairp(forms)):
-        fl1 = (fl if (forms is None) else xa_umac_ps_walk(forms, True, None, fl))
+        fl1 = (fl if (forms is None) else xa_umac_ps_walk(forms, None, True, None, fl))
         if (stk is None):
             return fl1
         else:
@@ -2610,27 +2619,29 @@ def xa_umac_prescan_top_stk(forms, in_mod, stk, fl: int) -> int:
             hd = head(f)
             s = str(hd)
             n = al_len(s)
-            fl0 = xa_umac_ps_sym(hd, fl)
-            if (al_num_eq(n, 6) and
+            fl0 = xa_umac_ps_sym(hd, None, fl)
+            if al_eq(hd, sym("quote")):
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), True, None, None, fl0))
+            elif (al_num_eq(n, 6) and
                 al_truthy((lambda c0: (al_bool(al_num_eq(c0, 109)) or al_bool(al_num_eq(c0, 77))))(al_at(s, 0))) and
                 al_equal(string_downcase(s), "module")):
                 fl1 = ((fl0 | 12) if al_truthy(in_mod) else (fl0 | 8))
                 if ((not al_truthy(in_mod)) and pairp(tail(f))):
-                    return xa_umac_prescan_top_stk(tail(tail(f)), True, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), True, None, fl1))
+                    return xa_umac_prescan_top_stk(tail(tail(f)), True, cons(cons(rem, None), stk), xa_umac_ps_walk(head(tail(f)), None, True, None, fl1))
                 else:
-                    return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl1))
+                    return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
             elif (al_num_eq(n, 6) and
                 al_truthy((lambda c0: (al_bool(al_num_eq(c0, 105)) or al_bool(al_num_eq(c0, 73))))(al_at(s, 0))) and
                 al_equal(string_downcase(s), "import")):
-                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, (fl0 | 8)))
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, (fl0 | 8)))
             elif al_truthy(xa_umac_decl_cand_p(s, n)):
                 low = string_downcase(s)
                 fl1 = ((fl0 | 16) if al_truthy(xa_nt_head_any_p(low)) else fl0)
-                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl1))
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl1))
             else:
-                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, fl0))
+                return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(tail(f), None, None, None, fl0))
         else:
-            return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, True, None, fl))
+            return xa_umac_prescan_top_stk(rem, in_mod, stk, xa_umac_ps_walk(f, None, True, None, fl))
 
 # Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
 # bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.

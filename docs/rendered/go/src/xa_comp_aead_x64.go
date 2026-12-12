@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 278 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -889,64 +889,16 @@ func xaAeadEnc4(acc any, nr any) any {
 	)
 }
 
-// Encrypt 1 block in `xmm_blk` with AES-128 round keys at `[base + off..last]` (clobbers xmm15).
-// local
-func xaAeadEnc1BaseLoop(acc any, base any, blk any, off any, last any) any {
-	a0 := xaAsm(acc, movdquXm(15, base, off))
-	a1 := func() any { if (off == last) { return xaAeadAesenclast(a0, blk, 15) }; return xaAeadAesenc(a0, blk, 15) }()
-	if (off == last) {
-		return a1
-	} else {
-		return xaAeadEnc1BaseLoop(a1, base, blk, (off + 16), last)
-	}
-}
-
-// Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
-// On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
+// Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}.
 // local
 func xaRtAeadEcbOnto(acc any) any {
-	a0 := xaAsm(
-		acc,
-		label("rt_aead_aes128_ecb_hw"),
-		movRr(8, 7),
-		movRm(0, 8, 32),
-		cmpRi(0, 2),
-		jcc("ne", ".Lecb_slow"),
-		movRm(10, 8, 24),
-		movRm(6, 8, 8),
-		movRm(2, 8, 16),
-		movdquXm(3, 6, 0),
-		movdquXm(15, 10, 64),
-		pxorXx(3, 15),
-	)
-	a1 := xaAsm(
-		xaAeadEnc1BaseLoop(a0, 10, 3, 80, 224),
-		movdquMx(2, 0, 3),
-		pxorXx(3, 3),
-		pxorXx(15, 15),
-		xorRr(0, 0),
-		ret(),
-		label(".Lecb_slow"),
-		subRi(4, 184),
-		movRm(7, 8, 0),
-	)
-	a2 := xaAsm(
-		xaAeadAes128ExpandOnto(a1),
-		movRm(0, 8, 32),
-		cmpRi(0, 1),
-		jcc("ne", ".Lecb_enc"),
-		movRm(10, 8, 24),
-	)
-	a3 := xaAsm(
-		xaAeadGcmCopy16(a2, 10, 64, 4, 0, 11),
-		label(".Lecb_enc"),
-		movRm(6, 8, 8),
-		movdquXm(3, 6, 0),
-	)
-	a4 := xaAeadEnc1(a3, 3, 10)
+	a0 := xaAsm(acc, label("rt_aead_aes128_ecb_hw"), subRi(4, 184), movRr(8, 7), movRm(7, 8, 0))
+	a1 := xaAeadAes128ExpandOnto(a0)
+	a2 := xaAsm(a1, movRm(6, 8, 8), movdquXm(3, 6, 0))
+	a3 := xaAeadEnc1(a2, 3, 10)
 	return xaAsm(
 		xaAeadZeroXmms(
-			xaAeadWipe16(xaAsm(a4, movRm(2, 8, 16), movdquMx(2, 0, 3), pxorXx(1, 1)), 0, 11),
+			xaAeadWipe16(xaAsm(a3, movRm(2, 8, 16), movdquMx(2, 0, 3), pxorXx(1, 1)), 0, 11),
 			0,
 		),
 		addRi(4, 184),
@@ -1750,9 +1702,9 @@ func xaAeadZexit(acc any) any {
 }
 
 // Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
-// fewer than 64 bytes (draining 64..255 B remainders via `xa-aead-gcm-ztail`). Seal hashes each iteration's ciphertext
-// (zmm4..zmm7) during the next one: the first 16 blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with
-// the reduction; a pending group half is flushed after the loop. Open hashes 32 blocks per two iterations, last 16 by Q0..Q3.
+// fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
+// blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
+// after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
 // local
 func xaAeadZaesCtr(acc any, nr any, p any) any {
 	a0 := xaAsm(
@@ -1789,15 +1741,9 @@ func xaAeadZaesCtr(acc any, nr any, p any) any {
 		xaAeadZghashPart(a3, nr, 960, 448, true, true, true),
 		jmp(alCat(p, "_zx")),
 		label(alCat(p, "_zf2")),
-		cmpRi(1, 176),
-		jcc("b", alCat(p, "_zf2p")),
-	)
-	a4b := xaAsm(
-		xaAeadGcmZtail11Stitched(a4, nr, p, xaAeadZghashPart(nil, nr, 960, 448, nil, nil, true)),
-		label(alCat(p, "_zf2p")),
 	)
 	a5 := xaAsm(
-		xaAeadZghashPart(a4b, nr, 960, 448, nil, nil, true),
+		xaAeadZghashPart(a4, nr, 960, 448, nil, nil, true),
 		jmp(alCat(p, "_zx")),
 		label(alCat(p, "_zo")),
 		cmpRi(1, 512),
@@ -1827,10 +1773,7 @@ func xaAeadZaesCtr(acc any, nr any, p any) any {
 		xaAeadZghashPart(nil, nr, 960, 448, true, true, true),
 		[]any{0, 1, 2, 3},
 	)
-	return xaAsm(
-		xaAeadZexit(xaAeadGcmZtail(xaAsm(a8, label(alCat(p, "_zx"))), nr, p)),
-		label(alCat(p, "_z_skip")),
-	)
+	return xaAsm(xaAeadZexit(xaAsm(a8, label(alCat(p, "_zx")))), label(alCat(p, "_z_skip")))
 }
 
 // Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
@@ -2095,29 +2038,16 @@ func xaAeadGcmKeySetup(acc any, nr any, p any) any {
 		movRm(10, 8, 88),
 	)
 	a10 := xaAsm(
-		xaAeadGcmCopy16(a9, 4, 0, 10, 64, (nr + 1)),
+		xaAeadGcmCopy16(xaAeadGcmCopy16(a9, 4, 0, 10, 64, (nr + 1)), 4, 320, 10, 320, 8),
 		movdquXm(8, 10, 320),
 		movdquXm(9, 10, 384),
-		movRm(0, 8, 72),
-		testRi(0, 64),
-		jcc("e", alCat(p, "_ch4")),
-		movRm(0, 8, 40),
-		cmpRi(0, 256),
-		jcc("b", alCat(p, "_ch4")),
-		movdquMx(4, 320, 8),
-		movdquMx(4, 384, 9),
-		jmp(alCat(p, "_sj0")),
-		label(alCat(p, "_ch4")),
-	)
-	a11 := xaAsm(
-		xaAeadGcmCopy16(a10, 4, 320, 10, 320, 8),
 		movRm(0, 8, 72),
 		andRi(0, 72),
 		cmpRi(0, 8),
 		jcc("ne", alCat(p, "_sj0")),
 	)
 	return xaAsm(
-		xaAeadVaesFrameTail(xaAeadGcmCopy16(a11, 4, 928, 10, 1472, 8), nr),
+		xaAeadVaesFrameTail(xaAeadGcmCopy16(a10, 4, 928, 10, 1472, 8), nr),
 		label(alCat(p, "_sj0")),
 	)
 }

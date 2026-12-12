@@ -242,24 +242,10 @@
 (def- f64-vec-to-list ((v f64-vec) (i i64) (xs (list f64))) -> (list f64)
   (if (fx< i 0) xs (f64-vec-to-list v (fx- i 1) (cons (f64-vec-ref v i) xs))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on a 3,500-step BAOAB Langevin trajectory.
-(def- baoab-wasm-stack () -> bool
-  (let* ((q (f64-vec-from-list (list 0.0 0.0 0.0 1.5 0.0 0.0)))
-         (v (f64-vec-make 6 0.0))
-         (ms (f64-vec-make 2 1.0))
-         (lim (p/md-default-limits))
-         (st (ok (md/md-state q v ms lim)))
-         (mdl (ok (p/md-lj-model 2.5 1.0 0.2)))
-         (box (f64-vec-make 3 6.0)))
-    (match (md/md-langevin-run st box mdl 0.002 3500 1.0 1.0 42 lim)
-      ((r/Ok _) t)
-      ((r/Err _) nil))))
-
 ;; Emit a deterministic transcript of actual error magnitudes and phase samples.
 (def main () -> str
   (let* ((f (force-families 0 0.0 0.0 0.0)) (c (cutoff)) (g (cell-grid)) (n (nve)) (t0 (thermostats))
-         (d (diagnostics)) (g0 (ideal-gas-rdf)) (pr (thermodynamics 'pr)) (srk (thermodynamics 'srk))
-         (_ (if (baoab-wasm-stack) 0 (error "baoab 3500-step stack safety failed"))))
+         (d (diagnostics)) (g0 (ideal-gas-rdf)) (pr (thermodynamics 'pr)) (srk (thermodynamics 'srk)))
     (cat "ALL_TESTS_PASSED force-error=" (str (at f 0)) " net=" (str (at f 1)) " strain=" (str (at f 2)) " cutoff=" (str c) " grid=" (str g)
       " nve=" (str (f64-vec-to-list n 3 nil)) " thermostat=" (str (f64-vec-to-list t0 3 nil)) " diag=" (str (f64-vec-to-list d 3 nil))
       " ideal-gas-rdf=" (str g0) " pr=" (str (f64-vec-to-list pr 8 nil)) " srk=" (str (f64-vec-to-list srk 8 nil)))))

@@ -115,13 +115,12 @@
           ((RpcUnary) (funcall (rpcmethod-handler m) payload env))
           (_ (res/Err (make-rpcerr (wt/RPC-UNIMPLEMENTED) "method requires streaming transport" "")))))))
 
-  ;; True iff req carries exactly one Content-Type header matching want (case-insensitive, trims OWS before ';').
+  ;; True iff Content-Type header begins with exact expected media type (case-insensitive, trims OWS before ';').
   (def- req-ct-is-p ((req wt/WebReq) (want str)) -> bool
-    (let ((cts (wt/req-headers-all req "content-type")))
-      (if (or (null cts) (not (null (cdr cts))))
+    (let ((ct (wt/req-header-get req "content-type")))
+      (if (null ct)
         nil
-        (let* ((ct (car cts))
-               (semi (bytes-find-byte ct 0 59))
+        (let* ((semi (bytes-find-byte ct 0 59))
                (ess (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
           (equal ess want)))))
 
@@ -129,17 +128,17 @@
   (def- (method-unary-p !e) ((m (RpcMethod !e))) -> bool
     (match (rpcmethod-kind m) ((RpcUnary) t) (_ nil)))
 
-  ;; Dispatch an HTTP-encapsulated ALNR v1 unary call requiring application/x-alien-rpc & single x-alien-schema-hash.
+  ;; Dispatch an HTTP-encapsulated ALNR v1 unary call requiring application/x-alien-rpc & mandatory x-alien-schema-hash.
   (def (rpc-dispatch-alnr-http !e) ((svc (RpcService !e)) (method-name str) (req wt/WebReq) (env wt/ReqEnv))
     -> wt/WebResp !e
     (let ((m (get (rpcservice-by-name svc) method-name))
-          (sh-hdrs (wt/req-headers-all req "x-alien-schema-hash"))
+          (sh-hdr (wt/req-header-get req "x-alien-schema-hash"))
           (want-sh (str (rpcservice-schema-hash svc))))
       (cond
         ((or (null m) (not (method-unary-p m))) (wt/resp-text 501 "Unimplemented"))
         ((not (req-ct-is-p req "application/x-alien-rpc"))
          (wt/resp-text 415 "Unsupported Media Type: expected application/x-alien-rpc"))
-        ((or (null sh-hdrs) (not (null (cdr sh-hdrs))) (not (equal (wt/trim-ows (car sh-hdrs)) want-sh)))
+        ((or (null sh-hdr) (not (equal sh-hdr want-sh)))
          (wt/resp-with-header (wt/resp-text 412 "Schema Mismatch") "x-alien-rpc-status" (str (wt/RPC-SCHEMA-MISMATCH))))
         (t
          (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))

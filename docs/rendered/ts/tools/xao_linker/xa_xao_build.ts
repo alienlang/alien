@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 135 fns, 0 structs | 49 effectful]
+// [Alien pure view (ts) | 107 fns, 0 structs | 47 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,7 +7,6 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
-const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -920,636 +919,58 @@ export function xalFormatSexpLines(xs: unknown, acc: unknown): string {
 }
 
 /**
- * Load and merge all cached `.xpu` slices; returns `(values status pre-txt err upres-info)` where `upres-info` is
- * `#(upres-list types-list mods-list)` when `status` is `'full`, else nil.
- */
-// local
-/** @caps (!fs-ro !try) */
-function xalUpreLoadMergeEx(entries: unknown, secret: unknown, tmap: unknown, mseen: unknown, modsRev: unknown, macseen: unknown, itemsRev: unknown, pubSet: unknown, extSet: unknown, hasExp: unknown, needFull: unknown, upresRev: unknown): unknown {
-  if ((entries === null)) {
-    const typesList = ((al_len(tmap) === 0n) ? null : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null));
-    const modsList = reverse(modsRev);
-    const hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet);
-    if ((al_truthy(needFull) || al_truthy(hitPub))) {
-      return [sym("full"), "", null, [reverse(upresRev), typesList, modsList]];
-    } else if ((!al_truthy(hasExp))) {
-      const i1 = ((modsList === null) ? null : [[sym("xao-pre-mods"), modsList]]);
-      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
-      if ((i2 === null)) {
-        return [sym("empty"), "", null, null];
-      } else {
-        return [sym("priv-only"), xalFormatSexpLines(i2, null), null, null];
-      }
-    } else {
-      const i0 = reverse(itemsRev);
-      const i1 = ((modsList === null) ? i0 : cons([sym("xao-pre-mods"), modsList], i0));
-      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
-      return [sym("ok"), xalFormatSexpLines(i2, null), null, null];
-    }
-  } else {
-    const ent = head(entries);
-    const txt = (al_eq(head(ent), sym("hit")) ? tail(ent) : xalReadAuthentic(secret, tail(ent)));
-    if ((txt === null)) {
-      return [sym("full"), "", ("Cannot read cached prelude slice: " + (al_eq(head(ent), sym("hit")) ? "<hit>" : tail(ent))), null];
-    } else {
-      const f = xalParseUpre(txt);
-      if ((f === null)) {
-        return [sym("full"), "", "Malformed cached prelude slice", null];
-      } else {
-        const tmap2 = xalUpreMergeTypes(nth(1n, f), tmap);
-        const [mseen2, mods2, merr] = xalUpreMergeMods(nth(2n, f), mseen, modsRev);
-        if (al_truthy(merr)) {
-          return [sym("full"), "", merr, null];
-        } else {
-          const [macseen2, items2, dupP] = xalUpreMergeItems(nth(4n, f), macseen, itemsRev, null);
-          const pub2 = xalUprePutModPubs(nth(2n, f), xalUprePutStrs(nth(6n, f), pubSet));
-          const ext2 = xalUprePutStrs(nth(7n, f), extSet);
-          return xalUpreLoadMergeEx(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (al_truthy(hasExp) ? hasExp : al_bool((!(nth(3n, f) === null)))), (al_truthy(needFull) ? needFull : ((!(nth(5n, f) === null)) ? true : dupP)), cons(f, upresRev));
-        }
-      }
-    }
-  }
-}
-
-/**
  * Load and merge all cached `.xpu` slices; returns `(values status pre-txt err)` where status is `'priv-only`, `'empty`, `'ok`, or `'full`.
  * Falls back to `'full` whenever any unit's exported macro references a symbol publicly defined by any manifest unit.
  */
 /** @caps (!fs-ro !try) */
 export function xalUpreLoadMerge(entries: unknown, secret: unknown, tmap: unknown, mseen: unknown, modsRev: unknown, macseen: unknown, itemsRev: unknown, pubSet: unknown, extSet: unknown, hasExp: unknown, needFull: unknown): unknown {
-  const [st, pt, err, _info] = xalUpreLoadMergeEx(entries, secret, tmap, mseen, modsRev, macseen, itemsRev, pubSet, extSet, hasExp, needFull, null);
-  return [st, pt, err];
-}
-
-/** Insert a lowercased token (plus `@t:` and slash-split components for `mod/sym`) into `tok-set`. */
-// local
-function xalPreAddTok(tok: string, tokSet: XalStrset): XalStrset {
-  const low = stringDowncase(tok);
-  const s1 = mapPut(mapPut(tokSet, low, true), ("@t:" + low), true);
-  const sl = stringFind(low, "/", 0n);
-  if (((sl > 0n) && (al_wrap((sl + 1n)) < al_len(low)))) {
-    const mod = al_sub(low, 0n, sl);
-    const mem = al_sub(low, al_wrap((sl + 1n)), al_len(low));
-    return mapPut(mapPut(mapPut(s1, mod, true), mem, true), ("@t:" + mem), true);
-  } else {
-    return s1;
-  }
-}
-
-/** Linearly scan all symbol tokens in Alien source `s` (skipping comments and string literals) into `tok-set`. */
-// local
-function xalPreScanToks(s: string, i: bigint, n: bigint, tokSet: XalStrset): XalStrset {
-  if ((i >= n)) {
-    return tokSet;
-  } else {
-    const c = al_at(s, i);
-    if (al_truthy(xalIsLispWs(c))) {
-      return xalPreScanToks(s, bytesSkipWs(s, i), n, tokSet);
-    } else if ((c === 59n)) {
-      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
-      if ((nl < 0n)) {
-        return tokSet;
+  if ((entries === null)) {
+    const typesList = ((al_len(tmap) === 0n) ? null : xalUpreTypesList(xalSortStrList(mapKeys(tmap)), tmap, null));
+    const hitPub = xalUpreRefsHitPubP(mapKeys(extSet), pubSet);
+    if ((al_truthy(needFull) || al_truthy(hitPub))) {
+      return [sym("full"), "", null];
+    } else if ((!al_truthy(hasExp))) {
+      const i1 = ((modsRev === null) ? null : [[sym("xao-pre-mods"), reverse(modsRev)]]);
+      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
+      if ((i2 === null)) {
+        return [sym("empty"), "", null];
       } else {
-        return xalPreScanToks(s, al_wrap((nl + 1n)), n, tokSet);
-      }
-    } else if ((c === 34n)) {
-      return xalPreScanToks(s, xalSkipLispStr(s, al_wrap((i + 1n)), n), n, tokSet);
-    } else if ((c === 124n)) {
-      const e = xalSkipBarSym(s, al_wrap((i + 1n)), n);
-      const raw = al_sub(s, i, e);
-      const nm = xalBarName(raw);
-      return xalPreScanToks(s, e, n, ((al_len(nm) > 0n) ? xalPreAddTok(nm, tokSet) : tokSet));
-    } else if (((c === 44n) && (al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 64n))) {
-      return xalPreScanToks(s, al_wrap((i + 2n)), n, tokSet);
-    } else if (al_truthy(xalIsLispDelim(c))) {
-      return xalPreScanToks(s, al_wrap((i + 1n)), n, tokSet);
-    } else {
-      const [e, hasUp] = xalScanLispAtom(s, i, n, null);
-      const tok = al_sub(s, i, e);
-      return xalPreScanToks(s, e, n, (
-        (al_len(tok) > 0n)
-          ? xalPreAddTok((al_truthy(hasUp) ? stringDowncase(tok) : tok), tokSet)
-          : tokSet
-      ));
-    }
-  }
-}
-
-/** Return true if any symbol in AST worklist `stk` equals `target` (case-insensitively). */
-// local
-function xalPreAstHasSymP(stk: readonly unknown[], target: string): boolean {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if ((symbolp(x) && (!(x === null)) && al_equal(stringDowncase(al_str(x)), target))) {
-      return true;
-    } else if (pairp(x)) {
-      return xalPreAstHasSymP(cons(head(x), cons(tail(x), rem)), target);
-    } else if (vecp(x)) {
-      return xalPreAstHasSymP(xalPrePushVec(x, 0n, al_len(x), rem), target);
-    } else {
-      return xalPreAstHasSymP(rem, target);
-    }
-  }
-}
-
-/** Push vector elements onto an iterative AST worklist. */
-// local
-function xalPrePushVec(v: readonly unknown[], i: bigint, n: bigint, stk: readonly unknown[]): readonly unknown[] {
-  if ((i >= n)) {
-    return stk;
-  } else {
-    return xalPrePushVec(v, al_wrap((i + 1n)), n, cons(al_at(v, i), stk));
-  }
-}
-
-/** Collect exported names of a `(module ...)` body from its `(export ...)` clauses (`'*` sentinel if wildcard). */
-// local
-function xalPreModExpSet(body: unknown, acc: unknown): unknown {
-  if ((!pairp(body))) {
-    return acc;
-  } else {
-    const f = head(body);
-    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(al_str(head(f))), "export"))) {
-      const syms = tail(f);
-      if ((pairp(syms) && symbolp(head(syms)) && al_equal(al_str(head(syms)), "*"))) {
-        return sym("star");
-      } else {
-        return xalPreModExpSet(tail(body), xalPrePutSyms(syms, acc));
+        return [sym("priv-only"), xalFormatSexpLines(i2, null), null];
       }
     } else {
-      return xalPreModExpSet(tail(body), acc);
+      const i0 = reverse(itemsRev);
+      const i1 = ((modsRev === null) ? i0 : cons([sym("xao-pre-mods"), reverse(modsRev)], i0));
+      const i2 = ((typesList === null) ? i1 : cons([sym("xao-pre-types"), typesList], i1));
+      return [sym("ok"), xalFormatSexpLines(i2, null), null];
     }
-  }
-}
-
-/** Insert lowercased symbols from `syms` into `acc`. */
-// local
-function xalPrePutSyms(syms: unknown, acc: unknown): unknown {
-  if ((!pairp(syms))) {
-    return acc;
   } else {
-    const s = head(syms);
-    return xalPrePutSyms(tail(syms), ((symbolp(s) && (!(s === null))) ? mapPut(acc, stringDowncase(al_str(s)), true) : acc));
-  }
-}
-
-/** Push elements of proper or dotted list `xs` onto AST worklist `stk` without treating list tails as call heads. */
-// local
-function xalPrePushList(xs: unknown, stk: readonly unknown[]): readonly unknown[] {
-  if ((xs === null)) {
-    return stk;
-  } else if (pairp(xs)) {
-    return xalPrePushList(tail(xs), cons(head(xs), stk));
-  } else {
-    return cons(xs, stk);
-  }
-}
-
-/**
- * Return true if AST worklist `stk` calls `sym`/`string-to-symbol` (or passes either to `apply`/`funcall`),
- * ignoring `sym` in type positions like `((name sym))` or `(list sym)`.
- */
-// local
-function xalPreAstCallsSymP(stk: readonly unknown[]): boolean {
-  if ((stk === null)) {
-    return null;
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if (pairp(x)) {
-      const hd = head(x);
-      if ((symbolp(hd) && (!(hd === null)))) {
-        const hn = stringDowncase(al_str(hd));
-        if ((al_equal(hn, "sym") || al_equal(hn, "string-to-symbol"))) {
-          return true;
-        } else if ((al_equal(hn, "funcall") || al_equal(hn, "apply"))) {
-          if ((pairp(tail(x)) &&
-            symbolp(head(tail(x))) &&
-            (!(head(tail(x)) === null)) &&
-            al_truthy((() => {
-              const fn = stringDowncase(al_str(head(tail(x))));
-              return (al_equal(fn, "sym") || al_equal(fn, "string-to-symbol"));
-            })()))) {
-            return true;
-          } else {
-            return xalPreAstCallsSymP(xalPrePushList(tail(x), rem));
-          }
+    const ent = head(entries);
+    const txt = (al_eq(head(ent), sym("hit")) ? tail(ent) : xalReadAuthentic(secret, tail(ent)));
+    if ((txt === null)) {
+      return [sym("full"), "", ("Cannot read cached prelude slice: " + (al_eq(head(ent), sym("hit")) ? "<hit>" : tail(ent)))];
+    } else {
+      const f = xalParseUpre(txt);
+      if ((f === null)) {
+        return [sym("full"), "", "Malformed cached prelude slice"];
+      } else {
+        const tmap2 = xalUpreMergeTypes(nth(1n, f), tmap);
+        const [mseen2, mods2, merr] = xalUpreMergeMods(nth(2n, f), mseen, modsRev);
+        if (al_truthy(merr)) {
+          return [sym("full"), "", merr];
         } else {
-          return xalPreAstCallsSymP(xalPrePushList(tail(x), rem));
+          const [macseen2, items2, dupP] = xalUpreMergeItems(nth(4n, f), macseen, itemsRev, null);
+          const pub2 = xalUprePutModPubs(nth(2n, f), xalUprePutStrs(nth(6n, f), pubSet));
+          const ext2 = xalUprePutStrs(nth(7n, f), extSet);
+          return xalUpreLoadMerge(tail(entries), secret, tmap2, mseen2, mods2, macseen2, items2, pub2, ext2, (al_truthy(hasExp) ? hasExp : al_bool((!(nth(3n, f) === null)))), (al_truthy(needFull) ? needFull : ((!(nth(5n, f) === null)) ? true : dupP)));
         }
-      } else {
-        return xalPreAstCallsSymP(cons(hd, xalPrePushList(tail(x), rem)));
       }
-    } else if (vecp(x)) {
-      return xalPreAstCallsSymP(xalPrePushVec(x, 0n, al_len(x), rem));
-    } else {
-      return xalPreAstCallsSymP(rem);
-    }
-  }
-}
-
-/** Verify a macro-bearing unit has no macro-generating `defmacro` and no private macro paired with dynamic `(sym ...)`/`(intern ...)`. */
-// local
-function xalPreFormsSafeP(forms: unknown, expSet: unknown, inMod: boolean, hasPriv: boolean, hasSym: boolean): [boolean, [boolean, boolean]] {
-  if ((!pairp(forms))) {
-    return cons(al_bool((!(al_truthy(hasPriv) && al_truthy(hasSym)))), cons(hasPriv, hasSym));
-  } else {
-    const f = head(forms);
-    if ((!(pairp(f) && symbolp(head(f))))) {
-      return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([f])));
-    } else {
-      const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "module") && pairp(tail(f)))) {
-        const es = xalPreModExpSet(tail(tail(f)), new Map());
-        const sub = xalPreFormsSafeP(tail(tail(f)), es, true, null, null);
-        if ((!al_truthy(sub[0]))) {
-          return cons(null, cons(true, true));
-        } else {
-          return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, hasSym);
-        }
-      } else if (al_equal(hn, "defmacro")) {
-        const body = ((pairp(tail(f)) && pairp(tail(tail(f)))) ? tail(tail(tail(f))) : null);
-        const mn = (
-          (pairp(tail(f)) && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))
-            ? stringDowncase(al_str(head(tail(f))))
-            : ""
-        );
-        const isPriv = (
-          al_truthy(inMod)
-            ? (al_bool((!(al_eq(expSet, sym("star"))))) && al_bool((!expSet.has(mn))))
-            : null
-        );
-        if (al_truthy(xalPreAstHasSymP([body], "defmacro"))) {
-          return cons(null, cons(true, true));
-        } else {
-          return xalPreFormsSafeP(tail(forms), expSet, inMod, (al_truthy(hasPriv) ? hasPriv : isPriv), (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([body])));
-        }
-      } else {
-        return xalPreFormsSafeP(tail(forms), expSet, inMod, hasPriv, (al_truthy(hasSym) ? hasSym : xalPreAstCallsSymP([f])));
-      }
-    }
-  }
-}
-
-/** True when unit source `src` is safe for filtered macro-prelude extraction. */
-// local
-function xalUnitSafeForFilteredPreP(src: string): boolean {
-  if ((!al_truthy(xalMayHaveDefmacroP(src)))) {
-    return true;
-  } else {
-    const pr = tryParseLisp(src);
-    return (
-      al_eq(al_at(pr, 0n), sym("ok"))
-        ? head(xalPreFormsSafeP(al_at(pr, 1n), sym("star"), null, null, null))
-        : null
-    );
-  }
-}
-
-/** True when any `(name arity)` pair in `types` matches `tok-set`. */
-// local
-function xalPreTypesHitP(ts: unknown, tokSet: XalStrset): boolean {
-  if ((!pairp(ts))) {
-    return null;
-  } else if ((pairp(head(ts)) &&
-    stringp(head(head(ts))) &&
-    al_truthy((() => {
-      const nm = stringDowncase(head(head(ts)));
-      return (al_bool(tokSet.has(nm)) || al_bool(tokSet.has(("@t:" + nm))));
-    })()))) {
-    return true;
-  } else {
-    return xalPreTypesHitP(tail(ts), tokSet);
-  }
-}
-
-/** True when any module name or exported member in `mods` matches `tok-set`. */
-// local
-function xalPreModsHitP(ms: unknown, tokSet: XalStrset): boolean {
-  if ((!pairp(ms))) {
-    return null;
-  } else {
-    const e = head(ms);
-    const mnm = ((pairp(e) && stringp(head(e))) ? stringDowncase(head(e)) : "");
-    const exps = ((pairp(e) && pairp(tail(e))) ? head(tail(e)) : null);
-    if ((((al_len(mnm) > 0n) && tokSet.has(mnm)) || al_truthy(xalPreModExpsHitP(mnm, exps, tokSet)))) {
-      return true;
-    } else {
-      return xalPreModsHitP(tail(ms), tokSet);
-    }
-  }
-}
-
-/** True when any exported symbol name in `exps` (bare or `mnm/exp`) hits `tok-set`. */
-// local
-function xalPreModExpsHitP(mnm: string, exps: unknown, tokSet: XalStrset): boolean {
-  if ((!pairp(exps))) {
-    return null;
-  } else if ((stringp(head(exps)) &&
-    al_truthy((() => {
-      const nm = stringDowncase(head(exps));
-      return (
-        al_bool(tokSet.has(nm)) ||
-        (al_bool(tokSet.has((mnm + "/" + nm))) || al_bool(tokSet.has(("@t:" + mnm + "/" + nm))))
-      );
-    })()))) {
-    return true;
-  } else {
-    return xalPreModExpsHitP(mnm, tail(exps), tokSet);
-  }
-}
-
-/** True when any public definition name in `pdefs` hits `tok-set`. */
-// local
-function xalPrePdefsHitP(pdefs: unknown, tokSet: XalStrset): boolean {
-  if ((!pairp(pdefs))) {
-    return null;
-  } else if ((stringp(head(pdefs)) && tokSet.has(stringDowncase(head(pdefs))))) {
-    return true;
-  } else {
-    return xalPrePdefsHitP(tail(pdefs), tokSet);
-  }
-}
-
-/** True when cached `.xpu` record `u` exposes any type, module, or public definition referenced in `tok-set`. */
-// local
-function xalUpreHitsToksP(u: unknown, tokSet: XalStrset): boolean {
-  return al_or(
-    xalPreTypesHitP(nth(1n, u), tokSet),
-    () => al_or(xalPreModsHitP(nth(2n, u), tokSet), () => xalPrePdefsHitP(nth(6n, u), tokSet))
-  );
-}
-
-/** Build index map `idx -> (cons src upre)` and seed initial macro-active unit indices from verified `.xpu` slices. */
-// local
-function xalPreSeedActive(srcs: XalStrlist, upres: readonly unknown[], idx: bigint, umap: ReadonlyMap<bigint, unknown>, rset: ReadonlyMap<bigint, boolean>, wl: XalIntlist): readonly unknown[] {
-  if (((srcs === null) || (upres === null))) {
-    return [umap, rset, wl, idx];
-  } else {
-    const s = head(srcs);
-    const u = head(upres);
-    const act = (
-      al_bool((!(nth(3n, u) === null))) ||
-      (pairp(nth(4n, u)) || (al_bool((!(nth(5n, u) === null))) || pairp(nth(7n, u))))
-    );
-    const umap1 = mapPut(umap, idx, cons(s, u));
-    const rset1 = (al_truthy(act) ? mapPut(rset, idx, true) : rset);
-    const wl1 = (al_truthy(act) ? cons(idx, wl) : wl);
-    return xalPreSeedActive(tail(srcs), tail(upres), al_wrap((idx + 1n)), umap1, rset1, wl1);
-  }
-}
-
-/** Add exact compiler-computed `ext-refs` from a `need-full = nil` `.xpu` slice into `tok-set`. */
-// local
-function xalPreAddExtRefs(refs: unknown, tokSet: XalStrset): XalStrset {
-  if ((!pairp(refs))) {
-    return tokSet;
-  } else {
-    return xalPreAddExtRefs(tail(refs), (stringp(head(refs)) ? xalPreAddTok(head(refs), tokSet) : tokSet));
-  }
-}
-
-/** Add every symbol occurring anywhere in AST worklist `stk` (including inside quotes, matching `xa-xao-reach-all-ext` line 996) into `tok-set`. */
-// local
-function xalPreAddAstSyms(stk: readonly unknown[], tokSet: XalStrset): XalStrset {
-  if ((stk === null)) {
-    return tokSet;
-  } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if ((symbolp(x) && (!(x === null)))) {
-      return xalPreAddAstSyms(rem, xalPreAddTok(al_str(x), tokSet));
-    } else if (pairp(x)) {
-      return xalPreAddAstSyms(cons(head(x), cons(tail(x), rem)), tokSet);
-    } else if (vecp(x)) {
-      return xalPreAddAstSyms(xalPrePushVec(x, 0n, al_len(x), rem), tokSet);
-    } else {
-      return xalPreAddAstSyms(rem, tokSet);
-    }
-  }
-}
-
-/** Collect imported module names and all symbols inside every `(defmacro ...)` body (for cross-unit macro chains) into `tok-set`. */
-// local
-function xalPreAddFormImpsMacs(forms: unknown, tokSet: XalStrset): XalStrset {
-  if ((!pairp(forms))) {
-    return tokSet;
-  } else {
-    const f = head(forms);
-    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
-      const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "import") && symbolp(head(tail(f))) && (!(head(tail(f)) === null)))) {
-        return xalPreAddFormImpsMacs(tail(forms), mapPut(tokSet, stringDowncase(al_str(head(tail(f)))), true));
-      } else if (al_equal(hn, "module")) {
-        return xalPreAddFormImpsMacs(tail(forms), xalPreAddFormImpsMacs(tail(tail(f)), tokSet));
-      } else if ((al_equal(hn, "defmacro") && pairp(tail(tail(f))))) {
-        return xalPreAddFormImpsMacs(tail(forms), xalPreAddAstSyms([tail(tail(tail(f)))], tokSet));
-      } else {
-        return xalPreAddFormImpsMacs(tail(forms), tokSet);
-      }
-    } else {
-      return xalPreAddFormImpsMacs(tail(forms), tokSet);
-    }
-  }
-}
-
-/** Collect `(import <mod> ...)` names and `defmacro` body symbols of `s` into `tok-set`. */
-// local
-function xalPreAddSrcImps(s: string, tokSet: XalStrset): XalStrset {
-  const pr = tryParseLisp(s);
-  if (al_eq(al_at(pr, 0n), sym("ok"))) {
-    return xalPreAddFormImpsMacs(al_at(pr, 1n), tokSet);
-  } else {
-    return tokSet;
-  }
-}
-
-/**
- * Scan tokens of every unit index in `wl` into `tok-set` and check safety of each macro-bearing unit.
- * Units with a complete `.xpu` slice (`need-full = nil`) contribute their exact compiler-computed `ext-refs`
- * plus their imported module names instead of blindly scanning quoted datums (e.g. HTML5 tag lists containing `'main`).
- */
-// local
-function xalPreScanWl(wl: XalIntlist, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, seedP: boolean): [boolean, XalStrset] {
-  if ((wl === null)) {
-    return cons(true, tokSet);
-  } else {
-    const ent = (umap.get(head(wl)) ?? null);
-    const s = head(ent);
-    const u = tail(ent);
-    if ((!al_truthy(xalUnitSafeForFilteredPreP(s)))) {
-      return cons(null, tokSet);
-    } else {
-      const ts1 = (
-        (al_truthy(seedP) && (nth(5n, u) === null))
-          ? xalPreAddSrcImps(s, xalPreAddExtRefs(nth(7n, u), tokSet))
-          : xalPreScanToks(s, xalSkipShebang(s, al_len(s)), al_len(s), tokSet)
-      );
-      return xalPreScanWl(tail(wl), umap, ts1, seedP);
-    }
-  }
-}
-
-/** Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`. */
-// local
-function xalPrePullDeps(i: bigint, n: bigint, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, rset: ReadonlyMap<bigint, boolean>, newWl: XalIntlist): [ReadonlyMap<bigint, boolean>, XalIntlist] {
-  if ((i >= n)) {
-    return cons(rset, newWl);
-  } else if (rset.has(i)) {
-    return xalPrePullDeps(al_wrap((i + 1n)), n, umap, tokSet, rset, newWl);
-  } else {
-    const u = tail((umap.get(i) ?? null));
-    if (al_truthy(xalUpreHitsToksP(u, tokSet))) {
-      return xalPrePullDeps(al_wrap((i + 1n)), n, umap, tokSet, mapPut(rset, i, true), cons(i, newWl));
-    } else {
-      return xalPrePullDeps(al_wrap((i + 1n)), n, umap, tokSet, rset, newWl);
-    }
-  }
-}
-
-/** Compute the exact fixed-point syntactic token closure `rset`, or nil when all units are relevant or a macro-generator is present. */
-// local
-function xalPreClosureLoop(wl: XalIntlist, n: bigint, umap: ReadonlyMap<bigint, unknown>, tokSet: XalStrset, rset: ReadonlyMap<bigint, boolean>, seedP: boolean): unknown {
-  if ((wl === null)) {
-    if ((al_len(rset) < n)) {
-      return rset;
-    } else {
-      return null;
-    }
-  } else {
-    const sc = xalPreScanWl(wl, umap, tokSet, seedP);
-    if ((!al_truthy(sc[0]))) {
-      return null;
-    } else {
-      const pr = xalPrePullDeps(0n, n, umap, sc[1], rset, null);
-      return xalPreClosureLoop(pr[1], n, umap, sc[1], pr[0], null);
-    }
-  }
-}
-
-/** Skip one balanced S-expression starting at `(` at index `i`, returning index after matching `)` or -1. */
-// local
-function xalPreSkipBalanced(s: string, i: bigint, n: bigint, depth: bigint): bigint {
-  if ((i >= n)) {
-    return -1n;
-  } else {
-    const c = al_at(s, i);
-    if (al_truthy(xalIsLispWs(c))) {
-      return xalPreSkipBalanced(s, bytesSkipWs(s, i), n, depth);
-    } else if ((c === 59n)) {
-      const nl = bytesFindByte(s, al_wrap((i + 1n)), 10n);
-      if ((nl < 0n)) {
-        return -1n;
-      } else {
-        return xalPreSkipBalanced(s, al_wrap((nl + 1n)), n, depth);
-      }
-    } else if ((c === 34n)) {
-      return xalPreSkipBalanced(s, xalSkipLispStr(s, al_wrap((i + 1n)), n), n, depth);
-    } else if ((c === 124n)) {
-      return xalPreSkipBalanced(s, xalSkipBarSym(s, al_wrap((i + 1n)), n), n, depth);
-    } else if ((c === 40n)) {
-      return xalPreSkipBalanced(s, al_wrap((i + 1n)), n, al_wrap((depth + 1n)));
-    } else if ((c === 41n)) {
-      if ((depth <= 1n)) {
-        return al_wrap((i + 1n));
-      } else {
-        return xalPreSkipBalanced(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)));
-      }
-    } else {
-      return xalPreSkipBalanced(s, al_wrap((i + 1n)), n, depth);
-    }
-  }
-}
-
-/** Strip leading `(xao-pre-types ...)` and `(xao-pre-mods ...)` forms from `raw-pre`, returning remaining `items0` text or nil on parse issue. */
-// local
-function xalPreStripHdrs(s: string, i: bigint, n: bigint): unknown {
-  const p = bytesSkipWs(s, i);
-  if ((p >= n)) {
-    return "";
-  } else if ((((al_wrap((p + 15n)) <= n) && al_truthy(stringEqAt(s, p, "(xao-pre-types "))) ||
-    ((al_wrap((p + 14n)) <= n) && al_truthy(stringEqAt(s, p, "(xao-pre-mods "))))) {
-    const end = xalPreSkipBalanced(s, al_wrap((p + 1n)), n, 1n);
-    if ((end < 0n)) {
-      return null;
-    } else {
-      return xalPreStripHdrs(s, end, n);
-    }
-  } else {
-    return al_sub(s, p, n);
-  }
-}
-
-/** Build filtered source list (`src_k` when `k` is in `rset`, `""` otherwise) and narrow memo key parts. */
-// local
-function xalPreFilterInputs(srcs: XalStrlist, shas: XalStrlist, idx: bigint, rset: ReadonlyMap<bigint, boolean>, fsrcsRev: XalStrlist, kpartsRev: XalStrlist): [XalStrlist, XalStrlist] {
-  if ((srcs === null)) {
-    return cons(reverse(fsrcsRev), reverse(kpartsRev));
-  } else if (rset.has(idx)) {
-    return xalPreFilterInputs(tail(srcs), tail(shas), al_wrap((idx + 1n)), rset, cons(head(srcs), fsrcsRev), cons((al_str(idx) + ":" + head(shas)), kpartsRev));
-  } else {
-    return xalPreFilterInputs(tail(srcs), tail(shas), al_wrap((idx + 1n)), rset, cons("", fsrcsRev), kpartsRev);
-  }
-}
-
-/** Extract or reuse the filtered macro prelude memo over relevant subset `rset`, then splice full `.xpu` types/mods headers. */
-// local
-/** @caps (!io !fs !exec !actors !try) */
-function xalPrepareMacroFstatsFiltered(rset: ReadonlyMap<bigint, boolean>, allTypes: readonly unknown[], allMods: readonly unknown[], userPaths: XalStrlist, fstats: XalVeclist, srcShas: XalStrlist, srcs: XalStrlist, compKey: string, cacheDir: string, compilerBin: string, secret: string, nw: bigint, ts: string): unknown {
-  const fi = xalPreFilterInputs(srcs, srcShas, 0n, rset, null, null);
-  const fsrcs = fi[0];
-  const memoPath = xalPathJoin(
-    cacheDir,
-    ("xmq_" + xalSha256MultiHex(cons(compKey, cons("xmpq2", cons(al_str(xalListLen(srcs)), fi[1])))) + ".xmq")
-  );
-  const memo = xalReadAuthentic(secret, memoPath);
-  const [rawPre, perr] = (
-  (!(memo === null))
-    ? [memo, null]
-    : (() => {
-      const [pt, err] = xalExtractMacroPrelude(fsrcs, compilerBin, cacheDir, ts);
-      if (al_truthy(err)) {
-        return [null, err];
-      } else {
-        const mw = xaTry(
-          (() => {
-            return xalAtomicWriteAuthTs(secret, pt, memoPath, 420n, "xmq", ts);
-          })
-        );
-        if ((al_eq(al_at(mw, 0n), sym("ok")) && al_truthy(al_at(mw, 1n)))) {
-          null;
-        } else {
-          xalCleanupAtomicTmps(memoPath, "xmq", ts);
-        }
-        return [pt, null];
-      }
-    })()
-);
-  if (al_truthy(perr)) {
-    return [null, null, "", new Map(), new Map(), perr];
-  } else if ((al_len(rawPre) === 0n)) {
-    return xalMacroFstatsFromPrelude("", userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
-  } else {
-    const itemsTxt = xalPreStripHdrs(rawPre, 0n, al_len(rawPre));
-    if ((itemsTxt === null)) {
-      return xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
-    } else if ((al_len(itemsTxt) === 0n)) {
-      return xalMacroFstatsFromPrelude("", userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
-    } else {
-      const tHdr = ((allTypes === null) ? "" : (formatSexp([sym("xao-pre-types"), allTypes]) + "\n"));
-      const mHdr = ((allMods === null) ? "" : (formatSexp([sym("xao-pre-mods"), allMods]) + "\n"));
-      const preTxt = bytesConcat([tHdr, mHdr, itemsTxt]);
-      return xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
     }
   }
 }
 
 /**
  * When any manifest file has a defmacro, build or assemble the prelude from cached per-unit slices (falling back to
- * filtered or whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
+ * whole-manifest extraction only when exported macros reference manifest-defined helpers/overrides or macro generators)
  * and expand affected units in parallel (.xme).
  */
 /** @caps (!io !fs !exec !actors !try) */
@@ -1573,7 +994,7 @@ export function xalPrepareMacroFstatsWith(userPaths: unknown, fstats: unknown, s
       } else if (al_truthy(uerr)) {
         return [null, null, null, "", new Map(), new Map(), uerr];
       } else {
-        const [ust, preTxt, merr, uinfo] = xalUpreLoadMergeEx(uentries, secret, new Map(), new Map(), null, new Map(), null, new Map(), new Map(), null, null, null);
+        const [ust, preTxt, merr] = xalUpreLoadMerge(uentries, secret, new Map(), new Map(), null, new Map(), null, new Map(), new Map(), null, null);
         if (al_truthy(merr)) {
           return [null, null, null, "", new Map(), new Map(), merr];
         } else if (al_eq(ust, sym("empty"))) {
@@ -1582,21 +1003,7 @@ export function xalPrepareMacroFstatsWith(userPaths: unknown, fstats: unknown, s
           const [effP, effF, pt, xmeM, xmeI, err] = xalMacroFstatsFromPrelude(preTxt, userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
           return [effP, effF, null, pt, xmeM, xmeI, err];
         } else {
-          const seed = (
-            al_truthy(uinfo)
-              ? xalPreSeedActive(srcs, al_at(uinfo, 0n), 0n, new Map(), new Map(), null)
-              : null
-          );
-          const rset = (
-            al_truthy(seed)
-              ? xalPreClosureLoop(al_at(seed, 2n), al_at(seed, 3n), al_at(seed, 0n), new Map(), al_at(seed, 1n), true)
-              : null
-          );
-          const [effP, effF, pt, xmeM, xmeI, err] = (
-  al_truthy(rset)
-    ? xalPrepareMacroFstatsFiltered(rset, al_at(uinfo, 1n), al_at(uinfo, 2n), userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts)
-    : xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts)
-);
+          const [effP, effF, pt, xmeM, xmeI, err] = xalPrepareMacroFstatsFull(userPaths, fstats, srcShas, srcs, compKey, cacheDir, compilerBin, secret, nw, ts);
           return [effP, effF, ((al_len(pt) === 0n) ? srcMap : null), pt, xmeM, xmeI, err];
         }
       }

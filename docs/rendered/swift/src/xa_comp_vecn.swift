@@ -503,11 +503,7 @@ func xaGtypUnifyVn(_ t1: Any?, _ t2: Any?, _ rem: Any?, _ subst: Any?, _ n: Any?
         }
     } else if xaGtypVnP(t1) != nil {
         if t2 == nth(1, t1) {
-            if (xaGtypEffClaimNegP(nth(2, t1), subst)) == nil {
-                return xaGtypUnifyLoopN(rem, subst, n)
-            } else {
-                return (nil, subst)
-            }
+            return xaGtypUnifyLoopN(rem, subst, n)
         } else if (nth(1, t1) == "vec" &&
             pairp(t2) &&
             t2.0 == "g" &&

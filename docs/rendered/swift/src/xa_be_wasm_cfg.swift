@@ -677,7 +677,7 @@ private func xaBeWasmScfgEmitMidTerm(_ tm: Any?, _ mid: Any?, _ join: Any?, _ fx
     }
 }
 
-/// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+/// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
 func xaBeWasmScfgEmitInlif(_ blks: Any?, _ bi: Any?, _ il: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     let mid = nth(0, il)
     let join = nth(1, il)
@@ -686,34 +686,29 @@ func xaBeWasmScfgEmitInlif(_ blks: Any?, _ bi: Any?, _ il: Any?, _ fx_2: Any?, _
     let b0 = xaAirVBlkAt(blks, bi)
     let i0 = xaAirBlkInsts(b0)
     let r0 = xaBeWasmEmitInsts(i0, 0, xaAirVNinsts(i0), bi, fx_2, mc, acc)
-    let bm = xaAirVBlkAt(blks, mid)
+    let r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.1, r0.0)
     let c0 = nth(0, xaAirTermArgs(xaAirBlkTerm(b0)))
-    let sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.1, r0.0)
-    if sel != nil {
-        return sel
-    } else {
-        let r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.1, r0.0)
-        let r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.1, r1.0)
-        let im = xaAirBlkInsts(bm)
-        let r3 = xaBeWasmEmitInsts(
-            im,
-            0,
-            xaAirVNinsts(im),
-            mid,
-            fx_2.merging(["cur-bi": mid]) { _, new in new },
-            r2.1,
-            xaObjWasmIf(64, r2.0)
-        )
-        let r4 = xaBeWasmScfgEmitMidTerm(
-            xaAirBlkTerm(bm),
-            mid,
-            join,
-            fx_2.merging(["cur-bi": mid]) { _, new in new },
-            r3.1,
-            r3.0
-        )
-        return (xaObjWasmEnd(r4.0), r4.1)
-    }
+    let r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.1, r1.0)
+    let bm = xaAirVBlkAt(blks, mid)
+    let im = xaAirBlkInsts(bm)
+    let r3 = xaBeWasmEmitInsts(
+        im,
+        0,
+        xaAirVNinsts(im),
+        mid,
+        fx_2.merging(["cur-bi": mid]) { _, new in new },
+        r2.1,
+        xaObjWasmIf(64, r2.0)
+    )
+    let r4 = xaBeWasmScfgEmitMidTerm(
+        xaAirBlkTerm(bm),
+        mid,
+        join,
+        fx_2.merging(["cur-bi": mid]) { _, new in new },
+        r3.1,
+        r3.0
+    )
+    return (xaObjWasmEnd(r4.0), r4.1)
 }
 
 /// Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
@@ -1636,18 +1631,7 @@ private func xaBeWasmMchkInsts(_ insts: Any?, _ ii: Any?, _ n: Any?, _ bi: Any?,
     } else {
         let ins = xaAirVInstAt(insts, ii)
         if xaBeWasmSafepointP(ins, ng) != nil {
-            return xaBeWasmMchkInsts(
-                insts,
-                ii + 1,
-                n,
-                bi,
-                xaBeWasmMchkAllocSeed(ins),
-                skip,
-                spans,
-                ng,
-                valtbl,
-                aff
-            )
+            return xaBeWasmMchkInsts(insts, ii + 1, n, bi, [:], skip, spans, ng, valtbl, aff)
         } else {
             let acc = xaBeWasmMchkAccess(ins, valtbl, aff)
             if acc == nil {
@@ -3013,12 +2997,7 @@ func xaBeWasmEmitStoreOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ m
     let mty = (ty == nil ? xaBeWasmOpty(vop, fx_2) : ty)
     let key = (bi * 4294967296) + ii
     let skip = fx_2["mchk-skip"]
-    if (skip != nil &&
-        skip[key] != nil &&
-        !(xaBeWasmO(mc, "compact") != nil &&
-            xaBeWasmMemVt(mty) == 126 &&
-            xaBeWasmMemWidth(mty) == 8 &&
-            xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != nil)) {
+    if (skip != nil && skip[key] != nil) {
         let k = xaAirVOpArg1(off)
         let r0 = xaBeWasmUncheckedAddr(nth(0, rest), k, fx_2, mc, acc)
         let r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, r0.1, r0.0)
@@ -3237,7 +3216,7 @@ func xaBeWasmQVecFill(_ revElems: Any?, _ d: Any?, _ i: Any?, _ rest: Any?) -> A
 /// Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 func xaBeWasmQCheckCap(_ nslots: Any?, _ mc: Any?) -> Any? {
     let need = 8 * (nslots + 2)
-    let avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc)) - 16384
+    let avail = (xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft()) - 16384
     if need > avail {
         fatalError("unsupported on wasm32: quoted literal requires " + String(nslots) + " startup shadow slots (exceeds shadow stack capacity)")
     } else {
@@ -4571,44 +4550,26 @@ private func xaBeWasmPeepBytes(_ xs: Any?, _ prevOp: Any?, _ cstk: Any?, _ acc: 
                 ((rest.0 == 1 && xaBeWasmPeepBoolP(prevOp) != nil) || rest.0 == 127)) {
                 return xaBeWasmPeepAndId(113, (rest.0 == 1 ? prevOp : nil), rest.1, acc)
             } else if (op == 66 && pairp(rest) && !pairp(rest.0) && rest.0 == 0) {
-                let m0 = xaBeWasmPeepI64z(rest.1, acc)
-                if m0 != nil {
-                    return m0
-                } else {
-                    return xaBeWasmPeepI64Const(rest, acc)
-                }
+                return xaBeWasmPeepI64z(rest.1, acc)
             } else if (op == 66 && pairp(rest) && !pairp(rest.0) && rest.0 == 127) {
-                let m0 = xaBeWasmPeepAndId(131, nil, rest.1, acc)
-                if m0 != nil {
-                    return m0
-                } else {
-                    return xaBeWasmPeepI64Const(rest, acc)
-                }
+                return xaBeWasmPeepAndId(131, nil, rest.1, acc)
             } else if op == 66 {
                 let m0 = xaBeWasmPeepI64andNe0(rest, acc)
-                if m0 != nil {
-                    return [m0.0, nil, m0.1]
+                if m0 == nil {
+                    return nil
                 } else {
-                    return xaBeWasmPeepI64Const(rest, acc)
+                    return [m0.0, nil, m0.1]
                 }
             } else if (op == 172 || op == 173) {
                 let m0 = xaBeWasmPeepExtZ(rest, acc)
                 if m0 != nil {
                     return [m0.0, m0.1.0, m0.1.1]
                 } else {
-                    let m1 = xaBeWasmPeepExtDup(op, rest, acc)
-                    if m1 != nil {
-                        return m1
-                    } else {
-                        return xaBeWasmPeepNarrowUnscale(rest, (op, acc))
-                    }
+                    return xaBeWasmPeepNarrowUnscale(rest, (op, acc))
                 }
             } else if (op >= 48 && op <= 53) {
-                return xaBeWasmPeepNarrowLoad(op, rest, acc)
-            } else if (op >= 194 && op <= 196) {
-                return xaBeWasmPeepExtDup(op, rest, acc)
-            } else if (op == 91 || op == 92 || op == 97 || op == 98) {
-                return xaBeWasmPeepFeqEqz(op, rest, acc)
+                let cp = xaObjWasmPpCopyImm(op, rest, (op, acc))
+                return xaBeWasmPeepNarrowUnscale(cp.0, cp.1)
             } else if op == 4 {
                 let m0 = xaBeWasmPeepIfBr(rest, acc)
                 if m0 == nil {
@@ -5017,9 +4978,9 @@ private func xaBeWasmClrRewrite(_ rev: Any?, _ np: Any?, _ cmap: Any?, _ acc: An
     }
 }
 
-/// Color non-interfering same-type Wasm locals with copy-affinity coalescing and dead-param reuse: `(crev . cmap)`.
-private func xaBeWasmColorLocalsMap(_ bodyRev: Any?, _ np: Any?, _ pvts: Any?, _ locals: Any?) -> Any? {
-    if (locals == nil || (locals.1 == nil && pvts == nil)) {
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+private func xaBeWasmColorLocalsMap(_ bodyRev: Any?, _ np: Any?, _ locals: Any?) -> Any? {
+    if (locals == nil || locals.1 == nil) {
         return (bodyRev, nil)
     } else {
         let lvt = xaBeWasmClrLvtMap(locals, np, [:])
@@ -5034,12 +4995,11 @@ private func xaBeWasmColorLocalsMap(_ bodyRev: Any?, _ np: Any?, _ pvts: Any?, _
             [:]
         )
         let linfo = sc.1
-        if (Int64(linfo.count) == 0 || (Int64(linfo.count) <= 1 && pvts == nil)) {
+        if Int64(linfo.count) <= 1 {
             return (bodyRev, nil)
         } else {
-            let pa = xaBeWasmClrScanAff(reverse(bodyRev), np, 0, -1, [:], [:])
             let byVt = xaBeWasmClrGroupIvs(mapKeys(linfo), linfo, sc.0, lvt, [:])
-            let asgn = xaBeWasmClrAssignAff([127, 126, 125, 124, 123], byVt, pvts, pa.0, pa.1, sc.0, np, [:], nil)
+            let asgn = xaBeWasmClrAssignAll([127, 126, 125, 124, 123], byVt, [:], nil)
             if !(asgn.1 != nil) {
                 return (bodyRev, nil)
             } else {
@@ -5051,31 +5011,18 @@ private func xaBeWasmColorLocalsMap(_ bodyRev: Any?, _ np: Any?, _ pvts: Any?, _
 
 /// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
 func xaBeWasmColorLocals(_ bodyRev: Any?, _ np: Any?, _ locals: Any?) -> Any? {
-    return (xaBeWasmColorLocalsMap(bodyRev, np, nil, locals)).0
+    return (xaBeWasmColorLocalsMap(bodyRev, np, locals)).0
 }
 
 /// Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
-private func xaBeWasmClrComposeLmap(_ ks: Any?, _ cmap: Any?, _ lmap: Any?, _ np: Any?) -> Any? {
+private func xaBeWasmClrComposeLmap(_ ks: Any?, _ cmap: Any?, _ lmap: Any?) -> Any? {
     if ks == nil {
         return lmap
     } else {
         let k = ks.0
         let c = cmap[k]
-        let f = ({
-            if c == nil {
-                return nil
-            } else if c < np {
-                return c
-            } else {
-                return lmap[c]
-            }
-        }())
-        return xaBeWasmClrComposeLmap(
-            ks.1,
-            cmap,
-            (f == nil ? lmap : lmap.merging([k: f]) { _, new in new }),
-            np
-        )
+        let f = (c == nil ? nil : lmap[c])
+        return xaBeWasmClrComposeLmap(ks.1, cmap, (f == nil ? lmap : lmap.merging([k: f]) { _, new in new }))
     }
 }
 
@@ -5085,14 +5032,12 @@ private func xaBeWasmFinishOne(_ r: Any?, _ tidx: Any?, _ amap: Any?, _ thunks: 
     let res0 = xaBeWasmResolveBody(nth(4, r), amap, thunks, nil)
     let res1 = xaBeWasmPeepOpt(res0, np)
     let rw = xaObjWasmPpBodyRw(res1, np, nth(3, r), nth(2, r), trapFn)
-    let cp = xaBeWasmColorLocalsMap(rw.0, np, nth(1, r), nth(3, r))
+    let cp = xaBeWasmColorLocalsMap(rw.0, np, nth(3, r))
     let crev = xaBeWasmPostColorPeep(cp.0)
     let cmap = cp.1
     let lr = xaObjWasmPpRelocal(crev, np, nth(3, r))
-    let nspec = (pairp(r.1.1.1.1.1) ? nth(5, r) : nil)
-    let crev2 = (nspec == nil ? crev : xaBeWasmPatchNat(crev, np, xaObjWasmLen(lr.0), nspec))
-    let lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.1, np) : lr.1)
-    return [tidx, lr.0, crev2, rw.1, lmap]
+    let lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.1) : lr.1)
+    return [tidx, lr.0, crev, rw.1, lmap]
 }
 
 /// Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.

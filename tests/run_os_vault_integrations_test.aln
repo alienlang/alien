@@ -467,18 +467,17 @@
          (req-b (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t t 2 1 ch cid))
          (req-b-rep (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" t t t t 3 1 ch cid))
          (req-iframe (wa18/make-webauthngetreqv18 "https://bank.example" "bank.example" nil t t nil 4 1 ch cid))
-         (cctx-ok (wa18/make-webauthnceremonyctxv18 t 1 1 1 1 1 1 1 1 300000 nil nil))
-         (ra (res/ok-val (wa18/v18-webauthn-get-ctx be0 s0 cst0 req-a cctx-ok 5 nil nil nil nil 1 1 15000 1 15100 rng)))
-         (rnouv (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
-                  (bv18/vaultv18passkeyout-ceremony-state ra) req-nouv cctx-ok 19 nil nil nil nil 1 1 15200 1 15300 rng))
-         (rb (res/ok-val (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
-                           (bv18/vaultv18passkeyout-ceremony-state ra) req-b cctx-ok 19 nil nil
+         (ra (res/ok-val (wa18/v18-webauthn-get be0 s0 cst0 req-a 5 nil nil nil nil 1 1 15000 1 15100 rng)))
+         (rnouv (wa18/v18-webauthn-get (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
+                  (bv18/vaultv18passkeyout-ceremony-state ra) req-nouv 19 nil nil nil nil 1 1 15200 1 15300 rng))
+         (rb (res/ok-val (wa18/v18-webauthn-get (bv18/vaultv18passkeyout-backend ra) (bv18/vaultv18passkeyout-session ra)
+                           (bv18/vaultv18passkeyout-ceremony-state ra) req-b 19 nil nil
                            (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15400 1 15500 rng)))
-         (rbrep (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
-                  (bv18/vaultv18passkeyout-ceremony-state rb) req-b-rep cctx-ok 19 nil nil
+         (rbrep (wa18/v18-webauthn-get (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
+                  (bv18/vaultv18passkeyout-ceremony-state rb) req-b-rep 19 nil nil
                   (vhw/vaultuvverifyout-evidence uv-v) rcpt 1 1 15600 1 15700 rng))
-         (rif (wa18/v18-webauthn-get-ctx (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
-                (bv18/vaultv18passkeyout-ceremony-state rb) req-iframe cctx-ok 5 nil nil nil nil 1 1 15800 1 15900 rng))
+         (rif (wa18/v18-webauthn-get (bv18/vaultv18passkeyout-backend rb) (bv18/vaultv18passkeyout-session rb)
+                (bv18/vaultv18passkeyout-ceremony-state rb) req-iframe 5 nil nil nil nil 1 1 15800 1 15900 rng))
          (af-empty (wa18af/v18-autofill-store-empty 1))
          (af-wiped (wa18af/v18-autofill-wipe-on-nav af-empty))
          (copy-blocked (not (wa18af/v18-autofill-copy-allowed? "pw" t)))

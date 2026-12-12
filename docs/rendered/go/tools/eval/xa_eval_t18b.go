@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 231 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3376,27 +3376,7 @@ func xaeT18bInferTy(e any, env any, tpset any, ctx any) any {
 	}
 }
 
-// Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
-// opacity checks still see dyn values flowing through mixed-type conditionals.
-// local
-func xaeT18bJoinDyn(t1 any, t2 any, smap any, tpset any) any {
-	if ((!(t1 == nil)) &&
-		(!(t2 == nil)) &&
-		alEqual(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2)))) {
-		return t1
-	} else if ((!(xaeT18bDynTraitIn(t1, smap, tpset, 0) == nil)) ||
-		(!(xaeT18bDynTraitIn(t2, smap, tpset, 0) == nil))) {
-		return []any{
-			alSym("or"),
-			func() any { if (t1 == nil) { return alSym("any") }; return t1 }(),
-			func() any { if (t2 == nil) { return alSym("any") }; return t2 }(),
-		}
-	} else {
-		return nil
-	}
-}
-
-// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
+// Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
 // local
 func xaeT18bInferCond(cls any, env any, tpset any, ctx any, first any) any {
 	if (!pairp(cls)) {
@@ -3408,8 +3388,10 @@ func xaeT18bInferCond(cls any, env any, tpset any, ctx any, first any) any {
 			return nil
 		} else {
 			ty := xaeT18bInferSeq(alTail(cl), env, tpset, ctx)
-			acc := func() any { if (first == nil) { return ty }; return xaeT18bJoinDyn(first, ty, alAt(ctx, 0), tpset) }()
-			if (acc == nil) {
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) &&
+				(!(alEqual(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first)))))) {
 				return nil
 			} else if (rem == nil) {
 				if (symbolp(alHead(cl)) &&
@@ -3418,20 +3400,24 @@ func xaeT18bInferCond(cls any, env any, tpset any, ctx any, first any) any {
 						s := stringDowncase(alStr(alHead(cl)))
 						return ((alEqual(s, "t") || alEqual(s, "else")) && (!(alHas(env, s))))
 					}())) {
-					return acc
-				} else if (!(xaeT18bDynTraitIn(acc, alAt(ctx, 0), tpset, 0) == nil)) {
-					return []any{alSym("?"), acc}
+					return ty
 				} else {
 					return nil
 				}
 			} else {
-				return xaeT18bInferCond(rem, env, tpset, ctx, acc)
+				return xaeT18bInferCond(
+					rem,
+					env,
+					tpset,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
 			}
 		}
 	}
 }
 
-// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
+// Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
 // local
 func xaeT18bInferMatch(cls any, env any, tpset any, ctx any, first any) any {
 	if (!pairp(cls)) {
@@ -3455,32 +3441,19 @@ func xaeT18bInferMatch(cls any, env any, tpset any, ctx any, first any) any {
 				}
 			}()
 			ty := xaeT18bInferSeq(body, env2, tpset, ctx)
-			acc := func() any { if (first == nil) { return ty }; return xaeT18bJoinDyn(first, ty, alAt(ctx, 0), tpset) }()
-			if (acc == nil) {
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) &&
+				(!(alEqual(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first)))))) {
 				return nil
 			} else {
-				return xaeT18bInferMatch(alTail(cls), env, tpset, ctx, acc)
-			}
-		}
-	}
-}
-
-// Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
-// local
-func xaeT18bInferCase(cls any, env any, tpset any, ctx any, first any) any {
-	if (!pairp(cls)) {
-		return first
-	} else {
-		cl := alHead(cls)
-		if (!(pairp(cl) && alTruthy(xaeProperListP(cl)) && pairp(alTail(cl)))) {
-			return nil
-		} else {
-			ty := xaeT18bInferSeq(alTail(cl), env, tpset, ctx)
-			acc := func() any { if (first == nil) { return ty }; return xaeT18bJoinDyn(first, ty, alAt(ctx, 0), tpset) }()
-			if (acc == nil) {
-				return nil
-			} else {
-				return xaeT18bInferCase(alTail(cls), env, tpset, ctx, acc)
+				return xaeT18bInferMatch(
+					alTail(cls),
+					env,
+					tpset,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
 			}
 		}
 	}
@@ -3524,24 +3497,19 @@ func xaeT18bInferCall(h string, args any, env any, tpset any, ctx any) any {
 	} else if (alEqual(h, "if") && (xaeProperListLenLoop(args, 0) == 3)) {
 		t1 := xaeT18bInferTy(alHead(alTail(args)), env, tpset, ctx)
 		t2 := xaeT18bInferTy(nth(2, args), env, tpset, ctx)
-		if ((!(t1 == nil)) && (nth(2, args) == nil)) {
+		if ((!(t1 == nil)) &&
+			(!(t2 == nil)) &&
+			alEqual(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2)))) {
+			return t1
+		} else if ((!(t1 == nil)) && (nth(2, args) == nil)) {
 			return []any{alSym("?"), t1}
 		} else if ((alHead(alTail(args)) == nil) && (!(t2 == nil))) {
 			return []any{alSym("?"), t2}
-		} else {
-			return xaeT18bJoinDyn(t1, t2, smap, tpset)
-		}
-	} else if (alEqual(h, "if") && (xaeProperListLenLoop(args, 0) == 2)) {
-		t1 := xaeT18bInferTy(alHead(alTail(args)), env, tpset, ctx)
-		if (!(xaeT18bDynTraitIn(t1, smap, tpset, 0) == nil)) {
-			return []any{alSym("?"), t1}
 		} else {
 			return nil
 		}
 	} else if alEqual(h, "cond") {
 		return xaeT18bInferCond(args, env, tpset, ctx, nil)
-	} else if (alEqual(h, "case") && pairp(args) && pairp(alTail(args))) {
-		return xaeT18bInferCase(alTail(args), env, tpset, ctx, nil)
 	} else if (alEqual(h, "match") && pairp(args) && pairp(alTail(args))) {
 		return xaeT18bInferMatch(alTail(args), env, tpset, ctx, nil)
 	} else if (alEqual(h, "car") ||

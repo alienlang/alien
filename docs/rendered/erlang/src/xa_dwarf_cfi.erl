@@ -1063,7 +1063,7 @@ xa_dwc_step_frame(St, Pk, A64) ->
             Sv
         );
         4 -> xa_dwc_st(
-            case ((Sp < 0) orelse (Sp < A)) of
+            case (Sp < A) of
                 true -> -1;
                 false -> al_wrap((Sp - A))
             end,

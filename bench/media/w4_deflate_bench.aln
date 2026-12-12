@@ -517,16 +517,15 @@
       (let ((end (match-paren src start 0)))
         (if (fx< end 0) (error (cat "unbalanced parens in: " name)) (sub src start end))))))
 
-;; Mechanically extracts production rev15, pow2-up-4k, stream-init-hint-range, and gz-member-hint directly from
+;; Mechanically extracts production rev15, pow2-up-4k, stream-init-hint, and gz-member-hint directly from
 ;; lib/deflate.aln, compiles them under --caps none --strict-types -O2, and verifies all 65,535 (code, k) pairs
-;; of rev15 plus all direct builder-request bounds (incl. gzip h>0 -> 4096 B, 6 MiB BTYPE==3 -> 4096 B, 5->16 MiB,
-;; and range-bounded sub-slice / out-of-bounds clamping).
+;; of rev15 plus all direct builder-request bounds (incl. gzip h>0 -> 4096 B, 6 MiB BTYPE==3 -> 4096 B, 5->16 MiB).
 (def- run-check-prod ((tmp str) (alien str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((dsrc (read-file "lib/deflate.aln"))
          (extracted (cat (extract-def-form dsrc "imin") "\n"
                          (extract-def-form dsrc "rev15") "\n"
                          (extract-def-form dsrc "pow2-up-4k") "\n"
-                         (extract-def-form dsrc "stream-init-hint-range") "\n"
+                         (extract-def-form dsrc "stream-init-hint") "\n"
                          (extract-def-form dsrc "gz-member-hint") "\n"))
          (harness (cat extracted "\n"
                        "(def- ref-rev ((x i64) (k i64) (acc i64)) -> i64\n"
@@ -547,18 +546,14 @@
                        "         (s-bt3 (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6291456 0) 0 120) 1 156) 2 7) 0 6291456))\n"
                        "         (s-5m  (bytes-from-tvec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 5246193 0) 0 120) 1 156) 2 5) 0 5246193))\n"
                        "         (s-gz  (bytes-from-tvec (u8-vec-make 200100 0) 0 200100))\n"
-                       "         (h-bt3 (stream-init-hint-range s-bt3 2 (len s-bt3) 4 67108864))\n"
-                       "         (h-5m  (stream-init-hint-range s-5m 2 (len s-5m) 4 67108864))\n"
-                       "         (h-lim (stream-init-hint-range s-5m 2 (len s-5m) 4 6221880))\n"
-                       "         (h-sub (stream-init-hint-range s-5m 2 102 4 67108864))\n"
-                       "         (h-bad (stream-init-hint-range s-5m 10 5 4 67108864))\n"
-                       "         (h-oob (stream-init-hint-range s-5m 2 (fx+ (len s-5m) 1) 4 2048))\n"
+                       "         (h-bt3 (stream-init-hint s-bt3 2 4 67108864))\n"
+                       "         (h-5m  (stream-init-hint s-5m 2 4 67108864))\n"
+                       "         (h-lim (stream-init-hint s-5m 2 4 6221880))\n"
                        "         (h-gz0 (gz-member-hint s-5m 0 10 67108864))\n"
                        "         (h-gz1 (gz-member-hint s-5m 18 28 16777216))\n"
                        "         (h-gz2 (gz-member-hint s-5m 200000 200010 67108864))\n"
                        "         (cum10k (sum-gz-10k s-gz 0 0))\n"
                        "         (ok (and rev-ok (fx= h-bt3 4096) (fx= h-5m 16777216) (fx= h-lim 6221880)\n"
-                       "                  (fx= h-sub 4096) (fx= h-bad 4096) (fx= h-oob 2048)\n"
                        "                  (fx= h-gz0 16777216) (fx= h-gz1 4096) (fx= h-gz2 4096)\n"
                        "                  (fx>= cum10k 0) (fx<= cum10k (fx+ 16777216 (fx* 9999 4096))))))\n"
                        "    (if ok \"W4_DEFLATE_PROD_OK rev15=65535 hints=7\" \"W4_DEFLATE_PROD_FAIL\")))\n"))

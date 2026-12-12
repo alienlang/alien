@@ -253,7 +253,7 @@ export function xaeT18LenvTpset(lenv: unknown): unknown {
 function xaeT18LeafTest(s: string, val: unknown): unknown {
   if ((al_equal(s, "i64") || al_equal(s, "fixnum"))) {
     return cons(sym("ok"), (numberp(val) ? ((!f64p(val)) ? xaeFix61p(val) : null) : null));
-  } else if ((al_equal(s, "int") || al_equal(s, "integer"))) {
+  } else if (al_equal(s, "int")) {
     return cons(sym("ok"), (numberp(val) && al_bool((!f64p(val)))));
   } else if ((al_equal(s, "num") || al_equal(s, "number"))) {
     return cons(sym("ok"), (numberp(val) || f64p(val)));
@@ -273,7 +273,7 @@ function xaeT18LeafTest(s: string, val: unknown): unknown {
     return cons(sym("ok"), (al_bool((val === null)) || pairp(val)));
   } else if (al_equal(s, "pair")) {
     return cons(sym("ok"), pairp(val));
-  } else if ((al_equal(s, "vec") || al_equal(s, "vector") || al_equal(s, "tuple"))) {
+  } else if ((al_equal(s, "vec") || al_equal(s, "vector"))) {
     return cons(sym("ok"), xaeVecp(val));
   } else if (al_equal(s, "pvec")) {
     return cons(sym("ok"), (al_truthy(xaePlainVecP(val)) ? pvecp(val) : null));
@@ -403,13 +403,8 @@ function xaeT18CompoundTypeTest(ty: unknown, rawTy: unknown, val: unknown, smap:
   const n = xaeProperListLenLoop(args, 0n);
   if ((n < 0n)) {
     return xaeRaise(("Match error: type pattern cannot test " + xaeFormatSexp(rawTy)));
-  } else if ((al_equal(hs, "quote") && (n === 1n))) {
-    const qv = head(args);
-    if ((symbolp(qv) && (!(qv === null)) && (!(al_eq(qv, true))) && (al_len(al_str(qv)) > 0n))) {
-      return al_eq(val, qv);
-    } else {
-      return xaeRaise(("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal"));
-    }
+  } else if ((al_equal(hs, "quote") && (n === 1n) && symbolp(head(args)) && (!(head(args) === null)))) {
+    return al_eq(val, head(args));
   } else if ((al_equal(hs, "?") && (n === 1n))) {
     return ((val === null) ? true : xaeT18TypeTestP(head(args), val, smap, tpset));
   } else if ((al_equal(hs, "or") && (n >= 1n))) {
@@ -531,13 +526,8 @@ function xaeT18ChkCompoundTy(ty: unknown, rawTy: unknown, nomP: unknown, refineP
   const n = xaeProperListLenLoop(args, 0n);
   if ((n < 0n)) {
     return xaeRaise(("Match error: type pattern cannot test " + xaeFormatSexp(rawTy)));
-  } else if ((al_equal(hs, "quote") && (n === 1n))) {
-    const qv = head(args);
-    if ((symbolp(qv) && (!(qv === null)) && (!(al_eq(qv, true))) && (al_len(al_str(qv)) > 0n))) {
-      return true;
-    } else {
-      return xaeRaise(("Type error: invalid quoted type '" + xaeFormatSexp(qv) + ", expected a symbol literal"));
-    }
+  } else if ((al_equal(hs, "quote") && (n === 1n) && symbolp(head(args)) && (!(head(args) === null)))) {
+    return true;
   } else if ((al_equal(hs, "?") && (n === 1n))) {
     return recChk(head(args));
   } else if ((al_equal(hs, "or") && (n >= 1n))) {
@@ -2181,17 +2171,6 @@ export function xaeT18bChkBiOpaque(h: string, args: unknown, env: unknown, tpset
     al_equal(h, "hash") ||
     al_equal(h, "vec->list") ||
     al_equal(h, "vec-slice") ||
-    al_equal(h, "vec-sub") ||
-    al_equal(h, "vec-append") ||
-    al_equal(h, "vec-take") ||
-    al_equal(h, "vec-drop") ||
-    al_equal(h, "vec-tail") ||
-    al_equal(h, "vec-copy") ||
-    al_equal(h, "vec-concat") ||
-    al_equal(h, "pvec-ref") ||
-    al_equal(h, "pvec-get") ||
-    al_equal(h, "pvec-get-or") ||
-    al_equal(h, "pvec-len") ||
     al_equal(h, "slice") ||
     al_equal(h, "sub") ||
     al_equal(h, "car") ||
@@ -2215,20 +2194,6 @@ export function xaeT18bChkBiOpaque(h: string, args: unknown, env: unknown, tpset
     al_equal(h, "vec-set") ||
     al_equal(h, "vec-get-or"))) {
     return xaeT18bChkOpaqueArgs(args, 0n, 2n, env, tpset, ctx);
-  } else if ((al_equal(h, "vec-push") || al_equal(h, "pvec-push") || al_equal(h, "pvec-set"))) {
-    return xaeT18bChkOpaqueArgs(args, 0n, 1n, env, tpset, ctx);
-  } else if (al_equal(h, "pmap-vec")) {
-    if ((pairp(args) && pairp(tail(args)))) {
-      return xaeT18bChkOpaqueArgs(tail(args), 0n, 1n, env, tpset, ctx);
-    } else {
-      return true;
-    }
-  } else if (al_equal(h, "pfold")) {
-    if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))) && pairp(tail(tail(tail(args)))))) {
-      return xaeT18bChkOpaqueArgs(tail(tail(tail(args))), 0n, 1n, env, tpset, ctx);
-    } else {
-      return true;
-    }
   } else if (al_equal(h, "map")) {
     return xaeT18bChkOpaqueKeys(args, env, tpset, ctx);
   } else {

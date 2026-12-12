@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2593,28 +2593,6 @@ def xa_air_dp_vec_kind_p(fs):
     else:
         return xa_air_dp_vec_kind_p(tail(fs))
 
-# True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
-# local
-def xa_air_dp_packed_vec_kind_p(fs):
-    if (fs is None):
-        return None
-    elif (pairp(head(fs)) and
-        al_equal(str(head(head(fs))), "kind") and
-        pairp(tail(head(fs))) and
-        al_truthy((
-            lambda k:
-                (
-                    al_equal(k, "i64-vec") or
-                    (
-                        al_equal(k, "i32-vec") or
-                        (al_equal(k, "f64-vec") or (al_equal(k, "f32-vec") or al_equal(k, "u8-vec")))
-                    )
-                )
-        )(str(nth(1, head(fs)))))):
-        return True
-    else:
-        return xa_air_dp_packed_vec_kind_p(tail(fs))
-
 # Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 def xa_air_opt_kb_low_step(m, step: int):
     if ((step >= 65536) or (not al_num_eq((m % al_wrap((step * 2))), 0))):
@@ -2641,9 +2619,8 @@ def xa_air_opt_kb_align_hi(hi, step):
         return (hi - (hi % step))
 
 # Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-# CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
-# regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_m0):
+# and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
+def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0):
     if (not (al_truthy(one) and al_equal(dty, "i64") and (facts is None) and (attrs is None))):
         return None
     elif (al_equal(op, "l.load") and
@@ -2655,26 +2632,12 @@ def xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, ptr_m, add_
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) and
         al_num_eq(xa_air_v_op_arg1(nth(2, args)), 3)):
-        vn = xa_air_v_op_arg1(nth(1, args))
-        rv = (
-            lambda r:
-                (vn if (r is None) else r)
-        )((ptr_m.get(("ref:" + vn)) if (al_len(ptr_m) > 0) else None))
-        fs = xa_air_v_val_facts(vn, valtbl)
-        vk = xa_air_dp_vec_kind_p(fs)
-        k = (xa_air_dp_len_is_fact(fs) if al_truthy(vk) else None)
-        if (not (k is None)):
-            return cons(sym("imm"), k)
-        elif (al_truthy(xa_air_dp_packed_vec_kind_p(fs)) or
-            ((al_len(ptr_m) > 0) and ((("s104:" + vn) in ptr_m) or (("s104:" + rv) in ptr_m)))):
-            ck = ("vl:" + rv)
-            hit = add_m0.get(ck)
-            if (hit is None):
-                return cons(sym("rec"), ck)
-            else:
-                return cons(sym("hit"), hit)
-        else:
+        fs = xa_air_v_val_facts(xa_air_v_op_arg1(nth(1, args)), valtbl)
+        k = (xa_air_dp_len_is_fact(fs) if al_truthy(xa_air_dp_vec_kind_p(fs)) else None)
+        if (k is None):
             return None
+        else:
+            return cons(sym("imm"), k)
     elif (al_equal(op, "l.val.bits") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
         vn = xa_air_v_op_arg1(head(args))
         fs = xa_air_v_val_facts(vn, valtbl)
@@ -4593,7 +4556,7 @@ def xa_air_ipa2_soundness_st_p():
         if ((not (lcal is None)) and pairp(xa_air_fn_params(lcal)))
         else None
     )
-    dp_keep = al_bool((xa_air_opt_dp_fast_sub(True, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3]], [["len-of", "v"]], None, {}, {}, {}) is None))
+    dp_keep = al_bool((xa_air_opt_dp_fast_sub(True, "l.load", "i64", [[sym("imm-type"), "i64"], [sym("var"), "v"], [sym("imm-i"), 3]], [["len-of", "v"]], None, {}, {}) is None))
     kb_ovf = al_bool((xa_air_opt_kb_mk(None, 0, -8, 9223372036854775804, None) is None))
     return (
         (

@@ -614,10 +614,9 @@
           (read-u8-loop b off (fx+ i 1) n mx (u8-vec-set v i x))))))
 
   (def ag-read-u8-vec-chk ((b str) (off i64) (n i64) (mx i64)) -> u8-vec
-    (let ((blen (len b)))
-      (if (or (fx< off 0) (fx< n 0) (fx> off blen) (fx> n (fx- blen off)))
-        (u8-vec-make 0 0)
-        (read-u8-loop b off 0 n mx (u8-vec-make n 0)))))
+    (if (or (fx< off 0) (fx< n 0) (fx> (fx+ off n) (len b)))
+      (u8-vec-make 0 0)
+      (read-u8-loop b off 0 n mx (u8-vec-make n 0))))
 
   (def- read-f64-loop ((b str) (off i64) (i i64) (n i64) (lo f64) (hi f64) (v f64-vec)) -> f64-vec
     (if (fx>= i n) v
@@ -628,10 +627,9 @@
           (read-f64-loop b off (fx+ i 1) n lo hi (f64-vec-set v i x))))))
 
   (def ag-read-f64-vec-chk ((b str) (off i64) (n i64) (cap i64) (lo f64) (hi f64)) -> f64-vec
-    (let ((blen (len b)))
-      (if (or (fx< off 0) (fx< n 0) (fx< cap n) (fx> off blen) (fx> n (fxshr (fx- blen off) 3)))
-        (f64-vec-make 0 0.0)
-        (read-f64-loop b off 0 n lo hi (f64-vec-make cap 0.0)))))
+    (if (or (fx< off 0) (fx< n 0) (fx< cap n) (fx> (fx+ off (fx* n 8)) (len b)))
+      (f64-vec-make 0 0.0)
+      (read-f64-loop b off 0 n lo hi (f64-vec-make cap 0.0))))
 
   (def ag-pack-u8-vec ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (ag-pack-u8-vec (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))

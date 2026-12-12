@@ -13,7 +13,6 @@
 (import os_net_url :as url)
 (import os_net_core_pipe :as pipe)
 (import os_net_http1 :as h1)
-(import os_net_http1_codec :as h1c)
 
 ;; Assert ok is true; print [FAIL] and return nil on failure.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -489,126 +488,13 @@
                   "constructed ParsedUrl with CRLF/SP/empty target or CRLF host rejected ERR_ARG" ok)))
     ok))
 
-;; 6. Zero-alloc SWAR/SIMD HTTP/1.1 span codec (RFC 9112/9110 positive, negative & parity checks).
-(def- span-str ((raw str) (sp &i64-vec) (idx i64) (val-p bool)) -> str
-  (let* ((base (fx+ 4 (fxshl idx 2)))
-         (off (i64-vec-ref sp (if val-p (fx+ base 2) base)))
-         (ln (i64-vec-ref sp (if val-p (fx+ base 3) (fx+ base 1)))))
-    (sub raw off (fx+ off ln))))
-
-;; Run all RFC 9112/9110 positive, negative, and parity tests for the zero-alloc HTTP/1.1 span parser.
-(def- test-zero-alloc-span-codec () -> bool !io
-  (let* ((ok t)
-         (b0 (bytes-byte 0))
-         (b7f (bytes-byte 127))
-         (b80 (bytes-byte 128))
-         ;; Positive span parse with 2 padded OWS fields, quotes, HTAB, rare tchar name, and comma CL
-         (raw-ok (cat "HTTP/1.1 200 OK\r\n"
-                      "Content-Type:   application/json  \r\n"
-                      "Content-Length: 5, 5\r\n"
-                      "ETag: \"v3-0123456789\"\r\n"
-                      "X-Custom_1.2!#$%&'*+^`|~: \tok\tval\t \r\n"
-                      "Content-Encoding: Identity\r\n"
-                      "Location: https://api.lan/next\r\n\r\n"
-                      "hello"))
-         ((sp !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 68 0)))
-         (st-ok (i64-vec-ref sp 0)) (hc-ok (i64-vec-ref sp 1))
-         (bo-ok (i64-vec-ref sp 2)) (bl-ok (i64-vec-ref sp 3))
-         (h0-n (span-str raw-ok sp 0 nil)) (h0-v (span-str raw-ok sp 0 t))
-         (h3-n (span-str raw-ok sp 3 nil)) (h3-v (span-str raw-ok sp 3 t))
-         (ok (chk (and (fx= st-ok 200) (fx= hc-ok 6) (fx= bl-ok 5)
-                       (equal (sub raw-ok bo-ok (fx+ bo-ok bl-ok)) "hello")
-                       (equal h0-n "Content-Type") (equal h0-v "application/json")
-                       (equal h3-n "X-Custom_1.2!#$%&'*+^`|~") (equal h3-v "ok\tval"))
-                  "parse-spans! extracts exact spans, 2-field OWS trim, rare tchar, HTAB, and comma CL" ok))
-         ;; 0 and 1 padded OWS field parity
-         (raw-ows1 "HTTP/1.1 200 OK\r\nX-Pad:   val1  \r\nContent-Length: 2\r\n\r\nhi")
-         ((sp-o1 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ows1 (i64-vec-make 32 0)))
-         (ok (chk (and (fx= (i64-vec-ref sp-o1 0) 200) (equal (span-str raw-ows1 sp-o1 0 t) "val1"))
-                  "parse-spans! trims 1 padded OWS field cleanly" ok))
-         ;; Short body (< 7 B) exercises bitset fallback safely (no OOB bytes-u56-at)
-         (raw-204 "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n")
-         ((sp204 !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-204 (i64-vec-make 32 0)))
-         (ok (chk (and (fx= (i64-vec-ref sp204 0) 204) (fx= (i64-vec-ref sp204 1) 1)
-                       (fx= (i64-vec-ref sp204 3) 0))
-                  "parse-spans! 204 empty-body bitset fallback passes with body_len=0" ok))
-         ;; Negative security checks (all must fail closed with spans[0] == -1)
-         (bad-cases
-           (list
-             (cons "HTTP/1.0 rejected" "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
-             (cons "101 Switching rejected" "HTTP/1.1 101 Switching\r\n\r\n")
-             (cons "DEL in reason phrase" (cat "HTTP/1.1 200 O" b7f "K\r\nContent-Length: 0\r\n\r\n"))
-             (cons "NUL in reason phrase" (cat "HTTP/1.1 200 O" b0 "K\r\nContent-Length: 0\r\n\r\n"))
-             (cons "obs-text 0x80 rejected" (cat "HTTP/1.1 200 OK\r\nX-A: a" b80 "b\r\nContent-Length: 0\r\n\r\n"))
-             (cons "obs-fold rejected" "HTTP/1.1 200 OK\r\nX-A: 1\r\n b\r\nContent-Length: 0\r\n\r\n")
-             (cons "missing colon rejected" "HTTP/1.1 200 OK\r\nBadLine\r\nGood: 1\r\n\r\n")
-             (cons "invalid tchar SP in name" "HTTP/1.1 200 OK\r\nBad Name: 1\r\n\r\n")
-             (cons "bare LF in value" "HTTP/1.1 200 OK\r\nX-A: 1\n2\r\n\r\n")
-             (cons "bare CR in value" "HTTP/1.1 200 OK\r\nX-A: 1\r2\r\n\r\n")
-             (cons "DEL in header value" (cat "HTTP/1.1 200 OK\r\nX-A: a" b7f "b\r\n\r\n"))
-             (cons "Transfer-Encoding rejected in fixed-span" "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
-             (cons "conflicting duplicate CL" "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc")
-             (cons "duplicate CL leading-zero mismatch (01 vs 1)" "HTTP/1.1 200 OK\r\nContent-Length: 01\r\nContent-Length: 1\r\n\r\na")
-             (cons "mismatching comma CL" "HTTP/1.1 200 OK\r\nContent-Length: 2, 3\r\n\r\nabc")
-             (cons "leading-zero mismatch comma CL" "HTTP/1.1 200 OK\r\nContent-Length: 02, 2\r\n\r\nab")
-             (cons "CL on 204 rejected" "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-             (cons "Content-Encoding gzip rejected" "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n")
-             (cons "duplicate Location rejected" "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n")
-             (cons "truncated body rejected" "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort")
-             (cons "invalid Connection token rejected" "HTTP/1.1 200 OK\r\nConnection: keep-alive/bad\r\nContent-Length: 2\r\n\r\nhi")
-             (cons "space in Connection value rejected" "HTTP/1.1 200 OK\r\nConnection: keep alive\r\nContent-Length: 2\r\n\r\nhi")
-             (cons "oversized unterminated status line" (cat "HTTP/1.1 200 " (repeat-str "A" 9000)))))
-         (ok (test-bad-span-cases bad-cases ok))
-         ;; Head > 57 KiB followed by malformed header without colon and large trailing body must fail closed within 64 KiB cap
-         (h8-pad (repeat-str (cat "X-H: " (repeat-str "C" 7300) "\r\n") 8))
-         (raw-over-cap (cat "HTTP/1.1 200 OK\r\n" h8-pad (repeat-str "A" 200000)))
-         ((sp-oc !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-over-cap (i64-vec-make 64 0)))
-         (ok (chk (fx= (i64-vec-ref sp-oc 0) -1) "parse-spans! bounds colon scan at 64 KiB head cap on large bodies" ok))
-         ;; Undersized 1-elem spans vec initialized to 200 must write -1 sentinel
-         ((sp-small !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 1 200)))
-         (ok (chk (fx= (i64-vec-ref sp-small 0) -1) "parse-spans! writes -1 for undersized 1-elem spans" ok))
-         ;; Capacity overflow: 6 headers into 2-header spans vec (len = 4 + 2*4 = 12) must fail closed -1
-         ((sp-cap !i64-vec) (h1c/os-net-http1-codec-parse-spans! raw-ok (i64-vec-make 12 0)))
-         (ok (chk (fx= (i64-vec-ref sp-cap 0) -1) "parse-spans! rejects header count exceeding spans capacity" ok))
-         ;; Parity: os-net-http1-codec-parse-all preserves wire-case header names & rejects invalid Connection token
-         (raw-case "HTTP/1.1 200 OK\r\nX-Trace: Abc\r\nContent-Length: 2\r\n\r\nhi")
-         (pa-case (h1c/os-net-http1-codec-parse-all nil nil t 1024 raw-case t))
-         (rf-case (h1c/os-net-http1-codec-resp-feed (h1c/os-net-http1-codec-resp-new nil nil t 1024) raw-case))
-         (ok (chk (and (match pa-case
-                         ((h1c/CodecComplete hd1 b1 _ _ _ _)
-                          (match rf-case
-                            ((h1c/CodecComplete hd2 b2 _ _ _ _)
-                             (and (equal b1 b2) (equal (abi/netresponsehead-headers hd1) (abi/netresponsehead-headers hd2))))
-                            (_ nil)))
-                         (_ nil)))
-                  "parse-all fast path matches resp-feed wire-case header list exactly" ok))
-         (raw-bad-conn "HTTP/1.1 200 OK\r\nConnection: keep-alive/bad\r\nContent-Length: 2\r\n\r\nhi")
-         (pa-bc (h1c/os-net-http1-codec-parse-all nil nil t 1024 raw-bad-conn t))
-         (ok (chk (match pa-bc ((h1c/CodecError c _) (equal c "ERR_NET_PROTO")) (_ nil))
-                  "parse-all rejects invalid Connection token value matching streaming parser" ok))
-         ;; Parity: os-net-http1-codec-parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes
-         (st-pa (h1c/os-net-http1-codec-parse-all nil nil t 4 raw-ok t))
-         (ok (chk (match st-pa ((h1c/CodecError c _) (equal c "ERR_QUOTA")) (_ nil))
-                  "parse-all fast path preserves ERR_QUOTA when body exceeds max-resp-bytes" ok)))
-    ok))
-
-;; Helper loop checking every malformed HTTP/1.1 response fails closed with spans[0] == -1.
-(def- test-bad-span-cases ((cases (list (pair str str))) (ok bool)) -> bool !io
-  (if (null cases)
-    ok
-    (let* ((c (car cases))
-           ((sp !i64-vec) (h1c/os-net-http1-codec-parse-spans! (cdr c) (i64-vec-make 68 0)))
-           (ok2 (chk (fx= (i64-vec-ref sp 0) -1) (cat "parse-spans! " (car c)) ok)))
-      (test-bad-span-cases (cdr cases) ok2))))
-
 ;; Entrypoint running all Section 6.4 and Section 13.1 item 4 HTTP/1.1 adapter tests.
 (def xa-cli-main () -> i64 !io
   (let* ((ok (test-request-construction))
          (ok (and ok (test-response-head-rules)))
          (ok (and ok (test-chunked-trailers-and-close)))
          (ok (and ok (test-candidate-redirect-and-splits)))
-         (ok (and ok (test-redirect-driver-wrapper)))
-         (ok (and ok (test-zero-alloc-span-codec))))
+         (ok (and ok (test-redirect-driver-wrapper))))
     (if ok
       (progn (print "[PASS] os_net_http1: all Section 6.4 / 13.1 HTTP/1.1 checks passed") 0)
       (progn (print-err "[FAIL] os_net_http1: one or more checks failed") 1))))

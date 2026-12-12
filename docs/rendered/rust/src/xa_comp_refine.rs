@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2126,27 +2126,6 @@ pub fn xa_ref_rw_def(f: Val, rtab: Val, tnames: Val) -> Val {
     cons(head(f), cons(hdr, cons(nps, nrest)))
 }
 
-/// Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
-/// nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
-pub fn xa_ref_promote_fields(fs: Val, tnames: Val, tpset: Val, acc: Val) -> Val {
-    if fs.is_none() {
-        reverse(acc)
-    } else if (!pairp(fs)) {
-        xa_rev_prepend(acc, fs)
-    } else {
-        let sp = head(fs);
-        let bare = (symbolp(sp) && ((!sp.is_none()) && (!(al_eq(sp, true)))));
-        if bare.is_none() {
-            xa_ref_promote_fields(tail(fs), tnames, tpset, cons(sp, acc))
-        } else {
-            let fnm = xa_ref_low(sp);
-            let ar = xa_sb_get_val(fnm, tnames);
-            let prom = (if numberp(ar) { (ar == 0) } else { (if ((!(xa_sb_has_p(fnm, tpset)).is_none()) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) });
-            xa_ref_promote_fields(tail(fs), tnames, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
-        }
-    }
-}
-
 /// Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 /// predicate the generated constructor, updater and accessor read. The old grouped field list
 /// `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -2155,12 +2134,11 @@ pub fn xa_ref_rw_struct(f: Val, rtab: Val, tnames: Val) -> Val {
     let hdr = nth(1, f);
     let tpset = xa_ref_hdr_tpset(hdr);
     let ctx = concat("struct ", nth(0, xa_parse_type_hdr(hdr, "Struct error")));
-    let fs0 = if al_truthy(&(xa_ref_struct_grouped_p(f, tnames, tpset))) {
+    let fs = if al_truthy(&(xa_ref_struct_grouped_p(f, tnames, tpset))) {
         nth(2, f)
     } else {
         tail(tail(f))
     };
-    let fs = xa_ref_promote_fields(fs0, tnames, tpset, None);
     let _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx);
     cons(head(f), cons(hdr, xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, None)))
 }
@@ -2219,9 +2197,8 @@ pub fn xa_ref_rw_variant(v: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -
     if pairp(v).is_none() {
         v
     } else {
-        let fs = xa_ref_promote_fields(tail(v), tnames, tpset, None);
-        let _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx);
-        cons(head(v), xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, None))
+        let _hy = xa_ref_hy_chk_fields(tail(v), rtab, tnames, tpset, ctx);
+        cons(head(v), xa_ref_rw_binders(tail(v), rtab, tnames, tpset, ctx, None))
     }
 }
 

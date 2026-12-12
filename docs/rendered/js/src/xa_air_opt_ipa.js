@@ -4063,14 +4063,13 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
     al_eq(xaAirVOpTag(head(tail(args))), sym("var")) &&
     al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")))) {
     const v = xaAirVOpArg1(head(tail(args)));
-    const rv = xaAirOptDpRefGet(v, ptrM);
     const off = xaAirVOpArg1(nth(2n, args));
     if ((!(al_truthy(xaAirVTypeIsP(xaAirVValType(v, valtbl), "val"))))) {
       return null;
     } else if (al_equal(off, -5n)) {
-      return cons(mapPut(ptrM, ("hdr:" + d0), rv), srng);
+      return cons(mapPut(ptrM, ("hdr:" + d0), v), srng);
     } else if ((al_equal(off, 3n) &&
-      (((al_len(ptrM) > 0n) && (ptrM.has(("s104:" + v)) || ptrM.has(("s104:" + rv)))) ||
+      (((al_len(ptrM) > 0n) && ptrM.has(("s104:" + v))) ||
         al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl))))) {
       return cons(ptrM, mapPut(srng, d0, cons(0n, 1152921504606846975n)));
     } else if ((al_equal(off, 6n) && al_truthy(xaAirOptLSrLenLoadFit61P(args, valtbl)))) {
@@ -4103,7 +4102,7 @@ function xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM, srng) {
   }
 }
 
-/** Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag. */
+/** Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds. */
 function xaAirOptDpSub104Edge(cinfo, ptrM) {
   if (((al_len(ptrM) === 0n) || (!pairp(cinfo)))) {
     return ptrM;
@@ -4112,11 +4111,7 @@ function xaAirOptDpSub104Edge(cinfo, ptrM) {
     const b = nth(2n, cinfo);
     const ta = xaAirVOpTag(a);
     const tb = xaAirVOpTag(b);
-    const sn = ((al_eq(ta, sym("var")) &&
-      al_eq(tb, sym("imm-i")) &&
-      al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(b)))) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) &&
-      al_eq(ta, sym("imm-i")) &&
-      al_truthy(xaAirOptDpVecSubtagP(xaAirVOpArg1(a)))) ? xaAirVOpArg1(b) : null));
+    const sn = ((al_eq(ta, sym("var")) && al_eq(tb, sym("imm-i")) && al_equal(xaAirVOpArg1(b), 104n)) ? xaAirVOpArg1(a) : ((al_eq(tb, sym("var")) && al_eq(ta, sym("imm-i")) && al_equal(xaAirVOpArg1(a), 104n)) ? xaAirVOpArg1(b) : null));
     const v = ((sn === null) ? null : (ptrM.get(("sub:" + sn)) ?? null));
     if ((v === null)) {
       return ptrM;
@@ -4210,6 +4205,7 @@ function xaBeX64OvfCollectDefs(xs, defs) {
 }
 
 /** True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input. */
+// local
 function xaBeX64R11ExtClobberP(tgt, defs) {
   return (
     stringp(tgt) &&
@@ -4742,7 +4738,7 @@ function xaBeX64TcOvfFindSlots(xs, refLbls, wrCnt, badSlot, regM, slotM) {
 
 /** Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`. */
 // local
-function xaBeX64TcOvfRewrite(xs, slotM, lblM, defs, acc) {
+function xaBeX64TcOvfRewrite(xs, slotM, defs, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else {
@@ -4763,15 +4759,14 @@ function xaBeX64TcOvfRewrite(xs, slotM, lblM, defs, acc) {
           )
         );
       })()) &&
-      (al_truthy(xaBeX64R11DeadAtP(tail(r1), defs)) ||
-        al_truthy(xaBeX64R11DeadCfgP(tail(r1), lblM, defs))))) {
-      return xaBeX64TcOvfRewrite(tail(r1), slotM, lblM, defs, acc);
+      al_truthy(xaBeX64R11DeadAtP(tail(r1), defs)))) {
+      return xaBeX64TcOvfRewrite(tail(r1), slotM, defs, acc);
     } else if (((op === 3n) && (nth(1n, ins) === 5n) && slotM.has(nth(2n, ins)))) {
-      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, acc);
+      return xaBeX64TcOvfRewrite(r1, slotM, defs, acc);
     } else if (((op === 2n) && (nth(2n, ins) === 5n) && slotM.has(nth(3n, ins)))) {
-      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, cons([70n, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)], acc));
+      return xaBeX64TcOvfRewrite(r1, slotM, defs, cons([70n, nth(1n, ins), (slotM.get(nth(3n, ins)) ?? null)], acc));
     } else {
-      return xaBeX64TcOvfRewrite(r1, slotM, lblM, defs, cons(ins, acc));
+      return xaBeX64TcOvfRewrite(r1, slotM, defs, cons(ins, acc));
     }
   }
 }
@@ -4794,7 +4789,7 @@ function xaBeX64TcOvfLeafFwd(ir) {
         if ((al_len(slotM) === 0n)) {
           return ir;
         } else {
-          return xaBeX64TcOvfRewrite(ir, slotM, xaBeX64TcOvfLblTails(ir), defs, null);
+          return xaBeX64TcOvfRewrite(ir, slotM, defs, null);
         }
       }
     }

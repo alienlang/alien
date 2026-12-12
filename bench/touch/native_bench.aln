@@ -48,8 +48,17 @@
            (pad-t i64) (pad-r i64) (pad-b i64) (pad-l i64) (gap i64)
            (grow i64) (shr i64) (basis i64) (align i64) (just i64) (self i64))
   -> ui/Style
-  (ui/make-style w h min-w min-h max-w max-h grow shr basis gap
-                 pad-t pad-r pad-b pad-l align just self))
+  (let* ((s0 (ui/default-style))
+         (s1 (ui/style-with-size s0 w h))
+         (s2 (ui/style-with-min s1 min-w min-h))
+         (s3 (ui/style-with-max s2 max-w max-h))
+         (s4 (ui/style-with-pad s3 pad-t pad-r pad-b pad-l))
+         (s5 (ui/style-with-gap s4 gap))
+         (s6 (ui/style-with-flex s5 grow shr basis))
+         (s7 (ui/style-with-align s6 align))
+         (s8 (ui/style-with-justify s7 just))
+         (s9 (ui/style-with-align-self s8 self)))
+    s9))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared State ADT (one payload integer carrying "tick" / "total" / etc.).

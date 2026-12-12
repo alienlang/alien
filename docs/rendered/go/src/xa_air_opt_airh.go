@@ -2324,10 +2324,7 @@ func xaAirOptHCfoldInsts(insts any, i any, n any, cvalM any, cb1M any, acc any, 
 			)
 		} else if (alEqual(opstr, "h.refine") && stringp(d0) && pairp(args)) {
 			cv := xaAirOptHResolveCval(alHead(args), cvalM)
-			if (pairp(cv) &&
-				alEq(alHead(cv), alSym("fix")) &&
-				(attrs == nil) &&
-				alTruthy(xaAirOptHRefinePrefixOkP(insts, alWrap((i + 1)), n, alPut(cvalM, d0, cv)))) {
+			if (pairp(cv) && alEq(alHead(cv), alSym("fix")) && (attrs == nil)) {
 				return xaAirOptHCfoldInsts(
 					insts,
 					alWrap((i + 1)),
@@ -3217,15 +3214,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		} else if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
 			(nb >= 2) &&
 			(nrets <= 4) &&
-			alTruthy(func() any {
-				if alTruthy(compactP) {
-					return (nb <= 3)
-				} else if alTruthy(pureP) {
-					return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }())
-				} else {
-					return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }())
-				}
-			}())) {
+			alTruthy(func() any { if alTruthy(compactP) { return (nb <= 3) }; return func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }() }())) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(

@@ -841,7 +841,7 @@ function xaBeA64RtFixedArity1(rtName) {
 }
 
 /**
- * Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
+ * Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
  * respect the function size cap; it also holds the original fallback.
  */
 // local
@@ -863,6 +863,7 @@ function xaBeA64RtFixedArity1G2(rtName) {
       } else if ((al_equal(rtName, "rt_b_bytes_i64_at") ||
         al_equal(rtName, "rt_b_bytes_u32_at") ||
         al_equal(rtName, "rt_b_bytes_u64_at") ||
+        al_equal(rtName, "rt_b_bytes_find_non_ascii") ||
         al_equal(rtName, "rt_b_char_code_at") ||
         al_equal(rtName, "rt_b_f32_vec_make") ||
         al_equal(rtName, "rt_b_i32_vec_make") ||
@@ -993,14 +994,6 @@ function xaBeA64RtFixedArity1G2(rtName) {
     case 24n:
     {
       if (al_equal(rtName, "rt_arena_unwind_to_depth")) {
-        return 2n;
-      } else {
-        return -1n;
-      }
-    }
-    case 25n:
-    {
-      if (al_equal(rtName, "rt_b_bytes_find_non_ascii")) {
         return 2n;
       } else {
         return -1n;

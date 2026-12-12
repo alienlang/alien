@@ -199,48 +199,35 @@
           ix
           (find-index-for-col (cdr idxs) col-name need-ord)))))
 
-  ;; Combine two already-simplified predicates in O(1) without re-traversing subtrees.
-  (def- and-pred ((a PredExpr) (b PredExpr)) -> PredExpr
-    (match a
-      (PredTrue b)
-      (_ (match b (PredTrue a) (_ (PredAnd a b))))))
-
-  ;; Choose the lowest-cost physical access path (PK seek > hash seek > ordered range > seq scan),
-  ;; bounded by sql-max-depth so deep PredAnd trees stay Wasm32 stack-safe and linear-time.
-  (def- pick-access-plan-at ((sc dbt/TableSchema) (p PredExpr) (depth i64)) -> (pair RelPlan PredExpr)
+  ;; Choose the lowest-cost physical access path (PK seek > hash seek > ordered range > seq scan).
+  (def- pick-access-plan ((sc dbt/TableSchema) (p PredExpr)) -> (pair RelPlan PredExpr)
     (let ((tname (dbt/tableschema-name sc))
           (pk (dbt/tableschema-pk-col sc))
           (idxs (dbt/tableschema-indexes sc)))
-      (if (fx>= depth (sql-max-depth))
-        (cons (PlanSeqScan tname) p)
-        (match p
-          ((PredEq col val)
-            (if (equal col pk)
-              (cons (PlanPkSeek tname val) (PredTrue))
-              (let ((ix (find-index-for-col idxs col nil)))
-                (cond
-                  ((null ix) (cons (PlanSeqScan tname) p))
-                  ((dbt/indexdef-ordered ix)
-                   (cons (PlanOrdRange tname (dbt/indexdef-name ix) col val val) (PredTrue)))
-                  (t
-                   (cons (PlanHashSeek tname (dbt/indexdef-name ix) col val) (PredTrue)))))))
-          ((PredBetween col lo hi)
-           (let ((ix (find-index-for-col idxs col t)))
-             (if (null ix)
-               (cons (PlanSeqScan tname) p)
-               (cons (PlanOrdRange tname (dbt/indexdef-name ix) col lo hi) (PredTrue)))))
-          ((PredAnd lhs rhs)
-           (let ((lp (pick-access-plan-at sc lhs (fx+ depth 1))))
-             (match (car lp)
-               ((PlanSeqScan _)
-                (let ((rp (pick-access-plan-at sc rhs (fx+ depth 1))))
-                  (cons (car rp) (and-pred lhs (cdr rp)))))
-               (_ (cons (car lp) (and-pred (cdr lp) rhs))))))
-          (_ (cons (PlanSeqScan tname) p))))))
-
-  ;; Choose the lowest-cost physical access path starting at depth 0.
-  (def- pick-access-plan ((sc dbt/TableSchema) (p PredExpr)) -> (pair RelPlan PredExpr)
-    (pick-access-plan-at sc p 0))
+      (match p
+        ((PredEq col val)
+          (if (equal col pk)
+            (cons (PlanPkSeek tname val) (PredTrue))
+            (let ((ix (find-index-for-col idxs col nil)))
+              (cond
+                ((null ix) (cons (PlanSeqScan tname) p))
+                ((dbt/indexdef-ordered ix)
+                 (cons (PlanOrdRange tname (dbt/indexdef-name ix) col val val) (PredTrue)))
+                (t
+                 (cons (PlanHashSeek tname (dbt/indexdef-name ix) col val) (PredTrue)))))))
+        ((PredBetween col lo hi)
+         (let ((ix (find-index-for-col idxs col t)))
+           (if (null ix)
+             (cons (PlanSeqScan tname) p)
+             (cons (PlanOrdRange tname (dbt/indexdef-name ix) col lo hi) (PredTrue)))))
+        ((PredAnd lhs rhs)
+         (let ((lp (pick-access-plan sc lhs)))
+           (match (car lp)
+             ((PlanSeqScan _)
+              (let ((rp (pick-access-plan sc rhs)))
+                (cons (car rp) (simplify-pred (PredAnd lhs (cdr rp))))))
+             (_ (cons (car lp) (simplify-pred (PredAnd (cdr lp) rhs)))))))
+        (_ (cons (PlanSeqScan tname) p)))))
 
   ;; Compile a QueryAst against its TableSchema into an optimized physical RelPlan (Agg BEFORE Sort/Limit).
   (def opt-query-plan ((sc dbt/TableSchema) (q QueryAst)) -> RelPlan

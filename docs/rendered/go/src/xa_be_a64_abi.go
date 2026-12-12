@@ -717,7 +717,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 	}
 }
 
-// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
+// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 // respect the function size cap; it also holds the original fallback.
 // local
 func xaBeA64RtFixedArity1G2(rtName any) any {
@@ -738,6 +738,7 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 		} else if (alEqual(rtName, "rt_b_bytes_i64_at") ||
 			alEqual(rtName, "rt_b_bytes_u32_at") ||
 			alEqual(rtName, "rt_b_bytes_u64_at") ||
+			alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
 			alEqual(rtName, "rt_b_char_code_at") ||
 			alEqual(rtName, "rt_b_f32_vec_make") ||
 			alEqual(rtName, "rt_b_i32_vec_make") ||
@@ -854,12 +855,6 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 		}
 	case 24:
 		if alEqual(rtName, "rt_arena_unwind_to_depth") {
-			return 2
-		} else {
-			return -1
-		}
-	case 25:
-		if alEqual(rtName, "rt_b_bytes_find_non_ascii") {
 			return 2
 		} else {
 			return -1

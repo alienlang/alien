@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 108 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_dw_rels_check/2, xa_obj_coff_emit_dbg/3, xa_be_leaf_has_f64_p/1, xa_be_leaf_count_regs/3, xa_be_leaf_op_var_p/1, xa_be_leaf_op_immi_p/2, xa_be_leaf_op_ty_p/2, xa_be_leaf_ub_resolve/3, xa_be_leaf_ub_op_ok_p/1, xa_be_leaf_ub_chk_ssa/6, xa_be_leaf_ub_chk_insts/4, xa_be_leaf_ub_seed/5, xa_be_leaf_ub_var_imm/2, xa_be_leaf_ub_scan_inst/3, xa_be_leaf_ub_scan_insts/5, xa_be_leaf_ub_scan_blks/7, xa_be_leaf_ub_allocs_ok_p/2, xa_be_leaf_ub_edges/8, xa_be_leaf_ub_bparams/5, xa_be_leaf_ub_bparam_collect/4, xa_be_leaf_ub_rw_op/4, xa_be_leaf_ub_rw_ops/4, xa_be_leaf_ub_rw_eargs/6, xa_be_leaf_ub_rw_bref/5, xa_be_leaf_ub_rw_term/6, xa_be_leaf_ub_rw_params/3, xa_be_leaf_ub_rw_insts/9, xa_be_leaf_ub_rw_blks/15, xa_be_leaf_ub_params_match_p/2, xa_be_leaf_ub_params_ffi_ok_p/2, xa_be_leaf_ub_add_vtype/2, xa_be_leaf_ub_param_kinds/2, xa_be_leaf_ub_param_tys/2, xa_be_leaf_ub_vt_insts/4, xa_be_leaf_ub_build_vt/7, xa_be_leaf_ub_op_kind/2, xa_be_leaf_ub_op_ty_str/2, xa_be_leaf_ub_all_raw_int_p/4, xa_be_leaf_ub_eargs_ok_p/5, xa_be_leaf_ub_edge_ok_p/6, xa_be_leaf_ub_v_inst_p/3, xa_be_leaf_ub_v_insts/6, xa_be_leaf_ub_verify_blks/14, xa_be_leaf_ub_verify_fn/4, xa_be_leaf_ub_rets_f64_p/5, xa_be_leaf_unbox_air/3, xa_be_x64_leaf_ra_tgt_sysv/0, xa_be_x64_leaf_ra_tgt_win64/0, xa_be_x64_leaf_sig_ok_td_p/5, xa_be_x64_leaf_fix_regs_td/4, xa_be_x64_leaf_cnt_i64/2, xa_be_x64_leaf_chk_loop_td/6, xa_be_x64_leaf_chk_args_td/3, xa_be_x64_leaf_tag_args_td/6, xa_be_x64_leaf_patch_r15_err/4, xa_be_x64_leaf_emit_tramp_td/7, xa_be_x64_leaf_pure_def_p/2, xa_be_x64_leaf_r11_dead_wl/4, xa_be_x64_leaf_r11_dead_p/4, xa_be_x64_leaf_compile_clone/7, xa_be_a64_leaf_ra_tgt/0, xa_be_a64_leaf_compile_clone/5]).
 
@@ -199,47 +199,32 @@ xa_obj_coff_encode_uop(Op, UseFpP, SlotsRev) ->
             end;
             false -> case (Kind =:= alloc) of
                 true -> Sz = al_nth(2, Op),
-                case (not (is_number(Sz) andalso
-                    (not is_float(Sz)) andalso
-                    (Sz > 0) andalso
-                    (Sz =< 4294967288) andalso
-                    ((Sz band 7) =:= 0))) of
-                    true -> error(("xa-obj-coff-emit: invalid Win64 unwind alloc size: " ++ al_str(Sz)));
-                    false -> case ((Sz >= 8) andalso (Sz =< 128)) of
-                        true -> Info = al_wrap(((Sz bsr 3) - 1)),
-                        al_cons((Off bor al_wrap(((2 bor al_wrap((Info bsl 4))) bsl 8))), SlotsRev);
-                        false -> case (Sz =< 524280) of
-                            true -> S0 = (Off bor al_wrap((1 bsl 8))),
-                            S1 = (Sz bsr 3),
-                            [S1 | al_cons(S0, SlotsRev)];
-                            false -> S0_1 = (Off bor al_wrap(((1 bor al_wrap((1 bsl 4))) bsl 8))),
-                            S1_1 = (Sz band 65535),
-                            S2 = ((Sz bsr 16) band 65535),
-                            [S2 | [S1_1 | al_cons(S0_1, SlotsRev)]]
-                        end
+                case ((Sz >= 8) andalso (Sz =< 128) andalso ((Sz band 7) =:= 0)) of
+                    true -> Info = al_wrap(((Sz bsr 3) - 1)),
+                    al_cons((Off bor al_wrap(((2 bor al_wrap((Info bsl 4))) bsl 8))), SlotsRev);
+                    false -> case ((Sz > 128) andalso (Sz =< 524280) andalso ((Sz band 7) =:= 0)) of
+                        true -> S0 = (Off bor al_wrap((1 bsl 8))),
+                        S1 = (Sz bsr 3),
+                        [S1 | al_cons(S0, SlotsRev)];
+                        false -> S0_1 = (Off bor al_wrap(((1 bor al_wrap((1 bsl 4))) bsl 8))),
+                        S1_1 = (Sz band 65535),
+                        S2 = ((Sz bsr 16) band 65535),
+                        [S2 | [S1_1 | al_cons(S0_1, SlotsRev)]]
                     end
                 end;
                 false -> case (Kind =:= 'save-xmm128') of
                     true -> Xmm = (al_nth(2, Op) band 15),
                     Disp = al_nth(3, Op),
-                    case (not (is_number(Disp) andalso
-                        (not is_float(Disp)) andalso
-                        (Disp >= 0) andalso
-                        (Disp =< 4294967280) andalso
-                        ((Disp band 15) =:= 0))) of
-                        true -> error(("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " ++ al_str(Disp)));
+                    Scaled = (Disp bsr 4),
+                    case (Scaled =< 65535) of
+                        true ->
+                            S0_2 = (Off bor al_wrap(((8 bor al_wrap((Xmm bsl 4))) bsl 8))),
+                            [Scaled | al_cons(S0_2, SlotsRev)];
                         false ->
-                            Scaled = (Disp bsr 4),
-                            case (Scaled =< 65535) of
-                                true ->
-                                    S0_2 = (Off bor al_wrap(((8 bor al_wrap((Xmm bsl 4))) bsl 8))),
-                                    [Scaled | al_cons(S0_2, SlotsRev)];
-                                false ->
-                                    S0_3 = (Off bor al_wrap(((9 bor al_wrap((Xmm bsl 4))) bsl 8))),
-                                    S1_2 = (Disp band 65535),
-                                    S2_1 = ((Disp bsr 16) band 65535),
-                                    [S2_1 | [S1_2 | al_cons(S0_3, SlotsRev)]]
-                            end
+                            S0_3 = (Off bor al_wrap(((9 bor al_wrap((Xmm bsl 4))) bsl 8))),
+                            S1_2 = (Disp band 65535),
+                            S2_1 = ((Disp bsr 16) band 65535),
+                            [S2_1 | [S1_2 | al_cons(S0_3, SlotsRev)]]
                     end;
                     false -> SlotsRev
                 end
@@ -470,17 +455,6 @@ xa_obj_coff_emit_ext_syms(Exts, Idx, ExtM, StrRev, StrOff, Acc) ->
             end
     end.
 
-%% Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
-% local
-xa_obj_coff_chk_rel32(Val, Sname) ->
-    case (is_number(Val) andalso
-        (not is_float(Val)) andalso
-        (Val >= -2147483648) andalso
-        (Val =< 2147483647)) of
-        true -> Val;
-        false -> error(("xa-obj-coff-emit: 32-bit relocation addend out of range for " ++ (al_str(Sname) ++ (": " ++ al_str(Val)))))
-    end.
-
 %% Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 xa_obj_coff_proc_trelocs(Trelocs, TextSz, LocalM, ExtM, PatchM, Acc) ->
     case (Trelocs =:= nil orelse Trelocs =:= []) of
@@ -508,9 +482,8 @@ xa_obj_coff_proc_trelocs(Trelocs, TextSz, LocalM, ExtM, PatchM, Acc) ->
                             case (Sidx =:= nil orelse Sidx =:= []) of
                                 true -> error(("xa-obj-coff-emit: undefined external symbol: " ++ Sname));
                                 false ->
-                                    A32 = xa_obj_coff_chk_rel32(Addend, Sname),
-                                    Pm1 = case (not (A32 =:= 0)) of
-                                        true -> xa_obj_coff_patch_u32(PatchM, Off, A32);
+                                    Pm1 = case (not (Addend =:= 0)) of
+                                        true -> xa_obj_coff_patch_u32(PatchM, Off, Addend);
                                         false -> PatchM
                                     end,
                                     xa_obj_coff_proc_trelocs(
@@ -528,7 +501,7 @@ xa_obj_coff_proc_trelocs(Trelocs, TextSz, LocalM, ExtM, PatchM, Acc) ->
                                 true -> error(("xa-obj-coff-emit: undefined local symbol: " ++ Sname));
                                 false ->
                                     Sidx_1 = al_car(Hit),
-                                    Inl = xa_obj_coff_chk_rel32((al_cdr(Hit) + Addend), Sname),
+                                    Inl = (al_cdr(Hit) + Addend),
                                     Pm1_1 = xa_obj_coff_patch_u32(PatchM, Off, Inl),
                                     xa_obj_coff_proc_trelocs(
                                         al_cdr(Trelocs),
@@ -2822,66 +2795,14 @@ xa_be_x64_leaf_chk_loop_td(Params, Pos, Gi, Win64P, UseBias, Acc) ->
             end
     end.
 
-%% Count total non-f64 (GPR) parameters in `params`.
-% local
-xa_be_x64_leaf_cnt_gpr(Params, N) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true -> N;
-        false ->
-            xa_be_x64_leaf_cnt_gpr(
-                al_cdr(Params),
-                case (xa_be_x64_param_fty(al_car(Params)) =:= "f64") of
-                    true -> N;
-                    false -> al_wrap((N + 1))
-                end
-            )
-    end.
-
-%% Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
-%% (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
-% local
-xa_be_x64_leaf_chk_i64_or_loop(Params, Gi, SeenI64, Acc) ->
-    case (Params =:= nil orelse Params =:= []) of
-        true ->
-            case al_truthy(SeenI64) of
-                true -> [[25, 11, 0] | al_cons([35, 0, 61], Acc)];
-                false -> Acc
-            end;
-        false ->
-            Fty = xa_be_x64_param_fty(al_car(Params)),
-            case (Fty =:= "f64") of
-                true -> xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), Gi, SeenI64, Acc);
-                false ->
-                    Reg = al_nth(Gi, [7, 6, 2, 1, 8, 9]),
-                    case ((Fty =:= "i64") orelse (Fty =:= "int")) of
-                        true -> A1 = case al_truthy(SeenI64) of
-                            true -> [[25, 0, 9] | al_cons([148, 9, Reg, 10, 0, 0], Acc)];
-                            false -> al_cons([148, 0, Reg, 10, 0, 0], Acc)
-                        end,
-                        xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), true, A1);
-                        false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
-                            true -> A1_1 = [[25, 11, 9] | [[35, 9, 60] | al_cons([1, 9, Reg], Acc)]],
-                            xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), SeenI64, A1_1);
-                            false -> xa_be_x64_leaf_chk_i64_or_loop(al_cdr(Params), al_wrap((Gi + 1)), SeenI64, Acc)
-                        end
-                    end
-            end
-    end.
-
 %% Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 xa_be_x64_leaf_chk_args_td(Params, Win64P, Acc) ->
-    Ni64 = xa_be_x64_leaf_cnt_i64(Params, 0),
-    UseBias = (Ni64 >= 2),
+    UseBias = (xa_be_x64_leaf_cnt_i64(Params, 0) >= 2),
     A0 = case al_truthy(UseBias) of
         true -> al_cons([4, 10, 1152921504606846976], Acc);
         false -> Acc
     end,
-    case (al_truthy(UseBias) andalso
-        (not al_truthy(Win64P)) andalso
-        (xa_be_x64_leaf_cnt_gpr(Params, 0) =< 5)) of
-        true -> xa_be_x64_leaf_chk_i64_or_loop(Params, 0, nil, A0);
-        false -> xa_be_x64_leaf_chk_loop_td(Params, 0, 0, Win64P, UseBias, A0)
-    end.
+    xa_be_x64_leaf_chk_loop_td(Params, 0, 0, Win64P, UseBias, A0).
 
 %% Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
 %% ascending order is cycle-free) and tag integer/bool scalars in place for both SysV and Win64 leaf entries.

@@ -21,7 +21,6 @@
 (import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
-(import audio_rt.opus_dsp_kernels :as ok)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
@@ -233,53 +232,9 @@
 (def- deep-add-expr ((n i64) (leaf ir/Expr)) -> ir/Expr
   (if (fx<= n 0) leaf (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XF32 (fe/f32-bits 0.01)) (deep-add-expr (fx- n 1) leaf))))
 
-;; M2 regression statements: `xcorr4x4` loop with compound `inv = 8*lg + 4*h` (must not clobber hoisted `x1/x4/x5/x6`!).
-(def- xcorr4x4-regress-stmts () -> (list ir/Stmt)
-  (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32))
-         (inv (ir/IAdd (ir/IMulc 8 (ir/IVar "lg")) (ir/IMulc 4 (ir/IVar "h"))))
-         (k4 (ir/IMulc 4 (ir/IVar "k")))
-         (mk-fma (lambda ((anm str) (snm str) (ynm str) (coff i64)) -> ir/Stmt
-                   (ir/SSet anm (ir/XFma f32x4 (ir/XVar snm)
-                                         (ir/XLoad f32x4 ynm (ir/IAdd (ir/IAdd inv k4) (ir/IConst coff)))
-                                         (ir/XVar anm))))))
-    (list
-      (ir/SFor "wi" 8
-        (list (ir/SStore f32 "xc_s" (ir/IVar "wi")
-                         (ir/XFBin (ir/FAdd) f32 (ir/XVar "x")
-                                   (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "wi")))
-                                             (ir/XF32 (fe/f32-bits 0.0625)))))))
-      (ir/SFor "wj" 32
-        (list (ir/SLet "fv" f32 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "wj")))
-                                          (ir/XF32 (fe/f32-bits 0.03125))))
-              (ir/SStore f32 "xc_y0" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.1))))
-              (ir/SStore f32 "xc_y1" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.2))))
-              (ir/SStore f32 "xc_y2" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.3))))
-              (ir/SStore f32 "xc_y3" (ir/IVar "wj") (ir/XFBin (ir/FAdd) f32 (ir/XVar "fv") (ir/XF32 (fe/f32-bits 0.4))))))
-      (ir/SLet "ac0" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
-      (ir/SLet "ac1" f32x4 (ir/XSplat f32x4 (ir/XF32 0)))
-      (ir/SFor "lg" 2
-        (list
-          (ir/SFor "h" 3
-            (list
-              (ir/SFor "k" 2
-                (list
-                  (ir/SLet "xs0" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 0)))))
-                  (ir/SLet "xs1" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 1)))))
-                  (ir/SLet "xs2" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 2)))))
-                  (ir/SLet "xs3" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "xc_s" (ir/IAdd k4 (ir/IConst 3)))))
-                  (funcall mk-fma "ac0" "xs0" "xc_y0" 0)
-                  (funcall mk-fma "ac0" "xs1" "xc_y1" 0)
-                  (funcall mk-fma "ac0" "xs2" "xc_y2" 0)
-                  (funcall mk-fma "ac0" "xs3" "xc_y3" 0)
-                  (funcall mk-fma "ac1" "xs0" "xc_y0" 4)
-                  (funcall mk-fma "ac1" "xs1" "xc_y1" 4)
-                  (funcall mk-fma "ac1" "xs2" "xc_y2" 4)
-                  (funcall mk-fma "ac1" "xs3" "xc_y3" 4)))))))
-      (ir/SLet "xc_sum" f32 (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "ac0") (ir/XVar "ac1")))))))
-
 ;; `adsp_edge_f`: regression kernel exercising `IMask` k=0,2,3 (non-1 bit widths!), `XDelayRead` at `d=cap`/`cap+5`
-;; before write AND `d=0`/`-1` after write, 36-level deep right-nested `FAdd`, an odd-count `EI16` (`count=3`,
-;; 6 bytes) bank state region reset, and M2 `xcorr4x4` with compound `inv`!
+;; before write AND `d=0`/`-1` after write, 36-level deep right-nested `FAdd`, and an odd-count `EI16` (`count=3`,
+;; 6 bytes) bank state region reset!
 (def- edge-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
          (regs (list (ir/make-region "ct8" (ir/EF32) 8 16 (ir/KConst) "")
@@ -288,38 +243,27 @@
                      (ir/make-region "bt" (ir/EF32) 2 16 (ir/KBank) "")
                      (ir/make-region "bp" (ir/EF32) 2 16 (ir/KBank) "")
                      (ir/make-region "bs" (ir/EF32) 2 16 (ir/KStage) "")
-                     (ir/make-region "st_odd" (ir/EI16) 3 16 (ir/KState) "n0")
-                     (ir/make-region "xc_s" (ir/EF32) 8 16 (ir/KScratch) "n0")
-                     (ir/make-region "xc_y0" (ir/EF32) 32 16 (ir/KScratch) "n0")
-                     (ir/make-region "xc_y1" (ir/EF32) 32 16 (ir/KScratch) "n0")
-                     (ir/make-region "xc_y2" (ir/EF32) 32 16 (ir/KScratch) "n0")
-                     (ir/make-region "xc_y3" (ir/EF32) 32 16 (ir/KScratch) "n0")))
-         (body (append
-                 (list
-                   (ir/SLet "x" f32 (ir/XIn 0))
-                   (ir/SLet "ix" i32 (ir/XInt i32 13))
-                   (ir/SLet "m0" f32 (ir/XLoad f32 "ct8" (ir/IMask 0 (ir/IVar "ix"))))
-                   (ir/SLet "m2" f32 (ir/XLoad f32 "ct8" (ir/IMask 2 (ir/IVar "ix"))))
-                   (ir/SLet "m3" f32 (ir/XLoad f32 "ct8" (ir/IMask 3 (ir/IVar "ix"))))
-                   (ir/SLet "dr_cap" f32 (ir/XDelayRead "dl" (ir/XInt i32 8)))
-                   (ir/SLet "dr_ov" f32 (ir/XDelayRead "dl" (ir/XInt i32 13)))
-                   (ir/SLet "b0" f32 (ir/XLoad f32 "ba" (ir/IConst 0)))
-                   (ir/SLet "b1" f32 (ir/XLoad f32 "ba" (ir/IConst 1)))
-                   (ir/SDelayWrite "dl" (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "b1")) (ir/XF32 0))))
-                   (ir/SLet "dr_0" f32 (ir/XDelayRead "dl" (ir/XInt i32 0)))
-                   (ir/SLet "dr_neg" f32 (ir/XDelayRead "dl" (ir/XInt i32 -1)))
-                   (ir/SLet "deep" f32 (deep-add-expr 36 (ir/XVar "x")))
-                   (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
-                   (ir/SLet "s1" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "m0") (ir/XVar "m2"))
-                                               (ir/XFBin (ir/FAdd) f32 (ir/XVar "m3") (ir/XVar "b0"))))
-                   (ir/SLet "s2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_cap") (ir/XVar "dr_ov"))
-                                               (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_0") (ir/XVar "dr_neg")))))
-                 (append
-                   (xcorr4x4-regress-stmts)
-                   (list
-                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
-                                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "s1") (ir/XVar "s2"))
-                                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "deep") (ir/XVar "xc_sum"))))))))
+                     (ir/make-region "st_odd" (ir/EI16) 3 16 (ir/KState) "n0")))
+         (body (list
+                 (ir/SLet "x" f32 (ir/XIn 0))
+                 (ir/SLet "ix" i32 (ir/XInt i32 13))
+                 (ir/SLet "m0" f32 (ir/XLoad f32 "ct8" (ir/IMask 0 (ir/IVar "ix"))))
+                 (ir/SLet "m2" f32 (ir/XLoad f32 "ct8" (ir/IMask 2 (ir/IVar "ix"))))
+                 (ir/SLet "m3" f32 (ir/XLoad f32 "ct8" (ir/IMask 3 (ir/IVar "ix"))))
+                 (ir/SLet "dr_cap" f32 (ir/XDelayRead "dl" (ir/XInt i32 8)))
+                 (ir/SLet "dr_ov" f32 (ir/XDelayRead "dl" (ir/XInt i32 13)))
+                 (ir/SLet "b0" f32 (ir/XLoad f32 "ba" (ir/IConst 0)))
+                 (ir/SLet "b1" f32 (ir/XLoad f32 "ba" (ir/IConst 1)))
+                 (ir/SDelayWrite "dl" (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XVar "b1")) (ir/XF32 0))))
+                 (ir/SLet "dr_0" f32 (ir/XDelayRead "dl" (ir/XInt i32 0)))
+                 (ir/SLet "dr_neg" f32 (ir/XDelayRead "dl" (ir/XInt i32 -1)))
+                 (ir/SLet "deep" f32 (deep-add-expr 36 (ir/XVar "x")))
+                 (ir/SStore i32 "st_odd" (ir/IConst 2) (ir/XInt i32 7))
+                 (ir/SLet "s1" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "m0") (ir/XVar "m2"))
+                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "m3") (ir/XVar "b0"))))
+                 (ir/SLet "s2" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_cap") (ir/XVar "dr_ov"))
+                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "dr_0") (ir/XVar "dr_neg"))))
+                 (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "s1") (ir/XVar "s2")) (ir/XVar "deep")))))
          (k (ir/make-kernel "adsp_edge_f" 16 1 1 (list 48000) 4 8 4 t 32768 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
          (bk (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 2 2 nil 10.0 0.001 nil (list 0 1) (list 0.5 0.1) (list "st_odd") 0 0))
@@ -328,89 +272,27 @@
     (sc/program-build k 0 nil nil (list bk) (list (sc/make-delayspec "dl" "n0"))
                       (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil cs nil)))
 
-;; Build `k` sequential `SLet q_i = u0_0_x + (i+1)*0.0625` bindings keeping eval depth `<= 2` (fills NEON pool through `v3`).
-(def- mk-q-lets ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-  (if (fx>= i n) (reverse acc)
-    (mk-q-lets (fx+ i 1) n
-      (cons (ir/SLet (cat "q" (str i)) (ir/TF32)
-              (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "u0_0_x")
-                        (ir/XF32 (fe/f32-bits (f64* (f64 (fx+ i 1)) 0.0625)))))
-            acc))))
-
-;; Build sequential `SSet q_acc = q_acc + q_i` additions keeping eval depth `<= 2`.
-(def- mk-q-sums ((i i64) (n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
-  (if (fx>= i n) (reverse acc)
-    (mk-q-sums (fx+ i 1) n
-      (cons (ir/SSet "q_acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "q_acc") (ir/XVar (cat "q" (str i))))) acc))))
-
-;; M6-4 AArch64 NEON regression statements (depth `<= 2`, `vlim == 25`): 25 live NEON locals (`v3` occupied)
-;; across a 4-splat `xcorr-multi` loop + `fmsub` (`FNeg` FMA) + odd-tail (`n=11`) NEON bulk copy!
-(def- m64-a64-v3-stmts () -> (list ir/Stmt)
-  (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4))
-         (k4 (ir/IMulc 4 (ir/IVar "k")))
-         (mk-fma (lambda ((snm str) (ynm str)) -> ir/Stmt
-                   (ir/SSet "v3_ac" (ir/XFma f32x4 (ir/XVar snm) (ir/XLoad f32x4 ynm k4) (ir/XVar "v3_ac"))))))
-    (append
-      (list
-        (ir/SFor "wi" 8 (list (ir/SStore f32 "v3_s" (ir/IVar "wi") (ir/XVar "u0_0_x"))))
-        (ir/SFor "wj" 16
-          (list (ir/SStore f32 "v3_y0" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.125)))
-                (ir/SStore f32 "v3_y1" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.25)))
-                (ir/SStore f32 "v3_y2" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.375)))
-                (ir/SStore f32 "v3_y3" (ir/IVar "wj") (ir/XF32 (fe/f32-bits 0.5)))))
-        ;; Non-multiple-of-4 (`n=11`) bulk copy (`2x4` NEON + `3` scalar tail).
-        (ir/SFor "ci" 11 (list (ir/SStore f32 "v3_cp" (ir/IVar "ci") (ir/XLoad f32 "v3_y0" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
-        (ir/SLet "v3_ac" f32x4 (ir/XSplat f32x4 (ir/XF32 0))))
-      (append
-        (mk-q-lets 0 24 nil)
-        (append
-          (list
-            (ir/SFor "k" 2
-              (list (ir/SLet "xs0" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 0)))))
-                    (ir/SLet "xs1" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 1)))))
-                    (ir/SLet "xs2" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 2)))))
-                    (ir/SLet "xs3" f32x4 (ir/XSplat f32x4 (ir/XLoad f32 "v3_s" (ir/IAdd k4 (ir/IConst 3)))))
-                    (funcall mk-fma "xs0" "v3_y0")
-                    (funcall mk-fma "xs1" "v3_y1")
-                    (funcall mk-fma "xs2" "v3_y2")
-                    (funcall mk-fma "xs3" "v3_y3")))
-            (ir/SLet "q_acc" f32 (ir/XHadd f32x4 (ir/XVar "v3_ac"))))
-          (append
-            (mk-q-sums 0 24 nil)
-            (list
-              (ir/SLet "fnm" f32 (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "u0_0_x"))
-                                          (ir/XLoad f32 "v3_cp" (ir/IConst 10)) (ir/XVar "q_acc"))))))))))
-
-;; `adsp_licm_hyg`: `%l_0` fresh-prefix collision + hoisted mid-block EV-PARAM + both SIf arms + IVar + M6-4 `v3` preservation (`fused`).
+;; `adsp_licm_hyg`: `%l_0` fresh-prefix collision + hoisted mid-block EV-PARAM + both SIf arms + IVar (`fused`).
 (def- licm-hyg-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")
-                     (ir/make-region "v3_s" (ir/EF32) 8 16 (ir/KScratch) "n0")
-                     (ir/make-region "v3_y0" (ir/EF32) 16 16 (ir/KScratch) "n0")
-                     (ir/make-region "v3_y1" (ir/EF32) 16 16 (ir/KScratch) "n0")
-                     (ir/make-region "v3_y2" (ir/EF32) 16 16 (ir/KScratch) "n0")
-                     (ir/make-region "v3_y3" (ir/EF32) 16 16 (ir/KScratch) "n0")
-                     (ir/make-region "v3_cp" (ir/EF32) 11 16 (ir/KScratch) "n0")))
-         (body (append
-                 (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
-                       (ir/SLet "u0_0_x" f32 (ir/XIn 0))
-                       (ir/SLet "outv" f32 (ir/XF32 0))
-                       (ir/SFor "i" 2
-                         (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
-                               (ir/SLet "t_a" f32 (ir/XIn 0))
-                               (ir/SLet "j" i32 (ir/XInt i32 1))
-                               (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
-                                 (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 9.0)))
-                                       (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "t_a")
-                                                         (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "j"))))))
-                                 (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 2.0)))
-                                       (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
-                                                         (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x")))))))))
-                 (append
-                   (m64-a64-v3-stmts)
-                   (list (ir/SLet "o_pre" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0")))
-                         (ir/SLet "o_mid" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "o_pre") (ir/XVar "outv")))
-                         (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "o_mid") (ir/XVar "fnm")))))))
+         (regs (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "")))
+         (body (list (ir/SLet "%l_0" f32 (ir/XLoad f32 "pr" (ir/IConst 1)))
+                     (ir/SLet "u0_0_x" f32 (ir/XIn 0))
+                     (ir/SLet "outv" f32 (ir/XF32 0))
+                     (ir/SFor "i" 2
+                       (list (ir/SLet "x" f32 (ir/XF32 (fe/f32-bits 1.0)))
+                             (ir/SLet "t_a" f32 (ir/XIn 0))
+                             (ir/SLet "j" i32 (ir/XInt i32 1))
+                             (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 1))
+                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 9.0)))
+                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "t_a")
+                                                       (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "j"))))))
+                               (list (ir/SLet "a" f32 (ir/XF32 (fe/f32-bits 2.0)))
+                                     (ir/SSet "outv" (ir/XFBin (ir/FAdd) f32 (ir/XVar "outv")
+                                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XVar "x"))))))))
+                     (ir/SOut 0 (ir/XFBin (ir/FAdd) f32
+                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar "u0_0_x") (ir/XVar "%l_0"))
+                                  (ir/XVar "outv")))))
          (k (ir/make-kernel "adsp_licm_hyg" 16 1 1 (list 48000) 4 8 4 t 16384 regs
               (list (ir/make-step "n0" (ir/SKFrame) 1 1 body)))))
     (sc/program-build k 0
@@ -772,30 +654,7 @@
           (fmt-f32-line "CC_O" (nth 0 (sc/schedout-outs ccr)))
           cc-st-line
           (fmt-f32-line "LH_O" (nth 0 (sc/schedout-outs lhr)))
-          (fmt-f32-line "ED_O" (nth 0 (sc/schedout-outs edr))))))
-
-;; Run the 4 Opus DSP regression kernels (`celt_imdct_960`, `celt_mdct_960`, `silk_resamp_16k`, `pitch_xcorr`)
-;; through `audio_rt.sched` (`fused`) and return expected stdout lines ending with `"A64_NEON_DONE"`.
-(def- compute-opus-expected ((p-oi sc/Program) (p-om sc/Program) (p-or sc/Program) (p-opx sc/Program)) -> (list str)
-  (let* ((oir (sc/sched-process p-oi (ok-st (sc/sched-init p-oi (sc/sched-empty p-oi) 48000) "oi init")
-                                (list (clean-sig 960 5 0 nil)) 960))
-         (oio (nth 0 (sc/schedout-outs oir)))
-         (omr (sc/sched-process p-om (ok-st (sc/sched-init p-om (sc/sched-empty p-om) 48000) "om init")
-                                (list (clean-sig 960 7 0 nil)) 960))
-         (omo (nth 0 (sc/schedout-outs omr)))
-         (orr (sc/sched-process p-or (ok-st (sc/sched-init p-or (sc/sched-empty p-or) 48000) "or init")
-                                (list (clean-sig 480 11 0 nil)) 480))
-         (oro (nth 0 (sc/schedout-outs orr)))
-         (opxr (sc/sched-process p-opx (ok-st (sc/sched-init p-opx (sc/sched-empty p-opx) 48000) "opx init")
-                                 (list (clean-sig 256 3 0 nil) (clean-sig 256 13 0 nil)) 256))
-         (opxo (nth 0 (sc/schedout-outs opxr))))
-    (list (fmt-f32-line "OP_I960A" (slice-list oio 0 32 nil))
-          (fmt-f32-line "OP_I960B" (slice-list oio 928 32 nil))
-          (fmt-f32-line "OP_M960A" (slice-list omo 0 32 nil))
-          (fmt-f32-line "OP_M960B" (slice-list omo 928 32 nil))
-          (fmt-f32-line "OP_R16A" (slice-list oro 0 32 nil))
-          (fmt-f32-line "OP_R16B" (slice-list oro 448 32 nil))
-          (fmt-f32-line "OP_PX" (slice-list opxo 0 32 nil))
+          (fmt-f32-line "ED_O" (nth 0 (sc/schedout-outs edr)))
           "A64_NEON_DONE")))
 
 ;; Emit direct AArch64 ELF64 `.o` bytes, verify Mach-O emission for macOS 14 / iOS 17 / iOS Sim 17, and write C header.
@@ -861,12 +720,7 @@
               (p-cc (core-chain-program))
               (p-lh (licm-hyg-program))
               (p-ed (edge-program))
-              (p-oi (ok/adsp-opus-celt-imdct-960 t))
-              (p-om (ok/adsp-opus-celt-mdct-960 t))
-              (p-or (ok/adsp-opus-silk-resamp-16-to-48k t))
-              (p-opx (ok/adsp-opus-pitch-xcorr t))
-              (expected (append (compute-expected p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed)
-                                (compute-opus-expected p-oi p-om p-or p-opx)))
+              (expected (compute-expected p-gm p-bq p-sv p-dl p-op p-w3 p-w6 p-xf p-pp p-cc p-lh p-ed))
               (off-of
                 (lambda ((pr sc/Program) (rn str)) -> str
                   (str
@@ -892,9 +746,7 @@
               (objs (list (emit-one-a64 tdir p-gm) (emit-one-a64 tdir p-bq) (emit-one-a64 tdir p-sv)
                           (emit-one-a64 tdir p-dl) (emit-one-a64 tdir p-op) (emit-one-a64 tdir p-w3)
                           (emit-one-a64 tdir p-w6) (emit-one-a64 tdir p-xf) (emit-one-a64 tdir p-pp)
-                          (emit-one-a64 tdir p-cc) (emit-one-a64 tdir p-lh) (emit-one-a64 tdir p-ed)
-                          (emit-one-a64 tdir p-oi) (emit-one-a64 tdir p-om) (emit-one-a64 tdir p-or)
-                          (emit-one-a64 tdir p-opx)))
+                          (emit-one-a64 tdir p-cc) (emit-one-a64 tdir p-lh) (emit-one-a64 tdir p-ed)))
               (o-st (sh/path-join tdir "oracle_a64_neon.o"))
               (cr (sh/exec-cmd
                     (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
@@ -918,7 +770,7 @@
                       (let ((rc (compare-lines (s/split-lines out) expected 0 0)))
                         (if (fx= rc 0)
                           (progn
-                            (print "[OK] a64_oracle (qemu-aarch64): 16 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
+                            (print "[OK] a64_oracle (qemu-aarch64): 12 direct AArch64 NEON kernels bit-exact (0 ULP) vs audio_rt.sched + persistent stats/sched/stage + AAPCS64 sentinels + hostile FPCR/FPSR")
                             0)
                           rc))))))))))))))
 

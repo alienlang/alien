@@ -105,94 +105,6 @@ static int tpm_startup_clear(void) {
     return ok ? 0 : -1;
 }
 
-static int tpm_shutdown_clear(void) {
-    unsigned char cmd[12] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x01, 0x45, 0x00, 0x00};
-    unsigned char *rsp = NULL;
-    uint32_t rlen = 0, rbuf = 0;
-    TPM_RESULT rc = TPMLIB_Process(&rsp, &rlen, &rbuf, cmd, sizeof(cmd));
-    int ok = (rc == TPM_SUCCESS && rsp && rlen >= 10 && rd_be32(rsp + 6) == 0u);
-    TPM_Free(rsp);
-    return ok ? 0 : -1;
-}
-
-static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static void wr_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-
-/* Define a persistent TPM 2.0 NV monotonic counter at 0x01400001 (CTR-BOOT, OWNERWRITE|OWNERREAD|COUNTER|NO_DA). */
-static int tpm_nv_counter_define(uint32_t nv_index) {
-    uint8_t cmd[45];
-    memset(cmd, 0, sizeof(cmd));
-    wr_be16(cmd + 0, 0x8002u);           /* TPM_ST_SESSIONS */
-    wr_be32(cmd + 2, sizeof(cmd));
-    wr_be32(cmd + 6, 0x0000012Au);       /* TPM_CC_NV_DefineSpace */
-    wr_be32(cmd + 10, 0x40000001u);      /* TPM_RH_OWNER */
-    wr_be32(cmd + 14, 9u);               /* authSize = 9 */
-    wr_be32(cmd + 18, 0x40000009u);      /* TPM_RS_PW */
-    wr_be16(cmd + 22, 0u);               /* nonce */
-    cmd[24] = 0u;                        /* sessionAttributes */
-    wr_be16(cmd + 25, 0u);               /* hmac */
-    wr_be16(cmd + 27, 0u);               /* auth = empty */
-    wr_be16(cmd + 29, 14u);              /* sizeof(TPMS_NV_PUBLIC) = 14 */
-    wr_be32(cmd + 31, nv_index);
-    wr_be16(cmd + 35, 0x000Bu);          /* TPM_ALG_SHA256 */
-    wr_be32(cmd + 37, 0x02020012u);      /* NO_DA | OWNERREAD | COUNTER | OWNERWRITE */
-    wr_be16(cmd + 41, 0u);               /* authPolicy = empty */
-    wr_be16(cmd + 43, 8u);               /* dataSize = 8 */
-    unsigned char *rsp = NULL; uint32_t rlen = 0, rbuf = 0;
-    TPM_RESULT rc = TPMLIB_Process(&rsp, &rlen, &rbuf, cmd, sizeof(cmd));
-    uint32_t trc = (rc == TPM_SUCCESS && rsp && rlen >= 10) ? rd_be32(rsp + 6) : 0xFFFFFFFFu;
-    if (trc != 0u) fprintf(stderr, "tpm_nv_counter_define trc=0x%08x\n", trc);
-    TPM_Free(rsp);
-    return (trc == 0u) ? 0 : -1;
-}
-
-/* Increment persistent TPM 2.0 NV monotonic counter at nv_index via TPM_RH_OWNER. */
-static int tpm_nv_counter_inc(uint32_t nv_index) {
-    uint8_t cmd[31];
-    memset(cmd, 0, sizeof(cmd));
-    wr_be16(cmd + 0, 0x8002u);           /* TPM_ST_SESSIONS */
-    wr_be32(cmd + 2, sizeof(cmd));
-    wr_be32(cmd + 6, 0x00000134u);       /* TPM_CC_NV_Increment */
-    wr_be32(cmd + 10, 0x40000001u);      /* TPM_RH_OWNER */
-    wr_be32(cmd + 14, nv_index);
-    wr_be32(cmd + 18, 9u);
-    wr_be32(cmd + 22, 0x40000009u);
-    unsigned char *rsp = NULL; uint32_t rlen = 0, rbuf = 0;
-    TPM_RESULT rc = TPMLIB_Process(&rsp, &rlen, &rbuf, cmd, sizeof(cmd));
-    int ok = (rc == TPM_SUCCESS && rsp && rlen >= 10 && rd_be32(rsp + 6) == 0u);
-    TPM_Free(rsp);
-    return ok ? 0 : -1;
-}
-
-/* Read persistent 64-bit TPM 2.0 NV monotonic counter at nv_index via TPM_RH_OWNER. */
-static int tpm_nv_counter_read(uint32_t nv_index, uint64_t *val_out) {
-    uint8_t cmd[35];
-    memset(cmd, 0, sizeof(cmd));
-    wr_be16(cmd + 0, 0x8002u);           /* TPM_ST_SESSIONS */
-    wr_be32(cmd + 2, sizeof(cmd));
-    wr_be32(cmd + 6, 0x0000014Eu);       /* TPM_CC_NV_Read */
-    wr_be32(cmd + 10, 0x40000001u);      /* TPM_RH_OWNER */
-    wr_be32(cmd + 14, nv_index);
-    wr_be32(cmd + 18, 9u);
-    wr_be32(cmd + 22, 0x40000009u);
-    wr_be16(cmd + 31, 8u);               /* size = 8 */
-    wr_be16(cmd + 33, 0u);               /* offset = 0 */
-    unsigned char *rsp = NULL; uint32_t rlen = 0, rbuf = 0;
-    TPM_RESULT rc = TPMLIB_Process(&rsp, &rlen, &rbuf, cmd, sizeof(cmd));
-    /* Header(10) + paramSize(4) + TPM2B_MAX_NV_BUFFER(2 + 8) = 24 bytes minimum */
-    int ok = (rc == TPM_SUCCESS && rsp && rlen >= 24 && rd_be32(rsp + 6) == 0u &&
-              ((uint16_t)rsp[14] << 8 | rsp[15]) == 8u);
-    if (ok && val_out) {
-        uint64_t v = 0;
-        for (int i = 0; i < 8; i++) v = (v << 8) | rsp[16 + i];
-        *val_out = v;
-    }
-    TPM_Free(rsp);
-    return ok ? 0 : -1;
-}
-
 /* Preload and validate ELF64 file in host memory BEFORE chdir(state_dir) using overflow-safe subtraction bounds! */
 typedef struct {
     uint8_t *buf;
@@ -302,77 +214,13 @@ typedef struct {
     char     serial[512];
 } RunRes;
 
-static int tpm_perm_save(const char *path) {
-    unsigned char *perm = NULL;
-    uint32_t perm_len = 0;
-    if (TPMLIB_GetState(TPMLIB_STATE_PERMANENT, &perm, &perm_len) != TPM_SUCCESS || !perm || perm_len == 0) {
-        if (perm) TPM_Free(perm);
-        return -1;
-    }
-    char tmp[128];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) { TPM_Free(perm); return -1; }
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) { TPM_Free(perm); return -1; }
-    int ok = 1;
-    size_t off = 0;
-    while (off < perm_len) {
-        ssize_t w = write(fd, perm + off, perm_len - off);
-        if (w <= 0) { ok = 0; break; }
-        off += (size_t)w;
-    }
-    if (ok && fsync(fd) != 0) ok = 0;
-    if (close(fd) != 0) ok = 0;
-    if (!ok) {
-        unlink(tmp);
-        TPM_Free(perm);
-        return -1;
-    }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        TPM_Free(perm);
-        return -1;
-    }
-    int dfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        if (fsync(dfd) != 0) ok = 0;
-        close(dfd);
-    }
-    TPM_Free(perm);
-    return ok ? 0 : -1;
-}
-
-static int tpm_perm_load_init(const char *path) {
-    if (TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2) != TPM_SUCCESS) return -1;
-    if (path) {
-        FILE *f = fopen(path, "rb");
-        if (!f) return -1;
-        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-        long sz = ftell(f);
-        if (sz <= 0 || sz > 4 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
-        unsigned char *buf = (unsigned char *)malloc((size_t)sz);
-        if (!buf) { fclose(f); return -1; }
-        if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
-        fclose(f);
-        TPM_RESULT rc = TPMLIB_SetState(TPMLIB_STATE_PERMANENT, buf, (uint32_t)sz);
-        free(buf);
-        if (rc != TPM_SUCCESS) return -1;
-    }
-    if (TPMLIB_MainInit() != TPM_SUCCESS || tpm_startup_clear() != 0) {
-        TPMLIB_Terminate();
-        return -1;
-    }
-    return 0;
-}
-
-static RunRes run_once_cfg(int kvm_fd, const GuestImage *img, int tamper_ma, int tamper_both,
-                           int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec, int m5_mode,
-                           const uint8_t *custom_ma, const uint8_t *custom_mb, int64_t rel_svn, int64_t floor_svn,
-                           const char *perm_path, int clean_shutdown, int save_perm, int use_tpm_nv_floor) {
+static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tamper_both,
+                       int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec, int m5_mode) {
     RunRes out;
     memset(&out, 0, sizeof(out));
 
-    if (tpm_perm_load_init(perm_path) != 0) {
+    if (TPMLIB_ChooseTPMVersion(TPMLIB_TPM_VERSION_2) != TPM_SUCCESS ||
+        TPMLIB_MainInit() != TPM_SUCCESS || tpm_startup_clear() != 0) {
         return out;
     }
 
@@ -391,10 +239,7 @@ static RunRes run_once_cfg(int kvm_fd, const GuestImage *img, int tamper_ma, int
     /* Populate BootMedia at 0x200000 */
     uint8_t *bm = ram + MEDIA_ADDR;
     memset(bm, 0, 640);
-    if (custom_ma && custom_mb) {
-        memcpy(bm + 0, custom_ma, 128);
-        memcpy(bm + 128, custom_mb, 128);
-    } else if (m5_mode == 1) {
+    if (m5_mode == 1) {
         /* K8: production ops-recovery-reimage emits flags=4(BCB-RESET), active=target, target=PENDING(1) tries=1! */
         build_aosc_ex(bm + 0,   8u, 13u, 0u, 4u, 1u, 1u, 2u, 1u); /* Slot A re-image (winner) */
         build_aosc_ex(bm + 128, 7u, 12u, 1u, 0u, 2u, 3u, 2u, 1u); /* Predecessor (non-BCB-RESET negative) */
@@ -407,12 +252,10 @@ static RunRes run_once_cfg(int kvm_fd, const GuestImage *img, int tamper_ma, int
     if (tamper_ma || tamper_both) bm[10] ^= 0xFFu;
     if (tamper_both)              bm[128 + 10] ^= 0xFFu;
 
-    int64_t use_rel = (rel_svn >= 0) ? rel_svn : (tamper_rb ? 2 : 4);
-    int64_t use_fl  = (floor_svn >= 0) ? floor_svn : 3;
     int64_t admit[18] = {
         2, 2, 0, 0, 0,
         (m5_mode == 1) ? 2 : 1, (m5_mode == 1) ? 2 : 1, 1, 1,
-        use_rel, use_fl, 100,
+        tamper_rb ? 2 : 4, 3, 100,
         7, 7, 2, 2, 1, 1
     };
     for (int i = 0; i < 18; i++) wr_le64(bm + 256 + i * 8, (uint64_t)admit[i]);
@@ -422,7 +265,6 @@ static RunRes run_once_cfg(int kvm_fd, const GuestImage *img, int tamper_ma, int
     wr_le32(bm + 416, tamper_ho ? 1u : 0u);
     wr_le32(bm + 420, tamper_dup_sec ? 1u : 0u);
     wr_le32(bm + 424, (uint32_t)m5_mode);
-    wr_le32(bm + 556, use_tpm_nv_floor ? 1u : 0u);
 
     struct kvm_userspace_memory_region reg = {
         .slot = 0, .flags = 0, .guest_phys_addr = 0, .memory_size = GUEST_RAM_SIZE,
@@ -533,96 +375,8 @@ static RunRes run_once_cfg(int kvm_fd, const GuestImage *img, int tamper_ma, int
     close(vcpu_fd);
     munmap(ram, GUEST_RAM_SIZE);
     close(vm_fd);
-    if (clean_shutdown && tpm_shutdown_clear() != 0) out.ok = 0;
-    if (perm_path && save_perm && tpm_perm_save(perm_path) != 0) out.ok = 0;
     TPMLIB_Terminate();
     return out;
-}
-
-static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tamper_both,
-                       int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec, int m5_mode) {
-    return run_once_cfg(kvm_fd, img, tamper_ma, tamper_both, tamper_conflict, tamper_rb, tamper_ho, tamper_dup_sec,
-                        m5_mode, NULL, NULL, -1, -1, NULL, 0, 0, 0);
-}
-
-/* K11: Multi-reboot /dev/kvm + persistent file-backed libtpms NV (CTR-BOOT 0x01400001) power-cut soak across 5 cold boots.
- * Guest itself issues TPM2_NV_Read(0x01400001) over CRB MMIO (0xFED40000) directly into compiled Alien Root 3! */
-static int run_soak_reboots(int kvm_fd, const GuestImage *img) {
-    const uint32_t ctr_idx = 0x01400001u;
-    const char *perm_path = "soak_permall.bin";
-    uint64_t ctr1 = 0, ctr2 = 0, ctr3 = 0, ctr4 = 0, ctr5 = 0;
-    uint8_t ma[128], mb[128], ma_torn[128];
-
-    unsetenv("TPM_PATH");
-    /* Provision persistent libtpms NV monotonic counter CTR-BOOT = 3 and persist TPMLIB_STATE_PERMANENT atomically. */
-    if (tpm_perm_load_init(NULL) != 0 ||
-        tpm_nv_counter_define(ctr_idx) != 0 ||
-        tpm_nv_counter_inc(ctr_idx) != 0 || tpm_nv_counter_inc(ctr_idx) != 0 || tpm_nv_counter_inc(ctr_idx) != 0 ||
-        tpm_nv_counter_read(ctr_idx, &ctr1) != 0 || tpm_shutdown_clear() != 0 ||
-        tpm_perm_save(perm_path) != 0) {
-        TPMLIB_Terminate();
-        fprintf(stderr, "soak: NV provision failed\n");
-        return 1;
-    }
-    TPMLIB_Terminate();
-
-    /* Boot 1: Normal provisioned boot (SVN=3 == guest CRB NV_Read CTR-BOOT=3; untrusted BootMedia floor poisoned to 0!). */
-    build_aosc(ma, 10u, 20u, 1u);
-    build_aosc(mb,  9u, 19u, 1u);
-    RunRes b1 = run_once_cfg(kvm_fd, img, 0, 0, 0, 0, 0, 0, 0, ma, mb, 3, 0, perm_path, 1, 1, 1);
-
-    /* Boot 2: Simulated abrupt power cut: Mirror A torn + corrupt partial .tmp file left behind + NO TPM2_Shutdown / NO save! */
-    {
-        int tfd = open("soak_permall.bin.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (tfd >= 0) { (void)write(tfd, "TORN", 4); close(tfd); }
-    }
-    memcpy(ma_torn, ma, 128); ma_torn[12] ^= 0xA5u;
-    if (tpm_perm_load_init(perm_path) != 0 || tpm_nv_counter_read(ctr_idx, &ctr2) != 0) {
-        TPMLIB_Terminate(); fprintf(stderr, "soak: b2 NV read failed\n"); return 1;
-    }
-    TPMLIB_Terminate(); /* abrupt power loss without TPM2_Shutdown or save */
-    RunRes b2 = run_once_cfg(kvm_fd, img, 0, 0, 0, 0, 0, 0, 0, ma_torn, mb, 3, 0, perm_path, 0, 0, 1);
-
-    /* Boot 3: OTA commit advances AOSC to Slot A (active=0, bcb_seq=11, SVN=4) and increments persisted CTR-BOOT 3 -> 4! */
-    if (tpm_perm_load_init(perm_path) != 0 || tpm_nv_counter_inc(ctr_idx) != 0 ||
-        tpm_nv_counter_read(ctr_idx, &ctr3) != 0 || tpm_shutdown_clear() != 0 ||
-        tpm_perm_save(perm_path) != 0) {
-        TPMLIB_Terminate(); fprintf(stderr, "soak: b3 NV inc failed\n"); return 1;
-    }
-    TPMLIB_Terminate();
-    build_aosc(ma, 11u, 21u, 0u);
-    build_aosc(mb, 10u, 20u, 1u);
-    RunRes b3 = run_once_cfg(kvm_fd, img, 0, 0, 0, 0, 0, 0, 0, ma, mb, 4, 0, perm_path, 1, 1, 1);
-
-    /* Boot 4: Replay attack presenting old SVN=3 with BootMedia floor POISONED to 0 -> guest CRB NV_Read returns 4 -> DENY_ROLLBACK! */
-    if (tpm_perm_load_init(perm_path) != 0 || tpm_nv_counter_read(ctr_idx, &ctr4) != 0 || tpm_shutdown_clear() != 0) {
-        TPMLIB_Terminate(); fprintf(stderr, "soak: b4 NV read failed\n"); return 1;
-    }
-    TPMLIB_Terminate();
-    RunRes b4 = run_once_cfg(kvm_fd, img, 0, 0, 0, 0, 0, 0, 0, ma, mb, 3, 0, perm_path, 1, 0, 1);
-
-    /* Boot 5: Post-power-cut AOSPV2 rollover convergence with persisted CTR-BOOT==4 read by guest over CRB MMIO! */
-    if (tpm_perm_load_init(perm_path) != 0 || tpm_nv_counter_read(ctr_idx, &ctr5) != 0 || tpm_shutdown_clear() != 0) {
-        TPMLIB_Terminate(); fprintf(stderr, "soak: b5 NV read failed\n"); return 1;
-    }
-    TPMLIB_Terminate();
-    RunRes b5 = run_once_cfg(kvm_fd, img, 0, 0, 0, 0, 0, 0, 2, ma, mb, 4, 0, perm_path, 1, 1, 1);
-
-    uint64_t max_pm = b1.peak_mem;
-    if (b2.peak_mem > max_pm) max_pm = b2.peak_mem;
-    if (b3.peak_mem > max_pm) max_pm = b3.peak_mem;
-    if (b5.peak_mem > max_pm) max_pm = b5.peak_mem;
-    int ok = (ctr1 == 3ULL && ctr2 == 3ULL && ctr3 == 4ULL && ctr4 == 4ULL && ctr5 == 4ULL &&
-              b1.ok && b1.crb_zero_verified && strstr(b1.serial, "KERNEL_ENTERED=1") && strstr(b1.serial, "mirror=1") && strstr(b1.serial, "choice=1") &&
-              b2.ok && b2.crb_zero_verified && strstr(b2.serial, "KERNEL_ENTERED=1") && strstr(b2.serial, "mirror=2") && strstr(b2.serial, "choice=1") &&
-              b3.ok && b3.crb_zero_verified && strstr(b3.serial, "KERNEL_ENTERED=1") && strstr(b3.serial, "mirror=1") && strstr(b3.serial, "choice=0") &&
-              b4.ok && b4.crb_zero_verified && strstr(b4.serial, "status=DENY_ROLLBACK") && !strstr(b4.serial, "KERNEL_ENTERED=1") &&
-              b5.ok && b5.crb_zero_verified && strstr(b5.serial, "KERNEL_ENTERED=1") && strstr(b5.serial, "m5_k9_ok=1") &&
-              max_pm >= 131072ULL && max_pm <= 458752ULL);
-    printf("SOAK_K11 ok=%d reboots=5 ctrs=%llu,%llu,%llu,%llu,%llu max_peak_mem=%llu\n",
-           ok, (unsigned long long)ctr1, (unsigned long long)ctr2, (unsigned long long)ctr3,
-           (unsigned long long)ctr4, (unsigned long long)ctr5, (unsigned long long)max_pm);
-    return ok ? 0 : 1;
 }
 
 static int cmp_dbl(const void *a, const void *b) {
@@ -633,7 +387,7 @@ static int cmp_dbl(const void *a, const void *b) {
 int main(int argc, char **argv) {
     const char *guest_path = NULL;
     const char *state_dir = NULL;
-    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, tamper_dup_sec = 0, m5_mode = 0, bench_n = 0, soak = 0;
+    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, tamper_dup_sec = 0, m5_mode = 0, bench_n = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--guest") == 0 && i + 1 < argc) guest_path = argv[++i];
@@ -646,7 +400,6 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tamper-dup-secret") == 0) tamper_dup_sec = 1;
         else if (strcmp(argv[i], "--m5-recovery-reimage") == 0) m5_mode = 1;
         else if (strcmp(argv[i], "--m5-aospv2-rollover") == 0) m5_mode = 2;
-        else if (strcmp(argv[i], "--soak-reboots") == 0) soak = 1;
         else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_n = atoi(argv[++i]);
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 2; }
     }
@@ -665,13 +418,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[SKIP] stage1_kvm_vmm: /dev/kvm unavailable (%s)\n", strerror(errno));
         free(img.buf);
         return 77;
-    }
-
-    if (soak) {
-        int rc = run_soak_reboots(kvm_fd, &img);
-        close(kvm_fd);
-        free(img.buf);
-        return rc;
     }
 
     if (bench_n > 0) {

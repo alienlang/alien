@@ -56,12 +56,11 @@
     (fx- (fxxor b 128) 128))
 
   ;; Unit-stride 32-element signed int8 dot loop over Layout-0 u8-vec blocks (Wave 13 v.sdot shape).
-  ;; Keeps signed-byte decode inline so --wasm-compact inlining caps cannot block v.sdot vectorization.
   (def- block-isum-loop ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64
     (if (fx>= j 32)
       acc
-      (let ((wb (fx- (fxxor (u8-vec-ref w (fx+ wo j)) 128) 128))
-            (ab (fx- (fxxor (u8-vec-ref a (fx+ ao j)) 128) 128)))
+      (let ((wb (s8 (u8-vec-ref w (fx+ wo j))))
+            (ab (s8 (u8-vec-ref a (fx+ ao j)))))
         (block-isum-loop w wo a ao (fx+ j 1) (fx+ acc (fx* wb ab))))))
 
   ;; Exact i32 dot product of 32 signed int8 quants starting at w[w-off..+32) and a[a-off..+32).

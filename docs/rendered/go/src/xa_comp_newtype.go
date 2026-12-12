@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -575,35 +575,19 @@ func xaNtChkField(rest any) any {
 	}
 }
 
-// Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
+// Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
 func xaNtLenSlot(t0 any) any {
 	hn0 := xaNtHeadName(t0)
 	hn := func() any { if (stringp(hn0) && (alLen(hn0) > 1) && alEqual(alAt(hn0, 0), 33)) { return alSub(hn0, 1, alLen(hn0)) }; return hn0 }()
 	if (hn == nil) {
 		return nil
-	} else if (alTruthy(xaStrIn(hn, "vec", "vector")) && alEqual(xaListLen(t0), 3)) {
+	} else if (alEqual(hn, "vec") && alEqual(xaListLen(t0), 3)) {
 		return nth(2, t0)
 	} else if (alTruthy(xaStrIn(hn, "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec")) &&
 		alEqual(xaListLen(t0), 2)) {
 		return nth(1, t0)
 	} else {
 		return nil
-	}
-}
-
-// Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
-func xaNtChkLenExpr(stk any, tps any) any {
-	if (stk == nil) {
-		return true
-	} else {
-		e := alHead(stk)
-		if (symbolp(e) && (!(e == nil)) && alTruthy(member(stringDowncase(alStr(e)), tps))) {
-			return xaNtErr(alCat("length parameter ", alCat(formatSexp(e), " is not supported in a newtype header")))
-		} else if pairp(e) {
-			return xaNtChkLenExpr(alCons(alHead(e), alCons(alTail(e), alTail(stk))), tps)
-		} else {
-			return xaNtChkLenExpr(alTail(stk), tps)
-		}
 	}
 }
 
@@ -614,8 +598,9 @@ func xaNtChkNoLenParam(stk any, tps any) any {
 	} else {
 		t0 := alHead(stk)
 		ls := xaNtLenSlot(t0)
-		_l := func() any { if (ls == nil) { return true }; return xaNtChkLenExpr([]any{ls}, tps) }()
-		if (pairp(t0) && alTruthy(xaProperListP(t0))) {
+		if (symbolp(ls) && (!(ls == nil)) && alTruthy(member(stringDowncase(alStr(ls)), tps))) {
+			return xaNtErr(alCat("length parameter ", alCat(formatSexp(ls), " is not supported in a newtype header")))
+		} else if (pairp(t0) && alTruthy(xaProperListP(t0))) {
 			return xaNtChkNoLenParam(xaRevPrepend(t0, alTail(stk)), tps)
 		} else {
 			return xaNtChkNoLenParam(alTail(stk), tps)
@@ -2630,11 +2615,10 @@ func xaNtRwBinds(bs any, stbl any, acc any) any {
 		return xaRevPrepend(acc, bs)
 	} else if alTruthy(xaNtTypedBindP(alHead(bs))) {
 		b := alHead(bs)
-		lhs := alHead(b)
 		return xaNtRwBinds(
 			alTail(bs),
 			stbl,
-			alCons(alCons(alCons(alHead(lhs), alCons(xaNtRwType(nth(1, lhs), stbl), xaNtRwList(alTail(alTail(lhs)), stbl, nil))), xaNtRwList(alTail(b), stbl, nil)), acc),
+			alCons(alCons([]any{alHead(alHead(b)), xaNtRwType(nth(1, alHead(b)), stbl)}, xaNtRwList(alTail(b), stbl, nil)), acc),
 		)
 	} else if (pairp(alHead(bs)) && alTruthy(xaProperListP(alHead(bs))) && alEqual(xaListLen(alHead(bs)), 3)) {
 		b := alHead(bs)
@@ -2650,7 +2634,7 @@ func xaNtRwBinds(bs any, stbl any, acc any) any {
 	}
 }
 
-// True for a typed `let` / `let*` / `par-let` binding `((name T ...) e)`: a proper 2-element list whose binder is `(symbol T ...)`.
+// True for a typed `let` / `let*` binding `((name T) e)`: a proper 2-element list whose binder is `(symbol T)`.
 func xaNtTypedBindP(b any) any {
 	return alAnd(
 		pairp(b),
@@ -2667,7 +2651,9 @@ func xaNtTypedBindP(b any) any {
 									return alAnd(
 										xaProperListP(alHead(b)),
 										func() any {
-											return ((xaListLen(alHead(b)) >= 2) && symbolp(alHead(alHead(b))) && (!(alHead(alHead(b)) == nil)))
+											return (alEqual(xaListLen(alHead(b)), 2) &&
+												symbolp(alHead(alHead(b))) &&
+												(!(alHead(alHead(b)) == nil)))
 										},
 									)
 								},
@@ -2680,7 +2666,7 @@ func xaNtTypedBindP(b any) any {
 	)
 }
 
-// Rewrites one form: definitions, lambdas, typed bindings (`let`/`let*`/`par-let`/`bind`/`mv-let`) and struct/ADT fields get their type slots rewritten.
+// Rewrites one form: definitions, lambdas, typed bindings and struct fields get their type slots rewritten.
 func xaNtRwExpr(e any, stbl any) any {
 	hn := xaNtHeadName(e)
 	if (pairp(e) == nil) {
@@ -2693,10 +2679,8 @@ func xaNtRwExpr(e any, stbl any) any {
 		return alCons(alHead(e), alCons(nth(1, e), alCons(xaNtRwParams(nth(2, e), stbl, nil), xaNtRwTail(alTail(alTail(alTail(e))), stbl))))
 	} else if (alEqual(hn, "lambda") && pairp(alTail(e)) && alTruthy(xaProperListP(nth(1, e)))) {
 		return alCons(alHead(e), alCons(xaNtRwParams(nth(1, e), stbl, nil), xaNtRwTail(alTail(alTail(e)), stbl)))
-	} else if (alTruthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(alTail(e))) {
+	} else if (alTruthy(xaStrIn(hn, "let", "let*")) && pairp(alTail(e))) {
 		return alCons(alHead(e), alCons(xaNtRwBinds(nth(1, e), stbl, nil), xaNtRwList(alTail(alTail(e)), stbl, nil)))
-	} else if (alTruthy(xaStrIn(hn, "bind", "mv-let")) && pairp(alTail(e))) {
-		return alCons(alHead(e), alCons(xaNtRwParams(nth(1, e), stbl, nil), xaNtRwList(alTail(alTail(e)), stbl, nil)))
 	} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) && pairp(alTail(e)) && (xaNtCarrierP(e) == nil)) {
 		return alCons(alHead(e), alCons(nth(1, e), xaNtRwParams(alTail(alTail(e)), stbl, nil)))
 	} else if (alTruthy(xaStrIn(hn, "data", "defdata")) && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {
@@ -2746,60 +2730,12 @@ func xaNtRwList(xs any, stbl any, acc any) any {
 	}
 }
 
-// Rewrites top-level forms for newtype `!N`/`&N`/affine-`N` wrappers, auto-promoting bare 0-arity type
-// fields on top-level non-carrier `struct`/`defstruct` and `data` declarations before rewriting their types.
-func xaNtRwTopList(forms any, stbl any, acc any) any {
-	if (forms == nil) {
-		return reverse(acc)
-	} else if (pairp(forms) == nil) {
-		return xaRevPrepend(acc, forms)
-	} else {
-		e := alHead(forms)
-		hn := xaNtHeadName(e)
-		ne := func() any {
-			if (alTruthy(xaStrIn(hn, "struct", "defstruct")) &&
-				pairp(alTail(e)) &&
-				alTruthy(xaProperListP(e)) &&
-				(xaNtCarrierP(e) == nil)) {
-				tpset := xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Struct error")), nil)
-				fs := xaMacRewriteFieldsTypePromote(xaMacStructFieldsInWith(e, stbl, tpset), stbl, tpset, nil)
-				return alCons(alHead(e), alCons(nth(1, e), xaNtRwParams(fs, stbl, nil)))
-			} else if (alTruthy(xaStrIn(hn, "data", "defdata")) && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {
-				tpset := xaStrListToAvl(nth(2, xaParseTypeHdr(nth(1, e), "Data error")), nil)
-				return alCons(alHead(e), alCons(nth(1, e), xaNtRwTopVariants(alTail(alTail(e)), stbl, tpset, nil)))
-			} else {
-				return xaNtRwExpr(e, stbl)
-			}
-		}()
-		return xaNtRwTopList(alTail(forms), stbl, alCons(ne, acc))
-	}
-}
-
-// Rewrites top-level ADT variants, auto-promoting bare 0-arity type fields before newtype type rewriting.
-func xaNtRwTopVariants(vs any, stbl any, tpset any, acc any) any {
-	if (vs == nil) {
-		return reverse(acc)
-	} else if (pairp(vs) == nil) {
-		return xaRevPrepend(acc, vs)
-	} else if (pairp(alHead(vs)) && alTruthy(xaProperListP(alHead(vs)))) {
-		fs := xaMacRewriteFieldsTypePromote(alTail(alHead(vs)), stbl, tpset, nil)
-		return xaNtRwTopVariants(
-			alTail(vs),
-			stbl,
-			tpset,
-			alCons(alCons(alHead(alHead(vs)), xaNtRwVfields(fs, stbl, nil)), acc),
-		)
-	} else {
-		return xaNtRwTopVariants(alTail(vs), stbl, tpset, alCons(alHead(vs), acc))
-	}
-}
-
 // Rewrites `!N`, `&N` and bare affine `N` in every type slot after newtype collection (fast no-op without newtypes).
 func xaNtRwForms(forms any, stbl any) any {
 	if (xaSbHasP(" ?nt", stbl) == nil) {
 		return forms
 	} else {
-		return xaNtRwTopList(forms, stbl, nil)
+		return xaNtRwList(forms, stbl, nil)
 	}
 }
 

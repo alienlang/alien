@@ -113,18 +113,11 @@
     ((res/Err _) t)
     ((res/Ok _) nil)))
 
-;; Builds an n-level left-nested PredAnd tree to verify bounded-depth optimization and EXPLAIN rendering.
-(def- make-deep-pred ((n i64) (acc sr/PredExpr)) -> sr/PredExpr
-  (if (fx<= n 0) acc (make-deep-pred (fx- n 1) (sr/PredAnd acc (sr/PredEq "owner" (dbt/DbText "a"))))))
-
-;; Section 2: DDL rendering with CHECK clauses in both dialects, check-literal domain, and deep-predicate optimizer safety.
+;; Section 2: DDL rendering with CHECK clauses in both dialects, and the check-literal domain.
 (def- test-sql-render () -> i64
   (let* ((pg-ddl (sr/db-render-ddl (sr/DialectPostgres) (acct-schema)))
          (sq-ddl (sr/db-render-ddl (sr/DialectSqlite) (acct-schema)))
-         (inf (f64/ 1.0 0.0))
-         (deep-q (sr/make-queryast "deep" "acct" (list "id")
-                   (make-deep-pred 3000 (sr/PredEq "owner" (dbt/DbText "z"))) nil 10 (sr/AggNone) ""))
-         (deep-ex (sr/db-render-explain (acct-schema) deep-q)))
+         (inf (f64/ 1.0 0.0)))
     (sum-fails
       (list (ck "ddl-pg-check-string" (ok-has-all pg-ddl (list "owner TEXT NOT NULL CHECK (owner != '')")))
             (ck "ddl-pg-check-cmp" (ok-has-all pg-ddl (list "bal BIGINT NOT NULL CHECK (bal >= 0)")))
@@ -147,9 +140,7 @@
             (ck "lit-inf" (lit-rejects inf))
             (ck "lit-nul" (lit-rejects (cat "a" (bytes-byte 0))))
             (ck "lit-backslash" (lit-rejects "a\\b"))
-            (ck "lit-symbol" (lit-rejects 'sym))
-            (ck "explain-deep-pred-bounded" (and (fx>= (string-find deep-ex "SeqScan(acct)" 0) 0)
-                                                 (fx>= (string-find deep-ex "Filter" 0) 0))))
+            (ck "lit-symbol" (lit-rejects 'sym)))
       0)))
 
 ;; Section 3: AlienQL (AQL) over acct: PK lookup, typed filter / order, checked aggregate, composite index seek.

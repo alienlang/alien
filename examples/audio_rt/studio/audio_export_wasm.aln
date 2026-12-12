@@ -1,9 +1,8 @@
-;;; examples/audio_rt/studio/audio_export_wasm.aln -- Lean pure-Alien Wasm32 offline WAV & RFC 9639 FLAC
+;;; examples/audio_rt/studio/audio_export_wasm.aln -- Pure-Alien Wasm32 offline WAV & RFC 9639 FLAC
 ;;; exporter for the AlienAudio DSP Studio Web Worker (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 6.3).
-;;; Pure integer kernel (zero f64/unrolled-table bloat) delivering bit-exact RIFF/WAVE and RFC 9639 FLAC.
 ;;;
 ;;; Compiles via:
-;;;   ./build/alien --target wasm32-web --lib -O1 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
+;;;   ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --wasm-no-eh --lib-dir lib \
 ;;;     --file examples/audio_rt/studio/audio_export_wasm.aln --out-obj /tmp/audio_export.wasm
 ;;;
 ;;; Runs strictly off the AudioWorklet thread inside a dedicated Web Worker (pure-Alien Wasm32 evidence class).
@@ -12,614 +11,87 @@
 ;;;   - audio_export_encode_flac(pcm_i16_le_ptr, n_samples, sample_rate, channels, level) -> encoded_len or < 0 on err
 ;;;   - audio_export_copy_out(out_ptr, out_cap) -> bytes_copied
 
+(import result :as res)
+(import audio_pcm :as pcm)
+(import wav :as wav)
+(import flac_enc :as flac)
+
 ;; Maximum interleaved 16-bit samples admitted in one Worker export (30s stereo @ 48 kHz = 2,880,000 samples).
 (def- max-export-samples () -> i64 2880000)
 
-;; Validate common PCM export parameters (`pcm_ptr`, `n_samples`, `sr`, `chans`).
-(def- valid-pcm-args-p ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> bool
-  (and (not (ffi-ptr-null? pcm-ptr))
-       (fx> n-samples 0)
-       (fx<= n-samples (max-export-samples))
-       (fx>= sr 8000)
-       (fx<= sr 192000)
-       (or (fx= chans 1) (fx= chans 2))
-       (fx= (fxmod n-samples chans) 0)))
-
-;; ---------------------------------------------------------------------------
-;; Fast RIFF/WAVE PCM16 encoder (44-byte header + direct u8-vec memmove)
-;; ---------------------------------------------------------------------------
-
-;; Encode raw interleaved 16-bit LE PCM `u8-vec` directly into a canonical 44-byte header + data RIFF/WAVE `u8-vec`.
-(def- encode-wav-u8 ((raw u8-vec) (sr i64) (chans i64)) -> u8-vec
-  (let* ((dlen (u8-vec-len raw))
-         (total (fx+ 44 dlen))
-         (block-align (fxshl chans 1))
-         (byte-rate (fx* sr block-align))
-         ((out !u8-vec) (u8-vec-make total 0))
-         ((out !u8-vec) (u8-vec-copy-str out 0 "RIFF"))
-         ((out !u8-vec) (u8-vec-set-u32 out 4 (fx+ 36 dlen)))
-         ((out !u8-vec) (u8-vec-copy-str out 8 "WAVEfmt "))
-         ((out !u8-vec) (u8-vec-set-u32 out 16 16))
-         ((out !u8-vec) (u8-vec-set-u16 out 20 1))
-         ((out !u8-vec) (u8-vec-set-u16 out 22 chans))
-         ((out !u8-vec) (u8-vec-set-u32 out 24 sr))
-         ((out !u8-vec) (u8-vec-set-u32 out 28 byte-rate))
-         ((out !u8-vec) (u8-vec-set-u16 out 32 block-align))
-         ((out !u8-vec) (u8-vec-set-u16 out 34 16))
-         ((out !u8-vec) (u8-vec-copy-str out 36 "data"))
-         ((out !u8-vec) (u8-vec-set-u32 out 40 dlen)))
-    (u8-vec-copy out 44 raw 0 dlen)))
-
-;; ---------------------------------------------------------------------------
-;; Compact CRC-8 (poly 0x07), CRC-16 (poly 0x8005), and RFC 1321 MD5
-;; ---------------------------------------------------------------------------
-
-;; Compute CRC-8 of one byte value over `k` bit steps (polynomial 0x07).
-(def- crc8-bits ((c i64) (k i64)) -> i64
-  (if (fx= k 0)
-    c
-    (crc8-bits (if (fx= (fxand c 128) 0) (fxand (fxshl c 1) 255) (fxxor (fxand (fxshl c 1) 255) 7))
-               (fx- k 1))))
-
-;; Fill 256-entry CRC-8 lookup table.
-(def- crc8-fill ((tb !i64-vec) (i i64)) -> i64-vec
-  (if (fx= i 256) tb (crc8-fill (i64-vec-set tb i (crc8-bits i 8)) (fx+ i 1))))
-
-;; Compute CRC-8 over string `s[i..n)` with table `tb`.
-(def- crc8-str ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
-  (if (fx>= i n) c (crc8-str tb s (fx+ i 1) n (i64-vec-ref tb (fxxor c (byte s i))))))
-
-;; Compute CRC-16 of one shifted byte over `k` bit steps (polynomial 0x8005).
-(def- crc16-bits ((c i64) (k i64)) -> i64
-  (if (fx= k 0)
-    c
-    (crc16-bits (if (fx= (fxand c 32768) 0) (fxand (fxshl c 1) 65535) (fxxor (fxand (fxshl c 1) 65535) 32773))
-                (fx- k 1))))
-
-;; Fill 256-entry CRC-16 lookup table.
-(def- crc16-fill ((tb !i64-vec) (i i64)) -> i64-vec
-  (if (fx= i 256) tb (crc16-fill (i64-vec-set tb i (crc16-bits (fxshl i 8) 8)) (fx+ i 1))))
-
-;; Compute CRC-16 over string `s[i..n)` with 256-entry table `tb`.
-(def- crc16-str ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
+;; Unpack little-endian signed 16-bit PCM bytes into an affine !i64-vec in place (O(n), zero per-sample copies).
+(def- unpack-i16-le-loop ((raw u8-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
   (if (fx>= i n)
-    c
-    (crc16-str tb s (fx+ i 1) n
-               (fxxor (fxand (fxshl c 8) 65535) (i64-vec-ref tb (fxxor (fxshr c 8) (byte s i)))))))
-
-;; Return the 64 RFC 1321 MD5 sine constants as an `i64-vec`.
-(def- md5-ktab () -> i64-vec
-  (i64-vec-from-list
-    (list 3614090360 3905402710 606105819 3250441966 4118548399 1200080426 2821735955 4249261313
-          1770035416 2336552879 4294925233 2304563134 1804603682 4254626195 2792965006 1236535329
-          4129170786 3225465664 643717713 3921069994 3593408605 38016083 3634488961 3889429448
-          568446438 3275163606 4107603335 1163531501 2850285829 4243563512 1735328473 2368359562
-          4294588738 2272392833 1839030562 4259657740 2763975236 1272893353 4139469664 3200236656
-          681279174 3936430074 3572445317 76029189 3654602809 3873151461 530742520 3299628645
-          4096336452 1126891415 2878612391 4237533241 1700485571 2399980690 4293915773 2240044497
-          1873313359 4264355552 2734768916 1309151649 4149444226 3174756917 718787259 3951481745)))
-
-;; Return the 16 per-round MD5 left-rotation amounts (4 per round).
-(def- md5-stab () -> i64-vec
-  (i64-vec-from-list (list 7 12 17 22 5 9 14 20 4 11 16 23 6 10 15 21)))
-
-;; Execute 64 rounds of RFC 1321 MD5 compression on 64-byte block `raw[off..off+64)`.
-(def- md5-rounds ((i i64) (a i64) (b i64) (c i64) (d i64) (raw u8-vec) (off i64)
-                  (kt i64-vec) (st i64-vec)) -> (values i64 i64 i64 i64)
-  (if (fx= i 64)
-    (values a b c d)
-    (let* ((r (fxshr i 4))
-           (f (case r
-                (0 (fxxor d (fxand b (fxxor c d))))
-                (1 (fxxor c (fxand d (fxxor b c))))
-                (2 (fxxor b (fxxor c d)))
-                (else (fxxor c (fxor b (fxxor d 4294967295))))))
-           (g (case r
-                (0 i)
-                (1 (fxand (fx+ (fx* 5 i) 1) 15))
-                (2 (fxand (fx+ (fx* 3 i) 5) 15))
-                (else (fxand (fx* 7 i) 15))))
-           (s (i64-vec-ref st (fxor (fxshl r 2) (fxand i 3))))
-           (wg (u8-vec-u32-at raw (fx+ off (fxshl g 2))))
-           (t0 (fxand (fx+ (fx+ a f) (fx+ (i64-vec-ref kt i) wg)) 4294967295))
-           (rot (fxand (fxor (fxshl t0 s) (fxshr t0 (fx- 32 s))) 4294967295))
-           (nb (fxand (fx+ b rot) 4294967295)))
-      (md5-rounds (fx+ i 1) d nb b c raw off kt st))))
-
-;; Compress full 64-byte blocks of `raw` starting at `off` until `off + 64 > n`.
-(def- md5-blocks ((raw u8-vec) (off i64) (n i64) (a i64) (b i64) (c i64) (d i64)
-                  (kt i64-vec) (st i64-vec)) -> (values i64 i64 i64 i64)
-  (if (fx> (fx+ off 64) n)
-    (values a b c d)
-    (bind ((da i64) (db i64) (dc i64) (dd i64)) (md5-rounds 0 a b c d raw off kt st)
-      (md5-blocks raw (fx+ off 64) n
-                  (fxand (fx+ a da) 4294967295) (fxand (fx+ b db) 4294967295)
-                  (fxand (fx+ c dc) 4294967295) (fxand (fx+ d dd) 4294967295) kt st))))
-
-;; Compute 16-byte RFC 1321 MD5 digest of `u8-vec` `raw[0..n)`.
-(def- md5-u8-vec ((raw u8-vec)) -> str
-  (let* ((n (u8-vec-len raw))
-         (kt (md5-ktab))
-         (st (md5-stab))
-         (full (fx- n (fxand n 63)))
-         (rem (fx- n full))
-         (pad-len (if (fx< rem 56) 64 128))
-         ((tail !u8-vec) (u8-vec-make pad-len 0))
-         ((tail !u8-vec) (if (fx> rem 0) (u8-vec-copy tail 0 raw full rem) tail))
-         ((tail !u8-vec) (u8-vec-set tail rem 128))
-         (bits-lo (fxand (fxshl n 3) 4294967295))
-         (bits-hi (fxshr n 29))
-         ((tail !u8-vec) (u8-vec-set-u32 tail (fx- pad-len 8) bits-lo))
-         ((tail !u8-vec) (u8-vec-set-u32 tail (fx- pad-len 4) bits-hi)))
-    (bind ((a0 i64) (b0 i64) (c0 i64) (d0 i64))
-      (md5-blocks raw 0 full 1732584193 4023233417 2562383102 271733878 kt st)
-      (bind ((a1 i64) (b1 i64) (c1 i64) (d1 i64))
-        (md5-blocks tail 0 pad-len a0 b0 c0 d0 kt st)
-        (let* ((sb (strbuf-new 16))
-               (sb (strbuf-push-u32! sb a1))
-               (sb (strbuf-push-u32! sb b1))
-               (sb (strbuf-push-u32! sb c1))
-               (sb (strbuf-push-u32! sb d1)))
-          (strbuf-to-str sb))))))
-
-;; ---------------------------------------------------------------------------
-;; Big-endian bit writer & RFC 9639 FLAC subframe/frame encoder
-;; ---------------------------------------------------------------------------
-
-;; Flush full bytes from MSB-first accumulator `(sb, acc, bits)` until `bits < 8`.
-(def- bw-flush ((sb any) (acc i64) (bits i64)) -> (values any i64 i64)
-  (if (fx< bits 8)
-    (values sb acc bits)
-    (let* ((sh (fx- bits 8))
-           (b (fxand (fxshr acc sh) 255))
-           (mask (fx- (fxshl 1 sh) 1)))
-      (bw-flush (strbuf-push-byte! sb b) (fxand acc mask) sh))))
-
-;; Append `nb` unsigned bits (`0 <= nb <= 32`) to the bit writer.
-(def- bw-put ((sb any) (acc i64) (bits i64) (val i64) (nb i64)) -> (values any i64 i64)
-  (if (fx<= nb 0)
-    (values sb acc bits)
-    (let* ((mask (fx- (fxshl 1 nb) 1))
-           (v (fxand val mask)))
-      (bw-flush sb (fxor (fxshl acc nb) v) (fx+ bits nb)))))
-
-;; Append `q` zero bits followed by a single `1` bit (unary prefix for Rice coding).
-(def- bw-unary ((sb any) (acc i64) (bits i64) (q i64)) -> (values any i64 i64)
-  (if (fx<= q 24)
-    (bw-put sb acc bits 1 (fx+ q 1))
-    (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 0 24)
-      (bw-unary sb1 a1 b1 (fx- q 24)))))
-
-;; Pad remaining bits to the next byte boundary with zero bits and append CRC-16 footer.
-(def- finish-frame ((sb any) (acc i64) (bits i64) (c16t i64-vec)) -> str
-  (let* ((body (if (fx= bits 0)
-                 (strbuf-to-str sb)
-                 (strbuf-to-str (strbuf-push-byte! sb (fxand (fxshl acc (fx- 8 bits)) 255)))))
-         (c16 (crc16-str c16t body 0 (len body) 0)))
-    (strbuf-to-str
-      (strbuf-push-byte!
-        (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len body) 2)) body) (fxshr c16 8))
-        (fxand c16 255)))))
-
-;; Push UTF-8 coded frame number (RFC 9639 section 9.1.5) to `sb`.
-(def- push-utf8-num ((sb any) (n i64)) -> any
-  (cond
-    ((fx< n 128) (strbuf-push-byte! sb n))
-    ((fx< n 2048)
-     (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr n 6))) (fxor 128 (fxand n 63))))
-    ((fx< n 65536)
-     (let* ((sb (strbuf-push-byte! sb (fxor 224 (fxshr n 12))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
-       (strbuf-push-byte! sb (fxor 128 (fxand n 63)))))
-    (t
-     (let* ((sb (strbuf-push-byte! sb (fxor 240 (fxshr n 18))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 12) 63))))
-            (sb (strbuf-push-byte! sb (fxor 128 (fxand (fxshr n 6) 63)))))
-       (strbuf-push-byte! sb (fxor 128 (fxand n 63)))))))
-
-;; Fold signed residual `r` to non-negative zigzag integer (`0 -> 0, -1 -> 1, 1 -> 2, ...`).
-(def- zigzag ((r i64)) -> i64
-  (if (fx>= r 0) (fxshl r 1) (fx- (fxshl (fx- r) 1) 1)))
-
-;; Integer floor(log2(x)) for `x >= 1`, returning 0 for `x <= 1`.
-(def- ilog2 ((x i64) (acc i64)) -> i64
-  (if (fx<= x 1) acc (ilog2 (fxshr x 1) (fx+ acc 1))))
-
-;; Check whether all samples `x[i..n)` equal `v0`.
-(def- all-equal-p ((x i64-vec) (i i64) (n i64) (v0 i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (fx= (i64-vec-ref x i) v0)) nil)
-    (t (all-equal-p x (fx+ i 1) n v0))))
-
-;; Compute sum of `|residual|` for FIXED orders 0..4 in a single pass over `x[0..n)`.
-(def- fixed-sums-loop ((x i64-vec) (i i64) (n i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64))
-  -> (values i64 i64 i64 i64 i64)
-  (if (fx>= i n)
-    (values s0 s1 s2 s3 s4)
-    (let* ((x0 (i64-vec-ref x i))
-           (a0 (if (fx< x0 0) (fx- x0) x0))
-           (ns0 (fx+ s0 a0)))
-      (if (fx< i 4)
-        (fixed-sums-loop x (fx+ i 1) n ns0 s1 s2 s3 s4)
-        (let* ((x1 (i64-vec-ref x (fx- i 1)))
-               (x2 (i64-vec-ref x (fx- i 2)))
-               (x3 (i64-vec-ref x (fx- i 3)))
-               (x4 (i64-vec-ref x (fx- i 4)))
-               (r1 (fx- x0 x1))
-               (r2 (fx+ (fx- x0 (fxshl x1 1)) x2))
-               (r3 (fx- (fx+ (fx- x0 (fx* 3 x1)) (fx* 3 x2)) x3))
-               (r4 (fx+ (fx- (fx+ (fx- x0 (fxshl x1 2)) (fx* 6 x2)) (fxshl x3 2)) x4))
-               (a1 (if (fx< r1 0) (fx- r1) r1))
-               (a2 (if (fx< r2 0) (fx- r2) r2))
-               (a3 (if (fx< r3 0) (fx- r3) r3))
-               (a4 (if (fx< r4 0) (fx- r4) r4)))
-          (fixed-sums-loop x (fx+ i 1) n ns0 (fx+ s1 a1) (fx+ s2 a2) (fx+ s3 a3) (fx+ s4 a4)))))))
-
-;; Choose best FIXED predictor order in `0..4` (capped at 0 when `n <= 4`).
-(def- best-fixed-order ((x i64-vec) (n i64)) -> i64
-  (if (fx<= n 4)
-    0
-    (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) (fixed-sums-loop x 0 n 0 0 0 0 0)
-      (let* ((o 0) (m s0)
-             (o (if (fx< s1 m) 1 o)) (m (if (fx< s1 m) s1 m))
-             (o (if (fx< s2 m) 2 o)) (m (if (fx< s2 m) s2 m))
-             (o (if (fx< s3 m) 3 o)) (m (if (fx< s3 m) s3 m)))
-        (if (fx< s4 m) 4 o)))))
-
-;; Fill `out` with FIXED order `ord` residuals for `x[ord..n)` and return `(res, max-abs)`.
-(def- fixed-res-loop ((x i64-vec) (ord i64) (i i64) (n i64) (out !i64-vec) (mx i64)) -> (values i64-vec i64)
-  (if (fx>= i n)
-    (values out mx)
-    (let* ((x0 (i64-vec-ref x i))
-           (r (case ord
-                (0 x0)
-                (1 (fx- x0 (i64-vec-ref x (fx- i 1))))
-                (2 (fx+ (fx- x0 (fxshl (i64-vec-ref x (fx- i 1)) 1)) (i64-vec-ref x (fx- i 2))))
-                (3 (fx- (fx+ (fx- x0 (fx* 3 (i64-vec-ref x (fx- i 1)))) (fx* 3 (i64-vec-ref x (fx- i 2))))
-                        (i64-vec-ref x (fx- i 3))))
-                (else (fx+ (fx- (fx+ (fx- x0 (fxshl (i64-vec-ref x (fx- i 1)) 2))
-                                     (fx* 6 (i64-vec-ref x (fx- i 2))))
-                                (fxshl (i64-vec-ref x (fx- i 3)) 2))
-                           (i64-vec-ref x (fx- i 4))))))
-           (a (if (fx< r 0) (fx- r) r)))
-      (fixed-res-loop x ord (fx+ i 1) n (i64-vec-set out i r) (if (fx> a mx) a mx)))))
-
-;; Sum zigzag-folded magnitudes in `res[lo..hi)` for choosing partition Rice parameter `k`.
-(def- part-zz-sum ((res i64-vec) (i i64) (hi i64) (acc i64)) -> i64
-  (if (fx>= i hi) acc (part-zz-sum res (fx+ i 1) hi (fx+ acc (zigzag (i64-vec-ref res i))))))
-
-;; Pick near-optimal Rice parameter `k` in `0..kmax` for partition `res[lo..hi)` in a single pass.
-(def- pick-rice-k ((res i64-vec) (lo i64) (hi i64) (kmax i64)) -> (values i64 i64)
-  (let* ((cnt (fx- hi lo))
-         (sm (part-zz-sum res lo hi 0))
-         (mean (if (fx> cnt 0) (fx/ sm cnt) 0))
-         (k0 (let ((raw (if (fx> mean 1) (ilog2 mean 0) 0)))
-               (if (fx> raw kmax) kmax raw)))
-         (est (fx+ (fxshr sm k0) (fx* cnt (fx+ k0 1)))))
-    (values k0 est)))
-
-;; Emit Rice-coded residuals for `res[i..hi)` with parameter `k` using a fast 52-bit inline accumulator.
-(def- emit-rice-span ((sb any) (acc i64) (bits i64) (res i64-vec) (i i64) (hi i64) (k i64))
-  -> (values any i64 i64)
-  (if (fx>= i hi)
-    (bw-flush sb acc bits)
-    (let* ((u (zigzag (i64-vec-ref res i)))
-           (q (fxshr u k))
-           (rem (fxand u (fx- (fxshl 1 k) 1)))
-           (add (fx+ (fx+ q 1) k)))
-      (if (and (fx<= q 20) (fx<= (fx+ bits add) 52))
-        (let ((na (fxor (fxshl acc add) (fxor (fxshl 1 k) rem)))
-              (nb (fx+ bits add)))
-          (if (fx>= nb 32)
-            (let* ((sh (fx- nb 32))
-                   (w (fxshr na sh))
-                   (sb1 (strbuf-push-byte!
-                          (strbuf-push-byte!
-                            (strbuf-push-byte!
-                              (strbuf-push-byte! sb (fxand (fxshr w 24) 255))
-                              (fxand (fxshr w 16) 255))
-                            (fxand (fxshr w 8) 255))
-                          (fxand w 255))))
-              (emit-rice-span sb1 (fxand na (fx- (fxshl 1 sh) 1)) sh res (fx+ i 1) hi k))
-            (emit-rice-span sb na nb res (fx+ i 1) hi k)))
-        (bind ((sb0 any) (a0 i64) (b0 i64)) (bw-flush sb acc bits)
-          (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-unary sb0 a0 b0 q)
-            (bind ((sb2 any) (a2 i64) (b2 i64)) (bw-put sb1 a1 b1 rem k)
-              (emit-rice-span sb2 a2 b2 res (fx+ i 1) hi k))))))))
-
-;; Choose largest valid partition order `po <= max-po` such that `n` is divisible by `2^po` and `(n >> po) > ord`.
-(def- pick-porder ((n i64) (ord i64) (po i64)) -> i64
-  (cond
-    ((fx<= po 0) 0)
-    ((and (fx= (fxand n (fx- (fxshl 1 po) 1)) 0) (fx> (fxshr n po) ord)) po)
-    (t (pick-porder n ord (fx- po 1)))))
-
-;; Plan Rice parameters for all `2^po` partitions and return `(ks-vec, total-bits, use-rice2)`.
-(def- plan-parts ((res i64-vec) (n i64) (ord i64) (po i64) (p i64) (nparts i64)
-                  (ks !i64-vec) (tot i64) (r2 bool)) -> (values i64-vec i64 bool)
-  (if (fx>= p nparts)
-    (values ks tot r2)
-    (let* ((psize (fxshr n po))
-           (lo (if (fx= p 0) ord (fx* p psize)))
-           (hi (fx* (fx+ p 1) psize)))
-      (bind ((k i64) (b i64)) (pick-rice-k res lo hi 30)
-        (plan-parts res n ord po (fx+ p 1) nparts (i64-vec-set ks p k) (fx+ tot b) (or r2 (fx> k 14)))))))
-
-;; Emit all `2^po` Rice/Rice2 partitions into `(sb, acc, bits)`.
-(def- emit-parts ((sb any) (acc i64) (bits i64) (res i64-vec) (n i64) (ord i64) (po i64)
-                  (p i64) (nparts i64) (ks i64-vec) (pbits i64)) -> (values any i64 i64)
-  (if (fx>= p nparts)
-    (values sb acc bits)
-    (let* ((psize (fxshr n po))
-           (lo (if (fx= p 0) ord (fx* p psize)))
-           (hi (fx* (fx+ p 1) psize))
-           (k (i64-vec-ref ks p)))
-      (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits k pbits)
-        (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-rice-span sb1 a1 b1 res lo hi k)
-          (emit-parts sb2 a2 b2 res n ord po (fx+ p 1) nparts ks pbits))))))
-
-;; Emit `cnt` raw signed samples `x[i..end)` at `bps` bits each.
-(def- emit-raw-samples ((sb any) (acc i64) (bits i64) (x i64-vec) (i i64) (end i64) (bps i64))
-  -> (values any i64 i64)
-  (if (fx>= i end)
-    (values sb acc bits)
-    (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits (i64-vec-ref x i) bps)
-      (emit-raw-samples sb1 a1 b1 x (fx+ i 1) end bps))))
-
-;; Plan one subframe for channel `x[0..n)` at `bps` bits; `kind`: 0=CONSTANT, 1=VERBATIM, 2=FIXED.
-(def- plan-subframe ((x i64-vec) (n i64) (bps i64) (max-po i64))
-  -> (values i64 i64 i64 bool i64 i64-vec i64-vec)
-  (if (all-equal-p x 1 n (i64-vec-ref x 0))
-    (values 0 0 0 nil (fx+ 8 bps) (i64-vec-make 0 0) (i64-vec-make 0 0))
-    (let* ((ord (best-fixed-order x n))
-           (po (pick-porder n ord max-po))
-           (nparts (fxshl 1 po))
-           (verb-bits (fx+ 8 (fx* n bps))))
-      (bind ((res i64-vec) (mx i64)) (fixed-res-loop x ord ord n (i64-vec-make n 0) 0)
-        (if (fx>= mx 2147483647)
-          (values 1 0 0 nil verb-bits res (i64-vec-make 0 0))
-          (bind ((ks i64-vec) (rbits i64) (r2 bool))
-            (plan-parts res n ord po 0 nparts (i64-vec-make nparts 0) 0 nil)
-            (let* ((pbits (if r2 5 4))
-                   (fix-bits (fx+ (fx+ 14 (fx* ord bps)) (fx+ (fx* nparts pbits) rbits))))
-              (if (fx< fix-bits verb-bits)
-                (values 2 ord po r2 fix-bits res ks)
-                (values 1 0 0 nil verb-bits res ks)))))))))
-
-;; Emit a planned subframe into `(sb, acc, bits)`.
-(def- emit-subframe ((sb any) (acc i64) (bits i64) (x i64-vec) (n i64) (bps i64)
-                     (kind i64) (ord i64) (po i64) (r2 bool) (res i64-vec) (ks i64-vec))
-  -> (values any i64 i64)
-  (cond
-    ((fx= kind 0)
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 0 8)
-       (bw-put sb1 a1 b1 (i64-vec-ref x 0) bps)))
-    ((fx= kind 1)
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits 2 8)
-       (emit-raw-samples sb1 a1 b1 x 0 n bps)))
-    (t
-     (bind ((sb1 any) (a1 i64) (b1 i64)) (bw-put sb acc bits (fxshl (fx+ 8 ord) 1) 8)
-       (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-raw-samples sb1 a1 b1 x 0 ord bps)
-         (bind ((sb3 any) (a3 i64) (b3 i64)) (bw-put sb2 a2 b2 (if r2 1 0) 2)
-           (bind ((sb4 any) (a4 i64) (b4 i64)) (bw-put sb3 a3 b3 po 4)
-             (emit-parts sb4 a4 b4 res n ord po 0 (fxshl 1 po) ks (if r2 5 4)))))))))
-
-;; Map FLAC block size to 4-bit header code (`6` = 8-bit suffix, `7` = 16-bit suffix).
-(def- bs-code ((bs i64)) -> i64
-  (case bs
-    (192 1) (576 2) (1152 3) (2304 4) (4608 5)
-    (256 8) (512 9) (1024 10) (2048 11) (4096 12) (8192 13) (16384 14) (32768 15)
-    (else (if (fx<= bs 256) 6 7))))
-
-;; Map sample rate to 4-bit header code (`0` = read from STREAMINFO).
-(def- sr-code ((sr i64)) -> i64
-  (case sr
-    (88200 1) (176400 2) (192000 3) (8000 4) (16000 5)
-    (22050 6) (24000 7) (32000 8) (44100 9) (48000 10) (96000 11)
-    (else 0)))
-
-;; Build RFC 9639 frame header bytes including trailing CRC-8.
-(def- build-frame-header ((fnum i64) (bs i64) (sr i64) (ch-assign i64) (c8t i64-vec)) -> str
-  (let* ((bc (bs-code bs))
-         (sc (sr-code sr))
-         (sb (strbuf-new 16))
-         (sb (strbuf-push-byte! sb 255))
-         (sb (strbuf-push-byte! sb 248))
-         (sb (strbuf-push-byte! sb (fxor (fxshl bc 4) sc)))
-         (sb (strbuf-push-byte! sb (fxor (fxshl ch-assign 4) 8)))
-         (sb (push-utf8-num sb fnum))
-         (sb (cond
-               ((fx= bc 6) (strbuf-push-byte! sb (fx- bs 1)))
-               ((fx= bc 7)
-                (strbuf-push-byte! (strbuf-push-byte! sb (fxshr (fx- bs 1) 8)) (fxand (fx- bs 1) 255)))
-               (t sb)))
-         (hdr (strbuf-to-str sb))
-         (c8 (crc8-str c8t hdr 0 (len hdr) 0)))
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len hdr) 1)) hdr) c8))))
-
-;; Unpack mono signed 16-bit LE PCM frames `[f0..f0+bs)` from `raw` into `!i64-vec`.
-(def- unpack-mono ((raw u8-vec) (f0 i64) (i i64) (bs i64) (out !i64-vec)) -> i64-vec
-  (if (fx>= i bs)
     out
-    (let* ((u (u8-vec-u16-at raw (fxshl (fx+ f0 i) 1)))
+    (let* ((lo (u8-vec-ref raw (fxshl i 1)))
+           (hi (u8-vec-ref raw (fx+ (fxshl i 1) 1)))
+           (u (fxor lo (fxshl hi 8)))
            (s (if (fx>= u 32768) (fx- u 65536) u)))
-      (unpack-mono raw f0 (fx+ i 1) bs (i64-vec-set out i s)))))
+      (unpack-i16-le-loop raw (fx+ i 1) n (i64-vec-set out i s)))))
 
-;; Unpack stereo signed 16-bit LE PCM frames `[f0..f0+bs)` into `(L, R, M, S)` vectors.
-(def- unpack-stereo ((raw u8-vec) (f0 i64) (i i64) (bs i64)
-                     (lv !i64-vec) (rv !i64-vec) (mv !i64-vec) (sv !i64-vec) (decorr bool))
-  -> (values i64-vec i64-vec i64-vec i64-vec)
-  (if (fx>= i bs)
-    (values lv rv mv sv)
-    (let* ((off (fxshl (fx+ f0 i) 2))
-           (ul (u8-vec-u16-at raw off))
-           (ur (u8-vec-u16-at raw (fx+ off 2)))
-           (l (if (fx>= ul 32768) (fx- ul 65536) ul))
-           (r (if (fx>= ur 32768) (fx- ur 65536) ur)))
-      (if decorr
-        (unpack-stereo raw f0 (fx+ i 1) bs
-                       (i64-vec-set lv i l) (i64-vec-set rv i r)
-                       (i64-vec-set mv i (fxshr (fx+ l r) 1)) (i64-vec-set sv i (fx- l r)) t)
-        (unpack-stereo raw f0 (fx+ i 1) bs (i64-vec-set lv i l) (i64-vec-set rv i r) mv sv nil)))))
+;; Build a validated Pcm value from raw interleaved little-endian i16 bytes in linear memory.
+(def- build-pcm-from-mem ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> (res/Result pcm/Pcm str) !ffi
+  (cond
+    ((ffi-ptr-null? pcm-ptr) (res/Err "null pcm pointer"))
+    ((or (fx<= n-samples 0) (fx> n-samples (max-export-samples))) (res/Err "invalid sample count"))
+    ((or (fx< sr 8000) (fx> sr 192000)) (res/Err "invalid sample rate"))
+    ((or (fx< chans 1) (fx> chans 2)) (res/Err "invalid channel count"))
+    ((not (fx= (fxmod n-samples chans) 0)) (res/Err "sample count not divisible by channels"))
+    (t
+     (let* ((nbytes (fxshl n-samples 1))
+            (raw (ffi-read-bytes pcm-ptr nbytes))
+            (sv (unpack-i16-le-loop raw 0 n-samples (i64-vec-make n-samples 0))))
+       (pcm/pcm-int sr chans 16 sv)))))
 
-;; Encode one complete FLAC frame (header + 1 or 2 subframes + CRC-16 footer).
-(def- encode-one-frame ((raw u8-vec) (fnum i64) (f0 i64) (bs i64) (sr i64) (chans i64)
-                        (max-po i64) (decorr bool) (c8t i64-vec) (c16t i64-vec)) -> str
-  (if (fx= chans 1)
-    (let ((x (unpack-mono raw f0 0 bs (i64-vec-make bs 0))))
-      (bind ((k i64) (ord i64) (po i64) (r2 bool) (_b i64) (res i64-vec) (ks i64-vec))
-        (plan-subframe x bs 16 max-po)
-        (let* ((hdr (build-frame-header fnum bs sr 0 c8t))
-               (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 1) 64)) hdr)))
-          (bind ((sb1 any) (a1 i64) (b1 i64)) (emit-subframe sb0 0 0 x bs 16 k ord po r2 res ks)
-            (finish-frame sb1 a1 b1 c16t)))))
-    (bind ((lv i64-vec) (rv i64-vec) (mv i64-vec) (sv i64-vec))
-      (unpack-stereo raw f0 0 bs (i64-vec-make bs 0) (i64-vec-make bs 0)
-                     (i64-vec-make (if decorr bs 0) 0) (i64-vec-make (if decorr bs 0) 0) decorr)
-      (bind ((kl i64) (ol i64) (pol i64) (r2l bool) (bl i64) (resl i64-vec) (ksl i64-vec))
-        (plan-subframe lv bs 16 max-po)
-        (bind ((kr i64) (or0 i64) (por i64) (r2r bool) (br i64) (resr i64-vec) (ksr i64-vec))
-          (plan-subframe rv bs 16 max-po)
-          (if (not decorr)
-            (let* ((hdr (build-frame-header fnum bs sr 1 c8t))
-                   (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 2) 64)) hdr)))
-              (bind ((sb1 any) (a1 i64) (b1 i64)) (emit-subframe sb0 0 0 lv bs 16 kl ol pol r2l resl ksl)
-                (bind ((sb2 any) (a2 i64) (b2 i64)) (emit-subframe sb1 a1 b1 rv bs 16 kr or0 por r2r resr ksr)
-                  (finish-frame sb2 a2 b2 c16t))))
-            (bind ((km i64) (om i64) (pom i64) (r2m bool) (bm i64) (resm i64-vec) (ksm i64-vec))
-              (plan-subframe mv bs 16 max-po)
-              (bind ((ks0 i64) (os i64) (pos0 i64) (r2s bool) (bs0 i64) (ress i64-vec) (kss i64-vec))
-                (plan-subframe sv bs 17 max-po)
-                (let* ((c-ind (fx+ bl br))
-                       (c-ls (fx+ bl bs0))
-                       (c-sr (fx+ bs0 br))
-                       (c-ms (fx+ bm bs0))
-                       (ca 1) (best c-ind)
-                       (ca (if (fx< c-ls best) 8 ca)) (best (if (fx< c-ls best) c-ls best))
-                       (ca (if (fx< c-sr best) 9 ca)) (best (if (fx< c-sr best) c-sr best))
-                       (ca (if (fx< c-ms best) 10 ca))
-                       (hdr (build-frame-header fnum bs sr ca c8t))
-                       (sb0 (strbuf-push-str! (strbuf-new (fx+ (fxshl bs 2) 64)) hdr)))
-                  (bind ((sb1 any) (a1 i64) (b1 i64))
-                    (cond
-                      ((fx= ca 9) (emit-subframe sb0 0 0 sv bs 17 ks0 os pos0 r2s ress kss))
-                      ((fx= ca 10) (emit-subframe sb0 0 0 mv bs 16 km om pom r2m resm ksm))
-                      (t (emit-subframe sb0 0 0 lv bs 16 kl ol pol r2l resl ksl)))
-                    (bind ((sb2 any) (a2 i64) (b2 i64))
-                      (cond
-                        ((or (fx= ca 8) (fx= ca 10)) (emit-subframe sb1 a1 b1 sv bs 17 ks0 os pos0 r2s ress kss))
-                        (t (emit-subframe sb1 a1 b1 rv bs 16 kr or0 por r2r resr ksr)))
-                      (finish-frame sb2 a2 b2 c16t))))))))))))
-
-;; Tail-recursively encode all frames into `sb`, tracking `(min-frame, max-frame)`.
-(def- encode-frames-loop ((raw u8-vec) (fnum i64) (f0 i64) (n-frames i64) (bsize i64) (sr i64) (chans i64)
-                          (max-po i64) (decorr bool) (c8t i64-vec) (c16t i64-vec)
-                          (sb any) (minf i64) (maxf i64)) -> (values str i64 i64)
-  (if (fx>= f0 n-frames)
-    (values (strbuf-to-str sb) (if (fx> minf 16777215) 0 minf) (if (fx> maxf 16777215) 16777215 maxf))
-    (let* ((rem (fx- n-frames f0))
-           (bs (if (fx< rem bsize) rem bsize))
-           (fr (encode-one-frame raw fnum f0 bs sr chans max-po decorr c8t c16t))
-           (fl (len fr))
-           (nmin (if (fx< fl minf) fl minf))
-           (nmax (if (fx> fl maxf) fl maxf)))
-      (encode-frames-loop raw (fx+ fnum 1) (fx+ f0 bs) n-frames bsize sr chans max-po decorr c8t c16t
-                          (strbuf-push-str! sb fr) nmin nmax))))
-
-;; Build 42-byte `fLaC` marker + STREAMINFO metadata block.
-(def- build-streaminfo ((bsize i64) (minf i64) (maxf i64) (sr i64) (chans i64) (n-frames i64) (md5 str)) -> str
-  (let* ((w0 (fxor (fxor (fxshl sr 12) (fxshl (fx- chans 1) 9)) (fxor (fxshl 15 4) (fxshr n-frames 32))))
-         (w1 (fxand n-frames 4294967295))
-         (sb (strbuf-new 42))
-         (sb (strbuf-push-str! sb "fLaC"))
-         (sb (strbuf-push-byte! sb 128))
-         (sb (strbuf-push-byte! sb 0))
-         (sb (strbuf-push-byte! sb 0))
-         (sb (strbuf-push-byte! sb 34))
-         (sb (strbuf-push-byte! sb (fxshr bsize 8)))
-         (sb (strbuf-push-byte! sb (fxand bsize 255)))
-         (sb (strbuf-push-byte! sb (fxshr bsize 8)))
-         (sb (strbuf-push-byte! sb (fxand bsize 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr minf 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr minf 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand minf 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr maxf 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr maxf 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand maxf 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 24) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w0 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand w0 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 24) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 16) 255)))
-         (sb (strbuf-push-byte! sb (fxand (fxshr w1 8) 255)))
-         (sb (strbuf-push-byte! sb (fxand w1 255))))
-    (strbuf-to-str (strbuf-push-str! sb md5))))
-
-;; Encode raw 16-bit LE PCM `u8-vec` into RFC 9639 FLAC byte string at compression `level` (0..8).
-(def- encode-flac-str ((raw u8-vec) (n-frames i64) (sr i64) (chans i64) (level i64)) -> str
-  (let* ((lv (cond ((fx< level 0) 0) ((fx> level 8) 8) (t level)))
-         (bsize (if (fx<= lv 2) 1152 2048))
-         (max-po (cond ((fx<= lv 2) 3) ((fx<= lv 5) 4) (t 5)))
-         (decorr (and (fx= chans 2) (fx>= lv 1)))
-         (c8t (crc8-fill (i64-vec-make 256 0) 0))
-         (c16t (crc16-fill (i64-vec-make 256 0) 0))
-         (md5 (md5-u8-vec raw)))
-    (bind ((frames str) (minf i64) (maxf i64))
-      (encode-frames-loop raw 0 0 n-frames bsize sr chans max-po decorr c8t c16t
-                          (strbuf-new (fx+ (fxshr (u8-vec-len raw) 1) 256)) 16777216 0)
-      (let ((si (build-streaminfo bsize minf maxf sr chans n-frames md5)))
-        (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 42 (len frames))) si) frames))))))
-
-;; ---------------------------------------------------------------------------
-;; Exported Wasm32 C-ABI entry points
-;; ---------------------------------------------------------------------------
+;; Select a Wasm32 stack-safe RFC 9639 block size keeping total frame count <= 100 through max-export-samples.
+(def- safe-flac-opts ((level i64) (n-frames i64)) -> flac/FlacEncOpts
+  (let* ((clamped (cond ((fx< level 0) 0) ((fx> level 8) 8) (t level)))
+         (base (flac/enc-level clamped))
+         (lim (if (fx<= clamped 2) 115200 409600)))
+    (if (fx<= n-frames lim)
+      base
+      (flac/with-blocksize base (if (fx<= n-frames 1638400) 16384 32768)))))
 
 ;; Encode interleaved 16-bit PCM into RIFF/WAVE bytes; clears prior state, stores result, and returns byte length.
 (def audio-export-encode-wav ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> i64 !ffi
   (progn
     (ffi-state-set nil)
-    (if (not (valid-pcm-args-p pcm-ptr n-samples sr chans))
-      -1
-      (let* ((raw (ffi-read-bytes pcm-ptr (fxshl n-samples 1)))
-             (out (encode-wav-u8 raw sr chans)))
-        (progn
-          (ffi-state-set out)
-          (u8-vec-len out))))))
+    (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+      ((res/Err _) -1)
+      ((res/Ok p)
+       (match (wav/wav-encode p)
+         ((res/Err _) -2)
+         ((res/Ok out)
+          (progn
+            (ffi-state-set out)
+            (len out))))))))
 
 ;; Encode interleaved 16-bit PCM into RFC 9639 FLAC bytes (level 0..8); clears prior state and returns byte length.
 (def audio-export-encode-flac ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64) (level i64)) -> i64 !ffi
   (progn
     (ffi-state-set nil)
-    (if (not (valid-pcm-args-p pcm-ptr n-samples sr chans))
-      -1
-      (let* ((raw (ffi-read-bytes pcm-ptr (fxshl n-samples 1)))
-             (out (encode-flac-str raw (fx/ n-samples chans) sr chans level)))
-        (progn
-          (ffi-state-set out)
-          (len out))))))
+    (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+      ((res/Err _) -1)
+      ((res/Ok p)
+       (let ((opts (safe-flac-opts level (fx/ n-samples chans))))
+         (match (flac/flac-encode-opts p opts)
+           ((res/Err _) -2)
+           ((res/Ok out)
+            (progn
+              (ffi-state-set out)
+              (len out)))))))))
 
 ;; Copy latest encoded WAV or FLAC bytes into caller's linear memory buffer at out-ptr (up to out-cap bytes).
 (def audio-export-copy-out ((out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (cond
-      ((or (ffi-ptr-null? out-ptr) (fx<= out-cap 0)) 0)
-      ((stringp st)
-       (let* ((n (len st))
-              (take (if (fx< n out-cap) n out-cap))
-              (sl (if (fx= take n) st (sub st 0 take))))
-         (progn
-           (ffi-write-bytes out-ptr take sl)
-           take)))
-      ((u8-vecp st)
-       (let* ((n (u8-vec-len st))
-              (take (if (fx< n out-cap) n out-cap))
-              (sl (if (fx= take n) st (u8-vec-copy (u8-vec-make take 0) 0 st 0 take))))
-         (progn
-           (ffi-write-bytes out-ptr take sl)
-           take)))
-      (t 0))))
+    (if (or (not (stringp st)) (ffi-ptr-null? out-ptr) (fx<= out-cap 0))
+      0
+      (let* ((n (len st))
+             (take (if (fx< n out-cap) n out-cap))
+             (sl (if (fx= take n) st (sub st 0 take))))
+        (progn
+          (ffi-write-bytes out-ptr take sl)
+          take)))))
 
 (export-c "audio_export_encode_wav" audio-export-encode-wav
           ((pcm-ptr c-ptr) (n-samples i64) (sr i64) (chans i64)) -> i64)

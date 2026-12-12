@@ -10,9 +10,7 @@
   (import touch.ui :as ui)
   (import touch.layout :as lay)
   (import result :as res)
-  (export reset-cost reset-cost-fits? dry-run-reset-fits?
-          cost-fits-fast? dryrun-props-i32-fast dryrun-props-str-fast
-          dryrun-binds-fast validate-dryrun-leaf-cost)
+  (export reset-cost reset-cost-fits? dry-run-reset-fits?)
 
   ;; Pack bytes and ops in one fixnum so the sizing walk needs no accumulator
   ;; allocations. Check after each addition, well before the op field can carry.
@@ -140,84 +138,6 @@
         (if (or (< pk 1) (> pk 3) (> tlen 65535))
           -1
           (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (fx+ acc (reset-cost (fx+ 11 tlen) 0))))))))
-
-  ;; Inline reset-cost-fits? check matching AM_MAX_PATCH_OPS = 65536 and 4 MiB byte cap.
-  (def cost-fits-fast? ((cost i64)) -> bool
-    (and (>= cost 0)
-         (<= (fxand cost 1048575) 65536)
-         (<= (fxshr cost 20) 4194304)))
-
-  ;; Add conservative FULL_RESET dry-run cost for i32 props of an already-admitted node.
-  (def dryrun-props-i32-fast ((ps (list ui/PropI32)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
-      acc
-      (let* ((x (car ps))
-             (pid (ui/propi32-prop-id x)))
-        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-          (let ((na (fx+ acc 11534337)))
-            (if (cost-fits-fast? na) (dryrun-props-i32-fast (cdr ps) na) -1))
-          (dryrun-props-i32-fast (cdr ps) acc)))))
-
-  ;; Add conservative FULL_RESET dry-run cost for string props of an already-admitted node.
-  (def dryrun-props-str-fast ((ps (list ui/PropStr)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
-      acc
-      (let ((slen (len (ui/propstr-val (car ps)))))
-        (if (> slen 0)
-          (let ((na (fx+ acc (fx+ (fxshl (fx+ 9 slen) 20) 1))))
-            (if (cost-fits-fast? na) (dryrun-props-str-fast (cdr ps) na) -1))
-          (dryrun-props-str-fast (cdr ps) acc)))))
-
-  ;; Add conservative FULL_RESET dry-run cost for event binds of an already-admitted node.
-  (def dryrun-binds-fast ((bs (list ui/EventBind)) (acc i64)) -> i64
-    (cond
-      ((or (null bs) (< acc 0)) acc)
-      ((= (ui/eventbind-handler-id (car bs)) 0) (dryrun-binds-fast (cdr bs) acc))
-      (t (let ((na (fx+ acc 10485761)))
-           (if (cost-fits-fast? na) (dryrun-binds-fast (cdr bs) na) -1)))))
-
-  ;; Pure-register cost accumulation for a single leaf LayoutNode (zero ht array traffic).
-  ;; Fast-paths plain AM_VIEW_TEXT with 1 non-empty str prop and no scroll-info in a single add.
-  (def validate-dryrun-leaf-cost ((ln lay/LayoutNode) (c0 i64)) -> i64
-    (let* ((vn (lay/layoutnode-vnode ln))
-           (kind (ui/vnode-kind vn)))
-      (cond
-        ((or (= kind 6) (= kind 9)) -2)
-        ((< c0 0) -1)
-        ((and (= kind 4) (null (ui/vnode-props-i32 vn)) (null (ui/vnode-binds vn))
-              (res/none-p (lay/layoutnode-scroll-info ln)))
-         (let ((vn-ps (ui/vnode-props-str vn)))
-           (if (and (not (null vn-ps)) (null (cdr vn-ps)))
-             (let* ((sl (len (ui/propstr-val (car vn-ps))))
-                    (c5 (if (> sl 0) (fx+ c0 (fx+ 51380228 (fxshl sl 20))) (fx+ c0 41943043))))
-               (if (cost-fits-fast? c5) c5 -1))
-             (let* ((c1 (fx+ c0 41943043))
-                    (c3 (if (null vn-ps) c1 (dryrun-props-str-fast vn-ps c1))))
-               (if (cost-fits-fast? c3) c3 -1)))))
-        (t
-         (let* ((c1 (fx+ c0 41943043))
-                (vn-pi (ui/vnode-props-i32 vn))
-                (vn-ps (ui/vnode-props-str vn))
-                (vn-bs (ui/vnode-binds vn))
-                (c2 (if (null vn-pi) c1 (dryrun-props-i32-fast vn-pi c1)))
-                (c3 (cond
-                      ((or (< c2 0) (null vn-ps)) c2)
-                      ((null (cdr vn-ps))
-                       (let ((sl (len (ui/propstr-val (car vn-ps)))))
-                         (if (> sl 0)
-                           (let ((na (fx+ c2 (fx+ (fxshl (fx+ 9 sl) 20) 1))))
-                             (if (cost-fits-fast? na) na -1))
-                           c2)))
-                      (t (dryrun-props-str-fast vn-ps c2))))
-                (c4 (if (or (< c3 0) (null vn-bs)) c3 (dryrun-binds-fast vn-bs c3)))
-                (c5 (match (lay/layoutnode-scroll-info ln)
-                      ((res/None) c4)
-                      ((res/Some si)
-                       (if (or (< c4 0) (< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
-                         -1
-                         (fx+ c4 17825793))))))
-           (if (cost-fits-fast? c5) c5 -1))))))
 
   ;; Prove a FULL_RESET fits without mounting or encoding it. The sizing walk
   ;; uses conservative bounds; an inconclusive result defers to the encoder.

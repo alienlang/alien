@@ -92,8 +92,6 @@ pub fn xac_fs_flag_name(opts: XacOpts, k: String) -> String {
         "--debug-prefix-map"
     } else if (k == "target-set") {
         "--target"
-    } else if (k == "freestanding") {
-        "--freestanding"
     } else {
         xac_flag_for_key(opts, k)
     }

@@ -11,20 +11,18 @@
 (import browser.web_v18_paint :as p18)
 (import browser.web_v18_bidi :as bd18)
 
-;; Paint 1280x720 RGBA in L2-cache-hot 90-row horizontal strips straight into `out-buf`, with per-strip `with-arena`
-;; so every strip reuses the exact same L2-hot 460 KiB arena region (zero 3.69 MiB heap/arena growth on warm frames).
+;; Paint 1280x720 RGBA in L2-cache-hot horizontal strips straight into `out-buf` (avoids 3.69 MiB full-frame
+;; allocation/zero-fill jitter on warm frames while still performing fresh HTML parse + CSS cascade + layout + paint).
 (def- paint-strips-arm64! ((pg we/WebPage) (vw i64) (vh i64) (y i64) (sh i64) (out-buf any)) -> i64 !ffi
   (if (fx>= y vh)
     0
     (let* ((h (let ((rem (fx- vh y))) (if (fx< rem sh) rem sh)))
            (nb (fxshl (fx* vw h) 2))
-           (wrote
-             (with-arena
-               (let* (((b0 !u8-vec) (pt/buf-make vw h))
-                      ((b1 !u8-vec) (we/web-paint-page! b0 vw h 16 y (we/web-page-with-strip-offset pg y)
-                                      nil nil nil nil nil nil))
-                      ((b2 !u8-vec) (if (fx= y 0) (p18/v18-fill-span-rgba! b1 vw h 0 0 4 14 165 233 255) b1)))
-                 (ffi-write-bytes (ffi-ptr-add out-buf (fxshl (fx* y vw) 2)) nb b2)))))
+           ((b0 !u8-vec) (pt/buf-make vw h))
+           ((b1 !u8-vec) (we/web-paint-page! b0 vw h 16 y (we/web-page-with-strip-offset pg y)
+                           nil nil nil nil nil nil))
+           ((b2 !u8-vec) (if (fx= y 0) (p18/v18-fill-span-rgba! b1 vw h 0 0 4 14 165 233 255) b1))
+           (wrote (ffi-write-bytes (ffi-ptr-add out-buf (fxshl (fx* y vw) 2)) nb b2)))
       (if (fx= wrote nb) (paint-strips-arm64! pg vw vh (fx+ y h) sh out-buf) -1))))
 
 ;; Render an untrusted HTML fixture at CSS viewport (vw, vh) and write RGBA backing pixels into out-buf.
@@ -42,7 +40,7 @@
                      nil nil nil nil nil nil (lim/browser-default-limits) nil (map) nil 0 nil 1))
                (_t (bd18/v18-strip-chrome-bidi (we/webpage-title pg)))
                (_r (w18/v18-norm-radii 0 0 vw vh 12 12 12 12)))
-          (if (fx= (paint-strips-arm64! pg vw vh 0 90 out-buf) 0) need -1))))))
+          (if (fx= (paint-strips-arm64! pg vw vh 0 180 out-buf) 0) need -1))))))
 
 (export-c "ab_v18_render_html_rgba" ab-v18-render-html-rgba
   ((url-ptr c-ptr) (url-len i64) (html-ptr c-ptr) (html-len i64)

@@ -759,12 +759,11 @@ fun xaBeX64PeepStaticJcc(cc: Any?, lastFlags: Any?, constM: Any?): Any? {
         when {
             ((tag == "test-rr" && nth(1L, lf) == nth(2L, lf)) || tag == "logic") -> {
                 val k = xaBeX64PeepAlGet(if (tag == "logic") lf.second else nth(1L, lf), constM)
-                val k64 = if (numberp(k)) k % java.math.BigInteger("18446744073709551616") else k
                 when {
-                    k64 == null -> {
+                    k == null -> {
                         return null
                     }
-                    k64 == 0L -> {
+                    k == 0L -> {
                         when (cc) {
                             "e" -> {
                                 return "taken"
@@ -777,7 +776,7 @@ fun xaBeX64PeepStaticJcc(cc: Any?, lastFlags: Any?, constM: Any?): Any? {
                             }
                         }
                     }
-                    (k64 == "nz" || (numberp(k64) && !(k64 == 0L))) -> {
+                    (k == "nz" || (numberp(k) && !(k == 0L))) -> {
                         when (cc) {
                             "e" -> {
                                 return "not-taken"

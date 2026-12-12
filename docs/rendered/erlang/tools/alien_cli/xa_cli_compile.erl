@@ -938,27 +938,32 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                         true -> xac_err_opts(Opts, "compile", "output aliases the XAO linker", 1, T0);
                         false ->
                             ManOpt = maps:get("manifest", Opts, nil),
-                            Mtxt = case (ManOpt =:= nil orelse ManOpt =:= []) of
-                                true ->
-                                    Xfiles = maps:get("xao-files", Opts, nil),
-                                    case (Xfiles =:= nil orelse Xfiles =:= []) of
-                                        true -> (maps:get("file", Opts, nil) ++ "\n");
-                                        false -> (string_join(Xfiles, "\n") ++ "\n")
-                                    end;
-                                false -> nil
-                            end,
                             xac_let_ok_with(
                                 e(xac_err_opts(Opts, "compile", e, 1, T0)),
-                                (man_stage(
+                                (tmp_dir(
                                     case (ManOpt =:= nil orelse ManOpt =:= []) of
-                                        true -> xac_stage_source(Mtxt);
+                                        true -> xac_mktemp_dir("xa_cli_man");
                                         false -> [true]
                                     end
                                 ))(),
                                 begin
+                                    TmpMan = case (ManOpt =:= nil orelse ManOpt =:= []) of
+                                        true -> xac_path_join('tmp-dir', "tmp.manifest");
+                                        false -> nil
+                                    end,
                                     ManPath = case (ManOpt =:= nil orelse ManOpt =:= []) of
-                                        true -> al_cdr('man-stage');
+                                        true -> TmpMan;
                                         false -> ManOpt
+                                    end,
+                                    case (not (TmpMan =:= nil orelse TmpMan =:= [])) of
+                                        true ->
+                                            Xfiles = maps:get("xao-files", Opts, nil),
+                                            Mtxt = case (Xfiles =:= nil orelse Xfiles =:= []) of
+                                                true -> (maps:get("file", Opts, nil) ++ "\n");
+                                                false -> (string_join(Xfiles, "\n") ++ "\n")
+                                            end,
+                                            write_file(TmpMan, Mtxt);
+                                        false -> nil
                                     end,
                                     WorkersS = maps:get("workers", Opts, nil),
                                     R0 = lists:reverse([linker, "--manifest", ManPath, "--out-elf", BinPath, "--compiler", Compiler, "--cache-dir", XaoDir]),
@@ -1010,7 +1015,7 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                     Rc = al_nth(0, Ex),
                                     Out = al_nth(1, Ex),
                                     Err = al_nth(2, Ex),
-                                    xac_cleanup_source_stage('man-stage'),
+                                    xac_rm_temp_dir('tmp-dir'),
                                     case ((not (Rc =:= 0)) andalso
                                         al_truthy(xac_elf_exe_target_p(Opts)) andalso
                                         al_truthy(maps:get("xao-nan-fallback", Opts, nil)) andalso
@@ -2515,8 +2520,7 @@ xac_apple_acr_obj_argv(Opts, Compiler, ObjPath) ->
     RTc = xac_push_opt_flag(RBase, "--strict-types", maps:get("strict-types", Opts, nil)),
     R0 = ([ObjPath, "--out-obj", xac_target_name(Opts), "--target", "--"] ++ RTc),
     R1 = xac_push_opt_flag(R0, "--lib", xac_effective_lib_p(Opts)),
-    R1f = xac_push_opt_flag(R1, "--freestanding", maps:get("freestanding", Opts, nil)),
-    R2 = xac_push_opt_kv(R1f, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
+    R2 = xac_push_opt_kv(R1, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
     R2a = xac_push_opt_kv(R2, "--gc-size", maps:get("gc-size", Opts, nil)),
     R2b = xac_push_opt_kv(R2a, "--emit-header", maps:get("emit-header", Opts, nil)),
     R2c = xac_push_opt_kv(R2b, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
@@ -2568,8 +2572,7 @@ xac_stock_obj_compile_argv(Opts, Compiler, ObjPath) ->
     ObjPath
 ]),
     R1 = xac_push_opt_flag(R0, "--lib", xac_effective_lib_p(Opts)),
-    R1f = xac_push_opt_flag(R1, "--freestanding", maps:get("freestanding", Opts, nil)),
-    R2 = xac_push_opt_kv(R1f, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
+    R2 = xac_push_opt_kv(R1, "--lib-prefix", maps:get("lib-prefix", Opts, nil)),
     R3a = xac_push_opt_kv(R2, "--emit-header", maps:get("emit-header", Opts, nil)),
     R3 = xac_push_opt_kv(R3a, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
     R4 = xac_push_opt_kv(R3, "--minos", maps:get("minos", Opts, nil)),

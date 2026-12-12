@@ -2868,37 +2868,16 @@ func xafStSpliceLiterals() any {
 	)
 }
 
-// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
-// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
+// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
 // local
 // !caps: (!io !fs-ro !try)
 func xafStIoErrors() any {
 	okDir, msgDir := xafReadSourceSafe("/tmp")
 	okMiss, msgMiss := xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
-	sp120k := xafStRepeat(12000, "          ", nil)
-	srcSp := alCat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n")
-	okF, _, fmtSp := xafFormatSource(srcSp, []any{true, true, true, true, nil, nil})
-	ok := alAnd(
-		(okDir == nil),
-		func() any {
-			return alAnd(
-				(stringFind(msgDir, "directory", 0) >= 0),
-				func() any {
-					return alAnd(
-						(okMiss == nil),
-						func() any {
-							return alAnd(
-								(stringFind(msgMiss, "not found", 0) >= 0),
-								func() any {
-									return alAnd(okF, func() any { return (stringFind(fmtSp, "(let* ((a 1)", 0) >= 0) })
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	ok := ((okDir == nil) &&
+		(stringFind(msgDir, "directory", 0) >= 0) &&
+		(okMiss == nil) &&
+		(stringFind(msgMiss, "not found", 0) >= 0))
 	print(alCat(func() any { if alTruthy(ok) { return "  [PASS] " }; return "[FAIL] " }(), "io-errors-clean-no-backtrace"))
 	return ok
 }

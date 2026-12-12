@@ -1955,11 +1955,7 @@ fun xaBeA64LowerFusedBr(bid: Any?, lastIns: Any?, term: Any?, nextBid: Any?, air
                 dataMap,
                 st
             )
-            if (res.first == "never") {
-                return xaBeA64EmitJumpToBref(bid, fbref, nextBid, airFn, ctx, res.second)
-            } else {
-                return xaBeA64EmitCcBr(res.first, bid, tbref, fbref, nextBid, airFn, ctx, res.second)
-            }
+            return xaBeA64EmitCcBr(res.first, bid, tbref, fbref, nextBid, airFn, ctx, res.second)
         }
     }
 }
