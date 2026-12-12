@@ -3982,7 +3982,7 @@ func xaBeWasmMvnFnIds(fns any, m any) any {
 	}
 }
 
-// Seed any operand whose symbol/label resolves to a function in `l2n`.
+// Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 // local
 func xaBeWasmMvnSeedOps(ops any, l2n any, seeds any) any {
 	if (ops == nil) {
@@ -3990,13 +3990,25 @@ func xaBeWasmMvnSeedOps(ops any, l2n any, seeds any) any {
 	} else {
 		o := alHead(ops)
 		tg := xaAirVOpTag(o)
-		a1 := func() any { if (alEq(tg, alSym("sym")) || alEq(tg, alSym("lbl")) || alEq(tg, alSym("imm-s"))) { return xaAirVOpArg1(o) }; return nil }()
-		hit := func() any { if ((!(a1 == nil)) && (stringp(a1) || symbolp(a1))) { return alGet(l2n, alStr(a1)) }; return nil }()
-		return xaBeWasmMvnSeedOps(
-			alTail(ops),
-			l2n,
-			func() any { if (hit == nil) { return seeds }; return alPut(seeds, hit, true) }(),
-		)
+		if (alEq(tg, alSym("imm-sym")) ||
+			alEq(tg, alSym("imm-str")) ||
+			alEq(tg, alSym("sym")) ||
+			alEq(tg, alSym("lbl")) ||
+			alEq(tg, alSym("imm-s"))) {
+			a1 := xaAirVOpArg1(o)
+			hit := func() any { if ((!(a1 == nil)) && (stringp(a1) || symbolp(a1))) { return alGet(l2n, alStr(a1)) }; return nil }()
+			return xaBeWasmMvnSeedOps(
+				alTail(ops),
+				l2n,
+				func() any { if (hit == nil) { return seeds }; return alPut(seeds, hit, true) }(),
+			)
+		} else if alEq(tg, alSym("blk-ref")) {
+			return xaBeWasmMvnSeedOps(xaAppendFast(xaAirVOpArg2(o), alTail(ops)), l2n, seeds)
+		} else if alEq(tg, alSym("sw-arm")) {
+			return xaBeWasmMvnSeedOps(alCons(xaAirVOpArg2(o), alTail(ops)), l2n, seeds)
+		} else {
+			return xaBeWasmMvnSeedOps(alTail(ops), l2n, seeds)
+		}
 	}
 }
 
@@ -4013,14 +4025,15 @@ func xaBeWasmMvnScanInsts(insts any, i any, n any, l2n any, seeds any) any {
 			if alEqual(op, "h.clo.new") {
 				cn := xaAirVCalleeName(args)
 				hit := func() any { if stringp(cn) { return alGet(l2n, cn) }; return nil }()
+				s0 := xaBeWasmMvnSeedOps(alTail(args), l2n, seeds)
 				if (hit == nil) {
 					if stringp(cn) {
-						return alPut(seeds, cn, true)
+						return alPut(s0, cn, true)
 					} else {
-						return seeds
+						return s0
 					}
 				} else {
-					return alPut(seeds, hit, true)
+					return alPut(s0, hit, true)
 				}
 			} else if (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt")) {
 				ds := xaAirInstDsts(ins)
@@ -4061,7 +4074,19 @@ func xaBeWasmMvnScanBlks(nm any, blks any, i any, n any, l2n any, seeds any, tad
 		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
 		if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")) {
 			targs := xaAirTermArgs(tm)
-			cal := xaAirVCalleeName(targs)
+			cal0 := xaAirVCalleeName(targs)
+			cal := func() any {
+				if stringp(cal0) {
+					h := alGet(l2n, cal0)
+					if (h == nil) {
+						return cal0
+					} else {
+						return h
+					}
+				} else {
+					return nil
+				}
+			}()
 			s2 := xaBeWasmMvnSeedOps(alTail(targs), l2n, s1)
 			ta2 := func() any { if stringp(cal) { return alPut(tadj, nm, alCons(cal, alGet(tadj, nm))) }; return tadj }()
 			return xaBeWasmMvnScanBlks(nm, blks, alWrap((i + 1)), n, l2n, s2, ta2)
@@ -4072,7 +4097,7 @@ func xaBeWasmMvnScanBlks(nm any, blks any, i any, n any, l2n any, seeds any, tad
 	}
 }
 
-// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+// Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 // local
 func xaBeWasmMvnScanFns(fns any, l2n any, seeds any, tadj any) any {
 	if (fns == nil) {
@@ -4080,7 +4105,7 @@ func xaBeWasmMvnScanFns(fns any, l2n any, seeds any, tadj any) any {
 	} else {
 		f := alHead(fns)
 		nm := xaAirFnName(f)
-		s0 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")) { return alPut(seeds, nm, true) }; return seeds }()
+		s0 := func() any { if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")) || pairp(alTail(xaAirFnRets(f)))) { return alPut(seeds, nm, true) }; return seeds }()
 		blks := xaAirFnBlocks(f)
 		r := xaBeWasmMvnScanBlks(nm, blks, 0, xaAirVNblks(blks), l2n, s0, tadj)
 		return xaBeWasmMvnScanFns(alTail(fns), l2n, alHead(r), alTail(r))

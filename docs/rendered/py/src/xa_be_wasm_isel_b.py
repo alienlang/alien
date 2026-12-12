@@ -3279,7 +3279,7 @@ def xa_be_wasm_mvn_fn_ids(fns, m):
     else:
         return xa_be_wasm_mvn_fn_ids(tail(fns), map_put(m, xa_air_fn_name(head(fns)), xa_air_fn_name(head(fns))))
 
-# Seed any operand whose symbol/label resolves to a function in `l2n`.
+# Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 # local
 def xa_be_wasm_mvn_seed_ops(ops, l2n, seeds):
     if (ops is None):
@@ -3287,13 +3287,20 @@ def xa_be_wasm_mvn_seed_ops(ops, l2n, seeds):
     else:
         o = head(ops)
         tg = xa_air_v_op_tag(o)
-        a1 = (
-            xa_air_v_op_arg1(o)
-            if (al_eq(tg, sym("sym")) or al_eq(tg, sym("lbl")) or al_eq(tg, sym("imm-s")))
-            else None
-        )
-        hit = (l2n.get(str(a1)) if ((not (a1 is None)) and (stringp(a1) or symbolp(a1))) else None)
-        return xa_be_wasm_mvn_seed_ops(tail(ops), l2n, (seeds if (hit is None) else map_put(seeds, hit, True)))
+        if (al_eq(tg, sym("imm-sym")) or
+            al_eq(tg, sym("imm-str")) or
+            al_eq(tg, sym("sym")) or
+            al_eq(tg, sym("lbl")) or
+            al_eq(tg, sym("imm-s"))):
+            a1 = xa_air_v_op_arg1(o)
+            hit = (l2n.get(str(a1)) if ((not (a1 is None)) and (stringp(a1) or symbolp(a1))) else None)
+            return xa_be_wasm_mvn_seed_ops(tail(ops), l2n, (seeds if (hit is None) else map_put(seeds, hit, True)))
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_be_wasm_mvn_seed_ops(xa_append_fast(xa_air_v_op_arg2(o), tail(ops)), l2n, seeds)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_be_wasm_mvn_seed_ops(cons(xa_air_v_op_arg2(o), tail(ops)), l2n, seeds)
+        else:
+            return xa_be_wasm_mvn_seed_ops(tail(ops), l2n, seeds)
 
 # Scan instructions of one block seeding closure-addressed functions into `seeds`.
 # local
@@ -3309,10 +3316,9 @@ def xa_be_wasm_mvn_scan_insts(insts, i, n, l2n, seeds):
                 (
                     lambda hit:
                         (
-                            (map_put(seeds, cn, True) if stringp(cn) else seeds)
-                            if (hit is None)
-                            else map_put(seeds, hit, True)
-                        )
+                            lambda s0:
+                                ((map_put(s0, cn, True) if stringp(cn) else s0) if (hit is None) else map_put(s0, hit, True))
+                        )(xa_be_wasm_mvn_seed_ops(tail(args), l2n, seeds))
                 )((l2n.get(cn) if stringp(cn) else None))
         )(xa_air_v_callee_name(args)) if al_equal(op, "h.clo.new") else ((
             lambda ds:
@@ -3346,7 +3352,8 @@ def xa_be_wasm_mvn_scan_blks(nm, blks, i, n, l2n, seeds, tadj):
         top = ("" if (tm is None) else str(xa_air_term_op(tm)))
         if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u") or al_equal(top, "tailcall.rt")):
             targs = xa_air_term_args(tm)
-            cal = xa_air_v_callee_name(targs)
+            cal0 = xa_air_v_callee_name(targs)
+            cal = ((lambda h: (cal0 if (h is None) else h))(l2n.get(cal0)) if stringp(cal0) else None)
             s2 = xa_be_wasm_mvn_seed_ops(tail(targs), l2n, s1)
             ta2 = (map_put(tadj, nm, cons(cal, tadj.get(nm))) if stringp(cal) else tadj)
             return xa_be_wasm_mvn_scan_blks(nm, blks, al_wrap((i + 1)), n, l2n, s2, ta2)
@@ -3354,7 +3361,7 @@ def xa_be_wasm_mvn_scan_blks(nm, blks, i, n, l2n, seeds, tadj):
             s2 = (s1 if (tm is None) else xa_be_wasm_mvn_seed_ops(xa_air_term_args(tm), l2n, s1))
             return xa_be_wasm_mvn_scan_blks(nm, blks, al_wrap((i + 1)), n, l2n, s2, tadj)
 
-# Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+# Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 # local
 def xa_be_wasm_mvn_scan_fns(fns, l2n, seeds, tadj):
     if (fns is None):
@@ -3364,7 +3371,8 @@ def xa_be_wasm_mvn_scan_fns(fns, l2n, seeds, tadj):
         nm = xa_air_fn_name(f)
         s0 = (
             map_put(seeds, nm, True)
-            if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results"))
+            if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results")) or
+                pairp(tail(xa_air_fn_rets(f))))
             else seeds
         )
         blks = xa_air_fn_blocks(f)

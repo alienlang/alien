@@ -4209,7 +4209,7 @@ xa_be_wasm_mvn_fn_ids(Fns, M) ->
             )
     end.
 
-%% Seed any operand whose symbol/label resolves to a function in `l2n`.
+%% Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 % local
 xa_be_wasm_mvn_seed_ops(Ops, L2n, Seeds) ->
     case (Ops =:= nil orelse Ops =:= []) of
@@ -4217,22 +4217,32 @@ xa_be_wasm_mvn_seed_ops(Ops, L2n, Seeds) ->
         false ->
             O = al_car(Ops),
             Tg = xa_air_v_op_tag(O),
-            A1 = case ((Tg =:= sym) orelse (Tg =:= lbl) orelse (Tg =:= 'imm-s')) of
-                true -> xa_air_v_op_arg1(O);
-                false -> nil
-            end,
-            Hit = case ((not (A1 =:= nil orelse A1 =:= [])) andalso (is_list(A1) orelse is_atom(A1))) of
-                true -> maps:get(al_str(A1), L2n, nil);
-                false -> nil
-            end,
-            xa_be_wasm_mvn_seed_ops(
-                al_cdr(Ops),
-                L2n,
-                case (Hit =:= nil orelse Hit =:= []) of
-                    true -> Seeds;
-                    false -> al_put(Seeds, Hit, true)
+            case ((Tg =:= 'imm-sym') orelse
+                (Tg =:= 'imm-str') orelse
+                (Tg =:= sym) orelse
+                (Tg =:= lbl) orelse
+                (Tg =:= 'imm-s')) of
+                true -> A1 = xa_air_v_op_arg1(O),
+                Hit = case ((not (A1 =:= nil orelse A1 =:= [])) andalso (is_list(A1) orelse is_atom(A1))) of
+                    true -> maps:get(al_str(A1), L2n, nil);
+                    false -> nil
+                end,
+                xa_be_wasm_mvn_seed_ops(
+                    al_cdr(Ops),
+                    L2n,
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> Seeds;
+                        false -> al_put(Seeds, Hit, true)
+                    end
+                );
+                false -> case (Tg =:= 'blk-ref') of
+                    true -> xa_be_wasm_mvn_seed_ops(xa_append_fast(xa_air_v_op_arg2(O), al_cdr(Ops)), L2n, Seeds);
+                    false -> case (Tg =:= 'sw-arm') of
+                        true -> xa_be_wasm_mvn_seed_ops(al_cons(xa_air_v_op_arg2(O), al_cdr(Ops)), L2n, Seeds);
+                        false -> xa_be_wasm_mvn_seed_ops(al_cdr(Ops), L2n, Seeds)
+                    end
                 end
-            )
+            end
     end.
 
 %% Scan instructions of one block seeding closure-addressed functions into `seeds`.
@@ -4250,17 +4260,18 @@ xa_be_wasm_mvn_scan_insts(Insts, I, N, L2n, Seeds) ->
                     true -> maps:get(Cn, L2n, nil);
                     false -> nil
                 end,
+                S0 = xa_be_wasm_mvn_seed_ops(al_cdr(Args), L2n, Seeds),
                 case (Hit =:= nil orelse Hit =:= []) of
                     true ->
                         case is_list(Cn) of
-                            true -> al_put(Seeds, Cn, true);
-                            false -> Seeds
+                            true -> al_put(S0, Cn, true);
+                            false -> S0
                         end;
-                    false -> al_put(Seeds, Hit, true)
+                    false -> al_put(S0, Hit, true)
                 end;
                 false -> case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")) of
                     true -> Ds = xa_air_inst_dsts(Ins),
-                    S0 = xa_be_wasm_mvn_seed_ops(al_cdr(Args), L2n, Seeds),
+                    S0_1 = xa_be_wasm_mvn_seed_ops(al_cdr(Args), L2n, Seeds),
                     case ((is_list(Ds) andalso Ds =/= []) andalso al_pairp(al_cdr(Ds))) of
                         true ->
                             Cn_1 = xa_air_v_callee_name(Args),
@@ -4271,12 +4282,12 @@ xa_be_wasm_mvn_scan_insts(Insts, I, N, L2n, Seeds) ->
                             case (Hit_1 =:= nil orelse Hit_1 =:= []) of
                                 true ->
                                     case is_list(Cn_1) of
-                                        true -> al_put(S0, Cn_1, true);
-                                        false -> S0
+                                        true -> al_put(S0_1, Cn_1, true);
+                                        false -> S0_1
                                     end;
-                                false -> al_put(S0, Hit_1, true)
+                                false -> al_put(S0_1, Hit_1, true)
                             end;
-                        false -> S0
+                        false -> S0_1
                     end;
                     false -> xa_be_wasm_mvn_seed_ops(Args, L2n, Seeds)
                 end
@@ -4301,7 +4312,16 @@ xa_be_wasm_mvn_scan_blks(Nm, Blks, I, N, L2n, Seeds, Tadj) ->
             case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u") orelse (Top =:= "tailcall.rt")) of
                 true ->
                     Targs = xa_air_term_args(Tm),
-                    Cal = xa_air_v_callee_name(Targs),
+                    Cal0 = xa_air_v_callee_name(Targs),
+                    Cal = case is_list(Cal0) of
+                        true ->
+                            H = maps:get(Cal0, L2n, nil),
+                            case (H =:= nil orelse H =:= []) of
+                                true -> Cal0;
+                                false -> H
+                            end;
+                        false -> nil
+                    end,
                     S2 = xa_be_wasm_mvn_seed_ops(al_cdr(Targs), L2n, S1),
                     Ta2 = case is_list(Cal) of
                         true -> al_put(Tadj, Nm, al_cons(Cal, maps:get(Nm, Tadj, nil)));
@@ -4317,7 +4337,7 @@ xa_be_wasm_mvn_scan_blks(Nm, Blks, I, N, L2n, Seeds, Tadj) ->
             end
     end.
 
-%% Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+%% Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 % local
 xa_be_wasm_mvn_scan_fns(Fns, L2n, Seeds, Tadj) ->
     case (Fns =:= nil orelse Fns =:= []) of
@@ -4325,7 +4345,8 @@ xa_be_wasm_mvn_scan_fns(Fns, L2n, Seeds, Tadj) ->
         false ->
             F = al_car(Fns),
             Nm = xa_air_fn_name(F),
-            S0 = case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F), "var-results")) of
+            S0 = case (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(F), "var-results")) orelse
+                al_pairp(al_cdr(xa_air_fn_rets(F)))) of
                 true -> al_put(Seeds, Nm, true);
                 false -> Seeds
             end,

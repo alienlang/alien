@@ -3673,7 +3673,7 @@ fn xa_be_wasm_mvn_fn_ids(fns: Val, m: Val) -> Val {
     }
 }
 
-/// Seed any operand whose symbol/label resolves to a function in `l2n`.
+/// Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 // local
 fn xa_be_wasm_mvn_seed_ops(ops: Val, l2n: Val, seeds: Val) -> Val {
     if ops.is_none() {
@@ -3681,13 +3681,21 @@ fn xa_be_wasm_mvn_seed_ops(ops: Val, l2n: Val, seeds: Val) -> Val {
     } else {
         let o = head(ops);
         let tg = xa_air_v_op_tag(o);
-        let a1 = if (al_eq(tg, sym("sym")) || al_eq(tg, sym("lbl")) || al_eq(tg, sym("imm-s"))) {
-            xa_air_v_op_arg1(o)
+        if (al_eq(tg, sym("imm-sym")) ||
+            al_eq(tg, sym("imm-str")) ||
+            al_eq(tg, sym("sym")) ||
+            al_eq(tg, sym("lbl")) ||
+            al_eq(tg, sym("imm-s"))) {
+            let a1 = xa_air_v_op_arg1(o);
+            let hit = (if ((!a1.is_none()) && (stringp(a1) || symbolp(a1))) { l2n.get(a1.to_string()) } else { None });
+            xa_be_wasm_mvn_seed_ops(tail(ops), l2n, (if hit.is_none() { seeds } else { map_put(seeds, hit, true) }))
+        } else if al_eq(tg, sym("blk-ref")) {
+            xa_be_wasm_mvn_seed_ops(xa_append_fast(xa_air_v_op_arg2(o), tail(ops)), l2n, seeds)
+        } else if al_eq(tg, sym("sw-arm")) {
+            xa_be_wasm_mvn_seed_ops(cons(xa_air_v_op_arg2(o), tail(ops)), l2n, seeds)
         } else {
-            None
-        };
-        let hit = (if ((!a1.is_none()) && (stringp(a1) || symbolp(a1))) { l2n.get(a1.to_string()) } else { None });
-        xa_be_wasm_mvn_seed_ops(tail(ops), l2n, (if hit.is_none() { seeds } else { map_put(seeds, hit, true) }))
+            xa_be_wasm_mvn_seed_ops(tail(ops), l2n, seeds)
+        }
     }
 }
 
@@ -3703,14 +3711,15 @@ fn xa_be_wasm_mvn_scan_insts(insts: Val, i: Val, n: Val, l2n: Val, seeds: Val) -
         let s1 = (if (op == "h.clo.new") { {
             let cn = xa_air_v_callee_name(args);
             let hit = (if stringp(cn) { l2n.get(cn) } else { None });
+            let s0 = xa_be_wasm_mvn_seed_ops(tail(args), l2n, seeds);
             if hit.is_none() {
                 if stringp(cn) {
-                    map_put(seeds, cn, true)
+                    map_put(s0, cn, true)
                 } else {
-                    seeds
+                    s0
                 }
             } else {
-                map_put(seeds, hit, true)
+                map_put(s0, hit, true)
             }
         } } else { (if ((op == "call") || (op == "call.u") || (op == "call.rt")) { {
             let ds = xa_air_inst_dsts(ins);
@@ -3748,7 +3757,19 @@ fn xa_be_wasm_mvn_scan_blks(nm: Val, blks: Val, i: Val, n: Val, l2n: Val, seeds:
         let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
         if ((top == "tailcall") || (top == "tailcall.u") || (top == "tailcall.rt")) {
             let targs = xa_air_term_args(tm);
-            let cal = xa_air_v_callee_name(targs);
+            let cal0 = xa_air_v_callee_name(targs);
+            let cal = if stringp(cal0) {
+                {
+                    let h = l2n.get(cal0);
+                    if h.is_none() {
+                        cal0
+                    } else {
+                        h
+                    }
+                }
+            } else {
+                None
+            };
             let s2 = xa_be_wasm_mvn_seed_ops(tail(targs), l2n, s1);
             let ta2 = (if stringp(cal) { map_put(tadj, nm, cons(cal, tadj.get(nm))) } else { tadj });
             xa_be_wasm_mvn_scan_blks(nm, blks, al_wrap((i + 1)), n, l2n, s2, ta2)
@@ -3759,7 +3780,7 @@ fn xa_be_wasm_mvn_scan_blks(nm: Val, blks: Val, i: Val, n: Val, l2n: Val, seeds:
     }
 }
 
-/// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+/// Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 // local
 fn xa_be_wasm_mvn_scan_fns(fns: Val, l2n: Val, seeds: Val, tadj: Val) -> Val {
     if fns.is_none() {
@@ -3767,7 +3788,8 @@ fn xa_be_wasm_mvn_scan_fns(fns: Val, l2n: Val, seeds: Val, tadj: Val) -> Val {
     } else {
         let f = head(fns);
         let nm = xa_air_fn_name(f);
-        let s0 = if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results"))) {
+        let s0 = if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results"))) ||
+                pairp(tail(xa_air_fn_rets(f)))) {
             map_put(seeds, nm, true)
         } else {
             seeds
