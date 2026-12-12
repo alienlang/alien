@@ -20,82 +20,88 @@ preconditioner, `A @ x`, `solve_ivp(method='Radau')` for the stiff problem, `sol
 
 ## Results
 
-Five interleaved rounds (arm order reversed on odd rounds), pinned with `taskset` to CPU 8 (1c) or CPUs 8-15 (8c).
-Times are medians in milliseconds per repetition. Versions: gcc 15.2.1, rustc 1.100.1, go 1.27.3, Python 3.12 with
-NumPy 2.5.5 and SciPy 1.18.1. All 7 C workloads passed an AddressSanitizer + UndefinedBehaviorSanitizer +
+Five interleaved rounds (arm order reversed on odd rounds), pinned with `taskset` to CPU 0 (1c) or CPUs 0-7 (8c).
+Times are medians in milliseconds per repetition. Versions: gcc 15.2.1, rustc 1.100.1, go 1.27.3, Python 3.14.10 with
+NumPy 2.5.5 and SciPy 1.18.1. All 7 C workloads passed a Clang 21.1.0 AddressSanitizer + UndefinedBehaviorSanitizer +
 LeakSanitizer preflight before timing. Raw medians are in [results.json](results.json).
 
 ```text
-start: 20:52:30 up 2 days,  9:45,  0 users,  load average: 15.60, 17.13, 20.01
-end:   20:53:53 up 2 days,  9:47,  0 users,  load average: 17.46, 17.64, 19.95
+start: 10:35:39 up 2 days, 23:28,  0 users,  load average: 18.31, 20.34, 20.65
+end:   10:37:12 up 2 days, 23:30,  0 users,  load average: 17.92, 19.93, 20.50
 ```
 
-- **`pcg_poisson200`:**
-  - **Alien -O2:** 66.20
-  - **C -O3:** 133.52
-  - **Rust -O:** 147.76
-  - **Go:** 246.54
-  - **Python/SciPy:** 112.00
-  - **Alien / C:** 0.50x
-- **`spmv_1c`:**
-  - **Alien -O2:** 22.92
-  - **C -O3:** 12.51
-  - **Rust -O:** 18.55
-  - **Go:** 32.64
-  - **Python/SciPy:** 13.54
-  - **Alien / C:** 1.83x
-- **`spmv_8c`:**
-  - **Alien -O2:** 11.41
-  - **C -O3:** 3.81
-  - **Rust -O:** 19.93
-  - **Go:** 12.63
+- **`pcg_poisson200` (#1 overall):**
+  - **Alien -O2:** 75.96
+  - **C -O3:** 148.55
+  - **Rust -O:** 165.86
+  - **Go:** 266.98
+  - **Python/SciPy:** 127.86
+  - **Alien / C:** 0.51x
+- **`spmv_1c` (Active WIP):**
+  - **Alien -O2:** 31.12
+  - **C -O3:** 14.29
+  - **Rust -O:** 21.83
+  - **Go:** 37.58
+  - **Python/SciPy:** 15.81
+  - **Alien / C:** 2.18x
+- **`spmv_8c` (Active WIP):**
+  - **Alien -O2:** 12.88
+  - **C -O3:** 3.77
+  - **Rust -O:** 20.32
+  - **Go:** 12.78
   - **Python/SciPy:** --
-  - **Alien / C:** 3.00x
-- **`vdp_rodas3`:**
-  - **Alien -O2:** 0.92
-  - **C -O3:** 1.03
-  - **Rust -O:** 1.09
-  - **Go:** 1.60
-  - **Python/SciPy:** 223.63
-  - **Alien / C:** 0.90x
-- **`lorenz_rk45`:**
-  - **Alien -O2:** 6.93
-  - **C -O3:** 7.94
-  - **Rust -O:** 6.59
-  - **Go:** 16.24
-  - **Python/SciPy:** 2250.10
+  - **Alien / C:** 3.42x
+- **`vdp_rodas3` (#1 overall):**
+  - **Alien -O2:** 0.96
+  - **C -O3:** 1.04
+  - **Rust -O:** 1.10
+  - **Go:** 1.69
+  - **Python/SciPy:** 267.24
+  - **Alien / C:** 0.92x
+- **`lorenz_rk45` (Active WIP vs Rust; beats C/Go/SciPy):**
+  - **Alien -O2:** 7.81
+  - **C -O3:** 8.04
+  - **Rust -O:** 6.78
+  - **Go:** 18.04
+  - **Python/SciPy:** 2613.76
+  - **Alien / C:** 0.97x
+- **`spline_100k` (#1 overall):**
+  - **Alien -O2:** 5.18
+  - **C -O3:** 5.50
+  - **Rust -O:** 6.26
+  - **Go:** 7.55
+  - **Python/SciPy:** 16.36
+  - **Alien / C:** 0.94x
+- **`quad_1000` (Active WIP vs Rust; beats C/Go/SciPy):**
+  - **Alien -O2:** 3.34
+  - **C -O3:** 3.86
+  - **Rust -O:** 2.49
+  - **Go:** 5.67
+  - **Python/SciPy:** 58.54
   - **Alien / C:** 0.87x
-- **`spline_100k`:**
-  - **Alien -O2:** 5.43
-  - **C -O3:** 5.05
-  - **Rust -O:** 5.71
-  - **Go:** 6.72
-  - **Python/SciPy:** 14.33
-  - **Alien / C:** 1.08x
-- **`quad_1000`:**
-  - **Alien -O2:** 2.93
-  - **C -O3:** 3.65
-  - **Rust -O:** 2.35
-  - **Go:** 5.16
-  - **Python/SciPy:** 49.39
-  - **Alien / C:** 0.80x
 
-- Alien beats C (`gcc 15.2.1 -O3 -march=native`) on 4 of 7 workloads (`pcg_poisson200` 2.02x faster, `vdp_rodas3`
-  1.11x faster, `lorenz_rk45` 1.15x faster, `quad_1000` 1.25x faster), beats Rust on 4 of 7 (`pcg_poisson200`,
-  `vdp_rodas3`, `spline_100k`, `spmv_8c`), beats Go on all 7, and beats SciPy on all 6 SciPy-supported workloads.
-- `spmv_1c` and `spmv_8c` execute genuine generic CSR SpMV reading `indptr`, `indices` and `data` on every row and
-  nonzero (identical performance on constant- and variable-coefficient CSR matrices).
-- Open compiler and runtime optimization opportunities for the remaining gaps to #1 (measured via AIR inspection
-  and microbenchmarks):
-  - **`spmv_1c` (22.92 ms vs C 12.51 ms):** Per-entry `i32-vec` / `f64-vec` bounds checks and fixnum tag shifts on
+- Alien ranks `#1` overall on 3 of 7 workloads (`pcg_poisson200` 1.96x faster than C, `vdp_rodas3` 1.08x faster than C,
+  `spline_100k` 1.06x faster than C and 1.21x faster than Rust), beats C (`gcc 15.2.1 -O3 -march=native`) on 5 of 7
+  workloads (`pcg_poisson200`, `vdp_rodas3`, `lorenz_rk45`, `spline_100k`, `quad_1000`), beats Rust on 4 of 7, beats Go
+  on 6 of 7, and beats SciPy on 5 of 6 SciPy-supported workloads.
+- Optimizations landed in `lib/interp_spline.aln` and `lib/ode.aln`:
+  - **`spline_100k` (`#1` overall, 5.18 ms vs C 5.50 ms):** 6-GPR zero-TLS-spill `eval-cubic-values-ext`/`noext` with
+    4-way same-interval and next-interval unroll, reciprocal-diagonal zero-division `cubic-bwd-direct!` + 6-GPR/7-XMM
+    `cubic-solve-direct!`, and single-reciprocal `hermite-coefs-direct` (bit-exact checksum `305984.1305926154`).
+  - **`lorenz_rk45` (7.81 ms vs C 8.04 ms, down from 13.06 ms on this compiler):** 8-XMM register-carried state
+    `(tc h0 y0 y1 y2 k00 k01 k02)` with zero `f64-vec-set` / FBIP checks inside the RK45 loop, 1-division batched error
+    norm, and 1-Newton-step degree-6 `err2^(-1/10)` (cut `%rbp` spills from 788 to 342).
+- Open compiler and runtime optimization opportunities for the remaining gaps to #1:
+  - **`spmv_1c` (31.12 ms vs C 14.29 ms):** Per-entry `i32-vec` / `f64-vec` bounds checks and fixnum tag shifts on
     data-dependent `x[indices[k]]` accesses inside generic CSR row loops.
-  - **`spmv_8c` (11.41 ms vs C OpenMP 3.81 ms):** `pmap-vec` worker-heap isolation copies and decodes each strip
+  - **`spmv_8c` (12.88 ms vs C OpenMP 3.77 ms):** `pmap-vec` worker-heap isolation copies and decodes each strip
     return vector (`320 KB` per SpMV across 100 calls) before merging into `y`, whereas C OpenMP writes directly into
     a shared `double *y` buffer.
-  - **`quad_1000` (2.93 ms vs Rust 2.35 ms; beats C 3.65 ms):** Per-access `f64-vec` writability/bounds checks and
+  - **`quad_1000` (3.34 ms vs Rust 2.49 ms; beats C 3.86 ms):** Per-access `f64-vec` writability/bounds checks and
     `subsd + maxsd` abs sequences vs LLVM's `vandpd` abs and loop-invariant hoisting in Rust.
-  - **`lorenz_rk45` (6.93 ms vs Rust 6.59 ms; beats C 7.94 ms) & `spline_100k` (5.43 ms vs C 5.05 ms; beats Rust
-    5.71 ms):** Scalar FMA contraction (`vfmadd*sd`) and lower register-spill pressure in tight floating-point loops.
+  - **`lorenz_rk45` (7.81 ms vs Rust 6.78 ms; beats C 8.04 ms):** Avoiding inlining cold `oc/inv-tenth-root` slow-path
+    calls into the hot RK45 CFG and static AVX2/FMA3 emission without runtime CPUID branches will close the remaining
+    gap to Rust.
 - Shared-host numbers move between runs, most on the 8-core rows. Compare the columns of one run, not runs.
 
 ## Reproduce

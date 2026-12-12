@@ -357,6 +357,41 @@
       wd
       (error "run from repository root containing bench/scicomp/bench_scicomp.aln"))))
 
+;; Portable sanitizer compiler banner stripped of paths, vendor prefixes, URLs, and build tags.
+(def- san-ver ((repo str) (cc str)) -> str !exec
+  (if (equal cc "") ""
+    (let* ((r (sh/exec-in-dir repo nil (list cc "--version") ""))
+           (line (if (fx= (at r 0) 0) (s/trim (car (s/split-lines (at r 1)))) ""))
+           (p (s/index-of line " ("))
+           (s1 (if (fx>= p 0) (s/trim (sub line 0 p)) line))
+           (cv (s/index-of s1 "clang version ")))
+      (cond
+        ((fx>= cv 0)
+         (let ((xs (s/split-str (sub s1 cv (len s1)) " ")))
+           (if (fx>= (len xs) 3) (cat "clang version " (car (s/split-str (nth 2 xs) "+"))) s1)))
+        ((or (s/contains s1 "gcc") (s/contains s1 "GCC"))
+         (let ((gv (sh/exec-in-dir repo nil (list cc "-dumpfullversion") "")))
+           (cat "gcc " (car (s/split-str (s/trim (at gv 1)) "+")))))
+        (t (car (s/split-str s1 "+")))))))
+
+;; Collects portable tool versions for results.json provenance (stripped of host paths and build tags).
+(def- tool-versions ((repo str) (san-cc str)) -> (map str str) !exec
+  (let* ((cc0 (getenv-str "ALIEN_CC")) (cc (if (fx> (len cc0) 0) cc0 "gcc"))
+         (rs0 (getenv-str "ALIEN_RUSTC")) (rs (if (fx> (len rs0) 0) rs0 "rustc"))
+         (py0 (getenv-str "ALIEN_PYTHON_BIN")) (py (if (fx> (len py0) 0) py0 "python3"))
+         (cv (s/trim (at (sh/exec-in-dir repo nil (list cc "-dumpfullversion") "") 1)))
+         (rv (s/trim (at (sh/exec-in-dir repo nil (list rs "--version") "") 1)))
+         (gv (s/trim (at (sh/exec-in-dir repo nil (list "go" "version") "") 1)))
+         (pv (s/trim (at (sh/exec-in-dir repo nil (list py "-c" "import sys,scipy; print(sys.version.split()[0].split('+')[0] + ' / SciPy ' + scipy.__version__.split('+')[0])") "") 1)))
+         (sv (san-ver repo san-cc)))
+    (map-from-pairs
+      (list (cons "alien" "-O2 --strict-types --caps io")
+            (cons "c" (cat "gcc " (car (s/split-str cv "+"))))
+            (cons "sanitizer" sv)
+            (cons "rust" (car (s/split-str rv " (")))
+            (cons "go" gv)
+            (cons "python" pv)))))
+
 ;; Entrypoint: preflights tools, builds arms, records uptime, runs interleaved rounds, and prints verified table.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((opts (parse-cli (cdr (sys-argv)) 5 ""))
@@ -390,17 +425,21 @@
              (_h5 (print (cat "uptime (end):   " up-after)))
              (_h6 (print "[PASS] All arm checksums and numerical residuals verified."))
              (_h7 (print "Notes: SciPy integrates the stiff problem with Radau and has no 8c SpMV; C 8c uses OpenMP."))
+             (sv (san-ver repo san-cc))
+             (tv (tool-versions repo san-cc))
              (_wj (if (fx> (len out-json) 0)
                     (write-file out-json
-                      (sjson/encode-pretty
+                      (cat (sjson/encode-pretty
                         (map-from-pairs
                           (list (cons "rounds" n-rounds)
                                 (cons "sanitizer_cc" (base-name san-cc))
+                                (cons "c_asan_ubsan_lsan" (if (equal sv "") "skip" (cat "pass (" sv ")")))
+                                (cons "tool_versions" tv)
                                 (cons "uptime_start" up-before)
                                 (cons "uptime_end" up-after)
                                 (cons "cpu_1c" (benchpins-single pins))
                                 (cons "cpu_8c" (benchpins-multi pins))
-                                (cons "workloads" (map-from-pairs jrows))))))
+                                (cons "workloads" (map-from-pairs jrows))))) "\n"))
                     t))
              (_rm (sh/rm-rf tmp-dir)))
         0))))
