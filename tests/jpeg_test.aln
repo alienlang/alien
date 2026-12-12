@@ -390,6 +390,71 @@
                          (res/err-p (jcol/decode-420-r5-direct "abcd" 0 4 32 16 ok-h ok-h ok-h ok-h emp64 ok-q)))))
     (and prog-ok cmyk-ok ff-ok sat-pos-ok sat-neg-ok r5-neg-ok)))
 
+;; Fills n copies of byte v onto sb for synthetic progressive JPEG regression vectors.
+(def- push-rep-byte ((sb !strbuf) (i i64) (n i64) (v i64)) -> !strbuf
+  (if (fx>= i n) sb (push-rep-byte (strbuf-push-byte! sb v) (fx+ i 1) n v)))
+
+;; Builds a 69-byte DQT segment filled with constant quantization value q.
+(def- mk-const-dqt ((q i64)) -> str
+  (strbuf-to-str (push-rep-byte (strbuf-push-str! (strbuf-new 69) (unhex "ffdb004300")) 0 64 q)))
+
+;; Regressions for Wave 20 progressive R5 flt=19: DC-only non-AVX2/Wasm32 parity, vpmullw s16 dequant overflow,
+;; duplicate SOI & unsupported SOF3 rejection, post-SOF2 APP14-RGB colorspace change, and bh0 > 4096 tall frame.
+(def- test-prog-r5-regressions () -> bool
+  (let* ((soi (unhex "ffd8"))
+         (eoi (unhex "ffd9"))
+         (dht-dc (unhex "ffc400160001010100000000000000000000000000000801"))
+         (dht-ac (unhex "ffc4001510010100000000000000000000000000000008"))
+         (sof2-16 (unhex "ffc20011080010001003012200021100031100"))
+         (sos-dc-hdr (unhex "ffda000c03010002000300000000"))
+         (sos-ac-hdr (unhex "ffda0008010100013f00"))
+         ;; 1. DC-only 16x16 progressive 4:2:0 must decode white (255,255,255) on both AVX2 and Wasm32 (not dark green).
+         (j-dc (cat soi (mk-const-dqt 8) dht-dc sof2-16 sos-dc-hdr (unhex "b201") eoi))
+         (dc-ok (match (jpeg/jpeg-decode-image j-dc)
+                  ((res/Ok im)
+                   (let ((bs (img/image-bytes im)))
+                     (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 255) (fx= (u8-vec-ref bs 2) 255))))
+                  ((res/Err _) nil)))
+         ;; 2. High-quant AC (q=255, coef[1]=+200 -> 51000) must not wrap vpmullw and invert white/black.
+         (j-ovf (cat soi (mk-const-dqt 255) dht-dc dht-ac sof2-16 sos-dc-hdr (unhex "00")
+                     sos-ac-hdr (unhex "b203") eoi))
+         (ovf-ok (match (jpeg/jpeg-decode-image j-ovf)
+                   ((res/Ok im)
+                    (let ((bs (img/image-bytes im)))
+                      (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 21) 0))))
+                   ((res/Err _) nil)))
+         ;; 3. Duplicate SOI and unsupported SOF3 after SOF2 must be rejected.
+         (j-soi (cat soi (mk-const-dqt 8) dht-dc sof2-16 soi sos-dc-hdr (unhex "00") eoi))
+         (j-sof3 (cat soi (mk-const-dqt 8) dht-dc sof2-16 (unhex "ffc30002") sos-dc-hdr (unhex "00") eoi))
+         (mk-ok (and (res/err-p (jpeg/jpeg-decode-image j-soi))
+                     (res/err-p (jpeg/jpeg-decode-image j-sof3))))
+         ;; 4. Post-SOF2 APP14 Adobe RGB (transform=0) must decode as RGB (255,128,128), not YCbCr (255,255,255).
+         (app14 (cat (unhex "ffee000e") "Adobe" (unhex "00640000000000")))
+         (j-rgb (cat soi (mk-const-dqt 8) dht-dc sof2-16 app14 sos-dc-hdr (unhex "b201") eoi))
+         (rgb-ok (match (jpeg/jpeg-decode-image j-rgb)
+                   ((res/Ok im)
+                    (let ((bs (img/image-bytes im)))
+                      (and (fx= (u8-vec-ref bs 0) 255) (fx= (u8-vec-ref bs 1) 128) (fx= (u8-vec-ref bs 2) 128))))
+                   ((res/Err _) nil)))
+         ;; 5. Valid 16x32784 progressive 4:2:0 (bh0=4098 > 4096) must fall back cleanly without OOB trap.
+         (sof2-tall (unhex "ffc20011088010001003012200021100031100"))
+         (zeros (strbuf-to-str (push-rep-byte (strbuf-new 1540) 0 1540 0)))
+         (j-tall (cat soi (mk-const-dqt 8) dht-dc sof2-tall sos-dc-hdr zeros eoi))
+         (lim-tall (img/image-limits 65536 65536 67108864 268435456))
+         (tall-ok (match (jpeg/jpeg-decode-image-opts j-tall (jpeg/jpeg-opts lim-tall nil))
+                    ((res/Ok im) (and (fx= (img/image-width im) 16) (fx= (img/image-height im) 32784)))
+                    ((res/Err _) nil)))
+         ;; 6. prog-idct-r5-hw-ok? never traps and matches prog-render-420-r5 (empty fallback on non-AVX2/Wasm32 or short coefs).
+         (hw-ok (jcol/prog-idct-r5-hw-ok?))
+         (q1 (i64-vec-make 64 1))
+         (r-probe (jcol/prog-render-420-r5 16 16 (u8-vec-make 512 0) (u8-vec-make 128 0) (u8-vec-make 128 0)
+                                           q1 q1 q1 2 2 1 1))
+         (r-short (jcol/prog-render-420-r5 16 16 (u8-vec-make 64 0) (u8-vec-make 128 0) (u8-vec-make 128 0)
+                                           q1 q1 q1 2 2 1 1))
+         (probe-ok (and (fx= (u8-vec-len r-short) 0)
+                        (if hw-ok (fx= (u8-vec-len r-probe) 768) (fx= (u8-vec-len r-probe) 0)))))
+    (and dc-ok ovf-ok mk-ok rgb-ok tall-ok probe-ok)))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
@@ -398,4 +463,5 @@
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w10-hardening)) "FAIL: test-w10-hardening")
     ((not (test-o1-stack-and-idct-sat)) "FAIL: test-o1-stack-and-idct-sat")
+    ((not (test-prog-r5-regressions)) "FAIL: test-prog-r5-regressions")
     (t "ALL_TESTS_PASSED")))

@@ -1296,14 +1296,14 @@
   ;; Returns (Ok pix) on success or (Err "") to signal caller to use standard inflate-idats fallback cleanly.
   (def zlib-inflate-direct-stream ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                    (w i64) (h i64) (bpp i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx<= h 0) (fx< bpp 1) (fx> bpp 4) (fx> w (fx/ 67108864 (fx* h bpp))))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx< bpp 1) (fx> bpp 4) (fx> w (fx/ 67108864 (fx* h bpp))))
       (res/Err "")
       (zlib-inflate-stream-core src slices tot-idat w h bpp (u8-vec-make 0 0) (fx* h (fx* w bpp)) 524288)))
 
   ;; Single-pass 256 KiB streaming zlib inflate + direct pal8 RGB24 LUT expansion (zero intermediate scanline buffer).
   (def zlib-inflate-direct-pal8 ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                  (w i64) (h i64) (ptab u8-vec)) -> (res/Result u8-vec str)
-    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> w (fx/ 67108864 (fx* h 3))))
+    (if (or (not (fx= (u8-vec-len ptab) 1024)) (fx<= w 0) (fx<= h 0) (fx> h 67108864) (fx> w (fx/ 67108864 (fx* h 3))))
       (res/Err "")
       (zlib-inflate-stream-core src slices tot-idat w h 1 ptab (fx* h (fx* w 3)) 65536)))
 

@@ -12,91 +12,120 @@
           field-text-default sort-binds
           diff-props-i32 diff-props-str diff-binds)
 
-  ;; Sort PropI32 list by ascending prop-id using insertion sort.
-  (def- insert-prop-i32-sorted ((x ui/PropI32) (xs (list ui/PropI32))) -> (list ui/PropI32)
-    (cond
-      ((null xs) (list x))
-      ((< (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs))) (cons x xs))
-      ((= (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-prop-i32-sorted x (cdr xs))))))
+  ;; Tail-recursive reverse-prepend of rev-head onto tail (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- rev-append-i32 ((rev-head (list ui/PropI32)) (tail (list ui/PropI32))) -> (list ui/PropI32)
+    (if (null rev-head) tail (rev-append-i32 (cdr rev-head) (cons (car rev-head) tail))))
 
-  ;; Return sorted copy of PropI32 list.
+  ;; Insert x into sorted PropI32 list by ascending prop-id (replacing duplicate prop-id) in O(1) stack.
+  (def- insert-prop-i32-acc ((x ui/PropI32) (xs (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
+    (cond
+      ((null xs) (rev-append-i32 acc (list x)))
+      ((< (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs)))
+       (rev-append-i32 acc (cons x xs)))
+      ((= (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs)))
+       (rev-append-i32 acc (cons x (cdr xs))))
+      (t (insert-prop-i32-acc x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Fold reversed input into sorted PropI32 list so earlier duplicates win (matching right-fold semantics).
+  (def- sort-props-i32-loop ((rxs (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
+    (if (null rxs) acc (sort-props-i32-loop (cdr rxs) (insert-prop-i32-acc (car rxs) acc nil))))
+
+  ;; Return sorted copy of PropI32 list (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def sort-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
     (if (or (null xs) (null (cdr xs)))
       xs
-      (insert-prop-i32-sorted (car xs) (sort-props-i32 (cdr xs)))))
+      (sort-props-i32-loop (reverse xs) nil)))
+
+  ;; Tail-recursive filter for keep-props-i32.
+  (def- keep-props-i32-loop ((xs (list ui/PropI32)) (acc (list ui/PropI32))) -> (list ui/PropI32)
+    (if (null xs)
+      (reverse acc)
+      (let* ((x (car xs)) (pid (ui/propi32-prop-id x)))
+        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
+                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
+          (keep-props-i32-loop (cdr xs) (cons x acc))
+          (keep-props-i32-loop (cdr xs) acc)))))
 
   ;; Keep non-default scalars and the required ScrollView content extent.
   (def keep-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
-    (cond
-      ((null xs) nil)
-      ((null (cdr xs))
-       (let* ((x (car xs)) (pid (ui/propi32-prop-id x)))
-         (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-           xs nil)))
-      (t
-       (let* ((x (car xs)) (pid (ui/propi32-prop-id x)) (rest (keep-props-i32 (cdr xs))))
-         (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                 (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
-           (cons x rest) rest)))))
+    (keep-props-i32-loop xs nil))
 
-  ;; Sort PropStr list by ascending prop-id using insertion sort.
-  (def- insert-prop-str-sorted ((x ui/PropStr) (xs (list ui/PropStr))) -> (list ui/PropStr)
+  ;; Tail-recursive reverse-prepend of PropStr rev-head onto tail.
+  (def- rev-append-str ((rev-head (list ui/PropStr)) (tail (list ui/PropStr))) -> (list ui/PropStr)
+    (if (null rev-head) tail (rev-append-str (cdr rev-head) (cons (car rev-head) tail))))
+
+  ;; Insert x into sorted PropStr list by ascending prop-id (replacing duplicate prop-id) in O(1) stack.
+  (def- insert-prop-str-acc ((x ui/PropStr) (xs (list ui/PropStr)) (acc (list ui/PropStr))) -> (list ui/PropStr)
     (cond
-      ((null xs) (list x))
-      ((< (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs))) (cons x xs))
+      ((null xs) (rev-append-str acc (list x)))
+      ((< (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs)))
+       (rev-append-str acc (cons x xs)))
       ((= (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-prop-str-sorted x (cdr xs))))))
+       (rev-append-str acc (cons x (cdr xs))))
+      (t (insert-prop-str-acc x (cdr xs) (cons (car xs) acc)))))
 
-  ;; Return sorted copy of PropStr list.
+  ;; Fold reversed input into sorted PropStr list so earlier duplicates win.
+  (def- sort-props-str-loop ((rxs (list ui/PropStr)) (acc (list ui/PropStr))) -> (list ui/PropStr)
+    (if (null rxs) acc (sort-props-str-loop (cdr rxs) (insert-prop-str-acc (car rxs) acc nil))))
+
+  ;; Return sorted copy of PropStr list (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def sort-props-str ((xs (list ui/PropStr))) -> (list ui/PropStr)
     (if (or (null xs) (null (cdr xs)))
       xs
-      (insert-prop-str-sorted (car xs) (sort-props-str (cdr xs)))))
+      (sort-props-str-loop (reverse xs) nil)))
+
+  ;; Tail-recursive filter for keep-props-str.
+  (def- keep-props-str-loop ((xs (list ui/PropStr)) (is-field bool) (acc (list ui/PropStr))) -> (list ui/PropStr)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
+                (> (len (ui/propstr-val x)) 0))
+          (keep-props-str-loop (cdr xs) is-field (cons x acc))
+          (keep-props-str-loop (cdr xs) is-field acc)))))
 
   ;; Preserve explicit text on a controlled field even when the value is empty.
   (def keep-props-str ((xs (list ui/PropStr)) (is-field bool)) -> (list ui/PropStr)
+    (keep-props-str-loop xs is-field nil))
+
+  ;; Tail-recursive check for AM-PROP-TEXT presence before appending default.
+  (def- has-text-prop? ((xs (list ui/PropStr))) -> bool
     (cond
       ((null xs) nil)
-      ((null (cdr xs))
-       (let ((x (car xs)))
-         (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
-                 (> (len (ui/propstr-val x)) 0))
-           xs nil)))
-      (t
-       (let* ((x (car xs)) (rest (keep-props-str (cdr xs) is-field)))
-         (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
-                 (> (len (ui/propstr-val x)) 0))
-           (cons x rest) rest)))))
+      ((= (ui/propstr-prop-id (car xs)) (p/AM-PROP-TEXT)) t)
+      (t (has-text-prop? (cdr xs)))))
 
   ;; Supply the mandatory TEXT half of the field pair when omitted by the app.
   (def field-text-default ((xs (list ui/PropStr))) -> (list ui/PropStr)
-    (cond
-      ((null xs) (list (ui/make-propstr (p/AM-PROP-TEXT) "")))
-      ((= (ui/propstr-prop-id (car xs)) (p/AM-PROP-TEXT)) xs)
-      (t (cons (car xs) (field-text-default (cdr xs))))))
+    (if (has-text-prop? xs)
+      xs
+      (rev-append-str (reverse xs) (list (ui/make-propstr (p/AM-PROP-TEXT) "")))))
 
-  ;; Sort EventBind list by ascending ev-kind.
-  (def- insert-bind-sorted ((x ui/EventBind) (xs (list ui/EventBind))) -> (list ui/EventBind)
+  ;; Tail-recursive reverse-prepend of EventBind rev-head onto tail.
+  (def- rev-append-bind ((rev-head (list ui/EventBind)) (tail (list ui/EventBind))) -> (list ui/EventBind)
+    (if (null rev-head) tail (rev-append-bind (cdr rev-head) (cons (car rev-head) tail))))
+
+  ;; Insert x into sorted EventBind list by ascending ev-kind (replacing duplicate ev-kind) in O(1) stack.
+  (def- insert-bind-acc ((x ui/EventBind) (xs (list ui/EventBind)) (acc (list ui/EventBind))) -> (list ui/EventBind)
     (cond
-      ((null xs) (list x))
+      ((null xs) (rev-append-bind acc (list x)))
       ((< (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
-       (cons x xs))
+       (rev-append-bind acc (cons x xs)))
       ((= (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
-       (cons x (cdr xs)))
-      (t (cons (car xs) (insert-bind-sorted x (cdr xs))))))
+       (rev-append-bind acc (cons x (cdr xs))))
+      (t (insert-bind-acc x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Fold reversed input into sorted EventBind list, dropping handler-0 entries so earlier non-zero entries win.
+  (def- sort-binds-loop ((rxs (list ui/EventBind)) (acc (list ui/EventBind))) -> (list ui/EventBind)
+    (cond
+      ((null rxs) acc)
+      ((= (ui/eventbind-handler-id (car rxs)) 0) (sort-binds-loop (cdr rxs) acc))
+      (t (sort-binds-loop (cdr rxs) (insert-bind-acc (car rxs) acc nil)))))
 
   ;; Return sorted copy of EventBind list without its handler-0 entries: am_rt_mk_vnode drops those, so they never
   ;; reach the snapshot or emit OP_BIND_EVENT.
   (def sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
-    (cond
-      ((null xs) nil)
-      ((= (ui/eventbind-handler-id (car xs)) 0) (sort-binds (cdr xs)))
-      ((null (cdr xs)) xs)
-      (t (insert-bind-sorted (car xs) (sort-binds (cdr xs))))))
+    (sort-binds-loop (reverse xs) nil))
 
   ;; Comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits so respelling never emits SET_PROP_I32.
   (def- prop-i32-bits ((pid i64) (v i64)) -> i64
