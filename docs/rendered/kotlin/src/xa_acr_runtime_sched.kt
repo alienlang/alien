@@ -3954,7 +3954,8 @@ private fun xaAcrRtSchedWorkerDispatch(): Any? {
                                 ">",
                                 listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 128064L)), 0L),
                                 listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 128072L)), 0L)
-                            )
+                            ),
+                            listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "tc", 130304L)), 0L), 0L)
                         ),
                         listOf("set!", "wake_p", 1L)
                     ),

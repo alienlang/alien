@@ -701,24 +701,34 @@ func xaStdScanRun(s any, idx any, n any, term any) any {
 func xaStdScanStr(s string, idx int64, n int64, acc []any, term int64) (*int64, string) {
 	e := xaStdScanRun(s, idx, n, term)
 	acc2 := func() any { if (e > idx) { return alCons(alSub(s, idx, e), acc) }; return acc }()
-	if ((e + 1) >= n) {
-		if ((e < n) && alEqual(alAt(s, e), term)) {
-			return (e + 1), xaStdJoinRev(acc2)
+	if (alWrap((e + 1)) >= n) {
+		if ((e < n) && (alAt(s, e) == term)) {
+			return alWrap((e + 1)), xaStdJoinRev(acc2)
 		} else {
-			return nil, func() any { if alEqual(term, 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }()
+			return xaStdUnclosedToken(term)
 		}
-	} else if alEqual(alAt(s, e), term) {
-		return (e + 1), xaStdJoinRev(acc2)
+	} else if (alAt(s, e) == term) {
+		return alWrap((e + 1)), xaStdJoinRev(acc2)
 	} else {
-		return xaStdScanStrEsc(s, e, n, acc2, term)
+		return xaStdScanStr(
+			s,
+			alWrap((e + 2)),
+			n,
+			alCons(xaStdUnesc(stringRef(s, alWrap((e + 1)))), acc2),
+			term,
+		)
 	}
 }
 
-// Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+// Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 func xaStdScanStrEsc(s string, idx int64, n int64, acc []any, term int64) (*int64, string) {
-	nxtch := stringRef(s, (idx + 1))
-	rep := xaStdUnesc(nxtch)
-	return xaStdScanStr(s, (idx + 2), n, alCons(rep, acc), term)
+	return xaStdScanStr(
+		s,
+		alWrap((idx + 2)),
+		n,
+		alCons(xaStdUnesc(stringRef(s, alWrap((idx + 1)))), acc),
+		term,
+	)
 }
 
 // Slices one delimited token with no temporary chunk list on the common unescaped path.
@@ -731,11 +741,11 @@ func xaStdReadDelimited(s string, idx int64, n int64, term int64) (*int64, strin
 	} else if (alWrap((end + 1)) >= n) {
 		return xaStdUnclosedToken(term)
 	} else {
-		return xaStdScanStrEsc(
+		return xaStdScanStr(
 			s,
-			end,
+			alWrap((end + 2)),
 			n,
-			func() any { if (end > idx) { return []any{alSub(s, idx, end)} }; return nil }(),
+			alCons(xaStdUnesc(stringRef(s, alWrap((end + 1)))), func() any { if (end > idx) { return []any{alSub(s, idx, end)} }; return nil }()),
 			term,
 		)
 	}
@@ -1069,7 +1079,9 @@ func xaStdParseRparen(s string, idx int64, n int64, items any, pfx any, kind int
 		val := xaStdCloseFrame(kind, items)
 		parent := alHead(parents)
 		head := alHead(parent)
-		return xaStdAttach(val, s, idx, n, alTail(head), alTail(parent), alHead(head), alTail(parents))
+		ppfx := alTail(parent)
+		v := func() any { if (ppfx == nil) { return val }; return xaStdWrapQuotes(val, ppfx) }()
+		return xaStdParseLoop(s, idx, n, alCons(v, alTail(head)), nil, alHead(head), alTail(parents))
 	}
 }
 
@@ -1079,16 +1091,9 @@ func xaStdParseDelimited(s string, idx int64, n int64, items any, pfx any, kind 
 	if (nidx == nil) {
 		return []any{alSym("err"), sv}
 	} else {
-		return xaStdAttach(
-			func() any { if (cc == 124) { return alSym(sv) }; return sv }(),
-			s,
-			nidx,
-			n,
-			items,
-			pfx,
-			kind,
-			parents,
-		)
+		val := func() any { if (cc == 124) { return alSym(sv) }; return sv }()
+		v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(val, pfx) }()
+		return xaStdParseLoop(s, nidx, n, alCons(v, items), nil, kind, parents)
 	}
 }
 

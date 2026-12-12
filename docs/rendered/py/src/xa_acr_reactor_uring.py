@@ -3817,6 +3817,7 @@ def xa_acr_reactor_uring_repoll_routines():
                                         sym("or"),
                                         [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 8], 0],
                                         [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("w")], 80], 0],
+                                        [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 130304]], 0], 0],
                                         [
                                             sym(">"),
                                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128064]], 0],
