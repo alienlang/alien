@@ -9,7 +9,7 @@
           rgb-to-y rgb-to-cb rgb-to-cr
           replicate-edge! copy-row-padded! rgb-row-to-ycc! rgb-pair-to-y420! h2v2-downsample-row!
           fdct-load-block! fdct-islow! fdct-quantize-zz!
-          build-q-recip build-qpack fdct-block-quant-zz!)
+          build-q-recip build-qpack fdct-block-quant-zz! pack-r5-enc-extra!)
 
   ;; Inline 8-element row store into affine ws[base .. base+7].
   (defmacro store-row8-m (ws base v0 v1 v2 v3 v4 v5 v6 v7)
@@ -419,4 +419,30 @@
 
   ;; Runs fused load + exact IJG FDCT + quantization + zigzag scatter into ws[64..127] with last-nz in ws[0].
   (def fdct-block-quant-zz! ((ws !i64-vec) (plane &u8-vec) (base i64) (stride i64) (qpack i64-vec)) -> !i64-vec
-    (i64-vec-jpeg-fdct8x8 ws 64 plane base stride qpack 64)))
+    (i64-vec-jpeg-fdct8x8 ws 64 plane base stride qpack 64))
+
+  ;; Populates 2048 branchless (nb<<16)|masked_val entries at tab[6144..14336) for c in [-1023..1023] (idx=c+1024).
+  (def- pack-ac-nbv! ((c i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx> c 1023)
+      tab
+      (let* ((ac (if (fx< c 0) (fx- 0 c) c))
+             (nb (cond ((fx= ac 0) 0) ((fx< ac 2) 1) ((fx< ac 4) 2) ((fx< ac 8) 3)
+                       ((fx< ac 16) 4) ((fx< ac 32) 5) ((fx< ac 64) 6) ((fx< ac 128) 7)
+                       ((fx< ac 256) 8) ((fx< ac 512) 9) (t 10)))
+             (val (if (fx< c 0) (fxand (fx- c 1) (fx- (fxshl 1 nb) 1)) c)))
+        (pack-ac-nbv! (fx+ c 1) (u8-vec-set-u32 tab (fx+ 6144 (fxshl (fx+ c 1024) 2)) (fxor (fxshl nb 16) val))))))
+
+  ;; Populates 256 pre-shifted 64-bit AC Huffman entries: lo32=(code<<nb), hi32=(hl+nb) (eliminates shl %cl, %rax!).
+  (def- pack-ac-ehuf64! ((hu8 u8-vec) (hbase i64) (off i64) (sym i64) (tab !u8-vec)) -> !u8-vec
+    (if (fx>= sym 256)
+      tab
+      (let* ((eh (u8-vec-u32-at hu8 (fx+ hbase (fxshl sym 2))))
+             (hl (fxshr eh 16)) (hc (fxand eh 65535))
+             (nb (let ((b (fxand sym 15))) (if (fx<= b 10) b 0)))
+             (o (fx+ off (fxshl sym 3))))
+        (pack-ac-ehuf64! hu8 hbase off (fx+ sym 1)
+                         (u8-vec-set-u32 (u8-vec-set-u32 tab o (fxshl hc nb)) (fx+ o 4) (fx+ hl nb))))))
+
+  ;; Populates R5 flt=15 fast extra tables: nb_val[6144..14336) and pre-shifted ehuf_ac64[14336..18432), returning frozen u8-vec.
+  (def pack-r5-enc-extra! ((hu8 u8-vec) (tab !u8-vec)) -> u8-vec
+    (pack-ac-ehuf64! hu8 3072 16384 0 (pack-ac-ehuf64! hu8 2048 14336 0 (pack-ac-nbv! -1023 tab)))))

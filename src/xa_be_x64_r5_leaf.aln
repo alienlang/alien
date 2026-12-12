@@ -1488,10 +1488,10 @@
                 (shl-rcl 0) (or-rr 0 2) (add-rr 6 1) (mov-rr 1 6)))
          (a1 (xa-r5x-jpeg-put64 a0b "Lr5j_dc_nf" "Lr5j_dc_fl"))
          (a2 (xa-asm a1
-               ;; Hoist AC ehuf base into r10 (r15+4096/5120) and branchless nb_val base into r7 (r15+10240 = 6144+1024*4)!
-               (mov-rr 10 15) (add-ri 10 4096)
+               ;; Hoist pre-shifted 64-bit ehuf_ac64 base into r10 (r15+14336/16384) and nb_val base into r7 (r15+10240)!
+               (mov-rr 10 15) (add-ri 10 14336)
                (cmp-ri 7 0) (jcc "e" "Lr5j_ac_b0")
-               (add-ri 10 1024)
+               (add-ri 10 2048)
                (label "Lr5j_ac_b0")
                (mov-rr 7 15) (add-ri 7 10240)
                (shr-ri 5 1) (mov-ri 3 -1)
@@ -1506,26 +1506,26 @@
                 (cmp-ri 9 16) (jcc "b" "Lr5j_ac_sym")
                 (sub-ri 9 16)
                 (mov-mr 4 504 0)
-                (mov-rm32 0 10 960)
-                (mov-rr 1 0) (shr-ri 1 16) (and-ri 0 65535)))
+                ;; ZRL (sym=240, nb=0) from ehuf_ac64[240] at [r10 + 1920]: lo32=code, hi32=hl!
+                (mov-rm 0 10 1920)
+                (mov-rr 1 0) (shr-ri 1 32) (shl-ri 0 32) (shr-ri 0 32)))
          (a3 (xa-r5x-jpeg-put64 a2c "Lr5j_zr_nf" "Lr5j_zr_fl"))
          (a4 (xa-asm a3
                (mov-rm 0 4 504) (jmp "Lr5j_zrl_lp")
                (label "Lr5j_ac_sym")
-               ;; 100% BRANCHLESS 1-load nb_val[c] (`[r7 + rax*4]`) -> replaces 11 instrs + bsr + stack mask LUT!
+               ;; 100% BRANCHLESS 1-load nb_val[c] + 1-load pre-shifted ehuf_ac64[(run<<4)|nb] -> ZERO shl %cl, %rax!
                (shl-ri 0 2) (add-rr 0 7) (mov-rm32 2 0 0)
                (mov-rr 1 2) (shr-ri 1 16) (and-ri 2 65535)
-               (mov-rr 11 9) (shl-ri 11 4) (or-rr 11 1)
-               (shl-ri 11 2) (add-rr 11 10) (mov-rm32 0 11 0)
-               (mov-rr 6 0) (shr-ri 6 16) (and-ri 0 65535)
-               (shl-rcl 0) (or-rr 0 2) (add-rr 6 1) (mov-rr 1 6)))
+               (shl-ri 9 4) (or-rr 9 1)
+               (shl-ri 9 3) (add-rr 9 10) (mov-rm 0 9 0)
+               (mov-rr 1 0) (shr-ri 1 32) (shl-ri 0 32) (shr-ri 0 32) (or-rr 0 2)))
          (a5 (xa-r5x-jpeg-put64 a4 "Lr5j_ac_nf" "Lr5j_ac_fl"))
          (a6 (xa-asm a5
                (jmp "Lr5j_ac_lp")
                (label "Lr5j_ac_end")
                (cmp-ri 3 62) (jcc "ge" "Lr5j_blk_done")
-               (mov-rm32 0 10 0)
-               (mov-rr 1 0) (shr-ri 1 16) (and-ri 0 65535)))
+               (mov-rm 0 10 0)
+               (mov-rr 1 0) (shr-ri 1 32) (shl-ri 0 32) (shr-ri 0 32)))
          (a7 (xa-r5x-jpeg-put64 a6 "Lr5j_eb_nf" "Lr5j_eb_fl")))
     a7))
 
