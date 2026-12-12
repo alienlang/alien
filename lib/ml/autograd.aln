@@ -579,15 +579,10 @@
       ((fx= (ten/tensor-id-hi (car xs)) hi) (car xs))
       (t (node-bucket-find (cdr xs) hi))))
 
-  ;; Checks whether any input in ins is active (borrowing unique active via builtin get),
-  ;; marks x active and emits it if so, then resumes topo-loop in tail position.
-  (def- topo-pop-op ((x ten/Tensor) (ins (list ten/Tensor))
-                     (rest-nodes (list ten/Tensor)) (rest-kids (list (list ten/Tensor)))
-                     (trace-tag Id120) (leaf-id-set any)
-                     (id->node (!map i64 any)) (active (!map i64 any))
-                     (coll-p bool) (active-topo-rev (list ten/Tensor))) -> vec
+  ;; Returns t iff any tensor in ins is already present in borrowed active set (pure self-tail, O(1) stack).
+  (def- topo-any-active ((ins (list ten/Tensor)) (active (&map i64 any)) (coll-p bool)) -> bool
     (if (null ins)
-      (topo-loop rest-nodes rest-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
+      nil
       (let* ((t0 (car ins))
              (v (get active (ten/tensor-id-lo t0)))
              (hit (cond
@@ -595,79 +590,62 @@
                     ((not coll-p) t)
                     ((numberp v) (fx= v (ten/tensor-id-hi t0)))
                     (t (i64-member-p v (ten/tensor-id-hi t0))))))
-        (if hit
-          (topo-loop rest-nodes rest-kids trace-tag leaf-id-set id->node
-                     (id-set-put active (ten/tensor-id-lo x) (ten/tensor-id-hi x))
-                     coll-p (cons x active-topo-rev))
-          (topo-pop-op x (cdr ins) rest-nodes rest-kids trace-tag leaf-id-set
-                       id->node active coll-p active-topo-rev)))))
+        (if hit t (topo-any-active (cdr ins) active coll-p)))))
 
-  ;; Pops a completed stack frame (op or foreign TagLeaf), marks it active if any child is active,
-  ;; and resumes topo-loop in tail position.
-  (def- topo-pop-frame ((stack-nodes (list ten/Tensor)) (tail-kids (list (list ten/Tensor)))
-                        (trace-tag Id120) (leaf-id-set any)
-                        (id->node (!map i64 any)) (active (!map i64 any))
-                        (coll-p bool) (active-topo-rev (list ten/Tensor))) -> vec
-    (let* ((x (car stack-nodes))
-           (node (ten/tensor-node x)))
-      (if (eq (car node) 'op)
-        (topo-pop-op x (car (cdr (cdr node))) (cdr stack-nodes) tail-kids
-                     trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-        (let* ((primal (car (cdr node)))
-               (pv (get active (ten/tensor-id-lo primal)))
-               (hit (cond
-                      ((null pv) nil)
-                      ((not coll-p) t)
-                      ((numberp pv) (fx= pv (ten/tensor-id-hi primal)))
-                      (t (i64-member-p pv (ten/tensor-id-hi primal))))))
-          (if hit
-            (topo-loop (cdr stack-nodes) tail-kids trace-tag leaf-id-set
-                       id->node (id-set-put active (ten/tensor-id-lo x) (ten/tensor-id-hi x))
-                       coll-p (cons x active-topo-rev))
-            (topo-loop (cdr stack-nodes) tail-kids trace-tag leaf-id-set
-                       id->node active coll-p active-topo-rev))))))
+  ;; Pops a completed stack frame inline inside topo-loop (preserves affine id->node/active, zero mutual recursion).
+  (defmacro topo-pop-m (stack-nodes tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
+    `(let* (((act# (!map i64 any)) ,active)
+            (x# (car ,stack-nodes))
+            (node# (ten/tensor-node x#))
+            (hit# (if (eq (car node#) 'op)
+                    (topo-any-active (car (cdr (cdr node#))) act# ,coll-p)
+                    (let* ((primal# (car (cdr node#)))
+                           (pv# (get act# (ten/tensor-id-lo primal#))))
+                      (cond
+                        ((null pv#) nil)
+                        ((not ,coll-p) t)
+                        ((numberp pv#) (fx= pv# (ten/tensor-id-hi primal#)))
+                        (t (i64-member-p pv# (ten/tensor-id-hi primal#))))))))
+       (if hit#
+         (topo-loop (cdr ,stack-nodes) ,tail-kids ,trace-tag ,leaf-id-set ,id->node
+                    (id-set-put act# (ten/tensor-id-lo x#) (ten/tensor-id-hi x#))
+                    ,coll-p (cons x# ,active-topo-rev))
+         (topo-loop (cdr ,stack-nodes) ,tail-kids ,trace-tag ,leaf-id-set ,id->node
+                    act# ,coll-p ,active-topo-rev))))
 
-  ;; Advances after a child finishes without pushing: pops parent immediately if no siblings remain.
-  (def- topo-after-child ((stack-nodes (list ten/Tensor)) (rest-kids (list ten/Tensor))
-                          (tail-kids (list (list ten/Tensor)))
-                          (trace-tag Id120) (leaf-id-set any)
-                          (id->node (!map i64 any)) (active (!map i64 any))
-                          (coll-p bool) (active-topo-rev (list ten/Tensor))) -> vec
-    (if (null rest-kids)
-      (topo-pop-frame stack-nodes tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-      (topo-loop stack-nodes (cons rest-kids tail-kids) trace-tag leaf-id-set
-                 id->node active coll-p active-topo-rev)))
+  ;; Advances after a child finishes without pushing inline inside topo-loop (zero mutual recursion).
+  (defmacro topo-after-m (stack-nodes rest-kids tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
+    `(let (((act# (!map i64 any)) ,active)
+           ((idn# (!map i64 any)) ,id->node))
+       (if (null ,rest-kids)
+         (topo-pop-m ,stack-nodes ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)
+         (topo-loop ,stack-nodes (cons ,rest-kids ,tail-kids) ,trace-tag ,leaf-id-set
+                    idn# act# ,coll-p ,active-topo-rev))))
 
-  ;; Inspects a newly discovered node c, pushing its children or handling leaf/zero-arg nodes inline.
-  (def- topo-visit-new ((c ten/Tensor) (c-lo i64) (c-hi i64)
-                        (stack-nodes (list ten/Tensor)) (rest-kids (list ten/Tensor))
-                        (tail-kids (list (list ten/Tensor)))
-                        (trace-tag Id120) (leaf-id-set any)
-                        (id->node (!map i64 any)) (active (!map i64 any))
-                        (coll-p bool) (active-topo-rev (list ten/Tensor))) -> vec
-    (let ((node (ten/tensor-node c)))
-      (cond
-        ((and (pairp node) (eq (car node) 'op))
-         (let ((ins (car (cdr (cdr node)))))
-           (if (null ins)
-             (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                               id->node active coll-p active-topo-rev)
-             (topo-loop (cons c stack-nodes) (cons ins (cons rest-kids tail-kids)) trace-tag leaf-id-set
-                        id->node active coll-p active-topo-rev))))
-        ((and (pairp node) (eq (car node) 'tag-leaf))
-         (if (num/hash120-eq (car (cdr (cdr (cdr node)))) trace-tag)
-           (if (id-set-has leaf-id-set c-lo c-hi)
-             (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                               id->node (id-set-put active c-lo c-hi) coll-p active-topo-rev)
-             (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
-           (topo-loop (cons c stack-nodes) (cons (list (car (cdr node))) (cons rest-kids tail-kids))
-                      trace-tag leaf-id-set id->node active coll-p active-topo-rev)))
-        (t
-         (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                           id->node active coll-p active-topo-rev)))))
+  ;; Inspects a newly discovered node c inline inside topo-loop (zero mutual recursion).
+  (defmacro topo-visit-m (c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
+    `(let* (((idn# (!map i64 any)) ,id->node)
+            ((act# (!map i64 any)) ,active)
+            (node# (ten/tensor-node ,c)))
+       (cond
+         ((and (pairp node#) (eq (car node#) 'op))
+          (let ((ins# (car (cdr (cdr node#)))))
+            (if (null ins#)
+              (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)
+              (topo-loop (cons ,c ,stack-nodes) (cons ins# (cons ,rest-kids ,tail-kids)) ,trace-tag ,leaf-id-set
+                         idn# act# ,coll-p ,active-topo-rev))))
+         ((and (pairp node#) (eq (car node#) 'tag-leaf))
+          (if (num/hash120-eq (car (cdr (cdr (cdr node#)))) ,trace-tag)
+            (if (id-set-has ,leaf-id-set ,c-lo ,c-hi)
+              (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set
+                            idn# (id-set-put act# ,c-lo ,c-hi) ,coll-p ,active-topo-rev)
+              (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
+            (topo-loop (cons ,c ,stack-nodes) (cons (list (car (cdr node#))) (cons ,rest-kids ,tail-kids))
+                       ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)))
+         (t
+          (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)))))
 
-  ;; Iterative post-order DFS that checks 120-bit collisions, rejects foreign same-tag TagLeafs,
-  ;; marks active nodes inline, and emits only active non-own-leaf nodes in reverse topological order.
+  ;; Iterative post-order DFS checking 120-bit collisions and marking active nodes (pure self-tail, O(1) Wasm32 stack).
   (def- topo-loop ((stack-nodes (list ten/Tensor)) (stack-kids (list (list ten/Tensor)))
                    (trace-tag Id120) (leaf-id-set any)
                    (id->node (!map i64 any)) (active (!map i64 any))
@@ -676,44 +654,37 @@
       (vec active-topo-rev active coll-p)
       (let ((kids (car stack-kids)))
         (if (null kids)
-          (topo-pop-frame stack-nodes (cdr stack-kids) trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-          (let* ((c (car kids))
-                 (rest-kids (cdr kids))
-                 (tail-kids (cdr stack-kids))
-                 (c-lo (ten/tensor-id-lo c))
-                 (c-hi (ten/tensor-id-hi c))
+          (topo-pop-m stack-nodes (cdr stack-kids) trace-tag leaf-id-set id->node active coll-p active-topo-rev)
+          (let* ((c (car kids)) (rest-kids (cdr kids)) (tail-kids (cdr stack-kids))
+                 (c-lo (ten/tensor-id-lo c)) (c-hi (ten/tensor-id-hi c))
                  (v (get id->node c-lo)))
             (cond
-              ;; Unseen id-lo (common path).
               ((null v)
-               (topo-visit-new c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                               (put id->node c-lo c) active coll-p active-topo-rev))
-              ;; Single tensor stored at c-lo (99.999999% of revisits).
+               (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                             (put id->node c-lo c) active coll-p active-topo-rev))
               ((not (pairp v))
                (cond
                  ((eq v c)
-                  (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                    id->node active coll-p active-topo-rev))
+                  (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                                id->node active coll-p active-topo-rev))
                  ((fx= (ten/tensor-id-hi v) c-hi)
                   (if (shallow-node-eq-p v c)
-                    (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                      id->node active coll-p active-topo-rev)
+                    (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                                  id->node active coll-p active-topo-rev)
                     (error "autograd: 120-bit tensor ID hash collision detected")))
                  (t
-                  (topo-visit-new c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                  (put id->node c-lo (list c v)) active t active-topo-rev))))
-              ;; Collision bucket list at c-lo.
+                  (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                                (put id->node c-lo (list c v)) active t active-topo-rev))))
               (t
                (let ((hit (node-bucket-find v c-hi)))
                  (cond
                    ((null hit)
-                    (topo-visit-new c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                    (put id->node c-lo (cons c v)) active t active-topo-rev))
+                    (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                                  (put id->node c-lo (cons c v)) active t active-topo-rev))
                    ((or (eq hit c) (shallow-node-eq-p hit c))
-                    (topo-after-child stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                      id->node active coll-p active-topo-rev))
-                   (t
-                    (error "autograd: 120-bit tensor ID hash collision detected")))))))))))
+                    (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
+                                  id->node active coll-p active-topo-rev))
+                   (t (error "autograd: 120-bit tensor ID hash collision detected")))))))))))
 
   ;; Runs fused topological sort and active propagation from root, returning #(active-topo-rev active coll-p).
   (def- topo-sort-and-mark ((root ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> vec
@@ -1483,11 +1454,21 @@
           ((id-member-p y (cdr xs)) nil)
           (t (distinct-ids-p (cdr xs)))))))
 
-  ;; Iterative post-order DFS over the active interior of a fused composite, stopping at its hint inputs.
-  ;; Stack entries are (node) to expand or (node . t) to emit; hits records one entry per interior edge
-  ;; into a hint input. Returns (order . hits) with the interior in reverse topological order (the
-  ;; composite output first), or 'bail when an active path escapes the hint inputs (a TagLeaf that is
-  ;; not a hint input) or the interior exceeds the budget.
+  ;; Pushes active, non-hint-input children onto stack and appends hint-input edges to hits (pure self-tail).
+  (def- fused-push-kids ((kids (list ten/Tensor)) (stack (list any)) (hin (list (? ten/Tensor)))
+                         (active any) (coll-p bool) (hits (list ten/Tensor))) -> (values (list any) (list ten/Tensor))
+    (if (null kids)
+      (values stack hits)
+      (let ((c (car kids)))
+        (cond
+          ((not (active-has active coll-p c))
+           (fused-push-kids (cdr kids) stack hin active coll-p hits))
+          ((id-member-p c hin)
+           (fused-push-kids (cdr kids) stack hin active coll-p (cons c hits)))
+          (t
+           (fused-push-kids (cdr kids) (cons (list c) stack) hin active coll-p hits))))))
+
+  ;; Iterative post-order DFS over the active interior of a fused composite, stopping at its hint inputs (pure self-tail).
   (def- fused-interior-loop ((stack (list any)) (hin (list (? ten/Tensor))) (active any) (coll-p bool)
                              (seen (!map i64 any)) (n i64) (acc (list ten/Tensor)) (hits (list ten/Tensor))) -> any
     (if (null stack)
@@ -1508,23 +1489,9 @@
               (hit (fused-interior-loop (cdr stack) hin active coll-p seen n acc hits))
               ((or (not (and (pairp node) (eq (car node) 'op))) (fx>= n (fused-interior-budget))) 'bail)
               (t
-               (fused-push-kids (car (cddr node)) (cons (cons x t) (cdr stack)) hin active coll-p
-                                (id-set-put seen lo hi) (fx+ n 1) acc hits))))))))
-
-  ;; Pushes the active, non-hint-input children of an interior node, then resumes the DFS.
-  (def- fused-push-kids ((kids (list ten/Tensor)) (stack (list any)) (hin (list (? ten/Tensor))) (active any)
-                         (coll-p bool) (seen (!map i64 any)) (n i64) (acc (list ten/Tensor))
-                         (hits (list ten/Tensor))) -> any
-    (if (null kids)
-      (fused-interior-loop stack hin active coll-p seen n acc hits)
-      (let ((c (car kids)))
-        (cond
-          ((not (active-has active coll-p c))
-           (fused-push-kids (cdr kids) stack hin active coll-p seen n acc hits))
-          ((id-member-p c hin)
-           (fused-push-kids (cdr kids) stack hin active coll-p seen n acc (cons c hits)))
-          (t
-           (fused-push-kids (cdr kids) (cons (list c) stack) hin active coll-p seen n acc hits))))))
+               (bind ((st1 (list any)) (h1 (list ten/Tensor)))
+                 (fused-push-kids (car (cddr node)) (cons (cons x t) (cdr stack)) hin active coll-p hits)
+                 (fused-interior-loop st1 hin active coll-p (id-set-put seen lo hi) (fx+ n 1) acc h1)))))))))
 
   ;; Counts the Tensors of xs sharing x's ID.
   (def- count-id ((x ten/Tensor) (xs (list ten/Tensor)) (n i64)) -> i64

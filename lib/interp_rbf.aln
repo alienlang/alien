@@ -383,35 +383,25 @@
     (let ((dd (distance-tail x a q off eps 0 3 0.0)))
       (if (finite? dd) (kernel code dd) (kernel-far code x a q off eps 3))))
 
-  ;; Cubic radial sum over 3D centers with the kernel inlined; the loop body makes no call.
+  ;; Cubic radial sum over 3D centers with the kernel inlined (pure self-tail, O(1) Wasm32 stack).
   (def- cubic3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
                 (i i64) (n i64) (sum f64)) -> f64
     (if (fx= i n) sum
-      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
-        (if (finite? dd)
-          (cubic3 x c q off qx qy qz eps (fx+ i 1) n
-                  (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* dd (f64sqrt dd))) (f64-vec-ref c i))))
-          (cubic3-far x c q off qx qy qz eps i n sum)))))
+      (let* ((dd (dd3 x (fx* i 3) qx qy qz eps))
+             (term (if (finite? dd)
+                     (if (f64= dd 0.0) 0.0 (f64* dd (f64sqrt dd)))
+                     (far-term 3 x (fx* i 3) q off eps))))
+        (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* term (f64-vec-ref c i)))))))
 
-  ;; Adds one overflowed cubic term and resumes the register loop with a tail call.
-  (def- cubic3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
-                    (i i64) (n i64) (sum f64)) -> f64
-    (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 3 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
-
-  ;; Thin-plate radial sum over 3D centers with the distance inlined around the logarithm call.
+  ;; Thin-plate radial sum over 3D centers with the distance inlined around the logarithm call (pure self-tail, O(1) stack).
   (def- tps3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
               (i i64) (n i64) (sum f64)) -> f64
     (if (fx= i n) sum
-      (let ((dd (dd3 x (fx* i 3) qx qy qz eps)))
-        (if (finite? dd)
-          (tps3 x c q off qx qy qz eps (fx+ i 1) n
-                (f64+ sum (f64* (if (f64= dd 0.0) 0.0 (f64* (f64* 0.5 dd) (math/log dd))) (f64-vec-ref c i))))
-          (tps3-far x c q off qx qy qz eps i n sum)))))
-
-  ;; Adds one overflowed thin-plate term and resumes the loop with a tail call.
-  (def- tps3-far ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
-                  (i i64) (n i64) (sum f64)) -> f64
-    (tps3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* (far-term 2 x (fx* i 3) q off eps) (f64-vec-ref c i)))))
+      (let* ((dd (dd3 x (fx* i 3) qx qy qz eps))
+             (term (if (finite? dd)
+                     (if (f64= dd 0.0) 0.0 (f64* (f64* 0.5 dd) (math/log dd)))
+                     (far-term 2 x (fx* i 3) q off eps))))
+        (tps3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* term (f64-vec-ref c i)))))))
 
   ;; Chooses the radial loop once per query; other kernels and dimensions use the general accumulation.
   (def- radial-sum ((x f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64) (n i64)) -> f64
@@ -484,50 +474,40 @@
         (tps-sum dd c (fx+ i 1) n
           (f64+ sum (f64* (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))) (f64-vec-ref c i)))))))
 
-  ;; Batch rows for the 3D thin-plate (k = 2) and cubic (k = 3) kernels. Each query fills scratch lanes in one
-  ;; vectorizable pass over the axis columns, then accumulates them in the order radial-sum uses; any lane that
-  ;; is not finite (an overflowed distance or cubic) sends that query through radial-sum and its exact fallbacks.
-  ;; Cubic rows go two at a time when both are finite.
+  ;; Evaluates one 3D query row i in place inside rows3 (pure self-tail macro, zero bind, O(1) Wasm32 stack).
+  (defmacro rows3-one-m (g q k n cx cy cz i count ws ws2 out)
+    `(let ((off# (fx* ,i 3)))
+       (if (not (finite-row? ,q off# (fx+ off# 3)))
+         (rows3 ,g ,q ,k ,n ,cx ,cy ,cz (fx+ ,i 1) ,count ,ws ,ws2 (f64-vec-set ,out ,i (f64/ 0.0 0.0)))
+         (let* ((qx# (f64-vec-ref ,q off#)) (qy# (f64-vec-ref ,q (fx+ off# 1))) (qz# (f64-vec-ref ,q (fx+ off# 2)))
+                (eps# (interprbf-eps ,g)) (c# (interprbf-weights ,g))
+                ((w# !f64-vec) (if (fx= ,k 3) (cubic3-cols ,cx ,cy ,cz qx# qy# qz# eps# 0 ,n ,ws)
+                                 (dd3-cols ,cx ,cy ,cz qx# qy# qz# eps# 0 ,n ,ws)))
+                (sum# (cond ((not (finite-vec? w#)) (radial-sum (interprbf-centers ,g) ,q off# c# 3 ,k eps# ,n))
+                            ((fx= ,k 3) (weighted-sum w# c# 0 ,n 0.0))
+                            (t (tps-sum w# c# 0 ,n 0.0)))))
+           (rows3 ,g ,q ,k ,n ,cx ,cy ,cz (fx+ ,i 1) ,count w# ,ws2
+             (f64-vec-set ,out ,i (polynomial-dot ,q off# (interprbf-frame ,g) (interprbf-powers ,g) c# 3 0 ,n sum#)))))))
+
+  ;; Batch rows for 3D thin-plate (k = 2) and cubic (k = 3) kernels (pure self-tail, O(1) Wasm32 stack).
   (def- rows3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
                (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
     (cond
       ((fx= i count) out)
       ((and (fx= k 3) (fx< (fx+ i 1) count) (finite-row? q (fx* i 3) (fx* (fx+ i 2) 3)))
-       (cubic-pair g q n cx cy cz i count ws ws2 out))
-      (t (row3 g q k n cx cy cz i count ws ws2 out))))
-
-  ;; One query row of rows3.
-  (def- row3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
-              (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
-    (let ((off (fx* i 3)))
-      (if (not (finite-row? q off (fx+ off 3)))
-        (rows3 g q k n cx cy cz (fx+ i 1) count ws ws2 (f64-vec-set out i (f64/ 0.0 0.0)))
-        (let* ((qx (f64-vec-ref q off)) (qy (f64-vec-ref q (fx+ off 1))) (qz (f64-vec-ref q (fx+ off 2)))
-               (eps (interprbf-eps g)) (c (interprbf-weights g))
-               ((w !f64-vec) (if (fx= k 3) (cubic3-cols cx cy cz qx qy qz eps 0 n ws)
-                               (dd3-cols cx cy cz qx qy qz eps 0 n ws)))
-               (sum (cond ((not (finite-vec? w)) (radial-sum (interprbf-centers g) q off c 3 k eps n))
-                          ((fx= k 3) (weighted-sum w c 0 n 0.0))
-                          (t (tps-sum w c 0 n 0.0)))))
-          (rows3 g q k n cx cy cz (fx+ i 1) count w ws2
-            (f64-vec-set out i (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c 3 0 n sum)))))))
-
-  ;; Two finite cubic query rows i and i + 1: both scratch rows, then one interleaved accumulation; a row with a
-  ;; non-finite lane hands query i to row3, which takes the exact fallback.
-  (def- cubic-pair ((g InterpRBF) (q f64-vec) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
-                    (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec) (out !f64-vec)) -> f64-vec
-    (let* ((oa (fx* i 3)) (ob (fx+ oa 3)) (eps (interprbf-eps g)) (c (interprbf-weights g))
-           ((wa !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q oa) (f64-vec-ref q (fx+ oa 1)) (f64-vec-ref q (fx+ oa 2))
-                            eps 0 n ws))
-           ((wb !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q ob) (f64-vec-ref q (fx+ ob 1)) (f64-vec-ref q (fx+ ob 2))
-                            eps 0 n ws2)))
-      (if (not (and (finite-vec? wa) (finite-vec? wb)))
-        (row3 g q 3 n cx cy cz i count wa wb out)
-        (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
-               (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
-               ((o2 !f64-vec) (f64-vec-set o1 i (polynomial-dot q oa fr pw c 3 0 n (f64-vec-ref o1 i)))))
-          (rows3 g q 3 n cx cy cz (fx+ i 2) count wa wb
-            (f64-vec-set o2 i1 (polynomial-dot q ob fr pw c 3 0 n (f64-vec-ref o2 i1))))))))
+       (let* ((oa (fx* i 3)) (ob (fx+ oa 3)) (eps (interprbf-eps g)) (c (interprbf-weights g))
+              ((wa !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q oa) (f64-vec-ref q (fx+ oa 1)) (f64-vec-ref q (fx+ oa 2))
+                               eps 0 n ws))
+              ((wb !f64-vec) (cubic3-cols cx cy cz (f64-vec-ref q ob) (f64-vec-ref q (fx+ ob 1)) (f64-vec-ref q (fx+ ob 2))
+                               eps 0 n ws2)))
+         (if (not (and (finite-vec? wa) (finite-vec? wb)))
+           (rows3-one-m g q 3 n cx cy cz i count wa wb out)
+           (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
+                  (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
+                  ((o2 !f64-vec) (f64-vec-set o1 i (polynomial-dot q oa fr pw c 3 0 n (f64-vec-ref o1 i)))))
+             (rows3 g q 3 n cx cy cz (fx+ i 2) count wa wb
+               (f64-vec-set o2 i1 (polynomial-dot q ob fr pw c 3 0 n (f64-vec-ref o2 i1))))))))
+      (t (rows3-one-m g q k n cx cy cz i count ws ws2 out))))
 
   ;; Chooses the column path for 3D thin-plate and cubic models; its three columns and two scratch rows hold n
   ;; lanes each, within the lane budget the record already satisfies.
