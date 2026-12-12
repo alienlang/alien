@@ -1051,6 +1051,34 @@
     (chk (fx= (img/image-sample-at (cdr r25) 8 24 0) 200) "y420 16x25 stale strip leak on row 24")
     (chk (fx= (car r10) (car r16)) "y420 16x10 solid bitstream bloated by unpadded bottom luma rows")))
 
+;; Deterministic pseudo-noise pixel generator for high-entropy tight-cap R5 flt=15 regression tests.
+(def- fill-noise-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+  (if (fx>= i n) v
+    (let ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (fill-noise-u8 (u8-vec-set v i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+;; Verifies R5 flt=15 mid-row headroom stop resumes remaining MCUs cleanly down to exact max-output-bytes.
+(def- test-r5-tight-max-output-one ((sub sym) (ch i64)) -> i64
+  (let* ((w 1024) (h 64)
+         (pix (fill-noise-u8 (u8-vec-make (fx* (fx* w h) ch) 0) 0 (fx* (fx* w h) ch) 42))
+         (im (match (img/image-make w h ch 8 pix) ((res/Ok x) x) ((res/Err e) (error e))))
+         (full (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 1000000))
+                 ((res/Ok s) s) ((res/Err e) (error e))))
+         (sz (len full))
+         (r-exact (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 sz)))
+         (r-plus (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 (fx+ sz 10))))
+         (r-minus (je/jpeg-encode-opts im (je/jpeg-enc-opts 95 sub nil 0 (fx- sz 1)))))
+    (chk (fx>= sz 65536) "r5 tight-cap fixture must exercise >= 65536 fast path")
+    (chk (match r-exact ((res/Ok b) (equal b full)) ((res/Err _) nil)) "r5 flt=15 exact max-output-bytes failed")
+    (chk (match r-plus ((res/Ok b) (equal b full)) ((res/Err _) nil)) "r5 flt=15 tight +10 max-output-bytes failed")
+    (chk (match r-minus ((res/Err m) (equal m "jpeg: encoded output exceeds max-output-bytes")) ((res/Ok _) nil))
+         "r5 flt=15 exact-1 cap must reject")))
+
+;; Regression test for R5 flt=15 mid-row early stop on both Y420 and Gray8.
+(def- test-r5-tight-max-output () -> i64
+  (test-r5-tight-max-output-one 'y420 3)
+  (test-r5-tight-max-output-one 'gray 1))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1065,6 +1093,7 @@
   (test-r4-sol-regressions)
   (test-r4-edge-guards)
   (test-y420-bottom-luma-padding)
+  (test-r5-tight-max-output)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
