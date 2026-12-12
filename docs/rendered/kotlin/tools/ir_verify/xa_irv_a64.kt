@@ -3414,7 +3414,19 @@ private fun xavA64StepClo(ins: List<Any?>, st: List<Any?>, wmask: Long, nconsts:
     val rbit = if (rd >= 0L && rd < 31L && !((wmask and xavBit(rd)) == 0L)) xavBit(rd) else 0L
     val clo0 = st[11] and keep
     val clofn0 = st[12] and keep
-    return Triple(if (op == "mov-rr" && rbit > 0L && xavI2(ins) < 31L && !((st[11] and xavBit(xavI2(ins))) == 0L)) clo0 or rbit else clo0, run {
+    return Triple(run {
+        when {
+            (op == "mov-rr" && rbit > 0L && xavI2(ins) < 31L && !((st[11] and xavBit(xavI2(ins))) == 0L)) -> {
+                clo0 or rbit
+            }
+            (op == "adr-lbl-add" && rbit > 0L && xavA64CloLblP(xavI2(ins)) && xavI3(ins) == 4L) -> {
+                clo0 or rbit
+            }
+            else -> {
+                clo0
+            }
+        }
+    }, run {
         if (op == "ldur-x" &&
             rbit > 0L &&
             xavI3(ins) == 4L &&
