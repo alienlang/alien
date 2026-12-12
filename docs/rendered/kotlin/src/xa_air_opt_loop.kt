@@ -3606,7 +3606,9 @@ fun xaAirOptLoopBceApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, cks: Any?, fcks
     val hn = lp[5]
     val fh = bmap[hn]
     val cb3a = if (wf == null) cb2 else xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0L, wf), cb2, blocks, bmap, nth(3L, wf)), fh)
-    val cb3 = xaAirOptLoopTagBceFh(xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3]), fh, null)
+    val cb3b = xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3])
+    val cb3c = xaAirOptLoopFoldCksSar(cb3b, fh, bmap[nth(1L, iv[6])], cks, cl[2], fx)
+    val cb3 = xaAirOptLoopTagBceFh(cb3c, fh, null)
     val dps = xaAirOptLoopParamVars(dk[1], null)
     val sp = xaAirOptLoopSplit(reverse(ms[0]), cr[2], null)
     val tn = xaAirOptLoopFreshBlk(dk[0], "_t", 0L, fx[1], cl[3])
