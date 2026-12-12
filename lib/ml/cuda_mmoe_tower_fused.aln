@@ -631,7 +631,11 @@
                       (list (ins (cat "st.shared.b32 [%r14+" (str bo) "], %r43"))
                             (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 4224)) "], %r44"))
                             (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 8448)) "], %r45"))
-                            (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 12672)) "], %r46"))))))))
+                            (ins (cat "st.shared.b32 [%r14+" (str (fx+ bo 12672)) "], %r46")))
+                      (pk/unpack2 dt (pk/rg "f" c) (pk/rg "f" (fx+ c 1)) "%r43")
+                      (pk/unpack2 dt (pk/rg "f" (fx+ c 2)) (pk/rg "f" (fx+ c 3)) "%r44")
+                      (pk/unpack2 dt (pk/rg "f" d) (pk/rg "f" (fx+ d 1)) "%r45")
+                      (pk/unpack2 dt (pk/rg "f" (fx+ d 2)) (pk/rg "f" (fx+ d 3)) "%r46"))))))
         ;; Stage 2: 256 threads x 8 rows x 16B = 32 KiB via 100% coalesced st.global.v4.b32.
         (list (ins "bar.sync 0")
               (ins "shr.u32 %r14, %r2, 5") (ins "and.b32 %r18, %r2, 31")
@@ -695,7 +699,8 @@
               "L_sc_kd:"
               (ins "mad.lo.u32 %r6, %r1, %r81, %r3") (ins "mad.lo.u32 %r6, %r6, %r83, %r4"))
         (pk/st-elem dt "%rd5" "%r6" "%f65")
-        (list (ins "max.NaN.f32 %f65, %f65, 0f00000000")
+        (list (ins (if (eq dt 'bf16) "mov.b32 %f65, {%h15, %h1}" "cvt.f32.f16 %f65, %h1"))
+              (ins "max.NaN.f32 %f65, %f65, 0f00000000")
               (ins "mad.lo.u32 %r7, %r1, %r83, %r4"))
         (pk/ld-elem dt "%f68" "%rd3" "%r7")
         (list (ins "fma.rn.f32 %f64, %f65, %f68, %f64")

@@ -1617,6 +1617,7 @@
       (if (or (fx<= mn 0) (fx<= tt 0)) (list 0 0 1) (list (ceil-div mn tile) tt 1))))
 
   ;; Emits 128-bit vectorized split-K reduction body for one thread's vw elements at %r4 = d0.
+  ;; Reads FP32 partials [T, S, MN] unconditionally and casts to dt once at final store.
   (def- splitk-sum-vec-body ((dt sym)) -> (list str)
     (let ((vw (dt-vec-w dt)) (esz (dt-esz dt)))
       (cat-lines
@@ -1625,22 +1626,20 @@
           (for-n vw (lambda ((k i64)) (list (ins (cat "mov.f32 " (rg "f" k) ", 0f00000000")))))
           (list (ins "mul.lo.u32 %r5, %r1, %r81")
                 (ins "mad.lo.u32 %r5, %r5, %r82, %r4")
-                (ins (cat "mul.wide.u32 %rd34, %r82, " (str esz))))
-          (addr "%rd32" "%rd1" "%r5" esz)
+                (ins "mul.wide.u32 %rd34, %r82, 4"))
+          (addr "%rd32" "%rd1" "%r5" 4)
           (list (ins "mov.u32 %r6, 0")
                 "Lsk_vl:" (ins "setp.ge.u32 %p1, %r6, %r81") (ins "@%p1 bra Lsk_vd"))
           (if (eq dt 'f32)
             (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32]")
                   (ins "add.rn.f32 %f0, %f0, %f10") (ins "add.rn.f32 %f1, %f1, %f11")
                   (ins "add.rn.f32 %f2, %f2, %f12") (ins "add.rn.f32 %f3, %f3, %f13"))
-            (cat-lines
-              (list (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
-                    (for-n 4 (lambda ((i i64))
-                               (append (unpack2 dt "%f10" "%f11" (rg "r" (fx+ 30 i)))
-                                       (list (ins (cat "add.rn.f32 " (rg "f" (fx* 2 i)) ", "
-                                                       (rg "f" (fx* 2 i)) ", %f10"))
-                                             (ins (cat "add.rn.f32 " (rg "f" (fx+ (fx* 2 i) 1)) ", "
-                                                       (rg "f" (fx+ (fx* 2 i) 1)) ", %f11")))))))))
+            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f10, %f11, %f12, %f13}, [%rd32]")
+                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f14, %f15, %f16, %f17}, [%rd32+16]")
+                  (ins "add.rn.f32 %f0, %f0, %f10") (ins "add.rn.f32 %f1, %f1, %f11")
+                  (ins "add.rn.f32 %f2, %f2, %f12") (ins "add.rn.f32 %f3, %f3, %f13")
+                  (ins "add.rn.f32 %f4, %f4, %f14") (ins "add.rn.f32 %f5, %f5, %f15")
+                  (ins "add.rn.f32 %f6, %f6, %f16") (ins "add.rn.f32 %f7, %f7, %f17")))
           (list (ins "add.u64 %rd32, %rd32, %rd34")
                 (ins "add.u32 %r6, %r6, 1") (ins "bra Lsk_vl")
                 "Lsk_vd:" (ins "mad.lo.u32 %r7, %r1, %r82, %r4"))
@@ -1668,7 +1667,7 @@
                 "Lsk_sl:" (ins "setp.ge.u32 %p1, %r6, %r81") (ins "@%p1 bra Lsk_sd")
                 (ins "mad.lo.u32 %r5, %r1, %r81, %r6")
                 (ins "mad.lo.u32 %r5, %r5, %r82, %r9"))
-          (ld-elem dt "%f1" "%rd1" "%r5")
+          (ld-elem 'f32 "%f1" "%rd1" "%r5")
           (list (ins "add.rn.f32 %f0, %f0, %f1")
                 (ins "add.u32 %r6, %r6, 1") (ins "bra Lsk_sl")
                 "Lsk_sd:" (ins "mad.lo.u32 %r7, %r1, %r82, %r9"))
@@ -1691,7 +1690,7 @@
                               "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91"
                               "setp.ne.u64 %p29, %rd31, %rd30")
                         '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r80")
-                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask))))
+                        (ptr-align-chk "%rd1" 3) (ptr-align-chk "%rd2" amask))))
       (cat-lines
         (list
           (head (mmoe-splitk-sum-name dt) (decl-params ps) 256 0)
