@@ -1276,8 +1276,8 @@ function acr_h3__h3ParseResponseWith(wire, head_2, decode) {
 }
 
 /**
- * Drop pseudo-headers, content-length and connection-specific fields from application headers so
- * the library-generated message stays well formed.
+ * Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+ * the library-generated message stays well formed and immune to header injection.
  */
 // local
 /** @param {readonly [string, string][]} hs @param {readonly [string, string][]} acc @returns {readonly [string, string][]} */
@@ -1286,11 +1286,14 @@ function acr_h3__userHeaders(hs, acc) {
     return reverse(acc);
   } else {
     const n = head(head(hs));
+    const v = tail(head(hs));
     return acr_h3__userHeaders(tail(hs), (
       (al_truthy(acr_h3__pseudoP(n)) ||
+        (!al_truthy(acr_h3__nameOk(n))) ||
+        al_truthy(acr_h3__hasCtl(v)) ||
         al_equal(n, "content-length") ||
         al_equal(n, "te") ||
-        al_truthy(acr_h3__connSpecific(n, tail(head(hs)))))
+        al_truthy(acr_h3__connSpecific(n, v)))
         ? acc
         : cons(head(hs), acc)
     ));

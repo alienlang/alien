@@ -2016,6 +2016,8 @@
       (vec repo need-cd "zerogapcg" (xrt-aln-script repo "tests/multi_target/zero_gap_codegen_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-avx2-u64-loop-vec" ""
       (vec repo need-cd "x64avx2u64" (xrt-aln-script repo "tests/multi_target/x64_avx2_u64_loop_vec_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "o2-loop-vec-fma-mv" ""
+      (vec repo need-cd "o2lvfmamv" (xrt-aln-script repo "tests/multi_target/o2_loop_vec_fma_mv_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "r434-frontend-soundness-hygiene" ""
       (vec repo need-cd "r434fe" (xrt-aln-script repo "tests/compiler/r434_frontend_soundness_hygiene_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o1-mv-leaf-abi-r4" ""

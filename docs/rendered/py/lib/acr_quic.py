@@ -1485,7 +1485,7 @@ def acr_quic__pto_deadline(c: AcrQuic__QConn, i: int) -> int:
     sp = acr_quic__cspace(c, i)
     return qtx.pto_deadline_val(
         sn_tmax(acr_quic__qspace_sent(sp)),
-        acr_quic__keys_ok(acr_quic__qspace_tx(sp)),
+        acr_quic__space_tx_ok(c, i),
         acr_quic__qconn_cc(c),
         i
     )
@@ -1503,7 +1503,7 @@ def acr_quic__pto_any(c: AcrQuic__QConn) -> int:
 def acr_quic__probe_space(c: AcrQuic__QConn, i: int) -> AcrQuic__QConn:
     sp = acr_quic__cspace(c, i)
     p = sn_min(acr_quic__qspace_sent(sp))
-    if ((p is None) or (not al_truthy(acr_quic__keys_ok(acr_quic__qspace_tx(sp))))):
+    if ((p is None) or (not al_truthy(acr_quic__space_tx_ok(c, i)))):
         return c
     else:
         c1 = acr_quic__cset(c, i, acr_quic__qspace_with_sent(sp, sn_drop_min(acr_quic__qspace_sent(sp))))
@@ -2327,6 +2327,7 @@ def acr_quic__quic_debug_acks(cfg: AcrQuic__QuicConfig, n: int, step: int, fs: l
     c = acr_quic__debug_ptos(acr_quic__frames_loop(c1, 2, fs, now), ptos)
     sp2 = acr_quic__cspace(c, 2)
     left = sn_all(acr_quic__qspace_sent(sp2), None)
+    pto_dl = acr_quic__pto_deadline(c, 2)
     _w = qtx.sku_wipe_bang(acr_quic__qconn_ku(c))
     return [
         acr_quic__qconn_err_code(c),
@@ -2338,7 +2339,7 @@ def acr_quic__quic_debug_acks(cfg: AcrQuic__QuicConfig, n: int, step: int, fs: l
         al_len(acr_quic__qspace_pending(sp2)),
         pn_sum(left, 0),
         acr_quic__loss_deadline(c, 2),
-        acr_quic__pto_deadline(c, 2),
+        pto_dl,
         acr_quic__pending_digest(acr_quic__qspace_pending(sp2), 0, 0)
     ]
 

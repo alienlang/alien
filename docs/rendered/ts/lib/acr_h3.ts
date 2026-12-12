@@ -1150,8 +1150,8 @@ export namespace acr_h3 {
   }
 
   /**
-   * Drop pseudo-headers, content-length and connection-specific fields from application headers so
-   * the library-generated message stays well formed.
+   * Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+   * the library-generated message stays well formed and immune to header injection.
    */
   // local
   function userHeaders(hs: readonly [string, string][], acc: readonly [string, string][]): readonly [string, string][] {
@@ -1159,11 +1159,14 @@ export namespace acr_h3 {
       return reverse(acc);
     } else {
       const n = head(hs)[0];
+      const v = head(hs)[1];
       return userHeaders(tail(hs), (
         (al_truthy(pseudoP(n)) ||
+          (!al_truthy(nameOk(n))) ||
+          al_truthy(hasCtl(v)) ||
           al_equal(n, "content-length") ||
           al_equal(n, "te") ||
-          al_truthy(connSpecific(n, head(hs)[1])))
+          al_truthy(connSpecific(n, v)))
           ? acc
           : cons(head(hs), acc)
       ));

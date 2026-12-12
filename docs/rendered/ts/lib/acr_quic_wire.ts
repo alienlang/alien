@@ -1011,27 +1011,33 @@ export namespace acr_quic_wire {
   /**
    * Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
    * trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
-   * held (ok nil when an insert would exceed it); empty data is a no-op so it never replaces a
-   * buffered chunk or spends the chunk cap. The ordered chunk tree keeps every frame, duplicates
-   * included, at O(log n) plus the chunks it overlaps, never a pass over every buffered chunk.
+   * held (ok nil when an insert would exceed it or off + len(d) would wrap past 2^60-1); empty data
+   * is a no-op so it never replaces a buffered chunk or spends the chunk cap. The ordered chunk tree
+   * keeps every frame, duplicates included, at O(log n) plus the chunks it overlaps, never a pass
+   * over every buffered chunk.
    */
   export function reasmInsert(chunks: ChunkTree, rxo: bigint, off: bigint, d: string, cap: bigint): RxIns {
-    const end = al_wrap((off + al_len(d)));
-    if (((al_len(d) === 0n) || (end <= rxo))) {
-      return makeRxins(chunks, rxo, null, true);
-    } else if ((off <= rxo)) {
-      const head_2 = al_sub(d, al_wrap((rxo - off)), al_len(d));
-      const ab = absorb(chunks, end, "");
-      const first = ((al_len(ab[1]) === 0n) ? [head_2] : [ab[1], head_2]);
-      return reasmDrain(ab[0], al_wrap((end + al_len(ab[1]))), first);
+    const dlen = al_len(d);
+    if (((off < 0n) || (off > al_wrap((vlqCeiling() - dlen))))) {
+      return makeRxins(chunks, rxo, null, null);
     } else {
-      const ps = uncoveredPieces(chunks, off, d);
-      if ((ps === null)) {
+      const end = al_wrap((off + dlen));
+      if (((dlen === 0n) || (end <= rxo))) {
         return makeRxins(chunks, rxo, null, true);
-      } else if ((al_wrap((ckCount(chunks) + al_len(ps))) > cap)) {
-        return makeRxins(chunks, rxo, null, null);
+      } else if ((off <= rxo)) {
+        const head_2 = al_sub(d, al_wrap((rxo - off)), dlen);
+        const ab = absorb(chunks, end, "");
+        const first = ((al_len(ab[1]) === 0n) ? [head_2] : [ab[1], head_2]);
+        return reasmDrain(ab[0], al_wrap((end + al_len(ab[1]))), first);
       } else {
-        return makeRxins(putPieces(chunks, ps), rxo, null, true);
+        const ps = uncoveredPieces(chunks, off, d);
+        if ((ps === null)) {
+          return makeRxins(chunks, rxo, null, true);
+        } else if ((al_wrap((ckCount(chunks) + al_len(ps))) > cap)) {
+          return makeRxins(chunks, rxo, null, null);
+        } else {
+          return makeRxins(putPieces(chunks, ps), rxo, null, true);
+        }
       }
     }
   }
@@ -1632,9 +1638,10 @@ export namespace acr_quic_wire {
     return acc;
   }
 
-  /** Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms. */
+  /** Time-threshold loss delay: 9/8 of the larger RTT estimate without 61-bit multiply wrap, at least 1 ms. */
   export function lossDelay(cc: QCong): bigint {
-    return imax(1000000n, al_wrap(al_div(al_wrap((9n * imax(qcongSrtt(cc), qcongLatest(cc)))), 8n)));
+    const r = imax(qcongSrtt(cc), qcongLatest(cc));
+    return imax(1000000n, al_wrap((r + al_wrap(al_div(r, 8n)))));
   }
 
   /** Probe timeout period for space i, before exponential backoff. */
@@ -1642,21 +1649,20 @@ export namespace acr_quic_wire {
     return al_wrap((qcongSrtt(cc) + al_wrap((imax(al_wrap((4n * qcongRttvar(cc))), 1000000n) + ((i === 2n) ? 5000000n : 0n)))));
   }
 
-  /** Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3). */
+  /** Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3) without 61-bit multiply wrap. */
   export function rttUpdate(cc: QCong, sample: bigint): QCong {
     const s = imax(sample, 1000n);
     if ((qcongLatest(cc) === 0n)) {
       return qcongWithLatest(qcongWithRttvar(qcongWithSrtt(cc, s), al_wrap(al_div(s, 2n))), s);
     } else {
-      const var_ = al_wrap((al_wrap(al_div(al_wrap((3n * qcongRttvar(cc))), 4n)) + al_wrap(al_div(imax(al_wrap((qcongSrtt(cc) - s)), al_wrap((s - qcongSrtt(cc)))), 4n))));
+      const srtt = qcongSrtt(cc);
+      const rv = qcongRttvar(cc);
+      const diff = ((srtt >= s) ? al_wrap((srtt - s)) : al_wrap((s - srtt)));
+      const rv34 = al_wrap((al_wrap((al_wrap(al_div(rv, 4n)) * 3n)) + al_wrap(al_div(al_wrap(((rv & 3n) * 3n)), 4n))));
+      const var_ = al_wrap((rv34 + al_wrap(al_div(diff, 4n))));
+      const sr78 = al_wrap((al_wrap((al_wrap(al_div(srtt, 8n)) * 7n)) + al_wrap(al_div(al_wrap(((srtt & 7n) * 7n)), 8n))));
       return qcongWithLatest(
-        qcongWithRttvar(
-          qcongWithSrtt(
-            cc,
-            al_wrap((al_wrap(al_div(al_wrap((7n * qcongSrtt(cc))), 8n)) + al_wrap(al_div(s, 8n))))
-          ),
-          var_
-        ),
+        qcongWithRttvar(qcongWithSrtt(cc, al_wrap((sr78 + al_wrap(al_div(s, 8n))))), var_),
         s
       );
     }
@@ -1913,7 +1919,7 @@ export namespace acr_quic_wire {
     const win = al_wrap((1n << (imax(1n, imin(32n, nbits)) & 63n)));
     const hwin = (win >> 1n);
     const mask = al_wrap((win - 1n));
-    const cand = (al_wrap((expected - (expected & mask))) | truncated);
+    const cand = (al_wrap((expected - (expected & mask))) | (truncated & mask));
     if (((cand <= al_wrap((expected - hwin))) && (cand < al_wrap((vlqCeiling() - win))))) {
       return al_wrap((cand + win));
     } else if (((al_wrap((cand - hwin)) > expected) && (cand >= win))) {
@@ -2333,7 +2339,10 @@ export namespace acr_quic_wire {
     }
   }
 
-  /** Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0). */
+  /**
+   * Count a closed peer stream and compute any MAX_STREAMS update as (updated-flow . new-limit-or-0),
+   * clamping at max-stream-count without 61-bit overflow.
+   */
   export function flowCreditStreams(fl: QFlow, w: bigint, uni: boolean): [QFlow, bigint] {
     const closed = al_wrap((1n + (al_truthy(uni) ? qflowPeerUniClosed(fl) : qflowPeerBidiClosed(fl))));
     const lim = (al_truthy(uni) ? qflowOurMaxUni(fl) : qflowOurMaxBidi(fl));
@@ -2341,19 +2350,25 @@ export namespace acr_quic_wire {
     if ((al_wrap((lim - closed)) >= imax(1n, al_wrap(al_div(w, 2n))))) {
       return cons(fl1, 0n);
     } else {
-      const nl = al_wrap((closed + w));
-      return cons((al_truthy(uni) ? qflowWithOurMaxUni(fl1, nl) : qflowWithOurMaxBidi(fl1, nl)), nl);
+      const cap = maxStreamCount();
+      const wpos = imax(0n, w);
+      const nl = (((closed >= cap) || (wpos > al_wrap((cap - closed)))) ? cap : al_wrap((closed + wpos)));
+      if ((nl <= lim)) {
+        return cons(fl1, 0n);
+      } else {
+        return cons((al_truthy(uni) ? qflowWithOurMaxUni(fl1, nl) : qflowWithOurMaxBidi(fl1, nl)), nl);
+      }
     }
   }
 
-  /** Open the next local stream in fl if within peer limits, returning (updated-flow . new-stream) or nil. */
+  /** Open the next local stream in fl if within peer limits and max-stream-count, returning (updated-flow . new-stream) or nil. */
   export function flowOpenStream(fl: QFlow, client: boolean, bidi: boolean, rxMax: bigint): [QFlow, QStream] | null {
     const n = (al_truthy(bidi) ? qflowNextBidi(fl) : qflowNextUni(fl));
     const lim = (al_truthy(bidi) ? qflowPeerMaxBidi(fl) : qflowPeerMaxUni(fl));
-    const sid = al_wrap((al_wrap((n * 4n)) + al_wrap(((al_truthy(client) ? 0n : 1n) + (al_truthy(bidi) ? 0n : 2n)))));
-    if ((n >= lim)) {
+    if (((n < 0n) || (n >= lim) || (n >= maxStreamCount()))) {
       return null;
     } else {
+      const sid = al_wrap((al_wrap((n * 4n)) + al_wrap(((al_truthy(client) ? 0n : 1n) + (al_truthy(bidi) ? 0n : 2n)))));
       return cons(
         (
           al_truthy(bidi)

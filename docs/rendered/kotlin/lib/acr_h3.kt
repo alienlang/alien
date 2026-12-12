@@ -1081,16 +1081,28 @@ object AcrH3 {
         )
     }
 
-    // Drop pseudo-headers, content-length and connection-specific fields from application headers so
-    // the library-generated message stays well formed.
+    // Drop pseudo-headers, content-length, connection-specific, and invalid/CTL-bearing fields so
+    // the library-generated message stays well formed and immune to header injection.
     private fun userHeaders(hs: List<Pair<String, String>>, acc: List<Pair<String, String>>): List<Pair<String, String>> {
         if (hs == null) {
             return reverse(acc)
         } else {
             val n = hs.first.first
+            val v = hs.first.second
             return userHeaders(
                 hs.second,
-                if (pseudoP(n) || n == "content-length" || n == "te" || connSpecific(n, hs.first.second)) acc else Pair(hs.first, acc)
+                run {
+                    if (pseudoP(n) ||
+                        !nameOk(n) ||
+                        hasCtl(v) ||
+                        n == "content-length" ||
+                        n == "te" ||
+                        connSpecific(n, v)) {
+                        acc
+                    } else {
+                        Pair(hs.first, acc)
+                    }
+                }
             )
         }
     }

@@ -1418,7 +1418,7 @@ export namespace acr_quic {
   // local
   function ptoDeadline(c: QConn, i: bigint): bigint {
     const sp = cspace(c, i);
-    return qtx.ptoDeadlineVal(snTmax(qspaceSent(sp)), keysOk(qspaceTx(sp)), qconnCc(c), i);
+    return qtx.ptoDeadlineVal(snTmax(qspaceSent(sp)), spaceTxOk(c, i), qconnCc(c), i);
   }
 
   /** Earliest PTO deadline across spaces. */
@@ -1432,7 +1432,7 @@ export namespace acr_quic {
   function probeSpace(c: QConn, i: bigint): QConn {
     const sp = cspace(c, i);
     const p = snMin(qspaceSent(sp));
-    if (((p === null) || (!al_truthy(keysOk(qspaceTx(sp)))))) {
+    if (((p === null) || (!(al_truthy(spaceTxOk(c, i)))))) {
       return c;
     } else {
       const c1 = cset(c, i, qspaceWithSent(sp, snDropMin(qspaceSent(sp))));
@@ -2377,6 +2377,7 @@ export namespace acr_quic {
     const c = debugPtos(framesLoop(c1, 2n, fs, now), ptos);
     const sp2 = cspace(c, 2n);
     const left = snAll(qspaceSent(sp2), null);
+    const ptoDl = ptoDeadline(c, 2n);
     const _w = qtx.skuWipeBang(qconnKu(c));
     return [
       qconnErrCode(c),
@@ -2388,7 +2389,7 @@ export namespace acr_quic {
       al_len(qspacePending(sp2)),
       pnSum(left, 0n),
       lossDeadline(c, 2n),
-      ptoDeadline(c, 2n),
+      ptoDl,
       pendingDigest(qspacePending(sp2), 0n, 0n)
     ];
   }
