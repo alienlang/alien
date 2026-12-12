@@ -42,44 +42,44 @@ The runner records `uptime` before and after, rotates the leading arm in each of
 
 ## Measured comparison
 
-One pinned CPU (CPU 96) on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Python 3.14.10 / NumPy 2.5.5; C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
+One pinned CPU (CPU 0) on an AMD EPYC Genoa host, seven interleaved rounds, medians in milliseconds (GCC 15.2.1, Rust 1.100.1, Go 1.27.3, Python 3.14.10 / NumPy 2.5.5; Clang 21.1.0 C ASan+UBSan+LSan clean on all 4 workloads); full raw samples in [`results.json`](results.json).
 
-- **K-means++ fit:**
-  - **Alien `-O2`:** 74.43
-  - **C `-O3`:** 52.51
-  - **Rust `-O`:** 60.25
-  - **Go:** 82.33
-  - **NumPy:** 309.57
-- **KD-tree build:**
-  - **Alien `-O2`:** 19.20
-  - **C `-O3`:** 14.49
-  - **Rust `-O`:** 14.77
-  - **Go:** 13.56
-- **KD-tree queries (2,000 x 10-NN):**
-  - **Alien `-O2`:** 58.04 (#1, 3.23x faster than C)
-  - **C `-O3`:** 187.43
-  - **Rust `-O`:** 186.32
-  - **Go:** 282.89
-- **GBDT training:**
-  - **Alien `-O2`:** 242.51 (beats C `-O3` and Go)
-  - **C `-O3`:** 253.19
-  - **Rust `-O`:** 191.64
-  - **Go:** 294.12
-- **GBDT inference:**
-  - **Alien `-O2`:** 30.28
-  - **C `-O3`:** 26.06
-  - **Rust `-O`:** 19.27
-  - **Go:** 30.24
-- **Rosenbrock L-BFGS (500 starts):**
-  - **Alien `-O2`:** 48.10 (1.30x faster than C `-O3`, 2.20x faster than Go)
-  - **C `-O3`:** 62.32
-  - **Rust `-O`:** 40.21
-  - **Go:** 105.76
+- **K-means++ fit (Active WIP):**
+  - **Alien `-O2`:** 139.12
+  - **C `-O3`:** 65.32
+  - **Rust `-O`:** 73.43
+  - **Go:** 95.52
+  - **NumPy:** 419.61
+- **KD-tree build (Active WIP):**
+  - **Alien `-O2`:** 23.89
+  - **C `-O3`:** 15.69
+  - **Rust `-O`:** 16.01
+  - **Go:** 15.10
+- **KD-tree queries (2,000 x 10-NN, #1 overall):**
+  - **Alien `-O2`:** 71.43 (#1, 3.06x faster than C, 3.58x faster than Rust)
+  - **C `-O3`:** 218.34
+  - **Rust `-O`:** 255.86
+  - **Go:** 520.32
+- **GBDT training (Active WIP vs Rust; beats C and Go):**
+  - **Alien `-O2`:** 221.86 (1.24x faster than C `-O3`, 1.47x faster than Go; within 5.6% of Rust)
+  - **C `-O3`:** 275.52
+  - **Rust `-O`:** 210.09
+  - **Go:** 326.05
+- **GBDT inference (#1 overall):**
+  - **Alien `-O2`:** 17.04 (#1, 1.32x faster than Rust, 1.67x faster than C `-O3`, 1.94x faster than Go)
+  - **C `-O3`:** 28.45
+  - **Rust `-O`:** 22.43
+  - **Go:** 33.12
+- **Rosenbrock L-BFGS (500 starts, Active WIP vs Rust; beats C and Go):**
+  - **Alien `-O2`:** 54.58 (1.19x faster than C `-O3`, 2.22x faster than Go)
+  - **C `-O3`:** 64.69
+  - **Rust `-O`:** 43.18
+  - **Go:** 121.29
 
 ### Open Compiler Optimization Opportunities
 
-- **K-means++ & GBDT:** Remaining gaps to C/Rust are in auto-vectorizing strided centroid distance scans and histogram scatter-add inner loops (`trees_kmeans` / `trees_gbdt`).
-- **L-BFGS:** `perf` shows `rt_w1x_f64_dot_avx` (30.4%) and `rt_w1x_f64_axpy_avx` (12.5%) call-dispatch overhead on short 100-lane vectors inside `optim_diff`; inlining small-vector SIMD kernels is an open compiler optimization opportunity.
+- **GBDT optimizations landed (`lib/trees_gbdt.aln`, `lib/trees_hist.aln`, `lib/trees_bins.aln`):** 6-GPR 4-tree interleaved depth-6 scoring (`eval-row-d6-4`, hiding serial 6-level pointer-chase latency with exact left-to-right tree summation) flipped GBDT inference from 30.28 ms to **17.04 ms (#1 overall)**; feature-major 4 KB L1-resident root histograms (`hist-reg-root-col!`), 6-GPR L1-split non-root histograms (`hist-reg-lo8!`/`hist-reg-hi8!`), XMM-resident `scan-reg-exact`/`scan-reg-cert`, 3-GPR `hoare-scan`, 2-wide `encode-col`, and 6-GPR `split-reg-totals`/`fill-pair-delta` cut GBDT training by ~48 ms to 221.86 ms (0.0 max abs diff across all 20,051 verified values).
+- **Remaining GBDT fit / K-means++ / L-BFGS headroom (Active WIP):** Auto-vectorizing strided centroid distance scans (`trees_kmeans`), hoisting writable/bounds checks across histogram scatter-add updates (`trees_hist`), and inlining small-vector SIMD kernels (`optim_diff`) remain open compiler opportunities.
 
 All Alien arms agreed exactly on every output lane. KD-tree IDs/distances and the GBDT losses/predictions matched C, Rust, and Go exactly. K-means labels matched exactly across all arms; max abs diffs were `1.76e-8` (C/Rust/Go) and `2.82e-8` (NumPy) for K-means inertia and `3.75e-13` for L-BFGS across languages.
 

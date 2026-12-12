@@ -54,18 +54,30 @@
       (checked (cons exe flags) env)
       (list (make-arm name (list path) nil)))))
 
-;; Runs the C baseline under ASan+UBSan+LSan across all four workloads; returns true when clean.
-(def- run-c-san ((tmp str) (taskset str) (cpu str)) -> bool (!io !fs-ro !exec)
+;; Portable sanitizer compiler banner stripped of paths, URLs, and build tags.
+(def- san-ver ((cc str)) -> str (!fs-ro !exec)
+  (let* ((line (first-ver (list cc "--version")))
+         (p (s/index-of line " ("))
+         (s1 (if (fx>= p 0) (s/trim (sub line 0 p)) line))
+         (xs (s/split-str s1 " ")))
+    (if (s/contains s1 "clang version") (cat "clang version " (car (s/split-str (nth 2 xs) "+"))) s1)))
+
+;; Runs the C baseline under ASan+UBSan+LSan across all four workloads; returns clean compiler banner or empty string.
+(def- run-c-san ((tmp str) (taskset str) (cpu str)) -> str (!io !fs-ro !exec)
   (let ((san-cc (optional-tool "ALIEN_SANITIZER_CC" "clang")))
     (if (null san-cc)
-      (progn (print "[SKIP] C ASan+UBSan+LSan: no sanitizer compiler found") nil)
+      (progn (print "[SKIP] C ASan+UBSan+LSan: no sanitizer compiler found") "")
       (let* ((bin (sh/path-join tmp "c_san"))
+             (sv (san-ver san-cc))
              (b (sh/exec-timeout 120 nil (list san-cc "-O1" "-g" "-fno-pie" "-no-pie" "-ffp-contract=off"
                                            "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                                            "-fno-omit-frame-pointer" "bench/stats_ml/baseline.c" "-lm" "-o" bin) "")))
-        (if (not (fx= (at b 0) 0))
-          (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer build unavailable") nil)
-          (san-workloads bin taskset cpu (list "kmeans" "kd" "gbdt" "lbfgs")))))))
+        (cond
+          ((not (fx= (at b 0) 0))
+           (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer build unavailable") ""))
+          ((san-workloads bin taskset cpu (list "kmeans" "kd" "gbdt" "lbfgs"))
+           sv)
+          (t ""))))))
 
 ;; Verifies each stats_ml workload on the sanitized C binary with leak checking enabled.
 (def- san-workloads ((bin str) (taskset str) (cpu str) (ws (list str))) -> bool (!io !fs-ro !exec)
@@ -222,7 +234,10 @@
   (let* ((built (comparison-arms alien tmp)) (a (car built)) (tv0 (cdr built))
          (py-pair (numpy-arm)) (py (car py-pair)) (py-bin (cdr py-pair))
          (tv (if (null py-bin) tv0 (put tv0 "python" (py-ver py-bin))))
-         (san-ok (run-c-san tmp taskset cpu))
+         (sv (run-c-san tmp taskset cpu))
+         (san-ok (fx> (len sv) 0))
+         (tv-out (if san-ok (put tv "sanitizer" sv) tv))
+         (san-str (if san-ok (cat "clean (" sv ")") "[SKIP]"))
          (lb (optional-alien-arm "STATS_ML_BEFORE_LBFGS_BIN" "Alien -O2 (old solver, new callback)"))
          (up-before (s/rstrip-nl (checked (list uptime) nil))))
     (print (cat "Pinned CPU " cpu ", seven rotated rounds, fit/build and query/inference medians in ms"))
@@ -236,9 +251,10 @@
       (print (cat "uptime after: " up-after))
       (if (fx> (len out-json) 0)
         (let* ((ws (put (put (put (put (map) "kmeans" wk) "kd" wd) "gbdt" wg) "lbfgs" wl))
-               (doc (put (put (put (put (put (put (put (put (map) "suite" "stats_ml") "cpu" (int cpu)) "rounds" 7)
-                                         "c_sanitizers" (sjson/json-bool san-ok))
-                                    "tool_versions" tv)
+               (doc (put (put (put (put (put (put (put (put (put (map) "suite" "stats_ml") "cpu" (int cpu)) "rounds" 7)
+                                              "c_sanitizers" (sjson/json-bool san-ok))
+                                         "c_asan_ubsan_lsan" san-str)
+                                    "tool_versions" tv-out)
                                "uptime_before" up-before) "uptime_after" up-after) "workloads" ws)))
           (write-file out-json (cat (sjson/encode-pretty doc) "\n"))
           0)
