@@ -673,8 +673,9 @@ static void rt_cg_alloc_log_note(RtState *st, CUdeviceptr p, size_t bytes) {
     RtCgAllocLog *lg = &st->cg_alloc_log;
     if (!lg->active || lg->overflow) return;
     if (lg->n == lg->cap) {
+        if (lg->cap < 0 || lg->cap >= (1 << 24)) { lg->overflow = true; return; }
         int cap = lg->cap ? lg->cap * 2 : 256;
-        CUdeviceptr *np = lg->cap < (1 << 24) ? (CUdeviceptr *)realloc(lg->ptrs, (size_t)cap * sizeof(*np)) : NULL;
+        CUdeviceptr *np = (CUdeviceptr *)realloc(lg->ptrs, (size_t)cap * sizeof(*np));
         if (np) lg->ptrs = np;
         size_t *nb = np ? (size_t *)realloc(lg->bytes, (size_t)cap * sizeof(*nb)) : NULL;
         if (nb) lg->bytes = nb;
@@ -1333,8 +1334,15 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             return -1;
         }
 
-        int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (lock_fd < 0 || flock(lock_fd, LOCK_EX) != 0) {
+        int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+        struct stat lsb;
+        int lock_rc = -1;
+        if (lock_fd >= 0 && fstat(lock_fd, &lsb) == 0 && S_ISREG(lsb.st_mode)) {
+            do {
+                lock_rc = flock(lock_fd, LOCK_EX);
+            } while (lock_rc < 0 && errno == EINTR);
+        }
+        if (lock_fd < 0 || lock_rc != 0) {
             if (lock_fd >= 0) close(lock_fd);
             if (errcode) strcpy(errcode, "ERR_COMPILE");
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to lock kernel cache");
@@ -1345,9 +1353,17 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             int seq = ++st->next_kernel_id;
             pid_t pid = getpid();
             char tmp_c[PATH_MAX + 64], tmp_so[PATH_MAX + 64], tmp_sha[PATH_MAX + 64];
-            snprintf(tmp_c, sizeof(tmp_c), "%s/.tmp_%ld_%d.c", st->cache_dir, (long)pid, seq);
-            snprintf(tmp_so, sizeof(tmp_so), "%s/.tmp_%ld_%d.so", st->cache_dir, (long)pid, seq);
-            snprintf(tmp_sha, sizeof(tmp_sha), "%s/.tmp_%ld_%d.sha", st->cache_dir, (long)pid, seq);
+            int tc_n = snprintf(tmp_c, sizeof(tmp_c), "%s/.tmp_%ld_%d.c", st->cache_dir, (long)pid, seq);
+            int ts_n = snprintf(tmp_so, sizeof(tmp_so), "%s/.tmp_%ld_%d.so", st->cache_dir, (long)pid, seq);
+            int th_n = snprintf(tmp_sha, sizeof(tmp_sha), "%s/.tmp_%ld_%d.sha", st->cache_dir, (long)pid, seq);
+            if (tc_n < 0 || (size_t)tc_n >= sizeof(tmp_c) ||
+                ts_n < 0 || (size_t)ts_n >= sizeof(tmp_so) ||
+                th_n < 0 || (size_t)th_n >= sizeof(tmp_sha)) {
+                close(lock_fd);
+                if (errcode) strcpy(errcode, "ERR_COMPILE");
+                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "temp cache path too long");
+                return -1;
+            }
 
             int fd = open(tmp_c, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd < 0) {

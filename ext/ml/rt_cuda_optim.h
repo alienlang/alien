@@ -1770,9 +1770,14 @@ static void rt_optim_release_desc(RtState *st, RtOptimCtx *cx, RtOptimList *l) {
     bool parked = false;
     if (rt_optim_graphs_live(st, l->graph_mask)) {
         if (cx->n_zombies == cx->cap_zombies) {
-            int nc = cx->cap_zombies ? cx->cap_zombies * 2 : 16;
-            RtOptimZombie *nz = (RtOptimZombie *)realloc(cx->zombies, (size_t)nc * sizeof(RtOptimZombie));
-            if (nz) { cx->zombies = nz; cx->cap_zombies = nc; }
+            if (cx->cap_zombies >= 0 && cx->cap_zombies <= INT_MAX / 2) {
+                int nc = cx->cap_zombies ? cx->cap_zombies * 2 : 16;
+                size_t zbytes = 0;
+                if (!__builtin_mul_overflow((size_t)nc, sizeof(RtOptimZombie), &zbytes)) {
+                    RtOptimZombie *nz = (RtOptimZombie *)realloc(cx->zombies, zbytes);
+                    if (nz) { cx->zombies = nz; cx->cap_zombies = nc; }
+                }
+            }
         }
         if (cx->n_zombies < cx->cap_zombies) {
             cx->zombies[cx->n_zombies].dev = l->desc_dev;

@@ -19571,8 +19571,15 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
             if (bs->vt_scratch) {
                 if (rt_flash_b128_has_live_cgraphs(st)) {
                     if (bs->vt_retired_len == bs->vt_retired_cap) {
-                        int ncap = bs->vt_retired_cap ? bs->vt_retired_cap * 2 : 8;
-                        CUdeviceptr *np = (CUdeviceptr *)realloc(bs->vt_retired, (size_t)ncap * sizeof(CUdeviceptr));
+                        CUdeviceptr *np = NULL;
+                        int ncap = 0;
+                        if (bs->vt_retired_cap >= 0 && bs->vt_retired_cap <= INT_MAX / 2) {
+                            ncap = bs->vt_retired_cap ? bs->vt_retired_cap * 2 : 8;
+                            size_t vbytes = 0;
+                            if (!__builtin_mul_overflow((size_t)ncap, sizeof(CUdeviceptr), &vbytes)) {
+                                np = (CUdeviceptr *)realloc(bs->vt_retired, vbytes);
+                            }
+                        }
                         if (!np) {
                             (void)st->cu.cuMemFree_v2(new_vt);
                             strcpy(errcode, "ERR_OOM");
