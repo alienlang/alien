@@ -1097,24 +1097,26 @@
       ((shape-matches-p (at v i) esh) (shape-vec-match-p v (fx+ i 1) n esh))
       (t nil)))
 
-  ;; Pre-validates raw against shape so write-val can never hit a code-4 shape mismatch and destroy prior buffer bytes.
+  ;; Pre-validates raw against shape so write-val can never hit a code-4 shape mismatch or re-enable sibling speculation.
   (def- (shape-matches-p a sh) ((raw a) (shape sh)) -> bool
     (let ((sv (json-node shape))
           (val (json-node raw)))
       (cond
-        ((or (null sv) (eq sv 'off)) t)
-        ((not (vecp sv)) t)
+        ((eq sv 'off) t)
+        ((not (vecp sv)) nil)
         ((fx= (at sv 0) 0)
          (if (and (mapp val) (fx= (len val) (at sv 2)))
            (shape-kids-match-p val (at sv 3) (at sv 4))
            nil))
         ((fx= (at sv 0) 1)
-         (let ((e (json-node (at sv 1))))
-           (cond
-             ((or (null e) (eq e 'off)) t)
-             ((vecp val) (shape-vec-match-p val 0 (len val) (at sv 1)))
-             (t t))))
-        (t t))))
+         (if (not (vecp val))
+           nil
+           (let ((e (json-node (at sv 1))))
+             (cond
+               ((eq e 'off) t)
+               ((null e) nil)
+               (t (shape-vec-match-p val 0 (len val) (at sv 1)))))))
+        (t nil))))
 
   ;; Builds a reusable non-speculative object key-order shape hint for homogeneous JSONL streaming serialization.
   (def (stringify-shape a sh) ((val a)) -> sh
