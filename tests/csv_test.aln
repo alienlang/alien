@@ -415,6 +415,11 @@
             (match (csv/csv-flat-format-finish ft lf-o (strbuf-new 64))
               ((res/Err _) nil)
               ((res/Ok s) (equal s sample)))
+            (res/err-p (csv/csv-flat-format-finish ft (csv/csvopts-with-max-bytes lf-o 16) (strbuf-new 64)))
+            (match (csv/csv-parse-flat-opts "a,b\n1\n" lf-o)
+              ((res/Err _) nil)
+              ((res/Ok ragged)
+               (res/err-p (csv/csv-flat-format-finish ragged (csv/csvopts-with-strict-cols lf-o t) (strbuf-new 32)))))
             (res/err-p (csv/csv-flat-format-finish ft o (strbuf-new 64))))))))
 
 ;; Identify the failing class without requiring I/O or a throwing assertion.

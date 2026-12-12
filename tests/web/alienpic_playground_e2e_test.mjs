@@ -1110,6 +1110,22 @@ assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
 assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
   pack_b64: recB64, batch: [[1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1e38, 1, 1, 1]], lr: 0.035, optimizer: "adamw",
 }))).ok, false, "Forward f32 logit overflow must fail closed in ml_train_step");
+// O(1)-stack merge sort on large world_priors_json (2000 keys) + SGD step range validation:
+{
+  const bigPriors = {};
+  for (let i = 0; i < 2000; i++) bigPriors[`w${String(2000 - i).padStart(4, "0")}`] = 0.5;
+  const bigInit = mlCall("ml_init_pack", TE2.encode(JSON.stringify({
+    model_src: '(ml-model (:arch "linear") (:hidden-dims ()))',
+    world_priors_json: JSON.stringify(bigPriors),
+  })));
+  assert.equal(bigInit.ok, true, "2000-key world_priors_json must sort in O(1) Wasm32 stack without overflow");
+  assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
+    pack_b64: recB64, batch: mlSplit.train.slice(0, 2), lr: 0.035, optimizer: "sgd", step: -1,
+  }))).ok, false, "Negative SGD step must fail closed in ml_train_step");
+  assert.equal(mlCall("ml_train_step", TE2.encode(JSON.stringify({
+    pack_b64: recB64, batch: mlSplit.train.slice(0, 2), lr: 0.035, optimizer: "sgd", step: 1000000000,
+  }))).ok, false, "Out-of-range SGD step >= 1e9 must fail closed in ml_train_step");
+}
 assert.equal(mlCall("ml_eval_split", TE2.encode(JSON.stringify({
   pack_b64: recB64, rows: [[1e40, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1, 0, 0]],
 }))).ok, false, "Out-of-f32-range feature (1e40) must fail closed before narrowing");
