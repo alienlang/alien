@@ -146,6 +146,58 @@
     (require (fx= (pvec-len (p/world-bodies w1)) 100) "R536: clustered box narrow-phase step failed")
     t))
 
+;; Verifies subnormal pin-joint determinant (det ~ 1e-320) avoids 0 * +Inf = NaN in velocity and position solvers.
+(def- subnormal-pin-det-ok () -> bool
+  (let* ((b0 (p/make-body (g/Circle 1.0) (xy 0.0 0.0) 0.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.0 0.0))
+         (b1 (p/make-body (g/Circle 1.0) (xy 5.0 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0e-160 0.0 0.0 0.0))
+         (j0 (p/revolute-joint 0 1 (xy 5.0 0.0) (xy 0.0 0.0)))
+         (w0 (world! (p/world-new (vec b0 b1) (vec j0) (xy 0.0 0.0) (p/default-limits))))
+         (w1 (world! (p/world-step w0 0.01)))
+         (b1n (pvec-ref (p/world-bodies w1) 1)))
+    (require (f64= (g/Vec2-x (p/body-position b1n)) 5.0) "subnormal pin det corrupted resting position")
+    t))
+
+;; Verifies static-A/dynamic-B contact + off-center joint stays bit-identical to general position solver across iterations.
+(def- pos-sb-joint-rot-parity () -> bool
+  (let* ((fl (p/make-body (g/Box 10.0 1.0) (xy 0.0 -1.0) 0.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.0 0.0))
+         (c1 (p/make-body (g/Circle 1.0) (xy 0.0 0.85) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.0 0.0))
+         (j0 (p/revolute-joint 0 1 (xy 1.0 1.5) (xy 0.5 0.5)))
+         (d0 (p/make-body (g/Circle 1.0) (xy 100.0 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.0 0.0))
+         (d1 (p/make-body (g/Circle 1.0) (xy 101.5 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.0 0.0))
+         (wf (world! (p/world-step (world! (p/world-new (vec fl c1) (vec j0) (xy 0.0 0.0) (p/default-limits))) 0.01)))
+         (wr (world! (p/world-step (world! (p/world-new (vec fl c1 d0 d1) (vec j0) (xy 0.0 0.0) (p/default-limits))) 0.01)))
+         (bf (pvec-ref (p/world-bodies wf) 1)) (br (pvec-ref (p/world-bodies wr) 1)))
+    (require (and (f64= (g/Vec2-x (p/body-position bf)) (g/Vec2-x (p/body-position br)))
+                  (f64= (g/Vec2-y (p/body-position bf)) (g/Vec2-y (p/body-position br)))
+                  (f64= (p/body-angle bf) (p/body-angle br)))
+      "pos-groups-unrot-sb diverged from general path when joint rotated body B")
+    t))
+
+;; Verifies rod joint becoming coincident mid-solve matches general unit-cold separation direction.
+(def- rod-sb-coincident-parity () -> bool
+  (let* ((fl (p/make-body (g/Box 10.0 1.0) (xy 0.0 1.816) 0.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.0 0.0))
+         (c1 (p/make-body (g/Circle 1.0) (xy 0.0 0.098) 0.0 (xy 0.0 0.0) 0.0 1.0 0.0 0.0 0.0))
+         (j0 (p/distance-joint 0 1 (xy 0.0 -1.816) (xy 0.0 0.0) 1.0))
+         (d0 (p/make-body (g/Circle 0.5) (xy 100.0 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0 0.0 0.0 0.0))
+         (d1 (p/make-body (g/Circle 0.5) (xy 102.0 0.0) 0.0 (xy 0.0 0.0) 0.0 1.0 0.0 0.0 0.0))
+         (jd (p/distance-joint 2 3 (xy 0.0 0.0) (xy 0.0 0.0) 2.0))
+         (wf (world! (p/world-step (world! (p/world-new (vec fl c1) (vec j0) (xy 0.0 0.0) (p/default-limits))) 0.01)))
+         (wr (world! (p/world-step (world! (p/world-new (vec fl c1 d0 d1) (vec j0 jd) (xy 0.0 0.0) (p/default-limits))) 0.01)))
+         (bf (pvec-ref (p/world-bodies wf) 1)) (br (pvec-ref (p/world-bodies wr) 1)))
+    (require (and (f64= (g/Vec2-x (p/body-position bf)) (g/Vec2-x (p/body-position br)))
+                  (f64= (g/Vec2-y (p/body-position bf)) (g/Vec2-y (p/body-position br))))
+      "joint-pass-unrot-sb diverged on coincident rod anchors")
+    t))
+
+;; Verifies large negative box angle AABB in world-broadphase matches body-aabb without shrinking.
+(def- neg-large-angle-broadphase-ok () -> bool
+  (let* ((b0 (p/make-body (g/Box 100.0 200.0) (xy 10.0 20.0) -990000000.0 (xy 0.0 0.0) 0.0 0.0 0.0 0.0 0.0))
+         (b1 (p/make-body (g/Circle 1.0) (xy 10.0 -171.887306) 0.0 (xy 0.0 0.0) 0.0 1.0 1.0 0.0 0.0))
+         (w (world! (p/world-new (vec b0 b1) (vec) (xy 0.0 0.0) (p/default-limits))))
+         (ps (match (p/world-broadphase w) ((r/Ok xs) xs) ((r/Err e) (error e)))))
+    (require (fx= (len ps) 1) "large negative box angle broadphase missed overlapping body-aabb pair")
+    t))
+
 ;; Named entrypoints are also callable separately when replaying against the original branch.
 (def main () -> str
   (h1-face)
@@ -154,5 +206,9 @@
   (m2-thin)
   (m4-corner-switch)
   (r536-narrow-stack)
+  (subnormal-pin-det-ok)
+  (pos-sb-joint-rot-parity)
+  (rod-sb-coincident-parity)
+  (neg-large-angle-broadphase-ok)
   (cat "APEX_60_DRIFT=" (f64->str (m3-apex-60)) " APEX_240_DRIFT=" (f64->str (m3-apex-240))
     " MAX_TUMBLE_LOSS=" (f64->str (m4-tumble)) " PHYSICS2D_REVIEW_OK"))
