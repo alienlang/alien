@@ -602,12 +602,12 @@
   (if (nth 1 f) (nth 2 f) (xa-gtyp-mk-opt (nth 2 f))))
 
 ;; Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
-(def xa-gtrec-join-all (fields acc dyn)
+(def xa-gtrec-join-all (fields acc dyn strict-p)
   (cond
     ((null fields) (cons (if (eq acc 'none) "nil" acc) dyn))
-    ((eq acc 'none) (xa-gtrec-join-all (cdr fields) (nth 2 (car fields)) dyn))
-    (t (let ((jr (xa-gtyp-join2-strict acc (nth 2 (car fields)) dyn nil)))
-         (xa-gtrec-join-all (cdr fields) (car jr) (cdr jr))))))
+    ((eq acc 'none) (xa-gtrec-join-all (cdr fields) (nth 2 (car fields)) dyn strict-p))
+    (t (let ((jr (xa-gtyp-join2-strict acc (nth 2 (car fields)) dyn strict-p)))
+         (xa-gtrec-join-all (cdr fields) (car jr) (cdr jr) strict-p)))))
 
 ;; Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
 (def xa-gtrec-key-union (kt subst)
@@ -648,7 +648,7 @@
       ((and (xa-gtrec-f-open fv) (vec-ref state 10))
        (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
       ((xa-gtrec-f-open fv) (cons nil dyn))
-      (t (let ((jr (xa-gtrec-join-all fs 'none dyn)))
+      (t (let ((jr (xa-gtrec-join-all fs 'none dyn (vec-ref state 10))))
            (cons (xa-gtyp-mk-opt (car jr)) (cdr jr)))))))
 
 ;; Checks that a value of type `vt` fits field type `ft`, returning the updated dyn or nil. `put` and `get-or` carry
@@ -668,12 +668,13 @@
 (def xa-gtrec-op-get-or (fv kt dt state dyn)
   (let* ((k (xa-gtrec-key-lit kt (car dyn)))
          (fs (xa-gtrec-f-fields fv))
-         (dd (xa-gtyp-deref dt (car dyn))))
+         (dd (xa-gtyp-deref dt (car dyn)))
+         (sp (vec-ref state 10)))
     (cond
-      ((and (null k) (xa-gtrec-f-open fv) (vec-ref state 10))
+      ((and (null k) (xa-gtrec-f-open fv) sp)
        (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
       ((null k)
-       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn)))
+       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn sp)))
       ((null (xa-gtrec-field fs k))
        (if (xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state k fs) (cons dt dyn)))
       (t
@@ -682,9 +683,9 @@
               (fit (if (equal dd "nil") dyn (xa-gtrec-fits dt ft dyn))))
          (cond
            ((and (null (nth 1 f)) (xa-gtyp-ja-wash-p dt ft (car dyn)))
-            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn sp))
            ((and (null fit) (null (xa-gtrec-f-rigid-p fv)) (null (xa-gtyp-eff-cast-bad-p ft (car dyn))))
-            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn sp))
            ((null fit)
             (xa-gtrec-err state (cat "default for record key " (cat k (cat " expects " (cat (xa-gtyp-fmt-eval ft (car dyn) nil)
               (cat ", got " (xa-gtyp-fmt-eval dt (car dyn) nil))))))))
@@ -709,11 +710,13 @@
             (xa-gtrec-put-rigid-keys (cdr ks) fv vt state d1)))))))
 
 ;; Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
-(def xa-gtrec-widen-map (fs kt vt dyn)
+(def xa-gtrec-widen-map (fs kt vt dyn strict-p)
   (if (xa-gtrec-neg-claim-p fs (car dyn))
     (error "Type error: a record whose fields make a negative effect claim cannot widen to a map")
-    (let* ((jk (xa-gtyp-join2-strict kt "sym" dyn nil))
-           (jv (if (eq vt 'none) (xa-gtrec-join-all fs 'none (cdr jk)) (xa-gtrec-join-all fs vt (cdr jk)))))
+    (let* ((jk (xa-gtyp-join2-strict kt "sym" dyn strict-p))
+           (jv (if (eq vt 'none)
+                 (xa-gtrec-join-all fs 'none (cdr jk) strict-p)
+                 (xa-gtrec-join-all fs vt (cdr jk) strict-p))))
       (cons (list "g" "map" (list (car jk) (car jv))) (cdr jv)))))
 
 ;; Types `(put r k v)` (Section 4.4): rigid records keep their type and check the value; literal records grow or
@@ -729,7 +732,7 @@
          (cons (xa-gtyp-resolve-eval t0 (car dyn) nil) (xa-gtrec-put-rigid-keys ks fv pv state dyn))))
       ((not (null k))
        (cons (xa-gtrec-mk (xa-gtrec-field-put (xa-gtrec-f-fields fv) k t pv nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)) dyn))
-      (t (xa-gtrec-widen-map (xa-gtrec-f-fields fv) kt pv dyn)))))
+      (t (xa-gtrec-widen-map (xa-gtrec-f-fields fv) kt pv dyn (vec-ref state 10))))))
 
 ;; Types `(del r k)` (Section 4.4): a rigid record may drop only an optional declared key; a literal record removes
 ;; the field functionally.
@@ -740,7 +743,7 @@
     (cond
       ((and (null k) (xa-gtrec-f-rigid-p fv))
        (xa-gtrec-err state (cat "del on a record needs a declared key, got " (xa-gtyp-fmt-eval kt (car dyn) nil))))
-      ((null k) (xa-gtrec-widen-map fs kt 'none dyn))
+      ((null k) (xa-gtrec-widen-map fs kt 'none dyn (vec-ref state 10)))
       ((and (null f) (xa-gtrec-f-rigid-p fv)) (xa-gtrec-no-key state k fs))
       ((null f) (cons t0 dyn))
       ((and (xa-gtrec-f-rigid-p fv) (eq (nth 1 f) 'has))

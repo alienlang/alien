@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Compound linear vector length expressions naming a newtype header parameter must fail with message 17.
+
+(newtype (V n) (vec i64 (+ n 0)))
+
+;; Unused entry so both compiler and evaluator parse the declaration.
+(def main () -> i64 0)
