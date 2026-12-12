@@ -296,14 +296,14 @@
   (def- push-clean ((acc (list MergeHunk)) (s str)) -> (list MergeHunk)
     (if (fx= (len s) 0) acc (cons (MergeClean s) acc)))
 
-  ;; Finish one run of clean fragments in a single builder, then resume at the next conflict.
-  (def- collect-clean ((hs (list MergeHunk)) (sb !strbuf) (acc (list MergeHunk))) -> (list MergeHunk)
-    (if (null hs) (reverse (cons (MergeClean (strbuf-to-str sb)) acc))
+  ;; Collects one contiguous run of MergeClean fragments into sb, returning the combined hunk and remaining hunks.
+  (def- collect-clean ((hs (list MergeHunk)) (sb !strbuf)) -> (values MergeHunk (list MergeHunk))
+    (if (null hs) (values (MergeClean (strbuf-to-str sb)) nil)
       (match (car hs)
-        ((MergeClean s) (collect-clean (cdr hs) (strbuf-push-str! sb s) acc))
-        (_ (coalesce-clean hs (cons (MergeClean (strbuf-to-str sb)) acc))))))
+        ((MergeClean s) (collect-clean (cdr hs) (strbuf-push-str! sb s)))
+        (_ (values (MergeClean (strbuf-to-str sb)) hs)))))
 
-  ;; Recover the public hunk invariant: one clean hunk per contiguous region.
+  ;; Recovers the public hunk invariant (one clean hunk per contiguous region) in O(1) stack on Wasm32.
   (def- coalesce-clean ((hs (list MergeHunk)) (acc (list MergeHunk))) -> (list MergeHunk)
     (if (null hs) (reverse acc)
       (match (car hs)
@@ -312,9 +312,10 @@
            (if (null tail) (reverse (cons (car hs) acc))
              (match (car tail)
                ((MergeClean next)
-                (collect-clean (cdr tail)
-                               (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 1 (fx+ (len s) (len next)))) s) next)
-                               acc))
+                (bind ((merged MergeHunk) (rest (list MergeHunk)))
+                      (collect-clean (cdr tail)
+                                     (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 1 (fx+ (len s) (len next)))) s) next))
+                  (coalesce-clean rest (cons merged acc))))
                (_ (coalesce-clean tail (cons (car hs) acc)))))))
         (_ (coalesce-clean (cdr hs) (cons (car hs) acc))))))
 
