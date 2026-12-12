@@ -584,7 +584,29 @@
            (r (xa-be-x64-dss-filt-blk (vec-ref (vec-ref blks b) 0) sm all-m lo acc chg)))
       (xa-be-x64-dss-rebuild blks sum (fx- b 1) sm all-m lin (car r) (cdr r)))))
 
-;; Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+;; True when any string operand of `args` is a local label defined in `lbl-m`.
+(def- xa-be-x64-dss-args-ref-lbl-p (args lbl-m)
+  (cond
+    ((null args) nil)
+    ((and (stringp (car args)) (has lbl-m (car args))) t)
+    (t (xa-be-x64-dss-args-ref-lbl-p (cdr args) lbl-m))))
+
+;; True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+;; (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`).
+(def- xa-be-x64-dss-has-addr-lbl-p (xs lbl-m)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
+         (xa-be-x64-dss-has-addr-lbl-p (cdr xs) lbl-m))
+        ((or (and (or (fx= op 15) (fx= op 16)) (has lbl-m (nth 2 ins)))
+             (and (or (fx= op 17) (fx= op 47)) (or (has lbl-m (nth 1 ins)) (has lbl-m (nth 2 ins))))
+             (xa-be-x64-dss-args-ref-lbl-p (cdr ins) lbl-m))
+         t)
+        (t (xa-be-x64-dss-has-addr-lbl-p (cdr xs) lbl-m))))))
+
+;; Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+;; (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 (def- xa-be-x64-dss-cfg (ir gc-floor safe-slot-min used-m pin-m)
   (let* ((sb (xa-be-x64-dss-slot-bits (map-keys used-m) gc-floor safe-slot-min pin-m 0 (map)))
          (k (car sb)) (sm (cdr sb)))
@@ -593,17 +615,20 @@
         (if (cdr r) (car r) ir))
       (let* ((all-m (fx- (fxshl 1 k) 1))
              (sp (xa-be-x64-dss-split ir 0 nil (map) nil))
-             (blks (car sp)) (lbl-m (cdr sp)) (nb (vec-len blks))
-             (sum (xa-be-x64-dss-prep blks 0 nb lbl-m sm all-m nil))
-             (lin (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0))))
-        (if (null lin)
+             (blks (car sp)) (lbl-m (cdr sp)) (nb (vec-len blks)))
+        (if (xa-be-x64-dss-has-addr-lbl-p ir lbl-m)
           (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
             (if (cdr r) (car r) ir))
-          (let ((res (xa-be-x64-dss-rebuild blks sum (fx- nb 1) sm all-m lin nil nil)))
-            (if (cdr res) (car res) ir)))))))
+          (let* ((sum (xa-be-x64-dss-prep blks 0 nb lbl-m sm all-m nil))
+                 (lin (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0))))
+            (if (null lin)
+              (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
+                (if (cdr r) (car r) ir))
+              (let ((res (xa-be-x64-dss-rebuild blks sum (fx- nb 1) sm all-m lin nil nil)))
+                (if (cdr res) (car res) ir)))))))))
 
 ;; Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-;; globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+;; globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 (def xa-be-x64-dead-slot-stores (ir fr safe-slot-min has-fp-get-p)
   (let ((gc-floor (if (xa-be-x64-fr-counted-p fr)
                     (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr)))
