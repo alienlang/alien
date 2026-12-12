@@ -64,3 +64,14 @@ It builds `diff_cases.aln` (10 families, `CASES_PER_FAMILY` each, a quarter as m
 ## Profiling
 
 Build the driver with `build/alien --lib-dir lib --caps io,fs -O2 --file bench/json_web/driver.aln --bin DRIVER`, generate inputs with `build/alien-run -O2 bench/json_web/fixtures.aln DIR`, and profile one workload directly: `perf stat -e cycles:u -- DRIVER jsonl DIR/logs.jsonl` or `perf record -e cycles:u -- DRIVER glob DIR/glob.txt` (add `-g` to the build for symbols). A third argument writes the full output to a verification file instead of printing the signature.
+
+## Current Results and Open Compiler Optimization Opportunities
+
+Latest CPU-72 GCC 15.2.1 in-process measurements (`results.json`, C ASan+UBSan+LSan pass):
+
+- **Alien #1 on 8 of 9 workloads:** `json` **23.2 ms** (vs Rust 23.3 ms, C 35.8 ms), `sjson` **21.0 ms** (vs Rust 24.0 ms, C 35.9 ms), `jsonrpc` **34.6 ms** (vs Node 80.2 ms, Go 203.3 ms), `sse` **15.1 ms** (vs Node 90.3 ms, Go 94.9 ms), `jwt-hs256` **60.2 ms** (vs Go 286.6 ms), `jwt-eddsa` **103.9 ms** (vs Go 117.7 ms), `semver` **63.6 ms** (vs Node 92.7 ms, Go 113.0 ms), `glob` **11.1 ms** (vs Node 68.4 ms, Go 188.3 ms)
+- **`jsonl`:** Alien **57.4 ms** (25 MiB RSS, beating Rust 63.0 ms, Node 117.5 ms, Python 320.7 ms, Go 411.3 ms; vs C 44.1 ms)
+
+Open compiler optimization opportunities on `jsonl`:
+
+- **Zero-copy borrowed string slices:** Parsing each JSONL object still allocates fresh GC strings for field keys and string values before `jsonl/filter-encode-lines` inspects and re-emits kept records. Borrowed read-only `str` slices backed by the input buffer would cut allocation and GC traffic on discarded lines and close the remaining gap to C.
