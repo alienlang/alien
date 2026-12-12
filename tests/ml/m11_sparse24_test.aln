@@ -401,8 +401,18 @@
                 ok)
         ok))))
 
+;; Verifies 61-bit fixnum wrap guards in pure sparse24 size helpers (runs on both CPU-only and GPU hosts).
+(def test-sp24-size-guards! () -> any (!io !try)
+  (let ((r1 (xa-try (lambda () (sp/sp24-dense-bytes 1073741824 1073741824))))
+        (r2 (xa-try (lambda () (sp/sp24-n-pad 1152921504606846975))))
+        (r3 (xa-try (lambda () (sp/sp24-sparse-bytes 1073741824 1073741824)))))
+    (check! "sp24-dense-bytes rejects 61-bit overflow" (eq (at r1 0) 'err))
+    (check! "sp24-n-pad rejects 61-bit overflow" (eq (at r2 0) 'err))
+    (check! "sp24-sparse-bytes rejects 61-bit overflow" (eq (at r3 0) 'err))))
+
 ;; Entry point: runs all round-trip, GEMM parity, CUDA Graph, hostile validation, and leak checks.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (test-sp24-size-guards!)
   (let* ((args (cdr (sys-argv)))
          (env-v (sh/getenv "ALIEN_ML_REQUIRE_GPU"))
          (require-gpu (or (not (null (member "--require-gpu" args)))

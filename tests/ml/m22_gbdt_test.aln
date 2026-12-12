@@ -399,7 +399,18 @@
          (_21 (assert-err-prefix "pred-margin-neg-n" "gbdt-predict-margin: base-margin length mismatch"
                 (lambda () (gb/gbdt-predict-margin m-ob x4 -1 bm0))))
          (_22 (assert-err-prefix "pred-lw-margin-neg-n" "gbdt-predict-leafwise-margin: base-margin length mismatch"
-                (lambda () (gb/gbdt-predict-leafwise-margin m-lw x4 -1 bm0)))))
+                (lambda () (gb/gbdt-predict-leafwise-margin m-lw x4 -1 bm0))))
+         ;; 7. Extreme (g, h) ratio must not overflow leaf-score-pos g^2/h to +Inf and corrupt split selection.
+         (gx-ex (mk-f64 (list 0.0 1.0 2.0 3.0)))
+         (gy-ex (mk-f64 (list 1e250 1e250 0.0 0.0)))
+         (gw-ex (mk-f64 (list 1e-160 1e-160 1e-160 1.0)))
+         (cfg-ex (gb/make-gbdtcfg 1 1 4 0.5 0.0 0.0 1.0 1 42))
+         (m-ex-ob (gb/gbdt-fit gx-ex gy-ex gw-ex 4 1 cfg-ex))
+         (m-ex-lw (gb/gbdt-fit-leafwise gx-ex gy-ex gw-ex 4 1 4 (gb/make-gbdtcfg 1 4 4 0.5 0.0 0.0 1.0 1 42)))
+         (b-ob (at (gb/oblivioustree-bins (at (gb/gbdtmodel-trees m-ex-ob) 0)) 0))
+         (b-lw (at (gb/leaftree-bin (at (gb/leafgbdtmodel-trees m-ex-lw) 0)) 0))
+         (_23 (assert-true (fx= b-ob 1) "extreme-gh-oblivious-pure-split"))
+         (_24 (assert-true (fx= b-lw 1) "extreme-gh-leafwise-pure-split")))
     0))
 
 (def main () -> str !try
