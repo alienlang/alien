@@ -595,9 +595,9 @@
          (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ldr5-src "--arg" ldr5-dx) ""))
          (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ldr5-src "--arg" ldr5-da) ""))
          (_mcrx (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && /^\\(15 0 /{h=$3; sub(/\\)$/, \"\", h)} "
-                       "f && !done && h!=\"\" && $0==\"(0 \" h \")\"{print; print \"(142 5 -40 0)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (79\"); gsub(/ 77\\)/, \" 78)\"); gsub(/ 75\\)/, \" 76)\"); gsub(/ 74\\)/, \" 75)\"); f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && /^\\(15 0 /{h=$3; sub(/\\)$/, \"\", h)} "
+                       "f && !done && h!=\"\" && $0==\"(0 \" h \")\"{print; print \"(142 5 -40 0)\"; done=1; ia=ix+1; ik=1; next} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cr-dx "' > '" cr-atk-x "'")) ""))
          (_mcra (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && !done && /^\\(adr-lbl [0-9]+ /{h=$3; sub(/\\)$/, \"\", h)} "
@@ -665,20 +665,20 @@
          (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-dx) ""))
          (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-da) ""))
          (_madd (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -48)\"; print \"(11 0 8)\"; print \"(3 0 0 11)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (81\"); gsub(/ 77\\)/, \" 80)\"); gsub(/ 75\\)/, \" 78)\"); gsub(/ 74\\)/, \" 77)\"); f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -48)\"; print \"(11 0 8)\"; print \"(3 0 0 11)\"; done=1; ia=ix+1; ik=3; next} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cr-dx "' > '" al-add "'")) ""))
          (_msub (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -32)\"; print \"(12 0 8)\"; print \"(3 0 0 11)\"; done=1; next} "
-                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (81\"); gsub(/ 77\\)/, \" 80)\"); gsub(/ 75\\)/, \" 78)\"); gsub(/ 74\\)/, \" 77)\"); f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -32)\"; print \"(12 0 8)\"; print \"(3 0 0 11)\"; done=1; ia=ix+1; ik=3; next} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cr-dx "' > '" al-sub "'")) ""))
          (_maal (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(stur-d 30 29 -144)\"{print; print \"(movz 10 144 0)\"; print \"(sub-r 9 29 10)\"; print \"(str-x 31 9 0)\"; done=1; ia=ix+1; ik=3; next} "
                        "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); " (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cr-da "' > '" a-alias "'")) ""))
          (_mccx (sh/exec-cmd (list "/bin/sh" "-c"
-                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(9 \\\"xfn_192\\\")\"{c++; if(c==3){print; print \"(1 14 0)\"; done=1; next}} "
-                       "f && /^\\)/{gsub(/\\(calls \\(57/, \"(calls (58\"); gsub(/ 56\\)/, \" 57)\"); gsub(/ 54\\)/, \" 55)\"); gsub(/ 52\\)/, \" 53)\"); f=0} {print}' '"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1; ix=-3} f{ix++} f && !done && $0==\"(9 \\\"xfn_192\\\")\"{c++; if(c==3){print; print \"(1 14 0)\"; done=1; ia=ix+1; ik=1; next}} "
+                       "f && /^\\)/{" (w13b-awk-renum-tier2) " f=0} {print}' '"
                        cc-dx "' > '" cc-atk-x "'")) ""))
          (_mcca (sh/exec-cmd (list "/bin/sh" "-c"
                   (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1; ix=-3} f{ix++} f && $0==\"(lbl 23)\"{j=1} f && j && !done && $0==\"(bl \\\"xfn_2\\\")\"{print; print \"(mov-rr 20 0)\"; done=1; ia=ix+1; ik=1; next} "

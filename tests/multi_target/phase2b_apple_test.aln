@@ -812,8 +812,8 @@
            (s4 (p2b-check s3 "audit C2: Apple pthread trampoline prep stores TC+70072 = 1 (runtime-owned TC)"
                  (and b-ilib (p2b-has-p prep "#0x11, lsl #12") (p2b-has-p prep "#0x1b8]"))))
            ;; C3: the Linux futex bridge handles FUTEX_WAIT_BITSET (9) and FUTEX_WAKE_BITSET (10) on Apple.
-           (futex0 (p2b-chunk-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16")))
-           (futex (if (fx> (len futex0) 0) futex0 (p2b-pair-with c-racr (list "#0x7f\n" "#0x3b9a, lsl #16"))))
+           (futex0 (p2b-chunk-with c-racr (list "#0x7f\n" "#0x25c1, lsl #16")))
+           (futex (if (fx> (len futex0) 0) futex0 (p2b-pair-with c-racr (list "#0x7f\n" "#0x25c1, lsl #16"))))
            (s5 (p2b-check s4 "audit C3: Apple futex bridge decodes op & 0x7f cmds 9 (WAIT_BITSET) and 10 (WAKE_BITSET)"
                  (and b-racr
                       (or (p2b-has-p futex ", #0x9\n") (p2b-has-p futex ", #0x9,"))
