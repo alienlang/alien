@@ -530,10 +530,6 @@
              (w (f64* (f64- (f64-vec-ref cz i) qz) eps)) (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
         (cubic3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
 
-  ;; Copies the first n radial weights into an n-lane vector so batch evaluation can use AVX2 f64-vec-dot.
-  (def- copy-rad-weights ((c f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (copy-rad-weights c (fx+ i 1) n (f64-vec-set out i (f64-vec-ref c i)))))
-
   ;; True when a 3D model has the canonical 4-term affine polynomial basis [1, z, y, x].
   (def- std-deg1-3d? ((p u8-vec) (deg int) (n i64) (clen i64)) -> bool
     (and (equal deg 1) (fx= clen (fx+ n 4)) (fx= (u8-vec-len p) 12)
@@ -548,6 +544,26 @@
            (s1 (f64+ s0 (f64* (f64/ (f64- qz (f64-vec-ref fr 2)) (f64-vec-ref fr 5)) (f64-vec-ref c (fx+ n 1)))))
            (s2 (f64+ s1 (f64* (f64/ (f64- qy (f64-vec-ref fr 1)) (f64-vec-ref fr 4)) (f64-vec-ref c (fx+ n 2))))))
       (f64+ s2 (f64* (f64/ (f64- qx (f64-vec-ref fr 0)) (f64-vec-ref fr 3)) (f64-vec-ref c (fx+ n 3))))))
+
+  ;; Adds the weighted kernel lanes in center order, matching radial-sum bit for bit.
+  (def- weighted-sum ((kv &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum (weighted-sum kv c (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref kv i) (f64-vec-ref c i))))))
+
+  ;; Adds two queries' weighted cubic lanes as two independent chains, each in cubic3's center order, and leaves
+  ;; the radial sums in out[a] and out[a + 1]; the second chain hides the latency of the first.
+  (def- weighted-sum2 ((ka &f64-vec) (kb &f64-vec) (c f64-vec) (i i64) (n i64) (sa f64) (sb f64) (a i64)
+                       (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) (f64-vec-set (f64-vec-set out a sa) (fx+ a 1) sb)
+      (let ((ci (f64-vec-ref c i)))
+        (weighted-sum2 ka kb c (fx+ i 1) n (f64+ sa (f64* (f64-vec-ref ka i) ci)) (f64+ sb (f64* (f64-vec-ref kb i) ci))
+                       a out))))
+
+  ;; Adds the weighted thin-plate kernels of finite squared distances in center order, exactly as tps3 does.
+  (def- tps-sum ((dd &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
+    (if (fx>= i n) sum
+      (let ((v (f64-vec-ref dd i)))
+        (tps-sum dd c (fx+ i 1) n
+          (f64+ sum (f64* (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))) (f64-vec-ref c i)))))))
 
   ;; Evaluates one 3D query row i in place inside rows3 (pure self-tail macro, zero bind, O(1) Wasm32 stack).
   (defmacro rows3-one-m (g q k n cx cy cz deg1 i count ws ws2 out)
