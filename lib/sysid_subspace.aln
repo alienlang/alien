@@ -207,12 +207,12 @@
     (if (fits? (fx* n cols) cap) (inv-half-loop! v s 0 n cols (f64-vec-make (fx* n cols) 0.0)) (f64-vec-make 0 0.0)))
 
   ;; Balanced Ho-Kalman realization: A=S^-1/2 U^T H1 V S^-1/2; B,C are the leading blocks.
-  (def- realize ((sv l/SvdResult) (g f64-vec) (h1 f64-vec) (rows i64) (cols i64) (m0 i64) (p0 i64) (n i64)
+  (def- realize ((u f64-vec) (s f64-vec) (v f64-vec) (g f64-vec) (h1 f64-vec) (rows i64) (cols i64) (m0 i64) (p0 i64) (n i64)
                  (p d/SysidBudget)) -> (r/Result SysidLti str)
-    (let ((s (l/svdresult-s sv)) (cap (at p 0)))
+    (let ((cap (at p 0)))
       (if (not (f64> (f64-vec-ref s (fx- n 1)) (f64* 1.0e-13 (f64-vec-ref s 0))))
         (r/Err "sysid: ERA order exceeds numerical Hankel rank")
-        (let* ((u (m/matrix-data (l/svdresult-u sv))) (v (m/matrix-data (l/svdresult-vt sv))) (stride (len s))
+        (let* ((stride (len s))
                (ut (c/mat-trans u rows stride)) (ui (inverse-half ut s n rows cap)) (vi (inverse-half v s n cols cap))
                (a (c/mat-mul-t (c/mat-mul ui h1 n rows cols) vi n cols n))
                (b (d/sysid-tabulate (fx* n m0) cap (lambda ((i i64)) -> f64
@@ -225,9 +225,9 @@
   ;; Forms the two checked block Hankels and retains the requested system order.
   (def- era ((g f64-vec) (m0 i64) (p0 i64) (rows i64) (cols i64) (n i64) (p d/SysidBudget)) -> (r/Result SysidLti str)
     (let* ((nr (fx* rows p0)) (nc (fx* cols m0)) (cap (at p 0)) (h0 (hankel g rows cols p0 m0 1 cap)))
-      (match (d/sysid-svd h0 nr nc cap)
+      (match (d/sysid-svd-lean h0 nr nc cap)
         ((r/Err e) (r/Err e))
-        ((r/Ok sv) (realize sv g (hankel g rows cols p0 m0 2 cap) nr nc m0 p0 n p)))))
+        ((r/Ok sv) (realize (at sv 0) (at sv 1) (at sv 2) g (hankel g rows cols p0 m0 2 cap) nr nc m0 p0 n p)))))
 
   ;; Identifies a balanced discrete-time realization from true Markov matrices.
   (def (sysid-era a) ((g f64-vec) (m0 int) (p0 int) (steps int) (rows int) (cols int) (n int) (limits a))
@@ -412,10 +412,10 @@
   (def- state-sequence ((o f64-vec) (u f64-vec) (y f64-vec) (rows i64) (h i64) (n i64) (m0 i64) (p0 i64)
                          (p d/SysidBudget)) -> (r/Result SysidLti str)
     (let ((cap (at p 0)))
-      (match (d/sysid-svd o rows (fx* h p0) cap)
+      (match (d/sysid-svd-lean o rows (fx* h p0) cap)
         ((r/Err e) (r/Err e))
         ((r/Ok sv)
-         (let* ((s (l/svdresult-s sv)) (stride (len s)) (us (m/matrix-data (l/svdresult-u sv))))
+         (let* ((us (at sv 0)) (s (at sv 1)) (stride (len s)))
            (if (not (f64> (f64-vec-ref s (fx- n 1)) (f64* 1.0e-13 (f64-vec-ref s 0))))
              (r/Err "sysid: N4SID order exceeds the oblique projection rank")
              (let* ((s0 (f64-vec-ref s 0)) (units (state-scale u y))
