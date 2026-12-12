@@ -2418,7 +2418,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       const auto is_ext = (al_eq(skind, al_sym("ext")) || al_equal(skind, "ext"));
       const auto lr = al_if(al_truthy(is_ext), [&]() { return nullptr; }, [&]() { return xa_obj_elf_resolve_local_fast(skind, sname, local_m); });
       const auto sidx = al_if(al_truthy(is_ext), [&]() { return xa_obj_elf_resolve_ext(sname, ext_idx_m); }, [&]() { return al_head(lr); });
-      const auto ra = al_if(al_truthy(is_ext), [&]() { return al_fx_sub(addend, delta); }, [&]() { return al_fx_sub((al_tail(lr) + addend), delta); });
+      const auto ra = al_if(al_truthy(is_ext), [&]() { return (addend - delta); }, [&]() { return ((al_tail(lr) + addend) - delta); });
       [[maybe_unused]] const auto _chk = xa_obj_elf_chk_pic_addend(ra, sname);
       const auto flush = (nblk >= int64_t{512});
       const auto done1 = al_if(al_truthy(flush), [&]() { return xa_obj_elf_close_blk(blk, done); }, [&]() { return done; });
@@ -2731,7 +2731,15 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto shs = xa_obj_elf_build_shstr(text_sec_name);
   const auto shstr_str = al_nth(int64_t{0}, shs);
   const auto shstr_sz = al_len(shstr_str);
-  const auto text_off = int64_t{64};
+  [[maybe_unused]] const auto _achk = [&]() -> AlVal {
+    if ((text_align & al_fx_sub(text_align, int64_t{1})) == int64_t{0}) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str(al_cat("xa-obj-elf-emit: text section alignment must be a power of two: ", al_str(text_align))));
+    }
+  }();
+  const auto text_off = xa_obj_elf_align(int64_t{64}, text_align);
+  const auto pad_ehdr = al_fx_sub(text_off, int64_t{64});
   const auto data_off = xa_obj_elf_align(al_fx_add(text_off, text_sz), int64_t{16});
   const auto pad_text = al_fx_sub(data_off, al_fx_add(text_off, text_sz));
   const auto after_data = al_fx_add(data_off, data_sz);
@@ -2887,6 +2895,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto shdr_str = xa_obj_elf_blist_str_loop(al_reverse(shdr_rev), nullptr, int64_t{0}, nullptr);
   return al_bytes_concat(al_list(
     ehdr_str,
+    xa_obj_elf_zeros_str(pad_ehdr),
     text_str,
     xa_obj_elf_zeros_str(pad_text),
     data_str,

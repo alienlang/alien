@@ -7078,7 +7078,7 @@
                (is-ext (or (eq skind 'ext) (equal skind "ext")))
                (lr (if is-ext nil (xa-obj-elf-resolve-local-fast skind sname local-m)))
                (sidx (if is-ext (xa-obj-elf-resolve-ext sname ext-idx-m) (car lr)))
-               (ra (if is-ext (fx- addend delta) (fx- (+ (cdr lr) addend) delta)))
+               (ra (if is-ext (- addend delta) (- (+ (cdr lr) addend) delta)))
                (_chk (xa-obj-elf-chk-pic-addend ra sname))
                (flush (fx>= nblk 512))
                (done1 (if flush (xa-obj-elf-close-blk blk done) done))
@@ -7238,7 +7238,11 @@
          (shstr-str (nth 0 shs))
          (shstr-sz (len shstr-str))
          ;; Compute exact file offsets
-         (text-off 64)
+         (_achk (if (fx= (fxand text-align (fx- text-align 1)) 0)
+                  t
+                  (error (cat "xa-obj-elf-emit: text section alignment must be a power of two: " (str text-align)))))
+         (text-off (xa-obj-elf-align 64 text-align))
+         (pad-ehdr (fx- text-off 64))
          (data-off (xa-obj-elf-align (fx+ text-off text-sz) 16))
          (pad-text (fx- data-off (fx+ text-off text-sz)))
          (after-data (fx+ data-off data-sz))
@@ -7278,6 +7282,7 @@
          (shdr-str (xa-obj-elf-blist-str-loop (reverse shdr-rev) nil 0 nil)))
     (bytes-concat
       (list ehdr-str
+            (xa-obj-elf-zeros-str pad-ehdr)
             text-str
             (xa-obj-elf-zeros-str pad-text)
             data-str
@@ -8531,13 +8536,15 @@
           (put ext-map nm idx)
           (cons (list mname 1 0 0 0) syms-acc))))))
 
-;; Pack the second 32-bit word of a Mach-O relocation_info entry.
+;; Pack the second 32-bit word of a Mach-O relocation_info entry, failing closed on 24-bit symbol/addend overflow.
 (def xa-macho-reloc-word1 (symnum pcrel rlen ext rtype)
-  (fxor (fxand symnum 16777215)
-    (fxor (fxshl (fxand pcrel 1) 24)
-      (fxor (fxshl (fxand rlen 3) 25)
-        (fxor (fxshl (fxand ext 1) 27)
-              (fxshl (fxand rtype 15) 28))))))
+  (if (or (< symnum 0) (> symnum 16777215))
+    (error (cat "xa-obj-macho-emit: relocation symbol/addend out of 24-bit range: " (str symnum)))
+    (fxor (fxand symnum 16777215)
+      (fxor (fxshl (fxand pcrel 1) 24)
+        (fxor (fxshl (fxand rlen 3) 25)
+          (fxor (fxshl (fxand ext 1) 27)
+                (fxshl (fxand rtype 15) 28)))))))
 
 ;; Validate that a signed addend fits in ARM64_RELOC_ADDEND's 24-bit signed field [-8388608, 8388607].
 (def xa-macho-chk-addend24 (addend sym-name)
@@ -9223,11 +9230,14 @@
              (let ((hit (get local-m sname)))
                (if (null hit)
                  (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
-                 (let* ((sidx (car hit))
-                        (inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
-                        (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
-                   (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                     (cons (list off sidx rtype) acc))))))))))))
+                 (let ((sidx (car hit))
+                       (want (xa-obj-coff-sec-sym-idx skind)))
+                   (if (not (fx= sidx want))
+                     (error (cat "xa-obj-coff-emit: section mismatch for local symbol: " sname))
+                     (let* ((inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
+                            (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
+                       (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
+                         (cons (list off sidx rtype) acc))))))))))))))
 
 ;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
 (def xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
@@ -9252,11 +9262,14 @@
          (let ((hit (get local-m sname)))
            (if (null hit)
              (error (cat "xa-obj-coff-emit: undefined local .data symbol: " sname))
-             (let* ((sidx (car hit))
-                    (inl (+ (cdr hit) addend))
-                    (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
-               (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                 (cons (list off sidx 1) acc))))))))))
+             (let ((sidx (car hit))
+                   (want (xa-obj-coff-sec-sym-idx skind)))
+               (if (not (fx= sidx want))
+                 (error (cat "xa-obj-coff-emit: section mismatch for local .data symbol: " sname))
+                 (let* ((inl (+ (cdr hit) addend))
+                        (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
+                   (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
+                     (cons (list off sidx 1) acc))))))))))))
 
 ;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
 (def xa-obj-coff-push-relocs-loop (rels acc)
@@ -195848,7 +195861,7 @@ RH U2 ^ !RH0 xA8w
                        (call-p
                         (cond
                           ((eq rk 'fp)
-                           (if (fx< fidx 8)
+                           (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp)))
                              (list 'fixed (nth fidx tfp))
                              'fp))
                           ((eq rk 'simd) 'fp)
@@ -195890,7 +195903,7 @@ RH U2 ^ !RH0 xA8w
                ((or call-p ret-p)
                 (cond
                   ((eq rk 'fp)
-                   (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                   (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp))) (list 'fixed (nth fidx tfp)) 'fp))
                   ((eq rk 'simd) 'fp)
                   (t
                    (if (fx< gidx (xa-list-len trets)) (list 'fixed (nth gidx trets)) 'any))))
@@ -196066,8 +196079,11 @@ RH U2 ^ !RH0 xA8w
          (xa-air-ra-bridge-catch-step-insts
            insts (fx+ i 1) n bmap (if (pairp cstk) (cdr cstk) nil) abn-acc htargets-acc nil))
         (t
-         (let ((call-p (xa-air-v-any-call-op-p opstr)))
-           (if (and call-p (pairp cstk))
+         (let ((throw-p (or (xa-air-v-any-call-op-p opstr)
+                            (xa-air-ra-bridge-is-h-gc-op-p opstr)
+                            (equal opstr "h.arena.enter")
+                            (equal opstr "h.arena.exit"))))
+           (if (and throw-p (pairp cstk))
              (if pushed-full
                (xa-air-ra-bridge-catch-step-insts
                  insts (fx+ i 1) n bmap cstk abn-acc htargets-acc t)
@@ -196122,7 +196138,7 @@ RH U2 ^ !RH0 xA8w
            (stk1 (nth 0 sr))
            (abn0 (nth 1 sr))
            (htargets (nth 2 sr))
-           (abn2 (if (and (pairp stk1) (equal tm-op "h.catch-ret"))
+           (abn2 (if (and (pairp stk1) (or (equal tm-op "h.catch-ret") (equal tm-op "trap")))
                    (xa-append-fast stk1 abn0)
                    abn0))
            (abn-m1 (if (null abn2) abn-edges-m (put abn-edges-m bid (xa-air-ra-iset-from-list abn2))))
@@ -202576,8 +202592,7 @@ RH U2 ^ !RH0 xA8w
         ((not (fx= (fxand fl 128) 0))
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n (if (pairp cstk) (cdr cstk) nil) ce-next abn-acc))
         ((and (pairp cstk)
-              (or (not (fx= (fxand fl 2) 0))
-                  (equal (vec-ref mi 0) "h.catch-ret")))
+              (or (not (fx= (fxand fl 19) 0)) (equal (vec-ref mi 0) "h.catch-ret") (equal (vec-ref mi 0) "trap")))
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n cstk ce-next (xa-append-fast cstk abn-acc)))
         (t
          (xa-air-ra-ae-post-abn-suf minsts (fx+ i 1) n cstk ce-next abn-acc))))))
@@ -434539,14 +434554,24 @@ RH U2 ^ !RH0 xA8w
             (xa-dws-merge (cdr xs) m (cons ins acc))
             (xa-dws-merge (cdr xs) (put m ins (cdr hit)) (cons ins (xa-rev-prepend (car hit) acc)))))))))
 
+;; Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+(def xa-dws-split-align-prefix (insts acc)
+  (if (and (pairp insts) (pairp (car insts)) (or (equal (car insts) '(51)) (equal (car insts) '(191))))
+    (xa-dws-split-align-prefix (cdr insts) (cons (car insts) acc))
+    (cons acc insts)))
+
 ;; The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 (def xa-dws-peep (insts o2)
-  (let* ((sp (xa-dws-split (cddr insts) nil nil (map)))
-         (plain (cons (car insts) (car sp)))
-         (res (if o2 (xa-peephole-o2 plain) (xa-peephole plain))))
-    (if (pairp res)
-      (cons (car res) (cons (cadr insts) (xa-dws-merge (cdr res) (cdr sp) nil)))
-      res)))
+  (let* ((ap (xa-dws-split-align-prefix insts nil))
+         (lead (car ap))
+         (body (cdr ap))
+         (sp (xa-dws-split (cddr body) nil nil (map)))
+         (plain (cons (car body) (car sp)))
+         (res (if o2 (xa-peephole-o2 plain) (xa-peephole plain)))
+         (out (if (pairp res)
+                (cons (car res) (cons (cadr body) (xa-dws-merge (cdr res) (cdr sp) nil)))
+                res)))
+    (xa-rev-prepend lead out)))
 
 ;; ---------------------------------------------------------------------------
 ;; AArch64: final instructions -> source positions
@@ -436707,13 +436732,13 @@ RH U2 ^ !RH0 xA8w
         (xa-dwl-emit-var-locs resolved pos loc rels rel1 acc)))))
 
 ;; Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-(def xa-dwl-param-loc-rels (rs pos rel1 ptr-p acc)
+(def xa-dwl-param-loc-rels (rs pos rel1 a64 ptr-p acc)
   (if (or (null rs) (null rel1))
     acc
     (let* ((r (car rs))
-           (e (xa-dwl-home-expr (nth 2 r) t ptr-p))
+           (e (xa-dwl-home-expr (nth 2 r) a64 ptr-p))
            (esz (fx+ 18 (string-length e))))
-      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 ptr-p (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
+      (xa-dwl-param-loc-rels (cdr rs) (fx+ pos esz) rel1 a64 ptr-p (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) acc))))))
 
 ;; Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
 (def xa-dwl-param-type-key (ty)
@@ -436745,7 +436770,7 @@ RH U2 ^ !RH0 xA8w
           (cons (list (car names) nil tk) acc) a64 rel1)
         (let* ((ptr-p (xa-dwl-ptr-type-p tk))
                (ll (xa-dwl-loclist rs base nil a64 ptr-p))
-               (pr (xa-dwl-param-loc-rels rs pos rel1 ptr-p rels)))
+               (pr (xa-dwl-param-loc-rels rs pos rel1 a64 ptr-p rels)))
           (xa-dwl-fn-params-rel (cdr names) pt1 (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
             (cons (list (car names) pos tk) acc) a64 rel1))))))
 
