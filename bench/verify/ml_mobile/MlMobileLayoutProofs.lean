@@ -486,4 +486,164 @@ theorem span_cover (spans : List WeightSpan) (sIdx arrOff arrSize : Nat)
         omega
       · omega
 
+/-- R1-L1 [M]: A8_256 16-byte `bsum` slice bounds and field disjointness (`ab + 4u`, length 16, inside
+    each 276-byte block): for every block `b < nb`, sub-block `j < 8`, and byte `k < 2`, the 2-byte
+    `bsum[j]` field `[b*276 + 4 + 2*j, b*276 + 4 + 2*j + 2)` lies strictly inside the 16-byte slice
+    `[b*276 + 4, b*276 + 20) ⊂ [0, nb * 276)`, is disjoint from both the 4-byte `f32` scale `[0, 4)`
+    and the 256-byte quants `[20, 276)`, and distinct `j1 != j2` occupy disjoint bytes. -/
+theorem a8_256_bsum_slice_disjoint_and_inbounds (nb b j1 j2 k1 k2 : Nat)
+    (hb : b < nb) (hj1 : j1 < 8) (_hj2 : j2 < 8) (hk1 : k1 < 2) (hk2 : k2 < 2) :
+    let off := b * 276 + 4 + 2 * j1 + k1
+    b * 276 + 4 <= off /\ off < b * 276 + 20 /\ off < nb * 276 /\
+    (b * 276 + 4 + 2 * j1 + k1 = b * 276 + 4 + 2 * j2 + k2 -> j1 = j2 /\ k1 = k2) := by
+  dsimp only
+  have hblk : (b + 1) * 276 <= nb * 276 := Nat.mul_le_mul_right 276 (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at hblk
+  omega
+
+/-- Little-endian signed 16-bit decode of two unsigned bytes `(lo, hi)` matching
+    `vreinterpretq_s16_u8(vld1q_u8(p))` and `ampk_load_u16` cast to `int16_t`. -/
+def le16Signed (lo hi : UInt8) : Int :=
+  let u : Nat := lo.toNat + 256 * hi.toNat
+  if u < 32768 then (u : Int) else (u : Int) - 65536
+
+/-- R1-L2 [M]: Little-endian `vreinterpretq_s16_u8` byte-pair equivalence: for every unsigned byte
+    pair `(lo, hi)`, `le16Signed lo hi` lies strictly in `[-32,768, 32,767]`, is uniquely determined
+    by its 16-bit value modulo `65,536`, and round-trips every `int16` value `v ∈ [-32,768, 32,767]`. -/
+theorem le16_u8_pair_reinterpret_exact (lo hi : UInt8) (v : Int)
+    (hv : -32768 <= v /\ v <= 32767) :
+    (-32768 <= le16Signed lo hi /\ le16Signed lo hi <= 32767) /\
+    le16Signed (UInt8.ofNat (Int.toNat (if 0 <= v then v else v + 65536) % 256))
+               (UInt8.ofNat (Int.toNat (if 0 <= v then v else v + 65536) / 256)) = v := by
+  have hlo : lo.toNat < 256 := lo.toBitVec.isLt
+  have hhi : hi.toNat < 256 := hi.toBitVec.isLt
+  constructor
+  · unfold le16Signed
+    dsimp only
+    by_cases h : lo.toNat + 256 * hi.toNat < 32768 <;> simp only [h, ↓reduceIte] <;> omega
+  · let u : Nat := Int.toNat (if 0 <= v then v else v + 65536)
+    have hu : u < 65536 := by
+      show Int.toNat (if 0 <= v then v else v + 65536) < 65536
+      by_cases hpos : 0 <= v <;> simp only [hpos, ↓reduceIte] <;> omega
+    have h1 : (UInt8.ofNat (u % 256)).toNat = u % 256 := by
+      rw [UInt8.toNat_ofNat']
+      exact Nat.mod_eq_of_lt (Nat.mod_lt u (by decide))
+    have h2 : (UInt8.ofNat (u / 256)).toNat = u / 256 := by
+      rw [UInt8.toNat_ofNat']
+      exact Nat.mod_eq_of_lt (by omega)
+    unfold le16Signed
+    change (if (UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat < 32768
+            then (((UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat : Nat) : Int)
+            else (((UInt8.ofNat (u % 256)).toNat + 256 * (UInt8.ofNat (u / 256)).toNat : Nat) : Int) - 65536) = v
+    rw [h1, h2]
+    have hrec : u % 256 + 256 * (u / 256) = u := by omega
+    rw [hrec]
+    by_cases hpos : 0 <= v
+    · have hue : u = Int.toNat v := by show Int.toNat (if 0 <= v then v else v + 65536) = _; simp [hpos]
+      have hlt : u < 32768 := by omega
+      simp only [hlt, ↓reduceIte]
+      omega
+    · have hue : u = Int.toNat (v + 65536) := by show Int.toNat (if 0 <= v then v else v + 65536) = _; simp [hpos]
+      have hge : ¬ (u < 32768) := by omega
+      simp only [hge, ↓reduceIte]
+      omega
+
+/-- Batched row-group output flat index `(rg * m + tk) * R + r` (`R = 8` for Q8_0 L2, `R = 4` for Q4_K/Q6_K). -/
+def rgBatchOutIdx (m R rg tk r : Nat) : Nat :=
+  (rg * m + tk) * R + r
+
+/-- R1-L3 [M]: Batched row-group output indexing (`dot_q8_0_l2_rg`, `dot_q4_k_4r`, `dot_q6_k_4r`) is
+    strictly in-bounds `< nRg * m * R` and globally injective on `(rg, tk, r)` (zero write aliasing). -/
+theorem rg_batch_output_bounds_and_injective (nRg m R rg1 tk1 r1 rg2 tk2 r2 : Nat)
+    (hrg1 : rg1 < nRg) (htk1 : tk1 < m) (hr1 : r1 < R)
+    (_hrg2 : rg2 < nRg) (htk2 : tk2 < m) (hr2 : r2 < R) :
+    rgBatchOutIdx m R rg1 tk1 r1 < nRg * m * R /\
+    (rgBatchOutIdx m R rg1 tk1 r1 = rgBatchOutIdx m R rg2 tk2 r2 ->
+      rg1 = rg2 /\ tk1 = tk2 /\ r1 = r2) := by
+  have h1 : rg1 * m + tk1 < nRg * m := by
+    have hm : (rg1 + 1) * m <= nRg * m := Nat.mul_le_mul_right m (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at hm
+    omega
+  have hlt : rgBatchOutIdx m R rg1 tk1 r1 < nRg * m * R := by
+    unfold rgBatchOutIdx
+    have hR : (rg1 * m + tk1 + 1) * R <= (nRg * m) * R := Nat.mul_le_mul_right R (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at hR
+    omega
+  refine ⟨hlt, ?_⟩
+  intro heq
+  unfold rgBatchOutIdx at heq
+  have hr : r1 = r2 := by
+    have hmod := congrArg (· % R) heq
+    rw [Nat.mul_add_mod_self_right, Nat.mul_add_mod_self_right,
+        Nat.mod_eq_of_lt hr1, Nat.mod_eq_of_lt hr2] at hmod
+    exact hmod
+  have hq : rg1 * m + tk1 = rg2 * m + tk2 := by
+    have hRpos : 0 < R := by omega
+    have hmul : (rg1 * m + tk1) * R = (rg2 * m + tk2) * R := by omega
+    exact Nat.eq_of_mul_eq_mul_right hRpos hmul
+  have htk : tk1 = tk2 := by
+    have hmod := congrArg (· % m) hq
+    rw [Nat.mul_add_mod_self_right, Nat.mul_add_mod_self_right,
+        Nat.mod_eq_of_lt htk1, Nat.mod_eq_of_lt htk2] at hmod
+    exact hmod
+  have hrg : rg1 = rg2 := by
+    have hmpos : 0 < m := by omega
+    have hmul : rg1 * m = rg2 * m := by omega
+    exact Nat.eq_of_mul_eq_mul_right hmpos hmul
+  exact ⟨hrg, htk, hr⟩
+
+/-- R1-L4 [M]: Batched row-group chunking in tiles of `B > 0` (`B = 8` or `B = 16`): every row-group
+    `rg < nRg` maps uniquely to `(chunk = rg / B, local = rg % B)` with `1 <= ng <= B` and
+    `local < ng`. -/
+theorem rg_chunk_cover (nRg B rg : Nat) (hB : 0 < B) (hrg : rg < nRg) :
+    let rg0 := (rg / B) * B
+    let ng := min B (nRg - rg0)
+    rg0 + (rg % B) = rg /\ 1 <= ng /\ ng <= B /\ rg % B < ng := by
+  dsimp only
+  have hdm : (rg / B) * B + rg % B = rg := by
+    have h := Nat.div_add_mod rg B
+    simpa [Nat.mul_comm] using h
+  have hlt : rg % B < B := Nat.mod_lt rg hB
+  omega
+
+/-- R1-L5 [M]: Batched Q8_0 Layout-2 weight and scale byte bounds: for every `rg < nRg`, `b < nb`,
+    quant byte `off < 256`, and scale byte `soff < 16`, both offsets stay strictly inside their
+    respective buffers (`< nRg * (nb * 256)` and `< nRg * (nb * 16)`). -/
+theorem rg_batch_q8_l2_weight_bounds (nRg nb rg b off soff : Nat)
+    (hrg : rg < nRg) (hb : b < nb) (hoff : off < 256) (hsoff : soff < 16) :
+    rg * (nb * 256) + b * 256 + off < nRg * (nb * 256) /\
+    rg * (nb * 16) + b * 16 + soff < nRg * (nb * 16) := by
+  have hq1 : b * 256 + off < nb * 256 := by
+    have h : (b + 1) * 256 <= nb * 256 := Nat.mul_le_mul_right 256 (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  have hq2 : rg * (nb * 256) + (b * 256 + off) < nRg * (nb * 256) := by
+    have h : (rg + 1) * (nb * 256) <= nRg * (nb * 256) := Nat.mul_le_mul_right (nb * 256) (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  have hs1 : b * 16 + soff < nb * 16 := by
+    have h : (b + 1) * 16 <= nb * 16 := Nat.mul_le_mul_right 16 (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  have hs2 : rg * (nb * 16) + (b * 16 + soff) < nRg * (nb * 16) := by
+    have h : (rg + 1) * (nb * 16) <= nRg * (nb * 16) := Nat.mul_le_mul_right (nb * 16) (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  omega
+
+/-- R1-L6 [M]: Batched Q4_K / Q6_K 4-row weight and header byte bounds covering BOTH Layout-3
+    (`baseOff = 0, fieldBytes = stride`) and interleaved Layout-0 (`baseOff = 16, fieldBytes = 128,
+    stride = 144` for Q4_K quants; `baseOff = 192, fieldBytes = 18, stride = 210` for Q6_K headers):
+    whenever `baseOff + fieldBytes <= stride` and `off < fieldBytes`, the physical byte address
+    `baseOff + (rg * 4 + r) * (nb * stride) + s * stride + off` stays strictly `< (4 * nRg) * (nb * stride)`. -/
+theorem rg_batch_qk_4r_weight_bounds (nRg nb stride baseOff fieldBytes rg r s off : Nat)
+    (hrg : rg < nRg) (hr : r < 4) (hs : s < nb) (hbf : baseOff + fieldBytes <= stride)
+    (hoff : off < fieldBytes) :
+    baseOff + (rg * 4 + r) * (nb * stride) + s * stride + off < (4 * nRg) * (nb * stride) := by
+  have hrow : rg * 4 + r < 4 * nRg := by omega
+  have h1 : s * stride + (baseOff + off) < nb * stride := by
+    have h : (s + 1) * stride <= nb * stride := Nat.mul_le_mul_right stride (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  have h2 : (rg * 4 + r) * (nb * stride) + (s * stride + (baseOff + off)) < (4 * nRg) * (nb * stride) := by
+    have h : (rg * 4 + r + 1) * (nb * stride) <= (4 * nRg) * (nb * stride) :=
+      Nat.mul_le_mul_right (nb * stride) (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at h; omega
+  omega
+
 end MlMobileLayoutProofs
