@@ -5519,7 +5519,8 @@ fn xa_air_ipa_chain_uniq_p(op: Val, vt: Val, blocks: Val, inc1: Val, uc: Val, fu
             let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
             (!(pairp(args) &&
                 al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
-                (xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64")))
+                ((xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64") ||
+                    (xa_air_v_op_arg1(head(args)).to_string() == "rt_b_f64_i64"))))
         } else {
             true
         }

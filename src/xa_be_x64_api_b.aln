@@ -1422,4 +1422,67 @@
 (def xa-be-x64-dedup-lea-r11 (ir)
   (if (pairp ir) (xa-be-x64-dedup-lea11-loop ir nil nil) ir))
 
+;; Build a map from each local label `(0 lbl)` to its instruction-list tail in `xs`.
+(def- xa-be-x64-lbl-tail-map (xs m)
+  (if (null xs) m
+    (let ((ins (car xs)))
+      (xa-be-x64-lbl-tail-map (cdr xs)
+        (if (fx= (car ins) 0) (put m (nth 1 ins) (cdr xs)) m)))))
+
+;; Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+(def- xa-be-x64-r11-dead-wl (cur wl lbl-m defs seen (budget i64))
+  (cond
+    ((fx<= budget 0) nil)
+    ((null cur)
+     (if (null wl) t (xa-be-x64-r11-dead-wl (car wl) (cdr wl) lbl-m defs seen (fx- budget 1))))
+    (t
+     (let* ((ins (car cur)) (op (car ins)) (b1 (fx- budget 1)))
+       (cond
+         ((fx= op 0)
+          (let ((lbl (nth 1 ins)))
+            (if (has seen lbl)
+              (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+              (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs (put seen lbl t) b1))))
+         ((fx= op 21) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+         ((or (fx= op 7) (fx= op 8))
+          (let ((tgt (nth 1 ins)))
+            (cond
+              ((has lbl-m tgt)
+               (if (has seen tgt)
+                 (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+                 (xa-be-x64-r11-dead-wl (get lbl-m tgt) wl lbl-m defs (put seen tgt t) b1)))
+              ((xa-be-x64-r11-ext-clobber-p tgt defs) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+              (t nil))))
+         ((or (fx= op 5) (fx= op 6))
+          (let ((tgt (nth 2 ins)))
+            (cond
+              ((has lbl-m tgt)
+               (let ((wl1 (if (has seen tgt) wl (cons (get lbl-m tgt) wl)))
+                     (s1 (if (has seen tgt) seen (put seen tgt t))))
+                 (xa-be-x64-r11-dead-wl (cdr cur) wl1 lbl-m defs s1 b1)))
+              ((xa-be-x64-r11-ext-clobber-p tgt defs) (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1))
+              (t nil))))
+         ((fx= op 9)
+          (if (xa-be-x64-r11-ext-clobber-p (nth 1 ins) defs)
+            (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1)
+            nil))
+         ((or (fx= op 78) (fx= op 139))
+          ;; bsr/bsf leave destination unchanged on zero source on AMD CPUs: never treat as killing r11.
+          (if (fx= (nth 2 ins) 11) nil (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1)))
+         (t
+          (let ((u (xa-be-x64-lv-step ins 0 nil nil nil 61759))
+                (a (xa-be-x64-lv-step ins 131071 nil nil nil 61759)))
+            (cond
+              ((not (fx= (fxand u 2048) 0)) nil)
+              ((fx= (fxand a 2048) 0) (xa-be-x64-r11-dead-wl nil wl lbl-m defs seen b1))
+              (t (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1))))))))))
+
+;; True when `r11` is provably dead on every path forward from `xs` in acyclic function IR `ir` (fails closed).
+(def xa-be-x64-r11-dead-cfg-p (xs lbl-m defs)
+  (xa-be-x64-r11-dead-wl xs nil lbl-m defs (map) 96))
+
+;; Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
+(def xa-be-x64-tc-ovf-lbl-tails (ir)
+  (xa-be-x64-lbl-tail-map ir (map)))
+
 

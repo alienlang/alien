@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 162 fns, 16 structs | 59 effectful]
+// [Alien pure view (cpp) | 167 fns, 16 structs | 62 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -3189,6 +3189,41 @@ struct H3Budget;
   }
 }
 
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
+/// Clamp a non-negative timeout in ms to [0, 86400000] so ms->ns conversion never overflows 61-bit fixnums.
+// local
+[[nodiscard]] int64_t h3_clamp_ms(int64_t ms) {
+  if (ms <= int64_t{0}) {
+    return int64_t{0};
+  } else if (ms > int64_t{86400000}) {
+    return int64_t{86400000};
+  } else {
+    return ms;
+  }
+}
+
+/// Clamp a positive microsecond deadline to [1, 86400000000] so us->ns conversion never overflows 61-bit fixnums.
+// local
+[[nodiscard]] int64_t h3_clamp_us(int64_t us) {
+  if (us > int64_t{86400000000LL}) {
+    return int64_t{86400000000LL};
+  } else {
+    return us;
+  }
+}
+
 /// Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
 /// every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
 /// (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
@@ -3197,7 +3232,7 @@ struct H3Budget;
   const AlPid<H3Ctl> owner = al_spawn([=]() -> AlVal {
     return probe_owner_loop(delay_ms, int64_t{0});
   }, nullptr);
-  const auto dl = al_if((dl_us <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(al_sys_time_ns(), al_fx_mul(dl_us, int64_t{1000})); });
+  const auto dl = al_if((dl_us <= int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(al_sys_time_ns(), al_fx_mul(h3_clamp_us(dl_us), int64_t{1000})); });
   const auto parsed = parse_message_opt(wire, int64_t{0}, owner, true, true, dl);
   const auto code = parsed.code;
   const auto pr = parsed_response(parsed, false);
@@ -4391,68 +4426,161 @@ struct H3Budget;
   return h3client_with_host(cl, authority);
 }
 
-/// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
-// effects: (!io !actors)
-[[nodiscard]] std::pair<int64_t, int64_t> acr_h3_qpack_stats(H3Client cl) {
-  const auto tag = al_sys_time_ns();
-  (void)(al_send(cl.ctl, H3QpackStats{al_self(), tag}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
-    return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
-  } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<H3Pair>(xar_m)) {
-      const auto tg = xar_v->tag;
-      const auto a = xar_v->a;
-      const auto b = xar_v->b;
-      if (tg == tag) {
-        return std::pair<int64_t, int64_t>{a, b};
-      }
+/// Wait up to rem-ms for H3Pair(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+// local
+// effects: !actors
+[[nodiscard]] std::pair<int64_t, int64_t> h3_await_pair(AlPid<H3Ctl> ctl, int64_t tag, int64_t slice, int64_t rem) {
+  const auto w = [&]() -> AlVal {
+    if (rem <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem < slice) {
+      return rem;
+    } else {
+      return slice;
     }
-    return {};
+  }();
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return al_cons(nullptr, al_cons(int64_t{0}, int64_t{0}));
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3Pair>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto a = xar_v->a;
+        const auto b = xar_v->b;
+        if (tg == tag) {
+          return al_cons(true, al_cons(a, b));
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (al_truthy(al_head(got))) {
+    return al_tail(got);
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+  } else if (_x_acr_rt_pid_alive(ctl)) {
+    return h3_await_pair(
+      ctl,
+      tag,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3Pair>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto a = xar_v->a;
+        const auto b = xar_v->b;
+        if (tg == tag) {
+          return std::pair<int64_t, int64_t>{a, b};
+        }
+      }
+      return {};
+    }
   }
 }
 
-/// GOAWAY stream id received from the server, or -1 when none arrived yet.
+/// Wait up to rem-ms for H3Ok(tag) from ctl, fast-failing if ctl exits (zero leaked monitors).
+// local
+// effects: !actors
+[[nodiscard]] int64_t h3_await_ok(AlPid<H3Ctl> ctl, int64_t tag, int64_t slice, int64_t rem) {
+  const auto w = [&]() -> AlVal {
+    if (rem <= int64_t{0}) {
+      return int64_t{0};
+    } else if (rem < slice) {
+      return rem;
+    } else {
+      return slice;
+    }
+  }();
+  const auto got = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(w); // recv-match
+    if (al_is_null(xar_msg)) {
+      return al_cons(nullptr, int64_t{-1});
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3Ok>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto v = xar_v->v;
+        if (tg == tag) {
+          return al_cons(true, v);
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (al_truthy(al_head(got))) {
+    return al_tail(got);
+  } else if (al_fx_sub(rem, w) <= int64_t{0}) {
+    return int64_t{-1};
+  } else if (_x_acr_rt_pid_alive(ctl)) {
+    return h3_await_ok(
+      ctl,
+      tag,
+      al_if((slice < int64_t{250}), [&]() { return al_fx_mul(slice, int64_t{2}); }, [&]() { return int64_t{500}; }),
+      al_fx_sub(rem, w)
+    );
+  } else {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{-1};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<H3Ok>(xar_m)) {
+        const auto tg = xar_v->tag;
+        const auto v = xar_v->v;
+        if (tg == tag) {
+          return v;
+        }
+      }
+      return {};
+    }
+  }
+}
+
+/// Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection (fast-fails if closed).
+// effects: (!io !actors)
+[[nodiscard]] std::pair<int64_t, int64_t> acr_h3_qpack_stats(H3Client cl) {
+  const auto ctl = cl.ctl;
+  if (!_x_acr_rt_pid_alive(ctl)) {
+    return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
+  } else {
+    const auto tag = al_sys_time_ns();
+    (void)(al_send(ctl, H3QpackStats{al_self(), tag}));
+    return h3_await_pair(ctl, tag, int64_t{25}, int64_t{5000});
+  }
+}
+
+/// GOAWAY stream id received from the server, or -1 when none arrived yet or the client is closed.
 // effects: (!io !actors)
 [[nodiscard]] int64_t acr_h3_goaway(H3Client cl) {
-  const auto tag = al_sys_time_ns();
-  (void)(al_send(cl.ctl, H3Query{al_self(), tag}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto ctl = cl.ctl;
+  if (!_x_acr_rt_pid_alive(ctl)) {
     return int64_t{-1};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<H3Ok>(xar_m)) {
-      const auto tg = xar_v->tag;
-      const auto v = xar_v->v;
-      if (tg == tag) {
-        return v;
-      }
-    }
-    return {};
+    const auto tag = al_sys_time_ns();
+    (void)(al_send(ctl, H3Query{al_self(), tag}));
+    return h3_await_ok(ctl, tag, int64_t{25}, int64_t{5000});
   }
 }
 
 /// Diagnostic hook: 1 while the client helper still polls the QUIC connection for peer streams, 0
-/// once it noticed the connection is gone, -1 when the helper does not answer.
+/// once it noticed the connection is gone, -1 when the helper does not answer or is closed.
 // effects: (!io !actors)
 [[nodiscard]] int64_t acr_h3_client_polling(H3Client cl) {
-  const auto tag = al_sys_time_ns();
-  (void)(al_send(cl.ctl, H3Polling{al_self(), tag}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  const auto ctl = cl.ctl;
+  if (!_x_acr_rt_pid_alive(ctl)) {
     return int64_t{-1};
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<H3Ok>(xar_m)) {
-      const auto tg = xar_v->tag;
-      const auto v = xar_v->v;
-      if (tg == tag) {
-        return v;
-      }
-    }
-    return {};
+    const auto tag = al_sys_time_ns();
+    (void)(al_send(ctl, H3Polling{al_self(), tag}));
+    return h3_await_ok(ctl, tag, int64_t{25}, int64_t{5000});
   }
 }
 
@@ -4502,7 +4630,8 @@ struct H3Budget;
       return al_append(al_append(base, user_headers(lower_headers(headers, {}), {})), tail);
     }
   }();
-  const auto deadline = al_fx_add(al_sys_time_ns(), al_fx_mul(tmo, int64_t{1000000}));
+  const auto tmo_c = h3_clamp_ms(tmo);
+  const auto deadline = al_fx_add(al_sys_time_ns(), al_fx_mul(tmo_c, int64_t{1000000}));
   const auto sc0 = make_h3scan(
     int64_t{-1},
     int64_t{0},
@@ -4514,7 +4643,7 @@ struct H3Budget;
   );
   if (!al_truthy(qon)) {
     const auto wire = h3_encode_frames(al_cons(H3Headers{qpack_encode_field_section(fields)}, data_frames(body, int64_t{0}, {})));
-    const auto r0 = q::quic_stream_rpc(c, wire, tmo);
+    const auto r0 = q::quic_stream_rpc(c, wire, tmo_c);
     if (al_is_null(r0)) {
       return res::err(al_sym("transport"));
     } else {
@@ -4608,14 +4737,16 @@ struct H3Budget;
   }
 }
 
-/// Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
+/// Close the client: GOAWAY on the control stream, stop the helper (consuming its DOWN), then close QUIC.
 // effects: (!io !actors)
 [[nodiscard]] bool acr_h3_close(H3Client cl) {
   const auto c = cl.conn;
-  const auto tag = al_sys_time_ns();
-  (void)(q::quic_stream_send(c, cl.ctl_sid, h3_encode_frame(H3Goaway{int64_t{0}}), nullptr));
-  (void)(al_send(cl.ctl, H3Stop{al_self(), tag}));
-  {
+  const auto ctl = cl.ctl;
+  if (_x_acr_rt_pid_alive(ctl)) {
+    const auto tag = al_sys_time_ns();
+    (void)(q::quic_stream_send(c, cl.ctl_sid, h3_encode_frame(H3Goaway{int64_t{0}}), nullptr));
+    (void)(al_monitor(ctl));
+    (void)(al_send(ctl, H3Stop{al_self(), tag}));
     const auto xar_msg = al_recv_timeout(int64_t{2000}); // recv-match
     if (al_is_null(xar_msg)) {
       (void)(nullptr);
@@ -4625,6 +4756,35 @@ struct H3Budget;
       if (const auto* xar_v = al_get_if<H3Ok>(xar_m); !xar_mdone && xar_v != nullptr) {
         const auto tg = xar_v->tag;
         if (tg == tag) {
+          xar_mdone = true;
+          {
+            const auto xar_msg_2 = al_recv_timeout(int64_t{2000}); // recv-match
+            if (al_is_null(xar_msg_2)) {
+              (void)(nullptr);
+            } else {
+              const auto xar_m_2 = al_at_c<1>(xar_msg_2);
+              bool xar_mdone_2 = false;
+              if (!xar_mdone_2 && ((al_is_pair(xar_m_2) &&
+                al_eq(al_head(xar_m_2), al_sym("down")) &&
+                (al_is_pair(al_tail(xar_m_2)) &&
+                  (al_is_pair(al_tail(al_tail(xar_m_2))) && al_is_null(al_tail(al_tail(al_tail(xar_m_2))))))))) {
+                const auto p = al_head(al_tail(xar_m_2));
+                if (al_equal(p, ctl)) {
+                  xar_mdone_2 = true;
+                  (void)(true);
+                }
+              }
+            }
+          }
+          (void)(true);
+        }
+      }
+      if (!xar_mdone && ((al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        if (al_equal(p, ctl)) {
           xar_mdone = true;
           (void)(true);
         }

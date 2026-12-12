@@ -37,6 +37,12 @@ typedef void (*ampk_dot_qa8_l1_mt_fn)(const uint8_t *wq, const uint8_t *ws, cons
 typedef void (*ampk_dot_qa8_l2_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                    size_t m, size_t nb, float *out);
 
+/* Optional batched multi-row-group Layout-2 Q8_0 GEMM microkernel (n_rg <= 4, m <= 8) with pre-packed
+ * 2x8 activation tiles (NULL when tier uses single-row-group dot_q8_0_l2). Writes out[(rg * m + t) * 8 + l]. */
+typedef void (*ampk_dot_qa8_l2_rg_fn)(const uint8_t *wq, const uint8_t *ws,
+                                      size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
+                                      const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
+
 /* Layout-3 split-array Q4_K / Q6_K dot product with nb A8_256 blocks (Section 4.3, Appendix A.4). */
 typedef float (*ampk_dot_qa8_l3_fn)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb);
 
@@ -44,10 +50,11 @@ typedef float (*ampk_dot_qa8_l3_fn)(const uint8_t *wq, const uint8_t *wh, const 
 typedef void (*ampk_dot_qk_mt_fn)(const uint8_t *hdr, size_t h_stride, const uint8_t *qs, size_t q_stride,
                                   const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 
-/* Optional 4-row x m-token strided Q4_K / Q6_K GEMM microkernel (NULL when tier uses 1-row fallback).
- * Writes out[t * 4 + r] for t in 0..m-1, r in 0..3; bit-identical (0 ULP) to 4x scalar dot calls. */
+/* Optional batched 4-row-group x m-token strided Q4_K / Q6_K GEMM microkernel (NULL when tier uses
+ * 1-row fallback). Computes n_rg consecutive 4-row groups x m tokens; writes out[(rg * m + t) * 4 + r]
+ * (bit-identical, 0 ULP, to scalar). When n_rg == 1, writes out[t * 4 + r]. */
 typedef void (*ampk_dot_qk_4r_fn)(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
-                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride,
+                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                   const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 
 /* Dot product of two binary32 vectors of length n with the eight-partial rule (Section 5.5). */
@@ -89,6 +96,7 @@ typedef struct {
     ampk_dot_qa8_l1_fn dot_q4_0_l1;
     ampk_dot_qa8_l1_mt_fn dot_q4_0_l1_mt;
     ampk_dot_qa8_l2_fn dot_q8_0_l2;
+    ampk_dot_qa8_l2_rg_fn dot_q8_0_l2_rg;
     ampk_dot_qa8_l2_fn dot_q4_0_l2;
     ampk_dot_qa8_fn dot_q4_k;
     ampk_dot_qa8_l3_fn dot_q4_k_l3;
@@ -152,21 +160,24 @@ float ampk_dot_q6_k_l3_a8_256_dotprod(const uint8_t *wq, const uint8_t *wh, cons
 void ampk_dot_q6_k_mt_a8_256_dotprod(const uint8_t *hdr, size_t h_stride, const uint8_t *qs, size_t q_stride,
                                      const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 void ampk_dot_q4_k_4r_a8_256_dotprod(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
-                                     const uint8_t *qs, size_t q_stride, size_t q_row_stride,
+                                     const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                      const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 void ampk_dot_q6_k_4r_a8_256_dotprod(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
-                                     const uint8_t *qs, size_t q_stride, size_t q_row_stride,
+                                     const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                      const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 
 void ampk_dot_q8_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out);
+void ampk_dot_q8_0_l2_rg_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws,
+                                    size_t q_rg_bytes, size_t s_rg_bytes, size_t n_rg,
+                                    const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_i8mm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out);
 void ampk_dot_q4_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
-                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride,
+                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                   const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 void ampk_dot_q6_k_4r_a8_256_i8mm(const uint8_t *hdr, size_t h_stride, size_t h_row_stride,
-                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride,
+                                  const uint8_t *qs, size_t q_stride, size_t q_row_stride, size_t n_rg,
                                   const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out);
 #endif
 

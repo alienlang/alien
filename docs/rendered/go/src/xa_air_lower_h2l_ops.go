@@ -4495,44 +4495,45 @@ func xaAirH2lEmitF64ToInt(rtn any, xOp any, kf any, dst any, st any) any {
 }
 
 // Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
-// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+// conversion + cold `rt_b_f64_i64` (preserving `eq` on existing `f64` boxes with zero string-parser pull-in),
+// delegating to unboxed lowering when `elidebox` hits.
 func xaAirH2lEmitF64Num(numOp any, dst any, facts any, attrs any, st any) any {
-	src := xaAirH2lStSrc(st)
-	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{numOp}, st)
-	w := alHead(wr)
-	tgr := xaAirH2lEmitFresh(
-		"i64",
-		"l.and",
-		[]any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 7}},
-		alTail(wr),
-	)
-	ifr := xaAirH2lEmitFresh(
-		"b1",
-		"l.eq",
-		[]any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 0}},
-		alTail(tgr),
-	)
-	brf := xaAirH2lFreshBlk(alTail(ifr))
-	fblk := alHead(brf)
-	brs := xaAirH2lFreshBlk(alTail(brf))
-	sblk := alHead(brs)
-	brj := xaAirH2lFreshBlk(alTail(brs))
-	jblk := alHead(brj)
-	fvr := xaAirH2lFreshVal(alTail(brj))
-	f_res := alHead(fvr)
-	st1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ifr), fblk, nil, sblk, nil, src), alTail(fvr))
-	st2 := xaAirH2lOpenBlk(fblk, nil, nil, st1)
-	sr := xaAirH2lEmitFresh("i64", "l.sar", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 3}}, st2)
-	cvr := xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", []any{[]any{alSym("var"), alHead(sr)}}, alTail(sr))
-	st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cvr)}, src), alTail(cvr))
-	st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
-	uvr := xaAirH2lEmitFresh("f64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, numOp}, st4)
-	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(uvr)}, src), alTail(uvr))
-	st6 := xaAirH2lOpenBlk(jblk, []any{[]any{f_res, "f64", nil}}, nil, st5)
-	if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st6)))) {
-		return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)))
+	if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st)))) {
+		return xaAirH2lEmitF64DynUnboxedEx(numOp, dst, true, st)
 	} else {
-		return alTail(xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6))
+		src := xaAirH2lStSrc(st)
+		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{numOp}, st)
+		w := alHead(wr)
+		tgr := xaAirH2lEmitFresh(
+			"i64",
+			"l.and",
+			[]any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 7}},
+			alTail(wr),
+		)
+		ifr := xaAirH2lEmitFresh(
+			"b1",
+			"l.eq",
+			[]any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 0}},
+			alTail(tgr),
+		)
+		brf := xaAirH2lFreshBlk(alTail(ifr))
+		fblk := alHead(brf)
+		brs := xaAirH2lFreshBlk(alTail(brf))
+		sblk := alHead(brs)
+		brj := xaAirH2lFreshBlk(alTail(brs))
+		jblk := alHead(brj)
+		rvr := func() any { if (dst == nil) { return xaAirH2lFreshVal(alTail(brj)) }; return alCons(dst, alTail(brj)) }()
+		r_dst := alHead(rvr)
+		st1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ifr), fblk, nil, sblk, nil, src), alTail(rvr))
+		st2 := xaAirH2lOpenBlk(fblk, nil, nil, st1)
+		sr := xaAirH2lEmitFresh("i64", "l.sar", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 3}}, st2)
+		cvr := xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", []any{[]any{alSym("var"), alHead(sr)}}, alTail(sr))
+		bxr := xaAirH2lBoxF64To(alHead(cvr), nil, nil, nil, alTail(cvr))
+		st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(bxr)}, src), alTail(bxr))
+		st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
+		cr := xaAirH2lEmitFresh("val", "call.rt", []any{[]any{alSym("imm-sym"), "rt_b_f64_i64"}, numOp}, st4)
+		st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
+		return xaAirH2lOpenBlk(jblk, []any{[]any{r_dst, "val", nil}}, nil, st5)
 	}
 }
 
@@ -6439,8 +6440,26 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 		if alTruthy(kfix1) {
 			return xaAirH2lEmitF64FromFix(nth(1, args), bConst, dst, facts, attrs, st0)
 		} else if alTruthy(kf64) {
-			fr := xaAirH2lUnboxF64Chk(nth(1, args), true, nil, src, st0)
-			return alTail(xaAirH2lBoxF64To(alHead(fr), dst, facts, attrs, alTail(fr)))
+			a1 := nth(1, args)
+			elideD := alAnd((!(dst == nil)), func() any { return xaSbHasP(dst, xaAirH2lStElidebox(st0)) })
+			isVar := alEq(xaAirVOpTag(a1), alSym("var"))
+			elideS := alAnd(isVar, func() any { return xaSbHasP(xaAirVOpArg1(a1), xaAirH2lStElidebox(st0)) })
+			if (dst == nil) {
+				return st0
+			} else if (alTruthy(isVar) && (!alTruthy(elideD)) && (!alTruthy(elideS))) {
+				brj := xaAirH2lFreshBlk(st0)
+				jblk := alHead(brj)
+				st1 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{xaAirVOpArg1(a1)}, src), alTail(brj))
+				st2 := xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st1)
+				if (uvf == nil) {
+					return st2
+				} else {
+					return xaAirH2lStSetF64map(st2, xaSbPut(dst, uvf, xaAirH2lStF64map(st2)))
+				}
+			} else {
+				fr := xaAirH2lUnboxF64Chk(a1, true, nil, src, st0)
+				return alTail(xaAirH2lBoxF64To(alHead(fr), dst, facts, attrs, alTail(fr)))
+			}
 		} else if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st0)))) {
 			return xaAirH2lEmitF64DynUnboxedEx(nth(1, args), dst, numP, st0)
 		} else if alTruthy(numP) {

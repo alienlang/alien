@@ -11490,12 +11490,22 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
           al_sym("while"),
           sexp(al_sym("<"), al_sym("k"), al_sym("nw")),
           sexp(
-            al_sym("let"),
+            al_sym("let*"),
             sexp(
               sexp(
                 al_sym("peer"),
                 al_sym("i64"),
                 sexp(al_sym("+"), al_sym("warr"), sexp(al_sym("*"), al_sym("k"), int64_t{192}))
+              ),
+              sexp(
+                al_sym("stc"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("load-acq"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("peer")),
+                  int64_t{48}
+                )
               )
             ),
             sexp(
@@ -11524,6 +11534,25 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                       int64_t{152}
                     ),
                     int64_t{0}
+                  ),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym("!="), al_sym("stc"), int64_t{0}),
+                    sexp(
+                      al_sym("<"),
+                      sexp(
+                        al_sym("load-acq"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
+                        int64_t{0}
+                      ),
+                      sexp(
+                        al_sym("load-acq"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128000})),
+                        int64_t{0}
+                      )
+                    )
                   )
                 )
               ),

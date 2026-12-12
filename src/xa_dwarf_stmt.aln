@@ -872,14 +872,24 @@
             (xa-dws-merge (cdr xs) m (cons ins acc))
             (xa-dws-merge (cdr xs) (put m ins (cdr hit)) (cons ins (xa-rev-prepend (car hit) acc)))))))))
 
+;; Split leading `(51)`/`(191)` alignment ops off `insts`, returning `(rev-lead . rest)`.
+(def xa-dws-split-align-prefix (insts acc)
+  (if (and (pairp insts) (pairp (car insts)) (or (equal (car insts) '(51)) (equal (car insts) '(191))))
+    (xa-dws-split-align-prefix (cdr insts) (cons (car insts) acc))
+    (cons acc insts)))
+
 ;; The `-O2` (`o2` true) or `-O1` production peephole of marked IR `insts`, statement labels kept in place.
 (def xa-dws-peep (insts o2)
-  (let* ((sp (xa-dws-split (cddr insts) nil nil (map)))
-         (plain (cons (car insts) (car sp)))
-         (res (if o2 (xa-peephole-o2 plain) (xa-peephole plain))))
-    (if (pairp res)
-      (cons (car res) (cons (cadr insts) (xa-dws-merge (cdr res) (cdr sp) nil)))
-      res)))
+  (let* ((ap (xa-dws-split-align-prefix insts nil))
+         (lead (car ap))
+         (body (cdr ap))
+         (sp (xa-dws-split (cddr body) nil nil (map)))
+         (plain (cons (car body) (car sp)))
+         (res (if o2 (xa-peephole-o2 plain) (xa-peephole plain)))
+         (out (if (pairp res)
+                (cons (car res) (cons (cadr body) (xa-dws-merge (cdr res) (cdr sp) nil)))
+                res)))
+    (xa-rev-prepend lead out)))
 
 ;; ---------------------------------------------------------------------------
 ;; AArch64: final instructions -> source positions

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 86 fns, 8 structs | 29 effectful]
+// [Alien pure view (rust) | 89 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1248,6 +1248,105 @@ pub mod acr_swim {
         }
     }
 
+    /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
+    /// Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors).
+    // local
+    // !caps: !actors
+    fn swim_await_reply(node: SwimPid, slice: i64, rem: i64) -> Option<SwimReply> {
+        let w = (if (rem < slice) { rem } else { slice });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_swim::SwimReply::SwimOk(from) if (from == node) => {
+                            acr_swim::SwimReply::SwimOk(from)
+                        }
+                        acr_swim::SwimReply::SwimRejected(from, why) if (from == node) => {
+                            acr_swim::SwimReply::SwimRejected(from, why)
+                        }
+                        acr_swim::SwimReply::SwimMembersAns(from, ms) if (from == node) => {
+                            acr_swim::SwimReply::SwimMembersAns(from, ms)
+                        }
+                        acr_swim::SwimReply::SwimAliveAns(from, ids) if (from == node) => {
+                            acr_swim::SwimReply::SwimAliveAns(from, ids)
+                        }
+                        acr_swim::SwimReply::SwimStateAns(from, v) if (from == node) => {
+                            acr_swim::SwimReply::SwimStateAns(from, v)
+                        }
+                        acr_swim::SwimReply::SwimStopped(from) if (from == node) => {
+                            acr_swim::SwimReply::SwimStopped(from)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if (!got.is_none()) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(node))) {
+            swim_await_reply(node, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_swim::SwimReply::SwimOk(from) if (from == node) => {
+                            acr_swim::SwimReply::SwimOk(from)
+                        }
+                        acr_swim::SwimReply::SwimRejected(from, why) if (from == node) => {
+                            acr_swim::SwimReply::SwimRejected(from, why)
+                        }
+                        acr_swim::SwimReply::SwimMembersAns(from, ms) if (from == node) => {
+                            acr_swim::SwimReply::SwimMembersAns(from, ms)
+                        }
+                        acr_swim::SwimReply::SwimAliveAns(from, ids) if (from == node) => {
+                            acr_swim::SwimReply::SwimAliveAns(from, ids)
+                        }
+                        acr_swim::SwimReply::SwimStateAns(from, v) if (from == node) => {
+                            acr_swim::SwimReply::SwimStateAns(from, v)
+                        }
+                        acr_swim::SwimReply::SwimStopped(from) if (from == node) => {
+                            acr_swim::SwimReply::SwimStopped(from)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node).
+    // local
+    // !caps: !actors
+    fn swim_rpc(node: SwimPid, msg: SwimMsg) -> Option<SwimReply> {
+        if (!al_truthy(&(__acr_rt_pid_alive(node)))) {
+            None
+        } else {
+            send(node, msg);
+            swim_await_reply(node, 25, 5000)
+        }
+    }
+
     /// Start a new SWIM node actor with custom SwimConfig timings.
     // !caps: (!io !actors)
     pub fn swim_start_opts(id: String, cfg: SwimConfig) -> SwimPid {
@@ -1268,19 +1367,16 @@ pub mod acr_swim {
     /// Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement).
     // !caps: !actors
     pub fn swim_join(node: SwimPid, seed: SwimPid) -> bool {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimJoinReq(seed, me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimOk(from) if (from == node) => {
-                        true
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimJoinReq(seed, self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimOk(_) => {
+                    true
+                }
+                _ => {
+                    None
                 }
             }
         }
@@ -1289,19 +1385,16 @@ pub mod acr_swim {
     /// Query all known membership records (ALIVE, SUSPECT, DEAD) on node.
     // !caps: !actors
     pub fn swim_members(node: SwimPid) -> Vec<SwimMember> {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimMembersReq(me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimMembersAns(from, ms) if (from == node) => {
-                        ms
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimMembersReq(self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimMembersAns(_, ms) => {
+                    ms
+                }
+                _ => {
+                    None
                 }
             }
         }
@@ -1310,19 +1403,16 @@ pub mod acr_swim {
     /// Query the ids of all members currently considered ALIVE by node.
     // !caps: !actors
     pub fn swim_alive_members(node: SwimPid) -> Vec<String> {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimAliveReq(me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimAliveAns(from, ids) if (from == node) => {
-                        ids
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimAliveReq(self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimAliveAns(_, ids) => {
+                    ids
+                }
+                _ => {
+                    None
                 }
             }
         }
@@ -1332,22 +1422,16 @@ pub mod acr_swim {
     /// different CRDT variant (the update is rejected) or the node does not answer.
     // !caps: !actors
     pub fn swim_gossip_state(node: SwimPid, key: String, val: crdt::Crdtval) -> bool {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimUpdateCrdt(key, val, me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimOk(from) if (from == node) => {
-                        true
-                    }
-                    acr_swim::SwimReply::SwimRejected(from, why) if (from == node) => {
-                        None
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimUpdateCrdt(key, val, self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimOk(_) => {
+                    true
+                }
+                _ => {
+                    None
                 }
             }
         }
@@ -1356,19 +1440,16 @@ pub mod acr_swim {
     /// Retrieve the current merged CRDT value for key on node, or nil if absent.
     // !caps: !actors
     pub fn swim_get_state(node: SwimPid, key: String) -> Option<crdt::Crdtval> {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimGetCrdt(key, me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimStateAns(from, v) if (from == node) => {
-                        v
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimGetCrdt(key, self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimStateAns(_, v) => {
+                    v
+                }
+                _ => {
+                    None
                 }
             }
         }
@@ -1377,61 +1458,107 @@ pub mod acr_swim {
     /// Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation.
     // !caps: !actors
     pub fn swim_inject_suspect(node: SwimPid, target_id: String, incarnation: i64) -> bool {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimInjectSuspect(target_id, incarnation, me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimOk(from) if (from == node) => {
-                        true
-                    }
-                    _ => None
+        let rep = swim_rpc(node, acr_swim::SwimMsg::SwimInjectSuspect(target_id, incarnation, self_()));
+        if rep.is_none() {
+            None
+        } else {
+            match rep {
+                acr_swim::SwimReply::SwimOk(_) => {
+                    true
+                }
+                _ => {
+                    None
                 }
             }
         }
     }
 
-    /// Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it).
+    /// Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice.
     // !caps: !actors
     pub fn swim_crash_node(node: SwimPid) -> bool {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimCrash(me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimOk(from) if (from == node) => {
+        if (!al_truthy(&(__acr_rt_pid_alive(node)))) {
+            None
+        } else {
+            let me = self_();
+            monitor(node);
+            send(node, acr_swim::SwimMsg::SwimCrash(me));
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_swim::SwimReply::SwimOk(..)) && (|from| (from == node))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        {
+                            let __xar_msg_2 = recv_timeout(2000); // recv-match
+                            match __xar_msg_2 {
+                                None => {
+                                    None;
+                                }
+                                Some(__xar_m_2) => {
+                                    if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                        (|p| (p == node))(head(tail(__xar_m_2)))) {
+                                        let p = head(tail(__xar_m_2));
+                                        true;
+                                    }
+                                }
+                            }
+                        }
                         true
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == node))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        None
+                    } else {
+                        None
                     }
-                    _ => None
                 }
             }
         }
     }
 
-    /// Gracefully shut down a SWIM node actor and wait for confirmation.
+    /// Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail).
     // !caps: !actors
     pub fn swim_stop(node: SwimPid) -> bool {
-        let me = self_();
-        send(node, acr_swim::SwimMsg::SwimStop(me));
-        let __xar_msg = recv_timeout(5000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_swim::SwimReply::SwimStopped(from) if (from == node) => {
+        if (!al_truthy(&(__acr_rt_pid_alive(node)))) {
+            None
+        } else {
+            let me = self_();
+            monitor(node);
+            send(node, acr_swim::SwimMsg::SwimStop(me));
+            let __xar_msg = recv_timeout(5000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_swim::SwimReply::SwimStopped(..)) &&
+                        (|from| (from == node))(__xar_m.from)) {
+                        let from = __xar_m.from;
+                        {
+                            let __xar_msg_2 = recv_timeout(2000); // recv-match
+                            match __xar_msg_2 {
+                                None => {
+                                    None;
+                                }
+                                Some(__xar_m_2) => {
+                                    if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                        (|p| (p == node))(head(tail(__xar_m_2)))) {
+                                        let p = head(tail(__xar_m_2));
+                                        true;
+                                    }
+                                }
+                            }
+                        }
                         true
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == node))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        None
+                    } else {
+                        None
                     }
-                    _ => None
                 }
             }
         }

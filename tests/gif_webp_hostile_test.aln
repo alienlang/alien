@@ -637,6 +637,27 @@
       ((res/Ok im) (and (fx= (img/image-width im) 128) (fx= (img/image-height im) 96)))
       ((res/Err _) nil))))
 
+;; Repeats byte string s n times using an affine strbuf.
+(def- rep-strbuf ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-strbuf (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Regressions: 4,000 RLE8 EOL escapes (bmp_rle) and 4,000 GIF comment extensions (gif_decode)
+;; must decode in O(1) stack on Wasm32 --wasm-no-tail-call without RangeError.
+(def- crafted-bmp-gif-o1-stack () -> bool
+  (let* ((rle-s (cat (rep-strbuf (strbuf-new 8192) (cat (bytes-byte 0) (bytes-byte 0)) 4000)
+                     (bytes-byte 0) (bytes-byte 1)))
+         (bmp-ok (match (rle/decode-rle rle-s 0 (len rle-s) 1 4001 nil 8192)
+                   ((res/Ok v) (fx= (u8-vec-len v) 4001))
+                   ((res/Err _) nil)))
+         (gif-hdr (cat "GIF89a" (u16 1) (u16 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+         (gif-ext (cat (bytes-byte 33) (bytes-byte 254) (bytes-byte 0)))
+         (gif-raw (cat gif-hdr (rep-strbuf (strbuf-new 16384) gif-ext 4000) (bytes-byte 59)))
+         (gif-ok (match (gif/gif-decode-frames gif-raw)
+                   ((res/Ok _) nil)
+                   ((res/Err e) (equal e "gif: no images")))))
+    (and bmp-ok gif-ok)))
+
 ;; Runs 15,000 inputs per format (60,000 total) after checking all explicit malformed cases.
 (def main () -> str
   (let* ((im (seed-image)) (lim (limits))
@@ -656,6 +677,7 @@
       ((not (crafted-vp8l-w7)) "FAIL: crafted Wave 7 VP8L hostile cases")
       ((not (equal (crafted-vp8l-w9) "")) (cat "FAIL: crafted Wave 9 VP8L hostile: " (crafted-vp8l-w9)))
       ((not (crafted-vp8l-o1-stack)) "FAIL: crafted VP8L O(1)-stack LZ77 case")
+      ((not (crafted-bmp-gif-o1-stack)) "FAIL: crafted BMP RLE / GIF extension O(1)-stack case")
       ((not (crafted-bmp-pnm bmp24)) "FAIL: crafted BMP/PNM hostile cases")
       (t (let* ((a (fuzz 0 (vec gif-a gif-d) lim 811 0 15000 0))
                 (b (fuzz 1 (vec wp-pal wp-sg) lim 947 0 15000 0))

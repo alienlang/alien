@@ -1257,6 +1257,25 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
     (string-join (reverse acc) " ")
     (oneof-decls (fx+ i 1) n (cons (cat "oneof o" (str i) " { int32 f" (str i) " = " (str i) "; }") acc))))
 
+;; Repeats 2-byte unpacked int32 record (field 1 = 1) n times for flat O(1)-stack decode regression.
+(def- flat-pb-records ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (flat-pb-records (fx- n 1) (strbuf-push-u16! sb 264))))
+
+;; Verifies O(1)-stack schema and raw decoding on 4000-field flat messages (Wasm32 --wasm-no-tail-call).
+(def- t-wasm-o1-stack ((tl Tally)) -> Tally
+  (let ((w (flat-pb-records 4000 (strbuf-new 8000))))
+    (->> tl
+      (ck "flat 4000-field pb-parse-fields stays O(1)-stack"
+          (match (pb/pb-parse-fields w) ((res/Ok fs) (fx= (len fs) 4000)) (_ nil)))
+      (ck "flat 4000-field pb-decode-msg stays O(1)-stack"
+          (match (pb/pb-schema-parse "syntax = \"proto3\"; message Flat { repeated int32 x = 1 [packed = false]; }")
+            ((res/Ok sc) (match (pb/pb-decode-msg sc "Flat" w)
+                           ((res/Ok m) (match (pb/pb-get sc m "x")
+                                         ((res/Ok (pb/PbList xs)) (fx= (pvec-len xs) 4000))
+                                         (_ nil)))
+                           (_ nil)))
+            (_ nil))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -1290,7 +1309,8 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
                        (t-api s all)
                        (t-text s)
                        (t-review s all leaf)
-                       (t-size-walk s all))))
+                       (t-size-walk s all)
+                       (t-wasm-o1-stack))))
              (if (null (tally-fails tl))
                (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
                (error (cat "protobuf_test failed (" (str (length (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

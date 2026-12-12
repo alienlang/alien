@@ -1,5 +1,5 @@
 {
-  "track": "W12-1",
+  "track": "W16-mature",
   "benchmark": "W4b_2k_wal",
   "commits": 2000,
   "runs_median": 5,
@@ -7,15 +7,21 @@
   "flush_before_timer_stop": true,
   "buffer_budget_bytes": 32768,
   "buffered_crash_guarantee_matches_leveldb": false,
+  "git_sha": "35c47703",
+  "verdicts": {
+    "fast_unbuffered_vs_leveldb_sync_false": "win",
+    "fast_buffered_32k_vs_leveldb_sync_false": "win",
+    "fast_fdatasync_vs_leveldb_sync_true": "win"
+  },
   "milliseconds": {
-    "fast_unbuffered": 2.021357,
-    "leveldb_1_23_sync_false": 2.560712,
-    "fast_buffered_32k": 0.221946,
-    "fast_fdatasync": 556.237571,
-    "leveldb_1_23_sync_true": 615.839369,
-    "relational_unbuffered": 3.763061,
-    "relational_buffered_32k": 2.313768,
-    "relational_fdatasync": 589.751535,
-    "storage_unbuffered": 3.434554
+    "fast_unbuffered": 1.846686,
+    "leveldb_1_23_sync_false": 2.612095,
+    "fast_buffered_32k": 0.295036,
+    "fast_fdatasync": 5242.568658,
+    "leveldb_1_23_sync_true": 5729.794343,
+    "relational_unbuffered": 4.770592,
+    "relational_buffered_32k": 2.640989,
+    "relational_fdatasync": 5401.625716,
+    "storage_unbuffered": 4.476738
   }
 }

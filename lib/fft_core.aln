@@ -108,44 +108,41 @@
           (f64-vec-set (f64-vec-set im i (f64+ x0 x1)) i1 (f64- x0 x1))
           (fx+ i 2) n wre wim shift))))
 
-  ;; Twiddle-free j = 0 butterfly step for one Radix-4 group starting at base, then enters the canonical j loop.
-  (def- r4-group-j0 ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
-                     (n i64) (q i64) (step i64) (base i64)) -> fp/ComplexVec
-    (let* ((i1 (fx+ base q))
-           (i2 (fx+ i1 q))
-           (i3 (fx+ i2 q))
-           (a0r (f64-vec-ref re base)) (a0i (f64-vec-ref im base))
-           (a1r (f64-vec-ref re i2)) (a1i (f64-vec-ref im i2))
-           (a2r (f64-vec-ref re i1)) (a2i (f64-vec-ref im i1))
-           (a3r (f64-vec-ref re i3)) (a3i (f64-vec-ref im i3))
-           (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i))
-           (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
-           (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
-           (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i)))
-      (r4-j-loop
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
-          base (f64+ t0r t2r))
-          i1   (f64+ t1r t3i))
-          i2   (f64- t0r t2r))
-          i3   (f64- t1r t3i))
-        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
-          base (f64+ t0i t2i))
-          i1   (f64- t1i t3r))
-          i2   (f64- t0i t2i))
-          i3   (f64+ t1i t3r))
-        wre wim n q step base 1)))
+  ;; Inline twiddle-free j = 0 Radix-4 butterfly step, advancing directly into r4-j-loop at j = 1.
+  (defmacro r4-j0-step (re im wre wim n q step base)
+    `(let* ((_b ,base) (_q ,q) (_i1 (fx+ _b _q)) (_i2 (fx+ _i1 _q)) (_i3 (fx+ _i2 _q))
+            (_a0r (f64-vec-ref ,re _b)) (_a0i (f64-vec-ref ,im _b))
+            (_a1r (f64-vec-ref ,re _i2)) (_a1i (f64-vec-ref ,im _i2))
+            (_a2r (f64-vec-ref ,re _i1)) (_a2i (f64-vec-ref ,im _i1))
+            (_a3r (f64-vec-ref ,re _i3)) (_a3i (f64-vec-ref ,im _i3))
+            (_t0r (f64+ _a0r _a2r)) (_t0i (f64+ _a0i _a2i))
+            (_t1r (f64- _a0r _a2r)) (_t1i (f64- _a0i _a2i))
+            (_t2r (f64+ _a1r _a3r)) (_t2i (f64+ _a1i _a3i))
+            (_t3r (f64- _a1r _a3r)) (_t3i (f64- _a1i _a3i)))
+       (r4-j-loop
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,re
+           _b  (f64+ _t0r _t2r))
+           _i1 (f64+ _t1r _t3i))
+           _i2 (f64- _t0r _t2r))
+           _i3 (f64- _t1r _t3i))
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,im
+           _b  (f64+ _t0i _t2i))
+           _i1 (f64- _t1i _t3r))
+           _i2 (f64- _t0i _t2i))
+           _i3 (f64+ _t1i _t3r))
+         ,wre ,wim ,n _q ,step _b 1)))
 
-  ;; Canonical single-latch inner j loop (1..q-1) for Radix-4 DIT butterflies so -O2 multi-affine BCE elides all checks.
+  ;; Self-tail-recursive Radix-4 DIT butterfly loop over all stages, groups, and inner j (O(1) Wasm32 stack).
   (def- r4-j-loop ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
                    (n i64) (q i64) (step i64) (base i64) (j i64)) -> fp/ComplexVec
     (if (fx>= j q)
       (let ((nb (fx+ base (fxshl q 2))))
         (if (fx< nb n)
-          (r4-group-j0 re im wre wim n q step nb)
+          (r4-j0-step re im wre wim n q step nb)
           (let ((nq (fxshl q 2)))
             (if (fx>= nq n)
               (fp/make-complexvec re im)
-              (r4-group-j0 re im wre wim n nq (fxshr step 2) 0)))))
+              (r4-j0-step re im wre wim n nq (fxshr step 2) 0)))))
       (let* ((i0 (fx+ base j))
              (i1 (fx+ i0 q))
              (i2 (fx+ i1 q))
@@ -188,7 +185,7 @@
                         (n i64) (q i64) (step i64) (base i64) (_j i64)) -> fp/ComplexVec
     (if (fx>= q n)
       (fp/make-complexvec re im)
-      (r4-group-j0 re im wre wim n q step base)))
+      (r4-j0-step re im wre wim n q step base)))
 
   ;; Executes forward power-of-two FFT using in-place scalar Radix-4/2 Cooley-Tukey.
   (def- fft-pow2-scalar-fwd ((in-re f64-vec) (in-im f64-vec) (n i64)

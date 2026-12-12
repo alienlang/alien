@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 255 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -263,6 +263,12 @@ template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -1774,13 +1780,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+/// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+/// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 // local
 [[nodiscard]] AlVal xa_air_ra_spill_cc_key(auto iv, auto allow_gc_p) {
   const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
   if (al_eq(rk, al_sym("simd")) || (al_len(iv) < int64_t{6})) {
     return nullptr;
-  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
+  } else if (al_truthy(allow_gc_p) &&
+    (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))) {
     return nullptr;
   } else {
     return al_cons(xa_air_ra_iv_class(iv), ((al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) ? al_sym("gc") : al_sym("raw")));
@@ -2002,7 +2010,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto bw = xa_air_ra_w_blk_bw(blk, bid, dv);
     const auto minsts = al_at_c<4>(blk);
     [[maybe_unused]] const auto _x_th_1 = wm;
-    [[maybe_unused]] const auto _x_th_2 = xa_air_ra_w_vids(al_at_c<3>(blk), bw, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_air_ra_w_vids(
+      al_at_c<3>(blk),
+      al_if((bw >= int64_t{100}), [&]() { return al_fx_mul(bw, int64_t{4}); }, [&]() { return bw; }),
+      _x_th_1
+    );
     [[maybe_unused]] const auto _x_th_3 = xa_air_ra_w_insts(minsts, int64_t{0}, al_len(minsts), bw, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_air_ra_w_ecs(al_at_c<6>(blk), bw, _x_th_3);
     return xa_air_ra_w_blks(al_tail(ord), blks, dv, _x_th_4);
@@ -2124,7 +2136,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           int64_t{0},
           al_len(minsts),
           bw,
-          xa_air_ra_wv_vids(al_at_c<3>(blk), bw, wm)
+          xa_air_ra_wv_vids(
+            al_at_c<3>(blk),
+            al_if((bw >= int64_t{100}), [&]() { return al_fx_mul(bw, int64_t{4}); }, [&]() { return bw; }),
+            wm
+          )
         )
       )
     );
@@ -2155,15 +2171,58 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-/// xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+/// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_wv_depri_pwf(auto vregs, int64_t i, int64_t n, std::vector<int64_t> wm) {
+  if (i >= n) {
+    return wm;
+  } else {
+    const auto vr = al_vec_ref(vregs, i);
+    const auto vid = al_at_c<0>(vr);
+    const auto nm = al_at_c<1>(vr);
+    return xa_air_ra_wv_depri_pwf(
+      vregs,
+      al_fx_add(i, int64_t{1}),
+      n,
+      [&]() -> AlVal {
+        if (al_is_str(nm) &&
+          (al_len(nm) >= int64_t{4}) &&
+          al_string_eq_at(nm, int64_t{0}, "pwf_") &&
+          al_is_int(vid) &&
+          (vid >= int64_t{0}) &&
+          (vid < al_len(wm))) {
+          const auto cur = al_vec_ref(wm, vid);
+          return al_vec_set(wm, vid, [&]() -> AlVal {
+            if (cur > int64_t{8}) {
+              return al_shr(cur, int64_t{3});
+            } else if (cur > int64_t{0}) {
+              return int64_t{1};
+            } else {
+              return int64_t{0};
+            }
+          }());
+        } else {
+          return wm;
+        }
+      }()
+    );
+  }
+}
+
+/// Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 [[nodiscard]] AlVal xa_air_ra_compute_weights(auto order, auto blks, auto vregs) {
   const auto dv = xa_air_ra_loop_depths(order, blks);
   const auto n = al_if(al_is_vec(vregs), [&]() { return xa_air_ra_w_dense_len(vregs, int64_t{0}, al_len(vregs), int64_t{0}); }, [&]() { return int64_t{-1}; });
   if (n < int64_t{0}) {
     return xa_air_ra_w_blks(order, blks, dv, AlMap{});
   } else {
-    return xa_air_ra_wv_blks(order, blks, dv, al_i64_vec_make(n, int64_t{0}));
+    return xa_air_ra_wv_depri_pwf(
+      vregs,
+      int64_t{0},
+      al_len(vregs),
+      xa_air_ra_wv_blks(order, blks, dv, al_i64_vec_make(n, int64_t{0}))
+    );
   }
 }
 
@@ -4130,7 +4189,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         abn_acc
       );
     } else if (al_is_pair(cstk) &&
-      ((!((fl & int64_t{2}) == int64_t{0})) || al_equal(al_at_c<0>(mi), "h.catch-ret"))) {
+      ((!((fl & int64_t{19}) == int64_t{0})) ||
+        al_equal(al_at_c<0>(mi), "h.catch-ret") ||
+        al_equal(al_at_c<0>(mi), "trap"))) {
       return xa_air_ra_ae_post_abn_suf(
         minsts,
         al_fx_add(i, int64_t{1}),

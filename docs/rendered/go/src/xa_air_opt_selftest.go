@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1323,7 +1323,9 @@ func xaAirOptStLStrengthChecks(lver any, fnLs any, fnLc any, fnLb any, fnLvc any
 			"l-valbits-nil-prune",
 		),
 		xaAirOptStCheck(
-			((!(fnSum2 == nil)) && (xaAirOptStCountOp(fnSum2, "l.val.bits") == 2)),
+			((!(fnSum2 == nil)) &&
+				(xaAirOptStCountOp(fnSum2, "l.val.bits") == 1) &&
+				(xaAirOptStCountOp(fnSum2, "l.add.ovf") == 0)),
 			"e2e-sum2-const-valbits",
 		),
 		xaAirOptStCheck(
@@ -2003,7 +2005,7 @@ func xaAirOptStW9aUnknownNoFoldP() any {
 }
 
 // W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 // local
 func xaAirOptStW10bJoinDiamondP() any {
 	src := alCat("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) ", "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) ", "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) ", "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) ", "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) ", "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) ", "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))")
@@ -2014,9 +2016,14 @@ func xaAirOptStW10bJoinDiamondP() any {
 		fn,
 		func() any {
 			return alAnd(
-				(xaAirOptStCountOp(fn, "l.eq") == 1),
+				(xaAirOptStCountOp(fn, "l.eq") == 0),
 				func() any {
-					return alHead(xaAirVerifyModOpts(alTail(r), true))
+					return alAnd(
+						(alLen(xaAirFnBlocks(fn)) == 1),
+						func() any {
+							return alHead(xaAirVerifyModOpts(alTail(r), true))
+						},
+					)
 				},
 			)
 		},
@@ -2665,6 +2672,7 @@ func xaAirOptStW6cChecks() any {
 			alAnd(fnOk, func() any { return alEqual(xaAirOptStBrArmTarget(fnOk, "pa", 2), "pos") }),
 			"w6c-jt-param-ok-threaded",
 		),
+		xaAirOptStR1BrsCheck(),
 	}
 }
 
@@ -3132,62 +3140,6 @@ func xaAirSbbChainSets(ch any, blocks any, blkidx any, bset any, dset any, first
 	}
 }
 
-// True when no block outside `bset` uses any variable in `dset`.
-// local
-func xaAirSbbNoEscapeP(blocks []any, b int64, nb int64, bset any, dset any) any {
-	if (b >= nb) {
-		return true
-	} else if alHas(bset, b) {
-		return xaAirSbbNoEscapeP(blocks, alWrap((b + 1)), nb, bset, dset)
-	} else {
-		blk := alVecRef(blocks, b)
-		insts := xaAirBlkInsts(blk)
-		tm := xaAirBlkTerm(blk)
-		if (alTruthy(xaAirSbbInstsUsesAnyP(insts, 0, alLen(insts), dset)) ||
-			((!(tm == nil)) && alTruthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), dset)))) {
-			return nil
-		} else {
-			return xaAirSbbNoEscapeP(blocks, alWrap((b + 1)), nb, bset, dset)
-		}
-	}
-}
-
-// local
-func xaAirSbbBrefUsesAnyP(as any, dset any) any {
-	if (as == nil) {
-		return nil
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("var")) && alHas(dset, xaAirVOpArg1(alHead(as)))) {
-		return true
-	} else {
-		return xaAirSbbBrefUsesAnyP(alTail(as), dset)
-	}
-}
-
-// local
-func xaAirSbbOpsUsesAnyP(as any, dset any) any {
-	if (as == nil) {
-		return nil
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("var")) && alHas(dset, xaAirVOpArg1(alHead(as)))) {
-		return true
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("blk-ref")) &&
-		alTruthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(alHead(as)), dset))) {
-		return true
-	} else {
-		return xaAirSbbOpsUsesAnyP(alTail(as), dset)
-	}
-}
-
-// local
-func xaAirSbbInstsUsesAnyP(insts []any, i int64, n int64, dset any) any {
-	if (i >= n) {
-		return nil
-	} else if alTruthy(xaAirSbbOpsUsesAnyP(xaAirInstArgs(alVecRef(insts, i)), dset)) {
-		return true
-	} else {
-		return xaAirSbbInstsUsesAnyP(insts, alWrap((i + 1)), n, dset)
-	}
-}
-
 // Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 // local
 func xaAirSbbCloneInsts(is any, pfx any, vm any, valtbl any, taken any, acc any) any {
@@ -3626,12 +3578,15 @@ func xaAirOptR496Selftest() any {
 			)
 		},
 	)
-	return xaAirOptLicmStFails(
-		[]any{
-			xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-			xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
-		},
-		nil,
+	return append(
+		xaAirOptLicmStFails(
+			[]any{
+				xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+				xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst"),
+			},
+			nil,
+		),
+		xaAirOptLC3Selftest(),
 	)
 }
 

@@ -194,82 +194,66 @@
                  (more (if (cx-index cx) (cons child (cons (emit-entry pgno i) stack)) (cons child stack))))
             (push-kids cx s base pgno hdr first (fx- i 1) d more))))))
 
-  ;; Consumes the payload cell at cp: marks its overflow chain, builds its item (a decoded row or a cursor)
-  ;; with build, feeds it to f and goes on with cell i of the leaf (s, base) (or with the stack once i
-  ;; reaches n).
-  (def- (consume a b !e) ((cx Ctx) (s str) (base i64) (hdr i64) (first i64) (cp i64) (i i64) (n i64)
-                          (stack (list i64)) (seen !i64-vec) (acc a) (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure))
-                          (f (fn (a b) a !e)) (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
-    (let* ((u (cx-usable cx)) (lim (fx+ base u)))
-      (bind ((rowid int) (plen i64) (lp i64) (lsz i64) (ovfl i64) (status i64)) (cell-geom u (cx-maxpay cx) s cp lim (not (cx-index cx)))
-        (cond ((fx< status 0) (res/Err (geom-error status)))
-              ((fx>= rows (cx-maxrows cx)) (res/Err "sqlite: row limit exceeded"))
-              ((fx> (fx+ bytes plen) (cx-maxbytes cx)) (res/Err "sqlite: byte limit exceeded"))
-              ((fx= lsz plen)
-               (let ((item (build (cx-dec cx) (cx-sh cx) s lp plen (if (cx-index cx) nil rowid))))
-                 (if (null item) (res/Err "sqlite: corrupt record")
-                   (leaf-loop cx s base hdr first (fx+ i 1) n stack seen (f acc item) build f (fx+ rows 1) cells (fx+ bytes plen)))))
-              ((overflow-over-limit? (cx-pg cx) plen lsz) (res/Err "sqlite: overflow page limit exceeded"))
-              (t (let (((seen2 !i64-vec) (mark-chain (cx-pg cx) ovfl (overflow-count plen lsz u) seen)))
-                   (if (fx= (fxand (i64-vec-ref seen2 0) 1) 1) (res/Err "sqlite: corrupt overflow chain")
-                     (let* ((full (assemble (cx-pg cx) s lp lsz plen ovfl t))
-                            (item (if (null full) nil (build (cx-dec cx) (cx-sh cx) full 0 plen (if (cx-index cx) nil rowid)))))
-                       (if (null item) (res/Err "sqlite: corrupt record")
-                         (leaf-loop cx s base hdr first (fx+ i 1) n stack seen2 (f acc item) build f (fx+ rows 1) cells
-                                    (fx+ bytes plen)))))))))))
-
-  ;; Visits cells i..n-1 of a leaf, then resumes the stack; stops early at the caller's row cap.
-  (def- (leaf-loop a b !e) ((cx Ctx) (s str) (base i64) (hdr i64) (first i64) (i i64) (n i64) (stack (list i64))
-                            (seen !i64-vec) (acc a) (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure))
-                            (f (fn (a b) a !e)) (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
-    (cond ((and (fx>= (cx-cap cx) 0) (fx>= rows (cx-cap cx))) (res/Ok acc))
-          ((fx>= i n) (walk cx stack seen acc build f rows cells bytes))
-          (t (let ((c (cell-offset (cx-usable cx) s hdr 8 first i)))
-               (if (fx< c 0) (res/Err "sqlite: corrupt cell pointer")
-                 (consume cx s base hdr first (fx+ base c) i n stack seen acc build f rows cells bytes))))))
-
-  ;; Emits cell i of an index interior page reached earlier in the walk.
-  (def- (emit-cell a b !e) ((cx Ctx) (pgno i64) (i i64) (stack (list i64)) (seen !i64-vec) (acc a)
-                            (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure)) (f (fn (a b) a !e))
-                            (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
-    (let* ((pg (cx-pg cx)) (base (h/page-base pg pgno)) (s (h/page-src pg pgno)))
-      (if (fx< base 0) (res/Err "sqlite: invalid page number")
-        (bind ((typ i64) (n i64) (hdr i64) (first i64) (status i64)) (page-info pg s pgno base t)
-          (let ((c (cell-offset (cx-usable cx) s hdr 12 first i)))
-            (if (or (fx< status 0) (fx< c 0)) (res/Err "sqlite: corrupt cell pointer")
-              (consume cx s base hdr first (fx+ (fx+ base c) 4) 0 0 stack seen acc build f rows cells bytes)))))))
-
-  ;; Opens page pgno: leaves stream their cells, interior pages push their children.
-  (def- (open-page a b !e) ((cx Ctx) (pgno i64) (d i64) (base i64) (stack (list i64)) (seen !i64-vec) (acc a)
-                            (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure)) (f (fn (a b) a !e))
-                            (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
-    (let* ((pg (cx-pg cx)) (s (h/page-src pg pgno)))
-      (bind ((typ i64) (n i64) (hdr i64) (first i64) (status i64)) (page-info pg s pgno base (cx-index cx))
-        (cond ((fx< status 0) (res/Err (page-error status)))
-              ((fx> (fx+ cells (fx+ n 1)) (cx-maxcells cx)) (res/Err "sqlite: cell limit exceeded"))
-              ((or (fx= typ 13) (fx= typ 10)) (leaf-loop cx s base hdr first 0 n stack seen acc build f rows (fx+ cells n) bytes))
-              (t (let ((next (push-kids cx s base pgno hdr first (fx- n 1) (fx+ d 1)
-                                        (cons (visit-entry (h/be32 s (fx+ hdr 8)) (fx+ d 1)) stack))))
-                   (if (null next) (res/Err "sqlite: corrupt cell pointer")
-                     (walk cx next seen acc build f rows (fx+ cells (fx+ n 1)) bytes))))))))
-
-  ;; Pops the next stack entry: a page to open (checked for range, depth and revisits) or an index
-  ;; interior cell to emit.
-  (def- (walk a b !e) ((cx Ctx) (stack (list i64)) (seen !i64-vec) (acc a)
+  ;; Unified strictly self-tail-recursive B-tree walker (O(1) stack on Wasm32 --wasm-no-tail-call):
+  ;; when cp >= 0, consumes the payload cell at cp in s and advances to leaf cell i+1;
+  ;; otherwise visits leaf cell i (< n) or pops the next stack entry (index interior cell or page to open).
+  (def- (walk a b !e) ((cx Ctx) (s str) (base i64) (hdr i64) (first i64) (cp i64) (i i64) (n i64)
+                       (stack (list i64)) (seen !i64-vec) (acc a)
                        (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure)) (f (fn (a b) a !e))
                        (rows i64) (cells i64) (bytes i64)) -> (res/Result a str) !e
-    (if (null stack) (res/Ok acc)
-      (let ((e (car stack)))
-        (if (fx< e 0)
-          (let ((k (fx- -1 e)))
-            (emit-cell cx (fxshr k 16) (fxand k 65535) (cdr stack) seen acc build f rows cells bytes))
-          (let* ((pgno (fxand e 4294967295)) (d (fxshr e 32)) (base (h/page-base (cx-pg cx) pgno))
-                 (sl (if (fx< base 0) 0 (h/page-slot (cx-pg cx) pgno))))
-            (cond ((fx< base 0) (res/Err (cat "sqlite: invalid page number " (str pgno))))
-                  ((fx> d (h/sqlitelimits-max-depth (h/pager-limits (cx-pg cx)))) (res/Err "sqlite: B-tree depth limit exceeded"))
-                  ((fx= (fxand (fxshr (i64-vec-ref seen (fxshr sl 5)) (fxand sl 31)) 1) 1)
-                   (res/Err "sqlite: B-tree page cycle"))
-                  (t (open-page cx pgno d base (cdr stack) (mark seen sl) acc build f rows cells bytes))))))))
+    (cond
+      ((fx>= cp 0)
+       (let* ((u (cx-usable cx)) (lim (fx+ base u)))
+         (bind ((rowid int) (plen i64) (lp i64) (lsz i64) (ovfl i64) (status i64))
+               (cell-geom u (cx-maxpay cx) s cp lim (not (cx-index cx)))
+           (cond ((fx< status 0) (res/Err (geom-error status)))
+                 ((fx>= rows (cx-maxrows cx)) (res/Err "sqlite: row limit exceeded"))
+                 ((fx> (fx+ bytes plen) (cx-maxbytes cx)) (res/Err "sqlite: byte limit exceeded"))
+                 ((fx= lsz plen)
+                  (let ((item (build (cx-dec cx) (cx-sh cx) s lp plen (if (cx-index cx) nil rowid))))
+                    (if (null item) (res/Err "sqlite: corrupt record")
+                      (walk cx s base hdr first -1 (fx+ i 1) n stack seen (f acc item) build f (fx+ rows 1) cells (fx+ bytes plen)))))
+                 ((overflow-over-limit? (cx-pg cx) plen lsz) (res/Err "sqlite: overflow page limit exceeded"))
+                 (t (let (((seen2 !i64-vec) (mark-chain (cx-pg cx) ovfl (overflow-count plen lsz u) seen)))
+                      (if (fx= (fxand (i64-vec-ref seen2 0) 1) 1) (res/Err "sqlite: corrupt overflow chain")
+                        (let* ((full (assemble (cx-pg cx) s lp lsz plen ovfl t))
+                               (item (if (null full) nil (build (cx-dec cx) (cx-sh cx) full 0 plen (if (cx-index cx) nil rowid)))))
+                          (if (null item) (res/Err "sqlite: corrupt record")
+                            (walk cx s base hdr first -1 (fx+ i 1) n stack seen2 (f acc item) build f
+                                  (fx+ rows 1) cells (fx+ bytes plen)))))))))))
+      ((and (fx>= (cx-cap cx) 0) (fx>= rows (cx-cap cx))) (res/Ok acc))
+      ((fx< i n)
+       (let ((c (cell-offset (cx-usable cx) s hdr 8 first i)))
+         (if (fx< c 0) (res/Err "sqlite: corrupt cell pointer")
+           (walk cx s base hdr first (fx+ base c) i n stack seen acc build f rows cells bytes))))
+      ((null stack) (res/Ok acc))
+      (t
+       (let ((e (car stack)))
+         (if (fx< e 0)
+           (let* ((k (fx- -1 e)) (pgno (fxshr k 16)) (ci (fxand k 65535))
+                  (pg (cx-pg cx)) (pb (h/page-base pg pgno)) (ps (h/page-src pg pgno)))
+             (if (fx< pb 0) (res/Err "sqlite: invalid page number")
+               (bind ((_typ i64) (_pn i64) (phdr i64) (pfirst i64) (status i64)) (page-info pg ps pgno pb t)
+                 (let ((c (cell-offset (cx-usable cx) ps phdr 12 pfirst ci)))
+                   (if (or (fx< status 0) (fx< c 0)) (res/Err "sqlite: corrupt cell pointer")
+                     (walk cx ps pb phdr pfirst (fx+ (fx+ pb c) 4) 0 0 (cdr stack) seen acc build f rows cells bytes))))))
+           (let* ((pgno (fxand e 4294967295)) (d (fxshr e 32)) (pg (cx-pg cx)) (pb (h/page-base pg pgno))
+                  (sl (if (fx< pb 0) 0 (h/page-slot pg pgno))))
+             (cond ((fx< pb 0) (res/Err (cat "sqlite: invalid page number " (str pgno))))
+                   ((fx> d (h/sqlitelimits-max-depth (h/pager-limits pg))) (res/Err "sqlite: B-tree depth limit exceeded"))
+                   ((fx= (fxand (fxshr (i64-vec-ref seen (fxshr sl 5)) (fxand sl 31)) 1) 1)
+                    (res/Err "sqlite: B-tree page cycle"))
+                   (t (let (((seen1 !i64-vec) (mark seen sl))
+                            (ps (h/page-src pg pgno)))
+                        (bind ((typ i64) (pn i64) (phdr i64) (pfirst i64) (status i64)) (page-info pg ps pgno pb (cx-index cx))
+                          (cond ((fx< status 0) (res/Err (page-error status)))
+                                ((fx> (fx+ cells (fx+ pn 1)) (cx-maxcells cx)) (res/Err "sqlite: cell limit exceeded"))
+                                ((or (fx= typ 13) (fx= typ 10))
+                                 (walk cx ps pb phdr pfirst -1 0 pn (cdr stack) seen1 acc build f rows (fx+ cells pn) bytes))
+                                (t (let ((next (push-kids cx ps pb pgno phdr pfirst (fx- pn 1) (fx+ d 1)
+                                                          (cons (visit-entry (h/be32 ps (fx+ phdr 8)) (fx+ d 1)) (cdr stack)))))
+                                     (if (null next) (res/Err "sqlite: corrupt cell pointer")
+                                       (walk cx "" 0 0 0 -1 0 0 next seen1 acc build f rows (fx+ cells (fx+ pn 1)) bytes)))))))))))))))
 
   ;; Folds f over items built by build for each entry of the B-tree rooted at root, in key order (rowid
   ;; order for tables, key order for indexes and WITHOUT ROWID tables), stopping after cap items when
@@ -277,7 +261,7 @@
   (def (fold-items a b !e) ((pg h/Pager) (root i64) (index bool) (sh r/Shape) (cap i64)
                             (build (fn (r/Dec r/Shape str i64 i64 (? int)) (? b) !pure)) (init a) (f (fn (a b) a !e)))
       -> (res/Result a str) !e
-    (walk (ctx-of pg sh index cap) (list (visit-entry root 1)) (new-bitmap pg) init build f 0 0 0))
+    (walk (ctx-of pg sh index cap) "" 0 0 0 -1 0 0 (list (visit-entry root 1)) (new-bitmap pg) init build f 0 0 0))
 
   ;; Decoded row of a cell payload (nil when the record is corrupt).
   (def- build-row ((dc r/Dec) (sh r/Shape) (s str) (p i64) (plen i64) (rid (? int))) -> (? r/SqliteRow)

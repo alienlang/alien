@@ -767,35 +767,73 @@
           t
           (qr-rank-deficient-p r-cols (fx+ j 1) n)))))
 
+  ;; Applies per-column scaling factors f[4*j..4*j+1] and RHS inverse factors (bi1, bi2) to solved vector xs in place.
+  (def- qr-solve-unscale-x ((xs !f64-vec) (f f64-vec) (bi1 f64) (bi2 f64) (j i64) (n i64)) -> f64-vec
+    (if (fx>= j n)
+      xs
+      (let* ((o (fx* 4 j))
+             (d1 (f64-vec-ref f o))
+             (d2 (f64-vec-ref f (fx+ o 1)))
+             (p1 (f64* d1 bi1))
+             (p2 (f64* d2 bi2))
+             (v (f64-vec-ref xs j))
+             (xv (if (and (lc/f64-finite-p p1) (lc/f64-finite-p p2) (not (f64= p1 0.0)) (not (f64= p2 0.0)))
+                   (f64* (f64* v p1) p2)
+                   (f64* (f64* (f64* (f64* v d1) bi1) d2) bi2))))
+        (qr-solve-unscale-x (f64-vec-set xs j xv) f bi1 bi2 (fx+ j 1) n))))
+
+  ;; Solves validated full-column-rank QR least-squares on (maybe column-scaled) matrix a with optional column factors f.
+  (def- qr-solve-core ((a lc/Matrix) (b f64-vec) (f (? f64-vec))) -> (res/Result f64-vec str)
+    (match (qr-raw a)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok raw)
+       (let ((m (qrraw-m raw))
+             (n (qrraw-n raw)))
+         (cond
+           ((not (fx= (f64-vec-len b) m)) (res/Err "linalg: qr-solve RHS length does not match row count"))
+           ((fx< m n) (res/Err "linalg: qr-solve requires rows >= cols"))
+           ((fx= n 0) (res/Ok (f64-vec-make 0 0.0)))
+           ((qr-rank-deficient-p (qrraw-r-cols raw) 0 n)
+            (res/Err "linalg: matrix is rank-deficient in qr-solve"))
+           (t
+            (let* ((bmax (lc/vec-max-abs b 0 m 0.0))
+                   (bsf (lc/pow2-scale-factors bmax))
+                   (bs (lc/scale-f64-vec-2step b (at bsf 0) (at bsf 1)))
+                   ((qb !f64-vec) (qr-apply-reflectors (lc/copy-f64-into bs 0 (f64-vec-make m 0.0) 0 0 m)
+                                    (qrraw-v-cols raw) (qrraw-taus raw) 0 n))
+                   ((y !f64-vec) (lc/copy-f64-into qb 0 (f64-vec-make n 0.0) 0 0 n))
+                   (xs (lu-bwd-loop y (qrraw-r-cols raw) (fx- n 1)))
+                   (x (if (null f)
+                        (lc/scale-f64-vec-2step xs (at bsf 2) (at bsf 3))
+                        (qr-solve-unscale-x (lc/copy-f64-into xs 0 (f64-vec-make n 0.0) 0 0 n)
+                          f (at bsf 2) (at bsf 3) 0 n))))
+              (if (lc/f64-vec-all-finite-p x)
+                (res/Ok x)
+                (res/Err "linalg: numeric overflow in qr-solve")))))))))
+
   ;; Solves full-column-rank linear least-squares min ||A*x - b||_2 via Householder QR (m >= n).
-  ;; Uses per-column scaling for rank check (handles column-scaled matrices) and extreme-scale b prescaling.
+  ;; Applies exact power-of-two per-column prescaling (matching qr) when columns leave [1e-60, 1e60], plus b prescaling.
   (def qr-solve ((a lc/Matrix) (b f64-vec)) -> (res/Result f64-vec str)
     (cond
       ((not (lc/f64-vec-all-finite-p b)) (res/Err "linalg: RHS vector contains non-finite values"))
       (t
-       (match (qr-raw a)
+       (match (lc/mat-validate a)
          ((res/Err msg) (res/Err msg))
-         ((res/Ok raw)
-          (let ((m (qrraw-m raw))
-                (n (qrraw-n raw)))
+         ((res/Ok count)
+          (let* ((rows (lc/matrix-rows a))
+                 (cols (lc/matrix-cols a))
+                 (data (lc/matrix-data a)))
             (cond
-              ((not (fx= (f64-vec-len b) m)) (res/Err "linalg: qr-solve RHS length does not match row count"))
-              ((fx< m n) (res/Err "linalg: qr-solve requires rows >= cols"))
-              ((fx= n 0) (res/Ok (f64-vec-make 0 0.0)))
-              ((qr-rank-deficient-p (qrraw-r-cols raw) 0 n)
-               (res/Err "linalg: matrix is rank-deficient in qr-solve"))
+              ((not (fx= (f64-vec-len b) rows)) (res/Err "linalg: qr-solve RHS length does not match row count"))
+              ((fx< rows cols) (res/Err "linalg: qr-solve requires rows >= cols"))
+              ((fx= cols 0) (res/Ok (f64-vec-make 0 0.0)))
               (t
-               (let* ((bmax (lc/vec-max-abs b 0 m 0.0))
-                      (bsf (lc/pow2-scale-factors bmax))
-                      (bs (lc/scale-f64-vec-2step b (at bsf 0) (at bsf 1)))
-                      ((qb !f64-vec) (qr-apply-reflectors (lc/copy-f64-into bs 0 (f64-vec-make m 0.0) 0 0 m)
-                                       (qrraw-v-cols raw) (qrraw-taus raw) 0 n))
-                      ((y !f64-vec) (lc/copy-f64-into qb 0 (f64-vec-make n 0.0) 0 0 n))
-                      (xs (lu-bwd-loop y (qrraw-r-cols raw) (fx- n 1)))
-                      (x (lc/scale-f64-vec-2step xs (at bsf 2) (at bsf 3))))
-                 (if (lc/f64-vec-all-finite-p x)
-                   (res/Ok x)
-                   (res/Err "linalg: numeric overflow in qr-solve")))))))))))
+               (let ((peaks (col-peaks data (f64-vec-make cols 0.0) 0 0 cols)))
+                 (if (peaks-in-range? peaks 0 cols)
+                   (qr-solve-core a b nil)
+                   (let* ((f (col-factors peaks (f64-vec-make (fx* 4 cols) 1.0) 0))
+                          (scaled (lc/make-matrix rows cols (col-scale data f (f64-vec-make count 0.0) 0 0 cols 0))))
+                     (qr-solve-core scaled b f))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Symmetric Eigendecomposition (Affine !vec + AVX2+FMA3 Tridiagonal + Implicit QL)
@@ -1023,6 +1061,30 @@
       (col-cos-scaled wp np wq nq (fx+ i 1) n
         (f64+ acc (f64* (f64/ (f64-vec-ref wp i) np) (f64/ (f64-vec-ref wq i) nq))))))
 
+  ;; Computes overflow-free Jacobi tangent t from exact column norms (uses asymptotic t = +/-cpq * r when r < 1e-16).
+  (def- jacobi-scaled-t ((wp f64-vec) (wq f64-vec) (m i64)) -> f64
+    (let ((np (col-norm2 wp))
+          (nq (col-norm2 wq)))
+      (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
+        (f64/ 0.0 0.0)
+        (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
+          (cond
+            ((not (f64> (fabs cpq) 1.0e-15)) (f64/ 0.0 0.0))
+            ((not (f64< np nq))
+             (let ((r (f64/ nq np)))
+               (if (f64< r 1.0e-16)
+                 (f64- 0.0 (f64* cpq r))
+                 (let* ((tau (f64/ (f64- r (f64/ 1.0 r)) (f64* 2.0 cpq)))
+                        (h (lc/f64-hypot 1.0 tau)))
+                   (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau)))))))
+            (t
+             (let ((r (f64/ np nq)))
+               (if (f64< r 1.0e-16)
+                 (f64* cpq r)
+                 (let* ((tau (f64/ (f64- (f64/ 1.0 r) r) (f64* 2.0 cpq)))
+                        (h (lc/f64-hypot 1.0 tau)))
+                   (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau))))))))))))
+
   ;; Pure self-tail-recursive one-sided Jacobi SVD sweep loop (q < 0 starts column p; O(1) Wasm32 stack).
   (def- jacobi-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
                      (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
@@ -1042,25 +1104,21 @@
        (let* ((wq (vec-ref w-cols q))
               (aqq (f64-vec-dot wq wq))
               (use-raw (and (f64> app 1.0e-280) (f64> aqq 1.0e-280)))
-              (tau
+              (tval
                 (if use-raw
                   (let* ((apq (f64-vec-dot wp wq))
                          (thresh (f64* 1.0e-15 (f64* (f64sqrt app) (f64sqrt aqq)))))
                     (if (or (f64= apq 0.0) (not (f64> (fabs apq) thresh)))
                       (f64/ 0.0 0.0)
-                      (f64/ (f64- aqq app) (f64* 2.0 apq))))
-                  (let ((np (col-norm2 wp)) (nq (col-norm2 wq)))
-                    (if (or (not (f64> np 0.0)) (not (f64> nq 0.0)))
-                      (f64/ 0.0 0.0)
-                      (let ((cpq (col-cos-scaled wp np wq nq 0 m 0.0)))
-                        (if (not (f64> (fabs cpq) 1.0e-15))
-                          (f64/ 0.0 0.0)
-                          (f64/ (f64- (f64/ nq np) (f64/ np nq)) (f64* 2.0 cpq)))))))))
-         (if (not (f64= tau tau))
+                      (let ((tau (f64/ (f64- aqq app) (f64* 2.0 apq))))
+                        (if (lc/f64-finite-p tau)
+                          (let ((r (lc/f64-hypot 1.0 tau)))
+                            (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
+                          (jacobi-scaled-t wp wq m)))))
+                  (jacobi-scaled-t wp wq m))))
+         (if (or (not (lc/f64-finite-p tval)) (f64= tval 0.0))
            (jacobi-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
-           (let* ((r (lc/f64-hypot 1.0 tau))
-                  (tval (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau r)) (f64/ -1.0 (f64- r tau))))
-                  (c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
+           (let* ((c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
                   (s (f64* c tval))
                   (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
                   (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))

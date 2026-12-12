@@ -1099,6 +1099,23 @@
                  (if (and (fx< p1 end) (fx= (byte s p1) 125)) (fx+ p1 1) (oa-skip-obj s p1 end (fx+ d 1))))))
         (else -1))))
 
+  ;; Advances past ',' (returns next-pos >= 0) or '}' (returns -2 - next-pos <= -2) after one object member, or -1 on error.
+  (def- oa-after-member ((s str) (pos i64) (end i64)) -> i64
+    (let ((q (skip-ws s pos end)))
+      (cond
+        ((fx>= q end) -1)
+        ((fx= (byte s q) 44) (fx+ q 1))
+        ((fx= (byte s q) 125) (fx- -2 (fx+ q 1)))
+        (t -1))))
+
+  ;; Self-tail-recursive step after one delta member in oa-scan-delta (keeps O(1) Wasm32 stack without mutual recursion).
+  (defmacro oa-delta-step (pos1 fl1 cs1 ce1 cesc1)
+    `(let ((nx# (oa-after-member s ,pos1 end)))
+       (cond
+         ((fx>= nx# 0) (oa-scan-delta s nx# end ,fl1 ,cs1 ,ce1 ,cesc1))
+         ((fx<= nx# -2) (values (fx- -2 nx#) ,cs1 ,ce1 ,cesc1))
+         (t (values -1 -1 -1 nil)))))
+
   ;; Scans a delta object at depth 4, returning (values next-pos cstart cend has-esc); falls back (-1) on tool_calls or error.
   (def- oa-scan-delta ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64) (cesc bool)) -> (values i64 i64 i64 bool)
     (let ((p (skip-ws s i end)))
@@ -1120,12 +1137,12 @@
                      (cond
                        ((not (fx= (fxand flags 1) 0)) (values -1 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-delta-next s (fx+ vp 4) end (fxor flags 1) cs ce cesc))
+                        (oa-delta-step (fx+ vp 4) (fxor flags 1) cs ce cesc))
                        ((and (fx< vp end) (fx= (byte s vp) 34))
                         (bind ((nx i64) (esc bool)) (oa-scan-str s (fx+ vp 1) end nil)
                           (if (fx< nx 0)
                             (values -1 -1 -1 nil)
-                            (oa-delta-next s nx end (fxor flags 1) (fx+ vp 1) (fx- nx 1) esc))))
+                            (oa-delta-step nx (fxor flags 1) (fx+ vp 1) (fx- nx 1) esc))))
                        (t (values -1 -1 -1 nil))))
                     ((and (fx= klen 10)
                           (fx= (bytes-u32-at s ks) 1819242356)
@@ -1134,19 +1151,18 @@
                      (if (or (not (fx= (fxand flags 2) 0))
                              (not (and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))))
                        (values -1 -1 -1 nil)
-                       (oa-delta-next s (fx+ vp 4) end (fxor flags 2) cs ce cesc)))
+                       (oa-delta-step (fx+ vp 4) (fxor flags 2) cs ce cesc)))
                     (t
                      (let ((nx (oa-skip-val s vp end 4)))
-                       (if (fx< nx 0) (values -1 -1 -1 nil) (oa-delta-next s nx end flags cs ce cesc)))))))))))))
+                       (if (fx< nx 0) (values -1 -1 -1 nil) (oa-delta-step nx flags cs ce cesc)))))))))))))
 
-  ;; Advances past ',' or '}' after one delta member.
-  (def- oa-delta-next ((s str) (pos i64) (end i64) (flags i64) (cs i64) (ce i64) (cesc bool)) -> (values i64 i64 i64 bool)
-    (let ((q (skip-ws s pos end)))
-      (cond
-        ((fx>= q end) (values -1 -1 -1 nil))
-        ((fx= (byte s q) 125) (values (fx+ q 1) cs ce cesc))
-        ((fx= (byte s q) 44) (oa-scan-delta s (fx+ q 1) end flags cs ce cesc))
-        (t (values -1 -1 -1 nil)))))
+  ;; Self-tail-recursive step after one choice member in oa-scan-choice (keeps O(1) Wasm32 stack).
+  (defmacro oa-choice-step (pos1 fl1 cidx1 cs1 ce1 cesc1)
+    `(let ((nx# (oa-after-member s ,pos1 end)))
+       (cond
+         ((fx>= nx# 0) (oa-scan-choice s nx# end ,fl1 ,cidx1 ,cs1 ,ce1 ,cesc1))
+         ((fx<= nx# -2) (values (fx- -2 nx#) ,cidx1 ,cs1 ,ce1 ,cesc1))
+         (t (values -1 0 -1 -1 nil)))))
 
   ;; Scans a single choice object at depth 3, returning (values next-pos cidx cstart cend has-esc) or next-pos=-1.
   (def- oa-scan-choice ((s str) (i i64) (end i64) (flags i64) (cidx i64) (cs i64) (ce i64) (cesc bool)) -> (values i64 i64 i64 i64 bool)
@@ -1169,15 +1185,15 @@
                      (cond
                        ((not (fx= (fxand flags 4) 0)) (values -1 0 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-choice-next s (fx+ vp 4) end (fxor flags 4) cidx cs ce cesc))
+                        (oa-choice-step (fx+ vp 4) (fxor flags 4) cidx cs ce cesc))
                        ((and (fx< vp end) (fx= (byte s vp) 123))
                         (let ((p1 (skip-ws s (fx+ vp 1) end)))
                           (if (and (fx< p1 end) (fx= (byte s p1) 125))
-                            (oa-choice-next s (fx+ p1 1) end (fxor flags 4) cidx cs ce cesc)
+                            (oa-choice-step (fx+ p1 1) (fxor flags 4) cidx cs ce cesc)
                             (bind ((dn i64) (dcs i64) (dce i64) (desc bool)) (oa-scan-delta s p1 end 0 -1 -1 nil)
                               (if (fx< dn 0)
                                 (values -1 0 -1 -1 nil)
-                                (oa-choice-next s dn end (fxor flags 4) cidx dcs dce desc))))))
+                                (oa-choice-step dn (fxor flags 4) cidx dcs dce desc))))))
                        (t (values -1 0 -1 -1 nil))))
                     ((and (fx= klen 13)
                           (fx= (bytes-u32-at s ks) 1768843622)
@@ -1187,10 +1203,10 @@
                      (cond
                        ((not (fx= (fxand flags 2) 0)) (values -1 0 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-choice-next s (fx+ vp 4) end (fxor flags 2) cidx cs ce cesc))
+                        (oa-choice-step (fx+ vp 4) (fxor flags 2) cidx cs ce cesc))
                        ((and (fx< vp end) (fx= (byte s vp) 34))
                         (bind ((nx i64) (_e bool)) (oa-scan-str s (fx+ vp 1) end nil)
-                          (if (fx< nx 0) (values -1 0 -1 -1 nil) (oa-choice-next s nx end (fxor flags 2) cidx cs ce cesc))))
+                          (if (fx< nx 0) (values -1 0 -1 -1 nil) (oa-choice-step nx (fxor flags 2) cidx cs ce cesc))))
                        (t (values -1 0 -1 -1 nil))))
                     ((and (fx= klen 5)
                           (fx= (bytes-u32-at s ks) 1701080681)
@@ -1198,14 +1214,14 @@
                      (cond
                        ((not (fx= (fxand flags 1) 0)) (values -1 0 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-choice-next s (fx+ vp 4) end (fxor flags 1) 0 cs ce cesc))
+                        (oa-choice-step (fx+ vp 4) (fxor flags 1) 0 cs ce cesc))
                        ((and (fx< vp end) (fx= (byte s vp) 48))
                         (let ((q0 (fx+ vp 1)))
                           (if (and (fx< q0 end)
                                    (let ((nb (byte s q0)))
                                      (or (and (fx>= nb 48) (fx<= nb 57)) (fx= nb 46) (fx= nb 101) (fx= nb 69))))
                             (values -1 0 -1 -1 nil)
-                            (oa-choice-next s q0 end (fxor flags 1) 0 cs ce cesc))))
+                            (oa-choice-step q0 (fxor flags 1) 0 cs ce cesc))))
                        ((and (fx< vp end) (let ((b (byte s vp))) (and (fx>= b 49) (fx<= b 57))))
                         (let* ((lim (fx+ vp 18))
                                (le (if (fx< lim end) lim end))
@@ -1213,21 +1229,20 @@
                           (if (or (fx< q0 0)
                                   (and (fx< q0 end) (let ((nb (byte s q0))) (or (fx= nb 46) (fx= nb 101) (fx= nb 69)))))
                             (values -1 0 -1 -1 nil)
-                            (oa-choice-next s q0 end (fxor flags 1) 1 cs ce cesc))))
+                            (oa-choice-step q0 (fxor flags 1) 1 cs ce cesc))))
                        (t (values -1 0 -1 -1 nil))))
                     (t
                      (let ((nx (oa-skip-val s vp end 3)))
-                       (if (fx< nx 0) (values -1 0 -1 -1 nil) (oa-choice-next s nx end flags cidx cs ce cesc)))))))))))))
+                       (if (fx< nx 0) (values -1 0 -1 -1 nil) (oa-choice-step nx flags cidx cs ce cesc)))))))))))))
 
-  ;; Advances past ',' or '}' after one choice member.
-  (def- oa-choice-next ((s str) (pos i64) (end i64) (flags i64) (cidx i64) (cs i64) (ce i64) (cesc bool))
-    -> (values i64 i64 i64 i64 bool)
-    (let ((q (skip-ws s pos end)))
-      (cond
-        ((fx>= q end) (values -1 0 -1 -1 nil))
-        ((fx= (byte s q) 125) (values (fx+ q 1) cidx cs ce cesc))
-        ((fx= (byte s q) 44) (oa-scan-choice s (fx+ q 1) end flags cidx cs ce cesc))
-        (t (values -1 0 -1 -1 nil)))))
+  ;; Self-tail-recursive step after one top-level member in oa-scan-top (verifies EOF after '}').
+  (defmacro oa-top-step (pos1 fl1 cs1 ce1 cesc1)
+    `(let ((nx# (oa-after-member s ,pos1 end)))
+       (cond
+         ((fx>= nx# 0) (oa-scan-top s nx# end ,fl1 ,cs1 ,ce1 ,cesc1))
+         ((and (fx<= nx# -2) (fx= (skip-ws s (fx- -2 nx#) end) end))
+          (values (if (fx>= ,cs1 0) 2 1) ,cs1 ,ce1 ,cesc1))
+         (t (values 0 -1 -1 nil)))))
 
   ;; Scans top-level members of an OpenAI chunk object, returning (values status cstart cend has-esc).
   ;; status: 0 = fallback to json/parse-range, 1 = valid with no choice-0 content, 2 = valid with choice-0 content slice.
@@ -1251,18 +1266,18 @@
                      (cond
                        ((not (fx= (fxand flags 1) 0)) (values 0 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-top-next s (fx+ vp 4) end (fxor flags 1) cs ce cesc))
+                        (oa-top-step (fx+ vp 4) (fxor flags 1) cs ce cesc))
                        ((and (fx< vp end) (fx= (byte s vp) 91))
                         (let ((p1 (skip-ws s (fx+ vp 1) end)))
                           (cond
                             ((fx>= p1 end) (values 0 -1 -1 nil))
-                            ((fx= (byte s p1) 93) (oa-top-next s (fx+ p1 1) end (fxor flags 1) cs ce cesc))
+                            ((fx= (byte s p1) 93) (oa-top-step (fx+ p1 1) (fxor flags 1) cs ce cesc))
                             ((fx= (byte s p1) 123)
                              (let ((c1 (skip-ws s (fx+ p1 1) end)))
                                (if (and (fx< c1 end) (fx= (byte s c1) 125))
                                  (let ((a1 (skip-ws s (fx+ c1 1) end)))
                                    (if (and (fx< a1 end) (fx= (byte s a1) 93))
-                                     (oa-top-next s (fx+ a1 1) end (fxor flags 1) cs ce cesc)
+                                     (oa-top-step (fx+ a1 1) (fxor flags 1) cs ce cesc)
                                      (values 0 -1 -1 nil)))
                                  (bind ((cn i64) (cidx i64) (dcs i64) (dce i64) (desc bool))
                                        (oa-scan-choice s c1 end 0 0 -1 -1 nil)
@@ -1271,8 +1286,8 @@
                                      (let ((a1 (skip-ws s cn end)))
                                        (if (and (fx< a1 end) (fx= (byte s a1) 93))
                                          (if (fx= cidx 0)
-                                           (oa-top-next s (fx+ a1 1) end (fxor flags 1) dcs dce desc)
-                                           (oa-top-next s (fx+ a1 1) end (fxor flags 1) cs ce cesc))
+                                           (oa-top-step (fx+ a1 1) (fxor flags 1) dcs dce desc)
+                                           (oa-top-step (fx+ a1 1) (fxor flags 1) cs ce cesc))
                                          (values 0 -1 -1 nil))))))))
                             (t (values 0 -1 -1 nil)))))
                        (t (values 0 -1 -1 nil))))
@@ -1282,25 +1297,13 @@
                      (cond
                        ((not (fx= (fxand flags 2) 0)) (values 0 -1 -1 nil))
                        ((and (fx<= (fx+ vp 4) end) (fx= (bytes-u32-at s vp) 1819047278))
-                        (oa-top-next s (fx+ vp 4) end (fxor flags 2) cs ce cesc))
+                        (oa-top-step (fx+ vp 4) (fxor flags 2) cs ce cesc))
                        ((and (fx<= (fx+ vp 5) end) (fx= (bytes-u32-at s vp) 1936482662) (fx= (byte s (fx+ vp 4)) 101))
-                        (oa-top-next s (fx+ vp 5) end (fxor flags 2) cs ce cesc))
+                        (oa-top-step (fx+ vp 5) (fxor flags 2) cs ce cesc))
                        (t (values 0 -1 -1 nil))))
                     (t
                      (let ((nx (oa-skip-val s vp end 1)))
-                       (if (fx< nx 0) (values 0 -1 -1 nil) (oa-top-next s nx end flags cs ce cesc)))))))))))))
-
-  ;; Advances past ',' or '}' at top level and verifies EOF after '}'.
-  (def- oa-top-next ((s str) (pos i64) (end i64) (flags i64) (cs i64) (ce i64) (cesc bool)) -> (values i64 i64 i64 bool)
-    (let ((q (skip-ws s pos end)))
-      (cond
-        ((fx>= q end) (values 0 -1 -1 nil))
-        ((fx= (byte s q) 125)
-         (if (fx= (skip-ws s (fx+ q 1) end) end)
-           (values (if (fx>= cs 0) 2 1) cs ce cesc)
-           (values 0 -1 -1 nil)))
-        ((fx= (byte s q) 44) (oa-scan-top s (fx+ q 1) end flags cs ce cesc))
-        (t (values 0 -1 -1 nil)))))
+                       (if (fx< nx 0) (values 0 -1 -1 nil) (oa-top-step nx flags cs ce cesc)))))))))))))
 
   ;; Entry point for zero-allocation OpenAI chunk scanning over s[pos..end).
   (def- oa-fast-chunk ((s str) (pos i64) (end i64)) -> (values i64 i64 i64 bool)
@@ -1382,28 +1385,42 @@
                       (values t "" tc-map "")
                       (stream-apply-choices cv 0 (len cv) nil tc-map))))))))))))
 
-  ;; Dispatches one OpenAI SSE data slice into content-sb and tc-map, then continues parse-openai-scan.
-  (def- (stream-dispatch v r) ((s str) (next-pos i64) (n i64) (lf i64) (cr i64)
-                               (ds str) (d0 i64) (d1 i64) (data-sb !strbuf)
-                               (content-sb !strbuf) (tc-map (map i64 (SseMap v)))) -> (pair bool r)
+  ;; Evaluates one OpenAI SSE data slice ds[d0..d1) without calling back into parse-openai-scan.
+  ;; Returns (values tag cs ce cesc added next-tc emsg): tag 0=[DONE], 1=empty, 2=fast-slice, 3=slow-added, -1=err.
+  (def- (stream-eval-data v) ((ds str) (d0 i64) (d1 i64) (tc-map (map i64 (SseMap v))))
+    -> (values i64 i64 i64 bool str (map i64 (SseMap v)) str)
     (if (and (not (and (fx< d0 d1) (fx= (byte ds d0) 123))) (done-range-p ds d0 d1))
-      (cons t (sse-node (list (sse-node (strbuf-to-str content-sb))
-                              (sse-node (finalize-tool-calls-loop tc-map (sort-int-keys (map-keys tc-map)) nil)))))
+      (values 0 0 0 nil "" tc-map "")
       (bind ((st i64) (cs i64) (ce i64) (cesc bool)) (oa-fast-chunk ds d0 d1)
         (cond
-          ((fx= st 1) (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb content-sb tc-map))
-          ((fx= st 2)
-           (let (((csb1 !strbuf) (cond
-                                   ((fx>= cs ce) content-sb)
-                                   (cesc (push-unescaped-into! content-sb ds cs ce))
-                                   (t (strbuf-push-slice! content-sb ds cs ce)))))
-             (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb csb1 tc-map)))
+          ((fx= st 1) (values 1 0 0 nil "" tc-map ""))
+          ((fx= st 2) (values 2 cs ce cesc "" tc-map ""))
           (t
            (bind ((ok bool) (added str) (tc1 (map i64 (SseMap v))) (emsg str)) (stream-handle-slow ds d0 d1 tc-map)
              (if (not ok)
-               (cons nil (sse-node emsg))
-               (let (((csb1 !strbuf) (if (fx> (len added) 0) (strbuf-push-str! content-sb added) content-sb)))
-                 (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb csb1 tc1)))))))))
+               (values -1 0 0 nil "" tc-map emsg)
+               (values 3 0 0 nil added tc1 ""))))))))
+
+  ;; Inline dispatch macro for parse-openai-scan so the outer scan loop stays strictly self-tail-recursive (O(1) Wasm32 stack).
+  (defmacro scan-dispatch-step (ds-e d0-e d1-e dsb-e)
+    `(let ((ds# ,ds-e) (d0# ,d0-e) (d1# ,d1-e))
+       (bind ((tag# i64) (cs# i64) (ce# i64) (cesc# bool) (added# str) (tc1# (map i64 (SseMap v))) (emsg# str))
+             (stream-eval-data ds# d0# d1# tc-map)
+         (cond
+           ((fx= tag# 0)
+            (cons t (sse-node (list (sse-node (strbuf-to-str content-sb))
+                                    (sse-node (finalize-tool-calls-loop tc1# (sort-int-keys (map-keys tc1#)) nil))))))
+           ((fx< tag# 0) (cons nil (sse-node emsg#)))
+           ((fx= tag# 1) (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e content-sb tc1#))
+           ((fx= tag# 2)
+            (let (((csb1# !strbuf) (cond
+                                     ((fx>= cs# ce#) content-sb)
+                                     (cesc# (push-unescaped-into! content-sb ds# cs# ce#))
+                                     (t (strbuf-push-slice! content-sb ds# cs# ce#)))))
+              (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e csb1# tc1#)))
+           (t
+            (let (((csb1# !strbuf) (if (fx> (len added#) 0) (strbuf-push-str! content-sb added#) content-sb)))
+              (parse-openai-scan s next-pos n lf cr 0 0 0 ,dsb-e csb1# tc1#)))))))
 
   ;; Fused O(N) SSE + OpenAI stream loop: skips event maps, event:/id:/retry: allocations, and single-line data copies.
   (def- (parse-openai-scan v r) ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
@@ -1422,11 +1439,11 @@
               ((fx= eol pos)
                (cond
                  ((fx= lines 0) (parse-openai-scan s next-pos n lf cr 0 0 0 data-sb content-sb tc-map))
-                 ((fx= lines 1) (stream-dispatch s next-pos n lf cr s d0 d1 data-sb content-sb tc-map))
+                 ((fx= lines 1) (scan-dispatch-step s d0 d1 data-sb))
                  (t
                   (let* ((multi (if (fx> (strbuf-len data-sb) (max-str-bytes)) (str-limit-error) (strbuf-to-str data-sb)))
                          ((cleared !strbuf) (strbuf-clear! data-sb)))
-                    (stream-dispatch s next-pos n lf cr multi 0 (len multi) cleared content-sb tc-map)))))
+                    (scan-dispatch-step multi 0 (len multi) cleared)))))
               ((and (fx<= (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
                (let ((end (fx+ pos 4)))
                  (cond

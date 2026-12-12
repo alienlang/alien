@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -911,10 +911,20 @@ function xaAirOptLicmCandOp(ins, dsts, dty, op, cx, sel, prefixOk) {
       : null
   );
   const vlP = (
-    (!(al_truthy(al_vec_ref(cx, 11n))))
+    al_equal(op, "l.load")
       ? (
-        al_equal(op, "l.load")
-          ? (al_equal(dty, "i64") ? xaAirOptLicmVecLenArgsP(args, al_vec_ref(cx, 3n)) : null)
+        al_equal(dty, "i64")
+          ? (
+            al_truthy(xaAirOptLicmVecLenArgsP(args, al_vec_ref(cx, 3n)))
+              ? (
+                al_bool((!(al_truthy(al_vec_ref(cx, 11n))))) ||
+                (
+                  al_bool((xaListLen(args) === 3n)) &&
+                  (al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) && al_equal(xaAirVOpArg1(nth(2n, args)), 6n))
+                )
+              )
+              : null
+          )
           : null
       )
       : null
@@ -2058,59 +2068,33 @@ function xaAirOptLicmSmallP(bids, bm, nb, ni) {
   }
 }
 
-/** The moved list without its optional instructions and every later instruction reading a dropped value. */
+/** The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents. */
 function xaAirOptLicmDropOpt(us, opt, dropped, acc) {
   if ((us === null)) {
     return reverse(acc);
   } else {
     const ins = head(us);
     const dn = nth(0n, head(xaAirInstDsts(ins)));
-    const drop = (opt.has(dn) ? true : xaAirOptLicmUsesDroppedP(ins, dropped));
-    return xaAirOptLicmDropOpt(tail(us), opt, (al_truthy(drop) ? mapPut(dropped, dn, true) : dropped), (al_truthy(drop) ? acc : cons(ins, acc)));
-  }
-}
-
-/**
- * True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
- * like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
- */
-// local
-/** @param {bigint} acc @returns {bigint} */
-function xaAirOptLicmCntOptDconst(us, opt, acc) {
-  if ((us === null)) {
-    return acc;
-  } else {
-    const ins = head(us);
-    const ds = xaAirInstDsts(ins);
-    const dn = (pairp(ds) ? nth(0n, head(ds)) : null);
-    return xaAirOptLicmCntOptDconst(tail(us), opt, (
-      ((!(dn === null)) && opt.has(dn) && al_truthy(xaAirOptLicmDconstP(ins)))
-        ? al_wrap((acc + 1n))
-        : acc
-    ));
-  }
-}
-
-/** Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs. */
-// local
-function xaAirOptLicmDropOptDconst(us, opt, dropped, acc) {
-  if ((us === null)) {
-    return reverse(acc);
-  } else {
-    const ins = head(us);
-    const dn = nth(0n, head(xaAirInstDsts(ins)));
-    const drop = al_or(
-      (opt.has(dn) ? xaAirOptLicmDconstP(ins) : null),
-      () => xaAirOptLicmUsesDroppedP(ins, dropped)
+    const slenP = (
+      al_equal(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.load")
+        ? (() => {
+          const as = xaAirInstArgs(ins);
+          return (
+            al_bool((xaListLen(as) === 3n)) &&
+            (al_eq(xaAirVOpTag(nth(2n, as)), sym("imm-i")) && al_equal(xaAirVOpArg1(nth(2n, as)), 6n))
+          );
+        })()
+        : null
     );
-    return xaAirOptLicmDropOptDconst(tail(us), opt, (al_truthy(drop) ? mapPut(dropped, dn, true) : dropped), (al_truthy(drop) ? acc : cons(ins, acc)));
+    const drop = ((opt.has(dn) && (!al_truthy(slenP))) ? true : xaAirOptLicmUsesDroppedP(ins, dropped));
+    return xaAirOptLicmDropOpt(tail(us), opt, (al_truthy(drop) ? mapPut(dropped, dn, true) : dropped), (al_truthy(drop) ? acc : cons(ins, acc)));
   }
 }
 
 /** Measuring half of xa-air-opt-licm-budget for a small loop. */
 function xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx) {
   const us0 = (
-    (al_truthy(al_vec_ref(cx, 5n)) && (xaAirOptLicmCntOptDconst(us, opt, 0n) > 2n))
+    (al_truthy(al_vec_ref(cx, 5n)) && (xaAirOptLicmCntOptDconst(us, opt, new Map()) > 2n))
       ? xaAirOptLicmDropOptDconst(us, opt, new Map(), null)
       : us
   );

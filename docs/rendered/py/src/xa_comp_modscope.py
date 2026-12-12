@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 17 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 17 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1269,7 +1269,7 @@ def xa_obj_fs_x64_ret_err(ret_ty, on_err, acc):
     if al_equal(ret_ty, "void"):
         return cons([21], acc)
     elif (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32")):
-        return cons([21], cons([85, 0, 0], acc))
+        return cons([21], cons([168, 0, 0], acc))
     elif al_num_eq(v, 0):
         return cons([21], cons([27, 0, 0], acc))
     else:
@@ -1401,40 +1401,39 @@ def xa_obj_fs_air_blks_callees(blks, b, nb, fn_lbl_map, vt, req_fix, acc):
         targs = (None if (tm is None) else xa_air_term_args(tm))
         if (head(ir) is None):
             return cons(None, None)
-        else:
-            if (al_equal(top, "ret") and pairp(targs) and (tail(targs) is None)):
-                rv = head(targs)
-                rv_ok = (
-                    True
-                    if (req_fix is None)
-                    else al_or(
-                        (
-                            xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv))
-                            if al_eq(xa_air_v_op_tag(rv), sym("imm-i"))
-                            else None
-                        ),
-                        lambda: (
-                            xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix")
-                            if al_eq(xa_air_v_op_tag(rv), sym("var"))
-                            else None
-                        )
+        elif (al_equal(top, "ret") and pairp(targs) and (tail(targs) is None)):
+            rv = head(targs)
+            rv_ok = (
+                True
+                if (req_fix is None)
+                else al_or(
+                    (
+                        xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv))
+                        if al_eq(xa_air_v_op_tag(rv), sym("imm-i"))
+                        else None
+                    ),
+                    lambda: (
+                        xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix")
+                        if al_eq(xa_air_v_op_tag(rv), sym("var"))
+                        else None
                     )
                 )
-                if al_truthy(rv_ok):
-                    return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
-                else:
-                    return cons(None, None)
-            elif (al_equal(top, "jump") or al_equal(top, "br")):
+            )
+            if al_truthy(rv_ok):
                 return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
-            elif (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")):
-                cnm = xa_air_v_callee_name(targs)
-                clbl = (xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) if stringp(cnm) else None)
-                if stringp(clbl):
-                    return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, cons(cons(clbl, req_fix), tail(ir)))
-                else:
-                    return cons(None, None)
             else:
                 return cons(None, None)
+        elif (al_equal(top, "jump") or al_equal(top, "br")):
+            return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
+        elif (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")):
+            cnm = xa_air_v_callee_name(targs)
+            clbl = (xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) if stringp(cnm) else None)
+            if stringp(clbl):
+                return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, cons(cons(clbl, req_fix), tail(ir)))
+            else:
+                return cons(None, None)
+        else:
+            return cons(None, None)
 
 # Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
 # local
@@ -1482,11 +1481,11 @@ def xa_obj_fs_call_sig_ok_p(params, ret_ty):
         else None
     )
 
-# Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+# Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap loads/stores `40..45/190`, no XMM `220`, no `%gs:`, no syscall, no indirect call/jmp).
 # local
 def xa_obj_fs_x64_op_ok_p(op):
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 146) or al_equal(__xar_case_k, 147) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 149) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 220):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 207):
         return True
     elif al_equal(__xar_case_k, sym("otherwise")):
         return None
@@ -1558,9 +1557,6 @@ def xa_obj_fs_x64_dst_reg(ins):
         al_num_eq(op, 36) or
         al_num_eq(op, 37) or
         al_num_eq(op, 38) or
-        al_num_eq(op, 40) or
-        al_num_eq(op, 42) or
-        al_num_eq(op, 44) or
         al_num_eq(op, 56) or
         al_num_eq(op, 57) or
         al_num_eq(op, 58) or
@@ -1572,14 +1568,16 @@ def xa_obj_fs_x64_dst_reg(ins):
         al_num_eq(op, 69) or
         al_num_eq(op, 77) or
         al_num_eq(op, 78) or
+        al_num_eq(op, 137) or
+        al_num_eq(op, 138) or
+        al_num_eq(op, 139) or
         al_num_eq(op, 141) or
         al_num_eq(op, 143) or
         al_num_eq(op, 148) or
-        al_num_eq(op, 149) or
         al_num_eq(op, 163) or
         al_num_eq(op, 183) or
-        al_num_eq(op, 207) or
-        al_num_eq(op, 220)):
+        al_num_eq(op, 189) or
+        al_num_eq(op, 207)):
         return nth(1, ins)
     elif (al_num_eq(op, 76) or al_num_eq(op, 140) or al_num_eq(op, 145)):
         return nth(2, ins)
@@ -1743,6 +1741,10 @@ def xa_obj_fs_x64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
                 if al_truthy(is_store)
                 else None
             )
+            is_epil_mov_rsp = (
+                al_eq(st, sym("framed")) and
+                (al_equal(ins, [1, 4, 5]) and (pairp(tail(xs)) and al_equal(head(tail(xs)), [19, 5])))
+            )
             is_epil_pop = (
                 (
                     (
@@ -1790,8 +1792,8 @@ def xa_obj_fs_x64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
                 )
             )
             err = (("disallowed opcode " + str(op)) if (not al_truthy(xa_obj_fs_x64_op_ok_p(op))) else ("call target outside audited helpers" if (al_truthy(is_call) and ((not stringp(ctl)) or (not (ctl in need)))) else (("disallowed ctl target " + ctl) if ((not al_truthy(is_call)) and stringp(ctl) and (not (ctl in code_ok))) else (("disallowed data target " + dat) if (stringp(dat) and (not (al_num_eq(op, 16) and al_equal(dat, "rt_val_t")))) else ("stack/call before prologue" if (al_eq(st, sym("pre")) and
-                (al_num_eq(op, 18) or al_num_eq(op, 19) or al_num_eq(op, 20) or al_truthy(is_call))) else (("pre-frame csave write " + str(dst)) if (al_eq(st, sym("pre")) and al_truthy(xa_obj_fs_x64_csave_p(dst))) else ("unbalanced push/pop" if (al_eq(st, sym("framed")) and
-                (al_num_eq(op, 18) or al_num_eq(op, 20) or (al_num_eq(op, 19) and (not al_truthy(is_epil_pop))))) else ("clobbered rbp" if (al_eq(st, sym("framed")) and al_equal(dst, 5)) else ("store outside framed local spill slots" if al_truthy(bad_store) else (("unsaved csave reg " + str(dst)) if (al_eq(st, sym("framed")) and al_truthy(xa_obj_fs_x64_csave_p(dst)) and (not (dst in slot_m))) else ("missing/mismatched epilogue restore" if (not al_truthy(epil_ok)) else None)))))))))))
+                (al_num_eq(op, 18) or al_num_eq(op, 19) or al_num_eq(op, 20) or al_truthy(is_call))) else ("clobbered rsp before prologue" if (al_eq(st, sym("pre")) and al_equal(dst, 4)) else (("pre-frame csave write " + str(dst)) if (al_eq(st, sym("pre")) and al_truthy(xa_obj_fs_x64_csave_p(dst))) else ("unbalanced push/pop" if (al_eq(st, sym("framed")) and
+                (al_num_eq(op, 18) or al_num_eq(op, 20) or (al_num_eq(op, 19) and (not al_truthy(is_epil_pop))))) else ("clobbered rbp" if (al_eq(st, sym("framed")) and al_equal(dst, 5)) else ("clobbered rsp" if (al_eq(st, sym("framed")) and al_equal(dst, 4) and (not al_truthy(is_epil_mov_rsp))) else ("store outside framed local spill slots" if al_truthy(bad_store) else (("unsaved csave reg " + str(dst)) if (al_eq(st, sym("framed")) and al_truthy(xa_obj_fs_x64_csave_p(dst)) and (not (dst in slot_m))) else ("missing/mismatched epilogue restore" if (not al_truthy(epil_ok)) else None)))))))))))))
             if (not (err is None)):
                 return [None, (err + " in " + str(ins))]
             elif al_truthy(is_exit):
@@ -1898,31 +1900,23 @@ def xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need):
     ret_ty = str(xa_ffi_exp_ret(d))
     on_err = xa_ffi_exp_on_error(d)
     clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td)
-    cl_res = (
-        cons(clone0, need)
-        if (not (clone0 is None))
-        else (
-            None
-            if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty)))
-            else (
-                lambda req_fx:
+    cl_res = (cons(clone0, need) if (not (clone0 is None)) else (None if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty))) else (
+        lambda req_fx:
+            (
+                lambda cl:
                     (
-                        lambda cl:
-                            (
-                                None
-                                if (cl is None)
-                                else cons(
-                                    xa_append_fast(
-                                        [[18, 5], [9, flbl], [19, 5]],
-                                        xa_append_fast(xa_be_x64_leaf_ret_conv(ret_ty), [[21]])
-                                    ),
-                                    xa_obj_fs_merge_keys(map_keys(cl), need)
-                                )
-                            )
-                    )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
-            )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))
-        )
-    )
+                        None
+                        if (cl is None)
+                        else cons(
+                            xa_append_fast(
+                                [[18, 5], [9, flbl], [19, 5]],
+                                xa_append_fast(xa_be_x64_leaf_ret_conv(ret_ty), [[21]])
+                            ),
+                            xa_obj_fs_merge_keys(map_keys(cl), need)
+                        )
+                    )
+            )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
+    )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))))
     if (cl_res is None):
         raise RuntimeError(("--freestanding requires zero-GC pure-scalar exports (failed on " + c_sym + ")"))
     else:
@@ -2113,12 +2107,8 @@ def xa_obj_fs_a64_ret_err(ret_ty, on_err, acc):
         return cons([sym("ret")], acc)
     elif (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32")):
         return cons([sym("ret")], cons([sym("fmov-dx"), 0, 0], cons([sym("movz"), 0, 0, 0], acc)))
-    elif ((v >= 0) and (v <= 65535)):
-        return cons([sym("ret")], cons([sym("movz"), 0, v, 0], acc))
-    elif ((v < 0) and (v >= -65536)):
-        return cons([sym("ret")], cons([sym("movn"), 0, al_wrap((-1 - v)), 0], acc))
     else:
-        return cons([sym("ret")], xa_be_a64_jit_emit_mov64_onto(0, v, acc))
+        return cons([sym("ret")], xa_be_a64_emit_imm64_onto(0, v, acc))
 
 # Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
 # local
@@ -2464,6 +2454,13 @@ def xa_obj_fs_a64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
                     else None
                 )
             )
+            is_epil_mov_sp = (
+                al_eq(st, sym("framed")) and
+                (
+                    al_equal(ins, [sym("mov-rr"), 31, 29]) and
+                    (pairp(tail(xs)) and al_equal(head(tail(xs)), [sym("ldp-post"), 29, 30, 31, 2]))
+                )
+            )
             is_epil_ldp = (
                 (
                     (
@@ -2509,25 +2506,38 @@ def xa_obj_fs_a64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
             )
             wr_ok = (
                 (
-                    al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) and
-                    al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2))))
+                    al_bool((not al_equal(wr1, 31))) and
+                    (
+                        al_bool((not al_equal(wr2, 31))) and
+                        (
+                            al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) and
+                            al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2))))
+                        )
+                    )
                 )
                 if al_eq(st, sym("pre"))
                 else (
-                    al_bool((not al_equal(wr1, 29))) and
                     (
-                        al_bool((not al_equal(wr1, 30))) and
+                        al_bool((not al_equal(wr2, 31))) and
                         (
-                            al_bool((not al_equal(wr2, 29))) and
+                            al_bool((not al_equal(wr1, 29))) and
                             (
-                                al_bool((not al_equal(wr2, 30))) and
+                                al_bool((not al_equal(wr1, 30))) and
                                 (
-                                    (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) or al_bool((wr1 in slot_m))) and
-                                    (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2)))) or al_bool((wr2 in slot_m)))
+                                    al_bool((not al_equal(wr2, 29))) and
+                                    (
+                                        al_bool((not al_equal(wr2, 30))) and
+                                        (
+                                            (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) or al_bool((wr1 in slot_m))) and
+                                            (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2)))) or al_bool((wr2 in slot_m)))
+                                        )
+                                    )
                                 )
                             )
                         )
                     )
+                    if al_truthy((True if (not al_equal(wr1, 31)) else is_epil_mov_sp))
+                    else None
                 )
             )
             ok = (
@@ -2664,34 +2674,26 @@ def xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need):
     ret_ty = str(xa_ffi_exp_ret(d))
     on_err = xa_ffi_exp_on_error(d)
     clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx)
-    cl_res = (
-        cons(clone0, need)
-        if (not (clone0 is None))
-        else (
-            None
-            if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty)))
-            else (
-                lambda req_fx:
+    cl_res = (cons(clone0, need) if (not (clone0 is None)) else (None if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty))) else (
+        lambda req_fx:
+            (
+                lambda cl:
                     (
-                        lambda cl:
+                        lambda rc:
                             (
-                                lambda rc:
-                                    (
-                                        None
-                                        if (cl is None)
-                                        else cons(
-                                            xa_append_fast(
-                                                [[sym("stp-pre"), 29, 30, 31, -2], [sym("bl"), flbl], [sym("ldp-post"), 29, 30, 31, 2]],
-                                                rc
-                                            ),
-                                            xa_obj_fs_merge_keys(map_keys(cl), need)
-                                        )
-                                    )
-                            )(([[sym("sbfm"), 0, 0, 3, 63], [sym("ret")]] if (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) else ([[sym("cmp-i"), 0, 7], [sym("cset"), 0, "ne"], [sym("ret")]] if al_equal(ret_ty, "bool") else [[sym("ret")]])))
-                    )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
-            )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))
-        )
-    )
+                                None
+                                if (cl is None)
+                                else cons(
+                                    xa_append_fast(
+                                        [[sym("stp-pre"), 29, 30, 31, -2], [sym("bl"), flbl], [sym("ldp-post"), 29, 30, 31, 2]],
+                                        rc
+                                    ),
+                                    xa_obj_fs_merge_keys(map_keys(cl), need)
+                                )
+                            )
+                    )(([[sym("sbfm"), 0, 0, 3, 63], [sym("ret")]] if (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) else ([[sym("cmp-i"), 0, 7], [sym("cset"), 0, "ne"], [sym("ret")]] if al_equal(ret_ty, "bool") else [[sym("ret")]])))
+            )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
+    )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))))
     if (cl_res is None):
         raise RuntimeError(("--freestanding requires zero-GC pure-scalar exports (failed on " + c_sym + ")"))
     else:
@@ -2866,6 +2868,18 @@ def xa_obj_fs_a64_tramps_loop(exps, fn_lbl_map, idx, need, acc):
         r = xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need)
         return xa_obj_fs_a64_tramps_loop(tail(exps), fn_lbl_map, idx, tail(r), cons(head(r), acc))
 
+# Collect any control/data label referenced in AArch64 freestanding IR that is missing from `def-m`.
+# local
+def xa_obj_fs_a64_ext_refs(insts, def_m, acc):
+    if (insts is None):
+        return acc
+    else:
+        ins = head(insts)
+        c = xa_obj_fs_a64_ctl_target(ins)
+        d = xa_obj_fs_a64_data_target(ins)
+        lbl = (c if stringp(c) else d)
+        return xa_obj_fs_a64_ext_refs(tail(insts), def_m, (cons(lbl, acc) if (stringp(lbl) and (def_m.get(lbl) is None)) else acc))
+
 # Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
 def xa_obj_build_a64_freestanding_ir(lmod1, cmod0, top_fn, exps, exts, cbs, lib_pfx, fn_lbl_map, u_irs):
     _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs)
@@ -2874,6 +2888,13 @@ def xa_obj_build_a64_freestanding_ir(lmod1, cmod0, top_fn, exps, exts, cbs, lib_
     help_ir = xa_obj_fs_a64_emit_helpers(u_irs, tail(tr), None)
     code_all = xa_append_fast(xa_obj_fs_a64_lifecycle(lib_pfx), xa_append_fast(head(tr), help_ir))
     data_all = xa_be_a64_x86data_to_a64_loop(xa_obj_fs_data_x64(), None)
+    def_m = xa_obj_fs_a64_local_defs(data_all, xa_obj_fs_a64_local_defs(code_all, {}))
+    ext_syms = xa_obj_fs_a64_ext_refs(code_all, def_m, None)
+    _z = (
+        True
+        if (ext_syms is None)
+        else raise_err(("--freestanding internal error: unresolved AArch64 external symbols: " + str(ext_syms)))
+    )
     gdefs = xa_append_fast(xa_obj_life_names_opt(lib_pfx, None), xa_obj_export_c_syms(exps, None))
     return [code_all, data_all, 0, gdefs, None, xa_cmod_xcmdbg(cmod0)]
 

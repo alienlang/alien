@@ -4,6 +4,8 @@
 ;;; schema, logical types, statistics, projection, selection, limits, row iterator and LIST/MAP flattening APIs.
 (import parquet :as pq)
 (import parquet_meta :as m)
+(import parquet_delta :as pdel)
+(import parquet_pages :as pp)
 (import parquet_write :as pw)
 (import parquet_dump :as pd)
 (import result :as r)
@@ -184,6 +186,41 @@
 (def- collect ((c pq/RowCursor) (acc (list (vec pq/Cell)))) -> (list (vec pq/Cell))
   (let ((x (pq/rows-next c))) (if (null x) acc (collect (cdr x) (cons (car x) acc)))))
 
+;; Encodes an unsigned LEB128 integer into sb.
+(def- push-uleb ((sb !strbuf) (v i64)) -> !strbuf
+  (if (fx< v 128) (strbuf-push-byte! sb v)
+    (push-uleb (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
+
+;; Appends 0-bit-width DELTA_BINARY_PACKED blocks (min_delta = +1) for rem values.
+(def- push-delta-blocks ((sb !strbuf) (rem i64)) -> !strbuf
+  (if (fx<= rem 0) sb
+    (push-delta-blocks (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 2) 0) 0) 0) 0)
+                       (fx- rem 128))))
+
+;; Repeats string p k times into sb.
+(def- rep-page ((sb !strbuf) (p str) (k i64)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-page (strbuf-push-str! sb p) p (fx- k 1))))
+
+;; Verifies O(1) stack on Wasm32 --wasm-no-tail-call for 6,000-value INT64 delta decoding and 5,000-page chunk scanning.
+(def- wasm-stack-ok? () -> bool
+  (let* ((n 6000)
+         (d-raw (strbuf-to-str (push-delta-blocks (push-uleb (push-uleb (push-uleb (push-uleb (strbuf-new 512) 128) 4) n) 0) (fx- n 1))))
+         (d-ok (match (pdel/delta d-raw 0 (len d-raw) n 64)
+                 ((r/Ok pr) (and (fx= (len (cdr pr)) n) (fx= (i64-vec-ref (cdr pr) (fx- n 1)) (fx- n 1))))
+                 (_ nil)))
+         (np 5000)
+         (pg (cat (bytes-byte 21) (bytes-byte 0) (bytes-byte 21) (bytes-byte 8) (bytes-byte 21) (bytes-byte 8)
+                  (bytes-byte 44) (bytes-byte 21) (bytes-byte 2) (bytes-byte 21) (bytes-byte 0)
+                  (bytes-byte 21) (bytes-byte 0) (bytes-byte 21) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                  (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (p-raw (rep-page (strbuf-new (fx* np (len pg))) pg np))
+         (lf (m/make-leaf (list "x") 0 1 0 0 0 (m/NoLogical) -1 0))
+         (ch (m/make-chunk lf 0 np 0 (len p-raw) 0 -1 (len p-raw) (m/make-stats nil nil nil nil nil) (list 0) 0))
+         (p-ok (match (pp/scan-chunk p-raw ch (pp/make-budget 10485760 10000 100000))
+                 ((r/Ok sc) (fx= (len (pp/scan-pages sc)) np))
+                 (_ nil))))
+    (and d-ok p-ok)))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -209,4 +246,5 @@
       ((not (rejects-ok? flat)) "FAIL: malformed input rejection")
       ((not (writer-ok?)) "FAIL: writer round trip")
       ((not (float-rounding-ok?)) "FAIL: writer FLOAT rounding")
+      ((not (wasm-stack-ok?)) "FAIL: Wasm32 O(1) stack delta/pages")
       (t "ALL_TESTS_PASSED"))))

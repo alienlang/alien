@@ -880,73 +880,7 @@ private fun xaAirRtW1sOsIoRoutinesPart01(): Any? {
             "->",
             listOf("i64"),
             listOf("attrs", "noguard"),
-            listOf(
-                "let",
-                listOf(listOf("nsz", "i64", listOf("tc-load", "nursery-size"))),
-                listOf(
-                    "if",
-                    listOf(
-                        "or",
-                        listOf("u<", "sz", 65536L),
-                        listOf("u<", "nsz", 4194304L),
-                        listOf("u>", "sz", "nsz"),
-                        listOf("!=", listOf("tc-load", "sandbox"), 0L),
-                        listOf("!=", listOf("tc-load", "arena-depth"), 0L),
-                        listOf("!=", listOf("tc-load", "gc-major-cnt"), 0L),
-                        listOf("!=", listOf("tc-load", "old-alt-start"), 0L),
-                        listOf("==", listOf("call", "rt_w1s_ring_ok", listOf("tc-load", "nursery-start")), 0L)
-                    ),
-                    listOf("tailcall", "rt_alloc", "sz")
-                ),
-                listOf(
-                    "if",
-                    listOf("==", listOf("tc-load", "old-start"), 0L),
-                    listOf(
-                        "let",
-                        listOf(
-                            listOf(
-                                "isz",
-                                "i64",
-                                listOf("if", listOf("u<=", "nsz", 33554432L), listOf("shl", "nsz", 1L), 67108864L)
-                            )
-                        ),
-                        listOf(
-                            "if",
-                            listOf("==", listOf("call", "rt_w1s_old_try_init", "isz"), 0L),
-                            listOf("tailcall", "rt_alloc", "sz")
-                        )
-                    )
-                ),
-                listOf(
-                    "let*",
-                    listOf(
-                        listOf("ob", "i64", listOf("tc-load", "old-bump")),
-                        listOf("next", "i64", listOf("+", "ob", "sz")),
-                        listOf(
-                            "budget",
-                            "i64",
-                            listOf(
-                                "if",
-                                listOf("u<=", "nsz", 33554432L),
-                                listOf("+", "nsz", listOf("shr", "nsz", 1L)),
-                                50331648L
-                            )
-                        )
-                    ),
-                    listOf(
-                        "if",
-                        listOf(
-                            "or",
-                            listOf("u>", listOf("-", "next", listOf("tc-load", "old-start")), "budget"),
-                            listOf("u>", "next", listOf("tc-load", "old-end"))
-                        ),
-                        listOf("tailcall", "rt_alloc", "sz")
-                    ),
-                    listOf("tc-store", "old-bump", "next"),
-                    listOf("tc-store", "gc-bytes-alloc", listOf("+", listOf("tc-load", "gc-bytes-alloc"), "sz")),
-                    listOf("ret", "ob")
-                )
-            )
+            listOf("tailcall", "rt_w1s_pfree_large_alloc", "sz")
         ),
         listOf(
             "routine",

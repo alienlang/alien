@@ -3090,13 +3090,12 @@ function xaBeA64LowerInstOpLow(ins, ipos, ctx, st, opstr, args, dsts, dataMap, l
         const opF = nth(2n, args);
         const dg = xaBeA64OpGprId(d0Xloc);
         const dx = xaBeA64OpFprId(d0Xloc);
-        const kt = ((dg >= 0n) ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : null);
-        const kf = ((dg >= 0n) ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : null);
+        const gprOk = al_bool((!al_truthy(xaBeA64RepFpSimdP(xaAirRaNormRep(d0Ty)))));
+        const kt = (al_truthy(gprOk) ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : null);
+        const kf = (al_truthy(gprOk) ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : null);
         if (al_equal(opT, opF)) {
           return xaBeA64MoveOpToXloc(d0Xloc, opT, locMap, vmap, fr, null, dataMap, st);
-        } else if (((dg >= 0n) &&
-          (!al_truthy(xaAirVFloatTypeP(d0Ty))) &&
-          (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem")))))) {
+        } else if ((al_truthy(gprOk) && (!(al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem")))))) {
           const cg = (
             al_eq(xaAirVOpTag(opC), sym("var"))
               ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr))
@@ -3111,7 +3110,13 @@ function xaBeA64LowerInstOpLow(ins, ipos, ctx, st, opstr, args, dsts, dataMap, l
                 return xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_2);
               })()
           );
-          return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1);
+          const rD = ((dg >= 0n) ? dg : 16n);
+          const st2 = xaBeA64EmitSelectCsel(rD, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1);
+          if ((dg >= 0n)) {
+            return st2;
+          } else {
+            return xaBeA64StoreGpr(d0Xloc, 16n, st2);
+          }
         } else if (((dx >= 0n) && al_equal(al_str(d0Ty), "f64"))) {
           const cg = (
             al_eq(xaAirVOpTag(opC), sym("var"))
