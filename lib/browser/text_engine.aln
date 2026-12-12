@@ -368,12 +368,13 @@
         nil
         (sel-rects-go lines x0-q4 y0-q4 lh lo hi font-sz-q4 font nil))))
 
-  (def- rects-to-cmds ((rs (list lay/RectQ4)) (rgba i64)) -> (list pt/DisplayCmd)
-    (if (null rs) nil
-      (cons (pt/DFillRect (car rs) rgba) (rects-to-cmds (cdr rs) rgba))))
+  ;; Convert selection highlight rectangles into fill display commands in O(1) stack.
+  (def- rects-to-cmds ((rs (list lay/RectQ4)) (rgba i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (null rs) (reverse acc)
+      (rects-to-cmds (cdr rs) rgba (cons (pt/DFillRect (car rs) rgba) acc))))
 
   ;; Emit DisplayCmd highlight rectangles for a multi-line text selection.
   (def text-selection-cmds ((s str) (lines (list WrappedLine)) (x0-q4 i64) (y0-q4 i64) (line-h-q4 i64)
                             (sel-a i64) (sel-b i64) (font-sz-q4 i64) (font (? ttf/TtfFont)) (rgba i64))
       -> (list pt/DisplayCmd)
-    (rects-to-cmds (text-selection-rects s lines x0-q4 y0-q4 line-h-q4 sel-a sel-b font-sz-q4 font) rgba)))
+    (rects-to-cmds (text-selection-rects s lines x0-q4 y0-q4 line-h-q4 sel-a sel-b font-sz-q4 font) rgba nil)))
