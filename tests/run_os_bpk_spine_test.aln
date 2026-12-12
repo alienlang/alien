@@ -872,14 +872,38 @@
              (r6-insp (sh/exec-cmd (list pkg "inspect" bad-slot) ""))
              (r6 (sh/exec-cmd (list pkg "verify" "--slot" bad-slot "--anchors" aost "--partition-size" "1048576"
                                     "--tier" "4" "--stage1-version" "1" "--svn-bound" "4294967295") ""))
+             ;; Atomic --history-out checks (Codex M5 + Opus L-d): (a) existing history refuses without writing slot;
+             ;; (b) unwriteable --out directory refuses BEFORE linking history and leaves zero lock/history files;
+             ;; (c) pre-existing <ho>.lck lock directly exercises publish-release-with-history lock contention refusal.
+             (ho-exist (sh/path-join td "hist_exist.txt")) (_whe (write-file ho-exist "KEEP-EXISTING-HIST\n"))
+             (slot-no (sh/path-join td "slot_should_not_exist.bin"))
+             (r7 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-no "--first-release" "--history-out" ho-exist) ""))
+             (ho-rb (sh/path-join td "hist_rollback.txt"))
+             (out-dir-bad (sh/path-join td "out_is_dir")) (_mkd (sh/mkdir-p out-dir-bad))
+             (r8 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" out-dir-bad "--first-release" "--history-out" ho-rb) ""))
+             (ho-lck (sh/path-join td "hist_locked.txt")) (_mkl (sh/mkdir-p (cat ho-lck ".lck")))
+             (slot-no2 (sh/path-join td "slot_locked_no.bin"))
+             (r9 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-no2 "--first-release" "--history-out" ho-lck) ""))
+             (slot-olck (sh/path-join td "slot_out_locked.bin")) (_mko (sh/mkdir-p (cat slot-olck ".lck")))
+             (ho-no2 (sh/path-join td "hist_out_locked.txt"))
+             (r9b (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-olck "--first-release" "--history-out" ho-no2) ""))
+             (r9c (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot-olck "--first-release") ""))
              (s8-ok (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
                               (fx= (at r4 0) 0)
                               (fx= (at r5 0) 0) (s/contains (at r5 1) "SLOT ") (s/contains (at r5 1) "example.alienos.m3spine")
                               (fx> n1 0) (fx< flip-pos (len sb))
                               (fx= (at r6-insp 0) 0) (s/contains (at r6-insp 1) "SLOT ")
-                              (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "ERR_SIG"))
-                         (cat "S8: Compiled native build/alien-pkg anchors/build/release/verify+tamper (r1="
-                              (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0)) ")") t)))
+                              (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "ERR_SIG")
+                              (fx= (at r7 0) 1) (not (sh/file-p slot-no)) (equal (read-file ho-exist) "KEEP-EXISTING-HIST\n")
+                              (fx= (at r8 0) 1) (not (sh/exists-p ho-rb)) (not (sh/exists-p (cat ho-rb ".lck")))
+                              (fx= (at r9 0) 1) (not (sh/exists-p ho-lck)) (not (sh/file-p slot-no2))
+                              (fx= (at r9b 0) 1) (not (sh/exists-p ho-no2)) (not (sh/file-p slot-olck))
+                              (not (sh/exists-p (cat ho-no2 ".lck")))
+                              (fx= (at r9c 0) 1) (not (sh/file-p slot-olck)))
+                         (cat "S8: Compiled native build/alien-pkg anchors/build/release/verify+tamper+atomic-hist (r1="
+                              (str (at r1 0)) " r4=" (str (at r4 0)) " r6=" (str (at r6 0))
+                              " r7=" (str (at r7 0)) " r8=" (str (at r8 0)) " r9=" (str (at r9 0))
+                              " r9b=" (str (at r9b 0)) " r9c=" (str (at r9c 0)) ")") t)))
         (and s8-ok (test-s9-bq-rot pkg td) (test-s9-ota-iv pkg td aost sb bad-slot ent)
              (test-s9e-postv1-inspect pkg td sb))))))
 

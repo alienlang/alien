@@ -1,7 +1,9 @@
 // examples/alien_os/bpk_lab/web/bpk_lab.mjs -- Zero-import Wasm32 loader & interactive inspector for bpk_wasm.wasm.
 
 const HANDOFF_CAP = 64;
-const dec = new TextDecoder();
+const EXPECTED_HANDOFF_HEX = '554d698e83c364bf505a5c0a58448e5195da87772f4259e1f11346a5d6568fe8';
+const BLOB_BYTES_PER_ITER = 262144;
+const dec = new TextDecoder('ascii', { fatal: true });
 
 function nowMs() {
   return (typeof performance !== 'undefined' && typeof performance.now === 'function')
@@ -17,6 +19,9 @@ export async function loadBpkLab(bytes) {
   }
   const inst = await WebAssembly.instantiate(mod, {});
   const ex = inst.exports;
+  if (typeof ex.alien_lib_init === 'function' && Number(ex.alien_lib_init()) !== 0) {
+    throw new Error('alien_lib_init() failed');
+  }
   const ptr = ex.alien_wasm_alloc(HANDOFF_CAP) >>> 0;
   if (ptr === 0 || ptr + HANDOFF_CAP > ex.memory.buffer.byteLength) {
     throw new Error(`Invalid Wasm handoff buffer allocation: ptr=${ptr}`);
@@ -30,7 +35,8 @@ export async function loadBpkLab(bytes) {
     const n = Number(ex.bpk_wasm_handoff_hex(ptr, BigInt(HANDOFF_CAP)));
     if (n !== 64) return null;
     const mem = new Uint8Array(ex.memory.buffer);
-    return dec.decode(mem.subarray(ptr, ptr + 64));
+    const hx = dec.decode(mem.subarray(ptr, ptr + 64));
+    return /^[0-9a-f]{64}$/.test(hx) ? hx : null;
   }
 
   function bootInit() {
@@ -40,7 +46,7 @@ export async function loadBpkLab(bytes) {
     const handoffHex = ok ? readHandoffHex() : null;
     return {
       action: 'boot_init',
-      ok: ok && typeof handoffHex === 'string' && handoffHex.length === 64,
+      ok: ok && handoffHex === EXPECTED_HANDOFF_HEX,
       elapsed_ms: dtMs,
       wasm_imports: 0,
       profile: 'T3-Wasm (tier=5)',
@@ -56,6 +62,9 @@ export async function loadBpkLab(bytes) {
   }
 
   function verifySig(iters = 1) {
+    if (!Number.isInteger(iters) || iters < 1) {
+      return { action: 'sig_hybrid_verify', ok: false, error: 'iters must be a positive integer' };
+    }
     const t0 = nowMs();
     const verified = Number(ex.bpk_wasm_verify_sig(BigInt(iters)));
     const dtMs = +(nowMs() - t0).toFixed(2);
@@ -66,23 +75,27 @@ export async function loadBpkLab(bytes) {
       iterations: iters,
       verified,
       elapsed_ms: dtMs,
-      ms_per_verify: +(dtMs / Math.max(1, iters)).toFixed(2),
+      ms_per_verify: +(dtMs / iters).toFixed(2),
     };
   }
 
   function verifyManifestBlob(aosaIters = 100, blobIters = 8) {
+    if (!Number.isInteger(aosaIters) || aosaIters < 1 || !Number.isInteger(blobIters) || blobIters < 1) {
+      return { action: 'manifest_and_blobref', ok: false, error: 'aosaIters and blobIters must be positive integers' };
+    }
     const t0 = nowMs();
     const aosaOk = Number(ex.bpk_wasm_verify_aosa1(BigInt(aosaIters)));
     const aosaMs = +(nowMs() - t0).toFixed(2);
     const t1 = nowMs();
     const blobBytes = Number(ex.bpk_wasm_verify_blob(BigInt(blobIters)));
     const blobMs = +(nowMs() - t1).toFixed(2);
+    const expectedBytes = blobIters * BLOB_BYTES_PER_ITER;
     const mib = blobBytes / (1024 * 1024);
     return {
       action: 'manifest_and_blobref',
-      ok: aosaOk === aosaIters && blobBytes > 0,
+      ok: aosaOk === aosaIters && blobBytes === expectedBytes,
       aosa1_verified: aosaOk,
-      aosa1_us_per_op: +((aosaMs * 1000) / Math.max(1, aosaIters)).toFixed(2),
+      aosa1_us_per_op: +((aosaMs * 1000) / aosaIters).toFixed(2),
       blobref_bytes_verified: blobBytes,
       blobref_ms_per_mib: mib > 0 ? +(blobMs / mib).toFixed(2) : 0,
       chunk_size_bytes: 65536,
@@ -90,6 +103,9 @@ export async function loadBpkLab(bytes) {
   }
 
   function runRoots(iters = 10000) {
+    if (!Number.isInteger(iters) || iters < 1) {
+      return { action: 'lean_verified_roots_5', ok: false, error: 'iters must be a positive integer' };
+    }
     const t0 = nowMs();
     const passed = Number(ex.bpk_wasm_run_roots(BigInt(iters)));
     const dtMs = +(nowMs() - t0).toFixed(2);
@@ -100,7 +116,7 @@ export async function loadBpkLab(bytes) {
       iterations: iters,
       passed,
       elapsed_ms: dtMs,
-      ns_per_5roots: +((dtMs * 1e6) / Math.max(1, iters)).toFixed(1),
+      ns_per_5roots: +((dtMs * 1e6) / iters).toFixed(1),
       lean_theorems_public: 616,
       lean_sorry: 0,
     };
@@ -163,6 +179,7 @@ if (typeof document !== 'undefined') {
   const statusEl = document.getElementById('status');
   const pillEl = document.getElementById('state-pill');
   const digestEl = document.getElementById('digest');
+  let wasmBytesBuf = null;
   let lab = null;
 
   const setActive = (act) => {
@@ -189,9 +206,10 @@ if (typeof document !== 'undefined') {
     }
   };
 
-  const dispatch = (act) => {
-    if (!lab) return;
+  const dispatch = async (act) => {
+    if (!wasmBytesBuf) return;
     try {
+      if (!lab) lab = await loadBpkLab(wasmBytesBuf);
       if (act === 'boot') renderResult(act, lab.bootInit());
       else if (act === 'sig') renderResult(act, lab.verifySig(1));
       else if (act === 'blob') renderResult(act, lab.verifyManifestBlob(100, 8));
@@ -199,8 +217,10 @@ if (typeof document !== 'undefined') {
       else if (act === 'tamper') renderResult(act, lab.runTamperSuite());
       else renderResult('all', lab.runAll());
     } catch (err) {
+      /* Discard Wasm instance on trap so linear memory/allocator state is never reused. */
+      lab = null;
       if (pillEl) { pillEl.textContent = 'VERIFIED: TRAP / ERROR'; pillEl.className = 'pill bad'; }
-      if (digestEl) digestEl.textContent = '(cleared after trap)';
+      if (digestEl) digestEl.textContent = '(cleared after trap; next click re-instantiates cleanly)';
       if (statusEl) statusEl.textContent = `Execution error: ${err.message}`;
       if (outEl) outEl.textContent = JSON.stringify({ action: act, ok: false, error: String(err) }, null, 2);
     }
@@ -210,12 +230,13 @@ if (typeof document !== 'undefined') {
     try {
       const resp = await fetch('./bpk_wasm.wasm');
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading bpk_wasm.wasm`);
-      const bytes = await resp.arrayBuffer();
-      lab = await loadBpkLab(bytes);
+      wasmBytesBuf = await resp.arrayBuffer();
+      lab = await loadBpkLab(wasmBytesBuf);
       const params = new URLSearchParams(window.location.search);
       const auto = params.get('auto') || 'boot';
-      dispatch(auto);
+      await dispatch(auto);
     } catch (err) {
+      lab = null;
       if (pillEl) { pillEl.textContent = 'BOOT: ERROR'; pillEl.className = 'pill bad'; }
       if (statusEl) statusEl.textContent = `Load error: ${err.message}`;
       if (outEl) outEl.textContent = JSON.stringify({ error: String(err) }, null, 2);
@@ -223,6 +244,6 @@ if (typeof document !== 'undefined') {
   })();
 
   document.querySelectorAll('button[data-act]').forEach((btn) => {
-    btn.addEventListener('click', () => dispatch(btn.dataset.act));
+    btn.addEventListener('click', () => { void dispatch(btn.dataset.act); });
   });
 }
