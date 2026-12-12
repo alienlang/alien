@@ -1363,7 +1363,8 @@ xa_be_wasm_caps_all_subtypes(M) ->
     _Th12 = xa_be_wasm_mput("has-map", true, _Th11),
     _Th13 = xa_be_wasm_mput("has-vec", true, _Th12),
     _Th14 = xa_be_wasm_mput("has-big", true, _Th13),
-    xa_be_wasm_mput("has-pid", true, _Th14).
+    _Th15 = xa_be_wasm_mput("has-pid", true, _Th14),
+    xa_be_wasm_mput("has-ext-bytes", true, _Th15).
 
 %% Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
 % local
@@ -1374,33 +1375,36 @@ xa_be_wasm_caps_alloc_hdr(OpH, M) ->
             Sub = (xa_air_v_op_arg1(OpH) band 248),
             case (Sub =:= 24) of
                 true -> al_put(al_put(M, "uses-heap", true), "uses-syms", true);
-                false -> case (Sub =:= 56) of
-                    true -> al_put(al_put(M, "uses-heap", true), "has-f64v", true);
-                    false -> case (Sub =:= 72) of
-                        true -> al_put(al_put(M, "uses-heap", true), "has-pid", true);
-                        false -> case (Sub =:= 88) of
-                            true -> al_put(al_put(M, "uses-heap", true), "has-f32v", true);
-                            false -> case (Sub =:= 104) of
-                                true -> al_put(al_put(M, "uses-heap", true), "has-vec", true);
-                                false -> case (Sub =:= 120) of
-                                    true -> al_put(al_put(al_put(M, "uses-heap", true), "has-f64s", true), "has-f64", true);
-                                    false -> case (Sub =:= 136) of
-                                        true -> al_put(al_put(M, "uses-heap", true), "has-i64v", true);
-                                        false -> case (Sub =:= 64) of
-                                            true -> al_put(al_put(M, "uses-heap", true), "has-ext-bytes", true);
-                                            false -> case (Sub =:= 152) of
-                                                true -> al_put(al_put(M, "uses-heap", true), "has-i64s", true);
-                                                false -> case (Sub =:= 168) of
-                                                    true -> al_put(al_put(M, "uses-heap", true), "has-map", true);
-                                                    false -> case (Sub =:= 184) of
-                                                        true -> al_put(al_put(M, "uses-heap", true), "has-i32v", true);
-                                                        false -> case (Sub =:= 200) of
-                                                            true -> al_put(al_put(M, "uses-heap", true), "has-slice", true);
-                                                            false -> case (Sub =:= 216) of
-                                                                true -> al_put(al_put(M, "uses-heap", true), "has-f64", true);
-                                                                false -> case (Sub =:= 248) of
-                                                                    true -> al_put(al_put(M, "uses-heap", true), "has-u8v", true);
-                                                                    false -> al_put(M, "uses-heap", true)
+                false -> case (Sub =:= 48) of
+                    true -> al_put(al_put(M, "uses-heap", true), "has-big", true);
+                    false -> case (Sub =:= 56) of
+                        true -> al_put(al_put(M, "uses-heap", true), "has-f64v", true);
+                        false -> case (Sub =:= 72) of
+                            true -> al_put(al_put(M, "uses-heap", true), "has-pid", true);
+                            false -> case (Sub =:= 88) of
+                                true -> al_put(al_put(M, "uses-heap", true), "has-f32v", true);
+                                false -> case (Sub =:= 104) of
+                                    true -> al_put(al_put(M, "uses-heap", true), "has-vec", true);
+                                    false -> case (Sub =:= 120) of
+                                        true -> al_put(al_put(al_put(M, "uses-heap", true), "has-f64s", true), "has-f64", true);
+                                        false -> case (Sub =:= 136) of
+                                            true -> al_put(al_put(M, "uses-heap", true), "has-i64v", true);
+                                            false -> case (Sub =:= 64) of
+                                                true -> al_put(al_put(M, "uses-heap", true), "has-ext-bytes", true);
+                                                false -> case (Sub =:= 152) of
+                                                    true -> al_put(al_put(M, "uses-heap", true), "has-i64s", true);
+                                                    false -> case (Sub =:= 168) of
+                                                        true -> al_put(al_put(M, "uses-heap", true), "has-map", true);
+                                                        false -> case (Sub =:= 184) of
+                                                            true -> al_put(al_put(M, "uses-heap", true), "has-i32v", true);
+                                                            false -> case (Sub =:= 200) of
+                                                                true -> al_put(al_put(M, "uses-heap", true), "has-slice", true);
+                                                                false -> case (Sub =:= 216) of
+                                                                    true -> al_put(al_put(M, "uses-heap", true), "has-f64", true);
+                                                                    false -> case (Sub =:= 248) of
+                                                                        true -> al_put(al_put(M, "uses-heap", true), "has-u8v", true);
+                                                                        false -> al_put(M, "uses-heap", true)
+                                                                    end
                                                                 end
                                                             end
                                                         end
@@ -1474,7 +1478,9 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
             end,
             M6 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "f64_vec")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_dot_batch")) orelse
-                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_beam_search"))) of
+                al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes_f32_beam_search")) orelse
+                (Nm =:= "rt_b_f32_vec_dot_batch") orelse
+                (Nm =:= "rt_b_f32_vec_dot_rows")) of
                 true -> al_put(M5, "has-f64v", true);
                 false -> M5
             end,
@@ -1488,7 +1494,9 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 true -> al_put(M7, "has-i64v", true);
                 false -> M7
             end,
-            M9 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "u8_vec")) orelse (Nm =:= "rt_b_bytes_from_tvec")) of
+            M9 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "u8_vec")) orelse
+                (Nm =:= "rt_b_bytes_from_tvec") orelse
+                (Nm =:= "rt_b_fd_pread_u8")) of
                 true -> al_put(M8, "has-u8v", true);
                 false -> M8
             end,
@@ -1528,6 +1536,7 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_u64_to_val") orelse
                 (Nm =:= "rt_w1d_u64_to_val") orelse
                 (Nm =:= "rt_w1d_i64_to_val") orelse
+                (Nm =:= "rt_w1d_i128_to_val") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "rt_b_u64")) orelse
                 (Nm =:= "rt_w1d_raws_at") orelse
                 (Nm =:= "rt_add2") orelse
@@ -1535,6 +1544,10 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_mul2") orelse
                 (Nm =:= "rt_div2") orelse
                 (Nm =:= "rt_mod2") orelse
+                (Nm =:= "rt_add2_fold") orelse
+                (Nm =:= "rt_sub2_fold") orelse
+                (Nm =:= "rt_mul2_fold") orelse
+                (Nm =:= "rt_neg") orelse
                 (Nm =:= "rt_b_add") orelse
                 (Nm =:= "rt_b_sub") orelse
                 (Nm =:= "rt_b_mul") orelse
@@ -1545,6 +1558,10 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_b_sys_time_ns") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse
                 (Nm =:= "rt_b_bytes_i64_at") orelse
+                (Nm =:= "rt_b_bytes_xxh64") orelse
+                (Nm =:= "rt_b_i32_vec_sum") orelse
+                (Nm =:= "rt_b_i32_vec_dot") orelse
+                (Nm =:= "rt_vref_i64s") orelse
                 (Nm =:= "rt_ext_bytes_u64_at") orelse
                 (Nm =:= "rt_ext_bytes_i64_at") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
@@ -1552,6 +1569,7 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_ffi_i64_to_val") orelse
                 (Nm =:= "rt_ffi_u64_to_val") orelse
                 (Nm =:= "rt_ffi_read_i64") orelse
+                (Nm =:= "rt_ffi_read_u64_be") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "i64_vec"))) of
                 true -> al_put(M13, "has-big", true);
                 false -> M13
@@ -1604,19 +1622,31 @@ xa_be_wasm_caps_scan_qval(Wl, M) ->
                                     false -> al_put(al_put(M, "uses-syms", true), "uses-heap", true)
                                 end
                             );
-                            false -> case (is_list(X) andalso X =/= []) of
-                                true -> xa_be_wasm_caps_scan_qval([al_car(X) | al_cons(al_cdr(X), Rem)], al_put(M, "uses-heap", true));
-                                false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                            false -> case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= '__xa_vec_lit')) of
+                                true -> xa_be_wasm_caps_scan_qval(
+                                    al_cons(al_cdr(X), Rem),
+                                    al_put(al_put(M, "has-vec", true), "uses-heap", true)
+                                );
+                                false -> case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= '__xa_map_lit')) of
                                     true -> xa_be_wasm_caps_scan_qval(
-                                        xa_be_wasm_caps_push_vec(X, al_wrap((al_len(X) - 1)), Rem),
-                                        al_put(al_put(al_put(M, "has-vec", true), "uses-syms", true), "uses-heap", true)
+                                        al_cons(al_cdr(X), Rem),
+                                        al_put(al_put(M, "has-map", true), "uses-heap", true)
                                     );
-                                    false -> case is_map(X) of
-                                        true -> xa_be_wasm_caps_scan_qval(
-                                            xa_be_wasm_caps_push_map(maps:keys(X), X, Rem),
-                                            al_put(al_put(al_put(M, "has-map", true), "uses-syms", true), "uses-heap", true)
-                                        );
-                                        false -> xa_be_wasm_caps_scan_qval(Rem, M)
+                                    false -> case (is_list(X) andalso X =/= []) of
+                                        true -> xa_be_wasm_caps_scan_qval([al_car(X) | al_cons(al_cdr(X), Rem)], al_put(M, "uses-heap", true));
+                                        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+                                            true -> xa_be_wasm_caps_scan_qval(
+                                                xa_be_wasm_caps_push_vec(X, al_wrap((al_len(X) - 1)), Rem),
+                                                al_put(al_put(al_put(M, "has-vec", true), "uses-syms", true), "uses-heap", true)
+                                            );
+                                            false -> case is_map(X) of
+                                                true -> xa_be_wasm_caps_scan_qval(
+                                                    xa_be_wasm_caps_push_map(maps:keys(X), X, Rem),
+                                                    al_put(al_put(al_put(M, "has-map", true), "uses-syms", true), "uses-heap", true)
+                                                );
+                                                false -> xa_be_wasm_caps_scan_qval(Rem, M)
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1790,7 +1820,7 @@ xa_be_wasm_caps_exp_params(Ps, M) ->
                 true -> al_put(al_put(M, "has-f64", true), "uses-heap", true);
                 false -> case ((Ty =:= "i64") orelse (Ty =:= "u64") orelse (Ty =:= "int")) of
                     true -> al_put(al_put(M, "has-big", true), "uses-heap", true);
-                    false -> case (Ty =:= "c-str") of
+                    false -> case ((Ty =:= "c-str") orelse (Ty =:= "c-bytes")) of
                         true -> al_put(M, "uses-heap", true);
                         false -> M
                     end
@@ -3636,26 +3666,24 @@ xa_be_wasm_dt_walk(Wl, Scrut, Blks, Blkidx, Ic, Fdef, Vt, Ublk, Dref, Arms, Keys
                                                                     (not maps:is_key(Eid, Seen1)) andalso
                                                                     (not al_null(xa_be_wasm_dt_match_blk(al_at(Blks, Eid), Eid, Scrut, Fdef, Vt, true))))
                                                             end)) of
-                                                            true ->
-                                                                xa_be_wasm_dt_walk(
-                                                                    al_cons([maps:get(al_nth(1, Eref), Blkidx, nil), Lo, Hi], Rest),
-                                                                    Scrut,
-                                                                    Blks,
-                                                                    Blkidx,
-                                                                    Ic,
-                                                                    Fdef,
-                                                                    Vt,
-                                                                    Ublk,
-                                                                    Dref,
-                                                                    Arms1,
-                                                                    Keys1,
-                                                                    Seen1
-                                                                );
-                                                            false ->
-                                                                case ((Dref =:= nil orelse Dref =:= []) orelse (Dref =:= Eref)) of
-                                                                    true -> xa_be_wasm_dt_walk(Rest, Scrut, Blks, Blkidx, Ic, Fdef, Vt, Ublk, Eref, Arms1, Keys1, Seen1);
-                                                                    false -> nil
-                                                                end
+                                                            true -> xa_be_wasm_dt_walk(
+                                                                al_cons([maps:get(al_nth(1, Eref), Blkidx, nil), Lo, Hi], Rest),
+                                                                Scrut,
+                                                                Blks,
+                                                                Blkidx,
+                                                                Ic,
+                                                                Fdef,
+                                                                Vt,
+                                                                Ublk,
+                                                                Dref,
+                                                                Arms1,
+                                                                Keys1,
+                                                                Seen1
+                                                            );
+                                                            false -> case ((Dref =:= nil orelse Dref =:= []) orelse (Dref =:= Eref)) of
+                                                                true -> xa_be_wasm_dt_walk(Rest, Scrut, Blks, Blkidx, Ic, Fdef, Vt, Ublk, Eref, Arms1, Keys1, Seen1);
+                                                                false -> nil
+                                                            end
                                                         end
                                                 end
                                             end
@@ -4063,21 +4091,19 @@ xa_be_wasm_leaf_i64_or(Ps, I, Seen, Acc) ->
 xa_be_wasm_leaf_u64_or(Ps, I, HasI32, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(HasI32, Acc);
-        false ->
-            case (al_str(al_cdr(al_car(Ps))) =:= "u64") of
-                true ->
-                    A1 = xa_be_wasm_asm(Acc, lget(I), i64(60), op(136), i64(0), op(82)),
-                    xa_be_wasm_leaf_u64_or(
-                        al_cdr(Ps),
-                        al_wrap((I + 1)),
-                        true,
-                        case al_truthy(HasI32) of
-                            true -> al_cons(114, A1);
-                            false -> A1
-                        end
-                    );
-                false -> xa_be_wasm_leaf_u64_or(al_cdr(Ps), al_wrap((I + 1)), HasI32, Acc)
-            end
+        false -> case (al_str(al_cdr(al_car(Ps))) =:= "u64") of
+            true -> A1 = xa_be_wasm_asm(Acc, lget(I), i64(60), op(136), i64(0), op(82)),
+            xa_be_wasm_leaf_u64_or(
+                al_cdr(Ps),
+                al_wrap((I + 1)),
+                true,
+                case al_truthy(HasI32) of
+                    true -> al_cons(114, A1);
+                    false -> A1
+                end
+            );
+            false -> xa_be_wasm_leaf_u64_or(al_cdr(Ps), al_wrap((I + 1)), HasI32, Acc)
+        end
     end.
 
 % local

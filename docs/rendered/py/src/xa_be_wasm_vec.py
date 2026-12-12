@@ -1076,7 +1076,8 @@ def xa_be_wasm_caps_all_subtypes(m):
     __th_12 = xa_be_wasm_mput("has-map", True, __th_11)
     __th_13 = xa_be_wasm_mput("has-vec", True, __th_12)
     __th_14 = xa_be_wasm_mput("has-big", True, __th_13)
-    return xa_be_wasm_mput("has-pid", True, __th_14)
+    __th_15 = xa_be_wasm_mput("has-pid", True, __th_14)
+    return xa_be_wasm_mput("has-ext-bytes", True, __th_15)
 
 # Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
 # local
@@ -1087,6 +1088,8 @@ def xa_be_wasm_caps_alloc_hdr(op_h, m):
         sub = (xa_air_v_op_arg1(op_h) & 248)
         if al_num_eq(sub, 24):
             return map_put(map_put(m, "uses-heap", True), "uses-syms", True)
+        elif al_num_eq(sub, 48):
+            return map_put(map_put(m, "uses-heap", True), "has-big", True)
         elif al_num_eq(sub, 56):
             return map_put(map_put(m, "uses-heap", True), "has-f64v", True)
         elif al_num_eq(sub, 72):
@@ -1181,7 +1184,9 @@ def xa_be_wasm_caps_rt_name(nm, m):
             map_put(m5, "has-f64v", True)
             if (al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) or
                 al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")) or
-                al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")))
+                al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search")) or
+                al_equal(nm, "rt_b_f32_vec_dot_batch") or
+                al_equal(nm, "rt_b_f32_vec_dot_rows"))
             else m5
         )
         m7 = (
@@ -1198,7 +1203,9 @@ def xa_be_wasm_caps_rt_name(nm, m):
         )
         m9 = (
             map_put(m8, "has-u8v", True)
-            if (al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) or al_equal(nm, "rt_b_bytes_from_tvec"))
+            if (al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) or
+                al_equal(nm, "rt_b_bytes_from_tvec") or
+                al_equal(nm, "rt_b_fd_pread_u8"))
             else m8
         )
         m10 = (map_put(m9, "has-slice", True) if al_truthy(xa_be_wasm_str_has_p(nm, "slice")) else m9)
@@ -1239,6 +1246,7 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_u64_to_val") or
             al_equal(nm, "rt_w1d_u64_to_val") or
             al_equal(nm, "rt_w1d_i64_to_val") or
+            al_equal(nm, "rt_w1d_i128_to_val") or
             al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) or
             al_equal(nm, "rt_w1d_raws_at") or
             al_equal(nm, "rt_add2") or
@@ -1246,6 +1254,10 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_mul2") or
             al_equal(nm, "rt_div2") or
             al_equal(nm, "rt_mod2") or
+            al_equal(nm, "rt_add2_fold") or
+            al_equal(nm, "rt_sub2_fold") or
+            al_equal(nm, "rt_mul2_fold") or
+            al_equal(nm, "rt_neg") or
             al_equal(nm, "rt_b_add") or
             al_equal(nm, "rt_b_sub") or
             al_equal(nm, "rt_b_mul") or
@@ -1256,6 +1268,10 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_b_sys_time_ns") or
             al_equal(nm, "rt_b_bytes_u64_at") or
             al_equal(nm, "rt_b_bytes_i64_at") or
+            al_equal(nm, "rt_b_bytes_xxh64") or
+            al_equal(nm, "rt_b_i32_vec_sum") or
+            al_equal(nm, "rt_b_i32_vec_dot") or
+            al_equal(nm, "rt_vref_i64s") or
             al_equal(nm, "rt_ext_bytes_u64_at") or
             al_equal(nm, "rt_ext_bytes_i64_at") or
             al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) or
@@ -1263,6 +1279,7 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_ffi_i64_to_val") or
             al_equal(nm, "rt_ffi_u64_to_val") or
             al_equal(nm, "rt_ffi_read_i64") or
+            al_equal(nm, "rt_ffi_read_u64_be") or
             al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec"))):
             return map_put(m13, "has-big", True)
         else:
@@ -1309,6 +1326,10 @@ def xa_be_wasm_caps_scan_qval(wl, m):
                 if al_equal(string_downcase(str(x)), "t")
                 else map_put(map_put(m, "uses-syms", True), "uses-heap", True)
             ))
+        elif (pairp(x) and al_eq(head(x), sym("__xa_vec_lit"))):
+            return xa_be_wasm_caps_scan_qval(cons(tail(x), rem), map_put(map_put(m, "has-vec", True), "uses-heap", True))
+        elif (pairp(x) and al_eq(head(x), sym("__xa_map_lit"))):
+            return xa_be_wasm_caps_scan_qval(cons(tail(x), rem), map_put(map_put(m, "has-map", True), "uses-heap", True))
         elif pairp(x):
             return xa_be_wasm_caps_scan_qval(cons(head(x), cons(tail(x), rem)), map_put(m, "uses-heap", True))
         elif vecp(x):
@@ -1420,7 +1441,7 @@ def xa_be_wasm_caps_exp_params(ps, m):
         return m
     else:
         ty = str(tail(head(ps)))
-        m1 = (map_put(map_put(m, "has-f64", True), "uses-heap", True) if (al_equal(ty, "f64") or al_equal(ty, "f32")) else (map_put(map_put(m, "has-big", True), "uses-heap", True) if (al_equal(ty, "i64") or al_equal(ty, "u64") or al_equal(ty, "int")) else (map_put(m, "uses-heap", True) if al_equal(ty, "c-str") else m)))
+        m1 = (map_put(map_put(m, "has-f64", True), "uses-heap", True) if (al_equal(ty, "f64") or al_equal(ty, "f32")) else (map_put(map_put(m, "has-big", True), "uses-heap", True) if (al_equal(ty, "i64") or al_equal(ty, "u64") or al_equal(ty, "int")) else (map_put(m, "uses-heap", True) if (al_equal(ty, "c-str") or al_equal(ty, "c-bytes")) else m)))
         return xa_be_wasm_caps_exp_params(tail(ps), m1)
 
 # Update capability flags across all export-c descriptors `exps`.

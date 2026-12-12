@@ -2082,6 +2082,7 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "gc-size") == nil) &&
 		(alGet(opts, "gc-max-heap") == nil) &&
 		(alGet(opts, "verify-ir") == nil) &&
+		(alGet(opts, "opt-size") == nil) &&
 		(!(alEqual(alGet(opts, "fp-contract"), "fast"))) &&
 		(alGet(opts, "profile") == nil) &&
 		(alGet(opts, "debug-info") == nil))
