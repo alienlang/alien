@@ -1459,7 +1459,7 @@ function xaAirRtCoreIoErrPart4(): unknown {
       [
         sym("let"),
         [
-          [sym("buf"), sym("ptr"), [sym("alloca"), 24n]],
+          [sym("buf_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 24n]]],
           [sym("i"), sym("i64"), 24n],
           [sym("v"), sym("i64"), sym("u")]
         ],
@@ -1469,7 +1469,7 @@ function xaAirRtCoreIoErrPart4(): unknown {
           [
             sym("progn"),
             [sym("set!"), sym("i"), 23n],
-            [sym("store"), sym("i8"), sym("buf"), 23n, [sym("trunc"), sym("i8"), 48n]]
+            [sym("store"), sym("i8"), [sym("i64->ptr"), sym("buf_i")], 23n, [sym("trunc"), sym("i8"), 48n]]
           ],
           [
             sym("while"),
@@ -1484,7 +1484,7 @@ function xaAirRtCoreIoErrPart4(): unknown {
               [
                 sym("store"),
                 sym("i8"),
-                sym("buf"),
+                [sym("i64->ptr"), sym("buf_i")],
                 sym("i"),
                 [sym("trunc"), sym("i8"), [sym("+"), 48n, sym("r")]]
               ],
@@ -1501,7 +1501,7 @@ function xaAirRtCoreIoErrPart4(): unknown {
           [
             sym("memcpy"),
             [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2n], 16n]],
-            [sym("ptr+"), sym("buf"), sym("i")],
+            [sym("i64->ptr"), [sym("+"), sym("buf_i"), sym("i")]],
             sym("n")
           ],
           [sym("ret"), sym("s")]
