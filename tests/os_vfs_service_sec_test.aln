@@ -302,10 +302,34 @@
       (write-file (cat root "/case/two") "two")
       (check (not (at (h/os-host-load root) 0)) "folded directory alias fails the mount"))))
 
+;; Build a deeply nested list structure of depth d around leaf for O(1)-stack conversion regression.
+(def- nest-list-loop ((d i64) (acc any)) -> any
+  (if (fx<= d 0) acc (nest-list-loop (fx- d 1) (list acc))))
+
+;; Unwrap d single-element vectors to verify nested structure preservation in O(1) stack.
+(def- unwrap-vec-loop ((d i64) (v any)) -> any
+  (if (fx<= d 0) v (unwrap-vec-loop (fx- d 1) (at v 0))))
+
+;; Verify os-service-to-json converts deep nested lists/maps/principals in O(1) stack without overflow.
+(def- test-service-json-o1-stack () -> bool
+  (let* ((leaf (map "ok" nil "valid" t "who" (y/make-principal 7 "app" 2) "nums" (vec 1 2 3)))
+         (deep (nest-list-loop 500 leaf))
+         (conv (sv/os-service-to-json deep))
+         (inner (unwrap-vec-loop 500 conv))
+         (who (get inner "who")))
+    (check (and (mapp inner)
+                (eq (get inner "ok") (j/json-false))
+                (eq (get inner "valid") (j/json-true))
+                (fx= (get who "boot_id") 7)
+                (equal (get who "dom") "app")
+                (fx= (get who "gen") 2)
+                (equal (get inner "nums") (vec 1 2 3)))
+           "os-service-to-json handles 500-deep nesting, bool keys, principals, and vectors in O(1) stack")))
+
 ;; Run the pure regressions, then mount a private filesystem fixture that is always cleaned up.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (test-paths) (test-init) (test-cas) (test-rpc) (test-write-replay) (test-broker-write)
-  (test-list-order) (test-rights) (test-response-limit)
+  (test-list-order) (test-rights) (test-response-limit) (test-service-json-o1-stack)
   (sh/with-temp-dir "alien-os-vfs-sec" host-fixture)
   (print "PASS os_vfs_service_sec_test: paths, manifests, CAS, quotas, RPC, FIFO and host confinement")
   0)
