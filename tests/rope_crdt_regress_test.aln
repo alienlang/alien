@@ -273,9 +273,42 @@
       (ckb "R10 one-sided clean merge over max-output-bytes fails cleanly" (r/err-p r-clean))
       (ckb "R10 union merge over max-output-bytes fails cleanly" (r/err-p r-union)))))
 
+;; Builds n sequential single-byte insert ops for crdt_wire O(1)-stack decode regression.
+(def- mk-wire-ops ((n i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx<= n 0) acc
+    (mk-wire-ops (fx- n 1) (cons (rga/RgaIns 1 n n (if (fx= n 1) 0 (fxor (fxshl 1 36) (fx- n 1))) "a") acc))))
+
+;; Builds n alternating clean+conflict merge3 blocks for coalesce-clean O(1)-stack regression.
+(def- mk-m3-blocks ((n i64) (i i64) (mode i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((pfx (cat "k" (str i) "_"))
+           (blk (cond
+                  ((fx= mode 0) (cat pfx "1\n" pfx "2\n" pfx "3\n" pfx "4\n" pfx "X\n"))
+                  ((fx= mode 1) (cat pfx "1\n" pfx "2o\n" pfx "3\n" pfx "4\n" pfx "O\n"))
+                  (t (cat pfx "1\n" pfx "2\n" pfx "3\n" pfx "4\n" pfx "T\n")))))
+      (mk-m3-blocks n (fx+ i 1) mode (strbuf-push-str! sb blk)))))
+
+;; R11: crdt_wire read-ops and merge3 coalesce-clean run in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- t-r11-wasm-stack ((tl Tally)) -> Tally
+  (let* ((ops-ok (match (cw/crdt-encode-ops (mk-wire-ops 5000 nil))
+                   ((r/Ok bs)
+                    (match (cw/crdt-decode-ops bs (rga/crdt-default-limits))
+                      ((r/Ok ds) (fx= (len ds) 5000))
+                      (_ nil)))
+                   (_ nil)))
+         (b (mk-m3-blocks 3500 0 0 (strbuf-new 120000)))
+         (o (mk-m3-blocks 3500 0 1 (strbuf-new 120000)))
+         (t0 (mk-m3-blocks 3500 0 2 (strbuf-new 120000)))
+         (m3-ok (match (m3/merge3 b o t0)
+                  ((r/Ok mr) (fx= (m3/mergeresult-conflicts mr) 3500))
+                  (_ nil))))
+    (->> tl
+      (ckb "R11 crdt_wire decodes 5,000 ops in O(1) stack" ops-ok)
+      (ckb "R11 merge3 coalesces 3,500 alternating clean+conflict runs in O(1) stack" m3-ok))))
+
 ;; Runs every regression group.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10))))
+  (let ((tl (->> (make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10) (t-r11-wasm-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (tally-fails tl)))))))
