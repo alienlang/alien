@@ -362,7 +362,13 @@
         (lambda () -> bool
           (equal (ok-str (sz/html-sanitize (cat "<img src=\"data:image/png;base64," (rep "QUJD" 500) "\" alt=\"" (rep "a" 100)
                                                 "\"><a href=\"https://example.com/" (rep "p" 400) "?q=1&amp;r=2\">l</a>")))
-                 (cat "<img alt=\"" (rep "a" 100) "\"><a href=\"https://example.com/" (rep "p" 400) "?q=1&amp;r=2\">l</a>")))))))
+                 (cat "<img alt=\"" (rep "a" 100) "\"><a href=\"https://example.com/" (rep "p" 400) "?q=1&amp;r=2\">l</a>"))))
+      (probe "scan2 and scan3 multi-branch selector lists match in document order"
+        (lambda () -> bool
+          (let* ((doc (doc-of (h/html-parse "<div><p class=\"a\">1</p><span class=\"b\">2</span><em class=\"c\">3</em></div>")))
+                 (q2 (match (css/css-query-all doc "p.a, span.b") ((res/Ok xs) (length xs)) (_ -1)))
+                 (q3 (match (css/css-query-all doc "p.a, span.b, em.c") ((res/Ok xs) (length xs)) (_ -1))))
+            (and (fx= q2 2) (fx= q3 3))))))))
 
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
