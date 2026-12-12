@@ -227,6 +227,15 @@ static void refs(void) {
     CHECK(out[0] == 18 && out[3] == 21);
     rt_dw_uhm_ref(out, 4, NULL, 0);
     CHECK(!out[0] && !out[3]);
+#ifndef RT_DW_TEST_LINKED
+    /* Zero-length RAW decode must not invoke memcpy(NULL, NULL, 0) UB; NULL non-empty or width==0 rejected. */
+    uint8_t raw4[4] = {1, 2, 3, 4};
+    uint8_t raw_out[4] = {0};
+    CHECK(dw_decode_column(NULL, 0, 4, RT_DW_RAW, false, NULL, 0));
+    CHECK(!dw_decode_column(NULL, 1, 4, RT_DW_RAW, false, raw4, 4));
+    CHECK(!dw_decode_column(raw_out, 1, 4, RT_DW_RAW, false, NULL, 4));
+    CHECK(!dw_decode_column(raw_out, 1, 0, RT_DW_RAW, false, raw4, 0));
+#endif
 }
 
 typedef struct { int fd; const uint8_t *p; size_t bytes; } Writer;
