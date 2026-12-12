@@ -2404,23 +2404,28 @@ def xcl_run_syms(s: str, arch: str, syms, names, req: bool, ok: bool, cnt: int) 
             return xcl_run_syms(s, arch, syms, tail(names), req, (ok if al_truthy(xcl_report(arch, nm, r, al_at(e, 2))) else None), al_wrap((cnt + 1)))
 
 # --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-# !caps: (!io !fs-ro)
+# !caps: (!io !fs-ro !try)
 def xcl_run_elf(path: str, want) -> bool:
-    s = read_file(path)
-    pe = xcl_elf(s)
-    if stringp(pe):
-        print(("CT-LEAF FAIL " + path + ": " + pe))
+    rf = xa_try((lambda : read_file(path)))
+    if (not (vecp(rf) and al_eq(al_at(rf, 0), sym("ok")))):
+        print(("CT-LEAF FAIL " + path + ": read error: " + str((al_at(rf, 1) if vecp(rf) else rf))))
         return None
     else:
-        arch = al_at(pe, 0)
-        syms = al_at(pe, 1)
-        r = (
-            xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), None, True, 0)
-            if (want is None)
-            else xcl_run_syms(s, arch, syms, want, True, True, 0)
-        )
-        print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + str(tail(r)) + " leaves audited, " + ("all pass" if al_truthy(head(r)) else "FAIL")))
-        return (al_bool((tail(r) > 0)) if al_truthy(head(r)) else None)
+        s = al_at(rf, 1)
+        pe = xcl_elf(s)
+        if stringp(pe):
+            print(("CT-LEAF FAIL " + path + ": " + pe))
+            return None
+        else:
+            arch = al_at(pe, 0)
+            syms = al_at(pe, 1)
+            r = (
+                xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), None, True, 0)
+                if (want is None)
+                else xcl_run_syms(s, arch, syms, want, True, True, 0)
+            )
+            print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + str(tail(r)) + " leaves audited, " + ("all pass" if al_truthy(head(r)) else "FAIL")))
+            return (al_bool((tail(r) > 0)) if al_truthy(head(r)) else None)
 
 # --ct-leaf-hex <hex>: audit a raw instruction stream for arch under the policy of leaf name nm (default: pointer
 # arguments, no verdict branches). True on success.

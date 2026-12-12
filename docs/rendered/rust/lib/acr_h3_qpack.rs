@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 6 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 6 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1126,7 +1126,18 @@ pub mod acr_h3_qpack {
         int_truncated_bounded_p(s, off, n, qint_max())
     }
 
-    /// True when a string literal starting at off is truncated and its declared length fits in max-len.
+    /// Maximum wire bytes for a string literal of at most max-len decoded bytes.
+    /// When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+    // local
+    fn str_wire_max(s: String, off: i64, n: i64, max_len: i64) -> i64 {
+        if ((off >= 0) && (off < s.len()) && (!((al_at(s, off) & al_wrap((1 << (n & 63)))) == 0))) {
+            al_wrap(al_div(al_wrap((al_wrap((max_len * 30)) + 7)), 8))
+        } else {
+            max_len
+        }
+    }
+
+    /// True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
     // local
     fn str_truncated_p(s: String, off: i64, n: i64, max_len: i64) -> bool {
         if (max_len < 0) {
@@ -1134,11 +1145,12 @@ pub mod acr_h3_qpack {
         } else if (off >= s.len()) {
             true
         } else {
+            let wmax = str_wire_max(s, off, n, max_len);
             let r = qpack_decode_int(s, off, n);
             if r.is_none() {
-                int_truncated_bounded_p(s, off, n, max_len)
+                int_truncated_bounded_p(s, off, n, wmax)
             } else {
-                ((head(r) >= 0) && ((head(r) <= max_len) && (head(r) > al_wrap((s.len() - tail(r))))))
+                ((head(r) >= 0) && ((head(r) <= wmax) && (head(r) > al_wrap((s.len() - tail(r))))))
             }
         }
     }
@@ -1163,7 +1175,7 @@ pub mod acr_h3_qpack {
     }
 
     /// Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-    /// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+    /// 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
     // local
     fn str_need_bytes(s: String, off: i64, n: i64, max_len: i64, tail_2: i64) -> i64 {
         let slen = s.len();
@@ -1172,9 +1184,10 @@ pub mod acr_h3_qpack {
         } else if (off >= slen) {
             al_wrap((off + al_wrap((1 + tail_2))))
         } else {
+            let wmax = str_wire_max(s, off, n, max_len);
             let r = qpack_decode_int(s, off, n);
             if r.is_none() {
-                if al_truthy(&(int_truncated_bounded_p(s, off, n, max_len))) {
+                if al_truthy(&(int_truncated_bounded_p(s, off, n, wmax))) {
                     al_wrap((slen + 1))
                 } else {
                     -1
@@ -1182,7 +1195,7 @@ pub mod acr_h3_qpack {
             } else {
                 let dlen = head(r);
                 let start = tail(r);
-                if ((dlen < 0) || (dlen > max_len)) {
+                if ((dlen < 0) || (dlen > wmax)) {
                     -1
                 } else {
                     let need = al_wrap((al_wrap((start + dlen)) + tail_2));
@@ -1512,7 +1525,7 @@ pub mod acr_h3_qpack {
                         make_qpackstreamres(tbl, "", 514)
                     }
                 } else if ((head(r) <= 0) ||
-                    (al_wrap((qpacktable_known_received(tbl) + head(r))) > qpacktable_insert_count(tbl))) {
+                    (head(r) > al_wrap((qpacktable_insert_count(tbl) - qpacktable_known_received(tbl))))) {
                     make_qpackstreamres(tbl, "", 514)
                 } else {
                     dec_stream_loop(qpacktable_with_known_received(tbl, al_wrap((qpacktable_known_received(tbl) + head(r)))), buf, tail(r))

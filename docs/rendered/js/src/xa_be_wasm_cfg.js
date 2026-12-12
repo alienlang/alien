@@ -550,8 +550,13 @@ function xaBeWasmScfgNeedLbls(blks1, succs1, inlif, i, nr, m) {
         : al_wrap((i + 2n))
     );
     const il = (inlif.get(i) ?? null);
-    const skipJ = ((il === null) ? null : nth(1n, il));
-    return xaBeWasmScfgNeedLbls(blks1, succs1, inlif, al_wrap((i + 1n)), nr, xaBeWasmScfgMarkVs((succs1.get(i) ?? null), minJ, skipJ, m));
+    const is2 = (al_bool((!(il === null))) && pairp(tail(tail(tail(tail(il))))));
+    const m1 = (
+      al_truthy(is2)
+        ? m
+        : xaBeWasmScfgMarkVs((succs1.get(i) ?? null), minJ, ((il === null) ? null : nth(1n, il)), m)
+    );
+    return xaBeWasmScfgNeedLbls(blks1, succs1, inlif, (al_truthy(is2) ? al_wrap((i + 3n)) : al_wrap((i + 1n))), nr, m1);
   }
 }
 
@@ -650,7 +655,12 @@ function xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i, nr, inlif, s
         : null
     );
     if ((!al_truthy(ok0))) {
-      return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 1n)), nr, inlif, skip);
+      const il2 = xaBeWasmScfgInlif2Try(blks1, bidx1, preds1, lend, ends, bi, nr);
+      if ((!(il2 === null))) {
+        return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 3n)), nr, mapPut(inlif, bi, il2), mapPut(mapPut(skip, al_wrap((bi + 1n)), true), al_wrap((bi + 2n)), true));
+      } else {
+        return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, al_wrap((i + 1n)), nr, inlif, skip);
+      }
     } else {
       const args = xaAirTermArgs(tm);
       const bt = nth(1n, args);
@@ -710,35 +720,39 @@ function xaBeWasmScfgEmitMidTerm(tm, mid, join, fx_2, mc, acc) {
   }
 }
 
-/** Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`). */
+/** Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`). */
 function xaBeWasmScfgEmitInlif(blks, bi, il, fx_2, mc, acc) {
-  const mid = nth(0n, il);
-  const join = nth(1n, il);
-  const ej = nth(2n, il);
-  const invP = nth(3n, il);
-  const b0 = xaAirVBlkAt(blks, bi);
-  const i0 = xaAirBlkInsts(b0);
-  const r0 = xaBeWasmEmitInsts(i0, 0n, xaAirVNinsts(i0), bi, fx_2, mc, acc);
-  const bm = xaAirVBlkAt(blks, mid);
-  const c0 = nth(0n, xaAirTermArgs(xaAirBlkTerm(b0)));
-  const sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, tail(r0), head(r0));
-  if ((!(sel === null))) {
-    return sel;
+  if (pairp(tail(tail(tail(tail(il)))))) {
+    return xaBeWasmScfgEmitInlif2(blks, bi, il, fx_2, mc, acc);
   } else {
-    const r1 = xaBeWasmEdgeCopy(ej, join, fx_2, tail(r0), head(r0));
-    const r2 = xaBeWasmPushBrCond(c0, invP, fx_2, tail(r1), head(r1));
-    const im = xaAirBlkInsts(bm);
-    const r3 = xaBeWasmEmitInsts(
-      im,
-      0n,
-      xaAirVNinsts(im),
-      mid,
-      mapPut(fx_2, "cur-bi", mid),
-      tail(r2),
-      xaObjWasmIf(64n, head(r2))
-    );
-    const r4 = xaBeWasmScfgEmitMidTerm(xaAirBlkTerm(bm), mid, join, mapPut(fx_2, "cur-bi", mid), tail(r3), head(r3));
-    return cons(xaObjWasmEnd(head(r4)), tail(r4));
+    const mid = nth(0n, il);
+    const join = nth(1n, il);
+    const ej = nth(2n, il);
+    const invP = nth(3n, il);
+    const b0 = xaAirVBlkAt(blks, bi);
+    const i0 = xaAirBlkInsts(b0);
+    const r0 = xaBeWasmEmitInsts(i0, 0n, xaAirVNinsts(i0), bi, fx_2, mc, acc);
+    const bm = xaAirVBlkAt(blks, mid);
+    const c0 = nth(0n, xaAirTermArgs(xaAirBlkTerm(b0)));
+    const sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, tail(r0), head(r0));
+    if ((!(sel === null))) {
+      return sel;
+    } else {
+      const r1 = xaBeWasmEdgeCopy(ej, join, fx_2, tail(r0), head(r0));
+      const r2 = xaBeWasmPushBrCond(c0, invP, fx_2, tail(r1), head(r1));
+      const im = xaAirBlkInsts(bm);
+      const r3 = xaBeWasmEmitInsts(
+        im,
+        0n,
+        xaAirVNinsts(im),
+        mid,
+        mapPut(fx_2, "cur-bi", mid),
+        tail(r2),
+        xaObjWasmIf(64n, head(r2))
+      );
+      const r4 = xaBeWasmScfgEmitMidTerm(xaAirBlkTerm(bm), mid, join, mapPut(fx_2, "cur-bi", mid), tail(r3), head(r3));
+      return cons(xaObjWasmEnd(head(r4)), tail(r4));
+    }
   }
 }
 
@@ -3980,6 +3994,8 @@ function xaBeWasmP6PeepDedupSelftest() {
   } else if ((!(al_equal((al.get("xstr_2") ?? null), "xstr_1") &&
     al_equal((al.get("xbw_df64_1") ?? null), "xbw_df64_0")))) {
     throw new Error(("p6 dedup M2 missed immutable dedup: " + formatSexp(al)));
+  } else if ((!al_truthy(xaBeWasmWave2Selftest()))) {
+    throw new Error("wasm wave2 selftest failed");
   } else {
     return true;
   }
@@ -4551,7 +4567,7 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
       } else {
         return xaBeWasmPeepI64Const(rest, acc);
       }
-    })() : (((op === 172n) || (op === 173n)) ? (() => {
+    })() : ((op === 167n) ? xaBeWasmPeepWrapExt(rest, acc) : (((op === 172n) || (op === 173n)) ? (() => {
       const m0 = xaBeWasmPeepExtZ(rest, acc);
       if ((!(m0 === null))) {
         return [head(m0), head(tail(m0)), tail(tail(m0))];
@@ -4582,7 +4598,7 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
           return xaBeWasmPeepEqzIf(rest, acc);
         }
       }
-    })() : null))))))))))));
+    })() : null)))))))))))));
     if ((!(m === null))) {
       return xaBeWasmPeepBytes(nth(0n, m), nth(1n, m), cstk, nth(2n, m));
     } else if (al_truthy(xaBeWasmPeepPurePushP(op))) {
@@ -4608,11 +4624,11 @@ function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
   }
 }
 
-/** Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body. */
+/** Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body. */
 function xaBeWasmPeepOpt(body, np) {
   const b0 = xaBeWasmPeepCopyFwd(body, np);
   const cnt = xaBeWasmPeepCount(b0, new Map(), new Map(), new Map());
-  const b1 = xaBeWasmPeepDeadRw(b0, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null);
+  const b1 = xaBeWasmHoistBlkSuf(xaBeWasmPeepDeadRw(b0, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null));
   const b2 = xaBeWasmPeepBytes(b1, null, null, null);
   return xaBeWasmPeepDeadBlocks(b2);
 }
@@ -4986,7 +5002,7 @@ function xaBeWasmFinishOne(r, tidx, amap, thunks, trapFn, stubM) {
   const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(1n, r), nth(3n, r));
   const crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(head(cp)), np, stubM);
   const cmap = tail(cp);
-  const lr = xaObjWasmPpRelocal(crev, np, nth(3n, r));
+  const lr = xaBeWasmRelocalFreq(crev, np, nth(3n, r));
   const nspec = (pairp(tail(tail(tail(tail(tail(r)))))) ? nth(5n, r) : null);
   const crev2 = ((nspec === null) ? crev : xaBeWasmPatchNat(crev, np, xaObjWasmLen(head(lr)), nspec));
   const lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, tail(lr), np) : tail(lr));

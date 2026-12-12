@@ -67,7 +67,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /** Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown. */
 // local
-/** @caps (!fs-ro !exec) */
+/** @caps (!fs-ro !exec !try) */
 function xalStCpus(): bigint {
   if ((!al_truthy(xalExecutableP("/usr/bin/nproc")))) {
     return 1n;

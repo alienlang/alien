@@ -1188,7 +1188,7 @@ fn xav_check_compact_encoding(comp: String, td: String) -> (bool, String) {
 
 /// Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
 // local
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fn xav_run_check_enc_vs_gas_quiet(comp: String, td: String) -> Val {
     let objdump = xav_resolve_tool("objdump");
     let gas = xav_resolve_tool("as");
@@ -1316,7 +1316,7 @@ fn xav_check_avx2_int_encoding(comp: String, td: String) -> (bool, String) {
 }
 
 /// Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
     let (ok, msg) = xav_check_compact_encoding(comp, td);
     if ok.is_none() {
@@ -1342,7 +1342,7 @@ pub fn xav_run_check_encoder_quiet(comp: String, td: String) -> Val {
 }
 
 /// Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xav_run_check_encoder(comp: String, td: String) -> Val {
     let (ok, msg, skip_msg) = xav_run_check_encoder_quiet(comp, td);
     if (!skip_msg.is_none()) {

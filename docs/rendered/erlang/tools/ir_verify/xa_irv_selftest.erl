@@ -3902,7 +3902,7 @@ end)};
 
 %% Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
 % local
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xav_find_alien_cli(string()) -> string().
 xav_find_alien_cli(Comp) ->
     I = xav_last_slash(Comp, al_wrap((al_len(Comp) - 1))),
@@ -3928,7 +3928,7 @@ xav_find_alien_cli(Comp) ->
 
 %% Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 % local
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xav_write_gql_reg(string(), string()) -> string().
 xav_write_gql_reg(Comp, Td) ->
     OutP = (Td ++ "/reg_gql.aln"),

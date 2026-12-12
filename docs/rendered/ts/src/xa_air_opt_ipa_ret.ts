@@ -3280,7 +3280,15 @@ function xaAirOptLlArgFacts(opnd: unknown, valtbl: unknown, blocks: unknown): un
       })() : ((al_equal(op, "h.const") &&
         pairp(as) &&
         al_eq(xaAirVOpTag(head(as)), sym("imm-i")) &&
-        al_truthy(xaAirLFixnumFits(xaAirVOpArg1(head(as))))) ? ["range", xaAirVOpArg1(head(as)), xaAirVOpArg1(head(as))] : xaAirOptHDefProvenFact(op, as)));
+        al_truthy(xaAirLFixnumFits(xaAirVOpArg1(head(as))))) ? ["range", xaAirVOpArg1(head(as)), xaAirVOpArg1(head(as))] : ((al_equal(op, "l.fix.word") &&
+        pairp(as) &&
+        al_eq(xaAirVOpTag(head(as)), sym("imm-i")) &&
+        al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(as)))) &&
+        ((xaAirVOpArg1(head(as)) & 7n) === 0n) &&
+        al_truthy(xaAirLFixnumFits(al_div(xaAirVOpArg1(head(as)), 8n)))) ? (() => {
+        const kv = al_div(xaAirVOpArg1(head(as)), 8n);
+        return ["range", kv, kv];
+      })() : xaAirOptHDefProvenFact(op, as))));
       const fs1 = ((pf === null) ? fs : xaAirOptFactsAdd(fs, pf));
       if ((pairp(pf) && al_equal(head(pf), "range"))) {
         return xaAirOptFactsAdd(fs1, "fix");
@@ -3295,8 +3303,7 @@ function xaAirOptLlArgFacts(opnd: unknown, valtbl: unknown, blocks: unknown): un
   }
 }
 
-// local
-function xaAirOptLlFactsCoverP(need: unknown, have: unknown): unknown {
+export function xaAirOptLlFactsCoverP(need: unknown, have: unknown): unknown {
   if ((need === null)) {
     return true;
   } else if (al_truthy(xaAirOptLicmFactsSubP([head(need)], have))) {
@@ -3669,8 +3676,7 @@ function xaAirOptLlApply(fn: unknown, hit: unknown): unknown {
 }
 
 /** Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget. */
-// local
-function xaAirOptLlFnLoop(fn: unknown, cands: unknown, rem: bigint, budget: bigint): unknown {
+export function xaAirOptLlFnLoop(fn: unknown, cands: unknown, rem: bigint, budget: bigint): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   if (((rem <= 0n) || (budget <= 0n) || (nb > 190n))) {

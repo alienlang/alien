@@ -3200,7 +3200,15 @@ fn xa_air_opt_ll_arg_facts(opnd: Val, valtbl: Val, blocks: Val) -> Val {
             } } else { (if ((op == "h.const") &&
                 pairp(as_) &&
                 al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) &&
-                al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(as_)))))) { vec!["range", xa_air_v_op_arg1(head(as_)), xa_air_v_op_arg1(head(as_))] } else { xa_air_opt_h_def_proven_fact(op, as_) }) });
+                al_truthy(&(xa_air_l_fixnum_fits(xa_air_v_op_arg1(head(as_)))))) { vec!["range", xa_air_v_op_arg1(head(as_)), xa_air_v_op_arg1(head(as_))] } else { (if ((op == "l.fix.word") &&
+                pairp(as_) &&
+                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-i")) &&
+                al_truthy(&(xa_air_s3_fixnum_p(xa_air_v_op_arg1(head(as_))))) &&
+                ((xa_air_v_op_arg1(head(as_)) & 7) == 0) &&
+                al_truthy(&(xa_air_l_fixnum_fits(al_div(xa_air_v_op_arg1(head(as_)), 8))))) { {
+                let kv = al_div(xa_air_v_op_arg1(head(as_)), 8);
+                vec!["range", kv, kv]
+            } } else { xa_air_opt_h_def_proven_fact(op, as_) }) }) });
             let fs1 = (if pf.is_none() { fs } else { xa_air_opt_facts_add(fs, pf) });
             if (pairp(pf) && (head(pf) == "range")) {
                 xa_air_opt_facts_add(fs1, "fix")
@@ -3215,8 +3223,7 @@ fn xa_air_opt_ll_arg_facts(opnd: Val, valtbl: Val, blocks: Val) -> Val {
     }
 }
 
-// local
-fn xa_air_opt_ll_facts_cover_p(need: Val, have: Val) -> Val {
+pub fn xa_air_opt_ll_facts_cover_p(need: Val, have: Val) -> Val {
     if need.is_none() {
         true
     } else if al_truthy(&(xa_air_opt_licm_facts_sub_p(vec![head(need)], have))) {
@@ -3603,8 +3610,7 @@ fn xa_air_opt_ll_apply(fn_: Val, hit: Val) -> Val {
 }
 
 /// Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-// local
-fn xa_air_opt_ll_fn_loop(fn_: Val, cands: Val, rem: i64, budget: i64) -> Val {
+pub fn xa_air_opt_ll_fn_loop(fn_: Val, cands: Val, rem: i64, budget: i64) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     if ((rem <= 0) || (budget <= 0) || (nb > 190)) {

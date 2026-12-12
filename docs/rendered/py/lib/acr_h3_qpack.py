@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 6 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 6 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -828,7 +828,18 @@ def acr_h3_qpack__int_truncated_bounded_p(s: str, off: int, n: int, max_val: int
 def acr_h3_qpack__int_truncated_p(s: str, off: int, n: int) -> bool:
     return acr_h3_qpack__int_truncated_bounded_p(s, off, n, acr_h3_qpack__qint_max())
 
-# True when a string literal starting at off is truncated and its declared length fits in max-len.
+# Maximum wire bytes for a string literal of at most max-len decoded bytes.
+# When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+# local
+def acr_h3_qpack__str_wire_max(s: str, off: int, n: int, max_len: int) -> int:
+    if ((off >= 0) and
+        (off < al_len(s)) and
+        (not al_num_eq((al_at(s, off) & al_wrap((1 << (n & 63)))), 0))):
+        return al_wrap((al_wrap((al_wrap((max_len * 30)) + 7)) // 8))
+    else:
+        return max_len
+
+# True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
 # local
 def acr_h3_qpack__str_truncated_p(s: str, off: int, n: int, max_len: int) -> bool:
     if (max_len < 0):
@@ -836,13 +847,14 @@ def acr_h3_qpack__str_truncated_p(s: str, off: int, n: int, max_len: int) -> boo
     elif (off >= al_len(s)):
         return True
     else:
+        wmax = acr_h3_qpack__str_wire_max(s, off, n, max_len)
         r = acr_h3_qpack__qpack_decode_int(s, off, n)
         if (r is None):
-            return acr_h3_qpack__int_truncated_bounded_p(s, off, n, max_len)
+            return acr_h3_qpack__int_truncated_bounded_p(s, off, n, wmax)
         else:
             return (
                 al_bool((head(r) >= 0)) and
-                (al_bool((head(r) <= max_len)) and al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
+                (al_bool((head(r) <= wmax)) and al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
             )
 
 # Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
@@ -861,7 +873,7 @@ def acr_h3_qpack__enc_ref_name(tbl: AcrH3Qpack__QpackTable, is_st: bool, idx: in
             return acr_h3_qpack__qpackentry_name(e)
 
 # Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-# 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+# 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
 # local
 def acr_h3_qpack__str_need_bytes(s: str, off: int, n: int, max_len: int, tail_2: int) -> int:
     slen = al_len(s)
@@ -870,16 +882,17 @@ def acr_h3_qpack__str_need_bytes(s: str, off: int, n: int, max_len: int, tail_2:
     elif (off >= slen):
         return al_wrap((off + al_wrap((1 + tail_2))))
     else:
+        wmax = acr_h3_qpack__str_wire_max(s, off, n, max_len)
         r = acr_h3_qpack__qpack_decode_int(s, off, n)
         if (r is None):
-            if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, n, max_len)):
+            if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, n, wmax)):
                 return al_wrap((slen + 1))
             else:
                 return -1
         else:
             dlen = head(r)
             start = tail(r)
-            if ((dlen < 0) or (dlen > max_len)):
+            if ((dlen < 0) or (dlen > wmax)):
                 return -1
             else:
                 need = al_wrap((al_wrap((start + dlen)) + tail_2))
@@ -1150,7 +1163,7 @@ def acr_h3_qpack__dec_stream_loop(tbl: AcrH3Qpack__QpackTable, buf: str, off: in
                 else:
                     return acr_h3_qpack__make_qpackstreamres(tbl, "", 514)
             elif ((head(r) <= 0) or
-                (al_wrap((acr_h3_qpack__qpacktable_known_received(tbl) + head(r))) > acr_h3_qpack__qpacktable_insert_count(tbl))):
+                (head(r) > al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - acr_h3_qpack__qpacktable_known_received(tbl))))):
                 return acr_h3_qpack__make_qpackstreamres(tbl, "", 514)
             else:
                 return acr_h3_qpack__dec_stream_loop(acr_h3_qpack__qpacktable_with_known_received(

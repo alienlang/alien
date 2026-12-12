@@ -592,33 +592,43 @@ function xaBeWasmBrArm(bref, bi, d, fx, mc, acc) {
   }
 }
 
-/** Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes. */
+/** Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity. */
 function xaBeWasmEmitBr(args, bi, fx, mc, acc) {
   const c0 = nth(0n, args);
   const bt = nth(1n, args);
   const bf = nth(2n, args);
-  const tf = xaBeWasmFallP(bt, bi, fx);
-  const ff = xaBeWasmFallP(bf, bi, fx);
-  if (al_truthy(xaBeWasmBrifP(bt, bi, fx))) {
-    const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
-    return xaBeWasmEdge(bf, bi, 0n, fx, tail(r0), xaBeWasmBrif(bt, bi, 0n, fx, head(r0)));
-  } else if (al_truthy(xaBeWasmBrifP(bf, bi, fx))) {
-    const r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc);
-    return xaBeWasmEdge(bt, bi, 0n, fx, tail(r0), xaBeWasmBrif(bf, bi, 0n, fx, head(r0)));
-  } else if ((al_truthy(ff) && (xaAirVOpArg2(bf) === null))) {
-    const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
-    const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
-    return cons(xaObjWasmEnd(head(r1)), tail(r1));
-  } else if ((al_truthy(tf) && (xaAirVOpArg2(bt) === null))) {
-    const r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc);
-    const r1 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
-    return cons(xaObjWasmEnd(head(r1)), tail(r1));
+  const sel = xaBeWasmEmitBrSelect(c0, bt, bf, bi, fx, mc, acc);
+  if ((!(sel === null))) {
+    return sel;
   } else {
-    const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
-    const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
-    const r2 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r1), xaObjWasmElse(head(r1)));
-    const a1 = xaObjWasmEnd(head(r2));
-    return cons(((al_truthy(tf) || al_truthy(ff)) ? a1 : xaObjWasmUnreachable(a1)), tail(r2));
+    const tf = xaBeWasmFallP(bt, bi, fx);
+    const ff = xaBeWasmFallP(bf, bi, fx);
+    const btBi = xaBeWasmBrifP(bt, bi, fx);
+    const bfBi = xaBeWasmBrifP(bf, bi, fx);
+    if ((al_truthy(btBi) && al_truthy(bfBi) && al_truthy(xaBeWasmBrPreferInvP(c0, fx)))) {
+      const r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc);
+      return xaBeWasmEdge(bt, bi, 0n, fx, tail(r0), xaBeWasmBrif(bf, bi, 0n, fx, head(r0)));
+    } else if (al_truthy(btBi)) {
+      const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
+      return xaBeWasmEdge(bf, bi, 0n, fx, tail(r0), xaBeWasmBrif(bt, bi, 0n, fx, head(r0)));
+    } else if (al_truthy(bfBi)) {
+      const r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc);
+      return xaBeWasmEdge(bt, bi, 0n, fx, tail(r0), xaBeWasmBrif(bf, bi, 0n, fx, head(r0)));
+    } else if ((al_truthy(ff) && (xaAirVOpArg2(bf) === null))) {
+      const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
+      const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+      return cons(xaObjWasmEnd(head(r1)), tail(r1));
+    } else if ((al_truthy(tf) && (xaAirVOpArg2(bt) === null))) {
+      const r0 = xaBeWasmPushBrCond(c0, true, fx, mc, acc);
+      const r1 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+      return cons(xaObjWasmEnd(head(r1)), tail(r1));
+    } else {
+      const r0 = xaBeWasmPushBrCond(c0, null, fx, mc, acc);
+      const r1 = xaBeWasmBrArm(bt, bi, 1n, fx, tail(r0), xaObjWasmIf(64n, head(r0)));
+      const r2 = xaBeWasmBrArm(bf, bi, 1n, fx, tail(r1), xaObjWasmElse(head(r1)));
+      const a1 = xaObjWasmEnd(head(r2));
+      return cons(((al_truthy(tf) || al_truthy(ff)) ? a1 : xaObjWasmUnreachable(a1)), tail(r2));
+    }
   }
 }
 
@@ -4239,7 +4249,6 @@ function xaBeWasmEdgeCopyTopo(eargs, params, fx, mc, acc) {
 }
 
 /** True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects. */
-// local
 function xaBeWasmInlifAllSkippedP(insts, i, n, fx) {
   if ((i >= n)) {
     return true;

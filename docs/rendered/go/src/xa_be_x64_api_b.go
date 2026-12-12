@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1323,7 +1323,8 @@ func xaBeX64CompileFnLegalized(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			locMap := xaAirRaResLocMap(raRes)
 			useCntM := xaBeX64CountFnUses(blks, nblks, vmap, alLen(xaAirRaMfnVregs(mfn)))
 			bjoinM := xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0, nblks, useCntM, map[any]any{}))
-			emitOrd := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+			emitOrd0 := xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, nil, nil)
+			emitOrd := xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn)
 			fr0 := xaBeX64FrWithScratch(
 				xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, alSym("try-frameless")),
 				target,
@@ -2782,5 +2783,197 @@ func xaBeX64R11DeadCfgP(xs any, lblM any, defs any) any {
 // Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`.
 func xaBeX64TcOvfLblTails(ir any) any {
 	return xaBeX64LblTailMap(ir, map[any]any{})
+}
+
+// Reorder `emit-ord` so any hot tiny (<= 4 insts, 0-param, pred-cnt <= 2, non-cold) loop-latch target `F` of a
+// hot `br` block `b` falls straight through after `b` (eliminates a taken jump on every fast-skip loop iteration).
+// local
+func xaBeX64R3LatchInstsOk(iv []any, i int64, n int64) any {
+	if (i >= n) {
+		return true
+	} else {
+		op := alStr(xaAirInstOp(alVecRef(iv, i)))
+		if (alEqual(op, "l.add") ||
+			alEqual(op, "l.sub") ||
+			alEqual(op, "l.loadx") ||
+			alEqual(op, "l.storex") ||
+			alEqual(op, "l.trunc") ||
+			alEqual(op, "l.sext") ||
+			alEqual(op, "l.zext") ||
+			alEqual(op, "l.shl") ||
+			alEqual(op, "l.fix.word")) {
+			return xaBeX64R3LatchInstsOk(iv, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// local
+func xaBeX64R3TinyLatchP(blk any, blks any, blkidx any) any {
+	tm := xaAirBlkTerm(blk)
+	at := xaAirBlkAttrs(blk)
+	iv := xaAirBlkInsts(blk)
+	return alAnd(
+		(xaAirBlkParams(blk) == nil),
+		func() any {
+			return alAnd(
+				(alLen(iv) <= 4),
+				func() any {
+					return alAnd(
+						xaBeX64R3LatchInstsOk(iv, 0, alLen(iv)),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xaAirVHasAttrP(at, "cold")))),
+								func() any {
+									return alAnd(
+										(!(alTruthy(xaAirVHasAttrP(at, "handler")))),
+										func() any {
+											return alAnd(
+												(!(alTruthy(xaAirVHasAttrP(at, "loop-header")))),
+												func() any {
+													return alAnd(
+														(!(tm == nil)),
+														func() any {
+															return alAnd(
+																alEqual(alStr(xaAirTermOp(tm)), "jump"),
+																func() any {
+																	return func() any {
+																		as := xaAirTermArgs(tm)
+																		tid := func() any { if (pairp(as) && alEq(xaAirVOpTag(alHead(as)), alSym("blk-ref"))) { return alGet(blkidx, alStr(xaAirVOpArg1(alHead(as)))) }; return nil }()
+																		return alAnd(
+																			(!(tid == nil)),
+																			func() any {
+																				return xaAirVHasAttrP(xaAirBlkAttrs(alVecRef(blks, tid)), "loop-header")
+																			},
+																		)
+																	}()
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// local
+func xaBeX64R3DropId(ord any, mv int64, acc any) any {
+	if (ord == nil) {
+		return reverse(acc)
+	} else if (alHead(ord) == mv) {
+		return xaBeX64R3DropId(alTail(ord), mv, acc)
+	} else {
+		return xaBeX64R3DropId(alTail(ord), mv, alCons(alHead(ord), acc))
+	}
+}
+
+// local
+func xaBeX64R3InsAfter(ord any, aft int64, mv int64, acc any) any {
+	if (ord == nil) {
+		return reverse(acc)
+	} else if (alHead(ord) == aft) {
+		return xaBeX64R3InsAfter(alTail(ord), aft, mv, alCons(mv, alCons(alHead(ord), acc)))
+	} else {
+		return xaBeX64R3InsAfter(alTail(ord), aft, mv, alCons(alHead(ord), acc))
+	}
+}
+
+// local
+func xaBeX64R3LatchFind(ord any, blks any, blkidx any, predCnt any) any {
+	if ((ord == nil) || (alTail(ord) == nil)) {
+		return nil
+	} else {
+		b := alHead(ord)
+		nx := alHead(alTail(ord))
+		blk := alVecRef(blks, b)
+		tm := xaAirBlkTerm(blk)
+		if ((tm == nil) ||
+			(!(alEqual(alStr(xaAirTermOp(tm)), "br"))) ||
+			alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"))) {
+			return xaBeX64R3LatchFind(alTail(ord), blks, blkidx, predCnt)
+		} else {
+			tas := xaAirTermArgs(tm)
+			tid := func() any { if ((xaListLen(tas) >= 3) && alEq(xaAirVOpTag(nth(1, tas)), alSym("blk-ref"))) { return alGet(blkidx, alStr(xaAirVOpArg1(nth(1, tas)))) }; return nil }()
+			fid := func() any { if ((xaListLen(tas) >= 3) && alEq(xaAirVOpTag(nth(2, tas)), alSym("blk-ref"))) { return alGet(blkidx, alStr(xaAirVOpArg1(nth(2, tas)))) }; return nil }()
+			ft := alAnd(
+				(!(fid == nil)),
+				func() any {
+					return alAnd(
+						(fid > 0),
+						func() any {
+							return alAnd(
+								(!(fid == nx)),
+								func() any {
+									return alAnd(
+										func() any {
+											pc := alGet(predCnt, fid)
+											return ((!(pc == nil)) && (pc <= 2))
+										}(),
+										func() any {
+											return xaBeX64R3TinyLatchP(alVecRef(blks, fid), blks, blkidx)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			tt := alAnd(
+				(!(tid == nil)),
+				func() any {
+					return alAnd(
+						(tid > 0),
+						func() any {
+							return alAnd(
+								(!(tid == nx)),
+								func() any {
+									return alAnd(
+										func() any {
+											pc := alGet(predCnt, tid)
+											return ((!(pc == nil)) && (pc <= 2))
+										}(),
+										func() any {
+											return xaBeX64R3TinyLatchP(alVecRef(blks, tid), blks, blkidx)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			if (alTruthy(ft) && (!alTruthy(tt))) {
+				return alCons(b, fid)
+			} else if (alTruthy(tt) && (!alTruthy(ft))) {
+				return alCons(b, tid)
+			} else {
+				return xaBeX64R3LatchFind(alTail(ord), blks, blkidx, predCnt)
+			}
+		}
+	}
+}
+
+// local
+func xaBeX64R3LatchFallthrough(ord any, blks any, airFn any) any {
+	bi := xaAirFnBlkidx(airFn)
+	nb := alLen(blks)
+	pc := func() any { if (nb < 4) { return nil }; return xaAirOptLDpPredCounts(blks, 0, nb, bi, map[any]any{}) }()
+	hit := func() any { if (pc == nil) { return nil }; return xaBeX64R3LatchFind(ord, blks, bi, pc) }()
+	if (hit == nil) {
+		return ord
+	} else {
+		return xaBeX64R3InsAfter(xaBeX64R3DropId(ord, alTail(hit), nil), alHead(hit), alTail(hit), nil)
+	}
 }
 

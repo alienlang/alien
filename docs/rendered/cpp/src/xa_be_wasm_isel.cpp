@@ -4024,16 +4024,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto sn = xa_be_wasm_fn_info("__wasm_shl3_ovf", mc);
     const auto se = xa_be_wasm_fn_info("__wasm_shl3_ok", mc);
     const auto m2 = al_if((al_is_null(sn) || al_is_null(se)), [&]() { return m1; }, [&]() { return al_put(al_put(m1, al_sym("sh3n"), al_nth(int64_t{0}, sn)), al_sym("sh3e"), al_nth(int64_t{0}, se)); });
-    if (al_is_null(t1n) ||
-      al_is_null(t1e) ||
-      al_is_null(t5n) ||
-      al_is_null(t5e) ||
-      al_is_null(t2n) ||
-      al_is_null(t2e)) {
-      return m2;
-    } else {
-      return al_put(al_put(al_put(al_put(al_put(al_put(m2, al_sym("t1n"), al_nth(int64_t{0}, t1n)), al_sym("t1e"), al_nth(int64_t{0}, t1e)), al_sym("t5n"), al_nth(int64_t{0}, t5n)), al_sym("t5e"), al_nth(int64_t{0}, t5e)), al_sym("t2n"), al_nth(int64_t{0}, t2n)), al_sym("t2e"), al_nth(int64_t{0}, t2e));
-    }
+    return xa_be_wasm_stub_peep_map_ext(
+      mc,
+      [&]() -> AlVal {
+        if (al_is_null(t1n) ||
+          al_is_null(t1e) ||
+          al_is_null(t5n) ||
+          al_is_null(t5e) ||
+          al_is_null(t2n) ||
+          al_is_null(t2e)) {
+          return m2;
+        } else {
+          return al_put(al_put(al_put(al_put(al_put(al_put(m2, al_sym("t1n"), al_nth(int64_t{0}, t1n)), al_sym("t1e"), al_nth(int64_t{0}, t1e)), al_sym("t5n"), al_nth(int64_t{0}, t5n)), al_sym("t5e"), al_nth(int64_t{0}, t5e)), al_sym("t2n"), al_nth(int64_t{0}, t2n)), al_sym("t2e"), al_nth(int64_t{0}, t2e));
+        }
+      }()
+    );
   }
 }
 
@@ -4308,6 +4313,34 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       (al_eq(al_head(ent), al_sym("ld8")) || al_eq(al_head(ent), al_sym("ld32")))) {
       const auto m = xa_be_wasm_peep_stub_call(al_head(ul), ent, al_tail(ul), acc);
       return xa_be_wasm_peep_stub_loop(al_head(m), stub_m, outl_p, cstk, ldepth, al_tail(m));
+    } else if ((!al_is_null(ent)) && al_eq(al_head(ent), al_sym("rpair"))) {
+      const auto m = xa_be_wasm_peep_rslot_pair(ent, al_tail(ul), acc);
+      if (!al_is_null(m)) {
+        return xa_be_wasm_peep_stub_loop(al_head(m), stub_m, outl_p, cstk, ldepth, al_tail(m));
+      } else {
+        return xa_be_wasm_peep_stub_loop(
+          al_tail(ul),
+          stub_m,
+          outl_p,
+          cstk,
+          ldepth,
+          xa_obj_wasm_call(al_head(ul), acc)
+        );
+      }
+    } else if ((!al_is_null(ent)) && al_eq(al_head(ent), al_sym("wpair"))) {
+      const auto m = xa_be_wasm_peep_wslot_pair(ent, al_tail(ul), acc);
+      if (!al_is_null(m)) {
+        return xa_be_wasm_peep_stub_loop(al_head(m), stub_m, outl_p, cstk, ldepth, al_tail(m));
+      } else {
+        return xa_be_wasm_peep_stub_loop(
+          al_tail(ul),
+          stub_m,
+          outl_p,
+          cstk,
+          ldepth,
+          xa_obj_wasm_call(al_head(ul), acc)
+        );
+      }
     } else if ((!al_is_null(ent)) && al_eq(al_head(ent), al_sym("pro")) && (!al_is_null(al_tail(ent)))) {
       const auto sk = xa_obj_wasm_pp_skip_dbg(al_tail(ul), nullptr);
       const auto r1 = al_head(sk);
@@ -4637,7 +4670,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         (!al_is_null(stub_m)) &&
         al_truthy([&]() -> AlVal {
           const auto e = al_get(stub_m, al_nth(int64_t{2}, it));
-          return (al_is_pair(e) && al_eq(al_head(e), al_sym("rslot")));
+          return (al_is_pair(e) &&
+            (al_eq(al_head(e), al_sym("rslot")) || al_eq(al_head(e), al_sym("rpair"))));
         }())) {
         return al_cons(al_tail(xs), al_list(it));
       } else {
@@ -4904,7 +4938,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_pcp_ext_pass(auto xs, auto np, auto gcnt, auto stub_m, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_be_wasm_pcp_ext_pass(auto xs, auto np, auto gcnt, auto stub_m, auto cstk, auto acc, auto chg) {
   if (al_is_null(xs)) {
     return al_cons(acc, chg);
   } else {
@@ -4922,7 +4956,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
             return al_or(
               xa_be_wasm_pcp_dup_get(v, al_tail(xs), acc),
               [&]() -> AlVal {
-                return xa_be_wasm_pcp_sink_set(al_list(x), al_tail(xs), np, gcnt, stub_m, acc);
+                return al_or(
+                  xa_be_wasm_pcp_sink_set(al_list(x), al_tail(xs), np, gcnt, stub_m, acc),
+                  [&]() -> AlVal {
+                    return xa_be_wasm_pcp_sink2(al_list(x), al_tail(xs), np, gcnt, stub_m, acc);
+                  }
+                );
               }
             );
           } else {
@@ -4930,12 +4969,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           }
         }();
         if (!al_is_null(m)) {
-          return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, al_tail(m), true);
+          return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
         } else {
-          return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, al_cons(x, acc), chg);
+          return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, cstk, al_cons(x, acc), chg);
         }
       } else {
-        return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, al_cons(x, acc), chg);
+        return xa_be_wasm_pcp_ext_pass(al_tail(xs), np, gcnt, stub_m, cstk, al_cons(x, acc), chg);
       }
     } else if ((x == int64_t{65}) || (x == int64_t{66})) {
       const auto cp0 = xa_obj_wasm_pp_copy_imm(x, al_tail(xs), al_list(x));
@@ -4945,26 +4984,103 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           return al_or(
             xa_be_wasm_pcp_dup_const(x, al_tail(xs), acc),
             [&]() -> AlVal {
-              return xa_be_wasm_pcp_sink_set(al_tail(cp0), al_head(cp0), np, gcnt, stub_m, acc);
+              return al_or(
+                xa_be_wasm_pcp_sink_set(al_tail(cp0), al_head(cp0), np, gcnt, stub_m, acc),
+                [&]() -> AlVal {
+                  return xa_be_wasm_pcp_sink2(al_tail(cp0), al_head(cp0), np, gcnt, stub_m, acc);
+                }
+              );
             }
           );
         }
       );
       if (!al_is_null(m)) {
-        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, al_tail(m), true);
+        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
       } else {
         return xa_be_wasm_pcp_ext_pass(
           al_head(cp0),
           np,
           gcnt,
           stub_m,
+          cstk,
           xa_be_wasm_pcp_emit_dbg(al_reverse(al_tail(cp0)), acc),
+          chg
+        );
+      }
+    } else if (x == int64_t{69}) {
+      const auto m = xa_be_wasm_pcp_eqz(al_tail(xs), cstk, acc);
+      if (!al_is_null(m)) {
+        return xa_be_wasm_pcp_ext_pass(al_head(m), np, gcnt, stub_m, cstk, al_tail(m), true);
+      } else {
+        return xa_be_wasm_pcp_ext_pass(
+          al_tail(xs),
+          np,
+          gcnt,
+          stub_m,
+          cstk,
+          al_cons(int64_t{69}, acc),
+          chg
+        );
+      }
+    } else if (x == int64_t{167}) {
+      const auto m = xa_be_wasm_peep_wrap_ext(al_tail(xs), acc);
+      if (!al_is_null(m)) {
+        return xa_be_wasm_pcp_ext_pass(
+          al_nth(int64_t{0}, m),
+          np,
+          gcnt,
+          stub_m,
+          cstk,
+          al_nth(int64_t{2}, m),
+          true
+        );
+      } else {
+        return xa_be_wasm_pcp_ext_pass(
+          al_tail(xs),
+          np,
+          gcnt,
+          stub_m,
+          cstk,
+          al_cons(int64_t{167}, acc),
           chg
         );
       }
     } else {
       const auto cp = xa_obj_wasm_pp_copy_imm(x, al_tail(xs), al_cons(x, acc));
-      return xa_be_wasm_pcp_ext_pass(al_head(cp), np, gcnt, stub_m, al_tail(cp), chg);
+      const auto cstk2 = [&]() -> AlVal {
+        if (x == int64_t{2}) {
+          return al_cons([&]() -> AlVal {
+            if (al_is_pair(al_tail(xs)) &&
+              (!al_is_pair(al_head(al_tail(xs)))) &&
+              (al_head(al_tail(xs)) == int64_t{64})) {
+              return int64_t{0};
+            } else {
+              return int64_t{2};
+            }
+          }(), cstk);
+        } else if (x == int64_t{3}) {
+          return al_cons([&]() -> AlVal {
+            if (al_is_pair(al_tail(xs)) &&
+              (!al_is_pair(al_head(al_tail(xs)))) &&
+              (al_head(al_tail(xs)) == int64_t{64})) {
+              return int64_t{1};
+            } else {
+              return int64_t{2};
+            }
+          }(), cstk);
+        } else if ((x == int64_t{4}) || (x == int64_t{6})) {
+          return al_cons(int64_t{2}, cstk);
+        } else if ((x == int64_t{11}) || (x == int64_t{24})) {
+          if (al_is_pair(cstk)) {
+            return al_tail(cstk);
+          } else {
+            return nullptr;
+          }
+        } else {
+          return cstk;
+        }
+      }();
+      return xa_be_wasm_pcp_ext_pass(al_head(cp), np, gcnt, stub_m, cstk2, al_tail(cp), chg);
     }
   }
 }
@@ -4977,7 +5093,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else {
     const auto fwd = al_reverse(crev);
     const auto gcnt = xa_be_wasm_pcp_gcnt(fwd, AlMap{});
-    const auto r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, nullptr, nullptr);
+    const auto r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, nullptr, nullptr, nullptr);
     if (!al_truthy(al_tail(r))) {
       return al_head(r);
     } else {

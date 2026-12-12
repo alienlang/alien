@@ -586,36 +586,46 @@ pub fn xa_be_wasm_br_arm(bref: Val, bi: Val, d: Val, fx: Val, mc: Val, acc: Val)
     }
 }
 
-/// Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+/// Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 pub fn xa_be_wasm_emit_br(args: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let c0 = nth(0, args);
     let bt = nth(1, args);
     let bf = nth(2, args);
-    let tf = xa_be_wasm_fall_p(bt, bi, fx);
-    let ff = xa_be_wasm_fall_p(bf, bi, fx);
-    if al_truthy(&(xa_be_wasm_brif_p(bt, bi, fx))) {
-        let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
-        xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
-    } else if al_truthy(&(xa_be_wasm_brif_p(bf, bi, fx))) {
-        let r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
-        xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
-    } else if (al_truthy(&(ff)) && xa_air_v_op_arg2(bf).is_none()) {
-        let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
-        let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
-        cons(xa_obj_wasm_end(head(r1)), tail(r1))
-    } else if (al_truthy(&(tf)) && xa_air_v_op_arg2(bt).is_none()) {
-        let r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
-        let r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
-        cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    let sel = xa_be_wasm_emit_br_select(c0, bt, bf, bi, fx, mc, acc);
+    if (!sel.is_none()) {
+        sel
     } else {
-        let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
-        let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
-        let r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)));
-        let a1 = xa_obj_wasm_end(head(r2));
-        cons(
-            (if (al_truthy(&(tf)) || al_truthy(&(ff))) { a1 } else { xa_obj_wasm_unreachable(a1) }),
-            tail(r2)
-        )
+        let tf = xa_be_wasm_fall_p(bt, bi, fx);
+        let ff = xa_be_wasm_fall_p(bf, bi, fx);
+        let bt_bi = xa_be_wasm_brif_p(bt, bi, fx);
+        let bf_bi = xa_be_wasm_brif_p(bf, bi, fx);
+        if (al_truthy(&(bt_bi)) && al_truthy(&(bf_bi)) && al_truthy(&(xa_be_wasm_br_prefer_inv_p(c0, fx)))) {
+            let r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+            xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
+        } else if al_truthy(&(bt_bi)) {
+            let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
+            xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
+        } else if al_truthy(&(bf_bi)) {
+            let r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+            xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
+        } else if (al_truthy(&(ff)) && xa_air_v_op_arg2(bf).is_none()) {
+            let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
+            let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
+            cons(xa_obj_wasm_end(head(r1)), tail(r1))
+        } else if (al_truthy(&(tf)) && xa_air_v_op_arg2(bt).is_none()) {
+            let r0 = xa_be_wasm_push_br_cond(c0, true, fx, mc, acc);
+            let r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
+            cons(xa_obj_wasm_end(head(r1)), tail(r1))
+        } else {
+            let r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc);
+            let r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)));
+            let r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)));
+            let a1 = xa_obj_wasm_end(head(r2));
+            cons(
+                (if (al_truthy(&(tf)) || al_truthy(&(ff))) { a1 } else { xa_obj_wasm_unreachable(a1) }),
+                tail(r2)
+            )
+        }
     }
 }
 
@@ -4228,8 +4238,7 @@ pub fn xa_be_wasm_edge_copy_topo(eargs: Val, params: Val, fx: Val, mc: Val, acc:
 }
 
 /// True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-// local
-fn xa_be_wasm_inlif_all_skipped_p(insts: Val, i: Val, n: Val, fx: Val) -> Val {
+pub fn xa_be_wasm_inlif_all_skipped_p(insts: Val, i: Val, n: Val, fx: Val) -> Val {
     if (i >= n) {
         true
     } else {

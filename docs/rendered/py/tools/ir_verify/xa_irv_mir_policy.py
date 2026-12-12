@@ -2623,6 +2623,11 @@ def xav_amir_clob_dead_mask(ins: list[Any], prev_ins, c0: int, spill: bool, rsp:
             return (c0 & notw)
         else:
             return ((c0 & notw) | xav_bitm(xav_i1(ins)))
+    elif al_truthy(xav_amir_bsx_cmove_p(ins, prev_ins)):
+        if al_num_eq((c0 & (xav_bitm(xav_i2(prev_ins)) | xav_bitm(xav_i3(ins)))), 0):
+            return (c0 & notw)
+        else:
+            return ((c0 & notw) | xav_bitm(xav_i2(ins)))
     elif al_num_eq(op, 76):
         if al_num_eq((c0 & (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))), 0):
             return c0

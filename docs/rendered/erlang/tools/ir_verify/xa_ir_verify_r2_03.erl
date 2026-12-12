@@ -745,16 +745,22 @@ end bor SetA_4);
         S_2 = xav_i3(Ins),
         Db_5 = xav_bitm(D_5),
         Sb_1 = xav_bitm(S_2),
+        BsxP = xav_amir_bsx_cmove_p(Ins, PrevIns),
+        A0 = case al_truthy(BsxP) of
+            true -> xav_i2(PrevIns);
+            false -> D_5
+        end,
+        A0b = xav_bitm(A0),
         Amask_1 = al_at(St, 3),
         Aux_1 = al_at(St, 8),
         Fpm_2 = al_at(St, 10),
         Clr_6 = (al_wrap((Db_5 bsl 21)) bor al_wrap((Db_5 bsl 37))),
-        SetA_5 = case (al_truthy(xav_amir_adr_reg_p(D_5, Amask_1, Aux_1, Fpm_2, Cd)) orelse
+        SetA_5 = case (al_truthy(xav_amir_adr_reg_p(A0, Amask_1, Aux_1, Fpm_2, Cd)) orelse
             al_truthy(xav_amir_adr_reg_p(S_2, Amask_1, Aux_1, Fpm_2, Cd))) of
             true -> al_wrap((Db_5 bsl 21));
             false -> 0
         end,
-        SetP_2 = case ((xav_cd_ptr60(Cd) band (Db_5 bor Sb_1)) =:= 0) of
+        SetP_2 = case ((xav_cd_ptr60(Cd) band (A0b bor Sb_1)) =:= 0) of
             true -> 0;
             false -> al_wrap((Db_5 bsl 37))
         end,

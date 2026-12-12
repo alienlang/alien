@@ -292,13 +292,6 @@ template <typename T> inline bool al_is_str(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
-template <typename T> inline bool al_is_int(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
-  else if constexpr (requires { x.is_int(); }) return x.is_int();
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
-  else { (void)x; return false; }
-}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -567,64 +560,68 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
+/// Loads and evaluates a regular source file from disk, optionally invoking --call with parsed --args, and returns a process exit code.
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_cli_eval_file(auto path, auto call_fn, auto args_str, auto raw_flag, bool contracts) {
   const auto st_r = al_try([=]() -> AlVal {
     return al_sys_stat(path);
   });
-  const auto st = al_if((al_is_vec(st_r) && al_eq(al_at_c<0>(st_r), al_sym("ok"))), [&]() { return al_at_c<1>(st_r); }, [&]() { return nullptr; });
-  if (al_is_null(st)) {
-    (void)(print("Error: file not found:", path));
-    return int64_t{1};
-  } else if (al_truthy(al_nth(int64_t{3}, st))) {
+  if (!(al_is_vec(st_r) && al_eq(al_at_c<0>(st_r), al_sym("ok")))) {
     (void)(print("Error: cannot read file:", path));
     return int64_t{1};
   } else {
-    const auto rd = al_try([=]() -> AlVal {
-      return al_read_file(path);
-    });
-    if (!(al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok")))) {
+    const auto st = al_at_c<1>(st_r);
+    if (al_is_null(st)) {
+      (void)(print("Error: file not found:", path));
+      return int64_t{1};
+    } else if (al_truthy(al_nth(int64_t{3}, st)) ||
+      (!((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}))) {
       (void)(print("Error: cannot read file:", path));
       return int64_t{1};
     } else {
-      const auto src = al_at_c<1>(rd);
-      const auto env = al_put(al_if(contracts, [&]() { return xae_make_env_ct(); }, [&]() { return xae_make_env(); }), int64_t{17}, al_sym("check-maps"));
-      const auto [load_ok, load_val, env1] = xae_try_run_ex(src, env);
-      if (!al_truthy(load_ok)) {
-        (void)(print("LispError:", load_val));
+      const auto rd = al_try([=]() -> AlVal {
+        return al_read_file(path);
+      });
+      if (!(al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok")))) {
+        (void)(print("Error: cannot read file:", path));
         return int64_t{1};
-      } else if (al_is_null(call_fn)) {
-        (void)(xae_print_result(load_val, raw_flag));
-        return int64_t{0};
-      } else if (al_has(xae_genv_bindings(env1), al_sym("xa-cli-main"))) {
-        const auto call_r = xae_try_call(env1, "xa-cli-main", nullptr);
-        if (!al_truthy(al_head(call_r))) {
-          (void)(print("LispError:", al_tail(call_r)));
-          return int64_t{1};
-        } else {
-          const auto v = al_tail(call_r);
-          if (al_is_int(v) &&
-            (v >= int64_t{-1152921504606846976LL}) &&
-            (v <= int64_t{1152921504606846975LL})) {
-            return (v & int64_t{255});
-          } else {
-            return int64_t{0};
-          }
-        }
       } else {
-        const auto parsed_a = al_if(al_is_null(args_str), [&]() { return al_cons(true, nullptr); }, [&]() { return xae_try_parse_args(args_str); });
-        if (!al_truthy(al_head(parsed_a))) {
-          (void)(print("LispError:", al_tail(parsed_a)));
+        const auto src = al_at_c<1>(rd);
+        const auto env = al_put(al_if(contracts, [&]() { return xae_make_env_ct(); }, [&]() { return xae_make_env(); }), int64_t{17}, al_sym("check-maps"));
+        const auto [load_ok, load_val, env1] = xae_try_run_ex(src, env);
+        if (!al_truthy(load_ok)) {
+          (void)(print("LispError:", load_val));
           return int64_t{1};
-        } else {
-          const auto call_r = xae_try_call(env1, call_fn, al_tail(parsed_a));
+        } else if (al_is_null(call_fn)) {
+          (void)(xae_print_result(load_val, raw_flag));
+          return int64_t{0};
+        } else if (al_has(xae_genv_bindings(env1), al_sym("xa-cli-main"))) {
+          const auto call_r = xae_try_call(env1, "xa-cli-main", nullptr);
           if (!al_truthy(al_head(call_r))) {
             (void)(print("LispError:", al_tail(call_r)));
             return int64_t{1};
           } else {
-            (void)(xae_print_result(al_tail(call_r), raw_flag));
-            return int64_t{0};
+            const auto v = al_tail(call_r);
+            if (al_truthy(fixnump(v))) {
+              return (v & int64_t{255});
+            } else {
+              return int64_t{0};
+            }
+          }
+        } else {
+          const auto parsed_a = al_if(al_is_null(args_str), [&]() { return al_cons(true, nullptr); }, [&]() { return xae_try_parse_args(args_str); });
+          if (!al_truthy(al_head(parsed_a))) {
+            (void)(print("LispError:", al_tail(parsed_a)));
+            return int64_t{1};
+          } else {
+            const auto call_r = xae_try_call(env1, call_fn, al_tail(parsed_a));
+            if (!al_truthy(al_head(call_r))) {
+              (void)(print("LispError:", al_tail(call_r)));
+              return int64_t{1};
+            } else {
+              (void)(xae_print_result(al_tail(call_r), raw_flag));
+              return int64_t{0};
+            }
           }
         }
       }

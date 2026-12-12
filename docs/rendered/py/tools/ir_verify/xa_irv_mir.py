@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -960,14 +960,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid vpmovsxdq-ym operand in op 171")
             elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
-                return al_or(
-                    xav_check_fpx_inst(ins, fn_name, idx, op, alen),
-                    lambda: (
-                        None
-                        if al_truthy(xav_bopts_fpx_p(bopts))
-                        else (fn_name + "@" + str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
-                    )
-                )
+                return xav_check_fpx_inst(ins, fn_name, idx, op, alen)
             elif al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224):
                 return xav_check_fpx_inst(ins, fn_name, idx, op, alen)
             elif al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252):
@@ -1334,6 +1327,307 @@ def xav_amir_check_bounds_loop[V](insts: list[Any], idx: int, fn_name: str, loca
             return e
         else:
             return xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, bopts)
+
+# True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+# local
+def xav_amir_has_fpx_op_p(insts: list[Any]) -> bool:
+    if (insts is None):
+        return None
+    elif al_truthy((
+        lambda op:
+            (
+                al_bool(al_num_eq(op, 215)) or
+                (al_bool(al_num_eq(op, 216)) or (al_bool(al_num_eq(op, 225)) or al_bool(al_num_eq(op, 226))))
+            )
+    )(head(head(insts)))):
+        return True
+    else:
+        return xav_amir_has_fpx_op_p(tail(insts))
+
+# Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+# local
+def xav_fpx_rm_get(rm: int, r: int) -> int:
+    return ((rm >> (al_wrap((r << 1)) & 63)) & 3)
+
+# Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+# local
+def xav_fpx_rm_set(rm: int, r: int, v: int) -> int:
+    sh = al_wrap((r << 1))
+    return ((rm & (al_wrap((3 << (sh & 63))) ^ 4294967295)) | al_wrap((v << (sh & 63))))
+
+# Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+# local
+def xav_fpx_rm_clr_mask(rm: int, wmask: int, r: int) -> int:
+    if (al_num_eq(rm, 0) or al_num_eq(wmask, 0) or (r >= 16)):
+        return rm
+    elif al_num_eq((wmask & 1), 0):
+        return xav_fpx_rm_clr_mask(rm, (wmask >> 1), al_wrap((r + 1)))
+    else:
+        return xav_fpx_rm_clr_mask(xav_fpx_rm_set(rm, r, 0), (wmask >> 1), al_wrap((r + 1)))
+
+# Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+# local
+def xav_fpx_rm_meet(ra: int, rb: int, r: int, acc: int) -> int:
+    if (al_num_eq(ra, 0) or al_num_eq(rb, 0) or (r >= 16)):
+        return acc
+    else:
+        va = xav_fpx_rm_get(ra, r)
+        vb = xav_fpx_rm_get(rb, r)
+        return xav_fpx_rm_meet(ra, rb, al_wrap((r + 1)), (xav_fpx_rm_set(acc, r, va) if ((va > 0) and al_num_eq(va, vb)) else acc))
+
+# Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+# local
+def xav_fpx_sm_meet(a: dict[Any, Any], b: dict[Any, Any], ks: list[Any], acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        va = a.get(k)
+        vb = b.get(k)
+        return xav_fpx_sm_meet(a, b, tail(ks), (map_put(acc, k, va) if ((not (va is None)) and al_equal(va, vb)) else acc))
+
+# Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+# local
+def xav_fpx_sm_kill(sm: dict[Any, Any], ks: list[Any], wdisp: int, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (ks is None):
+        return acc
+    else:
+        d = head(ks)
+        return xav_fpx_sm_kill(sm, tail(ks), wdisp, (
+            acc
+            if ((d < al_wrap((wdisp + 8))) and (al_wrap((d + 8)) > wdisp))
+            else map_put(acc, d, sm.get(d))
+        ))
+
+# True when MIR opcode `op` never modifies EFLAGS on x86-64.
+# local
+def xav_fpx_keep_flags_p(op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 142):
+        return True
+    else:
+        return None
+
+# True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+# local
+def xav_fpx_keep_sm_p(op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
+        return True
+    else:
+        return None
+
+# Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+# local
+def xav_amir_fpx_step(st: list[Any], ins: list[Any]) -> list[Any]:
+    op = head(ins)
+    gm = al_at(st, 0)
+    rm = al_at(st, 1)
+    sm = al_at(st, 2)
+    cc = al_at(st, 3)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0):
+        return st
+    elif al_equal(__xar_case_k, 16):
+        d = xav_i1(ins)
+        lbl = xav_i2(ins)
+        fid = (1 if al_equal(lbl, "rt_has_avx2_fma") else (2 if al_equal(lbl, "rt_has_f16c") else 0))
+        sm1 = ({} if (al_num_eq(d, 4) or al_num_eq(d, 5)) else sm)
+        return [gm, xav_fpx_rm_set(rm, d, fid), sm1, cc]
+    elif al_equal(__xar_case_k, 1):
+        d = xav_i1(ins)
+        s = xav_i2(ins)
+        sm1 = ({} if (al_num_eq(d, 4) or al_num_eq(d, 5)) else sm)
+        return [gm, xav_fpx_rm_set(rm, d, xav_fpx_rm_get(rm, s)), sm1, cc]
+    elif al_equal(__xar_case_k, 3):
+        b = xav_i1(ins)
+        disp = xav_i2(ins)
+        s = xav_i3(ins)
+        if (al_num_eq(b, 5) and al_truthy(fixnump(disp))):
+            v = xav_fpx_rm_get(rm, s)
+            sm0 = (sm if al_num_eq(al_len(sm), 0) else xav_fpx_sm_kill(sm, map_keys(sm), disp, {}))
+            return [gm, rm, (map_put(sm0, disp, v) if (v > 0) else sm0), cc]
+        else:
+            return [gm, rm, {}, cc]
+    elif al_equal(__xar_case_k, 2):
+        d = xav_i1(ins)
+        b = xav_i2(ins)
+        disp = xav_i3(ins)
+        v = (al_map_get_or(sm, disp, 0) if (al_num_eq(b, 5) and al_truthy(fixnump(disp))) else 0)
+        sm1 = ({} if (al_num_eq(d, 4) or al_num_eq(d, 5)) else sm)
+        return [gm, xav_fpx_rm_set(rm, d, v), sm1, cc]
+    elif al_equal(__xar_case_k, 28):
+        r1 = xav_i1(ins)
+        r2 = xav_i2(ins)
+        return [gm, rm, sm, (xav_fpx_rm_get(rm, r1) if al_equal(r1, r2) else 0)]
+    elif al_equal(__xar_case_k, 10):
+        return [gm, rm, sm, (xav_fpx_rm_get(rm, xav_i1(ins)) if al_equal(xav_i2(ins), 0) else 0)]
+    elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 59):
+        return [gm, 0, {}, 0]
+    else:
+        _rm, wmask, _xr, _xw = xav_amir_rw_masks(ins)
+        rm1 = xav_fpx_rm_clr_mask(rm, wmask, 0)
+        sm1 = (sm if (al_num_eq((wmask & 48), 0) and al_truthy(xav_fpx_keep_sm_p(op))) else {})
+        cc1 = (cc if al_truthy(xav_fpx_keep_flags_p(op)) else 0)
+        return [gm, rm1, sm1, cc1]
+
+# Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+# local
+def xav_amir_fpx_prop(dst: int, st: list[Any], states: list[Any], wl: list[Any]) -> tuple[list[Any], list[Any]]:
+    if ((dst < 0) or (dst >= al_len(states))):
+        return cons(states, wl)
+    else:
+        cur = al_at(states, dst)
+        if (cur is None):
+            return cons(vec_set(states, dst, st), cons(dst, wl))
+        else:
+            gm = (al_at(cur, 0) & al_at(st, 0))
+            rm = xav_fpx_rm_meet(al_at(cur, 1), al_at(st, 1), 0, 0)
+            sm = (
+                {}
+                if (al_num_eq(al_len(al_at(cur, 2)), 0) or al_num_eq(al_len(al_at(st, 2)), 0))
+                else xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2), map_keys(al_at(cur, 2)), {})
+            )
+            cc = (al_at(cur, 3) if al_num_eq(al_at(cur, 3), al_at(st, 3)) else 0)
+            jn = [gm, rm, sm, cc]
+            if al_equal(jn, cur):
+                return cons(states, wl)
+            else:
+                return cons(vec_set(states, dst, jn), cons(dst, wl))
+
+# Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+# local
+def xav_amir_fpx_prop_list(tgts: list[Any], st: list[Any], states: list[Any], wl: list[Any]) -> tuple[list[Any], list[Any]]:
+    if (tgts is None):
+        return cons(states, wl)
+    else:
+        r = xav_amir_fpx_prop(head(tgts), st, states, wl)
+        return xav_amir_fpx_prop_list(tail(tgts), st, head(r), tail(r))
+
+# Collect instruction indices of all jump-table targets listed in `jtbls`.
+# local
+def xav_amir_fpx_jtbl_idxs(jtbls, l2i: dict[Any, Any], acc: list[Any]) -> list[Any]:
+    if (not pairp(jtbls)):
+        return acc
+    else:
+        jt = head(jtbls)
+        return xav_amir_fpx_jtbl_idxs(tail(jtbls), l2i, (xav_amir_fpx_jtbl_lbls(tail(jt), l2i, acc) if pairp(jt) else acc))
+
+# Append resolved local indices for one jump table's target label list `lbls`.
+# local
+def xav_amir_fpx_jtbl_lbls(lbls, l2i: dict[Any, Any], acc: list[Any]) -> list[Any]:
+    if (not pairp(lbls)):
+        return acc
+    else:
+        k = xav_lbl_key(head(lbls))
+        return xav_amir_fpx_jtbl_lbls(tail(lbls), l2i, (cons(l2i.get(k), acc) if (k in l2i) else acc))
+
+# Build label->index map `l2i` over instruction vector `iv[i..n)`.
+# local
+def xav_amir_fpx_index_lbls(iv: list[Any], i: int, n: int, l2i: dict[Any, Any]) -> dict[Any, Any]:
+    if (i >= n):
+        return l2i
+    else:
+        ins = al_at(iv, i)
+        return xav_amir_fpx_index_lbls(iv, al_wrap((i + 1)), n, (map_put(l2i, xav_lbl_key(xav_i1(ins)), i) if al_num_eq(head(ins), 0) else l2i))
+
+# Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+# local
+def xav_amir_fpx_extra_entries(iv: list[Any], i: int, n: int, l2i: dict[Any, Any], acc: list[Any]) -> list[Any]:
+    if (i >= n):
+        return acc
+    else:
+        ins = al_at(iv, i)
+        if al_num_eq(head(ins), 15):
+            k = xav_lbl_key(xav_i2(ins))
+            return xav_amir_fpx_extra_entries(iv, al_wrap((i + 1)), n, l2i, (cons(l2i.get(k), acc) if (k in l2i) else acc))
+        else:
+            return xav_amir_fpx_extra_entries(iv, al_wrap((i + 1)), n, l2i, acc)
+
+# Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+# local
+def xav_amir_fpx_wl(wl: list[Any], iv: list[Any], n: int, l2i: dict[Any, Any], jt_idxs: list[Any], states: list[Any]) -> list[Any]:
+    if (wl is None):
+        return states
+    else:
+        i = head(wl)
+        rem = tail(wl)
+        st = al_at(states, i)
+        ins = al_at(iv, i)
+        op = head(ins)
+        st1 = xav_amir_fpx_step(st, ins)
+        cc0 = al_at(st, 3)
+        if al_num_eq(op, 21):
+            return xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states)
+        elif al_num_eq(op, 7):
+            k = xav_lbl_key(xav_i1(ins))
+            r = (xav_amir_fpx_prop(l2i.get(k), st1, states, rem) if (k in l2i) else cons(states, rem))
+            return xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+        elif (al_num_eq(op, 8) or al_num_eq(op, 60)):
+            r = xav_amir_fpx_prop_list(jt_idxs, st1, states, rem)
+            return xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            ccs = xav_i1(ins)
+            k = xav_lbl_key(xav_i2(ins))
+            st_t = (
+                [(al_at(st1, 0) | cc0), al_at(st1, 1), al_at(st1, 2), 0]
+                if (al_equal(ccs, "ne") and (cc0 > 0))
+                else st1
+            )
+            st_f = (
+                [(al_at(st1, 0) | cc0), al_at(st1, 1), al_at(st1, 2), 0]
+                if (al_equal(ccs, "e") and (cc0 > 0))
+                else st1
+            )
+            r1 = xav_amir_fpx_prop(al_wrap((i + 1)), st_f, states, rem)
+            r2 = (xav_amir_fpx_prop(l2i.get(k), st_t, head(r1), tail(r1)) if (k in l2i) else r1)
+            return xav_amir_fpx_wl(tail(r2), iv, n, l2i, jt_idxs, head(r2))
+        elif (al_num_eq(op, 9) and al_truthy(xav_trap_label_p(xav_i1(ins)))):
+            return xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states)
+        else:
+            r = xav_amir_fpx_prop(al_wrap((i + 1)), st1, states, rem)
+            return xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+
+# Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+# local
+def xav_amir_fpx_check_sites(iv: list[Any], states: list[Any], i: int, n: int, fn_name: str) -> str | None:
+    if (i >= n):
+        return None
+    else:
+        op = head(al_at(iv, i))
+        need = (1 if (al_num_eq(op, 215) or al_num_eq(op, 216)) else (2 if (al_num_eq(op, 225) or al_num_eq(op, 226)) else 0))
+        if al_num_eq(need, 0):
+            return xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
+        else:
+            st = al_at(states, i)
+            gm = (0 if (st is None) else al_at(st, 0))
+            if (not al_num_eq((gm & need), 0)):
+                return xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
+            else:
+                return (fn_name + "@" + str(i) + ": numeric SIMD opcode " + str(op) + " requires proven " + ("rt_has_avx2_fma" if al_num_eq(need, 1) else "rt_has_f16c") + " guard or byte-grounded CPU feature evidence")
+
+# Fill vector `v` from list `xs` starting at index `i`.
+# local
+# !unique: v: (!vec any)
+def xav_amir_fpx_l2v(xs: list[Any], v: list[Any], i: int) -> list[Any]:
+    if (xs is None):
+        return v
+    else:
+        return xav_amir_fpx_l2v(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
+
+# Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+def xav_amir_fpx_guard_err(insts: list[Any], fn_name: str, jtbls) -> str | None:
+    if (not al_truthy(xav_amir_has_fpx_op_p(insts))):
+        return None
+    else:
+        n = xav_list_len(insts)
+        iv = xav_amir_fpx_l2v(insts, ([None] * n), 0)
+        l2i = xav_amir_fpx_index_lbls(iv, 0, n, {})
+        jt_idxs = xav_amir_fpx_jtbl_idxs(jtbls, l2i, None)
+        seeds = cons(0, xav_amir_fpx_extra_entries(iv, 0, n, l2i, None))
+        r0 = xav_amir_fpx_prop_list(seeds, [0, 0, {}, 0], ([None] * n), None)
+        states = xav_amir_fpx_wl(tail(r0), iv, n, l2i, jt_idxs, head(r0))
+        return xav_amir_fpx_check_sites(iv, states, 0, n, fn_name)
 
 # RW masks extending xav-inst-rw-masks for R5 opcodes 140..150 with direct O(1) handling of the top hot MIR opcodes
 # (avoiding a second dispatch into xav-inst-rw-masks on ~90% of instructions).
@@ -4253,13 +4547,20 @@ def xav_amir_llbl_step(ins: list[Any], prev_ins, fpm: XaiFpMap, fpm1: XaiFpMap, 
         lambda b:
             ((m0 & ((b ^ 65535) & 65535)) if al_num_eq((m0 & xav_bit(nth(2, ins))), 0) else (m0 | b))
     )(xav_bit(nth(1, ins))) if al_num_eq(op, 1) else ((
+        lambda b, s, treg:
+            (
+                (m0 & ((b ^ 65535) & 65535))
+                if al_num_eq((m0 & (xav_bit(s) | xav_bit(treg))), 0)
+                else (m0 | b)
+            )
+    )(xav_bit(nth(2, ins)), nth(2, prev_ins), nth(3, ins)) if al_truthy(xav_amir_bsx_cmove_p(ins, prev_ins)) else ((
         lambda d, s:
             (
                 (m0 | xav_bit(d))
                 if ((not al_num_eq((m0 & xav_bit(d)), 0)) or (not al_num_eq((m0 & xav_bit(s)), 0)))
                 else m0
             )
-    )(nth(2, ins), nth(3, ins)) if al_num_eq(op, 76) else ((m0 | wmask) if (not al_num_eq((rmask & m0), 0)) else (m0 & ((wmask ^ 65535) & 65535))))))))))))))
+    )(nth(2, ins), nth(3, ins)) if al_num_eq(op, 76) else ((m0 | wmask) if (not al_num_eq((rmask & m0), 0)) else (m0 & ((wmask ^ 65535) & 65535)))))))))))))))
     e0 = al_map_get_or(fpm, 37, 0)
     e1, pm = xav_amir_elbl_step(ins, prev_ins, e0, rmask, wmask, l2b, code_lbls)
     m2 = (m1 | pm)
@@ -4418,6 +4719,14 @@ def xav_amir_elbl_step(ins: list[Any], prev_ins, e0: int, rmask: int, wmask: int
         b = xav_bit(nth(1, ins))
         e1 = (e0 & notw)
         return ((e1 if al_num_eq((e0 & xav_bit(nth(2, ins))), 0) else (e1 | b)), 0)
+    elif al_truthy(xav_amir_bsx_cmove_p(ins, prev_ins)):
+        b = xav_bit(nth(2, ins))
+        s = nth(2, prev_ins)
+        treg = nth(3, ins)
+        e1 = (e0 & notw)
+        s_e = al_bool((not al_num_eq((e0 & xav_bit(s)), 0)))
+        t_e = al_bool((not al_num_eq((e0 & xav_bit(treg)), 0)))
+        return (((e1 | b) if al_truthy(t_e) else e1), (b if al_truthy(s_e) else 0))
     elif al_num_eq(op, 76):
         b = xav_bit(nth(2, ins))
         return ((e0 if al_num_eq((e0 & (b | xav_bit(nth(3, ins)))), 0) else (e0 | b)), 0)

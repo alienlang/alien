@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 83 fns, 6 structs | 21 effectful]
+% [Alien pure view (erlang) | 86 fns, 6 structs | 21 effectful]
 % effects: spawn=3
 -module(acr_raft_store).
 -export([voters_init/1, voters_has/2, voters_add/2, voters_rem/2, parse_node_id/1, raft_store_node_dir/2, raft_store_recover_dir/2, raft_store_actor_start/1]).
@@ -84,30 +84,51 @@ voters_has(Vs, Id) ->
         end
     end.
 
+%% Reverse-prepend an i64 prefix onto tail in O(1) stack.
+% local
+% -spec rev_i64_onto(list(integer()), list(integer())) -> list(integer()).
+rev_i64_onto(Pre, Tail) ->
+    case (Pre =:= nil orelse Pre =:= []) of
+        true -> Tail;
+        false -> rev_i64_onto(al_cdr(Pre), al_cons(al_car(Pre), Tail))
+    end.
+
+%% Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+% local
+% -spec voters_add_go(list(integer()), integer(), list(integer())) -> list(integer()).
+voters_add_go(Vs, Id, Pre) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> rev_i64_onto(Pre, [Id]);
+        false -> case (al_car(Vs) =:= Id) of
+            true -> rev_i64_onto(Pre, Vs);
+            false -> case (Id < al_car(Vs)) of
+                true -> rev_i64_onto(Pre, al_cons(Id, Vs));
+                false -> voters_add_go(al_cdr(Vs), Id, al_cons(al_car(Vs), Pre))
+            end
+        end
+    end.
+
 %% Insert id into sorted voter list vs without duplicates.
 % -spec voters_add(list(integer()), integer()) -> list(integer()).
 voters_add(Vs, Id) ->
+    voters_add_go(Vs, Id, nil).
+
+%% Tail-recursive removal of id from voter list vs (O(1) stack).
+% local
+% -spec voters_rem_go(list(integer()), integer(), list(integer())) -> list(integer()).
+voters_rem_go(Vs, Id, Pre) ->
     case (Vs =:= nil orelse Vs =:= []) of
-        true -> [Id];
+        true -> lists:reverse(Pre);
         false -> case (al_car(Vs) =:= Id) of
-            true -> Vs;
-            false -> case (Id < al_car(Vs)) of
-                true -> al_cons(Id, Vs);
-                false -> al_cons(al_car(Vs), voters_add(al_cdr(Vs), Id))
-            end
+            true -> rev_i64_onto(Pre, al_cdr(Vs));
+            false -> voters_rem_go(al_cdr(Vs), Id, al_cons(al_car(Vs), Pre))
         end
     end.
 
 %% Remove id from voter list vs.
 % -spec voters_rem(list(integer()), integer()) -> list(integer()).
 voters_rem(Vs, Id) ->
-    case (Vs =:= nil orelse Vs =:= []) of
-        true -> nil;
-        false -> case (al_car(Vs) =:= Id) of
-            true -> al_cdr(Vs);
-            false -> al_cons(al_car(Vs), voters_rem(al_cdr(Vs), Id))
-        end
-    end.
+    voters_rem_go(Vs, Id, nil).
 
 %% Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 % local

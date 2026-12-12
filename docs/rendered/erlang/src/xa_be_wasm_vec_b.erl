@@ -223,7 +223,7 @@ end, al_car(R_2)), al_cdr(R_2))
         end
     end.
 
-%% Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+%% Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 xa_be_wasm_push_br_cond(CondOp, InvertP, Fx, Mc, Acc) ->
     Tr = case (xa_air_v_op_tag(CondOp) =:= var) of
         true -> xa_be_wasm_tree_of(xa_air_v_op_arg1(CondOp), Fx);
@@ -233,23 +233,26 @@ xa_be_wasm_push_br_cond(CondOp, InvertP, Fx, Mc, Acc) ->
         true -> "";
         false -> al_str(xa_air_inst_op(Tr))
     end,
-    case ((Top =:= "l.eq") orelse
-        (Top =:= "l.ne") orelse
-        (Top =:= "l.lt") orelse
-        (Top =:= "l.le") orelse
-        (Top =:= "l.gt") orelse
-        (Top =:= "l.ge") orelse
-        (Top =:= "l.ult") orelse
-        (Top =:= "l.ule") orelse
-        (Top =:= "l.ugt") orelse
-        (Top =:= "l.uge")) of
-        true -> xa_be_wasm_push_cmp(Top, xa_air_inst_args(Tr), InvertP, Fx, Mc, Acc);
-        false ->
-            R = xa_be_wasm_op(CondOp, 127, nil, Fx, Mc, Acc),
+    case ((Top =:= "l.not") andalso
+        (xa_be_wasm_tyname(xa_air_v_dst_type(al_car(xa_air_inst_dsts(Tr)))) =:= "b1")) of
+        true -> xa_be_wasm_push_br_cond(al_car(xa_air_inst_args(Tr)), (not al_truthy(InvertP)), Fx, Mc, Acc);
+        false -> case ((Top =:= "l.eq") orelse
+            (Top =:= "l.ne") orelse
+            (Top =:= "l.lt") orelse
+            (Top =:= "l.le") orelse
+            (Top =:= "l.gt") orelse
+            (Top =:= "l.ge") orelse
+            (Top =:= "l.ult") orelse
+            (Top =:= "l.ule") orelse
+            (Top =:= "l.ugt") orelse
+            (Top =:= "l.uge")) of
+            true -> xa_be_wasm_push_cmp(Top, xa_air_inst_args(Tr), InvertP, Fx, Mc, Acc);
+            false -> R = xa_be_wasm_op(CondOp, 127, nil, Fx, Mc, Acc),
             al_cons(case al_truthy(InvertP) of
     true -> al_cons(69, al_car(R));
     false -> al_car(R)
 end, al_cdr(R))
+        end
     end.
 
 %% Emit a treed single-use pure instruction inline onto the Wasm stack, converted to valtype `want`.
@@ -544,7 +547,13 @@ xa_be_wasm_diet_stub_specs() ->
         ["__wasm_w12", ["i64"], nil, [126], nil],
         ["__wasm_w13", ["i64"], nil, [126], nil],
         ["__wasm_w14", ["i64"], nil, [126], nil],
-        ["__wasm_w15", ["i64"], nil, [126], nil]
+        ["__wasm_w15", ["i64"], nil, [126], nil],
+        ["__wasm_r01", nil, ["i64", "i64"], nil, [126, 126]],
+        ["__wasm_r012", nil, ["i64", "i64", "i64"], nil, [126, 126, 126]],
+        ["__wasm_r23", nil, ["i64", "i64"], nil, [126, 126]],
+        ["__wasm_w01", ["i64", "i64"], nil, [126, 126], nil],
+        ["__wasm_w012", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
+        ["__wasm_w23", ["i64", "i64"], nil, [126, 126], nil]
     ].
 
 %% Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
@@ -667,6 +676,12 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
         ("__wasm_w13")(xa_be_wasm_wslot_body(13)),
         ("__wasm_w14")(xa_be_wasm_wslot_body(14)),
         ("__wasm_w15")(xa_be_wasm_wslot_body(15)),
+        ("__wasm_r01")(xa_be_wasm_rslot2_body(0, 1)),
+        ("__wasm_r012")(xa_be_wasm_rslot3_body(0, 1, 2)),
+        ("__wasm_r23")(xa_be_wasm_rslot2_body(2, 3)),
+        ("__wasm_w01")(xa_be_wasm_wslot2_body(0, 1)),
+        ("__wasm_w012")(xa_be_wasm_wslot3_body(0, 1, 2)),
+        ("__wasm_w23")(xa_be_wasm_wslot2_body(2, 3)),
         ("__wasm_pro_nat")(xa_be_wasm_pro_nat_body(nil, Mc)),
         ("__wasm_pro_nat_ng")(xa_be_wasm_pro_nat_body(true, Mc)),
         ("__wasm_epi_ssp")([
@@ -771,7 +786,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
             )
         ]),
         ("__wasm_memcpy")([
-            [127, 127],
+            [126],
             xa_be_wasm_asm(
                 nil,
                 lget(2),
@@ -782,30 +797,25 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 gget(xa_be_wasm_g_memlim()),
                 op(86),
                 trap_if("rt_wasm_oob_trap", Mc),
-                lget(0),
-                call_fn("__wasm_chk1", Mc),
-                lset(3),
+                gget(xa_be_wasm_g_memlim()),
+                lget(2),
+                op(125),
+                ltee(3),
                 lget(0),
                 i64(4096),
                 op(125),
-                lget(2),
-                op(124),
-                gget(xa_be_wasm_g_memlim()),
-                op(86),
+                op(84),
                 trap_if("rt_wasm_oob_trap", Mc),
-                lget(1),
-                call_fn("__wasm_chk1", Mc),
-                lset(4),
                 lget(1),
                 i64(4096),
                 op(125),
-                lget(2),
-                op(124),
-                gget(xa_be_wasm_g_memlim()),
-                op(86),
-                trap_if("rt_wasm_oob_trap", Mc),
                 lget(3),
-                lget(4),
+                op(86),
+                trap_if("rt_wasm_oob_trap", Mc),
+                lget(0),
+                op(167),
+                lget(1),
+                op(167),
                 lget(2),
                 op(167),
                 mcopy(),
@@ -813,7 +823,7 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
             )
         ]),
         ("__wasm_memset")([
-            [127],
+            nil,
             xa_be_wasm_asm(
                 nil,
                 lget(2),
@@ -825,17 +835,15 @@ xa_be_wasm_diet_stub_body(Nm, Mc) ->
                 op(86),
                 trap_if("rt_wasm_oob_trap", Mc),
                 lget(0),
-                call_fn("__wasm_chk1", Mc),
-                lset(3),
-                lget(0),
                 i64(4096),
                 op(125),
-                lget(2),
-                op(124),
                 gget(xa_be_wasm_g_memlim()),
+                lget(2),
+                op(125),
                 op(86),
                 trap_if("rt_wasm_oob_trap", Mc),
-                lget(3),
+                lget(0),
+                op(167),
                 lget(1),
                 lget(2),
                 op(167),

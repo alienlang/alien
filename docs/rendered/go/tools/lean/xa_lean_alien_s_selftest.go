@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=5
+// effects: sys-exec=6
 package alien
 
 // Alien semantics helpers used below
@@ -632,7 +632,7 @@ func xalAsExecSelf(args []string) []any {
 
 // Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 // local
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 func xalAsStCliCheck(asDir string, src string) bool {
 	srcPath := alCat(asDir, "/cli_check.aln")
 	outPath := alCat(asDir, "/cli_check.lean")
@@ -706,6 +706,31 @@ func xalAsStCliCheck(asDir string, src string) bool {
 	dirOk := ((!(nth(0, exDir) == 0)) && (!(alTruthy(xalStrContainsP(nth(2, exDir), "Backtrace")))))
 	exDd := xalAsExecSelf([]any{"--file", pureP, "--", "--bogus"})
 	ddOk := (!(nth(0, exDd) == 0))
+	fifoP := alCat(asDir, "/in.fifo")
+	loopA := alCat(asDir, "/eloop_a")
+	loopB := alCat(asDir, "/eloop_b")
+	_mkfe := sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			"mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+			"_",
+			fifoP,
+			loopA,
+			loopB,
+		},
+		"",
+	)
+	exFifo := xalAsExecSelf([]any{"--file", fifoP})
+	exLoop := xalAsExecSelf([]any{"--file", loopA})
+	feOk := ((!(nth(0, exFifo) == 0)) &&
+		(!(alTruthy(xalStrContainsP(nth(2, exFifo), "Backtrace")))) &&
+		(!(nth(0, exLoop) == 0)) &&
+		(!(alTruthy(xalStrContainsP(nth(2, exLoop), "Backtrace")))) &&
+		(!alTruthy(xalRegularFileP(fifoP))) &&
+		(!alTruthy(xalRegularFileP(loopA))) &&
+		(!alTruthy(xalExecutableP(fifoP))) &&
+		(!alTruthy(xalExecutableP(loopA))))
 	ok := alAnd(
 		genOk,
 		func() any {
@@ -742,7 +767,12 @@ func xalAsStCliCheck(asDir string, src string) bool {
 																							return alAnd(
 																								nrOk,
 																								func() any {
-																									return alAnd(jbOk, func() any { return alAnd(dirOk, func() any { return ddOk }) })
+																									return alAnd(
+																										jbOk,
+																										func() any {
+																											return alAnd(dirOk, func() any { return alAnd(ddOk, func() any { return feOk }) })
+																										},
+																									)
 																								},
 																							)
 																						},

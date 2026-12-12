@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 32 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 33 effectful]
+// effects: sys-exec=3
 package alien
 
 // Alien semantics helpers used below
@@ -56,6 +57,34 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
 func alVecFromList(xs any) []any {
 	if s, ok := xs.([]any); ok {
 		out := make([]any, len(s))
@@ -100,6 +129,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -3597,44 +3636,87 @@ func xaeParityT7TypesVectorLengthsAndAliases() any {
 	)
 }
 
+// Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeParityCliEvalFileHardening() bool {
+	mk := sysExec(
+		[]any{"/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX"},
+		"",
+	)
+	rawTd := func() any { if (nth(0, mk) == 0) { return nth(1, mk) }; return "" }()
+	td := func() any { if ((alLen(rawTd) > 0) && (alAt(rawTd, alWrap((alLen(rawTd) - 1))) == 10)) { return alSub(rawTd, 0, alWrap((alLen(rawTd) - 1))) }; return rawTd }()
+	if (alLen(td) == 0) {
+		return nil
+	} else {
+		fifo := alCat(td, "/in.fifo")
+		la := alCat(td, "/loop_a")
+		lb := alCat(td, "/loop_b")
+		f64p := alCat(td, "/f64_main.aln")
+		_ = writeFile(f64p, "(def xa-cli-main () 1.5)\n")
+		_s := sysExec(
+			[]any{
+				"/bin/sh",
+				"-c",
+				"mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+				"_",
+				fifo,
+				la,
+				lb,
+			},
+			"",
+		)
+		rcFifo := xaeCliEvalFile(fifo, "main", nil, nil, nil)
+		rcLoop := xaeCliEvalFile(la, "main", nil, nil, nil)
+		rcF64 := xaeCliEvalFile(f64p, "main", nil, nil, nil)
+		_cl := sysExec([]any{"/bin/rm", "-rf", "--", td}, "")
+		return ((rcFifo == 1) && (rcLoop == 1) && (rcF64 == 0))
+	}
+}
+
 // Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 // typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeParityT7Types() any {
 	return alAnd(
-		xaeParityT7TypesNullableTupleFuture(),
+		xaeParityCliEvalFileHardening(),
 		func() any {
 			return alAnd(
-				xaeParityT7TypesEffects(),
+				xaeParityT7TypesNullableTupleFuture(),
 				func() any {
 					return alAnd(
-						xaeParityT7TypesTypedBinders(),
+						xaeParityT7TypesEffects(),
 						func() any {
 							return alAnd(
-								xaeParityT7TypesTypedReturnRegressions(),
+								xaeParityT7TypesTypedBinders(),
 								func() any {
 									return alAnd(
-										xaeParityT7TypesTypedRepresentationGuards(),
+										xaeParityT7TypesTypedReturnRegressions(),
 										func() any {
 											return alAnd(
-												xaeParityT7TypesRawStructs(),
+												xaeParityT7TypesTypedRepresentationGuards(),
 												func() any {
 													return alAnd(
-														xaeParityT7TypesWave8Eval(),
+														xaeParityT7TypesRawStructs(),
 														func() any {
 															return alAnd(
-																xaeParityT7TypesWave8Review(),
+																xaeParityT7TypesWave8Eval(),
 																func() any {
 																	return alAnd(
-																		xaeParityT7TypesUnionsAndPids(),
+																		xaeParityT7TypesWave8Review(),
 																		func() any {
 																			return alAnd(
-																				xaeParityT7TypesTypedRest(),
+																				xaeParityT7TypesUnionsAndPids(),
 																				func() any {
 																					return alAnd(
-																						xaeParityT7TypesEffectHeaders(),
+																						xaeParityT7TypesTypedRest(),
 																						func() any {
-																							return xaeParityT7TypesVectorLengthsAndAliases()
+																							return alAnd(
+																								xaeParityT7TypesEffectHeaders(),
+																								func() any {
+																									return xaeParityT7TypesVectorLengthsAndAliases()
+																								},
+																							)
 																						},
 																					)
 																				},

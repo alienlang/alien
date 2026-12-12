@@ -2949,11 +2949,16 @@ func xaBeWasmStubPeepMap(_ mc: Any?) -> Any? {
         let sn = xaBeWasmFnInfo("__wasm_shl3_ovf", mc)
         let se = xaBeWasmFnInfo("__wasm_shl3_ok", mc)
         let m2 = ((sn == nil || se == nil) ? m1 : (m1.merging(["sh3n": nth(0, sn)]) { _, new in new }).merging(["sh3e": nth(0, se)]) { _, new in new })
-        if (t1n == nil || t1e == nil || t5n == nil || t5e == nil || t2n == nil || t2e == nil) {
-            return m2
-        } else {
-            return (((((m2.merging(["t1n": nth(0, t1n)]) { _, new in new }).merging(["t1e": nth(0, t1e)]) { _, new in new }).merging(["t5n": nth(0, t5n)]) { _, new in new }).merging(["t5e": nth(0, t5e)]) { _, new in new }).merging(["t2n": nth(0, t2n)]) { _, new in new }).merging(["t2e": nth(0, t2e)]) { _, new in new }
-        }
+        return xaBeWasmStubPeepMapExt(
+            mc,
+            ({
+                if (t1n == nil || t1e == nil || t5n == nil || t5e == nil || t2n == nil || t2e == nil) {
+                    return m2
+                } else {
+                    return (((((m2.merging(["t1n": nth(0, t1n)]) { _, new in new }).merging(["t1e": nth(0, t1e)]) { _, new in new }).merging(["t5n": nth(0, t5n)]) { _, new in new }).merging(["t5e": nth(0, t5e)]) { _, new in new }).merging(["t2n": nth(0, t2n)]) { _, new in new }).merging(["t2e": nth(0, t2e)]) { _, new in new }
+                }
+            }())
+        )
     }
 }
 
@@ -3180,6 +3185,20 @@ private func xaBeWasmPeepStubLoop(_ xs: Any?, _ stubM: Any?, _ outlP: Any?, _ cs
         if (ent != nil && (ent.0 == "ld8" || ent.0 == "ld32")) {
             let m = xaBeWasmPeepStubCall(ul.0, ent, ul.1, acc)
             return xaBeWasmPeepStubLoop(m.0, stubM, outlP, cstk, ldepth, m.1)
+        } else if (ent != nil && ent.0 == "rpair") {
+            let m = xaBeWasmPeepRslotPair(ent, ul.1, acc)
+            if m != nil {
+                return xaBeWasmPeepStubLoop(m.0, stubM, outlP, cstk, ldepth, m.1)
+            } else {
+                return xaBeWasmPeepStubLoop(ul.1, stubM, outlP, cstk, ldepth, xaObjWasmCall(ul.0, acc))
+            }
+        } else if (ent != nil && ent.0 == "wpair") {
+            let m = xaBeWasmPeepWslotPair(ent, ul.1, acc)
+            if m != nil {
+                return xaBeWasmPeepStubLoop(m.0, stubM, outlP, cstk, ldepth, m.1)
+            } else {
+                return xaBeWasmPeepStubLoop(ul.1, stubM, outlP, cstk, ldepth, xaObjWasmCall(ul.0, acc))
+            }
         } else if (ent != nil && ent.0 == "pro" && ent.1 != nil) {
             let sk = xaObjWasmPpSkipDbg(ul.1, nil)
             let r1 = sk.0
@@ -3445,7 +3464,7 @@ private func xaBeWasmPcpPush(_ xs: Any?, _ x: Any?, _ stubM: Any?) -> Any? {
                 stubM != nil &&
                 ({
                     let e = stubM[nth(2, it)]
-                    return (pairp(e) && e.0 == "rslot")
+                    return (pairp(e) && (e.0 == "rslot" || e.0 == "rpair"))
                 }())) {
                 return (xs.1, [it])
             } else {
@@ -3657,7 +3676,7 @@ private func xaBeWasmPcpSinkSet(_ pRev: Any?, _ after: Any?, _ np: Any?, _ gcnt:
 }
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
-private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: Any?, _ cstk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if xs == nil {
         return (acc, chg)
     } else {
@@ -3673,32 +3692,65 @@ private func xaBeWasmPcpExtPass(_ xs: Any?, _ np: Any?, _ gcnt: Any?, _ stubM: A
                         return xaBeWasmPcpSpg(xs.1, v, np, gcnt, stubM, acc)
                     } else if op == 32 {
                         return ((xaBeWasmPcpDupGet(v, xs.1, acc)) != nil ||
-                            (xaBeWasmPcpSinkSet([x], xs.1, np, gcnt, stubM, acc)) != nil)
+                            (xaBeWasmPcpSinkSet([x], xs.1, np, gcnt, stubM, acc)) != nil ||
+                            (xaBeWasmPcpSink2([x], xs.1, np, gcnt, stubM, acc)) != nil)
                     } else {
                         return nil
                     }
                 }())
                 if m != nil {
-                    return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, m.1, true)
+                    return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
                 } else {
-                    return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, (x, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (x, acc), chg)
                 }
             } else {
-                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, (x, acc), chg)
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (x, acc), chg)
             }
         } else if (x == 65 || x == 66) {
             let cp0 = xaObjWasmPpCopyImm(x, xs.1, [x])
             let m = ((x == 66 ? xaBeWasmPcpI64ne0(xs.1, acc) : nil) != nil ||
                 (xaBeWasmPcpDupConst(x, xs.1, acc)) != nil ||
-                (xaBeWasmPcpSinkSet(cp0.1, cp0.0, np, gcnt, stubM, acc)) != nil)
+                (xaBeWasmPcpSinkSet(cp0.1, cp0.0, np, gcnt, stubM, acc)) != nil ||
+                (xaBeWasmPcpSink2(cp0.1, cp0.0, np, gcnt, stubM, acc)) != nil)
             if m != nil {
-                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, m.1, true)
+                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
             } else {
-                return xaBeWasmPcpExtPass(cp0.0, np, gcnt, stubM, xaBeWasmPcpEmitDbg(reverse(cp0.1), acc), chg)
+                return xaBeWasmPcpExtPass(cp0.0, np, gcnt, stubM, cstk, xaBeWasmPcpEmitDbg(reverse(cp0.1), acc), chg)
+            }
+        } else if x == 69 {
+            let m = xaBeWasmPcpEqz(xs.1, cstk, acc)
+            if m != nil {
+                return xaBeWasmPcpExtPass(m.0, np, gcnt, stubM, cstk, m.1, true)
+            } else {
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (69, acc), chg)
+            }
+        } else if x == 167 {
+            let m = xaBeWasmPeepWrapExt(xs.1, acc)
+            if m != nil {
+                return xaBeWasmPcpExtPass(nth(0, m), np, gcnt, stubM, cstk, nth(2, m), true)
+            } else {
+                return xaBeWasmPcpExtPass(xs.1, np, gcnt, stubM, cstk, (167, acc), chg)
             }
         } else {
             let cp = xaObjWasmPpCopyImm(x, xs.1, (x, acc))
-            return xaBeWasmPcpExtPass(cp.0, np, gcnt, stubM, cp.1, chg)
+            let cstk2 = ({
+                if x == 2 {
+                    return (((pairp(xs.1) && !pairp(cadr(xs)) && cadr(xs) == 64) ? 0 : 2), cstk)
+                } else if x == 3 {
+                    return (((pairp(xs.1) && !pairp(cadr(xs)) && cadr(xs) == 64) ? 1 : 2), cstk)
+                } else if (x == 4 || x == 6) {
+                    return (2, cstk)
+                } else if (x == 11 || x == 24) {
+                    if pairp(cstk) {
+                        return cstk.1
+                    } else {
+                        return nil
+                    }
+                } else {
+                    return cstk
+                }
+            }())
+            return xaBeWasmPcpExtPass(cp.0, np, gcnt, stubM, cstk2, cp.1, chg)
         }
     }
 }
@@ -3710,7 +3762,7 @@ private func xaBeWasmPcpExtFix(_ crev: Any?, _ np: Any?, _ stubM: Any?, _ fuel: 
     } else {
         let fwd = reverse(crev)
         let gcnt = xaBeWasmPcpGcnt(fwd, [:])
-        let r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil)
+        let r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil, nil)
         if !(r.1 != nil) {
             return r.0
         } else {

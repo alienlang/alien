@@ -581,15 +581,9 @@ private fun xaBeWasmScfgNeedLbls(blks1: Any?, succs1: Any?, inlif: Any?, i: Any?
         val tm = xaAirBlkTerm(xaAirVBlkAt(blks1, i))
         val minJ = if (tm != null && xaAirTermOp(tm).toString() == "switch") i + 1L else i + 2L
         val il = inlif[i]
-        val skipJ = if (il == null) null else nth(1L, il)
-        return xaBeWasmScfgNeedLbls(
-            blks1,
-            succs1,
-            inlif,
-            i + 1L,
-            nr,
-            xaBeWasmScfgMarkVs(succs1[i], minJ, skipJ, m)
-        )
+        val is2 = (il != null && pairp(il.second.second.second.second))
+        val m1 = if (is2 != null) m else xaBeWasmScfgMarkVs(succs1[i], minJ, if (il == null) null else nth(1L, il), m)
+        return xaBeWasmScfgNeedLbls(blks1, succs1, inlif, if (is2 != null) i + 3L else i + 1L, nr, m1)
     }
 }
 
@@ -655,7 +649,22 @@ private fun xaBeWasmScfgInlifScan(blks1: Any?, bidx1: Any?, preds1: Any?, lend: 
                 ends[mid] == null &&
                 (xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join)) != null)
             if (!(ok0 != null)) {
-                return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1L, nr, inlif, skip)
+                val il2 = xaBeWasmScfgInlif2Try(blks1, bidx1, preds1, lend, ends, bi, nr)
+                if (il2 != null) {
+                    return xaBeWasmScfgInlifScan(
+                        blks1,
+                        bidx1,
+                        preds1,
+                        lend,
+                        ends,
+                        i + 3L,
+                        nr,
+                        (inlif + (bi to il2)),
+                        ((skip + (bi + 1L to true)) + (bi + 2L to true))
+                    )
+                } else {
+                    return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1L, nr, inlif, skip)
+                }
             } else {
                 val args = xaAirTermArgs(tm)
                 val bt = nth(1L, args)
@@ -727,42 +736,46 @@ private fun xaBeWasmScfgEmitMidTerm(tm: Any?, mid: Any?, join: Any?, fx_2: Any?,
     }
 }
 
-// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+// Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 fun xaBeWasmScfgEmitInlif(blks: Any?, bi: Any?, il: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
-    val mid = nth(0L, il)
-    val join = nth(1L, il)
-    val ej = nth(2L, il)
-    val invP = nth(3L, il)
-    val b0 = xaAirVBlkAt(blks, bi)
-    val i0 = xaAirBlkInsts(b0)
-    val r0 = xaBeWasmEmitInsts(i0, 0L, xaAirVNinsts(i0), bi, fx_2, mc, acc)
-    val bm = xaAirVBlkAt(blks, mid)
-    val c0 = nth(0L, xaAirTermArgs(xaAirBlkTerm(b0)))
-    val sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.second, r0.first)
-    if (sel != null) {
-        return sel
+    if (pairp(il.second.second.second.second)) {
+        return xaBeWasmScfgEmitInlif2(blks, bi, il, fx_2, mc, acc)
     } else {
-        val r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.second, r0.first)
-        val r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.second, r1.first)
-        val im = xaAirBlkInsts(bm)
-        val r3 = xaBeWasmEmitInsts(
-            im,
-            0L,
-            xaAirVNinsts(im),
-            mid,
-            (fx_2 + ("cur-bi" to mid)),
-            r2.second,
-            xaObjWasmIf(64L, r2.first)
-        )
-        val r4 = xaBeWasmScfgEmitMidTerm(
-            xaAirBlkTerm(bm),
-            mid,
-            join,
-            (fx_2 + ("cur-bi" to mid)),
-            r3.second,
-            r3.first
-        )
-        return Pair(xaObjWasmEnd(r4.first), r4.second)
+        val mid = nth(0L, il)
+        val join = nth(1L, il)
+        val ej = nth(2L, il)
+        val invP = nth(3L, il)
+        val b0 = xaAirVBlkAt(blks, bi)
+        val i0 = xaAirBlkInsts(b0)
+        val r0 = xaBeWasmEmitInsts(i0, 0L, xaAirVNinsts(i0), bi, fx_2, mc, acc)
+        val bm = xaAirVBlkAt(blks, mid)
+        val c0 = nth(0L, xaAirTermArgs(xaAirBlkTerm(b0)))
+        val sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.second, r0.first)
+        if (sel != null) {
+            return sel
+        } else {
+            val r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.second, r0.first)
+            val r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.second, r1.first)
+            val im = xaAirBlkInsts(bm)
+            val r3 = xaBeWasmEmitInsts(
+                im,
+                0L,
+                xaAirVNinsts(im),
+                mid,
+                (fx_2 + ("cur-bi" to mid)),
+                r2.second,
+                xaObjWasmIf(64L, r2.first)
+            )
+            val r4 = xaBeWasmScfgEmitMidTerm(
+                xaAirBlkTerm(bm),
+                mid,
+                join,
+                (fx_2 + ("cur-bi" to mid)),
+                r3.second,
+                r3.first
+            )
+            return Pair(xaObjWasmEnd(r4.first), r4.second)
+        }
     }
 }
 
@@ -4260,6 +4273,9 @@ private fun xaBeWasmP6PeepDedupSelftest(): Any? {
         !(al["xstr_2"] == "xstr_1" && al["xbw_df64_1"] == "xbw_df64_0") -> {
             error("p6 dedup M2 missed immutable dedup: " + formatSexp(al))
         }
+        !(xaBeWasmWave2Selftest() != null) -> {
+            error("wasm wave2 selftest failed")
+        }
         else -> {
             return true
         }
@@ -4868,6 +4884,9 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
                             xaBeWasmPeepI64Const(rest, acc)
                         }
                     }
+                    op == 167L -> {
+                        xaBeWasmPeepWrapExt(rest, acc)
+                    }
                     (op == 172L || op == 173L) -> {
                         val m0 = xaBeWasmPeepExtZ(rest, acc)
                         if (m0 != null) {
@@ -4967,11 +4986,11 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
     }
 }
 
-// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+// Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 fun xaBeWasmPeepOpt(body: Any?, np: Any?): Any? {
     val b0 = xaBeWasmPeepCopyFwd(body, np)
     val cnt = xaBeWasmPeepCount(b0, emptyMap(), emptyMap(), emptyMap())
-    val b1 = xaBeWasmPeepDeadRw(b0, np, nth(0L, cnt), nth(1L, cnt), nth(2L, cnt), null)
+    val b1 = xaBeWasmHoistBlkSuf(xaBeWasmPeepDeadRw(b0, np, nth(0L, cnt), nth(1L, cnt), nth(2L, cnt), null))
     val b2 = xaBeWasmPeepBytes(b1, null, null, null)
     return xaBeWasmPeepDeadBlocks(b2)
 }
@@ -5436,7 +5455,7 @@ private fun xaBeWasmFinishOne(r: Any?, tidx: Any?, amap: Any?, thunks: Any?, tra
     val cp = xaBeWasmColorLocalsMap(rw.first, np, nth(1L, r), nth(3L, r))
     val crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(cp.first), np, stubM)
     val cmap = cp.second
-    val lr = xaObjWasmPpRelocal(crev, np, nth(3L, r))
+    val lr = xaBeWasmRelocalFreq(crev, np, nth(3L, r))
     val nspec = if (pairp(r.second.second.second.second.second)) nth(5L, r) else null
     val crev2 = if (nspec == null) crev else xaBeWasmPatchNat(crev, np, xaObjWasmLen(lr.first), nspec)
     val lmap = if (mapp(cmap)) xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.second, np) else lr.second

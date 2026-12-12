@@ -1,5 +1,5 @@
 // [Alien pure view (ts) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=5
+// effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -484,7 +484,7 @@ function xalAsExecSelf(args: readonly string[]): readonly unknown[] {
 
 /** Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess. */
 // local
-/** @caps (!io !fs !exec) */
+/** @caps (!io !fs !exec !try) */
 function xalAsStCliCheck(asDir: string, src: string): boolean {
   const srcPath = (asDir + "/cli_check.aln");
   const outPath = (asDir + "/cli_check.lean");
@@ -565,6 +565,42 @@ function xalAsStCliCheck(asDir: string, src: string): boolean {
   );
   const exDd = xalAsExecSelf(["--file", pureP, "--", "--bogus"]);
   const ddOk = al_bool((!(nth(0n, exDd) === 0n)));
+  const fifoP = (asDir + "/in.fifo");
+  const loopA = (asDir + "/eloop_a");
+  const loopB = (asDir + "/eloop_b");
+  const _mkfe = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+      "_",
+      fifoP,
+      loopA,
+      loopB
+    ],
+    ""
+  );
+  const exFifo = xalAsExecSelf(["--file", fifoP]);
+  const exLoop = xalAsExecSelf(["--file", loopA]);
+  const feOk = (
+    al_bool((!(nth(0n, exFifo) === 0n))) &&
+    (
+      al_bool((!(al_truthy(xalStrContainsP(nth(2n, exFifo), "Backtrace"))))) &&
+      (
+        al_bool((!(nth(0n, exLoop) === 0n))) &&
+        (
+          al_bool((!(al_truthy(xalStrContainsP(nth(2n, exLoop), "Backtrace"))))) &&
+          (
+            al_bool((!al_truthy(xalRegularFileP(fifoP)))) &&
+            (
+              al_bool((!al_truthy(xalRegularFileP(loopA)))) &&
+              (al_bool((!al_truthy(xalExecutableP(fifoP)))) && al_bool((!al_truthy(xalExecutableP(loopA)))))
+            )
+          )
+        )
+      )
+    )
+  );
   const ok = (
     al_truthy(genOk)
       ? (
@@ -587,7 +623,11 @@ function xalAsStCliCheck(asDir: string, src: string): boolean {
                                         al_truthy(caliOk)
                                           ? (
                                             al_truthy(cplainOk)
-                                              ? (al_truthy(nrOk) ? (al_truthy(jbOk) ? (al_truthy(dirOk) ? ddOk : null) : null) : null)
+                                              ? (
+                                                al_truthy(nrOk)
+                                                  ? (al_truthy(jbOk) ? (al_truthy(dirOk) ? (al_truthy(ddOk) ? feOk : null) : null) : null)
+                                                  : null
+                                              )
                                               : null
                                           )
                                           : null

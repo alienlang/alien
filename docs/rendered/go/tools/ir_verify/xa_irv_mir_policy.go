@@ -2840,6 +2840,12 @@ func xavAmirClobDeadMask(ins []any, prevIns any, c0 int64, spill bool, rsp int64
 		} else {
 			return ((c0 & notw) | xavBitm(xavI1(ins)))
 		}
+	} else if alTruthy(xavAmirBsxCmoveP(ins, prevIns)) {
+		if ((c0 & (xavBitm(xavI2(prevIns)) | xavBitm(xavI3(ins)))) == 0) {
+			return (c0 & notw)
+		} else {
+			return ((c0 & notw) | xavBitm(xavI2(ins)))
+		}
 	} else if (op == 76) {
 		if ((c0 & (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))) == 0) {
 			return c0

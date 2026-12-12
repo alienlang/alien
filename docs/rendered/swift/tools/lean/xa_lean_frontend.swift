@@ -295,18 +295,20 @@ func xalFormatMs(_ dtNs: Any?) -> Any? {
     return String(whole) + "." + String(frac)
 }
 
-/// Checks via sys-stat that a path exists and is not a directory.
-// !caps: !fs-ro
+/// Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+// !caps: (!fs-ro !try)
 func xalRegularFileP(_ path: String) -> Bool {
-    let st = sysStat(path)
-    return (st != nil && !((nth(3, st)) != nil))
+    let sr = xaTry({ sysStat(path) })
+    let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
+    return (st != nil && (nth(2, st) & 61440) == 32768)
 }
 
-/// Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-// !caps: !fs-ro
+/// Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+// !caps: (!fs-ro !try)
 func xalExecutableP(_ path: String) -> Bool {
-    let st = sysStat(path)
-    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
+    let sr = xaTry({ sysStat(path) })
+    let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
+    return (st != nil && (nth(2, st) & 61440) == 32768 && !((nth(2, st) & 73) == 0))
 }
 
 /// Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.

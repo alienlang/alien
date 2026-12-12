@@ -748,21 +748,32 @@ func xavPathJoin(dir string, name string) string {
 	}
 }
 
-// Return true if a filesystem path exists according to sys-stat.
-// !caps: !fs-ro
+// Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+// !caps: (!fs-ro !try)
 func xavFileExistsP(path string) bool {
-	return (!(sysStat(path) == nil))
+	sr := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768))
 }
 
-// Return true if path is an existing non-directory file with any execute bit set.
-// !caps: !fs-ro
+// Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 func xavExecutableP(path string) bool {
-	st := sysStat(path)
-	return ((!(st == nil)) && (!(alTruthy(nth(3, st)))) && (!((nth(2, st) & 73) == 0)))
+	sr := xaTry(
+		func() any {
+			return sysStat(path)
+		},
+	)
+	st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0)))
 }
 
 // Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xavResolveTool(name string) *string {
 	if alTruthy(xavExecutableP(alCat("/usr/bin/", name))) {
 		return alCat("/usr/bin/", name)

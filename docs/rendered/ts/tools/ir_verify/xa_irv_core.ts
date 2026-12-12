@@ -602,24 +602,35 @@ export function xavPathJoin(dir: string, name: string): string {
   }
 }
 
-/** Return true if a filesystem path exists according to sys-stat. */
-/** @caps !fs-ro */
+/** Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO). */
+/** @caps (!fs-ro !try) */
 export function xavFileExistsP(path: string): boolean {
-  return al_bool((!(sysStat(path) === null)));
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
 }
 
-/** Return true if path is an existing non-directory file with any execute bit set. */
-/** @caps !fs-ro */
+/** Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors. */
+/** @caps (!fs-ro !try) */
 export function xavExecutableP(path: string): boolean {
-  const st = sysStat(path);
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
   return (
     al_bool((!(st === null))) &&
-    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+    (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 73n) === 0n))))
   );
 }
 
 /** Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH. */
-/** @caps (!fs-ro !exec) */
+/** @caps (!fs-ro !exec !try) */
 export function xavResolveTool(name: string): string | null {
   if (al_truthy(xavExecutableP(("/usr/bin/" + name)))) {
     return ("/usr/bin/" + name);

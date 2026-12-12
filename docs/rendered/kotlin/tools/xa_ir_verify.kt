@@ -513,7 +513,7 @@ fun xavFileImportsP(lp: String): Boolean {
 
 // Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 // binary, like every other default helper of this tool).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fun xavSiblingCli(comp: String): String? {
     val i = xavLastSlash(comp, comp.length - 1L)
     val p1 = run {
@@ -545,7 +545,7 @@ fun xavSiblingCli(comp: String): String? {
 
 // Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 // repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fun xavLibDir(cfg: XaiCfgMap): String? {
     if (cfg["lib-dir"] != null) {
         return cfg["lib-dir"]
@@ -553,7 +553,8 @@ fun xavLibDir(cfg: XaiCfgMap): String? {
         val sd = xavSelfDir()
         val i = if (sd == null) -1L else xavLastSlash(sd, sd.size - 1L)
         val p = if (i > 0L) sub(sd, 0L, i) + "/lib" else ""
-        val st = if (p.length > 0L) sysStat(p) else null
+        val sr = if (p.length > 0L) xaTry({ sysStat(p) }) else null
+        val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
         if (st != null && (nth(3L, st)) != null) {
             return p
         } else {
@@ -793,19 +794,24 @@ private fun xavCtAddAnnots(cfg: XaiCfgMap): Pair<Boolean, Any?> {
             return Pair(null, "--ct-check-all requires an existing --file <aln>")
         }
         else -> {
-            val (specs, decl, orph) = xavCtAnnots(xavSplitLines(readFile(f)), 0L, 0L, "", null, null, null, 0L)
-            when {
-                orph < 0L -> {
-                    return Pair(null, "--ct-check-all: " + f + ":" + (0L - orph).toString() + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
-                }
-                orph > 0L -> {
-                    return Pair(null, "--ct-check-all: " + f + ":" + orph.toString() + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
-                }
-                specs == null -> {
-                    return Pair(null, "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f)
-                }
-                else -> {
-                    return Pair(true, ((cfg + ("ct-specs" to xavAppendFast(cfg["ct-specs"], specs))) + ("ct-declass" to xavAppendFast(decl, cfg["ct-declass"]))))
+            val rf = xaTry({ readFile(f) })
+            if (!(vecp(rf) && rf[0] == "ok")) {
+                return Pair(null, "--ct-check-all: cannot read " + f + ": " + (if (vecp(rf)) rf[1] else rf).toString())
+            } else {
+                val (specs, decl, orph) = xavCtAnnots(xavSplitLines(rf[1]), 0L, 0L, "", null, null, null, 0L)
+                when {
+                    orph < 0L -> {
+                        return Pair(null, "--ct-check-all: " + f + ":" + (0L - orph).toString() + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+                    }
+                    orph > 0L -> {
+                        return Pair(null, "--ct-check-all: " + f + ":" + orph.toString() + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+                    }
+                    specs == null -> {
+                        return Pair(null, "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f)
+                    }
+                    else -> {
+                        return Pair(true, ((cfg + ("ct-specs" to xavAppendFast(cfg["ct-specs"], specs))) + ("ct-declass" to xavAppendFast(decl, cfg["ct-declass"]))))
+                    }
                 }
             }
         }
@@ -905,6 +911,12 @@ private fun xavRunElfMirMode(cfg: XaiCfgMap, t0: Any?): Long {
             cfg["ct-all"] != null) -> {
             return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
         }
+        !(xavFileExistsP(elf) != null) -> {
+            return xavErr("ELF file not found: " + elf)
+        }
+        !(xavFileExistsP(mir) != null) -> {
+            return xavErr("MIR dump not found: " + mir)
+        }
         !(xavExecutableP(comp) != null) -> {
             return xavErr("encoder compiler not executable: " + comp)
         }
@@ -928,13 +940,14 @@ private fun xavRunElfMirMode(cfg: XaiCfgMap, t0: Any?): Long {
 // `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
 // (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 // `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 private fun xavRunX64EdgeTableMode(cfg: XaiCfgMap, t0: Any?): Long {
     val rows = xavX64LowerEdges()
     val err0 = xavX64LowerEdgesErr(rows)
     val img = cfg["image"]
     val uerr = if (err0 == "" && img == null) xavFpreDecoderUnitTests() else ""
-    val lay = if (img == null || !(xavFileExistsP(img) != null)) null else xavElfImageLayout(readFile(img))
+    val imgRf = if (img == null || !(xavFileExistsP(img) != null)) null else xaTry({ readFile(img) })
+    val lay = if (vecp(imgRf) && imgRf[0] == "ok") xavElfImageLayout(imgRf[1]) else null
     val err = run {
         when {
             !(err0 == "") -> {

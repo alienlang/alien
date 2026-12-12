@@ -442,7 +442,7 @@ func xavFileImportsP(_ lp: String) -> Bool {
 
 /// Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 /// binary, like every other default helper of this tool).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xavSiblingCli(_ comp: String) -> String? {
     let i = xavLastSlash(comp, Int64(comp.count) - 1)
     let p1 = ({
@@ -466,7 +466,7 @@ func xavSiblingCli(_ comp: String) -> String? {
 
 /// Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 /// repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xavLibDir(_ cfg: XaiCfgMap) -> String? {
     if cfg["lib-dir"] != nil {
         return cfg["lib-dir"]
@@ -474,7 +474,8 @@ func xavLibDir(_ cfg: XaiCfgMap) -> String? {
         let sd = xavSelfDir()
         let i = (sd == nil ? -1 : xavLastSlash(sd, Int64(sd.count) - 1))
         let p = (i > 0 ? sub(sd, 0, i) + "/lib" : "")
-        let st = (Int64(p.count) > 0 ? sysStat(p) : nil)
+        let sr = (Int64(p.count) > 0 ? xaTry({ sysStat(p) }) : nil)
+        let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
         if (st != nil && (nth(3, st)) != nil) {
             return p
         } else {
@@ -688,15 +689,20 @@ private func xavCtAddAnnots(_ cfg: XaiCfgMap) -> (Bool, Any) {
     } else if (f == nil || !(xavFileExistsP(f) != nil)) {
         return (nil, "--ct-check-all requires an existing --file <aln>")
     } else {
-        let (specs, decl, orph) = xavCtAnnots(xavSplitLines(readFile(f)), 0, 0, "", nil, nil, nil, 0)
-        if orph < 0 {
-            return (nil, "--ct-check-all: " + f + ":" + String(0 - orph) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
-        } else if orph > 0 {
-            return (nil, "--ct-check-all: " + f + ":" + String(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
-        } else if specs == nil {
-            return (nil, "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f)
+        let rf = xaTry({ () -> String in readFile(f) })
+        if !(vecp(rf) && rf[0] == "ok") {
+            return (nil, "--ct-check-all: cannot read " + f + ": " + String((vecp(rf) ? rf[1] : rf)))
         } else {
-            return (true, (cfg.merging(["ct-specs": xavAppendFast(cfg["ct-specs"], specs)]) { _, new in new }).merging(["ct-declass": xavAppendFast(decl, cfg["ct-declass"])]) { _, new in new })
+            let (specs, decl, orph) = xavCtAnnots(xavSplitLines(rf[1]), 0, 0, "", nil, nil, nil, 0)
+            if orph < 0 {
+                return (nil, "--ct-check-all: " + f + ":" + String(0 - orph) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+            } else if orph > 0 {
+                return (nil, "--ct-check-all: " + f + ":" + String(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")
+            } else if specs == nil {
+                return (nil, "--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in " + f)
+            } else {
+                return (true, (cfg.merging(["ct-specs": xavAppendFast(cfg["ct-specs"], specs)]) { _, new in new }).merging(["ct-declass": xavAppendFast(decl, cfg["ct-declass"])]) { _, new in new })
+            }
         }
     }
 }
@@ -782,6 +788,10 @@ private func xavRunElfMirMode(_ cfg: XaiCfgMap, _ t0: Any?) -> Int64 {
         cfg["ct-specs"] != nil ||
         cfg["ct-all"] != nil) {
         return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+    } else if !(xavFileExistsP(elf) != nil) {
+        return xavErr("ELF file not found: " + elf)
+    } else if !(xavFileExistsP(mir) != nil) {
+        return xavErr("MIR dump not found: " + mir)
     } else if !(xavExecutableP(comp) != nil) {
         return xavErr("encoder compiler not executable: " + comp)
     } else {
@@ -803,13 +813,14 @@ private func xavRunElfMirMode(_ cfg: XaiCfgMap, _ t0: Any?) -> Int64 {
 /// `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
 /// (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 /// `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 private func xavRunX64EdgeTableMode(_ cfg: XaiCfgMap, _ t0: Any?) -> Int64 {
     let rows = xavX64LowerEdges()
     let err0 = xavX64LowerEdgesErr(rows)
     let img = cfg["image"]
     let uerr = ((err0 == "" && img == nil) ? xavFpreDecoderUnitTests() : "")
-    let lay = ((img == nil || !(xavFileExistsP(img) != nil)) ? nil : xavElfImageLayout(readFile(img)))
+    let imgRf = ((img == nil || !(xavFileExistsP(img) != nil)) ? nil : xaTry({ () -> String in readFile(img) }))
+    let lay = ((vecp(imgRf) && imgRf[0] == "ok") ? xavElfImageLayout(imgRf[1]) : nil)
     let err = ({
         if !(err0 == "") {
             return err0

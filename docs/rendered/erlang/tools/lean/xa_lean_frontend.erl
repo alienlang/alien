@@ -256,20 +256,28 @@ xal_format_ms(DtNs) ->
     Frac = al_mod(Tenths, 10),
     (al_str(Whole) ++ "." ++ al_str(Frac)).
 
-%% Checks via sys-stat that a path exists and is not a directory.
-% !caps: !fs-ro
+%% Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+% !caps: (!fs-ro !try)
 % -spec xal_regular_file_p(string()) -> boolean().
 xal_regular_file_p(Path) ->
-    St = sys_stat(Path),
-    ((not (St =:= nil orelse St =:= [])) andalso (not al_truthy(al_nth(3, St)))).
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
+    ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 32768)).
 
-%% Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-% !caps: !fs-ro
+%% Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+% !caps: (!fs-ro !try)
 % -spec xal_executable_p(string()) -> boolean().
 xal_executable_p(Path) ->
-    St = sys_stat(Path),
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
     ((not (St =:= nil orelse St =:= [])) andalso
-        (not al_truthy(al_nth(3, St))) andalso
+        ((al_nth(2, St) band 61440) =:= 32768) andalso
         (not ((al_nth(2, St) band 73) =:= 0))).
 
 %% Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.
@@ -4332,6 +4340,11 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

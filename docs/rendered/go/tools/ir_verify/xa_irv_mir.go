@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -978,12 +978,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 					return alCat(fnName, "@", alStr(idx), ": invalid vpmovsxdq-ym operand in op 171")
 				}
 			case 215, 216, 225, 226:
-				return alOr(
-					xavCheckFpxInst(ins, fnName, idx, op, alen),
-					func() any {
-						return func() any { if alTruthy(xavBoptsFpxP(bopts)) { return nil }; return alCat(fnName, "@", alStr(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence") }()
-					},
-				)
+				return xavCheckFpxInst(ins, fnName, idx, op, alen)
 			case 217, 218, 219, 220, 221, 222, 223, 224:
 				return xavCheckFpxInst(ins, fnName, idx, op, alen)
 			case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252:
@@ -1390,6 +1385,391 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 				bopts,
 			)
 		}
+	}
+}
+
+// True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+// local
+func xavAmirHasFpxOpP(insts []any) bool {
+	if (insts == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		op := alHead(alHead(insts))
+		return ((op == 215) || (op == 216) || (op == 225) || (op == 226))
+	}()) {
+		return true
+	} else {
+		return xavAmirHasFpxOpP(alTail(insts))
+	}
+}
+
+// Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+// local
+func xavFpxRmGet(rm int64, r int64) int64 {
+	return (alShr(rm, alWrap(alShl(r, 1))) & 3)
+}
+
+// Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+// local
+func xavFpxRmSet(rm int64, r int64, v int64) int64 {
+	sh := alWrap(alShl(r, 1))
+	return ((rm & (alWrap(alShl(3, sh)) ^ 4294967295)) | alWrap(alShl(v, sh)))
+}
+
+// Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+// local
+func xavFpxRmClrMask(rm int64, wmask int64, r int64) int64 {
+	if ((rm == 0) || (wmask == 0) || (r >= 16)) {
+		return rm
+	} else if ((wmask & 1) == 0) {
+		return xavFpxRmClrMask(rm, alShr(wmask, 1), alWrap((r + 1)))
+	} else {
+		return xavFpxRmClrMask(xavFpxRmSet(rm, r, 0), alShr(wmask, 1), alWrap((r + 1)))
+	}
+}
+
+// Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+// local
+func xavFpxRmMeet(ra int64, rb int64, r int64, acc int64) int64 {
+	if ((ra == 0) || (rb == 0) || (r >= 16)) {
+		return acc
+	} else {
+		va := xavFpxRmGet(ra, r)
+		vb := xavFpxRmGet(rb, r)
+		return xavFpxRmMeet(
+			ra,
+			rb,
+			alWrap((r + 1)),
+			func() any { if ((va > 0) && (va == vb)) { return xavFpxRmSet(acc, r, va) }; return acc }(),
+		)
+	}
+}
+
+// Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+// local
+func xavFpxSmMeet(a map[any]any, b map[any]any, ks []any, acc map[any]any) map[any]any {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		va := alGet(a, k)
+		vb := alGet(b, k)
+		return xavFpxSmMeet(
+			a,
+			b,
+			alTail(ks),
+			func() any { if ((!(va == nil)) && alEqual(va, vb)) { return alPut(acc, k, va) }; return acc }(),
+		)
+	}
+}
+
+// Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+// local
+func xavFpxSmKill(sm map[any]any, ks []any, wdisp int64, acc map[any]any) map[any]any {
+	if (ks == nil) {
+		return acc
+	} else {
+		d := alHead(ks)
+		return xavFpxSmKill(
+			sm,
+			alTail(ks),
+			wdisp,
+			func() any { if ((d < alWrap((wdisp + 8))) && (alWrap((d + 8)) > wdisp)) { return acc }; return alPut(acc, d, alGet(sm, d)) }(),
+		)
+	}
+}
+
+// True when MIR opcode `op` never modifies EFLAGS on x86-64.
+// local
+func xavFpxKeepFlagsP(op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142:
+		return true
+	default:
+		return nil
+	}
+}
+
+// True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+// local
+func xavFpxKeepSmP(op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+		return true
+	default:
+		return nil
+	}
+}
+
+// Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+// local
+func xavAmirFpxStep(st []any, ins []any) []any {
+	op := alHead(ins)
+	gm := alAt(st, 0)
+	rm := alAt(st, 1)
+	sm := alAt(st, 2)
+	cc := alAt(st, 3)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 0:
+		return st
+	case 16:
+		d := xavI1(ins)
+		lbl := xavI2(ins)
+		fid := func() any {
+			if alEqual(lbl, "rt_has_avx2_fma") {
+				return 1
+			} else if alEqual(lbl, "rt_has_f16c") {
+				return 2
+			} else {
+				return 0
+			}
+		}()
+		sm1 := func() any { if ((d == 4) || (d == 5)) { return map[any]any{} }; return sm }()
+		return []any{gm, xavFpxRmSet(rm, d, fid), sm1, cc}
+	case 1:
+		d := xavI1(ins)
+		s := xavI2(ins)
+		sm1 := func() any { if ((d == 4) || (d == 5)) { return map[any]any{} }; return sm }()
+		return []any{gm, xavFpxRmSet(rm, d, xavFpxRmGet(rm, s)), sm1, cc}
+	case 3:
+		b := xavI1(ins)
+		disp := xavI2(ins)
+		s := xavI3(ins)
+		if ((b == 5) && alTruthy(fixnump(disp))) {
+			v := xavFpxRmGet(rm, s)
+			sm0 := func() any { if (alLen(sm) == 0) { return sm }; return xavFpxSmKill(sm, mapKeys(sm), disp, map[any]any{}) }()
+			return []any{gm, rm, func() any { if (v > 0) { return alPut(sm0, disp, v) }; return sm0 }(), cc}
+		} else {
+			return []any{gm, rm, map[any]any{}, cc}
+		}
+	case 2:
+		d := xavI1(ins)
+		b := xavI2(ins)
+		disp := xavI3(ins)
+		v := func() any { if ((b == 5) && alTruthy(fixnump(disp))) { return alMapGetOr(sm, disp, 0) }; return 0 }()
+		sm1 := func() any { if ((d == 4) || (d == 5)) { return map[any]any{} }; return sm }()
+		return []any{gm, xavFpxRmSet(rm, d, v), sm1, cc}
+	case 28:
+		r1 := xavI1(ins)
+		r2 := xavI2(ins)
+		return []any{gm, rm, sm, func() any { if alEqual(r1, r2) { return xavFpxRmGet(rm, r1) }; return 0 }()}
+	case 10:
+		return []any{
+			gm,
+			rm,
+			sm,
+			func() any { if alEqual(xavI2(ins), 0) { return xavFpxRmGet(rm, xavI1(ins)) }; return 0 }(),
+		}
+	case 9, 59:
+		return []any{gm, 0, map[any]any{}, 0}
+	default:
+		_, wmask, _, _ := xavAmirRwMasks(ins)
+		rm1 := xavFpxRmClrMask(rm, wmask, 0)
+		sm1 := func() any { if (((wmask & 48) == 0) && alTruthy(xavFpxKeepSmP(op))) { return sm }; return map[any]any{} }()
+		cc1 := func() any { if alTruthy(xavFpxKeepFlagsP(op)) { return cc }; return 0 }()
+		return []any{gm, rm1, sm1, cc1}
+	}
+}
+
+// Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+// local
+func xavAmirFpxProp(dst int64, st []any, states []any, wl []any) struct{ Head []any; Tail []any } {
+	if ((dst < 0) || (dst >= alLen(states))) {
+		return struct{ Head []any; Tail []any }{Head: states, Tail: wl}
+	} else {
+		cur := alAt(states, dst)
+		if (cur == nil) {
+			return struct{ Head []any; Tail []any }{Head: vecSet(states, dst, st), Tail: alCons(dst, wl)}
+		} else {
+			gm := (alAt(cur, 0) & alAt(st, 0))
+			rm := xavFpxRmMeet(alAt(cur, 1), alAt(st, 1), 0, 0)
+			sm := func() any { if ((alLen(alAt(cur, 2)) == 0) || (alLen(alAt(st, 2)) == 0)) { return map[any]any{} }; return xavFpxSmMeet(alAt(cur, 2), alAt(st, 2), mapKeys(alAt(cur, 2)), map[any]any{}) }()
+			cc := func() any { if (alAt(cur, 3) == alAt(st, 3)) { return alAt(cur, 3) }; return 0 }()
+			jn := []any{gm, rm, sm, cc}
+			if alEqual(jn, cur) {
+				return struct{ Head []any; Tail []any }{Head: states, Tail: wl}
+			} else {
+				return struct{ Head []any; Tail []any }{Head: vecSet(states, dst, jn), Tail: alCons(dst, wl)}
+			}
+		}
+	}
+}
+
+// Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+// local
+func xavAmirFpxPropList(tgts []any, st []any, states []any, wl []any) struct{ Head []any; Tail []any } {
+	if (tgts == nil) {
+		return struct{ Head []any; Tail []any }{Head: states, Tail: wl}
+	} else {
+		r := xavAmirFpxProp(alHead(tgts), st, states, wl)
+		return xavAmirFpxPropList(alTail(tgts), st, alHead(r), alTail(r))
+	}
+}
+
+// Collect instruction indices of all jump-table targets listed in `jtbls`.
+// local
+func xavAmirFpxJtblIdxs(jtbls any, l2i map[any]any, acc []any) []any {
+	if (!pairp(jtbls)) {
+		return acc
+	} else {
+		jt := alHead(jtbls)
+		return xavAmirFpxJtblIdxs(
+			alTail(jtbls),
+			l2i,
+			func() any { if pairp(jt) { return xavAmirFpxJtblLbls(alTail(jt), l2i, acc) }; return acc }(),
+		)
+	}
+}
+
+// Append resolved local indices for one jump table's target label list `lbls`.
+// local
+func xavAmirFpxJtblLbls(lbls any, l2i map[any]any, acc []any) []any {
+	if (!pairp(lbls)) {
+		return acc
+	} else {
+		k := xavLblKey(alHead(lbls))
+		return xavAmirFpxJtblLbls(
+			alTail(lbls),
+			l2i,
+			func() any { if alHas(l2i, k) { return alCons(alGet(l2i, k), acc) }; return acc }(),
+		)
+	}
+}
+
+// Build label->index map `l2i` over instruction vector `iv[i..n)`.
+// local
+func xavAmirFpxIndexLbls(iv []any, i int64, n int64, l2i map[any]any) map[any]any {
+	if (i >= n) {
+		return l2i
+	} else {
+		ins := alAt(iv, i)
+		return xavAmirFpxIndexLbls(
+			iv,
+			alWrap((i + 1)),
+			n,
+			func() any { if (alHead(ins) == 0) { return alPut(l2i, xavLblKey(xavI1(ins)), i) }; return l2i }(),
+		)
+	}
+}
+
+// Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+// local
+func xavAmirFpxExtraEntries(iv []any, i int64, n int64, l2i map[any]any, acc []any) []any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alAt(iv, i)
+		if (alHead(ins) == 15) {
+			k := xavLblKey(xavI2(ins))
+			return xavAmirFpxExtraEntries(
+				iv,
+				alWrap((i + 1)),
+				n,
+				l2i,
+				func() any { if alHas(l2i, k) { return alCons(alGet(l2i, k), acc) }; return acc }(),
+			)
+		} else {
+			return xavAmirFpxExtraEntries(iv, alWrap((i + 1)), n, l2i, acc)
+		}
+	}
+}
+
+// Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+// local
+func xavAmirFpxWl(wl []any, iv []any, n int64, l2i map[any]any, jtIdxs []any, states []any) []any {
+	if (wl == nil) {
+		return states
+	} else {
+		i := alHead(wl)
+		rem := alTail(wl)
+		st := alAt(states, i)
+		ins := alAt(iv, i)
+		op := alHead(ins)
+		st1 := xavAmirFpxStep(st, ins)
+		cc0 := alAt(st, 3)
+		if (op == 21) {
+			return xavAmirFpxWl(rem, iv, n, l2i, jtIdxs, states)
+		} else if (op == 7) {
+			k := xavLblKey(xavI1(ins))
+			r := func() any { if alHas(l2i, k) { return xavAmirFpxProp(alGet(l2i, k), st1, states, rem) }; return alCons(states, rem) }()
+			return xavAmirFpxWl(alTail(r), iv, n, l2i, jtIdxs, alHead(r))
+		} else if ((op == 8) || (op == 60)) {
+			r := xavAmirFpxPropList(jtIdxs, st1, states, rem)
+			return xavAmirFpxWl(alTail(r), iv, n, l2i, jtIdxs, alHead(r))
+		} else if ((op == 5) || (op == 6)) {
+			ccs := xavI1(ins)
+			k := xavLblKey(xavI2(ins))
+			stT := func() any { if (alEqual(ccs, "ne") && (cc0 > 0)) { return []any{(alAt(st1, 0) | cc0), alAt(st1, 1), alAt(st1, 2), 0} }; return st1 }()
+			stF := func() any { if (alEqual(ccs, "e") && (cc0 > 0)) { return []any{(alAt(st1, 0) | cc0), alAt(st1, 1), alAt(st1, 2), 0} }; return st1 }()
+			r1 := xavAmirFpxProp(alWrap((i + 1)), stF, states, rem)
+			r2 := func() any { if alHas(l2i, k) { return xavAmirFpxProp(alGet(l2i, k), stT, alHead(r1), alTail(r1)) }; return r1 }()
+			return xavAmirFpxWl(alTail(r2), iv, n, l2i, jtIdxs, alHead(r2))
+		} else if ((op == 9) && alTruthy(xavTrapLabelP(xavI1(ins)))) {
+			return xavAmirFpxWl(rem, iv, n, l2i, jtIdxs, states)
+		} else {
+			r := xavAmirFpxProp(alWrap((i + 1)), st1, states, rem)
+			return xavAmirFpxWl(alTail(r), iv, n, l2i, jtIdxs, alHead(r))
+		}
+	}
+}
+
+// Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+// local
+func xavAmirFpxCheckSites(iv []any, states []any, i int64, n int64, fnName string) *string {
+	if (i >= n) {
+		return nil
+	} else {
+		op := alHead(alAt(iv, i))
+		need := func() any {
+			if ((op == 215) || (op == 216)) {
+				return 1
+			} else if ((op == 225) || (op == 226)) {
+				return 2
+			} else {
+				return 0
+			}
+		}()
+		if (need == 0) {
+			return xavAmirFpxCheckSites(iv, states, alWrap((i + 1)), n, fnName)
+		} else {
+			st := alAt(states, i)
+			gm := func() any { if (st == nil) { return 0 }; return alAt(st, 0) }()
+			if (!((gm & need) == 0)) {
+				return xavAmirFpxCheckSites(iv, states, alWrap((i + 1)), n, fnName)
+			} else {
+				return alCat(fnName, "@", alStr(i), ": numeric SIMD opcode ", alStr(op), " requires proven ", func() any { if (need == 1) { return "rt_has_avx2_fma" }; return "rt_has_f16c" }(), " guard or byte-grounded CPU feature evidence")
+			}
+		}
+	}
+}
+
+// Fill vector `v` from list `xs` starting at index `i`.
+// local
+// !unique: v: (!vec any)
+func xavAmirFpxL2v(xs []any, v []any, i int64) []any {
+	if (xs == nil) {
+		return v
+	} else {
+		return xavAmirFpxL2v(alTail(xs), alPut(v, i, alHead(xs)), alWrap((i + 1)))
+	}
+}
+
+// Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+func xavAmirFpxGuardErr(insts []any, fnName string, jtbls any) *string {
+	if (!alTruthy(xavAmirHasFpxOpP(insts))) {
+		return nil
+	} else {
+		n := xavListLen(insts)
+		iv := xavAmirFpxL2v(insts, vecMake(n, nil), 0)
+		l2i := xavAmirFpxIndexLbls(iv, 0, n, map[any]any{})
+		jtIdxs := xavAmirFpxJtblIdxs(jtbls, l2i, nil)
+		seeds := alCons(0, xavAmirFpxExtraEntries(iv, 0, n, l2i, nil))
+		r0 := xavAmirFpxPropList(seeds, []any{0, 0, map[any]any{}, 0}, vecMake(n, nil), nil)
+		states := xavAmirFpxWl(alTail(r0), iv, n, l2i, jtIdxs, alHead(r0))
+		return xavAmirFpxCheckSites(iv, states, 0, n, fnName)
 	}
 }
 
@@ -4478,6 +4858,15 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 			} else {
 				return (m0 | b)
 			}
+		} else if alTruthy(xavAmirBsxCmoveP(ins, prevIns)) {
+			b := xavBit(nth(2, ins))
+			s := nth(2, prevIns)
+			treg := nth(3, ins)
+			if ((m0 & (xavBit(s) | xavBit(treg))) == 0) {
+				return (m0 & ((b ^ 65535) & 65535))
+			} else {
+				return (m0 | b)
+			}
 		} else if (op == 76) {
 			d := nth(2, ins)
 			s := nth(3, ins)
@@ -4604,6 +4993,14 @@ func xavAmirElblStep(ins []any, prevIns any, e0 int64, rmask int64, wmask int64,
 		b := xavBit(nth(1, ins))
 		e1 := (e0 & notw)
 		return alValues(func() any { if ((e0 & xavBit(nth(2, ins))) == 0) { return e1 }; return (e1 | b) }(), 0)
+	} else if alTruthy(xavAmirBsxCmoveP(ins, prevIns)) {
+		b := xavBit(nth(2, ins))
+		s := nth(2, prevIns)
+		treg := nth(3, ins)
+		e1 := (e0 & notw)
+		sE := (!((e0 & xavBit(s)) == 0))
+		tE := (!((e0 & xavBit(treg)) == 0))
+		return alValues(func() any { if alTruthy(tE) { return (e1 | b) }; return e1 }(), func() any { if alTruthy(sE) { return b }; return 0 }())
 	} else if (op == 76) {
 		b := xavBit(nth(2, ins))
 		return alValues(func() any { if ((e0 & (b | xavBit(nth(3, ins)))) == 0) { return e0 }; return (e0 | b) }(), 0)

@@ -3678,6 +3678,12 @@ function xaBeA64PostPeepLoop(xs: unknown, lblM: unknown, linM: unknown, flagM: u
     })())) {
       const ex = xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
       return xaBeA64PostPeepLoop(cons(head(ex), tail(ex)), lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc);
+    } else if (al_truthy((() => {
+      const em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return al_bool((!(em === null)));
+    })())) {
+      const em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return xaBeA64PostPeepLoop(tail(em), lblM, linM, flagM, callUseM, singleRetP, rawMvP, xaRevPrepend(head(em), acc));
     } else {
       return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(ins, acc));
     }
@@ -3958,7 +3964,8 @@ function xaBeA64PostPeepEx(ir: unknown, callUseM: unknown, singleRetP: unknown, 
   if (al_truthy(ladrP)) {
     return ir;
   } else {
-    const ir0 = xaBeA64PpValCse(ir);
+    const ir0a = xaBeA64PpValCse(ir);
+    const ir0 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir0a, safeMin));
     const sp = (
       al_eq(ir0, ir)
         ? sp0
@@ -3985,8 +3992,8 @@ function xaBeA64PostPeepEx(ir: unknown, callUseM: unknown, singleRetP: unknown, 
     const linM = xaBeA64PeepLiveSolve(revBlks, lblM, new Map(), 477626369n, callUseM, 8n);
     const flagM = nth(1n, xaBeA64PeepLabelInfoEx(ir0, new Map(), new Map(), new Map(), new Map(), new Map()));
     const ir1 = xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, null);
-    const ir2 = xaBeA64PpFwdFpReloads(ir1, safeMin);
-    const ir3 = xaBeA64PpRePair(ir2, fpOnly, safeMin);
+    const ir2 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir1, safeMin));
+    const ir3 = xaBeA64PpFoldDeadFpSt(xaBeA64PpRePair(ir2, fpOnly, safeMin), safeMin);
     const ir4 = xaBeA64RotRun(ir3);
     const sp2 = xaBeA64PeepSplitBlksEx(
       ir4,
@@ -4041,7 +4048,41 @@ function xaBeA64PostPeepEx(ir: unknown, callUseM: unknown, singleRetP: unknown, 
           8n
         )
     );
-    return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP);
+    const ir6 = xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP);
+    const sp4 = (
+      al_eq(ir6, ir5)
+        ? sp3
+        : xaBeA64PeepSplitBlksEx(
+          ir6,
+          0n,
+          null,
+          null,
+          null,
+          0n,
+          0n,
+          477630463n,
+          477626369n,
+          callUseM,
+          rawMvP,
+          null,
+          new Map(),
+          null
+        )
+    );
+    const lm4 = (al_eq(ir6, ir5) ? lm3 : nth(1n, sp4));
+    const li4 = (
+      al_eq(ir6, ir5)
+        ? li3
+        : xaBeA64PeepLiveSolve(
+          (al_truthy(singleRetP) ? xaBeA64PpFixRetLive(nth(0n, sp4), null) : nth(0n, sp4)),
+          lm4,
+          new Map(),
+          477626369n,
+          callUseM,
+          8n
+        )
+    );
+    return xaBeA64PpHoistSegBase(ir6, lm4, li4, callUseM, singleRetP, rawMvP);
   }
 }
 

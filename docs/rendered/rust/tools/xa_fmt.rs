@@ -66,7 +66,7 @@ pub fn xaf_write_atomic(path: String, out: String) -> bool {
     }
 }
 
-/// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+/// Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files.
 // !caps: (!fs-ro !try)
 pub fn xaf_read_source_safe(path: String) -> Val {
     let st_r = xa_try(
@@ -74,21 +74,27 @@ pub fn xaf_read_source_safe(path: String) -> Val {
             sys_stat(path)
         })
     );
-    let st = (if (vecp(st_r) && al_eq(al_at(st_r, 0), sym("ok"))) { al_at(st_r, 1) } else { None });
-    if st.is_none() {
-        (None, concat("cannot read ", path, ": file not found"))
-    } else if al_truthy(&(nth(3, st))) {
-        (None, concat("cannot read ", path, ": is a directory"))
+    if (!(vecp(st_r) && al_eq(al_at(st_r, 0), sym("ok")))) {
+        (None, concat("cannot stat ", path, ": ", (if vecp(st_r) { al_at(st_r, 1) } else { st_r }).to_string()))
     } else {
-        let rd = xa_try(
-            (|| {
-                read_file(path)
-            })
-        );
-        if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok"))) {
-            (true, al_at(rd, 1))
+        let st = al_at(st_r, 1);
+        if st.is_none() {
+            (None, concat("cannot read ", path, ": file not found"))
+        } else if al_truthy(&(nth(3, st))) {
+            (None, concat("cannot read ", path, ": is a directory"))
+        } else if (!((nth(2, st) & 61440) == 32768)) {
+            (None, concat("cannot read ", path, ": not a regular file"))
         } else {
-            (None, concat("cannot read ", path, ": ", (if vecp(rd) { al_at(rd, 1) } else { rd }).to_string()))
+            let rd = xa_try(
+                (|| {
+                    read_file(path)
+                })
+            );
+            if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok"))) {
+                (true, al_at(rd, 1))
+            } else {
+                (None, concat("cannot read ", path, ": ", (if vecp(rd) { al_at(rd, 1) } else { rd }).to_string()))
+            }
         }
     }
 }

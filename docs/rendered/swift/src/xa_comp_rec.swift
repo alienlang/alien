@@ -4096,7 +4096,12 @@ private func xaAirPtwReplaceB0(_ blocks: Any?, _ i: Any?, _ nb: Any?, _ nb0: Any
 
 private func xaAirPtwTwinAttrs(_ attrs: Any?, _ acc: Any?) -> Any? {
     if attrs == nil {
-        return reverse(acc)
+        let res = reverse(acc)
+        if (xaAirVHasAttrP(res, "mod-local")) != nil {
+            return res
+        } else {
+            return ("mod-local", res)
+        }
     } else {
         let a = attrs.0
         if (a == "entry" || a == "ffi-export") {
