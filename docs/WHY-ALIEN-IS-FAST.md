@@ -304,14 +304,15 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienWeb and AlienMVC ([`ALIEN-WEB-GUIDE.md`](ALIEN-WEB-GUIDE.md), [`ALIEN-MVC-GUIDE.md`](ALIEN-MVC-GUIDE.md))
 
 - **Zero-alloc HTTP/TLS/RPC/SSR:**
-  - 4 `SO_REUSEPORT` ACR acceptors, SWAR header lowering, zero-copy `sendfile`, and compiled flat `DxPlan` HTML streaming into one `!strbuf`.
-  - Escaped SSR: **103.1k pages/s** default nursery (**1.17x** C `-O3`) and **123.8k pages/s** at `64 KiB` nursery (**1.40x** C `-O3`, **19.1x** Go).
-  - Binary `ALNR` RPC: **623k RPC/s** (**1.11x** C `-O3`, **22.8%** fewer user-space instructions).
-  - Pure-Alien TLS 1.3 + HTTP/2: **22.3k req/s** (**1.50x** Go).
+  - 4 `SO_REUSEPORT` ACR acceptors, direct runtime TCP hooks, unpacked exact-URL and dynamic keep-alive loops, O(1) first-byte compiled GET routing, SWAR target/header/URL validation, zero-copy `sendfile`, and compiled flat `DxPlan` HTML streaming into one `!strbuf`.
+  - Dynamic JSON API & HTTP + 10k KV: **444.5k / 457.2k req/s** in short bursts (**1.05x / 1.01x** C `-O3`) and **486.0k / 489.5k req/s** sustained (**1.07x / 1.07x** C `-O3`).
+  - Escaped SSR: **89.1k pages/s** default nursery (**1.25x** C `-O3`) and **104.3k pages/s** at `64 KiB` nursery (**1.47x** C `-O3`, **17.9x** Go).
+  - Binary `ALNR` RPC: **454.9k RPC/s** (**1.03x** C `-O3`).
+  - Pure-Alien TLS 1.3 + HTTP/2: **38.5k req/s** (**1.50x** Go); HTTP/3 + QUIC: **29.2k req/s**; Live CDC fan-out: **1.36M deliv/s** at 1k subscribers (**1.65x** Go).
 - **Compile-time MVC + in-process AlienDB:**
   - `defroutes`, `defview`, `defcontroller`, and `defschema` eliminate runtime reflection, hook tables, and ORM serialization; one Writer Actor broadcasts data-only `RepoWriteOp` deltas to local Reader Actors using `AmortizedLease`.
-  - TechEmpower `/json`: **357.9k req/s** (**1.60x** Bun, **2.47x** Go); `/db`: **276.7k req/s**; `/fortunes`: **215.4k req/s** (**4.21x** Go); `/queries?queries=20`: **174.8k req/s**; `/updates?queries=20`: **151.9k req/s**.
-  - AlienMVC `M1-M4` multi-user board: **58.1k-270.8k req/s** (**1.16x-11.64x** Go, Bun, Node, and Python) in **211 LOC**.
+  - TechEmpower `/json`: **454.0k req/s** (**1.55x** Bun, **2.49x** Go); `/db`: **342.4k req/s**; `/fortunes`: **346.4k req/s** (**2.51x** Bun, **6.26x** Go); `/queries?queries=20`: **299.7k req/s**; `/updates?queries=20`: **279.6k req/s** (**1.92x** Bun, **2.23x** Go).
+  - AlienMVC `M1-M4` multi-user board: **43.2k-202.6k req/s** (**1.18x-10.15x** Go, Bun, Node, and Python) in **211 LOC**.
 
 ### AlienOS ([`ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md), [`ALIEN-OS-DESKTOP-GUIDE.md`](ALIEN-OS-DESKTOP-GUIDE.md))
 
