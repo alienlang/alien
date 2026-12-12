@@ -114,6 +114,165 @@
       (rejects-p "svpid" st-vref-pid (list "--strict-types") "expected i64, got str" "")
       (runs-ok-p "srecok" strict-ok (list "--strict-types") "42"))))
 
+;; Checks strict-types soundness for tuple vec-get-or, elt/nth/car/reverse/assoc/member, ADT constant vec-ref,
+;; heterogeneous vec-set/vec-take/vec-tail/or-vec, record pid widening, multi-cons append, and xa-try pid results.
+(def- strict-seq-adt-cases-a () -> (list bool) (!io !fs !exec)
+  (let ((vgo-tup-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((t (tuple str i64)) (i i64)) -> i64 (ns (vec-get-or t i \"ok\")))
+           (def main () -> i64 (f (vec \"hi\" 42) 1))\n")
+        (vgo-tup-pid
+          "(def- f ((t (tuple (pid i64) (pid str))) (i i64)) -> i64 !actors
+             (let ((q (vec-get-or t i (vec-ref t 0)))) (if (pidp q) (send q 123) nil) 0))
+           (def main () -> i64 0)\n")
+        (elt-het-pid
+          "(def- f ((p (pid i64)) (i i64)) -> i64 !actors
+             (let ((q (elt (vec \"hi\" p) i))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (elt-st-pid
+          "(struct PBox (p (pid i64)))
+           (def- f ((b PBox) (i i64)) -> i64 !actors
+             (let ((q (elt b i))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (elt-st-str
+          "(struct Box (x i64))
+           (def- ns ((s str)) -> i64 (len s))
+           (def- f ((b Box) (i i64)) -> i64 (ns (elt b i)))
+           (def main () -> i64 (f (make-Box 42) 1))\n")
+        (elt-hl-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((i i64)) -> i64 (ns (elt (list 1 \"hi\") i)))
+           (def main () -> i64 (f 0))\n")
+        (nth-hl-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f ((i i64)) -> i64 (ns (nth i (list 1 \"hi\"))))
+           (def main () -> i64 (f 0))\n")
+        (car-hl-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f () -> i64 (ns (car (list 1 \"hi\"))))
+           (def main () -> i64 (f))\n")
+        (nth-pr-pid
+          "(def- f ((p (pid i64)) (i i64)) -> i64 !actors
+             (let ((q (nth i (cons \"hi\" (cons p nil))))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (nth-pr-deep
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((q (nth 2 (cons \"a\" (cons \"b\" (cons p nil)))))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (rev-pr-pid
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((q (car (reverse (cons p nil))))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (rev-pr-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f () -> i64 (ns (car (reverse (cons 42 nil)))))
+           (def main () -> i64 (f))\n")
+        (assoc-pid
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((e (assoc 'a (list (cons 'a p))))) (if (pairp e) (send (cdr e) \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (assoc-str
+          "(def- ns ((s str)) -> i64 (len s))
+           (def- f () -> i64 (let ((e (assoc 'a (list (cons 'a 42))))) (if (pairp e) (ns (cdr e)) 0)))
+           (def main () -> i64 (f))\n"))
+    (list
+      (rejects-p "vgotups" vgo-tup-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "vgotupp" vgo-tup-pid (list "--strict-types") "expected str, got i64" "")
+      (rejects-p "elthetp" elt-het-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "eltstp" elt-st-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "eltsts" elt-st-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "elthls" elt-hl-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "nthhls" nth-hl-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "carhls" car-hl-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "nthprp" nth-pr-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "nthprd" nth-pr-deep (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "revprp" rev-pr-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "revprs" rev-pr-str (list "--strict-types") "expected str, got i64" "")
+      (rejects-p "assocp" assoc-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "assocs" assoc-str (list "--strict-types") "expected str, got i64" ""))))
+
+;; Second batch of strict-types soundness checks (member, ADT vec-ref, vec-set/take/tail, record pid widen, append, xa-try) + control.
+(def- strict-seq-adt-cases-b () -> (list bool) (!io !fs !exec)
+  (let ((mem-pid
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((m (member p (list p)))) (if (pairp m) (send (car m) \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (adt-vr-pid
+          "(data PidAdt (PA (p (pid i64))) (PB (n i64)))
+           (def- f ((x PidAdt)) -> i64 !actors
+             (let ((q (vec-ref x 1))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (gadt-vr-pid
+          "(data (Wrap a) (W1 (v a)) (W2 (n i64)))
+           (def- f ((x (Wrap (pid i64)))) -> i64 !actors
+             (let ((q (vec-ref x 1))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (adt-vr-str
+          "(data NumAdt (NA (x i64)) (NB (y f64)))
+           (def- ns ((s str)) -> i64 (len s))
+           (def- f ((a NumAdt)) -> i64 (ns (vec-ref a 1)))
+           (def main () -> i64 (f (NA 42)))\n")
+        (vset-het-pid
+          "(def- f ((p (pid i64)) (i i64)) -> i64 !actors
+             (let ((q (vec-ref (vec-set (vec \"hi\" p) i 42) 1))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (vtake-tup-pid
+          "(def- f ((t (tuple (pid i64) (pid str)))) -> i64 !actors
+             (send (vec-ref (vec-take t 2) 0) \"WRONG\") 0)
+           (def main () -> i64 0)\n")
+        (vtail-het-pid
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((q (vec-ref (vec-tail (vec \"hi\" p)) 0))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (vtake-or-pid
+          "(def- f ((v (or (vec (pid i64)) (vec (pid str))))) -> i64 !actors
+             (let ((q (vec-ref (vec-take v 1) 0))) (if (pidp q) (send q 123) nil) 0))
+           (def main () -> i64 0)\n")
+        (rec-id-pid
+          "(def- (id a) ((x a)) -> a x)
+           (def- f ((p (pid i64))) -> i64 !actors
+             (let* ((m (id (map ':a p ':b \"hi\"))) (q (get m ':a))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (rec-rm-pid
+          "(def- (mget k v) ((m (map k v)) (key k) (d v)) -> v (get-or m key d))
+           (def- f ((r (record (:p (pid i64)) (:s str)))) -> i64 !actors
+             (let ((q (mget r ':p \"ok\"))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (app-pr-pid
+          "(def- f ((p (pid i64))) -> i64 !actors
+             (let ((q (car (append (cons \"hi\" (cons p nil)) nil)))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (xatry-pid
+          "(def- f ((p (pid i64))) -> i64 (!actors !try)
+             (let* ((r (xa-try (lambda () -> (pid i64) p))) (q (at r 1))) (if (pidp q) (send q \"WRONG\") nil) 0))
+           (def main () -> i64 0)\n")
+        (seq-ok
+          "(data NumAdt (NA (x i64)) (NB (y f64)))
+           (def- has-k ((k str)) -> bool (member k (list \"a\" \"b\")))
+           (def- f ((t (tuple str i64)) (a NumAdt) (i i64)) -> i64
+             (let* ((x (vec-get-or t i \"ok\"))
+                    (y (vec-ref a 1))
+                    (e (assoc 'k (list (cons 'k 10))))
+                    (r (car (reverse (cons 12 nil)))))
+               (+ (if (fixnump x) x 0)
+                  (+ (if (fixnump y) y 0)
+                     (+ (if (pairp e) (cdr e) 0) (+ r (if (has-k \"a\") 5 0)))))))
+           (def main () -> i64 (f (vec \"hi\" 5) (NA 10) 1))\n"))
+    (list
+      (rejects-p "memp" mem-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "adtvrp" adt-vr-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "gadtvrp" gadt-vr-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "adtvrs" adt-vr-str (list "--strict-types") "expected str, got (or" "")
+      (rejects-p "vsethetp" vset-het-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "vtaketp" vtake-tup-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "vtailhp" vtail-het-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "vtakeorp" vtake-or-pid (list "--strict-types") "expected str, got i64" "")
+      (rejects-p "recidp" rec-id-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "recrmp" rec-rm-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "appprp" app-pr-pid (list "--strict-types") "expected i64, got str" "")
+      (rejects-p "xatryp" xatry-pid (list "--strict-types") "expected i64, got str" "")
+      (runs-ok-p "sseqok" seq-ok (list "--strict-types") "42"))))
+
 ;; Runs all strict-types, contracts, and positive-control frontend soundness checks.
 (def main () -> (list bool) (!io !fs !exec)
   (let ((strict-rec-pid
@@ -197,4 +356,4 @@
         (rejects-p "rappl" ref-append-bad-l (list "--check-contracts") "Contract violation: vec-append" "")
         (runs-ok-p "rok" ref-push-append-ok (list "--check-contracts") "3")
         (rejects-p "ntv" nt-vector-len nil "newtype: length parameter n is not supported in a newtype header" ""))
-      (strict-rec-tuple-cases))))
+      (append (strict-rec-tuple-cases) (append (strict-seq-adt-cases-a) (strict-seq-adt-cases-b))))))
