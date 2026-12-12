@@ -1220,134 +1220,128 @@
                    steps p end seed base has-b b-up bar
                    (f64-vec-make 1040 0.0) term fpts hits)))
 
-  ;; Runs one complete 1-D parametric path in unboxed registers with zero heap allocation per step.
+  ;; Self-tail-recursive 1-D parametric chunk/path driver (k < 0 starts path p; O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- run-path-1d ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
-                     (steps i64) (k i64) (x f64) (p1 f64) (p2 f64) (sig f64) (l00 f64) (vdt f64) (ou0 i64)
+                     (steps i64) (k i64) (a0 f64) (x f64) (p1 f64) (p2 f64) (sig f64) (l00 f64) (vdt f64) (ou0 i64)
                      (has-b bool) (b-up bool) (bar f64) (fpt f64) (rng !i64-vec)
                      (p i64) (end i64) (seed i64) (base i64)
                      (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx= k steps)
-      (if (stoch-finite? x)
-        (let* ((idx (fx- p base))
-               ((term1 !f64-vec) (f64-vec-set term idx x))
-               ((fpts1 !f64-vec) (if has-b (f64-vec-set fpts idx fpt) fpts))
-               (hits1 (if (and has-b (f64ge? fpt 0.0)) (fx+ hits 1) hits)))
-          (chunk-param-1d sp dt sdt mcode steps (fx+ p 1) end seed base has-b b-up bar rng term1 fpts1 hits1))
-        (make-chunkout nil "sde: non-finite state encountered" (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0))
-      (let* ((tab (zig-tab))
-             ((r1 !i64-vec) (xoshiro-step! rng))
-             (u53 (fx+ (i64-vec-ref r1 8) 0)) (lo (fx+ (i64-vec-ref r1 9) 0))
-             (zi (fxand lo 255)))
-        (if (u64< u53 (bytes-u64-at tab (fxshl zi 3)))
-          (let* ((z (f64* (f64 u53) (bytes-f64-at tab (fxshl (fx+ 256 (fxand lo 511)) 3))))
-                 (nx (param-coord-step (paramspec-kind sp) ou0 x p1 p2 sig dt sdt vdt (f64* l00 z) mcode))
-                 (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? nx bar) (f64le? nx bar)))
-                         (f64* (f64 (fx+ k 1)) dt) fpt)))
-            (run-path-1d sp dt sdt mcode steps (fx+ k 1) nx p1 p2 sig l00 vdt ou0
-                         has-b b-up bar nfpt r1 p end seed base term fpts hits))
-          (let* (((r2 !i64-vec) (zig-slow-loop! r1 zi (fxand (fxshr lo 8) 1) u53 0))
-                 (z (zig-decode (i64-vec-ref r2 10) (i64-vec-ref r2 11)))
-                 (nx (param-coord-step (paramspec-kind sp) ou0 x p1 p2 sig dt sdt vdt (f64* l00 z) mcode))
-                 (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? nx bar) (f64le? nx bar)))
-                         (f64* (f64 (fx+ k 1)) dt) fpt)))
-            (run-path-1d sp dt sdt mcode steps (fx+ k 1) nx p1 p2 sig l00 vdt ou0
-                         has-b b-up bar nfpt r2 p end seed base term fpts hits))))))
+    (cond
+      ((fx< k 0)
+       (if (fx>= p end)
+         (make-chunkout t "" term fpts hits)
+         (let ((fpt0 (if (and has-b (if b-up (f64ge? a0 bar) (f64le? a0 bar))) 0.0 -1.0)))
+           (run-path-1d sp dt sdt mcode steps 0 a0 a0 p1 p2 sig l00 vdt ou0
+                        has-b b-up bar fpt0 (xoshiro-seed-fx! rng seed p) p end seed base term fpts hits))))
+      ((fx= k steps)
+       (if (stoch-finite? x)
+         (let* ((idx (fx- p base))
+                ((term1 !f64-vec) (f64-vec-set term idx x))
+                ((fpts1 !f64-vec) (if has-b (f64-vec-set fpts idx fpt) fpts))
+                (hits1 (if (and has-b (f64ge? fpt 0.0)) (fx+ hits 1) hits)))
+           (run-path-1d sp dt sdt mcode steps -1 a0 a0 p1 p2 sig l00 vdt ou0
+                        has-b b-up bar -1.0 rng (fx+ p 1) end seed base term1 fpts1 hits1))
+         (make-chunkout nil "sde: non-finite state encountered" (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0)))
+      (t
+       (let* ((tab (zig-tab))
+              ((r1 !i64-vec) (xoshiro-step! rng))
+              (u53 (fx+ (i64-vec-ref r1 8) 0)) (lo (fx+ (i64-vec-ref r1 9) 0))
+              (zi (fxand lo 255)))
+         (if (u64< u53 (bytes-u64-at tab (fxshl zi 3)))
+           (let* ((z (f64* (f64 u53) (bytes-f64-at tab (fxshl (fx+ 256 (fxand lo 511)) 3))))
+                  (nx (param-coord-step (paramspec-kind sp) ou0 x p1 p2 sig dt sdt vdt (f64* l00 z) mcode))
+                  (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? nx bar) (f64le? nx bar)))
+                          (f64* (f64 (fx+ k 1)) dt) fpt)))
+             (run-path-1d sp dt sdt mcode steps (fx+ k 1) a0 nx p1 p2 sig l00 vdt ou0
+                          has-b b-up bar nfpt r1 p end seed base term fpts hits))
+           (let* (((r2 !i64-vec) (zig-slow-loop! r1 zi (fxand (fxshr lo 8) 1) u53 0))
+                  (z (zig-decode (i64-vec-ref r2 10) (i64-vec-ref r2 11)))
+                  (nx (param-coord-step (paramspec-kind sp) ou0 x p1 p2 sig dt sdt vdt (f64* l00 z) mcode))
+                  (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? nx bar) (f64le? nx bar)))
+                          (f64* (f64 (fx+ k 1)) dt) fpt)))
+             (run-path-1d sp dt sdt mcode steps (fx+ k 1) a0 nx p1 p2 sig l00 vdt ou0
+                          has-b b-up bar nfpt r2 p end seed base term fpts hits)))))))
 
-  ;; Outer path driver for 1-D parametric chunks with zero per-step allocation.
+  ;; Outer path driver for 1-D parametric chunks with zero per-step allocation and O(1) Wasm32 stack.
   (def- chunk-param-1d ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
                          (steps i64) (p i64) (end i64) (seed i64) (base i64)
                          (has-b bool) (b-up bool) (bar f64) (rng !i64-vec)
                          (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx>= p end)
-      (make-chunkout t "" term fpts hits)
-      (let* ((a0 (f64-vec-ref (paramspec-x0 sp) 0))
-             (p1 (f64-vec-ref (paramspec-p1 sp) 0))
-             (p2 (f64-vec-ref (paramspec-p2 sp) 0))
-             (sig (f64-vec-ref (paramspec-sigma sp) 0))
-             (l00 (if (paramspec-has-corr sp) (f64-vec-ref (paramspec-chol-dt sp) 0) sdt))
-             (vdt (f64-vec-ref (paramspec-diag-dt sp) 0))
-             (ou0 (if (fx= (paramspec-kind sp) 3) (u8-vec-ref (paramspec-is-ou sp) 0) 0))
-             (fpt0 (if (and has-b (if b-up (f64ge? a0 bar) (f64le? a0 bar))) 0.0 -1.0))
-             ((r1 !i64-vec) (xoshiro-seed-fx! rng seed p)))
-        (run-path-1d sp dt sdt mcode steps 0 a0 p1 p2 sig l00 vdt ou0
-                     has-b b-up bar fpt0 r1 p end seed base term fpts hits))))
-
-  ;; Applies one general-dimension parametric step over coordinates i..d-1, then tail-calls run-path-nd.
-  (def- step-coords-nd ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
-                        (steps i64) (k i64) (i i64) (j i64) (d i64) (acc f64)
-                        (has-b bool) (b-up bool) (bar f64) (fpt f64)
-                        (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
-                        (p i64) (end i64) (seed i64) (base i64)
-                        (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (cond
-      ((fx= i d)
-       (let* ((x0 (f64-vec-ref x 0))
-              (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? x0 bar) (f64le? x0 bar)))
-                      (f64* (f64 (fx+ k 1)) dt) fpt)))
-         (run-path-nd sp dt sdt mcode steps (fx+ k 1) d has-b b-up bar nfpt
-                      rng zbuf x p end seed base term fpts hits)))
-      ((and (paramspec-has-corr sp) (fx<= j i))
-       (let ((v (f64* (f64-vec-ref (paramspec-chol-dt sp) (fx+ (fx* i d) j)) (f64-vec-ref zbuf j))))
-         (step-coords-nd sp dt sdt mcode steps k i (fx+ j 1) d (f64+ acc v)
-                         has-b b-up bar fpt rng zbuf x p end seed base term fpts hits)))
-      (t
-       (let* ((dw (if (paramspec-has-corr sp) acc (f64* sdt (f64-vec-ref zbuf i))))
-              (kind (paramspec-kind sp))
-              (ou (if (fx= kind 3) (u8-vec-ref (paramspec-is-ou sp) i) 0))
-              (nx (param-coord-step kind ou (f64-vec-ref x i)
-                                    (f64-vec-ref (paramspec-p1 sp) i) (f64-vec-ref (paramspec-p2 sp) i)
-                                    (f64-vec-ref (paramspec-sigma sp) i) dt sdt
-                                    (f64-vec-ref (paramspec-diag-dt sp) i) dw mcode)))
-         (step-coords-nd sp dt sdt mcode steps k (fx+ i 1) 0 d 0.0
-                         has-b b-up bar fpt rng zbuf (f64-vec-set x i nx) p end seed base term fpts hits)))))
-
-  ;; Draws d independent N(0,1) variates into zbuf while keeping rng, zbuf, and x uniquely owned.
-  (def- fill-z-nd ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
-                   (steps i64) (k i64) (i i64) (d i64) (has-b bool) (b-up bool) (bar f64) (fpt f64)
-                   (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
-                   (p i64) (end i64) (seed i64) (base i64)
-                   (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx= i d)
-      (step-coords-nd sp dt sdt mcode steps k 0 0 d 0.0 has-b b-up bar fpt
-                      rng zbuf x p end seed base term fpts hits)
-      (let* (((r1 !i64-vec) (zig-next! rng))
-             (z (zig-decode (i64-vec-ref r1 10) (i64-vec-ref r1 11))))
-        (fill-z-nd sp dt sdt mcode steps k (fx+ i 1) d has-b b-up bar fpt
-                   r1 (f64-vec-set zbuf i z) x p end seed base term fpts hits))))
+    (let ((a0 (f64-vec-ref (paramspec-x0 sp) 0))
+          (p1 (f64-vec-ref (paramspec-p1 sp) 0))
+          (p2 (f64-vec-ref (paramspec-p2 sp) 0))
+          (sig (f64-vec-ref (paramspec-sigma sp) 0))
+          (l00 (if (paramspec-has-corr sp) (f64-vec-ref (paramspec-chol-dt sp) 0) sdt))
+          (vdt (f64-vec-ref (paramspec-diag-dt sp) 0))
+          (ou0 (if (fx= (paramspec-kind sp) 3) (u8-vec-ref (paramspec-is-ou sp) 0) 0)))
+      (run-path-1d sp dt sdt mcode steps -1 a0 a0 p1 p2 sig l00 vdt ou0
+                   has-b b-up bar -1.0 rng p end seed base term fpts hits)))
 
   ;; Copies d coordinates from src into dst starting at dst offset off.
   (def- copy-row! ((src f64-vec) (dst !f64-vec) (off i64) (i i64) (d i64)) -> !f64-vec
     (if (fx= i d) dst (copy-row! src (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) off (fx+ i 1) d)))
 
-  ;; Copies final state x into term while checking finiteness and preserving uniqueness on x and term.
-  (def- commit-nd-row ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
-                       (steps i64) (d i64) (i i64) (off i64) (has-b bool) (b-up bool) (bar f64) (fpt f64)
-                       (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
-                       (p i64) (end i64) (seed i64) (base i64)
-                       (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx= i d)
-      (let* ((idx (fx- p base))
-             ((fpts1 !f64-vec) (if has-b (f64-vec-set fpts idx fpt) fpts))
-             (hits1 (if (and has-b (f64ge? fpt 0.0)) (fx+ hits 1) hits)))
-        (chunk-param-nd sp dt sdt mcode steps d (fx+ p 1) end seed base has-b b-up bar
-                        rng zbuf x term fpts1 hits1))
-      (let ((v (f64-vec-ref x i)))
-        (if (stoch-finite? v)
-          (commit-nd-row sp dt sdt mcode steps d (fx+ i 1) off has-b b-up bar fpt
-                         rng zbuf x p end seed base (f64-vec-set term (fx+ off i) v) fpts hits)
-          (make-chunkout nil "sde: non-finite state encountered" (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0)))))
-
-  ;; General-dimension parametric step loop sharing scratch buffers across the whole chunk.
-  (def- run-path-nd ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
-                     (steps i64) (k i64) (d i64) (has-b bool) (b-up bool) (bar f64) (fpt f64)
-                     (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
-                     (p i64) (end i64) (seed i64) (base i64)
-                     (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx= k steps)
-      (commit-nd-row sp dt sdt mcode steps d 0 (fx* (fx- p base) d) has-b b-up bar fpt
-                     rng zbuf x p end seed base term fpts hits)
-      (fill-z-nd sp dt sdt mcode steps k 0 d has-b b-up bar fpt
-                 rng zbuf x p end seed base term fpts hits)))
+  ;; Self-tail-recursive general-dimension parametric chunk driver (phase: 0=start, 1=fill-z, 2=step, 3=commit; O(1) stack).
+  (def- chunk-param-nd-loop ((phase i64) (sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
+                             (steps i64) (k i64) (i i64) (j i64) (d i64) (acc f64)
+                             (has-b bool) (b-up bool) (bar f64) (fpt f64)
+                             (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
+                             (p i64) (end i64) (seed i64) (base i64)
+                             (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
+    (cond
+      ((fx= phase 0)
+       (if (fx>= p end)
+         (make-chunkout t "" term fpts hits)
+         (let* (((x0 !f64-vec) (copy-row! (paramspec-x0 sp) x 0 0 d))
+                (a0 (f64-vec-ref x0 0))
+                (fpt0 (if (and has-b (if b-up (f64ge? a0 bar) (f64le? a0 bar))) 0.0 -1.0))
+                ((r1 !i64-vec) (xoshiro-seed-fx! rng seed p)))
+           (chunk-param-nd-loop (if (fx= steps 0) 3 1) sp dt sdt mcode steps 0 0 0 d 0.0
+                                has-b b-up bar fpt0 r1 zbuf x0 p end seed base term fpts hits))))
+      ((fx= phase 1)
+       (if (fx= i d)
+         (chunk-param-nd-loop 2 sp dt sdt mcode steps k 0 0 d 0.0 has-b b-up bar fpt
+                              rng zbuf x p end seed base term fpts hits)
+         (let* (((r1 !i64-vec) (zig-next! rng))
+                (z (zig-decode (i64-vec-ref r1 10) (i64-vec-ref r1 11))))
+           (chunk-param-nd-loop 1 sp dt sdt mcode steps k (fx+ i 1) 0 d 0.0 has-b b-up bar fpt
+                                r1 (f64-vec-set zbuf i z) x p end seed base term fpts hits))))
+      ((fx= phase 2)
+       (cond
+         ((fx= i d)
+          (let* ((x0 (f64-vec-ref x 0))
+                 (nk (fx+ k 1))
+                 (nfpt (if (and has-b (f64< fpt 0.0) (if b-up (f64ge? x0 bar) (f64le? x0 bar)))
+                         (f64* (f64 nk) dt) fpt)))
+            (chunk-param-nd-loop (if (fx= nk steps) 3 1) sp dt sdt mcode steps nk 0 0 d 0.0
+                                 has-b b-up bar nfpt rng zbuf x p end seed base term fpts hits)))
+         ((and (paramspec-has-corr sp) (fx<= j i))
+          (let ((v (f64* (f64-vec-ref (paramspec-chol-dt sp) (fx+ (fx* i d) j)) (f64-vec-ref zbuf j))))
+            (chunk-param-nd-loop 2 sp dt sdt mcode steps k i (fx+ j 1) d (f64+ acc v)
+                                 has-b b-up bar fpt rng zbuf x p end seed base term fpts hits)))
+         (t
+          (let* ((dw (if (paramspec-has-corr sp) acc (f64* sdt (f64-vec-ref zbuf i))))
+                 (kind (paramspec-kind sp))
+                 (ou (if (fx= kind 3) (u8-vec-ref (paramspec-is-ou sp) i) 0))
+                 (nx (param-coord-step kind ou (f64-vec-ref x i)
+                                       (f64-vec-ref (paramspec-p1 sp) i) (f64-vec-ref (paramspec-p2 sp) i)
+                                       (f64-vec-ref (paramspec-sigma sp) i) dt sdt
+                                       (f64-vec-ref (paramspec-diag-dt sp) i) dw mcode)))
+            (chunk-param-nd-loop 2 sp dt sdt mcode steps k (fx+ i 1) 0 d 0.0
+                                 has-b b-up bar fpt rng zbuf (f64-vec-set x i nx) p end seed base term fpts hits)))))
+      ((fx= i d)
+       (let* ((idx (fx- p base))
+              ((fpts1 !f64-vec) (if has-b (f64-vec-set fpts idx fpt) fpts))
+              (hits1 (if (and has-b (f64ge? fpt 0.0)) (fx+ hits 1) hits)))
+         (chunk-param-nd-loop 0 sp dt sdt mcode steps 0 0 0 d 0.0 has-b b-up bar -1.0
+                              rng zbuf x (fx+ p 1) end seed base term fpts1 hits1)))
+      (t
+       (let ((v (f64-vec-ref x i)))
+         (if (stoch-finite? v)
+           (chunk-param-nd-loop 3 sp dt sdt mcode steps k (fx+ i 1) 0 d 0.0 has-b b-up bar fpt
+                                rng zbuf x p end seed base
+                                (f64-vec-set term (fx+ (fx* (fx- p base) d) i) v) fpts hits)
+           (make-chunkout nil "sde: non-finite state encountered" (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 0))))))
 
   ;; Applies one general-dimension parametric step over coordinates i..d-1 for single-trajectory solving.
   (def- param-nd-coords ((sp ParamSpec) (z f64-vec) (dt f64) (sdt f64) (mcode i64) (i i64) (d i64) (x !f64-vec)) -> f64-vec
@@ -1364,19 +1358,13 @@
                                    (f64-vec-ref (paramspec-diag-dt sp) i) dw mcode)))
         (param-nd-coords sp z dt sdt mcode (fx+ i 1) d (f64-vec-set x i nx)))))
 
-  ;; Outer path driver for general-dimension parametric chunks.
+  ;; Outer path driver for general-dimension parametric chunks with O(1) Wasm32 stack.
   (def- chunk-param-nd ((sp ParamSpec) (dt f64) (sdt f64) (mcode i64)
                          (steps i64) (d i64) (p i64) (end i64) (seed i64) (base i64)
                          (has-b bool) (b-up bool) (bar f64) (rng !i64-vec) (zbuf !f64-vec) (x !f64-vec)
                          (term !f64-vec) (fpts !f64-vec) (hits i64)) -> ChunkOut
-    (if (fx>= p end)
-      (make-chunkout t "" term fpts hits)
-      (let* (((x0 !f64-vec) (copy-row! (paramspec-x0 sp) x 0 0 d))
-             (a0 (f64-vec-ref x0 0))
-             (fpt0 (if (and has-b (if b-up (f64ge? a0 bar) (f64le? a0 bar))) 0.0 -1.0))
-             ((r1 !i64-vec) (xoshiro-seed-fx! rng seed p)))
-        (run-path-nd sp dt sdt mcode steps 0 d has-b b-up bar fpt0
-                     r1 zbuf x0 p end seed base term fpts hits))))
+    (chunk-param-nd-loop 0 sp dt sdt mcode steps 0 0 0 d 0.0 has-b b-up bar -1.0
+                         rng zbuf x p end seed base term fpts hits))
 
   ;; ---------------------------------------------------------------------------
   ;; General Callback-Driven SdeCustom Chunk & Trajectory Runners
