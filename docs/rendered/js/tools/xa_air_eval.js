@@ -118,7 +118,11 @@ function xaireParseCli(args, cfg) {
         return cons(null, "missing value for --fuel");
       } else {
         const fs = head(rem);
-        const fv = ((al_len(fs) > 19n) ? null : xaireParseIntStr(fs));
+        const fv = (
+          ((al_len(fs) === 0n) || (al_len(fs) > 19n) || (al_at(fs, 0n) === 45n))
+            ? null
+            : xaireParseIntStr(fs)
+        );
         if (((fv === null) || (!al_truthy(fixnump(fv))) || (fv < 0n))) {
           return cons(null, ("invalid --fuel value: " + fs));
         } else {

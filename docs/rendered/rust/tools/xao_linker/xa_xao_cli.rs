@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 64 fns, 0 structs | 37 effectful]
-// effects: sys-exec=21
+// [Alien pure view (rust) | 65 fns, 0 structs | 38 effectful]
+// effects: sys-exec=23
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -207,7 +207,7 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
             if rem.is_none() {
                 (None, "Missing value for --workers")
             } else {
-                let (w, ok) = xal_parse_int_slice(head(rem), 0, head(rem).len());
+                let (w, ok) = xal_parse_uint_slice(head(rem), 0, head(rem).len());
                 if (al_truthy(&(ok)) && (w >= 0) && (w <= 64)) {
                     xal_parse_cli(tail(rem), map_put(opts, 4, w))
                 } else {
@@ -218,7 +218,7 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
             if rem.is_none() {
                 (None, "Missing value for --bss-size")
             } else {
-                let (b, ok) = xal_parse_int_slice(head(rem), 0, head(rem).len());
+                let (b, ok) = xal_parse_uint_slice(head(rem), 0, head(rem).len());
                 if (al_truthy(&(ok)) && (b >= 0) && (b <= 268435456)) {
                     xal_parse_cli(tail(rem), map_put(opts, 5, b))
                 } else {
@@ -2826,14 +2826,14 @@ pub fn xal_st_xif_build(comp: String, label: String, sources: XalStrlist, want: 
 }
 
 /// First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xal_st_which_in(nm: String, dirs: XalStrlist) -> String {
     if dirs.is_none() {
         ""
     } else {
         let p = concat(head(dirs), "/", nm);
-        let st = sys_stat(p);
-        if (al_truthy(&(st)) && (!(al_truthy(&(nth(3, st))))) && (!((nth(2, st) & 73) == 0))) {
+        let st = xal_stat_quiet(p);
+        if (al_truthy(&(xal_reg_stat_p(st))) && (!((nth(2, st) & 73) == 0))) {
             p
         } else {
             xal_st_which_in(nm, tail(dirs))
@@ -2855,7 +2855,7 @@ pub fn xal_st_which_local(nm: String) -> String {
 }
 
 /// Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xal_st_which(nm: String) -> String {
     let p = xal_st_which_in(nm, vec!["/usr/bin", "/bin", "/usr/local/bin"]);
     if (p == "") {
@@ -2866,7 +2866,7 @@ pub fn xal_st_which(nm: String) -> String {
 }
 
 /// Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 pub fn xal_st_find_qemu() -> String {
     let q = xal_st_which("qemu-aarch64");
     if (q == "") {
@@ -3096,6 +3096,54 @@ pub fn xal_st_xif_adt_bases(comp: String, qemu: String) -> Val {
     )
 }
 
+/// Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+// local
+// !caps: (!fs !exec !try)
+fn xal_st_hostile_cli_io() -> Option<String> {
+    let ew0 = xal_err_of(xal_parse_cli(vec!["--workers", "-0"], xal_default_cli_opts()));
+    let eb0 = xal_err_of(xal_parse_cli(vec!["--bss-size", "-0"], xal_default_cli_opts()));
+    if (ew0.is_none() || eb0.is_none()) {
+        "CLI accepted -0 for --workers or --bss-size"
+    } else {
+        let (td, terr) = xal_mktemp_dir("xa_hostile_io");
+        if al_truthy(&(terr)) {
+            terr
+        } else {
+            let fifo = xal_path_join(td, "p.fifo");
+            let eloop = xal_path_join(td, "loop");
+            let subd = xal_path_join(td, "subd");
+            let man_f = xal_path_join(td, "fifo_entry.manifest");
+            let man_d = xal_path_join(td, "dir_entry.manifest");
+            let _mk = sys_exec(vec!["mkfifo", fifo], "");
+            let _ln = sys_exec(vec!["ln", "-s", eloop, eloop], "");
+            let _md = sys_mkdir(subd);
+            let _wf = bytes_write_file(concat(fifo, "\n"), man_f, 384);
+            let _wd = bytes_write_file(concat(subd, "\n"), man_d, 384);
+            let r_fifo_in = xal_read_input(fifo);
+            let r_fifo_reg = xal_read_regular(fifo);
+            let r_eloop_in = xal_read_input(eloop);
+            let e_mf = xal_err_of(xal_read_manifest(fifo));
+            let e_me = xal_err_of(xal_read_manifest(eloop));
+            let e_md = xal_err_of(xal_read_manifest(subd));
+            let e_ef = xal_err_of(xal_read_manifest(man_f));
+            let e_ed = xal_err_of(xal_read_manifest(man_d));
+            xal_rm_temp_dir(td);
+            if (r_fifo_in.is_none() &&
+                r_fifo_reg.is_none() &&
+                r_eloop_in.is_none() &&
+                al_truthy(&(e_mf)) &&
+                al_truthy(&(e_me)) &&
+                al_truthy(&(e_md)) &&
+                al_truthy(&(e_ef)) &&
+                al_truthy(&(e_ed))) {
+                None
+            } else {
+                "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded"
+            }
+        }
+    }
+}
+
 /// Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_st_r16_malformed() -> Val {
@@ -3164,7 +3212,7 @@ pub fn xal_st_r16_malformed() -> Val {
         al_truthy(&(ei9)) &&
         al_truthy(&(efp)) &&
         (string_find(efp, "did not converge", 0) >= 0)) {
-        None
+        xal_st_hostile_cli_io()
     } else {
         "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
     }

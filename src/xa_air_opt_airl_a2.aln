@@ -1684,7 +1684,7 @@
          nil
          (let* ((k (cat "vb:" vn)) (hit (get add-m0 k)))
            (if (null hit) (cons 'rec k) (cons 'hit hit))))))
-    (t nil)))
+    (t (xa-air-opt-r2-dp-bw-mul-sub op args valtbl add-m0))))
 
 ;; ---- Shared Closed-World Candidate & Escape Scanner (AIR-H and AIR-L) ----
 

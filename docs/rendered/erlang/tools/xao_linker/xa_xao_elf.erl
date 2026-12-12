@@ -1955,13 +1955,13 @@ xal_read_manifest_loop(Text, Pos, N, ManDir, Acc) ->
                 true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, Acc);
                 false ->
                     Line = al_sub(Text, L0, L1),
-                    case al_truthy(xal_stat_quiet(Line)) of
+                    case al_truthy(xal_reg_stat_p(xal_stat_quiet(Line))) of
                         true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, al_cons(Line, Acc));
                         false ->
                             Rel = xal_path_join(ManDir, Line),
-                            case al_truthy(xal_stat_quiet(Rel)) of
+                            case al_truthy(xal_reg_stat_p(xal_stat_quiet(Rel))) of
                                 true -> xal_read_manifest_loop(Text, Nxt, N, ManDir, al_cons(Rel, Acc));
-                                false -> {values, nil, ("Manifest entry not found: " ++ Line)}
+                                false -> {values, nil, ("Manifest entry not found or not a regular file: " ++ Line)}
                             end
                     end
             end
@@ -1999,20 +1999,25 @@ xal_dup_def_name(F) ->
     end.
 
 %% Parse and check a list of manifest source files for cross-file duplicate definitions.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xal_dup_scan_files(xal_strlist(), #{string() => {string(), any()}}, boolean()) -> any().
 xal_dup_scan_files(Paths, Seen, Strict) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> nil;
         false ->
-            Pr = xal_dup_parse(read_file(al_car(Paths))),
-            R = case al_truthy(al_car(Pr)) of
-                true -> xal_dup_merge_one(xal_dup_extract_defs(al_cdr(Pr), nil), al_car(Paths), Seen, Strict);
-                false -> Seen
-            end,
-            case is_list(R) of
-                true -> R;
-                false -> xal_dup_scan_files(al_cdr(Paths), R, Strict)
+            Src = xal_read_input(al_car(Paths)),
+            case (Src =:= nil orelse Src =:= []) of
+                true -> ("Cannot read source during duplicate check: " ++ al_car(Paths));
+                false ->
+                    Pr = xal_dup_parse(Src),
+                    R = case al_truthy(al_car(Pr)) of
+                        true -> xal_dup_merge_one(xal_dup_extract_defs(al_cdr(Pr), nil), al_car(Paths), Seen, Strict);
+                        false -> Seen
+                    end,
+                    case is_list(R) of
+                        true -> R;
+                        false -> xal_dup_scan_files(al_cdr(Paths), R, Strict)
+                    end
             end
     end.
 
@@ -2396,14 +2401,11 @@ xal_manifest_dup_err_par(Paths, Workers) ->
             end
     end.
 
-%% Read and resolve all source file paths from an Alien manifest file.
+%% Read and resolve all source file paths from a regular Alien manifest file.
 % !caps: (!fs-ro !try)
 % -spec xal_read_manifest(string()) -> any().
 xal_read_manifest(ManifestPath) ->
-    Text = case al_null(xal_stat_quiet(ManifestPath)) of
-        true -> nil;
-        false -> xal_read_input(ManifestPath)
-    end,
+    Text = xal_read_regular(ManifestPath),
     case (Text =:= nil orelse Text =:= []) of
         true -> {values, nil, ("Manifest file not found or unreadable: " ++ ManifestPath)};
         false -> xal_read_manifest_loop(Text, 0, al_len(Text), xal_path_dirname(ManifestPath), nil)

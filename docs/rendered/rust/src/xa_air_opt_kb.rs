@@ -997,17 +997,21 @@ pub fn xa_air_opt_kb_step_l(ins: Val, opstr: Val, valtbl: Val, av_m: Val, fold_m
                 None
             }
         } else if ((dty == "i64") || (dty == "val")) {
-            let av = xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl);
-            if av.is_none() {
+            if al_truthy(&(xa_air_opt_r2_hoisted_var_p(dn))) {
                 None
             } else {
-                vec![
-                    map_put(av_m, dn, av),
-                    fold_m,
-                    slen_m,
-                    spec_m,
-                    (if al_truthy(&(cand)) { cand } else { xa_air_opt_kb_cand_p(ins, opstr, av, av_m) })
-                ]
+                let av = xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl);
+                if av.is_none() {
+                    None
+                } else {
+                    vec![
+                        map_put(av_m, dn, av),
+                        fold_m,
+                        slen_m,
+                        spec_m,
+                        (if al_truthy(&(cand)) { cand } else { xa_air_opt_kb_cand_p(ins, opstr, av, av_m) })
+                    ]
+                }
             }
         } else {
             None
@@ -1699,7 +1703,10 @@ pub fn xa_air_opt_kb_chain_p(insts: Vec<Val>, i: i64, args: Val) -> Val {
         d
     };
     if pairp(d3) {
-        xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(tail(d3)), xa_air_inst_args(tail(d3)))
+        al_or(
+            xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(tail(d3)), xa_air_inst_args(tail(d3))),
+            || (xa_air_opt_kb_op_of(tail(d3)) == "l.mul")
+        )
     } else {
         None
     }
@@ -1842,6 +1849,8 @@ pub fn xa_air_opt_kb_def_av(v: Val, valtbl: Val, blocks: Val) -> Val {
         if ((op == "l.and") ||
             (op == "l.shr") ||
             (op == "l.sar") ||
+            (op == "l.shl") ||
+            (op == "l.mul") ||
             (op == "l.zext") ||
             (op == "l.sext") ||
             (op == "call.rt")) {
@@ -1944,6 +1953,7 @@ pub fn xa_air_opt_kb_scan_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bl
                 (((c2 == 97) || (c2 == 115)) &&
                     al_truthy(&(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins)))) &&
                     al_truthy(&(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins))))) ||
+                al_truthy(&(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks))) ||
                 (al_truthy(&(xa_air_opt_kb_cmp_op_p(opstr, c2))) &&
                     al_truthy(&(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks)))))) {
             xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2451,7 +2461,7 @@ pub fn xa_air_opt_l_eval_bin64(opstr: Val, a: Val, b: Val) -> Val {
     } else if (opstr == "l.sar") {
         cons(true, xa_air_opt_kb_sar(a, xa_air_opt_kb_shcount(b)))
     } else {
-        None
+        xa_air_opt_r2_eval_bin64_arith(opstr, a, b)
     }
 }
 
@@ -2509,7 +2519,7 @@ pub fn xa_air_opt_l_sr_record_bit_def(def_m: Val, d0: Val, opstr: Val, a0: Val, 
         ((xa_air_v_op_type(a1, valtbl)).to_string() == "i64")) {
         map_put(def_m, d0, vec![sym("or"), a0, a1])
     } else {
-        def_m
+        xa_air_opt_r2_rec_mul_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl)
     }
 }
 

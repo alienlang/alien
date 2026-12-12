@@ -2988,7 +2988,7 @@ pub fn xa_air_opt_dp_fast_sub(one: Val, op: Val, dty: Val, args: Val, facts: Val
             }
         }
     } else {
-        None
+        xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0)
     }
 }
 

@@ -4040,7 +4040,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   } else {
-    return nullptr;
+    return xa_air_opt_r2_dp_bw_mul_sub(op, args, valtbl, add_m0);
   }
 }
 

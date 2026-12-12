@@ -2160,6 +2160,7 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
   const auto f_big = xaire_parse_cli(sexp("--fuel", "99999999999999999999999"), xaire_default_cfg());
   const auto f_ovf = xaire_parse_cli(sexp("--fuel", "1152921504606846976"), xaire_default_cfg());
   const auto f_neg = xaire_parse_cli(sexp("--fuel", "-5"), xaire_default_cfg());
+  const auto f_negz = xaire_parse_cli(sexp("--fuel", "-0"), xaire_default_cfg());
   const auto f_ok = xaire_parse_cli(sexp("--fuel", "1000"), xaire_default_cfg());
   const auto cli_ok = al_and(
     al_is_null(al_head(f_big)),
@@ -2171,9 +2172,14 @@ inline AlVal al_print_err(const AlVal&) { return nullptr; }
             al_is_null(al_head(f_neg)),
             [&]() -> AlVal {
               return al_and(
-                al_head(f_ok),
+                al_is_null(al_head(f_negz)),
                 [&]() -> AlVal {
-                  return (al_get(al_tail(f_ok), "fuel") == int64_t{1000});
+                  return al_and(
+                    al_head(f_ok),
+                    [&]() -> AlVal {
+                      return (al_get(al_tail(f_ok), "fuel") == int64_t{1000});
+                    }
+                  );
                 }
               );
             }

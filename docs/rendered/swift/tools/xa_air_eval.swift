@@ -75,7 +75,7 @@ func xaireParseCli(_ args: XaaeStrList, _ cfg: XaaeStrMap) -> XaaeParseRes {
                 return (nil, "missing value for --fuel")
             } else {
                 let fs = rem.0
-                let fv = (Int64(fs.count) > 19 ? nil : xaireParseIntStr(fs))
+                let fv = ((Int64(fs.count) == 0 || Int64(fs.count) > 19 || charCodeAt(fs, 0) == 45) ? nil : xaireParseIntStr(fs))
                 if (fv == nil || !(fixnump(fv) != nil) || fv < 0) {
                     return (nil, "invalid --fuel value: " + fs)
                 } else {

@@ -77,27 +77,31 @@ function xalDispatchInit(pids, jobs, pending) {
 
 /**
  * 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
- * Read a source file under xa-try, returning nil on I/O error.
+ * Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
  */
 /** @param {string} path @caps (!fs-ro !try) */
 function xalReadInput(path) {
-  const result = xaTry(
-    (() => {
-      return readFile(path);
-    })
-  );
-  if (al_eq(al_at(result, 0n), sym("ok"))) {
-    return al_at(result, 1n);
-  } else {
+  if ((!al_truthy(xalRegStatP(xalStatQuiet(path))))) {
     return null;
+  } else {
+    const result = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if (al_eq(al_at(result, 0n), sym("ok"))) {
+      return al_at(result, 1n);
+    } else {
+      return null;
+    }
   }
 }
 
-/** Stat and read a non-directory file without !try for worker actor contexts. */
+/** Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices). */
 /** @param {string} path @caps !fs-ro */
 function xalReadInputNotry(path) {
   const st = sysStat(path);
-  if (((st === null) || al_truthy(nth(3n, st)))) {
+  if ((!al_truthy(xalRegStatP(st)))) {
     return null;
   } else {
     return readFile(path);
@@ -114,8 +118,8 @@ function xalHashBatchLoop(items, acc) {
     const idx = head(it);
     const p = tail(it);
     const st = xalStatQuiet(p);
-    if ((st === null)) {
-      return [sym("err"), ("Source file not found or inaccessible: " + p)];
+    if ((!al_truthy(xalRegStatP(st)))) {
+      return [sym("err"), ("Source file not found or not a regular file: " + p)];
     } else {
       const sz = head(st);
       const mt = head(tail(st));
@@ -228,8 +232,8 @@ function xalHashSeqFstatsSrcs(paths, idx, acc, srcMap, totSz) {
   } else {
     const p = head(paths);
     const st = xalStatQuiet(p);
-    if ((st === null)) {
-      return [null, null, ("Source file not found or inaccessible: " + p)];
+    if ((!al_truthy(xalRegStatP(st)))) {
+      return [null, null, ("Source file not found or not a regular file: " + p)];
     } else {
       const sz = head(st);
       const mt = head(tail(st));
@@ -260,7 +264,7 @@ function xalHashSeqFstatsPre(psts, idx, acc, srcMap, totSz) {
       return [null, null, ("Cannot read source file: " + p)];
     } else {
       const st = ((al_len(src) === head(st0)) ? st0 : xalStatQuiet(p));
-      if ((st === null)) {
+      if ((!al_truthy(xalRegStatP(st)))) {
         return [null, null, ("Cannot stat source file: " + p)];
       } else {
         const sz = head(st);
@@ -282,7 +286,7 @@ function xalSourceWorkCollect(paths, remaining, acc) {
   } else {
     const p = head(paths);
     const st = xalStatQuiet(p);
-    if (((st === null) || (head(st) >= remaining))) {
+    if (((!al_truthy(xalRegStatP(st))) || (head(st) >= remaining))) {
       return null;
     } else {
       return xalSourceWorkCollect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc));

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 256 fns, 0 structs | 42 effectful]
+// [Alien pure view (cpp) | 258 fns, 0 structs | 42 effectful]
 // effects: sys-exec=10, spawn=1
 
 #include <any>
@@ -610,7 +610,6 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
-inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline AlVal al_sys_stat(const std::string&) { return nullptr; }
@@ -1603,11 +1602,16 @@ template <typename V = AlVal>
   }
 }
 
-/// Read a non-directory file under xa-try, returning nil if missing or unreadable.
+/// Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices.
+[[nodiscard]] bool xal_reg_stat_p(auto st) {
+  return ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
+}
+
+/// Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable.
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xal_read_regular(std::string path) {
   const auto st = xal_stat_quiet(path);
-  if (al_is_null(st) || al_truthy(al_nth(int64_t{3}, st))) {
+  if (!xal_reg_stat_p(st)) {
     return nullptr;
   } else {
     return xal_read_input(path);
@@ -2231,6 +2235,15 @@ template <typename V = AlVal>
         return std::make_tuple(int64_t{0}, nullptr);
       }
     }
+  } else {
+    return xal_parse_int_digits(s, start, end, int64_t{0});
+  }
+}
+
+/// Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0').
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_parse_uint_slice(std::string s, int64_t start, int64_t end) {
+  if (start >= end) {
+    return std::make_tuple(int64_t{0}, nullptr);
   } else {
     return xal_parse_int_digits(s, start, end, int64_t{0});
   }
@@ -4760,7 +4773,7 @@ template <typename V = AlVal>
           return al_or(
             xal_read_matching_source(fpath, fhash),
             [&]() -> AlVal {
-              return al_read_file(fpath);
+              return al_or(xal_read_input(fpath), [&]() -> AlVal { return ""; });
             }
           );
         }

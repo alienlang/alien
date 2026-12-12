@@ -2040,12 +2040,12 @@ fun xalPreludeMacroOwners(preTxt: String, nUnits: Long, acc: Map<String, Long>):
 
 // Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 // when some unit declares a trait.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 fun xalMacroOwnerMap(paths: XalStrlist, i: Long, acc: Map<String, Long>): Any? {
     if (paths == null) {
         return acc
     } else {
-        val src = readFile(paths.first)
+        val src = xalReadInput(paths.first)
         return xalMacroOwnerMap(
             paths.second,
             i + 1L,

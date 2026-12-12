@@ -456,11 +456,16 @@ def xaire_tests_23_vred(acc: XaaeStList) -> XaaeStList:
     f_big = xaire_parse_cli(["--fuel", "99999999999999999999999"], xaire_default_cfg())
     f_ovf = xaire_parse_cli(["--fuel", "1152921504606846976"], xaire_default_cfg())
     f_neg = xaire_parse_cli(["--fuel", "-5"], xaire_default_cfg())
+    f_negz = xaire_parse_cli(["--fuel", "-0"], xaire_default_cfg())
     f_ok = xaire_parse_cli(["--fuel", "1000"], xaire_default_cfg())
     cli_ok = (
         (
             (
-                (al_bool(al_num_eq(tail(f_ok).get("fuel"), 1000)) if al_truthy(head(f_ok)) else None)
+                (
+                    (al_bool(al_num_eq(tail(f_ok).get("fuel"), 1000)) if al_truthy(head(f_ok)) else None)
+                    if (head(f_negz) is None)
+                    else None
+                )
                 if (head(f_neg) is None)
                 else None
             )

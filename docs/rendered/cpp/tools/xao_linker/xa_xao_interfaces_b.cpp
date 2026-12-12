@@ -558,7 +558,6 @@ inline int64_t al_bytes_scan_atom(const std::string& s, int64_t i) {
 }
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
-inline std::string al_read_file(const std::string&) { return {}; }
 
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_iface_hdr_loop(auto s, auto i, auto n, auto depth, auto bdepth, auto mode, auto may_if, auto acc);
 [[nodiscard]] bool xal_xif_tgen_retry_p(XalStrlist metas);
@@ -2952,12 +2951,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 /// when some unit declares a trait.
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xal_macro_owner_map(XalStrlist paths, int64_t i, std::unordered_map<std::string, int64_t> acc) {
   if (al_is_null(paths)) {
     return acc;
   } else {
-    const auto src = al_read_file(al_head(paths));
+    const auto src = xal_read_input(al_head(paths));
     return xal_macro_owner_map(
       al_tail(paths),
       al_fx_add(i, int64_t{1}),

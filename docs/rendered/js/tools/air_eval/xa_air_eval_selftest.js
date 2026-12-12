@@ -500,6 +500,7 @@ function xaireTests23Vred(acc) {
   const fBig = xaireParseCli(["--fuel", "99999999999999999999999"], xaireDefaultCfg());
   const fOvf = xaireParseCli(["--fuel", "1152921504606846976"], xaireDefaultCfg());
   const fNeg = xaireParseCli(["--fuel", "-5"], xaireDefaultCfg());
+  const fNegz = xaireParseCli(["--fuel", "-0"], xaireDefaultCfg());
   const fOk = xaireParseCli(["--fuel", "1000"], xaireDefaultCfg());
   const cliOk = (
     (head(fBig) === null)
@@ -507,7 +508,11 @@ function xaireTests23Vred(acc) {
         (head(fOvf) === null)
           ? (
             (head(fNeg) === null)
-              ? (al_truthy(head(fOk)) ? al_bool(((tail(fOk).get("fuel") ?? null) === 1000n)) : null)
+              ? (
+                (head(fNegz) === null)
+                  ? (al_truthy(head(fOk)) ? al_bool(((tail(fOk).get("fuel") ?? null) === 1000n)) : null)
+                  : null
+              )
               : null
           )
           : null

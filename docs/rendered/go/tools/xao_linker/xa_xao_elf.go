@@ -2013,14 +2013,14 @@ func xalReadManifestLoop(text string, pos int64, n int64, manDir string, acc Xal
 			return xalReadManifestLoop(text, nxt, n, manDir, acc)
 		} else {
 			line := alSub(text, l0, l1)
-			if alTruthy(xalStatQuiet(line)) {
+			if alTruthy(xalRegStatP(xalStatQuiet(line))) {
 				return xalReadManifestLoop(text, nxt, n, manDir, alCons(line, acc))
 			} else {
 				rel := xalPathJoin(manDir, line)
-				if alTruthy(xalStatQuiet(rel)) {
+				if alTruthy(xalRegStatP(xalStatQuiet(rel))) {
 					return xalReadManifestLoop(text, nxt, n, manDir, alCons(rel, acc))
 				} else {
-					return nil, alCat("Manifest entry not found: ", line)
+					return nil, alCat("Manifest entry not found or not a regular file: ", line)
 				}
 			}
 		}
@@ -2063,17 +2063,22 @@ func xalDupDefName(f any) any {
 }
 
 // Parse and check a list of manifest source files for cross-file duplicate definitions.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalDupScanFiles(paths XalStrlist, seen map[string]struct{ Head string; Tail any }, strict bool) any {
 	if (paths == nil) {
 		return nil
 	} else {
-		pr := xalDupParse(readFile(alHead(paths)))
-		r := func() any { if alTruthy(alHead(pr)) { return xalDupMergeOne(xalDupExtractDefs(alTail(pr), nil), alHead(paths), seen, strict) }; return seen }()
-		if stringp(r) {
-			return r
+		src := xalReadInput(alHead(paths))
+		if (src == nil) {
+			return alCat("Cannot read source during duplicate check: ", alHead(paths))
 		} else {
-			return xalDupScanFiles(alTail(paths), r, strict)
+			pr := xalDupParse(src)
+			r := func() any { if alTruthy(alHead(pr)) { return xalDupMergeOne(xalDupExtractDefs(alTail(pr), nil), alHead(paths), seen, strict) }; return seen }()
+			if stringp(r) {
+				return r
+			} else {
+				return xalDupScanFiles(alTail(paths), r, strict)
+			}
 		}
 	}
 }
@@ -2449,10 +2454,10 @@ func xalManifestDupErrPar(paths any, workers any) any {
 	}
 }
 
-// Read and resolve all source file paths from an Alien manifest file.
+// Read and resolve all source file paths from a regular Alien manifest file.
 // !caps: (!fs-ro !try)
 func xalReadManifest(manifestPath string) (any, any) {
-	text := func() any { if (xalStatQuiet(manifestPath) == nil) { return nil }; return xalReadInput(manifestPath) }()
+	text := xalReadRegular(manifestPath)
 	if (text == nil) {
 		return nil, alCat("Manifest file not found or unreadable: ", manifestPath)
 	} else {

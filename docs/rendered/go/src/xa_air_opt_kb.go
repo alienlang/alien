@@ -1259,16 +1259,20 @@ func xaAirOptKbStepL(ins any, opstr any, valtbl any, avM any, foldM any, slenM a
 				return nil
 			}
 		} else if (alEqual(dty, "i64") || alEqual(dty, "val")) {
-			av := xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
-			if (av == nil) {
+			if alTruthy(xaAirOptR2HoistedVarP(dn)) {
 				return nil
 			} else {
-				return []any{
-					alPut(avM, dn, av),
-					foldM,
-					slenM,
-					specM,
-					alOr(cand, func() any { return xaAirOptKbCandP(ins, opstr, av, avM) }),
+				av := xaAirOptKbXfer(opstr, args, avM, foldM, slenM, valtbl)
+				if (av == nil) {
+					return nil
+				} else {
+					return []any{
+						alPut(avM, dn, av),
+						foldM,
+						slenM,
+						specM,
+						alOr(cand, func() any { return xaAirOptKbCandP(ins, opstr, av, avM) }),
+					}
 				}
 			}
 		} else {
@@ -2051,7 +2055,12 @@ func xaAirOptKbChainP(insts []any, i int64, args any) any {
 	return alAnd(
 		pairp(d3),
 		func() any {
-			return xaAirOptKbLinkShapeP(xaAirOptKbOpOf(alTail(d3)), xaAirInstArgs(alTail(d3)))
+			return alOr(
+				xaAirOptKbLinkShapeP(xaAirOptKbOpOf(alTail(d3)), xaAirInstArgs(alTail(d3))),
+				func() any {
+					return alEqual(xaAirOptKbOpOf(alTail(d3)), "l.mul")
+				},
+			)
 		},
 	)
 }
@@ -2188,6 +2197,8 @@ func xaAirOptKbDefAv(v any, valtbl any, blocks any) any {
 		if (alEqual(op, "l.and") ||
 			alEqual(op, "l.shr") ||
 			alEqual(op, "l.sar") ||
+			alEqual(op, "l.shl") ||
+			alEqual(op, "l.mul") ||
 			alEqual(op, "l.zext") ||
 			alEqual(op, "l.sext") ||
 			alEqual(op, "call.rt")) {
@@ -2272,6 +2283,7 @@ func xaAirOptKbScanInsts(insts []any, i int64, n int64, valtbl any, blocks any, 
 				(((c2 == 97) || (c2 == 115)) &&
 					alTruthy(xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) &&
 					alTruthy(xaAirOptKbChainP(insts, i, xaAirInstArgs(ins)))) ||
+				alTruthy(xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) ||
 				(alTruthy(xaAirOptKbCmpOpP(opstr, c2)) &&
 					alTruthy(xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks))))) {
 			return xaAirOptKbScanInsts(insts, alWrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2890,7 +2902,7 @@ func xaAirOptLEvalBin64(opstr any, a any, b any) any {
 	} else if alEqual(opstr, "l.sar") {
 		return alCons(true, xaAirOptKbSar(a, xaAirOptKbShcount(b)))
 	} else {
-		return nil
+		return xaAirOptR2EvalBin64Arith(opstr, a, b)
 	}
 }
 
@@ -2972,7 +2984,7 @@ func xaAirOptLSrRecordBitDef(defM any, d0 any, opstr any, a0 any, a1 any, ca any
 		alEqual(alStr(xaAirVOpType(a1, valtbl)), "i64")) {
 		return alPut(defM, d0, []any{alSym("or"), a0, a1})
 	} else {
-		return defM
+		return xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl)
 	}
 }
 

@@ -337,25 +337,13 @@ func xaAirOptLEvalBin(opstr any, a any, b any) any {
 		return xaAirOptLEvalBin64(opstr, a, b)
 	} else if alEqual(opstr, "l.add") {
 		r := (a + b)
-		if alTruthy(xaAirLFixnumFits(r)) {
-			return alCons(true, r)
-		} else {
-			return nil
-		}
+		return alCons(true, func() any { if alTruthy(xaAirLFixnumFits(r)) { return r }; return xaAirOptKbWrap(r) }())
 	} else if alEqual(opstr, "l.sub") {
 		r := (a - b)
-		if alTruthy(xaAirLFixnumFits(r)) {
-			return alCons(true, r)
-		} else {
-			return nil
-		}
+		return alCons(true, func() any { if alTruthy(xaAirLFixnumFits(r)) { return r }; return xaAirOptKbWrap(r) }())
 	} else if alEqual(opstr, "l.mul") {
 		r := (a * b)
-		if alTruthy(xaAirLFixnumFits(r)) {
-			return alCons(true, r)
-		} else {
-			return nil
-		}
+		return alCons(true, func() any { if alTruthy(xaAirLFixnumFits(r)) { return r }; return xaAirOptKbWrap(r) }())
 	} else if alEqual(opstr, "l.and") {
 		return alCons(true, (a & b))
 	} else if alEqual(opstr, "l.or") {
@@ -3027,16 +3015,51 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			nacc,
 			true,
 		)
+	} else if (!(xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs) == nil)) {
+		return xaAirOptR2EmitMulReassoc(
+			insts,
+			i,
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			tmpId,
+			acc,
+			chg,
+			d0,
+			dsts,
+			facts,
+			isrc,
+			attrs,
+			ins,
+			fit61M,
+			allocM,
+			fstore1,
+			xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs),
+		)
 	} else if (alEqual(opstr, "l.mul") &&
-		(((!(cb == nil)) && (xaAirOptPow2Exp(alTail(cb)) >= 1)) ||
-			((!(ca == nil)) && (xaAirOptPow2Exp(alTail(ca)) >= 1)))) {
-		rightP := ((!(cb == nil)) && (xaAirOptPow2Exp(alTail(cb)) >= 1))
+		(((!(cb == nil)) && (xaAirOptR2Pow2Exp64(alTail(cb)) >= 1)) ||
+			((!(ca == nil)) && (xaAirOptR2Pow2Exp64(alTail(ca)) >= 1)))) {
+		rightP := ((!(cb == nil)) && (xaAirOptR2Pow2Exp64(alTail(cb)) >= 1))
 		xOp := func() any { if alTruthy(rightP) { return a0 }; return a1 }()
-		k := xaAirOptPow2Exp(func() any { if alTruthy(rightP) { return alTail(cb) }; return alTail(ca) }())
+		k := xaAirOptR2Pow2Exp64(func() any { if alTruthy(rightP) { return alTail(cb) }; return alTail(ca) }())
 		nins := xaAirMkInst(dsts, "l.shl", []any{xOp, []any{alSym("imm-i"), k}}, facts, isrc, attrs)
 		isT0 := alOr((k >= 3), func() any { return xaAirOptLOpTag0P(xOp, tag0M) })
 		ntag0 := func() any { if alTruthy(isT0) { return alPut(tag0M, d0, true) }; return tag0M }()
-		ndef := alPut(defM, d0, []any{alSym("shl"), xOp, k})
+		ndef := func() any {
+			d1 := alPut(defM, d0, []any{alSym("shl"), xOp, k})
+			if (k == 3) {
+				return alPut(d1, "!s3!", true)
+			} else {
+				return d1
+			}
+		}()
 		return xaAirOptLSrInsts(
 			insts,
 			alWrap((i + 1)),
@@ -3065,7 +3088,7 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			ci64M,
 			cb1M,
 			notB1M,
-			defM,
+			xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl),
 			subst,
 			ext1,
 			tmpId,
@@ -3230,9 +3253,9 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 func xaAirOptLSrBinop(insts []any, i int64, n int64, valtbl any, blocks any, tag0M any, ci64M any, cb1M any, notB1M any, defM any, subst any, ext1 any, tmpId any, acc any, chg any, accKeep any, nchgKeep any, d0 any, dsts any, opstr any, args any, facts any, isrc any, attrs any, ins any, fit61M any, allocM any, fstore1 any) any {
 	a0 := nth(0, args)
 	a1 := nth(1, args)
-	ca := xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks)
-	cb := xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks)
-	cfold := func() any { if ((!(ca == nil)) && (!(cb == nil))) { return xaAirOptLEvalBin(opstr, alTail(ca), alTail(cb)) }; return nil }()
+	ca := func() any { if alTruthy(xaAirOptR2HoistedOpP(a0)) { return nil }; return xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks) }()
+	cb := func() any { if alTruthy(xaAirOptR2HoistedOpP(a1)) { return nil }; return xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks) }()
+	cfold := func() any { if ((!(ca == nil)) && (!(cb == nil)) && (!alTruthy(xaAirOptR2HoistedVarP(d0)))) { return xaAirOptLEvalBin(opstr, alTail(ca), alTail(cb)) }; return nil }()
 	addRe := func() any { if ((cfold == nil) && (alEqual(opstr, "l.add") || alEqual(opstr, "l.sub"))) { return xaAirOptLMatchAddImm(opstr, a0, a1, ca, cb, defM) }; return nil }()
 	if (!(cfold == nil)) {
 		rv := alTail(cfold)

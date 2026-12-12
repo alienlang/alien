@@ -2985,7 +2985,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
       }
     }
   } else {
-    return null;
+    return xaAirOptR2DpBwMulSub(op, args, valtbl, addM0);
   }
 }
 
