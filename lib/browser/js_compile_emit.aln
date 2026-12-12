@@ -63,18 +63,21 @@
     (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 36)))
   (def- id1? ((c i64)) -> bool (or (id0? c) (dig? c)))
 
-  ;; Skip whitespace and // line comments.
+  ;; Skip until byte after newline or EOF for // comments (O(1) stack with skip-ws under --wasm-no-tail-call).
+  (def- skip-line ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 10) (fx+ i 1))
+      (t (skip-line s (fx+ i 1) n))))
+
+  ;; Skip whitespace and // line comments in one self-tail-recursive loop.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
       ((ws? (byte s i)) (skip-ws s (fx+ i 1) n))
       ((and (fx< (fx+ i 1) n) (fx= (byte s i) 47) (fx= (byte s (fx+ i 1)) 47))
-       (skip-line s (fx+ i 2) n))
+       (skip-ws s (skip-line s (fx+ i 2) n) n))
       (t i)))
-
-  ;; Skip until newline for // comments.
-  (def- skip-line ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte s i) 10)) (skip-ws s (fx+ i 1) n) (skip-line s (fx+ i 1) n)))
 
   ;; Scan identifier end index.
   (def- scan-id ((s str) (i i64) (n i64)) -> i64
