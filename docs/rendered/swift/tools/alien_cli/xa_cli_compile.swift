@@ -708,17 +708,23 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                     return xacErrOpts(opts, "compile", "output aliases the XAO linker", 1, t0)
                 } else {
                     let manOpt = opts["manifest"]
+                    let mtxt = ({
+                        if manOpt == nil {
+                            let xfiles = opts["xao-files"]
+                            if xfiles == nil {
+                                return opts["file"] + "\n"
+                            } else {
+                                return stringJoin(xfiles, "\n") + "\n"
+                            }
+                        } else {
+                            return nil
+                        }
+                    }())
                     return xacLetOkWith(
                         e(xacErrOpts(opts, "compile", e, 1, t0)),
-                        (tmpDir((manOpt == nil ? xacMktempDir("xa_cli_man") : (true, nil))))(),
+                        (manStage((manOpt == nil ? xacStageSource(mtxt) : (true, nil))))(),
                         ({
-                            let tmpMan = (manOpt == nil ? xacPathJoin(tmpDir, "tmp.manifest") : nil)
-                            let manPath = (manOpt == nil ? tmpMan : manOpt)
-                            if tmpMan != nil {
-                                let xfiles = opts["xao-files"]
-                                let mtxt = (xfiles == nil ? opts["file"] + "\n" : stringJoin(xfiles, "\n") + "\n")
-                                writeFile(tmpMan, mtxt)
-                            }
+                            let manPath = (manOpt == nil ? manStage.1 : manOpt)
                             let workersS = opts["workers"]
                             let r0 = reverse(
                                 [
@@ -762,7 +768,7 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
                             let rc = nth(0, ex)
                             let out = nth(1, ex)
                             let err = nth(2, ex)
-                            xacRmTempDir(tmpDir)
+                            xacCleanupSourceStage(manStage)
                             if (!(rc == 0) &&
                                 xacElfExeTargetP(opts) != nil &&
                                 opts["xao-nan-fallback"] != nil &&

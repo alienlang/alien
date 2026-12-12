@@ -3159,6 +3159,13 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       xrtAlnScript(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "cache-conc-elf-parity", "", [
+      repo,
+      needCd,
+      "ccelf",
+      xrtAlnScript(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", [
       repo,
       needCd,
