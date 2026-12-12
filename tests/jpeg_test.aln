@@ -452,8 +452,21 @@
          (r-short (jcol/prog-render-420-r5 16 16 (u8-vec-make 64 0) (u8-vec-make 128 0) (u8-vec-make 128 0)
                                            q1 q1 q1 2 2 1 1))
          (probe-ok (and (fx= (u8-vec-len r-short) 0)
-                        (if hw-ok (fx= (u8-vec-len r-probe) 768) (fx= (u8-vec-len r-probe) 0)))))
-    (and dc-ok ovf-ok mk-ok rgb-ok tall-ok probe-ok)))
+                        (if hw-ok (fx= (u8-vec-len r-probe) 768) (fx= (u8-vec-len r-probe) 0))))
+         ;; 7. Progressive 4:2:0 JPEG with 11-bit DC Huffman codes must decode exact blue (128,111,217) via R5 slow DC path.
+         (dht11-0 (unhex "ffc4001f00000000000000000000000c0000000000000102030405060708090a0b"))
+         (dht11-1 (unhex "ffc4001f01000000000000000000000c0000000000000102030405060708090a0b"))
+         (sof2-32 (unhex "ffc20011080010002003012200021100031100"))
+         (sos-dc11 (unhex "ffda000c03010002100310000000"))
+         (ent11 (unhex "000000000000139000000000000000000007"))
+         (j-dc11 (cat soi (mk-const-dqt 1) sof2-32 dht11-0 dht11-1 sos-dc11 ent11 eoi))
+         (dc11-ok (match (jpeg/jpeg-decode-image j-dc11)
+                    ((res/Ok im)
+                     (let ((bs (img/image-bytes im)))
+                       (and (fx= (u8-vec-ref bs 0) 128) (fx= (u8-vec-ref bs 1) 111) (fx= (u8-vec-ref bs 2) 217)
+                            (fx= (u8-vec-ref bs 48) 128) (fx= (u8-vec-ref bs 49) 111) (fx= (u8-vec-ref bs 50) 217))))
+                    ((res/Err _) nil))))
+    (and dc-ok ovf-ok mk-ok rgb-ok tall-ok probe-ok dc11-ok)))
 
 ;; Runs all jpeg pure tests.
 (def main () -> str
