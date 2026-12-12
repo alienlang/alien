@@ -97,10 +97,12 @@
       acc
       (pow2-pos-loop (fxshr e 1) (f64* base base) (if (fx= (fxand e 1) 1) (f64* acc base) acc))))
 
-  ;; Returns exact f64 power of two 2^e (exact 0-ulp exponent shift; assumes |e| <= 1022).
+  ;; Returns exact f64 power of two 2^e (0.0 below -1074, +Inf above 1023; safe on MIN_FIXNUM).
   (def pow2-f64 ((e i64)) -> f64
     (cond
       ((fx= e 0) 1.0)
+      ((fx> e 1023) (f64/ 1.0 0.0))
+      ((fx< e -1074) 0.0)
       ((fx> e 0) (pow2-pos-loop e 2.0 1.0))
       (t (pow2-pos-loop (fx- 0 e) 0.5 1.0))))
 
@@ -555,13 +557,22 @@
       dst
       (gemm-copy-row-out src (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)) off (fx+ j 1) w)))
 
-  ;; 2x3 AVX2+FMA3 SLP inner loop updating two output rows c0, c1 across 3 k-steps (6 FMAs/iter, zero spills).
+  ;; 2x3 AVX2+FMA3 SLP inner loop updating two output rows c0, c1 across 3 k-steps (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- gemm-2x3-j ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)
                     (b0 f64-vec) (b1 f64-vec) (b2 f64-vec)
                     (a00 f64) (a01 f64) (a02 f64)
                     (a10 f64) (a11 f64) (a12 f64) (j i64) (n i64)) -> (pair f64-vec f64-vec)
     (if (fx>= j n)
-      (gemm-2x3-k rc (fx+ k 3) c0 c1)
+      (let* ((nk (fx+ k 3)) (kk (gemmpairctx-kk rc)) (a (gemmpairctx-a rc)) (br (gemmpairctx-brows rc))
+             (ao0 (fx+ (gemmpairctx-ao0 rc) nk)) (ao1 (fx+ (gemmpairctx-ao1 rc) nk)))
+        (cond
+          ((fx<= (fx+ nk 3) kk)
+           (gemm-2x3-j rc nk c0 c1 (vec-ref br nk) (vec-ref br (fx+ nk 1)) (vec-ref br (fx+ nk 2))
+             (f64-vec-ref a ao0) (f64-vec-ref a (fx+ ao0 1)) (f64-vec-ref a (fx+ ao0 2))
+             (f64-vec-ref a ao1) (f64-vec-ref a (fx+ ao1 1)) (f64-vec-ref a (fx+ ao1 2)) 0 n))
+          ((fx< nk kk)
+           (gemm-2x1-j rc nk c0 c1 (vec-ref br nk) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 n))
+          (t (cons c0 c1))))
       (let* ((v0 (f64-vec-ref b0 j))
              (v1 (f64-vec-ref b1 j))
              (v2 (f64-vec-ref b2 j))
@@ -570,17 +581,22 @@
         (gemm-2x3-j rc k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1)
           b0 b1 b2 a00 a01 a02 a10 a11 a12 (fx+ j 1) n))))
 
-  ;; 2x1 AVX2+FMA3 SLP tail step for k remainder (1 or 2 remaining inner columns).
+  ;; 2x1 AVX2+FMA3 SLP tail loop for k remainder (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- gemm-2x1-j ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec) (b0 f64-vec)
                     (a00 f64) (a10 f64) (j i64) (n i64)) -> (pair f64-vec f64-vec)
     (if (fx>= j n)
-      (gemm-2x3-k rc (fx+ k 1) c0 c1)
+      (let ((nk (fx+ k 1)) (kk (gemmpairctx-kk rc)))
+        (if (fx< nk kk)
+          (let ((a (gemmpairctx-a rc)) (br (gemmpairctx-brows rc))
+                (ao0 (fx+ (gemmpairctx-ao0 rc) nk)) (ao1 (fx+ (gemmpairctx-ao1 rc) nk)))
+            (gemm-2x1-j rc nk c0 c1 (vec-ref br nk) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 n))
+          (cons c0 c1)))
       (let* ((v0 (f64-vec-ref b0 j))
              (r0 (f64-fma a00 v0 (f64-vec-ref c0 j)))
              (r1 (f64-fma a10 v0 (f64-vec-ref c1 j))))
         (gemm-2x1-j rc k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) n))))
 
-  ;; K-driver for a row pair (c0, c1) stepping by 3 via 256-bit 2x3 FMA and finishing remainder by 1.
+  ;; Entry dispatcher for row pair (c0, c1) stepping by 3 via 2x3 FMA then 1 via 2x1 FMA (O(1) Wasm32 stack).
   (def- gemm-2x3-k ((rc GemmPairCtx) (k i64) (c0 !f64-vec) (c1 !f64-vec)) -> (pair f64-vec f64-vec)
     (let ((kk (gemmpairctx-kk rc))
           (a (gemmpairctx-a rc))
@@ -654,13 +670,46 @@
              (row (gemm-copy-row-in bd off (f64-vec-make jw 0.0) 0 jw)))
         (gemm-pack-bpanel bd n j0 jw k0 (fx+ r 1) kw (vec-set out r row)))))
 
-  ;; L2-blocked 2x3 AVX2+FMA3 inner loop over j in [0..jw), keeping c0/c1/b0..b2 in L1d with zero spills.
+  ;; Flushes accumulated panel rows (c0, c1) back into flat output strip c at row pair i.
+  (def- gemm-blk-flush2 ((bc GemmBlkCtx) (c !f64-vec) (i i64) (c0 &f64-vec) (c1 &f64-vec)) -> !f64-vec
+    (let* ((n (gemmblkctx-n bc)) (j0 (gemmblkctx-j0 bc)) (jw (gemmblkctx-jw bc))
+           (off0 (fx+ (fx* (fx- i (gemmblkctx-r0 bc)) n) j0))
+           ((c1f !f64-vec) (gemm-copy-row-out c0 c off0 0 jw)))
+      (gemm-copy-row-out c1 c1f (fx+ off0 n) 0 jw)))
+
+  ;; L2-blocked 2x1 AVX2+FMA3 tail loop for remainder k steps (strictly self-tail-recursive, O(1) Wasm32 stack).
+  (def- gemm-blk-2x1-j ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64) (c0 !f64-vec) (c1 !f64-vec)
+                        (b0 f64-vec) (a00 f64) (a10 f64) (j i64) (jw i64)) -> !f64-vec
+    (if (fx>= j jw)
+      (let ((nk (fx+ k 1)) (kw (gemmblkctx-kw bc)))
+        (if (fx< nk kw)
+          (let* ((a (gemmblkctx-a bc)) (bp (gemmblkctx-bpanel bc)) (kk (gemmblkctx-kk bc)) (k0 (gemmblkctx-k0 bc))
+                 (ao0 (fx+ (fx+ (fx* i kk) k0) nk)) (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) nk)))
+            (gemm-blk-2x1-j bc c i nk c0 c1 (vec-ref bp nk) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 jw))
+          (gemm-blk-flush2 bc c i c0 c1)))
+      (let* ((v0 (f64-vec-ref b0 j))
+             (r0 (f64-fma a00 v0 (f64-vec-ref c0 j)))
+             (r1 (f64-fma a10 v0 (f64-vec-ref c1 j))))
+        (gemm-blk-2x1-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) jw))))
+
+  ;; L2-blocked 2x3 AVX2+FMA3 inner loop over j in [0..jw) (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- gemm-blk-2x3-j ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64) (c0 !f64-vec) (c1 !f64-vec)
                         (b0 f64-vec) (b1 f64-vec) (b2 f64-vec)
                         (a00 f64) (a01 f64) (a02 f64)
                         (a10 f64) (a11 f64) (a12 f64) (j i64) (jw i64)) -> !f64-vec
     (if (fx>= j jw)
-      (gemm-blk-2x3-k bc c i (fx+ k 3) c0 c1)
+      (let* ((nk (fx+ k 3)) (kw (gemmblkctx-kw bc)) (a (gemmblkctx-a bc)) (bp (gemmblkctx-bpanel bc))
+             (kk (gemmblkctx-kk bc)) (k0 (gemmblkctx-k0 bc)))
+        (cond
+          ((fx<= (fx+ nk 3) kw)
+           (let ((ao0 (fx+ (fx+ (fx* i kk) k0) nk)) (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) nk)))
+             (gemm-blk-2x3-j bc c i nk c0 c1 (vec-ref bp nk) (vec-ref bp (fx+ nk 1)) (vec-ref bp (fx+ nk 2))
+               (f64-vec-ref a ao0) (f64-vec-ref a (fx+ ao0 1)) (f64-vec-ref a (fx+ ao0 2))
+               (f64-vec-ref a ao1) (f64-vec-ref a (fx+ ao1 1)) (f64-vec-ref a (fx+ ao1 2)) 0 jw)))
+          ((fx< nk kw)
+           (let ((ao0 (fx+ (fx+ (fx* i kk) k0) nk)) (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) nk)))
+             (gemm-blk-2x1-j bc c i nk c0 c1 (vec-ref bp nk) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 jw)))
+          (t (gemm-blk-flush2 bc c i c0 c1))))
       (let* ((v0 (f64-vec-ref b0 j))
              (v1 (f64-vec-ref b1 j))
              (v2 (f64-vec-ref b2 j))
@@ -669,43 +718,21 @@
         (gemm-blk-2x3-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1)
           b0 b1 b2 a00 a01 a02 a10 a11 a12 (fx+ j 1) jw))))
 
-  ;; L2-blocked 2x1 AVX2+FMA3 tail loop for remainder k steps inside a B panel.
-  (def- gemm-blk-2x1-j ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64) (c0 !f64-vec) (c1 !f64-vec)
-                        (b0 f64-vec) (a00 f64) (a10 f64) (j i64) (jw i64)) -> !f64-vec
-    (if (fx>= j jw)
-      (gemm-blk-2x3-k bc c i (fx+ k 1) c0 c1)
-      (let* ((v0 (f64-vec-ref b0 j))
-             (r0 (f64-fma a00 v0 (f64-vec-ref c0 j)))
-             (r1 (f64-fma a10 v0 (f64-vec-ref c1 j))))
-        (gemm-blk-2x1-j bc c i k (f64-vec-set c0 j r0) (f64-vec-set c1 j r1) b0 a00 a10 (fx+ j 1) jw))))
-
-  ;; L2-blocked k-driver stepping by 3 across kw <= 192 panel rows and flushing c0/c1 to flat c.
-  ;; Returns the updated strip c so gemm-blk-i stays strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; L2-blocked k-driver entry stepping by 3 across kw <= 192 panel rows and flushing c0/c1 to flat c (O(1) Wasm32 stack).
   (def- gemm-blk-2x3-k ((bc GemmBlkCtx) (c !f64-vec) (i i64) (k i64)
                         (c0 !f64-vec) (c1 !f64-vec)) -> !f64-vec
-    (let ((kw (gemmblkctx-kw bc))
-          (a (gemmblkctx-a bc))
-          (bp (gemmblkctx-bpanel bc))
-          (kk (gemmblkctx-kk bc))
-          (k0 (gemmblkctx-k0 bc))
-          (jw (gemmblkctx-jw bc)))
+    (let ((kw (gemmblkctx-kw bc)) (a (gemmblkctx-a bc)) (bp (gemmblkctx-bpanel bc))
+          (kk (gemmblkctx-kk bc)) (k0 (gemmblkctx-k0 bc)) (jw (gemmblkctx-jw bc)))
       (cond
         ((fx<= (fx+ k 3) kw)
-         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k))
-               (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
+         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k)) (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
            (gemm-blk-2x3-j bc c i k c0 c1 (vec-ref bp k) (vec-ref bp (fx+ k 1)) (vec-ref bp (fx+ k 2))
              (f64-vec-ref a ao0) (f64-vec-ref a (fx+ ao0 1)) (f64-vec-ref a (fx+ ao0 2))
              (f64-vec-ref a ao1) (f64-vec-ref a (fx+ ao1 1)) (f64-vec-ref a (fx+ ao1 2)) 0 jw)))
         ((fx< k kw)
-         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k))
-               (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
+         (let ((ao0 (fx+ (fx+ (fx* i kk) k0) k)) (ao1 (fx+ (fx+ (fx* (fx+ i 1) kk) k0) k)))
            (gemm-blk-2x1-j bc c i k c0 c1 (vec-ref bp k) (f64-vec-ref a ao0) (f64-vec-ref a ao1) 0 jw)))
-        (t
-         (let* ((n (gemmblkctx-n bc))
-                (j0 (gemmblkctx-j0 bc))
-                (off0 (fx+ (fx* (fx- i (gemmblkctx-r0 bc)) n) j0))
-                ((c1f !f64-vec) (gemm-copy-row-out c0 c off0 0 jw)))
-           (gemm-copy-row-out c1 c1f (fx+ off0 n) 0 jw))))))
+        (t (gemm-blk-flush2 bc c i c0 c1)))))
 
   ;; Self-tail-recursive row-strip loop accumulating one L2-resident B panel into all rows [r0..r1) of flat strip c.
   (def- gemm-blk-i ((bc GemmBlkCtx) (c !f64-vec) (i i64)) -> !f64-vec

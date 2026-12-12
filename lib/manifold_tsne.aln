@@ -460,35 +460,6 @@
         (bh-row-acc p yx yy qrow row i xa ya ex4 (fx+ j 1) n (f64+ gx u) (f64+ gy v) (f64+ z q)
           (f64-vec-set (f64-vec-set g2 j ob) nj oc)))))
 
-  ;; Row-by-row unit-stride BH normalizer + attraction reusing qrow and all quadtree buffers (zero per-step alloc).
-  (def- bh-attract-go ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (avg !f64-vec) (step i64)
-                       (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qrow !f64-vec)
-                       (order !i32-vec) (temp !i32-vec) (info !i32-vec) (links !i32-vec) (cxyw !f64-vec)
-                       (acc3 !f64-vec) (rep !f64-vec)
-                       (ex f64) (warm bool) (i i64) (z f64) (g2 !f64-vec) (out !f64-vec))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((w (gradientplan-joint plan)) (n (joint-n w)) (p (joint-p w)))
-      (if (fx>= (fx+ i 1) n)
-        (let* ((zz (f64* 2.0 z)) (kl (kl-value-big w (gradientplan-bp plan) y zz)))
-          (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
-            (let* (((rec !f64-vec) (f64-vec-set record step kl))
-                   ((o1 !f64-vec) (join-g2 g2 0 n out))
-                   (theta (gradientplan-theta plan)))
-              (if (fx>= n 6)
-                (quad-build-reuse plan y v a avg (fx+ step 1) rec yx yy qrow (if warm 0.5 0.8) g2
-                  n (f64* theta theta) 0 1 (quad-iota 0 order) temp
-                  (i32-vec-set info 0 n) (i32-vec-set links 0 (fx+ (fxshl 32 14) 16383)) cxyw acc3 rep o1)
-                (let (((g1 !f64-vec) (bh-repulse y n theta o1)))
-                  (advance plan y v a g1 avg (fx+ step 1) rec (if warm 0.5 0.8) yx yy qrow g2
-                    order temp info links cxyw acc3 rep))))))
-        (let* ((j0 (fx+ i 1)) (xa (f64-vec-ref yx i)) (ya (f64-vec-ref yy i))
-               ((q1 !f64-vec) (fill-qrow yx yy xa ya j0 n qrow))
-               ((g1 !f64-vec) (bh-row-acc p yx yy q1 (fx* i n) i xa ya ex j0 n
-                                (f64-vec-ref g2 i) (f64-vec-ref g2 (fx+ n i)) z g2))
-               (z1 (f64-vec-ref g1 (fx* 2 n))))
-          (bh-attract-go plan y v a avg step record yx yy q1 order temp info links cxyw acc3 rep
-            ex warm (fx+ i 1) z1 g1 out)))))
-
   ;; Holds validated joint probabilities and the precomputed, embedding-independent KL term.
   (struct Joint (p f64-vec) (n i64) (d i64) (plogp f64))
 
@@ -589,8 +560,7 @@
                       (mul (f64* (f64* 4.0 q) (f64- p (f64* q iz)))))
                  (exact-grad w y iz ex i (fx+ j 1) (grad-add y a b (fx+ a d) mul out)))))))
 
-  ;; Accumulates rows i and i + 1 of the exact planar gradient in one pass over the shared columns j > i + 1: each
-  ;; lane receives its terms in the order of the one-row loop, and each column is read and written once per block.
+  ;; Accumulates rows i and i + 1 of the exact planar gradient (strictly self-tail-recursive, O(1) Wasm32 stack).
   (def- grad2b ((p f64-vec) (y &f64-vec) (n i64) (iz f64) (ex f64) (i i64) (j i64) (xa f64) (ya f64) (xb f64) (yb f64)
                 (ga f64) (ha f64) (gb f64) (hb f64) (out !f64-vec)) -> !f64-vec
     (if (fx< j n)
@@ -607,7 +577,17 @@
       (let* ((a (fx* 2 i))
              ((o !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out a ga) (fx+ a 1) ha) (fx+ a 2) gb)
                              (fx+ a 3) hb)))
-        (if (fx< (fx+ i 3) n) (grad2-start p y n iz ex (fx+ i 2) o) o))))
+        (if (fx< (fx+ i 3) n)
+          (let* ((ni (fx+ i 2)) (na (fx* 2 ni)) (nxa (f64-vec-ref y na)) (nya (f64-vec-ref y (fx+ na 1)))
+                 (nxb (f64-vec-ref y (fx+ na 2))) (nyb (f64-vec-ref y (fx+ na 3)))
+                 (dx (f64- nxa nxb)) (dy (f64- nya nyb))
+                 (q (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy)))))
+                 (w (f64* (f64* 4.0 q) (f64- (f64* ex (f64-vec-ref p (fx+ (fx* ni n) (fx+ ni 1)))) (f64* q iz))))
+                 (u (f64* w dx)) (v (f64* w dy)))
+            (grad2b p y n iz ex ni (fx+ ni 2) nxa nya nxb nyb
+              (f64+ (f64-vec-ref o na) u) (f64+ (f64-vec-ref o (fx+ na 1)) v)
+              (f64- (f64-vec-ref o (fx+ na 2)) u) (f64- (f64-vec-ref o (fx+ na 3)) v) o))
+          o))))
 
   ;; Opens the block of rows i and i + 1 with their own pair, which precedes every other term of both rows.
   (def- grad2-start ((p f64-vec) (y &f64-vec) (n i64) (iz f64) (ex f64) (i i64) (out !f64-vec)) -> !f64-vec
@@ -653,15 +633,23 @@
             (,nx (f64+ ,rx (f64* (f64* ,dx w#) q#))) (,ny (f64+ ,ry (f64* (f64* ,dy w#) q#))))
        ,body))
 
-  ;; Scans a segment's exact bounds and coordinate sums in its list order, then classifies the node; the sums
-  ;; travel as unboxed parameters instead of a multiple-value return.
-  (def- quad-bounds ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
-                     (info !i32-vec) (links !i32-vec) (cx !f64-vec) (cy !f64-vec) (w2 !f64-vec) (g !f64-vec) (lo i64)
-                     (c i64) (lk i64) (p i64) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64)) -> !f64-vec
-    (if (fx= p (fx+ lo c)) (quad-node y n theta2 k nn order temp info links cx cy w2 g lo c lk lx ly hx hy sx sy)
+  ;; Borrowed bounds scan for an AoS planar segment order[p..hi), returning (lx ly hx hy sx sy) without consuming arrays.
+  (def- quad-bounds-scan ((y &f64-vec) (order &i32-vec) (p i64) (hi i64)
+                          (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
+      -> (values f64 f64 f64 f64 f64 f64)
+    (if (fx>= p hi) (values lx ly hx hy sx sy)
       (let* ((b (fx* 2 (i32-vec-ref order p))) (a (f64-vec-ref y b)) (d (f64-vec-ref y (fx+ b 1))))
-        (quad-bounds y n theta2 k nn order temp info links cx cy w2 g lo c lk (fx+ p 1) (if (f64< lx a) lx a)
-          (if (f64< ly d) ly d) (if (f64> hx a) hx a) (if (f64> hy d) hy d) (f64+ sx a) (f64+ sy d)))))
+        (quad-bounds-scan y order (fx+ p 1) hi (if (f64< lx a) lx a) (if (f64< ly d) ly d)
+          (if (f64> hx a) hx a) (if (f64> hy d) hy d) (f64+ sx a) (f64+ sy d)))))
+
+  ;; Borrowed bounds scan for a SoA planar segment order[p..hi), returning (lx ly hx hy sx sy) without consuming arrays.
+  (def- quad-bounds-soa ((yx &f64-vec) (yy &f64-vec) (order &i32-vec) (p i64) (hi i64)
+                         (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
+      -> (values f64 f64 f64 f64 f64 f64)
+    (if (fx>= p hi) (values lx ly hx hy sx sy)
+      (let* ((id (i32-vec-ref order p)) (ax (f64-vec-ref yx id)) (ay (f64-vec-ref yy id)))
+        (quad-bounds-soa yx yy order (fx+ p 1) hi (if (f64< lx ax) lx ax) (if (f64< ly ay) ly ay)
+          (if (f64> hx ax) hx ax) (if (f64> hy ay) hy ay) (f64+ sx ax) (f64+ sy ay)))))
 
   ;; Counts each quadrant of a segment in 14-bit fields (n <= 5792), quadrant 0 in the lowest field.
   (def- quad-count ((y &f64-vec) (order &i32-vec) (p i64) (hi i64) (mx f64) (my f64) (acc i64)) -> i64
@@ -721,80 +709,59 @@
   (def- quad-pos ((order &i32-vec) (p i64) (n i64) (pos !i32-vec)) -> !i32-vec
     (if (fx>= p n) pos (quad-pos order (fx+ p 1) n (i32-vec-set pos (i32-vec-ref order p) p))))
 
-  ;; Direct-cxyw bounds scan for n >= 6 (writes cell geometry directly into interleaved 3*cap cxyw with zero copy).
-  (def- quad-bounds-cxyw ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
-                          (info !i32-vec) (links !i32-vec) (cxyw !f64-vec) (g !f64-vec) (lo i64)
-                          (c i64) (lk i64) (p i64) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64)) -> !f64-vec
-    (if (fx>= p (fx+ lo c)) (quad-node-cxyw y n theta2 k nn order temp info links cxyw g lo c lk lx ly hx hy sx sy)
-      (let* ((b (fx* 2 (i32-vec-ref order p))) (a (f64-vec-ref y b)) (d (f64-vec-ref y (fx+ b 1))))
-        (quad-bounds-cxyw y n theta2 k nn order temp info links cxyw g lo c lk (fx+ p 1) (if (f64< lx a) lx a)
-          (if (f64< ly d) ly d) (if (f64> hx a) hx a) (if (f64> hy d) hy d) (f64+ sx a) (f64+ sy d)))))
-
-  ;; Direct-cxyw split helper for n >= 6; writes chain leaf centers directly into cxyw[3*nn..3*nn+1].
-  (def- quad-split-cxyw ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
-                         (info !i32-vec) (links !i32-vec) (cxyw !f64-vec) (g !f64-vec)
-                         (lo i64) (c i64) (depth i64) (after i64) (mx f64) (my f64)) -> !f64-vec
-    (let* ((hi (fx+ lo c)) (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
-      (if (and (fx= m 1) (fx>= depth 2))
-        (let* ((b (fx* 2 (i32-vec-ref order (fx- hi 1)))) (o3 (fx* 3 nn)))
-          (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y b) (f64-vec-ref y (fx+ b 1)))
-            (quad-build-cxyw y n theta2 (fx+ k 1) (fx+ nn 1)
-              (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
-              (i32-vec-set (i32-vec-set info k (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
-              (i32-vec-set (i32-vec-set links k (fx+ (fxshl nn 14) after)) nn after)
-              (f64-vec-set (f64-vec-set cxyw o3 (f64/ bx (f64 c))) (fx+ o3 1) (f64/ by (f64 c))) g)))
-        (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
-               (e2 (fx+ e1 (quad-field counts 2)))
-               ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
-               ((o2 !i32-vec) (quad-copy t2 lo hi order)))
-          (quad-build-cxyw y n theta2 (fx+ k 1) (fx+ nn m) o2 t2 (kid-info counts 0 lo nn info)
-            (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links k (fx+ (fxshl nn 14) after)))
-            cxyw g)))))
-
-  ;; Direct-cxyw node classifier for n >= 6; writes (cx, cy, w2) directly into cxyw[3*k..3*k+2].
-  (def- quad-node-cxyw ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
-                        (info !i32-vec) (links !i32-vec) (cxyw !f64-vec) (g !f64-vec) (lo i64)
-                        (c i64) (lk i64) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64)) -> !f64-vec
-    (let* ((nf (i32-vec-ref info k)) (depth (fxshr lk 14)) (ex (f64- hx lx)) (ey (f64- hy ly))
-           (w (if (f64> ex ey) ex ey)) (o3 (fx* 3 k)))
-      (cond
-        ((f64= w 0.0)
-         (let* ((b0 (fx* 2 (i32-vec-ref order lo))) (a (f64-vec-ref y b0)) (b (f64-vec-ref y (fx+ b0 1))))
-           (quad-build-cxyw y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 1 26) nf)) links
-             (f64-vec-set (f64-vec-set cxyw o3 a) (fx+ o3 1) b) g)))
-        ((fx= depth 0)
-         (quad-build-cxyw y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 2 26) nf)) links cxyw g))
-        (t (quad-split-cxyw y n theta2 k nn order temp info links
-             (f64-vec-set (f64-vec-set (f64-vec-set cxyw o3 (f64/ sx (f64 c))) (fx+ o3 1) (f64/ sy (f64 c)))
-                          (fx+ o3 2) (f64* w w))
-             g lo c depth (fxand lk 16383) (f64* 0.5 (f64+ lx hx)) (f64* 0.5 (f64+ ly hy)))))))
-
-  ;; Direct-cxyw breadth-first quadtree builder for n >= 6 (3*cap <= n^2 <= lanes); zero separate cx/cy/w2 arrays.
+  ;; Strictly self-tail-recursive direct-cxyw breadth-first quadtree builder for n >= 6 (O(1) Wasm32 stack).
   (def- quad-build-cxyw ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
                          (info !i32-vec) (links !i32-vec) (cxyw !f64-vec) (g !f64-vec)) -> !f64-vec
     (if (fx= k nn)
       (let (((pos !i32-vec) (quad-pos order 0 n temp)))
         (quad-row-cxyw info links order cxyw pos y n theta2 0 0.0
           (f64-vec-make 3 0.0) (f64-vec-make (fx* 2 n) 0.0) g))
-      (let* ((nf (i32-vec-ref info k)) (lk (i32-vec-ref links k)) (lo (fxshr nf 13)) (b0 (fx* 2 (i32-vec-ref order lo)))
+      (let* ((nf (i32-vec-ref info k)) (lk (i32-vec-ref links k)) (lo (fxshr nf 13)) (c (fxand nf 8191))
+             (hi (fx+ lo c)) (b0 (fx* 2 (i32-vec-ref order lo)))
              (a (f64-vec-ref y b0)) (b (f64-vec-ref y (fx+ b0 1))))
-        (quad-bounds-cxyw y n theta2 k nn order temp info links cxyw g lo (fxand nf 8191) lk (fx+ lo 1) a b a b a b))))
+        (bind ((lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
+          (quad-bounds-scan y order (fx+ lo 1) hi a b a b a b)
+          (let* ((depth (fxshr lk 14)) (ex (f64- hx lx)) (ey (f64- hy ly))
+                 (w (if (f64> ex ey) ex ey)) (o3 (fx* 3 k)))
+            (cond
+              ((f64= w 0.0)
+               (quad-build-cxyw y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 1 26) nf)) links
+                 (f64-vec-set (f64-vec-set cxyw o3 a) (fx+ o3 1) b) g))
+              ((fx= depth 0)
+               (quad-build-cxyw y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 2 26) nf)) links cxyw g))
+              (t (let* ((after (fxand lk 16383)) (mx (f64* 0.5 (f64+ lx hx))) (my (f64* 0.5 (f64+ ly hy)))
+                        ((c1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cxyw o3 (f64/ sx (f64 c)))
+                                         (fx+ o3 1) (f64/ sy (f64 c))) (fx+ o3 2) (f64* w w)))
+                        (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
+                   (if (and (fx= m 1) (fx>= depth 2))
+                     (let* ((bl (fx* 2 (i32-vec-ref order (fx- hi 1)))) (no3 (fx* 3 nn)))
+                       (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y bl) (f64-vec-ref y (fx+ bl 1)))
+                         (quad-build-cxyw y n theta2 (fx+ k 1) (fx+ nn 1)
+                           (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
+                           (i32-vec-set (i32-vec-set info k (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
+                           (i32-vec-set (i32-vec-set links k (fx+ (fxshl nn 14) after)) nn after)
+                           (f64-vec-set (f64-vec-set c1 no3 (f64/ bx (f64 c))) (fx+ no3 1) (f64/ by (f64 c))) g)))
+                     (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
+                            (e2 (fx+ e1 (quad-field counts 2)))
+                            ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
+                            ((o2 !i32-vec) (quad-copy t2 lo hi order)))
+                       (quad-build-cxyw y n theta2 (fx+ k 1) (fx+ nn m) o2 t2 (kid-info counts 0 lo nn info)
+                         (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links k (fx+ (fxshl nn 14) after)))
+                         c1 g)))))))))))
 
-  ;; Mutual tail-call leaf loop borrowing quadtree arrays directly (zero QuadIdx struct, zero per-step alloc).
-  (def- quad-leaf-br ((info &i32-vec) (links &i32-vec) (order &i32-vec) (cxyw &f64-vec) (y &f64-vec)
-                      (sat i64) (p i64) (ea i64) (theta2 f64) (x f64) (v f64) (z f64) (rx f64) (ry f64)
-                      (acc3 !f64-vec)) -> !f64-vec
-    (let ((e (fxand ea 16383)))
-      (if (fx>= p e) (quad-walk-br info links order cxyw y sat (fxshr ea 14) theta2 x v z rx ry acc3)
-        (let ((id (i32-vec-ref order p)))
-          (if (fx= id (fxshr sat 16))
-            (quad-leaf-br info links order cxyw y sat (fx+ p 1) ea theta2 x v z rx ry acc3)
-            (let* ((b (fx* 2 id)) (dx (f64- x (f64-vec-ref y b))) (dy (f64- v (f64-vec-ref y (fx+ b 1))))
-                   (q (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy))))))
-              (quad-leaf-br info links order cxyw y sat (fx+ p 1) ea theta2 x v (f64+ z q)
-                (f64+ rx (f64* (f64* dx q) q)) (f64+ ry (f64* (f64* dy q) q)) acc3)))))))
+  ;; Non-mutual leaf accumulator returning updated (z, rx, ry) so quad-walk-br and quad-walk-fast stay O(1) Wasm32 stack.
+  (def- quad-leaf-acc ((order &i32-vec) (y &f64-vec) (self i64) (p i64) (e i64)
+                       (x f64) (v f64) (z f64) (rx f64) (ry f64)) -> (values f64 f64 f64)
+    (if (fx>= p e) (values z rx ry)
+      (let ((id (i32-vec-ref order p)))
+        (if (fx= id self)
+          (quad-leaf-acc order y self (fx+ p 1) e x v z rx ry)
+          (let* ((b (fx* 2 id)) (dx (f64- x (f64-vec-ref y b))) (dy (f64- v (f64-vec-ref y (fx+ b 1))))
+                 (q (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy))))))
+            (quad-leaf-acc order y self (fx+ p 1) e x v (f64+ z q)
+              (f64+ rx (f64* (f64* dx q) q)) (f64+ ry (f64* (f64* dy q) q))))))))
 
-  ;; Zero-alloc borrowed Barnes-Hut traversal over reusable info/links/order/cxyw buffers.
+  ;; Strictly self-tail-recursive borrowed Barnes-Hut traversal over reusable info/links/order/cxyw buffers (O(1) stack).
   (def- quad-walk-br ((info &i32-vec) (links &i32-vec) (order &i32-vec) (cxyw &f64-vec) (y &f64-vec)
                       (sat i64) (k i64) (theta2 f64) (x f64) (v f64) (z f64) (rx f64) (ry f64)
                       (acc3 !f64-vec)) -> !f64-vec
@@ -804,7 +771,9 @@
              (lk (i32-vec-ref links k)) (after (fxand lk 16383)) (inside (and (fx<= lo at) (fx< at (fx+ lo c)))))
         (cond
           ((fx= kind 2)
-           (quad-leaf-br info links order cxyw y sat lo (fx+ (fxshl after 14) (fx+ lo c)) theta2 x v z rx ry acc3))
+           (bind ((z2 f64) (x2 f64) (y2 f64))
+             (quad-leaf-acc order y (fxshr sat 16) lo (fx+ lo c) x v z rx ry)
+             (quad-walk-br info links order cxyw y sat after theta2 x v z2 x2 y2 acc3)))
           ((and inside (not (fx= kind 1)))
            (quad-walk-br info links order cxyw y sat (fxshr lk 14) theta2 x v z rx ry acc3))
           (t (let* ((o (fx* k 3)) (dx (f64- x (f64-vec-ref cxyw o))) (dy (f64- v (f64-vec-ref cxyw (fx+ o 1))))
@@ -822,91 +791,6 @@
                           (quad-walk-br info links order cxyw y sat after theta2 x v z2 x2 y2 acc3))
                         (quad-walk-br info links order cxyw y sat fc theta2 x v z rx ry acc3)))))))))))
 
-  ;; Drives quad-walk-br across rows [i, n) reusing acc3 & rep, then hands all owned quadtree buffers straight to advance.
-  (def- quad-row-reuse ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (avg !f64-vec) (step i64)
-                        (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qrow !f64-vec) (mom f64) (g2 !f64-vec)
-                        (info !i32-vec) (links !i32-vec) (order !i32-vec) (pos !i32-vec) (cxyw !f64-vec)
-                        (n i64) (theta2 f64) (i i64) (zs f64) (acc3 !f64-vec) (rep !f64-vec) (g !f64-vec))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx>= i n)
-      (let (((g1 !f64-vec) (bh-combine rep (f64/ 4.0 zs) 0 (fx* 2 n) g)))
-        (advance plan y v a g1 avg step record mom yx yy qrow g2
-          order pos info links cxyw acc3 rep))
-      (let* ((b (fx* 2 i))
-             ((a1 !f64-vec) (quad-walk-br info links order cxyw y (fx+ (fxshl i 16) (i32-vec-ref pos i)) 0 theta2
-                              (f64-vec-ref yx i) (f64-vec-ref yy i) 0.0 0.0 0.0 acc3))
-             (z0 (f64-vec-ref a1 0)) (rx0 (f64-vec-ref a1 1)) (ry0 (f64-vec-ref a1 2)))
-        (quad-row-reuse plan y v a avg step record yx yy qrow mom g2 info links order pos cxyw
-          n theta2 (fx+ i 1) (f64+ zs z0) a1 (f64-vec-set (f64-vec-set rep b rx0) (fx+ b 1) ry0) g))))
-
-  ;; Reusable-buffer bounds scan for n >= 6 quadtree construction during optimize.
-  (def- quad-bounds-reuse ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (avg !f64-vec) (step i64)
-                           (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qrow !f64-vec) (mom f64) (g2 !f64-vec)
-                           (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec) (info !i32-vec)
-                           (links !i32-vec) (cxyw !f64-vec) (acc3 !f64-vec) (rep !f64-vec) (g !f64-vec)
-                           (lo i64) (c i64) (lk i64) (p i64) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx= p (fx+ lo c))
-      (let* ((nf (i32-vec-ref info k)) (depth (fxshr lk 14)) (ex (f64- hx lx)) (ey (f64- hy ly))
-             (w (if (f64> ex ey) ex ey)) (o3 (fx* 3 k)))
-        (cond
-          ((f64= w 0.0)
-           (let* ((id0 (i32-vec-ref order lo)) (ax (f64-vec-ref yx id0)) (ay (f64-vec-ref yy id0)))
-             (quad-build-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 (fx+ k 1) nn order temp
-               (i32-vec-set info k (fx+ (fxshl 1 26) nf)) links
-               (f64-vec-set (f64-vec-set cxyw o3 ax) (fx+ o3 1) ay) acc3 rep g)))
-          ((fx= depth 0)
-           (quad-build-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 (fx+ k 1) nn order temp
-             (i32-vec-set info k (fx+ (fxshl 2 26) nf)) links cxyw acc3 rep g))
-          (t (quad-split-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 k nn order temp info links
-               (f64-vec-set (f64-vec-set (f64-vec-set cxyw o3 (f64/ sx (f64 c))) (fx+ o3 1) (f64/ sy (f64 c)))
-                            (fx+ o3 2) (f64* w w))
-               acc3 rep g lo c depth (fxand lk 16383) (f64* 0.5 (f64+ lx hx)) (f64* 0.5 (f64+ ly hy))))))
-      (let* ((id (i32-vec-ref order p)) (ax (f64-vec-ref yx id)) (ay (f64-vec-ref yy id)))
-        (quad-bounds-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 k nn order temp info links
-          cxyw acc3 rep g lo c lk (fx+ p 1) (if (f64< lx ax) lx ax) (if (f64< ly ay) ly ay)
-          (if (f64> hx ax) hx ax) (if (f64> hy ay) hy ay) (f64+ sx ax) (f64+ sy ay)))))
-
-  ;; Reusable-buffer split for n >= 6 quadtree construction during optimize.
-  (def- quad-split-reuse ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (avg !f64-vec) (step i64)
-                          (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qrow !f64-vec) (mom f64) (g2 !f64-vec)
-                          (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec) (info !i32-vec)
-                          (links !i32-vec) (cxyw !f64-vec) (acc3 !f64-vec) (rep !f64-vec) (g !f64-vec)
-                          (lo i64) (c i64) (depth i64) (after i64) (mx f64) (my f64))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((hi (fx+ lo c)) (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
-      (if (and (fx= m 1) (fx>= depth 2))
-        (let* ((b (fx* 2 (i32-vec-ref order (fx- hi 1)))) (no3 (fx* 3 nn)))
-          (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y b) (f64-vec-ref y (fx+ b 1)))
-            (quad-build-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 (fx+ k 1) (fx+ nn 1)
-              (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
-              (i32-vec-set (i32-vec-set info k (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
-              (i32-vec-set (i32-vec-set links k (fx+ (fxshl nn 14) after)) nn after)
-              (f64-vec-set (f64-vec-set cxyw no3 (f64/ bx (f64 c))) (fx+ no3 1) (f64/ by (f64 c))) acc3 rep g)))
-        (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
-               (e2 (fx+ e1 (quad-field counts 2)))
-               ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
-               ((o2 !i32-vec) (quad-copy t2 lo hi order)))
-          (quad-build-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 (fx+ k 1) (fx+ nn m) o2 t2
-            (kid-info counts 0 lo nn info)
-            (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links k (fx+ (fxshl nn 14) after)))
-            cxyw acc3 rep g)))))
-
-  ;; Reusable-buffer breadth-first quadtree builder for n >= 6 during optimize (zero per-step allocation).
-  (def- quad-build-reuse ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (avg !f64-vec) (step i64)
-                          (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qrow !f64-vec) (mom f64) (g2 !f64-vec)
-                          (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec) (info !i32-vec)
-                          (links !i32-vec) (cxyw !f64-vec) (acc3 !f64-vec) (rep !f64-vec) (g !f64-vec))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (if (fx= k nn)
-      (let (((pos !i32-vec) (quad-pos order 0 n temp)))
-        (quad-row-reuse plan y v a avg step record yx yy qrow mom g2 info links order pos cxyw
-          n theta2 0 0.0 acc3 rep g))
-      (let* ((nf (i32-vec-ref info k)) (lk (i32-vec-ref links k)) (lo (fxshr nf 13))
-             (id0 (i32-vec-ref order lo)) (ax (f64-vec-ref yx id0)) (ay (f64-vec-ref yy id0)))
-        (quad-bounds-reuse plan y v a avg step record yx yy qrow mom g2 n theta2 k nn order temp info links
-          cxyw acc3 rep g lo (fxand nf 8191) lk (fx+ lo 1) ax ay ax ay ax ay))))
-
   ;; Drives quad-walk-br across rows [i, n) for standalone manifold-tsne-gradient (shares quad-walk-br with optimize).
   (def- quad-row-cxyw ((info &i32-vec) (links &i32-vec) (order &i32-vec) (cxyw &f64-vec) (pos &i32-vec)
                        (y &f64-vec) (n i64) (theta2 f64) (i i64) (zs f64) (acc3 !f64-vec) (rep !f64-vec)
@@ -919,57 +803,45 @@
         (quad-row-cxyw info links order cxyw pos y n theta2 (fx+ i 1) (f64+ zs z0) a1
           (f64-vec-set (f64-vec-set rep b rx0) (fx+ b 1) ry0) g))))
 
-  ;; Splits node k at the midpoint. A set left in one quadrant repeats the same split down to the depth limit with
-  ;; alternating list order, so one chain node keeps both centers (the second on its leaf) instead of every level.
-  (def- quad-split ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec) (info !i32-vec)
-                    (links !i32-vec) (cx !f64-vec) (cy !f64-vec) (w2 !f64-vec) (g !f64-vec)
-                    (lo i64) (c i64) (depth i64) (after i64) (mx f64) (my f64)) -> !f64-vec
-    (let* ((hi (fx+ lo c)) (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
-      (if (and (fx= m 1) (fx>= depth 2))
-        (let* ((b (fx* 2 (i32-vec-ref order (fx- hi 1)))))
-          (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y b) (f64-vec-ref y (fx+ b 1)))
-            (quad-build y n theta2 (fx+ k 1) (fx+ nn 1)
-              (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
-              (i32-vec-set (i32-vec-set info k (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
-              (i32-vec-set (i32-vec-set links k (fx+ (fxshl nn 14) after)) nn after)
-              (f64-vec-set cx nn (f64/ bx (f64 c))) (f64-vec-set cy nn (f64/ by (f64 c))) w2 g)))
-        (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
-                (e2 (fx+ e1 (quad-field counts 2)))
-               ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
-               ((o2 !i32-vec) (quad-copy t2 lo hi order)))
-          (quad-build y n theta2 (fx+ k 1) (fx+ nn m) o2 t2 (kid-info counts 0 lo nn info)
-            (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links k (fx+ (fxshl nn 14) after)))
-            cx cy w2 g)))))
-
-  ;; Builds the Barnes-Hut arena breadth-first, classifying each pending node from its ordered segment exactly as
-  ;; the recursive builder did; info packs kind, start and count, links packs first child (or depth) and next node.
+  ;; Strictly self-tail-recursive Barnes-Hut arena builder for small n < 6 (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- quad-build ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec) (info !i32-vec)
                     (links !i32-vec) (cx !f64-vec) (cy !f64-vec) (w2 !f64-vec) (g !f64-vec)) -> !f64-vec
     (if (fx= k nn)
       (let (((pos !i32-vec) (quad-pos order 0 n temp)))
         (quad-row-fast (make-quadidx info links order) (make-quadgeo cx cy w2) pos y n theta2 0 0.0
           (f64-vec-make 3 0.0) (f64-vec-make (fx* 2 n) 0.0) g))
-      (let* ((nf (i32-vec-ref info k)) (lk (i32-vec-ref links k)) (lo (fxshr nf 13)) (b0 (fx* 2 (i32-vec-ref order lo)))
+      (let* ((nf (i32-vec-ref info k)) (lk (i32-vec-ref links k)) (lo (fxshr nf 13)) (c (fxand nf 8191))
+             (hi (fx+ lo c)) (b0 (fx* 2 (i32-vec-ref order lo)))
              (a (f64-vec-ref y b0)) (b (f64-vec-ref y (fx+ b0 1))))
-        (quad-bounds y n theta2 k nn order temp info links cx cy w2 g lo (fxand nf 8191) lk (fx+ lo 1) a b a b a b))))
-
-  ;; Classifies a scanned node: coincident samples (zero extent) become a mass leaf at the first sample, the depth
-  ;; limit a leaf, and anything else splits at the box midpoints.
-  (def- quad-node ((y &f64-vec) (n i64) (theta2 f64) (k i64) (nn i64) (order !i32-vec) (temp !i32-vec)
-                   (info !i32-vec) (links !i32-vec) (cx !f64-vec) (cy !f64-vec) (w2 !f64-vec) (g !f64-vec) (lo i64)
-                   (c i64) (lk i64) (lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64)) -> !f64-vec
-    (let* ((nf (i32-vec-ref info k)) (depth (fxshr lk 14)) (ex (f64- hx lx)) (ey (f64- hy ly))
-           (w (if (f64> ex ey) ex ey)))
-      (cond
-        ((f64= w 0.0)
-         (let* ((b0 (fx* 2 (i32-vec-ref order lo))) (a (f64-vec-ref y b0)) (b (f64-vec-ref y (fx+ b0 1))))
-           (quad-build y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 1 26) nf)) links
-             (f64-vec-set cx k a) (f64-vec-set cy k b) w2 g)))
-        ((fx= depth 0)
-         (quad-build y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 2 26) nf)) links cx cy w2 g))
-        (t (quad-split y n theta2 k nn order temp info links (f64-vec-set cx k (f64/ sx (f64 c)))
-             (f64-vec-set cy k (f64/ sy (f64 c))) (f64-vec-set w2 k (f64* w w)) g lo c depth (fxand lk 16383)
-             (f64* 0.5 (f64+ lx hx)) (f64* 0.5 (f64+ ly hy)))))))
+        (bind ((lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
+          (quad-bounds-scan y order (fx+ lo 1) hi a b a b a b)
+          (let* ((depth (fxshr lk 14)) (ex (f64- hx lx)) (ey (f64- hy ly)) (w (if (f64> ex ey) ex ey)))
+            (cond
+              ((f64= w 0.0)
+               (quad-build y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 1 26) nf)) links
+                 (f64-vec-set cx k a) (f64-vec-set cy k b) w2 g))
+              ((fx= depth 0)
+               (quad-build y n theta2 (fx+ k 1) nn order temp (i32-vec-set info k (fx+ (fxshl 2 26) nf)) links cx cy w2 g))
+              (t (let* ((after (fxand lk 16383)) (mx (f64* 0.5 (f64+ lx hx))) (my (f64* 0.5 (f64+ ly hy)))
+                        ((cx1 !f64-vec) (f64-vec-set cx k (f64/ sx (f64 c))))
+                        ((cy1 !f64-vec) (f64-vec-set cy k (f64/ sy (f64 c))))
+                        ((w21 !f64-vec) (f64-vec-set w2 k (f64* w w)))
+                        (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
+                   (if (and (fx= m 1) (fx>= depth 2))
+                     (let ((bl (fx* 2 (i32-vec-ref order (fx- hi 1)))))
+                       (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y bl) (f64-vec-ref y (fx+ bl 1)))
+                         (quad-build y n theta2 (fx+ k 1) (fx+ nn 1)
+                           (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
+                           (i32-vec-set (i32-vec-set info k (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
+                           (i32-vec-set (i32-vec-set links k (fx+ (fxshl nn 14) after)) nn after)
+                           (f64-vec-set cx1 nn (f64/ bx (f64 c))) (f64-vec-set cy1 nn (f64/ by (f64 c))) w21 g)))
+                     (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
+                            (e2 (fx+ e1 (quad-field counts 2)))
+                            ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
+                            ((o2 !i32-vec) (quad-copy t2 lo hi order)))
+                       (quad-build y n theta2 (fx+ k 1) (fx+ nn m) o2 t2 (kid-info counts 0 lo nn info)
+                         (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links k (fx+ (fxshl nn 14) after)))
+                         cx1 cy1 w21 g)))))))))))
 
   ;; Packs immutable i32 arena tables for compact Barnes-Hut traversal.
   (struct QuadIdx (info i32-vec) (links i32-vec) (order i32-vec))
@@ -977,21 +849,7 @@
   ;; Packs separate f64 cell geometry arrays (cx, cy, w2) for small n < 6 fallback.
   (struct QuadGeo (cx f64-vec) (cy f64-vec) (w2 f64-vec))
 
-  ;; Mutual tail-call leaf loop of quad-walk-fast; writes finished (z, rx, ry) into acc3 with zero f64 boxing.
-  (def- quad-leaf ((qi QuadIdx) (qg QuadGeo) (y &f64-vec) (sat i64) (p i64) (ea i64)
-                   (theta2 f64) (x f64) (v f64) (z f64) (rx f64) (ry f64) (acc3 !f64-vec)) -> !f64-vec
-    (let ((e (fxand ea 16383)))
-      (if (fx>= p e) (quad-walk-fast qi qg y sat (fxshr ea 14) theta2 x v z rx ry acc3)
-        (let ((id (i32-vec-ref (quadidx-order qi) p)))
-          (if (fx= id (fxshr sat 16))
-            (quad-leaf qi qg y sat (fx+ p 1) ea theta2 x v z rx ry acc3)
-            (let* ((b (fx* 2 id)) (dx (f64- x (f64-vec-ref y b))) (dy (f64- v (f64-vec-ref y (fx+ b 1))))
-                   (q (f64/ 1.0 (f64+ 1.0 (f64+ (f64* dx dx) (f64* dy dy))))))
-              (quad-leaf qi qg y sat (fx+ p 1) ea theta2 x v (f64+ z q)
-                (f64+ rx (f64* (f64* dx q) q)) (f64+ ry (f64* (f64* dy q) q)) acc3)))))))
-
-  ;; Compact 12-parameter Barnes-Hut traversal directly over (cx, cy, w2); zero calls, zero boxing, zero cxyw copy.
-  ;; Writes (z, rx, ry) directly into reused 3-lane acc3 upon exit (k == 16383).
+  ;; Strictly self-tail-recursive Barnes-Hut traversal over (cx, cy, w2) (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- quad-walk-fast ((qi QuadIdx) (qg QuadGeo) (y &f64-vec) (sat i64) (k i64)
                         (theta2 f64) (x f64) (v f64) (z f64) (rx f64) (ry f64) (acc3 !f64-vec)) -> !f64-vec
     (if (fx= k 16383) (f64-vec-set (f64-vec-set (f64-vec-set acc3 0 z) 1 rx) 2 ry)
@@ -1000,7 +858,9 @@
              (lk (i32-vec-ref (quadidx-links qi) k)) (after (fxand lk 16383)) (inside (and (fx<= lo at) (fx< at (fx+ lo c)))))
         (cond
           ((fx= kind 2)
-           (quad-leaf qi qg y sat lo (fx+ (fxshl after 14) (fx+ lo c)) theta2 x v z rx ry acc3))
+           (bind ((z2 f64) (x2 f64) (y2 f64))
+             (quad-leaf-acc (quadidx-order qi) y (fxshr sat 16) lo (fx+ lo c) x v z rx ry)
+             (quad-walk-fast qi qg y sat after theta2 x v z2 x2 y2 acc3)))
           ((and inside (not (fx= kind 1)))
            (quad-walk-fast qi qg y sat (fxshr lk 14) theta2 x v z rx ry acc3))
           (t (let* ((cx (quadgeo-cx qg)) (cy (quadgeo-cy qg)) (w2 (quadgeo-w2 qg))
@@ -1128,61 +988,134 @@
   (def- finite-lanes? ((v &f64-vec) (i i64)) -> bool
     (or (fx>= i (len v)) (and (f64= (f64- (f64-vec-ref v i) (f64-vec-ref v i)) 0.0) (finite-lanes? v (fx+ i 1)))))
 
-  ;; Takes one gained momentum step in place and recenters; threads all reusable workspace buffers across steps.
-  (def- advance ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (g !f64-vec) (avg !f64-vec) (step i64)
-                 (record !f64-vec) (mom f64) (yx !f64-vec) (yy !f64-vec) (qbuf !f64-vec) (g2 !f64-vec)
-                 (order !i32-vec) (temp !i32-vec) (info !i32-vec) (links !i32-vec) (cxyw !f64-vec)
-                 (acc3 !f64-vec) (rep !f64-vec))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((w (gradientplan-joint plan)) (n (joint-n w)) (d (joint-d w)) (sz (fx* n d))
-           ((a1 !f64-vec) (gain-lanes g v 0 sz a))
-           ((v1 !f64-vec) (speed-lanes g a1 (gradientplan-rate plan) mom 0 sz v))
-           ((y1 !f64-vec) (move-lanes v1 0 y))
-           ((c1 !f64-vec) (center-vector y1 n d 0 avg))
-           ((y2 !f64-vec) (recenter c1 0 y1)))
-      (if (finite-lanes? y2 0)
-        (optimize plan y2 v1 a1 g c1 step record yx yy qbuf g2 order temp info links cxyw acc3 rep)
-        (r/Err "manifold: unrepresentable t-SNE iterate"))))
+  ;; Inline gained momentum update + recentering step entering phase 0 of opt-go (keeps opt-go <= 150 LOC & O(1) stack).
+  (defmacro opt-advance-m (plan y v a g avg step record mom yx yy qbuf g2 order temp info links cxyw acc3 rep)
+    `(let* ((_w (gradientplan-joint ,plan)) (_n (joint-n _w)) (_d (joint-d _w)) (_sz (fx* _n _d))
+            ((_a1 !f64-vec) (gain-lanes ,g ,v 0 _sz ,a))
+            ((_v1 !f64-vec) (speed-lanes ,g _a1 (gradientplan-rate ,plan) ,mom 0 _sz ,v))
+            ((_y1 !f64-vec) (move-lanes _v1 0 ,y))
+            ((_c1 !f64-vec) (center-vector _y1 _n _d 0 ,avg))
+            ((_y2 !f64-vec) (recenter _c1 0 _y1)))
+       (if (finite-lanes? _y2 0)
+         (opt-go ,plan 0 0 0 0.0 0.0 _y2 _v1 _a1 ,g _c1 ,step ,record ,yx ,yy ,qbuf ,g2
+           ,order ,temp ,info ,links ,cxyw ,acc3 ,rep)
+         (r/Err "manifold: unrepresentable t-SNE iterate"))))
 
-  ;; Tracks exact unexaggerated KL at every state using BigP, unboxed log-ge1, unit-stride SoA g2 and reused quadtree.
+  ;; Unified strictly self-tail-recursive t-SNE optimizer (phase: 0=step, 1=bh-attract, 2=quad-build, 3=quad-row; O(1) stack).
+  (def- opt-go ((plan GradientPlan) (phase i64) (i i64) (nn i64) (acc f64) (mom f64)
+                (y !f64-vec) (v !f64-vec) (a !f64-vec) (g !f64-vec) (avg !f64-vec) (step i64)
+                (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qbuf !f64-vec) (g2 !f64-vec)
+                (order !i32-vec) (temp !i32-vec) (info !i32-vec) (links !i32-vec) (cxyw !f64-vec)
+                (acc3 !f64-vec) (rep !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((w (gradientplan-joint plan)) (bp (gradientplan-bp plan)) (n (joint-n w)) (d (joint-d w)) (sz (fx* n d))
+           (next (fx+ step 1)) (warm (fx< step (gradientplan-early plan))) (ex (if warm (gradientplan-ex plan) 1.0))
+           (theta (gradientplan-theta plan)) (theta2 (f64* theta theta)))
+      (cond
+        ((fx= phase 0)
+         (let ((bh (eq (gradientplan-method plan) 'barnes-hut)) (more (fx< next (len record))) (planar (fx= d 2)))
+           (if planar
+             (let* (((yx1 !f64-vec) (fill-y2-x y 0 n yx)) ((yy1 !f64-vec) (fill-y2-y y 0 n yy)))
+               (if bh
+                 (if more
+                   (opt-go plan 1 0 0 0.0 (if warm 0.5 0.8) y v a g avg step record yx1 yy1 qbuf (zero-lanes 0 sz g2)
+                     order temp info links cxyw acc3 rep)
+                   (let* (((qb1 !f64-vec) (norm2-simd yx1 yy1 n 0 0.0 qbuf))
+                          (kl (kl-value-big w bp y (f64* 2.0 (f64-vec-ref qb1 n)))))
+                     (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
+                       (r/Ok (cons y (f64-vec-set record step kl))))))
+                 (let* ((np (fx/ (fx* n (fx- n 1)) 2))
+                        ((qb1 !f64-vec) (fill-qbuf2 yx1 yy1 n 0 0 0.0 qbuf))
+                        (zz (f64* 2.0 (f64-vec-ref qb1 np))) (kl (kl-value-big w bp y zz)))
+                   (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
+                     (let (((rec !f64-vec) (f64-vec-set record step kl)))
+                       (if (not more) (r/Ok (cons y rec))
+                         (let* (((g2f !f64-vec) (grad2-fill-g2 (joint-p w) yx1 yy1 qb1 n (f64/ 1.0 zz) ex 0 0 (zero-lanes 0 sz g2)))
+                                ((g1 !f64-vec) (join-g2 g2f 0 n g)))
+                           (opt-advance-m plan y v a g1 avg next rec (if warm 0.5 0.8) yx1 yy1 qb1 g2f
+                             order temp info links cxyw acc3 rep))))))))
+             (let* ((zz (f64* 2.0 (pair-norm w y))) (kl (kl-value-big w bp y zz)))
+               (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
+                 (let (((rec !f64-vec) (f64-vec-set record step kl)))
+                   (if (not more) (r/Ok (cons y rec))
+                     (let (((g1 !f64-vec) (attraction-gradient w y (f64/ 1.0 zz) ex (zero-lanes 0 sz g))))
+                       (opt-advance-m plan y v a g1 avg next rec (if warm 0.5 0.8) yx yy qbuf g2
+                         order temp info links cxyw acc3 rep)))))))))
+        ((fx= phase 1)
+         (if (fx>= (fx+ i 1) n)
+           (let* ((zz (f64* 2.0 acc)) (kl (kl-value-big w bp y zz)))
+             (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
+               (let* (((rec !f64-vec) (f64-vec-set record step kl))
+                      ((o1 !f64-vec) (join-g2 g2 0 n g)))
+                 (if (fx>= n 6)
+                   (opt-go plan 2 0 1 0.0 mom y v a o1 avg next rec yx yy qbuf g2
+                     (quad-iota 0 order) temp (i32-vec-set info 0 n)
+                     (i32-vec-set links 0 (fx+ (fxshl 32 14) 16383)) cxyw acc3 rep)
+                   (let (((g1 !f64-vec) (bh-repulse y n theta o1)))
+                     (opt-advance-m plan y v a g1 avg next rec mom yx yy qbuf g2
+                       order temp info links cxyw acc3 rep))))))
+           (let* ((j0 (fx+ i 1)) (xa (f64-vec-ref yx i)) (ya (f64-vec-ref yy i))
+                  ((q1 !f64-vec) (fill-qrow yx yy xa ya j0 n qbuf))
+                  ((g1 !f64-vec) (bh-row-acc (joint-p w) yx yy q1 (fx* i n) i xa ya ex j0 n
+                                   (f64-vec-ref g2 i) (f64-vec-ref g2 (fx+ n i)) acc g2)))
+             (opt-go plan 1 (fx+ i 1) 0 (f64-vec-ref g1 (fx* 2 n)) mom y v a g avg step record yx yy q1 g1
+               order temp info links cxyw acc3 rep))))
+        ((fx= phase 2)
+         (if (fx= i nn)
+           (let (((pos !i32-vec) (quad-pos order 0 n temp)))
+             (opt-go plan 3 0 0 0.0 mom y v a g avg step record yx yy qbuf g2
+               order pos info links cxyw acc3 rep))
+           (let* ((nf (i32-vec-ref info i)) (lk (i32-vec-ref links i)) (lo (fxshr nf 13)) (c (fxand nf 8191))
+                  (hi (fx+ lo c)) (id0 (i32-vec-ref order lo)) (ax (f64-vec-ref yx id0)) (ay (f64-vec-ref yy id0)))
+             (bind ((lx f64) (ly f64) (hx f64) (hy f64) (sx f64) (sy f64))
+               (quad-bounds-soa yx yy order (fx+ lo 1) hi ax ay ax ay ax ay)
+               (let* ((depth (fxshr lk 14)) (ex0 (f64- hx lx)) (ey0 (f64- hy ly))
+                      (ww (if (f64> ex0 ey0) ex0 ey0)) (o3 (fx* 3 i)))
+                 (cond
+                   ((f64= ww 0.0)
+                    (opt-go plan 2 (fx+ i 1) nn 0.0 mom y v a g avg step record yx yy qbuf g2 order temp
+                      (i32-vec-set info i (fx+ (fxshl 1 26) nf)) links
+                      (f64-vec-set (f64-vec-set cxyw o3 ax) (fx+ o3 1) ay) acc3 rep))
+                   ((fx= depth 0)
+                    (opt-go plan 2 (fx+ i 1) nn 0.0 mom y v a g avg step record yx yy qbuf g2 order temp
+                      (i32-vec-set info i (fx+ (fxshl 2 26) nf)) links cxyw acc3 rep))
+                   (t (let* ((after (fxand lk 16383)) (mx (f64* 0.5 (f64+ lx hx))) (my (f64* 0.5 (f64+ ly hy)))
+                             ((c1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set cxyw o3 (f64/ sx (f64 c)))
+                                              (fx+ o3 1) (f64/ sy (f64 c))) (fx+ o3 2) (f64* ww ww)))
+                             (counts (quad-count y order lo hi mx my 0)) (m (quad-kids counts 0 0)))
+                        (if (and (fx= m 1) (fx>= depth 2))
+                          (let* ((bl (fx* 2 (i32-vec-ref order (fx- hi 1)))) (no3 (fx* 3 nn)))
+                            (bind ((bx f64) (by f64)) (quad-rsum y order (fx- hi 2) lo (f64-vec-ref y bl) (f64-vec-ref y (fx+ bl 1)))
+                              (opt-go plan 2 (fx+ i 1) (fx+ nn 1) 0.0 mom y v a g avg step record yx yy qbuf g2
+                                (if (fx= (fxand depth 1) 1) (quad-reverse lo (fx- hi 1) order) order) temp
+                                (i32-vec-set (i32-vec-set info i (fx+ (fxshl 3 26) (fx+ (fxshl lo 13) c))) nn (fx+ (fxshl lo 13) c))
+                                (i32-vec-set (i32-vec-set links i (fx+ (fxshl nn 14) after)) nn after)
+                                (f64-vec-set (f64-vec-set c1 no3 (f64/ bx (f64 c))) (fx+ no3 1) (f64/ by (f64 c))) acc3 rep)))
+                          (let* ((e0 (fx+ lo (quad-field counts 0))) (e1 (fx+ e0 (quad-field counts 1)))
+                                 (e2 (fx+ e1 (quad-field counts 2)))
+                                 ((t2 !i32-vec) (quad-fill y order lo hi mx my e0 e1 e2 hi temp))
+                                 ((o2 !i32-vec) (quad-copy t2 lo hi order)))
+                            (opt-go plan 2 (fx+ i 1) (fx+ nn m) 0.0 mom y v a g avg step record yx yy qbuf g2 o2 t2
+                              (kid-info counts 0 lo nn info)
+                              (kid-links (fx- depth 1) nn (fx+ nn (fx- m 1)) after (i32-vec-set links i (fx+ (fxshl nn 14) after)))
+                              c1 acc3 rep)))))))))))
+        (t
+         (if (fx>= i n)
+           (let (((g1 !f64-vec) (bh-combine rep (f64/ 4.0 acc) 0 (fx* 2 n) g)))
+             (opt-advance-m plan y v a g1 avg step record mom yx yy qbuf g2
+               order temp info links cxyw acc3 rep))
+           (let* ((b (fx* 2 i))
+                  ((a1 !f64-vec) (quad-walk-br info links order cxyw y (fx+ (fxshl i 16) (i32-vec-ref temp i)) 0 theta2
+                                   (f64-vec-ref yx i) (f64-vec-ref yy i) 0.0 0.0 0.0 acc3))
+                  (z0 (f64-vec-ref a1 0)) (rx0 (f64-vec-ref a1 1)) (ry0 (f64-vec-ref a1 2)))
+             (opt-go plan 3 (fx+ i 1) 0 (f64+ acc z0) mom y v a g avg step record yx yy qbuf g2
+               order temp info links cxyw a1 (f64-vec-set (f64-vec-set rep b rx0) (fx+ b 1) ry0))))))))
+
+  ;; Entry wrapper launching the O(1)-stack t-SNE optimizer.
   (def- optimize ((plan GradientPlan) (y !f64-vec) (v !f64-vec) (a !f64-vec) (g !f64-vec) (avg !f64-vec) (step i64)
                   (record !f64-vec) (yx !f64-vec) (yy !f64-vec) (qbuf !f64-vec) (g2 !f64-vec)
                   (order !i32-vec) (temp !i32-vec) (info !i32-vec) (links !i32-vec) (cxyw !f64-vec)
-                  (acc3 !f64-vec) (rep !f64-vec))
-      -> (r/Result (pair f64-vec f64-vec) str)
-    (let* ((w (gradientplan-joint plan)) (bp (gradientplan-bp plan)) (n (joint-n w)) (d (joint-d w)) (sz (fx* n d))
-           (next (fx+ step 1)) (warm (fx< step (gradientplan-early plan))) (ex (if warm (gradientplan-ex plan) 1.0))
-           (bh (eq (gradientplan-method plan) 'barnes-hut)) (more (fx< next (len record))) (planar (fx= d 2)))
-      (if planar
-        (let* (((yx1 !f64-vec) (fill-y2-x y 0 n yx))
-               ((yy1 !f64-vec) (fill-y2-y y 0 n yy)))
-          (if bh
-            (if more
-              (bh-attract-go plan y v a avg step record yx1 yy1 qbuf order temp info links cxyw acc3 rep
-                ex warm 0 0.0 (zero-lanes 0 sz g2) g)
-              (let* (((qb1 !f64-vec) (norm2-simd yx1 yy1 n 0 0.0 qbuf))
-                     (zz (f64* 2.0 (f64-vec-ref qb1 n)))
-                     (kl (kl-value-big w bp y zz)))
-                (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
-                  (r/Ok (cons y (f64-vec-set record step kl))))))
-            (let* ((np (fx/ (fx* n (fx- n 1)) 2))
-                   ((qb1 !f64-vec) (fill-qbuf2 yx1 yy1 n 0 0 0.0 qbuf))
-                   (zz (f64* 2.0 (f64-vec-ref qb1 np)))
-                   (kl (kl-value-big w bp y zz)))
-              (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
-                (let (((rec !f64-vec) (f64-vec-set record step kl)))
-                  (if (not more) (r/Ok (cons y rec))
-                    (let* (((g2f !f64-vec) (grad2-fill-g2 (joint-p w) yx1 yy1 qb1 n (f64/ 1.0 zz) ex 0 0 (zero-lanes 0 sz g2)))
-                           ((g1 !f64-vec) (join-g2 g2f 0 n g)))
-                      (advance plan y v a g1 avg next rec (if warm 0.5 0.8) yx1 yy1 qb1 g2f
-                        order temp info links cxyw acc3 rep))))))))
-        (let* ((zz (f64* 2.0 (pair-norm w y))) (kl (kl-value-big w bp y zz)))
-          (if (not (num/finite? kl)) (r/Err "manifold: unrepresentable t-SNE iterate")
-            (let (((rec !f64-vec) (f64-vec-set record step kl)))
-              (if (not more) (r/Ok (cons y rec))
-                (let (((g1 !f64-vec) (attraction-gradient w y (f64/ 1.0 zz) ex (zero-lanes 0 sz g))))
-                  (advance plan y v a g1 avg next rec (if warm 0.5 0.8) yx yy qbuf g2
-                    order temp info links cxyw acc3 rep)))))))))
+                  (acc3 !f64-vec) (rep !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (opt-go plan 0 0 0 0.0 0.0 y v a g avg step record yx yy qbuf g2 order temp info links cxyw acc3 rep))
 
   ;; Runs a fixed number of t-SNE updates; returns (row-major embedding . exact KL history).
   (def (manifold-tsne a) ((x f64-vec) (n int) (d int) (out int) (perplexity f64) (steps int) (seed int)
@@ -1314,28 +1247,30 @@
                (w (f64/ (f64* 2.0 (fuzzyplan-b p)) (f64* (f64+ 0.001 sq) (f64+ 1.0 u)))))
           (f64-vec-set (f64-vec-set y a (f64+ x (clipped (f64* w dx) rate))) c (f64+ v (clipped (f64* w dy) rate)))))))
 
-  ;; Advances the epoch after updating every scheduled edge and its negative samples.
-  (def- epoch-edges ((p FuzzyPlan) (todo (list FuzzyEdge)) (step i64) (rate f64) (state i64) (y !f64-vec)) -> f64-vec
-    (if (null todo) (epochs p (fx+ step 1) state y)
-      (let* ((e (car todo)) (period (fuzzyedge-period e))
-             (a (f64->int (f64/ (f64 step) period))) (b (f64->int (f64/ (f64 (fx- step 1)) period))))
-        (if (fx> a b)
-          (negatives p (cdr todo) step rate state (fuzzyedge-from e) 5
-            (attract p y (fuzzyedge-from e) (fuzzyedge-to e) rate))
-          (epoch-edges p (cdr todo) step rate state y)))))
-
-  ;; Samples five vertices per positive edge using a deterministic Park-Miller stream.
-  (def- negatives ((p FuzzyPlan) (edges (list FuzzyEdge)) (step i64) (rate f64) (state i64)
-                   (source i64) (left i64) (y !f64-vec)) -> f64-vec
-    (if (fx= left 0) (epoch-edges p edges step rate state y)
-      (let* ((s (rng state)) (j (fxmod s (fuzzyplan-n p))))
-        (negatives p edges step rate s source (fx- left 1) (if (fx= source j) y (repel p y source j rate))))))
+  ;; Unified strictly self-tail-recursive UMAP epoch + edge + negative-sampling loop (O(1) Wasm32 stack).
+  (def- umap-epochs-go ((p FuzzyPlan) (todo (list FuzzyEdge)) (step i64) (rate f64) (state i64)
+                        (source i64) (left i64) (y !f64-vec)) -> f64-vec
+    (cond
+      ((fx> left 0)
+       (let* ((s (rng state)) (j (fxmod s (fuzzyplan-n p))))
+         (umap-epochs-go p todo step rate s source (fx- left 1) (if (fx= source j) y (repel p y source j rate)))))
+      ((null todo)
+       (let ((ns (fx+ step 1)))
+         (if (fx> ns (fuzzyplan-steps p)) y
+           (umap-epochs-go p (fuzzyplan-edges p) ns
+             (f64- 1.0 (f64/ (f64 (fx- ns 1)) (f64 (fuzzyplan-steps p)))) state 0 0 y))))
+      (t (let* ((e (car todo)) (period (fuzzyedge-period e))
+                (a (f64->int (f64/ (f64 step) period))) (b (f64->int (f64/ (f64 (fx- step 1)) period))))
+           (if (fx> a b)
+             (umap-epochs-go p (cdr todo) step rate state (fuzzyedge-from e) 5
+               (attract p y (fuzzyedge-from e) (fuzzyedge-to e) rate))
+             (umap-epochs-go p (cdr todo) step rate state 0 0 y))))))
 
   ;; Uses a linear learning-rate decay over a fixed epoch count.
   (def- epochs ((p FuzzyPlan) (step i64) (state i64) (y !f64-vec)) -> f64-vec
     (if (fx> step (fuzzyplan-steps p)) y
-      (epoch-edges p (fuzzyplan-edges p) step
-        (f64- 1.0 (f64/ (f64 (fx- step 1)) (f64 (fuzzyplan-steps p)))) state y)))
+      (umap-epochs-go p (fuzzyplan-edges p) step
+        (f64- 1.0 (f64/ (f64 (fx- step 1)) (f64 (fuzzyplan-steps p)))) state 0 0 y)))
 
   ;; Rescales Laplacian coordinates and breaks exact coincidences with seeded noise.
   (def- jitter ((x f64-vec) (s f64) (state i64) (i i64) (out !f64-vec)) -> !f64-vec
