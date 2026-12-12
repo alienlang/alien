@@ -84,5 +84,14 @@
   "timing_method": "wait4 + in-process best kernel",
   "uptime_end": "23:30:50 up 2 days, 12:23,  0 users,  load average: 18.43, 20.35, 20.78",
   "uptime_start": "23:30:21 up 2 days, 12:23,  0 users,  load average: 18.40, 20.55, 20.86",
-  "workload": "3-node-raft-commit-100k"
+  "workload": "3-node-raft-commit-100k",
+  "tool_versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
+  },
+  "c_asan_ubsan_lsan": "pass"
 }
