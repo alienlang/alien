@@ -20,6 +20,9 @@
 (import os_net_tcp_srv_access :as sa)
 (import os_net_tcp_srv :as srv)
 (import os_net_http1_codec :as h1c)
+(import os_net_ws_codec :as wsc)
+(import os_net_l2l3 :as l2)
+(import os_net_timed :as tm)
 (import os_net_dns :as ndns)
 (import os_net_dns_sec :as dsec)
 (import browser.net_tab :as nt)
@@ -661,6 +664,45 @@
          "R419-6/7: DoT buffer cap, TCP u32 peer-isn wrap, clock-jump invalidation, epoch saturation & TW ledger safety"
          ok)))
 
+;; Verify 61-bit overflow seals across QUIC PTO/CC/replay, WS quota cost, L2/L3 clock & checksum,
+;; timed-ceil-div, plus O(1)-stack HPACK & HTTP/1.1 span-parser cold special-header paths.
+(def- test-net-61bit-and-stack-regress ((ok bool)) -> bool (!io)
+  (let* ((mx 1152921504606846975)
+         (pto-shl (reasm/os-net-quic-compute-pto-from-rtt 300000000000000000 0 2 300000000000000000))
+         (pto-var (reasm/os-net-quic-compute-pto-from-rtt 0 500000000000000000 0 500000000000000000))
+         (cc-hi (reasm/os-net-quic-cc-ack-fields 14720 1000 10000 300000000000000000 300000000000000000 100 1000000000000000 10 60000))
+         (rep-neg (reasm/os-net-quic-replay-mark-fields 10 1 0 -5))
+         (ws-m (wsc/os-net-ws-encoded-msg-cost mx))
+         (ws-c (wsc/os-net-ws-encoded-close-cost mx))
+         (disc-wrap (l2/l2l3-clock-discontinuity-p -500000000000000000 700000000000000000))
+         (cs-oob1 (l2/l2l3-inet-checksum "abcd" -1 2))
+         (cs-oob2 (l2/l2l3-inet-checksum "abcd" mx 2))
+         (cs-udp-oob (l2/l2l3-udp-checksum "" "" "abcd" 0 4 nil))
+         (tc-max (tm/timed-ceil-div mx 1000000))
+         (tc-z (tm/timed-ceil-div 5 0))
+         (tf-z (tm/timed-floor-div 5 0))
+         ;; HTTP/1.1 span parser with 64 Connection: close special headers (exercises flattened cold path).
+         (conn-hdrs (build-conn-hdrs 64 (strbuf-push-str! (strbuf-new 1536) "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")))
+         (raw-h1 (cat conn-hdrs "\r\n"))
+         (sp (h1c/os-net-http1-codec-parse-spans! raw-h1 (i64-vec-make 520 0))))
+    (chk (and (fx= pto-shl 300000000000000000)
+              (fx= pto-var 500000000000000000)
+              (fx> (at cc-hi 0) 0) (fx> (at cc-hi 2) 0) (fx> (at cc-hi 3) 0)
+              (fx= (at rep-neg 0) 10)
+              (fx= ws-m mx) (fx= ws-c mx)
+              disc-wrap
+              (fx= cs-oob1 65535) (fx= cs-oob2 65535) (fx= cs-udp-oob 65535)
+              (fx= tc-max 1152921504607) (fx= tc-z 0) (fx= tf-z 0)
+              (fx= (i64-vec-ref sp 0) 200) (fx= (i64-vec-ref sp 1) 65))
+         "net-61bit-and-stack: QUIC PTO/CC/replay, WS cost, L2/L3 clock/csum, timed div & H1 cold span O(1)-stack"
+         ok)))
+
+;; Append k "Connection: close\r\n" lines into sb.
+(def- build-conn-hdrs ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (build-conn-hdrs (fx- k 1) (strbuf-push-str! sb "Connection: close\r\n"))))
+
 ;; Entrypoint running all Track M1 adversarial security & fuzz checks.
 (def xa-cli-main () -> i64 (!io)
   (let* ((ok t)
@@ -670,7 +712,8 @@
          (ok (test-s5-tcp-srv-cookie-rotation ok))
          (ok (test-adversarial-fuzz ok))
          (ok (test-r419-quic-reasm-and-fsm ok))
-         (ok (test-r419-tcp-cookie-and-dot ok)))
+         (ok (test-r419-tcp-cookie-and-dot ok))
+         (ok (test-net-61bit-and-stack-regress ok)))
     (if ok
       (progn (print "[PASS] run_os_net_fuzz_security_test: S1-S5 & adversarial fuzz checks passed") 0)
       1)))

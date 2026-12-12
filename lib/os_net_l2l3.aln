@@ -454,9 +454,12 @@
       sum
       (csum-fold (fx+ (fxand sum 65535) (fxshr sum 16)))))
 
-  ;; Compute the 16-bit RFC 1071 ones'-complement checksum over s[off..off+n).
+  ;; Compute the 16-bit RFC 1071 ones'-complement checksum over s[off..off+n) (65535 on OOB bounds).
   (def l2l3-inet-checksum ((s str) (off i64) (n i64)) -> i64
-    (fxxor (csum-fold (csum-add-loop s off (fx+ off n) 0)) 65535))
+    (let ((slen (len s)))
+      (if (or (fx< off 0) (fx< n 0) (fx> off slen) (fx> n (fx- slen off)))
+        65535
+        (fxxor (csum-fold (csum-add-loop s off (fx+ off n) 0)) 65535))))
 
   ;; Compute the 16-bit RFC 1071 checksum of a 20-byte IPv4 header at buf[off..off+20).
   (def l2l3-ipv4-header-checksum ((buf str) (off i64)) -> i64
@@ -466,12 +469,16 @@
   ;; When for-tx is true, a computed 0 is mapped to 0xffff per RFC 768 and Section 6.6.
   (def l2l3-udp-checksum ((src-ip str) (dst-ip str) (udp-buf str) (off i64) (udp-len i64)
                           (for-tx bool)) -> i64
-    (let* ((s0 (csum-add-loop src-ip 0 4 0))
-           (s1 (csum-add-loop dst-ip 0 4 s0))
-           (s2 (fx+ (fx+ s1 (IPV4-PROTO-UDP)) udp-len))
-           (s3 (csum-add-loop udp-buf off (fx+ off udp-len) s2))
-           (c (fxxor (csum-fold s3) 65535)))
-      (if (and for-tx (fx= c 0)) 65535 c)))
+    (let ((ulen (len udp-buf)))
+      (if (or (fx< (len src-ip) 4) (fx< (len dst-ip) 4)
+              (fx< off 0) (fx< udp-len 0) (fx> off ulen) (fx> udp-len (fx- ulen off)))
+        65535
+        (let* ((s0 (csum-add-loop src-ip 0 4 0))
+               (s1 (csum-add-loop dst-ip 0 4 s0))
+               (s2 (fx+ (fx+ s1 (IPV4-PROTO-UDP)) udp-len))
+               (s3 (csum-add-loop udp-buf off (fx+ off udp-len) s2))
+               (c (fxxor (csum-fold s3) 65535)))
+          (if (and for-tx (fx= c 0)) 65535 c)))))
 
   ;; Compute the 16-bit RFC 1071 checksum of an ICMPv4 message at buf[off..off+n).
   (def l2l3-icmp-checksum ((buf str) (off i64) (n i64)) -> i64
@@ -481,9 +488,12 @@
   ;; 3. Clock Discontinuity, T1 Wrap-Safe Timer & Pure Rate Window (Section 6.6)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff advancing from last-ms to now-ms is a clock discontinuity (> 2^30 ms or backwards).
+  ;; True iff advancing from last-ms to now-ms is a clock discontinuity (> 2^30 ms, backwards, or 61-bit wrap).
   (def l2l3-clock-discontinuity-p ((last-ms i64) (now-ms i64)) -> bool
-    (or (fx< now-ms last-ms) (fx> (fx- now-ms last-ms) (CLOCK-DISCONT-MS))))
+    (if (fx< now-ms last-ms)
+      t
+      (let ((dt (fx- now-ms last-ms)))
+        (or (fx< dt 0) (fx> dt (CLOCK-DISCONT-MS))))))
 
   ;; Truncate a 64-bit boot-relative millisecond timestamp to an unsigned 32-bit T1 delta.
   (def l2l3-t1-time32 ((ms i64)) -> i64
@@ -497,8 +507,9 @@
   (def- rate-window-prune ((evs (list i64)) (now-ms i64) (acc (list i64))) -> (list i64)
     (if (null evs)
       (reverse acc)
-      (let ((ts (car evs)))
-        (if (and (fx<= ts now-ms) (fx< (fx- now-ms ts) 1000))
+      (let* ((ts (car evs))
+             (dt (fx- now-ms ts)))
+        (if (and (fx<= ts now-ms) (fx>= dt 0) (fx< dt 1000))
           (rate-window-prune (cdr evs) now-ms (cons ts acc))
           (rate-window-prune (cdr evs) now-ms acc)))))
 
