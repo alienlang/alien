@@ -229,6 +229,37 @@
       ((r/Ok out) (fx= (len (st/qstabcircuitresult-outcomes out)) 5000))
       ((r/Err _) nil))))
 
+;; Verifies qdm-fidelity/qdm-entropy/qdm-eigenvalues reject forged non-Hermitian, non-unit-trace, and non-PSD
+;; density matrices, qdm-hermiticity-err rejects +Inf overflow, and hermitian-eig scales 1e200/5e307/1e-200 cleanly.
+(def- check-dm-physical-and-scale ((lim sv/QuantumLimits)) -> bool
+  (let* ((d-mix (must (dm/qdm-maximally-mixed 1 lim)))
+         (d-zero (must (dm/qdm-zero 1 lim)))
+         (d-neg (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 2.0 0.0 0.0 -1.0)) (f64-vec-make 4 0.0) lim))
+         (d-nonh (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 0.5 0.5 0.0 0.5)) (f64-vec-make 4 0.0) lim))
+         (d-tr4 (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 2.0 0.0 0.0 2.0)) (f64-vec-make 4 0.0) lim))
+         (d-ah-ovf (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 0.5 1.0e308 -1.0e308 0.5)) (f64-vec-make 4 0.0) lim))
+         (d-big (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 1.0e200 1.0e200 1.0e200 1.0e200)) (f64-vec-make 4 0.0) lim))
+         (d-max (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 5.0e307 5.0e307 5.0e307 5.0e307)) (f64-vec-make 4 0.0) lim))
+         (d-sub (vec '__struct_quantum_dm/densitymatrix 1 (f64-vec-from-list (list 1.0e-200 1.0e-200 1.0e-200 1.0e-200)) (f64-vec-make 4 0.0) lim))
+         (ev-big (must (dm/qdm-eigenvalues d-big)))
+         (ev-max (must (dm/qdm-eigenvalues d-max)))
+         (ev-sub (must (dm/qdm-eigenvalues d-sub))))
+    (and (err? (dm/qdm-fidelity d-mix d-neg))
+         (err? (dm/qdm-fidelity d-zero d-neg))
+         (err? (dm/qdm-fidelity d-nonh d-mix))
+         (err? (dm/qdm-fidelity d-mix d-nonh))
+         (err? (dm/qdm-fidelity d-tr4 d-tr4))
+         (err? (dm/qdm-entropy d-nonh))
+         (err? (dm/qdm-entropy d-tr4))
+         (err? (dm/qdm-eigenvalues d-nonh))
+         (err? (dm/qdm-hermiticity-err d-ah-ovf))
+         (f64< (sv/q-f64-abs (f64-vec-ref ev-big 0)) 1.0e185)
+         (f64< (sv/q-f64-abs (f64- (f64-vec-ref ev-big 1) 2.0e200)) 1.0e186)
+         (f64< (sv/q-f64-abs (f64-vec-ref ev-max 0)) 1.0e293)
+         (f64< (sv/q-f64-abs (f64- (f64-vec-ref ev-max 1) 1.0e308)) 1.0e294)
+         (f64< (sv/q-f64-abs (f64-vec-ref ev-sub 0)) 1.0e-215)
+         (f64< (sv/q-f64-abs (f64- (f64-vec-ref ev-sub 1) 2.0e-200)) 1.0e-214))))
+
 ;; Entry helper running forged-struct checks plus n-trials randomized hostile/wide-int trials.
 (def- run-edge ((n-trials i64)) -> str
   (let* ((lim (sv/quantum-default-limits))
@@ -239,6 +270,7 @@
     (cond
       ((not (check-forged-structs s0 d0 t0 lim)) "QUANTUM_EDGE_FAIL forged-structs")
       ((not (check-qstab-wasm-stack lim)) "QUANTUM_EDGE_FAIL qstab-wasm-stack")
+      ((not (check-dm-physical-and-scale lim)) "QUANTUM_EDGE_FAIL dm-physical-and-scale")
       (t (fuzz-loop s0 d0 t0 lim tight 0 n-trials 20261206)))))
 
 ;; Quick 3,000-trial smoke entrypoint for AArch64 QEMU verification.
