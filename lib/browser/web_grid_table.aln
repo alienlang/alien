@@ -265,19 +265,20 @@
       acc
       (sum-prefix-gap ws0 (fx+ i 1) end gap (fx+ acc (fx+ (at ws0 i) gap)))))
 
-  ;; Starting X offset for column `c` in `col-ws`.
+  ;; Starting X offset for column `c` in `col-ws` (clamps negative c to 0).
   (def grid-span-x ((col-ws (vec i64)) (c i64) (gap i64)) -> i64
-    (sum-prefix-gap col-ws 0 c gap 0))
+    (sum-prefix-gap col-ws 0 (ws/imax 0 c) gap 0))
 
-  ;; Total pixel width spanned by `span` columns starting at column `c` in `col-ws`.
+  ;; Total pixel width spanned by `span` columns starting at column `c` in `col-ws` (no trailing gap past last column).
   (def- sum-span-go ((ws0 (vec i64)) (i i64) (rem i64) (gap i64) (acc i64)) -> i64
     (if (or (fx<= rem 0) (fx>= i (len ws0)))
       acc
-      (sum-span-go ws0 (fx+ i 1) (fx- rem 1) gap (fx+ acc (fx+ (at ws0 i) (if (fx> rem 1) gap 0))))))
+      (let ((add-gap (if (and (fx> rem 1) (fx< (fx+ i 1) (len ws0))) gap 0)))
+        (sum-span-go ws0 (fx+ i 1) (fx- rem 1) gap (fx+ acc (fx+ (at ws0 i) add-gap))))))
 
-  ;; Pixel width for a grid item at column `c` spanning `span` columns.
+  ;; Pixel width for a grid item at column `c` spanning `span` columns (clamps negative c to 0).
   (def grid-span-w ((col-ws (vec i64)) (c i64) (span i64) (gap i64)) -> i64
-    (ws/imax 1 (sum-span-go col-ws c (ws/imax 1 span) gap 0)))
+    (ws/imax 1 (sum-span-go col-ws (ws/imax 0 c) (ws/imax 1 span) gap 0)))
 
   ;; --- Real HTML `<table>` auto-column sizing + `colspan`/`rowspan` (capped 1..32) ---
 

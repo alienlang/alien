@@ -372,15 +372,23 @@
   (def- int-truncated-p ((s str) (off i64) (n i64)) -> bool
     (int-truncated-bounded-p s off n (qint-max)))
 
-  ;; True when a string literal starting at off is truncated and its declared length fits in max-len.
+  ;; Maximum wire bytes for a string literal of at most max-len decoded bytes.
+  ;; When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+  (def- str-wire-max ((s str) (off i64) (n i64) (max-len i64)) -> i64
+    (if (and (fx>= off 0) (fx< off (len s)) (not (fx= (fxand (byte s off) (fxshl 1 n)) 0)))
+      (fx/ (fx+ (fx* max-len 30) 7) 8)
+      max-len))
+
+  ;; True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
   (def- str-truncated-p ((s str) (off i64) (n i64) (max-len i64)) -> bool
     (cond
       ((fx< max-len 0) nil)
       ((fx>= off (len s)) t)
       (t
-       (let ((r (qpack-decode-int s off n)))
-         (if (null r) (int-truncated-bounded-p s off n max-len)
-           (and (fx>= (car r) 0) (fx<= (car r) max-len) (fx> (car r) (fx- (len s) (cdr r)))))))))
+       (let* ((wmax (str-wire-max s off n max-len))
+              (r (qpack-decode-int s off n)))
+         (if (null r) (int-truncated-bounded-p s off n wmax)
+           (and (fx>= (car r) 0) (fx<= (car r) wmax) (fx> (car r) (fx- (len s) (cdr r)))))))))
 
   ;; Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
   (def- enc-ref-name ((tbl QpackTable) (is-st bool) (idx i64)) -> (? str)
@@ -390,19 +398,20 @@
         (if (null e) nil (qpackentry-name e)))))
 
   ;; Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-  ;; 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+  ;; 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
   (def- str-need-bytes ((s str) (off i64) (n i64) (max-len i64) (tail i64)) -> i64
     (let ((slen (len s)))
       (cond
         ((fx< max-len 0) -1)
         ((fx>= off slen) (fx+ off (fx+ 1 tail)))
         (t
-         (let ((r (qpack-decode-int s off n)))
+         (let* ((wmax (str-wire-max s off n max-len))
+                (r (qpack-decode-int s off n)))
            (if (null r)
-             (if (int-truncated-bounded-p s off n max-len) (fx+ slen 1) -1)
+             (if (int-truncated-bounded-p s off n wmax) (fx+ slen 1) -1)
              (let ((dlen (car r))
                    (start (cdr r)))
-               (if (or (fx< dlen 0) (fx> dlen max-len))
+               (if (or (fx< dlen 0) (fx> dlen wmax))
                  -1
                  (let ((need (fx+ (fx+ start dlen) tail)))
                    (if (fx> need slen) need 0))))))))))
@@ -563,7 +572,8 @@
            (let ((r (qpack-decode-int buf off 6)))
              (cond
                ((null r) (if (int-truncated-p buf off 6) (make-qpackstreamres tbl (sub buf off (len buf)) 0) (make-qpackstreamres tbl "" 514)))
-               ((or (fx<= (car r) 0) (fx> (fx+ (qpacktable-known-received tbl) (car r)) (qpacktable-insert-count tbl)))
+               ((or (fx<= (car r) 0)
+                    (fx> (car r) (fx- (qpacktable-insert-count tbl) (qpacktable-known-received tbl))))
                 (make-qpackstreamres tbl "" 514))
                (t (dec-stream-loop
                     (qpacktable-with-known-received tbl (fx+ (qpacktable-known-received tbl) (car r)))

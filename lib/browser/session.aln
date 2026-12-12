@@ -236,17 +236,19 @@
                      (res/Err "ERR_SEC_AUDIT: Legacy HTML lowered doc failed audit")
                      (commit-loaded-doc sess (u/safeurl-canonical su) (u/safeurl-origin su) doc rep t))))))))))))
 
-  ;; Find link target URL for a node-id inside the laid-out LayoutBox tree.
-  (def- find-link-url ((bx lay/LayoutBox) (target-nid i64)) -> str
-    (if (= (lay/layoutbox-node-id bx) target-nid)
-      (lay/layoutbox-link-url bx)
-      (find-link-children (lay/layoutbox-children bx) target-nid)))
-
-  (def- find-link-children ((cs (list lay/LayoutBox)) (target-nid i64)) -> str
-    (if (null cs)
+  ;; O(1)-stack iterative pre-order search for link URL matching target-nid inside LayoutBox worklist.
+  (def- find-link-work ((work (list lay/LayoutBox)) (target-nid i64)) -> str
+    (if (null work)
       ""
-      (let ((r (find-link-url (car cs) target-nid)))
-        (if (> (len r) 0) r (find-link-children (cdr cs) target-nid)))))
+      (let ((bx (car work)))
+        (if (fx= (lay/layoutbox-node-id bx) target-nid)
+          (let ((u (lay/layoutbox-link-url bx)))
+            (if (fx> (len u) 0) u (find-link-work (cdr work) target-nid)))
+          (find-link-work (append (lay/layoutbox-children bx) (cdr work)) target-nid)))))
+
+  ;; Find link target URL for a node-id inside the laid-out LayoutBox tree (O(1) Wasm32 stack).
+  (def- find-link-url ((bx lay/LayoutBox) (target-nid i64)) -> str
+    (find-link-work (list bx) target-nid))
 
   ;; Dispatch a pointer click at (x-px, y-px): hits HitIndex in reverse paint order, firing either
   ;; validated link navigation target or transactional AMLV1 handler execution + re-layout.
