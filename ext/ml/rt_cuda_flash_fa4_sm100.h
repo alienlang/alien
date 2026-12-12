@@ -16178,14 +16178,26 @@ static inline bool rt_fa4_sm100_prepare(RtState *st) {
     return true;
 }
 
+static inline bool rt_fa4_checked_nwork(int b, int hq, int seq, int tile, int64_t *out) {
+    if (!out || b <= 0 || hq <= 0 || seq <= 0 || tile <= 0) return false;
+    uint64_t bh = (uint64_t)b * (uint64_t)hq;
+    if (bh > (uint64_t)INT32_MAX) return false;
+    uint64_t nt = ((uint64_t)seq + (uint64_t)tile - 1ULL) / (uint64_t)tile;
+    uint64_t nw = 0;
+    if (__builtin_mul_overflow(bh, nt, &nw) || nw == 0ULL || nw > 0x3FFFFFFFULL) return false;
+    *out = (int64_t)nw;
+    return true;
+}
+
 static inline bool rt_fa4_encode_bf16_tmap(
     const RtFlashFa4State *fs, RtFa4TensorMap *out, CUdeviceptr ptr,
     int b, int h, int seq, int bshd
 ) {
-    if (!fs || !fs->fn_tmap_encode || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
+    if (!fs || !fs->fn_tmap_encode || !out || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
     if (((uint64_t)ptr & 15ULL) != 0ULL) return false;
     if (!bshd) {
         uint64_t bh = (uint64_t)b * (uint64_t)h;
+        if (bh > (uint64_t)INT32_MAX) return false;
         uint64_t s_stride = (uint64_t)seq * 256ULL;
         if (s_stride >= (1ULL << 40)) return false;
         uint64_t gdim[3] = { 128ULL, (uint64_t)seq, bh };
@@ -16198,8 +16210,9 @@ static inline bool rt_fa4_encode_bf16_tmap(
                                   RT_FA4_TMAP_OOB_NONE) == CUDA_SUCCESS;
     } else {
         uint64_t h_stride = (uint64_t)h * 256ULL;
-        uint64_t b_stride = (uint64_t)seq * h_stride;
-        if (b_stride >= (1ULL << 40)) return false;
+        uint64_t b_stride = 0;
+        if (__builtin_mul_overflow((uint64_t)seq, h_stride, &b_stride) || b_stride >= (1ULL << 40))
+            return false;
         uint64_t gdim[4] = { 128ULL, (uint64_t)h, (uint64_t)seq, (uint64_t)b };
         uint64_t gstr[3] = { 256ULL, h_stride, b_stride };
         uint32_t box[4]  = { 64u, 1u, 128u, 1u };
@@ -16215,9 +16228,10 @@ static inline bool rt_fa4_encode_fp8_tmap(
     const RtFlashFa4State *fs, RtFa4TensorMap *out, CUdeviceptr ptr,
     int b, int h, int seq
 ) {
-    if (!fs || !fs->fn_tmap_encode || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
+    if (!fs || !fs->fn_tmap_encode || !out || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
     if (((uint64_t)ptr & 15ULL) != 0ULL) return false;
     uint64_t bh = (uint64_t)b * (uint64_t)h;
+    if (bh > (uint64_t)INT32_MAX) return false;
     uint64_t s_stride = (uint64_t)seq * 128ULL;
     if (s_stride >= (1ULL << 40)) return false;
     uint64_t gdim[3] = { 128ULL, (uint64_t)seq, bh };
@@ -16234,10 +16248,11 @@ static inline bool rt_fa4_encode_f32_dq_tmap(
     const RtFlashFa4State *fs, RtFa4TensorMap *out, CUdeviceptr ptr,
     int b, int h, int seq, int bshd
 ) {
-    if (!fs || !fs->fn_tmap_encode || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
+    if (!fs || !fs->fn_tmap_encode || !out || !ptr || b <= 0 || h <= 0 || seq <= 0) return false;
     if (((uint64_t)ptr & 15ULL) != 0ULL) return false;
     if (!bshd) {
         uint64_t bh = (uint64_t)b * (uint64_t)h;
+        if (bh > (uint64_t)INT32_MAX) return false;
         uint64_t s_stride = (uint64_t)seq * 512ULL;
         if (s_stride >= (1ULL << 40)) return false;
         uint64_t gdim[3] = { 128ULL, (uint64_t)seq, bh };
@@ -16250,8 +16265,9 @@ static inline bool rt_fa4_encode_f32_dq_tmap(
                                   RT_FA4_TMAP_OOB_NONE) == CUDA_SUCCESS;
     } else {
         uint64_t h_stride = (uint64_t)h * 512ULL;
-        uint64_t b_stride = (uint64_t)seq * h_stride;
-        if (b_stride >= (1ULL << 40)) return false;
+        uint64_t b_stride = 0;
+        if (__builtin_mul_overflow((uint64_t)seq, h_stride, &b_stride) || b_stride >= (1ULL << 40))
+            return false;
         uint64_t gdim[4] = { 128ULL, (uint64_t)h, (uint64_t)seq, (uint64_t)b };
         uint64_t gstr[3] = { 512ULL, h_stride, b_stride };
         uint32_t box[4]  = { 32u, 1u, 64u, 1u };
@@ -16283,15 +16299,17 @@ static inline int rt_fa4_sm100_try_bf16_fwd(
 ) {
     if (d != 128 || sq < 128 || sk < 1 || b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0) return 0;
     if (!(scale > 0.0f) || !isfinite(scale) || !isfinite(scale * 1.4426950408889634f)) return 0;
+    if (!q || !k || !v || !o) return 0;
     if ((((uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o) & 15ULL) != 0ULL) return 0;
+    if ((((uint64_t)lse | (uint64_t)norm) & 3ULL) != 0ULL) return 0;
     if (!rt_fa4_sm100_prepare(st)) return 0;
     RtFlashFa4State *fs = rt_fa4_sm100_get_state(st, false);
     if (!fs || !fs->ready) return 0;
 
-    int64_t nqc_cg2 = ((int64_t)sq + 511LL) / 512LL;
-    int64_t nwork_cg2 = (int64_t)b * (int64_t)hq * nqc_cg2;
-    if (!st->deterministic && fs->cg2_ready && sk >= 128 && rt_fa4_cg2_enabled(sq, nwork_cg2) &&
-        nwork_cg2 > 0 && nwork_cg2 <= 0x3FFFFFFFLL) {
+    int64_t nwork_cg2 = 0;
+    if (!st->deterministic && fs->cg2_ready && sk >= 128 &&
+        rt_fa4_checked_nwork(b, hq, sq, 512, &nwork_cg2) &&
+        rt_fa4_cg2_enabled(sq, nwork_cg2)) {
         int l2p = (sk >= 16384) ? RT_FA4_TMAP_L2_128B : 0;
         RtFa4TensorMap tmq_c, tmk_c, tmv_c;
         if (rt_fa4_cg2_encode_half_tmap(fs->fn_tmap_encode, &tmq_c, q, b, hq,  sq, bshd, 128u, l2p) &&
@@ -16322,8 +16340,8 @@ static inline int rt_fa4_sm100_try_bf16_fwd(
             CUresult cr = fs->fn_launch_ex(&cfg, fn_cg2, cg2_params, NULL);
             if (cr != CUDA_SUCCESS) {
                 rt_cgraph_mark_failed(st);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "FA4 sm_100 CG2 BF16 fwd launch failed: %d", (int)cr);
+                if (errcode) strcpy(errcode, "ERR_CUDA");
+                if (errbuf && errsz) snprintf(errbuf, errsz, "FA4 sm_100 CG2 BF16 fwd launch failed: %d", (int)cr);
                 return -1;
             }
             fs->launches_fwd_bf16++;
@@ -16333,17 +16351,24 @@ static inline int rt_fa4_sm100_try_bf16_fwd(
         }
     }
 
+    int64_t nwork_pairs = 0, nwork_b128 = 0;
+    bool pairs_ok = rt_fa4_checked_nwork(b, hq, sq, 256, &nwork_pairs);
+    bool use_b256 = pairs_ok && rt_fa4_b256_enabled(sq, nwork_pairs, fs->num_sms);
+    int64_t nwork = 0;
+    if (use_b256) {
+        nwork = nwork_pairs;
+    } else if (rt_fa4_checked_nwork(b, hq, sq, 128, &nwork_b128)) {
+        nwork = nwork_b128;
+    } else {
+        return 0;
+    }
+
     RtFa4TensorMap tmq, tmk, tmv;
     if (!rt_fa4_encode_bf16_tmap(fs, &tmq, q, b, hq,  sq, bshd) ||
         !rt_fa4_encode_bf16_tmap(fs, &tmk, k, b, hkv, sk, bshd) ||
         !rt_fa4_encode_bf16_tmap(fs, &tmv, v, b, hkv, sk, bshd))
         return 0;
 
-    int64_t nqp = ((int64_t)sq + 255LL) / 256LL;
-    int64_t nwork_pairs = (int64_t)b * (int64_t)hq * nqp;
-    bool use_b256 = rt_fa4_b256_enabled(sq, nwork_pairs, fs->num_sms);
-    int64_t nwork = use_b256 ? nwork_pairs : ((int64_t)b * (int64_t)hq * (((int64_t)sq + 127LL) / 128LL));
-    if (nwork <= 0 || nwork > 0x7FFFFFFFLL) return 0;
     unsigned int gx = (unsigned int)((nwork < (int64_t)fs->num_sms) ? nwork : (int64_t)fs->num_sms);
     CUfunction fn = use_b256
         ? (bshd ? fs->fn_fwd_bf16_bshd_b256 : fs->fn_fwd_bf16_bhsd_b256)
@@ -16381,10 +16406,24 @@ static inline int rt_fa4_sm100_try_fp8_fwd(
 ) {
     if (d != 128 || sq < 1 || sk < 16 || b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0) return 0;
     if (!(qk_scale > 0.0f) || !isfinite(qk_scale) || !isfinite(qk_scale * 1.4426950408889634f) || !isfinite(v_scale)) return 0;
+    if (!q || !k || !v || !o) return 0;
     if ((((uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o) & 15ULL) != 0ULL) return 0;
+    if (((uint64_t)lse & 3ULL) != 0ULL) return 0;
     if (!rt_fa4_sm100_prepare(st)) return 0;
     RtFlashFa4State *fs = rt_fa4_sm100_get_state(st, false);
     if (!fs || !fs->ready) return 0;
+
+    int64_t nwork_pairs = 0, nwork_b128 = 0;
+    bool pairs_ok = rt_fa4_checked_nwork(b, hq, sq, 256, &nwork_pairs);
+    bool use_b256 = pairs_ok && rt_fa4_b256_enabled(sq, nwork_pairs, fs->num_sms);
+    int64_t nwork = 0;
+    if (use_b256) {
+        nwork = nwork_pairs;
+    } else if (rt_fa4_checked_nwork(b, hq, sq, 128, &nwork_b128)) {
+        nwork = nwork_b128;
+    } else {
+        return 0;
+    }
 
     RtFa4TensorMap tmq, tmk, tmv;
     if (!rt_fa4_encode_fp8_tmap(fs, &tmq, q, b, hq,  sq) ||
@@ -16392,11 +16431,6 @@ static inline int rt_fa4_sm100_try_fp8_fwd(
         !rt_fa4_encode_fp8_tmap(fs, &tmv, v, b, hkv, sk))
         return 0;
 
-    int64_t nqp = ((int64_t)sq + 255LL) / 256LL;
-    int64_t nwork_pairs = (int64_t)b * (int64_t)hq * nqp;
-    bool use_b256 = rt_fa4_b256_enabled(sq, nwork_pairs, fs->num_sms);
-    int64_t nwork = use_b256 ? nwork_pairs : ((int64_t)b * (int64_t)hq * (((int64_t)sq + 127LL) / 128LL));
-    if (nwork <= 0 || nwork > 0x7FFFFFFFLL) return 0;
     unsigned int gx = (unsigned int)((nwork < (int64_t)fs->num_sms) ? nwork : (int64_t)fs->num_sms);
     CUfunction fn = use_b256 ? fs->fn_fwd_fp8_bhsd_b256 : fs->fn_fwd_fp8_bhsd;
     unsigned int nthr = use_b256 ? 320u : 192u;
@@ -16432,15 +16466,16 @@ static inline int rt_fa4_sm100_try_bf16_bwd(
 ) {
     if (d != 128 || sq < 1 || sk < 1 || b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0) return 0;
     if (!(scale > 0.0f) || !isfinite(scale) || !isfinite(scale * 1.4426950408889634f)) return 0;
+    if (!q || !k || !v || !dout || !norm || !delta || !dq || !dk || !dv) return 0;
     if ((((uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)dout |
           (uint64_t)dq | (uint64_t)dk | (uint64_t)dv) & 15ULL) != 0ULL) return 0;
+    if ((((uint64_t)norm | (uint64_t)delta) & 3ULL) != 0ULL) return 0;
     if (!rt_fa4_sm100_prepare(st)) return 0;
     RtFlashFa4State *fs = rt_fa4_sm100_get_state(st, false);
     if (!fs || !fs->ready || !fs->bwd_ready) return 0;
 
-    int64_t nkt = ((int64_t)sk + 127LL) / 128LL;
-    int64_t nwork = (int64_t)b * (int64_t)hq * nkt;
-    if (nwork <= 0 || nwork > 0x3FFFFFFFLL) return 0;
+    int64_t nwork = 0;
+    if (!rt_fa4_checked_nwork(b, hq, sk, 128, &nwork)) return 0;
 
     RtFa4TensorMap tmq, tmk, tmv, tmdo, tmdq;
     if (!rt_fa4_encode_bf16_tmap(fs, &tmq,  q,    b, hq,  sq, bshd) ||

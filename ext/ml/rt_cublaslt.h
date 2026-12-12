@@ -121,8 +121,8 @@ typedef struct {
 #define RT_LT_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
 #define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
 #define RT_LT_PREPARE_CANDIDATES 32
-#define RT_LT_PREPARE_CANDIDATES_16 RT_LT_PREPARE_CANDIDATES
 #define RT_LT_PLAIN_CANDIDATES 64
+#define RT_LT_PREPARE_CANDIDATES_16 RT_LT_PLAIN_CANDIDATES
 #define RT_LT_PLAIN_HOT_WINDOW 32
 #define RT_LT_HOT_WINDOW RT_LT_PLAIN_HOT_WINDOW
 #define RT_LT_TUNE_WARMUPS 2
@@ -676,17 +676,25 @@ static cublasStatus_t rt_lt_heuristics(struct RtCublasLt *lt, const RtLtEntry *e
     *count = 0;
     bool fp32 = rt_gemm_fp32_reduction();
     if (!rt_lt_key_16bit(e->key) || !lt->pref16 ||
-        (fp32 && (!lt->algo_cfg_get || !lt->algo_cfg_set || !lt->algo_check)))
-        return lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref, cap, out, count);
+        (fp32 && (!lt->algo_cfg_get || !lt->algo_cfg_set || !lt->algo_check))) {
+        cublasStatus_t s = lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref, cap, out, count);
+        if (*count < 0) *count = 0;
+        if (*count > cap) *count = cap;
+        return s;
+    }
     RtLtHeuristic extra[RT_LT_PREPARE_CANDIDATES_16];
     if (cap > RT_LT_PREPARE_CANDIDATES_16) cap = RT_LT_PREPARE_CANDIDATES_16;
     int n16 = 0, n = 0, first = cap >= 4 ? cap - cap / 4 : cap;
     cublasStatus_t s16 = lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref16,
                                        first, out, &n16);
+    if (n16 < 0) n16 = 0;
+    if (n16 > first) n16 = first;
     *count = s16 == CUBLAS_STATUS_SUCCESS ? n16 : 0;
     cublasStatus_t s = cap > 1 || !*count
         ? lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref, cap, extra, &n)
         : CUBLAS_STATUS_SUCCESS;
+    if (n < 0) n = 0;
+    if (n > cap) n = cap;
     if (s == CUBLAS_STATUS_SUCCESS) rt_lt_merge_heuristics(out, count, cap, extra, n);
     if (fp32) {
         int kept = 0;
@@ -1225,6 +1233,9 @@ static bool rt_lt_maybe_tune_hot(RtState *st, const RtLtStreamBufs *bufs, RtLtEn
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA synchronization failed while tuning cuBLASLt");
                 return false;
             }
+            hit->det_algo = candidates[i].algo;
+            hit->det_workspace_size = candidates[i].workspace_size;
+            hit->has_det_algo = true;
             hit->algo = candidates[best].algo;
             hit->workspace_size = candidates[best].workspace_size;
             hit->prefer_classic = pref_classic;
@@ -1379,6 +1390,19 @@ static bool rt_cublaslt_tune_pending_for_cgraph(RtState *st) {
         return !st || !st->poisoned;
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt || !lt->handle || rt_sym_gemm_no_stall_cache(st)) return true;
+    if (st->deterministic) {
+        for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
+            RtLtEntry *e = &lt->entries[i];
+            if (!e->used || !e->op) continue;
+            if (lt->clock < e->used || (lt->clock - e->used) >= RT_LT_HOT_WINDOW) continue;
+            size_t ws = e->has_det_algo ? e->det_workspace_size : e->workspace_size;
+            if (ws) {
+                rt_lt_warm_graph_workspace(st);
+                break;
+            }
+        }
+        return true;
+    }
     int pending[RT_LT_CACHE_SIZE];
     int n_pending = 0;
     size_t max_scratch = 0;
