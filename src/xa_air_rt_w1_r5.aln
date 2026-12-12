@@ -827,13 +827,19 @@
                    (nz i64 (zext i64 (load i8 (i64->ptr pp) (+ 1600 k)))))
                (if (or (> zz 63) (> nz 63)) (set! ok 0)))
              (set! k (+ k 1)))
-           ;; Validate all 1024 htab entries at pp[2048..6144) have hl <= 16 (fast modes 0/1 only).
+           ;; Validate all 1024 htab entries at pp[2048..6144) have hl <= 16, and require+validate branchless nb_val pp[6144..14336) (fast modes).
            (if (== is_opt 0)
-             (progn
-               (set! k 0)
-               (while (< k 1024)
-                 (if (u> (shr (zext i64 (load i32 (i64->ptr pp) (+ 2048 (shl k 2)))) 16) 16) (set! ok 0))
-                 (set! k (+ k 1)))))
+             (if (< plen 14336)
+               (set! ok 0)
+               (progn
+                 (set! k 0)
+                 (while (< k 1024)
+                   (if (u> (shr (zext i64 (load i32 (i64->ptr pp) (+ 2048 (shl k 2)))) 16) 16) (set! ok 0))
+                   (set! k (+ k 1)))
+                 (set! k 0)
+                 (while (< k 2048)
+                   (if (u> (shr (zext i64 (load i32 (i64->ptr pp) (+ 6144 (shl k 2)))) 16) 10) (set! ok 0))
+                   (set! k (+ k 1))))))
            ;; Require >= min_rsv headroom (3072B fast / 1600B opt tokens) and valid pos/cap/bc.
            (if (and (== ok 1) (> nmcu 0) (== err 0) (<= cap dlen) (>= pos min_pos) (<= pos cap)
                     (>= (- cap pos) min_rsv) (<= bc 31))
@@ -876,10 +882,10 @@
                 (plen i64 (load i64 (i64->ptr pw_v) 3))
                 (rlen i64 (if (== rtg 2) (load i64 (i64->ptr rw) 6) (load i64 (i64->ptr rw) 3)))
                 (sb i64 (tc-load sandbox)))
-           ;; Wrap-free nmcu bound BEFORE any shl or multiply (seals Opus C1).
+           ;; Wrap-free nmcu bound BEFORE any shl or multiply (seals Opus C1); requires 19456B table with combined (q<<16)|(zz*2).
            (if (or (!= mode 0) (< pw 16) (> pw 1048576) (!= (and pw 15) 0)
                    (< nmcu 0) (u> nmcu (shr pw 4)) (u> send rlen)
-                   (u> st_off dlen) (u< (- dlen st_off) 64) (< st_off (* pw 24)) (< plen 18944))
+                   (u> st_off dlen) (u< (- dlen st_off) 64) (< st_off (* pw 24)) (< plen 19456))
              (tailcall "rt_prim_oob_val"))
            (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (* nmcu 12))))
            (let* ((in_p i64 (if (and (!= affine 0) (!= sb 2) (!= dw pw_v) (or (!= rtg 5) (!= dw rw))
@@ -894,8 +900,10 @@
                   (k i64 0))
              (store i64 (i64->ptr dp) (+ st_off 48) 0)
              (store i64 (i64->ptr dp) (+ st_off 56) 0)
-             (while (< k 64)
-               (if (> (zext i64 (load i8 (i64->ptr pp) (+ 16640 k))) 63) (set! ok 0))
+             ;; Validate all 128 combined (q<<16)|(zz*2) entries at pp[16384..16896) have even byte offset <= 126.
+             (while (< k 128)
+               (let ((bo i64 (and (zext i64 (load i32 (i64->ptr pp) (+ 16384 (shl k 2)))) 65535)))
+                 (if (or (> bo 126) (!= (and bo 1) 0)) (set! ok 0)))
                (set! k (+ k 1)))
              (if (and (== ok 1) (> nmcu 0) (>= pos 0) (<= pos send) (>= bc 0) (<= bc 63))
                (impl
@@ -1272,10 +1280,10 @@
                            (call-void "rt_r5_png_unfilter_hw" fbm dp rp pp st_off))))))
                  (ret out)))))))))
 
-;; Whole-plane normal VP8 loop filter helper (flt=20 mode=7): 1 call for Y, 1 for U, 1 for V (replaces 130,560 Alien calls!).
+;; Whole-plane (rb==0) or single-row sliding-window (rb==1 no-top, rb==2 has-top at slot 1) normal VP8 loop filter (flt=20 mode=7).
 (def- xa-air-rt-w1r5-vp8-lpf-plane-routine ()
   '(routine "rt_w1r5_vp8_lpf_plane"
-     ((dst val) (is_y i64) (raw val) (mbw i64) (mbh i64) (affine i64)) -> (val)
+     ((dst val) (is_y i64) (raw val) (mbw i64) (mbh i64) (rb i64) (affine i64)) -> (val)
      (let ((dw i64 (val->i64 dst)) (rw i64 (val->i64 raw)))
        (if (or (!= (and rw 7) 5) (!= (and (load i64 (i64->ptr rw) -5) 248) 248))
          (tailcall "rt_err_type_val"))
@@ -1284,11 +1292,14 @@
               (sb i64 (tc-load sandbox))
               (sz i64 (if (!= is_y 0) 16 8))
               (st i64 (* mbw sz))
-              (s4 i64 (shl st 2)))
-         (if (or (< mbw 1) (u> mbw 1024) (< mbh 1) (u> mbh 1024)
-                 (u> (shl (* mbw mbh) 2) rlen) (u> (* (* mbh sz) st) dlen))
+              (s4 i64 (shl st 2))
+              (sl_mode i64 (if (!= rb 0) 1 0))
+              (rows i64 (if (!= sl_mode 0) 1 mbh))
+              (need_rows i64 (if (!= sl_mode 0) 2 mbh)))
+         (if (or (u> rb 2) (< mbw 1) (u> mbw 1024) (< rows 1) (u> rows 1024)
+                 (u> (shl (* mbw rows) 2) rlen) (u> (* (* need_rows sz) st) dlen))
            (tailcall "rt_prim_oob_val"))
-         (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (* mbw mbh))))
+         (if (== sb 2) (call-void "rt_w1d_sb_charge" (+ 1 (* mbw rows))))
          (let* ((in_p i64 (if (and (!= affine 0) (!= sb 2) (!= dw rw)
                                    (== (call "rt_w1d_vec_writable" (- dw 5)) 1)) 1 0))
                 (out val (if (!= in_p 0) dst (call "rt_w1f_clone_u8v" dst dlen sb)))
@@ -1303,8 +1314,21 @@
              (portable
                (let ((fl i64 (call "rt_w1f_media_hw_flags")))
                  (if (!= (and fl 4) 0) (set! use_hw 2) (if (!= (and fl 8) 0) (set! use_hw 1))))))
-           (while (< mby mbh)
-             (let ((mbx i64 0) (row_p i64 (+ dp_b (* (* mby sz) st))) (hm i64 (shl use_hw 12)) (sc i64 (shl sz 4)))
+           ;; Whole-plane x86-64 fast path: ONE leaf call for the entire plane (3 calls vs 130,560 AIR calls!).
+           (if (and (== sl_mode 0) (!= use_hw 0))
+             (impl
+               (wasm32 (progn))
+               (windows (progn))
+               (aarch64 (progn))
+               (portable
+                 (let ((cmd i64 (or 720896 (or (shl (if (!= is_y 0) 1 0) 20) (or (shl mbw 21) (shl mbh 32))))))
+                   (call-void "rt_r5_vp8_lpf_hw" cmd dp_b st mp_b)
+                   (ret out)))))
+           (while (< mby rows)
+             (let ((mbx i64 0)
+                   (row_p i64 (+ dp_b (* (* (if (!= sl_mode 0) 1 mby) sz) st)))
+                   (do_top i64 (if (!= sl_mode 0) (if (== rb 2) 1 0) (if (> mby 0) 1 0)))
+                   (hm i64 (shl use_hw 12)) (sc i64 (shl sz 4)))
                (while (< mbx mbw)
                  (let* ((mi i64 (shl (+ (* mby mbw) mbx) 2))
                         (lvl i64 (zext i64 (load i8 (i64->ptr mp_b) mi))))
@@ -1326,7 +1350,7 @@
                                  (progn
                                    (call-void "rt_r5_vp8_lpf_hw" (or hm (or 3 sc)) (+ p 8) st in_blh)
                                    (call-void "rt_r5_vp8_lpf_hw" (or hm (or 3 sc)) (+ p 12) st in_blh)))))
-                           (if (> mby 0) (call-void "rt_r5_vp8_lpf_hw" (or hm (or 0 sc)) p st mb_blh))
+                           (if (!= do_top 0) (call-void "rt_r5_vp8_lpf_hw" (or hm (or 0 sc)) p st mb_blh))
                            (if (== sk 0)
                              (progn
                                (call-void "rt_r5_vp8_lpf_hw" (or hm (or 2 sc)) (+ p s4) st in_blh)
@@ -1343,7 +1367,7 @@
                                  (progn
                                    (call-void "rt_w1r5_vp8_lpf_sw" 3 (+ p 8) st 16 in_blh)
                                    (call-void "rt_w1r5_vp8_lpf_sw" 3 (+ p 12) st 16 in_blh)))))
-                           (if (> mby 0) (call-void "rt_w1r5_vp8_lpf_sw" 0 p st sz mb_blh))
+                           (if (!= do_top 0) (call-void "rt_w1r5_vp8_lpf_sw" 0 p st sz mb_blh))
                            (if (== sk 0)
                              (progn
                                (call-void "rt_w1r5_vp8_lpf_sw" 2 (+ p s4) st sz in_blh)
@@ -1433,7 +1457,7 @@
          (if (== mode 8)
            (tailcall "rt_w1r5_vp8_p0_row" dst doff raw roff affine))
          (if (== mode 7)
-           (tailcall "rt_w1r5_vp8_lpf_plane" dst doff raw roff poff affine))
+           (tailcall "rt_w1r5_vp8_lpf_plane" dst doff raw roff poff rb affine))
          (if (or (== mode 5) (== mode 6))
            ;; Mode 5 (whole-row Y) / Mode 6 (whole-row U/V):
            ;; dst=pl (!u8-vec), doff=mb_y*(16 or 8)*stride, raw=row_res, roff=stride, prev=v8tab,

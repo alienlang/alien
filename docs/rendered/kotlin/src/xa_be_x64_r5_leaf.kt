@@ -737,7 +737,8 @@ private fun xaR5xUp4208(acc: Any?, dst: Any?, b0: Any?, b1: Any?): Any? {
 }
 
 // Emit fused AVX2 YCbCr->RGB/RGBA kernels: flt 9 (IJG 4:4:4 + VP8 BT.601 bpp=5) & flt 10 (IJG 4:2:0 fancy h2v2).
-// Emit flt 10 bpp=5 (Fused 1-pass AVX2 VP8 Fancy 4:2:0 Upsampling + exact libwebp 1.6.0 VP8YuvToRgb_C -> RGBA8).
+// Emit flt 10 bpp=5 (Fused 1-pass 16-pixel 16-bit AVX2 vpmulhuw VP8 Fancy 4:2:0 Upsampling + exact libwebp VP8YuvToRgb_C -> RGBA8!).
+// Mathematical identity: vpmulhuw(x<<8, c) == ((x*c)>>8) bit-exact for ALL x in 0..255, c in 0..65535!
 private fun xaR5xVp8FancyOnto(acc: Any?): Any? {
     val vf0 = xaAsm(
         acc,
@@ -746,77 +747,89 @@ private fun xaR5xVp8FancyOnto(acc: Any?): Any? {
         push(12L),
         push(13L),
         push(14L),
-        subRi(4L, 104L),
+        subRi(4L, 136L),
         movRr(3L, 8L),
         addRi(3L, 1L),
         shrRi(3L, 1L),
         movRr(11L, 3L),
-        subRi(11L, 4L),
-        cmpRi(11L, 4L),
+        subRi(11L, 8L),
+        cmpRi(11L, 8L),
         jcc("l", "Lr5c_vf_z"),
-        andRi(11L, -4L),
+        andRi(11L, -8L),
         shlRi(11L, 1L),
         movRr(0L, 8L),
         subRi(0L, 2L),
-        cmpRi(0L, 8L),
+        cmpRi(0L, 16L),
         jcc("l", "Lr5c_vf_z"),
-        andRi(0L, -8L),
+        andRi(0L, -16L),
         cmpRr(0L, 11L),
         cmovcc("l", 11L, 0L),
         movRr(14L, 11L)
     )
-    val vf1 = xaR5xSt32s(
-        xaR5xSt32s(vf0, 0L, 0L, listOf(524296L, 524296L, 524296L, 524296L)),
-        0L,
-        16L,
-        listOf(524296L, 524296L, 524296L, 524296L)
-    )
-    val vf2 = xaAsm(
+    val vf1 = xaR5xVsplat32(
         xaR5xVsplat32(
-            xaAsm(
+            xaR5xVsplat32(
                 xaR5xVsplat32(
                     xaR5xVsplat32(
                         xaR5xVsplat32(
                             xaR5xVsplat32(
                                 xaR5xVsplat32(
-                                    xaR5xVsplat32(
+                                    xaAsm(
                                         xaR5xVsplat32(
-                                            xaR5xVsplat32(xaR5xVsplat32(vf1, 8L, 0L, 19077L), 9L, 0L, 26149L),
-                                            10L,
+                                            xaAsm(
+                                                xaR5xVsplat32(
+                                                    xaR5xSt32s(
+                                                        xaR5xSt32s(vf0, 0L, 0L, listOf(524296L, 524296L, 524296L, 524296L)),
+                                                        0L,
+                                                        16L,
+                                                        listOf(524296L, 524296L, 524296L, 524296L)
+                                                    ),
+                                                    7L,
+                                                    0L,
+                                                    xaR5xP16(33050L, 33050L)
+                                                ),
+                                                vmovdquMy(4L, 32L, 7L)
+                                            ),
+                                            7L,
                                             0L,
-                                            -14234L
+                                            xaR5xP16(17685L, 17685L)
                                         ),
-                                        11L,
-                                        0L,
-                                        6419L
+                                        vmovdquMy(4L, 64L, 7L)
                                     ),
-                                    12L,
+                                    8L,
                                     0L,
-                                    13320L
+                                    xaR5xP16(19077L, 19077L)
                                 ),
-                                13L,
+                                9L,
                                 0L,
-                                8708L
+                                xaR5xP16(26149L, 26149L)
                             ),
-                            14L,
+                            10L,
                             0L,
-                            33050L
+                            xaR5xP16(-14234L, -14234L)
                         ),
-                        15L,
+                        11L,
                         0L,
-                        -17685L
+                        xaR5xP16(6419L, 6419L)
                     ),
-                    7L,
+                    12L,
                     0L,
-                    255L
+                    xaR5xP16(13320L, 13320L)
                 ),
-                vmovdquMy(4L, 32L, 7L)
+                13L,
+                0L,
+                xaR5xP16(8708L, 8708L)
             ),
-            7L,
+            14L,
             0L,
-            -16777216L
+            -1L
         ),
-        vmovdquMy(4L, 64L, 7L),
+        15L,
+        0L,
+        xaR5xP16(19077L, 19077L)
+    )
+    val vf2 = xaAsm(
+        vf1,
         addRi(2L, 2L),
         addRi(6L, 8L),
         addRi(1L, 1L),
@@ -828,47 +841,56 @@ private fun xaR5xVp8FancyOnto(acc: Any?): Any? {
         addRr(13L, 3L),
         label("Lr5c_vf_lp")
     )
-    val vf3 = xaR5xVmem(xaR5xUp4208(xaR5xUp4208(vf2, 1L, 1L, 10L), 2L, 12L, 13L), 2L, 1L, 1L, 49L, 0L, 2L, 0L)
-    val vf4 = xaR5xVex(
+    val vf3 = xaR5xVex(
         xaR5xVex(
             xaR5xVex(
-                xaR5xVex(
-                    xaR5xVex(
-                        xaR5xVex(
-                            xaR5xVex(xaR5xVex(vf3, 2L, 0L, 1L, 0L, 64L, 0L, 8L, -1L), 1L, 0L, 1L, 0L, 114L, 2L, 0L, 8L),
-                            2L,
-                            0L,
-                            1L,
-                            2L,
-                            64L,
-                            3L,
-                            9L,
-                            -1L
-                        ),
-                        1L,
-                        0L,
-                        1L,
-                        3L,
-                        114L,
-                        2L,
-                        3L,
-                        8L
-                    ),
+                xaR5xVmem(
+                    xaR5xUp42016(xaR5xUp42016(vf2, 1L, 1L, 10L), 2L, 12L, 13L),
+                    2L,
                     1L,
-                    0L,
                     1L,
-                    3L,
-                    254L,
-                    3L,
+                    48L,
                     0L,
-                    -1L
+                    2L,
+                    0L
                 ),
                 1L,
                 0L,
                 1L,
-                3L,
-                254L,
-                3L,
+                0L,
+                113L,
+                6L,
+                0L,
+                8L
+            ),
+            1L,
+            0L,
+            1L,
+            1L,
+            113L,
+            6L,
+            1L,
+            8L
+        ),
+        1L,
+        0L,
+        1L,
+        2L,
+        113L,
+        6L,
+        2L,
+        8L
+    )
+    val vf4 = xaR5xVex(
+        xaR5xVex(
+            xaR5xVex(
+                xaR5xVex(xaR5xVex(vf3, 1L, 0L, 1L, 0L, 228L, 0L, 8L, -1L), 1L, 0L, 1L, 2L, 228L, 3L, 9L, -1L),
+                1L,
+                0L,
+                1L,
+                0L,
+                253L,
+                4L,
                 10L,
                 -1L
             ),
@@ -876,218 +898,231 @@ private fun xaR5xVp8FancyOnto(acc: Any?): Any? {
             0L,
             1L,
             3L,
-            114L,
-            4L,
+            253L,
             3L,
-            6L
+            4L,
+            -1L
         ),
-        2L,
+        1L,
         0L,
         1L,
-        1L,
-        64L,
+        3L,
+        113L,
         4L,
-        11L,
-        -1L
+        3L,
+        6L
     )
     val vf5 = xaR5xVex(
         xaR5xVex(
             xaR5xVex(
                 xaR5xVex(
-                    xaR5xVex(
-                        xaR5xVex(
-                            xaR5xVex(
-                                xaR5xVex(
-                                    xaR5xVex(xaR5xVex(vf4, 1L, 0L, 1L, 4L, 114L, 2L, 4L, 8L), 2L, 0L, 1L, 2L, 64L, 5L, 12L, -1L),
-                                    1L,
-                                    0L,
-                                    1L,
-                                    5L,
-                                    114L,
-                                    2L,
-                                    5L,
-                                    8L
-                                ),
-                                1L,
-                                0L,
-                                1L,
-                                0L,
-                                250L,
-                                4L,
-                                4L,
-                                -1L
-                            ),
-                            1L,
-                            0L,
-                            1L,
-                            4L,
-                            250L,
-                            4L,
-                            5L,
-                            -1L
-                        ),
-                        1L,
-                        0L,
-                        1L,
-                        4L,
-                        254L,
-                        4L,
-                        13L,
-                        -1L
-                    ),
+                    xaR5xVex(xaR5xVex(vf4, 1L, 0L, 1L, 1L, 228L, 4L, 11L, -1L), 1L, 0L, 1L, 2L, 228L, 5L, 12L, -1L),
                     1L,
                     0L,
                     1L,
-                    4L,
-                    114L,
-                    4L,
-                    4L,
-                    6L
+                    0L,
+                    253L,
+                    6L,
+                    13L,
+                    -1L
                 ),
-                2L,
+                1L,
                 0L,
                 1L,
-                1L,
-                64L,
-                5L,
-                14L,
+                6L,
+                249L,
+                6L,
+                4L,
                 -1L
             ),
             1L,
             0L,
             1L,
+            6L,
+            249L,
+            4L,
             5L,
-            114L,
-            2L,
-            5L,
-            8L
+            -1L
         ),
         1L,
         0L,
         1L,
-        5L,
-        254L,
-        5L,
-        0L,
-        -1L
+        4L,
+        113L,
+        4L,
+        4L,
+        6L
     )
     val vf6 = xaR5xVex(
         xaR5xVex(
             xaR5xVex(
                 xaR5xVex(
-                    xaR5xVex(
-                        xaR5xVex(
-                            xaR5xVex(
-                                xaAsm(
-                                    xaR5xVex(
-                                        xaR5xVex(xaR5xVex(vf5, 1L, 0L, 1L, 5L, 254L, 5L, 15L, -1L), 1L, 0L, 1L, 5L, 114L, 4L, 5L, 6L),
-                                        1L,
-                                        0L,
-                                        1L,
-                                        6L,
-                                        239L,
-                                        6L,
-                                        6L,
-                                        -1L
-                                    ),
-                                    vmovdquYm(7L, 4L, 32L)
-                                ),
-                                2L,
-                                0L,
-                                1L,
-                                3L,
-                                61L,
-                                3L,
-                                6L,
-                                -1L
-                            ),
-                            2L,
-                            0L,
-                            1L,
-                            3L,
-                            57L,
-                            3L,
-                            7L,
-                            -1L
-                        ),
-                        2L,
-                        0L,
-                        1L,
-                        4L,
-                        61L,
-                        4L,
-                        6L,
-                        -1L
-                    ),
-                    2L,
+                    xaAsm(vf5, vmovdquYm(6L, 4L, 32L), vmovdquYm(7L, 4L, 64L)),
+                    1L,
                     0L,
                     1L,
-                    4L,
-                    57L,
-                    4L,
-                    7L,
+                    1L,
+                    228L,
+                    5L,
+                    6L,
                     -1L
                 ),
-                2L,
+                1L,
                 0L,
                 1L,
                 5L,
-                61L,
+                249L,
                 5L,
-                6L,
+                7L,
                 -1L
             ),
-            2L,
+            1L,
             0L,
             1L,
+            0L,
+            237L,
             5L,
-            57L,
             5L,
-            7L,
             -1L
         ),
         1L,
         0L,
         1L,
+        5L,
+        113L,
         4L,
-        114L,
-        6L,
-        4L,
-        8L
+        5L,
+        6L
     )
-    return xaAsm(
+    val vf7 = xaR5xVex(
         xaR5xVex(
-            xaAsm(
+            xaR5xVex(
                 xaR5xVex(
-                    xaR5xVex(xaR5xVex(vf6, 1L, 0L, 1L, 5L, 114L, 6L, 5L, 16L), 1L, 0L, 1L, 3L, 235L, 3L, 4L, -1L),
+                    xaR5xVex(xaR5xVex(vf6, 1L, 0L, 1L, 3L, 103L, 3L, 3L, -1L), 3L, 1L, 1L, 0L, 0L, 3L, 3L, 216L),
                     1L,
                     0L,
                     1L,
-                    3L,
-                    235L,
-                    3L,
-                    5L,
+                    4L,
+                    103L,
+                    4L,
+                    4L,
                     -1L
                 ),
-                vmovdquYm(7L, 4L, 64L)
+                3L,
+                1L,
+                1L,
+                0L,
+                0L,
+                4L,
+                4L,
+                216L
             ),
             1L,
             0L,
             1L,
-            3L,
-            235L,
-            3L,
-            7L,
+            5L,
+            103L,
+            5L,
+            5L,
             -1L
         ),
-        vmovdquMy(6L, 0L, 3L),
-        addRi(2L, 8L),
-        addRi(1L, 4L),
-        addRi(10L, 4L),
-        addRi(12L, 4L),
-        addRi(13L, 4L),
-        addRi(6L, 32L),
-        subRi(11L, 8L),
+        3L,
+        1L,
+        1L,
+        0L,
+        0L,
+        5L,
+        5L,
+        216L
+    )
+    val vf8 = xaR5xVex(
+        xaR5xVex(
+            xaR5xVex(
+                xaR5xVex(
+                    xaR5xVex(
+                        xaR5xVex(
+                            xaR5xVex(xaR5xVex(vf7, 1L, 0L, 0L, 3L, 96L, 6L, 4L, -1L), 1L, 0L, 0L, 3L, 104L, 7L, 4L, -1L),
+                            1L,
+                            0L,
+                            0L,
+                            5L,
+                            96L,
+                            1L,
+                            14L,
+                            -1L
+                        ),
+                        1L,
+                        0L,
+                        0L,
+                        5L,
+                        104L,
+                        2L,
+                        14L,
+                        -1L
+                    ),
+                    1L,
+                    0L,
+                    0L,
+                    6L,
+                    97L,
+                    3L,
+                    1L,
+                    -1L
+                ),
+                1L,
+                0L,
+                0L,
+                6L,
+                105L,
+                4L,
+                1L,
+                -1L
+            ),
+            1L,
+            0L,
+            0L,
+            7L,
+            97L,
+            5L,
+            2L,
+            -1L
+        ),
+        1L,
+        0L,
+        0L,
+        7L,
+        105L,
+        6L,
+        2L,
+        -1L
+    )
+    return xaAsm(
+        xaR5xVmem(
+            xaR5xVmem(
+                xaR5xVmem(xaR5xVmem(vf8, 1L, 0L, 2L, 127L, 3L, 6L, 0L), 1L, 0L, 2L, 127L, 4L, 6L, 16L),
+                1L,
+                0L,
+                2L,
+                127L,
+                5L,
+                6L,
+                32L
+            ),
+            1L,
+            0L,
+            2L,
+            127L,
+            6L,
+            6L,
+            48L
+        ),
+        addRi(2L, 16L),
+        addRi(1L, 8L),
+        addRi(10L, 8L),
+        addRi(12L, 8L),
+        addRi(13L, 8L),
+        addRi(6L, 64L),
+        subRi(11L, 16L),
         jcc("ne", "Lr5c_vf_lp"),
         movRr(0L, 14L),
         jmp("Lr5c_vf_dn"),
@@ -1095,7 +1130,7 @@ private fun xaR5xVp8FancyOnto(acc: Any?): Any? {
         xorRr(0L, 0L),
         label("Lr5c_vf_dn"),
         vzeroupper(),
-        addRi(4L, 104L),
+        addRi(4L, 136L),
         pop(14L),
         pop(13L),
         pop(12L),
@@ -1913,11 +1948,11 @@ private fun xaR5xRgb8ToYcc(acc: Any?, src: Any?, ydst: Any?, mbase: Any?): Any? 
         5L,
         -1L
     )
-    val ap = xaR5xVpair8(xaR5xVpair8(xaR5xVpair8(a3, 14L, 3L, 4L, 0L), 15L, 5L, 4L, 0L), 2L, 4L, 5L, 0L)
+    val ap = xaR5xVpair8(xaR5xVpair8(xaR5xVpair8(a3, 14L, 3L, 4L, 0L), 6L, 5L, 4L, 0L), 2L, 4L, 5L, 0L)
     val a4 = xaR5xVex(
         xaR5xVex(
             xaR5xVex(
-                xaR5xVex(xaR5xVex(ap, 1L, 0L, 1L, 14L, 245L, 0L, 8L, -1L), 1L, 0L, 1L, 15L, 245L, 1L, 9L, -1L),
+                xaR5xVex(xaR5xVex(ap, 1L, 0L, 1L, 14L, 245L, 0L, 8L, -1L), 1L, 0L, 1L, 6L, 245L, 1L, 9L, -1L),
                 1L,
                 0L,
                 1L,
@@ -3922,81 +3957,61 @@ private fun xaR5xRgb16L1Onto(acc: Any?): Any? {
         8421375L
     )
     val one8 = { a ->
-        val b0 = xaAsm(xaR5xRgb8ToYcc(a, 2L, 6L, 1024L), vmovdquMy(4L, 1136L, 6L), vmovdquMy(4L, 1168L, 7L))
-        val b1 = xaAsm(xaR5xRgb8ToYcc(b0, 1L, 10L, 1024L), vmovdquYm(0L, 4L, 1136L), vmovdquYm(1L, 4L, 1168L))
+        val b0 = xaR5xVex(xaR5xRgb8ToYcc(a, 2L, 6L, 1024L), 2L, 0L, 1L, 6L, 2L, 15L, 7L, -1L)
+        val b1 = xaR5xVex(
+            xaR5xVex(xaR5xRgb8ToYcc(b0, 1L, 10L, 1024L), 2L, 0L, 1L, 6L, 2L, 6L, 7L, -1L),
+            1L,
+            0L,
+            1L,
+            6L,
+            254L,
+            6L,
+            15L,
+            -1L
+        )
         val b2 = xaR5xVex(
             xaR5xVex(
                 xaR5xVex(
                     xaR5xVex(
-                        xaR5xVex(xaR5xVex(b1, 1L, 0L, 1L, 0L, 254L, 0L, 6L, -1L), 1L, 0L, 1L, 1L, 254L, 1L, 7L, -1L),
-                        2L,
+                        xaR5xVmem(xaR5xVex(b1, 3L, 1L, 1L, 0L, 0L, 6L, 6L, 216L), 1L, 0L, 2L, 111L, 2L, 4L, 1120L),
+                        3L,
                         0L,
                         1L,
                         0L,
-                        2L,
-                        0L,
-                        0L,
-                        -1L
+                        57L,
+                        6L,
+                        1L,
+                        1L
                     ),
-                    2L,
+                    1L,
                     0L,
-                    1L,
-                    1L,
+                    0L,
+                    6L,
+                    254L,
+                    0L,
                     2L,
-                    1L,
-                    1L,
                     -1L
                 ),
-                3L,
-                1L,
                 1L,
                 0L,
                 0L,
                 0L,
+                114L,
+                2L,
                 0L,
-                216L
+                2L
             ),
-            3L,
-            1L,
             1L,
             0L,
             0L,
             1L,
+            254L,
             1L,
-            216L
+            2L,
+            -1L
         )
         val b3 = xaR5xVmem(
-            xaR5xVex(
-                xaR5xVex(
-                    xaR5xVex(
-                        xaR5xVex(xaR5xVmem(b2, 1L, 0L, 2L, 111L, 2L, 4L, 1120L), 1L, 0L, 0L, 0L, 254L, 0L, 2L, -1L),
-                        1L,
-                        0L,
-                        0L,
-                        0L,
-                        114L,
-                        2L,
-                        0L,
-                        2L
-                    ),
-                    2L,
-                    0L,
-                    0L,
-                    0L,
-                    43L,
-                    0L,
-                    0L,
-                    -1L
-                ),
-                1L,
-                0L,
-                0L,
-                0L,
-                103L,
-                0L,
-                0L,
-                -1L
-            ),
+            xaR5xVex(xaR5xVex(b2, 2L, 0L, 0L, 0L, 43L, 0L, 0L, -1L), 1L, 0L, 0L, 0L, 103L, 0L, 0L, -1L),
             1L,
             0L,
             1L,
@@ -4007,17 +4022,7 @@ private fun xaR5xRgb16L1Onto(acc: Any?): Any? {
         )
         xaR5xVmem(
             xaR5xVex(
-                xaR5xVex(
-                    xaR5xVex(xaR5xVex(b3, 1L, 0L, 0L, 1L, 254L, 1L, 2L, -1L), 1L, 0L, 0L, 1L, 114L, 2L, 1L, 2L),
-                    2L,
-                    0L,
-                    0L,
-                    1L,
-                    43L,
-                    1L,
-                    1L,
-                    -1L
-                ),
+                xaR5xVex(xaR5xVex(b3, 1L, 0L, 0L, 1L, 114L, 2L, 1L, 2L), 2L, 0L, 0L, 1L, 43L, 1L, 1L, -1L),
                 1L,
                 0L,
                 0L,
@@ -5836,64 +5841,125 @@ private fun xaR5xJpegEncFdctQ(acc: Any?): Any? {
         xaR5xVex(
             xaR5xVex(
                 xaR5xVex(
-                    xaR5xPack1I16(
-                        xaR5xPack1I16(
-                            xaR5xPack1I16(
-                                xaR5xPack1I16(
-                                    xaR5xPack1I16(
-                                        xaR5xPack1I16(xaR5xPack1I16(xaR5xPack1I16(a2, 0L, 0L), 12L, 7L), 13L, 2L),
-                                        14L,
-                                        6L
-                                    ),
-                                    15L,
-                                    1L
-                                ),
-                                5L,
-                                5L
-                            ),
+                    xaR5xVex(
+                        xaR5xVex(
+                            xaR5xVex(xaR5xVex(a2, 1L, 0L, 1L, 0L, 107L, 12L, 7L, -1L), 3L, 1L, 1L, 0L, 0L, 12L, 12L, 216L),
+                            1L,
+                            0L,
+                            1L,
+                            2L,
+                            107L,
+                            13L,
                             6L,
-                            3L
+                            -1L
                         ),
-                        7L,
-                        4L
+                        3L,
+                        1L,
+                        1L,
+                        0L,
+                        0L,
+                        13L,
+                        13L,
+                        216L
+                    ),
+                    1L,
+                    0L,
+                    1L,
+                    1L,
+                    107L,
+                    14L,
+                    5L,
+                    -1L
+                ),
+                3L,
+                1L,
+                1L,
+                0L,
+                0L,
+                14L,
+                14L,
+                216L
+            ),
+            1L,
+            0L,
+            1L,
+            3L,
+            107L,
+            15L,
+            4L,
+            -1L
+        ),
+        3L,
+        1L,
+        1L,
+        0L,
+        0L,
+        15L,
+        15L,
+        216L
+    )
+    val a2q = xaR5xVex(
+        xaR5xVex(
+            xaR5xVex(
+                xaR5xVex(
+                    xaR5xVex(
+                        xaR5xVex(
+                            xaR5xVex(xaR5xVex(a2p, 1L, 0L, 0L, 0L, 111L, 0L, 12L, -1L), 3L, 0L, 1L, 0L, 57L, 12L, 1L, 1L),
+                            1L,
+                            0L,
+                            0L,
+                            0L,
+                            111L,
+                            2L,
+                            13L,
+                            -1L
+                        ),
+                        3L,
+                        0L,
+                        1L,
+                        0L,
+                        57L,
+                        13L,
+                        3L,
+                        1L
                     ),
                     1L,
                     0L,
                     0L,
                     0L,
                     111L,
-                    1L,
-                    12L,
+                    4L,
+                    14L,
                     -1L
                 ),
+                3L,
+                0L,
                 1L,
                 0L,
-                0L,
-                0L,
-                111L,
-                2L,
-                13L,
-                -1L
+                57L,
+                14L,
+                5L,
+                1L
             ),
             1L,
             0L,
             0L,
             0L,
             111L,
-            3L,
-            14L,
+            6L,
+            15L,
             -1L
         ),
+        3L,
+        0L,
         1L,
         0L,
-        0L,
-        0L,
-        111L,
-        4L,
+        57L,
         15L,
-        -1L
+        7L,
+        1L
     )
-    val a3 = xaR5xFdct1dReg(xaR5xTr8x8Reg(a2p), true, 512L)
+    val a3 = xaR5xFdct1dReg(xaR5xTr8x8Reg(a2q), true, 512L)
     val a3q = xaR5xQ16Reg(
         xaR5xQ16Reg(xaR5xQ16Reg(xaR5xQ16Reg(a3, 0L, 7L, 0L, 8L), 2L, 6L, 1L, 9L), 1L, 5L, 2L, 10L),
         3L,
@@ -6364,11 +6430,14 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
     val a1 = xaR5xJpegPut64(a0b, "Lr5j_dc_nf", "Lr5j_dc_fl")
     val a2 = xaAsm(
         a1,
-        movRi(10L, 512L),
+        movRr(10L, 15L),
+        addRi(10L, 4096L),
         cmpRi(7L, 0L),
         jcc("e", "Lr5j_ac_b0"),
-        movRi(10L, 768L),
+        addRi(10L, 1024L),
         label("Lr5j_ac_b0"),
+        movRr(7L, 15L),
+        addRi(7L, 10240L),
         shrRi(5L, 1L),
         movRi(3L, -1L),
         label("Lr5j_ac_lp"),
@@ -6396,11 +6465,7 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         jcc("b", "Lr5j_ac_sym"),
         subRi(9L, 16L),
         movMr(4L, 504L, 0L),
-        movRr(11L, 10L),
-        addRi(11L, 240L),
-        shlRi(11L, 2L),
-        addRr(11L, 15L),
-        movRm32(0L, 11L, 2048L),
+        movRm32(0L, 10L, 960L),
         movRr(1L, 0L),
         shrRi(1L, 16L),
         andRi(0L, 65535L)
@@ -6411,27 +6476,18 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         movRm(0L, 4L, 504L),
         jmp("Lr5j_zrl_lp"),
         label("Lr5j_ac_sym"),
-        movRr(6L, 0L),
-        sarRi(6L, 63L),
-        movRr(2L, 0L),
-        xorRr(2L, 6L),
-        subRr(2L, 6L),
-        bsrRr(1L, 2L),
-        addRi(1L, 1L),
-        movRr(11L, 1L),
-        shlRi(11L, 1L),
-        addRr(11L, 4L),
-        movzxRm16(11L, 11L, 600L),
-        movRr(2L, 0L),
-        addRr(2L, 6L),
-        andRr(2L, 11L),
+        shlRi(0L, 2L),
+        addRr(0L, 7L),
+        movRm32(2L, 0L, 0L),
+        movRr(1L, 2L),
+        shrRi(1L, 16L),
+        andRi(2L, 65535L),
         movRr(11L, 9L),
         shlRi(11L, 4L),
         orRr(11L, 1L),
-        addRr(11L, 10L),
         shlRi(11L, 2L),
-        addRr(11L, 15L),
-        movRm32(0L, 11L, 2048L),
+        addRr(11L, 10L),
+        movRm32(0L, 11L, 0L),
         movRr(6L, 0L),
         shrRi(6L, 16L),
         andRi(0L, 65535L),
@@ -6447,10 +6503,7 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         label("Lr5j_ac_end"),
         cmpRi(3L, 62L),
         jcc("ge", "Lr5j_blk_done"),
-        movRr(11L, 10L),
-        shlRi(11L, 2L),
-        addRr(11L, 15L),
-        movRm32(0L, 11L, 2048L),
+        movRm32(0L, 10L, 0L),
         movRr(1L, 0L),
         shrRi(1L, 16L),
         andRi(0L, 65535L)
@@ -7694,8 +7747,8 @@ private fun xaR5xIdct8colAvxNovzu(acc: Any?, inOff: Any?, outOff: Any?, bias: An
     )
 }
 
-// Emit inline SWAR big-endian 32-bit JPEG refill into (r12=bb, r13=bc) from rbx=src_ptr (rbp=src_safe_end).
-// Jumps to Lr5j_dec_rb on real marker (0xFF <non-00>) or EOF during 0xFF escape. Clobbers rax, rdx, rsi, r11.
+// Emit inline MSB-aligned SWAR big-endian 32-bit JPEG refill into (r12=bb_msb, r13=bc) from rbx=src_ptr (rbp=src_safe_end).
+// Invariant: valid r13 bits occupy bits [64-r13 .. 63] of r12; bits [0 .. 63-r13] are ALWAYS 0!
 private fun xaR5xJdecRefill(acc: Any?, lblOk: Any?, lblSlow: Any?, lblSlp: Any?, lblSff: Any?, lblSdone: Any?): Any? {
     return xaAsm(
         acc,
@@ -7715,7 +7768,9 @@ private fun xaR5xJdecRefill(acc: Any?, lblOk: Any?, lblSlow: Any?, lblSlp: Any?,
         andRi(6L, -2139062144L),
         cmpRi(6L, 0L),
         jcc("ne", lblSlow),
-        shlRi(12L, 32L),
+        movRi(1L, 32L),
+        subRr(1L, 13L),
+        shlRcl(0L),
         orRr(12L, 0L),
         addRi(13L, 32L),
         addRi(3L, 4L),
@@ -7738,7 +7793,9 @@ private fun xaR5xJdecRefill(acc: Any?, lblOk: Any?, lblSlow: Any?, lblSlp: Any?,
         jcc("ne", lblSdone + "_b"),
         addRi(3L, 1L),
         label(lblSff),
-        shlRi(12L, 8L),
+        movRi(1L, 56L),
+        subRr(1L, 13L),
+        shlRcl(0L),
         orRr(12L, 0L),
         addRi(13L, 8L),
         jmp(lblSlp),
@@ -7749,8 +7806,7 @@ private fun xaR5xJdecRefill(acc: Any?, lblOk: Any?, lblSlow: Any?, lblSlp: Any?,
     )
 }
 
-// Emit inline 1..16-bit canonical JPEG Huffman slow decode from slow_base ([rsp+560] + tbl_off).
-// On match, consumes l bits from (r12=bb, r13=bc), puts sym (0..255) in rax, and jumps to lbl-got; else Lr5j_dec_rb.
+// Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned r12 (zero mask shift!).
 private fun xaR5xJdecSlow(acc: Any?, tblOff: Any?, lblLp: Any?, lblNxt: Any?, lblGot: Any?): Any? {
     val a0 = xaR5xJdecRefill(
         acc,
@@ -7770,38 +7826,21 @@ private fun xaR5xJdecSlow(acc: Any?, tblOff: Any?, lblLp: Any?, lblNxt: Any?, lb
         jcc("a", "Lr5j_dec_rb"),
         cmpRr(6L, 13L),
         jcc("a", "Lr5j_dec_rb"),
-        movRr(1L, 13L),
-        subRr(1L, 6L),
-        movRr(0L, 12L),
-        shrRcl(0L),
-        movRr(1L, 6L),
-        movRi(2L, 1L),
-        shlRcl(2L),
-        subRi(2L, 1L),
-        andRr(0L, 2L),
         movRr(2L, 6L),
         subRi(2L, 1L),
         shlRi(2L, 2L),
         addRr(2L, 11L),
-        movRm32(0L, 2L, 0L),
-        movsxRr(32L, 0L, 0L),
-        movRr(9L, 0L),
-        movRr(1L, 13L),
+        movRm32(9L, 2L, 0L),
+        movsxRr(32L, 9L, 9L),
+        movRi(1L, 64L),
         subRr(1L, 6L),
         movRr(0L, 12L),
         shrRcl(0L),
-        movRr(1L, 6L),
-        movRi(2L, 1L),
-        shlRcl(2L),
-        subRi(2L, 1L),
-        andRr(0L, 2L),
         cmpRr(0L, 9L),
         jcc("ge", lblNxt),
+        movRr(1L, 6L),
+        shlRcl(12L),
         subRr(13L, 6L),
-        movRr(2L, 6L),
-        subRi(2L, 1L),
-        shlRi(2L, 2L),
-        addRr(2L, 11L),
         movRm32(9L, 2L, 64L),
         movsxRr(32L, 9L, 9L),
         addRr(0L, 9L),
@@ -7818,8 +7857,7 @@ private fun xaR5xJdecSlow(acc: Any?, tblOff: Any?, lblLp: Any?, lblNxt: Any?, lb
     )
 }
 
-// Emit Baseline JPEG DC + AC Huffman decode into [rsp+0..127] (i16[64] natural order, range-checked [-1024,1023]).
-// Sets r14 = 0 if DC-only block, > 0 if any AC nonzero. Handles 11..16-bit slow codes inline; rolls back on marker/EOF/|c|>1023.
+// Emit Baseline JPEG DC + AC Huffman decode from MSB-aligned r12 (2-instr shr-54 peek, ~r12 sign-extend, 1-load qzz!).
 private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
     val a0 = xaAsm(
         xaR5xVex(acc, 1L, 0L, 1L, 0L, 239L, 0L, 0L, -1L),
@@ -7834,11 +7872,8 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         a1,
         cmpRi(13L, 10L),
         jcc("b", "Lr5j_dc_slow"),
-        movRr(1L, 13L),
-        subRi(1L, 10L),
         movRr(0L, 12L),
-        shrRcl(0L),
-        andRi(0L, 1023L),
+        shrRi(0L, 54L),
         movRm(11L, 4L, 552L),
         shlRi(0L, 2L),
         addRr(11L, 0L),
@@ -7849,11 +7884,12 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         andRi(1L, 31L),
         cmpRr(1L, 13L),
         jcc("a", "Lr5j_dec_rb"),
+        shlRcl(12L),
+        subRr(13L, 1L),
         movRr(6L, 0L),
         andRi(6L, 32L),
         cmpRi(6L, 0L),
         jcc("e", "Lr5j_dc_unf"),
-        subRr(13L, 1L),
         shrRi(0L, 10L),
         subRi(0L, 2048L),
         jmp("Lr5j_dc_have"),
@@ -7863,7 +7899,6 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
     val a2u = xaAsm(
         a2s,
         label("Lr5j_dc_unf"),
-        subRr(13L, 1L),
         shrRi(0L, 6L),
         label("Lr5j_dc_sym"),
         cmpRi(0L, 11L),
@@ -7877,23 +7912,19 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         a3,
         cmpRr(9L, 13L),
         jcc("a", "Lr5j_dec_rb"),
-        subRr(13L, 9L),
-        movRr(1L, 13L),
+        movRi(1L, 64L),
+        subRr(1L, 9L),
         movRr(0L, 12L),
         shrRcl(0L),
+        movRr(2L, 12L),
+        xorRi(2L, -1L),
+        shrRcl(2L),
+        negR(2L),
+        cmpRi(12L, 0L),
+        cmovcc("ge", 0L, 2L),
         movRr(1L, 9L),
-        movRi(11L, 1L),
-        shlRcl(11L),
-        subRi(11L, 1L),
-        andRr(0L, 11L),
-        movRr(1L, 9L),
-        subRi(1L, 1L),
-        movRi(6L, 1L),
-        shlRcl(6L),
-        movRr(2L, 0L),
-        subRr(2L, 11L),
-        cmpRr(0L, 6L),
-        cmovcc("b", 0L, 2L),
+        shlRcl(12L),
+        subRr(13L, 9L),
         label("Lr5j_dc_have"),
         movRm(7L, 4L, 520L),
         movRr(11L, 7L),
@@ -7905,7 +7936,7 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         movRm(11L, 4L, 544L)
     )
     val a5 = xaAsm(
-        xaR5xRaw(a4, listOf(73L, 15L, 191L, 19L)),
+        xaR5xRaw(a4, listOf(73L, 15L, 191L, 83L, 2L)),
         imulRr(0L, 2L),
         movMr(4L, 568L, 0L),
         movMr16(4L, 0L, 0L),
@@ -7922,11 +7953,8 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         a6,
         cmpRi(13L, 10L),
         jcc("b", "Lr5j_da_slow"),
-        movRr(1L, 13L),
-        subRi(1L, 10L),
         movRr(0L, 12L),
-        shrRcl(0L),
-        andRi(0L, 1023L),
+        shrRi(0L, 54L),
         shlRi(0L, 2L),
         addRr(0L, 10L),
         movRm32(0L, 0L, 0L),
@@ -7936,11 +7964,12 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         andRi(1L, 31L),
         cmpRr(1L, 13L),
         jcc("a", "Lr5j_dec_rb"),
+        shlRcl(12L),
+        subRr(13L, 1L),
         movRr(6L, 0L),
         andRi(6L, 32L),
         cmpRi(6L, 0L),
         jcc("e", "Lr5j_da_unf"),
-        subRr(13L, 1L),
         movRr(6L, 0L),
         shrRi(6L, 6L),
         andRi(6L, 15L),
@@ -7956,7 +7985,6 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
     val a7u = xaAsm(
         a7s,
         label("Lr5j_da_unf"),
-        subRr(13L, 1L),
         shrRi(0L, 6L),
         label("Lr5j_da_sym"),
         cmpRi(0L, 0L),
@@ -7985,39 +8013,33 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         a8,
         cmpRr(9L, 13L),
         jcc("a", "Lr5j_dec_rb"),
-        subRr(13L, 9L),
-        movRr(1L, 13L),
+        movRi(1L, 64L),
+        subRr(1L, 9L),
         movRr(0L, 12L),
         shrRcl(0L),
+        movRr(2L, 12L),
+        xorRi(2L, -1L),
+        shrRcl(2L),
+        negR(2L),
+        cmpRi(12L, 0L),
+        cmovcc("ge", 0L, 2L),
         movRr(1L, 9L),
-        movRi(11L, 1L),
-        shlRcl(11L),
-        subRi(11L, 1L),
-        andRr(0L, 11L),
-        movRr(1L, 9L),
-        subRi(1L, 1L),
-        movRi(6L, 1L),
-        shlRcl(6L),
-        movRr(2L, 0L),
-        subRr(2L, 11L),
-        cmpRr(0L, 6L),
-        cmovcc("b", 0L, 2L),
+        shlRcl(12L),
+        subRr(13L, 9L),
         label("Lr5j_da_st"),
         movRr(11L, 8L),
-        shlRi(11L, 1L),
-        addRr(11L, 7L)
-    )
-    val a10 = xaAsm(
-        xaR5xRaw(a9, listOf(73L, 15L, 191L, 19L)),
+        shlRi(11L, 2L),
+        addRr(11L, 7L),
+        movRm32(2L, 11L, 0L),
+        movRr(6L, 2L),
+        andRi(6L, 65535L),
+        movsxRr(32L, 2L, 2L),
+        sarRi(2L, 16L),
         imulRr(0L, 2L),
-        movRr(6L, 0L),
-        addRi(6L, 1024L),
-        cmpRi(6L, 2047L),
+        movRr(11L, 0L),
+        addRi(11L, 1024L),
+        cmpRi(11L, 2047L),
         jcc("a", "Lr5j_dec_rb"),
-        movRr(11L, 8L),
-        addRr(11L, 15L),
-        movzxRm8(6L, 11L, 16640L),
-        shlRi(6L, 1L),
         addRr(6L, 4L),
         movMr16(6L, 0L, 0L),
         movRi(14L, 1L),
@@ -8025,7 +8047,7 @@ private fun xaR5xJdecBlkHuff(acc: Any?): Any? {
         jmp("Lr5j_da_lp"),
         label("Lr5j_da_end")
     )
-    return a10
+    return a9
 }
 
 // Emit flt 15 mode=2 (Baseline 4:2:0 JPEG MCU-row decoder: fused Huffman + DC-only fast path + pure-VEX AVX2 IDCT).
@@ -8079,6 +8101,15 @@ private fun xaR5xJpegDecRowOnto(acc: Any?): Any? {
         addRr(3L, 2L),
         movRm(12L, 8L, 8L),
         movRm(13L, 8L, 16L),
+        cmpRi(13L, 0L),
+        jcc("ne", "Lr5j_in_sh"),
+        xorRr(12L, 12L),
+        jmp("Lr5j_in_dn"),
+        label("Lr5j_in_sh"),
+        movRi(1L, 64L),
+        subRr(1L, 13L),
+        shlRcl(12L),
+        label("Lr5j_in_dn"),
         movRm(0L, 8L, 24L),
         movMr(4L, 496L, 0L),
         movRm(0L, 8L, 32L),
@@ -8136,7 +8167,7 @@ private fun xaR5xJpegDecRowOnto(acc: Any?): Any? {
         movMr(4L, 544L, 2L),
         movMr(4L, 552L, 15L),
         movRr(2L, 15L),
-        addRi(2L, 16768L),
+        addRi(2L, 16896L),
         movMr(4L, 560L, 2L),
         jmp("Lr5j_db_go"),
         label("Lr5j_db_c"),
@@ -8157,13 +8188,13 @@ private fun xaR5xJpegDecRowOnto(acc: Any?): Any? {
         subRi(7L, 3L),
         movMr(4L, 520L, 7L),
         movRr(2L, 15L),
-        addRi(2L, 16512L),
+        addRi(2L, 16640L),
         movMr(4L, 544L, 2L),
         movRr(2L, 15L),
         addRi(2L, 8192L),
         movMr(4L, 552L, 2L),
         movRr(2L, 15L),
-        addRi(2L, 17792L),
+        addRi(2L, 17920L),
         movMr(4L, 560L, 2L),
         label("Lr5j_db_go")
     )
@@ -8235,6 +8266,15 @@ private fun xaR5xJpegDecRowOnto(acc: Any?): Any? {
         label("Lr5j_dec_ok"),
         xorRr(7L, 7L),
         label("Lr5j_dec_fin"),
+        cmpRi(13L, 0L),
+        jcc("ne", "Lr5j_ou_sh"),
+        xorRr(12L, 12L),
+        jmp("Lr5j_ou_dn"),
+        label("Lr5j_ou_sh"),
+        movRi(1L, 64L),
+        subRr(1L, 13L),
+        shrRcl(12L),
+        label("Lr5j_ou_dn"),
         movRm(8L, 4L, 416L),
         movRm(2L, 4L, 392L),
         subRr(3L, 2L),
@@ -11591,6 +11631,14 @@ private fun xaR5xVp8LpfIr(): Any? {
         shrRi(11L, 19L),
         jmp("Lr5v_vp8_row_recon"),
         label("Lr5v_dis_idct"),
+        movRr(0L, 7L),
+        andRi(0L, 524288L),
+        cmpRi(0L, 0L),
+        jcc("e", "Lr5v_dis_idct_go"),
+        movRr(11L, 7L),
+        shrRi(11L, 20L),
+        jmp("Lr5v_lpf_plane"),
+        label("Lr5v_dis_idct_go"),
         movRr(11L, 7L),
         shrRi(11L, 19L),
         jmp("Lr5v_vp8_idct"),
@@ -11870,7 +11918,7 @@ private fun xaR5xVp8LpfIr(): Any? {
         addRr(6L, 0L),
         jmp(11L)
     )
-    return reverse(xaR5xVp8P0RowOnto(xaR5xVp8RowReconOnto(xaR5xVp8RowResOnto(xaR5xVp8IdctOnto(xaR5xVp8ResOnto(xaAsm(a9, label(29L), movRm(0L, 4L, 64L), addRi(4L, 104L), ret())))))))
+    return reverse(xaR5xVp8LpfPlaneOnto(xaR5xVp8P0RowOnto(xaR5xVp8RowReconOnto(xaR5xVp8RowResOnto(xaR5xVp8IdctOnto(xaR5xVp8ResOnto(xaAsm(a9, label(29L), movRm(0L, 4L, 64L), addRi(4L, 104L), ret()))))))))
 }
 
 // Store 8 transposed V-chunk rows from xmm0..xmm7 to [rcx] in MB mode (6B p2..q2 at -3..+2).

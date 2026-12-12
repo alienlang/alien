@@ -824,20 +824,29 @@
       dst
       (pack-zz-bytes! (fx+ nat 1) off (u8-vec-set dst (fx+ off (nat-to-zz-idx nat)) nat))))
 
-  ;; Builds 18944-byte R5 flt=16 Baseline 4:2:0 decoder table once per scan.
+  ;; Packs 64 combined u32 entries: (qzz[k] << 16) | (zz_nat[k] * 2) so AC decode loads BOTH q and byte offset in 1 load!
+  (def- pack-qzz-comb! ((qt i64-vec) (zz u8-vec) (i i64) (off i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 64)
+      dst
+      (let* ((q (i64-vec-ref qt i))
+             (bo (fxshl (u8-vec-ref zz i) 1))
+             (w (fxor (fxshl (fxand q 65535) 16) bo)))
+        (pack-qzz-comb! qt zz (fx+ i 1) off (u8-vec-set-u32 dst (fx+ off (fxshl i 2)) w)))))
+
+  ;; Builds 19456-byte L1d-hot R5 flt=16 Baseline 4:2:0 decoder table (10-bit fused DC/AC + combined q|zz_off!).
   (def- build-jdec-r5-tab ((dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                            (qy i64-vec) (qc i64-vec)) -> u8-vec
-    (let* (((t0 !u8-vec) (pack-jh-fused! dc0 0 0 (u8-vec-make 18944 0)))
+    (let* (((t0 !u8-vec) (pack-jh-fused! dc0 0 0 (u8-vec-make 19456 0)))
            ((t1 !u8-vec) (pack-jh-fused! ac0 0 4096 t0))
            ((t2 !u8-vec) (pack-jh-fused! dc1 0 8192 t1))
            ((t3 !u8-vec) (pack-jh-fused! ac1 0 12288 t2))
-           ((t4 !u8-vec) (pack-q-i16! qy 0 16384 t3))
-           ((t5 !u8-vec) (pack-q-i16! qc 0 16512 t4))
-           ((t6 !u8-vec) (pack-zz-bytes! 0 16640 t5))
-           ((t7 !u8-vec) (pack-jh-slow! dc0 16768 t6))
-           ((t8 !u8-vec) (pack-jh-slow! ac0 17280 t7))
-           ((t9 !u8-vec) (pack-jh-slow! dc1 17792 t8)))
-      (ops/freeze-u8-local (pack-jh-slow! ac1 18304 t9))))
+           (zz (ops/freeze-u8-local (pack-zz-bytes! 0 0 (u8-vec-make 64 0))))
+           ((t4 !u8-vec) (pack-qzz-comb! qy zz 0 16384 t3))
+           ((t5 !u8-vec) (pack-qzz-comb! qc zz 0 16640 t4))
+           ((t6 !u8-vec) (pack-jh-slow! dc0 16896 t5))
+           ((t7 !u8-vec) (pack-jh-slow! ac0 17408 t6))
+           ((t8 !u8-vec) (pack-jh-slow! dc1 17920 t7)))
+      (ops/freeze-u8-local (pack-jh-slow! ac1 18432 t8))))
 
   ;; Writes a signed 64-bit little-endian integer into affine u8-vec v at byte offset o.
   (def- put-s64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
