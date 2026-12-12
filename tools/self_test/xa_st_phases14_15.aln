@@ -347,13 +347,35 @@
                       "\"$cli\" --file /nonexistent-a11 --run h 2>&1 | tail -n 1; "
                       "\"$cli\" --file /dev/zero --run h 2>&1 | tail -n 1"))
          (r (sys-exec (list "/bin/sh" "-c" script "_" cli-bin d) ""))
-         (out (cadr r)))
-    (if (equal out (cat "42\n44\n6\n"
-                        "xa_cli: error: input file not found: .\n"
-                        "xa_cli: error: input file not found: /nonexistent-a11\n"
-                        "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n"))
-      nil
-      (cat "SecA11 non-regular inputs: " (xat-trunc out 400)))))
+         (out (cadr r))
+         (eacces-sh (cat "cli=$(readlink -f \"$1\") && cd \"$2\" && "
+                         "printf '(def main () 1)\\n' > u.aln && chmod 000 u.aln && "
+                         "printf '(import um)\\n(def main () (um/f))\\n' > imp.aln && "
+                         "printf '(module um (export f) (def f () 1))\\n' > um.aln && chmod 000 um.aln && "
+                         "printf 'u.aln\\n' > ok.man && printf 's.aln\\n' > u.man && chmod 000 u.man && "
+                         "trap 'chmod 600 u.aln um.aln u.man 2>/dev/null || true' EXIT; "
+                         "for cmd in "
+                         "  \"--json --file u.aln --bin o1\" "
+                         "  \"--json --file imp.aln --bin o2\" "
+                         "  \"--json --aln-manifest u.man --bin o3\" "
+                         "  \"--json --aln-manifest ok.man --bin o4\" "
+                         "  \"--json --jit-aln u.aln --sandbox\" "
+                         "  \"--json --compile-daemon --daemon-input u.aln\"; do "
+                         "  res=$($cli $cmd 2>&1); rc=$?; "
+                         "  [ \"$rc\" -eq 1 ] || { echo \"BAD_RC:$cmd:$rc:$res\"; exit 1; }; "
+                         "  printf '%s' \"$res\" | grep -q '\"ok\":false' || { echo \"NO_JSON:$cmd:$res\"; exit 1; }; "
+                         "  printf '%s' \"$res\" | grep -q 'Backtrace:' && { echo \"BT:$cmd:$res\"; exit 1; }; "
+                         "done; echo EACCES_OK"))
+         (re (sys-exec (list "/bin/sh" "-c" eacces-sh "_" cli-bin d) "")))
+    (cond
+      ((not (equal out (cat "42\n44\n6\n"
+                            "xa_cli: error: input file not found: .\n"
+                            "xa_cli: error: input file not found: /nonexistent-a11\n"
+                            "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n")))
+       (cat "SecA11 non-regular inputs: " (xat-trunc out 400)))
+      ((not (and (fx= (car re) 0) (equal (cadr re) "EACCES_OK\n")))
+       (cat "SecA11 unreadable EACCES --json guard: " (xat-trunc (cat (cadr re) (nth 2 re)) 400)))
+      (t nil))))
 
 ;; A12: --eval-fast reports parse errors as parse errors (daemon is private to td).
 (def xat-sec-toolchain-a12 (cli-bin td) (!fs !exec)
