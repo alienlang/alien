@@ -1658,12 +1658,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     } else if (al_equal(hn, "int") && al_equal(argc, int64_t{1})) {
       return xa_typ_eval(al_head(args), env, al_cons(al_list(int64_t{8}), kstk), state);
+    } else if (al_equal(hn, "mod") && al_equal(argc, int64_t{2})) {
+      return xa_typ_eval(al_nth(int64_t{1}, args), env, al_cons(al_list(int64_t{8}), kstk), state);
     } else if (al_equal(argc, int64_t{2}) &&
-      (al_equal(hn, "+") ||
-        al_equal(hn, "-") ||
-        al_equal(hn, "*") ||
-        al_equal(hn, "/") ||
-        al_equal(hn, "mod"))) {
+      (al_equal(hn, "+") || al_equal(hn, "-") || al_equal(hn, "*") || al_equal(hn, "/"))) {
       return xa_typ_eval(
         al_head(args),
         env,

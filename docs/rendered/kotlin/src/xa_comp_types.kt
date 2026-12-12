@@ -1126,7 +1126,10 @@ fun xaTypEvalCall(hn0: Any?, args: Any?, env: Any?, kstk: Any?, state: Any?): An
                 (hn == "int" && argc == 1L) -> {
                     return xaTypEval(args.first, env, Pair(listOf(8L), kstk), state)
                 }
-                (argc == 2L && (hn == "+" || hn == "-" || hn == "*" || hn == "/" || hn == "mod")) -> {
+                (hn == "mod" && argc == 2L) -> {
+                    return xaTypEval(nth(1L, args), env, Pair(listOf(8L), kstk), state)
+                }
+                (argc == 2L && (hn == "+" || hn == "-" || hn == "*" || hn == "/")) -> {
                     return xaTypEval(args.first, env, Pair(listOf(9L, nth(1L, args), env), kstk), state)
                 }
                 (xaVluBiP(hn, argc)) != null -> {

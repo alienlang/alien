@@ -1741,7 +1741,7 @@ private fun xaGtypApcvBiSlow(hn: Any?, args_orig: Any?, arg_vals: Any?, env: Any
                     return Pair(if (argc > 0L) xaGtypNumResType(arg_vals, dyn2.first, "i64") else "i64", dyn2)
                 }
                 (hn == "mod" && argc == 2L) -> {
-                    return Pair(xaGtypNumResType(arg_vals, dyn1.first, "i64"), dyn1)
+                    return Pair(xaGtypNumResType(arg_vals.second, dyn1.first, "i64"), dyn1)
                 }
                 (xaStrIn(hn, "<", "<=", ">", ">=", "=")) != null -> {
                     val dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1)

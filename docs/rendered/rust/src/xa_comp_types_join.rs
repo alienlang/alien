@@ -2128,20 +2128,18 @@ pub fn xa_gtyp_lam_arg_provisional(e: Val, ta: Val, tk: Val, dyn_: Val) -> Val {
 }
 
 /// Unifies builtin call arguments, skipping unconstrained actuals before consulting the signature table.
-/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols.
+/// `symbol-to-string` also accepts the bool and nil singletons alongside symbols, and open unification
+/// variables stay unbound against widening numeric supertypes (`int`/`num`) so they are not over-widened.
 pub fn xa_gtyp_chk_bi_args(hn: Val, argc: Val, args: Val, idx: Val, state: Val, dyn_: Val) -> Val {
     if args.is_none() {
         dyn_
     } else {
         let ta = head(args);
         let tk = (if ta.is_none() { None } else { xa_gtyp_norm_base(xa_typ_builtin_arg_type(hn, argc, idx)) });
+        let da = (if tk.is_none() { None } else { xa_gtyp_deref(ta, head(dyn_)) });
         if (tk.is_none() ||
-            ((hn == "symbol-to-string") &&
-                (argc == 1) &&
-                al_truthy(&({
-                    let da = xa_gtyp_deref(ta, head(dyn_));
-                    ((da == "bool") || (da == "nil"))
-                })))) {
+            (((tk == "int") || (tk == "num")) && pairp(da) && (head(da) == "uv")) ||
+            ((hn == "symbol-to-string") && (argc == 1) && ((da == "bool") || (da == "nil")))) {
             xa_gtyp_chk_bi_args(hn, argc, tail(args), (idx + 1), state, dyn_)
         } else {
             let ur = xa_gtyp_compat_one(ta, tk, dyn_);
