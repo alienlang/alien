@@ -1012,9 +1012,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - **184** public (**225** total) machine-checked Lean 4 proofs across 15 files
   - **AlienOS Wireless Networking ([Guide](docs/ALIEN-OS-WIRELESS-GUIDE.md) · [v3 Spec](docs/ALIEN-OS-WIRELESS-DESIGN.md) · [v4 Spec](docs/ALIEN-OS-WIRELESS-V4-DESIGN.md) · [Wasm32 Lab](examples/alien_os/wireless_lab/wireless_lab_wasm.aln) · [Bridge](examples/alien_os/desktop/web/desktop_wireless_bridge.mjs) · [results](bench/alien_os/aliennet_wireless_results.json)):**
     - Modern-only FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 GCMP-256, 802.11r FT-SAE, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
-    - **#1** across every v3+v4 decision kernel (**0.68-1.65 ns** vs GCC `-O3` `1.77-4.16 ns`, Rust `-O3` `1.70-2.09 ns`)
-    - **11.22 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.02 ns` and Rust `12.92 ns`) and **38.13 ns** canonical `AOSWL1 v2` encode+validate (C11 `38.55 ns`, Rust `53.99 ns`)
-    - **33.45 ns** BLE 10-frag (**1.83x** faster than C11 `61.09 ns`, **2.65x** Rust `88.63 ns`) and **209.62 ns** v4 4-slot 40-frag BLE (C11 `294.85 ns`, Rust `238.48 ns`)
+    - **#1** across every v3+v4 decision kernel (**1.02-1.65 ns** vs GCC `-O3` `1.77-4.23 ns`, Rust `-O3` `1.73-2.09 ns`)
+    - **11.22 ns** WPA3 EAPOL-M3 parse+classify (beating C11 `17.02 ns` and Rust `12.92 ns`) and **38.73 ns** canonical `AOSWL1 v2` encode+validate (C11 `38.97 ns`, Rust `54.67 ns`)
+    - **33.45 ns** BLE 10-frag (**1.83x** faster than C11 `61.09 ns`, **2.65x** Rust `88.63 ns`) and **221.74 ns** v4 4-slot 40-frag BLE (C11 `299.84 ns`, Rust `241.74 ns`)
     - **133.20 / 135.90 ns** 6LoWPAN 12-frag reassembly (C11 `186.58 / 185.98 ns`, Rust `162.06 / 200.80 ns`) and **85.13 / 86.53 ns** 4x1500 B WWAN NTB16/32 (C11 `107.26 / 103.76 ns`, Rust `99.85 / 101.76 ns`)
     - **1.52x** faster constant-time `HMAC-SHA-384` (**1.29 us** vs OpenSSL `3.5.9` `1.96 us`, **40/40** x86-64 + AArch64 `--ct-check-all` PASS)
     - **47.6 KiB** gz9 (`127.5 KiB` raw) zero-import lazy Wasm32 wireless lab
