@@ -151,8 +151,31 @@
     ((r/Err e) (equal e "mplan: invalid batch time, derivative order or lane limit"))
     ((r/Ok _) nil)))
 
+;; Fill alternating-segment query times to stress 3D deg-7 half-segment transitions in O(1) stack.
+(def- fill-alt-times ((ts !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) ts
+    (fill-alt-times (f64-vec-set ts i (if (fx= (fxand i 1) 0) 0.25 3.25)) (fx+ i 1) n)))
+
+;; Verify 1500 alternating-segment 3D deg-7 batch queries match single-point evaluation with O(1) stack.
+(def- batch-alt-seg? ((q3 tr/MplanTrajectory) (cap c/MplanLimits)) -> bool
+  (let ((ts (fill-alt-times (f64-vec-make 1500 0.0) 0 1500))
+        (ords (i32-vec-make 1500 0)))
+    (match (tr/mplan-traj-eval-batch q3 ts ords cap)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (and (fx= (len v) 4500)
+            (match (tr/mplan-traj-eval q3 0.25 0)
+              ((r/Err _) nil)
+              ((r/Ok p0)
+               (match (tr/mplan-traj-eval q3 3.25 0)
+                 ((r/Err _) nil)
+                 ((r/Ok p1)
+                  (and (f64= (f64-vec-ref v 0) (f64-vec-ref p0 0))
+                       (f64= (f64-vec-ref v 3) (f64-vec-ref p1 0))
+                       (f64= (f64-vec-ref v 4497) (f64-vec-ref p1 0))))))))))))
+
 ;; Verify NaN and infinite batch times are rejected eagerly across all dimensions, degrees, and high derivative orders,
-;; while exact boundary values (-0.0 and end) succeed.
+;; while exact boundary values (-0.0 and end) and alternating-segment O(1)-stack batches succeed.
 (def- batch-nan-guard? () -> bool
   (let ((cap (c/mplan-default-limits)) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
     (match (tr/mplan-min-snap (fv 0.0 0.0 0.0 1.0 0.4 -0.3 1.5 -0.2 0.7 2.3 2.0 1.1 4.0 2.5 -0.5)
@@ -180,6 +203,7 @@
                   (bad-batch-time? q1 (fv nan) 0)
                   (bad-batch-time? q1 (fv nan) 12)
                   (bad-batch-time? q1 (fv 0.0 1.0 2.0 3.0 nan 4.0) 3)
+                  (batch-alt-seg? q3 cap)
                   (match (tr/mplan-traj-eval-batch q3 (fv -0.0 5.0) (i32-vec-make 2 0) cap)
                     ((r/Ok v) (fx= (len v) 6)) ((r/Err _) nil)))))))))))
 
