@@ -1953,27 +1953,33 @@ private fun xaAirM4bInlineThinPhase(fns: Any?, tc: Any?, thin: Any?, rtEst: Any?
         return null
     } else {
         val room = (6L * (xaAirM4bFnsInsts(fns, 0L) + rtEst)) / 100L
-        if (xaListLen(fns) < 64L) {
-            val p1 = xaAirM4bThinPass(fns, tc, thin, true, room, null, null)
-            val p2 = xaAirM4bThinPass(nth(0L, p1), tc, thin, null, nth(1L, p1), nth(2L, p1), null)
-            if ((nth(2L, p2)) != null) {
-                return nth(0L, p2)
-            } else {
+        when {
+            room <= 0L -> {
                 return null
             }
-        } else {
-            val bks = xaAirLptPartition(xaAirM4bInlWeightIdx(fns, 0L, null), 16L)
-            val rv = pmapVec(xaAirM4bAirInlWorker, xaAirM4bAirInlTasks(bks, tc, thin, null))
-            val emap = xaAirM4bInlCollectEdits(rv, 0L, rv.size, emptyMap())
-            if (emap.size == 0L) {
-                return null
-            } else {
-                val p1 = xaAirM4bThinPick(fns, 0L, emap, true, room, null, null)
-                val p2 = xaAirM4bThinPick(nth(0L, p1), 0L, emap, null, nth(1L, p1), nth(2L, p1), null)
+            xaListLen(fns) < 64L -> {
+                val p1 = xaAirM4bThinPass(fns, tc, thin, true, room, null, null)
+                val p2 = xaAirM4bThinPass(nth(0L, p1), tc, thin, null, nth(1L, p1), nth(2L, p1), null)
                 if ((nth(2L, p2)) != null) {
                     return nth(0L, p2)
                 } else {
                     return null
+                }
+            }
+            else -> {
+                val bks = xaAirLptPartition(xaAirM4bInlWeightIdx(fns, 0L, null), 16L)
+                val rv = pmapVec(xaAirM4bAirInlWorker, xaAirM4bAirInlTasks(bks, tc, thin, null))
+                val emap = xaAirM4bInlCollectEdits(rv, 0L, rv.size, emptyMap())
+                if (emap.size == 0L) {
+                    return null
+                } else {
+                    val p1 = xaAirM4bThinPick(fns, 0L, emap, true, room, null, null)
+                    val p2 = xaAirM4bThinPick(nth(0L, p1), 0L, emap, null, nth(1L, p1), nth(2L, p1), null)
+                    if ((nth(2L, p2)) != null) {
+                        return nth(0L, p2)
+                    } else {
+                        return null
+                    }
                 }
             }
         }
