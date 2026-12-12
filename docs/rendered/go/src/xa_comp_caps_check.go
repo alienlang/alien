@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -3371,24 +3371,6 @@ func xaRstlSplit(args any, k any, acc any) any {
 	}
 }
 
-// Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
-func xaRstlNths(tmp any, i any, n any, acc any) any {
-	if (i >= n) {
-		return reverse(acc)
-	} else {
-		return xaRstlNths(tmp, (i + 1), n, alCons([]any{alSym("__xa_b_nth"), i, tmp}, acc))
-	}
-}
-
-// Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
-func xaRstlCdrs(e any, n any) any {
-	if (n <= 0) {
-		return e
-	} else {
-		return xaRstlCdrs([]any{alSym("__xa_b_cdr"), e}, (n - 1))
-	}
-}
-
 // Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
 // `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
 func xaRstlRebuild(shape any, args any) any {
@@ -3487,32 +3469,57 @@ func xaRstlApplyNames(lead any, i any, acc any) any {
 	}
 }
 
+// Temporary symbol holding the i-th tail cursor (`__xa_rest_apply_tail` for 0, `__xa_rest_apply_t<i>` for i > 0).
+func xaRstlTailSym(i any) any {
+	if (i == 0) {
+		return alSym("__xa_rest_apply_tail")
+	} else {
+		return alSym(alCat("__xa_rest_apply_t", alStr(i)))
+	}
+}
+
+// Builds the fixed-argument extractions `(__xa_b_car t_0) ... (__xa_b_car t_{n-1})` from the narrowed tail cursors.
+func xaRstlStepCars(i any, n any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaRstlStepCars((i + 1), n, alCons([]any{alSym("__xa_b_car"), xaRstlTailSym(i)}, acc))
+	}
+}
+
 // Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
 // exactly as the evaluator and the runtime's own arity errors word it, trailing newline included, so an
-// `xa-try` sees the same message in every mode. A tail that is not a proper list never reaches here:
-// `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
-func xaRstlApplyErr(shape any, k any, nlead any) any {
+// `xa-try` sees the same message in every mode. Using the constant count `got` avoids emitting a `len` call
+// on an un-narrowed non-list tail inside dead branches.
+func xaRstlApplyErrN(shape any, k any, got any) any {
 	return []any{
 		alSym("__xa_b_error"),
-		[]any{
-			alSym("__xa_b_cat"),
-			[]any{
-				alSym("__xa_b_cat"),
-				alCat("Arity mismatch: ", alCat(func() any { if alEqual(alHead(shape), "d") { return alStr(alTail(shape)) }; return "function" }(), alCat(" expects at least ", alCat(alStr(k), func() any { if alEqual(k, 1) { return " argument, got " }; return " arguments, got " }())))),
-				[]any{
-					alSym("__xa_b_number-to-string"),
-					[]any{alSym("__xa_b_fx+"), nlead, []any{alSym("__xa_b_len"), alSym("__xa_rest_apply_tail")}},
-				},
-			},
-			"\n",
-		},
+		alCat("Arity mismatch: ", alCat(func() any { if alEqual(alHead(shape), "d") { return alStr(alTail(shape)) }; return "function" }(), alCat(" expects at least ", alCat(alStr(k), alCat(func() any { if alEqual(k, 1) { return " argument, got " }; return " arguments, got " }(), alCat(alStr(got), "\n")))))),
+	}
+}
+
+// Tail-recursively builds the nested `let` + `pairp` ladder from `i = need - 1` down to `0` so each cursor
+// variable is narrowed to `pair` before its `car`/`cdr` and short proper lists report exact constant count `nlead + i`.
+func xaRstlApplyShortLoop(shape any, k any, nlead any, i any, acc any) any {
+	if (i < 0) {
+		return acc
+	} else {
+		ti := xaRstlTailSym(i)
+		chk := []any{
+			alSym("if"),
+			[]any{alSym("__xa_b_pairp"), ti},
+			acc,
+			xaRstlApplyErrN(shape, k, (nlead + i)),
+		}
+		step := func() any { if (i > 0) { return []any{alSym("let"), []any{[]any{ti, []any{alSym("__xa_b_cdr"), xaRstlTailSym((i - 1))}}}, chk} }; return chk }()
+		return xaRstlApplyShortLoop(shape, k, nlead, (i - 1), step)
 	}
 }
 
 // Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
-// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
-// guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
-// the missing fixed arguments plus the packed rest list.
+// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a nested
+// `pairp` ladder narrows each cursor and rejects a short list, and each cursor supplies one fixed argument
+// plus the final packed rest list.
 func xaRstlApplyNarrow(shape any, lead any, need any, tail any, proper any) any {
 	nlead := xaListLen(lead)
 	bnds := xaAppendFast(xaRstlApplyBnds(lead, 0, nil), []any{[]any{alSym("__xa_rest_apply_tail"), tail}})
@@ -3521,17 +3528,12 @@ func xaRstlApplyNarrow(shape any, lead any, need any, tail any, proper any) any 
 		xaAppendFast(
 			xaRstlApplyNames(lead, 0, nil),
 			xaAppendFast(
-				xaRstlNths(alSym("__xa_rest_apply_tail"), 0, need, nil),
-				[]any{xaRstlCdrs(alSym("__xa_rest_apply_tail"), need)},
+				xaRstlStepCars(0, need, nil),
+				[]any{[]any{alSym("__xa_b_cdr"), xaRstlTailSym((need - 1))}},
 			),
 		),
 	)
-	short := []any{
-		alSym("if"),
-		[]any{alSym("__xa_b_pairp"), xaRstlCdrs(alSym("__xa_rest_apply_tail"), (need - 1))},
-		call,
-		xaRstlApplyErr(shape, (nlead + need), nlead),
-	}
+	short := xaRstlApplyShortLoop(shape, (nlead + need), nlead, (need - 1), call)
 	return []any{alSym("let*"), bnds, xaRstlApplyGuard(short, proper)}
 }
 

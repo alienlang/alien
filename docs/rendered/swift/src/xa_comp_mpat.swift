@@ -2558,13 +2558,13 @@ func xaMpatPushItems(_ ritems: Any?, _ rem: Any?) -> Any? {
     }
 }
 
-/// Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-/// field's sub-pattern; returns `(slot . stk)`.
+/// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+/// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 func xaMpatPslotItem(_ it: Any?, _ rem: Any?, _ full: Any?) -> Any? {
     if xaProperListP(it) == nil {
         return (nil, rem)
     } else if xaListLen(it) == 4 {
-        return (["D", nth(3, it)], rem)
+        return (["D", nth(3, it)], (full != nil ? ((nth(2, it), "p"), rem) : rem))
     } else if xaListLen(it) == 3 {
         return (nil, ((nth(2, it), "p"), rem))
     } else if xaListLen(it) == 2 {
@@ -2619,13 +2619,18 @@ func xaMpatPslotsFull(_ p: Any?) -> Any? {
     return xaMpatPslotsLoop([(p, "p")], nil, true)
 }
 
-/// Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-/// sub-pattern; returns `(item . vals)`.
+/// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+/// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 func xaMpatPfillItem(_ it: Any?, _ vals: Any?, _ full: Any?) -> Any? {
     if xaProperListP(it) == nil {
         return (it, vals)
     } else if xaListLen(it) == 4 {
-        return ([nth(0, it), nth(1, it), nth(2, it), vals.0], vals.1)
+        if full != nil {
+            let r = xaMpatPfillEval(nth(2, it), vals.1, nil, full)
+            return ([nth(0, it), nth(1, it), r.0, vals.0], r.1)
+        } else {
+            return ([nth(0, it), nth(1, it), nth(2, it), vals.0], vals.1)
+        }
     } else if xaListLen(it) == 3 {
         let r = xaMpatPfillEval(nth(2, it), vals, nil, full)
         return ([nth(0, it), nth(1, it), r.0], r.1)

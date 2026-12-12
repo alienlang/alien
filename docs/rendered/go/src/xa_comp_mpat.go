@@ -3116,13 +3116,13 @@ func xaMpatPushItems(ritems any, rem any) any {
 	}
 }
 
-// Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-// field's sub-pattern; returns `(slot . stk)`.
+// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 func xaMpatPslotItem(it any, rem any, full any) any {
 	if (xaProperListP(it) == nil) {
 		return alCons(nil, rem)
 	} else if alEqual(xaListLen(it), 4) {
-		return alCons([]any{"D", nth(3, it)}, rem)
+		return alCons([]any{"D", nth(3, it)}, func() any { if alTruthy(full) { return alCons(alCons(nth(2, it), "p"), rem) }; return rem }())
 	} else if alEqual(xaListLen(it), 3) {
 		return alCons(nil, alCons(alCons(nth(2, it), "p"), rem))
 	} else if alEqual(xaListLen(it), 2) {
@@ -3184,13 +3184,18 @@ func xaMpatPslotsFull(p any) any {
 	return xaMpatPslotsLoop([]any{alCons(p, "p")}, nil, true)
 }
 
-// Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-// sub-pattern; returns `(item . vals)`.
+// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 func xaMpatPfillItem(it any, vals any, full any) any {
 	if (xaProperListP(it) == nil) {
 		return alCons(it, vals)
 	} else if alEqual(xaListLen(it), 4) {
-		return alCons([]any{nth(0, it), nth(1, it), nth(2, it), alHead(vals)}, alTail(vals))
+		if alTruthy(full) {
+			r := xaMpatPfillEval(nth(2, it), alTail(vals), nil, full)
+			return alCons([]any{nth(0, it), nth(1, it), alHead(r), alHead(vals)}, alTail(r))
+		} else {
+			return alCons([]any{nth(0, it), nth(1, it), nth(2, it), alHead(vals)}, alTail(vals))
+		}
 	} else if alEqual(xaListLen(it), 3) {
 		r := xaMpatPfillEval(nth(2, it), vals, nil, full)
 		return alCons([]any{nth(0, it), nth(1, it), alHead(r)}, alTail(r))

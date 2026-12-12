@@ -1877,6 +1877,8 @@ fun xaeT12FvBinderHeadP(s: String): Boolean {
         s == "mv-let" ||
         s == "if-some" ||
         s == "when-some" ||
+        s == "if-match" ||
+        s == "when-match" ||
         s == "case" ||
         s == "match" ||
         s == "recv-match" ||
@@ -2111,6 +2113,7 @@ fun xaeT12FvPatVarP(x: Any?, smap: Any?): Boolean {
             (!(s == "_") &&
                 !(s == "t") &&
                 !(s == "nil") &&
+                (s.length == 0L || !(s[0] == 58L)) &&
                 stringFind(s, "/", 0L) < 0L &&
                 (xaeDvarLookup(x, smap)) == null &&
                 (smap[sym("__t12var:" + s)]) == null)
@@ -2175,9 +2178,8 @@ fun xaeT12PutVars(vs: Any?, smap: Any?): Any? {
     }
 }
 
-// Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-// pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-// binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+// Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+// type patterns without treating keys, default expressions, or types as binders.
 fun xaeT12FvPatNames(stk: Any?, smap: Any?, sc: Any?): Any? {
     when {
         !pairp(stk) -> {
@@ -2185,14 +2187,20 @@ fun xaeT12FvPatNames(stk: Any?, smap: Any?, sc: Any?): Any? {
         }
         pairp(stk.first) -> {
             val p = stk.first
-            if (!(symbolp(p.first) && p.first != null) ||
-                run {
-                    val hs = stringDowncase(p.first.toString())
-                    (hs == "quote" || hs == "__xa_vec_lit")
-                }) {
-                return xaeT12FvPatNames(stk.second, smap, sc)
-            } else {
-                return xaeT12FvPatNames(xaeT12PushElems(p.second, stk.second), smap, sc)
+            val hs = if (symbolp(p.first) && p.first != null) stringDowncase(p.first.toString()) else ""
+            when {
+                (hs == "" || hs == "quote" || hs == "__xa_vec_lit") -> {
+                    return xaeT12FvPatNames(stk.second, smap, sc)
+                }
+                hs == "record" -> {
+                    return xaeT12FvPatNames(xaeT12ePatRecItems(p.second, stk.second), smap, sc)
+                }
+                (hs == ":" && xaeProperListP(p) != null && xaeProperListLenLoop(p, 0L) == 3L) -> {
+                    return xaeT12FvPatNames(Pair(nth(1L, p), stk.second), smap, sc)
+                }
+                else -> {
+                    return xaeT12FvPatNames(xaeT12PushElems(p.second, stk.second), smap, sc)
+                }
             }
         }
         xaeT12FvPatVarP(stk.first, smap) -> {
@@ -2272,7 +2280,12 @@ fun xaeT12FvPushClauses(cls: Any?, sc: Any?, mode: Long, smap: Any?, stk: Any?):
                 sc,
                 mode,
                 smap,
-                xaeT12FvPushBody(cls.first.second, xaeT12ClauseBinds(cls.first.first, smap, sc), stk)
+                xaeT12eFvPushPatCode(
+                    cls.first.first,
+                    sc,
+                    smap,
+                    xaeT12FvPushBody(cls.first.second, xaeT12ClauseBinds(cls.first.first, smap, sc), stk)
+                )
             )
         }
     }
@@ -2583,6 +2596,20 @@ fun xaeT12FvPushBinder(e: Any?, sc: Any?, smap: Any?, rem: Any?): Any? {
                 true,
                 smap,
                 xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem)))
+            )
+        }
+        (hs == "if-match" || hs == "when-match") -> {
+            val pat = xaeT12NthOr(1L, e)
+            val scrut = xaeT12NthOr(2L, e)
+            val rest = xaeT12Tail(3L, e)
+            val psc = xaeT12ClauseBinds(pat, smap, sc)
+            val thenEs = if (hs == "if-match") if (pairp(rest)) listOf(rest.first) else null else rest
+            val elseEs = if (hs == "if-match" && pairp(rest)) rest.second else null
+            return xaeT12eFvPushPatCode(
+                pat,
+                sc,
+                smap,
+                Pair(Pair(scrut, sc), xaeT12FvPushBody(thenEs, psc, xaeT12FvPushBody(elseEs, sc, rem)))
             )
         }
         (hs == "bind" || hs == "mv-let") -> {
@@ -4114,6 +4141,20 @@ fun xaeT12ScPush(x: Any?, hs: String, env: Any?, stk: Any?, smap: Any?): Any? {
                 smap
             )
         }
+        (hs == "if-match" || hs == "when-match") -> {
+            val pat = xaeT12NthOr(1L, x)
+            val scrut = xaeT12NthOr(2L, x)
+            val rest = xaeT12Tail(3L, x)
+            val penv = Pair(xaeT12ClauseBinds(pat, smap, env.first), env.second)
+            val thenEs = if (hs == "if-match") if (pairp(rest)) listOf(rest.first) else null else rest
+            val elseEs = if (hs == "if-match" && pairp(rest)) rest.second else null
+            return xaeT12eScPushPatCode(
+                pat,
+                env,
+                smap,
+                Pair(Pair(scrut, env), xaeT12ScPushList(thenEs, penv, xaeT12ScPushList(elseEs, env, stk)))
+            )
+        }
         hs == "match" -> {
             return Pair(Pair(xaeT12NthOr(1L, x), env), xaeT12ScPushCls(xaeT12Tail(2L, x), env, stk, smap))
         }
@@ -4453,10 +4494,15 @@ fun xaeT12ScPushCls(cls: Any?, env: Any?, stk: Any?, smap: Any?): Any? {
             return xaeT12ScPushCls(
                 cls.second,
                 env,
-                xaeT12ScPushList(
-                    cls.first.second,
-                    Pair(xaeT12ClauseBinds(cls.first.first, smap, env.first), env.second),
-                    stk
+                xaeT12eScPushPatCode(
+                    cls.first.first,
+                    env,
+                    smap,
+                    xaeT12ScPushList(
+                        cls.first.second,
+                        Pair(xaeT12ClauseBinds(cls.first.first, smap, env.first), env.second),
+                        stk
+                    )
                 ),
                 smap
             )

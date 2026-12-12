@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 107 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1345,14 +1345,173 @@ def xae_t12e_wr_fix(node, env, smap, tpset):
         return xae_t12e_wr_fix_direct(node, env, smap, tpset)
 
 # Shadows every variable symbol of a pattern in write-check scope `env`.
+# Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+# local
+def xae_t12e_kw_name(x):
+    if (symbolp(x) and (not (x is None)) and (not al_eq(x, True))):
+        s = str(x)
+        if ((al_len(s) >= 2) and al_num_eq(al_at(s, 0), 58)):
+            return s
+        else:
+            return None
+    else:
+        return None
+
+# Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+def xae_t12e_pat_rec_items(its, stk):
+    if (not pairp(its)):
+        return stk
+    else:
+        it = head(its)
+        if (not (pairp(it) and al_truthy(xae_proper_list_p(it)))):
+            return xae_t12e_pat_rec_items(tail(its), stk)
+        else:
+            n = xae_proper_list_len_loop(it, 0)
+            if (al_num_eq(n, 1) and al_truthy(xae_t12e_kw_name(head(it)))):
+                kw = xae_t12e_kw_name(head(it))
+                return xae_t12e_pat_rec_items(tail(its), cons(string_to_symbol(al_sub(kw, 1, al_len(kw))), stk))
+            elif al_num_eq(n, 2):
+                return xae_t12e_pat_rec_items(tail(its), cons(nth(1, it), stk))
+            elif (al_num_eq(n, 3) or al_num_eq(n, 4)):
+                return xae_t12e_pat_rec_items(tail(its), cons(nth(2, it), stk))
+            else:
+                return xae_t12e_pat_rec_items(tail(its), stk)
+
+# Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+# local
+def xae_t12e_pat_slots_l(stk, acc):
+    if (not pairp(stk)):
+        return reverse(acc)
+    else:
+        p = head(stk)
+        rem = tail(stk)
+        if (not (pairp(p) and symbolp(head(p)) and (not (head(p) is None)) and al_truthy(xae_proper_list_p(p)))):
+            return xae_t12e_pat_slots_l(rem, acc)
+        else:
+            hs = string_downcase(str(head(p)))
+            if (al_equal(hs, "quote") or al_equal(hs, "__xa_vec_lit")):
+                return xae_t12e_pat_slots_l(rem, acc)
+            elif (al_equal(hs, ":") and al_num_eq(xae_proper_list_len_loop(p, 0), 3)):
+                return xae_t12e_pat_slots_l(cons(nth(1, p), rem), cons(["T", nth(2, p)], acc))
+            elif al_equal(hs, "record"):
+                return xae_t12e_pat_slots_rec(tail(p), rem, acc)
+            else:
+                return xae_t12e_pat_slots_l(xae_t12_push_elems(tail(p), rem), acc)
+
+# Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+# local
+def xae_t12e_pat_slots_rec(its, rem, acc):
+    if (not pairp(its)):
+        return xae_t12e_pat_slots_l(rem, acc)
+    else:
+        it = head(its)
+        if (not (pairp(it) and al_truthy(xae_proper_list_p(it)))):
+            return xae_t12e_pat_slots_rec(tail(its), rem, acc)
+        else:
+            n = xae_proper_list_len_loop(it, 0)
+            if al_num_eq(n, 4):
+                return xae_t12e_pat_slots_rec(tail(its), rem, cons(["D", nth(3, it)], acc))
+            elif al_num_eq(n, 3):
+                return xae_t12e_pat_slots_rec(tail(its), cons(nth(2, it), rem), acc)
+            elif al_num_eq(n, 2):
+                return xae_t12e_pat_slots_rec(tail(its), cons(nth(1, it), rem), acc)
+            else:
+                return xae_t12e_pat_slots_rec(tail(its), rem, acc)
+
+# Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+def xae_t12e_fv_push_pat_code(pat, sc, smap, stk):
+    return xae_t12e_fv_push_slots(xae_t12e_pat_slots_l([pat], None), sc, smap, stk)
+
+# Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+# local
+def xae_t12e_fv_push_slots(slots, sc, smap, stk):
+    if (not pairp(slots)):
+        return stk
+    else:
+        s = head(slots)
+        return xae_t12e_fv_push_slots(tail(slots), sc, smap, (cons(cons(nth(1, s), sc), stk) if al_equal(head(s), "D") else (xae_t12_fv_push_spec(nth(1, s), sc, smap, stk) if al_equal(head(s), "T") else stk)))
+
+# Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+def xae_t12e_sc_push_pat_code(pat, env, smap, stk):
+    return xae_t12e_sc_push_slots(xae_t12e_pat_slots_l([pat], None), env, smap, stk)
+
+# Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+# local
+def xae_t12e_sc_push_slots(slots, env, smap, stk):
+    if (not pairp(slots)):
+        return stk
+    else:
+        s = head(slots)
+        return xae_t12e_sc_push_slots(tail(slots), env, smap, (cons(cons(nth(1, s), env), stk) if al_equal(head(s), "D") else (xae_t12_sc_push_spec(nth(1, s), env, stk, smap) if al_equal(head(s), "T") else stk)))
+
+# Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 # local
 def xae_t12e_wr_shadow_pat(pat, env):
-    if (symbolp(pat) and (not (pat is None))):
-        return map_put(env, string_downcase(str(pat)), sym("shadow"))
-    elif pairp(pat):
-        return xae_t12e_wr_shadow_pat(tail(pat), xae_t12e_wr_shadow_pat(head(pat), env))
-    else:
+    return xae_t12e_wr_shadow_stk([pat], env)
+
+# Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+# local
+def xae_t12e_wr_shadow_stk(stk, env):
+    if (not pairp(stk)):
         return env
+    elif pairp(head(stk)):
+        p = head(stk)
+        hs = (string_downcase(str(head(p))) if (symbolp(head(p)) and (not (head(p) is None))) else "")
+        if (al_equal(hs, "quote") or al_equal(hs, "__xa_vec_lit")):
+            return xae_t12e_wr_shadow_stk(tail(stk), env)
+        elif al_equal(hs, "record"):
+            return xae_t12e_wr_shadow_stk(xae_t12e_pat_rec_items(tail(p), tail(stk)), env)
+        elif (al_equal(hs, ":") and
+            al_truthy(xae_proper_list_p(p)) and
+            al_num_eq(xae_proper_list_len_loop(p, 0), 3)):
+            return xae_t12e_wr_shadow_stk(cons(nth(1, p), tail(stk)), env)
+        else:
+            return xae_t12e_wr_shadow_stk(cons(head(p), cons(tail(p), tail(stk))), env)
+    elif (symbolp(head(stk)) and (not (head(stk) is None))):
+        return xae_t12e_wr_shadow_stk(tail(stk), map_put(env, string_downcase(str(head(stk))), sym("shadow")))
+    else:
+        return xae_t12e_wr_shadow_stk(tail(stk), env)
+
+# Rewrites record default expressions inside a pattern under outer scope `env`.
+# local
+def xae_t12e_wr_pat(pat, env, smap, tpset):
+    if (not (pairp(pat) and
+        symbolp(head(pat)) and
+        (not (head(pat) is None)) and
+        al_truthy(xae_proper_list_p(pat)))):
+        return pat
+    else:
+        hs = string_downcase(str(head(pat)))
+        if (al_equal(hs, "quote") or al_equal(hs, "__xa_vec_lit")):
+            return pat
+        elif al_equal(hs, "record"):
+            return cons(head(pat), xae_t12e_wr_pat_rec(tail(pat), env, smap, tpset, None))
+        elif (al_equal(hs, ":") and al_num_eq(xae_proper_list_len_loop(pat, 0), 3)):
+            return [head(pat), xae_t12e_wr_pat(nth(1, pat), env, smap, tpset), nth(2, pat)]
+        else:
+            return cons(head(pat), xae_t12e_wr_pat_list(tail(pat), env, smap, tpset, None))
+
+# Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+# local
+def xae_t12e_wr_pat_list(ps, env, smap, tpset, acc):
+    if (not pairp(ps)):
+        return xae_rev_onto(acc, ps)
+    else:
+        return xae_t12e_wr_pat_list(tail(ps), env, smap, tpset, cons(xae_t12e_wr_pat(head(ps), env, smap, tpset), acc))
+
+# Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+# local
+def xae_t12e_wr_pat_rec(its, env, smap, tpset, acc):
+    if (not pairp(its)):
+        return xae_rev_onto(acc, its)
+    else:
+        it = head(its)
+        if (not (pairp(it) and al_truthy(xae_proper_list_p(it)))):
+            return xae_t12e_wr_pat_rec(tail(its), env, smap, tpset, cons(it, acc))
+        else:
+            n = xae_proper_list_len_loop(it, 0)
+            nit = ([nth(0, it), nth(1, it), nth(2, it), xae_t12e_wr_expr(nth(3, it), env, smap, tpset)] if al_num_eq(n, 4) else ([nth(0, it), nth(1, it), xae_t12e_wr_pat(nth(2, it), env, smap, tpset)] if al_num_eq(n, 3) else ([nth(0, it), xae_t12e_wr_pat(nth(1, it), env, smap, tpset)] if al_num_eq(n, 2) else it)))
+            return xae_t12e_wr_pat_rec(tail(its), env, smap, tpset, cons(nit, acc))
 
 # Rewrites a list of expressions for element write checks under `env`.
 # local
@@ -1399,7 +1558,7 @@ def xae_t12e_wr_cond(cls, env, smap, tpset, acc):
         cl = head(cls)
         return xae_t12e_wr_cond(tail(cls), env, smap, tpset, cons((xae_t12e_wr_exprs(cl, env, smap, tpset, None) if pairp(cl) else cl), acc))
 
-# Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+# Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 # local
 def xae_t12e_wr_cls(cls, env, pat_p: bool, smap, tpset, acc):
     if (not pairp(cls)):
@@ -1407,8 +1566,9 @@ def xae_t12e_wr_cls(cls, env, pat_p: bool, smap, tpset, acc):
     else:
         cl = head(cls)
         if pairp(cl):
+            npat = (xae_t12e_wr_pat(head(cl), env, smap, tpset) if al_truthy(pat_p) else head(cl))
             cenv = (xae_t12e_wr_shadow_pat(head(cl), env) if al_truthy(pat_p) else env)
-            return xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cons(head(cl), xae_t12e_wr_exprs(tail(cl), cenv, smap, tpset, None)), acc))
+            return xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cons(npat, xae_t12e_wr_exprs(tail(cl), cenv, smap, tpset, None)), acc))
         else:
             return xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cl, acc))
 
@@ -1508,21 +1668,22 @@ def xae_t12e_wr_expr(e, env, smap, tpset):
             pairp(args) and
             pairp(tail(args)) and
             pairp(tail(tail(args)))):
+            npat = xae_t12e_wr_pat(head(args), env, smap, tpset)
             benv = xae_t12e_wr_shadow_pat(head(args), env)
             ne = xae_t12e_wr_expr(head(tail(args)), env, smap, tpset)
             if al_equal(hs, "if-match"):
                 if pairp(tail(tail(tail(args)))):
                     return [
                         hd,
-                        head(args),
+                        npat,
                         ne,
                         xae_t12e_wr_expr(nth(2, args), benv, smap, tpset),
                         xae_t12e_wr_expr(nth(3, args), env, smap, tpset)
                     ]
                 else:
-                    return [hd, head(args), ne, xae_t12e_wr_expr(nth(2, args), benv, smap, tpset)]
+                    return [hd, npat, ne, xae_t12e_wr_expr(nth(2, args), benv, smap, tpset)]
             else:
-                return cons(hd, cons(head(args), cons(ne, xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None))))
+                return cons(hd, cons(npat, cons(ne, xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None))))
         else:
             return xae_t12e_wr_fix(xae_t12e_wr_exprs(e, env, smap, tpset, None), env, smap, tpset)
 

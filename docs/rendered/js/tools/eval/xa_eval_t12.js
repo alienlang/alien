@@ -1936,8 +1936,14 @@ function xaeT12FvBinderHeadP(s) {
                 (
                   al_equal(s, "when-some") ||
                   (
-                    al_equal(s, "case") ||
-                    (al_equal(s, "match") || (al_equal(s, "recv-match") || al_equal(s, "cond")))
+                    al_equal(s, "if-match") ||
+                    (
+                      al_equal(s, "when-match") ||
+                      (
+                        al_equal(s, "case") ||
+                        (al_equal(s, "match") || (al_equal(s, "recv-match") || al_equal(s, "cond")))
+                      )
+                    )
                   )
                 )
               )
@@ -2253,10 +2259,13 @@ function xaeT12FvPatVarP(x, smap) {
                     (
                       al_bool((!(al_equal(s, "nil")))) &&
                       (
-                        al_bool((stringFind(s, "/", 0n) < 0n)) &&
+                        (al_bool((al_len(s) === 0n)) || al_bool((!(al_at(s, 0n) === 58n)))) &&
                         (
-                          al_bool((xaeDvarLookup(x, smap) === null)) &&
-                          al_bool(((smap.get(stringToSymbol(("__t12var:" + s))) ?? null) === null))
+                          al_bool((stringFind(s, "/", 0n) < 0n)) &&
+                          (
+                            al_bool((xaeDvarLookup(x, smap) === null)) &&
+                            al_bool(((smap.get(stringToSymbol(("__t12var:" + s))) ?? null) === null))
+                          )
                         )
                       )
                     )
@@ -2313,21 +2322,21 @@ function xaeT12PutVars(vs, smap) {
 }
 
 /**
- * Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
- * pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
- * binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+ * Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+ * type patterns without treating keys, default expressions, or types as binders.
  */
 function xaeT12FvPatNames(stk, smap, sc) {
   if ((!pairp(stk))) {
     return sc;
   } else if (pairp(head(stk))) {
     const p = head(stk);
-    if (((!(symbolp(head(p)) && (!(head(p) === null)))) ||
-      al_truthy((() => {
-        const hs = stringDowncase(al_str(head(p)));
-        return (al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"));
-      })()))) {
+    const hs = ((symbolp(head(p)) && (!(head(p) === null))) ? stringDowncase(al_str(head(p))) : "");
+    if ((al_equal(hs, "") || al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"))) {
       return xaeT12FvPatNames(tail(stk), smap, sc);
+    } else if (al_equal(hs, "record")) {
+      return xaeT12FvPatNames(xaeT12ePatRecItems(tail(p), tail(stk)), smap, sc);
+    } else if ((al_equal(hs, ":") && al_truthy(xaeProperListP(p)) && (xaeProperListLenLoop(p, 0n) === 3n))) {
+      return xaeT12FvPatNames(cons(nth(1n, p), tail(stk)), smap, sc);
     } else {
       return xaeT12FvPatNames(xaeT12PushElems(tail(p), tail(stk)), smap, sc);
     }
@@ -2393,7 +2402,12 @@ function xaeT12FvPushClauses(cls, sc, mode, smap, stk) {
   } else if (al_truthy(xaeT12RecvAfterP(head(head(cls))))) {
     return xaeT12FvPushClauses(tail(cls), sc, mode, smap, xaeT12FvPushBody(tail(head(head(cls))), sc, xaeT12FvPushBody(tail(head(cls)), sc, stk)));
   } else {
-    return xaeT12FvPushClauses(tail(cls), sc, mode, smap, xaeT12FvPushBody(tail(head(cls)), xaeT12ClauseBinds(head(head(cls)), smap, sc), stk));
+    return xaeT12FvPushClauses(tail(cls), sc, mode, smap, xaeT12eFvPushPatCode(
+      head(head(cls)),
+      sc,
+      smap,
+      xaeT12FvPushBody(tail(head(cls)), xaeT12ClauseBinds(head(head(cls)), smap, sc), stk)
+    ));
   }
 }
 
@@ -2694,6 +2708,19 @@ function xaeT12FvPushBinder(e, sc, smap, rem) {
     const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
     const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
     return xaeT12FvPushBndSpecs(sbs, sc, true, smap, xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem))));
+  } else if ((al_equal(hs, "if-match") || al_equal(hs, "when-match"))) {
+    const pat = xaeT12NthOr(1n, e);
+    const scrut = xaeT12NthOr(2n, e);
+    const rest = xaeT12Tail(3n, e);
+    const psc = xaeT12ClauseBinds(pat, smap, sc);
+    const thenEs = (al_equal(hs, "if-match") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-match") && pairp(rest)) ? tail(rest) : null);
+    return xaeT12eFvPushPatCode(
+      pat,
+      sc,
+      smap,
+      cons(cons(scrut, sc), xaeT12FvPushBody(thenEs, psc, xaeT12FvPushBody(elseEs, sc, rem)))
+    );
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     return xaeT12FvPushVarSpecs(bs, nsc, smap, cons(
       cons((pairp(tail(tail(e))) ? head(tail(tail(e))) : null), sc),
@@ -4034,6 +4061,19 @@ function xaeT12ScPush(x, hs, env, stk, smap) {
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     const benv = xaeT12ScEnvAdd(xaeT12NthOr(1n, x), env);
     return xaeT12ScPushVarSpecs(xaeT12NthOr(1n, x), benv, cons(cons(xaeT12NthOr(2n, x), env), xaeT12ScPushList(xaeT12Tail(3n, x), benv, stk)), smap);
+  } else if ((al_equal(hs, "if-match") || al_equal(hs, "when-match"))) {
+    const pat = xaeT12NthOr(1n, x);
+    const scrut = xaeT12NthOr(2n, x);
+    const rest = xaeT12Tail(3n, x);
+    const penv = cons(xaeT12ClauseBinds(pat, smap, head(env)), tail(env));
+    const thenEs = (al_equal(hs, "if-match") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-match") && pairp(rest)) ? tail(rest) : null);
+    return xaeT12eScPushPatCode(
+      pat,
+      env,
+      smap,
+      cons(cons(scrut, env), xaeT12ScPushList(thenEs, penv, xaeT12ScPushList(elseEs, env, stk)))
+    );
   } else if (al_equal(hs, "match")) {
     return cons(cons(xaeT12NthOr(1n, x), env), xaeT12ScPushCls(xaeT12Tail(2n, x), env, stk, smap));
   } else if (al_equal(hs, "recv-match")) {
@@ -4320,7 +4360,12 @@ function xaeT12ScPushCls(cls, env, stk, smap) {
   } else if (al_truthy(xaeT12RecvAfterP(head(head(cls))))) {
     return xaeT12ScPushCls(tail(cls), env, xaeT12ScPushList(head(cls), env, stk), smap);
   } else {
-    return xaeT12ScPushCls(tail(cls), env, xaeT12ScPushList(tail(head(cls)), cons(xaeT12ClauseBinds(head(head(cls)), smap, head(env)), tail(env)), stk), smap);
+    return xaeT12ScPushCls(tail(cls), env, xaeT12eScPushPatCode(
+      head(head(cls)),
+      env,
+      smap,
+      xaeT12ScPushList(tail(head(cls)), cons(xaeT12ClauseBinds(head(head(cls)), smap, head(env)), tail(env)), stk)
+    ), smap);
   }
 }
 

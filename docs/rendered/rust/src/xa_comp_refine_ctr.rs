@@ -1,6 +1,4 @@
-// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
-fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
-fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
+// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -651,13 +649,23 @@ pub fn xa_ref_wr_env_adds(env: Val, bs: Val, let_p: Val) -> Val {
     }
 }
 
-/// Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-/// a pattern binds names in shapes this pass does not model.
+/// Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+/// handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 pub fn xa_ref_wr_env_shadow(stk: Val, env: Val) -> Val {
     if stk.is_none() {
         env
     } else if pairp(head(stk)) {
-        xa_ref_wr_env_shadow(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), env)
+        let p = head(stk);
+        let hn = (if symbolp(head(p)) { xa_ref_low(head(p)) } else { "" });
+        if al_truthy(&(xa_str_in(hn, "quote", "__xa_vec_lit"))) {
+            xa_ref_wr_env_shadow(tail(stk), env)
+        } else if (hn == "record") {
+            xa_ref_wr_env_shadow(xa_ref_fv_push_rec_items(tail(p), tail(stk)), env)
+        } else if ((hn == ":") && al_truthy(&(xa_proper_list_p(p))) && (xa_list_len(p) == 3)) {
+            xa_ref_wr_env_shadow(cons(nth(1, p), tail(stk)), env)
+        } else {
+            xa_ref_wr_env_shadow(cons(head(p), cons(tail(p), tail(stk))), env)
+        }
     } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
         xa_ref_wr_env_shadow(tail(stk), xa_avl_put(xa_ref_low(head(stk)), " ?sh", env))
     } else {
@@ -709,8 +717,8 @@ pub fn xa_ref_wr_letstar_items(bs: Val, env: Val, acc: Val) -> Val {
     }
 }
 
-/// Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-/// under a scope where every pattern symbol is shadowed when `pat-p`.
+/// Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+/// expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 pub fn xa_ref_wr_clause_items(cls: Val, env: Val, pat_p: Val, acc: Val) -> Val {
     if cls.is_none() {
         reverse(acc)
@@ -718,10 +726,12 @@ pub fn xa_ref_wr_clause_items(cls: Val, env: Val, pat_p: Val, acc: Val) -> Val {
         xa_rev_prepend(acc, vec![cons(sym("tail"), cls)])
     } else if (pairp(head(cls)) && al_truthy(&(xa_proper_list_p(head(cls))))) {
         let cenv = (if al_truthy(&(pat_p)) { xa_ref_wr_env_shadow(vec![head(head(cls))], env) } else { env });
-        xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(
-            vec![sym("s"), cons(cons(sym("r"), head(head(cls))), xa_ref_wr_items(tail(head(cls)), cenv, None))],
-            acc
-        ))
+        let hitem = if al_truthy(&(pat_p)) {
+            vec![sym("p"), head(head(cls)), env]
+        } else {
+            cons(sym("r"), head(head(cls)))
+        };
+        xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(vec![sym("s"), cons(hitem, xa_ref_wr_items(tail(head(cls)), cenv, None))], acc))
     } else {
         xa_ref_wr_clause_items(tail(cls), env, pat_p, cons(cons(sym("r"), head(cls)), acc))
     }
@@ -798,8 +808,64 @@ pub fn xa_ref_wr_plan_bind(x: Val, hs: Val, env: Val) -> Val {
     }
 }
 
-/// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-/// list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+/// Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+/// then-branch while keeping the else-branch under the outer scope `env`.
+pub fn xa_ref_wr_plan_some(x: Val, hs: Val, env: Val) -> Val {
+    let bs0 = nth(1, x);
+    let rest = tail(tail(x));
+    let is_if = (hs == "if-some");
+    let then_es = (if al_truthy(&(is_if)) { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+    let else_es = (if (al_truthy(&(is_if)) && pairp(rest)) { tail(rest) } else { None });
+    if (pairp(bs0) &&
+        symbolp(head(bs0)) &&
+        al_truthy(&(xa_proper_list_p(bs0))) &&
+        (xa_list_len(bs0) == 2)) {
+        let benv = xa_ref_wr_env_add(env, xa_ref_wr_let_bnd(bs0, env));
+        cons(
+            cons(sym("r"), head(x)),
+            cons(
+                vec![sym("s"), vec![cons(sym("r"), head(bs0)), vec![sym("e"), nth(1, bs0), env]]],
+                xa_append_fast(xa_ref_wr_items(then_es, benv, None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    } else if pairp(bs0) {
+        let r = xa_ref_wr_letstar_items(bs0, env, None);
+        cons(
+            cons(sym("r"), head(x)),
+            cons(
+                vec![sym("s"), head(r)],
+                xa_append_fast(xa_ref_wr_items(then_es, tail(r), None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    } else {
+        xa_ref_wr_items(x, env, None)
+    }
+}
+
+/// Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+/// under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+pub fn xa_ref_wr_plan_ifm(x: Val, hs: Val, env: Val) -> Val {
+    let pat = nth(1, x);
+    let scrut = nth(2, x);
+    let rest = tail(tail(tail(x)));
+    let is_if = (hs == "if-match");
+    let penv = xa_ref_wr_env_shadow(vec![pat], env);
+    let then_es = (if al_truthy(&(is_if)) { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+    let else_es = (if (al_truthy(&(is_if)) && pairp(rest)) { tail(rest) } else { None });
+    cons(
+        cons(sym("r"), head(x)),
+        cons(
+            vec![sym("p"), pat, env],
+            cons(
+                vec![sym("e"), scrut, env],
+                xa_append_fast(xa_ref_wr_items(then_es, penv, None), xa_ref_wr_items(else_es, env, None))
+            )
+        )
+    )
+}
+
+/// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+/// walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 pub fn xa_ref_wr_plan(x: Val, env: Val) -> Val {
     let hs = (if symbolp(head(x)) { xa_ref_low(head(x)) } else { "" });
     if xa_proper_list_p(x).is_none() {
@@ -812,6 +878,10 @@ pub fn xa_ref_wr_plan(x: Val, env: Val) -> Val {
         xa_ref_wr_plan_bind(x, hs, env)
     } else if (al_truthy(&(xa_str_in(hs, "bind", "mv-let"))) && (xa_list_len(x) >= 3)) {
         xa_ref_wr_plan_bind(x, hs, env)
+    } else if (al_truthy(&(xa_str_in(hs, "if-some", "when-some"))) && (xa_list_len(x) >= 3)) {
+        xa_ref_wr_plan_some(x, hs, env)
+    } else if (al_truthy(&(xa_str_in(hs, "if-match", "when-match"))) && (xa_list_len(x) >= 4)) {
+        xa_ref_wr_plan_ifm(x, hs, env)
     } else if (al_truthy(&(xa_str_in(hs, "match", "case"))) && pairp(tail(x))) {
         cons(
             cons(sym("r"), head(x)),
@@ -993,6 +1063,88 @@ pub fn xa_ref_wr_eval(x: Val, env: Val, cx: Val, kstk: Val) -> Val {
     }
 }
 
+/// Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+pub fn xa_ref_wr_pat_items(xs: Val, env: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(xs).is_none() {
+        xa_rev_prepend(acc, vec![cons(sym("tail"), xs)])
+    } else {
+        xa_ref_wr_pat_items(tail(xs), env, cons(vec![sym("p"), head(xs), env], acc))
+    }
+}
+
+/// Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+/// nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+pub fn xa_ref_wr_pat_rec_items(its: Val, env: Val, acc: Val) -> Val {
+    if its.is_none() {
+        reverse(acc)
+    } else if pairp(its).is_none() {
+        xa_rev_prepend(acc, vec![cons(sym("tail"), its)])
+    } else if (pairp(head(its)).is_none() || xa_proper_list_p(head(its)).is_none()) {
+        xa_ref_wr_pat_rec_items(tail(its), env, cons(cons(sym("r"), head(its)), acc))
+    } else {
+        let it = head(its);
+        let n = xa_list_len(it);
+        let item = (if (n == 4) { vec![
+            sym("s"),
+            vec![
+                cons(sym("r"), nth(0, it)),
+                cons(sym("r"), nth(1, it)),
+                cons(sym("r"), nth(2, it)),
+                vec![sym("e"), nth(3, it), env]
+            ]
+        ] } else { (if (n == 3) { vec![
+            sym("s"),
+            vec![cons(sym("r"), nth(0, it)), cons(sym("r"), nth(1, it)), vec![sym("p"), nth(2, it), env]]
+        ] } else { (if (n == 2) { vec![sym("s"), vec![cons(sym("r"), nth(0, it)), vec![sym("p"), nth(1, it), env]]] } else { cons(sym("r"), it) }) }) });
+        xa_ref_wr_pat_rec_items(tail(its), env, cons(item, acc))
+    }
+}
+
+/// Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+pub fn xa_ref_wr_pat(p: Val, env: Val, cx: Val, kstk: Val) -> Val {
+    if (pairp(p).is_none() || xa_mpat_pslots_p(p).is_none()) {
+        xa_ref_wr_cont(p, cx, kstk)
+    } else {
+        let hn = xa_mpat_hn(p);
+        if (hn == "record") {
+            xa_ref_wr_step(cx, cons(
+                vec![
+                    sym("s"),
+                    cons(cons(sym("r"), head(p)), xa_ref_wr_pat_rec_items(tail(p), env, None)),
+                    None,
+                    None,
+                    None
+                ],
+                kstk
+            ))
+        } else if ((hn == ":") && al_truthy(&(xa_proper_list_p(p))) && (xa_list_len(p) == 3)) {
+            xa_ref_wr_step(cx, cons(
+                vec![
+                    sym("s"),
+                    vec![cons(sym("r"), head(p)), vec![sym("p"), nth(1, p), env], cons(sym("r"), nth(2, p))],
+                    None,
+                    None,
+                    None
+                ],
+                kstk
+            ))
+        } else {
+            xa_ref_wr_step(cx, cons(
+                vec![
+                    sym("s"),
+                    cons(cons(sym("r"), head(p)), xa_ref_wr_pat_items(tail(p), env, None)),
+                    None,
+                    None,
+                    None
+                ],
+                kstk
+            ))
+        }
+    }
+}
+
 /// Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 /// `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 pub fn xa_ref_wr_step(cx: Val, kstk: Val) -> Val {
@@ -1012,6 +1164,8 @@ pub fn xa_ref_wr_step(cx: Val, kstk: Val) -> Val {
             xa_ref_wr_step(cx, cons(vec![head(fr), tail(items), acc, nth(3, fr), tail(it)], rem))
         } else if al_eq(head(it), sym("s")) {
             xa_ref_wr_step(cx, cons(vec![sym("s"), nth(1, it), None, None, None], cons(nfr, rem)))
+        } else if al_eq(head(it), sym("p")) {
+            xa_ref_wr_pat(nth(1, it), nth(2, it), cx, cons(nfr, rem))
         } else {
             xa_ref_wr_eval(nth(1, it), nth(2, it), cx, cons(nfr, rem))
         }
@@ -1042,7 +1196,7 @@ pub fn xa_ref_wr_any_ctr_p(ps: Val, rtab: Val, tnames: Val) -> Val {
 }
 
 /// True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-/// `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+/// `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 pub fn xa_ref_wr_binders_p(stk: Val, n: Val) -> Val {
     if (stk.is_none() || (n > 200000)) {
         (n > 200000)
@@ -1051,7 +1205,17 @@ pub fn xa_ref_wr_binders_p(stk: Val, n: Val) -> Val {
         if (symbolp(head(x)) && al_truthy(&(xa_str_in(xa_ref_low(head(x)), "quote", "quasiquote")))) {
             xa_ref_wr_binders_p(tail(stk), (n + 1))
         } else if (symbolp(head(x)) &&
-            al_truthy(&(xa_str_in(xa_ref_low(head(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let")))) {
+            al_truthy(&(xa_str_in(
+                xa_ref_low(head(x)),
+                "lambda",
+                "let",
+                "let*",
+                "par-let",
+                "bind",
+                "mv-let",
+                "if-some",
+                "when-some"
+            )))) {
             true
         } else {
             xa_ref_wr_binders_p(cons(head(x), cons(tail(x), tail(stk))), (n + 1))

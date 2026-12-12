@@ -557,6 +557,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xae_t12_tp_push_elems(auto es, auto stk);
 [[nodiscard]] AlVal xae_t12_tp_push(auto xs, int64_t mode, auto stk);
 [[nodiscard]] AlVal xae_t12_rec_push(auto items, auto stk);
+[[nodiscard]] AlVal xae_t12_tail(int64_t k, auto x);
+[[nodiscard]] AlVal xae_t12_nth_or(int64_t k, auto x);
 [[nodiscard]] AlVal xae_t12_sc_decl(auto f, auto env, auto stk, auto smap);
 [[nodiscard]] AlVal xae_t12_sc_chk_decl(auto f, std::string hs, auto env, auto smap);
 [[nodiscard]] AlVal xae_t12_sc_push_decl(auto f, std::string hs, auto env, auto stk, auto smap);
@@ -2411,6 +2413,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(s, "mv-let") ||
     al_equal(s, "if-some") ||
     al_equal(s, "when-some") ||
+    al_equal(s, "if-match") ||
+    al_equal(s, "when-match") ||
     al_equal(s, "case") ||
     al_equal(s, "match") ||
     al_equal(s, "recv-match") ||
@@ -2643,6 +2647,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return ((!(al_equal(s, "_"))) &&
         (!(al_equal(s, "t"))) &&
         (!(al_equal(s, "nil"))) &&
+        ((al_len(s) == int64_t{0}) || (!(al_at_c<0>(s) == int64_t{58}))) &&
         (al_string_find(s, "/", int64_t{0}) < int64_t{0}) &&
         al_is_null(xae_dvar_lookup(x, smap)) &&
         al_is_null(al_get(smap, al_sym(al_cat("__t12var:", s)))));
@@ -2702,20 +2707,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Adds the variables a `match` pattern binds to the scope map: a quoted or vector-literal datum binds nothing, a list
-/// pattern binds only in its arguments (its head names a constructor, `or`, `cons`, `list` or `vec`), and a bare symbol
-/// binds unless it is `_`, `t`, `nil`, qualified or an ADT variant, so `'y` or a nullary `Y` leave a body's `y` free.
+/// Adds the variables a `match` pattern binds to the scope map, handling `record` puns/sub-patterns and `(: pat T)`
+/// type patterns without treating keys, default expressions, or types as binders.
 [[nodiscard]] AlVal xae_t12_fv_pat_names(auto stk, auto smap, auto sc) {
   if (!al_is_pair(stk)) {
     return sc;
   } else if (al_is_pair(al_head(stk))) {
     const auto p = al_head(stk);
-    if ((!(al_is_sym(al_head(p)) && (!al_is_null(al_head(p))))) ||
-      al_truthy([&]() -> AlVal {
-        const auto hs = al_string_downcase(al_str(al_head(p)));
-        return (al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit"));
-      }())) {
+    const auto hs = al_if((al_is_sym(al_head(p)) && (!al_is_null(al_head(p)))), [&]() { return al_string_downcase(al_str(al_head(p))); }, [&]() { return ""; });
+    if (al_equal(hs, "") || al_equal(hs, "quote") || al_equal(hs, "__xa_vec_lit")) {
       return xae_t12_fv_pat_names(al_tail(stk), smap, sc);
+    } else if (al_equal(hs, "record")) {
+      return xae_t12_fv_pat_names(xae_t12e_pat_rec_items(al_tail(p), al_tail(stk)), smap, sc);
+    } else if (al_equal(hs, ":") &&
+      al_truthy(xae_proper_list_p(p)) &&
+      (xae_proper_list_len_loop(p, int64_t{0}) == int64_t{3})) {
+      return xae_t12_fv_pat_names(al_cons(al_nth(int64_t{1}, p), al_tail(stk)), smap, sc);
     } else {
       return xae_t12_fv_pat_names(xae_t12_push_elems(al_tail(p), al_tail(stk)), smap, sc);
     }
@@ -2808,10 +2815,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sc,
       mode,
       smap,
-      xae_t12_fv_push_body(
-        al_tail(al_head(cls)),
-        xae_t12_clause_binds(al_head(al_head(cls)), smap, sc),
-        stk
+      xae_t12e_fv_push_pat_code(
+        al_head(al_head(cls)),
+        sc,
+        smap,
+        xae_t12_fv_push_body(
+          al_tail(al_head(cls)),
+          xae_t12_clause_binds(al_head(al_head(cls)), smap, sc),
+          stk
+        )
       )
     );
   }
@@ -3145,6 +3157,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         sc,
         xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))
       )
+    );
+  } else if (al_equal(hs, "if-match") || al_equal(hs, "when-match")) {
+    const auto pat = xae_t12_nth_or(int64_t{1}, e);
+    const auto scrut = xae_t12_nth_or(int64_t{2}, e);
+    const auto rest = xae_t12_tail(int64_t{3}, e);
+    const auto psc = xae_t12_clause_binds(pat, smap, sc);
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-match")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-match") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xae_t12e_fv_push_pat_code(
+      pat,
+      sc,
+      smap,
+      al_cons(al_cons(scrut, sc), xae_t12_fv_push_body(then_es, psc, xae_t12_fv_push_body(else_es, sc, rem)))
     );
   } else if (al_equal(hs, "bind") || al_equal(hs, "mv-let")) {
     return xae_t12_fv_push_var_specs(
@@ -4779,6 +4814,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_cons(al_cons(xae_t12_nth_or(int64_t{2}, x), env), xae_t12_sc_push_list(xae_t12_tail(int64_t{3}, x), benv, stk)),
       smap
     );
+  } else if (al_equal(hs, "if-match") || al_equal(hs, "when-match")) {
+    const auto pat = xae_t12_nth_or(int64_t{1}, x);
+    const auto scrut = xae_t12_nth_or(int64_t{2}, x);
+    const auto rest = xae_t12_tail(int64_t{3}, x);
+    const auto penv = al_cons(xae_t12_clause_binds(pat, smap, al_head(env)), al_tail(env));
+    const auto then_es = [&]() -> AlVal {
+      if (al_equal(hs, "if-match")) {
+        if (al_is_pair(rest)) {
+          return al_list(al_head(rest));
+        } else {
+          return nullptr;
+        }
+      } else {
+        return rest;
+      }
+    }();
+    const auto else_es = al_if((al_equal(hs, "if-match") && al_is_pair(rest)), [&]() { return al_tail(rest); }, [&]() { return nullptr; });
+    return xae_t12e_sc_push_pat_code(
+      pat,
+      env,
+      smap,
+      al_cons(al_cons(scrut, env), xae_t12_sc_push_list(then_es, penv, xae_t12_sc_push_list(else_es, env, stk)))
+    );
   } else if (al_equal(hs, "match")) {
     return al_cons(al_cons(xae_t12_nth_or(int64_t{1}, x), env), xae_t12_sc_push_cls(xae_t12_tail(int64_t{2}, x), env, stk, smap));
   } else if (al_equal(hs, "recv-match")) {
@@ -5156,10 +5214,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xae_t12_sc_push_cls(
       al_tail(cls),
       env,
-      xae_t12_sc_push_list(
-        al_tail(al_head(cls)),
-        al_cons(xae_t12_clause_binds(al_head(al_head(cls)), smap, al_head(env)), al_tail(env)),
-        stk
+      xae_t12e_sc_push_pat_code(
+        al_head(al_head(cls)),
+        env,
+        smap,
+        xae_t12_sc_push_list(
+          al_tail(al_head(cls)),
+          al_cons(xae_t12_clause_binds(al_head(al_head(cls)), smap, al_head(env)), al_tail(env)),
+          stk
+        )
       ),
       smap
     );

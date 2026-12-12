@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -795,13 +795,23 @@ func xaRefWrEnvAdds(env any, bs any, letP any) any {
 	}
 }
 
-// Shadows every symbol of a pattern (a `match` / `recv-match` clause head or a loop spec): conservative, since
-// a pattern binds names in shapes this pass does not model.
+// Shadows every variable a pattern (a `match`/`recv-match`/`if-match`/`when-match` pattern or loop spec) binds,
+// handling `record` puns/sub-patterns and `(: pat T)` type patterns without shadowing default expressions or types.
 func xaRefWrEnvShadow(stk any, env any) any {
 	if (stk == nil) {
 		return env
 	} else if pairp(alHead(stk)) {
-		return xaRefWrEnvShadow(alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))), env)
+		p := alHead(stk)
+		hn := func() any { if symbolp(alHead(p)) { return xaRefLow(alHead(p)) }; return "" }()
+		if alTruthy(xaStrIn(hn, "quote", "__xa_vec_lit")) {
+			return xaRefWrEnvShadow(alTail(stk), env)
+		} else if alEqual(hn, "record") {
+			return xaRefWrEnvShadow(xaRefFvPushRecItems(alTail(p), alTail(stk)), env)
+		} else if (alEqual(hn, ":") && alTruthy(xaProperListP(p)) && alEqual(xaListLen(p), 3)) {
+			return xaRefWrEnvShadow(alCons(nth(1, p), alTail(stk)), env)
+		} else {
+			return xaRefWrEnvShadow(alCons(alHead(p), alCons(alTail(p), alTail(stk))), env)
+		}
 	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
 		return xaRefWrEnvShadow(alTail(stk), xaAvlPut(xaRefLow(alHead(stk)), " ?sh", env))
 	} else {
@@ -865,8 +875,8 @@ func xaRefWrLetstarItems(bs any, env any, acc any) any {
 	}
 }
 
-// Plan items of `match` / `case` / `recv-match` clauses: a clause head stays verbatim and its body is walked,
-// under a scope where every pattern symbol is shadowed when `pat-p`.
+// Plan items of `match` / `case` / `recv-match` clauses: a `match`/`recv-match` pattern walks record default
+// expressions under `env` and shadows its bound variables for the guard and body; `case` keys stay verbatim.
 func xaRefWrClauseItems(cls any, env any, patP any, acc any) any {
 	if (cls == nil) {
 		return reverse(acc)
@@ -874,14 +884,12 @@ func xaRefWrClauseItems(cls any, env any, patP any, acc any) any {
 		return xaRevPrepend(acc, []any{alCons(alSym("tail"), cls)})
 	} else if (pairp(alHead(cls)) && alTruthy(xaProperListP(alHead(cls)))) {
 		cenv := func() any { if alTruthy(patP) { return xaRefWrEnvShadow([]any{alHead(alHead(cls))}, env) }; return env }()
+		hitem := func() any { if alTruthy(patP) { return []any{alSym("p"), alHead(alHead(cls)), env} }; return alCons(alSym("r"), alHead(alHead(cls))) }()
 		return xaRefWrClauseItems(
 			alTail(cls),
 			env,
 			patP,
-			alCons([]any{
-				alSym("s"),
-				alCons(alCons(alSym("r"), alHead(alHead(cls))), xaRefWrItems(alTail(alHead(cls)), cenv, nil)),
-			}, acc),
+			alCons([]any{alSym("s"), alCons(hitem, xaRefWrItems(alTail(alHead(cls)), cenv, nil))}, acc),
 		)
 	} else {
 		return xaRefWrClauseItems(alTail(cls), env, patP, alCons(alCons(alSym("r"), alHead(cls)), acc))
@@ -932,8 +940,43 @@ func xaRefWrPlanBind(x any, hs any, env any) any {
 	}
 }
 
-// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `s` a nested
-// list of items, `tail` an improper tail). Quoted data is never walked; binding forms extend the scope.
+// Plan of `if-some` / `when-some` for the write-check walk: tracks typed refined-container bindings in the
+// then-branch while keeping the else-branch under the outer scope `env`.
+func xaRefWrPlanSome(x any, hs any, env any) any {
+	bs0 := nth(1, x)
+	rest := alTail(alTail(x))
+	isIf := alEqual(hs, "if-some")
+	thenEs := func() any { if alTruthy(isIf) { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+	elseEs := func() any { if (alTruthy(isIf) && pairp(rest)) { return alTail(rest) }; return nil }()
+	if (pairp(bs0) &&
+		symbolp(alHead(bs0)) &&
+		alTruthy(xaProperListP(bs0)) &&
+		alEqual(xaListLen(bs0), 2)) {
+		benv := xaRefWrEnvAdd(env, xaRefWrLetBnd(bs0, env))
+		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), []any{alCons(alSym("r"), alHead(bs0)), []any{alSym("e"), nth(1, bs0), env}}}, xaAppendFast(xaRefWrItems(thenEs, benv, nil), xaRefWrItems(elseEs, env, nil))))
+	} else if pairp(bs0) {
+		r := xaRefWrLetstarItems(bs0, env, nil)
+		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("s"), alHead(r)}, xaAppendFast(xaRefWrItems(thenEs, alTail(r), nil), xaRefWrItems(elseEs, env, nil))))
+	} else {
+		return xaRefWrItems(x, env, nil)
+	}
+}
+
+// Plan of `if-match` / `when-match` for the write-check walk: walks record pattern defaults and the scrutinee
+// under `env`, shadows pattern binders in the then-branch, and keeps any else-branch under `env`.
+func xaRefWrPlanIfm(x any, hs any, env any) any {
+	pat := nth(1, x)
+	scrut := nth(2, x)
+	rest := alTail(alTail(alTail(x)))
+	isIf := alEqual(hs, "if-match")
+	penv := xaRefWrEnvShadow([]any{pat}, env)
+	thenEs := func() any { if alTruthy(isIf) { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+	elseEs := func() any { if (alTruthy(isIf) && pairp(rest)) { return alTail(rest) }; return nil }()
+	return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("p"), pat, env}, alCons([]any{alSym("e"), scrut, env}, xaAppendFast(xaRefWrItems(thenEs, penv, nil), xaRefWrItems(elseEs, env, nil)))))
+}
+
+// Plan items of one pair node: how each element is rebuilt (`r` verbatim, `e` walked under a scope, `p` pattern
+// walked for record defaults, `s` a nested list of items, `tail` an improper tail). Quoted data is never walked.
 func xaRefWrPlan(x any, env any) any {
 	hs := func() any { if symbolp(alHead(x)) { return xaRefLow(alHead(x)) }; return "" }()
 	if (xaProperListP(x) == nil) {
@@ -946,6 +989,10 @@ func xaRefWrPlan(x any, env any) any {
 		return xaRefWrPlanBind(x, hs, env)
 	} else if (alTruthy(xaStrIn(hs, "bind", "mv-let")) && (xaListLen(x) >= 3)) {
 		return xaRefWrPlanBind(x, hs, env)
+	} else if (alTruthy(xaStrIn(hs, "if-some", "when-some")) && (xaListLen(x) >= 3)) {
+		return xaRefWrPlanSome(x, hs, env)
+	} else if (alTruthy(xaStrIn(hs, "if-match", "when-match")) && (xaListLen(x) >= 4)) {
+		return xaRefWrPlanIfm(x, hs, env)
 	} else if (alTruthy(xaStrIn(hs, "match", "case")) && pairp(alTail(x))) {
 		return alCons(alCons(alSym("r"), alHead(x)), alCons([]any{alSym("e"), nth(1, x), env}, xaRefWrClauseItems(alTail(alTail(x)), env, alEqual(hs, "match"), nil)))
 	} else if alEqual(hs, "recv-match") {
@@ -1112,6 +1159,106 @@ func xaRefWrEval(x any, env any, cx any, kstk any) any {
 	}
 }
 
+// Plan items walking sub-patterns of a compound pattern for nested record default expressions.
+func xaRefWrPatItems(xs any, env any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(xs) == nil) {
+		return xaRevPrepend(acc, []any{alCons(alSym("tail"), xs)})
+	} else {
+		return xaRefWrPatItems(alTail(xs), env, alCons([]any{alSym("p"), alHead(xs), env}, acc))
+	}
+}
+
+// Plan items walking `(record ...)` field items: default expressions (`n = 4`) are walked as code under `env`,
+// nested sub-patterns (`n = 2` / `n = 3`) are walked as patterns, and keys/puns/`&open` stay verbatim.
+func xaRefWrPatRecItems(its any, env any, acc any) any {
+	if (its == nil) {
+		return reverse(acc)
+	} else if (pairp(its) == nil) {
+		return xaRevPrepend(acc, []any{alCons(alSym("tail"), its)})
+	} else if ((pairp(alHead(its)) == nil) || (xaProperListP(alHead(its)) == nil)) {
+		return xaRefWrPatRecItems(alTail(its), env, alCons(alCons(alSym("r"), alHead(its)), acc))
+	} else {
+		it := alHead(its)
+		n := xaListLen(it)
+		item := func() any {
+			if alEqual(n, 4) {
+				return []any{
+					alSym("s"),
+					[]any{
+						alCons(alSym("r"), nth(0, it)),
+						alCons(alSym("r"), nth(1, it)),
+						alCons(alSym("r"), nth(2, it)),
+						[]any{alSym("e"), nth(3, it), env},
+					},
+				}
+			} else if alEqual(n, 3) {
+				return []any{
+					alSym("s"),
+					[]any{
+						alCons(alSym("r"), nth(0, it)),
+						alCons(alSym("r"), nth(1, it)),
+						[]any{alSym("p"), nth(2, it), env},
+					},
+				}
+			} else if alEqual(n, 2) {
+				return []any{alSym("s"), []any{alCons(alSym("r"), nth(0, it)), []any{alSym("p"), nth(1, it), env}}}
+			} else {
+				return alCons(alSym("r"), it)
+			}
+		}()
+		return xaRefWrPatRecItems(alTail(its), env, alCons(item, acc))
+	}
+}
+
+// Walks a pattern `p` for record default expressions under `env`, skipping patterns with no record/type slots.
+func xaRefWrPat(p any, env any, cx any, kstk any) any {
+	if ((pairp(p) == nil) || (xaMpatPslotsP(p) == nil)) {
+		return xaRefWrCont(p, cx, kstk)
+	} else {
+		hn := xaMpatHn(p)
+		if alEqual(hn, "record") {
+			return xaRefWrStep(
+				cx,
+				alCons([]any{
+					alSym("s"),
+					alCons(alCons(alSym("r"), alHead(p)), xaRefWrPatRecItems(alTail(p), env, nil)),
+					nil,
+					nil,
+					nil,
+				}, kstk),
+			)
+		} else if (alEqual(hn, ":") && alTruthy(xaProperListP(p)) && alEqual(xaListLen(p), 3)) {
+			return xaRefWrStep(
+				cx,
+				alCons([]any{
+					alSym("s"),
+					[]any{
+						alCons(alSym("r"), alHead(p)),
+						[]any{alSym("p"), nth(1, p), env},
+						alCons(alSym("r"), nth(2, p)),
+					},
+					nil,
+					nil,
+					nil,
+				}, kstk),
+			)
+		} else {
+			return xaRefWrStep(
+				cx,
+				alCons([]any{
+					alSym("s"),
+					alCons(alCons(alSym("r"), alHead(p)), xaRefWrPatItems(alTail(p), env, nil)),
+					nil,
+					nil,
+					nil,
+				}, kstk),
+			)
+		}
+	}
+}
+
 // Advances the top frame by one plan item; a finished node frame is rebuilt and passed through
 // `xa-ref-wr-fix`, a finished nested list frame is rebuilt as is.
 func xaRefWrStep(cx any, kstk any) any {
@@ -1138,6 +1285,8 @@ func xaRefWrStep(cx any, kstk any) any {
 			return xaRefWrStep(cx, alCons([]any{alHead(fr), alTail(items), acc, nth(3, fr), alTail(it)}, rem))
 		} else if alEq(alHead(it), alSym("s")) {
 			return xaRefWrStep(cx, alCons([]any{alSym("s"), nth(1, it), nil, nil, nil}, alCons(nfr, rem)))
+		} else if alEq(alHead(it), alSym("p")) {
+			return xaRefWrPat(nth(1, it), nth(2, it), cx, alCons(nfr, rem))
 		} else {
 			return xaRefWrEval(nth(1, it), nth(2, it), cx, alCons(nfr, rem))
 		}
@@ -1171,7 +1320,7 @@ func xaRefWrAnyCtrP(ps any, rtab any, tnames any) any {
 }
 
 // True when a body mentions a lambda or typed binder that may declare a container (a cheap textual gate: any
-// `lambda`, `let`, `let*`, `par-let`, `bind` or `mv-let` head outside quoted data).
+// `lambda`, `let`, `let*`, `par-let`, `bind`, `mv-let`, `if-some` or `when-some` head outside quoted data).
 func xaRefWrBindersP(stk any, n any) any {
 	if ((stk == nil) || (n > 200000)) {
 		return (n > 200000)
@@ -1180,7 +1329,17 @@ func xaRefWrBindersP(stk any, n any) any {
 		if (symbolp(alHead(x)) && alTruthy(xaStrIn(xaRefLow(alHead(x)), "quote", "quasiquote"))) {
 			return xaRefWrBindersP(alTail(stk), (n + 1))
 		} else if (symbolp(alHead(x)) &&
-			alTruthy(xaStrIn(xaRefLow(alHead(x)), "lambda", "let", "let*", "par-let", "bind", "mv-let"))) {
+			alTruthy(xaStrIn(
+				xaRefLow(alHead(x)),
+				"lambda",
+				"let",
+				"let*",
+				"par-let",
+				"bind",
+				"mv-let",
+				"if-some",
+				"when-some",
+			))) {
 			return true
 		} else {
 			return xaRefWrBindersP(alCons(alHead(x), alCons(alTail(x), alTail(stk))), (n + 1))

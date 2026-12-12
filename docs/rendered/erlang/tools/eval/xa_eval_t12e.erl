@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 95 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 107 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xae_t12e_cap_name_p/1, xae_t12e_all_caps_p/1, xae_t12e_cap_names/2, xae_t12e_eff_of/1, xae_t12e_union/2, xae_t12e_eff_disp/1, xae_t12e_join/2, xae_t12e_skey/0, xae_t12e_struct/2, xae_t12e_field_tys/2, xae_t12e_hdr_params/2, xae_t12e_add_struct/2, xae_t12e_collect_structs/2, xae_t12e_sole_eff_param/1, xae_t12e_app_sty/4, xae_t12e_nom_disp/1, xae_t12e_fn_effs/2, xae_t12e_sym_sty/2, xae_t12e_lambda_sty/3, xae_t12e_field_effs/3, xae_t12e_ctor_effs/6, xae_t12e_ctor_sty/4, xae_t12e_noms_join/4, xae_t12e_lit_sty/4, xae_t12e_bi_effs/1, xae_t12e_cap_parts/4, xae_t12e_push_all/3, xae_t12e_shadow/2, xae_t12e_shadow_bnds/2, xae_t12e_push_inits/3, xae_t12e_push_arms/3, xae_t12e_head_effs/4, xae_t12e_scan/3, xae_t12e_top_defs/2, xae_t12e_def_effs/2, xae_t12e_effs_round/4, xae_t12e_effmap/4, xae_t12e_claim_p/4, xae_t12e_claim_app_p/5, xae_t12e_pos_eff_arg_p/4, xae_t12e_param_pol/4, xae_t12e_push_pol/3, xae_t12e_push_nested/7, xae_t12e_occ/5, xae_t12e_struct_claim_p/3, xae_t12e_tpset/2, xae_t12e_fields_claim_p/4, xae_t12e_nom_pure_bad_p/4, xae_t12e_elem_of/4, xae_t12e_src_elem/1, xae_t12e_src_disp/1, xae_t12e_eff_src_bad_p/4, xae_t12e_tgt_disp/4, xae_t12e_under_map/2, xae_t12e_flow_bad/5, xae_t12e_fn_eff/3, xae_t12e_chk_arg/5, xae_t12e_ctor_sigs/4, xae_t12e_pseudo_params/2, xae_t12e_callee_ptes/3, xae_t12e_chk_each/6, xae_t12e_chk_funcall/5, xae_t12e_chk_apply/4, xae_t12e_butlast/2, xae_t12e_validate_lam_preds/4, xae_t12e_split_lam_ret/3, xae_t12e_wrap_lam_body/5, xae_t12e_ctr_parts/2, xae_t12e_ctr_preds_for/5, xae_t12e_eval_ref_all_d/4, xae_t12e_wr_program/2]).
+-export([xae_t12e_cap_name_p/1, xae_t12e_all_caps_p/1, xae_t12e_cap_names/2, xae_t12e_eff_of/1, xae_t12e_union/2, xae_t12e_eff_disp/1, xae_t12e_join/2, xae_t12e_skey/0, xae_t12e_struct/2, xae_t12e_field_tys/2, xae_t12e_hdr_params/2, xae_t12e_add_struct/2, xae_t12e_collect_structs/2, xae_t12e_sole_eff_param/1, xae_t12e_app_sty/4, xae_t12e_nom_disp/1, xae_t12e_fn_effs/2, xae_t12e_sym_sty/2, xae_t12e_lambda_sty/3, xae_t12e_field_effs/3, xae_t12e_ctor_effs/6, xae_t12e_ctor_sty/4, xae_t12e_noms_join/4, xae_t12e_lit_sty/4, xae_t12e_bi_effs/1, xae_t12e_cap_parts/4, xae_t12e_push_all/3, xae_t12e_shadow/2, xae_t12e_shadow_bnds/2, xae_t12e_push_inits/3, xae_t12e_push_arms/3, xae_t12e_head_effs/4, xae_t12e_scan/3, xae_t12e_top_defs/2, xae_t12e_def_effs/2, xae_t12e_effs_round/4, xae_t12e_effmap/4, xae_t12e_claim_p/4, xae_t12e_claim_app_p/5, xae_t12e_pos_eff_arg_p/4, xae_t12e_param_pol/4, xae_t12e_push_pol/3, xae_t12e_push_nested/7, xae_t12e_occ/5, xae_t12e_struct_claim_p/3, xae_t12e_tpset/2, xae_t12e_fields_claim_p/4, xae_t12e_nom_pure_bad_p/4, xae_t12e_elem_of/4, xae_t12e_src_elem/1, xae_t12e_src_disp/1, xae_t12e_eff_src_bad_p/4, xae_t12e_tgt_disp/4, xae_t12e_under_map/2, xae_t12e_flow_bad/5, xae_t12e_fn_eff/3, xae_t12e_chk_arg/5, xae_t12e_ctor_sigs/4, xae_t12e_pseudo_params/2, xae_t12e_callee_ptes/3, xae_t12e_chk_each/6, xae_t12e_chk_funcall/5, xae_t12e_chk_apply/4, xae_t12e_butlast/2, xae_t12e_validate_lam_preds/4, xae_t12e_split_lam_ret/3, xae_t12e_wrap_lam_body/5, xae_t12e_ctr_parts/2, xae_t12e_ctr_preds_for/5, xae_t12e_eval_ref_all_d/4, xae_t12e_pat_rec_items/2, xae_t12e_fv_push_pat_code/4, xae_t12e_sc_push_pat_code/4, xae_t12e_wr_program/2]).
 
 %% Capability names a definite effect clause may carry (`!dyn` admits every effect, so it is never definite).
 % -spec xae_t12e_cap_name_p(any()) -> boolean().
@@ -1706,14 +1706,240 @@ xae_t12e_wr_fix(Node, Env, Smap, Tpset) ->
     end.
 
 %% Shadows every variable symbol of a pattern in write-check scope `env`.
+%% Extracts the keyword name `:k` of a record pattern key symbol, or nil.
+% local
+xae_t12e_kw_name(X) ->
+    case (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (not (X =:= true))) of
+        true ->
+            S = al_str(X),
+            case ((al_len(S) >= 2) andalso (al_at(S, 0) =:= 58)) of
+                true -> S;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Pushes the binder sub-patterns (and punned key binders) of a `(record ...)` pattern onto `stk`, skipping keys and defaults.
+xae_t12e_pat_rec_items(Its, Stk) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> Stk;
+        false ->
+            It = al_car(Its),
+            case (not ((is_list(It) andalso It =/= []) andalso al_truthy(xae_proper_list_p(It)))) of
+                true -> xae_t12e_pat_rec_items(al_cdr(Its), Stk);
+                false ->
+                    N = xae_proper_list_len_loop(It, 0),
+                    case ((N =:= 1) andalso al_truthy(xae_t12e_kw_name(al_car(It)))) of
+                        true -> Kw = xae_t12e_kw_name(al_car(It)),
+                        xae_t12e_pat_rec_items(al_cdr(Its), al_cons(al_sym(al_sub(Kw, 1, al_len(Kw))), Stk));
+                        false -> case (N =:= 2) of
+                            true -> xae_t12e_pat_rec_items(al_cdr(Its), al_cons(al_nth(1, It), Stk));
+                            false -> case ((N =:= 3) orelse (N =:= 4)) of
+                                true -> xae_t12e_pat_rec_items(al_cdr(Its), al_cons(al_nth(2, It), Stk));
+                                false -> xae_t12e_pat_rec_items(al_cdr(Its), Stk)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Collects record default expressions `("D" expr)` and type pattern annotations `("T" texpr)` from a pattern stack.
+% local
+xae_t12e_pat_slots_l(Stk, Acc) ->
+    case (not (is_list(Stk) andalso Stk =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (not ((is_list(P) andalso P =/= []) andalso
+                is_atom(al_car(P)) andalso
+                (not al_null(al_car(P))) andalso
+                al_truthy(xae_proper_list_p(P)))) of
+                true -> xae_t12e_pat_slots_l(Rem, Acc);
+                false ->
+                    Hs = string:lowercase(al_str(al_car(P))),
+                    case ((Hs =:= "quote") orelse (Hs =:= "__xa_vec_lit")) of
+                        true -> xae_t12e_pat_slots_l(Rem, Acc);
+                        false -> case ((Hs =:= ":") andalso (xae_proper_list_len_loop(P, 0) =:= 3)) of
+                            true -> xae_t12e_pat_slots_l(al_cons(al_nth(1, P), Rem), al_cons(["T", al_nth(2, P)], Acc));
+                            false -> case (Hs =:= "record") of
+                                true -> xae_t12e_pat_slots_rec(al_cdr(P), Rem, Acc);
+                                false -> xae_t12e_pat_slots_l(xae_t12_push_elems(al_cdr(P), Rem), Acc)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Steps through `(record ...)` items collecting default expressions and pushing nested sub-patterns for `xae-t12e-pat-slots-l`.
+% local
+xae_t12e_pat_slots_rec(Its, Rem, Acc) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> xae_t12e_pat_slots_l(Rem, Acc);
+        false ->
+            It = al_car(Its),
+            case (not ((is_list(It) andalso It =/= []) andalso al_truthy(xae_proper_list_p(It)))) of
+                true -> xae_t12e_pat_slots_rec(al_cdr(Its), Rem, Acc);
+                false ->
+                    N = xae_proper_list_len_loop(It, 0),
+                    case (N =:= 4) of
+                        true -> xae_t12e_pat_slots_rec(al_cdr(Its), Rem, al_cons(["D", al_nth(3, It)], Acc));
+                        false -> case (N =:= 3) of
+                            true -> xae_t12e_pat_slots_rec(al_cdr(Its), al_cons(al_nth(2, It), Rem), Acc);
+                            false -> case (N =:= 2) of
+                                true -> xae_t12e_pat_slots_rec(al_cdr(Its), al_cons(al_nth(1, It), Rem), Acc);
+                                false -> xae_t12e_pat_slots_rec(al_cdr(Its), Rem, Acc)
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Pushes record default expressions and inline type-pattern specs of `pat` onto the free-variable scan worklist under `sc`.
+xae_t12e_fv_push_pat_code(Pat, Sc, Smap, Stk) ->
+    xae_t12e_fv_push_slots(xae_t12e_pat_slots_l([Pat], nil), Sc, Smap, Stk).
+
+%% Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-fv-push-pat-code`.
+% local
+xae_t12e_fv_push_slots(Slots, Sc, Smap, Stk) ->
+    case (not (is_list(Slots) andalso Slots =/= [])) of
+        true -> Stk;
+        false ->
+            S = al_car(Slots),
+            xae_t12e_fv_push_slots(
+                al_cdr(Slots),
+                Sc,
+                Smap,
+                case (al_car(S) =:= "D") of
+                    true -> al_cons(al_cons(al_nth(1, S), Sc), Stk);
+                    false -> case (al_car(S) =:= "T") of
+                        true -> xae_t12_fv_push_spec(al_nth(1, S), Sc, Smap, Stk);
+                        false -> Stk
+                    end
+                end
+            )
+    end.
+
+%% Pushes record default expressions and inline type-pattern specs of `pat` onto the hygiene scan worklist under `env`.
+xae_t12e_sc_push_pat_code(Pat, Env, Smap, Stk) ->
+    xae_t12e_sc_push_slots(xae_t12e_pat_slots_l([Pat], nil), Env, Smap, Stk).
+
+%% Worker pushing `("D" expr)` and `("T" texpr)` pattern slots for `xae-t12e-sc-push-pat-code`.
+% local
+xae_t12e_sc_push_slots(Slots, Env, Smap, Stk) ->
+    case (not (is_list(Slots) andalso Slots =/= [])) of
+        true -> Stk;
+        false ->
+            S = al_car(Slots),
+            xae_t12e_sc_push_slots(
+                al_cdr(Slots),
+                Env,
+                Smap,
+                case (al_car(S) =:= "D") of
+                    true -> al_cons(al_cons(al_nth(1, S), Env), Stk);
+                    false -> case (al_car(S) =:= "T") of
+                        true -> xae_t12_sc_push_spec(al_nth(1, S), Env, Stk, Smap);
+                        false -> Stk
+                    end
+                end
+            )
+    end.
+
+%% Shadows every variable bound by a pattern (handling `record` puns/sub-patterns and `(: pat T)` without shadowing defaults).
 % local
 xae_t12e_wr_shadow_pat(Pat, Env) ->
-    case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= []))) of
-        true -> al_put(Env, string:lowercase(al_str(Pat)), shadow);
-        false -> case (is_list(Pat) andalso Pat =/= []) of
-            true -> xae_t12e_wr_shadow_pat(al_cdr(Pat), xae_t12e_wr_shadow_pat(al_car(Pat), Env));
-            false -> Env
+    xae_t12e_wr_shadow_stk([Pat], Env).
+
+%% Explicit-stack worker for `xae-t12e-wr-shadow-pat`.
+% local
+xae_t12e_wr_shadow_stk(Stk, Env) ->
+    case (not (is_list(Stk) andalso Stk =/= [])) of
+        true -> Env;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> P = al_car(Stk),
+            Hs = case (is_atom(al_car(P)) andalso (not al_null(al_car(P)))) of
+                true -> string:lowercase(al_str(al_car(P)));
+                false -> ""
+            end,
+            case ((Hs =:= "quote") orelse (Hs =:= "__xa_vec_lit")) of
+                true -> xae_t12e_wr_shadow_stk(al_cdr(Stk), Env);
+                false -> case (Hs =:= "record") of
+                    true -> xae_t12e_wr_shadow_stk(xae_t12e_pat_rec_items(al_cdr(P), al_cdr(Stk)), Env);
+                    false -> case ((Hs =:= ":") andalso
+                        al_truthy(xae_proper_list_p(P)) andalso
+                        (xae_proper_list_len_loop(P, 0) =:= 3)) of
+                        true -> xae_t12e_wr_shadow_stk(al_cons(al_nth(1, P), al_cdr(Stk)), Env);
+                        false -> xae_t12e_wr_shadow_stk([al_car(P) | al_cons(al_cdr(P), al_cdr(Stk))], Env)
+                    end
+                end
+            end;
+            false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
+                true -> xae_t12e_wr_shadow_stk(al_cdr(Stk), al_put(Env, string:lowercase(al_str(al_car(Stk))), shadow));
+                false -> xae_t12e_wr_shadow_stk(al_cdr(Stk), Env)
+            end
         end
+    end.
+
+%% Rewrites record default expressions inside a pattern under outer scope `env`.
+% local
+xae_t12e_wr_pat(Pat, Env, Smap, Tpset) ->
+    case (not ((is_list(Pat) andalso Pat =/= []) andalso
+        is_atom(al_car(Pat)) andalso
+        (not al_null(al_car(Pat))) andalso
+        al_truthy(xae_proper_list_p(Pat)))) of
+        true -> Pat;
+        false ->
+            Hs = string:lowercase(al_str(al_car(Pat))),
+            case ((Hs =:= "quote") orelse (Hs =:= "__xa_vec_lit")) of
+                true -> Pat;
+                false -> case (Hs =:= "record") of
+                    true -> al_cons(al_car(Pat), xae_t12e_wr_pat_rec(al_cdr(Pat), Env, Smap, Tpset, nil));
+                    false -> case ((Hs =:= ":") andalso (xae_proper_list_len_loop(Pat, 0) =:= 3)) of
+                        true -> [al_car(Pat), xae_t12e_wr_pat(al_nth(1, Pat), Env, Smap, Tpset), al_nth(2, Pat)];
+                        false -> al_cons(al_car(Pat), xae_t12e_wr_pat_list(al_cdr(Pat), Env, Smap, Tpset, nil))
+                    end
+                end
+            end
+    end.
+
+%% Rewrites sub-patterns of a compound pattern for `xae-t12e-wr-pat`.
+% local
+xae_t12e_wr_pat_list(Ps, Env, Smap, Tpset, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xae_rev_onto(Acc, Ps);
+        false ->
+            xae_t12e_wr_pat_list(
+                al_cdr(Ps),
+                Env,
+                Smap,
+                Tpset,
+                al_cons(xae_t12e_wr_pat(al_car(Ps), Env, Smap, Tpset), Acc)
+            )
+    end.
+
+%% Rewrites record field items inside a pattern, applying write-checks to `(:k :opt b dflt)` default expressions.
+% local
+xae_t12e_wr_pat_rec(Its, Env, Smap, Tpset, Acc) ->
+    case (not (is_list(Its) andalso Its =/= [])) of
+        true -> xae_rev_onto(Acc, Its);
+        false ->
+            It = al_car(Its),
+            case (not ((is_list(It) andalso It =/= []) andalso al_truthy(xae_proper_list_p(It)))) of
+                true -> xae_t12e_wr_pat_rec(al_cdr(Its), Env, Smap, Tpset, al_cons(It, Acc));
+                false ->
+                    N = xae_proper_list_len_loop(It, 0),
+                    Nit = case (N =:= 4) of
+                        true -> [al_nth(0, It), al_nth(1, It), al_nth(2, It), xae_t12e_wr_expr(al_nth(3, It), Env, Smap, Tpset)];
+                        false -> case (N =:= 3) of
+                            true -> [al_nth(0, It), al_nth(1, It), xae_t12e_wr_pat(al_nth(2, It), Env, Smap, Tpset)];
+                            false -> case (N =:= 2) of
+                                true -> [al_nth(0, It), xae_t12e_wr_pat(al_nth(1, It), Env, Smap, Tpset)];
+                                false -> It
+                            end
+                        end
+                    end,
+                    xae_t12e_wr_pat_rec(al_cdr(Its), Env, Smap, Tpset, al_cons(Nit, Acc))
+            end
     end.
 
 %% Rewrites a list of expressions for element write checks under `env`.
@@ -1791,7 +2017,7 @@ xae_t12e_wr_cond(Cls, Env, Smap, Tpset, Acc) ->
             )
     end.
 
-%% Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+%% Rewrites `case`/`match`/`recv-match` clauses, rewriting record pattern defaults and shadowing pattern vars when `pat-p`.
 % local
 % -spec xae_t12e_wr_cls(any(), any(), boolean(), any(), any(), any()) -> any().
 xae_t12e_wr_cls(Cls, Env, PatP, Smap, Tpset, Acc) ->
@@ -1801,6 +2027,10 @@ xae_t12e_wr_cls(Cls, Env, PatP, Smap, Tpset, Acc) ->
             Cl = al_car(Cls),
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
+                    Npat = case al_truthy(PatP) of
+                        true -> xae_t12e_wr_pat(al_car(Cl), Env, Smap, Tpset);
+                        false -> al_car(Cl)
+                    end,
                     Cenv = case al_truthy(PatP) of
                         true -> xae_t12e_wr_shadow_pat(al_car(Cl), Env);
                         false -> Env
@@ -1811,7 +2041,7 @@ xae_t12e_wr_cls(Cls, Env, PatP, Smap, Tpset, Acc) ->
                         PatP,
                         Smap,
                         Tpset,
-                        al_cons(al_cons(al_car(Cl), xae_t12e_wr_exprs(al_cdr(Cl), Cenv, Smap, Tpset, nil)), Acc)
+                        al_cons(al_cons(Npat, xae_t12e_wr_exprs(al_cdr(Cl), Cenv, Smap, Tpset, nil)), Acc)
                     );
                 false -> xae_t12e_wr_cls(al_cdr(Cls), Env, PatP, Smap, Tpset, al_cons(Cl, Acc))
             end
@@ -1905,7 +2135,8 @@ xae_t12e_wr_expr(E, Env, Smap, Tpset) ->
                                                     (is_list(Args) andalso Args =/= []) andalso
                                                     al_pairp(al_cdr(Args)) andalso
                                                     al_pairp(al_cdr(al_cdr(Args)))) of
-                                                    true -> Benv_3 = xae_t12e_wr_shadow_pat(al_car(Args), Env),
+                                                    true -> Npat = xae_t12e_wr_pat(al_car(Args), Env, Smap, Tpset),
+                                                    Benv_3 = xae_t12e_wr_shadow_pat(al_car(Args), Env),
                                                     Ne_1 = xae_t12e_wr_expr(al_car(al_cdr(Args)), Env, Smap, Tpset),
                                                     case (Hs =:= "if-match") of
                                                         true ->
@@ -1913,14 +2144,14 @@ xae_t12e_wr_expr(E, Env, Smap, Tpset) ->
                                                                 true ->
                                                                     [
                                                                         Hd,
-                                                                        al_car(Args),
+                                                                        Npat,
                                                                         Ne_1,
                                                                         xae_t12e_wr_expr(al_nth(2, Args), Benv_3, Smap, Tpset),
                                                                         xae_t12e_wr_expr(al_nth(3, Args), Env, Smap, Tpset)
                                                                     ];
-                                                                false -> [Hd, al_car(Args), Ne_1, xae_t12e_wr_expr(al_nth(2, Args), Benv_3, Smap, Tpset)]
+                                                                false -> [Hd, Npat, Ne_1, xae_t12e_wr_expr(al_nth(2, Args), Benv_3, Smap, Tpset)]
                                                             end;
-                                                        false -> [Hd | [al_car(Args) | al_cons(Ne_1, xae_t12e_wr_exprs(al_cdr(al_cdr(Args)), Benv_3, Smap, Tpset, nil))]]
+                                                        false -> [Hd | [Npat | al_cons(Ne_1, xae_t12e_wr_exprs(al_cdr(al_cdr(Args)), Benv_3, Smap, Tpset, nil))]]
                                                     end;
                                                     false -> xae_t12e_wr_fix(xae_t12e_wr_exprs(E, Env, Smap, Tpset, nil), Env, Smap, Tpset)
                                                 end
@@ -2114,6 +2345,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

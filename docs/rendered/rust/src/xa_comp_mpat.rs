@@ -2615,13 +2615,16 @@ pub fn xa_mpat_push_items(ritems: Val, rem: Val) -> Val {
     }
 }
 
-/// Slot of one record field item: a default `("D" e)`, a pun `("B" sym)` in full mode, or nil after pushing the
-/// field's sub-pattern; returns `(slot . stk)`.
+/// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
+/// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
 pub fn xa_mpat_pslot_item(it: Val, rem: Val, full: Val) -> Val {
     if xa_proper_list_p(it).is_none() {
         cons(None, rem)
     } else if (xa_list_len(it) == 4) {
-        cons(vec!["D", nth(3, it)], rem)
+        cons(
+            vec!["D", nth(3, it)],
+            (if al_truthy(&(full)) { cons(cons(nth(2, it), "p"), rem) } else { rem })
+        )
     } else if (xa_list_len(it) == 3) {
         cons(None, cons(cons(nth(2, it), "p"), rem))
     } else if (xa_list_len(it) == 2) {
@@ -2682,13 +2685,18 @@ pub fn xa_mpat_pslots_full(p: Val) -> Val {
     xa_mpat_pslots_loop(vec![cons(p, "p")], None, true)
 }
 
-/// Rebuilds a record field item, taking a new default (or a pun slot in full mode) from `vals` or rebuilding its
-/// sub-pattern; returns `(item . vals)`.
+/// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
+/// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
 pub fn xa_mpat_pfill_item(it: Val, vals: Val, full: Val) -> Val {
     if xa_proper_list_p(it).is_none() {
         cons(it, vals)
     } else if (xa_list_len(it) == 4) {
-        cons(vec![nth(0, it), nth(1, it), nth(2, it), head(vals)], tail(vals))
+        if al_truthy(&(full)) {
+            let r = xa_mpat_pfill_eval(nth(2, it), tail(vals), None, full);
+            cons(vec![nth(0, it), nth(1, it), head(r), head(vals)], tail(r))
+        } else {
+            cons(vec![nth(0, it), nth(1, it), nth(2, it), head(vals)], tail(vals))
+        }
     } else if (xa_list_len(it) == 3) {
         let r = xa_mpat_pfill_eval(nth(2, it), vals, None, full);
         cons(vec![nth(0, it), nth(1, it), head(r)], tail(r))
