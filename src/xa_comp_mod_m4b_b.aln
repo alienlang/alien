@@ -738,23 +738,26 @@
         (reverse (cdr r1))))))
 
 ;; Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
-;; and deferred type check `chk`. When `prep` is nil, no heavy runtime index or data graph crosses the worker
-;; transfer buffer (`rt_w2p_xfer_pack_opt`), and an unchecked wave dispatches `pmap-vec` directly without tagging.
-;; Returns (chunk-results . preparation).
+;; and deferred type check `chk`. Places `tychk` (and `rtprep` when present) at the head of the task vector so
+;; long validation runs overlap from t=0 instead of forming a wave-end straggler. Returns (chunk-results . preparation).
 (def xa-air-m4b-pmap-fused (tasks tag chk prep)
   (let ((n (vec-len tasks)))
     (cond
       ((and (null prep) (null chk))
        (cons (pmap-vec (if (eq tag 'hfn) xa-air-m4b-par-fused-hfunc-chunk xa-air-m4b-par-fused-chunk) tasks) nil))
       ((null prep)
-       (let ((rv (pmap-vec xa-air-m4b-chk-wave-worker
-                   (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) (list (cons 'tychk chk)))))))
-         (cons (xa-air-vec-from-loop rv 0 n nil) nil)))
+       (let* ((tlist (cons (cons 'tychk chk) (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) nil)))
+              (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec tlist))))
+         (cons (xa-air-vec-from-loop rv 1 (fx+ n 1) nil) nil)))
+      ((null chk)
+       (let* ((tlist (cons (cons 'rtprep prep) (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) nil)))
+              (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec tlist))))
+         (cons (xa-air-vec-from-loop rv 1 (fx+ n 1) nil) (at rv 0))))
       (t
-       (let* ((tail (cons (cons 'rtprep prep) (if (null chk) nil (list (cons 'tychk chk)))))
-              (rv (pmap-vec xa-air-m4b-chk-wave-worker
-                    (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) tail)))))
-         (cons (xa-air-vec-from-loop rv 0 n nil) (at rv n)))))))
+       (let* ((tlist (cons (cons 'tychk chk)
+                       (cons (cons 'rtprep prep) (xa-air-m4b-tag-tasks-loop tasks tag (fx- n 1) nil))))
+              (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec tlist))))
+         (cons (xa-air-vec-from-loop rv 2 (fx+ n 2) nil) (at rv 1)))))))
 
 ;; Tag every task of `tasks[0..i]` with `tag`, preserving order.
 (def xa-air-m4b-tag-tasks-loop (tasks tag i acc)
@@ -764,7 +767,7 @@
 
 ;; Execute User chunks, optional Top chunk, and the single full RT worker in ONE `pmap-vec` wave for full-JIT builds,
 ;; hiding all RT loading, template indexing, and linking completely behind user codegen, then emit the deterministic ELF64.
-;; A pending deferred type check `chk` rides the same wave as its last task (see `xa-air-m4b-pmap-fused`).
+;; A pending deferred type check `chk` runs at task index 0 so it never becomes a tail straggler after user chunks.
 (def xa-air-m4b-finish-unified-jit (cmodp top-fn user-tasks top-task k-user id-base chk)
   (let* ((has-top (not (null top-task)))
          (rt-off (if has-top (fx+ k-user 1) k-user))
@@ -776,8 +779,8 @@
          (res-vec (if (null chk)
                     (pmap-vec xa-air-m4b-unified-worker (xa-air-list-to-vec all-list))
                     (let ((rv (pmap-vec xa-air-m4b-unified-worker
-                                (xa-air-list-to-vec (xa-append-fast all-list (list (cons 'tychk chk)))))))
-                      (xa-air-vec-from-loop rv 0 (fx- (vec-len rv) 1) nil))))
+                                (xa-air-list-to-vec (cons (cons 'tychk chk) all-list)))))
+                      (xa-air-vec-from-loop rv 1 (vec-len rv) nil))))
          (jit-note-p (xa-air-m4b-jit-note-p t cmodp))
          (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))
          (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
@@ -970,6 +973,182 @@
            (ok (and (not (eq nf fn)) (fx<= d room))))
       (xa-air-m4b-thin-pass (cdr fns) tc thin loops (if ok (fx- room d) room) (or changed ok) (cons (if ok nf fn) acc)))))
 
+;; Index each function name to its declared AIR return-type list (mirrors `xa-air-opt-h-inline-build-rets-map`).
+(def- xa-air-m4b-inl-rets-map (fns (acc !map)) -> !map
+  (if (null fns)
+    acc
+    (let ((fn (car fns)))
+      (xa-air-m4b-inl-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
+
+;; Post-inline fold + single-pred CFG simplification on one changed `-O2` `loop-opt` function.
+(def- xa-air-m4b-inl-fold-one (fn)
+  (let* ((f1 (xa-air-opt-h-fn-with-literals fn nil))
+         (bs (xa-air-fn-blocks f1))
+         (nb (vec-len bs)))
+    (if (or (fx<= nb 1) (xa-air-opt-has-handler-p bs 0 nb))
+      f1
+      (let ((sc (xa-air-opt-l-simp-cfg-core bs bs (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) nil nil t)))
+        (if (null (nth 2 sc))
+          f1
+          (xa-air-opt-h-fn-with-literals (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc)) nil))))))
+
+;; Tag each function of `fns` as `(weight . (idx . fn))` for LPT-balanced parallel local inlining.
+(def- xa-air-m4b-inl-weight-idx (fns (idx i64) acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((fn (car fns)))
+      (xa-air-m4b-inl-weight-idx (cdr fns) (fx+ idx 1) (cons (cons (xa-air-hfn-weight fn) (cons idx fn)) acc)))))
+
+;; Pack LPT buckets of `(idx . fn)` pairs into `pmap-vec` tasks sharing `cand-map`, `fix-m`, and `fold-p`.
+(def- xa-air-m4b-inl-mk-tasks (buckets cand-map fix-m fold-p acc)
+  (if (null buckets)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-m4b-inl-mk-tasks (cdr buckets) cand-map fix-m fold-p
+      (cons (list (car buckets) cand-map fix-m fold-p) acc))))
+
+;; Worker inner loop running `xa-air-opt-h-inline-fn` and optional inter-pass `-O2` fold on one LPT bucket,
+;; returning only `(idx . new-fn)` entries for functions that actually changed (zero transfer for unchanged functions).
+(def- xa-air-m4b-inl-chunk-loop (items cand-map fix-m fold-p edits)
+  (if (null items)
+    edits
+    (let* ((it (car items))
+           (idx (car it))
+           (fn (cdr it))
+           (f1 (xa-air-opt-h-inline-fn fn cand-map fix-m)))
+      (if (eq f1 fn)
+        (xa-air-m4b-inl-chunk-loop (cdr items) cand-map fix-m fold-p edits)
+        (let ((f2 (if (and fold-p (xa-air-ipa-loop-opt-p f1)) (xa-air-m4b-inl-fold-one f1) f1)))
+          (xa-air-m4b-inl-chunk-loop (cdr items) cand-map fix-m fold-p (cons (cons idx f2) edits)))))))
+
+;; `pmap-vec` worker for one parallel AIR-H local-inlining LPT bucket.
+(def- xa-air-m4b-inl-chunk-worker (task)
+  (xa-air-m4b-inl-chunk-loop (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) nil))
+
+;; Insert one bucket's `(idx . new-fn)` edits into `!map` `emap`.
+(def- xa-air-m4b-inl-put-edits (edits (emap !map)) -> !map
+  (if (null edits)
+    emap
+    (let ((e (car edits)))
+      (xa-air-m4b-inl-put-edits (cdr edits) (put emap (car e) (cdr e))))))
+
+;; Merge all parallel local-inlining worker edit lists in `rv[i..n)` into one `!map`.
+(def- xa-air-m4b-inl-collect-edits (rv (i i64) (n i64) (emap !map)) -> !map
+  (if (fx>= i n)
+    emap
+    (xa-air-m4b-inl-collect-edits rv (fx+ i 1) n (xa-air-m4b-inl-put-edits (at rv i) emap))))
+
+;; Splice changed functions from `emap` back into `fns` in exact module order, keeping `eq` identity on unchanged entries.
+(def- xa-air-m4b-inl-splice (fns (idx i64) emap acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((hit (get emap idx)))
+      (xa-air-m4b-inl-splice (cdr fns) (fx+ idx 1) emap (cons (if (null hit) (car fns) hit) acc)))))
+
+;; Parallel bit-identical round of `xa-air-opt-h-inline-local-fns` (fusing `inline-fn` and inter-pass `-O2` fold).
+(def- xa-air-m4b-inl-pass-loop (funcs data-kinds rets-map cand-map (rem i64))
+  (if (or (fx<= rem 0) (fx= (map-len cand-map) 0))
+    funcs
+    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+           (cand-map2 (if (eq devirt-fns funcs)
+                        cand-map
+                        (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
+           (fix-m (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
+                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil))
+                    (map)))
+           (fold-p (fx> rem 1))
+           (bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx devirt-fns 0 nil) 16))
+           (rv (pmap-vec xa-air-m4b-inl-chunk-worker (xa-air-m4b-inl-mk-tasks bks cand-map2 fix-m fold-p nil)))
+           (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+      (if (fx= (map-len emap) 0)
+        devirt-fns
+        (let ((pass1b (xa-air-m4b-inl-splice devirt-fns 0 emap nil)))
+          (if (not fold-p)
+            pass1b
+            (let ((cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
+              (xa-air-m4b-inl-pass-loop pass1b data-kinds rets-map cand-next (fx- rem 1)))))))))
+
+;; Split `funcs` into `k` contiguous chunks of size `q` (+1 for the first `r`) for parallel candidate screening.
+(def- xa-air-m4b-inl-cands-tasks (funcs (i i64) (k i64) (q i64) (r i64) data-kinds rets-map acc)
+  (if (fx>= i k)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((sz (if (fx< i r) (fx+ q 1) q))
+           (pr (xa-take-drop funcs sz nil)))
+      (xa-air-m4b-inl-cands-tasks (cdr pr) (fx+ i 1) k q r data-kinds rets-map
+        (cons (list (car pr) data-kinds rets-map) acc)))))
+
+;; `pmap-vec` worker returning only the eligible `(name . fn)` pairs for one candidate-screening slice.
+(def- xa-air-m4b-inl-cands-worker (task)
+  (let ((cm (xa-air-opt-h-inline-build-cands-loop (nth 0 task) (nth 1 task) (nth 2 task) (map))))
+    (xa-air-m4b-inl-map-to-pairs (map-keys cm) cm nil)))
+
+;; Convert a small map `m` into `(key . val)` pairs for lightweight `pmap-vec` return.
+(def- xa-air-m4b-inl-map-to-pairs (ks m acc)
+  (if (null ks) acc (xa-air-m4b-inl-map-to-pairs (cdr ks) m (cons (cons (car ks) (get m (car ks))) acc))))
+
+;; Merge worker candidate pair lists `rv[i..n)` into one `!map`.
+(def- xa-air-m4b-inl-merge-cands (rv (i i64) (n i64) (acc !map)) -> !map
+  (if (fx>= i n)
+    acc
+    (xa-air-m4b-inl-merge-cands rv (fx+ i 1) n (xa-air-m4b-inl-put-edits (at rv i) acc))))
+
+;; Parallel bit-identical twin of `xa-air-opt-h-inline-local-fns` for large M4b modules (`>= 64` functions).
+(def- xa-air-m4b-inline-local-par (funcs data-kinds)
+  (let ((n (xa-list-len funcs)))
+    (if (fx< n 64)
+      (xa-air-opt-h-inline-local-fns funcs data-kinds)
+      (let* ((rets-map (xa-air-m4b-inl-rets-map funcs (map)))
+             (cand-map (if (fx< n 256)
+                         (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
+                         (let* ((k 8)
+                                (q (fx/ n k))
+                                (r (fx- n (fx* q k)))
+                                (rv (pmap-vec xa-air-m4b-inl-cands-worker
+                                      (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
+                           (xa-air-m4b-inl-merge-cands rv 0 (vec-len rv) (map))))))
+        (xa-air-m4b-inl-pass-loop funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2))))))
+
+;; Worker rewriting one bucket of `(idx . fn)` pairs with `xa-air-m4b-inline-air-one`, returning only changed entries.
+(def- xa-air-m4b-air-inl-chunk-loop (items cands thin edits)
+  (if (null items)
+    edits
+    (let* ((it (car items))
+           (fn (cdr it))
+           (nf (xa-air-m4b-inline-air-one fn cands thin)))
+      (xa-air-m4b-air-inl-chunk-loop (cdr items) cands thin
+        (if (eq nf fn) edits (cons (cons (car it) nf) edits))))))
+
+;; `pmap-vec` worker for parallel `xa-air-m4b-inline-air-fns`.
+(def- xa-air-m4b-air-inl-worker (task)
+  (xa-air-m4b-air-inl-chunk-loop (nth 0 task) (nth 1 task) (nth 2 task) nil))
+
+;; Pack LPT buckets for `xa-air-m4b-air-inl-worker`.
+(def- xa-air-m4b-air-inl-tasks (buckets cands thin acc)
+  (if (null buckets)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-m4b-air-inl-tasks (cdr buckets) cands thin (cons (list (car buckets) cands thin) acc))))
+
+;; Parallel bit-identical twin of `xa-air-m4b-inline-air-fns`, returning `fns` unchanged when no site matched.
+(def- xa-air-m4b-inline-air-fns-par (fns cands thin)
+  (if (fx< (xa-list-len fns) 64)
+    (xa-air-m4b-inline-air-fns fns cands thin nil)
+    (let* ((bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx fns 0 nil) 16))
+           (rv (pmap-vec xa-air-m4b-air-inl-worker (xa-air-m4b-air-inl-tasks bks cands thin nil)))
+           (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+      (if (fx= (map-len emap) 0) fns (xa-air-m4b-inl-splice fns 0 emap nil)))))
+
+;; Deterministic greedy thin-phase selector over precomputed per-function rewrites `emap`, preserving exact `room` order.
+(def- xa-air-m4b-thin-pick (fns (idx i64) emap loops (room i64) changed acc)
+  (if (null fns)
+    (list (reverse acc) room changed)
+    (let* ((fn (car fns))
+           (nf (if (fx> room 0) (get emap idx) nil))
+           (bs (if (null nf) nil (xa-air-fn-blocks fn)))
+           (take (and (not (null nf)) (eq loops (xa-air-m4b-blks-loop-p bs 0 (vec-len bs)))))
+           (d (if take (fx- (xa-air-m4b-fn-insts nf) (xa-air-m4b-fn-insts fn)) 0))
+           (ok (and take (fx<= d room))))
+      (xa-air-m4b-thin-pick (cdr fns) (fx+ idx 1) emap loops (if ok (fx- room d) room)
+        (or changed ok) (cons (if ok nf fn) acc)))))
+
 ;; Thin phase: inline the thin callees `tc` (thin set `thin`) outside cold blocks, loop-carrying functions first, while the
 ;; summed AIR-H instruction growth stays within 6% of the module's instructions plus the runtime estimate (thin sites
 ;; mostly fold away: each replaces a call, and with it the boxes of its `f64` arguments and result). Returns the
@@ -977,22 +1156,46 @@
 (def- xa-air-m4b-inline-thin-phase (fns tc thin rt-est)
   (if (fx= (map-len tc) 0)
     nil
-    (let* ((room (fx/ (fx* 6 (fx+ (xa-air-m4b-fns-insts fns 0) rt-est)) 100))
-           (p1 (xa-air-m4b-thin-pass fns tc thin t room nil nil))
-           (p2 (xa-air-m4b-thin-pass (nth 0 p1) tc thin nil (nth 1 p1) (nth 2 p1) nil)))
-      (if (nth 2 p2) (nth 0 p2) nil))))
+    (let ((room (fx/ (fx* 6 (fx+ (xa-air-m4b-fns-insts fns 0) rt-est)) 100)))
+      (if (fx< (xa-list-len fns) 64)
+        (let* ((p1 (xa-air-m4b-thin-pass fns tc thin t room nil nil))
+               (p2 (xa-air-m4b-thin-pass (nth 0 p1) tc thin nil (nth 1 p1) (nth 2 p1) nil)))
+          (if (nth 2 p2) (nth 0 p2) nil))
+        (let* ((bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx fns 0 nil) 16))
+               (rv (pmap-vec xa-air-m4b-air-inl-worker (xa-air-m4b-air-inl-tasks bks tc thin nil)))
+               (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+          (if (fx= (map-len emap) 0)
+            nil
+            (let* ((p1 (xa-air-m4b-thin-pick fns 0 emap t room nil nil))
+                   (p2 (xa-air-m4b-thin-pick (nth 0 p1) 0 emap nil (nth 1 p1) (nth 2 p1) nil)))
+              (if (nth 2 p2) (nth 0 p2) nil))))))))
 
-;; Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop the names of `shk` left
-;; unreferenced and run the generic AIR-H inliner. Returns `(cmod . fns)`.
-(def- xa-air-m4b-inline-apply (cmod fns pc shk kinds)
-  (let* ((rw (if (fx= (map-len pc) 0) fns (xa-air-m4b-inline-air-fns fns pc (map) nil)))
+;; Pre-plist stages of `xa-air-opt-h-inline-m4b-fns` using parallel local inlining: everything through `mv-stamp`,
+;; stopping before `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never changes AIR instruction count).
+(def- xa-air-m4b-opt-h-pre-plist (funcs data-kinds)
+  (let* ((pre (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds))
+         (loc (xa-air-m4b-inline-local-par pre data-kinds)))
+    (xa-air-opt-h-mv-stamp-fns-dk
+      (xa-air-w13b-promote-mod
+        (xa-air-ipa-ret-sroa
+          (xa-air-opt-h-inline-leaf-loops-fns
+            (xa-air-ipa-spec-fixnum loc)
+            data-kinds)
+          data-kinds)
+        data-kinds)
+      data-kinds)))
+
+;; Rewrite `fns` with the private candidates `pc` (at most 3 sites per caller), drop unreferenced `shk` names, and run
+;; the generic AIR-H inliner up through `mv-stamp` (deferring count-invariant `xa-air-ipa-plist-mod` to the winning branch).
+(def- xa-air-m4b-inline-apply-pre-plist (cmod fns pc shk kinds)
+  (let* ((rw (if (fx= (map-len pc) 0) fns (xa-air-m4b-inline-air-fns-par fns pc (map))))
          (shaken (xa-air-m4b-inline-shake-fns rw shk (xa-air-m4b-inline-live-fns rw shk (map)) (map) nil)))
     (cons (xa-cmod-upd cmod :funord (xa-air-m4b-inline-keep-ord (xa-cmod-xcmfunord cmod) (cdr shaken) nil))
-          (xa-air-opt-h-inline-m4b-fns (car shaken) kinds))))
+          (xa-air-m4b-opt-h-pre-plist (car shaken) kinds))))
 
-;; Inline the candidates of `ct` `(cands . thin)` into `fns`: the budgeted thin phase first, then the private picks at
-;; their remaining sites under the original 1% guard measured from the thin result, so thin inlining never costs the
-;; private picks their place; private names left unreferenced are dropped. Returns `(cmod . fns)`.
+;; Inline the candidates of `ct` `(cands . thin)` into `fns`: budgeted thin phase first, then private picks under the
+;; exact 1% AIR-H size guard; `xa-air-ipa-plist-mod` (which only stamps `(kind list)` facts and never alters instruction
+;; counts) runs once on the winning branch instead of redundantly on a rejected private-pick attempt. Returns `(cmod . fns)`.
 (def- xa-air-m4b-inline-phases (cmod fns ct plan kinds)
   (let* ((cands (car ct))
          (thin (cdr ct))
@@ -1004,15 +1207,16 @@
          (tshk (if thin-ok (xa-air-m4b-inline-shakeable (map-keys thin) plan (map)) (map)))
          (shk (xa-air-m4b-inline-shakeable (map-keys pc) plan tshk))
          (base (xa-air-m4b-count-fns-insts fns1 0))
-         (r (if (fx= (map-len pc) 0) nil (xa-air-m4b-inline-apply cmod fns1 pc shk kinds)))
-         (delta (if (null r) 0 (fx- (xa-air-m4b-count-fns-insts (cdr r) 0) base))))
-    (cond
-      ((and (not (null r)) (or (fx<= delta 0) (<= (* delta 100) (fx+ base rt-est)))) r)
-      (thin-ok (xa-air-m4b-inline-apply cmod fns-t (map) tshk kinds))
-      (t (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))))))
+         (r (if (fx= (map-len pc) 0) nil (xa-air-m4b-inline-apply-pre-plist cmod fns1 pc shk kinds)))
+         (delta (if (null r) 0 (fx- (xa-air-m4b-count-fns-insts (cdr r) 0) base)))
+         (win (cond
+                ((and (not (null r)) (or (fx<= delta 0) (<= (* delta 100) (fx+ base rt-est)))) r)
+                (thin-ok (xa-air-m4b-inline-apply-pre-plist cmod fns-t (map) tshk kinds))
+                (t (cons cmod (xa-air-m4b-opt-h-pre-plist fns kinds))))))
+    (cons (car win) (xa-air-ipa-plist-mod (cdr win) kinds))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
+;; (a pending deferred type check `chk` rides zero-copy at index 0 of the parallel codegen wave, else runs before sequential codegen).
 (def xa-air-m4b-o2-inline-single-pass (cmod plan0 chk)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (pk (xa-air-m4b-o2-inline-pick cmod plan0 top-fn))
@@ -1040,7 +1244,7 @@
          (ct (xa-air-m4b-inline-final-cands
                (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
-                   (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))
+                   (cons cmod (xa-air-ipa-plist-mod (xa-air-m4b-opt-h-pre-plist fns kinds) kinds))
                    (xa-air-m4b-inline-phases cmod fns ct plan kinds))))
     (list (car picked) (cdr picked) data)))
 
@@ -1115,8 +1319,8 @@
       (t (xa-compile-air-m4b-cmod-elf-plan cmod prof chk)))))
 
 ;; Emit the M4b pipeline using LPT-balanced parallel fused chunks and single-wave RT overlap when JIT is detected; a
-;; pending deferred type check `chk` rides the codegen wave, else runs before sequential codegen. Only the sandbox
-;; selects the sequential uninlined path; a `--caps` grant changes no code generation.
+;; pending deferred type check `chk` rides at index 0 of the codegen wave, else runs before sequential codegen. Only
+;; the sandbox selects the sequential uninlined path; a `--caps` grant changes no code generation.
 (def xa-compile-air-m4b-cmod-elf-plan (cmod0 prof chk) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
@@ -1770,6 +1974,7 @@
       (xa-air-pwf-ptw-cfix-blks blks (fx+ b 1) nb (xa-air-pwf-ptw-cfix-insts ins 0 (xa-air-v-ninsts ins) cfix)))))
 
 ;; Scan all module `hfuncs` building `(esc-map . const-arg-map)` for sound whole-module PTW entry `(range k k)` facts.
+;; Skips the redundant `cfix` pre-pass on single-block functions where forward SSA order already defines every `h.const` first.
 (def xa-air-pwf-ptw-scan-cargs (fns esc cam)
   (if (null fns) (cons esc cam)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn))
@@ -1777,7 +1982,7 @@
            (e0 (if (or (not (xa-air-v-has-attr-p at "mod-local")) (xa-air-v-has-attr-p at "entry")
                        (xa-air-v-has-attr-p at "ffi-export"))
                  (put esc nm t) esc))
-           (cf0 (xa-air-pwf-ptw-cfix-blks bs 0 nb (map)))
+           (cf0 (if (fx<= nb 1) (map) (xa-air-pwf-ptw-cfix-blks bs 0 nb (map))))
            (r (xa-air-pwf-ptw-ca-blks bs 0 nb nm cf0 e0 cam)))
       (xa-air-pwf-ptw-scan-cargs (cdr fns) (car r) (cdr r)))))
 
@@ -2009,7 +2214,8 @@
                  (tg (xa-air-opt-par-tag-all pfns 0 nil 0))
                  (pre (if (or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 200))
                         (xa-air-opt-hl-fns-loop pfns data-kinds nil nil)
-                        (let* ((bks (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks (nth 1 tg) nil)))
+                        (let* ((n-bks (if (fx>= (nth 1 tg) 128) 32 (xa-air-choose-nchunks (nth 1 tg) nil)))
+                               (bks (xa-air-opt-par-lpt-buckets (nth 0 tg) n-bks))
                                (ts (xa-air-opt-par-mk-tasks bks (cons data-kinds nil) nil))
                                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
                           (xa-air-opt-par-strip-idx (cdr m) nil))))

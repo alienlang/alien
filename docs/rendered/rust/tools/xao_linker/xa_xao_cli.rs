@@ -68,10 +68,10 @@ fn xal_tc_get_prefix(cur: String) -> String {
     }
 }
 
-/// Construct the default CLI options vector expected by xal-parse-cli.
+/// Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 // local
 fn xal_default_cli_opts() -> Vec<Val> {
-    vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
+    vec!["", "", "", "", 0, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
 }
 
 /// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.

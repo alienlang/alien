@@ -2890,7 +2890,7 @@
 ;; Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 (def xal-build-macho-manifest ((manifest-path str) (out-path str) (compiler vec) (cache-dir str)
                                (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
-  (let* ((nw (if (fx<= (car wb-pair) 0) 4 (car wb-pair)))
+  (let* ((nw (if (fx<= (car wb-pair) 0) (xal-default-workers) (car wb-pair)))
          (comp-key (at compiler 1))
          (compiler-label (at compiler 2))
          (key-path (vec-get-or compiler 5 nil))

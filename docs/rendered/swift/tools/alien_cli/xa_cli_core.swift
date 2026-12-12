@@ -1491,12 +1491,15 @@ func xacResolveTool(_ opts: XacOpts, _ key: String, _ selfDir: String, _ names: 
     if explicit != nil {
         if Int64(explicit.count) == 0 {
             return (nil, label + " binary path cannot be empty")
-        } else if !xacRegularFileP(explicit) {
-            return (nil, label + " binary not found: " + explicit)
-        } else if !(xacExecutableP(explicit) && xacExecOkP(explicit)) {
-            return (nil, label + " binary is not executable: " + explicit)
         } else {
-            return (true, explicit)
+            let st = xacTryStat(explicit)
+            if !xacStatRegularP(st) {
+                return (nil, label + " binary not found: " + explicit)
+            } else if !(xacStatRegularExecP(st) && xacExecOkP(explicit)) {
+                return (nil, label + " binary is not executable: " + explicit)
+            } else {
+                return (true, explicit)
+            }
         }
     } else {
         let hit = xacFindTool(selfDir, names)

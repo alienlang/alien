@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 112 fns, 15 structs | 60 effectful]
-// effects: spawn=2
+// [Alien pure view (go) | 111 fns, 16 structs | 62 effectful]
+// effects: spawn=3
 package acr_observer
 
 // Alien semantics helpers used below
@@ -88,7 +88,6 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -220,7 +219,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_observer
 
-// export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
+// export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obstargetdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
 
 // import acr_http as http
 
@@ -244,23 +243,43 @@ func makeObsopts(eventCap int64, allowKill bool, nodeName string, wsEnabled bool
 	return ObsOpts{EventCap: eventCap, AllowKill: allowKill, NodeName: nodeName, WsEnabled: wsEnabled, ReadTimeoutMs: readTimeoutMs}
 }
 
-// Opaque message marker for user-registered actors: the observer only monitors
-// and optionally sends exit signals to observed handles, never mailbox messages.
-type ObsTargetMsg interface {
-	isObsTargetMsg()
+// Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors.
+type ObsPidKey = string
+
+// Control messages sent from the observer engine to a typed per-target watch/kill proxy actor.
+type ObsProxyCmd interface {
+	isObsProxyCmd()
 }
 
-type ObsTargetOpaque struct{}
+type ObsProxyArm struct {
+	Engine AlPid[ObsCmd]
+}
 
-func (ObsTargetOpaque) isObsTargetMsg() {}
+func (ObsProxyArm) isObsProxyCmd() {}
 
-// Typed actor handle stored for observed actors and supervisors.
-type ObsTargetPid = AlPid[ObsTargetMsg]
+type ObsProxyKill struct{}
+
+func (ObsProxyKill) isObsProxyCmd() {}
+
+type ObsProxyStop struct{}
+
+func (ObsProxyStop) isObsProxyCmd() {}
+
+// One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed.
+type ObsProxyAck interface {
+	isObsProxyAck()
+}
+
+type ObsProxyReady struct {
+	Proxy AlPid[ObsProxyCmd]
+}
+
+func (ObsProxyReady) isObsProxyAck() {}
 
 // Snapshot record for a tracked actor in the observer registry.
 type ObsProcess struct {
 	Id int64
-	Pid ObsTargetPid
+	Pid ObsPidKey
 	Name string
 	Status AlSym
 	Role string
@@ -272,7 +291,7 @@ type ObsProcess struct {
 	ExitReason string
 }
 
-func makeObsprocess(id int64, pid ObsTargetPid, name string, status AlSym, role string, tags []string, msgCount int64, latencyUs int64, registeredMs int64, exitedMs int64, exitReason string) ObsProcess {
+func makeObsprocess(id int64, pid ObsPidKey, name string, status AlSym, role string, tags []string, msgCount int64, latencyUs int64, registeredMs int64, exitedMs int64, exitReason string) ObsProcess {
 	return ObsProcess{Id: id, Pid: pid, Name: name, Status: status, Role: role, Tags: tags, MsgCount: msgCount, LatencyUs: latencyUs, RegisteredMs: registeredMs, ExitedMs: exitedMs, ExitReason: exitReason}
 }
 
@@ -314,7 +333,7 @@ func makeObssummary(live int64, dead int64, crashes int64, totalRegistered int64
 // Tracked supervisor node in the application topology tree.
 type ObsSupNode struct {
 	Id int64
-	Pid ObsTargetPid
+	Pid ObsPidKey
 	Name string
 	Strategy string
 	ParentId int64
@@ -323,7 +342,7 @@ type ObsSupNode struct {
 	Health string
 }
 
-func makeObssupnode(id int64, pid ObsTargetPid, name string, strategy string, parentId int64, children []int64, restarts int64, health string) ObsSupNode {
+func makeObssupnode(id int64, pid ObsPidKey, name string, strategy string, parentId int64, children []int64, restarts int64, health string) ObsSupNode {
 	return ObsSupNode{Id: id, Pid: pid, Name: name, Strategy: strategy, ParentId: parentId, Children: children, Restarts: restarts, Health: health}
 }
 
@@ -369,28 +388,28 @@ func makeEventring(cap int64, nextSeq int64, slots map[int64]ObsEvent) EventRing
 // Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue.
 type DeadQueue struct {
 	Procs map[int64]ObsProcess
-	P2id map[ObsTargetPid]int64
+	P2id map[ObsPidKey]int64
 	Head []int64
 	Tail []int64
 	Count int64
 	QLen int64
 }
 
-func makeDeadqueue(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, head []int64, tail []int64, count int64, qLen int64) DeadQueue {
+func makeDeadqueue(procs map[int64]ObsProcess, p2id map[ObsPidKey]int64, head []int64, tail []int64, count int64, qLen int64) DeadQueue {
 	return DeadQueue{Procs: procs, P2id: p2id, Head: head, Tail: tail, Count: count, QLen: qLen}
 }
 
 // Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue.
 type SupDeadQueue struct {
 	Sups map[int64]ObsSupNode
-	Sp2id map[ObsTargetPid]int64
+	Sp2id map[ObsPidKey]int64
 	Head []int64
 	Tail []int64
 	Count int64
 	QLen int64
 }
 
-func makeSupdeadqueue(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, head []int64, tail []int64, count int64, qLen int64) SupDeadQueue {
+func makeSupdeadqueue(sups map[int64]ObsSupNode, sp2id map[ObsPidKey]int64, head []int64, tail []int64, count int64, qLen int64) SupDeadQueue {
 	return SupDeadQueue{Sups: sups, Sp2id: sp2id, Head: head, Tail: tail, Count: count, QLen: qLen}
 }
 
@@ -403,15 +422,15 @@ type ObsState struct {
 	NextId int64
 	NextSupId int64
 	Procs map[int64]ObsProcess
-	PidToId map[ObsTargetPid]int64
-	Monitored map[ObsTargetPid]int64
+	PidToId map[ObsPidKey]int64
+	Monitored map[ObsPidKey]AlPid[ObsProxyCmd]
 	DeadHead []int64
 	DeadTail []int64
 	DeadCount int64
 	DeadQLen int64
 	MaxDead int64
 	Sups map[int64]ObsSupNode
-	SupPidToId map[ObsTargetPid]int64
+	SupPidToId map[ObsPidKey]int64
 	SupDeadHead []int64
 	SupDeadTail []int64
 	SupDeadCount int64
@@ -420,10 +439,10 @@ type ObsState struct {
 	Ring EventRing
 	TotalMessages int64
 	Crashes int64
-	WsSubs map[AlPid[WsSubCmd]]int64
+	WsSubs map[ObsPidKey]struct{ Head AlPid[WsSubCmd]; Tail int64 }
 }
 
-func makeObsstate(startNs int64, opts ObsOpts, httpPort int64, myNode int64, nextId int64, nextSupId int64, procs map[int64]ObsProcess, pidToId map[ObsTargetPid]int64, monitored map[ObsTargetPid]int64, deadHead []int64, deadTail []int64, deadCount int64, deadQLen int64, maxDead int64, sups map[int64]ObsSupNode, supPidToId map[ObsTargetPid]int64, supDeadHead []int64, supDeadTail []int64, supDeadCount int64, supDeadQLen int64, maxDeadSups int64, ring EventRing, totalMessages int64, crashes int64, wsSubs map[AlPid[WsSubCmd]]int64) ObsState {
+func makeObsstate(startNs int64, opts ObsOpts, httpPort int64, myNode int64, nextId int64, nextSupId int64, procs map[int64]ObsProcess, pidToId map[ObsPidKey]int64, monitored map[ObsPidKey]AlPid[ObsProxyCmd], deadHead []int64, deadTail []int64, deadCount int64, deadQLen int64, maxDead int64, sups map[int64]ObsSupNode, supPidToId map[ObsPidKey]int64, supDeadHead []int64, supDeadTail []int64, supDeadCount int64, supDeadQLen int64, maxDeadSups int64, ring EventRing, totalMessages int64, crashes int64, wsSubs map[ObsPidKey]struct{ Head AlPid[WsSubCmd]; Tail int64 }) ObsState {
 	return ObsState{StartNs: startNs, Opts: opts, HttpPort: httpPort, MyNode: myNode, NextId: nextId, NextSupId: nextSupId, Procs: procs, PidToId: pidToId, Monitored: monitored, DeadHead: deadHead, DeadTail: deadTail, DeadCount: deadCount, DeadQLen: deadQLen, MaxDead: maxDead, Sups: sups, SupPidToId: supPidToId, SupDeadHead: supDeadHead, SupDeadTail: supDeadTail, SupDeadCount: supDeadCount, SupDeadQLen: supDeadQLen, MaxDeadSups: maxDeadSups, Ring: ring, TotalMessages: totalMessages, Crashes: crashes, WsSubs: wsSubs}
 }
 
@@ -466,7 +485,8 @@ func (ObsGetHttpPort) isObsCmd() {}
 type ObsReg struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	Target ObsTargetPid
+	Target ObsPidKey
+	Proxy AlPid[ObsProxyCmd]
 	Name string
 	Role string
 	Tags []string
@@ -477,7 +497,7 @@ func (ObsReg) isObsCmd() {}
 type ObsUnreg struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	Target ObsTargetPid
+	Target ObsPidKey
 }
 
 func (ObsUnreg) isObsCmd() {}
@@ -485,7 +505,7 @@ func (ObsUnreg) isObsCmd() {}
 type ObsMetric struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	Target ObsTargetPid
+	Target ObsPidKey
 	MsgDelta int64
 	LatencyUs int64
 }
@@ -514,7 +534,7 @@ func (ObsGetProcesses) isObsCmd() {}
 type ObsGetProcessInfo struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	Target ObsTargetPid
+	Target ObsPidKey
 }
 
 func (ObsGetProcessInfo) isObsCmd() {}
@@ -536,7 +556,8 @@ func (ObsGetInternals) isObsCmd() {}
 type ObsRegSup struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	SupPid ObsTargetPid
+	SupPid ObsPidKey
+	Proxy AlPid[ObsProxyCmd]
 	Name string
 	Strategy string
 	ParentId int64
@@ -550,7 +571,7 @@ func (ObsRegSup) isObsCmd() {}
 type ObsUnregSup struct {
 	ReplyTo AlPid[ObsReply]
 	Ref int64
-	SupPid ObsTargetPid
+	SupPid ObsPidKey
 }
 
 func (ObsUnregSup) isObsCmd() {}
@@ -660,6 +681,13 @@ type ObsPushHttpPort struct {
 }
 
 func (ObsPushHttpPort) isObsCmd() {}
+
+type ObsTargetDown struct {
+	Target ObsPidKey
+	Reason AlSym
+}
+
+func (ObsTargetDown) isObsCmd() {}
 
 type ObsGetEngine struct {
 	ReplyTo AlPid[ObsReply]
@@ -827,8 +855,7 @@ func generateKillToken() string {
 
 // Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 // local
-func parsePidParts(p ObsTargetPid) struct{ Head int64; Tail int64 } {
-	s := alStr(p)
+func parsePidParts(s ObsPidKey) struct{ Head int64; Tail int64 } {
 	n := alLen(s)
 	if ((n < 10) || (!(alEqual(alSub(s, 0, 6), "#<pid:"))) || (!(alAt(s, alWrap((n - 1))) == 62))) {
 		return struct{ Head int64; Tail int64 }{Head: -1, Tail: -1}
@@ -923,7 +950,7 @@ func filterLiveDeadIds(procs map[int64]ObsProcess, xs []int64, acc []int64, cnt 
 
 // Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
 // local
-func compactDeadQueue(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) DeadQueue {
+func compactDeadQueue(procs map[int64]ObsProcess, p2id map[ObsPidKey]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) DeadQueue {
 	if (cnt <= 0) {
 		return makeDeadqueue(procs, p2id, nil, nil, 0, 0)
 	} else if (qLen <= alWrap((2 * maxDead))) {
@@ -937,7 +964,7 @@ func compactDeadQueue(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, h
 
 // Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
 // local
-func evictDeadLoop(procs map[int64]ObsProcess, p2id map[ObsTargetPid]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) DeadQueue {
+func evictDeadLoop(procs map[int64]ObsProcess, p2id map[ObsPidKey]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) DeadQueue {
 	if (cnt <= maxDead) {
 		return compactDeadQueue(procs, p2id, head, tail, cnt, qLen, maxDead)
 	} else if (!(head == nil)) {
@@ -977,7 +1004,7 @@ func filterLiveDeadSupIds(sups map[int64]ObsSupNode, xs []int64, acc []int64, cn
 
 // Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
 // local
-func compactDeadSupQueue(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) SupDeadQueue {
+func compactDeadSupQueue(sups map[int64]ObsSupNode, sp2id map[ObsPidKey]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) SupDeadQueue {
 	if (cnt <= 0) {
 		return makeSupdeadqueue(sups, sp2id, nil, nil, 0, 0)
 	} else if (qLen <= alWrap((2 * maxDead))) {
@@ -991,7 +1018,7 @@ func compactDeadSupQueue(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64
 
 // Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
 // local
-func evictDeadSupsLoop(sups map[int64]ObsSupNode, sp2id map[ObsTargetPid]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) SupDeadQueue {
+func evictDeadSupsLoop(sups map[int64]ObsSupNode, sp2id map[ObsPidKey]int64, head []int64, tail []int64, cnt int64, qLen int64, maxDead int64) SupDeadQueue {
 	if (cnt <= maxDead) {
 		return compactDeadSupQueue(sups, sp2id, head, tail, cnt, qLen, maxDead)
 	} else if (!(head == nil)) {
@@ -1413,18 +1440,24 @@ func trySendEngine(engine AlPid[ObsCmd], cmd ObsCmd) bool {
 // Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
 // local
 // !caps: (!actors !try)
-func wsBroadcastLoop(keys []AlPid[WsSubCmd], subs map[AlPid[WsSubCmd]]int64, payload string) map[AlPid[WsSubCmd]]int64 {
+func wsBroadcastLoop(keys []ObsPidKey, subs map[ObsPidKey]struct{ Head AlPid[WsSubCmd]; Tail int64 }, payload string) map[ObsPidKey]struct{ Head AlPid[WsSubCmd]; Tail int64 } {
 	if (keys == nil) {
 		return subs
 	} else {
-		sub := alHead(keys)
-		inflight := alMapGetOr(subs, sub, 0)
-		if (inflight >= 64) {
+		k := alHead(keys)
+		if (!(alHas(subs, k))) {
 			return wsBroadcastLoop(alTail(keys), subs, payload)
-		} else if alTruthy(trySendWs(sub, WsPushJson{Payload: payload})) {
-			return wsBroadcastLoop(alTail(keys), alPut(subs, sub, alWrap((inflight + 1))), payload)
 		} else {
-			return wsBroadcastLoop(alTail(keys), alDel(subs, sub), payload)
+			ent := subs[k]
+			sub := alHead(ent)
+			inflight := alTail(ent)
+			if (inflight >= 64) {
+				return wsBroadcastLoop(alTail(keys), subs, payload)
+			} else if alTruthy(trySendWs(sub, WsPushJson{Payload: payload})) {
+				return wsBroadcastLoop(alTail(keys), alPut(subs, k, alCons(sub, alWrap((inflight + 1)))), payload)
+			} else {
+				return wsBroadcastLoop(alTail(keys), alDel(subs, k), payload)
+			}
 		}
 	}
 }
@@ -1449,27 +1482,161 @@ func broadcastEvent(st ObsState, ev ObsEvent) ObsState {
 // Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
 // local
 // !caps: (!actors !try)
-func wsStopAllLoop(subs []AlPid[WsSubCmd]) bool {
-	if (subs == nil) {
+func wsStopAllLoop(keys []ObsPidKey, subs map[ObsPidKey]struct{ Head AlPid[WsSubCmd]; Tail int64 }) bool {
+	if (keys == nil) {
 		return true
 	} else {
-		trySendWs(alHead(subs), WsSubStop{})
-		return wsStopAllLoop(alTail(subs))
+		if alHas(subs, alHead(keys)) {
+			trySendWs(alHead(subs[alHead(keys)]), WsSubStop{})
+		}
+		return wsStopAllLoop(alTail(keys), subs)
 	}
 }
 
-// Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
+// Safely send a control message to a per-target watch/kill proxy actor without crashing the engine.
 // local
-func asTargetPid[M any](p AlPid[M]) ObsTargetPid {
-	k := 1
-	return alVecRef([]any{0, p}, k)
+// !caps: (!actors !try)
+func trySendProxy(px AlPid[ObsProxyCmd], cmd ObsProxyCmd) bool {
+	r := xaTry(
+		func() bool {
+			send(px, cmd)
+			return true
+		},
+	)
+	return (vecp(r) && alEq(alAt(r, 0), alSym("ok")))
 }
 
-// Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
+// Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request.
 // local
-func asWsSubKey(p ObsTargetPid) AlPid[WsSubCmd] {
-	k := 1
-	return alVecRef([]any{0, p}, k)
+// !caps: !actors
+func obsProxyArmed[M any](target AlPid[M], engine AlPid[ObsCmd], key ObsPidKey, mref int64) AlSym {
+	__xar_msg := alRecv() // recv-match
+	if _, ok := __xar_msg.(ObsProxyKill); ok {
+		sup.exitActor(target, alSym("kill"))
+		return obsProxyArmed(target, engine, key, mref)
+	}
+	if _, ok := __xar_msg.(ObsProxyStop); ok {
+		if (mref > 0) {
+			__acr_rt_demonitor(mref)
+		}
+		return alSym("stopped")
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if (alEqual(p, target) && symbolp(reason)) {
+			send(engine, ObsTargetDown{Target: key, Reason: reason})
+			return alSym("target-down")
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("exit")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		reason := alHead(alTail(alTail(__xar_msg)))
+		_ = reason
+		if (alEqual(p, target) && symbolp(reason)) {
+			send(engine, ObsTargetDown{Target: key, Reason: reason})
+			return alSym("target-down")
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym(":down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_msg)))) &&
+					(alTail(alTail(alTail(alTail(__xar_msg)))) == nil))))) {
+		_ref := alHead(alTail(__xar_msg))
+		_ = _ref
+		p := alHead(alTail(alTail(__xar_msg)))
+		_ = p
+		reason := alHead(alTail(alTail(alTail(__xar_msg))))
+		_ = reason
+		if (alEqual(p, target) && symbolp(reason)) {
+			send(engine, ObsTargetDown{Target: key, Reason: reason})
+			return alSym("target-down")
+		}
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		p := alHead(alTail(__xar_msg))
+		_ = p
+		if alEqual(p, engine) {
+			if (mref > 0) {
+				__acr_rt_demonitor(mref)
+			}
+			return alSym("engine-down")
+		}
+	}
+	panic("non-exhaustive")
+}
+
+// Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+// returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+// any early 'down notice stays queued in the proxy until the engine commits registration.
+// local
+// !caps: !actors
+func spawnTargetProxy[M any](target AlPid[M], router AlPid[ObsCmd], key ObsPidKey) AlPid[ObsProxyCmd] {
+	var caller AlPid[ObsProxyAck] = self()
+	var px AlPid[ObsProxyCmd] = spawn(
+		func() AlSym {
+			mr := monitor(target)
+			monitor(router)
+			send(caller, ObsProxyReady{Proxy: self()})
+			mref := func() any { if numberp(mr) { return alWrap((mr + 0)) }; return 0 }()
+			__xar_msg := alRecv() // recv-match
+			if __xar_v, ok := __xar_msg.(ObsProxyArm); ok {
+				engine := __xar_v.Engine
+				_ = engine
+				monitor(engine)
+				return obsProxyArmed(target, engine, key, mref)
+			}
+			if _, ok := __xar_msg.(ObsProxyStop); ok {
+				if (mref > 0) {
+					__acr_rt_demonitor(mref)
+				}
+				return alSym("stopped")
+			}
+			if (alIsPair(__xar_msg) &&
+				(alHead(__xar_msg) == alSym("down")) &&
+				(alIsPair(alTail(__xar_msg)) &&
+					(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+				p := alHead(alTail(__xar_msg))
+				_ = p
+				if alEqual(p, router) {
+					if (mref > 0) {
+						__acr_rt_demonitor(mref)
+					}
+					return alSym("router-down")
+				}
+			}
+			panic("non-exhaustive")
+		},
+		nil,
+	)
+	__xar_msg := alRecvTimeout(5000) // recv-match
+	if __xar_msg == nil {
+		return px
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if __xar_v, ok := __xar_m.(ObsProxyReady); ok {
+			p := __xar_v.Proxy
+			_ = p
+			if alEqual(p, px) {
+				return px
+			}
+		}
+		panic("non-exhaustive")
+	}
 }
 
 // Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
@@ -1487,7 +1654,7 @@ func __acr_rt_demonitor(ref int64) bool {
 
 // Return t iff target belongs to a remote cluster node rather than my-node.
 // local
-func isRemotePidP(target ObsTargetPid, myNode int64) bool {
+func isRemotePidP(target ObsPidKey, myNode int64) bool {
 	parts := parsePidParts(target)
 	dstNode := alHead(parts)
 	return ((dstNode > 0) && (!(dstNode == myNode)))
@@ -1495,88 +1662,62 @@ func isRemotePidP(target ObsTargetPid, myNode int64) bool {
 
 // Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
 // local
-func targetStillTrackedP(st ObsState, target ObsTargetPid) bool {
+func targetStillTrackedP(st ObsState, target ObsPidKey) bool {
 	return (alHas(obsstatePidToId(st), target) ||
 		alHas(obsstateSupPidToId(st), target) ||
-		alHas(obsstateWsSubs(st), asWsSubKey(target)))
+		alHas(obsstateWsSubs(st), target))
 }
 
-// Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-// target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-// a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+// Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring.
 // local
-// !caps: !actors
-func ensureMonitored(mon map[ObsTargetPid]int64, target ObsTargetPid, myNode int64) map[ObsTargetPid]int64 {
+// !caps: (!actors !try)
+func ensureMonitored(mon map[ObsPidKey]AlPid[ObsProxyCmd], target ObsPidKey, proxy AlPid[ObsProxyCmd], engine AlPid[ObsCmd]) map[ObsPidKey]AlPid[ObsProxyCmd] {
 	if alHas(mon, target) {
-		if (mon[target] < 0) {
-			return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, 0))
-		} else {
-			return mon
-		}
-	} else if alTruthy(isRemotePidP(target, myNode)) {
-		mref := monitor(target)
-		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, func() any { if numberp(mref) { return alWrap((mref + 0)) }; return 0 }()))
+		trySendProxy(proxy, ObsProxyStop{})
+		return mon
 	} else {
-		monitor(target)
-		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, 0))
+		trySendProxy(proxy, ObsProxyArm{Engine: engine})
+		return alNarrow[map[ObsPidKey]AlPid[ObsProxyCmd]](alPut(mon, target, proxy))
 	}
 }
 
-// Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-// it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+// Release the watch proxy for target cleanly (stops the proxy and removes its map entry).
 // local
-// !caps: !actors
-func unwatchTarget(mon map[ObsTargetPid]int64, target ObsTargetPid) map[ObsTargetPid]int64 {
+// !caps: (!actors !try)
+func unwatchTarget(mon map[ObsPidKey]AlPid[ObsProxyCmd], target ObsPidKey) map[ObsPidKey]AlPid[ObsProxyCmd] {
 	if (!(alHas(mon, target))) {
 		return mon
-	} else if (mon[target] <= 0) {
-		return alNarrow[map[ObsTargetPid]int64](alPut(mon, target, -1))
 	} else {
-		__acr_rt_demonitor(mon[target])
-		return alNarrow[map[ObsTargetPid]int64](alDel(mon, target))
+		trySendProxy(mon[target], ObsProxyStop{})
+		return alNarrow[map[ObsPidKey]AlPid[ObsProxyCmd]](alDel(mon, target))
 	}
 }
 
-// Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
+// Stop all active watch proxies on observer engine shutdown.
 // local
-// !caps: !actors
-func unwatchAllLoop(ks []ObsTargetPid, mon map[ObsTargetPid]int64) bool {
+// !caps: (!actors !try)
+func unwatchAllLoop(ks []ObsPidKey, mon map[ObsPidKey]AlPid[ObsProxyCmd]) bool {
 	if (ks == nil) {
 		return true
 	} else {
-		if (alHas(mon, alHead(ks)) && (mon[alHead(ks)] > 0)) {
-			__acr_rt_demonitor(mon[alHead(ks)])
+		if alHas(mon, alHead(ks)) {
+			trySendProxy(mon[alHead(ks)], ObsProxyStop{})
 		}
 		return unwatchAllLoop(alTail(ks), mon)
 	}
 }
 
-// Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
-// local
-func activeWatchCount(ks []ObsTargetPid, mon map[ObsTargetPid]int64, acc int64) int64 {
-	if (ks == nil) {
-		return acc
-	} else {
-		return activeWatchCount(
-			alTail(ks),
-			mon,
-			func() any { if (mon[alHead(ks)] >= 0) { return alWrap((acc + 1)) }; return acc }(),
-		)
-	}
-}
-
-// Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
+// Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs.
 // local
 // !caps: (!io !actors !try)
-func handleDownNotice(st ObsState, deadPid ObsTargetPid, reason AlSym) ObsState {
+func handleDownNotice(st ObsState, deadPid ObsPidKey, reason AlSym) ObsState {
 	nowMs := elapsedMs(obsstateStartNs(st))
 	rstr := reasonToStr(reason)
 	isCrash := ((!(alEq(reason, alSym("normal")))) && (!(alEq(reason, alSym("shutdown")))))
 	mon0 := obsstateMonitored(st)
-	mon1 := func() any { if alHas(mon0, deadPid) { return alDel(mon0, deadPid) }; return mon0 }()
+	mon1 := unwatchTarget(mon0, deadPid)
 	subs0 := obsstateWsSubs(st)
-	subKey := asWsSubKey(deadPid)
-	subs1 := func() any { if alHas(subs0, subKey) { return alDel(subs0, subKey) }; return subs0 }()
+	subs1 := func() any { if alHas(subs0, deadPid) { return alDel(subs0, deadPid) }; return subs0 }()
 	st0 := obsstateWithMonitored(obsstateWithWsSubs(st, subs1), mon1)
 	p2id := obsstatePidToId(st0)
 	procs0 := obsstateProcs(st0)
@@ -1718,7 +1859,7 @@ func handleDownNotice(st ObsState, deadPid ObsTargetPid, reason AlSym) ObsState 
 // Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
 // local
 // !caps: (!io !actors !try)
-func handleReg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTargetPid, name string, role string, tags []string) ObsState {
+func handleReg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsPidKey, proxy AlPid[ObsProxyCmd], name string, role string, tags []string) ObsState {
 	nowMs := elapsedMs(obsstateStartNs(st))
 	p2id := obsstatePidToId(st)
 	procs0 := obsstateProcs(st)
@@ -1746,7 +1887,14 @@ func handleReg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTarget
 			return makeObsprocess(id, target, name, alSym("alive"), role, tags, 0, 0, nowMs, 0, "")
 		}
 	}()
-	mon1 := func() any { if alTruthy(wasDead) { return obsstateMonitored(st) }; return ensureMonitored(obsstateMonitored(st), target, obsstateMyNode(st)) }()
+	mon1 := func() any {
+		if alTruthy(wasDead) {
+			trySendProxy(proxy, ObsProxyStop{})
+			return obsstateMonitored(st)
+		} else {
+			return ensureMonitored(obsstateMonitored(st), target, proxy, self())
+		}
+	}()
 	pr := ringPush(obsstateRing(st), nowMs, "register", id, name, role, 0)
 	st1 := makeObsstate(
 		obsstateStartNs(st),
@@ -1783,7 +1931,7 @@ func handleReg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTarget
 // Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
 // local
 // !caps: (!io !actors !try)
-func handleUnreg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTargetPid) ObsState {
+func handleUnreg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsPidKey) ObsState {
 	p2id := obsstatePidToId(st)
 	if (!(alHas(p2id, target))) {
 		trySendReply(replyTo, ObsAck{Ref: ref, Ok: nil})
@@ -1808,7 +1956,7 @@ func handleUnreg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTarg
 			obsstateDeadQLen(st),
 			obsstateMaxDead(st),
 		)
-		stillTracked := (alHas(obsstateSupPidToId(st), target) || alHas(obsstateWsSubs(st), asWsSubKey(target)))
+		stillTracked := (alHas(obsstateSupPidToId(st), target) || alHas(obsstateWsSubs(st), target))
 		mon1 := func() any { if alTruthy(stillTracked) { return obsstateMonitored(st) }; return unwatchTarget(obsstateMonitored(st), target) }()
 		pr := ringPush(obsstateRing(st), nowMs, "unregister", id, pname, "unregistered", 0)
 		st1 := makeObsstate(
@@ -1847,7 +1995,7 @@ func handleUnreg(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTarg
 // Handle ObsMetric: update message count and latency sample for target actor and global counter.
 // local
 // !caps: (!io !actors !try)
-func handleMetric(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsTargetPid, msgDelta int64, latencyUs int64) ObsState {
+func handleMetric(st ObsState, replyTo AlPid[ObsReply], ref int64, target ObsPidKey, msgDelta int64, latencyUs int64) ObsState {
 	p2id := obsstatePidToId(st)
 	if (!(alHas(p2id, target))) {
 		trySendReply(replyTo, ObsAck{Ref: ref, Ok: nil})
@@ -1899,7 +2047,7 @@ func handleRecordEvent(st ObsState, replyTo AlPid[ObsReply], ref int64, kind str
 // Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
 // local
 // !caps: (!io !actors !try)
-func handleRegSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsTargetPid, name string, strategy string, parentId int64, children []int64, restarts int64, health string) ObsState {
+func handleRegSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsPidKey, proxy AlPid[ObsProxyCmd], name string, strategy string, parentId int64, children []int64, restarts int64, health string) ObsState {
 	nowMs := elapsedMs(obsstateStartNs(st))
 	sp2id := obsstateSupPidToId(st)
 	sups0 := obsstateSups(st)
@@ -1918,7 +2066,14 @@ func handleRegSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsTar
 		restarts,
 		func() any { if alTruthy(wasDead) { return "dead" }; return health }(),
 	)
-	mon1 := func() any { if alTruthy(wasDead) { return obsstateMonitored(st) }; return ensureMonitored(obsstateMonitored(st), supPid, obsstateMyNode(st)) }()
+	mon1 := func() any {
+		if alTruthy(wasDead) {
+			trySendProxy(proxy, ObsProxyStop{})
+			return obsstateMonitored(st)
+		} else {
+			return ensureMonitored(obsstateMonitored(st), supPid, proxy, self())
+		}
+	}()
 	pr := ringPush(obsstateRing(st), nowMs, "supervisor", sid, name, strategy, 0)
 	st1 := makeObsstate(
 		obsstateStartNs(st),
@@ -1955,7 +2110,7 @@ func handleRegSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsTar
 // Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
 // local
 // !caps: (!io !actors !try)
-func handleUnregSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsTargetPid) ObsState {
+func handleUnregSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsPidKey) ObsState {
 	sp2id := obsstateSupPidToId(st)
 	if (!(alHas(sp2id, supPid))) {
 		trySendReply(replyTo, ObsAck{Ref: ref, Ok: nil})
@@ -1980,7 +2135,7 @@ func handleUnregSup(st ObsState, replyTo AlPid[ObsReply], ref int64, supPid ObsT
 			obsstateSupDeadQLen(st),
 			obsstateMaxDeadSups(st),
 		)
-		stillTracked := (alHas(obsstatePidToId(st), supPid) || alHas(obsstateWsSubs(st), asWsSubKey(supPid)))
+		stillTracked := (alHas(obsstatePidToId(st), supPid) || alHas(obsstateWsSubs(st), supPid))
 		mon1 := func() any { if alTruthy(stillTracked) { return obsstateMonitored(st) }; return unwatchTarget(obsstateMonitored(st), supPid) }()
 		pr := ringPush(obsstateRing(st), nowMs, "unregister-supervisor", sid, sname, "unregistered", 0)
 		st1 := makeObsstate(
@@ -2083,7 +2238,7 @@ func handleKillById(st ObsState, replyTo AlPid[ObsReply], ref int64, id int64, o
 				ObsKillReply{Ref: ref, Status: 403, Json: "{\"ok\":false,\"error\":\"cannot_kill_main\"}"},
 			)
 			return st
-		} else if alEqual(target, asTargetPid(self())) {
+		} else if alEqual(target, alStr(self())) {
 			trySendReply(
 				replyTo,
 				ObsKillReply{Ref: ref, Status: 403, Json: "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"},
@@ -2091,7 +2246,8 @@ func handleKillById(st ObsState, replyTo AlPid[ObsReply], ref int64, id int64, o
 			return st
 		} else {
 			nowMs := elapsedMs(obsstateStartNs(st))
-			_k := sup.exitActor(target, alSym("kill"))
+			mon := obsstateMonitored(st)
+			_k := func() any { if alHas(mon, target) { return trySendProxy(alGet(mon, target), ObsProxyKill{}) }; return nil }()
 			pr := ringPush(obsstateRing(st), nowMs, "kill", id, obsprocessName(p), "api_kill", 0)
 			nextSt := broadcastEvent(obsstateWithRing(st, alHead(pr)), alTail(pr))
 			trySendReply(
@@ -2117,7 +2273,7 @@ func obsEngineLoop(st ObsState) AlSym {
 		reason := alHead(alTail(alTail(__xar_msg)))
 		_ = reason
 		if (alTruthy(pidp(p)) && symbolp(reason)) {
-			return obsEngineLoop(handleDownNotice(st, p, reason))
+			return obsEngineLoop(handleDownNotice(st, alStr(p), reason))
 		} else {
 			return obsEngineLoop(st)
 		}
@@ -2131,7 +2287,7 @@ func obsEngineLoop(st ObsState) AlSym {
 		reason := alHead(alTail(alTail(__xar_msg)))
 		_ = reason
 		if (alTruthy(pidp(p)) && symbolp(reason)) {
-			return obsEngineLoop(handleDownNotice(st, p, reason))
+			return obsEngineLoop(handleDownNotice(st, alStr(p), reason))
 		} else {
 			return obsEngineLoop(st)
 		}
@@ -2149,10 +2305,17 @@ func obsEngineLoop(st ObsState) AlSym {
 		reason := alHead(alTail(alTail(alTail(__xar_msg))))
 		_ = reason
 		if (alTruthy(pidp(p)) && symbolp(reason)) {
-			return obsEngineLoop(handleDownNotice(st, p, reason))
+			return obsEngineLoop(handleDownNotice(st, alStr(p), reason))
 		} else {
 			return obsEngineLoop(st)
 		}
+	}
+	if __xar_v, ok := __xar_msg.(ObsTargetDown); ok {
+		target := __xar_v.Target
+		_ = target
+		reason := __xar_v.Reason
+		_ = reason
+		return obsEngineLoop(handleDownNotice(st, target, reason))
 	}
 	if __xar_v, ok := __xar_msg.(ObsSetHttpPort); ok {
 		replyTo := __xar_v.ReplyTo
@@ -2179,13 +2342,15 @@ func obsEngineLoop(st ObsState) AlSym {
 		_ = ref
 		target := __xar_v.Target
 		_ = target
+		proxy := __xar_v.Proxy
+		_ = proxy
 		name := __xar_v.Name
 		_ = name
 		role := __xar_v.Role
 		_ = role
 		tags := __xar_v.Tags
 		_ = tags
-		return obsEngineLoop(handleReg(st, replyTo, ref, target, name, role, tags))
+		return obsEngineLoop(handleReg(st, replyTo, ref, target, proxy, name, role, tags))
 	}
 	if __xar_v, ok := __xar_msg.(ObsUnreg); ok {
 		replyTo := __xar_v.ReplyTo
@@ -2277,7 +2442,7 @@ func obsEngineLoop(st ObsState) AlSym {
 				obsstateDeadQLen(st),
 				obsstateSupDeadCount(st),
 				obsstateSupDeadQLen(st),
-				activeWatchCount(mapKeys(obsstateMonitored(st)), obsstateMonitored(st), 0),
+				alLen(obsstateMonitored(st)),
 			)},
 		)
 		return obsEngineLoop(st)
@@ -2289,6 +2454,8 @@ func obsEngineLoop(st ObsState) AlSym {
 		_ = ref
 		supPid := __xar_v.SupPid
 		_ = supPid
+		proxy := __xar_v.Proxy
+		_ = proxy
 		name := __xar_v.Name
 		_ = name
 		strategy := __xar_v.Strategy
@@ -2301,7 +2468,21 @@ func obsEngineLoop(st ObsState) AlSym {
 		_ = restarts
 		health := __xar_v.Health
 		_ = health
-		return obsEngineLoop(handleRegSup(st, replyTo, ref, supPid, name, strategy, parentId, children, restarts, health))
+		return obsEngineLoop(
+			handleRegSup(
+				st,
+				replyTo,
+				ref,
+				supPid,
+				proxy,
+				name,
+				strategy,
+				parentId,
+				children,
+				restarts,
+				health,
+			),
+		)
 	}
 	if __xar_v, ok := __xar_msg.(ObsUnregSup); ok {
 		replyTo := __xar_v.ReplyTo
@@ -2417,9 +2598,10 @@ func obsEngineLoop(st ObsState) AlSym {
 		sub := __xar_v.Sub
 		_ = sub
 		subs0 := obsstateWsSubs(st)
-		already := alHas(subs0, sub)
-		mon1 := func() any { if alTruthy(already) { return obsstateMonitored(st) }; return ensureMonitored(obsstateMonitored(st), asTargetPid(sub), obsstateMyNode(st)) }()
-		subs1 := func() any { if alTruthy(already) { return subs0 }; return alPut(subs0, sub, 0) }()
+		sk := alStr(sub)
+		already := alHas(subs0, sk)
+		mon1 := func() any { if alTruthy(already) { return obsstateMonitored(st) }; return ensureMonitored(obsstateMonitored(st), sk, spawnTargetProxy(sub, self(), sk), self()) }()
+		subs1 := func() any { if alTruthy(already) { return subs0 }; return alPut(subs0, sk, alCons(sub, 0)) }()
 		nextSt := obsstateWithMonitored(obsstateWithWsSubs(st, subs1), mon1)
 		trySendReply(replyTo, ObsAck{Ref: ref, Ok: true})
 		return obsEngineLoop(nextSt)
@@ -2428,12 +2610,14 @@ func obsEngineLoop(st ObsState) AlSym {
 		sub := __xar_v.Sub
 		_ = sub
 		subs0 := obsstateWsSubs(st)
-		if alHas(subs0, sub) {
-			n := alGet(subs0, sub)
+		sk := alStr(sub)
+		if alHas(subs0, sk) {
+			ent := alGet(subs0, sk)
+			n := alTail(ent)
 			return obsEngineLoop(
 				obsstateWithWsSubs(
 					st,
-					alPut(subs0, sub, func() any { if (n > 0) { return alWrap((n - 1)) }; return 0 }()),
+					alPut(subs0, sk, alCons(alHead(ent), func() any { if (n > 0) { return alWrap((n - 1)) }; return 0 }())),
 				),
 			)
 		} else {
@@ -2444,10 +2628,10 @@ func obsEngineLoop(st ObsState) AlSym {
 		sub := __xar_v.Sub
 		_ = sub
 		subs0 := obsstateWsSubs(st)
-		subs1 := func() any { if alHas(subs0, sub) { return alDel(subs0, sub) }; return subs0 }()
+		sk := alStr(sub)
+		subs1 := func() any { if alHas(subs0, sk) { return alDel(subs0, sk) }; return subs0 }()
 		st1 := obsstateWithWsSubs(st, subs1)
-		tpid := asTargetPid(sub)
-		mon1 := func() any { if alTruthy(targetStillTrackedP(st1, tpid)) { return obsstateMonitored(st1) }; return unwatchTarget(obsstateMonitored(st1), tpid) }()
+		mon1 := func() any { if alTruthy(targetStillTrackedP(st1, sk)) { return obsstateMonitored(st1) }; return unwatchTarget(obsstateMonitored(st1), sk) }()
 		return obsEngineLoop(obsstateWithMonitored(st1, mon1))
 	}
 	if __xar_v, ok := __xar_msg.(ObsPushHttpPort); ok {
@@ -2479,7 +2663,7 @@ func obsEngineLoop(st ObsState) AlSym {
 		_ = replyTo
 		ref := __xar_v.Ref
 		_ = ref
-		wsStopAllLoop(mapKeys(obsstateWsSubs(st)))
+		wsStopAllLoop(mapKeys(obsstateWsSubs(st)), obsstateWsSubs(st))
 		unwatchAllLoop(mapKeys(obsstateMonitored(st)), obsstateMonitored(st))
 		trySendReply(replyTo, ObsAck{Ref: ref, Ok: true})
 		return alSym("shutdown")
@@ -2493,7 +2677,7 @@ func obsEngineLoop(st ObsState) AlSym {
 // !caps: (!io !actors !try)
 func obsEngineEntry(router AlPid[ObsCmd], startNs int64, opts ObsOpts) AlSym {
 	_trap := sup.trapExit(true)
-	parts := parsePidParts(asTargetPid(self()))
+	parts := parsePidParts(alStr(self()))
 	myNode := func() any { if (alHead(parts) >= 0) { return alHead(parts) }; return 0 }()
 	send(router, ObsEngineUp{Engine: self()})
 	return obsEngineLoop(
@@ -2525,23 +2709,6 @@ func obsEngineEntry(router AlPid[ObsCmd], startNs int64, opts ObsOpts) AlSym {
 			map[any]any{},
 		),
 	)
-}
-
-// Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-// engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-// local
-// !caps: !actors
-func routerForward[M any](engine AlPid[ObsCmd], msg M) bool {
-	erased := func() any {
-		k__ := 1
-		return alVecRef([]any{0, msg}, k__)
-	}()
-	if pairp(erased) {
-		return nil
-	} else {
-		send(engine, erased)
-		return true
-	}
 }
 
 // Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
@@ -2639,7 +2806,7 @@ func routerWait(engSup AlPid[sup.Supctl], port int64) AlSym {
 }
 
 // Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-// engine dies, and forward every other command (replies flow straight from the engine to the caller).
+// engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
 // local
 // !caps: (!io !actors !try)
 func routerLoop(engSup AlPid[sup.Supctl], port int64, engine AlPid[ObsCmd]) AlSym {
@@ -2692,10 +2859,303 @@ func routerLoop(engSup AlPid[sup.Supctl], port int64, engine AlPid[ObsCmd]) AlSy
 					(alTail(alTail(alTail(alTail(__xar_msg)))) == nil))))) {
 		return alSym("engine-gone")
 	}
-	msg := __xar_msg
-	_ = msg
-	routerForward(engine, msg)
-	return routerLoop(engSup, port, engine)
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("down")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerLoop(engSup, port, engine)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("sup-ready")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerLoop(engSup, port, engine)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("child-done")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) && (alTail(alTail(alTail(__xar_msg))) == nil)))) {
+		return routerLoop(engSup, port, engine)
+	}
+	if (alIsPair(__xar_msg) &&
+		(alHead(__xar_msg) == alSym("child-restarted")) &&
+		(alIsPair(alTail(__xar_msg)) &&
+			(alIsPair(alTail(alTail(__xar_msg))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_msg)))) &&
+					(alIsPair(alTail(alTail(alTail(alTail(__xar_msg))))) &&
+						(alTail(alTail(alTail(alTail(alTail(__xar_msg))))) == nil)))))) {
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetHttpPort); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetHttpPort{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsReg); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.Target
+		_ = pk
+		px := __xar_v.Proxy
+		_ = px
+		nm := __xar_v.Name
+		_ = nm
+		ro := __xar_v.Role
+		_ = ro
+		tg := __xar_v.Tags
+		_ = tg
+		trySendEngine(
+			engine,
+			ObsReg{ReplyTo: rt, Ref: r, Target: pk, Proxy: px, Name: nm, Role: ro, Tags: tg},
+		)
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsUnreg); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.Target
+		_ = pk
+		trySendEngine(engine, ObsUnreg{ReplyTo: rt, Ref: r, Target: pk})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsMetric); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.Target
+		_ = pk
+		d := __xar_v.MsgDelta
+		_ = d
+		l := __xar_v.LatencyUs
+		_ = l
+		trySendEngine(engine, ObsMetric{ReplyTo: rt, Ref: r, Target: pk, MsgDelta: d, LatencyUs: l})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRecordEvent); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		k := __xar_v.Kind
+		_ = k
+		pid := __xar_v.PidId
+		_ = pid
+		nm := __xar_v.Name
+		_ = nm
+		det := __xar_v.Detail
+		_ = det
+		l := __xar_v.LatencyUs
+		_ = l
+		trySendEngine(
+			engine,
+			ObsRecordEvent{ReplyTo: rt, Ref: r, Kind: k, PidId: pid, Name: nm, Detail: det, LatencyUs: l},
+		)
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetProcesses); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetProcesses{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetProcessInfo); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.Target
+		_ = pk
+		trySendEngine(engine, ObsGetProcessInfo{ReplyTo: rt, Ref: r, Target: pk})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetSummary); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetSummary{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetInternals); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetInternals{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRegSup); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.SupPid
+		_ = pk
+		px := __xar_v.Proxy
+		_ = px
+		nm := __xar_v.Name
+		_ = nm
+		st := __xar_v.Strategy
+		_ = st
+		pid := __xar_v.ParentId
+		_ = pid
+		ch := __xar_v.Children
+		_ = ch
+		rs := __xar_v.Restarts
+		_ = rs
+		hl := __xar_v.Health
+		_ = hl
+		trySendEngine(
+			engine,
+			ObsRegSup{ReplyTo: rt, Ref: r, SupPid: pk, Proxy: px, Name: nm, Strategy: st, ParentId: pid, Children: ch, Restarts: rs, Health: hl},
+		)
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsUnregSup); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		pk := __xar_v.SupPid
+		_ = pk
+		trySendEngine(engine, ObsUnregSup{ReplyTo: rt, Ref: r, SupPid: pk})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsRecordRestart); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		sid := __xar_v.SupId
+		_ = sid
+		det := __xar_v.Detail
+		_ = det
+		trySendEngine(engine, ObsRecordRestart{ReplyTo: rt, Ref: r, SupId: sid, Detail: det})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetTree); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetTree{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetEvents); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetEvents{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetSnapshotJson); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetSnapshotJson{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetSummaryJson); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetSummaryJson{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetProcessesJson); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetProcessesJson{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetTreeJson); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetTreeJson{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsGetEventsJson); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsGetEventsJson{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsKillById); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		id := __xar_v.Id
+		_ = id
+		orig := __xar_v.Origin
+		_ = orig
+		trySendEngine(engine, ObsKillById{ReplyTo: rt, Ref: r, Id: id, Origin: orig})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsWsAttach); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		sub := __xar_v.Sub
+		_ = sub
+		trySendEngine(engine, ObsWsAttach{ReplyTo: rt, Ref: r, Sub: sub})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsWsAck); ok {
+		sub := __xar_v.Sub
+		_ = sub
+		trySendEngine(engine, ObsWsAck{Sub: sub})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsWsDetach); ok {
+		sub := __xar_v.Sub
+		_ = sub
+		trySendEngine(engine, ObsWsDetach{Sub: sub})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsShutdown); ok {
+		rt := __xar_v.ReplyTo
+		_ = rt
+		r := __xar_v.Ref
+		_ = r
+		trySendEngine(engine, ObsShutdown{ReplyTo: rt, Ref: r})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsPushHttpPort); ok {
+		p := __xar_v.Port
+		_ = p
+		trySendEngine(engine, ObsPushHttpPort{Port: p})
+		return routerLoop(engSup, port, engine)
+	}
+	if __xar_v, ok := __xar_msg.(ObsTargetDown); ok {
+		pk := __xar_v.Target
+		_ = pk
+		why := __xar_v.Reason
+		_ = why
+		trySendEngine(engine, ObsTargetDown{Target: pk, Reason: why})
+		return routerLoop(engSup, port, engine)
+	}
+	panic("non-exhaustive")
 }
 
 // Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
@@ -2842,11 +3302,11 @@ func awaitObsReplyOpt(ref int64, timeoutMs int64) *ObsReply {
 // local
 // !caps: !actors
 func awaitObsReply(ref int64) ObsReply {
-	__xar_t18_tmp738 := awaitObsReplyOpt(ref, 5000)
-	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+	__xar_t18_tmp757 := awaitObsReplyOpt(ref, 5000)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 		panic("acr_observer: engine rpc timeout")
 	} else {
-		rep := __xar_t18_tmp738
+		rep := __xar_t18_tmp757
 		return rep
 	}
 }
@@ -2858,11 +3318,11 @@ func rpcJsonOpt(engine AlPid[ObsCmd], ref int64, cmd ObsCmd, timeoutMs int64) *s
 	if (!(alTruthy(trySendEngine(engine, cmd)))) {
 		return nil
 	} else {
-		__xar_t18_tmp738 := awaitObsReplyOpt(ref, timeoutMs)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+		__xar_t18_tmp757 := awaitObsReplyOpt(ref, timeoutMs)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 			return nil
 		} else {
-			rep := __xar_t18_tmp738
+			rep := __xar_t18_tmp757
 			__xar_m := rep
 			if __xar_v, ok := __xar_m.(ObsJsonReply); ok {
 				j := __xar_v.Json
@@ -3021,15 +3481,15 @@ func httpHtmlResp(status int64, body string) http.Httpresp {
 // Extract lowercase HTTP header hname from request record req, returning "" if absent.
 // local
 func reqHeader(req http.Httpreq, hname string) string {
-	__xar_t18_tmp738 := req
-	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":headers"))) {
-		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":headers"))
-		__xar_t18_tmp738_2 := alGet(hdrs, hname)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738_2) {
+	__xar_t18_tmp757 := req
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":headers"))) {
+		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":headers"))
+		__xar_t18_tmp757_2 := alGet(hdrs, hname)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757_2) {
 			return ""
 		} else {
-			val := __xar_t18_tmp738_2
+			val := __xar_t18_tmp757_2
 			if stringp(val) {
 				return val
 			} else {
@@ -3044,10 +3504,10 @@ func reqHeader(req http.Httpreq, hname string) string {
 // Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 // local
 func reqHasHeader(req http.Httpreq, hname string) bool {
-	__xar_t18_tmp738 := req
-	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":headers"))) {
-		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":headers"))
+	__xar_t18_tmp757 := req
+	if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+		func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":headers"))) {
+		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":headers"))
 		return alHas(hdrs, hname)
 	} else {
 		panic("Match failure")
@@ -3058,11 +3518,11 @@ func reqHasHeader(req http.Httpreq, hname string) bool {
 // local
 // !caps: (!actors !try)
 func httpJsonRpcResp(engine AlPid[ObsCmd], ref int64, cmd ObsCmd) http.Httpresp {
-	__xar_t18_tmp738 := rpcJsonOpt(engine, ref, cmd, 1500)
-	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+	__xar_t18_tmp757 := rpcJsonOpt(engine, ref, cmd, 1500)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 		return httpJsonResp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
 	} else {
-		body := __xar_t18_tmp738
+		body := __xar_t18_tmp757
 		return httpJsonResp(200, body)
 	}
 }
@@ -3094,11 +3554,11 @@ func handleHttpKill(engine AlPid[ObsCmd], opts ObsOpts, killToken string, query 
 				if (!(alTruthy(trySendEngine(engine, ObsKillById{ReplyTo: self(), Ref: ref, Id: id, Origin: origin})))) {
 					return httpJsonResp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
 				} else {
-					__xar_t18_tmp738 := awaitObsReplyOpt(ref, 1500)
-					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+					__xar_t18_tmp757 := awaitObsReplyOpt(ref, 1500)
+					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 						return httpJsonResp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
 					} else {
-						rep := __xar_t18_tmp738
+						rep := __xar_t18_tmp757
 						__xar_m_2 := rep
 						if __xar_v, ok := __xar_m_2.(ObsKillReply); ok {
 							st := __xar_v.Status
@@ -3124,48 +3584,48 @@ func obsHttpDispatch(engine AlPid[ObsCmd], opts ObsOpts, killToken string, htmlB
 	if (!(alTruthy(hostHeaderOkP(reqHasHeader(req, "host"), reqHeader(req, "host"))))) {
 		return httpJsonResp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
 	} else {
-		__xar_t18_tmp738 := req
-		if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "GET")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/"))) {
+		__xar_t18_tmp757 := req
+		if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "GET")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/"))) {
 			return httpHtmlResp(200, htmlBody)
-		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "GET")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/api/summary"))) {
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "GET")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/api/summary"))) {
 			ref := nextRpcRef()
 			return httpJsonRpcResp(engine, ref, ObsGetSummaryJson{ReplyTo: self(), Ref: ref})
-		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "GET")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/api/processes"))) {
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "GET")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/api/processes"))) {
 			ref := nextRpcRef()
 			return httpJsonRpcResp(engine, ref, ObsGetProcessesJson{ReplyTo: self(), Ref: ref})
-		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "GET")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/api/tree"))) {
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "GET")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/api/tree"))) {
 			ref := nextRpcRef()
 			return httpJsonRpcResp(engine, ref, ObsGetTreeJson{ReplyTo: self(), Ref: ref})
-		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "GET")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/api/events"))) {
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "GET")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/api/events"))) {
 			ref := nextRpcRef()
 			return httpJsonRpcResp(engine, ref, ObsGetEventsJson{ReplyTo: self(), Ref: ref})
-		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp738) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":method")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":method")), "POST")) &&
-			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":path")) &&
-				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":path")), "/api/kill")) &&
-			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp738, alSym(":query"))) {
-			query := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp738, alSym(":query"))
+		} else if (func(x any) bool { switch m := x.(type) { case map[any]any: return m != nil; case *map[any]any: return m != nil && *m != nil; case map[AlSym]any: return m != nil; case *map[AlSym]any: return m != nil && *m != nil; default: return false } }(__xar_t18_tmp757) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":method")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":method")), "POST")) &&
+			(func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":path")) &&
+				alEqual(func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":path")), "/api/kill")) &&
+			func(m any, k any) bool { switch mp := m.(type) { case map[any]any: _, ok := mp[k]; return ok; case *map[any]any: if mp == nil || *mp == nil { return false }; _, ok := (*mp)[k]; return ok; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return false }; _, ok = mp[ks]; return ok; case *map[AlSym]any: if mp == nil || *mp == nil { return false }; ks, ok := k.(AlSym); if !ok { return false }; _, ok = (*mp)[ks]; return ok; default: return false } }(__xar_t18_tmp757, alSym(":query"))) {
+			query := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp757, alSym(":query"))
 			return handleHttpKill(
 				engine,
 				opts,
@@ -3211,11 +3671,11 @@ func wsHandleIncoming(conn ws.Wsconn, engine AlPid[ObsCmd], msg ws.Wsmessage) bo
 	} else if alEq(k, alSym("text")) {
 		if (alEqual(ws.wsmessageData(msg), "snapshot") || alEqual(ws.wsmessageData(msg), "refresh")) {
 			ref := nextRpcRef()
-			__xar_t18_tmp738 := rpcJsonOpt(engine, ref, ObsGetSnapshotJson{ReplyTo: self(), Ref: ref}, 1500)
-			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+			__xar_t18_tmp757 := rpcJsonOpt(engine, ref, ObsGetSnapshotJson{ReplyTo: self(), Ref: ref}, 1500)
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 				return nil
 			} else {
-				snap := __xar_t18_tmp738
+				snap := __xar_t18_tmp757
 				return ws.acrWsSendText(conn, snap)
 			}
 		} else {
@@ -3252,20 +3712,20 @@ func wsRecvLoop(conn ws.Wsconn, engine AlPid[ObsCmd], pusher AlPid[WsSubCmd]) Al
 	if alTruthy(pusherDead) {
 		return alSym("pusher-dead")
 	} else {
-		__xar_t18_tmp738 := ws.acrWsRecvTimeout(conn, 2000)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+		__xar_t18_tmp757 := ws.acrWsRecvTimeout(conn, 2000)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 			t0 := sysTimeNs()
 			probe := ws.acrWsRecvTimeout(conn, 60)
 			dtMs := alDiv((sysTimeNs() - t0), 1000000)
-			__xar_t18_tmp738_2 := probe
-			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738_2) {
+			__xar_t18_tmp757_2 := probe
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757_2) {
 				if (dtMs < 25) {
 					return alSym("eof")
 				} else {
 					return wsRecvLoop(conn, engine, pusher)
 				}
 			} else {
-				pmsg := __xar_t18_tmp738_2
+				pmsg := __xar_t18_tmp757_2
 				if alTruthy(wsHandleIncoming(conn, engine, pmsg)) {
 					return wsRecvLoop(conn, engine, pusher)
 				} else {
@@ -3273,7 +3733,7 @@ func wsRecvLoop(conn ws.Wsconn, engine AlPid[ObsCmd], pusher AlPid[WsSubCmd]) Al
 				}
 			}
 		} else {
-			msg := __xar_t18_tmp738
+			msg := __xar_t18_tmp757
 			if alTruthy(wsHandleIncoming(conn, engine, msg)) {
 				return wsRecvLoop(conn, engine, pusher)
 			} else {
@@ -3291,11 +3751,11 @@ func queryEngineHttpPort(engine AlPid[ObsCmd]) int64 {
 	if (!(alTruthy(trySendEngine(engine, ObsGetHttpPort{ReplyTo: self(), Ref: ref})))) {
 		return -1
 	} else {
-		__xar_t18_tmp738 := awaitObsReplyOpt(ref, 1500)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+		__xar_t18_tmp757 := awaitObsReplyOpt(ref, 1500)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 			return -1
 		} else {
-			rep := __xar_t18_tmp738
+			rep := __xar_t18_tmp757
 			__xar_m := rep
 			if __xar_v, ok := __xar_m.(ObsIdReply); ok {
 				p := __xar_v.Id
@@ -3337,11 +3797,11 @@ func obsWsDispatch(engine AlPid[ObsCmd], conn ws.Wsconn) AlSym {
 		if (alTruthy(trySendEngine(engine, ObsWsAttach{ReplyTo: self(), Ref: aref, Sub: pusher})) &&
 			(!(awaitObsReplyOpt(aref, 1500) == nil))) {
 			sref := nextRpcRef()
-			__xar_t18_tmp738 := rpcJsonOpt(engine, sref, ObsGetSnapshotJson{ReplyTo: self(), Ref: sref}, 1500)
-			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+			__xar_t18_tmp757 := rpcJsonOpt(engine, sref, ObsGetSnapshotJson{ReplyTo: self(), Ref: sref}, 1500)
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 				_ = nil
 			} else {
-				snap := __xar_t18_tmp738
+				snap := __xar_t18_tmp757
 				if alTruthy(ws.acrWsSendText(conn, snap)) {
 					wsRecvLoop(conn, engine, pusher)
 				}
@@ -3393,11 +3853,11 @@ func observerPid(o Observer) AlPid[ObsCmd] {
 	router := observerRouter(o)
 	ref := nextRpcRef()
 	send(router, ObsGetEngine{ReplyTo: self(), Ref: ref})
-	__xar_t18_tmp738 := awaitObsReplyOpt(ref, 2000)
-	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+	__xar_t18_tmp757 := awaitObsReplyOpt(ref, 2000)
+	if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 		return router
 	} else {
-		rep := __xar_t18_tmp738
+		rep := __xar_t18_tmp757
 		__xar_m := rep
 		if __xar_v, ok := __xar_m.(ObsEngineReply); ok {
 			e := __xar_v.Engine
@@ -3416,11 +3876,11 @@ func stopRouter(router AlPid[ObsCmd]) bool {
 	if (!(alTruthy(trySendEngine(router, ObsRouterStop{ReplyTo: self(), Ref: ref})))) {
 		return nil
 	} else {
-		__xar_t18_tmp738 := awaitObsReplyOpt(ref, 6000)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+		__xar_t18_tmp757 := awaitObsReplyOpt(ref, 6000)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 			return nil
 		} else {
-			rep := __xar_t18_tmp738
+			rep := __xar_t18_tmp757
 			__xar_m := rep
 			if __xar_v, ok := __xar_m.(ObsAck); ok {
 				ok := __xar_v.Ok
@@ -3471,11 +3931,11 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 				}
 			}()
 			wport := func() any {
-				__xar_t18_tmp738 := wsSrv
-				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+				__xar_t18_tmp757 := wsSrv
+				if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 					return 0
 				} else {
-					w := __xar_t18_tmp738
+					w := __xar_t18_tmp757
 					return ws.acrWsPort(w)
 				}
 			}()
@@ -3490,15 +3950,15 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 					return hopts
 				}(),
 			)
-			__xar_t18_tmp738 := httpSrv
-			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+			__xar_t18_tmp757 := httpSrv
+			if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 				sref := nextRpcRef()
 				{
-					__xar_t18_tmp738_2 := wsSrv
-					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738_2) {
+					__xar_t18_tmp757_2 := wsSrv
+					if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757_2) {
 						_ = nil
 					} else {
-						w := __xar_t18_tmp738_2
+						w := __xar_t18_tmp757_2
 						ws.acrWsStop(w)
 					}
 				}
@@ -3507,7 +3967,7 @@ func observerStartOptsWithToken(port int64, opts ObsOpts, killToken string) *Obs
 				stopRouter(router)
 				return nil
 			} else {
-				srv := __xar_t18_tmp738
+				srv := __xar_t18_tmp757
 				boundPort := http.acrHttpPort(srv)
 				pref := nextRpcRef()
 				send(router, ObsSetHttpPort{ReplyTo: me, Ref: pref, Port: boundPort})
@@ -3544,11 +4004,11 @@ func observerStop(o Observer) bool {
 	sref := nextRpcRef()
 	http.acrHttpStop(observerHttpSrv(o))
 	{
-		__xar_t18_tmp738 := wsSrv
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp738) {
+		__xar_t18_tmp757 := wsSrv
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp757) {
 			_ = nil
 		} else {
-			w := __xar_t18_tmp738
+			w := __xar_t18_tmp757
 			ws.acrWsStop(w)
 		}
 	}
@@ -3581,19 +4041,22 @@ func obsCall(engine any, command any, args any, reply any, fallback any) any {
 // Returns the assigned stable integer process ID.
 // !caps: (!io !actors)
 func observerRegister[M any](o Observer, target AlPid[M], name string, role string, tags []string) int64 {
-	return obsCall(observerRouter(o), obsreg, asTargetPid(target)(name, role, tags), obsidreply, 0)
+	router := observerRouter(o)
+	key := alStr(target)
+	proxy := spawnTargetProxy(target, router, key)
+	return obsCall(router, obsreg, key(proxy, name, role, tags), obsidreply, 0)
 }
 
 // Remove actor target from the observer registry and log an unregister event.
 // !caps: (!io !actors)
 func observerUnregister[M any](o Observer, target AlPid[M]) bool {
-	return obsCall(observerRouter(o), obsunreg, asTargetPid(target)(), obsack, nil)
+	return obsCall(observerRouter(o), obsunreg, alStr(target)(), obsack, nil)
 }
 
 // Record message count delta and optional latency sample (microseconds) for target actor.
 // !caps: (!io !actors)
 func observerRecordMetric[M any](o Observer, target AlPid[M], msgDelta int64, latencyUs int64) bool {
-	return obsCall(observerRouter(o), obsmetric, asTargetPid(target)(msgDelta, latencyUs), obsack, nil)
+	return obsCall(observerRouter(o), obsmetric, alStr(target)(msgDelta, latencyUs), obsack, nil)
 }
 
 // Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
@@ -3611,7 +4074,7 @@ func observerProcesses(o Observer) []ObsProcess {
 // Return the tracked ObsProcess record for target actor, or nil if not registered.
 // !caps: (!io !actors)
 func observerProcessInfo[M any](o Observer, target AlPid[M]) *ObsProcess {
-	return obsCall(observerRouter(o), obsgetprocessinfo, asTargetPid(target)(), obsprocinforeply, nil)
+	return obsCall(observerRouter(o), obsgetprocessinfo, alStr(target)(), obsprocinforeply, nil)
 }
 
 // Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
@@ -3642,10 +4105,13 @@ func observerInternals(o Observer) ObsInternals {
 // Returns the assigned supervisor ID.
 // !caps: (!io !actors)
 func observerRegisterSupervisor[M any](o Observer, supPid AlPid[M], name string, strategy string, parentId int64, children []int64, restarts int64, health string) int64 {
+	router := observerRouter(o)
+	key := alStr(supPid)
+	proxy := spawnTargetProxy(supPid, router, key)
 	return obsCall(
-		observerRouter(o),
+		router,
 		obsregsup,
-		asTargetPid(supPid)(name, strategy, parentId, children, restarts, health),
+		key(proxy, name, strategy, parentId, children, restarts, health),
 		obsidreply,
 		0,
 	)
@@ -3654,7 +4120,7 @@ func observerRegisterSupervisor[M any](o Observer, supPid AlPid[M], name string,
 // Remove supervisor node sup-pid from the observer topology registry.
 // !caps: (!io !actors)
 func observerUnregisterSupervisor[M any](o Observer, supPid AlPid[M]) bool {
-	return obsCall(observerRouter(o), obsunregsup, asTargetPid(supPid)(), obsack, nil)
+	return obsCall(observerRouter(o), obsunregsup, alStr(supPid)(), obsack, nil)
 }
 
 // Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.

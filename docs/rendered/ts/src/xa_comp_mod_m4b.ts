@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 201 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -76,6 +76,51 @@ export function xaQsPrefaultP(ncells: unknown): unknown {
 }
 
 /**
+ * Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+ * cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+ */
+// local
+function xaQsCellsWalk(x: unknown, stk: unknown, n: bigint): bigint {
+  if (pairp(x)) {
+    const hd = head(x);
+    const tl = tail(x);
+    if (al_truthy(xaQsMarkerP(hd))) {
+      return -1n;
+    } else if (pairp(hd)) {
+      if (pairp(tl)) {
+        return xaQsCellsWalk(hd, cons(tl, stk), al_wrap((n + 1n)));
+      } else if (((tl === null) || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl))) {
+        return xaQsCellsWalk(hd, stk, al_wrap((n + 1n)));
+      } else {
+        return -1n;
+      }
+    } else if (((hd === null) || numberp(hd) || f64p(hd) || stringp(hd) || symbolp(hd))) {
+      if (pairp(tl)) {
+        return xaQsCellsWalk(tl, stk, al_wrap((n + 1n)));
+      } else if (((tl === null) || numberp(tl) || f64p(tl) || stringp(tl) || symbolp(tl))) {
+        if ((stk === null)) {
+          return al_wrap((n + 1n));
+        } else {
+          return xaQsCellsWalk(head(stk), tail(stk), al_wrap((n + 1n)));
+        }
+      } else {
+        return -1n;
+      }
+    } else {
+      return -1n;
+    }
+  } else if (((x === null) || numberp(x) || f64p(x) || stringp(x) || symbolp(x))) {
+    if ((stk === null)) {
+      return n;
+    } else {
+      return xaQsCellsWalk(head(stk), tail(stk), n);
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/**
  * Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
  * numbers, strings, symbols); -1 at the first vector or map literal or other value.
  */
@@ -83,21 +128,7 @@ export function xaQsCellsLoop(stk: unknown, n: unknown): unknown {
   if ((stk === null)) {
     return n;
   } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if ((x === null)) {
-      return xaQsCellsLoop(rem, n);
-    } else if (pairp(x)) {
-      if (al_truthy(xaQsMarkerP(head(x)))) {
-        return -1n;
-      } else {
-        return xaQsCellsLoop(cons(head(x), cons(tail(x), rem)), al_wrap((n + 1n)));
-      }
-    } else if ((numberp(x) || f64p(x) || stringp(x) || symbolp(x))) {
-      return xaQsCellsLoop(rem, n);
-    } else {
-      return -1n;
-    }
+    return xaQsCellsWalk(head(stk), tail(stk), n);
   }
 }
 
@@ -1180,12 +1211,60 @@ function xaAirM4bParFusedBeLoop(lfuncs: unknown, fnLblMap: unknown, dataMap: unk
       const irList = nth(0n, payload);
       const newMod = nth(1n, payload);
       const opt0 = xaPeepholeO2(irList);
-      const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, null);
+      const nq = xaCmodXcmquos(newMod);
+      const qsl = (al_eq(nq, xaCmodXcmquos(mod)) ? null : xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, null));
       const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
       return xaAirM4bParFusedBeLoop(tail(lfuncs), fnLblMap, dataMap, xaParResetCode(newMod), nsst, nsdefs, target, nogcFns, nhrCtx);
+    }
+  }
+}
+
+/**
+ * Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+ * runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+ */
+// local
+function xaAirM4bParFusedStreamJitLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, ptwNogc: unknown, nhrCtx: unknown, bcloSeen: unknown, bcloAcc: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown): unknown {
+  if ((hfuncs === null)) {
+    return [mod, sst, sdefs, true, bcloSeen, bcloAcc, rtAcc];
+  } else {
+    const it = head(hfuncs);
+    const afn3 = (
+      al_eq(head(it), sym("ptw-l"))
+        ? xaAirOptLFnPost(((kdCtx === null) ? tail(it) : xaAirOptKdApplyOne(tail(it), kdCtx)))
+        : (() => {
+          const l0 = xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds);
+          return xaAirOptLFn(((kdCtx === null) ? l0 : xaAirOptKdApplyOne(l0, kdCtx)));
+        })()
+    );
+    const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
+    const res = xaBeX64CompileFnWithFactsNhr(
+      afn4,
+      fnLblMap,
+      dataMap,
+      mod,
+      null,
+      null,
+      target,
+      null,
+      ptwNogc,
+      nhrCtx
+    );
+    if (al_truthy(xaAirErrP(res))) {
+      throw new Error(tail(res));
+    } else {
+      const payload = tail(res);
+      const irList = nth(0n, payload);
+      const newMod = nth(1n, payload);
+      const opt0 = xaPeepholeO2(irList);
+      const nq = xaCmodXcmquos(newMod);
+      const qsl = (al_eq(nq, xaCmodXcmquos(mod)) ? null : xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, null));
+      const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
+      const streamed = xaParStreamFn(opt, sst, sdefs);
+      return xaAirM4bParFusedStreamJitLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, xaParResetCode(newMod), head(streamed), tail(streamed), target, ptwNogc, nhrCtx, bcloSeen, bcloAcc, rtAcc, pctx, kdCtx);
     }
   }
 }
@@ -1198,6 +1277,8 @@ function xaAirM4bParFusedBeLoop(lfuncs: unknown, fnLblMap: unknown, dataMap: unk
 function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMap: unknown, dataMap: unknown, bcloTbl: unknown, mod: unknown, sst: unknown, sdefs: unknown, target: unknown, ptwNogc: unknown, nhrCtx: unknown, jitP: unknown, bcloSeen: unknown, bcloAcc: unknown, rtSeen: unknown, rtAcc: unknown, pctx: unknown, kdCtx: unknown): unknown {
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
+  } else if (al_truthy(jitP)) {
+    return xaAirM4bParFusedStreamJitLoop(hfuncs, dataKinds, fnLblMap, dataMap, mod, sst, sdefs, target, ptwNogc, nhrCtx, bcloSeen, bcloAcc, rtAcc, pctx, kdCtx);
   } else {
     const it = head(hfuncs);
     const afn3 = (
@@ -1208,21 +1289,13 @@ function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMa
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
-    const fnRefs = (al_truthy(jitP) ? null : xaAirRtShakeScanBlks(blks, 0n, nb, null));
-    const br = (
-      al_truthy(jitP)
-        ? cons(bcloSeen, bcloAcc)
-        : xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc)
-    );
+    const fnRefs = xaAirRtShakeScanBlks(blks, 0n, nb, null);
+    const br = xaAirRtCollectBlksBclos(blks, 0n, nb, bcloTbl, bcloSeen, bcloAcc);
     const nbSeen = head(br);
     const nbAcc = tail(br);
-    const jit1 = (
-      al_truthy(jitP)
-        ? jitP
-        : al_or(
-          xaAirRtJitFnNameP(xaAirFnName(afn3)),
-          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
-        )
+    const jit1 = al_or(
+      xaAirRtJitFnNameP(xaAirFnName(afn3)),
+      () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
     const res = xaBeX64CompileFnWithFactsNhr(
@@ -1244,12 +1317,11 @@ function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMa
       const irList = nth(0n, payload);
       const newMod = nth(1n, payload);
       const opt0 = xaPeepholeO2(irList);
-      const qsl = xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(mod), newMod, null);
+      const nq = xaCmodXcmquos(newMod);
+      const qsl = (al_eq(nq, xaCmodXcmquos(mod)) ? null : xaQsNewLbls(nq, xaCmodXcmquos(mod), newMod, null));
       const opt = ((qsl === null) ? opt0 : xaQsRewriteIr(opt0, qsl, null));
       const streamed = xaParStreamFn(opt, sst, sdefs);
-      const nsst = head(streamed);
-      const nsdefs = tail(streamed);
-      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, ptwNogc, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
+      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), head(streamed), tail(streamed), target, ptwNogc, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
     }
   }
 }
@@ -2407,6 +2479,37 @@ export function xaAirLptStripLoads(wbuckets: unknown, acc: unknown): unknown {
   }
 }
 
+/** Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`. */
+// local
+/** @unique loads: !i64-vec, bmap: !map */
+function xaAirLptScanU(witems: unknown, loads: bigint[], bmap: ReadonlyMap<unknown, unknown>, i: bigint, k: bigint, bi: bigint, bv: bigint): unknown {
+  if ((i >= k)) {
+    const wi = head(witems);
+    const nw = al_wrap((bv + head(wi)));
+    const cur = (bmap.get(bi) ?? null);
+    return xaAirLptAssignU(tail(witems), i64VecSet(loads, bi, nw), mapPut(bmap, bi, cons(tail(wi), cur)), k);
+  } else {
+    const v = al_vec_ref(loads, i);
+    if ((v < bv)) {
+      return xaAirLptScanU(witems, loads, bmap, al_wrap((i + 1n)), k, i, v);
+    } else {
+      return xaAirLptScanU(witems, loads, bmap, al_wrap((i + 1n)), k, bi, bv);
+    }
+  }
+}
+
+/** Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates. */
+// local
+/** @unique loads: !i64-vec, bmap: !map */
+function xaAirLptAssignU(witems: unknown, loads: bigint[], bmap: ReadonlyMap<unknown, unknown>, k: bigint): unknown {
+  if ((witems === null)) {
+    return cons(loads, bmap);
+  } else {
+    const v0 = al_vec_ref(loads, 0n);
+    return xaAirLptScanU(witems, loads, bmap, 1n, k, 0n, v0);
+  }
+}
+
 /** Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`. */
 export function xaAirLptPartition(witems: unknown, nchunks: unknown): unknown {
   if ((witems === null)) {
@@ -2415,15 +2518,22 @@ export function xaAirLptPartition(witems: unknown, nchunks: unknown): unknown {
     const n = xaListLen(witems);
     const k = ((n < nchunks) ? n : nchunks);
     const sorted = xaAirWsortDesc(witems);
-    const res = xaAirLptAssign(sorted, new Array(al_idx(k)).fill(0n), new Map(), k);
+    const loads: bigint[] = new Array(al_idx(k)).fill(0n); // !unique
+    const bmap: ReadonlyMap<unknown, unknown> = new Map(); // !unique
+    const res = xaAirLptAssignU(sorted, loads, bmap, k);
     const rawB = xaAirLptCollect(head(res), tail(res), 0n, k, null);
     return xaAirLptStripLoads(xaAirWsortDesc(rawB), null);
   }
 }
 
-/** Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery. */
+/**
+ * Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+ * L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
+ */
 export function xaAirChooseNchunks(n: unknown, unifiedJitP: unknown): unknown {
-  if ((n >= 256n)) {
+  if ((al_truthy(unifiedJitP) && (n >= 4096n))) {
+    return 64n;
+  } else if ((n >= 256n)) {
     return 16n;
   } else if ((n >= 48n)) {
     if (al_truthy(unifiedJitP)) {

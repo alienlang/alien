@@ -55,11 +55,11 @@ xal_tc_get_prefix(Cur) ->
         false -> al_sub(Cur, 0, P)
     end.
 
-%% Construct the default CLI options vector expected by xal-parse-cli.
+%% Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 % local
 % -spec xal_default_cli_opts() -> list().
 xal_default_cli_opts() ->
-    al_vec(["", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]).
+    al_vec(["", "", "", "", 0, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", "", ""]).
 
 %% Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 % -spec xal_parse_cli(xal_strlist(), list()) -> any().

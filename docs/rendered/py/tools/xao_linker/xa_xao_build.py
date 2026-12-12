@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 51 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -474,11 +474,199 @@ def xal_ref_mod_entries_loop(ks: XalStrlist, mod_map: dict[str, str], acc: XalSt
         k = head(ks)
         return xal_ref_mod_entries_loop(tail(ks), mod_map, cons((k + ":" + al_map_get_or(mod_map, k, "")), acc))
 
-# Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+# Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
+# local
+def xal_first_slash(s: str, i: int, n: int) -> int:
+    if (i >= n):
+        return -1
+    elif al_num_eq(al_at(s, i), 47):
+        return i
+    else:
+        return xal_first_slash(s, al_wrap((i + 1)), n)
+
+# Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
+# local
+def xal_pre_add_mac_name(nm: str, acc: XalStrset) -> XalStrset:
+    low = string_downcase(nm)
+    n = al_len(low)
+    a1 = map_put(acc, low, True)
+    sf = xal_first_slash(low, 0, n)
+    a2 = (
+        map_put(a1, al_sub(low, al_wrap((sf + 1)), n), True)
+        if ((sf > 0) and (al_wrap((sf + 1)) < n))
+        else a1
+    )
+    sl = xal_xif_last_slash(low, 0, n, -1)
+    if ((sl > 0) and (al_wrap((sl + 1)) < n) and (not al_num_eq(sl, sf))):
+        return map_put(a2, al_sub(low, al_wrap((sl + 1)), n), True)
+    else:
+        return a2
+
+# Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`).
+# local
+def xal_pre_add_mod_macs(mnm: str, macs, acc: XalStrset) -> XalStrset:
+    if (not pairp(macs)):
+        return acc
+    else:
+        m = head(macs)
+        return xal_pre_add_mod_macs(mnm, tail(macs), (xal_pre_add_mac_name((mnm + "/" + m), acc) if stringp(m) else acc))
+
+# Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`.
+# local
+def xal_pre_collect_mods_macs(ms, acc: XalStrset) -> XalStrset:
+    if (not pairp(ms)):
+        return acc
+    else:
+        e = head(ms)
+        mnm = (string_downcase(head(e)) if (pairp(e) and stringp(head(e))) else "")
+        macs = (nth(4, e) if (pairp(e) and (xal_list_len(e) >= 5)) else None)
+        return xal_pre_collect_mods_macs(tail(ms), (xal_pre_add_mod_macs(mnm, macs, acc) if ((al_len(mnm) > 0) and pairp(macs)) else acc))
+
+# Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+# prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+# or any unrecognized prelude form.
+# local
+def xal_pre_hdr_scan(items, hdr_rev, mnames: XalStrset, has_items: bool):
+    if (items is None):
+        if (al_truthy(has_items) and (not (hdr_rev is None))):
+            return [xal_format_sexp_lines(reverse(hdr_rev), None), mnames]
+        else:
+            return None
+    else:
+        it = head(items)
+        if (pairp(it) and symbolp(head(it))):
+            tag = string_downcase(str(head(it)))
+            if (al_equal(tag, "xao-pre-types") and pairp(tail(it)) and (tail(tail(it)) is None)):
+                return xal_pre_hdr_scan(tail(items), cons(it, hdr_rev), mnames, has_items)
+            elif (al_equal(tag, "xao-pre-mods") and pairp(tail(it)) and (tail(tail(it)) is None)):
+                return xal_pre_hdr_scan(tail(items), cons(it, hdr_rev), xal_pre_collect_mods_macs(head(tail(it)), mnames), has_items)
+            elif (al_equal(tag, "xao-pre-item") and
+                pairp(tail(it)) and
+                pairp(tail(tail(it))) and
+                (tail(tail(tail(it))) is None)):
+                fm = nth(2, it)
+                if (pairp(fm) and symbolp(head(fm)) and pairp(tail(fm)) and symbolp(nth(1, fm))):
+                    ft = string_downcase(str(head(fm)))
+                    fn = string_downcase(str(nth(1, fm)))
+                    if al_equal(ft, "defmacro"):
+                        return xal_pre_hdr_scan(tail(items), hdr_rev, xal_pre_add_mac_name(fn, mnames), True)
+                    elif ((al_equal(ft, "def") or al_equal(ft, "def-") or al_equal(ft, "defun")) and
+                        (al_len(fn) >= 6) and
+                        al_truthy(string_eq_at(fn, 0, "__xam_"))):
+                        return xal_pre_hdr_scan(tail(items), hdr_rev, mnames, True)
+                    else:
+                        return None
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+
+# Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude.
+# local
+# !caps: !try
+def xal_pre_hdr_info(pre_txt: str):
+    pr = xal_dup_parse(pre_txt)
+    if al_truthy(head(pr)):
+        return xal_pre_hdr_scan(tail(pr), None, {}, None)
+    else:
+        return None
+
+# Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`.
+# local
+def xal_tok_hits_mac_p(tok: str, tl: int, mnames: XalStrset) -> bool:
+    if (tok in mnames):
+        return True
+    else:
+        sf = xal_first_slash(tok, 0, tl)
+        if (sf <= 0):
+            return None
+        else:
+            return (
+                True
+                if ((al_wrap((sf + 1)) < tl) and (al_sub(tok, al_wrap((sf + 1)), tl) in mnames))
+                else (
+                    lambda sl:
+                        (
+                            al_bool((sl > sf)) and
+                            (al_bool((al_wrap((sl + 1)) < tl)) and al_bool((al_sub(tok, al_wrap((sl + 1)), tl) in mnames)))
+                        )
+                )(xal_xif_last_slash(tok, 0, tl, -1))
+            )
+
+# Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+# (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+# `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+# never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+# local
+def xal_unit_uses_pre_macros_loop(s: str, i: int, n: int, mnames: XalStrset, after_lp: bool, has_thr: bool, any_hit: bool) -> bool:
+    if (i >= n):
+        return (any_hit if al_truthy(has_thr) else None)
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 32) or al_num_eq(c, 10) or al_num_eq(c, 9) or al_num_eq(c, 13)):
+            return xal_unit_uses_pre_macros_loop(s, bytes_skip_ws(s, al_wrap((i + 1))), n, mnames, after_lp, has_thr, any_hit)
+        elif (c < 32):
+            return True
+        elif al_num_eq(c, 59):
+            return xal_unit_uses_pre_macros_loop(s, xal_mac_skip_cmt(s, al_wrap((i + 1)), n), n, mnames, after_lp, has_thr, any_hit)
+        elif al_num_eq(c, 34):
+            return xal_unit_uses_pre_macros_loop(s, xal_mac_skip_str(s, al_wrap((i + 1)), n), n, mnames, None, has_thr, any_hit)
+        elif (al_num_eq(c, 35) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 124)):
+            return True
+        elif (al_num_eq(c, 124) or al_num_eq(c, 92)):
+            return True
+        elif (al_num_eq(c, 44) and (al_wrap((i + 1)) < n) and al_num_eq(al_at(s, al_wrap((i + 1))), 64)):
+            return xal_unit_uses_pre_macros_loop(s, al_wrap((i + 2)), n, mnames, None, has_thr, any_hit)
+        elif al_num_eq(c, 40):
+            return xal_unit_uses_pre_macros_loop(s, al_wrap((i + 1)), n, mnames, True, has_thr, any_hit)
+        elif al_truthy(xal_prescan_delim_p(c)):
+            return xal_unit_uses_pre_macros_loop(s, al_wrap((i + 1)), n, mnames, None, has_thr, any_hit)
+        else:
+            e = xal_prescan_atom_end(s, i, n)
+            if ((e < n) and
+                (al_num_eq(al_at(s, e), 124) or
+                    al_num_eq(al_at(s, e), 92) or
+                    ((al_at(s, e) < 32) and
+                        (not (al_num_eq(al_at(s, e), 9) or al_num_eq(al_at(s, e), 10) or al_num_eq(al_at(s, e), 13)))))):
+                return True
+            else:
+                tok = string_downcase(al_sub(s, i, e))
+                tl = al_len(tok)
+                mhit = xal_tok_hits_mac_p(tok, tl, mnames)
+                if (al_equal(tok, "defmacro") or al_equal(tok, "macroexpand")):
+                    return True
+                elif (al_truthy(after_lp) and
+                    (al_equal(tok, "load") or al_equal(tok, "include") or al_equal(tok, "require"))):
+                    return True
+                elif ((tl >= 6) and al_truthy(string_eq_at(tok, 0, "__xam_"))):
+                    return True
+                elif (al_truthy(mhit) and (al_truthy(after_lp) or al_truthy(has_thr))):
+                    return True
+                elif (al_truthy(after_lp) and (al_equal(tok, "->>") or al_equal(tok, "progn"))):
+                    if al_truthy(any_hit):
+                        return True
+                    else:
+                        return xal_unit_uses_pre_macros_loop(s, e, n, mnames, None, True, None)
+                else:
+                    return xal_unit_uses_pre_macros_loop(s, e, n, mnames, None, has_thr, (any_hit if al_truthy(any_hit) else mhit))
+
+# Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true).
+# local
+def xal_unit_uses_pre_macros_p(src: Any, mnames) -> bool:
+    if ((mnames is None) or (src is None)):
+        return True
+    else:
+        n = al_len(src)
+        return xal_unit_uses_pre_macros_loop(src, xal_skip_shebang(src, n), n, mnames, None, None, None)
+
+# Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+# header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
 # !caps: (!fs-ro !try)
-def xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset, pre_path: str, pre_sha: str, pre_parts: list[Any], comp_key: str, cache_dir: str, compiler_bin: str, secret: str, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: list[Any]):
+def xal_xme_collect_loop_ex(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset, pre_path: str, pre_sha: str, pre_parts: list[Any], hdr_ctx, comp_key: str, cache_dir: str, compiler_bin: str, secret: str, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: list[Any], need_hdr: bool):
     if (fstats is None):
-        return (reverse(jobs_rev), reverse(entries_rev))
+        return (reverse(jobs_rev), reverse(entries_rev), need_hdr)
     else:
         fs = head(fstats)
         idx = al_at(fs, 0)
@@ -488,10 +676,17 @@ def xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrl
         src_sha = head(src_shas)
         src = head(srcs)
         if (not al_truthy(xal_unit_needs_mexp_p(src, pmset))):
-            return xal_xme_collect_loop(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, cons(cons(None, fs), entries_rev))
+            return xal_xme_collect_loop_ex(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, cons(cons(None, fs), entries_rev), need_hdr)
         else:
             u_types_sha, u_mods_sha = xal_unit_narrow_pre_shas(src, pre_parts)
-            xp = xal_xme_path_narrow(cache_dir, comp_key, idx, src_sha, u_types_sha, al_at(pre_parts, 3), u_mods_sha)
+            use_hdr = (
+                al_bool((not (hdr_ctx is None))) and
+                al_bool((not al_truthy(xal_unit_uses_pre_macros_p(src, al_at(hdr_ctx, 2)))))
+            )
+            eff_mac_sha = ("nomac" if al_truthy(use_hdr) else al_at(pre_parts, 3))
+            eff_pre_path = (al_at(hdr_ctx, 0) if al_truthy(use_hdr) else pre_path)
+            eff_pre_sha = (al_at(hdr_ctx, 1) if al_truthy(use_hdr) else pre_sha)
+            xp = xal_xme_path_narrow(cache_dir, comp_key, idx, src_sha, u_types_sha, eff_mac_sha, u_mods_sha)
             need = (al_bool((not (xp in queued))) and al_bool((not al_truthy(xal_authentic_p(secret, xp)))))
             queued2 = (map_put(queued, xp, True) if al_truthy(need) else queued)
             jobs2 = (
@@ -500,8 +695,8 @@ def xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrl
                         sym("mexp"),
                         compiler_bin,
                         p,
-                        pre_path,
-                        [cache_dir, idx, h16, src_sha, pre_sha, comp_key],
+                        eff_pre_path,
+                        [cache_dir, idx, h16, src_sha, eff_pre_sha, comp_key],
                         xp,
                         sz,
                         secret
@@ -511,7 +706,13 @@ def xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrl
                 if al_truthy(need)
                 else jobs_rev
             )
-            return xal_xme_collect_loop(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(cons(True, xp), entries_rev))
+            return xal_xme_collect_loop_ex(tail(fstats), tail(src_shas), tail(srcs), pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, queued2, jobs2, cons(cons(True, xp), entries_rev), (need_hdr if al_truthy(need_hdr) else (use_hdr if al_truthy(need) else None)))
+
+# Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
+# !caps: (!fs-ro !try)
+def xal_xme_collect_loop(fstats: XalVeclist, src_shas: XalStrlist, srcs: XalStrlist, pmset, pre_path: str, pre_sha: str, pre_parts: list[Any], comp_key: str, cache_dir: str, compiler_bin: str, secret: str, queued: XalStrset, jobs_rev: XalVeclist, entries_rev: list[Any]):
+    jobs, entries, _nh = xal_xme_collect_loop_ex(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, None, comp_key, cache_dir, compiler_bin, secret, queued, jobs_rev, entries_rev, None)
+    return (jobs, entries)
 
 # Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
 # import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
@@ -1490,16 +1691,54 @@ def xal_macro_fstats_from_prelude(pre_txt: str, user_paths: XalStrlist, fstats: 
         else:
             pmset = xal_prelude_macro_names(pre_txt)
             pre_parts = xal_split_prelude(pre_txt, pre_sha)
-            jobs, entries = xal_xme_collect_loop(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, comp_key, cache_dir, compiler_bin, secret, {}, None, None)
-            jerr = xal_run_compile_jobs(jobs, nw)
-            if al_truthy(jerr):
-                return (None, None, "", {}, {}, jerr)
+            hinfo = xal_pre_hdr_info(pre_txt)
+            hdr_ctx = (
+                None
+                if (hinfo is None)
+                else (
+                    lambda htxt:
+                        (
+                            lambda hsha:
+                                (
+                                    lambda hpath:
+                                        [hpath, hsha, al_at(hinfo, 1), htxt]
+                                )(xal_path_join(cache_dir, ("xmp_" + hsha + ".xmp")))
+                        )(xal_sha256_multi_hex([comp_key, "xmac2", htxt]))
+                )(al_at(hinfo, 0))
+            )
+            jobs, entries, need_hdr = xal_xme_collect_loop_ex(fstats, src_shas, srcs, pmset, pre_path, pre_sha, pre_parts, hdr_ctx, comp_key, cache_dir, compiler_bin, secret, {}, None, None, None)
+            hres = (
+                (
+                    lambda hpath:
+                        (
+                            lambda htxt:
+                                (
+                                    lambda ex_h:
+                                        (
+                                            [sym("ok"), True]
+                                            if ((not (ex_h is None)) and al_equal(ex_h, htxt))
+                                            else xa_try((lambda : xal_atomic_write_auth_ts(secret, htxt, hpath, 420, "xmh", ts)))
+                                        )
+                                )(xal_read_authentic(secret, hpath))
+                        )(al_at(hdr_ctx, 3))
+                )(al_at(hdr_ctx, 0))
+                if (al_truthy(need_hdr) and (not (hdr_ctx is None)))
+                else [sym("ok"), True]
+            )
+            if ((not al_eq(al_at(hres, 0), sym("ok"))) or (not al_truthy(al_at(hres, 1)))):
+                if al_truthy(hdr_ctx):
+                    xal_cleanup_atomic_tmps(al_at(hdr_ctx, 0), "xmh", ts)
+                return (None, None, "", {}, {}, "Failed writing header-only macro prelude cache")
             else:
-                eff_paths, eff_fstats, xme_m, xme_i, lerr = xal_xme_load_fstats(entries, secret, 0, None, None, {}, {})
-                if al_truthy(lerr):
-                    return (None, None, "", {}, {}, lerr)
+                jerr = xal_run_compile_jobs(jobs, nw)
+                if al_truthy(jerr):
+                    return (None, None, "", {}, {}, jerr)
                 else:
-                    return (eff_paths, eff_fstats, pre_txt, xme_m, xme_i, None)
+                    eff_paths, eff_fstats, xme_m, xme_i, lerr = xal_xme_load_fstats(entries, secret, 0, None, None, {}, {})
+                    if al_truthy(lerr):
+                        return (None, None, "", {}, {}, lerr)
+                    else:
+                        return (eff_paths, eff_fstats, pre_txt, xme_m, xme_i, None)
 
 # Fallback whole-manifest prelude extraction (used only when a unit has cross-unit macro helpers/generators).
 # !caps: (!io !fs !exec !actors !try)

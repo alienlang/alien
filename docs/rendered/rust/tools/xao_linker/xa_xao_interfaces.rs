@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 40 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 41 effectful]
 // effects: sys-exec=5, spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -198,18 +198,47 @@ pub fn xal_hash_seq_fstats_srcs(paths: XalStrlist, idx: i64, acc: XalVeclist, sr
     }
 }
 
-/// Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+/// Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
 // local
 // !caps: (!fs-ro !try)
-fn xal_source_work_at_least_p(paths: XalStrlist, remaining: i64) -> bool {
-    if paths.is_none() {
-        None
+fn xal_hash_seq_fstats_pre(psts: Vec<Val>, idx: i64, acc: XalVeclist, src_map: Val, tot_sz: i64) -> Val {
+    if psts.is_none() {
+        (reverse(acc), src_map, None)
     } else {
-        let st = xal_stat_quiet(head(paths));
-        if (st.is_none() || (head(st) >= remaining)) {
-            true
+        let ps = head(psts);
+        let p = head(ps);
+        let st0 = tail(ps);
+        let src = xal_read_input(p);
+        if src.is_none() {
+            (None, None, concat("Cannot read source file: ", p))
         } else {
-            xal_source_work_at_least_p(tail(paths), al_wrap((remaining - head(st))))
+            let st = (if (src.len() == head(st0)) { st0 } else { xal_stat_quiet(p) });
+            if st.is_none() {
+                (None, None, concat("Cannot stat source file: ", p))
+            } else {
+                let sz = head(st);
+                let mt = head(tail(st));
+                let ntot = al_wrap((tot_sz + src.len()));
+                let nsmap = (if ((!src_map.is_none()) && (ntot <= 4194304)) { map_put(src_map, idx, src) } else { None });
+                xal_hash_seq_fstats_pre(tail(psts), al_wrap((idx + 1)), cons(vec![idx, p, sz, mt, xal_hash16(src)], acc), nsmap, ntot)
+            }
+        }
+    }
+}
+
+/// Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+// local
+// !caps: (!fs-ro !try)
+fn xal_source_work_collect(paths: XalStrlist, remaining: i64, acc: Val) -> Val {
+    if paths.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(paths);
+        let st = xal_stat_quiet(p);
+        if (st.is_none() || (head(st) >= remaining)) {
+            None
+        } else {
+            xal_source_work_collect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc))
         }
     }
 }
@@ -218,10 +247,23 @@ fn xal_source_work_at_least_p(paths: XalStrlist, remaining: i64) -> bool {
 // !caps: (!fs-ro !actors !try)
 pub fn xal_hash_all_sources_with_srcs(paths: XalStrlist, workers: i64) -> Val {
     let n = xal_list_len(paths);
-    if ((workers <= 1) ||
-        (n < 16) ||
-        ((n <= 64) && (!(al_truthy(&(xal_source_work_at_least_p(paths, 1048576))))))) {
+    if ((workers <= 1) || (n < 16)) {
         xal_hash_seq_fstats_srcs(paths, 0, None, HashMap::new(), 0)
+    } else if (n <= 64) {
+        let psts = xal_source_work_collect(paths, 1048576, None);
+        if (!psts.is_none()) {
+            xal_hash_seq_fstats_pre(psts, 0, None, HashMap::new(), 0)
+        } else {
+            let nw = xal_min2(workers, n);
+            let bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None));
+            xal_spawn_hash_batches(bvec, 0, nw, self_());
+            let (hmap, err) = xal_recv_hash_batches(nw, HashMap::new(), None);
+            if al_truthy(&(err)) {
+                (None, None, err)
+            } else {
+                (xal_collect_ordered_fstats(hmap, 0, n, None), None, None)
+            }
+        }
     } else {
         let nw = xal_min2(workers, n);
         let bvec = xal_split_batches_loop(paths, 0, nw, xal_make_nil_vec_loop(nw, None));

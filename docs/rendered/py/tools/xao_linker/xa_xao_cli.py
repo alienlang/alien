@@ -86,10 +86,10 @@ def xal_tc_get_prefix(cur: str) -> str:
     else:
         return al_sub(cur, 0, p)
 
-# Construct the default CLI options vector expected by xal-parse-cli.
+# Construct the default CLI options vector expected by xal-parse-cli (slot 4 = 0 selects auto-scaled workers).
 # local
 def xal_default_cli_opts() -> list[Any]:
-    return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
+    return ["", "", "", "", 0, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
 
 # Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):

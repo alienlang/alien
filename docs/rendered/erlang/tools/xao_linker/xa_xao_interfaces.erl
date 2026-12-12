@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 127 fns, 0 structs | 40 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 41 effectful]
 % effects: sys-exec=5, spawn=3
 -module(alien_mod).
 -export([xal_dispatch_init/3, xal_read_input/1, xal_read_input_notry/1, xal_hash_batch_loop/2, xal_hash_worker_fn/2, xal_bucket_add/3, xal_split_batches_loop/4, xal_make_nil_vec_loop/2, xal_spawn_hash_batches/4, xal_insert_hash_batch/2, xal_recv_hash_batches/3, xal_collect_ordered_fstats/4, xal_hash_seq_fstats_srcs/5, xal_hash_all_sources_with_srcs/2, xal_read_matching_source/2, xal_read_matching_source_notry/2, xal_scan_matching_source_with/2, xal_scan_matching_source/1, xal_scan_worker_loop/1, xal_scan_pool_loop/3, xal_run_scan_seq_with/3, xal_spawn_scan_workers/3, xal_run_scan_misses_with/3, xal_tail_str/2, xal_xao6_entry_name/1, xal_xao6_cmd/1, xal_xao6_missing_err_p/2, xal_compile_one_xao_exec/3, xal_compile_one_xao_nt/7, xal_exec_iface_job_nt/2, xal_exec_mexp_job_nt/2, xal_compiler_build_mode/3, xal_compiler_build_mode_lse/2, xal_compiler_build_mode_dp/2, xal_verify_ir_mode_p/1, xal_exec_compile_job_xao_nt/2, xal_cleanup_atomic_tmps/3, xal_cleanup_job_tmps/2, xal_exec_compile_job_nt/2, xal_exec_compile_job/1, xal_comp_worker_loop/1, xal_comp_pool_loop/3, xal_run_compile_seq/1, xal_spawn_comp_workers/3, xal_run_compile_jobs/2, xal_load_xao2_seq_map/5, xal_plan_file_name/0, xal_sig_file_name/0, xal_plan_file_name_for/1, xal_sig_file_name_for/1, xal_cache_format_ver/0, xal_compiler_cache_key/2, xal_compiler_cache_key_tc/3, xal_manifest_key_loop/2, xal_manifest_key/2, xal_pack_str_list/2, xal_save_plan/5, xal_has_nul_p/3, xal_try_load_plan_par/5, xal_try_load_plan/4, xal_prep_sources/7, xal_prep_all_sources/3, xal_merge_summaries/7, xal_merge_all_summaries/4, xal_first_missing_scan/2, xal_skip_exp_field/2, xal_seed_stdlib_sigs/4, xal_merge_top_ord_bin/6, xal_merge_all_sigs_loop/4, xal_merge_all_sigs/4, xal_ext_sig_val/4, xal_collect_externs_bin/7, xal_any_imports_p/1, xal_build_mod_sig_map_loop/5, xal_build_mod_sig_map/4, xal_collect_tbin_set/4, xal_collect_externs_map/7, xal_add_mod_sigs/3, xal_collect_import_externs/6, xal_map_to_alist/3, xal_xif_line_end/3, xal_xif_split_sp/5, xal_xif_unesc_line_loop/5, xal_xif_unesc_line/3, xal_xif_str_list_p/1, xal_xif_typ_list_p/1, xal_xif_trait_params_p/1, xal_xif_trait_ctrs_p/1, xal_xif_trait_methods_p/1, xal_xif_trait_method_shape_p/1, xal_xif_trait_supers_p/1, xal_xif_impl_constraints_p/1, xal_xif_impl_methods_p/1, xal_xif_valid_meta_p/1, xal_xif_sym_list_p/1, xal_xif_hdr_tparam_p/1, xal_xif_hdr_tparam_list_p/1, xal_xif_proper_list_p/1, xal_xif_param_count/2, xal_xif_valid_stub_ar_p/3, xal_xif_records_ok_p/2, xal_xif_push_elems/2, xal_xif_stub_param_types/2, xal_xif_rec_head_p/1, xal_xif_rec_kw_p/1]).
@@ -182,18 +182,64 @@ xal_hash_seq_fstats_srcs(Paths, Idx, Acc, SrcMap, TotSz) ->
             end
     end.
 
-%% Estimate source work without reading bytes; an inconclusive stat keeps the existing parallel path.
+%% Hash manifest sources sequentially reusing already-probed `(path . stat)` tuples (re-statting on any size change).
 % local
 % !caps: (!fs-ro !try)
-% -spec xal_source_work_at_least_p(xal_strlist(), integer()) -> boolean().
-xal_source_work_at_least_p(Paths, Remaining) ->
-    case (Paths =:= nil orelse Paths =:= []) of
-        true -> nil;
+% -spec xal_hash_seq_fstats_pre(list(any()), integer(), xal_veclist(), any(), integer()) -> any().
+xal_hash_seq_fstats_pre(Psts, Idx, Acc, SrcMap, TotSz) ->
+    case (Psts =:= nil orelse Psts =:= []) of
+        true -> {values, lists:reverse(Acc), SrcMap, nil};
         false ->
-            St = xal_stat_quiet(al_car(Paths)),
+            Ps = al_car(Psts),
+            P = al_car(Ps),
+            St0 = al_cdr(Ps),
+            Src = xal_read_input(P),
+            case (Src =:= nil orelse Src =:= []) of
+                true -> {values, nil, nil, ("Cannot read source file: " ++ P)};
+                false ->
+                    St = case (al_len(Src) =:= al_car(St0)) of
+                        true -> St0;
+                        false -> xal_stat_quiet(P)
+                    end,
+                    case (St =:= nil orelse St =:= []) of
+                        true -> {values, nil, nil, ("Cannot stat source file: " ++ P)};
+                        false ->
+                            Sz = al_car(St),
+                            Mt = al_car(al_cdr(St)),
+                            Ntot = al_wrap((TotSz + al_len(Src))),
+                            Nsmap = case ((not (SrcMap =:= nil orelse SrcMap =:= [])) andalso (Ntot =< 4194304)) of
+                                true -> al_put(SrcMap, Idx, Src);
+                                false -> nil
+                            end,
+                            xal_hash_seq_fstats_pre(
+                                al_cdr(Psts),
+                                al_wrap((Idx + 1)),
+                                al_cons(al_vec([Idx, P, Sz, Mt, xal_hash16(Src)]), Acc),
+                                Nsmap,
+                                Ntot
+                            )
+                    end
+            end
+    end.
+
+%% Collect `(path . stat)` tuples while total size stays below `remaining`; returns reversed list or nil when exceeded/missing.
+% local
+% !caps: (!fs-ro !try)
+% -spec xal_source_work_collect(xal_strlist(), integer(), any()) -> any().
+xal_source_work_collect(Paths, Remaining, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Paths),
+            St = xal_stat_quiet(P),
             case ((St =:= nil orelse St =:= []) orelse (al_car(St) >= Remaining)) of
-                true -> true;
-                false -> xal_source_work_at_least_p(al_cdr(Paths), al_wrap((Remaining - al_car(St))))
+                true -> nil;
+                false ->
+                    xal_source_work_collect(
+                        al_cdr(Paths),
+                        al_wrap((Remaining - al_car(St))),
+                        al_cons(al_cons(P, St), Acc)
+                    )
             end
     end.
 
@@ -202,19 +248,31 @@ xal_source_work_at_least_p(Paths, Remaining) ->
 % -spec xal_hash_all_sources_with_srcs(xal_strlist(), integer()) -> any().
 xal_hash_all_sources_with_srcs(Paths, Workers) ->
     N = xal_list_len(Paths),
-    case ((Workers =< 1) orelse
-        (N < 16) orelse
-        ((N =< 64) andalso (not al_truthy(xal_source_work_at_least_p(Paths, 1048576))))) of
+    case ((Workers =< 1) orelse (N < 16)) of
         true -> xal_hash_seq_fstats_srcs(Paths, 0, nil, #{}, 0);
-        false ->
-            Nw = xal_min2(Workers, N),
-            Bvec = xal_split_batches_loop(Paths, 0, Nw, xal_make_nil_vec_loop(Nw, nil)),
-            xal_spawn_hash_batches(Bvec, 0, Nw, self()),
-            {values, Hmap, Err} = xal_recv_hash_batches(Nw, #{}, nil),
-            case al_truthy(Err) of
-                true -> {values, nil, nil, Err};
-                false -> {values, xal_collect_ordered_fstats(Hmap, 0, N, nil), nil, nil}
+        false -> case (N =< 64) of
+            true -> Psts = xal_source_work_collect(Paths, 1048576, nil),
+            case (not (Psts =:= nil orelse Psts =:= [])) of
+                true -> xal_hash_seq_fstats_pre(Psts, 0, nil, #{}, 0);
+                false ->
+                    Nw = xal_min2(Workers, N),
+                    Bvec = xal_split_batches_loop(Paths, 0, Nw, xal_make_nil_vec_loop(Nw, nil)),
+                    xal_spawn_hash_batches(Bvec, 0, Nw, self()),
+                    {values, Hmap, Err} = xal_recv_hash_batches(Nw, #{}, nil),
+                    case al_truthy(Err) of
+                        true -> {values, nil, nil, Err};
+                        false -> {values, xal_collect_ordered_fstats(Hmap, 0, N, nil), nil, nil}
+                    end
+            end;
+            false -> Nw_1 = xal_min2(Workers, N),
+            Bvec_1 = xal_split_batches_loop(Paths, 0, Nw_1, xal_make_nil_vec_loop(Nw_1, nil)),
+            xal_spawn_hash_batches(Bvec_1, 0, Nw_1, self()),
+            {values, Hmap_1, Err_1} = xal_recv_hash_batches(Nw_1, #{}, nil),
+            case al_truthy(Err_1) of
+                true -> {values, nil, nil, Err_1};
+                false -> {values, xal_collect_ordered_fstats(Hmap_1, 0, N, nil), nil, nil}
             end
+        end
     end.
 
 %% 8a2. Parallel Signature Scanning (workers read their own file path, zero main-heap src garbage!)

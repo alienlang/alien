@@ -4773,7 +4773,7 @@ func xalDarwinLinkPlain(outPath string, objPath string, stageInfo any) any {
 // Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
 // !caps: (!io !fs !exec !actors !try)
 func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, cacheDir string, wbPair XalIntPair, tTot0 int64) (any, any) {
-	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	nw := func() any { if (alHead(wbPair) <= 0) { return xalDefaultWorkers() }; return alHead(wbPair) }()
 	compKey := alAt(compiler, 1)
 	compilerLabel := alAt(compiler, 2)
 	keyPath := alVecGetOr(compiler, 5, nil)

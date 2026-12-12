@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 112 fns, 15 structs | 60 effectful]
-# effects: spawn=2
+# [Alien pure view (python) | 111 fns, 16 structs | 62 effectful]
+# effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -48,7 +48,6 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
-def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -56,7 +55,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_observer
 
-# export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
+# export: observer, obsopts, obsprocess, obsevent, obssummary, obssupnode, obsinternals, obscmd, obsreply, wssubcmd, obswsattach, obswsdetach, obsshutdown, obstargetdown, obsack, obsidreply, make-obsopts, obsopts-event-cap, obsopts-allow-kill, obsopts-node-name, obsopts-ws-enabled, obsopts-read-timeout-ms, observer-default-opts, observer-port, observer-ws-port, observer-pid, observer-kill-token, obsprocess-id, obsprocess-pid, obsprocess-name, obsprocess-status, obsprocess-role, obsprocess-tags, obsprocess-msg-count, obsprocess-latency-us, obsprocess-registered-ms, obsprocess-exited-ms, obsprocess-exit-reason, obsevent-seq, obsevent-ts-ms, obsevent-kind, obsevent-pid-id, obsevent-name, obsevent-detail, obsevent-latency-us, obssummary-live, obssummary-dead, obssummary-crashes, obssummary-total-registered, obssummary-total-messages, obssummary-total-events, obssummary-event-count, obssummary-event-cap, obssummary-uptime-ms, obssummary-throughput-per-sec, obssummary-supervisors, obssummary-ws-clients, obssupnode-id, obssupnode-pid, obssupnode-name, obssupnode-strategy, obssupnode-parent-id, obssupnode-children, obssupnode-restarts, obssupnode-health, obsinternals-dead-queue-len, obsinternals-sup-dead-count, obsinternals-sup-dead-queue-len, obsinternals-monitored-count, observer-start, observer-start-opts, observer-start-opts-with-token, observer-stop, observer-register, observer-unregister, observer-record-metric, observer-record-event, observer-processes, observer-process-info, observer-summary, observer-internals, observer-register-supervisor, observer-unregister-supervisor, observer-record-restart, observer-tree, observer-events, obs-json-escape, obs-html-escape
 
 import acr_http as http
 
@@ -76,22 +75,36 @@ class AcrObserver__ObsOpts:
     ws_enabled: bool
     read_timeout_ms: int
 
-# Opaque message marker for user-registered actors: the observer only monitors
-# and optionally sends exit signals to observed handles, never mailbox messages.
+# Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors.
+type AcrObserver__ObsPidKey = str
+
+# Control messages sent from the observer engine to a typed per-target watch/kill proxy actor.
 @dataclass(frozen=True)
-class AcrObserver__ObsTargetOpaque:
+class AcrObserver__ObsProxyArm:
+    engine: Pid[AcrObserver__ObsCmd]
+
+@dataclass(frozen=True)
+class AcrObserver__ObsProxyKill:
     pass
 
-AcrObserver__ObsTargetMsg = AcrObserver__ObsTargetOpaque
+@dataclass(frozen=True)
+class AcrObserver__ObsProxyStop:
+    pass
 
-# Typed actor handle stored for observed actors and supervisors.
-type AcrObserver__ObsTargetPid = Pid[AcrObserver__ObsTargetMsg]
+AcrObserver__ObsProxyCmd = AcrObserver__ObsProxyArm | AcrObserver__ObsProxyKill | AcrObserver__ObsProxyStop
+
+# One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed.
+@dataclass(frozen=True)
+class AcrObserver__ObsProxyReady:
+    proxy: Pid[AcrObserver__ObsProxyCmd]
+
+AcrObserver__ObsProxyAck = AcrObserver__ObsProxyReady
 
 # Snapshot record for a tracked actor in the observer registry.
 @dataclass(frozen=True)
 class AcrObserver__ObsProcess:
     id: int
-    pid: AcrObserver__ObsTargetPid
+    pid: AcrObserver__ObsPidKey
     name: str
     status: str
     role: str
@@ -133,7 +146,7 @@ class AcrObserver__ObsSummary:
 @dataclass(frozen=True)
 class AcrObserver__ObsSupNode:
     id: int
-    pid: AcrObserver__ObsTargetPid
+    pid: AcrObserver__ObsPidKey
     name: str
     strategy: str
     parent_id: int
@@ -172,7 +185,7 @@ class AcrObserver__EventRing:
 @dataclass(frozen=True)
 class AcrObserver__DeadQueue:
     procs: dict[int, AcrObserver__ObsProcess]
-    p2id: dict[AcrObserver__ObsTargetPid, int]
+    p2id: dict[AcrObserver__ObsPidKey, int]
     head: list[int]
     tail: list[int]
     count: int
@@ -182,7 +195,7 @@ class AcrObserver__DeadQueue:
 @dataclass(frozen=True)
 class AcrObserver__SupDeadQueue:
     sups: dict[int, AcrObserver__ObsSupNode]
-    sp2id: dict[AcrObserver__ObsTargetPid, int]
+    sp2id: dict[AcrObserver__ObsPidKey, int]
     head: list[int]
     tail: list[int]
     count: int
@@ -198,15 +211,15 @@ class AcrObserver__ObsState:
     next_id: int
     next_sup_id: int
     procs: dict[int, AcrObserver__ObsProcess]
-    pid_to_id: dict[AcrObserver__ObsTargetPid, int]
-    monitored: dict[AcrObserver__ObsTargetPid, int]
+    pid_to_id: dict[AcrObserver__ObsPidKey, int]
+    monitored: dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]]
     dead_head: list[int]
     dead_tail: list[int]
     dead_count: int
     dead_q_len: int
     max_dead: int
     sups: dict[int, AcrObserver__ObsSupNode]
-    sup_pid_to_id: dict[AcrObserver__ObsTargetPid, int]
+    sup_pid_to_id: dict[AcrObserver__ObsPidKey, int]
     sup_dead_head: list[int]
     sup_dead_tail: list[int]
     sup_dead_count: int
@@ -215,7 +228,7 @@ class AcrObserver__ObsState:
     ring: AcrObserver__EventRing
     total_messages: int
     crashes: int
-    ws_subs: dict[Pid[AcrObserver__WsSubCmd], int]
+    ws_subs: dict[AcrObserver__ObsPidKey, tuple[Pid[AcrObserver__WsSubCmd], int]]
 
 # Messages sent from the observer engine to a per-client WebSocket pusher actor.
 @dataclass(frozen=True)
@@ -245,7 +258,8 @@ class AcrObserver__ObsGetHttpPort:
 class AcrObserver__ObsReg:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    target: AcrObserver__ObsTargetPid
+    target: AcrObserver__ObsPidKey
+    proxy: Pid[AcrObserver__ObsProxyCmd]
     name: str
     role: str
     tags: list[str]
@@ -254,13 +268,13 @@ class AcrObserver__ObsReg:
 class AcrObserver__ObsUnreg:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    target: AcrObserver__ObsTargetPid
+    target: AcrObserver__ObsPidKey
 
 @dataclass(frozen=True)
 class AcrObserver__ObsMetric:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    target: AcrObserver__ObsTargetPid
+    target: AcrObserver__ObsPidKey
     msg_delta: int
     latency_us: int
 
@@ -283,7 +297,7 @@ class AcrObserver__ObsGetProcesses:
 class AcrObserver__ObsGetProcessInfo:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    target: AcrObserver__ObsTargetPid
+    target: AcrObserver__ObsPidKey
 
 @dataclass(frozen=True)
 class AcrObserver__ObsGetSummary:
@@ -299,7 +313,8 @@ class AcrObserver__ObsGetInternals:
 class AcrObserver__ObsRegSup:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    sup_pid: AcrObserver__ObsTargetPid
+    sup_pid: AcrObserver__ObsPidKey
+    proxy: Pid[AcrObserver__ObsProxyCmd]
     name: str
     strategy: str
     parent_id: int
@@ -311,7 +326,7 @@ class AcrObserver__ObsRegSup:
 class AcrObserver__ObsUnregSup:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
-    sup_pid: AcrObserver__ObsTargetPid
+    sup_pid: AcrObserver__ObsPidKey
 
 @dataclass(frozen=True)
 class AcrObserver__ObsRecordRestart:
@@ -390,6 +405,11 @@ class AcrObserver__ObsPushHttpPort:
     port: int
 
 @dataclass(frozen=True)
+class AcrObserver__ObsTargetDown:
+    target: AcrObserver__ObsPidKey
+    reason: str
+
+@dataclass(frozen=True)
 class AcrObserver__ObsGetEngine:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
@@ -399,7 +419,7 @@ class AcrObserver__ObsRouterStop:
     reply_to: Pid[AcrObserver__ObsReply]
     ref: int
 
-AcrObserver__ObsCmd = AcrObserver__ObsSetHttpPort | AcrObserver__ObsGetHttpPort | AcrObserver__ObsReg | AcrObserver__ObsUnreg | AcrObserver__ObsMetric | AcrObserver__ObsRecordEvent | AcrObserver__ObsGetProcesses | AcrObserver__ObsGetProcessInfo | AcrObserver__ObsGetSummary | AcrObserver__ObsGetInternals | AcrObserver__ObsRegSup | AcrObserver__ObsUnregSup | AcrObserver__ObsRecordRestart | AcrObserver__ObsGetTree | AcrObserver__ObsGetEvents | AcrObserver__ObsGetSnapshotJson | AcrObserver__ObsGetSummaryJson | AcrObserver__ObsGetProcessesJson | AcrObserver__ObsGetTreeJson | AcrObserver__ObsGetEventsJson | AcrObserver__ObsKillById | AcrObserver__ObsWsAttach | AcrObserver__ObsWsAck | AcrObserver__ObsWsDetach | AcrObserver__ObsShutdown | AcrObserver__ObsEngineUp | AcrObserver__ObsPushHttpPort | AcrObserver__ObsGetEngine | AcrObserver__ObsRouterStop
+AcrObserver__ObsCmd = AcrObserver__ObsSetHttpPort | AcrObserver__ObsGetHttpPort | AcrObserver__ObsReg | AcrObserver__ObsUnreg | AcrObserver__ObsMetric | AcrObserver__ObsRecordEvent | AcrObserver__ObsGetProcesses | AcrObserver__ObsGetProcessInfo | AcrObserver__ObsGetSummary | AcrObserver__ObsGetInternals | AcrObserver__ObsRegSup | AcrObserver__ObsUnregSup | AcrObserver__ObsRecordRestart | AcrObserver__ObsGetTree | AcrObserver__ObsGetEvents | AcrObserver__ObsGetSnapshotJson | AcrObserver__ObsGetSummaryJson | AcrObserver__ObsGetProcessesJson | AcrObserver__ObsGetTreeJson | AcrObserver__ObsGetEventsJson | AcrObserver__ObsKillById | AcrObserver__ObsWsAttach | AcrObserver__ObsWsAck | AcrObserver__ObsWsDetach | AcrObserver__ObsShutdown | AcrObserver__ObsEngineUp | AcrObserver__ObsPushHttpPort | AcrObserver__ObsTargetDown | AcrObserver__ObsGetEngine | AcrObserver__ObsRouterStop
 
 # Correlated replies sent back from the observer engine actor to callers.
 @dataclass(frozen=True)
@@ -519,8 +539,7 @@ def acr_observer__generate_kill_token() -> str:
 
 # Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
 # local
-def acr_observer__parse_pid_parts(p: AcrObserver__ObsTargetPid) -> tuple[int, int]:
-    s = str(p)
+def acr_observer__parse_pid_parts(s: AcrObserver__ObsPidKey) -> tuple[int, int]:
     n = al_len(s)
     if ((n < 10) or
         (not al_equal(al_sub(s, 0, 6), "#<pid:")) or
@@ -601,7 +620,7 @@ def acr_observer__filter_live_dead_ids(procs: dict[int, AcrObserver__ObsProcess]
 
 # Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
 # local
-def acr_observer__compact_dead_queue(procs: dict[int, AcrObserver__ObsProcess], p2id: dict[AcrObserver__ObsTargetPid, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__DeadQueue:
+def acr_observer__compact_dead_queue(procs: dict[int, AcrObserver__ObsProcess], p2id: dict[AcrObserver__ObsPidKey, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__DeadQueue:
     if (cnt <= 0):
         return acr_observer__make_deadqueue(procs, p2id, None, None, 0, 0)
     elif (q_len <= al_wrap((2 * max_dead))):
@@ -613,7 +632,7 @@ def acr_observer__compact_dead_queue(procs: dict[int, AcrObserver__ObsProcess], 
 
 # Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
 # local
-def acr_observer__evict_dead_loop(procs: dict[int, AcrObserver__ObsProcess], p2id: dict[AcrObserver__ObsTargetPid, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__DeadQueue:
+def acr_observer__evict_dead_loop(procs: dict[int, AcrObserver__ObsProcess], p2id: dict[AcrObserver__ObsPidKey, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__DeadQueue:
     if (cnt <= max_dead):
         return acr_observer__compact_dead_queue(procs, p2id, head_2, tail_2, cnt, q_len, max_dead)
     elif (not (head_2 is None)):
@@ -647,7 +666,7 @@ def acr_observer__filter_live_dead_sup_ids(sups: dict[int, AcrObserver__ObsSupNo
 
 # Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
 # local
-def acr_observer__compact_dead_sup_queue(sups: dict[int, AcrObserver__ObsSupNode], sp2id: dict[AcrObserver__ObsTargetPid, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__SupDeadQueue:
+def acr_observer__compact_dead_sup_queue(sups: dict[int, AcrObserver__ObsSupNode], sp2id: dict[AcrObserver__ObsPidKey, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__SupDeadQueue:
     if (cnt <= 0):
         return acr_observer__make_supdeadqueue(sups, sp2id, None, None, 0, 0)
     elif (q_len <= al_wrap((2 * max_dead))):
@@ -659,7 +678,7 @@ def acr_observer__compact_dead_sup_queue(sups: dict[int, AcrObserver__ObsSupNode
 
 # Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
 # local
-def acr_observer__evict_dead_sups_loop(sups: dict[int, AcrObserver__ObsSupNode], sp2id: dict[AcrObserver__ObsTargetPid, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__SupDeadQueue:
+def acr_observer__evict_dead_sups_loop(sups: dict[int, AcrObserver__ObsSupNode], sp2id: dict[AcrObserver__ObsPidKey, int], head_2: list[int], tail_2: list[int], cnt: int, q_len: int, max_dead: int) -> AcrObserver__SupDeadQueue:
     if (cnt <= max_dead):
         return acr_observer__compact_dead_sup_queue(sups, sp2id, head_2, tail_2, cnt, q_len, max_dead)
     elif (not (head_2 is None)):
@@ -981,18 +1000,23 @@ def acr_observer__try_send_engine(engine: Pid[AcrObserver__ObsCmd], cmd: AcrObse
 # Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
 # local
 # !caps: (!actors !try)
-def acr_observer__ws_broadcast_loop(keys: list[Pid[AcrObserver__WsSubCmd]], subs: dict[Pid[AcrObserver__WsSubCmd], int], payload: str) -> dict[Pid[AcrObserver__WsSubCmd], int]:
+def acr_observer__ws_broadcast_loop(keys: list[AcrObserver__ObsPidKey], subs: dict[AcrObserver__ObsPidKey, tuple[Pid[AcrObserver__WsSubCmd], int]], payload: str) -> dict[AcrObserver__ObsPidKey, tuple[Pid[AcrObserver__WsSubCmd], int]]:
     if (keys is None):
         return subs
     else:
-        sub = head(keys)
-        inflight = al_map_get_or(subs, sub, 0)
-        if (inflight >= 64):
+        k = head(keys)
+        if (not (k in subs)):
             return acr_observer__ws_broadcast_loop(tail(keys), subs, payload)
-        elif al_truthy(acr_observer__try_send_ws(sub, AcrObserver__WsPushJson(payload))):
-            return acr_observer__ws_broadcast_loop(tail(keys), map_put(subs, sub, al_wrap((inflight + 1))), payload)
         else:
-            return acr_observer__ws_broadcast_loop(tail(keys), map_del(subs, sub), payload)
+            ent = subs.get(k)
+            sub = head(ent)
+            inflight = tail(ent)
+            if (inflight >= 64):
+                return acr_observer__ws_broadcast_loop(tail(keys), subs, payload)
+            elif al_truthy(acr_observer__try_send_ws(sub, AcrObserver__WsPushJson(payload))):
+                return acr_observer__ws_broadcast_loop(tail(keys), map_put(subs, k, cons(sub, al_wrap((inflight + 1)))), payload)
+            else:
+                return acr_observer__ws_broadcast_loop(tail(keys), map_del(subs, k), payload)
 
 # Broadcast a newly recorded event to all WS clients, returning the updated subscriber map.
 # local
@@ -1008,24 +1032,88 @@ def acr_observer__broadcast_event(st: AcrObserver__ObsState, ev: AcrObserver__Ob
 # Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
 # local
 # !caps: (!actors !try)
-def acr_observer__ws_stop_all_loop(subs: list[Pid[AcrObserver__WsSubCmd]]) -> bool:
-    if (subs is None):
+def acr_observer__ws_stop_all_loop(keys: list[AcrObserver__ObsPidKey], subs: dict[AcrObserver__ObsPidKey, tuple[Pid[AcrObserver__WsSubCmd], int]]) -> bool:
+    if (keys is None):
         return True
     else:
-        acr_observer__try_send_ws(head(subs), AcrObserver__WsSubStop())
-        return acr_observer__ws_stop_all_loop(tail(subs))
+        if (head(keys) in subs):
+            acr_observer__try_send_ws(head(subs.get(head(keys))), AcrObserver__WsSubStop())
+        return acr_observer__ws_stop_all_loop(tail(keys), subs)
 
-# Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
+# Safely send a control message to a per-target watch/kill proxy actor without crashing the engine.
 # local
-def acr_observer__as_target_pid[M](p: Pid[M]) -> AcrObserver__ObsTargetPid:
-    k = 1
-    return al_vec_ref([0, p], k)
+# !caps: (!actors !try)
+def acr_observer__try_send_proxy(px: Pid[AcrObserver__ObsProxyCmd], cmd: AcrObserver__ObsProxyCmd) -> bool:
+    r = xa_try((lambda : (send(px, cmd), True)[-1]))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
-# Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
+# Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request.
 # local
-def acr_observer__as_ws_sub_key(p: AcrObserver__ObsTargetPid) -> Pid[AcrObserver__WsSubCmd]:
-    k = 1
-    return al_vec_ref([0, p], k)
+# !caps: !actors
+def acr_observer__obs_proxy_armed[M](target: Pid[M], engine: Pid[AcrObserver__ObsCmd], key: AcrObserver__ObsPidKey, mref: int) -> str:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrObserver__ObsProxyKill():
+            sup.exit_actor(target, sym("kill"))
+            return acr_observer__obs_proxy_armed(target, engine, key, mref)
+        case AcrObserver__ObsProxyStop():
+            if (mref > 0):
+                acr_observer____acr_rt_demonitor(mref)
+            return sym("stopped")
+        case [_xa_m0, p, reason] if (_xa_m0 == sym("down") and (al_equal(p, target) and symbolp(reason))):
+            send(engine, AcrObserver__ObsTargetDown(key, reason))
+            return sym("target-down")
+        case [_xa_m0, p, reason] if (_xa_m0 == sym("exit") and (al_equal(p, target) and symbolp(reason))):
+            send(engine, AcrObserver__ObsTargetDown(key, reason))
+            return sym("target-down")
+        case [_xa_m0, _ref, p, reason] if (_xa_m0 == sym(":down") and (al_equal(p, target) and symbolp(reason))):
+            send(engine, AcrObserver__ObsTargetDown(key, reason))
+            return sym("target-down")
+        case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, engine)):
+            if (mref > 0):
+                acr_observer____acr_rt_demonitor(mref)
+            return sym("engine-down")
+
+# Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+# returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+# any early 'down notice stays queued in the proxy until the engine commits registration.
+# local
+# !caps: !actors
+def acr_observer__spawn_target_proxy[M](target: Pid[M], router: Pid[AcrObserver__ObsCmd], key: AcrObserver__ObsPidKey) -> Pid[AcrObserver__ObsProxyCmd]:
+    caller: Pid[AcrObserver__ObsProxyAck] = self()
+    px: Pid[AcrObserver__ObsProxyCmd] = spawn(
+        (lambda : (
+            lambda mr:
+                (monitor(router), send(caller, AcrObserver__ObsProxyReady(self())), (
+                    lambda mref:
+                        (
+                            lambda __xar_m:
+                                (
+                                    (lambda engine: (monitor(engine), acr_observer__obs_proxy_armed(target, engine, key, mref))[-1])(__xar_m.engine)
+                                    if isinstance(__xar_m, AcrObserver__ObsProxyArm)
+                                    else (
+                                        ((acr_observer____acr_rt_demonitor(mref) if (mref > 0) else None), sym("stopped"))[-1]
+                                        if isinstance(__xar_m, AcrObserver__ObsProxyStop)
+                                        else (
+                                            (lambda p: ((acr_observer____acr_rt_demonitor(mref) if (mref > 0) else None), sym("router-down"))[-1])(head(tail(__xar_m)))
+                                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, router))(head(tail(__xar_m))))
+                                            else None
+                                        )
+                                    )
+                                )
+                        )(recv())
+                )((al_wrap((mr + 0)) if numberp(mr) else 0)))[-1]
+        )(monitor(target))),
+        None
+    )
+    __xar_msg = recv_timeout(5000)  # recv-match
+    if __xar_msg is None:
+        return px
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrObserver__ObsProxyReady(p) if al_equal(p, px):
+                return px
 
 # Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
 # Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -1040,84 +1128,65 @@ def acr_observer____acr_rt_demonitor(ref: int) -> bool:
 
 # Return t iff target belongs to a remote cluster node rather than my-node.
 # local
-def acr_observer__is_remote_pid_p(target: AcrObserver__ObsTargetPid, my_node: int) -> bool:
+def acr_observer__is_remote_pid_p(target: AcrObserver__ObsPidKey, my_node: int) -> bool:
     parts = acr_observer__parse_pid_parts(target)
     dst_node = head(parts)
     return (al_bool((dst_node > 0)) and al_bool((not al_num_eq(dst_node, my_node))))
 
 # Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
 # local
-def acr_observer__target_still_tracked_p(st: AcrObserver__ObsState, target: AcrObserver__ObsTargetPid) -> bool:
+def acr_observer__target_still_tracked_p(st: AcrObserver__ObsState, target: AcrObserver__ObsPidKey) -> bool:
     return (
         al_bool((target in acr_observer__obsstate_pid_to_id(st))) or
         (
             al_bool((target in acr_observer__obsstate_sup_pid_to_id(st))) or
-            al_bool((acr_observer__as_ws_sub_key(target) in acr_observer__obsstate_ws_subs(st)))
+            al_bool((target in acr_observer__obsstate_ws_subs(st)))
         )
     )
 
-# Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-# target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-# a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
+# Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring.
 # local
-# !caps: !actors
-def acr_observer__ensure_monitored(mon: dict[AcrObserver__ObsTargetPid, int], target: AcrObserver__ObsTargetPid, my_node: int) -> dict[AcrObserver__ObsTargetPid, int]:
+# !caps: (!actors !try)
+def acr_observer__ensure_monitored(mon: dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]], target: AcrObserver__ObsPidKey, proxy: Pid[AcrObserver__ObsProxyCmd], engine: Pid[AcrObserver__ObsCmd]) -> dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]]:
     if (target in mon):
-        if (mon.get(target) < 0):
-            return map_put(mon, target, 0)
-        else:
-            return mon
-    elif al_truthy(acr_observer__is_remote_pid_p(target, my_node)):
-        mref = monitor(target)
-        return map_put(mon, target, (al_wrap((mref + 0)) if numberp(mref) else 0))
+        acr_observer__try_send_proxy(proxy, AcrObserver__ObsProxyStop())
+        return mon
     else:
-        monitor(target)
-        return map_put(mon, target, 0)
+        acr_observer__try_send_proxy(proxy, AcrObserver__ObsProxyArm(engine))
+        return map_put(mon, target, proxy)
 
-# Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-# it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
+# Release the watch proxy for target cleanly (stops the proxy and removes its map entry).
 # local
-# !caps: !actors
-def acr_observer__unwatch_target(mon: dict[AcrObserver__ObsTargetPid, int], target: AcrObserver__ObsTargetPid) -> dict[AcrObserver__ObsTargetPid, int]:
+# !caps: (!actors !try)
+def acr_observer__unwatch_target(mon: dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]], target: AcrObserver__ObsPidKey) -> dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]]:
     if (not (target in mon)):
         return mon
-    elif (mon.get(target) <= 0):
-        return map_put(mon, target, -1)
     else:
-        acr_observer____acr_rt_demonitor(mon.get(target))
+        acr_observer__try_send_proxy(mon.get(target), AcrObserver__ObsProxyStop())
         return map_del(mon, target)
 
-# Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
+# Stop all active watch proxies on observer engine shutdown.
 # local
-# !caps: !actors
-def acr_observer__unwatch_all_loop(ks: list[AcrObserver__ObsTargetPid], mon: dict[AcrObserver__ObsTargetPid, int]) -> bool:
+# !caps: (!actors !try)
+def acr_observer__unwatch_all_loop(ks: list[AcrObserver__ObsPidKey], mon: dict[AcrObserver__ObsPidKey, Pid[AcrObserver__ObsProxyCmd]]) -> bool:
     if (ks is None):
         return True
     else:
-        if ((head(ks) in mon) and (mon.get(head(ks)) > 0)):
-            acr_observer____acr_rt_demonitor(mon.get(head(ks)))
+        if (head(ks) in mon):
+            acr_observer__try_send_proxy(mon.get(head(ks)), AcrObserver__ObsProxyStop())
         return acr_observer__unwatch_all_loop(tail(ks), mon)
 
-# Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
-# local
-def acr_observer__active_watch_count(ks: list[AcrObserver__ObsTargetPid], mon: dict[AcrObserver__ObsTargetPid, int], acc: int) -> int:
-    if (ks is None):
-        return acc
-    else:
-        return acr_observer__active_watch_count(tail(ks), mon, (al_wrap((acc + 1)) if (mon.get(head(ks)) >= 0) else acc))
-
-# Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
+# Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_down_notice(st: AcrObserver__ObsState, dead_pid: AcrObserver__ObsTargetPid, reason: str) -> AcrObserver__ObsState:
+def acr_observer__handle_down_notice(st: AcrObserver__ObsState, dead_pid: AcrObserver__ObsPidKey, reason: str) -> AcrObserver__ObsState:
     now_ms = acr_observer__elapsed_ms(acr_observer__obsstate_start_ns(st))
     rstr = acr_observer__reason_to_str(reason)
     is_crash = (al_bool((not al_eq(reason, sym("normal")))) and al_bool((not al_eq(reason, sym("shutdown")))))
     mon0 = acr_observer__obsstate_monitored(st)
-    mon1 = (map_del(mon0, dead_pid) if (dead_pid in mon0) else mon0)
+    mon1 = acr_observer__unwatch_target(mon0, dead_pid)
     subs0 = acr_observer__obsstate_ws_subs(st)
-    sub_key = acr_observer__as_ws_sub_key(dead_pid)
-    subs1 = (map_del(subs0, sub_key) if (sub_key in subs0) else subs0)
+    subs1 = (map_del(subs0, dead_pid) if (dead_pid in subs0) else subs0)
     st0 = acr_observer__obsstate_with_monitored(acr_observer__obsstate_with_ws_subs(st, subs1), mon1)
     p2id = acr_observer__obsstate_pid_to_id(st0)
     procs0 = acr_observer__obsstate_procs(st0)
@@ -1251,7 +1320,7 @@ def acr_observer__handle_down_notice(st: AcrObserver__ObsState, dead_pid: AcrObs
 # Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_reg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsTargetPid, name: str, role: str, tags: list[str]) -> AcrObserver__ObsState:
+def acr_observer__handle_reg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsPidKey, proxy: Pid[AcrObserver__ObsProxyCmd], name: str, role: str, tags: list[str]) -> AcrObserver__ObsState:
     now_ms = acr_observer__elapsed_ms(acr_observer__obsstate_start_ns(st))
     p2id = acr_observer__obsstate_pid_to_id(st)
     procs0 = acr_observer__obsstate_procs(st)
@@ -1281,9 +1350,9 @@ def acr_observer__handle_reg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserve
         else acr_observer__make_obsprocess(id, target, name, sym("alive"), role, tags, 0, 0, now_ms, 0, "")
     )
     mon1 = (
-        acr_observer__obsstate_monitored(st)
+        (acr_observer__try_send_proxy(proxy, AcrObserver__ObsProxyStop()), acr_observer__obsstate_monitored(st))[-1]
         if al_truthy(was_dead)
-        else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), target, acr_observer__obsstate_my_node(st))
+        else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), target, proxy, self())
     )
     pr = acr_observer__ring_push(acr_observer__obsstate_ring(st), now_ms, "register", id, name, role, 0)
     st1 = acr_observer__make_obsstate(
@@ -1320,7 +1389,7 @@ def acr_observer__handle_reg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserve
 # Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_unreg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsTargetPid) -> AcrObserver__ObsState:
+def acr_observer__handle_unreg(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsPidKey) -> AcrObserver__ObsState:
     p2id = acr_observer__obsstate_pid_to_id(st)
     if (not (target in p2id)):
         acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, None))
@@ -1346,7 +1415,7 @@ def acr_observer__handle_unreg(st: AcrObserver__ObsState, reply_to: Pid[AcrObser
         dq = acr_observer__compact_dead_queue(procs1, p2id1, acr_observer__obsstate_dead_head(st), acr_observer__obsstate_dead_tail(st), dc1, acr_observer__obsstate_dead_q_len(st), acr_observer__obsstate_max_dead(st))
         still_tracked = (
             al_bool((target in acr_observer__obsstate_sup_pid_to_id(st))) or
-            al_bool((acr_observer__as_ws_sub_key(target) in acr_observer__obsstate_ws_subs(st)))
+            al_bool((target in acr_observer__obsstate_ws_subs(st)))
         )
         mon1 = (
             acr_observer__obsstate_monitored(st)
@@ -1388,7 +1457,7 @@ def acr_observer__handle_unreg(st: AcrObserver__ObsState, reply_to: Pid[AcrObser
 # Handle ObsMetric: update message count and latency sample for target actor and global counter.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_metric(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsTargetPid, msg_delta: int, latency_us: int) -> AcrObserver__ObsState:
+def acr_observer__handle_metric(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, target: AcrObserver__ObsPidKey, msg_delta: int, latency_us: int) -> AcrObserver__ObsState:
     p2id = acr_observer__obsstate_pid_to_id(st)
     if (not (target in p2id)):
         acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, None))
@@ -1436,7 +1505,7 @@ def acr_observer__handle_record_event(st: AcrObserver__ObsState, reply_to: Pid[A
 # Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_reg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, sup_pid: AcrObserver__ObsTargetPid, name: str, strategy: str, parent_id: int, children: list[int], restarts: int, health: str) -> AcrObserver__ObsState:
+def acr_observer__handle_reg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, sup_pid: AcrObserver__ObsPidKey, proxy: Pid[AcrObserver__ObsProxyCmd], name: str, strategy: str, parent_id: int, children: list[int], restarts: int, health: str) -> AcrObserver__ObsState:
     now_ms = acr_observer__elapsed_ms(acr_observer__obsstate_start_ns(st))
     sp2id = acr_observer__obsstate_sup_pid_to_id(st)
     sups0 = acr_observer__obsstate_sups(st)
@@ -1456,9 +1525,9 @@ def acr_observer__handle_reg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObs
         ("dead" if al_truthy(was_dead) else health)
     )
     mon1 = (
-        acr_observer__obsstate_monitored(st)
+        (acr_observer__try_send_proxy(proxy, AcrObserver__ObsProxyStop()), acr_observer__obsstate_monitored(st))[-1]
         if al_truthy(was_dead)
-        else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), sup_pid, acr_observer__obsstate_my_node(st))
+        else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), sup_pid, proxy, self())
     )
     pr = acr_observer__ring_push(acr_observer__obsstate_ring(st), now_ms, "supervisor", sid, name, strategy, 0)
     st1 = acr_observer__make_obsstate(
@@ -1495,7 +1564,7 @@ def acr_observer__handle_reg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObs
 # Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
 # local
 # !caps: (!io !actors !try)
-def acr_observer__handle_unreg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, sup_pid: AcrObserver__ObsTargetPid) -> AcrObserver__ObsState:
+def acr_observer__handle_unreg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrObserver__ObsReply], ref: int, sup_pid: AcrObserver__ObsPidKey) -> AcrObserver__ObsState:
     sp2id = acr_observer__obsstate_sup_pid_to_id(st)
     if (not (sup_pid in sp2id)):
         acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, None))
@@ -1518,7 +1587,7 @@ def acr_observer__handle_unreg_sup(st: AcrObserver__ObsState, reply_to: Pid[AcrO
         sdq = acr_observer__compact_dead_sup_queue(sups1, sp2id1, acr_observer__obsstate_sup_dead_head(st), acr_observer__obsstate_sup_dead_tail(st), sdc1, acr_observer__obsstate_sup_dead_q_len(st), acr_observer__obsstate_max_dead_sups(st))
         still_tracked = (
             al_bool((sup_pid in acr_observer__obsstate_pid_to_id(st))) or
-            al_bool((acr_observer__as_ws_sub_key(sup_pid) in acr_observer__obsstate_ws_subs(st)))
+            al_bool((sup_pid in acr_observer__obsstate_ws_subs(st)))
         )
         mon1 = (
             acr_observer__obsstate_monitored(st)
@@ -1607,12 +1676,17 @@ def acr_observer__handle_kill_by_id(st: AcrObserver__ObsState, reply_to: Pid[Acr
         elif al_num_eq(dst_local, 1):
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsKillReply(ref, 403, "{\"ok\":false,\"error\":\"cannot_kill_main\"}"))
             return st
-        elif al_equal(target, acr_observer__as_target_pid(self())):
+        elif al_equal(target, str(self())):
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsKillReply(ref, 403, "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"))
             return st
         else:
             now_ms = acr_observer__elapsed_ms(acr_observer__obsstate_start_ns(st))
-            _k = sup.exit_actor(target, sym("kill"))
+            mon = acr_observer__obsstate_monitored(st)
+            _k = (
+                acr_observer__try_send_proxy(mon.get(target), AcrObserver__ObsProxyKill())
+                if (target in mon)
+                else None
+            )
             pr = acr_observer__ring_push(acr_observer__obsstate_ring(st), now_ms, "kill", id, acr_observer__obsprocess_name(p), "api_kill", 0)
             next_st = acr_observer__broadcast_event(acr_observer__obsstate_with_ring(st, head(pr)), tail(pr))
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsKillReply(
@@ -1630,27 +1704,29 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
     match __xar_msg:
         case [_xa_m0, p, reason] if _xa_m0 == sym("down"):
             if (al_truthy(pidp(p)) and symbolp(reason)):
-                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, p, reason))
+                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, str(p), reason))
             else:
                 return acr_observer__obs_engine_loop(st)
         case [_xa_m0, p, reason] if _xa_m0 == sym("exit"):
             if (al_truthy(pidp(p)) and symbolp(reason)):
-                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, p, reason))
+                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, str(p), reason))
             else:
                 return acr_observer__obs_engine_loop(st)
         case [_xa_m0, _ref, p, reason] if _xa_m0 == sym(":down"):
             if (al_truthy(pidp(p)) and symbolp(reason)):
-                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, p, reason))
+                return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, str(p), reason))
             else:
                 return acr_observer__obs_engine_loop(st)
+        case AcrObserver__ObsTargetDown(target, reason):
+            return acr_observer__obs_engine_loop(acr_observer__handle_down_notice(st, target, reason))
         case AcrObserver__ObsSetHttpPort(reply_to, ref, port):
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, True))
             return acr_observer__obs_engine_loop(acr_observer__obsstate_with_http_port(st, port))
         case AcrObserver__ObsGetHttpPort(reply_to, ref):
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsIdReply(ref, acr_observer__obsstate_http_port(st)))
             return acr_observer__obs_engine_loop(st)
-        case AcrObserver__ObsReg(reply_to, ref, target, name, role, tags):
-            return acr_observer__obs_engine_loop(acr_observer__handle_reg(st, reply_to, ref, target, name, role, tags))
+        case AcrObserver__ObsReg(reply_to, ref, target, proxy, name, role, tags):
+            return acr_observer__obs_engine_loop(acr_observer__handle_reg(st, reply_to, ref, target, proxy, name, role, tags))
         case AcrObserver__ObsUnreg(reply_to, ref, target):
             return acr_observer__obs_engine_loop(acr_observer__handle_unreg(st, reply_to, ref, target))
         case AcrObserver__ObsMetric(reply_to, ref, target, msg_delta, latency_us):
@@ -1682,12 +1758,12 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
                     acr_observer__obsstate_dead_q_len(st),
                     acr_observer__obsstate_sup_dead_count(st),
                     acr_observer__obsstate_sup_dead_q_len(st),
-                    acr_observer__active_watch_count(map_keys(acr_observer__obsstate_monitored(st)), acr_observer__obsstate_monitored(st), 0)
+                    al_len(acr_observer__obsstate_monitored(st))
                 )
             ))
             return acr_observer__obs_engine_loop(st)
-        case AcrObserver__ObsRegSup(reply_to, ref, sup_pid, name, strategy, parent_id, children, restarts, health):
-            return acr_observer__obs_engine_loop(acr_observer__handle_reg_sup(st, reply_to, ref, sup_pid, name, strategy, parent_id, children, restarts, health))
+        case AcrObserver__ObsRegSup(reply_to, ref, sup_pid, proxy, name, strategy, parent_id, children, restarts, health):
+            return acr_observer__obs_engine_loop(acr_observer__handle_reg_sup(st, reply_to, ref, sup_pid, proxy, name, strategy, parent_id, children, restarts, health))
         case AcrObserver__ObsUnregSup(reply_to, ref, sup_pid):
             return acr_observer__obs_engine_loop(acr_observer__handle_unreg_sup(st, reply_to, ref, sup_pid))
         case AcrObserver__ObsRecordRestart(reply_to, ref, sup_id, detail):
@@ -1730,32 +1806,38 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
             return acr_observer__obs_engine_loop(acr_observer__handle_kill_by_id(st, reply_to, ref, id, origin))
         case AcrObserver__ObsWsAttach(reply_to, ref, sub):
             subs0 = acr_observer__obsstate_ws_subs(st)
-            already = al_bool((sub in subs0))
+            sk = str(sub)
+            already = al_bool((sk in subs0))
             mon1 = (
                 acr_observer__obsstate_monitored(st)
                 if al_truthy(already)
-                else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), acr_observer__as_target_pid(sub), acr_observer__obsstate_my_node(st))
+                else acr_observer__ensure_monitored(acr_observer__obsstate_monitored(st), sk, acr_observer__spawn_target_proxy(sub, self(), sk), self())
             )
-            subs1 = (subs0 if al_truthy(already) else map_put(subs0, sub, 0))
+            subs1 = (subs0 if al_truthy(already) else map_put(subs0, sk, cons(sub, 0)))
             next_st = acr_observer__obsstate_with_monitored(acr_observer__obsstate_with_ws_subs(st, subs1), mon1)
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, True))
             return acr_observer__obs_engine_loop(next_st)
         case AcrObserver__ObsWsAck(sub):
             subs0 = acr_observer__obsstate_ws_subs(st)
-            if (sub in subs0):
-                n = subs0.get(sub)
-                return acr_observer__obs_engine_loop(acr_observer__obsstate_with_ws_subs(st, map_put(subs0, sub, (al_wrap((n - 1)) if (n > 0) else 0))))
+            sk = str(sub)
+            if (sk in subs0):
+                ent = subs0.get(sk)
+                n = tail(ent)
+                return acr_observer__obs_engine_loop(acr_observer__obsstate_with_ws_subs(
+                    st,
+                    map_put(subs0, sk, cons(head(ent), (al_wrap((n - 1)) if (n > 0) else 0)))
+                ))
             else:
                 return acr_observer__obs_engine_loop(st)
         case AcrObserver__ObsWsDetach(sub):
             subs0 = acr_observer__obsstate_ws_subs(st)
-            subs1 = (map_del(subs0, sub) if (sub in subs0) else subs0)
+            sk = str(sub)
+            subs1 = (map_del(subs0, sk) if (sk in subs0) else subs0)
             st1 = acr_observer__obsstate_with_ws_subs(st, subs1)
-            tpid = acr_observer__as_target_pid(sub)
             mon1 = (
                 acr_observer__obsstate_monitored(st1)
-                if al_truthy(acr_observer__target_still_tracked_p(st1, tpid))
-                else acr_observer__unwatch_target(acr_observer__obsstate_monitored(st1), tpid)
+                if al_truthy(acr_observer__target_still_tracked_p(st1, sk))
+                else acr_observer__unwatch_target(acr_observer__obsstate_monitored(st1), sk)
             )
             return acr_observer__obs_engine_loop(acr_observer__obsstate_with_monitored(st1, mon1))
         case AcrObserver__ObsPushHttpPort(port):
@@ -1769,7 +1851,7 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
         case AcrObserver__ObsEngineUp(_):
             return acr_observer__obs_engine_loop(st)
         case AcrObserver__ObsShutdown(reply_to, ref):
-            acr_observer__ws_stop_all_loop(map_keys(acr_observer__obsstate_ws_subs(st)))
+            acr_observer__ws_stop_all_loop(map_keys(acr_observer__obsstate_ws_subs(st)), acr_observer__obsstate_ws_subs(st))
             acr_observer__unwatch_all_loop(map_keys(acr_observer__obsstate_monitored(st)), acr_observer__obsstate_monitored(st))
             acr_observer__try_send_reply(reply_to, AcrObserver__ObsAck(ref, True))
             return sym("shutdown")
@@ -1780,7 +1862,7 @@ def acr_observer__obs_engine_loop(st: AcrObserver__ObsState) -> str:
 # !caps: (!io !actors !try)
 def acr_observer__obs_engine_entry(router: Pid[AcrObserver__ObsCmd], start_ns: int, opts: AcrObserver__ObsOpts) -> str:
     _trap = sup.trap_exit(True)
-    parts = acr_observer__parse_pid_parts(acr_observer__as_target_pid(self()))
+    parts = acr_observer__parse_pid_parts(str(self()))
     my_node = (head(parts) if (head(parts) >= 0) else 0)
     send(router, AcrObserver__ObsEngineUp(self()))
     return acr_observer__obs_engine_loop(acr_observer__make_obsstate(
@@ -1810,18 +1892,6 @@ def acr_observer__obs_engine_entry(router: Pid[AcrObserver__ObsCmd], start_ns: i
         0,
         {}
     ))
-
-# Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-# engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-# local
-# !caps: !actors
-def acr_observer__router_forward[M](engine: Pid[AcrObserver__ObsCmd], msg: M) -> bool:
-    erased = (lambda k__: al_vec_ref([0, msg], k__))(1)
-    if pairp(erased):
-        return None
-    else:
-        send(engine, erased)
-        return True
 
 # Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
 # local
@@ -1878,7 +1948,7 @@ def acr_observer__router_wait(eng_sup: Pid[sup.Supctl], port: int) -> str:
             return acr_observer__router_wait(eng_sup, port)
 
 # Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-# engine dies, and forward every other command (replies flow straight from the engine to the caller).
+# engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
 # local
 # !caps: (!io !actors !try)
 def acr_observer__router_loop(eng_sup: Pid[sup.Supctl], port: int, engine: Pid[AcrObserver__ObsCmd]) -> str:
@@ -1898,8 +1968,91 @@ def acr_observer__router_loop(eng_sup: Pid[sup.Supctl], port: int, engine: Pid[A
             return acr_observer__router_wait(eng_sup, port)
         case [_xa_m0, _, _, _] if _xa_m0 == sym("sup-max-restarts"):
             return sym("engine-gone")
-        case msg:
-            acr_observer__router_forward(engine, msg)
+        case [_xa_m0, _, _] if _xa_m0 == sym("down"):
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case [_xa_m0, _, _] if _xa_m0 == sym("sup-ready"):
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case [_xa_m0, _, _] if _xa_m0 == sym("child-done"):
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case [_xa_m0, _, _, _, _] if _xa_m0 == sym("child-restarted"):
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetHttpPort(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetHttpPort(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsReg(rt, r, pk, px, nm, ro, tg):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsReg(rt, r, pk, px, nm, ro, tg))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsUnreg(rt, r, pk):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsUnreg(rt, r, pk))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsMetric(rt, r, pk, d, l):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsMetric(rt, r, pk, d, l))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsRecordEvent(rt, r, k, pid, nm, det, l):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsRecordEvent(rt, r, k, pid, nm, det, l))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetProcesses(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetProcesses(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetProcessInfo(rt, r, pk):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetProcessInfo(rt, r, pk))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetSummary(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetSummary(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetInternals(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetInternals(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsRegSup(rt, r, pk, px, nm, st, pid, ch, rs, hl):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsRegSup(rt, r, pk, px, nm, st, pid, ch, rs, hl))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsUnregSup(rt, r, pk):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsUnregSup(rt, r, pk))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsRecordRestart(rt, r, sid, det):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsRecordRestart(rt, r, sid, det))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetTree(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetTree(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetEvents(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetEvents(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetSnapshotJson(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetSnapshotJson(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetSummaryJson(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetSummaryJson(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetProcessesJson(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetProcessesJson(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetTreeJson(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetTreeJson(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsGetEventsJson(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsGetEventsJson(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsKillById(rt, r, id, orig):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsKillById(rt, r, id, orig))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsWsAttach(rt, r, sub):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsWsAttach(rt, r, sub))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsWsAck(sub):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsWsAck(sub))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsWsDetach(sub):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsWsDetach(sub))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsShutdown(rt, r):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsShutdown(rt, r))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsPushHttpPort(p):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsPushHttpPort(p))
+            return acr_observer__router_loop(eng_sup, port, engine)
+        case AcrObserver__ObsTargetDown(pk, why):
+            acr_observer__try_send_engine(engine, AcrObserver__ObsTargetDown(pk, why))
             return acr_observer__router_loop(eng_sup, port, engine)
 
 # Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
@@ -1956,11 +2109,11 @@ def acr_observer__await_obs_reply_opt(ref: int, timeout_ms: int) -> AcrObserver_
 # local
 # !caps: !actors
 def acr_observer__await_obs_reply(ref: int) -> AcrObserver__ObsReply:
-    __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, 5000)
-    if (__xar_t18_tmp738 is None):
+    __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, 5000)
+    if (__xar_t18_tmp757 is None):
         raise RuntimeError("acr_observer: engine rpc timeout")
     else:
-        rep = __xar_t18_tmp738
+        rep = __xar_t18_tmp757
         return rep
 
 # Fetch a JSON string reply from engine with correlated ref, returning nil if engine is unavailable.
@@ -1970,11 +2123,11 @@ def acr_observer__rpc_json_opt(engine: Pid[AcrObserver__ObsCmd], ref: int, cmd: 
     if (not al_truthy(acr_observer__try_send_engine(engine, cmd))):
         return None
     else:
-        __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, timeout_ms)
-        if (__xar_t18_tmp738 is None):
+        __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, timeout_ms)
+        if (__xar_t18_tmp757 is None):
             return None
         else:
-            rep = __xar_t18_tmp738
+            rep = __xar_t18_tmp757
             match rep:
                 case AcrObserver__ObsJsonReply(_, j):
                     return j
@@ -2110,21 +2263,21 @@ def acr_observer__http_html_resp(status: int, body: str) -> http.Httpresp:
 # Extract lowercase HTTP header hname from request record req, returning "" if absent.
 # local
 def acr_observer__req_header(req: http.Httpreq, hname: str) -> str:
-    __xar_t18_tmp738 = req
-    __xar_t18_tmp739 = (isinstance(__xar_t18_tmp738, dict))
-    __xar_t18_tmp740 = ((__xar_t18_tmp738).get(sym(":headers")) if al_truthy(__xar_t18_tmp739) else None)
-    __xar_t18_tmp741 = (
-        ((sym(":headers") in __xar_t18_tmp738) if (__xar_t18_tmp740 is None) else True)
-        if al_truthy(__xar_t18_tmp739)
+    __xar_t18_tmp757 = req
+    __xar_t18_tmp758 = (isinstance(__xar_t18_tmp757, dict))
+    __xar_t18_tmp759 = ((__xar_t18_tmp757).get(sym(":headers")) if al_truthy(__xar_t18_tmp758) else None)
+    __xar_t18_tmp760 = (
+        ((sym(":headers") in __xar_t18_tmp757) if (__xar_t18_tmp759 is None) else True)
+        if al_truthy(__xar_t18_tmp758)
         else None
     )
-    if (al_truthy(__xar_t18_tmp739) and al_truthy(__xar_t18_tmp741)):
-        hdrs = __xar_t18_tmp740
-        __xar_t18_tmp738_2 = hdrs.get(hname)
-        if (__xar_t18_tmp738_2 is None):
+    if (al_truthy(__xar_t18_tmp758) and al_truthy(__xar_t18_tmp760)):
+        hdrs = __xar_t18_tmp759
+        __xar_t18_tmp757_2 = hdrs.get(hname)
+        if (__xar_t18_tmp757_2 is None):
             return ""
         else:
-            val = __xar_t18_tmp738_2
+            val = __xar_t18_tmp757_2
             if stringp(val):
                 return val
             else:
@@ -2135,16 +2288,16 @@ def acr_observer__req_header(req: http.Httpreq, hname: str) -> str:
 # Report whether request record req carries header hname at all, so an empty value is told apart from absence.
 # local
 def acr_observer__req_has_header(req: http.Httpreq, hname: str) -> bool:
-    __xar_t18_tmp738 = req
-    __xar_t18_tmp739 = (isinstance(__xar_t18_tmp738, dict))
-    __xar_t18_tmp740 = ((__xar_t18_tmp738).get(sym(":headers")) if al_truthy(__xar_t18_tmp739) else None)
-    __xar_t18_tmp741 = (
-        ((sym(":headers") in __xar_t18_tmp738) if (__xar_t18_tmp740 is None) else True)
-        if al_truthy(__xar_t18_tmp739)
+    __xar_t18_tmp757 = req
+    __xar_t18_tmp758 = (isinstance(__xar_t18_tmp757, dict))
+    __xar_t18_tmp759 = ((__xar_t18_tmp757).get(sym(":headers")) if al_truthy(__xar_t18_tmp758) else None)
+    __xar_t18_tmp760 = (
+        ((sym(":headers") in __xar_t18_tmp757) if (__xar_t18_tmp759 is None) else True)
+        if al_truthy(__xar_t18_tmp758)
         else None
     )
-    if (al_truthy(__xar_t18_tmp739) and al_truthy(__xar_t18_tmp741)):
-        hdrs = __xar_t18_tmp740
+    if (al_truthy(__xar_t18_tmp758) and al_truthy(__xar_t18_tmp760)):
+        hdrs = __xar_t18_tmp759
         return al_bool((hname in hdrs))
     else:
         return raise_err("Match failure")
@@ -2153,11 +2306,11 @@ def acr_observer__req_has_header(req: http.Httpreq, hname: str) -> bool:
 # local
 # !caps: (!actors !try)
 def acr_observer__http_json_rpc_resp(engine: Pid[AcrObserver__ObsCmd], ref: int, cmd: AcrObserver__ObsCmd) -> http.Httpresp:
-    __xar_t18_tmp738 = acr_observer__rpc_json_opt(engine, ref, cmd, 1500)
-    if (__xar_t18_tmp738 is None):
+    __xar_t18_tmp757 = acr_observer__rpc_json_opt(engine, ref, cmd, 1500)
+    if (__xar_t18_tmp757 is None):
         return acr_observer__http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
     else:
-        body = __xar_t18_tmp738
+        body = __xar_t18_tmp757
         return acr_observer__http_json_resp(200, body)
 
 # Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
@@ -2185,11 +2338,11 @@ def acr_observer__handle_http_kill(engine: Pid[AcrObserver__ObsCmd], opts: AcrOb
                 if (not al_truthy(acr_observer__try_send_engine(engine, AcrObserver__ObsKillById(self(), ref, id, origin)))):
                     return acr_observer__http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                 else:
-                    __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, 1500)
-                    if (__xar_t18_tmp738 is None):
+                    __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, 1500)
+                    if (__xar_t18_tmp757 is None):
                         return acr_observer__http_json_resp(503, "{\"ok\":false,\"error\":\"engine_unavailable\"}")
                     else:
-                        rep = __xar_t18_tmp738
+                        rep = __xar_t18_tmp757
                         match rep:
                             case AcrObserver__ObsKillReply(_, st, body):
                                 return acr_observer__http_json_resp(st, body)
@@ -2206,152 +2359,152 @@ def acr_observer__obs_http_dispatch(engine: Pid[AcrObserver__ObsCmd], opts: AcrO
     if (not al_truthy(host_header_ok_p(acr_observer__req_has_header(req, "host"), acr_observer__req_header(req, "host")))):
         return acr_observer__http_json_resp(403, "{\"ok\":false,\"error\":\"forbidden_host\"}")
     else:
-        __xar_t18_tmp738 = req
-        __xar_t18_tmp739 = (isinstance(__xar_t18_tmp738, dict))
-        __xar_t18_tmp740 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739) else None)
-        __xar_t18_tmp741 = (
-            ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740 is None) else True)
-            if al_truthy(__xar_t18_tmp739)
+        __xar_t18_tmp757 = req
+        __xar_t18_tmp758 = (isinstance(__xar_t18_tmp757, dict))
+        __xar_t18_tmp759 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758) else None)
+        __xar_t18_tmp760 = (
+            ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759 is None) else True)
+            if al_truthy(__xar_t18_tmp758)
             else None
         )
-        __xar_t18_tmp742 = (
-            (al_equal(__xar_t18_tmp740, "GET") is True)
-            if al_truthy((__xar_t18_tmp741 if al_truthy(__xar_t18_tmp739) else None))
+        __xar_t18_tmp761 = (
+            (al_equal(__xar_t18_tmp759, "GET") is True)
+            if al_truthy((__xar_t18_tmp760 if al_truthy(__xar_t18_tmp758) else None))
             else None
         )
-        __xar_t18_tmp743 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742) else None)
-        __xar_t18_tmp744 = (
-            ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743 is None) else True)
-            if al_truthy(__xar_t18_tmp742)
+        __xar_t18_tmp762 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761) else None)
+        __xar_t18_tmp763 = (
+            ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762 is None) else True)
+            if al_truthy(__xar_t18_tmp761)
             else None
         )
-        if ((al_truthy(__xar_t18_tmp742) and al_truthy(__xar_t18_tmp744)) and
-            (al_equal(__xar_t18_tmp743, "/") is True)):
+        if ((al_truthy(__xar_t18_tmp761) and al_truthy(__xar_t18_tmp763)) and
+            (al_equal(__xar_t18_tmp762, "/") is True)):
             return acr_observer__http_html_resp(200, html_body)
         else:
-            __xar_t18_tmp739_2 = (isinstance(__xar_t18_tmp738, dict))
-            __xar_t18_tmp740_2 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739_2) else None)
-            __xar_t18_tmp741_2 = (
-                ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740_2 is None) else True)
-                if al_truthy(__xar_t18_tmp739_2)
+            __xar_t18_tmp758_2 = (isinstance(__xar_t18_tmp757, dict))
+            __xar_t18_tmp759_2 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758_2) else None)
+            __xar_t18_tmp760_2 = (
+                ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759_2 is None) else True)
+                if al_truthy(__xar_t18_tmp758_2)
                 else None
             )
-            __xar_t18_tmp742_2 = (
-                (al_equal(__xar_t18_tmp740_2, "GET") is True)
-                if al_truthy((__xar_t18_tmp741_2 if al_truthy(__xar_t18_tmp739_2) else None))
+            __xar_t18_tmp761_2 = (
+                (al_equal(__xar_t18_tmp759_2, "GET") is True)
+                if al_truthy((__xar_t18_tmp760_2 if al_truthy(__xar_t18_tmp758_2) else None))
                 else None
             )
-            __xar_t18_tmp743_2 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742_2) else None)
-            __xar_t18_tmp744_2 = (
-                ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743_2 is None) else True)
-                if al_truthy(__xar_t18_tmp742_2)
+            __xar_t18_tmp762_2 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761_2) else None)
+            __xar_t18_tmp763_2 = (
+                ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762_2 is None) else True)
+                if al_truthy(__xar_t18_tmp761_2)
                 else None
             )
-            if ((al_truthy(__xar_t18_tmp742_2) and al_truthy(__xar_t18_tmp744_2)) and
-                (al_equal(__xar_t18_tmp743_2, "/api/summary") is True)):
+            if ((al_truthy(__xar_t18_tmp761_2) and al_truthy(__xar_t18_tmp763_2)) and
+                (al_equal(__xar_t18_tmp762_2, "/api/summary") is True)):
                 ref = acr_observer__next_rpc_ref()
                 return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetSummaryJson(self(), ref))
             else:
-                __xar_t18_tmp739_3 = (isinstance(__xar_t18_tmp738, dict))
-                __xar_t18_tmp740_3 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739_3) else None)
-                __xar_t18_tmp741_3 = (
-                    ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740_3 is None) else True)
-                    if al_truthy(__xar_t18_tmp739_3)
+                __xar_t18_tmp758_3 = (isinstance(__xar_t18_tmp757, dict))
+                __xar_t18_tmp759_3 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758_3) else None)
+                __xar_t18_tmp760_3 = (
+                    ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759_3 is None) else True)
+                    if al_truthy(__xar_t18_tmp758_3)
                     else None
                 )
-                __xar_t18_tmp742_3 = (
-                    (al_equal(__xar_t18_tmp740_3, "GET") is True)
-                    if al_truthy((__xar_t18_tmp741_3 if al_truthy(__xar_t18_tmp739_3) else None))
+                __xar_t18_tmp761_3 = (
+                    (al_equal(__xar_t18_tmp759_3, "GET") is True)
+                    if al_truthy((__xar_t18_tmp760_3 if al_truthy(__xar_t18_tmp758_3) else None))
                     else None
                 )
-                __xar_t18_tmp743_3 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742_3) else None)
-                __xar_t18_tmp744_3 = (
-                    ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743_3 is None) else True)
-                    if al_truthy(__xar_t18_tmp742_3)
+                __xar_t18_tmp762_3 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761_3) else None)
+                __xar_t18_tmp763_3 = (
+                    ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762_3 is None) else True)
+                    if al_truthy(__xar_t18_tmp761_3)
                     else None
                 )
-                if ((al_truthy(__xar_t18_tmp742_3) and al_truthy(__xar_t18_tmp744_3)) and
-                    (al_equal(__xar_t18_tmp743_3, "/api/processes") is True)):
+                if ((al_truthy(__xar_t18_tmp761_3) and al_truthy(__xar_t18_tmp763_3)) and
+                    (al_equal(__xar_t18_tmp762_3, "/api/processes") is True)):
                     ref = acr_observer__next_rpc_ref()
                     return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetProcessesJson(self(), ref))
                 else:
-                    __xar_t18_tmp739_4 = (isinstance(__xar_t18_tmp738, dict))
-                    __xar_t18_tmp740_4 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739_4) else None)
-                    __xar_t18_tmp741_4 = (
-                        ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740_4 is None) else True)
-                        if al_truthy(__xar_t18_tmp739_4)
+                    __xar_t18_tmp758_4 = (isinstance(__xar_t18_tmp757, dict))
+                    __xar_t18_tmp759_4 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758_4) else None)
+                    __xar_t18_tmp760_4 = (
+                        ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759_4 is None) else True)
+                        if al_truthy(__xar_t18_tmp758_4)
                         else None
                     )
-                    __xar_t18_tmp742_4 = (
-                        (al_equal(__xar_t18_tmp740_4, "GET") is True)
-                        if al_truthy((__xar_t18_tmp741_4 if al_truthy(__xar_t18_tmp739_4) else None))
+                    __xar_t18_tmp761_4 = (
+                        (al_equal(__xar_t18_tmp759_4, "GET") is True)
+                        if al_truthy((__xar_t18_tmp760_4 if al_truthy(__xar_t18_tmp758_4) else None))
                         else None
                     )
-                    __xar_t18_tmp743_4 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742_4) else None)
-                    __xar_t18_tmp744_4 = (
-                        ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743_4 is None) else True)
-                        if al_truthy(__xar_t18_tmp742_4)
+                    __xar_t18_tmp762_4 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761_4) else None)
+                    __xar_t18_tmp763_4 = (
+                        ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762_4 is None) else True)
+                        if al_truthy(__xar_t18_tmp761_4)
                         else None
                     )
-                    if ((al_truthy(__xar_t18_tmp742_4) and al_truthy(__xar_t18_tmp744_4)) and
-                        (al_equal(__xar_t18_tmp743_4, "/api/tree") is True)):
+                    if ((al_truthy(__xar_t18_tmp761_4) and al_truthy(__xar_t18_tmp763_4)) and
+                        (al_equal(__xar_t18_tmp762_4, "/api/tree") is True)):
                         ref = acr_observer__next_rpc_ref()
                         return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetTreeJson(self(), ref))
                     else:
-                        __xar_t18_tmp739_5 = (isinstance(__xar_t18_tmp738, dict))
-                        __xar_t18_tmp740_5 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739_5) else None)
-                        __xar_t18_tmp741_5 = (
-                            ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740_5 is None) else True)
-                            if al_truthy(__xar_t18_tmp739_5)
+                        __xar_t18_tmp758_5 = (isinstance(__xar_t18_tmp757, dict))
+                        __xar_t18_tmp759_5 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758_5) else None)
+                        __xar_t18_tmp760_5 = (
+                            ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759_5 is None) else True)
+                            if al_truthy(__xar_t18_tmp758_5)
                             else None
                         )
-                        __xar_t18_tmp742_5 = (
-                            (al_equal(__xar_t18_tmp740_5, "GET") is True)
-                            if al_truthy((__xar_t18_tmp741_5 if al_truthy(__xar_t18_tmp739_5) else None))
+                        __xar_t18_tmp761_5 = (
+                            (al_equal(__xar_t18_tmp759_5, "GET") is True)
+                            if al_truthy((__xar_t18_tmp760_5 if al_truthy(__xar_t18_tmp758_5) else None))
                             else None
                         )
-                        __xar_t18_tmp743_5 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742_5) else None)
-                        __xar_t18_tmp744_5 = (
-                            ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743_5 is None) else True)
-                            if al_truthy(__xar_t18_tmp742_5)
+                        __xar_t18_tmp762_5 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761_5) else None)
+                        __xar_t18_tmp763_5 = (
+                            ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762_5 is None) else True)
+                            if al_truthy(__xar_t18_tmp761_5)
                             else None
                         )
-                        if ((al_truthy(__xar_t18_tmp742_5) and al_truthy(__xar_t18_tmp744_5)) and
-                            (al_equal(__xar_t18_tmp743_5, "/api/events") is True)):
+                        if ((al_truthy(__xar_t18_tmp761_5) and al_truthy(__xar_t18_tmp763_5)) and
+                            (al_equal(__xar_t18_tmp762_5, "/api/events") is True)):
                             ref = acr_observer__next_rpc_ref()
                             return acr_observer__http_json_rpc_resp(engine, ref, AcrObserver__ObsGetEventsJson(self(), ref))
                         else:
-                            __xar_t18_tmp739_6 = (isinstance(__xar_t18_tmp738, dict))
-                            __xar_t18_tmp740_6 = ((__xar_t18_tmp738).get(sym(":method")) if al_truthy(__xar_t18_tmp739_6) else None)
-                            __xar_t18_tmp741_6 = (
-                                ((sym(":method") in __xar_t18_tmp738) if (__xar_t18_tmp740_6 is None) else True)
-                                if al_truthy(__xar_t18_tmp739_6)
+                            __xar_t18_tmp758_6 = (isinstance(__xar_t18_tmp757, dict))
+                            __xar_t18_tmp759_6 = ((__xar_t18_tmp757).get(sym(":method")) if al_truthy(__xar_t18_tmp758_6) else None)
+                            __xar_t18_tmp760_6 = (
+                                ((sym(":method") in __xar_t18_tmp757) if (__xar_t18_tmp759_6 is None) else True)
+                                if al_truthy(__xar_t18_tmp758_6)
                                 else None
                             )
-                            __xar_t18_tmp742_6 = (
-                                (al_equal(__xar_t18_tmp740_6, "POST") is True)
-                                if al_truthy((__xar_t18_tmp741_6 if al_truthy(__xar_t18_tmp739_6) else None))
+                            __xar_t18_tmp761_6 = (
+                                (al_equal(__xar_t18_tmp759_6, "POST") is True)
+                                if al_truthy((__xar_t18_tmp760_6 if al_truthy(__xar_t18_tmp758_6) else None))
                                 else None
                             )
-                            __xar_t18_tmp743_6 = ((__xar_t18_tmp738).get(sym(":path")) if al_truthy(__xar_t18_tmp742_6) else None)
-                            __xar_t18_tmp744_6 = (
-                                ((sym(":path") in __xar_t18_tmp738) if (__xar_t18_tmp743_6 is None) else True)
-                                if al_truthy(__xar_t18_tmp742_6)
+                            __xar_t18_tmp762_6 = ((__xar_t18_tmp757).get(sym(":path")) if al_truthy(__xar_t18_tmp761_6) else None)
+                            __xar_t18_tmp763_6 = (
+                                ((sym(":path") in __xar_t18_tmp757) if (__xar_t18_tmp762_6 is None) else True)
+                                if al_truthy(__xar_t18_tmp761_6)
                                 else None
                             )
-                            __xar_t18_tmp745 = (
-                                (al_equal(__xar_t18_tmp743_6, "/api/kill") is True)
-                                if al_truthy((__xar_t18_tmp744_6 if al_truthy(__xar_t18_tmp742_6) else None))
+                            __xar_t18_tmp764 = (
+                                (al_equal(__xar_t18_tmp762_6, "/api/kill") is True)
+                                if al_truthy((__xar_t18_tmp763_6 if al_truthy(__xar_t18_tmp761_6) else None))
                                 else None
                             )
-                            __xar_t18_tmp746 = ((__xar_t18_tmp738).get(sym(":query")) if al_truthy(__xar_t18_tmp745) else None)
-                            __xar_t18_tmp747 = (
-                                ((sym(":query") in __xar_t18_tmp738) if (__xar_t18_tmp746 is None) else True)
-                                if al_truthy(__xar_t18_tmp745)
+                            __xar_t18_tmp765 = ((__xar_t18_tmp757).get(sym(":query")) if al_truthy(__xar_t18_tmp764) else None)
+                            __xar_t18_tmp766 = (
+                                ((sym(":query") in __xar_t18_tmp757) if (__xar_t18_tmp765 is None) else True)
+                                if al_truthy(__xar_t18_tmp764)
                                 else None
                             )
-                            if (al_truthy(__xar_t18_tmp745) and al_truthy(__xar_t18_tmp747)):
-                                query = __xar_t18_tmp746
+                            if (al_truthy(__xar_t18_tmp764) and al_truthy(__xar_t18_tmp766)):
+                                query = __xar_t18_tmp765
                                 return acr_observer__handle_http_kill(engine, opts, kill_token, query, acr_observer__req_header(req, "origin"), acr_observer__req_header(req, "x-observer-token"))
                             else:
                                 return acr_observer__http_json_resp(404, "{\"error\":\"not_found\"}")
@@ -2381,11 +2534,11 @@ def acr_observer__ws_handle_incoming(conn: ws.Wsconn, engine: Pid[AcrObserver__O
     elif al_eq(k, sym("text")):
         if (al_equal(ws.wsmessage_data(msg), "snapshot") or al_equal(ws.wsmessage_data(msg), "refresh")):
             ref = acr_observer__next_rpc_ref()
-            __xar_t18_tmp738 = acr_observer__rpc_json_opt(engine, ref, AcrObserver__ObsGetSnapshotJson(self(), ref), 1500)
-            if (__xar_t18_tmp738 is None):
+            __xar_t18_tmp757 = acr_observer__rpc_json_opt(engine, ref, AcrObserver__ObsGetSnapshotJson(self(), ref), 1500)
+            if (__xar_t18_tmp757 is None):
                 return None
             else:
-                snap = __xar_t18_tmp738
+                snap = __xar_t18_tmp757
                 return ws.acr_ws_send_text(conn, snap)
         else:
             return True
@@ -2414,25 +2567,25 @@ def acr_observer__ws_recv_loop(conn: ws.Wsconn, engine: Pid[AcrObserver__ObsCmd]
     if al_truthy(pusher_dead):
         return sym("pusher-dead")
     else:
-        __xar_t18_tmp738 = ws.acr_ws_recv_timeout(conn, 2000)
-        if (__xar_t18_tmp738 is None):
+        __xar_t18_tmp757 = ws.acr_ws_recv_timeout(conn, 2000)
+        if (__xar_t18_tmp757 is None):
             t0 = sys_time_ns()
             probe = ws.acr_ws_recv_timeout(conn, 60)
             dt_ms = al_div((sys_time_ns() - t0), 1000000)
-            __xar_t18_tmp738_2 = probe
-            if (__xar_t18_tmp738_2 is None):
+            __xar_t18_tmp757_2 = probe
+            if (__xar_t18_tmp757_2 is None):
                 if (dt_ms < 25):
                     return sym("eof")
                 else:
                     return acr_observer__ws_recv_loop(conn, engine, pusher)
             else:
-                pmsg = __xar_t18_tmp738_2
+                pmsg = __xar_t18_tmp757_2
                 if al_truthy(acr_observer__ws_handle_incoming(conn, engine, pmsg)):
                     return acr_observer__ws_recv_loop(conn, engine, pusher)
                 else:
                     return sym("done")
         else:
-            msg = __xar_t18_tmp738
+            msg = __xar_t18_tmp757
             if al_truthy(acr_observer__ws_handle_incoming(conn, engine, msg)):
                 return acr_observer__ws_recv_loop(conn, engine, pusher)
             else:
@@ -2446,11 +2599,11 @@ def acr_observer__query_engine_http_port(engine: Pid[AcrObserver__ObsCmd]) -> in
     if (not al_truthy(acr_observer__try_send_engine(engine, AcrObserver__ObsGetHttpPort(self(), ref)))):
         return -1
     else:
-        __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, 1500)
-        if (__xar_t18_tmp738 is None):
+        __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, 1500)
+        if (__xar_t18_tmp757 is None):
             return -1
         else:
-            rep = __xar_t18_tmp738
+            rep = __xar_t18_tmp757
             match rep:
                 case AcrObserver__ObsIdReply(_, p):
                     return p
@@ -2482,11 +2635,11 @@ def acr_observer__obs_ws_dispatch(engine: Pid[AcrObserver__ObsCmd], conn: ws.Wsc
         if (al_truthy(acr_observer__try_send_engine(engine, AcrObserver__ObsWsAttach(self(), aref, pusher))) and
             (not (acr_observer__await_obs_reply_opt(aref, 1500) is None))):
             sref = acr_observer__next_rpc_ref()
-            __xar_t18_tmp738 = acr_observer__rpc_json_opt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500)
-            if (__xar_t18_tmp738 is None):
+            __xar_t18_tmp757 = acr_observer__rpc_json_opt(engine, sref, AcrObserver__ObsGetSnapshotJson(self(), sref), 1500)
+            if (__xar_t18_tmp757 is None):
                 None
             else:
-                snap = __xar_t18_tmp738
+                snap = __xar_t18_tmp757
                 if al_truthy(ws.acr_ws_send_text(conn, snap)):
                     acr_observer__ws_recv_loop(conn, engine, pusher)
         acr_observer__try_send_engine(engine, AcrObserver__ObsWsDetach(pusher))
@@ -2521,11 +2674,11 @@ def acr_observer__observer_pid(o: AcrObserver__Observer) -> Pid[AcrObserver__Obs
     router = acr_observer__observer_router(o)
     ref = acr_observer__next_rpc_ref()
     send(router, AcrObserver__ObsGetEngine(self(), ref))
-    __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, 2000)
-    if (__xar_t18_tmp738 is None):
+    __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, 2000)
+    if (__xar_t18_tmp757 is None):
         return router
     else:
-        rep = __xar_t18_tmp738
+        rep = __xar_t18_tmp757
         match rep:
             case AcrObserver__ObsEngineReply(_, e):
                 return e
@@ -2540,11 +2693,11 @@ def acr_observer__stop_router(router: Pid[AcrObserver__ObsCmd]) -> bool:
     if (not al_truthy(acr_observer__try_send_engine(router, AcrObserver__ObsRouterStop(self(), ref)))):
         return None
     else:
-        __xar_t18_tmp738 = acr_observer__await_obs_reply_opt(ref, 6000)
-        if (__xar_t18_tmp738 is None):
+        __xar_t18_tmp757 = acr_observer__await_obs_reply_opt(ref, 6000)
+        if (__xar_t18_tmp757 is None):
             return None
         else:
-            rep = __xar_t18_tmp738
+            rep = __xar_t18_tmp757
             match rep:
                 case AcrObserver__ObsAck(_, ok):
                     return ok
@@ -2581,8 +2734,8 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
                 else None
             )
             wport = (
-                lambda __xar_t18_tmp738:
-                    (0 if (__xar_t18_tmp738 is None) else (lambda w: ws.acr_ws_port(w))(__xar_t18_tmp738))
+                lambda __xar_t18_tmp757:
+                    (0 if (__xar_t18_tmp757 is None) else (lambda w: ws.acr_ws_port(w))(__xar_t18_tmp757))
             )(ws_srv)
             html_body = acr_observer__render_dashboard_html(opts, wport, active_token)
             http_srv = http.acr_http_start(
@@ -2590,21 +2743,21 @@ def acr_observer__observer_start_opts_with_token(port: int, opts: AcrObserver__O
                 (lambda req: acr_observer__obs_http_dispatch(router, opts, active_token, html_body, req)),
                 (lambda hopts: hopts)({sym(":read-timeout-ms"): acr_observer__obsopts_read_timeout_ms(opts)})
             )
-            __xar_t18_tmp738 = http_srv
-            if (__xar_t18_tmp738 is None):
+            __xar_t18_tmp757 = http_srv
+            if (__xar_t18_tmp757 is None):
                 sref = acr_observer__next_rpc_ref()
-                __xar_t18_tmp738_2 = ws_srv
-                if (__xar_t18_tmp738_2 is None):
+                __xar_t18_tmp757_2 = ws_srv
+                if (__xar_t18_tmp757_2 is None):
                     None
                 else:
-                    w = __xar_t18_tmp738_2
+                    w = __xar_t18_tmp757_2
                     ws.acr_ws_stop(w)
                 acr_observer__try_send_engine(router, AcrObserver__ObsShutdown(me, sref))
                 acr_observer__await_obs_reply_opt(sref, 1500)
                 acr_observer__stop_router(router)
                 return None
             else:
-                srv = __xar_t18_tmp738
+                srv = __xar_t18_tmp757
                 bound_port = http.acr_http_port(srv)
                 pref = acr_observer__next_rpc_ref()
                 send(router, AcrObserver__ObsSetHttpPort(me, pref, bound_port))
@@ -2637,11 +2790,11 @@ def acr_observer__observer_stop(o: AcrObserver__Observer) -> bool:
     router = acr_observer__observer_router(o)
     sref = acr_observer__next_rpc_ref()
     http.acr_http_stop(acr_observer__observer_http_srv(o))
-    __xar_t18_tmp738 = ws_srv
-    if (__xar_t18_tmp738 is None):
+    __xar_t18_tmp757 = ws_srv
+    if (__xar_t18_tmp757 is None):
         None
     else:
-        w = __xar_t18_tmp738
+        w = __xar_t18_tmp757
         ws.acr_ws_stop(w)
     acr_observer__try_send_engine(router, AcrObserver__ObsShutdown(me, sref))
     acr_observer__await_obs_reply_opt(sref, 1500)
@@ -2666,17 +2819,20 @@ def acr_observer__obs_call(engine, command, args, reply, fallback):
 # Returns the assigned stable integer process ID.
 # !caps: (!io !actors)
 def acr_observer__observer_register[M](o: AcrObserver__Observer, target: Pid[M], name: str, role: str, tags: list[str]) -> int:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsreg, acr_observer__as_target_pid(target)(name, role, tags), acr_observer__obsidreply, 0)
+    router = acr_observer__observer_router(o)
+    key = str(target)
+    proxy = acr_observer__spawn_target_proxy(target, router, key)
+    return acr_observer__obs_call(router, acr_observer__obsreg, key(proxy, name, role, tags), acr_observer__obsidreply, 0)
 
 # Remove actor target from the observer registry and log an unregister event.
 # !caps: (!io !actors)
 def acr_observer__observer_unregister[M](o: AcrObserver__Observer, target: Pid[M]) -> bool:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsunreg, acr_observer__as_target_pid(target)(), acr_observer__obsack, None)
+    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsunreg, str(target)(), acr_observer__obsack, None)
 
 # Record message count delta and optional latency sample (microseconds) for target actor.
 # !caps: (!io !actors)
 def acr_observer__observer_record_metric[M](o: AcrObserver__Observer, target: Pid[M], msg_delta: int, latency_us: int) -> bool:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsmetric, acr_observer__as_target_pid(target)(msg_delta, latency_us), acr_observer__obsack, None)
+    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsmetric, str(target)(msg_delta, latency_us), acr_observer__obsack, None)
 
 # Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
 # !caps: (!io !actors)
@@ -2691,7 +2847,7 @@ def acr_observer__observer_processes(o: AcrObserver__Observer) -> list[AcrObserv
 # Return the tracked ObsProcess record for target actor, or nil if not registered.
 # !caps: (!io !actors)
 def acr_observer__observer_process_info[M](o: AcrObserver__Observer, target: Pid[M]) -> AcrObserver__ObsProcess | None:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsgetprocessinfo, acr_observer__as_target_pid(target)(), acr_observer__obsprocinforeply, None)
+    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsgetprocessinfo, str(target)(), acr_observer__obsprocinforeply, None)
 
 # Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
 # !caps: (!io !actors)
@@ -2707,12 +2863,15 @@ def acr_observer__observer_internals(o: AcrObserver__Observer) -> AcrObserver__O
 # Returns the assigned supervisor ID.
 # !caps: (!io !actors)
 def acr_observer__observer_register_supervisor[M](o: AcrObserver__Observer, sup_pid: Pid[M], name: str, strategy: str, parent_id: int, children: list[int], restarts: int, health: str) -> int:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsregsup, acr_observer__as_target_pid(sup_pid)(name, strategy, parent_id, children, restarts, health), acr_observer__obsidreply, 0)
+    router = acr_observer__observer_router(o)
+    key = str(sup_pid)
+    proxy = acr_observer__spawn_target_proxy(sup_pid, router, key)
+    return acr_observer__obs_call(router, acr_observer__obsregsup, key(proxy, name, strategy, parent_id, children, restarts, health), acr_observer__obsidreply, 0)
 
 # Remove supervisor node sup-pid from the observer topology registry.
 # !caps: (!io !actors)
 def acr_observer__observer_unregister_supervisor[M](o: AcrObserver__Observer, sup_pid: Pid[M]) -> bool:
-    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsunregsup, acr_observer__as_target_pid(sup_pid)(), acr_observer__obsack, None)
+    return acr_observer__obs_call(acr_observer__observer_router(o), acr_observer__obsunregsup, str(sup_pid)(), acr_observer__obsack, None)
 
 # Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
 # !caps: (!io !actors)

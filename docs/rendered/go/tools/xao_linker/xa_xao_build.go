@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 136 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 51 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -701,11 +701,244 @@ func xalRefModEntriesLoop(ks XalStrlist, modMap map[string]string, acc XalStrlis
 	}
 }
 
-// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, skipping provably no-op units) and enqueue parallel 'mexp' jobs for misses.
+// Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
+// local
+func xalFirstSlash(s string, i int64, n int64) int64 {
+	if (i >= n) {
+		return -1
+	} else if (alAt(s, i) == 47) {
+		return i
+	} else {
+		return xalFirstSlash(s, alWrap((i + 1)), n)
+	}
+}
+
+// Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
+// local
+func xalPreAddMacName(nm string, acc XalStrset) XalStrset {
+	low := stringDowncase(nm)
+	n := alLen(low)
+	a1 := alPut(acc, low, true)
+	sf := xalFirstSlash(low, 0, n)
+	a2 := func() any { if ((sf > 0) && (alWrap((sf + 1)) < n)) { return alPut(a1, alSub(low, alWrap((sf + 1)), n), true) }; return a1 }()
+	sl := xalXifLastSlash(low, 0, n, -1)
+	if ((sl > 0) && (alWrap((sl + 1)) < n) && (!(sl == sf))) {
+		return alNarrow[XalStrset](alPut(a2, alSub(low, alWrap((sl + 1)), n), true))
+	} else {
+		return a2
+	}
+}
+
+// Insert all exported macro names of one module `mnm` into `acc` (both `mnm/mac` and bare `mac`).
+// local
+func xalPreAddModMacs(mnm string, macs any, acc XalStrset) XalStrset {
+	if (!pairp(macs)) {
+		return acc
+	} else {
+		m := alHead(macs)
+		return xalPreAddModMacs(
+			mnm,
+			alTail(macs),
+			func() any { if stringp(m) { return xalPreAddMacName(alCat(mnm, "/", m), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect all exported macro names from `(xao-pre-mods (...))` entries into `acc`.
+// local
+func xalPreCollectModsMacs(ms any, acc XalStrset) XalStrset {
+	if (!pairp(ms)) {
+		return acc
+	} else {
+		e := alHead(ms)
+		mnm := func() any { if (pairp(e) && stringp(alHead(e))) { return stringDowncase(alHead(e)) }; return "" }()
+		macs := func() any { if (pairp(e) && (xalListLen(e) >= 5)) { return nth(4, e) }; return nil }()
+		return xalPreCollectModsMacs(
+			alTail(ms),
+			func() any { if ((alLen(mnm) > 0) && pairp(macs)) { return xalPreAddModMacs(mnm, macs, acc) }; return acc }(),
+		)
+	}
+}
+
+// Scan parsed prelude forms to build a header-only prelude `(xao-pre-types + xao-pre-mods)` and the complete set of
+// prelude macro names (qualified and bare); fails closed returning nil on `xao-pre-alias`, non-`__xam_` helper defs,
+// or any unrecognized prelude form.
+// local
+func xalPreHdrScan(items any, hdrRev any, mnames XalStrset, hasItems bool) any {
+	if (items == nil) {
+		if (alTruthy(hasItems) && (!(hdrRev == nil))) {
+			return []any{xalFormatSexpLines(reverse(hdrRev), nil), mnames}
+		} else {
+			return nil
+		}
+	} else {
+		it := alHead(items)
+		if (pairp(it) && symbolp(alHead(it))) {
+			tag := stringDowncase(alStr(alHead(it)))
+			if (alEqual(tag, "xao-pre-types") && pairp(alTail(it)) && (alTail(alTail(it)) == nil)) {
+				return xalPreHdrScan(alTail(items), alCons(it, hdrRev), mnames, hasItems)
+			} else if (alEqual(tag, "xao-pre-mods") && pairp(alTail(it)) && (alTail(alTail(it)) == nil)) {
+				return xalPreHdrScan(
+					alTail(items),
+					alCons(it, hdrRev),
+					xalPreCollectModsMacs(alHead(alTail(it)), mnames),
+					hasItems,
+				)
+			} else if (alEqual(tag, "xao-pre-item") &&
+				pairp(alTail(it)) &&
+				pairp(alTail(alTail(it))) &&
+				(alTail(alTail(alTail(it))) == nil)) {
+				fm := nth(2, it)
+				if (pairp(fm) && symbolp(alHead(fm)) && pairp(alTail(fm)) && symbolp(nth(1, fm))) {
+					ft := stringDowncase(alStr(alHead(fm)))
+					fn := stringDowncase(alStr(nth(1, fm)))
+					if alEqual(ft, "defmacro") {
+						return xalPreHdrScan(alTail(items), hdrRev, xalPreAddMacName(fn, mnames), true)
+					} else if ((alEqual(ft, "def") || alEqual(ft, "def-") || alEqual(ft, "defun")) &&
+						(alLen(fn) >= 6) &&
+						alTruthy(stringEqAt(fn, 0, "__xam_"))) {
+						return xalPreHdrScan(alTail(items), hdrRev, mnames, true)
+					} else {
+						return nil
+					}
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Build `#(hdr-pre-txt mnames)` for macro-free unit fast-path expansion, or nil to stay on the full prelude.
+// local
+// !caps: !try
+func xalPreHdrInfo(preTxt string) any {
+	pr := xalDupParse(preTxt)
+	if alTruthy(alHead(pr)) {
+		return xalPreHdrScan(alTail(pr), nil, map[any]any{}, nil)
+	} else {
+		return nil
+	}
+}
+
+// Return true when `tok` (or its suffix after its first or last `/`) matches a prelude macro name in `mnames`.
+// local
+func xalTokHitsMacP(tok string, tl int64, mnames XalStrset) bool {
+	if alHas(mnames, tok) {
+		return true
+	} else {
+		sf := xalFirstSlash(tok, 0, tl)
+		if (sf <= 0) {
+			return nil
+		} else {
+			return (((alWrap((sf + 1)) < tl) && alHas(mnames, alSub(tok, alWrap((sf + 1)), tl))) ||
+				alTruthy(func() any {
+					sl := xalXifLastSlash(tok, 0, tl, -1)
+					return ((sl > sf) && (alWrap((sl + 1)) < tl) && alHas(mnames, alSub(tok, alWrap((sl + 1)), tl)))
+				}()))
+		}
+	}
+}
+
+// Fail-closed lexical scan testing whether a unit may invoke any prelude macro in `mnames` in head position `(<mac> ...)`
+// (or in any position if the unit uses `(->> ...)` or `(progn ...)`), or contains `defmacro`, `macroexpand`,
+// `load`/`include`/`require`, `__xam_*`, `|...|`, `#|`, `\`, or control bytes. Non-head tokens like return-type `->`
+// never trigger false positives unless `(->> ...)` or `(progn ...)` also appears.
+// local
+func xalUnitUsesPreMacrosLoop(s string, i int64, n int64, mnames XalStrset, afterLp bool, hasThr bool, anyHit bool) bool {
+	if (i >= n) {
+		return (alTruthy(hasThr) && alTruthy(anyHit))
+	} else {
+		c := alAt(s, i)
+		if ((c == 32) || (c == 10) || (c == 9) || (c == 13)) {
+			return xalUnitUsesPreMacrosLoop(s, bytesSkipWs(s, alWrap((i + 1))), n, mnames, afterLp, hasThr, anyHit)
+		} else if (c < 32) {
+			return true
+		} else if (c == 59) {
+			return xalUnitUsesPreMacrosLoop(
+				s,
+				xalMacSkipCmt(s, alWrap((i + 1)), n),
+				n,
+				mnames,
+				afterLp,
+				hasThr,
+				anyHit,
+			)
+		} else if (c == 34) {
+			return xalUnitUsesPreMacrosLoop(
+				s,
+				xalMacSkipStr(s, alWrap((i + 1)), n),
+				n,
+				mnames,
+				nil,
+				hasThr,
+				anyHit,
+			)
+		} else if ((c == 35) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 124)) {
+			return true
+		} else if ((c == 124) || (c == 92)) {
+			return true
+		} else if ((c == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) {
+			return xalUnitUsesPreMacrosLoop(s, alWrap((i + 2)), n, mnames, nil, hasThr, anyHit)
+		} else if (c == 40) {
+			return xalUnitUsesPreMacrosLoop(s, alWrap((i + 1)), n, mnames, true, hasThr, anyHit)
+		} else if alTruthy(xalPrescanDelimP(c)) {
+			return xalUnitUsesPreMacrosLoop(s, alWrap((i + 1)), n, mnames, nil, hasThr, anyHit)
+		} else {
+			e := xalPrescanAtomEnd(s, i, n)
+			if ((e < n) &&
+				((alAt(s, e) == 124) ||
+					(alAt(s, e) == 92) ||
+					((alAt(s, e) < 32) && (!((alAt(s, e) == 9) || (alAt(s, e) == 10) || (alAt(s, e) == 13)))))) {
+				return true
+			} else {
+				tok := stringDowncase(alSub(s, i, e))
+				tl := alLen(tok)
+				mhit := xalTokHitsMacP(tok, tl, mnames)
+				if (alEqual(tok, "defmacro") || alEqual(tok, "macroexpand")) {
+					return true
+				} else if (alTruthy(afterLp) &&
+					(alEqual(tok, "load") || alEqual(tok, "include") || alEqual(tok, "require"))) {
+					return true
+				} else if ((tl >= 6) && alTruthy(stringEqAt(tok, 0, "__xam_"))) {
+					return true
+				} else if (alTruthy(mhit) && (alTruthy(afterLp) || alTruthy(hasThr))) {
+					return true
+				} else if (alTruthy(afterLp) && (alEqual(tok, "->>") || alEqual(tok, "progn"))) {
+					if alTruthy(anyHit) {
+						return true
+					} else {
+						return xalUnitUsesPreMacrosLoop(s, e, n, mnames, nil, true, nil)
+					}
+				} else {
+					return xalUnitUsesPreMacrosLoop(s, e, n, mnames, nil, hasThr, alOr(anyHit, func() any { return mhit }))
+				}
+			}
+		}
+	}
+}
+
+// Return true if `src` may reference any macro in `mnames` (nil `mnames` forces conservative true).
+// local
+func xalUnitUsesPreMacrosP(src any, mnames any) bool {
+	if ((mnames == nil) || (src == nil)) {
+		return true
+	} else {
+		n := alLen(src)
+		return xalUnitUsesPreMacrosLoop(src, xalSkipShebang(src, n), n, mnames, nil, nil, nil)
+	}
+}
+
+// Probe HMAC-authenticated .xme expanded units (keyed narrowly on imported module sigs + macro items, using the
+// header-only prelude `hdr-ctx` for provably macro-free units to avoid JIT-compiling unused prelude macros) and enqueue parallel 'mexp' jobs for misses.
 // !caps: (!fs-ro !try)
-func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, pmset any, prePath string, preSha string, preParts []any, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any) (any, any) {
+func xalXmeCollectLoopEx(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, pmset any, prePath string, preSha string, preParts []any, hdrCtx any, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any, needHdr bool) (any, any, any) {
 	if (fstats == nil) {
-		return reverse(jobsRev), reverse(entriesRev)
+		return reverse(jobsRev), reverse(entriesRev), needHdr
 	} else {
 		fs := alHead(fstats)
 		idx := alAt(fs, 0)
@@ -715,7 +948,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 		srcSha := alHead(srcShas)
 		src := alHead(srcs)
 		if (!(alTruthy(xalUnitNeedsMexpP(src, pmset)))) {
-			return xalXmeCollectLoop(
+			return xalXmeCollectLoopEx(
 				alTail(fstats),
 				alTail(srcShas),
 				alTail(srcs),
@@ -723,6 +956,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				prePath,
 				preSha,
 				preParts,
+				hdrCtx,
 				compKey,
 				cacheDir,
 				compilerBin,
@@ -730,10 +964,15 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				queued,
 				jobsRev,
 				alCons(alCons(nil, fs), entriesRev),
+				needHdr,
 			)
 		} else {
 			uTypesSha, uModsSha := xalUnitNarrowPreShas(src, preParts)
-			xp := xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, alAt(preParts, 3), uModsSha)
+			useHdr := ((!(hdrCtx == nil)) && (!(alTruthy(xalUnitUsesPreMacrosP(src, alAt(hdrCtx, 2))))))
+			effMacSha := func() any { if alTruthy(useHdr) { return "nomac" }; return alAt(preParts, 3) }()
+			effPrePath := func() any { if alTruthy(useHdr) { return alAt(hdrCtx, 0) }; return prePath }()
+			effPreSha := func() any { if alTruthy(useHdr) { return alAt(hdrCtx, 1) }; return preSha }()
+			xp := xalXmePathNarrow(cacheDir, compKey, idx, srcSha, uTypesSha, effMacSha, uModsSha)
 			need := ((!(alHas(queued, xp))) && (!(alTruthy(xalAuthenticP(secret, xp)))))
 			queued2 := func() any { if alTruthy(need) { return alPut(queued, xp, true) }; return queued }()
 			jobs2 := func() any {
@@ -742,8 +981,8 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 						alSym("mexp"),
 						compilerBin,
 						p,
-						prePath,
-						[]any{cacheDir, idx, h16, srcSha, preSha, compKey},
+						effPrePath,
+						[]any{cacheDir, idx, h16, srcSha, effPreSha, compKey},
 						xp,
 						sz,
 						secret,
@@ -752,7 +991,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 					return jobsRev
 				}
 			}()
-			return xalXmeCollectLoop(
+			return xalXmeCollectLoopEx(
 				alTail(fstats),
 				alTail(srcShas),
 				alTail(srcs),
@@ -760,6 +999,7 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				prePath,
 				preSha,
 				preParts,
+				hdrCtx,
 				compKey,
 				cacheDir,
 				compilerBin,
@@ -767,9 +1007,34 @@ func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, p
 				queued2,
 				jobs2,
 				alCons(alCons(true, xp), entriesRev),
+				alOr(needHdr, func() any { return alAnd(need, func() any { return useHdr }) }),
 			)
 		}
 	}
+}
+
+// Probe HMAC-authenticated .xme expanded units (compatibility wrapper without header-only prelude fast path).
+// !caps: (!fs-ro !try)
+func xalXmeCollectLoop(fstats XalVeclist, srcShas XalStrlist, srcs XalStrlist, pmset any, prePath string, preSha string, preParts []any, compKey string, cacheDir string, compilerBin string, secret string, queued XalStrset, jobsRev XalVeclist, entriesRev []any) (any, any) {
+	jobs, entries, _ := xalXmeCollectLoopEx(
+	fstats,
+	srcShas,
+	srcs,
+	pmset,
+	prePath,
+	preSha,
+	preParts,
+	nil,
+	compKey,
+	cacheDir,
+	compilerBin,
+	secret,
+	queued,
+	jobsRev,
+	entriesRev,
+	nil,
+)
+	return jobs, entries
 }
 
 // Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
@@ -2150,7 +2415,18 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 		} else {
 			pmset := xalPreludeMacroNames(preTxt)
 			preParts := xalSplitPrelude(preTxt, preSha)
-			jobs, entries := xalXmeCollectLoop(
+			hinfo := xalPreHdrInfo(preTxt)
+			hdrCtx := func() any {
+				if (hinfo == nil) {
+					return nil
+				} else {
+					htxt := alAt(hinfo, 0)
+					hsha := xalSha256MultiHex([]any{compKey, "xmac2", htxt})
+					hpath := xalPathJoin(cacheDir, alCat("xmp_", hsha, ".xmp"))
+					return []any{hpath, hsha, alAt(hinfo, 1), htxt}
+				}
+			}()
+			jobs, entries, needHdr := xalXmeCollectLoopEx(
 	fstats,
 	srcShas,
 	srcs,
@@ -2158,6 +2434,7 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 	prePath,
 	preSha,
 	preParts,
+	hdrCtx,
 	compKey,
 	cacheDir,
 	compilerBin,
@@ -2165,16 +2442,42 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrlist, fstats XalVe
 	map[any]any{},
 	nil,
 	nil,
+	nil,
 )
-			jerr := xalRunCompileJobs(jobs, nw)
-			if alTruthy(jerr) {
-				return nil, nil, "", map[any]any{}, map[any]any{}, jerr
-			} else {
-				effPaths, effFstats, xmeM, xmeI, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil, map[any]any{}, map[any]any{})
-				if alTruthy(lerr) {
-					return nil, nil, "", map[any]any{}, map[any]any{}, lerr
+			hres := func() any {
+				if (alTruthy(needHdr) && (!(hdrCtx == nil))) {
+					hpath := alAt(hdrCtx, 0)
+					htxt := alAt(hdrCtx, 3)
+					exH := xalReadAuthentic(secret, hpath)
+					if ((!(exH == nil)) && alEqual(exH, htxt)) {
+						return []any{alSym("ok"), true}
+					} else {
+						return xaTry(
+							func() any {
+								return xalAtomicWriteAuthTs(secret, htxt, hpath, 420, "xmh", ts)
+							},
+						)
+					}
 				} else {
-					return effPaths, effFstats, preTxt, xmeM, xmeI, nil
+					return []any{alSym("ok"), true}
+				}
+			}()
+			if ((!(alEq(alAt(hres, 0), alSym("ok")))) || (!(alTruthy(alAt(hres, 1))))) {
+				if alTruthy(hdrCtx) {
+					xalCleanupAtomicTmps(alAt(hdrCtx, 0), "xmh", ts)
+				}
+				return nil, nil, "", map[any]any{}, map[any]any{}, "Failed writing header-only macro prelude cache"
+			} else {
+				jerr := xalRunCompileJobs(jobs, nw)
+				if alTruthy(jerr) {
+					return nil, nil, "", map[any]any{}, map[any]any{}, jerr
+				} else {
+					effPaths, effFstats, xmeM, xmeI, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil, map[any]any{}, map[any]any{})
+					if alTruthy(lerr) {
+						return nil, nil, "", map[any]any{}, map[any]any{}, lerr
+					} else {
+						return effPaths, effFstats, preTxt, xmeM, xmeI, nil
+					}
 				}
 			}
 		}

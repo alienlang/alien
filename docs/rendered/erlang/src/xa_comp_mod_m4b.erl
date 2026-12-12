@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 197 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 201 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_qs_min_cells/0, xa_qs_prefault_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_in_p/2, xa_qs_ins_has_p/2, xa_qs_rewrite_ir/3, xa_qs_word_bytes/1, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_set/2, xa_qs_eager_quos/3, xa_qs_src_items/2, xa_qs_data/6, xa_qs_fix_field_ir/4, xa_qs_routines_ir/0, xa_qs_fix_ir/1, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_static_rt_roots_compact/1, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_exports_all_zero_p/1, xa_air_m4b_exports_has_repl_step_p/1, xa_air_m4b_tramp_mask_from_kept/4, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop_ex/17, xa_air_m4b_par_fused_chunk_loop/16, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_one/3, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_f64_clean/2, xa_air_m4b_rmv_any_p/1, xa_air_m4b_any_raw_mv_p/1, xa_air_m4b_o1_has_rmv_p/1, xa_air_m4b_o1_unbox_rmv_fns_allow/3, xa_air_m4b_o1_unbox_rmv_fns/2, xa_air_m4b_o1_inline_plan/1, xa_air_m4b_o1_leaf_cands/5, xa_air_m4b_name_set/2, xa_air_m4b_f64_clean_changed/4, xa_air_m4b_filter_defs/3, xa_air_m4b_o1_par_prep/7, xa_air_m4b_o1_chunk_opt/3]).
 
@@ -10,27 +10,70 @@ xa_qs_min_cells() ->
 xa_qs_prefault_p(Ncells) ->
     (Ncells >= 65536).
 
+%% Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
+%% cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
+% local
+% -spec xa_qs_cells_walk(any(), any(), integer()) -> integer().
+xa_qs_cells_walk(X, Stk, N) ->
+    case (is_list(X) andalso X =/= []) of
+        true -> Hd = al_car(X),
+        Tl = al_cdr(X),
+        case al_truthy(xa_qs_marker_p(Hd)) of
+            true -> -1;
+            false -> case (is_list(Hd) andalso Hd =/= []) of
+                true -> case (is_list(Tl) andalso Tl =/= []) of
+                    true -> xa_qs_cells_walk(Hd, al_cons(Tl, Stk), al_wrap((N + 1)));
+                    false -> case ((Tl =:= nil orelse Tl =:= []) orelse
+                        is_number(Tl) orelse
+                        is_float(Tl) orelse
+                        is_list(Tl) orelse
+                        is_atom(Tl)) of
+                        true -> xa_qs_cells_walk(Hd, Stk, al_wrap((N + 1)));
+                        false -> -1
+                    end
+                end;
+                false -> case ((Hd =:= nil orelse Hd =:= []) orelse
+                    is_number(Hd) orelse
+                    is_float(Hd) orelse
+                    is_list(Hd) orelse
+                    is_atom(Hd)) of
+                    true -> case (is_list(Tl) andalso Tl =/= []) of
+                        true -> xa_qs_cells_walk(Tl, Stk, al_wrap((N + 1)));
+                        false -> case ((Tl =:= nil orelse Tl =:= []) orelse
+                            is_number(Tl) orelse
+                            is_float(Tl) orelse
+                            is_list(Tl) orelse
+                            is_atom(Tl)) of
+                            true -> case (Stk =:= nil orelse Stk =:= []) of
+                                true -> al_wrap((N + 1));
+                                false -> xa_qs_cells_walk(al_car(Stk), al_cdr(Stk), al_wrap((N + 1)))
+                            end;
+                            false -> -1
+                        end
+                    end;
+                    false -> -1
+                end
+            end
+        end;
+        false -> case ((X =:= nil orelse X =:= []) orelse
+            is_number(X) orelse
+            is_float(X) orelse
+            is_list(X) orelse
+            is_atom(X)) of
+            true -> case (Stk =:= nil orelse Stk =:= []) of
+                true -> N;
+                false -> xa_qs_cells_walk(al_car(Stk), al_cdr(Stk), N)
+            end;
+            false -> -1
+        end
+    end.
+
 %% Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 %% numbers, strings, symbols); -1 at the first vector or map literal or other value.
 xa_qs_cells_loop(Stk, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> N;
-        false ->
-            X = al_car(Stk),
-            Rem = al_cdr(Stk),
-            case (X =:= nil orelse X =:= []) of
-                true -> xa_qs_cells_loop(Rem, N);
-                false -> case (is_list(X) andalso X =/= []) of
-                    true -> case al_truthy(xa_qs_marker_p(al_car(X))) of
-                        true -> -1;
-                        false -> xa_qs_cells_loop([al_car(X) | al_cons(al_cdr(X), Rem)], al_wrap((N + 1)))
-                    end;
-                    false -> case (is_number(X) orelse is_float(X) orelse is_list(X) orelse is_atom(X)) of
-                        true -> xa_qs_cells_loop(Rem, N);
-                        false -> -1
-                    end
-                end
-            end
+        false -> xa_qs_cells_walk(al_car(Stk), al_cdr(Stk), N)
     end.
 
 %% True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
@@ -1270,7 +1313,11 @@ xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target,
                     IrList = al_nth(0, Payload),
                     NewMod = al_nth(1, Payload),
                     Opt0 = xa_peephole_o2(IrList),
-                    Qsl = xa_qs_new_lbls(xa_cmod_xcmquos(NewMod), xa_cmod_xcmquos(Mod), NewMod, nil),
+                    Nq = xa_cmod_xcmquos(NewMod),
+                    Qsl = case (Nq =:= xa_cmod_xcmquos(Mod)) of
+                        true -> nil;
+                        false -> xa_qs_new_lbls(Nq, xa_cmod_xcmquos(Mod), NewMod, nil)
+                    end,
                     Opt = case (Qsl =:= nil orelse Qsl =:= []) of
                         true -> Opt0;
                         false -> xa_qs_rewrite_ir(Opt0, Qsl, nil)
@@ -1292,14 +1339,109 @@ xa_air_m4b_par_fused_be_loop(Lfuncs, FnLblMap, DataMap, Mod, Sst, Sdefs, Target,
             end
     end.
 
+%% Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true), skipping dead
+%% runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
+% local
+xa_air_m4b_par_fused_stream_jit_loop(Hfuncs, DataKinds, FnLblMap, DataMap, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, BcloSeen, BcloAcc, RtAcc, Pctx, KdCtx) ->
+    case (Hfuncs =:= nil orelse Hfuncs =:= []) of
+        true -> [Mod, Sst, Sdefs, true, BcloSeen, BcloAcc, RtAcc];
+        false ->
+            It = al_car(Hfuncs),
+            Afn3 = case (al_car(It) =:= 'ptw-l') of
+                true ->
+                    xa_air_opt_l_fn_post(
+                        case (KdCtx =:= nil orelse KdCtx =:= []) of
+                            true -> al_cdr(It);
+                            false -> xa_air_opt_kd_apply_one(al_cdr(It), KdCtx)
+                        end
+                    );
+                false ->
+                    L0 = xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(It, DataKinds), DataKinds),
+                    xa_air_opt_l_fn(
+                        case (KdCtx =:= nil orelse KdCtx =:= []) of
+                            true -> L0;
+                            false -> xa_air_opt_kd_apply_one(L0, KdCtx)
+                        end
+                    )
+            end,
+            Afn4 = case (Pctx =:= nil orelse Pctx =:= []) of
+                true -> Afn3;
+                false -> xa_air_attach_prof_fid_one(Afn3, al_car(Pctx), al_cdr(Pctx))
+            end,
+            Res = xa_be_x64_compile_fn_with_facts_nhr(
+                Afn4,
+                FnLblMap,
+                DataMap,
+                Mod,
+                nil,
+                nil,
+                Target,
+                nil,
+                PtwNogc,
+                NhrCtx
+            ),
+            case al_truthy(xa_air_err_p(Res)) of
+                true -> error(al_cdr(Res));
+                false ->
+                    Payload = al_cdr(Res),
+                    IrList = al_nth(0, Payload),
+                    NewMod = al_nth(1, Payload),
+                    Opt0 = xa_peephole_o2(IrList),
+                    Nq = xa_cmod_xcmquos(NewMod),
+                    Qsl = case (Nq =:= xa_cmod_xcmquos(Mod)) of
+                        true -> nil;
+                        false -> xa_qs_new_lbls(Nq, xa_cmod_xcmquos(Mod), NewMod, nil)
+                    end,
+                    Opt = case (Qsl =:= nil orelse Qsl =:= []) of
+                        true -> Opt0;
+                        false -> xa_qs_rewrite_ir(Opt0, Qsl, nil)
+                    end,
+                    Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
+                    xa_air_m4b_par_fused_stream_jit_loop(
+                        al_cdr(Hfuncs),
+                        DataKinds,
+                        FnLblMap,
+                        DataMap,
+                        xa_par_reset_code(NewMod),
+                        al_car(Streamed),
+                        al_cdr(Streamed),
+                        Target,
+                        PtwNogc,
+                        NhrCtx,
+                        BcloSeen,
+                        BcloAcc,
+                        RtAcc,
+                        Pctx,
+                        KdCtx
+                    )
+            end
+    end.
+
 %% Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
 %% codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
 % local
 xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, Mod, Sst, Sdefs, Target, PtwNogc, NhrCtx, JitP, BcloSeen, BcloAcc, RtSeen, RtAcc, Pctx, KdCtx) ->
     case (Hfuncs =:= nil orelse Hfuncs =:= []) of
         true -> [Mod, Sst, Sdefs, JitP, BcloSeen, BcloAcc, RtAcc];
-        false ->
-            It = al_car(Hfuncs),
+        false -> case al_truthy(JitP) of
+            true -> xa_air_m4b_par_fused_stream_jit_loop(
+                Hfuncs,
+                DataKinds,
+                FnLblMap,
+                DataMap,
+                Mod,
+                Sst,
+                Sdefs,
+                Target,
+                PtwNogc,
+                NhrCtx,
+                BcloSeen,
+                BcloAcc,
+                RtAcc,
+                Pctx,
+                KdCtx
+            );
+            false -> It = al_car(Hfuncs),
             Afn3 = case (al_car(It) =:= 'ptw-l') of
                 true -> xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(al_cdr(It), KdCtx));
                 false ->
@@ -1316,27 +1458,17 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
             end,
             Blks = xa_air_fn_blocks(Afn3),
             Nb = xa_air_v_nblks(Blks),
-            FnRefs = case al_truthy(JitP) of
-                true -> nil;
-                false -> xa_air_rt_shake_scan_blks(Blks, 0, Nb, nil)
-            end,
-            Br = case al_truthy(JitP) of
-                true -> al_cons(BcloSeen, BcloAcc);
-                false -> xa_air_rt_collect_blks_bclos(Blks, 0, Nb, BcloTbl, BcloSeen, BcloAcc)
-            end,
+            FnRefs = xa_air_rt_shake_scan_blks(Blks, 0, Nb, nil),
+            Br = xa_air_rt_collect_blks_bclos(Blks, 0, Nb, BcloTbl, BcloSeen, BcloAcc),
             NbSeen = al_car(Br),
             NbAcc = al_cdr(Br),
-            Jit1 = case JitP of
+            Jit1 = case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case xa_air_rt_jit_fn_name_p(xa_air_fn_name(Afn3)) of
+                    case xa_air_m4b_any_full_runtime_ref_p(FnRefs) of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case xa_air_m4b_any_full_runtime_ref_p(FnRefs) of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    xa_air_m4b_any_full_rt_until_p(NbAcc, BcloAcc)
-                            end
+                            xa_air_m4b_any_full_rt_until_p(NbAcc, BcloAcc)
                     end
             end,
             Rr = case al_truthy(Jit1) of
@@ -1362,14 +1494,16 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                     IrList = al_nth(0, Payload),
                     NewMod = al_nth(1, Payload),
                     Opt0 = xa_peephole_o2(IrList),
-                    Qsl = xa_qs_new_lbls(xa_cmod_xcmquos(NewMod), xa_cmod_xcmquos(Mod), NewMod, nil),
+                    Nq = xa_cmod_xcmquos(NewMod),
+                    Qsl = case (Nq =:= xa_cmod_xcmquos(Mod)) of
+                        true -> nil;
+                        false -> xa_qs_new_lbls(Nq, xa_cmod_xcmquos(Mod), NewMod, nil)
+                    end,
                     Opt = case (Qsl =:= nil orelse Qsl =:= []) of
                         true -> Opt0;
                         false -> xa_qs_rewrite_ir(Opt0, Qsl, nil)
                     end,
                     Streamed = xa_par_stream_fn(Opt, Sst, Sdefs),
-                    Nsst = al_car(Streamed),
-                    Nsdefs = al_cdr(Streamed),
                     xa_air_m4b_par_fused_stream_loop(
                         al_cdr(Hfuncs),
                         DataKinds,
@@ -1377,8 +1511,8 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                         DataMap,
                         BcloTbl,
                         xa_par_reset_code(NewMod),
-                        Nsst,
-                        Nsdefs,
+                        al_car(Streamed),
+                        al_cdr(Streamed),
                         Target,
                         PtwNogc,
                         NhrCtx,
@@ -1391,6 +1525,7 @@ xa_air_m4b_par_fused_stream_loop(Hfuncs, DataKinds, FnLblMap, DataMap, BcloTbl, 
                         KdCtx
                     )
             end
+        end
     end.
 
 %% Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
@@ -2872,6 +3007,42 @@ xa_air_lpt_strip_loads(Wbuckets, Acc) ->
         false -> xa_air_lpt_strip_loads(al_cdr(Wbuckets), al_cons(al_cdr(al_car(Wbuckets)), Acc))
     end.
 
+%% Scan `!i64-vec` `loads[i..k)` for the lightest bucket, update `loads` and `!map` `bmap` in place, and continue `xa-air-lpt-assign-u`.
+% local
+% !unique: Loads: !i64-vec, Bmap: !map
+% -spec xa_air_lpt_scan_u(any(), list(integer()), map(), integer(), integer(), integer(), integer()) -> any().
+xa_air_lpt_scan_u(Witems, Loads, Bmap, I, K, Bi, Bv) ->
+    case (I >= K) of
+        true ->
+            Wi = al_car(Witems),
+            Nw = al_wrap((Bv + al_car(Wi))),
+            Cur = maps:get(Bi, Bmap, nil),
+            xa_air_lpt_assign_u(
+                al_cdr(Witems),
+                i64_vec_set(Loads, Bi, Nw),
+                al_put(Bmap, Bi, al_cons(al_cdr(Wi), Cur)),
+                K
+            );
+        false ->
+            V = al_at(Loads, I),
+            case (V < Bv) of
+                true -> xa_air_lpt_scan_u(Witems, Loads, Bmap, al_wrap((I + 1)), K, I, V);
+                false -> xa_air_lpt_scan_u(Witems, Loads, Bmap, al_wrap((I + 1)), K, Bi, Bv)
+            end
+    end.
+
+%% Greedily assign descending weighted items to the lightest of `k` buckets using in-place `!i64-vec` and `!map` updates.
+% local
+% !unique: Loads: !i64-vec, Bmap: !map
+% -spec xa_air_lpt_assign_u(any(), list(integer()), map(), integer()) -> any().
+xa_air_lpt_assign_u(Witems, Loads, Bmap, K) ->
+    case (Witems =:= nil orelse Witems =:= []) of
+        true -> al_cons(Loads, Bmap);
+        false ->
+            V0 = al_at(Loads, 0),
+            xa_air_lpt_scan_u(Witems, Loads, Bmap, 1, K, 0, V0)
+    end.
+
 %% Partition weighted items into up to `nchunks` deterministic LPT buckets ordered heaviest-first for `pmap-vec`.
 xa_air_lpt_partition(Witems, Nchunks) ->
     case (Witems =:= nil orelse Witems =:= []) of
@@ -2883,23 +3054,29 @@ xa_air_lpt_partition(Witems, Nchunks) ->
                 false -> Nchunks
             end,
             Sorted = xa_air_wsort_desc(Witems),
-            Res = xa_air_lpt_assign(Sorted, al_vec(lists:duplicate(K, 0)), #{}, K),
+            Loads = al_vec(lists:duplicate(K, 0)),
+            Bmap = #{},
+            Res = xa_air_lpt_assign_u(Sorted, Loads, Bmap, K),
             RawB = xa_air_lpt_collect(al_car(Res), al_cdr(Res), 0, K, nil),
             xa_air_lpt_strip_loads(xa_air_wsort_desc(RawB), nil)
     end.
 
-%% Choose deterministic user chunk count fitting per-chunk allocations inside the 16 MiB worker nursery.
+%% Choose deterministic user chunk count: compiler-scale unified-JIT builds use 64 chunks so each chunk stays
+%% L3-resident inside the 16 MiB worker nursery and avoids wave-tail stragglers; all non-JIT builds keep exact layout.
 xa_air_choose_nchunks(N, UnifiedJitP) ->
-    case (N >= 256) of
-        true -> 16;
-        false -> case (N >= 48) of
-            true -> case al_truthy(UnifiedJitP) of
-                true -> 11;
-                false -> 12
-            end;
-            false -> case al_truthy(UnifiedJitP) of
-                true -> 7;
-                false -> 8
+    case (al_truthy(UnifiedJitP) andalso (N >= 4096)) of
+        true -> 64;
+        false -> case (N >= 256) of
+            true -> 16;
+            false -> case (N >= 48) of
+                true -> case al_truthy(UnifiedJitP) of
+                    true -> 11;
+                    false -> 12
+                end;
+                false -> case al_truthy(UnifiedJitP) of
+                    true -> 7;
+                    false -> 8
+                end
             end
         end
     end.
