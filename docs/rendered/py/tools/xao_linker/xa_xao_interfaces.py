@@ -58,20 +58,23 @@ def xal_dispatch_init[A](pids: list[Pid], jobs: list[A], pending: int):
         return xal_dispatch_init(tail(pids), tail(jobs), al_wrap((pending + 1)))
 
 # 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-# Read a source file under xa-try, returning nil on I/O error.
+# Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 # !caps: (!fs-ro !try)
 def xal_read_input(path: str):
-    result = xa_try((lambda : read_file(path)))
-    if al_eq(al_at(result, 0), sym("ok")):
-        return al_at(result, 1)
-    else:
+    if (not al_truthy(xal_reg_stat_p(xal_stat_quiet(path)))):
         return None
+    else:
+        result = xa_try((lambda : read_file(path)))
+        if al_eq(al_at(result, 0), sym("ok")):
+            return al_at(result, 1)
+        else:
+            return None
 
-# Stat and read a non-directory file without !try for worker actor contexts.
+# Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 # !caps: !fs-ro
 def xal_read_input_notry(path: str):
     st = sys_stat(path)
-    if ((st is None) or al_truthy(nth(3, st))):
+    if (not al_truthy(xal_reg_stat_p(st))):
         return None
     else:
         return read_file(path)
@@ -86,8 +89,8 @@ def xal_hash_batch_loop(items: list[XalIntstrpair], acc: XalVeclist) -> list[Any
         idx = head(it)
         p = tail(it)
         st = xal_stat_quiet(p)
-        if (st is None):
-            return [sym("err"), ("Source file not found or inaccessible: " + p)]
+        if (not al_truthy(xal_reg_stat_p(st))):
+            return [sym("err"), ("Source file not found or not a regular file: " + p)]
         else:
             sz = head(st)
             mt = head(tail(st))
@@ -180,8 +183,8 @@ def xal_hash_seq_fstats_srcs(paths: XalStrlist, idx: int, acc: XalVeclist, src_m
     else:
         p = head(paths)
         st = xal_stat_quiet(p)
-        if (st is None):
-            return (None, None, ("Source file not found or inaccessible: " + p))
+        if (not al_truthy(xal_reg_stat_p(st))):
+            return (None, None, ("Source file not found or not a regular file: " + p))
         else:
             sz = head(st)
             mt = head(tail(st))
@@ -208,7 +211,7 @@ def xal_hash_seq_fstats_pre(psts: list[Any], idx: int, acc: XalVeclist, src_map,
             return (None, None, ("Cannot read source file: " + p))
         else:
             st = (st0 if al_num_eq(al_len(src), head(st0)) else xal_stat_quiet(p))
-            if (st is None):
+            if (not al_truthy(xal_reg_stat_p(st))):
                 return (None, None, ("Cannot stat source file: " + p))
             else:
                 sz = head(st)
@@ -226,7 +229,7 @@ def xal_source_work_collect(paths: XalStrlist, remaining: int, acc):
     else:
         p = head(paths)
         st = xal_stat_quiet(p)
-        if ((st is None) or (head(st) >= remaining)):
+        if ((not al_truthy(xal_reg_stat_p(st))) or (head(st) >= remaining)):
             return None
         else:
             return xal_source_work_collect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc))

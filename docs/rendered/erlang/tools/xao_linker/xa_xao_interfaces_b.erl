@@ -2197,13 +2197,13 @@ xal_prelude_macro_owners(PreTxt, NUnits, Acc) ->
 
 %% Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 %% when some unit declares a trait.
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xal_macro_owner_map(xal_strlist(), integer(), #{string() => integer()}) -> any().
 xal_macro_owner_map(Paths, I, Acc) ->
     case (Paths =:= nil orelse Paths =:= []) of
         true -> Acc;
         false ->
-            Src = read_file(al_car(Paths)),
+            Src = xal_read_input(al_car(Paths)),
             xal_macro_owner_map(
                 al_cdr(Paths),
                 al_wrap((I + 1)),

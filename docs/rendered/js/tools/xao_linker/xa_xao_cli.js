@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 64 fns, 0 structs | 37 effectful]
-// effects: sys-exec=21
+// [Alien pure view (js) | 65 fns, 0 structs | 38 effectful]
+// effects: sys-exec=23
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -250,7 +250,7 @@ function xalParseCli(args, opts) {
       if ((rem === null)) {
         return [null, "Missing value for --workers"];
       } else {
-        const [w, ok] = xalParseIntSlice(head(rem), 0n, al_len(head(rem)));
+        const [w, ok] = xalParseUintSlice(head(rem), 0n, al_len(head(rem)));
         if ((al_truthy(ok) && (w >= 0n) && (w <= 64n))) {
           return xalParseCli(tail(rem), mapPut(opts, 4n, w));
         } else {
@@ -261,7 +261,7 @@ function xalParseCli(args, opts) {
       if ((rem === null)) {
         return [null, "Missing value for --bss-size"];
       } else {
-        const [b, ok] = xalParseIntSlice(head(rem), 0n, al_len(head(rem)));
+        const [b, ok] = xalParseUintSlice(head(rem), 0n, al_len(head(rem)));
         if ((al_truthy(ok) && (b >= 0n) && (b <= 268435456n))) {
           return xalParseCli(tail(rem), mapPut(opts, 5n, b));
         } else {
@@ -2813,14 +2813,14 @@ function xalStXifBuild(comp, label, sources, want, bad) {
 }
 
 /** First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "". */
-/** @param {string} nm @param {XalStrlist} dirs @caps !fs-ro @returns {string} */
+/** @param {string} nm @param {XalStrlist} dirs @caps (!fs-ro !try) @returns {string} */
 function xalStWhichIn(nm, dirs) {
   if ((dirs === null)) {
     return "";
   } else {
     const p = (head(dirs) + "/" + nm);
-    const st = sysStat(p);
-    if ((al_truthy(st) && (!(al_truthy(nth(3n, st)))) && (!((nth(2n, st) & 73n) === 0n)))) {
+    const st = xalStatQuiet(p);
+    if ((al_truthy(xalRegStatP(st)) && (!((nth(2n, st) & 73n) === 0n)))) {
       return p;
     } else {
       return xalStWhichIn(nm, tail(dirs));
@@ -2844,7 +2844,7 @@ function xalStWhichLocal(nm) {
 }
 
 /** Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent. */
-/** @param {string} nm @caps (!fs-ro !exec) @returns {string} */
+/** @param {string} nm @caps (!fs-ro !exec !try) @returns {string} */
 function xalStWhich(nm) {
   const p = xalStWhichIn(nm, ["/usr/bin", "/bin", "/usr/local/bin"]);
   if (al_equal(p, "")) {
@@ -2855,7 +2855,7 @@ function xalStWhich(nm) {
 }
 
 /** Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent. */
-/** @caps (!fs-ro !exec) @returns {string} */
+/** @caps (!fs-ro !exec !try) @returns {string} */
 function xalStFindQemu() {
   const q = xalStWhich("qemu-aarch64");
   if (al_equal(q, "")) {
@@ -3084,6 +3084,54 @@ function xalStXifAdtBases(comp, qemu) {
   );
 }
 
+/** Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources. */
+// local
+/** @caps (!fs !exec !try) @returns {(string | null)} */
+function xalStHostileCliIo() {
+  const ew0 = xalErrOf(xalParseCli(["--workers", "-0"], xalDefaultCliOpts()));
+  const eb0 = xalErrOf(xalParseCli(["--bss-size", "-0"], xalDefaultCliOpts()));
+  if (((ew0 === null) || (eb0 === null))) {
+    return "CLI accepted -0 for --workers or --bss-size";
+  } else {
+    const [td, terr] = xalMktempDir("xa_hostile_io");
+    if (al_truthy(terr)) {
+      return terr;
+    } else {
+      const fifo = xalPathJoin(td, "p.fifo");
+      const eloop = xalPathJoin(td, "loop");
+      const subd = xalPathJoin(td, "subd");
+      const manF = xalPathJoin(td, "fifo_entry.manifest");
+      const manD = xalPathJoin(td, "dir_entry.manifest");
+      const _mk = sysExec(["mkfifo", fifo], "");
+      const _ln = sysExec(["ln", "-s", eloop, eloop], "");
+      const _md = sysMkdir(subd);
+      const _wf = bytesWriteFile((fifo + "\n"), manF, 384n);
+      const _wd = bytesWriteFile((subd + "\n"), manD, 384n);
+      const rFifoIn = xalReadInput(fifo);
+      const rFifoReg = xalReadRegular(fifo);
+      const rEloopIn = xalReadInput(eloop);
+      const eMf = xalErrOf(xalReadManifest(fifo));
+      const eMe = xalErrOf(xalReadManifest(eloop));
+      const eMd = xalErrOf(xalReadManifest(subd));
+      const eEf = xalErrOf(xalReadManifest(manF));
+      const eEd = xalErrOf(xalReadManifest(manD));
+      xalRmTempDir(td);
+      if (((rFifoIn === null) &&
+        (rFifoReg === null) &&
+        (rEloopIn === null) &&
+        al_truthy(eMf) &&
+        al_truthy(eMe) &&
+        al_truthy(eMd) &&
+        al_truthy(eEf) &&
+        al_truthy(eEd))) {
+        return null;
+      } else {
+        return "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded";
+      }
+    }
+  }
+}
+
 /** Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement. */
 /** @caps (!io !fs !exec !actors !try) */
 function xalStR16Malformed() {
@@ -3152,7 +3200,7 @@ function xalStR16Malformed() {
     al_truthy(ei9) &&
     al_truthy(efp) &&
     (stringFind(efp, "did not converge", 0n) >= 0n))) {
-    return null;
+    return xalStHostileCliIo();
   } else {
     return "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded";
   }

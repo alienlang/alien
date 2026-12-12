@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 37 effectful]
-# effects: sys-exec=21
+# [Alien pure view (python) | 65 fns, 0 structs | 38 effectful]
+# effects: sys-exec=23
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -207,7 +207,7 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
             if (rem is None):
                 return (None, "Missing value for --workers")
             else:
-                w, ok = xal_parse_int_slice(head(rem), 0, al_len(head(rem)))
+                w, ok = xal_parse_uint_slice(head(rem), 0, al_len(head(rem)))
                 if (al_truthy(ok) and (w >= 0) and (w <= 64)):
                     return xal_parse_cli(tail(rem), map_put(opts, 4, w))
                 else:
@@ -216,7 +216,7 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
             if (rem is None):
                 return (None, "Missing value for --bss-size")
             else:
-                b, ok = xal_parse_int_slice(head(rem), 0, al_len(head(rem)))
+                b, ok = xal_parse_uint_slice(head(rem), 0, al_len(head(rem)))
                 if (al_truthy(ok) and (b >= 0) and (b <= 268435456)):
                     return xal_parse_cli(tail(rem), map_put(opts, 5, b))
                 else:
@@ -2482,14 +2482,14 @@ def xal_st_xif_build(comp: str, label: str, sources: XalStrlist, want: str, bad:
     return xal_st_xif_build_on(comp, label, sources, want, bad, ["x86_64-linux"], "")
 
 # First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_st_which_in(nm: str, dirs: XalStrlist) -> str:
     if (dirs is None):
         return ""
     else:
         p = (head(dirs) + "/" + nm)
-        st = sys_stat(p)
-        if (al_truthy(st) and (not al_truthy(nth(3, st))) and (not al_num_eq((nth(2, st) & 73), 0))):
+        st = xal_stat_quiet(p)
+        if (al_truthy(xal_reg_stat_p(st)) and (not al_num_eq((nth(2, st) & 73), 0))):
             return p
         else:
             return xal_st_which_in(nm, tail(dirs))
@@ -2506,7 +2506,7 @@ def xal_st_which_local(nm: str) -> str:
         return ""
 
 # Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xal_st_which(nm: str) -> str:
     p = xal_st_which_in(nm, ["/usr/bin", "/bin", "/usr/local/bin"])
     if al_equal(p, ""):
@@ -2515,7 +2515,7 @@ def xal_st_which(nm: str) -> str:
         return p
 
 # Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-# !caps: (!fs-ro !exec)
+# !caps: (!fs-ro !exec !try)
 def xal_st_find_qemu() -> str:
     q = xal_st_which("qemu-aarch64")
     if al_equal(q, ""):
@@ -2735,6 +2735,50 @@ def xal_st_xif_adt_bases(comp: str, qemu: str):
         )
     )
 
+# Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+# local
+# !caps: (!fs !exec !try)
+def xal_st_hostile_cli_io() -> str | None:
+    ew0 = xal_err_of(xal_parse_cli(["--workers", "-0"], xal_default_cli_opts()))
+    eb0 = xal_err_of(xal_parse_cli(["--bss-size", "-0"], xal_default_cli_opts()))
+    if ((ew0 is None) or (eb0 is None)):
+        return "CLI accepted -0 for --workers or --bss-size"
+    else:
+        td, terr = xal_mktemp_dir("xa_hostile_io")
+        if al_truthy(terr):
+            return terr
+        else:
+            fifo = xal_path_join(td, "p.fifo")
+            eloop = xal_path_join(td, "loop")
+            subd = xal_path_join(td, "subd")
+            man_f = xal_path_join(td, "fifo_entry.manifest")
+            man_d = xal_path_join(td, "dir_entry.manifest")
+            _mk = sys_exec(["mkfifo", fifo], "")
+            _ln = sys_exec(["ln", "-s", eloop, eloop], "")
+            _md = sys_mkdir(subd)
+            _wf = bytes_write_file((fifo + "\n"), man_f, 384)
+            _wd = bytes_write_file((subd + "\n"), man_d, 384)
+            r_fifo_in = xal_read_input(fifo)
+            r_fifo_reg = xal_read_regular(fifo)
+            r_eloop_in = xal_read_input(eloop)
+            e_mf = xal_err_of(xal_read_manifest(fifo))
+            e_me = xal_err_of(xal_read_manifest(eloop))
+            e_md = xal_err_of(xal_read_manifest(subd))
+            e_ef = xal_err_of(xal_read_manifest(man_f))
+            e_ed = xal_err_of(xal_read_manifest(man_d))
+            xal_rm_temp_dir(td)
+            if ((r_fifo_in is None) and
+                (r_fifo_reg is None) and
+                (r_eloop_in is None) and
+                al_truthy(e_mf) and
+                al_truthy(e_me) and
+                al_truthy(e_md) and
+                al_truthy(e_ef) and
+                al_truthy(e_ed)):
+                return None
+            else:
+                return "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded"
+
 # Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 # !caps: (!io !fs !exec !actors !try)
 def xal_st_r16_malformed():
@@ -2783,7 +2827,7 @@ def xal_st_r16_malformed():
         al_truthy(ei9) and
         al_truthy(efp) and
         (string_find(efp, "did not converge", 0) >= 0)):
-        return None
+        return xal_st_hostile_cli_io()
     else:
         return "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
 

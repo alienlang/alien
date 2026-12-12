@@ -1418,8 +1418,14 @@ private func xaireTests23Vred(_ acc: XaaeStList) -> XaaeStList {
     let fBig = xaireParseCli(["--fuel", "99999999999999999999999"], xaireDefaultCfg())
     let fOvf = xaireParseCli(["--fuel", "1152921504606846976"], xaireDefaultCfg())
     let fNeg = xaireParseCli(["--fuel", "-5"], xaireDefaultCfg())
+    let fNegz = xaireParseCli(["--fuel", "-0"], xaireDefaultCfg())
     let fOk = xaireParseCli(["--fuel", "1000"], xaireDefaultCfg())
-    let cliOk = (fBig.0 == nil && fOvf.0 == nil && fNeg.0 == nil && fOk.0 != nil && fOk.1["fuel"] == 1000)
+    let cliOk = (fBig.0 == nil &&
+        fOvf.0 == nil &&
+        fNeg.0 == nil &&
+        fNegz.0 == nil &&
+        fOk.0 != nil &&
+        fOk.1["fuel"] == 1000)
     let acc_2 = (["68c.cli_fuel_bigint_reject", cliOk, (cliOk != nil ? "ok" : "bad"), "ok"], acc)
     let __th_1 = acc_2
     let __th_2 = xaireStCheck("68a.vreduce_nan_minmax", m68a, "xa_main", nil, 10000, nil, "done", "2", __th_1)

@@ -1789,6 +1789,7 @@ func xaireTests23Vred(acc XaaeStList) XaaeStList {
 	fBig := xaireParseCli([]any{"--fuel", "99999999999999999999999"}, xaireDefaultCfg())
 	fOvf := xaireParseCli([]any{"--fuel", "1152921504606846976"}, xaireDefaultCfg())
 	fNeg := xaireParseCli([]any{"--fuel", "-5"}, xaireDefaultCfg())
+	fNegz := xaireParseCli([]any{"--fuel", "-0"}, xaireDefaultCfg())
 	fOk := xaireParseCli([]any{"--fuel", "1000"}, xaireDefaultCfg())
 	cliOk := alAnd(
 		(alHead(fBig) == nil),
@@ -1799,7 +1800,12 @@ func xaireTests23Vred(acc XaaeStList) XaaeStList {
 					return alAnd(
 						(alHead(fNeg) == nil),
 						func() any {
-							return alAnd(alHead(fOk), func() any { return (alGet(alTail(fOk), "fuel") == 1000) })
+							return alAnd(
+								(alHead(fNegz) == nil),
+								func() any {
+									return alAnd(alHead(fOk), func() any { return (alGet(alTail(fOk), "fuel") == 1000) })
+								},
+							)
 						},
 					)
 				},

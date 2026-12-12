@@ -1198,21 +1198,25 @@ xa_air_opt_kb_step_l(Ins, Opstr, Valtbl, AvM, FoldM, SlenM, SpecM, Cand) ->
                     false -> nil
                 end;
                 false -> case ((Dty =:= "i64") orelse (Dty =:= "val")) of
-                    true -> Av = xa_air_opt_kb_xfer(Opstr, Args, AvM, FoldM, SlenM, Valtbl),
-                    case (Av =:= nil orelse Av =:= []) of
+                    true -> case al_truthy(xa_air_opt_r2_hoisted_var_p(Dn)) of
                         true -> nil;
                         false ->
-                            [
-                                al_put(AvM, Dn, Av),
-                                FoldM,
-                                SlenM,
-                                SpecM,
-                                case Cand of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        xa_air_opt_kb_cand_p(Ins, Opstr, Av, AvM)
-                                end
-                            ]
+                            Av = xa_air_opt_kb_xfer(Opstr, Args, AvM, FoldM, SlenM, Valtbl),
+                            case (Av =:= nil orelse Av =:= []) of
+                                true -> nil;
+                                false ->
+                                    [
+                                        al_put(AvM, Dn, Av),
+                                        FoldM,
+                                        SlenM,
+                                        SpecM,
+                                        case Cand of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                xa_air_opt_kb_cand_p(Ins, Opstr, Av, AvM)
+                                        end
+                                    ]
+                            end
                     end;
                     false -> nil
                 end
@@ -2097,7 +2101,11 @@ xa_air_opt_kb_chain_p(Insts, I, Args) ->
     end,
     case (is_list(D3) andalso D3 =/= []) of
         true ->
-            xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(al_cdr(D3)), xa_air_inst_args(al_cdr(D3)));
+            case xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(al_cdr(D3)), xa_air_inst_args(al_cdr(D3))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (xa_air_opt_kb_op_of(al_cdr(D3)) =:= "l.mul")
+            end;
         false -> nil
     end.
 
@@ -2253,6 +2261,8 @@ xa_air_opt_kb_def_av(V, Valtbl, Blocks) ->
             case ((Op =:= "l.and") orelse
                 (Op =:= "l.shr") orelse
                 (Op =:= "l.sar") orelse
+                (Op =:= "l.shl") orelse
+                (Op =:= "l.mul") orelse
                 (Op =:= "l.zext") orelse
                 (Op =:= "l.sext") orelse
                 (Op =:= "call.rt")) of
@@ -2357,6 +2367,7 @@ xa_air_opt_kb_scan_insts(Insts, I, N, Valtbl, Blocks, Flags) ->
                         (((C2 =:= 97) orelse (C2 =:= 115)) andalso
                             al_truthy(xa_air_opt_kb_link_shape_p(Opstr, xa_air_inst_args(Ins))) andalso
                             al_truthy(xa_air_opt_kb_chain_p(Insts, I, xa_air_inst_args(Ins)))) orelse
+                        al_truthy(xa_air_opt_r2_kb_mul_trig_p(Opstr, C2, Ins, Valtbl, Blocks)) orelse
                         (al_truthy(xa_air_opt_kb_cmp_op_p(Opstr, C2)) andalso
                             al_truthy(xa_air_opt_kb_cmp_decided_p(Opstr, Insts, I, Valtbl, Blocks))))) of
                     true -> xa_air_opt_kb_scan_insts(Insts, al_wrap((I + 1)), N, Valtbl, Blocks, (Flags bor 1));
@@ -2946,7 +2957,7 @@ xa_air_opt_l_eval_bin64(Opstr, A, B) ->
                             true -> al_cons(true, xa_air_opt_kb_shr(A, xa_air_opt_kb_shcount(B)));
                             false -> case (Opstr =:= "l.sar") of
                                 true -> al_cons(true, xa_air_opt_kb_sar(A, xa_air_opt_kb_shcount(B)));
-                                false -> nil
+                                false -> xa_air_opt_r2_eval_bin64_arith(Opstr, A, B)
                             end
                         end
                     end
@@ -3026,7 +3037,7 @@ xa_air_opt_l_sr_record_bit_def(DefM, D0, Opstr, A0, A1, Ca, Cb, Valtbl) ->
                                 (al_str(xa_air_v_op_type(A0, Valtbl)) =:= "i64") andalso
                                 (al_str(xa_air_v_op_type(A1, Valtbl)) =:= "i64")) of
                                 true -> al_put(DefM, D0, ['or', A0, A1]);
-                                false -> DefM
+                                false -> xa_air_opt_r2_rec_mul_def(DefM, D0, Opstr, A0, A1, Ca, Cb, Valtbl)
                             end
                         end
                     end

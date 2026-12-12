@@ -14,22 +14,26 @@ fun <A> xalDispatchInit(pids: List<Any? /* pid */>, jobs: List<A>, pending: Long
 }
 
 // 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-// Read a source file under xa-try, returning nil on I/O error.
+// Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 // !caps: (!fs-ro !try)
 fun xalReadInput(path: String): Any? {
-    val result = xaTry({ readFile(path) })
-    if (result[0] == "ok") {
-        return result[1]
-    } else {
+    if (!(xalRegStatP(xalStatQuiet(path)) != null)) {
         return null
+    } else {
+        val result = xaTry({ readFile(path) })
+        if (result[0] == "ok") {
+            return result[1]
+        } else {
+            return null
+        }
     }
 }
 
-// Stat and read a non-directory file without !try for worker actor contexts.
+// Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 // !caps: !fs-ro
 fun xalReadInputNotry(path: String): Any? {
     val st = sysStat(path)
-    if (st == null || (nth(3L, st)) != null) {
+    if (!(xalRegStatP(st) != null)) {
         return null
     } else {
         return readFile(path)
@@ -46,8 +50,8 @@ fun xalHashBatchLoop(items: List<XalIntstrpair>, acc: XalVeclist): List<Any?> {
         val idx = it.first
         val p = it.second
         val st = xalStatQuiet(p)
-        if (st == null) {
-            return listOf("err", "Source file not found or inaccessible: " + p)
+        if (!(xalRegStatP(st) != null)) {
+            return listOf("err", "Source file not found or not a regular file: " + p)
         } else {
             val sz = st.first
             val mt = cadr(st)
@@ -167,8 +171,8 @@ fun xalHashSeqFstatsSrcs(paths: XalStrlist, idx: Long, acc: XalVeclist, srcMap: 
     } else {
         val p = paths.first
         val st = xalStatQuiet(p)
-        if (st == null) {
-            return Triple(null, null, "Source file not found or inaccessible: " + p)
+        if (!(xalRegStatP(st) != null)) {
+            return Triple(null, null, "Source file not found or not a regular file: " + p)
         } else {
             val sz = st.first
             val mt = cadr(st)
@@ -204,7 +208,7 @@ private fun xalHashSeqFstatsPre(psts: List<Any?>, idx: Long, acc: XalVeclist, sr
             return Triple(null, null, "Cannot read source file: " + p)
         } else {
             val st = if (src.size == st0.first) st0 else xalStatQuiet(p)
-            if (st == null) {
+            if (!(xalRegStatP(st) != null)) {
                 return Triple(null, null, "Cannot stat source file: " + p)
             } else {
                 val sz = st.first
@@ -231,7 +235,7 @@ private fun xalSourceWorkCollect(paths: XalStrlist, remaining: Long, acc: Any?):
     } else {
         val p = paths.first
         val st = xalStatQuiet(p)
-        if (st == null || st.first >= remaining) {
+        if (!(xalRegStatP(st) != null) || st.first >= remaining) {
             return null
         } else {
             return xalSourceWorkCollect(paths.second, remaining - st.first, Pair(Pair(p, st), acc))

@@ -30,26 +30,30 @@ pub fn xal_dispatch_init<A>(pids: Vec<Pid>, jobs: Vec<A>, pending: i64) -> Val {
 }
 
 /// 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-/// Read a source file under xa-try, returning nil on I/O error.
+/// Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 // !caps: (!fs-ro !try)
 pub fn xal_read_input(path: String) -> Val {
-    let result = xa_try(
-        (|| {
-            read_file(path)
-        })
-    );
-    if al_eq(al_at(result, 0), sym("ok")) {
-        al_at(result, 1)
-    } else {
+    if (!al_truthy(&(xal_reg_stat_p(xal_stat_quiet(path))))) {
         None
+    } else {
+        let result = xa_try(
+            (|| {
+                read_file(path)
+            })
+        );
+        if al_eq(al_at(result, 0), sym("ok")) {
+            al_at(result, 1)
+        } else {
+            None
+        }
     }
 }
 
-/// Stat and read a non-directory file without !try for worker actor contexts.
+/// Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 // !caps: !fs-ro
 pub fn xal_read_input_notry(path: String) -> Val {
     let st = sys_stat(path);
-    if (st.is_none() || al_truthy(&(nth(3, st)))) {
+    if (!al_truthy(&(xal_reg_stat_p(st)))) {
         None
     } else {
         read_file(path)
@@ -66,8 +70,8 @@ pub fn xal_hash_batch_loop(items: Vec<XalIntstrpair>, acc: XalVeclist) -> Vec<Va
         let idx = head(it);
         let p = tail(it);
         let st = xal_stat_quiet(p);
-        if st.is_none() {
-            vec![sym("err"), concat("Source file not found or inaccessible: ", p)]
+        if (!al_truthy(&(xal_reg_stat_p(st)))) {
+            vec![sym("err"), concat("Source file not found or not a regular file: ", p)]
         } else {
             let sz = head(st);
             let mt = head(tail(st));
@@ -181,8 +185,8 @@ pub fn xal_hash_seq_fstats_srcs(paths: XalStrlist, idx: i64, acc: XalVeclist, sr
     } else {
         let p = head(paths);
         let st = xal_stat_quiet(p);
-        if st.is_none() {
-            (None, None, concat("Source file not found or inaccessible: ", p))
+        if (!al_truthy(&(xal_reg_stat_p(st)))) {
+            (None, None, concat("Source file not found or not a regular file: ", p))
         } else {
             let sz = head(st);
             let mt = head(tail(st));
@@ -213,7 +217,7 @@ fn xal_hash_seq_fstats_pre(psts: Vec<Val>, idx: i64, acc: XalVeclist, src_map: V
             (None, None, concat("Cannot read source file: ", p))
         } else {
             let st = (if (src.len() == head(st0)) { st0 } else { xal_stat_quiet(p) });
-            if st.is_none() {
+            if (!al_truthy(&(xal_reg_stat_p(st)))) {
                 (None, None, concat("Cannot stat source file: ", p))
             } else {
                 let sz = head(st);
@@ -235,7 +239,7 @@ fn xal_source_work_collect(paths: XalStrlist, remaining: i64, acc: Val) -> Val {
     } else {
         let p = head(paths);
         let st = xal_stat_quiet(p);
-        if (st.is_none() || (head(st) >= remaining)) {
+        if ((!al_truthy(&(xal_reg_stat_p(st)))) || (head(st) >= remaining)) {
             None
         } else {
             xal_source_work_collect(tail(paths), al_wrap((remaining - head(st))), cons(cons(p, st), acc))

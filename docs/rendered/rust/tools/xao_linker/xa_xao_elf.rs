@@ -1123,14 +1123,14 @@ pub fn xal_read_manifest_loop(text: String, pos: i64, n: i64, man_dir: String, a
             xal_read_manifest_loop(text, nxt, n, man_dir, acc)
         } else {
             let line = (&text[l0..l1] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if al_truthy(&(xal_stat_quiet(line))) {
+            if al_truthy(&(xal_reg_stat_p(xal_stat_quiet(line)))) {
                 xal_read_manifest_loop(text, nxt, n, man_dir, cons(line, acc))
             } else {
                 let rel = xal_path_join(man_dir, line);
-                if al_truthy(&(xal_stat_quiet(rel))) {
+                if al_truthy(&(xal_reg_stat_p(xal_stat_quiet(rel)))) {
                     xal_read_manifest_loop(text, nxt, n, man_dir, cons(rel, acc))
                 } else {
-                    (None, concat("Manifest entry not found: ", line))
+                    (None, concat("Manifest entry not found or not a regular file: ", line))
                 }
             }
         }
@@ -1165,21 +1165,26 @@ pub fn xal_dup_def_name(f: Val) -> Val {
 }
 
 /// Parse and check a list of manifest source files for cross-file duplicate definitions.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xal_dup_scan_files(paths: XalStrlist, seen: HashMap<String, (String, Val)>, strict: bool) -> Val {
     if paths.is_none() {
         None
     } else {
-        let pr = xal_dup_parse(read_file(head(paths)));
-        let r = if al_truthy(&(head(pr))) {
-            xal_dup_merge_one(xal_dup_extract_defs(tail(pr), None), head(paths), seen, strict)
+        let src = xal_read_input(head(paths));
+        if src.is_none() {
+            concat("Cannot read source during duplicate check: ", head(paths))
         } else {
-            seen
-        };
-        if stringp(r) {
-            r
-        } else {
-            xal_dup_scan_files(tail(paths), r, strict)
+            let pr = xal_dup_parse(src);
+            let r = if al_truthy(&(head(pr))) {
+                xal_dup_merge_one(xal_dup_extract_defs(tail(pr), None), head(paths), seen, strict)
+            } else {
+                seen
+            };
+            if stringp(r) {
+                r
+            } else {
+                xal_dup_scan_files(tail(paths), r, strict)
+            }
         }
     }
 }
@@ -1540,10 +1545,10 @@ pub fn xal_manifest_dup_err_par(paths: Val, workers: Val) -> Val {
     }
 }
 
-/// Read and resolve all source file paths from an Alien manifest file.
+/// Read and resolve all source file paths from a regular Alien manifest file.
 // !caps: (!fs-ro !try)
 pub fn xal_read_manifest(manifest_path: String) -> Val {
-    let text = (if xal_stat_quiet(manifest_path).is_none() { None } else { xal_read_input(manifest_path) });
+    let text = xal_read_regular(manifest_path);
     if text.is_none() {
         (None, concat("Manifest file not found or unreadable: ", manifest_path))
     } else {

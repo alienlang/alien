@@ -2179,12 +2179,12 @@ func xalPreludeMacroOwners(preTxt string, nUnits int64, acc map[string]int64) ma
 
 // Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 // when some unit declares a trait.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalMacroOwnerMap(paths XalStrlist, i int64, acc map[string]int64) any {
 	if (paths == nil) {
 		return acc
 	} else {
-		src := readFile(alHead(paths))
+		src := xalReadInput(alHead(paths))
 		return xalMacroOwnerMap(
 			alTail(paths),
 			alWrap((i + 1)),

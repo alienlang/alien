@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 37 effectful]
-% effects: sys-exec=21
+% [Alien pure view (erlang) | 65 fns, 0 structs | 38 effectful]
+% effects: sys-exec=23
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_xao7_hostile_decode/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
 
@@ -213,7 +213,7 @@ xal_parse_cli(Args, Opts) ->
                                                                                             true -> case (Rem =:= nil orelse Rem =:= []) of
                                                                                                 true -> {values, nil, "Missing value for --workers"};
                                                                                                 false ->
-                                                                                                    {values, W, Ok} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                                    {values, W, Ok} = xal_parse_uint_slice(al_car(Rem), 0, al_len(al_car(Rem))),
                                                                                                     case (al_truthy(Ok) andalso (W >= 0) andalso (W =< 64)) of
                                                                                                         true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 4, W));
                                                                                                         false -> {values, nil, ("Invalid --workers (must be 0..64): " ++ al_car(Rem))}
@@ -223,7 +223,7 @@ xal_parse_cli(Args, Opts) ->
                                                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
                                                                                                     true -> {values, nil, "Missing value for --bss-size"};
                                                                                                     false ->
-                                                                                                        {values, B, Ok_1} = xal_parse_int_slice(al_car(Rem), 0, al_len(al_car(Rem))),
+                                                                                                        {values, B, Ok_1} = xal_parse_uint_slice(al_car(Rem), 0, al_len(al_car(Rem))),
                                                                                                         case (al_truthy(Ok_1) andalso (B >= 0) andalso (B =< 268435456)) of
                                                                                                             true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 5, B));
                                                                                                             false -> {values, nil, ("Invalid --bss-size (must be 0..268435456): " ++ al_car(Rem))}
@@ -2940,17 +2940,15 @@ xal_st_xif_build(Comp, Label, Sources, Want, Bad) ->
     xal_st_xif_build_on(Comp, Label, Sources, Want, Bad, ["x86_64-linux"], "").
 
 %% First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-% !caps: !fs-ro
+% !caps: (!fs-ro !try)
 % -spec xal_st_which_in(string(), xal_strlist()) -> string().
 xal_st_which_in(Nm, Dirs) ->
     case (Dirs =:= nil orelse Dirs =:= []) of
         true -> "";
         false ->
             P = (al_car(Dirs) ++ "/" ++ Nm),
-            St = sys_stat(P),
-            case (al_truthy(St) andalso
-                (not al_truthy(al_nth(3, St))) andalso
-                (not ((al_nth(2, St) band 73) =:= 0))) of
+            St = xal_stat_quiet(P),
+            case (al_truthy(xal_reg_stat_p(St)) andalso (not ((al_nth(2, St) band 73) =:= 0))) of
                 true -> P;
                 false -> xal_st_which_in(Nm, al_cdr(Dirs))
             end
@@ -2969,7 +2967,7 @@ xal_st_which_local(Nm) ->
     end.
 
 %% Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xal_st_which(string()) -> string().
 xal_st_which(Nm) ->
     P = xal_st_which_in(Nm, ["/usr/bin", "/bin", "/usr/local/bin"]),
@@ -2979,7 +2977,7 @@ xal_st_which(Nm) ->
     end.
 
 %% Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xal_st_find_qemu() -> string().
 xal_st_find_qemu() ->
     Q = xal_st_which("qemu-aarch64"),
@@ -3448,6 +3446,53 @@ xal_st_xif_adt_bases(Comp, Qemu) ->
             end
     end.
 
+%% Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+% local
+% !caps: (!fs !exec !try)
+% -spec xal_st_hostile_cli_io() -> string() | nil.
+xal_st_hostile_cli_io() ->
+    Ew0 = xal_err_of(xal_parse_cli(["--workers", "-0"], xal_default_cli_opts())),
+    Eb0 = xal_err_of(xal_parse_cli(["--bss-size", "-0"], xal_default_cli_opts())),
+    case ((Ew0 =:= nil orelse Ew0 =:= []) orelse (Eb0 =:= nil orelse Eb0 =:= [])) of
+        true -> "CLI accepted -0 for --workers or --bss-size";
+        false ->
+            {values, Td, Terr} = xal_mktemp_dir("xa_hostile_io"),
+            case al_truthy(Terr) of
+                true -> Terr;
+                false ->
+                    Fifo = xal_path_join(Td, "p.fifo"),
+                    Eloop = xal_path_join(Td, "loop"),
+                    Subd = xal_path_join(Td, "subd"),
+                    ManF = xal_path_join(Td, "fifo_entry.manifest"),
+                    ManD = xal_path_join(Td, "dir_entry.manifest"),
+                    _Mk = sys_exec(["mkfifo", Fifo], ""),
+                    _Ln = sys_exec(["ln", "-s", Eloop, Eloop], ""),
+                    _Md = sys_mkdir(Subd),
+                    _Wf = bytes_write_file((Fifo ++ "\n"), ManF, 384),
+                    _Wd = bytes_write_file((Subd ++ "\n"), ManD, 384),
+                    RFifoIn = xal_read_input(Fifo),
+                    RFifoReg = xal_read_regular(Fifo),
+                    REloopIn = xal_read_input(Eloop),
+                    EMf = xal_err_of(xal_read_manifest(Fifo)),
+                    EMe = xal_err_of(xal_read_manifest(Eloop)),
+                    EMd = xal_err_of(xal_read_manifest(Subd)),
+                    EEf = xal_err_of(xal_read_manifest(ManF)),
+                    EEd = xal_err_of(xal_read_manifest(ManD)),
+                    xal_rm_temp_dir(Td),
+                    case ((RFifoIn =:= nil orelse RFifoIn =:= []) andalso
+                        (RFifoReg =:= nil orelse RFifoReg =:= []) andalso
+                        (REloopIn =:= nil orelse REloopIn =:= []) andalso
+                        al_truthy(EMf) andalso
+                        al_truthy(EMe) andalso
+                        al_truthy(EMd) andalso
+                        al_truthy(EEf) andalso
+                        al_truthy(EEd)) of
+                        true -> nil;
+                        false -> "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded"
+                    end
+            end
+    end.
+
 %% Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 % !caps: (!io !fs !exec !actors !try)
 xal_st_r16_malformed() ->
@@ -3496,7 +3541,7 @@ xal_st_r16_malformed() ->
         al_truthy(Ei9) andalso
         al_truthy(Efp) andalso
         (string_find(Efp, "did not converge", 0) >= 0)) of
-        true -> nil;
+        true -> xal_st_hostile_cli_io();
         false -> "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded"
     end.
 

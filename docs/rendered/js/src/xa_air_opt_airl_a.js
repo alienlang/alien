@@ -224,25 +224,13 @@ function xaAirOptLEvalBin(opstr, a, b) {
     return xaAirOptLEvalBin64(opstr, a, b);
   } else if (al_equal(opstr, "l.add")) {
     const r = (a + b);
-    if (al_truthy(xaAirLFixnumFits(r))) {
-      return cons(true, r);
-    } else {
-      return null;
-    }
+    return cons(true, (al_truthy(xaAirLFixnumFits(r)) ? r : xaAirOptKbWrap(r)));
   } else if (al_equal(opstr, "l.sub")) {
     const r = (a - b);
-    if (al_truthy(xaAirLFixnumFits(r))) {
-      return cons(true, r);
-    } else {
-      return null;
-    }
+    return cons(true, (al_truthy(xaAirLFixnumFits(r)) ? r : xaAirOptKbWrap(r)));
   } else if (al_equal(opstr, "l.mul")) {
     const r = (a * b);
-    if (al_truthy(xaAirLFixnumFits(r))) {
-      return cons(true, r);
-    } else {
-      return null;
-    }
+    return cons(true, (al_truthy(xaAirLFixnumFits(r)) ? r : xaAirOptKbWrap(r)));
   } else if (al_equal(opstr, "l.and")) {
     return cons(true, (a & b));
   } else if (al_equal(opstr, "l.or")) {
@@ -1728,16 +1716,51 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
     const nfit = ((k >= 3n) ? mapPut(mapPut(mapPut(fit61M, t1, true), t2, true), d0, true) : fit61M);
     const ndef = mapPut(defM, d0, [sym("select-i64"), cOp, [sym("var"), t1], [sym("var"), t2]]);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, ndef, subst, [nfit, allocM, fstore1], tail(tr2), nacc, true);
+  } else if ((!(xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs) === null))) {
+    return xaAirOptR2EmitMulReassoc(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0M,
+      ci64M,
+      cb1M,
+      notB1M,
+      defM,
+      subst,
+      ext1,
+      tmpId,
+      acc,
+      chg,
+      d0,
+      dsts,
+      facts,
+      isrc,
+      attrs,
+      ins,
+      fit61M,
+      allocM,
+      fstore1,
+      xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs)
+    );
   } else if ((al_equal(opstr, "l.mul") &&
-    (((!(cb === null)) && (xaAirOptPow2Exp(tail(cb)) >= 1n)) ||
-      ((!(ca === null)) && (xaAirOptPow2Exp(tail(ca)) >= 1n))))) {
-    const rightP = (al_bool((!(cb === null))) && al_bool((xaAirOptPow2Exp(tail(cb)) >= 1n)));
+    (((!(cb === null)) && (xaAirOptR2Pow2Exp64(tail(cb)) >= 1n)) ||
+      ((!(ca === null)) && (xaAirOptR2Pow2Exp64(tail(ca)) >= 1n))))) {
+    const rightP = (al_bool((!(cb === null))) && al_bool((xaAirOptR2Pow2Exp64(tail(cb)) >= 1n)));
     const xOp = (al_truthy(rightP) ? a0 : a1);
-    const k = xaAirOptPow2Exp((al_truthy(rightP) ? tail(cb) : tail(ca)));
+    const k = xaAirOptR2Pow2Exp64((al_truthy(rightP) ? tail(cb) : tail(ca)));
     const nins = xaAirMkInst(dsts, "l.shl", [xOp, [sym("imm-i"), k]], facts, isrc, attrs);
     const isT0 = ((k >= 3n) ? true : xaAirOptLOpTag0P(xOp, tag0M));
     const ntag0 = (al_truthy(isT0) ? mapPut(tag0M, d0, true) : tag0M);
-    const ndef = mapPut(defM, d0, [sym("shl"), xOp, k]);
+    const ndef = (() => {
+      const d1 = mapPut(defM, d0, [sym("shl"), xOp, k]);
+      if ((k === 3n)) {
+        return mapPut(d1, "!s3!", true);
+      } else {
+        return d1;
+      }
+    })();
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ntag0, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
   } else if ((!(xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
     return xaAirOptLSrMulK(
@@ -1750,7 +1773,7 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
       ci64M,
       cb1M,
       notB1M,
-      defM,
+      xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl),
       subst,
       ext1,
       tmpId,
@@ -1812,9 +1835,13 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
 function xaAirOptLSrBinop(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1, tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc, attrs, ins, fit61M, allocM, fstore1) {
   const a0 = nth(0n, args);
   const a1 = nth(1n, args);
-  const ca = xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks);
-  const cb = xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks);
-  const cfold = (((!(ca === null)) && (!(cb === null))) ? xaAirOptLEvalBin(opstr, tail(ca), tail(cb)) : null);
+  const ca = (al_truthy(xaAirOptR2HoistedOpP(a0)) ? null : xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks));
+  const cb = (al_truthy(xaAirOptR2HoistedOpP(a1)) ? null : xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks));
+  const cfold = (
+    ((!(ca === null)) && (!(cb === null)) && (!al_truthy(xaAirOptR2HoistedVarP(d0))))
+      ? xaAirOptLEvalBin(opstr, tail(ca), tail(cb))
+      : null
+  );
   const addRe = (
     ((cfold === null) && (al_equal(opstr, "l.add") || al_equal(opstr, "l.sub")))
       ? xaAirOptLMatchAddImm(opstr, a0, a1, ca, cb, defM)

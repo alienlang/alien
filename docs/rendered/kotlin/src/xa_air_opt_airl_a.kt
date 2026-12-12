@@ -180,27 +180,15 @@ fun xaAirOptLEvalBin(opstr: Any?, a: Any?, b: Any?): Any? {
         }
         opstr == "l.add" -> {
             val r = a + b
-            if (xaAirLFixnumFits(r) != null) {
-                return Pair(true, r)
-            } else {
-                return null
-            }
+            return Pair(true, if (xaAirLFixnumFits(r) != null) r else xaAirOptKbWrap(r))
         }
         opstr == "l.sub" -> {
             val r = a - b
-            if (xaAirLFixnumFits(r) != null) {
-                return Pair(true, r)
-            } else {
-                return null
-            }
+            return Pair(true, if (xaAirLFixnumFits(r) != null) r else xaAirOptKbWrap(r))
         }
         opstr == "l.mul" -> {
             val r = a * b
-            if (xaAirLFixnumFits(r) != null) {
-                return Pair(true, r)
-            } else {
-                return null
-            }
+            return Pair(true, if (xaAirLFixnumFits(r) != null) r else xaAirOptKbWrap(r))
         }
         opstr == "l.and" -> {
             return Pair(true, a and b)
@@ -2465,16 +2453,52 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 true
             )
         }
+        (xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs)) != null -> {
+            return xaAirOptR2EmitMulReassoc(
+                insts,
+                i,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M,
+                notB1M,
+                defM,
+                subst,
+                ext1,
+                tmpId,
+                acc,
+                chg,
+                d0,
+                dsts,
+                facts,
+                isrc,
+                attrs,
+                ins,
+                fit61M,
+                allocM,
+                fstore1,
+                xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs)
+            )
+        }
         (opstr == "l.mul" &&
-            ((cb != null && xaAirOptPow2Exp(cb.second) >= 1L) ||
-                (ca != null && xaAirOptPow2Exp(ca.second) >= 1L))) -> {
-            val rightP = (cb != null && xaAirOptPow2Exp(cb.second) >= 1L)
+            ((cb != null && xaAirOptR2Pow2Exp64(cb.second) >= 1L) ||
+                (ca != null && xaAirOptR2Pow2Exp64(ca.second) >= 1L))) -> {
+            val rightP = (cb != null && xaAirOptR2Pow2Exp64(cb.second) >= 1L)
             val xOp = if (rightP != null) a0 else a1
-            val k = xaAirOptPow2Exp(if (rightP != null) cb.second else ca.second)
+            val k = xaAirOptR2Pow2Exp64(if (rightP != null) cb.second else ca.second)
             val nins = xaAirMkInst(dsts, "l.shl", listOf(xOp, listOf("imm-i", k)), facts, isrc, attrs)
             val isT0 = (k >= 3L || (xaAirOptLOpTag0P(xOp, tag0M)) != null)
             val ntag0 = if (isT0 != null) (tag0M + (d0 to true)) else tag0M
-            val ndef = (defM + (d0 to listOf("shl", xOp, k)))
+            val ndef = run {
+                val d1 = (defM + (d0 to listOf("shl", xOp, k)))
+                if (k == 3L) {
+                    (d1 + ("!s3!" to true))
+                } else {
+                    d1
+                }
+            }
             return xaAirOptLSrInsts(
                 insts,
                 i + 1L,
@@ -2504,7 +2528,7 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 ci64M,
                 cb1M,
                 notB1M,
-                defM,
+                xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl),
                 subst,
                 ext1,
                 tmpId,
@@ -2634,9 +2658,9 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
 private fun xaAirOptLSrBinop(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: Any?, tag0M: Any?, ci64M: Any?, cb1M: Any?, notB1M: Any?, defM: Any?, subst: Any?, ext1: Any?, tmpId: Any?, acc: Any?, chg: Any?, accKeep: Any?, nchgKeep: Any?, d0: Any?, dsts: Any?, opstr: Any?, args: Any?, facts: Any?, isrc: Any?, attrs: Any?, ins: Any?, fit61M: Any?, allocM: Any?, fstore1: Any?): Any? {
     val a0 = nth(0L, args)
     val a1 = nth(1L, args)
-    val ca = xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks)
-    val cb = xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks)
-    val cfold = if (ca != null && cb != null) xaAirOptLEvalBin(opstr, ca.second, cb.second) else null
+    val ca = if (xaAirOptR2HoistedOpP(a0) != null) null else xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks)
+    val cb = if (xaAirOptR2HoistedOpP(a1) != null) null else xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks)
+    val cfold = if (ca != null && cb != null && !(xaAirOptR2HoistedVarP(d0) != null)) xaAirOptLEvalBin(opstr, ca.second, cb.second) else null
     val addRe = if (cfold == null && (opstr == "l.add" || opstr == "l.sub")) xaAirOptLMatchAddImm(opstr, a0, a1, ca, cb, defM) else null
     when {
         cfold != null -> {

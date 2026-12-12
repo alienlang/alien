@@ -594,7 +594,6 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
-inline std::string al_read_file(const std::string&) { return {}; }
 inline AlPid<> al_self() { return 0; }
 template <typename... Args> inline AlPid<> al_spawn(Args&&...) { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
@@ -3094,14 +3093,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
       return xal_read_manifest_loop(text, nxt, n, man_dir, acc);
     } else {
       const auto line = al_sub(text, l0, l1);
-      if (al_truthy(xal_stat_quiet(line))) {
+      if (al_truthy(xal_reg_stat_p(xal_stat_quiet(line)))) {
         return xal_read_manifest_loop(text, nxt, n, man_dir, al_cons(line, acc));
       } else {
         const auto rel = xal_path_join(man_dir, line);
-        if (al_truthy(xal_stat_quiet(rel))) {
+        if (al_truthy(xal_reg_stat_p(xal_stat_quiet(rel)))) {
           return xal_read_manifest_loop(text, nxt, n, man_dir, al_cons(rel, acc));
         } else {
-          return std::make_tuple(nullptr, al_cat("Manifest entry not found: ", line));
+          return std::make_tuple(nullptr, al_cat("Manifest entry not found or not a regular file: ", line));
         }
       }
     }
@@ -3144,28 +3143,33 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 }
 
 /// Parse and check a list of manifest source files for cross-file duplicate definitions.
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xal_dup_scan_files(XalStrlist paths, std::unordered_map<std::string, std::pair<std::string, AlVal>> seen, bool strict) {
   if (al_is_null(paths)) {
     return nullptr;
   } else {
-    const auto pr = xal_dup_parse(al_read_file(al_head(paths)));
-    const auto r = [&]() -> AlVal {
-      if (al_truthy(al_head(pr))) {
-        return xal_dup_merge_one(
-          xal_dup_extract_defs(al_tail(pr), nullptr),
-          al_head(paths),
-          seen,
-          strict
-        );
-      } else {
-        return seen;
-      }
-    }();
-    if (al_is_str(r)) {
-      return r;
+    const auto src = xal_read_input(al_head(paths));
+    if (al_is_null(src)) {
+      return al_cat("Cannot read source during duplicate check: ", al_head(paths));
     } else {
-      return xal_dup_scan_files(al_tail(paths), r, strict);
+      const auto pr = xal_dup_parse(src);
+      const auto r = [&]() -> AlVal {
+        if (al_truthy(al_head(pr))) {
+          return xal_dup_merge_one(
+            xal_dup_extract_defs(al_tail(pr), nullptr),
+            al_head(paths),
+            seen,
+            strict
+          );
+        } else {
+          return seen;
+        }
+      }();
+      if (al_is_str(r)) {
+        return r;
+      } else {
+        return xal_dup_scan_files(al_tail(paths), r, strict);
+      }
     }
   }
 }
@@ -3604,10 +3608,10 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Read and resolve all source file paths from an Alien manifest file.
+/// Read and resolve all source file paths from a regular Alien manifest file.
 // effects: (!fs-ro !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_read_manifest(std::string manifest_path) {
-  const auto text = al_if(al_is_null(xal_stat_quiet(manifest_path)), [&]() { return nullptr; }, [&]() { return xal_read_input(manifest_path); });
+  const auto text = xal_read_regular(manifest_path);
   if (al_is_null(text)) {
     return std::make_tuple(nullptr, al_cat("Manifest file not found or unreadable: ", manifest_path));
   } else {

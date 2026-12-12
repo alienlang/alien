@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 37 effectful]
-// effects: sys-exec=21
+// [Alien pure view (cpp) | 65 fns, 0 structs | 38 effectful]
+// effects: sys-exec=23
 
 #include <any>
 #include <cstddef>
@@ -696,7 +696,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       if (al_is_null(rem)) {
         return std::make_tuple(nullptr, "Missing value for --workers");
       } else {
-        const auto [w, ok] = xal_parse_int_slice(al_head(rem), int64_t{0}, al_len(al_head(rem)));
+        const auto [w, ok] = xal_parse_uint_slice(al_head(rem), int64_t{0}, al_len(al_head(rem)));
         if (al_truthy(ok) && (w >= int64_t{0}) && (w <= int64_t{64})) {
           return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{4}, w));
         } else {
@@ -707,7 +707,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       if (al_is_null(rem)) {
         return std::make_tuple(nullptr, "Missing value for --bss-size");
       } else {
-        const auto [b, ok] = xal_parse_int_slice(al_head(rem), int64_t{0}, al_len(al_head(rem)));
+        const auto [b, ok] = xal_parse_uint_slice(al_head(rem), int64_t{0}, al_len(al_head(rem)));
         if (al_truthy(ok) && (b >= int64_t{0}) && (b <= int64_t{268435456})) {
           return xal_parse_cli(al_tail(rem), al_put(opts, int64_t{5}, b));
         } else {
@@ -3732,16 +3732,14 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 }
 
 /// First executable regular file `nm` in `dirs` (the system bin dirs `sys-exec` resolves bare names in), or "".
-// effects: !fs-ro
+// effects: (!fs-ro !try)
 [[nodiscard]] std::string xal_st_which_in(std::string nm, XalStrlist dirs) {
   if (al_is_null(dirs)) {
     return "";
   } else {
     const auto p = al_cat(al_head(dirs), "/", nm);
-    const auto st = al_sys_stat(p);
-    if (al_truthy(st) &&
-      (!(al_truthy(al_nth(int64_t{3}, st)))) &&
-      (!((al_nth(int64_t{2}, st) & int64_t{73}) == int64_t{0}))) {
+    const auto st = xal_stat_quiet(p);
+    if (al_truthy(xal_reg_stat_p(st)) && (!((al_nth(int64_t{2}, st) & int64_t{73}) == int64_t{0}))) {
       return p;
     } else {
       return xal_st_which_in(nm, al_tail(dirs));
@@ -3763,7 +3761,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 }
 
 /// Absolute path of optional tool `nm` in the system bin dirs, else a safe `$HOME/.local/bin` entry; "" when absent.
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::string xal_st_which(std::string nm) {
   const auto p = xal_st_which_in(nm, sexp("/usr/bin", "/bin", "/usr/local/bin"));
   if (al_equal(p, "")) {
@@ -3774,7 +3772,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 }
 
 /// Locate qemu-aarch64 (else qemu-aarch64-static) to run the AArch64 XIF self-test binaries; "" when absent.
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::string xal_st_find_qemu() {
   const auto q = xal_st_which("qemu-aarch64");
   if (al_equal(q, "")) {
@@ -4286,6 +4284,54 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   );
 }
 
+/// Reject -0 on unsigned CLI flags (--workers, --bss-size) and fail closed without blocking on FIFO/ELOOP/dir manifests and sources.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] std::optional<std::string> xal_st_hostile_cli_io() {
+  const auto ew0 = xal_err_of(xal_parse_cli(sexp("--workers", "-0"), xal_default_cli_opts()));
+  const auto eb0 = xal_err_of(xal_parse_cli(sexp("--bss-size", "-0"), xal_default_cli_opts()));
+  if (al_is_null(ew0) || al_is_null(eb0)) {
+    return "CLI accepted -0 for --workers or --bss-size";
+  } else {
+    const auto [td, terr] = xal_mktemp_dir("xa_hostile_io");
+    if (al_truthy(terr)) {
+      return terr;
+    } else {
+      const auto fifo = xal_path_join(td, "p.fifo");
+      const auto eloop = xal_path_join(td, "loop");
+      const auto subd = xal_path_join(td, "subd");
+      const auto man_f = xal_path_join(td, "fifo_entry.manifest");
+      const auto man_d = xal_path_join(td, "dir_entry.manifest");
+      [[maybe_unused]] const auto _mk = al_sys_exec(al_list("mkfifo", fifo), "");
+      [[maybe_unused]] const auto _ln = al_sys_exec(al_list("ln", "-s", eloop, eloop), "");
+      [[maybe_unused]] const auto _md = al_sys_mkdir(subd);
+      [[maybe_unused]] const auto _wf = bytes_write_file(al_cat(fifo, "\n"), man_f, int64_t{384});
+      [[maybe_unused]] const auto _wd = bytes_write_file(al_cat(subd, "\n"), man_d, int64_t{384});
+      const auto r_fifo_in = xal_read_input(fifo);
+      const auto r_fifo_reg = xal_read_regular(fifo);
+      const auto r_eloop_in = xal_read_input(eloop);
+      const auto e_mf = xal_err_of(xal_read_manifest(fifo));
+      const auto e_me = xal_err_of(xal_read_manifest(eloop));
+      const auto e_md = xal_err_of(xal_read_manifest(subd));
+      const auto e_ef = xal_err_of(xal_read_manifest(man_f));
+      const auto e_ed = xal_err_of(xal_read_manifest(man_d));
+      (void)(xal_rm_temp_dir(td));
+      if (al_is_null(r_fifo_in) &&
+        al_is_null(r_fifo_reg) &&
+        al_is_null(r_eloop_in) &&
+        al_truthy(e_mf) &&
+        al_truthy(e_me) &&
+        al_truthy(e_md) &&
+        al_truthy(e_ef) &&
+        al_truthy(e_ed)) {
+        return std::nullopt;
+      } else {
+        return "FIFO/ELOOP/dir hostile manifest or source read unexpectedly succeeded";
+      }
+    }
+  }
+}
+
 /// Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xal_st_r16_malformed() {
@@ -4376,7 +4422,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     al_truthy(ei9) &&
     al_truthy(efp) &&
     (al_string_find(efp, "did not converge", int64_t{0}) >= int64_t{0})) {
-    return nullptr;
+    return xal_st_hostile_cli_io();
   } else {
     return "malformed XAO1/XAO7/XIF1/refine-cap check unexpectedly succeeded";
   }

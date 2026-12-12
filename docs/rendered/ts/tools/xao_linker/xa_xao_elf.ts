@@ -1173,14 +1173,14 @@ export function xalReadManifestLoop(text: string, pos: bigint, n: bigint, manDir
       return xalReadManifestLoop(text, nxt, n, manDir, acc);
     } else {
       const line = al_sub(text, l0, l1);
-      if (al_truthy(xalStatQuiet(line))) {
+      if (al_truthy(xalRegStatP(xalStatQuiet(line)))) {
         return xalReadManifestLoop(text, nxt, n, manDir, cons(line, acc));
       } else {
         const rel = xalPathJoin(manDir, line);
-        if (al_truthy(xalStatQuiet(rel))) {
+        if (al_truthy(xalRegStatP(xalStatQuiet(rel)))) {
           return xalReadManifestLoop(text, nxt, n, manDir, cons(rel, acc));
         } else {
-          return [null, ("Manifest entry not found: " + line)];
+          return [null, ("Manifest entry not found or not a regular file: " + line)];
         }
       }
     }
@@ -1217,21 +1217,26 @@ export function xalDupDefName(f: unknown): unknown {
 }
 
 /** Parse and check a list of manifest source files for cross-file duplicate definitions. */
-/** @caps !fs-ro */
+/** @caps (!fs-ro !try) */
 export function xalDupScanFiles(paths: XalStrlist, seen: ReadonlyMap<string, [string, unknown]>, strict: boolean): unknown {
   if ((paths === null)) {
     return null;
   } else {
-    const pr = xalDupParse(readFile(head(paths)));
-    const r = (
-      al_truthy(pr[0])
-        ? xalDupMergeOne(xalDupExtractDefs(pr[1], null), head(paths), seen, strict)
-        : seen
-    );
-    if (stringp(r)) {
-      return r;
+    const src = xalReadInput(head(paths));
+    if ((src === null)) {
+      return ("Cannot read source during duplicate check: " + head(paths));
     } else {
-      return xalDupScanFiles(tail(paths), r, strict);
+      const pr = xalDupParse(src);
+      const r = (
+        al_truthy(pr[0])
+          ? xalDupMergeOne(xalDupExtractDefs(pr[1], null), head(paths), seen, strict)
+          : seen
+      );
+      if (stringp(r)) {
+        return r;
+      } else {
+        return xalDupScanFiles(tail(paths), r, strict);
+      }
     }
   }
 }
@@ -1589,10 +1594,10 @@ export function xalManifestDupErrPar(paths: unknown, workers: unknown): unknown 
   }
 }
 
-/** Read and resolve all source file paths from an Alien manifest file. */
+/** Read and resolve all source file paths from a regular Alien manifest file. */
 /** @caps (!fs-ro !try) */
 export function xalReadManifest(manifestPath: string): unknown {
-  const text = ((xalStatQuiet(manifestPath) === null) ? null : xalReadInput(manifestPath));
+  const text = xalReadRegular(manifestPath);
   if ((text === null)) {
     return [null, ("Manifest file not found or unreadable: " + manifestPath)];
   } else {

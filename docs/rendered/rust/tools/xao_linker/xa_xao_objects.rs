@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 256 fns, 0 structs | 42 effectful]
+// [Alien pure view (rust) | 258 fns, 0 structs | 42 effectful]
 // effects: sys-exec=10, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -860,11 +860,16 @@ pub fn xal_readlink_quiet(p: String) -> Val {
     }
 }
 
-/// Read a non-directory file under xa-try, returning nil if missing or unreadable.
+/// Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices.
+pub fn xal_reg_stat_p(st: Val) -> bool {
+    ((!st.is_none()) && ((nth(2, st) & 61440) == 32768))
+}
+
+/// Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable.
 // !caps: (!fs-ro !try)
 pub fn xal_read_regular(path: String) -> Val {
     let st = xal_stat_quiet(path);
-    if (st.is_none() || al_truthy(&(nth(3, st)))) {
+    if (!al_truthy(&(xal_reg_stat_p(st)))) {
         None
     } else {
         xal_read_input(path)
@@ -1422,6 +1427,15 @@ pub fn xal_parse_int_slice(s: String, start: i64, end: i64) -> Val {
                 (0, None)
             }
         }
+    } else {
+        xal_parse_int_digits(s, start, end, 0)
+    }
+}
+
+/// Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0').
+pub fn xal_parse_uint_slice(s: String, start: i64, end: i64) -> Val {
+    if (start >= end) {
+        (0, None)
     } else {
         xal_parse_int_digits(s, start, end, 0)
     }
@@ -3593,7 +3607,7 @@ fn xal_macho_load_metas_loop(idx: i64, n: i64, fvec: Vec<Val>, src_map: Val, com
             let src = if al_truthy(&(cached)) {
                 cached
             } else {
-                al_or(xal_read_matching_source(fpath, fhash), || read_file(fpath))
+                al_or(xal_read_matching_source(fpath, fhash), || al_or(xal_read_input(fpath), || ""))
             };
             let meta = xal_macho_file_meta(src);
             xal_macho_write_meta_cache(mpath, mkey, meta);

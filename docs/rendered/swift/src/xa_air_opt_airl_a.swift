@@ -148,25 +148,13 @@ func xaAirOptLEvalBin(_ opstr: Any?, _ a: Any?, _ b: Any?) -> Any? {
         return xaAirOptLEvalBin64(opstr, a, b)
     } else if opstr == "l.add" {
         let r = a + b
-        if xaAirLFixnumFits(r) != nil {
-            return (true, r)
-        } else {
-            return nil
-        }
+        return (true, (xaAirLFixnumFits(r) != nil ? r : xaAirOptKbWrap(r)))
     } else if opstr == "l.sub" {
         let r = a - b
-        if xaAirLFixnumFits(r) != nil {
-            return (true, r)
-        } else {
-            return nil
-        }
+        return (true, (xaAirLFixnumFits(r) != nil ? r : xaAirOptKbWrap(r)))
     } else if opstr == "l.mul" {
         let r = a * b
-        if xaAirLFixnumFits(r) != nil {
-            return (true, r)
-        } else {
-            return nil
-        }
+        return (true, (xaAirLFixnumFits(r) != nil ? r : xaAirOptKbWrap(r)))
     } else if opstr == "l.and" {
         return (true, a & b)
     } else if opstr == "l.or" {
@@ -2449,15 +2437,50 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             nacc,
             true
         )
+    } else if (xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs)) != nil {
+        return xaAirOptR2EmitMulReassoc(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0M,
+            ci64M,
+            cb1M,
+            notB1M,
+            defM,
+            subst,
+            ext1,
+            tmpId,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            ins,
+            fit61M,
+            allocM,
+            fstore1,
+            xaAirOptR2MatchMulReassoc(opstr, a0, a1, ca, cb, defM, attrs)
+        )
     } else if (opstr == "l.mul" &&
-        ((cb != nil && xaAirOptPow2Exp(cb.1) >= 1) || (ca != nil && xaAirOptPow2Exp(ca.1) >= 1))) {
-        let rightP = (cb != nil && xaAirOptPow2Exp(cb.1) >= 1)
+        ((cb != nil && xaAirOptR2Pow2Exp64(cb.1) >= 1) || (ca != nil && xaAirOptR2Pow2Exp64(ca.1) >= 1))) {
+        let rightP = (cb != nil && xaAirOptR2Pow2Exp64(cb.1) >= 1)
         let xOp = (rightP != nil ? a0 : a1)
-        let k = xaAirOptPow2Exp((rightP != nil ? cb.1 : ca.1))
+        let k = xaAirOptR2Pow2Exp64((rightP != nil ? cb.1 : ca.1))
         let nins = xaAirMkInst(dsts, "l.shl", [xOp, ["imm-i", k]], facts, isrc, attrs)
         let isT0 = (k >= 3 || (xaAirOptLOpTag0P(xOp, tag0M)) != nil)
         let ntag0 = (isT0 != nil ? tag0M.merging([d0: true]) { _, new in new } : tag0M)
-        let ndef = defM.merging([d0: ["shl", xOp, k]]) { _, new in new }
+        let ndef = ({
+            let d1 = defM.merging([d0: ["shl", xOp, k]]) { _, new in new }
+            if k == 3 {
+                return d1.merging(["!s3!": true]) { _, new in new }
+            } else {
+                return d1
+            }
+        }())
         return xaAirOptLSrInsts(
             insts,
             i + 1,
@@ -2486,7 +2509,7 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
             ci64M,
             cb1M,
             notB1M,
-            defM,
+            xaAirOptR2RecMulDef(defM, d0, opstr, a0, a1, ca, cb, valtbl),
             subst,
             ext1,
             tmpId,
@@ -2634,9 +2657,9 @@ private func xaAirOptLSrBinopBits(_ insts: [Any], _ i: Int64, _ n: Int64, _ valt
 private func xaAirOptLSrBinop(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ blocks: Any?, _ tag0M: Any?, _ ci64M: Any?, _ cb1M: Any?, _ notB1M: Any?, _ defM: Any?, _ subst: Any?, _ ext1: Any?, _ tmpId: Any?, _ acc: Any?, _ chg: Any?, _ accKeep: Any?, _ nchgKeep: Any?, _ d0: Any?, _ dsts: Any?, _ opstr: Any?, _ args: Any?, _ facts: Any?, _ isrc: Any?, _ attrs: Any?, _ ins: Any?, _ fit61M: Any?, _ allocM: Any?, _ fstore1: Any?) -> Any? {
     let a0 = nth(0, args)
     let a1 = nth(1, args)
-    let ca = xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks)
-    let cb = xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks)
-    let cfold = ((ca != nil && cb != nil) ? xaAirOptLEvalBin(opstr, ca.1, cb.1) : nil)
+    let ca = (xaAirOptR2HoistedOpP(a0) != nil ? nil : xaAirOptLOpConstI64X(a0, ci64M, valtbl, blocks))
+    let cb = (xaAirOptR2HoistedOpP(a1) != nil ? nil : xaAirOptLOpConstI64X(a1, ci64M, valtbl, blocks))
+    let cfold = ((ca != nil && cb != nil && !(xaAirOptR2HoistedVarP(d0) != nil)) ? xaAirOptLEvalBin(opstr, ca.1, cb.1) : nil)
     let addRe = ((cfold == nil && (opstr == "l.add" || opstr == "l.sub")) ? xaAirOptLMatchAddImm(opstr, a0, a1, ca, cb, defM) : nil)
     if cfold != nil {
         let rv = cfold.1

@@ -603,24 +603,28 @@ template <typename A = AlVal>
 }
 
 /// 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-/// Read a source file under xa-try, returning nil on I/O error.
+/// Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xal_read_input(std::string path) {
-  const auto result = al_try([=]() -> AlVal {
-    return al_read_file(path);
-  });
-  if (al_eq(al_at_c<0>(result), al_sym("ok"))) {
-    return al_at_c<1>(result);
-  } else {
+  if (!al_truthy(xal_reg_stat_p(xal_stat_quiet(path)))) {
     return nullptr;
+  } else {
+    const auto result = al_try([=]() -> AlVal {
+      return al_read_file(path);
+    });
+    if (al_eq(al_at_c<0>(result), al_sym("ok"))) {
+      return al_at_c<1>(result);
+    } else {
+      return nullptr;
+    }
   }
 }
 
-/// Stat and read a non-directory file without !try for worker actor contexts.
+/// Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 // effects: !fs-ro
 [[nodiscard]] AlVal xal_read_input_notry(std::string path) {
   const auto st = al_sys_stat(path);
-  if (al_is_null(st) || al_truthy(al_nth(int64_t{3}, st))) {
+  if (!al_truthy(xal_reg_stat_p(st))) {
     return nullptr;
   } else {
     return al_read_file(path);
@@ -637,8 +641,11 @@ template <typename A = AlVal>
     const auto idx = al_head(it);
     const auto p = al_tail(it);
     const auto st = xal_stat_quiet(p);
-    if (al_is_null(st)) {
-      return std::vector<AlVal>{al_sym("err"), al_cat("Source file not found or inaccessible: ", p)};
+    if (!al_truthy(xal_reg_stat_p(st))) {
+      return std::vector<AlVal>{
+        al_sym("err"),
+        al_cat("Source file not found or not a regular file: ", p),
+      };
     } else {
       const auto sz = al_head(st);
       const auto mt = al_head(al_tail(st));
@@ -776,8 +783,8 @@ template <typename A = AlVal>
   } else {
     const auto p = al_head(paths);
     const auto st = xal_stat_quiet(p);
-    if (al_is_null(st)) {
-      return std::make_tuple(nullptr, nullptr, al_cat("Source file not found or inaccessible: ", p));
+    if (!al_truthy(xal_reg_stat_p(st))) {
+      return std::make_tuple(nullptr, nullptr, al_cat("Source file not found or not a regular file: ", p));
     } else {
       const auto sz = al_head(st);
       const auto mt = al_head(al_tail(st));
@@ -814,7 +821,7 @@ template <typename A = AlVal>
       return std::make_tuple(nullptr, nullptr, al_cat("Cannot read source file: ", p));
     } else {
       const auto st = al_if((al_len(src) == al_head(st0)), [&]() { return st0; }, [&]() { return xal_stat_quiet(p); });
-      if (al_is_null(st)) {
+      if (!al_truthy(xal_reg_stat_p(st))) {
         return std::make_tuple(nullptr, nullptr, al_cat("Cannot stat source file: ", p));
       } else {
         const auto sz = al_head(st);
@@ -842,7 +849,7 @@ template <typename A = AlVal>
   } else {
     const auto p = al_head(paths);
     const auto st = xal_stat_quiet(p);
-    if (al_is_null(st) || (al_head(st) >= remaining)) {
+    if ((!al_truthy(xal_reg_stat_p(st))) || (al_head(st) >= remaining)) {
       return nullptr;
     } else {
       return xal_source_work_collect(

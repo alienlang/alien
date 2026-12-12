@@ -457,7 +457,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return al_cons(nullptr, "missing value for --fuel");
       } else {
         const auto fs = al_head(rem);
-        const auto fv = al_if((al_len(fs) > int64_t{19}), [&]() { return nullptr; }, [&]() { return xaire_parse_int_str(fs); });
+        const auto fv = [&]() -> AlVal {
+          if ((al_len(fs) == int64_t{0}) ||
+            (al_len(fs) > int64_t{19}) ||
+            (al_at_c<0>(fs) == int64_t{45})) {
+            return nullptr;
+          } else {
+            return xaire_parse_int_str(fs);
+          }
+        }();
         if (al_is_null(fv) || (!al_truthy(fixnump(fv))) || (fv < int64_t{0})) {
           return al_cons(nullptr, al_cat("invalid --fuel value: ", fs));
         } else {

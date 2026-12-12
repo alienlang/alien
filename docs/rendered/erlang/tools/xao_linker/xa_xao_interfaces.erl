@@ -15,22 +15,26 @@ xal_dispatch_init(Pids, Jobs, Pending) ->
     end.
 
 %% 8a. Parallel Source Content Hashing (keeps 3.5MB+ source strings OFF main thread GC heap!)
-%% Read a source file under xa-try, returning nil on I/O error.
+%% Read a regular source file under xa-try, returning nil on missing, non-regular (dir/FIFO/device), or I/O error.
 % !caps: (!fs-ro !try)
 % -spec xal_read_input(string()) -> any().
 xal_read_input(Path) ->
-    Result = al_try(fun() -> read_file(Path) end),
-    case (al_at(Result, 0) =:= ok) of
-        true -> al_at(Result, 1);
-        false -> nil
+    case (not al_truthy(xal_reg_stat_p(xal_stat_quiet(Path)))) of
+        true -> nil;
+        false ->
+            Result = al_try(fun() -> read_file(Path) end),
+            case (al_at(Result, 0) =:= ok) of
+                true -> al_at(Result, 1);
+                false -> nil
+            end
     end.
 
-%% Stat and read a non-directory file without !try for worker actor contexts.
+%% Stat and read a regular file without !try for worker actor contexts (rejecting directories, FIFOs, and devices).
 % !caps: !fs-ro
 % -spec xal_read_input_notry(string()) -> any().
 xal_read_input_notry(Path) ->
     St = sys_stat(Path),
-    case ((St =:= nil orelse St =:= []) orelse al_truthy(al_nth(3, St))) of
+    case (not al_truthy(xal_reg_stat_p(St))) of
         true -> nil;
         false -> read_file(Path)
     end.
@@ -46,8 +50,8 @@ xal_hash_batch_loop(Items, Acc) ->
             Idx = al_car(It),
             P = al_cdr(It),
             St = xal_stat_quiet(P),
-            case (St =:= nil orelse St =:= []) of
-                true -> al_vec([err, ("Source file not found or inaccessible: " ++ P)]);
+            case (not al_truthy(xal_reg_stat_p(St))) of
+                true -> al_vec([err, ("Source file not found or not a regular file: " ++ P)]);
                 false ->
                     Sz = al_car(St),
                     Mt = al_car(al_cdr(St)),
@@ -157,8 +161,8 @@ xal_hash_seq_fstats_srcs(Paths, Idx, Acc, SrcMap, TotSz) ->
         false ->
             P = al_car(Paths),
             St = xal_stat_quiet(P),
-            case (St =:= nil orelse St =:= []) of
-                true -> {values, nil, nil, ("Source file not found or inaccessible: " ++ P)};
+            case (not al_truthy(xal_reg_stat_p(St))) of
+                true -> {values, nil, nil, ("Source file not found or not a regular file: " ++ P)};
                 false ->
                     Sz = al_car(St),
                     Mt = al_car(al_cdr(St)),
@@ -201,7 +205,7 @@ xal_hash_seq_fstats_pre(Psts, Idx, Acc, SrcMap, TotSz) ->
                         true -> St0;
                         false -> xal_stat_quiet(P)
                     end,
-                    case (St =:= nil orelse St =:= []) of
+                    case (not al_truthy(xal_reg_stat_p(St))) of
                         true -> {values, nil, nil, ("Cannot stat source file: " ++ P)};
                         false ->
                             Sz = al_car(St),
@@ -232,7 +236,7 @@ xal_source_work_collect(Paths, Remaining, Acc) ->
         false ->
             P = al_car(Paths),
             St = xal_stat_quiet(P),
-            case ((St =:= nil orelse St =:= []) orelse (al_car(St) >= Remaining)) of
+            case ((not al_truthy(xal_reg_stat_p(St))) orelse (al_car(St) >= Remaining)) of
                 true -> nil;
                 false ->
                     xal_source_work_collect(

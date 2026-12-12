@@ -181,22 +181,13 @@ def xa_air_opt_l_eval_bin(opstr, a, b):
         return xa_air_opt_l_eval_bin64(opstr, a, b)
     elif al_equal(opstr, "l.add"):
         r = (a + b)
-        if al_truthy(xa_air_l_fixnum_fits(r)):
-            return cons(True, r)
-        else:
-            return None
+        return cons(True, (r if al_truthy(xa_air_l_fixnum_fits(r)) else xa_air_opt_kb_wrap(r)))
     elif al_equal(opstr, "l.sub"):
         r = (a - b)
-        if al_truthy(xa_air_l_fixnum_fits(r)):
-            return cons(True, r)
-        else:
-            return None
+        return cons(True, (r if al_truthy(xa_air_l_fixnum_fits(r)) else xa_air_opt_kb_wrap(r)))
     elif al_equal(opstr, "l.mul"):
         r = (a * b)
-        if al_truthy(xa_air_l_fixnum_fits(r)):
-            return cons(True, r)
-        else:
-            return None
+        return cons(True, (r if al_truthy(xa_air_l_fixnum_fits(r)) else xa_air_opt_kb_wrap(r)))
     elif al_equal(opstr, "l.and"):
         return cons(True, (a & b))
     elif al_equal(opstr, "l.or"):
@@ -1649,16 +1640,47 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
         nfit = (map_put(map_put(map_put(fit61_m, t1, True), t2, True), d0, True) if (k >= 3) else fit61_m)
         ndef = map_put(def_m, d0, [sym("select-i64"), c_op, [sym("var"), t1], [sym("var"), t2]])
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, ndef, subst, [nfit, alloc_m, fstore1], tail(tr2), nacc, True)
+    elif (not (xa_air_opt_r2_match_mul_reassoc(opstr, a0, a1, ca, cb, def_m, attrs) is None)):
+        return xa_air_opt_r2_emit_mul_reassoc(
+            insts,
+            i,
+            n,
+            valtbl,
+            blocks,
+            tag0_m,
+            ci64_m,
+            cb1_m,
+            not_b1_m,
+            def_m,
+            subst,
+            ext1,
+            tmp_id,
+            acc,
+            chg,
+            d0,
+            dsts,
+            facts,
+            isrc,
+            attrs,
+            ins,
+            fit61_m,
+            alloc_m,
+            fstore1,
+            xa_air_opt_r2_match_mul_reassoc(opstr, a0, a1, ca, cb, def_m, attrs)
+        )
     elif (al_equal(opstr, "l.mul") and
-        (((not (cb is None)) and (xa_air_opt_pow2_exp(tail(cb)) >= 1)) or
-            ((not (ca is None)) and (xa_air_opt_pow2_exp(tail(ca)) >= 1)))):
-        right_p = (al_bool((not (cb is None))) and al_bool((xa_air_opt_pow2_exp(tail(cb)) >= 1)))
+        (((not (cb is None)) and (xa_air_opt_r2_pow2_exp64(tail(cb)) >= 1)) or
+            ((not (ca is None)) and (xa_air_opt_r2_pow2_exp64(tail(ca)) >= 1)))):
+        right_p = (al_bool((not (cb is None))) and al_bool((xa_air_opt_r2_pow2_exp64(tail(cb)) >= 1)))
         x_op = (a0 if al_truthy(right_p) else a1)
-        k = xa_air_opt_pow2_exp((tail(cb) if al_truthy(right_p) else tail(ca)))
+        k = xa_air_opt_r2_pow2_exp64((tail(cb) if al_truthy(right_p) else tail(ca)))
         nins = xa_air_mk_inst(dsts, "l.shl", [x_op, [sym("imm-i"), k]], facts, isrc, attrs)
         is_t0 = (True if (k >= 3) else xa_air_opt_l_op_tag0_p(x_op, tag0_m))
         ntag0 = (map_put(tag0_m, d0, True) if al_truthy(is_t0) else tag0_m)
-        ndef = map_put(def_m, d0, [sym("shl"), x_op, k])
+        ndef = (
+            lambda d1:
+                (map_put(d1, "!s3!", True) if al_num_eq(k, 3) else d1)
+        )(map_put(def_m, d0, [sym("shl"), x_op, k]))
         return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, ntag0, ci64_m, cb1_m, not_b1_m, ndef, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, True), True)
     elif (not (xa_air_opt_l_match_mul_k(opstr, a0, a1, ca, cb, def_m, tag0_m) is None)):
         return xa_air_opt_l_sr_mul_k(
@@ -1671,7 +1693,7 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
             ci64_m,
             cb1_m,
             not_b1_m,
-            def_m,
+            xa_air_opt_r2_rec_mul_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl),
             subst,
             ext1,
             tmp_id,
@@ -1738,11 +1760,19 @@ def xa_air_opt_l_sr_binop_bits(insts: list[Any], i: int, n: int, valtbl, blocks,
 def xa_air_opt_l_sr_binop(insts: list[Any], i: int, n: int, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, dsts, opstr, args, facts, isrc, attrs, ins, fit61_m, alloc_m, fstore1):
     a0 = nth(0, args)
     a1 = nth(1, args)
-    ca = xa_air_opt_l_op_const_i64_x(a0, ci64_m, valtbl, blocks)
-    cb = xa_air_opt_l_op_const_i64_x(a1, ci64_m, valtbl, blocks)
+    ca = (
+        None
+        if al_truthy(xa_air_opt_r2_hoisted_op_p(a0))
+        else xa_air_opt_l_op_const_i64_x(a0, ci64_m, valtbl, blocks)
+    )
+    cb = (
+        None
+        if al_truthy(xa_air_opt_r2_hoisted_op_p(a1))
+        else xa_air_opt_l_op_const_i64_x(a1, ci64_m, valtbl, blocks)
+    )
     cfold = (
         xa_air_opt_l_eval_bin(opstr, tail(ca), tail(cb))
-        if ((not (ca is None)) and (not (cb is None)))
+        if ((not (ca is None)) and (not (cb is None)) and (not al_truthy(xa_air_opt_r2_hoisted_var_p(d0))))
         else None
     )
     add_re = (
