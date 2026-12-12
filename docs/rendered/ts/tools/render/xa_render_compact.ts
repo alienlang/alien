@@ -664,13 +664,13 @@ export function xarFmtCompactFlatLoop(stk: unknown, out: unknown): unknown {
     } else if (al_eq(item, true)) {
       return xarFmtCompactFlatLoop(rem, cons("t", out));
     } else if (symbolp(item)) {
-      return xarFmtCompactFlatLoop(rem, cons(al_str(item), out));
+      return xarFmtCompactFlatLoop(rem, cons(formatSexp(item), out));
     } else if (numberp(item)) {
       return xarFmtCompactFlatLoop(rem, cons(al_str(item), out));
     } else if (f64p(item)) {
       return xarFmtCompactFlatLoop(rem, cons(al_str(item), out));
     } else if (stringp(item)) {
-      return xarFmtCompactFlatLoop(rem, cons(xarEscapeStr(item), out));
+      return xarFmtCompactFlatLoop(rem, cons(formatSexp(item), out));
     } else if (vecp(item)) {
       const relems = reverse(xarVecToList(item));
       const s1 = cons(cons(0n, ")"), rem);

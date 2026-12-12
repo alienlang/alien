@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 248 fns, 0 structs | 54 effectful]
+# [Alien pure view (python) | 249 fns, 0 structs | 55 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -772,6 +772,15 @@ def xac_try_lstat(path: str) -> Any:
         return al_at(r, 1)
     else:
         return None
+
+# Read a file under xa-try, returning `(cons t bytes)` or `(cons nil err-msg)` so CLI/JSON modes never backtrace on EACCES.
+# !caps: (!fs-ro !try)
+def xac_try_read_file(path: str) -> XacResult[Any]:
+    r = xa_try((lambda : read_file(path)))
+    if (vecp(r) and al_eq(al_at(r, 0), sym("ok"))):
+        return cons(True, al_at(r, 1))
+    else:
+        return cons(None, ("cannot read file: " + path))
 
 # Check via sys-stat that a path exists and is a regular file (S_IFREG).
 # !caps: (!fs-ro !try)

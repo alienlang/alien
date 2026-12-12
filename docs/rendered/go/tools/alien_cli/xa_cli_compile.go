@@ -1407,7 +1407,18 @@ func xacDebugParts(opts XacOpts, compiler string) []any {
 		cwd,
 		alOr(xacOrigLabel(opts, "file"), func() any { return alOr(man, func() any { return "" }) }),
 	)
-	prog := func() any { if alTruthy(man) { return xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) }; return alCons(entry, xacDebugImportPaths(opts, cwd, entry)) }()
+	prog := func() any {
+		if alTruthy(man) {
+			mr := xacTryReadFile(man)
+			if alTruthy(alHead(mr)) {
+				return xacAbsPaths(cwd, xacManifestDupPaths(alTail(mr), 0, xacDirname(man), nil), nil)
+			} else {
+				return nil
+			}
+		} else {
+			return alCons(entry, xacDebugImportPaths(opts, cwd, entry))
+		}
+	}()
 	rt := xacDebugRtSources(cwd, compiler, (!(alGet(opts, "acr") == nil)))
 	return []any{cwd, prog, alTail(rt), xacDebugMaps(alGet(opts, "debug-prefix-map-rev"), nil), alHead(rt)}
 }

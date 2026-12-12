@@ -131,7 +131,10 @@ xao_parse_args_loop(Args, Opts) ->
                                                                 false -> case (A =:= "--self-test") of
                                                                     true -> xao_parse_args_loop(Rest, al_put(Opts, "self-test", true));
                                                                     false -> case (A =:= "--") of
-                                                                        true -> al_cons(true, Opts);
+                                                                        true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                            true -> al_cons(true, Opts);
+                                                                            false -> al_cons(nil, ("unexpected argument after --: " ++ al_car(Rest)))
+                                                                        end;
                                                                         false -> al_cons(nil, ("unknown argument: " ++ A))
                                                                     end
                                                                 end

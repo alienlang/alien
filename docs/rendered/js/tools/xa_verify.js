@@ -5,6 +5,7 @@
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -50,7 +51,7 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
  * T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
  * and the Wave-T21 closed-world dyn and inline-refinement suite.
  */
-/** @caps (!io !try) */
+/** @caps (!io !fs-ro !try) */
 function xanRunSelfTest() {
   const t0 = sysTimeNs();
   const p1 = xanStKernelForgeries();
@@ -86,6 +87,10 @@ function xanRunSelfTest() {
   const pt18c = xanStT18cBorrows();
   const pt21 = xanStT21DynRefines();
   const pt21a = xanStT21aNewtypes();
+  const pfs = (
+    al_bool((!al_truthy(xanRegularFileP("/dev/null")))) &&
+    al_bool((!al_truthy(xanRegularFileP("/nonexistent_xan_reg_probe"))))
+  );
   const ok = (
     al_truthy(p1)
       ? (
@@ -144,7 +149,11 @@ function xanRunSelfTest() {
                                                                                                                 al_truthy(p28)
                                                                                                                   ? (
                                                                                                                     al_truthy(p29)
-                                                                                                                      ? (al_truthy(p30) ? (al_truthy(pt18c) ? (al_truthy(pt21) ? pt21a : null) : null) : null)
+                                                                                                                      ? (
+                                                                                                                        al_truthy(p30)
+                                                                                                                          ? (al_truthy(pt18c) ? (al_truthy(pt21) ? (al_truthy(pt21a) ? pfs : null) : null) : null)
+                                                                                                                          : null
+                                                                                                                      )
                                                                                                                       : null
                                                                                                                   )
                                                                                                                   : null

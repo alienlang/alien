@@ -599,7 +599,7 @@ fun xarFmtCompactFlatLoop(stk: Any?, out: Any?): Any? {
                 return xarFmtCompactFlatLoop(rem, Pair("t", out))
             }
             symbolp(item) -> {
-                return xarFmtCompactFlatLoop(rem, Pair(item.toString(), out))
+                return xarFmtCompactFlatLoop(rem, Pair(formatSexp(item), out))
             }
             numberp(item) -> {
                 return xarFmtCompactFlatLoop(rem, Pair(item.toString(), out))
@@ -608,7 +608,7 @@ fun xarFmtCompactFlatLoop(stk: Any?, out: Any?): Any? {
                 return xarFmtCompactFlatLoop(rem, Pair(item.toString(), out))
             }
             stringp(item) -> {
-                return xarFmtCompactFlatLoop(rem, Pair(xarEscapeStr(item), out))
+                return xarFmtCompactFlatLoop(rem, Pair(formatSexp(item), out))
             }
             vecp(item) -> {
                 val relems = reverse(xarVecToList(item))

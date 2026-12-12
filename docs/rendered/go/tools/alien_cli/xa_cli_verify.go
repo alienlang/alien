@@ -3336,81 +3336,87 @@ func xacVerifyFile(opts XacOpts, compiler string, leanBin string, leanExe string
 // Snapshot input source, count contracts, and run --verify (certifying alien-opt + both optimized and original snapshots if --opt).
 // !caps: (!io !fs !exec !try)
 func xacVerifySnapshot(opts XacOpts, selfDir string, compiler string, leanBin string, leanExe string, srcFile string, libs XacStrset, origLabel string, dir string, t0 int64) int64 {
-	source := xacPathJoin(dir, "source.aln")
-	_ = writeFile(source, readFile(srcFile))
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "verify", e, 1, t0)),
-		contractsCnt(xacCountContractsFile(source))(),
+		srcBytes(xacTryReadFile(srcFile))(),
 		func() any {
-			if (alGet(opts, "opt") == nil) {
-				return xacVerifyFile(
-					opts,
-					compiler,
-					leanBin,
-					leanExe,
-					source,
-					libs,
-					origLabel,
-					dir,
-					contractsCnt,
-					0,
-					t0,
-					true,
-				)
-			} else {
-				return xacLetOkWith(
-					e(xacErrOpts(opts, "verify", e, 1, t0)),
-					(optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
-					func() any {
-						optPair := alAt(optInfo, 0)
-						optRw := alAt(optInfo, 1)
+			source := xacPathJoin(dir, "source.aln")
+			_ = writeFile(source, srcBytes)
+			return xacLetOkWith(
+				e(xacErrOpts(opts, "verify", e, 1, t0)),
+				contractsCnt(xacCountContractsFile(source))(),
+				func() any {
+					if (alGet(opts, "opt") == nil) {
+						return xacVerifyFile(
+							opts,
+							compiler,
+							leanBin,
+							leanExe,
+							source,
+							libs,
+							origLabel,
+							dir,
+							contractsCnt,
+							0,
+							t0,
+							true,
+						)
+					} else {
 						return xacLetOkWith(
-							e(
-								func() any {
-									xacCleanupOptPair(optPair)
-									return xacErrOpts(opts, "verify", e, 1, t0)
-								}(),
-							),
-							(optThms(xacVerifyOptCert(leanExe, alHead(optPair), selfDir, optRw)))(),
+							e(xacErrOpts(opts, "verify", e, 1, t0)),
+							(optInfo(xacRunOptForVerify(opts, selfDir, source)))(),
 							func() any {
-								rc := xacVerifyFile(
-									opts,
-									compiler,
-									leanBin,
-									leanExe,
-									alTail(optPair),
-									libs,
-									origLabel,
-									dir,
-									contractsCnt,
-									optThms,
-									t0,
-									nil,
+								optPair := alAt(optInfo, 0)
+								optRw := alAt(optInfo, 1)
+								return xacLetOkWith(
+									e(
+										func() any {
+											xacCleanupOptPair(optPair)
+											return xacErrOpts(opts, "verify", e, 1, t0)
+										}(),
+									),
+									(optThms(xacVerifyOptCert(leanExe, alHead(optPair), selfDir, optRw)))(),
+									func() any {
+										rc := xacVerifyFile(
+											opts,
+											compiler,
+											leanBin,
+											leanExe,
+											alTail(optPair),
+											libs,
+											origLabel,
+											dir,
+											contractsCnt,
+											optThms,
+											t0,
+											nil,
+										)
+										xacCleanupOptPair(optPair)
+										if (rc == 0) {
+											return xacVerifyFile(
+												opts,
+												compiler,
+												leanBin,
+												leanExe,
+												source,
+												libs,
+												origLabel,
+												dir,
+												contractsCnt,
+												optThms,
+												t0,
+												true,
+											)
+										} else {
+											return rc
+										}
+									}(),
 								)
-								xacCleanupOptPair(optPair)
-								if (rc == 0) {
-									return xacVerifyFile(
-										opts,
-										compiler,
-										leanBin,
-										leanExe,
-										source,
-										libs,
-										origLabel,
-										dir,
-										contractsCnt,
-										optThms,
-										t0,
-										true,
-									)
-								} else {
-									return rc
-								}
 							}(),
 						)
-					}(),
-				)
-			}
+					}
+				}(),
+			)
 		}(),
 	)
 }
@@ -3606,76 +3612,82 @@ func xacVerifyNativeFile(opts XacOpts, compiler string, verifyBin string, source
 // Snapshot input source, count specs/laws, and run native certification (verifying both optimized and original when --opt is set).
 // !caps: (!io !fs !exec !try)
 func xacVerifyNativeSnapshot(opts XacOpts, selfDir string, compiler string, verifyBin string, srcFile string, libs XacStrset, origLabel string, dir string, t0 int64) int64 {
-	source := xacPathJoin(dir, "source.aln")
-	_ = writeFile(source, readFile(srcFile))
 	return xacLetOkWith(
 		e(xacErrOpts(opts, "verify-native", e, 1, t0)),
-		counts(xacCountNativeSpecsAndLawsFile(source))(),
+		srcBytes(xacTryReadFile(srcFile))(),
 		func() any {
-			contractsCnt := alHead(counts)
-			lawsCnt := alTail(counts)
-			if (alGet(opts, "opt") == nil) {
-				return xacVerifyNativeFile(
-					opts,
-					compiler,
-					verifyBin,
-					source,
-					libs,
-					origLabel,
-					dir,
-					contractsCnt,
-					lawsCnt,
-					0,
-					0,
-					t0,
-					true,
-				)
-			} else {
-				return xacLetOkWith(
-					e(xacErrOpts(opts, "verify-native", e, 1, t0)),
-					(optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
-					func() any {
-						optPair := alAt(optInfo, 0)
-						optRw := alAt(optInfo, 1)
-						optCerts := alAt(optInfo, 2)
-						rc := xacVerifyNativeFile(
+			source := xacPathJoin(dir, "source.aln")
+			_ = writeFile(source, srcBytes)
+			return xacLetOkWith(
+				e(xacErrOpts(opts, "verify-native", e, 1, t0)),
+				counts(xacCountNativeSpecsAndLawsFile(source))(),
+				func() any {
+					contractsCnt := alHead(counts)
+					lawsCnt := alTail(counts)
+					if (alGet(opts, "opt") == nil) {
+						return xacVerifyNativeFile(
 							opts,
 							compiler,
 							verifyBin,
-							alTail(optPair),
+							source,
 							libs,
 							origLabel,
 							dir,
 							contractsCnt,
 							lawsCnt,
-							optRw,
-							optCerts,
+							0,
+							0,
 							t0,
-							nil,
+							true,
 						)
-						xacCleanupOptPair(optPair)
-						if (rc == 0) {
-							return xacVerifyNativeFile(
-								opts,
-								compiler,
-								verifyBin,
-								source,
-								libs,
-								origLabel,
-								dir,
-								contractsCnt,
-								lawsCnt,
-								optRw,
-								optCerts,
-								t0,
-								true,
-							)
-						} else {
-							return rc
-						}
-					}(),
-				)
-			}
+					} else {
+						return xacLetOkWith(
+							e(xacErrOpts(opts, "verify-native", e, 1, t0)),
+							(optInfo(xacRunOptForVerifyNative(opts, selfDir, verifyBin, source)))(),
+							func() any {
+								optPair := alAt(optInfo, 0)
+								optRw := alAt(optInfo, 1)
+								optCerts := alAt(optInfo, 2)
+								rc := xacVerifyNativeFile(
+									opts,
+									compiler,
+									verifyBin,
+									alTail(optPair),
+									libs,
+									origLabel,
+									dir,
+									contractsCnt,
+									lawsCnt,
+									optRw,
+									optCerts,
+									t0,
+									nil,
+								)
+								xacCleanupOptPair(optPair)
+								if (rc == 0) {
+									return xacVerifyNativeFile(
+										opts,
+										compiler,
+										verifyBin,
+										source,
+										libs,
+										origLabel,
+										dir,
+										contractsCnt,
+										lawsCnt,
+										optRw,
+										optCerts,
+										t0,
+										true,
+									)
+								} else {
+									return rc
+								}
+							}(),
+						)
+					}
+				}(),
+			)
 		}(),
 	)
 }

@@ -3537,9 +3537,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         return xac_let_err_with(
           e(al_cons(nullptr, e)),
           (mpath(xac_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
-          [&]() -> AlVal {
-            const auto mtxt = al_read_file(mpath);
-            return xac_let_ok(
+          xac_let_ok_with(
+            e(al_cons(nullptr, al_cat("Module error: ", e))),
+            mtxt(xac_try_read_file(mpath))(),
+            xac_let_ok(
               (info(xac_mc_scan_file_imports(mc_ctx, mpath, mtxt)))(),
               [&]() -> AlVal {
                 const auto inlines = al_at_c<0>(info);
@@ -3574,8 +3575,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                   );
                 }
               }()
-            );
-          }()
+            )
+          )
         );
       }
     }
@@ -3652,66 +3653,71 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     if (al_eq(al_head(mc_res), al_sym("err"))) {
       return mc_res;
     } else {
-      const auto src = al_read_file(entry_path);
-      const auto mc_ctx = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
-      if (!xac_src_may_have_import_code_p(src)) {
-        return al_cons(al_sym("direct"), al_cons(entry_path, src));
-      } else {
-        return xac_let_ok_with(
-          e(al_cons(al_sym("err"), e)),
-          (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
-          [&]() -> AlVal {
-            const auto inlines = al_at_c<0>(info);
-            const auto imps = al_at_c<1>(info);
-            const auto ext_imps = xac_filter_ext_imports_loop(imps, inlines, nullptr);
-            if (al_is_null(ext_imps)) {
-              return al_cons(al_sym("direct"), al_cons(entry_path, src));
-            } else {
-              const auto entry_dir = xac_dirname(entry_path);
-              const auto lib_dir = al_get(opts, "lib-dir");
-              const auto entry_r = xac_prep_mod_root(entry_dir);
-              const auto lib_r = xac_prep_mod_root(lib_dir);
-              const auto init_st = xac_push_visit_frames(al_reverse(ext_imps), int64_t{1}, {});
-              return xac_let_ok_with(
-                e(al_cons(al_sym("err"), e)),
-                (mods(
-                  xac_resolve_dfs_prepped(
-                    init_st,
-                    AlMap{},
-                    nullptr,
-                    AlMap{},
-                    int64_t{0},
-                    {},
-                    entry_dir,
-                    lib_dir,
-                    entry_r,
-                    lib_r,
-                    mc_ctx
-                  )
-                ))(),
-                [&]() -> AlVal {
-                  const auto pairs = xac_dep_source_pairs(mods, {});
-                  if (xac_module_output_alias_p(al_get(opts, "bin"), pairs) ||
-                    (al_truthy(al_get(opts, "expand-macros")) &&
-                      xac_module_output_alias_p(al_get(opts, "lean-out"), pairs))) {
-                    return al_cons(al_sym("err"), "output aliases an imported source");
-                  } else {
-                    return al_cons(al_sym("mods"), al_append(mods, al_list(
-                      std::vector<AlVal>{
-                        al_cons(entry_path, src),
+      return xac_let_ok_with(
+        e(al_cons(al_sym("err"), e)),
+        src(xac_try_read_file(entry_path))(),
+        [&]() -> AlVal {
+          const auto mc_ctx = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
+          if (!xac_src_may_have_import_code_p(src)) {
+            return al_cons(al_sym("direct"), al_cons(entry_path, src));
+          } else {
+            return xac_let_ok_with(
+              e(al_cons(al_sym("err"), e)),
+              (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
+              [&]() -> AlVal {
+                const auto inlines = al_at_c<0>(info);
+                const auto imps = al_at_c<1>(info);
+                const auto ext_imps = xac_filter_ext_imports_loop(imps, inlines, nullptr);
+                if (al_is_null(ext_imps)) {
+                  return al_cons(al_sym("direct"), al_cons(entry_path, src));
+                } else {
+                  const auto entry_dir = xac_dirname(entry_path);
+                  const auto lib_dir = al_get(opts, "lib-dir");
+                  const auto entry_r = xac_prep_mod_root(entry_dir);
+                  const auto lib_r = xac_prep_mod_root(lib_dir);
+                  const auto init_st = xac_push_visit_frames(al_reverse(ext_imps), int64_t{1}, {});
+                  return xac_let_ok_with(
+                    e(al_cons(al_sym("err"), e)),
+                    (mods(
+                      xac_resolve_dfs_prepped(
+                        init_st,
+                        AlMap{},
                         nullptr,
-                        nullptr,
-                        nullptr,
-                        al_vec_get_or(info, int64_t{3}, nullptr),
+                        AlMap{},
+                        int64_t{0},
+                        {},
+                        entry_dir,
+                        lib_dir,
+                        entry_r,
+                        lib_r,
+                        mc_ctx
+                      )
+                    ))(),
+                    [&]() -> AlVal {
+                      const auto pairs = xac_dep_source_pairs(mods, {});
+                      if (xac_module_output_alias_p(al_get(opts, "bin"), pairs) ||
+                        (al_truthy(al_get(opts, "expand-macros")) &&
+                          xac_module_output_alias_p(al_get(opts, "lean-out"), pairs))) {
+                        return al_cons(al_sym("err"), "output aliases an imported source");
+                      } else {
+                        return al_cons(al_sym("mods"), al_append(mods, al_list(
+                          std::vector<AlVal>{
+                            al_cons(entry_path, src),
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                            al_vec_get_or(info, int64_t{3}, nullptr),
+                          }
+                        )));
                       }
-                    )));
-                  }
-                }()
-              );
-            }
-          }()
-        );
-      }
+                    }()
+                  );
+                }
+              }()
+            );
+          }
+        }()
+      );
     }
   }
 }

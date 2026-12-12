@@ -285,7 +285,7 @@ xao_run_optimize_file(Opts) ->
                 false -> case ((not (LawsPath =:= nil orelse LawsPath =:= [])) andalso
                     (not (LeanProofPath =:= nil orelse LeanProofPath =:= []))) of
                     true -> xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
-                    false -> case (not al_truthy(xao_regular_file_p(InPath))) of
+                    false -> case (not al_truthy(xao_mod_file_p(InPath))) of
                         true -> xao_err(("input file not found: " ++ InPath));
                         false -> T0 = sys_time_ns(),
                         BaseLaws = xao_builtin_laws(),

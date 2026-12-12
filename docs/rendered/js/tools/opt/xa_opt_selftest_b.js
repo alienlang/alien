@@ -1,5 +1,5 @@
 // [Alien pure view (js) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=17, spawn=2
+// effects: sys-exec=20, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5790,16 +5790,42 @@ function xaoRunSelfTestIn(tmpDir) {
     (() => {
       const symTgt = (tmpDir + "/opt_sym_tgt.txt");
       const symOut = (tmpDir + "/opt_sym.out");
+      const elA = (tmpDir + "/opt_eloop_a.aln");
+      const elB = (tmpDir + "/opt_eloop_b.aln");
+      const ff = (tmpDir + "/opt_fifo.aln");
       const _w = writeFile(symTgt, "KEEP");
       const _l = sysExec(["/bin/ln", "-s", symTgt, symOut], "");
+      const _la = sysExec(["/bin/ln", "-s", elB, elA], "");
+      const _lb = sysExec(["/bin/ln", "-s", elA, elB], "");
+      const mkf = sysExec(["/usr/bin/mkfifo", ff], "");
       const eSym = xaoValidateOutPath("--out", symOut);
       const eDir = xaoValidateOutPath("--out", tmpDir);
       const eOk = xaoValidateOutPath("--out", (tmpDir + "/opt_ok.aln"));
+      const pDdBad = xaoParseArgsLoop(["--file", symTgt, "--", "--bogus"], xaoDefaultOpts());
+      const pDdOk = xaoParseArgsLoop(["--file", symTgt, "--"], xaoDefaultOpts());
       const outOk = (
         al_bool((!(eSym === null))) &&
-        (al_bool((!(eDir === null))) && (al_bool((eOk === null)) && al_equal(readFile(symTgt), "KEEP")))
+        (
+          al_bool((!(eDir === null))) &&
+          (
+            al_bool((eOk === null)) &&
+            (
+              al_bool((!al_truthy(xaoModFileP(elA)))) &&
+              (
+                al_bool((!al_truthy(xaoModFileP("/dev/null")))) &&
+                (
+                  (al_bool((!(head(mkf) === 0n))) || al_bool((!al_truthy(xaoModFileP(ff))))) &&
+                  (
+                    al_bool((head(pDdBad) === null)) &&
+                    (al_bool((!(head(pDdOk) === null))) && al_equal(readFile(symTgt), "KEEP"))
+                  )
+                )
+              )
+            )
+          )
+        )
       );
-      print(("  [" + (al_truthy(outOk) ? "PASS" : "FAIL") + "] cli-out-symlink-and-dir-guard"));
+      print(("  [" + (al_truthy(outOk) ? "PASS" : "FAIL") + "] cli-out-symlink-eloop-fifo-and-dashdash-guard"));
       return outOk;
     })(),
     xaoStFinishLeanChain(chain, certs)

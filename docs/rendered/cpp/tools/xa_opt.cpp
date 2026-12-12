@@ -728,7 +728,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return xao_err(out_err);
   } else if ((!al_is_null(laws_path)) && (!al_is_null(lean_proof_path))) {
     return xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
-  } else if (!al_truthy(xao_regular_file_p(in_path))) {
+  } else if (!al_truthy(xao_mod_file_p(in_path))) {
     return xao_err(al_cat("input file not found: ", in_path));
   } else {
     const auto t0 = al_sys_time_ns();

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 176 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7332,7 +7332,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                   fold,
                   lane_wm,
                   al_nth(int64_t{1}, lrw),
-                  inv_rm
+                  inv_rm,
+                  dst,
+                  lane0
                 );
               }
             }
@@ -7668,13 +7670,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Verify all scratch slots in `ws` are proven dead in `after`.
+/// Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
 // local
-[[nodiscard]] AlVal xa_be_x64_st_slots_dead_p(auto ws, auto after) {
+[[nodiscard]] AlVal xa_be_x64_st_slots_dead_p(auto ws, auto after, auto ir_all, auto lh, int64_t raw_hi) {
   if (al_is_null(ws)) {
     return true;
-  } else if (al_truthy(xa_be_x64_st_slot_dead_p(after, al_head(ws), int64_t{12}))) {
-    return xa_be_x64_st_slots_dead_p(al_tail(ws), after);
+  } else if (al_truthy(xa_be_x64_st_slot_dead_p(after, al_head(ws), int64_t{12})) ||
+    ((raw_hi < int64_t{0}) &&
+      (al_head(ws) < raw_hi) &&
+      al_truthy(xa_be_x64_st_slot_out_ok(ir_all, lh, al_head(ws), int64_t{0})))) {
+    return xa_be_x64_st_slots_dead_p(al_tail(ws), after, ir_all, lh, raw_hi);
   } else {
     return nullptr;
   }
@@ -8474,8 +8479,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-[[nodiscard]] AlVal xa_be_x64_st_analyze(auto orig_rev, auto after_jcc, auto acc, auto entry_live, auto exit_live, int64_t ref_cnt) {
+/// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+/// optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+[[nodiscard]] AlVal xa_be_x64_st_analyze_x(auto orig_rev, auto after_jcc, auto acc, auto entry_live, auto exit_live, int64_t ref_cnt, auto ir_all, auto lh, int64_t raw_hi) {
   const auto lm = [&]() -> AlVal {
     if ((ref_cnt == int64_t{1}) &&
       ((entry_live & int64_t{65536}) == int64_t{0}) &&
@@ -8531,7 +8537,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (!al_truthy(xa_be_x64_i32_fits(al_head(al_head(lds))))) ||
         ((nl == int64_t{8}) &&
           (!(al_truthy(xa_be_x64_i32_fits((al_head(al_head(lds)) + int64_t{32})))))) ||
-        (!(al_truthy(xa_be_x64_st_slots_dead_p(al_at_c<9>(s), after_jcc)))) ||
+        (!(al_truthy(xa_be_x64_st_slots_dead_p(al_at_c<9>(s), after_jcc, ir_all, lh, raw_hi)))) ||
         (al_eq(kind, al_sym("jl-m")) && al_has(al_at_c<8>(s), al_head(lim)))) {
         return nullptr;
       } else {
@@ -8609,5 +8615,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }
+}
+
+/// 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+[[nodiscard]] AlVal xa_be_x64_st_analyze(auto orig_rev, auto after_jcc, auto acc, auto entry_live, auto exit_live, int64_t ref_cnt) {
+  return xa_be_x64_st_analyze_x(
+    orig_rev,
+    after_jcc,
+    acc,
+    entry_live,
+    exit_live,
+    ref_cnt,
+    nullptr,
+    nullptr,
+    int64_t{0}
+  );
 }
 

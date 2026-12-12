@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 176 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4999,7 +4999,9 @@ pub fn xa_be_x64_lf_analyze(orig_rev: Val, acc: Val, entry_live: Val, exit_live:
                                     fold,
                                     lane_wm,
                                     nth(1, lrw),
-                                    inv_rm
+                                    inv_rm,
+                                    dst,
+                                    lane0
                                 ]
                             }
                         }
@@ -5244,13 +5246,16 @@ fn xa_be_x64_st_slot_dead_p(xs: Val, off: Val, fuel: i64) -> Val {
     }
 }
 
-/// Verify all scratch slots in `ws` are proven dead in `after`.
+/// Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
 // local
-fn xa_be_x64_st_slots_dead_p(ws: Val, after: Val) -> Val {
+fn xa_be_x64_st_slots_dead_p(ws: Val, after: Val, ir_all: Val, lh: Val, raw_hi: i64) -> Val {
     if ws.is_none() {
         true
-    } else if al_truthy(&(xa_be_x64_st_slot_dead_p(after, head(ws), 12))) {
-        xa_be_x64_st_slots_dead_p(tail(ws), after)
+    } else if (al_truthy(&(xa_be_x64_st_slot_dead_p(after, head(ws), 12))) ||
+        ((raw_hi < 0) &&
+            (head(ws) < raw_hi) &&
+            al_truthy(&(xa_be_x64_st_slot_out_ok(ir_all, lh, head(ws), 0))))) {
+        xa_be_x64_st_slots_dead_p(tail(ws), after, ir_all, lh, raw_hi)
     } else {
         None
     }
@@ -5781,8 +5786,9 @@ fn xa_be_x64_st_pick_mode(u0: Val) -> Val {
     }
 }
 
-/// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-pub fn xa_be_x64_st_analyze(orig_rev: Val, after_jcc: Val, acc: Val, entry_live: Val, exit_live: Val, ref_cnt: i64) -> Val {
+/// Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+/// optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+pub fn xa_be_x64_st_analyze_x(orig_rev: Val, after_jcc: Val, acc: Val, entry_live: Val, exit_live: Val, ref_cnt: i64, ir_all: Val, lh: Val, raw_hi: i64) -> Val {
     let lm = if ((ref_cnt == 1) && ((entry_live & 65536) == 0) && ((exit_live & 65536) == 0)) {
         xa_be_x64_st_match_latch(orig_rev, acc)
     } else {
@@ -5829,7 +5835,7 @@ pub fn xa_be_x64_st_analyze(orig_rev: Val, after_jcc: Val, acc: Val, entry_live:
                 (al_eq(kind, sym("jl-m")) && (!((um & al_wrap((1 << (lim_r & 63)))) == 0))) ||
                 (!al_truthy(&(xa_be_x64_i32_fits(head(head(lds)))))) ||
                 ((nl == 8) && (!(al_truthy(&(xa_be_x64_i32_fits((head(head(lds)) + 32))))))) ||
-                (!(al_truthy(&(xa_be_x64_st_slots_dead_p(s[9], after_jcc))))) ||
+                (!(al_truthy(&(xa_be_x64_st_slots_dead_p(s[9], after_jcc, ir_all, lh, raw_hi))))) ||
                 (al_eq(kind, sym("jl-m")) && s[8].contains_key(head(lim)))) {
                 None
             } else {
@@ -5881,5 +5887,10 @@ pub fn xa_be_x64_st_analyze(orig_rev: Val, after_jcc: Val, acc: Val, entry_live:
             }
         }
     }
+}
+
+/// 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+pub fn xa_be_x64_st_analyze(orig_rev: Val, after_jcc: Val, acc: Val, entry_live: Val, exit_live: Val, ref_cnt: i64) -> Val {
+    xa_be_x64_st_analyze_x(orig_rev, after_jcc, acc, entry_live, exit_live, ref_cnt, None, None, 0)
 }
 

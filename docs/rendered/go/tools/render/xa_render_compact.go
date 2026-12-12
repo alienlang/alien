@@ -734,13 +734,13 @@ func xarFmtCompactFlatLoop(stk any, out any) any {
 		} else if alEq(item, true) {
 			return xarFmtCompactFlatLoop(rem, alCons("t", out))
 		} else if symbolp(item) {
-			return xarFmtCompactFlatLoop(rem, alCons(alStr(item), out))
+			return xarFmtCompactFlatLoop(rem, alCons(formatSexp(item), out))
 		} else if numberp(item) {
 			return xarFmtCompactFlatLoop(rem, alCons(alStr(item), out))
 		} else if f64p(item) {
 			return xarFmtCompactFlatLoop(rem, alCons(alStr(item), out))
 		} else if stringp(item) {
-			return xarFmtCompactFlatLoop(rem, alCons(xarEscapeStr(item), out))
+			return xarFmtCompactFlatLoop(rem, alCons(formatSexp(item), out))
 		} else if vecp(item) {
 			relems := reverse(xarVecToList(item))
 			s1 := alCons(alCons(0, ")"), rem)

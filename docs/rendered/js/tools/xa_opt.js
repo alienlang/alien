@@ -317,7 +317,7 @@ function xaoRunOptimizeFile(opts) {
     return xaoErr(outErr);
   } else if (((!(lawsPath === null)) && (!(leanProofPath === null)))) {
     return xaoErr("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
-  } else if ((!al_truthy(xaoRegularFileP(inPath)))) {
+  } else if ((!al_truthy(xaoModFileP(inPath)))) {
     return xaoErr(("input file not found: " + inPath));
   } else {
     const t0 = sysTimeNs();

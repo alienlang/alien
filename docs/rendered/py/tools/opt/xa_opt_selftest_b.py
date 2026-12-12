@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 57 fns, 0 structs | 53 effectful]
-# effects: sys-exec=17, spawn=2
+# effects: sys-exec=20, spawn=2
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -5689,30 +5689,69 @@ def xao_run_self_test_in(tmp_dir):
                 (
                     lambda sym_out:
                         (
-                            lambda _w:
+                            lambda el_a:
                                 (
-                                    lambda _l:
+                                    lambda el_b:
                                         (
-                                            lambda e_sym:
+                                            lambda ff:
                                                 (
-                                                    lambda e_dir:
+                                                    lambda _w:
                                                         (
-                                                            lambda e_ok:
+                                                            lambda _l:
                                                                 (
-                                                                    lambda out_ok:
-                                                                        (print(("  [" + ("PASS" if al_truthy(out_ok) else "FAIL") + "] cli-out-symlink-and-dir-guard")), out_ok)[-1]
-                                                                )((
-                                                                        al_bool((not (e_sym is None))) and
+                                                                    lambda _la:
                                                                         (
-                                                                            al_bool((not (e_dir is None))) and
-                                                                            (al_bool((e_ok is None)) and al_equal(read_file(sym_tgt), "KEEP"))
-                                                                        )
-                                                                    ))
-                                                        )(xao_validate_out_path("--out", (tmp_dir + "/opt_ok.aln")))
-                                                )(xao_validate_out_path("--out", tmp_dir))
-                                        )(xao_validate_out_path("--out", sym_out))
-                                )(sys_exec(["/bin/ln", "-s", sym_tgt, sym_out], ""))
-                        )(write_file(sym_tgt, "KEEP"))
+                                                                            lambda _lb:
+                                                                                (
+                                                                                    lambda mkf:
+                                                                                        (
+                                                                                            lambda e_sym:
+                                                                                                (
+                                                                                                    lambda e_dir:
+                                                                                                        (
+                                                                                                            lambda e_ok:
+                                                                                                                (
+                                                                                                                    lambda p_dd_bad:
+                                                                                                                        (
+                                                                                                                            lambda p_dd_ok:
+                                                                                                                                (
+                                                                                                                                    lambda out_ok:
+                                                                                                                                        (print(("  [" + ("PASS" if al_truthy(out_ok) else "FAIL") + "] cli-out-symlink-eloop-fifo-and-dashdash-guard")), out_ok)[-1]
+                                                                                                                                )((
+                                                                                                                                        al_bool((not (e_sym is None))) and
+                                                                                                                                        (
+                                                                                                                                            al_bool((not (e_dir is None))) and
+                                                                                                                                            (
+                                                                                                                                                al_bool((e_ok is None)) and
+                                                                                                                                                (
+                                                                                                                                                    al_bool((not al_truthy(xao_mod_file_p(el_a)))) and
+                                                                                                                                                    (
+                                                                                                                                                        al_bool((not al_truthy(xao_mod_file_p("/dev/null")))) and
+                                                                                                                                                        (
+                                                                                                                                                            (al_bool((not al_num_eq(head(mkf), 0))) or al_bool((not al_truthy(xao_mod_file_p(ff))))) and
+                                                                                                                                                            (
+                                                                                                                                                                al_bool((head(p_dd_bad) is None)) and
+                                                                                                                                                                (al_bool((not (head(p_dd_ok) is None))) and al_equal(read_file(sym_tgt), "KEEP"))
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    ))
+                                                                                                                        )(xao_parse_args_loop(["--file", sym_tgt, "--"], xao_default_opts()))
+                                                                                                                )(xao_parse_args_loop(["--file", sym_tgt, "--", "--bogus"], xao_default_opts()))
+                                                                                                        )(xao_validate_out_path("--out", (tmp_dir + "/opt_ok.aln")))
+                                                                                                )(xao_validate_out_path("--out", tmp_dir))
+                                                                                        )(xao_validate_out_path("--out", sym_out))
+                                                                                )(sys_exec(["/usr/bin/mkfifo", ff], ""))
+                                                                        )(sys_exec(["/bin/ln", "-s", el_a, el_b], ""))
+                                                                )(sys_exec(["/bin/ln", "-s", el_b, el_a], ""))
+                                                        )(sys_exec(["/bin/ln", "-s", sym_tgt, sym_out], ""))
+                                                )(write_file(sym_tgt, "KEEP"))
+                                        )((tmp_dir + "/opt_fifo.aln"))
+                                )((tmp_dir + "/opt_eloop_b.aln"))
+                        )((tmp_dir + "/opt_eloop_a.aln"))
                 )((tmp_dir + "/opt_sym.out"))
         )((tmp_dir + "/opt_sym_tgt.txt")),
         xao_st_finish_lean_chain(chain, certs)
