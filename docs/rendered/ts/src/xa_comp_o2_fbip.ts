@@ -3035,7 +3035,7 @@ function xaAirR1PushPinned(v: readonly unknown[], i: bigint, n: bigint, acc: unk
 }
 
 // local
-function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[], i: bigint, b: bigint, coldM: unknown, um: unknown, vt: unknown, taken: unknown, sinkM: unknown, csubM: unknown, kept: unknown, chg: unknown): unknown {
+function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[], i: bigint, b: bigint, coldM: unknown, um: unknown, vt: unknown, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, kept: unknown, chg: unknown): unknown {
   if ((i < 0n)) {
     return [xaAirListToVec(kept), taken, sinkM, csubM, chg];
   } else {
@@ -3048,7 +3048,11 @@ function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[
       pairp(tgts)
         ? (
           (!(al_eq(tgts, sym("many"))))
-            ? (al_truthy(xaAirR1PureSinkOpP(op)) ? xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) : null)
+            ? (
+              (!csubM.has(b))
+                ? (al_truthy(xaAirR1PureSinkOpP(op)) ? xaAirR1NoValArgsP(xaAirInstArgs(ins), vt) : null)
+                : null
+            )
             : null
         )
         : null
@@ -3057,9 +3061,10 @@ function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[
       (tail(tgts) === null) &&
       (!(head(tgts) === b)) &&
       coldM.has(head(tgts)) &&
+      (!csubM.has(head(tgts))) &&
       (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tgts), dn)))))) {
       const t0 = head(tgts);
-      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null))), csubM, kept, true);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null))), csubM, sunkFrom, kept, true);
     } else if ((al_truthy(can) &&
       pairp(tail(tgts)) &&
       (tail(tail(tgts)) === null) &&
@@ -3067,6 +3072,12 @@ function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[
       (!(head(tail(tgts)) === b)) &&
       coldM.has(head(tgts)) &&
       coldM.has(head(tail(tgts))) &&
+      (!sunkFrom.has(head(tgts))) &&
+      (!sunkFrom.has(head(tail(tgts)))) &&
+      (!sinkM.has(head(tgts))) &&
+      (!sinkM.has(head(tail(tgts)))) &&
+      (!csubM.has(head(tgts))) &&
+      (!csubM.has(head(tail(tgts)))) &&
       (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tgts), dn)))) &&
       (!(al_truthy(xaAirR1BlkPinnedUsesP(blocks, head(tail(tgts)), dn)))))) {
       const t0 = head(tgts);
@@ -3084,9 +3095,9 @@ function xaAirR1SinkScanBlk(blocks: readonly unknown[], insts: readonly unknown[
       const sm1 = mapPut(sinkM, t0, cons(ins, (sinkM.get(t0) ?? null)));
       const sm2 = mapPut(sm1, t1, cons(ins2, (sm1.get(t1) ?? null)));
       const cs1 = mapPut(csubM, t1, mapPut((csubM.has(t1) ? (csubM.get(t1) ?? null) : new Map()), dn, [sym("var"), dn2]));
-      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, mapPut(taken, dn2, true), sm2, cs1, kept, true);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, mapPut(taken, dn2, true), sm2, cs1, sunkFrom, kept, true);
     } else {
-      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, sinkM, csubM, cons(ins, kept), chg);
+      return xaAirR1SinkScanBlk(blocks, insts, al_wrap((i - 1n)), b, coldM, um, vt, taken, sinkM, csubM, sunkFrom, cons(ins, kept), chg);
     }
   }
 }
@@ -3102,17 +3113,19 @@ function xaAirR1ColdSet(blocks: readonly unknown[], b: bigint, nb: bigint, m: un
 }
 
 // local
-function xaAirR1SinkBlks(blocks: readonly unknown[], b: bigint, nb: bigint, coldM: unknown, um: unknown, vt: unknown, taken: unknown, sinkM: unknown, csubM: unknown, edits: unknown, chg: unknown): unknown {
-  if ((b >= nb)) {
+function xaAirR1SinkBlks(blocks: readonly unknown[], rrpo: unknown, coldM: unknown, um: unknown, vt: unknown, taken: unknown, sinkM: unknown, csubM: unknown, sunkFrom: unknown, edits: unknown, chg: unknown): unknown {
+  if ((rrpo === null)) {
     return [edits, sinkM, csubM, chg];
-  } else if (coldM.has(b)) {
-    return xaAirR1SinkBlks(blocks, al_wrap((b + 1n)), nb, coldM, um, vt, taken, sinkM, csubM, edits, chg);
+  } else if (coldM.has(head(rrpo))) {
+    return xaAirR1SinkBlks(blocks, tail(rrpo), coldM, um, vt, taken, sinkM, csubM, sunkFrom, edits, chg);
   } else {
+    const b = head(rrpo);
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
-    const r = xaAirR1SinkScanBlk(blocks, insts, al_wrap((al_len(insts) - 1n)), b, coldM, um, vt, taken, sinkM, csubM, null, null);
+    const r = xaAirR1SinkScanBlk(blocks, insts, al_wrap((al_len(insts) - 1n)), b, coldM, um, vt, taken, sinkM, csubM, sunkFrom, null, null);
+    const bchg = nth(4n, r);
     const ed1 = (
-      al_truthy(nth(4n, r))
+      al_truthy(bchg)
         ? mapPut(edits, b, xaAirMkBlk(
           b,
           xaAirBlkName(blk),
@@ -3123,7 +3136,7 @@ function xaAirR1SinkBlks(blocks: readonly unknown[], b: bigint, nb: bigint, cold
         ))
         : edits
     );
-    return xaAirR1SinkBlks(blocks, al_wrap((b + 1n)), nb, coldM, um, vt, nth(1n, r), nth(2n, r), nth(3n, r), ed1, (al_truthy(chg) ? chg : nth(4n, r)));
+    return xaAirR1SinkBlks(blocks, tail(rrpo), coldM, um, vt, nth(1n, r), nth(2n, r), nth(3n, r), (al_truthy(bchg) ? mapPut(sunkFrom, b, true) : sunkFrom), ed1, (al_truthy(chg) ? chg : bchg));
   }
 }
 
@@ -3196,12 +3209,18 @@ function xaAirOptR1SinkOnce(fn: unknown): unknown {
   if ((al_len(coldM) === 0n)) {
     return fn;
   } else {
-    const um = xaAirR1UsesBlks(blocks, 0n, nb, new Map());
-    const r = xaAirR1SinkBlks(blocks, 0n, nb, coldM, um, vt, new Map(), new Map(), new Map(), new Map(), null);
-    if ((!(al_truthy(nth(3n, r))))) {
+    const pri = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn));
+    const rpo = nth(1n, pri);
+    if ((!(xaListLen(rpo) === nb))) {
       return fn;
     } else {
-      return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0n, nb, nth(0n, r), nth(1n, r), nth(2n, r), null));
+      const um = xaAirR1UsesBlks(blocks, 0n, nb, new Map());
+      const r = xaAirR1SinkBlks(blocks, reverse(rpo), coldM, um, vt, new Map(), new Map(), new Map(), new Map(), new Map(), null);
+      if ((!(al_truthy(nth(3n, r))))) {
+        return fn;
+      } else {
+        return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0n, nb, nth(0n, r), nth(1n, r), nth(2n, r), null));
+      }
     }
   }
 }

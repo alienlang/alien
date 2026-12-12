@@ -4279,7 +4279,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 // local
-[[nodiscard]] AlVal xa_air_r1_sink_scan_blk(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto kept, auto chg) {
+[[nodiscard]] AlVal xa_air_r1_sink_scan_blk(std::vector<AlVal> blocks, std::vector<AlVal> insts, int64_t i, int64_t b, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto kept, auto chg) {
   if (i < int64_t{0}) {
     return al_list(xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg);
   } else {
@@ -4295,9 +4295,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (!(al_eq(tgts, al_sym("many")))),
           [&]() -> AlVal {
             return al_and(
-              xa_air_r1_pure_sink_op_p(op),
+              (!(al_has(csub_m, b))),
               [&]() -> AlVal {
-                return xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt);
+                return al_and(
+                  xa_air_r1_pure_sink_op_p(op),
+                  [&]() -> AlVal {
+                    return xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt);
+                  }
+                );
               }
             );
           }
@@ -4308,6 +4313,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_is_null(al_tail(tgts)) &&
       (!(al_head(tgts) == b)) &&
       al_has(cold_m, al_head(tgts)) &&
+      (!(al_has(csub_m, al_head(tgts)))) &&
       (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(tgts), dn))))) {
       const auto t0 = al_head(tgts);
       return xa_air_r1_sink_scan_blk(
@@ -4321,6 +4327,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         taken,
         al_put(sink_m, t0, al_cons(ins, al_get(sink_m, t0))),
         csub_m,
+        sunk_from,
         kept,
         true
       );
@@ -4331,6 +4338,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (!(al_head(al_tail(tgts)) == b)) &&
       al_has(cold_m, al_head(tgts)) &&
       al_has(cold_m, al_head(al_tail(tgts))) &&
+      (!(al_has(sunk_from, al_head(tgts)))) &&
+      (!(al_has(sunk_from, al_head(al_tail(tgts))))) &&
+      (!(al_has(sink_m, al_head(tgts)))) &&
+      (!(al_has(sink_m, al_head(al_tail(tgts))))) &&
+      (!(al_has(csub_m, al_head(tgts)))) &&
+      (!(al_has(csub_m, al_head(al_tail(tgts))))) &&
       (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(tgts), dn)))) &&
       (!(al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, al_head(al_tail(tgts)), dn))))) {
       const auto t0 = al_head(tgts);
@@ -4359,6 +4372,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_put(taken, dn2, true),
         sm2,
         cs1,
+        sunk_from,
         kept,
         true
       );
@@ -4374,6 +4388,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         taken,
         sink_m,
         csub_m,
+        sunk_from,
         al_cons(ins, kept),
         chg
       );
@@ -4397,24 +4412,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 // local
-[[nodiscard]] AlVal xa_air_r1_sink_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto edits, auto chg) {
-  if (b >= nb) {
+[[nodiscard]] AlVal xa_air_r1_sink_blks(std::vector<AlVal> blocks, auto rrpo, auto cold_m, auto um, auto vt, auto taken, auto sink_m, auto csub_m, auto sunk_from, auto edits, auto chg) {
+  if (al_is_null(rrpo)) {
     return al_list(edits, sink_m, csub_m, chg);
-  } else if (al_has(cold_m, b)) {
+  } else if (al_has(cold_m, al_head(rrpo))) {
     return xa_air_r1_sink_blks(
       blocks,
-      al_fx_add(b, int64_t{1}),
-      nb,
+      al_tail(rrpo),
       cold_m,
       um,
       vt,
       taken,
       sink_m,
       csub_m,
+      sunk_from,
       edits,
       chg
     );
   } else {
+    const auto b = al_head(rrpo);
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
     const auto r = xa_air_r1_sink_scan_blk(
@@ -4428,11 +4444,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
       taken,
       sink_m,
       csub_m,
+      sunk_from,
       nullptr,
       nullptr
     );
+    const auto bchg = al_nth(int64_t{4}, r);
     const auto ed1 = [&]() -> AlVal {
-      if (al_truthy(al_nth(int64_t{4}, r))) {
+      if (al_truthy(bchg)) {
         return al_put(edits, b, xa_air_mk_blk(
           b,
           xa_air_blk_name(blk),
@@ -4447,16 +4465,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }();
     return xa_air_r1_sink_blks(
       blocks,
-      al_fx_add(b, int64_t{1}),
-      nb,
+      al_tail(rrpo),
       cold_m,
       um,
       vt,
       al_nth(int64_t{1}, r),
       al_nth(int64_t{2}, r),
       al_nth(int64_t{3}, r),
+      al_if(al_truthy(bchg), [&]() { return al_put(sunk_from, b, true); }, [&]() { return sunk_from; }),
       ed1,
-      al_or(chg, [&]() -> AlVal { return al_nth(int64_t{4}, r); })
+      al_or(chg, [&]() -> AlVal { return bchg; })
     );
   }
 }
@@ -4552,35 +4570,41 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (al_len(cold_m) == int64_t{0}) {
     return fn;
   } else {
-    const auto um = xa_air_r1_uses_blks(blocks, int64_t{0}, nb, AlMap{});
-    const auto r = xa_air_r1_sink_blks(
-      blocks,
-      int64_t{0},
-      nb,
-      cold_m,
-      um,
-      vt,
-      AlMap{},
-      AlMap{},
-      AlMap{},
-      AlMap{},
-      nullptr
-    );
-    if (!(al_truthy(al_nth(int64_t{3}, r)))) {
+    const auto pri = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn));
+    const auto rpo = al_nth(int64_t{1}, pri);
+    if (!(xa_list_len(rpo) == nb)) {
       return fn;
     } else {
-      return xa_air_opt_rebuild_fn(
-        fn,
-        xa_air_r1_sink_apply(
-          blocks,
-          int64_t{0},
-          nb,
-          al_nth(int64_t{0}, r),
-          al_nth(int64_t{1}, r),
-          al_nth(int64_t{2}, r),
-          nullptr
-        )
+      const auto um = xa_air_r1_uses_blks(blocks, int64_t{0}, nb, AlMap{});
+      const auto r = xa_air_r1_sink_blks(
+        blocks,
+        al_reverse(rpo),
+        cold_m,
+        um,
+        vt,
+        AlMap{},
+        AlMap{},
+        AlMap{},
+        AlMap{},
+        AlMap{},
+        nullptr
       );
+      if (!(al_truthy(al_nth(int64_t{3}, r)))) {
+        return fn;
+      } else {
+        return xa_air_opt_rebuild_fn(
+          fn,
+          xa_air_r1_sink_apply(
+            blocks,
+            int64_t{0},
+            nb,
+            al_nth(int64_t{0}, r),
+            al_nth(int64_t{1}, r),
+            al_nth(int64_t{2}, r),
+            nullptr
+          )
+        );
+      }
     }
   }
 }

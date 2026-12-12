@@ -4077,7 +4077,7 @@ private func xaAirR1LhSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ m: Any?) -
 
 /// Also allow cloning `(l.shl x (i 3))` out of a `loop-header` block `B` when used solely in 2 strictly-dominated
 /// non-header-path blocks `{T0, T1}` (evicts header `l.shl` from hot loop arms like `p16-cover-walk` `els_1`!).
-private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ nb: Int64, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
+private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ nb: Int64, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ kept: Any?, _ chg: Any?) -> Any? {
     if i < 0 {
         return [xaAirListToVec(kept), taken, sinkM, csubM, chg]
     } else {
@@ -4087,11 +4087,13 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
         let dn = ((pairp(ds) && ds.1 == nil) ? xaAirVDstName(ds.0) : nil)
         let lca = (dn == nil ? nil : lm[dn])
         let can = (dn != nil &&
+            !(csubM.index(forKey: b) != nil) &&
             xaAirR1PureSinkOpP(op) != nil &&
             (xaAirR1NoValArgsP(xaAirInstArgs(ins), vt)) != nil)
         if (can != nil &&
             lca != nil &&
             !(lca == b) &&
+            !(csubM.index(forKey: lca) != nil) &&
             (xaAirR1DomP(b, lca, idom, nb)) != nil &&
             (xaAirR1NoLhPathP(lca, b, idom, lhM, nb)) != nil &&
             !((xaAirR1BlkPinnedUsesP(blocks, lca, dn)) != nil)) {
@@ -4109,6 +4111,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 taken,
                 sinkM.merging([lca: (ins, sinkM[lca])]) { _, new in new },
                 csubM,
+                sunkFrom,
                 kept,
                 true
             )
@@ -4123,6 +4126,12 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                     us.1.1 == nil &&
                     !(us.0 == b) &&
                     !(cadr(us) == b) &&
+                    !(sunkFrom.index(forKey: us.0) != nil) &&
+                    !(sunkFrom.index(forKey: cadr(us)) != nil) &&
+                    !(sinkM.index(forKey: us.0) != nil) &&
+                    !(sinkM.index(forKey: cadr(us)) != nil) &&
+                    !(csubM.index(forKey: us.0) != nil) &&
+                    !(csubM.index(forKey: cadr(us)) != nil) &&
                     (xaAirR1DomP(b, us.0, idom, nb)) != nil &&
                     (xaAirR1DomP(b, cadr(us), idom, nb)) != nil &&
                     (xaAirR1NoLhPathP(us.0, b, idom, lhM, nb)) != nil &&
@@ -4159,6 +4168,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 taken.merging([dn2: true]) { _, new in new },
                 sm2,
                 cs1,
+                sunkFrom,
                 kept,
                 true
             )
@@ -4177,6 +4187,7 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
                 taken,
                 sinkM,
                 csubM,
+                sunkFrom,
                 (ins, kept),
                 chg
             )
@@ -4184,10 +4195,11 @@ private func xaAirR1SbrScan(_ blocks: [Any], _ insts: [Any], _ i: Int64, _ b: In
     }
 }
 
-private func xaAirR1SbrBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
-    if b >= nb {
+private func xaAirR1SbrBlks(_ blocks: [Any], _ rrpo: Any?, _ nb: Int64, _ lm: Any?, _ um: Any?, _ idom: Any?, _ lhM: Any?, _ vt: Any?, _ taken: Any?, _ sinkM: Any?, _ csubM: Any?, _ sunkFrom: Any?, _ edits: Any?, _ chg: Any?) -> Any? {
+    if rrpo == nil {
         return [edits, sinkM, csubM, chg]
     } else {
+        let b = rrpo.0
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
         let r = xaAirR1SbrScan(
@@ -4204,11 +4216,13 @@ private func xaAirR1SbrBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lm: Any?
             taken,
             sinkM,
             csubM,
+            sunkFrom,
             nil,
             nil
         )
+        let bchg = nth(4, r)
         let ed1 = ({
-            if (nth(4, r)) != nil {
+            if bchg != nil {
                 return edits.merging([b: xaAirMkBlk(
                     b,
                     xaAirBlkName(blk),
@@ -4223,7 +4237,7 @@ private func xaAirR1SbrBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lm: Any?
         }())
         return xaAirR1SbrBlks(
             blocks,
-            b + 1,
+            rrpo.1,
             nb,
             lm,
             um,
@@ -4233,8 +4247,9 @@ private func xaAirR1SbrBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ lm: Any?
             nth(1, r),
             nth(2, r),
             nth(3, r),
+            (bchg != nil ? sunkFrom.merging([b: true]) { _, new in new } : sunkFrom),
             ed1,
-            (chg != nil || (nth(4, r)) != nil)
+            (chg != nil || bchg != nil)
         )
     }
 }
@@ -4248,15 +4263,20 @@ private func xaAirOptR1SinkBrOnce(_ fn: Any?) -> Any? {
         return fn
     } else {
         let pri = xaAirOptBlksPri(blocks, blkidx)
+        let rpo = nth(1, pri)
         let idom = nth(2, pri)
-        let lhM = xaAirR1LhSet(blocks, 0, nb, [:])
-        let lm = xaAirR1LcaBlks(blocks, 0, nb, [:], idom)
-        let um = xaAirR1UsesBlks(blocks, 0, nb, [:])
-        let r = xaAirR1SbrBlks(blocks, 0, nb, lm, um, idom, lhM, vt, [:], [:], [:], [:], nil)
-        if !((nth(3, r)) != nil) {
+        if !(xaListLen(rpo) == nb) {
             return fn
         } else {
-            return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+            let lhM = xaAirR1LhSet(blocks, 0, nb, [:])
+            let lm = xaAirR1LcaBlks(blocks, 0, nb, [:], idom)
+            let um = xaAirR1UsesBlks(blocks, 0, nb, [:])
+            let r = xaAirR1SbrBlks(blocks, reverse(rpo), nb, lm, um, idom, lhM, vt, [:], [:], [:], [:], [:], nil)
+            if !((nth(3, r)) != nil) {
+                return fn
+            } else {
+                return xaAirOptRebuildFn(fn, xaAirR1SinkApply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), nil))
+            }
         }
     }
 }

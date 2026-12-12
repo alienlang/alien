@@ -2101,7 +2101,7 @@ export function xaAirOptPwfFnRo(fn: unknown, roFns: unknown): unknown {
     }
   })()));
   const nm = al_str(xaAirFnName(res));
-  if ((al_truthy(xaAirOptLoopEnabledP(res)) && al_equal(nm, xaAirOptKdBaseNm(nm)))) {
+  if ((al_truthy(xaAirOptLoopEnabledP(res)) && al_equal(nm, xaAirOptKdPwfOwner(res, nm)))) {
     return xaAirOptLShlFactorFn(res);
   } else {
     return res;
@@ -4871,12 +4871,17 @@ export function xaAirOptKdCollectSeeds(fns: unknown, data: unknown): unknown {
   }
 }
 
-/** Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key. */
+/** Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`. */
 // local
-function xaAirOptKdBaseNm(nm: unknown): unknown {
+function xaAirOptKdPwfOwner(fn: unknown, nm: unknown): unknown {
   const n = al_len(nm);
   if (((n > 5n) && al_truthy(stringEqAt(nm, al_wrap((n - 5n)), "__pwf")))) {
-    return al_sub(nm, 0n, al_wrap((n - 5n)));
+    const base = al_sub(nm, 0n, al_wrap((n - 5n)));
+    if (al_equal(xaAirVGetAttr(xaAirFnAttrs(fn), "ipa-owner"), cons(true, base))) {
+      return base;
+    } else {
+      return nm;
+    }
   } else {
     return nm;
   }
@@ -4888,7 +4893,7 @@ export function xaAirOptKdApplyOne(fn: unknown, kdCtx: unknown): unknown {
     return fn;
   } else {
     const nm = al_str(xaAirFnName(fn));
-    const bnm = xaAirOptKdBaseNm(nm);
+    const bnm = xaAirOptKdPwfOwner(fn, nm);
     const okEsc = (al_bool((!head(kdCtx).has(nm))) && al_bool((!head(kdCtx).has(bnm))));
     const okMl = (al_truthy(okEsc) ? xaAirOptKdModLocalOkP(fn) : null);
     const fn1 = (
@@ -4910,11 +4915,7 @@ export function xaAirOptKdApplyOne(fn: unknown, kdCtx: unknown): unknown {
           }
         })()
     );
-    const hr = (
-      (al_truthy(okEsc) && (al_truthy(okMl) || (!(al_equal(nm, bnm)))))
-        ? (head(kdCtx).get(sym("__hrel_ipa__")) ?? null)
-        : null
-    );
+    const hr = (al_truthy(okMl) ? (head(kdCtx).get(sym("__hrel_ipa__")) ?? null) : null);
     if ((hr === null)) {
       return fn1;
     } else {

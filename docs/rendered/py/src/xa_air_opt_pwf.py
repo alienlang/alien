@@ -1785,7 +1785,7 @@ def xa_air_opt_pwf_fn_ro(fn, ro_fns):
             )
         ))))
     nm = str(xa_air_fn_name(res))
-    if (al_truthy(xa_air_opt_loop_enabled_p(res)) and al_equal(nm, xa_air_opt_kd_base_nm(nm))):
+    if (al_truthy(xa_air_opt_loop_enabled_p(res)) and al_equal(nm, xa_air_opt_kd_pwf_owner(res, nm))):
         return xa_air_opt_l_shl_factor_fn(res)
     else:
         return res
@@ -4156,12 +4156,16 @@ def xa_air_opt_kd_collect_seeds(fns, data):
     else:
         return cons(map_put(head(sr), sym("__hrel_ipa__"), hr), tail(sr))
 
-# Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
+# Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
 # local
-def xa_air_opt_kd_base_nm(nm):
+def xa_air_opt_kd_pwf_owner(fn, nm):
     n = al_len(nm)
     if ((n > 5) and al_truthy(string_eq_at(nm, al_wrap((n - 5)), "__pwf"))):
-        return al_sub(nm, 0, al_wrap((n - 5)))
+        base = al_sub(nm, 0, al_wrap((n - 5)))
+        if al_equal(xa_air_v_get_attr(xa_air_fn_attrs(fn), "ipa-owner"), cons(True, base)):
+            return base
+        else:
+            return nm
     else:
         return nm
 
@@ -4171,7 +4175,7 @@ def xa_air_opt_kd_apply_one(fn, kd_ctx):
         return fn
     else:
         nm = str(xa_air_fn_name(fn))
-        bnm = xa_air_opt_kd_base_nm(nm)
+        bnm = xa_air_opt_kd_pwf_owner(fn, nm)
         ok_esc = (al_bool((not (nm in head(kd_ctx)))) and al_bool((not (bnm in head(kd_ctx)))))
         ok_ml = (xa_air_opt_kd_mod_local_ok_p(fn) if al_truthy(ok_esc) else None)
         fn1 = (
@@ -4191,11 +4195,7 @@ def xa_air_opt_kd_apply_one(fn, kd_ctx):
                     )
             )(tail(kd_ctx).get(nm))
         )
-        hr = (
-            head(kd_ctx).get(sym("__hrel_ipa__"))
-            if (al_truthy(ok_esc) and (al_truthy(ok_ml) or (not al_equal(nm, bnm))))
-            else None
-        )
+        hr = (head(kd_ctx).get(sym("__hrel_ipa__")) if al_truthy(ok_ml) else None)
         if (hr is None):
             return fn1
         else:

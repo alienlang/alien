@@ -5261,7 +5261,7 @@ function xaAirOptLColdSinkFn(fn) {
     const predsM = nth(0n, pri);
     const rpo = nth(1n, pri);
     const idom = nth(2n, pri);
-    if (al_truthy(xaAirOptRpoHasHcaseP(rpo, blocks))) {
+    if (((!(xaListLen(rpo) === nb)) || al_truthy(xaAirOptRpoHasHcaseP(rpo, blocks)))) {
       return fn;
     } else {
       const rpoPos = xaAirOptBuildRpoNum(rpo, 0n, new Map());

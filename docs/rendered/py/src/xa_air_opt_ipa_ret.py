@@ -4973,18 +4973,44 @@ def xa_air_ipa_hrel_insts(insts, i: int, n: int, valtbl, cands, vrm, st, cm, npr
                         (lambda lb: (s1 if (lb is None) else map_put(s1, ("lbv:" + d0), lb)))(st.get(("lbv:" + av)))
                 )(map_put(st, ("ref:" + d0), xa_air_opt_dp_ref_get(av, st)))
         )(xa_air_v_op_arg1(head(args))) if (al_equal(op, "h.refine") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))) else ((
-            lambda lb, rb:
+            lambda lb:
                 (
-                    map_put(st, ("lbv:" + d0), cons(head(lb), (tail(lb) + head(rb))))
-                    if (pairp(lb) and
-                        pairp(rb) and
-                        (not (head(rb) is None)) and
-                        al_equal(head(rb), tail(rb)) and
-                        ((tail(lb) + head(rb)) >= 0) and
-                        ((tail(lb) + head(rb)) <= 64))
-                    else st
-                )
-        )(st.get(("lbv:" + xa_air_v_op_arg1(nth(0, args)))), xa_air_ipa_lr_val_rng(nth(1, args), vrm)) if (al_equal(op, "h.fx.sub") and
+                    lambda ra:
+                        (
+                            lambda rb:
+                                (
+                                    lambda k:
+                                        (
+                                            lambda no_wrap:
+                                                (
+                                                    map_put(st, ("lbv:" + d0), cons(head(lb), (tail(lb) + k)))
+                                                    if (pairp(lb) and al_truthy(no_wrap) and ((tail(lb) + k) >= 0) and ((tail(lb) + k) <= 64))
+                                                    else st
+                                                )
+                                        )((
+                                                al_bool((not (k is None))) and
+                                                (
+                                                    pairp(ra) and
+                                                    (
+                                                        al_bool((not (head(ra) is None))) and
+                                                        (
+                                                            al_bool(((head(ra) - k) >= -1152921504606846976)) and
+                                                            (
+                                                                al_bool((k >= 0)) or
+                                                                (al_bool((not (tail(ra) is None))) and al_bool(((tail(ra) - k) <= 1152921504606846975)))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            ))
+                                )((
+                                        head(rb)
+                                        if (pairp(rb) and (not (head(rb) is None)) and al_equal(head(rb), tail(rb)))
+                                        else None
+                                    ))
+                        )(xa_air_ipa_lr_val_rng(nth(1, args), vrm))
+                )(xa_air_ipa_lr_val_rng(nth(0, args), vrm))
+        )(st.get(("lbv:" + xa_air_v_op_arg1(nth(0, args))))) if (al_equal(op, "h.fx.sub") and
             pairp(args) and
             pairp(tail(args)) and
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var"))) else st)))))
