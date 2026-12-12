@@ -790,13 +790,17 @@
     (let ((lim (w/imin max-dgram peer-max-udp)))
       (if (fx<= lim 1200) 1140 (w/imax 1140 (fx- lim 48)))))
 
+  ;; Convert idle-ms to nanoseconds, clamped to [0, 57646075230] ms (~1.8 yr) so 61-bit ns math never wraps.
+  (def- idle-timeout-ns ((idle-ms i64)) -> i64
+    (fx* (w/imax 0 (w/imin idle-ms 57646075230)) 1000000))
+
   ;; Compute earliest connection timer deadline across calls, close, handshake, idle, PTO, and loss.
   (def ku-next-deadline ((state i64) (client bool) (calls i64) (crd i64) (linger i64) (born i64)
                          (hs-tmo i64) (last-rx i64) (idle-ms i64) (pto i64) (l0 i64) (l1 i64) (l2 i64)) -> i64
     (if (fx>= state 2) (w/dl-min calls linger)
       (w/dl-min (w/dl-min calls crd)
         (w/dl-min (if (or client (not (fx= state 0))) -1 (fx+ born hs-tmo))
-          (w/dl-min (fx+ last-rx (fx* idle-ms 1000000))
+          (w/dl-min (fx+ last-rx (idle-timeout-ns idle-ms))
             (w/dl-min pto (w/dl-min l0 (w/dl-min l1 l2))))))))
 
   ;; Highest space with send keys, preferring 1-RTT for application closes.
@@ -838,5 +842,5 @@
 
   ;; True when a connection has hit its idle timeout or unestablished server handshake timeout.
   (def conn-idle-expired ((now i64) (last-rx i64) (idle-ms i64) (client bool) (state i64) (born i64) (hs-tmo i64)) -> bool
-    (or (fx>= (fx- now last-rx) (fx* idle-ms 1000000))
+    (or (fx>= (fx- now last-rx) (idle-timeout-ns idle-ms))
         (and (not client) (fx= state 0) (fx>= (fx- now born) hs-tmo)))))
