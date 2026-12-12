@@ -5,7 +5,7 @@ Reproducible benchmark, cross-target parity (x86-64, AArch64, Wasm32, `alien-eva
 ## Files
 
 - `bench/u64/u64_bench.aln`: Alien BEFORE (`fx` split-limb) and AFTER (`u64` unboxed) implementations, built-in `bytes-xxh64`, and the two-accumulator `(list lo hi)` exit-materialization loop.
-- `bench/u64/u64_bench.cpp`: Work-equivalent C++20 reference (`-std=c++20 -O3`, `std::rotl`, `unsigned __int128`).
+- `bench/u64/u64_bench.cpp`: Work-equivalent C++20 reference (`-std=c++20 -O3 -march=x86-64-v3` on x86-64 for matched AVX2, `std::rotl`, `unsigned __int128`).
 - `bench/u64/run.sh`: Forward/reverse interleaved benchmark runner (`A,B,C` / `C,B,A`; `A,B,C,D` / `D,C,B,A` for `xxh64`) with CPU pinning (`taskset`), 1 warmup, `0.001 ms`-precision sample recording, median/IQR statistics computed directly from the stored samples, host/toolchain metadata capture, and bit-exact checksum checks. `BEFORE` runs separately (default `3` trials because split-limb takes `~2.8 s/trial`; set `U64_BENCH_BEFORE_TRIALS=7` for matched-N).
 - `bench/u64/results.json`: Captured output from `bench/u64/run.sh` with all summaries reproducible to `0.000 ms` from `samples_ms`.
 - `bench/u64/u64_wasm_values.aln`: Pure (`--caps none`, zero `!try`) Wasm32-safe value parity corpus covering all 25 `u64` builtins, interop, loops, `eq` identity, GC raw pointer-pattern stress, and `apply`.
