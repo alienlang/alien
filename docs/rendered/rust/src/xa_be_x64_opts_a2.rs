@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -847,7 +847,7 @@ fn xa_be_x64_dss_intra_rev(rxs: Val, gc_floor: Val, safe_slot_min: Val, pin_m: V
                 };
                 xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, d1, cons(ins, acc), chg)
             }
-            0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 51 | 59 | 60 | 63 | 64 | 65 | 66 | 67 | 68 | 72 | 73 | 74 | 75 | 186 | 191 | 238 => {
+            0 | 5 | 6 | 7 | 8 | 9 | 15 | 20 | 21 | 51 | 53 | 54 | 55 | 59 | 60 | 63 | 64 | 65 | 66 | 67 | 68 | 71 | 72 | 73 | 74 | 75 | 186 | 191 | 238 | 243 | 244 => {
                 xa_be_x64_dss_intra_rev(rest, gc_floor, safe_slot_min, pin_m, (if (dead_m.len() == 0) { dead_m } else { HashMap::new() }), cons(ins, acc), chg)
             }
             _ => {
@@ -1119,7 +1119,44 @@ fn xa_be_x64_dss_rebuild(blks: Vec<Val>, sum_2: Vec<Val>, b: i64, sm: Val, all_m
     }
 }
 
-/// Run cross-block backward spill-slot DSE when <= 60 tracked slots exist, else fall back to intra-block DSE.
+/// True when any string operand of `args` is a local label defined in `lbl-m`.
+// local
+fn xa_be_x64_dss_args_ref_lbl_p(args: Val, lbl_m: Val) -> Val {
+    if args.is_none() {
+        None
+    } else if (stringp(head(args)) && lbl_m.contains_key(head(args))) {
+        true
+    } else {
+        xa_be_x64_dss_args_ref_lbl_p(tail(args), lbl_m)
+    }
+}
+
+/// True when any non-label/non-branch instruction in `xs` references a local label in `lbl-m`
+/// (e.g. `h.catch.enter` taking a handler label via `op 15` or local continuations; indirect jump tables use `op 60`)
+/// or updates the catch stack (`op 71` `mov gs:[208], r`).
+// local
+fn xa_be_x64_dss_has_addr_lbl_p(xs: Val, lbl_m: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
+            xa_be_x64_dss_has_addr_lbl_p(tail(xs), lbl_m)
+        } else if (((op == 71) && (nth(1, ins) == 208)) ||
+            (((op == 15) || (op == 16)) && lbl_m.contains_key(nth(2, ins))) ||
+            (((op == 17) || (op == 47)) &&
+                (lbl_m.contains_key(nth(1, ins)) || lbl_m.contains_key(nth(2, ins)))) ||
+            al_truthy(&(xa_be_x64_dss_args_ref_lbl_p(tail(ins), lbl_m)))) {
+            true
+        } else {
+            xa_be_x64_dss_has_addr_lbl_p(tail(xs), lbl_m)
+        }
+    }
+}
+
+/// Run cross-block backward spill-slot DSE when <= 58 tracked slots exist and no local label has its address taken
+/// (failing closed to intra-block DSE on catch handlers / jump tables / non-convergent CFGs).
 // local
 fn xa_be_x64_dss_cfg(ir: Val, gc_floor: Val, safe_slot_min: Val, used_m: Val, pin_m: Val) -> Val {
     let sb = xa_be_x64_dss_slot_bits(map_keys(used_m), gc_floor, safe_slot_min, pin_m, 0, HashMap::new());
@@ -1138,9 +1175,7 @@ fn xa_be_x64_dss_cfg(ir: Val, gc_floor: Val, safe_slot_min: Val, used_m: Val, pi
         let blks = head(sp);
         let lbl_m = tail(sp);
         let nb = blks.len();
-        let sum_2 = xa_be_x64_dss_prep(blks, 0, nb, lbl_m, sm, all_m, None);
-        let lin = xa_be_x64_dss_fp(sum_2, nb, all_m, 32, vec![0; (nb) as usize]);
-        if lin.is_none() {
+        if al_truthy(&(xa_be_x64_dss_has_addr_lbl_p(ir, lbl_m))) {
             let r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, HashMap::new(), None, None);
             if al_truthy(&(tail(r))) {
                 head(r)
@@ -1148,18 +1183,29 @@ fn xa_be_x64_dss_cfg(ir: Val, gc_floor: Val, safe_slot_min: Val, used_m: Val, pi
                 ir
             }
         } else {
-            let res = xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((nb - 1)), sm, all_m, lin, None, None);
-            if al_truthy(&(tail(res))) {
-                head(res)
+            let sum_2 = xa_be_x64_dss_prep(blks, 0, nb, lbl_m, sm, all_m, None);
+            let lin = xa_be_x64_dss_fp(sum_2, nb, all_m, 32, vec![0; (nb) as usize]);
+            if lin.is_none() {
+                let r = xa_be_x64_dss_intra_rev(reverse(ir), gc_floor, safe_slot_min, pin_m, HashMap::new(), None, None);
+                if al_truthy(&(tail(r))) {
+                    head(r)
+                } else {
+                    ir
+                }
             } else {
-                ir
+                let res = xa_be_x64_dss_rebuild(blks, sum_2, al_wrap((nb - 1)), sm, all_m, lin, None, None);
+                if al_truthy(&(tail(res))) {
+                    head(res)
+                } else {
+                    ir
+                }
             }
         }
     }
 }
 
 /// Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
-/// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 60 spill slots).
+/// globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
 pub fn xa_be_x64_dead_slot_stores(ir: Val, fr: Val, safe_slot_min: Val, has_fp_get_p: Val) -> Val {
     let gc_floor = if al_truthy(&(xa_be_x64_fr_counted_p(fr))) {
         al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
