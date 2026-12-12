@@ -2775,37 +2775,6 @@
                (d2 (xa-air-sbb-add-defs (nth 2 jn) (if (null peq) d1c (put d1c peq t)))))
           (xa-air-sbb-chain-sets (cdr ch) blocks blkidx b4 d2 nil))))))
 
-;; True when no block outside `bset` uses any variable in `dset`.
-(def- xa-air-sbb-no-escape-p ((blocks vec) (b i64) (nb i64) bset dset)
-  (cond
-    ((fx>= b nb) t)
-    ((has bset b) (xa-air-sbb-no-escape-p blocks (fx+ b 1) nb bset dset))
-    (t
-     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
-       (if (or (xa-air-sbb-insts-uses-any-p insts 0 (vec-len insts) dset)
-               (and (not (null tm)) (xa-air-sbb-ops-uses-any-p (xa-air-term-args tm) dset)))
-         nil
-         (xa-air-sbb-no-escape-p blocks (fx+ b 1) nb bset dset))))))
-
-(def- xa-air-sbb-bref-uses-any-p (as dset)
-  (cond
-    ((null as) nil)
-    ((and (eq (xa-air-v-op-tag (car as)) 'var) (has dset (xa-air-v-op-arg1 (car as)))) t)
-    (t (xa-air-sbb-bref-uses-any-p (cdr as) dset))))
-
-(def- xa-air-sbb-ops-uses-any-p (as dset)
-  (cond
-    ((null as) nil)
-    ((and (eq (xa-air-v-op-tag (car as)) 'var) (has dset (xa-air-v-op-arg1 (car as)))) t)
-    ((and (eq (xa-air-v-op-tag (car as)) 'blk-ref) (xa-air-sbb-bref-uses-any-p (xa-air-v-op-arg2 (car as)) dset)) t)
-    (t (xa-air-sbb-ops-uses-any-p (cdr as) dset))))
-
-(def- xa-air-sbb-insts-uses-any-p ((insts vec) (i i64) (n i64) dset)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-air-sbb-ops-uses-any-p (xa-air-inst-args (vec-ref insts i)) dset) t)
-    (t (xa-air-sbb-insts-uses-any-p insts (fx+ i 1) n dset))))
-
 ;; Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 (def- xa-air-sbb-clone-insts (is pfx vm valtbl taken acc)
   (if (null is) (list acc vm taken)
