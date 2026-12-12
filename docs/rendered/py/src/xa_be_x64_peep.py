@@ -1855,7 +1855,17 @@ def xa_be_x64_peep_run_ex_tail_b(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, 
     elif al_equal(__xar_case_k, 71):
         off = head(tail(ins))
         r = nth(2, ins)
-        if (al_num_eq(off, 224) and
+        if (al_num_eq(off, 216) and
+            al_num_eq(r, 11) and
+            (not (const_m is None)) and
+            (not (pairp(acc) and al_num_eq(head(head(acc)), 4) and al_equal(head(tail(head(acc))), 11))) and
+            al_truthy((
+                lambda kv:
+                    (numberp(kv) and (al_bool((not f64p(kv))) and (al_bool((kv >= 2)) and al_bool((kv <= 8)))))
+            )(xa_be_x64_peep_al_get(11, const_m)))):
+            kv = xa_be_x64_peep_al_get(11, const_m)
+            return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons([150, 216, kv], acc))
+        elif (al_num_eq(off, 224) and
             (not (const_m is None)) and
             al_equal(xa_be_x64_peep_al_get(r, const_m), 0)):
             km1 = (

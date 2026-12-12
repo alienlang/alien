@@ -5578,7 +5578,138 @@ xav_air_neg_soundness_cases() ->
             [1, 4, 5],
             [19, 5],
             [21]
-        )
+        ),
+        xav_amir_neg(
+            "air-mir-neg-fx-guard-or-killed-slot",
+            "xfn_snd_11",
+            2,
+            true,
+            [0, "xfn_snd_11"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 2],
+            [18, 3],
+            [20, 7],
+            [12, 4, 64],
+            [4, 6, 7],
+            [3, 5, -56, 2],
+            [3, 5, -64, 0],
+            [3, 5, -56, 6],
+            [1, 0, 2],
+            [2, 11, 5, -64],
+            [25, 0, 11],
+            [13, 0, 7],
+            [5, "ne", 9],
+            [2, 0, 5, -56],
+            [2, 11, 5, -64],
+            [24, 0, 11],
+            [3, 5, -24, 0],
+            [9, "rt_b_cons"],
+            [0, 9],
+            [4, 0, 7],
+            [2, 3, 5, -16],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        ["air-mir-neg-fxret-nonfx-branch" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_snd_12_cal",
+                    0,
+                    80,
+                    true,
+                    [[0, "xfn_snd_12_cal"], [10, 7, 0], [5, "e", 1], [163, 0, 0], [21], [0, 1], [4, 0, 7], [21]]
+                ],
+                [
+                    "xfn_snd_12",
+                    2,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_snd_12"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 2],
+                        [18, 3],
+                        [20, 7],
+                        [12, 4, 32],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "xfn_snd_12_cal"],
+                        [4, 1, 3],
+                        [37, 1, 0],
+                        [3, 5, -24, 1],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "rt_b_cons"],
+                        [4, 0, 7],
+                        [2, 3, 5, -16],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]],
+        ["air-mir-neg-fxret-nonfx-tail" | [
+            'xa-air-mir-dump',
+            "neg",
+            nil,
+            nil,
+            [
+                [
+                    "xfn_snd_13_cal",
+                    0,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_snd_13_cal"],
+                        [10, 7, 0],
+                        [5, "e", 1],
+                        [163, 0, 0],
+                        [21],
+                        [0, 1],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [7, "rt_b_cons"]
+                    ]
+                ],
+                [
+                    "xfn_snd_13",
+                    2,
+                    80,
+                    true,
+                    [
+                        [0, "xfn_snd_13"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 2],
+                        [18, 3],
+                        [20, 7],
+                        [12, 4, 32],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "xfn_snd_13_cal"],
+                        [4, 1, 3],
+                        [37, 1, 0],
+                        [3, 5, -24, 1],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "rt_b_cons"],
+                        [4, 0, 7],
+                        [2, 3, 5, -16],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]
+        ]]
     ].
 
 %% Expected rejection reasons for `xav-air-neg-soundness-cases`.
@@ -5594,7 +5725,10 @@ xav_air_neg_expected_soundness() ->
         al_cons("air-mir-neg-cfi-mi64-abs-imm", "xfn_snd_07@14: unverified call-r target r11"),
         al_cons("air-mir-neg-cfi-gsi64-abs-imm", "xfn_snd_08@14: unverified call-r target r11"),
         al_cons("air-mir-neg-lea-amask-tag7", "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        al_cons("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+        al_cons("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-fx-guard-or-killed-slot", "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-fxret-nonfx-branch", "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        al_cons("air-mir-neg-fxret-nonfx-tail", "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     ].
 
 %% Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.

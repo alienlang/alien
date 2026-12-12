@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1139,10 +1139,302 @@ func xaBeX64RaRematIpra(airFn00 any, fastRaP any, checkP any, target any, nogcFn
 	}
 }
 
-// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
-// first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+// Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
+func xaBeX64R1wFixParams(params any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		p := alHead(params)
+		nm := xaAirVParamName(p)
+		ty := alStr(xaAirVParamType(p))
+		return xaBeX64R1wFixParams(
+			alTail(params),
+			func() any { if alEqual(ty, "val") { return alPut(acc, nm, true) }; return acc }(),
+		)
+	}
+}
+
+// Remove every key in list `ks` from map `m`.
+func xaBeX64R1wDelAll(ks any, m any) any {
+	if (ks == nil) {
+		return m
+	} else {
+		return xaBeX64R1wDelAll(alTail(ks), alDel(m, alHead(ks)))
+	}
+}
+
+// Scan entry block `insts[i..n)` dropping param(s) `p` from `pm` only when `(l.val.bits p)` (optionally combined by
+// `l.or`) -> `(l.and b (i 7))` -> `(l.eq m (i 0))` completes with no intervening `l.select` or call (which would split
+// the MIR block and break single-block tag-guard witnesses in alien-ir-verify).
+func xaBeX64R1wEntryChk(insts any, i any, n any, pm any, bitsM any, maskM any) any {
+	if (i >= n) {
+		return pm
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		if (alEqual(op, "l.select") || alTruthy(xaAirLR1wCallInsP(ins))) {
+			return xaBeX64R1wEntryChk(insts, alWrap((i + 1)), n, pm, bitsM, map[any]any{})
+		} else if (alEqual(op, "l.val.bits") &&
+			pairp(ds) &&
+			pairp(as) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alHas(pm, xaAirVOpArg1(alHead(as)))) {
+			return xaBeX64R1wEntryChk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				pm,
+				alPut(bitsM, xaAirVDstName(alHead(ds)), []any{xaAirVOpArg1(alHead(as))}),
+				maskM,
+			)
+		} else if (alEqual(op, "l.or") && pairp(ds) && pairp(as) && pairp(alTail(as))) {
+			a0 := alHead(as)
+			a1 := alHead(alTail(as))
+			p0 := func() any { if (alEq(xaAirVOpTag(a0), alSym("var")) && alHas(bitsM, xaAirVOpArg1(a0))) { return alGet(bitsM, xaAirVOpArg1(a0)) }; return nil }()
+			p1 := func() any { if (alEq(xaAirVOpTag(a1), alSym("var")) && alHas(bitsM, xaAirVOpArg1(a1))) { return alGet(bitsM, xaAirVOpArg1(a1)) }; return nil }()
+			ps := func() any {
+				if (p0 == nil) {
+					return p1
+				} else if (p1 == nil) {
+					return p0
+				} else {
+					return xaAppendFast(p0, p1)
+				}
+			}()
+			return xaBeX64R1wEntryChk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				pm,
+				func() any { if (ps == nil) { return bitsM }; return alPut(bitsM, xaAirVDstName(alHead(ds)), ps) }(),
+				maskM,
+			)
+		} else if (alEqual(op, "l.and") &&
+			pairp(ds) &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alHas(bitsM, xaAirVOpArg1(alHead(as))) &&
+			alEq(xaAirVOpTag(alHead(alTail(as))), alSym("imm-i")) &&
+			alEqual(xaAirVOpArg1(alHead(alTail(as))), 7)) {
+			return xaBeX64R1wEntryChk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				pm,
+				bitsM,
+				alPut(maskM, xaAirVDstName(alHead(ds)), alGet(bitsM, xaAirVOpArg1(alHead(as)))),
+			)
+		} else if (alEqual(op, "l.eq") &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alHas(maskM, xaAirVOpArg1(alHead(as))) &&
+			alEq(xaAirVOpTag(alHead(alTail(as))), alSym("imm-i")) &&
+			alEqual(xaAirVOpArg1(alHead(alTail(as))), 0)) {
+			return xaBeX64R1wEntryChk(
+				insts,
+				alWrap((i + 1)),
+				n,
+				xaBeX64R1wDelAll(alGet(maskM, xaAirVOpArg1(alHead(as))), pm),
+				bitsM,
+				maskM,
+			)
+		} else {
+			return xaBeX64R1wEntryChk(insts, alWrap((i + 1)), n, pm, bitsM, maskM)
+		}
+	}
+}
+
+// Scan `blocks[b..nb)` for bit 1 = any call/alloc/wb (`xa-air-l-r1w-calls-p`), bit 2 = any `tag0` `l.fix.word`.
+func xaBeX64R1wPneedInsts(insts any, i any, n any, mask any) any {
+	if ((i >= n) || (mask == 3)) {
+		return mask
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		m1 := func() any { if alTruthy(xaAirLR1wCallInsP(ins)) { return (mask | 1) }; return mask }()
+		m2 := func() any { if (alEqual(op, "l.fix.word") && alTruthy(xaAirVHasAttrP(xaAirInstAttrs(ins), "tag0"))) { return (m1 | 2) }; return m1 }()
+		return xaBeX64R1wPneedInsts(insts, alWrap((i + 1)), n, m2)
+	}
+}
+
+// True when `blocks[b..nb)` contains both a call/alloc safepoint and a `tag0` `l.fix.word`.
+func xaBeX64R1wPneedP(blocks any, b any, nb any, mask any) any {
+	if (mask == 3) {
+		return true
+	} else if (b >= nb) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaBeX64R1wPneedP(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaBeX64R1wPneedInsts(insts, 0, alLen(insts), mask),
+		)
+	}
+}
+
+// Propagate unguarded-fixnum-param taint through `l.val.bits` and `i64` ops in `insts[j..n)` into `tm`.
+func xaBeX64R1wPtInsts(insts any, j any, n any, vtm any, tm any) any {
+	if (j >= n) {
+		return tm
+	} else {
+		ins := alVecRef(insts, j)
+		ds := xaAirInstDsts(ins)
+		op := alStr(xaAirInstOp(ins))
+		as := xaAirInstArgs(ins)
+		taintP := alAnd(
+			pairp(ds),
+			func() any {
+				return alAnd(
+					alEqual(alStr(xaAirVDstType(alHead(ds))), "i64"),
+					func() any {
+						return func() any {
+							if alEqual(op, "l.val.bits") {
+								return (pairp(as) &&
+									alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+									alHas(vtm, xaAirVOpArg1(alHead(as))))
+							} else if alTruthy(xaAirLR1wClearsP(ins)) {
+								return nil
+							} else if alTruthy(stringEqAt(op, 0, "l.")) {
+								return xaAirLR1wAnyTaintedP(as, tm)
+							} else {
+								return nil
+							}
+						}()
+					},
+				)
+			},
+		)
+		return xaBeX64R1wPtInsts(
+			insts,
+			alWrap((j + 1)),
+			n,
+			vtm,
+			func() any { if alTruthy(taintP) { return alPut(tm, xaAirVDstName(alHead(ds)), true) }; return tm }(),
+		)
+	}
+}
+
+// Propagate `val` and `i64` param taint along one edge `(params, vals)`.
+func xaBeX64R1wPtParams(params any, vals any, vtm any, tm any) any {
+	if ((params == nil) || (vals == nil)) {
+		return alCons(vtm, tm)
+	} else {
+		p := alHead(params)
+		ty := alStr(xaAirVParamType(p))
+		nm := xaAirVParamName(p)
+		v := alHead(vals)
+		return xaBeX64R1wPtParams(
+			alTail(params),
+			alTail(vals),
+			func() any { if (alEqual(ty, "val") && alTruthy(xaAirLR1wTaintedOpP(v, vtm))) { return alPut(vtm, nm, true) }; return vtm }(),
+			func() any { if (alEqual(ty, "i64") && alTruthy(xaAirLR1wTaintedOpP(v, tm))) { return alPut(tm, nm, true) }; return tm }(),
+		)
+	}
+}
+
+// Propagate `(vtm . tm)` across all outgoing terminator edges `args` of a block.
+func xaBeX64R1wPtEdges(args any, fn any, vtm any, tm any) any {
+	if (args == nil) {
+		return alCons(vtm, tm)
+	} else {
+		a := alHead(args)
+		br := func() any {
+			if alEq(xaAirVOpTag(a), alSym("blk-ref")) {
+				return a
+			} else if alEq(xaAirVOpTag(a), alSym("sw-arm")) {
+				return nth(2, a)
+			} else {
+				return nil
+			}
+		}()
+		bi := func() any { if (br == nil) { return nil }; return alGet(xaAirFnBlkidx(fn), xaAirVOpArg1(br)) }()
+		if numberp(bi) {
+			r := xaBeX64R1wPtParams(xaAirBlkParams(alVecRef(xaAirFnBlocks(fn), bi)), nth(2, br), vtm, tm)
+			return xaBeX64R1wPtEdges(alTail(args), fn, alHead(r), alTail(r))
+		} else {
+			return xaBeX64R1wPtEdges(alTail(args), fn, vtm, tm)
+		}
+	}
+}
+
+// One pass of unguarded-fixnum-param taint over `blocks[b..nb)`.
+func xaBeX64R1wPtBlks(blocks any, b any, nb any, fn any, vtm any, tm any) any {
+	if (b >= nb) {
+		return alCons(vtm, tm)
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		tm1 := xaBeX64R1wPtInsts(insts, 0, alLen(insts), vtm, tm)
+		term := xaAirBlkTerm(blk)
+		if (!(term == nil)) {
+			r := xaBeX64R1wPtEdges(xaAirTermArgs(term), fn, vtm, tm1)
+			return xaBeX64R1wPtBlks(blocks, alWrap((b + 1)), nb, fn, alHead(r), alTail(r))
+		} else {
+			return xaBeX64R1wPtBlks(blocks, alWrap((b + 1)), nb, fn, vtm, tm1)
+		}
+	}
+}
+
+// Fixpoint of unguarded-fixnum-param taint returning the tainted `i64` map.
+func xaBeX64R1wPtFix(blocks any, nb any, fn any, vtm any, tm any) any {
+	r := xaBeX64R1wPtBlks(blocks, 0, nb, fn, vtm, tm)
+	if ((alLen(alHead(r)) == alLen(vtm)) && (alLen(alTail(r)) == alLen(tm))) {
+		return alTail(r)
+	} else {
+		return xaBeX64R1wPtFix(blocks, nb, fn, alHead(r), alTail(r))
+	}
+}
+
+// Legalize `l.fix.word (attr tag0 t)` derived via `i64` arithmetic from an unguarded closed-world `(fix)` function
+// parameter in a function with calls/allocs: strip `tag0` so x86-64 emits `and -8` as a local R1 fixnum witness.
+func xaBeX64R1wParamFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blocks)
+	if ((nb == 0) || (!(alTruthy(xaBeX64R1wPneedP(blocks, 0, nb, 0))))) {
+		return fn
+	} else {
+		pm0 := xaBeX64R1wFixParams(xaAirFnParams(fn), map[any]any{})
+		if (alLen(pm0) == 0) {
+			return fn
+		} else {
+			einsts := xaAirBlkInsts(alVecRef(blocks, 0))
+			vtm0 := xaBeX64R1wEntryChk(einsts, 0, alLen(einsts), pm0, map[any]any{}, map[any]any{})
+			if (alLen(vtm0) == 0) {
+				return fn
+			} else {
+				tm := xaBeX64R1wPtFix(blocks, nb, fn, vtm0, map[any]any{})
+				nbs := func() any { if (alLen(tm) == 0) { return nil }; return xaAirLR1wBlks(blocks, 0, nb, tm, nil, nil) }()
+				if (nbs == nil) {
+					return fn
+				} else {
+					return xaAirMkFn(
+						xaAirFnName(fn),
+						xaAirFnParams(fn),
+						xaAirFnRets(fn),
+						xaAirFnEffects(fn),
+						xaAirFnCaps(fn),
+						nbs,
+						xaAirFnValtbl(fn),
+						xaAirFnValord(fn),
+						xaAirFnBlkidx(fn),
+						xaAirFnAttrs(fn),
+					)
+				}
+			}
+		}
+	}
+}
+
+// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product and unguarded-fix-param tags are legalized
+// for GC-root rule R1 first, then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
 func xaBeX64RaRematCore(airFn00 any, fastRaP any, checkP any, target any, nogcFns any, ipraM any) any {
-	airFn0 := xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00))
+	airFn0 := xaBeX64VsibFoldFn(xaBeX64R1wParamFn(xaAirLR1wFn(airFn00)))
 	airFn := func() any { if alTruthy(fastRaP) { return airFn0 }; return xaAirRaRematPresplit(airFn0, target) }()
 	mir0 := xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM)
 	ra0 := func() any { if alTruthy(fastRaP) { return xaAirRaAllocateFastOpts(nth(0, mir0), target, checkP) }; return xaAirRaAllocateOpts(nth(0, mir0), target, checkP) }()

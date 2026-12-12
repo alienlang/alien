@@ -2492,7 +2492,17 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     {
       const off = head(tail(ins));
       const r = nth(2n, ins);
-      if (((off === 224n) && (!(constM === null)) && al_equal(xaBeX64PeepAlGet(r, constM), 0n))) {
+      if (((off === 216n) &&
+        (r === 11n) &&
+        (!(constM === null)) &&
+        (!(pairp(acc) && (head(head(acc)) === 4n) && al_equal(head(tail(head(acc))), 11n))) &&
+        al_truthy((() => {
+          const kv = xaBeX64PeepAlGet(11n, constM);
+          return (numberp(kv) && (al_bool((!f64p(kv))) && (al_bool((kv >= 2n)) && al_bool((kv <= 8n)))));
+        })()))) {
+        const kv = xaBeX64PeepAlGet(11n, constM);
+        return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, constM, lastFlags, backM, edgeCm, cons([150n, 216n, kv], acc));
+      } else if (((off === 224n) && (!(constM === null)) && al_equal(xaBeX64PeepAlGet(r, constM), 0n))) {
         const km1 = ((!(xaBeX64PeepAlGet(-1n, constM) === null)) ? constM : cons(cons(-1n, true), constM));
         return xaBeX64PeepRunEx(r1, refM, safeSlotMin, hasJtblP, copyM, andM, slotM, km1, lastFlags, backM, edgeCm, cons(ins, acc));
       } else if (((off >= 217n) && (off <= 231n))) {

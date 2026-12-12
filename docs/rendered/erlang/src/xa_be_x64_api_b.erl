@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1]).
+-export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_r1w_fix_params/2, xa_be_x64_r1w_del_all/2, xa_be_x64_r1w_entry_chk/6, xa_be_x64_r1w_pneed_insts/4, xa_be_x64_r1w_pneed_p/4, xa_be_x64_r1w_pt_insts/5, xa_be_x64_r1w_pt_params/4, xa_be_x64_r1w_pt_edges/4, xa_be_x64_r1w_pt_blks/6, xa_be_x64_r1w_pt_fix/5, xa_be_x64_r1w_param_fn/1, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1]).
 
 %% Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 xa_be_x64_sv_scan_blks(Blks, I, N, FnLblMap, Deps) ->
@@ -942,10 +942,321 @@ xa_be_x64_ra_remat_ipra(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM) ->
         false -> R
     end.
 
-%% xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
-%% first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+%% Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
+xa_be_x64_r1w_fix_params(Params, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Params),
+            Nm = xa_air_v_param_name(P),
+            Ty = al_str(xa_air_v_param_type(P)),
+            xa_be_x64_r1w_fix_params(
+                al_cdr(Params),
+                case (Ty =:= "val") of
+                    true -> al_put(Acc, Nm, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Remove every key in list `ks` from map `m`.
+xa_be_x64_r1w_del_all(Ks, M) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> M;
+        false -> xa_be_x64_r1w_del_all(al_cdr(Ks), maps:remove(al_car(Ks), M))
+    end.
+
+%% Scan entry block `insts[i..n)` dropping param(s) `p` from `pm` only when `(l.val.bits p)` (optionally combined by
+%% `l.or`) -> `(l.and b (i 7))` -> `(l.eq m (i 0))` completes with no intervening `l.select` or call (which would split
+%% the MIR block and break single-block tag-guard witnesses in alien-ir-verify).
+xa_be_x64_r1w_entry_chk(Insts, I, N, Pm, BitsM, MaskM) ->
+    case (I >= N) of
+        true -> Pm;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Ds = xa_air_inst_dsts(Ins),
+            As = xa_air_inst_args(Ins),
+            case ((Op =:= "l.select") orelse al_truthy(xa_air_l_r1w_call_ins_p(Ins))) of
+                true -> xa_be_x64_r1w_entry_chk(Insts, al_wrap((I + 1)), N, Pm, BitsM, #{});
+                false -> case ((Op =:= "l.val.bits") andalso
+                    (is_list(Ds) andalso Ds =/= []) andalso
+                    (is_list(As) andalso As =/= []) andalso
+                    (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                    maps:is_key(xa_air_v_op_arg1(al_car(As)), Pm)) of
+                    true -> xa_be_x64_r1w_entry_chk(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Pm,
+                        al_put(BitsM, xa_air_v_dst_name(al_car(Ds)), [xa_air_v_op_arg1(al_car(As))]),
+                        MaskM
+                    );
+                    false -> case ((Op =:= "l.or") andalso
+                        (is_list(Ds) andalso Ds =/= []) andalso
+                        (is_list(As) andalso As =/= []) andalso
+                        al_pairp(al_cdr(As))) of
+                        true -> A0 = al_car(As),
+                        A1 = al_car(al_cdr(As)),
+                        P0 = case ((xa_air_v_op_tag(A0) =:= var) andalso maps:is_key(xa_air_v_op_arg1(A0), BitsM)) of
+                            true -> maps:get(xa_air_v_op_arg1(A0), BitsM, nil);
+                            false -> nil
+                        end,
+                        P1 = case ((xa_air_v_op_tag(A1) =:= var) andalso maps:is_key(xa_air_v_op_arg1(A1), BitsM)) of
+                            true -> maps:get(xa_air_v_op_arg1(A1), BitsM, nil);
+                            false -> nil
+                        end,
+                        Ps = case (P0 =:= nil orelse P0 =:= []) of
+                            true -> P1;
+                            false -> case (P1 =:= nil orelse P1 =:= []) of
+                                true -> P0;
+                                false -> xa_append_fast(P0, P1)
+                            end
+                        end,
+                        xa_be_x64_r1w_entry_chk(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Pm,
+                            case (Ps =:= nil orelse Ps =:= []) of
+                                true -> BitsM;
+                                false -> al_put(BitsM, xa_air_v_dst_name(al_car(Ds)), Ps)
+                            end,
+                            MaskM
+                        );
+                        false -> case ((Op =:= "l.and") andalso
+                            (is_list(Ds) andalso Ds =/= []) andalso
+                            (is_list(As) andalso As =/= []) andalso
+                            al_pairp(al_cdr(As)) andalso
+                            (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                            maps:is_key(xa_air_v_op_arg1(al_car(As)), BitsM) andalso
+                            (xa_air_v_op_tag(al_car(al_cdr(As))) =:= 'imm-i') andalso
+                            (xa_air_v_op_arg1(al_car(al_cdr(As))) =:= 7)) of
+                            true -> xa_be_x64_r1w_entry_chk(
+                                Insts,
+                                al_wrap((I + 1)),
+                                N,
+                                Pm,
+                                BitsM,
+                                al_put(MaskM, xa_air_v_dst_name(al_car(Ds)), maps:get(xa_air_v_op_arg1(al_car(As)), BitsM, nil))
+                            );
+                            false -> case ((Op =:= "l.eq") andalso
+                                (is_list(As) andalso As =/= []) andalso
+                                al_pairp(al_cdr(As)) andalso
+                                (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                                maps:is_key(xa_air_v_op_arg1(al_car(As)), MaskM) andalso
+                                (xa_air_v_op_tag(al_car(al_cdr(As))) =:= 'imm-i') andalso
+                                (xa_air_v_op_arg1(al_car(al_cdr(As))) =:= 0)) of
+                                true -> xa_be_x64_r1w_entry_chk(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    xa_be_x64_r1w_del_all(maps:get(xa_air_v_op_arg1(al_car(As)), MaskM, nil), Pm),
+                                    BitsM,
+                                    MaskM
+                                );
+                                false -> xa_be_x64_r1w_entry_chk(Insts, al_wrap((I + 1)), N, Pm, BitsM, MaskM)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scan `blocks[b..nb)` for bit 1 = any call/alloc/wb (`xa-air-l-r1w-calls-p`), bit 2 = any `tag0` `l.fix.word`.
+xa_be_x64_r1w_pneed_insts(Insts, I, N, Mask) ->
+    case ((I >= N) orelse (Mask =:= 3)) of
+        true -> Mask;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            M1 = case al_truthy(xa_air_l_r1w_call_ins_p(Ins)) of
+                true -> (Mask bor 1);
+                false -> Mask
+            end,
+            M2 = case ((Op =:= "l.fix.word") andalso al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(Ins), "tag0"))) of
+                true -> (M1 bor 2);
+                false -> M1
+            end,
+            xa_be_x64_r1w_pneed_insts(Insts, al_wrap((I + 1)), N, M2)
+    end.
+
+%% True when `blocks[b..nb)` contains both a call/alloc safepoint and a `tag0` `l.fix.word`.
+xa_be_x64_r1w_pneed_p(Blocks, B, Nb, Mask) ->
+    case (Mask =:= 3) of
+        true -> true;
+        false -> case (B >= Nb) of
+            true -> nil;
+            false -> Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            xa_be_x64_r1w_pneed_p(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_be_x64_r1w_pneed_insts(Insts, 0, al_len(Insts), Mask)
+            )
+        end
+    end.
+
+%% Propagate unguarded-fixnum-param taint through `l.val.bits` and `i64` ops in `insts[j..n)` into `tm`.
+xa_be_x64_r1w_pt_insts(Insts, J, N, Vtm, Tm) ->
+    case (J >= N) of
+        true -> Tm;
+        false ->
+            Ins = al_at(Insts, J),
+            Ds = xa_air_inst_dsts(Ins),
+            Op = al_str(xa_air_inst_op(Ins)),
+            As = xa_air_inst_args(Ins),
+            TaintP = case (is_list(Ds) andalso Ds =/= []) of
+                true ->
+                    case (al_str(xa_air_v_dst_type(al_car(Ds))) =:= "i64") of
+                        true ->
+                            case (Op =:= "l.val.bits") of
+                                true -> ((is_list(As) andalso As =/= []) andalso
+                                    (xa_air_v_op_tag(al_car(As)) =:= var) andalso
+                                    maps:is_key(xa_air_v_op_arg1(al_car(As)), Vtm));
+                                false -> case al_truthy(xa_air_l_r1w_clears_p(Ins)) of
+                                    true -> nil;
+                                    false -> case al_truthy(string_eq_at(Op, 0, "l.")) of
+                                        true -> xa_air_l_r1w_any_tainted_p(As, Tm);
+                                        false -> nil
+                                    end
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_be_x64_r1w_pt_insts(
+                Insts,
+                al_wrap((J + 1)),
+                N,
+                Vtm,
+                case al_truthy(TaintP) of
+                    true -> al_put(Tm, xa_air_v_dst_name(al_car(Ds)), true);
+                    false -> Tm
+                end
+            )
+    end.
+
+%% Propagate `val` and `i64` param taint along one edge `(params, vals)`.
+xa_be_x64_r1w_pt_params(Params, Vals, Vtm, Tm) ->
+    case ((Params =:= nil orelse Params =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
+        true -> al_cons(Vtm, Tm);
+        false ->
+            P = al_car(Params),
+            Ty = al_str(xa_air_v_param_type(P)),
+            Nm = xa_air_v_param_name(P),
+            V = al_car(Vals),
+            xa_be_x64_r1w_pt_params(
+                al_cdr(Params),
+                al_cdr(Vals),
+                case ((Ty =:= "val") andalso al_truthy(xa_air_l_r1w_tainted_op_p(V, Vtm))) of
+                    true -> al_put(Vtm, Nm, true);
+                    false -> Vtm
+                end,
+                case ((Ty =:= "i64") andalso al_truthy(xa_air_l_r1w_tainted_op_p(V, Tm))) of
+                    true -> al_put(Tm, Nm, true);
+                    false -> Tm
+                end
+            )
+    end.
+
+%% Propagate `(vtm . tm)` across all outgoing terminator edges `args` of a block.
+xa_be_x64_r1w_pt_edges(Args, Fn, Vtm, Tm) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> al_cons(Vtm, Tm);
+        false ->
+            A = al_car(Args),
+            Br = case (xa_air_v_op_tag(A) =:= 'blk-ref') of
+                true -> A;
+                false -> case (xa_air_v_op_tag(A) =:= 'sw-arm') of
+                    true -> al_nth(2, A);
+                    false -> nil
+                end
+            end,
+            Bi = case (Br =:= nil orelse Br =:= []) of
+                true -> nil;
+                false -> maps:get(xa_air_v_op_arg1(Br), xa_air_fn_blkidx(Fn), nil)
+            end,
+            case is_number(Bi) of
+                true ->
+                    R = xa_be_x64_r1w_pt_params(xa_air_blk_params(al_at(xa_air_fn_blocks(Fn), Bi)), al_nth(2, Br), Vtm, Tm),
+                    xa_be_x64_r1w_pt_edges(al_cdr(Args), Fn, al_car(R), al_cdr(R));
+                false -> xa_be_x64_r1w_pt_edges(al_cdr(Args), Fn, Vtm, Tm)
+            end
+    end.
+
+%% One pass of unguarded-fixnum-param taint over `blocks[b..nb)`.
+xa_be_x64_r1w_pt_blks(Blocks, B, Nb, Fn, Vtm, Tm) ->
+    case (B >= Nb) of
+        true -> al_cons(Vtm, Tm);
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Tm1 = xa_be_x64_r1w_pt_insts(Insts, 0, al_len(Insts), Vtm, Tm),
+            Term = xa_air_blk_term(Blk),
+            case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    R = xa_be_x64_r1w_pt_edges(xa_air_term_args(Term), Fn, Vtm, Tm1),
+                    xa_be_x64_r1w_pt_blks(Blocks, al_wrap((B + 1)), Nb, Fn, al_car(R), al_cdr(R));
+                false -> xa_be_x64_r1w_pt_blks(Blocks, al_wrap((B + 1)), Nb, Fn, Vtm, Tm1)
+            end
+    end.
+
+%% Fixpoint of unguarded-fixnum-param taint returning the tainted `i64` map.
+xa_be_x64_r1w_pt_fix(Blocks, Nb, Fn, Vtm, Tm) ->
+    R = xa_be_x64_r1w_pt_blks(Blocks, 0, Nb, Fn, Vtm, Tm),
+    case ((al_len(al_car(R)) =:= al_len(Vtm)) andalso (al_len(al_cdr(R)) =:= al_len(Tm))) of
+        true -> al_cdr(R);
+        false -> xa_be_x64_r1w_pt_fix(Blocks, Nb, Fn, al_car(R), al_cdr(R))
+    end.
+
+%% Legalize `l.fix.word (attr tag0 t)` derived via `i64` arithmetic from an unguarded closed-world `(fix)` function
+%% parameter in a function with calls/allocs: strip `tag0` so x86-64 emits `and -8` as a local R1 fixnum witness.
+xa_be_x64_r1w_param_fn(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blocks),
+    case ((Nb =:= 0) orelse (not al_truthy(xa_be_x64_r1w_pneed_p(Blocks, 0, Nb, 0)))) of
+        true -> Fn;
+        false ->
+            Pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(Fn), #{}),
+            case (al_len(Pm0) =:= 0) of
+                true -> Fn;
+                false ->
+                    Einsts = xa_air_blk_insts(al_at(Blocks, 0)),
+                    Vtm0 = xa_be_x64_r1w_entry_chk(Einsts, 0, al_len(Einsts), Pm0, #{}, #{}),
+                    case (al_len(Vtm0) =:= 0) of
+                        true -> Fn;
+                        false ->
+                            Tm = xa_be_x64_r1w_pt_fix(Blocks, Nb, Fn, Vtm0, #{}),
+                            Nbs = case (al_len(Tm) =:= 0) of
+                                true -> nil;
+                                false -> xa_air_l_r1w_blks(Blocks, 0, Nb, Tm, nil, nil)
+                            end,
+                            case (Nbs =:= nil orelse Nbs =:= []) of
+                                true -> Fn;
+                                false ->
+                                    xa_air_mk_fn(
+                                        xa_air_fn_name(Fn),
+                                        xa_air_fn_params(Fn),
+                                        xa_air_fn_rets(Fn),
+                                        xa_air_fn_effects(Fn),
+                                        xa_air_fn_caps(Fn),
+                                        Nbs,
+                                        xa_air_fn_valtbl(Fn),
+                                        xa_air_fn_valord(Fn),
+                                        xa_air_fn_blkidx(Fn),
+                                        xa_air_fn_attrs(Fn)
+                                    )
+                            end
+                    end
+            end
+    end.
+
+%% xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product and unguarded-fix-param tags are legalized
+%% for GC-root rule R1 first, then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
 xa_be_x64_ra_remat_core(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM) ->
-    AirFn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(AirFn00)),
+    AirFn0 = xa_be_x64_vsib_fold_fn(xa_be_x64_r1w_param_fn(xa_air_l_r1w_fn(AirFn00))),
     AirFn = case al_truthy(FastRaP) of
         true -> AirFn0;
         false -> xa_air_ra_remat_presplit(AirFn0, Target)
