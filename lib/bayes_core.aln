@@ -78,66 +78,45 @@
   (def clamp ((x f64) (lo f64) (hi f64)) -> f64
     (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
 
-  ;; Low 32 bits of x*y for 32-bit x and y: 61-bit wrapping fx* keeps every low bit of the exact product.
-  (defmacro mul32-lo (x y) `(fxand (fx* ,x ,y) 4294967295))
+  ;; Inline Stafford-13 finalizer on a raw 64-bit SplitMix64 state word using native unboxed u64 ALU,
+  ;; returning the exact top 60 bits as a fixnum.
+  (defmacro sm-mix60-u64 (z)
+    `(let* ((z0# ,z)
+            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931))
+            (z3# (u64-xor z2# (u64-shr z2# 31))))
+       (as-fix (u64-shr z3# 4))))
 
-  ;; High 32 bits of x*y < 2^64 for 32-bit x and y, from x*y = (fxmulhi x y) * 2^60 + low 60 bits of fx*.
-  (defmacro mul32-hi (x y)
-    `(let ((x# ,x) (y# ,y))
-       (fx+ (fxshl (fxmulhi x# y#) 28) (fxshr (fxand (fx* x# y#) 1152921504606846975) 32))))
+  ;; Pack SplitMix64 (hi, lo) 32-bit fixnum limbs into an unboxed 64-bit u64 state word.
+  (defmacro hl-u64 (h l) `(u64-or (u64-shl ,h 32) ,l))
 
-  ;; Inline Stafford-13 finalizer producing the exact top 60 bits of SplitMix64 state (h, l).
-  (defmacro sm-mix60-m (h l)
-    `(let* ((h# ,h) (l# ,l)
-            (ah# (fxxor h# (fxshr h# 30)))
-            (al# (fxxor l# (fxor (fxshr l# 30) (fxshl (fxand h# 1073741823) 2))))
-            (bh# (fxand (fx+ (fx+ (mul32-hi al# 484763065) (mul32-lo ah# 484763065)) (mul32-lo al# 3210233709)) 4294967295))
-            (bl# (mul32-lo al# 484763065))
-            (ch# (fxxor bh# (fxshr bh# 27)))
-            (cl# (fxxor bl# (fxor (fxshr bl# 27) (fxshl (fxand bh# 134217727) 5))))
-            (dh# (fxand (fx+ (fx+ (mul32-hi cl# 321982955) (mul32-lo ch# 321982955)) (mul32-lo cl# 2496678331)) 4294967295))
-            (dl# (mul32-lo cl# 321982955))
-            (eh# (fxxor dh# (fxshr dh# 31)))
-            (el# (fxxor dl# (fxor (fxshr dl# 31) (fxshl (fxand dh# 2147483647) 1)))))
-       (fxor (fxshl eh# 28) (fxshr el# 4))))
-
-  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits.
-  (defmacro bits-unif-m (b) `(f64- 1.0 (f64/ (f64 (fxshr ,b 7)) 9007199254740992.0)))
+  ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
+  (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
   ;; Same 60 bits as rng/rng-bits60 without per-step state records; returns a fixnum so callers never box.
   (def bits60 ((s rng/PropRng)) -> i64
-    (let* ((lo (fx+ (rng/proprng-lo s) 2135587861))
-           (nh (fxand (fx+ (fx+ (rng/proprng-hi s) 2654435769) (fxshr lo 32)) 4294967295))
-           (nl (fxand lo 4294967295)))
-      (sm-mix60-m nh nl)))
+    (sm-mix60-u64 (u64+ (hl-u64 (rng/proprng-hi s) (rng/proprng-lo s)) 11400714819323198485)))
 
   ;; Reflects SplitMix's half-open uniform to keep log and Box-Muller defined.
   (def uniform ((s rng/PropRng)) -> f64 (bits-unif-m (bits60 s)))
 
-  ;; Draws a standard normal with two consecutive SplitMix words without intermediate helper calls.
+  ;; Draws a standard normal with two consecutive SplitMix words using native u64 ALU.
   (def normal ((s rng/PropRng)) -> f64
-    (let* ((lo1 (fx+ (rng/proprng-lo s) 2135587861))
-           (h1 (fxand (fx+ (fx+ (rng/proprng-hi s) 2654435769) (fxshr lo1 32)) 4294967295))
-           (l1 (fxand lo1 4294967295))
-           (lo2 (fx+ l1 2135587861))
-           (h2 (fxand (fx+ (fx+ h1 2654435769) (fxshr lo2 32)) 4294967295))
-           (l2 (fxand lo2 4294967295)))
-      (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-        (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2)))))))
+    (let* ((z1 (u64+ (hl-u64 (rng/proprng-hi s) (rng/proprng-lo s)) 11400714819323198485))
+           (z2 (u64+ z1 11400714819323198485)))
+      (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-u64 z1)))))
+        (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-u64 z2)))))))
 
-  ;; Fills normals i..n-1 in one pass, advancing (h, l) once per two words with zero redundant steps.
+  ;; Fills normals i..n-1 in one pass using native u64 ALU while carrying unboxed fixnum limbs (h, l).
   (def- normal-fill! ((h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
     (if (fx>= i n)
       (cons out (rng/make-proprng h l))
-      (let* ((lo1 (fx+ l 2135587861))
-             (h1 (fxand (fx+ (fx+ h 2654435769) (fxshr lo1 32)) 4294967295))
-             (l1 (fxand lo1 4294967295))
-             (lo2 (fx+ l1 2135587861))
-             (h2 (fxand (fx+ (fx+ h1 2654435769) (fxshr lo2 32)) 4294967295))
-             (l2 (fxand lo2 4294967295))
-             (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2)))))))
-        (normal-fill! h2 l2 (fx+ i 1) n (f64-vec-set out i z)))))
+      (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
+             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-u64 z1)))))
+                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-u64 z2)))))))
+        (normal-fill! h2 l2 (fx+ i 1) n (f64-vec-set out i v)))))
 
   ;; Draws n standard normals with no per-draw allocation; returns them with the state advanced by 2n words. An n
   ;; outside [1, 33554432] (including a non-fixnum) draws nothing and returns the state unchanged.
@@ -145,19 +124,16 @@
     (let ((m (if (in-range? n 1 33554432) (as-fix n) 0)))
       (normal-fill! (rng/proprng-hi s) (rng/proprng-lo s) 0 m (f64-vec-make m 0.0))))
 
-  ;; Fills x[i] + a * z_i for lanes i..n-1, computing each SplitMix step once per lane.
+  ;; Fills x[i] + a * z_i for lanes i..n-1 using native u64 ALU while carrying unboxed fixnum limbs (h, l).
   (def- normal-axpy! ((x f64-vec) (a f64) (h i64) (l i64) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
     (if (fx>= i n)
       (cons out (rng/make-proprng h l))
-      (let* ((lo1 (fx+ l 2135587861))
-             (h1 (fxand (fx+ (fx+ h 2654435769) (fxshr lo1 32)) 4294967295))
-             (l1 (fxand lo1 4294967295))
-             (lo2 (fx+ l1 2135587861))
-             (h2 (fxand (fx+ (fx+ h1 2654435769) (fxshr lo2 32)) 4294967295))
-             (l2 (fxand lo2 4294967295))
-             (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2)))))))
-        (normal-axpy! x a h2 l2 (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a z)))))))
+      (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (as-fix (u64-shr z2 32))) (l2 (as-fix (u64-and z2 4294967295)))
+             (v (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-u64 z1)))))
+                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-u64 z2)))))))
+        (normal-axpy! x a h2 l2 (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* a v)))))))
 
   ;; Gaussian random-walk proposal x + a * z with one standard normal per lane, consuming two words per lane.
   (def normal-axpy ((x f64-vec) (a f64) (s rng/PropRng)) -> (pair f64-vec rng/PropRng)

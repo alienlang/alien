@@ -2,13 +2,12 @@
 (module nfilt_ukf
   (import result :as r)
   (import kalman_num :as k)
-  (import bayes_core :as b)
   (import ml.math_pure :as math)
   (import geo_ellipsoid :as geo)
   (export NfiltLimits NfiltBudget NfiltState NfiltSigma NfiltFrame NfiltMap NfiltDiff NfiltTrace
     nfilt-limits nfilt-default-limits nfilt-budget nfilt-state nfilt-state-data nfilt-covariance
-    nfilt-sigma nfilt-subtract nfilt-wrap-pi nfilt-frame-data
-    nfilt-ekf-step nfilt-ekf-run nfilt-srukf-step nfilt-srukf-run nfilt-urts-smooth)
+    nfilt-sigma nfilt-subtract nfilt-wrap-pi nfilt-frame-data nfilt-spd-ok?
+    nfilt-ekf-step nfilt-ekf-step-pre nfilt-ekf-run nfilt-srukf-step nfilt-srukf-run nfilt-urts-smooth)
 
   ;; Independently caps dense allocations, state/observation order, time steps and particle count.
   (struct NfiltLimits (cells int) (order int) (steps int) (particles int))
@@ -388,8 +387,8 @@
     (let ((n (len a))) (sub-vec! a b 0 n (f64-vec-make n 0.0))))
   ;; Rejects wide or excessive limits before the operation allocates dense scratch.
   (def nfilt-limits ((cells int) (order int) (steps int) (particles int)) -> (r/Result NfiltLimits str)
-    (if (and (b/in-range? cells 1 33554432) (b/in-range? order 1 128)
-          (b/in-range? steps 0 33554432) (b/in-range? particles 1 33554432))
+    (if (and (in-range? cells 1 33554432) (in-range? order 1 128)
+          (in-range? steps 0 33554432) (in-range? particles 1 33554432))
       (r/Ok (make-NfiltLimits cells order steps particles))
       (r/Err "nfilt: invalid resource limits")))
   ;; Defaults fit medium particle banks and modest dense Gaussian systems.
@@ -699,6 +698,21 @@
                 (let ((cross (trans-sq! w2 n 0 0 (f64-vec-make nn 0.0))))
                   (ekf-condition-ws (make-NfiltState xp lp) pp w2 cross d j r0))
                 (r/Err "nfilt: invalid innovation"))))))))
+  ;; Public SPD matrix predicate for callers (e.g. nfilt_imm) that pre-validate constant Q/R covariances once.
+  (def nfilt-spd-ok? ((a f64-vec) (n i64)) -> bool (spd-matrix? a n))
+  ;; Fast EKF step with pre-validated budget, Q (size nq x nq) and R (size mr x mr) — zero per-step Q/R Cholesky.
+  (def (nfilt-ekf-step-pre a) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (nq i64) (mr i64)
+                               (f NfiltMap) (h NfiltMap) (df (? NfiltMap)) (dh (? NfiltMap))
+                               (dx NfiltDiff) (dy NfiltDiff) (budget NfiltBudget)) -> (r/Result NfiltFrame str)
+    (match (state-view initial budget)
+      ((r/Err e) (r/Err e))
+      ((r/Ok data)
+       (let ((n (len (car data))) (m (len y)))
+         (if (and (fx= n nq) (fx= m mr) (fin-vec? y))
+           (ekf-core data y q r0 f h df dh dx dy)
+           (if (and (order? m budget) (fin-vec? y))
+             (r/Err "nfilt: Q and R must be SPD")
+             (r/Err "nfilt: invalid or excessive observation dimension")))))))
   ;; Performs one predict/condition cycle, validating covariance and workspace bounds before allocation.
   (def (nfilt-ekf-step a z) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
                             (df (? NfiltMap)) (dh (? NfiltMap)) (dx NfiltDiff) (dy NfiltDiff) (limits z)) -> (r/Result NfiltFrame str)
@@ -810,9 +824,50 @@
     (if (fx>= i (len a)) acc
       (cross-sum a b0 (fx+ i n) (fx+ j p) n p
         (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b0 j))))))
+  ;; Fast 6-column cross-covariance accumulation: reads a[x + k*n] ONCE per sigma point instead of 6 times.
+  (def- cross-p6! ((a &f64-vec) (b0 &f64-vec) (n i64) (w f64) (w0 f64) (x i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= x n) out
+      (cross-p6-row! a b0 n w w0 x (fx+ x n) 6 (len a) 0.0 0.0 0.0 0.0 0.0 0.0 out)))
+  ;; Accumulates all 6 output columns for state row x in XMM registers, then writes 6 lanes once.
+  (def- cross-p6-row! ((a &f64-vec) (b0 &f64-vec) (n i64) (w f64) (w0 f64) (x i64) (i i64) (j i64) (end i64)
+                       (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i end)
+      (let* ((ax (f64* w0 (f64-vec-ref a x))) (o (fx* x 6))
+             ((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (f64+ (f64* w s0) (f64* ax (f64-vec-ref b0 0))))
+                              (fx+ o 1) (f64+ (f64* w s1) (f64* ax (f64-vec-ref b0 1))))
+                              (fx+ o 2) (f64+ (f64* w s2) (f64* ax (f64-vec-ref b0 2)))))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set o0 (fx+ o 3) (f64+ (f64* w s3) (f64* ax (f64-vec-ref b0 3))))
+                              (fx+ o 4) (f64+ (f64* w s4) (f64* ax (f64-vec-ref b0 4))))
+                              (fx+ o 5) (f64+ (f64* w s5) (f64* ax (f64-vec-ref b0 5))))))
+        (cross-p6! a b0 n w w0 (fx+ x 1) o1))
+      (let ((ai (f64-vec-ref a i)))
+        (cross-p6-row! a b0 n w w0 x (fx+ i n) (fx+ j 6) end
+          (f64+ s0 (f64* ai (f64-vec-ref b0 j))) (f64+ s1 (f64* ai (f64-vec-ref b0 (fx+ j 1))))
+          (f64+ s2 (f64* ai (f64-vec-ref b0 (fx+ j 2)))) (f64+ s3 (f64* ai (f64-vec-ref b0 (fx+ j 3))))
+          (f64+ s4 (f64* ai (f64-vec-ref b0 (fx+ j 4)))) (f64+ s5 (f64* ai (f64-vec-ref b0 (fx+ j 5)))) out))))
+  ;; Fast 3-column cross-covariance accumulation: reads a[x + k*n] ONCE per sigma point instead of 3 times.
+  (def- cross-p3! ((a &f64-vec) (b0 &f64-vec) (n i64) (w f64) (w0 f64) (x i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= x n) out
+      (cross-p3-row! a b0 n w w0 x (fx+ x n) 3 (len a) 0.0 0.0 0.0 out)))
+  ;; Accumulates all 3 output columns for state row x in XMM registers, then writes 3 lanes once.
+  (def- cross-p3-row! ((a &f64-vec) (b0 &f64-vec) (n i64) (w f64) (w0 f64) (x i64) (i i64) (j i64) (end i64)
+                       (s0 f64) (s1 f64) (s2 f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i end)
+      (let* ((ax (f64* w0 (f64-vec-ref a x))) (o (fx* x 3))
+             ((o0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out o (f64+ (f64* w s0) (f64* ax (f64-vec-ref b0 0))))
+                              (fx+ o 1) (f64+ (f64* w s1) (f64* ax (f64-vec-ref b0 1))))
+                              (fx+ o 2) (f64+ (f64* w s2) (f64* ax (f64-vec-ref b0 2))))))
+        (cross-p3! a b0 n w w0 (fx+ x 1) o0))
+      (let ((ai (f64-vec-ref a i)))
+        (cross-p3-row! a b0 n w w0 x (fx+ i n) (fx+ j 3) end
+          (f64+ s0 (f64* ai (f64-vec-ref b0 j))) (f64+ s1 (f64* ai (f64-vec-ref b0 (fx+ j 1))))
+          (f64+ s2 (f64* ai (f64-vec-ref b0 (fx+ j 2)))) out))))
   ;; Forms the weighted cross covariance, with state lanes as rows and output lanes as columns (lane i = x*p + y).
   (def- cross! ((a f64-vec) (b0 f64-vec) (n i64) (p i64) (w f64) (w0 f64) (i i64) (x i64) (y i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= i (len out)) out)
+    (cond
+      ((and (fx= i 0) (fx= p 6)) (cross-p6! a b0 n w w0 0 out))
+      ((and (fx= i 0) (fx= p 3)) (cross-p3! a b0 n w w0 0 out))
+      ((fx= i (len out)) out)
       ((fx= y p) (cross! a b0 n p w w0 i (fx+ x 1) 0 out))
       (t (let* ((s (cross-sum a b0 (fx+ x n) (fx+ y p) n p 0.0))
                 (v (f64+ (f64* w s) (f64* w0 (f64* (f64-vec-ref a x) (f64-vec-ref b0 y))))))
@@ -834,23 +889,34 @@
       (if (fx= (len b1) 0) b1
         (let (((b2 !f64-vec) (qr-scale! d w pp p 0 m b1)))
           (if (f64= (fin-sum4 b2 pp (fx+ pp m) 0.0) 0.0) b2 (f64-vec-make 0 0.0))))))
-  ;; Accumulates a column norm skipping exact zeros with additive stride (4 int + 1 float reg, zero imul, call-free leaf).
-  (def- col-norm ((a &f64-vec) (p i64) (i i64) (end i64) (acc f64)) -> f64
+  ;; Overflow/underflow-safe hypot fallback for extreme column scales (called only when sum-of-squares is out of [1e-200, 1e200]).
+  (def- col-norm-hypot ((a &f64-vec) (p i64) (i i64) (end i64) (acc f64)) -> f64
     (if (fx>= i end) acc
       (let ((x (f64-vec-ref a i)))
         (cond
-          ((f64= x 0.0) (col-norm a p (fx+ i p) end acc))
+          ((f64= x 0.0) (col-norm-hypot a p (fx+ i p) end acc))
           ((not (fin? x)) (f64/ 0.0 0.0))
           (t (let ((v (abs-f x)))
-               (if (f64= acc 0.0) (col-norm a p (fx+ i p) end v)
+               (if (f64= acc 0.0) (col-norm-hypot a p (fx+ i p) end v)
                  (let* ((hi (if (f64> acc v) acc v)) (lo (if (f64> acc v) v acc))
                         (r (f64/ lo hi)) (nxt (f64* hi (f64sqrt (f64+ (f64* r r) 1.0)))))
-                   (if (fin? nxt) (col-norm a p (fx+ i p) end nxt) (f64/ 0.0 0.0))))))))))
-  ;; Copies and normalizes the Householder vector into reusable scratch v[0..m-1] (#505-BCE affine index).
-  (def- hh-vector! ((a &f64-vec) (p i64) (start i64) (i i64) (m i64) (norm f64) (sgn f64) (out !f64-vec)) -> !f64-vec
+                   (if (fin? nxt) (col-norm-hypot a p (fx+ i p) end nxt) (f64/ 0.0 0.0))))))))))
+  ;; Fast sum-of-squares pass for column norm (1 mul + 1 add per row instead of div + sqrt per row).
+  (def- col-ss ((a &f64-vec) (p i64) (i i64) (end i64) (ss f64)) -> f64
+    (if (fx>= i end) ss
+      (let ((x (f64-vec-ref a i))) (col-ss a p (fx+ i p) end (f64+ ss (f64* x x))))))
+  ;; Accumulates a column norm via fast sum-of-squares + single sqrt, falling back to scaled hypot on extreme scales.
+  (def- col-norm ((a &f64-vec) (p i64) (i i64) (end i64) (acc f64)) -> f64
+    (let ((ss (col-ss a p i end acc)))
+      (cond
+        ((f64= ss 0.0) 0.0)
+        ((and (f64> ss 1.0e-200) (f64< ss 1.0e200)) (f64sqrt ss))
+        (t (col-norm-hypot a p i end acc)))))
+  ;; Copies and normalizes the Householder vector into reusable scratch v[0..m-1] using precomputed inv-norm (0 divs in loop).
+  (def- hh-vector! ((a &f64-vec) (p i64) (start i64) (i i64) (m i64) (inv-norm f64) (sgn f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i m) out
-      (let ((v (f64/ (f64-vec-ref a (fx+ start (fx* i p))) norm)))
-        (hh-vector! a p start (fx+ i 1) m norm sgn (f64-vec-set out i (if (fx= i 0) (f64+ v sgn) v))))))
+      (let ((v (f64* (f64-vec-ref a (fx+ start (fx* i p))) inv-norm)))
+        (hh-vector! a p start (fx+ i 1) m inv-norm sgn (f64-vec-set out i (if (fx= i 0) (f64+ v sgn) v))))))
   ;; Projects one trailing column onto v[0..m-1] using affine index start+j*p for #505 BCE.
   (def- hh-dot ((a &f64-vec) (v &f64-vec) (p i64) (start i64) (j i64) (m i64) (acc f64)) -> f64
     (if (fx>= j m) acc
@@ -873,19 +939,22 @@
           (let ((sgn (if (f64< x 0.0) -1.0 1.0)))
             (if (fx= (fx+ k0 1) p)
               (f64-vec-set a i (f64* (f64- 0.0 sgn) norm))
-              (let* (((v1 !f64-vec) (hh-vector! a p i 0 m norm sgn v))
-                     (tau (f64/ 1.0 (f64+ 1.0 (f64/ (abs-f x) norm))))
+              (let* ((inv-norm (f64/ 1.0 norm))
+                     ((v1 !f64-vec) (hh-vector! a p i 0 m inv-norm sgn v))
+                     (tau (f64/ 1.0 (f64+ 1.0 (f64* (abs-f x) inv-norm))))
                      ((next !f64-vec) (hh-trailing! a v1 p k0 m (fx+ k0 1) tau)))
                 (hh-qr! (f64-vec-set next i (f64* (f64- 0.0 sgn) norm)) v1 p rows (fx+ k0 1)))))
           (empty-f)))))
-  ;; Transposes R while normalizing every resulting lower-factor diagonal to positive sign, returning unique !f64-vec.
-  (def- qr-lower! ((a &f64-vec) (p i64) (i i64) (rr i64) (c i64) (out !f64-vec)) -> !f64-vec
-    (cond ((fx= i (len out)) out)
-      ((fx= c p) (qr-lower! a p i (fx+ rr 1) 0 out))
-      (t (let ((x (if (fx< rr c) 0.0
-                    (let ((v (f64-vec-ref a (ix p c rr))))
-                      (if (f64< (f64-vec-ref a (ix p c c)) 0.0) (f64- 0.0 v) v)))))
-           (qr-lower! a p (fx+ i 1) rr (fx+ c 1) (f64-vec-set out i x))))))
+  ;; Transposes column c of upper-triangular R into column c of lower-triangular L (c..p-1) with sign flip hoisted.
+  (def- qr-lower-col! ((a &f64-vec) (p i64) (c i64) (cp i64) (rr i64) (neg bool) (out !f64-vec)) -> !f64-vec
+    (if (fx>= rr p) out
+      (let* ((v (f64-vec-ref a (fx+ cp rr))) (x (if neg (f64- 0.0 v) v)))
+        (qr-lower-col! a p c cp (fx+ rr 1) neg (f64-vec-set out (fx+ (fx* rr p) c) x)))))
+  ;; Transposes R into lower-triangular L with positive diagonal, visiting only the p*(p+1)/2 lower entries.
+  (def- qr-lower! ((a &f64-vec) (p i64) (c i64) (cp i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c p) out
+      (let ((neg (f64< (f64-vec-ref a (fx+ cp c)) 0.0)))
+        (qr-lower! a p (fx+ c 1) (fx+ cp p) (qr-lower-col! a p c cp c neg out)))))
   ;; Applies one elliptic (+) or hyperbolic (-) rotation down the current Cholesky column, mutating l and x in place.
   (def- rank-tail! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (i i64) (c f64) (s f64) (sgn f64)) -> !f64-vec
     (if (fx= i n) (rank-pivots! l x n (fx+ j 1) sgn)
@@ -894,18 +963,23 @@
         (rank-tail! (f64-vec-set l k0 l1) (f64-vec-set x i x1) n j (fx+ i 1) c s sgn))))
   ;; Copies an immutable packed value back into affine scratch when starting a rotation sweep.
   (def- own-copy! ((a f64-vec)) -> !f64-vec (copy! (f64-vec-make (len a) 0.0) a 0 0 (len a)))
-  ;; Tests |x| < d before a hyperbolic rotation; returns unique !f64-vec (empty on failure) so downdates reuse l in place.
+  ;; Tests |x| < d before a hyperbolic rotation; uses fast single-sqrt path on normal scales (< 1e150) with safe fallback.
   (def- rank-pivots! ((l !f64-vec) (x !f64-vec) (n i64) (j i64) (sgn f64)) -> !f64-vec
     (if (fx= j n) l
       (let* ((k0 (ix n j j)) (d (f64-vec-ref l k0)) (a (f64-vec-ref x j)) (mag (abs-f a)))
         (cond ((f64= a 0.0) (rank-pivots! l x n (fx+ j 1) sgn))
           ((or (not (fin? a)) (and (f64< sgn 0.0) (not (f64< mag d)))) (f64-vec-make 0 0.0))
           (t (let ((r0 (if (f64< sgn 0.0)
-                         (f64* (f64sqrt (f64- d mag)) (f64* (f64sqrt d) (f64sqrt (f64+ 1.0 (f64/ mag d)))))
-                         (hyp d a))))
+                         (if (and (f64< d 1.0e150) (f64> d 1.0e-150))
+                           (f64sqrt (f64* (f64- d mag) (f64+ d mag)))
+                           (f64* (f64sqrt (f64- d mag)) (f64* (f64sqrt d) (f64sqrt (f64+ 1.0 (f64/ mag d))))))
+                         (if (and (f64< d 1.0e150) (f64< mag 1.0e150) (or (f64> d 1.0e-150) (f64> mag 1.0e-150)))
+                           (f64sqrt (f64+ (f64* d d) (f64* a a)))
+                           (hyp d a)))))
                (if (and (fin? r0) (f64> r0 0.0))
                  (if (fx= (fx+ j 1) n) (f64-vec-set l k0 r0)
-                   (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64/ d r0) (f64/ a r0) sgn))
+                   (let ((inv-r (f64/ 1.0 r0)))
+                     (rank-tail! (f64-vec-set l k0 r0) x n j (fx+ j 1) (f64* d inv-r) (f64* a inv-r) sgn)))
                  (f64-vec-make 0 0.0))))))))
   ;; Writes scaled central residual d[0..p-1] * sc into unique scratch out (eliminates row + scale + own-copy allocs).
   (def- scale-head! ((d f64-vec) (sc f64) (i i64) (p i64) (out !f64-vec)) -> !f64-vec
@@ -917,7 +991,7 @@
       (if (fx= (len bank) 0) (empty-f)
         (let ((qr (hh-qr! bank (f64-vec-make rows 0.0) p rows 0)))
           (if (not (k/chol-ok? qr)) (empty-f)
-            (let* (((l !f64-vec) (qr-lower! qr p 0 0 0 (f64-vec-make (fx* p p) 0.0)))
+            (let* (((l !f64-vec) (qr-lower! qr p 0 0 (f64-vec-make (fx* p p) 0.0)))
                    (root (if (f64= w0 0.0) l
                            (rank-pivots! l (scale-head! d (f64sqrt (abs-f w0)) 0 p (f64-vec-make p 0.0)) p 0
                              (if (f64< w0 0.0) -1.0 1.0)))))
@@ -968,8 +1042,8 @@
   ;; Checks the largest sigma/QR buffer before evaluating callbacks or allocating dense scratch.
   (def- sr-fits? ((n i64) (m i64) (b0 NfiltBudget)) -> bool
     (and (order? m b0)
-      (b/fits? (fx* 3 n) n (at b0 0))
-      (b/fits? (fx+ m (fx* 2 n)) m (at b0 0))))
+      (fits? (fx* 3 n) n (at b0 0))
+      (fits? (fx+ m (fx* 2 n)) m (at b0 0))))
   ;; Advances one SR-UKF step with strict positive-definiteness checks and no covariance clipping.
   (def (nfilt-srukf-step a z s) ((initial a) (y f64-vec) (q f64-vec) (r0 f64-vec) (f NfiltMap) (h NfiltMap)
                                  (dx NfiltDiff) (dy NfiltDiff) (sigma s) (limits z)) -> (r/Result NfiltFrame str)
@@ -1004,10 +1078,10 @@
              (r/Err "nfilt: log likelihood overflow")))))))
   ;; Checks both the packed observation input and the total retained Gaussian tape size.
   (def- series? ((ys f64-vec) (m int) (n i64) (b0 NfiltBudget)) -> bool
-    (and (b/in-range? m 1 (at b0 1)) (fixnump m) (fx= (fxmod (len ys) m) 0)
+    (and (in-range? m 1 (at b0 1)) (fixnump m) (fx= (fxmod (len ys) m) 0)
       (let ((steps (fx/ (len ys) m)) (cap (at b0 0)))
         (and (order? m b0) (fx<= steps (at b0 2)) (fx<= (len ys) cap)
-          (b/fits? steps (fx+ (fx* 3 (fx* n n)) (fx+ (fx* 2 n) 2)) cap)
+          (fits? steps (fx+ (fx* 3 (fx* n n)) (fx+ (fx* 2 n) 2)) cap)
           (fin-vec? ys)))))
   ;; Allocates a bounded forward tape independently of the chosen Gaussian update.
   (def- run-trace ((data StateData) (ys f64-vec) (m i64) (advance Advance)) -> (r/Result NfiltTrace str)
@@ -1088,7 +1162,7 @@
                ((r/Err e) (r/Err e))
                ((r/Ok last-f)
                 (let* ((last (at last-f 1)) (n (len (nfiltstate-x last))))
-                  (if (b/fits? t0 (fx+ n (fx* n n)) (at budget 0))
+                  (if (fits? t0 (fx+ n (fx* n n)) (at budget 0))
                     (smooth-back! v (fx- t0 2) last-f last n dx budget (vec-make t0 last))
                     (r/Err "nfilt: smoother tape exceeds budget")))))))
          (r/Err "nfilt: invalid smoother tape")))))
