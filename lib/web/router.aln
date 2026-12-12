@@ -569,31 +569,31 @@
   ;; When a capture is ParamI64, digits-only scanning proves absence of '/' and '.' in one pass without bytes-find-byte.
   (def- match-fast-root ((fc FastRootRoute) (path str) (n i64)) -> (? RouteMatch)
     (match fc
-      ((FastRootRoute lit0 l0 shape rid p0-nm p0-i64 lit1 l1 p1-nm p1-i64)
-       (let ((s0 (fx+ 1 l0)))
-         (if (and (fx> n (fx+ s0 1)) (fx= (byte path s0) 47) (string-eq-at path 1 lit0))
+      ((FastRootRoute fr-lit0 fr-l0 fr-shape fr-id fr-p0-nm fr-p0-i64 fr-lit1 fr-l1 fr-p1-nm fr-p1-i64)
+       (let ((s0 (fx+ 1 fr-l0)))
+         (if (and (fx> n (fx+ s0 1)) (fx= (byte path s0) 47) (string-eq-at path 1 fr-lit0))
            (let ((p0-lo (fx+ s0 1)))
-             (if (fx= shape 1)
-               (if (if p0-i64
+             (if (fx= fr-shape 1)
+               (if (if fr-p0-i64
                      (and (fx<= (fx- n p0-lo) 18) (slice-digits-ok path p0-lo n))
                      (and (fx< (bytes-find-byte path p0-lo 47) 0) (fast-seg-ok-p path p0-lo n nil)))
-                 (make-routematch rid (vec (cons p0-nm (sub path p0-lo n))))
+                 (make-routematch fr-id (vec (cons fr-p0-nm (sub path p0-lo n))))
                  nil)
-               (let ((sep1 (if p0-i64
+               (let ((sep1 (if fr-p0-i64
                              (scan-i64-to-slash path p0-lo n)
                              (let ((s (bytes-find-byte path p0-lo 47)))
                                (if (and (fx> s p0-lo) (fast-seg-ok-p path p0-lo s nil)) s -1)))))
                  (if (fx> sep1 p0-lo)
                    (let* ((l1-lo (fx+ sep1 1))
-                          (sep2 (fx+ l1-lo l1))
+                          (sep2 (fx+ l1-lo fr-l1))
                           (p1-lo (fx+ sep2 1)))
                      (if (and (fx> n p1-lo) (fx= (byte path sep2) 47)
-                              (string-eq-at path l1-lo lit1)
-                              (if p1-i64
+                              (string-eq-at path l1-lo fr-lit1)
+                              (if fr-p1-i64
                                 (and (fx<= (fx- n p1-lo) 18) (slice-digits-ok path p1-lo n))
                                 (and (fx< (bytes-find-byte path p1-lo 47) 0) (fast-seg-ok-p path p1-lo n nil))))
-                       (make-routematch rid (vec (cons p0-nm (sub path p0-lo sep1))
-                                                 (cons p1-nm (sub path p1-lo n))))
+                       (make-routematch fr-id (vec (cons fr-p0-nm (sub path p0-lo sep1))
+                                                   (cons fr-p1-nm (sub path p1-lo n))))
                        nil))
                    nil))))
            nil)))))
