@@ -2308,7 +2308,8 @@
        (and (eq (car m) 'bl) (not cold-p)
             (equal (nth 1 m) (xa-be-a64-fn-lbl (xa-air-v-callee-name (xa-air-inst-args ins)) fn-lbl-map))))
       ((equal op "call.rt") (and (eq (car m) 'bl) (not cold-p) (equal (nth 1 m) (xa-air-v-callee-name (xa-air-inst-args ins)))))
-      ((equal op "call.clo") (if (eq (car m) 'blr) (not cold-p) (equal (nth 1 m) "rt_call_clo")))
+      ((or (equal op "call.clo") (equal op "h.mv.call"))
+       (if (eq (car m) 'blr) (not cold-p) (equal (nth 1 m) "rt_call_clo")))
       ((or (equal op "call.ext") (equal op "call.ext.raw")) (not cold-p))
       (t nil))))
 
@@ -2638,8 +2639,8 @@
 
 ;; True for an AIR call opcode whose result 0 is written by the call instruction itself.
 (def xa-be-a64-ev-call-op-p (op)
-  (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo") (equal op "call.ext")
-      (equal op "call.ext.raw")))
+  (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo") (equal op "h.mv.call")
+      (equal op "call.ext") (equal op "call.ext.raw")))
 
 ;; `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
 (def xa-be-a64-ev-call-anchors (bound bid idx acc)

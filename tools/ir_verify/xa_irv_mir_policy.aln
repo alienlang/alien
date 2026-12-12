@@ -2106,7 +2106,7 @@
          (let* ((ea (fx+ be disp))
                 (tag (xav-rs-get (at st 6) (fx+ ea 8))))
            (and (fx= (fxand ea 7) 0) (fx<= (fx+ ea 8) -16) (fx= (fxand (xav-cfm-get (at st 16) ea) 5) 0)
-                (or (null tag) (eq tag 'nfx)))))))
+                (or (null tag) (eq tag 'nfx) (eq tag 'nfx-nil)))))))
 
 ;; Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
 ;; never taken, otherwise a closure-eligible guarded register, its register copies, and its bit-identical eligible rbp
