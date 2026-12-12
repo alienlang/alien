@@ -682,7 +682,7 @@
           (t (let* ((w0r (if ok0 (let ((ps (bc-parts c0))) (parts-match cx m (car ps) (cdr ps) (bc-combs c0) e -1 -1 steps)) (pk 1 steps)))
                     (st1 (pk-steps w0r))
                     (hit (fx= (pk-code w0r) 0))
-                    (w1r (if (or hit (not ok1)) (pk (if hit 0 1) st1)
+                    (w1r (if (or hit (not ok1) (fx> st1 (default-budget))) (pk (if hit 0 1) st1)
                            (let ((ps (bc-parts c1))) (parts-match cx m (car ps) (cdr ps) (bc-combs c1) e -1 -1 st1))))
                     (st2 (pk-steps w1r)))
                (cond ((fx> st2 (default-budget)) (cons -1 acc))
@@ -712,9 +712,9 @@
            (scan3 cx m c0 c1 c2 ft0 fb0 anc0 ft1 fb1 anc1 ft2 fb2 anc2 order (fx+ k 3) end3 all? acc steps))
           ((fx> steps (default-budget)) (cons -1 acc))
           (t (let* ((r0 (if ok0 (let ((ps (bc-parts c0))) (parts-match cx m (car ps) (cdr ps) (bc-combs c0) e -1 -1 steps)) (pk 1 steps)))
-                    (r1 (if (or (fx= (pk-code r0) 0) (not ok1)) r0
+                    (r1 (if (or (fx= (pk-code r0) 0) (not ok1) (fx> (pk-steps r0) (default-budget))) r0
                           (let ((ps (bc-parts c1))) (parts-match cx m (car ps) (cdr ps) (bc-combs c1) e -1 -1 (pk-steps r0)))))
-                    (r2 (if (or (fx= (pk-code r1) 0) (not ok2)) r1
+                    (r2 (if (or (fx= (pk-code r1) 0) (not ok2) (fx> (pk-steps r1) (default-budget))) r1
                           (let ((ps (bc-parts c2))) (parts-match cx m (car ps) (cdr ps) (bc-combs c2) e -1 -1 (pk-steps r1)))))
                     (st (pk-steps r2)))
                (cond ((fx> st (default-budget)) (cons -1 acc))
