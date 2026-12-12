@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1562,4 +1563,440 @@ def xa_air_ptw_ext_tc_set(cands, ro_fns, ext_tc, rounds):
             return xa_air_ptw_ext_tc_set(cands, ro_fns, head(pr), al_wrap((rounds - 1)))
         else:
             return head(pr)
+
+# Collect all parameter and instruction destination names in `blocks` into map `taken` for fresh SSA naming.
+# local
+def xa_air_brs_taken_insts(insts, i: int, n: int, taken):
+    if (i >= n):
+        return taken
+    else:
+        ds = xa_air_inst_dsts(xa_air_v_inst_at(insts, i))
+        return xa_air_brs_taken_insts(insts, al_wrap((i + 1)), n, (xa_air_brs_taken_params(ds, taken) if pairp(ds) else taken))
+
+# Collect all block parameter and instruction destination names across `blocks[i..nb-1]`.
+# local
+def xa_air_brs_taken_blks(blocks, i: int, nb: int, taken):
+    if (i >= nb):
+        return taken
+    else:
+        blk = al_vec_ref(blocks, i)
+        t1 = xa_air_brs_taken_params(xa_air_blk_params(blk), taken)
+        insts = xa_air_blk_insts(blk)
+        return xa_air_brs_taken_blks(blocks, al_wrap((i + 1)), nb, xa_air_brs_taken_insts(insts, 0, xa_air_v_ninsts(insts), t1))
+
+# Insert block parameter names into `taken`.
+# local
+def xa_air_brs_taken_params(ps, taken):
+    if (ps is None):
+        return taken
+    else:
+        return xa_air_brs_taken_params(tail(ps), map_put(taken, xa_air_v_dst_name(head(ps)), True))
+
+# Build a map from block name to block vector for `blocks[i..nb-1]`.
+# local
+def xa_air_brs_blk_map(blocks, i: int, nb: int, m):
+    if (i >= nb):
+        return m
+    else:
+        blk = al_vec_ref(blocks, i)
+        return xa_air_brs_blk_map(blocks, al_wrap((i + 1)), nb, map_put(m, xa_air_blk_name(blk), blk))
+
+# Pick a fresh SSA name `brc_<k>` not in `taken`: returns `(name k1 taken1)`.
+# local
+def xa_air_brs_fresh(k: int, taken):
+    nm = ("brc_" + number_to_string(k))
+    if (nm in taken):
+        return xa_air_brs_fresh(al_wrap((k + 1)), taken)
+    else:
+        return [nm, al_wrap((k + 1)), map_put(taken, nm, True)]
+
+# True when `op` is a valid typed operand for an `l.select` arm of type `ty` (`val` or `i64`).
+# local
+def xa_air_brs_arm_ok_p(op, ty):
+    tag = xa_air_v_op_tag(op)
+    if al_eq(tag, sym("var")):
+        return True
+    elif al_equal(ty, "i64"):
+        return al_eq(tag, sym("imm-i"))
+    elif al_equal(ty, "val"):
+        return (al_eq(tag, sym("imm-nil")) or al_eq(tag, sym("imm-t")))
+    else:
+        return None
+
+# True when `ins` is a pure zero-effect scalar `h.const` (`(i N)`, `nil`, or `t`) safe to hoist into a dominating `br`.
+# local
+def xa_air_brs_simple_const_p(ins):
+    op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+    dsts = xa_air_inst_dsts(ins)
+    args = xa_air_inst_args(ins)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                lambda tag:
+                                    (al_eq(tag, sym("imm-i")) or (al_eq(tag, sym("imm-nil")) or al_eq(tag, sym("imm-t"))))
+                            )(xa_air_v_op_tag(head(args)))
+                            if (tail(args) is None)
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+                    if (tail(dsts) is None)
+                    else None
+                )
+                if pairp(dsts)
+                else None
+            )
+            if (xa_air_inst_attrs(ins) is None)
+            else None
+        )
+        if al_equal(op, "h.const")
+        else None
+    )
+
+# Replace occurrences of `(var old-nm)` with `(var new-nm)` across jump argument list `args`.
+# local
+def xa_air_brs_subst_args(args, old_nm, new_nm, acc):
+    if (args is None):
+        return reverse(acc)
+    else:
+        a = head(args)
+        return xa_air_brs_subst_args(tail(args), old_nm, new_nm, cons(
+            (
+                [sym("var"), new_nm]
+                if (al_truthy(xa_air_opt_licm_var_p(a)) and al_equal(xa_air_v_op_arg1(a), old_nm))
+                else a
+            ),
+            acc
+        ))
+
+# Count occurrences of `(var nm)` inside operand list `ops` (Stage-0 tail-only worklist).
+# local
+def xa_air_brs_count_in_ops(ops, nm, acc: int) -> int:
+    if (ops is None):
+        return acc
+    else:
+        a = head(ops)
+        t0 = xa_air_v_op_tag(a)
+        if (al_eq(t0, sym("var")) and al_equal(xa_air_v_op_arg1(a), nm)):
+            return xa_air_brs_count_in_ops(tail(ops), nm, al_wrap((acc + 1)))
+        elif al_eq(t0, sym("blk-ref")):
+            return xa_air_brs_count_in_ops(xa_append_fast(nth(2, a), tail(ops)), nm, acc)
+        elif al_eq(t0, sym("sw-arm")):
+            return xa_air_brs_count_in_ops(cons(nth(2, a), tail(ops)), nm, acc)
+        else:
+            return xa_air_brs_count_in_ops(tail(ops), nm, acc)
+
+# Accumulate total SSA variable use counts across operand list `ops` into `uses-m` (Stage-0 tail-only worklist).
+# local
+def xa_air_brs_add_uses_ops(ops, uses_m):
+    if (ops is None):
+        return uses_m
+    else:
+        a = head(ops)
+        t0 = xa_air_v_op_tag(a)
+        if al_eq(t0, sym("var")):
+            nm = xa_air_v_op_arg1(a)
+            c = uses_m.get(nm)
+            return xa_air_brs_add_uses_ops(tail(ops), map_put(uses_m, nm, (1 if (c is None) else al_wrap((c + 1)))))
+        elif al_eq(t0, sym("blk-ref")):
+            return xa_air_brs_add_uses_ops(xa_append_fast(nth(2, a), tail(ops)), uses_m)
+        elif al_eq(t0, sym("sw-arm")):
+            return xa_air_brs_add_uses_ops(cons(nth(2, a), tail(ops)), uses_m)
+        else:
+            return xa_air_brs_add_uses_ops(tail(ops), uses_m)
+
+# Accumulate SSA variable uses across instructions `insts[i..n-1]`.
+# local
+def xa_air_brs_add_uses_insts(insts, i: int, n: int, uses_m):
+    if (i >= n):
+        return uses_m
+    else:
+        return xa_air_brs_add_uses_insts(insts, al_wrap((i + 1)), n, xa_air_brs_add_uses_ops(xa_air_inst_args(xa_air_v_inst_at(insts, i)), uses_m))
+
+# Build a function-wide map from SSA variable name to total use count across `blocks[i..nb-1]`.
+# local
+def xa_air_brs_count_uses_blks(blocks, i: int, nb: int, uses_m):
+    if (i >= nb):
+        return uses_m
+    else:
+        blk = al_vec_ref(blocks, i)
+        insts = xa_air_blk_insts(blk)
+        u1 = xa_air_brs_add_uses_insts(insts, 0, xa_air_v_ninsts(insts), uses_m)
+        tm = xa_air_blk_term(blk)
+        return xa_air_brs_count_uses_blks(blocks, al_wrap((i + 1)), nb, (u1 if (tm is None) else xa_air_brs_add_uses_ops(xa_air_term_args(tm), u1)))
+
+# Resolve branch target `bref` through at most one 0-param non-handler empty or 1-const `(jump J ...)` block,
+# refusing to bypass any 1-const block whose defined SSA value is referenced outside its own jump args.
+# Returns `(target-name hoisted-insts jump-args k1 taken1)`.
+# local
+def xa_air_brs_resolve_arm(bref, blk_name, bmap, uses_m, k: int, taken):
+    tgt = nth(1, bref)
+    args = nth(2, bref)
+    b = (bmap.get(tgt) if ((args is None) and (not al_equal(tgt, blk_name))) else None)
+    tm = (None if (b is None) else xa_air_blk_term(b))
+    tas = (None if (tm is None) else xa_air_term_args(tm))
+    if ((not (b is None)) and
+        (xa_air_blk_params(b) is None) and
+        (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(b), "handler"))) and
+        (not (tm is None)) and
+        al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "jump") and
+        pairp(tas) and
+        (tail(tas) is None) and
+        pairp(head(tas)) and
+        al_eq(head(head(tas)), sym("blk-ref")) and
+        (not al_equal(nth(1, head(tas)), tgt)) and
+        (not al_equal(nth(1, head(tas)), blk_name))):
+        jref = head(tas)
+        jnm = nth(1, jref)
+        jargs = nth(2, jref)
+        insts = xa_air_blk_insts(b)
+        ni = xa_air_v_ninsts(insts)
+        if al_num_eq(ni, 0):
+            return [jnm, None, jargs, k, taken]
+        elif (al_num_eq(ni, 1) and al_truthy(xa_air_brs_simple_const_p(xa_air_v_inst_at(insts, 0)))):
+            ins0 = xa_air_v_inst_at(insts, 0)
+            d0 = head(xa_air_inst_dsts(ins0))
+            old_nm = xa_air_v_dst_name(d0)
+            tot_u = (lambda u: (0 if (u is None) else u))(uses_m.get(old_nm))
+            j_u = xa_air_brs_count_in_ops(jargs, old_nm, 0)
+            if (not al_num_eq(tot_u, j_u)):
+                return [tgt, None, args, k, taken]
+            else:
+                fr = xa_air_brs_fresh(k, taken)
+                nm = nth(0, fr)
+                cins = xa_air_mk_inst(
+                    [cons(nm, tail(d0))],
+                    "h.const",
+                    xa_air_inst_args(ins0),
+                    xa_air_inst_facts(ins0),
+                    xa_air_inst_src(ins0),
+                    None
+                )
+                nargs = xa_air_brs_subst_args(jargs, old_nm, nm, None)
+                return [jnm, [cins], nargs, nth(1, fr), nth(2, fr)]
+        else:
+            return [tgt, None, args, k, taken]
+    else:
+        return [tgt, None, args, k, taken]
+
+# True when `fs` is a single `fix` fact list (`'(fix)` or `'("fix")`).
+# local
+def xa_air_brs_fix_only_p(fs):
+    return (pairp(fs) and (al_bool((tail(fs) is None)) and al_equal(str(head(fs)), "fix")))
+
+# True when `op` is a `var` in `fix-m` (freshly hoisted `h.const (i N)` with `fix` fact).
+# local
+def xa_air_brs_is_fix_op_p(op, fix_m):
+    return (al_bool((xa_air_v_op_arg1(op) in fix_m)) if al_truthy(xa_air_opt_licm_var_p(op)) else None)
+
+# Record hoisted `(h.const (i N))` var names into `fix-m` so `l.select` safely preserves `(facts fix)`.
+# local
+def xa_air_brs_mark_fix(cinsts, fix_m):
+    if (cinsts is None):
+        return fix_m
+    else:
+        ins = head(cinsts)
+        a0 = head(xa_air_inst_args(ins))
+        nm = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+        return xa_air_brs_mark_fix(tail(cinsts), (
+            map_put(fix_m, nm, True)
+            if (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
+                al_truthy(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "fix")))
+            else fix_m
+        ))
+
+# Match `(tps, targs, fargs)` of a same-target `br cond (T targs) (T fargs)` into `(sels rargs k taken)` or nil.
+# local
+def xa_air_brs_match(cond_op, tps, targs, fargs, ndiff: int, k: int, taken, fix_m, sels, rargs):
+    if ((tps is None) and (targs is None) and (fargs is None)):
+        return [reverse(sels), reverse(rargs), k, taken]
+    elif ((tps is None) or (targs is None) or (fargs is None)):
+        return None
+    elif al_equal(head(targs), head(fargs)):
+        return xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), ndiff, k, taken, fix_m, sels, cons(head(targs), rargs))
+    elif (ndiff >= 2):
+        return None
+    else:
+        p = head(tps)
+        ty = xa_air_opt_licm_opstr(nth(1, p))
+        pfs = (nth(2, p) if (xa_list_len(p) >= 3) else None)
+        ta = head(targs)
+        fa = head(fargs)
+        both_fix = (
+            (xa_air_brs_is_fix_op_p(fa, fix_m) if al_truthy(xa_air_brs_is_fix_op_p(ta, fix_m)) else None)
+            if al_equal(ty, "val")
+            else None
+        )
+        facts_ok = (True if (pfs is None) else (xa_air_brs_fix_only_p(pfs) if al_truthy(both_fix) else None))
+        if (al_truthy(facts_ok) and
+            (al_equal(ty, "val") or al_equal(ty, "i64")) and
+            al_truthy(xa_air_brs_arm_ok_p(ta, ty)) and
+            al_truthy(xa_air_brs_arm_ok_p(fa, ty))):
+            fr = xa_air_brs_fresh(k, taken)
+            nm = nth(0, fr)
+            sfs = (["fix"] if al_truthy(both_fix) else None)
+            ins = xa_air_mk_inst([[nm, ty]], "l.select", [cond_op, ta, fa], sfs, None, None)
+            return xa_air_brs_match(cond_op, tail(tps), tail(targs), tail(fargs), al_wrap((ndiff + 1)), nth(1, fr), nth(2, fr), fix_m, cons(ins, sels), cons([sym("var"), nm], rargs))
+        else:
+            return None
+
+# Append a small list of `h.const`/`l.select` instructions onto `insts` (vector).
+# local
+def xa_air_brs_append_insts(insts, extra):
+    if (extra is None):
+        return insts
+    else:
+        n = xa_air_v_ninsts(insts)
+        lst = xa_air_brs_insts_to_list(insts, 0, n, None)
+        return xa_air_list_to_vec(xa_append_fast(lst, extra))
+
+# Convert instruction vector `insts[i..n-1]` into a list.
+# local
+def xa_air_brs_insts_to_list(insts, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xa_air_brs_insts_to_list(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+
+# Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
+# Same-target `(br c T T)` folds directly to `T` without bypassing `T` (preserving SSA defs inside `T`).
+# local
+def xa_air_brs_rewrite_blks(blocks, i: int, nb: int, bmap, uses_m, k: int, taken, acc, changed):
+    if (i >= nb):
+        return cons(changed, xa_air_list_to_vec(reverse(acc)))
+    else:
+        blk = al_vec_ref(blocks, i)
+        bnm = xa_air_blk_name(blk)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        is_br = (
+            (
+                (
+                    (
+                        (
+                            pairp(nth(1, targs)) and
+                            (
+                                al_eq(head(nth(1, targs)), sym("blk-ref")) and
+                                (pairp(nth(2, targs)) and al_eq(head(nth(2, targs)), sym("blk-ref")))
+                            )
+                        )
+                        if al_truthy(xa_air_opt_licm_var_p(nth(0, targs)))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(targs), 3)
+                    else None
+                )
+                if al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "br")
+                else None
+            )
+            if (not (term is None))
+            else None
+        )
+        raw_same = (al_equal(nth(1, nth(1, targs)), nth(1, nth(2, targs))) if al_truthy(is_br) else None)
+        r1 = (None if (not al_truthy(is_br)) else ([nth(1, nth(1, targs)), None, nth(2, nth(1, targs)), k, taken] if al_truthy(raw_same) else xa_air_brs_resolve_arm(nth(1, targs), bnm, bmap, uses_m, k, taken)))
+        r2 = (None if (not al_truthy(is_br)) else ([nth(1, nth(2, targs)), None, nth(2, nth(2, targs)), k, taken] if al_truthy(raw_same) else xa_air_brs_resolve_arm(nth(2, targs), bnm, bmap, uses_m, nth(3, r1), nth(4, r1))))
+        same_j = (
+            (al_equal(nth(0, r1), nth(0, r2)) and al_bool((not al_equal(nth(0, r1), bnm))))
+            if al_truthy(is_br)
+            else None
+        )
+        tblk = (bmap.get(nth(0, r1)) if al_truthy(same_j) else None)
+        tblk_ok = (
+            al_bool((not (tblk is None))) and
+            al_bool((not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(tblk), "handler"))))
+        )
+        fix_m = (
+            {}
+            if (not al_truthy(tblk_ok))
+            else xa_air_brs_mark_fix(nth(1, r2), xa_air_brs_mark_fix(nth(1, r1), {}))
+        )
+        m = (
+            None
+            if (not al_truthy(tblk_ok))
+            else xa_air_brs_match(nth(0, targs), xa_air_blk_params(tblk), nth(2, r1), nth(2, r2), 0, nth(3, r2), nth(4, r2), fix_m, None, None)
+        )
+        if (m is None):
+            return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, uses_m, k, taken, cons(blk, acc), changed)
+        else:
+            extra = xa_append_fast(nth(1, r1), xa_append_fast(nth(1, r2), nth(0, m)))
+            ninsts = xa_air_brs_append_insts(xa_air_blk_insts(blk), extra)
+            nterm = xa_air_opt_loop_jump([sym("blk-ref"), nth(0, r1), nth(1, m)])
+            nblk = xa_air_mk_blk(xa_air_blk_id(blk), bnm, xa_air_blk_params(blk), ninsts, nterm, xa_air_blk_attrs(blk))
+            return xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, uses_m, nth(2, m), nth(3, m), cons(nblk, acc), True)
+
+# Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
+# local
+def xa_air_brs_has_br_p(blocks, i: int, nb: int) -> bool:
+    if (i >= nb):
+        return None
+    else:
+        tm = xa_air_blk_term(al_vec_ref(blocks, i))
+        if ((not (tm is None)) and al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br")):
+            return True
+        else:
+            return xa_air_brs_has_br_p(blocks, al_wrap((i + 1)), nb)
+
+# Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
+# local
+def xa_air_opt_br_select_loop(fn, rem: int, any_chg):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    if ((rem <= 0) or (nb < 2) or (not al_truthy(xa_air_brs_has_br_p(blocks, 0, nb)))):
+        return cons(any_chg, fn)
+    else:
+        bmap = xa_air_brs_blk_map(blocks, 0, nb, {})
+        uses_m = xa_air_brs_count_uses_blks(blocks, 0, nb, {})
+        taken = xa_air_brs_taken_blks(blocks, 0, nb, xa_air_brs_taken_params(xa_air_fn_params(fn), {}))
+        res = xa_air_brs_rewrite_blks(blocks, 0, nb, bmap, uses_m, 0, taken, None, None)
+        if al_truthy(head(res)):
+            return xa_air_opt_br_select_loop(xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, tail(res))), al_wrap((rem - 1)), True)
+        else:
+            return cons(any_chg, fn)
+
+# Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to `cmovcc`/`csel`/`select`.
+def xa_air_opt_br_select_fn(fn):
+    r1 = xa_air_opt_br_select_loop(fn, 6, None)
+    if (not al_truthy(head(r1))):
+        return tail(r1)
+    else:
+        return tail(xa_air_opt_br_select_loop(xa_air_opt_l_fn_core(tail(r1)), 2, None))
+
+# Regression test for `xa-air-opt-br-select-fn` 1-const-diamond if-conversion, `(facts fix)` preservation,
+# and SSA dominance preservation on same-target `(br c arm arm)` where `arm` defines a value used in `join`.
+def xa_air_opt_st_r1_brs_check():
+    src = ("(air-module r1_brs_st\n" + "  (func f_brs ((b i64)) -> (val)\n" + "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c thn els))\n" + "    (block thn () (= (v1 val) (h.const (i 1000)) (facts fix)) (jump join v1))\n" + "    (block els () (= (v2 val) (h.const (i 1800)) (facts fix)) (jump join v2))\n" + "    (block join ((r val (fix))) (ret r)))\n" + "  (func f_brs_dom ((b i64)) -> (val)\n" + "    (block entry ((b i64)) (= (c b1) (l.eq b (i 0))) (br c arm arm))\n" + "    (block arm () (= (x val) (h.const (i 1000)) (facts fix)) (jump join))\n" + "    (block join () (ret x))))\n")
+    pr = xa_air_parse_str(src)
+    m0 = (None if al_truthy(xa_air_err_p(pr)) else tail(pr))
+    fn0 = (None if (m0 is None) else xa_air_opt_st_find_fn(m0, "f_brs"))
+    fn1 = (None if (fn0 is None) else xa_air_opt_br_select_fn(fn0))
+    fd0 = (None if (m0 is None) else xa_air_opt_st_find_fn(m0, "f_brs_dom"))
+    fd1 = (None if (fd0 is None) else xa_air_opt_br_select_fn(fd0))
+    m1 = (
+        None
+        if ((fn1 is None) or (fd1 is None))
+        else xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_data(m0), [fn1, fd1], xa_air_mod_attrs(m0))
+    )
+    return xa_air_opt_st_check(
+        (
+            (
+                (
+                    al_bool(al_num_eq(xa_air_opt_st_count_op(fn1, "l.select"), 1)) and
+                    (
+                        al_bool(al_num_eq(al_len(xa_air_fn_blocks(fn1)), 1)) and
+                        al_bool(al_num_eq(xa_air_opt_st_count_op(fd1, "h.const"), 1))
+                    )
+                )
+                if al_truthy(head(xa_air_verify_mod_opts(m1, True)))
+                else None
+            )
+            if (not (m1 is None))
+            else None
+        ),
+        "r1-brs-const-diamond-fix"
+    )
 

@@ -1367,14 +1367,15 @@ private fun xaAirOptStW9aUnknownNoFoldP(): Any? {
 }
 
 // W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-// passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+// passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 private fun xaAirOptStW10bJoinDiamondP(): Any? {
     val src = "(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " + "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " + "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " + "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " + "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " + "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " + "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))"
     val p = xaAirParseStr(src)
     val r = if (xaAirErrP(p) != null) p else xaAirOptLMod(p.second)
     val fn = if (xaAirErrP(r) != null) null else xaAirOptStFindFn(r.second, "f")
     return (fn != null &&
-        xaAirOptStCountOp(fn, "l.eq") == 1L &&
+        xaAirOptStCountOp(fn, "l.eq") == 0L &&
+        xaAirFnBlocks(fn).size == 1L &&
         (xaAirVerifyModOpts(r.second, true)).first != null)
 }
 
@@ -1914,7 +1915,8 @@ private fun xaAirOptStW6cChecks(): Any? {
         xaAirOptStCheck(
             (fnOk != null && xaAirOptStBrArmTarget(fnOk, "pa", 2L) == "pos"),
             "w6c-jt-param-ok-threaded"
-        )
+        ),
+        xaAirOptStR1BrsCheck()
     )
 }
 
