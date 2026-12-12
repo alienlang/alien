@@ -51,6 +51,9 @@
       ((and (fx> (len nm) 0) (fx= (byte nm 0) 95)) (sub nm 1 (len nm)))
       (t "")))
 
+  ;; True when `n` is a positive power of two.
+  (def- pow2-p ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
+
   ;; Compute largest power-of-two factor dividing `off` capped at `sec-al` (returns `sec-al` when `off == 0`).
   (def- guaranteed-align ((sec-al i64) (off i64)) -> i64
     (if (fx= off 0) sec-al
@@ -83,9 +86,10 @@
                              (fx= (fxand (od/decsec-size s) 3) 0) (fx>= (od/decsec-align s) 4))
                       "" "a64_audit: invalid .text section attributes"))
                    ((equal nm ".rodata")
-                    (if (and (fx= st 1) (fx= fl 2) (fx>= (od/decsec-align s) want-ro-al) (fx>= (od/decsec-align s) 16))
-                      "" (cat "a64_audit: .rodata section flags/alignment insufficient (got " (str (od/decsec-align s))
-                              ", required >= " (str want-ro-al) ")")))
+                    (let ((al (od/decsec-align s)))
+                      (if (and (fx= st 1) (fx= fl 2) (pow2-p al) (fx>= al want-ro-al) (fx>= al 16))
+                        "" (cat "a64_audit: .rodata section flags/alignment invalid (got " (str al)
+                                ", required power-of-two >= " (str want-ro-al) ")"))))
                    ((equal nm ".note.GNU-stack")
                     (if (and (fx= st 1) (fx= fl 0) (fx= (od/decsec-size s) 0))
                       "" "a64_audit: .note.GNU-stack must be non-executable empty PROGBITS"))
@@ -148,8 +152,8 @@
            (got-al (od/decobj-rodata-align obj))
            (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (e0 (if (equal got-bs want-bs) nil (list "a64_audit: .rodata/__const bytes differ from certified tables")))
-           (e1 (if (and (fx>= got-al want-al) (fx>= got-al 16)) nil
-                 (list (cat "a64_audit: .rodata/__const section alignment " (str got-al) " < certified " (str want-al)))))
+           (e1 (if (and (pow2-p got-al) (fx>= got-al want-al) (fx>= got-al 16)) nil
+                 (list (cat "a64_audit: .rodata/__const section alignment " (str got-al) " invalid or < certified " (str want-al)))))
            (r (audit-ro-syms p (od/decobj-syms obj) ro-sec is-elf got-al want-syms (map) (map) nil))
            (seen (car r))
            (ro-idx (car (cdr r)))
@@ -182,7 +186,8 @@
         (if (not (equal (od/decsym-sec-name s) ro-sec))
           (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
           (let ((raw (od/decsym-name s)))
-            (if (and is-elf (equal raw "$d") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
+            (if (and is-elf (equal raw "$d") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-stype s) 0)
+                     (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
               (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
               (let* ((nm (strip-sym raw is-elf))
                      (w (find-want-ro want nm))
@@ -192,6 +197,9 @@
                   ((not (fx= (od/decsym-bind s) 0))
                    (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: constant-table symbol must be local: " raw) errs)))
+                  ((and is-elf (not (fx= (od/decsym-stype s) 1)))
+                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
+                                  (cons (cat "a64_audit: .rodata symbol must be STT_OBJECT: " raw) errs)))
                   ((null w)
                    (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
                                   (cons (cat "a64_audit: unexpected .rodata symbol: " raw) errs)))

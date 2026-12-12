@@ -195,6 +195,16 @@ static void emit_f32_line(const char *tag, const float *xs, uint32_t n) {
   put_str("\n");
 }
 
+static void emit_f32_chunks(const char *tag, const float *xs, uint32_t n) {
+  for (uint32_t off = 0u; off < n; off += 32u) {
+    uint32_t cnt = (n - off < 32u) ? (n - off) : 32u;
+    put_str(tag);
+    put_hex((uint64_t)off, 4);
+    for (uint32_t i = 0u; i < cnt; i++) { put_str(" "); put_hex(f32_bits(xs[off + i]), 8); }
+    put_str("\n");
+  }
+}
+
 static void fill_clean(float *dst, uint32_t n, uint32_t off) {
   for (uint32_t i = 0; i < n; i++) dst[i] = (float)(((double)(((i + off) * 5u + 1u) % 16u) - 7.5) * 0.1);
 }
@@ -470,45 +480,42 @@ void _start(void) {
   const float *oii[1] = {oin960}; float *oio[1] = {oout960};
   const float *oii7[1] = {oin960 + 7}; float *oio7[1] = {oout960 + 7};
   CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 142) == 0, 143);
-  CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 142) == 0, 143);
-  CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 142) == 0, 143);
+  CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 160) == 0, 161);
+  CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 162) == 0, 163);
   {
     uint32_t nz = 0u;
     for (uint32_t k = 0u; k < 960u; k++) { uint32_t b = 0u; __builtin_memcpy(&b, &oout960[k], 4u); if ((b & 0x7FFFFFFFu) != 0u) nz++; }
     CHECK(nz > 0u, 156);
   }
-  emit_f32_line("OP_I960A", oout960, 32u);
-  emit_f32_line("OP_I960B", oout960 + 928, 32u);
+  emit_f32_chunks("OP_I960_", oout960, 960u);
 
   /* === 14. opus_celt_mdct_960 (2 periods; period 2 split 7 + 953) === */
   uint8_t *s_om = alloc_mmap(adsp_opus_celt_mdct_960_slab_bytes());
   CHECK(s_om != NULL && call_s((const void *)adsp_opus_celt_mdct_960_init, (uint64_t)s_om, 48000u, 0, 0, 0.0, 144) == 0, 145);
   fill_clean(oin960, 960u, 7u);
   CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 146) == 0, 147);
-  CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 146) == 0, 147);
-  CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 146) == 0, 147);
+  CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 164) == 0, 165);
+  CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii7, (uint64_t)oio7, 953u, 0.0, 166) == 0, 167);
   {
     uint32_t nz = 0u;
     for (uint32_t k = 0u; k < 960u; k++) { uint32_t b = 0u; __builtin_memcpy(&b, &oout960[k], 4u); if ((b & 0x7FFFFFFFu) != 0u) nz++; }
     CHECK(nz > 0u, 157);
   }
-  emit_f32_line("OP_M960A", oout960, 32u);
-  emit_f32_line("OP_M960B", oout960 + 928, 32u);
+  emit_f32_chunks("OP_M960_", oout960, 960u);
 
   /* === 15. opus_silk_resamp_16_to_48k (2 periods; period 2 split 7 + 473) === */
   uint8_t *s_or = alloc_mmap(adsp_opus_silk_resamp_16_to_48k_slab_bytes());
   CHECK(s_or != NULL && call_s((const void *)adsp_opus_silk_resamp_16_to_48k_init, (uint64_t)s_or, 48000u, 0, 0, 0.0, 148) == 0, 149);
   fill_clean(oin960, 480u, 11u);
   CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 480u, 0.0, 150) == 0, 151);
-  CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 150) == 0, 151);
-  CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii7, (uint64_t)oio7, 473u, 0.0, 150) == 0, 151);
+  CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 7u, 0.0, 168) == 0, 169);
+  CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii7, (uint64_t)oio7, 473u, 0.0, 170) == 0, 171);
   {
     uint32_t nz = 0u;
     for (uint32_t k = 0u; k < 480u; k++) { uint32_t b = 0u; __builtin_memcpy(&b, &oout960[k], 4u); if ((b & 0x7FFFFFFFu) != 0u) nz++; }
     CHECK(nz > 0u, 158);
   }
-  emit_f32_line("OP_R16A", oout960, 32u);
-  emit_f32_line("OP_R16B", oout960 + 448, 32u);
+  emit_f32_chunks("OP_R16_", oout960, 480u);
 
   /* === 16. opus_pitch_xcorr (2 periods; period 2 split 7 + 249) === */
   uint8_t *s_opx = alloc_mmap(adsp_opus_pitch_xcorr_slab_bytes());
@@ -519,14 +526,14 @@ void _start(void) {
   const float *pxi[2] = {oin960, px1};
   const float *pxi7[2] = {oin960 + 7, px1 + 7};
   CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 256u, 0.0, 154) == 0, 155);
-  CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 7u, 0.0, 154) == 0, 155);
-  CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi7, (uint64_t)oio7, 249u, 0.0, 154) == 0, 155);
+  CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 7u, 0.0, 172) == 0, 173);
+  CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi7, (uint64_t)oio7, 249u, 0.0, 174) == 0, 175);
   {
     uint32_t nz = 0u;
     for (uint32_t k = 0u; k < 256u; k++) { uint32_t b = 0u; __builtin_memcpy(&b, &oout960[k], 4u); if ((b & 0x7FFFFFFFu) != 0u) nz++; }
     CHECK(nz > 0u, 159);
   }
-  emit_f32_line("OP_PX", oout960, 32u);
+  emit_f32_chunks("OP_PX_", oout960, 256u);
 
   (void)rd_i64;
   put_str("A64_NEON_DONE\n");
