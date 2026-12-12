@@ -85,10 +85,17 @@
       (print (cat "| " a " | " (str x) " | " (str y) " | " (str z) " |"))
       (table (cdr arms) out))))
 
+;; Strips SemVer/PEP-440 local "+..." build metadata without truncating "++" compiler names.
+(def- strip-plus-at ((l str) (pos i64)) -> str
+  (let ((p (string-find l "+" pos)))
+    (cond ((fx< p 0) l)
+          ((and (fx< (fx+ p 1) (len l)) (fx= (byte l (fx+ p 1)) 43)) (strip-plus-at l (fx+ p 2)))
+          (t (s/trim (sub l 0 p))))))
+
 ;; Strips SemVer/PEP-440 local "+..." build metadata and newlines from a live tool version string.
 (def- clean-ver ((raw str)) -> str
-  (let* ((l (s/trim (car (s/split-lines raw)))) (p (string-find l "+" 0)))
-    (if (fx< p 0) l (sub l 0 p))))
+  (let* ((xs (s/split-lines raw)) (l (if (null xs) "" (s/trim (car xs)))))
+    (strip-plus-at l 0)))
 
 ;; Builds per-arm JSON map containing both medians and raw per-round MB/s samples.
 (def- arms-json ((arms (list str)) (out Samples) (acc (map str any))) -> (map str any)
