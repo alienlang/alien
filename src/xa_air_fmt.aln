@@ -2591,6 +2591,7 @@
             (xa-air-r2j-find blocks (fx+ b 1) nb blkidx pred-cnt inst-tgts frefs max-bi)
             (let* ((tblk (vec-ref blocks tid)) (tat (xa-air-blk-attrs tblk)) (tps (xa-air-blk-params tblk)))
               (if (or (xa-air-v-has-attr-p tat "handler") (xa-air-v-has-attr-p tat "loop-header")
+                      (xa-air-opt-l-sc-starts-pinned-p (xa-air-blk-insts tblk))
                       (and (fx>= max-bi 0) (fx> (vec-len (xa-air-blk-insts tblk)) max-bi))
                       (not (fx= (xa-list-len tps) (xa-list-len (nth 2 bref))))
                       (not (xa-air-r2-no-frefs-p (map-keys (xa-air-opt-loop-dset tps (map))) frefs)))
@@ -2633,7 +2634,7 @@
 (def- xa-air-r2rl-pure-insts-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
-      (if (or (xa-air-v-any-call-op-p op) (equal op "l.alloc") (equal op "l.alloc.clo")
+      (if (or (xa-air-v-any-call-op-p op) (equal op "h.refine") (equal op "l.alloc") (equal op "l.alloc.clo")
               (equal op "h.arena.enter") (equal op "h.arena.exit") (equal op "h.catch.enter") (equal op "h.catch.exit"))
         nil (xa-air-r2rl-pure-insts-p insts (fx+ i 1) n)))))
 
