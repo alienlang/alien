@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3124,6 +3124,1175 @@ pub fn xa_be_x64_peep_keep_call_trap(ir: Val, keep_call_trap_p: Val) -> Val {
             out
         } else {
             panic!("{}", "xa-be-x64-peep-keep-call-trap: call rt_prim_oob missing trailing (75) trap tail");
+        }
+    }
+}
+
+/// Emit a first-class 128-bit SSE2 packed 64-bit integer binop (`xor`/`add`/`sub`/`or`/`and`) on `(d, s)`.
+pub fn xa_be_x64_avx_s2_bin(op: Val, d: Val, s: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("xor") {
+        vec![168, d, s]
+    } else if __xar_case_k == sym("add") {
+        vec![192, d, s]
+    } else if __xar_case_k == sym("sub") {
+        vec![193, d, s]
+    } else if __xar_case_k == sym("or") {
+        vec![83, d, s]
+    } else {
+        vec![195, d, s]
+    }
+}
+
+/// Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`.
+pub fn xa_be_x64_avx_sc_bin(op: Val, d: Val, s: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("xor") {
+        vec![27, d, s]
+    } else if __xar_case_k == sym("add") {
+        vec![23, d, s]
+    } else if __xar_case_k == sym("sub") {
+        vec![24, d, s]
+    } else if __xar_case_k == sym("or") {
+        vec![25, d, s]
+    } else if __xar_case_k == sym("and") {
+        vec![26, d, s]
+    } else {
+        vec![37, d, s]
+    }
+}
+
+/// Broadcast 64-bit GPR `r` into both 64-bit lanes of `xmm_x` (`movq x, r; punpcklqdq x, x`).
+pub fn xa_be_x64_avx_s2_bcast(x: Val, r: Val, acc: Val) -> Val {
+    cons(vec![85, x, x], cons(vec![79, x, r], acc))
+}
+
+/// Broadcast 64-bit immediate `k` into both 64-bit lanes of `xmm_x` via scratch GPR `tmp`.
+pub fn xa_be_x64_avx_s2_bcast_imm(x: Val, k: Val, tmp: Val, acc: Val) -> Val {
+    xa_be_x64_avx_s2_bcast(x, tmp, cons(vec![4, tmp, k], acc))
+}
+
+/// Insert integer `x` into ascending list `xs` (length <= 12).
+// local
+fn xa_be_x64_avx_ins_int(x: i64, xs: Val, rev_pfx: Val) -> Val {
+    if (xs.is_none() || (x <= head(xs))) {
+        xa_rev_prepend(rev_pfx, cons(x, xs))
+    } else {
+        xa_be_x64_avx_ins_int(x, tail(xs), cons(head(xs), rev_pfx))
+    }
+}
+
+/// Sort a short integer list `xs` into ascending order.
+// local
+fn xa_be_x64_avx_sort_ints(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_be_x64_avx_sort_ints(tail(xs), xa_be_x64_avx_ins_int(head(xs), acc, None))
+    }
+}
+
+/// True when two affine tuples `a` and `b` represent the same multiset sum `(base, pos, neg, imm)`.
+// local
+fn xa_be_x64_avx_aff_eq_p(a: Val, b: Val) -> Val {
+    (
+        (nth(0, a) == nth(0, b)) &&
+        (
+            (nth(3, a) == nth(3, b)) &&
+            (
+                (xa_be_x64_avx_sort_ints(nth(1, a), None) == xa_be_x64_avx_sort_ints(nth(1, b), None)) &&
+                (xa_be_x64_avx_sort_ints(nth(2, a), None) == xa_be_x64_avx_sort_ints(nth(2, b), None))
+            )
+        )
+    )
+}
+
+/// Halve a sorted register multiset `rs` when every element occurs in adjacent pairs, else `(cons nil nil)`.
+// local
+fn xa_be_x64_avx_half_rs(rs: Val, acc: Val) -> Val {
+    if rs.is_none() {
+        cons(true, reverse(acc))
+    } else if (tail(rs).is_none() || (!(head(rs) == head(tail(rs))))) {
+        cons(None, None)
+    } else {
+        xa_be_x64_avx_half_rs(tail(tail(rs)), cons(head(rs), acc))
+    }
+}
+
+/// Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
+pub fn xa_be_x64_avx_aff_half(d: Val) -> Val {
+    if (d.is_none() || (!(nth(0, d)).is_none()) || (!((nth(3, d) & 1) == 0))) {
+        None
+    } else {
+        let hp = xa_be_x64_avx_half_rs(xa_be_x64_avx_sort_ints(nth(1, d), None), None);
+        let hn = if al_truthy(&(head(hp))) {
+            xa_be_x64_avx_half_rs(xa_be_x64_avx_sort_ints(nth(2, d), None), None)
+        } else {
+            cons(None, None)
+        };
+        if al_truthy(&(head(hn))) {
+            let im = nth(3, d);
+            let him = (if (im < 0) { al_wrap((0 - (al_wrap((0 - im)) >> 1))) } else { (im >> 1) });
+            vec![None, tail(hp), tail(hn), him]
+        } else {
+            None
+        }
+    }
+}
+
+/// Return `step2 = D / 2` when `(o0, o1, o2, o3, D)` satisfies `o2 = o0+step2`, `o3 = o1+step2`, `D = 2*step2`, else nil.
+pub fn xa_be_x64_avx_step2(o0: Val, o1: Val, o2: Val, o3: Val, d: Val) -> Val {
+    let h = xa_be_x64_avx_aff_half(d);
+    if h.is_none() {
+        None
+    } else {
+        let c2 = xa_be_x64_avx_aff_comb(o0, h, 1);
+        let c3 = xa_be_x64_avx_aff_comb(o1, h, 1);
+        if ((!c2.is_none()) &&
+            (!c3.is_none()) &&
+            al_truthy(&(xa_be_x64_avx_aff_eq_p(c2, o2))) &&
+            al_truthy(&(xa_be_x64_avx_aff_eq_p(c3, o3)))) {
+            h
+        } else {
+            None
+        }
+    }
+}
+
+/// Compute 2^e as a 64-bit integer for `0 <= e <= 31` (exact shift multiplier for SSE2 `pmuludq`).
+pub fn xa_be_x64_avx_pow2(e: i64) -> Val {
+    if (e == 31) {
+        2147483648
+    } else {
+        al_wrap((1 << (e & 63)))
+    }
+}
+
+/// Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc.
+// local
+fn xa_be_x64_avx_fn_prescan(xs: Val, seen: Val, has_back: Val) -> Val {
+    if xs.is_none() {
+        has_back
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 60) || (op == 47)) {
+            None
+        } else if (op == 0) {
+            let l = nth(1, ins);
+            xa_be_x64_avx_fn_prescan(tail(xs), (if numberp(l) { map_put(seen, l, true) } else { seen }), has_back)
+        } else if ((op == 5) || (op == 6)) {
+            let tgt = nth(2, ins);
+            xa_be_x64_avx_fn_prescan(tail(xs), seen, (if al_truthy(&(has_back)) { has_back } else { (numberp(tgt) && seen.contains_key(tgt)) }))
+        } else if ((!(op == 7)) &&
+            (!(op == 8)) &&
+            (!(op == 9)) &&
+            (!(op == 21)) &&
+            (!(xa_be_x64_xs_class(op) == 0))) {
+            None
+        } else {
+            xa_be_x64_avx_fn_prescan(tail(xs), seen, has_back)
+        }
+    }
+}
+
+/// True when `ir` is an eligible SysV non-runtime user function safe for Hybrid Scalar + SSE2/SSSE3 loop vectorization.
+pub fn xa_be_x64_avx_fn_ok_p(ir: Val, air_fn: Val, fr: Val, cmod: Val) -> Val {
+    if (ir.is_none() ||
+        air_fn.is_none() ||
+        cmod.is_none() ||
+        al_truthy(&(xa_cmod_sandbox_p(cmod))) ||
+        al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) ||
+        al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
+        al_truthy(&(xa_dws_ir_marked_p(ir)))) {
+        None
+    } else {
+        let fname = xa_air_fn_name(air_fn);
+        let attrs = xa_air_fn_attrs(air_fn);
+        if ((stringp(fname) && (fname.len() >= 3) && al_truthy(&(string_eq_at(fname, 0, "rt_")))) ||
+            al_truthy(&(xa_air_v_has_attr_p(attrs, "no-tc"))) ||
+            al_truthy(&(xa_air_v_has_attr_p(attrs, "isr"))) ||
+            al_truthy(&(xa_air_v_has_attr_p(attrs, "opt-size"))) ||
+            al_truthy(&(xa_air_v_has_attr_p(attrs, "no-loop-vec")))) {
+            None
+        } else {
+            xa_be_x64_avx_fn_prescan(ir, HashMap::new(), None)
+        }
+    }
+}
+
+/// True when `ins` mentions GPR `r` (only pure ALU ops appear in candidate loop bodies).
+// local
+fn xa_be_x64_avx_body_uses_r_p(ins: Val, r: Val) -> Val {
+    let op = head(ins);
+    match op {
+        1 | 23 | 24 | 25 | 26 | 27 | 37 | 163 => {
+            ((nth(1, ins) == r) || (nth(2, ins) == r))
+        }
+        4 | 11 | 12 | 31 | 32 | 33 | 34 | 35 | 61 | 62 | 183 => {
+            (nth(1, ins) == r)
+        }
+        14 | 77 => {
+            ((nth(1, ins) == r) || (nth(2, ins) == r))
+        }
+        148 => {
+            ((nth(1, ins) == r) || ((nth(2, ins) == r) || (nth(3, ins) == r)))
+        }
+        _ => {
+            true
+        }
+    }
+}
+
+/// Find a single `(11/14 cnt step)` (when `inc-p`) or `(12 cnt step)` (when not `inc-p`) within `fuel` ops of latch,
+/// optionally allowing one trailing exit copy `(1 copy-r cnt)` after the increment.
+/// Returns `(list step cleaned-rev-body copy-r)` or nil (`copy-r` is `-1` when absent).
+// local
+fn xa_be_x64_avx_find_cnt_step(rev: Val, cnt: Val, inc_p: Val, fuel: i64, copy_r: Val, skipped: Val) -> Val {
+    if (rev.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(rev);
+        let op = head(ins);
+        if (al_truthy(&(inc_p)) &&
+            (op == 11) &&
+            (nth(1, ins) == cnt) &&
+            numberp(nth(2, ins)) &&
+            (nth(2, ins) > 0) &&
+            (nth(2, ins) <= 131072)) {
+            vec![nth(2, ins), xa_rev_prepend(skipped, tail(rev)), copy_r]
+        } else if (al_truthy(&(inc_p)) &&
+            (op == 14) &&
+            (nth(1, ins) == cnt) &&
+            (nth(2, ins) == cnt) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) > 0) &&
+            (nth(3, ins) <= 131072)) {
+            vec![nth(3, ins), xa_rev_prepend(skipped, tail(rev)), copy_r]
+        } else if ((!al_truthy(&(inc_p))) &&
+            (op == 12) &&
+            (nth(1, ins) == cnt) &&
+            numberp(nth(2, ins)) &&
+            (nth(2, ins) > 0) &&
+            (nth(2, ins) <= 131072)) {
+            vec![nth(2, ins), xa_rev_prepend(skipped, tail(rev)), copy_r]
+        } else if ((!al_truthy(&(inc_p))) &&
+            (op == 14) &&
+            (nth(1, ins) == cnt) &&
+            (nth(2, ins) == cnt) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) < 0) &&
+            (nth(3, ins) >= -131072)) {
+            vec![al_wrap((0 - nth(3, ins))), xa_rev_prepend(skipped, tail(rev)), copy_r]
+        } else if ((copy_r < 0) &&
+            (op == 1) &&
+            (nth(2, ins) == cnt) &&
+            (!(nth(1, ins) == cnt)) &&
+            (!(nth(1, ins) == 4)) &&
+            (!(nth(1, ins) == 5))) {
+            xa_be_x64_avx_find_cnt_step(tail(rev), cnt, inc_p, al_wrap((fuel - 1)), nth(1, ins), skipped)
+        } else if al_truthy(&(xa_be_x64_avx_body_uses_r_p(ins, cnt))) {
+            None
+        } else {
+            xa_be_x64_avx_find_cnt_step(tail(rev), cnt, inc_p, al_wrap((fuel - 1)), copy_r, cons(ins, skipped))
+        }
+    }
+}
+
+/// Match a counted-loop latch ending in `jcc = (5/6 cc lbl)` on reversed loop instructions `rev-before-jcc`.
+/// Returns `(list kind cnt step lim body-fwd copy-r)` where `kind` is `'js`, `'jl-r`, `'jl-m`, `'jl-i`, `'jg`, or `'jne1`,
+/// and `copy-r` is `-1` or a GPR assigned `cnt` right after the counter step for the exit edge; else nil.
+pub fn xa_be_x64_avx_match_latch(rev_before_jcc: Val, jcc: Val) -> Val {
+    if rev_before_jcc.is_none() {
+        None
+    } else {
+        let cc = nth(1, jcc);
+        let i0 = head(rev_before_jcc);
+        let op0 = head(i0);
+        let r0 = tail(rev_before_jcc);
+        if (cc == "s") {
+            if ((op0 == 11) &&
+                (!(nth(1, i0) == 4)) &&
+                (!(nth(1, i0) == 5)) &&
+                numberp(nth(2, i0)) &&
+                (nth(2, i0) > 0) &&
+                (nth(2, i0) <= 131072)) {
+                vec![sym("js"), nth(1, i0), nth(2, i0), None, reverse(r0), -1]
+            } else if ((op0 == 28) && (nth(1, i0) == nth(2, i0)) && (!(nth(1, i0) == 4)) && (!(nth(1, i0) == 5))) {
+                let f = xa_be_x64_avx_find_cnt_step(r0, nth(1, i0), true, 5, -1, None);
+                if f.is_none() {
+                    None
+                } else {
+                    vec![sym("js"), nth(1, i0), nth(0, f), None, reverse(nth(1, f)), nth(2, f)]
+                }
+            } else {
+                None
+            }
+        } else if (cc == "l") {
+            if ((op0 == 22) &&
+                (!(nth(1, i0) == nth(2, i0))) &&
+                (!(nth(1, i0) == 4)) &&
+                (!(nth(1, i0) == 5)) &&
+                (!(nth(2, i0) == 4)) &&
+                (!(nth(2, i0) == 5))) {
+                let cnt = nth(1, i0);
+                let lr = nth(2, i0);
+                let sp_ld = (
+                    pairp(r0) &&
+                    (
+                        (head(head(r0)) == 2) &&
+                        (
+                            (nth(1, head(r0)) == lr) &&
+                            ((nth(2, head(r0)) == 5) && (numberp(nth(3, head(r0))) && (nth(3, head(r0)) < 0)))
+                        )
+                    )
+                );
+                if al_truthy(&(sp_ld)) {
+                    let f = xa_be_x64_avx_find_cnt_step(tail(r0), cnt, true, 5, -1, None);
+                    if (f.is_none() || (nth(2, f) == lr)) {
+                        None
+                    } else {
+                        vec![sym("jl-m"), cnt, nth(0, f), cons(nth(3, head(r0)), lr), reverse(nth(1, f)), nth(2, f)]
+                    }
+                } else {
+                    let f = xa_be_x64_avx_find_cnt_step(r0, cnt, true, 5, -1, None);
+                    if (f.is_none() || (nth(2, f) == lr)) {
+                        None
+                    } else {
+                        vec![sym("jl-r"), cnt, nth(0, f), lr, reverse(nth(1, f)), nth(2, f)]
+                    }
+                }
+            } else if ((op0 == 10) &&
+                (!(nth(1, i0) == 4)) &&
+                (!(nth(1, i0) == 5)) &&
+                numberp(nth(2, i0)) &&
+                al_truthy(&(xa_be_x64_i32_fits(nth(2, i0))))) {
+                let f = xa_be_x64_avx_find_cnt_step(r0, nth(1, i0), true, 5, -1, None);
+                if f.is_none() {
+                    None
+                } else {
+                    vec![sym("jl-i"), nth(1, i0), nth(0, f), nth(2, i0), reverse(nth(1, f)), nth(2, f)]
+                }
+            } else {
+                None
+            }
+        } else if ((cc == "g") &&
+            (op0 == 12) &&
+            (!(nth(1, i0) == 4)) &&
+            (!(nth(1, i0) == 5)) &&
+            numberp(nth(2, i0)) &&
+            (nth(2, i0) > 0) &&
+            (nth(2, i0) <= 131072)) {
+            vec![sym("jg"), nth(1, i0), nth(2, i0), None, reverse(r0), -1]
+        } else if ((cc == "ne") &&
+            (op0 == 12) &&
+            (!(nth(1, i0) == 4)) &&
+            (!(nth(1, i0) == 5)) &&
+            (nth(2, i0) == 1)) {
+            vec![sym("jne1"), nth(1, i0), 1, None, reverse(r0), -1]
+        } else {
+            None
+        }
+    }
+}
+
+/// Hash-cons a symbolic DAG node `spec` into `(nodes-rev . (next-id . node-m))`, returning `(id . new-st)`.
+// local
+fn xa_be_x64_avx_intern(spec: Val, st: Val) -> Val {
+    let nodes = head(st);
+    let nid = head(tail(st));
+    let nm = tail(tail(st));
+    let hit = nm.get(spec);
+    if (!hit.is_none()) {
+        cons(hit, st)
+    } else {
+        cons(nid, cons(cons(spec, nodes), cons(al_wrap((nid + 1)), map_put(nm, spec, nid))))
+    }
+}
+
+/// Initialize symbolic environment for GPRs `0..15` with nodes `(init 0)..(init 15)`.
+// local
+fn xa_be_x64_avx_init_sym(r: Val, env: Val, nodes: Val, nm: Val) -> Val {
+    if (r >= 16) {
+        vec![xa_air_list_to_vec(reverse(env)), cons(nodes, cons(16, nm))]
+    } else {
+        let sp = vec![sym("init"), r];
+        xa_be_x64_avx_init_sym(al_wrap((r + 1)), cons(r, env), cons(sp, nodes), map_put(nm, sp, r))
+    }
+}
+
+/// Record upward-exposed read of GPR `r` (only if not yet in `def-m`).
+// local
+fn xa_be_x64_avx_read_bit(r: Val, def_m: Val, use_m: Val) -> Val {
+    let b = al_wrap((1 << (r & 63)));
+    if ((def_m & b) == 0) {
+        (use_m | b)
+    } else {
+        use_m
+    }
+}
+
+/// Symbolically execute one pure 64-bit integer instruction, returning `(list env st def-m use-m)` or nil.
+// local
+fn xa_be_x64_avx_sym_step(ins: Val, env: Val, st: Val, def_m: Val, use_m: Val, cnt: Val, lim_r: Val) -> Val {
+    let op = head(ins);
+    if ((op == 51) || (op == 191)) {
+        vec![env, st, def_m, use_m]
+    } else {
+        let d = nth(1, ins);
+        let bad_d = (
+            (!numberp(d)) ||
+            (
+                (d < 0) ||
+                ((d >= 16) || ((d == 4) || ((d == 5) || ((d == cnt) || (numberp(lim_r) && (d == lim_r))))))
+            )
+        );
+        if al_truthy(&(bad_d)) {
+            None
+        } else {
+            match op {
+                1 => {
+                    let s = nth(2, ins);
+                    if ((s == 4) || (s == 5) || (s == cnt)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(s, def_m, use_m);
+                        vec![vec_set(env, d, al_vec_ref(env, s)), st, (def_m | al_wrap((1 << (d & 63)))), u1]
+                    }
+                }
+                4 => {
+                    let k = nth(2, ins);
+                    if ((!numberp(k)) || f64p(k)) {
+                        None
+                    } else {
+                        let n = xa_be_x64_avx_intern(vec![sym("const"), k], st);
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), use_m]
+                    }
+                }
+                163 => {
+                    if (!(d == nth(2, ins))) {
+                        None
+                    } else {
+                        let n = xa_be_x64_avx_intern(vec![sym("const"), 0], st);
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), use_m]
+                    }
+                }
+                11 | 12 | 31 | 32 | 33 => {
+                    let k = nth(2, ins);
+                    if ((!numberp(k)) || f64p(k)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(d, def_m, use_m);
+                        let ck = xa_be_x64_avx_intern(vec![sym("const"), k], st);
+                        let kop = {
+                            match op {
+                                11 => {
+                                    sym("add")
+                                }
+                                12 => {
+                                    sym("sub")
+                                }
+                                31 => {
+                                    sym("and")
+                                }
+                                32 => {
+                                    sym("or")
+                                }
+                                _ => {
+                                    sym("xor")
+                                }
+                            }
+                        };
+                        let n = xa_be_x64_avx_intern(vec![kop, al_vec_ref(env, d), head(ck)], tail(ck));
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                    }
+                }
+                34 | 35 | 183 => {
+                    let k = nth(2, ins);
+                    if ((!numberp(k)) || (k < 0) || (k > 63)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(d, def_m, use_m);
+                        let sop = {
+                            match op {
+                                34 => {
+                                    sym("shl")
+                                }
+                                35 => {
+                                    sym("shr")
+                                }
+                                _ => {
+                                    sym("ror")
+                                }
+                            }
+                        };
+                        if (k == 0) {
+                            vec![env, st, (def_m | al_wrap((1 << (d & 63)))), u1]
+                        } else {
+                            let n = xa_be_x64_avx_intern(vec![sop, al_vec_ref(env, d), k], st);
+                            vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                        }
+                    }
+                }
+                61 | 62 => {
+                    let u1 = xa_be_x64_avx_read_bit(d, def_m, use_m);
+                    let n = xa_be_x64_avx_intern(vec![(if (op == 61) { sym("neg") } else { sym("not") }), al_vec_ref(env, d)], st);
+                    vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                }
+                23 | 24 | 25 | 26 | 27 | 37 => {
+                    let s = nth(2, ins);
+                    if ((s == 4) || (s == 5) || (s == cnt)) {
+                        None
+                    } else if ((op == 27) && (d == s)) {
+                        let n = xa_be_x64_avx_intern(vec![sym("const"), 0], st);
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), use_m]
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(s, def_m, xa_be_x64_avx_read_bit(d, def_m, use_m));
+                        let bop = {
+                            match op {
+                                23 => {
+                                    sym("add")
+                                }
+                                24 => {
+                                    sym("sub")
+                                }
+                                25 => {
+                                    sym("or")
+                                }
+                                26 => {
+                                    sym("and")
+                                }
+                                27 => {
+                                    sym("xor")
+                                }
+                                _ => {
+                                    sym("mul")
+                                }
+                            }
+                        };
+                        let n = xa_be_x64_avx_intern(vec![bop, al_vec_ref(env, d), al_vec_ref(env, s)], st);
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                    }
+                }
+                14 => {
+                    let b = nth(2, ins);
+                    let dp = nth(3, ins);
+                    if ((b == 4) || (b == 5) || (b == cnt) || (!numberp(dp)) || f64p(dp)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(b, def_m, use_m);
+                        if (dp == 0) {
+                            vec![vec_set(env, d, al_vec_ref(env, b)), st, (def_m | al_wrap((1 << (d & 63)))), u1]
+                        } else {
+                            let ck = xa_be_x64_avx_intern(vec![sym("const"), dp], st);
+                            let n = xa_be_x64_avx_intern(vec![sym("add"), al_vec_ref(env, b), head(ck)], tail(ck));
+                            vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                        }
+                    }
+                }
+                77 => {
+                    let s = nth(2, ins);
+                    let k = nth(3, ins);
+                    if ((s == 4) || (s == 5) || (s == cnt) || (!numberp(k)) || f64p(k)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(s, def_m, use_m);
+                        let ck = xa_be_x64_avx_intern(vec![sym("const"), k], st);
+                        let n = xa_be_x64_avx_intern(vec![sym("mul"), al_vec_ref(env, s), head(ck)], tail(ck));
+                        vec![vec_set(env, d, head(n)), tail(n), (def_m | al_wrap((1 << (d & 63)))), u1]
+                    }
+                }
+                148 => {
+                    let b = nth(2, ins);
+                    let ix = nth(3, ins);
+                    let sc = nth(4, ins);
+                    let dp = nth(5, ins);
+                    if ((b == 4) ||
+                        (b == 5) ||
+                        (b == cnt) ||
+                        (ix == 4) ||
+                        (ix == 5) ||
+                        (ix == cnt) ||
+                        (!numberp(sc)) ||
+                        (sc < 0) ||
+                        (sc > 3) ||
+                        (!numberp(dp)) ||
+                        f64p(dp)) {
+                        None
+                    } else {
+                        let u1 = xa_be_x64_avx_read_bit(ix, def_m, xa_be_x64_avx_read_bit(b, def_m, use_m));
+                        let i1 = if (sc == 0) {
+                            cons(al_vec_ref(env, ix), st)
+                        } else {
+                            xa_be_x64_avx_intern(vec![sym("shl"), al_vec_ref(env, ix), sc], st)
+                        };
+                        let s1 = xa_be_x64_avx_intern(vec![sym("add"), al_vec_ref(env, b), head(i1)], tail(i1));
+                        let s2 = if (dp == 0) {
+                            s1
+                        } else {
+                            {
+                                let ck = xa_be_x64_avx_intern(vec![sym("const"), dp], tail(s1));
+                                xa_be_x64_avx_intern(vec![sym("add"), head(s1), head(ck)], tail(ck))
+                            }
+                        };
+                        vec![vec_set(env, d, head(s2)), tail(s2), (def_m | al_wrap((1 << (d & 63)))), u1]
+                    }
+                }
+                _ => {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Execute all body instructions symbolically; cap node count at 240; return `(list env nodes-vec def-m use-m)` or nil.
+// local
+fn xa_be_x64_avx_sym_loop(xs: Val, env: Val, st: Val, def_m: Val, use_m: Val, cnt: Val, lim_r: Val) -> Val {
+    if xs.is_none() {
+        vec![env, xa_air_list_to_vec(reverse(head(st))), def_m, use_m]
+    } else if (head(tail(st)) > 240) {
+        None
+    } else {
+        let r = xa_be_x64_avx_sym_step(head(xs), env, st, def_m, use_m, cnt, lim_r);
+        if r.is_none() {
+            None
+        } else {
+            xa_be_x64_avx_sym_loop(tail(xs), nth(0, r), nth(1, r), nth(2, r), nth(3, r), cnt, lim_r)
+        }
+    }
+}
+
+/// Compute 16-bit initial-register dependency bitmask bottom-up for every DAG node `0..n-1`.
+// local
+fn xa_be_x64_avx_reg_masks(nodes: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let sp = al_vec_ref(nodes, i);
+        let op = head(sp);
+        let m = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("init") {
+                al_wrap((1 << (nth(1, sp) & 63)))
+            } else if __xar_case_k == sym("const") {
+                0
+            } else if __xar_case_k == sym("neg") || __xar_case_k == sym("not") || __xar_case_k == sym("shl") || __xar_case_k == sym("shr") || __xar_case_k == sym("ror") {
+                nth(al_wrap((al_wrap((i - 1)) - nth(1, sp))), acc)
+            } else {
+                (nth(al_wrap((al_wrap((i - 1)) - nth(1, sp))), acc) | nth(al_wrap((al_wrap((i - 1)) - nth(2, sp))), acc))
+            }
+        };
+        xa_be_x64_avx_reg_masks(nodes, al_wrap((i + 1)), n, cons(m, acc))
+    }
+}
+
+/// Combine two affine expressions `a` and `b` (`sign = 1` for add, `-1` for sub) if i32-safe and <= 12 terms.
+pub fn xa_be_x64_avx_aff_comb(a: Val, b: Val, sign: i64) -> Val {
+    if (a.is_none() || b.is_none()) {
+        None
+    } else {
+        let ba = nth(0, a);
+        let bb = nth(0, b);
+        if (((sign < 0) && (!bb.is_none())) || ((!ba.is_none()) && (!bb.is_none()))) {
+            None
+        } else {
+            let pa = nth(1, a);
+            let na = nth(2, a);
+            let ia = nth(3, a);
+            let pb = (if (sign > 0) { nth(1, b) } else { nth(2, b) });
+            let nb = (if (sign > 0) { nth(2, b) } else { nth(1, b) });
+            let ib = (if (sign > 0) { nth(3, b) } else { (0 - nth(3, b)) });
+            let isum = (ia + ib);
+            let p = xa_append_fast(pa, pb);
+            let ng = xa_append_fast(na, nb);
+            if (al_truthy(&(xa_be_x64_i32_fits(isum))) && (al_wrap((xa_list_len(p) + xa_list_len(ng))) <= 12)) {
+                vec![(if ba.is_none() { bb } else { ba }), p, ng, isum]
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Compute bottom-up affine expression table `(list base pos neg imm)` (or nil) for every DAG node `0..n-1`.
+// local
+fn xa_be_x64_avx_aff_tbl(nodes: Val, i: Val, n: Val, inv_m: Val, tbl: Val) -> Val {
+    if (i >= n) {
+        tbl
+    } else {
+        let sp = al_vec_ref(nodes, i);
+        let op = head(sp);
+        let v = {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("init") {
+                let r = nth(1, sp);
+                if (!((inv_m & al_wrap((1 << (r & 63)))) == 0)) {
+                    vec![None, vec![r], None, 0]
+                } else {
+                    vec![r, None, None, 0]
+                }
+            } else if __xar_case_k == sym("const") {
+                if al_truthy(&(xa_be_x64_i32_fits(nth(1, sp)))) {
+                    vec![None, None, None, nth(1, sp)]
+                } else {
+                    None
+                }
+            } else if __xar_case_k == sym("add") {
+                xa_be_x64_avx_aff_comb(al_vec_ref(tbl, nth(1, sp)), al_vec_ref(tbl, nth(2, sp)), 1)
+            } else if __xar_case_k == sym("sub") {
+                xa_be_x64_avx_aff_comb(al_vec_ref(tbl, nth(1, sp)), al_vec_ref(tbl, nth(2, sp)), -1)
+            } else {
+                None
+            }
+        };
+        xa_be_x64_avx_aff_tbl(nodes, al_wrap((i + 1)), n, inv_m, vec_set(tbl, i, v))
+    }
+}
+
+/// Peel an associative-commutative reduction spine of `rop` rooted at `nid` down to `(init r)`; returns terms or nil.
+// local
+fn xa_be_x64_avx_peel_red(nid: Val, r: Val, rop: Val, nodes: Val, rmasks: Val, terms: Val) -> Val {
+    let sp = al_vec_ref(nodes, nid);
+    let rbit = al_wrap((1 << (r & 63)));
+    if (al_eq(head(sp), sym("init")) && (nth(1, sp) == r)) {
+        terms
+    } else if (!(al_eq(head(sp), rop))) {
+        None
+    } else {
+        let a = nth(1, sp);
+        let b = nth(2, sp);
+        let ha = (!((al_vec_ref(rmasks, a) & rbit) == 0));
+        let hb = (!((al_vec_ref(rmasks, b) & rbit) == 0));
+        if (al_truthy(&(ha)) && (!al_truthy(&(hb)))) {
+            xa_be_x64_avx_peel_red(a, r, rop, nodes, rmasks, cons(b, terms))
+        } else if (al_truthy(&(hb)) && (!al_truthy(&(ha)))) {
+            xa_be_x64_avx_peel_red(b, r, rop, nodes, rmasks, cons(a, terms))
+        } else {
+            None
+        }
+    }
+}
+
+/// Verify no bit in `bad-m` appears in any DAG node id of `nids`.
+// local
+fn xa_be_x64_avx_no_bits_p(nids: Val, rmasks: Val, bad_m: Val) -> Val {
+    if nids.is_none() {
+        true
+    } else if (!((al_vec_ref(rmasks, head(nids)) & bad_m) == 0)) {
+        None
+    } else {
+        xa_be_x64_avx_no_bits_p(tail(nids), rmasks, bad_m)
+    }
+}
+
+/// Partition `state-m` into affine IVs `((r . delta-aff) ...)` and associative reductions `((r rop terms) ...)`.
+// local
+fn xa_be_x64_avx_classify_loop(r: Val, state_m: Val, env: Val, nodes: Val, rmasks: Val, affs: Val, ivs: Val, accs: Val, acc_m: Val, u_want: Val) -> Val {
+    if (r >= 16) {
+        if (ivs.is_none() || accs.is_none() || (u_want < 1)) {
+            None
+        } else {
+            vec![reverse(ivs), reverse(accs), acc_m, u_want]
+        }
+    } else if ((state_m & al_wrap((1 << (r & 63)))) == 0) {
+        xa_be_x64_avx_classify_loop(al_wrap((r + 1)), state_m, env, nodes, rmasks, affs, ivs, accs, acc_m, u_want)
+    } else {
+        let nid = al_vec_ref(env, r);
+        let af = al_vec_ref(affs, nid);
+        if ((!af.is_none()) &&
+            (nth(0, af) == r) &&
+            (pairp(nth(1, af)) || pairp(nth(2, af)) || (!(nth(3, af) == 0)))) {
+            xa_be_x64_avx_classify_loop(al_wrap((r + 1)), state_m, env, nodes, rmasks, affs, cons(cons(r, vec![None, nth(1, af), nth(2, af), nth(3, af)]), ivs), accs, acc_m, u_want)
+        } else {
+            let rop = head(al_vec_ref(nodes, nid));
+            if (!(al_eq(rop, sym("xor")) ||
+                al_eq(rop, sym("add")) ||
+                al_eq(rop, sym("or")) ||
+                al_eq(rop, sym("and")))) {
+                None
+            } else {
+                let ts = xa_be_x64_avx_peel_red(nid, r, rop, nodes, rmasks, None);
+                let nt = (if ts.is_none() { 0 } else { xa_list_len(ts) });
+                if ((!((nt == 1) || (nt == 2) || (nt == 4))) || ((u_want > 0) && (!(nt == u_want)))) {
+                    None
+                } else {
+                    xa_be_x64_avx_classify_loop(al_wrap((r + 1)), state_m, env, nodes, rmasks, affs, ivs, cons(vec![r, rop, ts], accs), (acc_m | al_wrap((1 << (r & 63)))), nt)
+                }
+            }
+        }
+    }
+}
+
+/// Verify no reduction register in `acc-m` appears inside any reduction term across `accs`.
+// local
+fn xa_be_x64_avx_accs_clean_p(accs: Val, rmasks: Val, acc_m: Val) -> Val {
+    if accs.is_none() {
+        true
+    } else if (!(al_truthy(&(xa_be_x64_avx_no_bits_p(nth(2, head(accs)), rmasks, acc_m))))) {
+        None
+    } else {
+        xa_be_x64_avx_accs_clean_p(tail(accs), rmasks, acc_m)
+    }
+}
+
+/// Look up affine delta of IV register `r` in alist `ivs`, or nil.
+// local
+fn xa_be_x64_avx_iv_delta(r: Val, ivs: Val) -> Val {
+    if ivs.is_none() {
+        None
+    } else if (head(head(ivs)) == r) {
+        tail(head(ivs))
+    } else {
+        xa_be_x64_avx_iv_delta(r, tail(ivs))
+    }
+}
+
+/// Build a 4-lane `(iv-vec r o0 o1 o2 o3)` tuple from `u` (`1`, `2`, or `4`) affine nodes of IV `r`, or nil.
+// local
+fn xa_be_x64_avx_make_iv_key(ts: Val, u: Val, affs: Val, ivs: Val) -> Val {
+    let a0 = al_vec_ref(affs, nth(0, ts));
+    let r = (if a0.is_none() { None } else { nth(0, a0) });
+    let d = (if r.is_none() { None } else { xa_be_x64_avx_iv_delta(r, ivs) });
+    if d.is_none() {
+        None
+    } else {
+        let o0 = vec![None, nth(1, a0), nth(2, a0), nth(3, a0)];
+        if (u == 1) {
+            let o1 = xa_be_x64_avx_aff_comb(o0, d, 1);
+            let o2 = xa_be_x64_avx_aff_comb(o1, d, 1);
+            let o3 = xa_be_x64_avx_aff_comb(o2, d, 1);
+            if (o1.is_none() || o2.is_none() || o3.is_none()) {
+                None
+            } else {
+                vec![r, o0, o1, o2, o3]
+            }
+        } else if (u == 2) {
+            let a1 = al_vec_ref(affs, nth(1, ts));
+            if (a1.is_none() || (!(nth(0, a1) == r))) {
+                None
+            } else {
+                let o1 = vec![None, nth(1, a1), nth(2, a1), nth(3, a1)];
+                let o2 = xa_be_x64_avx_aff_comb(o0, d, 1);
+                let o3 = xa_be_x64_avx_aff_comb(o1, d, 1);
+                if (o2.is_none() || o3.is_none()) {
+                    None
+                } else {
+                    vec![r, o0, o1, o2, o3]
+                }
+            }
+        } else {
+            let a1 = al_vec_ref(affs, nth(1, ts));
+            let a2 = al_vec_ref(affs, nth(2, ts));
+            let a3 = al_vec_ref(affs, nth(3, ts));
+            if (a1.is_none() ||
+                a2.is_none() ||
+                a3.is_none() ||
+                (!(nth(0, a1) == r)) ||
+                (!(nth(0, a2) == r)) ||
+                (!(nth(0, a3) == r))) {
+                None
+            } else {
+                vec![
+                    r,
+                    o0,
+                    vec![None, nth(1, a1), nth(2, a1), nth(3, a1)],
+                    vec![None, nth(1, a2), nth(2, a2), nth(3, a2)],
+                    vec![None, nth(1, a3), nth(2, a3), nth(3, a3)]
+                ]
+            }
+        }
+    }
+}
+
+/// True when all `u` nodes in `ts` share the same DAG op (and same shift/rot immediate for shifts).
+// local
+fn xa_be_x64_avx_same_op_p(ts: Val, op: Val, imm: Val, nodes: Val) -> Val {
+    if ts.is_none() {
+        true
+    } else {
+        let sp = al_vec_ref(nodes, head(ts));
+        if (al_eq(head(sp), op) && (imm.is_none() || (nth(2, sp) == imm))) {
+            xa_be_x64_avx_same_op_p(tail(ts), op, imm, nodes)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extract aligned `(lhs-tuple . rhs-tuple)` child operand tuples from binary nodes `ts`, swapping commutative pairs
+/// to match lane 0's operand op tags.
+// local
+fn xa_be_x64_avx_bin_children(ts: Val, comm_p: Val, nodes: Val) -> Val {
+    let sp0 = al_vec_ref(nodes, head(ts));
+    let a0 = nth(1, sp0);
+    let b0 = nth(2, sp0);
+    let op_a0 = head(al_vec_ref(nodes, a0));
+    let op_b0 = head(al_vec_ref(nodes, b0));
+    xa_be_x64_avx_bin_ch_loop(tail(ts), comm_p, op_a0, op_b0, nodes, vec![a0], vec![b0])
+}
+
+/// Align child operands across `ts`, swapping commutative pairs whose operand op tags match `(op-b0, op-a0)`.
+// local
+fn xa_be_x64_avx_bin_ch_loop(ts: Val, comm_p: Val, op_a0: Val, op_b0: Val, nodes: Val, as_: Val, bs: Val) -> Val {
+    if ts.is_none() {
+        cons(reverse(as_), reverse(bs))
+    } else {
+        let sp = al_vec_ref(nodes, head(ts));
+        let a = nth(1, sp);
+        let b = nth(2, sp);
+        let swap = if al_truthy(&(comm_p)) {
+            (
+                (!(al_eq(head(al_vec_ref(nodes, a)), op_a0))) &&
+                (al_eq(head(al_vec_ref(nodes, b)), op_a0) && al_eq(head(al_vec_ref(nodes, a)), op_b0))
+            )
+        } else {
+            None
+        };
+        xa_be_x64_avx_bin_ch_loop(tail(ts), comm_p, op_a0, op_b0, nodes, cons((if al_truthy(&(swap)) { b } else { a }), as_), cons((if al_truthy(&(swap)) { a } else { b }), bs))
+    }
+}
+
+/// True when every node id in `ts` equals `id0`.
+// local
+fn xa_be_x64_avx_all_eq_p(ts: Val, id0: Val) -> Val {
+    if ts.is_none() {
+        true
+    } else if (head(ts) == id0) {
+        xa_be_x64_avx_all_eq_p(tail(ts), id0)
+    } else {
+        None
+    }
+}
+
+/// Deduplicate `key` in `key-m` / `items-rev`: returns `(idx . (new-m . new-rev))`.
+// local
+fn xa_be_x64_avx_dedup_item(key: Val, key_m: Val, items_rev: Val) -> Val {
+    let hit = key_m.get(key);
+    if (!hit.is_none()) {
+        cons(hit, cons(key_m, items_rev))
+    } else {
+        let idx = key_m.len();
+        cons(idx, cons(map_put(key_m, key, idx), cons(key, items_rev)))
+    }
+}
+
+/// Iterative tail-recursive worklist unifier turning `u`-lane tuples into a shared 4-lane template DAG.
+/// Stack items are either `(cons 'visit ts)` or `(cons 'build (list ts kind op imm c1 c2))`.
+// local
+fn xa_be_x64_avx_unify_wl(stk: Val, memo: Val, tdag_rev: Val, iv_m: Val, iv_rev: Val, ic_m: Val, ic_rev: Val, u: Val, nodes: Val, rmasks: Val, affs: Val, ivs: Val, state_m: Val) -> Val {
+    if (xa_list_len(tdag_rev) > 96) {
+        None
+    } else if stk.is_none() {
+        vec![xa_air_list_to_vec(reverse(tdag_rev)), reverse(iv_rev), reverse(ic_rev), memo]
+    } else {
+        let top = head(stk);
+        let rest = tail(stk);
+        if al_eq(head(top), sym("build")) {
+            let b = tail(top);
+            let ts = nth(0, b);
+            let kind = nth(1, b);
+            let op = nth(2, b);
+            let imm = nth(3, b);
+            let tid = xa_list_len(tdag_rev);
+            let tnode = (if al_eq(kind, sym("un")) { vec![sym("un"), op, memo.get(nth(4, b))] } else { (if al_eq(kind, sym("sh")) { vec![sym("sh"), op, memo.get(nth(4, b)), imm] } else { {
+                let la = memo.get(nth(4, b));
+                let lb = memo.get(nth(5, b));
+                vec![sym("bin"), op, la, lb]
+            } }) });
+            if memo.contains_key(ts) {
+                xa_be_x64_avx_unify_wl(rest, memo, tdag_rev, iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+            } else {
+                xa_be_x64_avx_unify_wl(rest, map_put(memo, ts, tid), cons(tnode, tdag_rev), iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+            }
+        } else {
+            let ts = tail(top);
+            if memo.contains_key(ts) {
+                xa_be_x64_avx_unify_wl(rest, memo, tdag_rev, iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+            } else {
+                let id0 = head(ts);
+                let sp0 = al_vec_ref(nodes, id0);
+                let op0 = head(sp0);
+                let tid = xa_list_len(tdag_rev);
+                let inv_leaf = if al_truthy(&(xa_be_x64_avx_all_eq_p(tail(ts), id0))) {
+                    (
+                        ((al_vec_ref(rmasks, id0) & state_m) == 0) &&
+                        (al_eq(op0, sym("init")) || al_eq(op0, sym("const")))
+                    )
+                } else {
+                    None
+                };
+                let ik = (if al_truthy(&(inv_leaf)) { None } else { xa_be_x64_avx_make_iv_key(ts, u, affs, ivs) });
+                if al_truthy(&(inv_leaf)) {
+                    let ckey = if al_eq(op0, sym("init")) {
+                        cons(sym("reg"), nth(1, sp0))
+                    } else {
+                        cons(sym("imm"), nth(1, sp0))
+                    };
+                    let dd = xa_be_x64_avx_dedup_item(ckey, ic_m, ic_rev);
+                    let tnode = vec![sym("inv"), head(dd)];
+                    xa_be_x64_avx_unify_wl(rest, map_put(memo, ts, tid), cons(tnode, tdag_rev), iv_m, iv_rev, head(tail(dd)), tail(tail(dd)), u, nodes, rmasks, affs, ivs, state_m)
+                } else if (!ik.is_none()) {
+                    let dd = xa_be_x64_avx_dedup_item(ik, iv_m, iv_rev);
+                    let tnode = vec![sym("iv"), head(dd)];
+                    xa_be_x64_avx_unify_wl(rest, map_put(memo, ts, tid), cons(tnode, tdag_rev), head(tail(dd)), tail(tail(dd)), ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+                } else if ((al_eq(op0, sym("neg")) || al_eq(op0, sym("not"))) &&
+                    al_truthy(&(xa_be_x64_avx_same_op_p(tail(ts), op0, None, nodes)))) {
+                    let c1 = xa_be_x64_avx_nth_child(ts, 1, nodes, None);
+                    xa_be_x64_avx_unify_wl(cons(
+                        cons(sym("visit"), c1),
+                        cons(cons(sym("build"), vec![ts, sym("un"), op0, None, c1, None]), rest)
+                    ), memo, tdag_rev, iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+                } else if ((al_eq(op0, sym("shl")) || al_eq(op0, sym("shr")) || al_eq(op0, sym("ror"))) &&
+                    al_truthy(&(xa_be_x64_avx_same_op_p(tail(ts), op0, nth(2, sp0), nodes)))) {
+                    let c1 = xa_be_x64_avx_nth_child(ts, 1, nodes, None);
+                    xa_be_x64_avx_unify_wl(cons(
+                        cons(sym("visit"), c1),
+                        cons(cons(sym("build"), vec![ts, sym("sh"), op0, nth(2, sp0), c1, None]), rest)
+                    ), memo, tdag_rev, iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+                } else if ((al_eq(op0, sym("add")) ||
+                        al_eq(op0, sym("sub")) ||
+                        al_eq(op0, sym("xor")) ||
+                        al_eq(op0, sym("or")) ||
+                        al_eq(op0, sym("and")) ||
+                        al_eq(op0, sym("mul"))) &&
+                    al_truthy(&(xa_be_x64_avx_same_op_p(tail(ts), op0, None, nodes)))) {
+                    let comm = (!(al_eq(op0, sym("sub"))));
+                    let ch = xa_be_x64_avx_bin_children(ts, comm, nodes);
+                    xa_be_x64_avx_unify_wl(cons(
+                        cons(sym("visit"), head(ch)),
+                        cons(
+                            cons(sym("visit"), tail(ch)),
+                            cons(cons(sym("build"), vec![ts, sym("bin"), op0, None, head(ch), tail(ch)]), rest)
+                        )
+                    ), memo, tdag_rev, iv_m, iv_rev, ic_m, ic_rev, u, nodes, rmasks, affs, ivs, state_m)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Extract operand `idx` from every DAG node in `ts`.
+// local
+fn xa_be_x64_avx_nth_child(ts: Val, idx: Val, nodes: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_x64_avx_nth_child(tail(ts), idx, nodes, cons(nth(idx, al_vec_ref(nodes, head(ts))), acc))
+    }
+}
+
+/// True when every IV register in `ivs` appears as the base of at least one `iv-vec` in `iv-vecs`.
+// local
+fn xa_be_x64_avx_all_ivs_used_p(ivs: Val, iv_vecs: Val) -> Val {
+    if ivs.is_none() {
+        true
+    } else if al_truthy(&(xa_be_x64_avx_iv_in_vecs_p(head(head(ivs)), iv_vecs))) {
+        xa_be_x64_avx_all_ivs_used_p(tail(ivs), iv_vecs)
+    } else {
+        None
+    }
+}
+
+/// True when GPR `r` appears as the base of any entry in `iv-vecs`.
+// local
+fn xa_be_x64_avx_iv_in_vecs_p(r: Val, iv_vecs: Val) -> Val {
+    if iv_vecs.is_none() {
+        None
+    } else if (nth(0, head(iv_vecs)) == r) {
+        true
+    } else {
+        xa_be_x64_avx_iv_in_vecs_p(r, tail(iv_vecs))
+    }
+}
+
+/// Collect initial worklist `(visit ts)` for all reduction accumulators.
+// local
+fn xa_be_x64_avx_init_wl(accs: Val, acc: Val) -> Val {
+    if accs.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_x64_avx_init_wl(tail(accs), cons(cons(sym("visit"), nth(2, head(accs))), acc))
+    }
+}
+
+/// Map each accumulator `(r rop ts)` to `(list r rop (get memo ts))`.
+// local
+fn xa_be_x64_avx_acc_roots(accs: Val, memo: Val, acc: Val) -> Val {
+    if accs.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(accs);
+        xa_be_x64_avx_acc_roots(tail(accs), memo, cons(vec![nth(0, a), nth(1, a), memo.get(nth(2, a))], acc))
+    }
+}
+
+/// Allocate a `vec` of length `n` filled with `v` (Stage-0 safe).
+// local
+fn xa_be_x64_avx_mkvec(n: i64, v: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        xa_air_list_to_vec(acc)
+    } else {
+        xa_be_x64_avx_mkvec(al_wrap((n - 1)), v, cons(v, acc))
+    }
+}
+
+/// Analyze candidate counted loop `(latch, exit-live)` into a SIMD vectorization plan, or nil if ineligible.
+/// Returns `(list tdag iv-vecs inv-consts acc-roots ivs u def-m use-m)`.
+pub fn xa_be_x64_avx_analyze(latch: Val, exit_live: Val) -> Val {
+    let kind = nth(0, latch);
+    let cnt = nth(1, latch);
+    let lim_r = (if al_eq(kind, sym("jl-r")) { nth(3, latch) } else { None });
+    let copy_r = nth(5, latch);
+    let body = nth(4, latch);
+    let init = xa_be_x64_avx_init_sym(0, None, None, HashMap::new());
+    let sym_2 = xa_be_x64_avx_sym_loop(body, nth(0, init), nth(1, init), 0, 0, cnt, lim_r);
+    if sym_2.is_none() {
+        None
+    } else {
+        let env = nth(0, sym_2);
+        let nodes = nth(1, sym_2);
+        let def_m = nth(2, sym_2);
+        let use_m = nth(3, sym_2);
+        let c_bad = ((copy_r >= 0) && (!(((def_m | use_m) & al_wrap((1 << (copy_r & 63)))) == 0)));
+        let lm_r = (if al_eq(kind, sym("jl-m")) { tail(nth(3, latch)) } else { -1 });
+        let lm_bad = (
+            (lm_r >= 0) &&
+            (!((((def_m | use_m) | (exit_live & 65535)) & al_wrap((1 << (lm_r & 63)))) == 0))
+        );
+        let state_m = (def_m & (use_m | (exit_live & 65535)));
+        let inv_m = (use_m & (65535 ^ def_m));
+        let nn = nodes.len();
+        if (al_truthy(&(c_bad)) || al_truthy(&(lm_bad)) || (state_m == 0) || (nn < 17)) {
+            None
+        } else {
+            let rmasks = xa_be_x64_avx_reg_masks(nodes, 0, nn, None);
+            let affs = xa_be_x64_avx_aff_tbl(nodes, 0, nn, inv_m, xa_be_x64_avx_mkvec(nn, None, None));
+            let cls = xa_be_x64_avx_classify_loop(0, state_m, env, nodes, rmasks, affs, None, None, 0, 0);
+            if (cls.is_none() ||
+                (!(al_truthy(&(xa_be_x64_avx_accs_clean_p(nth(1, cls), rmasks, nth(2, cls))))))) {
+                None
+            } else {
+                let ivs = nth(0, cls);
+                let accs = nth(1, cls);
+                let u = nth(3, cls);
+                let uni = xa_be_x64_avx_unify_wl(xa_be_x64_avx_init_wl(accs, None), HashMap::new(), None, HashMap::new(), None, HashMap::new(), None, u, nodes, rmasks, affs, ivs, state_m);
+                if (uni.is_none() || (!(al_truthy(&(xa_be_x64_avx_all_ivs_used_p(ivs, nth(1, uni))))))) {
+                    None
+                } else {
+                    let tdag = nth(0, uni);
+                    let iv_vecs = nth(1, uni);
+                    let inv_consts = nth(2, uni);
+                    let acc_roots = xa_be_x64_avx_acc_roots(accs, nth(3, uni), None);
+                    if (tdag.len() < 2) {
+                        None
+                    } else {
+                        vec![tdag, iv_vecs, inv_consts, acc_roots, ivs, u, def_m, use_m]
+                    }
+                }
+            }
         }
     }
 }

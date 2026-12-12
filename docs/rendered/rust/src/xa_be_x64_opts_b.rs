@@ -2318,64 +2318,70 @@ pub fn xa_be_x64_sw_rewrite_pfx(xs: Val, pro: Val, rem: Val, air_l_fn: Val, fr: 
 /// straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 /// single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 pub fn xa_be_x64_shrink_wrap_ex(ir: Val, air_l_fn: Val, fr: Val, fn_lbl: Val, noguard_p: Val, sv_m: Val, use_cnt_m: Val, cmod: Val) -> Val {
-    if (ir.is_none() ||
-        al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
-        (!xa_be_x64_fr_prof_fid(fr).is_none()) ||
-        (xa_be_x64_fr_alloca_base(fr) < 0) ||
-        al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
-        cons(ir, cmod)
-    } else {
-        let sp = xa_be_x64_sw_split_pro(ir, 0, None, None, 0, 0);
-        if sp.is_none() {
+    xa_be_x64_avx2_vec_wrap(
+        if (ir.is_none() ||
+                al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
+                (!xa_be_x64_fr_prof_fid(fr).is_none()) ||
+                (xa_be_x64_fr_alloca_base(fr) < 0) ||
+                al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
             cons(ir, cmod)
         } else {
-            let pre_pro = nth(0, sp);
-            let pro = nth(1, sp);
-            let rest = nth(2, sp);
-            let spill_m = nth(3, sp);
-            let forbid_wm = (61496 | spill_m);
-            let cand_m = xa_be_x64_sw_prefix_cands(rest, HashMap::new(), forbid_wm, 0, None);
-            if (cand_m.is_none() ||
-                ((!cmod.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))))) {
-                xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
-            } else {
-                let allow_et = if al_truthy(&(noguard_p)) {
-                    (
-                        stringp(fn_lbl) &&
-                        (
-                            (fn_lbl.len() >= 3) &&
-                            ((al_at(fn_lbl, 0) == 114) && ((al_at(fn_lbl, 1) == 116) && (al_at(fn_lbl, 2) == 95)))
-                        )
-                    )
+            {
+                let sp = xa_be_x64_sw_split_pro(ir, 0, None, None, 0, 0);
+                if sp.is_none() {
+                    cons(ir, cmod)
                 } else {
-                    None
-                };
-                let allow_split = (xa_list_len(pro) <= 16);
-                let clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, None, HashMap::new());
-                if (clean_exits.len() == 0) {
-                    xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
-                } else {
-                    let cut = xa_be_x64_sw_scan_prefix(rest, clean_exits, HashMap::new(), None, forbid_wm, 0, allow_et, None, None);
-                    if cut.is_none() {
+                    let pre_pro = nth(0, sp);
+                    let pro = nth(1, sp);
+                    let rest = nth(2, sp);
+                    let spill_m = nth(3, sp);
+                    let forbid_wm = (61496 | spill_m);
+                    let cand_m = xa_be_x64_sw_prefix_cands(rest, HashMap::new(), forbid_wm, 0, None);
+                    if (cand_m.is_none() ||
+                        ((!cmod.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))))) {
                         xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
                     } else {
-                        let rem = nth(1, cut);
-                        let sunk_movs = nth(2, cut);
-                        let rw = xa_be_x64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, HashMap::new(), HashMap::new(), cmod, None, None);
-                        let pfx_rw = nth(0, rw);
-                        let stubs = nth(1, rw);
-                        let inj_m = nth(2, rw);
-                        let cmod1 = nth(3, rw);
-                        let rem1 = (if (inj_m.len() == 0) { rem } else { xa_be_x64_sw_inject_lbls(rem, 0, inj_m, None) });
-                        let body_tail = (if stubs.is_none() { rem1 } else { xa_append_fast(rem1, stubs) });
-                        let pro_tail = (if sunk_movs.is_none() { body_tail } else { xa_append_fast(sunk_movs, body_tail) });
-                        let ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail)));
-                        cons(ir1, cmod1)
+                        let allow_et = if al_truthy(&(noguard_p)) {
+                            (
+                                stringp(fn_lbl) &&
+                                (
+                                    (fn_lbl.len() >= 3) &&
+                                    ((al_at(fn_lbl, 0) == 114) && ((al_at(fn_lbl, 1) == 116) && (al_at(fn_lbl, 2) == 95)))
+                                )
+                            )
+                        } else {
+                            None
+                        };
+                        let allow_split = (xa_list_len(pro) <= 16);
+                        let clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, None, HashMap::new());
+                        if (clean_exits.len() == 0) {
+                            xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                        } else {
+                            let cut = xa_be_x64_sw_scan_prefix(rest, clean_exits, HashMap::new(), None, forbid_wm, 0, allow_et, None, None);
+                            if cut.is_none() {
+                                xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
+                            } else {
+                                let rem = nth(1, cut);
+                                let sunk_movs = nth(2, cut);
+                                let rw = xa_be_x64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem, air_l_fn, fr, spill_m, sv_m, use_cnt_m, HashMap::new(), HashMap::new(), cmod, None, None);
+                                let pfx_rw = nth(0, rw);
+                                let stubs = nth(1, rw);
+                                let inj_m = nth(2, rw);
+                                let cmod1 = nth(3, rw);
+                                let rem1 = (if (inj_m.len() == 0) { rem } else { xa_be_x64_sw_inject_lbls(rem, 0, inj_m, None) });
+                                let body_tail = (if stubs.is_none() { rem1 } else { xa_append_fast(rem1, stubs) });
+                                let pro_tail = (if sunk_movs.is_none() { body_tail } else { xa_append_fast(sunk_movs, body_tail) });
+                                let ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail)));
+                                cons(ir1, cmod1)
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+        air_l_fn,
+        fr
+    )
 }
 
 /// Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.

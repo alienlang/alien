@@ -2818,10 +2818,12 @@ func xaBeX64PpFlagsDeadP(_ xs: Any?, _ fuel: Int64) -> Any? {
             op == 191 ||
             op == 135 ||
             op == 136 ||
+            op == 137 ||
             op == 142 ||
             op == 143 ||
             op == 144 ||
             op == 148 ||
+            op == 183 ||
             op == 187 ||
             op == 188 ||
             op == 245 ||
