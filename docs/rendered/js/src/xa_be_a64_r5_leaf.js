@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2834,6 +2834,23 @@ function xaBeA64AcseRwAll(bvec, i, nb, inM, acc) {
   }
 }
 
+/** Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers). */
+// local
+function xaBeA64AcseSeedAdr(xs, lblM, inM) {
+  if ((xs === null)) {
+    return inM;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const in1 = (
+      ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add"))) && lblM.has(nth(2n, ins)))
+        ? mapPut(inM, (lblM.get(nth(2n, ins)) ?? null), new Map())
+        : inM
+    );
+    return xaBeA64AcseSeedAdr(tail(xs), lblM, in1);
+  }
+}
+
 /**
  * CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
  * Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
@@ -2849,7 +2866,8 @@ function xaBeA64PpValCse(xs) {
     if (((nb === 0n) || (nb > 800n))) {
       return xs;
     } else {
-      const inM = xaBeA64AcseSolve(bvec, nb, lblM, mapPut(new Map(), 0n, new Map()), 8n);
+      const in0 = xaBeA64AcseSeedAdr(xs, lblM, mapPut(new Map(), 0n, new Map()));
+      const inM = xaBeA64AcseSolve(bvec, nb, lblM, in0, 8n);
       if ((inM === null)) {
         return xs;
       } else {
@@ -3909,6 +3927,18 @@ function xaBeA64OptTrackbSelftest() {
     [sym("add-i"), 16n, 0n, 11n],
     [sym("ret")]
   ]);
+  const cseAdr = xaBeA64PpValCse([
+    [sym("lbl"), "f"],
+    [sym("adr-lbl"), 16n, 10n],
+    [sym("movz"), 19n, 42n, 0n],
+    [sym("bl"), "rt_b_error"],
+    [sym("movz"), 19n, 7n, 0n],
+    [sym("b"), 10n],
+    [sym("lbl"), 10n],
+    [sym("movz"), 19n, 7n, 0n],
+    [sym("mov-rr"), 0n, 19n],
+    [sym("ret")]
+  ]);
   const fpOk = xaBeA64PpFwdFpReloads([
     [sym("lbl"), "f"],
     [sym("stur-x"), 1n, 29n, -24n],
@@ -4066,31 +4096,34 @@ function xaBeA64OptTrackbSelftest() {
                       (
                         al_bool((xaListLen(cseBr) === 6n)) &&
                         (
-                          al_equal(fpOk, [
-                            [sym("lbl"), "f"],
-                            [sym("stur-x"), 1n, 29n, -24n],
-                            [sym("cmp-i"), 2n, 0n],
-                            [sym("bcond"), "eq", ".Le"],
-                            [sym("lbl"), ".Le"],
-                            [sym("ret")]
-                          ]) &&
+                          al_bool((xaListLen(cseAdr) === 10n)) &&
                           (
-                            al_bool((xaListLen(fpAlloca) === 5n)) &&
+                            al_equal(fpOk, [
+                              [sym("lbl"), "f"],
+                              [sym("stur-x"), 1n, 29n, -24n],
+                              [sym("cmp-i"), 2n, 0n],
+                              [sym("bcond"), "eq", ".Le"],
+                              [sym("lbl"), ".Le"],
+                              [sym("ret")]
+                            ]) &&
                             (
-                              al_bool((xaListLen(fpCall) === 5n)) &&
+                              al_bool((xaListLen(fpAlloca) === 5n)) &&
                               (
-                                al_bool((xaListLen(fpMovk) === 5n)) &&
+                                al_bool((xaListLen(fpCall) === 5n)) &&
                                 (
-                                  al_bool((xaListLen(fpStrrx) === 5n)) &&
+                                  al_bool((xaListLen(fpMovk) === 5n)) &&
                                   (
-                                    al_bool((xaListLen(cseUnk) === 5n)) &&
+                                    al_bool((xaListLen(fpStrrx) === 5n)) &&
                                     (
-                                      al_bool((!(cgOk === null))) &&
+                                      al_bool((xaListLen(cseUnk) === 5n)) &&
                                       (
-                                        al_bool((cgReadsR === null)) &&
+                                        al_bool((!(cgOk === null))) &&
                                         (
-                                          al_bool((deadBr === null)) &&
-                                          (al_bool((hbReent === null)) && (al_bool((hbMovk === null)) && al_bool((!(hbTrap === null)))))
+                                          al_bool((cgReadsR === null)) &&
+                                          (
+                                            al_bool((deadBr === null)) &&
+                                            (al_bool((hbReent === null)) && (al_bool((hbMovk === null)) && al_bool((!(hbTrap === null)))))
+                                          )
                                         )
                                       )
                                     )

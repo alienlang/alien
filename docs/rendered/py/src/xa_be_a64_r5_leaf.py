@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 79 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3906,6 +3906,21 @@ def xa_be_a64_acse_rw_all(bvec, i: int, nb: int, in_m, acc):
         vm = ({} if al_eq(st, sym("top")) else st)
         return xa_be_a64_acse_rw_all(bvec, al_wrap((i + 1)), nb, in_m, xa_be_a64_acse_rw_blk(nth(0, blk), vm, acc))
 
+# Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+# local
+def xa_be_a64_acse_seed_adr(xs, lbl_m, in_m):
+    if (xs is None):
+        return in_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        in1 = (
+            map_put(in_m, lbl_m.get(nth(2, ins)), {})
+            if ((al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))) and (nth(2, ins) in lbl_m))
+            else in_m
+        )
+        return xa_be_a64_acse_seed_adr(tail(xs), lbl_m, in1)
+
 # CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 # Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 def xa_be_a64_pp_val_cse(xs):
@@ -3919,7 +3934,8 @@ def xa_be_a64_pp_val_cse(xs):
         if (al_num_eq(nb, 0) or (nb > 800)):
             return xs
         else:
-            in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, map_put({}, 0, {}), 8)
+            in0 = xa_be_a64_acse_seed_adr(xs, lbl_m, map_put({}, 0, {}))
+            in_m = xa_be_a64_acse_solve(bvec, nb, lbl_m, in0, 8)
             if (in_m is None):
                 return xs
             else:
@@ -4748,6 +4764,18 @@ def xa_be_a64_opt_trackb_selftest():
         [sym("add-i"), 16, 0, 11],
         [sym("ret")]
     ])
+    cse_adr = xa_be_a64_pp_val_cse([
+        [sym("lbl"), "f"],
+        [sym("adr-lbl"), 16, 10],
+        [sym("movz"), 19, 42, 0],
+        [sym("bl"), "rt_b_error"],
+        [sym("movz"), 19, 7, 0],
+        [sym("b"), 10],
+        [sym("lbl"), 10],
+        [sym("movz"), 19, 7, 0],
+        [sym("mov-rr"), 0, 19],
+        [sym("ret")]
+    ])
     fp_ok = xa_be_a64_pp_fwd_fp_reloads([
         [sym("lbl"), "f"],
         [sym("stur-x"), 1, 29, -24],
@@ -4905,33 +4933,36 @@ def xa_be_a64_opt_trackb_selftest():
                                             (
                                                 al_bool(al_num_eq(xa_list_len(cse_br), 6)) and
                                                 (
-                                                    al_equal(fp_ok, [
-                                                        [sym("lbl"), "f"],
-                                                        [sym("stur-x"), 1, 29, -24],
-                                                        [sym("cmp-i"), 2, 0],
-                                                        [sym("bcond"), "eq", ".Le"],
-                                                        [sym("lbl"), ".Le"],
-                                                        [sym("ret")]
-                                                    ]) and
+                                                    al_bool(al_num_eq(xa_list_len(cse_adr), 10)) and
                                                     (
-                                                        al_bool(al_num_eq(xa_list_len(fp_alloca), 5)) and
+                                                        al_equal(fp_ok, [
+                                                            [sym("lbl"), "f"],
+                                                            [sym("stur-x"), 1, 29, -24],
+                                                            [sym("cmp-i"), 2, 0],
+                                                            [sym("bcond"), "eq", ".Le"],
+                                                            [sym("lbl"), ".Le"],
+                                                            [sym("ret")]
+                                                        ]) and
                                                         (
-                                                            al_bool(al_num_eq(xa_list_len(fp_call), 5)) and
+                                                            al_bool(al_num_eq(xa_list_len(fp_alloca), 5)) and
                                                             (
-                                                                al_bool(al_num_eq(xa_list_len(fp_movk), 5)) and
+                                                                al_bool(al_num_eq(xa_list_len(fp_call), 5)) and
                                                                 (
-                                                                    al_bool(al_num_eq(xa_list_len(fp_strrx), 5)) and
+                                                                    al_bool(al_num_eq(xa_list_len(fp_movk), 5)) and
                                                                     (
-                                                                        al_bool(al_num_eq(xa_list_len(cse_unk), 5)) and
+                                                                        al_bool(al_num_eq(xa_list_len(fp_strrx), 5)) and
                                                                         (
-                                                                            al_bool((not (cg_ok is None))) and
+                                                                            al_bool(al_num_eq(xa_list_len(cse_unk), 5)) and
                                                                             (
-                                                                                al_bool((cg_reads_r is None)) and
+                                                                                al_bool((not (cg_ok is None))) and
                                                                                 (
-                                                                                    al_bool((dead_br is None)) and
+                                                                                    al_bool((cg_reads_r is None)) and
                                                                                     (
-                                                                                        al_bool((hb_reent is None)) and
-                                                                                        (al_bool((hb_movk is None)) and al_bool((not (hb_trap is None))))
+                                                                                        al_bool((dead_br is None)) and
+                                                                                        (
+                                                                                            al_bool((hb_reent is None)) and
+                                                                                            (al_bool((hb_movk is None)) and al_bool((not (hb_trap is None))))
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )

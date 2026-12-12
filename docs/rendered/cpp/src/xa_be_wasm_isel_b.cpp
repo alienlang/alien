@@ -1394,11 +1394,19 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
   if (al_truthy(same) && al_is_null(tg) && (!(al_truthy(xa_be_wasm_variadic_p(nm, mc))))) {
     const auto r = xa_be_wasm_ops(al_tail(args), xa_be_wasm_info_pvts(info), fx, mc, acc);
-    return al_cons(xa_be_wasm_rcall(
-      al_nth(int64_t{0}, info),
-      al_tail(r),
-      xa_be_wasm_epi(fx, al_tail(r), al_head(r))
-    ), al_tail(r));
+    if (al_truthy(xa_be_wasm_o(al_tail(r), "no-tail-call"))) {
+      return al_cons([&]() -> AlVal {
+        [[maybe_unused]] const auto _x_th_1 = al_head(r);
+        [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_call(al_nth(int64_t{0}, info), _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_epi(fx, al_tail(r), _x_th_2);
+        return xa_obj_wasm_return(_x_th_3);
+      }(), al_tail(r));
+    } else {
+      return al_cons(xa_obj_wasm_return_call(
+        al_nth(int64_t{0}, info),
+        xa_be_wasm_epi(fx, al_tail(r), al_head(r))
+      ), al_tail(r));
+    }
   } else {
     const auto cr = xa_be_wasm_emit_call_core(nm, al_tail(args), fx, mc, acc);
     return al_cons(xa_be_wasm_guard_ret(
@@ -1464,7 +1472,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   const auto cargs = al_tail(args);
   const auto tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
   const auto argc = xa_list_len(cargs);
-  const auto tail_p = (al_is_null(tg) &&
+  const auto tail_p = ((!(al_truthy(xa_be_wasm_o(mc, "no-tail-call")))) &&
+    al_is_null(tg) &&
     (argc <= int64_t{1024}) &&
     al_equal(al_get(fx, "res"), al_list(int64_t{126})));
   const auto r1 = al_if(al_truthy(tail_p), [&]() { return xa_be_wasm_stage_tail(cargs, int64_t{0}, fx, mc, acc); }, [&]() { return xa_be_wasm_stage(cargs, int64_t{0}, fx, mc, acc); });

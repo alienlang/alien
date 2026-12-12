@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 80 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2780,6 +2780,19 @@ func xaBeA64AcseRwAll(bvec any, i int64, nb int64, inM any, acc any) any {
 	}
 }
 
+// Seed `in-m` with empty `(map)` for every local label whose address is taken via `adr-lbl`/`adr-lbl-add` (e.g. catch handlers).
+// local
+func xaBeA64AcseSeedAdr(xs any, lblM any, inM any) any {
+	if (xs == nil) {
+		return inM
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		in1 := func() any { if ((alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adr-lbl-add"))) && alHas(lblM, nth(2, ins))) { return alPut(inM, alGet(lblM, nth(2, ins)), map[any]any{}) }; return inM }()
+		return xaBeA64AcseSeedAdr(alTail(xs), lblM, in1)
+	}
+}
+
 // CFG-wide Kildall available-expression CSE (`add-i`/`sub-i`/`movz`/`orr-bm`/`sbfm`/`ubfm`) + bitmask immediate folding.
 // Eliminates redundant `add x16, base, #disp` across negative-index cold diamonds and loops, failing closed if unconverged.
 func xaBeA64PpValCse(xs any) any {
@@ -2793,7 +2806,8 @@ func xaBeA64PpValCse(xs any) any {
 		if ((nb == 0) || (nb > 800)) {
 			return xs
 		} else {
-			inM := xaBeA64AcseSolve(bvec, nb, lblM, alPut(map[any]any{}, 0, map[any]any{}), 8)
+			in0 := xaBeA64AcseSeedAdr(xs, lblM, alPut(map[any]any{}, 0, map[any]any{}))
+			inM := xaBeA64AcseSolve(bvec, nb, lblM, in0, 8)
 			if (inM == nil) {
 				return xs
 			} else {
@@ -3931,6 +3945,20 @@ func xaBeA64OptTrackbSelftest() any {
 			[]any{alSym("ret")},
 		},
 	)
+	cseAdr := xaBeA64PpValCse(
+		[]any{
+			[]any{alSym("lbl"), "f"},
+			[]any{alSym("adr-lbl"), 16, 10},
+			[]any{alSym("movz"), 19, 42, 0},
+			[]any{alSym("bl"), "rt_b_error"},
+			[]any{alSym("movz"), 19, 7, 0},
+			[]any{alSym("b"), 10},
+			[]any{alSym("lbl"), 10},
+			[]any{alSym("movz"), 19, 7, 0},
+			[]any{alSym("mov-rr"), 0, 19},
+			[]any{alSym("ret")},
+		},
+	)
 	fpOk := xaBeA64PpFwdFpReloads(
 		[]any{
 			[]any{alSym("lbl"), "f"},
@@ -4132,6 +4160,7 @@ func xaBeA64OptTrackbSelftest() any {
 			[]any{alSym("ret")},
 		}) &&
 		(xaListLen(cseBr) == 6) &&
+		(xaListLen(cseAdr) == 10) &&
 		alEqual(fpOk, []any{
 			[]any{alSym("lbl"), "f"},
 			[]any{alSym("stur-x"), 1, 29, -24},
