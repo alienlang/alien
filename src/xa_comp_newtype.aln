@@ -242,27 +242,37 @@
          (xa-nt-err (cat "invalid field name " (format-sexp f))))))
     (t (xa-nt-err "expected (newtype Name BaseType [field-name])"))))
 
-;; Length slot symbols of a vector type application (`(vec T N)` or a packed `(f64-vec N)`), else nil.
+;; Length slot expression of a vector type application (`(vec T N)`, `(vector T N)` or a packed `(f64-vec N)`), else nil.
 (def xa-nt-len-slot (t0)
   (let* ((hn0 (xa-nt-head-name t0))
          (hn (if (and (stringp hn0) (> (len hn0) 1) (equal (at hn0 0) 33)) (sub hn0 1 (len hn0)) hn0)))
     (cond
       ((null hn) nil)
-      ((and (equal hn "vec") (equal (xa-list-len t0) 3)) (nth 2 t0))
+      ((and (xa-str-in hn "vec" "vector") (equal (xa-list-len t0) 3)) (nth 2 t0))
       ((and (xa-str-in hn "f64-vec" "i64-vec" "f32-vec" "i32-vec" "u8-vec") (equal (xa-list-len t0) 2)) (nth 1 t0))
       (t nil))))
+
+;; Explicit-stack walk rejecting any symbol inside a vector length expression that names a header parameter (message 17).
+(def xa-nt-chk-len-expr (stk tps)
+  (if (null stk)
+    t
+    (let ((e (car stk)))
+      (cond
+        ((and (symbolp e) (not (null e)) (member (string-downcase (str e)) tps))
+         (xa-nt-err (cat "length parameter " (cat (format-sexp e) " is not supported in a newtype header"))))
+        ((pairp e) (xa-nt-chk-len-expr (cons (car e) (cons (cdr e) (cdr stk))) tps))
+        (t (xa-nt-chk-len-expr (cdr stk) tps))))))
 
 ;; Explicit-stack walk rejecting a header parameter used as a vector length anywhere in the base (message 17).
 (def xa-nt-chk-no-len-param (stk tps)
   (if (null stk)
     t
     (let* ((t0 (car stk))
-           (ls (xa-nt-len-slot t0)))
-      (cond
-        ((and (symbolp ls) (not (null ls)) (member (string-downcase (str ls)) tps))
-         (xa-nt-err (cat "length parameter " (cat (format-sexp ls) " is not supported in a newtype header"))))
-        ((and (pairp t0) (xa-proper-list-p t0)) (xa-nt-chk-no-len-param (xa-rev-prepend t0 (cdr stk)) tps))
-        (t (xa-nt-chk-no-len-param (cdr stk) tps))))))
+           (ls (xa-nt-len-slot t0))
+           (_l (if (null ls) t (xa-nt-chk-len-expr (list ls) tps))))
+      (if (and (pairp t0) (xa-proper-list-p t0))
+        (xa-nt-chk-no-len-param (xa-rev-prepend t0 (cdr stk)) tps)
+        (xa-nt-chk-no-len-param (cdr stk) tps)))))
 
 ;; Lowercased names of a header's plain type parameters.
 (def xa-nt-hdr-tparams (hdr acc)

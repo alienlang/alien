@@ -478,10 +478,10 @@
       (list '__xa_contract_check expr (xa-ref-wr-var) (cdr p)
         (cat "Contract violation: " (cat hs (cat " element written into " (cat (str nm) " failed refinement check"))))))))
 
-;; Rewrites one rebuilt write `(vec-set c i v)`, `(put c k v)`, `(map-put m k v)`, `(pvec-set c i v)`,
-;; `(pvec-push c v)` or `(map-merge m other)`, also called through `(funcall vec-set ...)`, whose container is a
-;; binder in scope with a refined-element container type, so the written key and element are checked; every other
-;; node is returned unchanged. A write through any other receiver expression is checked at the next refined boundary.
+;; Rewrites one rebuilt write `(vec-set c i v)`, `(vec-push c v)`, `(vec-append c other)`, `(put c k v)`,
+;; `(map-put m k v)`, `(pvec-set c i v)`, `(pvec-push c v)` or `(map-merge m other)`, also called through
+;; `(funcall vec-set ...)`, whose container is a binder in scope with a refined-element container type, so the written
+;; key and element are checked; every other node is returned unchanged.
 (def xa-ref-wr-fix (node env cx)
   (let ((hs (if (and (pairp node) (symbolp (car node))) (xa-ref-low (car node)) "")))
     (if (and (equal hs "funcall") (pairp (cdr node)) (symbolp (nth 1 node)) (not (null (nth 1 node)))
@@ -489,29 +489,57 @@
       (cons (car node) (xa-ref-wr-fix-direct (cdr node) env cx))
       (xa-ref-wr-fix-direct node env cx))))
 
+;; Looks up the container parts `(kind key-type elem-type)` of receiver expression `c` in scope `env`, or nil.
+(def xa-ref-wr-recv-parts (c hs env cx)
+  (let* ((rc (xa-ref-wr-recv c))
+         (ty (if (and (symbolp rc) (not (null rc)) (null (xa-sb-get-val hs env))) (xa-sb-get-val (xa-ref-low rc) env) nil)))
+    (if (or (null ty) (equal ty " ?sh")) nil (cons rc (xa-ref-wr-parts ty (nth 0 cx) (nth 1 cx))))))
+
+;; Rewrites a 2-container merge/append `(vec-append a b)` or `(map-merge a b)` checking whichever operand joins a
+;; refined binder of matching container kind `want` (`"vec"` or `"map"`).
+(def xa-ref-wr-merge-fix (node hs want env cx)
+  (let* ((a (nth 1 node))
+         (b (nth 2 node))
+         (pa (xa-ref-wr-recv-parts a hs env cx))
+         (pb (xa-ref-wr-recv-parts b hs env cx))
+         (a-ok (and (not (null pa)) (not (null (cdr pa))) (equal (nth 0 (cdr pa)) want)))
+         (b-ok (and (not (null pb)) (not (null (cdr pb))) (equal (nth 0 (cdr pb)) want))))
+    (cond
+      ((and a-ok b-ok)
+       (list (car node) (xa-ref-wr-wrap-all a (cdr pb) cx hs (car pb)) (xa-ref-wr-wrap-all b (cdr pa) cx hs (car pa))))
+      (a-ok (list (car node) a (xa-ref-wr-wrap-all b (cdr pa) cx hs (car pa))))
+      (b-ok (list (car node) (xa-ref-wr-wrap-all a (cdr pb) cx hs (car pb)) b))
+      (t node))))
+
 ;; `xa-ref-wr-fix` of a direct call node (also the callee-and-arguments tail of `(funcall vec-set ...)`): the
 ;; container is a refined binder in scope, named directly or through `progn` (and an untyped `let` alias of one,
-;; see `xa-ref-wr-let-bnd`). `(map-merge m other)` into a refined map checks every key and value of `other`.
+;; see `xa-ref-wr-let-bnd`). `(map-merge a b)` and `(vec-append a b)` check entries joined into a refined binder.
 (def xa-ref-wr-fix-direct (node env cx)
   (let* ((hs (if (and (pairp node) (symbolp (car node))) (xa-ref-low (car node)) ""))
-         (n (if (xa-str-in hs "vec-set" "put" "map-put" "pvec-set" "pvec-push" "map-merge") (xa-list-len node) 0))
-         (c (if (> n 2) (nth 1 node) nil))
-         (rc (xa-ref-wr-recv c))
-         (ty (if (and (symbolp rc) (not (null rc)) (null (xa-sb-get-val hs env))) (xa-sb-get-val (xa-ref-low rc) env) nil))
-         (parts (if (or (null ty) (equal ty " ?sh")) nil (xa-ref-wr-parts ty (nth 0 cx) (nth 1 cx))))
-         (kind (if (null parts) "" (nth 0 parts))))
+         (n (if (xa-str-in hs "vec-set" "vec-push" "vec-append" "put" "map-put" "pvec-set" "pvec-push" "map-merge")
+              (xa-list-len node) 0)))
     (cond
-      ((and (equal n 4) (equal kind "vec") (xa-str-in hs "vec-set" "put"))
-       (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 4) (equal kind "map") (xa-str-in hs "put" "map-put"))
-       (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 1 parts) cx hs rc) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 4) (equal kind "pvec") (equal hs "pvec-set"))
-       (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 3) (equal kind "pvec") (equal hs "pvec-push"))
-       (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
-      ((and (equal n 3) (equal kind "map") (equal hs "map-merge"))
-       (list (car node) c (xa-ref-wr-wrap-all (nth 2 node) parts cx hs rc)))
-      (t node))))
+      ((and (equal n 3) (equal hs "vec-append")) (xa-ref-wr-merge-fix node hs "vec" env cx))
+      ((and (equal n 3) (equal hs "map-merge")) (xa-ref-wr-merge-fix node hs "map" env cx))
+      ((<= n 2) node)
+      (t
+       (let* ((c (nth 1 node))
+              (rp (xa-ref-wr-recv-parts c hs env cx))
+              (rc (if (null rp) nil (car rp)))
+              (parts (if (null rp) nil (cdr rp)))
+              (kind (if (null parts) "" (nth 0 parts))))
+         (cond
+           ((and (equal n 4) (equal kind "vec") (xa-str-in hs "vec-set" "put"))
+            (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 3) (equal kind "vec") (equal hs "vec-push"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 4) (equal kind "map") (xa-str-in hs "put" "map-put"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 1 parts) cx hs rc) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 4) (equal kind "pvec") (equal hs "pvec-set"))
+            (list (car node) c (nth 2 node) (xa-ref-wr-wrap (nth 3 node) (nth 2 parts) cx hs rc)))
+           ((and (equal n 3) (equal kind "pvec") (equal hs "pvec-push"))
+            (list (car node) c (xa-ref-wr-wrap (nth 2 node) (nth 2 parts) cx hs rc)))
+           (t node)))))))
 
 ;; Wraps a whole merged-in map `expr` in a `__xa_contract_check` of the refined map's all-entries predicate.
 (def xa-ref-wr-wrap-all (expr parts cx hs nm)
