@@ -76,11 +76,17 @@
 (def- c-paths ((root str) (files (list str))) -> (list str)
   (if (null files) nil (cons (sh/path-join root (car files)) (c-paths root (cdr files)))))
 
+;; Resolves an optional env override before falling back to unwrapped system runners.
+(def- require-env-tool ((env-name str) (name str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env-name)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/exec-p v)) v (require-tool name))))
+
 ;; Preflights dependencies and executes the locally controlled, five-language comparison.
 (def- run ((root str) (src str) (cpu str) (n i64) (blocks str)) -> bool (!io !fs-ro !exec)
   (let* ((pin (require-tool "taskset")) (sha (require-tool "sha256sum")) (up (require-tool "uptime"))
-         (timeout (require-tool "timeout")) (cc (require-tool "gcc")) (go (require-tool "go"))
-         (node (require-tool "node")) (python (require-tool "python3")) (alien (alien-bin))
+         (timeout (require-tool "timeout")) (cc (require-env-tool "CC" "gcc")) (go (require-tool "go"))
+         (node (require-env-tool "ALIEN_NODE_BIN" "node")) (python (require-env-tool "ALIEN_PYTHON_BIN" "python3"))
+         (alien (alien-bin))
          (san (sh/getenv "ECCQR_SAN_CC")) (sancc (if (or (null san) (equal san "")) cc san))
          (c (cat root "/c-arm")) (g (cat root "/go-arm")) (a (cat root "/alien-arm")))
     (step "." nil (list pin "-c" cpu up))

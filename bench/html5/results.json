@@ -1,0 +1,51 @@
+{
+  "c_sanitizers": "pass",
+  "cpu": 48,
+  "document_bytes": 2082022,
+  "rounds": 3,
+  "suite": "html5",
+  "tools": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc 15.2.1 -O3",
+    "go": "go1.27.3",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
+  },
+  "uptime_after": "23:40:19 up 2 days, 12:33,  0 users,  load average: 19.36, 24.38, 23.29",
+  "uptime_before": "23:39:26 up 2 days, 12:32,  0 users,  load average: 21.63, 25.60, 23.60",
+  "workloads": {
+    "parse": {
+      "arms_ms": {
+        "alien": 37.2,
+        "c": 6.2,
+        "go": 14.9,
+        "node": 53.3,
+        "python": 483.1
+      },
+      "label": "Parse (2 MiB HTML5 document)",
+      "sha256": "20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2"
+    },
+    "query": {
+      "arms_ms": {
+        "alien": 96.3,
+        "c": 90.7,
+        "go": 181.4,
+        "node": 263.6,
+        "python": 4723.4
+      },
+      "label": "200 querySelectorAll queries",
+      "sha256": "ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1"
+    },
+    "sanitize": {
+      "arms_ms": {
+        "alien": 43.6,
+        "c": 14.1,
+        "go": 22.0,
+        "node": 113.9,
+        "python": 567.8
+      },
+      "label": "Allowlist sanitize + serialize",
+      "sha256": "6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8"
+    }
+  }
+}

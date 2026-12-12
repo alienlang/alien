@@ -1,0 +1,157 @@
+{
+  "c_sanitizers": "pass",
+  "cpu": 48,
+  "rounds": 3,
+  "suite": "automata",
+  "tools": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc 15.2.1 -O3 -march=native",
+    "go": "go1.27.3",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10"
+  },
+  "uptime_after": "23:35:56 up 2 days, 12:29,  0 users,  load average: 34.60, 28.10, 23.68",
+  "uptime_before": "23:35:00 up 2 days, 12:28,  0 users,  load average: 39.16, 27.50, 23.23",
+  "workloads": {
+    "ac": {
+      "arms": {
+        "alien": {
+          "max_ns": 11879842,
+          "median_ms": 11.695,
+          "median_ns": 11695264,
+          "min_ns": 11378497
+        },
+        "c": {
+          "max_ns": 15893400,
+          "median_ms": 15.85,
+          "median_ns": 15849613,
+          "min_ns": 15822452
+        },
+        "go": {
+          "max_ns": 20074411,
+          "median_ms": 19.115,
+          "median_ns": 19115344,
+          "min_ns": 19068613
+        },
+        "node": {
+          "max_ns": 27869336,
+          "median_ms": 27.791,
+          "median_ns": 27790908,
+          "min_ns": 24502402
+        },
+        "python": {
+          "max_ns": 244600236,
+          "median_ms": 236.398,
+          "median_ns": 236398205,
+          "min_ns": 212267012
+        }
+      },
+      "checksum": 1282945994
+    },
+    "fm": {
+      "arms": {
+        "alien": {
+          "max_ns": 12900460,
+          "median_ms": 5.412,
+          "median_ns": 5411945,
+          "min_ns": 4971621
+        },
+        "c": {
+          "max_ns": 14202402,
+          "median_ms": 7.844,
+          "median_ns": 7844009,
+          "min_ns": 6621096
+        },
+        "go": {
+          "max_ns": 12590412,
+          "median_ms": 9.155,
+          "median_ns": 9154655,
+          "min_ns": 7601375
+        },
+        "node": {
+          "max_ns": 19098339,
+          "median_ms": 18.376,
+          "median_ns": 18375660,
+          "min_ns": 16483970
+        },
+        "python": {
+          "max_ns": 219220370,
+          "median_ms": 206.239,
+          "median_ns": 206239000,
+          "min_ns": 203292960
+        }
+      },
+      "checksum": 1153655766
+    },
+    "fst": {
+      "arms": {
+        "alien": {
+          "max_ns": 242624128,
+          "median_ms": 198.326,
+          "median_ns": 198325835,
+          "min_ns": 198178683
+        },
+        "c": {
+          "max_ns": 1237403839,
+          "median_ms": 1231.436,
+          "median_ns": 1231435606,
+          "min_ns": 1230368627
+        },
+        "go": {
+          "max_ns": 1379782036,
+          "median_ms": 1371.829,
+          "median_ns": 1371828731,
+          "min_ns": 1366535314
+        },
+        "node": {
+          "max_ns": 2458304228,
+          "median_ms": 2012.835,
+          "median_ns": 2012835346,
+          "min_ns": 2010606127
+        },
+        "python": {
+          "max_ns": 1226338254,
+          "median_ms": 1225.963,
+          "median_ns": 1225963008,
+          "min_ns": 1222014578
+        }
+      },
+      "checksum": 1241733528
+    },
+    "sa": {
+      "arms": {
+        "alien": {
+          "max_ns": 125852495,
+          "median_ms": 120.245,
+          "median_ns": 120244906,
+          "min_ns": 114448001
+        },
+        "c": {
+          "max_ns": 126748265,
+          "median_ms": 121.097,
+          "median_ns": 121097391,
+          "min_ns": 97183044
+        },
+        "go": {
+          "max_ns": 219309134,
+          "median_ms": 184.926,
+          "median_ns": 184925983,
+          "min_ns": 151614665
+        },
+        "node": {
+          "max_ns": 361123683,
+          "median_ms": 360.514,
+          "median_ns": 360514014,
+          "min_ns": 342040878
+        },
+        "python": {
+          "max_ns": 5226979269,
+          "median_ms": 4811.148,
+          "median_ns": 4811147808,
+          "min_ns": 4764690993
+        }
+      },
+      "checksum": 1741430071
+    }
+  }
+}

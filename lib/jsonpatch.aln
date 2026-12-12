@@ -166,10 +166,87 @@
     (DfArr (xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64) (ma i64) (mb i64)
            (toks (list str)) (plen i64) (depth i64)))
 
+  ;; Diffs a into b directly for depth <= 48 (zero DiffFrame allocations), delegating deeper nesting to sdiff-loop.
+  (def- sdiff-direct ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64)
+                      (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx> depth 48)
+      (sdiff-loop (list (DfEnter a b toks plen depth)) acc)
+      (match a
+        ((jp/JObj ma)
+         (match b
+           ((jp/JObj mb)
+            (if (eq ma mb) acc
+              (sdiff-obj-direct ma mb b (map-keys mb) toks plen depth 0 acc acc)))
+           (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
+        ((jp/JArr xa)
+         (match b
+           ((jp/JArr xb)
+            (cond
+              ((eq xa xb) acc)
+              ((fx> (fx+ plen 24) (ptr-cap)) (replace-op a b toks acc))
+              (t (let* ((na (len xa)) (nb (len xb)) (lo (if (fx< na nb) na nb))
+                        (p (prefix xa xb 0 lo)) (sf (suffix xa xb 0 (fx- lo p) na nb))
+                        (ma (fx- (fx- na p) sf)) (mb (fx- (fx- nb p) sf))
+                        (m (if (fx< ma mb) ma mb)))
+                   (sdiff-arr-direct xa xb p 0 m ma mb toks plen depth acc)))))
+           (_ (cons (jp/PReplace (ptr-of toks) b) acc))))
+        (_ (replace-op a b toks acc)))))
+
+  ;; Fast scalar identity check for common unchanged object/array members before allocating pointer tokens.
+  (def- scalar-ident? ((a jp/JVal) (b jp/JVal)) -> bool
+    (match a
+      ((jp/JStr x) (match b ((jp/JStr y) (or (eq x y) (equal x y))) (_ nil)))
+      ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
+      ((jp/JFloat x)
+       (match b
+         ((jp/JFloat y)
+          (and (f64= x y) (or (not (f64= x 0.0)) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0)))))
+         (_ nil)))
+      ((jp/JBool x) (match b ((jp/JBool y) (eq x y)) (_ nil)))
+      ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
+      (_ nil)))
+
+  ;; Direct-style object member diff (zero DiffFrame allocations for depth <= 48; skips unchanged scalars before ptr work).
+  (def- sdiff-obj-direct ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (b jp/JVal) (ks (list str))
+                          (toks (list str)) (plen i64) (depth i64) (shared i64)
+                          (base-acc (list jp/JPatchOp)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (null ks)
+      (if (fx= shared (len ma))
+        acc
+        (bind ((acc3 (list jp/JPatchOp)) (ok2 bool)) (removed mb (map-keys ma) toks plen acc)
+          (if ok2 acc3 (cons (jp/PReplace (ptr-of toks) b) base-acc))))
+      (let* ((k (car ks))
+             (x (member-of ma k)))
+        (if (null x)
+          (let ((kl (fx+ plen (fx+ 1 (esc-len k)))))
+            (if (fx> kl (ptr-cap))
+              (cons (jp/PReplace (ptr-of toks) b) base-acc)
+              (sdiff-obj-direct ma mb b (cdr ks) toks plen depth shared base-acc
+                                (cons (jp/PAdd (ptr-of (cons k toks)) (get mb k)) acc))))
+          (let ((bv (get mb k)))
+            (if (and (scalar-ident? x bv) (fx<= (fx+ plen (fx+ 1 (fxshl (len k) 1))) (ptr-cap)))
+              (sdiff-obj-direct ma mb b (cdr ks) toks plen depth (fx+ shared 1) base-acc acc)
+              (let ((kl (fx+ plen (fx+ 1 (esc-len k)))))
+                (if (fx> kl (ptr-cap))
+                  (cons (jp/PReplace (ptr-of toks) b) base-acc)
+                  (let ((acc1 (sdiff-direct x bv (cons k toks) kl (fx+ depth 1) acc)))
+                    (sdiff-obj-direct ma mb b (cdr ks) toks plen depth (fx+ shared 1) base-acc acc1))))))))))
+
+  ;; Direct-style pairwise array middle diff (zero DiffFrame allocations for depth <= 48).
+  (def- sdiff-arr-direct ((xa (vec jp/JVal)) (xb (vec jp/JVal)) (p i64) (i i64) (m i64)
+                          (ma i64) (mb i64) (toks (list str)) (plen i64) (depth i64)
+                          (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+    (if (fx>= i m)
+      (if (fx> mb ma) (adds xb p m mb toks acc) (removes p (fx- ma 1) m toks acc))
+      (let* ((idx (fx+ p i)) (tok (str idx))
+             (acc1 (sdiff-direct (at xa idx) (at xb idx) (cons tok toks)
+                                 (fx+ plen (fx+ 1 (len tok))) (fx+ depth 1) acc)))
+        (sdiff-arr-direct xa xb p (fx+ i 1) m ma mb toks plen depth acc1))))
+
   ;; Diffs a into b at the location whose pointer tokens are toks (innermost first, plen bytes as a pointer), pushing
-  ;; ops newest first using an explicit heap stack so deep nesting never overflows the Wasm32 stack.
+  ;; ops newest first; uses direct recursion up to depth 48 and heap continuations beyond for Wasm32 stack safety.
   (def- sdiff ((a jp/JVal) (b jp/JVal) (toks (list str)) (plen i64) (depth i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
-    (sdiff-loop (list (DfEnter a b toks plen depth)) acc))
+    (sdiff-direct a b toks plen depth acc))
 
   ;; Single self-tail-recursive work loop draining DiffFrame continuations into acc.
   (def- sdiff-loop ((stk (list DiffFrame)) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
@@ -235,23 +312,38 @@
   (def- ident? ((a jp/JVal) (b jp/JVal)) -> bool
     (ident-at? a b 0))
 
-  ;; ident? at nesting depth.
+  ;; ident? at nesting depth with pointer-equality fast paths and zero-alloc map-fold for objects.
   (def- ident-at? ((a jp/JVal) (b jp/JVal) (depth i64)) -> bool
     (match a
-      ((jp/JStr x) (match b ((jp/JStr y) (equal x y)) (_ nil)))
+      ((jp/JStr x) (match b ((jp/JStr y) (or (eq x y) (equal x y))) (_ nil)))
       ((jp/JInt x) (match b ((jp/JInt y) (fx= x y)) (_ nil)))
       ((jp/JFloat x) (match b ((jp/JFloat y) (and (f64= x y) (or (not (f64= x 0.0)) (eq (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0))))) (_ nil)))
       ((jp/JBool x) (match b ((jp/JBool y) (if x y (not y))) (_ nil)))
       ((jp/JNull) (match b ((jp/JNull) t) (_ nil)))
       ((jp/JArr xs)
        (match b
-         ((jp/JArr ys) (and (fx= (len xs) (len ys)) (if (fx> depth 64) (jp/jval-identical? a b) (arr-ident? xs ys 0 (fx+ depth 1)))))
+         ((jp/JArr ys)
+          (or (eq xs ys)
+              (and (fx= (len xs) (len ys))
+                   (if (fx> depth 64) (jp/jval-identical? a b) (arr-ident? xs ys 0 (fx+ depth 1))))))
          (_ nil)))
       ((jp/JObj ma)
        (match b
-         ((jp/JObj mb) (and (fx= (len ma) (len mb)) (if (fx> depth 64) (jp/jval-identical? a b) (obj-ident? ma mb (map-keys ma) (fx+ depth 1)))))
+         ((jp/JObj mb)
+          (or (eq ma mb)
+              (and (fx= (len ma) (len mb))
+                   (if (fx> depth 64) (jp/jval-identical? a b) (obj-ident-fold? ma mb (fx+ depth 1))))))
          (_ nil)))
       (_ (jp/jval-identical? a b))))
+
+  ;; Zero-alloc memberwise ident? using map-fold (no map-keys list allocation or sort).
+  (def- obj-ident-fold? ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (depth i64)) -> bool
+    (map-fold
+      (lambda ((ok bool) (k str) (v jp/JVal)) -> bool
+        (and ok
+             (let ((y (member-of mb k)))
+               (and (not (null y)) (ident-at? v y depth)))))
+      t ma))
 
   ;; Elementwise ident? from i.
   (def- arr-ident? ((xs (vec jp/JVal)) (ys (vec jp/JVal)) (i i64) (depth i64)) -> bool
@@ -259,16 +351,6 @@
       ((fx>= i (len xs)) t)
       ((ident-at? (at xs i) (at ys i) depth) (arr-ident? xs ys (fx+ i 1) depth))
       (t nil)))
-
-  ;; Memberwise ident? over the names ks of ma (the objects have equally many members).
-  (def- obj-ident? ((ma (map str jp/JVal)) (mb (map str jp/JVal)) (ks (list str)) (depth i64)) -> bool
-    (if (null ks)
-      t
-      (let ((y (member-of mb (car ks))))
-        (cond
-          ((null y) nil)
-          ((ident-at? (get ma (car ks)) y depth) (obj-ident? ma mb (cdr ks) depth))
-          (t nil)))))
 
   ;; The member k of m, or nil (one lookup; member values are never nil).
   (def- member-of ((m (map str jp/JVal)) (k str)) -> (? jp/JVal)
