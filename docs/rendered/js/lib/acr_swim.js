@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 86 fns, 8 structs | 29 effectful]
+// [Alien pure view (js) | 89 fns, 8 structs | 32 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1494,6 +1494,141 @@ function acr_swim__swimLoop(st) {
   }
 }
 
+/** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+// local
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_swim____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return pidp(p);
+  }
+}
+
+/** Wait up to rem-ms for any SwimReply from node, probing node liveness on short slices (zero leaked monitors). */
+// local
+/** @param {AcrSwim__SwimPid} node @param {bigint} slice @param {bigint} rem @caps !actors @returns {(AcrSwim__SwimReply | null)} */
+function acr_swim__swimAwaitReply(node, slice, rem) {
+  const w = ((rem < slice) ? rem : slice);
+  const got = (() => {
+    const __xar_msg = recvTimeout(w); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimOk(from);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimRejected")) {
+        const from = __xar_m.from;
+        const why = __xar_m.reason;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimRejected(from, why);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimMembersAns")) {
+        const from = __xar_m.from;
+        const ms = __xar_m.members;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimMembersAns(from, ms);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimAliveAns")) {
+        const from = __xar_m.from;
+        const ids = __xar_m.alive;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimAliveAns(from, ids);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStateAns")) {
+        const from = __xar_m.from;
+        const v = __xar_m.val;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimStateAns(from, v);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStopped")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimStopped(from);
+        }
+      }
+      return null;
+    }
+  })();
+  if ((!(got === null))) {
+    return got;
+  } else if ((al_wrap((rem - w)) <= 0n)) {
+    return null;
+  } else if (al_truthy(acr_swim____acr_rt_pid_alive(node))) {
+    return acr_swim__swimAwaitReply(node, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimOk(from);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimRejected")) {
+        const from = __xar_m.from;
+        const why = __xar_m.reason;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimRejected(from, why);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimMembersAns")) {
+        const from = __xar_m.from;
+        const ms = __xar_m.members;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimMembersAns(from, ms);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimAliveAns")) {
+        const from = __xar_m.from;
+        const ids = __xar_m.alive;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimAliveAns(from, ids);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStateAns")) {
+        const from = __xar_m.from;
+        const v = __xar_m.val;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimStateAns(from, v);
+        }
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStopped")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          return AcrSwim__SwimStopped(from);
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/** Send one RPC to node if alive and await its SwimReply (fast-failing immediately on a dead node). */
+// local
+/** @param {AcrSwim__SwimPid} node @param {AcrSwim__SwimMsg} msg @caps !actors @returns {(AcrSwim__SwimReply | null)} */
+function acr_swim__swimRpc(node, msg) {
+  if ((!al_truthy(acr_swim____acr_rt_pid_alive(node)))) {
+    return null;
+  } else {
+    send(node, msg);
+    return acr_swim__swimAwaitReply(node, 25n, 5000n);
+  }
+}
+
 /** Start a new SWIM node actor with custom SwimConfig timings. */
 /** @param {string} id @param {AcrSwim__SwimConfig} cfg @caps (!io !actors) @returns {AcrSwim__SwimPid} */
 function acr_swim__swimStartOpts(id, cfg) {
@@ -1514,18 +1649,13 @@ function acr_swim__swimStart(id) {
 /** Ask node to send its hello to seed, returning t once node has sent it (not a seed acknowledgement). */
 /** @param {AcrSwim__SwimPid} node @param {AcrSwim__SwimPid} seed @caps !actors @returns {boolean} */
 function acr_swim__swimJoin(node, seed) {
-  const me = self();
-  send(node, AcrSwim__SwimJoinReq(seed, me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimJoinReq(seed, self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
-      const from = __xar_m.from;
-      if (al_equal(from, node)) {
-        return true;
-      }
+      return true;
     }
     return null;
   }
@@ -1534,19 +1664,14 @@ function acr_swim__swimJoin(node, seed) {
 /** Query all known membership records (ALIVE, SUSPECT, DEAD) on node. */
 /** @param {AcrSwim__SwimPid} node @caps !actors @returns {readonly AcrSwim__SwimMember[]} */
 function acr_swim__swimMembers(node) {
-  const me = self();
-  send(node, AcrSwim__SwimMembersReq(me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimMembersReq(self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimMembersAns")) {
-      const from = __xar_m.from;
       const ms = __xar_m.members;
-      if (al_equal(from, node)) {
-        return ms;
-      }
+      return ms;
     }
     return null;
   }
@@ -1555,19 +1680,14 @@ function acr_swim__swimMembers(node) {
 /** Query the ids of all members currently considered ALIVE by node. */
 /** @param {AcrSwim__SwimPid} node @caps !actors @returns {readonly string[]} */
 function acr_swim__swimAliveMembers(node) {
-  const me = self();
-  send(node, AcrSwim__SwimAliveReq(me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimAliveReq(self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimAliveAns")) {
-      const from = __xar_m.from;
       const ids = __xar_m.alive;
-      if (al_equal(from, node)) {
-        return ids;
-      }
+      return ids;
     }
     return null;
   }
@@ -1579,25 +1699,13 @@ function acr_swim__swimAliveMembers(node) {
  */
 /** @param {AcrSwim__SwimPid} node @param {string} key @param {crdt.Crdtval} val @caps !actors @returns {boolean} */
 function acr_swim__swimGossipState(node, key, val) {
-  const me = self();
-  send(node, AcrSwim__SwimUpdateCrdt(key, val, me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimUpdateCrdt(key, val, self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
-      const from = __xar_m.from;
-      if (al_equal(from, node)) {
-        return true;
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimRejected")) {
-      const from = __xar_m.from;
-      const why = __xar_m.reason;
-      if (al_equal(from, node)) {
-        return null;
-      }
+      return true;
     }
     return null;
   }
@@ -1606,19 +1714,14 @@ function acr_swim__swimGossipState(node, key, val) {
 /** Retrieve the current merged CRDT value for key on node, or nil if absent. */
 /** @param {AcrSwim__SwimPid} node @param {string} key @caps !actors @returns {(crdt.Crdtval | null)} */
 function acr_swim__swimGetState(node, key) {
-  const me = self();
-  send(node, AcrSwim__SwimGetCrdt(key, me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimGetCrdt(key, self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStateAns")) {
-      const from = __xar_m.from;
       const v = __xar_m.val;
-      if (al_equal(from, node)) {
-        return v;
-      }
+      return v;
     }
     return null;
   }
@@ -1627,60 +1730,103 @@ function acr_swim__swimGetState(node, key) {
 /** Inject a false SUSPECT rumor for target-id at incarnation via observer node to test refutation. */
 /** @param {AcrSwim__SwimPid} node @param {string} targetId @param {bigint} incarnation @caps !actors @returns {boolean} */
 function acr_swim__swimInjectSuspect(node, targetId, incarnation) {
-  const me = self();
-  send(node, AcrSwim__SwimInjectSuspect(targetId, incarnation, me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  const rep = acr_swim__swimRpc(node, AcrSwim__SwimInjectSuspect(targetId, incarnation, self()));
+  if ((rep === null)) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
+    const __xar_m = rep;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
-      const from = __xar_m.from;
-      if (al_equal(from, node)) {
-        return true;
-      }
+      return true;
     }
     return null;
   }
 }
 
-/** Simulate an abrupt crash of node (exits immediately without leave notice so SWIM detects it). */
+/** Simulate an abrupt crash of node (exits immediately without leave notice) and await its DOWN notice. */
 /** @param {AcrSwim__SwimPid} node @caps !actors @returns {boolean} */
 function acr_swim__swimCrashNode(node) {
-  const me = self();
-  send(node, AcrSwim__SwimCrash(me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  if ((!al_truthy(acr_swim____acr_rt_pid_alive(node)))) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
-      const from = __xar_m.from;
-      if (al_equal(from, node)) {
-        return true;
+    const me = self();
+    monitor(node);
+    send(node, AcrSwim__SwimCrash(me));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimOk")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          {
+            const __xar_msg_2 = recvTimeout(2000n); // recv-match
+            if (__xar_msg_2 === null) {
+              null;
+            } else {
+              const __xar_m_2 = __xar_msg_2[1];
+              if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                ((p) => al_equal(p, node))(head(tail(__xar_m_2))))) {
+                const p = head(tail(__xar_m_2));
+                true;
+              }
+            }
+          }
+          return true;
+        }
       }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, node)) {
+          return null;
+        }
+      }
+      return null;
     }
-    return null;
   }
 }
 
-/** Gracefully shut down a SWIM node actor and wait for confirmation. */
+/** Gracefully shut down a SWIM node actor, waiting for confirmation and its DOWN notice (zero stale mail). */
 /** @param {AcrSwim__SwimPid} node @caps !actors @returns {boolean} */
 function acr_swim__swimStop(node) {
-  const me = self();
-  send(node, AcrSwim__SwimStop(me));
-  const __xar_msg = recvTimeout(5000n); // recv-match
-  if (__xar_msg === null) {
+  if ((!al_truthy(acr_swim____acr_rt_pid_alive(node)))) {
     return null;
   } else {
-    const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStopped")) {
-      const from = __xar_m.from;
-      if (al_equal(from, node)) {
-        return true;
+    const me = self();
+    monitor(node);
+    send(node, AcrSwim__SwimStop(me));
+    const __xar_msg = recvTimeout(5000n); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrSwim__SwimStopped")) {
+        const from = __xar_m.from;
+        if (al_equal(from, node)) {
+          {
+            const __xar_msg_2 = recvTimeout(2000n); // recv-match
+            if (__xar_msg_2 === null) {
+              null;
+            } else {
+              const __xar_m_2 = __xar_msg_2[1];
+              if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+                ((p) => al_equal(p, node))(head(tail(__xar_m_2))))) {
+                const p = head(tail(__xar_m_2));
+                true;
+              }
+            }
+          }
+          return true;
+        }
       }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, node)) {
+          return null;
+        }
+      }
+      return null;
     }
-    return null;
   }
 }
 

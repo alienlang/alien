@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 129 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1160,7 +1160,13 @@ function xaAirOptStLStrengthChecks(lver, fnLs, fnLc, fnLb, fnLvc, shlLvc, fnLms,
       )
     ), "l-bypass-mod64-shift-count-only"),
     xaAirOptStCheck((al_bool((!(fnLvc === null))) && al_bool((al_len(xaAirFnBlocks(fnLvc)) === 1n))), "l-valbits-nil-prune"),
-    xaAirOptStCheck((al_bool((!(fnSum2 === null))) && al_bool((xaAirOptStCountOp(fnSum2, "l.val.bits") === 2n))), "e2e-sum2-const-valbits"),
+    xaAirOptStCheck((
+      al_bool((!(fnSum2 === null))) &&
+      (
+        al_bool((xaAirOptStCountOp(fnSum2, "l.val.bits") === 1n)) &&
+        al_bool((xaAirOptStCountOp(fnSum2, "l.add.ovf") === 0n))
+      )
+    ), "e2e-sum2-const-valbits"),
     xaAirOptStCheck((
       al_bool((!(fnLud === null))) &&
       (
@@ -1763,7 +1769,7 @@ function xaAirOptStW9aUnknownNoFoldP() {
 
 /**
  * W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
- * passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+ * passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
  */
 // local
 function xaAirOptStW10bJoinDiamondP() {
@@ -1773,7 +1779,11 @@ function xaAirOptStW10bJoinDiamondP() {
   const fn = (al_truthy(xaAirErrP(r)) ? null : xaAirOptStFindFn(tail(r), "f"));
   return (
     al_truthy(fn)
-      ? ((xaAirOptStCountOp(fn, "l.eq") === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+      ? (
+        (xaAirOptStCountOp(fn, "l.eq") === 0n)
+          ? ((al_len(xaAirFnBlocks(fn)) === 1n) ? head(xaAirVerifyModOpts(tail(r), true)) : null)
+          : null
+      )
       : null
   );
 }
@@ -2323,7 +2333,8 @@ function xaAirOptStW6cChecks() {
         : null
     ), "w6c-jt-trap-no-bypass"),
     xaAirOptStCheck((al_truthy(fnPu) ? al_equal(xaAirOptStBrArmTarget(fnPu, "pa", 2n), "j") : null), "w6c-jt-param-use-no-bypass"),
-    xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded")
+    xaAirOptStCheck((al_truthy(fnOk) ? al_equal(xaAirOptStBrArmTarget(fnOk, "pa", 2n), "pos") : null), "w6c-jt-param-ok-threaded"),
+    xaAirOptStR1BrsCheck()
   ];
 }
 
@@ -2793,64 +2804,6 @@ function xaAirSbbChainSets(ch, blocks, blkidx, bset, dset, firstP) {
   }
 }
 
-/** True when no block outside `bset` uses any variable in `dset`. */
-// local
-/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
-function xaAirSbbNoEscapeP(blocks, b, nb, bset, dset) {
-  if ((b >= nb)) {
-    return true;
-  } else if (bset.has(b)) {
-    return xaAirSbbNoEscapeP(blocks, al_wrap((b + 1n)), nb, bset, dset);
-  } else {
-    const blk = al_vec_ref(blocks, b);
-    const insts = xaAirBlkInsts(blk);
-    const tm = xaAirBlkTerm(blk);
-    if ((al_truthy(xaAirSbbInstsUsesAnyP(insts, 0n, al_len(insts), dset)) ||
-      ((!(tm === null)) && al_truthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), dset))))) {
-      return null;
-    } else {
-      return xaAirSbbNoEscapeP(blocks, al_wrap((b + 1n)), nb, bset, dset);
-    }
-  }
-}
-
-// local
-function xaAirSbbBrefUsesAnyP(as, dset) {
-  if ((as === null)) {
-    return null;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("var")) && dset.has(xaAirVOpArg1(head(as))))) {
-    return true;
-  } else {
-    return xaAirSbbBrefUsesAnyP(tail(as), dset);
-  }
-}
-
-// local
-function xaAirSbbOpsUsesAnyP(as, dset) {
-  if ((as === null)) {
-    return null;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("var")) && dset.has(xaAirVOpArg1(head(as))))) {
-    return true;
-  } else if ((al_eq(xaAirVOpTag(head(as)), sym("blk-ref")) &&
-    al_truthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(head(as)), dset)))) {
-    return true;
-  } else {
-    return xaAirSbbOpsUsesAnyP(tail(as), dset);
-  }
-}
-
-// local
-/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
-function xaAirSbbInstsUsesAnyP(insts, i, n, dset) {
-  if ((i >= n)) {
-    return null;
-  } else if (al_truthy(xaAirSbbOpsUsesAnyP(xaAirInstArgs(al_vec_ref(insts, i)), dset))) {
-    return true;
-  } else {
-    return xaAirSbbInstsUsesAnyP(insts, al_wrap((i + 1n)), n, dset);
-  }
-}
-
 /** Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`. */
 // local
 function xaAirSbbCloneInsts(is, pfx, vm, valtbl, taken, acc) {
@@ -3168,12 +3121,15 @@ function xaAirOptR496Selftest() {
       )
       : null
   );
-  return xaAirOptLicmStFails(
-    [
-      xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-      xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
-    ],
-    null
+  return append(
+    xaAirOptLicmStFails(
+      [
+        xaAirOptLicmStCheck(dpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+        xaAirOptLicmStCheck(pwOk, "r496-pwf-chain-lenof-fact-subst")
+      ],
+      null
+    ),
+    xaAirOptLC3Selftest()
   );
 }
 

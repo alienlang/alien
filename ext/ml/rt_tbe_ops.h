@@ -3486,8 +3486,15 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
         return rt_op_err(errcode, errbuf, errsz, "ERR_OOM", "slot table full");
     }
 
-    int flags = (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
-    int fd = open(path, flags);
+    RtPathRef ref;
+    const char *pcode = NULL, *pmsg = NULL;
+    if (!rt_pg_resolve(st, path, writable, &ref, &pcode, &pmsg)) {
+        return rt_op_err(errcode, errbuf, errsz, pcode, pmsg);
+    }
+    bool unsafe_path = ref.unsafe;
+    int flags = (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK | (unsafe_path ? 0 : O_NOFOLLOW);
+    int fd = openat(ref.dirfd, ref.leaf, flags);
+    rt_pg_release(&ref);
     if (fd < 0) {
         return rt_op_err(errcode, errbuf, errsz, "ERR_IO", "TBE_MMAP_OPEN failed to open file");
     }
@@ -3501,6 +3508,10 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
         close(fd);
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                          "TBE_MMAP_OPEN path is not a regular file");
+    }
+    if (writable && !unsafe_path && sb.st_uid != geteuid()) {
+        close(fd);
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
     }
     if (sb.st_size < 0 || (uint64_t)sb.st_size < (uint64_t)nbytes) {
         close(fd);

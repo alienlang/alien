@@ -1784,7 +1784,11 @@ pub fn xa_air_ra_bridge_build_uses_raw(raw_args: Val, raw_idx: Val, vmap: Val, v
                 let sdiv_p = ((opstr == "l.sdiv") || ((opstr == "l.udiv") || ((opstr == "l.srem") || (opstr == "l.urem"))));
                 let mulh_p = ((opstr == "l.mulh") || (opstr == "l.umulh"));
                 let shift_p = ((opstr == "l.shl") || ((opstr == "l.shr") || (opstr == "l.sar")));
-                let con = (if (al_truthy(&(clo_call_p)) && (raw_idx == 0)) { vec![sym("fixed"), clo_reg] } else { (if al_truthy(&(call_p)) { (if al_eq(rk, sym("fp")) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if al_eq(rk, sym("simd")) { sym("fp") } else { (if (gidx < xa_list_len(targs)) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) }) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mulh_p))) && (raw_idx == 0)) { vec![sym("fixed"), "rax"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sdiv_p)) && (raw_idx == 1)) { sym("scratch") } else { (if (al_truthy(&(x64_p)) && al_truthy(&(shift_p)) && (raw_idx == 1)) { vec![sym("fixed"), "rcx"] } else { (if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) { sym("fp") } else { sym("any") }) }) }) }) }) });
+                let con = (if (al_truthy(&(clo_call_p)) && (raw_idx == 0)) { vec![sym("fixed"), clo_reg] } else { (if al_truthy(&(call_p)) { (if al_eq(rk, sym("fp")) { if ((fidx < 8) && (fidx < xa_list_len(tfp))) {
+                    vec![sym("fixed"), nth(fidx, tfp)]
+                } else {
+                    sym("fp")
+                } } else { (if al_eq(rk, sym("simd")) { sym("fp") } else { (if (gidx < xa_list_len(targs)) { vec![sym("fixed"), nth(gidx, targs)] } else { sym("any") }) }) }) } else { (if (al_truthy(&(x64_p)) && (al_truthy(&(sdiv_p)) || al_truthy(&(mulh_p))) && (raw_idx == 0)) { vec![sym("fixed"), "rax"] } else { (if (al_truthy(&(x64_p)) && al_truthy(&(sdiv_p)) && (raw_idx == 1)) { sym("scratch") } else { (if (al_truthy(&(x64_p)) && al_truthy(&(shift_p)) && (raw_idx == 1)) { vec![sym("fixed"), "rcx"] } else { (if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) { sym("fp") } else { sym("any") }) }) }) }) }) });
                 let gidx1 = if (al_truthy(&(call_p)) &&
                         (!(al_truthy(&(clo_call_p)) && (raw_idx == 0))) &&
                         (!(al_eq(rk, sym("fp")))) &&
@@ -1814,7 +1818,11 @@ pub fn xa_air_ra_bridge_build_defs(dvids: Val, idx: Val, vrep_m: Val, opstr: Val
         let sdiv_p = ((opstr == "l.sdiv") || (opstr == "l.udiv"));
         let srem_p = ((opstr == "l.srem") || (opstr == "l.urem"));
         let mulh_p = ((opstr == "l.mulh") || (opstr == "l.umulh"));
-        let con = (if ((idx == 0) && al_truthy(&(x64_p)) && al_truthy(&(sdiv_p))) { vec![sym("fixed"), "rax"] } else { (if ((idx == 0) && al_truthy(&(x64_p)) && (al_truthy(&(srem_p)) || al_truthy(&(mulh_p)))) { vec![sym("fixed"), "rdx"] } else { (if ((idx == 0) && al_truthy(&(tied0_ok))) { vec![sym("tied"), 0] } else { (if (al_truthy(&(call_p)) || al_truthy(&(ret_p))) { (if al_eq(rk, sym("fp")) { (if (fidx < 8) { vec![sym("fixed"), nth(fidx, tfp)] } else { sym("fp") }) } else { (if al_eq(rk, sym("simd")) { sym("fp") } else { (if (gidx < xa_list_len(trets)) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) }) } else { (if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) { sym("fp") } else { sym("any") }) }) }) }) });
+        let con = (if ((idx == 0) && al_truthy(&(x64_p)) && al_truthy(&(sdiv_p))) { vec![sym("fixed"), "rax"] } else { (if ((idx == 0) && al_truthy(&(x64_p)) && (al_truthy(&(srem_p)) || al_truthy(&(mulh_p)))) { vec![sym("fixed"), "rdx"] } else { (if ((idx == 0) && al_truthy(&(tied0_ok))) { vec![sym("tied"), 0] } else { (if (al_truthy(&(call_p)) || al_truthy(&(ret_p))) { (if al_eq(rk, sym("fp")) { if ((fidx < 8) && (fidx < xa_list_len(tfp))) {
+            vec![sym("fixed"), nth(fidx, tfp)]
+        } else {
+            sym("fp")
+        } } else { (if al_eq(rk, sym("simd")) { sym("fp") } else { (if (gidx < xa_list_len(trets)) { vec![sym("fixed"), nth(gidx, trets)] } else { sym("any") }) }) }) } else { (if (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) { sym("fp") } else { sym("any") }) }) }) }) });
         let gidx1 = if ((al_truthy(&(call_p)) || al_truthy(&(ret_p))) &&
                 (!(al_eq(rk, sym("fp")))) &&
                 (!(al_eq(rk, sym("simd"))))) {
@@ -2047,8 +2055,14 @@ pub fn xa_air_ra_bridge_catch_step_insts(insts: Val, i: Val, n: Val, bmap: Val, 
         } else if (opstr == "h.catch.exit") {
             xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, (if pairp(cstk) { tail(cstk) } else { None }), abn_acc, htargets_acc, None)
         } else {
-            let call_p = xa_air_v_any_call_op_p(opstr);
-            if (al_truthy(&(call_p)) && pairp(cstk)) {
+            let throw_p = al_or(
+                xa_air_v_any_call_op_p(opstr),
+                || al_or(
+                    xa_air_ra_bridge_is_h_gc_op_p(opstr),
+                    || ((opstr == "h.arena.enter") || (opstr == "h.arena.exit"))
+                )
+            );
+            if (al_truthy(&(throw_p)) && pairp(cstk)) {
                 if al_truthy(&(pushed_full)) {
                     xa_air_ra_bridge_catch_step_insts(insts, al_wrap((i + 1)), n, bmap, cstk, abn_acc, htargets_acc, true)
                 } else {
@@ -2116,7 +2130,11 @@ pub fn xa_air_ra_bridge_catch_wl(q: Val, vis: Val, blocks: Val, bmap: Val, cstk_
         let stk1 = nth(0, sr);
         let abn0 = nth(1, sr);
         let htargets = nth(2, sr);
-        let abn2 = (if (pairp(stk1) && (tm_op == "h.catch-ret")) { xa_append_fast(stk1, abn0) } else { abn0 });
+        let abn2 = if (pairp(stk1) && ((tm_op == "h.catch-ret") || (tm_op == "trap"))) {
+            xa_append_fast(stk1, abn0)
+        } else {
+            abn0
+        };
         let abn_m1 = if abn2.is_none() {
             abn_edges_m
         } else {

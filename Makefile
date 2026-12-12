@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1572,7 +1572,8 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_m5_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
+	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS); \
+	build/alien-run --lib-dir lib examples/alien_os/bpk_lab/render_showcase_gif.aln --check
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
 bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-pkg
@@ -1596,7 +1597,8 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_alienhal_auth_rng_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln
+	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1), R1+R2 wrapper state machines, Section 3.3/4.2/7.7
 # protocol state machines, and Section 5/8 compositor & media state machines: runtime witnesses, AOSD1 golden vector,
@@ -1802,6 +1804,7 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien-run --lib-dir lib tests/run_alienhal_drivers_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_integration_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
+	build/alien-run --lib-dir lib tests/run_os_hal_freestanding_t0_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock

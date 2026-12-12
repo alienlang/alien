@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 156 fns, 15 structs | 89 effectful]
+// [Alien pure view (rust) | 157 fns, 15 structs | 90 effectful]
 // effects: spawn=11
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2906,6 +2906,18 @@ pub mod acr_raft {
         }
     }
 
+    /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
     /// Use a process-local reference on ACR; stock retains the router allocation protocol.
     // local
     // !caps: !actors
@@ -2914,16 +2926,21 @@ pub mod acr_raft {
         if (!r.is_none()) {
             r
         } else {
-            send(raftcluster_router(cluster), acr_raft::RaftRouterControl::RouterNewRef(self_()));
-            let __xar_msg = recv_timeout(2000); // recv-match
-            match __xar_msg {
-                None => {
-                    -1
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_raft::RaftReplyControl::RaftRefReply(fallback) => {
-                            fallback
+            let rt = raftcluster_router(cluster);
+            if (!al_truthy(&(__acr_rt_pid_alive(rt)))) {
+                -1
+            } else {
+                send(rt, acr_raft::RaftRouterControl::RouterNewRef(self_()));
+                let __xar_msg = recv_timeout(2000); // recv-match
+                match __xar_msg {
+                    None => {
+                        -1
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_raft::RaftReplyControl::RaftRefReply(fallback) => {
+                                fallback
+                            }
                         }
                     }
                 }
@@ -2955,43 +2972,74 @@ pub mod acr_raft {
         }
     }
 
-    /// Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+    /// Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
     // local
     // !caps: !actors
-    fn await_reply(ref_: i64, timeout_ms: i64) -> Option<RaftResult> {
-        let ms = (if (timeout_ms > 0) { timeout_ms } else { 0 });
-        let __xar_msg = recv_timeout(ms); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                if ((is_pair(__xar_m) && (head(__xar_m) == sym("raft-write-ok"))) &&
-                    (|r| (al_truthy(&(fixnump(r))) && (r == ref_)))(tail(__xar_m))) {
-                    let r = tail(__xar_m);
-                    acr_raft::RaftResult::ResBool(true)
-                } else if (matches!(__xar_m, acr_raft::RaftReplyControl::RaftReply(..)) &&
-                    (|r, res| (r == ref_))(__xar_m.ref_, __xar_m.res)) {
-                    let r = __xar_m.ref_;
-                    let res = __xar_m.res;
-                    res
-                } else {
+    fn await_reply(router: Pid<RaftRouterMsg>, ref_: i64, slice: i64, rem: i64) -> Option<RaftResult> {
+        let w = (if (rem <= 0) { 0 } else { (if (rem < slice) { rem } else { slice }) });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
                     None
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("raft-write-ok"))) &&
+                        (|r| (al_truthy(&(fixnump(r))) && (r == ref_)))(tail(__xar_m))) {
+                        let r = tail(__xar_m);
+                        acr_raft::RaftResult::ResBool(true)
+                    } else if (matches!(__xar_m, acr_raft::RaftReplyControl::RaftReply(..)) &&
+                        (|r, res| (r == ref_))(__xar_m.ref_, __xar_m.res)) {
+                        let r = __xar_m.ref_;
+                        let res = __xar_m.res;
+                        res
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        if (!got.is_none()) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(router))) {
+            await_reply(router, ref_, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("raft-write-ok"))) &&
+                        (|r| (al_truthy(&(fixnump(r))) && (r == ref_)))(tail(__xar_m))) {
+                        let r = tail(__xar_m);
+                        acr_raft::RaftResult::ResBool(true)
+                    } else if (matches!(__xar_m, acr_raft::RaftReplyControl::RaftReply(..)) &&
+                        (|r, res| (r == ref_))(__xar_m.ref_, __xar_m.res)) {
+                        let r = __xar_m.ref_;
+                        let res = __xar_m.res;
+                        res
+                    } else {
+                        None
+                    }
                 }
             }
         }
     }
 
-    /// Send one correlated control request to the router and await its typed result.
+    /// Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
     // local
     // !caps: !actors
     fn router_call(cluster: RaftCluster, ref_: i64, msg: RaftRouterMsg, timeout_ms: i64) -> Option<RaftResult> {
-        if (ref_ < 0) {
+        let rt = raftcluster_router(cluster);
+        if ((ref_ < 0) || (!al_truthy(&(__acr_rt_pid_alive(rt))))) {
             None
         } else {
             drain_stale(ref_);
-            send(raftcluster_router(cluster), msg);
-            await_reply(ref_, timeout_ms)
+            send(rt, msg);
+            await_reply(rt, ref_, 25, (if (timeout_ms > 0) { timeout_ms } else { 0 }))
         }
     }
 
@@ -3010,41 +3058,42 @@ pub mod acr_raft {
         }
     }
 
-    /// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-    /// remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
+    /// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
     // local
     // !caps: !actors
     fn client_call(cluster: RaftCluster, target: i64, req: RaftClientReq, budget: i64) -> Option<RaftResult> {
-        let ref__2 = new_ref(cluster);
-        if (ref__2 < 0) {
+        let rt = raftcluster_router(cluster);
+        if (!al_truthy(&(__acr_rt_pid_alive(rt)))) {
             None
         } else {
-            drain_stale(ref__2);
-            send(
-                raftcluster_router(cluster),
-                acr_raft::RaftRouterControl::RouterClient(self_(), ref__2, target, req)
-            );
-            let res = await_reply(ref__2, budget);
-            if res.is_none() {
+            let ref__2 = new_ref(cluster);
+            if (ref__2 < 0) {
                 None
-            } else if ((budget > 20) &&
-                al_truthy(&({
-                    match res {
-                        acr_raft::RaftResult::ResNotLeader(_) => {
-                            (target < 0)
-                        }
-                        acr_raft::RaftResult::ResNotReady => {
-                            true
-                        }
-                        _ => {
-                            None
-                        }
-                    }
-                }))) {
-                sleep_ms(15);
-                client_call(cluster, target, req, al_wrap((budget - 20)))
             } else {
-                res
+                drain_stale(ref__2);
+                send(rt, acr_raft::RaftRouterControl::RouterClient(self_(), ref__2, target, req));
+                let res = await_reply(rt, ref__2, 25, (if (budget > 0) { budget } else { 0 }));
+                if res.is_none() {
+                    None
+                } else if ((budget > 20) &&
+                    al_truthy(&({
+                        match res {
+                            acr_raft::RaftResult::ResNotLeader(_) => {
+                                (target < 0)
+                            }
+                            acr_raft::RaftResult::ResNotReady => {
+                                true
+                            }
+                            _ => {
+                                None
+                            }
+                        }
+                    }))) {
+                    sleep_ms(15);
+                    client_call(cluster, target, req, al_wrap((budget - 20)))
+                } else {
+                    res
+                }
             }
         }
     }
@@ -3251,15 +3300,21 @@ pub mod acr_raft {
         rcall_as(cluster, routerleader, None, -1, acr_raft::RaftResult::ResLeader(id), id)
     }
 
-    /// Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+    /// Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
     // !caps: !actors
     pub fn raft_await_leader(cluster: RaftCluster, timeout_ms: i64) -> i64 {
-        let lid = raft_leader(cluster);
-        if ((lid >= 0) || (timeout_ms <= 0)) {
-            lid
+        if (!al_truthy(&(__acr_rt_pid_alive(raftcluster_router(cluster))))) {
+            -1
         } else {
-            sleep_ms(10);
-            raft_await_leader(cluster, al_wrap((timeout_ms - 10)))
+            let lid = raft_leader(cluster);
+            if ((lid >= 0) ||
+                (timeout_ms <= 0) ||
+                (!al_truthy(&(__acr_rt_pid_alive(raftcluster_router(cluster)))))) {
+                lid
+            } else {
+                sleep_ms(10);
+                raft_await_leader(cluster, al_wrap((timeout_ms - 10)))
+            }
         }
     }
 
@@ -3275,10 +3330,57 @@ pub mod acr_raft {
         result_bool(rcall(cluster, routersnapshot))
     }
 
-    /// Stop the router and every replica actor.
+    /// Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
     // !caps: !actors
     pub fn raft_cluster_stop(cluster: RaftCluster) -> bool {
-        result_bool(rcall(cluster, routerstop))
+        let rt = raftcluster_router(cluster);
+        if (!al_truthy(&(__acr_rt_pid_alive(rt)))) {
+            None
+        } else {
+            let ref__2 = new_ref(cluster);
+            if (ref__2 < 0) {
+                None
+            } else {
+                drain_stale(ref__2);
+                monitor(rt);
+                send(rt, acr_raft::RaftRouterControl::RouterStop(self_(), ref__2));
+                let __xar_msg = recv_timeout(2000); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        if (matches!(__xar_m, acr_raft::RaftReplyControl::RaftReply(..)) &&
+                            (|r, res| (r == ref__2))(__xar_m.ref_, __xar_m.res)) {
+                            let r = __xar_m.ref_;
+                            let res = __xar_m.res;
+                            {
+                                let __xar_msg_2 = recv_timeout(2000); // recv-match
+                                match __xar_msg_2 {
+                                    None => {
+                                        None;
+                                    }
+                                    Some(__xar_m_2) => {
+                                        if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                            (|p| (p == rt))(head(tail(__xar_m_2)))) {
+                                            let p = head(tail(__xar_m_2));
+                                            true;
+                                        }
+                                    }
+                                }
+                            }
+                            result_bool(res)
+                        } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                            (|p| (p == rt))(head(tail(__xar_m)))) {
+                            let p = head(tail(__xar_m));
+                            None
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
     }
 
 }

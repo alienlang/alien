@@ -1725,7 +1725,7 @@ function xaObjElfEmitX64TrelocsFast(trelocs: unknown, textSz: unknown, localM: u
       const isExt = (al_eq(skind, sym("ext")) || al_equal(skind, "ext"));
       const lr = (al_truthy(isExt) ? null : xaObjElfResolveLocalFast(skind, sname, localM));
       const sidx = (al_truthy(isExt) ? xaObjElfResolveExt(sname, extIdxM) : head(lr));
-      const ra = (al_truthy(isExt) ? al_wrap((addend - delta)) : al_wrap(((tail(lr) + addend) - delta)));
+      const ra = (al_truthy(isExt) ? (addend - delta) : ((tail(lr) + addend) - delta));
       const _chk = xaObjElfChkPicAddend(ra, sname);
       const flush = al_bool((nblk >= 512n));
       const done1 = (al_truthy(flush) ? xaObjElfCloseBlk(blk, done) : done);
@@ -1904,7 +1904,13 @@ export function xaObjElfEmit(bundle0: unknown): unknown {
   const shs = xaObjElfBuildShstr(textSecName);
   const shstrStr = nth(0n, shs);
   const shstrSz = al_len(shstrStr);
-  const textOff = 64n;
+  const _achk = (
+    ((textAlign & al_wrap((textAlign - 1n))) === 0n)
+      ? true
+      : (() => { throw new Error(("xa-obj-elf-emit: text section alignment must be a power of two: " + al_str(textAlign))); })()
+  );
+  const textOff = xaObjElfAlign(64n, textAlign);
+  const padEhdr = al_wrap((textOff - 64n));
   const dataOff = xaObjElfAlign(al_wrap((textOff + textSz)), 16n);
   const padText = al_wrap((dataOff - al_wrap((textOff + textSz))));
   const afterData = al_wrap((dataOff + dataSz));
@@ -1936,6 +1942,7 @@ export function xaObjElfEmit(bundle0: unknown): unknown {
   return bytesConcat(
     [
       ehdrStr,
+      xaObjElfZerosStr(padEhdr),
       textStr,
       xaObjElfZerosStr(padText),
       dataStr,

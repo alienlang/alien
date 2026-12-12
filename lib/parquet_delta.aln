@@ -62,28 +62,25 @@
              ((fx>= ,hi 4026531840) (fx+ (fxshl (fx- ,hi 4294967296) 32) ,lo))
              (t (bytes-i64-at (cat (bytes-u32 ,lo) (bytes-u32 ,hi)) 0)))))
 
-  ;; One delta step: packed delta (two limbs) plus min delta plus the previous value, all modulo 2^64.
-  (def- step ((s str) (out !i64-vec) (i i64) (stop i64) (bits i64) (pos i64) (bit i64) (left i64) (wd i64)
-              (mlo i64) (mhi i64) (wp i64) (mi i64) (nm i64) (per i64) (plo i64) (phi i64)) -> !i64-vec
-    (let* ((dlo (b/bits-at s pos bit (if (fx> wd 32) 32 wd) (if (fx>= wd 32) 4294967295 (fx- (fxshl 1 wd) 1))))
-           (dhi (if (fx> wd 32) (b/bits-at s pos (fx+ bit 32) (fx- wd 32) (fx- (fxshl 1 (fx- wd 32)) 1)) 0))
-           (sum (fx+ plo (fx+ mlo dlo)))
-           (lo (fxand sum 4294967295))
-           (hi (fxand (fx+ phi (fx+ mhi (fx+ dhi (fxshr sum 32)))) 4294967295)))
-      (run s (put-limbs out i lo hi bits) (fx+ i 1) stop bits pos (fx+ bit wd) (fx- left 1) wd mlo mhi wp mi nm per lo hi)))
-
-  ;; Advances to the next miniblock or block when the current one is exhausted, then takes one step.
+  ;; Advances miniblocks/blocks and reconstructs every INT64 delta value modulo 2^64 (strictly self-tail-recursive
+  ;; so Wasm32 --wasm-no-tail-call runs in O(1) stack).
   (def- run ((s str) (out !i64-vec) (i i64) (stop i64) (bits i64) (pos i64) (bit i64) (left i64) (wd i64)
              (mlo i64) (mhi i64) (wp i64) (mi i64) (nm i64) (per i64) (plo i64) (phi i64)) -> !i64-vec
     (cond
       ((fx= i stop) out)
-      ((fx> left 0) (step s out i stop bits pos bit left wd mlo mhi wp mi nm per plo phi))
+      ((fx> left 0)
+       (let* ((dlo (b/bits-at s pos bit (if (fx> wd 32) 32 wd) (if (fx>= wd 32) 4294967295 (fx- (fxshl 1 wd) 1))))
+              (dhi (if (fx> wd 32) (b/bits-at s pos (fx+ bit 32) (fx- wd 32) (fx- (fxshl 1 (fx- wd 32)) 1)) 0))
+              (sum (fx+ plo (fx+ mlo dlo)))
+              (lo (fxand sum 4294967295))
+              (hi (fxand (fx+ phi (fx+ mhi (fx+ dhi (fxshr sum 32)))) 4294967295)))
+         (run s (put-limbs out i lo hi bits) (fx+ i 1) stop bits pos (fx+ bit wd) (fx- left 1) wd mlo mhi wp mi nm per lo hi)))
       ((fx< (fx+ mi 1) nm)
-       (step s out i stop bits (fx+ pos (fxshr (fx* per wd) 3)) 0 per (byte s (fx+ wp (fx+ mi 1)))
-             mlo mhi wp (fx+ mi 1) nm per plo phi))
+       (run s out i stop bits (fx+ pos (fxshr (fx* per wd) 3)) 0 per (byte s (fx+ wp (fx+ mi 1)))
+            mlo mhi wp (fx+ mi 1) nm per plo phi))
       (t (let ((np (fx+ pos (fxshr (fx* per wd) 3))))
            (bind ((q i64) (l i64) (h i64)) (w/read-uvar s np (len s))
-             (step s out i stop bits (fx+ q nm) 0 per (byte s q) (zz-lo l h) (zz-hi l h) q 0 nm per plo phi))))))
+             (run s out i stop bits (fx+ q nm) 0 per (byte s q) (zz-lo l h) (zz-hi l h) q 0 nm per plo phi))))))
 
   ;; Fills k constant-delta (wd == 0) INT32 values directly into out[i..hi) without calling bits-at.
   (def- fill-delta32-zero ((out !i64-vec) (i i64) (hi i64) (md i64) (prev i64)) -> !i64-vec

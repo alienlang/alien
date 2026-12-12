@@ -355,11 +355,69 @@
                      (cat "rx=" (str (vec-ref rx 0)) " has_fp=" (str has-fp)))))
     (fx+ f1 (fx+ f2 f3))))
 
+;; Verify XAO filtered `.xmq` prelude falls back cleanly when a module-private `defmacro` pairs with top-level `(sym ...)`
+;; or `(parse-lisp ...)` synthesizing a cross-unit compile-time helper name.
+(def- check-xao-filtered-dynsym-soundness ((linker str) (compiler str) (tdir str)) -> i64 (!io !fs !exec !try)
+  (let* ((ddir (sh/path-join tdir "xao_dynsym"))
+         (xc1 (sh/path-join ddir "cache_sym"))
+         (xc2 (sh/path-join ddir "cache_parse"))
+         (_d0 (mk-priv-dir ddir))
+         (_d1 (mk-priv-dir xc1))
+         (_d2 (mk-priv-dir xc2))
+         (u-imp (sh/path-join ddir "u_imp.aln"))
+         (u-ext (sh/path-join ddir "u_ext.aln"))
+         (u-sym (sh/path-join ddir "u_sym.aln"))
+         (u-sym-m (sh/path-join ddir "u_sym_main.aln"))
+         (u-pl (sh/path-join ddir "u_pl.aln"))
+         (u-pl-m (sh/path-join ddir "u_pl_main.aln"))
+         (man1 (sh/path-join ddir "sym.manifest"))
+         (man2 (sh/path-join ddir "pl.manifest"))
+         (b1 (sh/path-join ddir "b_sym"))
+         (b2 (sh/path-join ddir "b_pl"))
+         (_w0 (write-file u-imp "(module HelperMod (export id-i64) (def id-i64 ((x i64)) -> i64 x))\n"))
+         (_w1 (write-file u-ext "(def ext-h ((x i64)) -> i64 (fx+ x 100))\n"))
+         (_w2 (write-file u-sym
+                (string-join
+                  (list
+                    "(def mk-form () (list (sym (cat \"ext-\" \"h\")) 5))"
+                    "(module DynSymMod"
+                    "  (import HelperMod)"
+                    "  (export em)"
+                    "  (defmacro pm () (mk-form))"
+                    "  (defmacro em (x) (list 'fx+ (HelperMod/id-i64 x) (pm))))")
+                  "\n")))
+         (_w3 (write-file u-sym-m "(import DynSymMod)\n(def xa-cli-main () -> i64 !io (print (str (DynSymMod/em 1))) 0)\n"))
+         (_w4 (write-file u-pl
+                (string-join
+                  (list
+                    "(module DynPlMod"
+                    "  (import HelperMod)"
+                    "  (export em)"
+                    "  (defmacro pm () (car (parse-lisp (cat \"(ext-\" \"h 5)\"))))"
+                    "  (defmacro em (x) (list 'fx+ (HelperMod/id-i64 x) (pm))))")
+                  "\n")))
+         (_w5 (write-file u-pl-m "(import DynPlMod)\n(def xa-cli-main () -> i64 !io (print (str (DynPlMod/em 2))) 0)\n"))
+         (_m1 (write-file man1 (cat u-imp "\n" u-ext "\n" u-sym "\n" u-sym-m "\n")))
+         (_m2 (write-file man2 (cat u-imp "\n" u-ext "\n" u-pl "\n" u-pl-m "\n")))
+         (r1 (sh/exec-cmd (list linker "--manifest" man1 "--out-elf" b1 "--compiler" compiler "--cache-dir" xc1) ""))
+         (r2 (sh/exec-cmd (list linker "--manifest" man2 "--out-elf" b2 "--compiler" compiler "--cache-dir" xc2) ""))
+         (rr1 (run-and-read b1))
+         (rr2 (run-and-read b2))
+         (f1 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref rr1 0) 0) (equal (vec-ref rr1 1) "106"))
+                     "XAO filtered prelude handles top-level (sym ...) paired with module-private defmacro"
+                     (cat "r1=" (str (vec-ref r1 0)) " o1=" (vec-ref rr1 1))))
+         (f2 (report (and (fx= (vec-ref r2 0) 0) (fx= (vec-ref rr2 0) 0) (equal (vec-ref rr2 1) "107"))
+                     "XAO filtered prelude handles (parse-lisp ...) inside module-private defmacro"
+                     (cat "r2=" (str (vec-ref r2 0)) " o2=" (vec-ref rr2 1)))))
+    (fx+ f1 f2)))
+
 ;; Main test entrypoint creating an isolated temp workspace and running all parity, invalidation, and concurrency checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd (sys-getcwd))
          (alien (sh/path-join cwd "build/alien"))
          (arun (sh/path-join cwd "build/alien-run"))
+         (linker (sh/path-join cwd "build/alien-link"))
+         (compiler (sh/path-join cwd "build/alien-compiler"))
          (tdir (sh/mktemp-dir "cc_elf_test"))
          (_ch (sh/exec-cmd (list "/bin/chmod" "0700" "--" tdir) ""))
          (src-dir (sh/path-join tdir "proj"))
@@ -372,10 +430,11 @@
          (f1 (check-bit-identical-parity alien tdir app))
          (f2 (check-cache-invalidation alien arun tdir src-dir))
          (f3 (check-xao-filtered-memo-soundness alien tdir))
+         (f3b (check-xao-filtered-dynsym-soundness linker compiler tdir))
          (f4 (check-flag-and-compfp-invalidation alien tdir app))
          (f5 (check-parallel-concurrency alien tdir app))
          (_rm (sh/exec-cmd (list "/bin/rm" "-rf" "--" tdir) ""))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f4 f5)))))))
     (if (fx= fails 0)
       (progn (print "ALL cache_concurrency_elf_parity_test CHECKS PASSED!") 0)
       (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))

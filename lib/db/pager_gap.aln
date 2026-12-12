@@ -16,9 +16,9 @@
 
 (module db.pager_gap
   (export
-    set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert dir-find dir-insert
-    dir-delete lb-find ub-find lb-up lb-bounded stage-words stage-init stage-find stage-add stage-column stage-clear zero-range
-    fill-pairs bulk-node)
+    set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert dir-find dir-find-ix
+    dir-insert dir-delete lb-find lb-find-ix ub-find lb-up lb-bounded lb-bounded-ix stage-words stage-init stage-find
+    stage-add stage-column stage-clear zero-range fill-pairs bulk-node page-init)
 
   ;; Read state word i (a borrow of the affine state).
   (defmacro rd (st i) `(i64-vec-ref ,st ,i))
@@ -59,13 +59,25 @@
   (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
     (up-loop st dst src k nw))
 
-  ;; The move-up loop (module-private, so its self tail calls skip the exported entry checks).
+  ;; The move-up loop (4-word unrolled; reading 4 words before writing is overlap-safe whenever dst <= src).
   (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
-    (if (fx>= k nw) st (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw)))
+    (cond
+      ((fx<= (fx+ k 4) nw)
+       (let* ((d (fx+ dst k)) (s (fx+ src k))
+              (v0 (rd st s)) (v1 (rd st (fx+ s 1))) (v2 (rd st (fx+ s 2))) (v3 (rd st (fx+ s 3))))
+         (up-loop (wr (wr (wr (wr st d v0) (fx+ d 1) v1) (fx+ d 2) v2) (fx+ d 3) v3) dst src (fx+ k 4) nw)))
+      ((fx< k nw) (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw))
+      (t st)))
 
-  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (exact when the destination lies above the source).
+  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (4-word unrolled; overlap-safe when dst > src).
   (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
-    (if (fx>= j nw) st (down-loop (wr st (fx- dtop j) (rd st (fx- stop j))) dtop stop (fx+ j 1) nw)))
+    (cond
+      ((fx<= (fx+ j 4) nw)
+       (let* ((d (fx- dtop j)) (s (fx- stop j))
+              (v0 (rd st s)) (v1 (rd st (fx- s 1))) (v2 (rd st (fx- s 2))) (v3 (rd st (fx- s 3))))
+         (down-loop (wr (wr (wr (wr st d v0) (fx- d 1) v1) (fx- d 2) v2) (fx- d 3) v3) dtop stop (fx+ j 4) nw)))
+      ((fx< j nw) (down-loop (wr st (fx- dtop j) (rd st (fx- stop j))) dtop stop (fx+ j 1) nw))
+      (t st)))
 
   ;; Insert (key, v) at entry pos of the page at b (which has room), moving the shorter side; when that side has no
   ;; free slot the page is re-centered around the new entry (30% fewer word moves on random loads than shifting the
@@ -239,18 +251,22 @@
   (def- dir-home ((pid i64) (mask i64)) -> i64
     (fxand (fxshr (fx* pid 2654435761) 7) mask))
 
-  ;; Probe for pid (stored as pid+1, 0 = empty slot) from slot h; leaves the frame index, or -1, in r2.
-  (def- dir-find-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> !i64-vec
+  ;; Probe for pid (stored as pid+1, 0 = empty slot) from slot h; returns the frame index, or -1.
+  (def- dir-find-loop ((st &i64-vec) (b i64) (mask i64) (h i64) (key i64)) -> i64
     (let ((v (rd st (fx+ b (fx* h 2)))))
       (cond
-        ((fx= v 0) (wr st (hx r2) -1))
-        ((fx= v key) (let ((f (rd st (fx+ b (fx+ (fx* h 2) 1))))) (wr st (hx r2) f)))
+        ((fx= v 0) -1)
+        ((fx= v key) (rd st (fx+ b (fx+ (fx* h 2) 1))))
         (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
+
+  ;; Look pid up in the directory, returning its frame index (or -1) directly in a register.
+  (def dir-find-ix ((st &i64-vec) (pid i64)) -> i64
+    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
+      (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
 
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
   (def dir-find ((st !i64-vec) (pid i64)) -> !i64-vec
-    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
-      (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
+    (let ((f (dir-find-ix st pid))) (wr st (hx r2) f)))
 
   ;; Insert pid -> frame f at the first empty slot from h (pid is known to be absent).
   (def- dir-insert-loop ((st !i64-vec) (b i64) (mask i64) (h i64) (key i64) (f i64)) -> !i64-vec
@@ -292,11 +308,11 @@
     (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
       (dir-delete-loop st b mask (dir-home pid mask) (fx+ pid 1))))
 
-  ;; Lower bound over the n entries from index base at entry base eb (callers pass base 0): the first index whose
-  ;; key is >= key, into r2. Halving form with one data-dependent select per probe and no early exit.
-  (def- lb-loop ((st !i64-vec) (eb i64) (base i64) (n i64) (key i64)) -> !i64-vec
+  ;; Lower bound over the n entries from index base at entry base eb (callers pass base 0): returns the first index
+  ;; whose key is >= key. Halving form with one data-dependent select per probe and no early exit.
+  (def- lb-loop ((st &i64-vec) (eb i64) (base i64) (n i64) (key i64)) -> i64
     (if (fx<= n 1)
-      (wr st (hx r2) (if (and (fx= n 1) (fx< (rd st (fx+ eb (fx* base 2))) key)) (fx+ base 1) base))
+      (if (and (fx= n 1) (fx< (rd st (fx+ eb (fx* base 2))) key)) (fx+ base 1) base)
       (let* ((half (fxshr n 1))
              (nb (if (fx< (rd st (fx+ eb (fx* (fx+ base half) 2))) key) (fx+ base half) base)))
         (lb-loop st eb nb (fx- n half) key))))
@@ -304,10 +320,10 @@
   ;; Lower bound search continued upward from slot g (key[g] < key, so the answer lies in (g, n]): doubling steps
   ;; bracket the answer and lb-loop finishes inside the bracket.
   (def lb-up ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> !i64-vec
-    (up-gallop st eb n key g step))
+    (let ((r (up-gallop st eb n key g step))) (wr st (hx r2) r)))
 
-  ;; The lb-up loop (module-private, so its self tail calls skip the exported entry checks).
-  (def- up-gallop ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> !i64-vec
+  ;; The lb-up loop (module-private, returning the lower-bound index directly in a register).
+  (def- up-gallop ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64) (step i64)) -> i64
     (let ((hi (fx+ g step)))
       (cond
         ((fx>= hi n) (lb-loop st eb (fx+ g 1) (fx- (fx- n 1) g) key))
@@ -315,7 +331,7 @@
         (t (up-gallop st eb n key hi (fx* step 2))))))
 
   ;; Lower bound search continued downward from slot g (key[g] >= key, so the answer lies in [0, g]).
-  (def- lb-down ((st !i64-vec) (eb i64) (key i64) (g i64) (step i64)) -> !i64-vec
+  (def- lb-down ((st &i64-vec) (eb i64) (key i64) (g i64) (step i64)) -> i64
     (let ((lo (fx- g step)))
       (cond
         ((fx< lo 0) (lb-loop st eb 0 g key))
@@ -325,23 +341,25 @@
   ;; Lower bound over the n sorted entries at eb seeded by a guessed slot g in [0, n): probing g, then galloping away
   ;; from it, so a good guess (near-uniform keys such as dense ids, counters or timestamps) resolves in one or two
   ;; cache lines and any guess stays O(log n) probes. Same result as lb-loop.
-  (def- lb-near ((st !i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> !i64-vec
+  (def- lb-near ((st &i64-vec) (eb i64) (n i64) (key i64) (g i64)) -> i64
     (if (fx< (rd st (fx+ eb (fx* g 2))) key) (up-gallop st eb n key g 1) (lb-down st eb key g 1)))
 
-  ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, into r2: the end keys settle keys
-  ;; outside the page's range, an interpolation guess (only when the key span is small enough that the product cannot
-  ;; leave the fixnum range) seeds lb-near, and short pages or huge spans use plain lb-loop. Same result as lb-loop.
-  (def lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
+  ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, returned directly.
+  (def lb-find-ix ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
     (find-lb st eb n key))
 
-  ;; The lb-find body (module-private, for the callers in this module).
-  (def- find-lb ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
+  ;; Lower bound (first index whose key is >= key) over the n sorted entries at eb, into r2.
+  (def lb-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
+    (let ((r (find-lb st eb n key))) (wr st (hx r2) r)))
+
+  ;; The lb-find body (module-private, returning the lower-bound index directly).
+  (def- find-lb ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
     (if (fx< n 8)
       (lb-loop st eb 0 n key)
       (let ((k0 (rd st eb)) (kl (rd st (fx+ eb (fx* (fx- n 1) 2)))))
         (cond
-          ((fx<= key k0) (wr st (hx r2) 0))
-          ((fx> key kl) (wr st (hx r2) n))
+          ((fx<= key k0) 0)
+          ((fx> key kl) n)
           ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624))
            (lb-loop st eb 0 n key))
           (t
@@ -351,15 +369,19 @@
   ;; Upper bound (first index whose key is > key) over the n sorted entries at eb, into r2: the lower bound of key + 1
   ;; for integer keys, or n for the largest fixnum key.
   (def ub-find ((st !i64-vec) (eb i64) (n i64) (key i64)) -> !i64-vec
-    (if (fx>= key 1152921504606846975) (wr st (hx r2) n) (find-lb st eb n (fx+ key 1))))
+    (let ((r (if (fx>= key 1152921504606846975) n (find-lb st eb n (fx+ key 1))))) (wr st (hx r2) r)))
 
-  ;; Lower bound of key over the n entries at eb of a page with parent separator bounds lo <= key < hi: an
-  ;; interpolation guess within the bounds seeds lb-near (else lb-find); the bounds only steer the first probe.
-  (def lb-bounded ((st !i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+  ;; Lower bound of key over the n entries at eb of a page with parent separator bounds lo <= key < hi, returned
+  ;; directly in a register: an interpolation guess within the bounds seeds lb-near (else find-lb).
+  (def lb-bounded-ix ((st &i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> i64
     (let* ((hint (and (fx>= n 8) (fx<= lo key) (fx< key hi) (fx>= lo -288230376151711744) (fx<= hi 288230376151711744)
                       (fx<= (fx- hi lo) 1125899906842624)))
            (g (if hint (fx/ (fx* (fx- key lo) n) (fx- hi lo)) 0)))
       (if hint (lb-near st eb n key (if (fx>= g n) (fx- n 1) g)) (find-lb st eb n key))))
+
+  ;; Lower bound of key over the n entries at eb of a page with parent separator bounds lo <= key < hi, into r2.
+  (def lb-bounded ((st !i64-vec) (eb i64) (n i64) (key i64) (lo i64) (hi i64)) -> !i64-vec
+    (let ((r (lb-bounded-ix st eb n key lo hi))) (wr st (hx r2) r)))
 
   ;; ---------------------------------------------------------------------------
   ;; Bounded write buffer (db.pager-open-wb): a fixed region at the end of the state
@@ -480,4 +502,11 @@
     (if (fx>= i hi)
       st
       (let ((k (bulk-min keys lv clvl i)))
-        (fill-int-loop (i64-vec-set (i64-vec-set st e k) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi)))))
+        (fill-int-loop (i64-vec-set (i64-vec-set st e k) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi))))
+
+  ;; Initialize an empty APG1 page header of type ty for pid at b (n 0, free-start 64, free-end 4096, no siblings).
+  ;; Only the first 16 words are cleared: every reader and image writer touches just the header and live entry slots.
+  (def page-init ((st !i64-vec) (b i64) (pid i64) (ty i64)) -> !i64-vec
+    (let (((s1 !i64-vec) (zero-range st b 16)))
+      (wr (wr (wr s1 b (fx+ 826757185 (fx* ty 4294967296))) (fx+ b 1) pid) (fx+ b 4)
+          (fx+ 64 (fx* 4096 65536))))))

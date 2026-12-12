@@ -211,7 +211,7 @@ def xae_t18_lenv_tpset(lenv):
 def xae_t18_leaf_test(s: str, val):
     if (al_equal(s, "i64") or al_equal(s, "fixnum")):
         return cons(sym("ok"), ((xae_fix61p(val) if (not f64p(val)) else None) if numberp(val) else None))
-    elif al_equal(s, "int"):
+    elif (al_equal(s, "int") or al_equal(s, "integer")):
         return cons(sym("ok"), (numberp(val) and al_bool((not f64p(val)))))
     elif (al_equal(s, "num") or al_equal(s, "number")):
         return cons(sym("ok"), (numberp(val) or f64p(val)))
@@ -231,7 +231,7 @@ def xae_t18_leaf_test(s: str, val):
         return cons(sym("ok"), (al_bool((val is None)) or pairp(val)))
     elif al_equal(s, "pair"):
         return cons(sym("ok"), pairp(val))
-    elif (al_equal(s, "vec") or al_equal(s, "vector")):
+    elif (al_equal(s, "vec") or al_equal(s, "vector") or al_equal(s, "tuple")):
         return cons(sym("ok"), xae_vecp(val))
     elif al_equal(s, "pvec"):
         return cons(sym("ok"), (pvecp(val) if al_truthy(xae_plain_vec_p(val)) else None))
@@ -350,11 +350,12 @@ def xae_t18_compound_type_test(ty, raw_ty, val, smap, tpset) -> bool:
     n = xae_proper_list_len_loop(args, 0)
     if (n < 0):
         return xae_raise(("Match error: type pattern cannot test " + xae_format_sexp(raw_ty)))
-    elif (al_equal(hs, "quote") and
-        al_num_eq(n, 1) and
-        symbolp(head(args)) and
-        (not (head(args) is None))):
-        return al_eq(val, head(args))
+    elif (al_equal(hs, "quote") and al_num_eq(n, 1)):
+        qv = head(args)
+        if (symbolp(qv) and (not (qv is None)) and (not al_eq(qv, True)) and (al_len(str(qv)) > 0)):
+            return al_eq(val, qv)
+        else:
+            return xae_raise(("Type error: invalid quoted type '" + xae_format_sexp(qv) + ", expected a symbol literal"))
     elif (al_equal(hs, "?") and al_num_eq(n, 1)):
         return (True if (val is None) else xae_t18_type_test_p(head(args), val, smap, tpset))
     elif (al_equal(hs, "or") and (n >= 1)):
@@ -463,11 +464,12 @@ def xae_t18_chk_compound_ty(ty, raw_ty, nom_p, refine_p, rec_chk) -> bool:
     n = xae_proper_list_len_loop(args, 0)
     if (n < 0):
         return xae_raise(("Match error: type pattern cannot test " + xae_format_sexp(raw_ty)))
-    elif (al_equal(hs, "quote") and
-        al_num_eq(n, 1) and
-        symbolp(head(args)) and
-        (not (head(args) is None))):
-        return True
+    elif (al_equal(hs, "quote") and al_num_eq(n, 1)):
+        qv = head(args)
+        if (symbolp(qv) and (not (qv is None)) and (not al_eq(qv, True)) and (al_len(str(qv)) > 0)):
+            return True
+        else:
+            return xae_raise(("Type error: invalid quoted type '" + xae_format_sexp(qv) + ", expected a symbol literal"))
     elif (al_equal(hs, "?") and al_num_eq(n, 1)):
         return rec_chk(head(args))
     elif (al_equal(hs, "or") and (n >= 1)):
@@ -1831,6 +1833,17 @@ def xae_t18b_chk_bi_opaque(h: str, args, env, tpset, ctx) -> bool:
         al_equal(h, "hash") or
         al_equal(h, "vec->list") or
         al_equal(h, "vec-slice") or
+        al_equal(h, "vec-sub") or
+        al_equal(h, "vec-append") or
+        al_equal(h, "vec-take") or
+        al_equal(h, "vec-drop") or
+        al_equal(h, "vec-tail") or
+        al_equal(h, "vec-copy") or
+        al_equal(h, "vec-concat") or
+        al_equal(h, "pvec-ref") or
+        al_equal(h, "pvec-get") or
+        al_equal(h, "pvec-get-or") or
+        al_equal(h, "pvec-len") or
         al_equal(h, "slice") or
         al_equal(h, "sub") or
         al_equal(h, "car") or
@@ -1854,6 +1867,21 @@ def xae_t18b_chk_bi_opaque(h: str, args, env, tpset, ctx) -> bool:
         al_equal(h, "vec-set") or
         al_equal(h, "vec-get-or")):
         return xae_t18b_chk_opaque_args(args, 0, 2, env, tpset, ctx)
+    elif (al_equal(h, "vec-push") or al_equal(h, "pvec-push") or al_equal(h, "pvec-set")):
+        return xae_t18b_chk_opaque_args(args, 0, 1, env, tpset, ctx)
+    elif al_equal(h, "pmap-vec"):
+        if (pairp(args) and pairp(tail(args))):
+            return xae_t18b_chk_opaque_args(tail(args), 0, 1, env, tpset, ctx)
+        else:
+            return True
+    elif al_equal(h, "pfold"):
+        if (pairp(args) and
+            pairp(tail(args)) and
+            pairp(tail(tail(args))) and
+            pairp(tail(tail(tail(args))))):
+            return xae_t18b_chk_opaque_args(tail(tail(tail(args))), 0, 1, env, tpset, ctx)
+        else:
+            return True
     elif al_equal(h, "map"):
         return xae_t18b_chk_opaque_keys(args, env, tpset, ctx)
     else:

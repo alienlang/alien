@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 231 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1498,15 +1498,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
   );
   const auto vl_p = al_and(
-    (!al_truthy(al_at_c<11>(cx))),
+    al_equal(op, "l.load"),
     [&]() -> AlVal {
       return al_and(
-        al_equal(op, "l.load"),
+        al_equal(dty, "i64"),
         [&]() -> AlVal {
           return al_and(
-            al_equal(dty, "i64"),
+            xa_air_opt_licm_vec_len_args_p(args, al_at_c<3>(cx)),
             [&]() -> AlVal {
-              return xa_air_opt_licm_vec_len_args_p(args, al_at_c<3>(cx));
+              return ((!al_truthy(al_at_c<11>(cx))) ||
+                ((xa_list_len(args) == int64_t{3}) &&
+                  al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i")) &&
+                  al_equal(xa_air_v_op_arg1(al_nth(int64_t{2}, args)), int64_t{6})));
             }
           );
         }
@@ -3032,15 +3035,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// The moved list without its optional instructions and every later instruction reading a dropped value.
+/// The moved list without optional instructions (retaining immutable `(kind string)` length loads) and their dependents.
 [[nodiscard]] AlVal xa_air_opt_licm_drop_opt(auto us, auto opt, auto dropped, auto acc) {
   if (al_is_null(us)) {
     return al_reverse(acc);
   } else {
     const auto ins = al_head(us);
     const auto dn = al_nth(int64_t{0}, al_head(xa_air_inst_dsts(ins)));
+    const auto slen_p = al_and(
+      al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), "l.load"),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          const auto as = xa_air_inst_args(ins);
+          return ((xa_list_len(as) == int64_t{3}) &&
+            al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, as)), al_sym("imm-i")) &&
+            al_equal(xa_air_v_op_arg1(al_nth(int64_t{2}, as)), int64_t{6}));
+        }();
+      }
+    );
     const auto drop = al_or(
-      al_has(opt, dn),
+      (al_has(opt, dn) && (!al_truthy(slen_p))),
       [&]() -> AlVal {
         return xa_air_opt_licm_uses_dropped_p(ins, dropped);
       }
@@ -3054,52 +3068,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `us` contains at most 2 optional `dconst` LUTs (prevents spilling all 5 callee-saved root regs in GC loops
-/// like 4-table decoders while keeping 1-2 LUT loops like Base64 encode & pair-find hoisted).
-// local
-[[nodiscard]] int64_t xa_air_opt_licm_cnt_opt_dconst(auto us, auto opt, int64_t acc) {
-  if (al_is_null(us)) {
-    return acc;
-  } else {
-    const auto ins = al_head(us);
-    const auto ds = xa_air_inst_dsts(ins);
-    const auto dn = al_if(al_is_pair(ds), [&]() { return al_nth(int64_t{0}, al_head(ds)); }, [&]() { return nullptr; });
-    return xa_air_opt_licm_cnt_opt_dconst(
-      al_tail(us),
-      opt,
-      al_if(((!al_is_null(dn)) && al_has(opt, dn) && al_truthy(xa_air_opt_licm_dconst_p(ins))), [&]() { return al_fx_add(acc, int64_t{1}); }, [&]() { return acc; })
-    );
-  }
-}
-
-/// Drop optional `dconst` instructions from `us` when a safepoint-bearing loop has > 2 optional LUTs.
-// local
-[[nodiscard]] AlVal xa_air_opt_licm_drop_opt_dconst(auto us, auto opt, auto dropped, auto acc) {
-  if (al_is_null(us)) {
-    return al_reverse(acc);
-  } else {
-    const auto ins = al_head(us);
-    const auto dn = al_nth(int64_t{0}, al_head(xa_air_inst_dsts(ins)));
-    const auto drop = al_or(
-      al_and(al_has(opt, dn), [&]() -> AlVal { return xa_air_opt_licm_dconst_p(ins); }),
-      [&]() -> AlVal {
-        return xa_air_opt_licm_uses_dropped_p(ins, dropped);
-      }
-    );
-    return xa_air_opt_licm_drop_opt_dconst(
-      al_tail(us),
-      opt,
-      al_if(al_truthy(drop), [&]() { return al_put(dropped, dn, true); }, [&]() { return dropped; }),
-      al_if(al_truthy(drop), [&]() { return acc; }, [&]() { return al_cons(ins, acc); })
-    );
-  }
-}
-
 /// Measuring half of xa-air-opt-licm-budget for a small loop.
 [[nodiscard]] AlVal xa_air_opt_licm_budget_measure(auto us, auto groups, auto subst, auto opt, auto bids, auto bm, auto cx) {
   const auto us0 = [&]() -> AlVal {
     if (al_truthy(al_at_c<5>(cx)) &&
-      (xa_air_opt_licm_cnt_opt_dconst(us, opt, int64_t{0}) > int64_t{2})) {
+      (xa_air_opt_licm_cnt_opt_dconst(us, opt, AlMap{}) > int64_t{2})) {
       return xa_air_opt_licm_drop_opt_dconst(us, opt, AlMap{}, nullptr);
     } else {
       return us;

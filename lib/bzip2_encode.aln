@@ -88,72 +88,62 @@
                  ((m1 !u8-vec) (move-u8 mtf rank b)))
             (mtf-symbols s (fx+ p 1) slen (fx+ j 1) 0 b eob m1 (i32-vec-set s1 j (fx+ rank 1))))))))
 
-  ;; Register-carried hot Huffman code writer for one <= 50-symbol window (zero division, 32-bit big-endian flushes).
-  (def- write-group ((bp BlockPlan) (syms i32-vec) (i i64) (wend i64) (end i64) (base i64)
-                     (lens i32-vec) (codes i32-vec) (sel str) (alpha i64) (sp i64)
-                     (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= i wend)
-      (write-data bp syms wend end sel lens codes alpha sp bb bc olen cap dst)
-      (let* ((j (fx+ base (i32-vec-ref syms i)))
-             (w (i32-vec-ref lens j))
-             (bb1 (fxor (fxshl bb w) (i32-vec-ref codes j)))
-             (bc1 (fx+ bc w)))
-        (cond
-          ((fx< bc1 32)
-           (write-group bp syms (fx+ i 1) wend end base lens codes sel alpha sp bb1 bc1 olen cap dst))
-          ((fx> (fx+ olen 4) cap) (res/Err "bzip2: output exceeds limit"))
-          (t
-           (let* ((sh (fx- bc1 32)) (word (fxand (fxshr bb1 sh) 4294967295))
-                  (nb (if (fx= sh 0) 0 (fxand bb1 (fx- (fxshl 1 sh) 1)))))
-             (write-group bp syms (fx+ i 1) wend end base lens codes sel alpha sp nb sh (fx+ olen 4) cap
-                          (strbuf-push-u32! dst (bswap32 word)))))))))
-
-  ;; Dispatches successive 50-symbol windows to their selected Huffman tables, then advances to the next block.
-  (def- write-data ((bp BlockPlan) (syms i32-vec) (i i64) (end i64) (sel str) (lens i32-vec) (codes i32-vec)
-                    (alpha i64) (sp i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= i end)
-      (encode-blocks (blockplan-src bp) (blockplan-next-p bp) (blockplan-span bp) (blockplan-crc bp)
-                     (blockplan-tab bp) bb bc olen cap dst)
-      (let ((q (b/min-size (fx+ i 50) end)) (base (fx* alpha (byte sel sp))))
-        (write-group bp syms i q end base lens codes sel alpha (fx+ sp 1) bb bc olen cap dst))))
-
-  ;; Encodes one code-length delta step, then continues along the current table's lengths.
-  (def- write-delta ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64)
-                     (now i64) (next i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+  ;; Direct self-tail-recursive Huffman data writer across all 50-symbol windows (O(1) stack on Wasm32).
+  (def- write-data ((bp BlockPlan) (syms i32-vec) (i i64) (wend i64) (end i64) (base i64)
+                    (lens i32-vec) (codes i32-vec) (sel str) (alpha i64) (sp i64)
+                    (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
     (cond
-      ((fx= now next)
-       (with-bits bb bc olen cap dst 0 1 b1 c1 o1 d1
-         (write-lens bp lens (fx+ i 1) tend total alpha next b1 c1 o1 cap d1)))
-      ((fx< now next)
-       (with-bits bb bc olen cap dst 2 2 b1 c1 o1 d1
-         (write-delta bp lens i tend total alpha (fx+ now 1) next b1 c1 o1 cap d1)))
+      ((fx= i end)
+       (encode-blocks (blockplan-src bp) (blockplan-next-p bp) (blockplan-span bp) (blockplan-crc bp)
+                      (blockplan-tab bp) bb bc olen cap dst))
+      ((fx= i wend)
+       (let ((q (b/min-size (fx+ i 50) end)) (nbase (fx* alpha (byte sel sp))))
+         (write-data bp syms i q end nbase lens codes sel alpha (fx+ sp 1) bb bc olen cap dst)))
       (t
-       (with-bits bb bc olen cap dst 3 2 b1 c1 o1 d1
-         (write-delta bp lens i tend total alpha (fx- now 1) next b1 c1 o1 cap d1)))))
+       (let* ((j (fx+ base (i32-vec-ref syms i)))
+              (w (i32-vec-ref lens j))
+              (bb1 (fxor (fxshl bb w) (i32-vec-ref codes j)))
+              (bc1 (fx+ bc w)))
+         (cond
+           ((fx< bc1 32)
+            (write-data bp syms (fx+ i 1) wend end base lens codes sel alpha sp bb1 bc1 olen cap dst))
+           ((fx> (fx+ olen 4) cap) (res/Err "bzip2: output exceeds limit"))
+           (t
+            (let* ((sh (fx- bc1 32)) (word (fxand (fxshr bb1 sh) 4294967295))
+                   (nb (if (fx= sh 0) 0 (fxand bb1 (fx- (fxshl 1 sh) 1)))))
+              (write-data bp syms (fx+ i 1) wend end base lens codes sel alpha sp nb sh (fx+ olen 4) cap
+                          (strbuf-push-u32! dst (bswap32 word))))))))))
 
-  ;; Writes a group's alpha code lengths relative to its starting length, then moves to the next table.
-  (def- write-lens ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64)
-                    (now i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= i tend)
-      (write-tables bp lens tend total alpha bb bc olen cap dst)
-      (write-delta bp lens i tend total alpha now (i32-vec-ref lens i) bb bc olen cap dst)))
-
-  ;; Writes all Huffman length tables in selector order, then enters the hot data-symbol loop.
-  (def- write-tables ((bp BlockPlan) (lens i32-vec) (i i64) (total i64) (alpha i64)
+  ;; Direct self-tail-recursive Huffman length-table delta writer across all groups (O(1) stack on Wasm32).
+  (def- write-tables ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64) (now i64)
                       (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= i total)
-      (write-data bp (blockplan-syms bp) 1 (fx+ (blockplan-nsyms bp) 1) (blockplan-sel bp)
-                  lens (blockplan-codes bp) alpha 0 bb bc olen cap dst)
-      (let ((now (i32-vec-ref lens i)))
-        (with-bits bb bc olen cap dst now 5 b1 c1 o1 d1
-          (write-lens bp lens i (fx+ i alpha) total alpha now b1 c1 o1 cap d1)))))
+    (cond
+      ((fx= i total)
+       (write-data bp (blockplan-syms bp) 1 1 (fx+ (blockplan-nsyms bp) 1) 0
+                   lens (blockplan-codes bp) (blockplan-sel bp) alpha 0 bb bc olen cap dst))
+      ((fx= i tend)
+       (let ((start (i32-vec-ref lens i)))
+         (with-bits bb bc olen cap dst start 5 b1 c1 o1 d1
+           (write-tables bp lens i (fx+ i alpha) total alpha start b1 c1 o1 cap d1))))
+      (t
+       (let ((next (i32-vec-ref lens i)))
+         (cond
+           ((fx= now next)
+            (with-bits bb bc olen cap dst 0 1 b1 c1 o1 d1
+              (write-tables bp lens (fx+ i 1) tend total alpha next b1 c1 o1 cap d1)))
+           ((fx< now next)
+            (with-bits bb bc olen cap dst 2 2 b1 c1 o1 d1
+              (write-tables bp lens i tend total alpha (fx+ now 1) b1 c1 o1 cap d1)))
+           (t
+            (with-bits bb bc olen cap dst 3 2 b1 c1 o1 d1
+              (write-tables bp lens i tend total alpha (fx- now 1) b1 c1 o1 cap d1))))))))
 
   ;; Serializes unary selector MTF ranks, then writes the Huffman length tables.
   (def- write-selectors ((bp BlockPlan) (sel str) (p i64) (mtf !u8-vec)
                          (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
     (if (fx= p (len sel))
       (let ((alpha (blockplan-alpha bp)))
-        (write-tables bp (blockplan-lens bp) 0 (fx* (blockplan-groups bp) alpha) alpha bb bc olen cap dst))
+        (write-tables bp (blockplan-lens bp) 0 0 (fx* (blockplan-groups bp) alpha) alpha 0 bb bc olen cap dst))
       (let* ((s (byte sel p)) (rank (u8-vec-find mtf s 0))
              ((m1 !u8-vec) (if (fx= rank 0) mtf (move-u8 mtf rank s))))
         (with-bits bb bc olen cap dst (fx- (fxshl 1 (fx+ rank 1)) 2) (fx+ rank 1) b1 c1 o1 d1

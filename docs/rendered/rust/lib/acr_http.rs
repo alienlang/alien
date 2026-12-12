@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 110 fns, 7 structs | 89 effectful]
+// [Alien pure view (rust) | 111 fns, 7 structs | 90 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -191,11 +191,11 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn write_http_wire(fd: i64, wire: String, timeout_ms: i64) -> bool {
-        let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, wire, timeout_ms);
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, wire, timeout_ms);
+        if (__xar_t18_tmp697).is_none() {
             None
         } else {
-            let nw = __xar_t18_tmp693;
+            let nw = __xar_t18_tmp697;
             (nw == wire.len())
         }
     }
@@ -211,14 +211,14 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn write_http_response(fd: i64, resp: HttpResp, keep_alive: bool, timeout_ms: i64, head_p: bool) -> bool {
-        let __xar_t18_tmp693 = resp;
+        let __xar_t18_tmp697 = resp;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":status")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":headers")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":body"))))) {
-            let status = ((__xar_t18_tmp693).get(&(sym(":status"))).cloned()).expect("record key present");
-            let hdrs = ((__xar_t18_tmp693).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let body = ((__xar_t18_tmp693).get(&(sym(":body"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp697).contains_key(&(sym(":status")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":headers")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":body"))))) {
+            let status = ((__xar_t18_tmp697).get(&(sym(":status"))).cloned()).expect("record key present");
+            let hdrs = ((__xar_t18_tmp697).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let body = ((__xar_t18_tmp697).get(&(sym(":body"))).cloned()).expect("record key present");
             write_http_response_parts(fd, status, hdrs, body, keep_alive, timeout_ms, head_p)
         } else {
             panic!("{}", "Match failure");
@@ -237,14 +237,14 @@ pub mod acr_http {
     // local
     // !caps: !io
     fn tls_write_http_response(conn: tls::Tlsconnection, resp: HttpResp, keep_alive: bool, head_p: bool) -> Option<tls::Tlsconnection> {
-        let __xar_t18_tmp693 = resp;
+        let __xar_t18_tmp697 = resp;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":status")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":headers")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":body"))))) {
-            let status = ((__xar_t18_tmp693).get(&(sym(":status"))).cloned()).expect("record key present");
-            let hdrs = ((__xar_t18_tmp693).get(&(sym(":headers"))).cloned()).expect("record key present");
-            let body = ((__xar_t18_tmp693).get(&(sym(":body"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp697).contains_key(&(sym(":status")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":headers")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":body"))))) {
+            let status = ((__xar_t18_tmp697).get(&(sym(":status"))).cloned()).expect("record key present");
+            let hdrs = ((__xar_t18_tmp697).get(&(sym(":headers"))).cloned()).expect("record key present");
+            let body = ((__xar_t18_tmp697).get(&(sym(":body"))).cloned()).expect("record key present");
             tls_write_http_response_parts(conn, status, hdrs, body, keep_alive, head_p)
         } else {
             panic!("{}", "Match failure");
@@ -495,16 +495,16 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn tls_gate_call(st: HttpStreamHandle, wire: String, finish: bool) -> bool {
-        let __xar_t18_tmp693 = st;
+        let __xar_t18_tmp697 = st;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":tls-gate")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":tls-sid")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":tls-fd")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms"))))) {
-            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
-            let sid = ((__xar_t18_tmp693).get(&(sym(":tls-sid"))).cloned()).expect("record key present");
-            let raw_fd = ((__xar_t18_tmp693).get(&(sym(":tls-fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp697).contains_key(&(sym(":tls-gate")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":tls-sid")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":tls-fd")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":timeout-ms"))))) {
+            let gate = ((__xar_t18_tmp697).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
+            let sid = ((__xar_t18_tmp697).get(&(sym(":tls-sid"))).cloned()).expect("record key present");
+            let raw_fd = ((__xar_t18_tmp697).get(&(sym(":tls-fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp697).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
             let me: Pid<TlsGateAns> = self_();
             let nonce = sys_time_ns();
             let res = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (if (tmo > 0) { tmo } else { 15000 }), raw_fd);
@@ -522,18 +522,18 @@ pub mod acr_http {
     /// connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
     // !caps: (!io !actors)
     pub fn acr_http_stream_start<K, U>(rq: HttpStreamReq, status0: i64, headers: Option<HashMap<K, U>>) -> HttpStreamHandle {
-        let __xar_t18_tmp693 = rq;
+        let __xar_t18_tmp697 = rq;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":method")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":version")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms"))))) {
-            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
-            let version = ((__xar_t18_tmp693).get(&(sym(":version"))).cloned()).expect("record key present");
-            let req_ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
+            ((__xar_t18_tmp697).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":method")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":version")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":keep-alive")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":write-timeout-ms"))))) {
+            let fd = ((__xar_t18_tmp697).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let method = ((__xar_t18_tmp697).get(&(sym(":method"))).cloned()).expect("record key present");
+            let version = ((__xar_t18_tmp697).get(&(sym(":version"))).cloned()).expect("record key present");
+            let req_ka = ((__xar_t18_tmp697).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp697).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
             let status = valid_http_status(status0);
             let no_body = al_or(status_no_body_p(status), || (method == "HEAD"));
             let raw = ((!al_truthy(&(no_body))) && (version == "HTTP/1.0"));
@@ -545,16 +545,16 @@ pub mod acr_http {
                 None
             };
             let wire = stream_head_wire(status, hdrs, no_body, raw, ka_eff);
-            let __xar_t18_tmp693_2 = rq;
+            let __xar_t18_tmp697_2 = rq;
             if (true &&
-                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-conn")))) &&
-                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-owner")))) &&
-                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-gate")))) &&
-                ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-epoch"))))) {
-                let tls_conn = ((__xar_t18_tmp693_2).get(&(sym(":tls-conn"))).cloned()).expect("record key present");
-                let owner = ((__xar_t18_tmp693_2).get(&(sym(":tls-owner"))).cloned()).expect("record key present");
-                let gate = ((__xar_t18_tmp693_2).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
-                let epoch = ((__xar_t18_tmp693_2).get(&(sym(":tls-epoch"))).cloned()).expect("record key present");
+                ((__xar_t18_tmp697_2).contains_key(&(sym(":tls-conn")))) &&
+                ((__xar_t18_tmp697_2).contains_key(&(sym(":tls-owner")))) &&
+                ((__xar_t18_tmp697_2).contains_key(&(sym(":tls-gate")))) &&
+                ((__xar_t18_tmp697_2).contains_key(&(sym(":tls-epoch"))))) {
+                let tls_conn = ((__xar_t18_tmp697_2).get(&(sym(":tls-conn"))).cloned()).expect("record key present");
+                let owner = ((__xar_t18_tmp697_2).get(&(sym(":tls-owner"))).cloned()).expect("record key present");
+                let gate = ((__xar_t18_tmp697_2).get(&(sym(":tls-gate"))).cloned()).expect("record key present");
+                let epoch = ((__xar_t18_tmp697_2).get(&(sym(":tls-epoch"))).cloned()).expect("record key present");
                 let me: Pid<TlsGateAns> = self_();
                 if (me == owner) {
                     let raw_fd = tls_conn_fd(tls_conn);
@@ -582,7 +582,7 @@ pub mod acr_http {
                         (sym(":raw"), None)
                     ])
                 }
-            } else if (true && ((__xar_t18_tmp693_2).contains_key(&(sym(":tls-conn"))))) {
+            } else if (true && ((__xar_t18_tmp697_2).contains_key(&(sym(":tls-conn"))))) {
                 HashMap::from([
                     (sym(":fd"), fd),
                     (sym(":keep-alive"), None),
@@ -593,11 +593,11 @@ pub mod acr_http {
                 ])
             } else {
                 let ok = {
-                    let __xar_t18_tmp693_3 = net::acr_tcp_write_opt(fd, wire, tmo);
-                    if (__xar_t18_tmp693_3).is_none() {
+                    let __xar_t18_tmp697_3 = net::acr_tcp_write_opt(fd, wire, tmo);
+                    if (__xar_t18_tmp697_3).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp693_3;
+                        let nw = __xar_t18_tmp697_3;
                         (nw == wire.len())
                     }
                 };
@@ -619,32 +619,32 @@ pub mod acr_http {
     /// handle st (HTTP or HTTPS), returning t on success.
     // !caps: (!io !actors)
     pub fn acr_http_stream_chunk(st: HttpStreamHandle, data: String) -> bool {
-        let __xar_t18_tmp693 = st;
+        let __xar_t18_tmp697 = st;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":ok")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":no-body")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":raw"))))) {
-            let ok = ((__xar_t18_tmp693).get(&(sym(":ok"))).cloned()).expect("record key present");
-            let no_body = ((__xar_t18_tmp693).get(&(sym(":no-body"))).cloned()).expect("record key present");
-            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
-            let raw = ((__xar_t18_tmp693).get(&(sym(":raw"))).cloned()).expect("record key present");
-            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned());
+            ((__xar_t18_tmp697).contains_key(&(sym(":ok")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":no-body")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":timeout-ms")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":raw"))))) {
+            let ok = ((__xar_t18_tmp697).get(&(sym(":ok"))).cloned()).expect("record key present");
+            let no_body = ((__xar_t18_tmp697).get(&(sym(":no-body"))).cloned()).expect("record key present");
+            let fd = ((__xar_t18_tmp697).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp697).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            let raw = ((__xar_t18_tmp697).get(&(sym(":raw"))).cloned()).expect("record key present");
+            let gate = ((__xar_t18_tmp697).get(&(sym(":tls-gate"))).cloned());
             if (!al_truthy(&(ok))) {
                 None
             } else if (al_truthy(&(no_body)) || (data.len() == 0)) {
                 true
             } else {
                 let frame = (if al_truthy(&(raw)) { data } else { concat(int_to_hex(data.len()), "\r\n", data, "\r\n") });
-                let __xar_t18_tmp693_2 = gate;
-                if (__xar_t18_tmp693_2).is_none() {
-                    let __xar_t18_tmp693_3 = net::acr_tcp_write_opt(fd, frame, tmo);
-                    if (__xar_t18_tmp693_3).is_none() {
+                let __xar_t18_tmp697_2 = gate;
+                if (__xar_t18_tmp697_2).is_none() {
+                    let __xar_t18_tmp697_3 = net::acr_tcp_write_opt(fd, frame, tmo);
+                    if (__xar_t18_tmp697_3).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp693_3;
+                        let nw = __xar_t18_tmp697_3;
                         (nw == frame.len())
                     }
                 } else {
@@ -660,21 +660,21 @@ pub mod acr_http {
     /// returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
     // !caps: (!io !actors)
     pub fn acr_http_stream_end(st: HttpStreamHandle) -> HttpStreamDone {
-        let __xar_t18_tmp693 = st;
+        let __xar_t18_tmp697 = st;
         if (true &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":ok")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":no-body")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":raw")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
-            ((__xar_t18_tmp693).contains_key(&(sym(":timeout-ms"))))) {
-            let ok = ((__xar_t18_tmp693).get(&(sym(":ok"))).cloned()).expect("record key present");
-            let ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-            let no_body = ((__xar_t18_tmp693).get(&(sym(":no-body"))).cloned()).expect("record key present");
-            let raw = ((__xar_t18_tmp693).get(&(sym(":raw"))).cloned()).expect("record key present");
-            let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
-            let tmo = ((__xar_t18_tmp693).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
-            let gate = ((__xar_t18_tmp693).get(&(sym(":tls-gate"))).cloned());
+            ((__xar_t18_tmp697).contains_key(&(sym(":ok")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":keep-alive")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":no-body")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":raw")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":fd")))) &&
+            ((__xar_t18_tmp697).contains_key(&(sym(":timeout-ms"))))) {
+            let ok = ((__xar_t18_tmp697).get(&(sym(":ok"))).cloned()).expect("record key present");
+            let ka = ((__xar_t18_tmp697).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+            let no_body = ((__xar_t18_tmp697).get(&(sym(":no-body"))).cloned()).expect("record key present");
+            let raw = ((__xar_t18_tmp697).get(&(sym(":raw"))).cloned()).expect("record key present");
+            let fd = ((__xar_t18_tmp697).get(&(sym(":fd"))).cloned()).expect("record key present");
+            let tmo = ((__xar_t18_tmp697).get(&(sym(":timeout-ms"))).cloned()).expect("record key present");
+            let gate = ((__xar_t18_tmp697).get(&(sym(":tls-gate"))).cloned());
             if (!al_truthy(&(ok))) {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
             } else if (!gate.is_none()) {
@@ -688,11 +688,11 @@ pub mod acr_http {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), ka), (sym(":ok"), true)])
             } else {
                 let wrote_ok = {
-                    let __xar_t18_tmp693_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
-                    if (__xar_t18_tmp693_2).is_none() {
+                    let __xar_t18_tmp697_2 = net::acr_tcp_write_opt(fd, "0\r\n\r\n", tmo);
+                    if (__xar_t18_tmp697_2).is_none() {
                         None
                     } else {
-                        let nw = __xar_t18_tmp693_2;
+                        let nw = __xar_t18_tmp697_2;
                         (nw == 5)
                     }
                 };
@@ -761,11 +761,11 @@ pub mod acr_http {
         if ((body_cnt + wire.len()) > 1152921504606846975) {
             acr_http_text(500, "Internal Server Error")
         } else {
-            let __xar_t18_tmp693 = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = net::acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo);
+            if (__xar_t18_tmp697).is_none() {
                 HashMap::from([(sym(":streamed"), true), (sym(":keep-alive"), None), (sym(":ok"), None)])
             } else {
-                let nw = __xar_t18_tmp693;
+                let nw = __xar_t18_tmp697;
                 if (nw < 0) {
                     acr_http_text(404, "Not Found")
                 } else {
@@ -798,26 +798,26 @@ pub mod acr_http {
         } else if (head(st) > 1152921504606846975) {
             acr_http_text(500, "Internal Server Error")
         } else {
-            let __xar_t18_tmp693 = rq;
-            if (true && ((__xar_t18_tmp693).contains_key(&(sym(":tls-conn"))))) {
+            let __xar_t18_tmp697 = rq;
+            if (true && ((__xar_t18_tmp697).contains_key(&(sym(":tls-conn"))))) {
                 send_file_read_fallback(status, hdrs, closes, path)
             } else if (true &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":fd")))) &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":method"))))) {
-                let __xar_t18_tmp694 = if ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) {
-                    ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present")
+                ((__xar_t18_tmp697).contains_key(&(sym(":fd")))) &&
+                ((__xar_t18_tmp697).contains_key(&(sym(":method"))))) {
+                let __xar_t18_tmp698 = if ((__xar_t18_tmp697).contains_key(&(sym(":keep-alive")))) {
+                    ((__xar_t18_tmp697).get(&(sym(":keep-alive"))).cloned()).expect("record key present")
                 } else {
                     None
                 };
-                let __xar_t18_tmp695 = if ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms")))) {
-                    ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp699 = if ((__xar_t18_tmp697).contains_key(&(sym(":write-timeout-ms")))) {
+                    ((__xar_t18_tmp697).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
                 } else {
                     15000
                 };
-                let fd = ((__xar_t18_tmp693).get(&(sym(":fd"))).cloned()).expect("record key present");
-                let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
-                let req_ka = __xar_t18_tmp694;
-                let tmo = __xar_t18_tmp695;
+                let fd = ((__xar_t18_tmp697).get(&(sym(":fd"))).cloned()).expect("record key present");
+                let method = ((__xar_t18_tmp697).get(&(sym(":method"))).cloned()).expect("record key present");
+                let req_ka = __xar_t18_tmp698;
+                let tmo = __xar_t18_tmp699;
                 send_file_zero_copy(fd, method, req_ka, tmo, status, hdrs, closes, path, head(st))
             } else {
                 send_file_read_fallback(status, hdrs, closes, path)
@@ -874,11 +874,11 @@ pub mod acr_http {
                 index_routes(tail(routes), al_wrap((rank + 1)), exact, cons(rank, dynamic))
             } else {
                 let paths = {
-                    let __xar_t18_tmp693 = exact.get(method);
-                    if (__xar_t18_tmp693).is_none() {
+                    let __xar_t18_tmp697 = exact.get(method);
+                    if (__xar_t18_tmp697).is_none() {
                         HashMap::new()
                     } else {
-                        let old = __xar_t18_tmp693;
+                        let old = __xar_t18_tmp697;
                         old
                     }
                 };
@@ -948,18 +948,18 @@ pub mod acr_http {
             let dynamic = tail(table);
             let entries: Vec<Route> = apply(vec, routes);
             (|req: RouteReq| {
-                let __xar_t18_tmp693 = req;
-                if (mapp(__xar_t18_tmp693) &&
-                    ((__xar_t18_tmp693).contains_key(&(sym(":method")))) &&
-                    ((__xar_t18_tmp693).contains_key(&(sym(":path"))))) {
-                    let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
-                    let path = ((__xar_t18_tmp693).get(&(sym(":path"))).cloned()).expect("record key present");
+                let __xar_t18_tmp697 = req;
+                if (mapp(__xar_t18_tmp697) &&
+                    ((__xar_t18_tmp697).contains_key(&(sym(":method")))) &&
+                    ((__xar_t18_tmp697).contains_key(&(sym(":path"))))) {
+                    let method = ((__xar_t18_tmp697).get(&(sym(":method"))).cloned()).expect("record key present");
+                    let path = ((__xar_t18_tmp697).get(&(sym(":path"))).cloned()).expect("record key present");
                     let hit = {
-                        let __xar_t18_tmp693_2 = exact.get(method);
-                        if (__xar_t18_tmp693_2).is_none() {
+                        let __xar_t18_tmp697_2 = exact.get(method);
+                        if (__xar_t18_tmp697_2).is_none() {
                             None
                         } else {
-                            let by_path = __xar_t18_tmp693_2;
+                            let by_path = __xar_t18_tmp697_2;
                             by_path.get(path)
                         }
                     };
@@ -1308,11 +1308,11 @@ pub mod acr_http {
     fn serve_keep_alive<V, Q>(fd: i64, handler: impl Fn(Q) -> HashMap<Symbol, V>, req: Q, head_p: bool, wr_tmo: i64, cache: WireCache) -> Option<WireCache> {
         let resp = handler(req);
         if (al_eq(resp, al_at(cache, 7)) && (!resp.is_none()) && al_eq(head_p, al_at(cache, 5))) {
-            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
+            if (__xar_t18_tmp697).is_none() {
                 None
             } else {
-                let nw = __xar_t18_tmp693;
+                let nw = __xar_t18_tmp697;
                 if (nw == al_at(cache, 4)) {
                     cache
                 } else {
@@ -1339,11 +1339,11 @@ pub mod acr_http {
             al_eq(body0, al_at(cache, 1)) &&
             al_eq(ct, al_at(cache, 2)) &&
             al_eq(head_p, al_at(cache, 5))) {
-            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, al_at(cache, 3), wr_tmo);
+            if (__xar_t18_tmp697).is_none() {
                 None
             } else {
-                let nw = __xar_t18_tmp693;
+                let nw = __xar_t18_tmp697;
                 if (nw == al_at(cache, 4)) {
                     cache
                 } else {
@@ -1424,11 +1424,11 @@ pub mod acr_http {
         let wel = al_wrap((wlen - suflen));
         let wtail7 = (if (wel >= 7) { bytes_u56_at(nwire, al_wrap((wel - 7))) } else { -1 });
         if ((!cresp.is_none()) && al_eq(resp, cresp)) {
-            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+            if (__xar_t18_tmp697).is_none() {
                 sym("done")
             } else {
-                let nw = __xar_t18_tmp693;
+                let nw = __xar_t18_tmp697;
                 if (nw == cwlen) {
                     conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                 } else {
@@ -1436,11 +1436,11 @@ pub mod acr_http {
                 }
             }
         } else {
-            let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+            if (__xar_t18_tmp697).is_none() {
                 sym("done")
             } else {
-                let nc = __xar_t18_tmp693;
+                let nc = __xar_t18_tmp697;
                 conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), nwire, wlen, wtail7, nreq, nhdrs, al_at(memo, 0), al_at(memo, 1), al_at(memo, 2), suflen, al_at(memo, 4), head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
             }
         }
@@ -1529,11 +1529,11 @@ pub mod acr_http {
                 if al_truthy(&(same_val)) {
                     let resp = handler((if (0 == 1) { sym("req") } else { req }));
                     if ((!cresp.is_none()) && al_eq(resp, cresp)) {
-                        let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
-                        if (__xar_t18_tmp693).is_none() {
+                        let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                        if (__xar_t18_tmp697).is_none() {
                             sym("done")
                         } else {
-                            let nw = __xar_t18_tmp693;
+                            let nw = __xar_t18_tmp697;
                             if (nw == cwlen) {
                                 conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                             } else {
@@ -1541,11 +1541,11 @@ pub mod acr_http {
                             }
                         }
                     } else {
-                        let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-                        if (__xar_t18_tmp693).is_none() {
+                        let __xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                        if (__xar_t18_tmp697).is_none() {
                             sym("done")
                         } else {
-                            let nc = __xar_t18_tmp693;
+                            let nc = __xar_t18_tmp697;
                             conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
                         }
                     }
@@ -1568,11 +1568,11 @@ pub mod acr_http {
                         let nreq = map_put(req, sym(":headers"), (if (0 == 1) { req.get(sym(":headers")) } else { nhdrs }));
                         let resp = handler((if (0 == 1) { sym("req") } else { nreq }));
                         if ((!cresp.is_none()) && al_eq(resp, cresp)) {
-                            let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
-                            if (__xar_t18_tmp693).is_none() {
+                            let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                            if (__xar_t18_tmp697).is_none() {
                                 sym("done")
                             } else {
-                                let nw = __xar_t18_tmp693;
+                                let nw = __xar_t18_tmp697;
                                 if (nw == cwlen) {
                                     conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                                 } else {
@@ -1580,11 +1580,11 @@ pub mod acr_http {
                                 }
                             }
                         } else {
-                            let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-                            if (__xar_t18_tmp693).is_none() {
+                            let __xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                            if (__xar_t18_tmp697).is_none() {
                                 sym("done")
                             } else {
-                                let nc = __xar_t18_tmp693;
+                                let nc = __xar_t18_tmp697;
                                 conn_serve_memo(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, wtail7, req, hdrs, pre, suf, vlo0, suflen, key, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
                             }
                         }
@@ -1618,11 +1618,11 @@ pub mod acr_http {
             } else {
                 let resp = handler((if (0 == 1) { sym("req") } else { req }));
                 if ((!cresp.is_none()) && al_eq(resp, cresp)) {
-                    let __xar_t18_tmp693 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
-                    if (__xar_t18_tmp693).is_none() {
+                    let __xar_t18_tmp697 = __acr_rt_tcp_write(fd, cwire, wr_tmo);
+                    if (__xar_t18_tmp697).is_none() {
                         sym("done")
                     } else {
-                        let nw = __xar_t18_tmp693;
+                        let nw = __xar_t18_tmp697;
                         if (nw == cwlen) {
                             conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, cache, cwire, cwlen, cresp)
                         } else {
@@ -1630,11 +1630,11 @@ pub mod acr_http {
                         }
                     }
                 } else {
-                    let __xar_t18_tmp693 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
-                    if (__xar_t18_tmp693).is_none() {
+                    let __xar_t18_tmp697 = serve_keep_alive_miss(fd, resp, head_p, wr_tmo, cache);
+                    if (__xar_t18_tmp697).is_none() {
                         sym("done")
                     } else {
-                        let nc = __xar_t18_tmp693;
+                        let nc = __xar_t18_tmp697;
                         conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, wlen, req, hdrs, head_p, want, rd_tmo, wr_tmo, nc, al_at(nc, 3), al_at(nc, 4), (if al_eq(head_p, al_at(nc, 5)) { al_at(nc, 7) } else { None }))
                     }
                 }
@@ -1650,16 +1650,16 @@ pub mod acr_http {
         if (rem_reqs <= 0) {
             sym("max-requests")
         } else {
-            let __xar_t18_tmp693 = cfg;
-            if (mapp(__xar_t18_tmp693) &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":read-timeout-ms")))) &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":write-timeout-ms")))) &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":max-header-bytes")))) &&
-                ((__xar_t18_tmp693).contains_key(&(sym(":max-body-bytes"))))) {
-                let rd_tmo = ((__xar_t18_tmp693).get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present");
-                let wr_tmo = ((__xar_t18_tmp693).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
-                let max_hdr = ((__xar_t18_tmp693).get(&(sym(":max-header-bytes"))).cloned()).expect("record key present");
-                let max_body = ((__xar_t18_tmp693).get(&(sym(":max-body-bytes"))).cloned()).expect("record key present");
+            let __xar_t18_tmp697 = cfg;
+            if (mapp(__xar_t18_tmp697) &&
+                ((__xar_t18_tmp697).contains_key(&(sym(":read-timeout-ms")))) &&
+                ((__xar_t18_tmp697).contains_key(&(sym(":write-timeout-ms")))) &&
+                ((__xar_t18_tmp697).contains_key(&(sym(":max-header-bytes")))) &&
+                ((__xar_t18_tmp697).contains_key(&(sym(":max-body-bytes"))))) {
+                let rd_tmo = ((__xar_t18_tmp697).get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present");
+                let wr_tmo = ((__xar_t18_tmp697).get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present");
+                let max_hdr = ((__xar_t18_tmp697).get(&(sym(":max-header-bytes"))).cloned()).expect("record key present");
+                let max_body = ((__xar_t18_tmp697).get(&(sym(":max-body-bytes"))).cloned()).expect("record key present");
                 let rr = read_http_request_from(fd, buf, start, rd_tmo, max_hdr, max_body, wr_tmo, prev);
                 let req0 = al_at(rr, 2);
                 if ((!(al_eq(al_at(rr, 0), sym("ok")))) || req0.is_none()) {
@@ -1675,14 +1675,14 @@ pub mod acr_http {
                     }
                     tag
                 } else {
-                    let __xar_t18_tmp693_2 = req0;
-                    if (mapp(__xar_t18_tmp693_2) &&
-                        ((__xar_t18_tmp693_2).contains_key(&(sym(":keep-alive")))) &&
-                        ((__xar_t18_tmp693_2).contains_key(&(sym(":method")))) &&
-                        ((__xar_t18_tmp693_2).contains_key(&(sym(":headers"))))) {
-                        let req_ka = ((__xar_t18_tmp693_2).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-                        let method = ((__xar_t18_tmp693_2).get(&(sym(":method"))).cloned()).expect("record key present");
-                        let hdrs = ((__xar_t18_tmp693_2).get(&(sym(":headers"))).cloned()).expect("record key present");
+                    let __xar_t18_tmp697_2 = req0;
+                    if (mapp(__xar_t18_tmp697_2) &&
+                        ((__xar_t18_tmp697_2).contains_key(&(sym(":keep-alive")))) &&
+                        ((__xar_t18_tmp697_2).contains_key(&(sym(":method")))) &&
+                        ((__xar_t18_tmp697_2).contains_key(&(sym(":headers"))))) {
+                        let req_ka = ((__xar_t18_tmp697_2).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+                        let method = ((__xar_t18_tmp697_2).get(&(sym(":method"))).cloned()).expect("record key present");
+                        let hdrs = ((__xar_t18_tmp697_2).get(&(sym(":headers"))).cloned()).expect("record key present");
                         let next_buf = al_at(rr, 3);
                         let next_start = al_at(rr, 4);
                         let ka = (if al_truthy(&(req_ka)) { (rem_reqs > 1) } else { None });
@@ -1692,11 +1692,11 @@ pub mod acr_http {
                             serve_tcp_request(fd, handler, req, None, head_p, wr_tmo);
                             sym("done")
                         } else {
-                            let __xar_t18_tmp693_3 = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
-                            if (__xar_t18_tmp693_3).is_none() {
+                            let __xar_t18_tmp697_3 = serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache);
+                            if (__xar_t18_tmp697_3).is_none() {
                                 sym("done")
                             } else {
-                                let next = __xar_t18_tmp693_3;
+                                let next = __xar_t18_tmp697_3;
                                 if al_truthy(&(al_at(rr, 5))) {
                                     let lim = al_wrap((max_hdr + 4));
                                     conn_serve_exact(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, next_buf.len(), req, hdrs, head_p, (if (lim < 4096) { lim } else { 4096 }), rd_tmo, wr_tmo, next, al_at(next, 3), al_at(next, 4), (if al_eq(head_p, al_at(next, 5)) { al_at(next, 7) } else { None }))
@@ -1793,11 +1793,11 @@ pub mod acr_http {
             if (rem_ms <= 0) {
                 None
             } else {
-                let __xar_t18_tmp693 = recv_timeout(rem_ms);
-                if (__xar_t18_tmp693).is_none() {
+                let __xar_t18_tmp697 = recv_timeout(rem_ms);
+                if (__xar_t18_tmp697).is_none() {
                     None
                 } else {
-                    let got = __xar_t18_tmp693;
+                    let got = __xar_t18_tmp697;
                     let msg = tail(got);
                     if (pairp(msg) && al_eq(head(msg), sym("down"))) {
                         let cpid = nth(1, msg);
@@ -1973,8 +1973,8 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn accept_loop_actor(lfd: i64, reaper: Pid<HttpReaperMsg>, poll_ms: i64) -> Symbol {
-        let __xar_t18_tmp693 = net::acr_tcp_accept_opt(lfd, poll_ms);
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = net::acr_tcp_accept_opt(lfd, poll_ms);
+        if (__xar_t18_tmp697).is_none() {
             if al_truthy(&(listener_closed_p(lfd))) {
                 send(reaper, cons(sym("drained"), cons(self_(), None)));
                 acceptor_park()
@@ -1982,7 +1982,7 @@ pub mod acr_http {
                 accept_loop_actor(lfd, reaper, poll_ms)
             }
         } else {
-            let cfd = __xar_t18_tmp693;
+            let cfd = __xar_t18_tmp697;
             send(reaper, cfd);
             accept_loop_actor(lfd, reaper, poll_ms)
         }
@@ -2007,12 +2007,12 @@ pub mod acr_http {
         if (remaining <= 0) {
             reverse(listeners)
         } else {
-            let __xar_t18_tmp693 = net::acr_tcp_listen_reuseport_opt(port);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = net::acr_tcp_listen_reuseport_opt(port);
+            if (__xar_t18_tmp697).is_none() {
                 close_http_listeners(listeners);
                 None
             } else {
-                let lp = __xar_t18_tmp693;
+                let lp = __xar_t18_tmp697;
                 bind_http_listeners(port, al_wrap((remaining - 1)), cons(head(lp), listeners))
             }
         }
@@ -2054,8 +2054,8 @@ pub mod acr_http {
     /// Build an HttpCfg record from optional startup options.
     // local
     fn build_http_cfg(opts: Option<HttpStartOpts>) -> Httpcfg {
-        let __xar_t18_tmp693 = opts;
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = opts;
+        if (__xar_t18_tmp697).is_none() {
             HashMap::from([
                 (sym(":read-timeout-ms"), 15000),
                 (sym(":write-timeout-ms"), 15000),
@@ -2063,37 +2063,37 @@ pub mod acr_http {
                 (sym(":max-body-bytes"), 16777216),
                 (sym(":max-keep-alive-requests"), 1000)
             ])
-        } else if (__xar_t18_tmp693).is_some() {
-            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":read-timeout-ms")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present")
+        } else if (__xar_t18_tmp697).is_some() {
+            let __xar_t18_tmp698 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":read-timeout-ms")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":read-timeout-ms"))).cloned()).expect("record key present")
             } else {
                 15000
             };
-            let __xar_t18_tmp695 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":write-timeout-ms")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
+            let __xar_t18_tmp699 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":write-timeout-ms")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":write-timeout-ms"))).cloned()).expect("record key present")
             } else {
                 15000
             };
-            let __xar_t18_tmp696 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-header-bytes")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-header-bytes"))).cloned()).expect("record key present")
+            let __xar_t18_tmp700 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-header-bytes")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":max-header-bytes"))).cloned()).expect("record key present")
             } else {
                 65536
             };
-            let __xar_t18_tmp697 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-body-bytes")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-body-bytes"))).cloned()).expect("record key present")
+            let __xar_t18_tmp701 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-body-bytes")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":max-body-bytes"))).cloned()).expect("record key present")
             } else {
                 16777216
             };
-            let __xar_t18_tmp698 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-keep-alive-requests")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":max-keep-alive-requests"))).cloned()).expect("record key present")
+            let __xar_t18_tmp702 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":max-keep-alive-requests")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":max-keep-alive-requests"))).cloned()).expect("record key present")
             } else {
                 1000
             };
-            let rd = __xar_t18_tmp694;
-            let wr = __xar_t18_tmp695;
-            let mh = __xar_t18_tmp696;
-            let mb = __xar_t18_tmp697;
-            let mk = __xar_t18_tmp698;
+            let rd = __xar_t18_tmp698;
+            let wr = __xar_t18_tmp699;
+            let mh = __xar_t18_tmp700;
+            let mb = __xar_t18_tmp701;
+            let mk = __xar_t18_tmp702;
             HashMap::from([
                 (sym(":read-timeout-ms"), rd),
                 (sym(":write-timeout-ms"), wr),
@@ -2110,15 +2110,15 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors !e)
     fn http_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>, n: i64, reuseport: bool) -> Option<HttpServerHandle> {
-        let __xar_t18_tmp693 = if al_truthy(&(reuseport)) {
+        let __xar_t18_tmp697 = if al_truthy(&(reuseport)) {
             net::acr_tcp_listen_reuseport_opt(port)
         } else {
             net::acr_tcp_listen_opt(port)
         };
-        if (__xar_t18_tmp693).is_none() {
+        if (__xar_t18_tmp697).is_none() {
             None
         } else {
-            let lp = __xar_t18_tmp693;
+            let lp = __xar_t18_tmp697;
             let lfd = head(lp);
             let bound_port = tail(lp);
             let listeners = if al_truthy(&(reuseport)) {
@@ -2132,14 +2132,14 @@ pub mod acr_http {
             } else {
                 let cfg = build_http_cfg(opts);
                 let poll_ms = {
-                    let __xar_t18_tmp693_2 = opts;
-                    if (__xar_t18_tmp693_2).is_some() {
-                        let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
-                            (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
+                    let __xar_t18_tmp697_2 = opts;
+                    if (__xar_t18_tmp697_2).is_some() {
+                        let __xar_t18_tmp698 = if (__xar_t18_tmp697_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
+                            (__xar_t18_tmp697_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
                         } else {
                             200
                         };
-                        let p = __xar_t18_tmp694;
+                        let p = __xar_t18_tmp698;
                         p
                     } else {
                         200
@@ -2186,22 +2186,22 @@ pub mod acr_http {
     // !caps: (!io !actors !e)
     pub fn acr_http_start<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         let def_n = (if (port < 0) { 1 } else { 4 });
-        let __xar_t18_tmp693 = opts;
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = opts;
+        if (__xar_t18_tmp697).is_none() {
             http_start_impl(port, handler, opts, def_n, None)
-        } else if (__xar_t18_tmp693).is_some() {
-            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
+        } else if (__xar_t18_tmp697).is_some() {
+            let __xar_t18_tmp698 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
             } else {
                 def_n
             };
-            let __xar_t18_tmp695 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reuseport")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":reuseport"))).cloned()).expect("record key present")
+            let __xar_t18_tmp699 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reuseport")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":reuseport"))).cloned()).expect("record key present")
             } else {
                 None
             };
-            let n = __xar_t18_tmp694;
-            let reuseport = __xar_t18_tmp695;
+            let n = __xar_t18_tmp698;
+            let reuseport = __xar_t18_tmp699;
             http_start_impl(port, handler, opts, (if (n < 1) { 1 } else { (if (n > 16) { 16 } else { n }) }), reuseport)
         } else {
             panic!("{}", "Match failure");
@@ -2222,12 +2222,12 @@ pub mod acr_http {
 
     /// Returns the bound TCP port number of a running HTTP server handle.
     pub fn acr_http_port(handle: Option<HttpServerHandle>) -> i64 {
-        let __xar_t18_tmp693 = handle;
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = handle;
+        if (__xar_t18_tmp697).is_none() {
             panic!("{}", "acr-http-port: nil server handle");
-        } else if ((__xar_t18_tmp693).is_some() &&
-            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":port"))))) {
-            let port = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":port"))).cloned()).expect("record key present");
+        } else if ((__xar_t18_tmp697).is_some() &&
+            (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":port"))))) {
+            let port = (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":port"))).cloned()).expect("record key present");
             port
         } else {
             panic!("{}", "Match failure");
@@ -2280,30 +2280,30 @@ pub mod acr_http {
     /// Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
     // !caps: (!io !actors)
     pub fn acr_http_stop(handle: Option<HttpServerHandle>) -> bool {
-        let __xar_t18_tmp693 = handle;
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = handle;
+        if (__xar_t18_tmp697).is_none() {
             None
-        } else if ((__xar_t18_tmp693).is_some() &&
-            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":sup")))) &&
-            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":lfd")))) &&
-            (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reaper"))))) {
-            let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
-                (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
+        } else if ((__xar_t18_tmp697).is_some() &&
+            (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":sup")))) &&
+            (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":lfd")))) &&
+            (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":reaper"))))) {
+            let __xar_t18_tmp698 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":acceptors")))) {
+                (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":acceptors"))).cloned()).expect("record key present")
             } else {
                 1
             };
-            let sup_pid = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":sup"))).cloned()).expect("record key present");
-            let lfd = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":lfd"))).cloned()).expect("record key present");
-            let reaper = (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":reaper"))).cloned()).expect("record key present");
-            let acceptors = __xar_t18_tmp694;
+            let sup_pid = (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":sup"))).cloned()).expect("record key present");
+            let lfd = (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":lfd"))).cloned()).expect("record key present");
+            let reaper = (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":reaper"))).cloned()).expect("record key present");
+            let acceptors = __xar_t18_tmp698;
             let me: Pid<sup::Supnotice> = self_();
             monitor(reaper);
             send(reaper, cons(sym("drain"), cons(acceptors, cons(me, None))));
             {
-                let __xar_t18_tmp693_2 = handle;
-                if ((__xar_t18_tmp693_2).is_some() &&
-                    (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":listeners"))))) {
-                    let ls = (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":listeners"))).cloned()).expect("record key present");
+                let __xar_t18_tmp697_2 = handle;
+                if ((__xar_t18_tmp697_2).is_some() &&
+                    (__xar_t18_tmp697_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":listeners"))))) {
+                    let ls = (__xar_t18_tmp697_2).as_ref().and_then(|__m| __m.get(&(sym(":listeners"))).cloned()).expect("record key present");
                     close_http_listeners(ls);
                 } else {
                     net::acr_tcp_close(lfd);
@@ -2383,19 +2383,19 @@ pub mod acr_http {
                     c1
                 }
             } else {
-                let __xar_t18_tmp693 = req0;
-                if (mapp(__xar_t18_tmp693) &&
-                    ((__xar_t18_tmp693).contains_key(&(sym(":keep-alive")))) &&
-                    ((__xar_t18_tmp693).contains_key(&(sym(":method"))))) {
-                    let req_ka = ((__xar_t18_tmp693).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
-                    let method = ((__xar_t18_tmp693).get(&(sym(":method"))).cloned()).expect("record key present");
+                let __xar_t18_tmp697 = req0;
+                if (mapp(__xar_t18_tmp697) &&
+                    ((__xar_t18_tmp697).contains_key(&(sym(":keep-alive")))) &&
+                    ((__xar_t18_tmp697).contains_key(&(sym(":method"))))) {
+                    let req_ka = ((__xar_t18_tmp697).get(&(sym(":keep-alive"))).cloned()).expect("record key present");
+                    let method = ((__xar_t18_tmp697).get(&(sym(":method"))).cloned()).expect("record key present");
                     let me: Pid<TlsGateAns> = self_();
                     let gate = {
-                        let __xar_t18_tmp693_2 = gate0;
-                        if (__xar_t18_tmp693_2).is_none() {
+                        let __xar_t18_tmp697_2 = gate0;
+                        if (__xar_t18_tmp697_2).is_none() {
                             tls_gate_spawn(me)
                         } else {
-                            let g = (__xar_t18_tmp693_2).as_ref().expect("non-nil binding").clone();
+                            let g = (__xar_t18_tmp697_2).as_ref().expect("non-nil binding").clone();
                             g
                         }
                     };
@@ -2409,11 +2409,11 @@ pub mod acr_http {
                     let closed = tls_gate_request(gate, acr_http::TlsGateCmd::TlsGateClose(me, epoch, nonce), epoch, nonce, (if (tmo > 0) { tmo } else { 15000 }), tls_conn_fd(c1));
                     let outcome = al_at(closed, 0);
                     if al_eq(outcome, sym("done")) {
-                        let __xar_t18_tmp693_2 = al_at(closed, 1);
-                        if (__xar_t18_tmp693_2).is_none() {
+                        let __xar_t18_tmp697_2 = al_at(closed, 1);
+                        if (__xar_t18_tmp697_2).is_none() {
                             None
                         } else {
-                            let cf = __xar_t18_tmp693_2;
+                            let cf = __xar_t18_tmp697_2;
                             if (al_truthy(&(ka)) &&
                                 al_truthy(&(al_at(closed, 2))) &&
                                 mapp(resp) &&
@@ -2444,11 +2444,11 @@ pub mod acr_http {
                         } else {
                             None
                         };
-                        let __xar_t18_tmp693_2 = tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p);
-                        if (__xar_t18_tmp693_2).is_none() {
+                        let __xar_t18_tmp697_2 = tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p);
+                        if (__xar_t18_tmp697_2).is_none() {
                             None
                         } else {
-                            let c2 = __xar_t18_tmp693_2;
+                            let c2 = __xar_t18_tmp697_2;
                             if al_truthy(&(ka2)) {
                                 https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
                             } else {
@@ -2469,27 +2469,27 @@ pub mod acr_http {
     // local
     // !caps: (!io !fs-ro !actors !e)
     fn https_conn_actor<V>(cfd: i64, tcfg: Option<tls::Tlsservercfg>, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cfg: Httpcfg, hs_tmo: i64, reaper: Pid<HttpsReaperMsg>) -> Symbol {
-        let __xar_t18_tmp693 = {
-            let __xar_t18_tmp693 = tcfg;
-            if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = {
+            let __xar_t18_tmp697 = tcfg;
+            if (__xar_t18_tmp697).is_none() {
                 None
             } else {
-                let tc = (__xar_t18_tmp693).as_ref().expect("non-nil binding").clone();
+                let tc = (__xar_t18_tmp697).as_ref().expect("non-nil binding").clone();
                 tls::acr_tls_accept_fd_opts(cfd, tc, hs_tmo)
             }
         };
-        if (__xar_t18_tmp693).is_none() {
+        if (__xar_t18_tmp697).is_none() {
             net::acr_tcp_close(cfd);
             send(reaper, cons(sym("closed"), cons(self_(), None)));
             sym("bad-handshake")
         } else {
-            let conn = __xar_t18_tmp693;
+            let conn = __xar_t18_tmp697;
             {
-                let __xar_t18_tmp693_2 = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
-                if (__xar_t18_tmp693_2).is_none() {
+                let __xar_t18_tmp697_2 = https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1);
+                if (__xar_t18_tmp697_2).is_none() {
                     None;
                 } else {
-                    let final_conn = __xar_t18_tmp693_2;
+                    let final_conn = __xar_t18_tmp697_2;
                     tls::acr_tls_close_notify(final_conn);
                     linger_drain(cfd, 20);
                 }
@@ -2511,11 +2511,11 @@ pub mod acr_http {
             if (rem_ms <= 0) {
                 None
             } else {
-                let __xar_t18_tmp693 = recv_timeout(rem_ms);
-                if (__xar_t18_tmp693).is_none() {
+                let __xar_t18_tmp697 = recv_timeout(rem_ms);
+                if (__xar_t18_tmp697).is_none() {
                     None
                 } else {
-                    let got = __xar_t18_tmp693;
+                    let got = __xar_t18_tmp697;
                     let msg = tail(got);
                     if (pairp(msg) && al_eq(head(msg), sym("down"))) {
                         let cpid = nth(1, msg);
@@ -2591,8 +2591,8 @@ pub mod acr_http {
     // local
     // !caps: (!io !actors)
     fn https_accept_loop_actor(lfd: i64, reaper: Pid<HttpsReaperMsg>, poll_ms: i64) -> Symbol {
-        let __xar_t18_tmp693 = net::acr_tcp_accept_opt(lfd, poll_ms);
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = net::acr_tcp_accept_opt(lfd, poll_ms);
+        if (__xar_t18_tmp697).is_none() {
             if al_truthy(&(listener_closed_p(lfd))) {
                 send(reaper, cons(sym("drained"), cons(self_(), None)));
                 acceptor_park()
@@ -2600,7 +2600,7 @@ pub mod acr_http {
                 https_accept_loop_actor(lfd, reaper, poll_ms)
             }
         } else {
-            let cfd = __xar_t18_tmp693;
+            let cfd = __xar_t18_tmp697;
             send(reaper, cons(sym("accept-fd"), cons(cfd, None)));
             https_accept_loop_actor(lfd, reaper, poll_ms)
         }
@@ -2610,38 +2610,38 @@ pub mod acr_http {
     // local
     // !caps: (!io !fs-ro !actors !e)
     fn https_start_impl<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, tcfg: tls::Tlsservercfg, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
-        let __xar_t18_tmp693 = net::acr_tcp_listen_opt(port);
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = net::acr_tcp_listen_opt(port);
+        if (__xar_t18_tmp697).is_none() {
             None
         } else {
-            let lp = __xar_t18_tmp693;
+            let lp = __xar_t18_tmp697;
             let lfd = head(lp);
             let bound_port = tail(lp);
             let cfg = build_http_cfg(opts);
             let rd_tmo = cfg.get(sym(":read-timeout-ms"));
             let hs_tmo = {
-                let __xar_t18_tmp693_2 = opts;
-                if (__xar_t18_tmp693_2).is_some() {
-                    let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":handshake-timeout-ms")))) {
-                        (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":handshake-timeout-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp697_2 = opts;
+                if (__xar_t18_tmp697_2).is_some() {
+                    let __xar_t18_tmp698 = if (__xar_t18_tmp697_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":handshake-timeout-ms")))) {
+                        (__xar_t18_tmp697_2).as_ref().and_then(|__m| __m.get(&(sym(":handshake-timeout-ms"))).cloned()).expect("record key present")
                     } else {
                         rd_tmo
                     };
-                    let h = __xar_t18_tmp694;
+                    let h = __xar_t18_tmp698;
                     h
                 } else {
                     rd_tmo
                 }
             };
             let poll_ms = {
-                let __xar_t18_tmp693_2 = opts;
-                if (__xar_t18_tmp693_2).is_some() {
-                    let __xar_t18_tmp694 = if (__xar_t18_tmp693_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
-                        (__xar_t18_tmp693_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
+                let __xar_t18_tmp697_2 = opts;
+                if (__xar_t18_tmp697_2).is_some() {
+                    let __xar_t18_tmp698 = if (__xar_t18_tmp697_2).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":accept-poll-ms")))) {
+                        (__xar_t18_tmp697_2).as_ref().and_then(|__m| __m.get(&(sym(":accept-poll-ms"))).cloned()).expect("record key present")
                     } else {
                         200
                     };
-                    let p = __xar_t18_tmp694;
+                    let p = __xar_t18_tmp698;
                     p
                 } else {
                     200
@@ -2694,14 +2694,14 @@ pub mod acr_http {
     // !caps: (!io !fs-ro !actors !e)
     pub fn acr_https_serve_opts<V>(port: i64, handler: impl Fn(HttpReq) -> HashMap<Symbol, V>, cert_der: String, priv_seed: String, opts: Option<HttpStartOpts>) -> Option<HttpServerHandle> {
         let tickets = {
-            let __xar_t18_tmp693 = opts;
-            if (__xar_t18_tmp693).is_some() {
-                let __xar_t18_tmp694 = if (__xar_t18_tmp693).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":tls-session-tickets")))) {
-                    (__xar_t18_tmp693).as_ref().and_then(|__m| __m.get(&(sym(":tls-session-tickets"))).cloned()).expect("record key present")
+            let __xar_t18_tmp697 = opts;
+            if (__xar_t18_tmp697).is_some() {
+                let __xar_t18_tmp698 = if (__xar_t18_tmp697).as_ref().map_or(false, |__m| __m.contains_key(&(sym(":tls-session-tickets")))) {
+                    (__xar_t18_tmp697).as_ref().and_then(|__m| __m.get(&(sym(":tls-session-tickets"))).cloned()).expect("record key present")
                 } else {
                     None
                 };
-                let enabled = __xar_t18_tmp694;
+                let enabled = __xar_t18_tmp698;
                 enabled
             } else {
                 None
@@ -2712,11 +2712,11 @@ pub mod acr_http {
         } else {
             HashMap::new()
         };
-        let __xar_t18_tmp693 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
-        if (__xar_t18_tmp693).is_none() {
+        let __xar_t18_tmp697 = tls::acr_tls_server_cfg_opts(cert_der, priv_seed, topts);
+        if (__xar_t18_tmp697).is_none() {
             None
         } else {
-            let tcfg = __xar_t18_tmp693;
+            let tcfg = __xar_t18_tmp697;
             https_start_impl(port, handler, tcfg, opts)
         }
     }
@@ -2773,11 +2773,11 @@ pub mod acr_http {
         if (!(al_truthy(&(wire_atom_p(host))) && (expected_pub.len() == 32))) {
             None
         } else {
-            let __xar_t18_tmp693 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = tls::acr_tls_connect_pinned(host, port, expected_pub, timeout_ms);
+            if (__xar_t18_tmp697).is_none() {
                 None
             } else {
-                let conn = __xar_t18_tmp693;
+                let conn = __xar_t18_tmp697;
                 make_httpssession(conn, host, port, "")
             }
         }
@@ -2800,11 +2800,11 @@ pub mod acr_http {
             let port = httpssession_port(sess);
             let buf = httpssession_buf(sess);
             let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
-            let __xar_t18_tmp693 = tls::acr_tls_write(conn, wire);
-            if (__xar_t18_tmp693).is_none() {
+            let __xar_t18_tmp697 = tls::acr_tls_write(conn, wire);
+            if (__xar_t18_tmp697).is_none() {
                 None
             } else {
-                let c2 = __xar_t18_tmp693;
+                let c2 = __xar_t18_tmp697;
                 let rr = hc::tls_read_http_response_loop(c2, buf, method, timeout_ms, 16);
                 let resp = al_at(rr, 1);
                 if (al_eq(al_at(rr, 0), sym("ok")) && (!resp.is_none())) {
@@ -2988,6 +2988,63 @@ pub mod acr_http {
         }
     }
 
+    /// Wait up to rem-ms for a matching HttpPoolReply from pool, fast-failing if pool dies mid-RPC (zero leaked monitors).
+    // local
+    // !caps: !actors
+    fn pool_await_reply(pool: Pid<HttpPoolCmd>, nonce: i64, slice: i64, rem: i64) -> Option<HttpPoolReply> {
+        let w = (if (rem < slice) { rem } else { slice });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, cn, fd) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolSocket(from, tag, cn, fd)
+                        }
+                        acr_http::HttpPoolReply::HttpPoolReturned(from, tag) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolReturned(from, tag)
+                        }
+                        acr_http::HttpPoolReply::HttpPoolCounts(from, tag, c) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolCounts(from, tag, c)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if (!got.is_none()) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(pool))) {
+            pool_await_reply(pool, nonce, (if (slice < 250) { al_wrap((slice * 2)) } else { 500 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, cn, fd) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolSocket(from, tag, cn, fd)
+                        }
+                        acr_http::HttpPoolReply::HttpPoolReturned(from, tag) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolReturned(from, tag)
+                        }
+                        acr_http::HttpPoolReply::HttpPoolCounts(from, tag, c) if ((from == pool) && (tag == nonce)) => {
+                            acr_http::HttpPoolReply::HttpPoolCounts(from, tag, c)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs caller-owned I/O and retries a failed cached exchange once, only for GET/HEAD/OPTIONS.
     // local
     // !caps: (!io !actors)
@@ -3044,7 +3101,11 @@ pub mod acr_http {
         if ((!fresh.is_none()) && (!al_truthy(&(retain)))) {
             net::acr_tcp_close(fresh);
         }
-        {
+        if (!al_truthy(&(__acr_rt_pid_alive(pool)))) {
+            if (al_truthy(&(retain)) && (!fresh.is_none())) {
+                net::acr_tcp_close(fresh);
+            }
+        } else {
             let nonce = net::acr_monotonic_ns();
             send(
                 pool,
@@ -3057,22 +3118,10 @@ pub mod acr_http {
                     (if (!al_truthy(&(clean))) { true } else { retry })
                 )
             );
-            let __xar_msg = recv_timeout(2000); // recv-match
-            match __xar_msg {
-                None => {
-                    if (al_truthy(&(retain)) && (!fresh.is_none())) {
-                        net::acr_tcp_close(fresh);
-                    }
-                    None;
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_http::HttpPoolReply::HttpPoolReturned(from, tag) if ((from == pool) && (tag == nonce)) => {
-                            true;
-                        }
-                        _ => {}
-                    }
-                }
+            if ((pool_await_reply(pool, nonce, 25, 2000)).is_none() &&
+                al_truthy(&(retain)) &&
+                (!fresh.is_none())) {
+                net::acr_tcp_close(fresh);
             }
         }
         al_at(result, 0)
@@ -3095,10 +3144,11 @@ pub mod acr_http {
     // !caps: (!io !actors)
     fn pool_request_impl<K, U>(pool: Pid<HttpPoolCmd>, host: String, port: i64, method: String, path: String, headers: Option<HashMap<K, U>>, body: String, timeout_ms: i64) -> Option<HttpClientResp> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
-        if (!(al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
-            al_truthy(&(wire_atom_p(req_path))) &&
-            al_truthy(&(wire_atom_p(host))) &&
-            (headers.is_none() || al_truthy(&(hc::pool_headers_safe_p(headers, map_keys(headers))))))) {
+        if ((!al_truthy(&(__acr_rt_pid_alive(pool)))) ||
+            (!(al_truthy(&(http_token_range_p(method, 0, method.len()))) &&
+                al_truthy(&(wire_atom_p(req_path))) &&
+                al_truthy(&(wire_atom_p(host))) &&
+                (headers.is_none() || al_truthy(&(hc::pool_headers_safe_p(headers, map_keys(headers)))))))) {
             None
         } else {
             let wire = hc::format_http_request_wire(host, port, method, req_path, headers, body, true);
@@ -3107,27 +3157,26 @@ pub mod acr_http {
             let io_ms = (if (timeout_ms < 0) { 15000 } else { (if (timeout_ms > 86400000) { 86400000 } else { timeout_ms }) });
             let deadline = al_wrap((nonce + 2000000000));
             send(pool, acr_http::HttpPoolCmd::HttpPoolCheckout(self_(), nonce, key, deadline));
-            let __xar_msg = recv_timeout(2000); // recv-match
-            match __xar_msg {
-                None => {
-                    None
-                }
-                Some(__xar_m) => {
-                    match __xar_m {
-                        acr_http::HttpPoolReply::HttpPoolSocket(from, tag, claim_nonce, fd) if ((from == pool) && (tag == nonce)) => {
-                            if (net::acr_monotonic_ns() >= al_wrap((deadline - 50000000))) {
-                                if (!fd.is_none()) {
-                                    send(pool, acr_http::HttpPoolCmd::HttpPoolRelease(self_(), claim_nonce));
-                                }
-                                None
-                            } else {
-                                if (!fd.is_none()) {
-                                    send(pool, acr_http::HttpPoolCmd::HttpPoolClaim(self_(), claim_nonce));
-                                }
-                                pool_caller_exchange(pool, key, fd, host, port, method, wire, io_ms)
+            let rep = pool_await_reply(pool, nonce, 25, 2000);
+            if rep.is_none() {
+                None
+            } else {
+                match rep {
+                    acr_http::HttpPoolReply::HttpPoolSocket(_, _, claim_nonce, fd) => {
+                        if (net::acr_monotonic_ns() >= al_wrap((deadline - 50000000))) {
+                            if (!fd.is_none()) {
+                                send(pool, acr_http::HttpPoolCmd::HttpPoolRelease(self_(), claim_nonce));
                             }
+                            None
+                        } else {
+                            if (!fd.is_none()) {
+                                send(pool, acr_http::HttpPoolCmd::HttpPoolClaim(self_(), claim_nonce));
+                            }
+                            pool_caller_exchange(pool, key, fd, host, port, method, wire, io_ms)
                         }
-                        _ => None
+                    }
+                    _ => {
+                        None
                     }
                 }
             }
@@ -3140,43 +3189,72 @@ pub mod acr_http {
         pool_request_impl(pool, host, port, method, path, headers, body, timeout_ms)
     }
 
-    /// Returns counts of reused, newly opened, and currently cached sockets.
+    /// Returns counts of reused, newly opened, and currently cached sockets (zero map if pool is stopped).
     // !caps: (!io !actors)
     pub fn acr_http_pool_stats(pool: Pid<HttpPoolCmd>) -> HashMap<Symbol, i64> {
-        let nonce = sys_time_ns();
-        send(pool, acr_http::HttpPoolCmd::HttpPoolStats(self_(), nonce));
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
+        if (!al_truthy(&(__acr_rt_pid_alive(pool)))) {
+            HashMap::from([(sym("hits"), 0), (sym("misses"), 0), (sym("idle"), 0)])
+        } else {
+            let nonce = sys_time_ns();
+            send(pool, acr_http::HttpPoolCmd::HttpPoolStats(self_(), nonce));
+            let rep = pool_await_reply(pool, nonce, 25, 2000);
+            if rep.is_none() {
                 HashMap::from([(sym("hits"), 0), (sym("misses"), 0), (sym("idle"), 0)])
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_http::HttpPoolReply::HttpPoolCounts(from, tag, counts) if ((from == pool) && (tag == nonce)) => {
+            } else {
+                match rep {
+                    acr_http::HttpPoolReply::HttpPoolCounts(_, _, counts) => {
                         counts
                     }
-                    _ => None
+                    _ => {
+                        HashMap::from([(sym("hits"), 0), (sym("misses"), 0), (sym("idle"), 0)])
+                    }
                 }
             }
         }
     }
 
-    /// Stops the pool, releasing idle sockets before acknowledging completion.
+    /// Stops the pool, releasing idle sockets and consuming its DOWN notice before returning (zero stale mail).
     // !caps: (!io !actors)
     pub fn acr_http_pool_stop(pool: Pid<HttpPoolCmd>) -> bool {
-        let nonce = sys_time_ns();
-        send(pool, acr_http::HttpPoolCmd::HttpPoolStop(self_(), nonce));
-        let __xar_msg = recv_timeout(2000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_http::HttpPoolReply::HttpPoolStopped(from, tag) if ((from == pool) && (tag == nonce)) => {
+        if (!al_truthy(&(__acr_rt_pid_alive(pool)))) {
+            None
+        } else {
+            let nonce = sys_time_ns();
+            monitor(pool);
+            send(pool, acr_http::HttpPoolCmd::HttpPoolStop(self_(), nonce));
+            let __xar_msg = recv_timeout(2000); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    if (matches!(__xar_m, acr_http::HttpPoolReply::HttpPoolStopped(..)) &&
+                        (|from, tag| ((from == pool) && (tag == nonce)))(__xar_m.from, __xar_m.nonce)) {
+                        let from = __xar_m.from;
+                        let tag = __xar_m.nonce;
+                        {
+                            let __xar_msg_2 = recv_timeout(2000); // recv-match
+                            match __xar_msg_2 {
+                                None => {
+                                    None;
+                                }
+                                Some(__xar_m_2) => {
+                                    if ((is_pair(__xar_m_2) && (head(__xar_m_2) == sym("down")) && (is_pair(tail(__xar_m_2)) && (is_pair(tail(tail(__xar_m_2))) && tail(tail(tail(__xar_m_2))).is_none()))) &&
+                                        (|p| (p == pool))(head(tail(__xar_m_2)))) {
+                                        let p = head(tail(__xar_m_2));
+                                        true;
+                                    }
+                                }
+                            }
+                        }
                         true
+                    } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                        (|p| (p == pool))(head(tail(__xar_m)))) {
+                        let p = head(tail(__xar_m));
+                        None
+                    } else {
+                        None
                     }
-                    _ => None
                 }
             }
         }

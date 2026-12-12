@@ -4155,87 +4155,93 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
 /// single-value 1-call fast-return continuations with a minimal zero-callee-save counted GC frame.
 [[nodiscard]] AlVal xa_be_x64_shrink_wrap_ex(auto ir, auto air_l_fn, auto fr, auto fn_lbl, auto noguard_p, auto sv_m, auto use_cnt_m, auto cmod) {
-  if (al_is_null(ir) ||
-    al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
-    (!al_is_null(xa_be_x64_fr_prof_fid(fr))) ||
-    (xa_be_x64_fr_alloca_base(fr) < int64_t{0}) ||
-    al_truthy(xa_cmod_sandbox_p(cmod))) {
-    return al_cons(ir, cmod);
-  } else {
-    const auto sp = xa_be_x64_sw_split_pro(ir, int64_t{0}, nullptr, nullptr, int64_t{0}, int64_t{0});
-    if (al_is_null(sp)) {
-      return al_cons(ir, cmod);
-    } else {
-      const auto pre_pro = al_nth(int64_t{0}, sp);
-      const auto pro = al_nth(int64_t{1}, sp);
-      const auto rest = al_nth(int64_t{2}, sp);
-      const auto spill_m = al_nth(int64_t{3}, sp);
-      const auto forbid_wm = (int64_t{61496} | spill_m);
-      const auto cand_m = xa_be_x64_sw_prefix_cands(rest, AlMap{}, forbid_wm, int64_t{0}, nullptr);
-      if (al_is_null(cand_m) ||
-        ((!al_is_null(cmod)) && al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))) {
-        return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
+  return xa_be_x64_avx2_vec_wrap(
+    [&]() -> AlVal {
+      if (al_is_null(ir) ||
+        al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
+        (!al_is_null(xa_be_x64_fr_prof_fid(fr))) ||
+        (xa_be_x64_fr_alloca_base(fr) < int64_t{0}) ||
+        al_truthy(xa_cmod_sandbox_p(cmod))) {
+        return al_cons(ir, cmod);
       } else {
-        const auto allow_et = al_and(
-          noguard_p,
-          [&]() -> AlVal {
-            return (al_is_str(fn_lbl) &&
-              (al_len(fn_lbl) >= int64_t{3}) &&
-              (al_at_c<0>(fn_lbl) == int64_t{114}) &&
-              (al_at_c<1>(fn_lbl) == int64_t{116}) &&
-              (al_at_c<2>(fn_lbl) == int64_t{95}));
-          }
-        );
-        const auto allow_split = (xa_list_len(pro) <= int64_t{16});
-        const auto clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, nullptr, AlMap{});
-        if (al_len(clean_exits) == int64_t{0}) {
-          return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
+        const auto sp = xa_be_x64_sw_split_pro(ir, int64_t{0}, nullptr, nullptr, int64_t{0}, int64_t{0});
+        if (al_is_null(sp)) {
+          return al_cons(ir, cmod);
         } else {
-          const auto cut = xa_be_x64_sw_scan_prefix(
-            rest,
-            clean_exits,
-            AlMap{},
-            nullptr,
-            forbid_wm,
-            int64_t{0},
-            allow_et,
-            nullptr,
-            nullptr
-          );
-          if (al_is_null(cut)) {
+          const auto pre_pro = al_nth(int64_t{0}, sp);
+          const auto pro = al_nth(int64_t{1}, sp);
+          const auto rest = al_nth(int64_t{2}, sp);
+          const auto spill_m = al_nth(int64_t{3}, sp);
+          const auto forbid_wm = (int64_t{61496} | spill_m);
+          const auto cand_m = xa_be_x64_sw_prefix_cands(rest, AlMap{}, forbid_wm, int64_t{0}, nullptr);
+          if (al_is_null(cand_m) ||
+            ((!al_is_null(cmod)) && al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))) {
             return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
           } else {
-            const auto rem = al_nth(int64_t{1}, cut);
-            const auto sunk_movs = al_nth(int64_t{2}, cut);
-            const auto rw = xa_be_x64_sw_rewrite_pfx(
-              al_reverse(al_nth(int64_t{0}, cut)),
-              pro,
-              rem,
-              air_l_fn,
-              fr,
-              spill_m,
-              sv_m,
-              use_cnt_m,
-              AlMap{},
-              AlMap{},
-              cmod,
-              nullptr,
-              nullptr
+            const auto allow_et = al_and(
+              noguard_p,
+              [&]() -> AlVal {
+                return (al_is_str(fn_lbl) &&
+                  (al_len(fn_lbl) >= int64_t{3}) &&
+                  (al_at_c<0>(fn_lbl) == int64_t{114}) &&
+                  (al_at_c<1>(fn_lbl) == int64_t{116}) &&
+                  (al_at_c<2>(fn_lbl) == int64_t{95}));
+              }
             );
-            const auto pfx_rw = al_nth(int64_t{0}, rw);
-            const auto stubs = al_nth(int64_t{1}, rw);
-            const auto inj_m = al_nth(int64_t{2}, rw);
-            const auto cmod1 = al_nth(int64_t{3}, rw);
-            const auto rem1 = al_if((al_len(inj_m) == int64_t{0}), [&]() { return rem; }, [&]() { return xa_be_x64_sw_inject_lbls(rem, int64_t{0}, inj_m, nullptr); });
-            const auto body_tail = al_if(al_is_null(stubs), [&]() { return rem1; }, [&]() { return xa_append_fast(rem1, stubs); });
-            const auto pro_tail = al_if(al_is_null(sunk_movs), [&]() { return body_tail; }, [&]() { return xa_append_fast(sunk_movs, body_tail); });
-            const auto ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail)));
-            return al_cons(ir1, cmod1);
+            const auto allow_split = (xa_list_len(pro) <= int64_t{16});
+            const auto clean_exits = xa_be_x64_sw_collect_exits(rest, rest, cand_m, allow_et, allow_split, nullptr, AlMap{});
+            if (al_len(clean_exits) == int64_t{0}) {
+              return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
+            } else {
+              const auto cut = xa_be_x64_sw_scan_prefix(
+                rest,
+                clean_exits,
+                AlMap{},
+                nullptr,
+                forbid_wm,
+                int64_t{0},
+                allow_et,
+                nullptr,
+                nullptr
+              );
+              if (al_is_null(cut)) {
+                return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod);
+              } else {
+                const auto rem = al_nth(int64_t{1}, cut);
+                const auto sunk_movs = al_nth(int64_t{2}, cut);
+                const auto rw = xa_be_x64_sw_rewrite_pfx(
+                  al_reverse(al_nth(int64_t{0}, cut)),
+                  pro,
+                  rem,
+                  air_l_fn,
+                  fr,
+                  spill_m,
+                  sv_m,
+                  use_cnt_m,
+                  AlMap{},
+                  AlMap{},
+                  cmod,
+                  nullptr,
+                  nullptr
+                );
+                const auto pfx_rw = al_nth(int64_t{0}, rw);
+                const auto stubs = al_nth(int64_t{1}, rw);
+                const auto inj_m = al_nth(int64_t{2}, rw);
+                const auto cmod1 = al_nth(int64_t{3}, rw);
+                const auto rem1 = al_if((al_len(inj_m) == int64_t{0}), [&]() { return rem; }, [&]() { return xa_be_x64_sw_inject_lbls(rem, int64_t{0}, inj_m, nullptr); });
+                const auto body_tail = al_if(al_is_null(stubs), [&]() { return rem1; }, [&]() { return xa_append_fast(rem1, stubs); });
+                const auto pro_tail = al_if(al_is_null(sunk_movs), [&]() { return body_tail; }, [&]() { return xa_append_fast(sunk_movs, body_tail); });
+                const auto ir1 = xa_append_fast(pre_pro, xa_append_fast(pfx_rw, xa_append_fast(pro, pro_tail)));
+                return al_cons(ir1, cmod1);
+              }
+            }
           }
         }
       }
-    }
-  }
+    }(),
+    air_l_fn,
+    fr
+  );
 }
 
 /// Backwards-compatible 5-argument entry point for early-exit prologue shrink-wrapping.

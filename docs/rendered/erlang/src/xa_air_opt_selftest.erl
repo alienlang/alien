@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_is_callee_ins_p/2, xa_air_opt_st_is_callee_term_p/2, xa_air_opt_st_count_callee_insts/5, xa_air_opt_st_count_callee_blks/5, xa_air_opt_st_count_callee/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_wide_blks/3, xa_air_opt_st_jt_dom/6, xa_air_opt_st_jt_wide_join_p/0, xa_air_opt_st_jt_merge_use_p/0, xa_air_opt_st_refold_e2e_p/0, xa_air_opt_st_src_folds_p/3, xa_air_opt_st_cascade_lets/3, xa_air_opt_st_repeat_str/3, xa_air_opt_st_cascade_src/1, xa_air_opt_st_refold_cascade_p/0, xa_air_opt_st_facts_dead_edge_p/0, xa_air_opt_st_refold_repeat_p/0, xa_air_opt_st_jt_entry_other_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_st_shortcuts_p/1, xa_air_opt_st_op_shortcuts_p/0, xa_air_opt_st_gvn_precomputed_complement_p/0, xa_air_opt_st_fd_chain_p/0, xa_air_opt_selftest/0, xa_air_opt_st_w8_opt_p/0, xa_air_opt_st_w8_fd_gates_p/0, xa_air_opt_st_w8_fd_joins_kept_p/2, xa_air_opt_st_collect_fails/2, xa_air_opt_st_lp_gcb_src/2, xa_air_opt_st_lp_lenof_src/0, xa_air_opt_st_blk_named_like/2, xa_air_opt_st_blk_like_loop/4, xa_air_opt_st_lp_lenof_disp_p/1, xa_air_opt_st_param_lenof_ok_p/1, xa_air_opt_st_param_lenof_blks/4, xa_air_opt_st_param_lenof_ps/2, xa_air_opt_st_dangling_lenof_p/2, xa_air_opt_st_loop_rp8c3_checks/0, xa_air_opt_sb_batch_fn/1, xa_air_opt_r496_selftest/0]).
 
@@ -1241,7 +1241,8 @@ xa_air_opt_st_l_strength_checks(Lver, FnLs, FnLc, FnLb, FnLvc, ShlLvc, FnLms, Fn
         ),
         xa_air_opt_st_check(
             ((not (FnSum2 =:= nil orelse FnSum2 =:= [])) andalso
-                (xa_air_opt_st_count_op(FnSum2, "l.val.bits") =:= 2)),
+                (xa_air_opt_st_count_op(FnSum2, "l.val.bits") =:= 1) andalso
+                (xa_air_opt_st_count_op(FnSum2, "l.add.ovf") =:= 0)),
             "e2e-sum2-const-valbits"
         ),
         xa_air_opt_st_check(
@@ -2000,7 +2001,7 @@ xa_air_opt_st_w9a_unknown_no_fold_p() ->
     end.
 
 %% W10B positive: diamond join where one arm refines an unknown `val` via a fixnum branch guard and the other
-%% passes a fixnum constant folds the join param's redundant fixnum tag check to true.
+%% passes a fixnum constant folds the join param's redundant fixnum tag check to true and collapses to 1 block (0 l.eq).
 % local
 xa_air_opt_st_w10b_join_diamond_p() ->
     Src = ("(air-module w10b_dia (func f ((x val)) -> (i64) (attrs (effects read trap)) " ++ "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (xa i64) (l.and xb (i 7))) " ++ "(= (isx b1) (l.eq xa (i 0))) (br isx (join x) armf)) " ++ "(block armf () (= (c0 val) (h.const (i 42))) (jump (join c0))) " ++ "(block join ((p val)) (= (pb i64) (l.val.bits p)) (= (pa i64) (l.and pb (i 7))) " ++ "(= (tg b1) (l.eq pa (i 0))) (br tg ok cold)) " ++ "(block ok () (ret (i 1))) (block cold () (ret (i 0)))))"),
@@ -2015,9 +2016,13 @@ xa_air_opt_st_w10b_join_diamond_p() ->
     end,
     case al_truthy(Fn) of
         true ->
-            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 1) of
+            case (xa_air_opt_st_count_op(Fn, "l.eq") =:= 0) of
                 true ->
-                    al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                    case (al_len(xa_air_fn_blocks(Fn)) =:= 1) of
+                        true ->
+                            al_car(xa_air_verify_mod_opts(al_cdr(R), true));
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
@@ -2958,7 +2963,8 @@ xa_air_opt_st_w6c_checks() ->
                 false -> nil
             end,
             "w6c-jt-param-ok-threaded"
-        )
+        ),
+        xa_air_opt_st_r1_brs_check()
     ].
 
 %% True when `v` has a `(kind strbuf)` fact in `valtbl`.
@@ -3493,61 +3499,6 @@ xa_air_sbb_chain_sets(Ch, Blocks, Blkidx, Bset, Dset, FirstP) ->
             end
     end.
 
-%% True when no block outside `bset` uses any variable in `dset`.
-% local
-% -spec xa_air_sbb_no_escape_p(list(), integer(), integer(), any(), any()) -> any().
-xa_air_sbb_no_escape_p(Blocks, B, Nb, Bset, Dset) ->
-    case (B >= Nb) of
-        true -> true;
-        false -> case maps:is_key(B, Bset) of
-            true -> xa_air_sbb_no_escape_p(Blocks, al_wrap((B + 1)), Nb, Bset, Dset);
-            false -> Blk = al_at(Blocks, B),
-            Insts = xa_air_blk_insts(Blk),
-            Tm = xa_air_blk_term(Blk),
-            case (al_truthy(xa_air_sbb_insts_uses_any_p(Insts, 0, al_len(Insts), Dset)) orelse
-                ((not (Tm =:= nil orelse Tm =:= [])) andalso
-                    al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(Tm), Dset)))) of
-                true -> nil;
-                false -> xa_air_sbb_no_escape_p(Blocks, al_wrap((B + 1)), Nb, Bset, Dset)
-            end
-        end
-    end.
-
-% local
-xa_air_sbb_bref_uses_any_p(As, Dset) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> nil;
-        false -> case ((xa_air_v_op_tag(al_car(As)) =:= var) andalso maps:is_key(xa_air_v_op_arg1(al_car(As)), Dset)) of
-            true -> true;
-            false -> xa_air_sbb_bref_uses_any_p(al_cdr(As), Dset)
-        end
-    end.
-
-% local
-xa_air_sbb_ops_uses_any_p(As, Dset) ->
-    case (As =:= nil orelse As =:= []) of
-        true -> nil;
-        false -> case ((xa_air_v_op_tag(al_car(As)) =:= var) andalso maps:is_key(xa_air_v_op_arg1(al_car(As)), Dset)) of
-            true -> true;
-            false -> case ((xa_air_v_op_tag(al_car(As)) =:= 'blk-ref') andalso
-                al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(al_car(As)), Dset))) of
-                true -> true;
-                false -> xa_air_sbb_ops_uses_any_p(al_cdr(As), Dset)
-            end
-        end
-    end.
-
-% local
-% -spec xa_air_sbb_insts_uses_any_p(list(), integer(), integer(), any()) -> any().
-xa_air_sbb_insts_uses_any_p(Insts, I, N, Dset) ->
-    case (I >= N) of
-        true -> nil;
-        false -> case al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_at(Insts, I)), Dset)) of
-            true -> true;
-            false -> xa_air_sbb_insts_uses_any_p(Insts, al_wrap((I + 1)), N, Dset)
-        end
-    end.
-
 %% Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 % local
 xa_air_sbb_clone_insts(Is, Pfx, Vm, Valtbl, Taken, Acc) ->
@@ -3938,13 +3889,13 @@ xa_air_opt_r496_selftest() ->
             end;
         false -> nil
     end,
-    xa_air_opt_licm_st_fails(
-        [
-            xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
-            xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst")
-        ],
-        nil
-    ).
+    (xa_air_opt_licm_st_fails(
+    [
+        xa_air_opt_licm_st_check(DpOk, "r496-dp-raw-vec-set-no-vl-cse"),
+        xa_air_opt_licm_st_check(PwOk, "r496-pwf-chain-lenof-fact-subst")
+    ],
+    nil
+) ++ xa_air_opt_l_c3_selftest()).
 
 %% Alien semantics helpers
 

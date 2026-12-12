@@ -286,47 +286,48 @@
   (def- vgroups ((s str) (o i64) (nb i64) (acc i64)) -> i64
     (if (fx<= nb 0) acc (vgroups s o (fx- nb 1) (fxor (fxshl acc 7) (fxand (byte s (fx+ o (fx- nb 1))) 127)))))
 
-  ;; The values of columns i..n-1 from offset o (acc newest first), then the tail check; nil on any mismatch.
-  (def- dec-cols ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (acc (list dbt/DbVal)))
-      -> (? (list dbt/DbVal))
+  ;; Fill out[i..n) with the values of columns i..n-1 from offset o, then check the tail; nil on any mismatch.
+  (def- dec-cols ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (out (!vec dbt/DbVal)))
+      -> (? (vec dbt/DbVal))
     (if (fx>= i n)
-      (if (tail-ok-p s o k) (reverse acc) nil)
+      (if (tail-ok-p s o k) out nil)
       (let ((c (fxand (fxshr bm (fx* i 2)) 3))
             (tc (col-type types i)))
         (cond
-          ((fx= c 0) (dec-cols s o bm types (fx+ i 1) n k (cons (dbt/DbNull) acc)))
-          ((fx= tc 4) (if (fx= c 1) nil (dec-cols s o bm types (fx+ i 1) n k (cons (dbt/DbBool (fx= c 3)) acc))))
-          ((and (fx= tc 2) (fx= c 2)) (dec-int s o bm types i n k acc tc))
+          ((fx= c 0) (dec-cols s o bm types (fx+ i 1) n k out))
+          ((fx= tc 4) (if (fx= c 1) nil (dec-cols s o bm types (fx+ i 1) n k (put out i (dbt/DbBool (fx= c 3))))))
+          ((and (fx= tc 2) (fx= c 2)) (dec-int s o bm types i n k out tc))
           ((not (fx= c 1)) nil)
-          ((fx= tc 1) (dec-int s o bm types i n k acc tc))
+          ((fx= tc 1) (dec-int s o bm types i n k out tc))
           ((fx= tc 2)
            (if (fx> (fx+ o 8) (len s))
              nil
              (let ((r (bytes-f64-at s o)))
                (if (dbt/db-f64-finite-p r)
-                 (dec-cols s (fx+ o 8) bm types (fx+ i 1) n k (cons (dbt/DbReal r) acc))
+                 (dec-cols s (fx+ o 8) bm types (fx+ i 1) n k (put out i (dbt/DbReal r)))
                  nil))))
-          (t (dec-str s o bm types i n k acc tc))))))
+          (t (dec-str s o bm types i n k out tc))))))
 
   ;; Decode the push-iv fixnum of column i at o (first byte: sign, 6 magnitude bits, continuation): an i64 (type code
   ;; tc 1) or twice a half-integer f64 (tc 2), then dec-cols; a 9-byte varint whose last group would carry the
   ;; magnitude past 2^60, or a half-integer of 2^53 or more, is rejected.
-  (def- dec-int ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (acc (list dbt/DbVal)) (tc i64))
-      -> (? (list dbt/DbVal))
+  (def- dec-int ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (out (!vec dbt/DbVal)) (tc i64))
+      -> (? (vec dbt/DbVal))
     (let* ((nb (vlen s o 1))
            (b0 (if (fx> nb 0) (byte s o) 0))
            (ok (and (fx> nb 0) (or (fx< nb 9) (fx< (fxand (byte s (fx+ o 8)) 127) 32))))
            (v (if ok (fxor (fxand (fxshr b0 1) 63) (fxshl (vgroups s (fx+ o 1) (fx- nb 1) 0) 6)) 0)))
       (cond
         ((not ok) nil)
-        ((fx= tc 1) (dec-cols s (fx+ o nb) bm types (fx+ i 1) n k (cons (dbt/DbInt (if (fx= (fxand b0 1) 1) (fx- -1 v) v)) acc)))
+        ((fx= tc 1) (dec-cols s (fx+ o nb) bm types (fx+ i 1) n k
+                              (put out i (dbt/DbInt (if (fx= (fxand b0 1) 1) (fx- -1 v) v)))))
         ((fx>= v 9007199254740992) nil)
         (t (dec-cols s (fx+ o nb) bm types (fx+ i 1) n k
-                     (cons (dbt/DbReal (f64/ (f64 (if (fx= (fxand b0 1) 1) (fx- -1 v) v)) 2.0)) acc))))))
+                     (put out i (dbt/DbReal (f64/ (f64 (if (fx= (fxand b0 1) 1) (fx- -1 v) v)) 2.0))))))))
 
   ;; Decode the LEB128-length-prefixed str (type code 3) or jsonb bytes of column i at o, then dec-cols.
-  (def- dec-str ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (acc (list dbt/DbVal)) (tc i64))
-      -> (? (list dbt/DbVal))
+  (def- dec-str ((s str) (o i64) (bm i64) (types i64) (i i64) (n i64) (k i64) (out (!vec dbt/DbVal)) (tc i64))
+      -> (? (vec dbt/DbVal))
     (let* ((nb (vlen s o 1))
            (ok (and (fx> nb 0) (fx< nb 9)))
            (ln (if ok (vgroups s o nb 0) 0))
@@ -334,8 +335,8 @@
            (e (fx+ b ln)))
       (cond
         ((or (not ok) (fx> e (len s))) nil)
-        ((fx= tc 3) (dec-cols s e bm types (fx+ i 1) n k (cons (dbt/DbText (sub s b e)) acc)))
-        (t (dec-cols s e bm types (fx+ i 1) n k (cons (dbt/DbBytes (sub s b e)) acc))))))
+        ((fx= tc 3) (dec-cols s e bm types (fx+ i 1) n k (put out i (dbt/DbText (sub s b e)))))
+        (t (dec-cols s e bm types (fx+ i 1) n k (put out i (dbt/DbBytes (sub s b e))))))))
 
   ;; True when an encoding that ends at byte o takes exactly k entries and every byte of s from o on is zero.
   (def- tail-ok-p ((s str) (o i64) (k i64)) -> bool
@@ -354,8 +355,7 @@
         (let ((bm (le-at s 0 nb 0)))
           (if (not (fx= (fxshr bm (fx* ncols 2)) 0))
             nil
-            (let ((vs (dec-cols s nb bm types 0 ncols k nil)))
-              (if (null vs) nil (apply vec vs))))))))
+            (dec-cols s nb bm types 0 ncols k (vec-make ncols (dbt/DbNull))))))))
 
   ;; Append data words ws (each checked), or return "" for a word outside [0, 2^56).
   (def- push-words ((sb !strbuf) (ws (list i64))) -> str

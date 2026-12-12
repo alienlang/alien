@@ -5145,7 +5145,9 @@ private func xaAirIpaChainUniqP(_ op: Any?, _ vt: Any?, _ blocks: Any?, _ inc1: 
         } else if dop == "call.rt" {
             let ins = xaAirIpaDefInst(nm, vt, blocks)
             let args = (ins == nil ? nil : xaAirInstArgs(ins))
-            return !(pairp(args) && xaAirVOpTag(args.0) == "imm-sym" && String(xaAirVOpArg1(args.0)) == "rt_b_f64")
+            return !(pairp(args) &&
+                xaAirVOpTag(args.0) == "imm-sym" &&
+                (String(xaAirVOpArg1(args.0)) == "rt_b_f64" || String(xaAirVOpArg1(args.0)) == "rt_b_f64_i64"))
         } else {
             return true
         }
