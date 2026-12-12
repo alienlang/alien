@@ -236,28 +236,44 @@
                                 hcx cx cxp hcy cy cyp nil 0.0 nil nil 0.0 nil
                                 hr r rp1 hfx fx fxp hfy fy fyp stops href)))))))))
 
+  ;; Collects gradient definitions across the XML tree in O(1) Wasm32 stack using an explicit worklist stk.
+  (def- collect-defs-work ((nodes (list xml/XmlNode)) (depth i64) (stk (list (pair (list xml/XmlNode) i64)))
+                           (max-d i64) (max-n i64) (acc (map str GradDef)) (cnt i64)) -> (values (map str GradDef) i64)
+    (cond
+      ((fx>= cnt max-n) (values acc cnt))
+      ((or (null nodes) (fx> depth max-d))
+       (if (null stk)
+         (values acc cnt)
+         (let ((top (car stk)))
+           (collect-defs-work (car top) (cdr top) (cdr stk) max-d max-n acc cnt))))
+      (t
+       (let ((nd (car nodes))
+             (rest (cdr nodes)))
+         (if (not (eq (xml/xml-kind nd) 'element))
+           (collect-defs-work rest depth stk max-d max-n acc cnt)
+           (let* ((tag (node-tag nd))
+                  (attrs (xml/xml-attrs nd))
+                  (kids (xml/xml-children nd))
+                  (is-lg (equal tag "linearGradient"))
+                  (is-rg (equal tag "radialGradient")))
+             (cond
+               ((or is-lg is-rg)
+                (let ((id (attr-get attrs "id")))
+                  (if (and (not (null id)) (fx> (len id) 0))
+                    (collect-defs-work rest depth stk max-d max-n
+                                       (put acc id (parse-grad-elem (if is-lg 'linear 'radial) attrs kids))
+                                       (fx+ cnt 1))
+                    (collect-defs-work rest depth stk max-d max-n acc cnt))))
+               ((null kids)
+                (collect-defs-work rest depth stk max-d max-n acc cnt))
+               (t
+                (let ((stk1 (if (null rest) stk (cons (cons rest depth) stk))))
+                  (collect-defs-work kids (fx+ depth 1) stk1 max-d max-n acc cnt))))))))))
+
   ;; Collects gradient definitions across the XML tree with depth and max-defs limits.
   (def- collect-defs-list ((nodes (list xml/XmlNode)) (depth i64) (max-d i64) (max-n i64)
                            (acc (map str GradDef)) (cnt i64)) -> (values (map str GradDef) i64)
-    (if (or (null nodes) (fx> depth max-d) (fx>= cnt max-n))
-      (values acc cnt)
-      (let ((nd (car nodes)))
-        (if (not (eq (xml/xml-kind nd) 'element))
-          (collect-defs-list (cdr nodes) depth max-d max-n acc cnt)
-          (let* ((tag (node-tag nd))
-                 (attrs (xml/xml-attrs nd))
-                 (kids (xml/xml-children nd))
-                 (is-lg (equal tag "linearGradient"))
-                 (is-rg (equal tag "radialGradient")))
-            (if (or is-lg is-rg)
-              (let* ((id (attr-get attrs "id"))
-                     (acc1 (if (and (not (null id)) (fx> (len id) 0))
-                             (put acc id (parse-grad-elem (if is-lg 'linear 'radial) attrs kids))
-                             acc))
-                     (cnt1 (if (and (not (null id)) (fx> (len id) 0)) (fx+ cnt 1) cnt)))
-                (collect-defs-list (cdr nodes) depth max-d max-n acc1 cnt1))
-              (bind (acc1 cnt1) (collect-defs-list kids (fx+ depth 1) max-d max-n acc cnt)
-                (collect-defs-list (cdr nodes) depth max-d max-n acc1 cnt1))))))))
+    (collect-defs-work nodes depth nil max-d max-n acc cnt))
 
   ;; True iff s appears in string list xs (used for href cycle detection).
   (def- str-in-list? ((s str) (xs (list str))) -> bool
@@ -668,72 +684,95 @@
                 ((res/Ok p) (draw-shape! ctx px p ctm st t)))))))))
 
   ;; Renders one SVG element node and its children into affine packed RGBA !i32-vec px, enforcing depth cap.
-  (def- render-node! ((ctx SvgCtx) (px !i32-vec) (nd xml/XmlNode) (ctm m/Matrix)
-                      (parent-st SvgStyle) (depth i64)) -> !i32-vec
-    (if (or (fx> depth (svglimits-max-depth (svgctx-lim ctx)))
-            (not (eq (xml/xml-kind nd) 'element)))
-      px
-      (let* ((tag (node-tag nd))
-             (attrs (xml/xml-attrs nd))
-             (kids (xml/xml-children nd)))
-        (if (or (equal tag "defs") (equal tag "title") (equal tag "desc") (equal tag "style")
-                (equal tag "metadata") (equal tag "clipPath") (equal tag "linearGradient")
-                (equal tag "radialGradient"))
-          px
-          (let* ((vb-w (svgctx-vb-w ctx)) (vb-h (svgctx-vb-h ctx))
-                 (vb-ref (svgctx-vb-ref ctx))
-                 (st (inherit-style parent-st attrs vb-ref))
-                 (xf-a (attr-get attrs "transform"))
-                 (ctm1 (if (null xf-a) ctm (m/mat-mul ctm (sp/svg-parse-transform xf-a)))))
-            (cond
-              ((svgstyle-display-none st) px)
-              ((or (equal tag "g") (equal tag "svg") (equal tag "a"))
-               (render-children! ctx px kids ctm1 st (fx+ depth 1)))
-              ((equal tag "path")
-               (let ((da (attr-get attrs "d")))
-                 (if (null da)
-                   px
-                   (match (sp/svg-parse-path-d da (svglimits-max-segments (svgctx-lim ctx)))
-                     ((res/Err _) px)
-                     ((res/Ok p) (draw-shape! ctx px p ctm1 st t))))))
-              ((equal tag "rect")
-               (draw-shape! ctx px (build-rect-path attrs vb-w vb-h) ctm1 st t))
-              ((equal tag "circle")
-               (let* ((cx (let ((a (attr-get attrs "cx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
-                      (cy (let ((a (attr-get attrs "cy"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
-                      (rv (let ((a (attr-get attrs "r"))) (if (null a) 0.0 (sp/svg-parse-length a vb-ref 0.0)))))
-                 (draw-shape! ctx px (rp/path-circle (rp/path-empty) cx cy rv) ctm1 st t)))
-              ((equal tag "ellipse")
-               (let* ((cx (let ((a (attr-get attrs "cx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
-                      (cy (let ((a (attr-get attrs "cy"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
-                      (rx (let ((a (attr-get attrs "rx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
-                      (ry (let ((a (attr-get attrs "ry"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0)))))
-                 (draw-shape! ctx px (rp/path-ellipse (rp/path-empty) cx cy rx ry) ctm1 st t)))
-              ((equal tag "line")
-               (let* ((x1 (let ((a (attr-get attrs "x1"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
-                      (y1 (let ((a (attr-get attrs "y1"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
-                      (x2 (let ((a (attr-get attrs "x2"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
-                      (y2 (let ((a (attr-get attrs "y2"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0)))))
-                 (draw-shape! ctx px (rp/path-line (rp/path-empty) x1 y1 x2 y2) ctm1 st nil)))
-              ((equal tag "polyline")
-               (let* ((pa (attr-get attrs "points"))
-                      (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
-                 (draw-shape! ctx px (rp/path-polyline (rp/path-empty) pts) ctm1 st t)))
-              ((equal tag "polygon")
-               (let* ((pa (attr-get attrs "points"))
-                      (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
-                 (draw-shape! ctx px (rp/path-polygon (rp/path-empty) pts) ctm1 st t)))
-              ((equal tag "text")
-               (draw-text-elem! ctx px attrs kids ctm1 st))
-              (t (render-children! ctx px kids ctm1 st (fx+ depth 1)))))))))
+  ;; Explicit heap frame for O(1)-stack SVG tree rendering under Wasm32 --wasm-no-tail-call.
+  (struct RenderFrame (nodes (list xml/XmlNode)) (ctm m/Matrix) (st SvgStyle) (depth i64))
 
-  ;; Renders a sibling list of XML nodes into affine packed RGBA !i32-vec px.
+  ;; Draws one non-container SVG leaf element into affine packed RGBA !i32-vec px.
+  (def- render-leaf! ((ctx SvgCtx) (px !i32-vec) (tag str) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))
+                      (ctm1 m/Matrix) (st SvgStyle)) -> !i32-vec
+    (let ((vb-w (svgctx-vb-w ctx)) (vb-h (svgctx-vb-h ctx)) (vb-ref (svgctx-vb-ref ctx)))
+      (cond
+        ((equal tag "path")
+         (let ((da (attr-get attrs "d")))
+           (if (null da)
+             px
+             (match (sp/svg-parse-path-d da (svglimits-max-segments (svgctx-lim ctx)))
+               ((res/Err _) px)
+               ((res/Ok p) (draw-shape! ctx px p ctm1 st t))))))
+        ((equal tag "rect")
+         (draw-shape! ctx px (build-rect-path attrs vb-w vb-h) ctm1 st t))
+        ((equal tag "circle")
+         (let* ((cx (let ((a (attr-get attrs "cx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
+                (cy (let ((a (attr-get attrs "cy"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
+                (rv (let ((a (attr-get attrs "r"))) (if (null a) 0.0 (sp/svg-parse-length a vb-ref 0.0)))))
+           (draw-shape! ctx px (rp/path-circle (rp/path-empty) cx cy rv) ctm1 st t)))
+        ((equal tag "ellipse")
+         (let* ((cx (let ((a (attr-get attrs "cx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
+                (cy (let ((a (attr-get attrs "cy"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
+                (rx (let ((a (attr-get attrs "rx"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
+                (ry (let ((a (attr-get attrs "ry"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0)))))
+           (draw-shape! ctx px (rp/path-ellipse (rp/path-empty) cx cy rx ry) ctm1 st t)))
+        ((equal tag "line")
+         (let* ((x1 (let ((a (attr-get attrs "x1"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
+                (y1 (let ((a (attr-get attrs "y1"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0))))
+                (x2 (let ((a (attr-get attrs "x2"))) (if (null a) 0.0 (sp/svg-parse-length a vb-w 0.0))))
+                (y2 (let ((a (attr-get attrs "y2"))) (if (null a) 0.0 (sp/svg-parse-length a vb-h 0.0)))))
+           (draw-shape! ctx px (rp/path-line (rp/path-empty) x1 y1 x2 y2) ctm1 st nil)))
+        ((equal tag "polyline")
+         (let* ((pa (attr-get attrs "points"))
+                (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
+           (draw-shape! ctx px (rp/path-polyline (rp/path-empty) pts) ctm1 st t)))
+        ((equal tag "polygon")
+         (let* ((pa (attr-get attrs "points"))
+                (pts (if (null pa) nil (sp/svg-parse-points pa (svglimits-max-segments (svgctx-lim ctx))))))
+           (draw-shape! ctx px (rp/path-polygon (rp/path-empty) pts) ctm1 st t)))
+        (t (draw-text-elem! ctx px attrs kids ctm1 st)))))
+
+  ;; True when tag is a non-container SVG leaf shape or text element handled by render-leaf!.
+  (def- leaf-tag? ((tag str)) -> bool
+    (or (equal tag "path") (equal tag "rect") (equal tag "circle") (equal tag "ellipse")
+        (equal tag "line") (equal tag "polyline") (equal tag "polygon") (equal tag "text")))
+
+  ;; True when tag is a non-rendered metadata/definition element skipped during SVG painting.
+  (def- skip-tag? ((tag str)) -> bool
+    (or (equal tag "defs") (equal tag "title") (equal tag "desc") (equal tag "style")
+        (equal tag "metadata") (equal tag "clipPath") (equal tag "linearGradient") (equal tag "radialGradient")))
+
+  ;; Self-tail-recursive pre-order SVG renderer over explicit RenderFrame stack (O(1) Wasm32 stack).
+  (def- render-loop! ((ctx SvgCtx) (px !i32-vec) (nodes (list xml/XmlNode)) (ctm m/Matrix)
+                      (st SvgStyle) (depth i64) (stk (list RenderFrame))) -> !i32-vec
+    (if (or (null nodes) (fx> depth (svglimits-max-depth (svgctx-lim ctx))))
+      (if (null stk)
+        px
+        (let ((fr (car stk)))
+          (render-loop! ctx px (renderframe-nodes fr) (renderframe-ctm fr) (renderframe-st fr) (renderframe-depth fr) (cdr stk))))
+      (let ((nd (car nodes))
+            (rest (cdr nodes)))
+        (if (not (eq (xml/xml-kind nd) 'element))
+          (render-loop! ctx px rest ctm st depth stk)
+          (let* ((tag (node-tag nd))
+                 (attrs (xml/xml-attrs nd))
+                 (kids (xml/xml-children nd)))
+            (if (skip-tag? tag)
+              (render-loop! ctx px rest ctm st depth stk)
+              (let* ((st1 (inherit-style st attrs (svgctx-vb-ref ctx)))
+                     (xf-a (attr-get attrs "transform"))
+                     (ctm1 (if (null xf-a) ctm (m/mat-mul ctm (sp/svg-parse-transform xf-a)))))
+                (cond
+                  ((svgstyle-display-none st1)
+                   (render-loop! ctx px rest ctm st depth stk))
+                  ((leaf-tag? tag)
+                   (render-loop! ctx (render-leaf! ctx px tag attrs kids ctm1 st1) rest ctm st depth stk))
+                  ((null kids)
+                   (render-loop! ctx px rest ctm st depth stk))
+                  (t
+                   (let ((stk1 (if (null rest) stk (cons (make-renderframe rest ctm st depth) stk))))
+                     (render-loop! ctx px kids ctm1 st1 (fx+ depth 1) stk1)))))))))))
+
+  ;; Renders a sibling list of XML nodes into affine packed RGBA !i32-vec px in O(1) call stack.
   (def- render-children! ((ctx SvgCtx) (px !i32-vec) (nodes (list xml/XmlNode)) (ctm m/Matrix)
                           (st SvgStyle) (depth i64)) -> !i32-vec
-    (if (null nodes)
-      px
-      (let (((px1 !i32-vec) (render-node! ctx px (car nodes) ctm st depth)))
-        (render-children! ctx px1 (cdr nodes) ctm st depth))))
+    (render-loop! ctx px nodes ctm st depth nil))
 
   ;; Resolved root SVG viewport dimensions and root transform matrix.
   (struct SvgViewport

@@ -643,11 +643,26 @@
                                   ((res/Err _) nil)))
                    ((res/Err _) nil)))))))))
 
+;; Builds a depth-n nested <g> SVG document with a 4x4 rect at the leaf.
+(def- mk-deep-svg ((n i64) (open !strbuf) (close !strbuf)) -> str
+  (if (fx<= n 0)
+    (cat "<svg width=\"8\" height=\"8\">" (strbuf-to-str open) "<rect width=\"4\" height=\"4\" fill=\"#ff0000\"/>" (strbuf-to-str close) "</svg>")
+    (mk-deep-svg (fx- n 1) (strbuf-push-str! open "<g>") (strbuf-push-str! close "</g>"))))
+
+;; Verifies O(1)-stack SVG tree rendering at depth 250 under max-depth 256 (Wasm32 --wasm-no-tail-call).
+(def test-svg-deep-o1-stack () -> bool (!io !try)
+  (let* ((lim (svg/svg-limits 16777216 256 100000 64 64 4096 1000 1000 64))
+         (src (mk-deep-svg 250 (strbuf-new 1000) (strbuf-new 1200))))
+    (no-raise! "depth-250 nested <g> SVG renders cleanly in O(1) stack"
+      (lambda () -> bool
+        (match (svg/svg-render-opts src 8 8 lim nil) ((res/Ok _) t) ((res/Err _) nil))))))
+
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)
   (let* ((_ (assert! (test-crafted-hostile) "crafted hostile cases"))
          (_r (assert! (test-review-regressions) "adversarial review regressions"))
          (_o (assert! (test-overflow-and-finite-regressions) "overflow and finite regressions"))
+         (_s (assert! (test-svg-deep-o1-stack) "svg deep O(1)-stack regression"))
          (msg (run-fuzz-count 2000)))
     (cat msg " ALL_TESTS_PASSED")))
 
