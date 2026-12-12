@@ -209,12 +209,15 @@
 
 ;; Runs C baseline under ASan + UBSan + LSan when a sanitizing compiler is available ([SKIP] otherwise).
 (def- run-c-sanitizer ((td str)) -> bool (!io !fs-ro !exec)
-  (let ((pr (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+  (let* ((env-cc (sh/getenv "ALIEN_SANITIZER_CC"))
+         (pr (if (and (stringp env-cc) (fx> (len env-cc) 0) (sh/exec-p env-cc))
+               (cons 'ok env-cc)
+               (sp/probe-sanitizer-cc 'asan-ubsan nil))))
     (if (not (eq (car pr) 'ok))
       (progn (print (cat "[SKIP] bench/vision C ASan+UBSan+LSan check: " (cdr pr))) t)
       (let* ((cc (cdr pr))
              (sbin (sh/path-join td "vis_c_san"))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+             (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-no-pie" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror"
                                    "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
                                    "-o" sbin "bench/vision/vision_c.c" "-lm") "")))
         (if (not (fx= (at b 0) 0))

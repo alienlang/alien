@@ -1,0 +1,57 @@
+{
+  "suite": "vision",
+  "image_size": "2048x2048",
+  "rounds": 5,
+  "reps": 1,
+  "cpu_1c": "24",
+  "cpus_8c": "24-31",
+  "load_before": "00:00:59 up 2 days, 12:54, 0 users, load average: 20.53, 16.54, 19.35",
+  "load_after": "00:02:40 up 2 days, 12:55, 0 users, load average: 22.81, 17.87, 19.50",
+  "sanitizers": "clean (ASan + UBSan + LSan, every workload)",
+  "toolchains": {
+    "c": "gcc 15.2.1 -std=c11 -O3 -march=native",
+    "go": "go 1.27.3",
+    "node": "node v24.19.0",
+    "python": "python 3.14.10 + numpy 2.5.5"
+  },
+  "checksums": {
+    "gaussian_blur": "6cd9988b",
+    "canny_edges": "7daeafe5",
+    "lanczos3_resize": "f34ddc26",
+    "cc_harris": "0a7e3b0b"
+  },
+  "median_ms": {
+    "gaussian_blur": {
+      "alien_1c": 65.4,
+      "alien_8c": 16.7,
+      "c": 96.8,
+      "go": 130.6,
+      "node": 245.6,
+      "python": 605.2
+    },
+    "canny_edges": {
+      "alien_1c": 79.4,
+      "alien_8c": 29.4,
+      "c": 128.4,
+      "go": 181.1,
+      "node": 273.1,
+      "python": 902.6
+    },
+    "lanczos3_resize": {
+      "alien_1c": 24.6,
+      "alien_8c": 7.4,
+      "c": 25.8,
+      "go": 33.3,
+      "node": 71.2,
+      "python": 505.6
+    },
+    "cc_harris": {
+      "alien_1c": 156.1,
+      "alien_8c": 90.6,
+      "c": 209.1,
+      "go": 294.3,
+      "node": 599.2,
+      "python": 2310.4
+    }
+  }
+}
