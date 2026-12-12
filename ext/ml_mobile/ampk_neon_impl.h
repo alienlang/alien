@@ -676,7 +676,7 @@ static void ampk_dp_q4k_4r_tok1(const uint8_t *hdr, size_t h_stride, size_t h_ro
         uint8x8_t sc_g1 = vreinterpret_u8_u16(vzip2_u16(vreinterpret_u16_u8(z01a), vreinterpret_u16_u8(z23a)));
         uint8x8_t sc_g2 = vreinterpret_u8_u16(vzip1_u16(vreinterpret_u16_u8(z01b), vreinterpret_u16_u8(z23b)));
         uint8x8_t sc_g3 = vreinterpret_u8_u16(vzip2_u16(vreinterpret_u16_u8(z01b), vreinterpret_u16_u8(z23b)));
-        int16x8_t vbs = vld1q_s16((const int16_t *)(ab + 4u));
+        int16x8_t vbs = vreinterpretq_s16_u8(vld1q_u8(ab + 4u));
         int32x4_t vsm = ampk_neon_hsum4_s32(ampk_dp_q4k_mprod_u64(mn0, vbs), ampk_dp_q4k_mprod_u64(mn1, vbs),
                                             ampk_dp_q4k_mprod_u64(mn2, vbs), ampk_dp_q4k_mprod_u64(mn3, vbs));
         int32x4_t vss = z;
