@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 89 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 89 effectful]
 // effects: sys-exec=5, io=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4713,6 +4713,17 @@ fn xac_mac_commit_wave(jobs: Vec<Vec<Val>>, res_m: HashMap<i64, String>, amb_typ
     }
 }
 
+/// Populate any remaining stalled wave items with their raw `(path . src)` pairs so `out-m` never has missing indices.
+// local
+fn xac_mac_fill_raw(rem: Vec<(i64, Val)>, out_m: HashMap<i64, XacStrpair>) -> HashMap<i64, XacStrpair> {
+    if rem.is_none() {
+        out_m
+    } else {
+        let ip = head(rem);
+        xac_mac_fill_raw(tail(rem), map_put(out_m, head(ip), al_at(tail(ip), 0)))
+    }
+}
+
 /// Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
 // local
 // !caps: (!fs !exec !try)
@@ -4725,7 +4736,7 @@ fn xac_macro_modules_waves(runner: Val, ctx: Val, rem: Vec<(i64, Val)>, amb: Val
         let later = al_at(ws, 5);
         if jobs.is_none() {
             if (later.is_none() || (later.len() == rem.len())) {
-                al_at(ws, 0)
+                xac_mac_fill_raw(later, al_at(ws, 0))
             } else {
                 xac_macro_modules_waves(runner, ctx, later, amb, al_at(ws, 0), al_at(ws, 1), al_at(ws, 2), al_at(ws, 3))
             }
