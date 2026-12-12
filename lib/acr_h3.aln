@@ -442,13 +442,13 @@
          (let ((v (parse-dec (h3-header-get fields "content-length") 0 0)))
            (and (fx>= v 0) (or (not check) (fx= v n))))))))
 
-  ;; Parse a three-digit :status value, or -1.
+  ;; Parse a three-digit :status value in 100..599, or -1.
   (def- parse-status ((s str)) -> i64
     (if (not (fx= (len s) 3)) -1
       (let ((a (fx- (byte s 0) 48))
             (b (fx- (byte s 1) 48))
             (c (fx- (byte s 2) 48)))
-        (if (or (fx< a 1) (fx> a 9) (fx< b 0) (fx> b 9) (fx< c 0) (fx> c 9)) -1 (fx+ (fx* a 100) (fx+ (fx* b 10) c))))))
+        (if (or (fx< a 1) (fx> a 5) (fx< b 0) (fx> b 9) (fx< c 0) (fx> c 9)) -1 (fx+ (fx* a 100) (fx+ (fx* b 10) c))))))
 
   ;; Preserve connection-level framing errors without allocating a frame list.
   (struct H3Parsed (code i64) (fields (list (pair str str))) (status i64) (body str))

@@ -226,24 +226,134 @@
              nil))
           (t nil)))))
 
-  ;; Returns t when b is allowed inside an IP-literal host "[...]" (hex, ':', '.', unreserved, sub-delims, or '%').
-  (def- ip-lit-byte? ((b i64)) -> bool
-    (or (reg-host-byte? b) (fx= b 58) (fx= b 37)))
+  ;; Validates an RFC 3986 IPv4 dec-octet in s[start .. end) (0..255, no leading zeros).
+  (def- valid-ipv4-octet? ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (cond
+        ((or (fx<= n 0) (fx> n 3)) nil)
+        ((and (fx> n 1) (fx= (byte s start) 48)) nil)
+        (t
+         (let ((b0 (byte s start)))
+           (cond
+             ((not (digit? b0)) nil)
+             ((fx= n 1) t)
+             ((fx= n 2) (digit? (byte s (fx+ start 1))))
+             (t
+              (let ((b1 (byte s (fx+ start 1))) (b2 (byte s (fx+ start 2))))
+                (and (digit? b1) (digit? b2)
+                     (fx<= (fx+ (fx* (fx- b0 48) 100) (fx+ (fx* (fx- b1 48) 10) (fx- b2 48))) 255))))))))))
 
-  ;; Validates bytes inside an IP-literal host "[...]" over s[i .. end), rejecting malformed % escapes.
-  (def- valid-ip-lit-loop ((s str) (i i64) (end i64)) -> bool
+  ;; Validates a strict RFC 3986 IPv4address (4 dot-separated dec-octets) over s[i .. end).
+  (def- valid-ipv4-loop ((s str) (i i64) (end i64) (parts i64)) -> bool
+    (let ((dot (find-byte-in s i end 46)))
+      (cond
+        ((fx< dot 0) (and (fx= parts 3) (valid-ipv4-octet? s i end)))
+        ((fx>= parts 3) nil)
+        (t (and (valid-ipv4-octet? s i dot) (valid-ipv4-loop s (fx+ dot 1) end (fx+ parts 1)))))))
+
+  ;; Scans up to 5 hex digits from i so callers can reject >4-digit IPv6 hextets in O(1).
+  (def- scan-hex-end ((s str) (i i64) (end i64) (lim i64)) -> i64
+    (if (or (fx>= i end) (fx>= i lim) (fx< (hex-val (byte s i)) 0))
+      i
+      (scan-hex-end s (fx+ i 1) end lim)))
+
+  ;; Validates RFC 3986 IPv6address groups starting at i within s[..end), tracking group count and '::' use.
+  (def- valid-ipv6-loop ((s str) (i i64) (end i64) (groups i64) (elided bool)) -> bool
+    (if (fx>= i end)
+      nil
+      (let* ((j (scan-hex-end s i end (fx+ i 5)))
+             (hlen (fx- j i)))
+        (cond
+          ((and (fx> hlen 0) (fx< j end) (fx= (byte s j) 46))
+           (let ((tot (fx+ groups 2)))
+             (and (if elided (fx<= tot 7) (fx= tot 8))
+                  (valid-ipv4-loop s i end 0))))
+          ((or (fx<= hlen 0) (fx> hlen 4)) nil)
+          (t
+           (let ((g1 (fx+ groups 1)))
+             (cond
+               ((fx> g1 8) nil)
+               ((fx= j end) (if elided (fx<= g1 7) (fx= g1 8)))
+               ((not (fx= (byte s j) 58)) nil)
+               ((fx= (fx+ j 1) end) nil)
+               ((fx= (byte s (fx+ j 1)) 58)
+                (cond
+                  (elided nil)
+                  ((fx= (fx+ j 2) end) (fx<= g1 7))
+                  (t (valid-ipv6-loop s (fx+ j 2) end g1 t))))
+               (t (valid-ipv6-loop s (fx+ j 1) end g1 elided)))))))))
+
+  ;; Validates a strict RFC 3986 IPv6address over s[start .. end) (no brackets, no zone id).
+  (def- valid-ipv6-range? ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (cond
+        ((fx< n 2) nil)
+        ((fx= (byte s start) 58)
+         (cond
+           ((not (fx= (byte s (fx+ start 1)) 58)) nil)
+           ((fx= n 2) t)
+           (t (valid-ipv6-loop s (fx+ start 2) end 0 t))))
+        (t (valid-ipv6-loop s start end 0 nil)))))
+
+  ;; Returns t when b is an RFC 3986 unreserved byte (ALPHA / DIGIT / "-" / "." / "_" / "~").
+  (def- unreserved-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+
+  ;; Validates RFC 6874 ZoneID bytes (1*( unreserved / pct-encoded )) over s[i .. end).
+  (def- valid-zone-id-loop ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
       (let ((b (byte s i)))
         (cond
+          ((unreserved-byte? b) (valid-zone-id-loop s (fx+ i 1) end))
           ((fx= b 37)
            (if (and (fx<= (fx+ i 3) end)
                     (fx>= (hex-val (byte s (fx+ i 1))) 0)
                     (fx>= (hex-val (byte s (fx+ i 2))) 0))
-             (valid-ip-lit-loop s (fx+ i 3) end)
+             (valid-zone-id-loop s (fx+ i 3) end)
              nil))
-          ((ip-lit-byte? b) (valid-ip-lit-loop s (fx+ i 1) end))
           (t nil)))))
+
+  ;; Validates RFC 3986 IPvFuture tail bytes (1*( unreserved / sub-delims / ":" )) over s[i .. end).
+  (def- valid-ipvfuture-tail? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (or (reg-host-byte? b) (fx= b 58))
+          (valid-ipvfuture-tail? s (fx+ i 1) end)
+          nil))))
+
+  ;; Scans 1*HEXDIG of RFC 3986 IPvFuture version up to '.' in s[i .. end).
+  (def- scan-ipvfuture-dot ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46) i)
+          ((fx>= (hex-val b) 0) (scan-ipvfuture-dot s (fx+ i 1) end))
+          (t -1)))))
+
+  ;; Validates an RFC 3986 section 3.2.2 IP-literal body (IPv6address [RFC 6874 "%25" ZoneID] or IPvFuture).
+  (def- valid-ip-lit-loop ((s str) (start i64) (end i64)) -> bool
+    (if (fx>= start end)
+      nil
+      (let ((b0 (byte s start)))
+        (if (or (fx= b0 118) (fx= b0 86))
+          (let ((dot (scan-ipvfuture-dot s (fx+ start 1) end)))
+            (and (fx> dot (fx+ start 1))
+                 (fx< (fx+ dot 1) end)
+                 (valid-ipvfuture-tail? s (fx+ dot 1) end)))
+          (let ((pct (find-byte-in s start end 37)))
+            (if (fx< pct 0)
+              (valid-ipv6-range? s start end)
+              (and (fx< (fx+ pct 3) end)
+                   (fx= (byte s (fx+ pct 1)) 50)
+                   (fx= (byte s (fx+ pct 2)) 53)
+                   (valid-ipv6-range? s start pct)
+                   (valid-zone-id-loop s (fx+ pct 3) end))))))))
 
   ;; Validates an RFC 9110 section 7.2 Host header value (empty, reg-name[:port], or [IP-literal][:port]).
   ;; Rejects userinfo ('@'), paths ('/'), whitespace, CTLs, unclosed brackets, and invalid/out-of-range ports.
