@@ -817,7 +817,7 @@
   ;; Decodes TAR headers and payloads starting at pos, enforcing limits, checksums, PAX/GNU overrides, and EOF.
   (def- tar-decode-loop ((raw str) (pos i64) (n i64) (max-e i64) (max-eb i64) (max-tb i64) (rej-dup bool)
                          (gpax PaxMeta) (npax PaxMeta) (has-npax bool) (gnu-name str) (has-gnu bool)
-                         (seen (map str bool)) (cnt i64) (tot i64) (acc (list ArchiveEntry)))
+                         (seen (map str bool)) (cnt i64) (gcnt i64) (tot i64) (acc (list ArchiveEntry)))
     -> (res/Result (list ArchiveEntry) str)
     (cond
       ((fx= pos n) (res/Err "archive: tar missing EOF zero blocks"))
@@ -852,17 +852,18 @@
                              (res/Err "archive: tar truncated PAX payload")
                              (bind-ok ((pm (parse-pax-records raw data-off (fx+ data-off h-size) (pax-empty) nil)))
                                (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
-                                                gpax pm t "" nil seen cnt tot acc)))))))
+                                                gpax pm t "" nil seen cnt gcnt tot acc)))))))
                    ((fx= tf 103)
                     (cond
                       ((or has-npax has-gnu) (res/Err "archive: tar global PAX inside per-file header"))
+                      ((fx> gcnt max-e) (res/Err "archive: tar global PAX header count exceeds max-entries"))
                       ((fx> h-size (max-pax-bytes)) (res/Err "archive: tar global PAX header exceeds size limit"))
                       (t (let ((nxt (fx+ data-off (fx+ h-size (tar-pad-len h-size)))))
                            (if (fx> nxt n)
                              (res/Err "archive: tar truncated global PAX payload")
                              (bind-ok ((gpm (parse-pax-records raw data-off (fx+ data-off h-size) (pax-empty) t)))
                                (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
-                                                (pax-merge gpax gpm) (pax-empty) nil "" nil seen cnt tot acc)))))))
+                                                (pax-merge gpax gpm) (pax-empty) nil "" nil seen cnt (fx+ gcnt 1) tot acc)))))))
                    ((fx= tf 76)
                     (cond
                       ((or has-npax has-gnu) (res/Err "archive: tar stacked GNU longname header"))
@@ -875,7 +876,7 @@
                                     (trim-end (if (fx= (byte raw (fx- end-nm 1)) 0) (fx- end-nm 1) end-nm))
                                     (gnm (sub raw data-off trim-end)))
                                (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
-                                                gpax (pax-empty) nil gnm t seen cnt tot acc)))))))
+                                                gpax (pax-empty) nil gnm t seen cnt gcnt tot acc)))))))
                    ((or (fx= tf 48) (fx= tf 0) (fx= tf 53))
                     (let* ((epax (pax-merge gpax npax))
                            (raw-path (cond
@@ -917,7 +918,7 @@
                                          (seen2 (if rej-dup (put seen canon t) seen)))
                                     (tar-decode-loop raw nxt n max-e max-eb max-tb rej-dup
                                                      gpax (pax-empty) nil "" nil seen2
-                                                     (fx+ cnt 1) (fx+ tot sz) (cons ent acc))))))))))))
+                                                     (fx+ cnt 1) gcnt (fx+ tot sz) (cons ent acc))))))))))))
                    (t (res/Err (cat "archive: tar unsupported entry typeflag: " (str tf)))))))))))))
 
   ;; Unpacks a POSIX USTAR/PAX .tar byte string using explicit security and size limits.
@@ -933,7 +934,7 @@
         ((fx< n 1024) (res/Err "archive: tar truncated EOF (expected two zero blocks)"))
         (t (let (((seen0 (map str bool)) (map)))
              (tar-decode-loop raw 0 n max-e max-eb max-tb rej-dup
-                              (pax-empty) (pax-empty) nil "" nil seen0 0 0 nil))))))
+                              (pax-empty) (pax-empty) nil "" nil seen0 0 0 0 nil))))))
 
   ;; Unpacks a POSIX USTAR/PAX .tar byte string with default limits (rejecting duplicates and unsafe paths).
   (def tar-unpack ((raw str)) -> (res/Result (list ArchiveEntry) str)

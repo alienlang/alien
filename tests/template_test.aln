@@ -236,7 +236,16 @@
 (def- mk-tpl-ints ((n i64) (acc (list tpl/TplVal))) -> (list tpl/TplVal)
   (if (fx<= n 0) acc (mk-tpl-ints (fx- n 1) (cons (tpl/TInt n) acc))))
 
-;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-tag compile, 3,000-item render loop, and 3,000-item json filter.
+;; Builds a chain of d compiled partials p0 -> p1 -> ... -> p(d-1) -> "END" for O(1)-stack planning checks.
+(def- mk-partial-chain ((i i64) (d i64) (m (map str tpl/Template))) -> (map str tpl/Template)
+  (if (fx>= i d) m
+    (let ((src (if (fx= i (fx- d 1)) "END" (cat "{{> p" (str (fx+ i 1)) "}}"))))
+      (match (tpl/tpl-compile src)
+        ((res/Ok t0) (mk-partial-chain (fx+ i 1) d (put m (cat "p" (str i)) t0)))
+        ((res/Err _) m)))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-tag compile, 3,000-item render loop, 3,000-item json filter,
+;; and a 64-deep partial include chain (clamped ceiling).
 (def- wasm-stack-tests () -> (list str)
   (let* ((big-src (rep-tpl-s "{{a}}" 3000 (strbuf-new 20000)))
          (items (tpl/TMap (put (make-map) "xs" (tpl/TList (mk-tpl-ints 3000 nil)))))
@@ -246,10 +255,17 @@
                ((res/Err _) nil)))
          (c3 (match (tpl/tpl-render-str "{{{xs | json}}}" items)
                ((res/Ok s) (fx> (len s) 10000))
-               ((res/Err _) nil))))
+               ((res/Err _) nil)))
+         (p64 (mk-partial-chain 0 64 (make-map)))
+         (p65 (mk-partial-chain 0 65 (make-map)))
+         (o64 (limits 1048576 4194304 64 500000 64 nil))
+         (c4 (output? (render-with "{{> p0}}" (tpl/TMap (make-map)) o64 p64) "END"))
+         (c5 (error? (render-with "{{> p0}}" (tpl/TMap (make-map)) o64 p65) "partial depth exceeded")))
     (list (check c1 "wasm-stack 3000-tag compile")
           (check c2 "wasm-stack 3000-item render loop")
-          (check c3 "wasm-stack 3000-item json filter"))))
+          (check c3 "wasm-stack 3000-item json filter")
+          (check c4 "wasm-stack 64-deep partial chain")
+          (check c5 "wasm-stack 65-deep partial chain exceeds cap"))))
 
 ;; Test process reports the same marker without using any capabilities.
 (def main () -> str
