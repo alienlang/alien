@@ -922,7 +922,7 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
     - **565.5 KiB** gz (`1.85 MiB` raw) full Wasm binary (**>19x** smaller than ~11 MiB gz DuckDB-Wasm)
     - **103.8 KiB** (`38.9 KiB` gz) AArch64 C-ABI library
     - **2.74 MiB** gz (`9.33 MiB` raw) standalone `alien-dw` CLI
-  - Bidirectional Parquet, Arrow, Iceberg v2, and Nimble-compatible columnar streams, plus **26** verified PTX kernels
+  - Parquet, Arrow IPC, Iceberg v2, and Nimble-compatible columnar codecs (bidirectional PyArrow Parquet/Arrow interop, DuckDB/`chdb` Parquet read parity), plus **26** verified PTX kernels
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
