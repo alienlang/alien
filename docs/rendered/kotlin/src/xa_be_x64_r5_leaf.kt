@@ -6977,10 +6977,10 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
     val a2 = xaAsm(
         a1,
         movRr(10L, 15L),
-        addRi(10L, 4096L),
+        addRi(10L, 14336L),
         cmpRi(7L, 0L),
         jcc("e", "Lr5j_ac_b0"),
-        addRi(10L, 1024L),
+        addRi(10L, 2048L),
         label("Lr5j_ac_b0"),
         movRr(7L, 15L),
         addRi(7L, 10240L),
@@ -7011,10 +7011,11 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         jcc("b", "Lr5j_ac_sym"),
         subRi(9L, 16L),
         movMr(4L, 504L, 0L),
-        movRm32(0L, 10L, 960L),
+        movRm(0L, 10L, 1920L),
         movRr(1L, 0L),
-        shrRi(1L, 16L),
-        andRi(0L, 65535L)
+        shrRi(1L, 32L),
+        shlRi(0L, 32L),
+        shrRi(0L, 32L)
     )
     val a3 = xaR5xJpegPut64(a2c, "Lr5j_zr_nf", "Lr5j_zr_fl")
     val a4 = xaAsm(
@@ -7028,19 +7029,16 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         movRr(1L, 2L),
         shrRi(1L, 16L),
         andRi(2L, 65535L),
-        movRr(11L, 9L),
-        shlRi(11L, 4L),
-        orRr(11L, 1L),
-        shlRi(11L, 2L),
-        addRr(11L, 10L),
-        movRm32(0L, 11L, 0L),
-        movRr(6L, 0L),
-        shrRi(6L, 16L),
-        andRi(0L, 65535L),
-        shlRcl(0L),
-        orRr(0L, 2L),
-        addRr(6L, 1L),
-        movRr(1L, 6L)
+        shlRi(9L, 4L),
+        orRr(9L, 1L),
+        shlRi(9L, 3L),
+        addRr(9L, 10L),
+        movRm(0L, 9L, 0L),
+        movRr(1L, 0L),
+        shrRi(1L, 32L),
+        shlRi(0L, 32L),
+        shrRi(0L, 32L),
+        orRr(0L, 2L)
     )
     val a5 = xaR5xJpegPut64(a4, "Lr5j_ac_nf", "Lr5j_ac_fl")
     val a6 = xaAsm(
@@ -7049,10 +7047,11 @@ private fun xaR5xJpegEncHuffBlk(acc: Any?): Any? {
         label("Lr5j_ac_end"),
         cmpRi(3L, 62L),
         jcc("ge", "Lr5j_blk_done"),
-        movRm32(0L, 10L, 0L),
+        movRm(0L, 10L, 0L),
         movRr(1L, 0L),
-        shrRi(1L, 16L),
-        andRi(0L, 65535L)
+        shrRi(1L, 32L),
+        shlRi(0L, 32L),
+        shrRi(0L, 32L)
     )
     val a7 = xaR5xJpegPut64(a6, "Lr5j_eb_nf", "Lr5j_eb_fl")
     return a7
