@@ -1091,7 +1091,6 @@
         ((not (in-range n 0 200000)) (res/Err "graph: vertex count out of range (0..200000)"))
         ((not (and (fx= m (len v)) (fx= m (len w)) (fx<= m 1000000)))
          (res/Err "graph: mismatched or oversized packed edge arrays"))
-        ((fx= (int n) 0) (res/Ok (make-mst 0 nil 0)))
         ((fx= m 0) (res/Ok (make-mst 0 nil (int n))))
         (t (mst-packed-scan (i32-vec-make (fx+ (fxshl m 1) 2050) 0) u v w (int n) 0 m 0
              (weight-limit) (fx- 0 (weight-limit)))))))

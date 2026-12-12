@@ -1,5 +1,7 @@
 ;;; Fail-closed regression and deterministic mixed invalid-input campaign under native and GC64K.
 (import sat_cdcl :as s)
+(import sat_arena :as a)
+(import sat_check :as sc)
 (import sat_maxsat :as m)
 (import sat_dlx :as d)
 (import sat_gen :as g)
@@ -172,6 +174,21 @@
          ((r/Ok (s/CdclSat model)) (and (fx= (len model) n) (fx= (i32-vec-ref model 0) 1)))
          (_ nil))))))
 
+;; Fills n DRUP deletion records [-2, 4, 6] followed by RUP unit [1, 2] and empty clause [0] to stress run-flat O(1) stack.
+(def- fill-drup-dels ((v !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n)
+    (i32-vec-set (i32-vec-set (i32-vec-set v (fx* n 3) 1) (fx+ (fx* n 3) 1) 2) (fx+ (fx* n 3) 2) 0)
+    (let ((p (fx* i 3)))
+      (fill-drup-dels (i32-vec-set (i32-vec-set (i32-vec-set v p -2) (fx+ p 1) 4) (fx+ p 2) 6) (fx+ i 1) n))))
+
+;; Verifies check-drup-flat replays 6,000 clause deletions + RUP refutation in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- drup-delete-deep-stack? () -> bool
+  (let* ((raw (i32-vec-from-list (list 1 2 0 1 -2 0 -1 2 0 -1 -2 0)))
+         (norm (a/arena-normalize raw (len raw) 3))
+         (n 6000)
+         (proof (fill-drup-dels (i32-vec-make (fx+ (fx* n 3) 3) 0) 0 n)))
+    (sc/check-drup-flat norm 3 proof 0 (len proof))))
+
 ;; Runs at -O2 and with a 64 KiB nursery; only a complete success emits the gate marker.
 (def main () -> str
   (let* ((p (s/sat-default-limits)) (base (vec (i64-vec-make 1 1)))
@@ -179,5 +196,5 @@
     (match solver
       ((r/Ok template)
        (let ((count (trials 0 p template)))
-         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p) (regression-paths? p) (dlx-pins? p) (assumption-deep-stack? p)) " ALL_TESTS_PASSED" " FAIL"))))
+         (cat (str count) (if (and (fx= count 51200) (budgets?) (reject-reader-certificates? p) (regression-paths? p) (dlx-pins? p) (assumption-deep-stack? p) (drup-delete-deep-stack?)) " ALL_TESTS_PASSED" " FAIL"))))
       (_ "FAIL: setup"))))
