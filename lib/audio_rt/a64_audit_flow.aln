@@ -379,8 +379,8 @@
                ((and (fx= sf 0) (fx= cc (enc/CC-LT)) (fx= rm lrg)
                      (match vn ((av/AVConst lo) (and (fx>= lo 0) (fx< lo 2147483648) (equal vn rval))) (_ nil)))
                 (match vn ((av/AVConst lo) (cons (av/AVRange lo 2147483647 1 2) "")) (_ (cons (av/AVTop) ""))))
-               ;; Upper clamp: `cmp x, hi; csel rd, hi, x, gt` -> `[lo, hi]`
-               ((and (fx= cc (enc/CC-GT)) (fx= rm lrg)
+               ;; Upper clamp: `cmp x, hi; csel rd, hi, x, gt` -> `[lo, hi]` (requires `signed-nonneg-p` on `lval`!)
+               ((and (fx= cc (enc/CC-GT)) (fx= rm lrg) (signed-nonneg-p sf lval)
                      (match vn ((av/AVConst hi) (and (fx>= hi 0) (fx< hi 1073741824) (equal vn rval))) (_ nil)))
                 (match vn
                   ((av/AVConst hi)
