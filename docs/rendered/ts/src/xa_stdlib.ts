@@ -599,24 +599,22 @@ export function xaStdScanRun(s: unknown, idx: unknown, n: unknown, term: unknown
 export function xaStdScanStr(s: string, idx: bigint, n: bigint, acc: readonly unknown[], term: bigint): [bigint | null, string] {
   const e = xaStdScanRun(s, idx, n, term);
   const acc2 = ((e > idx) ? cons(al_sub(s, idx, e), acc) : acc);
-  if (((e + 1n) >= n)) {
-    if (((e < n) && al_equal(al_at(s, e), term))) {
-      return [(e + 1n), xaStdJoinRev(acc2)];
+  if ((al_wrap((e + 1n)) >= n)) {
+    if (((e < n) && (al_at(s, e) === term))) {
+      return [al_wrap((e + 1n)), xaStdJoinRev(acc2)];
     } else {
-      return [null, (al_equal(term, 34n) ? "Unterminated string literal" : "Unterminated |symbol|")];
+      return xaStdUnclosedToken(term);
     }
-  } else if (al_equal(al_at(s, e), term)) {
-    return [(e + 1n), xaStdJoinRev(acc2)];
+  } else if ((al_at(s, e) === term)) {
+    return [al_wrap((e + 1n)), xaStdJoinRev(acc2)];
   } else {
-    return xaStdScanStrEsc(s, e, n, acc2, term);
+    return xaStdScanStr(s, al_wrap((e + 2n)), n, cons(xaStdUnesc(stringRef(s, al_wrap((e + 1n)))), acc2), term);
   }
 }
 
-/** Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning. */
+/** Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive). */
 export function xaStdScanStrEsc(s: string, idx: bigint, n: bigint, acc: readonly unknown[], term: bigint): [bigint | null, string] {
-  const nxtch = stringRef(s, (idx + 1n));
-  const rep = xaStdUnesc(nxtch);
-  return xaStdScanStr(s, (idx + 2n), n, cons(rep, acc), term);
+  return xaStdScanStr(s, al_wrap((idx + 2n)), n, cons(xaStdUnesc(stringRef(s, al_wrap((idx + 1n)))), acc), term);
 }
 
 /** Slices one delimited token with no temporary chunk list on the common unescaped path. */
@@ -629,7 +627,7 @@ export function xaStdReadDelimited(s: string, idx: bigint, n: bigint, term: bigi
   } else if ((al_wrap((end + 1n)) >= n)) {
     return xaStdUnclosedToken(term);
   } else {
-    return xaStdScanStrEsc(s, end, n, ((end > idx) ? [al_sub(s, idx, end)] : null), term);
+    return xaStdScanStr(s, al_wrap((end + 2n)), n, cons(xaStdUnesc(stringRef(s, al_wrap((end + 1n)))), ((end > idx) ? [al_sub(s, idx, end)] : null)), term);
   }
 }
 
@@ -967,7 +965,9 @@ export function xaStdParseRparen(s: string, idx: bigint, n: bigint, items: unkno
     const val = xaStdCloseFrame(kind, items);
     const parent = head(parents);
     const head_2 = head(parent);
-    return xaStdAttach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents));
+    const ppfx = tail(parent);
+    const v = ((ppfx === null) ? val : xaStdWrapQuotes(val, ppfx));
+    return xaStdParseLoop(s, idx, n, cons(v, tail(head_2)), null, head(head_2), tail(parents));
   }
 }
 
@@ -977,7 +977,9 @@ export function xaStdParseDelimited(s: string, idx: bigint, n: bigint, items: un
   if ((nidx === null)) {
     return [sym("err"), sv];
   } else {
-    return xaStdAttach(((cc === 124n) ? stringToSymbol(sv) : sv), s, nidx, n, items, pfx, kind, parents);
+    const val = ((cc === 124n) ? stringToSymbol(sv) : sv);
+    const v = ((pfx === null) ? val : xaStdWrapQuotes(val, pfx));
+    return xaStdParseLoop(s, nidx, n, cons(v, items), null, kind, parents);
   }
 }
 

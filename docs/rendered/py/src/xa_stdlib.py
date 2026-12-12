@@ -508,21 +508,19 @@ def xa_std_scan_run(s, idx, n, term):
 def xa_std_scan_str(s: str, idx: int, n: int, acc: list[Any], term: int) -> tuple[int | None, str]:
     e = xa_std_scan_run(s, idx, n, term)
     acc2 = (cons(al_sub(s, idx, e), acc) if (e > idx) else acc)
-    if ((e + 1) >= n):
-        if ((e < n) and al_equal(al_at(s, e), term)):
-            return ((e + 1), xa_std_join_rev(acc2))
+    if (al_wrap((e + 1)) >= n):
+        if ((e < n) and al_num_eq(al_at(s, e), term)):
+            return (al_wrap((e + 1)), xa_std_join_rev(acc2))
         else:
-            return (None, ("Unterminated string literal" if al_equal(term, 34) else "Unterminated |symbol|"))
-    elif al_equal(al_at(s, e), term):
-        return ((e + 1), xa_std_join_rev(acc2))
+            return xa_std_unclosed_token(term)
+    elif al_num_eq(al_at(s, e), term):
+        return (al_wrap((e + 1)), xa_std_join_rev(acc2))
     else:
-        return xa_std_scan_str_esc(s, e, n, acc2, term)
+        return xa_std_scan_str(s, al_wrap((e + 2)), n, cons(xa_std_unesc(string_ref(s, al_wrap((e + 1)))), acc2), term)
 
-# Consumes one backslash-escaped character inside a string or |symbol| and resumes scanning.
+# Consumes one backslash-escaped character; kept for bootstrap stdlib parity (xa-std-scan-str is self-tail-recursive).
 def xa_std_scan_str_esc(s: str, idx: int, n: int, acc: list[Any], term: int) -> tuple[int | None, str]:
-    nxtch = string_ref(s, (idx + 1))
-    rep = xa_std_unesc(nxtch)
-    return xa_std_scan_str(s, (idx + 2), n, cons(rep, acc), term)
+    return xa_std_scan_str(s, al_wrap((idx + 2)), n, cons(xa_std_unesc(string_ref(s, al_wrap((idx + 1)))), acc), term)
 
 # Slices one delimited token with no temporary chunk list on the common unescaped path.
 def xa_std_read_delimited(s: str, idx: int, n: int, term: int) -> tuple[int | None, str]:
@@ -534,7 +532,10 @@ def xa_std_read_delimited(s: str, idx: int, n: int, term: int) -> tuple[int | No
     elif (al_wrap((end + 1)) >= n):
         return xa_std_unclosed_token(term)
     else:
-        return xa_std_scan_str_esc(s, end, n, ([al_sub(s, idx, end)] if (end > idx) else None), term)
+        return xa_std_scan_str(s, al_wrap((end + 2)), n, cons(
+            xa_std_unesc(string_ref(s, al_wrap((end + 1)))),
+            ([al_sub(s, idx, end)] if (end > idx) else None)
+        ), term)
 
 # Reads one string token, preserving its case and bytes.
 def xa_std_tok_str(s: str, idx: int, n: int) -> tuple[int | None, str]:
@@ -817,7 +818,9 @@ def xa_std_parse_rparen(s: str, idx: int, n: int, items, pfx, kind: int, parents
         val = xa_std_close_frame(kind, items)
         parent = head(parents)
         head_2 = head(parent)
-        return xa_std_attach(val, s, idx, n, tail(head_2), tail(parent), head(head_2), tail(parents))
+        ppfx = tail(parent)
+        v = (val if (ppfx is None) else xa_std_wrap_quotes(val, ppfx))
+        return xa_std_parse_loop(s, idx, n, cons(v, tail(head_2)), None, head(head_2), tail(parents))
 
 # Reads an escaped string or symbol (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 def xa_std_parse_delimited(s: str, idx: int, n: int, items, pfx, kind: int, parents, cc: int) -> tuple[str, Any]:
@@ -825,7 +828,9 @@ def xa_std_parse_delimited(s: str, idx: int, n: int, items, pfx, kind: int, pare
     if (nidx is None):
         return [sym("err"), sv]
     else:
-        return xa_std_attach((string_to_symbol(sv) if al_num_eq(cc, 124) else sv), s, nidx, n, items, pfx, kind, parents)
+        val = (string_to_symbol(sv) if al_num_eq(cc, 124) else sv)
+        v = (val if (pfx is None) else xa_std_wrap_quotes(val, pfx))
+        return xa_std_parse_loop(s, nidx, n, cons(v, items), None, kind, parents)
 
 # Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 # Strictly self-tail-recursive so Wasm32 `--wasm-no-tail-call` parses arbitrarily large inputs in O(1) stack.
