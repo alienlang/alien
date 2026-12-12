@@ -8,11 +8,13 @@
 (module peg_vm
   (import result :as r)
   (import peg_syntax :as syn)
+  (import peg_opt :as opt)
+  (import peg_fast :as fast)
   (export PegGrammar make-peggrammar peggrammar-p
           peggrammar-code peggrammar-sets peggrammar-lits peggrammar-labels
           peggrammar-rule-names peggrammar-rule-pcs peggrammar-rule-lr
           peggrammar-rule-index peggrammar-cap-names peggrammar-start-rule
-          peggrammar-limits peggrammar-capture-mode
+          peggrammar-limits peggrammar-capture-mode peggrammar-fast
           compile-validated vm-parse vm-parse-stepped vm-find-all vm-match-at)
 
   ;; ---------------------------------------------------------------------------
@@ -121,7 +123,8 @@
     (cap-names (vec str))
     (start-rule i64)
     (limits syn/PegLimits)
-    (capture-mode sym))
+    (capture-mode sym)
+    (fast (? opt/FastPlan)))
 
   ;; O(1)-cons compilation builder accumulating reversed instruction words, deferred patches, and intern tables.
   (struct EmitState
@@ -687,7 +690,8 @@
                (code (patch-calls c1 0 pc-end rpcs))
                (ns (emitstate-nsets esf))
                (sets (pack-sets (emitstate-sets esf) (fx- ns 1) (i32-vec-make (fxshl ns 3) 0)))
-               (bsets (expand-bsets sets 0 ns (u8-vec-make (fxshl ns 8) 0))))
+               (bsets (expand-bsets sets 0 ns (u8-vec-make (fxshl ns 8) 0)))
+               (fp (if opt (opt/compile-fast-plan vg cap-mode (syn/peglimits-max-instructions lim) inl) nil)))
           (r/Ok (make-peggrammar
                   code sets bsets
                   (apply vec (reverse (emitstate-lits esf)))
@@ -695,7 +699,7 @@
                   (collect-rule-names rules 0 nr nil)
                   rpcs (syn/validatedgrammar-is-lr vg) rmap
                   (apply vec (reverse (emitstate-caps esf)))
-                  sidx lim cap-mode))))))
+                  sidx lim cap-mode fp))))))
 
   ;; ---------------------------------------------------------------------------
   ;; VM hot helpers & inline zero-spill macros (keeping >99% of execution in vm-loop)
@@ -1841,6 +1845,41 @@
              (dout (run-vm-core g inp start-pos sidx dlim memo-on t nil)))
         (make-vm-error g inp (vmout-st dout) extra-pos extra-msg))))
 
+  ;; Executes the memo-free FastPlan path for vm-parse-stepped, falling back to canonical diag-error on mismatch.
+  (def- vm-parse-fast ((g PegGrammar) (fp opt/FastPlan) (inp str) (start-pos i64) (sidx i64)
+                       (lim syn/PegLimits) (opts syn/PegParseOpts)) -> (pair (r/Result syn/PegNode syn/PegError) i64)
+    (let* ((n (len inp))
+           (fout (fast/run-fast-vm fp inp start-pos sidx lim))
+           (epos (fast/fastout-end-pos fout))
+           (used (fast/fastout-steps-used fout))
+           (memo-on (syn/pegparseopts-memo opts)))
+      (cond
+        ((fx< epos 0)
+         (let ((ec (fast/fastout-err-code fout)))
+           (if (fx>= ec 2)
+             (cons (r/Err (fast/fast-limit-error inp ec (fast/fastout-err-pos fout))) used)
+             (cons (r/Err (diag-error g inp start-pos sidx lim memo-on (i32-vec-make 32 0) start-pos "")) used))))
+        ((and (syn/pegparseopts-full-match opts) (not (fx= epos n)))
+         (cons (r/Err (diag-error g inp start-pos sidx lim memo-on (i32-vec-make 32 0) epos "end of input")) used))
+        (t
+         (let* ((sname (vec-ref (peggrammar-rule-names g) sidx))
+                (tmode (syn/pegparseopts-text-mode opts))
+                (max-n (syn/peglimits-max-nodes lim))
+                (max-d (syn/peglimits-max-ast-depth lim))
+                (max-tb (syn/peglimits-max-text-bytes lim)))
+           (match (fast/build-ast-flat (opt/fastplan-cap-names fp) inp (fast/fastout-cap-log fout)
+                    (fast/fastout-cap-len fout) max-n max-d max-tb tmode (opt/fastplan-has-lr fp))
+             ((r/Err msg)
+              (let ((lc (syn/offset-line-col inp epos)))
+                (cons (r/Err (syn/make-pegerror epos (car lc) (cdr lc) (list msg))) used)))
+             ((r/Ok bt)
+              (match (finalize-root sname inp start-pos epos (vec-ref bt 0) tmode
+                       (fx- max-n (vec-ref bt 1)) (fx- max-tb (vec-ref bt 2)))
+                ((r/Err msg)
+                 (let ((lc (syn/offset-line-col inp epos)))
+                   (cons (r/Err (syn/make-pegerror epos (car lc) (cdr lc) (list msg))) used)))
+                ((r/Ok ft) (cons (r/Ok (vec-ref ft 0)) used))))))))))
+
   ;; Runs a full or prefix parse returning (result . steps-used).
   (def vm-parse-stepped ((g PegGrammar) (inp str) (start-pos i64)
                          (opts syn/PegParseOpts)) -> (pair (r/Result syn/PegNode syn/PegError) i64)
@@ -1854,6 +1893,10 @@
          (cons (r/Err (syn/make-pegerror 0 1 1 (list "limit: input exceeds max-input-bytes"))) 1))
         ((or (fx< start-pos 0) (fx> start-pos n))
          (cons (r/Err (syn/make-pegerror 0 1 1 (list "invalid start offset"))) 1))
+        ((not (null (peggrammar-fast g)))
+         (let ((fp (peggrammar-fast g)))
+           (if (null fp) (cons (r/Err (syn/make-pegerror 0 1 1 (list "internal error"))) 1)
+             (vm-parse-fast g fp inp start-pos sidx lim opts))))
         (t
          (let* ((memo-on (syn/pegparseopts-memo opts))
                 (out (run-vm-core g inp start-pos sidx lim memo-on nil nil))
@@ -1946,5 +1989,8 @@
            (sidx (resolve-start-idx g opts)))
       (if (or (fx< sidx 0) (fx> n (syn/peglimits-max-input-bytes lim)) (fx< start-pos 0) (fx> start-pos n))
         -1
-        (let ((epos (vmout-end-pos (run-vm-core g inp start-pos sidx lim (syn/pegparseopts-memo opts) nil nil))))
+        (let* ((fp (peggrammar-fast g))
+               (epos (if (not (null fp))
+                       (with-arena (fast/fastout-end-pos (fast/run-fast-vm fp inp start-pos sidx lim)))
+                       (vmout-end-pos (run-vm-core g inp start-pos sidx lim (syn/pegparseopts-memo opts) nil nil)))))
           (if (and (syn/pegparseopts-full-match opts) (not (fx= epos n))) -1 epos))))))
