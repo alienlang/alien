@@ -21,13 +21,16 @@
 ;; Parses options.
 (def- parse-opts ((xs (list str)) (o Opts)) -> Opts
   (cond
-    ((or (null xs) (null (cdr xs))) o)
+    ((null xs) o)
+    ((equal (car xs) "--out-json")
+     (if (null (cdr xs)) (error "--out-json requires a path")
+       (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (opts-reps o) (opts-rounds o) (opts-threads o) (opts-cpu o) (car (cdr xs))))))
+    ((null (cdr xs)) o)
     ((equal (car xs) "--seconds") (parse-opts (cdr (cdr xs)) (make-opts (pos-int (car (cdr xs)) 60) (opts-reps o) (opts-rounds o) (opts-threads o) (opts-cpu o) (opts-out o))))
     ((equal (car xs) "--reps") (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (pos-int (car (cdr xs)) 5) (opts-rounds o) (opts-threads o) (opts-cpu o) (opts-out o))))
     ((equal (car xs) "--rounds") (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (opts-reps o) (pos-int (car (cdr xs)) 3) (opts-threads o) (opts-cpu o) (opts-out o))))
     ((equal (car xs) "--threads") (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (opts-reps o) (opts-rounds o) (pos-int (car (cdr xs)) 16) (opts-cpu o) (opts-out o))))
     ((equal (car xs) "--cpu") (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (opts-reps o) (opts-rounds o) (opts-threads o) (pos-int (car (cdr xs)) 2) (opts-out o))))
-    ((equal (car xs) "--out-json") (parse-opts (cdr (cdr xs)) (make-opts (opts-seconds o) (opts-reps o) (opts-rounds o) (opts-threads o) (opts-cpu o) (car (cdr xs)))))
     (t (parse-opts (cdr xs) o))))
 
 ;; A positive integer or dflt.
