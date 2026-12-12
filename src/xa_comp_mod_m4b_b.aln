@@ -1491,20 +1491,20 @@
 ;; SSA `(l.add (imm-i k) (imm-i 0))` constant definition (valid everywhere in SSA scope).
 (def xa-air-opt-l-op-const-i64-x (opnd ci64-m valtbl blocks)
   (let ((c0 (xa-air-opt-l-op-const-i64 opnd ci64-m)))
-    (if (not (null c0))
-      c0
-      (if (and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks)))
-        (let* ((site (xa-air-opt-licm-site (xa-air-v-op-arg1 opnd) valtbl blocks))
-               (dins (if (null site) nil (nth 1 site))))
-          (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "l.add"))
-            (let ((da (xa-air-inst-args dins)))
-              (if (and (pairp da) (pairp (cdr da)) (null (cdr (cdr da)))
-                       (eq (xa-air-v-op-tag (nth 0 da)) 'imm-i) (eq (xa-air-v-op-tag (nth 1 da)) 'imm-i)
-                       (= (xa-air-v-op-arg1 (nth 1 da)) 0))
-                (cons t (xa-air-v-op-arg1 (nth 0 da)))
-                nil))
-            nil))
-        nil))))
+    (cond
+      ((not (null c0)) c0)
+      ((and (eq (xa-air-v-op-tag opnd) 'var) (not (null valtbl)) (not (null blocks)))
+       (let* ((site (xa-air-opt-licm-site (xa-air-v-op-arg1 opnd) valtbl blocks))
+              (dins (if (null site) nil (nth 1 site))))
+         (if (and (not (null dins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op dins)) "l.add"))
+           (let ((da (xa-air-inst-args dins)))
+             (if (and (pairp da) (pairp (cdr da)) (null (cdr (cdr da)))
+                      (eq (xa-air-v-op-tag (nth 0 da)) 'imm-i) (eq (xa-air-v-op-tag (nth 1 da)) 'imm-i)
+                      (= (xa-air-v-op-arg1 (nth 1 da)) 0))
+               (cons t (xa-air-v-op-arg1 (nth 0 da)))
+               nil))
+           nil)))
+      (t nil))))
 
 ;; Folds trivial zero-operand `l.{add,sub,mul}.ovf` identities (never overflows) and propagates `tag0`.
 (def xa-air-opt-l-sr-overflow ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
@@ -1623,12 +1623,13 @@
     (if (null eop)
       nil
       (let* ((kv0 (xa-air-opt-l-hconst-fix eop (vec-ref fx 2) (vec-ref fx 0)))
-             (kv (if (not (null kv0))
-                   kv0
-                   (if (and (eq (xa-air-v-op-tag eop) 'var)
-                            (xa-air-opt-l-val-has-fix-p eop (vec-ref fx 2) (vec-ref fx 0)))
-                     (xa-air-opt-l-range-singleton (xa-air-v-val-facts (xa-air-v-op-arg1 eop) (vec-ref fx 2)))
-                     nil))))
+             (kv
+               (cond
+                 ((not (null kv0)) kv0)
+                 ((and (eq (xa-air-v-op-tag eop) 'var)
+                       (xa-air-opt-l-val-has-fix-p eop (vec-ref fx 2) (vec-ref fx 0)))
+                  (xa-air-opt-l-range-singleton (xa-air-v-val-facts (xa-air-v-op-arg1 eop) (vec-ref fx 2))))
+                 (t nil))))
         (if (null kv) nil (* kv 8))))))
 
 ;; Find the `idx`-th argument on the first `blk-ref` in `ops` targeting `hnm`, else nil.
@@ -1882,7 +1883,9 @@
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
            (blks (if (not (has esc nm)) (xa-air-fn-blocks fn) nil))
            (nb (if (vecp blks) (vec-len blks) 0))
-           (ok (and (fx>= nb 1) (xa-air-pwf-ptw-no-self-call-p blks 0 nb nm)
+           (ok (and (fx>= nb 1)
+                    (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "h-final"))
+                    (xa-air-pwf-ptw-no-self-call-p blks 0 nb nm)
                     (not (has (xa-air-fn-blkidx fn) "ptwc_pre0"))
                     (not (xa-air-pwf-ptw-has-ptwc-p (map-keys (xa-air-fn-valtbl fn)))))))
       (if (not ok)

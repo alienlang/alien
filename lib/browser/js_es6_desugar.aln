@@ -101,6 +101,8 @@
       (if (fx< p 0) t
         (let ((b (byte s p)))
           (cond
+            ;; Postfix `++` / `--` can never precede a JS regex literal (`a++ / b` is division).
+            ((and (or (fx= b 43) (fx= b 45)) (fx> p 0) (fx= (byte s (fx- p 1)) b)) nil)
             ((or (fx= b 40) (fx= b 91) (fx= b 123) (fx= b 44) (fx= b 59) (fx= b 58)
                  (fx= b 61) (fx= b 33) (fx= b 63) (fx= b 43) (fx= b 45) (fx= b 42)
                  (fx= b 37) (fx= b 38) (fx= b 124) (fx= b 94) (fx= b 126) (fx= b 60) (fx= b 62)) t)
@@ -250,73 +252,127 @@
   (def- at-arrow? ((s str) (i i64) (n i64)) -> bool
     (and (fx< (fx+ i 1) n) (fx= (byte s i) 61) (fx= (byte s (fx+ i 1)) 62)))
 
-  ;; Token-aware scan: true if `s[i..end)` references lexical `this`, `arguments`, `super`, or `new.target`
-  ;; outside strings, regexes, comments, property names (`.this`), and nested `function(...) { ... }` bodies.
+  ;; Skip parenthesized parameter list starting at `i` (one past `(`), honoring comments, strings, regexes, and templates.
+  ;; Returns index past matching `)`, or -1 on unterminated comment/paren (fail-closed).
   (def- skip-paren ((s str) (i i64) (n i64) (dep i64)) -> i64
-    (if (fx>= i n) n
+    (if (fx>= i n) -1
       (let ((c (byte s i)))
         (cond
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+           (skip-paren s (skip-line-comment s (fx+ i 2) n) n dep))
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) -1 (skip-paren s ni n dep))))
+          ((and (fx= c 47) (regex-can-start? s i))
+           (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
+             (if (fx< ni 0) (skip-paren s (fx+ i 1) n dep) (skip-paren s ni n dep))))
           ((or (fx= c 34) (fx= c 39)) (skip-paren s (skip-quoted s (fx+ i 1) n c) n dep))
+          ((fx= c 96) (skip-paren s (skip-backtick s (fx+ i 1) n 0) n dep))
           ((fx= c 40) (skip-paren s (fx+ i 1) n (fx+ dep 1)))
           ((fx= c 41) (if (fx= dep 1) (fx+ i 1) (skip-paren s (fx+ i 1) n (fx- dep 1))))
           (t (skip-paren s (fx+ i 1) n dep))))))
 
+  ;; Scan template literal starting at `i` (one past opening `` ` ``) for lexical `this`/`arguments`/`super`/`new.target`
+  ;; inside `${...}` interpolations; returns index past closing `` ` `` if clean, or -1 if lexical binding found / malformed.
+  (def- tpl-scan-lexical-this ((s str) (i i64) (n i64) (dep i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH))) -1)
+      ((fx= (byte s i) 92) (if (fx< (fx+ i 1) n) (tpl-scan-lexical-this s (fx+ i 2) n dep) -1))
+      ((fx= (byte s i) 96) (fx+ i 1))
+      ((and (fx= (byte s i) 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 123))
+       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 dep)))
+         (cond
+           ((fx< ex-end 0) -1)
+           ((body-uses-lexical-this-d? s (fx+ i 2) ex-end (fx+ dep 1)) -1)
+           (t (tpl-scan-lexical-this s (fx+ ex-end 1) n dep)))))
+      (t (tpl-scan-lexical-this s (fx+ i 1) n dep))))
+
+  (def- body-uses-lexical-this-d? ((s str) (i i64) (n i64) (dep i64)) -> bool
+    (cond
+      ((fx> dep (V18-ES6-MAX-DEPTH)) t)
+      ((fx>= i n) nil)
+      (t
+       (let ((c (byte s i)))
+         (cond
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+            (body-uses-lexical-this-d? s (skip-line-comment s (fx+ i 2) n) n dep))
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+            (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) t (body-uses-lexical-this-d? s ni n dep))))
+           ((and (fx= c 47) (regex-can-start? s i))
+            (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
+              (if (fx< ni 0) (body-uses-lexical-this-d? s (fx+ i 1) n dep) (body-uses-lexical-this-d? s ni n dep))))
+           ((or (fx= c 34) (fx= c 39)) (body-uses-lexical-this-d? s (skip-quoted s (fx+ i 1) n c) n dep))
+           ((fx= c 96)
+            (let ((ni (tpl-scan-lexical-this s (fx+ i 1) n dep)))
+              (if (fx< ni 0) t (body-uses-lexical-this-d? s ni n dep))))
+           ((ident-start? c)
+            (let* ((ie (ident-end s i n))
+                   (id (sub s i ie))
+                   (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
+              (cond
+                ((and (not prev-dot) (equal id "function"))
+                 ;; Skip nested ordinary `function [name](...) { ... }` which binds its own `this`/`arguments` (fail-closed on malformed).
+                 (let* ((p0 (skip-ws s ie n))
+                        (p1 (if (and (fx< p0 n) (ident-start? (byte s p0))) (skip-ws s (ident-end s p0 n) n) p0))
+                        (p2-raw (if (and (fx< p1 n) (fx= (byte s p1) 40)) (skip-paren s (fx+ p1 1) n 1) -1))
+                        (p2 (if (fx>= p2-raw 0) (skip-ws s p2-raw n) -1))
+                        (rb (if (and (fx>= p2 0) (fx< p2 n) (fx= (byte s p2) 123)) (find-block-close s (fx+ p2 1) n 1) -1)))
+                   (if (fx< rb 0) t (body-uses-lexical-this-d? s (fx+ rb 1) n dep))))
+                ((and (not prev-dot) (or (equal id "this") (equal id "arguments") (equal id "super"))) t)
+                ((and (not prev-dot) (equal id "new"))
+                 (let ((p0 (skip-ws s ie n)))
+                   (if (and (fx< p0 n) (fx= (byte s p0) 46))
+                     (let* ((p1 (skip-ws s (fx+ p0 1) n)) (p2 (ident-end s p1 n)))
+                       (if (equal (sub s p1 p2) "target") t (body-uses-lexical-this-d? s p2 n dep)))
+                     (body-uses-lexical-this-d? s ie n dep))))
+                (t (body-uses-lexical-this-d? s ie n dep)))))
+           (t (body-uses-lexical-this-d? s (fx+ i 1) n dep)))))))
+
   (def- body-uses-lexical-this? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-           (body-uses-lexical-this? s (skip-line-comment s (fx+ i 2) n) n))
-          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) t (body-uses-lexical-this? s ni n))))
-          ((and (fx= c 47) (regex-can-start? s i))
-           (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
-             (if (fx< ni 0) (body-uses-lexical-this? s (fx+ i 1) n) (body-uses-lexical-this? s ni n))))
-          ((or (fx= c 34) (fx= c 39)) (body-uses-lexical-this? s (skip-quoted s (fx+ i 1) n c) n))
-          ((fx= c 96) (body-uses-lexical-this? s (skip-backtick s (fx+ i 1) n 0) n))
-          ((ident-start? c)
-           (let* ((ie (ident-end s i n))
-                  (id (sub s i ie))
-                  (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
-             (cond
-               ((and (not prev-dot) (equal id "function"))
-                ;; Skip nested ordinary `function [name](...) { ... }` which binds its own `this`/`arguments`.
-                (let* ((p0 (skip-ws s ie n))
-                       (p1 (if (and (fx< p0 n) (ident-start? (byte s p0))) (skip-ws s (ident-end s p0 n) n) p0))
-                       (p2 (if (and (fx< p1 n) (fx= (byte s p1) 40)) (skip-ws s (skip-paren s (fx+ p1 1) n 1) n) p1))
-                       (p3 (if (and (fx< p2 n) (fx= (byte s p2) 123)) (let ((rb (find-block-close s (fx+ p2 1) n 1))) (if (fx>= rb 0) (fx+ rb 1) n)) p2)))
-                  (body-uses-lexical-this? s p3 n)))
-               ((and (not prev-dot) (or (equal id "this") (equal id "arguments") (equal id "super"))) t)
-               ((and (not prev-dot) (equal id "new"))
-                (let ((p0 (skip-ws s ie n)))
-                  (if (and (fx< p0 n) (fx= (byte s p0) 46))
-                    (let* ((p1 (skip-ws s (fx+ p0 1) n)) (p2 (ident-end s p1 n)))
-                      (if (equal (sub s p1 p2) "target") t (body-uses-lexical-this? s p2 n)))
-                    (body-uses-lexical-this? s ie n))))
-               (t (body-uses-lexical-this? s ie n)))))
-          (t (body-uses-lexical-this? s (fx+ i 1) n))))))
+    (body-uses-lexical-this-d? s i n 0))
+
+  ;; Scan template literal starting at `i` (one past opening `` ` ``) for closures inside `${...}` interpolations.
+  (def- tpl-scan-closure ((s str) (i i64) (n i64) (dep i64)) -> i64
+    (cond
+      ((or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH))) -1)
+      ((fx= (byte s i) 92) (if (fx< (fx+ i 1) n) (tpl-scan-closure s (fx+ i 2) n dep) -1))
+      ((fx= (byte s i) 96) (fx+ i 1))
+      ((and (fx= (byte s i) 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 123))
+       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 dep)))
+         (cond
+           ((fx< ex-end 0) -1)
+           ((body-has-closure-d? s (fx+ i 2) ex-end (fx+ dep 1)) -1)
+           (t (tpl-scan-closure s (fx+ ex-end 1) n dep)))))
+      (t (tpl-scan-closure s (fx+ i 1) n dep))))
 
   ;; Token-aware scan: true if `s[i..n)` creates a closure (`function` keyword or `=>`) outside strings/regexes/comments.
+  (def- body-has-closure-d? ((s str) (i i64) (n i64) (dep i64)) -> bool
+    (cond
+      ((fx> dep (V18-ES6-MAX-DEPTH)) t)
+      ((fx>= i n) nil)
+      (t
+       (let ((c (byte s i)))
+         (cond
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+            (body-has-closure-d? s (skip-line-comment s (fx+ i 2) n) n dep))
+           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+            (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) t (body-has-closure-d? s ni n dep))))
+           ((and (fx= c 47) (regex-can-start? s i))
+            (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
+              (if (fx< ni 0) (body-has-closure-d? s (fx+ i 1) n dep) (body-has-closure-d? s ni n dep))))
+           ((or (fx= c 34) (fx= c 39)) (body-has-closure-d? s (skip-quoted s (fx+ i 1) n c) n dep))
+           ((fx= c 96)
+            (let ((ni (tpl-scan-closure s (fx+ i 1) n dep)))
+              (if (fx< ni 0) t (body-has-closure-d? s ni n dep))))
+           ((at-arrow? s i n) t)
+           ((ident-start? c)
+            (let* ((ie (ident-end s i n))
+                   (id (sub s i ie))
+                   (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
+              (if (and (not prev-dot) (equal id "function")) t (body-has-closure-d? s ie n dep))))
+           (t (body-has-closure-d? s (fx+ i 1) n dep)))))))
+
   (def- body-has-closure? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-           (body-has-closure? s (skip-line-comment s (fx+ i 2) n) n))
-          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) t (body-has-closure? s ni n))))
-          ((and (fx= c 47) (regex-can-start? s i))
-           (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
-             (if (fx< ni 0) (body-has-closure? s (fx+ i 1) n) (body-has-closure? s ni n))))
-          ((or (fx= c 34) (fx= c 39)) (body-has-closure? s (skip-quoted s (fx+ i 1) n c) n))
-          ((fx= c 96) (body-has-closure? s (skip-backtick s (fx+ i 1) n 0) n))
-          ((at-arrow? s i n) t)
-          ((ident-start? c)
-           (let* ((ie (ident-end s i n))
-                  (id (sub s i ie))
-                  (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (byte s p) 46)))))
-             (if (and (not prev-dot) (equal id "function")) t (body-has-closure? s ie n))))
-          (t (body-has-closure? s (fx+ i 1) n))))))
+    (body-has-closure-d? s i n 0))
 
   ;; Pick collision-free temporary variable pair `(av . iv)` absent from `full-src` (fail-closed `nil` past 64 salts).
   (def- fresh-for-temps ((full-src str) (dep i64) (idx i64) (salt i64)) -> (? (pair str str))
