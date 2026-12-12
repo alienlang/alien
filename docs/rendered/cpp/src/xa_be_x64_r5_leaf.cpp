@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 104 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1687,6 +1687,478 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit fused AVX2 YCbCr->RGB/RGBA kernels: flt 9 (IJG 4:4:4 + VP8 BT.601 bpp=5) & flt 10 (IJG 4:2:0 fancy h2v2).
+/// Emit flt 10 bpp=5 (Fused 1-pass AVX2 VP8 Fancy 4:2:0 Upsampling + exact libwebp 1.6.0 VP8YuvToRgb_C -> RGBA8).
+// local
+[[nodiscard]] AlVal xa_r5x_vp8_fancy_onto(auto acc) {
+  const auto vf0 = xa_asm(
+    acc,
+    label("Lr5c_vp8_fancy"),
+    push(int64_t{3}),
+    push(int64_t{12}),
+    push(int64_t{13}),
+    push(int64_t{14}),
+    sub_ri(int64_t{4}, int64_t{104}),
+    mov_rr(int64_t{3}, int64_t{8}),
+    add_ri(int64_t{3}, int64_t{1}),
+    shr_ri(int64_t{3}, int64_t{1}),
+    mov_rr(int64_t{11}, int64_t{3}),
+    sub_ri(int64_t{11}, int64_t{4}),
+    cmp_ri(int64_t{11}, int64_t{4}),
+    jcc("l", "Lr5c_vf_z"),
+    and_ri(int64_t{11}, int64_t{-4}),
+    shl_ri(int64_t{11}, int64_t{1}),
+    mov_rr(int64_t{0}, int64_t{8}),
+    sub_ri(int64_t{0}, int64_t{2}),
+    cmp_ri(int64_t{0}, int64_t{8}),
+    jcc("l", "Lr5c_vf_z"),
+    and_ri(int64_t{0}, int64_t{-8}),
+    cmp_rr(int64_t{0}, int64_t{11}),
+    cmovcc("l", int64_t{11}, int64_t{0}),
+    mov_rr(int64_t{14}, int64_t{11})
+  );
+  const auto vf1 = xa_r5x_st32s(
+    xa_r5x_st32s(
+      vf0,
+      int64_t{0},
+      int64_t{0},
+      sexp(int64_t{524296}, int64_t{524296}, int64_t{524296}, int64_t{524296})
+    ),
+    int64_t{0},
+    int64_t{16},
+    sexp(int64_t{524296}, int64_t{524296}, int64_t{524296}, int64_t{524296})
+  );
+  const auto vf2 = xa_asm(
+    xa_r5x_vsplat32(
+      xa_asm(
+        xa_r5x_vsplat32(
+          xa_r5x_vsplat32(
+            xa_r5x_vsplat32(
+              xa_r5x_vsplat32(
+                xa_r5x_vsplat32(
+                  xa_r5x_vsplat32(
+                    xa_r5x_vsplat32(
+                      xa_r5x_vsplat32(
+                        xa_r5x_vsplat32(vf1, int64_t{8}, int64_t{0}, int64_t{19077}),
+                        int64_t{9},
+                        int64_t{0},
+                        int64_t{26149}
+                      ),
+                      int64_t{10},
+                      int64_t{0},
+                      int64_t{-14234}
+                    ),
+                    int64_t{11},
+                    int64_t{0},
+                    int64_t{6419}
+                  ),
+                  int64_t{12},
+                  int64_t{0},
+                  int64_t{13320}
+                ),
+                int64_t{13},
+                int64_t{0},
+                int64_t{8708}
+              ),
+              int64_t{14},
+              int64_t{0},
+              int64_t{33050}
+            ),
+            int64_t{15},
+            int64_t{0},
+            int64_t{-17685}
+          ),
+          int64_t{7},
+          int64_t{0},
+          int64_t{255}
+        ),
+        vmovdqu_my(int64_t{4}, int64_t{32}, int64_t{7})
+      ),
+      int64_t{7},
+      int64_t{0},
+      int64_t{-16777216}
+    ),
+    vmovdqu_my(int64_t{4}, int64_t{64}, int64_t{7}),
+    add_ri(int64_t{2}, int64_t{2}),
+    add_ri(int64_t{6}, int64_t{8}),
+    add_ri(int64_t{1}, int64_t{1}),
+    mov_rr(int64_t{10}, int64_t{1}),
+    add_rr(int64_t{10}, int64_t{3}),
+    mov_rr(int64_t{12}, int64_t{10}),
+    add_rr(int64_t{12}, int64_t{3}),
+    mov_rr(int64_t{13}, int64_t{12}),
+    add_rr(int64_t{13}, int64_t{3}),
+    label("Lr5c_vf_lp")
+  );
+  const auto vf3 = xa_r5x_vmem(
+    xa_r5x_up420_8(
+      xa_r5x_up420_8(vf2, int64_t{1}, int64_t{1}, int64_t{10}),
+      int64_t{2},
+      int64_t{12},
+      int64_t{13}
+    ),
+    int64_t{2},
+    int64_t{1},
+    int64_t{1},
+    int64_t{49},
+    int64_t{0},
+    int64_t{2},
+    int64_t{0}
+  );
+  const auto vf4 = xa_r5x_vex(
+    xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                xa_r5x_vex(
+                  vf3,
+                  int64_t{2},
+                  int64_t{0},
+                  int64_t{1},
+                  int64_t{0},
+                  int64_t{64},
+                  int64_t{0},
+                  int64_t{8},
+                  int64_t{-1}
+                ),
+                int64_t{1},
+                int64_t{0},
+                int64_t{1},
+                int64_t{0},
+                int64_t{114},
+                int64_t{2},
+                int64_t{0},
+                int64_t{8}
+              ),
+              int64_t{2},
+              int64_t{0},
+              int64_t{1},
+              int64_t{2},
+              int64_t{64},
+              int64_t{3},
+              int64_t{9},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{3},
+            int64_t{114},
+            int64_t{2},
+            int64_t{3},
+            int64_t{8}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{3},
+          int64_t{254},
+          int64_t{3},
+          int64_t{0},
+          int64_t{-1}
+        ),
+        int64_t{1},
+        int64_t{0},
+        int64_t{1},
+        int64_t{3},
+        int64_t{254},
+        int64_t{3},
+        int64_t{10},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{3},
+      int64_t{114},
+      int64_t{4},
+      int64_t{3},
+      int64_t{6}
+    ),
+    int64_t{2},
+    int64_t{0},
+    int64_t{1},
+    int64_t{1},
+    int64_t{64},
+    int64_t{4},
+    int64_t{11},
+    int64_t{-1}
+  );
+  const auto vf5 = xa_r5x_vex(
+    xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                xa_r5x_vex(
+                  xa_r5x_vex(
+                    xa_r5x_vex(
+                      vf4,
+                      int64_t{1},
+                      int64_t{0},
+                      int64_t{1},
+                      int64_t{4},
+                      int64_t{114},
+                      int64_t{2},
+                      int64_t{4},
+                      int64_t{8}
+                    ),
+                    int64_t{2},
+                    int64_t{0},
+                    int64_t{1},
+                    int64_t{2},
+                    int64_t{64},
+                    int64_t{5},
+                    int64_t{12},
+                    int64_t{-1}
+                  ),
+                  int64_t{1},
+                  int64_t{0},
+                  int64_t{1},
+                  int64_t{5},
+                  int64_t{114},
+                  int64_t{2},
+                  int64_t{5},
+                  int64_t{8}
+                ),
+                int64_t{1},
+                int64_t{0},
+                int64_t{1},
+                int64_t{0},
+                int64_t{250},
+                int64_t{4},
+                int64_t{4},
+                int64_t{-1}
+              ),
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{4},
+              int64_t{250},
+              int64_t{4},
+              int64_t{5},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{4},
+            int64_t{254},
+            int64_t{4},
+            int64_t{13},
+            int64_t{-1}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{4},
+          int64_t{114},
+          int64_t{4},
+          int64_t{4},
+          int64_t{6}
+        ),
+        int64_t{2},
+        int64_t{0},
+        int64_t{1},
+        int64_t{1},
+        int64_t{64},
+        int64_t{5},
+        int64_t{14},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{5},
+      int64_t{114},
+      int64_t{2},
+      int64_t{5},
+      int64_t{8}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{5},
+    int64_t{254},
+    int64_t{5},
+    int64_t{0},
+    int64_t{-1}
+  );
+  const auto vf6 = xa_r5x_vex(
+    xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                xa_asm(
+                  xa_r5x_vex(
+                    xa_r5x_vex(
+                      xa_r5x_vex(
+                        vf5,
+                        int64_t{1},
+                        int64_t{0},
+                        int64_t{1},
+                        int64_t{5},
+                        int64_t{254},
+                        int64_t{5},
+                        int64_t{15},
+                        int64_t{-1}
+                      ),
+                      int64_t{1},
+                      int64_t{0},
+                      int64_t{1},
+                      int64_t{5},
+                      int64_t{114},
+                      int64_t{4},
+                      int64_t{5},
+                      int64_t{6}
+                    ),
+                    int64_t{1},
+                    int64_t{0},
+                    int64_t{1},
+                    int64_t{6},
+                    int64_t{239},
+                    int64_t{6},
+                    int64_t{6},
+                    int64_t{-1}
+                  ),
+                  vmovdqu_ym(int64_t{7}, int64_t{4}, int64_t{32})
+                ),
+                int64_t{2},
+                int64_t{0},
+                int64_t{1},
+                int64_t{3},
+                int64_t{61},
+                int64_t{3},
+                int64_t{6},
+                int64_t{-1}
+              ),
+              int64_t{2},
+              int64_t{0},
+              int64_t{1},
+              int64_t{3},
+              int64_t{57},
+              int64_t{3},
+              int64_t{7},
+              int64_t{-1}
+            ),
+            int64_t{2},
+            int64_t{0},
+            int64_t{1},
+            int64_t{4},
+            int64_t{61},
+            int64_t{4},
+            int64_t{6},
+            int64_t{-1}
+          ),
+          int64_t{2},
+          int64_t{0},
+          int64_t{1},
+          int64_t{4},
+          int64_t{57},
+          int64_t{4},
+          int64_t{7},
+          int64_t{-1}
+        ),
+        int64_t{2},
+        int64_t{0},
+        int64_t{1},
+        int64_t{5},
+        int64_t{61},
+        int64_t{5},
+        int64_t{6},
+        int64_t{-1}
+      ),
+      int64_t{2},
+      int64_t{0},
+      int64_t{1},
+      int64_t{5},
+      int64_t{57},
+      int64_t{5},
+      int64_t{7},
+      int64_t{-1}
+    ),
+    int64_t{1},
+    int64_t{0},
+    int64_t{1},
+    int64_t{4},
+    int64_t{114},
+    int64_t{6},
+    int64_t{4},
+    int64_t{8}
+  );
+  return xa_asm(
+    xa_r5x_vex(
+      xa_asm(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              vf6,
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{5},
+              int64_t{114},
+              int64_t{6},
+              int64_t{5},
+              int64_t{16}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{3},
+            int64_t{235},
+            int64_t{3},
+            int64_t{4},
+            int64_t{-1}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{3},
+          int64_t{235},
+          int64_t{3},
+          int64_t{5},
+          int64_t{-1}
+        ),
+        vmovdqu_ym(int64_t{7}, int64_t{4}, int64_t{64})
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{3},
+      int64_t{235},
+      int64_t{3},
+      int64_t{7},
+      int64_t{-1}
+    ),
+    vmovdqu_my(int64_t{6}, int64_t{0}, int64_t{3}),
+    add_ri(int64_t{2}, int64_t{8}),
+    add_ri(int64_t{1}, int64_t{4}),
+    add_ri(int64_t{10}, int64_t{4}),
+    add_ri(int64_t{12}, int64_t{4}),
+    add_ri(int64_t{13}, int64_t{4}),
+    add_ri(int64_t{6}, int64_t{32}),
+    sub_ri(int64_t{11}, int64_t{8}),
+    jcc("ne", "Lr5c_vf_lp"),
+    mov_rr(int64_t{0}, int64_t{14}),
+    jmp("Lr5c_vf_dn"),
+    label("Lr5c_vf_z"),
+    xor_rr(int64_t{0}, int64_t{0}),
+    label("Lr5c_vf_dn"),
+    vzeroupper(),
+    add_ri(int64_t{4}, int64_t{104}),
+    pop(int64_t{14}),
+    pop(int64_t{13}),
+    pop(int64_t{12}),
+    pop(int64_t{3}),
+    jmp(int64_t{29})
+  );
+}
+
 // local
 [[nodiscard]] AlVal xa_r5x_color_ycc_onto(auto acc) {
   const auto v0 = xa_asm(
@@ -2124,8 +2596,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     vzeroupper(),
     jmp(int64_t{29})
   );
+  const auto vf7 = xa_r5x_vp8_fancy_onto(v10);
   const auto c0 = xa_asm(
-    v10,
+    vf7,
     label("Lr5c_ycc"),
     mov_rr(int64_t{0}, int64_t{11}),
     and_ri(int64_t{0}, int64_t{15}),
@@ -2136,6 +2609,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{9}, int64_t{5}),
     jcc("e", "Lr5c_vp8_yuv"),
     label("Lr5c_ycc_chk"),
+    cmp_ri(int64_t{9}, int64_t{5}),
+    jcc("e", "Lr5c_vp8_fancy"),
     cmp_ri(int64_t{9}, int64_t{3}),
     jcc("e", "Lr5c_ycc_ok"),
     cmp_ri(int64_t{9}, int64_t{4}),
@@ -2612,11 +3087,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return c9;
 }
 
-/// Emit 8-pixel RGB24 -> (Y in [ydst], Cb in ymm6, Cr in ymm7) using 4x 16-bit AVX2 vpmaddwd (2x faster than 8x vpmulld!).
-/// Constants: ymm8=(19595,5703), ymm9=(7471,32767), ymm10=(-11059,-21709), ymm11=(-27439,-5329),
-/// ymm12=32768, ymm13=8421375; masks [rsp+0..95].
+/// Emit 8-pixel RGB24 -> (Y in [ydst], Cb in ymm6, Cr in ymm7) using 4x 16-bit AVX2 vpmaddwd (masks at [rsp+mbase..mbase+95]).
 // local
-[[nodiscard]] AlVal xa_r5x_rgb8_to_ycc(auto acc, auto src, auto ydst) {
+[[nodiscard]] AlVal xa_r5x_rgb8_to_ycc(auto acc, auto src, auto ydst, auto mbase) {
   const auto a0 = xa_r5x_vmem(
     xa_r5x_vmem(
       acc,
@@ -2649,7 +3122,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
               int64_t{111},
               int64_t{2},
               int64_t{4},
-              int64_t{0}
+              mbase
             ),
             int64_t{2},
             int64_t{0},
@@ -2666,7 +3139,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           int64_t{111},
           int64_t{2},
           int64_t{4},
-          int64_t{16}
+          (mbase + int64_t{16})
         ),
         int64_t{2},
         int64_t{0},
@@ -2708,7 +3181,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
               int64_t{111},
               int64_t{2},
               int64_t{4},
-              int64_t{32}
+              (mbase + int64_t{32})
             ),
             int64_t{2},
             int64_t{0},
@@ -2725,7 +3198,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           int64_t{111},
           int64_t{2},
           int64_t{4},
-          int64_t{48}
+          (mbase + int64_t{48})
         ),
         int64_t{2},
         int64_t{0},
@@ -2767,7 +3240,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
               int64_t{111},
               int64_t{2},
               int64_t{4},
-              int64_t{64}
+              (mbase + int64_t{64})
             ),
             int64_t{2},
             int64_t{0},
@@ -2784,7 +3257,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           int64_t{111},
           int64_t{2},
           int64_t{4},
-          int64_t{80}
+          (mbase + int64_t{80})
         ),
         int64_t{2},
         int64_t{0},
@@ -3195,12 +3668,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
   const auto a3 = xa_asm(a2, label("Lr5c_rgb420_lp"));
   const auto a4 = xa_asm(
-    xa_r5x_rgb8_to_ycc(a3, int64_t{2}, int64_t{6}),
+    xa_r5x_rgb8_to_ycc(a3, int64_t{2}, int64_t{6}, int64_t{0}),
     vmovdqu_my(int64_t{4}, int64_t{112}, int64_t{6}),
     vmovdqu_my(int64_t{4}, int64_t{144}, int64_t{7})
   );
   const auto a5 = xa_asm(
-    xa_r5x_rgb8_to_ycc(a4, int64_t{1}, int64_t{10}),
+    xa_r5x_rgb8_to_ycc(a4, int64_t{1}, int64_t{10}, int64_t{0}),
     vmovdqu_ym(int64_t{0}, int64_t{4}, int64_t{112}),
     vmovdqu_ym(int64_t{1}, int64_t{4}, int64_t{144})
   );
@@ -5598,7 +6071,347 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit inline 32-bit JPEG SWAR flush (if bc=r13 >= 32, flush 32 bits from bb=r12 to r14 with branchless 0xFF check).
+/// Emit inline 64-bit JPEG bit-buffer append (`rax=bits`, `rcx=nb 1..26`): 85% fast path is 5 instrs, 15% flushes 8B via SWAR!
+// local
+[[nodiscard]] AlVal xa_r5x_jpeg_put64(auto acc, auto lbl_ok, auto lbl_fl) {
+  return xa_asm(
+    acc,
+    mov_rr(int64_t{11}, int64_t{13}),
+    add_rr(int64_t{11}, int64_t{1}),
+    cmp_ri(int64_t{11}, int64_t{64}),
+    jcc("ae", lbl_fl),
+    shl_rcl(int64_t{12}),
+    or_rr(int64_t{12}, int64_t{0}),
+    mov_rr(int64_t{13}, int64_t{11}),
+    jmp(lbl_ok),
+    label(lbl_fl),
+    call("Lr5j_fl64_sub"),
+    label(lbl_ok)
+  );
+}
+
+/// Shared callable 64-bit flush + 8-byte SWAR 0xFF check subroutine (`rax=bits, r11=bc+nb (>=64), r12=bb, r13=bc, r14=out`).
+/// Note: `call` pushes 8B, so caller's [rsp+624]/[rsp+632] sit at [rsp+632]/[rsp+640]!
+// local
+[[nodiscard]] AlVal xa_r5x_jpeg_fl64_sub_onto(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    label("Lr5j_fl64_sub"),
+    sub_ri(int64_t{11}, int64_t{64}),
+    mov_ri(int64_t{1}, int64_t{64}),
+    sub_rr(int64_t{1}, int64_t{13}),
+    shl_rcl(int64_t{12}),
+    mov_rr(int64_t{2}, int64_t{0}),
+    mov_rr(int64_t{1}, int64_t{11}),
+    shr_rcl(int64_t{2}),
+    or_rr(int64_t{12}, int64_t{2}),
+    mov_rr(int64_t{6}, int64_t{12}),
+    xor_ri(int64_t{6}, int64_t{-1}),
+    mov_rm(int64_t{2}, int64_t{4}, int64_t{632}),
+    sub_rr(int64_t{6}, int64_t{2}),
+    and_rr(int64_t{6}, int64_t{12}),
+    mov_rm(int64_t{2}, int64_t{4}, int64_t{640}),
+    and_rr(int64_t{6}, int64_t{2}),
+    cmp_ri(int64_t{6}, int64_t{0}),
+    jcc("ne", "Lr5j_fl64_ff")
+  );
+  const auto a1 = xa_asm(
+    xa_r5x_raw(a0, sexp(int64_t{73}, int64_t{15}, int64_t{204})),
+    mov_mr(int64_t{14}, int64_t{0}, int64_t{12}),
+    add_ri(int64_t{14}, int64_t{8}),
+    mov_rr(int64_t{12}, int64_t{0}),
+    mov_rr(int64_t{13}, int64_t{11}),
+    ret(),
+    label("Lr5j_fl64_ff"),
+    mov_ri(int64_t{1}, int64_t{56}),
+    label("Lr5j_fl64_lp"),
+    mov_rr(int64_t{6}, int64_t{12}),
+    shr_rcl(int64_t{6}),
+    and_ri(int64_t{6}, int64_t{255}),
+    mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
+    add_ri(int64_t{14}, int64_t{1}),
+    cmp_ri(int64_t{6}, int64_t{255}),
+    jcc("ne", "Lr5j_fl64_nz"),
+    xor_rr(int64_t{6}, int64_t{6}),
+    mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
+    add_ri(int64_t{14}, int64_t{1}),
+    label("Lr5j_fl64_nz"),
+    sub_ri(int64_t{1}, int64_t{8}),
+    jcc("ge", "Lr5j_fl64_lp"),
+    mov_rr(int64_t{12}, int64_t{0}),
+    mov_rr(int64_t{13}, int64_t{11}),
+    ret()
+  );
+  return a1;
+}
+
+/// Inline 16x16 RGB24 -> 384B L1-hot stack [rsp+640..1023] converter for fused mode=11/15!
+/// Inputs: [rsp+392]=src_row, [rsp+400]=row_b, [rsp+432]=mx. Masks live at [rsp+1024..1135], Cb0/Cr0 temp at [rsp+1136..1199].
+// local
+[[nodiscard]] AlVal xa_r5x_rgb16_l1_onto(auto acc) {
+  const auto a0 = xa_r5x_vsplat32(
+    xa_r5x_vsplat32(
+      xa_r5x_vsplat32(
+        xa_r5x_vsplat32(
+          xa_r5x_vsplat32(
+            xa_r5x_vsplat32(
+              xa_asm(
+                acc,
+                label("Lr5j_rgb16_l1"),
+                mov_rm(int64_t{0}, int64_t{4}, int64_t{432}),
+                mov_rr(int64_t{2}, int64_t{0}),
+                shl_ri(int64_t{2}, int64_t{5}),
+                shl_ri(int64_t{0}, int64_t{4}),
+                add_rr(int64_t{2}, int64_t{0}),
+                mov_rm(int64_t{0}, int64_t{4}, int64_t{392}),
+                add_rr(int64_t{2}, int64_t{0}),
+                mov_rm(int64_t{11}, int64_t{4}, int64_t{400}),
+                mov_rr(int64_t{1}, int64_t{2}),
+                add_rr(int64_t{1}, int64_t{11}),
+                mov_rr(int64_t{6}, int64_t{4}),
+                add_ri(int64_t{6}, int64_t{640}),
+                mov_rr(int64_t{10}, int64_t{6}),
+                add_ri(int64_t{10}, int64_t{16}),
+                mov_rr(int64_t{7}, int64_t{4}),
+                add_ri(int64_t{7}, int64_t{896}),
+                mov_rr(int64_t{9}, int64_t{4}),
+                add_ri(int64_t{9}, int64_t{960}),
+                mov_ri(int64_t{3}, int64_t{8})
+              ),
+              int64_t{8},
+              int64_t{0},
+              xa_r5x_p16(int64_t{19595}, int64_t{5703})
+            ),
+            int64_t{9},
+            int64_t{0},
+            xa_r5x_p16(int64_t{7471}, int64_t{32767})
+          ),
+          int64_t{10},
+          int64_t{0},
+          xa_r5x_p16(int64_t{-11059}, int64_t{-21709})
+        ),
+        int64_t{11},
+        int64_t{0},
+        xa_r5x_p16(int64_t{-27439}, int64_t{-5329})
+      ),
+      int64_t{12},
+      int64_t{0},
+      int64_t{32768}
+    ),
+    int64_t{13},
+    int64_t{0},
+    int64_t{8421375}
+  );
+  const auto one8 = [=](auto a) -> AlVal {
+    const auto b0 = xa_asm(
+      xa_r5x_rgb8_to_ycc(a, int64_t{2}, int64_t{6}, int64_t{1024}),
+      vmovdqu_my(int64_t{4}, int64_t{1136}, int64_t{6}),
+      vmovdqu_my(int64_t{4}, int64_t{1168}, int64_t{7})
+    );
+    const auto b1 = xa_asm(
+      xa_r5x_rgb8_to_ycc(b0, int64_t{1}, int64_t{10}, int64_t{1024}),
+      vmovdqu_ym(int64_t{0}, int64_t{4}, int64_t{1136}),
+      vmovdqu_ym(int64_t{1}, int64_t{4}, int64_t{1168})
+    );
+    const auto b2 = xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                b1,
+                int64_t{1},
+                int64_t{0},
+                int64_t{1},
+                int64_t{0},
+                int64_t{254},
+                int64_t{0},
+                int64_t{6},
+                int64_t{-1}
+              ),
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{1},
+              int64_t{254},
+              int64_t{1},
+              int64_t{7},
+              int64_t{-1}
+            ),
+            int64_t{2},
+            int64_t{0},
+            int64_t{1},
+            int64_t{0},
+            int64_t{2},
+            int64_t{0},
+            int64_t{0},
+            int64_t{-1}
+          ),
+          int64_t{2},
+          int64_t{0},
+          int64_t{1},
+          int64_t{1},
+          int64_t{2},
+          int64_t{1},
+          int64_t{1},
+          int64_t{-1}
+        ),
+        int64_t{3},
+        int64_t{1},
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{216}
+      ),
+      int64_t{3},
+      int64_t{1},
+      int64_t{1},
+      int64_t{0},
+      int64_t{0},
+      int64_t{1},
+      int64_t{1},
+      int64_t{216}
+    );
+    const auto b3 = xa_r5x_vmem(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vmem(
+                b2,
+                int64_t{1},
+                int64_t{0},
+                int64_t{2},
+                int64_t{111},
+                int64_t{2},
+                int64_t{4},
+                int64_t{1120}
+              ),
+              int64_t{1},
+              int64_t{0},
+              int64_t{0},
+              int64_t{0},
+              int64_t{254},
+              int64_t{0},
+              int64_t{2},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{0},
+            int64_t{0},
+            int64_t{114},
+            int64_t{2},
+            int64_t{0},
+            int64_t{2}
+          ),
+          int64_t{2},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{43},
+          int64_t{0},
+          int64_t{0},
+          int64_t{-1}
+        ),
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{0},
+        int64_t{103},
+        int64_t{0},
+        int64_t{0},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{126},
+      int64_t{0},
+      int64_t{7},
+      int64_t{0}
+    );
+    return xa_r5x_vmem(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              b3,
+              int64_t{1},
+              int64_t{0},
+              int64_t{0},
+              int64_t{1},
+              int64_t{254},
+              int64_t{1},
+              int64_t{2},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{0},
+            int64_t{1},
+            int64_t{114},
+            int64_t{2},
+            int64_t{1},
+            int64_t{2}
+          ),
+          int64_t{2},
+          int64_t{0},
+          int64_t{0},
+          int64_t{1},
+          int64_t{43},
+          int64_t{1},
+          int64_t{1},
+          int64_t{-1}
+        ),
+        int64_t{1},
+        int64_t{0},
+        int64_t{0},
+        int64_t{1},
+        int64_t{103},
+        int64_t{1},
+        int64_t{1},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{126},
+      int64_t{1},
+      int64_t{9},
+      int64_t{0}
+    );
+  };
+  const auto a1 = xa_asm(
+    one8(xa_asm(a0, label("Lr5j_r16_lp"))),
+    add_ri(int64_t{2}, int64_t{24}),
+    add_ri(int64_t{1}, int64_t{24}),
+    add_ri(int64_t{6}, int64_t{8}),
+    add_ri(int64_t{10}, int64_t{8}),
+    add_ri(int64_t{7}, int64_t{4}),
+    add_ri(int64_t{9}, int64_t{4})
+  );
+  const auto a2 = xa_asm(
+    one8(a1),
+    mov_rm(int64_t{11}, int64_t{4}, int64_t{400}),
+    shl_ri(int64_t{11}, int64_t{1}),
+    sub_ri(int64_t{11}, int64_t{24}),
+    add_rr(int64_t{2}, int64_t{11}),
+    add_rr(int64_t{1}, int64_t{11}),
+    add_ri(int64_t{6}, int64_t{24}),
+    add_ri(int64_t{10}, int64_t{24}),
+    add_ri(int64_t{7}, int64_t{4}),
+    add_ri(int64_t{9}, int64_t{4}),
+    sub_ri(int64_t{3}, int64_t{1}),
+    jcc("ne", "Lr5j_r16_lp"),
+    jmp("Lr5j_r16_dn")
+  );
+  return a2;
+}
+
+/// Emit inline 32-bit JPEG SWAR flush (used by flt 14 Lr5j_emit).
 /// Zero r12 masking needed: bits above bc in r12 are shifted past bit 31 by `shr cl` + ignored by 32-bit bswap32/mov-mr32!
 // local
 [[nodiscard]] AlVal xa_r5x_jpeg_flush32(auto acc, auto lbl_skip, auto lbl_ff, auto lbl_fflp, auto lbl_ffnz) {
@@ -8267,6 +9080,114 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{3},
     int64_t{11}
   );
+  const auto a3d = xa_asm(
+    xa_r5x_vex(
+      xa_r5x_vex(
+        xa_r5x_vex(
+          xa_r5x_vex(
+            xa_r5x_vex(
+              xa_r5x_vex(
+                a3q,
+                int64_t{1},
+                int64_t{0},
+                int64_t{1},
+                int64_t{9},
+                int64_t{235},
+                int64_t{0},
+                int64_t{10},
+                int64_t{-1}
+              ),
+              int64_t{1},
+              int64_t{0},
+              int64_t{1},
+              int64_t{0},
+              int64_t{235},
+              int64_t{0},
+              int64_t{11},
+              int64_t{-1}
+            ),
+            int64_t{1},
+            int64_t{0},
+            int64_t{1},
+            int64_t{7},
+            int64_t{239},
+            int64_t{7},
+            int64_t{7},
+            int64_t{-1}
+          ),
+          int64_t{1},
+          int64_t{0},
+          int64_t{1},
+          int64_t{0},
+          int64_t{117},
+          int64_t{0},
+          int64_t{7},
+          int64_t{-1}
+        ),
+        int64_t{1},
+        int64_t{0},
+        int64_t{1},
+        int64_t{0},
+        int64_t{215},
+        int64_t{0},
+        int64_t{0},
+        int64_t{-1}
+      ),
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{8},
+      int64_t{117},
+      int64_t{1},
+      int64_t{7},
+      int64_t{-1}
+    ),
+    movsx_rr(int64_t{32}, int64_t{0}, int64_t{0}),
+    cmp_ri(int64_t{0}, int64_t{-1}),
+    jcc("ne", "Lr5j_full_zz")
+  );
+  const auto a3e = xa_asm(
+    xa_r5x_vex(
+      a3d,
+      int64_t{1},
+      int64_t{0},
+      int64_t{1},
+      int64_t{0},
+      int64_t{215},
+      int64_t{0},
+      int64_t{1},
+      int64_t{-1}
+    ),
+    or_ri(int64_t{0}, int64_t{3}),
+    movsx_rr(int64_t{32}, int64_t{0}, int64_t{0}),
+    cmp_ri(int64_t{0}, int64_t{-1}),
+    jcc("ne", "Lr5j_full_zz")
+  );
+  const auto a3f = xa_asm(
+    xa_r5x_vex(
+      a3e,
+      int64_t{1},
+      int64_t{0},
+      int64_t{0},
+      int64_t{0},
+      int64_t{126},
+      int64_t{8},
+      int64_t{0},
+      int64_t{-1}
+    ),
+    movsx_rr(int64_t{16}, int64_t{0}, int64_t{0}),
+    mov_mr16(int64_t{4}, int64_t{0}, int64_t{0}),
+    mov_rr(int64_t{6}, int64_t{0}),
+    add_ri(int64_t{6}, int64_t{2047}),
+    cmp_ri(int64_t{6}, int64_t{4094}),
+    jcc("a", "Lr5j_enc_err"),
+    xor_rr(int64_t{5}, int64_t{5}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", "Lr5j_zz_dn"),
+    mov_ri(int64_t{5}, int64_t{1}),
+    jmp("Lr5j_zz_dn"),
+    label("Lr5j_full_zz")
+  );
   const auto a4 = xa_asm(
     xa_r5x_vex(
       xa_r5x_vex(
@@ -8278,7 +9199,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
                   xa_r5x_vex(
                     xa_r5x_vex(
                       xa_r5x_vex(
-                        a3q,
+                        a3f,
                         int64_t{2},
                         int64_t{0},
                         int64_t{1},
@@ -8417,8 +9338,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("ne", "Lr5j_enc_err")
   );
-  const auto a5 = xa_r5x_zz16_store(
-    xa_r5x_vex(
+  const auto a5 = xa_asm(
+    xa_r5x_zz16_store(
       xa_r5x_vex(
         xa_r5x_vex(
           xa_r5x_vex(
@@ -8426,80 +9347,83 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
               xa_r5x_vex(
                 xa_r5x_vex(
                   xa_r5x_vex(
-                    a4c,
+                    xa_r5x_vex(
+                      a4c,
+                      int64_t{1},
+                      int64_t{0},
+                      int64_t{0},
+                      int64_t{0},
+                      int64_t{111},
+                      int64_t{0},
+                      int64_t{8},
+                      int64_t{-1}
+                    ),
+                    int64_t{3},
+                    int64_t{0},
                     int64_t{1},
                     int64_t{0},
-                    int64_t{0},
-                    int64_t{0},
-                    int64_t{111},
-                    int64_t{0},
+                    int64_t{57},
                     int64_t{8},
-                    int64_t{-1}
+                    int64_t{1},
+                    int64_t{1}
                   ),
-                  int64_t{3},
-                  int64_t{0},
                   int64_t{1},
                   int64_t{0},
-                  int64_t{57},
-                  int64_t{8},
-                  int64_t{1},
-                  int64_t{1}
+                  int64_t{0},
+                  int64_t{0},
+                  int64_t{111},
+                  int64_t{2},
+                  int64_t{9},
+                  int64_t{-1}
                 ),
+                int64_t{3},
+                int64_t{0},
                 int64_t{1},
                 int64_t{0},
-                int64_t{0},
-                int64_t{0},
-                int64_t{111},
-                int64_t{2},
+                int64_t{57},
                 int64_t{9},
-                int64_t{-1}
+                int64_t{3},
+                int64_t{1}
               ),
-              int64_t{3},
-              int64_t{0},
               int64_t{1},
               int64_t{0},
-              int64_t{57},
-              int64_t{9},
-              int64_t{3},
-              int64_t{1}
+              int64_t{0},
+              int64_t{0},
+              int64_t{111},
+              int64_t{4},
+              int64_t{10},
+              int64_t{-1}
             ),
+            int64_t{3},
+            int64_t{0},
             int64_t{1},
             int64_t{0},
-            int64_t{0},
-            int64_t{0},
-            int64_t{111},
-            int64_t{4},
+            int64_t{57},
             int64_t{10},
-            int64_t{-1}
+            int64_t{5},
+            int64_t{1}
           ),
-          int64_t{3},
-          int64_t{0},
           int64_t{1},
           int64_t{0},
-          int64_t{57},
-          int64_t{10},
-          int64_t{5},
-          int64_t{1}
+          int64_t{0},
+          int64_t{0},
+          int64_t{111},
+          int64_t{6},
+          int64_t{11},
+          int64_t{-1}
         ),
+        int64_t{3},
+        int64_t{0},
         int64_t{1},
         int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{111},
-        int64_t{6},
+        int64_t{57},
         int64_t{11},
-        int64_t{-1}
+        int64_t{7},
+        int64_t{1}
       ),
-      int64_t{3},
-      int64_t{0},
-      int64_t{1},
-      int64_t{0},
-      int64_t{57},
-      int64_t{11},
-      int64_t{7},
-      int64_t{1}
+      int64_t{576}
     ),
-    int64_t{576}
+    label("Lr5j_zz_dn")
   );
   return a5;
 }
@@ -8726,12 +9650,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     shl_rcl(int64_t{0}),
     or_rr(int64_t{0}, int64_t{2}),
     add_rr(int64_t{6}, int64_t{1}),
-    mov_rr(int64_t{1}, int64_t{6}),
-    shl_rcl(int64_t{12}),
-    or_rr(int64_t{12}, int64_t{0}),
-    add_rr(int64_t{13}, int64_t{6})
+    mov_rr(int64_t{1}, int64_t{6})
   );
-  const auto a1 = xa_r5x_jpeg_flush32(a0b, "Lr5j_dc_nf", "Lr5j_dc_ff", "Lr5j_dc_fl", "Lr5j_dc_fn");
+  const auto a1 = xa_r5x_jpeg_put64(a0b, "Lr5j_dc_nf", "Lr5j_dc_fl");
   const auto a2 = xa_asm(
     a1,
     mov_ri(int64_t{10}, int64_t{512}),
@@ -8765,20 +9686,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{9}, int64_t{16}),
     jcc("b", "Lr5j_ac_sym"),
     sub_ri(int64_t{9}, int64_t{16}),
+    mov_mr(int64_t{4}, int64_t{504}, int64_t{0}),
     mov_rr(int64_t{11}, int64_t{10}),
     add_ri(int64_t{11}, int64_t{240}),
     shl_ri(int64_t{11}, int64_t{2}),
     add_rr(int64_t{11}, int64_t{15}),
-    mov_rm32(int64_t{2}, int64_t{11}, int64_t{2048}),
-    mov_rr(int64_t{1}, int64_t{2}),
+    mov_rm32(int64_t{0}, int64_t{11}, int64_t{2048}),
+    mov_rr(int64_t{1}, int64_t{0}),
     shr_ri(int64_t{1}, int64_t{16}),
-    and_ri(int64_t{2}, int64_t{65535}),
-    shl_rcl(int64_t{12}),
-    or_rr(int64_t{12}, int64_t{2}),
-    add_rr(int64_t{13}, int64_t{1}),
-    mov_mr(int64_t{4}, int64_t{504}, int64_t{0})
+    and_ri(int64_t{0}, int64_t{65535})
   );
-  const auto a3 = xa_r5x_jpeg_flush32(a2c, "Lr5j_zr_nf", "Lr5j_zr_ff", "Lr5j_zr_fl", "Lr5j_zr_fn");
+  const auto a3 = xa_r5x_jpeg_put64(a2c, "Lr5j_zr_nf", "Lr5j_zr_fl");
   const auto a4 = xa_asm(
     a3,
     mov_rm(int64_t{0}, int64_t{4}, int64_t{504}),
@@ -8811,12 +9729,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     shl_rcl(int64_t{0}),
     or_rr(int64_t{0}, int64_t{2}),
     add_rr(int64_t{6}, int64_t{1}),
-    mov_rr(int64_t{1}, int64_t{6}),
-    shl_rcl(int64_t{12}),
-    or_rr(int64_t{12}, int64_t{0}),
-    add_rr(int64_t{13}, int64_t{6})
+    mov_rr(int64_t{1}, int64_t{6})
   );
-  const auto a5 = xa_r5x_jpeg_flush32(a4, "Lr5j_ac_nf", "Lr5j_ac_ff", "Lr5j_ac_fl", "Lr5j_ac_fn");
+  const auto a5 = xa_r5x_jpeg_put64(a4, "Lr5j_ac_nf", "Lr5j_ac_fl");
   const auto a6 = xa_asm(
     a5,
     jmp("Lr5j_ac_lp"),
@@ -8829,17 +9744,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rm32(int64_t{0}, int64_t{11}, int64_t{2048}),
     mov_rr(int64_t{1}, int64_t{0}),
     shr_ri(int64_t{1}, int64_t{16}),
-    and_ri(int64_t{0}, int64_t{65535}),
-    shl_rcl(int64_t{12}),
-    or_rr(int64_t{12}, int64_t{0}),
-    add_rr(int64_t{13}, int64_t{1})
+    and_ri(int64_t{0}, int64_t{65535})
   );
-  const auto a7 = xa_r5x_jpeg_flush32(a6, "Lr5j_eb_nf", "Lr5j_eb_ff", "Lr5j_eb_fl", "Lr5j_eb_fn");
+  const auto a7 = xa_r5x_jpeg_put64(a6, "Lr5j_eb_nf", "Lr5j_eb_fl");
   return a7;
 }
 
-/// Emit flt 15 (fused MCU-row pure-VEX AVX2 FDCT + 16-bit vpmulhuw quant + Huffman/Token encoder).
-/// Modes: 0=Gray8 fast, 1=Y420 fast, 4=Gray8 opt Pass-1 (tokens+hist), 5=Y420 opt Pass-1 (tokens+hist).
+/// Emit flt 15 (fused MCU-row pure-VEX AVX2 FDCT + 16-bit vpmulhuw quant + 64-bit Huffman/Token encoder).
+/// Modes: 0=Gray8 fast, 1=Y420 fast, 4=Gray8 opt, 5=Y420 opt, 11=Fused RGB24->L1-Y420 fast, 15=Fused RGB24->L1-Y420 opt!
 // local
 [[nodiscard]] AlVal xa_r5x_jpeg_enc_row_onto(auto acc) {
   const auto a0 = xa_r5x_st32s(
@@ -8852,7 +9764,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       push(int64_t{13}),
       push(int64_t{14}),
       push(int64_t{15}),
-      sub_ri(int64_t{4}, int64_t{640}),
+      sub_ri(int64_t{4}, int64_t{1216}),
       mov_mr(int64_t{4}, int64_t{384}, int64_t{6}),
       mov_mr(int64_t{4}, int64_t{392}, int64_t{2}),
       shr_ri(int64_t{11}, int64_t{8}),
@@ -8891,17 +9803,98 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{2031631},
       int64_t{8323135},
       int64_t{33489151},
-      int64_t{134153215}
+      int64_t{134153215},
+      int64_t{16843009},
+      int64_t{16843009},
+      int64_t{-2139062144},
+      int64_t{-2139062144}
     )
   );
+  const auto a0m = xa_asm(
+    xa_r5x_st32s(
+      xa_r5x_st32s(
+        xa_r5x_st32s(
+          xa_r5x_st32s(
+            xa_r5x_st32s(
+              xa_r5x_st32s(
+                xa_r5x_st32s(
+                  xa_asm(
+                    a0,
+                    mov_rr(int64_t{0}, int64_t{9}),
+                    and_ri(int64_t{0}, int64_t{8}),
+                    cmp_ri(int64_t{0}, int64_t{0}),
+                    jcc("e", "Lr5j_nomsk")
+                  ),
+                  int64_t{0},
+                  int64_t{1024},
+                  sexp(
+                    int64_t{151388928},
+                    int64_t{2155876108LL},
+                    int64_t{2155905152LL},
+                    int64_t{2155905152LL}
+                  )
+                ),
+                int64_t{0},
+                int64_t{1040},
+                sexp(
+                  int64_t{2155905152LL},
+                  int64_t{84050048},
+                  int64_t{2155905152LL},
+                  int64_t{2155905152LL}
+                )
+              ),
+              int64_t{0},
+              int64_t{1056},
+              sexp(
+                int64_t{168231937},
+                int64_t{2155905037LL},
+                int64_t{2155905152LL},
+                int64_t{2155905152LL}
+              )
+            ),
+            int64_t{0},
+            int64_t{1072},
+            sexp(
+              int64_t{2155905152LL},
+              int64_t{100860032},
+              int64_t{2155905152LL},
+              int64_t{2155905152LL}
+            )
+          ),
+          int64_t{0},
+          int64_t{1088},
+          sexp(
+            int64_t{185074946},
+            int64_t{2155905038LL},
+            int64_t{2155905152LL},
+            int64_t{2155905152LL}
+          )
+        ),
+        int64_t{0},
+        int64_t{1104},
+        sexp(
+          int64_t{2155905152LL},
+          int64_t{117703040},
+          int64_t{2155905152LL},
+          int64_t{2155905152LL}
+        )
+      ),
+      int64_t{0},
+      int64_t{1120},
+      sexp(int64_t{1}, int64_t{2}, int64_t{1}, int64_t{2})
+    ),
+    label("Lr5j_nomsk")
+  );
   const auto a0b = xa_asm(
-    a0,
+    a0m,
     mov_rm32(int64_t{14}, int64_t{6}, int64_t{0}),
     add_rr(int64_t{14}, int64_t{6}),
     mov_rm32(int64_t{0}, int64_t{6}, int64_t{4}),
     sub_ri(int64_t{0}, int64_t{3072}),
-    cmp_ri(int64_t{9}, int64_t{4}),
-    jcc("b", "Lr5j_rsv"),
+    mov_rr(int64_t{1}, int64_t{9}),
+    and_ri(int64_t{1}, int64_t{4}),
+    cmp_ri(int64_t{1}, int64_t{0}),
+    jcc("e", "Lr5j_rsv"),
     add_ri(int64_t{0}, int64_t{1472}),
     label("Lr5j_rsv"),
     add_rr(int64_t{0}, int64_t{6}),
@@ -8927,6 +9920,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rm(int64_t{1}, int64_t{4}, int64_t{424}),
     cmp_rr(int64_t{14}, int64_t{1}),
     jcc("a", "Lr5j_enc_done"),
+    mov_rm(int64_t{0}, int64_t{4}, int64_t{416}),
+    and_ri(int64_t{0}, int64_t{8}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("ne", "Lr5j_rgb16_l1"),
+    label("Lr5j_r16_dn"),
     xor_rr(int64_t{1}, int64_t{1}),
     mov_mr(int64_t{4}, int64_t{440}, int64_t{1}),
     label("Lr5j_blk_lp"),
@@ -8944,6 +9942,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     mov_rr(int64_t{8}, int64_t{15}),
     jmp("Lr5j_blk_go"),
     label("Lr5j_y420_blk"),
+    mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
+    and_ri(int64_t{6}, int64_t{8}),
+    cmp_ri(int64_t{6}, int64_t{0}),
+    jcc("e", "Lr5j_y420_s"),
+    xor_rr(int64_t{0}, int64_t{0}),
+    mov_ri(int64_t{1}, int64_t{16}),
+    mov_rr(int64_t{2}, int64_t{4}),
+    add_ri(int64_t{2}, int64_t{640}),
+    label("Lr5j_y420_s"),
     mov_rm(int64_t{7}, int64_t{4}, int64_t{440}),
     cmp_ri(int64_t{7}, int64_t{4}),
     jcc("ae", "Lr5j_y420_c"),
@@ -8985,83 +9992,89 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a0q = xa_asm(
     xa_r5x_jpeg_enc_fdct_q(a0b),
     mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
-    cmp_ri(int64_t{6}, int64_t{4}),
-    jcc("ae", "Lr5j_tok_blk")
+    and_ri(int64_t{6}, int64_t{4}),
+    cmp_ri(int64_t{6}, int64_t{0}),
+    jcc("ne", "Lr5j_tok_blk")
   );
   const auto a1 = xa_r5x_jpeg_enc_tok_blk(xa_asm(xa_r5x_jpeg_enc_huff_blk(a0q), jmp("Lr5j_blk_done")));
-  return xa_asm(
-    a1,
-    label("Lr5j_blk_done"),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
-    and_ri(int64_t{6}, int64_t{1}),
-    cmp_ri(int64_t{6}, int64_t{0}),
-    jcc("e", "Lr5j_mcu_next"),
-    mov_rm(int64_t{7}, int64_t{4}, int64_t{440}),
-    add_ri(int64_t{7}, int64_t{1}),
-    mov_mr(int64_t{4}, int64_t{440}, int64_t{7}),
-    cmp_ri(int64_t{7}, int64_t{6}),
-    jcc("b", "Lr5j_blk_lp"),
-    label("Lr5j_mcu_next"),
-    mov_rm(int64_t{0}, int64_t{4}, int64_t{432}),
-    add_ri(int64_t{0}, int64_t{1}),
-    mov_mr(int64_t{4}, int64_t{432}, int64_t{0}),
-    jmp("Lr5j_mcu_lp"),
-    label("Lr5j_enc_err"),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{384}),
-    mov_ri(int64_t{0}, int64_t{2}),
-    mov_mr32(int64_t{6}, int64_t{24}, int64_t{0}),
-    label("Lr5j_enc_done"),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
-    cmp_ri(int64_t{6}, int64_t{4}),
-    jcc("ae", "Lr5j_enc_st"),
-    label("Lr5j_enc_dr"),
-    cmp_ri(int64_t{13}, int64_t{8}),
-    jcc("b", "Lr5j_enc_st"),
-    sub_ri(int64_t{13}, int64_t{8}),
-    mov_rr(int64_t{6}, int64_t{12}),
-    mov_rr(int64_t{1}, int64_t{13}),
-    shr_rcl(int64_t{6}),
-    and_ri(int64_t{6}, int64_t{255}),
-    mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
-    add_ri(int64_t{14}, int64_t{1}),
-    cmp_ri(int64_t{6}, int64_t{255}),
-    jcc("ne", "Lr5j_enc_dnz"),
-    xor_rr(int64_t{6}, int64_t{6}),
-    mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
-    add_ri(int64_t{14}, int64_t{1}),
-    label("Lr5j_enc_dnz"),
-    mov_ri(int64_t{11}, int64_t{1}),
-    shl_rcl(int64_t{11}),
-    sub_ri(int64_t{11}, int64_t{1}),
-    and_rr(int64_t{12}, int64_t{11}),
-    jmp("Lr5j_enc_dr"),
-    label("Lr5j_enc_st"),
-    mov_rm(int64_t{6}, int64_t{4}, int64_t{384}),
-    sub_rr(int64_t{14}, int64_t{6}),
-    mov_mr32(int64_t{6}, int64_t{0}, int64_t{14}),
-    mov_mr(int64_t{6}, int64_t{12}, int64_t{12}),
-    mov_mr32(int64_t{6}, int64_t{20}, int64_t{13}),
-    mov_rm(int64_t{0}, int64_t{4}, int64_t{464}),
-    add_ri(int64_t{0}, int64_t{2048}),
-    mov_mr32(int64_t{6}, int64_t{28}, int64_t{0}),
-    mov_rm(int64_t{0}, int64_t{4}, int64_t{472}),
-    add_ri(int64_t{0}, int64_t{2048}),
-    mov_mr32(int64_t{6}, int64_t{32}, int64_t{0}),
-    mov_rm(int64_t{0}, int64_t{4}, int64_t{480}),
-    add_ri(int64_t{0}, int64_t{2048}),
-    mov_mr32(int64_t{6}, int64_t{36}, int64_t{0}),
-    mov_rm(int64_t{0}, int64_t{4}, int64_t{432}),
-    mov_mr32(int64_t{6}, int64_t{56}, int64_t{0}),
-    vzeroupper(),
-    add_ri(int64_t{4}, int64_t{640}),
-    pop(int64_t{15}),
-    pop(int64_t{14}),
-    pop(int64_t{13}),
-    pop(int64_t{12}),
-    pop(int64_t{3}),
-    pop(int64_t{5}),
-    mov_ri(int64_t{0}, int64_t{1}),
-    jmp(int64_t{29})
+  return xa_r5x_rgb16_l1_onto(
+    xa_r5x_jpeg_fl64_sub_onto(
+      xa_asm(
+        a1,
+        label("Lr5j_blk_done"),
+        mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
+        and_ri(int64_t{6}, int64_t{1}),
+        cmp_ri(int64_t{6}, int64_t{0}),
+        jcc("e", "Lr5j_mcu_next"),
+        mov_rm(int64_t{7}, int64_t{4}, int64_t{440}),
+        add_ri(int64_t{7}, int64_t{1}),
+        mov_mr(int64_t{4}, int64_t{440}, int64_t{7}),
+        cmp_ri(int64_t{7}, int64_t{6}),
+        jcc("b", "Lr5j_blk_lp"),
+        label("Lr5j_mcu_next"),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{432}),
+        add_ri(int64_t{0}, int64_t{1}),
+        mov_mr(int64_t{4}, int64_t{432}, int64_t{0}),
+        jmp("Lr5j_mcu_lp"),
+        label("Lr5j_enc_err"),
+        mov_rm(int64_t{6}, int64_t{4}, int64_t{384}),
+        mov_ri(int64_t{0}, int64_t{2}),
+        mov_mr32(int64_t{6}, int64_t{24}, int64_t{0}),
+        label("Lr5j_enc_done"),
+        mov_rm(int64_t{6}, int64_t{4}, int64_t{416}),
+        and_ri(int64_t{6}, int64_t{4}),
+        cmp_ri(int64_t{6}, int64_t{0}),
+        jcc("ne", "Lr5j_enc_st"),
+        label("Lr5j_enc_dr"),
+        cmp_ri(int64_t{13}, int64_t{8}),
+        jcc("b", "Lr5j_enc_st"),
+        sub_ri(int64_t{13}, int64_t{8}),
+        mov_rr(int64_t{6}, int64_t{12}),
+        mov_rr(int64_t{1}, int64_t{13}),
+        shr_rcl(int64_t{6}),
+        and_ri(int64_t{6}, int64_t{255}),
+        mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
+        add_ri(int64_t{14}, int64_t{1}),
+        cmp_ri(int64_t{6}, int64_t{255}),
+        jcc("ne", "Lr5j_enc_dnz"),
+        xor_rr(int64_t{6}, int64_t{6}),
+        mov_mr8(int64_t{14}, int64_t{0}, int64_t{6}),
+        add_ri(int64_t{14}, int64_t{1}),
+        label("Lr5j_enc_dnz"),
+        mov_ri(int64_t{11}, int64_t{1}),
+        shl_rcl(int64_t{11}),
+        sub_ri(int64_t{11}, int64_t{1}),
+        and_rr(int64_t{12}, int64_t{11}),
+        jmp("Lr5j_enc_dr"),
+        label("Lr5j_enc_st"),
+        mov_rm(int64_t{6}, int64_t{4}, int64_t{384}),
+        sub_rr(int64_t{14}, int64_t{6}),
+        mov_mr32(int64_t{6}, int64_t{0}, int64_t{14}),
+        mov_mr(int64_t{6}, int64_t{12}, int64_t{12}),
+        mov_mr32(int64_t{6}, int64_t{20}, int64_t{13}),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{464}),
+        add_ri(int64_t{0}, int64_t{2048}),
+        mov_mr32(int64_t{6}, int64_t{28}, int64_t{0}),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{472}),
+        add_ri(int64_t{0}, int64_t{2048}),
+        mov_mr32(int64_t{6}, int64_t{32}, int64_t{0}),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{480}),
+        add_ri(int64_t{0}, int64_t{2048}),
+        mov_mr32(int64_t{6}, int64_t{36}, int64_t{0}),
+        mov_rm(int64_t{0}, int64_t{4}, int64_t{432}),
+        mov_mr32(int64_t{6}, int64_t{56}, int64_t{0}),
+        vzeroupper(),
+        add_ri(int64_t{4}, int64_t{1216}),
+        pop(int64_t{15}),
+        pop(int64_t{14}),
+        pop(int64_t{13}),
+        pop(int64_t{12}),
+        pop(int64_t{3}),
+        pop(int64_t{5}),
+        mov_ri(int64_t{0}, int64_t{1}),
+        jmp(int64_t{29})
+      )
+    )
   );
 }
 
@@ -11727,6 +12740,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{5},
       int64_t{-1}
     ),
+    movsx_rr(int64_t{32}, int64_t{0}, int64_t{0}),
     cmp_ri(int64_t{0}, int64_t{-1}),
     jcc("ne", "Lr5jpi_full")
   );
@@ -11743,6 +12757,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{-1}
     ),
     or_ri(int64_t{0}, int64_t{3}),
+    movsx_rr(int64_t{32}, int64_t{0}, int64_t{0}),
     cmp_ri(int64_t{0}, int64_t{-1}),
     jcc("ne", "Lr5jpi_full"),
     mov_rr(int64_t{11}, int64_t{3})
@@ -11892,6 +12907,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("e", "Lr5j_prog_idct"),
     cmp_ri(int64_t{9}, int64_t{9}),
     jcc("e", "Lr5j_prog_dc"),
+    cmp_ri(int64_t{9}, int64_t{10}),
+    jcc("e", "Lr5j_prog_safe"),
     cmp_ri(int64_t{9}, int64_t{2}),
     jcc("e", "Lr5j_dec_row"),
     jmp("Lr5j_enc_row"),
@@ -11950,7 +12967,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     jcc("e", int64_t{28}),
     jmp(int64_t{5})
   );
-  const auto a1 = xa_r5x_jpeg_prog_idct_onto(xa_r5x_jpeg_prog_dc_onto(xa_r5x_jpeg_prog_ac_onto(xa_r5x_vp8l_dec_onto(xa_r5x_jpeg_dec_row_onto(xa_r5x_jpeg_enc_row_onto(xa_r5x_jpeg_emit_onto(xa_r5x_inflate_onto(xa_r5x_color_rgb420_onto(xa_r5x_color_ycc_onto(xa_r5x_png_ext_onto(xa_r5x_png_bpp12_onto(xa_r5x_png_paeth_onto(xa_r5x_png_sub_avg_onto(xa_r5x_png_up_onto(a0)))))))))))))));
+  const auto a1 = xa_r5x_jpeg_prog_safe_onto(xa_r5x_jpeg_prog_idct_onto(xa_r5x_jpeg_prog_dc_onto(xa_r5x_jpeg_prog_ac_onto(xa_r5x_vp8l_dec_onto(xa_r5x_jpeg_dec_row_onto(xa_r5x_jpeg_enc_row_onto(xa_r5x_jpeg_emit_onto(xa_r5x_inflate_onto(xa_r5x_color_rgb420_onto(xa_r5x_color_ycc_onto(xa_r5x_png_ext_onto(xa_r5x_png_bpp12_onto(xa_r5x_png_paeth_onto(xa_r5x_png_sub_avg_onto(xa_r5x_png_up_onto(a0))))))))))))))));
   return al_reverse(xa_asm(
     a1,
     label(int64_t{28}),
@@ -16522,6 +17539,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     shr_ri(int64_t{11}, int64_t{19}),
     jmp("Lr5v_vp8_row_res"),
     label("Lr5v_dis_one"),
+    mov_rr(int64_t{0}, int64_t{7}),
+    and_ri(int64_t{0}, int64_t{524288}),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", "Lr5v_dis_mb"),
+    mov_rr(int64_t{11}, int64_t{7}),
+    shr_ri(int64_t{11}, int64_t{20}),
+    jmp("Lr5v_vp8_p0_row"),
+    label("Lr5v_dis_mb"),
     mov_rr(int64_t{11}, int64_t{7}),
     shr_ri(int64_t{11}, int64_t{18}),
     jmp("Lr5v_vp8_res"),
@@ -16823,16 +17848,18 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     add_rr(int64_t{6}, int64_t{0}),
     jmp(int64_t{11})
   );
-  return al_reverse(xa_r5x_vp8_row_recon_onto(
-    xa_r5x_vp8_row_res_onto(
-      xa_r5x_vp8_idct_onto(
-        xa_r5x_vp8_res_onto(
-          xa_asm(
-            a9,
-            label(int64_t{29}),
-            mov_rm(int64_t{0}, int64_t{4}, int64_t{64}),
-            add_ri(int64_t{4}, int64_t{104}),
-            ret()
+  return al_reverse(xa_r5x_vp8_p0_row_onto(
+    xa_r5x_vp8_row_recon_onto(
+      xa_r5x_vp8_row_res_onto(
+        xa_r5x_vp8_idct_onto(
+          xa_r5x_vp8_res_onto(
+            xa_asm(
+              a9,
+              label(int64_t{29}),
+              mov_rm(int64_t{0}, int64_t{4}, int64_t{64}),
+              add_ri(int64_t{4}, int64_t{104}),
+              ret()
+            )
           )
         )
       )
