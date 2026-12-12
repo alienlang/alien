@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 257 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2646,7 +2646,7 @@ func xaAirOptLoopLowMtP(cks any, wf any, lp any, iv any, fx any) any {
 
 // BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 // `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `div-ok`),
+// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
 // else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 // guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 // Returns nil when a term cannot be materialized.
@@ -2654,7 +2654,7 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 	return xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, nil)
 }
 
-func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk any, divOk any) any {
+func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk any, trapOk any) any {
 	am := alVecRef(dk, 2)
 	pval := alVecRef(iv, 2)
 	c := alVecRef(iv, 5)
@@ -2726,7 +2726,7 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 			(!alTruthy(t0S8)),
 			func() any {
 				return alAnd(
-					divOk,
+					trapOk,
 					func() any {
 						return ((!alTruthy(p2)) && (c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
 					},
@@ -3365,8 +3365,8 @@ func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 			wf := xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks)
 			dk := xaAirOptLoopDisp(lp, fx, alTail(lc))
 			eff := xaAirFnEffects(fn)
-			divOk := (numberp(eff) && (!((eff & 64) == 0)))
-			cr := xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, divOk)
+			trapOk := (numberp(eff) && (!((eff & 32) == 0)))
+			cr := xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk)
 			if (cr == nil) {
 				return nil
 			} else {
@@ -3600,16 +3600,18 @@ func xaAirOptLoopIvSarRwInsts(insts []any, i int64, n int64, ivx any, sar0 any, 
 	}
 }
 
+// Rewrite `(l.sar ... 3)` only in cloned blocks strictly dominated by the loop guard's continuing arm (`ok-blks`),
+// never in `fh`, pre-guard spine blocks, or loop-termination exit blocks where `iv >= lim` can wrap `iv + 8*K`.
 // local
-func xaAirOptLoopIvSarRwBlks(blks any, fh any, ivx any, sar0 any, bitsM any, addM any, acc any, chg any) any {
+func xaAirOptLoopIvSarRwBlks(blks any, fh any, okBlks any, ivx any, sar0 any, bitsM any, addM any, acc any, chg any) any {
 	if (blks == nil) {
 		return alCons(reverse(acc), chg)
 	} else {
 		blk := alHead(blks)
 		bn := xaAirBlkName(blk)
 		insts := xaAirBlkInsts(blk)
-		if alEqual(bn, fh) {
-			return xaAirOptLoopIvSarRwBlks(alTail(blks), fh, ivx, sar0, bitsM, addM, alCons(blk, acc), chg)
+		if (alEqual(bn, fh) || (!(alHas(okBlks, bn)))) {
+			return xaAirOptLoopIvSarRwBlks(alTail(blks), fh, okBlks, ivx, sar0, bitsM, addM, alCons(blk, acc), chg)
 		} else {
 			r := xaAirOptLoopIvSarRwInsts(insts, 0, alLen(insts), ivx, sar0, bitsM, addM, nil, nil)
 			nblk := func() any {
@@ -3629,6 +3631,7 @@ func xaAirOptLoopIvSarRwBlks(blks any, fh any, ivx any, sar0 any, bitsM any, add
 			return xaAirOptLoopIvSarRwBlks(
 				alTail(blks),
 				fh,
+				okBlks,
 				ivx,
 				sar0,
 				bitsM,
@@ -3637,6 +3640,25 @@ func xaAirOptLoopIvSarRwBlks(blks any, fh any, ivx any, sar0 any, bitsM any, add
 				alOr(chg, func() any { return alTail(r) }),
 			)
 		}
+	}
+}
+
+// Cloned block names whose original block in `rids` is dominated by the loop guard's continuing arm `ti`.
+// local
+func xaAirOptLoopIvSarOkBlks(rids any, ti any, blocks any, idom any, bmap any, acc any) any {
+	if (rids == nil) {
+		return acc
+	} else {
+		b := alHead(rids)
+		cn := func() any { if alTruthy(xaAirVDomP(ti, b, idom)) { return alGet(bmap, xaAirBlkName(alVecRef(blocks, b))) }; return nil }()
+		return xaAirOptLoopIvSarOkBlks(
+			alTail(rids),
+			ti,
+			blocks,
+			idom,
+			bmap,
+			func() any { if (cn == nil) { return acc }; return alPut(acc, cn, true) }(),
+		)
 	}
 }
 
@@ -3708,11 +3730,12 @@ func xaAirOptLoopFindIvx(insts []any, i int64, n int64, ivp any) any {
 }
 
 // local
-func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, taken any) any {
+func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, rids any, bmap any, taken any) any {
 	pval := alVecRef(iv, 2)
 	c := alVecRef(iv, 5)
 	pidx := alVecRef(iv, 0)
-	fblk := func() any { if (alTruthy(pval) && (c > 8)) { return xaAirOptLoopFindBlk(cblks, fh) }; return nil }()
+	ti := alGet(alVecRef(fx, 1), nth(1, alVecRef(iv, 6)))
+	fblk := func() any { if (alTruthy(pval) && (c > 8) && numberp(ti)) { return xaAirOptLoopFindBlk(cblks, fh) }; return nil }()
 	fps := func() any { if (fblk == nil) { return nil }; return xaAirBlkParams(fblk) }()
 	ivp := func() any { if (pairp(fps) && (pidx >= 0) && (pidx < xaListLen(fps))) { return xaAirVDstName(nth(pidx, fps)) }; return nil }()
 	ivx := func() any {
@@ -3726,14 +3749,15 @@ func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, taken any)
 	if ((ivp == nil) || (ivx == nil)) {
 		return cblks
 	} else {
-		col := xaAirOptLoopIvSarCollect(cblks, ivp, ivx, c, alPut(map[any]any{}, ivx, true), map[any]any{})
-		bitsM := alHead(col)
-		addM := alTail(col)
-		if (alLen(addM) == 0) {
+		okBlks := xaAirOptLoopIvSarOkBlks(rids, ti, alVecRef(fx, 0), alVecRef(fx, 5), bmap, map[any]any{})
+		col := func() any { if (alLen(okBlks) == 0) { return nil }; return xaAirOptLoopIvSarCollect(cblks, ivp, ivx, c, alPut(map[any]any{}, ivx, true), map[any]any{}) }()
+		bitsM := func() any { if (col == nil) { return nil }; return alHead(col) }()
+		addM := func() any { if (col == nil) { return nil }; return alTail(col) }()
+		if ((addM == nil) || (alLen(addM) == 0)) {
 			return cblks
 		} else {
 			sar0 := xaAirOptLoopFreshBlk("lv_s", "", 0, xaAirFnValtbl(fn), taken)
-			rw := xaAirOptLoopIvSarRwBlks(cblks, fh, ivx, sar0, bitsM, addM, nil, nil)
+			rw := xaAirOptLoopIvSarRwBlks(cblks, fh, okBlks, ivx, sar0, bitsM, addM, nil, nil)
 			if alTruthy(alTail(rw)) {
 				return xaAirOptLoopIvSarInsHdr(alHead(rw), fh, ivx, sar0, nil)
 			} else {
@@ -3759,7 +3783,7 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 	hn := alVecRef(lp, 5)
 	fh := alGet(bmap, hn)
 	cb3a := func() any { if (wf == nil) { return cb2 }; return xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh) }()
-	cb3 := xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, alVecRef(cl, 3))
+	cb3 := xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, alVecRef(cl, 3))
 	dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
 	sp := xaAirOptLoopSplit(reverse(alVecRef(ms, 0)), alVecRef(cr, 2), nil)
 	tn := xaAirOptLoopFreshBlk(alVecRef(dk, 0), "_t", 0, alVecRef(fx, 1), alVecRef(cl, 3))

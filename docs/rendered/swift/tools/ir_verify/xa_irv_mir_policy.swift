@@ -3061,13 +3061,10 @@ private func xavCfiSrcBits(_ a: Int64, _ r: Int64) -> Int64 {
     return ((xavCfiHasP(a, 0, r) ? 1 : 0)) | ((xavCfiHasP(a, 16, r) ? 2 : 0))
 }
 
-/// F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+/// F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+/// static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 private func xavCfiImmBits(_ imm: Any?) -> Int64 {
-    if (numberp(imm) && !f64p(imm) && (imm % 8) == 4) {
-        return 1
-    } else {
-        return 0
-    }
+    return (((numberp(imm) && !f64p(imm) && (imm % 8) == 4) ? 1 : 0)) | ((xavCfiAbsImmP(imm) ? 2 : 0))
 }
 
 /// True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
@@ -3232,7 +3229,7 @@ func xavAmirCfiRegs(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ fxp: Int64
         let bits = ((numberp(off) && xavTcValueOffP(off) != nil) ? xavCfmGet(st[16], 1099511627776 + off) : 1)
         return (xavCfaPut(a0, d, !((bits & 1) == 0), !((bits & 2) == 0), nil), xavCfbPut(b0, d, nil, nil, off == 328, nil))
     case 4:
-        return (xavCfaPut(a0, d, xavCfiImmBits(xavI2(ins)) == 1, xavCfiAbsImmP(xavI2(ins)), nil), b0)
+        return (xavCfaPut(a0, d, !((xavCfiImmBits(xavI2(ins)) & 1) == 0), xavCfiAbsImmP(xavI2(ins)), nil), b0)
     case 148:
         return (xavCfaPut(a0, d, !(dfx != nil), xavCfiHasP(a, 16, xavI2(ins)), nil), b0)
     case 16:
@@ -3275,8 +3272,8 @@ private func xavAmirCfiTagA(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ a:
         return a0
     } else if xavAmirStaticTagP(prevIns, base, k, codeLbls) != nil {
         return xavCfaPut(a0, d, nil, true, nil)
-    } else if (!((st[3] & xavBit(base)) == 0) && !((k & 7) == 0)) {
-        return xavCfaPut(a0, d, (k & 7) == 4, nil, nil)
+    } else if (!((st[3] & xavBit(base)) == 0) && k >= 1 && k <= 6) {
+        return xavCfaPut(a0, d, k == 4, nil, nil)
     } else if (op == 14 && k == 0) {
         return xavCfaPut(
             a0,

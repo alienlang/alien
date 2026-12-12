@@ -1678,7 +1678,16 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                         )
                     ),
                     15L,
-                    63L
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 80L), 0L),
+                            listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L)
+                        ),
+                        127L,
+                        63L
+                    )
                 )
             )
         ),
@@ -1703,6 +1712,7 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                                 "and",
                                 listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 8L), 0L),
                                 listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 80L), 0L),
+                                listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 130304L)), 0L), 0L),
                                 listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "act"), 192L), 0L),
                                 listOf(
                                     "<=",
@@ -4351,14 +4361,14 @@ private fun xaAcrCFindRoutine(forms: Any?, name: Any?): Any? {
 // Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
 private fun xaAcrCCheckDekkerPeerWake(): Any? {
     val rforms = xaAcrManRtForms(xaAcrRtManifest())
-    val sp = xaAcrCFindRoutine(rforms, "rt_acr_spawn")
+    val sp = xaAcrCFindRoutine(rforms, "rt_acr_spawn_enqueue")
     val dl = xaAcrCFindRoutine(rforms, "rt_acr_deliver_msg")
     val qlPat = listOf("<=", "ql", 2L)
     if (!(sp != null &&
         dl != null &&
         xaAcrCFormHasSubP(listOf(sp), qlPat) != null &&
         xaAcrCFormHasSubP(listOf(dl), qlPat) != null)) {
-        error("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
+        error("acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate")
     } else {
         return true
     }
