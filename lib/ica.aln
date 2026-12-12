@@ -140,11 +140,21 @@
              (q (if (fin-p delta) (f64* delta inv-scale) (f64- (f64* (f64-vec-ref x i) inv-scale) (f64* first inv-scale)))))
         (center-col-shift! x first inv-scale mj (fx+ i c) c end (f64-vec-set out i (f64- q mj))))))
 
+  ;; Scales and centers one column j by exact division when scale is outside [1e-300, 1e300].
+  (def- center-col-div! ((x f64-vec) (first f64) (scale f64) (mj f64) (i i64) (c i64) (end i64)
+                         (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (center-col-div! x first scale mj (fx+ i c) c end
+        (f64-vec-set out i (f64- (shift-from (f64-vec-ref x i) first scale) mj)))))
+
   ;; Centers all c columns of raw x into a mutable buffer ready for residual recentering.
-  (def- centered-shift! ((x f64-vec) (mu f64-vec) (inv-scale f64) (j i64) (c i64) (end i64) (out !f64-vec)) -> !f64-vec
+  (def- centered-shift! ((x f64-vec) (mu f64-vec) (scale f64) (j i64) (c i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j c) out
-      (centered-shift! x mu inv-scale (fx+ j 1) c end
-        (center-col-shift! x (f64-vec-ref x j) inv-scale (f64-vec-ref mu j) j c end out))))
+      (let (((o1 !f64-vec)
+             (if (and (f64> scale 1e-300) (f64< scale 1e300))
+               (center-col-shift! x (f64-vec-ref x j) (f64/ 1.0 scale) (f64-vec-ref mu j) j c end out)
+               (center-col-div! x (f64-vec-ref x j) scale (f64-vec-ref mu j) j c end out))))
+        (centered-shift! x mu scale (fx+ j 1) c end o1))))
 
   ;; Accounts for both centering passes when reporting the mean in normalized original coordinates.
   (def- original-mean ((x f64-vec) (m f64-vec) (residual f64-vec) (scale f64) (j i64) (c i64) (out !f64-vec)) -> f64-vec
@@ -201,7 +211,7 @@
     (let* ((size (fx* n c)) (scale (num/max-abs x)))
       (if (or (f64= scale 0.0) (not (variable-cols? x size c 0))) (r/Err "ica: constant feature")
         (let* ((m (means x n c scale t 0 (f64-vec-make c 0.0)))
-               ((a0 !f64-vec) (centered-shift! x m (f64/ 1.0 scale) 0 c size (f64-vec-make size 0.0)))
+               ((a0 !f64-vec) (centered-shift! x m scale 0 c size (f64-vec-make size 0.0)))
                (dr (means a0 n c 1.0 nil 0 (f64-vec-make c 0.0)))
                (a (recenter-cols! a0 dr 0 c size))
                (m0 (original-mean x m dr scale 0 c (f64-vec-make c 0.0))))
@@ -441,54 +451,33 @@
     (let ((c (config-c cfg)) (n (config-n cfg)))
       (sym-rows! cfg w 0 step (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fx* c c) 0.0))))
 
-  ;; Finishes one deflation step from populated gbuf and mean derivative, looping until convergence.
-  (def- defl-finish! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (deriv f64) (gbuf !f64-vec))
-      -> (r/Result FitState str)
-    (let* ((c (config-c cfg))
-           (raw (fixed-lanes-defl! (config-cols cfg) (config-n cfg) c w gbuf deriv 0 (f64-vec-make c 0.0)))
+  ;; Strictly self-tail-recursive deflation fixed-point loop reusing ubuf[0..n) and gbuf[0..n) (O(1) Wasm32 stack).
+  (def- deflation-row-reuse ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64)
+                             (ubuf !f64-vec) (gbuf !f64-vec)) -> (r/Result FitState str)
+    (let* ((n (config-n cfg)) (c (config-c cfg)) (cols (config-cols cfg))
+           ((u1 !f64-vec) (project-row! cols w 0 0 c n ubuf))
+           ((g1 !f64-vec)
+            (case (config-contrast cfg)
+              (logcosh (row-logcosh! u1 0 n gbuf))
+              (exp (row-exp! u1 0 n gbuf))
+              (t (row-cube! u1 0 n gbuf))))
+           (deriv
+            (case (config-contrast cfg)
+              (logcosh (f64- 1.0 (f64/ (row-sum-sq g1 0 n 0.0) (f64 n))))
+              (exp (f64/ (row-exp-deriv u1 0 n 0.0) (f64 n)))
+              (t (f64/ (f64* 3.0 (row-sum-sq u1 0 n 0.0)) (f64 n)))))
+           (raw (fixed-lanes-defl! cols n c w g1 deriv 0 (f64-vec-make c 0.0)))
            (v (project raw base c j)))
       (if (fx= (f64-vec-len v) 0) (r/Err "ica: vanishing deflation update")
         (let ((done (and (f64> (config-tol cfg) 0.0)
                          (le-f (num/abs (f64- 1.0 (num/abs (dot-range w v 0 0 c 0.0)))) (config-tol cfg)))))
           (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate v step done))
-            (deflation-row-reuse cfg base j v (fx+ step 1) gbuf))))))
-
-  ;; Deflation logcosh contrast loop reusing gbuf[0..n).
-  (def- defl-logcosh! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
-                       (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
-      (let* ((u (dot-range z w zi 0 c 0.0)) (u2 (f64* u u))
-             (g (if (f64< u2 6.25) (pade12-tanh u) (math/tanh u)))
-             (d (f64- 1.0 (f64* g g))))
-        (defl-logcosh! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
-
-  ;; Deflation exp contrast loop reusing gbuf[0..n).
-  (def- defl-exp! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
-                   (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
-      (let* ((u (dot-range z w zi 0 c 0.0)) (sq (f64* u u)) (ex (math/exp (f64* -0.5 sq)))
-             (g (f64* u ex)) (d (f64* (f64- 1.0 sq) ex)))
-        (defl-exp! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
-
-  ;; Deflation cube contrast loop reusing gbuf[0..n).
-  (def- defl-cube! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
-                    (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
-    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
-      (let* ((u (dot-range z w zi 0 c 0.0)) (sq (f64* u u)) (g (f64* u sq)) (d (f64* 3.0 sq)))
-        (defl-cube! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
-
-  ;; Deflation fixed-point update reusing one gbuf (length n) across every step of component j.
-  (def- deflation-row-reuse ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (gbuf !f64-vec))
-      -> (r/Result FitState str)
-    (let ((z (config-z cfg)) (n (config-n cfg)) (c (config-c cfg)))
-      (case (config-contrast cfg)
-        (logcosh (defl-logcosh! cfg base j w step z n c 0 0 0.0 gbuf))
-        (exp (defl-exp! cfg base j w step z n c 0 0 0.0 gbuf))
-        (t (defl-cube! cfg base j w step z n c 0 0 0.0 gbuf)))))
+            (deflation-row-reuse cfg base j v (fx+ step 1) u1 g1))))))
 
   ;; Deflation uses projected fixed-point updates and keeps locked rows fixed.
   (def- deflation-row ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64)) -> (r/Result FitState str)
-    (deflation-row-reuse cfg base j w step (f64-vec-make (config-n cfg) 0.0)))
+    (let ((n (config-n cfg)))
+      (deflation-row-reuse cfg base j w step (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
 
   ;; Subtracts a single accepted row's contribution during modified Gram-Schmidt.
   (def- row-sub ((w f64-vec) (base f64-vec) (off i64) (d f64) (i i64) (c i64) (out !f64-vec)) -> f64-vec

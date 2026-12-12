@@ -107,8 +107,31 @@
       (if pass (loop-cases d (fx+ i 1) key (if valid (fx+ accepted 1) accepted))
         (error (cat "unexpected validation result trial=" (str i) " kind=" (str kind) " k=" (str k)))))))
 
+;; Fills a 2-channel non-collinear observation matrix scaled by sc.
+(def- fill-ica-scaled ((v !f64-vec) (i i64) (n i64) (sc f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((a (f64* sc (f64 (fx- (fxmod (fx* i 17) 23) 11))))
+           (b (f64* sc (f64 (fx- (fxmod (fx* i 31) 29) 14))))
+           ((v1 !f64-vec) (f64-vec-set v (fx* i 2) (f64+ a (f64* 0.3 b)))))
+      (fill-ica-scaled (f64-vec-set v1 (fx+ (fx* i 2) 1) (f64- b (f64* 0.2 a))) (fx+ i 1) n sc))))
+
+;; Verifies extreme-scale ICA centering (1e-310 / 1e305) and O(1)-stack deflation loop over 1500 steps.
+(def- ica-regress? () -> bool
+  (let* ((pol (limits 1048576 33554432 2000))
+         (x-sub (fill-ica-scaled (f64-vec-make 80 0.0) 0 40 1.0e-310))
+         (x-big (fill-ica-scaled (f64-vec-make 80 0.0) 0 40 1.0e305))
+         (x-norm (fill-ica-scaled (f64-vec-make 80 0.0) 0 40 1.0))
+         (sub-ok (match (ic/ica-whiten x-sub 40 2 'pca pol)
+                   ((r/Err msg) (equal msg "ica: unrepresentable zero-mean whitening"))
+                   ((r/Ok _) nil)))
+         (big-ok (r/ok-p (ic/ica-whiten x-big 40 2 'pca pol)))
+         (defl-ok (r/ok-p (ic/ica-fit x-norm 40 2 'deflation 'logcosh 1500 0.0 pol))))
+    (and sub-ok big-ok defl-ok)))
+
 ;; Returns the exact trial accounting only if the entire validation campaign completed.
 (def main () -> str
-  (let ((count (loop-cases (inputs) 0 17271 0)))
-    (if (fx= count 6400) "SIG_STATS_EDGE_OK trials=51200 ok=6400 err=44800 raises=0 ALL_TESTS_PASSED"
-      (error "incorrect trial count"))))
+  (if (not (ica-regress?))
+    (error "ica extreme-scale / deflation stack regression failed")
+    (let ((count (loop-cases (inputs) 0 17271 0)))
+      (if (fx= count 6400) "SIG_STATS_EDGE_OK trials=51200 ok=6400 err=44800 raises=0 ALL_TESTS_PASSED"
+        (error "incorrect trial count")))))
