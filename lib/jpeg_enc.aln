@@ -1403,19 +1403,21 @@
            ((t3 !u8-vec) (pack-zz-u8! (enccfg-zz-nat cfg) 0 t2)))
       (freeze-u8-enc (u8-vec-copy t3 2048 hu8 0 4096))))
 
-  ;; Fallback encoder for a partial edge MCU row (e.g., bottom row when h % 16 in 1..8) preserving DC predictors in out.
-  (def- encode-row-fallback! ((cfg EncCfg) (strip &u8-vec) (my i64) (htab i32-vec) (hu8 u8-vec)
+  ;; Fallback encoder for partial edge or headroom-stopped MCU rows starting at start-mx, preserving DC predictors in out.
+  (def- encode-row-fallback! ((cfg EncCfg) (strip &u8-vec) (my i64) (start-mx i64) (htab i32-vec) (hu8 u8-vec)
                               (out !u8-vec)) -> !u8-vec
     (let* ((mc (enccfg-mcu-cols cfg))
-           (est (fx* mc 64))
+           (rem-mc (fx- mc start-mx))
+           (est (if (fx> rem-mc 0) (fx* rem-mc 64) 64))
+           (gidx (fx+ (fx* my mc) start-mx))
            (max-toks (fx+ 16 (fxshl (enccfg-max-out cfg) 3)))
            ((tb0 !i32-vec) (make-tok-buf est 0 (fx* mc (enccfg-mcu-rows cfg)) 0 max-toks))
            ((tb1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tb0 3 (fx- (u8-vec-u32-at out 28) 2048))
                                                      4 (fx- (u8-vec-u32-at out 32) 2048))
                                         5 (fx- (u8-vec-u32-at out 36) 2048)))
            ((tb2 !i32-vec) (if (eq (enccfg-sub cfg) 'y420)
-                             (tok-row-y420! cfg strip my 0 (fx* my mc) (i64-vec-make 128 0) tb1)
-                             (tok-row-1x1! cfg strip 0 (fx* my mc) (i64-vec-make 128 0) tb1)))
+                             (tok-row-y420! cfg strip my start-mx gidx (i64-vec-make 128 0) tb1)
+                             (tok-row-1x1! cfg strip start-mx gidx (i64-vec-make 128 0) tb1)))
            (ft (freeze-i32-enc tb2))
            (err (i32-vec-ref ft 2)))
       (if (not (fx= err 0))
@@ -1452,12 +1454,11 @@
                 (cond
                   ((not (fx= e2 0)) o2)
                   ((fx= done mc) (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8 o2))
-                  ((fx= done 0)
+                  (t
                    (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8
-                                         (encode-row-fallback! cfg s1 my htab hu8 o2)))
-                  (t (u8-vec-set-u32 o2 24 1))))
+                                         (encode-row-fallback! cfg s1 my done htab hu8 o2)))))
               (encode-fast-rows-r5! cfg (fx+ my 1) mrows mode etab htab hu8
-                                    (encode-row-fallback! cfg s1 my htab hu8 o1))))))))
+                                    (encode-row-fallback! cfg s1 my 0 htab hu8 o1))))))))
 
   ;; Fast 1-pass R5 flt=15 encoder for standard Huffman (opt=nil, dri=0, Gray8 or full-width Y420).
   (def- encode-fast-direct ((cfg EncCfg)) -> (res/Result str str)
