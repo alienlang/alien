@@ -36,6 +36,11 @@
       (let ((j (string-find txt "\n  (func " (+ i 1))))
         (if (< j 0) (sub txt i (len txt)) (sub txt i j))))))
 
+;; Counts logical map-get sites in AIR-L (excluding inline HAMT sub-node continuation calls).
+(def- t20r-map-gets ((s str)) -> i64
+  (fx- (t20r-count s "rt_b_map_get" 0 0)
+       (fx+ (t20r-count s "rt_b_map_get_id_sub" 0 0) (t20r-count s "rt_b_map_get_str_sub" 0 0))))
+
 ;; Emits AIR-L at -O2 and checks map_get/map_has counts on typed vs nullable record matches.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((path (cat "/tmp/alien_t20_rec_match_" (cat (str (sys-time-ns)) ".aln")))
@@ -45,9 +50,9 @@
          (s-route (t20r-fn-slice out "route"))
          (s-getm (t20r-fn-slice out "get-m"))
          (s-null (t20r-fn-slice out "null-rec"))
-         (res (list (fx<= (t20r-count s-route "rt_b_map_get" 0 0) 4)
+         (res (list (fx<= (t20r-map-gets s-route) 4)
                     (fx= (t20r-count s-route "rt_b_map_has" 0 0) 0)
-                    (fx= (t20r-count s-getm "rt_b_map_get" 0 0) 1)
+                    (fx= (t20r-map-gets s-getm) 1)
                     (fx= (t20r-count s-getm "rt_b_map_has" 0 0) 0)
                     (fx>= (t20r-count s-null "rt_b_map_has" 0 0) 2)))
          (_rm (xa-try (lambda () (sys-unlink path)))))
