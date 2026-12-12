@@ -286,69 +286,68 @@
   (def- next-pow2-ge ((target i64) (p2 i64)) -> i64
     (if (fx>= p2 target) p2 (next-pow2-ge target (fxshl p2 1))))
 
-  (def- part-ht-rehash-ins ((oks i64-vec) (ous u8-vec) (ocs i64-vec) (oss f64-vec) (ri i64) (ocap i64)
-                            (k i64) (sl i64) (nmask i64)
-                            (nks !i64-vec) (nus !u8-vec) (ncs !i64-vec) (nss !f64-vec)
-                            (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cnt i64)) -> PartHT
-    (if (fx= (u8-vec-ref nus sl) 0)
-      (part-ht-rehash oks ous ocs oss (fx+ ri 1) ocap nmask
-                      (i64-vec-set nks sl k) (u8-vec-set nus sl 1)
-                      (i64-vec-set ncs sl (i64-vec-ref ocs ri))
-                      (f64-vec-set nss sl (f64-vec-ref oss ri))
-                      ks vs i n cnt)
-      (part-ht-rehash-ins oks ous ocs oss ri ocap k (fxand (fx+ sl 1) nmask) nmask nks nus ncs nss ks vs i n cnt)))
+  ;; Linear-probe borrowed nus for an empty slot from sl (strictly self-tail, O(1) Wasm32 stack).
+  (def- part-ht-find-empty ((nus &u8-vec) (sl i64) (mask i64)) -> i64
+    (if (fx= (u8-vec-ref nus sl) 0) sl (part-ht-find-empty nus (fxand (fx+ sl 1) mask) mask)))
 
-  (def- part-ht-rehash ((oks i64-vec) (ous u8-vec) (ocs i64-vec) (oss f64-vec) (ri i64) (ocap i64) (nmask i64)
-                        (nks !i64-vec) (nus !u8-vec) (ncs !i64-vec) (nss !f64-vec)
-                        (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cnt i64)) -> PartHT
-    (cond
-      ((fx>= ri ocap)
-       (part-ht-build-lp ks vs i n (fx+ nmask 1) nmask cnt nks nus ncs nss))
-      ((fx= (u8-vec-ref ous ri) 1)
-       (let ((k (i64-vec-ref oks ri)))
-         (part-ht-rehash-ins oks ous ocs oss ri ocap k (part-hash k nmask) nmask nks nus ncs nss ks vs i n cnt)))
-      (t
-       (part-ht-rehash oks ous ocs oss (fx+ ri 1) ocap nmask nks nus ncs nss ks vs i n cnt))))
+  ;; Linear-probe borrowed (hks, hus) for key k or an empty slot from sl (strictly self-tail, O(1) Wasm32 stack).
+  (def- part-ht-find-slot ((hks &i64-vec) (hus &u8-vec) (k i64) (sl i64) (mask i64)) -> i64
+    (if (or (fx= (u8-vec-ref hus sl) 0) (fx= (i64-vec-ref hks sl) k))
+      sl
+      (part-ht-find-slot hks hus k (fxand (fx+ sl 1) mask) mask)))
 
-  (def- part-ht-probe-ins ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (k i64) (v f64) (sl i64) (cap i64) (mask i64) (cnt i64)
-                           (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> PartHT
+  ;; Unified strictly self-tail-recursive PartHT builder + rehasher + stream parser (O(1) Wasm32 stack).
+  ;; When ri < ocap, copies occupied old entries into fresh affine buffers; otherwise inserts (ks[i..n), vs[i..n))
+  ;; and when i >= n decodes the next framed ALNSP1 chunk from buf[off..blen).
+  (def- part-ht-run ((buf str) (off i64) (blen i64)
+                     (oks i64-vec) (ous u8-vec) (ocs i64-vec) (oss f64-vec) (ri i64) (ocap i64)
+                     (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cap i64) (mask i64) (cnt i64)
+                     (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> (res/Result PartHT s/DwErr)
     (cond
-      ((fx= (u8-vec-ref hus sl) 0)
-       (part-ht-build-lp ks vs (fx+ i 1) n cap mask (fx+ cnt 1)
-                         (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
-                         (i64-vec-set hcs sl 1) (f64-vec-set hss sl v)))
-      ((fx= (i64-vec-ref hks sl) k)
-       (part-ht-build-lp ks vs (fx+ i 1) n cap mask cnt hks hus
-                         (i64-vec-set hcs sl (fx+ (i64-vec-ref hcs sl) 1))
-                         (f64-vec-set hss sl (f64+ (f64-vec-ref hss sl) v))))
-      (t (part-ht-probe-ins ks vs i n k v (fxand (fx+ sl 1) mask) cap mask cnt hks hus hcs hss))))
-
-  (def- part-ht-build-lp ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (cap i64) (mask i64) (cnt i64)
-                          (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> PartHT
-    (cond
-      ((fx>= i n) (make-partht cap mask cnt hks hus hcs hss))
+      ((fx< ri ocap)
+       (if (fx= (u8-vec-ref ous ri) 1)
+         (let* ((k (i64-vec-ref oks ri))
+                (sl (part-ht-find-empty hus (part-hash k mask) mask)))
+           (part-ht-run buf off blen oks ous ocs oss (fx+ ri 1) ocap ks vs i n cap mask cnt
+                        (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
+                        (i64-vec-set hcs sl (i64-vec-ref ocs ri)) (f64-vec-set hss sl (f64-vec-ref oss ri))))
+         (part-ht-run buf off blen oks ous ocs oss (fx+ ri 1) ocap ks vs i n cap mask cnt hks hus hcs hss)))
+      ((fx>= i n)
+       (cond
+         ((fx>= off blen) (res/Ok (make-partht cap mask cnt hks hus hcs hss)))
+         ((fx> (fx+ off 4) blen) (res/Err (s/DwErrCorrupt "truncated stream spill frame header")))
+         (t
+          (let ((flen (bytes-u32-at buf off)) (p0 (fx+ off 4)))
+            (if (or (fx< flen 20) (fx> (fx+ p0 flen) blen))
+              (res/Err (s/DwErrCorrupt "stream spill part frame length invalid"))
+              (match (decode-kv-at buf p0 flen)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (part-ht-run buf (fx+ p0 flen) blen oks ous ocs oss 0 0
+                              (car pr) (cdr pr) 0 (i64-vec-len (car pr)) cap mask cnt hks hus hcs hss))))))))
       ((fx>= (fx* cnt 10) (fx* cap 6))
        (let ((ncap (fxshl cap 1)))
-         (part-ht-rehash hks hus hcs hss 0 cap (fx- ncap 1)
-                         (i64-vec-make ncap 0) (u8-vec-make ncap 0) (i64-vec-make ncap 0) (f64-vec-make ncap 0.0)
-                         ks vs i n cnt)))
+         (part-ht-run buf off blen hks hus hcs hss 0 cap ks vs i n ncap (fx- ncap 1) cnt
+                      (i64-vec-make ncap 0) (u8-vec-make ncap 0) (i64-vec-make ncap 0) (f64-vec-make ncap 0.0))))
       (t
-       (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i)) (sl (part-hash k mask)))
-         (cond
-           ((fx= (u8-vec-ref hus sl) 0)
-            (part-ht-build-lp ks vs (fx+ i 1) n cap mask (fx+ cnt 1)
-                              (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
-                              (i64-vec-set hcs sl 1) (f64-vec-set hss sl v)))
-           ((fx= (i64-vec-ref hks sl) k)
-            (part-ht-build-lp ks vs (fx+ i 1) n cap mask cnt hks hus
-                              (i64-vec-set hcs sl (fx+ (i64-vec-ref hcs sl) 1))
-                              (f64-vec-set hss sl (f64+ (f64-vec-ref hss sl) v))))
-           (t (part-ht-probe-ins ks vs i n k v (fxand (fx+ sl 1) mask) cap mask cnt hks hus hcs hss)))))))
+       (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i))
+              (sl (part-ht-find-slot hks hus k (part-hash k mask) mask)))
+         (if (fx= (u8-vec-ref hus sl) 0)
+           (part-ht-run buf off blen oks ous ocs oss 0 0 ks vs (fx+ i 1) n cap mask (fx+ cnt 1)
+                        (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
+                        (i64-vec-set hcs sl 1) (f64-vec-set hss sl v))
+           (part-ht-run buf off blen oks ous ocs oss 0 0 ks vs (fx+ i 1) n cap mask cnt hks hus
+                        (i64-vec-set hcs sl (fx+ (i64-vec-ref hcs sl) 1))
+                        (f64-vec-set hss sl (f64+ (f64-vec-ref hss sl) v))))))))
 
+  ;; Build a PartHT from (ks[0..n), vs[0..n)) in O(1) Wasm32 call stack.
   (def- build-part-ht ((ks i64-vec) (vs f64-vec) (n i64)) -> PartHT
     (let ((cap (next-pow2-ge (if (fx< n 32) 64 (fx* (if (fx> n 65536) 65536 n) 2)) 64)))
-      (part-ht-build-lp ks vs 0 n cap (fx- cap 1) 0
-                        (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0))))
+      (match (part-ht-run "" 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
+                          ks vs 0 n cap (fx- cap 1) 0
+                          (i64-vec-make cap 0) (u8-vec-make cap 0) (i64-vec-make cap 0) (f64-vec-make cap 0.0))
+        ((res/Ok ht) ht)
+        ((res/Err _) (make-partht 0 0 0 (i64-vec-make 0 0) (u8-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0))))))
 
   ;; Probe flat PartHT for key k -> slot index or -1.
   (def- part-ht-find ((hks i64-vec) (hus u8-vec) (k i64) (sl i64) (mask i64)) -> i64
@@ -776,87 +775,11 @@
   (def- copy-i64v ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n) dst (copy-i64v src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
 
-  ;; Zero-syscall-overhead in-buffer parser for one 4 MiB partition file (1 read-file instead of 124 fd-preads!).
-  (def- stream-ht-buf-lp ((crc-tbl i64-vec) (buf str) (off i64) (blen i64) (cap i64) (mask i64) (cnt i64)
+  ;; Zero-syscall-overhead self-tail-recursive in-buffer parser for one partition file (O(1) Wasm32 stack).
+  (def- stream-ht-buf-lp ((_crc-tbl i64-vec) (buf str) (off i64) (blen i64) (cap i64) (mask i64) (cnt i64)
                           (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> (res/Result PartHT s/DwErr)
-    (cond
-      ((fx>= off blen) (res/Ok (make-partht cap mask cnt hks hus hcs hss)))
-      ((fx> (fx+ off 4) blen)
-       (res/Err (s/DwErrCorrupt "truncated stream spill frame header")))
-      (t
-       (let ((flen (bytes-u32-at buf off)) (p0 (fx+ off 4)))
-         (if (or (fx< flen 20) (fx> (fx+ p0 flen) blen))
-           (res/Err (s/DwErrCorrupt "stream spill part frame length invalid"))
-           (match (decode-kv-at buf p0 flen)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (buf-ht-chunk-lp crc-tbl buf (fx+ p0 flen) blen (car pr) (cdr pr) 0 (i64-vec-len (car pr))
-                               cap mask cnt hks hus hcs hss))))))))
-
-  (def- buf-ht-rehash-ins ((crc-tbl i64-vec) (buf str) (next-off i64) (blen i64)
-                           (oks i64-vec) (ous u8-vec) (ocs i64-vec) (oss f64-vec) (ri i64) (ocap i64)
-                           (k i64) (sl i64) (nmask i64)
-                           (nks !i64-vec) (nus !u8-vec) (ncs !i64-vec) (nss !f64-vec)
-                           (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cnt i64)) -> (res/Result PartHT s/DwErr)
-    (if (fx= (u8-vec-ref nus sl) 0)
-      (buf-ht-rehash crc-tbl buf next-off blen oks ous ocs oss (fx+ ri 1) ocap nmask
-                     (i64-vec-set nks sl k) (u8-vec-set nus sl 1)
-                     (i64-vec-set ncs sl (i64-vec-ref ocs ri)) (f64-vec-set nss sl (f64-vec-ref oss ri))
-                     ks vs i n cnt)
-      (buf-ht-rehash-ins crc-tbl buf next-off blen oks ous ocs oss ri ocap k (fxand (fx+ sl 1) nmask) nmask
-                         nks nus ncs nss ks vs i n cnt)))
-
-  (def- buf-ht-rehash ((crc-tbl i64-vec) (buf str) (next-off i64) (blen i64)
-                       (oks i64-vec) (ous u8-vec) (ocs i64-vec) (oss f64-vec) (ri i64) (ocap i64) (nmask i64)
-                       (nks !i64-vec) (nus !u8-vec) (ncs !i64-vec) (nss !f64-vec)
-                       (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cnt i64)) -> (res/Result PartHT s/DwErr)
-    (cond
-      ((fx>= ri ocap)
-       (buf-ht-chunk-lp crc-tbl buf next-off blen ks vs i n (fx+ nmask 1) nmask cnt nks nus ncs nss))
-      ((fx= (u8-vec-ref ous ri) 1)
-       (let ((k (i64-vec-ref oks ri)))
-         (buf-ht-rehash-ins crc-tbl buf next-off blen oks ous ocs oss ri ocap k (part-hash k nmask) nmask
-                            nks nus ncs nss ks vs i n cnt)))
-      (t
-       (buf-ht-rehash crc-tbl buf next-off blen oks ous ocs oss (fx+ ri 1) ocap nmask nks nus ncs nss ks vs i n cnt))))
-
-  (def- buf-ht-probe-ins ((crc-tbl i64-vec) (buf str) (next-off i64) (blen i64)
-                          (ks i64-vec) (vs f64-vec) (i i64) (n i64) (k i64) (v f64) (sl i64) (cap i64) (mask i64) (cnt i64)
-                          (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> (res/Result PartHT s/DwErr)
-    (cond
-      ((fx= (u8-vec-ref hus sl) 0)
-       (buf-ht-chunk-lp crc-tbl buf next-off blen ks vs (fx+ i 1) n cap mask (fx+ cnt 1)
-                        (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
-                        (i64-vec-set hcs sl 1) (f64-vec-set hss sl v)))
-      ((fx= (i64-vec-ref hks sl) k)
-       (buf-ht-chunk-lp crc-tbl buf next-off blen ks vs (fx+ i 1) n cap mask cnt hks hus
-                        (i64-vec-set hcs sl (fx+ (i64-vec-ref hcs sl) 1))
-                        (f64-vec-set hss sl (f64+ (f64-vec-ref hss sl) v))))
-      (t (buf-ht-probe-ins crc-tbl buf next-off blen ks vs i n k v (fxand (fx+ sl 1) mask) cap mask cnt hks hus hcs hss))))
-
-  (def- buf-ht-chunk-lp ((crc-tbl i64-vec) (buf str) (next-off i64) (blen i64)
-                         (ks i64-vec) (vs f64-vec) (i i64) (n i64) (cap i64) (mask i64) (cnt i64)
-                         (hks !i64-vec) (hus !u8-vec) (hcs !i64-vec) (hss !f64-vec)) -> (res/Result PartHT s/DwErr)
-    (cond
-      ((fx>= i n)
-       (stream-ht-buf-lp crc-tbl buf next-off blen cap mask cnt hks hus hcs hss))
-      ((fx>= (fx* cnt 10) (fx* cap 6))
-       (let ((ncap (fxshl cap 1)))
-         (buf-ht-rehash crc-tbl buf next-off blen hks hus hcs hss 0 cap (fx- ncap 1)
-                        (i64-vec-make ncap 0) (u8-vec-make ncap 0) (i64-vec-make ncap 0) (f64-vec-make ncap 0.0)
-                        ks vs i n cnt)))
-      (t
-       (let* ((k (i64-vec-ref ks i)) (v (f64-vec-ref vs i)) (sl (part-hash k mask)))
-         (cond
-           ((fx= (u8-vec-ref hus sl) 0)
-            (buf-ht-chunk-lp crc-tbl buf next-off blen ks vs (fx+ i 1) n cap mask (fx+ cnt 1)
-                             (i64-vec-set hks sl k) (u8-vec-set hus sl 1)
-                             (i64-vec-set hcs sl 1) (f64-vec-set hss sl v)))
-           ((fx= (i64-vec-ref hks sl) k)
-            (buf-ht-chunk-lp crc-tbl buf next-off blen ks vs (fx+ i 1) n cap mask cnt hks hus
-                             (i64-vec-set hcs sl (fx+ (i64-vec-ref hcs sl) 1))
-                             (f64-vec-set hss sl (f64+ (f64-vec-ref hss sl) v))))
-           (t (buf-ht-probe-ins crc-tbl buf next-off blen ks vs i n k v (fxand (fx+ sl 1) mask) cap mask cnt hks hus hcs hss)))))))
+    (let ((ei (i64-vec-make 0 0)) (eu (u8-vec-make 0 0)) (ef (f64-vec-make 0 0.0)))
+      (part-ht-run buf off blen ei eu ei ef 0 0 ei ef 0 0 cap mask cnt hks hus hcs hss)))
 
   ;; Read a spilled partition file via O_RDONLY|O_NOFOLLOW + fstat + bounded pread up to `max-bytes`.
   (def- read-spill-part-lp ((fd i64) (off i64) (max-bytes i64) (acc (list str)))
