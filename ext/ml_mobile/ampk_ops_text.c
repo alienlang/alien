@@ -704,9 +704,18 @@ int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32
 
 typedef struct { const ampk_model *m; ten_ref wt; const float *bias; uint32_t v_in, v_out, n_rows; const uint8_t *single_in; float *single_out; int check_finite; } matmul_ctx;
 
-/* Record worker stack depth once per batched matmul call on non-zero worker threads. */
+/* Conservative upper bound on batched I8MM kernel leaf + pack-helper stack frames, enforced across
+ * Linux/Android/macOS/iOS in test_kernel_builds.aln via -fstack-usage (.su call-chain sum <= 8192 B,
+ * all-static frames, zero "and sp," stack realignment) plus -Wframe-larger-than=3072 on ampk_ops_text.c. */
+#define AMPK_BATCH_KERNEL_STACK_BOUND 8192u
+
+/* Record worker stack depth once per batched matmul call on non-zero worker threads, adding
+ * AMPK_BATCH_KERNEL_STACK_BOUND so the reported peak covers the batched I8MM leaf kernel frame. */
 static inline void matmul_probe_sp(const matmul_ctx *c, uint32_t tid, const void *addr) {
-    if (c->m->record_sp && c->m->pool && tid > 0u) c->m->record_sp(c->m->pool, tid, (uintptr_t)addr);
+    if (c->m->record_sp && c->m->pool && tid > 0u) {
+        uintptr_t p = (uintptr_t)addr;
+        c->m->record_sp(c->m->pool, tid, (p > AMPK_BATCH_KERNEL_STACK_BOUND) ? (p - AMPK_BATCH_KERNEL_STACK_BOUND) : 0u);
+    }
 }
 
 /* Shared row-pointer gather helper for matmul workers (compact cold helper). */
