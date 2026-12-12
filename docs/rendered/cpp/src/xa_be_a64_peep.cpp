@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 237 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4252,28 +4252,42 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Backward fill of unmatched owners over the reversed owners `rv` and instructions `ri`: each nil takes the owner of
-/// the next matched instruction (`nx`), unless that instruction is a label or the unmatched instruction is a branch (pass
-/// glue ending a block, or a branch a pass retargeted, belongs to the code before it), in which case it is left nil for
-/// xa-be-a64-ev-fill-fwd. `nl`: the next matched instruction is a label.
+/// the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
+/// instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
+/// which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
 [[nodiscard]] AlVal xa_be_a64_ev_fill(auto rv, auto ri, auto nx, auto nl, auto acc) {
   if (al_is_null(rv)) {
     return acc;
   } else {
     const auto m = al_head(rv);
+    const auto op = al_head(al_head(ri));
+    const auto term_p = al_member(op, sexp(al_sym("ret"), al_sym("brk"), al_sym("b"), al_sym("b-far"), al_sym("br")));
     const auto o = [&]() -> AlVal {
       if (!al_is_null(m)) {
         return m;
-      } else if (al_truthy(nl) || al_truthy(xa_be_a64_ev_br_p(al_head(ri)))) {
+      } else if (al_truthy(nl) || al_truthy(term_p) || al_truthy(xa_be_a64_ev_br_p(al_head(ri)))) {
         return nullptr;
       } else {
         return nx;
+      }
+    }();
+    const auto nl1 = [&]() -> AlVal {
+      if (al_is_null(m)) {
+        return al_or(
+          nl,
+          [&]() -> AlVal {
+            return al_or(al_eq(op, al_sym("lbl")), [&]() -> AlVal { return term_p; });
+          }
+        );
+      } else {
+        return al_eq(op, al_sym("lbl"));
       }
     }();
     return xa_be_a64_ev_fill(
       al_tail(rv),
       al_tail(ri),
       al_if(al_is_null(m), [&]() { return nx; }, [&]() { return m; }),
-      al_if(al_is_null(m), [&]() { return nl; }, [&]() { return al_eq(al_head(al_head(ri)), al_sym("lbl")); }),
+      nl1,
       al_cons(o, acc)
     );
   }
@@ -4322,6 +4336,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when an unmatched stub body starting at `ir`/`os` ends in a call-free `ret` (a shrink-wrap early exit stub).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_stub_ret_p(auto ir, auto os) {
+  if (al_is_null(ir) || al_is_null(os) || (!al_is_null(al_head(os)))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("lbl"))) {
+    return nullptr;
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("bl"), al_sym("blr"))))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(ir)), al_sym("ret"))) {
+    return true;
+  } else if (al_truthy(al_member(al_head(al_head(ir)), sexp(al_sym("brk"), al_sym("b"), al_sym("b-far"), al_sym("br"))))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_ev_stub_ret_p(al_tail(ir), al_tail(os));
+  }
+}
+
 /// Owners `os` of the final instructions `ir` where code a pass rebuilt in the cold tail (an unmatched label after the
 /// cold tail began, up to the next matched instruction) is the cold range of the hot owner of the branch targeting its
 /// label (`bo`, xa-be-a64-ev-br-owners), else a stub of the prologue's cold owner `(vec -1 -1 t)` (such as the
@@ -4343,7 +4375,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (!al_is_null(o)) {
         return nullptr;
       } else if (al_truthy(c1) && al_truthy(lbl_p)) {
-        if (al_is_vec(bw) && (!al_truthy(al_at_c<2>(bw))) && (al_at_c<0>(bw) >= int64_t{0})) {
+        if (al_is_vec(bw) &&
+          (!al_truthy(al_at_c<2>(bw))) &&
+          (al_at_c<0>(bw) >= int64_t{0}) &&
+          (!(al_truthy(xa_be_a64_ev_stub_ret_p(al_tail(ir), al_tail(os)))))) {
           return std::vector<AlVal>{al_at_c<0>(bw), al_at_c<1>(bw), true};
         } else {
           return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true};
@@ -4709,7 +4744,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (!al_is_vec(o)) {
         return (!al_is_vec(cur));
       } else if (al_truthy(al_at_c<2>(o))) {
-        return (al_equal(o, cur) || (!(al_has(closed, xa_be_a64_ev_key(o, pos)))));
+        return ((al_at_c<0>(o) < int64_t{0}) ||
+          al_equal(o, cur) ||
+          (!(al_has(closed, xa_be_a64_ev_key(o, pos)))));
       } else if (!al_is_vec(hc)) {
         return (!(al_has(closed, al_at_c<0>(o))));
       } else if (al_at_c<0>(o) == al_at_c<0>(hc)) {
@@ -5390,45 +5427,122 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Map `lbl -> list of hot owners` in `ov` that branch to `lbl`, built in one O(N) pass.
+/// Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
 [[nodiscard]] AlVal xa_be_a64_ev_hot_br_map(auto v, auto ov, auto j, auto n, auto m) {
   if (j >= n) {
     return m;
   } else {
-    const auto o = al_at(ov, j);
-    const auto tg = [&]() -> AlVal {
-      if (al_is_vec(o) &&
-        (!al_truthy(al_at_c<2>(o))) &&
-        (!al_truthy(xa_be_a64_ev_dup_p(o))) &&
-        (al_at_c<0>(o) >= int64_t{0})) {
-        return xa_be_a64_ev_br_tgt(al_at(v, j));
-      } else {
-        return nullptr;
-      }
-    }();
+    const auto tg = xa_be_a64_ev_br_tgt(al_at(v, j));
     return xa_be_a64_ev_hot_br_map(
       v,
       ov,
       al_fx_add(j, int64_t{1}),
       n,
-      al_if(al_is_null(tg), [&]() { return m; }, [&]() { return al_put(m, tg, al_cons(o, al_get(m, tg))); })
+      al_if(al_is_null(tg), [&]() { return m; }, [&]() { return al_put(m, tg, al_cons(al_at(ov, j), al_get(m, tg))); })
     );
   }
 }
 
-/// True when hot owner list `os` contains `(bid, idx)`.
+/// True when owner list `os` contains hot AIR owner `(bid, idx)`.
 [[nodiscard]] AlVal xa_be_a64_ev_owners_has_p(auto os, auto bid, auto idx) {
   if (al_is_null(os)) {
     return nullptr;
-  } else if ((al_at_c<0>(al_head(os)) == bid) && (al_at_c<1>(al_head(os)) == idx)) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto o = al_head(os);
+    return (al_is_vec(o) &&
+      (!al_truthy(al_at_c<2>(o))) &&
+      (!al_truthy(xa_be_a64_ev_dup_p(o))) &&
+      (al_at_c<0>(o) == bid) &&
+      (al_at_c<1>(o) == idx));
+  }())) {
     return true;
   } else {
     return xa_be_a64_ev_owners_has_p(al_tail(os), bid, idx);
   }
 }
 
-/// Re-attribute any cold range `[j, e)` in `ov` whose owner hot range no longer branches to its entry label to the
-/// actual entering hot owner (or prologue stub `(-1 -1 t)` for a noreturn trap when that owner already has a cold range).
+/// True when every entrant in `os` belongs to hot or cold `(bid, idx)` (never `pro`, a duplicate, or another AIR owner).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_owners_only_p(auto os, auto bid, auto idx) {
+  if (al_is_null(os)) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto o = al_head(os);
+    return (al_is_vec(o) &&
+      (!al_truthy(xa_be_a64_ev_dup_p(o))) &&
+      (al_at_c<0>(o) == bid) &&
+      (al_at_c<1>(o) == idx));
+  }())) {
+    return xa_be_a64_ev_owners_only_p(al_tail(os), bid, idx);
+  } else {
+    return nullptr;
+  }
+}
+
+/// First hot AIR owner `(vec bid idx nil)` (`bid >= 0`, not duplicate) in `os`, or nil.
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_first_hot_owner(auto os) {
+  if (al_is_null(os)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto o = al_head(os);
+    return (al_is_vec(o) &&
+      (!al_truthy(al_at_c<2>(o))) &&
+      (!al_truthy(xa_be_a64_ev_dup_p(o))) &&
+      (al_at_c<0>(o) >= int64_t{0}));
+  }())) {
+    return al_head(os);
+  } else {
+    return xa_be_a64_ev_first_hot_owner(al_tail(os));
+  }
+}
+
+/// True when cold range v[j, e) holds no call other than a noreturn trap `bl` immediately followed by `brk`.
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_stub_safe_p(auto v, auto j, auto e) {
+  if (j >= e) {
+    return true;
+  } else if (al_eq(al_head(al_at(v, j)), al_sym("blr"))) {
+    return nullptr;
+  } else if (al_eq(al_head(al_at(v, j)), al_sym("bl"))) {
+    return al_and(
+      xa_be_a64_csp_ev_noreturn_p(al_nth(int64_t{1}, al_at(v, j))),
+      [&]() -> AlVal {
+        return al_and(
+          (al_fx_add(j, int64_t{1}) < e),
+          [&]() -> AlVal {
+            return al_and(
+              al_eq(al_head(al_at(v, al_fx_add(j, int64_t{1}))), al_sym("brk")),
+              [&]() -> AlVal {
+                return xa_be_a64_ev_stub_safe_p(v, al_fx_add(j, int64_t{1}), e);
+              }
+            );
+          }
+        );
+      }
+    );
+  } else {
+    return xa_be_a64_ev_stub_safe_p(v, al_fx_add(j, int64_t{1}), e);
+  }
+}
+
+/// True when v[j, e) is straight-line (no internal labels, branches, returns, or indirect calls).
+// local
+[[nodiscard]] AlVal xa_be_a64_ev_straight_p(auto v, auto j, auto e) {
+  if (j >= e) {
+    return true;
+  } else if (al_eq(al_head(al_at(v, j)), al_sym("lbl")) ||
+    al_eq(al_head(al_at(v, j)), al_sym("blr")) ||
+    al_truthy(xa_be_a64_ev_br_p(al_at(v, j)))) {
+    return nullptr;
+  } else {
+    return xa_be_a64_ev_straight_p(v, al_fx_add(j, int64_t{1}), e);
+  }
+}
+
+/// Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
+/// its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
+/// to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
 [[nodiscard]] AlVal xa_be_a64_ev_fix_cold_owners(auto v, auto ov, auto j, auto n, auto cset, auto bmap, auto acc) {
   if (j >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -5449,20 +5563,74 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto l0 = al_at(v, j);
       const auto lbl = al_if(al_eq(al_head(l0), al_sym("lbl")), [&]() { return al_nth(int64_t{1}, l0); }, [&]() { return nullptr; });
       const auto hos = al_if(al_is_null(lbl), [&]() { return nullptr; }, [&]() { return al_get(bmap, lbl); });
-      const auto ok = al_or(
-        al_is_null(lbl),
+      const auto stub_ok = xa_be_a64_ev_stub_safe_p(v, j, e);
+      const auto trap_p = al_and(
+        stub_ok,
         [&]() -> AlVal {
-          return xa_be_a64_ev_owners_has_p(hos, al_at_c<0>(o), al_at_c<1>(o));
+          return ((e > j) && al_eq(al_head(al_at(v, al_fx_sub(e, int64_t{1}))), al_sym("brk")));
         }
       );
-      const auto ho = al_if((al_truthy(ok) || al_is_null(hos)), [&]() { return nullptr; }, [&]() { return al_head(hos); });
-      const auto trap_p = ((e > j) && al_eq(al_head(al_at(v, al_fx_sub(e, int64_t{1}))), al_sym("brk")));
+      const auto small_trap_p = al_and(
+        trap_p,
+        [&]() -> AlVal {
+          return al_and(
+            (al_fx_sub(e, j) <= int64_t{7}),
+            [&]() -> AlVal {
+              return xa_be_a64_ev_straight_p(v, al_fx_add(j, int64_t{1}), al_fx_sub(e, int64_t{1}));
+            }
+          );
+        }
+      );
+      const auto ret_stub_p = al_and(
+        stub_ok,
+        [&]() -> AlVal {
+          return ((e > j) && al_eq(al_head(al_at(v, al_fx_sub(e, int64_t{1}))), al_sym("ret")));
+        }
+      );
+      const auto ok = al_and(
+        (!al_truthy(ret_stub_p)),
+        [&]() -> AlVal {
+          return al_or(
+            al_is_null(lbl),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_a64_ev_owners_has_p(hos, al_at_c<0>(o), al_at_c<1>(o)),
+                [&]() -> AlVal {
+                  return al_or(
+                    small_trap_p,
+                    [&]() -> AlVal {
+                      return xa_be_a64_ev_owners_only_p(hos, al_at_c<0>(o), al_at_c<1>(o));
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      const auto ho = al_if((al_truthy(ok) || al_is_null(hos) || al_truthy(ret_stub_p)), [&]() { return nullptr; }, [&]() { return xa_be_a64_ev_first_hot_owner(hos); });
+      const auto ho_ok = al_and(
+        al_is_vec(ho),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_has(cset, al_cons(al_at_c<0>(ho), al_at_c<1>(ho))))),
+            [&]() -> AlVal {
+              return al_or(
+                small_trap_p,
+                [&]() -> AlVal {
+                  return xa_be_a64_ev_owners_only_p(hos, al_at_c<0>(ho), al_at_c<1>(ho));
+                }
+              );
+            }
+          );
+        }
+      );
       const auto no = [&]() -> AlVal {
         if (al_truthy(ok)) {
           return o;
-        } else if (al_is_vec(ho) && (!(al_has(cset, al_cons(al_at_c<0>(ho), al_at_c<1>(ho)))))) {
+        } else if (al_truthy(ho_ok)) {
           return std::vector<AlVal>{al_at_c<0>(ho), al_at_c<1>(ho), true};
-        } else if (al_truthy(trap_p)) {
+        } else if (al_truthy(trap_p) || al_truthy(ret_stub_p)) {
           return std::vector<AlVal>{int64_t{-1}, int64_t{-1}, true};
         } else {
           return o;
