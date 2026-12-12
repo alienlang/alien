@@ -74,7 +74,7 @@
     (checked (list alien "--lib-dir" (cat root "/lib") "--strict-types" "--caps" "io,fs-ro,fs" "-O2"
                    "--file" (cat src "/driver.aln") "--bin" native) "Alien driver build")
     (append (list (make-arm "alien" (list native) "-O2 --strict-types"))
-            (compiled "c" "gcc" (cat src "/baseline.c") dir)
+            (compiled "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/baseline.c") dir)
             (compiled "rust" "rustc" (cat src "/baseline.rs") dir)
             (compiled "go" "go" (cat src "/baseline.go") dir)
             (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")))

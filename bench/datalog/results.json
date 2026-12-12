@@ -1,0 +1,51 @@
+{
+  "cpu": "72",
+  "rounds": 5,
+  "reps": 3,
+  "c_asan_ubsan_lsan": "pass",
+  "uptime_start": "23:25:30 up 2 days, 12:18,  0 users,  load average: 21.03, 21.45, 21.07",
+  "uptime_end": "23:25:57 up 2 days, 12:19,  0 users,  load average: 22.30, 21.72, 21.17",
+  "versions": {
+    "alien": "-O2 --strict-types",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
+    "node": "v24.19.0",
+    "python": "Python 3.14.10+meta"
+  },
+  "workloads": {
+    "tc": {
+      "sha256": "c5a435cd9b277d8be7e8c7cce4bd0492f0a7ff1149424fc9362188ff87feefe9",
+      "median_ms": {
+        "Alien -O2": 6.57,
+        "C -O3": 15.55,
+        "Rust -O": 14.78,
+        "Go": 18.08,
+        "Node V8": 33.96,
+        "Python": 55.04
+      }
+    },
+    "andersen": {
+      "sha256": "aad16532448821ad44cd09a1cd7f53d829726f9f0c4c4189a68dfcc36e3fbdce",
+      "median_ms": {
+        "Alien -O2": 15.79,
+        "C -O3": 100.07,
+        "Rust -O": 106.92,
+        "Go": 132.14,
+        "Node V8": 232.64,
+        "Python": 804.81
+      }
+    },
+    "sg": {
+      "sha256": "cfe33356e7163d3c370648f82715f047e3e290ddcace491507502284a630aa4c",
+      "median_ms": {
+        "Alien -O2": 6.19,
+        "C -O3": 10.49,
+        "Rust -O": 10.68,
+        "Go": 13.22,
+        "Node V8": 35.21,
+        "Python": 48.21
+      }
+    }
+  }
+}
