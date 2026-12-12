@@ -1032,9 +1032,10 @@
                   (prev-parts (http1codecparser-body-parts p))
                   (prev-len (http1codecparser-body-bytes p))
                   (tail3 (http1codecparser-head-buf p))
-                  (seed-parts (if (and (null prev-parts) (fx> (len tail3) 0)) (list tail3) prev-parts))
-                  (seed-len (if (and (null prev-parts) (fx> (len tail3) 0)) (len tail3) prev-len))
-                  (seed-tail (if (and (null prev-parts) (fx> (len tail3) 0)) (last-up-to-3 tail3) tail3))
+                  (from-head (and (null prev-parts) (fx> (len tail3) 0)))
+                  (seed-parts (if from-head (list tail3) prev-parts))
+                  (seed-len (if from-head (len tail3) prev-len))
+                  (seed-tail (if from-head (last-up-to-3 tail3) tail3))
                   (clen (len chunk))
                   (tot (fx+ seed-len clen))
                   (probe (if (fx= (len seed-tail) 0) chunk (cat seed-tail chunk)))
@@ -1046,7 +1047,12 @@
                ((and (fx< hdr-end 0) (fx> tot max-hb))
                 (CodecError err-code (abi/NetErrReset)))
                ((fx< hdr-end 0)
-                (let ((nline (scan-chunk-line-len chunk 0 clen (http1codecparser-fixed-rem p) max-ln)))
+                (let* ((init-line (if from-head
+                                    (scan-chunk-line-len tail3 0 (len tail3) 0 max-ln)
+                                    (http1codecparser-fixed-rem p)))
+                       (nline (if (fx< init-line 0)
+                                -1
+                                (scan-chunk-line-len chunk 0 clen init-line max-ln))))
                   (if (fx< nline 0)
                     (CodecError err-code (abi/NetErrReset))
                     (CodecNeedMore
