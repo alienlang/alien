@@ -1257,7 +1257,8 @@ private fun xaBeWasmCapsAllSubtypes(m: Any?): Any? {
     val __th_12 = xaBeWasmMput("has-map", true, __th_11)
     val __th_13 = xaBeWasmMput("has-vec", true, __th_12)
     val __th_14 = xaBeWasmMput("has-big", true, __th_13)
-    return xaBeWasmMput("has-pid", true, __th_14)
+    val __th_15 = xaBeWasmMput("has-pid", true, __th_14)
+    return xaBeWasmMput("has-ext-bytes", true, __th_15)
 }
 
 // Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
@@ -1269,6 +1270,9 @@ private fun xaBeWasmCapsAllocHdr(opH: Any?, m: Any?): Any? {
         when {
             sub == 24L -> {
                 return ((m + ("uses-heap" to true)) + ("uses-syms" to true))
+            }
+            sub == 48L -> {
+                return ((m + ("uses-heap" to true)) + ("has-big" to true))
             }
             sub == 56L -> {
                 return ((m + ("uses-heap" to true)) + ("has-f64v" to true))
@@ -1377,7 +1381,9 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
         val m6 = run {
             if ((xaBeWasmStrHasP(nm, "f64_vec")) != null ||
                 (xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) != null ||
-                (xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) != null) {
+                (xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) != null ||
+                nm == "rt_b_f32_vec_dot_batch" ||
+                nm == "rt_b_f32_vec_dot_rows") {
                 (m5 + ("has-f64v" to true))
             } else {
                 m5
@@ -1399,7 +1405,15 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
                 m7
             }
         }
-        val m9 = if ((xaBeWasmStrHasP(nm, "u8_vec")) != null || nm == "rt_b_bytes_from_tvec") (m8 + ("has-u8v" to true)) else m8
+        val m9 = run {
+            if ((xaBeWasmStrHasP(nm, "u8_vec")) != null ||
+                nm == "rt_b_bytes_from_tvec" ||
+                nm == "rt_b_fd_pread_u8") {
+                (m8 + ("has-u8v" to true))
+            } else {
+                m8
+            }
+        }
         val m10 = if ((xaBeWasmStrHasP(nm, "slice")) != null) (m9 + ("has-slice" to true)) else m9
         val m10b = if ((xaBeWasmStrHasP(nm, "ext_bytes")) != null) (m10 + ("has-ext-bytes" to true)) else m10
         val m11 = run {
@@ -1430,6 +1444,7 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
             nm == "rt_u64_to_val" ||
             nm == "rt_w1d_u64_to_val" ||
             nm == "rt_w1d_i64_to_val" ||
+            nm == "rt_w1d_i128_to_val" ||
             (xaBeWasmStrHasP(nm, "rt_b_u64")) != null ||
             nm == "rt_w1d_raws_at" ||
             nm == "rt_add2" ||
@@ -1437,6 +1452,10 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
             nm == "rt_mul2" ||
             nm == "rt_div2" ||
             nm == "rt_mod2" ||
+            nm == "rt_add2_fold" ||
+            nm == "rt_sub2_fold" ||
+            nm == "rt_mul2_fold" ||
+            nm == "rt_neg" ||
             nm == "rt_b_add" ||
             nm == "rt_b_sub" ||
             nm == "rt_b_mul" ||
@@ -1447,6 +1466,10 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
             nm == "rt_b_sys_time_ns" ||
             nm == "rt_b_bytes_u64_at" ||
             nm == "rt_b_bytes_i64_at" ||
+            nm == "rt_b_bytes_xxh64" ||
+            nm == "rt_b_i32_vec_sum" ||
+            nm == "rt_b_i32_vec_dot" ||
+            nm == "rt_vref_i64s" ||
             nm == "rt_ext_bytes_u64_at" ||
             nm == "rt_ext_bytes_i64_at" ||
             (xaBeWasmStrHasP(nm, "parse_lisp")) != null ||
@@ -1454,6 +1477,7 @@ private fun xaBeWasmCapsRtName(nm: Any?, m: Any?): Any? {
             nm == "rt_ffi_i64_to_val" ||
             nm == "rt_ffi_u64_to_val" ||
             nm == "rt_ffi_read_i64" ||
+            nm == "rt_ffi_read_u64_be" ||
             (xaBeWasmStrHasP(nm, "i64_vec")) != null) {
             return (m13 + ("has-big" to true))
         } else {
@@ -1506,6 +1530,12 @@ private fun xaBeWasmCapsScanQval(wl: Any?, m: Any?): Any? {
                     rem,
                     if (stringDowncase(x.toString()) == "t") m else ((m + ("uses-syms" to true)) + ("uses-heap" to true))
                 )
+            }
+            (pairp(x) && x.first == "__xa_vec_lit") -> {
+                return xaBeWasmCapsScanQval(Pair(x.second, rem), ((m + ("has-vec" to true)) + ("uses-heap" to true)))
+            }
+            (pairp(x) && x.first == "__xa_map_lit") -> {
+                return xaBeWasmCapsScanQval(Pair(x.second, rem), ((m + ("has-map" to true)) + ("uses-heap" to true)))
             }
             pairp(x) -> {
                 return xaBeWasmCapsScanQval(Pair(x.first, Pair(x.second, rem)), (m + ("uses-heap" to true)))
@@ -1699,7 +1729,7 @@ private fun xaBeWasmCapsExpParams(ps: Any?, m: Any?): Any? {
                 (ty == "i64" || ty == "u64" || ty == "int") -> {
                     ((m + ("has-big" to true)) + ("uses-heap" to true))
                 }
-                ty == "c-str" -> {
+                (ty == "c-str" || ty == "c-bytes") -> {
                     (m + ("uses-heap" to true))
                 }
                 else -> {
@@ -3390,32 +3420,36 @@ private fun xaBeWasmDtWalk(wl: Any?, scrut: Any?, blks: Any?, blkidx: Any?, ic: 
                                 } else {
                                     val arms1 = Pair(Pair(kv, aref), arms)
                                     val keys1 = (keys + (kv to true))
-                                    if ((nth(2L, eref)) == null &&
-                                        run {
-                                            val eid = blkidx[nth(1L, eref)]
-                                            (eid != null &&
-                                                ic[eid] == 1L &&
-                                                !seen1.containsKey(eid) &&
-                                                (xaBeWasmDtMatchBlk(blks[eid.toInt()], eid, scrut, fdef, vt, true)) != null)
-                                        }) {
-                                        return xaBeWasmDtWalk(
-                                            Pair(listOf(blkidx[nth(1L, eref)], lo, hi), rest),
-                                            scrut,
-                                            blks,
-                                            blkidx,
-                                            ic,
-                                            fdef,
-                                            vt,
-                                            ublk,
-                                            dref,
-                                            arms1,
-                                            keys1,
-                                            seen1
-                                        )
-                                    } else if (dref == null || dref == eref) {
-                                        return xaBeWasmDtWalk(rest, scrut, blks, blkidx, ic, fdef, vt, ublk, eref, arms1, keys1, seen1)
-                                    } else {
-                                        return null
+                                    when {
+                                        ((nth(2L, eref)) == null &&
+                                            run {
+                                                val eid = blkidx[nth(1L, eref)]
+                                                (eid != null &&
+                                                    ic[eid] == 1L &&
+                                                    !seen1.containsKey(eid) &&
+                                                    (xaBeWasmDtMatchBlk(blks[eid.toInt()], eid, scrut, fdef, vt, true)) != null)
+                                            }) -> {
+                                            return xaBeWasmDtWalk(
+                                                Pair(listOf(blkidx[nth(1L, eref)], lo, hi), rest),
+                                                scrut,
+                                                blks,
+                                                blkidx,
+                                                ic,
+                                                fdef,
+                                                vt,
+                                                ublk,
+                                                dref,
+                                                arms1,
+                                                keys1,
+                                                seen1
+                                            )
+                                        }
+                                        (dref == null || dref == eref) -> {
+                                            return xaBeWasmDtWalk(rest, scrut, blks, blkidx, ic, fdef, vt, ublk, eref, arms1, keys1, seen1)
+                                        }
+                                        else -> {
+                                            return null
+                                        }
                                     }
                                 }
                             }
@@ -3792,13 +3826,17 @@ private fun xaBeWasmLeafI64Or(ps: Any?, i: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 private fun xaBeWasmLeafU64Or(ps: Any?, i: Any?, hasI32: Any?, acc: Any?): Any? {
-    if (ps == null) {
-        return Pair(hasI32, acc)
-    } else if (ps.first.second.toString() == "u64") {
-        val a1 = xaBeWasmAsm(acc, lget(i), i64(60L), op(136L), i64(0L), op(82L))
-        return xaBeWasmLeafU64Or(ps.second, i + 1L, true, if (hasI32 != null) Pair(114L, a1) else a1)
-    } else {
-        return xaBeWasmLeafU64Or(ps.second, i + 1L, hasI32, acc)
+    when {
+        ps == null -> {
+            return Pair(hasI32, acc)
+        }
+        ps.first.second.toString() == "u64" -> {
+            val a1 = xaBeWasmAsm(acc, lget(i), i64(60L), op(136L), i64(0L), op(82L))
+            return xaBeWasmLeafU64Or(ps.second, i + 1L, true, if (hasI32 != null) Pair(114L, a1) else a1)
+        }
+        else -> {
+            return xaBeWasmLeafU64Or(ps.second, i + 1L, hasI32, acc)
+        }
     }
 }
 

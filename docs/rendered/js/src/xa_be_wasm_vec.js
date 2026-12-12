@@ -1184,7 +1184,8 @@ function xaBeWasmCapsAllSubtypes(m) {
   const __th_12 = xaBeWasmMput("has-map", true, __th_11);
   const __th_13 = xaBeWasmMput("has-vec", true, __th_12);
   const __th_14 = xaBeWasmMput("has-big", true, __th_13);
-  return xaBeWasmMput("has-pid", true, __th_14);
+  const __th_15 = xaBeWasmMput("has-pid", true, __th_14);
+  return xaBeWasmMput("has-ext-bytes", true, __th_15);
 }
 
 /** Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word. */
@@ -1196,6 +1197,8 @@ function xaBeWasmCapsAllocHdr(opH, m) {
     const sub = (xaAirVOpArg1(opH) & 248n);
     if ((sub === 24n)) {
       return mapPut(mapPut(m, "uses-heap", true), "uses-syms", true);
+    } else if ((sub === 48n)) {
+      return mapPut(mapPut(m, "uses-heap", true), "has-big", true);
     } else if ((sub === 56n)) {
       return mapPut(mapPut(m, "uses-heap", true), "has-f64v", true);
     } else if ((sub === 72n)) {
@@ -1290,7 +1293,9 @@ function xaBeWasmCapsRtName(nm, m) {
     const m6 = (
       (al_truthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
         al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) ||
-        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")))
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")) ||
+        al_equal(nm, "rt_b_f32_vec_dot_batch") ||
+        al_equal(nm, "rt_b_f32_vec_dot_rows"))
         ? mapPut(m5, "has-f64v", true)
         : m5
     );
@@ -1307,7 +1312,9 @@ function xaBeWasmCapsRtName(nm, m) {
         : m7
     );
     const m9 = (
-      (al_truthy(xaBeWasmStrHasP(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec"))
+      (al_truthy(xaBeWasmStrHasP(nm, "u8_vec")) ||
+        al_equal(nm, "rt_b_bytes_from_tvec") ||
+        al_equal(nm, "rt_b_fd_pread_u8"))
         ? mapPut(m8, "has-u8v", true)
         : m8
     );
@@ -1341,6 +1348,7 @@ function xaBeWasmCapsRtName(nm, m) {
       al_equal(nm, "rt_u64_to_val") ||
       al_equal(nm, "rt_w1d_u64_to_val") ||
       al_equal(nm, "rt_w1d_i64_to_val") ||
+      al_equal(nm, "rt_w1d_i128_to_val") ||
       al_truthy(xaBeWasmStrHasP(nm, "rt_b_u64")) ||
       al_equal(nm, "rt_w1d_raws_at") ||
       al_equal(nm, "rt_add2") ||
@@ -1348,6 +1356,10 @@ function xaBeWasmCapsRtName(nm, m) {
       al_equal(nm, "rt_mul2") ||
       al_equal(nm, "rt_div2") ||
       al_equal(nm, "rt_mod2") ||
+      al_equal(nm, "rt_add2_fold") ||
+      al_equal(nm, "rt_sub2_fold") ||
+      al_equal(nm, "rt_mul2_fold") ||
+      al_equal(nm, "rt_neg") ||
       al_equal(nm, "rt_b_add") ||
       al_equal(nm, "rt_b_sub") ||
       al_equal(nm, "rt_b_mul") ||
@@ -1358,6 +1370,10 @@ function xaBeWasmCapsRtName(nm, m) {
       al_equal(nm, "rt_b_sys_time_ns") ||
       al_equal(nm, "rt_b_bytes_u64_at") ||
       al_equal(nm, "rt_b_bytes_i64_at") ||
+      al_equal(nm, "rt_b_bytes_xxh64") ||
+      al_equal(nm, "rt_b_i32_vec_sum") ||
+      al_equal(nm, "rt_b_i32_vec_dot") ||
+      al_equal(nm, "rt_vref_i64s") ||
       al_equal(nm, "rt_ext_bytes_u64_at") ||
       al_equal(nm, "rt_ext_bytes_i64_at") ||
       al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
@@ -1365,6 +1381,7 @@ function xaBeWasmCapsRtName(nm, m) {
       al_equal(nm, "rt_ffi_i64_to_val") ||
       al_equal(nm, "rt_ffi_u64_to_val") ||
       al_equal(nm, "rt_ffi_read_i64") ||
+      al_equal(nm, "rt_ffi_read_u64_be") ||
       al_truthy(xaBeWasmStrHasP(nm, "i64_vec")))) {
       return mapPut(m13, "has-big", true);
     } else {
@@ -1414,6 +1431,10 @@ function xaBeWasmCapsScanQval(wl, m) {
           ? m
           : mapPut(mapPut(m, "uses-syms", true), "uses-heap", true)
       ));
+    } else if ((pairp(x) && al_eq(head(x), sym("__xa_vec_lit")))) {
+      return xaBeWasmCapsScanQval(cons(tail(x), rem), mapPut(mapPut(m, "has-vec", true), "uses-heap", true));
+    } else if ((pairp(x) && al_eq(head(x), sym("__xa_map_lit")))) {
+      return xaBeWasmCapsScanQval(cons(tail(x), rem), mapPut(mapPut(m, "has-map", true), "uses-heap", true));
     } else if (pairp(x)) {
       return xaBeWasmCapsScanQval(cons(head(x), cons(tail(x), rem)), mapPut(m, "uses-heap", true));
     } else if (vecp(x)) {
@@ -1544,7 +1565,7 @@ function xaBeWasmCapsExpParams(ps, m) {
     return m;
   } else {
     const ty = al_str(tail(head(ps)));
-    const m1 = ((al_equal(ty, "f64") || al_equal(ty, "f32")) ? mapPut(mapPut(m, "has-f64", true), "uses-heap", true) : ((al_equal(ty, "i64") || al_equal(ty, "u64") || al_equal(ty, "int")) ? mapPut(mapPut(m, "has-big", true), "uses-heap", true) : (al_equal(ty, "c-str") ? mapPut(m, "uses-heap", true) : m)));
+    const m1 = ((al_equal(ty, "f64") || al_equal(ty, "f32")) ? mapPut(mapPut(m, "has-f64", true), "uses-heap", true) : ((al_equal(ty, "i64") || al_equal(ty, "u64") || al_equal(ty, "int")) ? mapPut(mapPut(m, "has-big", true), "uses-heap", true) : ((al_equal(ty, "c-str") || al_equal(ty, "c-bytes")) ? mapPut(m, "uses-heap", true) : m)));
     return xaBeWasmCapsExpParams(tail(ps), m1);
   }
 }

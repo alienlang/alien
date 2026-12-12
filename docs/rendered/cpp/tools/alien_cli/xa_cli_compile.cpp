@@ -2588,6 +2588,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_is_null(al_get(opts, "gc-size")) &&
     al_is_null(al_get(opts, "gc-max-heap")) &&
     al_is_null(al_get(opts, "verify-ir")) &&
+    al_is_null(al_get(opts, "opt-size")) &&
     (!(al_equal(al_get(opts, "fp-contract"), "fast"))) &&
     al_is_null(al_get(opts, "profile")) &&
     al_is_null(al_get(opts, "debug-info")));

@@ -2002,10 +2002,13 @@ function xacFastEligibleP(opts) {
                   (
                     al_bool(((opts.get("verify-ir") ?? null) === null)) &&
                     (
-                      al_bool((!(al_equal((opts.get("fp-contract") ?? null), "fast")))) &&
+                      al_bool(((opts.get("opt-size") ?? null) === null)) &&
                       (
-                        al_bool(((opts.get("profile") ?? null) === null)) &&
-                        al_bool(((opts.get("debug-info") ?? null) === null))
+                        al_bool((!(al_equal((opts.get("fp-contract") ?? null), "fast")))) &&
+                        (
+                          al_bool(((opts.get("profile") ?? null) === null)) &&
+                          al_bool(((opts.get("debug-info") ?? null) === null))
+                        )
                       )
                     )
                   )
