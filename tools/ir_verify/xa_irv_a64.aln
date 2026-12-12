@@ -2069,7 +2069,7 @@
                                                  (let ((nc1 (if (and (not nonst-gpr) (has nconsts1 4000))
                                                               (xav-a64-consts-slot-inval nconsts1 ins st) nconsts1)))
                                                    (case op
-                                                     ((bl cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
+                                                     ((bl csel cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
                                                       (xav-a64-step-consts-extra op ins st ctx csa nc1 idx))
                                                      (else nc1))))
                                                (sa-zero (and (fx= (at st 25) 0) (fx= csa 0) (fx= (at st 28) 0)))
