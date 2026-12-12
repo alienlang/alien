@@ -147,11 +147,39 @@
        (split-ws-top s (fx+ i 1) n 0 (fx+ i 1) (if (fx> i st) (cons (sub s st i) acc) acc)))
       (t (split-ws-top s (fx+ i 1) n d st acc))))
 
+  ;; Exact 61-bit overflow-free floor((a * b) / den) for non-negative a, b and positive den.
+  (def- mul-div-bin ((aq i64) (ar i64) (b i64) (den i64) (q-acc i64) (r-acc i64)) -> i64
+    (if (fx<= b 0)
+      q-acc
+      (let* ((odd? (not (fx= (fxand b 1) 0)))
+             (r-over (and odd? (fx>= r-acc (fx- den ar))))
+             (r1
+               (cond
+                 ((not odd?) r-acc)
+                 (r-over (fx- r-acc (fx- den ar)))
+                 (t (fx+ r-acc ar))))
+             (q1 (if (not odd?) q-acc (fx+ q-acc (fx+ aq (if r-over 1 0)))))
+             (b1 (fxshr b 1)))
+        (if (fx= b1 0)
+          q1
+          (let* ((ar-over (fx>= ar (fx- den ar)))
+                 (nar (if ar-over (fx- ar (fx- den ar)) (fx+ ar ar)))
+                 (naq (fx+ (fxshl aq 1) (if ar-over 1 0))))
+            (mul-div-bin naq nar b1 den q1 r1))))))
+
+  (def- mul-div-nonneg ((a i64) (b i64) (den i64)) -> i64
+    (cond
+      ((or (fx<= a 0) (fx<= b 0) (fx<= den 0)) 0)
+      ((fx<= a (fx/ 1152921504606846975 b)) (fx/ (fx* a b) den))
+      (t (mul-div-bin (fx/ a den) (fxmod a den) b den 0 0))))
+
   (def- parse-px-or-pct ((tok str) (avail i64)) -> i64
     (let* ((s (bytes-ascii-downcase (trim tok))) (n (len s)))
       (cond
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "px")) (imax 0 (parse-sint (sub s 0 (fx- n 2)) 0)))
-        ((and (fx> n 1) (fx= (byte s (fx- n 1)) 37)) (imax 0 (fx/ (fx* avail (parse-sint (sub s 0 (fx- n 1)) 0)) 100)))
+        ((and (fx> n 1) (fx= (byte s (fx- n 1)) 37))
+         (let ((pct (parse-sint (sub s 0 (fx- n 1)) 0)))
+           (if (or (fx<= avail 0) (fx<= pct 0)) 0 (mul-div-nonneg avail pct 100))))
         (t -1))))
 
   (def- parse-frac-3 ((s str) (i i64) (n i64) (mul i64) (acc i64)) -> i64
@@ -266,8 +294,8 @@
       (let* ((k (car (car ts))) (v (cdr (car ts)))
              (w (cond
                   ((fx= k 0) v)
-                  ((fx= k 1) (imax 1 (fx/ (fx* rem v) tot-fr)))
-                  (t (imax 1 (fx/ (fx* rem 1000) tot-fr))))))
+                  ((fx= k 1) (imax 1 (mul-div-nonneg rem v tot-fr)))
+                  (t (imax 1 (mul-div-nonneg rem 1000 tot-fr))))))
         (resolve-ts-go (cdr ts) rem tot-fr (fx+ i 1) nt (cons w acc)))))
 
   ;; Parse CSS grid-template-columns/rows into resolved track widths and auto-fit flag.
