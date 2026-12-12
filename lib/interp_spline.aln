@@ -305,22 +305,22 @@
   ;; Hermite coefficients, interval search, evaluation, derivatives, integrals
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) using a single reciprocal inv-h = 1/h per interval
-  ;; (replaces 4 serial divsd per knot with 1 divsd + 4 mulsd while preserving exact power-of-two scale invariance).
+  ;; Writes scipy CubicHermiteSpline PPoly coefficients directly from (x, y, d) without dx/sl temp buffers,
+  ;; using exact IEEE division to preserve bit-exact power-of-two scale invariance.
   (def- hermite-coefs-direct ((x &f64-vec) (y &f64-vec) (d &f64-vec) (c !f64-vec)
                               (i i64) (m i64) (xi f64) (yi f64) (di f64)) -> f64-vec
     (if (fx>= i m)
       c
       (let* ((i1 (fx+ i 1))
              (xn (f64-vec-ref x i1)) (yn (f64-vec-ref y i1)) (dn (f64-vec-ref d i1))
-             (inv-h (f64/ 1.0 (f64- xn xi)))
-             (s (f64* (f64- yn yi) inv-h))
-             (tt (f64* (f64- (f64+ di dn) (f64* 2.0 s)) inv-h))
+             (h (f64- xn xi))
+             (s (f64/ (f64- yn yi) h))
+             (tt (f64/ (f64- (f64+ di dn) (f64* 2.0 s)) h))
              (k (fxshl i 2)))
         (hermite-coefs-direct x y d
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set c
-            k (f64* tt inv-h))
-            (fx+ k 1) (f64- (f64* (f64- s di) inv-h) tt))
+            k (f64/ tt h))
+            (fx+ k 1) (f64- (f64/ (f64- s di) h) tt))
             (fx+ k 2) di)
             (fx+ k 3) yi)
           i1 m xn yn dn))))
@@ -833,38 +833,37 @@
       (node-slopes-with x y dx sl lk lv rk rv)))
 
   ;; Zero-TLS-spill 6-GPR + 7-XMM Thomas forward sweep over (x, y) for rows [1..nm1-1]:
-  ;; stores reciprocal diagonal 1/d_i into dg[i] so both next-row w = h1 * inv_dp and the entire 100k-knot back-sub
-  ;; run with ZERO divsd instructions (falls back to exact div only if inv_d is non-finite on extreme scales).
+  ;; stores boundary constants in dg[n..n+3] and exact diagonals d_i in dg[0..nm1-1] with exact IEEE division,
+  ;; preserving power-of-two scale equivariance before transitioning straight to back-substitution.
   (def- cubic-solve-direct! ((x &f64-vec) (y &f64-vec) (dg !f64-vec) (rhs !f64-vec) (i i64) (nm1 i64)
-                             (sup-prev f64) (xi f64) (yi f64) (h0 f64) (s0 f64) (inv-dp f64) (rp f64)) -> f64-vec
+                             (sup-prev f64) (xi f64) (yi f64) (h0 f64) (s0 f64) (dp f64) (rp f64)) -> f64-vec
     (if (fx>= i nm1)
       (let* ((n (fx+ nm1 1))
-             (sup0 (f64-vec-ref dg n)) (rr0 (f64-vec-ref dg (fx+ n 1)))
+             (rr0 (f64-vec-ref dg (fx+ n 1)))
              (rr1 (f64-vec-ref dg (fx+ n 2))) (rr2 (f64-vec-ref dg (fx+ n 3)))
-             (w (f64* rr1 inv-dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
+             (w (f64/ rr1 dp)) (dn (f64- rr0 (f64* w sup-prev))) (rn (f64- rr2 (f64* w rp))) (vn (f64/ rn dn)))
         (cubic-bwd-direct! x dg (f64-vec-set rhs nm1 vn) (fx- nm1 1) (f64-vec-ref x (fx- nm1 1)) vn))
       (let* ((i1 (fx+ i 1)) (xn (f64-vec-ref x i1)) (h1 (f64- xn xi)))
         (if (not (and (finite-p h1) (f64> h1 0.0)))
           (f64-vec-make 0 0.0)
           (let* ((yn (f64-vec-ref y i1))
                  (s1 (f64/ (f64- yn yi) h1))
-                 (w (f64* h1 inv-dp))
+                 (w (f64/ h1 dp))
                  (d1 (f64- (f64* 2.0 (f64+ h0 h1)) (f64* w sup-prev)))
-                 (inv-d1 (f64/ 1.0 d1))
                  (ri (f64* 3.0 (f64+ (f64* h1 s0) (f64* h0 s1))))
                  (r1 (f64- ri (f64* w rp))))
-            (cubic-solve-direct! x y (f64-vec-set dg i inv-d1) (f64-vec-set rhs i r1) i1 nm1
-                                 h0 xn yn h1 s1 inv-d1 r1))))))
+            (cubic-solve-direct! x y (f64-vec-set dg i d1) (f64-vec-set rhs i r1) i1 nm1
+                                 h0 xn yn h1 s1 d1 r1))))))
 
-  ;; Zero-division Thomas back substitution reading reciprocal diagonal dg[i] = 1/d_i (4 GPR + 2 XMM: zero spills).
+  ;; Thomas back substitution reading x[i-1] and exact diagonal dg[i] directly (4 GPR + 2 XMM, exact IEEE division).
   (def- cubic-bwd-direct! ((x &f64-vec) (dg &f64-vec) (rhs !f64-vec) (i i64) (xi f64) (nx f64)) -> !f64-vec
     (if (fx<= i 0)
       (if (fx= i 0)
         (let ((sup0 (f64-vec-ref dg (f64-vec-len rhs))))
-          (f64-vec-set rhs 0 (f64* (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))))
+          (f64-vec-set rhs 0 (f64/ (f64- (f64-vec-ref rhs 0) (f64* sup0 nx)) (f64-vec-ref dg 0))))
         rhs)
       (let* ((xp (f64-vec-ref x (fx- i 1)))
-             (v (f64* (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref dg i))))
+             (v (f64/ (f64- (f64-vec-ref rhs i) (f64* (f64- xi xp) nx)) (f64-vec-ref dg i))))
         (cubic-bwd-direct! x dg (f64-vec-set rhs i v) (fx- i 1) xp v))))
 
   ;; Direct boundary row coefficients (diag sup/sub rhs) for left end without dx/sl temp vectors (n >= 4).
@@ -907,11 +906,10 @@
                (s0 (f64/ (f64- y1 y0) h0)) (s1 (f64/ (f64- y2 y1) h1)))
           (mv-let (d0 sup0 r0) (left-row-direct lk (bc-frame lk lv 0 ey) x yn h0 h1 s0 s1)
             (mv-let (rr0 rr1 rr2) (right-row-direct rk (bc-frame rk rv 0 ey) x yn n hp hl)
-              (let* ((inv-d0 (f64/ 1.0 d0))
-                     ((dg0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
-                                        (f64-vec-make (fx+ n 4) 0.0) 0 inv-d0) n sup0) (fx+ n 1) rr0) (fx+ n 2) rr1) (fx+ n 3) rr2))
+              (let* (((dg0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                                        (f64-vec-make (fx+ n 4) 0.0) 0 d0) n sup0) (fx+ n 1) rr0) (fx+ n 2) rr1) (fx+ n 3) rr2))
                      (d (cubic-solve-direct! x yn dg0 (f64-vec-set (f64-vec-make n 0.0) 0 r0)
-                                             1 (fx- n 1) sup0 x1 y1 h0 s0 inv-d0 r0)))
+                                             1 (fx- n 1) sup0 x1 y1 h0 s0 d0 r0)))
                 (cond
                   ((not (fx= (f64-vec-len d) n))
                    (if (vec-finite? x)
