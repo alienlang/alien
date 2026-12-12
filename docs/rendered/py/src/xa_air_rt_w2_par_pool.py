@@ -2483,78 +2483,6 @@ def xa_air_rt_w2p_pool_part_10():
         ],
         [
             sym("routine"),
-            "rt_w2p_pfold_take_err",
-            [
-                [sym("res_arr"), sym("i64")],
-                [sym("errj"), sym("i64")],
-                [sym("nchunks"), sym("i64")],
-                [sym("mbytes"), sym("i64")],
-                [sym("job"), sym("i64")]
-            ],
-            sym("->"),
-            [sym("val")],
-            [
-                sym("let"),
-                [
-                    [
-                        sym("err_enc"),
-                        sym("i64"),
-                        [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("res_arr")], sym("errj"), 8, 0]
-                    ],
-                    [sym("j"), sym("i64"), [sym("+"), sym("errj"), 1]]
-                ],
-                [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("res_arr")], sym("errj"), 8, 0, 0],
-                [
-                    sym("while"),
-                    [sym("<"), sym("j"), sym("nchunks")],
-                    [
-                        sym("let"),
-                        [
-                            [
-                                sym("e"),
-                                sym("i64"),
-                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("res_arr")], sym("j"), 8, 0]
-                            ]
-                        ],
-                        [
-                            sym("if"),
-                            [sym("or"), [sym("=="), [sym("and"), sym("e"), 7], 1], [sym("=="), [sym("and"), sym("e"), 7], 3]],
-                            [sym("call-void"), "rt_w2p_msg_free", [sym("and"), sym("e"), -8]]
-                        ],
-                        [sym("storex"), sym("i64"), [sym("i64->ptr"), sym("res_arr")], sym("j"), 8, 0, 0]
-                    ],
-                    [sym("set!"), sym("j"), [sym("+"), sym("j"), 1]]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("mbytes"), 0],
-                    [sym("sys-void"), sym("munmap"), sym("job"), sym("mbytes")]
-                ],
-                [
-                    sym("let"),
-                    [
-                        [sym("one"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
-                        [sym("tcr"), sym("i64"), [sym("tc-load"), sym("base")]]
-                    ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("one")], 0, sym("err_enc")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcr"), 69656]], 0, 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcr"), 69664]], 0, 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcr"), 69672]], 0, sym("one")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcr"), 69680]], 0, 1],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tcr"), 69688]], 0, 0]
-                ],
-                [
-                    sym("let*"),
-                    [
-                        [sym("err_msg"), sym("val"), [sym("call"), "rt_w2p_pool_dec_out", sym("err_enc"), 0]],
-                        [sym("_clr"), sym("i64"), [sym("call"), "rt_w2p_pool_rec_clear"]]
-                    ],
-                    [sym("ret"), sym("err_msg")]
-                ]
-            ]
-        ],
-        [
-            sym("routine"),
             "rt_w2p_pool_rec_clear",
             None,
             sym("->"),
@@ -5780,8 +5708,7 @@ def xa_air_rt_w2p_pfold_piece_1():
                             [
                                 [sym("cvec"), sym("val"), [sym("call"), "rt_w2p_alloc_vec_nil", sym("nchunks")]],
                                 [sym("ci"), sym("i64"), 0],
-                                [sym("errj"), sym("i64"), -1],
-                                [sym("err_msg"), sym("val"), [None]]
+                                [sym("errj"), sym("i64"), -1]
                             ],
                             [
                                 sym("while"),
@@ -5847,21 +5774,12 @@ def xa_air_rt_w2p_pfold_piece_1():
                                     ],
                                     [
                                         sym("let"),
-                                        [[sym("_clr"), sym("i64"), [sym("call"), "rt_w2p_pool_rec_clear"]]],
-                                        [sym("set!"), sym("_clr"), 0]
-                                    ]
-                                ],
-                                [
-                                    sym("set!"),
-                                    sym("err_msg"),
-                                    [
-                                        sym("call"),
-                                        "rt_w2p_pfold_take_err",
-                                        sym("res_arr"),
-                                        sym("errj"),
-                                        sym("nchunks"),
-                                        sym("mbytes"),
-                                        sym("job")
+                                        [[sym("tc1"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 69656]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 69664]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 69672]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 69680]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc1"), 69688]], 0, 0]
                                     ]
                                 ]
                             ],
@@ -5910,21 +5828,21 @@ def xa_air_rt_w2p_pfold_piece_1():
                                     [sym(">="), sym("errj"), 0],
                                     [
                                         sym("let"),
+                                        [[sym("tc2"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc2"), 69656]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc2"), 69664]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc2"), 69672]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc2"), 69680]], 0, 0],
+                                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc2"), 69688]], 0, 0],
                                         [
-                                            [
-                                                sym("emsg"),
-                                                sym("val"),
-                                                [
-                                                    sym("if"),
-                                                    [sym("=="), [sym("and"), [sym("val->i64"), sym("err_msg")], 7], 2],
-                                                    sym("err_msg"),
-                                                    [sym("call"), "rt_b_format_sexp", sym("err_msg")]
-                                                ]
-                                            ],
-                                            [sym("av"), sym("ptr"), [sym("alloca"), 8]]
-                                        ],
-                                        [sym("store"), sym("val"), sym("av"), 0, sym("emsg")],
-                                        [sym("call-void"), "rt_b_error", 1, sym("av")]
+                                            sym("call-void"),
+                                            "rt_w2p_pool_check_traps",
+                                            sym("res_arr"),
+                                            sym("nchunks"),
+                                            [sym("if"), [sym("!="), sym("mbytes"), 0], 1, 0],
+                                            sym("job"),
+                                            0
+                                        ]
                                     ]
                                 ],
                                 [sym("ret"), sym("acc")]

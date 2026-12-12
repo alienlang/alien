@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3926,28 +3926,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`.
-// local
-[[nodiscard]] AlVal xa_air_dp_packed_vec_kind_p(auto fs) {
-  if (al_is_null(fs)) {
-    return nullptr;
-  } else if (al_is_pair(al_head(fs)) &&
-    al_equal(al_str(al_head(al_head(fs))), "kind") &&
-    al_is_pair(al_tail(al_head(fs))) &&
-    al_truthy([&]() -> AlVal {
-      const auto k = al_str(al_nth(int64_t{1}, al_head(fs)));
-      return (al_equal(k, "i64-vec") ||
-        al_equal(k, "i32-vec") ||
-        al_equal(k, "f64-vec") ||
-        al_equal(k, "f32-vec") ||
-        al_equal(k, "u8-vec"));
-    }())) {
-    return true;
-  } else {
-    return xa_air_dp_packed_vec_kind_p(al_tail(fs));
-  }
-}
-
 /// Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it).
 [[nodiscard]] AlVal xa_air_opt_kb_low_step(auto m, int64_t step) {
   if ((step >= int64_t{65536}) || (!(al_mod(m, al_fx_mul(step, int64_t{2})) == int64_t{0}))) {
@@ -3981,9 +3959,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fast-path dom-prop hook: folds fact-free `(l.load (type i64) vec 3)` -> `(imm . K)` for `(len-is K)` vectors,
-/// CSEs immutable fixed-length vector length loads via `"vl:"`, and CSEs pure `(l.val.bits fix_v)` within call-free
-/// regions via `"vb:"` (`(hit . prev)` / `(rec . key)`).
-[[nodiscard]] AlVal xa_air_opt_dp_fast_sub(auto one, auto op, auto dty, auto args, auto facts, auto attrs, auto valtbl, auto ptr_m, auto add_m0) {
+/// and CSEs pure `(l.val.bits fix_v)` within call-free regions via `add-m0` (`(hit . prev)` / `(rec . key)`).
+[[nodiscard]] AlVal xa_air_opt_dp_fast_sub(auto one, auto op, auto dty, auto args, auto facts, auto attrs, auto valtbl, auto add_m0) {
   if (!(al_truthy(one) && al_equal(dty, "i64") && al_is_null(facts) && al_is_null(attrs))) {
     return nullptr;
   } else if (al_equal(op, "l.load") &&
@@ -3995,32 +3972,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i")) &&
     (xa_air_v_op_arg1(al_nth(int64_t{2}, args)) == int64_t{3})) {
-    const auto vn = xa_air_v_op_arg1(al_nth(int64_t{1}, args));
-    const auto rv = [&]() -> AlVal {
-      const auto r = al_if((al_len(ptr_m) > int64_t{0}), [&]() { return al_get(ptr_m, al_cat("ref:", vn)); }, [&]() { return nullptr; });
-      if (al_is_null(r)) {
-        return vn;
-      } else {
-        return r;
-      }
-    }();
-    const auto fs = xa_air_v_val_facts(vn, valtbl);
-    const auto vk = xa_air_dp_vec_kind_p(fs);
-    const auto k = al_if(al_truthy(vk), [&]() { return xa_air_dp_len_is_fact(fs); }, [&]() { return nullptr; });
-    if (!al_is_null(k)) {
-      return al_cons(al_sym("imm"), k);
-    } else if (al_truthy(xa_air_dp_packed_vec_kind_p(fs)) ||
-      ((al_len(ptr_m) > int64_t{0}) &&
-        (al_has(ptr_m, al_cat("s104:", vn)) || al_has(ptr_m, al_cat("s104:", rv))))) {
-      const auto ck = al_cat("vl:", rv);
-      const auto hit = al_get(add_m0, ck);
-      if (al_is_null(hit)) {
-        return al_cons(al_sym("rec"), ck);
-      } else {
-        return al_cons(al_sym("hit"), hit);
-      }
-    } else {
+    const auto fs = xa_air_v_val_facts(xa_air_v_op_arg1(al_nth(int64_t{1}, args)), valtbl);
+    const auto k = al_if(al_truthy(xa_air_dp_vec_kind_p(fs)), [&]() { return xa_air_dp_len_is_fact(fs); }, [&]() { return nullptr; });
+    if (al_is_null(k)) {
       return nullptr;
+    } else {
+      return al_cons(al_sym("imm"), k);
     }
   } else if (al_equal(op, "l.val.bits") &&
     al_is_pair(args) &&
@@ -7476,7 +7433,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     al_list(al_list("len-of", "v")),
     nullptr,
-    AlMap{},
     AlMap{},
     AlMap{}
   ));

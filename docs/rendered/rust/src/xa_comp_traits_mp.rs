@@ -2677,17 +2677,14 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
     if al_truthy(&(xa_tr_abs_p(tps))) {
         let _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn);
         let _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
-        let econs = xa_nth_safe(14, g);
-        let esig = (if econs.is_none() { None } else { xa_tref_gen_sigma(econs, benv, tps, ctx, None) });
-        let rty1 = (if (rty.is_none() || esig.is_none()) { rty } else { xa_tref_subst(rty, esig) });
         let call = xa_tref_wrap_charge(
             xa_tref_gen_charge(g, benv, tps, ctx),
             cons(string_to_symbol(xa_tr_chk_name(hn)), args)
         );
-        let need_ty = if al_truthy(&(rty1)) {
+        let need_ty = if al_truthy(&(rty)) {
             if al_truthy(&(nth(3, g))) {
-                if (!(pairp(rty1) && symbolp(head(rty1)) && (string_downcase(head(rty1).to_string()) == "values"))) {
-                    if al_truthy(&(xa_trmp_skolems_bound_p(vec![rty1], tps))) {
+                if (!(pairp(rty) && symbolp(head(rty)) && (string_downcase(head(rty).to_string()) == "values"))) {
+                    if al_truthy(&(xa_trmp_skolems_bound_p(vec![rty], tps))) {
                         al_or(
                             xa_trat_has_proj_p(nth(4, g), ctx),
                             || (!(xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None)).is_none())
@@ -2706,28 +2703,20 @@ pub fn xa_trmp_rw_generic(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: 
         };
         vec![
             if al_truthy(&(need_ty)) {
-                vec![sym("__xa_uniq"), None, call, vec![sym("quote"), rty1]]
+                vec![sym("__xa_uniq"), None, call, vec![sym("quote"), rty]]
             } else {
                 call
             },
-            rty1,
+            rty,
             st
         ]
     } else {
         let idents = xa_tr_cp_idents(tyargs, cps, hn, None);
         let _im = xa_tr_chk_impls(cps, tyargs, ctx);
         let _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn);
-        let effenv = xa_tref_spec_effenv(
-            xa_nth_safe(14, g),
-            xa_tref_bang_names(nth(11, g), None),
-            xa_trmp_spec_env(tyenv, ctx),
-            hn,
-            ctx
-        );
-        let rty1 = (if (rty.is_none() || effenv.is_none()) { rty } else { xa_tref_subst(rty, effenv) });
         let spec = xa_tr_spec_name(hn, xa_tr_cp_comps(tyargs, cps, hn, None));
         let st1 = xa_tr_enqueue(hn, spec, idents, tyargs, None, xa_trxu_gen_owner(hn, ctx), st);
-        vec![cons(string_to_symbol(spec), args), rty1, st1]
+        vec![cons(string_to_symbol(spec), args), rty, st1]
     }
 }
 

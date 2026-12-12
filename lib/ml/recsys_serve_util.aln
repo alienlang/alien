@@ -5,14 +5,13 @@
 ;;; 100% pure (--caps none) with zero dynamic closure effects.
 
 (module ml.recsys_serve_util
-  (import str :as strx)
   (import ml.num :as num)
   (import ml.math_pure :as mp)
   (export exact-int-p int-in-range-p last-i64 nth-list list-to-vec fmt-f64-array fmt-f64-safe no-ctl-bytes-loop
           has-dotdot-seg-loop parse-dense-loop parse-sparse-bag-loop parse-sparse-tables-loop key-in-list-p
           find-unknown-key valid-table-sizes-loop logits-to-probs-loop parse-str-vec-loop split-outputs-loop
           table-row-offsets-loop append-shifted-offs bags-nnz sources-sum split-rows first-col fmt-rows-loop
-          shapes-fp32-bytes parse-cli-args format-cli-usage)
+          shapes-fp32-bytes)
 
   ;; Returns t iff v is an exact integer (fixnum or BigInt, not f64).
   (def exact-int-p ((v any)) -> bool
@@ -230,142 +229,4 @@
 
   ;; Multiplies a shape list.
   (def- shape-prod ((sh (list i64)) (acc i64)) -> i64
-    (if (null sh) acc (shape-prod (cdr sh) (* acc (car sh)))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Lightweight pure CLI argument parser shared by serve_recsys and loadgen_recsys
-  ;; ---------------------------------------------------------------------------
-
-  ;; Initializes default option values from specs into a map (including "help" and "_pos").
-  (def- init-cli-defaults ((specs (list any)) (acc (map str any))) -> (map str any)
-    (if (null specs)
-      (put (put acc "help" nil) "_pos" nil)
-      (let ((sp (car specs)))
-        (init-cli-defaults (cdr specs) (put acc (nth 0 sp) (nth 3 sp))))))
-
-  ;; Finds the matching spec entry for a long ("--name") or short ("-p") flag token, or nil.
-  (def- find-cli-spec ((tok str) (specs (list any))) -> any
-    (if (null specs)
-      nil
-      (let* ((sp (car specs))
-             (lname (cat "--" (nth 0 sp)))
-             (sname (nth 2 sp)))
-        (if (or (equal tok lname) (and (stringp sname) (equal tok sname)))
-          sp
-          (find-cli-spec tok (cdr specs))))))
-
-  ;; Validates and parses one option value according to spec kind ('str, 'int, 'pos-int).
-  (def- parse-cli-val ((sp any) (raw str)) -> (pair sym any)
-    (let ((name (nth 0 sp))
-          (kind (nth 1 sp)))
-      (cond
-        ((eq kind 'str) (cons 'ok raw))
-        ((or (eq kind 'int) (eq kind 'pos-int))
-         (let ((v (strx/parse-int-strict raw)))
-           (cond
-             ((null v) (cons 'err (cat "option --" name " expects an integer, got: " raw)))
-             ((and (eq kind 'pos-int) (<= v 0))
-              (cons 'err (cat "option --" name " expects a positive integer, got: " raw)))
-             (t (cons 'ok v)))))
-        (t (cons 'err (cat "unsupported option kind for --" name))))))
-
-  ;; Appends all remaining tokens after '--' directly onto pos-rev.
-  (def- push-all-pos ((args (list str)) (pos-rev (list str))) -> (list str)
-    (if (null args)
-      pos-rev
-      (push-all-pos (cdr args) (cons (car args) pos-rev))))
-
-  ;; Returns t iff tok is "--", "-h"/"--help" (including attached/eq forms), or a declared option token.
-  (def- cli-option-token-p ((tok str) (specs (list any))) -> bool
-    (let ((nt (len tok)))
-      (cond
-        ((equal tok "--") t)
-        ((and (fx> nt 2) (strx/starts-with tok "--"))
-         (let* ((eqi (strx/index-of tok "="))
-                (key (if (fx> eqi 0) (sub tok 0 eqi) tok)))
-           (or (equal key "--help") (not (null (find-cli-spec key specs))))))
-        ((and (fx>= nt 2) (fx= (byte tok 0) 45) (not (fx= (byte tok 1) 45)))
-         (let ((sh (sub tok 0 2)))
-           (or (equal sh "-h") (not (null (find-cli-spec sh specs))))))
-        (t nil))))
-
-  ;; Parses one "--long" or "--long=val" option token, returning (ok . (opts . next-args)) or (err . msg).
-  (def- parse-cli-long ((a str) (rest (list str)) (specs (list any)) (opts (map str any))) -> (pair sym any)
-    (let ((eqi (strx/index-of a "=")))
-      (if (fx>= eqi 0)
-        (let* ((key (sub a 0 eqi))
-               (raw (sub a (fx+ eqi 1) (len a)))
-               (sp (find-cli-spec key specs)))
-          (cond
-            ((equal key "--help") (cons 'err "flag --help does not take a value"))
-            ((null sp) (cons 'err (cat "unknown option: " key)))
-            ((fx= (len raw) 0) (cons 'err (cat "empty value for option " key "=")))
-            (t (let ((pv (parse-cli-val sp raw)))
-                 (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) rest)))))))
-        (let ((sp (find-cli-spec a specs)))
-          (cond
-            ((null sp) (cons 'err (cat "unknown option: " a)))
-            ((or (null rest) (cli-option-token-p (car rest) specs))
-             (cons 'err (cat "missing value for option: " a)))
-            (t (let ((pv (parse-cli-val sp (car rest))))
-                 (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) (cdr rest)))))))))))
-
-  ;; Parses one "-p val", "-pval", or "-p=val" short option token, returning (ok . (opts . next-args)) or (err . msg).
-  (def- parse-cli-short ((a str) (rest (list str)) (specs (list any)) (opts (map str any))) -> (pair sym any)
-    (let* ((na (len a))
-           (sh (sub a 0 2))
-           (sp (find-cli-spec sh specs)))
-      (cond
-        ((and (equal sh "-h") (null sp)) (cons 'err (cat "flag -h does not take a value: " a)))
-        ((null sp) (cons 'err (cat "unknown option: " a)))
-        ((fx= na 2)
-         (if (or (null rest) (cli-option-token-p (car rest) specs))
-           (cons 'err (cat "missing value for option: " sh))
-           (let ((pv (parse-cli-val sp (car rest))))
-             (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) (cdr rest)))))))
-        ((and (fx= na 3) (fx= (byte a 2) 61))
-         (cons 'err (cat "empty value for option " sh "=")))
-        (t
-         (let* ((raw0 (sub a 2 na))
-                (raw (if (fx= (byte raw0 0) 61) (sub raw0 1 (len raw0)) raw0))
-                (pv (parse-cli-val sp raw)))
-           (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) rest))))))))
-
-  ;; Parses argv against cli-specs, returning (ok . opts-map) or (err . message).
-  (def- parse-cli-loop ((args (list str)) (specs (list any)) (opts (map str any))
-                        (pos-rev (list str))) -> (pair sym any)
-    (if (null args)
-      (cons 'ok (put opts "_pos" (reverse pos-rev)))
-      (let* ((a (car args))
-             (rest (cdr args))
-             (na (len a)))
-        (cond
-          ((equal a "--")
-           (cons 'ok (put opts "_pos" (reverse (push-all-pos rest pos-rev)))))
-          ((or (equal a "-h") (equal a "--help"))
-           (parse-cli-loop rest specs (put opts "help" t) pos-rev))
-          ((and (fx> na 2) (strx/starts-with a "--"))
-           (let ((r (parse-cli-long a rest specs opts)))
-             (if (eq (car r) 'err) r (parse-cli-loop (cdr (cdr r)) specs (car (cdr r)) pos-rev))))
-          ((and (fx>= na 2) (fx= (byte a 0) 45) (not (fx= (byte a 1) 45)))
-           (let ((r (parse-cli-short a rest specs opts)))
-             (if (eq (car r) 'err) r (parse-cli-loop (cdr (cdr r)) specs (car (cdr r)) pos-rev))))
-          (t (parse-cli-loop rest specs opts (cons a pos-rev)))))))
-
-  ;; Parses CLI arguments against specs, returning (ok . opts-map) or (err . msg).
-  (def parse-cli-args ((args (list str)) (specs (list any))) -> (pair sym any)
-    (parse-cli-loop args specs (init-cli-defaults specs (map)) nil))
-
-  ;; Formats each option spec entry as one usage line.
-  (def- format-cli-specs ((specs (list any)) (acc (list str))) -> str
-    (if (null specs)
-      (bytes-concat (reverse acc))
-      (let* ((sp (car specs))
-             (sn (nth 2 sp))
-             (pfx (if (stringp sn) (cat "  " sn ", --" (nth 0 sp)) (cat "      --" (nth 0 sp))))
-             (line (cat pfx "  " (nth 4 sp) " (default: " (str (nth 3 sp)) ")\n")))
-        (format-cli-specs (cdr specs) (cons line acc)))))
-
-  ;; Formats a concise usage banner for program prog, summary desc, and option specs.
-  (def format-cli-usage ((prog str) (desc str) (specs (list any))) -> str
-    (cat "Usage: " prog " [options]\n  " desc "\n\nOptions:\n" (format-cli-specs specs nil))))
+    (if (null sh) acc (shape-prod (cdr sh) (* acc (car sh))))))

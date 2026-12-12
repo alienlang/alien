@@ -1225,31 +1225,19 @@
   (struct BackFrame (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend)
                     (cm (map str Cand)) (ap (map str bool)) (name str) (xs (list CVer)))
 
-  ;; Unified self-tail-recursive backtracking search (pick?=t picks next package, nil tries xs for name; O(1) Wasm32 stack).
-  (def- resolve-loop ((ctx (map str CPkg)) (pick? bool) (sel (map str CVer)) (reqs (map str (list DepReq)))
-                      (pend Pend) (cm (map str Cand)) (ap (map str bool)) (name str) (xs (list CVer))
-                      (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
+  ;; Backtracks to the top saved choice point, or returns unsatisfiable when none remain.
+  (def- backtrack ((ctx (map str CPkg)) (bt (list BackFrame)) (sel (map str CVer)) (steps i64) (why str) (limit i64)) -> Out
+    (if (null bt) (make-out 0 sel steps why)
+      (let ((f (car bt)))
+        (try-cands ctx (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f) (backframe-ap f)
+                   (backframe-name f) (backframe-xs f) (cdr bt) steps why limit))))
+
+  ;; Tries candidates of one package in descending order using an explicit backtrack stack (O(1) call stack).
+  (def- try-cands ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
+                   (ap (map str bool)) (name str) (xs (list CVer)) (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
     (cond
-      (pick?
-       (let ((ch (choose (pend-names pend) cm "" nil -1 steps limit)))
-         (cond
-           ((fx= (choice-status ch) 2) (make-out 2 sel (choice-steps ch) why))
-           ((fx= (choice-status ch) 1) (make-out 1 sel (choice-steps ch) why))
-           ((fx= (choice-n ch) 0)
-            (let* ((nm (choice-name ch))
-                   (why2 (if (fx> (len why) 0) why
-                           (cat "semver: no version of \"" nm "\" satisfies " (req-list (reverse (get-or reqs nm nil)) nil 0)))))
-              (if (null bt) (make-out 0 sel (choice-steps ch) why2)
-                (let ((f (car bt)))
-                  (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
-                                (backframe-ap f) (backframe-name f) (backframe-xs f) (cdr bt) (choice-steps ch) why2 limit)))))
-           (t (resolve-loop ctx nil sel reqs pend cm ap (choice-name ch) (choice-xs ch) bt (choice-steps ch) why limit)))))
       ((fx> steps limit) (make-out 2 sel steps why))
-      ((null xs)
-       (if (null bt) (make-out 0 sel steps why)
-         (let ((f (car bt)))
-           (resolve-loop ctx nil (backframe-sel f) (backframe-reqs f) (backframe-pend f) (backframe-cm f)
-                         (backframe-ap f) (backframe-name f) (backframe-xs f) (cdr bt) steps why limit))))
+      ((null xs) (backtrack ctx bt sel steps why limit))
       ((fx= steps limit) (make-out 2 sel steps why))
       (t (let* ((c (car xs)) (rest (cdr xs)) (ds (cver-deps c)) (base (fx+ steps (fx+ 1 (length ds)))))
            (if (fx> base limit) (make-out 2 sel base why)
@@ -1265,7 +1253,7 @@
                (cond
                  ((fx> steps2 limit) (make-out 2 sel steps2 why))
                  ((or (fx> (len bad) 0) cyc)
-                  (resolve-loop ctx nil sel reqs pend cm ap name rest bt steps2 why2 limit))
+                  (try-cands ctx sel reqs pend cm ap name rest bt steps2 why2 limit))
                  (t (let* ((remaining (fx- limit steps2))
                            (p2 (add-pending (remove-name name (pend-names pend) nil 0 (pend-set pend) remaining) ds sel remaining))
                            (steps3 (fx+ steps2 (pend-cost p2)))
@@ -1273,13 +1261,22 @@
                            (next (fx+ steps3 (narrowed-cost nw))))
                       (if (fx> next limit) (make-out 2 sel next why)
                         (let ((bt2 (if (null rest) bt (cons (make-backframe sel reqs pend cm ap name rest) bt))))
-                          (resolve-loop ctx t (put sel name c) (add-reqs reqs ds) (make-pend (pend-names p2) (pend-set p2) 0)
-                                        (narrowed-cm nw) (narrowed-ap nw) "" nil bt2 next why2 limit))))))))))))
+                          (search ctx (put sel name c) (add-reqs reqs ds) (make-pend (pend-names p2) (pend-set p2) 0)
+                                  (narrowed-cm nw) (narrowed-ap nw) bt2 next why2 limit))))))))))))
 
   ;; Backtracking search: pick the most constrained pending package and try its releases highest first (O(1) stack).
   (def- search ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
                  (ap (map str bool)) (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
-    (resolve-loop ctx t sel reqs pend cm ap "" nil bt steps why limit))
+    (let ((ch (choose (pend-names pend) cm "" nil -1 steps limit)))
+      (cond
+        ((fx= (choice-status ch) 2) (make-out 2 sel (choice-steps ch) why))
+        ((fx= (choice-status ch) 1) (make-out 1 sel (choice-steps ch) why))
+        ((fx= (choice-n ch) 0)
+         (let* ((nm (choice-name ch))
+                (why2 (if (fx> (len why) 0) why
+                        (cat "semver: no version of \"" nm "\" satisfies " (req-list (reverse (get-or reqs nm nil)) nil 0)))))
+           (backtrack ctx bt sel (choice-steps ch) why2 limit)))
+        (t (try-cands ctx sel reqs pend cm ap (choice-name ch) (choice-xs ch) bt (choice-steps ch) why limit)))))
 
   ;; Parses root requirements (at most 10000), which must name registry packages.
   (def- compile-roots ((roots (list (pair str str))) (index (map str CPkg)) (cargo bool)) -> (r/Result (list DepReq) str)

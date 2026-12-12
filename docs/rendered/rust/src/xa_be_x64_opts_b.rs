@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4511,7 +4511,7 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
             })) &&
             pairp(r1) &&
             (head(head(r1)) == 0) &&
-            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 42)))) {
+            al_truthy(&(xa_be_x64_pp_tight_loop_p(nth(1, head(r1)), tail(r1), 18)))) {
             xa_be_x64_pp_raw_loop(r1, lt_m, align32_p, single_ret_p, cons(vec![191], acc))
         } else if ((op == 3) &&
             (nth(1, ins) == 5) &&
@@ -4547,7 +4547,6 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
         } else if ((op == 4) &&
             numberp(nth(2, ins)) &&
             (nth(2, ins) > 0) &&
-            (nth(2, ins) <= 9223372036854775807) &&
             pairp(r1) &&
             (head(head(r1)) == 28) &&
             (head(tail(head(r1))) == head(tail(ins))) &&
@@ -4721,6 +4720,847 @@ fn xa_be_x64_pp_try_shl_lea(ins: Val, r1: Val, acc: Val, lt_m: Val) -> Val {
                 }
             }
         }
+    }
+}
+
+/// Run post-liveness micro-peepholes with optional `align32-p` and explicit `single-ret-p` ABI guarantee.
+pub fn xa_be_x64_post_peep_raw_opts(ir: Val, align32_p: Val, single_ret_p: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let ir1 = xa_be_x64_pp_raw_loop(ir, xa_be_x64_pp_lbl_tails(ir, HashMap::new()), align32_p, single_ret_p, None);
+        if al_truthy(&(single_ret_p)) {
+            xa_be_x64_pp_ext_pass(ir1)
+        } else {
+            ir1
+        }
+    }
+}
+
+/// Run post-liveness micro-peepholes conservatively without assuming single-register return ABI.
+pub fn xa_be_x64_post_peep_raw(ir: Val) -> Val {
+    xa_be_x64_post_peep_raw_opts(ir, None, None)
+}
+
+/// True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
+// local
+fn xa_be_x64_no_mv_fwd_blks_p(blks: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let tm = xa_air_blk_term(xa_air_v_blk_at(blks, i));
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        if ((top == "tailcall") ||
+            (top == "tailcall.u") ||
+            (top == "tailcall.rt") ||
+            (top == "tailcall.clo") ||
+            (top == "h.catch-ret")) {
+            None
+        } else {
+            xa_be_x64_no_mv_fwd_blks_p(blks, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when `air-fn` can only return at most 1 GPR value (in `rax`), never multi-value `rax:rdx:rcx:r8`.
+// local
+fn xa_be_x64_single_ret_fn_p(air_fn: Val) -> Val {
+    if (xa_list_len(xa_air_fn_rets(air_fn)) <= 1) {
+        {
+            let blks = xa_air_fn_blocks(air_fn);
+            xa_be_x64_no_mv_fwd_blks_p(blks, 0, xa_air_v_nblks(blks))
+        }
+    } else {
+        None
+    }
+}
+
+/// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+/// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
+pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val) -> Val {
+    let ir0 = xa_be_x64_dedup_lea_r11(xa_be_x64_strip_sv_nomv(ir, air_fn));
+    let no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "no-tc");
+    let raw_ok = (if al_truthy(&(noguard_p)) { no_tc_p } else { None });
+    let fname = xa_air_fn_name(air_fn);
+    let is_rt_fn = if stringp(fname) {
+        (if (fname.len() >= 3) { string_eq_at(fname, 0, "rt_") } else { None })
+    } else {
+        None
+    };
+    let single_ret_p = (if al_truthy(&(noguard_p)) { xa_be_x64_single_ret_fn_p(air_fn) } else { None });
+    let ir1 = if al_truthy(&(single_ret_p)) {
+        xa_be_x64_post_peep_raw_opts(ir0, if al_truthy(&(no_tc_p)) {
+            (
+                (!al_truthy(&(is_rt_fn))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "opt-size")))))
+            )
+        } else {
+            None
+        }, true)
+    } else {
+        ir0
+    };
+    let res = if (ir1.is_none() ||
+            al_truthy(&(has_fp_get_p)) ||
+            (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
+            al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
+            al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
+            al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
+            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok))))) {
+        ir1
+    } else {
+        {
+            let sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, HashMap::new()), None, None, None, None, 0);
+            if (sc.is_none() ||
+                ((!al_truthy(&(raw_ok))) &&
+                    (al_truthy(&(nth(1, sc))) || al_truthy(&(nth(2, sc))) || al_truthy(&(nth(3, sc)))))) {
+                if al_truthy(&(raw_ok)) {
+                    xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
+                } else {
+                    ir1
+                }
+            } else {
+                let saves = nth(0, sc);
+                let has_ret_call = nth(1, sc);
+                let has_trap_call = nth(2, sc);
+                let has_trap_jmp = nth(3, sc);
+                let used_cs = nth(4, sc);
+                let kept0 = xa_be_x64_crf_filter_saves(saves, used_cs, None);
+                let dem = xa_be_x64_crf_demote_loop(ir1, kept0, xa_be_x64_pp_lbl_tails(ir1, HashMap::new()), None);
+                let ir2 = head(dem);
+                let kept = tail(dem);
+                let k = xa_list_len(kept);
+                let even_k = ((k & 1) == 0);
+                let tail_opt = if (k == 0) {
+                    (if al_truthy(&(has_ret_call)) { xa_be_x64_crf_all_tail_p(ir2, saves) } else { None })
+                } else {
+                    None
+                };
+                let eff_ret_call = (if al_truthy(&(has_ret_call)) { (!al_truthy(&(tail_opt))) } else { None });
+                let pad8 = (if al_truthy(&(eff_ret_call)) { even_k } else { None });
+                let pad_traps = if (!al_truthy(&(eff_ret_call))) {
+                    (if al_truthy(&(has_trap_call)) { even_k } else { None })
+                } else {
+                    None
+                };
+                if (al_truthy(&(xa_be_x64_crf_has_heap_p(kept))) ||
+                    (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8))))) {
+                    if al_truthy(&(raw_ok)) {
+                        xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
+                    } else {
+                        ir1
+                    }
+                } else {
+                    xa_be_x64_crf_rewrite(ir2, saves, xa_be_x64_crf_push_rev(kept, pad8, None), xa_be_x64_crf_pop_rev(kept, pad8), pad_traps, tail_opt, None, None)
+                }
+            }
+        }
+    };
+    xa_be_x64_uarch_post(xa_be_x64_pp_add_jcc_pass(res), fr, has_fp_get_p)
+}
+
+/// Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
+/// op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64
+/// of an XMM register (it disqualifies the whole function; unknown future opcodes count as vector ops).
+pub fn xa_be_x64_xs_class(op: Val) -> Val {
+    match op {
+        79 | 80 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 96 | 105 | 114 | 115 | 116 | 117 | 118 | 119 | 152 | 161 | 162 | 168 | 180 | 184 | 185 | 196 | 197 => {
+            1
+        }
+        5 | 6 | 7 | 8 | 9 | 21 | 46 | 47 | 48 | 49 | 50 | 53 | 59 | 60 => {
+            2
+        }
+        81 | 82 | 83 | 84 | 85 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 132 | 133 | 134 | 151 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 164 | 165 | 166 | 167 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 181 => {
+            3
+        }
+        _ => {
+            if (op >= 192) {
+                3
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// True when `xs` touches XMM registers only through scalar ops, so no instruction reads, stores or moves bits 127:64
+/// into a low lane, a GPR, memory or RFLAGS, and touches at least one: every XMM register is then a 64-bit scalar.
+pub fn xa_be_x64_xs_scalar_ir_p(xs: Val, seen: Val) -> Val {
+    if xs.is_none() {
+        seen
+    } else {
+        match xa_be_x64_xs_class(head(head(xs))) {
+            3 => {
+                None
+            }
+            1 => {
+                xa_be_x64_xs_scalar_ir_p(tail(xs), true)
+            }
+            _ => {
+                xa_be_x64_xs_scalar_ir_p(tail(xs), seen)
+            }
+        }
+    }
+}
+
+/// Packed scalar-view XMM effect of an allowed op: bits 0..15 = registers read, bits 16..31 = registers whose low lane
+/// is overwritten without being read. Read-modify-write ops (`addsd`, `cvtsd2ss`, `addss`, `vfmadd`) only read.
+pub fn xa_be_x64_xs_ud(ins: Val) -> Val {
+    match head(ins) {
+        79 | 92 | 95 | 114 | 180 | 196 | 197 => {
+            al_wrap((1 << (al_wrap((16 + nth(1, ins))) & 63)))
+        }
+        80 | 93 => {
+            al_wrap((1 << (nth(2, ins) & 63)))
+        }
+        96 | 115 => {
+            al_wrap((1 << (nth(3, ins) & 63)))
+        }
+        90 | 94 | 116 | 152 => {
+            (al_wrap((1 << (al_wrap((16 + nth(1, ins))) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+        }
+        86 | 87 | 88 | 89 | 91 | 117 | 118 | 119 | 184 | 185 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+        }
+        161 | 162 => {
+            (al_wrap((1 << (nth(1, ins) & 63))) | (al_wrap((1 << (nth(2, ins) & 63))) | al_wrap((1 << (nth(3, ins) & 63)))))
+        }
+        168 => {
+            if (nth(1, ins) == nth(2, ins)) {
+                al_wrap((1 << (al_wrap((16 + nth(1, ins))) & 63)))
+            } else {
+                (al_wrap((1 << (nth(1, ins) & 63))) | al_wrap((1 << (nth(2, ins) & 63))))
+            }
+        }
+        _ => {
+            0
+        }
+    }
+}
+
+/// Scalar-view XMM liveness before `ins` from the 16-bit mask `live` after it. Branches, calls and returns make every
+/// XMM register live (their targets and callees are not analysed); labels pass liveness through to the fallthrough.
+pub fn xa_be_x64_xs_live_before(ins: Val, live: Val) -> Val {
+    let cls = xa_be_x64_xs_class(head(ins));
+    if (cls == 2) {
+        65535
+    } else if (cls == 1) {
+        let ud = xa_be_x64_xs_ud(ins);
+        ((live & (65535 ^ (ud >> 16))) | (ud & 65535))
+    } else {
+        live
+    }
+}
+
+/// The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
+pub fn xa_be_x64_xs_dst(ins: Val) -> Val {
+    match head(ins) {
+        79 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 114 | 116 | 117 | 118 | 119 | 152 | 161 | 162 | 168 | 180 | 184 | 185 | 196 | 197 => {
+            nth(1, ins)
+        }
+        _ => {
+            -1
+        }
+    }
+}
+
+/// True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
+/// copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
+pub fn xa_be_x64_xs_pure_def_p(ins: Val) -> Val {
+    match head(ins) {
+        79 | 94 | 152 | 180 => {
+            true
+        }
+        95 | 114 => {
+            (nth(2, ins) == 5)
+        }
+        168 => {
+            (nth(1, ins) == nth(2, ins))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
+/// `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+pub fn xa_be_x64_xs_retarget(ins: Val, b: Val) -> Val {
+    match head(ins) {
+        79 | 92 | 90 | 94 | 116 | 152 | 180 => {
+            vec![head(ins), b, nth(2, ins)]
+        }
+        95 | 114 => {
+            vec![head(ins), b, nth(2, ins), nth(3, ins)]
+        }
+        196 | 197 => {
+            vec![head(ins), b, nth(2, ins), nth(3, ins), nth(4, ins), nth(5, ins)]
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Fold `ins` with the instruction `o0` emitted right after it (`l0` = XMM live after `o0`): `movsd d, s; sqrtsd d, d`
+/// becomes `sqrtsd d, s`, and a pure producer of `a` whose value `o0` = `movsd b, a` copies on while `a` dies is
+/// retargeted to write `b`. Returns the replacement for both instructions, `'drop` when both vanish, or nil.
+pub fn xa_be_x64_xs_pair_rw(ins: Val, o0: Val, l0: Val) -> Val {
+    let op = head(ins);
+    let op0 = head(o0);
+    if ((op == 94) &&
+        ((op0 == 90) || (op0 == 116)) &&
+        (nth(1, o0) == nth(1, ins)) &&
+        (nth(2, o0) == nth(1, ins))) {
+        vec![op0, nth(1, ins), nth(2, ins)]
+    } else if (((op0 == 94) || (op0 == 152)) &&
+        (nth(2, o0) == nth(1, ins)) &&
+        (!(nth(1, o0) == nth(1, ins))) &&
+        ((l0 & al_wrap((1 << (nth(1, ins) & 63)))) == 0)) {
+        let n = xa_be_x64_xs_retarget(ins, nth(1, o0));
+        if n.is_none() {
+            None
+        } else if (((head(n) == 94) || (head(n) == 152)) && (nth(1, n) == nth(2, n))) {
+            sym("drop")
+        } else if (head(n) == 94) {
+            vec![152, nth(1, n), nth(2, n)]
+        } else {
+            n
+        }
+    } else {
+        None
+    }
+}
+
+/// Emit `ins` (a scalar `movsd d, s` register copy becomes the full-width `movdqa d, s`, which register renaming
+/// eliminates and which carries no false dependency on `d`) or fold it into the next emitted instruction.
+pub fn xa_be_x64_xs_bwd_pair(ins: Val, rem: Val, live: Val, out: Val, outl: Val) -> Val {
+    let o0 = (if pairp(out) { head(out) } else { None });
+    let l0 = (if pairp(outl) { head(outl) } else { 65535 });
+    let n = (if o0.is_none() { None } else { xa_be_x64_xs_pair_rw(ins, o0, l0) });
+    if n.is_none() {
+        let e = (if (head(ins) == 94) { vec![152, nth(1, ins), nth(2, ins)] } else { ins });
+        xa_be_x64_xs_bwd(rem, xa_be_x64_xs_live_before(ins, live), cons(e, out), cons(live, outl))
+    } else if al_eq(n, sym("drop")) {
+        xa_be_x64_xs_bwd(rem, l0, tail(out), tail(outl))
+    } else {
+        xa_be_x64_xs_bwd(rem, xa_be_x64_xs_live_before(n, l0), cons(n, tail(out)), cons(l0, tail(outl)))
+    }
+}
+
+/// Backward block-local scalar XMM liveness rewrite of reversed IR `rev` (`live` = XMM live after `(car rev)`, `outl`
+/// parallels `out` with each instruction's live-after mask): drops self copies and dead pure defs, then folds pairs.
+pub fn xa_be_x64_xs_bwd(rev: Val, live: Val, out: Val, outl: Val) -> Val {
+    if rev.is_none() {
+        out
+    } else {
+        let ins = head(rev);
+        let op = head(ins);
+        let cls = xa_be_x64_xs_class(op);
+        if (cls == 2) {
+            xa_be_x64_xs_bwd(tail(rev), 65535, cons(ins, out), cons(live, outl))
+        } else if (!(cls == 1)) {
+            xa_be_x64_xs_bwd(tail(rev), live, cons(ins, out), cons(live, outl))
+        } else if (((op == 94) || (op == 152)) && (nth(1, ins) == nth(2, ins))) {
+            xa_be_x64_xs_bwd(tail(rev), live, out, outl)
+        } else if (al_truthy(&(xa_be_x64_xs_pure_def_p(ins))) &&
+            ((live & al_wrap((1 << (nth(1, ins) & 63)))) == 0)) {
+            xa_be_x64_xs_bwd(tail(rev), live, out, outl)
+        } else {
+            xa_be_x64_xs_bwd_pair(ins, tail(rev), live, out, outl)
+        }
+    }
+}
+
+/// Drop every `(key . x)` fact of alist `m` whose XMM register is `x`.
+pub fn xa_be_x64_xs_kill_reg(m: Val, x: Val, acc: Val) -> Val {
+    if m.is_none() {
+        acc
+    } else if (tail(head(m)) == x) {
+        xa_be_x64_xs_kill_reg(tail(m), x, acc)
+    } else {
+        xa_be_x64_xs_kill_reg(tail(m), x, cons(head(m), acc))
+    }
+}
+
+/// Drop every register-equality fact `(a . b)` of alist `m` naming XMM register `x` on either side.
+pub fn xa_be_x64_xs_kill_eq(m: Val, x: Val, acc: Val) -> Val {
+    if m.is_none() {
+        acc
+    } else if ((head(head(m)) == x) || (tail(head(m)) == x)) {
+        xa_be_x64_xs_kill_eq(tail(m), x, acc)
+    } else {
+        xa_be_x64_xs_kill_eq(tail(m), x, cons(head(m), acc))
+    }
+}
+
+/// Drop every slot fact `(off . x)` whose 8-byte slot `[rbp + off]` overlaps the written bytes `[k, k + w)`.
+pub fn xa_be_x64_xs_kill_slot(m: Val, k: Val, w: Val, acc: Val) -> Val {
+    if m.is_none() {
+        acc
+    } else if al_truthy(&({
+        let off = head(head(m));
+        ((off < al_wrap((k + w))) && (k < al_wrap((off + 8))))
+    })) {
+        xa_be_x64_xs_kill_slot(tail(m), k, w, acc)
+    } else {
+        xa_be_x64_xs_kill_slot(tail(m), k, w, cons(head(m), acc))
+    }
+}
+
+/// The XMM register a slot fact records for `[rbp + off]`, or -1.
+pub fn xa_be_x64_xs_slot_get(m: Val, off: Val) -> Val {
+    if m.is_none() {
+        -1
+    } else if (head(head(m)) == off) {
+        tail(head(m))
+    } else {
+        xa_be_x64_xs_slot_get(tail(m), off)
+    }
+}
+
+/// True when equality alist `m` records that XMM registers `a` and `b` hold the same low lane.
+pub fn xa_be_x64_xs_eq_p(m: Val, a: Val, b: Val) -> Val {
+    if m.is_none() {
+        None
+    } else if al_truthy(&({
+        let p = head(m);
+        (((head(p) == a) && (tail(p) == b)) || ((head(p) == b) && (tail(p) == a)))
+    })) {
+        true
+    } else {
+        xa_be_x64_xs_eq_p(tail(m), a, b)
+    }
+}
+
+/// Collapse `(4/15/16 cr val); (1 t s); (1 s cr); (1 cr t)` (or symmetric `(1 t cr); (1 cr s); (1 s t)`) with dead `t`
+/// into `(1 cr s); (4/15/16 s val)`, eliminating 2-cycle parallel-copy swaps after rematerialized return constants.
+pub fn xa_be_x64_lv_fold_const_swap(ins: Val, op: Val, rem: Val, o0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    if (((op == 4) || (op == 15) || (op == 16)) && pairp(tail(out)) && pairp(tail(tail(out)))) {
+        let cr = nth(1, ins);
+        let t0 = nth(1, o0);
+        let s0 = nth(2, o0);
+        let o1 = nth(1, out);
+        let o2 = nth(2, out);
+        let l2 = nth(2, out_lives);
+        let s = (if ((head(o1) == 1) &&
+            (head(o2) == 1) &&
+            (nth(1, o1) == s0) &&
+            (nth(2, o1) == cr) &&
+            (nth(1, o2) == cr) &&
+            (nth(2, o2) == t0)) { s0 } else { (if ((head(o1) == 1) &&
+            (head(o2) == 1) &&
+            (s0 == cr) &&
+            (nth(1, o1) == cr) &&
+            (nth(1, o2) == nth(2, o1)) &&
+            (nth(2, o2) == t0)) { nth(2, o1) } else { -1 }) });
+        if ((s >= 0) &&
+            (!(s == cr)) &&
+            (!(t0 == cr)) &&
+            (!(t0 == s)) &&
+            (!(cr == 4)) &&
+            (!(cr == 5)) &&
+            (!(s == 4)) &&
+            (!(s == 5)) &&
+            (!(t0 == 4)) &&
+            (!(t0 == 5)) &&
+            ((l2 & al_wrap((1 << (t0 & 63)))) == 0)) {
+            let n2 = vec![op, s, nth(2, ins)];
+            let n1 = vec![1, cr, s];
+            let lm = xa_be_x64_lv_step(n2, l2, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            let nl = xa_be_x64_lv_step(n1, lm, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            vec![
+                rem,
+                nl,
+                cons(n1, cons(n2, tail(tail(tail(out))))),
+                cons(lm, cons(l2, tail(tail(tail(out_lives)))))
+            ]
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `(3 5 off r)` precedes `ins` within `fuel` non-clobbering ops (proving `r` still caches `[rbp+off]`).
+// local
+fn xa_be_x64_lv_has_prior_spill_p(r: Val, off: Val, rem: Val, fuel: i64) -> Val {
+    if (rem.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let x = head(rem);
+        let op = head(x);
+        if ((op == 3) && (nth(1, x) == 5) && (nth(2, x) == off) && (nth(3, x) == r)) {
+            true
+        } else if ((op == 5) ||
+            (op == 6) ||
+            (op == 10) ||
+            (op == 13) ||
+            (op == 22) ||
+            (op == 28) ||
+            (((op == 1) || (op == 2) || (op == 4) || (op == 14) || (op == 38) || (op == 135)) &&
+                (!(nth(1, x) == r)))) {
+            xa_be_x64_lv_has_prior_spill_p(r, off, tail(rem), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Handle `(14 r base disp)` folds in `lv-rewrite-blk`: preserve cached spill reg across `lea; test; jcc; reload`,
+/// or fold `lea` directly into a following memory/SIB op (at distance 0 or across 1..2 independent pure/load ops).
+pub fn xa_be_x64_lv_rw_lea(ins: Val, rem: Val, o0: Val, o0_op: Val, l0: Val, out: Val, out_lives: Val, lbl_to_bid: Val, live_in_m: Val, call_arity_m: Val, ret_mask: Val) -> Val {
+    let r = nth(1, ins);
+    let base = nth(2, ins);
+    let disp = nth(3, ins);
+    let f0 = if al_truthy(&(xa_be_x64_lv_lea_dies_p(r, o0, l0))) {
+        xa_be_x64_lv_fold_lea_mem(r, base, disp, o0)
+    } else {
+        None
+    };
+    if (!f0.is_none()) {
+        vec![
+            rem,
+            xa_be_x64_lv_step(f0, l0, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+            cons(f0, tail(out)),
+            cons(l0, tail(out_lives))
+        ]
+    } else if ((r == base) &&
+        (!(r == 4)) &&
+        (!(r == 5)) &&
+        (o0_op == 13) &&
+        (nth(1, o0) == r) &&
+        ((l0 & al_wrap((1 << (r & 63)))) == 0) &&
+        pairp(tail(out)) &&
+        pairp(tail(tail(out))) &&
+        al_truthy(&({
+            let o1 = nth(1, out);
+            let o2 = nth(2, out);
+            if ((head(o1) == 5) || (head(o1) == 6)) {
+                if (head(o2) == 2) {
+                    if (nth(2, o2) == 5) {
+                        if (nth(3, o2) < -8) {
+                            if (!(nth(1, o2) == 4)) {
+                                if (!(nth(1, o2) == 5)) {
+                                    xa_be_x64_lv_has_prior_spill_p(r, nth(3, o2), rem, 6)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        let o1 = nth(1, out);
+        let o2 = nth(2, out);
+        let l2 = nth(2, out_lives);
+        let dst = nth(1, o2);
+        let tin = xa_be_x64_lv_tgt_in(nth(2, o1), lbl_to_bid, live_in_m);
+        let tf = if (tin < 0) {
+            -1
+        } else {
+            xa_be_x64_lv_pick_free_sc(
+                -1,
+                (l2 | (tin | (al_wrap((1 << (r & 63))) | al_wrap((1 << (dst & 63)))))),
+                if (numberp(nth(2, o0)) && (nth(2, o0) >= 0) && (nth(2, o0) <= 127)) {
+                    vec![10, 0, 1, 2, 6, 7, 8, 9]
+                } else {
+                    vec![10, 1, 2, 6, 7, 8, 9]
+                }
+            )
+        };
+        if (tf < 0) {
+            None
+        } else {
+            let bseq = vec![o1, vec![13, tf, nth(2, o0)], vec![14, tf, r, disp]];
+            let rev = (if (dst == r) { bseq } else { cons(vec![1, dst, r], bseq) });
+            let res = xa_be_x64_lv_prepend_rewritten(
+                rev,
+                l2,
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            );
+            vec![rem, nth(0, res), nth(1, res), nth(2, res)]
+        }
+    } else if (pairp(tail(out)) &&
+        al_truthy(&(xa_be_x64_lv_lea_dies_p(r, nth(1, out), nth(1, out_lives)))) &&
+        al_truthy(&({
+            let mw = xa_be_x64_lv_straight_rw_mask(o0);
+            (
+                (mw >= 0) &&
+                (
+                    ((mw & (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))))) == 0) &&
+                    (
+                        (!(o0_op == 3)) &&
+                        ((!(o0_op == 39)) && ((!(o0_op == 136)) && ((!(o0_op == 144)) && (!(o0_op == 142)))))
+                    )
+                )
+            )
+        }))) {
+        let f1 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(1, out));
+        if f1.is_none() {
+            None
+        } else {
+            let l1 = nth(1, out_lives);
+            let l_mid = xa_be_x64_lv_step(f1, l1, lbl_to_bid, live_in_m, call_arity_m, ret_mask);
+            vec![
+                rem,
+                xa_be_x64_lv_step(o0, l_mid, lbl_to_bid, live_in_m, call_arity_m, ret_mask),
+                cons(o0, cons(f1, tail(tail(out)))),
+                cons(l_mid, cons(l1, tail(tail(out_lives))))
+            ]
+        }
+    } else if (pairp(tail(out)) &&
+        pairp(tail(tail(out))) &&
+        al_truthy(&(xa_be_x64_lv_lea_dies_p(r, nth(2, out), nth(2, out_lives)))) &&
+        al_truthy(&({
+            let m0 = xa_be_x64_lv_straight_rw_mask(o0);
+            let m1 = xa_be_x64_lv_straight_rw_mask(nth(1, out));
+            let rb = (al_wrap((1 << (r & 63))) | al_wrap((1 << (base & 63))));
+            ((m0 >= 0) && ((m1 >= 0) && (((m0 | m1) & rb) == 0)))
+        }))) {
+        let f2 = xa_be_x64_lv_fold_lea_mem(r, base, disp, nth(2, out));
+        if f2.is_none() {
+            None
+        } else {
+            let res = xa_be_x64_lv_prepend_rewritten(
+                vec![f2, nth(1, out), o0],
+                nth(2, out_lives),
+                tail(tail(tail(out))),
+                tail(tail(tail(out_lives))),
+                lbl_to_bid,
+                live_in_m,
+                call_arity_m,
+                ret_mask
+            );
+            vec![rem, nth(0, res), nth(1, res), nth(2, res)]
+        }
+    } else {
+        None
+    }
+}
+
+/// The frame bytes `(off . width)` that `ins` stores at `[rbp + off]`, `'all` when it may write any frame slot
+/// (rbp-based indexed stores and atomics, string moves, writing rbp or letting the frame address escape), else nil.
+/// Stores through any other base register never reach the unescaped frame, as in the forward GPR slot cache.
+pub fn xa_be_x64_xs_frame_write(ins: Val) -> Val {
+    match head(ins) {
+        3 | 142 | 96 => {
+            if (nth(1, ins) == 5) {
+                cons(nth(2, ins), 8)
+            } else {
+                None
+            }
+        }
+        136 | 115 => {
+            if (nth(1, ins) == 5) {
+                cons(nth(2, ins), 4)
+            } else {
+                None
+            }
+        }
+        144 => {
+            if (nth(1, ins) == 5) {
+                cons(nth(2, ins), 2)
+            } else {
+                None
+            }
+        }
+        39 => {
+            if (nth(1, ins) == 5) {
+                cons(nth(2, ins), 1)
+            } else {
+                None
+            }
+        }
+        41 | 43 | 45 | 188 | 190 | 211 | 248 => {
+            if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
+                sym("all")
+            } else {
+                None
+            }
+        }
+        72 | 73 | 74 => {
+            if (nth(1, ins) == 5) {
+                sym("all")
+            } else {
+                None
+            }
+        }
+        54 | 55 | 243 | 244 => {
+            sym("all")
+        }
+        _ => {
+            if (al_truthy(&(xa_be_x64_sh_rbp_escape_p(ins))) ||
+                (!((xa_be_x64_rcs_def_mask(ins, None) & 32) == 0))) {
+                sym("all")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Same-block XMM fact update for an instruction kept as is: kill slot facts its frame store overlaps and every fact
+/// about the XMM register it writes, then record a frame spill `movsd [rbp + off], x` (off within `smin..-8`).
+pub fn xa_be_x64_xs_fwd_step(ins: Val, smin: Val, sm: Val, em: Val) -> Val {
+    let w = xa_be_x64_xs_frame_write(ins);
+    let sm1 = (if al_eq(w, sym("all")) { None } else { (if w.is_none() { sm } else { xa_be_x64_xs_kill_slot(sm, head(w), tail(w), None) }) });
+    let x = xa_be_x64_xs_dst(ins);
+    let sm2 = (if (x < 0) { sm1 } else { xa_be_x64_xs_kill_reg(sm1, x, None) });
+    let em2 = (if (x < 0) { em } else { xa_be_x64_xs_kill_eq(em, x, None) });
+    if ((head(ins) == 96) &&
+        (nth(1, ins) == 5) &&
+        (nth(2, ins) < 0) &&
+        (nth(2, ins) >= smin) &&
+        (!(al_truthy(&(xa_be_x64_list_longer_p(sm2, 24)))))) {
+        cons(cons(cons(nth(2, ins), nth(3, ins)), sm2), em2)
+    } else {
+        cons(sm2, em2)
+    }
+}
+
+/// Forward same-block XMM store-to-load forwarding and copy elimination over straight-line code: a reload of a frame
+/// slot whose spilled value still sits in an XMM register becomes a register copy (or vanishes), and a copy between
+/// registers already holding the same low lane vanishes. Labels, calls, jumps and returns clear every fact; frame
+/// slots are raw (non-GC) scalar spills, so no copying-GC update can reach them.
+pub fn xa_be_x64_xs_fwd(xs: Val, smin: Val, sm: Val, em: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if ((op == 0) || ((xa_be_x64_xs_class(op) == 2) && (!(op == 5)) && (!(op == 6)))) {
+            xa_be_x64_xs_fwd(r1, smin, None, None, cons(ins, acc))
+        } else if ((op == 95) && (nth(2, ins) == 5) && (nth(3, ins) < 0) && (nth(3, ins) >= smin)) {
+            let x = nth(1, ins);
+            let off = nth(3, ins);
+            let y = xa_be_x64_xs_slot_get(sm, off);
+            let sm1 = xa_be_x64_xs_kill_reg(sm, x, None);
+            let em1 = xa_be_x64_xs_kill_eq(em, x, None);
+            if (y == x) {
+                xa_be_x64_xs_fwd(r1, smin, sm, em, acc)
+            } else if (y >= 0) {
+                xa_be_x64_xs_fwd(r1, smin, cons(cons(off, x), sm1), cons(cons(x, y), em1), cons(vec![94, x, y], acc))
+            } else {
+                xa_be_x64_xs_fwd(r1, smin, (if al_truthy(&(xa_be_x64_list_longer_p(sm1, 24))) { None } else { cons(cons(off, x), sm1) }), em1, cons(ins, acc))
+            }
+        } else if (((op == 94) || (op == 152)) &&
+            ((nth(1, ins) == nth(2, ins)) || al_truthy(&(xa_be_x64_xs_eq_p(em, nth(1, ins), nth(2, ins)))))) {
+            xa_be_x64_xs_fwd(r1, smin, sm, em, acc)
+        } else if ((op == 94) || (op == 152)) {
+            let d = nth(1, ins);
+            xa_be_x64_xs_fwd(r1, smin, xa_be_x64_xs_kill_reg(sm, d, None), cons(cons(d, nth(2, ins)), xa_be_x64_xs_kill_eq(em, d, None)), cons(ins, acc))
+        } else {
+            let st = xa_be_x64_xs_fwd_step(ins, smin, sm, em);
+            xa_be_x64_xs_fwd(r1, smin, head(st), tail(st), cons(ins, acc))
+        }
+    }
+}
+
+/// Break partial-register false XMM dependencies before `cvtsi2sd d, r` and cross-register `sqrtsd`/`cvtss2sd`/
+/// `cvtsd2ss` (`d != s`) by inserting a 0-latency `pxor d, d` (op 168, flag-preserving) unless `prev` already zeroed `d`.
+// local
+fn xa_be_x64_xs_dep_break(xs: Val, prev: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let need_p = (
+            (op == 92) ||
+            (((op == 90) || ((op == 116) || (op == 117))) && (!(nth(1, ins) == nth(2, ins))))
+        );
+        if (al_truthy(&(need_p)) &&
+            (!(pairp(prev) &&
+                (head(prev) == 168) &&
+                (nth(1, prev) == nth(1, ins)) &&
+                (nth(2, prev) == nth(1, ins))))) {
+            let d = nth(1, ins);
+            xa_be_x64_xs_dep_break(tail(xs), ins, cons(ins, cons(vec![168, d, d], acc)))
+        } else {
+            xa_be_x64_xs_dep_break(tail(xs), ins, cons(ins, acc))
+        }
+    }
+}
+
+/// Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+/// follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+/// one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
+// local
+fn xa_be_x64_fcmp_br_opt(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let i0 = head(xs);
+        let r1 = tail(xs);
+        let i1 = (if pairp(r1) { head(r1) } else { None });
+        let r2 = (if pairp(r1) { tail(r1) } else { None });
+        let i2 = (if pairp(r2) { head(r2) } else { None });
+        if ((head(i0) == 5) &&
+            (nth(1, i0) == "b") &&
+            pairp(i1) &&
+            (head(i1) == 5) &&
+            (nth(1, i1) == "e") &&
+            (!(nth(2, i0) == nth(2, i1))) &&
+            pairp(i2)) {
+            let lf = nth(2, i0);
+            let lt = nth(2, i1);
+            if ((head(i2) == 7) && (nth(1, i2) == lf)) {
+                let r3 = tail(r2);
+                let fall_t = (pairp(r3) && ((head(head(r3)) == 0) && (nth(1, head(r3)) == lt)));
+                let a1 = cons(vec![5, "b", lf], cons(vec![5, "ne", lf], acc));
+                xa_be_x64_fcmp_br_opt(r3, (if al_truthy(&(fall_t)) { a1 } else { cons(vec![7, lt], a1) }))
+            } else if ((head(i2) == 0) && (nth(1, i2) == lf)) {
+                xa_be_x64_fcmp_br_opt(r2, cons(vec![5, "ae", lt], cons(vec![5, "ne", lf], acc)))
+            } else {
+                xa_be_x64_fcmp_br_opt(r1, cons(i0, acc))
+            }
+        } else {
+            xa_be_x64_fcmp_br_opt(r1, cons(i0, acc))
+        }
+    }
+}
+
+/// Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
+/// store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
+/// liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
+/// low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
+pub fn xa_be_x64_xs_peep(ir: Val, fr: Val, has_fp_get_p: Val, safe_slot_min: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let s1 = if (al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
+                (!(al_truthy(&(xa_be_x64_xs_scalar_ir_p(ir, None)))))) {
+            ir
+        } else {
+            {
+                let f = if (al_truthy(&(has_fp_get_p)) || al_truthy(&(xa_be_x64_fr_frameless_p(fr)))) {
+                    ir
+                } else {
+                    xa_be_x64_xs_fwd(ir, safe_slot_min, None, None, None)
+                };
+                xa_be_x64_xs_bwd(reverse(f), 65535, None, None)
+            }
+        };
+        xa_be_x64_xs_dep_break(xa_be_x64_fcmp_br_opt(s1, None), None, None)
     }
 }
 

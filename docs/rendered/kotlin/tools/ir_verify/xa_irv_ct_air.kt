@@ -3281,12 +3281,10 @@ fun xctEvalShift(c: XaiCfgMap, op: String, dst: String, args: List<Any?>): Any? 
             return c
         }
         k == null -> {
-            val r0 = xctData(listOf(a, cnt))
-            val r = if (op == "l.sar" && xctFx(a) != null) (r0 + (4L to true)) else r0
             return xctDef(
                 if (xctS(cnt) != null) xctViol(c, xctWhere(c) + ": secret variable shift count in " + op) else c,
                 dst,
-                r
+                xctData(listOf(a, cnt))
             )
         }
         op == "l.shl" -> {

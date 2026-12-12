@@ -370,9 +370,9 @@ build/alien-lean --self-test
   - Static monomorphization resolves trait dispatch into direct calls to concrete `impl` functions, so Lean 4 verifies each concrete instance with zero runtime dictionaries or vtables.
   - Explicit `(dyn Trait)` extracts as a closed-world variant `inductive` with total dispatchers.
 - Safe stdlib helpers:
-  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1796) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1837) with key-safety and NaN guards.
-  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1882) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465) ADT-tag guard.
-  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1739).
+  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1755) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1796) with key-safety and NaN guards.
+  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1841) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465) ADT-tag guard.
+  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1698).
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** (`103` vs `524` LOC) and **53x fewer hypotheses** (`1` vs `53`, `0` vs `968` hazards) than C11 across 7 universal theorems.
@@ -391,7 +391,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`).
-     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2414) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2398) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
+     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2373) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2357) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
    - **Byte strings**:
@@ -404,7 +404,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - ADT runtime guards (`aIsDataTag`) match the compiled tag-range check (independent of payload length), leaving forged integer-tagged vectors to `aIsUnmodelledTag`.
 3. **Explicit interpretations for unmodelled operations (`AValModel`)**:
    - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465)** from an arbitrary `AValModel` instance.
-   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1932) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L1944) are fields of the same instance.
+   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1891) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L1903) are fields of the same instance.
    - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1467)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465)) so no unsound integer identity can be proved.
    - **Zero `opaque` / `axiom` / bypass tokens**:
      - The extractor emits no `opaque`, `axiom`, or default instance; definitions reaching unmodelled ops take `[AValModel]` so every theorem holds across all interpretations.
@@ -419,9 +419,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **Packed float ops**: [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10), and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10) fail closed as `"forbidden impure form"`.
-     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1755) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1385).
+     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1714) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1385).
    - **Unmodelled safe stdlib helpers**: [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) fail closed as `"disallowed or unmodeled op"`.
-     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1796), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1882), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1739).
+     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1755), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1841), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1698).
    - **Concurrency & impure callbacks**: `future` / `(future T)` / `force`, typed actor handles `(pid M)`, and concrete impure `(fn (...) R !cap)` function types are syntax-validated then rejected fail-closed.
      - A pure instantiation of an effect-polymorphic annotation does not make an indirect `(f x)` call through a function parameter extractable.
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).
@@ -490,7 +490,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **214** Lean 4 proof files prove **10,388 public / 13,219 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **214** Lean 4 proof files prove **10,377 public / 13,199 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -513,7 +513,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
   - **Files:** 1
   - **Public Theorems:** 101
-  - **Total Theorems:** 110
+  - **Total Theorems:** 101
   - **Make Target / Notes:** Shared `alien-lean` prelude imported by extracted crypto, DB, AlienFS, and privacy proof modules
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
@@ -658,14 +658,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
   - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`, `AdspPhase2`, `AdspPhase3`)
   - **Files:** 5
-  - **Public Theorems:** 248
-  - **Total Theorems:** 248
+  - **Public Theorems:** 237
+  - **Total Theorems:** 237
   - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems), [Extended Architecture Design](ALIEN-AUDIO-DSP-PHASE2-DESIGN.md), and [Neural, Opus & Plugin Architecture Design](ALIEN-AUDIO-DSP-PHASE3-DESIGN.md)):
     - `AdspCertificates.lean` (**151** Init-only theorems) is generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and six certified DSP kernels (`adsp_w1_gain_mix`, `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, `adsp_w6_comp_lim`), with `AdspContract.txt` freezing the 133 shared-model theorems.
     - `AdspHelpers.lean` (**16** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) with byte-exact freshness checks.
     - `AdspWave345.lean` (**27** Init-only theorems, frozen by `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4 transposed FDL/H bounds, 48 kHz 3-band polyphase DCT `ext[1+sh]` alignment, Freeverb cursor wrap bounds, operational SPSC FIFO u32-wrapping push/pop trace invariants and power-of-two bitmask equivalence, operational full-duplex callback frame conservation and bounded xrun drain loop termination, and W9 AEC rotating tail-partition projection + bounded double-talk/divergence counter transitions.
     - `AdspPhase2.lean` (**23** Init-only theorems, frozen by `AdspPhase2Contract.txt`) proves `SFor` interchange iteration conservation and disjoint strided `KState` indexing, x86-64 XMM local bounds (`xmm4..13`), 16-byte stack frame alignment (`<= 4096`), CPUID/XCR0 ISA gate soundness, and canonical `MXCSR = 0x1F80`, RNN-VAD 480-pt mixed-radix FFT (`2*16*3*5`) / 201-entry Tansig LUT clamp / 4-wide Dense & GRU tile bounds / 8-frame cepstral ring & silence-reset transitions, Binaural HRTF `M*P*528` atlas bounds, phase-vocoder `fftshift` involution, 4-hop reversible `0..1024` unity handoff trace invariant, deterministic ROI peak tie-breaking, and 3-band LR4 multiband compressor 32-frame latency equality.
-    - `AdspPhase3.lean` (**31** Init-only theorems, frozen by `AdspPhase3Contract.txt`) proves 4x `int8` `KConst` packing/unpacking and exact IEEE-754 binary32 dyadic representability of `w * 2^-8`, 480-pt `4*4*2*3*5` complex + 960-pt real FFT bounds, 22-band ERB accumulation and 12 packed neural tensor slices, RFC 6716 Opus TOC packet/duration ceilings, range-coder renorm termination and `libopus`-matched write/`ec_enc_done` safety, 22 CELT `eBands` bounds, RFC 7845 Ogg page/continuation/granule `-1` safety, Win64 stack frame disjointness (`< 4096` guard page) and exact `120 B`/`130 B` prologue & unwind slot bounds, CLAP/AUv3 chunk partitioning, `ADSP_OK`-conditioned `pending_note_off_mask` drain, 64-slot dirty mask decoupling and overflow-free timestamp clamping, wavetable/granular index wrap, inductive ZDF ladder `[-4, 4]` state box and `F'(u) >= 1`, 31-tap Kaiser half-band FIR symmetry/unity/`15`-frame latency/DC pole, shimmer Hann convex + `|fb_out| <= 0.92` bounds, MIDI 2.0 piecewise normalization, translation-stamped MPE generation-steal stale-release safety, plus 4-phase AVX2/NEON xcorr bounds, A64 Mach-O `LC_BUILD_VERSION` minos encoding, and dual-slot hot-swap crossfade conservation.
+    - `AdspPhase3.lean` (**20** Init-only theorems, frozen by `AdspPhase3Contract.txt`) proves 4x `int8` `KConst` packing/unpacking and exact IEEE-754 binary32 dyadic representability of `w * 2^-8`, 480-pt `4*4*2*3*5` complex + 960-pt real FFT bounds, 22-band ERB accumulation and 12 packed neural tensor slices, RFC 6716 Opus TOC packet/duration ceilings, range-coder renorm termination and `libopus`-matched write/`ec_enc_done` safety, 22 CELT `eBands` bounds, RFC 7845 Ogg page/continuation/granule `-1` safety, Win64 stack frame disjointness (`< 4096` guard page) and exact `120 B`/`130 B` prologue & unwind slot bounds, CLAP/AUv3 chunk partitioning, `ADSP_OK`-conditioned `pending_note_off_mask` drain, 64-slot dirty mask decoupling and overflow-free timestamp clamping, wavetable/granular index wrap, inductive ZDF ladder `[-4, 4]` state box and `F'(u) >= 1`, 31-tap Kaiser half-band FIR symmetry/unity/`15`-frame latency/DC pole, shimmer Hann convex + `|fb_out| <= 0.92` bounds, MIDI 2.0 piecewise normalization, and translation-stamped MPE generation-steal stale-release safety.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
@@ -713,8 +713,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **214**
-  - **Public Theorems:** **10,388**
-  - **Total Theorems:** **13,219**
+  - **Public Theorems:** **10,377**
+  - **Total Theorems:** **13,199**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -726,7 +726,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from `verify_sec.aln` (81) and `verify_sec_v18.aln` (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,669/1,669** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, and **24/24** unified verification gates).
+- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from `verify_sec.aln` (81) and `verify_sec_v18.aln` (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,629/1,629** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, and **24/24** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**475 public / 504 total** Init-only theorems including 29 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---

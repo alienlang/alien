@@ -2663,15 +2663,15 @@ func xaTrdynCtyName(t0 any) any {
 	}
 }
 
-// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
-// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
+// `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 func xaTrdynCtyFind(stk any, n any) any {
 	if ((stk == nil) || (n > 256)) {
 		return nil
 	} else if (!(xaTrdynCtyName(alHead(stk)) == nil)) {
 		return xaTrdynCtyName(alHead(stk))
 	} else if (pairp(alHead(stk)) &&
-		alTruthy(xaStrIn(alHead(alHead(stk)), "or", "ja")) &&
+		alEqual(alHead(alHead(stk)), "or") &&
 		pairp(alTail(alHead(stk))) &&
 		pairp(nth(1, alHead(stk)))) {
 		return xaTrdynCtyFind(xaAppendFast(nth(1, alHead(stk)), alTail(stk)), (n + 1))
@@ -2711,17 +2711,6 @@ func xaTrdynBiOpaque(hn any, argVals any, state any, dyn any) any {
 		"hash",
 		"vec->list",
 		"vec-slice",
-		"vec-sub",
-		"vec-append",
-		"vec-take",
-		"vec-drop",
-		"vec-tail",
-		"vec-copy",
-		"vec-concat",
-		"pvec-ref",
-		"pvec-get",
-		"pvec-get-or",
-		"pvec-len",
 		"slice",
 		"sub",
 		"car",
@@ -2749,23 +2738,6 @@ func xaTrdynBiOpaque(hn any, argVals any, state any, dyn any) any {
 		"vec-get-or",
 	)) {
 		return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 2)
-	} else if alTruthy(xaStrIn(hn, "vec-push", "pvec-push", "pvec-set")) {
-		return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 1)
-	} else if alEqual(hn, "pmap-vec") {
-		if (pairp(argVals) && pairp(alTail(argVals))) {
-			return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1, argVals), alHead(dyn)), state)
-		} else {
-			return true
-		}
-	} else if alEqual(hn, "pfold") {
-		if (pairp(argVals) &&
-			pairp(alTail(argVals)) &&
-			pairp(alTail(alTail(argVals))) &&
-			pairp(alTail(alTail(alTail(argVals))))) {
-			return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(3, argVals), alHead(dyn)), state)
-		} else {
-			return true
-		}
 	} else if alEqual(hn, "map") {
 		return xaTrdynOpaqueKeys(hn, argVals, state, dyn)
 	} else {
@@ -2778,7 +2750,7 @@ func xaTrdynOpaqueArgs(hn any, vals any, state any, dyn any, i any, lim any) any
 	if ((pairp(vals) == nil) || (i >= lim)) {
 		return true
 	} else {
-		_c := xaTrdynOpaqueChk(hn, xaGtypDerefRaw(alHead(vals), alHead(dyn)), state)
+		_c := xaTrdynOpaqueChk(hn, xaGtypDeref(alHead(vals), alHead(dyn)), state)
 		return xaTrdynOpaqueArgs(hn, alTail(vals), state, dyn, (i + 1), lim)
 	}
 }
@@ -2788,7 +2760,7 @@ func xaTrdynOpaqueKeys(hn any, vals any, state any, dyn any) any {
 	if (pairp(vals) == nil) {
 		return true
 	} else {
-		_c := xaTrdynOpaqueChk(hn, xaGtypDerefRaw(alHead(vals), alHead(dyn)), state)
+		_c := xaTrdynOpaqueChk(hn, xaGtypDeref(alHead(vals), alHead(dyn)), state)
 		return xaTrdynOpaqueKeys(
 			hn,
 			func() any { if pairp(alTail(vals)) { return alTail(alTail(vals)) }; return nil }(),

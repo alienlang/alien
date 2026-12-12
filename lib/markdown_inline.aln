@@ -326,48 +326,50 @@
                     -1
                     (fx+ q k))))))))))
 
-  ;; Skips 4-byte plain ASCII runs in flat-inline-ok?, returning the first index with a special byte or <4-byte tail.
-  (def- flat-inline-skip4 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (and (fx<= (fx+ i 4) n)
-             (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
-                        (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0))
-      (flat-inline-skip4 s (fx+ i 4) n lut)
-      i))
+  ;; Bounded window check over [i, lim) for flat-inline-ok4, advancing past escapes, single-backtick spans, and */**
+  ;; while enforcing the 500,000-delimiter cap (bailing out to scan-inline-toks when exceeded).
+  (def- flat-inline-ok-win ((s str) (i i64) (lim i64) (n i64) (lut str) (seen-lt bool) (dcnt i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= i lim) (flat-inline-ok4 s i n lut seen-lt dcnt))
+      (t
+       (let ((v (byte lut (byte s i))))
+         (cond
+           ((fx= v 0) (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt))
+           ((fx= v 1) nil)
+           ((fx= v 2)
+            (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 96))
+              nil
+              (let ((q (if (fx< (fx+ i 1) n) (bytes-find-byte-in s (fx+ i 1) n 96) -1)))
+                (cond
+                  ((fx< q 0) (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt))
+                  ((or (not (fx= (count-byte-run s q n 96) 1))
+                       (fx>= (bytes-find-byte-in s (fx+ i 1) q 10) 0))
+                   nil)
+                  (t (flat-inline-ok4 s (fx+ q 1) n lut seen-lt dcnt))))))
+           ((fx= v 3)
+            (if (or seen-lt (fx> (fx+ dcnt 2) 500000))
+              nil
+              (let ((nxt (verify-flat-star-pair s i n lut)))
+                (if (fx< nxt 0) nil (flat-inline-ok4 s nxt n lut nil (fx+ dcnt 2))))))
+           ((fx= v 4)
+            (if (and (fx< (fx+ i 1) n) (ascii-punct-p (byte s (fx+ i 1))))
+              (flat-inline-ok4 s (fx+ i 2) n lut seen-lt dcnt)
+              (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt)))
+           (t (flat-inline-ok-win s (fx+ i 1) lim n lut t dcnt)))))))
 
-  ;; Self-tail-recursive flat-inline eligibility scanner: skips 4-byte plain runs, verifies single-backtick spans,
-  ;; clean */** pairs (<= 500k delimiters), escapes, and '<' in O(1) stack on Wasm32.
-  (def- flat-inline-ok-loop ((s str) (i i64) (n i64) (lut str) (seen-lt bool) (dcnt i64) (skip4 bool)) -> bool
-    (let ((p (if skip4 (flat-inline-skip4 s i n lut) i)))
-      (if (fx>= p n)
-        t
-        (let ((v (byte lut (byte s p))))
-          (cond
-            ((fx= v 0) (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil))
-            ((fx= v 1) nil)
-            ((fx= v 2)
-             (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 96))
-               nil
-               (let ((q (if (fx< (fx+ p 1) n) (bytes-find-byte-in s (fx+ p 1) n 96) -1)))
-                 (cond
-                   ((fx< q 0) (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil))
-                   ((or (not (fx= (count-byte-run s q n 96) 1))
-                        (fx>= (bytes-find-byte-in s (fx+ p 1) q 10) 0))
-                    nil)
-                   (t (flat-inline-ok-loop s (fx+ q 1) n lut seen-lt dcnt t))))))
-            ((fx= v 3)
-             (if (or seen-lt (fx> (fx+ dcnt 2) 500000))
-               nil
-               (let ((nxt (verify-flat-star-pair s p n lut)))
-                 (if (fx< nxt 0) nil (flat-inline-ok-loop s nxt n lut nil (fx+ dcnt 2) t)))))
-            ((fx= v 4)
-             (if (and (fx< (fx+ p 1) n) (ascii-punct-p (byte s (fx+ p 1))))
-               (flat-inline-ok-loop s (fx+ p 2) n lut seen-lt dcnt t)
-               (flat-inline-ok-loop s (fx+ p 1) n lut seen-lt dcnt nil)))
-            (t (flat-inline-ok-loop s (fx+ p 1) n lut t dcnt nil)))))))
+  ;; 4-byte unrolled LUT scan checking whether s[i..n) supports zero-alloc flat HTML streaming.
+  (def- flat-inline-ok4 ((s str) (i i64) (n i64) (lut str) (seen-lt bool) (dcnt i64)) -> bool
+    (if (fx<= (fx+ i 4) n)
+      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
+        (flat-inline-ok4 s (fx+ i 4) n lut seen-lt dcnt)
+        (flat-inline-ok-win s i (fx+ i 4) n lut seen-lt dcnt))
+      (flat-inline-ok-win s i n n lut seen-lt dcnt)))
 
   ;; True when s[i..n) has only plain text, single backticks, escapes, entities, '<', and <= 250k clean */** pairs.
   (def- flat-inline-ok? ((s str) (i i64) (n i64)) -> bool
-    (flat-inline-ok-loop s i n (flat-check-lut) nil 0 t))
+    (flat-inline-ok4 s i n (flat-check-lut) nil 0))
 
   ;; True when s[i..n) contains any inline syntax byte other than LF (10), using 4-byte LUT skipping.
   (def- has-inline-syntax-p ((s str) (i i64) (n i64)) -> bool

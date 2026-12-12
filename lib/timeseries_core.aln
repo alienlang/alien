@@ -89,25 +89,24 @@
   ;; seed-mean's recurrence for the four windows starting at s, s + w, s + 2w and s + 3w in lockstep: independent
   ;; chains (anchored at each window's first sample, count c = k + 1 as an exact f64), so their divisions overlap.
   ;; Stores the four seeds in lanes s, s + w, s + 2w and s + 3w of out and continues with the next blocks.
-  ;; Computes 4 block seed means simultaneously and writes them to out[s + {0,w,2w,3w}], returning updated out (non-mutual).
-  (def- seed4-vec ((xs f64-vec) (out !f64-vec) (s i64) (w i64) (k i64) (c f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
-                   (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> !f64-vec
+  (def- seed4 ((xs f64-vec) (out !f64-vec) (s i64) (w i64) (nb i64) (k i64) (c f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+               (m0 f64) (m1 f64) (m2 f64) (m3 f64)) -> !f64-vec
     (if (fx>= k w)
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out s m0) (fx+ s w) m1) (fx+ s (fx* 2 w)) m2)
-                   (fx+ s (fx* 3 w)) m3)
+      (seeds xs (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out s m0) (fx+ s w) m1) (fx+ s (fx* 2 w)) m2)
+                  (fx+ s (fx* 3 w)) m3) w nb (fx+ (fx/ s w) 4))
       (let* ((i (fx+ s k)) (d0 (f64- (f64- (f64-vec-ref xs i) a0) m0)) (d1 (f64- (f64- (f64-vec-ref xs (fx+ i w)) a1) m1))
              (d2 (f64- (f64- (f64-vec-ref xs (fx+ i (fx* 2 w))) a2) m2)) (d3 (f64- (f64- (f64-vec-ref xs (fx+ i (fx* 3 w))) a3) m3)))
-        (seed4-vec xs out s w (fx+ k 1) (f64+ c 1.0) a0 a1 a2 a3 (f64+ m0 (f64/ d0 c)) (f64+ m1 (f64/ d1 c))
+        (seed4 xs out s w nb (fx+ k 1) (f64+ c 1.0) a0 a1 a2 a3 (f64+ m0 (f64/ d0 c)) (f64+ m1 (f64/ d1 c))
           (f64+ m2 (f64/ d2 c)) (f64+ m3 (f64/ d3 c))))))
 
-  ;; Stores the seed-mean of every block window [bw, bw + w), b in [b, nb), in lane bw of out (self-tail-recursive).
+  ;; Stores the seed-mean of every block window [bw, bw + w), b in [b, nb), in lane bw of out, four blocks at a time.
   (def- seeds ((xs f64-vec) (out !f64-vec) (w i64) (nb i64) (b i64)) -> !f64-vec
     (cond
       ((fx>= b nb) out)
       ((fx<= (fx+ b 4) nb)
        (let ((s (fx* b w)))
-         (seeds xs (seed4-vec xs out s w 1 2.0 (f64-vec-ref xs s) (f64-vec-ref xs (fx+ s w)) (f64-vec-ref xs (fx+ s (fx* 2 w)))
-                     (f64-vec-ref xs (fx+ s (fx* 3 w))) 0.0 0.0 0.0 0.0) w nb (fx+ b 4))))
+         (seed4 xs out s w nb 1 2.0 (f64-vec-ref xs s) (f64-vec-ref xs (fx+ s w)) (f64-vec-ref xs (fx+ s (fx* 2 w)))
+           (f64-vec-ref xs (fx+ s (fx* 3 w))) 0.0 0.0 0.0 0.0)))
       (t (let ((s (fx* b w))) (seeds xs (f64-vec-set out s (seed-mean xs s w 1 (f64-vec-ref xs s) 0.0)) w nb (fx+ b 1))))))
 
   ;; Emits complete means with a linear slide and a fresh local anchor every block: lane i of out holds the seeded
@@ -253,7 +252,13 @@
              (f64/ (f64sqrt (f64/ tot denom)) sw)))))))
 
   ;; Prepares the next full left block using per-suffix power-of-two scaled Welford moments.
-  ;; Slides across blocks merging per-suffix and per-prefix scaled moments via Chan's formula (self-tail-recursive).
+  (def- std-block-scaled ((xs f64-vec) (base i64) (w i64) (ddof i64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
+    (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
+           (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
+      (std-range-scaled xs base end base w ddof a b 1.0 0.0 0.0
+        (suffix-moments-scaled xs base end last a 1.0 0.0 0.0 suffix) out)))
+
+  ;; Slides across one block merging per-suffix and per-prefix scaled moments via Chan's formula in linear time.
   (def- std-range-scaled ((xs f64-vec) (base i64) (end i64) (i i64) (w i64) (ddof i64) (a f64) (b f64)
                           (rsc f64) (rmu f64) (rm2 f64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
     (let* ((r (fx- i base)) (j (fx* 3 r))
@@ -262,21 +267,10 @@
            (next (fx+ i 1)) ((dst !f64-vec) (f64-vec-set out i v)))
       (cond
         ((fx= next (f64-vec-len dst)) dst)
-        ((fx= next end)
-         (let* ((end2 (fx+ end w)) (last2 (fx- end2 1)) (a2 (f64-vec-ref xs last2))
-                (b2 (if (fx< end2 (f64-vec-len xs)) (f64-vec-ref xs end2) 0.0)))
-           (std-range-scaled xs end end2 end w ddof a2 b2 1.0 0.0 0.0
-             (suffix-moments-scaled xs end end2 last2 a2 1.0 0.0 0.0 suffix) dst)))
+        ((fx= next end) (std-block-scaled xs end w ddof suffix dst))
         ((fx= r 0) (std-range-scaled xs base end next w ddof a b 1.0 0.0 0.0 suffix dst))
         (t (bind ((sc2 f64) (mu2 f64) (s f64)) (scaled-step (f64-vec-ref xs (fx+ end r)) b rsc rmu rm2 (f64 (fx+ r 1)))
              (std-range-scaled xs base end next w ddof a b sc2 mu2 s suffix dst))))))
-
-  ;; Seeds the first block [base, base + w) and enters self-tail-recursive std-range-scaled.
-  (def- std-block-scaled ((xs f64-vec) (base i64) (w i64) (ddof i64) (suffix !f64-vec) (out !f64-vec)) -> f64-vec
-    (let* ((end (fx+ base w)) (last (fx- end 1)) (a (f64-vec-ref xs last))
-           (b (if (fx< end (f64-vec-len xs)) (f64-vec-ref xs end) 0.0)))
-      (std-range-scaled xs base end base w ddof a b 1.0 0.0 0.0
-        (suffix-moments-scaled xs base end last a 1.0 0.0 0.0 suffix) out)))
 
   ;; Recomputes rolling standard deviations with per-window scaled Chan moments when any unscaled window overflows
   ;; or underflows below 2^-480 on non-constant data.

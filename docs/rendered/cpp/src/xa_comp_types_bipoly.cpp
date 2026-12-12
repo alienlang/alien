@@ -5563,16 +5563,14 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
-/// claim (`xa-gtyp-eff-claim-p`), owing one (`xa-gtyp-eff-claim-neg-p`), or under `--strict-types` carrying a typed
-/// `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`) is kept. A missing key yields `nil`, through which no callback
-/// or `send` can forge the protocol, so typed-map lookups stay usable while preserving effect and actor contracts.
+/// claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+/// which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+/// unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
 [[nodiscard]] AlVal xa_gtyp_get_claim_val(auto vt, auto subst) {
   const auto r = xa_gtyp_resolve_eval(vt, subst, nullptr);
   if ((!al_is_null(r)) &&
     (al_truthy(xa_gtyp_eff_claim_p(al_list(r), subst, int64_t{0})) ||
-      al_truthy(xa_gtyp_eff_claim_neg_p(r, subst)) ||
-      (al_truthy(xa_gtyp_subst_strict_p(subst)) &&
-        al_truthy(xa_gtyp_type_has_typed_pid_p(r, subst))))) {
+      al_truthy(xa_gtyp_eff_claim_neg_p(r, subst)))) {
     return r;
   } else {
     return nullptr;

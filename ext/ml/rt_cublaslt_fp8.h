@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 /* CUDA 12/13 cuBLASLt FP8 ABI constants (verified against CUDA 12.8 & 13.3 headers). */
 #define RT_FP8_CUDA_R_8F_E4M3 ((cudaDataType_t)28)
@@ -54,8 +53,7 @@ enum {
 #define RT_FP8_LT_MAX_STREAMS     32
 #define RT_FP8_LT_MAX_EXT_GRAPHS  16
 #define RT_FP8_LT_GRAPH_RESERVES  4
-#define RT_FP8_LT_HEURISTIC_MAX   32
-#define RT_FP8_LT_TUNE_BUDGET_NS  UINT64_C(500000000)
+#define RT_FP8_LT_HEURISTIC_MAX   8
 #define RT_FP8_LT_OUTER_VEC_VER   120900u
 
 /* =========================================================================
@@ -2112,7 +2110,7 @@ typedef struct {
     RtLtLayout la, lb, lc, ld;
     RtLtAlgo algo, no_ws_algo;
     size_t ws_bytes;
-    bool valid, has_no_ws, tuned;
+    bool valid, has_no_ws;
 } RtFp8CacheEntry;
 
 typedef struct RtFp8ScratchNode {
@@ -2152,8 +2150,6 @@ typedef struct {
     CUresult (*fn_memset_d32_async)(CUdeviceptr, unsigned int, size_t, CUstream);
     RtLtPreference fp8_pref;
     RtLtPreference fp8_no_ws_pref;
-    CUevent ev_start;
-    CUevent ev_stop;
     RtFp8StreamSlot streams[RT_FP8_LT_MAX_STREAMS];
     int n_streams;
     CUdeviceptr graph_ws[RT_MAX_CGRAPHS];
@@ -2339,8 +2335,6 @@ static inline void rt_fp8_lt_engine_free(RtState *st, RtFp8LtEngine *eng) {
     }
     rt_fp8_free_scratch_list(st, eng->plan_scratch);
     rt_fp8_free_scratch_list(st, eng->retired_scratch);
-    if (eng->ev_start && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_start);
-    if (eng->ev_stop && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(eng->ev_stop);
     if (eng->aux_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(eng->aux_mod);
     memset(eng, 0, sizeof(*eng));
 }
@@ -2437,11 +2431,6 @@ static inline bool rt_fp8_lt_engine_init(RtState *st, RtFp8LtEngine *eng, char *
         if (errbuf && errsz) snprintf(errbuf, errsz, "rt_fp8_lt_engine_init: missing auxiliary PTX kernel entry");
         rt_fp8_lt_engine_free(st, eng);
         return false;
-    }
-
-    if (eng->has_hw_fp8 && !st->cu.is_mock && st->cu.cuEventCreate && st->cu.cuEventElapsedTime) {
-        (void)st->cu.cuEventCreate(&eng->ev_start, 0);
-        (void)st->cu.cuEventCreate(&eng->ev_stop, 0);
     }
 
     eng->initialized = true;
@@ -2992,202 +2981,9 @@ static inline bool rt_fp8_launch_swiglu_bf16(RtState *st, RtFp8LtEngine *eng, CU
     return true;
 }
 
-static inline uint64_t rt_fp8_now_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
-}
-
-/* Empirically autotunes up to RT_FP8_LT_HEURISTIC_MAX cuBLASLt FP8 candidates into a temporary scratch
- * output buffer (leaving caller's C/D untouched) once per cached shape on hardware FP8 GPUs outside capture.
- * Skipped under SET_DETERMINISTIC 1 so heuristic #0 stays bitwise reproducible across runs. */
-static inline void rt_fp8_tune_entry(RtState *st, RtFp8LtEngine *eng, CUstream stream, RtFp8StreamSlot *slot,
-                                     RtFp8CacheEntry *hit, CUdeviceptr lt_a_ptr, CUdeviceptr lt_b_ptr, float alpha) {
-    if (st->deterministic) return;
-    hit->tuned = true;
-    if (!eng->has_hw_fp8 || st->cu.is_mock || hit->key.has_amax_d || !eng->ev_start || !eng->ev_stop ||
-        !st->cu.cuEventRecord || !st->cu.cuEventSynchronize || !st->cu.cuEventElapsedTime)
-        return;
-    const char *dis = getenv("ALIEN_ML_FP8_LT_AUTOTUNE");
-    if (dis && dis[0] == '0' && dis[1] == '\0') return;
-    double flops = 2.0 * (double)hit->key.m * (double)hit->key.n * (double)hit->key.k;
-    if (flops < 2.5e8) return;
-    struct RtCublasLt *lt = st->cublaslt;
-    RtLtHeuristic hs[RT_FP8_LT_HEURISTIC_MAX];
-    int cnt = 0;
-    if (lt->heuristic(lt->handle, hit->op, hit->la, hit->lb, hit->lc, hit->ld,
-                      eng->fp8_pref, RT_FP8_LT_HEURISTIC_MAX, hs, &cnt) != CUBLAS_STATUS_SUCCESS || cnt <= 1)
-        return;
-    size_t d_eb = (hit->key.d_cu_dt == (int)CUDA_R_32F) ? 4u :
-                  ((hit->key.d_cu_dt == (int)CUDA_R_16BF || hit->key.d_cu_dt == (int)CUDA_R_16F) ? 2u : 1u);
-    size_t tune_bytes = (size_t)hit->key.m * (size_t)hit->key.n * d_eb;
-    if (tune_bytes == 0 || tune_bytes > ((size_t)512 * 1024 * 1024)) return;
-    CUdeviceptr tune_d = 0;
-    if (st->cu.cuMemAlloc_v2(&tune_d, tune_bytes) != CUDA_SUCCESS || !tune_d) return;
-    float zero_beta = 0.0f;
-    const void *c_arg = (hit->key.c_cu_dt == hit->key.d_cu_dt) ? (const void *)(uintptr_t)tune_d : NULL;
-    void *eager_ws = slot ? (void *)(uintptr_t)slot->workspace : NULL;
-    int first_i = -1;
-    for (int i = 0; i < cnt; ++i) {
-        if (hs[i].state == CUBLAS_STATUS_SUCCESS && hs[i].workspace_size <= RT_FP8_LT_WORKSPACE_BYTES &&
-            (!hs[i].workspace_size || eager_ws)) {
-            first_i = i;
-            break;
-        }
-    }
-    if (first_i >= 0) {
-        /* Hybrid accuracy/TDP sweep:
-         *  - <= 5e11 FLOPs (e.g. 4096^3): light 3-rep pre-warm + fast 1-probe screen + median of 3 batched
-         *    timings (16 reps -> ~2 ms total, zero jitter & zero TDP droop).
-         *  - > 5e11 FLOPs (8192^3 / 8192x28672): ultra-lean 1 warmup + 1 timed launch per candidate (~4-12 ms
-         *    total) so high-power Blackwell GPUs stay cool while picking faster persistent kernels. */
-        uint64_t deadline = rt_fp8_now_ns() + RT_FP8_LT_TUNE_BUDGET_NS;
-        int best_i = first_i;
-        float best_ms = 1e30f;
-        if (flops <= 5.0e11) {
-            void *ws0 = hs[first_i].workspace_size ? eager_ws : NULL;
-            for (int pw = 0; pw < 3; ++pw) {
-                (void)lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                 (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                 (void *)(uintptr_t)tune_d, hit->ld, &hs[first_i].algo, ws0,
-                                 hs[first_i].workspace_size, stream);
-            }
-            (void)st->cu.cuStreamSynchronize(stream);
-            const int probe_rep = 6;
-            const int n_rep = 16;
-            for (int i = first_i; i < cnt; ++i) {
-                if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > RT_FP8_LT_WORKSPACE_BYTES) continue;
-                if (hs[i].workspace_size && !eager_ws) continue;
-                if (i > first_i && rt_fp8_now_ns() > deadline) break;
-                void *ws = hs[i].workspace_size ? eager_ws : NULL;
-                if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                               (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                               stream) != CUBLAS_STATUS_SUCCESS)
-                    continue;
-                if (best_ms < 1e20f) {
-                    float p_ms = 0.0f;
-                    bool ok_p = (st->cu.cuEventRecord(eng->ev_start, stream) == CUDA_SUCCESS);
-                    for (int rr = 0; ok_p && rr < probe_rep; ++rr) {
-                        if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                       (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                                       stream) != CUBLAS_STATUS_SUCCESS)
-                            ok_p = false;
-                    }
-                    if (!ok_p || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                        st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                        st->cu.cuEventElapsedTime(&p_ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS)
-                        continue;
-                    if ((p_ms / (float)probe_rep) > best_ms * 1.20f) continue;
-                }
-                float ms_s[3];
-                bool ok_c = true;
-                for (int s = 0; ok_c && s < 3; ++s) {
-                    if (st->cu.cuEventRecord(eng->ev_start, stream) != CUDA_SUCCESS) { ok_c = false; break; }
-                    for (int rr = 0; rr < n_rep; ++rr) {
-                        if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                       (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                       (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                                       stream) != CUBLAS_STATUS_SUCCESS) {
-                            ok_c = false; break;
-                        }
-                    }
-                    if (!ok_c || st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                        st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                        st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS) {
-                        ok_c = false; break;
-                    }
-                    ms_s[s] /= (float)n_rep;
-                }
-                if (!ok_c) continue;
-                if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
-                if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = i; }
-            }
-        } else {
-            /* Two-pass low-TDP sweep for > 5e11 FLOPs:
-             *  Pass 1: 1 warmup + 1 timed screen across candidates, tracking the top-4 finalists.
-             *  Pass 2: head-to-head median-of-3 on only the top-4 finalists in matched thermal state
-             *          (eliminates single-sample clock-blip mispicks with < 5 ms extra GPU time). */
-            int top_i[4] = {first_i, -1, -1, -1};
-            float top_ms[4] = {1e30f, 1e30f, 1e30f, 1e30f};
-            int n_top = 0;
-            for (int i = first_i; i < cnt; ++i) {
-                if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > RT_FP8_LT_WORKSPACE_BYTES) continue;
-                if (hs[i].workspace_size && !eager_ws) continue;
-                if (i > first_i && rt_fp8_now_ns() > deadline) break;
-                void *ws = hs[i].workspace_size ? eager_ws : NULL;
-                if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                               (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                               stream) != CUBLAS_STATUS_SUCCESS)
-                    continue;
-                float ms = 0.0f;
-                if (st->cu.cuEventRecord(eng->ev_start, stream) != CUDA_SUCCESS ||
-                    lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                               (void *)(uintptr_t)tune_d, hit->ld, &hs[i].algo, ws, hs[i].workspace_size,
-                               stream) != CUBLAS_STATUS_SUCCESS ||
-                    st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                    st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                    st->cu.cuEventElapsedTime(&ms, eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
-                    ms <= 0.0f)
-                    continue;
-                if (n_top < 4 || ms < top_ms[n_top - 1]) {
-                    int pos = n_top < 4 ? n_top++ : 3;
-                    while (pos > 0 && ms < top_ms[pos - 1]) {
-                        top_ms[pos] = top_ms[pos - 1];
-                        top_i[pos] = top_i[pos - 1];
-                        --pos;
-                    }
-                    top_ms[pos] = ms;
-                    top_i[pos] = i;
-                }
-            }
-            for (int k = 0; k < n_top; ++k) {
-                int ci = top_i[k];
-                if (ci < 0) continue;
-                void *ws = hs[ci].workspace_size ? eager_ws : NULL;
-                if (lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                               (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                               (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
-                               stream) != CUBLAS_STATUS_SUCCESS)
-                    continue;
-                float ms_s[3];
-                bool ok_c = true;
-                for (int s = 0; ok_c && s < 3; ++s) {
-                    if (st->cu.cuEventRecord(eng->ev_start, stream) != CUDA_SUCCESS ||
-                        lt->matmul(lt->handle, hit->op, &alpha, (const void *)(uintptr_t)lt_a_ptr, hit->la,
-                                   (const void *)(uintptr_t)lt_b_ptr, hit->lb, &zero_beta, c_arg, hit->lc,
-                                   (void *)(uintptr_t)tune_d, hit->ld, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                   stream) != CUBLAS_STATUS_SUCCESS ||
-                        st->cu.cuEventRecord(eng->ev_stop, stream) != CUDA_SUCCESS ||
-                        st->cu.cuEventSynchronize(eng->ev_stop) != CUDA_SUCCESS ||
-                        st->cu.cuEventElapsedTime(&ms_s[s], eng->ev_start, eng->ev_stop) != CUDA_SUCCESS ||
-                        ms_s[s] <= 0.0f)
-                        ok_c = false;
-                }
-                if (!ok_c) continue;
-                if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
-                if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                if (ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
-            }
-        }
-        if (best_i >= 0) {
-            hit->algo = hs[best_i].algo;
-            hit->ws_bytes = hs[best_i].workspace_size;
-        }
-    }
-    (void)st->cu.cuStreamSynchronize(stream);
-    (void)st->cu.cuMemFree_v2(tune_d);
-}
-
 static inline bool rt_fp8_bind_and_run_lt(RtState *st, RtFp8LtEngine *eng, CUstream stream,
                                           RtFp8StreamSlot *slot, bool capturing, uint64_t ext_capture_id,
-                                          RtFp8CacheEntry *hit,
+                                          const RtFp8CacheEntry *hit,
                                           CUdeviceptr lt_a_ptr, CUdeviceptr lt_b_ptr,
                                           CUdeviceptr c_ptr, CUdeviceptr d_ptr,
                                           CUdeviceptr bias_ptr,
@@ -3244,10 +3040,6 @@ static inline bool rt_fp8_bind_and_run_lt(RtState *st, RtFp8LtEngine *eng, CUstr
             rt_fp8_set_err(ec, eb, ez, "ERR_CUDA", "cuBLASLt bind AMAX_D_POINTER failed");
             return false;
         }
-    }
-
-    if (!capturing && !hit->tuned && !st->deterministic) {
-        rt_fp8_tune_entry(st, eng, stream, slot, hit, lt_a_ptr, lt_b_ptr, alpha);
     }
 
     const RtLtAlgo *algo = &hit->algo;

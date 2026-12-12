@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 107 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 106 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1, xa_fev_build_env/3, xa_fev_call_macro/6]).
 
@@ -1980,7 +1980,7 @@ xa_fev_tchk_uargs_p(Atys, Ptys) ->
         end
     end.
 
-%% Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
+%% Join two branch static types conservatively.
 % local
 xa_fev_ty_join(T1, T2) ->
     case (T1 =:= "bot") of
@@ -1989,7 +1989,7 @@ xa_fev_ty_join(T1, T2) ->
             true -> T1;
             false -> case (T1 =:= T2) of
                 true -> T1;
-                false -> case ((T1 =:= "unk") orelse (T2 =:= "unk") orelse (T1 =:= "lam-p") orelse (T2 =:= "lam-p")) of
+                false -> case ((T1 =:= "unk") orelse (T2 =:= "unk")) of
                     true -> "unk";
                     false -> case (((T1 =:= "pair") orelse
                             (T1 =:= "list") orelse
@@ -2050,50 +2050,6 @@ xa_fev_tchk_all_p(Atys, Exp) ->
         end
     end.
 
-%% Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
-%% and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
-% local
-xa_fev_bi_list_acc(Hn, Ty) ->
-    case (Ty =:= "lam-p") of
-        true -> "unk";
-        false -> case (Ty =:= "unk") of
-            true -> "unk";
-            false -> case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= 'list-of')) of
-                true -> El = al_cdr(Ty),
-                case ((Hn =:= "car") orelse (Hn =:= "cadr")) of
-                    true -> El;
-                    false -> case ((Hn =:= "cdr") orelse (Hn =:= "cddr")) of
-                        true -> Ty;
-                        false -> case (Hn =:= "caar") of
-                            true -> case ((is_list(El) andalso El =/= []) andalso (al_car(El) =:= 'list-of')) of
-                                true -> al_cdr(El);
-                                false -> case ((El =:= "any") orelse (El =:= "list") orelse (El =:= "pair") orelse (El =:= "bot")) of
-                                    true -> "any";
-                                    false -> nil
-                                end
-                            end;
-                            false -> case ((is_list(El) andalso El =/= []) andalso (al_car(El) =:= 'list-of')) of
-                                true -> El;
-                                false -> case ((El =:= "any") orelse (El =:= "list") orelse (El =:= "pair") orelse (El =:= "bot")) of
-                                    true -> "any";
-                                    false -> nil
-                                end
-                            end
-                        end
-                    end
-                end;
-                false -> case ((Ty =:= "any") orelse
-                    (Ty =:= "list") orelse
-                    (Ty =:= "pair") orelse
-                    (Ty =:= "nil") orelse
-                    (Ty =:= "bot")) of
-                    true -> "any";
-                    false -> nil
-                end
-            end
-        end
-    end.
-
 %% Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch.
 % local
 xa_fev_bi_tchk(Hn, Atys) ->
@@ -2138,15 +2094,11 @@ xa_fev_bi_tchk(Hn, Atys) ->
                                         true -> case ((not al_truthy(xa_fev_fn_ty_p(al_car(Atys)))) andalso
                                             al_truthy(xa_fev_ty_compat_p(al_nth(1, Atys), "i64"))) of
                                             true ->
-                                                A0 = al_car(Atys),
-                                                case (A0 =:= "str") of
+                                                case (al_car(Atys) =:= "str") of
                                                     true -> "i64";
-                                                    false -> case ((is_list(A0) andalso A0 =/= []) andalso (al_car(A0) =:= 'list-of')) of
-                                                        true -> al_cdr(A0);
-                                                        false -> case ((A0 =:= "unk") orelse (A0 =:= "lam-p")) of
-                                                            true -> "unk";
-                                                            false -> "any"
-                                                        end
+                                                    false -> case (al_car(Atys) =:= "unk") of
+                                                        true -> "unk";
+                                                        false -> "any"
                                                     end
                                                 end;
                                             false -> nil
@@ -2202,47 +2154,29 @@ xa_fev_bi_tchk(Hn, Atys) ->
                                                                             true -> "bool";
                                                                             false -> case (Hn =:= "nth") of
                                                                                 true -> case al_truthy(xa_fev_ty_compat_p(al_car(Atys), "i64")) of
-                                                                                    true ->
-                                                                                        A1 = al_nth(1, Atys),
-                                                                                        case ((is_list(A1) andalso A1 =/= []) andalso (al_car(A1) =:= 'list-of')) of
-                                                                                            true -> al_cdr(A1);
-                                                                                            false -> case ((A1 =:= "unk") orelse (A1 =:= "lam-p")) of
-                                                                                                true -> "unk";
-                                                                                                false -> "any"
-                                                                                            end
-                                                                                        end;
+                                                                                    true -> "any";
                                                                                     false -> nil
                                                                                 end;
-                                                                                false -> case al_truthy(xa_str_in(Hn, "car", "cdr", "caar", "cadr", "cdar", "cddr")) of
-                                                                                    true -> xa_fev_bi_list_acc(Hn, al_car(Atys));
-                                                                                    false -> case (Hn =:= "__xam_mg") of
-                                                                                        true -> case al_truthy(xa_fev_tchk_args_p(Atys, ["i64", "str"])) of
-                                                                                            true -> "sym";
+                                                                                false -> case (Hn =:= "__xam_mg") of
+                                                                                    true -> case al_truthy(xa_fev_tchk_args_p(Atys, ["i64", "str"])) of
+                                                                                        true -> "sym";
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                    false -> case (Hn =:= "__xam_len") of
+                                                                                        true -> case al_truthy(xa_fev_ty_compat_p(al_nth(1, Atys), "i64")) of
+                                                                                            true -> "i64";
                                                                                             false -> nil
                                                                                         end;
-                                                                                        false -> case (Hn =:= "__xam_len") of
-                                                                                            true -> case al_truthy(xa_fev_ty_compat_p(al_nth(1, Atys), "i64")) of
-                                                                                                true -> "i64";
+                                                                                        false -> case (Hn =:= "__xam_drop") of
+                                                                                            true -> case al_truthy(xa_fev_ty_compat_p(al_car(Atys), "i64")) of
+                                                                                                true -> "any";
                                                                                                 false -> nil
                                                                                             end;
-                                                                                            false -> case (Hn =:= "__xam_drop") of
-                                                                                                true -> case al_truthy(xa_fev_ty_compat_p(al_car(Atys), "i64")) of
-                                                                                                    true -> "any";
-                                                                                                    false -> nil
-                                                                                                end;
-                                                                                                false -> case (Hn =:= "reverse") of
-                                                                                                    true -> A0_1 = al_car(Atys),
-                                                                                                    case ((is_list(A0_1) andalso A0_1 =/= []) andalso (al_car(A0_1) =:= 'list-of')) of
-                                                                                                        true -> A0_1;
-                                                                                                        false -> "list"
-                                                                                                    end;
-                                                                                                    false -> case (Hn =:= "list") of
-                                                                                                        true -> "list";
-                                                                                                        false -> case (Hn =:= "cons") of
-                                                                                                            true -> "pair";
-                                                                                                            false -> "any"
-                                                                                                        end
-                                                                                                    end
+                                                                                            false -> case al_truthy(xa_str_in(Hn, "list", "reverse")) of
+                                                                                                true -> "list";
+                                                                                                false -> case (Hn =:= "cons") of
+                                                                                                    true -> "pair";
+                                                                                                    false -> "any"
                                                                                                 end
                                                                                             end
                                                                                         end
@@ -2417,11 +2351,7 @@ xa_fev_tchk_ev(E, Tenv, FnMap, Req, Kstk) ->
                                                                     false -> case ((is_list(Tv) andalso Tv =/= []) andalso
                                                                         (al_car(Tv) =:= fn) andalso
                                                                         (al_car(al_cdr(Tv)) =:= xa_fev_plen(Args, 0))) of
-                                                                        true -> Rt0 = al_cdr(al_cdr(Tv)),
-                                                                        Rt = case (Rt0 =:= "lam-p") of
-                                                                            true -> "unk";
-                                                                            false -> Rt0
-                                                                        end,
+                                                                        true -> Rt = al_cdr(al_cdr(Tv)),
                                                                         case (Args =:= nil orelse Args =:= []) of
                                                                             true -> xa_fev_tchk_co(Rt, FnMap, Req, Kstk);
                                                                             false -> xa_fev_tchk_list(Args, Tenv, FnMap, al_cons([13, Rt, Req], Kstk))

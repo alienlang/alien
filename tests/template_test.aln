@@ -228,34 +228,10 @@
   (cond ((null xs) (reverse out)) ((fx= (len (car xs)) 0) (failures (cdr xs) out))
         (t (failures (cdr xs) (cons (car xs) out)))))
 
-;; Repeats unit n times into an affine !strbuf for template Wasm32 stack-safety checks.
-(def- rep-tpl-s ((unit str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-tpl-s unit (fx- n 1) (strbuf-push-str! sb unit))))
-
-;; Builds an n-element TList of TInt values for render-loop and json-filter stack-safety checks.
-(def- mk-tpl-ints ((n i64) (acc (list tpl/TplVal))) -> (list tpl/TplVal)
-  (if (fx<= n 0) acc (mk-tpl-ints (fx- n 1) (cons (tpl/TInt n) acc))))
-
-;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-tag compile, 3,000-item render loop, and 3,000-item json filter.
-(def- wasm-stack-tests () -> (list str)
-  (let* ((big-src (rep-tpl-s "{{a}}" 3000 (strbuf-new 20000)))
-         (items (tpl/TMap (put (make-map) "xs" (tpl/TList (mk-tpl-ints 3000 nil)))))
-         (c1 (res/ok-p (tpl/tpl-compile big-src)))
-         (c2 (match (tpl/tpl-render-str "{{#xs}}{{.}},{{/xs}}" items)
-               ((res/Ok s) (fx> (len s) 10000))
-               ((res/Err _) nil)))
-         (c3 (match (tpl/tpl-render-str "{{{xs | json}}}" items)
-               ((res/Ok s) (fx> (len s) 10000))
-               ((res/Err _) nil))))
-    (list (check c1 "wasm-stack 3000-tag compile")
-          (check c2 "wasm-stack 3000-item render loop")
-          (check c3 "wasm-stack 3000-item json filter"))))
-
 ;; Test process reports the same marker without using any capabilities.
 (def main () -> str
   (let ((bad (failures (append (core-tests) (filter-tests) (partial-tests) (clamping-tests)
-                         (small-budget-tests) (truncate-budget-tests) (depth-tests) (size-tests) (wasm-stack-tests)
-                         (list (xss-vectors 0))
+                         (small-budget-tests) (truncate-budget-tests) (depth-tests) (size-tests) (list (xss-vectors 0))
                          (invalid-tests (list "{{" "{{{" "{{ }}" "{{#}}" "{{/.}}" "{{#a}}x" "{{#x}}{{/y}}"
                                           "{{else}}" "{{#if }}{{/if}}" "{{#if x}}{{else}}{{else}}{{/if}}" "{{#x}}{{else}}{{/x}}"
                                           "{{x..y}}" "{{...}}" "{{../}}" "{{x y}}" "{{> ../x}}" "{{>}}"

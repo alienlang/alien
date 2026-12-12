@@ -86,11 +86,11 @@ static const char RT_MM_PTX[] =
     "  ld.param.u64 %rd4, [p_foff];\n"
     "  ld.param.u64 %rd5, [p_tmo];\n"
     "  ld.param.u32 %r1, [p_W];\n"
-    "  ld.relaxed.sys.global.u32 %r3, [%rd3];\n"
     "  ld.relaxed.gpu.global.u32 %r2, [%rd2+12];\n"
-    "  ld.relaxed.gpu.global.u64 %rd6, [%rd2];\n"
     "  setp.ne.u32 %p1, %r2, 0;\n"
     "  @%p1 bra L_B_END;\n"
+    "  ld.relaxed.gpu.global.u64 %rd6, [%rd2];\n"
+    "  ld.relaxed.sys.global.u32 %r3, [%rd3];\n"
     "  setp.ne.u32 %p1, %r3, 0;\n"
     "  mov.u32 %r2, 1;\n"
     "  @%p1 bra L_B_FAIL;\n"
@@ -173,16 +173,15 @@ static const char RT_MM_PTX[] =
     "  setp.eq.u32 %p8, %r4, 1;\n"
     "  setp.eq.u64 %p9, %rd6, 0;\n"
     "  setp.ne.u32 %p0, %r2, 0;\n"
-    "  or.b32 %r7, %r2, %r3;\n"
-    "  setp.eq.u32 %p2, %r7, 0;\n"
-    "  mov.u32 %r21, 0;\n"
-    "  @%p2 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
     "  ld.relaxed.gpu.global.u64 %rd10, [%rd4];\n"
     "  mov.u32 %r6, 0;\n"
     "  @!%p0 ld.relaxed.gpu.global.u32 %r6, [%rd4+12];\n"
     "  @!%p0 st.shared.u32 [s_bad], 0;\n"
+    "  mov.u32 %r21, 0;\n"
+    "  or.b32 %r7, %r2, %r3;\n"
     "  or.b32 %r7, %r7, %r6;\n"
     "  setp.eq.u32 %p2, %r7, 0;\n"
+    "  @%p2 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
     "  @%p2 st.relaxed.sys.global.u64 [%rd5+64], %rd10;\n"
     "  and.b64 %rd11, %rd10, 1;\n"
     "  mul.lo.u64 %rd12, %rd11, %rd7;\n"
@@ -198,10 +197,6 @@ static const char RT_MM_PTX[] =
     "  cvt.u32.u64 %r8, %rd6;\n"
     "  shr.u32 %r9, %r8, 3;\n"
     "  shl.b32 %r10, %r9, 3;\n"
-    "  mov.u32 %r12, 0;\n"
-    "  mov.u32 %r13, %r9;\n"
-    "  setp.eq.u32 %p5, %r3, 0;\n"
-    "  @%p8 bra L_BF_RNG;\n"
     "  add.u32 %r11, %r9, %r4;\n"
     "  sub.u32 %r11, %r11, 1;\n"
     "  div.u32 %r11, %r11, %r4;\n"
@@ -210,7 +205,6 @@ static const char RT_MM_PTX[] =
     "  min.u32 %r13, %r13, %r9;\n"
     "  sub.u32 %r14, %r4, 1;\n"
     "  setp.eq.u32 %p5, %r3, %r14;\n"
-    "L_BF_RNG:\n"
     "  add.u64 %rd18, %rd2, %rd12;\n"
     "  add.u64 %rd19, %rd3, %rd12;\n"
     "  add.u32 %r15, %r12, %r2;\n"
@@ -408,16 +402,15 @@ static const char RT_MM_PTX[] =
     "  setp.eq.u32 %p8, %r4, 1;\n"
     "  setp.eq.u64 %p9, %rd6, 0;\n"
     "  setp.ne.u32 %p0, %r2, 0;\n"
-    "  or.b32 %r7, %r2, %r3;\n"
-    "  setp.eq.u32 %p2, %r7, 0;\n"
-    "  mov.u32 %r21, 0;\n"
-    "  @%p2 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
     "  ld.relaxed.gpu.global.u64 %rd10, [%rd4];\n"
     "  mov.u32 %r6, 0;\n"
     "  @!%p0 ld.relaxed.gpu.global.u32 %r6, [%rd4+12];\n"
     "  @!%p0 st.shared.u32 [s_bad], 0;\n"
+    "  mov.u32 %r21, 0;\n"
+    "  or.b32 %r7, %r2, %r3;\n"
     "  or.b32 %r7, %r7, %r6;\n"
     "  setp.eq.u32 %p2, %r7, 0;\n"
+    "  @%p2 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
     "  @%p2 st.relaxed.sys.global.u64 [%rd5+64], %rd10;\n"
     "  and.b64 %rd11, %rd10, 1;\n"
     "  mul.lo.u64 %rd12, %rd11, %rd7;\n"
@@ -433,10 +426,6 @@ static const char RT_MM_PTX[] =
     "  cvt.u32.u64 %r8, %rd6;\n"
     "  shr.u32 %r9, %r8, 2;\n"
     "  shl.b32 %r10, %r9, 2;\n"
-    "  mov.u32 %r12, 0;\n"
-    "  mov.u32 %r13, %r9;\n"
-    "  setp.eq.u32 %p5, %r3, 0;\n"
-    "  @%p8 bra L_F32_RNG;\n"
     "  add.u32 %r11, %r9, %r4;\n"
     "  sub.u32 %r11, %r11, 1;\n"
     "  div.u32 %r11, %r11, %r4;\n"
@@ -445,7 +434,6 @@ static const char RT_MM_PTX[] =
     "  min.u32 %r13, %r13, %r9;\n"
     "  sub.u32 %r14, %r4, 1;\n"
     "  setp.eq.u32 %p5, %r3, %r14;\n"
-    "L_F32_RNG:\n"
     "  add.u64 %rd18, %rd2, %rd12;\n"
     "  add.u64 %rd19, %rd3, %rd12;\n"
     "  add.u32 %r15, %r12, %r2;\n"
@@ -1821,24 +1809,18 @@ static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char
 static unsigned rt_os_blocks(uint32_t transport, size_t bytes) {
     if (bytes == 0) return 1u;
     if (transport == RT_OS_T_MULTIMEM) {
-        /* NVSwitch-5 multimem geometry (1024 threads/CTA = 1 v4/thread across 1/4/16/32 SMs):
-         * 1 CTA at <=16 KiB (0 tail atomics, 1 NVSwitch flag), 4 at <=64 KiB, 16 at <=256 KiB, 32 at 512 KiB. */
+        /* 1024 threads/CTA: 1 CTA at 16 KiB (0 tail atomics, 1 NVSwitch red),
+         * 4 at 64 KiB (1 v4/thread), 8 at 256 KiB (2 v4/thread), 16 at 512 KiB (2 v4/thread). */
         if (bytes <= 16384u) return 1u;
         if (bytes <= 65536u) return 4u;
-        if (bytes <= 262144u) return 16u;
-        return 32u;
+        if (bytes <= 262144u) return 8u;
+        return 16u;
     }
     size_t nb = bytes / 4096u;
     size_t cap = transport == RT_OS_T_P2P ? (bytes >= 65536u ? 32u : 8u) : 16u;
     if (nb < 1) nb = 1;
     if (nb > cap) nb = cap;
     return (unsigned)nb;
-}
-
-/* Thread count for NVSwitch-5 multimem launches (pure function of bytes, identical on every rank). */
-static unsigned rt_os_mm_threads(size_t bytes) {
-    (void)bytes;
-    return 1024u;
 }
 
 /* True iff a captured all-reduce of (bytes, dtype, op) takes the one-shot / multimem kernel on this group.
@@ -1920,8 +1902,7 @@ static bool rt_os_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdevi
         uint32_t op = (uint32_t)red_op;
         void *mp[12] = { &in, &out, &uc, &mc, &ctl, &hctl, &n, &slot, &foff, &tmo, &W, &op };
         unsigned nb = rt_os_blocks(RT_OS_T_MULTIMEM, bytes);
-        unsigned nth = rt_os_mm_threads(bytes);
-        return st->cu.cuLaunchKernel(mm_fn, nb, 1u, 1u, nth, 1u, 1u, 0, s, mp, NULL) == CUDA_SUCCESS;
+        return st->cu.cuLaunchKernel(mm_fn, nb, 1u, 1u, 1024u, 1u, 1u, 0, s, mp, NULL) == CUDA_SUCCESS;
     }
     CUfunction fn = alien_dtype == (int)DT_BF16 ? g_osg.fn_bf16 : g_osg.fn_f32;
     if (!fn) return false;

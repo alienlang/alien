@@ -46,6 +46,12 @@
   (defmacro fast-lut! (b)
     `(byte (fast-lut-str!) ,b))
 
+  ;; Combine fast-lut! masks across 4 consecutive bytes using pre-bound literal table lut.
+  (defmacro fast-lut4-tbl! (lut w)
+    `(let ((__fw ,w))
+       (fxand (fxand (byte ,lut (fxand __fw 255)) (byte ,lut (fxand (fxshr __fw 8) 255)))
+              (fxand (byte ,lut (fxand (fxshr __fw 16) 255)) (byte ,lut (fxshr __fw 24))))))
+
   ;; Shared 256-byte percent-encoding literal table (1=unreserved, 2=reserved, 4=form).
   (defmacro enc-lut! (b)
     `(byte "0000000000000000000000000000000002022022226225525555555555220202255555555555555555555555555202050555555555555555555555555550001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,b))
@@ -118,20 +124,18 @@
     (if (and (fx<= (fx+ i 7) n) (swar-reg! (bytes-u56-at s i)))
       (swar-skip-reg s (fx+ i 7) n) i))
 
-  ;; Skip 4-byte chunks matching fast-lut! bit mask with single LUT load per byte, finishing exact stop index inline.
+  ;; Byte-by-byte finish for scan-fast-mask after the 4-byte word loop reaches a stop byte or tail.
+  (def- scan-fast-tail ((s str) (i i64) (hi i64) (mask i64)) -> i64
+    (let ((lut (fast-lut-str!)))
+      (if (and (fx< i hi) (not (fx= (fxand (byte lut (byte s i)) mask) 0)))
+        (scan-fast-tail s (fx+ i 1) hi mask) i)))
+
+  ;; Skip 4-byte chunks matching fast-lut! bit mask with single bound LUT, then finish in scan-fast-tail (zero retries).
   (def- scan-fast-mask ((s str) (i i64) (hi i64) (mask i64)) -> i64
     (let ((lut (fast-lut-str!)))
-      (cond
-        ((fx<= (fx+ i 4) hi)
-         (let* ((w (bytes-u32-at s i))
-                (m0 (byte lut (fxand w 255))) (m1 (byte lut (fxand (fxshr w 8) 255)))
-                (m2 (byte lut (fxand (fxshr w 16) 255))) (m3 (byte lut (fxshr w 24))))
-           (cond ((not (fx= (fxand (fxand (fxand m0 m1) (fxand m2 m3)) mask) 0)) (scan-fast-mask s (fx+ i 4) hi mask))
-                 ((fx= (fxand m0 mask) 0) i) ((fx= (fxand m1 mask) 0) (fx+ i 1))
-                 ((fx= (fxand m2 mask) 0) (fx+ i 2)) (t (fx+ i 3)))))
-        ((fx>= i hi) hi)
-        ((fx= (fxand (byte lut (byte s i)) mask) 0) i)
-        (t (scan-fast-mask s (fx+ i 1) hi mask)))))
+      (if (and (fx<= (fx+ i 4) hi) (not (fx= (fxand (fast-lut4-tbl! lut (bytes-u32-at s i)) mask) 0)))
+        (scan-fast-mask s (fx+ i 4) hi mask)
+        (scan-fast-tail s i hi mask))))
 
   ;; Validate fragment bytes in one pass after '#', recording bit 4 in flags when '%' is seen.
   (def- scan-frag-f ((s str) (i i64) (n i64) (flags i64)) -> (values bool i64)
@@ -352,18 +356,22 @@
   ;; Check that a pure-ASCII, percent-free reg-name span does not end in an ambiguous numeric IPv4 label.
   (def- ascii-host-safe? ((s str) (start i64) (end i64)) -> bool
     (let ((hi (if (and (fx> end start) (fx= (byte s (fx- end 1)) 46)) (fx- end 1) end)))
-      (if (fx<= hi start) t
+      (if (fx<= hi start)
+        t
         (let ((last-b (byte s (fx- hi 1))))
-          (if (and (fx< (hex-val! last-b) 0) (not (fx= (fxor last-b 32) 120))) t
+          (if (and (fx< (hex-val! last-b) 0) (not (fx= (fxor last-b 32) 120)))
+            t
             (let ((lo (after-last-in s 46 start (fx- hi 1))))
-              (if (fx>= lo hi) t
+              (if (fx>= lo hi)
+                t
                 (let ((b0 (byte s lo)))
-                  (cond ((or (fx< b0 48) (fx> b0 57)) t)
-                        ((or (digits? s lo hi)
-                             (and (fx>= (fx- hi lo) 2) (fx= b0 48) (fx= (fxor (byte s (fx+ lo 1)) 32) 120)
-                                  (hexadecimal? s (fx+ lo 2) hi)))
-                         (and (fx<= (fx- end start) 15) (quad? s start end 4)))
-                        (t t))))))))))
+                  (cond
+                    ((or (fx< b0 48) (fx> b0 57)) t)
+                    ((or (digits? s lo hi)
+                         (and (fx>= (fx- hi lo) 2) (fx= b0 48) (fx= (fxor (byte s (fx+ lo 1)) 32) 120)
+                           (hexadecimal? s (fx+ lo 2) hi)))
+                     (and (fx<= (fx- end start) 15) (quad? s start end 4)))
+                    (t t))))))))))
 
   ;; Recognize the decimal branch of the numeric-host check.
   (def- digits? ((s str) (i i64) (end i64)) -> bool
@@ -654,7 +662,7 @@
   (def- fast-parse-rel-ref ((s str) (n i64)) -> (values bool i64 i64)
     (if (and (fx>= n 2) (fx= (byte s 0) 47) (fx= (byte s 1) 47))
       (values nil 0 0)
-      (bind ((ok bool) (q i64) (f i64) (_fl i64)) (scan-rel-loop s 0 0 n 0 0)
+      (bind ((ok bool) (q i64) (f i64) (_fl i64)) (scan-rel-pqf s 0 0 n nil 0)
         (if ok (values t q f) (values nil 0 0)))))
 
   ;; Drop the final '/seg' from a dot-free base path prefix base[blo..bhi).
@@ -683,20 +691,22 @@
       (t (let ((tl (cdr rest)) (nl (fx- out-len (seg-len (car rest)))))
            (if (null tl) (values bhi 0 0 0 nil nl) (values bhi -1 0 0 tl nl))))))
 
-  ;; Inline helper to push one ref segment s[i..j) (with optional leading '/') and self-tail-call scan-ref-dots.
-  (defmacro push-ref-and-scan (base blo bhi ref i j end sl nseg s0 s1 rest out-len)
-    `(let* ((pr--i ,i) (pr--j ,j) (pr--sl ,sl)
-            (pr--code (fxor (if pr--sl 18014398509481984 0) (fxor (fxshl pr--i 27) pr--j)))
-            (pr--nlen (fx+ ,out-len (fx+ (if pr--sl 1 0) (fx- pr--j pr--i)))))
-       (bind ((nn# i64) (ns0# i64) (ns1# i64) (nr# (list i64))) (push-ref-seg pr--code ,nseg ,s0 ,s1 ,rest)
-         (scan-ref-dots ,base ,blo ,bhi ,ref pr--j ,end nil nn# ns0# ns1# nr# pr--nlen))))
+  ;; Push one ref segment s[i..j) (with optional leading '/') onto the scalar stack and resume scan-ref-dots.
+  (def- push-ref-and-scan ((base str) (blo i64) (bhi i64) (ref str) (i i64) (j i64) (end i64) (sl bool)
+                           (nseg i64) (s0 i64) (s1 i64) (rest (list i64)) (out-len i64))
+    -> (values i64 i64 i64 i64 (list i64) i64)
+    (let ((code (fxor (if sl 18014398509481984 0) (fxor (fxshl i 27) j)))
+          (nlen (fx+ out-len (fx+ (if sl 1 0) (fx- j i)))))
+      (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg code nseg s0 s1 rest)
+        (scan-ref-dots base blo bhi ref j end nil nn ns0 ns1 nr nlen))))
 
   ;; Resolve ref[i..end) against a dot-free base prefix base[blo..bhi) with zero conses for <= 2 surviving segments.
   (def- scan-ref-dots ((base str) (blo i64) (bhi i64) (ref str) (i i64) (end i64) (lead bool)
                        (nseg i64) (s0 i64) (s1 i64) (rest (list i64)) (out-len i64)) -> (values i64 i64 i64 i64 (list i64) i64)
     (if (fx= i end)
-      (if lead (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg 18014398509481984 nseg s0 s1 rest)
-                 (values bhi nn ns0 ns1 nr (fx+ out-len 1)))
+      (if lead
+        (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg 18014398509481984 nseg s0 s1 rest)
+          (values bhi nn ns0 ns1 nr (fx+ out-len 1)))
         (values bhi nseg s0 s1 rest out-len))
       (let ((b0 (byte ref i)))
         (cond
@@ -707,16 +717,20 @@
                  ((fx= rem 1)
                   (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg 18014398509481984 nseg s0 s1 rest)
                     (values bhi nn ns0 ns1 nr (fx+ out-len 1))))
-                 ((fx= (byte ref (fx+ i 1)) 47) (scan-ref-dots base blo bhi ref (fx+ i 2) end t nseg s0 s1 rest out-len))
-                 ((and (fx= (byte ref (fx+ i 1)) 46) (fx= rem 2))
-                  (bind ((nbhi i64) (pn i64) (ps0 i64) (ps1 i64) (pr (list i64)) (pl i64))
-                    (pop-ref-seg base blo bhi nseg s0 s1 rest out-len)
-                    (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg 18014398509481984 pn ps0 ps1 pr)
-                      (values nbhi nn ns0 ns1 nr (fx+ pl 1)))))
-                 ((and (fx= (byte ref (fx+ i 1)) 46) (fx= (byte ref (fx+ i 2)) 47))
-                  (bind ((nbhi i64) (pn i64) (ps0 i64) (ps1 i64) (pr (list i64)) (pl i64))
-                    (pop-ref-seg base blo bhi nseg s0 s1 rest out-len)
-                    (scan-ref-dots base blo nbhi ref (fx+ i 3) end t pn ps0 ps1 pr pl)))
+                 ((fx= (byte ref (fx+ i 1)) 47)
+                  (scan-ref-dots base blo bhi ref (fx+ i 2) end t nseg s0 s1 rest out-len))
+                 ((fx= (byte ref (fx+ i 1)) 46)
+                  (cond
+                    ((fx= rem 2)
+                     (bind ((nbhi i64) (pn i64) (ps0 i64) (ps1 i64) (pr (list i64)) (pl i64))
+                       (pop-ref-seg base blo bhi nseg s0 s1 rest out-len)
+                       (bind ((nn i64) (ns0 i64) (ns1 i64) (nr (list i64))) (push-ref-seg 18014398509481984 pn ps0 ps1 pr)
+                         (values nbhi nn ns0 ns1 nr (fx+ pl 1)))))
+                    ((fx= (byte ref (fx+ i 2)) 47)
+                     (bind ((nbhi i64) (pn i64) (ps0 i64) (ps1 i64) (pr (list i64)) (pl i64))
+                       (pop-ref-seg base blo bhi nseg s0 s1 rest out-len)
+                       (scan-ref-dots base blo nbhi ref (fx+ i 3) end t pn ps0 ps1 pr pl)))
+                    (t (push-ref-and-scan base blo bhi ref i (find-slash ref i end) end t nseg s0 s1 rest out-len))))
                  (t (push-ref-and-scan base blo bhi ref i (find-slash ref i end) end t nseg s0 s1 rest out-len))))
              (push-ref-and-scan base blo bhi ref i (find-slash ref i end) end t nseg s0 s1 rest out-len)))
           ((and (fx= b0 47) (fx< (fx+ i 1) end) (fx= (byte ref (fx+ i 1)) 46))
@@ -726,61 +740,49 @@
 
   ;; Peel leading "./" and "../" from ref[i..end) against a dot-free base prefix in a tight 6-param loop.
   (def- peel-leading-dots ((base str) (blo i64) (bhi i64) (ref str) (i i64) (end i64)) -> (values i64 i64)
-    (if (or (fx>= i end) (not (fx= (byte ref i) 46))) (values bhi i)
+    (if (or (fx>= i end) (not (fx= (byte ref i) 46)))
+      (values bhi i)
       (let ((rem (fx- end i)))
-        (cond ((and (fx>= rem 2) (fx= (byte ref (fx+ i 1)) 47)) (peel-leading-dots base blo bhi ref (fx+ i 2) end))
-              ((and (fx>= rem 3) (fx= (byte ref (fx+ i 1)) 46) (fx= (byte ref (fx+ i 2)) 47))
-               (let ((nbhi (if (fx<= bhi blo) blo (let ((p (after-last-in base 47 blo (fx- bhi 1)))) (if (fx> p blo) (fx- p 1) blo)))))
-                 (peel-leading-dots base blo nbhi ref (fx+ i 3) end)))
-              (t (values bhi i))))))
-
-  ;; Single-pass zero-subcall RFC 3986 validator for relative ref[rlo..hi): validates path, query, and fragment in one loop.
-  ;; st packs fl (0..15: 1=dot, 8=/..) | sl (16) | in-query (32) | in-frag (64); qf packs q or (q<<27)|f.
-  (def- scan-rel-loop ((s str) (rlo i64) (i i64) (hi i64) (qf i64) (st i64)) -> (values bool i64 i64 i64)
-    (if (fx>= i hi)
-      (cond ((fx>= st 64) (values t (fxshr qf 27) (fxand qf 134217727) (fxand st 15)))
-            ((fx>= st 32) (values t qf hi (fxand st 15))) (t (values t hi hi (fxand st 15))))
-      (let* ((lut (fast-lut-str!)) (mask (cond ((fx>= st 32) 4) ((fx= (fxand st 16) 0) 16) (t 2)))
-             (j (cond ((fx<= (fx+ i 4) hi)
-                       (let* ((w (bytes-u32-at s i))
-                              (m0 (byte lut (fxand w 255))) (m1 (byte lut (fxand (fxshr w 8) 255)))
-                              (m2 (byte lut (fxand (fxshr w 16) 255))) (m3 (byte lut (fxshr w 24))))
-                         (cond ((not (fx= (fxand (fxand (fxand m0 m1) (fxand m2 m3)) mask) 0)) -1)
-                               ((fx= (fxand m0 mask) 0) i) ((fx= (fxand m1 mask) 0) (fx+ i 1))
-                               ((fx= (fxand m2 mask) 0) (fx+ i 2)) (t (fx+ i 3)))))
-                      ((not (fx= (fxand (byte lut (byte s i)) mask) 0)) -2) (t i))))
         (cond
-          ((fx= j -1) (scan-rel-loop s rlo (fx+ i 4) hi qf st))
-          ((fx= j -2) (scan-rel-loop s rlo (fx+ i 1) hi qf st))
-          (t (let ((b (byte s j)))
-               (cond
-                 ((fx>= st 32)
-                  (cond ((and (fx< st 64) (fx= b 35)) (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl qf 27) j) (fxor st 64)))
-                        ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st)) (t (values nil 0 0 0))))
-                 ((fx= b 47) (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor st 16)))
-                 ((fx= b 46)
-                  (let ((dd (if (and (fx> j rlo) (fx= (byte s (fx- j 1)) 47) (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 46)) 8 0)))
-                    (cond ((and (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 47)) (scan-rel-loop s rlo (fx+ j 2) hi qf (fxor st 17)))
-                          ((and (fx< (fx+ j 2) hi) (fx= (byte s (fx+ j 1)) 46) (fx= (byte s (fx+ j 2)) 47))
-                           (scan-rel-loop s rlo (fx+ j 3) hi qf (fxor (fxor st 17) dd)))
-                          (t (scan-rel-loop s rlo (fx+ j 1) hi qf (fxor (fxor st 1) dd))))))
-                 ((fx= b 63) (scan-rel-loop s rlo (fx+ j 1) hi j (fxor st 32)))
-                 ((fx= b 35) (scan-rel-loop s rlo (fx+ j 1) hi (fxor (fxshl j 27) j) (fxor st 64)))
-                 ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-loop s rlo (fx+ j 3) hi qf st))
-                 (t (values nil 0 0 0)))))))))
+          ((and (fx>= rem 2) (fx= (byte ref (fx+ i 1)) 47))
+           (peel-leading-dots base blo bhi ref (fx+ i 2) end))
+          ((and (fx>= rem 3) (fx= (byte ref (fx+ i 1)) 46) (fx= (byte ref (fx+ i 2)) 47))
+           (peel-leading-dots base blo (pop-base-seg base blo bhi) ref (fx+ i 3) end))
+          (t (values bhi i))))))
+
+  ;; Single-pass RFC 3986 validator for relative ref[rlo..hi): rejects ':' before '/', tracks '.' (1) and "/.." (8).
+  (def- scan-rel-pqf ((s str) (rlo i64) (i i64) (hi i64) (sl bool) (fl i64)) -> (values bool i64 i64 i64)
+    (if (fx>= i hi) (values t hi hi fl)
+      (let* ((b0 (byte s i))
+             (mask (if sl 2 16))
+             (j (if (fx= (fxand (fast-lut! b0) mask) 0) i (scan-fast-mask s i hi mask))))
+        (if (fx= j hi) (values t hi hi fl)
+          (let ((b (byte s j)))
+            (cond
+              ((fx= b 47) (scan-rel-pqf s rlo (fx+ j 1) hi t fl))
+              ((fx= b 46)
+               (let ((dd (if (and (fx> j rlo) (fx= (byte s (fx- j 1)) 47) (fx< (fx+ j 1) hi) (fx= (byte s (fx+ j 1)) 46)) 8 0)))
+                 (scan-rel-pqf s rlo (fx+ j 1) hi sl (fxor (fxor fl 1) dd))))
+              ((and (not sl) (fx= b 58)) (values nil 0 0 0))
+              ((fx= b 63) (bind ((ok bool) (f i64) (_nf i64)) (scan-query-frag-f s (fx+ j 1) hi 0) (values ok j f fl)))
+              ((fx= b 35) (bind ((ok bool) (_nf i64)) (scan-frag-f s (fx+ j 1) hi 0) (values ok j j fl)))
+              ((and (fx= b 37) (fx> (escaped s j hi) 0)) (scan-rel-pqf s rlo (fx+ j 3) hi sl fl))
+              (t (values nil 0 0 0))))))))
 
   ;; True when byte b terminates a port span (EOF, '/', '?', or '#').
   (def- port-delim? ((b i64)) -> bool (or (fx= b -1) (fx= b 47) (fx= b 63) (fx= b 35)))
 
   ;; Fast port end scanner for s[i..hi) returning end offset if valid port in [0, 65535] followed by delim/hi, else -1.
   (def- fast-port-end ((s str) (i i64) (hi i64)) -> i64
-    (if (and (fx<= (fx+ i 4) hi)
-             (let ((w (bytes-u32-at s i)))
-               (fx= (fxand (fxor (fx- w 808464432) (fx+ w 1179010630)) 2155905152) 0))
-             (port-delim? (if (fx< (fx+ i 4) hi) (byte s (fx+ i 4)) -1)))
-      (fx+ i 4)
-      (bind ((p i64) (pend i64)) (scan-port s i hi 0)
-        (if (and (fx>= p 0) (fx> pend i) (port-delim? (if (fx< pend hi) (byte s pend) -1))) pend -1))))
+    (let ((b0 (if (fx< i hi) (byte s i) -1)) (b1 (if (fx< (fx+ i 1) hi) (byte s (fx+ i 1)) -1))
+          (b2 (if (fx< (fx+ i 2) hi) (byte s (fx+ i 2)) -1)) (b3 (if (fx< (fx+ i 3) hi) (byte s (fx+ i 3)) -1))
+          (b4 (if (fx< (fx+ i 4) hi) (byte s (fx+ i 4)) -1)))
+      (cond ((not (digit? b0)) -1) ((port-delim? b1) (fx+ i 1))
+            ((not (digit? b1)) -1) ((port-delim? b2) (fx+ i 2))
+            ((not (digit? b2)) -1) ((port-delim? b3) (fx+ i 3))
+            ((not (digit? b3)) -1) ((port-delim? b4) (fx+ i 4))
+            (t (bind ((p i64) (pend i64)) (scan-port s i hi 0)
+                 (if (and (fx>= p 0) (port-delim? (if (fx< pend hi) (byte s pend) -1))) pend -1))))))
 
   ;; Delegate host-at-offset parse (IPv6 literal or reg-name after userinfo) to fast-parse-host-at, returning 5 span fields.
   (def- fast-base-host-at ((s str) (hi i64) (colon i64) (hlo i64)) -> (values bool i64 i64 i64 i64)
@@ -790,50 +792,51 @@
   ;; Single-pass base parse over s[lo..hi) returning (ok, aend, q, f, fl) for hierarchical origins (incl. userinfo & IPv6).
   (def- fast-parse-base-span ((s str) (lo i64) (hi i64)) -> (values bool i64 i64 i64 i64)
     (let* ((n (fx- hi lo))
-           (colon (cond ((fx>= n 8)
-                         (let ((w64 (bytes-u64-at s lo)))
-                           (cond ((u64= (u64-or w64 137977929760) 3400000511170344040) (fx+ lo 5))
-                                 ((u64= (u64-or (u64-and w64 72057594037927935) 538976288) 13281251946689640) (fx+ lo 4))
-                                 ((alpha? (byte s lo)) (scan-scheme-auth s (fx+ lo 1) hi)) (t -1))))
-                        ((and (fx>= n 4) (alpha? (byte s lo))) (scan-scheme-auth s (fx+ lo 1) hi)) (t -1))))
+           (colon
+             (cond
+               ((fx>= n 8)
+                (let* ((w0 (bytes-u32-at s lo)) (w1 (bytes-u32-at s (fx+ lo 4))) (lw0 (fxor w0 538976288)))
+                  (cond ((and (fx= lw0 1886680168) (fx= (fxor w1 32) 791624307)) (fx+ lo 5))
+                        ((and (fx= lw0 1886680168) (fx= (fxand w1 16777215) 3092282)) (fx+ lo 4))
+                        ((alpha? (byte s lo)) (scan-scheme-auth s (fx+ lo 1) hi))
+                        (t -1))))
+               ((and (fx>= n 4) (alpha? (byte s lo))) (scan-scheme-auth s (fx+ lo 1) hi))
+               (t -1))))
       (if (fx< colon 0) (values nil 0 0 0 0)
         (let ((alo (fx+ colon 3)))
           (if (and (fx< alo hi) (fx= (byte s alo) 91)) (fast-base-host-at s hi colon alo)
-            (let* ((h (scan-fast-mask s alo hi 8)) (b (if (fx< h hi) (byte s h) -1))
-                   (h-ok (and (fx> h alo)
-                              (let ((lb (byte s (fx- h 1))))
-                                (or (and (not (fx= lb 46)) (fx< (hex-val! lb) 0) (not (fx= (fxor lb 32) 120)))
-                                    (ascii-host-safe? s alo h))))))
+            (let* ((h (scan-fast-mask s alo hi 8)) (b (if (fx< h hi) (byte s h) -1)))
               (cond
                 ((fx= b 64) (fast-base-host-at s hi colon (fx+ h 1)))
-                ((not h-ok) (let ((at (if (fx= b 58) (scan-userinfo-at s h hi) -1)))
-                              (if (fx>= at 0) (fast-base-host-at s hi colon (fx+ at 1)) (values nil 0 0 0 0))))
+                ((or (fx= h alo) (not (ascii-host-safe? s alo h)))
+                 (let ((at (if (fx= b 58) (scan-userinfo-at s h hi) -1)))
+                   (if (fx>= at 0) (fast-base-host-at s hi colon (fx+ at 1)) (values nil 0 0 0 0))))
                 ((port-delim? b)
-                 (let ((j (scan-fast-mask s h hi 2)))
-                   (if (fx= j hi) (values t h hi hi 0)
-                     (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s j hi 0) (values ok h q f fl)))))
+                 (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s h hi 0) (values ok h q f fl)))
                 ((fx= b 58)
                  (let ((pend (fast-port-end s (fx+ h 1) hi)))
                    (if (fx>= pend 0)
-                     (let ((j (scan-fast-mask s pend hi 2)))
-                       (if (fx= j hi) (values t pend hi hi 0)
-                         (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s j hi 0) (values ok pend q f fl))))
+                     (bind ((ok bool) (q i64) (f i64) (fl i64)) (scan-pqf-flags s pend hi 0) (values ok pend q f fl))
                      (let ((at (scan-userinfo-at s h hi)))
                        (if (fx>= at 0) (fast-base-host-at s hi colon (fx+ at 1)) (values nil 0 0 0 0))))))
                 (t (values nil 0 0 0 0)))))))))
 
+  ;; Inline short-span search for '.' (46) in s[i..end) avoiding out-of-line SIMD dispatch on short relative paths.
+  (def- find-dot-inline ((s str) (i i64) (end i64)) -> i64
+    (if (or (fx>= i end) (fx= (byte s i) 46)) i (find-dot-inline s (fx+ i 1) end)))
+
   ;; Stream ref[seg..rq) plus trailing ref[rq..rhi) into out, eliding "/./" segments and turning trailing "/." into "/".
   (def- push-skip-dot-segs ((ref str) (seg i64) (i i64) (rq i64) (rhi i64) (out !strbuf)) -> !strbuf
-    (cond
-      ((fx>= i rq) (if (fx< seg rhi) (strbuf-push-slice! out ref seg rhi) out))
-      ((not (fx= (byte ref i) 46)) (push-skip-dot-segs ref seg (fx+ i 1) rq rhi out))
-      ((and (fx> i seg) (fx= (byte ref (fx- i 1)) 47) (fx= (fx+ i 1) rq))
-       (let (((out !strbuf) (strbuf-push-slice! out ref seg i))) (if (fx< rq rhi) (strbuf-push-slice! out ref rq rhi) out)))
-      ((and (fx> i seg) (fx= (byte ref (fx- i 1)) 47) (fx= (byte ref (fx+ i 1)) 47))
-       (let* ((e (fx- i 1)) (k (fx- e seg))
-              ((out !strbuf) (cond ((fx<= k 0) out) ((fx= k 4) (strbuf-push-u32! out (bytes-u32-at ref seg))) (t (strbuf-push-slice! out ref seg e)))))
-         (push-skip-dot-segs ref (fx+ i 1) (fx+ i 2) rq rhi out)))
-      (t (push-skip-dot-segs ref seg (fx+ i 1) rq rhi out))))
+    (let ((j (find-dot-inline ref i rq)))
+      (cond
+        ((fx>= j rq) (if (fx< seg rhi) (strbuf-push-slice! out ref seg rhi) out))
+        ((and (fx> j seg) (fx= (byte ref (fx- j 1)) 47) (fx= (fx+ j 1) rq))
+         (let (((out !strbuf) (strbuf-push-slice! out ref seg j)))
+           (if (fx< rq rhi) (strbuf-push-slice! out ref rq rhi) out)))
+        ((and (fx> j seg) (fx= (byte ref (fx- j 1)) 47) (fx= (byte ref (fx+ j 1)) 47))
+         (push-skip-dot-segs ref (fx+ j 1) (fx+ j 2) rq rhi
+           (if (fx< seg (fx- j 1)) (strbuf-push-slice! out ref seg (fx- j 1)) out)))
+        (t (push-skip-dot-segs ref seg (fx+ j 1) rq rhi out)))))
 
   ;; True when s[i..end) has no '.' preceded by '/' (or at index 0), so dot-segment removal is the identity.
   (def- no-slash-dot? ((s str) (i i64) (end i64)) -> bool
@@ -859,19 +862,13 @@
         (let (((out !strbuf) (push-ref-segs ref nseg s0 s1 rest (strbuf-push-slice! out base blo nbhi))))
           (if (fx< rq rhi) (strbuf-push-slice! out ref rq rhi) out)))))
 
-  ;; Cold fallback helper appending the resolved URI into out when resolve-span-core declines a span.
-  (def- resolve-span-fb ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (out !strbuf)) -> !strbuf
-    (match (resolve-str-fallback (sub base blo bhi) (sub ref rlo rhi))
-      ((res/Ok s) (strbuf-push-str! out s)) ((res/Err _) out)))
-
-  ;; Fast-path span resolver appending resolved URI into out; leaves out untouched on fallback or error.
+  ;; Fast-path span resolver appending the resolved URI directly into out; leaves out untouched on fallback or error.
   (def- resolve-span-core ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (out !strbuf)) -> !strbuf
     (let ((bn (fx- bhi blo)) (rn (fx- rhi rlo)))
       (if (or (fx> bn 65536) (fx> rn 65536)) out
         (bind ((bok bool) (baend i64) (bq i64) (bf i64) (bfl i64)) (fast-parse-base-span base blo bhi)
-          (if (or (not bok) (and (fx>= rn 2) (fx= (byte ref rlo) 47) (fx= (byte ref (fx+ rlo 1)) 47)))
-            out
-            (bind ((rok bool) (rq i64) (rf i64) (rfl i64)) (scan-rel-loop ref rlo rlo rhi 0 0)
+          (if (or (not bok) (and (fx>= rn 2) (fx= (byte ref rlo) 47) (fx= (byte ref (fx+ rlo 1)) 47))) out
+            (bind ((rok bool) (rq i64) (rf i64) (rfl i64)) (scan-rel-pqf ref rlo rlo rhi nil 0)
               (cond
                 ((not rok) out)
                 ((fx= rq rlo)
@@ -880,33 +877,38 @@
                      (let (((out !strbuf) (strbuf-push-slice! out base blo bcut)))
                        (if (fx> rn 0) (strbuf-push-slice! out ref rlo rhi) out)))))
                 ((fx= (byte ref rlo) 47)
-                 (cond ((fx= (fxand rfl 1) 0)
-                        (if (fx> (fx+ (fx- baend blo) rn) 65536) out
-                          (strbuf-push-slice! (strbuf-push-slice! out base blo baend) ref rlo rhi)))
-                       ((and (fx= (fxand rfl 8) 0) (fx<= (fx+ (fx- baend blo) rn) 65536))
-                        (push-skip-dot-segs ref rlo rlo rq rhi (strbuf-push-slice! out base blo baend)))
-                       (t (push-dot-resolved base blo baend baend ref rlo rq rhi nil out))))
+                 (cond
+                   ((fx= (fxand rfl 1) 0)
+                    (if (fx> (fx+ (fx- baend blo) rn) 65536) out
+                      (strbuf-push-slice! (strbuf-push-slice! out base blo baend) ref rlo rhi)))
+                   ((and (fx= (fxand rfl 8) 0) (fx<= (fx+ (fx- baend blo) rn) 65536))
+                    (push-skip-dot-segs ref rlo rlo rq rhi (strbuf-push-slice! out base blo baend)))
+                   (t (push-dot-resolved base blo baend baend ref rlo rq rhi nil out))))
                 (t (let* ((dir-end (if (fx= bq baend) baend (after-last-in base 47 baend (fx- bq 1))))
                           (bcut (if (fx> dir-end baend) (fx- dir-end 1) baend)))
-                     (if (and (not (fx= bfl 0)) (fx> bcut baend) (fx>= (bytes-find-byte-in base baend bcut 46) 0))
-                       out
+                     (if (and (not (fx= bfl 0)) (fx> bcut baend) (fx>= (bytes-find-byte-in base baend bcut 46) 0)) out
                        (bind ((pbhi i64) (ri i64)) (peel-leading-dots base baend bcut ref rlo rq)
                          (let ((rem (fx- rq ri)))
-                           (cond ((or (fx= rem 0) (and (fx= rem 1) (fx= (byte ref ri) 46)))
-                                  (push-dir-tail base blo pbhi ref rq rhi out))
-                                 ((and (fx= rem 2) (fx= (byte ref ri) 46) (fx= (byte ref (fx+ ri 1)) 46))
-                                  (push-dir-tail base blo (pop-base-seg base baend pbhi) ref rq rhi out))
-                                 ((and (fx= (fxand rfl 8) 0) (fx<= (fx+ (fx+ (fx- pbhi blo) 1) (fx- rhi ri)) 65536))
-                                  (let (((out !strbuf) (strbuf-push-byte! (strbuf-push-slice! out base blo pbhi) 47)))
-                                    (if (fx= (fxand rfl 1) 0) (strbuf-push-slice! out ref ri rhi)
-                                      (push-skip-dot-segs ref ri ri rq rhi out))))
-                                 (t (push-dot-resolved base blo baend pbhi ref ri rq rhi t out)))))))))))))))
+                           (cond
+                             ((or (fx= rem 0) (and (fx= rem 1) (fx= (byte ref ri) 46)))
+                              (push-dir-tail base blo pbhi ref rq rhi out))
+                             ((and (fx= rem 2) (fx= (byte ref ri) 46) (fx= (byte ref (fx+ ri 1)) 46))
+                              (push-dir-tail base blo (pop-base-seg base baend pbhi) ref rq rhi out))
+                             ((and (fx= (fxand rfl 8) 0) (fx<= (fx+ (fx+ (fx- pbhi blo) 1) (fx- rhi ri)) 65536))
+                              (let (((out !strbuf) (strbuf-push-byte! (strbuf-push-slice! out base blo pbhi) 47)))
+                                (if (fx= (fxand rfl 1) 0) (strbuf-push-slice! out ref ri rhi)
+                                  (push-skip-dot-segs ref ri ri rq rhi out))))
+                             (t (push-dot-resolved base blo baend pbhi ref ri rq rhi t out)))))))))))))))
 
   ;; Resolve base[blo..bhi) against ref[rlo..rhi) directly into affine builder out with zero intermediate allocations.
+  ;; Appends the resolved URI on success (increasing strbuf-len by >= 2) or leaves out unchanged on error.
   (def uri-resolve-span-into! ((base str) (blo i64) (bhi i64) (ref str) (rlo i64) (rhi i64) (out !strbuf)) -> !strbuf
-    (if (and (fx>= blo 0) (fx<= blo bhi) (fx<= bhi (len base)) (fx>= rlo 0) (fx<= rlo rhi) (fx<= rhi (len ref)))
+    (if (and (fx>= blo 0) (fx<= blo bhi) (fx<= bhi (len base))
+             (fx>= rlo 0) (fx<= rlo rhi) (fx<= rhi (len ref)))
       (let* ((n0 (strbuf-len out)) ((out !strbuf) (resolve-span-core base blo bhi ref rlo rhi out)))
-        (if (fx> (strbuf-len out) n0) out (resolve-span-fb base blo bhi ref rlo rhi out)))
+        (if (fx> (strbuf-len out) n0) out
+          (match (resolve-str-fallback (sub base blo bhi) (sub ref rlo rhi))
+            ((res/Ok s) (strbuf-push-str! out s)) ((res/Err _) out))))
       out))
 
   ;; Fast-path string-to-string resolution reusing resolve-span-core without double fallback on error.
@@ -1257,7 +1259,19 @@
                 (query-scan-fast ,s (fx+ qv--stop 1) ,end ,form ,kmask ,vmask (cons (cons ,key qv--val) ,rev))))))
          (t (bad "invalid query syntax")))))
 
-  ;; Single-pass RFC 3986 query validation, splitting on '&'/'=', and decoding keys/values (self-tail-recursive).
+  ;; Decode a query key containing '%' or '+' and its optional value, then resume query-scan-fast.
+  (def- q-scan-enc-key ((s str) (i i64) (j i64) (end i64) (form bool) (kmask i64) (vmask i64) (rev QueryPairs)) -> (res/Result QueryPairs str)
+    (let (((kb !strbuf) (strbuf-new (fx+ (fx- j i) 16))))
+      (bind ((key (? str)) (kstop i64))
+        (q-decode-tail s j end kmask t form (if (fx< i j) (strbuf-push-slice! kb s i j) kb))
+        (cond
+          ((null key) (bad "invalid query syntax"))
+          ((fx= kstop end) (res/Ok (reverse (cons (cons key (if form "" nil)) rev))))
+          ((fx= (byte s kstop) 38)
+           (query-scan-fast s (fx+ kstop 1) end form kmask vmask (cons (cons key (if form "" nil)) rev)))
+          (t (q-val! s key (fx+ kstop 1) end form kmask vmask rev))))))
+
+  ;; Single-pass RFC 3986 query validation, splitting on '&'/'=', and decoding keys/values.
   (def- query-scan-fast ((s str) (i i64) (end i64) (form bool) (kmask i64) (vmask i64) (rev QueryPairs)) -> (res/Result QueryPairs str)
     (cond
       ((fx>= i end) (res/Ok (reverse rev)))
@@ -1269,15 +1283,7 @@
               (query-scan-fast s (fx+ j 1) end form kmask vmask (cons (cons (span s i j) (if form "" nil)) rev)))
              ((fx= (byte s j) 61) (q-val! s (span s i j) (fx+ j 1) end form kmask vmask rev))
              ((or (fx= (byte s j) 37) (and form (fx= (byte s j) 43)))
-              (let (((kb !strbuf) (strbuf-new (fx+ (fx- j i) 16))))
-                (bind ((key (? str)) (kstop i64))
-                  (q-decode-tail s j end kmask t form (if (fx< i j) (strbuf-push-slice! kb s i j) kb))
-                  (cond
-                    ((null key) (bad "invalid query syntax"))
-                    ((fx= kstop end) (res/Ok (reverse (cons (cons key (if form "" nil)) rev))))
-                    ((fx= (byte s kstop) 38)
-                     (query-scan-fast s (fx+ kstop 1) end form kmask vmask (cons (cons key (if form "" nil)) rev)))
-                    (t (q-val! s key (fx+ kstop 1) end form kmask vmask rev))))))
+              (q-scan-enc-key s i j end form kmask vmask rev))
              (t (bad "invalid query syntax")))))))
 
   ;; Decode an ordered query. Pass 'form for HTML form data or 'rfc3986 for literal plus and bare names.
@@ -1644,18 +1650,17 @@
       (and (fx>= cp 65536) (fx<= cp 1114109) (fx<= (fxand cp 65535) 65533)
         (or (fx< cp 917504) (fx>= cp 921600)))))
 
-  ;; Self-tail-recursive SWAR + scalar scan for pure-ASCII valid template literal bytes (O(1) Wasm32 stack).
-  (def- template-lit-ascii-go ((s str) (i i64) (n i64) (swar bool)) -> i64
-    (let ((p (if swar (swar-skip-qf s i n) i)))
-      (if (fx= p n) n
-        (let ((b (byte s p)))
-          (cond ((not (fx= (fxand (enc-lut! b) 3) 0)) (template-lit-ascii-go s (fx+ p 1) n nil))
-                ((and (fx= b 37) (fx> (escaped s p n) 0)) (template-lit-ascii-go s (fx+ p 3) n t))
-                (t p))))))
+  ;; Scalar tail scan for pure-ASCII valid template literal bytes (enc-lut! bit 3 = unreserved|reserved, or valid %XX).
+  (def- template-lit-ascii-tail ((s str) (i i64) (n i64)) -> i64
+    (if (fx= i n) n
+      (let ((b (byte s i)))
+        (cond ((not (fx= (fxand (enc-lut! b) 3) 0)) (template-lit-ascii-tail s (fx+ i 1) n))
+              ((and (fx= b 37) (fx> (escaped s i n) 0)) (template-lit-ascii s (fx+ i 3) n))
+              (t i)))))
 
   ;; 7-byte SWAR scan for pure-ASCII valid template literal bytes; stops at '{', non-ASCII, invalid byte, or n.
   (def- template-lit-ascii ((s str) (i i64) (n i64)) -> i64
-    (template-lit-ascii-go s i n t))
+    (template-lit-ascii-tail s (swar-skip-qf s i n) n))
 
   ;; Find the next expression boundary while checking raw literal characters and escape syntax.
   ;; Verified RFC 6570 Errata 6937 restores the apostrophe, a sub-delimiter, to the literal grammar.
@@ -1815,171 +1820,181 @@
       (explode (fxand (fxshr opf 8) 255))
       (t 44)))
 
-  ;; Compute remaining fuel and non-empty flag for a list composite before writing into out.
-  (def- (list-var-cost a) ((raw-xs a) (fuel i64) (head bool)) -> (values i64 bool)
-    (let ((xs (erase-any! raw-xs)))
-      (cond ((null xs) (values fuel head))
-            ((or (fx<= fuel 0) (not (pairp xs))) (values -1 head))
-            (t (list-var-cost (cdr xs) (fx- fuel 1) (if (null (car xs)) head nil))))))
-
-  ;; Expand a list composite into out (sentinel byte 0 at index 0), returning cleared out on error.
-  (def- (list-var a) ((raw-xs a) (name str) (mod i64) (opf i64) (head bool) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
+  ;; Expand a list composite into out, then tail-call template-expression for the remaining specs.
+  (def- (list-var a b c v) ((raw-xs a) (name str) (mod i64) (opf i64) (head bool)
+                            (rest-specs b) (rest-toks c) (env (map str v)) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
     (let ((xs (erase-any! raw-xs)))
       (cond
-        ((null xs) out)
-        ((or (fx<= fuel 0) (not (pairp xs))) (strbuf-clear! out))
+        ((null xs) (template-expression rest-specs rest-toks env (if head opf (fxand opf 1048575)) (fxor rem (fxshl fuel 17)) out))
+        ((or (fx<= fuel 0) (not (pairp xs))) (fail-sb! out))
         (t (let ((s (car xs)) (next (fx- fuel 1)))
              (cond
-               ((null s) (list-var (cdr xs) name mod opf head rem out next))
-               ((or (not (stringp s)) (fx> mod 0) (fx> (len s) 65536)) (strbuf-clear! out))
+               ((null s) (list-var (cdr xs) name mod opf head rest-specs rest-toks env rem out next))
+               ((or (not (stringp s)) (fx> mod 0) (fx> (len s) 65536)) (fail-sb! out))
                (t (let* ((sn (len s)) (explode (fx< mod 0)) (pb (composite-pb opf head explode))
                          (add-name (and (not (fx= (fxand opf 65536) 0)) (or head explode)))
                          (eq? (or (not (fx= (fxand opf 131072) 0)) (not (and explode (fx= sn 0)))))
                          (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) (if eq? 1 0)) 0)))))
-                    (if (fx< r1 sn) (strbuf-clear! out)
+                    (if (fx< r1 sn) (fail-sb! out)
                       (let (((out !strbuf) (push-item-pfx! pb add-name name eq? out)))
-                        (if (fx= sn 0) (list-var (cdr xs) name mod opf nil r1 out next)
+                        (if (fx= sn 0) (list-var (cdr xs) name mod opf nil rest-specs rest-toks env r1 out next)
                           (let* (((out !strbuf) (t-write! s sn (fxand (fxshr opf 18) 3) r1 out)) (l1 (strbuf-len out)))
-                            (if (fx< l1 (fx+ (fx- 65537 r1) sn)) (strbuf-clear! out)
-                              (list-var (cdr xs) name mod opf nil (fx- 65537 l1) out next))))))))))))))
+                            (if (fx< l1 (fx+ (fx- 65536 r1) sn)) (fail-sb! out)
+                              (list-var (cdr xs) name mod opf nil rest-specs rest-toks env (fx- 65536 l1) out next))))))))))))))
 
-  ;; Compute remaining fuel and non-empty flag for a map composite before writing into out.
-  (def- (map-var-cost k mv) ((ks (list k)) (m (map k mv)) (fuel i64) (head bool)) -> (values i64 bool)
-    (if (null ks) (values fuel head)
+  ;; Expand a map composite into out, charging undefined keys, then tail-call template-expression.
+  (def- (map-var k mv b c v) ((ks (list k)) (m (map k mv)) (name str) (mod i64) (opf i64) (head bool)
+                              (rest-specs b) (rest-toks c) (env (map str v)) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
+    (if (null ks) (template-expression rest-specs rest-toks env (if head opf (fxand opf 1048575)) (fxor rem (fxshl fuel 17)) out)
       (let ((key (car ks)))
-        (if (not (stringp key)) (values -1 head)
+        (if (not (stringp key)) (fail-sb! out)
           (let* ((kn (len key)) (next (fx- fuel (fx+ 1 (fxshr kn 6)))))
-            (if (or (fx> kn 65536) (fx< next 0)) (values -1 head)
-              (map-var-cost (cdr ks) m next (if (null (get m key)) head nil))))))))
-
-  ;; Expand a map composite into out (sentinel byte 0 at index 0), returning cleared out on error.
-  (def- (map-var k mv) ((ks (list k)) (m (map k mv)) (name str) (mod i64) (opf i64) (head bool)
-                        (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
-    (if (null ks) out
-      (let ((key (car ks)))
-        (if (not (stringp key)) (strbuf-clear! out)
-          (let* ((kn (len key)) (next (fx- fuel (fx+ 1 (fxshr kn 6)))))
-            (if (or (fx> kn 65536) (fx< next 0)) (strbuf-clear! out)
+            (if (or (fx> kn 65536) (fx< next 0)) (fail-sb! out)
               (let ((value (get m key)))
                 (cond
-                  ((null value) (map-var (cdr ks) m name mod opf head rem out next))
-                  ((or (not (stringp value)) (fx> mod 0) (fx> (len value) 65536)) (strbuf-clear! out))
+                  ((null value) (map-var (cdr ks) m name mod opf head rest-specs rest-toks env rem out next))
+                  ((or (not (stringp value)) (fx> mod 0) (fx> (len value) 65536)) (fail-sb! out))
                   (t (let* ((ks-s (erase-any! key)) (vs (erase-any! value)) (vn (len vs)) (explode (fx< mod 0))
                             (named (not (fx= (fxand opf 65536) 0))) (mode (fxand (fxshr opf 18) 3))
                             (pb (composite-pb opf head explode)) (add-name (and named (not explode) head))
                             (sep-b (cond ((not explode) 44) ((and named (fx= (fxand opf 131072) 0) (fx= vn 0)) 0) (t 61)))
                             (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if add-name (fx+ (len name) 1) 0)))))
-                       (if (fx< r1 (fx+ (fx+ kn vn) (if (fx> sep-b 0) 1 0))) (strbuf-clear! out)
-                         (let* (((out !strbuf) (push-item-pfx! pb add-name name t out)) (lk (fx- 65537 r1))
+                       (if (fx< r1 (fx+ (fx+ kn vn) (if (fx> sep-b 0) 1 0))) (fail-sb! out)
+                         (let* (((out !strbuf) (push-item-pfx! pb add-name name t out))
+                                (lk (fx- 65536 r1))
                                 ((out !strbuf) (if (fx= kn 0) out (t-write! ks-s kn mode r1 out)))
                                 (lk1 (if (fx= kn 0) lk (strbuf-len out))))
-                           (if (fx< lk1 (fx+ lk kn)) (strbuf-clear! out)
-                             (let ((r2 (fx- (fx- 65537 lk1) (if (fx> sep-b 0) 1 0))))
-                               (if (fx< r2 vn) (strbuf-clear! out)
-                                 (let* (((out !strbuf) (if (fx> sep-b 0) (strbuf-push-byte! out sep-b) out)) (lv (fx- 65537 r2))
+                           (if (fx< lk1 (fx+ lk kn)) (fail-sb! out)
+                             (let ((r2 (fx- (fx- 65536 lk1) (if (fx> sep-b 0) 1 0))))
+                               (if (fx< r2 vn) (fail-sb! out)
+                                 (let* (((out !strbuf) (if (fx> sep-b 0) (strbuf-push-byte! out sep-b) out))
+                                        (lv (fx- 65536 r2))
                                         ((out !strbuf) (if (fx= vn 0) out (t-write! vs vn mode r2 out)))
                                         (lv1 (if (fx= vn 0) lv (strbuf-len out))))
-                                   (if (fx< lv1 (fx+ lv vn)) (strbuf-clear! out)
-                                     (map-var (cdr ks) m name mod opf nil (fx- 65537 lv1) out next))))))))))))))))))
+                                   (if (fx< lv1 (fx+ lv vn)) (fail-sb! out)
+                                     (map-var (cdr ks) m name mod opf nil rest-specs rest-toks env (fx- 65536 lv1) out next))))))))))))))))))
 
   ;; Even a forged spec must pass safe integer comparisons before narrowing to a fixnum.
   (def- (template-mod a) ((raw a)) -> i64
-    (let ((x (erase-any! raw))) (cond ((eq x 0) 0) ((eq x -1) -1) ((and (numberp x) (>= x 1) (<= x 9999)) (int x)) (t -2))))
+    (let ((x (erase-any! raw)))
+      (cond ((eq x 0) 0) ((eq x -1) -1) ((and (numberp x) (>= x 1) (<= x 9999)) (int x)) (t -2))))
 
-  ;; Emit a string with a prefix modifier into out (sentinel byte 0 at index 0), clearing out on error.
-  (def- t-write-prefix! ((vx str) (name str) (mod i64) (opf i64) (rem i64) (out !strbuf)) -> !strbuf
-    (let* ((n (len vx)) (mode (fxand (fxshr opf 18) 3))
-           (end (cond ((fx> n 65536) -1) ((fx<= mod 0) n) ((fx>= (bytes-find-byte vx 0 0) 0) -1) (t (prefix-end vx 0 n mod mode)))))
-      (if (fx< end 0) (strbuf-clear! out)
-        (let* ((pb (if (not (fx= (fxand opf 1048576) 0)) (fxand opf 255) (fxand (fxshr opf 8) 255)))
-               (named (not (fx= (fxand opf 65536) 0))) (eq? (or (not (fx= (fxand opf 131072) 0)) (fx> end 0)))
-               (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ (len name) (if eq? 1 0)) 0)))))
-          (if (fx< r1 end) (strbuf-clear! out)
-            (let* (((out !strbuf) (push-item-pfx! pb named name eq? out)) (l0 (fx- 65537 r1))
-                   ((out !strbuf) (if (fx= end 0) out (t-write! vx end mode r1 out))) (l1 (if (fx= end 0) l0 (strbuf-len out))))
-              (if (fx< l1 (fx+ l0 end)) (strbuf-clear! out) out)))))))
+  ;; Cold handler for composites and non-zero modifiers in template-expression so the hot scalar loop stays in registers.
+  (def- (template-var-slow a b c v) ((val a) (name str) (mod i64) (tail b) (rest-toks c) (env (map str v))
+                                     (opf i64) (rem i64) (nfuel i64) (out !strbuf)) -> !strbuf
+    (let ((vx (erase-any! val)))
+      (cond
+        ((stringp vx)
+         (let* ((n (len vx)) (mode (fxand (fxshr opf 18) 3))
+                (end (cond ((fx> n 65536) -1)
+                           ((fx<= mod 0) n)
+                           ((fx>= (bytes-find-byte vx 0 0) 0) -1)
+                           (t (prefix-end vx 0 n mod mode)))))
+           (if (fx< end 0) (fail-sb! out)
+             (let* ((pb (if (not (fx= (fxand opf 1048576) 0)) (fxand opf 255) (fxand (fxshr opf 8) 255)))
+                    (named (not (fx= (fxand opf 65536) 0)))
+                    (eq? (or (not (fx= (fxand opf 131072) 0)) (fx> end 0)))
+                    (extra (fx+ (if (fx> pb 0) 1 0) (if named (fx+ (len name) (if eq? 1 0)) 0)))
+                    (r1 (fx- rem extra)))
+               (if (fx< r1 end) (fail-sb! out)
+                 (let* (((out !strbuf) (push-item-pfx! pb named name eq? out))
+                        (l0 (fx- 65536 r1))
+                        ((out !strbuf) (if (fx= end 0) out (t-write! vx end mode r1 out)))
+                        (l1 (if (fx= end 0) l0 (strbuf-len out))))
+                   (if (fx< l1 (fx+ l0 end)) (fail-sb! out)
+                     (template-expression tail rest-toks env (fxand opf 1048575)
+                       (fxor (fx- 65536 l1) (fxshl nfuel 17)) out))))))))
+        ((pairp vx) (list-var vx name mod opf t tail rest-toks env rem out nfuel))
+        ((and (mapp vx) (fx<= (map-len vx) 4096) (fx<= (map-len vx) nfuel))
+         (map-var (map-keys vx) vx name mod opf t tail rest-toks env rem out nfuel))
+        (t (fail-sb! out)))))
 
-  ;; Unified self-tail-recursive template expander (specs != nil expands expression specs, else pops next token).
-  (def- (template-walk a b v) ((raw-xs a) (raw-specs b) (env (map str v)) (opf i64) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
-    (let ((specs (erase-any! raw-specs)))
-      (if (not (null specs))
-        (if (or (fx<= fuel 0) (not (pairp specs)) (not (pairp (car specs)))) (strbuf-clear! out)
-          (let* ((spec (car specs)) (name (car spec)) (raw-mod (cdr spec)) (mod (if (eq raw-mod 0) 0 (template-mod raw-mod)))
-                 (tail (cdr specs)) (nfuel (fx- fuel 1)))
-            (if (or (fx< mod -1) (not (stringp name))) (strbuf-clear! out)
-              (let ((nn (len name)))
-                (if (or (fx= nn 0) (fx> nn 65536)
-                        (and (not (fx= (varchar-scan name 0 nn) nn)) (not (fx= (template-name-end name 0 nn t) nn))))
-                  (strbuf-clear! out)
-                  (let ((val (erase-any! (map-get-str env name))))
-                    (cond
-                      ((null val) (template-walk raw-xs tail env opf rem out nfuel))
-                      ((and (stringp val) (fx<= mod 0))
-                       (let* ((n (len val)) (mode (fxand (fxshr opf 18) 3))
-                              (pb (if (fx= (fxand opf 1048576) 0) (fxand (fxshr opf 8) 255) (fxand opf 255)))
-                              (named (not (fx= (fxand opf 65536) 0))) (add-eq (and named (or (not (fx= (fxand opf 131072) 0)) (fx> n 0))))
-                              (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ nn (if add-eq 1 0)) 0)))))
-                         (if (or (fx> n 65536) (fx< r1 n)) (strbuf-clear! out)
-                           (let* (((out !strbuf) (if (fx> pb 0) (strbuf-push-byte! out pb) out))
-                                  ((out !strbuf) (if named (strbuf-push-str! out name) out))
-                                  ((out !strbuf) (if add-eq (strbuf-push-byte! out 61) out)))
-                             (if (fx= n 0) (template-walk raw-xs tail env (fxand opf 1048575) r1 out nfuel)
-                               (let ((j (if (fx= mode 0) (enc-scan val 0 n 1) (enc-scan-tail val (if (fx>= n 16) (swar-skip-qf val 0 n) 0) n 3))))
-                                 (if (fx= j n)
-                                   (let (((out !strbuf) (if (fx= n 1) (strbuf-push-byte! out (byte val 0)) (strbuf-push-str! out val))))
-                                     (template-walk raw-xs tail env (fxand opf 1048575) (fx- r1 n) out nfuel))
-                                   (let* ((l0 (fx- 65537 r1)) ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out val 0 j) out))
-                                          ((out !strbuf) (if (fx= mode 0) (enc-write-tail! val j n 1 nil (fx- r1 j) out)
-                                                           (enc-write-res-tail! val j n (fx- r1 j) out)))
-                                          (l1 (strbuf-len out)))
-                                     (if (fx< l1 (fx+ l0 n)) (strbuf-clear! out)
-                                       (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65537 l1) out nfuel))))))))))
-                      ((stringp val)
-                       (let* (((o1 !strbuf) (t-write-prefix! val name mod opf rem out)) (l1 (strbuf-len o1)))
-                         (if (fx= l1 0) o1 (template-walk raw-xs tail env (fxand opf 1048575) (fx- 65537 l1) o1 nfuel))))
-                      ((pairp val)
-                       (bind (f1 hd1) (list-var-cost val nfuel t)
-                         (if (fx< f1 0) (strbuf-clear! out)
-                           (let* (((o1 !strbuf) (list-var val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
-                             (if (fx= l1 0) o1 (template-walk raw-xs tail env (if hd1 opf (fxand opf 1048575)) (fx- 65537 l1) o1 f1))))))
-                      ((and (mapp val) (fx<= (map-len val) 4096) (fx<= (map-len val) nfuel))
-                       (let ((ks (map-keys val)))
-                         (bind (f1 hd1) (map-var-cost ks val nfuel t)
-                           (if (fx< f1 0) (strbuf-clear! out)
-                             (let* (((o1 !strbuf) (map-var ks val name mod opf t rem out nfuel)) (l1 (strbuf-len o1)))
-                               (if (fx= l1 0) o1 (template-walk raw-xs tail env (if hd1 opf (fxand opf 1048575)) (fx- 65537 l1) o1 f1)))))))
-                      (t (strbuf-clear! out)))))))))
-        (let ((xs (erase-any! raw-xs)))
-          (cond
-            ((null xs) out)
-            ((or (fx<= fuel 0) (not (pairp xs))) (strbuf-clear! out))
-            (t (let ((part (car xs)) (next (fx- fuel 1)) (tail (cdr xs)))
-                 (if (not (and (vecp part) (fx= (len part) 4) (templatetoken-p part))) (strbuf-clear! out)
-                   (let ((literal (at part 1)) (op (at part 2)) (sp (at part 3)))
+  ;; Hot 6-register spec expander: handles plain scalars inline and delegates composites/prefixes to template-var-slow.
+  ;; opf bit 20 = first; rf = rem | (fuel << 17).
+  (def- (template-expression a b v) ((raw-xs a) (rest-toks b) (env (map str v)) (opf i64) (rf i64) (out !strbuf)) -> !strbuf
+    (let ((xs (erase-any! raw-xs)))
+      (cond
+        ((null xs) (template-walk rest-toks env (fxand rf 131071) out (fxshr rf 17)))
+        ((or (fx<= (fxshr rf 17) 0) (not (pairp xs)) (not (pairp (car xs)))) (fail-sb! out))
+        (t (let* ((spec (car xs)) (name (car spec)) (raw-mod (cdr spec)) (mod (if (eq raw-mod 0) 0 (template-mod raw-mod))))
+             (if (or (fx< mod -1) (not (stringp name))) (fail-sb! out)
+               (let ((nn (len name)))
+                 (if (or (fx= nn 0) (fx> nn 65536)
+                         (and (not (fx= (varchar-scan name 0 nn) nn))
+                              (not (fx= (template-name-end name 0 nn t) nn))))
+                   (fail-sb! out)
+                   (let ((val (erase-any! (map-get-str env name))) (tail (cdr xs))
+                         (rem (fxand rf 131071)) (nfuel (fx- (fxshr rf 17) 1)))
                      (cond
-                       ((stringp literal)
-                        (let ((n (len literal)))
-                          (if (or (fx> n 65536) (fx< rem n)) (strbuf-clear! out)
-                            (let ((j (template-lit-ascii literal 0 n)))
-                              (cond
-                                ((fx= j n)
-                                 (template-walk tail nil env 0 (fx- rem n) (if (fx= n 0) out (strbuf-push-str! out literal)) next))
-                                ((or (fx< (byte literal j) 128) (not (fx= (template-literal-end literal j n) n))) (strbuf-clear! out))
-                                (t (let* ((l0 (fx- 65537 rem)) ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out literal 0 j) out))
-                                          ((out !strbuf) (enc-write-res-tail! literal j n (fx- rem j) out)) (l1 (strbuf-len out)))
-                                     (if (fx< l1 (fx+ l0 n)) (strbuf-clear! out)
-                                       (template-walk tail nil env 0 (fx- 65537 l1) out next)))))))))
-                       ((and (null literal) (pairp sp))
-                        (let ((opf1 (op-info op)))
-                          (if (fx< opf1 0) (strbuf-clear! out) (template-walk tail sp env (fxor opf1 1048576) rem out next))))
-                       (t (strbuf-clear! out))))))))))))
+                       ((null val)
+                        (if (null tail) (template-walk rest-toks env rem out nfuel)
+                          (template-expression tail rest-toks env opf (fx- rf 131072) out)))
+                       ((and (stringp val) (fx<= mod 0))
+                        (let* ((n (len val)) (mode (fxand (fxshr opf 18) 3))
+                               (pb (if (fx= (fxand opf 1048576) 0) (fxand (fxshr opf 8) 255) (fxand opf 255)))
+                               (named (not (fx= (fxand opf 65536) 0)))
+                               (add-eq (and named (or (not (fx= (fxand opf 131072) 0)) (fx> n 0))))
+                               (r1 (fx- rem (fx+ (if (fx> pb 0) 1 0) (if named (fx+ nn (if add-eq 1 0)) 0)))))
+                          (if (or (fx> n 65536) (fx< r1 n)) (fail-sb! out)
+                            (let* (((out !strbuf) (if (fx> pb 0) (strbuf-push-byte! out pb) out))
+                                   ((out !strbuf) (if named (strbuf-push-str! out name) out))
+                                   ((out !strbuf) (if add-eq (strbuf-push-byte! out 61) out)))
+                              (if (fx= n 0)
+                                (template-expression tail rest-toks env (fxand opf 1048575) (fxor r1 (fxshl nfuel 17)) out)
+                                (let ((j (if (fx= mode 0) (enc-scan val 0 n 1) (enc-scan-tail val (if (fx>= n 16) (swar-skip-qf val 0 n) 0) n 3))))
+                                  (if (fx= j n)
+                                    (let (((out !strbuf) (if (fx= n 1) (strbuf-push-byte! out (byte val 0)) (strbuf-push-str! out val))))
+                                      (if (null tail) (template-walk rest-toks env (fx- r1 n) out nfuel)
+                                        (template-expression tail rest-toks env (fxand opf 1048575)
+                                          (fxor (fx- r1 n) (fxshl nfuel 17)) out)))
+                                    (let* ((l0 (fx- 65536 r1))
+                                           ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out val 0 j) out))
+                                           ((out !strbuf) (if (fx= mode 0)
+                                                            (enc-write-tail! val j n 1 nil (fx- r1 j) out)
+                                                            (enc-write-res-tail! val j n (fx- r1 j) out)))
+                                           (l1 (strbuf-len out)))
+                                      (if (fx< l1 (fx+ l0 n)) (fail-sb! out)
+                                        (template-expression tail rest-toks env (fxand opf 1048575)
+                                          (fxor (fx- 65536 l1) (fxshl nfuel 17)) out))))))))))
+                       (t (template-var-slow val name mod tail rest-toks env opf rem nfuel out))))))))))))
+
+  ;; Expand a template program in one pass into out with shared 65,536-byte output and 65,536-visit work caps.
+  (def- (template-walk a v) ((raw-xs a) (env (map str v)) (rem i64) (out !strbuf) (fuel i64)) -> !strbuf
+    (let ((xs (erase-any! raw-xs)))
+      (cond
+        ((null xs) out)
+        ((or (fx<= fuel 0) (not (pairp xs))) (fail-sb! out))
+        (t (let ((part (car xs)) (next (fx- fuel 1)) (tail (cdr xs)))
+             (if (not (and (vecp part) (fx= (len part) 4) (templatetoken-p part))) (fail-sb! out)
+               (let ((literal (at part 1)) (op (at part 2)) (specs (at part 3)))
+                 (cond
+                   ((stringp literal)
+                    (let ((n (len literal)))
+                      (if (or (fx> n 65536) (fx< rem n)) (fail-sb! out)
+                        (let ((j (template-lit-ascii literal 0 n)))
+                          (cond
+                            ((fx= j n)
+                             (template-walk tail env (fx- rem n)
+                               (if (fx= n 0) out (strbuf-push-str! out literal)) next))
+                            ((or (fx< (byte literal j) 128) (not (fx= (template-literal-end literal j n) n))) (fail-sb! out))
+                            (t (let* ((l0 (fx- 65536 rem))
+                                      ((out !strbuf) (if (fx> j 0) (strbuf-push-slice! out literal 0 j) out))
+                                      ((out !strbuf) (enc-write-res-tail! literal j n (fx- rem j) out))
+                                      (l1 (strbuf-len out)))
+                                 (if (fx< l1 (fx+ l0 n)) (fail-sb! out)
+                                   (template-walk tail env (fx- 65536 l1) out next)))))))))
+                   ((and (null literal) (pairp specs))
+                    (let ((opf (op-info op)))
+                      (if (fx< opf 0) (fail-sb! out)
+                        (template-expression specs tail env (fxor opf 1048576) (fxor rem (fxshl next 17)) out))))
+                   (t (fail-sb! out))))))))))
 
   ;; Expand strings, lists, and maps from a parsed program in one pass into an affine strbuf.
   (def (uri-template-expand a b) ((raw-template a) (raw-bindings b)) -> (res/Result str str)
     (let ((template (erase-any! raw-template)) (bindings (erase-any! raw-bindings)))
       (if (not (and (uri-template-p template) (mapp bindings))) (bad "expected a parsed template and a bindings map")
-        (let* (((out !strbuf) (template-walk (at template 1) nil bindings 0 65536 (strbuf-push-byte! (strbuf-new 128) 1) 65536))
+        (let* (((out !strbuf) (template-walk (at template 1) bindings 65536 (strbuf-new 128) 65536))
                (s (strbuf-to-str out)))
-          (if (fx= (len s) 0)
+          (if (and (fx= (len s) 1) (fx= (byte s 0) 0))
             (bad "invalid template value or expansion exceeds byte or work limit")
-            (res/Ok (sub s 1 (len s)))))))))
+            (res/Ok s)))))))

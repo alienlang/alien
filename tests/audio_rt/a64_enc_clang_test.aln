@@ -616,7 +616,7 @@
 ;; Probes target support separately first; compares header (incl. flags=0x2000), LC_SEGMENT_64, sections,
 ;; LC_BUILD_VERSION, LC_DYSYMTAB, nlist_64 (`n_type`, `n_sect`, `n_value`), AND resolved relocation target symbols!
 ;; Returns `1` on pass, `0` on skip, `-1` on failure.
-(def- check-one-macho-plat ((cc str) (tdir str) (triple str) (plat i64) (minos-opt (? i64)) (tag str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-one-macho-plat ((cc str) (tdir str) (triple str) (plat i64) (tag str)) -> i64 (!io !fs !fs-ro !exec)
   (if (not (probe-clang-target cc triple tdir (cat "m_" tag)))
     (progn (print (cat "[SKIP] a64_enc_clang_test (macho " tag "): clang lacks target " triple)) 0)
     (let* ((msrc (sh/path-join tdir (cat "m_" tag ".s")))
@@ -642,9 +642,7 @@
                            (oe/make-objsym "tbl0" (oe/SEC-RODATA) 0 16 nil)))
                (rels (list (oe/make-objreloc 0 "tbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
                            (oe/make-objreloc 4 "tbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0))))
-          (match (if (null minos-opt)
-                   (om/emit-macho64-reloc plat code ro 16 syms rels)
-                   (om/emit-macho64-reloc-minos plat minos-opt code ro 16 syms rels))
+          (match (om/emit-macho64-reloc plat code ro 16 syms rels)
             ((res/Err m) (progn (print-err (cat "[FAIL] emit-macho64-reloc(" tag "): " m)) -1))
             ((res/Ok ob)
              (let* ((c-reloff (u32-at cb 160)) (o-reloff (u32-at ob 160))
@@ -699,20 +697,20 @@
                  1
                  (progn (print-err (cat "[FAIL] obj_macho vs clang mismatch for " tag)) -1))))))))))
 
-;; Run Mach-O Clang cross-check across macOS 11.0, iOS 12.0, and iOS 14.0 Simulator, reporting ONLY verified platforms.
+;; Run Mach-O Clang cross-check across macOS 14.0, iOS 17.0, and iOS 17.0 Simulator, reporting ONLY verified platforms.
 (def- run-macho-clang-check ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (cc (sh/which "clang"))
     (if (equal cc "")
       (progn (print "[SKIP] a64_enc_clang_test (macho): clang not found") 0)
-      (let* ((r1 (check-one-macho-plat cc tdir "arm64-apple-macos11.0" (om/PLAT-MACOS) nil "macos"))
-             (r2 (if (fx>= r1 0) (check-one-macho-plat cc tdir "arm64-apple-ios12.0" (om/PLAT-IOS) nil "ios") -1))
-             (r3 (if (fx>= r2 0) (check-one-macho-plat cc tdir "arm64-apple-ios14.0-simulator" (om/PLAT-IOSSIM) nil "iossim") -1)))
+      (let* ((r1 (check-one-macho-plat cc tdir "arm64-apple-macos14.0" (om/PLAT-MACOS) "macos"))
+             (r2 (if (fx>= r1 0) (check-one-macho-plat cc tdir "arm64-apple-ios17.0" (om/PLAT-IOS) "ios") -1))
+             (r3 (if (fx>= r2 0) (check-one-macho-plat cc tdir "arm64-apple-ios17.0-simulator" (om/PLAT-IOSSIM) "iossim") -1)))
         (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0))
           1
           (let ((ok-plats (s/join-nonempty
-                            (append (if (fx= r1 1) (list "macOS 11") nil)
-                                    (append (if (fx= r2 1) (list "iOS 12") nil)
-                                            (if (fx= r3 1) (list "iOS Sim 14") nil)))
+                            (append (if (fx= r1 1) (list "macOS 14") nil)
+                                    (append (if (fx= r2 1) (list "iOS 17") nil)
+                                            (if (fx= r3 1) (list "iOS Sim 17") nil)))
                             " / ")))
             (if (equal ok-plats "") 0
               (progn

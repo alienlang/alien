@@ -15,24 +15,16 @@
     (let ((u (fxand x 4294967295)))
       (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-  ;; Sentinel out-of-i32 header values to -1 so agdl-begin never traps in i32-vec-set and agdl-finish rejects them.
-  (def- safe-hdr-i32 ((x i64)) -> i64
-    (if (or (fx< x -2147483648) (fx> x 2147483647)) -1 x))
-
   ;; meta i32-vec(8): [vw, vh, alpha-q16, tick, commit-seq, mutator-gen, cmd-count, byte-len]
   (struct AgDrawBuf (meta i32-vec) (overflow bool) (body strbuf))
 
   (def agdl-begin ((vw i64) (vh i64) (alpha-q16 i64) (tick i64)
                    (commit-seq i64) (mutator-gen i64) (cap-hint i64)) -> AgDrawBuf
-    (let* ((init-cap
-             (cond
-               ((fx< cap-hint 1024) 1024)
-               ((fx> cap-hint 131072) 131072)
-               (t cap-hint)))
+    (let* ((init-cap (if (fx< cap-hint 1024) 1024 (if (fx> cap-hint 131072) 131072 cap-hint)))
            (m0 (i32-vec-make 8 0))
-           (m1 (i32-vec-set m0 0 (safe-hdr-i32 vw)))
-           (m2 (i32-vec-set m1 1 (safe-hdr-i32 vh)))
-           (m3 (i32-vec-set m2 2 (safe-hdr-i32 alpha-q16)))
+           (m1 (i32-vec-set m0 0 vw))
+           (m2 (i32-vec-set m1 1 vh))
+           (m3 (i32-vec-set m2 2 alpha-q16))
            (m4 (i32-vec-set m3 3 (u32->i32 tick)))
            (m5 (i32-vec-set m4 4 (u32->i32 commit-seq)))
            (m6 (i32-vec-set m5 5 (u32->i32 mutator-gen)))
@@ -94,13 +86,8 @@
   ;; Depth-tagged 3D triangle (same 32-byte AGDL v1 op=5 record; 16-bit depth in aux16 for hardware Z-buffer).
   (def agdl-tri-z ((db AgDrawBuf) (flags i64) (z16 i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                    (x2 f64) (y2 f64) (rgba i64)) -> AgDrawBuf
-    (if (not (can-push? db 32))
-      (mark-ovf db)
-      (let ((zc
-              (cond
-                ((fx< z16 0) 0)
-                ((fx> z16 65535) 65535)
-                (t z16))))
+    (if (not (can-push? db 32)) (mark-ovf db)
+      (let ((zc (if (fx< z16 0) 0 (if (fx> z16 65535) 65535 z16))))
         (advance db 32
           (pu (pf (pf (pf (pf (pf (pf (pu (agdrawbuf-body db) (hdr 5 flags zc)) x0) y0) x1) y1) x2) y2) rgba)))))
 

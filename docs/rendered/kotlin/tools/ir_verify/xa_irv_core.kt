@@ -2373,8 +2373,7 @@ fun <V> xavCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: Map<
                                     xavStrEndsWithP(lbl, "_body") ||
                                     xavStrEndsWithP(lbl, "_ret") ||
                                     xavIsTgSublabelP(lbl)) &&
-                                !(lbl == fnName ||
-                                    lbl == fnName + "\$u" ||
+                                !(lbl == fnName + "\$u" ||
                                     lbl == fnName + "_body" ||
                                     lbl == fnName + "_ret" ||
                                     xavStrStartsWithP(lbl, fnName + "_tg"))) -> {

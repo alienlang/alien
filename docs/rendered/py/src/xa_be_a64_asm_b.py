@@ -2148,25 +2148,6 @@ def xa_be_a64_peep_run_r6_g4(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
             (d < 31) and
             (rn < 31) and
             pairp(r1) and
-            al_eq(head(head(r1)), sym("and-bm")) and
-            al_equal(nth(1, head(r1)), d) and
-            al_equal(nth(2, head(r1)), d) and
-            al_truthy((
-                lambda ir1:
-                    (
-                        lambda lo:
-                            (lambda hi: (al_bool((lo <= lsl_k)) and al_bool((hi < 63))))(al_wrap((lo + nth(4, head(r1)))))
-                    )((0 if al_num_eq(ir1, 0) else al_wrap((64 - ir1))))
-            )(nth(3, head(r1))))):
-            ir1 = nth(3, head(r1))
-            lo = (0 if al_num_eq(ir1, 0) else al_wrap((64 - ir1)))
-            hi = al_wrap((lo + nth(4, head(r1))))
-            repl = ([sym("movz"), d, 0, 0] if (hi < lsl_k) else [sym("ubfm"), d, rn, immr, al_wrap((hi - lsl_k))])
-            return xa_be_a64_peep_run_r6(cons(repl, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
-        elif (al_truthy(is_lsl) and
-            (d < 31) and
-            (rn < 31) and
-            pairp(r1) and
             (al_eq(head(head(r1)), sym("sbfm")) or al_eq(head(head(r1)), sym("ubfm"))) and
             al_equal(nth(1, head(r1)), d) and
             al_equal(nth(2, head(r1)), d) and
@@ -4240,10 +4221,9 @@ def xa_be_a64_tramp_rest_tc_x9(specs, acc):
 # Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 def xa_be_a64_tramp_shared_helpers():
     specs = xa_be_a64_tramp_tc_specs()
-    __th_1 = xa_be_a64_tramp_save_tc_x9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]])
-    __th_2 = cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1)
-    __th_3 = xa_be_a64_tramp_rest_tc_x9(specs, __th_2)
-    return reverse(__th_3)
+    a1 = xa_be_a64_tramp_save_tc_x9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]])
+    a2 = xa_be_a64_tramp_rest_tc_x9(specs, cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], a1))
+    return reverse(a2)
 
 # Emit inline or outlined AArch64 15-slot TC save onto `acc`.
 def xa_be_a64_tramp_save_tc_opt(tc_specs, base, out_p, acc):

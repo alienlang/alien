@@ -1,28 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 294" width="390" height="294" role="img" aria-label="Engine W1-W5: AlienTouch vs V8">
   <title>Engine W1-W5: AlienTouch vs V8</title>
-  <desc>Best AlienTouch engine arm #1 across W1-W5 workloads vs the fastest V8 JIT arm on each row.</desc>
+  <desc>AlienTouch AOT Release #1 across W1-W5 engine workloads vs V8 JIT.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="290.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="30.0" font-size="16.5" font-weight="700" fill="#f0f6fc">Engine W1-W5: AlienTouch vs V8</text>
-  <text x="16.0" y="50.0" font-size="13.0" fill="#94a3b8">Best Alien arm #1 on 5/5 vs fastest V8 (p50 us)</text>
+  <text x="16.0" y="50.0" font-size="13.0" fill="#94a3b8">alien-aot-release #1 on 5/5 (p50 us)</text>
   <text x="16.0" y="78.0" font-size="14.5" font-weight="700" fill="#f0f6fc">W1 500-Node</text>
-  <text x="370.0" y="78.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">111.1 vs 254.6 us</text>
+  <text x="370.0" y="78.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">123.7 vs 261.7 us</text>
   <rect x="16.0" y="86.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="86.0" width="154.3" height="10.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="86.0" width="167.0" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="120.0" font-size="14.5" font-weight="700" fill="#f0f6fc">W2 1K-Diff</text>
-  <text x="370.0" y="120.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">132.6 vs 278.2 us</text>
+  <text x="370.0" y="120.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">137.8 vs 301.7 us</text>
   <rect x="16.0" y="128.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="128.0" width="168.5" height="10.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="128.0" width="161.4" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="162.0" font-size="14.5" font-weight="700" fill="#f0f6fc">W3 10K-Lazy</text>
-  <text x="370.0" y="162.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">9.17 vs 10.36 us</text>
+  <text x="370.0" y="162.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">10.31 vs 12.46 us</text>
   <rect x="16.0" y="170.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="170.0" width="313.2" height="10.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="170.0" width="292.7" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="204.0" font-size="14.5" font-weight="700" fill="#f0f6fc">W4 10K-Bump</text>
-  <text x="370.0" y="204.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">3.26 vs 5.45 us</text>
+  <text x="370.0" y="204.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">3.49 vs 21.7 us</text>
   <rect x="16.0" y="212.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="212.0" width="211.6" height="10.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="212.0" width="56.6" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="246.0" font-size="14.5" font-weight="700" fill="#f0f6fc">W5 60-Chat</text>
-  <text x="370.0" y="246.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">20.7 vs 42.3 us</text>
+  <text x="370.0" y="246.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">27.0 vs 47.1 us</text>
   <rect x="16.0" y="254.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="254.0" width="173.1" height="10.0" rx="4" fill="#2dd4bf"/>
+  <rect x="16.0" y="254.0" width="202.8" height="10.0" rx="4" fill="#2dd4bf"/>
 </svg>

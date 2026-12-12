@@ -6894,8 +6894,7 @@ private fun xaAirRtW1dSimdFilterI32(): Any? {
                 listOf("lo", "i64"),
                 listOf("hi", "i64"),
                 listOf("mn", "i64"),
-                listOf("mx", "i64"),
-                listOf("k_lim", "i64")
+                listOf("mx", "i64")
             ),
             "->",
             listOf("i64"),
@@ -6946,105 +6945,78 @@ private fun xaAirRtW1dSimdFilterI32(): Any? {
                                             )
                                         ),
                                         listOf(
-                                            "if",
-                                            listOf("u<=", listOf("+", "k", 8L), "k_lim"),
-                                            listOf(
-                                                "progn",
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    0L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", "w", 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    4L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 8L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    8L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 16L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    12L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 24L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    16L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 32L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    20L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 40L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    24L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 48L), 7L)))
-                                                ),
-                                                listOf(
-                                                    "storex",
-                                                    "i32",
-                                                    "dst",
-                                                    "k",
-                                                    4L,
-                                                    28L,
-                                                    listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 56L), 7L)))
-                                                ),
-                                                listOf("set!", "k", listOf("+", "k", "cnt"))
-                                            ),
-                                            listOf(
-                                                "let",
-                                                listOf(listOf("rem", "i64", "cnt")),
-                                                listOf(
-                                                    "while",
-                                                    listOf(">", "rem", 0L),
-                                                    listOf(
-                                                        "storex",
-                                                        "i32",
-                                                        "dst",
-                                                        "k",
-                                                        4L,
-                                                        0L,
-                                                        listOf("trunc", "i32", listOf("+", "i", listOf("and", "w", 7L)))
-                                                    ),
-                                                    listOf("set!", "w", listOf("shr", "w", 8L)),
-                                                    listOf("set!", "k", listOf("+", "k", 1L)),
-                                                    listOf("set!", "rem", listOf("-", "rem", 1L))
-                                                )
-                                            )
-                                        )
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            0L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", "w", 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            4L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 8L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            8L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 16L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            12L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 24L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            16L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 32L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            20L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 40L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            24L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 48L), 7L)))
+                                        ),
+                                        listOf(
+                                            "storex",
+                                            "i32",
+                                            "dst",
+                                            "k",
+                                            4L,
+                                            28L,
+                                            listOf("trunc", "i32", listOf("+", "i", listOf("and", listOf("shr", "w", 56L), 7L)))
+                                        ),
+                                        listOf("set!", "k", listOf("+", "k", "cnt"))
                                     )
                                 ),
                                 listOf("set!", "cur", listOf("ptr+", "cur", 32L)),
@@ -8376,7 +8348,7 @@ private fun xaAirRtW1dBeamRun(): Any? {
                     "i64",
                     listOf("i64->ptr", "p"),
                     0L,
-                    listOf("or", listOf("shl", "totb", 8L), 56L)
+                    listOf("and", listOf("load", "i64", listOf("i64->ptr", "p"), 0L), -5L)
                 ),
                 listOf("ret", listOf("i64->val", listOf("or", "p", 5L)))
             )

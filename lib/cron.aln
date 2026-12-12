@@ -906,14 +906,11 @@
       (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (fx< (at v mid) sod) (daily-start v sod (fx+ mid 1) hi) (daily-start v sod lo mid)))))
 
-  ;; Copy a suffix of matching days' offsets into the reversed result list (self-tail-recursive for Wasm32 O(1) stack).
+  ;; Copy a suffix of one matching day's offsets into the reversed result list.
   (def- weekly-emit ((v i32-vec) (w i64) (z i64) (i i64) (left i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx= left 0) (reverse acc))
-      ((fx= i (len v))
-       (let* ((z1 (fx+ z 1)) (day (wday z1)) (next (seek w day 1))
-              (delta (if (fx< next 0) (fx- (fx+ 7 (lowbit w)) day) (fx- next day))))
-         (weekly-emit v w (fx+ z1 delta) 0 left acc)))
+      ((fx= i (len v)) (weekly-day v w (fx+ z 1) 0 left acc))
       (t (let ((c (fx+ (fx* z 86400) (at v i))))
            (if (fx> c (cron-max-time)) (reverse acc)
              (weekly-emit v w z (fx+ i 1) (fx- left 1) (cons c acc)))))))

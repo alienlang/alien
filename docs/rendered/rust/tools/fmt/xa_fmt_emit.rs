@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -17,21 +17,15 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Scan string literal state across [i, end)
-/// Tail-recursive counter for leading ASCII spaces on a line.
-// local
-fn xaf_count_lead_spaces_loop(s: String, i: i64, n: i64, acc: i64) -> i64 {
-    if (i >= n) {
-        acc
-    } else if (al_at(s, i) == 32) {
-        xaf_count_lead_spaces_loop(s, al_wrap((i + 1)), n, al_wrap((acc + 1)))
-    } else {
-        acc
-    }
-}
-
 /// Count leading ASCII space characters on a line to compute relative indentation shifts.
 pub fn xaf_count_lead_spaces(s: Val, i: Val, n: Val) -> Val {
-    xaf_count_lead_spaces_loop(s, i, n, 0)
+    if (i >= n) {
+        0
+    } else if (al_at(s, i) == 32) {
+        al_wrap((1 + xaf_count_lead_spaces(s, al_wrap((i + 1)), n)))
+    } else {
+        0
+    }
 }
 
 /// Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched.

@@ -829,11 +829,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
-/// aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
+/// Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
 [[nodiscard]] AlVal xa_air_m4b_tmpl_align(auto sst) {
   const auto pos = al_head(sst);
-  const auto pad = xa_align32_pad(pos);
+  const auto pad = xa_align16_pad(pos);
   if (pad == int64_t{0}) {
     return sst;
   } else {

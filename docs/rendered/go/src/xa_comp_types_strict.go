@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -448,82 +448,8 @@ func xaGtypTypeHasFnP(t0 any, subst any) any {
 	}
 }
 
-// True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
-func xaGtypNomNtP(t0 any, st0 any) any {
-	tbl := func() any { if (st0 == nil) { return nil }; return xaSbGetVal(" ?ntnoms", st0) }()
-	return alAnd(
-		(!(tbl == nil)),
-		func() any {
-			return func() any {
-				nm := xaGtypClaimNomName(t0)
-				return ((!(nm == nil)) && (!(alGet(tbl, nm) == nil)))
-			}()
-		},
-	)
-}
-
-// `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
-func xaGtypWithNtNoms(keys any, st0 any) any {
-	if (xaNteNeededP(st0) == nil) {
-		return st0
-	} else {
-		tbl := xaGtypNtNoms(keys, st0)
-		if (tbl == nil) {
-			return st0
-		} else {
-			return alPut(st0, " ?ntnoms", tbl)
-		}
-	}
-}
-
-// Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
-func xaGtypNtNoms(keys any, st0 any) any {
-	decls := xaGtypClaimDecls(keys, st0, nil)
-	if (decls == nil) {
-		return nil
-	} else {
-		return xaGtypNtFix(decls, nil, st0)
-	}
-}
-
-// Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
-func xaGtypNtFix(decls any, tbl any, st0 any) any {
-	r := xaGtypNtPass(decls, tbl, st0, nil, nil)
-	if alTruthy(nth(0, r)) {
-		return xaGtypNtFix(nth(2, r), nth(1, r), st0)
-	} else {
-		return tbl
-	}
-}
-
-// One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
-func xaGtypNtPass(decls any, tbl any, st0 any, moved any, pend any) any {
-	if (decls == nil) {
-		return []any{moved, tbl, pend}
-	} else {
-		d := alHead(decls)
-		st1 := func() any { if (tbl == nil) { return st0 }; return alPut(st0, " ?ntnoms", tbl) }()
-		if alTruthy(xaGtypAnyNtP(alTail(d), st1)) {
-			return xaGtypNtPass(alTail(decls), xaAvlPut(alHead(d), true, tbl), st0, true, pend)
-		} else {
-			return xaGtypNtPass(alTail(decls), tbl, st0, moved, alCons(d, pend))
-		}
-	}
-}
-
-// True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
-func xaGtypAnyNtP(ts any, st0 any) any {
-	if (ts == nil) {
-		return nil
-	} else if alTruthy(xaGtypTypeHasNtP(alHead(ts), st0, nil)) {
-		return true
-	} else {
-		return xaGtypAnyNtP(alTail(ts), st0)
-	}
-}
-
-// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
-// generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
+// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+// generic newtype application).
 func xaGtypTypeHasNtLoop(stk any, st0 any, subst any) any {
 	if (stk == nil) {
 		return nil
@@ -533,7 +459,7 @@ func xaGtypTypeHasNtLoop(stk any, st0 any, subst any) any {
 		if (d == nil) {
 			return xaGtypTypeHasNtLoop(rem, st0, subst)
 		} else if stringp(d) {
-			if (alTruthy(xaNtCodeP(d)) || alTruthy(xaGtypNomNtP(d, st0))) {
+			if alTruthy(xaNtCodeP(d)) {
 				return true
 			} else {
 				return xaGtypTypeHasNtLoop(rem, st0, subst)
@@ -541,7 +467,7 @@ func xaGtypTypeHasNtLoop(stk any, st0 any, subst any) any {
 		} else if (!pairp(d)) {
 			return xaGtypTypeHasNtLoop(rem, st0, subst)
 		} else if (alEqual(alHead(d), "g") || alEqual(alHead(d), "m")) {
-			if ((stringp(nth(1, d)) && (!(xaNtRep(nth(1, d), st0) == nil))) || alTruthy(xaGtypNomNtP(d, st0))) {
+			if (stringp(nth(1, d)) && (!(xaNtRep(nth(1, d), st0) == nil))) {
 				return true
 			} else {
 				s1 := xaRevPrepend(nth(2, d), rem)
@@ -574,8 +500,7 @@ func xaGtypTypeHasNtLoop(stk any, st0 any, subst any) any {
 	}
 }
 
-// True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
-// declared fields; O(1) nil when the module declares no newtypes).
+// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
 func xaGtypTypeHasNtP(t0 any, st0 any, subst any) any {
 	if (xaNteNeededP(st0) == nil) {
 		return nil
@@ -584,7 +509,7 @@ func xaGtypTypeHasNtP(t0 any, st0 any, subst any) any {
 		if (d == nil) {
 			return nil
 		} else if stringp(d) {
-			return alOr(xaNtCodeP(d), func() any { return xaGtypNomNtP(d, st0) })
+			return xaNtCodeP(d)
 		} else if (!pairp(d)) {
 			return nil
 		} else {

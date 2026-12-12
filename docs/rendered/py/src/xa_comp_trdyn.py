@@ -2110,15 +2110,15 @@ def xa_trdyn_cty_name(t0):
     else:
         return None
 
-# Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
-# `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+# Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
+# `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 def xa_trdyn_cty_find(stk, n):
     if ((stk is None) or (n > 256)):
         return None
     elif (not (xa_trdyn_cty_name(head(stk)) is None)):
         return xa_trdyn_cty_name(head(stk))
     elif (pairp(head(stk)) and
-        al_truthy(xa_str_in(head(head(stk)), "or", "ja")) and
+        al_equal(head(head(stk)), "or") and
         pairp(tail(head(stk))) and
         pairp(nth(1, head(stk)))):
         return xa_trdyn_cty_find(xa_append_fast(nth(1, head(stk)), tail(stk)), (n + 1))
@@ -2154,17 +2154,6 @@ def xa_trdyn_bi_opaque(hn, arg_vals, state, dyn):
         "hash",
         "vec->list",
         "vec-slice",
-        "vec-sub",
-        "vec-append",
-        "vec-take",
-        "vec-drop",
-        "vec-tail",
-        "vec-copy",
-        "vec-concat",
-        "pvec-ref",
-        "pvec-get",
-        "pvec-get-or",
-        "pvec-len",
         "slice",
         "sub",
         "car",
@@ -2192,21 +2181,6 @@ def xa_trdyn_bi_opaque(hn, arg_vals, state, dyn):
         "vec-get-or"
     )):
         return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, 0, 2)
-    elif al_truthy(xa_str_in(hn, "vec-push", "pvec-push", "pvec-set")):
-        return xa_trdyn_opaque_args(hn, arg_vals, state, dyn, 0, 1)
-    elif al_equal(hn, "pmap-vec"):
-        if (pairp(arg_vals) and pairp(tail(arg_vals))):
-            return xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(1, arg_vals), head(dyn)), state)
-        else:
-            return True
-    elif al_equal(hn, "pfold"):
-        if (pairp(arg_vals) and
-            pairp(tail(arg_vals)) and
-            pairp(tail(tail(arg_vals))) and
-            pairp(tail(tail(tail(arg_vals))))):
-            return xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(nth(3, arg_vals), head(dyn)), state)
-        else:
-            return True
     elif al_equal(hn, "map"):
         return xa_trdyn_opaque_keys(hn, arg_vals, state, dyn)
     else:
@@ -2217,7 +2191,7 @@ def xa_trdyn_opaque_args(hn, vals, state, dyn, i, lim):
     if ((pairp(vals) is None) or (i >= lim)):
         return True
     else:
-        _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(head(vals), head(dyn)), state)
+        _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(head(vals), head(dyn)), state)
         return xa_trdyn_opaque_args(hn, tail(vals), state, dyn, (i + 1), lim)
 
 # Opacity check of the key positions (even indices) of a `map` literal.
@@ -2225,7 +2199,7 @@ def xa_trdyn_opaque_keys(hn, vals, state, dyn):
     if (pairp(vals) is None):
         return True
     else:
-        _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref_raw(head(vals), head(dyn)), state)
+        _c = xa_trdyn_opaque_chk(hn, xa_gtyp_deref(head(vals), head(dyn)), state)
         return xa_trdyn_opaque_keys(hn, (tail(tail(vals)) if pairp(tail(vals)) else None), state, dyn)
 
 # `equal` / `eq` over two argument types: fails on a dyn operand, else answers the builtin's `bool`.

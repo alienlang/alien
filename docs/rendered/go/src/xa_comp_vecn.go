@@ -672,11 +672,7 @@ func xaGtypUnifyVn(t1 any, t2 any, rem any, subst any, n any) any {
 		}
 	} else if alTruthy(xaGtypVnP(t1)) {
 		if alEqual(t2, nth(1, t1)) {
-			if (xaGtypEffClaimNegP(nth(2, t1), subst) == nil) {
-				return xaGtypUnifyLoopN(rem, subst, n)
-			} else {
-				return alCons(nil, subst)
-			}
+			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (alEqual(nth(1, t1), "vec") &&
 			pairp(t2) &&
 			alEqual(alHead(t2), "g") &&

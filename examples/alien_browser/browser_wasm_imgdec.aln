@@ -28,8 +28,6 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
 
-(def- hex-lo ((nib i64)) -> i64 (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib)))
-
 (def- jesc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str sb)
     (let ((b (byte s i)))
@@ -39,75 +37,23 @@
         ((fx= b 10) (jesc-go s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
         ((fx= b 13) (jesc-go s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
         ((fx= b 9)  (jesc-go s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
-        ((fx< b 32)
-         (jesc-go s (fx+ i 1) n
-           (strbuf-push-byte!
-             (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (hex-lo (fxshr b 4)))
-             (hex-lo (fxand b 15)))))
+        ((fx< b 32) (jesc-go s (fx+ i 1) n sb))
         (t (jesc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
-;; Stream packed `[w:u32-le][h:u32-le][rgba...]` directly into `out-ptr` in 64 KiB slices (zero 32 MiB peak copy!).
-(def- write-u8v-chunks! ((rgba u8-vec) (off i64) (rem i64) (dst any)) -> i64 !ffi
-  (if (fx<= rem 0)
-    0
-    (let* ((chunk (if (fx> rem 65536) 65536 rem))
-           (s (bytes-from-tvec rgba off chunk)))
-      (ffi-write-bytes dst chunk s)
-      (write-u8v-chunks! rgba (fx+ off chunk) (fx- rem chunk) (ffi-ptr-add dst chunk)))))
-
-(def- write-packed-bm! ((bm pt/BitmapAsset) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((bw (pt/bitmapasset-w bm))
-         (bh (pt/bitmapasset-h bm))
-         (rgba (pt/bitmapasset-rgba bm))
-         (px-bytes (fxshl (fx* bw bh) 2))
-         (tot (fx+ 8 px-bytes)))
-    (cond
-      ((or (fx<= bw 0) (fx<= bh 0) (fx> bw (max-img-dim)) (fx> bh (max-img-dim))
-           (fx< (u8-vec-len rgba) px-bytes)) -1)
-      ((or (ffi-ptr-null? out-ptr) (fx< out-cap tot)) (fx- -1 tot))
-      (t
-       (let* (((s0 !strbuf) (strbuf-new 8))
-              ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
-              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
-              ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
-              ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
-              ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
-              ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
-              ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
-              ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
-         (ffi-write-bytes out-ptr 8 (strbuf-to-str s8))
-         (write-u8v-chunks! rgba 0 px-bytes (ffi-ptr-add out-ptr 8))
-         tot)))))
-
-(def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)))
+(def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 (def- tag-end-byte? ((b i64)) -> bool (or (ws? b) (fx= b 62) (fx= b 47)))
 
 (def- skip-ws ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
 
-(def- trim-ws-right ((s str) (lo i64) (hi i64)) -> i64
-  (if (and (fx> hi lo) (ws? (byte s (fx- hi 1)))) (trim-ws-right s lo (fx- hi 1)) hi))
-
-(def- trim-str ((s str)) -> str
-  (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-ws-right s a n)))
-    (if (fx>= a b) "" (sub s a b))))
-
-;; HTML5-accurate tag-end scanner: enters quoted attribute value state ONLY immediately after `=` (+ optional OWS),
-;; so a bare quote inside an attribute name (`<img a'>`) never swallows `>`.
-;; st: 0 = before/in attr name, 1 = saw `=` awaiting value start, 34 = in `"..."`, 39 = in `'...'`.
-(def- find-gt ((s str) (i i64) (n i64) (st i64)) -> i64
+(def- find-gt ((s str) (i i64) (n i64) (q i64)) -> i64
   (if (fx>= i n) n
     (let ((b (byte s i)))
       (cond
-        ((or (fx= st 34) (fx= st 39)) (find-gt s (fx+ i 1) n (if (fx= b st) 0 st)))
-        ((fx= b 62) i)
-        ((fx= st 1)
-         (cond
-           ((ws? b) (find-gt s (fx+ i 1) n 1))
-           ((or (fx= b 34) (fx= b 39)) (find-gt s (fx+ i 1) n b))
-           (t (find-gt s (fx+ i 1) n 0))))
-        ((fx= b 61) (find-gt s (fx+ i 1) n 1))
-        (t (find-gt s (fx+ i 1) n 0))))))
+        ((and (fx= q 0) (or (fx= b 34) (fx= b 39))) (find-gt s (fx+ i 1) n b))
+        ((and (fx> q 0) (fx= b q)) (find-gt s (fx+ i 1) n 0))
+        ((and (fx= q 0) (fx= b 62)) i)
+        (t (find-gt s (fx+ i 1) n q))))))
 
 ;; Bounded byte search inside `[i, end)` so attribute parsing never scans past tag close `gt` (strictly O(tag-len)).
 (def- find-byte-in ((s str) (i i64) (end i64) (ch i64)) -> i64
@@ -120,11 +66,13 @@
     (let ((b (byte s i)))
       (if (or (ws? b) (fx= b 62) (and (fx= b 47) (fx= (fx+ i 1) gt))) i (skip-unquoted-val s (fx+ i 1) gt)))))
 
-(def- last-tok-start ((s str) (lo i64) (i i64)) -> i64
-  (if (and (fx> i lo) (not (ws? (byte s (fx- i 1)))) (not (fx= (byte s (fx- i 1)) 47)))
-    (last-tok-start s lo (fx- i 1)) i))
+(def- trim-ws-right ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (ws? (byte s (fx- hi 1)))) (trim-ws-right s lo (fx- hi 1)) hi))
 
-;; Extract trimmed `src` attribute value from `<img ...>` tag slice `s[a, gt)` (handles `<img/src=...>`, O(tag-len)).
+(def- last-tok-start ((s str) (lo i64) (i i64)) -> i64
+  (if (and (fx> i lo) (not (ws? (byte s (fx- i 1))))) (last-tok-start s lo (fx- i 1)) i))
+
+;; Extract `src` attribute value from `<img ...>` tag slice `s[a, gt)` (strictly O(tag-len), case-insensitive).
 (def- extract-img-src ((s str) (lo str) (i i64) (gt i64)) -> str
   (let ((i0 (skip-ws s i gt)))
     (if (fx>= i0 gt) ""
@@ -140,65 +88,24 @@
                        (let ((p (find-byte-in s vs gt qb))) (if (fx< p 0) gt p))
                        (skip-unquoted-val s vs gt))))
             (if (equal k "src")
-              (trim-str (sub s vs ve))
+              (sub s vs ve)
               (extract-img-src s lo (if (fx> qb 0) (fx+ ve 1) ve) gt))))))))
 
-;; HTML5 §13.2.5.42-50 comment end scanner honoring abrupt `<!-->`, `<!--->`, `-->`, and `--!>`.
-(def- find-comment-end ((lo str) (pos i64) (n i64)) -> i64
-  (cond
-    ((fx>= pos n) n)
-    ((fx= (byte lo pos) 62) (fx+ pos 1))
-    ((and (fx< (fx+ pos 1) n) (fx= (byte lo pos) 45) (fx= (byte lo (fx+ pos 1)) 62)) (fx+ pos 2))
-    (t
-     (let ((ec1 (string-find lo "-->" pos))
-           (ec2 (string-find lo "--!>" pos)))
-       (cond
-         ((and (fx>= ec1 0) (or (fx< ec2 0) (fx<= ec1 ec2))) (fx+ ec1 3))
-         ((fx>= ec2 0) (fx+ ec2 4))
-         (t n))))))
-
-;; HTML5 raw-text / RCDATA end-tag scanner requiring exact delimiter (`ws`, `/`, or `>`) after `</tag`!
-;; Seals `</scriptX><img src='data:...'>` parser-differential image spoofing.
-(def- find-rawtext-close ((lo str) (needle str) (nl i64) (i i64) (n i64)) -> i64
-  (let ((p (string-find lo needle i)))
-    (if (fx< p 0)
-      n
-      (let ((after (fx+ p nl)))
-        (if (and (fx< after n) (tag-end-byte? (byte lo after)))
-          (let ((gt (find-gt lo after n 0))) (if (fx>= gt n) n (fx+ gt 1)))
-          (find-rawtext-close lo needle nl (fx+ p 2) n))))))
-
-;; Forward-only nested `<svg>...</svg>` matcher honoring comments, CDATA, whitespace in `</svg >`,
-;; and quoted attributes inside every nested element so `<rect title="<svg>"/>` never inflates depth.
+;; Forward-only nested `<svg>...</svg>` matcher honoring comments, quoted attributes, and self-closing `<svg .../>`.
 (def- find-svg-close ((lo str) (i i64) (n i64) (dep i64)) -> i64
-  (if (fx>= i n)
-    -1
+  (if (fx>= i n) -1
     (let ((lt (bytes-find-byte lo i 60)))
-      (cond
-        ((fx< lt 0) -1)
-        ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
-         (let ((ec (find-comment-end lo (fx+ lt 4) n)))
-           (if (fx>= ec n) -1 (find-svg-close lo ec n dep))))
-        ((and (fx<= (fx+ lt 9) n) (equal (sub lo lt (fx+ lt 9)) "<![cdata["))
-         (let ((ec (string-find lo "]]>" (fx+ lt 9))))
-           (if (fx< ec 0) -1 (find-svg-close lo (fx+ ec 3) n dep))))
-        ((and (fx<= (fx+ lt 6) n) (equal (sub lo lt (fx+ lt 5)) "</svg") (tag-end-byte? (byte lo (fx+ lt 5))))
-         (let ((gt (find-gt lo (fx+ lt 5) n 0)))
-           (cond
-             ((fx>= gt n) -1)
-             ((fx= dep 1) (fx+ gt 1))
-             (t (find-svg-close lo (fx+ gt 1) n (fx- dep 1))))))
-        ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<svg") (tag-end-byte? (byte lo (fx+ lt 4))))
-         (let* ((gt (find-gt lo (fx+ lt 4) n 0))
-                (sc? (and (fx> gt lt) (fx< gt n) (fx= (byte lo (fx- gt 1)) 47))))
-           (if (fx>= gt n) -1 (find-svg-close lo (fx+ gt 1) n (if sc? dep (fx+ dep 1))))))
-        ;; Skip over any other start/end tag using quote-aware `find-gt` so `<rect title="<svg>"/>` is skipped cleanly.
-        ((and (fx< (fx+ lt 1) n)
-              (let ((c1 (byte lo (fx+ lt 1))))
-                (or (and (fx>= c1 97) (fx<= c1 122)) (fx= c1 47) (fx= c1 33) (fx= c1 63))))
-         (let ((gt (find-gt lo (fx+ lt 1) n 0)))
-           (if (fx>= gt n) -1 (find-svg-close lo (fx+ gt 1) n dep))))
-        (t (find-svg-close lo (fx+ lt 1) n dep))))))
+      (if (fx< lt 0) -1
+        (cond
+          ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
+           (let ((ec (string-find lo "-->" (fx+ lt 4)))) (if (fx< ec 0) -1 (find-svg-close lo (fx+ ec 3) n dep))))
+          ((and (fx<= (fx+ lt 6) n) (equal (sub lo lt (fx+ lt 6)) "</svg>"))
+           (if (fx= dep 1) (fx+ lt 6) (find-svg-close lo (fx+ lt 6) n (fx- dep 1))))
+          ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<svg") (tag-end-byte? (byte lo (fx+ lt 4))))
+           (let* ((gt (find-gt lo (fx+ lt 4) n 0))
+                  (sc? (and (fx> gt lt) (fx< gt n) (fx= (byte lo (fx- gt 1)) 47))))
+             (if (fx>= gt n) -1 (find-svg-close lo (fx+ gt 1) n (if sc? dep (fx+ dep 1))))))
+          (t (find-svg-close lo (fx+ lt 1) n dep)))))))
 
 (def- push-item! ((sb !strbuf) (first bool) (key str) (kind str) (pl str)) -> !strbuf
   (let* (((b1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
@@ -211,103 +118,44 @@
          ((b8 !strbuf) (strbuf-push-str! b7 "\"}")))
     b8))
 
-;; Nested `<template>...</template>` inert-content skipper with depth counter so nested templates stay inert.
-(def- skip-template-nested ((lo str) (i i64) (n i64) (dep i64)) -> i64
-  (if (or (fx>= i n) (fx<= dep 0)) i
-    (let ((lt (bytes-find-byte lo i 60)))
-      (cond
-        ((fx< lt 0) n)
-        ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
-         (skip-template-nested lo (find-comment-end lo (fx+ lt 4) n) n dep))
-        ((and (fx<= (fx+ lt 10) n) (equal (sub lo lt (fx+ lt 9)) "<template") (tag-end-byte? (byte lo (fx+ lt 9))))
-         (let ((gt (find-gt lo (fx+ lt 9) n 0)))
-           (skip-template-nested lo (if (fx>= gt n) n (fx+ gt 1)) n (fx+ dep 1))))
-        ((and (fx<= (fx+ lt 11) n) (equal (sub lo lt (fx+ lt 10)) "</template") (tag-end-byte? (byte lo (fx+ lt 10))))
-         (let ((gt (find-gt lo (fx+ lt 10) n 0)))
-           (if (fx= dep 1) (if (fx>= gt n) n (fx+ gt 1))
-             (skip-template-nested lo (if (fx>= gt n) n (fx+ gt 1)) n (fx- dep 1)))))
-        ((and (fx< (fx+ lt 1) n)
-              (let ((c1 (byte lo (fx+ lt 1)))) (or (and (fx>= c1 97) (fx<= c1 122)) (fx= c1 47))))
-         (let ((gt (find-gt lo (fx+ lt 1) n 0)))
-           (skip-template-nested lo (if (fx>= gt n) n (fx+ gt 1)) n dep)))
-        (t (skip-template-nested lo (fx+ lt 1) n dep))))))
-
-;; Zero-HTML5 bounded inline media scanner (`idata:<ord>` + `iseq:<ord>`) aligned with HTML5 tokenizer rules
-;; for comments (abrupt/standard/`--!>`), bogus comments (`<?`/`<!`), raw-text/RCDATA/nested-template blocks, and quote-aware tags.
+;; Zero-HTML5 bounded inline media scanner (`idata:<ord>` + `iseq:<ord>`) skipping comments/script/style.
 (def- scan-inline-go ((s str) (lo str) (i i64) (n i64) (cap i64) (cnt i64)
                       (di i64) (si i64) (first bool) (sb !strbuf)) -> str
   (if (or (fx>= i n) (fx>= cnt cap))
     (strbuf-to-str (strbuf-push-byte! sb 93))
     (let ((lt (bytes-find-byte s i 60)))
-      (cond
-        ((fx< lt 0) (strbuf-to-str (strbuf-push-byte! sb 93)))
-        ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
-         (scan-inline-go s lo (find-comment-end lo (fx+ lt 4) n) n cap cnt di si first sb))
-        ;; Bogus comments `<?...>` and `<!...>` (including `<!DOCTYPE ...>`).
-        ((and (fx< (fx+ lt 1) n) (or (fx= (byte lo (fx+ lt 1)) 63) (fx= (byte lo (fx+ lt 1)) 33)))
-         (let ((gt (bytes-find-byte lo (fx+ lt 2) 62)))
-           (scan-inline-go s lo (if (fx< gt 0) n (fx+ gt 1)) n cap cnt di si first sb)))
-        ;; Raw-text / RCDATA / inert-content elements with exact tag-name delimiter check on closing tag.
-        ((and (fx<= (fx+ lt 8) n) (equal (sub lo lt (fx+ lt 7)) "<script") (tag-end-byte? (byte lo (fx+ lt 7))))
-         (let ((gt (find-gt lo (fx+ lt 7) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</script" 8 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 7) n) (equal (sub lo lt (fx+ lt 6)) "<style") (tag-end-byte? (byte lo (fx+ lt 6))))
-         (let ((gt (find-gt lo (fx+ lt 6) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</style" 7 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 7) n) (equal (sub lo lt (fx+ lt 6)) "<title") (tag-end-byte? (byte lo (fx+ lt 6))))
-         (let ((gt (find-gt lo (fx+ lt 6) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</title" 7 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 10) n) (equal (sub lo lt (fx+ lt 9)) "<textarea") (tag-end-byte? (byte lo (fx+ lt 9))))
-         (let ((gt (find-gt lo (fx+ lt 9) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</textarea" 10 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<xmp") (tag-end-byte? (byte lo (fx+ lt 4))))
-         (let ((gt (find-gt lo (fx+ lt 4) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</xmp" 5 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 8) n) (equal (sub lo lt (fx+ lt 7)) "<iframe") (tag-end-byte? (byte lo (fx+ lt 7))))
-         (let ((gt (find-gt lo (fx+ lt 7) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</iframe" 8 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 9) n) (equal (sub lo lt (fx+ lt 8)) "<noembed") (tag-end-byte? (byte lo (fx+ lt 8))))
-         (let ((gt (find-gt lo (fx+ lt 8) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</noembed" 9 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 10) n) (equal (sub lo lt (fx+ lt 9)) "<noframes") (tag-end-byte? (byte lo (fx+ lt 9))))
-         (let ((gt (find-gt lo (fx+ lt 9) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</noframes" 10 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 10) n) (equal (sub lo lt (fx+ lt 9)) "<noscript") (tag-end-byte? (byte lo (fx+ lt 9))))
-         (let ((gt (find-gt lo (fx+ lt 9) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</noscript" 10 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 6) n) (equal (sub lo lt (fx+ lt 5)) "<math") (tag-end-byte? (byte lo (fx+ lt 5))))
-         (let ((gt (find-gt lo (fx+ lt 5) n 0)))
-           (scan-inline-go s lo (find-rawtext-close lo "</math" 6 (if (fx>= gt n) n (fx+ gt 1)) n) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 11) n) (equal (sub lo lt (fx+ lt 10)) "<plaintext") (tag-end-byte? (byte lo (fx+ lt 10))))
-         (strbuf-to-str (strbuf-push-byte! sb 93)))
-        ((and (fx<= (fx+ lt 10) n) (equal (sub lo lt (fx+ lt 9)) "<template") (tag-end-byte? (byte lo (fx+ lt 9))))
-         (let ((gt (find-gt lo (fx+ lt 9) n 0)))
-           (scan-inline-go s lo (skip-template-nested lo (if (fx>= gt n) n (fx+ gt 1)) n 1) n cap cnt di si first sb)))
-        ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<img") (tag-end-byte? (byte lo (fx+ lt 4))))
-         (let* ((gt (find-gt s (fx+ lt 4) n 0))
-                (src (extract-img-src s lo (fx+ lt 4) gt))
-                (ls (bytes-ascii-downcase src))
-                (is-di (and (fx>= (len ls) 11) (fx<= (len src) 262144) (equal (sub ls 0 11) "data:image/"))))
-           (if is-di
-             (scan-inline-go s lo (fx+ gt 1) n cap (fx+ cnt 1) (fx+ di 1) si nil
-               (push-item! sb first (cat "idata:" (lim/lim-i64->str di)) "data" src))
-             (scan-inline-go s lo (fx+ gt 1) n cap cnt di si first sb))))
-        ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<svg") (tag-end-byte? (byte lo (fx+ lt 4))))
-         (let* ((gt (find-gt lo (fx+ lt 4) n 0))
-                (sc? (and (fx> gt lt) (fx< gt n) (fx= (byte lo (fx- gt 1)) 47)))
-                (end (cond ((fx>= gt n) -1) (sc? (fx+ gt 1)) (t (find-svg-close lo (fx+ gt 1) n 1))))
-                (nxt (if (fx> end lt) end n))
-                (pl (if (and (fx> end lt) (fx<= (fx- end lt) 65536)) (sub s lt end) "")))
-           (if (fx> (len pl) 0)
-             (scan-inline-go s lo nxt n cap (fx+ cnt 1) di (fx+ si 1) nil
-               (push-item! sb first (cat "iseq:" (lim/lim-i64->str si)) "svg" pl))
-             (scan-inline-go s lo nxt n cap cnt di si first sb))))
-        ;; Skip any other HTML start/end tag using quote-aware `find-gt` so `<div title="<img src='data:...'>">` never spoofs!
-        ((and (fx< (fx+ lt 1) n)
-              (let ((c1 (byte lo (fx+ lt 1)))) (or (and (fx>= c1 97) (fx<= c1 122)) (fx= c1 47))))
-         (let ((gt (find-gt lo (fx+ lt 1) n 0)))
-           (scan-inline-go s lo (if (fx>= gt n) n (fx+ gt 1)) n cap cnt di si first sb)))
-        (t (scan-inline-go s lo (fx+ lt 1) n cap cnt di si first sb))))))
+      (if (fx< lt 0)
+        (strbuf-to-str (strbuf-push-byte! sb 93))
+        (cond
+          ((and (fx<= (fx+ lt 4) n) (equal (sub lo lt (fx+ lt 4)) "<!--"))
+           (let ((ec (string-find lo "-->" (fx+ lt 4))))
+             (scan-inline-go s lo (if (fx< ec 0) n (fx+ ec 3)) n cap cnt di si first sb)))
+          ((and (fx<= (fx+ lt 8) n) (equal (sub lo lt (fx+ lt 7)) "<script") (tag-end-byte? (byte lo (fx+ lt 7))))
+           (let ((ec (string-find lo "</script" (fx+ lt 7))))
+             (scan-inline-go s lo (if (fx< ec 0) n (fx+ ec 9)) n cap cnt di si first sb)))
+          ((and (fx<= (fx+ lt 7) n) (equal (sub lo lt (fx+ lt 6)) "<style") (tag-end-byte? (byte lo (fx+ lt 6))))
+           (let ((ec (string-find lo "</style" (fx+ lt 6))))
+             (scan-inline-go s lo (if (fx< ec 0) n (fx+ ec 8)) n cap cnt di si first sb)))
+          ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<img") (tag-end-byte? (byte lo (fx+ lt 4))))
+           (let* ((gt (find-gt s (fx+ lt 4) n 0))
+                  (src (extract-img-src s lo (fx+ lt 4) gt))
+                  (ls (bytes-ascii-downcase src))
+                  (is-di (and (fx>= (len ls) 11) (fx<= (len src) 262144) (equal (sub ls 0 11) "data:image/"))))
+             (if is-di
+               (scan-inline-go s lo (fx+ gt 1) n cap (fx+ cnt 1) (fx+ di 1) si nil
+                 (push-item! sb first (cat "idata:" (str di)) "data" src))
+               (scan-inline-go s lo (fx+ gt 1) n cap cnt di si first sb))))
+          ((and (fx<= (fx+ lt 5) n) (equal (sub lo lt (fx+ lt 4)) "<svg") (tag-end-byte? (byte lo (fx+ lt 4))))
+           (let* ((gt (find-gt lo (fx+ lt 4) n 0))
+                  (sc? (and (fx> gt lt) (fx< gt n) (fx= (byte lo (fx- gt 1)) 47)))
+                  (end (cond ((fx>= gt n) -1) (sc? (fx+ gt 1)) (t (find-svg-close lo (fx+ gt 1) n 1))))
+                  (nxt (if (fx> end lt) end n))
+                  (pl (if (and (fx> end lt) (fx<= (fx- end lt) 65536)) (sub s lt end) "")))
+             (if (fx> (len pl) 0)
+               (scan-inline-go s lo nxt n cap (fx+ cnt 1) di (fx+ si 1) nil
+                 (push-item! sb first (cat "iseq:" (str si)) "svg" pl))
+               (scan-inline-go s lo nxt n cap cnt di si first sb))))
+          (t (scan-inline-go s lo (fx+ lt 1) n cap cnt di si first sb)))))))
 
 ;; Sandbox status JSON reporting exact 64 MiB max_pages=1024 and no_eh=true confinement.
 (def browser-imgdec-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
@@ -316,7 +164,7 @@
     (write-out "{\"ok\":true,\"version\":\"18.0\",\"sandbox\":\"imgdec-64m\",\"max_pages\":1024,\"max_bytes\":67108864,\"no_eh\":true,\"codecs\":[\"png\",\"jpeg\",\"gif\",\"webp\",\"bmp\",\"svg\"]}"
                out-buf out-cap)))
 
-;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]` (chunked zero-copy out).
+;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]`.
 (def browser-imgdec-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64)
                                        (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -324,11 +172,11 @@
          (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
     (t
      (with-arena
-       (match (wic/web-decode-image-entry (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
+       (match (wic/web-decode-image-packed (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
          ((res/Err _) -1)
-         ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap)))))))
+         ((res/Ok packed) (write-out packed out-ptr out-cap)))))))
 
-;; Decode `data:image/*` URI (<= 256 KiB) into packed RGBA (<= 2048x2048, chunked zero-copy out).
+;; Decode `data:image/*` URI (<= 256 KiB) into packed RGBA (<= 2048x2048).
 (def browser-imgdec-decode-data-uri-rgba ((uri-ptr any) (uri-len i64)
                                           (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -337,7 +185,11 @@
      (with-arena
        (match (wic/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
          ((res/Err _) -1)
-         ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap)))))))
+         ((res/Ok bm)
+          (if (or (fx> (pt/bitmapasset-w bm) (max-img-dim)) (fx> (pt/bitmapasset-h bm) (max-img-dim)))
+            -1
+            (let ((packed (wic/web-pack-bitmap-rgba bm)))
+              (if (fx= (len packed) 0) -1 (write-out packed out-ptr out-cap))))))))))
 
 ;; Extract inline `data:image/*` and `<svg>` items from raw HTML without linking html5* into the 64 MiB sandbox.
 (def browser-imgdec-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
@@ -368,8 +220,8 @@
                    (nf (len fs))
                    (w (if (fx> nf 0) (gif/gifframe-width (at fs 0)) 0))
                    (h (if (fx> nf 0) (gif/gifframe-height (at fs 0)) 0)))
-              (write-out (cat "{\"ok\":true,\"width\":" (lim/lim-i64->str w) ",\"height\":" (lim/lim-i64->str h)
-                              ",\"frames\":" (lim/lim-i64->str nf) "}") out-ptr out-cap)))))))))
+              (write-out (cat "{\"ok\":true,\"width\":" (str w) ",\"height\":" (str h)
+                              ",\"frames\":" (str nf) "}") out-ptr out-cap)))))))))
 
 (export-c "browser_imgdec_status_json" browser-imgdec-status-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)

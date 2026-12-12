@@ -1182,7 +1182,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
+/// Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
 // local
 [[nodiscard]] AlVal xa_be_a64_rt_fixed_arity_1_g2(auto rt_name) {
@@ -1205,6 +1205,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         } else if (al_equal(rt_name, "rt_b_bytes_i64_at") ||
           al_equal(rt_name, "rt_b_bytes_u32_at") ||
           al_equal(rt_name, "rt_b_bytes_u64_at") ||
+          al_equal(rt_name, "rt_b_bytes_find_non_ascii") ||
           al_equal(rt_name, "rt_b_char_code_at") ||
           al_equal(rt_name, "rt_b_f32_vec_make") ||
           al_equal(rt_name, "rt_b_i32_vec_make") ||
@@ -1335,14 +1336,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{24}:
       {
         if (al_equal(rt_name, "rt_arena_unwind_to_depth")) {
-          return int64_t{2};
-        } else {
-          return int64_t{-1};
-        }
-      }
-      case int64_t{25}:
-      {
-        if (al_equal(rt_name, "rt_b_bytes_find_non_ascii")) {
           return int64_t{2};
         } else {
           return int64_t{-1};

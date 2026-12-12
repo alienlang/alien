@@ -2036,11 +2036,7 @@ func xaBeA64LowerFusedBr(bid any, lastIns any, term any, nextBid any, airFn any,
 			dataMap,
 			st,
 		)
-		if alEqual(alHead(res), "never") {
-			return xaBeA64EmitJumpToBref(bid, fbref, nextBid, airFn, ctx, alTail(res))
-		} else {
-			return xaBeA64EmitCcBr(alHead(res), bid, tbref, fbref, nextBid, airFn, ctx, alTail(res))
-		}
+		return xaBeA64EmitCcBr(alHead(res), bid, tbref, fbref, nextBid, airFn, ctx, alTail(res))
 	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 211 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3073,44 +3073,9 @@ template <typename A = AlVal>
   }
 }
 
-/// Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
-/// type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
-/// improper tails verbatim so malformed field lists stay rejected.
-[[nodiscard]] AlVal xae_mod_promote_fields(auto fields, auto typs, auto tpset, auto acc) {
-  if (al_is_null(fields)) {
-    return al_reverse(acc);
-  } else if (!al_is_pair(fields)) {
-    return xae_rev_onto(acc, fields);
-  } else {
-    const auto sp = al_head(fields);
-    const auto bare = (al_is_sym(sp) && (!al_is_null(sp)) && (!(al_eq(sp, true))));
-    if (al_is_null(bare)) {
-      return xae_mod_promote_fields(al_tail(fields), typs, tpset, al_cons(sp, acc));
-    } else {
-      const auto fnm = al_string_downcase(al_str(sp));
-      const auto ar = al_get(typs, fnm);
-      const auto prom = [&]() -> AlVal {
-        if (al_is_int(ar)) {
-          return (ar == int64_t{0});
-        } else if (al_has(tpset, fnm) && (al_len(fnm) > int64_t{0}) && (!(al_at_c<0>(fnm) == int64_t{33}))) {
-          return true;
-        } else {
-          return xae_promotable_builtin_p(sp);
-        }
-      }();
-      return xae_mod_promote_fields(
-        al_tail(fields),
-        typs,
-        tpset,
-        al_cons(al_if(al_truthy(prom), [&]() { return al_list(al_sym(fnm), sp); }, [&]() { return sp; }), acc)
-      );
-    }
-  }
-}
-
-/// Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
-/// variant names and field types, and keeping malformed variants and improper tails verbatim.
-[[nodiscard]] AlVal xae_mod_rw_data_vars(auto vars, auto curmod, auto typs, auto tpset, auto env, auto acc) {
+/// Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
+/// malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+[[nodiscard]] AlVal xae_mod_rw_data_vars(auto vars, auto curmod, auto tpset, auto env, auto acc) {
   if (al_is_null(vars)) {
     return al_reverse(acc);
   } else if (!al_is_pair(vars)) {
@@ -3120,22 +3085,14 @@ template <typename A = AlVal>
     if (al_is_sym(v)) {
       const auto vn = al_string_downcase(al_str(v));
       const auto nv = al_if(al_is_null(curmod), [&]() { return v; }, [&]() { return al_sym(al_cat(curmod, "/", vn)); });
-      return xae_mod_rw_data_vars(al_tail(vars), curmod, typs, tpset, env, al_cons(nv, acc));
+      return xae_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(nv, acc));
     } else if (al_is_pair(v)) {
       const auto vn = al_string_downcase(al_str(al_head(v)));
       const auto nv = al_if(al_is_null(curmod), [&]() { return al_head(v); }, [&]() { return al_sym(al_cat(curmod, "/", vn)); });
-      const auto fspecs = xae_mod_promote_fields(al_tail(v), typs, tpset, nullptr);
-      const auto rfs = xae_mod_rw_struct_fields(fspecs, tpset, env, nullptr);
-      return xae_mod_rw_data_vars(
-        al_tail(vars),
-        curmod,
-        typs,
-        tpset,
-        env,
-        al_cons(al_cons(nv, rfs), acc)
-      );
+      const auto rfs = xae_mod_rw_struct_fields(al_tail(v), tpset, env, nullptr);
+      return xae_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(al_cons(nv, rfs), acc));
     } else {
-      return xae_mod_rw_data_vars(al_tail(vars), curmod, typs, tpset, env, al_cons(v, acc));
+      return xae_mod_rw_data_vars(al_tail(vars), curmod, tpset, env, al_cons(v, acc));
     }
   }
 }
@@ -3664,8 +3621,7 @@ template <typename A = AlVal>
         [[maybe_unused]] const auto _pchk = al_if(al_truthy(xae_proper_list_p(f)), [&]() { return true; }, [&]() { return xae_raise("Struct error: malformed struct form"); });
         const auto tpset = xae_tparam_set(al_at_c<2>(hinfo), AlMap{});
         const auto typs = map_merge(outer_types, xae_mod_all_types_map(al_narrow<std::vector<AlVal>>(env)));
-        const auto fields0 = xae_mod_raw_struct_fields(al_tail(al_tail(f)), tpset, typs);
-        const auto fields = xae_mod_promote_fields(fields0, typs, tpset, nullptr);
+        const auto fields = xae_mod_raw_struct_fields(al_tail(al_tail(f)), tpset, typs);
         const auto qname = al_if(al_is_null(curmod), [&]() { return al_at_c<0>(hinfo); }, [&]() { return al_cat(curmod, "/", al_at_c<0>(hinfo)); });
         [[maybe_unused]] const auto _fchk = xae_validate_fields(fields, "Struct error", qname, AlMap{});
         const auto nhdr = xae_mod_rw_top_hdr(al_head(al_tail(f)), curmod);
@@ -3680,9 +3636,8 @@ template <typename A = AlVal>
       } else if (al_equal(hn, "data")) {
         const auto hinfo = xae_parse_type_hdr(al_head(al_tail(f)), "Data error");
         const auto tpset = xae_tparam_set(al_at_c<2>(hinfo), AlMap{});
-        const auto typs = map_merge(outer_types, xae_mod_all_types_map(al_narrow<std::vector<AlVal>>(env)));
         const auto nhdr = xae_mod_rw_top_hdr(al_head(al_tail(f)), curmod);
-        const auto nvs = xae_mod_rw_data_vars(al_tail(al_tail(f)), curmod, typs, tpset, env, nullptr);
+        const auto nvs = xae_mod_rw_data_vars(al_tail(al_tail(f)), curmod, tpset, env, nullptr);
         return xae_mod_rw_top_list_u(
           outer_types,
           al_tail(forms),

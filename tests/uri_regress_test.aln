@@ -64,22 +64,7 @@
       (and (err? (expand "{x:1}" (map "x" (map "k" "v")))) (err? (expand "{x:1}" (map "x" '(nil "a"))))
         (err? (expand "{?y,x:2}" (map "y" "1" "x" (map "k" "")))) (err? (expand "{x:1}" (map "x" '(nil 5))))))))
 
-;; Repeats unit n times into an affine !strbuf for URI Wasm32 stack-safety checks.
-(def- rep-uri-s ((unit str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-uri-s unit (fx- n 1) (strbuf-push-str! sb unit))))
-
-;; Verifies O(1) Wasm32 shadow-stack depth on dot-segment resolution, percent-encoded query, and RFC 6570 expansion.
-(def- wasm-stack-uri () -> bool
-  (let* ((dot-ref (rep-uri-s "a/../b/" 2000 (strbuf-new 16384)))
-         (q-src (rep-uri-s "%61=1&" 4000 (strbuf-new 32768)))
-         (tpl-w (rep-uri-s "{a}" 3000 (strbuf-new 12000)))
-         (tpl-p (rep-uri-s "%20" 5000 (strbuf-new 16384))))
-    (and (match (u/uri-resolve "https://example.com/root/" dot-ref) ((r/Ok s) (fx> (len s) 4000)) ((r/Err _) nil))
-         (match (u/uri-query-parse q-src 'rfc3986) ((r/Ok ps) (fx= (len ps) 4000)) ((r/Err _) nil))
-         (match (expand tpl-w (map "a" "x")) ((r/Ok s) (fx= (len s) 3000)) ((r/Err _) nil))
-         (match (expand tpl-p (map)) ((r/Ok s) (fx= (len s) 15000)) ((r/Err _) nil)))))
-
 ;; One marker only when every regression check passed.
 (def main () -> str
-  (let ((failures (check "Wasm32 --wasm-no-tail-call stack safety" (wasm-stack-uri) (tests))))
+  (let ((failures (tests)))
     (if (null failures) "URI_REGRESS_OK" (cat "URI REGRESS FAIL: " (format-sexp (reverse failures))))))

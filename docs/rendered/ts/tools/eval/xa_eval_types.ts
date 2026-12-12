@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 192 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 189 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2832,67 +2832,13 @@ export function xaeFieldTexprP(texpr: unknown, tpset: unknown, smap: unknown): u
   }
 }
 
-/**
- * Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
- * excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
- */
-export function xaePromotableBuiltinP(sp: unknown): boolean {
-  return (
-    al_truthy(xaeAtomicTypeSymP(sp))
-      ? (() => {
-        const s = stringDowncase(al_str(sp));
-        return (
-          al_bool((!(al_equal(s, "t")))) &&
-          (al_bool((!(al_equal(s, "nil")))) && al_bool((!(al_equal(s, "_")))))
-        );
-      })()
-      : null
-  );
-}
-
-/**
- * Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
- * type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
- * preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
- */
-export function xaeRewriteFieldsTypePromote(fields: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
-    return reverse(acc);
-  } else if ((!pairp(fields))) {
-    return xaeRevOnto(acc, fields);
-  } else {
-    const sp = head(fields);
-    const bare = (symbolp(sp) && (al_bool((!(sp === null))) && al_bool((!(al_eq(sp, true))))));
-    if ((bare === null)) {
-      return xaeRewriteFieldsTypePromote(tail(fields), smap, tpset, cons(sp, acc));
-    } else {
-      const fnm = stringDowncase(al_str(sp));
-      const ar = xaeLookupTdeclArity(fnm, smap);
-      const prom = ((!(ar === null)) ? al_bool((ar === 0n)) : ((tpset.has(fnm) && (al_len(fnm) > 0n) && (!(al_at(fnm, 0n) === 33n))) ? true : xaePromotableBuiltinP(sp)));
-      return xaeRewriteFieldsTypePromote(tail(fields), smap, tpset, cons((al_truthy(prom) ? [stringToSymbol(fnm), sp] : sp), acc));
-    }
-  }
-}
-
-/** Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails. */
-export function xaePromoteDataVariants(vs: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((vs === null)) {
-    return reverse(acc);
-  } else if ((!pairp(vs))) {
-    return xaeRevOnto(acc, vs);
-  } else if (pairp(head(vs))) {
-    return xaePromoteDataVariants(tail(vs), smap, tpset, cons(cons(head(head(vs)), xaeRewriteFieldsTypePromote(tail(head(vs)), smap, tpset, null)), acc));
-  } else {
-    return xaePromoteDataVariants(tail(vs), smap, tpset, cons(head(vs), acc));
-  }
-}
-
-/**
- * Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
- * auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
- */
+/** Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list. */
 export function xaeDefstructRawFields(r2: unknown, tpset: unknown, smap: unknown): unknown {
-  const raw = ((r2 === null) ? null : (al_truthy(xaeT21aCarrierR2P(r2)) ? xaeT21aUnwrapCarrierR2(r2) : (((tail(r2) === null) && ((head(r2) === null) || pairp(head(r2)))) ? (() => {
+  if ((r2 === null)) {
+    return null;
+  } else if (al_truthy(xaeT21aCarrierR2P(r2))) {
+    return xaeT21aUnwrapCarrierR2(r2);
+  } else if (((tail(r2) === null) && ((head(r2) === null) || pairp(head(r2))))) {
     const f0 = head(r2);
     if ((f0 === null)) {
       return null;
@@ -2904,8 +2850,9 @@ export function xaeDefstructRawFields(r2: unknown, tpset: unknown, smap: unknown
     } else {
       return f0;
     }
-  })() : r2)));
-  return xaeRewriteFieldsTypePromote(raw, smap, tpset, null);
+  } else {
+    return r2;
+  }
 }
 
 /** Extracts normalized runtime type descriptors for each declared struct or ADT variant field. */
@@ -3570,10 +3517,8 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
       const tpredsym = stringToSymbol((tlow + "-p"));
       const _rtp = xaeChkReservedName(tpredsym);
       const smap0 = xaeSmapAddAllTparams(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams), stringToSymbol(("__typ_params:" + tlow)), al_at(hinfo, 2n)), al_at(hinfo, 2n));
-      const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
       const _vchk = xaeDataPrecheckLoop(tlow, tail(args), 0n);
-      const pvars = xaePromoteDataVariants(tail(args), smap0, tpset, null);
-      const vspecs = xaeDataValidateLoop(tlow, pvars, 0n, smap0, new Map(), null, tpset);
+      const vspecs = xaeDataValidateLoop(tlow, tail(args), 0n, smap0, new Map(), null, xaeTparamSet(al_at(hinfo, 2n), new Map()));
       const smapd = mapPut(mapPut(smap0, bkey, tlow), stringToSymbol(("__dtype:" + tlow)), cons(baseTag, xaeProperListLenLoop(vspecs, 0n)));
       const g1 = xaeGenvWithStructs(
         genv,
@@ -3581,10 +3526,10 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
           (ntparams === 0n)
             ? smapd
             : xaeEvarRegister(
-              mapPut(smapd, stringToSymbol(("__gslots:" + tlow)), [sym("data"), xaeGslotVariants(pvars, al_at(hinfo, 2n), null)]),
+              mapPut(smapd, stringToSymbol(("__gslots:" + tlow)), [sym("data"), xaeGslotVariants(tail(args), al_at(hinfo, 2n), null)]),
               tlow,
               al_at(hinfo, 2n),
-              xaeVariantFieldTypes(pvars, null)
+              xaeVariantFieldTypes(tail(args), null)
             )
         )
       );
@@ -3877,11 +3822,7 @@ function xaeT15RegDataVs(vs: unknown, dn: string, tps: unknown, smap: unknown): 
         ? smap
         : (() => {
           const vn = stringDowncase(al_str(vsym));
-          const ftys = (
-            pairp(v)
-              ? xaeT15DataVftys(xaeRewriteFieldsTypePromote(tail(v), smap, xaeTparamSet(tps, new Map()), null), null)
-              : null
-          );
+          const ftys = (pairp(v) ? xaeT15DataVftys(tail(v), null) : null);
           if ((tps === null)) {
             return mapPut(mapPut(smap, stringToSymbol(("__t15_ctor:" + vn)), stringToSymbol(dn)), stringToSymbol(("__t15_vftys:" + vn)), ftys);
           } else {

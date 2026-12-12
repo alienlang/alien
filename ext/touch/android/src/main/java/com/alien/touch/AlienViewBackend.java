@@ -106,12 +106,6 @@ public interface AlienViewBackend {
     void bindEvent(long nodeId, int evKind, long handlerId, long viewEpoch);
     void setFrame(long nodeId, int xQ4, int yQ4, int wQ4, int hQ4);
 
-    /** Optional Pass-2 batch bracket so backends can coalesce multi-prop updates per node. */
-    default void beginApplyBatch() {}
-
-    /** Flush any mutations deferred during beginApplyBatch() before presentation/commit. */
-    default void endApplyBatch() {}
-
     /** Present declarative modal/navigation stack root IDs synchronously. */
     default void presentStack(long[] rootIds) {}
 

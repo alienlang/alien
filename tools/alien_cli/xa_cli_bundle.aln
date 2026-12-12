@@ -223,33 +223,13 @@
         (xac-macro-hex64-loop s (fx+ i 1))
         nil))))
 
-;; Split stdout lines from a batched stat invocation, ignoring a single trailing newline.
-(def- xac-stat-split-lines ((s str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((nl (bytes-find-byte s i 10))
-           (end (if (fx< nl 0) n nl))
-           (ln (xac-trim (sub s i end))))
-      (xac-stat-split-lines s (if (fx< nl 0) n (fx+ nl 1)) n (cons ln acc)))))
-
-;; Stat metadata for multiple paths in one `/usr/bin/stat` call, returning matching lines or nil on error.
-(def- xac-macro-stat-fps ((paths xac-StrList)) -> any (!fs-ro !exec !try)
-  (if (null paths)
-    nil
-    (let* ((cmd (if (xac-host-is-macos-p)
-                  (append (list "/usr/bin/stat" "-L" "-f" "%d:%i:%z:%m:%c:%Xp" "--") paths)
-                  (append (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%y:%z:%f" "--") paths)))
-           (ex (sys-exec cmd "")))
-      (if (not (fx= (car ex) 0))
-        nil
-        (let* ((raw (nth 1 ex))
-               (lines (xac-stat-split-lines raw 0 (len raw) nil)))
-          (if (fx= (len lines) (len paths)) lines nil))))))
-
 ;; Stat metadata for large (>256 KiB) compiler binaries capturing device, inode, size, mtime/ctime (ns on Linux), and mode.
 (def- xac-macro-compiler-stat-fp ((path str)) -> any (!fs-ro !exec !try)
-  (let ((lines (xac-macro-stat-fps (list path))))
-    (if (and (pairp lines) (fx> (len (car lines)) 0)) (car lines) nil)))
+  (let* ((ex (if (xac-host-is-macos-p)
+               (sys-exec (list "/usr/bin/stat" "-L" "-f" "%d:%i:%z:%m:%c:%Xp" "--" path) "")
+               (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%y:%z:%f" "--" path) "")))
+         (fp (xac-trim (nth 1 ex))))
+    (if (and (fx= (car ex) 0) (fx> (len fp) 0)) fp nil)))
 
 ;; Read a verified private 64-hex cached compiler SHA-256 sidecar, or nil on miss/corruption.
 (def- xac-macro-read-comp-sha ((cf str)) -> any (!fs-ro !try)
@@ -302,16 +282,13 @@
       nil)))
 
 ;; Hash small compilers/wrappers (<=256 KiB) directly in-process with zero forks; cache full SHA-256 of larger
-;; binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`,
-;; reusing an optional precomputed stat fingerprint `pre-sfp` to avoid duplicate `/usr/bin/stat` forks.
-(def- xac-macro-compiler-digest-fp ((dir str) (path str) (size i64) (pre-sfp any)) -> any (!fs !exec !try)
+;; binaries (<=64 MiB) in a private `comp_*.sha256` sidecar keyed by `(path, dev:ino:size:mtime_ns:ctime_ns:mode)`.
+(def- xac-macro-compiler-digest ((dir str) (path str) (size i64)) -> any (!fs !exec !try)
   (let ((r (xa-try (lambda ()
                     (if (fx<= size 262144)
                       (let ((body (read-file path)))
                         (if (fx= (len body) size) (xac-macro-digest body) nil))
-                      (let ((sfp (if (and (stringp pre-sfp) (fx> (len pre-sfp) 0))
-                                   pre-sfp
-                                   (xac-macro-compiler-stat-fp path))))
+                      (let ((sfp (xac-macro-compiler-stat-fp path)))
                         (cond
                           ((null sfp) nil)
                           ((fx> size 67108864) (cat "stat:" sfp))
@@ -328,32 +305,17 @@
                                    nil))))))))))))
     (if (eq (at r 0) 'ok) (at r 1) nil)))
 
-;; Compute or load the verified compiler binary SHA-256 digest without a precomputed stat fingerprint.
-(def- xac-macro-compiler-digest ((dir str) (path str) (size i64)) -> any (!fs !exec !try)
-  (xac-macro-compiler-digest-fp dir path size nil))
-
-;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`),
-;; optionally reusing a pre-verified `#(real-path stat-tuple digest)` record to avoid a second `/usr/bin/stat` fork.
-(def- xac-macro-context-with ((opts xac-Opts) (compiler str) (pre-comp any)) -> any (!fs !exec !try)
+;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
+;; Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
+(def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs !exec !try)
   (let* ((dir (xac-macro-cache-dir opts))
-         (reuse (and dir pre-comp (stringp (at pre-comp 0)) (stringp (at pre-comp 2))
-                     (equal (at pre-comp 1) (xac-try-stat (at pre-comp 0)))))
-         (path (cond ((null dir) nil) (reuse (at pre-comp 0)) (t (xac-realpath compiler))))
-         (st (cond ((null path) nil) (reuse (at pre-comp 1)) (t (xac-try-stat path))))
-         (digest (cond
-                   ((null st) nil)
-                   (reuse (at pre-comp 2))
-                   ((xac-stat-regular-p st) (xac-macro-compiler-digest dir path (car st)))
-                   (t nil)))
+         (path (if dir (xac-realpath compiler) nil))
+         (st (if path (xac-try-stat path) nil))
+         (digest (if (xac-stat-regular-p st) (xac-macro-compiler-digest dir path (car st)) nil))
          (mode (if (get opts "acr") "acr" "stock")))
     (if (and digest (equal st (xac-try-stat path)))
       (cons dir (format-sexp (list path st digest mode)))
       nil)))
-
-;; Bind both tiers to the resolved compiler's stat tuple, full content fingerprint, and runtime mode (`acr` vs `stock`).
-;; Failed probes bypass caching, and ACR vs non-ACR cache entries stay strictly isolated.
-(def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs !exec !try)
-  (xac-macro-context-with opts compiler nil))
 
 ;; Invalidate pre-fix cache entries while keeping whole-program and private-module namespaces distinct.
 (def- xac-macro-key ((ctx any) (kind str) (src str)) -> str
@@ -482,136 +444,6 @@
         (if (eq (at r 0) 'ok) (at r 1) (list 1 "" (format-sexp (at r 1)))))
       (list 1 "" (cdr st)))))
 
-;; Collect exported macro names of a module from its `(export ...)` headers and local macro set `mset`.
-(def- xac-t2-exported-macs ((hdrs (list any)) (mset xac-StrSet) (acc xac-StrList)) -> xac-StrList
-  (if (or (null hdrs) (fx= (map-len mset) 0))
-    acc
-    (let ((h (car hdrs)))
-      (if (and (pairp h) (symbolp (car h)) (equal (string-downcase (str (car h))) "export"))
-        (let ((syms (cdr h)))
-          (if (and (pairp syms) (symbolp (car syms)) (equal (str (car syms)) "*"))
-            (map-keys mset)
-            (xac-t2-exported-macs (cdr hdrs) mset (xac-t2-filter-macs syms mset acc))))
-        (xac-t2-exported-macs (cdr hdrs) mset acc)))))
-
-;; Keep symbols in `syms` that belong to `mset`.
-(def- xac-t2-filter-macs ((syms any) (mset xac-StrSet) (acc xac-StrList)) -> xac-StrList
-  (if (not (pairp syms))
-    acc
-    (let ((s (car syms)))
-      (xac-t2-filter-macs (cdr syms) mset
-        (if (and (symbolp s) (not (null s)) (has mset (string-downcase (str s))))
-          (cons (string-downcase (str s)) acc)
-          acc)))))
-
-;; Add `<pfx>/<m>` (or bare `<m>` when `pfx` is `""`) for each macro name `m` in `ms` into `acc`.
-(def- xac-t2-put-mac-targets ((ms xac-StrList) (pfx str) (only-set any) (acc xac-StrSet)) -> xac-StrSet
-  (if (null ms)
-    acc
-    (let* ((m (car ms))
-           (keep (or (null only-set) (has only-set m)))
-           (k (if (fx= (len pfx) 0) m (cat pfx "/" m))))
-      (xac-t2-put-mac-targets (cdr ms) pfx only-set (if keep (put acc k t) acc)))))
-
-;; Parse `(import D [:as A] [:only (...)])` options into `(cons alias-or-nil only-set-or-nil)` for Tier-2 analysis.
-(def- xac-t2-imp-opts ((opts any) (alias any) (only-set any)) -> (pair any any)
-  (if (not (and (pairp opts) (symbolp (car opts)) (pairp (cdr opts))))
-    (cons alias only-set)
-    (let ((k (string-downcase (str (car opts)))))
-      (cond
-        ((and (equal k ":as") (symbolp (cadr opts)) (not (null (cadr opts))))
-         (xac-t2-imp-opts (cddr opts) (string-downcase (str (cadr opts))) only-set))
-        ((equal k ":only")
-         (xac-t2-imp-opts (cddr opts) alias (xac-mac-add-sym-list (cadr opts) (map))))
-        (t (xac-t2-imp-opts (cddr opts) alias only-set))))))
-
-;; Collect all qualified and unqualified target symbols by which `hdrs` imports exported macros from `exp-macs`.
-(def- xac-t2-imp-targets ((hdrs (list any)) (exp-macs (map str xac-StrList)) (acc xac-StrSet)) -> xac-StrSet
-  (if (null hdrs)
-    acc
-    (let ((h (car hdrs)))
-      (if (and (pairp h) (symbolp (car h)) (equal (string-downcase (str (car h))) "import")
-               (pairp (cdr h)) (symbolp (cadr h)) (not (null (cadr h))))
-        (let ((dname (string-downcase (str (cadr h)))))
-          (if (not (has exp-macs dname))
-            (xac-t2-imp-targets (cdr hdrs) exp-macs acc)
-            (let* ((ms (get exp-macs dname))
-                   (io (xac-t2-imp-opts (cddr h) nil nil))
-                   (alias (car io))
-                   (oset (cdr io))
-                   (a1 (xac-t2-put-mac-targets ms dname nil acc))
-                   (a2 (cond
-                         ((stringp alias) (xac-t2-put-mac-targets ms alias nil a1))
-                         ((not (null oset)) (xac-t2-put-mac-targets ms "" oset a1))
-                         (t (xac-t2-put-mac-targets ms "" nil a1)))))
-              (xac-t2-imp-targets (cdr hdrs) exp-macs a2))))
-        (xac-t2-imp-targets (cdr hdrs) exp-macs acc)))))
-
-;; Return true when any symbol token in AST worklist `stk` matches a key in `targets`.
-(def- xac-t2-any-sym-hit-p ((stk (list any)) (targets xac-StrSet)) -> bool
-  (if (null stk)
-    nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
-      (cond
-        ((symbolp x)
-         (if (and (not (null x)) (has targets (string-downcase (str x))))
-           t
-           (xac-t2-any-sym-hit-p rem targets)))
-        ((pairp x) (xac-t2-any-sym-hit-p (cons (car x) (cons (cdr x) rem)) targets))
-        ((vecp x) (xac-t2-any-sym-hit-p (xac-macro-push-vec x 0 (vec-len x) rem) targets))
-        (t (xac-t2-any-sym-hit-p rem targets))))))
-
-;; Return true when module `body` has both a private `def-`/`defun-local` and a `struct`/`data`/`trait`/`impl` decl
-;; (guaranteed to trigger `xa-mod-flat-drops-privacy-p` when flattened).
-(def- xac-t2-mod-priv-decl-p ((body any) (has-priv bool) (has-decl bool)) -> bool
-  (cond
-    ((and has-priv has-decl) t)
-    ((not (pairp body)) nil)
-    (t
-     (let ((f (car body)))
-       (if (and (pairp f) (symbolp (car f)))
-         (let ((hn (string-downcase (str (car f)))))
-           (xac-t2-mod-priv-decl-p (cdr body)
-             (or has-priv (equal hn "def-") (equal hn "defun-local"))
-             (or has-decl (equal hn "struct") (equal hn "defstruct")
-                 (equal hn "data") (equal hn "trait") (equal hn "impl"))))
-         (xac-t2-mod-priv-decl-p (cdr body) has-priv has-decl))))))
-
-;; Scan top-level `forms` to prove `xa-expand-program-source-cacheable` must return `;; xa-nocache: flattened module privacy`.
-(def- xac-t2-flat-priv-scan ((forms any) (seen-non-mod bool) (mpp-fails bool) (has-priv-decl bool) (exp-macs (map str xac-StrList))) -> bool
-  (cond
-    ((and mpp-fails has-priv-decl) t)
-    ((not (pairp forms)) nil)
-    (t
-     (let ((f (car forms)))
-       (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
-                (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
-         (let* ((mname (string-downcase (str (cadr f))))
-                (sp (xac-mpm-split-hdrs (cddr f) nil))
-                (hdrs (car sp))
-                (body (cdr sp))
-                (pd (or has-priv-decl (xac-t2-mod-priv-decl-p body nil nil)))
-                (mf0 (or mpp-fails seen-non-mod))
-                (mf (if (or mf0 (fx= (map-len exp-macs) 0))
-                      mf0
-                      (let ((tgts (xac-t2-imp-targets hdrs exp-macs (map))))
-                        (and (fx> (map-len tgts) 0) (xac-t2-any-sym-hit-p (list body) tgts)))))
-                (mset (if seen-non-mod (map) (xac-mpm-collect-macs body (map))))
-                (ems (if (fx= (map-len mset) 0) nil (xac-t2-exported-macs hdrs mset nil)))
-                (em2 (if (null ems) exp-macs (put exp-macs mname ems))))
-           (xac-t2-flat-priv-scan (cdr forms) seen-non-mod mf pd em2))
-         (xac-t2-flat-priv-scan (cdr forms) t mpp-fails has-priv-decl exp-macs))))))
-
-;; Fast in-process check matching `xa-expand-program-source-cacheable`'s flattened-module-privacy nocache rejection,
-;; avoiding a wasted 0.7-1.1s subprocess fork on every cold or edited multi-module build.
-(def- xac-macro-prog-flat-priv-nocache-p ((src str)) -> bool
-  (if (and (fx< (string-find src "(module" 0) 0)
-           (fx< (string-find (string-downcase src) "(module" 0) 0))
-    nil
-    (let ((r (xac-parse-lisp src)))
-      (and (car r) (xac-t2-flat-priv-scan (cdr r) nil nil nil (map))))))
-
 ;; Cache reusable expansions and negative skips (privacy or shared literals); required tooling can still print either.
 (def- xac-macro-program ((runner any) (ctx any) (path str) (src str) (required bool)) -> any (!fs !exec !try)
   (if (null ctx)
@@ -621,10 +453,8 @@
       (if (stringp hit)
         (list 0 hit "")
         (let* ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "prog-skip" src)))
-               (r (cond
-                    ((equal (xac-macro-read skip) "skip") (list 1 "" ""))
-                    ((and (not required) (xac-macro-prog-flat-priv-nocache-p src)) (list 1 "" ""))
-                    (t (xac-macro-run-snapshot runner "xa-expand-program-source-cacheable" src)))))
+               (r (if (equal (xac-macro-read skip) "skip") (list 1 "" "")
+                    (xac-macro-run-snapshot runner "xa-expand-program-source-cacheable" src))))
           (cond
             ((and (fx= (nth 0 r) 0) (not (string-eq-at (nth 1 r) 0 ";; xa-nocache:")))
              (xac-macro-publish ctx entry (nth 1 r)) r)
@@ -1250,41 +1080,32 @@
         ((null (nth 3 st)) (cons 'missing nil))
         (t (xac-probe-mod-segs-loop next-p (cdr segs)))))))
 
-;; Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
-(def- xac-prep-mod-root ((root any)) -> (xac-Tagged any) (!fs-ro !try)
-  (cond
-    ((or (null root) (fx= (len root) 0)) (cons 'missing nil))
-    ((xac-has-bad-path-ctrl-p root)
-     (cons 'sec (cat "Security error: invalid search root: " root)))
-    (t
-     (let ((r (xac-strip-trailing-slashes root)))
-       (if (fx= (len r) 0)
-         (cons 'missing nil)
-         (let ((shit (xac-mod-path-symlink-hit r)))
-           (if (not (null shit))
-             (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
-             (let ((rst (xac-try-lstat r)))
-               (if (or (null rst) (null (nth 3 rst)))
-                 (cons 'missing nil)
-                 (cons 'ok r))))))))))
+;; Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
+(def xac-probe-mod-in-root ((root str) (segs xac-StrList)) -> (xac-Tagged any) (!fs-ro !try)
+  (if (xac-has-bad-path-ctrl-p root)
+    (cons 'sec (cat "Security error: invalid search root: " root))
+    (let ((r (xac-strip-trailing-slashes root)))
+      (if (fx= (len r) 0)
+        (cons 'missing nil)
+        (let ((shit (xac-mod-path-symlink-hit r)))
+          (if (not (null shit))
+            (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
+            (let ((rst (xac-try-lstat r)))
+              (if (or (null rst) (null (nth 3 rst)))
+                (cons 'missing nil)
+                (xac-probe-mod-segs-loop r segs)))))))))
 
-;; Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
-(def- xac-probe-prepped-root ((prep (xac-Tagged any)) (segs xac-StrList)) -> (xac-Tagged any) (!fs-ro !try)
-  (if (eq (car prep) 'ok)
-    (xac-probe-mod-segs-loop (cdr prep) segs)
-    prep))
-
-;; Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
-(def- xac-find-mod-file-prepped ((mod-name str) (entry-r (xac-Tagged any)) (lib-r (xac-Tagged any)) (entry-dir str) (lib-dir any)) -> (xac-Tagged str) (!fs-ro !try)
+;; Locate an imported module file by probing the entry directory first and optional --lib-dir second.
+(def xac-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> (xac-Tagged str) (!fs-ro !try)
   (if (not (xac-valid-mod-name-p mod-name))
     (cons 'err (cat "Security error: invalid module name: " mod-name))
     (let* ((segs (xac-split-mod-segs mod-name))
-           (r1 (xac-probe-prepped-root entry-r segs)))
+           (r1 (xac-probe-mod-in-root entry-dir segs)))
       (cond
         ((eq (car r1) 'ok) r1)
         ((eq (car r1) 'sec) (cons 'err (cdr r1)))
         ((not (null lib-dir))
-         (let ((r2 (xac-probe-prepped-root lib-r segs)))
+         (let ((r2 (xac-probe-mod-in-root lib-dir segs)))
            (cond
              ((eq (car r2) 'ok) r2)
              ((eq (car r2) 'sec) (cons 'err (cdr r2)))
@@ -1292,14 +1113,6 @@
               (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir " or " lib-dir))))))
         (t
          (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir)))))))
-
-;; Safely resolve a module under a trusted root via native sys-lstat, refusing symlinks at any ancestor or leaf and requiring a regular file.
-(def xac-probe-mod-in-root ((root str) (segs xac-StrList)) -> (xac-Tagged any) (!fs-ro !try)
-  (xac-probe-prepped-root (xac-prep-mod-root root) segs))
-
-;; Locate an imported module file by probing the entry directory first and optional --lib-dir second.
-(def xac-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> (xac-Tagged str) (!fs-ro !try)
-  (xac-find-mod-file-prepped mod-name (xac-prep-mod-root entry-dir) (xac-prep-mod-root lib-dir) entry-dir lib-dir))
 
 ;; Format a non-symbol (import ...) argument for security error reporting.
 (def xac-format-bad-mod-arg ((arg any)) -> str
@@ -1458,34 +1271,6 @@
                 (ready (if (and roots (xac-macro-cache-dac-p)) (xac-macro-try-roots roots) nil)))
            (if (stringp ready) (cons 'ok ready) (cons 'off nil))))))))
 
-;; Compute verified SHA-256 fingerprints for both compiler and CLI self-exe in ONE batched `/usr/bin/stat` call.
-;; Returns `(vec comp-rec self-fp)` where `comp-rec` is `#(comp-real comp-st comp-fp)` or nil.
-(def xac-mc-dual-fps ((mc-dir str) (compiler any)) -> (vec any) (!fs !exec !try)
-  (let* ((cpath (if (and (stringp compiler) (fx> (len compiler) 0)) (xac-realpath compiler) nil))
-         (spath (xac-mc-self-exe-path nil))
-         (cst (if (stringp cpath) (xac-try-stat cpath) nil))
-         (sst (if (stringp spath) (xac-try-stat spath) nil))
-         (c-big (and (xac-stat-regular-p cst) (fx> (car cst) 262144)))
-         (s-big (and (xac-stat-regular-p sst) (fx> (car sst) 262144)))
-         (fps (cond
-                ((and c-big s-big) (xac-macro-stat-fps (list cpath spath)))
-                (c-big (xac-macro-stat-fps (list cpath)))
-                (s-big (xac-macro-stat-fps (list spath)))
-                (t nil)))
-         (csfp (if (and c-big (pairp fps)) (car fps) nil))
-         (ssfp (cond ((and c-big s-big (pairp fps) (pairp (cdr fps))) (cadr fps))
-                     ((and (not c-big) s-big (pairp fps)) (car fps))
-                     (t nil)))
-         (cdig (if (xac-stat-regular-p cst) (xac-macro-compiler-digest-fp mc-dir cpath (car cst) csfp) nil))
-         (sdig (if (xac-stat-regular-p sst) (xac-macro-compiler-digest-fp mc-dir spath (car sst) ssfp) nil))
-         (crec (if (and (stringp cdig) (fx= (len cdig) 64) (equal cst (xac-try-stat cpath)))
-                 (vec cpath cst cdig)
-                 nil))
-         (sfp (if (and (stringp sdig) (fx= (len sdig) 64) (equal sst (xac-try-stat spath)))
-                sdig
-                nil)))
-    (vec crec sfp)))
-
 ;; Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
 (def xac-mc-comp-fp ((mc-dir str) (compiler any)) -> any (!fs !exec !try)
   (if (not (and (stringp compiler) (fx> (len compiler) 0)))
@@ -1618,25 +1403,16 @@
               res)
             res))))))
 
-;; Scan an Alien source file for inline module names, external imports, and single-module flag using the zero-AST fast scanner,
-;; falling back to full `xac-parse-lisp` on malformed syntax, nested modules, or `|...|` heads.
+;; Parse an Alien source file and extract its inline module names and external import list.
 (def xac-scan-file-imports ((path str) (txt str)) -> (xac-Result any)
-  (let ((fr (xac-fast-scan-imports txt)))
-    (cond
-      ((eq (at fr 0) 'ok)
-       (cons t (vec (at fr 1) (at fr 2) (at fr 3) nil)))
-      ((eq (at fr 0) 'err)
-       (cons nil (at fr 1)))
-      (t
-       (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
-         ((forms (xac-parse-lisp txt)))
-         (xac-let-ok ((info (xac-scan-ast-mods-imports forms)))
-           (cons t (vec (at info 0) (at info 1)
-                        (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module))
-                        forms))))))))
+  (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
+    ((forms (xac-parse-lisp txt)))
+    (xac-let-ok ((info (xac-scan-ast-mods-imports forms)))
+      (cons t (vec (at info 0) (at info 1)
+                   (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module)))))))
 
-;; Resolve dependencies in topological order using pre-validated search roots, retaining parsed forms for Tier 1.
-(def- xac-resolve-dfs-prepped ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any) (entry-r (xac-Tagged any)) (lib-r (xac-Tagged any)) (mc-ctx any)) -> (xac-Result any) (!fs !exec !try)
+;; Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any) (mc-ctx any)) -> (xac-Result any) (!fs !exec !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
     (let* ((fr (car stack))
@@ -1644,14 +1420,14 @@
            (tag (car fr))
            (mname (nth 1 fr)))
       (if (eq tag 'finish)
-        (xac-resolve-dfs-prepped
+        (xac-resolve-dfs-loop
           rem (del visiting mname) (cdr active)
           (put visited mname t) cnt (cons (nth 2 fr) ordered-rev)
-          entry-dir lib-dir entry-r lib-r mc-ctx)
+          entry-dir lib-dir mc-ctx)
         (let ((depth (nth 2 fr)))
           (cond
             ((has visited mname)
-             (xac-resolve-dfs-prepped rem visiting active visited cnt ordered-rev entry-dir lib-dir entry-r lib-r mc-ctx))
+             (xac-resolve-dfs-loop rem visiting active visited cnt ordered-rev entry-dir lib-dir mc-ctx))
             ((has visiting mname)
              (cons nil (cat "Module error: circular import detected: " (xac-format-cycle-loop active mname (list mname)))))
             ((fx> depth 64)
@@ -1660,7 +1436,7 @@
              (cons nil "Module error: resolved module count exceeds limit (256)"))
             (t
              (xac-let-err-with (e (cons nil e))
-               ((mpath (xac-find-mod-file-prepped mname entry-r lib-r entry-dir lib-dir)))
+               ((mpath (xac-find-mod-file mname entry-dir lib-dir)))
                (let ((mtxt (read-file mpath)))
                  (xac-let-ok ((info (xac-mc-scan-file-imports mc-ctx mpath mtxt)))
                    (let ((inlines (at info 0))
@@ -1672,17 +1448,12 @@
                         (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
                        (t
                         (let* ((ext-imps (xac-filter-ext-imports-loop imps inlines nil))
-                               (part (vec (cons mpath mtxt) mname ext-imps (at info 2) (vec-get-or info 3 nil)))
+                               (part (vec (cons mpath mtxt) mname ext-imps (at info 2)))
                                (st1 (cons (list 'finish mname part) rem))
                                (st2 (xac-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
-                          (xac-resolve-dfs-prepped
+                          (xac-resolve-dfs-loop
                             st2 (put visiting mname t) (cons mname active)
-                            visited (fx+ cnt 1) ordered-rev entry-dir lib-dir entry-r lib-r mc-ctx)))))))))))))))
-
-;; Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any) (mc-ctx any)) -> (xac-Result any) (!fs !exec !try)
-  (xac-resolve-dfs-prepped stack visiting active visited cnt ordered-rev entry-dir lib-dir
-    (xac-prep-mod-root entry-dir) (xac-prep-mod-root lib-dir) mc-ctx))
+                            visited (fx+ cnt 1) ordered-rev entry-dir lib-dir mc-ctx)))))))))))))))
 
 ;; Tail-recursively check whether output (with precomputed sys-stat tuple out-st) aliases any resolved module path.
 (def xac-module-output-alias-loop (output out-st modules) (!fs-ro !exec !try)
@@ -1705,12 +1476,12 @@
   (if (null parts) (reverse acc)
     (xac-dep-source-pairs (cdr parts) (cons (at (car parts) 0) acc))))
 
-;; Resolve transitive imports with optional precomputed `--mod-cache` metadata context `pre-mc` (`'probe` to probe).
-(def- xac-resolve-entry-deps-info-mc ((opts xac-Opts) (entry-path str) (lib-ok bool) (pre-mc any)) -> (xac-Tagged any) (!fs !exec !try)
+;; Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+(def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
   (let ((lib-err (if lib-ok nil (xac-validate-lib-dir opts))))
     (if (not (null lib-err))
       (cons 'err lib-err)
-      (let ((mc-res (if (eq pre-mc 'probe) (xac-mc-meta-context opts) pre-mc)))
+      (let ((mc-res (xac-mc-meta-context opts)))
         (if (eq (car mc-res) 'err)
           mc-res
           (let* ((src (read-file entry-path))
@@ -1726,21 +1497,15 @@
                     (cons 'direct (cons entry-path src))
                     (let* ((entry-dir (xac-dirname entry-path))
                            (lib-dir (get opts "lib-dir"))
-                           (entry-r (xac-prep-mod-root entry-dir))
-                           (lib-r (xac-prep-mod-root lib-dir))
                            (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
                       (xac-let-ok-with (e (cons 'err e))
-                        ((mods (xac-resolve-dfs-prepped init-st (map) nil (map) 0 nil entry-dir lib-dir entry-r lib-r mc-ctx)))
+                        ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir mc-ctx)))
                         (let ((pairs (xac-dep-source-pairs mods nil)))
                           (if (or (xac-module-output-alias-p (get opts "bin") pairs)
                                   (and (get opts "expand-macros")
                                        (xac-module-output-alias-p (get opts "lean-out") pairs)))
                             (cons 'err "output aliases an imported source")
-                            (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil (vec-get-or info 3 nil)))))))))))))))))))
-
-;; Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
-(def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (xac-resolve-entry-deps-info-mc opts entry-path lib-ok 'probe))
+                            (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil))))))))))))))))))
 
 ;; Return the original source pairs to callers that do not need Tier 1 dependency metadata.
 (def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
@@ -1891,8 +1656,7 @@
     (let ((part (car parts)))
       (if (at part 3)
         (xac-macro-ambient-scope (cdr parts) names typs nulls)
-        (let* ((cached (vec-get-or part 4 nil))
-               (r (if (not (null cached)) (cons t cached) (xac-parse-lisp (cdr (at part 0))))))
+        (let ((r (xac-parse-lisp (cdr (at part 0)))))
           (if (car r)
             (let ((st (xac-macro-ambient-forms (cdr r) names typs nulls)))
               (if st (xac-macro-ambient-scope (cdr parts) (at st 0) (at st 1) (at st 2)) nil))
@@ -2445,78 +2209,81 @@
         t
         (xac-mac-match-cls-nullary-p (cdr cls) m-defs amb-nulls)))))
 
-;; Parse a single-module part once (reusing cached forms in slot 4 when present) into `#(mod-form typ-conflict-p dname exps)` or nil.
-(def- xac-mac-part-meta ((src str) (cached-forms any) (amb-typs xac-StrSet)) -> any
-  (let* ((r (if (not (null cached-forms)) (cons t cached-forms) (xac-parse-lisp src)))
-         (forms (if (car r) (cdr r) nil))
-         (m (if (and (pairp forms) (null (cdr forms))) (car forms) nil)))
-    (if (or (not (pairp m)) (not (symbolp (car m))) (not (equal (string-downcase (str (car m))) "module"))
-            (not (pairp (cdr m))) (not (symbolp (cadr m))))
-      nil
-      (let* ((body (cddr m))
-             (dt (xac-mac-mod-def-set body (map) (map)))
-             (tconf (and (fx> (len amb-typs) 0) (xac-mac-struct-type-conflict-p body (cdr dt) amb-typs)))
-             (dname (string-downcase (str (cadr m))))
-             (exps (xac-mac-mod-exports body (car dt) (map))))
-        (vec m tconf dname exps)))))
+;; Validate `(dep_1 ... dep_k target)`, check ambient type conflicts on deps, and collect `dep-exps`; returns `(cons target dep-exps)` or `nil`.
+(def- xac-mac-scan-input-mods ((forms any) (amb-typs xac-StrSet) (dep-exps (map str xac-StrSet))) -> any
+  (if (not (pairp forms))
+    nil
+    (let ((m (car forms))
+          (rest (cdr forms)))
+      (if (or (not (pairp m)) (not (symbolp (car m))) (not (equal (string-downcase (str (car m))) "module"))
+              (not (pairp (cdr m))) (not (symbolp (cadr m))))
+        nil
+        (let* ((body (cddr m))
+               (dt (xac-mac-mod-def-set body (map) (map))))
+          (cond
+            ((and (fx> (len amb-typs) 0) (xac-mac-struct-type-conflict-p body (cdr dt) amb-typs))
+             nil)
+            ((null rest) (cons m dep-exps))
+            (t
+             (let ((dname (string-downcase (str (cadr m))))
+                   (exps (xac-mac-mod-exports body (car dt) (map))))
+               (xac-mac-scan-input-mods rest amb-typs (put dep-exps dname exps))))))))))
 
-;; Check whether target `part` (and its clean dependency closure `deps`) can observe any ambient top-level declaration in `amb`,
-;; reusing per-module parsed metadata in O(M) instead of re-parsing concatenated closures.
-(def- xac-macro-part-conflicts-p ((part any) (dep-exps (map str xac-StrSet)) (amb any)) -> bool
+;; Return true if `input` fails to parse or its compile-time macro scope, struct field types, or match patterns
+;; can observe any ambient top-level declaration in `amb = (vec amb-all amb-types amb-nullaries)`.
+(def- xac-macro-input-conflicts-p ((input str) (amb any)) -> bool
   (let ((amb-all (at amb 0))
         (amb-typs (at amb 1))
         (amb-nulls (at amb 2)))
     (if (fx= (len amb-all) 0)
       nil
-      (let ((pm (xac-mac-part-meta (cdr (at part 0)) (vec-get-or part 4 nil) amb-typs)))
-        (if (or (null pm) (at pm 1))
+      (let ((r (xac-parse-lisp input)))
+        (if (not (car r))
           t
-          (let* ((body (cddr (at pm 0)))
-                 (idx (xac-mac-index-target body dep-exps nil (map) (map) (map) (map)))
-                 (macs (at idx 0))
-                 (mset (at idx 1))
-                 (m-defs (at idx 2))
-                 (vmap (at idx 3))
-                 (tmap (at idx 4)))
-            (or (and (fx> (len amb-nulls) 0)
-                     (xac-mac-match-nullary-conflict-p body m-defs amb-nulls))
-                (let* ((mw (xac-mac-any-multi-wave-p macs mset))
-                       (roots (xac-mac-macro-roots macs vmap tmap mw nil)))
-                  (xac-mac-reach-conflict-loop roots macs mset m-defs vmap tmap amb-all mw (map))))))))))
+          (let ((scanned (xac-mac-scan-input-mods (cdr r) amb-typs (map))))
+            (if (null scanned)
+              t
+              (let* ((target (car scanned))
+                     (dep-exps (cdr scanned))
+                     (body (cddr target))
+                     (idx (xac-mac-index-target body dep-exps nil (map) (map) (map) (map)))
+                     (macs (at idx 0))
+                     (mset (at idx 1))
+                     (m-defs (at idx 2))
+                     (vmap (at idx 3))
+                     (tmap (at idx 4)))
+                (or (and (fx> (len amb-nulls) 0)
+                         (xac-mac-match-nullary-conflict-p body m-defs amb-nulls))
+                    (let* ((mw (xac-mac-any-multi-wave-p macs mset))
+                           (roots (xac-mac-macro-roots macs vmap tmap mw nil)))
+                      (xac-mac-reach-conflict-loop roots macs mset m-defs vmap tmap amb-all mw (map))))))))))))
 
-;; Order a target's clean dependency closure and accumulate cached `dep-exps` (returning `'conflict` on any bypassed or type-conflicting dep).
-(def- xac-macro-deps-loop ((pending (list any)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (seen xac-StrSet) (acc (list xac-StrPair)) (dep-exps (map str xac-StrSet)) (amb-typs xac-StrSet) (need-exps bool)) -> (xac-Tagged any)
+;; Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+;; Pending names visit dependencies; pending source pairs finish visits. Ambient-bypassed deps return `'conflict`.
+(def- xac-macro-deps-loop ((pending (list any)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (seen xac-StrSet) (acc (list xac-StrPair))) -> (xac-Tagged any)
   (if (null pending)
-    (cons 'ok (cons (reverse acc) dep-exps))
+    (cons 'ok (reverse acc))
     (let ((item (car pending))
           (rest (cdr pending)))
       (cond
-        ((pairp item) (xac-macro-deps-loop rest clean-deps conflict-deps seen (cons item acc) dep-exps amb-typs need-exps))
-        ((has seen item) (xac-macro-deps-loop rest clean-deps conflict-deps seen acc dep-exps amb-typs need-exps))
+        ((pairp item) (xac-macro-deps-loop rest clean-deps conflict-deps seen (cons item acc)))
+        ((has seen item) (xac-macro-deps-loop rest clean-deps conflict-deps seen acc))
         ((has conflict-deps item) (cons 'conflict nil))
         ((has clean-deps item)
-         (let* ((dep (get clean-deps item))
-                (dm (if need-exps
-                      (or (at dep 2) (xac-mac-part-meta (cdr (at dep 0)) (at dep 3) amb-typs))
-                      nil)))
-           (if (and need-exps (or (null dm) (at dm 1)))
-             (cons 'conflict nil)
-             (xac-macro-deps-loop (append (at dep 1) (cons (at dep 0) rest)) clean-deps conflict-deps
-               (put seen item t) acc (if need-exps (put dep-exps (at dm 2) (at dm 3)) dep-exps) amb-typs need-exps))))
+         (let ((dep (get clean-deps item)))
+           (xac-macro-deps-loop (append (at dep 1) (cons (at dep 0) rest)) clean-deps conflict-deps (put seen item t) acc)))
         (t (cons 'miss nil))))))
 
-;; Build `(cons input dep-exps)` for a target module, `'conflict` on caller shadowing, or `nil` when closure is incomplete.
-(def- xac-macro-module-input-ex ((part any) (clean-deps (map str any)) (conflict-deps xac-StrSet) (amb any)) -> any
+;; Build the exact compiler input, return `'conflict` if a dependency was bypassed for caller shadowing, or `nil` if uncached.
+(def- xac-macro-module-input ((part any) (clean-deps (map str any)) (conflict-deps xac-StrSet)) -> any
   (if (at part 3)
     (let ((imports (at part 2))
-          (pair (at part 0))
-          (need-exps (fx> (len (at amb 0)) 0)))
+          (pair (at part 0)))
       (if (null imports)
-        (cons (cdr pair) (map))
-        (let ((deps (xac-macro-deps-loop imports clean-deps conflict-deps (map) nil (map) (at amb 1) need-exps)))
+        (cdr pair)
+        (let ((deps (xac-macro-deps-loop imports clean-deps conflict-deps (map) nil)))
           (cond
-            ((eq (car deps) 'ok)
-             (cons (xac-concat-pair-contents-loop (append (car (cdr deps)) (list pair)) nil) (cdr (cdr deps))))
+            ((eq (car deps) 'ok) (xac-concat-pair-contents-loop (append (cdr deps) (list pair)) nil))
             ((eq (car deps) 'conflict) 'conflict)
             (t nil)))))
     nil))
@@ -2570,9 +2337,10 @@
      t)
     (t (xac-mpm-hdrs-export-mac-p (cdr hdrs) mset))))
 
-;; Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection using optional cached forms.
-(def- xac-macro-not-private-forms-p ((src str) (cached-forms any)) -> bool
-  (let* ((r (if (not (null cached-forms)) (cons t cached-forms) (xac-parse-lisp src)))
+;; Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+;; `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+(def- xac-macro-not-private-p ((src str)) -> bool
+  (let* ((r (xac-parse-lisp src))
          (forms (cdr r))
          (mf (if (and (car r) (pairp forms) (null (cdr forms))) (car forms) nil)))
     (if (and (pairp mf) (symbolp (car mf)) (equal (string-downcase (str (car mf))) "module")
@@ -2582,247 +2350,77 @@
         (or (fx= (map-len mset) 0) (xac-mpm-hdrs-export-mac-p (car sp) mset)))
       nil)))
 
-;; Finalize one Tier-1 compiler run `(rc out err)`, publishing a valid `mod_` expansion or `skip_` marker.
-(def- xac-macro-finish-mod-run ((ctx any) (src str) (name str) (entry str) (skip str) (r any)) -> str (!fs !try)
-  (let ((rc (nth 0 r))
-        (out (nth 1 r)))
-    (if (and (fx= rc 0) (xac-macro-module-output-p out name))
-      (progn (xac-macro-publish ctx entry out) out)
-      (let ((msg (cat out (nth 2 r))))
-        (if (or (fx= rc 0)
-                (fx>= (string-find msg "NOT_PRIVATE_MODULE:" 0) 0)
-                (fx>= (string-find msg "Unknown exported function" 0) 0))
-          (xac-macro-publish ctx skip "skip") nil)
-        src))))
-
-;; Spawn one Tier-1 expansion job asynchronously via `proc-spawn` into private staging files, or return nil to run sequentially.
-(def- xac-macro-spawn-par-job ((compiler str) (job vec)) -> any (!fs !exec !try)
-  (let* ((base (xac-tmp-base))
-         (in-sf (xac-alloc-staging-file base (at job 2)))
-         (out-sf (if in-sf (xac-alloc-staging-file base "") nil))
-         (err-sf (if out-sf (xac-alloc-staging-file base "") nil)))
-    (if (null err-sf)
-      (progn
-        (xac-cleanup-source-stage out-sf)
-        (xac-cleanup-source-stage in-sf)
-        nil)
-      (let ((sr (xa-try (lambda ()
-                          (proc-spawn
-                            (list "/bin/sh" "-c"
-                                  "exec \"$1\" --call xa-expand-module-private-macros-source --aln-file-arg \"$2\" --raw >\"$3\" 2>\"$4\""
-                                  "_" compiler (cdr in-sf) (cdr out-sf) (cdr err-sf)))))))
-        (if (eq (at sr 0) 'ok)
-          (vec (at sr 1) in-sf out-sf err-sf job)
-          (progn
-            (xac-cleanup-source-stage err-sf)
-            (xac-cleanup-source-stage out-sf)
-            (xac-cleanup-source-stage in-sf)
-            nil))))))
-
-;; Spawn up to `lim` jobs from `jobs` concurrently; returns `(cons spawned-rev remaining-jobs)`.
-(def- xac-macro-spawn-batch ((compiler str) (jobs (list vec)) (lim i64) (acc (list any))) -> (pair (list any) (list vec)) (!fs !exec !try)
-  (if (or (null jobs) (fx<= lim 0))
-    (cons acc jobs)
-    (let ((sp (xac-macro-spawn-par-job compiler (car jobs))))
-      (xac-macro-spawn-batch compiler (cdr jobs) (fx- lim 1)
-        (cons (if sp (cons 'par sp) (cons 'seq (car jobs))) acc)))))
-
-;; Wait for one spawned/fallback Tier-1 job, clean up staging files, and return `(cons idx expanded-src)`.
-(def- xac-macro-wait-one ((runner any) (ctx any) (item any)) -> (pair i64 str) (!fs !exec !try)
-  (if (eq (car item) 'seq)
-    (let* ((job (cdr item))
-           (part (at job 1))
-           (src (cdr (at part 0)))
-           (r (xac-macro-run-snapshot runner "xa-expand-module-private-macros-source" (at job 2))))
-      (cons (at job 0) (xac-macro-finish-mod-run ctx src (at part 1) (at job 3) (at job 4) r)))
-    (let* ((sp (cdr item))
-           (h (at sp 0))
-           (in-sf (at sp 1))
-           (out-sf (at sp 2))
-           (err-sf (at sp 3))
-           (job (at sp 4))
-           (part (at job 1))
-           (src (cdr (at part 0)))
-           (wr (xa-try (lambda () (proc-wait h))))
-           (rc (if (eq (at wr 0) 'ok) (at wr 1) 1))
-           (ro (xa-try (lambda () (read-file (cdr out-sf)))))
-           (re (xa-try (lambda () (read-file (cdr err-sf)))))
-           (out (if (and (eq (at ro 0) 'ok) (stringp (at ro 1))) (at ro 1) ""))
-           (err (if (and (eq (at re 0) 'ok) (stringp (at re 1))) (at re 1) "")))
-      (xac-cleanup-source-stage err-sf)
-      (xac-cleanup-source-stage out-sf)
-      (xac-cleanup-source-stage in-sf)
-      (cons (at job 0) (xac-macro-finish-mod-run ctx src (at part 1) (at job 3) (at job 4) (list rc out err))))))
-
-;; Run a wave of Tier-1 cache misses in parallel batches of up to 8 workers, returning `idx -> expanded-src` map.
-(def- xac-macro-run-wave ((runner any) (ctx any) (jobs (list vec)) (res-m (map i64 str))) -> (map i64 str) (!fs !exec !try)
-  (cond
-    ((null jobs) res-m)
-    ((or (null (cdr jobs)) (not (null (car runner))))
-     (let ((one (xac-macro-wait-one runner ctx (cons 'seq (car jobs)))))
-       (xac-macro-run-wave runner ctx (cdr jobs) (put res-m (car one) (cdr one)))))
-    (t
-     (let* ((sp (xac-macro-spawn-batch (cdr runner) jobs 8 nil))
-            (res2 (xac-macro-wait-batch runner ctx (reverse (car sp)) res-m)))
-       (xac-macro-run-wave runner ctx (cdr sp) res2)))))
-
-;; Drain a spawned batch of Tier-1 jobs into `res-m`.
-(def- xac-macro-wait-batch ((runner any) (ctx any) (items (list any)) (res-m (map i64 str))) -> (map i64 str) (!fs !exec !try)
-  (if (null items)
-    res-m
-    (let ((one (xac-macro-wait-one runner ctx (car items))))
-      (xac-macro-wait-batch runner ctx (cdr items) (put res-m (car one) (cdr one))))))
-
-;; True when every import name in `imps` is present in `done-set`.
-(def- xac-mac-all-in-set-p ((imps xac-StrList) (done-set xac-StrSet)) -> bool
-  (cond
-    ((null imps) t)
-    ((has done-set (car imps)) (xac-mac-all-in-set-p (cdr imps) done-set))
-    (t nil)))
-
-;; Record a finished module `part` with final text `txt` into `(vec out-m clean-deps conflict-deps done-set)`.
-(def- xac-mac-record-done ((idx i64) (part any) (txt str) (conflict bool) (amb-typs xac-StrSet) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet)) -> vec
-  (let* ((item (at part 0))
-         (next (if (eq txt (cdr item)) item (cons (car item) txt)))
-         (mname (at part 1))
-         (cdeps (if (and conflict (stringp mname)) (put conflict-deps mname t) conflict-deps))
-         (dset (if (stringp mname) (put done-set mname t) done-set))
-         (clean (if (and (at part 3) (stringp mname) (null (xac-may-have-defmacro-p (cdr next))))
-                  (let ((dm (if (fx> (len amb-typs) 0)
-                              (xac-mac-part-meta (cdr next) (if (eq txt (cdr item)) (vec-get-or part 4 nil) nil) amb-typs)
-                              nil)))
-                    (put clean-deps mname (vec next (at part 2) dm (if (eq txt (cdr item)) (vec-get-or part 4 nil) nil))))
-                  clean-deps)))
-    (vec (put out-m idx next) clean cdeps dset)))
-
-;; Scan remaining indexed non-entry parts for one topological wave: handle hits/skips/conflicts in-process and collect misses into `jobs`.
-(def- xac-mac-wave-step ((ctx any) (rem (list (pair i64 any))) (amb any) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet) (jobs (list vec)) (later (list (pair i64 any)))) -> vec (!fs !try)
-  (if (null rem)
-    (vec out-m clean-deps conflict-deps done-set (reverse jobs) (reverse later))
-    (let* ((ip (car rem))
-           (idx (car ip))
-           (part (cdr ip))
-           (item (at part 0))
-           (src (cdr item))
-           (imps (at part 2)))
-      (if (not (xac-mac-all-in-set-p imps done-set))
-        (xac-mac-wave-step ctx (cdr rem) amb out-m clean-deps conflict-deps done-set jobs (cons ip later))
-        (let ((has-mac (xac-may-have-defmacro-p src)))
-          (if (not has-mac)
-            (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-              (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))
-            (let* ((ires (xac-macro-module-input-ex part clean-deps conflict-deps amb))
-                   (input (if (pairp ires) (car ires) nil))
-                   (conflict (or (eq ires 'conflict)
-                                 (and (pairp ires) (xac-macro-part-conflicts-p part (cdr ires) amb)))))
-              (if conflict
-                (let ((st (xac-mac-record-done idx part src t (at amb 1) out-m clean-deps conflict-deps done-set)))
-                  (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))
-                (let* ((entry (if input (xac-macro-entry ctx "mod" (xac-macro-key ctx "mod" input)) nil))
-                       (hit (if entry (xac-macro-read entry) nil)))
-                  (if (stringp hit)
-                    (let ((st (xac-mac-record-done idx part hit nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                      (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))
-                    (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
-                      (cond
-                        ((equal (xac-macro-read skip) "skip")
-                         (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                           (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later)))
-                        ((or (null input) (xac-macro-not-private-forms-p src (vec-get-or part 4 nil)))
-                         (progn
-                           (xac-macro-publish ctx skip "skip")
-                           (let ((st (xac-mac-record-done idx part src nil (at amb 1) out-m clean-deps conflict-deps done-set)))
-                             (xac-mac-wave-step ctx (cdr rem) amb (at st 0) (at st 1) (at st 2) (at st 3) jobs later))))
-                        (t
-                         (xac-mac-wave-step ctx (cdr rem) amb out-m clean-deps conflict-deps done-set
-                           (cons (vec idx part input entry skip) jobs) later))))))))))))))
-
-;; Commit completed parallel wave job outputs into `(vec out-m clean-deps conflict-deps done-set)`.
-(def- xac-mac-commit-wave ((jobs (list vec)) (res-m (map i64 str)) (amb-typs xac-StrSet) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet)) -> vec
-  (if (null jobs)
-    (vec out-m clean-deps conflict-deps done-set)
-    (let* ((job (car jobs))
-           (idx (at job 0))
-           (part (at job 1))
-           (txt (map-get-or res-m idx (cdr (at part 0))))
-           (st (xac-mac-record-done idx part txt nil amb-typs out-m clean-deps conflict-deps done-set)))
-      (xac-mac-commit-wave (cdr jobs) res-m amb-typs (at st 0) (at st 1) (at st 2) (at st 3)))))
-
-;; Execute Tier-1 private-macro pre-expansion in parallel topological waves while preserving exact bundle order.
-(def- xac-macro-modules-waves ((runner any) (ctx any) (rem (list (pair i64 any))) (amb any) (out-m (map i64 xac-StrPair)) (clean-deps (map str any)) (conflict-deps xac-StrSet) (done-set xac-StrSet)) -> (map i64 xac-StrPair) (!fs !exec !try)
-  (if (null rem)
-    out-m
-    (let* ((ws (xac-mac-wave-step ctx rem amb out-m clean-deps conflict-deps done-set nil nil))
-           (jobs (at ws 4))
-           (later (at ws 5)))
-      (if (null jobs)
-        (if (or (null later) (fx= (len later) (len rem)))
-          (at ws 0)
-          (xac-macro-modules-waves runner ctx later amb (at ws 0) (at ws 1) (at ws 2) (at ws 3)))
-        (let* ((res-m (xac-macro-run-wave runner ctx jobs (map)))
-               (st (xac-mac-commit-wave jobs res-m (at amb 1) (at ws 0) (at ws 1) (at ws 2) (at ws 3))))
-          (xac-macro-modules-waves runner ctx later amb (at st 0) (at st 1) (at st 2) (at st 3)))))))
-
-;; Index non-entry parts as `(idx . part)` and return `(cons indexed-non-entry entry-pair)`.
-(def- xac-mac-index-non-entry ((parts (list any)) (idx i64) (acc (list (pair i64 any)))) -> (pair (list (pair i64 any)) xac-StrPair)
-  (if (null (cdr parts))
-    (cons (reverse acc) (at (car parts) 0))
-    (xac-mac-index-non-entry (cdr parts) (fx+ idx 1) (cons (cons idx (car parts)) acc))))
-
-;; Rebuild ordered `(list xac-StrPair)` from `out-m` (`0..n-1`) plus trailing `entry-item`.
-(def- xac-mac-collect-ordered ((idx i64) (n i64) (out-m (map i64 xac-StrPair)) (entry-item xac-StrPair) (acc (list xac-StrPair))) -> (list xac-StrPair)
-  (if (fx>= idx n)
-    (reverse (cons entry-item acc))
-    (xac-mac-collect-ordered (fx+ idx 1) n out-m entry-item (cons (get out-m idx) acc))))
+;; Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
+(def- xac-macro-module ((runner any) (ctx any) (src str) (input any) (name str)) -> str (!fs !exec !try)
+  (let* ((entry (if input (xac-macro-entry ctx "mod" (xac-macro-key ctx "mod" input)) nil))
+         (hit (if entry (xac-macro-read entry) nil)))
+    (if (stringp hit) hit
+      (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
+        (cond
+          ((equal (xac-macro-read skip) "skip") src)
+          ((or (null input) (xac-macro-not-private-p src))
+           (progn (xac-macro-publish ctx skip "skip") src))
+          (t
+           (let* ((r (xac-macro-run-snapshot runner "xa-expand-module-private-macros-source" input))
+                  (rc (nth 0 r))
+                  (out (nth 1 r)))
+             (if (and (fx= rc 0) (xac-macro-module-output-p out name))
+               (progn (xac-macro-publish ctx entry out) out)
+               (let ((msg (cat out (nth 2 r))))
+                 (if (or (fx= rc 0)
+                         (fx>= (string-find msg "NOT_PRIVATE_MODULE:" 0) 0)
+                         (fx>= (string-find msg "Unknown exported function" 0) 0))
+                   (xac-macro-publish ctx skip "skip") nil)
+                 src)))))))))
 
 ;; Preserve bundle order and index preceding macro-free modules, bypassing Tier 1 without publishing `skip_` when
 ;; caller top-level names overlap free compile-time references of the target's macros or its type/pattern scopes.
-(def- xac-macro-modules-loop ((runner any) (ctx any) (parts (list any)) (amb any)) -> (list xac-StrPair) (!fs !exec !try)
-  (let* ((ix (xac-mac-index-non-entry parts 0 nil))
-         (non-entry (car ix))
-         (entry-item (cdr ix))
-         (out-m (xac-macro-modules-waves runner ctx non-entry amb (map) (map) (map) (map))))
-    (xac-mac-collect-ordered 0 (len non-entry) out-m entry-item nil)))
-
-;; Run Tier-1 private-macro pre-expansion over `resolved` bundle records and return `#(ctx mac-runner entry-txt work-src)`.
-(def- xac-finish-bundle-macros ((opts xac-Opts) (self-dir str) (runner any) (pre-comp any) (resolved (list any)) (pairs (list xac-StrPair))) -> vec (!fs !exec !try)
-  (let* ((mac-runner (if (and (xac-macro-cache-enabled-p opts) (xac-macro-pairs-p pairs))
-                       (if runner runner
-                         (let ((r (xac-resolve-compiler opts self-dir)))
-                           (if (car r) (cons nil (cdr r)) nil)))
-                       nil))
-         (ctx (if mac-runner (xac-macro-context-with opts (cdr mac-runner) pre-comp) nil))
-         (amb (if ctx (xac-macro-ambient-scope resolved (map) (map) (map)) nil))
-         (parts (if amb (xac-macro-modules-loop mac-runner ctx resolved amb) pairs))
-         (src (xac-concat-pair-contents-loop parts nil))
-         (entry-txt (cdr (car (reverse pairs)))))
-    (vec ctx mac-runner entry-txt src)))
-
-;; Materialize imports with optional precomputed `--mod-cache` meta context `pre-mc`, precomputed compiler fingerprint `pre-comp`,
-;; and `stage-p` (when nil, defers Tier-1 macro expansion and returns `('raw . #(resolved pairs raw-src))` for zero-macro Layer-3 hits).
-(def- xac-prepare-bundle-src-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any) (pre-mc any) (pre-comp any) (stage-p bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((dres (xac-resolve-entry-deps-info-mc opts entry-path lib-ok pre-mc)))
-    (cond
-      ((eq (car dres) 'err) dres)
-      ((eq (car dres) 'direct)
-       (if stage-p
-         (cons 'direct entry-path)
-         (cons 'direct-src (cdr dres))))
-      (t
-       (let* ((resolved (cdr dres))
-              (pairs (xac-dep-source-pairs resolved nil)))
-         (if (not stage-p)
-           (cons 'raw (vec resolved pairs (xac-concat-pair-contents-loop pairs nil)))
-           (let ((mv (xac-finish-bundle-macros opts self-dir runner pre-comp resolved pairs)))
-             (xac-let-ok-with (e (cons 'err e))
-               ((stage (xac-stage-source (at mv 3))))
-               (cons 'bundled (cons (vec stage (at mv 0) (at mv 1) (at mv 2)) (cdr stage)))))))))))
+(def- xac-macro-modules-loop ((runner any) (ctx any) (parts (list any)) (amb any) (clean-deps (map str any)) (conflict-deps xac-StrSet) (acc (list xac-StrPair))) -> (list xac-StrPair) (!fs !exec !try)
+  (let* ((part (car parts))
+         (item (at part 0)))
+    (if (null (cdr parts))
+      (reverse (cons item acc))
+      (let* ((src (cdr item))
+             (has-mac (xac-may-have-defmacro-p src))
+             (input (if has-mac (xac-macro-module-input part clean-deps conflict-deps) nil))
+             (conflict (and has-mac
+                            (or (eq input 'conflict)
+                                (and (stringp input) (xac-macro-input-conflicts-p input amb)))))
+             (next (cond
+                     ((not has-mac) item)
+                     (conflict item)
+                     (t (cons (car item) (xac-macro-module runner ctx src input (at part 1))))))
+             (cdeps (if (and conflict (stringp (at part 1)))
+                      (put conflict-deps (at part 1) t)
+                      conflict-deps))
+             (clean (if (and (at part 3) (null (xac-may-have-defmacro-p (cdr next))))
+                      (put clean-deps (at part 1) (vec next (at part 2)))
+                      clean-deps)))
+        (xac-macro-modules-loop runner ctx (cdr parts) amb clean cdeps (cons next acc))))))
 
 ;; Materialize imports and carry one cache context through both expansion tiers. The bundle record is
 ;; (vec stage ctx mac-runner entry-text): entry-text is the in-memory entry source the bundle ends with, so
 ;; `--verify` can tell entry modules from library modules without re-reading the entry file.
 (def- xac-prepare-bundled-file-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any)) -> (xac-Tagged any) (!fs !exec !try)
-  (xac-prepare-bundle-src-ex opts entry-path lib-ok self-dir runner 'probe nil t))
+  (let ((dres (xac-resolve-entry-deps-info opts entry-path lib-ok)))
+    (cond
+      ((eq (car dres) 'err) dres)
+      ((eq (car dres) 'direct) (cons 'direct entry-path))
+      (t
+       (let* ((resolved (cdr dres))
+              (pairs (xac-dep-source-pairs resolved nil))
+              (mac-runner (if (and (xac-macro-cache-enabled-p opts) (xac-macro-pairs-p pairs))
+                            (if runner runner
+                              (let ((r (xac-resolve-compiler opts self-dir)))
+                                (if (car r) (cons nil (cdr r)) nil)))
+                            nil))
+              (ctx (if mac-runner (xac-macro-context opts (cdr mac-runner)) nil))
+              (amb (if ctx (xac-macro-ambient-scope resolved (map) (map) (map)) nil))
+              (parts (if amb (xac-macro-modules-loop mac-runner ctx resolved amb (map) (map) nil) pairs))
+              (src (xac-concat-pair-contents-loop parts nil)))
+         (xac-let-ok-with (e (cons 'err e))
+           ((stage (xac-stage-source src)))
+           (cons 'bundled (cons (vec stage ctx mac-runner (cdr (car (reverse pairs)))) (cdr stage)))))))))
 
 ;; Return a self-contained entry directly or snapshot resolved imports for source tooling.
 (def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str) (self-dir str)) -> (xac-Tagged any) (!fs !exec !try)

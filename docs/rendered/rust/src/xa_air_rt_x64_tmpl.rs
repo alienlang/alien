@@ -370,11 +370,10 @@ pub fn xa_air_m4b_tmpl_align_p(ir: Val) -> Val {
     }
 }
 
-/// Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
-/// aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
+/// Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
 pub fn xa_air_m4b_tmpl_align(sst: Val) -> Val {
     let pos = head(sst);
-    let pad = xa_align32_pad(pos);
+    let pad = xa_align16_pad(pos);
     if (pad == 0) {
         sst
     } else {

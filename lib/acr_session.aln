@@ -44,47 +44,11 @@
 
   ;; The two wire types are fixed together so data receives infer the payload
   ;; from the endpoint, not from an unrelated caller-chosen return annotation.
-  ;; gate is an endpoint-local sentinel actor retired synchronously the instant
-  ;; this endpoint consumes its peer's terminal DOWN, cleanly separating an
-  ;; already-consumed DOWN from one still in flight in rt_acr_reap_actor.
   (struct (SessionPeer incoming outgoing)
     (local (pid (SessionWire incoming)))
     (remote (pid (SessionWire outgoing)))
     (remote-id (pid sym))
-    (capacity i64)
-    (gate (pid sym)))
-
-  ;; Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
-  ;; peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
-  (def- session-gate-loop ((owner (pid sym))) -> bool !actors
-    (recv-match
-      ('close t)
-      ((list 'down from _) :when (equal from owner) t)))
-
-  ;; Spawn a sentinel gate actor bound to owner's lifetime.
-  (def- session-spawn-gate ((owner (pid sym))) -> (pid sym) !actors
-    (spawn (lambda ()
-             (monitor owner)
-             (session-gate-loop owner))
-           nil))
-
-  ;; Discard any unread mail in an exiting worker's private mailbox before retiring its gate
-  ;; so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
-  (def- session-drain-all () -> bool !actors
-    (recv-match
-      (_ (session-drain-all))
-      ((:after 0) t)))
-
-  ;; Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
-  ;; nil before returning and zero stale notices or live-actor slots remain.
-  (def- session-retire-gate ((gate (pid sym))) -> bool !actors
-    (if (not (__acr_rt_pid_alive gate))
-      t
-      (progn
-        (monitor gate)
-        (send gate 'close)
-        (await-down gate)
-        t)))
+    (capacity i64))
 
   ;; Start a local typed worker with an explicit per-lane credit window.
   ;; Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -94,23 +58,18 @@
       (error "session-spawn-bounded: capacity must be positive")
       (let* (((owner-id (pid sym)) (self))
              ((owner (pid (SessionWire incoming))) (self))
-             (owner-gate (session-spawn-gate owner-id))
              (raw-peer
               (spawn (lambda ()
                        (monitor owner)
-                       (let* (((local (pid (SessionWire outgoing))) (self))
-                              ((local-id (pid sym)) (self))
-                              (peer-gate (session-spawn-gate local-id)))
+                       (let (((local (pid (SessionWire outgoing))) (self)))
                          (send local (SessionAck owner-id capacity))
-                         (worker (make-sessionpeer local owner owner-id capacity peer-gate))
-                         (session-drain-all)
-                         (session-retire-gate peer-gate)))
+                         (worker (make-sessionpeer local owner owner-id capacity))))
                      nil))
              ((peer-id (pid sym)) raw-peer)
              ((peer (pid (SessionWire outgoing))) raw-peer))
         (monitor peer)
         (send owner (SessionAck peer-id capacity))
-        (make-sessionpeer owner peer peer-id capacity owner-gate))))
+        (make-sessionpeer owner peer peer-id capacity))))
 
   ;; Start a local typed worker with a default credit window of 2 per lane
   ;; (safe under ALIEN_ACR_MAX_MBOX=4).
@@ -174,12 +133,10 @@
           (progn (send owner (SessionPending peer-id n)) t)))))
 
   ;; Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-  ;; immediately if this endpoint's gate is already retired (peer DOWN already consumed).
+  ;; immediately if the peer is already dead with its DOWN previously consumed.
   (def- (session-spend a b) ((endpoint (SessionPeer a b))) -> bool !actors
-    (let ((owner (sessionpeer-local endpoint))
-          (peer (sessionpeer-remote endpoint))
-          (gate (sessionpeer-gate endpoint)))
-      (if (or (not (equal (self) owner)) (not (__acr_rt_pid_alive gate)))
+    (let ((owner (sessionpeer-local endpoint)) (peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) owner))
         nil
         (let ((dead (recv-match
                       ((SessionPeerDown from reason) :when (equal from peer)
@@ -192,17 +149,34 @@
                       ((:after 0) nil))))
           (if dead
             nil
-            (recv-match
-              ((SessionAck from count) :when (equal from peer)
-               (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
-               t)
-              ((SessionPeerDown from reason) :when (equal from peer)
-               (send owner (SessionPeerDown from reason))
-               nil)
-              ((list 'down from reason) :when (equal from peer)
-               (session-drain-acks peer)
-               (send owner (SessionPeerDown from reason))
-               nil)))))))
+            (let ((fast (recv-match
+                          ((SessionAck from count) :when (equal from peer)
+                           (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
+                           'ok)
+                          ((SessionPeerDown from reason) :when (equal from peer)
+                           (send owner (SessionPeerDown from reason))
+                           'dead)
+                          ((list 'down from reason) :when (equal from peer)
+                           (session-drain-acks peer)
+                           (send owner (SessionPeerDown from reason))
+                           'dead)
+                          ((:after 0) 'none))))
+              (cond
+                ((eq fast 'ok) t)
+                ((eq fast 'dead) nil)
+                ((not (__acr_rt_pid_alive peer)) nil)
+                (t
+                 (recv-match
+                   ((SessionAck from count) :when (equal from peer)
+                    (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
+                    t)
+                   ((SessionPeerDown from reason) :when (equal from peer)
+                    (send owner (SessionPeerDown from reason))
+                    nil)
+                   ((list 'down from reason) :when (equal from peer)
+                    (session-drain-acks peer)
+                    (send owner (SessionPeerDown from reason))
+                    nil))))))))))
 
   ;; Send a credited typed data step to the peer in a local session.
   (def (session-send a b) ((endpoint (SessionPeer a b)) (value b)) -> bool !actors
@@ -216,27 +190,42 @@
     (let ((owner (sessionpeer-local endpoint))
           (peer (sessionpeer-remote endpoint))
           (peer-id (sessionpeer-remote-id endpoint))
-          (cap (sessionpeer-capacity endpoint))
-          (gate (sessionpeer-gate endpoint)))
-      (cond
-        ((not (equal (self) owner)) (make-sessionclosed 'not-owner))
-        ((not (__acr_rt_pid_alive gate)) (make-sessionclosed 'closed))
-        (t
-         (recv-match
-           ((SessionData from value) :when (equal from peer)
-            (session-return-credit owner peer peer-id cap)
-            (make-sessionreply value))
-           ((Select from _) :when (equal from peer)
-            (session-return-credit owner peer peer-id cap)
-            (make-sessionclosed 'protocol))
-           ((SessionPeerDown from reason) :when (equal from peer)
-            (session-drain-acks peer)
-            (session-retire-gate gate)
-            (make-sessionclosed reason))
-           ((list 'down from reason) :when (equal from peer)
-            (session-drain-acks peer)
-            (session-retire-gate gate)
-            (make-sessionclosed reason)))))))
+          (cap (sessionpeer-capacity endpoint)))
+      (if (not (equal (self) owner))
+        (make-sessionclosed 'not-owner)
+        (let ((queued (recv-match
+                        ((SessionData from value) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionreply value))
+                        ((Select from _) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionclosed 'protocol))
+                        ((SessionPeerDown from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((list 'down from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((:after 0) nil))))
+          (cond
+            ((not (null queued)) queued)
+            ((not (__acr_rt_pid_alive peer))
+             (session-drain-acks peer)
+             (make-sessionclosed 'closed))
+            (t
+             (recv-match
+               ((SessionData from value) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionreply value))
+               ((Select from _) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionclosed 'protocol))
+               ((SessionPeerDown from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason))
+               ((list 'down from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason)))))))))
 
   ;; Choose the next branch (nil left, t right) for both session participants.
   (def (session-select a b) ((endpoint (SessionPeer a b)) (right bool)) -> bool !actors
@@ -249,54 +238,84 @@
     (let ((owner (sessionpeer-local endpoint))
           (peer (sessionpeer-remote endpoint))
           (peer-id (sessionpeer-remote-id endpoint))
-          (cap (sessionpeer-capacity endpoint))
-          (gate (sessionpeer-gate endpoint)))
+          (cap (sessionpeer-capacity endpoint)))
+      (if (not (equal (self) owner))
+        (make-sessionclosed 'not-owner)
+        (let ((queued (recv-match
+                        ((Select from right) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-offer right))
+                        ((SessionData from _) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionclosed 'protocol))
+                        ((SessionPeerDown from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((list 'down from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((:after 0) nil))))
+          (cond
+            ((not (null queued)) queued)
+            ((not (__acr_rt_pid_alive peer))
+             (session-drain-acks peer)
+             (make-sessionclosed 'closed))
+            (t
+             (recv-match
+               ((Select from right) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-offer right))
+               ((SessionData from _) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionclosed 'protocol))
+               ((SessionPeerDown from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason))
+               ((list 'down from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason)))))))))
+
+  ;; Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+  ;; SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
+  (def- (session-join-peer m) ((peer (pid m))) -> (or bool SessionClosed) !actors
+    (let ((step (recv-match
+                  ((SessionPeerDown from reason) :when (equal from peer)
+                   (session-drain-acks peer)
+                   (if (eq reason 'normal) t (make-sessionclosed reason)))
+                  ((list 'down from reason) :when (equal from peer)
+                   (session-drain-acks peer)
+                   (if (eq reason 'normal) t (make-sessionclosed reason)))
+                  ((SessionAck from _) :when (equal from peer) 'more)
+                  ((SessionPending from _) :when (equal from peer) 'more)
+                  ((SessionData from _) :when (equal from peer) 'more)
+                  ((Select from _) :when (equal from peer) 'more)
+                  ((:after 0) 'empty))))
       (cond
-        ((not (equal (self) owner)) (make-sessionclosed 'not-owner))
-        ((not (__acr_rt_pid_alive gate)) (make-sessionclosed 'closed))
+        ((eq step 'more) (session-join-peer peer))
+        ((not (eq step 'empty)) step)
+        ((not (__acr_rt_pid_alive peer))
+         (session-drain-acks peer)
+         (make-sessionclosed 'closed))
         (t
          (recv-match
-           ((Select from right) :when (equal from peer)
-            (session-return-credit owner peer peer-id cap)
-            (make-offer right))
-           ((SessionData from _) :when (equal from peer)
-            (session-return-credit owner peer peer-id cap)
-            (make-sessionclosed 'protocol))
            ((SessionPeerDown from reason) :when (equal from peer)
             (session-drain-acks peer)
-            (session-retire-gate gate)
-            (make-sessionclosed reason))
+            (if (eq reason 'normal) t (make-sessionclosed reason)))
            ((list 'down from reason) :when (equal from peer)
             (session-drain-acks peer)
-            (session-retire-gate gate)
-            (make-sessionclosed reason)))))))
-
-  ;; Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
-  ;; then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
-  (def- (session-join-peer m) ((peer (pid m)) (gate (pid sym))) -> (or bool SessionClosed) !actors
-    (recv-match
-      ((SessionPeerDown from reason) :when (equal from peer)
-       (session-drain-acks peer)
-       (session-retire-gate gate)
-       (if (eq reason 'normal) t (make-sessionclosed reason)))
-      ((list 'down from reason) :when (equal from peer)
-       (session-drain-acks peer)
-       (session-retire-gate gate)
-       (if (eq reason 'normal) t (make-sessionclosed reason)))
-      ((SessionAck from _) :when (equal from peer) (session-join-peer peer gate))
-      ((SessionPending from _) :when (equal from peer) (session-join-peer peer gate))
-      ((SessionData from _) :when (equal from peer) (session-join-peer peer gate))
-      ((Select from _) :when (equal from peer) (session-join-peer peer gate))))
+            (if (eq reason 'normal) t (make-sessionclosed reason)))
+           ((SessionAck from _) :when (equal from peer) (session-join-peer peer))
+           ((SessionPending from _) :when (equal from peer) (session-join-peer peer))
+           ((SessionData from _) :when (equal from peer) (session-join-peer peer))
+           ((Select from _) :when (equal from peer) (session-join-peer peer)))))))
 
   ;; Finish a local session cleanly when the owner ends on send/select, draining
   ;; remaining credits and consuming the peer's DOWN notice with zero stale messages.
   (def (session-close a b) ((endpoint (SessionPeer a b))) -> (or bool SessionClosed) !actors
-    (let ((peer (sessionpeer-remote endpoint))
-          (gate (sessionpeer-gate endpoint)))
-      (cond
-        ((not (equal (self) (sessionpeer-local endpoint))) (make-sessionclosed 'not-owner))
-        ((not (__acr_rt_pid_alive gate)) (make-sessionclosed 'closed))
-        (t (session-join-peer peer gate)))))
+    (let ((peer (sessionpeer-remote endpoint)))
+      (if (not (equal (self) (sessionpeer-local endpoint)))
+        (make-sessionclosed 'not-owner)
+        (session-join-peer peer))))
 
   ;; The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
   (data (BoundedFrame a)

@@ -471,46 +471,39 @@
           (w-actor (spawn (lambda () (h2-closure-tr-loop rfn wfn cfn t)) nil)))
       (H2ActorTransport r-actor w-actor)))
 
-  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
-  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors (let ((_s (self))) (if (eq p _s) t (pidp p))))
-
-  ;; Clamp a millisecond timeout to [0, 86400000] so adding 5000 ms never overflows 61-bit fixnums.
-  (def- h2-clamp-tmo ((ms i64)) -> i64 (cond ((fx<= ms 0) 0) ((fx> ms 86400000) 86400000) (t ms)))
-
-  ;; Wait up to rem-ms for H2TrWriteRes from writer, fast-failing if writer exits (zero leaked monitors).
-  (def- tr-await-write ((writer (pid H2TransportCmd)) (slice i64) (rem i64)) -> (? i64) !actors
-    (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-           (got (recv-match ((H2TrWriteRes from wrote) :when (equal from writer) (cons t wrote)) ((:after w) (cons nil nil)))))
-      (cond
-        ((car got) (cdr got))
-        ((fx<= (fx- rem w) 0) nil)
-        ((__acr_rt_pid_alive writer) (tr-await-write writer (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
-        (t (recv-match ((H2TrWriteRes from wrote) :when (equal from writer) wrote) ((:after 0) nil))))))
-
   ;; Perform one read on H2Transport tr; a negative timeout-ms waits indefinitely (idle connections).
   (def- transport-read ((tr H2Transport) (max-bytes i64) (timeout-ms i64)) -> (? str) (!io !actors)
     (match tr
       ((H2TcpTransport fd) (net/acr-tcp-read-opt fd max-bytes timeout-ms))
       ((H2ActorTransport reader _writer)
-       (if (not (__acr_rt_pid_alive reader)) nil
-         (progn
-           (send reader (H2TrRead (self) max-bytes timeout-ms))
-           (if (fx< timeout-ms 0)
-             (recv-match ((H2TrReadRes from data) :when (equal from reader) data) ((list 'down p _) :when (equal p reader) nil))
-             (recv-match ((H2TrReadRes from data) :when (equal from reader) data) ((list 'down p _) :when (equal p reader) nil)
-               ((:after (fx+ (h2-clamp-tmo timeout-ms) 5000)) nil))))))))
+       (let ((me (self)))
+         (send reader (H2TrRead me max-bytes timeout-ms))
+         (if (fx< timeout-ms 0)
+           (recv-match
+             ((H2TrReadRes from data) :when (equal from reader) data)
+             ((list 'down p _) :when (equal p reader) nil))
+           (recv-match
+             ((H2TrReadRes from data) :when (equal from reader) data)
+             ((list 'down p _) :when (equal p reader) nil)
+             ((:after (fx+ timeout-ms 5000)) nil)))))))
 
-  ;; Monitor an actor-backed transport's read actor so close wakes an indefinitely blocked frame reader.
+  ;; Monitor an actor-backed transport's read actor once per frame-reader actor, so a read actor that
+  ;; exits on close (before answering a pending read) wakes the indefinitely blocked reader.
   (def- transport-watch ((tr H2Transport)) -> bool !actors
-    (match tr ((H2ActorTransport reader _writer) (monitor reader) t) (_ nil)))
+    (match tr
+      ((H2ActorTransport reader _writer) (monitor reader) t)
+      (_ nil)))
 
-  ;; Perform one write on H2Transport tr, fast-failing if an actor-backed writer already exited.
+  ;; Perform one write on H2Transport tr.
   (def- transport-write ((tr H2Transport) (data str) (timeout-ms i64)) -> (? i64) (!io !actors)
     (match tr
       ((H2TcpTransport fd) (net/acr-tcp-write-opt fd data timeout-ms))
       ((H2ActorTransport _reader writer)
-       (if (not (__acr_rt_pid_alive writer)) nil
-         (progn (send writer (H2TrWrite (self) data timeout-ms)) (tr-await-write writer 25 (fx+ (h2-clamp-tmo timeout-ms) 5000)))))))
+       (let ((me (self)))
+         (send writer (H2TrWrite me data timeout-ms))
+         (recv-match
+           ((H2TrWriteRes from wrote) :when (equal from writer) wrote)
+           ((:after (fx+ (hp/fx-max timeout-ms 0) 5000)) nil))))))
 
   ;; Close H2Transport tr within tmo-ms, monitoring actor writer so an already-exited writer never stalls.
   (def- transport-close ((tr H2Transport) (tmo-ms i64)) -> bool (!io !actors)
@@ -1898,94 +1891,102 @@
   (def acr-h2-connect ((host str) (port i64)) -> (? H2Client) (!io !actors)
     (acr-h2-connect-opts host port (acr-h2-default-max-body)))
 
-  ;; Emit one liveness-sliced coordinator await helper (zero leaked monitors, drains final reply on exit).
-  (defmacro def-h2-coord-await (name extra-params extra-args ret-ty pat guard ok-expr dead-expr tmo-expr)
-    `(def- ,name ((coord (pid H2ClientCmd)) ,@extra-params (slice i64) (rem i64)) -> ,ret-ty !actors
-       (let* ((w (cond ((fx<= rem 0) 0) ((fx< rem slice) rem) (t slice)))
-              (got (recv-match (,pat :when ,guard (cons t ,ok-expr)) ((:after w) (cons nil ,tmo-expr)))))
-         (cond
-           ((car got) (cdr got))
-           ((fx<= (fx- rem w) 0) ,tmo-expr)
-           ((__acr_rt_pid_alive coord) (,name coord ,@extra-args (if (fx< slice 250) (fx* slice 2) 500) (fx- rem w)))
-           (t (recv-match (,pat :when ,guard ,ok-expr) ((:after 0) ,dead-expr)))))))
-
-  ;; Wait for H2StreamStarted from coord, fast-failing if coord exits.
-  (def-h2-coord-await h2-await-started () () i64 (H2StreamStarted from s) (equal from coord) s -1 -1)
-  ;; Wait for H2StreamDone(sid) from coord, draining any already-queued completion before reporting closed.
-  (def-h2-coord-await h2-await-done ((sid i64)) (sid) H2Result (H2StreamDone from rsid res) (and (equal from coord) (fx= rsid sid)) res (H2Err "connection closed") (H2Err "request timeout"))
-  ;; Wait for H2ResetAns from coord, fast-failing if coord exits.
-  (def-h2-coord-await h2-await-reset () () bool (H2ResetAns from ok) (equal from coord) ok nil nil)
-  ;; Wait for H2PingStarted from coord, fast-failing if coord exits.
-  (def-h2-coord-await h2-await-ping-tok () () i64 (H2PingStarted from tk) (equal from coord) tk -1 -1)
-  ;; Wait for H2PingAns(tok) from coord, fast-failing if coord exits.
-  (def-h2-coord-await h2-await-ping-ans ((tok i64)) (tok) (? str) (H2PingAns from tk ans) (and (equal from coord) (fx= tk tok)) ans nil nil)
-
-  ;; Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle (sid -1 if closed/timeout).
-  (def acr-h2-request-async ((client H2Client) (method str) (path str) (headers (map str str)) (body str)) -> H2StreamHandle !actors
+  ;; Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+  ;; assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
+  (def acr-h2-request-async ((client H2Client) (method str) (path str)
+                             (headers (map str str)) (body str)) -> H2StreamHandle !actors
     (acr-h2-request-async-within client method path headers body 10000))
 
-  ;; acr-h2-request-async waiting at most admit-ms for the stream ID; fast-fails immediately when coord is dead.
-  (def acr-h2-request-async-within ((client H2Client) (method str) (path str) (headers (map str str)) (body str) (admit-ms i64)) -> H2StreamHandle !actors
-    (let ((coord (h2client-coord client)))
-      (if (not (__acr_rt_pid_alive coord))
-        (make-h2streamhandle -1 coord)
-        (progn (send coord (H2CliReq (self) method path headers body))
-          (make-h2streamhandle (h2-await-started coord 25 (hp/fx-max admit-ms 0)) coord)))))
+  ;; acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+  ;; it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+  ;; call it from a short-lived actor when that matters.
+  (def acr-h2-request-async-within ((client H2Client) (method str) (path str)
+                                    (headers (map str str)) (body str) (admit-ms i64)) -> H2StreamHandle !actors
+    (let ((me (self))
+          (coord (h2client-coord client)))
+      (send coord (H2CliReq me method path headers body))
+      (let ((sid (recv-match
+                   ((H2StreamStarted from s) :when (equal from coord) s)
+                   ((:after (hp/fx-max admit-ms 0)) -1))))
+        (make-h2streamhandle sid coord))))
 
-  ;; Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete, fast-failing if coord dies.
+  ;; Wait up to timeout-ms for an asynchronous HTTP/2 stream handle to complete (the handle stays usable).
   (def acr-h2-await ((handle H2StreamHandle) (timeout-ms i64)) -> H2Result !actors
     (let ((sid (h2streamhandle-stream-id handle))
           (coord (h2streamhandle-coord handle)))
-      (cond
-        ((fx< sid 0) (H2Err "stream failed to start"))
-        ((not (__acr_rt_pid_alive coord))
-         (recv-match ((H2StreamDone from rsid res) :when (and (equal from coord) (fx= rsid sid)) res) ((:after 0) (H2Err "connection closed"))))
-        (t (h2-await-done coord sid 25 (hp/fx-max timeout-ms 0))))))
+      (if (fx< sid 0)
+        (H2Err "stream failed to start")
+        (recv-match
+          ((H2StreamDone from rsid res) :when (and (equal from coord) (fx= rsid sid)) res)
+          ((:after timeout-ms) (H2Err "request timeout"))))))
 
-  ;; Perform a synchronous request with a deadline; on timeout the stream is cancelled (RST_STREAM CANCEL or dequeued).
-  (def acr-h2-request-timeout ((client H2Client) (method str) (path str) (headers (map str str)) (body str) (timeout-ms i64)) -> H2Result !actors
-    (let* ((h (acr-h2-request-async client method path headers body)) (r (acr-h2-await h timeout-ms)))
+  ;; Perform a synchronous request with a deadline; on timeout the stream is cancelled (RST_STREAM
+  ;; CANCEL or dequeued) so no orphaned stream state remains.
+  (def acr-h2-request-timeout ((client H2Client) (method str) (path str)
+                               (headers (map str str)) (body str) (timeout-ms i64)) -> H2Result !actors
+    (let* ((h (acr-h2-request-async client method path headers body))
+           (r (acr-h2-await h timeout-ms)))
       (match r
         ((H2Err d)
          (if (and (equal d "request timeout") (fx>= (h2streamhandle-stream-id h) 0))
-           (send (h2streamhandle-coord h) (H2CliCancel (h2streamhandle-stream-id h))) nil)
+           (send (h2streamhandle-coord h) (H2CliCancel (h2streamhandle-stream-id h)))
+           nil)
          r)
         (_ r))))
 
   ;; Perform a synchronous HTTP/2 request on client (30 s deadline) and return its H2Result.
-  (def acr-h2-request ((client H2Client) (method str) (path str) (headers (map str str)) (body str)) -> H2Result !actors
+  (def acr-h2-request ((client H2Client) (method str) (path str)
+                       (headers (map str str)) (body str)) -> H2Result !actors
     (acr-h2-request-timeout client method path headers body 30000))
 
-  ;; Cancel an active or queued client stream (RST_STREAM err-code); fast-fails immediately if coord is dead.
+  ;; Cancel an active or queued client stream (RST_STREAM err-code, e.g. 8 for CANCEL, when open);
+  ;; returns nil for unknown or already finished streams.
   (def acr-h2-reset-stream ((client H2Client) (stream-id i64) (err-code i64)) -> bool !actors
-    (let ((coord (h2client-coord client)))
-      (if (not (__acr_rt_pid_alive coord)) nil
-        (progn (send coord (H2CliReset (self) stream-id err-code)) (h2-await-reset coord 25 5000)))))
+    (let ((me (self))
+          (coord (h2client-coord client)))
+      (send coord (H2CliReset me stream-id err-code))
+      (recv-match
+        ((H2ResetAns from ok) :when (equal from coord) ok)
+        ((:after 5000) nil))))
 
-  ;; Cancel a client stream like acr-h2-reset-stream with CANCEL (8) without waiting for an answer.
+  ;; Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+  ;; answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
   (def acr-h2-cancel-stream ((client H2Client) (stream-id i64)) -> bool !actors
-    (send (h2client-coord client) (H2CliCancel stream-id)) t)
+    (send (h2client-coord client) (H2CliCancel stream-id))
+    t)
 
-  ;; Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; fast-fails if coord died.
+  ;; Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
+  ;; nil on timeout (the waiter is marked stale), when the same payload is still present in the 64-slot
+  ;; table (live or stale), or when 64 live pings are already outstanding. Callers should use distinct
+  ;; payloads when keepalives may time out.
   (def acr-h2-ping ((client H2Client) (opaque8 str) (timeout-ms i64)) -> (? str) !actors
-    (let ((coord (h2client-coord client)))
-      (if (or (not (fx= (len opaque8) 8)) (not (__acr_rt_pid_alive coord))) nil
-        (progn
-          (send coord (H2CliPing (self) opaque8))
-          (let ((tok (h2-await-ping-tok coord 25 5000)))
-            (if (fx< tok 0) nil
-              (let ((ans (h2-await-ping-ans coord tok 25 (hp/fx-max timeout-ms 0))))
-                (if (null ans) (progn (send coord (H2CliPingCancel tok)) nil) ans))))))))
+    (if (not (fx= (len opaque8) 8))
+      nil
+      (let ((me (self))
+            (coord (h2client-coord client)))
+        (send coord (H2CliPing me opaque8))
+        (let ((tok (recv-match
+                     ((H2PingStarted from tk) :when (equal from coord) tk)
+                     ((:after 5000) -1))))
+          (if (fx< tok 0)
+            nil
+            (recv-match
+              ((H2PingAns from tk ans) :when (and (equal from coord) (fx= tk tok)) ans)
+              ((:after timeout-ms)
+               (send coord (H2CliPingCancel tok))
+               nil)))))))
 
-  ;; Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport.
+  ;; Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
+  ;; returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+  ;; answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
   (def acr-h2-close ((client H2Client)) -> bool !actors
-    (let ((me (self)) (coord (h2client-coord client)))
-      (if (not (__acr_rt_pid_alive coord)) nil
-        (progn
-          (monitor coord)
-          (send coord (H2CliClose me))
-          (recv-match
-            ((H2CloseAns from ok) :when (equal from coord)
-             (recv-match ((list 'down p _) :when (equal p coord) t) ((:after 5000) nil)) ok)
-            ((list 'down p _) :when (equal p coord) nil)
-            ((:after 5000) nil)))))))
+    (let ((me (self))
+          (coord (h2client-coord client)))
+      (monitor coord)
+      (send coord (H2CliClose me))
+      (recv-match
+        ((H2CloseAns from ok) :when (equal from coord)
+         (recv-match ((list 'down p _) :when (equal p coord) t) ((:after 5000) nil))
+         ok)
+        ((list 'down p _) :when (equal p coord) nil)
+        ((:after 5000) nil)))))

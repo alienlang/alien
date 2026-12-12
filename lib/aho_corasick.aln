@@ -65,29 +65,30 @@
         (if (fx> next 0) next (sparse-step tree links root (i32-vec-ref links (fx* node 3)) b)))))
 
   ;; Records a resolved link and inherits its dictionary suffix and output count.
-  (def- record-link ((tree tr/Trie) (xs (vec (pair str (list i64)))) (node i64) (fail i64)
-                       (links !i32-vec)) -> !i32-vec
+  (def- record-link ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+                       (fail i64) (links !i32-vec)) -> i32-vec
     (let* ((f (fx* fail 3)) (slot (fx* node 3)) (id (tr/terminal tree node))
            (suffix (if (fx>= (tr/terminal tree fail) 0) fail (i32-vec-ref links (fx+ f 1))))
            (count (fx+ (i32-vec-ref links (fx+ f 2)) (if (fx< id 0) 0 (len (cdr (at xs id))))))
            ((a !i32-vec) (i32-vec-set links slot fail))
            ((b !i32-vec) (i32-vec-set a (fx+ slot 1) suffix)))
-      (i32-vec-set b (fx+ slot 2) count)))
+      (link-all tree xs root (fx+ node 1) n (i32-vec-set b (fx+ slot 2) count))))
 
-  ;; Fallback search finding the failure target for byte b without consuming links.
-  (def- find-fail ((tree tr/Trie) (root i32-vec) (state i64) (b i64) (links &i32-vec)) -> i64
-    (if (fx= state 0) (i32-vec-ref root b)
+  ;; Fallback searches retain the affine links for the next build step.
+  (def- find-fail ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+                     (state i64) (b i64) (links !i32-vec)) -> i32-vec
+    (if (fx= state 0) (record-link tree xs root node n (i32-vec-ref root b) links)
       (let ((next (tr/child tree state b)))
-        (if (fx> next 0) next
-          (find-fail tree root (i32-vec-ref links (fx* state 3)) b links)))))
+        (if (fx> next 0) (record-link tree xs root node n next links)
+          (find-fail tree xs root node n (i32-vec-ref links (fx* state 3)) b links)))))
 
   ;; BFS visits each failure target earlier than its referencing state and never stores self-links.
   (def- link-all ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
                     (links !i32-vec)) -> i32-vec
     (if (fx= node n) links
-      (let* ((p (tr/parent tree node))
-             (fail (if (fx= p 0) 0 (find-fail tree root (i32-vec-ref links (fx* p 3)) (tr/label tree node) links))))
-        (link-all tree xs root (fx+ node 1) n (record-link tree xs node fail links)))))
+      (let ((p (tr/parent tree node)))
+        (if (fx= p 0) (record-link tree xs root node n 0 links)
+          (find-fail tree xs root node n (i32-vec-ref links (fx* p 3)) (tr/label tree node) links)))))
 
   ;; Assigns dense codes 0..w-1 to active edge bytes (-1 for inactive) and stores width w in lane 256.
   (def- alphabet ((tree tr/Trie) (i i64) (n i64) (w i64) (out !i32-vec)) -> i32-vec
@@ -191,21 +192,22 @@
   (def- first-terminal ((m Machine) (node i64)) -> i64
     (if (fx>= (tr/terminal (machine-trie m) node) 0) node (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1))))
 
-  ;; Emits a duplicate group into out, returning (values left out) with left = -1 on limit overflow.
-  (def- emit ((i i64) (ids (list i64)) (start i64) (left i64) (out (list AcMatch))) -> (values i64 (list AcMatch))
-    (cond ((null ids) (values left out))
-          ((fx= left 0) (values -1 out))
-          (t (emit i (cdr ids) start (fx- left 1) (cons (make-acmatch start i (car ids)) out)))))
+  ;; Emits a duplicate group before following the next shorter dictionary suffix.
+  (def- emit ((m Machine) (s str) (i i64) (state i64) (suffix i64) (ids (list i64)) (start i64) (left i64)
+              (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+    (cond ((null ids) (emit-state m s i state suffix left out))
+          ((fx= left 0) (res/Err "ac: result limit"))
+          (t (emit m s i state suffix (cdr ids) start (fx- left 1) (cons (make-acmatch start i (car ids)) out)))))
 
-  ;; Dictionary links skip nonterminals, so this output walk costs only the emitted hits (O(1) stack).
-  (def- emit-state ((m Machine) (i i64) (node i64) (left i64) (out (list AcMatch))) -> (values i64 (list AcMatch))
-    (if (fx= node 0) (values left out)
+  ;; Dictionary links skip nonterminals, so this output walk costs only the emitted hits.
+  (def- emit-state ((m Machine) (s str) (i i64) (state i64) (node i64) (left i64) (out (list AcMatch)))
+      -> (res/Result (list AcMatch) str)
+    (if (fx= node 0) (scan m s i state left out)
       (let* ((entry (at (machine-entries m) (tr/terminal (machine-trie m) node)))
              (suffix (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1))))
-        (bind ((left2 i64) (out2 (list AcMatch))) (emit i (cdr entry) (fx- i (len (car entry))) left out)
-          (if (fx< left2 0) (values -1 out2) (emit-state m i suffix left2 out2))))))
+        (emit m s i state suffix (cdr entry) (fx- i (len (car entry))) left out))))
 
-  ;; Dense overlapping scan: delegates non-matching spans to 6-register advance-dense (self-tail-recursive).
+  ;; Dense overlapping scan: delegates non-matching spans to 6-register advance-dense.
   (def- scan ((m Machine) (s str) (i i64) (state i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
     (let ((dfa (machine-dfa m)) (n (len s)))
       (cond
@@ -215,11 +217,9 @@
            (bind ((j i64) (next i64)) (advance-dense dfa (machine-code m) s n i (fx* state w))
              (if (fx>= next 0) (res/Ok (reverse out))
                (let ((node (fx- -1 next)))
-                 (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m j (first-terminal m node) left out)
-                   (if (fx< left2 0) (res/Err "ac: result limit") (scan m s j node left2 out2))))))))
+                 (emit-state m s j node (first-terminal m node) left out))))))
         (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
-             (bind ((left2 i64) (out2 (list AcMatch))) (emit-state m (fx+ i 1) (first-terminal m next) left out)
-               (if (fx< left2 0) (res/Err "ac: result limit") (scan m s (fx+ i 1) next left2 out2))))))))
+             (emit-state m s (fx+ i 1) next (first-terminal m next) left out))))))
 
   ;; All overlaps, ordered by end ascending, length descending, then original pattern ID ascending.
   (def ac-find-all ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)

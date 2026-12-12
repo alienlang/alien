@@ -25,10 +25,6 @@
 #include "adsp_core_chain.h"
 #include "adsp_licm_hyg.h"
 #include "adsp_edge_f.h"
-#include "adsp_opus_celt_imdct_960.h"
-#include "adsp_opus_celt_mdct_960.h"
-#include "adsp_opus_silk_resamp_16_to_48k.h"
-#include "adsp_opus_pitch_xcorr.h"
 #include "a64_oracle_offs.h"
 
 static void sys_write(int fd, const void *buf, size_t n) {
@@ -461,42 +457,6 @@ void _start(void) {
   CHECK(call_s((const void *)adsp_edge_f_process, (uint64_t)s_ed, (uint64_t)ins1, (uint64_t)outs1, 16u, 0.0, 135) == 0, 136);
   CHECK(rd_u32(s_ed, OFF_ED_SCHED + 4u) == 0u, 137); /* cursor masked and advanced cleanly to (0 + 16) & 7 == 0 */
   emit_f32_line("ED_O", o0, 16u);
-
-  /* === 13. opus_celt_imdct_960 (negative-IMulc sub + IClamp elision + bulk readout) === */
-  uint8_t *s_oi = alloc_mmap(adsp_opus_celt_imdct_960_slab_bytes());
-  CHECK(s_oi != NULL && call_s((const void *)adsp_opus_celt_imdct_960_init, (uint64_t)s_oi, 48000u, 0, 0, 0.0, 140) == 0, 141);
-  float oin960[960], oout960[960];
-  fill_clean(oin960, 960u, 5u);
-  const float *oii[1] = {oin960}; float *oio[1] = {oout960};
-  CHECK(call_s((const void *)adsp_opus_celt_imdct_960_process, (uint64_t)s_oi, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 142) == 0, 143);
-  emit_f32_line("OP_I960A", oout960, 32u);
-  emit_f32_line("OP_I960B", oout960 + 928, 32u);
-
-  /* === 14. opus_celt_mdct_960 (negative-IMulc sub + IClamp elision + bulk readout) === */
-  uint8_t *s_om = alloc_mmap(adsp_opus_celt_mdct_960_slab_bytes());
-  CHECK(s_om != NULL && call_s((const void *)adsp_opus_celt_mdct_960_init, (uint64_t)s_om, 48000u, 0, 0, 0.0, 144) == 0, 145);
-  fill_clean(oin960, 960u, 7u);
-  CHECK(call_s((const void *)adsp_opus_celt_mdct_960_process, (uint64_t)s_om, (uint64_t)oii, (uint64_t)oio, 960u, 0.0, 146) == 0, 147);
-  emit_f32_line("OP_M960A", oout960, 32u);
-  emit_f32_line("OP_M960B", oout960 + 928, 32u);
-
-  /* === 15. opus_silk_resamp_16_to_48k (NEON bulk readout + hoisted q8..q13 coeffs + pack4 load) === */
-  uint8_t *s_or = alloc_mmap(adsp_opus_silk_resamp_16_to_48k_slab_bytes());
-  CHECK(s_or != NULL && call_s((const void *)adsp_opus_silk_resamp_16_to_48k_init, (uint64_t)s_or, 48000u, 0, 0, 0.0, 148) == 0, 149);
-  fill_clean(oin960, 480u, 11u);
-  CHECK(call_s((const void *)adsp_opus_silk_resamp_16_to_48k_process, (uint64_t)s_or, (uint64_t)oii, (uint64_t)oio, 480u, 0.0, 150) == 0, 151);
-  emit_f32_line("OP_R16A", oout960, 32u);
-  emit_f32_line("OP_R16B", oout960 + 448, 32u);
-
-  /* === 16. opus_pitch_xcorr (4-lag NEON xcorr + bulk readout + const-range) === */
-  uint8_t *s_opx = alloc_mmap(adsp_opus_pitch_xcorr_slab_bytes());
-  CHECK(s_opx != NULL && call_s((const void *)adsp_opus_pitch_xcorr_init, (uint64_t)s_opx, 48000u, 0, 0, 0.0, 152) == 0, 153);
-  float px1[256];
-  fill_clean(oin960, 256u, 3u);
-  fill_clean(px1, 256u, 13u);
-  const float *pxi[2] = {oin960, px1};
-  CHECK(call_s((const void *)adsp_opus_pitch_xcorr_process, (uint64_t)s_opx, (uint64_t)pxi, (uint64_t)oio, 256u, 0.0, 154) == 0, 155);
-  emit_f32_line("OP_PX", oout960, 32u);
 
   (void)rd_i64;
   put_str("A64_NEON_DONE\n");

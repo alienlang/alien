@@ -12,19 +12,15 @@
 ;;; Usage:
 ;;;   emit_kernel.aln --list
 ;;;   emit_kernel.aln <kernel> <out-dir> [c11|wasm|a64|x64|coff]
-;;;   emit_kernel.aln --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff] [--minos <ver>] [--minos-macos <ver>] [--minos-ios <ver>] [--minos-iossim <ver>]
+;;;   emit_kernel.aln --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff]
 
 (import result :as res)
 (import sh :as sh)
 (import audio_rt.cert :as cert)
-(import audio_rt.obj_macho :as om)
 (import audio_rt.manifest :as man)
 
-;; Parsed CLI request: kernel, output dir, target, optional `--minos*` strings, and named-flag indicator.
-(struct CliReq
-  (kernel str) (out-dir str) (target str)
-  (minos str) (minos-mac str) (minos-ios str) (minos-sim str)
-  (named-p bool))
+;; Parsed CLI request: kernel name, output directory, target, and whether named flags were used.
+(struct CliReq (kernel str) (out-dir str) (target str) (named-p bool))
 
 ;; Locate the Alien checkout root (holding bench/verify/audio_rt/AdspModel.lean.in) from dir.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -273,14 +269,13 @@
         (print (cat "  manifest:    " (sh/path-join dir (cat stem ".coff.manifest.json"))))
         0))))
 
-;; Parse named flags (`--kernel`, `--target`, `--out`/`--out-dir`, `--minos`, `--minos-macos`, `--minos-ios`, `--minos-iossim`).
-(def- parse-named ((args (list str)) (kn str) (od str) (tg str)
-                   (ms str) (mm str) (mi str) (msi str)) -> (res/Result CliReq str)
+;; Parse named flags (`--kernel`, `--target`, `--out` / `--out-dir`), rejecting unknown/duplicate/empty/dangling flags.
+(def- parse-named ((args (list str)) (kn str) (od str) (tg str)) -> (res/Result CliReq str)
   (if (null args)
     (cond
       ((equal kn "") (res/Err "missing required --kernel <name>"))
       ((equal od "") (res/Err "missing required --out <dir>"))
-      (t (res/Ok (make-CliReq kn od (if (equal tg "") "c11" tg) ms mm mi msi t))))
+      (t (res/Ok (make-CliReq kn od (if (equal tg "") "c11" tg) t))))
     (let ((fl (car args))
           (rest (cdr args)))
       (cond
@@ -289,78 +284,35 @@
            ((null rest) (res/Err "dangling --kernel flag"))
            ((not (equal kn "")) (res/Err "duplicate --kernel flag"))
            ((equal (car rest) "") (res/Err "--kernel cannot be empty"))
-           (t (parse-named (cdr rest) (car rest) od tg ms mm mi msi))))
+           (t (parse-named (cdr rest) (car rest) od tg))))
         ((or (equal fl "--out") (equal fl "--out-dir"))
          (cond
            ((null rest) (res/Err (cat "dangling " fl " flag")))
            ((not (equal od "")) (res/Err "duplicate --out/--out-dir flag"))
            ((equal (car rest) "") (res/Err (cat fl " cannot be empty")))
-           (t (parse-named (cdr rest) kn (car rest) tg ms mm mi msi))))
+           (t (parse-named (cdr rest) kn (car rest) tg))))
         ((equal fl "--target")
          (cond
            ((null rest) (res/Err "dangling --target flag"))
            ((not (equal tg "")) (res/Err "duplicate --target flag"))
            ((equal (car rest) "") (res/Err "--target cannot be empty"))
-           (t (parse-named (cdr rest) kn od (car rest) ms mm mi msi))))
-        ((equal fl "--minos")
-         (cond
-           ((null rest) (res/Err "dangling --minos flag"))
-           ((not (equal ms "")) (res/Err "duplicate --minos flag"))
-           ((equal (car rest) "") (res/Err "--minos cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg (car rest) mm mi msi))))
-        ((equal fl "--minos-macos")
-         (cond
-           ((null rest) (res/Err "dangling --minos-macos flag"))
-           ((not (equal mm "")) (res/Err "duplicate --minos-macos flag"))
-           ((equal (car rest) "") (res/Err "--minos-macos cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms (car rest) mi msi))))
-        ((equal fl "--minos-ios")
-         (cond
-           ((null rest) (res/Err "dangling --minos-ios flag"))
-           ((not (equal mi "")) (res/Err "duplicate --minos-ios flag"))
-           ((equal (car rest) "") (res/Err "--minos-ios cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms mm (car rest) msi))))
-        ((equal fl "--minos-iossim")
-         (cond
-           ((null rest) (res/Err "dangling --minos-iossim flag"))
-           ((not (equal msi "")) (res/Err "duplicate --minos-iossim flag"))
-           ((equal (car rest) "") (res/Err "--minos-iossim cannot be empty"))
-           (t (parse-named (cdr rest) kn od tg ms mm mi (car rest)))))
+           (t (parse-named (cdr rest) kn od (car rest)))))
         (t (res/Err (cat "unknown or unexpected argument: " fl)))))))
 
-;; Parse either positional `<kernel> <out-dir> [target]` or named flags `--kernel <k> --out <dir> [--target <t>] [--minos* <v>]`.
+;; Parse either positional `<kernel> <out-dir> [target]` or named flags `--kernel <k> --out <dir> [--target <t>]`.
 (def- parse-cli ((args (list str))) -> (res/Result CliReq str)
   (cond
     ((null args) (res/Err "missing arguments"))
-    ((starts-with-p (car args) "-") (parse-named args "" "" "" "" "" "" ""))
+    ((starts-with-p (car args) "-") (parse-named args "" "" ""))
     ((or (fx< (len args) 2) (fx> (len args) 3))
      (res/Err "expected <kernel> <out-dir> [c11|wasm|a64|x64|coff]"))
     ((or (starts-with-p (nth 1 args) "-")
          (and (fx= (len args) 3) (starts-with-p (nth 2 args) "-")))
      (res/Err "cannot mix positional arguments with named flags"))
-    (t (res/Ok (make-CliReq (car args) (nth 1 args) (if (fx= (len args) 3) (nth 2 args) "c11") "" "" "" "" nil)))))
-
-;; Parse an optional `--minos*` string (`""` -> `Ok nil`).
-(def- parse-opt-minos ((s str)) -> (res/Result (? i64) str)
-  (if (equal s "")
-    (res/Ok nil)
-    (match (om/parse-minos s)
-      ((res/Err m) (res/Err m))
-      ((res/Ok v) (res/Ok v)))))
-
-;; Resolve effective `minos` for `plat`: per-platform override wins verbatim; bare `--minos` applies `max(ver, default-minos)`.
-(def- resolve-plat-minos ((plat i64) (bare (? i64)) (spec (? i64))) -> (? i64)
-  (cond
-    ((not (null spec)) spec)
-    ((not (null bare))
-     (let ((dflt (om/default-minos plat)))
-       (if (fx> bare dflt) bare dflt)))
-    (t nil)))
+    (t (res/Ok (make-CliReq (car args) (nth 1 args) (if (fx= (len args) 3) (nth 2 args) "c11") nil)))))
 
 ;; Emit the validated target bundle for `prog` into `out-dir`.
-(def- emit-for-target ((tgt str) (out-dir str)
-                       (m-mac (? i64)) (m-ios (? i64)) (m-sim (? i64))
-                       (prog any) (model-text str)) -> i64 (!io !fs !fs-ro !try)
+(def- emit-for-target ((tgt str) (out-dir str) (prog any) (model-text str)) -> i64 (!io !fs !fs-ro !try)
   (cond
     ((equal tgt "wasm")
      (match (man/build-wasm-bundle prog model-text)
@@ -370,7 +322,7 @@
           (progn (print-err "emit_kernel: internal wasm bundle digest check failed") 1)
           (write-wasm-bundle out-dir b)))))
     ((equal tgt "a64")
-     (match (man/build-a64-bundle-minos prog model-text m-mac m-ios m-sim)
+     (match (man/build-a64-bundle prog model-text)
        ((res/Err m) (progn (print-err (cat "emit_kernel: validation failed: " m)) 1))
        ((res/Ok b)
         (if (not (man/verify-a64-bundle b))
@@ -398,35 +350,11 @@
           (progn (print-err "emit_kernel: internal bundle digest check failed") 1)
           (write-bundle out-dir b)))))))
 
-;; Parse and resolve all `--minos*` options from `req` into `(m-mac . (m-ios . m-sim))`.
-(def- resolve-cli-minos ((req CliReq)) -> (res/Result (pair (? i64) (pair (? i64) (? i64))) str)
-  (match (parse-opt-minos (CliReq-minos req))
-    ((res/Err m) (res/Err m))
-    ((res/Ok bare)
-     (if (and (not (null bare)) (fx< bare (om/MINOS-MACOS-11)))
-       (res/Err "--minos must be >= 11.0 (minimum Apple Silicon deployment target)")
-       (match (parse-opt-minos (CliReq-minos-mac req))
-         ((res/Err m) (res/Err m))
-         ((res/Ok sm)
-          (match (parse-opt-minos (CliReq-minos-ios req))
-            ((res/Err m) (res/Err m))
-            ((res/Ok si)
-             (match (parse-opt-minos (CliReq-minos-sim req))
-               ((res/Err m) (res/Err m))
-               ((res/Ok ss)
-                (res/Ok (cons (resolve-plat-minos (om/PLAT-MACOS) bare sm)
-                              (cons (resolve-plat-minos (om/PLAT-IOS) bare si)
-                                    (resolve-plat-minos (om/PLAT-IOSSIM) bare ss))))))))))))))
-
 ;; Validate request and shared Lean model, build the validated bundle in memory, and atomically publish files.
 (def- emit-main ((req CliReq)) -> i64 (!io !fs !fs-ro !try)
   (let* ((raw-kname (CliReq-kernel req))
          (out-dir (CliReq-out-dir req))
          (tgt (CliReq-target req))
-         (has-minos (or (not (equal (CliReq-minos req) ""))
-                        (not (equal (CliReq-minos-mac req) ""))
-                        (not (equal (CliReq-minos-ios req) ""))
-                        (not (equal (CliReq-minos-sim req) ""))))
          ;; Named-flag `--target wasm` selects the matching unfused profile automatically so documented
          ;; `--kernel w3_synth64 --target wasm` commands work cleanly, while positional mode stays strict.
          (kname (if (and (CliReq-named-p req) (equal tgt "wasm") (not (ends-with-p raw-kname "_unfused")))
@@ -437,37 +365,29 @@
       ((and (not (equal tgt "c11")) (not (equal tgt "wasm")) (not (equal tgt "a64"))
             (not (equal tgt "x64")) (not (equal tgt "coff")))
        (progn (print-err (cat "emit_kernel: unsupported target (supported: c11, wasm, a64, x64, coff): " tgt)) 2))
-      ((and has-minos (not (equal tgt "a64")))
-       (progn (print-err "emit_kernel: --minos* flags are only supported with --target a64") 2))
       ((null root)
        (progn (print-err "emit_kernel: run from inside the Alien checkout so AdspModel.lean.in can be read") 1))
       (t
-       (match (resolve-cli-minos req)
-         ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
-         ((res/Ok m3)
-          (let ((m-mac (car m3))
-                (m-ios (car (cdr m3)))
-                (m-sim (cdr (cdr m3)))
-                (model-path (sh/path-join root (cert/cert-model-path)))
-                (contract-path (sh/path-join root (cert/cert-contract-path))))
-            (cond
-              ((not (sh/file-p model-path))
-               (progn (print-err (cat "emit_kernel: missing shared Lean model: " model-path)) 1))
-              ((not (sh/file-p contract-path))
-               (progn (print-err (cat "emit_kernel: missing frozen Lean contract: " contract-path)) 1))
-              (t
-               (let ((model-text (read-file model-path))
-                     (contract-text (read-file contract-path)))
-                 (cond
-                   ((not (null (cert/cert-missing-required model-text)))
-                    (progn (print-err (cat "emit_kernel: shared model missing required theorem: "
-                                           (car (cert/cert-missing-required model-text)))) 1))
-                   ((not (equal (cert/cert-spec model-text) contract-text))
-                    (progn (print-err "emit_kernel: shared model differs from frozen AdspContract.txt") 1))
-                   (t
-                    (match (man/kernel-program kname)
-                      ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
-                      ((res/Ok prog) (emit-for-target tgt out-dir m-mac m-ios m-sim prog model-text)))))))))))))))
+       (let ((model-path (sh/path-join root (cert/cert-model-path)))
+             (contract-path (sh/path-join root (cert/cert-contract-path))))
+         (cond
+           ((not (sh/file-p model-path))
+            (progn (print-err (cat "emit_kernel: missing shared Lean model: " model-path)) 1))
+           ((not (sh/file-p contract-path))
+            (progn (print-err (cat "emit_kernel: missing frozen Lean contract: " contract-path)) 1))
+           (t
+            (let ((model-text (read-file model-path))
+                  (contract-text (read-file contract-path)))
+              (cond
+                ((not (null (cert/cert-missing-required model-text)))
+                 (progn (print-err (cat "emit_kernel: shared model missing required theorem: "
+                                        (car (cert/cert-missing-required model-text)))) 1))
+                ((not (equal (cert/cert-spec model-text) contract-text))
+                 (progn (print-err "emit_kernel: shared model differs from frozen AdspContract.txt") 1))
+                (t
+                 (match (man/kernel-program kname)
+                   ((res/Err m) (progn (print-err (cat "emit_kernel: " m)) 2))
+                   ((res/Ok prog) (emit-for-target tgt out-dir prog model-text)))))))))))))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
@@ -478,6 +398,6 @@
         ((res/Err m)
          (progn
            (print-err (cat "emit_kernel: " m))
-           (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64|x64|coff] | --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff] [--minos <ver>] [--minos-macos <ver>] [--minos-ios <ver>] [--minos-iossim <ver>])")
+           (print-err "usage: emit_kernel.aln (--list | <kernel> <out-dir> [c11|wasm|a64|x64|coff] | --kernel <k> --out <dir> [--target c11|wasm|a64|x64|coff])")
            2))
         ((res/Ok req) (emit-main req))))))

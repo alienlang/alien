@@ -401,7 +401,7 @@ func xaeT18LeafTest(s string, val any) any {
 				return alAnd((!f64p(val)), func() any { return xaeFix61p(val) })
 			},
 		))
-	} else if (alEqual(s, "int") || alEqual(s, "integer")) {
+	} else if alEqual(s, "int") {
 		return alCons(alSym("ok"), (numberp(val) && (!f64p(val))))
 	} else if (alEqual(s, "num") || alEqual(s, "number")) {
 		return alCons(alSym("ok"), (numberp(val) || f64p(val)))
@@ -421,7 +421,7 @@ func xaeT18LeafTest(s string, val any) any {
 		return alCons(alSym("ok"), ((val == nil) || pairp(val)))
 	} else if alEqual(s, "pair") {
 		return alCons(alSym("ok"), pairp(val))
-	} else if (alEqual(s, "vec") || alEqual(s, "vector") || alEqual(s, "tuple")) {
+	} else if (alEqual(s, "vec") || alEqual(s, "vector")) {
 		return alCons(alSym("ok"), xaeVecp(val))
 	} else if alEqual(s, "pvec") {
 		return alCons(alSym("ok"), alAnd(xaePlainVecP(val), func() any { return pvecp(val) }))
@@ -550,13 +550,8 @@ func xaeT18CompoundTypeTest(ty any, rawTy any, val any, smap any, tpset any) boo
 	n := xaeProperListLenLoop(args, 0)
 	if (n < 0) {
 		return xaeRaise(alCat("Match error: type pattern cannot test ", xaeFormatSexp(rawTy)))
-	} else if (alEqual(hs, "quote") && (n == 1)) {
-		qv := alHead(args)
-		if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true))) && (alLen(alStr(qv)) > 0)) {
-			return alEq(val, qv)
-		} else {
-			return xaeRaise(alCat("Type error: invalid quoted type '", xaeFormatSexp(qv), ", expected a symbol literal"))
-		}
+	} else if (alEqual(hs, "quote") && (n == 1) && symbolp(alHead(args)) && (!(alHead(args) == nil))) {
+		return alEq(val, alHead(args))
 	} else if (alEqual(hs, "?") && (n == 1)) {
 		return ((val == nil) || alTruthy(xaeT18TypeTestP(alHead(args), val, smap, tpset)))
 	} else if (alEqual(hs, "or") && (n >= 1)) {
@@ -674,13 +669,8 @@ func xaeT18ChkCompoundTy(ty any, rawTy any, nomP any, refineP any, recChk any) b
 	n := xaeProperListLenLoop(args, 0)
 	if (n < 0) {
 		return xaeRaise(alCat("Match error: type pattern cannot test ", xaeFormatSexp(rawTy)))
-	} else if (alEqual(hs, "quote") && (n == 1)) {
-		qv := alHead(args)
-		if (symbolp(qv) && (!(qv == nil)) && (!(alEq(qv, true))) && (alLen(alStr(qv)) > 0)) {
-			return true
-		} else {
-			return xaeRaise(alCat("Type error: invalid quoted type '", xaeFormatSexp(qv), ", expected a symbol literal"))
-		}
+	} else if (alEqual(hs, "quote") && (n == 1) && symbolp(alHead(args)) && (!(alHead(args) == nil))) {
+		return true
 	} else if (alEqual(hs, "?") && (n == 1)) {
 		return recChk(alHead(args))
 	} else if (alEqual(hs, "or") && (n >= 1)) {
@@ -2470,17 +2460,6 @@ func xaeT18bChkBiOpaque(h string, args any, env any, tpset any, ctx any) bool {
 		alEqual(h, "hash") ||
 		alEqual(h, "vec->list") ||
 		alEqual(h, "vec-slice") ||
-		alEqual(h, "vec-sub") ||
-		alEqual(h, "vec-append") ||
-		alEqual(h, "vec-take") ||
-		alEqual(h, "vec-drop") ||
-		alEqual(h, "vec-tail") ||
-		alEqual(h, "vec-copy") ||
-		alEqual(h, "vec-concat") ||
-		alEqual(h, "pvec-ref") ||
-		alEqual(h, "pvec-get") ||
-		alEqual(h, "pvec-get-or") ||
-		alEqual(h, "pvec-len") ||
 		alEqual(h, "slice") ||
 		alEqual(h, "sub") ||
 		alEqual(h, "car") ||
@@ -2504,23 +2483,6 @@ func xaeT18bChkBiOpaque(h string, args any, env any, tpset any, ctx any) bool {
 		alEqual(h, "vec-set") ||
 		alEqual(h, "vec-get-or")) {
 		return xaeT18bChkOpaqueArgs(args, 0, 2, env, tpset, ctx)
-	} else if (alEqual(h, "vec-push") || alEqual(h, "pvec-push") || alEqual(h, "pvec-set")) {
-		return xaeT18bChkOpaqueArgs(args, 0, 1, env, tpset, ctx)
-	} else if alEqual(h, "pmap-vec") {
-		if (pairp(args) && pairp(alTail(args))) {
-			return xaeT18bChkOpaqueArgs(alTail(args), 0, 1, env, tpset, ctx)
-		} else {
-			return true
-		}
-	} else if alEqual(h, "pfold") {
-		if (pairp(args) &&
-			pairp(alTail(args)) &&
-			pairp(alTail(alTail(args))) &&
-			pairp(alTail(alTail(alTail(args))))) {
-			return xaeT18bChkOpaqueArgs(alTail(alTail(alTail(args))), 0, 1, env, tpset, ctx)
-		} else {
-			return true
-		}
 	} else if alEqual(h, "map") {
 		return xaeT18bChkOpaqueKeys(args, env, tpset, ctx)
 	} else {

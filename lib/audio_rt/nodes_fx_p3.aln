@@ -78,124 +78,78 @@
             (ir/XFBin (ir/FMul) f32 (kf32 9.0) (ir/XFBin (ir/FMul) f32 (ir/XVar vn) (ir/XVar vn)))
             (ir/XFBin (ir/FMul) f32 (ir/XVar vd) (ir/XVar vd)))))))
 
-  ;; Exact `TF32x4` splat constant expression from an f64 literal.
-  (def- kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
-
-  ;; Fused multiply-add (`a * b + c`) when `fused`, else `(a * b) + c` on `TF32x4`.
-  (def- fmac4 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (if fused (ir/XFma v4 a b c) (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FMul) v4 a b) c))))
-
-  ;; Guarded + denormal-flushed `TF32x4` expression (`safe32`).
-  (def- safe-v4 ((u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
-
-  ;; Clamp `TF32x4` `x` (with NaN fallback `fb`) to `[lo, hi]`.
-  (def- clamp-v4 ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (ir/XFBin (ir/FPmin) v4
-        (ir/XFBin (ir/FPmax) v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 x x) x (kf32x4 fb)) (kf32x4 lo))
-        (kf32x4 hi))))
-
-  ;; Emit stereo `TF32x4` pre-clamped `tanh_rat(clamp(safe32(u), -3, 3))` into `out-var`.
-  (def- emit-tanh-rat-v4 ((fused bool) (u-e ir/Expr) (pfx str) (out-var str)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)) (vz (cat pfx "_z")) (vz2 (cat pfx "_z2")))
-      (list
-        (ir/SLet vz v4 (clamp-v4 (safe-v4 u-e) -3.0 3.0 0.0))
-        (ir/SLet vz2 v4 (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XVar vz)))
-        (ir/SLet out-var v4
-          (ir/XFBin (ir/FDiv) v4
-            (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XFBin (ir/FAdd) v4 (kf32x4 27.0) (ir/XVar vz2)))
-            (fmac4 fused (kf32x4 9.0) (ir/XVar vz2) (kf32x4 27.0)))))))
-
-  ;; Emit stereo `TF32x4` pre-clamped `tanh_rat` AND its exact derivative into `t-var` and `dt-var`.
-  (def- emit-tanh-rat-deriv-v4 ((fused bool) (u-e ir/Expr) (pfx str) (t-var str) (dt-var str)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4))
-          (vz (cat pfx "_z")) (vz2 (cat pfx "_z2"))
-          (vd (cat pfx "_den")) (vn (cat pfx "_num")))
-      (list
-        (ir/SLet vz v4 (clamp-v4 (safe-v4 u-e) -3.0 3.0 0.0))
-        (ir/SLet vz2 v4 (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XVar vz)))
-        (ir/SLet vd v4 (fmac4 fused (kf32x4 9.0) (ir/XVar vz2) (kf32x4 27.0)))
-        (ir/SLet t-var v4
-          (ir/XFBin (ir/FDiv) v4
-            (ir/XFBin (ir/FMul) v4 (ir/XVar vz) (ir/XFBin (ir/FAdd) v4 (kf32x4 27.0) (ir/XVar vz2)))
-            (ir/XVar vd)))
-        (ir/SLet vn v4 (ir/XFBin (ir/FSub) v4 (kf32x4 9.0) (ir/XVar vz2)))
-        (ir/SLet dt-var v4
-          (ir/XFBin (ir/FDiv) v4
-            (ir/XFBin (ir/FMul) v4 (kf32x4 9.0) (ir/XFBin (ir/FMul) v4 (ir/XVar vn) (ir/XVar vn)))
-            (ir/XFBin (ir/FMul) v4 (ir/XVar vd) (ir/XVar vd)))))))
-
   ;; ---- 1. Stereo 4-Pole ZDF Resonant Ladder (`zdf-ladder-program`, `adsp_zdf_ladder`) ----
 
-  ;; Emit one stereo `TF32x4` ZDF Newton-Raphson step updating `u-in` -> `u-out` clamped to `[-3, 3]`.
-  (def- emit-zdf-newton-v4 ((fused bool) (u-in str) (s-var str) (xin-var str) (pfx str) (u-out str)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4))
+  ;; Emit one ZDF Newton-Raphson step updating `u-in` -> `u-out` clamped to `[-3, 3]`,
+  ;; solving `F(u) = u + k*(G^4 * tanh_rat(clamp(u,-3,3)) + S) - x_in = 0` (`F'(u) >= 1.0`).
+  (def- emit-zdf-newton ((fused bool) (u-in str) (s-var str) (xin-var str) (pfx str) (u-out str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
            (vt (cat pfx "_t")) (vdt (cat pfx "_dt"))
            (vf (cat pfx "_f")) (vfp (cat pfx "_fp")))
       (append
-        (emit-tanh-rat-deriv-v4 fused (ir/XVar u-in) pfx vt vdt)
+        (emit-tanh-rat-deriv fused (ir/XVar u-in) pfx vt vdt)
         (list
-          (ir/SLet vf v4
-            (ir/XFBin (ir/FSub) v4
-              (fmac4 fused (ir/XVar "vk") (fmac4 fused (ir/XVar "vG4") (ir/XVar vt) (ir/XVar s-var)) (ir/XVar u-in))
+          (ir/SLet vf f32
+            (ir/XFBin (ir/FSub) f32
+              (fmac fused (ir/XVar "k") (fmac fused (ir/XVar "G4") (ir/XVar vt) (ir/XVar s-var)) (ir/XVar u-in))
               (ir/XVar xin-var)))
-          (ir/SLet vfp v4
-            (fmac4 fused (ir/XVar "vkG4") (ir/XVar vdt) (kf32x4 1.0)))
-          (ir/SLet u-out v4
-            (clamp-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar u-in) (ir/XFBin (ir/FDiv) v4 (ir/XVar vf) (ir/XVar vfp)))
-                      -3.0 3.0 0.0))))))
+          (ir/SLet vfp f32
+            (fmac fused (ir/XVar "kG4") (ir/XVar vdt) (kf32 1.0)))
+          (ir/SLet u-out f32
+            (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar u-in) (ir/XFBin (ir/FDiv) f32 (ir/XVar vf) (ir/XVar vfp)))
+                     -3.0 3.0 0.0))))))
 
-  ;; Emit one stereo `TF32x4` clamped trapezoidal ladder stage `i` (`0..3`).
-  (def- emit-zdf-stage-v4 ((i i64) (in-var str) (s-var str) (out-var str)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4))
-           (st-ix (ir/IConst (fx* i 4)))
-           (vv (cat "st_v" (str i)))
-           (sn (cat "st_sn" (str i))))
+  ;; Emit one clamped trapezoidal ladder stage `i` (`0..3`) for channel `c`:
+  ;; `v = G*(in - s); y = clamp(safe32(v + s), -4, 4); s_next = safe32(clamp(y + v, -4, 4))`.
+  (def- emit-zdf-stage ((c i64) (i i64) (in-var str) (s-var str) (out-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32))
+           (st-ix (ir/IConst (fx+ (fx* c 4) i)))
+           (vv (cat "c" (str c) "_v" (str i)))
+           (sn (cat "c" (str c) "_sn" (str i))))
       (list
-        (ir/SLet vv v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "vG") (ir/XFBin (ir/FSub) v4 (ir/XVar in-var) (ir/XVar s-var))))
-        (ir/SLet out-var v4 (clamp-v4 (safe-v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar vv) (ir/XVar s-var))) -4.0 4.0 0.0))
-        (ir/SLet sn v4 (safe-v4 (clamp-v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar out-var) (ir/XVar vv)) -4.0 4.0 0.0)))
-        (ir/SStore v4 "zdf_st" st-ix (ir/XVar sn)))))
+        (ir/SLet vv f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G") (ir/XFBin (ir/FSub) f32 (ir/XVar in-var) (ir/XVar s-var))))
+        (ir/SLet out-var f32 (clamp-f (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar vv) (ir/XVar s-var))) -4.0 4.0 0.0))
+        (ir/SLet sn f32 (safe-f (clamp-f (ir/XFBin (ir/FAdd) f32 (ir/XVar out-var) (ir/XVar vv)) -4.0 4.0 0.0)))
+        (ir/SStore f32 "zdf_st" st-ix (ir/XVar sn)))))
 
-  ;; Emit stereo `TF32x4` 4-pole ZDF ladder filter (lanes 0/1 = L/R, 0-ULP bit-exact to scalar dual-channel).
-  (def- emit-zdf-stereo ((fused bool)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4))
+  ;; Emit complete 4-pole ZDF ladder filter for stereo channel `c` (`0` or `1`).
+  (def- emit-zdf-chan ((fused bool) (c i64)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (p (cat "c" (str c)))
+           (b (fx* c 4))
+           (s0 (cat p "_s0")) (s1 (cat p "_s1")) (s2 (cat p "_s2")) (s3 (cat p "_s3"))
+           (xraw (cat p "_xr")) (xin (cat p "_xi")) (vS (cat p "_S"))
+           (u0 (cat p "_u0")) (u1 (cat p "_u1")) (u2 (cat p "_u2")) (in0 (cat p "_in0"))
+           (y0 (cat p "_y0")) (y1 (cat p "_y1")) (y2 (cat p "_y2")) (y3 (cat p "_y3"))
            (pre
              (list
-               (ir/SLet "xraw" v4
-                 (safe-v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) (ir/XIn 0)) (ir/XIn 1))))
-               (ir/SLet "xin" v4 (clamp-v4 (safe-v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "xraw") (ir/XVar "vdrv"))) -4.0 4.0 0.0))
-               (ir/SLet "s0" v4 (clamp-v4 (ir/XLoad v4 "zdf_st" (ir/IConst 0)) -4.0 4.0 0.0))
-               (ir/SLet "s1" v4 (clamp-v4 (ir/XLoad v4 "zdf_st" (ir/IConst 4)) -4.0 4.0 0.0))
-               (ir/SLet "s2" v4 (clamp-v4 (ir/XLoad v4 "zdf_st" (ir/IConst 8)) -4.0 4.0 0.0))
-               (ir/SLet "s3" v4 (clamp-v4 (ir/XLoad v4 "zdf_st" (ir/IConst 12)) -4.0 4.0 0.0))
-               (ir/SLet "vS" v4
-                 (ir/XFBin (ir/FMul) v4
-                   (ir/XVar "vomG")
-                   (fmac4 fused (ir/XVar "vG3") (ir/XVar "s0")
-                     (fmac4 fused (ir/XVar "vG2") (ir/XVar "s1")
-                       (fmac4 fused (ir/XVar "vG") (ir/XVar "s2") (ir/XVar "s3"))))))
-               (ir/SLet "u0" v4 (clamp-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "xin") (ir/XFBin (ir/FMul) v4 (ir/XVar "vk") (ir/XVar "vS"))) -3.0 3.0 0.0))))
-           (n1 (emit-zdf-newton-v4 fused "u0" "vS" "xin" "n1" "u1"))
-           (n2 (emit-zdf-newton-v4 fused "u1" "vS" "xin" "n2" "u2"))
-           (th (emit-tanh-rat-v4 fused (ir/XVar "u2") "th" "in0"))
-           (st0 (emit-zdf-stage-v4 0 "in0" "s0" "y0"))
-           (st1 (emit-zdf-stage-v4 1 "y0" "s1" "y1"))
-           (st2 (emit-zdf-stage-v4 2 "y1" "s2" "y2"))
-           (st3 (emit-zdf-stage-v4 3 "y2" "s3" "y3"))
+               (ir/SLet xraw f32 (safe-f (ir/XIn c)))
+               (ir/SLet xin f32 (clamp-f (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar xraw) (ir/XVar "drv"))) -4.0 4.0 0.0))
+               (ir/SLet s0 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst b)) -4.0 4.0 0.0))
+               (ir/SLet s1 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 1))) -4.0 4.0 0.0))
+               (ir/SLet s2 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 2))) -4.0 4.0 0.0))
+               (ir/SLet s3 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 3))) -4.0 4.0 0.0))
+               (ir/SLet vS f32
+                 (ir/XFBin (ir/FMul) f32
+                   (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "G"))
+                   (fmac fused (ir/XVar "G3") (ir/XVar s0)
+                     (fmac fused (ir/XVar "G2") (ir/XVar s1)
+                       (fmac fused (ir/XVar "G") (ir/XVar s2) (ir/XVar s3))))))
+               (ir/SLet u0 f32 (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar xin) (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar vS))) -3.0 3.0 0.0))))
+           (n1 (emit-zdf-newton fused u0 vS xin (cat p "_n1") u1))
+           (n2 (emit-zdf-newton fused u1 vS xin (cat p "_n2") u2))
+           (th (emit-tanh-rat fused (ir/XVar u2) (cat p "_th") in0))
+           (st0 (emit-zdf-stage c 0 in0 s0 y0))
+           (st1 (emit-zdf-stage c 1 y0 s1 y1))
+           (st2 (emit-zdf-stage c 2 y1 s2 y2))
+           (st3 (emit-zdf-stage c 3 y2 s3 y3))
            (out
-             (list
-               (ir/SLet "yout" v4 (safe-v4 (fmac4 fused (ir/XVar "vmix") (ir/XVar "y3")
-                                                  (ir/XFBin (ir/FMul) v4 (ir/XVar "vom_mix") (ir/XVar "xraw")))))
-               (ir/SOut 0 (ir/XExtract v4 0 (ir/XVar "yout")))
-               (ir/SOut 1 (ir/XExtract v4 1 (ir/XVar "yout"))))))
+             (list (ir/SOut c (safe-f (fmac fused (ir/XVar "mix") (ir/XVar y3)
+                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar xraw))))))))
       (append pre (append n1 (append n2 (append th (append st0 (append st1 (append st2 (append st3 out))))))))))
 
   ;; Build certified stereo 4-pole ZDF resonant ladder filter Program (`adsp_zdf_ladder`, 2 -> 2, 48 kHz, 128 fr).
   (def zdf-ladder-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+    (let* ((f32 (ir/TF32))
            (ps (list
                  (sc/make-paramspec 0 "cutoff_hz" "g_params" 0 20.0 18000.0 1200.0 t 0.0)
                  (sc/make-paramspec 1 "resonance" "g_params" 1 0.0 3.85 1.5 t 0.0)
@@ -203,7 +157,7 @@
                  (sc/make-paramspec 3 "mix" "g_params" 3 0.0 1.0 1.0 t 0.0)))
            (regs (list
                    (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
-                   (ir/make-region "zdf_st" (ir/EF32) 16 16 (ir/KState) "zdf")))
+                   (ir/make-region "zdf_st" (ir/EF32) 8 16 (ir/KState) "zdf")))
            ;; Pure-IR [5/4] Pade tan(x) = x*(945 - 105*x^2 + x^4)/(945 - 420*x^2 + 15*x^4), err < 4e-6 on [20, 18000] Hz.
            (head
              (list
@@ -224,18 +178,8 @@
                (ir/SLet "G2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G") (ir/XVar "G")))
                (ir/SLet "G3" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G2") (ir/XVar "G")))
                (ir/SLet "G4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "G2") (ir/XVar "G2")))
-               (ir/SLet "kG4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar "G4")))
-               (ir/SLet "vk" v4 (ir/XSplat v4 (ir/XVar "k")))
-               (ir/SLet "vdrv" v4 (ir/XSplat v4 (ir/XVar "drv")))
-               (ir/SLet "vmix" v4 (ir/XSplat v4 (ir/XVar "mix")))
-               (ir/SLet "vom_mix" v4 (ir/XSplat v4 (ir/XVar "om_mix")))
-               (ir/SLet "vG" v4 (ir/XSplat v4 (ir/XVar "G")))
-               (ir/SLet "vomG" v4 (ir/XSplat v4 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "G"))))
-               (ir/SLet "vG2" v4 (ir/XSplat v4 (ir/XVar "G2")))
-               (ir/SLet "vG3" v4 (ir/XSplat v4 (ir/XVar "G3")))
-               (ir/SLet "vG4" v4 (ir/XSplat v4 (ir/XVar "G4")))
-               (ir/SLet "vkG4" v4 (ir/XSplat v4 (ir/XVar "kG4")))))
-           (body (append head (emit-zdf-stereo fused)))
+               (ir/SLet "kG4" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar "G4")))))
+           (body (append head (append (emit-zdf-chan fused 0) (emit-zdf-chan fused 1))))
            (st0 (ir/make-step "zdf" (ir/SKFrame) 2 2 body))
            (kern (ir/make-kernel "adsp_zdf_ladder" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0))))
       (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))

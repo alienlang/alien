@@ -101,8 +101,6 @@ fn xav_a64_pos_cases() -> Vec<Val> {
                 vec![sym("stp-pre"), 29, 30, 31, -2],
                 vec![sym("mov-rr"), 29, 31],
                 vec![sym("sub-i"), 31, 31, 32],
-                vec![sym("movz"), 16, 2, 0],
-                vec![sym("stur-x"), 16, 29, -8],
                 vec![sym("stp-off"), 20, 19, 29, -3],
                 vec![sym("mov-rr"), 19, 0],
                 vec![sym("mov-rr"), 20, 1],

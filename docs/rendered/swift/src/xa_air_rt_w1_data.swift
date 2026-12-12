@@ -5609,15 +5609,7 @@ private func xaAirRtW1dSimdFilterI32() -> Any? {
         [
             "routine",
             "rt_w1x_i32_filter_write_avx",
-            [
-                ["vp", "ptr"],
-                ["dst", "ptr"],
-                ["lo", "i64"],
-                ["hi", "i64"],
-                ["mn", "i64"],
-                ["mx", "i64"],
-                ["k_lim", "i64"]
-            ],
+            [["vp", "ptr"], ["dst", "ptr"], ["lo", "i64"], ["hi", "i64"], ["mn", "i64"], ["mx", "i64"]],
             "->",
             ["i64"],
             ["attrs", "noguard"],
@@ -5654,34 +5646,15 @@ private func xaAirRtW1dSimdFilterI32() -> Any? {
                                             ["cnt", "i64", ["popcnt", "m"]],
                                             ["w", "i64", ["load", "i64", ["i64->ptr", ["+", "lut", ["shl", "m", 3]]], 0]]
                                         ],
-                                        [
-                                            "if",
-                                            ["u<=", ["+", "k", 8], "k_lim"],
-                                            [
-                                                "progn",
-                                                ["storex", "i32", "dst", "k", 4, 0, ["trunc", "i32", ["+", "i", ["and", "w", 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 4, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 8], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 8, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 16], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 12, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 24], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 16, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 32], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 20, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 40], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 24, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 48], 7]]]],
-                                                ["storex", "i32", "dst", "k", 4, 28, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 56], 7]]]],
-                                                ["set!", "k", ["+", "k", "cnt"]]
-                                            ],
-                                            [
-                                                "let",
-                                                [["rem", "i64", "cnt"]],
-                                                [
-                                                    "while",
-                                                    [">", "rem", 0],
-                                                    ["storex", "i32", "dst", "k", 4, 0, ["trunc", "i32", ["+", "i", ["and", "w", 7]]]],
-                                                    ["set!", "w", ["shr", "w", 8]],
-                                                    ["set!", "k", ["+", "k", 1]],
-                                                    ["set!", "rem", ["-", "rem", 1]]
-                                                ]
-                                            ]
-                                        ]
+                                        ["storex", "i32", "dst", "k", 4, 0, ["trunc", "i32", ["+", "i", ["and", "w", 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 4, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 8], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 8, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 16], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 12, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 24], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 16, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 32], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 20, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 40], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 24, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 48], 7]]]],
+                                        ["storex", "i32", "dst", "k", 4, 28, ["trunc", "i32", ["+", "i", ["and", ["shr", "w", 56], 7]]]],
+                                        ["set!", "k", ["+", "k", "cnt"]]
                                     ]
                                 ],
                                 ["set!", "cur", ["ptr+", "cur", 32]],
@@ -6763,7 +6736,7 @@ private func xaAirRtW1dBeamRun() -> Any? {
                     ["p", "i64", ["call", "rt_alloc", "totb"]]
                 ],
                 ["memcpy", ["i64->ptr", "p"], ["i64->ptr", ["-", ["val->i64", "s"], 5]], "totb"],
-                ["store", "i64", ["i64->ptr", "p"], 0, ["or", ["shl", "totb", 8], 56]],
+                ["store", "i64", ["i64->ptr", "p"], 0, ["and", ["load", "i64", ["i64->ptr", "p"], 0], -5]],
                 ["ret", ["i64->val", ["or", "p", 5]]]
             ]
         ],

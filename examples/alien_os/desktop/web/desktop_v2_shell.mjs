@@ -290,7 +290,6 @@ export class DesktopV2Shell {
   }
 
   _clearTermState() {
-    this._termEpoch = (this._termEpoch || 0) + 1;
     if (this._termWorker) { try { this._termWorker.terminate(); } catch (_) {} this._termWorker = null; }
     this._termLines = [];
     if (this._dom?.termInput) this._dom.termInput.value = '';
