@@ -28,7 +28,7 @@
     a64flowres-host-pos-wr a64flowres-host-data-rd a64flowres-host-coeffs-rd a64flowres-host-evs-rd
     a64flowres-saw-tbl-wr a64flowres-saw-bk-wr a64flowres-saw-param-wr
     AuditCtx make-auditctx auditctx-nm auditctx-role auditctx-prog auditctx-frame-sz auditctx-prol-end
-    auditctx-slab-bytes auditctx-write-ivs auditctx-ro-syms auditctx-bank-sizes
+    auditctx-slab-bytes auditctx-write-ivs auditctx-ro-syms auditctx-ro-i32-ranges auditctx-bank-sizes
     auditctx-ring-iv auditctx-evs-iv auditctx-delay-ivs auditctx-hist-ivs
     ;; Lattice, register, stack-slot & permission helpers
     gcd-pos aval-join bstate-join bstate-eq reg-get reg-set
@@ -134,11 +134,12 @@
     (host-pos-wr bool) (host-data-rd bool) (host-coeffs-rd bool) (host-evs-rd bool)
     (saw-tbl-wr bool) (saw-bk-wr bool) (saw-param-wr bool))
 
-  ;; Immutable per-function audit context (regions, permitted write intervals, rodata sizes).
+  ;; Immutable per-function audit context (regions, permitted write intervals, rodata sizes & verified EI32 ranges).
   (struct AuditCtx
     (nm str) (role str) (prog sc/Program) (frame-sz i64) (prol-end i64) (slab-bytes i64)
     (write-ivs (list (pair i64 i64)))
     (ro-syms (map str i64))
+    (ro-i32-ranges (map str (pair i64 i64)))
     (bank-sizes (map str i64))
     (ring-iv (pair i64 i64))
     (evs-iv (pair i64 i64))
@@ -435,9 +436,9 @@
 
   ;; Construct immutable `AuditCtx` for function `nm` (`role`).
   (def build-audit-ctx ((nm str) (role str) (p sc/Program) (fsz i64) (prol-end i64)
-                        (ro-syms (map str i64))) -> AuditCtx
+                        (ro-syms (map str i64)) (ro-i32-ranges (map str (pair i64 i64)))) -> AuditCtx
     (make-AuditCtx nm role p fsz prol-end (lay/layout-slab-bytes (sc/program-layout p))
-                   (entry-write-ivs role p) ro-syms (build-bank-sizes (sc/program-banks p) (map))
+                   (entry-write-ivs role p) ro-syms ro-i32-ranges (build-bank-sizes (sc/program-banks p) (map))
                    (region-iv-of p (sc/program-ring p))
                    (region-iv-of p (sc/program-event-stage p))
                    (collect-delay-ivs p (sc/program-delays p) nil)
