@@ -2939,6 +2939,29 @@ static bool rt_smp_graph_uses_live(const RtState *st, struct RtSmpGraphUses uses
     return false;
 }
 
+/* Overflow-checked capacity growth for the sampling workspace graveyard arrays. */
+static bool rt_smp_grave_reserve(RtCudaSamplingCtx *cx, int extra) {
+    if (!cx || extra <= 0) return true;
+    if (cx->n_grave < 0 || cx->cap_grave < 0 || extra > INT_MAX - cx->n_grave) return false;
+    int need = cx->n_grave + extra;
+    if (need <= cx->cap_grave) return true;
+    int nc = cx->cap_grave ? cx->cap_grave : 4;
+    while (nc < need) {
+        if (nc > INT_MAX / 2) { nc = need; break; }
+        nc *= 2;
+    }
+    if ((size_t)nc > SIZE_MAX / sizeof(CUdeviceptr) ||
+        (size_t)nc > SIZE_MAX / sizeof(*cx->grave_uses)) return false;
+    CUdeviceptr *ng = (CUdeviceptr *)realloc(cx->grave, (size_t)nc * sizeof(CUdeviceptr));
+    if (!ng) return false;
+    cx->grave = ng;
+    struct RtSmpGraphUses *nu = realloc(cx->grave_uses, (size_t)nc * sizeof(*nu));
+    if (!nu) return false;
+    cx->grave_uses = nu;
+    cx->cap_grave = nc;
+    return true;
+}
+
 /* Ensure the current stream's workspace holds SMP_WS_DYN + dyn bytes (zero-filled on
  * allocation) and return it in *ws_out. Never allocates during CUDA Graph capture. */
 static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CUdeviceptr *ws_out,
@@ -2999,15 +3022,8 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
          * graveyard and start the slot afresh. */
         w = idle ? idle : fresh;
         if (!w && pinned) {
-            if (cx->n_grave + 2 > cx->cap_grave) {
-                int nc = cx->cap_grave ? cx->cap_grave * 2 : 4;
-                CUdeviceptr *ng = (CUdeviceptr *)realloc(cx->grave, (size_t)nc * sizeof(CUdeviceptr));
-                if (!ng) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-                cx->grave = ng;
-                struct RtSmpGraphUses *nu = realloc(cx->grave_uses, (size_t)nc * sizeof(*nu));
-                if (!nu) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-                cx->grave_uses = nu;
-                cx->cap_grave = nc;
+            if (!rt_smp_grave_reserve(cx, 2)) {
+                return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
             }
             if (pinned->ws) {
                 cx->grave_uses[cx->n_grave] = pinned->uses;
@@ -3038,15 +3054,8 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
     size_t nb = w->ws_bytes * 2;
     if (nb < need) nb = need;
     nb = (nb + ((size_t)1 << 20) - 1) & ~(((size_t)1 << 20) - 1);
-    if (cx->n_grave == cx->cap_grave) {
-        int nc = cx->cap_grave ? cx->cap_grave * 2 : 4;
-        CUdeviceptr *ng = (CUdeviceptr *)realloc(cx->grave, (size_t)nc * sizeof(CUdeviceptr));
-        if (!ng) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        cx->grave = ng;
-        struct RtSmpGraphUses *nu = realloc(cx->grave_uses, (size_t)nc * sizeof(*nu));
-        if (!nu) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        cx->grave_uses = nu;
-        cx->cap_grave = nc;
+    if (!rt_smp_grave_reserve(cx, 1)) {
+        return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
     }
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, nb) != CUDA_SUCCESS || !p) {
@@ -3098,15 +3107,8 @@ static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, int32_t B, CU
     if (rows > SMP_TP_MAX_B) rows = SMP_TP_MAX_B;
     size_t nb = (size_t)rows * SMP_TPZ_ROW;
     nb = (nb + ((size_t)1 << 20) - 1) & ~(((size_t)1 << 20) - 1);
-    if (cx->n_grave == cx->cap_grave) {
-        int nc = cx->cap_grave ? cx->cap_grave * 2 : 4;
-        CUdeviceptr *ng = (CUdeviceptr *)realloc(cx->grave, (size_t)nc * sizeof(CUdeviceptr));
-        if (!ng) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        cx->grave = ng;
-        struct RtSmpGraphUses *nu = realloc(cx->grave_uses, (size_t)nc * sizeof(*nu));
-        if (!nu) return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        cx->grave_uses = nu;
-        cx->cap_grave = nc;
+    if (!rt_smp_grave_reserve(cx, 1)) {
+        return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
     }
     CUdeviceptr p = 0;
     if (st->cu.cuMemAlloc_v2(&p, nb) != CUDA_SUCCESS || !p) {
