@@ -139,7 +139,7 @@
         ((or (null m) (not (method-unary-p m))) (wt/resp-text 501 "Unimplemented"))
         ((not (req-ct-is-p req "application/x-alien-rpc"))
          (wt/resp-text 415 "Unsupported Media Type: expected application/x-alien-rpc"))
-        ((or (null sh-hdrs) (not (null (cdr sh-hdrs))) (not (equal (wt/trim-ows (car sh-hdrs)) want-sh)))
+        ((or (null sh-hdrs) (not (null (cdr sh-hdrs))) (not (equal (car sh-hdrs) want-sh)))
          (wt/resp-with-header (wt/resp-text 412 "Schema Mismatch") "x-alien-rpc-status" (str (wt/RPC-SCHEMA-MISMATCH))))
         (t
          (let ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) ""))))

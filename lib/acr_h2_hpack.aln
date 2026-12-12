@@ -466,7 +466,7 @@
       (bytes-concat (reverse out))
       (huff-finish (fxshr word 8) (fx- n 1) (cons (bytes-byte word) out))))
 
-  ;; Encode full words without a temporary per input byte; the accumulator holds at most 61 bits.
+  ;; Encode full words without a temporary per input byte; keeps nbits <= 23 so nb1 <= 53 << 60 (never touches bit 60).
   (def- huff-encode-loop ((s str) (i i64) (n i64) (codes i64-vec) (lens (vec i64))
                           (acc i64) (nbits i64) (out (list str))) -> str
     (if (fx>= i n)
@@ -480,12 +480,19 @@
              (bl (at lens b))
              (acc1 (fxor (fxshl acc bl) (i64-vec-ref codes b)))
              (nb1 (fx+ nbits bl)))
-        (if (fx< nb1 32)
-          (huff-encode-loop s (fx+ i 1) n codes lens acc1 nb1 out)
-          (let* ((rem (fx- nb1 32))
-                 (word (fxand (fxshr acc1 rem) 4294967295)))
-            (huff-encode-loop s (fx+ i 1) n codes lens
-              (fxand acc1 (fx- (fxshl 1 rem) 1)) rem (cons (u32-be word) out)))))))
+        (cond
+          ((fx>= nb1 32)
+           (let* ((rem (fx- nb1 32))
+                  (word (fxand (fxshr acc1 rem) 4294967295)))
+             (huff-encode-loop s (fx+ i 1) n codes lens
+               (if (fx= rem 0) 0 (fxand acc1 (fx- (fxshl 1 rem) 1))) rem (cons (u32-be word) out))))
+          ((fx>= nb1 24)
+           (let* ((rem (fx- nb1 16))
+                  (w16 (fxand (fxshr acc1 rem) 65535)))
+             (huff-encode-loop s (fx+ i 1) n codes lens
+               (fxand acc1 (fx- (fxshl 1 rem) 1)) rem
+               (cons (cat (bytes-byte (fxshr w16 8)) (bytes-byte (fxand w16 255))) out))))
+          (t (huff-encode-loop s (fx+ i 1) n codes lens acc1 nb1 out))))))
 
   ;; Encode s using a prebuilt RFC 7541 Appendix B Huffman table.
   (def- huff-encode-with-table ((ht H2HuffTable) (s str)) -> str
@@ -739,36 +746,27 @@
   (def- hpack-field-budget ((used i64)) -> i64
     (fx- (fx- (acr-h2-max-header-list) used) 32))
 
-  ;; Decode literal header field name+value (incremental, without-indexing, or never-indexed).
-  (def- hpack-decode-literal ((ctx HpackCtx) (block str) (pos i64) (prefix-bits i64)
-                              (do-index bool) (acc (list (pair str str))) (used i64)) -> HpDecRes
+  ;; Decode one literal header field name+value step without recursing back into hpack-decode-loop.
+  ;; Returns (values err-or-nil name val next-pos).
+  (def- hpack-decode-literal-step ((ctx HpackCtx) (block str) (pos i64) (prefix-bits i64) (used i64))
+    -> (values (? str) str str i64)
     (let ((ht (hpackctx-huff ctx)))
       (match (hpack-int-decode block pos prefix-bits)
-        ((HpIntErr detail) (HpDecErr detail))
+        ((HpIntErr detail) (values detail "" "" pos))
         ((HpIntOk name-idx p1)
          (if (fx> name-idx 0)
            (let ((entry (hpack-table-get ctx name-idx)))
              (if (null entry)
-               (HpDecErr "HPACK literal name index out of bounds")
+               (values "HPACK literal name index out of bounds" "" "" p1)
                (match (hpack-decode-str ht block p1 (fx- (hpack-field-budget used) (len (car entry))))
-                 ((HpackStrErr detail) (HpDecErr detail))
-                 ((HpackStrOk val p2)
-                  (hpack-decode-insert-emit ctx block p2 (car entry) val do-index acc used)))))
+                 ((HpackStrErr detail) (values detail "" "" p1))
+                 ((HpackStrOk val p2) (values nil (car entry) val p2)))))
            (match (hpack-decode-str ht block p1 (hpack-field-budget used))
-             ((HpackStrErr detail) (HpDecErr detail))
+             ((HpackStrErr detail) (values detail "" "" p1))
              ((HpackStrOk name p2)
               (match (hpack-decode-str ht block p2 (fx- (hpack-field-budget used) (len name)))
-                ((HpackStrErr detail) (HpDecErr detail))
-                ((HpackStrOk val p3)
-                 (hpack-decode-insert-emit ctx block p3 name val do-index acc used))))))))))
-
-  ;; Check one decoded literal against the header list bound before any dynamic table insertion,
-  ;; then index it (when do-index) and append it.
-  (def- hpack-decode-insert-emit ((ctx HpackCtx) (block str) (pos i64) (name str) (val str) (do-index bool)
-                                  (acc (list (pair str str))) (used i64)) -> HpDecRes
-    (if (fx> (fx+ used (hpack-entry-size name val)) (acr-h2-max-header-list))
-      (HpDecErr (hpack-list-err))
-      (hpack-decode-emit (if do-index (hpack-insert ctx name val) ctx) block pos (len block) name val acc used)))
+                ((HpackStrErr detail) (values detail "" "" p2))
+                ((HpackStrOk val p3) (values nil name val p3))))))))))
 
   ;; Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
   ;; references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
@@ -776,17 +774,9 @@
   (def acr-h2-max-header-list () -> i64
     65536)
 
-  ;; Append one decoded field, failing closed once the decoded header list exceeds its bound.
-  (def- hpack-decode-emit ((ctx HpackCtx) (block str) (pos i64) (blen i64) (name str) (val str)
-                           (acc (list (pair str str))) (used i64)) -> HpDecRes
-    (let ((used1 (fx+ used (hpack-entry-size name val))))
-      (if (fx> used1 (acr-h2-max-header-list))
-        (HpDecErr (hpack-list-err))
-        (hpack-decode-loop ctx block pos blen -1 (cons (cons name val) acc) used1))))
-
-  ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
-  ;; on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
-  ;; acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+  ;; Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
+  ;; RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
+  ;; after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
   (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (upds-left i64)
                            (acc (list (pair str str))) (used i64)) -> HpDecRes
     (if (fx>= pos blen)
@@ -801,12 +791,12 @@
               (let ((entry (hpack-table-get ctx idx)))
                 (if (null entry)
                   (HpDecErr "HPACK indexed field out of bounds")
-                  (hpack-decode-emit ctx block p1 blen (car entry) (cdr entry) acc used))))))
-          ;; Literal Header Field with Incremental Indexing (01xxxxxx)
-          ((not (fx= (fxand b 64) 0))
-           (hpack-decode-literal ctx block pos 6 t acc used))
+                  (let ((used1 (fx+ used (hpack-entry-size (car entry) (cdr entry)))))
+                    (if (fx> used1 (acr-h2-max-header-list))
+                      (HpDecErr (hpack-list-err))
+                      (hpack-decode-loop ctx block p1 blen -1 (cons entry acc) used1))))))))
           ;; Dynamic Table Size Update (001xxxxx)
-          ((not (fx= (fxand b 32) 0))
+          ((and (fx= (fxand b 64) 0) (not (fx= (fxand b 32) 0)))
            (cond
              ((fx< upds-left 0) (HpDecErr "HPACK dynamic table size update after header field"))
              ((fx= upds-left 0) (HpDecErr "too many HPACK dynamic table size updates"))
@@ -817,9 +807,18 @@
                  (if (fx> nsz (hpackctx-proto-max-size ctx))
                    (HpDecErr "HPACK dynamic table size update exceeds protocol max")
                    (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen (fx- upds-left 1) acc used)))))))
-          ;; Literal Header Field Never Indexed (0001xxxx) or Without Indexing (0000xxxx)
+          ;; Literal Header Field (01xxxxxx incremental indexing, 0001xxxx never indexed, 0000xxxx without indexing)
           (t
-           (hpack-decode-literal ctx block pos 4 nil acc used))))))
+           (let ((do-index (not (fx= (fxand b 64) 0)))
+                 (pbits (if (not (fx= (fxand b 64) 0)) 6 4)))
+             (bind ((err (? str)) (name str) (val str) (p2 i64)) (hpack-decode-literal-step ctx block pos pbits used)
+               (if (not (null err))
+                 (HpDecErr err)
+                 (let ((used1 (fx+ used (hpack-entry-size name val))))
+                   (if (fx> used1 (acr-h2-max-header-list))
+                     (HpDecErr (hpack-list-err))
+                     (hpack-decode-loop (if do-index (hpack-insert ctx name val) ctx)
+                       block p2 blen -1 (cons (cons name val) acc) used1)))))))))))
 
   ;; Decode an HPACK header block with the internal result type used by the decoder loop.
   (def hpack-decode-block ((ctx HpackCtx) (block str)) -> HpDecRes
