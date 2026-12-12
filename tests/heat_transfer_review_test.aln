@@ -121,6 +121,44 @@
     (let ((r (fx/ i n)) (c (fxmod i n)))
       (uniform-vf n (fx+ i 1) (f64-vec-set f i (if (fx= r c) 0.0 (f64/ 1.0 (f64 (fx- n 1)))))))))
 
+;; Fills an n-surface 1D chain view-factor matrix with optional disconnected tail surface for multi-hop BFS tests.
+(def- chain-vf ((f !f64-vec) (i i64) (n i64) (cut-last bool)) -> f64-vec
+  (if (fx>= i n) f
+    (let* ((r (fx* i n))
+           (is-last (fx= (fx+ i 1) n))
+           (is-pen (fx= (fx+ i 2) n)))
+      (cond
+        ((and cut-last is-last) (chain-vf (f64-vec-set f (fx+ r i) 1.0) (fx+ i 1) n cut-last))
+        ((and cut-last is-pen)
+         (let (((f1 !f64-vec) (f64-vec-set f (fx+ r (fx- i 1)) 0.5)))
+           (chain-vf (f64-vec-set f1 (fx+ r i) 0.5) (fx+ i 1) n cut-last)))
+        (t
+         (let* (((f1 !f64-vec) (if (fx= i 0) (f64-vec-set f r 0.5) (f64-vec-set f (fx+ r (fx- i 1)) 0.5)))
+                ((f2 !f64-vec) (if is-last (f64-vec-set f1 (fx+ r i) 0.5) (f64-vec-set f1 (fx+ r (fx+ i 1)) 0.5))))
+           (chain-vf f2 (fx+ i 1) n cut-last)))))))
+
+;; Multi-hop reach-bfs must stay strictly self-tail-recursive (O(1) Wasm32 stack) on long anchored/unanchored chains.
+(def- chain-reach-ok? ((lim c/HeatLimits)) -> bool
+  (let* ((n 16)
+         (ar (f64-vec-make n 1.0)) (eps (f64-vec-make n 0.8))
+         (kind (i64-vec-set (i64-vec-make n 1) 0 0))
+         (v (f64-vec-set (f64-vec-make n 0.0) 0 400.0))
+         (fc (chain-vf (f64-vec-make (fx* n n) 0.0) 0 n nil))
+         (fd (chain-vf (f64-vec-make (fx* n n) 0.0) 0 n t))
+         (ok-conn (match (rad/heat-radiosity-solve n ar eps fc kind v lim)
+                    ((r/Err _) nil)
+                    ((r/Ok sol) (near (r/Ok (f64-vec-ref (rad/heatradiosity-temperature sol) (fx- n 1))) 400.0 1.0e-10))))
+         (ok-disc (match (rad/heat-radiosity-solve n ar eps fd kind v lim)
+                    ((r/Err _) t) ((r/Ok _) nil)))
+         (n2 256)
+         (ar2 (f64-vec-make n2 1.0)) (eps2 (f64-vec-make n2 0.8))
+         (k2 (i64-vec-set (i64-vec-make n2 1) 0 0))
+         (v2 (f64-vec-set (f64-vec-make n2 0.0) 0 400.0))
+         (fd2 (chain-vf (f64-vec-make (fx* n2 n2) 0.0) 0 n2 t))
+         (ok-256 (match (rad/heat-radiosity-solve n2 ar2 eps2 fd2 k2 v2 lim)
+                   ((r/Err _) t) ((r/Ok _) nil))))
+    (and ok-conn ok-disc ok-256)))
+
 ;; Near-black n=8 enclosure at emissivity 0.9999999999989 must preserve energy balance |sum(q)|/max(|q|) < 1e-13.
 (def- near-black-balance? ((lim c/HeatLimits)) -> bool
   (let* ((f (uniform-vf 8 0 (f64-vec-make 64 0.0)))
@@ -169,7 +207,8 @@
          (pair-ok? q-m2 1.0631958514863244e-235 1.0e-248)
          (match q-c ((r/Err _) nil) ((r/Ok v) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q v) 0)) 5.4581729071778553e-26 1.0e-39)))
          (match q-chi ((r/Err _) nil) ((r/Ok v) (near (r/Ok (f64-vec-ref (rad/heatradiosity-q v) 0)) 5.4581729071778553e130 1.0e117)))
-         (near-black-balance? lim))))
+         (near-black-balance? lim)
+         (chain-reach-ok? lim))))
 
 ;; Do not short-circuit across categories: the old implementation must show every failing row.
 (def main () -> str

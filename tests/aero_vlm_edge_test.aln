@@ -158,10 +158,18 @@
       ((r/Err e) (equal e "aero: singular dense system"))
       ((r/Ok _) nil))))
 
+;; Verify cached-row panel assembly stays O(1) stack on Wasm32 --wasm-no-tail-call and yields finite lift.
+(def- panel-cached-stack-ok? ((lim p/AeroLimits)) -> bool
+  (let ((xy (ok (p/aero-naca4 2412 128 lim))))
+    (match (p/aero-panel-solve xy 0.05 lim)
+      ((r/Err _) nil)
+      ((r/Ok sol) (and (lc/f64-finite-p (p/aeropanel-cl sol)) (f64> (p/aeropanel-cl sol) 0.0))))))
+
 ;; The corpus is exactly the same under the default heap and GC64K.
 (def main () -> str
   (let* ((lim (p/aero-default-limits)) (w (ok (v/aero-vlm-wing 8.0 1.0 0.5 0.18 -0.05 0.1 'trapezoid)))
          (xy (ok (p/aero-naca4 2412 12 lim))) (s (ok (p/aero-panel-solve xy 0.1 lim))))
-    (if (and (singular-int-ok? 9 309 lim) (singular-int-ok? 11 311 lim) (singular-int-ok? 16 316 lim))
+    (if (and (singular-int-ok? 9 309 lim) (singular-int-ok? 11 311 lim) (singular-int-ok? 16 316 lim)
+             (panel-cached-stack-ok? lim))
       (trials 0 lim w xy s)
       (error "aero singular integer dense regression failed"))))
