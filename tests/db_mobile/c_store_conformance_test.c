@@ -802,6 +802,8 @@ typedef struct MockSlot {
 
 static AdmDbHandle *g_cancel_on_manifest_pub_db = NULL;
 static uint64_t g_mock_ckpt_mgen = 3u;
+static bool g_mock_read_override = false;
+static int64_t g_mock_read_override_rc = 0;
 
 static int64_t mock_serve_loop(void *ctx) {
     uint8_t cmd[24];
@@ -962,6 +964,12 @@ static int64_t mock_serve_loop(void *ctx) {
             slots[idx].has_pending = true;
             adm_host_post_reply(ctx, (int64_t)slots[idx].pending.len);
         } else if (op == ADM_CMD_READ) {
+            if (g_mock_read_override) {
+                int64_t orc = g_mock_read_override_rc;
+                g_mock_read_override = false;
+                adm_host_post_reply(ctx, orc);
+                continue;
+            }
             size_t idx = (size_t)(h % 16);
             if (!slots[idx].has_pending) {
                 adm_host_post_reply(ctx, ADM_ABI_ERR_NO_RESP);
@@ -1137,6 +1145,26 @@ static void test_admission_trap_and_bridge(const char *base) {
     size_t got = 0u;
     CHECK(adm_db_read_response(db1, resp_big, 256u, &got) == ADM_OK && got == need && resp_big[21] == 0x5Au,
           "adm_db_read_response drains pending response without wedging slot (H1)");
+
+    /* INT64_MIN and oversized negative short-buffer returns must not trigger signed-negation UB. */
+    {
+        size_t need_ovf = 999u;
+        g_mock_read_override_rc = INT64_MIN;
+        g_mock_read_override = true;
+        CHECK(adm_db_read_response(db1, tiny, sizeof(tiny), &need_ovf) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_ovf == 0u,
+              "adm_db_read_response handles INT64_MIN without signed-negation UB");
+        need_ovf = 999u;
+        g_mock_read_override_rc = -(int64_t)ADM_ADMR_MAX_BYTES - 1;
+        g_mock_read_override = true;
+        CHECK(adm_db_read_response(db1, tiny, sizeof(tiny), &need_ovf) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_ovf == 0u,
+              "adm_db_read_response clamps negative response lengths above ADM_ADMR_MAX_BYTES to 0");
+        size_t list_cnt = 99u;
+        CHECK(adm_store_handle_list_engine_files(adm_db_store_handle(db1), NULL, 8u, &list_cnt) ==
+                  ADM_ERR_BAD_ARG,
+              "adm_store_handle_list_engine_files rejects NULL names with cap > 0");
+    }
 
     /* R319 regression: cancel arriving during post-manifest OP-MANIFEST-PUBLISHED MUST NOT poison next checkpoint! */
     g_cancel_on_manifest_pub_db = db1;
