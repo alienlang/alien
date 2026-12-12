@@ -2866,7 +2866,7 @@
                       (xa-be-x64-st-pipe-step base u-idx (+ disp 32) pb-fwd pa pb hi ty k-tmp vs fops b2))
                     (xa-be-x64-st-fold-only pa hi ty k-tmp vs fops b2)))
              (e1 (cons '(105) (cons (list 11 cnt step) ep0)))
-             (e1b (if (and (eq kind 'jl-m) (not (fx= (fxand exit-live (fxshl 1 lim-r)) 0))) (cons (list 11 lim-r step) e1) e1))
+             (e1b (if (and (eq kind 'jl-m) (not (fx= (fxand exit-live (fxshl 1 lim-r)) 0))) (cons (list 2 lim-r 5 (car lim)) e1) e1))
              (e2 (if (and (fx>= copy-r 0) (not (fx= (fxand exit-live (fxshl 1 copy-r)) 0))) (cons (list 1 copy-r cnt) e1b) e1b))
              (e3 (if (and (fx>= idx-r 0) (not (fx= (fxand exit-live (fxshl 1 idx-r)) 0))) (cons (list 36 idx-r 3) (cons (list 1 idx-r cnt) e2)) e2))
              (sc (cons (list 0 l-sc) (xa-append-fast (xa-be-x64-avx-retarget-sc orig-rev l-sc) (list (list 0 l-done))))))
