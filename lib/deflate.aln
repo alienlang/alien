@@ -12,10 +12,6 @@
 ;;; smallest. The search dictionary and symbol buffer are affine packed vectors, and the decoder streams output
 ;;; directly into one affine `!strbuf` via `strbuf-push-slice!` and `strbuf-push-backref!`.
 
-;; Unshadowed bridge to the 4-argument R3 builtin adler32-update (shadowed inside module deflate by the 2-arg export).
-(def- deflate-rt-adler32-update ((adler i64) (s str) (off i64) (n i64)) -> i64
-  (adler32-update adler s off n))
-
 (module deflate
   (export crc32 crc32-update adler32 adler32-update default-max-out-bytes
           DeflateCtx deflate-fixed-ctx
@@ -30,6 +26,7 @@
           deflate-compress-chunk)
 
   (import result :as res)
+  (import archive_crc :as acrc)
 
   ;; ---------------------------------------------------------------------------
   ;; Checksums (R2 crc32-ieee-str and R3 adler32-update)
@@ -47,11 +44,11 @@
   (def adler32-update ((adler i64) (s str)) -> i64
     (let* ((a0 (fxand adler 4294967295))
            (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
-      (if (fx= (len s) 0) s0 (deflate-rt-adler32-update s0 s 0 (len s)))))
+      (if (fx= (len s) 0) s0 (acrc/adler32-slice s0 s 0 (len s)))))
 
   ;; Adler-32 (RFC 1950) of s, in [0, 2^32).
   (def adler32 ((s str)) -> i64
-    (if (fx= (len s) 0) 1 (deflate-rt-adler32-update 1 s 0 (len s))))
+    (if (fx= (len s) 0) 1 (acrc/adler32-slice 1 s 0 (len s))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared tables and small helpers
