@@ -1147,117 +1147,125 @@ def xa_be_wasm_diet_sym_routines(has_cstr_num):
         )
     )
 
-# Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-# and skips unused nursery mmap when `uses-heap` is nil.
+# Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+# skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
 # local
-def xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap):
-    return [
-        sym("routine"),
-        "rt_init_main_tc",
-        [[sym("argc"), sym("i64")], [sym("argv"), sym("i64")], [sym("nursery_bytes"), sym("i64")]],
-        sym("->"),
-        None,
-        [sym("attrs"), sym("noguard")],
-        (
-            [
-                sym("let"),
-                [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
+def xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap, mcu_p):
+    return xa_append_fast(
+        [
+            sym("routine"),
+            "rt_init_main_tc",
+            [[sym("argc"), sym("i64")], [sym("argv"), sym("i64")], [sym("nursery_bytes"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            (
                 [
-                    sym("if"),
-                    [sym("or"), [sym("<="), sym("nur"), 0], [sym("u>"), sym("nur"), -4096]],
-                    [sym("call-void"), "rt_pal_exit", 1]
-                ],
-                [
+                    sym("let"),
+                    [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<="), sym("nur"), 0], [sym("u>"), sym("nur"), -4096]],
+                        [sym("call-void"), "rt_pal_exit", 1]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "rt_semi_size"]],
+                        0,
+                        sym("nursery_bytes")
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("end"), sym("i64"), [sym("+"), sym("nur"), sym("nursery_bytes")]]],
+                        [sym("tc-store"), sym("nursery-start"), sym("nur")],
+                        [sym("tc-store"), sym("nursery-end"), sym("end")],
+                        [sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
+                        [sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
+                        [sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
+                        [sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
+                        [sym("hp-set"), sym("nur")],
+                        [sym("hl-set"), sym("end")]
+                    ]
+                ]
+                if al_truthy(uses_heap)
+                else [
                     sym("store"),
                     sym("i64"),
                     [sym("i64->ptr"), [sym("sym-addr"), "rt_semi_size"]],
                     0,
                     sym("nursery_bytes")
-                ],
-                [
-                    sym("let"),
-                    [[sym("end"), sym("i64"), [sym("+"), sym("nur"), sym("nursery_bytes")]]],
-                    [sym("tc-store"), sym("nursery-start"), sym("nur")],
-                    [sym("tc-store"), sym("nursery-end"), sym("end")],
-                    [sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
-                    [sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
-                    [sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
-                    [sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
-                    [sym("hp-set"), sym("nur")],
-                    [sym("hl-set"), sym("end")]
                 ]
-            ]
-            if al_truthy(uses_heap)
-            else [
+            ),
+            [
                 sym("store"),
                 sym("i64"),
-                [sym("i64->ptr"), [sym("sym-addr"), "rt_semi_size"]],
+                [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]],
                 0,
-                sym("nursery_bytes")
-            ]
-        ),
-        [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "rt_hash_seed"]],
-            0,
-            -7046029254386353131
-        ],
-        [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "rt_val_empty_str"]],
-            0,
-            [sym("+"), [sym("sym-addr"), "rt_str_empty"], 2]
+                -7046029254386353131
+            ],
+            [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), [sym("sym-addr"), "rt_val_empty_str"]],
+                0,
+                [sym("+"), [sym("sym-addr"), "rt_str_empty"], 2]
+            ],
+            (
+                [
+                    sym("progn"),
+                    [
+                        sym("let"),
+                        [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<="), sym("tab"), 0], [sym("u>"), sym("tab"), -4096]],
+                            [sym("call-void"), "rt_pal_exit", 1]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, sym("tab")]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("tv"),
+                                sym("val"),
+                                [sym("call"), "rt_intern_buf_ptr", [sym("+"), [sym("sym-addr"), "rt_wasm_static_str_t"], 16], 1]
+                            ]
+                        ],
+                        [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_val_t"]], 0, sym("tv")]
+                    ]
+                ]
+                if al_truthy(uses_syms)
+                else [
+                    sym("progn"),
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_static_sym_t"]],
+                        8,
+                        [sym("+"), [sym("sym-addr"), "rt_wasm_static_str_t"], 2]
+                    ],
+                    [
+                        sym("store"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "rt_val_t"]],
+                        0,
+                        [sym("+"), [sym("sym-addr"), "rt_wasm_static_sym_t"], 3]
+                    ]
+                ]
+            )
         ],
         (
-            [
-                sym("progn"),
-                [
-                    sym("let"),
-                    [[sym("tab"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 135168]]],
-                    [
-                        sym("if"),
-                        [sym("or"), [sym("<="), sym("tab"), 0], [sym("u>"), sym("tab"), -4096]],
-                        [sym("call-void"), "rt_pal_exit", 1]
-                    ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0, sym("tab")]
-                ],
-                [
-                    sym("let"),
-                    [
-                        [
-                            sym("tv"),
-                            sym("val"),
-                            [sym("call"), "rt_intern_buf_ptr", [sym("+"), [sym("sym-addr"), "rt_wasm_static_str_t"], 16], 1]
-                        ]
-                    ],
-                    [sym("store"), sym("val"), [sym("i64->ptr"), [sym("sym-addr"), "rt_val_t"]], 0, sym("tv")]
-                ]
-            ]
-            if al_truthy(uses_syms)
+            None
+            if al_truthy(mcu_p)
             else [
-                sym("progn"),
-                [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_static_sym_t"]],
-                    8,
-                    [sym("+"), [sym("sym-addr"), "rt_wasm_static_str_t"], 2]
-                ],
-                [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), [sym("sym-addr"), "rt_val_t"]],
-                    0,
-                    [sym("+"), [sym("sym-addr"), "rt_wasm_static_sym_t"], 3]
-                ]
+                [sym("tc-store"), sym("ffi-saved-hp"), [sym("hp-get")]],
+                [sym("tc-store"), sym("ffi-saved-hl"), [sym("hl-get")]],
+                [sym("tc-store"), sym("ffi-tramp-prev"), 1]
             ]
-        ),
-        [sym("tc-store"), sym("ffi-saved-hp"), [sym("hp-get")]],
-        [sym("tc-store"), sym("ffi-saved-hl"), [sym("hl-get")]],
-        [sym("tc-store"), sym("ffi-tramp-prev"), 1]
-    ]
+        )
+    )
 
 # Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
 # `has-big` is false), plus a compact loop `rt_w1n_fmt_u64` under `--wasm-compact` (dropping ~4.4 KiB of unrolled helpers).
@@ -7119,7 +7127,7 @@ def xa_be_wasm_diet_ffi_fix_routines():
 
 # Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 # local
-def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p):
+def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p, mcu_p):
     uses_syms = al_bool((not (caps.get("uses-syms") is None)))
     uses_heap = al_bool((not (caps.get("uses-heap") is None)))
     has_big = al_bool((not (caps.get("has-big") is None)))
@@ -7141,7 +7149,7 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p):
             [sym("ret")]
         ],
         cons(
-            xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap),
+            xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap, mcu_p),
             xa_append_fast(
                 xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p),
                 xa_append_fast(
@@ -7945,12 +7953,15 @@ def xa_be_wasm_eb_zb_loop(nms, base_fmap, ovrmap, acc):
 
 # Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 # local
-def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p):
+def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p, mcu_p):
     ovrs0 = xa_append_fast(
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
+            xa_append_fast(
+                xa_be_wasm_bulk_rt_overrides(),
+                xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p, mcu_p)
+            )
         )
     )
     st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, True)
@@ -7966,7 +7977,7 @@ def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_root
     elif (rem <= 1):
         raise RuntimeError("xa-be-wasm: runtime capability/shaking fixpoint did not converge")
     else:
-        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p)
+        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p, mcu_p)
 
 # True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 # local
@@ -8138,14 +8149,23 @@ def xa_be_wasm_find_fn(nm, fns):
     else:
         return xa_be_wasm_find_fn(nm, tail(fns))
 
-# Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-# Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, caps0):
+# Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+def xa_be_wasm_build_rt_mode(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, caps0, lib_p, allow_mcu):
     bclo_tbl = xa_air_rt_bclo_table()
     ufns = xa_air_mod_funcs(lmod)
     ffi_fix_p = (xa_be_wasm_exps_fix_p(exps, ufns) if pairp(exps) else None)
     caps_in = (xa_be_wasm_analyze_caps(lmod, dm, None, exts, bclo_flbls) if al_truthy(ffi_fix_p) else caps0)
-    r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]))
+    mcu_p = (
+        xa_be_wasm_mcu_cand_p(td, lib_p, caps_in, exps, exts, bclo_flbls, ufns)
+        if al_truthy(allow_mcu)
+        else None
+    )
+    seed_rt = (
+        ["rt_init_main_tc"]
+        if al_truthy(mcu_p)
+        else ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]
+    )
+    r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, seed_rt))
     r1 = (cons("rt_err_arity_clo", r0) if pairp(bclo_flbls) else r0)
     r2 = (xa_be_wasm_exp_roots(exps, r1) if pairp(exps) else r1)
     r3a = (
@@ -8202,7 +8222,7 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
     )
     fast_forms = (
         cons(
-            xa_be_wasm_diet_init_tc_routine(None, None),
+            xa_be_wasm_diet_init_tc_routine(None, None, None),
             cons(
                 [
                     sym("routine"),
@@ -8244,13 +8264,13 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
     if (al_truthy(fast_try) and al_truthy(xa_be_wasm_all_fast_ok_p(map_keys(fvis), nth(1, fst)))):
         ofrms = xa_be_wasm_pick_own(map_keys(nth(5, fst)), fvis, nth(4, fst), {}, None)
         ofns = xa_air_rt_lower_routines(ofrms, td, nth(2, fst))
-        return [None, ofns, {}, {}, None, caps_in, bclo_refs0]
+        return [None, ofns, {}, {}, None, caps_in, bclo_refs0, None]
     else:
-        return xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps_in, ffi_fix_p)
+        return xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps_in, ffi_fix_p, mcu_p)
 
 # General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 # local
-def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl, caps0, ffi_fix_p):
+def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl, caps0, ffi_fix_p, mcu_p):
     wo = nth(8, td)
     compact_p = (al_bool((not (wo is None))) and al_bool((not (wo.get("compact") is None))))
     forms = xa_air_rt_full_merged_forms_for(td)
@@ -8279,7 +8299,7 @@ def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl,
     ]
     base_roots = xa_append_fast(sys_roots, roots)
     eb_fmap = xa_be_wasm_eb_collect_forms(forms, {})
-    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p)
+    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p, mcu_p)
     caps = nth(0, fp)
     vis = nth(1, fp)
     st = nth(2, fp)
@@ -8293,7 +8313,7 @@ def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl,
     bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod))
     rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
     rt_lbl_map = xa_air_rt_add_tramp_lbls(nth(3, st))
-    return [rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1]
+    return [rfns, own_fns, rt_dm, rt_lbl_map, rt_mod_data, caps, bclo_refs1, mcu_p]
 
 # Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.
 def xa_be_wasm_stub_missing_dep(nm, mc):

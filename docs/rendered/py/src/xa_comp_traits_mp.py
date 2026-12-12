@@ -2309,6 +2309,9 @@ def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
     if al_truthy(xa_tr_abs_p(tps)):
         _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn)
         _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn)
+        econs = xa_nth_safe(14, g)
+        esig = (None if (econs is None) else xa_tref_gen_sigma(econs, benv, tps, ctx, None))
+        rty1 = (rty if ((rty is None) or (esig is None)) else xa_tref_subst(rty, esig))
         call = xa_tref_wrap_charge(
             xa_tref_gen_charge(g, benv, tps, ctx),
             cons(string_to_symbol(xa_tr_chk_name(hn)), args)
@@ -2321,26 +2324,34 @@ def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
                             xa_trat_has_proj_p(nth(4, g), ctx),
                             lambda: al_bool((not (xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None) is None)))
                         )
-                        if al_truthy(xa_trmp_skolems_bound_p([rty], tps))
+                        if al_truthy(xa_trmp_skolems_bound_p([rty1], tps))
                         else None
                     )
-                    if (not (pairp(rty) and symbolp(head(rty)) and al_equal(string_downcase(str(head(rty))), "values")))
+                    if (not (pairp(rty1) and symbolp(head(rty1)) and al_equal(string_downcase(str(head(rty1))), "values")))
                     else None
                 )
                 if al_truthy(nth(3, g))
                 else None
             )
-            if al_truthy(rty)
+            if al_truthy(rty1)
             else None
         )
-        return [([sym("__xa_uniq"), None, call, [sym("quote"), rty]] if al_truthy(need_ty) else call), rty, st]
+        return [([sym("__xa_uniq"), None, call, [sym("quote"), rty1]] if al_truthy(need_ty) else call), rty1, st]
     else:
         idents = xa_tr_cp_idents(tyargs, cps, hn, None)
         _im = xa_tr_chk_impls(cps, tyargs, ctx)
         _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn)
+        effenv = xa_tref_spec_effenv(
+            xa_nth_safe(14, g),
+            xa_tref_bang_names(nth(11, g), None),
+            xa_trmp_spec_env(tyenv, ctx),
+            hn,
+            ctx
+        )
+        rty1 = (rty if ((rty is None) or (effenv is None)) else xa_tref_subst(rty, effenv))
         spec = xa_tr_spec_name(hn, xa_tr_cp_comps(tyargs, cps, hn, None))
         st1 = xa_tr_enqueue(hn, spec, idents, tyargs, None, xa_trxu_gen_owner(hn, ctx), st)
-        return [cons(string_to_symbol(spec), args), rty, st1]
+        return [cons(string_to_symbol(spec), args), rty1, st1]
 
 # Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 # fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).

@@ -1382,7 +1382,7 @@
                        (path str) (headers (map str str)) (body str) (timeout-ms i64) (topts (map sym str)) (cap i64))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let* ((req-path (if (fx> (len path) 0) path "/"))
-           (tmo (if (fx> timeout-ms 0) timeout-ms (httppoolopts-request-timeout-ms (httppool-opts pool))))
+           (tmo (clamp-pos timeout-ms (httppoolopts-request-timeout-ms (httppool-opts pool)) 1 86400000))
            (deadline-ns (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000))))
       (cond
         ((not (and (hp/http-token-range-p method 0 (len method))
@@ -1528,9 +1528,10 @@
     (PoolErrInvalid (why str)) (PoolErrTrust) (PoolErrConnect) (PoolErrTlsOrConnect) (PoolErrReset0) (PoolErrReset) (PoolErrTimeout)
     (PoolErrHeadTooLarge) (PoolErrBodyTooLarge) (PoolErrProtocol (why str)) (PoolErrBusy) (PoolErrClosed))
 
-  ;; Default pinned-ex options: deadline timeout-ms from now, 64 KiB head cap, 16 MiB body cap, reuse allowed.
+  ;; Default pinned-ex options: deadline timeout-ms from now (clamped to 1..86400000 ms), 64 KiB head cap,
+  ;; 16 MiB body cap, reuse allowed.
   (def http-pool-req-opts-default ((timeout-ms i64)) -> HttpPoolReqOpts !io
-    (make-httppoolreqopts (fx+ (net/acr-monotonic-ns) (fx* (if (fx> timeout-ms 0) timeout-ms 10000) 1000000)) 65536 16777216 nil))
+    (make-httppoolreqopts (fx+ (net/acr-monotonic-ns) (fx* (clamp-pos timeout-ms 10000 1 86400000) 1000000)) 65536 16777216 nil))
 
   ;; HttpPoolErr of a failed -ex read outcome.
   (def- read-err ((r hc/HttpReadEx)) -> HttpPoolErr

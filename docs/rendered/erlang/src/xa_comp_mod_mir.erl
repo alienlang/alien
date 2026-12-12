@@ -265,7 +265,7 @@ xa_air_par_compile_chunk(Task) ->
     Csst = al_nth(1, Res),
     Sdefs = al_nth(2, Res),
     Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
+    Cpad = xa_align32_pad(Cpos0),
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
@@ -352,7 +352,7 @@ xa_air_par_compile_fns(Funcs, ModData, Labels, DataMap, Cmod, FastRaP, Sst0) ->
             Tasks = xa_air_split_chunks_rr(Funcs, Nworkers, Id0, 10000000, Cmodw, FnLblMap, DataMap, FastRaP, Facts),
             ResVec = pmap_vec(fun xa_air_par_compile_chunk/1, Tasks),
             Pos0 = al_car(Sst0),
-            Pad0 = xa_align16_pad(Pos0),
+            Pad0 = xa_align32_pad(Pos0),
             Pos0a = al_wrap((Pos0 + Pad0)),
             Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
             xa_par_merge_chunks_opts(
@@ -548,7 +548,7 @@ xa_air_par_rt_lower_compile_chunk(Task) ->
     Mf = al_nth(0, Res),
     Csst = al_nth(1, Res),
     Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
+    Cpad = xa_align32_pad(Cpos0),
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
@@ -1110,7 +1110,7 @@ xa_comp_tmpl_link_direct(Index, Start, CurId, Mod, Vbase, Pos, Acc, Gtbl) ->
         false -> nil
     end,
     Pad = case (Kind =:= 65) of
-        true -> xa_align16_pad(Pos);
+        true -> xa_align32_pad(Pos);
         false -> case (Kind =:= 85) of
             true -> 0;
             false -> xa_air_m4b_tmpl_corrupt()
@@ -1235,7 +1235,7 @@ xa_comp_rt_stream_buckets(Bmap, K, Nworkers, Id0, Cmodp, CmodEmpty, Tmpl, Vbase,
             ),
             Mf = al_nth(0, R),
             Pos1 = al_nth(1, R),
-            Cpad = xa_align16_pad(Pos1),
+            Cpad = xa_align32_pad(Pos1),
             Pos2 = al_wrap((Pos1 + Cpad)),
             Acc2 = xa_push_nops(Cpad, al_nth(2, R)),
             Csyms = xa_cmod_xcmsymord(Mf),
@@ -1424,7 +1424,7 @@ xa_comp_tmpl_link_fast(Index, Start, CurId, Mod, Pos, Acc, Sdefs) ->
         false -> nil
     end,
     Pad = case (Kind =:= 65) of
-        true -> xa_align16_pad(Pos);
+        true -> xa_align32_pad(Pos);
         false -> case (Kind =:= 85) of
             true -> 0;
             false -> xa_air_m4b_tmpl_corrupt()
@@ -1587,7 +1587,7 @@ xa_comp_rt_par_tmpl_chunk(Task) ->
     Mf = al_nth(0, Res),
     Csst = al_nth(1, Res),
     Cpos0 = al_car(Csst),
-    Cpad = xa_align16_pad(Cpos0),
+    Cpad = xa_align32_pad(Cpos0),
     Cpos = al_wrap((Cpos0 + Cpad)),
     Cacc = xa_push_nops(Cpad, al_nth(2, Csst)),
     Packed = xa_par_pack_cacc(Cacc, 0, nil, nil),
@@ -2340,7 +2340,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                     Tmpl1 = xa_comp_tmpl_materialize_pieces(Tmpl, Starts),
                     Bmap = xa_air_rr_deal_loop(Starts, 0, Nworkers, #{}),
                     Pos0 = al_car(Sst0),
-                    Pad0 = xa_align16_pad(Pos0),
+                    Pad0 = xa_align32_pad(Pos0),
                     Pos0a = al_wrap((Pos0 + Pad0)),
                     Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
                     CmodEmpty = xa_cmod_upd(
@@ -2430,7 +2430,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         false -> pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks)
                     end,
                     Pos0_1 = al_car(Sst0),
-                    Pad0_1 = xa_align16_pad(Pos0_1),
+                    Pad0_1 = xa_align32_pad(Pos0_1),
                     Pos0a_1 = al_wrap((Pos0_1 + Pad0_1)),
                     Acc0a_1 = xa_push_nops(Pad0_1, al_nth(2, Sst0)),
                     Mpr = xa_par_merge_chunks_opts(
@@ -2693,7 +2693,7 @@ xa_air_merge_chunk_cmod(Cres, Mod) ->
 %% Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 xa_air_append_chunk_code(Cres, Vbase, Sst) ->
     Pos0 = al_car(Sst),
-    Pad0 = xa_align16_pad(Pos0),
+    Pad0 = xa_align32_pad(Pos0),
     Pos0a = al_wrap((Pos0 + Pad0)),
     Acc0a = xa_push_nops(Pad0, al_nth(2, Sst)),
     Cpos = al_nth(0, Cres),

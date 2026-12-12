@@ -316,14 +316,15 @@ fun xaGtypEffEraseArgsBadP(name: Any?, mode: Any?, args: Any?, idx: Any?, subst:
     }
 }
 
-// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)`) to a bare type string discards an invariant or
-// contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
-// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`).
+// Wrapper testing whether collapsing `t1` (`("g"/"m" name args)` or `("vn" ...)`) to a bare type string discards an
+// invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
+// (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 fun xaGtypEffEraseBadP(t1: Any?, subst: Any?): Any? {
-    return (pairp(t1) &&
-        (t1.first == "g" || t1.first == "m") &&
-        (xaGtypEffEraseArgsBadP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst) != null ||
-            xaGtypEraseNegP(t1, subst) != null))
+    return ((xaGtypVnP(t1) != null && xaGtypEffClaimNegP(nth(2L, t1), subst) != null) ||
+        (pairp(t1) &&
+            (t1.first == "g" || t1.first == "m") &&
+            (xaGtypEffEraseArgsBadP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst) != null ||
+                xaGtypEraseNegP(t1, subst) != null)))
 }
 
 // Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,

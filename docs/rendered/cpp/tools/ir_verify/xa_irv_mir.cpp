@@ -4325,7 +4325,10 @@ template <typename V = AlVal>
         const auto dst = xav_i1(ins);
         const auto base = xav_i2(ins);
         const auto disp = xav_i3(ins);
-        if ((!((amask & xav_bitm(base)) == int64_t{0})) && (!((disp & int64_t{7}) == int64_t{0}))) {
+        if ((!((amask & xav_bitm(base)) == int64_t{0})) &&
+          al_is_int(disp) &&
+          (disp >= int64_t{1}) &&
+          (disp <= int64_t{6})) {
           return std::make_tuple(xav_vk_set(vk, dst, int64_t{1}), rslots, xav_nfx_set(nfx, dst));
         } else if ((disp == int64_t{-8}) &&
           (!al_is_null(prev_ins)) &&
@@ -4559,6 +4562,31 @@ template <typename V = AlVal>
           }
         } else {
           return std::make_tuple(vk, rslots, nfx);
+        }
+      }
+      case int64_t{63}:
+      case int64_t{64}:
+      {
+        const auto r = xav_i1(ins);
+        if (al_truthy(xav_amir_adr_reg_p(int64_t{0}, amask, aux, fpm, cd)) ||
+          al_truthy(xav_amir_adr_reg_p(r, amask, aux, fpm, cd))) {
+          return std::make_tuple(xav_vk_set(xav_vk_set(vk, int64_t{0}, int64_t{2}), int64_t{2}, int64_t{2}), rslots, xav_nfx_clr(xav_nfx_clr(nfx, int64_t{0}), int64_t{2}));
+        } else {
+          return xav_update_vkind(
+            ins,
+            prev_ins,
+            prev_vk,
+            prev_nfx,
+            rsp,
+            framed,
+            nslots,
+            vk,
+            rslots,
+            nullptr,
+            nfx,
+            code_lbls,
+            fpm
+          );
         }
       }
       default: break;

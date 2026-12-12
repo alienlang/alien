@@ -779,88 +779,98 @@ private func xaBeWasmDietSymRoutines(_ hasCstrNum: Any?) -> Any? {
     )
 }
 
-/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-/// and skips unused nursery mmap when `uses-heap` is nil.
-private func xaBeWasmDietInitTcRoutine(_ usesSyms: Any?, _ usesHeap: Any?) -> Any? {
-    return [
-        "routine",
-        "rt_init_main_tc",
-        [["argc", "i64"], ["argv", "i64"], ["nursery_bytes", "i64"]],
-        "->",
-        nil,
-        ["attrs", "noguard"],
-        ({
-            if usesHeap != nil {
-                return [
-                    "let",
-                    [["nur", "i64", ["call", "rt_pal_mmap_anon_raw", "nursery_bytes"]]],
-                    ["if", ["or", ["<=", "nur", 0], ["u>", "nur", -4096]], ["call-void", "rt_pal_exit", 1]],
-                    ["store", "i64", ["i64->ptr", ["sym-addr", "rt_semi_size"]], 0, "nursery_bytes"],
-                    [
-                        "let",
-                        [["end", "i64", ["+", "nur", "nursery_bytes"]]],
-                        ["tc-store", "nursery-start", "nur"],
-                        ["tc-store", "nursery-end", "end"],
-                        ["tc-store", "nursery-size", "nursery_bytes"],
-                        ["tc-store", "semi-size", "nursery_bytes"],
-                        ["tc-store", "ffi-saved-hp", "nur"],
-                        ["tc-store", "ffi-saved-hl", "end"],
-                        ["hp-set", "nur"],
-                        ["hl-set", "end"]
-                    ]
-                ]
-            } else {
-                return ["store", "i64", ["i64->ptr", ["sym-addr", "rt_semi_size"]], 0, "nursery_bytes"]
-            }
-        }()),
-        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_hash_seed"]], 0, -7046029254386353131],
+/// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+/// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
+private func xaBeWasmDietInitTcRoutine(_ usesSyms: Any?, _ usesHeap: Any?, _ mcuP: Any?) -> Any? {
+    return xaAppendFast(
         [
-            "store",
-            "i64",
-            ["i64->ptr", ["sym-addr", "rt_val_empty_str"]],
-            0,
-            ["+", ["sym-addr", "rt_str_empty"], 2]
+            "routine",
+            "rt_init_main_tc",
+            [["argc", "i64"], ["argv", "i64"], ["nursery_bytes", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            ({
+                if usesHeap != nil {
+                    return [
+                        "let",
+                        [["nur", "i64", ["call", "rt_pal_mmap_anon_raw", "nursery_bytes"]]],
+                        ["if", ["or", ["<=", "nur", 0], ["u>", "nur", -4096]], ["call-void", "rt_pal_exit", 1]],
+                        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_semi_size"]], 0, "nursery_bytes"],
+                        [
+                            "let",
+                            [["end", "i64", ["+", "nur", "nursery_bytes"]]],
+                            ["tc-store", "nursery-start", "nur"],
+                            ["tc-store", "nursery-end", "end"],
+                            ["tc-store", "nursery-size", "nursery_bytes"],
+                            ["tc-store", "semi-size", "nursery_bytes"],
+                            ["tc-store", "ffi-saved-hp", "nur"],
+                            ["tc-store", "ffi-saved-hl", "end"],
+                            ["hp-set", "nur"],
+                            ["hl-set", "end"]
+                        ]
+                    ]
+                } else {
+                    return ["store", "i64", ["i64->ptr", ["sym-addr", "rt_semi_size"]], 0, "nursery_bytes"]
+                }
+            }()),
+            ["store", "i64", ["i64->ptr", ["sym-addr", "rt_hash_seed"]], 0, -7046029254386353131],
+            [
+                "store",
+                "i64",
+                ["i64->ptr", ["sym-addr", "rt_val_empty_str"]],
+                0,
+                ["+", ["sym-addr", "rt_str_empty"], 2]
+            ],
+            ({
+                if usesSyms != nil {
+                    return [
+                        "progn",
+                        [
+                            "let",
+                            [["tab", "i64", ["call", "rt_pal_mmap_anon_raw", 135168]]],
+                            ["if", ["or", ["<=", "tab", 0], ["u>", "tab", -4096]], ["call-void", "rt_pal_exit", 1]],
+                            ["store", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0, "tab"]
+                        ],
+                        [
+                            "let",
+                            [["tv", "val", ["call", "rt_intern_buf_ptr", ["+", ["sym-addr", "rt_wasm_static_str_t"], 16], 1]]],
+                            ["store", "val", ["i64->ptr", ["sym-addr", "rt_val_t"]], 0, "tv"]
+                        ]
+                    ]
+                } else {
+                    return [
+                        "progn",
+                        [
+                            "store",
+                            "i64",
+                            ["i64->ptr", ["sym-addr", "rt_wasm_static_sym_t"]],
+                            8,
+                            ["+", ["sym-addr", "rt_wasm_static_str_t"], 2]
+                        ],
+                        [
+                            "store",
+                            "i64",
+                            ["i64->ptr", ["sym-addr", "rt_val_t"]],
+                            0,
+                            ["+", ["sym-addr", "rt_wasm_static_sym_t"], 3]
+                        ]
+                    ]
+                }
+            }())
         ],
         ({
-            if usesSyms != nil {
-                return [
-                    "progn",
-                    [
-                        "let",
-                        [["tab", "i64", ["call", "rt_pal_mmap_anon_raw", 135168]]],
-                        ["if", ["or", ["<=", "tab", 0], ["u>", "tab", -4096]], ["call-void", "rt_pal_exit", 1]],
-                        ["store", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0, "tab"]
-                    ],
-                    [
-                        "let",
-                        [["tv", "val", ["call", "rt_intern_buf_ptr", ["+", ["sym-addr", "rt_wasm_static_str_t"], 16], 1]]],
-                        ["store", "val", ["i64->ptr", ["sym-addr", "rt_val_t"]], 0, "tv"]
-                    ]
-                ]
+            if mcuP != nil {
+                return nil
             } else {
                 return [
-                    "progn",
-                    [
-                        "store",
-                        "i64",
-                        ["i64->ptr", ["sym-addr", "rt_wasm_static_sym_t"]],
-                        8,
-                        ["+", ["sym-addr", "rt_wasm_static_str_t"], 2]
-                    ],
-                    [
-                        "store",
-                        "i64",
-                        ["i64->ptr", ["sym-addr", "rt_val_t"]],
-                        0,
-                        ["+", ["sym-addr", "rt_wasm_static_sym_t"], 3]
-                    ]
+                    ["tc-store", "ffi-saved-hp", ["hp-get"]],
+                    ["tc-store", "ffi-saved-hl", ["hl-get"]],
+                    ["tc-store", "ffi-tramp-prev", 1]
                 ]
             }
-        }()),
-        ["tc-store", "ffi-saved-hp", ["hp-get"]],
-        ["tc-store", "ffi-saved-hl", ["hl-get"]],
-        ["tc-store", "ffi-tramp-prev", 1]
-    ]
+        }())
+    )
 }
 
 /// Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
@@ -5491,7 +5501,7 @@ private func xaBeWasmDietFfiFixRoutines() -> Any? {
 }
 
 /// Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
-private func xaBeWasmRtDietOverridesFor(_ caps: Any?, _ rtSet: Any?, _ compactP: Any?, _ ffiFixP: Any?) -> Any? {
+private func xaBeWasmRtDietOverridesFor(_ caps: Any?, _ rtSet: Any?, _ compactP: Any?, _ ffiFixP: Any?, _ mcuP: Any?) -> Any? {
     let usesSyms = caps["uses-syms"] != nil
     let usesHeap = caps["uses-heap"] != nil
     let hasBig = caps["has-big"] != nil
@@ -5499,7 +5509,7 @@ private func xaBeWasmRtDietOverridesFor(_ caps: Any?, _ rtSet: Any?, _ compactP:
         caps["has-f64v"] != nil ||
         caps["has-f32v"] != nil ||
         caps["has-f64s"] != nil)
-    let r0 = (["routine", "rt_restore_heap_regs", nil, "->", nil, ["attrs", "noguard"], ["ret"]], (xaBeWasmDietInitTcRoutine(usesSyms, usesHeap), xaAppendFast(
+    let r0 = (["routine", "rt_restore_heap_regs", nil, "->", nil, ["attrs", "noguard"], ["ret"]], (xaBeWasmDietInitTcRoutine(usesSyms, usesHeap, mcuP), xaAppendFast(
         xaBeWasmDietGcHooks(usesSyms, rtSet, compactP),
         xaAppendFast(
             xaBeWasmDietEqRoutines(caps, hasFlt, compactP),
@@ -6289,12 +6299,15 @@ private func xaBeWasmEbZbLoop(_ nms: Any?, _ baseFmap: Any?, _ ovrmap: Any?, _ a
 }
 
 /// Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
-private func xaBeWasmRtFixpoint(_ rem: Any?, _ caps: Any?, _ vis: Any?, _ st0: Any?, _ rtFullSet: Any?, _ ownBase: Any?, _ baseRoots: Any?, _ td: Any?, _ bcloTbl: Any?, _ compactP: Any?, _ ebFmap: Any?, _ ffiFixP: Any?) -> Any? {
+private func xaBeWasmRtFixpoint(_ rem: Any?, _ caps: Any?, _ vis: Any?, _ st0: Any?, _ rtFullSet: Any?, _ ownBase: Any?, _ baseRoots: Any?, _ td: Any?, _ bcloTbl: Any?, _ compactP: Any?, _ ebFmap: Any?, _ ffiFixP: Any?, _ mcuP: Any?) -> Any? {
     let ovrs0 = xaAppendFast(
         ownBase,
         xaAppendFast(
             xaBeWasmRtOverrideRoutines(),
-            xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP)
+            xaAppendFast(
+                xaBeWasmBulkRtOverrides(),
+                xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP, mcuP)
+            )
         )
     )
     let stPre = xaBeWasmOverlayForms(ovrs0, st0, true)
@@ -6320,7 +6333,8 @@ private func xaBeWasmRtFixpoint(_ rem: Any?, _ caps: Any?, _ vis: Any?, _ st0: A
             bcloTbl,
             compactP,
             ebFmap,
-            ffiFixP
+            ffiFixP,
+            mcuP
         )
     }
 }
@@ -6518,18 +6532,15 @@ private func xaBeWasmFindFn(_ nm: Any?, _ fns: Any?) -> Any? {
     }
 }
 
-/// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-/// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-func xaBeWasmBuildRt(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ bcloFlbls: Any?, _ bcloRefs0: Any?, _ exps: Any?, _ exts: Any?, _ caps0: Any?) -> Any? {
+/// Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+func xaBeWasmBuildRtMode(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ bcloFlbls: Any?, _ bcloRefs0: Any?, _ exps: Any?, _ exts: Any?, _ caps0: Any?, _ libP: Any?, _ allowMcu: Any?) -> Any? {
     let bcloTbl = xaAirRtBcloTable()
     let ufns = xaAirModFuncs(lmod)
     let ffiFixP = (pairp(exps) && xaBeWasmExpsFixP(exps, ufns) != nil)
     let capsIn = (ffiFixP != nil ? xaBeWasmAnalyzeCaps(lmod, dm, nil, exts, bcloFlbls) : caps0)
-    let r0 = xaBeWasmRootFns(
-        ufns,
-        dm,
-        xaAppendFast(bcloFlbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"])
-    )
+    let mcuP = (allowMcu != nil && xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns) != nil)
+    let seedRt = (mcuP != nil ? ["rt_init_main_tc"] : ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"])
+    let r0 = xaBeWasmRootFns(ufns, dm, xaAppendFast(bcloFlbls, seedRt))
     let r1 = (pairp(bcloFlbls) ? ("rt_err_arity_clo", r0) : r0)
     let r2 = (pairp(exps) ? xaBeWasmExpRoots(exps, r1) : r1)
     let r3a = ((pairp(exts) || capsIn["uses-ffi-cleanup"] != nil) ? ("rt_ffi_cleanup_unwind", r2) : r2)
@@ -6572,7 +6583,7 @@ func xaBeWasmBuildRt(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ bcloF
         bcloFlbls == nil)
     let fastForms = ({
         if fastTry != nil {
-            return (xaBeWasmDietInitTcRoutine(nil, nil), (["routine", "rt_restore_heap_regs", nil, "->", nil, ["attrs", "noguard"], ["ret"]], ([
+            return (xaBeWasmDietInitTcRoutine(nil, nil, nil), (["routine", "rt_restore_heap_regs", nil, "->", nil, ["attrs", "noguard"], ["ret"]], ([
                 "routine",
                 "rt_sb_stack_err",
                 nil,
@@ -6601,14 +6612,14 @@ func xaBeWasmBuildRt(_ td: Any?, _ lmod: Any?, _ cmod: Any?, _ dm: Any?, _ bcloF
     if (fastTry != nil && xaBeWasmAllFastOkP(mapKeys(fvis), nth(1, fst)) != nil) {
         let ofrms = xaBeWasmPickOwn(mapKeys(nth(5, fst)), fvis, nth(4, fst), [:], nil)
         let ofns = xaAirRtLowerRoutines(ofrms, td, nth(2, fst))
-        return [nil, ofns, [:], [:], nil, capsIn, bcloRefs0]
+        return [nil, ofns, [:], [:], nil, capsIn, bcloRefs0, nil]
     } else {
-        return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP)
+        return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP, mcuP)
     }
 }
 
 /// General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
-private func xaBeWasmBuildRtGeneral(_ td: Any?, _ cmod: Any?, _ roots: Any?, _ ownBase: Any?, _ bcloRefs0: Any?, _ bcloTbl: Any?, _ caps0: Any?, _ ffiFixP: Any?) -> Any? {
+private func xaBeWasmBuildRtGeneral(_ td: Any?, _ cmod: Any?, _ roots: Any?, _ ownBase: Any?, _ bcloRefs0: Any?, _ bcloTbl: Any?, _ caps0: Any?, _ ffiFixP: Any?, _ mcuP: Any?) -> Any? {
     let wo = nth(8, td)
     let compactP = (wo != nil && wo["compact"] != nil)
     let forms = xaAirRtFullMergedFormsFor(td)
@@ -6649,7 +6660,8 @@ private func xaBeWasmBuildRtGeneral(_ td: Any?, _ cmod: Any?, _ roots: Any?, _ o
         bcloTbl,
         compactP,
         ebFmap,
-        ffiFixP
+        ffiFixP,
+        mcuP
     )
     let caps = nth(0, fp)
     let vis = nth(1, fp)
@@ -6664,7 +6676,7 @@ private func xaBeWasmBuildRtGeneral(_ td: Any?, _ cmod: Any?, _ roots: Any?, _ o
     let bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod))
     let rtDm = xaAirBuildDataMapLoop(rtModData, [:])
     let rtLblMap = xaAirRtAddTrampLbls(nth(3, st))
-    return [rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1]
+    return [rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1, mcuP]
 }
 
 /// Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.

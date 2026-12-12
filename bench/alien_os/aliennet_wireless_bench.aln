@@ -338,12 +338,19 @@
 (def- str-to-uv ((s str)) -> u8-vec
   (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
 
-;; Run n iterations of zero-alloc wpa3-parse-eapol-key-buf! on an M3 frame, writing checksum at out[132].
+;; Classify validated EAPOL-Key output buffer locally (0=invalid, 1=M1, 2=M3, 3=GTK-M1).
+(def- wpa3-cls-local ((out &u8-vec)) -> i64
+  (if (not (fx= (u8-vec-ref out 4) 2))
+    0
+    (let ((ki (u8-vec-u16-at out 5)))
+      (cond ((fx= ki 51219) 2) ((fx= ki 34816) 1) ((fx= ki 32787) 3) (t 0)))))
+
+;; Run n iterations of zero-alloc wpa3-parse-eapol-key-buf! on an M3 frame, writing checksum at out[168].
 (def- loop-wpa3-m3 ((i i64) (wire &u8-vec) (n i64) (out !u8-vec) (acc i64)) -> !u8-vec
   (if (fx<= i 0)
-    (u8-vec-set-u56 out 132 acc)
+    (u8-vec-set-u56 out 168 acc)
     (let* (((out !u8-vec) (wpa3/wpa3-parse-eapol-key-buf! wire n out))
-           (cls (u8-vec-ref out 120)))
+           (cls (wpa3-cls-local out)))
       (loop-wpa3-m3 (fx- i 1) wire n out (fx+ acc cls)))))
 
 ;; Collect batch timings for WPA3 EAPOL-Key M3 parse + classify, reusing out across all batches.
@@ -354,7 +361,7 @@
     (let* ((t0 (sys-time-ns))
            ((out !u8-vec) (loop-wpa3-m3 iters wire n out 0))
            (dt (fx- (sys-time-ns) t0))
-           (c (u8-vec-u56-at out 132))
+           (c (u8-vec-u56-at out 168))
            (ns-op (f64/ (f64 dt) (f64 iters))))
       (collect-wpa3-m3 (fx- rem 1) iters wire n out (cons ns-op samples) (fx+ chk c)))))
 
@@ -374,16 +381,16 @@
          (cls (wpa3/wpa3-eapol-classify-msg parsed))
          (wire-uv (str-to-uv wire))
          (chk-out (wpa3/wpa3-parse-eapol-key-buf! wire-uv (len wire)
-                                                  (u8-vec-make 144 0))))
+                                                  (u8-vec-make 176 0))))
     (if (not (and (fx= (len wire) 123)
                   (fx= cls (wpa3/EAPOL-MSG-PTK-M3))
-                  (fx= (u8-vec-ref chk-out 120) cls)
-                  (fx= (u8-vec-ref chk-out 121) 24)
+                  (fx= (wpa3/wpa3-eapol-buf-cls chk-out) cls)
+                  (fx= (wpa3/wpa3-eapol-buf-kd-len chk-out) 24)
                   (wpa3/eapolkeypdu-hdr-len-ok parsed)
                   (wpa3/eapolkeypdu-key-info-extra-zero parsed)))
       (error "wpa3 m3 pre-validation invariant failed"))
-    (let* (((wout !u8-vec) (loop-wpa3-m3 1000 wire-uv 123 (u8-vec-make 144 0) 0))
-           (warm (u8-vec-u56-at wout 132))
+    (let* (((wout !u8-vec) (loop-wpa3-m3 1000 wire-uv 123 (u8-vec-make 176 0) 0))
+           (warm (u8-vec-u56-at wout 168))
            (res (collect-wpa3-m3 100 100 wire-uv 123 wout nil 0)))
       (if (not (fx= warm 2000)) (error "wpa3 m3 warmup checksum mismatch"))
       (make-bench-entry "wpa3_eapol_m3_parse_and_classify"

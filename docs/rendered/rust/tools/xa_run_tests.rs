@@ -1658,6 +1658,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_opt_loop_slp.aln",
         "src/xa_air_opt_loop_bw.aln",
         "src/xa_air_opt_kb.aln",
+        "src/xa_air_opt_airl_c.aln",
         "src/xa_air_opt_airl_b.aln",
         "src/xa_air_opt_pwf.aln",
         "src/xa_air_opt_selftest.aln",
@@ -2786,6 +2787,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("p6-wasm-exact-liveness-size", "", xrt_aln_script(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", None), env, wd, 120),
         xrt_cmd_job("p7-wasm-loadx-memlim", "", xrt_aln_script(repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", None), env, wd, 120),
         xrt_cmd_job("wasm32-rt-diet", "", xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", None), env, wd, 180),
+        xrt_cmd_job("wasm32-codegen-opt", "", xrt_aln_script(repo, "tests/multi_target/wasm32_codegen_opt_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-simd-2x128", "", xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", None), env, wd, 300),
         xrt_cmd_job("native-elf-diet", "", xrt_aln_script(repo, "tests/multi_target/native_elf_diet_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180),
@@ -2793,6 +2795,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("w13a-csp-targets", "", xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-neon-autovec", "", xrt_aln_script(repo, "tests/multi_target/a64_neon_autovec_test.aln", None), env, wd, 300),
         xrt_cmd_job("a64-scalar-codegen", "", xrt_aln_script(repo, "tests/multi_target/a64_scalar_codegen_test.aln", None), env, wd, 300),
+        xrt_cmd_job("a64-branch-mulovf-pairing", "", xrt_aln_script(repo, "tests/multi_target/a64_branch_mulovf_pairing_test.aln", None), env, wd, 300),
         xrt_cmd_job("r1-u8-vec-word-copy-fill", "", xrt_aln_script(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", None), env, wd, 180),
         xrt_cmd_job("gc-los-nonmoving", "", xrt_aln_script(repo, "tests/multi_target/gc_los_nonmoving_test.aln", None), env, wd, 180),
         xrt_cmd_job("rt-hamt-str-perf", "", xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", None), env, wd, 180),
@@ -2804,7 +2807,8 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("p7-leaf-export-parity", "", xrt_aln_script(repo, "tests/multi_target/p7_leaf_export_parity_test.aln", None), env, wd, 180),
         xrt_cmd_job("export-c-zerocopy-cstr", "", xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", None), env, wd, 180),
         xrt_cmd_job("alien-s-freestanding-core", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_core_test.aln", None), env, wd, 180),
-        xrt_cmd_job("alien-s-freestanding-e2e", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", None), env, wd, 180)
+        xrt_cmd_job("alien-s-freestanding-e2e", "", xrt_aln_script(repo, "tests/multi_target/alien_s_freestanding_e2e_test.aln", None), env, wd, 180),
+        xrt_cmd_job("lib-cold-attach-syscall", "", xrt_aln_script(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", None), env, wd, 180)
     ]
 }
 
@@ -3277,6 +3281,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             xrt_aln_script(repo, "tests/multi_target/m8_xao_wasm_stack_warn_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "cache-conc-elf-parity", "", vec![
+            repo,
+            need_cd,
+            "ccelf",
+            xrt_aln_script(repo, "tests/multi_target/cache_concurrency_elf_parity_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p9-a64-lib-simd-ffi", "", vec![
             repo,
             need_cd,
@@ -3345,6 +3356,13 @@ fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
             need_cd,
             "o1mvleaf",
             xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "ra-coalesce-loop-spills", "", vec![
+            repo,
+            need_cd,
+            "racoal",
+            xrt_aln_script(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", None),
             env_s
         ])
     ]

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1904,6 +1904,26 @@ def xa_ref_rw_def(f, rtab, tnames):
     nrest = (cons(sym("->"), cons(nret, withcap)) if al_truthy(hasret) else withcap)
     return cons(head(f), cons(hdr, cons(nps, nrest)))
 
+# Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
+# nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+def xa_ref_promote_fields(fs, tnames, tpset, acc):
+    if (fs is None):
+        return reverse(acc)
+    elif (not pairp(fs)):
+        return xa_rev_prepend(acc, fs)
+    else:
+        sp = head(fs)
+        bare = (symbolp(sp) and (al_bool((not (sp is None))) and al_bool((not al_eq(sp, True)))))
+        if (bare is None):
+            return xa_ref_promote_fields(tail(fs), tnames, tpset, cons(sp, acc))
+        else:
+            fnm = xa_ref_low(sp)
+            ar = xa_sb_get_val(fnm, tnames)
+            prom = (al_equal(ar, 0) if numberp(ar) else (True if ((not (xa_sb_has_p(fnm, tpset) is None)) and
+                (al_len(fnm) > 0) and
+                (not al_equal(al_at(fnm, 0), 33))) else xa_mac_promotable_builtin_p(fnm)))
+            return xa_ref_promote_fields(tail(fs), tnames, tpset, cons(([string_to_symbol(fnm), sp] if al_truthy(prom) else sp), acc))
+
 # Rewrites a `struct` / `defstruct` declaration's field specs, giving every refined field the third-element
 # predicate the generated constructor, updater and accessor read. The old grouped field list
 # `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
@@ -1912,7 +1932,8 @@ def xa_ref_rw_struct(f, rtab, tnames):
     hdr = nth(1, f)
     tpset = xa_ref_hdr_tpset(hdr)
     ctx = ("struct " + nth(0, xa_parse_type_hdr(hdr, "Struct error")))
-    fs = (nth(2, f) if al_truthy(xa_ref_struct_grouped_p(f, tnames, tpset)) else tail(tail(f)))
+    fs0 = (nth(2, f) if al_truthy(xa_ref_struct_grouped_p(f, tnames, tpset)) else tail(tail(f)))
+    fs = xa_ref_promote_fields(fs0, tnames, tpset, None)
     _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx)
     return cons(head(f), cons(hdr, xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, None)))
 
@@ -1967,8 +1988,9 @@ def xa_ref_rw_variant(v, rtab, tnames, tpset, ctx):
     if (pairp(v) is None):
         return v
     else:
-        _hy = xa_ref_hy_chk_fields(tail(v), rtab, tnames, tpset, ctx)
-        return cons(head(v), xa_ref_rw_binders(tail(v), rtab, tnames, tpset, ctx, None))
+        fs = xa_ref_promote_fields(tail(v), tnames, tpset, None)
+        _hy = xa_ref_hy_chk_fields(fs, rtab, tnames, tpset, ctx)
+        return cons(head(v), xa_ref_rw_binders(fs, rtab, tnames, tpset, ctx, None))
 
 # Rewrites every variant of a `data` declaration.
 def xa_ref_rw_vars(vs, rtab, tnames, tpset, ctx, acc):

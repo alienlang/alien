@@ -67,13 +67,26 @@
           (t (prep-pkg-keys (cdr ks) (cons (make-pkgsigkey (bc/trustkey-key-id k) (bc/trustkey-role k)
                                                            (bc/trustkey-ed-pk k) (bc/trustkey-mldsa-pk k)) acc)))))))
 
+  (def- tk-match-p ((k bc/TrustKey) (id str) (ed str) (ml str)) -> bool
+    (or (equal (bc/trustkey-key-id k) id) (equal (bc/trustkey-ed-pk k) ed) (equal (bc/trustkey-mldsa-pk k) ml)))
+  (def- comp-dup-p ((k bc/TrustKey) (ks (list bc/TrustKey))) -> bool
+    (and (not (null ks)) (or (tk-match-p k (bc/trustkey-key-id (car ks)) (bc/trustkey-ed-pk (car ks)) (bc/trustkey-mldsa-pk (car ks))) (comp-dup-p k (cdr ks)))))
+  (def- distinct-tks-p ((ks (list bc/TrustKey))) -> bool
+    (or (null ks) (and (not (comp-dup-p (car ks) (cdr ks))) (distinct-tks-p (cdr ks)))))
+  (def- tk-in-store-p ((k bc/TrustKey) (sks (list PkgSigKey))) -> bool
+    (and (not (null sks)) (or (tk-match-p k (pkgsigkey-id (car sks)) (pkgsigkey-ed (car sks)) (pkgsigkey-ml (car sks))) (tk-in-store-p k (cdr sks)))))
+  (def- pub-overlaps-store-p ((pks (list bc/TrustKey)) (sks (list PkgSigKey))) -> bool
+    (and (not (null pks)) (or (tk-in-store-p (car pks) sks) (pub-overlaps-store-p (cdr pks) sks))))
   (def pkg-sig-prepare-list ((ks (list bc/TrustKey))) -> (res/Result (list PkgSigKey) str)
-    (if (fx> (length ks) 16) (bc/bpk-corrupt "publisher/store key set exceeds 16-key bound") (prep-pkg-keys ks nil)))
+    (cond ((fx> (length ks) 16) (bc/bpk-corrupt "publisher/store key set exceeds 16-key bound"))
+          ((not (distinct-tks-p ks)) (bc/bpk-corrupt "duplicate key_id or component public key in key set"))
+          (t (prep-pkg-keys ks nil))))
 
   (def- find-pkg-key ((keys (list PkgSigKey)) (id str) (role i64)) -> (? PkgSigKey)
     (cond
       ((null keys) nil)
-      ((and (equal (pkgsigkey-id (car keys)) id) (fx= (pkgsigkey-role (car keys)) role)) (car keys))
+      ((and (equal (pkgsigkey-id (car keys)) id) (fx= (pkgsigkey-role (car keys)) role))
+       (car keys))
       (t (find-pkg-key (cdr keys) id role))))
 
   (def- pkg-entry-valid-p ((k PkgSigKey) (stmt str) (e bc/SigEntry)) -> bool
@@ -144,26 +157,24 @@
 
   (def- str-lt-at ((a str) (b str) (i i64)) -> bool
     (cond
-      ((fx>= i (len a)) (fx< (len a) (len b)))
-      ((fx>= i (len b)) nil)
-      ((fx< (byte a i) (byte b i)) t)
-      ((fx> (byte a i) (byte b i)) nil)
-      (t (str-lt-at a b (fx+ i 1)))))
+      ((or (fx>= i (len a)) (fx>= i (len b))) (fx< (len a) (len b)))
+      ((fx= (byte a i) (byte b i)) (str-lt-at a b (fx+ i 1)))
+      (t (fx< (byte a i) (byte b i)))))
 
-  (def- insert-sorted-str ((x str) (xs (list str))) -> (list str)
-    (cond
-      ((null xs) (list x))
-      ((str-lt-at x (car xs) 0) (cons x xs))
-      (t (cons (car xs) (insert-sorted-str x (cdr xs))))))
+  ;; Reverse rev onto tail in O(1) stack.
+  (def- rev-append-strs ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-append-strs (cdr rev) (cons (car rev) tail))))
+
+  (def- insert-sorted-str ((x str) (xs (list str)) (rev (list str))) -> (list str)
+    (if (or (null xs) (str-lt-at x (car xs) 0))
+      (rev-append-strs rev (cons x xs))
+      (insert-sorted-str x (cdr xs) (cons (car xs) rev))))
 
   (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc))))
+    (if (null xs) acc (sort-strs (cdr xs) (insert-sorted-str (car xs) acc nil))))
 
   (def- unique-sorted-p ((xs (list str))) -> bool
-    (cond
-      ((or (null xs) (null (cdr xs))) t)
-      ((equal (car xs) (car (cdr xs))) nil)
-      (t (unique-sorted-p (cdr xs)))))
+    (or (null xs) (null (cdr xs)) (and (not (equal (car xs) (car (cdr xs)))) (unique-sorted-p (cdr xs)))))
 
   (def- extract-recomputed-kids ((ks (list bc/TrustKey)) (acc (list str))) -> (list str)
     (if (null ks) acc
@@ -177,8 +188,8 @@
     (if (or (fx< thr 1) (fx> thr (length ks)) (fx> (length ks) 16))
         (res/Err (sys/os-err "ERR_ARG" "invalid publisher threshold or key count"))
       (let ((sorted (sort-strs (extract-recomputed-kids ks nil) nil)))
-        (if (not (unique-sorted-p sorted))
-            (res/Err (sys/os-err "ERR_CORRUPT" "duplicate key_id in publisher key set"))
+        (if (or (not (unique-sorted-p sorted)) (not (distinct-tks-p ks)))
+            (res/Err (sys/os-err "ERR_CORRUPT" "duplicate key_id or component public key in publisher key set"))
           (res/Ok (c/sha256 (cat "AOSPUB1" (bytes-byte 0) (bc/bpk-u16 thr) (concat-strs sorted ""))))))))
 
   (def pkg-aospr1-encode ((r PubRotationCert)) -> (res/Result str str)
@@ -235,8 +246,8 @@
                         (po-r (pkg-sig-prepare-list old-ks))
                         (pn-r (pkg-sig-prepare-list new-ks)))
                    (cond
-                     ((or (res/err-p old-dr) (res/err-p new-dr) (res/err-p po-r) (res/err-p pn-r))
-                      (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 publisher key preparation failed")))
+                     ((or (res/err-p old-dr) (res/err-p new-dr) (res/err-p po-r) (res/err-p pn-r) (pub-overlaps-store-p new-ks store-keys))
+                      (res/Err (sys/os-err "ERR_CORRUPT" "AOSPR1 publisher key preparation or store-key separation failed")))
                      ((or (not (equal (pubrotationcert-app-id rc) app-id))
                           (not (fx= (pubrotationcert-rot-seq rc) (fx+ prev-rot-seq 1)))
                           (not (fx= (pubrotationcert-device-class rc) dev-class))
@@ -258,19 +269,21 @@
   (def pkg-reg-lookup ((reg PkgRegistry) (app-id str)) -> (? PkgRegRow)
     (if (has (pkgregistry-rows reg) app-id) (get (pkgregistry-rows reg) app-id) nil))
 
-  (def- hash-rows ((ks (list str)) (rs (map str PkgRegRow)) (acc str)) -> str
-    (if (null ks) (c/sha256 acc)
-      (let* ((k (car ks)) (r (get rs k)))
-        (hash-rows (cdr ks) rs
-                   (cat acc (bc/bpk-u32 (len k)) k (bc/bpk-u64 (pkgregrow-dom-id r))
-                        (bytes-byte (pkgregrow-state r)) (bytes-byte (pkgregrow-class r))
-                        (bc/bpk-u32 (pkgregrow-app-svn r)) (pkgregrow-pub-pin r)
-                        (bc/bpk-u64 (pkgregrow-rot-seq r)) (pkgregrow-aosa1-dig r))))))
+  (def- hash-rows ((ks (list str)) (rs (map str PkgRegRow)) (sb !strbuf)) -> str
+    (if (null ks) (c/sha256 (strbuf-to-str sb))
+      (let* ((k (car ks)) (r (get rs k))
+             ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (bc/bpk-u32 (len k))) k))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! s1 (bc/bpk-u64 (pkgregrow-dom-id r)))
+                                                                 (pkgregrow-state r)) (pkgregrow-class r)))
+             ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 (bc/bpk-u32 (pkgregrow-app-svn r))) (pkgregrow-pub-pin r))))
+        (hash-rows (cdr ks) rs (strbuf-push-str! (strbuf-push-str! s3 (bc/bpk-u64 (pkgregrow-rot-seq r)))
+                                                 (pkgregrow-aosa1-dig r))))))
 
   (def pkg-reg-digest ((reg PkgRegistry)) -> str
-    (hash-rows (sort-strs (map-keys (pkgregistry-rows reg)) nil) (pkgregistry-rows reg)
-               (cat "AOSREG1" (bytes-byte 0) (pkgregistry-store-uuid reg)
-                    (bc/bpk-u64 (pkgregistry-gen reg)) (bc/bpk-u64 (pkgregistry-dom-hwm reg)))))
+    (let* ((hdr (cat "AOSREG1" (bytes-byte 0) (pkgregistry-store-uuid reg)
+                     (bc/bpk-u64 (pkgregistry-gen reg)) (bc/bpk-u64 (pkgregistry-dom-hwm reg))))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-new (len hdr)) hdr)))
+      (hash-rows (sort-strs (map-keys (pkgregistry-rows reg)) nil) (pkgregistry-rows reg) sb)))
 
   ;; Verify PkgRegistry matches reconciled hardware-anchored AOSHF-AGG1 agg.c_pkg (C2 anti-rollback / stale-reg guard!).
   (def pkg-reg-matches-agg-p ((reg PkgRegistry) (agg ku/AggFreshCoord)) -> bool
@@ -286,41 +299,34 @@
                 (c/ct-eq (res/ok-val cr) (ku/aggfreshcoord-c-pkg agg)))))))
 
   (def- verify-entries-p ((es (list bc/AppEntry)) (ps (list str)) (csz i64)) -> bool
-    (cond
-      ((and (null es) (null ps)) t)
-      ((or (null es) (null ps)) nil)
-      (t (let ((e (car es)) (p (car ps)))
-           (and (fx= (len p) (bc/appentry-size e))
-                (res/ok-p (bb/bpk-blob-check p (bc/appentry-cid e) csz))
-                (verify-entries-p (cdr es) (cdr ps) csz))))))
+    (if (or (null es) (null ps)) (and (null es) (null ps))
+      (and (fx= (len (car ps)) (bc/appentry-size (car es)))
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appentry-cid (car es)) csz))
+           (verify-entries-p (cdr es) (cdr ps) csz))))
 
   (def- verify-resources-p ((rs (list bc/AppResource)) (ps (list str)) (csz i64)) -> bool
-    (cond
-      ((and (null rs) (null ps)) t)
-      ((or (null rs) (null ps)) nil)
-      (t (let ((r (car rs)) (p (car ps)))
-           (and (fx= (len p) (bc/appresource-size r))
-                (res/ok-p (bb/bpk-blob-check p (bc/appresource-cid r) csz))
-                (verify-resources-p (cdr rs) (cdr ps) csz))))))
+    (if (or (null rs) (null ps)) (and (null rs) (null ps))
+      (and (fx= (len (car ps)) (bc/appresource-size (car rs)))
+           (res/ok-p (bb/bpk-blob-check (car ps) (bc/appresource-cid (car rs)) csz))
+           (verify-resources-p (cdr rs) (cdr ps) csz))))
 
   (def- entries-mask ((es (list bc/AppEntry)) (acc i64)) -> i64
     (if (null es) acc (entries-mask (cdr es) (fxor acc (bc/appentry-kind (car es))))))
 
   ;; Root 11 with SEPARATE ceiling consent-required masks and user-granted consent masks!
   (def- check-fs-reqs-p ((reqs (list bc/FsRequest)) (cl InstallCeilings) (g-ops i64) (g-sinks i64) (untr i64)) -> bool
-    (cond
-      ((null reqs) t)
-      ((not (installceilings-fs-enabled cl)) nil)
-      (t (let ((r (car reqs)))
-           (and (ba/os-ba-fs-grant-ok (bc/fsrequest-space-role r) (bc/fsrequest-cap-kind r)
-                                      (bc/fsrequest-ops r) (bc/fsrequest-types r) (bc/fsrequest-sinks r)
-                                      (bc/fsrequest-meta r) (bc/fsrequest-max-cls r)
-                                      (installceilings-fs-kinds cl) (installceilings-fs-ops cl)
-                                      (installceilings-fs-types cl) (installceilings-fs-sinks cl)
-                                      (installceilings-fs-meta cl) (installceilings-fs-max-cls cl)
-                                      (installceilings-fs-consent-ops cl) (installceilings-fs-consent-sinks cl)
-                                      g-ops g-sinks untr)
-                (check-fs-reqs-p (cdr reqs) cl g-ops g-sinks untr))))))
+    (if (null reqs) t
+      (and (installceilings-fs-enabled cl)
+           (let ((r (car reqs)))
+             (and (ba/os-ba-fs-grant-ok (bc/fsrequest-space-role r) (bc/fsrequest-cap-kind r)
+                                        (bc/fsrequest-ops r) (bc/fsrequest-types r) (bc/fsrequest-sinks r)
+                                        (bc/fsrequest-meta r) (bc/fsrequest-max-cls r)
+                                        (installceilings-fs-kinds cl) (installceilings-fs-ops cl)
+                                        (installceilings-fs-types cl) (installceilings-fs-sinks cl)
+                                        (installceilings-fs-meta cl) (installceilings-fs-max-cls cl)
+                                        (installceilings-fs-consent-ops cl) (installceilings-fs-consent-sinks cl)
+                                        g-ops g-sinks untr)
+                  (check-fs-reqs-p (cdr reqs) cl g-ops g-sinks untr))))))
 
   ;; True iff s is a canonical literal hostname/IPv4 ([a-z0-9.-], no wildcards '*', leading/trailing '.', or '..').
   (def- exact-host-chars-p ((s str) (i i64) (prev-dot bool)) -> bool
@@ -531,8 +537,9 @@
                      ((not (agg-ready-p hws agg (if need-new-dom 2 1))) (vec br hws agg reg (res/Err (agg-ready-err hws agg))))
                      ((and need-new-dom (not (fx= (fxand (ks/keystorecaprecord-flags adm-cap) (ks/KS-CAP-FLAG-ONESHOT)) 0)))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_RIGHTS" "fresh install T-RESERVE+commit requires non-ONESHOT admin cap"))))
-                     ((or (res/err-p pks-r) (res/err-p pin-r) (res/err-p pv))
-                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "publisher key preparation or signature failed"))))
+                     ((or (res/err-p pks-r) (res/err-p pin-r) (res/err-p pv)
+                          (and (fx= pub-pres 1) (pub-overlaps-store-p (aosainstallpkg-pub-keys pkg) store-keys)))
+                      (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "publisher key preparation, store-key separation, or signature failed"))))
                      ((and (fx= pub-pres 1) (not (equal (bc/appmanifest-publisher-key-id am) new-pin)))
                       (vec br hws agg reg (res/Err (sys/os-err "ERR_SIG" "signed AOSA1 publisher_key_id mismatches verified pub key set"))))
                      ((and (fx= pub-pres 0) (not (bc/bpk-zero32-p (bc/appmanifest-publisher-key-id am))))
@@ -640,5 +647,4 @@
                                     (bc/appmanifest-isolation am) sip-verified quarantined
                                     (bc/appmanifest-session-scope am) lock-state
                                     tier-code (bc/appmanifest-tier-mask am)
-                                    (pkgregrow-class row) install-classes))))))))
-)
+                                    (pkgregrow-class row) install-classes)))))))))

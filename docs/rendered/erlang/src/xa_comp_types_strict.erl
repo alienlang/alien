@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 70 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_gtyp_absorb_opaque_deep/2, xa_gtyp_absorb_opaque_loop/4, xa_gtyp_tp_fmt_name/1, xa_gtyp_tp_root_name/1, xa_gtyp_nom_pid_p/2, xa_gtyp_with_pid_noms/2, xa_gtyp_pid_noms/2, xa_gtyp_pid_fix/2, xa_gtyp_pid_pass/4, xa_gtyp_nom_fn_p/2, xa_gtyp_with_fn_noms/2, xa_gtyp_fn_noms/2, xa_gtyp_fn_fix/2, xa_gtyp_fn_pass/4, xa_gtyp_any_fn_p/2, xa_gtyp_type_has_fn_loop/2, xa_gtyp_type_has_fn_p/2, xa_gtyp_type_has_nt_loop/3, xa_gtyp_type_has_nt_p/3, xa_gtyp_tp_ref_kind/1, xa_gtyp_tp_derive_id/2, xa_gtyp_tp_elem/2, xa_gtyp_tp_derived/3, xa_gtyp_tp_scalar_ref_p/1, xa_gtyp_tp_poly_ref_p/1, xa_gtyp_tp_closed_join_p/1, xa_gtyp_tp_poly_view/3, xa_gtyp_join_fn/7, xa_gtyp_struct_tp_safe_loop/5, xa_gtyp_struct_tp_narrow_ok_p/3, xa_gtyp_tp_pred_kind/1, xa_gtyp_strict_pid_fix/5, xa_gtyp_any_typed_pid_p/2, xa_gtyp_deref_last_uv/2, xa_gtyp_push_or_compat_loop/4, xa_gtyp_push_or_pairs_loop/4, xa_gtyp_strict_pid_rebind_loop/4, xa_gtyp_strict_pid_or_erased_p/4, xa_gtyp_strict_pid_bare_erasure_loop/3, xa_gtyp_strict_pid_chk_erasure/5, xa_gtyp_has_inv_container_loop/2, xa_gtyp_has_inv_container_p/2, xa_gtyp_partition_inv_args/7, xa_gtyp_type_has_typed_pid_loop/2, xa_gtyp_type_has_bare_pid_loop/2, xa_gtyp_type_has_bare_pid_p/2, xa_gtyp_type_has_typed_pid_p/2, xa_gtyp_type_has_tp_loop/2, xa_gtyp_type_has_tp_p/2, xa_gtyp_strict_pid_merge2/5, xa_gtyp_bare_pid_p/1, xa_gtyp_pid_gradual_pair_p/2, xa_gtyp_pid_strict_join/2, xa_gtyp_eval_vecref_slot/9, xa_gtyp_append_join_strict/3, xa_gtyp_append_strict_elems/4, xa_gtyp_split_last/2, xa_gtyp_repeat_val/3, xa_gtyp_drop_n/2, xa_gtyp_eval_exprs/5, xa_gtyp_apply_peel_pairs/4, xa_gtyp_apply_args/6, xa_gtyp_apply_known_empty_p/5, xa_gtyp_eval_apply_like/6]).
+-export([xa_gtyp_absorb_opaque_deep/2, xa_gtyp_absorb_opaque_loop/4, xa_gtyp_tp_fmt_name/1, xa_gtyp_tp_root_name/1, xa_gtyp_nom_pid_p/2, xa_gtyp_with_pid_noms/2, xa_gtyp_pid_noms/2, xa_gtyp_pid_fix/2, xa_gtyp_pid_pass/4, xa_gtyp_nom_fn_p/2, xa_gtyp_with_fn_noms/2, xa_gtyp_fn_noms/2, xa_gtyp_fn_fix/2, xa_gtyp_fn_pass/4, xa_gtyp_any_fn_p/2, xa_gtyp_type_has_fn_loop/2, xa_gtyp_type_has_fn_p/2, xa_gtyp_nom_nt_p/2, xa_gtyp_with_nt_noms/2, xa_gtyp_nt_noms/2, xa_gtyp_nt_fix/3, xa_gtyp_nt_pass/5, xa_gtyp_any_nt_p/2, xa_gtyp_type_has_nt_loop/3, xa_gtyp_type_has_nt_p/3, xa_gtyp_tp_ref_kind/1, xa_gtyp_tp_derive_id/2, xa_gtyp_tp_elem/2, xa_gtyp_tp_derived/3, xa_gtyp_tp_scalar_ref_p/1, xa_gtyp_tp_poly_ref_p/1, xa_gtyp_tp_closed_join_p/1, xa_gtyp_tp_poly_view/3, xa_gtyp_join_fn/7, xa_gtyp_struct_tp_safe_loop/5, xa_gtyp_struct_tp_narrow_ok_p/3, xa_gtyp_tp_pred_kind/1, xa_gtyp_strict_pid_fix/5, xa_gtyp_any_typed_pid_p/2, xa_gtyp_deref_last_uv/2, xa_gtyp_push_or_compat_loop/4, xa_gtyp_push_or_pairs_loop/4, xa_gtyp_strict_pid_rebind_loop/4, xa_gtyp_strict_pid_or_erased_p/4, xa_gtyp_strict_pid_bare_erasure_loop/3, xa_gtyp_strict_pid_chk_erasure/5, xa_gtyp_has_inv_container_loop/2, xa_gtyp_has_inv_container_p/2, xa_gtyp_partition_inv_args/7, xa_gtyp_type_has_typed_pid_loop/2, xa_gtyp_type_has_bare_pid_loop/2, xa_gtyp_type_has_bare_pid_p/2, xa_gtyp_type_has_typed_pid_p/2, xa_gtyp_type_has_tp_loop/2, xa_gtyp_type_has_tp_p/2, xa_gtyp_strict_pid_merge2/5, xa_gtyp_bare_pid_p/1, xa_gtyp_pid_gradual_pair_p/2, xa_gtyp_pid_strict_join/2, xa_gtyp_eval_vecref_slot/9, xa_gtyp_append_join_strict/3, xa_gtyp_append_strict_elems/4, xa_gtyp_split_last/2, xa_gtyp_repeat_val/3, xa_gtyp_drop_n/2, xa_gtyp_eval_exprs/5, xa_gtyp_apply_peel_pairs/4, xa_gtyp_apply_args/6, xa_gtyp_apply_known_empty_p/5, xa_gtyp_eval_apply_like/6]).
 
 %% Binds every unbound unification variable inside expected type `t2` to a fresh unforgeable opaque rigid type
 %% `("tp" (nil . "#ap:<gid>"))` rather than gradual `any`, so a `--strict-types` `apply` mismatch on a rigid or
@@ -296,8 +296,77 @@ xa_gtyp_type_has_fn_p(T0, Subst) ->
         end
     end.
 
-%% Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
-%% generic newtype application).
+%% True when `t0` names a user struct or ADT in `" ?ntnoms"` whose declared fields transitively carry a newtype.
+xa_gtyp_nom_nt_p(T0, St0) ->
+    Tbl = case (St0 =:= nil orelse St0 =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(" ?ntnoms", St0)
+    end,
+    case (not (Tbl =:= nil orelse Tbl =:= [])) of
+        true ->
+            begin
+                Nm = xa_gtyp_claim_nom_name(T0),
+                ((not (Nm =:= nil orelse Nm =:= [])) andalso (not al_null(maps:get(Nm, Tbl, nil))))
+            end;
+        false -> nil
+    end.
+
+%% `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
+xa_gtyp_with_nt_noms(Keys, St0) ->
+    case al_null(xa_nte_needed_p(St0)) of
+        true -> St0;
+        false ->
+            Tbl = xa_gtyp_nt_noms(Keys, St0),
+            case (Tbl =:= nil orelse Tbl =:= []) of
+                true -> St0;
+                false -> al_put(St0, " ?ntnoms", Tbl)
+            end
+    end.
+
+%% Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
+xa_gtyp_nt_noms(Keys, St0) ->
+    Decls = xa_gtyp_claim_decls(Keys, St0, nil),
+    case (Decls =:= nil orelse Decls =:= []) of
+        true -> nil;
+        false -> xa_gtyp_nt_fix(Decls, nil, St0)
+    end.
+
+%% Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
+xa_gtyp_nt_fix(Decls, Tbl, St0) ->
+    R = xa_gtyp_nt_pass(Decls, Tbl, St0, nil, nil),
+    case al_truthy(al_nth(0, R)) of
+        true -> xa_gtyp_nt_fix(al_nth(2, R), al_nth(1, R), St0);
+        false -> Tbl
+    end.
+
+%% One pass of `xa-gtyp-nt-fix`, returning `(moved-p tbl pending)`.
+xa_gtyp_nt_pass(Decls, Tbl, St0, Moved, Pend) ->
+    case (Decls =:= nil orelse Decls =:= []) of
+        true -> [Moved, Tbl, Pend];
+        false ->
+            D = al_car(Decls),
+            St1 = case (Tbl =:= nil orelse Tbl =:= []) of
+                true -> St0;
+                false -> al_put(St0, " ?ntnoms", Tbl)
+            end,
+            case al_truthy(xa_gtyp_any_nt_p(al_cdr(D), St1)) of
+                true -> xa_gtyp_nt_pass(al_cdr(Decls), xa_avl_put(al_car(D), true, Tbl), St0, true, Pend);
+                false -> xa_gtyp_nt_pass(al_cdr(Decls), Tbl, St0, Moved, al_cons(D, Pend))
+            end
+    end.
+
+%% True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
+xa_gtyp_any_nt_p(Ts, St0) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_gtyp_type_has_nt_p(al_car(Ts), St0, nil)) of
+            true -> true;
+            false -> xa_gtyp_any_nt_p(al_cdr(Ts), St0)
+        end
+    end.
+
+%% Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
+%% generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
 xa_gtyp_type_has_nt_loop(Stk, St0, Subst) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -307,14 +376,15 @@ xa_gtyp_type_has_nt_loop(Stk, St0, Subst) ->
             case (D =:= nil orelse D =:= []) of
                 true -> xa_gtyp_type_has_nt_loop(Rem, St0, Subst);
                 false -> case is_list(D) of
-                    true -> case al_truthy(xa_nt_code_p(D)) of
+                    true -> case (al_truthy(xa_nt_code_p(D)) orelse al_truthy(xa_gtyp_nom_nt_p(D, St0))) of
                         true -> true;
                         false -> xa_gtyp_type_has_nt_loop(Rem, St0, Subst)
                     end;
                     false -> case (not (is_list(D) andalso D =/= [])) of
                         true -> xa_gtyp_type_has_nt_loop(Rem, St0, Subst);
                         false -> case ((al_car(D) =:= "g") orelse (al_car(D) =:= "m")) of
-                            true -> case (is_list(al_nth(1, D)) andalso (not al_null(xa_nt_rep(al_nth(1, D), St0)))) of
+                            true -> case ((is_list(al_nth(1, D)) andalso (not al_null(xa_nt_rep(al_nth(1, D), St0)))) orelse
+                                al_truthy(xa_gtyp_nom_nt_p(D, St0))) of
                                 true -> true;
                                 false ->
                                     S1 = xa_rev_prepend(al_nth(2, D), Rem),
@@ -361,7 +431,8 @@ xa_gtyp_type_has_nt_loop(Stk, St0, Subst) ->
             end
     end.
 
-%% True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+%% True iff type term `t0` contains a nominal newtype anywhere inside it (directly or inside a user nominal's
+%% declared fields; O(1) nil when the module declares no newtypes).
 xa_gtyp_type_has_nt_p(T0, St0, Subst) ->
     case al_null(xa_nte_needed_p(St0)) of
         true -> nil;
@@ -370,7 +441,11 @@ xa_gtyp_type_has_nt_p(T0, St0, Subst) ->
             case (D =:= nil orelse D =:= []) of
                 true -> nil;
                 false -> case is_list(D) of
-                    true -> xa_nt_code_p(D);
+                    true -> case xa_nt_code_p(D) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_gtyp_nom_nt_p(D, St0)
+                    end;
                     false -> case (not (is_list(D) andalso D =/= [])) of
                         true -> nil;
                         false -> xa_gtyp_type_has_nt_loop([D], St0, Subst)

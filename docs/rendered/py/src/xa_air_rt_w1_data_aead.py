@@ -1887,10 +1887,12 @@ def xa_air_rt_w1d_aead_aes_dispatch():
                         [sym("!="), [sym("and"), sym("fl"), 2], 0],
                         [
                             sym("let"),
-                            [[sym("ctx"), sym("ptr"), [sym("alloca"), 24]]],
+                            [[sym("ctx"), sym("ptr"), [sym("alloca"), 40]]],
                             [sym("store"), sym("i64"), sym("ctx"), 0, sym("kp")],
                             [sym("store"), sym("i64"), sym("ctx"), 8, sym("bp")],
                             [sym("store"), sym("i64"), sym("ctx"), 16, sym("op")],
+                            [sym("store"), sym("i64"), sym("ctx"), 24, 0],
+                            [sym("store"), sym("i64"), sym("ctx"), 32, 0],
                             [
                                 sym("let"),
                                 [[sym("rc"), sym("i64"), [sym("call"), "rt_aead_aes128_ecb_hw", [sym("ptr->i64"), sym("ctx")]]]],

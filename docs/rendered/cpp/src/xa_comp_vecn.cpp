@@ -968,7 +968,11 @@ inline std::string al_string_downcase(std::string s) {
     }
   } else if (al_truthy(xa_gtyp_vn_p(t1))) {
     if (al_equal(t2, al_nth(int64_t{1}, t1))) {
-      return xa_gtyp_unify_loop_n(rem, subst, n);
+      if (al_is_null(xa_gtyp_eff_claim_neg_p(al_nth(int64_t{2}, t1), subst))) {
+        return xa_gtyp_unify_loop_n(rem, subst, n);
+      } else {
+        return al_cons(nullptr, subst);
+      }
     } else if (al_equal(al_nth(int64_t{1}, t1), "vec") &&
       al_is_pair(t2) &&
       al_equal(al_head(t2), "g") &&

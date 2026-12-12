@@ -3114,7 +3114,8 @@ template <typename V = AlVal>
                   xav_str_ends_with_p(lbl, "_body") ||
                   xav_str_ends_with_p(lbl, "_ret") ||
                   xav_is_tg_sublabel_p(lbl)) &&
-                (!(al_equal(lbl, al_cat(fn_name, "$u")) ||
+                (!(al_equal(lbl, fn_name) ||
+                  al_equal(lbl, al_cat(fn_name, "$u")) ||
                   al_equal(lbl, al_cat(fn_name, "_body")) ||
                   al_equal(lbl, al_cat(fn_name, "_ret")) ||
                   xav_str_starts_with_p(lbl, al_cat(fn_name, "_tg"))))) {

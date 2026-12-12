@@ -610,55 +610,27 @@
         ((res/Ok mlist) (finish-map-node st nil nil (rev-prepend mlist nil) nil 1 0 0)))
       (values (YMap (list (cons k val))) "" (fx+ 1 vsz) (fx+ 1 vh) (fx+ (len k) vb) st)))
 
-  ;; Completes a flow-sequence item (implicit single-pair mapping or plain item) and continues the sequence loop.
-  (def- finish-flow-seq-item ((ctx Ctx) (item (? YVal)) (ierr str) (isz i64) (ih i64) (ib i64) (st1 YSt)
-                              (depth i64) (acc (list YVal)) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (if (null item) (values nil ierr 0 0 0 st1)
-      (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
-        (bind (w2err p2 ls2) (lex/skip-flow-ws s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
-          (if (fx> (len w2err) 0) (values nil w2err 0 0 0 st1)
-            (let ((acc1 (cons item acc)) (sz1 (fx+ sz isz)) (mh1 (if (fx> ih mh) ih mh)) (nb1 (fx+ nb ib)))
-              (cond
-                ((fx>= p2 n) (values nil "yaml: unterminated flow sequence" 0 0 0 st1))
-                ((fx= (byte s p2) 93) (values (YSeq (reverse acc1)) "" sz1 (fx+ mh1 1) nb1 (st-move st1 (fx+ p2 1) ls2)))
-                ((fx= (byte s p2) 44) (parse-flow-seq-loop ctx st1 (fx+ p2 1) ls2 depth acc1 sz1 mh1 nb1))
-                (t (values nil "yaml: expected ',' or ']' in flow sequence" 0 0 0 st1)))))))))
-
-  ;; Handles the result of parsing a flow-sequence element, upgrading to a single-pair mapping if ':' follows.
-  (def- after-flow-seq-node ((ctx Ctx) (v1 (? YVal)) (err1 str) (sz1 i64) (h1 i64) (b1 i64) (st1 YSt)
-                             (depth i64) (acc (list YVal)) (sz i64) (mh i64) (nb i64) (jl? bool) (pmc? bool))
-    -> (values (? YVal) str i64 i64 i64 YSt)
-    (if (null v1) (values nil err1 0 0 0 st1)
-      (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
-        (bind (werr p2 ls2) (lex/skip-flow-ws s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
-          (cond
-            ((fx> (len werr) 0) (values nil werr 0 0 0 st1))
-            ((and (fx< p2 n) (fx= (byte s p2) 58) (or jl? (lex/end-or-ws-or-flow? s (fx+ p2 1) n)))
-             (if (fx>= depth (yamlopts-max-depth (lex/pctx-opts ctx)))
-               (values nil "yaml: maximum nesting depth exceeded" 0 0 0 st1)
-               (bind (kok k) (yval-to-key v1)
-                 (if (not kok) (values nil k 0 0 0 st1)
-                   (let ((is-merge? (and pmc? (equal k "<<"))))
-                     (bind (st3 cerr) (charge-node ctx st1 (fx+ p2 1) ls2)
-                       (if (null st3) (values nil cerr 0 0 0 st1)
-                         (bind (val verr vsz vh vb st4) (parse-flow-node-at ctx st3 (fx+ p2 1) ls2 (fx+ depth 1))
-                           (if (null val) (values nil verr 0 0 0 st4)
-                             (bind (sp sperr spsz sph spb st5) (finish-flow-single-pair st4 k is-merge? val vsz vh vb)
-                               (finish-flow-seq-item ctx sp sperr spsz sph spb st5 depth acc sz mh nb)))))))))))
-            (t
-             (let ((acc1 (cons v1 acc)) (sz2 (fx+ sz sz1)) (mh1 (if (fx> h1 mh) h1 mh)) (nb1 (fx+ nb b1)))
-               (cond
-                 ((fx>= p2 n) (values nil "yaml: unterminated flow sequence" 0 0 0 st1))
-                 ((fx= (byte s p2) 93) (values (YSeq (reverse acc1)) "" sz2 (fx+ mh1 1) nb1 (st-move st1 (fx+ p2 1) ls2)))
-                 ((fx= (byte s p2) 44) (parse-flow-seq-loop ctx st1 (fx+ p2 1) ls2 depth acc1 sz2 mh1 nb1))
-                 (t (values nil "yaml: expected ',' or ']' in flow sequence" 0 0 0 st1))))))))))
-
-  ;; Minimal-frame recursive step for flow sequence elements (1 frame per level for Wasm32 depth-128 parity).
-  (def- parse-flow-seq-step ((ctx Ctx) (st YSt) (p0 i64) (ls0 i64) (depth i64)
-                             (acc (list YVal)) (sz i64) (mh i64) (nb i64) (jl? bool) (pmc? bool))
+  ;; Parses one non-explicit flow-sequence element (upgrading to a single-pair mapping if ':' follows).
+  (def- parse-flow-seq-elem ((ctx Ctx) (st YSt) (p0 i64) (ls0 i64) (depth i64) (jl? bool) (pmc? bool))
     -> (values (? YVal) str i64 i64 i64 YSt)
     (bind (v1 err1 sz1 h1 b1 st1) (parse-flow-node-at ctx st p0 ls0 depth)
-      (after-flow-seq-node ctx v1 err1 sz1 h1 b1 st1 depth acc sz mh nb jl? pmc?)))
+      (if (null v1) (values nil err1 0 0 0 st1)
+        (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
+          (bind (werr p2 ls2) (lex/skip-flow-ws s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
+            (cond
+              ((fx> (len werr) 0) (values nil werr 0 0 0 st1))
+              ((and (fx< p2 n) (fx= (byte s p2) 58) (or jl? (lex/end-or-ws-or-flow? s (fx+ p2 1) n)))
+               (if (fx>= depth (yamlopts-max-depth (lex/pctx-opts ctx)))
+                 (values nil "yaml: maximum nesting depth exceeded" 0 0 0 st1)
+                 (bind (kok k) (yval-to-key v1)
+                   (if (not kok) (values nil k 0 0 0 st1)
+                     (let ((is-merge? (and pmc? (equal k "<<"))))
+                       (bind (st3 cerr) (charge-node ctx st1 (fx+ p2 1) ls2)
+                         (if (null st3) (values nil cerr 0 0 0 st1)
+                           (bind (val verr vsz vh vb st4) (parse-flow-node-at ctx st3 (fx+ p2 1) ls2 (fx+ depth 1))
+                             (if (null val) (values nil verr 0 0 0 st4)
+                               (finish-flow-single-pair st4 k is-merge? val vsz vh vb))))))))))
+              (t (values v1 "" sz1 h1 b1 (st-move st1 p2 ls2)))))))))
 
   ;; Parses an explicit single-pair flow mapping [? key : val] inside a flow sequence.
   (def- parse-flow-single-pair-explicit ((ctx Ctx) (st YSt) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
@@ -687,7 +659,7 @@
                                    (if (null st4) (values nil cerr2 0 0 0 st3)
                                      (finish-flow-single-pair st4 k is-merge? (YNull) 1 0 0)))))))))))))))))))
 
-  ;; Loops over comma-separated elements of a flow sequence up to its closing ']'.
+  ;; Self-tail-recursive loop over comma-separated elements of a flow sequence up to its closing ']'.
   (def- parse-flow-seq-loop ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64) (acc (list YVal)) (sz i64) (mh i64) (nb i64))
     -> (values (? YVal) str i64 i64 i64 YSt)
     (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
@@ -697,12 +669,22 @@
           ((fx>= p0 n) (values nil "yaml: unterminated flow sequence" 0 0 0 st))
           ((fx= (byte s p0) 93) (values (YSeq (reverse acc)) "" sz (fx+ mh 1) nb (st-move st (fx+ p0 1) ls0)))
           ((fx= (byte s p0) 44) (values nil "yaml: unexpected empty element in flow sequence" 0 0 0 st))
-          ((and (fx= (byte s p0) 63) (lex/end-or-ws-or-flow? s (fx+ p0 1) n))
-           (bind (item ierr isz ih ib st1) (parse-flow-single-pair-explicit ctx (st-move st (fx+ p0 1) ls0) depth)
-             (finish-flow-seq-item ctx item ierr isz ih ib st1 depth acc sz mh nb)))
           (t
-           (bind (jl? pmc?) (peek-key-kind ctx p0 ls0 t)
-             (parse-flow-seq-step ctx st p0 ls0 depth acc sz mh nb jl? pmc?)))))))
+           (bind (item ierr isz ih ib st1)
+                 (if (and (fx= (byte s p0) 63) (lex/end-or-ws-or-flow? s (fx+ p0 1) n))
+                   (parse-flow-single-pair-explicit ctx (st-move st (fx+ p0 1) ls0) depth)
+                   (bind (jl? pmc?) (peek-key-kind ctx p0 ls0 t)
+                     (parse-flow-seq-elem ctx st p0 ls0 depth jl? pmc?)))
+             (if (null item)
+               (values nil ierr 0 0 0 st1)
+               (bind (w2err p2 ls2) (lex/skip-flow-ws s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
+                 (if (fx> (len w2err) 0) (values nil w2err 0 0 0 st1)
+                   (let ((acc1 (cons item acc)) (sz1 (fx+ sz isz)) (mh1 (if (fx> ih mh) ih mh)) (nb1 (fx+ nb ib)))
+                     (cond
+                       ((fx>= p2 n) (values nil "yaml: unterminated flow sequence" 0 0 0 st1))
+                       ((fx= (byte s p2) 93) (values (YSeq (reverse acc1)) "" sz1 (fx+ mh1 1) nb1 (st-move st1 (fx+ p2 1) ls2)))
+                       ((fx= (byte s p2) 44) (parse-flow-seq-loop ctx st1 (fx+ p2 1) ls2 depth acc1 sz1 mh1 nb1))
+                       (t (values nil "yaml: expected ',' or ']' in flow sequence" 0 0 0 st1)))))))))))))
 
   ;; Parses a flow sequence starting at '['.
   (def- parse-flow-seq ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
@@ -751,7 +733,26 @@
           (dup? (values "" cnt (put vals kstr val) rev-kvs t))
           (t (values "" (fx+ cnt 1) (put vals kstr val) (cons (cons kstr val) rev-kvs) had-dup?))))))
 
-  ;; Loops over comma-separated entries of a flow mapping in O(1) amortized time per entry.
+  ;; Commits one mapping entry (handling merge keys and duplicate checks), returning 7 updated accumulators.
+  (def- commit-map-entry ((rej-dup bool) (cnt i64) (vals (? (map str YVal))) (rev-kvs (list (pair str YVal)))
+                          (merges-rev (list (list (pair str YVal)))) (saw-merge? bool) (had-dup? bool)
+                          (kstr str) (is-merge? bool) (val YVal))
+    -> (values str i64 (? (map str YVal)) (list (pair str YVal)) (list (list (pair str YVal))) bool bool)
+    (cond
+      ((and is-merge? saw-merge? rej-dup)
+       (values "yaml: duplicate mapping key: <<" cnt vals rev-kvs merges-rev saw-merge? had-dup?))
+      (is-merge?
+       (match (extract-merge-maps val)
+         ((res/Err msg) (values msg cnt vals rev-kvs merges-rev saw-merge? had-dup?))
+         ((res/Ok mlist)
+          (values "" cnt vals rev-kvs (rev-prepend mlist merges-rev) t had-dup?))))
+      (t
+       (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
+         (if (fx> (len derr) 0)
+           (values derr cnt vals rev-kvs merges-rev saw-merge? had-dup?)
+           (values "" cnt1 vals1 rev1 merges-rev saw-merge? hd1))))))
+
+  ;; Self-tail-recursive loop over comma-separated entries of a flow mapping in O(1) amortized time and O(1) Wasm32 stack.
   (def- parse-flow-map-loop ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
                              (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
                              (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64))
@@ -785,46 +786,20 @@
                          (bind (w4err p4 ls4) (lex/skip-flow-ws s (lex/ystate-pos st3) (lex/ystate-ls st3) n no-cr)
                            (if (fx> (len w4err) 0)
                              (values nil w4err 0 0 0 st3)
-                             (finish-flow-map-entry ctx st3 p4 ls4 depth cnt vals rev-kvs merges-rev
-                                                    saw-merge? had-dup? sz mh nb kstr is-merge? val vsz vh vb)))))))))))))))
-
-  ;; Commits one flow-mapping entry and handles ',' continuation or '}' termination.
-  (def- finish-flow-map-entry ((ctx Ctx) (st3 YSt) (p4 i64) (ls4 i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
-                               (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                               (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)
-                               (kstr str) (is-merge? bool) (val YVal) (vsz i64) (vh i64) (vb i64))
-    -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx))
-          (rej-dup (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx))))
-      (cond
-        ((and is-merge? saw-merge? rej-dup) (values nil "yaml: duplicate mapping key: <<" 0 0 0 st3))
-        (is-merge?
-         (match (extract-merge-maps val)
-           ((res/Err msg) (values nil msg 0 0 0 st3))
-           ((res/Ok mlist)
-            (let ((merges1 (rev-prepend mlist merges-rev)))
-              (cond
-                ((fx>= p4 n) (values nil "yaml: unterminated flow mapping" 0 0 0 st3))
-                ((fx= (byte s p4) 125)
-                 (finish-map-node (st-move st3 (fx+ p4 1) ls4) vals rev-kvs merges1 had-dup? sz mh nb))
-                ((fx= (byte s p4) 44)
-                 (parse-flow-map-loop ctx st3 (fx+ p4 1) ls4 depth cnt vals rev-kvs merges1 t had-dup? sz mh nb))
-                (t (values nil "yaml: expected ',' or '}' in flow mapping" 0 0 0 st3)))))))
-        (t
-         (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
-           (if (fx> (len derr) 0)
-             (values nil derr 0 0 0 st3)
-             (let ((sz1 (fx+ sz vsz))
-                   (mh1 (if (fx> vh mh) vh mh))
-                   (nb1 (fx+ nb (fx+ (len kstr) vb))))
-               (cond
-                 ((fx>= p4 n) (values nil "yaml: unterminated flow mapping" 0 0 0 st3))
-                 ((fx= (byte s p4) 125)
-                  (finish-map-node (st-move st3 (fx+ p4 1) ls4) vals1 rev1 merges-rev hd1 sz1 mh1 nb1))
-                 ((fx= (byte s p4) 44)
-                  (parse-flow-map-loop ctx st3 (fx+ p4 1) ls4 depth cnt1 vals1 rev1 merges-rev
-                                       saw-merge? hd1 sz1 mh1 nb1))
-                 (t (values nil "yaml: expected ',' or '}' in flow mapping" 0 0 0 st3))))))))))
+                             (bind (cerr cnt1 vals1 rev1 m1 sm1 hd1)
+                                   (commit-map-entry (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx))
+                                     cnt vals rev-kvs merges-rev saw-merge? had-dup? kstr is-merge? val)
+                               (let ((sz1 (if is-merge? sz (fx+ sz vsz)))
+                                     (mh1 (if (or is-merge? (fx<= vh mh)) mh vh))
+                                     (nb1 (if is-merge? nb (fx+ nb (fx+ (len kstr) vb)))))
+                                 (cond
+                                   ((fx> (len cerr) 0) (values nil cerr 0 0 0 st3))
+                                   ((fx>= p4 n) (values nil "yaml: unterminated flow mapping" 0 0 0 st3))
+                                   ((fx= (byte s p4) 125)
+                                    (finish-map-node (st-move st3 (fx+ p4 1) ls4) vals1 rev1 m1 hd1 sz1 mh1 nb1))
+                                   ((fx= (byte s p4) 44)
+                                    (parse-flow-map-loop ctx st3 (fx+ p4 1) ls4 depth cnt1 vals1 rev1 m1 sm1 hd1 sz1 mh1 nb1))
+                                   (t (values nil "yaml: expected ',' or '}' in flow mapping" 0 0 0 st3)))))))))))))))))))
 
   ;; Parses a flow mapping starting at '{'.
   (def- parse-flow-map ((ctx Ctx) (st YSt) (p i64) (ls i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
@@ -929,12 +904,9 @@
         (and (fx>= b 65) (fx<= b 90) (not (fx= b 84)) (not (fx= b 70)) (not (fx= b 78)))
         (fx= b 95)))
 
-  ;; Fast inline plain/quoted value path for a block mapping key: threads unboxed (p ls rn en eb anc) without YState churn.
+  ;; Fast inline plain/quoted value path for a block mapping key, returning (values val err vsz vh vb st).
   (def- parse-block-map-fast-val ((ctx Ctx) (p-val i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
-                                  (map-indent i64) (depth i64) (kbytes i64) (cnt i64) (vals (? (map str YVal)))
-                                  (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                  (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)
-                                  (kstr str) (is-merge? bool)) -> (values (? YVal) str i64 i64 i64 YSt)
+                                  (map-indent i64) (depth i64) (kbytes i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (let* ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx))
            (p1 (lex/skip-hspace-idx s p-val n))
            (b1 (if (fx< p1 n) (byte s p1) -1)))
@@ -965,59 +937,78 @@
                                 (totb (fx+ kbytes vb)))
                            (if (fx> totb (fx- (yamlopts-max-bytes opts) eb))
                              (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 (lex/make-ystate p-val ls rn en eb anc))
-                             (insert-block-map-entry ctx p3 ls2 (fx+ rn 1) (fx+ en 1) (fx+ eb totb) anc map-indent depth
-                                                     cnt vals rev-kvs merges-rev saw-merge? had-dup? sz mh nb
-                                                     kstr is-merge? v 1 0 vb))))))))))))
-        (let ((st1 (lex/make-ystate p-val ls rn en (fx+ eb kbytes) anc)))
-          (bind (val verr vsz vh vb st2) (parse-block-map-value ctx st1 p-val ls map-indent nil depth)
-            (if (null val)
-              (values nil verr 0 0 0 st2)
-              (insert-block-map-entry ctx (lex/ystate-pos st2) (lex/ystate-ls st2) (lex/ystate-rn st2)
-                                      (lex/ystate-en st2) (lex/ystate-eb st2) (lex/ystate-anc st2)
-                                      map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup? sz mh nb
-                                      kstr is-merge? val vsz vh vb)))))))
+                             (values v "" 1 0 vb (lex/make-ystate p3 ls2 (fx+ rn 1) (fx+ en 1) (fx+ eb totb) anc)))))))))))))
+        (parse-block-map-value ctx (lex/make-ystate p-val ls rn en (fx+ eb kbytes) anc) p-val ls map-indent nil depth))))
 
-  ;; Fast single-pass plain key + value parser for unanchored/untagged block mapping entries starting at regular bytes.
+  ;; Parses one plain key + value entry in a block mapping, returning (values val err kstr is-merge? vsz vh vb st).
   (def- parse-block-map-plain-key ((ctx Ctx) (p i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
-                                   (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
-                                   (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                   (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx))
-          (n (lex/pctx-len ctx)))
+                                   (map-indent i64) (depth i64)) -> (values (? YVal) str str bool i64 i64 i64 YSt)
+    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)))
       (bind (t-end r-end hit-col?) (lex/scan-plain-line s p n nil)
         (if (not hit-col?)
-          (values nil "yaml: expected mapping key at indentation" 0 0 0 (lex/make-ystate p ls rn en eb anc))
-          (let* ((raw (sub s p t-end))
-                 (b0 (if (fx< p t-end) (byte s p) 0)))
+          (values nil "yaml: expected mapping key at indentation" "" nil 0 0 0 (lex/make-ystate p ls rn en eb anc))
+          (let* ((raw (sub s p t-end)) (b0 (if (fx< p t-end) (byte s p) 0)))
             (bind (kerr kstr kbytes)
               (if (and (fx> t-end p) (fast-plain-str-byte? b0))
                 (values "" raw (fx- t-end p))
                 (bind (kv verr) (resolve-core-scalar raw)
-                  (if (null kv)
-                    (values verr "" 0)
+                  (if (null kv) (values verr "" 0)
                     (bind (kok ks) (yval-to-key kv)
                       (if (not kok) (values ks "" 0) (values "" ks (yval-scalar-bytes kv)))))))
               (cond
-                ((fx> (len kerr) 0)
-                 (values nil kerr 0 0 0 (lex/make-ystate p ls rn en eb anc)))
+                ((fx> (len kerr) 0) (values nil kerr "" nil 0 0 0 (lex/make-ystate p ls rn en eb anc)))
                 ((fx> kbytes (fx- (yamlopts-max-bytes (lex/pctx-opts ctx)) eb))
-                 (values nil "yaml: expanded scalar bytes exceed max-bytes" 0 0 0 (lex/make-ystate p ls rn en eb anc)))
+                 (values nil "yaml: expanded scalar bytes exceed max-bytes" "" nil 0 0 0 (lex/make-ystate p ls rn en eb anc)))
                 (t
                  (let ((is-merge? (and (fx= (fx- t-end p) 2) (fx= b0 60) (fx= (byte s (fx+ p 1)) 60))))
-                   (parse-block-map-fast-val ctx (fx+ r-end 1) ls rn en eb anc map-indent depth kbytes
-                                             cnt vals rev-kvs merges-rev saw-merge? had-dup?
-                                             sz mh nb kstr is-merge?))))))))))
+                   (bind (v verr vsz vh vb st2)
+                         (parse-block-map-fast-val ctx (fx+ r-end 1) ls rn en eb anc map-indent depth kbytes)
+                     (values v verr kstr is-merge? vsz vh vb st2)))))))))))
 
-  ;; Loops over entries of a block mapping aligned at exact column map-indent with unboxed cursor/budget registers.
+  ;; Parses an explicit '? key' / ': value' entry inside a block mapping, returning (values val err kstr is-merge? vsz vh vb st).
+  (def- parse-block-map-explicit-entry ((ctx Ctx) (st YSt) (map-indent i64) (depth i64))
+    -> (values (? YVal) str str bool i64 i64 i64 YSt)
+    (let* ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx))
+           (after-q (fx+ (lex/ystate-pos st) 1)) (ls (lex/ystate-ls st))
+           (sp (lex/skip-spaces-idx s after-q n)) (p1 (lex/skip-hspace-idx s sp n)) (had-tab? (fx> p1 sp)))
+      (bind (kv kerr st1 pmc?)
+        (cond
+          ((or (fx>= p1 n) (lex/nl-byte? (byte s p1)) (and (fx= (byte s p1) 35) (fx> p1 after-q)))
+           (bind (berr np nls) (lex/skip-blanks-and-comments s p1 ls n no-cr)
+             (if (fx> (len berr) 0) (values nil berr st nil)
+               (let ((st1a (st-move st np nls)))
+                 (if (and (fx< np n) (not (at-doc-marker-pos? s np nls n)) (fx> (fx- np nls) map-indent))
+                   (bind (_jl pmc) (peek-key-kind ctx np nls nil)
+                     (bind (k2 ke2 _s _h _b st2) (parse-block-node ctx st1a map-indent nil nil depth)
+                       (values k2 ke2 st2 pmc)))
+                   (values (YNull) "" st1a nil))))))
+          ((and had-tab? (tab-coll-at? s p1 n))
+           (values nil "yaml: tab character not allowed in block collection indentation" st nil))
+          (t
+           (bind (_jl pmc) (peek-key-kind ctx p1 ls nil)
+             (bind (k2 ke2 _s _h _b st2) (parse-block-node ctx (st-move st p1 ls) map-indent nil nil depth)
+               (values k2 ke2 st2 pmc)))))
+        (if (null kv) (values nil kerr "" nil 0 0 0 st1)
+          (bind (kok kstr) (yval-to-key kv)
+            (if (not kok) (values nil kstr "" nil 0 0 0 st1)
+              (let ((is-merge? (and pmc? (equal kstr "<<"))))
+                (bind (berr p2 ls2) (lex/skip-blanks-and-comments s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
+                  (cond
+                    ((fx> (len berr) 0) (values nil berr "" nil 0 0 0 st1))
+                    ((and (fx< p2 n) (fx= (fx- p2 ls2) map-indent) (fx= (byte s p2) 58) (lex/end-or-ws? s (fx+ p2 1) n))
+                     (bind (val verr vsz vh vb st3) (parse-block-map-value ctx st1 (fx+ p2 1) ls2 map-indent t depth)
+                       (values val verr kstr is-merge? vsz vh vb st3)))
+                    (t (bind (st3 cerr) (charge-node ctx st1 p2 ls2)
+                         (if (null st3) (values nil cerr "" nil 0 0 0 st1)
+                           (values (YNull) "" kstr is-merge? 1 0 0 st3)))))))))))))
+
+  ;; Self-tail-recursive loop over entries of a block mapping at exact column map-indent (O(1) Wasm32 stack).
   (def- parse-block-map-loop ((ctx Ctx) (pos i64) (ls0 i64) (rn i64) (en i64) (eb i64) (anc Anc)
                               (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
                               (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
                               (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((s (lex/pctx-src ctx))
-          (n (lex/pctx-len ctx))
-          (no-cr (lex/pctx-no-cr ctx)))
-      (bind (berr p ls)
-        (lex/skip-blanks-and-comments s pos ls0 n no-cr)
+    (let ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx)))
+      (bind (berr p ls) (lex/skip-blanks-and-comments s pos ls0 n no-cr)
         (if (fx> (len berr) 0)
           (values nil berr 0 0 0 (lex/make-ystate pos ls0 rn en eb anc))
           (let ((c (fx- p ls)))
@@ -1026,126 +1017,41 @@
                (finish-map-node (lex/make-ystate p ls rn en eb anc) vals rev-kvs merges-rev had-dup? sz mh nb))
               ((fx> c map-indent)
                (values nil "yaml: unexpected indentation in block mapping" 0 0 0 (lex/make-ystate pos ls0 rn en eb anc)))
-              ((and (fx= (byte s p) 63) (lex/end-or-ws? s (fx+ p 1) n))
-               (parse-block-map-explicit-entry ctx (lex/make-ystate p ls rn en eb anc) map-indent depth cnt vals rev-kvs
-                                               merges-rev saw-merge? had-dup? sz mh nb))
               (t
-               (let ((b (byte s p)))
+               (bind (val verr kstr is-merge? vsz vh vb st3)
                  (cond
-                   ((and (not (fx= b 38)) (not (fx= b 33)) (not (fx= b 42)) (not (fx= b 34)) (not (fx= b 39))
-                         (not (fx= b 91)) (not (fx= b 123)) (not (fx= b 58)) (not (fx= b 124)) (not (fx= b 62))
-                         (not (fx= b 35)) (not (fx= b 37)) (not (fx= b 64)) (not (fx= b 96))
-                         (not (fx= b 44)) (not (fx= b 93)) (not (fx= b 125))
-                         (not (and (fx= b 45) (lex/end-or-ws? s (fx+ p 1) n))))
-                    (parse-block-map-plain-key ctx p ls rn en eb anc map-indent depth cnt vals rev-kvs merges-rev
-                                               saw-merge? had-dup? sz mh nb))
+                   ((and (fx= (byte s p) 63) (lex/end-or-ws? s (fx+ p 1) n))
+                    (parse-block-map-explicit-entry ctx (lex/make-ystate p ls rn en eb anc) map-indent depth))
+                   ((let ((b (byte s p)))
+                      (and (not (fx= b 38)) (not (fx= b 33)) (not (fx= b 42)) (not (fx= b 34)) (not (fx= b 39))
+                           (not (fx= b 91)) (not (fx= b 123)) (not (fx= b 58)) (not (fx= b 124)) (not (fx= b 62))
+                           (not (fx= b 35)) (not (fx= b 37)) (not (fx= b 64)) (not (fx= b 96))
+                           (not (fx= b 44)) (not (fx= b 93)) (not (fx= b 125))
+                           (not (and (fx= b 45) (lex/end-or-ws? s (fx+ p 1) n)))))
+                    (parse-block-map-plain-key ctx p ls rn en eb anc map-indent depth))
                    ((lex/line-has-block-map-colon? s p n)
-                    (bind (kerr kstr is-merge? st1) (parse-block-implicit-key ctx (lex/make-ystate p ls rn en eb anc) depth)
+                    (bind (kerr kstr1 im1 st1) (parse-block-implicit-key ctx (lex/make-ystate p ls rn en eb anc) depth)
                       (if (fx> (len kerr) 0)
-                        (values nil kerr 0 0 0 st1)
+                        (values nil kerr "" nil 0 0 0 st1)
                         (let ((cpos (lex/skip-hspace-idx s (lex/ystate-pos st1) n)))
                           (if (not (and (fx< cpos n) (fx= (byte s cpos) 58) (lex/end-or-ws? s (fx+ cpos 1) n)))
-                            (values nil "yaml: expected ':' after block mapping key" 0 0 0 st1)
-                            (bind (val verr vsz vh vb st2)
-                                  (parse-block-map-value ctx st1 (fx+ cpos 1) (lex/ystate-ls st1) map-indent nil depth)
-                              (if (null val)
-                                (values nil verr 0 0 0 st2)
-                                (insert-block-map-entry ctx (lex/ystate-pos st2) (lex/ystate-ls st2) (lex/ystate-rn st2)
-                                                        (lex/ystate-en st2) (lex/ystate-eb st2) (lex/ystate-anc st2)
-                                                        map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
-                                                        sz mh nb kstr is-merge? val vsz vh vb))))))))
-                   (t
-                    (values nil "yaml: expected mapping key at indentation" 0 0 0 (lex/make-ystate p ls rn en eb anc))))))))))))
-
-  ;; Parses an explicit '? key' / ': value' entry inside a block mapping at map-indent.
-  (def- parse-block-map-explicit-entry ((ctx Ctx) (st YSt) (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
-                                        (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                        (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64))
-    -> (values (? YVal) str i64 i64 i64 YSt)
-    (let* ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (no-cr (lex/pctx-no-cr ctx))
-           (after-q (fx+ (lex/ystate-pos st) 1)) (ls (lex/ystate-ls st))
-           (sp (lex/skip-spaces-idx s after-q n))
-           (p1 (lex/skip-hspace-idx s sp n))
-           (had-tab? (fx> p1 sp)))
-      (cond
-        ((or (fx>= p1 n) (lex/nl-byte? (byte s p1)) (and (fx= (byte s p1) 35) (fx> p1 after-q)))
-         (bind (berr np nls) (lex/skip-blanks-and-comments s p1 ls n no-cr)
-           (if (fx> (len berr) 0)
-             (values nil berr 0 0 0 st)
-             (let ((st1 (st-move st np nls)))
-               (if (and (fx< np n) (not (at-doc-marker-pos? s np nls n)) (fx> (fx- np nls) map-indent))
-                 (bind (_jl pmc) (peek-key-kind ctx np nls nil)
-                   (bind (kv kerr _ksz _kh _kb st2) (parse-block-node ctx st1 map-indent nil nil depth)
-                     (finish-block-explicit-entry ctx kv kerr st2 pmc map-indent depth cnt vals rev-kvs merges-rev
-                                                  saw-merge? had-dup? sz mh nb)))
-                 (finish-block-explicit-entry ctx (YNull) "" st1 nil map-indent depth cnt vals rev-kvs merges-rev
-                                              saw-merge? had-dup? sz mh nb))))))
-        ((and had-tab? (tab-coll-at? s p1 n))
-         (values nil "yaml: tab character not allowed in block collection indentation" 0 0 0 st))
-        (t
-         (bind (_jl pmc) (peek-key-kind ctx p1 ls nil)
-           (bind (kv kerr _ksz _kh _kb st2) (parse-block-node ctx (st-move st p1 ls) map-indent nil nil depth)
-             (finish-block-explicit-entry ctx kv kerr st2 pmc map-indent depth cnt vals rev-kvs merges-rev
-                                          saw-merge? had-dup? sz mh nb)))))))
-
-  ;; Completes an explicit block mapping entry after its key node has been parsed.
-  (def- finish-block-explicit-entry ((ctx Ctx) (kv (? YVal)) (kerr str) (st1 YSt) (plain-merge-cand? bool)
-                                     (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
-                                     (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                     (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (if (null kv)
-      (values nil kerr 0 0 0 st1)
-      (bind (kok kstr) (yval-to-key kv)
-        (if (not kok)
-          (values nil kstr 0 0 0 st1)
-          (let ((is-merge? (and plain-merge-cand? (equal kstr "<<")))
-                (s (lex/pctx-src ctx))
-                (n (lex/pctx-len ctx))
-                (no-cr (lex/pctx-no-cr ctx)))
-            (bind (berr p2 ls2)
-              (lex/skip-blanks-and-comments s (lex/ystate-pos st1) (lex/ystate-ls st1) n no-cr)
-              (cond
-                ((fx> (len berr) 0) (values nil berr 0 0 0 st1))
-                ((and (fx< p2 n) (fx= (fx- p2 ls2) map-indent) (fx= (byte s p2) 58) (lex/end-or-ws? s (fx+ p2 1) n))
-                 (bind (val verr vsz vh vb st3) (parse-block-map-value ctx st1 (fx+ p2 1) ls2 map-indent t depth)
-                   (if (null val)
-                     (values nil verr 0 0 0 st3)
-                     (insert-block-map-entry ctx (lex/ystate-pos st3) (lex/ystate-ls st3) (lex/ystate-rn st3)
+                            (values nil "yaml: expected ':' after block mapping key" "" nil 0 0 0 st1)
+                            (bind (v e vs vh1 vb1 st2) (parse-block-map-value ctx st1 (fx+ cpos 1) (lex/ystate-ls st1) map-indent nil depth)
+                              (values v e kstr1 im1 vs vh1 vb1 st2)))))))
+                   (t (values nil "yaml: expected mapping key at indentation" "" nil 0 0 0 (lex/make-ystate p ls rn en eb anc))))
+                 (if (null val)
+                   (values nil verr 0 0 0 st3)
+                   (bind (cerr cnt1 vals1 rev1 m1 sm1 hd1)
+                         (commit-map-entry (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx))
+                           cnt vals rev-kvs merges-rev saw-merge? had-dup? kstr is-merge? val)
+                     (if (fx> (len cerr) 0)
+                       (values nil cerr 0 0 0 st3)
+                       (parse-block-map-loop ctx (lex/ystate-pos st3) (lex/ystate-ls st3) (lex/ystate-rn st3)
                                              (lex/ystate-en st3) (lex/ystate-eb st3) (lex/ystate-anc st3)
-                                             map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
-                                             sz mh nb kstr is-merge? val vsz vh vb))))
-                (t
-                 (bind (st3 cerr) (charge-node ctx st1 p2 ls2)
-                   (if (null st3)
-                     (values nil cerr 0 0 0 st1)
-                     (insert-block-map-entry ctx (lex/ystate-pos st3) (lex/ystate-ls st3) (lex/ystate-rn st3)
-                                             (lex/ystate-en st3) (lex/ystate-eb st3) (lex/ystate-anc st3)
-                                             map-indent depth cnt vals rev-kvs merges-rev saw-merge? had-dup?
-                                             sz mh nb kstr is-merge? (YNull) 1 0 0)))))))))))
-
-  ;; Inserts one parsed key/value entry into a block mapping and continues loop with unboxed cursor/budget registers.
-  (def- insert-block-map-entry ((ctx Ctx) (pos i64) (ls i64) (rn i64) (en i64) (eb i64) (anc Anc)
-                                (map-indent i64) (depth i64) (cnt i64) (vals (? (map str YVal)))
-                                (rev-kvs (list (pair str YVal))) (merges-rev (list (list (pair str YVal))))
-                                (saw-merge? bool) (had-dup? bool) (sz i64) (mh i64) (nb i64)
-                                (kstr str) (is-merge? bool) (val YVal) (vsz i64) (vh i64) (vb i64))
-    -> (values (? YVal) str i64 i64 i64 YSt)
-    (let ((rej-dup (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx))))
-      (cond
-        ((and is-merge? saw-merge? rej-dup)
-         (values nil "yaml: duplicate mapping key: <<" 0 0 0 (lex/make-ystate pos ls rn en eb anc)))
-        (is-merge?
-         (match (extract-merge-maps val)
-           ((res/Err msg) (values nil msg 0 0 0 (lex/make-ystate pos ls rn en eb anc)))
-           ((res/Ok mlist)
-            (parse-block-map-loop ctx pos ls rn en eb anc map-indent depth cnt vals rev-kvs
-                                  (rev-prepend mlist merges-rev) t had-dup? sz mh nb))))
-        (t
-         (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
-           (if (fx> (len derr) 0)
-             (values nil derr 0 0 0 (lex/make-ystate pos ls rn en eb anc))
-             (parse-block-map-loop ctx pos ls rn en eb anc map-indent depth cnt1 vals1 rev1 merges-rev saw-merge? hd1
-                                   (fx+ sz vsz) (if (fx> vh mh) vh mh) (fx+ nb (fx+ (len kstr) vb)))))))))
+                                             map-indent depth cnt1 vals1 rev1 m1 sm1 hd1
+                                             (if is-merge? sz (fx+ sz vsz))
+                                             (if (or is-merge? (fx<= vh mh)) mh vh)
+                                             (if is-merge? nb (fx+ nb (fx+ (len kstr) vb)))))))))))))))
 
   ;; Parses a block mapping starting at (p, ls) with column map-indent.
   (def- parse-block-map ((ctx Ctx) (st YSt) (p i64) (ls i64) (map-indent i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)

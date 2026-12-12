@@ -2414,6 +2414,7 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
     case 138n:
     case 207n:
     case 139n:
+    case 177n:
     case 183n:
     case 235n:
     case 236n:
@@ -2425,6 +2426,9 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
     }
     case 53n:
+    {
+      return [xavVkSet(xavVkSet(xavVkSet(vk, 0n, 2n), 1n, 2n), 11n, 2n), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 0n), 1n), 11n)];
+    }
     case 227n:
     case 228n:
     case 229n:
@@ -2536,9 +2540,13 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
         al_truthy(isStaticTag)
           ? isStaticTag
           : (
-            ((base === 12n) && (!(lo === 0n)))
+            ((base === 12n) && numberp(disp) && (disp >= 1n) && (disp <= 6n))
               ? true
-              : ((base === 10n) ? ((!(lo === 0n)) ? r10Alloc : null) : null)
+              : (
+                (base === 10n)
+                  ? (numberp(disp) ? ((disp >= 1n) ? ((disp <= 6n) ? r10Alloc : null) : null) : null)
+                  : null
+              )
           )
       );
       const k = (al_truthy(isPtrTag) ? 1n : (((base === 12n) && (lo === 0n)) ? 2n : ((bk === 2n) ? 2n : ((!(lo === 0n)) ? 2n : ((al_truthy(bnfx) && (!(disp === 0n))) ? 2n : ((bk === 1n) ? 1n : 3n))))));
@@ -2892,6 +2900,16 @@ function xavUpdateVkindAlu(ins: readonly unknown[], prevIns: unknown, prevVk: bi
       const s = nth(3n, ins);
       return [xavVkSet(vk, d, xavVkJoin1(xavVkGet(vk, d), xavVkGet(vk, s))), rslots, xavNfxPut(nfx, d, al_or(xavNfxP(nfx, d), () => xavNfxP(nfx, s)))];
     }
+    case 54n:
+    case 55n:
+    {
+      return [xavVkSet(xavVkSet(xavVkSet(vk, 1n, 2n), 6n, 2n), 7n, 2n), rslots, xavNfxClr(xavNfxClr(xavNfxClr(nfx, 1n), 6n), 7n)];
+    }
+    case 243n:
+    case 244n:
+    {
+      return [xavVkSet(xavVkSet(vk, 1n, 2n), 7n, 2n), rslots, xavNfxClr(xavNfxClr(nfx, 1n), 7n)];
+    }
     case 63n:
     case 64n:
     {
@@ -2904,7 +2922,7 @@ function xavUpdateVkindAlu(ins: readonly unknown[], prevIns: unknown, prevVk: bi
           ? 2n
           : 3n
       );
-      return [xavVkSet(xavVkSet(vk, 0n, k), 2n, k), rslots, xavNfxClr(xavNfxClr(nfx, 0n), 2n)];
+      return [xavVkSet(xavVkSet(vk, 0n, k), 2n, 2n), rslots, xavNfxClr(xavNfxClr(nfx, 0n), 2n)];
     }
     case 104n:
     {

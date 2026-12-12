@@ -726,6 +726,18 @@
       ok)
     (test-r70-multiop-stress (fx+ i 1) n (if (r70-seed (fx+ 77 (fx* i 7919))) fails (fx+ fails 1)))))
 
+;; Test 9 (R487): ssi-commit at DB-I61-MAX fails closed with DbErrRange instead of wrapping commit-seq/lsn.
+(def- test-r487-commit-seq-wrap () -> bool !io
+  (let* ((s0 (st/make-dbsnap "u-wrap" (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) (map) (map)))
+         (m0 (ssi/ssi-mgr-from-snap s0))
+         (b0 (ssi/ssi-begin m0))
+         (m1 (car b0)) (t0 (cdr b0))
+         (ok (match (ssi/ssi-commit m1 t0)
+               ((res/Err (ssi/SsiDbErr (dbt/DbErrRange _))) t)
+               (_ nil))))
+    (say (cat (if ok "  [PASS] " "  [FAIL] ") "R487: ssi-commit fails closed at DB-I61-MAX (no 61-bit wrap)"))
+    ok))
+
 ;; Run all SSI verification tests.
 (def main () -> str !io
   (let* ((_ (say "=== AlienDB True SSI Test Suite ==="))
@@ -742,7 +754,8 @@
          (ok7 (fx= f50 0))
          (_ (say (cat (if ok7 "  [PASS] " "  [FAIL] ") "50-seed randomized brute-force serializability checker (fails="
                       (str f50) ")")))
-         (ok8 (test-r70-multiop-stress 0 2000 0)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8)
+         (ok8 (test-r70-multiop-stress 0 2000 0))
+         (ok9 (test-r487-commit-seq-wrap)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok6b ok6c ok6d ok7 ok8 ok9)
       "SSI_ALL_PASS"
       (error "SSI test suite failed"))))

@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 36 fns, 13 structs | 26 effectful]
-// effects: spawn=4
+// [Alien pure view (ts) | 40 fns, 13 structs | 30 effectful]
+// effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -94,12 +94,82 @@ export namespace acr_session {
   /**
    * The two wire types are fixed together so data receives infer the payload
    * from the endpoint, not from an unrelated caller-chosen return annotation.
+   * gate is an endpoint-local sentinel actor retired synchronously the instant
+   * this endpoint consumes its peer's terminal DOWN, cleanly separating an
+   * already-consumed DOWN from one still in flight in rt_acr_reap_actor.
    */
   export interface SessionPeer<Incoming, Outgoing> {
     readonly local: Pid<SessionWire<Incoming>>;
     readonly remote: Pid<SessionWire<Outgoing>>;
     readonly remoteId: Pid<string>;
     readonly capacity: bigint;
+    readonly gate: Pid<string>;
+  }
+
+  /**
+   * Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
+   * peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
+   */
+  // local
+  /** @caps !actors */
+  function sessionGateLoop(owner: Pid<string>): boolean {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg === sym("close"))) {
+      return true;
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      if (al_equal(from, owner)) {
+        return true;
+      }
+    }
+    return null;
+  }
+
+  /** Spawn a sentinel gate actor bound to owner's lifetime. */
+  // local
+  /** @caps !actors */
+  function sessionSpawnGate(owner: Pid<string>): Pid<string> {
+    return spawn(
+      (() => {
+        monitor(owner);
+        return sessionGateLoop(owner);
+      }),
+      null
+    );
+  }
+
+  /**
+   * Discard any unread mail in an exiting worker's private mailbox before retiring its gate
+   * so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
+   */
+  // local
+  /** @caps !actors */
+  function sessionDrainAll(): boolean {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return true;
+    } else {
+      const __xar_m = __xar_msg[1];
+      return sessionDrainAll();
+    }
+  }
+
+  /**
+   * Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
+   * nil before returning and zero stale notices or live-actor slots remain.
+   */
+  // local
+  /** @caps !actors */
+  function sessionRetireGate(gate: Pid<string>): boolean {
+    if ((!al_truthy(__acr_rt_pid_alive(gate)))) {
+      return true;
+    } else {
+      monitor(gate);
+      send(gate, sym("close"));
+      awaitDown(gate);
+      return true;
+    }
   }
 
   /**
@@ -113,12 +183,17 @@ export namespace acr_session {
     } else {
       const ownerId: Pid<string> = self();
       const owner: Pid<SessionWire<Incoming>> = self();
+      const ownerGate = sessionSpawnGate(ownerId);
       const rawPeer = spawn(
         (() => {
           monitor(owner);
           const local: Pid<SessionWire<Outgoing>> = self();
+          const localId: Pid<string> = self();
+          const peerGate = sessionSpawnGate(localId);
           send(local, SessionAck(ownerId, capacity));
-          return worker(makeSessionpeer(local, owner, ownerId, capacity));
+          worker(makeSessionpeer(local, owner, ownerId, capacity, peerGate));
+          sessionDrainAll();
+          return sessionRetireGate(peerGate);
         }),
         null
       );
@@ -126,7 +201,7 @@ export namespace acr_session {
       const peer: Pid<SessionWire<Outgoing>> = rawPeer;
       monitor(peer);
       send(owner, SessionAck(peerId, capacity));
-      return makeSessionpeer(owner, peer, peerId, capacity);
+      return makeSessionpeer(owner, peer, peerId, capacity, ownerGate);
     }
   }
 
@@ -274,14 +349,15 @@ export namespace acr_session {
 
   /**
    * Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-   * immediately if the peer is already dead with its DOWN previously consumed.
+   * immediately if this endpoint's gate is already retired (peer DOWN already consumed).
    */
   // local
   /** @caps !actors */
   function sessionSpend<A, B>(endpoint: SessionPeer<A, B>): boolean {
     const owner = sessionpeerLocal(endpoint);
     const peer = sessionpeerRemote(endpoint);
-    if ((!(al_equal(self(), owner)))) {
+    const gate = sessionpeerGate(endpoint);
+    if (((!(al_equal(self(), owner))) || (!al_truthy(__acr_rt_pid_alive(gate))))) {
       return null;
     } else {
       const dead = (() => {
@@ -313,79 +389,35 @@ export namespace acr_session {
       if (al_truthy(dead)) {
         return null;
       } else {
-        const fast = (() => {
-          const __xar_msg = recvTimeout(0n); // recv-match
-          if (__xar_msg === null) {
-            return sym("none");
-          } else {
-            const __xar_m = __xar_msg[1];
-            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionAck")) {
-              const from = __xar_m.from;
-              const count = __xar_m.count;
-              if (al_equal(from, peer)) {
-                if ((count > 1n)) {
-                  send(owner, SessionAck(from, al_wrap((count - 1n))));
-                }
-                return sym("ok");
-              }
+        const __xar_msg = recv(); // recv-match
+        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionAck")) {
+          const from = __xar_msg.from;
+          const count = __xar_msg.count;
+          if (al_equal(from, peer)) {
+            if ((count > 1n)) {
+              send(owner, SessionAck(from, al_wrap((count - 1n))));
             }
-            if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPeerDown")) {
-              const from = __xar_m.from;
-              const reason = __xar_m.reason;
-              if (al_equal(from, peer)) {
-                send(owner, SessionPeerDown(from, reason));
-                return sym("dead");
-              }
-            }
-            if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-              const from = head(tail(__xar_m));
-              const reason = head(tail(tail(__xar_m)));
-              if (al_equal(from, peer)) {
-                sessionDrainAcks(peer);
-                send(owner, SessionPeerDown(from, reason));
-                return sym("dead");
-              }
-            }
+            return true;
+          }
+        }
+        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
+          const from = __xar_msg.from;
+          const reason = __xar_msg.reason;
+          if (al_equal(from, peer)) {
+            send(owner, SessionPeerDown(from, reason));
             return null;
           }
-        })();
-        if (al_eq(fast, sym("ok"))) {
-          return true;
-        } else if (al_eq(fast, sym("dead"))) {
-          return null;
-        } else if ((!al_truthy(__acr_rt_pid_alive(peer)))) {
-          return null;
-        } else {
-          const __xar_msg = recv(); // recv-match
-          if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionAck")) {
-            const from = __xar_msg.from;
-            const count = __xar_msg.count;
-            if (al_equal(from, peer)) {
-              if ((count > 1n)) {
-                send(owner, SessionAck(from, al_wrap((count - 1n))));
-              }
-              return true;
-            }
-          }
-          if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
-            const from = __xar_msg.from;
-            const reason = __xar_msg.reason;
-            if (al_equal(from, peer)) {
-              send(owner, SessionPeerDown(from, reason));
-              return null;
-            }
-          }
-          if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-            const from = head(tail(__xar_msg));
-            const reason = head(tail(tail(__xar_msg)));
-            if (al_equal(from, peer)) {
-              sessionDrainAcks(peer);
-              send(owner, SessionPeerDown(from, reason));
-              return null;
-            }
-          }
-          return null;
         }
+        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+          const from = head(tail(__xar_msg));
+          const reason = head(tail(tail(__xar_msg)));
+          if (al_equal(from, peer)) {
+            sessionDrainAcks(peer);
+            send(owner, SessionPeerDown(from, reason));
+            return null;
+          }
+        }
+        return null;
       }
     }
   }
@@ -411,89 +443,47 @@ export namespace acr_session {
     const peer = sessionpeerRemote(endpoint);
     const peerId = sessionpeerRemoteId(endpoint);
     const cap = sessionpeerCapacity(endpoint);
+    const gate = sessionpeerGate(endpoint);
     if ((!(al_equal(self(), owner)))) {
       return makeSessionclosed(sym("not-owner"));
+    } else if ((!al_truthy(__acr_rt_pid_alive(gate)))) {
+      return makeSessionclosed(sym("closed"));
     } else {
-      const queued = (() => {
-        const __xar_msg = recvTimeout(0n); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionData")) {
-            const from = __xar_m.from;
-            const value = __xar_m.value;
-            if (al_equal(from, peer)) {
-              sessionReturnCredit(owner, peer, peerId, cap);
-              return makeSessionreply(value);
-            }
-          }
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Select")) {
-            const from = __xar_m.from;
-            if (al_equal(from, peer)) {
-              sessionReturnCredit(owner, peer, peerId, cap);
-              return makeSessionclosed(sym("protocol"));
-            }
-          }
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPeerDown")) {
-            const from = __xar_m.from;
-            const reason = __xar_m.reason;
-            if (al_equal(from, peer)) {
-              sessionDrainAcks(peer);
-              return makeSessionclosed(reason);
-            }
-          }
-          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-            const from = head(tail(__xar_m));
-            const reason = head(tail(tail(__xar_m)));
-            if (al_equal(from, peer)) {
-              sessionDrainAcks(peer);
-              return makeSessionclosed(reason);
-            }
-          }
-          return null;
+      const __xar_msg = recv(); // recv-match
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
+        const from = __xar_msg.from;
+        const value = __xar_msg.value;
+        if (al_equal(from, peer)) {
+          sessionReturnCredit(owner, peer, peerId, cap);
+          return makeSessionreply(value);
         }
-      })();
-      if ((!(queued === null))) {
-        return queued;
-      } else if ((!al_truthy(__acr_rt_pid_alive(peer)))) {
-        sessionDrainAcks(peer);
-        return makeSessionclosed(sym("closed"));
-      } else {
-        const __xar_msg = recv(); // recv-match
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
-          const from = __xar_msg.from;
-          const value = __xar_msg.value;
-          if (al_equal(from, peer)) {
-            sessionReturnCredit(owner, peer, peerId, cap);
-            return makeSessionreply(value);
-          }
-        }
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
-          const from = __xar_msg.from;
-          if (al_equal(from, peer)) {
-            sessionReturnCredit(owner, peer, peerId, cap);
-            return makeSessionclosed(sym("protocol"));
-          }
-        }
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
-          const from = __xar_msg.from;
-          const reason = __xar_msg.reason;
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            return makeSessionclosed(reason);
-          }
-        }
-        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-          const from = head(tail(__xar_msg));
-          const reason = head(tail(tail(__xar_msg)));
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            return makeSessionclosed(reason);
-          }
-        }
-        return null;
       }
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
+        const from = __xar_msg.from;
+        if (al_equal(from, peer)) {
+          sessionReturnCredit(owner, peer, peerId, cap);
+          return makeSessionclosed(sym("protocol"));
+        }
+      }
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
+        const from = __xar_msg.from;
+        const reason = __xar_msg.reason;
+        if (al_equal(from, peer)) {
+          sessionDrainAcks(peer);
+          sessionRetireGate(gate);
+          return makeSessionclosed(reason);
+        }
+      }
+      if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+        const from = head(tail(__xar_msg));
+        const reason = head(tail(tail(__xar_msg)));
+        if (al_equal(from, peer)) {
+          sessionDrainAcks(peer);
+          sessionRetireGate(gate);
+          return makeSessionclosed(reason);
+        }
+      }
+      return null;
     }
   }
 
@@ -515,175 +505,35 @@ export namespace acr_session {
     const peer = sessionpeerRemote(endpoint);
     const peerId = sessionpeerRemoteId(endpoint);
     const cap = sessionpeerCapacity(endpoint);
+    const gate = sessionpeerGate(endpoint);
     if ((!(al_equal(self(), owner)))) {
       return makeSessionclosed(sym("not-owner"));
-    } else {
-      const queued = (() => {
-        const __xar_msg = recvTimeout(0n); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Select")) {
-            const from = __xar_m.from;
-            const right = __xar_m.right;
-            if (al_equal(from, peer)) {
-              sessionReturnCredit(owner, peer, peerId, cap);
-              return makeOffer(right);
-            }
-          }
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionData")) {
-            const from = __xar_m.from;
-            if (al_equal(from, peer)) {
-              sessionReturnCredit(owner, peer, peerId, cap);
-              return makeSessionclosed(sym("protocol"));
-            }
-          }
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPeerDown")) {
-            const from = __xar_m.from;
-            const reason = __xar_m.reason;
-            if (al_equal(from, peer)) {
-              sessionDrainAcks(peer);
-              return makeSessionclosed(reason);
-            }
-          }
-          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-            const from = head(tail(__xar_m));
-            const reason = head(tail(tail(__xar_m)));
-            if (al_equal(from, peer)) {
-              sessionDrainAcks(peer);
-              return makeSessionclosed(reason);
-            }
-          }
-          return null;
-        }
-      })();
-      if ((!(queued === null))) {
-        return queued;
-      } else if ((!al_truthy(__acr_rt_pid_alive(peer)))) {
-        sessionDrainAcks(peer);
-        return makeSessionclosed(sym("closed"));
-      } else {
-        const __xar_msg = recv(); // recv-match
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
-          const from = __xar_msg.from;
-          const right = __xar_msg.right;
-          if (al_equal(from, peer)) {
-            sessionReturnCredit(owner, peer, peerId, cap);
-            return makeOffer(right);
-          }
-        }
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
-          const from = __xar_msg.from;
-          if (al_equal(from, peer)) {
-            sessionReturnCredit(owner, peer, peerId, cap);
-            return makeSessionclosed(sym("protocol"));
-          }
-        }
-        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
-          const from = __xar_msg.from;
-          const reason = __xar_msg.reason;
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            return makeSessionclosed(reason);
-          }
-        }
-        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
-          const from = head(tail(__xar_msg));
-          const reason = head(tail(tail(__xar_msg)));
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            return makeSessionclosed(reason);
-          }
-        }
-        return null;
-      }
-    }
-  }
-
-  /**
-   * Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
-   * SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
-   */
-  // local
-  /** @caps !actors */
-  function sessionJoinPeer<M>(peer: Pid<M>): boolean | SessionClosed {
-    const step = (() => {
-      const __xar_msg = recvTimeout(0n); // recv-match
-      if (__xar_msg === null) {
-        return sym("empty");
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPeerDown")) {
-          const from = __xar_m.from;
-          const reason = __xar_m.reason;
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            if (al_eq(reason, sym("normal"))) {
-              return true;
-            } else {
-              return makeSessionclosed(reason);
-            }
-          }
-        }
-        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-          const from = head(tail(__xar_m));
-          const reason = head(tail(tail(__xar_m)));
-          if (al_equal(from, peer)) {
-            sessionDrainAcks(peer);
-            if (al_eq(reason, sym("normal"))) {
-              return true;
-            } else {
-              return makeSessionclosed(reason);
-            }
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionAck")) {
-          const from = __xar_m.from;
-          if (al_equal(from, peer)) {
-            return sym("more");
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionPending")) {
-          const from = __xar_m.from;
-          if (al_equal(from, peer)) {
-            return sym("more");
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SessionData")) {
-          const from = __xar_m.from;
-          if (al_equal(from, peer)) {
-            return sym("more");
-          }
-        }
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "Select")) {
-          const from = __xar_m.from;
-          if (al_equal(from, peer)) {
-            return sym("more");
-          }
-        }
-        return null;
-      }
-    })();
-    if (al_eq(step, sym("more"))) {
-      return sessionJoinPeer(peer);
-    } else if ((!(al_eq(step, sym("empty"))))) {
-      return step;
-    } else if ((!al_truthy(__acr_rt_pid_alive(peer)))) {
-      sessionDrainAcks(peer);
+    } else if ((!al_truthy(__acr_rt_pid_alive(gate)))) {
       return makeSessionclosed(sym("closed"));
     } else {
       const __xar_msg = recv(); // recv-match
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
+        const from = __xar_msg.from;
+        const right = __xar_msg.right;
+        if (al_equal(from, peer)) {
+          sessionReturnCredit(owner, peer, peerId, cap);
+          return makeOffer(right);
+        }
+      }
+      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
+        const from = __xar_msg.from;
+        if (al_equal(from, peer)) {
+          sessionReturnCredit(owner, peer, peerId, cap);
+          return makeSessionclosed(sym("protocol"));
+        }
+      }
       if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
         const from = __xar_msg.from;
         const reason = __xar_msg.reason;
         if (al_equal(from, peer)) {
           sessionDrainAcks(peer);
-          if (al_eq(reason, sym("normal"))) {
-            return true;
-          } else {
-            return makeSessionclosed(reason);
-          }
+          sessionRetireGate(gate);
+          return makeSessionclosed(reason);
         }
       }
       if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
@@ -691,39 +541,73 @@ export namespace acr_session {
         const reason = head(tail(tail(__xar_msg)));
         if (al_equal(from, peer)) {
           sessionDrainAcks(peer);
-          if (al_eq(reason, sym("normal"))) {
-            return true;
-          } else {
-            return makeSessionclosed(reason);
-          }
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionAck")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, peer)) {
-          return sessionJoinPeer(peer);
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPending")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, peer)) {
-          return sessionJoinPeer(peer);
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, peer)) {
-          return sessionJoinPeer(peer);
-        }
-      }
-      if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
-        const from = __xar_msg.from;
-        if (al_equal(from, peer)) {
-          return sessionJoinPeer(peer);
+          sessionRetireGate(gate);
+          return makeSessionclosed(reason);
         }
       }
       return null;
     }
+  }
+
+  /**
+   * Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
+   * then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
+   */
+  // local
+  /** @caps !actors */
+  function sessionJoinPeer<M>(peer: Pid<M>, gate: Pid<string>): boolean | SessionClosed {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPeerDown")) {
+      const from = __xar_msg.from;
+      const reason = __xar_msg.reason;
+      if (al_equal(from, peer)) {
+        sessionDrainAcks(peer);
+        sessionRetireGate(gate);
+        if (al_eq(reason, sym("normal"))) {
+          return true;
+        } else {
+          return makeSessionclosed(reason);
+        }
+      }
+    }
+    if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+      const from = head(tail(__xar_msg));
+      const reason = head(tail(tail(__xar_msg)));
+      if (al_equal(from, peer)) {
+        sessionDrainAcks(peer);
+        sessionRetireGate(gate);
+        if (al_eq(reason, sym("normal"))) {
+          return true;
+        } else {
+          return makeSessionclosed(reason);
+        }
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionAck")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, peer)) {
+        return sessionJoinPeer(peer, gate);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionPending")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, peer)) {
+        return sessionJoinPeer(peer, gate);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "SessionData")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, peer)) {
+        return sessionJoinPeer(peer, gate);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "Select")) {
+      const from = __xar_msg.from;
+      if (al_equal(from, peer)) {
+        return sessionJoinPeer(peer, gate);
+      }
+    }
+    return null;
   }
 
   /**
@@ -733,10 +617,13 @@ export namespace acr_session {
   /** @caps !actors */
   export function sessionClose<A, B>(endpoint: SessionPeer<A, B>): boolean | SessionClosed {
     const peer = sessionpeerRemote(endpoint);
+    const gate = sessionpeerGate(endpoint);
     if ((!(al_equal(self(), sessionpeerLocal(endpoint))))) {
       return makeSessionclosed(sym("not-owner"));
+    } else if ((!al_truthy(__acr_rt_pid_alive(gate)))) {
+      return makeSessionclosed(sym("closed"));
     } else {
-      return sessionJoinPeer(peer);
+      return sessionJoinPeer(peer, gate);
     }
   }
 

@@ -81,6 +81,13 @@
                  (fx= (wh/whconfig-head-dim c3) 64) (fx= (wh/whconfig-vocab-pad c3) 51872)))
     (check! "A2: parse config.json" (and (eq (car pr) 'ok) (fx= (wh/whconfig-vocab (cdr pr)) 51866)))
     (check! "A3: reject malformed config.json" (eq (car (wh/wh-parse-config-json "[]")) 'err))
+    (check! "A4: reject zero/negative Whisper config dims"
+            (and (eq (car (wh/wh-parse-config-json "{\"encoder_ffn_dim\":0}")) 'err)
+                 (eq (car (wh/wh-parse-config-json "{\"num_mel_bins\":-8}")) 'err)
+                 (eq (car (wh/wh-parse-config-json "{\"max_source_positions\":0}")) 'err)
+                 (eq (car (wh/wh-parse-config-json "{\"max_target_positions\":-1}")) 'err)
+                 (eq (car (wh/wh-parse-config-json "{\"vocab_size\":0}")) 'err)
+                 (eq (car (wh/wh-parse-config-json "{\"vocab_size\":999999999999999999999}")) 'err)))
     t))
 
 ;; Compares two integer lists for exact equality.

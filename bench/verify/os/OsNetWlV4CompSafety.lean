@@ -77,7 +77,7 @@ private theorem w3839 : aFxWrap 3839 = 3839 := rfl
 private theorem w65535 : aFxWrap 65535 = 65535 := rfl
 private theorem w262144 : aFxWrap 262144 = 262144 := rfl
 private theorem w1048576 : aFxWrap 1048576 = 1048576 := rfl
-private theorem w48365600 : aFxWrap 48365600 = 48365600 := rfl
+private theorem w266534903 : aFxWrap 266534903 = 266534903 := rfl
 private theorem w268435455 : aFxWrap 268435455 = 268435455 := rfl
 private theorem w4294967295 : aFxWrap 4294967295 = 4294967295 := rfl
 private theorem w4503599627370495 : aFxWrap 4503599627370495 = 4503599627370495 := rfl
@@ -87,7 +87,7 @@ private theorem broker_held_ok_elim
     (hok : os_whole_wl_v4_access_broker_held_ok_p_typed hv req = true) :
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv req) = req /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_broker_held_ok_p_typed at hok
   unfold os_whole_access_os_wc_held_v3_valid_p_typed at hok
   unfold os_whole_wl_v4_access_wc_wl4_broker_forbid_typed at hok
@@ -142,8 +142,8 @@ theorem WL4_COMP_R1_ble_slot_sound
     dom = 45 /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 1048576) = 1048576 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 /\
-    1 <= tier /\ tier <= 9 /\ rf = 0 /\ qu = 0 /\
+    aFxWrap (aFxAndInt hv 266534903) = 0 /\
+    (tier = 5 \/ tier = 8 \/ tier = 9) /\ tier <= 9 /\ rf = 0 /\ qu = 0 /\
     1 <= mc /\ mc <= 4 /\ 0 <= si /\ si < mc /\ 0 <= hh /\ hh <= 3839 /\
     (mc > 1 -> qner = 1 /\ (tier = 5 \/ tier = 8 \/ tier = 9)) /\
     (si ≠ 0 -> h0 ≠ hh) /\ (si ≠ 1 -> h1 ≠ hh) /\
@@ -153,8 +153,9 @@ theorem WL4_COMP_R1_ble_slot_sound
   simp only [dite_const_false_eq_true] at hok
   simp only [W hdom, W htier, W hrf, W hqu, W hmc,
              os_net_wl_abi_dom_bled_typed, os_whole_access_wc_held_wl_ble_att_typed,
-             w0, w1, w45] at hok
-  rcases hok with ⟨hdomEq, hbr, htierGe, hrf0, hqu0, hpol, hslot⟩
+             w0, w1, w5, w8, w9, w45, Bool.or_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨hdomEq, hbr, htierBle, hrf0, hqu0, hpol, hslot⟩
+  have htier589 : tier = 5 \/ tier = 8 \/ tier = 9 := by omega
   have hbr' := broker_held_ok_elim hhv (by unfold inFix61; omega) hbr
   unfold os_net_wl_v4_access_os_wl_v4_ble_slot_ok_typed at hslot
   simp only [W hmc, W hsi, W hhh, W hh0, W hh1, W hh2, W hh3, W hqner, W hqh, W hrf, W hqu,
@@ -163,20 +164,14 @@ theorem WL4_COMP_R1_ble_slot_sound
              decide_eq_false_iff_not] at hslot
   by_cases hgt : mc > 1
   · simp only [W hmc, w1, hgt, ↓reduceDIte] at hpol
-    have ht589 := policy_v2_v4_tier_elim htier (by unfold inFix61; omega) (by unfold inFix61; omega)
-                    (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)
-                    (Or.inl rfl) hpol
     exact ⟨hdomEq, hbr'.1, hbr'.2.1, hbr'.2.2.1, hbr'.2.2.2,
-           by omega, by omega, hrf0, hqu0,
+           htier589, by omega, hrf0, hqu0,
            by omega, by omega, by omega, by omega, by omega, by omega,
-           fun _ => ⟨by omega, ht589⟩,
+           fun _ => ⟨by omega, htier589⟩,
            by omega, by omega, by omega, by omega, by omega⟩
   · simp only [W hmc, w1, hgt, ↓reduceDIte] at hpol
-    unfold os_net_wl_v4_access_os_wl_v4_policy_v2_ok_typed at hpol
-    simp only [W htier, w0, w1, w2, w5, w7, w8, w9,
-               Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hpol
     exact ⟨hdomEq, hbr'.1, hbr'.2.1, hbr'.2.2.1, hbr'.2.2.2,
-           by omega, by omega, hrf0, hqu0,
+           htier589, by omega, hrf0, hqu0,
            by omega, by omega, by omega, by omega, by omega, by omega,
            fun h => False.elim (hgt h),
            by omega, by omega, by omega, by omega, by omega⟩
@@ -275,7 +270,7 @@ theorem WL4_COMP_R2_ble_bond_sound
     rf = 0 /\ qu = 0 /\ sc = 1 /\ mitm = 1 /\ ks = 16 /\ hciks = 16 /\ eo = 1 /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 1048576) = 1048576 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_ble_bond_ok_typed at hok
   dsimp only at hok
   simp only [dite_const_false_eq_true] at hok
@@ -448,7 +443,7 @@ theorem WL4_COMP_R3_ble_revoke_sound
     rok = 1 /\ dcom = 1 /\ eadv = 1 /\ cw = 1 /\ sref = 1 /\ ooc = 1 /\ rqc = 1 /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 1048576) = 1048576 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_ble_revoke_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
   simp only [W hdom, W hck,
@@ -516,7 +511,7 @@ theorem WL4_COMP_R4_ft_roam_sound
     kb = 16 /\ knz = 1 /\ ai = 0 /\ rsc = 1 /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 262144) = 262144 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_ft_roam_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
   simp only [W hdom, W hrf, W hqu,
@@ -587,7 +582,7 @@ theorem WL4_COMP_R5_failover_sound
     (ub = 1 -> afu = 1 /\ ez = 3 /\ 1 <= tm /\ tm <= 2 /\ teb = 1 /\ rc = 0 /\ din = 0) /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 262144) = 262144 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_failover_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
   simp only [W hdom, W hrf, W hqu,
@@ -650,7 +645,7 @@ theorem WL4_COMP_R6_owe_v4_sound
     ez = 3 /\ 1 <= tm /\ tm <= 2 /\ teb = 1 /\ rc = 0 /\ din = 0 /\
     0 <= hv /\ hv <= 268435455 /\
     aFxWrap (aFxAndInt hv 262144) = 262144 /\
-    aFxWrap (aFxAndInt hv 48365600) = 0 := by
+    aFxWrap (aFxAndInt hv 266534903) = 0 := by
   unfold os_whole_wl_v4_access_os_wc_wl4_owe_v4_ok_typed at hok
   simp only [dite_const_false_eq_true] at hok
   simp only [W hdom, W hrf, W hqu,

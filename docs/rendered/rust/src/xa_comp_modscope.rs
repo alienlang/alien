@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 95 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 17 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -1417,5 +1418,1664 @@ pub fn xa_mod_chk_priv_uniq(args: Val, rem: Val, privmap: Val, ownmod: Val, chk_
     };
     let next = (if (pairp(args) && pairp(tail(args))) { cons(nth(1, args), rem) } else { rem });
     xa_mod_chk_priv_loop_ex(next, privmap, ownmod, chk_types_p)
+}
+
+/// True when `insts[i..n-1]` contains only `h.const` instructions.
+// local
+fn xa_obj_fs_only_const_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if ((xa_air_inst_op(al_vec_ref(insts, i))).to_string() == "h.const") {
+        xa_obj_fs_only_const_p(insts, al_wrap((i + 1)), n)
+    } else {
+        None
+    }
+}
+
+/// True when `fn` (optional module init top-fn) is trivial: 1 block with only `h.const` and `ret`.
+// local
+fn xa_obj_fs_fn_trivial_p(fn_: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    if (!(blks.len() == 1)) {
+        None
+    } else {
+        let b0 = blks[0];
+        let tm = xa_air_blk_term(b0);
+        let insts = xa_air_blk_insts(b0);
+        if (!tm.is_none()) {
+            if (xa_air_term_op(tm).to_string() == "ret") {
+                xa_obj_fs_only_const_p(insts, 0, insts.len())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Find AIR-L function by name in `fns`, or nil.
+// local
+fn xa_obj_fs_find_fn(fns: Val, nm: Val) -> Val {
+    if fns.is_none() {
+        None
+    } else if (xa_air_fn_name(head(fns)).to_string() == nm) {
+        head(fns)
+    } else {
+        xa_obj_fs_find_fn(tail(fns), nm)
+    }
+}
+
+/// Fail-closed pre-check for `--freestanding` native `--lib --out-obj`.
+// local
+fn xa_obj_fs_validate(lmod: Val, cmod0: Val, top_fn: Val, exps: Val, exts: Val, cbs: Val) -> Val {
+    let tf = (if stringp(top_fn) { xa_obj_fs_find_fn(xa_air_mod_funcs(lmod), top_fn) } else { None });
+    if exps.is_none() {
+        panic!("{}", "--freestanding requires at least one export-c declaration");
+    } else if pairp(exts) {
+        panic!("{}", "--freestanding forbids extern-c host imports");
+    } else if pairp(cbs) {
+        panic!("{}", "--freestanding forbids callback trampolines");
+    } else if pairp(xa_cmod_xcmglobord(cmod0)) {
+        panic!("{}", "--freestanding forbids mutable/global runtime state");
+    } else if ((!tf.is_none()) && (!al_truthy(&(xa_obj_fs_fn_trivial_p(tf))))) {
+        panic!("{}", "--freestanding forbids non-trivial top-level module initialization");
+    } else {
+        true
+    }
+}
+
+/// Shared static data IR (`8 B` single atomic guard word + `rt_val_t` + 3 NUL-terminated error strings).
+// local
+fn xa_obj_fs_data_x64() -> Val {
+    vec![
+        vec![50],
+        vec![0, "rt_lib_fs_guard"],
+        vec![46, 1],
+        vec![0, "rt_val_t"],
+        vec![46, 11],
+        vec![0, "rt_fs_msg_uninit"],
+        vec![48, "alien: library not initialized"],
+        vec![49, 1],
+        vec![50],
+        vec![0, "rt_fs_msg_ovf"],
+        vec![48, "alien: integer argument out of fixnum range"],
+        vec![49, 1],
+        vec![50],
+        vec![0, "rt_fs_msg_shut"],
+        vec![48, "alien: library already shut down"],
+        vec![49, 1],
+        vec![50]
+    ]
+}
+
+/// Emit x86-64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.
+// local
+fn xa_obj_fs_x64_ret_err(ret_ty: Val, on_err: Val, acc: Val) -> Val {
+    let v = (if numberp(on_err) { on_err } else { 0 });
+    if (ret_ty == "void") {
+        cons(vec![21], acc)
+    } else if ((ret_ty == "f64") || (ret_ty == "f32")) {
+        cons(vec![21], cons(vec![85, 0, 0], acc))
+    } else if (v == 0) {
+        cons(vec![21], cons(vec![27, 0, 0], acc))
+    } else {
+        cons(vec![21], cons(vec![4, 0, v], acc))
+    }
+}
+
+/// Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// local
+fn xa_obj_fs_x64_lifecycle(lib_pfx: Val) -> Val {
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
+    vec![
+        vec![0, concat(pfx, "alien_abi_version")],
+        vec![4, 0, 1],
+        vec![21],
+        vec![0, concat(pfx, "alien_lib_thread_detach")],
+        vec![27, 0, 0],
+        vec![21],
+        vec![0, concat(pfx, "alien_last_error")],
+        vec![16, 11, "rt_lib_fs_guard"],
+        vec![10, 11, 2],
+        vec![5, "e", ".Lfs_le_ovf"],
+        vec![10, 11, 5],
+        vec![5, "e", ".Lfs_le_shut"],
+        vec![10, 11, 4],
+        vec![5, "e", ".Lfs_le_un"],
+        vec![10, 11, 6],
+        vec![5, "e", ".Lfs_le_un"],
+        vec![27, 0, 0],
+        vec![21],
+        vec![0, ".Lfs_le_ovf"],
+        vec![15, 0, "rt_fs_msg_ovf"],
+        vec![21],
+        vec![0, ".Lfs_le_shut"],
+        vec![15, 0, "rt_fs_msg_shut"],
+        vec![21],
+        vec![0, ".Lfs_le_un"],
+        vec![15, 0, "rt_fs_msg_uninit"],
+        vec![21],
+        vec![0, concat(pfx, "alien_lib_shutdown")],
+        vec![15, 10, "rt_lib_fs_guard"],
+        vec![4, 11, 3],
+        vec![73, 10, 0, 11],
+        vec![27, 0, 0],
+        vec![21],
+        vec![0, concat(pfx, "alien_lib_init")],
+        vec![15, 10, "rt_lib_fs_guard"],
+        vec![0, ".Lfs_init_lp"],
+        vec![2, 0, 10, 0],
+        vec![10, 0, 1],
+        vec![5, "e", ".Lfs_init_go"],
+        vec![10, 0, 4],
+        vec![5, "e", ".Lfs_init_go"],
+        vec![10, 0, 0],
+        vec![5, "e", ".Lfs_init_ok"],
+        vec![10, 0, 2],
+        vec![5, "e", ".Lfs_init_ok"],
+        vec![4, 11, 5],
+        vec![74, 10, 0, 11],
+        vec![5, "ne", ".Lfs_init_lp"],
+        vec![4, 0, -1],
+        vec![21],
+        vec![0, ".Lfs_init_go"],
+        vec![27, 11, 11],
+        vec![74, 10, 0, 11],
+        vec![5, "ne", ".Lfs_init_lp"],
+        vec![0, ".Lfs_init_ok"],
+        vec![27, 0, 0],
+        vec![21]
+    ]
+}
+
+/// True when export param list `ps` has at least one 64-bit integer param whose range check sets ZF on `%r11`.
+// local
+fn xa_obj_fs_x64_has_chk64_p(ps: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if al_truthy(&({
+        let fty = xa_be_x64_param_fty(head(ps));
+        ((fty == "i64") || ((fty == "int") || ((fty == "u64") || (fty == "c-ptr"))))
+    })) {
+        true
+    } else {
+        xa_obj_fs_x64_has_chk64_p(tail(ps))
+    }
+}
+
+/// Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
+// local
+fn xa_obj_fs_air_insts_callees(insts: Val, i: Val, n: Val, fn_lbl_map: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(true, acc)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let args = xa_air_inst_args(ins);
+        if ((op == "call") || (op == "call.u")) {
+            let cnm = xa_air_v_callee_name(args);
+            let clbl = (if stringp(cnm) { xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) } else { None });
+            if stringp(clbl) {
+                xa_obj_fs_air_insts_callees(insts, al_wrap((i + 1)), n, fn_lbl_map, cons(cons(clbl, None), acc))
+            } else {
+                cons(None, None)
+            }
+        } else if (!al_truthy(&(xa_be_x64_leaf_air_op_ok_p(op)))) {
+            cons(None, None)
+        } else if ((op == "h.const") &&
+            al_truthy(&({
+                let a0 = (if pairp(args) { head(args) } else { None });
+                (!(pairp(a0) &&
+                    (al_eq(head(a0), sym("imm-i")) ||
+                        al_eq(head(a0), sym("imm-nil")) ||
+                        al_eq(head(a0), sym("imm-t")))))
+            }))) {
+            cons(None, None)
+        } else {
+            xa_obj_fs_air_insts_callees(insts, al_wrap((i + 1)), n, fn_lbl_map, acc)
+        }
+    }
+}
+
+/// Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` along tailcall edges.
+// local
+fn xa_obj_fs_air_blks_callees(blks: Val, b: Val, nb: Val, fn_lbl_map: Val, vt: Val, req_fix: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        cons(true, acc)
+    } else {
+        let blk = al_vec_ref(blks, b);
+        let insts = xa_air_blk_insts(blk);
+        let ir = xa_obj_fs_air_insts_callees(insts, 0, insts.len(), fn_lbl_map, acc);
+        let tm = xa_air_blk_term(blk);
+        let top0 = (if tm.is_none() { "" } else { xa_air_term_op(tm) });
+        let top = (if stringp(top0) { top0 } else { top0.to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        if head(ir).is_none() {
+            cons(None, None)
+        } else {
+            if ((top == "ret") && pairp(targs) && tail(targs).is_none()) {
+                let rv = head(targs);
+                let rv_ok = if req_fix.is_none() {
+                    true
+                } else {
+                    al_or(
+                        if al_eq(xa_air_v_op_tag(rv), sym("imm-i")) {
+                            xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv))
+                        } else {
+                            None
+                        },
+                        || if al_eq(xa_air_v_op_tag(rv), sym("var")) {
+                            xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix")
+                        } else {
+                            None
+                        }
+                    )
+                };
+                if al_truthy(&(rv_ok)) {
+                    xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
+                } else {
+                    cons(None, None)
+                }
+            } else if ((top == "jump") || (top == "br")) {
+                xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
+            } else if ((top == "tailcall") || (top == "tailcall.u")) {
+                let cnm = xa_air_v_callee_name(targs);
+                let clbl = (if stringp(cnm) { xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) } else { None });
+                if stringp(clbl) {
+                    xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, cons(cons(clbl, req_fix), tail(ir)))
+                } else {
+                    cons(None, None)
+                }
+            } else {
+                cons(None, None)
+            }
+        }
+    }
+}
+
+/// Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
+// local
+fn xa_obj_fs_air_closure(todo: Val, idx: Val, fn_lbl_map: Val, vis: Val) -> Val {
+    if todo.is_none() {
+        vis
+    } else {
+        let item = head(todo);
+        let lbl = head(item);
+        let rfx = tail(item);
+        let prev = vis.get(lbl);
+        if (al_eq(prev, sym("fix")) || ((!prev.is_none()) && rfx.is_none())) {
+            xa_obj_fs_air_closure(tail(todo), idx, fn_lbl_map, vis)
+        } else {
+            let hit = idx.get(lbl);
+            if (hit.is_none() || (!(xa_list_len(xa_air_fn_rets(head(hit))) == 1))) {
+                None
+            } else {
+                let fn_ = head(hit);
+                let blks = xa_air_fn_blocks(fn_);
+                let r = xa_obj_fs_air_blks_callees(blks, 0, blks.len(), fn_lbl_map, xa_air_fn_valtbl(fn_), rfx, None);
+                if head(r).is_none() {
+                    None
+                } else {
+                    xa_obj_fs_air_closure(xa_append_fast(tail(r), tail(todo)), idx, fn_lbl_map, map_put(vis, lbl, (if al_truthy(&(rfx)) { sym("fix") } else { true })))
+                }
+            }
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_merge_keys(ks: Val, dst: Val) -> Val {
+    if ks.is_none() {
+        dst
+    } else {
+        xa_obj_fs_merge_keys(tail(ks), map_put(dst, head(ks), true))
+    }
+}
+
+// local
+fn xa_obj_fs_call_sig_ok_p(params: Val, ret_ty: Val) -> Val {
+    if al_truthy(&(xa_be_x64_leaf_sig_ok_td_p(params, ret_ty, None, 0, 0))) {
+        (
+            (!al_truthy(&(xa_be_leaf_has_f64_p(params)))) &&
+            ((ret_ty == "i64") || ((ret_ty == "int") || ((ret_ty == "bool") || (ret_ty == "void"))))
+        )
+    } else {
+        None
+    }
+}
+
+/// Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+// local
+fn xa_obj_fs_x64_op_ok_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == 0 || __xar_case_k == 1 || __xar_case_k == 2 || __xar_case_k == 3 || __xar_case_k == 4 || __xar_case_k == 5 || __xar_case_k == 6 || __xar_case_k == 7 || __xar_case_k == 8 || __xar_case_k == 9 || __xar_case_k == 10 || __xar_case_k == 11 || __xar_case_k == 12 || __xar_case_k == 13 || __xar_case_k == 14 || __xar_case_k == 15 || __xar_case_k == 16 || __xar_case_k == 17 || __xar_case_k == 18 || __xar_case_k == 19 || __xar_case_k == 20 || __xar_case_k == 21 || __xar_case_k == 22 || __xar_case_k == 23 || __xar_case_k == 24 || __xar_case_k == 25 || __xar_case_k == 26 || __xar_case_k == 27 || __xar_case_k == 28 || __xar_case_k == 29 || __xar_case_k == 30 || __xar_case_k == 31 || __xar_case_k == 32 || __xar_case_k == 33 || __xar_case_k == 34 || __xar_case_k == 35 || __xar_case_k == 36 || __xar_case_k == 37 || __xar_case_k == 38 || __xar_case_k == 39 || __xar_case_k == 40 || __xar_case_k == 42 || __xar_case_k == 44 || __xar_case_k == 51 || __xar_case_k == 52 || __xar_case_k == 56 || __xar_case_k == 57 || __xar_case_k == 58 || __xar_case_k == 61 || __xar_case_k == 62 || __xar_case_k == 63 || __xar_case_k == 64 || __xar_case_k == 65 || __xar_case_k == 66 || __xar_case_k == 67 || __xar_case_k == 69 || __xar_case_k == 76 || __xar_case_k == 77 || __xar_case_k == 78 || __xar_case_k == 140 || __xar_case_k == 141 || __xar_case_k == 142 || __xar_case_k == 143 || __xar_case_k == 144 || __xar_case_k == 145 || __xar_case_k == 146 || __xar_case_k == 147 || __xar_case_k == 148 || __xar_case_k == 149 || __xar_case_k == 163 || __xar_case_k == 183 || __xar_case_k == 190 || __xar_case_k == 191 || __xar_case_k == 207 || __xar_case_k == 220 {
+        true
+    } else if __xar_case_k == sym("otherwise") {
+        None
+    } else {
+        unreachable!("non-exhaustive case")
+    }
+}
+
+// local
+fn xa_obj_fs_x64_csave_p(r: Val) -> Val {
+    (numberp(r) && ((r == 3) || ((r == 5) || ((r >= 12) && (r <= 15)))))
+}
+
+// local
+fn xa_obj_fs_x64_local_defs(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        xa_obj_fs_x64_local_defs(tail(xs), (if (pairp(ins) && (head(ins) == 0)) { map_put(m, nth(1, ins), true) } else { m }))
+    }
+}
+
+/// Split control-transfer vs data targets on x86-64 (prevents jumping to `rt_val_t` or loading code labels).
+// local
+fn xa_obj_fs_x64_ctl_target(ins: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { -1 });
+    if ((op == 5) || (op == 6)) {
+        nth(2, ins)
+    } else if ((op == 7) || (op == 8) || (op == 9)) {
+        nth(1, ins)
+    } else {
+        None
+    }
+}
+
+// local
+fn xa_obj_fs_x64_data_target(ins: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { -1 });
+    if ((op == 15) || (op == 16)) {
+        nth(2, ins)
+    } else if (op == 17) {
+        nth(1, ins)
+    } else {
+        None
+    }
+}
+
+// local
+fn xa_obj_fs_x64_dst_reg(ins: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { -1 });
+    if ((op == 1) ||
+        (op == 2) ||
+        (op == 4) ||
+        (op == 11) ||
+        (op == 12) ||
+        (op == 14) ||
+        (op == 15) ||
+        (op == 16) ||
+        (op == 23) ||
+        (op == 24) ||
+        (op == 25) ||
+        (op == 26) ||
+        (op == 27) ||
+        (op == 29) ||
+        (op == 30) ||
+        (op == 31) ||
+        (op == 32) ||
+        (op == 33) ||
+        (op == 34) ||
+        (op == 35) ||
+        (op == 36) ||
+        (op == 37) ||
+        (op == 38) ||
+        (op == 40) ||
+        (op == 42) ||
+        (op == 44) ||
+        (op == 56) ||
+        (op == 57) ||
+        (op == 58) ||
+        (op == 61) ||
+        (op == 62) ||
+        (op == 63) ||
+        (op == 64) ||
+        (op == 67) ||
+        (op == 69) ||
+        (op == 77) ||
+        (op == 78) ||
+        (op == 141) ||
+        (op == 143) ||
+        (op == 148) ||
+        (op == 149) ||
+        (op == 163) ||
+        (op == 183) ||
+        (op == 207) ||
+        (op == 220)) {
+        nth(1, ins)
+    } else if ((op == 76) || (op == 140) || (op == 145)) {
+        nth(2, ins)
+    } else {
+        -1
+    }
+}
+
+/// Parse contiguous x86-64 canonical prologue starting at `(18 5) (1 5 4)` with NO interior labels.
+/// Records exact `[rbp + off]` save slot per callee-saved register; forbids any `push` after `sub rsp, N`
+/// and requires every prologue store strictly below saved `rbp` (`off <= -8`) and disjoint from prior slots.
+// local
+fn xa_obj_fs_x64_parse_prol_saves(xs: Val, slot_m: Val, s_offs: Val, push_off: Val, sub_seen: Val) -> Val {
+    if xs.is_none() {
+        vec![slot_m, s_offs, None]
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if ((!al_truthy(&(sub_seen))) &&
+            (op == 20) &&
+            (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(push_off, s_offs)))))) {
+            xa_obj_fs_x64_parse_prol_saves(tail(xs), slot_m, cons(push_off, s_offs), al_wrap((push_off - 8)), None)
+        } else if ((!al_truthy(&(sub_seen))) &&
+            (op == 18) &&
+            (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(push_off, s_offs)))))) {
+            xa_obj_fs_x64_parse_prol_saves(tail(xs), map_put(slot_m, nth(1, ins), push_off), cons(push_off, s_offs), al_wrap((push_off - 8)), None)
+        } else if ((op == 12) && (nth(1, ins) == 4)) {
+            xa_obj_fs_x64_parse_prol_saves(tail(xs), slot_m, s_offs, push_off, true)
+        } else if ((op == 3) &&
+            (nth(1, ins) == 5) &&
+            al_truthy(&(xa_obj_fs_x64_csave_p(nth(3, ins)))) &&
+            numberp(nth(2, ins)) &&
+            (nth(2, ins) <= -8) &&
+            (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(nth(2, ins), s_offs)))))) {
+            xa_obj_fs_x64_parse_prol_saves(tail(xs), map_put(slot_m, nth(3, ins), nth(2, ins)), cons(nth(2, ins), s_offs), push_off, sub_seen)
+        } else {
+            vec![slot_m, s_offs, xs]
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_x64_parse_prol(fr: Val) -> Val {
+    if (pairp(fr) && pairp(tail(fr)) && (head(fr) == vec![18, 5]) && (nth(1, fr) == vec![1, 5, 4])) {
+        xa_obj_fs_x64_parse_prol_saves(tail(tail(fr)), HashMap::new(), None, -8, None)
+    } else {
+        None
+    }
+}
+
+/// Walk backwards from epilogue teardown; first-seen (last-before-ret) load per register is its final architectural value.
+// local
+fn xa_obj_fs_x64_collect_restores(rev_prev: Val, m: Val) -> Val {
+    if rev_prev.is_none() {
+        m
+    } else {
+        let ins = head(rev_prev);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if ((op == 2) && (nth(2, ins) == 5) && al_truthy(&(xa_obj_fs_x64_csave_p(nth(1, ins))))) {
+            let r = nth(1, ins);
+            xa_obj_fs_x64_collect_restores(tail(rev_prev), (if m.contains_key(r) { m } else { map_put(m, r, nth(3, ins)) }))
+        } else {
+            m
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_slots_match_p(ks: Val, slot_m: Val, rest_m: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if (rest_m.get(head(ks)) == slot_m.get(head(ks))) {
+        xa_obj_fs_slots_match_p(tail(ks), slot_m, rest_m)
+    } else {
+        None
+    }
+}
+
+/// Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
+// local
+fn xa_obj_fs_off_hits_slot_p(off: Val, offs: Val) -> Val {
+    if offs.is_none() {
+        None
+    } else if ((off < al_wrap((head(offs) + 8))) && (al_wrap((off + 8)) > head(offs))) {
+        true
+    } else {
+        xa_obj_fs_off_hits_slot_p(off, tail(offs))
+    }
+}
+
+/// Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
+/// so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
+// local
+fn xa_obj_fs_trim_block(xs: Val, is_a64: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        let term_p = if al_truthy(&(is_a64)) {
+            (al_eq(op, sym("ret")) || al_eq(op, sym("b")))
+        } else {
+            (numberp(op) && ((op == 21) || ((op == 7) || (op == 8))))
+        };
+        if al_truthy(&(term_p)) {
+            reverse(cons(ins, acc))
+        } else {
+            xa_obj_fs_trim_block(tail(xs), is_a64, cons(ins, acc))
+        }
+    }
+}
+
+/// Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
+// local
+fn xa_obj_fs_keep_seen_blks(blks: Val, seen: Val, is_a64: Val, acc: Val) -> Val {
+    if blks.is_none() {
+        xa_obj_flatten_irs_rev(reverse(acc), None)
+    } else {
+        let b = head(blks);
+        let lbl = head(b);
+        if seen.contains_key(lbl) {
+            let hdr = (if al_truthy(&(is_a64)) { vec![sym("lbl"), lbl] } else { vec![0, lbl] });
+            xa_obj_fs_keep_seen_blks(tail(blks), seen, is_a64, cons(cons(hdr, xa_obj_fs_trim_block(tail(b), is_a64, None)), acc))
+        } else {
+            xa_obj_fs_keep_seen_blks(tail(blks), seen, is_a64, acc)
+        }
+    }
+}
+
+/// 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
+/// Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
+/// framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
+// local
+fn xa_obj_fs_x64_blk_step(xs: Val, st: Val, slot_m: Val, s_offs: Val, code_ok: Val, need: Val, prev: Val, succs: Val) -> Val {
+    if xs.is_none() {
+        vec![true, st, slot_m, s_offs, succs]
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        if (al_eq(st, sym("pre")) && (ins == vec![18, 5])) {
+            let pr = xa_obj_fs_x64_parse_prol(xs);
+            if pr.is_none() {
+                vec![None, "non-canonical x86-64 prologue"]
+            } else {
+                xa_obj_fs_x64_blk_step(nth(2, pr), sym("framed"), nth(0, pr), nth(1, pr), code_ok, need, None, succs)
+            }
+        } else {
+            let ctl = xa_obj_fs_x64_ctl_target(ins);
+            let dat = xa_obj_fs_x64_data_target(ins);
+            let dst = xa_obj_fs_x64_dst_reg(ins);
+            let is_jcc = ((op == 5) || (op == 6));
+            let is_jmp = ((op == 7) || (op == 8));
+            let is_call = (op == 9);
+            let is_tail = (if al_truthy(&(is_jmp)) { (stringp(ctl) && need.contains_key(ctl)) } else { None });
+            let is_exit = (if (op == 21) { true } else { is_tail });
+            let is_store = ((op == 3) || ((op == 39) || ((op == 142) || (op == 144))));
+            let bad_store = if al_truthy(&(is_store)) {
+                if (!(al_eq(st, sym("framed")))) {
+                    true
+                } else {
+                    if (!(nth(1, ins) == 5)) {
+                        true
+                    } else {
+                        if (!(numberp(nth(2, ins)))) {
+                            true
+                        } else {
+                            (if (nth(2, ins) > -8) { true } else { xa_obj_fs_off_hits_slot_p(nth(2, ins), s_offs) })
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let is_epil_pop = if al_eq(st, sym("framed")) {
+                if (ins == vec![19, 5]) {
+                    if pairp(tail(xs)) {
+                        {
+                            let nx = head(tail(xs));
+                            let nop = (if pairp(nx) { head(nx) } else { -1 });
+                            (
+                                (nop == 21) ||
+                                (((nop == 7) || (nop == 8)) && (stringp(nth(1, nx)) && need.contains_key(nth(1, nx))))
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let epil_ok = if ((!(al_eq(st, sym("framed")))) || (!al_truthy(&(is_exit)))) {
+                true
+            } else {
+                if pairp(prev) {
+                    if pairp(tail(prev)) {
+                        if (head(prev) == vec![19, 5]) {
+                            if (nth(1, prev) == vec![1, 4, 5]) {
+                                xa_obj_fs_slots_match_p(map_keys(slot_m), slot_m, xa_obj_fs_x64_collect_restores(tail(tail(prev)), HashMap::new()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let err = (if (!al_truthy(&(xa_obj_fs_x64_op_ok_p(op)))) { concat("disallowed opcode ", op.to_string()) } else { (if (al_truthy(&(is_call)) && ((!stringp(ctl)) || (!need.contains_key(ctl)))) { "call target outside audited helpers" } else { (if ((!al_truthy(&(is_call))) && stringp(ctl) && (!code_ok.contains_key(ctl))) { concat("disallowed ctl target ", ctl) } else { (if (stringp(dat) && (!((op == 16) && (dat == "rt_val_t")))) { concat("disallowed data target ", dat) } else { (if (al_eq(st, sym("pre")) && ((op == 18) || (op == 19) || (op == 20) || al_truthy(&(is_call)))) { "stack/call before prologue" } else { (if (al_eq(st, sym("pre")) && al_truthy(&(xa_obj_fs_x64_csave_p(dst)))) { concat("pre-frame csave write ", dst.to_string()) } else { (if (al_eq(st, sym("framed")) &&
+                ((op == 18) || (op == 20) || ((op == 19) && (!al_truthy(&(is_epil_pop)))))) { "unbalanced push/pop" } else { (if (al_eq(st, sym("framed")) && (dst == 5)) { "clobbered rbp" } else { (if al_truthy(&(bad_store)) { "store outside framed local spill slots" } else { (if (al_eq(st, sym("framed")) &&
+                al_truthy(&(xa_obj_fs_x64_csave_p(dst))) &&
+                (!slot_m.contains_key(dst))) { concat("unsaved csave reg ", dst.to_string()) } else { (if (!al_truthy(&(epil_ok))) { "missing/mismatched epilogue restore" } else { None }) }) }) }) }) }) }) }) }) }) });
+            if (!err.is_none()) {
+                vec![None, concat(err, " in ", ins.to_string())]
+            } else if al_truthy(&(is_exit)) {
+                vec![true, st, slot_m, s_offs, succs]
+            } else if (al_truthy(&(is_jmp)) && (!ctl.is_none())) {
+                vec![true, st, slot_m, s_offs, cons(vec![ctl, st, slot_m, s_offs], succs)]
+            } else if (al_truthy(&(is_jcc)) && (!ctl.is_none())) {
+                xa_obj_fs_x64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), cons(vec![ctl, st, slot_m, s_offs], succs))
+            } else {
+                xa_obj_fs_x64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), succs)
+            }
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_x64_cfg_audit(wl: Val, bmap: Val, nmap: Val, code_ok: Val, need: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        cons(true, seen)
+    } else {
+        let it = head(wl);
+        let lbl = nth(0, it);
+        let st = nth(1, it);
+        let sm = nth(2, it);
+        let so = nth(3, it);
+        let prev = seen.get(lbl);
+        if (!prev.is_none()) {
+            if (al_eq(nth(0, prev), st) && (nth(1, prev) == sm) && (nth(2, prev) == so)) {
+                xa_obj_fs_x64_cfg_audit(tail(wl), bmap, nmap, code_ok, need, seen)
+            } else {
+                cons(None, concat("frame-state conflict at block ", lbl.to_string()))
+            }
+        } else if (!bmap.contains_key(lbl)) {
+            cons(None, concat("missing local block ", lbl.to_string()))
+        } else {
+            let ins = bmap.get(lbl);
+            let r = xa_obj_fs_x64_blk_step(ins, st, sm, so, code_ok, need, None, None);
+            if head(r).is_none() {
+                cons(None, nth(1, r))
+            } else {
+                let ft_p = {
+                    let rv = reverse(ins);
+                    if rv.is_none() {
+                        true
+                    } else {
+                        {
+                            let op = (if pairp(head(rv)) { head(head(rv)) } else { -1 });
+                            ((!(op == 21)) && ((!(op == 7)) && (!(op == 8))))
+                        }
+                    }
+                };
+                let nxt = (if al_truthy(&(ft_p)) { nmap.get(lbl) } else { None });
+                let wl1 = if nxt.is_none() {
+                    tail(wl)
+                } else {
+                    cons(vec![nxt, nth(1, r), nth(2, r), nth(3, r)], tail(wl))
+                };
+                xa_obj_fs_x64_cfg_audit(xa_append_fast(nth(4, r), wl1), bmap, nmap, code_ok, need, map_put(seen, lbl, vec![st, sm, so]))
+            }
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_x64_strip_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_be_x64_leaf_stack_chk_p(xs))) {
+        xa_obj_fs_x64_strip_loop(tail(tail(tail(xs))), acc)
+    } else if (head(xs) == vec![150, 224, 0]) {
+        xa_obj_fs_x64_strip_loop(tail(xs), acc)
+    } else {
+        xa_obj_fs_x64_strip_loop(tail(xs), cons(head(xs), acc))
+    }
+}
+
+// local
+fn xa_obj_fs_x64_strip_fn(ir: Val, need: Val) -> Val {
+    if (ir.is_none() || (!pairp(head(ir))) || (!(head(head(ir)) == 0))) {
+        cons(None, "missing entry label")
+    } else {
+        let hdr = head(ir);
+        let flbl = nth(1, hdr);
+        let b0 = xa_be_x64_leaf_strip_dbg(tail(ir), None);
+        let b1 = xa_obj_fs_x64_strip_loop(b0, None);
+        let code_ok = xa_obj_fs_x64_local_defs(ir, need);
+        let blks = xa_be_x64_leaf_split(b1, flbl, None, None);
+        let bmap = xa_be_x64_leaf_blk_map(blks, HashMap::new());
+        let nmap = xa_be_x64_leaf_next_map(blks, HashMap::new());
+        let ar = if b1.is_none() {
+            cons(None, "empty body")
+        } else {
+            xa_obj_fs_x64_cfg_audit(vec![vec![flbl, sym("pre"), HashMap::new(), None]], bmap, nmap, code_ok, need, HashMap::new())
+        };
+        if al_truthy(&(head(ar))) {
+            cons(true, xa_obj_fs_keep_seen_blks(blks, tail(ar), None, None))
+        } else {
+            ar
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_x64_ext_refs(insts: Val, def_m: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        acc
+    } else {
+        let ins = head(insts);
+        let c = xa_obj_fs_x64_ctl_target(ins);
+        let d = xa_obj_fs_x64_data_target(ins);
+        let lbl = (if stringp(c) { c } else { d });
+        xa_obj_fs_x64_ext_refs(tail(insts), def_m, (if (stringp(lbl) && def_m.get(lbl).is_none()) { cons(lbl, acc) } else { acc }))
+    }
+}
+
+/// Emit one x86-64 freestanding export trampoline: single-load fast path + linearizable single-word atomic CAS slow path.
+// local
+fn xa_obj_fs_x64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, td: Val, need: Val) -> Val {
+    let c_sym = xa_ffi_exp_c_sym(d);
+    let params = xa_ffi_exp_params(d);
+    let ret_ty = xa_ffi_exp_ret(d).to_string();
+    let on_err = xa_ffi_exp_on_error(d);
+    let clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td);
+    let cl_res = if (!clone0.is_none()) {
+        cons(clone0, need)
+    } else {
+        if (!(al_truthy(&(xa_obj_fs_call_sig_ok_p(params, ret_ty))))) {
+            None
+        } else {
+            {
+                let req_fx = ((ret_ty == "i64") || (ret_ty == "int"));
+                let cl = xa_obj_fs_air_closure(vec![cons(flbl, req_fx)], idx, fn_lbl_map, HashMap::new());
+                if cl.is_none() {
+                    None
+                } else {
+                    cons(
+                        xa_append_fast(
+                            vec![vec![18, 5], vec![9, flbl], vec![19, 5]],
+                            xa_append_fast(xa_be_x64_leaf_ret_conv(ret_ty), vec![vec![21]])
+                        ),
+                        xa_obj_fs_merge_keys(map_keys(cl), need)
+                    )
+                }
+            }
+        }
+    };
+    if cl_res.is_none() {
+        panic!("{}", concat("--freestanding requires zero-GC pure-scalar exports (failed on ", c_sym, ")"));
+    } else {
+        let body = head(cl_res);
+        let need1 = tail(cl_res);
+        let has64 = xa_obj_fs_x64_has_chk64_p(params);
+        let l_slow = concat(".Lfs_slow_", c_sym);
+        let l_ovf = concat(".Lfs_ovf_", c_sym);
+        let l_tag = concat(".Lfs_tag_", c_sym);
+        let l_uninit = concat(".Lfs_uninit_", c_sym);
+        let l_sh = concat(".Lfs_sh_", c_sym);
+        let l_retu = concat(".Lfs_retu_", c_sym);
+        let g0a = cons(vec![16, 11, "rt_lib_fs_guard"], vec![vec![0, c_sym]]);
+        let g0 = (if al_truthy(&(has64)) { g0a } else { cons(vec![10, 11, 0], g0a) });
+        let g1 = cons(vec![5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0));
+        let g2 = xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons(vec![0, l_tag], g1));
+        let s0 = cons(vec![27, 11, 11], vec![vec![0, l_slow]]);
+        let s1 = if al_truthy(&(has64)) {
+            cons(vec![5, "ne", l_ovf], xa_be_x64_leaf_chk_args_td(params, None, s0))
+        } else {
+            s0
+        };
+        let s2 = {
+            let __th_1 = s1;
+            let __th_2 = cons(vec![15, 10, "rt_lib_fs_guard"], __th_1);
+            let __th_3 = cons(vec![4, 0, 2], __th_2);
+            let __th_4 = cons(vec![27, 11, 11], __th_3);
+            let __th_5 = cons(vec![74, 10, 0, 11], __th_4);
+            let __th_6 = cons(vec![5, "e", l_tag], __th_5);
+            let __th_7 = cons(vec![10, 0, 0], __th_6);
+            let __th_8 = cons(vec![5, "e", l_tag], __th_7);
+            let __th_9 = cons(vec![7, l_uninit], __th_8);
+            let __th_10 = cons(vec![0, l_ovf], __th_9);
+            let __th_11 = cons(vec![15, 10, "rt_lib_fs_guard"], __th_10);
+            let __th_12 = cons(vec![27, 0, 0], __th_11);
+            let __th_13 = cons(vec![4, 11, 2], __th_12);
+            let __th_14 = cons(vec![74, 10, 0, 11], __th_13);
+            let __th_15 = cons(vec![5, "e", l_retu], __th_14);
+            let __th_16 = cons(vec![10, 0, 2], __th_15);
+            let __th_17 = cons(vec![5, "e", l_retu], __th_16);
+            let __th_18 = cons(vec![0, l_uninit], __th_17);
+            let __th_19 = cons(vec![10, 0, 1], __th_18);
+            let __th_20 = cons(vec![5, "ne", l_sh], __th_19);
+            let __th_21 = cons(vec![4, 11, 4], __th_20);
+            let __th_22 = cons(vec![74, 10, 0, 11], __th_21);
+            let __th_23 = cons(vec![5, "ne", l_slow], __th_22);
+            let __th_24 = cons(vec![7, l_retu], __th_23);
+            let __th_25 = cons(vec![0, l_sh], __th_24);
+            let __th_26 = cons(vec![10, 0, 3], __th_25);
+            let __th_27 = cons(vec![5, "e", concat(l_sh, "_w")], __th_26);
+            let __th_28 = cons(vec![10, 0, 5], __th_27);
+            let __th_29 = cons(vec![5, "ne", l_retu], __th_28);
+            let __th_30 = cons(vec![0, concat(l_sh, "_w")], __th_29);
+            let __th_31 = cons(vec![4, 11, 6], __th_30);
+            let __th_32 = cons(vec![74, 10, 0, 11], __th_31);
+            let __th_33 = cons(vec![5, "ne", l_slow], __th_32);
+            let __th_34 = cons(vec![0, l_retu], __th_33);
+            xa_obj_fs_x64_ret_err(ret_ty, on_err, __th_34)
+        };
+        cons(xa_rev_prepend(g2, xa_append_fast(body, reverse(s2))), need1)
+    }
+}
+
+// local
+fn xa_obj_fs_x64_emit_helpers(u_irs: Val, need: Val, acc: Val) -> Val {
+    if u_irs.is_none() {
+        xa_obj_flatten_irs_rev(reverse(acc), None)
+    } else {
+        let ir = head(u_irs);
+        let lbl = (if (pairp(ir) && pairp(head(ir)) && (head(head(ir)) == 0)) { nth(1, head(ir)) } else { None });
+        if (stringp(lbl) && need.contains_key(lbl)) {
+            let st = xa_obj_fs_x64_strip_fn(ir, need);
+            if head(st).is_none() {
+                panic!("{}", concat("--freestanding rejected non-freestanding x86-64 helper ", concat(lbl, concat(": ", tail(st)))));
+            } else {
+                xa_obj_fs_x64_emit_helpers(tail(u_irs), need, cons(tail(st), acc))
+            }
+        } else {
+            xa_obj_fs_x64_emit_helpers(tail(u_irs), need, acc)
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_x64_tramps_loop(exps: Val, fn_lbl_map: Val, idx: Val, td: Val, need: Val, acc: Val) -> Val {
+    if exps.is_none() {
+        cons(xa_obj_flatten_irs_rev(reverse(acc), None), need)
+    } else {
+        let d = head(exps);
+        let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
+        let r = xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need);
+        xa_obj_fs_x64_tramps_loop(tail(exps), fn_lbl_map, idx, td, tail(r), cons(head(r), acc))
+    }
+}
+
+/// Emit a freestanding zero-GC, zero-libc, `0`-undefined-symbol x86-64-linux ELF64 `.o` object.
+// !caps: (!fs-ro !try)
+pub fn xa_obj_emit_x64_freestanding(lmod1: Val, cmod0: Val, top_fn: Val, exps: Val, exts: Val, cbs: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, u_irs: Val) -> Val {
+    let _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs);
+    let idx = xa_be_x64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, HashMap::new());
+    let life_ir = xa_obj_fs_x64_lifecycle(lib_pfx);
+    let tr = xa_obj_fs_x64_tramps_loop(exps, fn_lbl_map, idx, tgt_desc, HashMap::new(), None);
+    let help_ir = xa_obj_fs_x64_emit_helpers(u_irs, tail(tr), None);
+    let ncode = xa_norm_insts(xa_append_fast(life_ir, xa_append_fast(head(tr), help_ir)));
+    let ndata = xa_norm_insts(xa_obj_fs_data_x64());
+    let def_m = {
+        let __th_1 = HashMap::new();
+        let __th_2 = xa_obj_x64_collect_defs(ncode, __th_1);
+        xa_obj_x64_collect_defs(ndata, __th_2)
+    };
+    let ext_syms = xa_obj_fs_x64_ext_refs(ncode, def_m, None);
+    let _z = if ext_syms.is_none() {
+        true
+    } else {
+        panic!("{}", concat("--freestanding internal error: unresolved external symbols: ", ext_syms.to_string()))
+    };
+    let gdefs = xa_append_fast(xa_obj_life_names_opt(lib_pfx, None), xa_obj_export_c_syms(exps, None));
+    let bopts = vec![
+        cons(sym("lib-p"), true),
+        cons(sym("lib-pfx"), (if stringp(lib_pfx) { lib_pfx } else { "" })),
+        cons(sym("rt-bss-labels"), None),
+        cons(sym("tc-r15"), None),
+        cons(sym("win64"), None),
+        cons(sym("target"), tgt_desc)
+    ];
+    let bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts);
+    xa_obj_emit_elf_with_dbg(bundle, cmod0, tgt_desc)
+}
+
+/// Emit AArch64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.
+// local
+fn xa_obj_fs_a64_ret_err(ret_ty: Val, on_err: Val, acc: Val) -> Val {
+    let v = (if numberp(on_err) { on_err } else { 0 });
+    if (ret_ty == "void") {
+        cons(vec![sym("ret")], acc)
+    } else if ((ret_ty == "f64") || (ret_ty == "f32")) {
+        cons(vec![sym("ret")], cons(vec![sym("fmov-dx"), 0, 0], cons(vec![sym("movz"), 0, 0, 0], acc)))
+    } else if ((v >= 0) && (v <= 65535)) {
+        cons(vec![sym("ret")], cons(vec![sym("movz"), 0, v, 0], acc))
+    } else if ((v < 0) && (v >= -65536)) {
+        cons(vec![sym("ret")], cons(vec![sym("movn"), 0, al_wrap((-1 - v)), 0], acc))
+    } else {
+        cons(vec![sym("ret")], xa_be_a64_jit_emit_mov64_onto(0, v, acc))
+    }
+}
+
+/// Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+// local
+fn xa_obj_fs_a64_lifecycle(lib_pfx: Val) -> Val {
+    let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
+    vec![
+        vec![sym("lbl"), concat(pfx, "alien_abi_version")],
+        vec![sym("movz"), 0, 1, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), concat(pfx, "alien_lib_thread_detach")],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), concat(pfx, "alien_last_error")],
+        vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        vec![sym("ldar-x"), 10, 9],
+        vec![sym("cmp-i"), 10, 2],
+        vec![sym("bcond"), "eq", ".Lfs_a64_le_ovf"],
+        vec![sym("cmp-i"), 10, 5],
+        vec![sym("bcond"), "eq", ".Lfs_a64_le_shut"],
+        vec![sym("cmp-i"), 10, 4],
+        vec![sym("bcond"), "eq", ".Lfs_a64_le_un"],
+        vec![sym("cmp-i"), 10, 6],
+        vec![sym("bcond"), "eq", ".Lfs_a64_le_un"],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lfs_a64_le_ovf"],
+        vec![sym("adr-lbl"), 0, "rt_fs_msg_ovf"],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lfs_a64_le_shut"],
+        vec![sym("adr-lbl"), 0, "rt_fs_msg_shut"],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lfs_a64_le_un"],
+        vec![sym("adr-lbl"), 0, "rt_fs_msg_uninit"],
+        vec![sym("ret")],
+        vec![sym("lbl"), concat(pfx, "alien_lib_shutdown")],
+        vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        vec![sym("movz"), 10, 3, 0],
+        vec![sym("stlr-x"), 10, 9],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), concat(pfx, "alien_lib_init")],
+        vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        vec![sym("lbl"), ".Lfs_a64_init_lp"],
+        vec![sym("ldaxr-x"), 10, 9],
+        vec![sym("cmp-i"), 10, 1],
+        vec![sym("bcond"), "eq", ".Lfs_a64_init_go"],
+        vec![sym("cmp-i"), 10, 4],
+        vec![sym("bcond"), "eq", ".Lfs_a64_init_go"],
+        vec![sym("cbz"), 10, ".Lfs_a64_init_ok"],
+        vec![sym("cmp-i"), 10, 2],
+        vec![sym("bcond"), "eq", ".Lfs_a64_init_ok"],
+        vec![sym("movz"), 11, 5, 0],
+        vec![sym("stlxr-x"), 12, 11, 9],
+        vec![sym("cbnz"), 12, ".Lfs_a64_init_lp"],
+        vec![sym("movn"), 0, 0, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lfs_a64_init_go"],
+        vec![sym("movz"), 11, 0, 0],
+        vec![sym("stlxr-x"), 12, 11, 9],
+        vec![sym("cbnz"), 12, ".Lfs_a64_init_lp"],
+        vec![sym("lbl"), ".Lfs_a64_init_ok"],
+        vec![sym("movz"), 0, 0, 0],
+        vec![sym("ret")]
+    ]
+}
+
+/// Positive AArch64 helper MIR audit: opcode allowlist + no `x28` + split code/data target + path/slot-sound frame proof.
+// local
+fn xa_obj_fs_a64_inst_ok_p(ins: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { None });
+    let __xar_case_k = op;
+    if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("bl") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+        true
+    } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") || __xar_case_k == sym("movn") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("cset") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adrp-ldr-lbl") {
+        (!(nth(1, ins) == 28))
+    } else if __xar_case_k == sym("mov-rr") || __xar_case_k == sym("mov-sp") || __xar_case_k == sym("add-sp") || __xar_case_k == sym("sub-sp") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") {
+        ((!(nth(1, ins) == 28)) && (!(nth(2, ins) == 28)))
+    } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("ldp-off") {
+        ((!(nth(1, ins) == 28)) && ((!(nth(2, ins) == 28)) && (!(nth(3, ins) == 28))))
+    } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
+        (
+            (!(nth(1, ins) == 28)) &&
+            ((!(nth(2, ins) == 28)) && ((!(nth(3, ins) == 28)) && (!(nth(4, ins) == 28))))
+        )
+    } else if __xar_case_k == sym("otherwise") {
+        None
+    } else {
+        unreachable!("non-exhaustive case")
+    }
+}
+
+// local
+fn xa_obj_fs_a64_local_defs(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        xa_obj_fs_a64_local_defs(tail(xs), (if (pairp(ins) && al_eq(head(ins), sym("lbl"))) { map_put(m, nth(1, ins), true) } else { m }))
+    }
+}
+
+// local
+fn xa_obj_fs_a64_ctl_target(ins: Val) -> Val {
+    if (!pairp(ins)) {
+        None
+    } else {
+        let __xar_case_k = head(ins);
+        if __xar_case_k == sym("b") || __xar_case_k == sym("bl") {
+            nth(1, ins)
+        } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") {
+            nth(2, ins)
+        } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") {
+            nth(3, ins)
+        } else if __xar_case_k == sym("otherwise") {
+            None
+        } else {
+            unreachable!("non-exhaustive case")
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_data_target(ins: Val) -> Val {
+    if (!pairp(ins)) {
+        None
+    } else {
+        let __xar_case_k = head(ins);
+        if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adrp-ldr-lbl") {
+            nth(2, ins)
+        } else if __xar_case_k == sym("otherwise") {
+            None
+        } else {
+            unreachable!("non-exhaustive case")
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_csave_p(r: Val) -> Val {
+    (numberp(r) && (((r >= 19) && (r <= 27)) || ((r == 29) || (r == 30))))
+}
+
+// local
+fn xa_obj_fs_a64_wr_reg(ins: Val) -> Val {
+    let op = (if pairp(ins) { head(ins) } else { None });
+    let __xar_case_k = op;
+    if __xar_case_k == sym("movz") || __xar_case_k == sym("movk") || __xar_case_k == sym("movn") || __xar_case_k == sym("cset") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adrp-ldr-lbl") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("mov-sp") || __xar_case_k == sym("add-sp") || __xar_case_k == sym("sub-sp") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("clz") || __xar_case_k == sym("rbit") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ubfm") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("and-bm") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("and-bm0") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-ext") || __xar_case_k == sym("sub-ext") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("mul") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldar-x") {
+        nth(1, ins)
+    } else if __xar_case_k == sym("otherwise") {
+        -1
+    } else {
+        unreachable!("non-exhaustive case")
+    }
+}
+
+/// Split AArch64 helper body into layout-ordered blocks `(lbl . insts)`.
+// local
+fn xa_obj_fs_a64_split_blks(xs: Val, cur: Val, insts: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(cons(cons(cur, reverse(insts)), acc))
+    } else if (pairp(head(xs)) && al_eq(head(head(xs)), sym("lbl"))) {
+        xa_obj_fs_a64_split_blks(tail(xs), nth(1, head(xs)), None, cons(cons(cur, reverse(insts)), acc))
+    } else {
+        xa_obj_fs_a64_split_blks(tail(xs), cur, cons(head(xs), insts), acc)
+    }
+}
+
+/// Parse contiguous AArch64 canonical prologue starting at `(stp-pre 29 30 31 -2) (mov-rr 29 31)` with NO interior labels.
+/// Requires every prologue store strictly below saved `x29`/`x30` (`off <= -8`, `stp-off <= -16`) and disjoint from prior slots.
+// local
+fn xa_obj_fs_a64_parse_prol_saves(xs: Val, slot_m: Val, s_offs: Val) -> Val {
+    if xs.is_none() {
+        vec![slot_m, s_offs, None]
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        if ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12")) || al_eq(op, sym("sub-ext"))) &&
+            (nth(1, ins) == 31) &&
+            (nth(2, ins) == 31)) {
+            xa_obj_fs_a64_parse_prol_saves(tail(xs), slot_m, s_offs)
+        } else if (al_eq(op, sym("stp-off")) &&
+            (nth(3, ins) == 29) &&
+            numberp(nth(4, ins)) &&
+            al_truthy(&({
+                let b0 = al_wrap((nth(4, ins) * 8));
+                (
+                    (b0 <= -16) &&
+                    (
+                        (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(b0, s_offs))))) &&
+                        (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(al_wrap((b0 + 8)), s_offs)))))
+                    )
+                )
+            }))) {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            let b0 = al_wrap((nth(4, ins) * 8));
+            let b1 = al_wrap((b0 + 8));
+            let m1 = (if ((r1 >= 19) && (r1 <= 27)) { map_put(slot_m, r1, b0) } else { slot_m });
+            let m2 = (if ((r2 >= 19) && (r2 <= 27)) { map_put(m1, r2, b1) } else { m1 });
+            xa_obj_fs_a64_parse_prol_saves(tail(xs), m2, cons(b1, cons(b0, s_offs)))
+        } else if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+            (nth(2, ins) == 29) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) <= -8) &&
+            (!(al_truthy(&(xa_obj_fs_off_hits_slot_p(nth(3, ins), s_offs)))))) {
+            let r1 = nth(1, ins);
+            let off = nth(3, ins);
+            xa_obj_fs_a64_parse_prol_saves(tail(xs), (if ((r1 >= 19) && (r1 <= 27)) { map_put(slot_m, r1, off) } else { slot_m }), cons(off, s_offs))
+        } else if (al_eq(op, sym("movz")) || al_eq(op, sym("movk")) || al_eq(op, sym("nop"))) {
+            if (nth(1, ins) == 16) {
+                xa_obj_fs_a64_parse_prol_saves(tail(xs), slot_m, s_offs)
+            } else {
+                vec![slot_m, s_offs, xs]
+            }
+        } else {
+            vec![slot_m, s_offs, xs]
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_parse_prol(fr: Val) -> Val {
+    if (pairp(fr) &&
+        pairp(tail(fr)) &&
+        (head(fr) == vec![sym("stp-pre"), 29, 30, 31, -2]) &&
+        (nth(1, fr) == vec![sym("mov-rr"), 29, 31])) {
+        xa_obj_fs_a64_parse_prol_saves(tail(tail(fr)), HashMap::new(), None)
+    } else {
+        None
+    }
+}
+
+/// Walk backwards from epilogue teardown; first-seen (last-before-ret) restore per reg is its final architectural value.
+// local
+fn xa_obj_fs_a64_collect_restores(rev_prev: Val, m: Val) -> Val {
+    if rev_prev.is_none() {
+        m
+    } else {
+        let ins = head(rev_prev);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        if (al_eq(op, sym("ldp-off")) && (nth(3, ins) == 29)) {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            let b0 = al_wrap((nth(4, ins) * 8));
+            let m1 = (if ((r1 >= 19) && (r1 <= 27) && (!m.contains_key(r1))) { map_put(m, r1, b0) } else { m });
+            let m2 = if ((r2 >= 19) && (r2 <= 27) && (!m1.contains_key(r2))) {
+                map_put(m1, r2, al_wrap((b0 + 8)))
+            } else {
+                m1
+            };
+            xa_obj_fs_a64_collect_restores(tail(rev_prev), m2)
+        } else if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
+            (nth(2, ins) == 29) &&
+            (nth(1, ins) >= 19) &&
+            (nth(1, ins) <= 27)) {
+            let r = nth(1, ins);
+            xa_obj_fs_a64_collect_restores(tail(rev_prev), (if m.contains_key(r) { m } else { map_put(m, r, nth(3, ins)) }))
+        } else {
+            m
+        }
+    }
+}
+
+/// 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots, reachable-only emit).
+// local
+fn xa_obj_fs_a64_blk_step(xs: Val, st: Val, slot_m: Val, s_offs: Val, code_ok: Val, need: Val, prev: Val, succs: Val) -> Val {
+    if xs.is_none() {
+        vec![true, st, slot_m, s_offs, succs]
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { None });
+        if (al_eq(st, sym("pre")) && (ins == vec![sym("stp-pre"), 29, 30, 31, -2])) {
+            let pr = xa_obj_fs_a64_parse_prol(xs);
+            if pr.is_none() {
+                vec![None, None, None, None, None]
+            } else {
+                xa_obj_fs_a64_blk_step(nth(2, pr), sym("framed"), nth(0, pr), nth(1, pr), code_ok, need, None, succs)
+            }
+        } else {
+            let ctl = xa_obj_fs_a64_ctl_target(ins);
+            let dat = xa_obj_fs_a64_data_target(ins);
+            let wr1 = (if al_eq(op, sym("ldp-off")) { nth(1, ins) } else { xa_obj_fs_a64_wr_reg(ins) });
+            let wr2 = (if al_eq(op, sym("ldp-off")) { nth(2, ins) } else { -1 });
+            let is_b = al_eq(op, sym("b"));
+            let is_bl = al_eq(op, sym("bl"));
+            let is_tail = (if al_truthy(&(is_b)) { (stringp(ctl) && need.contains_key(ctl)) } else { None });
+            let is_exit = (if al_eq(op, sym("ret")) { true } else { is_tail });
+            let is_cond = (
+                al_eq(op, sym("bcond")) ||
+                (
+                    al_eq(op, sym("bcond-far")) ||
+                    (
+                        al_eq(op, sym("cbz")) ||
+                        (
+                            al_eq(op, sym("cbnz")) ||
+                            (
+                                al_eq(op, sym("cbz-far")) ||
+                                (
+                                    al_eq(op, sym("cbnz-far")) ||
+                                    (
+                                        al_eq(op, sym("tbz")) ||
+                                        (al_eq(op, sym("tbnz")) || (al_eq(op, sym("tbz-far")) || al_eq(op, sym("tbnz-far"))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            );
+            let is_stp = al_eq(op, sym("stp-off"));
+            let is_str = (
+                al_eq(op, sym("stur-x")) ||
+                (
+                    al_eq(op, sym("str-x")) ||
+                    (
+                        al_eq(op, sym("stur-w")) ||
+                        (al_eq(op, sym("str-w")) || (al_eq(op, sym("stur-b")) || al_eq(op, sym("str-b"))))
+                    )
+                )
+            );
+            let bad_store = al_or(
+                if al_truthy(&(is_stp)) {
+                    if (!(al_eq(st, sym("framed")))) {
+                        true
+                    } else {
+                        if (!(nth(3, ins) == 29)) {
+                            true
+                        } else {
+                            if (!(numberp(nth(4, ins)))) {
+                                true
+                            } else {
+                                if (al_wrap((nth(4, ins) * 8)) > -16) {
+                                    true
+                                } else {
+                                    al_or(
+                                        xa_obj_fs_off_hits_slot_p(al_wrap((nth(4, ins) * 8)), s_offs),
+                                        || xa_obj_fs_off_hits_slot_p(al_wrap((al_wrap((nth(4, ins) * 8)) + 8)), s_offs)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    None
+                },
+                || if al_truthy(&(is_str)) {
+                    if (!(al_eq(st, sym("framed")))) {
+                        true
+                    } else {
+                        if (!(nth(2, ins) == 29)) {
+                            true
+                        } else {
+                            if (!(numberp(nth(3, ins)))) {
+                                true
+                            } else {
+                                (if (nth(3, ins) > -8) { true } else { xa_obj_fs_off_hits_slot_p(nth(3, ins), s_offs) })
+                            }
+                        }
+                    }
+                } else {
+                    None
+                }
+            );
+            let is_epil_ldp = if al_eq(st, sym("framed")) {
+                if (ins == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+                    if pairp(tail(xs)) {
+                        {
+                            let nx = head(tail(xs));
+                            let nop = (if pairp(nx) { head(nx) } else { None });
+                            (
+                                al_eq(nop, sym("ret")) ||
+                                (al_eq(nop, sym("b")) && (stringp(nth(1, nx)) && need.contains_key(nth(1, nx))))
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let epil_ok = if ((!(al_eq(st, sym("framed")))) || (!al_truthy(&(is_exit)))) {
+                true
+            } else {
+                if pairp(prev) {
+                    if pairp(tail(prev)) {
+                        if (head(prev) == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+                            if (nth(1, prev) == vec![sym("mov-rr"), 31, 29]) {
+                                xa_obj_fs_slots_match_p(map_keys(slot_m), slot_m, xa_obj_fs_a64_collect_restores(tail(tail(prev)), HashMap::new()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            let wr_ok = if al_eq(st, sym("pre")) {
+                ((!al_truthy(&(xa_obj_fs_a64_csave_p(wr1)))) && (!al_truthy(&(xa_obj_fs_a64_csave_p(wr2)))))
+            } else {
+                (
+                    (!(wr1 == 29)) &&
+                    (
+                        (!(wr1 == 30)) &&
+                        (
+                            (!(wr2 == 29)) &&
+                            (
+                                (!(wr2 == 30)) &&
+                                (
+                                    ((!al_truthy(&(xa_obj_fs_a64_csave_p(wr1)))) || slot_m.contains_key(wr1)) &&
+                                    ((!al_truthy(&(xa_obj_fs_a64_csave_p(wr2)))) || slot_m.contains_key(wr2))
+                                )
+                            )
+                        )
+                    )
+                )
+            };
+            let ok = if al_truthy(&(xa_obj_fs_a64_inst_ok_p(ins))) {
+                if ((!al_truthy(&(is_bl))) || (stringp(ctl) && need.contains_key(ctl))) {
+                    if al_truthy(&(if al_truthy(&(is_bl)) {
+                            is_bl
+                        } else {
+                            (ctl.is_none() || ((!stringp(ctl)) || code_ok.contains_key(ctl)))
+                        })) {
+                        if (dat.is_none() || (al_eq(op, sym("adr-ldr-x")) && (dat == "rt_val_t"))) {
+                            if (al_eq(st, sym("framed")) ||
+                                    ((!al_truthy(&(is_bl))) && (!(al_eq(op, sym("stp-pre")))) && (!(al_eq(op, sym("ldp-post")))))) {
+                                if al_truthy(&(if al_eq(st, sym("pre")) {
+                                        true
+                                    } else {
+                                        if (!(al_eq(op, sym("stp-pre")))) {
+                                            (if (!(al_eq(op, sym("ldp-post")))) { true } else { is_epil_ldp })
+                                        } else {
+                                            None
+                                        }
+                                    })) {
+                                    if (!al_truthy(&(bad_store))) {
+                                        (if al_truthy(&(wr_ok)) { epil_ok } else { None })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if (!al_truthy(&(ok))) {
+                vec![None, None, None, None, None]
+            } else if al_truthy(&(is_exit)) {
+                vec![true, st, slot_m, s_offs, succs]
+            } else if (al_truthy(&(is_b)) && (!ctl.is_none())) {
+                vec![true, st, slot_m, s_offs, cons(vec![ctl, st, slot_m, s_offs], succs)]
+            } else if (al_truthy(&(is_cond)) && (!ctl.is_none())) {
+                xa_obj_fs_a64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), cons(vec![ctl, st, slot_m, s_offs], succs))
+            } else {
+                xa_obj_fs_a64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), succs)
+            }
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_cfg_audit(wl: Val, bmap: Val, nmap: Val, code_ok: Val, need: Val, seen: Val) -> Val {
+    if wl.is_none() {
+        seen
+    } else {
+        let it = head(wl);
+        let lbl = nth(0, it);
+        let st = nth(1, it);
+        let sm = nth(2, it);
+        let so = nth(3, it);
+        let prev = seen.get(lbl);
+        if (!prev.is_none()) {
+            if (al_eq(nth(0, prev), st) && (nth(1, prev) == sm) && (nth(2, prev) == so)) {
+                xa_obj_fs_a64_cfg_audit(tail(wl), bmap, nmap, code_ok, need, seen)
+            } else {
+                None
+            }
+        } else if (!bmap.contains_key(lbl)) {
+            None
+        } else {
+            let ins = bmap.get(lbl);
+            let r = xa_obj_fs_a64_blk_step(ins, st, sm, so, code_ok, need, None, None);
+            if head(r).is_none() {
+                None
+            } else {
+                let ft_p = {
+                    let rv = reverse(ins);
+                    if rv.is_none() {
+                        true
+                    } else {
+                        {
+                            let op = (if pairp(head(rv)) { head(head(rv)) } else { None });
+                            ((!(al_eq(op, sym("ret")))) && (!(al_eq(op, sym("b")))))
+                        }
+                    }
+                };
+                let nxt = (if al_truthy(&(ft_p)) { nmap.get(lbl) } else { None });
+                let wl1 = if nxt.is_none() {
+                    tail(wl)
+                } else {
+                    cons(vec![nxt, nth(1, r), nth(2, r), nth(3, r)], tail(wl))
+                };
+                xa_obj_fs_a64_cfg_audit(xa_append_fast(nth(4, r), wl1), bmap, nmap, code_ok, need, map_put(seen, lbl, vec![st, sm, so]))
+            }
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_strip_loop(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if (pairp(tail(xs)) &&
+        pairp(tail(tail(xs))) &&
+        (head(xs) == vec![sym("ldr-x"), 16, 28, 504]) &&
+        (nth(1, xs) == vec![sym("cmp-sp"), 31, 16]) &&
+        (nth(2, xs) == vec![sym("bcond"), "ls", "rt_sb_stack_err"])) {
+        xa_obj_fs_a64_strip_loop(tail(tail(tail(xs))), acc)
+    } else if (head(xs) == vec![sym("str-x"), 31, 28, 224]) {
+        xa_obj_fs_a64_strip_loop(tail(xs), acc)
+    } else {
+        xa_obj_fs_a64_strip_loop(tail(xs), cons(head(xs), acc))
+    }
+}
+
+// local
+fn xa_obj_fs_a64_strip_fn(ir: Val, need: Val) -> Val {
+    if (ir.is_none() || (!pairp(head(ir))) || (!(al_eq(head(head(ir)), sym("lbl"))))) {
+        None
+    } else {
+        let flbl = nth(1, head(ir));
+        let body = xa_obj_fs_a64_strip_loop(tail(ir), None);
+        let code_ok = xa_obj_fs_a64_local_defs(ir, need);
+        let blks = xa_obj_fs_a64_split_blks(body, flbl, None, None);
+        let bmap = xa_be_x64_leaf_blk_map(blks, HashMap::new());
+        let nmap = xa_be_x64_leaf_next_map(blks, HashMap::new());
+        let seen = if body.is_none() {
+            None
+        } else {
+            xa_obj_fs_a64_cfg_audit(vec![vec![flbl, sym("pre"), HashMap::new(), None]], bmap, nmap, code_ok, need, HashMap::new())
+        };
+        if seen.is_none() {
+            None
+        } else {
+            xa_obj_fs_keep_seen_blks(blks, seen, true, None)
+        }
+    }
+}
+
+/// Emit one AArch64 freestanding export trampoline: single acquire load fast path + linearizable single-word LL/SC CAS slow path.
+// local
+fn xa_obj_fs_a64_tramp(d: Val, flbl: Val, idx: Val, fn_lbl_map: Val, need: Val) -> Val {
+    let c_sym = xa_ffi_exp_c_sym(d);
+    let params = xa_ffi_exp_params(d);
+    let ret_ty = xa_ffi_exp_ret(d).to_string();
+    let on_err = xa_ffi_exp_on_error(d);
+    let clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx);
+    let cl_res = if (!clone0.is_none()) {
+        cons(clone0, need)
+    } else {
+        if (!(al_truthy(&(xa_obj_fs_call_sig_ok_p(params, ret_ty))))) {
+            None
+        } else {
+            {
+                let req_fx = ((ret_ty == "i64") || (ret_ty == "int"));
+                let cl = xa_obj_fs_air_closure(vec![cons(flbl, req_fx)], idx, fn_lbl_map, HashMap::new());
+                let rc = (if ((ret_ty == "i64") || (ret_ty == "int")) { vec![vec![sym("sbfm"), 0, 0, 3, 63], vec![sym("ret")]] } else { (if (ret_ty == "bool") { vec![vec![sym("cmp-i"), 0, 7], vec![sym("cset"), 0, "ne"], vec![sym("ret")]] } else { vec![vec![sym("ret")]] }) });
+                if cl.is_none() {
+                    None
+                } else {
+                    cons(
+                        xa_append_fast(
+                            vec![
+                                vec![sym("stp-pre"), 29, 30, 31, -2],
+                                vec![sym("bl"), flbl],
+                                vec![sym("ldp-post"), 29, 30, 31, 2]
+                            ],
+                            rc
+                        ),
+                        xa_obj_fs_merge_keys(map_keys(cl), need)
+                    )
+                }
+            }
+        }
+    };
+    if cl_res.is_none() {
+        panic!("{}", concat("--freestanding requires zero-GC pure-scalar exports (failed on ", c_sym, ")"));
+    } else {
+        let body = head(cl_res);
+        let need1 = tail(cl_res);
+        let l_slow = concat(".Lfs_a64_slow_", c_sym);
+        let l_cas = concat(".Lfs_a64_cas_", c_sym);
+        let l_tag = concat(".Lfs_a64_tag_", c_sym);
+        let l_ovf = concat(".Lfs_a64_ovf_", c_sym);
+        let l_ocas = concat(".Lfs_a64_ocas_", c_sym);
+        let l_uninit = concat(".Lfs_a64_un_", c_sym);
+        let l_sh = concat(".Lfs_a64_sh_", c_sym);
+        let l_shw = concat(".Lfs_a64_shw_", c_sym);
+        let l_retu = concat(".Lfs_a64_ru_", c_sym);
+        let g0 = {
+            let __th_1 = vec![vec![sym("lbl"), c_sym]];
+            let __th_2 = cons(vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_1);
+            let __th_3 = cons(vec![sym("ldar-x"), 9, 9], __th_2);
+            cons(vec![sym("cbnz"), 9, l_slow], __th_3)
+        };
+        let g1 = xa_be_a64_leaf_check_args(params, 0, l_slow, g0);
+        let g2 = xa_be_a64_leaf_tag_args(params, 0, cons(vec![sym("lbl"), l_tag], g1));
+        let s0 = xa_be_a64_leaf_check_args(params, 0, l_ovf, vec![vec![sym("lbl"), l_slow]]);
+        let s1 = {
+            let __th_1 = s0;
+            let __th_2 = cons(vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_1);
+            let __th_3 = cons(vec![sym("lbl"), l_cas], __th_2);
+            let __th_4 = cons(vec![sym("ldaxr-x"), 10, 9], __th_3);
+            let __th_5 = cons(vec![sym("cbz"), 10, l_tag], __th_4);
+            let __th_6 = cons(vec![sym("cmp-i"), 10, 2], __th_5);
+            let __th_7 = cons(vec![sym("bcond"), "ne", l_uninit], __th_6);
+            let __th_8 = cons(vec![sym("movz"), 11, 0, 0], __th_7);
+            let __th_9 = cons(vec![sym("stlxr-x"), 12, 11, 9], __th_8);
+            let __th_10 = cons(vec![sym("cbnz"), 12, l_cas], __th_9);
+            let __th_11 = cons(vec![sym("b"), l_tag], __th_10);
+            let __th_12 = cons(vec![sym("lbl"), l_ovf], __th_11);
+            let __th_13 = cons(vec![sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_12);
+            let __th_14 = cons(vec![sym("lbl"), l_ocas], __th_13);
+            let __th_15 = cons(vec![sym("ldaxr-x"), 10, 9], __th_14);
+            let __th_16 = cons(vec![sym("cmp-i"), 10, 2], __th_15);
+            let __th_17 = cons(vec![sym("bcond"), "eq", l_retu], __th_16);
+            let __th_18 = cons(vec![sym("cbnz"), 10, l_uninit], __th_17);
+            let __th_19 = cons(vec![sym("movz"), 11, 2, 0], __th_18);
+            let __th_20 = cons(vec![sym("stlxr-x"), 12, 11, 9], __th_19);
+            let __th_21 = cons(vec![sym("cbnz"), 12, l_ocas], __th_20);
+            let __th_22 = cons(vec![sym("b"), l_retu], __th_21);
+            let __th_23 = cons(vec![sym("lbl"), l_uninit], __th_22);
+            let __th_24 = cons(vec![sym("cmp-i"), 10, 1], __th_23);
+            let __th_25 = cons(vec![sym("bcond"), "ne", l_sh], __th_24);
+            let __th_26 = cons(vec![sym("movz"), 11, 4, 0], __th_25);
+            let __th_27 = cons(vec![sym("stlxr-x"), 12, 11, 9], __th_26);
+            let __th_28 = cons(vec![sym("cbnz"), 12, l_slow], __th_27);
+            let __th_29 = cons(vec![sym("b"), l_retu], __th_28);
+            let __th_30 = cons(vec![sym("lbl"), l_sh], __th_29);
+            let __th_31 = cons(vec![sym("cmp-i"), 10, 3], __th_30);
+            let __th_32 = cons(vec![sym("bcond"), "eq", l_shw], __th_31);
+            let __th_33 = cons(vec![sym("cmp-i"), 10, 5], __th_32);
+            let __th_34 = cons(vec![sym("bcond"), "ne", l_retu], __th_33);
+            let __th_35 = cons(vec![sym("lbl"), l_shw], __th_34);
+            let __th_36 = cons(vec![sym("movz"), 11, 6, 0], __th_35);
+            let __th_37 = cons(vec![sym("stlxr-x"), 12, 11, 9], __th_36);
+            let __th_38 = cons(vec![sym("cbnz"), 12, l_slow], __th_37);
+            let __th_39 = cons(vec![sym("lbl"), l_retu], __th_38);
+            xa_obj_fs_a64_ret_err(ret_ty, on_err, __th_39)
+        };
+        cons(xa_rev_prepend(g2, xa_append_fast(body, reverse(s1))), need1)
+    }
+}
+
+// local
+fn xa_obj_fs_a64_emit_helpers(u_irs: Val, need: Val, acc: Val) -> Val {
+    if u_irs.is_none() {
+        xa_obj_flatten_irs_rev(reverse(acc), None)
+    } else {
+        let ir = head(u_irs);
+        let lbl = if (pairp(ir) && pairp(head(ir)) && al_eq(head(head(ir)), sym("lbl"))) {
+            nth(1, head(ir))
+        } else {
+            None
+        };
+        if (stringp(lbl) && need.contains_key(lbl)) {
+            let st = xa_obj_fs_a64_strip_fn(ir, need);
+            if st.is_none() {
+                panic!("{}", concat("--freestanding rejected non-freestanding AArch64 helper ", lbl));
+            } else {
+                xa_obj_fs_a64_emit_helpers(tail(u_irs), need, cons(st, acc))
+            }
+        } else {
+            xa_obj_fs_a64_emit_helpers(tail(u_irs), need, acc)
+        }
+    }
+}
+
+// local
+fn xa_obj_fs_a64_tramps_loop(exps: Val, fn_lbl_map: Val, idx: Val, need: Val, acc: Val) -> Val {
+    if exps.is_none() {
+        cons(xa_obj_flatten_irs_rev(reverse(acc), None), need)
+    } else {
+        let d = head(exps);
+        let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
+        let r = xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need);
+        xa_obj_fs_a64_tramps_loop(tail(exps), fn_lbl_map, idx, tail(r), cons(head(r), acc))
+    }
+}
+
+/// Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
+pub fn xa_obj_build_a64_freestanding_ir(lmod1: Val, cmod0: Val, top_fn: Val, exps: Val, exts: Val, cbs: Val, lib_pfx: Val, fn_lbl_map: Val, u_irs: Val) -> Val {
+    let _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs);
+    let idx = xa_be_a64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, HashMap::new());
+    let tr = xa_obj_fs_a64_tramps_loop(exps, fn_lbl_map, idx, HashMap::new(), None);
+    let help_ir = xa_obj_fs_a64_emit_helpers(u_irs, tail(tr), None);
+    let code_all = xa_append_fast(xa_obj_fs_a64_lifecycle(lib_pfx), xa_append_fast(head(tr), help_ir));
+    let data_all = xa_be_a64_x86data_to_a64_loop(xa_obj_fs_data_x64(), None);
+    let gdefs = xa_append_fast(xa_obj_life_names_opt(lib_pfx, None), xa_obj_export_c_syms(exps, None));
+    vec![code_all, data_all, 0, gdefs, None, xa_cmod_xcmdbg(cmod0)]
 }
 

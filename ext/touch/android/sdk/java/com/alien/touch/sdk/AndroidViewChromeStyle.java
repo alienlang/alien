@@ -6,6 +6,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.view.Gravity;
@@ -58,6 +59,8 @@ final class AndroidViewChromeStyle {
                 View c = vg.getChildAt(i);
                 if (c instanceof PooledTextView) {
                     ((PooledTextView) c).applyColor(color);
+                } else if (c instanceof PooledButton) {
+                    ((PooledButton) c).applyColor(color);
                 } else if (c instanceof TextView) {
                     TextView tv = (TextView) c;
                     ColorStateList cur = tv.getTextColors();
@@ -95,8 +98,9 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    static void applyChromeRole(NodeRecord rec, String role, boolean isDarkSurface,
-                                float density, ThemeSyncCallback themeSync) {
+    /** Apply M3 chrome role styling; returns true when background/clip props changed and need flushing. */
+    static boolean applyChromeRole(NodeRecord rec, String role, boolean isDarkSurface,
+                                   float density, ThemeSyncCallback themeSync) {
         rec.chromeRole = role;
         View v = rec.view;
         if ("chrome:root".equals(role)) {
@@ -105,29 +109,30 @@ final class AndroidViewChromeStyle {
                 themeSync.onRootTheme(dark);
                 /* Native Material 3 Surface canvas (#FEF7FF light / #141218 dark). */
                 rec.bgColor = dark ? 0xFF141218 : 0xFFFEF7FF;
-                applyBackground(rec);
+                return true;
             }
+            return false;
         } else if ("chrome:nav".equals(role)) {
             /* Material 3 TopAppBar tonal surface */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF141218 : 0xFFFEF7FF;
-            applyBackground(rec);
             setChromeElevation(rec, 0f);
+            return true;
         } else if ("chrome:tabbar".equals(role)) {
             /* Material 3 NavigationBar SurfaceContainer */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF211F26 : 0xFFF3EDF7;
-            applyBackground(rec);
             setChromeElevation(rec, 3f * density);
+            return true;
         } else if ("chrome:tab_active".equals(role)) {
             /* Material 3 Active Indicator Stadium Pill (64x32dp lavender container) */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF4A4458 : 0xFFE8DEF8;
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
-            applyBackground(rec);
             tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
                 isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
+            return true;
         } else if ("chrome:chip".equals(role)) {
             /* Material 3 Outlined FilterChip (8dp M3 corners, 1dp outline) */
             rec.hasBgColor = true;
@@ -138,7 +143,7 @@ final class AndroidViewChromeStyle {
             rec.borderWidthPx = Math.max(1, (int) Math.round(1.0 * density));
             rec.hasBorderColor = true;
             rec.borderColor = isDarkSurface ? 0xFF938F99 : 0xFF79747E;
-            applyBackground(rec);
+            return true;
         } else if ("chrome:chip_active".equals(role)) {
             /* Material 3 Selected FilterChip (Secondary Container tonal fill, 8dp corners) */
             rec.hasBgColor = true;
@@ -147,24 +152,24 @@ final class AndroidViewChromeStyle {
             rec.radiusPx = 8f * density;
             rec.hasBorderWidth = false;
             rec.borderWidthPx = 0;
-            applyBackground(rec);
             tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
                 isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
+            return true;
         } else if ("chrome:action_btn".equals(role)) {
             /* Material 3 Tonal IconButton */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF332D41 : 0xFFE8DEF8;
-            applyBackground(rec);
             tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
                 isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
+            return true;
         } else if ("chrome:fab".equals(role)) {
             /* Material 3 Primary Container Floating Action Button (16dp squircle) */
             rec.hasBgColor = true;
             rec.bgColor = isDarkSurface ? 0xFF4F378B : 0xFFEADDFF;
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
-            applyBackground(rec);
             setChromeElevation(rec, 6f * density);
+            return true;
         } else if ("chrome:card".equals(role)) {
             /* Material 3 Elevated / Outlined Card (SurfaceContainerLow + 16dp corners) */
             rec.hasBgColor = true;
@@ -175,9 +180,8 @@ final class AndroidViewChromeStyle {
             rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
             rec.hasBorderColor = true;
             rec.borderColor = isDarkSurface ? 0xFF49454F : 0xFFCAC4D0;
-            applyBackground(rec);
             setChromeElevation(rec, 1.5f * density);
-            applyRoundedClip(rec);
+            return true;
         } else if ("chrome:glass_pill".equals(role)) {
             rec.hasBgColor = true;
             rec.bgColor = 0xD91D1B20;
@@ -185,11 +189,13 @@ final class AndroidViewChromeStyle {
             rec.borderWidthPx = Math.max(1, (int) Math.round(0.75 * density));
             rec.hasBorderColor = true;
             rec.borderColor = 0x40FFFFFF;
-            applyBackground(rec);
             setChromeElevation(rec, 4f * density);
+            return true;
         } else if ("chrome:heart_burst".equals(role)) {
             setChromeElevation(rec, 8f * density);
+            return false;
         }
+        return false;
     }
 
     static void setChromeElevation(NodeRecord rec, float elevation) {
@@ -205,20 +211,27 @@ final class AndroidViewChromeStyle {
             || v.getTranslationZ() != (button != null ? button.defaultTranslationZ : 0f));
     }
 
-    static void applyRoundedClip(NodeRecord rec) {
+    static boolean usesRoundedClip(NodeRecord rec) {
+        return rec.view instanceof ImageView
+            || "chrome:glass_pill".equals(rec.chromeRole)
+            || "chrome:card".equals(rec.chromeRole);
+    }
+
+    static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
         final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
         if (rad == rec.appliedClipRadius) {
             return;
         }
-        if (rad > 0f && (rec.view instanceof ImageView
-                || "chrome:glass_pill".equals(rec.chromeRole)
-                || "chrome:card".equals(rec.chromeRole))) {
+        if (rad > 0f && usesRoundedClip(rec)) {
             ViewOutlineProvider existing = rec.view.getOutlineProvider();
             if (existing instanceof RoundRectOutlineProvider) {
                 ((RoundRectOutlineProvider) existing).radius = rad;
                 rec.view.invalidateOutline();
             } else {
-                rec.view.setOutlineProvider(new RoundRectOutlineProvider(rad));
+                RoundRectOutlineProvider provider = (pool != null)
+                    ? pool.obtainOutlineProvider(rad)
+                    : new RoundRectOutlineProvider(rad);
+                rec.view.setOutlineProvider(provider);
             }
             rec.view.setClipToOutline(true);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
@@ -226,50 +239,88 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    static void applyBackground(NodeRecord rec) {
-        if (!rec.hasBgColor && !rec.hasRadius && !rec.hasBorderWidth) {
-            if (rec.bgDrawable != null) {
+    static void applyBackground(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
+        rec.bgDirty = false;
+        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
+        final int bw = (rec.hasBorderWidth && rec.borderWidthPx > 0) ? rec.borderWidthPx : 0;
+        if (!rec.hasBgColor && rad == 0f && bw == 0) {
+            if (rec.bgDrawable != null || rec.appliedBgMode != AndroidViewTypes.BG_MODE_NONE) {
+                GradientDrawable old = rec.bgDrawable;
                 rec.bgDrawable = null;
+                rec.appliedBgMode = AndroidViewTypes.BG_MODE_NONE;
+                rec.appliedBgColor = 0;
                 rec.appliedBgRadius = -1f;
                 rec.appliedBorderW = -1;
+                rec.appliedBorderColor = 0;
                 rec.view.setBackground(null);
+                if (old != null && pool != null) {
+                    pool.recycleBgDrawable(old);
+                }
                 rec.setDirty(AndroidViewTypes.DIRTY_BACKGROUND, rec.view instanceof PooledButton
                     && ((PooledButton) rec.view).defaultBackground != null);
             }
             return;
         }
         final int bg = rec.hasBgColor ? rec.bgColor : Color.TRANSPARENT;
-        final float rad = (rec.hasRadius && rec.radiusPx > 0f) ? rec.radiusPx : 0f;
-        final int bw = (rec.hasBorderWidth && rec.borderWidthPx > 0) ? rec.borderWidthPx : 0;
+        /* Solid-rect fast path: use View.setBackgroundColor(bg) instead of allocating/binding a GradientDrawable. */
+        if (rad == 0f && bw == 0) {
+            if (rec.appliedBgMode == AndroidViewTypes.BG_MODE_SOLID && rec.appliedBgColor == bg) {
+                applyRoundedClip(rec, pool);
+                return;
+            }
+            GradientDrawable old = rec.bgDrawable;
+            rec.bgDrawable = null;
+            /* Never mutate a PooledButton's themed ColorDrawable defaultBackground in place. */
+            if (rec.view instanceof PooledButton) {
+                android.graphics.drawable.Drawable defBg = ((PooledButton) rec.view).defaultBackground;
+                if (defBg instanceof ColorDrawable && rec.view.getBackground() == defBg) {
+                    rec.view.setBackground(null);
+                }
+            }
+            rec.view.setBackgroundColor(bg);
+            if (old != null && pool != null) {
+                pool.recycleBgDrawable(old);
+            }
+            rec.appliedBgMode = AndroidViewTypes.BG_MODE_SOLID;
+            rec.appliedBgColor = bg;
+            rec.appliedBgRadius = 0f;
+            rec.appliedBorderW = 0;
+            rec.appliedBorderColor = 0;
+            rec.dirtyFlags |= AndroidViewTypes.DIRTY_BACKGROUND;
+            applyRoundedClip(rec, pool);
+            return;
+        }
         final int bc = (bw > 0) ? (rec.hasBorderColor ? rec.borderColor : Color.BLACK) : Color.TRANSPARENT;
         GradientDrawable d = rec.bgDrawable;
-        boolean newlyCreated = (d == null);
-        if (!newlyCreated
+        boolean newlyBound = (d == null);
+        if (!newlyBound
+                && rec.appliedBgMode == AndroidViewTypes.BG_MODE_GRADIENT
                 && bg == rec.appliedBgColor
                 && rad == rec.appliedBgRadius
                 && bw == rec.appliedBorderW
                 && bc == rec.appliedBorderColor) {
-            applyRoundedClip(rec);
+            applyRoundedClip(rec, pool);
             return;
         }
-        if (newlyCreated) {
-            d = new GradientDrawable();
+        if (newlyBound) {
+            d = (pool != null) ? pool.obtainBgDrawable() : new GradientDrawable();
             rec.bgDrawable = d;
         }
         d.setColor(bg);
         d.setCornerRadius(rad);
         d.setStroke(bw, bc);
+        rec.appliedBgMode = AndroidViewTypes.BG_MODE_GRADIENT;
         rec.appliedBgColor = bg;
         rec.appliedBgRadius = rad;
         rec.appliedBorderW = bw;
         rec.appliedBorderColor = bc;
-        if (newlyCreated) {
+        if (newlyBound) {
             rec.view.setBackground(d);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_BACKGROUND;
         } else {
             rec.view.invalidate();
         }
-        applyRoundedClip(rec);
+        applyRoundedClip(rec, pool);
     }
 
     static void applyEditTextValueSuppressed(EditText et, TextFieldState st, String target) {

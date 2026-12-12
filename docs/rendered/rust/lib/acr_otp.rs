@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 14 structs | 52 effectful]
+// [Alien pure view (rust) | 66 fns, 14 structs | 53 effectful]
 // effects: spawn=8
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -169,6 +169,27 @@ pub mod acr_otp {
         }
     }
 
+    /// Consume a one-shot proxy's terminal DOWN so completed calls leave zero stale mail.
+    // local
+    // !caps: !actors
+    fn otp_await_down<M>(p: Pid<M>) -> bool {
+        let __xar_msg = recv_timeout(1000); // recv-match
+        match __xar_msg {
+            None => {
+                None
+            }
+            Some(__xar_m) => {
+                if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                    (|from| (from == p))(head(tail(__xar_m)))) {
+                    let from = head(tail(__xar_m));
+                    true
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
     // local
     // !caps: (!io !actors)
@@ -176,72 +197,125 @@ pub mod acr_otp {
         recv_match_opt(timeout_ms, timeout_ms, None, (acr_otp::GenReply::GenCallReply(r2, reply))(_when, (r2 == ref_), cons(true, reply)), (vec![sym("exit"), p, _wild])(_when, (p == srv), None), (vec![sym(":down"), mr, _wild, _wild])(_when, ((mref > 0) && (mr == mref)), None))
     }
 
-    /// One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
-    /// forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
+    /// One-shot call proxy: sends the request before linking srv (so a send failure such as full
+    /// mailbox or unserializable payload can never propagate an abnormal exit signal into srv),
+    /// then watches srv through a removable link (or cancellable remote monitor) and forwards one outcome.
     // local
     // !caps: (!io !actors)
     fn gen_call_proxy<Q, R, K>(srv: Pid<GenMsg<Q, R, K>>, req: Q, ref_: i64, caller: Pid<GenReply<R>>, timeout_ms: i64) -> Symbol {
         sup::trap_exit(true);
-        sup::link(srv);
         let me: Pid<GenReply<R>> = self_();
-        let mref = {
-            let __xar_msg = recv_timeout(0); // recv-match
-            match __xar_msg {
-                None => {
-                    0
-                }
-                Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p, why| ((p == srv) && al_eq(why, sym("noproc"))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                        let p = head(tail(__xar_m));
-                        let why = head(tail(tail(__xar_m)));
-                        let m = monitor(srv);
-                        if numberp(m) {
-                            al_wrap((m + 0))
-                        } else {
-                            -1
-                        }
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-        if (mref < 0) {
+        if (!al_truthy(&(__acr_rt_pid_alive(srv)))) {
             send(caller, acr_otp::GenReply::GenCallFailed(ref_));
             sym("noproc")
         } else {
             send(srv, acr_otp::GenMsg::GenCall(ref_, me, req));
-            let got = gen_proxy_wait(srv, ref_, mref, timeout_ms);
-            if (mref > 0) {
-                otp_demonitor(mref);
-            } else {
+            sup::link(srv);
+            let early = {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_otp::GenReply::GenCallReply(r2, reply) if (r2 == ref_) => {
+                                cons(true, reply)
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            if (!early.is_none()) {
                 sup::unlink(srv);
-            }
-            if got.is_none() {
-                send(caller, acr_otp::GenReply::GenCallFailed(ref_));
+                send(caller, acr_otp::GenReply::GenCallReply(ref_, tail(early)));
+                sym("done")
             } else {
-                send(caller, acr_otp::GenReply::GenCallReply(ref_, tail(got)));
+                let mref = {
+                    let __xar_msg = recv_timeout(0); // recv-match
+                    match __xar_msg {
+                        None => {
+                            0
+                        }
+                        Some(__xar_m) => {
+                            if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                (|p, why| ((p == srv) && al_eq(why, sym("noproc"))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                                let p = head(tail(__xar_m));
+                                let why = head(tail(tail(__xar_m)));
+                                let m = monitor(srv);
+                                if numberp(m) {
+                                    al_wrap((m + 0))
+                                } else {
+                                    -1
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if (mref < 0) {
+                    let late = {
+                        let __xar_msg = recv_timeout(0); // recv-match
+                        match __xar_msg {
+                            None => {
+                                None
+                            }
+                            Some(__xar_m) => {
+                                match __xar_m {
+                                    acr_otp::GenReply::GenCallReply(r2, reply) if (r2 == ref_) => {
+                                        cons(true, reply)
+                                    }
+                                    _ => None
+                                }
+                            }
+                        }
+                    };
+                    if late.is_none() {
+                        send(caller, acr_otp::GenReply::GenCallFailed(ref_));
+                    } else {
+                        send(caller, acr_otp::GenReply::GenCallReply(ref_, tail(late)));
+                    }
+                    sym("noproc")
+                } else {
+                    let got = gen_proxy_wait(srv, ref_, mref, timeout_ms);
+                    if (mref > 0) {
+                        otp_demonitor(mref);
+                    } else {
+                        sup::unlink(srv);
+                    }
+                    if got.is_none() {
+                        send(caller, acr_otp::GenReply::GenCallFailed(ref_));
+                    } else {
+                        send(caller, acr_otp::GenReply::GenCallReply(ref_, tail(got)));
+                    }
+                    sym("done")
+                }
             }
-            sym("done")
         }
     }
 
-    /// Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
-    /// list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
+    /// Synchronous call with crash fast-fail and timeout; a monitored one-shot proxy keeps the server's
+    /// monitor list bounded, absorbs late replies, and fast-fails if sending the request fails.
     // !caps: (!io !actors)
     pub fn gen_call<Q, R, K>(srv: Pid<GenMsg<Q, R, K>>, req: Q, timeout_ms: i64) -> Option<R> {
-        gen_flush_stale();
-        let me: Pid<GenReply<R>> = self_();
-        let ref__2 = otp_fresh_ref();
-        let tms = (if (timeout_ms < 0) { -1 } else { otp_clamp_ms(timeout_ms) });
-        let _p_2 = spawn(
-            (|| {
-                gen_call_proxy(srv, req, ref__2, me, tms)
-            }),
+        if (!al_truthy(&(__acr_rt_pid_alive(srv)))) {
             None
-        );
-        recv_match_opt(tms, al_wrap((tms + 2000)), None, (acr_otp::GenReply::GenCallReply(r2, reply))(_when, (r2 == ref__2), reply), acr_otp::GenReply::GenCallFailed(r2)(_when, (r2 == ref__2), None))
+        } else {
+            gen_flush_stale();
+            let me: Pid<GenReply<R>> = self_();
+            let ref__2 = otp_fresh_ref();
+            let tms = (if (timeout_ms < 0) { -1 } else { otp_clamp_ms(timeout_ms) });
+            let proxy = spawn(
+                (|| {
+                    gen_call_proxy(srv, req, ref__2, me, tms)
+                }),
+                None
+            );
+            monitor(proxy);
+            recv_match_opt(tms, al_wrap((tms + 2000)), None, (acr_otp::GenReply::GenCallReply(r2, reply))(_when, (r2 == ref__2), otp_await_down(proxy), reply), acr_otp::GenReply::GenCallFailed(r2)(_when, (r2 == ref__2), otp_await_down(proxy), None), (vec![sym("down"), p, _wild])(_when, (p == proxy), None))
+        }
     }
 
     /// Asynchronous fire-and-forget cast to a gen-server.
@@ -326,6 +400,7 @@ pub mod acr_otp {
         DynSupTermChild(i64, Pid<DynSupReply<M>>, Symbol),
         DynSupWhichChildren(i64, Pid<DynSupReply<M>>),
         DynSupStop(i64, Pid<DynSupReply<M>>),
+        DynSupChildLinked(Pid<M>),
     }
 
     /// Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
@@ -354,19 +429,37 @@ pub mod acr_otp {
         }
     }
 
-    /// Spawn a child that links itself to the supervisor before running its body, so a fast
-    /// normal exit can never race the link into a spurious noproc crash report.
+    /// Spawn a child that links itself to the supervisor and confirms the link before running its body,
+    /// preventing both spurious noproc reports on fast normal exit and unlinked ghost children if killed
+    /// immediately after dyn-sup-start-child returns.
     // local
     // !caps: (!actors !ef)
     fn dsup_spawn_child<M, R>(sup_self: Pid<DynSupCmd<M>>, body: impl Fn(Symbol) -> R, cid: Symbol) -> Pid<M> {
         let c: Pid<M> = spawn(
             (|| {
                 sup::link(sup_self);
+                {
+                    let me: Pid<M> = self_();
+                    send(sup_self, acr_otp::DynSupCmd::DynSupChildLinked(me));
+                }
                 body(cid)
             }),
             None
         );
-        c
+        let __xar_msg = recv_timeout(5000); // recv-match
+        match __xar_msg {
+            None => {
+                c
+            }
+            Some(__xar_m) => {
+                match __xar_m {
+                    acr_otp::DynSupCmd::DynSupChildLinked(p) if (p == c) => {
+                        c
+                    }
+                    _ => None
+                }
+            }
+        }
     }
 
     /// Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
@@ -1099,50 +1192,105 @@ pub mod acr_otp {
         ))
     }
 
-    /// One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
-    /// crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+    /// One-shot submit proxy: sends TpSubmit before linking pool (so a send failure cannot propagate an
+    /// abnormal exit into pool), then watches pool via a removable link or remote monitor.
     // local
     // !caps: (!io !actors)
     fn tp_submit_proxy<A, R>(pool: Pid<TaskPoolCmd<A, R>>, arg: A, ref_: i64, dl: i64, caller: Pid<TaskPoolReply<R>>, timeout_ms: i64) -> Symbol {
         sup::trap_exit(true);
-        sup::link(pool);
         let me: Pid<TaskPoolReply<R>> = self_();
-        let mref = {
-            let __xar_msg = recv_timeout(0); // recv-match
-            match __xar_msg {
-                None => {
-                    0
-                }
-                Some(__xar_m) => {
-                    if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
-                        (|p, why| ((p == pool) && al_eq(why, sym("noproc"))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
-                        let p = head(tail(__xar_m));
-                        let why = head(tail(tail(__xar_m)));
-                        let m = monitor(pool);
-                        if numberp(m) {
-                            al_wrap((m + 0))
-                        } else {
-                            -1
-                        }
-                    } else {
-                        None
-                    }
-                }
-            }
-        };
-        if (mref < 0) {
+        if (!al_truthy(&(__acr_rt_pid_alive(pool)))) {
             send(caller, acr_otp::TaskPoolReply::TpError(ref_));
             sym("noproc")
         } else {
             send(pool, acr_otp::TaskPoolCmd::TpSubmit(ref_, me, arg, dl));
-            let rep = tp_proxy_wait(pool, ref_, mref, timeout_ms);
-            if (mref > 0) {
-                otp_demonitor(mref);
-            } else {
+            sup::link(pool);
+            let early = {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_otp::TaskPoolReply::TpResult(r2, result) if (r2 == ref_) => {
+                                acr_otp::TaskPoolReply::TpResult(ref_, result)
+                            }
+                            acr_otp::TaskPoolReply::TpError(r2) if (r2 == ref_) => {
+                                acr_otp::TaskPoolReply::TpError(ref_)
+                            }
+                            acr_otp::TaskPoolReply::TpFull(r2) if (r2 == ref_) => {
+                                acr_otp::TaskPoolReply::TpFull(ref_)
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            if (!early.is_none()) {
                 sup::unlink(pool);
+                send(caller, early);
+                sym("done")
+            } else {
+                let mref = {
+                    let __xar_msg = recv_timeout(0); // recv-match
+                    match __xar_msg {
+                        None => {
+                            0
+                        }
+                        Some(__xar_m) => {
+                            if ((is_pair(__xar_m) && (head(__xar_m) == sym("exit")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
+                                (|p, why| ((p == pool) && al_eq(why, sym("noproc"))))(head(tail(__xar_m)), head(tail(tail(__xar_m))))) {
+                                let p = head(tail(__xar_m));
+                                let why = head(tail(tail(__xar_m)));
+                                let m = monitor(pool);
+                                if numberp(m) {
+                                    al_wrap((m + 0))
+                                } else {
+                                    -1
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+                if (mref < 0) {
+                    let late = {
+                        let __xar_msg = recv_timeout(0); // recv-match
+                        match __xar_msg {
+                            None => {
+                                acr_otp::TaskPoolReply::TpError(ref_)
+                            }
+                            Some(__xar_m) => {
+                                match __xar_m {
+                                    acr_otp::TaskPoolReply::TpResult(r2, result) if (r2 == ref_) => {
+                                        acr_otp::TaskPoolReply::TpResult(ref_, result)
+                                    }
+                                    acr_otp::TaskPoolReply::TpError(r2) if (r2 == ref_) => {
+                                        acr_otp::TaskPoolReply::TpError(ref_)
+                                    }
+                                    acr_otp::TaskPoolReply::TpFull(r2) if (r2 == ref_) => {
+                                        acr_otp::TaskPoolReply::TpFull(ref_)
+                                    }
+                                    _ => None
+                                }
+                            }
+                        }
+                    };
+                    send(caller, late);
+                    sym("noproc")
+                } else {
+                    let rep = tp_proxy_wait(pool, ref_, mref, timeout_ms);
+                    if (mref > 0) {
+                        otp_demonitor(mref);
+                    } else {
+                        sup::unlink(pool);
+                    }
+                    send(caller, rep);
+                    sym("done")
+                }
             }
-            send(caller, rep);
-            sym("done")
         }
     }
 
@@ -1158,13 +1306,14 @@ pub mod acr_otp {
             let ref__2 = otp_fresh_ref();
             let tms = (if (timeout_ms < 0) { -1 } else { otp_clamp_ms(timeout_ms) });
             let dl = (if (tms < 0) { 0 } else { al_wrap((sys_time_ns() + al_wrap((tms * 1000000)))) });
-            let _p_2 = spawn(
+            let proxy = spawn(
                 (|| {
                     tp_submit_proxy(pool, arg, ref__2, dl, me, tms)
                 }),
                 None
             );
-            recv_match_opt(tms, al_wrap((tms + 2000)), None, (acr_otp::TaskPoolReply::TpResult(r2, result))(_when, (r2 == ref__2), result), acr_otp::TaskPoolReply::TpError(r2)(_when, (r2 == ref__2), None), acr_otp::TaskPoolReply::TpFull(r2)(_when, (r2 == ref__2), None))
+            monitor(proxy);
+            recv_match_opt(tms, al_wrap((tms + 2000)), None, (acr_otp::TaskPoolReply::TpResult(r2, result))(_when, (r2 == ref__2), otp_await_down(proxy), result), acr_otp::TaskPoolReply::TpError(r2)(_when, (r2 == ref__2), otp_await_down(proxy), None), acr_otp::TaskPoolReply::TpFull(r2)(_when, (r2 == ref__2), otp_await_down(proxy), None), (vec![sym("down"), p, _wild])(_when, (p == proxy), None))
         }
     }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 212 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2303,10 +2303,34 @@ function xaeRevOnto(acc, tail_2) {
 }
 
 /**
- * Rewrites ADT variant constructors and field types, qualifying variant names with the enclosing module and keeping
- * malformed variants and an improper variant tail verbatim for the expanded `data` validator.
+ * Auto-promotes bare-symbol field specs naming a 0-arity module/imported/outer type, in-scope value generic
+ * type parameter, or nullary builtin value type to `(<low> <Type>)` before module qualification, preserving
+ * improper tails verbatim so malformed field lists stay rejected.
  */
-function xaeModRwDataVars(vars, curmod, tpset, env, acc) {
+function xaeModPromoteFields(fields, typs, tpset, acc) {
+  if ((fields === null)) {
+    return reverse(acc);
+  } else if ((!pairp(fields))) {
+    return xaeRevOnto(acc, fields);
+  } else {
+    const sp = head(fields);
+    const bare = (symbolp(sp) && (al_bool((!(sp === null))) && al_bool((!(al_eq(sp, true))))));
+    if ((bare === null)) {
+      return xaeModPromoteFields(tail(fields), typs, tpset, cons(sp, acc));
+    } else {
+      const fnm = stringDowncase(al_str(sp));
+      const ar = (typs.get(fnm) ?? null);
+      const prom = (numberp(ar) ? al_bool((ar === 0n)) : ((tpset.has(fnm) && (al_len(fnm) > 0n) && (!(al_at(fnm, 0n) === 33n))) ? true : xaePromotableBuiltinP(sp)));
+      return xaeModPromoteFields(tail(fields), typs, tpset, cons((al_truthy(prom) ? [stringToSymbol(fnm), sp] : sp), acc));
+    }
+  }
+}
+
+/**
+ * Rewrites ADT variant constructors and field types, auto-promoting bare 0-arity type fields before qualifying
+ * variant names and field types, and keeping malformed variants and improper tails verbatim.
+ */
+function xaeModRwDataVars(vars, curmod, typs, tpset, env, acc) {
   if ((vars === null)) {
     return reverse(acc);
   } else if ((!pairp(vars))) {
@@ -2316,14 +2340,15 @@ function xaeModRwDataVars(vars, curmod, tpset, env, acc) {
     if (symbolp(v)) {
       const vn = stringDowncase(al_str(v));
       const nv = ((curmod === null) ? v : stringToSymbol((curmod + "/" + vn)));
-      return xaeModRwDataVars(tail(vars), curmod, tpset, env, cons(nv, acc));
+      return xaeModRwDataVars(tail(vars), curmod, typs, tpset, env, cons(nv, acc));
     } else if (pairp(v)) {
       const vn = stringDowncase(al_str(head(v)));
       const nv = ((curmod === null) ? head(v) : stringToSymbol((curmod + "/" + vn)));
-      const rfs = xaeModRwStructFields(tail(v), tpset, env, null);
-      return xaeModRwDataVars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc));
+      const fspecs = xaeModPromoteFields(tail(v), typs, tpset, null);
+      const rfs = xaeModRwStructFields(fspecs, tpset, env, null);
+      return xaeModRwDataVars(tail(vars), curmod, typs, tpset, env, cons(cons(nv, rfs), acc));
     } else {
-      return xaeModRwDataVars(tail(vars), curmod, tpset, env, cons(v, acc));
+      return xaeModRwDataVars(tail(vars), curmod, typs, tpset, env, cons(v, acc));
     }
   }
 }
@@ -2796,7 +2821,8 @@ function xaeModRwTopListU(outerTypes, forms, env, stk, acc) {
         const _pchk = (al_truthy(xaeProperListP(f)) ? true : xaeRaise("Struct error: malformed struct form"));
         const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
         const typs = mapMerge(outerTypes, xaeModAllTypesMap(env));
-        const fields = xaeModRawStructFields(tail(tail(f)), tpset, typs);
+        const fields0 = xaeModRawStructFields(tail(tail(f)), tpset, typs);
+        const fields = xaeModPromoteFields(fields0, typs, tpset, null);
         const qname = ((curmod === null) ? al_at(hinfo, 0n) : (curmod + "/" + al_at(hinfo, 0n)));
         const _fchk = xaeValidateFields(fields, "Struct error", qname, new Map());
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
@@ -2805,8 +2831,9 @@ function xaeModRwTopListU(outerTypes, forms, env, stk, acc) {
       } else if (al_equal(hn, "data")) {
         const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
         const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
+        const typs = mapMerge(outerTypes, xaeModAllTypesMap(env));
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
-        const nvs = xaeModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
+        const nvs = xaeModRwDataVars(tail(tail(f)), curmod, typs, tpset, env, null);
         return xaeModRwTopListU(outerTypes, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if ((!(xaeProperListLenLoop(f, 0n) === 3n))) {

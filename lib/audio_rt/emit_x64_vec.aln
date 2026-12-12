@@ -13,7 +13,12 @@
     sfi-widen-ymm
     step-try-widen-vec8
     x64-try-cascade
-    emit-x64-cas-seg)
+    emit-x64-cas-seg
+    ReadoutChan RCRing RCConst
+    BulkReadoutPlan
+    try-bulk-readout
+    bulk-readout-extra-be
+    emit-x64-bulk-readout)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
@@ -107,6 +112,48 @@
        (mem-dep-free-p (cdr wrs) all span))
       (t nil)))
 
+  ;; True when `IExpr` `ix` references any variable name in map `m`.
+  (def- ix-uses-any-p ((ix ir/IExpr) (m (map str bool))) -> bool
+    (match ix
+      ((ir/IVar nm) (or (map-get m nm) nil))
+      ((ir/IAdd a b) (or (ix-uses-any-p a m) (ix-uses-any-p b m)))
+      ((ir/IMulc _ a) (ix-uses-any-p a m))
+      ((ir/IMask _ a) (ix-uses-any-p a m))
+      ((ir/IClamp _ _ a) (ix-uses-any-p a m))
+      (_ nil)))
+
+  ;; True when `Expr` `e` references any variable name in map `m` (as `XVar` or `IVar`).
+  (def- expr-uses-any-p ((e ir/Expr) (m (map str bool))) -> bool
+    (match e
+      ((ir/XVar nm) (or (map-get m nm) nil))
+      ((ir/XIdx ix) (ix-uses-any-p ix m))
+      ((ir/XLoad _ _ ix) (ix-uses-any-p ix m))
+      ((ir/XBlockIn _ ix) (ix-uses-any-p ix m))
+      ((ir/XFBin _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
+      ((ir/XFUn _ _ a) (expr-uses-any-p a m))
+      ((ir/XFma _ a b c) (or (expr-uses-any-p a m) (expr-uses-any-p b m) (expr-uses-any-p c m)))
+      ((ir/XFCmp _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
+      ((ir/XIBin _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
+      ((ir/XIUn _ _ a) (expr-uses-any-p a m))
+      ((ir/XICmp _ _ a b) (or (expr-uses-any-p a m) (expr-uses-any-p b m)))
+      ((ir/XSelect _ c a b) (or (expr-uses-any-p c m) (expr-uses-any-p a m) (expr-uses-any-p b m)))
+      ((ir/XGuard _ a r) (or (expr-uses-any-p a m) (expr-uses-any-p r m)))
+      ((ir/XCvt _ _ _ a) (expr-uses-any-p a m))
+      ((ir/XSplat _ a) (expr-uses-any-p a m))
+      ((ir/XExtract _ _ a) (expr-uses-any-p a m))
+      ((ir/XInsert _ _ a v) (or (expr-uses-any-p a m) (expr-uses-any-p v m)))
+      ((ir/XHadd _ a) (expr-uses-any-p a m))
+      ((ir/XDelayRead _ d) (expr-uses-any-p d m))
+      (_ nil)))
+
+  ;; Union two boolean name maps `ks` of `a` into `b`.
+  (def- map-union-loop ((ks (list str)) (b (map str bool))) -> (map str bool)
+    (if (null ks) b (map-union-loop (cdr ks) (map-put b (car ks) t))))
+
+  ;; Union two boolean variable-name maps.
+  (def- map-union-bool ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (map-union-loop (map-keys a) b))
+
   ;; True when `ty` is a widenable 32-bit lane type (`TF32x4` or `TMask4`) or scalar float/mask invariant.
   (def- v8-ok-ty-p ((ty ir/Ty)) -> bool
     (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)) (equal ty (ir/TF32))))
@@ -123,8 +170,8 @@
       ((ir/XIn _) e)
       ((ir/XLoad ty rn ix)
         (cond
-          ((and (equal ty (ir/TF32)) (ix-free-of-p ix vn)) e)
-          ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
+          ((and (equal ty (ir/TF32)) (ix-free-of-p ix vn) (not (ix-uses-any-p ix forbid))) e)
+          ((and (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))) (not (ix-uses-any-p ix forbid)))
            (if-some (pr (rewrite-vec8-ix-lin ix vn))
              (ir/XLoad ty rn (car pr))
              nil))
@@ -322,7 +369,344 @@
         ((ir/SFor _ _ _) (cons (reverse pre) (cons (car ss) (cdr ss))))
         (_ (split-single-sfor (cdr ss) (cons (car ss) pre))))))
 
-  ;; Try widening a single-`SFor` `SKFrame` step (e.g. W2 `svf16`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
+  ;; Substitute `vn -> 2*vn (+ 1 if hi)` and scalar local names `nm -> nm__hi` in `IExpr`.
+  (def- subst-lut-ix ((ix ir/IExpr) (vn str) (sc (map str bool)) (hi bool)) -> ir/IExpr
+    (match ix
+      ((ir/IVar nm)
+       (cond
+         ((equal nm vn) (if hi (ir/IAdd (ir/IMulc 2 (ir/IVar vn)) (ir/IConst 1)) (ir/IMulc 2 (ir/IVar vn))))
+         ((and hi (or (map-get sc nm) nil)) (ir/IVar (cat nm "__hi")))
+         (t ix)))
+      ((ir/IAdd a b) (ir/IAdd (subst-lut-ix a vn sc hi) (subst-lut-ix b vn sc hi)))
+      ((ir/IMulc c a) (ir/IMulc c (subst-lut-ix a vn sc hi)))
+      ((ir/IMask k a) (ir/IMask k (subst-lut-ix a vn sc hi)))
+      ((ir/IClamp lo hi0 a) (ir/IClamp lo hi0 (subst-lut-ix a vn sc hi)))
+      (_ ix)))
+
+  ;; Rewrite scalar LUT / accumulator expression `e` for lower (`hi=nil`, lanes `0..3`) or upper (`hi=t`, lanes `4..7`) half.
+  (def- subst-lut-expr ((e ir/Expr) (vn str) (sc (map str bool)) (wrs (list str)) (hi bool)) -> (? ir/Expr)
+    (match e
+      ((ir/XF32 _) e)
+      ((ir/XInt _ _) e)
+      ((ir/XVar nm)
+       (cond
+         ((equal nm vn) nil)
+         ((and hi (or (map-get sc nm) nil)) (ir/XVar (cat nm "__hi")))
+         (t e)))
+      ((ir/XIdx ix) (ir/XIdx (subst-lut-ix ix vn sc hi)))
+      ((ir/XLoad ty rn ix)
+       (if (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (null (member rn wrs)))
+         (ir/XLoad ty rn (subst-lut-ix ix vn sc hi))
+         nil))
+      ((ir/XExtract ty lane a)
+        (if (and (equal ty (ir/TF32x4)) (fx>= lane 0) (fx<= lane 3))
+          (match a
+            ((ir/XVar nm)
+              (if (or (equal nm vn) (map-get sc nm) nil)
+                nil
+                (ir/XExtract ty (if hi (fx+ lane 4) lane) a)))
+            (_ nil))
+          nil))
+      ((ir/XInsert ty lane a v)
+        (if (and (equal ty (ir/TF32x4)) (fx>= lane 0) (fx<= lane 3))
+          (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+            (if-some (v1 (subst-lut-expr v vn sc wrs hi))
+              (ir/XInsert ty lane a1 v1)
+              nil)
+            nil)
+          nil))
+      ((ir/XSplat ty a)
+       (if (equal ty (ir/TF32x4))
+         (if-some (a1 (subst-lut-expr a vn sc wrs hi)) (ir/XSplat ty a1) nil) nil))
+      ((ir/XFBin op ty a b)
+        (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+          (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+            (ir/XFBin op ty a1 b1)
+            nil)
+          nil))
+      ((ir/XFUn op ty a)
+       (if-some (a1 (subst-lut-expr a vn sc wrs hi)) (ir/XFUn op ty a1) nil))
+      ((ir/XFma ty a b c)
+        (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+          (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+            (if-some (c1 (subst-lut-expr c vn sc wrs hi))
+              (ir/XFma ty a1 b1 c1)
+              nil)
+            nil)
+          nil))
+      ((ir/XFCmp op ty a b)
+        (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+          (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+            (ir/XFCmp op ty a1 b1)
+            nil)
+          nil))
+      ((ir/XIBin op ty a b)
+        (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+          (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+            (ir/XIBin op ty a1 b1)
+            nil)
+          nil))
+      ((ir/XIUn op ty a)
+       (if-some (a1 (subst-lut-expr a vn sc wrs hi)) (ir/XIUn op ty a1) nil))
+      ((ir/XICmp op ty a b)
+        (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+          (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+            (ir/XICmp op ty a1 b1)
+            nil)
+          nil))
+      ((ir/XSelect ty m a b)
+        (if-some (m1 (subst-lut-expr m vn sc wrs hi))
+          (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+            (if-some (b1 (subst-lut-expr b vn sc wrs hi))
+              (ir/XSelect ty m1 a1 b1)
+              nil)
+            nil)
+          nil))
+      ((ir/XGuard ty a r)
+       (if-some (a1 (subst-lut-expr a vn sc wrs hi))
+         (if-some (r1 (subst-lut-expr r vn sc wrs hi)) (ir/XGuard ty a1 r1) nil) nil))
+      ((ir/XCvt op fr to a)
+       (if-some (a1 (subst-lut-expr a vn sc wrs hi)) (ir/XCvt op fr to a1) nil))
+      ((ir/XHadd ty a)
+        (if (equal ty (ir/TF32x4))
+          (match a
+            ((ir/XVar nm)
+              (cond
+                ((or (equal nm vn) (map-get sc nm) nil) nil)
+                (hi
+                 (let ((f32 (ir/TF32)))
+                   (ir/XFBin (ir/FAdd) f32
+                     (ir/XFBin (ir/FAdd) f32 (ir/XExtract ty 4 a) (ir/XExtract ty 5 a))
+                     (ir/XFBin (ir/FAdd) f32 (ir/XExtract ty 6 a) (ir/XExtract ty 7 a)))))
+                (t (ir/XHadd ty a))))
+            (_ nil))
+          nil))
+      (_ nil)))
+
+  ;; True when `e` is a 4-lane `XInsert` pack `(XInsert 3 (XInsert 2 (XInsert 1 (XInsert 0 _ _) _) _) _)`.
+  (def- bare-pack4-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XInsert (ir/TF32x4) 3 (ir/XInsert (ir/TF32x4) 2 (ir/XInsert (ir/TF32x4) 1 (ir/XInsert (ir/TF32x4) 0 _ _) _) _) _) t)
+      (_ nil)))
+
+  ;; True when `e` is a 4-lane `XInsert` pack, optionally wrapped in `safe-v4` (`FFlush(XGuard(pack4, zero))`).
+  (def- pack4-xinsert-p ((e ir/Expr)) -> bool
+    (if (bare-pack4-p e) t
+      (match e
+        ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner _)) (bare-pack4-p inner))
+        (_ nil))))
+
+  ;; Emit `hi` or `lo` copy of scalar `SLet` batch `ss` into `acc` (reversed).
+  (def- emit-sc-half ((ss (list ir/Stmt)) (vn str) (sc (map str bool)) (wrs (list str)) (hi bool)
+                      (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss) acc
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if-some (e1 (subst-lut-expr e vn sc wrs hi))
+           (emit-sc-half (cdr ss) vn sc wrs hi (cons (ir/SLet (if hi (cat nm "__hi") nm) ty e1) acc))
+           nil))
+        (_ nil))))
+
+  ;; Emit `lo` pack `SLet`s (`nm__lo`) into `acc` (unwrapping `safe-v4` so it runs once on the 8-wide YMM result).
+  (def- emit-pk-lo ((pks (list ir/Stmt)) (vn str) (sc (map str bool)) (wrs (list str))
+                    (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null pks) acc
+      (match (car pks)
+        ((ir/SLet nm ty e)
+         (let ((core (match e ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner _)) inner) (_ e))))
+           (if-some (e1 (subst-lut-expr core vn sc wrs nil))
+             (emit-pk-lo (cdr pks) vn sc wrs (cons (ir/SLet (cat nm "__lo") ty e1) acc))
+             nil)))
+        (_ nil))))
+
+  ;; Emit `hi` pack `SLet`s (`nm__hi`) immediately followed by `vinsertf128 $1` (`XInsert 4`) + optional 8-wide `safe-v4`.
+  (def- emit-pk-hi ((pks (list ir/Stmt)) (vn str) (sc (map str bool)) (wrs (list str))
+                    (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null pks)
+      acc
+      (match (car pks)
+        ((ir/SLet nm ty e)
+          (let* ((safe-r (match e ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) _ r)) r) (_ nil)))
+                 (core (match e ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner _)) inner) (_ e))))
+            (if-some (e1 (subst-lut-expr core vn sc wrs t))
+              (let* ((hi-nm (cat nm "__hi"))
+                     (ins (ir/XInsert ty 4 (ir/XVar (cat nm "__lo")) (ir/XVar hi-nm)))
+                     (fin
+                       (if-some (r safe-r)
+                         (ir/XFUn (ir/FFlush) ty (ir/XGuard ty ins r))
+                         ins))
+                     (a1 (cons (ir/SLet hi-nm ty e1) acc))
+                     (a2 (cons (ir/SLet nm ty fin) a1)))
+                (emit-pk-hi (cdr pks) vn sc wrs a2))
+              nil)))
+        (_ nil))))
+
+  ;; True when `e` is a sound self-accumulator update on `acc` whose added term(s) reference no var in `osc`.
+  (def- lut-acc-rhs-ok-p ((acc str) (osc (map str bool)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a) b)
+       (and (equal a acc) (not (expr-uses-any-p b osc))))
+      ((ir/XFBin (ir/FAdd) (ir/TF32) a (ir/XVar b))
+       (and (equal b acc) (not (expr-uses-any-p a osc))))
+      ((ir/XFma (ir/TF32) a b (ir/XVar c))
+       (and (equal c acc) (not (expr-uses-any-p a osc)) (not (expr-uses-any-p b osc))))
+      ((ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar a) b)
+       (and (equal a acc) (not (expr-uses-any-p b osc))))
+      ((ir/XIBin (ir/IAddW) (ir/TI32) a (ir/XVar b))
+       (and (equal b acc) (not (expr-uses-any-p a osc))))
+      (_ nil)))
+
+  ;; Emit scalar accumulator `SSet` batch `accs` for one half (`hi=nil` then `hi=t`), renaming loop-local scalars via `all-sc`.
+  (def- emit-acc-half ((accs (list ir/Stmt)) (vn str) (all-sc (map str bool)) (wrs (list str)) (hi bool)
+                       (acc (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null accs) acc
+      (match (car accs)
+        ((ir/SSet nm e)
+         (if-some (e1 (subst-lut-expr e vn all-sc wrs hi))
+           (emit-acc-half (cdr accs) vn all-sc wrs hi (cons (ir/SSet nm e1) acc))
+           nil))
+        (_ nil))))
+
+  ;; Flush buffered scalar LUT statements (`scb` + `pkb`) into `out`, returning `(ok . out1)`.
+  (def- flush-lut-sc ((scb (list ir/Stmt)) (pkb (list ir/Stmt)) (vn str) (all-sc (map str bool))
+                      (wrs (list str)) (out (list ir/Stmt))) -> (pair bool (list ir/Stmt))
+    (if (and (null scb) (null pkb))
+      (cons t out)
+      (let ((scs (reverse scb))
+            (pks (reverse pkb)))
+        (if-some (o1 (emit-sc-half scs vn all-sc wrs nil out))
+          (if-some (o2 (emit-pk-lo pks vn all-sc wrs o1))
+            (if-some (o3 (emit-sc-half scs vn all-sc wrs t o2))
+              (if-some (o4 (emit-pk-hi pks vn all-sc wrs o3))
+                (cons t o4)
+                (cons nil nil))
+              (cons nil nil))
+            (cons nil nil))
+          (cons nil nil)))))
+
+  ;; Flush buffered scalar accumulator `SSet`s (`accb`) into `out`, returning `(ok . out1)`.
+  (def- flush-lut-acc ((accb (list ir/Stmt)) (vn str) (all-sc (map str bool))
+                       (wrs (list str)) (out (list ir/Stmt))) -> (pair bool (list ir/Stmt))
+    (if (null accb)
+      (cons t out)
+      (let ((as (reverse accb)))
+        (if-some (o1 (emit-acc-half as vn all-sc wrs nil out))
+          (if-some (o2 (emit-acc-half as vn all-sc wrs t o1))
+            (cons t o2)
+            (cons nil nil))
+          (cons nil nil)))))
+
+  ;; Rewrite `lbody` with 8-wide YMM vector ops, split lo/hi scalar LUT packs (`vinsertf128`), and exact lo-then-hi scalar accums.
+  ;; `all-sc` is the cumulative map of all loop-local scalar `SLet` names seen so far (never reset across flushes).
+  (def- rewrite-lut-loop ((ss (list ir/Stmt)) (vn str) (osc (map str bool)) (wrs (list str))
+                          (all-sc (map str bool)) (scb (list ir/Stmt)) (pkb (list ir/Stmt))
+                          (accb (list ir/Stmt)) (out (list ir/Stmt))) -> (? (list ir/Stmt))
+    (if (null ss)
+      (let ((r1 (flush-lut-sc scb pkb vn all-sc wrs out)))
+        (if (not (car r1)) nil
+          (let ((r2 (flush-lut-acc accb vn all-sc wrs (cdr r1))))
+            (if (car r2) (reverse (cdr r2)) nil))))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+          (cond
+            ((or (equal nm vn) (map-get osc nm) nil (map-get all-sc nm) nil)
+             nil)
+            ((or (equal ty (ir/TF32)) (equal ty (ir/TI32)))
+             (if (expr-uses-any-p e osc) nil
+               (let ((r0 (flush-lut-acc accb vn all-sc wrs out)))
+                 (cond
+                   ((not (car r0)) nil)
+                   ((null pkb)
+                    (rewrite-lut-loop (cdr ss) vn osc wrs (map-put all-sc nm t) (cons (car ss) scb) nil nil (cdr r0)))
+                   (t
+                    (let ((r1 (flush-lut-sc scb pkb vn all-sc wrs (cdr r0))))
+                      (if (not (car r1)) nil
+                        (rewrite-lut-loop (cdr ss) vn osc wrs (map-put all-sc nm t) (list (car ss)) nil nil (cdr r1)))))))))
+            ((and (equal ty (ir/TF32x4)) (pack4-xinsert-p e))
+             (if (expr-uses-any-p e osc) nil
+               (let ((r0 (flush-lut-acc accb vn all-sc wrs out)))
+                 (if (not (car r0)) nil
+                   (rewrite-lut-loop (cdr ss) vn osc wrs all-sc scb (cons (car ss) pkb) nil (cdr r0))))))
+            ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
+             (let ((r0 (flush-lut-sc scb pkb vn all-sc wrs out)))
+               (if (not (car r0)) nil
+                 (let ((r1 (flush-lut-acc accb vn all-sc wrs (cdr r0))))
+                   (if (not (car r1)) nil
+                     (let ((forb (map-union-bool all-sc osc)))
+                       (if-some (e1 (rewrite-vec8-expr e vn forb))
+                         (rewrite-lut-loop (cdr ss) vn osc wrs all-sc nil nil nil (cons (ir/SLet nm ty e1) (cdr r1)))
+                         nil)))))))
+            (t nil)))
+        ((ir/SStore ty rn ix v)
+         (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
+           (let ((r0 (flush-lut-sc scb pkb vn all-sc wrs out)))
+             (if (not (car r0)) nil
+               (let ((r1 (flush-lut-acc accb vn all-sc wrs (cdr r0))))
+                 (if (not (car r1)) nil
+                   (let ((forb (map-union-bool all-sc osc)))
+                     (if (ix-uses-any-p ix forb) nil
+                       (if-some (pr (rewrite-vec8-ix-lin ix vn))
+                         (if-some (v1 (rewrite-vec8-expr v vn forb))
+                           (rewrite-lut-loop (cdr ss) vn osc wrs all-sc nil nil nil
+                                             (cons (ir/SStore ty rn (car pr) v1) (cdr r1)))
+                           nil)
+                         nil)))))))))
+        ((ir/SSet nm e)
+         (if (or (not (or (map-get osc nm) nil)) (not (lut-acc-rhs-ok-p nm osc e))) nil
+           (let ((r0 (flush-lut-sc scb pkb vn all-sc wrs out)))
+             (if (not (car r0)) nil
+               (rewrite-lut-loop (cdr ss) vn osc wrs all-sc nil nil (cons (car ss) accb) (cdr r0))))))
+        (_ nil))))
+
+  ;; Collect outer scalar `TF32` `SLet` names from `pre` and verify `pre` is YMM-safe (scalar ops or uniform splat `TF32x4`).
+  (def- pre-lut-v8-scan ((ss (list ir/Stmt)) (osc (map str bool))) -> (? (map str bool))
+    (if (null ss) osc
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (cond
+           ((equal ty (ir/TF32)) (pre-lut-v8-scan (cdr ss) (map-put osc nm t)))
+           ((equal ty (ir/TI32)) (pre-lut-v8-scan (cdr ss) osc))
+           ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
+            (let ((ok (match e
+                        ((ir/XSplat (ir/TF32x4) _) t)
+                        (_ (not (null (rewrite-vec8-expr e "" (map))))))))
+              (if ok (pre-lut-v8-scan (cdr ss) osc) nil)))
+           (t nil)))
+        ((ir/SStore ty _ _ _)
+         (if (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (pre-lut-v8-scan (cdr ss) osc) nil))
+        (_ nil))))
+
+  ;; Verify `post` statements after widened LUT `SFor` are scalar-only (`SOut`/`SLet TF32`/`SStore TF32`).
+  (def- post-lut-v8-ok-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (match (car ss)
+        ((ir/SOut _ _) (post-lut-v8-ok-p (cdr ss)))
+        ((ir/SLet _ ty _) (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (post-lut-v8-ok-p (cdr ss))))
+        ((ir/SStore ty _ _ _) (and (or (equal ty (ir/TF32)) (equal ty (ir/TI32))) (post-lut-v8-ok-p (cdr ss))))
+        (_ nil))))
+
+  ;; Extract list of region names written by `SStore` in `wrs`.
+  (def- wrs-region-names ((wrs (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null wrs) acc (wrs-region-names (cdr wrs) (cons (car (car wrs)) acc))))
+
+  ;; Try widening a single-`SFor` `SKFrame` step with scalar LUT packs + scalar accums (`fm4_synth`, `wt_synth`).
+  (def- try-widen-lut-step ((st ir/Step) (pre (list ir/Stmt)) (vn str) (n i64)
+                            (lbody (list ir/Stmt)) (post (list ir/Stmt))) -> (? (pair ir/Step (map str bool)))
+    (let ((mem (collect-stmts-mem lbody vn nil nil)))
+      (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (post-lut-v8-ok-p post))
+              (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
+        nil
+        (if-some (osc (pre-lut-v8-scan pre (map)))
+          (let ((wrs (wrs-region-names (car mem) nil)))
+            (if-some (lb1 (rewrite-lut-loop lbody vn osc wrs (map) nil nil nil nil))
+              (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
+                     (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
+                                        (ir/step-ins st) (ir/step-outs st) body1)))
+                (cons st1 (map)))
+              nil))
+          nil))))
+
+  ;; Try widening a single-`SFor` `SKFrame` step (W2 `svf16`, `fm4_synth`, `wt_synth`) from 4-wide XMM to 8-wide YMM (`VEX.L=1`).
   ;; Returns `(widened-step . accum-v4s-map)` or `nil`.
   (def step-try-widen-vec8 ((st ir/Step)) -> (? (pair ir/Step (map str bool)))
     (if (not (equal (ir/step-kind st) (ir/SKFrame))) nil
@@ -330,20 +714,21 @@
         (let ((pre (car sp)) (sf (car (cdr sp))) (post (cdr (cdr sp))))
           (match sf
             ((ir/SFor vn n lbody)
-             (let ((mem (collect-stmts-mem lbody vn nil nil)))
-               (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (pre-v8-ok-p pre))
-                       (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
-                 nil
-                 (let ((outer (collect-outer-v4s pre (map))))
-                   (if-some (accums (scan-loop-accums lbody outer (map)))
-                     (if (not (tail-v8-ok-p post accums)) nil
-                       (if-some (lb1 (rewrite-frame-loop lbody vn accums nil))
-                         (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
-                                (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
-                                                   (ir/step-ins st) (ir/step-outs st) body1)))
-                           (cons st1 accums))
-                         nil))
-                     nil)))))
+             (let* ((mem (collect-stmts-mem lbody vn nil nil))
+                    (std (if (or (fx< n 2) (not (fx= (fxand n 1) 0)) (not (pre-v8-ok-p pre))
+                                 (not (mem-dep-free-p (car mem) (cdr mem) (fx* 4 n))))
+                           nil
+                           (let ((outer (collect-outer-v4s pre (map))))
+                             (if-some (accums (scan-loop-accums lbody outer (map)))
+                               (if (not (tail-v8-ok-p post accums)) nil
+                                 (if-some (lb1 (rewrite-frame-loop lbody vn accums nil))
+                                   (let* ((body1 (append pre (cons (ir/SFor vn (fxshr n 1) lb1) post)))
+                                          (st1 (ir/make-step (ir/step-node st) (ir/step-kind st)
+                                                             (ir/step-ins st) (ir/step-outs st) body1)))
+                                     (cons st1 accums))
+                                   nil))
+                               nil)))))
+               (if (not (null std)) std (try-widen-lut-step st pre vn n lbody post))))
             (_ nil)))
         nil)))
 
@@ -912,4 +1297,329 @@
            (rc (emit-cas-chans b3 p (opt/cas-hoist plan) chans ctx-s henv loc-base stride tmp-off lp1))
            ;; 4. Fast 8-wide NaN canonicalize `io_out`
            (b4 (emit-cas-canon-chans (car rc) p chans tmp-off)))
-      (cons b4 (ex/lp-reset-to lp (cdr rc))))))
+      (cons b4 (ex/lp-reset-to lp (cdr rc)))))
+
+  ;; ---- Bulk YMM Ring-Readout & Constant-Broadcast Fast Path (`SKBlock + SKFrame`) ----
+
+  (data ReadoutChan
+    (RCRing (out-ch i64) (src-rn str))
+    (RCConst (out-ch i64) (src-rn str) (src-idx i64)))
+
+  (struct BulkReadoutPlan
+    (idx-rn str)
+    (idx-off i64)
+    (blk-sz i64)
+    (mask-p bool)
+    (chans (list ReadoutChan)))
+
+  ;; True when every wire in `ws` is `(sc/WireIn _)`.
+  (def- ro-wires-in-p ((ws (list sc/Wire))) -> bool
+    (cond
+      ((null ws) t)
+      ((match (car ws) ((sc/WireIn _) t) (_ nil)) (ro-wires-in-p (cdr ws)))
+      (t nil)))
+
+  ;; True when all `SKBlock` steps in `sts`/`sws` read only `WireIn` (no `WireOut` feedback).
+  (def- ro-all-blk-wire-in-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
+    (if (null sts) t
+      (let ((ok (match (ir/step-kind (car sts))
+                  ((ir/SKBlock _) (ro-wires-in-p (car sws)))
+                  (_ t))))
+        (and ok (ro-all-blk-wire-in-p (cdr sts) (cdr sws))))))
+
+  ;; Find the index of the sole `SKFrame` step in `sts`, or `-1`.
+  (def- ro-find-sole-frame ((sts (list ir/Step)) (si i64) (found i64)) -> i64
+    (cond
+      ((null sts) found)
+      ((equal (ir/step-kind (car sts)) (ir/SKFrame))
+       (if (fx>= found 0) -1 (ro-find-sole-frame (cdr sts) (fx+ si 1) si)))
+      (t (ro-find-sole-frame (cdr sts) (fx+ si 1) found))))
+
+  ;; True when `ows` maps `0..co-1` 1-to-1 to `(WireOut fsi 0..co-1)`.
+  (def- ro-direct-outs-p ((ows (list sc/Wire)) (fsi i64) (c i64) (co i64)) -> bool
+    (cond
+      ((fx>= c co) (null ows))
+      ((null ows) nil)
+      (t (match (car ows)
+           ((sc/WireOut si pt)
+            (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
+           (_ nil)))))
+
+  ;; True when any statement in `ss` writes `rn` at a non-constant index, at `idx-off` with a non-constant
+  ;; or out-of-range (`< 0` or `>= bsz`) value, or leaves clamp-mode `[0, bsz)` unproven.
+  (def- ro-stmts-bad-cursor-p ((ss (list ir/Stmt)) (rn str) (idx-off i64) (bsz i64)) -> bool
+    (if (null ss)
+      nil
+      (let ((hit
+              (match (car ss)
+                ((ir/SStore ty srn ix val)
+                  (cond
+                    ((not (equal srn rn)) nil)
+                    ((not (equal ty (ir/TI32))) t)
+                    (t
+                     (match ix
+                       ((ir/IConst off)
+                        (if (not (fx= off idx-off)) nil
+                          (match val
+                            ((ir/XInt _ c) (or (not (fixnump c)) (fx< c 0) (fx>= c bsz)))
+                            (_ t))))
+                       (_ t)))))
+                ((ir/SIf _ th el)
+                 (or (ro-stmts-bad-cursor-p th rn idx-off bsz) (ro-stmts-bad-cursor-p el rn idx-off bsz)))
+                ((ir/SFor _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                ((ir/SLoopExit _ _ _ body) (ro-stmts-bad-cursor-p body rn idx-off bsz))
+                (_ nil))))
+        (or hit (ro-stmts-bad-cursor-p (cdr ss) rn idx-off bsz)))))
+
+  ;; True when any step other than `fsi` can write an out-of-`[0, bsz)` value into `rn[idx-off]`.
+  (def- ro-other-step-bad-cursor-p ((sts (list ir/Step)) (fsi i64) (si i64) (rn str) (idx-off i64) (bsz i64)) -> bool
+    (cond
+      ((null sts) nil)
+      ((fx= si fsi) (ro-other-step-bad-cursor-p (cdr sts) fsi (fx+ si 1) rn idx-off bsz))
+      ((ro-stmts-bad-cursor-p (ir/step-body (car sts)) rn idx-off bsz) t)
+      (t (ro-other-step-bad-cursor-p (cdr sts) fsi (fx+ si 1) rn idx-off bsz))))
+
+  ;; True when any `ResetInit` targets region `rn` (clamp mode requires default zero-init in `[0, bsz)`).
+  (def- ro-has-reset-p ((rs (list sc/ResetInit)) (rn str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((equal (sc/resetinit-region (car rs)) rn) t)
+      (t (ro-has-reset-p (cdr rs) rn))))
+
+  ;; Match one `SOut` expression for bulk readout (`RCRing` or `RCConst`), verifying slab region bounds and no `io_out` alias.
+  (def- ro-match-out-expr ((k ir/Kernel) (io-out str) (ri-v str) (blk-sz i64) (mask-p bool) (e ir/Expr) (ch i64)) -> (? ReadoutChan)
+    (match e
+      ((ir/XLoad (ir/TF32) rn (ir/IConst off))
+       (if (equal rn io-out) nil
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= off 0) (fx< off (ir/region-count r)))
+             (RCConst ch rn off) nil)
+           nil)))
+      ((ir/XLoad (ir/TF32) rn (ir/IClamp lo hi (ir/IVar v)))
+       (if (or (equal rn io-out) mask-p (not (fx= lo 0)) (not (fx= hi (fx- blk-sz 1))) (not (equal v ri-v))) nil
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= (ir/region-count r) blk-sz))
+             (RCRing ch rn) nil)
+           nil)))
+      ((ir/XLoad (ir/TF32) rn (ir/IMask bits (ir/IVar v)))
+       (if (or (equal rn io-out) (not mask-p) (not (equal v ri-v)) (not (fx= (fxshl 1 bits) blk-sz))) nil
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= (ir/region-count r) blk-sz))
+             (RCRing ch rn) nil)
+           nil)))
+      (_ nil)))
+
+  ;; Split leading `SOut` statements from trailing cursor-update statements.
+  (def- ro-split-souts ((ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (null ss) (cons (reverse acc) nil)
+      (match (car ss)
+        ((ir/SOut _ _) (ro-split-souts (cdr ss) (cons (car ss) acc)))
+        (_ (cons (reverse acc) ss)))))
+
+  ;; Match list of `SOut` statements against `ro-match-out-expr`, verifying ports `0..co-1` in order.
+  (def- ro-match-souts ((k ir/Kernel) (io-out str) (ri-v str) (blk-sz i64) (mask-p bool)
+                        (ss (list ir/Stmt)) (c i64) (co i64) (acc (list ReadoutChan))) -> (? (list ReadoutChan))
+    (cond
+      ((fx>= c co) (if (null ss) (reverse acc) nil))
+      ((null ss) nil)
+      (t (match (car ss)
+           ((ir/SOut pt e)
+            (if (not (fx= pt c)) nil
+              (if-some (rc (ro-match-out-expr k io-out ri-v blk-sz mask-p e c))
+                (ro-match-souts k io-out ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))
+                nil)))
+           (_ nil)))))
+
+  ;; Match ring cursor update tail (`clamp+select` or `bitmask`), returning `(blk-sz . mask-p)` or `nil`.
+  (def- ro-match-tail ((ri-v str) (idx-rn str) (idx-off i64) (tail (list ir/Stmt))) -> (? (pair i64 bool))
+    (cond
+      ((fx= (len tail) 2)
+       (match (car tail)
+         ((ir/SLet rn-v (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1)))
+          (if (not (equal v0 ri-v)) nil
+            (match (car (cdr tail))
+              ((ir/SStore (ir/TI32) srn (ir/IConst soff)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar v1) (ir/XInt (ir/TI32) bsz))
+                             (ir/XVar v2) (ir/XInt (ir/TI32) 0)))
+               (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v1 rn-v) (equal v2 rn-v)
+                        (fixnump bsz) (fx>= bsz 1))
+                 (cons bsz nil) nil))
+              (_ nil))))
+         (_ nil)))
+      ((fx= (len tail) 1)
+       (match (car tail)
+         ((ir/SStore (ir/TI32) srn (ir/IConst soff)
+            (ir/XIBin (ir/IAnd) (ir/TI32)
+                      (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1))
+                      (ir/XInt (ir/TI32) msk)))
+          (if (fixnump msk)
+            (let ((bsz (fx+ msk 1)))
+              (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v0 ri-v)
+                       (fx>= bsz 2) (fx= (fxand bsz msk) 0))
+                (cons bsz t) nil))
+            nil))
+         (_ nil)))
+      (t nil)))
+
+  ;; Analyze `p` for the bulk YMM ring-readout / constant-broadcast fast path (`nil` if ineligible).
+  (def try-bulk-readout ((p sc/Program)) -> (? BulkReadoutPlan)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (co (ir/kernel-chans-out k))
+           (io-out (sc/program-io-out p))
+           (fsi (ro-find-sole-frame sts 0 -1)))
+      (if (or (fx< fsi 0) (fx<= co 0)
+              (not (null (sc/program-delays p)))
+              (not (null (sc/program-banks p)))
+              (not (ro-all-blk-wire-in-p sts (sc/program-step-wires p)))
+              (not (ro-direct-outs-p (sc/program-out-wires p) fsi 0 co)))
+        nil
+        (let ((body (ir/step-body (nth fsi sts))))
+          (if (null body) nil
+            (match (car body)
+              ((ir/SOut _ _)
+               (if-some (cs (ro-match-souts k io-out "" 0 nil body 0 co nil))
+                 (make-BulkReadoutPlan "" 0 0 nil cs) nil))
+              ((ir/SLet ri-v (ir/TI32) (ir/XLoad (ir/TI32) idx-rn (ir/IConst idx-off)))
+               (if-some (irg (ir/kernel-find-region k idx-rn))
+                 (if (or (not (equal (ir/region-elem irg) (ir/EI32)))
+                         (equal (ir/region-kind irg) (ir/KConst))
+                         (fx< idx-off 0) (fx>= idx-off (ir/region-count irg)))
+                   nil
+                   (let ((sp (ro-split-souts (cdr body) nil)))
+                     (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
+                       ;; Clamp mode requires cursor provably in `[0, bsz)` (zero-init, other steps only write in-range consts).
+                       (if (and (not (cdr tm))
+                                (or (ro-other-step-bad-cursor-p sts fsi 0 idx-rn idx-off (car tm))
+                                    (ro-has-reset-p (sc/program-resets p) idx-rn)))
+                         nil
+                         (if-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
+                           (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs) nil))
+                       nil)))
+                 nil))
+              (_ nil)))))))
+
+  ;; Sum back-edges across `ReadoutChan` list `xs`.
+  (def- ro-count-be ((xs (list ReadoutChan)) (maxf i64) (bsz i64) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((add (match (car xs)
+                   ((RCConst _ _ _) (if (fx>= maxf 8) 2 1))
+                   ((RCRing _ _) (if (and (fx>= maxf 8) (fx>= bsz 8)) 2 1)))))
+        (ro-count-be (cdr xs) maxf bsz (fx+ acc add)))))
+
+  ;; Exact extra CFG back-edges over the replaced scalar `frame(1)` loop for `try-bulk-readout`.
+  (def bulk-readout-extra-be ((p sc/Program)) -> i64
+    (if-some (pl (try-bulk-readout p))
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (cs (BulkReadoutPlan-chans pl))
+             (has-ring (not (equal (BulkReadoutPlan-idx-rn pl) "")))
+             (bsz (BulkReadoutPlan-blk-sz pl)))
+        (fx+ (if has-ring 0 -1) (ro-count-be cs maxf bsz 0)))
+      0))
+
+  ;; Emit 8-wide YMM + scalar tail broadcast for all `RCConst` channels in `cs`.
+  (def- emit-ro-const-chans ((b enc/X64Buf) (p sc/Program) (cs (list ReadoutChan)) (tmp-off i64)) -> enc/X64Buf
+    (if (null cs) b
+      (match (car cs)
+        ((RCConst ch rn off)
+         (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+                (src (fx+ (slab-off p rn) (fx* off 4)))
+                (dst (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
+                ;; Load scalar, canonicalize NaN once, broadcast to ymm0
+                (b0 (enc/x-vmov-rm b 4 0 (enc/RBX) src))
+                (b1 (enc/x-vcmp-rr b0 2 2 0 0 (enc/CMP-EQ-OQ)))
+                (b2 (enc/x-vmov-rip b1 17 3 "Lx64_qnan_f32"))
+                (b3 (enc/x-vblendv-rr b2 nil 0 3 0 2))
+                (b4 (if (fx>= maxf 8) (enc/x-vbroadcastss256 b3 0 0) b3))
+                (b5 (enc/x-mov-rm b4 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+                (b6 (enc/x-mov-rm b5 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 52)))
+                (b7 (if (fx< maxf 8) b6
+                      (let* ((lv-p (enc/buf-new-lbl b6)) (l-v (car lv-p)) (ba (cdr lv-p))
+                             (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                             (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) 8))
+                             (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/RCX)) (enc/CC-A) l-s))
+                             (be (enc/x-vmov256-sibr bd 16 (enc/RBX) (enc/R15) 4 dst 0)))
+                        (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri be 0 0 (enc/R15) 8) l-v) l-s))))
+                (lt-p (enc/buf-new-lbl b7)) (l-t (car lt-p)) (b8 (cdr lt-p))
+                (ld-p (enc/buf-new-lbl b8)) (l-d (car ld-p)) (b9 (cdr ld-p))
+                (b10 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b9 l-t) 7 0 (enc/R15) (enc/RCX)) (enc/CC-AE) l-d))
+                (b11 (enc/x-vmov-sibr b10 4 (enc/RBX) (enc/R15) 4 dst 0))
+                (b12 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b11 0 0 (enc/R15) 1) l-t) l-d)))
+           (emit-ro-const-chans b12 p (cdr cs) tmp-off)))
+        (_ (emit-ro-const-chans b p (cdr cs) tmp-off)))))
+
+  ;; Emit 8-wide YMM + scalar tail copy with qNaN canonicalization for one chunk (`r8d=ri`, `r10d=dst`, `r11d=chunk`).
+  (def- emit-ro-ring-chans ((b enc/X64Buf) (p sc/Program) (cs (list ReadoutChan)) (bsz i64)) -> enc/X64Buf
+    (if (null cs) b
+      (match (car cs)
+        ((RCRing ch rn)
+         (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+                (src (slab-off p rn))
+                (dst (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
+                (b0 (enc/x-alu-rr b 6 0 (enc/RCX) (enc/RCX)))
+                (b1 (if (or (fx< maxf 8) (fx< bsz 8)) b0
+                      (let* ((lv-p (enc/buf-new-lbl b0)) (l-v (car lv-p)) (ba (cdr lv-p))
+                             (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                             (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 8))
+                             (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/R11)) (enc/CC-A) l-s))
+                             (be (enc/x-alu-rr (enc/x-mov-rr bd 0 (enc/RAX) (enc/R8)) 0 0 (enc/RAX) (enc/RCX)))
+                             (bf (enc/x-alu-rr (enc/x-mov-rr be 0 (enc/RDX) (enc/R10)) 0 0 (enc/RDX) (enc/RCX)))
+                             (bg (enc/x-vmov256-rsib bf 16 0 (enc/RBX) (enc/RAX) 4 src))
+                             (bh (enc/x-vcmp256-rr bg 0 2 0 0 (enc/CMP-EQ-OQ)))
+                             (bi (enc/x-vmov256-rip bh 17 3 "Lx64_qnan_f32"))
+                             (bj (enc/x-vblendv256-rr bi nil 0 3 0 2))
+                             (bk (enc/x-vmov256-sibr bj 16 (enc/RBX) (enc/RDX) 4 dst 0)))
+                        (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri bk 0 0 (enc/RCX) 8) l-v) l-s))))
+                (lt-p (enc/buf-new-lbl b1)) (l-t (car lt-p)) (b2 (cdr lt-p))
+                (ld-p (enc/buf-new-lbl b2)) (l-d (car ld-p)) (b3 (cdr ld-p))
+                (b4 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b3 l-t) 7 0 (enc/RCX) (enc/R11)) (enc/CC-AE) l-d))
+                (b5 (enc/x-alu-rr (enc/x-mov-rr b4 0 (enc/RAX) (enc/R8)) 0 0 (enc/RAX) (enc/RCX)))
+                (b6 (enc/x-alu-rr (enc/x-mov-rr b5 0 (enc/RDX) (enc/R10)) 0 0 (enc/RDX) (enc/RCX)))
+                (b7 (enc/x-vmov-rsib b6 4 0 (enc/RBX) (enc/RAX) 4 src))
+                (b8 (enc/x-vcmp-rr b7 2 2 0 0 (enc/CMP-EQ-OQ)))
+                (b9 (enc/x-vmov-rip b8 17 3 "Lx64_qnan_f32"))
+                (b10 (enc/x-vblendv-rr b9 nil 0 3 0 2))
+                (b11 (enc/x-vmov-sibr b10 4 (enc/RBX) (enc/RDX) 4 dst 0))
+                (b12 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b11 0 0 (enc/RCX) 1) l-t) l-d)))
+           (emit-ro-ring-chans b12 p (cdr cs) bsz)))
+        (_ (emit-ro-ring-chans b p (cdr cs) bsz)))))
+
+  ;; Emit bulk YMM ring-readout and constant-broadcast segment body (replaces scalar `SKFrame` loop).
+  (def emit-x64-bulk-readout ((b enc/X64Buf) (p sc/Program) (pl BulkReadoutPlan) (tmp-off i64)) -> enc/X64Buf
+    (let* ((cs (BulkReadoutPlan-chans pl))
+           (b1 (emit-ro-const-chans b p cs tmp-off))
+           (irn (BulkReadoutPlan-idx-rn pl)))
+      (if (equal irn "") b1
+        (let* ((ioff (fx+ (slab-off p irn) (fx* (BulkReadoutPlan-idx-off pl) 4)))
+               (bsz (BulkReadoutPlan-blk-sz pl))
+               (ls-p (enc/buf-new-lbl b1)) (l-skip (car ls-p)) (b1a (cdr ls-p))
+               (b1b (enc/x-mov-rm b1a 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
+               (b1c (enc/x-jcc (enc/x-test-rr b1b 0 (enc/R9) (enc/R9)) (enc/CC-LE) l-skip))
+               (b2 (enc/x-mov-rm b1c 0 (enc/R8) (enc/RBX) ioff))
+               (b3 (if (BulkReadoutPlan-mask-p pl)
+                     (enc/x-alu-ri b2 4 0 (enc/R8) (fx- bsz 1))
+                     (let* ((ba (enc/x-cmovcc (enc/x-test-rr (enc/x-alu-rr b2 6 0 (enc/RDX) (enc/RDX)) 0 (enc/R8) (enc/R8))
+                                              (enc/CC-L) 0 (enc/R8) (enc/RDX)))
+                            (bb (enc/x-mov-ri32 ba 0 (enc/RDX) (fx- bsz 1))))
+                       (enc/x-cmovcc (enc/x-alu-rr bb 7 0 (enc/R8) (enc/RDX)) (enc/CC-G) 0 (enc/R8) (enc/RDX)))))
+               (b4 (enc/x-mov-rm b3 0 (enc/R10) (enc/RSP) (fx+ tmp-off 44)))
+               (lc-p (enc/buf-new-lbl b4)) (l-c (car lc-p)) (b6 (cdr lc-p))
+               (ld-p (enc/buf-new-lbl b6)) (l-d (car ld-p)) (b7 (cdr ld-p))
+               (b8 (enc/x-jcc (enc/x-test-rr (enc/buf-def-lbl b7 l-c) 0 (enc/R9) (enc/R9)) (enc/CC-LE) l-d))
+               ;; r11d = min(rem, bsz - ri)
+               (b9 (enc/x-alu-rr (enc/x-mov-ri32 b8 0 (enc/R11) bsz) 5 0 (enc/R11) (enc/R8)))
+               (b10 (enc/x-cmovcc (enc/x-alu-rr b9 7 0 (enc/R9) (enc/R11)) (enc/CC-L) 0 (enc/R11) (enc/R9)))
+               (b11 (emit-ro-ring-chans b10 p cs bsz))
+               ;; Advance dst, rem, ri (wrapping ri -> 0 at bsz)
+               (b12 (enc/x-alu-rr (enc/x-alu-rr b11 0 0 (enc/R10) (enc/R11)) 5 0 (enc/R9) (enc/R11)))
+               (b13 (enc/x-alu-rr b12 0 0 (enc/R8) (enc/R11)))
+               (b14 (enc/x-cmovcc (enc/x-alu-ri (enc/x-alu-rr b13 6 0 (enc/RAX) (enc/RAX)) 7 0 (enc/R8) bsz)
+                                  (enc/CC-GE) 0 (enc/R8) (enc/RAX)))
+               (b15 (enc/buf-def-lbl (enc/x-jmp b14 l-c) l-d)))
+          (enc/buf-def-lbl (enc/x-mov-mr b15 0 (enc/RBX) ioff (enc/R8)) l-skip))))))

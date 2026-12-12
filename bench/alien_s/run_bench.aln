@@ -1,0 +1,514 @@
+#!/usr/bin/env alien-run
+;;; Reproducible bare-metal Typed Alien-S benchmark runner (`bench/alien_s/`).
+;;; Compares Alien-S (`--target x86-64-none -O2 --verify-ir` and `aarch64-none -O2 --verify-ir`)
+;;; against GCC `-O3`, Clang `-O3`, and Rust `#![no_std]` `-O3` on `.text` footprint and live latency.
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import cli :as cli)
+
+;; Canonical ordered list of the 5 benchmarked bare-metal leaves.
+(def- leaf-names () -> (list str)
+  (list "cmp_bytes" "eq_bytes" "find_byte" "scan_dec_exp" "crc32c_sw"))
+
+;; Representative byte count processed per call for throughput calculations.
+(def- leaf-bytes-per-call ((name str)) -> i64
+  (cond
+    ((equal name "cmp_bytes") 256)
+    ((equal name "eq_bytes") 256)
+    ((equal name "find_byte") 256)
+    ((equal name "scan_dec_exp") 10)
+    ((equal name "crc32c_sw") 256)
+    (t 1)))
+
+;; Resolve the repository root relative to this script path or current working directory.
+(def- resolve-root () -> str (!fs-ro !exec)
+  (let ((sp (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+    (if (and (stringp sp) (fx> (len sp) 0))
+      (sh/abs-path (sh/path-join (sh/dirname sp) "../.."))
+      (let ((d (sh/cwd)))
+        (if (stringp d) d ".")))))
+
+;; Execute argv and fail closed with stdout/stderr diagnostics on any non-zero exit status.
+(def- exec-ok ((label str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat label " failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Return the first line of `<tool> --version`, or empty string if unavailable.
+(def- tool-version ((path (? str))) -> str !exec
+  (if (not (stringp path))
+    ""
+    (let ((r (sh/exec-cmd (list path "--version") "")))
+      (if (fx= (at r 0) 0)
+        (let ((ls (s/split-lines (at r 1))))
+          (if (null ls) "" (s/trim (car ls))))
+        ""))))
+
+;; Detect host architecture via `uname -m` for benchmark metadata.
+(def- host-arch () -> str (!fs-ro !exec)
+  (let ((un (sh/which "uname")))
+    (if (not (stringp un))
+      "unknown"
+      (let ((r (sh/exec-cmd (list un "-m") "")))
+        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))))
+
+;; Read CPU model string from `/proc/cpuinfo` when available, else "unknown".
+(def- host-cpu-model-loop ((lines (list str))) -> str
+  (if (null lines)
+    "unknown"
+    (let ((ln (car lines)))
+      (if (s/starts-with ln "model name")
+        (let ((col (s/index-of ln ":")))
+          (if (fx>= col 0) (s/trim (sub ln (fx+ col 1) (len ln))) "unknown"))
+        (host-cpu-model-loop (cdr lines))))))
+
+;; Return a concise CPU model label without leaking hostnames or user paths.
+(def- host-cpu-model () -> str (!fs-ro !try)
+  (let ((txt (sh/read-file-or "/proc/cpuinfo" "")))
+    (if (fx= (len txt) 0)
+      "unknown"
+      (host-cpu-model-loop (s/split-lines txt)))))
+
+;; Parse a single hexadecimal digit byte to 0..15, or -1 if invalid.
+(def- hex-digit ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Parse an unsigned hexadecimal string (without 0x prefix) into an i64, or -1 on error.
+(def- parse-hex-loop ((raw str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (hex-digit (byte raw i))))
+      (if (fx< d 0) -1 (parse-hex-loop raw (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Parse a decimal or 0x-prefixed hexadecimal size token from readelf output.
+(def- parse-elf-size ((tok str)) -> i64
+  (if (s/starts-with tok "0x")
+    (parse-hex-loop tok 2 (len tok) 0)
+    (let ((v (s/parse-uint tok)))
+      (if (null v) -1 v))))
+
+;; Parse `readelf -sW` lines into a map of GLOBAL FUNC symbol sizes and a list of GLOBAL UND names.
+(def- parse-readelf-syms-loop ((lines (list str)) (funcs (map str i64)) (unds (list str))) -> (pair (map str i64) (list str))
+  (if (null lines)
+    (cons funcs (reverse unds))
+    (let ((cols (s/split-ws (car lines))))
+      (cond
+        ((and (fx>= (len cols) 8) (equal (nth 3 cols) "FUNC") (equal (nth 4 cols) "GLOBAL"))
+         (let ((sz (parse-elf-size (nth 2 cols))))
+           (if (fx>= sz 0)
+             (parse-readelf-syms-loop (cdr lines) (put funcs (nth 7 cols) sz) unds)
+             (parse-readelf-syms-loop (cdr lines) funcs unds))))
+        ((and (fx>= (len cols) 8) (equal (nth 6 cols) "UND") (equal (nth 4 cols) "GLOBAL"))
+         (parse-readelf-syms-loop (cdr lines) funcs (cons (nth 7 cols) unds)))
+        (t (parse-readelf-syms-loop (cdr lines) funcs unds))))))
+
+;; Extract the hex section size from one `readelf -SW` token list if it describes a `.text` PROGBITS section.
+(def- text-sec-size-from-cols ((cols (list str))) -> i64
+  (cond
+    ((fx< (len cols) 5) 0)
+    ((and (or (equal (car cols) ".text") (s/starts-with (car cols) ".text."))
+          (equal (nth 1 cols) "PROGBITS"))
+     (let ((sz (parse-hex-loop (nth 4 cols) 0 (len (nth 4 cols)) 0)))
+       (if (fx> sz 0) sz 0)))
+    (t (text-sec-size-from-cols (cdr cols)))))
+
+;; Sum all `.text` and `.text.*` PROGBITS section sizes across `readelf -SW` output lines.
+(def- sum-text-sections ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (sum-text-sections (cdr lines) (fx+ acc (text-sec-size-from-cols (s/split-ws (car lines)))))))
+
+;; Query per-function sizes, total `.text` section bytes, and undefined symbols for an ELF object via readelf.
+(def- inspect-obj ((readelf str) (obj str) (prefix str)) -> (map str any) !exec
+  (let* ((sym-out (exec-ok (cat "readelf -sW " obj) (list readelf "-sW" obj)))
+         (sec-out (exec-ok (cat "readelf -SW " obj) (list readelf "-SW" obj)))
+         (parsed (parse-readelf-syms-loop (s/split-lines sym-out) (make-map) nil))
+         (funcs (car parsed))
+         (unds (cdr parsed))
+         (sec-bytes (sum-text-sections (s/split-lines sec-out) 0)))
+    (build-size-record (leaf-names) prefix funcs sec-bytes unds (make-map) 0)))
+
+;; Assemble a structured `.text` footprint map for one compiled arm from its symbol size table.
+(def- build-size-record ((names (list str)) (prefix str) (funcs (map str i64))
+                         (sec-bytes i64) (unds (list str)) (per-fn (map str i64)) (sum i64)) -> (map str any)
+  (if (null names)
+    (map "per_function_bytes" per-fn
+         "leaves_sum_bytes" sum
+         "text_section_bytes" sec-bytes
+         "undefined_symbol_count" (len unds)
+         "undefined_symbols" (list-to-vec unds))
+    (let* ((nm (car names))
+           (sym (cat prefix nm))
+           (sz (if (has funcs sym) (get funcs sym) -1)))
+      (if (fx< sz 0)
+        (error (cat "missing expected symbol in object: " sym))
+        (build-size-record (cdr names) prefix funcs sec-bytes unds
+          (put per-fn nm sz) (fx+ sum sz))))))
+
+;; Parse an Alien-S `--emit-symmap` JSON file into the same footprint record schema as `inspect-obj`.
+(def- symmap-to-size-record ((sym-path str)) -> (map str any) !fs-ro
+  (let ((dec (j/decode (read-file sym-path))))
+    (if (not (eq (car dec) 'ok))
+      (error (cat "failed to decode symmap JSON " sym-path ": " (str (cdr dec))))
+      (let* ((sm (cdr dec))
+             (leaves (j/jget-vec sm "leaves" #()))
+             (rels (j/jget-vec sm "relocations" #()))
+             (code-sz (j/jget-int sm "code_size" 0)))
+        (symmap-leaves-loop leaves 0 (vec-len leaves) code-sz (vec-len rels) (make-map) 0)))))
+
+;; Accumulate per-leaf sizes from a parsed symmap JSON vector.
+(def- symmap-leaves-loop ((leaves (vec any)) (i i64) (n i64) (code-sz i64) (rel-cnt i64)
+                          (per-fn (map str i64)) (sum i64)) -> (map str any)
+  (if (fx>= i n)
+    (map "per_function_bytes" per-fn
+         "leaves_sum_bytes" sum
+         "text_section_bytes" code-sz
+         "undefined_symbol_count" rel-cnt
+         "undefined_symbols" #())
+    (let* ((e (at leaves i))
+           (nm (j/jget-str e "name" ""))
+           (sz (j/jget-int e "size" 0)))
+      (symmap-leaves-loop leaves (fx+ i 1) n code-sz rel-cnt (put per-fn nm sz) (fx+ sum sz)))))
+
+;; Convert a list of strings to a flat vector for strict sjson encoding.
+(def- list-to-vec-loop ((xs (list str)) (acc (list str))) -> (vec str)
+  (if (null xs)
+    (apply vec (reverse acc))
+    (list-to-vec-loop (cdr xs) (cons (car xs) acc))))
+
+;; Convert a list of strings to a flat vector.
+(def- list-to-vec ((xs (list str))) -> (vec str)
+  (if (null xs) #() (list-to-vec-loop xs nil)))
+
+;; Validate that every undefined symbol emitted by rs_ref.o is a Rust core bounds/panic symbol.
+(def- rust-panic-sym-p ((sym str)) -> bool
+  (or (s/contains sym "panicking")
+      (s/contains sym "slice_index")
+      (s/contains sym "panic_bounds_check")))
+
+;; Build C alias declarations mapping each undefined Rust panic symbol to `alien_rs_panic_abort`.
+(def- format-rust-aliases ((syms (list str)) (idx i64) (acc str)) -> str
+  (if (null syms)
+    acc
+    (let ((sym (car syms)))
+      (if (not (rust-panic-sym-p sym))
+        (error (cat "unexpected non-panic undefined symbol in rs_ref.o: " sym))
+        (format-rust-aliases (cdr syms) (fx+ idx 1)
+          (cat acc "void __attribute__((noreturn)) rs_stub_" (str idx)
+               "(void) __asm__(\"" sym "\");\nvoid rs_stub_" (str idx)
+               "(void) { alien_rs_panic_abort(); }\n"))))))
+
+;; Compile `rs_panic_stub.c` with generated aliases for any undefined Rust bounds-check symbols.
+(def- build-rust-stub ((cc str) (root str) (dir str) (unds (list str))) -> str (!fs !exec)
+  (let* ((hdr (sh/path-join dir "rs_aliases.h"))
+         (stub-c (sh/path-join root "bench/alien_s/rs_panic_stub.c"))
+         (stub-o (sh/path-join dir "rs_stub.o")))
+    (write-file hdr (format-rust-aliases unds 0 ""))
+    (exec-ok "compile rs_panic_stub.c"
+      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-I" dir
+            "-DRS_PANIC_ALIAS_HEADER=\"rs_aliases.h\"" "-c" stub-c "-o" stub-o))
+    stub-o))
+
+;; Parse `BENCH <name> <as_ns> <c_ns> <rs_ns>` and `PARITY 5/5 PASS` lines from harness output.
+(def- parse-harness-lines ((lines (list str)) (parity bool) (rows (map str any))) -> (pair bool (map str any))
+  (if (null lines)
+    (cons parity rows)
+    (let* ((ln (s/trim (car lines)))
+           (cols (s/split-ws ln)))
+      (cond
+        ((equal ln "PARITY 5/5 PASS")
+         (parse-harness-lines (cdr lines) t rows))
+        ((and (fx= (len cols) 5) (equal (car cols) "BENCH"))
+         (let ((row (map "as_ns" (f64 (nth 2 cols))
+                         "c_ns" (f64 (nth 3 cols))
+                         "rs_ns" (f64 (nth 4 cols)))))
+           (parse-harness-lines (cdr lines) parity (put rows (nth 1 cols) row))))
+        (t (parse-harness-lines (cdr lines) parity rows))))))
+
+;; Link and run one interleaved timing harness (Alien-S vs C arm vs optional Rust arm).
+(def- run-harness ((label str) (cc str) (root str) (dir str) (alien-o str) (c-o (? str))
+                   (rs-o (? str)) (rs-stub (? str)) (taskset (? str)) (rounds i64)) -> (map str any) !exec
+  (let* ((exe (sh/path-join dir (cat "harness_" label)))
+         (h-c (sh/path-join root "bench/alien_s/harness.c"))
+         (have-c (if (stringp c-o) "-DHAVE_C=1" "-DHAVE_C=0"))
+         (have-rs (if (stringp rs-o) "-DHAVE_RUST=1" "-DHAVE_RUST=0"))
+         (extra-c (if (stringp c-o) (list c-o) nil))
+         (extra-rs (if (and (stringp rs-o) (stringp rs-stub)) (list rs-o rs-stub) nil))
+         (link-argv (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-I" dir "-DALIEN_HEADER=\"alien_o2.h\"" have-c have-rs h-c alien-o)
+                            extra-c extra-rs (list "-o" exe)))
+         (_ (exec-ok (cat "link harness " label) link-argv))
+         (run-argv (if (stringp taskset)
+                     (list taskset "-c" "0" exe "--rounds" (str rounds))
+                     (list exe "--rounds" (str rounds))))
+         (out (exec-ok (cat "run harness " label) run-argv))
+         (parsed (parse-harness-lines (s/split-lines out) nil (make-map))))
+    (if (not (car parsed))
+      (error (cat "harness " label " did not report PARITY 5/5 PASS:\n" out))
+      (cdr parsed))))
+
+;; Round a positive f64 to 3 decimal places for clean JSON output.
+(def- round3 ((v f64)) -> f64
+  (if (f64< v 0.0)
+    -1.0
+    (f64/ (f64 (int (f64+ (f64* v 1000.0) 0.5))) 1000.0)))
+
+;; Compute throughput in MB/s for `bytes` processed in `ns` nanoseconds (1000 MB/s = 1 GB/s).
+(def- throughput-mb-s ((bytes i64) (ns f64)) -> f64
+  (if (not (f64> ns 0.0))
+    0.0
+    (round3 (f64/ (f64* (f64 bytes) 1000.0) ns))))
+
+;; Compute throughput in million calls per second for a call taking `ns` nanoseconds.
+(def- mcalls-per-sec ((ns f64)) -> f64
+  (if (not (f64> ns 0.0))
+    0.0
+    (round3 (f64/ 1000.0 ns))))
+
+;; Build one workload latency and throughput entry merging GCC-arm and Clang-arm harness results.
+(def- build-workload-entry ((name str) (gcc-rows (? (map str any))) (clang-rows (? (map str any)))) -> (map str any)
+  (let* ((bpc (leaf-bytes-per-call name))
+         (g (if (and (mapp gcc-rows) (has gcc-rows name)) (get gcc-rows name) nil))
+         (cl (if (and (mapp clang-rows) (has clang-rows name)) (get clang-rows name) nil))
+         (as-gcc (if (mapp g) (get g "as_ns") -1.0))
+         (gcc-ns (if (mapp g) (get g "c_ns") -1.0))
+         (rs-gcc (if (mapp g) (get g "rs_ns") -1.0))
+         (as-clang (if (mapp cl) (get cl "as_ns") -1.0))
+         (clang-ns (if (mapp cl) (get cl "c_ns") -1.0))
+         (rs-clang (if (mapp cl) (get cl "rs_ns") -1.0))
+         (as-ns (cond
+                  ((and (f64> as-gcc 0.0) (f64> as-clang 0.0)) (if (f64< as-gcc as-clang) as-gcc as-clang))
+                  ((f64> as-gcc 0.0) as-gcc)
+                  (t as-clang)))
+         (rs-ns (cond
+                  ((and (f64> rs-gcc 0.0) (f64> rs-clang 0.0)) (if (f64< rs-gcc rs-clang) rs-gcc rs-clang))
+                  ((f64> rs-gcc 0.0) rs-gcc)
+                  (t rs-clang)))
+         (base (map "bytes_per_call" bpc
+                    "alien_s_ns" (round3 as-ns)
+                    "alien_s_mb_s" (throughput-mb-s bpc as-ns)
+                    "alien_s_mcalls_s" (mcalls-per-sec as-ns)))
+         (m1 (if (f64> gcc-ns 0.0)
+               (put (put (put (put base "gcc_o3_ns" (round3 gcc-ns))
+                              "gcc_o3_mb_s" (throughput-mb-s bpc gcc-ns))
+                         "alien_s_vs_gcc_ns" (round3 as-gcc))
+                    "gcc_over_alien_ratio" (round3 (f64/ gcc-ns as-gcc)))
+               base))
+         (m2 (if (f64> clang-ns 0.0)
+               (put (put (put (put m1 "clang_o3_ns" (round3 clang-ns))
+                              "clang_o3_mb_s" (throughput-mb-s bpc clang-ns))
+                         "alien_s_vs_clang_ns" (round3 as-clang))
+                    "clang_over_alien_ratio" (round3 (f64/ clang-ns as-clang)))
+               m1)))
+    (if (f64> rs-ns 0.0)
+      (put (put (put m2 "rust_no_std_o3_ns" (round3 rs-ns))
+                "rust_no_std_o3_mb_s" (throughput-mb-s bpc rs-ns))
+           "rust_over_alien_ratio" (round3 (f64/ rs-ns as-ns)))
+      m2)))
+
+;; Build the latency/throughput map for all 5 canonical workloads.
+(def- build-latency-map ((names (list str)) (gcc-rows (? (map str any)))
+                         (clang-rows (? (map str any))) (acc (map str any))) -> (map str any)
+  (if (null names)
+    acc
+    (let ((nm (car names)))
+      (build-latency-map (cdr names) gcc-rows clang-rows
+        (put acc nm (build-workload-entry nm gcc-rows clang-rows))))))
+
+;; Run `freestanding_footprint.aln` with `--audit-fixtures` and `--audit-t0` into fresh non-existent temp dirs.
+(def- run-footprint-audits ((root str) (dir str)) -> (map str any) (!fs-ro !exec)
+  (let* ((runner (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (fp-script (sh/path-join root "examples/alien_os/embedded/freestanding_footprint.aln"))
+         (fx-out (exec-ok "freestanding_footprint --audit-fixtures"
+                   (list runner "--lib-dir" lib-dir fp-script "--audit-fixtures" (sh/path-join dir "fx"))))
+         (t0-out (exec-ok "freestanding_footprint --audit-t0"
+                   (list runner "--lib-dir" lib-dir fp-script "--audit-t0" (sh/path-join dir "t0"))))
+         (fx-dec (j/decode fx-out))
+         (t0-dec (j/decode t0-out)))
+    (if (not (and (eq (car fx-dec) 'ok) (eq (car t0-dec) 'ok)))
+      (error "failed to decode JSON from freestanding_footprint.aln")
+      (map "fixtures" (cdr fx-dec)
+           "layer1_t0" (cdr t0-dec)))))
+
+;; Print a concise terminal summary of `.text` sizes and live latencies for each leaf.
+(def- print-summary-loop ((names (list str)) (lat (map str any))) -> bool !io
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (row (get lat nm))
+           (as-s (s/fmt-f64-2 (get row "alien_s_ns")))
+           (g-s (if (has row "gcc_o3_ns") (s/fmt-f64-2 (get row "gcc_o3_ns")) "n/a"))
+           (cl-s (if (has row "clang_o3_ns") (s/fmt-f64-2 (get row "clang_o3_ns")) "n/a"))
+           (rs-s (if (has row "rust_no_std_o3_ns") (s/fmt-f64-2 (get row "rust_no_std_o3_ns")) "n/a")))
+      (print (cat "  " nm ": Alien-S=" as-s " ns, GCC=" g-s " ns, Clang=" cl-s " ns, Rust=" rs-s " ns"))
+      (print-summary-loop (cdr names) lat))))
+
+;; Compile `c_ref.c` with an optional C compiler (`gcc` or `clang`) and inspect its `.text` footprint.
+(def- compile-c-arm ((label str) (tool-name str) (cc (? str)) (readelf str)
+                     (c-src str) (out-o str)) -> (pair (? str) (? (map str any))) (!io !exec)
+  (if (not (stringp cc))
+    (progn (print (cat "[SKIP] " label " baseline: " tool-name " not found")) (cons nil nil))
+    (progn
+      (exec-ok (cat "compile c_ref.c (" label ")")
+        (list cc "-O3" "-fno-builtin" "-ffreestanding" "-c" c-src "-o" out-o))
+      (cons out-o (inspect-obj readelf out-o "c_")))))
+
+;; Compile `rs_ref.rs` with `rustc` when available and inspect its `.text` footprint and panic relocations.
+(def- compile-rust-arm ((rustc (? str)) (readelf str) (rs-src str) (out-o str)) -> (pair (? str) (? (map str any))) (!io !exec)
+  (if (not (stringp rustc))
+    (progn (print "[SKIP] Rust no_std -O3 baseline: rustc not found") (cons nil nil))
+    (progn
+      (exec-ok "compile rs_ref.rs (rustc -O3 no_std)"
+        (list rustc "--edition" "2021" "-C" "opt-level=3" "-C" "panic=abort"
+              "--crate-type=lib" "--emit=obj" rs-src "-o" out-o))
+      (cons out-o (inspect-obj readelf out-o "rs_")))))
+
+;; Run one C-arm interleaved timing harness when both compiler and compiled C object are present.
+(def- maybe-run-harness ((label str) (cc (? str)) (root str) (dir str) (alien-o str) (c-o (? str))
+                         (rs-o (? str)) (rs-stub (? str)) (taskset (? str)) (rounds i64)) -> (? (map str any)) !exec
+  (if (and (stringp cc) (stringp c-o))
+    (run-harness label cc root dir alien-o c-o rs-o rs-stub taskset rounds)
+    nil))
+
+;; Print compiled `.text` section and leaf-sum totals for Alien-S and each available baseline.
+(def- print-size-report ((sz-x64 (map str any)) (sz-a64 (map str any)) (sz-gcc (? (map str any)))
+                         (sz-clang (? (map str any))) (sz-rs (? (map str any)))) -> bool !io
+  (print (cat "Alien-S x86-64-none .text: " (str (get sz-x64 "text_section_bytes"))
+              " B (leaves sum " (str (get sz-x64 "leaves_sum_bytes")) " B), aarch64-none: "
+              (str (get sz-a64 "text_section_bytes")) " B"))
+  (if (mapp sz-gcc)
+    (print (cat "GCC -O3 .text: " (str (get sz-gcc "text_section_bytes"))
+                " B (leaves sum " (str (get sz-gcc "leaves_sum_bytes")) " B)"))
+    t)
+  (if (mapp sz-clang)
+    (print (cat "Clang -O3 .text: " (str (get sz-clang "text_section_bytes"))
+                " B (leaves sum " (str (get sz-clang "leaves_sum_bytes")) " B)"))
+    t)
+  (if (mapp sz-rs)
+    (print (cat "Rust no_std -O3 .text: " (str (get sz-rs "text_section_bytes"))
+                " B (leaves sum " (str (get sz-rs "leaves_sum_bytes")) " B, undef="
+                (str (get sz-rs "undefined_symbol_count")) ")"))
+    t))
+
+;; Compile all available arms, run parity-checked timing harnesses, audit freestanding footprints, and save JSON.
+(def- execute-suite ((root str) (dir str) (out-json str) (rounds i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (irv (sh/path-join root "build/alien-ir-verify"))
+         (leaves-src (sh/path-join root "bench/alien_s/leaves.aln"))
+         (c-src (sh/path-join root "bench/alien_s/c_ref.c"))
+         (rs-src (sh/path-join root "bench/alien_s/rs_ref.rs"))
+         (gcc (sh/which "gcc"))
+         (clang (sh/which "clang"))
+         (rustc (sh/which "rustc"))
+         (readelf-opt (sh/which "readelf"))
+         (taskset (sh/which "taskset"))
+         (x64-o (sh/path-join dir "alien_o2.o"))
+         (x64-h (sh/path-join dir "alien_o2.h"))
+         (x64-sym (sh/path-join dir "alien_o2.json"))
+         (a64-o (sh/path-join dir "alien_a64_o2.o"))
+         (a64-sym (sh/path-join dir "alien_a64_o2.json")))
+    (if (not (and (sh/exec-p alien) (sh/exec-p irv)))
+      (error "build/alien and build/alien-ir-verify must be built before running bench/alien_s/run_bench.aln")
+      t)
+    (if (not (stringp readelf-opt))
+      (error "readelf not found on PATH")
+      (let* ((readelf readelf-opt)
+             (_ (exec-ok "compile Alien-S x86-64-none -O2"
+                  (list alien "--target" "x86-64-none" "-O2" "--file" leaves-src
+                        "--out-obj" x64-o "--emit-header" x64-h "--emit-symmap" x64-sym
+                        "--sym-prefix" "as_" "--leaf-align" "16" "--verify-ir" "--ir-verify-bin" irv)))
+             (_ (exec-ok "compile Alien-S aarch64-none -O2"
+                  (list alien "--target" "aarch64-none" "-O2" "--file" leaves-src
+                        "--out-obj" a64-o "--emit-symmap" a64-sym
+                        "--sym-prefix" "as_" "--leaf-align" "16" "--verify-ir" "--ir-verify-bin" irv)))
+             (sz-as-x64 (symmap-to-size-record x64-sym))
+             (sz-as-a64 (symmap-to-size-record a64-sym))
+             (gcc-arm (compile-c-arm "GCC -O3" "gcc" gcc readelf c-src (sh/path-join dir "c_gcc.o")))
+             (clang-arm (compile-c-arm "Clang -O3" "clang" clang readelf c-src (sh/path-join dir "c_clang.o")))
+             (rs-arm (compile-rust-arm rustc readelf rs-src (sh/path-join dir "rs.o")))
+             (gcc-o (car gcc-arm))
+             (sz-gcc (cdr gcc-arm))
+             (clang-o (car clang-arm))
+             (sz-clang (cdr clang-arm))
+             (rs-o (car rs-arm))
+             (sz-rs (cdr rs-arm))
+             (link-cc (if (stringp gcc) gcc clang))
+             (rs-unds (if (mapp sz-rs) (vec-to-list (get sz-rs "undefined_symbols")) nil))
+             (rs-stub (if (and (stringp rs-o) (stringp link-cc))
+                        (build-rust-stub link-cc root dir rs-unds)
+                        nil))
+             (fp-audits (run-footprint-audits root dir))
+             (gcc-rows (maybe-run-harness "gcc" link-cc root dir x64-o gcc-o rs-o rs-stub taskset rounds))
+             (clang-rows (maybe-run-harness "clang" link-cc root dir x64-o clang-o rs-o rs-stub taskset rounds))
+             (sizes-0 (map "alien_s_x86_64_o2" sz-as-x64 "alien_s_aarch64_o2" sz-as-a64))
+             (sizes-1 (if (mapp sz-gcc) (put sizes-0 "gcc_o3" sz-gcc) sizes-0))
+             (sizes-2 (if (mapp sz-clang) (put sizes-1 "clang_o3" sz-clang) sizes-1))
+             (sizes (if (mapp sz-rs) (put sizes-2 "rust_no_std_o3" sz-rs) sizes-2))
+             (lat (if (or (mapp gcc-rows) (mapp clang-rows))
+                    (build-latency-map (leaf-names) gcc-rows clang-rows (make-map))
+                    (make-map)))
+             (doc (map "schema" "alien_s_bench_v1"
+                       "rounds" rounds
+                       "summary_stat" "median_of_best_3_interleaved"
+                       "parity_verified" (j/json-bool (or (mapp gcc-rows) (mapp clang-rows)))
+                       "parity_count" (if (or (mapp gcc-rows) (mapp clang-rows)) 5 0)
+                       "host" (map "arch" (host-arch)
+                                   "cpu_model" (host-cpu-model)
+                                   "taskset_pinned" (j/json-bool (stringp taskset)))
+                       "tools" (map "gcc" (tool-version gcc)
+                                    "clang" (tool-version clang)
+                                    "rustc" (tool-version rustc))
+                       "text_sizes" sizes
+                       "latency" lat
+                       "freestanding_footprint" fp-audits))
+             (out-abs (sh/abs-path out-json)))
+        (sh/mkdir-p (sh/dirname out-abs))
+        (write-file out-abs (cat (j/encode-pretty doc) "\n"))
+        (print-size-report sz-as-x64 sz-as-a64 sz-gcc sz-clang sz-rs)
+        (if (fx> (len lat) 0)
+          (progn
+            (print (cat "Live latency (" (str rounds) " interleaved rounds, median of best 3, 5/5 parity PASS):"))
+            (print-summary-loop (leaf-names) lat))
+          (print "[SKIP] Live timing harnesses: neither gcc nor clang found"))
+        (print (cat "Wrote " out-json))
+        0))))
+
+;; Convert a flat vector of strings into a list of strings.
+(def- vec-to-list-loop ((v (vec str)) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0)
+    acc
+    (vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Convert a flat vector of strings into a list of strings.
+(def- vec-to-list ((v (vec str))) -> (list str)
+  (vec-to-list-loop v (fx- (vec-len v) 1) nil))
+
+;; Parse CLI flags and run the Typed Alien-S benchmark suite inside a self-cleaning temporary directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((specs (list (list "out-json" 'str nil "bench/alien_s/results.json")
+                      (list "rounds" 'pos-int nil 9)
+                      (list "help" 'flag "h" nil)))
+         (res (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p res))
+      (progn (print-err (cat "error: " (str (cdr res)))) 2)
+      (let ((vals (cdr res)))
+        (if (get vals "help")
+          (progn
+            (print (cli/format-usage "run_bench.aln" "Reproducible Typed Alien-S bare-metal benchmark suite." specs))
+            0)
+          (let ((out-json (get vals "out-json"))
+                (rounds (get vals "rounds"))
+                (root (resolve-root)))
+            (if (fx> rounds 64)
+              (progn (print-err "error: --rounds must be <= 64") 2)
+              (sh/with-temp-dir "alien_s_bench"
+                (lambda ((d str)) -> i64
+                  (execute-suite root d out-json rounds))))))))))

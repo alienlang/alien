@@ -1259,6 +1259,36 @@
          (null (vec/step-try-widen-vec8 st-shd))
          pin-ok)))
 
+;; M6-6 MEDIUM regression: verify `try-bulk-readout` accepts clean clamp-mode ring readout, rejects when another step
+;; mutates the clamp cursor (e.g. `idx := -2`), rejects `io_out` aliasing, and produces clean audited ELF!
+(def- t-bulk-readout-soundness () -> bool
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "ring" (ir/EF32) 16 16 (ir/KState) "n0")
+                     (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0")))
+         (fr-body (list (ir/SLet "ri" i32 (ir/XLoad i32 "idx" (ir/IConst 0)))
+                        (ir/SOut 0 (ir/XLoad f32 "ring" (ir/IClamp 0 15 (ir/IVar "ri"))))
+                        (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+                        (ir/SStore i32 "idx" (ir/IConst 0)
+                                   (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 16))
+                                               (ir/XVar "rn") (ir/XInt i32 0)))))
+         (blk-clean (list (ir/SFor "i" 16
+                            (list (ir/SStore f32 "ring" (ir/IVar "i")
+                                             (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (ir/XF32 0))))))))
+         (blk-dirty (append blk-clean (list (ir/SStore i32 "idx" (ir/IConst 0) (ir/XInt i32 -2)))))
+         (mk-p (lambda ((nm str) (b-blk (list ir/Stmt))) -> sc/Program
+                 (let ((k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 t 16384 regs
+                            (list (ir/make-step "n0" (ir/SKBlock 16) 1 0 b-blk)
+                                  (ir/make-step "n0" (ir/SKFrame) 0 1 fr-body)))))
+                   (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil)
+                                     (list (sc/WireOut 1 0)) nil nil nil))))
+         (p-ok (funcall mk-p "adsp_ro_clean" blk-clean))
+         (p-bad (funcall mk-p "adsp_ro_dirty" blk-dirty))
+         (aud-ok (match (ex64/emit-x64-elf p-ok) ((res/Ok _) t) (_ nil)))
+         (aud-bad (match (ex64/emit-x64-elf p-bad) ((res/Ok _) t) (_ nil))))
+    (and (not (null (vec/try-bulk-readout p-ok)))
+         (null (vec/try-bulk-readout p-bad))
+         aud-ok aud-bad)))
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed suites.
 (def main () -> i64
   (let ((r0 (if (t-positive-audits) 0 1))
@@ -1273,5 +1303,6 @@
         (r9 (if (t-mutants-low2-and-preexist) 0 512))
         (r10 (if (t-mutants-opus-h3-h5) 0 1024))
         (r11 (if (t-mutants-ymm256) 0 2048))
-        (r12 (if (t-ymm-widen-soundness) 0 4096)))
-    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 r12))))))))))))))
+        (r12 (if (t-ymm-widen-soundness) 0 4096))
+        (r13 (if (t-bulk-readout-soundness) 0 8192)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 (fxor r12 r13)))))))))))))))

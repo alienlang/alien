@@ -64,9 +64,14 @@
       (rejects (xml/xml-parse (cat "<r>" (rep wide 2000) "</r>")) "max-nodes")
       (res/ok-p (xml/xml-parse (cat "<r>" (rep wide 1900) "</r>"))))))
 
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000 consecutive sibling comments inside an element.
+(def- wasm-stack-xml () -> bool
+  (res/ok-p (xml/xml-parse (cat "<r>" (rep "<!--c-->" 3000) "</r>"))))
+
 ;; Report the first failing group; success carries the shared ALL_TESTS_PASSED marker the AArch64 runner expects.
 (def main () -> str
   (cond ((not (version-tests)) "FAIL: XML VersionNum 1.x")
     ((not (attr-budget-tests)) "FAIL: XML attribute node budget")
     ((not (hard-attr-tests)) "FAIL: XML default attribute ceiling")
+    ((not (wasm-stack-xml)) "FAIL: XML Wasm32 3000-comment stack safety")
     (t "XML_R50_OK ALL_TESTS_PASSED")))

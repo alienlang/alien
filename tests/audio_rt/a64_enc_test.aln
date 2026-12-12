@@ -388,11 +388,16 @@
          (svc-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 3556769793))))
          (frsq-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 1856100384))))
          (neg-svc (match (om/emit-macho64-reloc (om/PLAT-MACOS) svc-code "" 16 nil nil) ((res/Err _) t) (_ nil)))
-         (neg-frsq (match (om/emit-macho64-reloc (om/PLAT-MACOS) frsq-code "" 16 nil nil) ((res/Err _) t) (_ nil))))
-    (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-14))
-         (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-17))
-         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-17))
-         neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq)))
+         (neg-frsq (match (om/emit-macho64-reloc (om/PLAT-MACOS) frsq-code "" 16 nil nil) ((res/Err _) t) (_ nil)))
+         ;; Hardware `fmsub.s/d` & `fmls.4s/2d` exact bit encodings!
+         (ok-fmsub (and (fx= (enc/enc-fmsub-s 0 0 0 0) 520126464)
+                        (fx= (enc/enc-fmsub-d 0 0 0 0) 524320768)
+                        (fx= (enc/enc-vfmls-4s 0 0 0) 1319160832)
+                        (fx= (enc/enc-vfmls-2d 0 0 0) 1323355136))))
+    (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-11))
+         (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-12))
+         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-14))
+         neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq ok-fmsub)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64

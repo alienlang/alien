@@ -357,9 +357,12 @@
          (wav16 (match (dsp/dsp-wav-encode loud 48000 16) ((res/Ok b) b) ((res/Err e) (error e))))
          (wavf (match (dsp/dsp-wav-encode loud 48000 64) ((res/Ok b) b) ((res/Err e) (error e))))
          (d16 (match (dsp/dsp-wav-decode-mono wav16) ((res/Ok p) p) ((res/Err e) (error e))))
-         (df (match (dsp/dsp-wav-decode-mono wavf) ((res/Ok p) p) ((res/Err e) (error e)))))
+         (df (match (dsp/dsp-wav-decode-mono wavf) ((res/Ok p) p) ((res/Err e) (error e))))
+         ;; 6000-sample extreme-magnitude RMS compression exercises O(1) stack on Wasm32 --wasm-no-tail-call.
+         (huge-rms (okv (dsp/dsp-compress (f64-vec-make 6000 1.0e200) 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms) "huge-rms")))
     (and (assert! (equal cq quiet) "compressor is transparent below threshold")
          (assert! (f64< (okf (dsp/dsp-rms-dbfs cl) "cl") (f64- (okf (dsp/dsp-rms-dbfs loud) "ld") 10.0)) "compressor reduces loud tone")
+         (assert! (and (fx= (f64-vec-len huge-rms) 6000) (dc/dsp-finite-p (f64-vec-ref huge-rms 5999))) "extreme-magnitude RMS compressor stays finite in O(1) stack")
          (assert! (not (f64> (dc/dsp-max-abs lim) (dsp/dsp-db-to-amp -1.0))) "limiter ceiling holds")
          (assert! (f64< (okf (dsp/dsp-thd sine 48000.0 997.0 10) "thd") 1.0e-6) "pure sine THD")
          (assert! (near? (okf (dsp/dsp-lufs sine 48000.0) "lufs") -3.01 0.02) "0 dBFS 997 Hz sine is -3.01 LKFS")

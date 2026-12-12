@@ -905,6 +905,8 @@ func xaMtyTmCoversP(tm any, m any, cls any, ex any, cx any) any {
 		return nil
 	} else if alEqual(cls, "R") {
 		return xaMtySubP(m, tm, cx)
+	} else if (alEqual(cls, "SYM") && alTruthy(xaSymLitP(tm))) {
+		return nil
 	} else if (alEqual(cls, "VEC") && (!(xaMtyNom(tm) == nil))) {
 		return nil
 	} else if (alEqual(cls, "MAP") &&
@@ -2684,8 +2686,8 @@ func xaMtyMsrc(sdxs any, env any, state any, dyn any, acc any) any {
 	}
 }
 
-// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
-// default never binds as a refined newtype); returns `(type . dyn)`.
+// Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
+// and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
 func xaMtyEvalDflt(spec any, e any, env any, state any, dyn any) any {
 	mr := xaMtySync(nth(1, spec), env, state, dyn)
 	fr := xaMtyFieldType(
@@ -2698,6 +2700,7 @@ func xaMtyEvalDflt(spec any, e any, env any, state any, dyn any) any {
 	)
 	exp := alHead(fr)
 	dr := xaMtySync(e, env, state, alTail(fr))
+	_bc := func() any { if ((exp == nil) || alEqual(alHead(dr), "__err__")) { return true }; return xaGtrecChkBinderCast(alHead(dr), exp, alHead(alTail(dr)), "record pattern default") }()
 	_nt := func() any { if (exp == nil) { return true }; return xaNtGchkRefined(alHead(dr), exp, state, alTail(dr)) }()
 	if (exp == nil) {
 		return dr

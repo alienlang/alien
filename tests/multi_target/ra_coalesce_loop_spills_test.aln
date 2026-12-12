@@ -1,0 +1,207 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ra_coalesce_loop_spills_test.aln -- Multi-target RA coalescing and loop-spill regression gate.
+;;; Verifies multi-target parity (-O1 == -O2 == GC64K == alien-eval == aarch64), standalone x86-64 and AArch64
+;;; alien-ir-verify, direct RA unit checks (ranges-len-hot, remat-i64-p, prio-same-start, evict-one-w, evict-many,
+;;; xa-air-ra-bench-suite), short-trip allocating-exit loop parity, and loop-allocation stat ceilings.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] ./tests/multi_target/ra_coalesce_loop_spills_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Runs a binary and returns `(ok . trimmed-stdout)` (or `(nil . output)` on failure).
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (cons t (s/trim (at r 1)))
+      (cons nil (cat (at r 1) (at r 2))))))
+
+;; Corpus part 1: 4-lane accumulator loop with multi-exit boxing and hot/cold multi-param join walk.
+(def- corpus-part1 () -> str
+  (cat
+    "(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (fill-i32 (i32-vec-set v i (fxand (fx+ (fx* i 73) 19) 65535)) (fx+ i 1) n)))\n"
+    "(def- four-lane-mix ((v i32-vec) (i i64) (n i64) (a i64) (b i64) (c i64) (d i64)) -> (list i64)\n"
+    "  (if (fx>= (fx+ i 3) n)\n"
+    "    (list a b c d)\n"
+    "    (let* ((p1 2654435761) (p2 2246822519)\n"
+    "           (x0 (i32-vec-ref v i)) (x1 (i32-vec-ref v (fx+ i 1)))\n"
+    "           (x2 (i32-vec-ref v (fx+ i 2))) (x3 (i32-vec-ref v (fx+ i 3)))\n"
+    "           (na (fx* (fxxor (fx+ a (fx* x0 p2)) (fxshr a 13)) p1))\n"
+    "           (nb (fx* (fxxor (fx+ b (fx* x1 p2)) (fxshr b 13)) p1))\n"
+    "           (nc (fx* (fxxor (fx+ c (fx* x2 p2)) (fxshr c 13)) p1))\n"
+    "           (nd (fx* (fxxor (fx+ d (fx* x3 p2)) (fxshr d 13)) p1)))\n"
+    "      (four-lane-mix v (fx+ i 4) n na nb nc nd))))\n"
+    "(def- hot-cold-join ((v i32-vec) (k i64) (lim i64) (acc i64) (cold-tag i64)) -> i64\n"
+    "  (if (fx>= k lim) (fx+ acc cold-tag)\n"
+    "    (let* ((w (i32-vec-ref v k))\n"
+    "           (sh (fxand w 7))\n"
+    "           (sv (fxshr (fx+ w acc) sh))\n"
+    "           (rare (fx= (fxand w 255) 254))\n"
+    "           (nk (if rare (fx+ k 2) (fx+ k 1)))\n"
+    "           (nt (if rare (fx+ cold-tag (i32-vec-ref v (fxand w 31))) cold-tag)))\n"
+    "      (hot-cold-join v nk lim (fx+ acc (fxand sv 16383)) nt))))\n"))
+
+;; Corpus part 2: SWAR 64-bit constant-spilling loop, variable shifts, and cold-safepoint root loop.
+(def- corpus-part2 () -> str
+  (cat
+    "(def- swar-shift-gc ((xs list) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((k0 287100060951116792) (k1 289360691352306688) (k2 144680345676153344)\n"
+    "           (w (fx+ (fx* n 1103515245) acc))\n"
+    "           (s0 (fxand n 15))\n"
+    "           (a (fxand (fxxor w k0) k1))\n"
+    "           (b (fxand (fx+ (fxxor w k1) k2) k0))\n"
+    "           (c (fxshr (fxor a b) s0))\n"
+    "           (ys (cons (fxand c 4095) xs))\n"
+    "           (h (if (pairp ys) (car ys) 0)))\n"
+    "      (swar-shift-gc (if (fx= (fxand n 31) 0) nil ys) (fx- n 1) (fx+ acc (fxand (fx+ h c) 65535))))))\n"
+    "(def- csp-vec-loop ((s str) (st (vec any)) (n i64) (acc list)) -> list\n"
+    "  (if (fx<= n 0) (reverse acc)\n"
+    "    (let* ((v0 (vec-ref st 0))\n"
+    "           (v1 (vec-ref st 1))\n"
+    "           (v2 (vec-ref st 2))\n"
+    "           (b (byte s (fxand n 7)))\n"
+    "           (nxt (if (fx= (fxand b 1) 0) (vec v1 v2 (fx+ v0 1)) (vec v2 v0 (fx+ v1 1)))))\n"
+    "      (csp-vec-loop s nxt (fx- n 1) (if (fx= (fxand n 7) 0) (cons (fx+ v0 b) acc) acc)))))\n"
+    "(def- short-exit-alloc ((n i64) (a i64) (b i64) (c i64)) -> (list str)\n"
+    "  (if (fx<= n 0)\n"
+    "    (list (str a) (str b) (str c) (str (fx+ a (fx+ b c))))\n"
+    "    (short-exit-alloc (fx- n 1) (fx+ a b) (fxxor b c) (fx+ c n))))\n"
+    "(def- run-all () -> str\n"
+    "  (let* ((v (fill-i32 (i32-vec-make 64 0) 0 64))\n"
+    "         (ls (four-lane-mix v 0 64 11 23 37 53))\n"
+    "         (r1 (fx+ (nth 0 ls) (fx+ (nth 1 ls) (fx+ (nth 2 ls) (nth 3 ls)))))\n"
+    "         (r2 (hot-cold-join v 0 64 0 7))\n"
+    "         (r3 (swar-shift-gc nil 160 3))\n"
+    "         (r4 (csp-vec-loop \"abcdefgh\" (vec 1 2 3) 40 nil))\n"
+    "         (r5 (short-exit-alloc 4 3 5 7)))\n"
+    "    (cat (str r1) (cat \"|\" (cat (str r2) (cat \"|\" (cat (str r3) (cat \"|\" (cat (str r4) (cat \"|\" (str r5)))))))))))\n"
+    "(def main () -> str (run-all))\n"))
+
+;; Direct compiler RA unit tests verifying hot-end range clamping, i64 remat gating, equal-start priority,
+;; single/multi-occupant eviction, and allocation-quality ceilings on the test corpus.
+(def- check-ra-units ((comp str) (alien str) (src-p str) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bs (sh/exec-cmd (list comp "--call" "xa-air-ra-bench-suite") ""))
+         (rl-hot (sh/exec-cmd (list comp "--call" "xa-air-ra-ranges-len-hot" "--args"
+                   "(((10 . 50) (400 . 900)) 10 100)") ""))
+         (rl-cold (sh/exec-cmd (list comp "--call" "xa-air-ra-ranges-len-hot" "--args"
+                    "(((10 . 50) (400 . 900)) 400 100)") ""))
+         (i64-x64 (sh/exec-cmd (list comp "--call" "xa-air-ra-remat-i64-p" "--args"
+                    "(\"l.add\" ((d i64)) ((imm-i 287100060951116792) (imm-i 0)) \"x86-64\")") ""))
+         (i64-a64-ok (sh/exec-cmd (list comp "--call" "xa-air-ra-remat-i64-p" "--args"
+                       "(\"l.add\" ((d i64)) ((imm-i 1234) (imm-i 0)) \"aarch64\")") ""))
+         (i64-a64-no (sh/exec-cmd (list comp "--call" "xa-air-ra-remat-i64-p" "--args"
+                       "(\"l.add\" ((d i64)) ((imm-i 287100060951116792) (imm-i 0)) \"aarch64\")") ""))
+         (pr-ord (sh/exec-cmd (list comp "--call" "xa-air-ra-prio-same-start" "--args"
+                   "((#(0 \"val\" 10 50 nil nil nil nil nil nil nil nil nil nil) #(1 \"val\" 10 50 nil nil nil nil nil nil nil nil nil (9))) nil)") ""))
+         (ev1-ok (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-one-w" "--args"
+                   "((50 ((10 . 50)) . #(0 \"i64\" 10 50)) 10 100 41 5000 200 nil)") ""))
+         (ev1-no (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-one-w" "--args"
+                   "((50 ((10 . 50)) . #(0 \"i64\" 10 50)) 10 100 41 0 0 nil)") ""))
+         (evm-ok (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-many" "--args"
+                   "(((20 ((10 . 20)) . #(0 \"i64\" 10 20)) (40 ((30 . 40)) . #(1 \"i64\" 30 40))) ((10 . 40)) 10 100 5000 200 nil)") ""))
+         (evm-no (sh/exec-cmd (list comp "--call" "xa-air-ra-evict-many" "--args"
+                   "(((20 ((10 . 20)) . #(0 \"i64\" 10 20)) (40 ((30 . 40)) . #(1 \"i64\" 30 40))) ((10 . 40)) 10 100 5000 0 nil)") ""))
+         (air-p (join-path dir "prog.airl"))
+         (ea (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p "--out" air-p) ""))
+         (ls (if (fx= (at ea 0) 0) (sh/exec-cmd (list comp "--call" "xa-air-ra-loop-stats" "--aln-file-arg" air-p) "") ea)))
+    (fx+ (fx+ (ck (and (fx= (at bs 0) 0) (s/starts-with (s/trim (at bs 1)) "(t "))
+                  "RA-unit: xa-air-ra-bench-suite passes" (at bs 1))
+              (fx+ (ck (and (fx= (at rl-hot 0) 0) (equal (s/trim (at rl-hot 1)) "41"))
+                       "RA-unit: ranges-len-hot clamps cold-tail ranges past hot-end" (at rl-hot 1))
+                   (fx+ (ck (and (fx= (at rl-cold 0) 0) (equal (s/trim (at rl-cold 1)) "501"))
+                            "RA-unit: ranges-len-hot keeps full length for purely cold intervals" (at rl-cold 1))
+                        (fx+ (ck (and (fx= (at i64-x64 0) 0) (equal (s/trim (at i64-x64 1)) "t"))
+                                 "RA-unit: remat-i64-p accepts 64-bit imm on x86-64" (at i64-x64 1))
+                             (fx+ (ck (and (fx= (at i64-a64-ok 0) 0) (equal (s/trim (at i64-a64-ok 1)) "t"))
+                                      "RA-unit: remat-i64-p accepts 16-bit imm on aarch64" (at i64-a64-ok 1))
+                                  (ck (and (fx= (at i64-a64-no 0) 0) (equal (s/trim (at i64-a64-no 1)) "nil"))
+                                      "RA-unit: remat-i64-p rejects wide 64-bit imm on aarch64" (at i64-a64-no 1)))))))
+         (fx+ (ck (and (fx= (at pr-ord 0) 0) (s/starts-with (s/trim (at pr-ord 1)) "(#(1 "))
+                  "RA-unit: prio-same-start orders partnered param ahead of un-partnered sibling" (at pr-ord 1))
+              (fx+ (ck (and (fx= (at ev1-ok 0) 0) (equal (s/trim (at ev1-ok 1)) "0")
+                            (fx= (at ev1-no 0) 0) (equal (s/trim (at ev1-no 1)) "-1"))
+                       "RA-unit: evict-one-w accepts cheaper victim and rejects equal/heavier" (cat (at ev1-ok 1) (at ev1-no 1)))
+                   (fx+ (ck (and (fx= (at evm-ok 0) 0) (equal (s/trim (at evm-ok 1)) "(0 . 40)")
+                                 (fx= (at evm-no 0) 0) (equal (s/trim (at evm-no 1)) "nil"))
+                            "RA-unit: evict-many accepts cheap multi-occupant hole stack and rejects heavy" (cat (at evm-ok 1) (at evm-no 1)))
+                        (ck (and (fx= (at ls 0) 0)
+                                 (s/contains (at ls 1) "(\"four-lane-mix\"")
+                                 (s/contains (at ls 1) "(a64 10 0 0 0 0 48 10)")
+                                 (s/contains (at ls 1) "(\"hot-cold-join\" (x64 0 8 0 0 2 16 810) (a64 0 0 0 0 0 0 10))"))
+                            "RA-stats: four-lane-mix (a64 0 loop-movs/spills) and hot-cold-join (0 spills) hold" (at ls 1))))))))
+
+;; Verifies AArch64 -O1/-O2 --verify-ir builds and qemu-aarch64 output parity (reporting [SKIP] if qemu absent).
+(def- check-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
+  (let* ((a1 (join-path dir "t_a64_o1"))
+         (a2 (join-path dir "t_a64_o2"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src-p "--bin" a1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src-p "--bin" a2) ""))
+         (f0 (fx+ (ck (fx= (at c1 0) 0) "aarch64 -O1 --verify-ir build" (cat (at c1 1) (at c1 2)))
+                  (ck (fx= (at c2 0) 0) "aarch64 -O2 --verify-ir build" (cat (at c2 1) (at c2 2)))))
+         (qa (sh/which "qemu-aarch64")))
+    (cond
+      ((not (fx= f0 0)) f0)
+      ((or (not (stringp qa)) (fx= (len qa) 0))
+       (progn (print "[SKIP] aarch64 runtime parity: qemu-aarch64 not found") 0))
+      (t
+       (let ((r1 (run-bin (list qa a1 "--call" "main"))) (r2 (run-bin (list qa a2 "--call" "main"))))
+         (fx+ (ck (and (car r1) (equal (cdr r1) want)) "aarch64 -O1 qemu parity" (cdr r1))
+              (ck (and (car r2) (equal (cdr r2) want)) "aarch64 -O2 qemu parity" (cdr r2))))))))
+
+;; CLI entrypoint running multi-target parity, standalone x86-64/AArch64 alien-ir-verify, and RA unit tests.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cli-args))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "ra_coal_spill_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (src-p (join-path dir "prog.aln"))
+         (b1 (join-path dir "t_o1"))
+         (b2 (join-path dir "t_o2")))
+    (write-file src-p (cat (corpus-part1) (corpus-part2)))
+    (let* ((c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" src-p "--bin" b1) ""))
+           (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--call" "main")) (cons nil "no b2")))
+           (want (cdr r1))
+           (non-empty (and (fx> (len want) 10) (s/contains want "|")))
+           (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1) non-empty) "x86-64 -O1 --verify-ir build+run" want)
+                    (fx+ (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) want)) "x86-64 -O2 --verify-ir parity" (cdr r2))
+                         (ck (and (car rg) (equal (cdr rg) want)) "x86-64 -O2 GC64K parity" (cdr rg)))))
+           (f1 (fx+ f0 (if (sh/exec-p ev)
+                         (let ((re (sh/exec-cmd (list ev "--eval-file" src-p "--call" "main") "")))
+                           (ck (and (fx= (at re 0) 0) (equal (s/trim (at re 1)) want))
+                               "alien-eval oracle exact parity" (cat (at re 1) (at re 2))))
+                         (progn (print (cat "[SKIP] alien-eval oracle: " (cat ev " not found"))) 0))))
+           (f2 (fx+ f1 (if (sh/exec-p irv)
+                         (let ((ix (sh/exec-cmd (list irv "--compiler" comp "--arch" "x86-64" "--file" src-p) ""))
+                               (ia (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--file" src-p) "")))
+                           (fx+ (ck (fx= (at ix 0) 0) "standalone alien-ir-verify x86-64 --file" (cat (at ix 1) (at ix 2)))
+                                (ck (fx= (at ia 0) 0) "standalone alien-ir-verify aarch64 --file" (cat (at ia 1) (at ia 2)))))
+                         (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0))))
+           (f3 (fx+ f2 (check-a64 alien comp src-p dir want)))
+           (f4 (fx+ f3 (check-ra-units comp alien src-p dir))))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= f4 0)
+        (progn (print "[OK] ra_coalesce_loop_spills_test: ALL PASSED") 0)
+        (progn (print (cat "[ERR] ra_coalesce_loop_spills_test: " (cat (str f4) " failed"))) 1)))))

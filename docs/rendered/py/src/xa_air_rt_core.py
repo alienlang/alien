@@ -1405,10 +1405,62 @@ def xa_air_rt_core_io_err_part_3():
         ]
     ]
 
-# Core I/O and error-trap routines rt_err_arity_clo through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
+# Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 # local
 def xa_air_rt_core_io_err_part_4():
     return [
+        [
+            sym("routine"),
+            "rt_core_fmt_u64",
+            [[sym("u"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("let"),
+                [
+                    [sym("buf"), sym("ptr"), [sym("alloca"), 24]],
+                    [sym("i"), sym("i64"), 24],
+                    [sym("v"), sym("i64"), sym("u")]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("v"), 0],
+                    [
+                        sym("progn"),
+                        [sym("set!"), sym("i"), 23],
+                        [sym("store"), sym("i8"), sym("buf"), 23, [sym("trunc"), sym("i8"), 48]]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("!="), sym("v"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [sym("q"), sym("i64"), [sym("udiv"), sym("v"), 10]],
+                                [sym("r"), sym("i64"), [sym("urem"), sym("v"), 10]]
+                            ],
+                            [sym("set!"), sym("i"), [sym("-"), sym("i"), 1]],
+                            [sym("store"), sym("i8"), sym("buf"), sym("i"), [sym("trunc"), sym("i8"), [sym("+"), 48, sym("r")]]],
+                            [sym("set!"), sym("v"), sym("q")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("n"), sym("i64"), [sym("-"), 24, sym("i")]],
+                        [sym("s"), sym("val"), [sym("call"), "rt_str_alloc", sym("n")]]
+                    ],
+                    [
+                        sym("memcpy"),
+                        [sym("i64->ptr"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2], 16]],
+                        [sym("ptr+"), sym("buf"), sym("i")],
+                        sym("n")
+                    ],
+                    [sym("ret"), sym("s")]
+                ]
+            ]
+        ],
         [
             sym("routine"),
             "rt_err_arity_clo",
@@ -1476,12 +1528,7 @@ def xa_air_rt_core_io_err_part_4():
                                 [
                                     sym("m3"),
                                     sym("val"),
-                                    [
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m2"),
-                                        [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("ar"), 3]]]
-                                    ]
+                                    [sym("call"), "rt_str_append2", sym("m2"), [sym("call"), "rt_core_fmt_u64", sym("ar")]]
                                 ],
                                 [sym("m4"), sym("val"), [sym("call"), "rt_str_append2", sym("m3"), [sym("data"), "rt_d_ar_arg"]]],
                                 [
@@ -1498,12 +1545,7 @@ def xa_air_rt_core_io_err_part_4():
                                 [
                                     sym("m7"),
                                     sym("val"),
-                                    [
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m6"),
-                                        [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("got"), 3]]]
-                                    ]
+                                    [sym("call"), "rt_str_append2", sym("m6"), [sym("call"), "rt_core_fmt_u64", sym("got")]]
                                 ],
                                 [sym("m8"), sym("val"), [sym("call"), "rt_str_append2", sym("m7"), [sym("data"), "rt_d_nl"]]]
                             ],

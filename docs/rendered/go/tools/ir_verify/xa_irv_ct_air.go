@@ -3358,10 +3358,12 @@ func xctEvalShift(c XaiCfgMap, op string, dst string, args []any) any {
 	if (!(alTruthy(xctAllP([]any{a, cnt})))) {
 		return c
 	} else if (k == nil) {
+		r0 := xctData([]any{a, cnt})
+		r := func() any { if (alEqual(op, "l.sar") && alTruthy(xctFx(a))) { return alPut(r0, 4, true) }; return r0 }()
 		return xctDef(
 			func() any { if alTruthy(xctS(cnt)) { return xctViol(c, alCat(xctWhere(c), ": secret variable shift count in ", op)) }; return c }(),
 			dst,
-			xctData([]any{a, cnt}),
+			r,
 		)
 	} else if alEqual(op, "l.shl") {
 		c1 := func() any { if alTruthy(xctFx(a)) { return alPut(c, "cdefs", alPut(alGet(c, "cdefs"), alCat("sh3:", dst), xctVn(c, nth(0, args)))) }; return c }()

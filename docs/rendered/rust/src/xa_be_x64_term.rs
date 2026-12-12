@@ -3532,7 +3532,10 @@ fn xa_be_x64_base_cold_p(bid: Val, blk: Val, bjoin_m: Val) -> Val {
     if (!(bid == 0)) {
         al_or(
             if pairp(xa_air_blk_attrs(blk)) {
-                xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold")
+                al_or(
+                    xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"),
+                    || xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "pwf-cold")
+                )
             } else {
                 None
             },

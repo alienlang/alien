@@ -1134,37 +1134,58 @@ function xaAirRtW1dSslotRead(): unknown {
               [
                 sym("portable"),
                 [
-                  sym("while"),
-                  [sym("=="), 1n, 1n],
+                  sym("if"),
                   [
-                    sym("let"),
-                    [[sym("s1"), sym("i64"), [sym("load-acq"), sym("i64"), sym("sp"), 112n]]],
-                    [
-                      sym("if"),
-                      [sym("!="), [sym("and"), sym("s1"), 1n], 0n],
-                      [sym("progn"), [sym("spin-hint")], [sym("continue")]]
-                    ],
+                    sym("=="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n],
+                    0n
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
                     [
                       sym("let"),
-                      [[sym("n"), sym("i64"), -1n]],
+                      [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
                       [
                         sym("if"),
-                        [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
-                        [
-                          sym("let"),
-                          [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
-                          [
-                            sym("if"),
-                            [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
-                            [sym("set!"), sym("n"), sym("ln")]
-                          ]
-                        ]
+                        [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
+                        [sym("ret"), sym("ln")]
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("while"),
+                    [sym("=="), 1n, 1n],
+                    [
+                      sym("let"),
+                      [[sym("s1"), sym("i64"), [sym("load-acq"), sym("i64"), sym("sp"), 112n]]],
+                      [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("s1"), 1n], 0n],
+                        [sym("progn"), [sym("spin-hint")], [sym("continue")]]
                       ],
-                      [sym("fence")],
                       [
-                        sym("if"),
-                        [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 112n], sym("s1")],
-                        [sym("ret"), sym("n")]
+                        sym("let"),
+                        [[sym("n"), sym("i64"), -1n]],
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
+                          [
+                            sym("let"),
+                            [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
+                            [
+                              sym("if"),
+                              [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
+                              [sym("set!"), sym("n"), sym("ln")]
+                            ]
+                          ]
+                        ],
+                        [sym("impl"), [sym("x86-64"), [sym("progn")]], [sym("portable"), [sym("fence")]]],
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 112n], sym("s1")],
+                          [sym("ret"), sym("n")]
+                        ]
                       ]
                     ]
                   ]
@@ -1234,43 +1255,68 @@ function xaAirRtW1dSslotRead(): unknown {
               [
                 sym("portable"),
                 [
-                  sym("while"),
-                  [sym("=="), 1n, 1n],
+                  sym("if"),
                   [
-                    sym("let"),
-                    [[sym("s1"), sym("i64"), [sym("load-acq"), sym("i64"), sym("sp"), 112n]]],
-                    [
-                      sym("if"),
-                      [sym("!="), [sym("and"), sym("s1"), 1n], 0n],
-                      [sym("progn"), [sym("spin-hint")], [sym("continue")]]
-                    ],
+                    sym("=="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n],
+                    0n
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
                     [
                       sym("let"),
-                      [[sym("n"), sym("i64"), -1n]],
+                      [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
                       [
                         sym("if"),
-                        [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
+                        [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
                         [
-                          sym("let"),
-                          [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
+                          sym("progn"),
+                          [sym("memcpy"), sym("dst"), [sym("ptr+"), sym("sp"), 16n], sym("ln")],
+                          [sym("ret"), sym("ln")]
+                        ]
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("while"),
+                    [sym("=="), 1n, 1n],
+                    [
+                      sym("let"),
+                      [[sym("s1"), sym("i64"), [sym("load-acq"), sym("i64"), sym("sp"), 112n]]],
+                      [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("s1"), 1n], 0n],
+                        [sym("progn"), [sym("spin-hint")], [sym("continue")]]
+                      ],
+                      [
+                        sym("let"),
+                        [[sym("n"), sym("i64"), -1n]],
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
                           [
-                            sym("if"),
-                            [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
+                            sym("let"),
+                            [[sym("ln"), sym("i64"), [sym("load"), sym("i64"), sym("sp"), 8n]]],
                             [
-                              sym("progn"),
-                              [sym("memcpy"), sym("dst"), [sym("ptr+"), sym("sp"), 16n], sym("ln")],
-                              [sym("set!"), sym("n"), sym("ln")]
+                              sym("if"),
+                              [sym("and"), [sym(">="), sym("ln"), 1n], [sym("<="), sym("ln"), 96n]],
+                              [
+                                sym("progn"),
+                                [sym("memcpy"), sym("dst"), [sym("ptr+"), sym("sp"), 16n], sym("ln")],
+                                [sym("set!"), sym("n"), sym("ln")]
+                              ]
                             ]
                           ]
-                        ]
-                      ],
-                      [sym("fence")],
-                      [
-                        sym("if"),
-                        [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 112n], sym("s1")],
-                        [sym("ret"), sym("n")]
-                      ],
-                      [sym("call-void"), "rt_w1d_aead_zero_buf", sym("dst"), 96n]
+                        ],
+                        [sym("impl"), [sym("x86-64"), [sym("progn")]], [sym("portable"), [sym("fence")]]],
+                        [
+                          sym("if"),
+                          [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 112n], sym("s1")],
+                          [sym("ret"), sym("n")]
+                        ],
+                        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("dst"), 96n]
+                      ]
                     ]
                   ]
                 ],
@@ -1873,19 +1919,10 @@ function xaAirRtW1dSslotBuiltins(): unknown {
                           ],
                           [
                             sym("while"),
-                            [sym("<"), sym("k"), 4n],
+                            [sym("<"), sym("k"), 16n],
                             [
                               sym("let"),
-                              [
-                                [
-                                  sym("ep"),
-                                  sym("ptr"),
-                                  [
-                                    sym("i64->ptr"),
-                                    [sym("+"), sym("sbase"), [sym("shl"), [sym("and"), [sym("+"), sym("h"), sym("k")], 15n], 11n]]
-                                  ]
-                                ]
-                              ],
+                              [[sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("sbase"), [sym("shl"), sym("k"), 11n]]]]],
                               [sym("call-void"), "rt_w1d_sslot_ent_lock", sym("ep")],
                               [
                                 sym("if"),
@@ -2013,6 +2050,15 @@ function xaAirRtW1dSslotGcmSync(): unknown {
         [
           sym("portable"),
           [
+            sym("if"),
+            [
+              sym("=="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n],
+              0n
+            ],
+            [sym("ret")]
+          ],
+          [
             sym("while"),
             [sym("=="), 1n, 1n],
             [
@@ -2036,7 +2082,19 @@ function xaAirRtW1dSslotGcmSync(): unknown {
       [
         sym("impl"),
         [sym("wasm32"), [sym("ret")]],
-        [sym("portable"), [sym("store-rel"), sym("i64"), sym("e"), 56n, 0n]]
+        [
+          sym("portable"),
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n],
+              0n
+            ],
+            [sym("ret")]
+          ],
+          [sym("store-rel"), sym("i64"), sym("e"), 56n, 0n]
+        ]
       ]
     ],
     [
@@ -2196,46 +2254,82 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
       [sym("attrs"), sym("noguard")],
       [sym("store"), sym("i64"), sym("info"), 0n, 0n],
       [sym("store"), sym("i64"), sym("info"), 8n, 0n],
+      [sym("if"), [sym("<="), sym("h"), 0n], [sym("ret"), -1n]],
       [
-        sym("let"),
-        [[sym("wantk"), sym("i64"), [sym("if"), [sym("=="), sym("alg"), 1n], 16n, 32n]]],
+        sym("let*"),
+        [
+          [
+            sym("wantk"),
+            sym("i64"),
+            [sym("if"), [sym("or"), [sym("=="), sym("alg"), 1n], [sym("=="), sym("alg"), 5n]], 16n, 32n]
+          ],
+          [sym("idx"), sym("i64"), [sym("and"), sym("h"), 4095n]],
+          [sym("gen"), sym("i64"), [sym("shr"), sym("h"), 12n]],
+          [sym("hdr"), sym("ptr"), [sym("i64->ptr"), [sym("call"), "rt_w1d_sslot_hdr"]]],
+          [sym("tbl"), sym("i64"), [sym("load-acq"), sym("i64"), sym("hdr"), 8n]],
+          [sym("hasc"), sym("i64"), 0n]
+        ],
+        [
+          sym("impl"),
+          [sym("x86-64"), [sym("set!"), sym("hasc"), 1n]],
+          [sym("aarch64"), [sym("if"), [sym("!="), sym("alg"), 5n], [sym("set!"), sym("hasc"), 1n]]],
+          [sym("portable"), [sym("set!"), sym("hasc"), 0n]]
+        ],
         [
           sym("if"),
-          [sym("!="), [sym("call"), "rt_w1d_sslot_meta_len", sym("h")], sym("wantk")],
+          [sym("or"), [sym("<="), sym("gen"), 0n], [sym("=="), sym("tbl"), 0n]],
           [sym("ret"), -1n]
         ],
         [
-          sym("let*"),
+          sym("let"),
+          [[sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), sym("idx"), 7n]]]]],
           [
-            [sym("idx"), sym("i64"), [sym("and"), sym("h"), 4095n]],
-            [sym("gen"), sym("i64"), [sym("shr"), sym("h"), 12n]],
-            [sym("hdr"), sym("ptr"), [sym("i64->ptr"), [sym("call"), "rt_w1d_sslot_hdr"]]],
-            [sym("tbl"), sym("i64"), [sym("load-acq"), sym("i64"), sym("hdr"), 8n]]
-          ],
-          [sym("if"), [sym("=="), sym("tbl"), 0n], [sym("ret"), -1n]],
-          [
-            sym("let"),
-            [[sym("sp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), sym("idx"), 7n]]]]],
+            sym("if"),
+            [sym("and"), [sym("!="), sym("hasc"), 0n], [sym("!="), [sym("and"), sym("fl"), 2n], 0n]],
             [
-              sym("if"),
+              sym("let*"),
               [
-                sym("and"),
-                [sym("!="), [sym("call"), "rt_w1d_sslot_gcm_has_cache"], 0n],
-                [sym("!="), [sym("and"), sym("fl"), 2n], 0n]
+                [sym("c0"), sym("i64"), [sym("load-acq"), sym("i64"), sym("hdr"), 32n]],
+                [
+                  sym("ctbl"),
+                  sym("i64"),
+                  [sym("if"), [sym("!="), sym("c0"), 0n], sym("c0"), [sym("call"), "rt_w1d_sslot_gcm_table"]]
+                ]
               ],
               [
-                sym("let"),
-                [[sym("ctbl"), sym("i64"), [sym("call"), "rt_w1d_sslot_gcm_table"]]],
+                sym("if"),
+                [sym("!="), sym("ctbl"), 0n],
                 [
-                  sym("if"),
-                  [sym("!="), sym("ctbl"), 0n],
+                  sym("let"),
+                  [[sym("sh"), sym("i64"), 0n], [sym("st_p"), sym("i64"), 1n], [sym("k"), sym("i64"), 0n]],
                   [
-                    sym("let*"),
+                    sym("impl"),
+                    [sym("wasm32"), [sym("progn")]],
                     [
-                      [sym("sh"), sym("i64"), [sym("call"), "rt_w1d_sslot_shard"]],
-                      [sym("sbase"), sym("i64"), [sym("+"), sym("ctbl"), [sym("shl"), sym("sh"), 15n]]],
-                      [sym("k"), sym("i64"), 0n]
-                    ],
+                      sym("portable"),
+                      [
+                        sym("let"),
+                        [[sym("b"), sym("i64"), [sym("tc-load"), sym("base")]]],
+                        [
+                          sym("set!"),
+                          sym("sh"),
+                          [sym("and"), [sym("+"), [sym("shr"), sym("b"), 14n], [sym("shr"), sym("b"), 18n]], 15n]
+                        ]
+                      ],
+                      [
+                        sym("if"),
+                        [
+                          sym("!="),
+                          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n],
+                          0n
+                        ],
+                        [sym("set!"), sym("st_p"), 0n]
+                      ]
+                    ]
+                  ],
+                  [
+                    sym("let"),
+                    [[sym("sbase"), sym("i64"), [sym("+"), sym("ctbl"), [sym("shl"), sym("sh"), 15n]]]],
                     [
                       sym("while"),
                       [sym("<"), sym("k"), 4n],
@@ -2245,7 +2339,11 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
                           [
                             sym("ep"),
                             sym("i64"),
-                            [sym("+"), sym("sbase"), [sym("shl"), [sym("and"), [sym("+"), sym("h"), sym("k")], 15n], 11n]]
+                            [
+                              sym("+"),
+                              sym("sbase"),
+                              [sym("shl"), [sym("and"), [sym("+"), [sym("+"), sym("h"), sym("alg")], sym("k")], 15n], 11n]
+                            ]
                           ],
                           [sym("e"), sym("ptr"), [sym("i64->ptr"), sym("ep")]]
                         ],
@@ -2265,42 +2363,62 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
                             ]
                           ],
                           [
-                            sym("progn"),
-                            [sym("call-void"), "rt_w1d_sslot_ent_lock", sym("e")],
+                            sym("if"),
+                            [sym("!="), sym("st_p"), 0n],
                             [
                               sym("if"),
+                              [sym("=="), [sym("load"), sym("i64"), sym("sp"), 0n], sym("gen")],
                               [
-                                sym("and"),
-                                [sym("=="), [sym("load"), sym("i64"), sym("e"), 0n], sym("h")],
-                                [
-                                  sym("and"),
-                                  [sym("=="), [sym("load"), sym("i64"), sym("e"), 8n], sym("alg")],
-                                  [
-                                    sym("and"),
-                                    [sym("=="), [sym("load"), sym("i64"), sym("e"), 24n], sym("fl")],
-                                    [sym("=="), [sym("load"), sym("i64"), sym("e"), 16n], 2n]
-                                  ]
-                                ]
+                                sym("progn"),
+                                [sym("store"), sym("i64"), sym("info"), 0n, sym("ep")],
+                                [sym("store"), sym("i64"), sym("info"), 8n, 2n],
+                                [sym("ret"), sym("wantk")]
                               ],
+                              [sym("ret"), -1n]
+                            ],
+                            [
+                              sym("progn"),
+                              [sym("call-void"), "rt_w1d_sslot_ent_lock", sym("e")],
                               [
                                 sym("if"),
-                                [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 0n], sym("gen")],
                                 [
-                                  sym("progn"),
-                                  [sym("store"), sym("i64"), sym("e"), 32n, [sym("+"), [sym("load"), sym("i64"), sym("e"), 32n], 1n]],
-                                  [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")],
-                                  [sym("store"), sym("i64"), sym("info"), 0n, sym("ep")],
-                                  [sym("store"), sym("i64"), sym("info"), 8n, 2n],
-                                  [sym("ret"), sym("wantk")]
+                                  sym("and"),
+                                  [sym("=="), [sym("load"), sym("i64"), sym("e"), 0n], sym("h")],
+                                  [
+                                    sym("and"),
+                                    [sym("=="), [sym("load"), sym("i64"), sym("e"), 8n], sym("alg")],
+                                    [
+                                      sym("and"),
+                                      [sym("=="), [sym("load"), sym("i64"), sym("e"), 24n], sym("fl")],
+                                      [sym("=="), [sym("load"), sym("i64"), sym("e"), 16n], 2n]
+                                    ]
+                                  ]
                                 ],
-                                [sym("progn"), [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")], [sym("ret"), -1n]]
-                              ]
-                            ],
-                            [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")]
+                                [
+                                  sym("if"),
+                                  [sym("=="), [sym("load-acq"), sym("i64"), sym("sp"), 0n], sym("gen")],
+                                  [
+                                    sym("progn"),
+                                    [sym("store"), sym("i64"), sym("e"), 32n, [sym("+"), [sym("load"), sym("i64"), sym("e"), 32n], 1n]],
+                                    [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")],
+                                    [sym("store"), sym("i64"), sym("info"), 0n, sym("ep")],
+                                    [sym("store"), sym("i64"), sym("info"), 8n, 2n],
+                                    [sym("ret"), sym("wantk")]
+                                  ],
+                                  [sym("progn"), [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")], [sym("ret"), -1n]]
+                                ]
+                              ],
+                              [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")]
+                            ]
                           ]
                         ]
                       ],
                       [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("!="), [sym("call"), "rt_w1d_sslot_meta_len", sym("h")], sym("wantk")],
+                      [sym("ret"), -1n]
                     ],
                     [sym("call-void"), "rt_w1d_sslot_mark_shard", sym("sh")],
                     [sym("set!"), sym("k"), 0n],
@@ -2313,7 +2431,11 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
                           [
                             sym("ep"),
                             sym("i64"),
-                            [sym("+"), sym("sbase"), [sym("shl"), [sym("and"), [sym("+"), sym("h"), sym("k")], 15n], 11n]]
+                            [
+                              sym("+"),
+                              sym("sbase"),
+                              [sym("shl"), [sym("and"), [sym("+"), [sym("+"), sym("h"), sym("alg")], sym("k")], 15n], 11n]
+                            ]
                           ],
                           [sym("e"), sym("ptr"), [sym("i64->ptr"), sym("ep")]]
                         ],
@@ -2355,7 +2477,7 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
                                   ],
                                   [
                                     sym("progn"),
-                                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 32n],
+                                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n],
                                     [sym("call-void"), "rt_w1d_sslot_ent_unlock", sym("e")],
                                     [sym("ret"), -1n]
                                   ]
@@ -2371,16 +2493,16 @@ function xaAirRtW1dSslotGcmAcq(): unknown {
                   ]
                 ]
               ]
-            ],
+            ]
+          ],
+          [
+            sym("let"),
+            [[sym("got"), sym("i64"), [sym("call"), "rt_w1d_sslot_read", sym("h"), sym("kbuf")]]],
             [
-              sym("let"),
-              [[sym("got"), sym("i64"), [sym("call"), "rt_w1d_sslot_read", sym("h"), sym("kbuf")]]],
-              [
-                sym("if"),
-                [sym("=="), sym("got"), sym("wantk")],
-                [sym("ret"), sym("wantk")],
-                [sym("progn"), [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 32n], [sym("ret"), -1n]]
-              ]
+              sym("if"),
+              [sym("=="), sym("got"), sym("wantk")],
+              [sym("ret"), sym("wantk")],
+              [sym("progn"), [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n], [sym("ret"), -1n]]
             ]
           ]
         ]
@@ -2457,16 +2579,38 @@ function xaAirRtW1dSslotAead(): unknown {
                     sym("ok"),
                     sym("i64"),
                     [
-                      sym("call"),
-                      "rt_w1d_aes_gcm_dispatch",
-                      sym("ctx"),
-                      [sym("if"), [sym("=="), sym("alg"), 1n], 10n, 14n]
+                      sym("if"),
+                      [sym("!="), [sym("and"), sym("fl"), 2n], 0n],
+                      [
+                        sym("if"),
+                        [sym("=="), sym("alg"), 1n],
+                        [sym("call"), "rt_aead_aes128_gcm_hw", [sym("ptr->i64"), sym("ctx")]],
+                        [sym("call"), "rt_aead_aes256_gcm_hw", [sym("ptr->i64"), sym("ctx")]]
+                      ],
+                      [sym("call"), "rt_w1d_aes_gcm_sw", sym("ctx"), [sym("if"), [sym("=="), sym("alg"), 1n], 10n, 14n]]
+                    ]
+                  ],
+                  [sym("mc"), sym("i64"), 0n]
+                ],
+                [
+                  sym("impl"),
+                  [sym("wasm32"), [sym("progn")]],
+                  [
+                    sym("portable"),
+                    [
+                      sym("set!"),
+                      sym("mc"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n]
                     ]
                   ]
                 ],
                 [
                   sym("if"),
-                  [sym("!="), sym("cep"), 0n],
+                  [
+                    sym("and"),
+                    [sym("!="), sym("cep"), 0n],
+                    [sym("or"), [sym("!="), sym("cmode"), 2n], [sym("!="), sym("mc"), 0n]]
+                  ],
                   [sym("call-void"), "rt_w1d_sslot_gcm_release", sym("cep"), sym("cmode")]
                 ],
                 [
@@ -3042,7 +3186,8 @@ function xaAirRtW1dSslotAeadInto(): unknown {
               [
                 [sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]],
                 [sym("reuse"), sym("i64"), 0n],
-                [sym("obj"), sym("i64"), 0n]
+                [sym("obj"), sym("i64"), 0n],
+                [sym("dobj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("dst")], 5n]]
               ],
               [
                 sym("if"),
@@ -3050,7 +3195,19 @@ function xaAirRtW1dSslotAeadInto(): unknown {
                   sym("and"),
                   [sym("!="), sym("affine"), 0n],
                   [sym("!="), sym("sb"), 2n],
-                  [sym("=="), [sym("call"), "rt_w1d_vec_writable", [sym("-"), [sym("val->i64"), sym("dst")], 5n]], 1n]
+                  [
+                    sym("or"),
+                    [
+                      sym("and"),
+                      [sym("=="), [sym("tc-load"), sym("arena-base")], 0n],
+                      [
+                        sym("and"),
+                        [sym("u>="), sym("dobj"), [sym("tc-load"), sym("nursery-start")]],
+                        [sym("u<"), sym("dobj"), [sym("tc-load"), sym("nursery-end")]]
+                      ]
+                    ],
+                    [sym("=="), [sym("call"), "rt_w1d_vec_writable", sym("dobj")], 1n]
+                  ]
                 ],
                 [
                   sym("if"),
@@ -3741,8 +3898,12 @@ function xaAirRtW1dSslotTls13Ops(): unknown {
               sym("i32"),
               [
                 sym("xor"),
-                [sym("load"), sym("i32"), sym("ivbuf"), 4n],
-                [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32n]]]
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 4n]],
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32n]]]
+                ]
               ]
             ]
           ],
@@ -3756,8 +3917,8 @@ function xaAirRtW1dSslotTls13Ops(): unknown {
               sym("i32"),
               [
                 sym("xor"),
-                [sym("load"), sym("i32"), sym("ivbuf"), 8n],
-                [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 8n]],
+                [sym("zext"), sym("i64"), [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]]
               ]
             ]
           ],
@@ -4778,51 +4939,100 @@ function xaAirRtW1dSslotKdf(): unknown {
           [
             [sym("h"), sym("i64"), [sym("sar"), sym("wh"), 3n]],
             [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", 16n]],
-            [sym("kbuf"), sym("ptr"), [sym("alloca"), 96n]],
-            [sym("klen"), sym("i64"), [sym("call"), "rt_w1d_sslot_read", sym("h"), sym("kbuf")]],
             [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]],
             [sym("bp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("blk")], 2n], 16n]],
-            [sym("done"), sym("i64"), 0n]
+            [sym("fl"), sym("i64"), [sym("call"), "rt_w1d_aead_hw_flags"]],
+            [sym("kbuf"), sym("ptr"), [sym("alloca"), 96n]],
+            [sym("info"), sym("ptr"), [sym("alloca"), 16n]]
           ],
           [
             sym("if"),
-            [sym("!="), sym("klen"), 16n],
-            [
-              sym("progn"),
-              [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n],
-              [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sslot_bad"]],
-              [sym("ret"), [null]]
-            ]
-          ],
-          [
-            sym("if"),
-            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 2n], 0n],
+            [sym("!="), [sym("and"), sym("fl"), 2n], 0n],
             [
               sym("let"),
-              [[sym("ctx"), sym("ptr"), [sym("alloca"), 24n]]],
-              [sym("store"), sym("i64"), sym("ctx"), 0n, [sym("ptr->i64"), sym("kbuf")]],
-              [sym("store"), sym("i64"), sym("ctx"), 8n, sym("bp")],
-              [sym("store"), sym("i64"), sym("ctx"), 16n, sym("op")],
+              [
+                [
+                  sym("klen"),
+                  sym("i64"),
+                  [sym("call"), "rt_w1d_sslot_gcm_acquire", sym("h"), 5n, sym("fl"), sym("kbuf"), sym("info")]
+                ]
+              ],
               [
                 sym("if"),
-                [sym("=="), [sym("call"), "rt_aead_aes128_ecb_hw", [sym("ptr->i64"), sym("ctx")]], 0n],
-                [sym("set!"), sym("done"), 1n]
+                [sym("!="), sym("klen"), 16n],
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n],
+                  [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sslot_bad"]],
+                  [sym("ret"), [null]]
+                ]
+              ],
+              [
+                sym("let"),
+                [
+                  [sym("cep"), sym("i64"), [sym("load"), sym("i64"), sym("info"), 0n]],
+                  [sym("cmode"), sym("i64"), [sym("load"), sym("i64"), sym("info"), 8n]],
+                  [sym("ctx"), sym("ptr"), [sym("alloca"), 40n]],
+                  [sym("mc"), sym("i64"), 0n]
+                ],
+                [sym("store"), sym("i64"), sym("ctx"), 0n, [sym("ptr->i64"), sym("kbuf")]],
+                [sym("store"), sym("i64"), sym("ctx"), 8n, sym("bp")],
+                [sym("store"), sym("i64"), sym("ctx"), 16n, sym("op")],
+                [sym("store"), sym("i64"), sym("ctx"), 24n, sym("cep")],
+                [sym("store"), sym("i64"), sym("ctx"), 32n, sym("cmode")],
+                [sym("call"), "rt_aead_aes128_ecb_hw", [sym("ptr->i64"), sym("ctx")]],
+                [
+                  sym("impl"),
+                  [sym("wasm32"), [sym("progn")]],
+                  [
+                    sym("portable"),
+                    [
+                      sym("set!"),
+                      sym("mc"),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_multicore_active"]], 0n]
+                    ]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [sym("!="), sym("cep"), 0n],
+                    [sym("or"), [sym("!="), sym("cmode"), 2n], [sym("!="), sym("mc"), 0n]]
+                  ],
+                  [sym("call-void"), "rt_w1d_sslot_gcm_release", sym("cep"), sym("cmode")]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), sym("cmode"), 2n],
+                  [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 16n]
+                ],
+                [sym("ret"), sym("out")]
               ]
             ]
           ],
           [
-            sym("if"),
-            [sym("=="), sym("done"), 0n],
+            sym("let"),
             [
-              sym("let"),
-              [[sym("rk"), sym("ptr"), [sym("alloca"), 176n]]],
-              [sym("call-void"), "rt_w1d_aes128_expand_sw", [sym("ptr->i64"), sym("kbuf")], sym("rk")],
-              [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10n, sym("bp"), sym("op")],
-              [sym("call-void"), "rt_w1d_aead_zero_buf", sym("rk"), 176n]
-            ]
-          ],
-          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n],
-          [sym("ret"), sym("out")]
+              [sym("klen"), sym("i64"), [sym("call"), "rt_w1d_sslot_read", sym("h"), sym("kbuf")]],
+              [sym("rk"), sym("ptr"), [sym("alloca"), 176n]]
+            ],
+            [
+              sym("if"),
+              [sym("!="), sym("klen"), 16n],
+              [
+                sym("progn"),
+                [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 96n],
+                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_sslot_bad"]],
+                [sym("ret"), [null]]
+              ]
+            ],
+            [sym("call-void"), "rt_w1d_aes128_expand_sw", [sym("ptr->i64"), sym("kbuf")], sym("rk")],
+            [sym("call-void"), "rt_w1d_aes_enc_sw", sym("rk"), 10n, sym("bp"), sym("op")],
+            [sym("call-void"), "rt_w1d_aead_zero_buf", sym("rk"), 176n],
+            [sym("call-void"), "rt_w1d_aead_zero_buf", sym("kbuf"), 16n],
+            [sym("ret"), sym("out")]
+          ]
         ]
       ]
     ],

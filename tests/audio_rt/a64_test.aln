@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/a64_test.aln -- pure tests of the direct AArch64 NEON backend (`audio_rt.emit_a64`)
-;;; emitting freestanding ELF64 (`ET_REL`) and arm64 Mach-O (`MH_OBJECT` for macOS 14 / iOS 17 / iOS Sim 17)
+;;; emitting freestanding ELF64 (`ET_REL`) and arm64 Mach-O (`MH_OBJECT` for macOS 11+ / iOS 12+ / iOS Sim 14+)
 ;;; for Wave 1 & Wave 2 kernels (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 6.5, and 7.4).
 ;;; Pure (--caps none --strict-types); prints 0 on pass.
 
@@ -14,6 +14,8 @@
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.emit_a64_expr :as eaex)
+(import audio_rt.emit_a64_vec :as vec)
+(import audio_rt.manifest :as man)
 
 ;; Unwrap lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -32,7 +34,7 @@
     (count-exp (cdr syms) (if (oe/objsym-exported (car syms)) (fx+ acc 1) acc))))
 
 ;; Verify `p` emits valid A64Parts (18 exported ABI symbols), valid ELF64 ET_REL, and valid Mach-O MH_OBJECT
-;; across macOS 14, iOS 17, and iOS 17 Simulator.
+;; across macOS 11.0, iOS 12.0, and iOS 14.0 Simulator freestanding defaults.
 (def- check-prog-emit ((p sc/Program)) -> bool
   (match (ea/emit-a64-parts p)
     ((res/Err _) nil)
@@ -43,13 +45,17 @@
             ((res/Ok eb) (and (fx>= (len eb) 64) (fx= (byte eb 0) 127) (equal (sub eb 1 4) "ELF")))
             (_ nil))
           (match (ea/emit-a64-macho p (om/PLAT-MACOS))
-            ((res/Ok mb) (and (fx>= (len mb) 392) (fx= (u32-at mb 0) 4277009103)))
+            ((res/Ok mb) (and (fx>= (len mb) 392) (fx= (u32-at mb 0) 4277009103)
+                              (fx= (u32-at mb 272) (om/PLAT-MACOS))
+                              (fx= (u32-at mb 276) (om/MINOS-MACOS-11))))
             (_ nil))
           (match (ea/emit-a64-macho p (om/PLAT-IOS))
-            ((res/Ok mb) (fx= (u32-at mb 272) (om/PLAT-IOS)))
+            ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOS))
+                              (fx= (u32-at mb 276) (om/MINOS-IOS-12))))
             (_ nil))
           (match (ea/emit-a64-macho p (om/PLAT-IOSSIM))
-            ((res/Ok mb) (fx= (u32-at mb 272) (om/PLAT-IOSSIM)))
+            ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOSSIM))
+                              (fx= (u32-at mb 276) (om/MINOS-IOS-14))))
             (_ nil))))))
 
 ;; 1. All 6 certified Wave 1 + Wave 2 kernels emit clean ELF64 & Mach-O objects with 18 C ABI symbols.
@@ -210,10 +216,124 @@
                                    (list (sc/WireOut 0 0)) nil nil nil))))
     (and if-ok for-ok (check-prog-emit p-fv))))
 
+;; 5. Configurable Mach-O `--minos`: verify `encode-minos`, `parse-minos` positive & negative controls,
+;;    explicit `emit-a64-macho-minos` & `build-a64-bundle-minos` per-platform overrides, and fail-closed floor rejection.
+(def- t-minos-config () -> bool
+  (let* ((p (kw1/w1-biquad8 t))
+         (mdl "namespace AdspCertificates\ntheorem stub_ok : True := by\n  trivial\nend AdspCertificates\n")
+         (m14 (om/encode-minos 14 0 0))
+         (m15 (om/encode-minos 15 0 0))
+         (m16 (om/encode-minos 16 0 0))
+         (m1542 (om/encode-minos 15 4 2))
+         (enc-ok (and (fx= (om/MINOS-MACOS-11) 720896)
+                      (fx= (om/MINOS-IOS-12) 786432)
+                      (fx= (om/MINOS-IOS-14) 917504)
+                      (fx= m15 983040)
+                      (fx= m1542 984066)))
+         (pos-ok (and (match (om/parse-minos "11.0") ((res/Ok v) (fx= v (om/MINOS-MACOS-11))) (_ nil))
+                      (match (om/parse-minos "12.0") ((res/Ok v) (fx= v (om/MINOS-IOS-12))) (_ nil))
+                      (match (om/parse-minos "14.0") ((res/Ok v) (fx= v (om/MINOS-IOS-14))) (_ nil))
+                      (match (om/parse-minos "15.0") ((res/Ok v) (fx= v m15)) (_ nil))
+                      (match (om/parse-minos "15.4.2") ((res/Ok v) (fx= v m1542)) (_ nil))
+                      (match (om/parse-minos "65535.255.255") ((res/Ok v) (fx= v (om/encode-minos 65535 255 255))) (_ nil))))
+         (neg-ok (and (match (om/parse-minos "") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos ".0") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.0.") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.0.0.1") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.256") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.0.256") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "65536.0") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "abc") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos "15.-1") ((res/Err _) t) (_ nil))
+                      (match (om/parse-minos " 15.0") ((res/Err _) t) (_ nil))))
+         (ovr-ok (and (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m15)
+                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-MACOS)) (fx= (u32-at mb 276) m15)))
+                        (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) m15)
+                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOS)) (fx= (u32-at mb 276) m15)))
+                        (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m1542)
+                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOSSIM)) (fx= (u32-at mb 276) m1542)))
+                        (_ nil))
+                      ;; L8: obj_macho + emit_a64 reject below-floor minos for every platform.
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) 0) ((res/Err _) t) (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) (om/encode-minos 10 15 0)) ((res/Err _) t) (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) (om/encode-minos 1 0 0)) ((res/Err _) t) (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) (om/encode-minos 11 0 0)) ((res/Err _) t) (_ nil))
+                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) (om/MINOS-IOS-12)) ((res/Err _) t) (_ nil))
+                      (match (om/emit-macho64-reloc-minos (om/PLAT-IOS) (om/encode-minos 1 0 0) "" "" 16 nil nil)
+                        ((res/Err _) t) (_ nil))
+                      (match (om/emit-macho64-reloc-minos (om/PLAT-IOSSIM) (om/MINOS-IOS-12) "" "" 16 nil nil)
+                        ((res/Err _) t) (_ nil))))
+         ;; M8: per-platform bundle minos overrides + negative floor check.
+         (bnd-ok (and (match (man/build-a64-bundle-minos p mdl m14 m16 m15)
+                        ((res/Ok b)
+                         (and (fx= (u32-at (man/abundle-macos b) 276) m14)
+                              (fx= (u32-at (man/abundle-ios b) 276) m16)
+                              (fx= (u32-at (man/abundle-iossim b) 276) m15)))
+                        (_ nil))
+                      (match (man/build-a64-bundle-minos p mdl nil nil (om/MINOS-IOS-12))
+                        ((res/Err _) t) (_ nil)))))
+    (and enc-ok pos-ok neg-ok ovr-ok bnd-ok)))
+
+;; 6. Review regressions (M1 cursor+const-only fallback, M2 clamp-mode host-writable cursor rejection,
+;;    L1 inverted IClamp bounds, L2 mutated SFor loop-var bounds).
+(def- t-r1-review-regressions () -> bool
+  (let* (;; M1: cursor mode with ONLY `RCConst` channels (zero `RCRing` channels) must NOT match bulk readout
+         ;; (would leave `w4` uninitialized and corrupt `idx`), and must fall back cleanly to audited scalar emission.
+         (r-idx (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0"))
+         (r-kv (ir/make-region "kv" (ir/EF32) 1 16 (ir/KState) "n0"))
+         (m1-body (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "idx" (ir/IConst 0)))
+                        (ir/SOut 0 (ir/XLoad (ir/TF32) "kv" (ir/IConst 0)))
+                        (ir/SStore (ir/TI32) "idx" (ir/IConst 0)
+                                   (ir/XIBin (ir/IAnd) (ir/TI32)
+                                             (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1))
+                                             (ir/XInt (ir/TI32) 7)))))
+         (k-m1 (ir/make-kernel "adsp_m1_cc" 16 0 1 (list 48000) 4 8 4 t 16384
+                               (list r-idx r-kv) (list (ir/make-step "n0" (ir/SKFrame) 0 1 m1-body))))
+         (p-m1 (sc/program-build k-m1 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (m1-ok (and (null (vec/try-bulk-readout p-m1)) (check-prog-emit p-m1)))
+         ;; M2: clamp-mode cursor in host-writable `KParam` or `KTable` must be rejected by `try-bulk-readout`.
+         (mk-m2
+           (lambda ((nm str) (kd ir/RKind)) -> sc/Program
+             (let* ((ri (ir/make-region "cidx" (ir/EI32) 1 16 kd "n0"))
+                    (rr (ir/make-region "ring" (ir/EF32) 8 16 (ir/KState) "n0"))
+                    (bd (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "cidx" (ir/IConst 0)))
+                              (ir/SOut 0 (ir/XLoad (ir/TF32) "ring" (ir/IClamp 0 7 (ir/IVar "ri"))))
+                              (ir/SLet "nri" (ir/TI32)
+                                       (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1)))
+                              (ir/SStore (ir/TI32) "cidx" (ir/IConst 0)
+                                         (ir/XSelect (ir/TI32)
+                                                     (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "nri") (ir/XInt (ir/TI32) 8))
+                                                     (ir/XVar "nri") (ir/XInt (ir/TI32) 0)))))
+                    (kn (ir/make-kernel nm 16 0 1 (list 48000) 4 8 4 t 16384
+                                        (list ri rr) (list (ir/make-step "n0" (ir/SKFrame) 0 1 bd)))))
+               (sc/program-build kn 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))))
+         (p-m2p (funcall mk-m2 "adsp_m2_param" (ir/KParam)))
+         (p-m2t (funcall mk-m2 "adsp_m2_table" (ir/KTable)))
+         (p-m2s (funcall mk-m2 "adsp_m2_state" (ir/KState)))
+         (m2-ok (and (null (vec/try-bulk-readout p-m2p))
+                     (null (vec/try-bulk-readout p-m2t))
+                     (not (null (vec/try-bulk-readout p-m2s)))
+                     (check-prog-emit p-m2s)))
+         ;; L1: `iexpr-bounds` returns `nil` for inverted `IClamp lo hi` (`lo > hi`).
+         (l1-ok (and (null (vec/iexpr-bounds (map) (ir/IClamp 5 2 (ir/IConst 3))))
+                     (equal (vec/iexpr-bounds (map) (ir/IClamp 2 5 (ir/IConst 3))) (cons 3 3))))
+         ;; L2: `cse-for-enter` omits `vn -> [0, n-1]` when `vn` is mutated in the loop body.
+         (cs0 (vec/cse-new p-m1))
+         (cs-mut (vec/cse-for-enter cs0 "i" 8 (list "i") (map) (map) (map)))
+         (cs-imm (vec/cse-for-enter cs0 "i" 8 nil (map) (map) (map)))
+         (l2-ok (and (null (map-get (vec/csestate-ib cs-mut) "i"))
+                     (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7)))))
+    (and m1-ok m2-ok l1-ok l2-ok)))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions) (t-a64-soundness)) 1))
+  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)
+                    (t-a64-soundness) (t-minos-config) (t-r1-review-regressions)) 1))

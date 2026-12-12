@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A `let` binder shadowing an effectful builtin must not hide an effectful call in its own initializer.
+
+;; Dead-branch `(let ((print (print "dead"))) 42)` must fail static capability checking in AOT and alien-eval.
+(def bad () -> i64
+  (if nil
+    (let ((print (print "dead")))
+      42)
+    1))
+
+;; Entry invoking `bad`.
+(def main () -> i64
+  (bad))

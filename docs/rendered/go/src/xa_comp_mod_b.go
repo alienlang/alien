@@ -3180,13 +3180,13 @@ func xaUmacDeclCandP(s any, n int64) bool {
 	}
 }
 
-// Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
+// Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
 // local
-func xaUmacPsSym(x any, inQ any, fl int64) int64 {
+func xaUmacPsSym(x any, fl int64) int64 {
 	s := alStr(x)
 	n := alLen(s)
 	if ((n >= 2) && (alAt(s, 0) == 95) && (alAt(s, 1) == 95)) {
-		fl1 := func() any { if alTruthy(inQ) { return fl }; return (fl | 2) }()
+		fl1 := (fl | 2)
 		if ((n >= 7) &&
 			(alAt(s, 4) == 95) &&
 			alTruthy(func() any {
@@ -3204,24 +3204,20 @@ func xaUmacPsSym(x any, inQ any, fl int64) int64 {
 }
 
 // Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-// (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
-// `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
-// atoms from masking subsequent elements.
+// (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
+// heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
 // local
-func xaUmacPsWalk(x any, inQ any, isHd any, stk any, fl int64) int64 {
+func xaUmacPsWalk(x any, isHd any, stk any, fl int64) int64 {
 	if pairp(x) {
 		hd := alHead(x)
 		tl := alTail(x)
-		if (alTruthy(isHd) && (!alTruthy(inQ)) && alEq(hd, alSym("quote"))) {
-			return xaUmacPsWalk(tl, true, nil, stk, fl)
-		} else if pairp(hd) {
+		if pairp(hd) {
 			hd0 := alHead(hd)
-			isQ := ((!alTruthy(inQ)) && alEq(hd0, alSym("quote")))
 			fl1 := func() any {
-				if ((!alTruthy(inQ)) && (!alTruthy(isQ)) && symbolp(hd0) && (!(hd0 == nil))) {
+				if (symbolp(hd0) && (!(hd0 == nil))) {
 					s := alStr(hd0)
 					n := alLen(s)
-					fl0 := xaUmacPsSym(hd0, nil, fl)
+					fl0 := xaUmacPsSym(hd0, fl)
 					if alTruthy(xaUmacDeclCandP(s, n)) {
 						return (fl0 | 4)
 					} else {
@@ -3231,50 +3227,39 @@ func xaUmacPsWalk(x any, inQ any, isHd any, stk any, fl int64) int64 {
 					return fl
 				}
 			}()
-			if alTruthy(isQ) {
-				return xaUmacPsWalk(
-					alTail(hd),
-					true,
-					nil,
-					func() any { if (tl == nil) { return stk }; return alCons([]any{tl, nil, nil}, stk) }(),
-					fl1,
-				)
-			} else {
-				return xaUmacPsWalk(
-					func() any { if ((!alTruthy(inQ)) && symbolp(hd0)) { return alTail(hd) }; return hd }(),
-					inQ,
-					(!((!alTruthy(inQ)) && symbolp(hd0))),
-					func() any { if (tl == nil) { return stk }; return alCons([]any{tl, inQ, nil}, stk) }(),
-					fl1,
-				)
-			}
+			return xaUmacPsWalk(
+				func() any { if symbolp(hd0) { return alTail(hd) }; return hd }(),
+				(!symbolp(hd0)),
+				func() any { if (tl == nil) { return stk }; return alCons(alCons(tl, nil), stk) }(),
+				fl1,
+			)
 		} else if (symbolp(hd) && (!(hd == nil))) {
-			fl0 := xaUmacPsSym(hd, inQ, fl)
-			fl1 := func() any { if (alTruthy(isHd) && (!alTruthy(inQ)) && alTruthy(xaUmacDeclCandP(alStr(hd), alLen(alStr(hd))))) { return (fl0 | 4) }; return fl0 }()
-			return xaUmacPsWalk(tl, inQ, nil, stk, fl1)
+			fl0 := xaUmacPsSym(hd, fl)
+			fl1 := func() any { if (alTruthy(isHd) && alTruthy(xaUmacDeclCandP(alStr(hd), alLen(alStr(hd))))) { return (fl0 | 4) }; return fl0 }()
+			return xaUmacPsWalk(tl, nil, stk, fl1)
 		} else if vecp(hd) {
-			return xaUmacPsWalk(tl, inQ, nil, xaUmacPushVecQ(hd, 0, alLen(hd), inQ, stk), (fl | 1))
+			return xaUmacPsWalk(tl, nil, xaUmacPushVecQ(hd, 0, alLen(hd), stk), (fl | 1))
 		} else if f64p(hd) {
-			return xaUmacPsWalk(tl, inQ, nil, stk, (fl | 1))
+			return xaUmacPsWalk(tl, nil, stk, (fl | 1))
 		} else {
-			return xaUmacPsWalk(tl, inQ, nil, stk, fl)
+			return xaUmacPsWalk(tl, nil, stk, fl)
 		}
 	} else if (symbolp(x) && (!(x == nil))) {
-		fl1 := xaUmacPsSym(x, inQ, fl)
+		fl1 := xaUmacPsSym(x, fl)
 		if (stk == nil) {
 			return fl1
 		} else {
 			it := alHead(stk)
-			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl1)
+			return xaUmacPsWalk(alHead(it), alTail(it), alTail(stk), fl1)
 		}
 	} else if vecp(x) {
-		s1 := xaUmacPushVecQ(x, 0, alLen(x), inQ, stk)
+		s1 := xaUmacPushVecQ(x, 0, alLen(x), stk)
 		fl1 := (fl | 1)
 		if (s1 == nil) {
 			return fl1
 		} else {
 			it := alHead(s1)
-			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(s1), fl1)
+			return xaUmacPsWalk(alHead(it), alTail(it), alTail(s1), fl1)
 		}
 	} else if f64p(x) {
 		fl1 := (fl | 1)
@@ -3282,23 +3267,23 @@ func xaUmacPsWalk(x any, inQ any, isHd any, stk any, fl int64) int64 {
 			return fl1
 		} else {
 			it := alHead(stk)
-			return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl1)
+			return xaUmacPsWalk(alHead(it), alTail(it), alTail(stk), fl1)
 		}
 	} else if (stk == nil) {
 		return fl
 	} else {
 		it := alHead(stk)
-		return xaUmacPsWalk(nth(0, it), nth(1, it), nth(2, it), alTail(stk), fl)
+		return xaUmacPsWalk(alHead(it), alTail(it), alTail(stk), fl)
 	}
 }
 
-// Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
+// Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
 // local
-func xaUmacPushVecQ(v any, i int64, n int64, inQ any, stk any) any {
+func xaUmacPushVecQ(v any, i int64, n int64, stk any) any {
 	if (i >= n) {
 		return stk
 	} else {
-		return xaUmacPushVecQ(v, alWrap((i + 1)), n, inQ, alCons([]any{alAt(v, i), inQ, true}, stk))
+		return xaUmacPushVecQ(v, alWrap((i + 1)), n, alCons(alCons(alAt(v, i), true), stk))
 	}
 }
 
@@ -3306,7 +3291,7 @@ func xaUmacPushVecQ(v any, i int64, n int64, inQ any, stk any) any {
 // local
 func xaUmacPrescanTopStk(forms any, inMod any, stk any, fl int64) int64 {
 	if (!pairp(forms)) {
-		fl1 := func() any { if (forms == nil) { return fl }; return xaUmacPsWalk(forms, nil, true, nil, fl) }()
+		fl1 := func() any { if (forms == nil) { return fl }; return xaUmacPsWalk(forms, true, nil, fl) }()
 		if (stk == nil) {
 			return fl1
 		} else {
@@ -3319,10 +3304,8 @@ func xaUmacPrescanTopStk(forms any, inMod any, stk any, fl int64) int64 {
 			hd := alHead(f)
 			s := alStr(hd)
 			n := alLen(s)
-			fl0 := xaUmacPsSym(hd, nil, fl)
-			if alEq(hd, alSym("quote")) {
-				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), true, nil, nil, fl0))
-			} else if ((n == 6) &&
+			fl0 := xaUmacPsSym(hd, fl)
+			if ((n == 6) &&
 				alTruthy(func() any {
 					c0 := alAt(s, 0)
 					return ((c0 == 109) || (c0 == 77))
@@ -3334,10 +3317,10 @@ func xaUmacPrescanTopStk(forms any, inMod any, stk any, fl int64) int64 {
 						alTail(alTail(f)),
 						true,
 						alCons(alCons(rem, nil), stk),
-						xaUmacPsWalk(alHead(alTail(f)), nil, true, nil, fl1),
+						xaUmacPsWalk(alHead(alTail(f)), true, nil, fl1),
 					)
 				} else {
-					return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl1))
+					return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, fl1))
 				}
 			} else if ((n == 6) &&
 				alTruthy(func() any {
@@ -3345,16 +3328,16 @@ func xaUmacPrescanTopStk(forms any, inMod any, stk any, fl int64) int64 {
 					return ((c0 == 105) || (c0 == 73))
 				}()) &&
 				alEqual(stringDowncase(s), "import")) {
-				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, (fl0 | 8)))
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, (fl0 | 8)))
 			} else if alTruthy(xaUmacDeclCandP(s, n)) {
 				low := stringDowncase(s)
 				fl1 := func() any { if alTruthy(xaNtHeadAnyP(low)) { return (fl0 | 16) }; return fl0 }()
-				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl1))
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, fl1))
 			} else {
-				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, nil, fl0))
+				return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(alTail(f), nil, nil, fl0))
 			}
 		} else {
-			return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, nil, true, nil, fl))
+			return xaUmacPrescanTopStk(rem, inMod, stk, xaUmacPsWalk(f, true, nil, fl))
 		}
 	}
 }

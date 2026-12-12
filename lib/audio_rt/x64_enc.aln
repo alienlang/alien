@@ -17,7 +17,7 @@
     x-mov-rr x-mov-ri32 x-movabs x-mov-rm x-mov-mr x-mov-rsib x-mov-sibr
     x-movsx-r16-rm x-movsx-r16-rsib x-movsx-r64-r16 x-movsxd x-movzx-r64-r8 x-movzx-r32-r16
     x-mov-mr16 x-mov-sibr16
-    x-lea-rm x-lea-rsib x-lea-rip
+    x-lea-rm x-lea-rsib x-lea32-rsib x-lea-rip
     x-alu-rr x-alu-ri x-test-rr x-test-ri x-imul-rr x-imul-rri x-idiv x-div
     x-shift-ri x-shift-cl x-not x-neg x-bsr x-setcc x-cmovcc
     x-jmp x-jcc
@@ -26,9 +26,9 @@
     x-vmov-rr x-vmov-rm x-vmov-mr x-vmov-rsib x-vmov-sibr x-vmov-rip
     x-vmovss-rr x-vmovsd-rr
     x-vmovd-xr x-vmovd-rx x-vmovq-xr x-vmovq-rx
-    x-vfp-rr x-vfp-rm x-vfp-rip x-vsqrt-rr x-vfma-rr x-vfma-rm x-vfma-rip
-    x-vcmp-rr x-vcmp-rm x-vcmp-rip x-vucomi-rr x-vucomi-rm x-vucomi-rip
-    x-vblendv-rr x-vblendv-rm x-vblendv-rip x-vpblendvb-rr
+    x-vfp-rr x-vfp-rm x-vfp-rsib x-vfp-rip x-vsqrt-rr x-vfma-rr x-vfma-rm x-vfma-rsib x-vfma-rip
+    x-vcmp-rr x-vcmp-rm x-vcmp-rsib x-vcmp-rip x-vucomi-rr x-vucomi-rm x-vucomi-rip
+    x-vblendv-rr x-vblendv-rm x-vblendv-rsib x-vblendv-rip x-vpblendvb-rr
     x-vint-rr x-vint-rm x-vint-rip x-vpsrad-ri x-vpmaddwd-rip
     x-vcvtss2sd x-vcvtsd2ss x-vcvttss2si x-vcvttsd2si x-vcvtsi2ss x-vcvtsi2sd
     x-vbroadcastss x-vbroadcastss-rm x-vbroadcastss-rip
@@ -37,9 +37,9 @@
     x-vinsertps x-vpextrd x-vpextrq x-vpextrw x-vpinsrd x-vpinsrq x-vpinsrw
     ;; VEX (AVX/AVX2/FMA3, 256-bit YMM `L=1`) instructions
     x-vmov256-rr x-vmov256-rm x-vmov256-mr x-vmov256-rsib x-vmov256-sibr x-vmov256-rip
-    x-vfp256-rr x-vfp256-rm x-vfp256-rip x-vfma256-rr x-vfma256-rm x-vfma256-rip
-    x-vcmp256-rr x-vcmp256-rm x-vcmp256-rip
-    x-vblendv256-rr x-vblendv256-rm x-vblendv256-rip
+    x-vfp256-rr x-vfp256-rm x-vfp256-rsib x-vfp256-rip x-vfma256-rr x-vfma256-rm x-vfma256-rsib x-vfma256-rip
+    x-vcmp256-rr x-vcmp256-rm x-vcmp256-rsib x-vcmp256-rip
+    x-vblendv256-rr x-vblendv256-rm x-vblendv256-rsib x-vblendv256-rip
     x-vint256-rr x-vint256-rm x-vint256-rip
     x-vbroadcastss256 x-vbroadcastss256-rm x-vbroadcastss256-rip
     x-vextractf128-rr x-vinsertf128-rr x-vpermilps256 x-vperm2f128 x-vpalignr256 x-vblendps256
@@ -337,6 +337,10 @@
   (def x-lea-rsib ((b X64Buf) (dst i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
     (modrm-sib (b1 (emit-rex b 1 dst idx base nil) 141) dst base idx sc disp))
 
+  ;; Emit `lea dst_32, [base + idx*sc + disp]` (`8D`, zero-extends 32-bit result to 64 bits).
+  (def x-lea32-rsib ((b X64Buf) (dst i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-rex b 0 dst idx base nil) 141) dst base idx sc disp))
+
   ;; Emit `lea dst_64, [rip + sym]` with `R_X86_64_PC32` relocation (addend `-4`).
   (def x-lea-rip ((b X64Buf) (dst i64) (sym str)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-rex b 1 dst 0 0 nil) 141) dst))
@@ -513,6 +517,10 @@
   (def x-vfp-rm ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
     (modrm-disp (b1 (emit-vex b 1 0 pp dst s1 0 base) opc) dst base disp))
 
+  ;; Emit 3-operand VEX FP binary op with `[base + idx*sc + disp]` SIB memory operand.
+  (def x-vfp-rsib ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex b 1 0 pp dst s1 idx base) opc) dst base idx sc disp))
+
   ;; Emit 3-operand VEX FP binary op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vfp-rip ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-vex b 1 0 pp dst s1 0 0) opc) dst))
@@ -529,9 +537,13 @@
   (def x-vfma-rr ((b X64Buf) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 2 0 1 dst s1 0 s2) opc) dst s2))
 
-  ;; Emit FMA3 `vfmadd{132,213,231}{ps,ss} dst, s1, [base + disp]`.
+  ;; Emit FMA3 `vfmadd/vfnmadd{132,213,231}{ps,ss} dst, s1, [base + disp]`.
   (def x-vfma-rm ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
     (modrm-disp (b1 (emit-vex b 2 0 1 dst s1 0 base) opc) dst base disp))
+
+  ;; Emit FMA3 `vfmadd/vfnmadd{132,213,231}{ps,ss} dst, s1, [base + idx*sc + disp]`.
+  (def x-vfma-rsib ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex b 2 0 1 dst s1 idx base) opc) dst base idx sc disp))
 
   ;; Emit FMA3 `vfmadd{132,213,231}{ps,ss} dst, s1, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vfma-rip ((b X64Buf) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
@@ -547,6 +559,10 @@
   ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, [base + disp], pred`.
   (def x-vcmp-rm ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (disp i64) (pred i64)) -> X64Buf
     (b1 (modrm-disp (b1 (emit-vex b 1 0 pp dst s1 0 base) 194) dst base disp) (fxand pred 31)))
+
+  ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, [base + idx*sc + disp], pred`.
+  (def x-vcmp-rsib ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (pred i64)) -> X64Buf
+    (b1 (modrm-sib (b1 (emit-vex b 1 0 pp dst s1 idx base) 194) dst base idx sc disp) (fxand pred 31)))
 
   ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, [rip + sym], pred` (`R_X86_64_PC32`, exact addend `-5`!).
   (def x-vcmp-rip ((b X64Buf) (pp i64) (dst i64) (s1 i64) (sym str) (pred i64)) -> X64Buf
@@ -577,6 +593,10 @@
   ;; Emit `vblendvps`/`vblendvpd dst, s1, [base + disp], msk`.
   (def x-vblendv-rm ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (disp i64) (msk i64)) -> X64Buf
     (b1 (modrm-disp (b1 (emit-vex b 3 0 1 dst s1 0 base) (if is-pd 75 74)) dst base disp) (fxshl (fxand msk 15) 4)))
+
+  ;; Emit `vblendvps`/`vblendvpd dst, s1, [base + idx*sc + disp], msk`.
+  (def x-vblendv-rsib ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (msk i64)) -> X64Buf
+    (b1 (modrm-sib (b1 (emit-vex b 3 0 1 dst s1 idx base) (if is-pd 75 74)) dst base idx sc disp) (fxshl (fxand msk 15) 4)))
 
   ;; Emit `vblendvps`/`vblendvpd dst, s1, [rip + sym], msk` (`R_X86_64_PC32`, exact addend `-5`!).
   (def x-vblendv-rip ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (sym str) (msk i64)) -> X64Buf
@@ -761,6 +781,10 @@
   (def x-vfp256-rm ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
     (modrm-disp (b1 (emit-vex-l b 1 0 1 pp dst s1 0 base) opc) dst base disp))
 
+  ;; Emit 256-bit VEX packed FP binary op with `[base + idx*sc + disp]` SIB memory operand.
+  (def x-vfp256-rsib ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex-l b 1 0 1 pp dst s1 idx base) opc) dst base idx sc disp))
+
   ;; Emit 256-bit VEX packed FP binary op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vfp256-rip ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-vex-l b 1 0 1 pp dst s1 0 0) opc) dst))
@@ -771,9 +795,13 @@
   (def x-vfma256-rr ((b X64Buf) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex-l b 2 0 1 1 dst s1 0 s2) opc) dst s2))
 
-  ;; Emit 256-bit FMA3 `vfmadd{132,213,231}ps ymm_dst, ymm_s1, [base + disp]`.
+  ;; Emit 256-bit FMA3 `vfmadd/vfnmadd{132,213,231}ps ymm_dst, ymm_s1, [base + disp]`.
   (def x-vfma256-rm ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
     (modrm-disp (b1 (emit-vex-l b 2 0 1 1 dst s1 0 base) opc) dst base disp))
+
+  ;; Emit 256-bit FMA3 `vfmadd/vfnmadd{132,213,231}ps ymm_dst, ymm_s1, [base + idx*sc + disp]`.
+  (def x-vfma256-rsib ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64)) -> X64Buf
+    (modrm-sib (b1 (emit-vex-l b 2 0 1 1 dst s1 idx base) opc) dst base idx sc disp))
 
   ;; Emit 256-bit FMA3 `vfmadd{132,213,231}ps ymm_dst, ymm_s1, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vfma256-rip ((b X64Buf) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
@@ -789,6 +817,10 @@
   (def x-vcmp256-rm ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (disp i64) (pred i64)) -> X64Buf
     (b1 (modrm-disp (b1 (emit-vex-l b 1 0 1 pp dst s1 0 base) 194) dst base disp) (fxand pred 31)))
 
+  ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [base + idx*sc + disp], pred`.
+  (def x-vcmp256-rsib ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (pred i64)) -> X64Buf
+    (b1 (modrm-sib (b1 (emit-vex-l b 1 0 1 pp dst s1 idx base) 194) dst base idx sc disp) (fxand pred 31)))
+
   ;; Emit 256-bit `vcmp{ps,pd} ymm_dst, ymm_s1, [rip + sym], pred` (`R_X86_64_PC32`, exact addend `-5`).
   (def x-vcmp256-rip ((b X64Buf) (pp i64) (dst i64) (s1 i64) (sym str) (pred i64)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-vex-l b 1 0 1 pp dst s1 0 0) 194) dst))
@@ -802,6 +834,10 @@
   ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, [base + disp], ymm_msk`.
   (def x-vblendv256-rm ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (disp i64) (msk i64)) -> X64Buf
     (b1 (modrm-disp (b1 (emit-vex-l b 3 0 1 1 dst s1 0 base) (if is-pd 75 74)) dst base disp) (fxshl (fxand msk 15) 4)))
+
+  ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, [base + idx*sc + disp], ymm_msk`.
+  (def x-vblendv256-rsib ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (msk i64)) -> X64Buf
+    (b1 (modrm-sib (b1 (emit-vex-l b 3 0 1 1 dst s1 idx base) (if is-pd 75 74)) dst base idx sc disp) (fxshl (fxand msk 15) 4)))
 
   ;; Emit 256-bit `vblendvps`/`vblendvpd ymm_dst, ymm_s1, [rip + sym], ymm_msk` (`R_X86_64_PC32`, exact addend `-5`).
   (def x-vblendv256-rip ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (sym str) (msk i64)) -> X64Buf

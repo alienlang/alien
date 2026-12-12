@@ -24,8 +24,8 @@
     "(def (neg? a) ((x a)) -> bool (if (numberp x) (fx< x 0) nil))\n(def main () -> i64 0)\n"
     ;; 8. NQ02: numberp rigid -> fx=
     "(def (eq5? a) ((x a)) -> bool (if (numberp x) (fx= x 5) nil))\n(def main () -> i64 0)\n"
-    ;; 9. NQ03: numberp rigid -> i64-vec-set
-    "(def (put1 a) ((x a)) -> i64 (if (numberp x) (i64-vec-ref (i64-vec-set (i64-vec-make 4 0) 0 x) 0) 0))\n(def main () -> i64 0)\n"
+    ;; 9. NQ03: numberp rigid -> i64-vec-set index (arg 2 value widened to `int` for u64->i64 interop)
+    "(def (put1 a) ((x a)) -> i64 (if (numberp x) (i64-vec-ref (i64-vec-set (i64-vec-make 4 0) x 0) 0) 0))\n(def main () -> i64 0)\n"
     ;; 10. NQ07: numberp rigid -> i64 struct field
     "(struct Cnt (n i64))\n(def (mk a) ((x a)) -> Cnt (if (numberp x) (make-Cnt x) (make-Cnt 0)))\n(def main () -> i64 0)\n"
     ;; 11. NQ08: two numberp rigids -> fx=

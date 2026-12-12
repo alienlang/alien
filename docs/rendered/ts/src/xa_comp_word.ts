@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -189,6 +189,8 @@ export function xaWordBuiltinInfo(name: unknown): unknown {
     return [1n, "rt_b_bytes_sha256_midstate", "rt_clo_bytes_sha256_midstate"];
   } else if (al_equal(name, "bytes-sha256-from-midstate")) {
     return [5n, "rt_b_bytes_sha256_from_midstate", "rt_clo_bytes_sha256_from_midstate"];
+  } else if (al_equal(name, "bytes-sha256-slice")) {
+    return [4n, "rt_b_bytes_sha256_slice", "rt_clo_bytes_sha256_slice"];
   } else if (al_equal(name, "bytes-blake2b")) {
     return [3n, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"];
   } else if (al_equal(name, "bytes-blake2b-param")) {
@@ -395,8 +397,8 @@ export function xaWordSha1P(hn: unknown, argc: unknown): unknown {
 }
 
 /**
- * The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
- * `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+ * The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+ * `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
  */
 export function xaWordHmacKeyedP(hn: unknown, argc: unknown): unknown {
   if (al_equal(hn, "bytes-hmac-sha256-init")) {
@@ -407,6 +409,8 @@ export function xaWordHmacKeyedP(hn: unknown, argc: unknown): unknown {
     return al_equal(argc, 1n);
   } else if (al_equal(hn, "bytes-sha256-from-midstate")) {
     return al_equal(argc, 5n);
+  } else if (al_equal(hn, "bytes-sha256-slice")) {
+    return al_equal(argc, 4n);
   } else {
     return null;
   }
@@ -675,7 +679,8 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
   } else if (al_truthy(xaWordSha1P(hn, argc))) {
     return "str";
   } else if (al_truthy(xaWordHmacKeyedP(hn, argc))) {
-    if ((al_equal(hn, "bytes-sha256-from-midstate") && (idx >= 3n))) {
+    if (((al_equal(hn, "bytes-sha256-from-midstate") && (idx >= 3n)) ||
+      (al_equal(hn, "bytes-sha256-slice") && (idx >= 2n)))) {
       return 1n;
     } else {
       return "str";
@@ -823,6 +828,7 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_bytes_hmac_sha256_mac",
     "rt_b_bytes_sha256_midstate",
     "rt_b_bytes_sha256_from_midstate",
+    "rt_b_bytes_sha256_slice",
     "rt_b_bytes_blake2b",
     "rt_b_bytes_blake2b_param",
     "rt_b_bytes_modexp_ct",
@@ -1293,6 +1299,7 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_argon2_fill_block_avx512",
     "rt_argon2_fill_block_avx2",
     "rt_b_bytes_keccak_xof4x",
+    "rt_b_bytes_sha256_slice",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",
     "rt_fbip_i64_vec_pqmul",
@@ -1340,6 +1347,7 @@ export function xaWordAbiSelftest(): unknown {
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha256_midstate", 1n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha256_from_midstate", 5n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_bytes_sha256_slice", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4n)) &&
@@ -4908,6 +4916,32 @@ export function xaWordLSrUmulhStep(insts: readonly unknown[], i: bigint, n: bigi
 }
 
 /**
+ * Reject replacing a block parameter carrying a `(kind K)` or `(tag T)` fact with an AIR-H `h.check` or
+ * `h.refine` dst whose SSA name H2L may substitute back to its unrefined operand (erasing the fact before AIR-L).
+ */
+// local
+function xaWordLScHcheckLossP(pfacts: unknown, vfacts: unknown, ve: unknown): unknown {
+  return (
+    (xaListLen(ve) >= 6n)
+      ? (
+        al_truthy((() => {
+          const op = al_str(nth(5n, ve));
+          return (al_equal(op, "h.check") || al_equal(op, "h.refine"));
+        })())
+          ? al_or(
+            xaAirOptTagsHasP(pfacts, "kind"),
+            () => al_or(
+              xaAirOptTagsHasP(pfacts, "tag"),
+              () => al_or(xaAirOptTagsHasP(vfacts, "kind"), () => xaAirOptTagsHasP(vfacts, "tag"))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
  * Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
  * params without facts), or nil if non-trivial.
  */
@@ -4929,6 +4963,7 @@ export function xaWordLScResolveParam(pname: unknown, pty: unknown, pfacts: unkn
         al_truthy(xaAirOptLScFactsCompatP(vfacts, nth(2n, ve))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "unique")))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "young")))) &&
+        (!(al_truthy(xaWordLScHcheckLossP(pfacts, vfacts, ve)))) &&
         al_truthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM)))) {
         return rootOp;
       } else if ((pairp(rootOp) &&

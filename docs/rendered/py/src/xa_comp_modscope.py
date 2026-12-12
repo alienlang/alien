@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 17 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -11,6 +11,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1180,4 +1181,1699 @@ def xa_mod_chk_priv_uniq(args, rem, privmap, ownmod, chk_types_p):
     )
     next = (cons(nth(1, args), rem) if (pairp(args) and pairp(tail(args))) else rem)
     return xa_mod_chk_priv_loop_ex(next, privmap, ownmod, chk_types_p)
+
+# True when `insts[i..n-1]` contains only `h.const` instructions.
+# local
+def xa_obj_fs_only_const_p(insts, i, n):
+    if (i >= n):
+        return True
+    elif al_equal(str(xa_air_inst_op(al_vec_ref(insts, i))), "h.const"):
+        return xa_obj_fs_only_const_p(insts, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# True when `fn` (optional module init top-fn) is trivial: 1 block with only `h.const` and `ret`.
+# local
+def xa_obj_fs_fn_trivial_p(fn):
+    blks = xa_air_fn_blocks(fn)
+    if (not al_num_eq(al_len(blks), 1)):
+        return None
+    else:
+        b0 = blks[0]
+        tm = xa_air_blk_term(b0)
+        insts = xa_air_blk_insts(b0)
+        return (
+            (
+                xa_obj_fs_only_const_p(insts, 0, al_len(insts))
+                if al_equal(str(xa_air_term_op(tm)), "ret")
+                else None
+            )
+            if (not (tm is None))
+            else None
+        )
+
+# Find AIR-L function by name in `fns`, or nil.
+# local
+def xa_obj_fs_find_fn(fns, nm):
+    if (fns is None):
+        return None
+    elif al_equal(str(xa_air_fn_name(head(fns))), nm):
+        return head(fns)
+    else:
+        return xa_obj_fs_find_fn(tail(fns), nm)
+
+# Fail-closed pre-check for `--freestanding` native `--lib --out-obj`.
+# local
+def xa_obj_fs_validate(lmod, cmod0, top_fn, exps, exts, cbs):
+    tf = (xa_obj_fs_find_fn(xa_air_mod_funcs(lmod), top_fn) if stringp(top_fn) else None)
+    if (exps is None):
+        raise RuntimeError("--freestanding requires at least one export-c declaration")
+    elif pairp(exts):
+        raise RuntimeError("--freestanding forbids extern-c host imports")
+    elif pairp(cbs):
+        raise RuntimeError("--freestanding forbids callback trampolines")
+    elif pairp(xa_cmod_xcmglobord(cmod0)):
+        raise RuntimeError("--freestanding forbids mutable/global runtime state")
+    elif ((not (tf is None)) and (not al_truthy(xa_obj_fs_fn_trivial_p(tf)))):
+        raise RuntimeError("--freestanding forbids non-trivial top-level module initialization")
+    else:
+        return True
+
+# Shared static data IR (`8 B` single atomic guard word + `rt_val_t` + 3 NUL-terminated error strings).
+# local
+def xa_obj_fs_data_x64():
+    return [
+        [50],
+        [0, "rt_lib_fs_guard"],
+        [46, 1],
+        [0, "rt_val_t"],
+        [46, 11],
+        [0, "rt_fs_msg_uninit"],
+        [48, "alien: library not initialized"],
+        [49, 1],
+        [50],
+        [0, "rt_fs_msg_ovf"],
+        [48, "alien: integer argument out of fixnum range"],
+        [49, 1],
+        [50],
+        [0, "rt_fs_msg_shut"],
+        [48, "alien: library already shut down"],
+        [49, 1],
+        [50]
+    ]
+
+# Emit x86-64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.
+# local
+def xa_obj_fs_x64_ret_err(ret_ty, on_err, acc):
+    v = (on_err if numberp(on_err) else 0)
+    if al_equal(ret_ty, "void"):
+        return cons([21], acc)
+    elif (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32")):
+        return cons([21], cons([85, 0, 0], acc))
+    elif al_num_eq(v, 0):
+        return cons([21], cons([27, 0, 0], acc))
+    else:
+        return cons([21], cons([4, 0, v], acc))
+
+# Emit the 5 x86-64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+# local
+def xa_obj_fs_x64_lifecycle(lib_pfx):
+    pfx = (lib_pfx if stringp(lib_pfx) else "")
+    return [
+        [0, (pfx + "alien_abi_version")],
+        [4, 0, 1],
+        [21],
+        [0, (pfx + "alien_lib_thread_detach")],
+        [27, 0, 0],
+        [21],
+        [0, (pfx + "alien_last_error")],
+        [16, 11, "rt_lib_fs_guard"],
+        [10, 11, 2],
+        [5, "e", ".Lfs_le_ovf"],
+        [10, 11, 5],
+        [5, "e", ".Lfs_le_shut"],
+        [10, 11, 4],
+        [5, "e", ".Lfs_le_un"],
+        [10, 11, 6],
+        [5, "e", ".Lfs_le_un"],
+        [27, 0, 0],
+        [21],
+        [0, ".Lfs_le_ovf"],
+        [15, 0, "rt_fs_msg_ovf"],
+        [21],
+        [0, ".Lfs_le_shut"],
+        [15, 0, "rt_fs_msg_shut"],
+        [21],
+        [0, ".Lfs_le_un"],
+        [15, 0, "rt_fs_msg_uninit"],
+        [21],
+        [0, (pfx + "alien_lib_shutdown")],
+        [15, 10, "rt_lib_fs_guard"],
+        [4, 11, 3],
+        [73, 10, 0, 11],
+        [27, 0, 0],
+        [21],
+        [0, (pfx + "alien_lib_init")],
+        [15, 10, "rt_lib_fs_guard"],
+        [0, ".Lfs_init_lp"],
+        [2, 0, 10, 0],
+        [10, 0, 1],
+        [5, "e", ".Lfs_init_go"],
+        [10, 0, 4],
+        [5, "e", ".Lfs_init_go"],
+        [10, 0, 0],
+        [5, "e", ".Lfs_init_ok"],
+        [10, 0, 2],
+        [5, "e", ".Lfs_init_ok"],
+        [4, 11, 5],
+        [74, 10, 0, 11],
+        [5, "ne", ".Lfs_init_lp"],
+        [4, 0, -1],
+        [21],
+        [0, ".Lfs_init_go"],
+        [27, 11, 11],
+        [74, 10, 0, 11],
+        [5, "ne", ".Lfs_init_lp"],
+        [0, ".Lfs_init_ok"],
+        [27, 0, 0],
+        [21]
+    ]
+
+# True when export param list `ps` has at least one 64-bit integer param whose range check sets ZF on `%r11`.
+# local
+def xa_obj_fs_x64_has_chk64_p(ps):
+    if (ps is None):
+        return None
+    elif al_truthy((
+        lambda fty:
+            (
+                al_equal(fty, "i64") or
+                (al_equal(fty, "int") or (al_equal(fty, "u64") or al_equal(fty, "c-ptr")))
+            )
+    )(xa_be_x64_param_fty(head(ps)))):
+        return True
+    else:
+        return xa_obj_fs_x64_has_chk64_p(tail(ps))
+
+# Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
+# local
+def xa_obj_fs_air_insts_callees(insts, i, n, fn_lbl_map, acc):
+    if (i >= n):
+        return cons(True, acc)
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        args = xa_air_inst_args(ins)
+        if (al_equal(op, "call") or al_equal(op, "call.u")):
+            cnm = xa_air_v_callee_name(args)
+            clbl = (xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) if stringp(cnm) else None)
+            if stringp(clbl):
+                return xa_obj_fs_air_insts_callees(insts, al_wrap((i + 1)), n, fn_lbl_map, cons(cons(clbl, None), acc))
+            else:
+                return cons(None, None)
+        elif (not al_truthy(xa_be_x64_leaf_air_op_ok_p(op))):
+            return cons(None, None)
+        elif (al_equal(op, "h.const") and
+            al_truthy((
+                lambda a0:
+                    al_bool((not (pairp(a0) and
+                        (al_eq(head(a0), sym("imm-i")) or
+                            al_eq(head(a0), sym("imm-nil")) or
+                            al_eq(head(a0), sym("imm-t"))))))
+            )((head(args) if pairp(args) else None)))):
+            return cons(None, None)
+        else:
+            return xa_obj_fs_air_insts_callees(insts, al_wrap((i + 1)), n, fn_lbl_map, acc)
+
+# Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` along tailcall edges.
+# local
+def xa_obj_fs_air_blks_callees(blks, b, nb, fn_lbl_map, vt, req_fix, acc):
+    if (b >= nb):
+        return cons(True, acc)
+    else:
+        blk = al_vec_ref(blks, b)
+        insts = xa_air_blk_insts(blk)
+        ir = xa_obj_fs_air_insts_callees(insts, 0, al_len(insts), fn_lbl_map, acc)
+        tm = xa_air_blk_term(blk)
+        top0 = ("" if (tm is None) else xa_air_term_op(tm))
+        top = (top0 if stringp(top0) else str(top0))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        if (head(ir) is None):
+            return cons(None, None)
+        else:
+            if (al_equal(top, "ret") and pairp(targs) and (tail(targs) is None)):
+                rv = head(targs)
+                rv_ok = (
+                    True
+                    if (req_fix is None)
+                    else al_or(
+                        (
+                            xa_air_l_fixnum_fits(xa_air_v_op_arg1(rv))
+                            if al_eq(xa_air_v_op_tag(rv), sym("imm-i"))
+                            else None
+                        ),
+                        lambda: (
+                            xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(rv), vt), "fix")
+                            if al_eq(xa_air_v_op_tag(rv), sym("var"))
+                            else None
+                        )
+                    )
+                )
+                if al_truthy(rv_ok):
+                    return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
+                else:
+                    return cons(None, None)
+            elif (al_equal(top, "jump") or al_equal(top, "br")):
+                return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, tail(ir))
+            elif (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")):
+                cnm = xa_air_v_callee_name(targs)
+                clbl = (xa_obj_resolve_fn_lbl(cnm, fn_lbl_map) if stringp(cnm) else None)
+                if stringp(clbl):
+                    return xa_obj_fs_air_blks_callees(blks, al_wrap((b + 1)), nb, fn_lbl_map, vt, req_fix, cons(cons(clbl, req_fix), tail(ir)))
+                else:
+                    return cons(None, None)
+            else:
+                return cons(None, None)
+
+# Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
+# local
+def xa_obj_fs_air_closure(todo, idx, fn_lbl_map, vis):
+    if (todo is None):
+        return vis
+    else:
+        item = head(todo)
+        lbl = head(item)
+        rfx = tail(item)
+        prev = vis.get(lbl)
+        if (al_eq(prev, sym("fix")) or ((not (prev is None)) and (rfx is None))):
+            return xa_obj_fs_air_closure(tail(todo), idx, fn_lbl_map, vis)
+        else:
+            hit = idx.get(lbl)
+            if ((hit is None) or (not al_num_eq(xa_list_len(xa_air_fn_rets(head(hit))), 1))):
+                return None
+            else:
+                fn = head(hit)
+                blks = xa_air_fn_blocks(fn)
+                r = xa_obj_fs_air_blks_callees(blks, 0, al_len(blks), fn_lbl_map, xa_air_fn_valtbl(fn), rfx, None)
+                if (head(r) is None):
+                    return None
+                else:
+                    return xa_obj_fs_air_closure(xa_append_fast(tail(r), tail(todo)), idx, fn_lbl_map, map_put(vis, lbl, (sym("fix") if al_truthy(rfx) else True)))
+
+# local
+def xa_obj_fs_merge_keys(ks, dst):
+    if (ks is None):
+        return dst
+    else:
+        return xa_obj_fs_merge_keys(tail(ks), map_put(dst, head(ks), True))
+
+# local
+def xa_obj_fs_call_sig_ok_p(params, ret_ty):
+    return (
+        (
+            al_bool((not al_truthy(xa_be_leaf_has_f64_p(params)))) and
+            (
+                al_equal(ret_ty, "i64") or
+                (al_equal(ret_ty, "int") or (al_equal(ret_ty, "bool") or al_equal(ret_ty, "void")))
+            )
+        )
+        if al_truthy(xa_be_x64_leaf_sig_ok_td_p(params, ret_ty, None, 0, 0))
+        else None
+    )
+
+# Positive opcode allowlist for x86-64 freestanding helper MIR (no indexed heap stores `41/43/45`, no `%gs:`, no syscall, no indirect call/jmp).
+# local
+def xa_obj_fs_x64_op_ok_p(op):
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 145) or al_equal(__xar_case_k, 146) or al_equal(__xar_case_k, 147) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 149) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 220):
+        return True
+    elif al_equal(__xar_case_k, sym("otherwise")):
+        return None
+    else:
+        return None
+
+# local
+def xa_obj_fs_x64_csave_p(r):
+    return (
+        numberp(r) and
+        (
+            al_bool(al_num_eq(r, 3)) or
+            (al_bool(al_num_eq(r, 5)) or (al_bool((r >= 12)) and al_bool((r <= 15))))
+        )
+    )
+
+# local
+def xa_obj_fs_x64_local_defs(xs, m):
+    if (xs is None):
+        return m
+    else:
+        ins = head(xs)
+        return xa_obj_fs_x64_local_defs(tail(xs), (map_put(m, nth(1, ins), True) if (pairp(ins) and al_equal(head(ins), 0)) else m))
+
+# Split control-transfer vs data targets on x86-64 (prevents jumping to `rt_val_t` or loading code labels).
+# local
+def xa_obj_fs_x64_ctl_target(ins):
+    op = (head(ins) if pairp(ins) else -1)
+    if (al_num_eq(op, 5) or al_num_eq(op, 6)):
+        return nth(2, ins)
+    elif (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)):
+        return nth(1, ins)
+    else:
+        return None
+
+# local
+def xa_obj_fs_x64_data_target(ins):
+    op = (head(ins) if pairp(ins) else -1)
+    if (al_num_eq(op, 15) or al_num_eq(op, 16)):
+        return nth(2, ins)
+    elif al_num_eq(op, 17):
+        return nth(1, ins)
+    else:
+        return None
+
+# local
+def xa_obj_fs_x64_dst_reg(ins):
+    op = (head(ins) if pairp(ins) else -1)
+    if (al_num_eq(op, 1) or
+        al_num_eq(op, 2) or
+        al_num_eq(op, 4) or
+        al_num_eq(op, 11) or
+        al_num_eq(op, 12) or
+        al_num_eq(op, 14) or
+        al_num_eq(op, 15) or
+        al_num_eq(op, 16) or
+        al_num_eq(op, 23) or
+        al_num_eq(op, 24) or
+        al_num_eq(op, 25) or
+        al_num_eq(op, 26) or
+        al_num_eq(op, 27) or
+        al_num_eq(op, 29) or
+        al_num_eq(op, 30) or
+        al_num_eq(op, 31) or
+        al_num_eq(op, 32) or
+        al_num_eq(op, 33) or
+        al_num_eq(op, 34) or
+        al_num_eq(op, 35) or
+        al_num_eq(op, 36) or
+        al_num_eq(op, 37) or
+        al_num_eq(op, 38) or
+        al_num_eq(op, 40) or
+        al_num_eq(op, 42) or
+        al_num_eq(op, 44) or
+        al_num_eq(op, 56) or
+        al_num_eq(op, 57) or
+        al_num_eq(op, 58) or
+        al_num_eq(op, 61) or
+        al_num_eq(op, 62) or
+        al_num_eq(op, 63) or
+        al_num_eq(op, 64) or
+        al_num_eq(op, 67) or
+        al_num_eq(op, 69) or
+        al_num_eq(op, 77) or
+        al_num_eq(op, 78) or
+        al_num_eq(op, 141) or
+        al_num_eq(op, 143) or
+        al_num_eq(op, 148) or
+        al_num_eq(op, 149) or
+        al_num_eq(op, 163) or
+        al_num_eq(op, 183) or
+        al_num_eq(op, 207) or
+        al_num_eq(op, 220)):
+        return nth(1, ins)
+    elif (al_num_eq(op, 76) or al_num_eq(op, 140) or al_num_eq(op, 145)):
+        return nth(2, ins)
+    else:
+        return -1
+
+# Parse contiguous x86-64 canonical prologue starting at `(18 5) (1 5 4)` with NO interior labels.
+# Records exact `[rbp + off]` save slot per callee-saved register; forbids any `push` after `sub rsp, N`
+# and requires every prologue store strictly below saved `rbp` (`off <= -8`) and disjoint from prior slots.
+# local
+def xa_obj_fs_x64_parse_prol_saves(xs, slot_m, s_offs, push_off, sub_seen):
+    if (xs is None):
+        return [slot_m, s_offs, None]
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else -1)
+        if ((not al_truthy(sub_seen)) and
+            al_num_eq(op, 20) and
+            (not al_truthy(xa_obj_fs_off_hits_slot_p(push_off, s_offs)))):
+            return xa_obj_fs_x64_parse_prol_saves(tail(xs), slot_m, cons(push_off, s_offs), al_wrap((push_off - 8)), None)
+        elif ((not al_truthy(sub_seen)) and
+            al_num_eq(op, 18) and
+            (not al_truthy(xa_obj_fs_off_hits_slot_p(push_off, s_offs)))):
+            return xa_obj_fs_x64_parse_prol_saves(tail(xs), map_put(slot_m, nth(1, ins), push_off), cons(push_off, s_offs), al_wrap((push_off - 8)), None)
+        elif (al_num_eq(op, 12) and al_equal(nth(1, ins), 4)):
+            return xa_obj_fs_x64_parse_prol_saves(tail(xs), slot_m, s_offs, push_off, True)
+        elif (al_num_eq(op, 3) and
+            al_equal(nth(1, ins), 5) and
+            al_truthy(xa_obj_fs_x64_csave_p(nth(3, ins))) and
+            numberp(nth(2, ins)) and
+            (nth(2, ins) <= -8) and
+            (not al_truthy(xa_obj_fs_off_hits_slot_p(nth(2, ins), s_offs)))):
+            return xa_obj_fs_x64_parse_prol_saves(tail(xs), map_put(slot_m, nth(3, ins), nth(2, ins)), cons(nth(2, ins), s_offs), push_off, sub_seen)
+        else:
+            return [slot_m, s_offs, xs]
+
+# local
+def xa_obj_fs_x64_parse_prol(fr):
+    if (pairp(fr) and
+        pairp(tail(fr)) and
+        al_equal(head(fr), [18, 5]) and
+        al_equal(nth(1, fr), [1, 5, 4])):
+        return xa_obj_fs_x64_parse_prol_saves(tail(tail(fr)), {}, None, -8, None)
+    else:
+        return None
+
+# Walk backwards from epilogue teardown; first-seen (last-before-ret) load per register is its final architectural value.
+# local
+def xa_obj_fs_x64_collect_restores(rev_prev, m):
+    if (rev_prev is None):
+        return m
+    else:
+        ins = head(rev_prev)
+        op = (head(ins) if pairp(ins) else -1)
+        if (al_num_eq(op, 2) and
+            al_equal(nth(2, ins), 5) and
+            al_truthy(xa_obj_fs_x64_csave_p(nth(1, ins)))):
+            r = nth(1, ins)
+            return xa_obj_fs_x64_collect_restores(tail(rev_prev), (m if (r in m) else map_put(m, r, nth(3, ins))))
+        else:
+            return m
+
+# local
+def xa_obj_fs_slots_match_p(ks, slot_m, rest_m):
+    if (ks is None):
+        return True
+    elif al_equal(rest_m.get(head(ks)), slot_m.get(head(ks))):
+        return xa_obj_fs_slots_match_p(tail(ks), slot_m, rest_m)
+    else:
+        return None
+
+# Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
+# local
+def xa_obj_fs_off_hits_slot_p(off, offs):
+    if (offs is None):
+        return None
+    elif ((off < al_wrap((head(offs) + 8))) and (al_wrap((off + 8)) > head(offs))):
+        return True
+    else:
+        return xa_obj_fs_off_hits_slot_p(off, tail(offs))
+
+# Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
+# so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
+# local
+def xa_obj_fs_trim_block(xs, is_a64, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        term_p = (
+            (al_eq(op, sym("ret")) or al_eq(op, sym("b")))
+            if al_truthy(is_a64)
+            else (
+                numberp(op) and
+                (al_bool(al_num_eq(op, 21)) or (al_bool(al_num_eq(op, 7)) or al_bool(al_num_eq(op, 8))))
+            )
+        )
+        if al_truthy(term_p):
+            return reverse(cons(ins, acc))
+        else:
+            return xa_obj_fs_trim_block(tail(xs), is_a64, cons(ins, acc))
+
+# Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
+# local
+def xa_obj_fs_keep_seen_blks(blks, seen, is_a64, acc):
+    if (blks is None):
+        return xa_obj_flatten_irs_rev(reverse(acc), None)
+    else:
+        b = head(blks)
+        lbl = head(b)
+        if (lbl in seen):
+            hdr = ([sym("lbl"), lbl] if al_truthy(is_a64) else [0, lbl])
+            return xa_obj_fs_keep_seen_blks(tail(blks), seen, is_a64, cons(cons(hdr, xa_obj_fs_trim_block(tail(b), is_a64, None)), acc))
+        else:
+            return xa_obj_fs_keep_seen_blks(tail(blks), seen, is_a64, acc)
+
+# 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
+# Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
+# framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
+# local
+def xa_obj_fs_x64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
+    if (xs is None):
+        return [True, st, slot_m, s_offs, succs]
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else -1)
+        if (al_eq(st, sym("pre")) and al_equal(ins, [18, 5])):
+            pr = xa_obj_fs_x64_parse_prol(xs)
+            if (pr is None):
+                return [None, "non-canonical x86-64 prologue"]
+            else:
+                return xa_obj_fs_x64_blk_step(nth(2, pr), sym("framed"), nth(0, pr), nth(1, pr), code_ok, need, None, succs)
+        else:
+            ctl = xa_obj_fs_x64_ctl_target(ins)
+            dat = xa_obj_fs_x64_data_target(ins)
+            dst = xa_obj_fs_x64_dst_reg(ins)
+            is_jcc = (al_bool(al_num_eq(op, 5)) or al_bool(al_num_eq(op, 6)))
+            is_jmp = (al_bool(al_num_eq(op, 7)) or al_bool(al_num_eq(op, 8)))
+            is_call = al_bool(al_num_eq(op, 9))
+            is_tail = ((stringp(ctl) and al_bool((ctl in need))) if al_truthy(is_jmp) else None)
+            is_exit = (True if al_num_eq(op, 21) else is_tail)
+            is_store = (
+                al_bool(al_num_eq(op, 3)) or
+                (al_bool(al_num_eq(op, 39)) or (al_bool(al_num_eq(op, 142)) or al_bool(al_num_eq(op, 144))))
+            )
+            bad_store = (
+                (
+                    True
+                    if (not al_eq(st, sym("framed")))
+                    else (
+                        True
+                        if (not al_equal(nth(1, ins), 5))
+                        else (
+                            True
+                            if (not numberp(nth(2, ins)))
+                            else (True if (nth(2, ins) > -8) else xa_obj_fs_off_hits_slot_p(nth(2, ins), s_offs))
+                        )
+                    )
+                )
+                if al_truthy(is_store)
+                else None
+            )
+            is_epil_pop = (
+                (
+                    (
+                        (
+                            lambda nx:
+                                (
+                                    lambda nop:
+                                        (
+                                            al_bool(al_num_eq(nop, 21)) or
+                                            (
+                                                (al_bool(al_num_eq(nop, 7)) or al_bool(al_num_eq(nop, 8))) and
+                                                (stringp(nth(1, nx)) and al_bool((nth(1, nx) in need)))
+                                            )
+                                        )
+                                )((head(nx) if pairp(nx) else -1))
+                        )(head(tail(xs)))
+                        if pairp(tail(xs))
+                        else None
+                    )
+                    if al_equal(ins, [19, 5])
+                    else None
+                )
+                if al_eq(st, sym("framed"))
+                else None
+            )
+            epil_ok = (
+                True
+                if ((not al_eq(st, sym("framed"))) or (not al_truthy(is_exit)))
+                else (
+                    (
+                        (
+                            (
+                                xa_obj_fs_slots_match_p(map_keys(slot_m), slot_m, xa_obj_fs_x64_collect_restores(tail(tail(prev)), {}))
+                                if al_equal(nth(1, prev), [1, 4, 5])
+                                else None
+                            )
+                            if al_equal(head(prev), [19, 5])
+                            else None
+                        )
+                        if pairp(tail(prev))
+                        else None
+                    )
+                    if pairp(prev)
+                    else None
+                )
+            )
+            err = (("disallowed opcode " + str(op)) if (not al_truthy(xa_obj_fs_x64_op_ok_p(op))) else ("call target outside audited helpers" if (al_truthy(is_call) and ((not stringp(ctl)) or (not (ctl in need)))) else (("disallowed ctl target " + ctl) if ((not al_truthy(is_call)) and stringp(ctl) and (not (ctl in code_ok))) else (("disallowed data target " + dat) if (stringp(dat) and (not (al_num_eq(op, 16) and al_equal(dat, "rt_val_t")))) else ("stack/call before prologue" if (al_eq(st, sym("pre")) and
+                (al_num_eq(op, 18) or al_num_eq(op, 19) or al_num_eq(op, 20) or al_truthy(is_call))) else (("pre-frame csave write " + str(dst)) if (al_eq(st, sym("pre")) and al_truthy(xa_obj_fs_x64_csave_p(dst))) else ("unbalanced push/pop" if (al_eq(st, sym("framed")) and
+                (al_num_eq(op, 18) or al_num_eq(op, 20) or (al_num_eq(op, 19) and (not al_truthy(is_epil_pop))))) else ("clobbered rbp" if (al_eq(st, sym("framed")) and al_equal(dst, 5)) else ("store outside framed local spill slots" if al_truthy(bad_store) else (("unsaved csave reg " + str(dst)) if (al_eq(st, sym("framed")) and al_truthy(xa_obj_fs_x64_csave_p(dst)) and (not (dst in slot_m))) else ("missing/mismatched epilogue restore" if (not al_truthy(epil_ok)) else None)))))))))))
+            if (not (err is None)):
+                return [None, (err + " in " + str(ins))]
+            elif al_truthy(is_exit):
+                return [True, st, slot_m, s_offs, succs]
+            elif (al_truthy(is_jmp) and (not (ctl is None))):
+                return [True, st, slot_m, s_offs, cons([ctl, st, slot_m, s_offs], succs)]
+            elif (al_truthy(is_jcc) and (not (ctl is None))):
+                return xa_obj_fs_x64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), cons([ctl, st, slot_m, s_offs], succs))
+            else:
+                return xa_obj_fs_x64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), succs)
+
+# local
+def xa_obj_fs_x64_cfg_audit(wl, bmap, nmap, code_ok, need, seen):
+    if (wl is None):
+        return cons(True, seen)
+    else:
+        it = head(wl)
+        lbl = nth(0, it)
+        st = nth(1, it)
+        sm = nth(2, it)
+        so = nth(3, it)
+        prev = seen.get(lbl)
+        if (not (prev is None)):
+            if (al_eq(nth(0, prev), st) and al_equal(nth(1, prev), sm) and al_equal(nth(2, prev), so)):
+                return xa_obj_fs_x64_cfg_audit(tail(wl), bmap, nmap, code_ok, need, seen)
+            else:
+                return cons(None, ("frame-state conflict at block " + str(lbl)))
+        elif (not (lbl in bmap)):
+            return cons(None, ("missing local block " + str(lbl)))
+        else:
+            ins = bmap.get(lbl)
+            r = xa_obj_fs_x64_blk_step(ins, st, sm, so, code_ok, need, None, None)
+            if (head(r) is None):
+                return cons(None, nth(1, r))
+            else:
+                ft_p = (
+                    lambda rv:
+                        (
+                            True
+                            if (rv is None)
+                            else (
+                                lambda op:
+                                    (
+                                        al_bool((not al_num_eq(op, 21))) and
+                                        (al_bool((not al_num_eq(op, 7))) and al_bool((not al_num_eq(op, 8))))
+                                    )
+                            )((head(head(rv)) if pairp(head(rv)) else -1))
+                        )
+                )(reverse(ins))
+                nxt = (nmap.get(lbl) if al_truthy(ft_p) else None)
+                wl1 = (tail(wl) if (nxt is None) else cons([nxt, nth(1, r), nth(2, r), nth(3, r)], tail(wl)))
+                return xa_obj_fs_x64_cfg_audit(xa_append_fast(nth(4, r), wl1), bmap, nmap, code_ok, need, map_put(seen, lbl, [st, sm, so]))
+
+# local
+def xa_obj_fs_x64_strip_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif al_truthy(xa_be_x64_leaf_stack_chk_p(xs)):
+        return xa_obj_fs_x64_strip_loop(tail(tail(tail(xs))), acc)
+    elif al_equal(head(xs), [150, 224, 0]):
+        return xa_obj_fs_x64_strip_loop(tail(xs), acc)
+    else:
+        return xa_obj_fs_x64_strip_loop(tail(xs), cons(head(xs), acc))
+
+# local
+def xa_obj_fs_x64_strip_fn(ir, need):
+    if ((ir is None) or (not pairp(head(ir))) or (not al_equal(head(head(ir)), 0))):
+        return cons(None, "missing entry label")
+    else:
+        hdr = head(ir)
+        flbl = nth(1, hdr)
+        b0 = xa_be_x64_leaf_strip_dbg(tail(ir), None)
+        b1 = xa_obj_fs_x64_strip_loop(b0, None)
+        code_ok = xa_obj_fs_x64_local_defs(ir, need)
+        blks = xa_be_x64_leaf_split(b1, flbl, None, None)
+        bmap = xa_be_x64_leaf_blk_map(blks, {})
+        nmap = xa_be_x64_leaf_next_map(blks, {})
+        ar = (
+            cons(None, "empty body")
+            if (b1 is None)
+            else xa_obj_fs_x64_cfg_audit([[flbl, sym("pre"), {}, None]], bmap, nmap, code_ok, need, {})
+        )
+        if al_truthy(head(ar)):
+            return cons(True, xa_obj_fs_keep_seen_blks(blks, tail(ar), None, None))
+        else:
+            return ar
+
+# local
+def xa_obj_fs_x64_ext_refs(insts, def_m, acc):
+    if (insts is None):
+        return acc
+    else:
+        ins = head(insts)
+        c = xa_obj_fs_x64_ctl_target(ins)
+        d = xa_obj_fs_x64_data_target(ins)
+        lbl = (c if stringp(c) else d)
+        return xa_obj_fs_x64_ext_refs(tail(insts), def_m, (cons(lbl, acc) if (stringp(lbl) and (def_m.get(lbl) is None)) else acc))
+
+# Emit one x86-64 freestanding export trampoline: single-load fast path + linearizable single-word atomic CAS slow path.
+# local
+def xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need):
+    c_sym = xa_ffi_exp_c_sym(d)
+    params = xa_ffi_exp_params(d)
+    ret_ty = str(xa_ffi_exp_ret(d))
+    on_err = xa_ffi_exp_on_error(d)
+    clone0 = xa_be_x64_leaf_clone_try(d, flbl, idx, td)
+    cl_res = (
+        cons(clone0, need)
+        if (not (clone0 is None))
+        else (
+            None
+            if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty)))
+            else (
+                lambda req_fx:
+                    (
+                        lambda cl:
+                            (
+                                None
+                                if (cl is None)
+                                else cons(
+                                    xa_append_fast(
+                                        [[18, 5], [9, flbl], [19, 5]],
+                                        xa_append_fast(xa_be_x64_leaf_ret_conv(ret_ty), [[21]])
+                                    ),
+                                    xa_obj_fs_merge_keys(map_keys(cl), need)
+                                )
+                            )
+                    )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
+            )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))
+        )
+    )
+    if (cl_res is None):
+        raise RuntimeError(("--freestanding requires zero-GC pure-scalar exports (failed on " + c_sym + ")"))
+    else:
+        body = head(cl_res)
+        need1 = tail(cl_res)
+        has64 = xa_obj_fs_x64_has_chk64_p(params)
+        l_slow = (".Lfs_slow_" + c_sym)
+        l_ovf = (".Lfs_ovf_" + c_sym)
+        l_tag = (".Lfs_tag_" + c_sym)
+        l_uninit = (".Lfs_uninit_" + c_sym)
+        l_sh = (".Lfs_sh_" + c_sym)
+        l_retu = (".Lfs_retu_" + c_sym)
+        g0a = cons([16, 11, "rt_lib_fs_guard"], [[0, c_sym]])
+        g0 = (g0a if al_truthy(has64) else cons([10, 11, 0], g0a))
+        g1 = cons([5, "ne", l_slow], xa_be_x64_leaf_chk_args_td(params, None, g0))
+        g2 = xa_be_x64_leaf_tag_args_td(params, 0, 0, 0, None, cons([0, l_tag], g1))
+        s0 = cons([27, 11, 11], [[0, l_slow]])
+        s1 = (
+            cons([5, "ne", l_ovf], xa_be_x64_leaf_chk_args_td(params, None, s0))
+            if al_truthy(has64)
+            else s0
+        )
+        s2 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        (
+                                                                                                            lambda __th_13:
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        (
+                                                                                                                            lambda __th_15:
+                                                                                                                                (
+                                                                                                                                    lambda __th_16:
+                                                                                                                                        (
+                                                                                                                                            lambda __th_17:
+                                                                                                                                                (
+                                                                                                                                                    lambda __th_18:
+                                                                                                                                                        (
+                                                                                                                                                            lambda __th_19:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda __th_20:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda __th_21:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda __th_22:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda __th_23:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda __th_24:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            lambda __th_25:
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    lambda __th_26:
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            lambda __th_27:
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    lambda __th_28:
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            lambda __th_29:
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    lambda __th_30:
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            lambda __th_31:
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    lambda __th_32:
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            lambda __th_33:
+                                                                                                                                                                                                                                                                                (lambda __th_34: xa_obj_fs_x64_ret_err(ret_ty, on_err, __th_34))(cons([0, l_retu], __th_33))
+                                                                                                                                                                                                                                                                        )(cons([5, "ne", l_slow], __th_32))
+                                                                                                                                                                                                                                                                )(cons([74, 10, 0, 11], __th_31))
+                                                                                                                                                                                                                                                        )(cons([4, 11, 6], __th_30))
+                                                                                                                                                                                                                                                )(cons([0, (l_sh + "_w")], __th_29))
+                                                                                                                                                                                                                                        )(cons([5, "ne", l_retu], __th_28))
+                                                                                                                                                                                                                                )(cons([10, 0, 5], __th_27))
+                                                                                                                                                                                                                        )(cons([5, "e", (l_sh + "_w")], __th_26))
+                                                                                                                                                                                                                )(cons([10, 0, 3], __th_25))
+                                                                                                                                                                                                        )(cons([0, l_sh], __th_24))
+                                                                                                                                                                                                )(cons([7, l_retu], __th_23))
+                                                                                                                                                                                        )(cons([5, "ne", l_slow], __th_22))
+                                                                                                                                                                                )(cons([74, 10, 0, 11], __th_21))
+                                                                                                                                                                        )(cons([4, 11, 4], __th_20))
+                                                                                                                                                                )(cons([5, "ne", l_sh], __th_19))
+                                                                                                                                                        )(cons([10, 0, 1], __th_18))
+                                                                                                                                                )(cons([0, l_uninit], __th_17))
+                                                                                                                                        )(cons([5, "e", l_retu], __th_16))
+                                                                                                                                )(cons([10, 0, 2], __th_15))
+                                                                                                                        )(cons([5, "e", l_retu], __th_14))
+                                                                                                                )(cons([74, 10, 0, 11], __th_13))
+                                                                                                        )(cons([4, 11, 2], __th_12))
+                                                                                                )(cons([27, 0, 0], __th_11))
+                                                                                        )(cons([15, 10, "rt_lib_fs_guard"], __th_10))
+                                                                                )(cons([0, l_ovf], __th_9))
+                                                                        )(cons([7, l_uninit], __th_8))
+                                                                )(cons([5, "e", l_tag], __th_7))
+                                                        )(cons([10, 0, 0], __th_6))
+                                                )(cons([5, "e", l_tag], __th_5))
+                                        )(cons([74, 10, 0, 11], __th_4))
+                                )(cons([27, 11, 11], __th_3))
+                        )(cons([4, 0, 2], __th_2))
+                )(cons([15, 10, "rt_lib_fs_guard"], __th_1))
+        )(s1)
+        return cons(xa_rev_prepend(g2, xa_append_fast(body, reverse(s2))), need1)
+
+# local
+def xa_obj_fs_x64_emit_helpers(u_irs, need, acc):
+    if (u_irs is None):
+        return xa_obj_flatten_irs_rev(reverse(acc), None)
+    else:
+        ir = head(u_irs)
+        lbl = (nth(1, head(ir)) if (pairp(ir) and pairp(head(ir)) and al_equal(head(head(ir)), 0)) else None)
+        if (stringp(lbl) and (lbl in need)):
+            st = xa_obj_fs_x64_strip_fn(ir, need)
+            if (head(st) is None):
+                raise RuntimeError(("--freestanding rejected non-freestanding x86-64 helper " + (lbl + (": " + tail(st)))))
+            else:
+                return xa_obj_fs_x64_emit_helpers(tail(u_irs), need, cons(tail(st), acc))
+        else:
+            return xa_obj_fs_x64_emit_helpers(tail(u_irs), need, acc)
+
+# local
+def xa_obj_fs_x64_tramps_loop(exps, fn_lbl_map, idx, td, need, acc):
+    if (exps is None):
+        return cons(xa_obj_flatten_irs_rev(reverse(acc), None), need)
+    else:
+        d = head(exps)
+        flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
+        r = xa_obj_fs_x64_tramp(d, flbl, idx, fn_lbl_map, td, need)
+        return xa_obj_fs_x64_tramps_loop(tail(exps), fn_lbl_map, idx, td, tail(r), cons(head(r), acc))
+
+# Emit a freestanding zero-GC, zero-libc, `0`-undefined-symbol x86-64-linux ELF64 `.o` object.
+# !caps: (!fs-ro !try)
+def xa_obj_emit_x64_freestanding(lmod1, cmod0, top_fn, exps, exts, cbs, lib_pfx, tgt_desc, fn_lbl_map, u_irs):
+    _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs)
+    idx = xa_be_x64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, {})
+    life_ir = xa_obj_fs_x64_lifecycle(lib_pfx)
+    tr = xa_obj_fs_x64_tramps_loop(exps, fn_lbl_map, idx, tgt_desc, {}, None)
+    help_ir = xa_obj_fs_x64_emit_helpers(u_irs, tail(tr), None)
+    ncode = xa_norm_insts(xa_append_fast(life_ir, xa_append_fast(head(tr), help_ir)))
+    ndata = xa_norm_insts(xa_obj_fs_data_x64())
+    def_m = (
+        lambda __th_1:
+            (lambda __th_2: xa_obj_x64_collect_defs(ndata, __th_2))(xa_obj_x64_collect_defs(ncode, __th_1))
+    )({})
+    ext_syms = xa_obj_fs_x64_ext_refs(ncode, def_m, None)
+    _z = (
+        True
+        if (ext_syms is None)
+        else raise_err(("--freestanding internal error: unresolved external symbols: " + str(ext_syms)))
+    )
+    gdefs = xa_append_fast(xa_obj_life_names_opt(lib_pfx, None), xa_obj_export_c_syms(exps, None))
+    bopts = [
+        cons(sym("lib-p"), True),
+        cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
+        cons(sym("rt-bss-labels"), None),
+        cons(sym("tc-r15"), None),
+        cons(sym("win64"), None),
+        cons(sym("target"), tgt_desc)
+    ]
+    bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, 0, gdefs, None, bopts)
+    return xa_obj_emit_elf_with_dbg(bundle, cmod0, tgt_desc)
+
+# Emit AArch64 freestanding error return sequence for return type `ret-ty` and sentinel `on-err`.
+# local
+def xa_obj_fs_a64_ret_err(ret_ty, on_err, acc):
+    v = (on_err if numberp(on_err) else 0)
+    if al_equal(ret_ty, "void"):
+        return cons([sym("ret")], acc)
+    elif (al_equal(ret_ty, "f64") or al_equal(ret_ty, "f32")):
+        return cons([sym("ret")], cons([sym("fmov-dx"), 0, 0], cons([sym("movz"), 0, 0, 0], acc)))
+    elif ((v >= 0) and (v <= 65535)):
+        return cons([sym("ret")], cons([sym("movz"), 0, v, 0], acc))
+    elif ((v < 0) and (v >= -65536)):
+        return cons([sym("ret")], cons([sym("movn"), 0, al_wrap((-1 - v)), 0], acc))
+    else:
+        return cons([sym("ret")], xa_be_a64_jit_emit_mov64_onto(0, v, acc))
+
+# Emit the 5 AArch64 freestanding lifecycle exports using one linearizable 7-state atomic word (`rt_lib_fs_guard`).
+# local
+def xa_obj_fs_a64_lifecycle(lib_pfx):
+    pfx = (lib_pfx if stringp(lib_pfx) else "")
+    return [
+        [sym("lbl"), (pfx + "alien_abi_version")],
+        [sym("movz"), 0, 1, 0],
+        [sym("ret")],
+        [sym("lbl"), (pfx + "alien_lib_thread_detach")],
+        [sym("movz"), 0, 0, 0],
+        [sym("ret")],
+        [sym("lbl"), (pfx + "alien_last_error")],
+        [sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        [sym("ldar-x"), 10, 9],
+        [sym("cmp-i"), 10, 2],
+        [sym("bcond"), "eq", ".Lfs_a64_le_ovf"],
+        [sym("cmp-i"), 10, 5],
+        [sym("bcond"), "eq", ".Lfs_a64_le_shut"],
+        [sym("cmp-i"), 10, 4],
+        [sym("bcond"), "eq", ".Lfs_a64_le_un"],
+        [sym("cmp-i"), 10, 6],
+        [sym("bcond"), "eq", ".Lfs_a64_le_un"],
+        [sym("movz"), 0, 0, 0],
+        [sym("ret")],
+        [sym("lbl"), ".Lfs_a64_le_ovf"],
+        [sym("adr-lbl"), 0, "rt_fs_msg_ovf"],
+        [sym("ret")],
+        [sym("lbl"), ".Lfs_a64_le_shut"],
+        [sym("adr-lbl"), 0, "rt_fs_msg_shut"],
+        [sym("ret")],
+        [sym("lbl"), ".Lfs_a64_le_un"],
+        [sym("adr-lbl"), 0, "rt_fs_msg_uninit"],
+        [sym("ret")],
+        [sym("lbl"), (pfx + "alien_lib_shutdown")],
+        [sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        [sym("movz"), 10, 3, 0],
+        [sym("stlr-x"), 10, 9],
+        [sym("movz"), 0, 0, 0],
+        [sym("ret")],
+        [sym("lbl"), (pfx + "alien_lib_init")],
+        [sym("adr-lbl"), 9, "rt_lib_fs_guard"],
+        [sym("lbl"), ".Lfs_a64_init_lp"],
+        [sym("ldaxr-x"), 10, 9],
+        [sym("cmp-i"), 10, 1],
+        [sym("bcond"), "eq", ".Lfs_a64_init_go"],
+        [sym("cmp-i"), 10, 4],
+        [sym("bcond"), "eq", ".Lfs_a64_init_go"],
+        [sym("cbz"), 10, ".Lfs_a64_init_ok"],
+        [sym("cmp-i"), 10, 2],
+        [sym("bcond"), "eq", ".Lfs_a64_init_ok"],
+        [sym("movz"), 11, 5, 0],
+        [sym("stlxr-x"), 12, 11, 9],
+        [sym("cbnz"), 12, ".Lfs_a64_init_lp"],
+        [sym("movn"), 0, 0, 0],
+        [sym("ret")],
+        [sym("lbl"), ".Lfs_a64_init_go"],
+        [sym("movz"), 11, 0, 0],
+        [sym("stlxr-x"), 12, 11, 9],
+        [sym("cbnz"), 12, ".Lfs_a64_init_lp"],
+        [sym("lbl"), ".Lfs_a64_init_ok"],
+        [sym("movz"), 0, 0, 0],
+        [sym("ret")]
+    ]
+
+# Positive AArch64 helper MIR audit: opcode allowlist + no `x28` + split code/data target + path/slot-sound frame proof.
+# local
+def xa_obj_fs_a64_inst_ok_p(ins):
+    op = (head(ins) if pairp(ins) else None)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")):
+        return True
+    elif al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("cmn-i")) or al_equal(__xar_case_k, sym("cmp-i12")) or al_equal(__xar_case_k, sym("cmn-i12")) or al_equal(__xar_case_k, sym("tst-bm")) or al_equal(__xar_case_k, sym("tst-bm0")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz-far")) or al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("tbz-far")) or al_equal(__xar_case_k, sym("tbnz-far")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("adrp-ldr-lbl")):
+        return al_bool((not al_equal(nth(1, ins), 28)))
+    elif al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("mov-sp")) or al_equal(__xar_case_k, sym("add-sp")) or al_equal(__xar_case_k, sym("sub-sp")) or al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("cmp-r-asr63")) or al_equal(__xar_case_k, sym("tst-r")) or al_equal(__xar_case_k, sym("cmp-r-lsl")) or al_equal(__xar_case_k, sym("cmp-r-lsr")) or al_equal(__xar_case_k, sym("cmp-r-asr")) or al_equal(__xar_case_k, sym("tst-r-lsl")) or al_equal(__xar_case_k, sym("tst-r-lsr")) or al_equal(__xar_case_k, sym("tst-r-asr")) or al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("adds-i")) or al_equal(__xar_case_k, sym("subs-i")) or al_equal(__xar_case_k, sym("adds-i12")) or al_equal(__xar_case_k, sym("subs-i12")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")) or al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm0")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("str-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("stur-b")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("clz")) or al_equal(__xar_case_k, sym("rbit")) or al_equal(__xar_case_k, sym("rev")) or al_equal(__xar_case_k, sym("rev32")):
+        return (al_bool((not al_equal(nth(1, ins), 28))) and al_bool((not al_equal(nth(2, ins), 28))))
+    elif al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("sub-r")) or al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")) or al_equal(__xar_case_k, sym("add-ext")) or al_equal(__xar_case_k, sym("sub-ext")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsr")) or al_equal(__xar_case_k, sym("sub-r-asr")) or al_equal(__xar_case_k, sym("and-r")) or al_equal(__xar_case_k, sym("bic-r")) or al_equal(__xar_case_k, sym("orr-r")) or al_equal(__xar_case_k, sym("orn-r")) or al_equal(__xar_case_k, sym("eor-r")) or al_equal(__xar_case_k, sym("and-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsr")) or al_equal(__xar_case_k, sym("and-r-asr")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsr")) or al_equal(__xar_case_k, sym("orr-r-asr")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsr")) or al_equal(__xar_case_k, sym("eor-r-asr")) or al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("stp-pre")) or al_equal(__xar_case_k, sym("ldp-post")) or al_equal(__xar_case_k, sym("stp-off")) or al_equal(__xar_case_k, sym("ldp-off")):
+        return (
+            al_bool((not al_equal(nth(1, ins), 28))) and
+            (al_bool((not al_equal(nth(2, ins), 28))) and al_bool((not al_equal(nth(3, ins), 28))))
+        )
+    elif al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")):
+        return (
+            al_bool((not al_equal(nth(1, ins), 28))) and
+            (
+                al_bool((not al_equal(nth(2, ins), 28))) and
+                (al_bool((not al_equal(nth(3, ins), 28))) and al_bool((not al_equal(nth(4, ins), 28))))
+            )
+        )
+    elif al_equal(__xar_case_k, sym("otherwise")):
+        return None
+    else:
+        return None
+
+# local
+def xa_obj_fs_a64_local_defs(xs, m):
+    if (xs is None):
+        return m
+    else:
+        ins = head(xs)
+        return xa_obj_fs_a64_local_defs(tail(xs), (map_put(m, nth(1, ins), True) if (pairp(ins) and al_eq(head(ins), sym("lbl"))) else m))
+
+# local
+def xa_obj_fs_a64_ctl_target(ins):
+    if (not pairp(ins)):
+        return None
+    else:
+        __xar_case_k = head(ins)
+        if al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("bl")):
+            return nth(1, ins)
+        elif al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("bcond-far")) or al_equal(__xar_case_k, sym("cbz")) or al_equal(__xar_case_k, sym("cbnz")) or al_equal(__xar_case_k, sym("cbz-far")) or al_equal(__xar_case_k, sym("cbnz-far")):
+            return nth(2, ins)
+        elif al_equal(__xar_case_k, sym("tbz")) or al_equal(__xar_case_k, sym("tbnz")) or al_equal(__xar_case_k, sym("tbz-far")) or al_equal(__xar_case_k, sym("tbnz-far")):
+            return nth(3, ins)
+        elif al_equal(__xar_case_k, sym("otherwise")):
+            return None
+        else:
+            return None
+
+# local
+def xa_obj_fs_a64_data_target(ins):
+    if (not pairp(ins)):
+        return None
+    else:
+        __xar_case_k = head(ins)
+        if al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("adrp-ldr-lbl")):
+            return nth(2, ins)
+        elif al_equal(__xar_case_k, sym("otherwise")):
+            return None
+        else:
+            return None
+
+# local
+def xa_obj_fs_a64_csave_p(r):
+    return (
+        numberp(r) and
+        (
+            (al_bool((r >= 19)) and al_bool((r <= 27))) or
+            (al_bool(al_num_eq(r, 29)) or al_bool(al_num_eq(r, 30)))
+        )
+    )
+
+# local
+def xa_obj_fs_a64_wr_reg(ins):
+    op = (head(ins) if pairp(ins) else None)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("adrp-ldr-lbl")) or al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("mov-sp")) or al_equal(__xar_case_k, sym("add-sp")) or al_equal(__xar_case_k, sym("sub-sp")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("clz")) or al_equal(__xar_case_k, sym("rbit")) or al_equal(__xar_case_k, sym("rev")) or al_equal(__xar_case_k, sym("rev32")) or al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("adds-i")) or al_equal(__xar_case_k, sym("subs-i")) or al_equal(__xar_case_k, sym("adds-i12")) or al_equal(__xar_case_k, sym("subs-i12")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")) or al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm0")) or al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("sub-r")) or al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")) or al_equal(__xar_case_k, sym("add-ext")) or al_equal(__xar_case_k, sym("sub-ext")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsr")) or al_equal(__xar_case_k, sym("sub-r-asr")) or al_equal(__xar_case_k, sym("and-r")) or al_equal(__xar_case_k, sym("bic-r")) or al_equal(__xar_case_k, sym("orr-r")) or al_equal(__xar_case_k, sym("orn-r")) or al_equal(__xar_case_k, sym("eor-r")) or al_equal(__xar_case_k, sym("and-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsr")) or al_equal(__xar_case_k, sym("and-r-asr")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsr")) or al_equal(__xar_case_k, sym("orr-r-asr")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsr")) or al_equal(__xar_case_k, sym("eor-r-asr")) or al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldar-x")):
+        return nth(1, ins)
+    elif al_equal(__xar_case_k, sym("otherwise")):
+        return -1
+    else:
+        return None
+
+# Split AArch64 helper body into layout-ordered blocks `(lbl . insts)`.
+# local
+def xa_obj_fs_a64_split_blks(xs, cur, insts, acc):
+    if (xs is None):
+        return reverse(cons(cons(cur, reverse(insts)), acc))
+    elif (pairp(head(xs)) and al_eq(head(head(xs)), sym("lbl"))):
+        return xa_obj_fs_a64_split_blks(tail(xs), nth(1, head(xs)), None, cons(cons(cur, reverse(insts)), acc))
+    else:
+        return xa_obj_fs_a64_split_blks(tail(xs), cur, cons(head(xs), insts), acc)
+
+# Parse contiguous AArch64 canonical prologue starting at `(stp-pre 29 30 31 -2) (mov-rr 29 31)` with NO interior labels.
+# Requires every prologue store strictly below saved `x29`/`x30` (`off <= -8`, `stp-off <= -16`) and disjoint from prior slots.
+# local
+def xa_obj_fs_a64_parse_prol_saves(xs, slot_m, s_offs):
+    if (xs is None):
+        return [slot_m, s_offs, None]
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        if ((al_eq(op, sym("sub-i")) or al_eq(op, sym("sub-i12")) or al_eq(op, sym("sub-ext"))) and
+            al_equal(nth(1, ins), 31) and
+            al_equal(nth(2, ins), 31)):
+            return xa_obj_fs_a64_parse_prol_saves(tail(xs), slot_m, s_offs)
+        elif (al_eq(op, sym("stp-off")) and
+            al_equal(nth(3, ins), 29) and
+            numberp(nth(4, ins)) and
+            al_truthy((
+                lambda b0:
+                    (
+                        al_bool((b0 <= -16)) and
+                        (
+                            al_bool((not al_truthy(xa_obj_fs_off_hits_slot_p(b0, s_offs)))) and
+                            al_bool((not al_truthy(xa_obj_fs_off_hits_slot_p(al_wrap((b0 + 8)), s_offs))))
+                        )
+                    )
+            )(al_wrap((nth(4, ins) * 8))))):
+            r1 = nth(1, ins)
+            r2 = nth(2, ins)
+            b0 = al_wrap((nth(4, ins) * 8))
+            b1 = al_wrap((b0 + 8))
+            m1 = (map_put(slot_m, r1, b0) if ((r1 >= 19) and (r1 <= 27)) else slot_m)
+            m2 = (map_put(m1, r2, b1) if ((r2 >= 19) and (r2 <= 27)) else m1)
+            return xa_obj_fs_a64_parse_prol_saves(tail(xs), m2, cons(b1, cons(b0, s_offs)))
+        elif ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
+            al_equal(nth(2, ins), 29) and
+            numberp(nth(3, ins)) and
+            (nth(3, ins) <= -8) and
+            (not al_truthy(xa_obj_fs_off_hits_slot_p(nth(3, ins), s_offs)))):
+            r1 = nth(1, ins)
+            off = nth(3, ins)
+            return xa_obj_fs_a64_parse_prol_saves(tail(xs), (map_put(slot_m, r1, off) if ((r1 >= 19) and (r1 <= 27)) else slot_m), cons(off, s_offs))
+        elif (al_eq(op, sym("movz")) or al_eq(op, sym("movk")) or al_eq(op, sym("nop"))):
+            if al_equal(nth(1, ins), 16):
+                return xa_obj_fs_a64_parse_prol_saves(tail(xs), slot_m, s_offs)
+            else:
+                return [slot_m, s_offs, xs]
+        else:
+            return [slot_m, s_offs, xs]
+
+# local
+def xa_obj_fs_a64_parse_prol(fr):
+    if (pairp(fr) and
+        pairp(tail(fr)) and
+        al_equal(head(fr), [sym("stp-pre"), 29, 30, 31, -2]) and
+        al_equal(nth(1, fr), [sym("mov-rr"), 29, 31])):
+        return xa_obj_fs_a64_parse_prol_saves(tail(tail(fr)), {}, None)
+    else:
+        return None
+
+# Walk backwards from epilogue teardown; first-seen (last-before-ret) restore per reg is its final architectural value.
+# local
+def xa_obj_fs_a64_collect_restores(rev_prev, m):
+    if (rev_prev is None):
+        return m
+    else:
+        ins = head(rev_prev)
+        op = (head(ins) if pairp(ins) else None)
+        if (al_eq(op, sym("ldp-off")) and al_equal(nth(3, ins), 29)):
+            r1 = nth(1, ins)
+            r2 = nth(2, ins)
+            b0 = al_wrap((nth(4, ins) * 8))
+            m1 = (map_put(m, r1, b0) if ((r1 >= 19) and (r1 <= 27) and (not (r1 in m))) else m)
+            m2 = (map_put(m1, r2, al_wrap((b0 + 8))) if ((r2 >= 19) and (r2 <= 27) and (not (r2 in m1))) else m1)
+            return xa_obj_fs_a64_collect_restores(tail(rev_prev), m2)
+        elif ((al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldr-x"))) and
+            al_equal(nth(2, ins), 29) and
+            (nth(1, ins) >= 19) and
+            (nth(1, ins) <= 27)):
+            r = nth(1, ins)
+            return xa_obj_fs_a64_collect_restores(tail(rev_prev), (m if (r in m) else map_put(m, r, nth(3, ins))))
+        else:
+            return m
+
+# 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots, reachable-only emit).
+# local
+def xa_obj_fs_a64_blk_step(xs, st, slot_m, s_offs, code_ok, need, prev, succs):
+    if (xs is None):
+        return [True, st, slot_m, s_offs, succs]
+    else:
+        ins = head(xs)
+        op = (head(ins) if pairp(ins) else None)
+        if (al_eq(st, sym("pre")) and al_equal(ins, [sym("stp-pre"), 29, 30, 31, -2])):
+            pr = xa_obj_fs_a64_parse_prol(xs)
+            if (pr is None):
+                return [None, None, None, None, None]
+            else:
+                return xa_obj_fs_a64_blk_step(nth(2, pr), sym("framed"), nth(0, pr), nth(1, pr), code_ok, need, None, succs)
+        else:
+            ctl = xa_obj_fs_a64_ctl_target(ins)
+            dat = xa_obj_fs_a64_data_target(ins)
+            wr1 = (nth(1, ins) if al_eq(op, sym("ldp-off")) else xa_obj_fs_a64_wr_reg(ins))
+            wr2 = (nth(2, ins) if al_eq(op, sym("ldp-off")) else -1)
+            is_b = al_eq(op, sym("b"))
+            is_bl = al_eq(op, sym("bl"))
+            is_tail = ((stringp(ctl) and al_bool((ctl in need))) if al_truthy(is_b) else None)
+            is_exit = (True if al_eq(op, sym("ret")) else is_tail)
+            is_cond = (
+                al_eq(op, sym("bcond")) or
+                (
+                    al_eq(op, sym("bcond-far")) or
+                    (
+                        al_eq(op, sym("cbz")) or
+                        (
+                            al_eq(op, sym("cbnz")) or
+                            (
+                                al_eq(op, sym("cbz-far")) or
+                                (
+                                    al_eq(op, sym("cbnz-far")) or
+                                    (
+                                        al_eq(op, sym("tbz")) or
+                                        (al_eq(op, sym("tbnz")) or (al_eq(op, sym("tbz-far")) or al_eq(op, sym("tbnz-far"))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            is_stp = al_eq(op, sym("stp-off"))
+            is_str = (
+                al_eq(op, sym("stur-x")) or
+                (
+                    al_eq(op, sym("str-x")) or
+                    (
+                        al_eq(op, sym("stur-w")) or
+                        (al_eq(op, sym("str-w")) or (al_eq(op, sym("stur-b")) or al_eq(op, sym("str-b"))))
+                    )
+                )
+            )
+            bad_store = al_or(
+                (
+                    (
+                        True
+                        if (not al_eq(st, sym("framed")))
+                        else (
+                            True
+                            if (not al_equal(nth(3, ins), 29))
+                            else (
+                                True
+                                if (not numberp(nth(4, ins)))
+                                else (
+                                    True
+                                    if (al_wrap((nth(4, ins) * 8)) > -16)
+                                    else al_or(
+                                        xa_obj_fs_off_hits_slot_p(al_wrap((nth(4, ins) * 8)), s_offs),
+                                        lambda: xa_obj_fs_off_hits_slot_p(al_wrap((al_wrap((nth(4, ins) * 8)) + 8)), s_offs)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    if al_truthy(is_stp)
+                    else None
+                ),
+                lambda: (
+                    (
+                        True
+                        if (not al_eq(st, sym("framed")))
+                        else (
+                            True
+                            if (not al_equal(nth(2, ins), 29))
+                            else (
+                                True
+                                if (not numberp(nth(3, ins)))
+                                else (True if (nth(3, ins) > -8) else xa_obj_fs_off_hits_slot_p(nth(3, ins), s_offs))
+                            )
+                        )
+                    )
+                    if al_truthy(is_str)
+                    else None
+                )
+            )
+            is_epil_ldp = (
+                (
+                    (
+                        (
+                            lambda nx:
+                                (
+                                    lambda nop:
+                                        (
+                                            al_eq(nop, sym("ret")) or
+                                            (al_eq(nop, sym("b")) and (stringp(nth(1, nx)) and al_bool((nth(1, nx) in need))))
+                                        )
+                                )((head(nx) if pairp(nx) else None))
+                        )(head(tail(xs)))
+                        if pairp(tail(xs))
+                        else None
+                    )
+                    if al_equal(ins, [sym("ldp-post"), 29, 30, 31, 2])
+                    else None
+                )
+                if al_eq(st, sym("framed"))
+                else None
+            )
+            epil_ok = (
+                True
+                if ((not al_eq(st, sym("framed"))) or (not al_truthy(is_exit)))
+                else (
+                    (
+                        (
+                            (
+                                xa_obj_fs_slots_match_p(map_keys(slot_m), slot_m, xa_obj_fs_a64_collect_restores(tail(tail(prev)), {}))
+                                if al_equal(nth(1, prev), [sym("mov-rr"), 31, 29])
+                                else None
+                            )
+                            if al_equal(head(prev), [sym("ldp-post"), 29, 30, 31, 2])
+                            else None
+                        )
+                        if pairp(tail(prev))
+                        else None
+                    )
+                    if pairp(prev)
+                    else None
+                )
+            )
+            wr_ok = (
+                (
+                    al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) and
+                    al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2))))
+                )
+                if al_eq(st, sym("pre"))
+                else (
+                    al_bool((not al_equal(wr1, 29))) and
+                    (
+                        al_bool((not al_equal(wr1, 30))) and
+                        (
+                            al_bool((not al_equal(wr2, 29))) and
+                            (
+                                al_bool((not al_equal(wr2, 30))) and
+                                (
+                                    (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr1)))) or al_bool((wr1 in slot_m))) and
+                                    (al_bool((not al_truthy(xa_obj_fs_a64_csave_p(wr2)))) or al_bool((wr2 in slot_m)))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            ok = (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    ((epil_ok if al_truthy(wr_ok) else None) if (not al_truthy(bad_store)) else None)
+                                    if al_truthy((
+                                        True
+                                        if al_eq(st, sym("pre"))
+                                        else (
+                                            (True if (not al_eq(op, sym("ldp-post"))) else is_epil_ldp)
+                                            if (not al_eq(op, sym("stp-pre")))
+                                            else None
+                                        )
+                                    ))
+                                    else None
+                                )
+                                if (al_eq(st, sym("framed")) or
+                                    ((not al_truthy(is_bl)) and
+                                        (not al_eq(op, sym("stp-pre"))) and
+                                        (not al_eq(op, sym("ldp-post")))))
+                                else None
+                            )
+                            if ((dat is None) or (al_eq(op, sym("adr-ldr-x")) and al_equal(dat, "rt_val_t")))
+                            else None
+                        )
+                        if al_truthy((
+                            is_bl
+                            if al_truthy(is_bl)
+                            else (al_bool((ctl is None)) or (al_bool((not stringp(ctl))) or al_bool((ctl in code_ok))))
+                        ))
+                        else None
+                    )
+                    if ((not al_truthy(is_bl)) or (stringp(ctl) and (ctl in need)))
+                    else None
+                )
+                if al_truthy(xa_obj_fs_a64_inst_ok_p(ins))
+                else None
+            )
+            if (not al_truthy(ok)):
+                return [None, None, None, None, None]
+            elif al_truthy(is_exit):
+                return [True, st, slot_m, s_offs, succs]
+            elif (al_truthy(is_b) and (not (ctl is None))):
+                return [True, st, slot_m, s_offs, cons([ctl, st, slot_m, s_offs], succs)]
+            elif (al_truthy(is_cond) and (not (ctl is None))):
+                return xa_obj_fs_a64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), cons([ctl, st, slot_m, s_offs], succs))
+            else:
+                return xa_obj_fs_a64_blk_step(tail(xs), st, slot_m, s_offs, code_ok, need, cons(ins, prev), succs)
+
+# local
+def xa_obj_fs_a64_cfg_audit(wl, bmap, nmap, code_ok, need, seen):
+    if (wl is None):
+        return seen
+    else:
+        it = head(wl)
+        lbl = nth(0, it)
+        st = nth(1, it)
+        sm = nth(2, it)
+        so = nth(3, it)
+        prev = seen.get(lbl)
+        if (not (prev is None)):
+            if (al_eq(nth(0, prev), st) and al_equal(nth(1, prev), sm) and al_equal(nth(2, prev), so)):
+                return xa_obj_fs_a64_cfg_audit(tail(wl), bmap, nmap, code_ok, need, seen)
+            else:
+                return None
+        elif (not (lbl in bmap)):
+            return None
+        else:
+            ins = bmap.get(lbl)
+            r = xa_obj_fs_a64_blk_step(ins, st, sm, so, code_ok, need, None, None)
+            if (head(r) is None):
+                return None
+            else:
+                ft_p = (
+                    lambda rv:
+                        (
+                            True
+                            if (rv is None)
+                            else (
+                                lambda op:
+                                    (al_bool((not al_eq(op, sym("ret")))) and al_bool((not al_eq(op, sym("b")))))
+                            )((head(head(rv)) if pairp(head(rv)) else None))
+                        )
+                )(reverse(ins))
+                nxt = (nmap.get(lbl) if al_truthy(ft_p) else None)
+                wl1 = (tail(wl) if (nxt is None) else cons([nxt, nth(1, r), nth(2, r), nth(3, r)], tail(wl)))
+                return xa_obj_fs_a64_cfg_audit(xa_append_fast(nth(4, r), wl1), bmap, nmap, code_ok, need, map_put(seen, lbl, [st, sm, so]))
+
+# local
+def xa_obj_fs_a64_strip_loop(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(tail(xs)) and
+        pairp(tail(tail(xs))) and
+        al_equal(head(xs), [sym("ldr-x"), 16, 28, 504]) and
+        al_equal(nth(1, xs), [sym("cmp-sp"), 31, 16]) and
+        al_equal(nth(2, xs), [sym("bcond"), "ls", "rt_sb_stack_err"])):
+        return xa_obj_fs_a64_strip_loop(tail(tail(tail(xs))), acc)
+    elif al_equal(head(xs), [sym("str-x"), 31, 28, 224]):
+        return xa_obj_fs_a64_strip_loop(tail(xs), acc)
+    else:
+        return xa_obj_fs_a64_strip_loop(tail(xs), cons(head(xs), acc))
+
+# local
+def xa_obj_fs_a64_strip_fn(ir, need):
+    if ((ir is None) or (not pairp(head(ir))) or (not al_eq(head(head(ir)), sym("lbl")))):
+        return None
+    else:
+        flbl = nth(1, head(ir))
+        body = xa_obj_fs_a64_strip_loop(tail(ir), None)
+        code_ok = xa_obj_fs_a64_local_defs(ir, need)
+        blks = xa_obj_fs_a64_split_blks(body, flbl, None, None)
+        bmap = xa_be_x64_leaf_blk_map(blks, {})
+        nmap = xa_be_x64_leaf_next_map(blks, {})
+        seen = (
+            None
+            if (body is None)
+            else xa_obj_fs_a64_cfg_audit([[flbl, sym("pre"), {}, None]], bmap, nmap, code_ok, need, {})
+        )
+        if (seen is None):
+            return None
+        else:
+            return xa_obj_fs_keep_seen_blks(blks, seen, True, None)
+
+# Emit one AArch64 freestanding export trampoline: single acquire load fast path + linearizable single-word LL/SC CAS slow path.
+# local
+def xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need):
+    c_sym = xa_ffi_exp_c_sym(d)
+    params = xa_ffi_exp_params(d)
+    ret_ty = str(xa_ffi_exp_ret(d))
+    on_err = xa_ffi_exp_on_error(d)
+    clone0 = xa_be_a64_leaf_clone_try(d, flbl, idx)
+    cl_res = (
+        cons(clone0, need)
+        if (not (clone0 is None))
+        else (
+            None
+            if (not al_truthy(xa_obj_fs_call_sig_ok_p(params, ret_ty)))
+            else (
+                lambda req_fx:
+                    (
+                        lambda cl:
+                            (
+                                lambda rc:
+                                    (
+                                        None
+                                        if (cl is None)
+                                        else cons(
+                                            xa_append_fast(
+                                                [[sym("stp-pre"), 29, 30, 31, -2], [sym("bl"), flbl], [sym("ldp-post"), 29, 30, 31, 2]],
+                                                rc
+                                            ),
+                                            xa_obj_fs_merge_keys(map_keys(cl), need)
+                                        )
+                                    )
+                            )(([[sym("sbfm"), 0, 0, 3, 63], [sym("ret")]] if (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) else ([[sym("cmp-i"), 0, 7], [sym("cset"), 0, "ne"], [sym("ret")]] if al_equal(ret_ty, "bool") else [[sym("ret")]])))
+                    )(xa_obj_fs_air_closure([cons(flbl, req_fx)], idx, fn_lbl_map, {}))
+            )((al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")))
+        )
+    )
+    if (cl_res is None):
+        raise RuntimeError(("--freestanding requires zero-GC pure-scalar exports (failed on " + c_sym + ")"))
+    else:
+        body = head(cl_res)
+        need1 = tail(cl_res)
+        l_slow = (".Lfs_a64_slow_" + c_sym)
+        l_cas = (".Lfs_a64_cas_" + c_sym)
+        l_tag = (".Lfs_a64_tag_" + c_sym)
+        l_ovf = (".Lfs_a64_ovf_" + c_sym)
+        l_ocas = (".Lfs_a64_ocas_" + c_sym)
+        l_uninit = (".Lfs_a64_un_" + c_sym)
+        l_sh = (".Lfs_a64_sh_" + c_sym)
+        l_shw = (".Lfs_a64_shw_" + c_sym)
+        l_retu = (".Lfs_a64_ru_" + c_sym)
+        g0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (lambda __th_3: cons([sym("cbnz"), 9, l_slow], __th_3))(cons([sym("ldar-x"), 9, 9], __th_2))
+                )(cons([sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_1))
+        )([[sym("lbl"), c_sym]])
+        g1 = xa_be_a64_leaf_check_args(params, 0, l_slow, g0)
+        g2 = xa_be_a64_leaf_tag_args(params, 0, cons([sym("lbl"), l_tag], g1))
+        s0 = xa_be_a64_leaf_check_args(params, 0, l_ovf, [[sym("lbl"), l_slow]])
+        s1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        (
+                                            lambda __th_5:
+                                                (
+                                                    lambda __th_6:
+                                                        (
+                                                            lambda __th_7:
+                                                                (
+                                                                    lambda __th_8:
+                                                                        (
+                                                                            lambda __th_9:
+                                                                                (
+                                                                                    lambda __th_10:
+                                                                                        (
+                                                                                            lambda __th_11:
+                                                                                                (
+                                                                                                    lambda __th_12:
+                                                                                                        (
+                                                                                                            lambda __th_13:
+                                                                                                                (
+                                                                                                                    lambda __th_14:
+                                                                                                                        (
+                                                                                                                            lambda __th_15:
+                                                                                                                                (
+                                                                                                                                    lambda __th_16:
+                                                                                                                                        (
+                                                                                                                                            lambda __th_17:
+                                                                                                                                                (
+                                                                                                                                                    lambda __th_18:
+                                                                                                                                                        (
+                                                                                                                                                            lambda __th_19:
+                                                                                                                                                                (
+                                                                                                                                                                    lambda __th_20:
+                                                                                                                                                                        (
+                                                                                                                                                                            lambda __th_21:
+                                                                                                                                                                                (
+                                                                                                                                                                                    lambda __th_22:
+                                                                                                                                                                                        (
+                                                                                                                                                                                            lambda __th_23:
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    lambda __th_24:
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            lambda __th_25:
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    lambda __th_26:
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            lambda __th_27:
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    lambda __th_28:
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            lambda __th_29:
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    lambda __th_30:
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            lambda __th_31:
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    lambda __th_32:
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            lambda __th_33:
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    lambda __th_34:
+                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                            lambda __th_35:
+                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                    lambda __th_36:
+                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                            lambda __th_37:
+                                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                                    lambda __th_38:
+                                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                                            lambda __th_39:
+                                                                                                                                                                                                                                                                                                                                xa_obj_fs_a64_ret_err(ret_ty, on_err, __th_39)
+                                                                                                                                                                                                                                                                                                                        )(cons([sym("lbl"), l_retu], __th_38))
+                                                                                                                                                                                                                                                                                                                )(cons([sym("cbnz"), 12, l_slow], __th_37))
+                                                                                                                                                                                                                                                                                                        )(cons([sym("stlxr-x"), 12, 11, 9], __th_36))
+                                                                                                                                                                                                                                                                                                )(cons([sym("movz"), 11, 6, 0], __th_35))
+                                                                                                                                                                                                                                                                                        )(cons([sym("lbl"), l_shw], __th_34))
+                                                                                                                                                                                                                                                                                )(cons([sym("bcond"), "ne", l_retu], __th_33))
+                                                                                                                                                                                                                                                                        )(cons([sym("cmp-i"), 10, 5], __th_32))
+                                                                                                                                                                                                                                                                )(cons([sym("bcond"), "eq", l_shw], __th_31))
+                                                                                                                                                                                                                                                        )(cons([sym("cmp-i"), 10, 3], __th_30))
+                                                                                                                                                                                                                                                )(cons([sym("lbl"), l_sh], __th_29))
+                                                                                                                                                                                                                                        )(cons([sym("b"), l_retu], __th_28))
+                                                                                                                                                                                                                                )(cons([sym("cbnz"), 12, l_slow], __th_27))
+                                                                                                                                                                                                                        )(cons([sym("stlxr-x"), 12, 11, 9], __th_26))
+                                                                                                                                                                                                                )(cons([sym("movz"), 11, 4, 0], __th_25))
+                                                                                                                                                                                                        )(cons([sym("bcond"), "ne", l_sh], __th_24))
+                                                                                                                                                                                                )(cons([sym("cmp-i"), 10, 1], __th_23))
+                                                                                                                                                                                        )(cons([sym("lbl"), l_uninit], __th_22))
+                                                                                                                                                                                )(cons([sym("b"), l_retu], __th_21))
+                                                                                                                                                                        )(cons([sym("cbnz"), 12, l_ocas], __th_20))
+                                                                                                                                                                )(cons([sym("stlxr-x"), 12, 11, 9], __th_19))
+                                                                                                                                                        )(cons([sym("movz"), 11, 2, 0], __th_18))
+                                                                                                                                                )(cons([sym("cbnz"), 10, l_uninit], __th_17))
+                                                                                                                                        )(cons([sym("bcond"), "eq", l_retu], __th_16))
+                                                                                                                                )(cons([sym("cmp-i"), 10, 2], __th_15))
+                                                                                                                        )(cons([sym("ldaxr-x"), 10, 9], __th_14))
+                                                                                                                )(cons([sym("lbl"), l_ocas], __th_13))
+                                                                                                        )(cons([sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_12))
+                                                                                                )(cons([sym("lbl"), l_ovf], __th_11))
+                                                                                        )(cons([sym("b"), l_tag], __th_10))
+                                                                                )(cons([sym("cbnz"), 12, l_cas], __th_9))
+                                                                        )(cons([sym("stlxr-x"), 12, 11, 9], __th_8))
+                                                                )(cons([sym("movz"), 11, 0, 0], __th_7))
+                                                        )(cons([sym("bcond"), "ne", l_uninit], __th_6))
+                                                )(cons([sym("cmp-i"), 10, 2], __th_5))
+                                        )(cons([sym("cbz"), 10, l_tag], __th_4))
+                                )(cons([sym("ldaxr-x"), 10, 9], __th_3))
+                        )(cons([sym("lbl"), l_cas], __th_2))
+                )(cons([sym("adr-lbl"), 9, "rt_lib_fs_guard"], __th_1))
+        )(s0)
+        return cons(xa_rev_prepend(g2, xa_append_fast(body, reverse(s1))), need1)
+
+# local
+def xa_obj_fs_a64_emit_helpers(u_irs, need, acc):
+    if (u_irs is None):
+        return xa_obj_flatten_irs_rev(reverse(acc), None)
+    else:
+        ir = head(u_irs)
+        lbl = (
+            nth(1, head(ir))
+            if (pairp(ir) and pairp(head(ir)) and al_eq(head(head(ir)), sym("lbl")))
+            else None
+        )
+        if (stringp(lbl) and (lbl in need)):
+            st = xa_obj_fs_a64_strip_fn(ir, need)
+            if (st is None):
+                raise RuntimeError(("--freestanding rejected non-freestanding AArch64 helper " + lbl))
+            else:
+                return xa_obj_fs_a64_emit_helpers(tail(u_irs), need, cons(st, acc))
+        else:
+            return xa_obj_fs_a64_emit_helpers(tail(u_irs), need, acc)
+
+# local
+def xa_obj_fs_a64_tramps_loop(exps, fn_lbl_map, idx, need, acc):
+    if (exps is None):
+        return cons(xa_obj_flatten_irs_rev(reverse(acc), None), need)
+    else:
+        d = head(exps)
+        flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
+        r = xa_obj_fs_a64_tramp(d, flbl, idx, fn_lbl_map, need)
+        return xa_obj_fs_a64_tramps_loop(tail(exps), fn_lbl_map, idx, tail(r), cons(head(r), acc))
+
+# Build freestanding zero-GC, zero-libc, `0`-undefined-symbol AArch64 IR payload for `xa-obj-a64-build-bundle`.
+def xa_obj_build_a64_freestanding_ir(lmod1, cmod0, top_fn, exps, exts, cbs, lib_pfx, fn_lbl_map, u_irs):
+    _v = xa_obj_fs_validate(lmod1, cmod0, top_fn, exps, exts, cbs)
+    idx = xa_be_a64_leaf_index(xa_air_mod_funcs(lmod1), u_irs, {})
+    tr = xa_obj_fs_a64_tramps_loop(exps, fn_lbl_map, idx, {}, None)
+    help_ir = xa_obj_fs_a64_emit_helpers(u_irs, tail(tr), None)
+    code_all = xa_append_fast(xa_obj_fs_a64_lifecycle(lib_pfx), xa_append_fast(head(tr), help_ir))
+    data_all = xa_be_a64_x86data_to_a64_loop(xa_obj_fs_data_x64(), None)
+    gdefs = xa_append_fast(xa_obj_life_names_opt(lib_pfx, None), xa_obj_export_c_syms(exps, None))
+    return [code_all, data_all, 0, gdefs, None, xa_cmod_xcmdbg(cmod0)]
 

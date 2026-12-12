@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 268 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1444,18 +1444,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 [[nodiscard]] AlVal xa_air_pwf_ro_fns(auto fns, auto acc) {
-  if (al_is_null(fns)) {
-    return acc;
-  } else {
-    const auto fn = al_head(fns);
-    const auto blks = xa_air_fn_blocks(fn);
-    const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
-    return xa_air_pwf_ro_fns(
-      al_tail(fns),
-      al_if(((nb > int64_t{0}) && al_truthy(xa_air_pwf_ro_blks_p(blks, int64_t{0}, nb))), [&]() { return al_put(acc, xa_air_fn_name(fn), true); }, [&]() { return acc; })
-    );
-  }
+  (void)(acc);
+  return xa_air_pwf_ro_fns_gfp(fns);
 }
 
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
@@ -2463,10 +2455,43 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
+/// AIR-L `"cold"` queries in `loop_slp` untouched).
+[[nodiscard]] AlVal xa_air_pwf_mark_cold(auto blk) {
+  const auto at = xa_air_blk_attrs(blk);
+  if (al_truthy(xa_air_v_has_attr_p(at, "pwf-cold"))) {
+    return blk;
+  } else {
+    return xa_air_mk_blk(
+      xa_air_blk_id(blk),
+      xa_air_blk_name(blk),
+      xa_air_blk_params(blk),
+      xa_air_blk_insts(blk),
+      xa_air_blk_term(blk),
+      al_cons("pwf-cold", at)
+    );
+  }
+}
+
+/// Mark every block id in `bs` (a flagged site's private probe/guard chain) as `"pwf-cold"` in `hmap`.
+[[nodiscard]] AlVal xa_air_pwf_cold_ids(auto bs, auto bv, auto hmap) {
+  if (al_is_null(bs)) {
+    return hmap;
+  } else {
+    const auto id = al_head(bs);
+    const auto cur = al_get(hmap, id);
+    return xa_air_pwf_cold_ids(
+      al_tail(bs),
+      bv,
+      al_put(hmap, id, xa_air_pwf_mark_cold(al_if(al_is_null(cur), [&]() { return al_vec_ref(bv, id); }, [&]() { return cur; })))
+    );
+  }
+}
+
 /// Apply one decision to its check block H (read from the rewritten blocks `bv`): H's checks become
 /// `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
-/// index `nid`) holding H's sandbox check and original terminator, or a plain `jump P` for a proof t. Returns
-/// `(fl new-h h2-or-nil)`.
+/// index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
+/// check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
 [[nodiscard]] AlVal xa_air_pwf_rw_site(auto dec, auto bv, auto uses, auto fl, auto nid) {
   const auto s = al_head(dec);
   const auto h = al_nth(int64_t{0}, s);
@@ -2529,25 +2554,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         xa_air_pwf_take(insts, al_fx_sub(n, k), n, nullptr, nullptr),
         term,
-        nullptr
+        al_list("pwf-cold")
       )
     );
   }
 }
 
-/// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index to its new block and `extra`
-/// the new H2 blocks (reverse order, indices from `nid`).
+/// Apply every decision: `(fl hmap extra)` with `hmap` mapping each check block index (and flagged sites' private
+/// probe/guard blocks, marked `"pwf-cold"`) to its new block and `extra` the new H2 blocks (reverse order, indices from `nid`).
 [[nodiscard]] AlVal xa_air_pwf_rw_sites(auto decs, auto bv, auto uses, auto fl, auto hmap, auto extra, auto nid) {
   if (al_is_null(decs)) {
     return al_list(fl, hmap, extra);
   } else {
-    const auto r = xa_air_pwf_rw_site(al_head(decs), bv, uses, fl, nid);
+    const auto dec = al_head(decs);
+    const auto s = al_head(dec);
+    const auto r = xa_air_pwf_rw_site(dec, bv, uses, fl, nid);
+    const auto hm1 = al_put(hmap, al_nth(int64_t{0}, s), al_nth(int64_t{1}, r));
+    const auto hm2 = al_if(al_is_null(al_nth(int64_t{2}, r)), [&]() { return hm1; }, [&]() { return xa_air_pwf_cold_ids(al_cons(al_nth(int64_t{1}, s), al_nth(int64_t{6}, s)), bv, hm1); });
     return xa_air_pwf_rw_sites(
       al_tail(decs),
       bv,
       uses,
       al_nth(int64_t{0}, r),
-      al_put(hmap, al_nth(int64_t{0}, al_head(al_head(decs))), al_nth(int64_t{1}, r)),
+      hm2,
       al_if(al_is_null(al_nth(int64_t{2}, r)), [&]() { return extra; }, [&]() { return al_cons(al_nth(int64_t{2}, r), extra); }),
       al_if(al_is_null(al_nth(int64_t{2}, r)), [&]() { return nid; }, [&]() { return al_fx_add(nid, int64_t{1}); })
     );
@@ -2686,27 +2715,38 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
-/// the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
+/// Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
+/// run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
 [[nodiscard]] AlVal xa_air_pwf_run(auto fn, auto blocks, auto nb, auto ro_fns) {
-  const auto blkidx = xa_air_fn_blkidx(fn);
-  const auto cfg = xa_air_pwf_cfg(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
+  const auto blkidx0 = xa_air_fn_blkidx(fn);
+  const auto cfg0 = xa_air_pwf_cfg(blocks, int64_t{0}, nb, blkidx0, AlMap{}, AlMap{});
+  const auto preds0 = al_head(cfg0);
+  const auto defs0 = xa_air_pwf_defs(blocks, int64_t{0}, nb, nullptr, int64_t{0}, AlMap{});
+  const auto uses0 = xa_air_pwf_uses(blocks, int64_t{0}, nb, AlMap{});
+  const auto sites0 = xa_air_pwf_sites(blocks, int64_t{0}, nb, preds0, defs0, uses0, blkidx0, nullptr);
+  const auto fn_c = al_if((xa_list_len(sites0) >= int64_t{3}), [&]() { return xa_air_pwf_fuse_chains(fn, blocks, nb, blkidx0, preds0, al_tail(cfg0), uses0, sites0); }, [&]() { return fn; });
+  const auto fused = (!(al_eq(fn_c, fn)));
+  const auto fn_2 = fn_c;
+  const auto blocks_2 = al_if(al_truthy(fused), [&]() { return xa_air_fn_blocks(fn_2); }, [&]() { return blocks; });
+  const auto nb_2 = al_if(al_truthy(fused), [&]() { return al_len(blocks_2); }, [&]() { return nb; });
+  const auto blkidx = al_if(al_truthy(fused), [&]() { return xa_air_fn_blkidx(fn_2); }, [&]() { return blkidx0; });
+  const auto cfg = al_if(al_truthy(fused), [&]() { return xa_air_pwf_cfg(blocks_2, int64_t{0}, nb_2, blkidx, AlMap{}, AlMap{}); }, [&]() { return cfg0; });
   const auto preds = al_head(cfg);
-  const auto defs = xa_air_pwf_defs(blocks, int64_t{0}, nb, nullptr, int64_t{0}, AlMap{});
-  const auto uses = xa_air_pwf_uses(blocks, int64_t{0}, nb, AlMap{});
-  const auto sites = xa_air_pwf_sites(blocks, int64_t{0}, nb, preds, defs, uses, blkidx, nullptr);
-  const auto rr = al_if(al_is_null(sites), [&]() { return nullptr; }, [&]() { return xa_air_opt_blks_rpo(blocks, blkidx); });
+  const auto defs = al_if(al_truthy(fused), [&]() { return xa_air_pwf_defs(blocks_2, int64_t{0}, nb_2, nullptr, int64_t{0}, AlMap{}); }, [&]() { return defs0; });
+  const auto uses = al_if(al_truthy(fused), [&]() { return xa_air_pwf_uses(blocks_2, int64_t{0}, nb_2, AlMap{}); }, [&]() { return uses0; });
+  const auto sites = al_if(al_truthy(fused), [&]() { return xa_air_pwf_sites(blocks_2, int64_t{0}, nb_2, preds, defs, uses, blkidx, nullptr); }, [&]() { return sites0; });
+  const auto rr = al_if(al_is_null(sites), [&]() { return nullptr; }, [&]() { return xa_air_opt_blks_rpo(blocks_2, blkidx); });
   const auto wr = [&]() -> AlVal {
     if (al_is_null(sites)) {
       return nullptr;
     } else {
       return xa_air_pwf_walks(
         rr,
-        blocks,
+        blocks_2,
         preds,
         al_tail(cfg),
         xa_air_pwf_wsite(sites, AlMap{}),
-        al_list(int64_t{0}, nullptr, xa_air_fn_valtbl(fn), blkidx, AlMap{}),
+        al_list(int64_t{0}, nullptr, xa_air_fn_valtbl(fn_2), blkidx, AlMap{}),
         sites,
         ro_fns
       );
@@ -2714,7 +2754,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }();
   const auto decs = al_if(al_is_null(wr), [&]() { return nullptr; }, [&]() { return xa_air_pwf_decide(sites, al_nth(int64_t{0}, wr), nullptr); });
   if (al_is_null(decs)) {
-    return fn;
+    return fn_2;
   } else {
     const auto fl = al_nth(int64_t{1}, wr);
     const auto fm = xa_air_pwf_flag_map(al_nth(int64_t{1}, fl), AlMap{});
@@ -2726,22 +2766,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
     const auto bv = xa_air_list_to_vec(
       xa_air_pwf_rw_blocks(
-        blocks,
+        blocks_2,
         int64_t{0},
-        nb,
+        nb_2,
         blkidx,
         xa_air_pwf_bflags(recs, need, AlMap{}),
         al_nth(int64_t{2}, wr),
         nullptr
       )
     );
-    const auto sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, AlMap{}, nullptr, nb);
+    const auto sr = xa_air_pwf_rw_sites(decs, bv, uses, fl, AlMap{}, nullptr, nb_2);
     const auto fn1 = xa_air_opt_rebuild_fn(
-      fn,
+      fn_2,
       xa_air_pwf_assemble(
         bv,
         int64_t{0},
-        nb,
+        nb_2,
         al_nth(int64_t{1}, sr),
         al_nth(int64_t{2}, sr),
         nullptr

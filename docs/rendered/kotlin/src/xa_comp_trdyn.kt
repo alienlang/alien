@@ -2560,8 +2560,8 @@ fun xaTrdynCtyName(t0: Any?): Any? {
     }
 }
 
-// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, two-sided joins
-// `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
+// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
 fun xaTrdynCtyFind(stk: Any?, n: Any?): Any? {
     when {
         (stk == null || n > 256L) -> {
@@ -2571,7 +2571,7 @@ fun xaTrdynCtyFind(stk: Any?, n: Any?): Any? {
             return xaTrdynCtyName(stk.first)
         }
         (pairp(stk.first) &&
-            stk.first.first == "or" &&
+            xaStrIn(stk.first.first, "or", "ja") != null &&
             pairp(stk.first.second) &&
             pairp(nth(1L, stk.first))) -> {
             return xaTrdynCtyFind(xaAppendFast(nth(1L, stk.first), stk.second), n + 1L)
@@ -2602,7 +2602,9 @@ fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
     when {
         xaStrIn(
             hn, "at", "vec-ref", "elt", "nth", "len", "vec-len", "length", "equal",
-            "eq", "=", "hash", "vec->list", "vec-slice", "slice", "sub", "car", "cdr",
+            "eq", "=", "hash", "vec->list", "vec-slice", "vec-sub", "vec-append",
+            "vec-take", "vec-drop", "vec-tail", "vec-copy", "vec-concat", "pvec-ref",
+            "pvec-get", "pvec-get-or", "pvec-len", "slice", "sub", "car", "cdr",
             "first", "rest", "reverse", "string-length", "aref"
         ) != null -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1000L)
@@ -2612,6 +2614,26 @@ fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
             "map-has", "del", "map-del", "vec-set", "vec-get-or"
         ) != null -> {
             return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 2L)
+        }
+        xaStrIn(hn, "vec-push", "pvec-push", "pvec-set") != null -> {
+            return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0L, 1L)
+        }
+        hn == "pmap-vec" -> {
+            if (pairp(argVals) && pairp(argVals.second)) {
+                return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(1L, argVals), dyn.first), state)
+            } else {
+                return true
+            }
+        }
+        hn == "pfold" -> {
+            if (pairp(argVals) &&
+                pairp(argVals.second) &&
+                pairp(argVals.second.second) &&
+                pairp(argVals.second.second.second)) {
+                return xaTrdynOpaqueChk(hn, xaGtypDerefRaw(nth(3L, argVals), dyn.first), state)
+            } else {
+                return true
+            }
         }
         hn == "map" -> {
             return xaTrdynOpaqueKeys(hn, argVals, state, dyn)
@@ -2629,7 +2651,7 @@ fun xaTrdynOpaqueArgs(hn: Any?, vals: Any?, state: Any?, dyn: Any?, i: Any?, lim
             return true
         }
         else -> {
-            val _c = xaTrdynOpaqueChk(hn, xaGtypDeref(vals.first, dyn.first), state)
+            val _c = xaTrdynOpaqueChk(hn, xaGtypDerefRaw(vals.first, dyn.first), state)
             return xaTrdynOpaqueArgs(hn, vals.second, state, dyn, i + 1L, lim)
         }
     }
@@ -2642,7 +2664,7 @@ fun xaTrdynOpaqueKeys(hn: Any?, vals: Any?, state: Any?, dyn: Any?): Any? {
             return true
         }
         else -> {
-            val _c = xaTrdynOpaqueChk(hn, xaGtypDeref(vals.first, dyn.first), state)
+            val _c = xaTrdynOpaqueChk(hn, xaGtypDerefRaw(vals.first, dyn.first), state)
             return xaTrdynOpaqueKeys(hn, if (pairp(vals.second)) vals.second.second else null, state, dyn)
         }
     }

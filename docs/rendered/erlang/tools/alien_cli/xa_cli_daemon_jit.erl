@@ -987,7 +987,10 @@ xac_unsupported_xao_flags_err(Opts, Mode) ->
                                     true -> (Mode ++ " does not support --sdk-version");
                                     false -> case (not al_null(maps:get("lib-prefix", Opts, nil))) of
                                         true -> (Mode ++ " does not support --lib-prefix");
-                                        false -> nil
+                                        false -> case al_truthy(maps:get("freestanding", Opts, nil)) of
+                                            true -> (Mode ++ " does not support --freestanding");
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end

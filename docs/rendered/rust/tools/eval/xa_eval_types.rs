@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2789,13 +2789,58 @@ pub fn xae_field_texpr_p(texpr: Val, tpset: Val, smap: Val) -> Val {
     }
 }
 
-/// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list.
-pub fn xae_defstruct_raw_fields(r2: Val, tpset: Val, smap: Val) -> Val {
-    if r2.is_none() {
+/// Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+/// excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+pub fn xae_promotable_builtin_p(sp: Val) -> bool {
+    if al_truthy(&(xae_atomic_type_sym_p(sp))) {
+        {
+            let s = string_downcase(sp.to_string());
+            ((!(s == "t")) && ((!(s == "nil")) && (!(s == "_"))))
+        }
+    } else {
         None
-    } else if al_truthy(&(xae_t21a_carrier_r2_p(r2))) {
-        xae_t21a_unwrap_carrier_r2(r2)
-    } else if (tail(r2).is_none() && (head(r2).is_none() || pairp(head(r2)))) {
+    }
+}
+
+/// Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type (struct, data, newtype, or
+/// type alias), an in-scope value generic type parameter, or a nullary builtin value type to `(<low> <Type>)`,
+/// preserving any improper tail verbatim so malformed field lists stay rejected by `xae-validate-fields`.
+pub fn xae_rewrite_fields_type_promote(fields: Val, smap: Val, tpset: Val, acc: Val) -> Val {
+    if fields.is_none() {
+        reverse(acc)
+    } else if (!pairp(fields)) {
+        xae_rev_onto(acc, fields)
+    } else {
+        let sp = head(fields);
+        let bare = (symbolp(sp) && ((!sp.is_none()) && (!(al_eq(sp, true)))));
+        if bare.is_none() {
+            xae_rewrite_fields_type_promote(tail(fields), smap, tpset, cons(sp, acc))
+        } else {
+            let fnm = string_downcase(sp.to_string());
+            let ar = xae_lookup_tdecl_arity(fnm, smap);
+            let prom = (if (!ar.is_none()) { (ar == 0) } else { (if (tpset.contains_key(fnm) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xae_promotable_builtin_p(sp) }) });
+            xae_rewrite_fields_type_promote(tail(fields), smap, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
+        }
+    }
+}
+
+/// Auto-promotes bare-symbol field specs across every ADT variant list in `vs`, preserving improper tails.
+pub fn xae_promote_data_variants(vs: Val, smap: Val, tpset: Val, acc: Val) -> Val {
+    if vs.is_none() {
+        reverse(acc)
+    } else if (!pairp(vs)) {
+        xae_rev_onto(acc, vs)
+    } else if pairp(head(vs)) {
+        xae_promote_data_variants(tail(vs), smap, tpset, cons(cons(head(head(vs)), xae_rewrite_fields_type_promote(tail(head(vs)), smap, tpset, None)), acc))
+    } else {
+        xae_promote_data_variants(tail(vs), smap, tpset, cons(head(vs), acc))
+    }
+}
+
+/// Normalizes both (struct S (f1 f2)) and (struct S f1 f2) field-list syntaxes into a uniform field list,
+/// auto-promoting bare 0-arity declared/builtin/type-param field specs to typed `(name Type)` pairs.
+pub fn xae_defstruct_raw_fields(r2: Val, tpset: Val, smap: Val) -> Val {
+    let raw = (if r2.is_none() { None } else { (if al_truthy(&(xae_t21a_carrier_r2_p(r2))) { xae_t21a_unwrap_carrier_r2(r2) } else { (if (tail(r2).is_none() && (head(r2).is_none() || pairp(head(r2)))) { {
         let f0 = head(r2);
         if f0.is_none() {
             None
@@ -2807,9 +2852,8 @@ pub fn xae_defstruct_raw_fields(r2: Val, tpset: Val, smap: Val) -> Val {
         } else {
             f0
         }
-    } else {
-        r2
-    }
+    } } else { r2 }) }) });
+    xae_rewrite_fields_type_promote(raw, smap, tpset, None)
 }
 
 /// Extracts normalized runtime type descriptors for each declared struct or ADT variant field.
@@ -3475,8 +3519,10 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
             let tpredsym = string_to_symbol(concat(tlow, "-p"));
             let _rtp = xae_chk_reserved_name(tpredsym);
             let smap0 = xae_smap_add_all_tparams(map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", tlow)), ntparams), string_to_symbol(concat("__typ_params:", tlow)), al_at(hinfo, 2)), al_at(hinfo, 2));
+            let tpset = xae_tparam_set(al_at(hinfo, 2), HashMap::new());
             let _vchk = xae_data_precheck_loop(tlow, tail(args), 0);
-            let vspecs = xae_data_validate_loop(tlow, tail(args), 0, smap0, HashMap::new(), None, xae_tparam_set(al_at(hinfo, 2), HashMap::new()));
+            let pvars = xae_promote_data_variants(tail(args), smap0, tpset, None);
+            let vspecs = xae_data_validate_loop(tlow, pvars, 0, smap0, HashMap::new(), None, tpset);
             let smapd = map_put(map_put(smap0, bkey, tlow), string_to_symbol(concat("__dtype:", tlow)), cons(base_tag, xae_proper_list_len_loop(vspecs, 0)));
             let g1 = xae_genv_with_structs(
                 genv,
@@ -3484,10 +3530,10 @@ pub fn xae_eval_data(args: Val, genv: Val) -> Val {
                     smapd
                 } else {
                     xae_evar_register(
-                        map_put(smapd, string_to_symbol(concat("__gslots:", tlow)), vec![sym("data"), xae_gslot_variants(tail(args), al_at(hinfo, 2), None)]),
+                        map_put(smapd, string_to_symbol(concat("__gslots:", tlow)), vec![sym("data"), xae_gslot_variants(pvars, al_at(hinfo, 2), None)]),
                         tlow,
                         al_at(hinfo, 2),
-                        xae_variant_field_types(tail(args), None)
+                        xae_variant_field_types(pvars, None)
                     )
                 }
             );
@@ -3782,7 +3828,11 @@ fn xae_t15_reg_data_vs(vs: Val, dn: String, tps: Val, smap: Val) -> Val {
         } else {
             {
                 let vn = string_downcase(vsym.to_string());
-                let ftys = (if pairp(v) { xae_t15_data_vftys(tail(v), None) } else { None });
+                let ftys = if pairp(v) {
+                    xae_t15_data_vftys(xae_rewrite_fields_type_promote(tail(v), smap, xae_tparam_set(tps, HashMap::new()), None), None)
+                } else {
+                    None
+                };
                 if tps.is_none() {
                     map_put(map_put(smap, string_to_symbol(concat("__t15_ctor:", vn)), string_to_symbol(dn)), string_to_symbol(concat("__t15_vftys:", vn)), ftys)
                 } else {

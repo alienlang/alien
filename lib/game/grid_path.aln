@@ -9,6 +9,7 @@
 
   (def- grid-valid? ((w i64) (h i64) (cells u8-vec)) -> bool
     (and (fx> w 0) (fx> h 0)
+         (fx<= w 4096) (fx<= h 4096)
          (fx<= (fx* w h) 4096)
          (fx>= (len cells) (fx* w h))))
 

@@ -120,7 +120,28 @@
     "      (= (w val) (l.fix.word iv) (attr tag0 nil) (attr tag0 t)) (= (idx i64) (l.val.bits w))\n"
     "      (= (v i64) (l.loadx (type i64) base idx (i 1) (i 0)))\n"
     "      (= (acc2 i64) (l.add acc v)) (= (iv2 i64) (l.add iv (i 8))) (jump (hdr iv2 acc2)))\n"
-    "    (block done () (ret acc))))\n"))
+    "    (block done () (ret acc)))\n"
+    "  (func f64x2_cond_mismatch ((xs val ((kind f64-vec))) (ys val ((kind f64-vec))) (j val (fix)) (n val (fix)) (xi f64) (yi f64) (thr f64) (flag b1)) -> (val)\n"
+    "    (attrs (effects read div))\n"
+    "    (block entry ((xs val ((kind f64-vec))) (ys val ((kind f64-vec))) (j val (fix)) (n val (fix)) (xi f64) (yi f64) (thr f64) (flag b1))\n"
+    "      (jump b0 j))\n"
+    "    (block b0 ((iv val (fix)))\n"
+    "      (attrs loop-header)\n"
+    "      (= (ivb i64) (l.val.bits iv)) (= (nb i64) (l.val.bits n)) (= (c0 b1) (l.lt ivb nb))\n"
+    "      (br c0 b1 b_exit))\n"
+    "    (block b1 ()\n"
+    "      (= (x0 f64) (l.loadx (type f64) xs ivb (i 1) (i 0))) (= (dx f64) (l.fsub x0 xi))\n"
+    "      (= (y0 f64) (l.loadx (type f64) ys ivb (i 1) (i 0))) (= (dy f64) (l.fsub y0 yi))\n"
+    "      (= (dx2 f64) (l.fmul dx dx)) (= (dy2 f64) (l.fmul dy dy))\n"
+    "      (= (d2 f64) (l.fadd dx2 dy2)) (= (c1 b1) (l.fcmp (sym olt) d2 thr))\n"
+    "      (br flag b_hit b2))\n"
+    "    (block b2 ()\n"
+    "      (= (nxt i64) (l.add ivb (i 8))) (= (nxtv val) (l.fix.word nxt) (attr tag0 t))\n"
+    "      (jump b0 nxtv))\n"
+    "    (block b_hit () (br c1 b_ret1 b_ret2))\n"
+    "    (block b_ret1 () (= (r1 val) (h.const (i 100))) (ret r1))\n"
+    "    (block b_ret2 () (= (r2 val) (h.const (i 200))) (ret r2))\n"
+    "    (block b_exit () (ret n))))\n"))
 
 ;; JS runner checking all raw-AIR soundness traps and in-bounds outcomes under Node or Bun.
 (def- wh-air-js () -> str
@@ -157,6 +178,7 @@
     "  ['ghoist_tag0_nil', [4096n, 7n, 15n], ['OK', '55']],\n"
     "  ['lhoist_tag0_nil', [4092n, 7n, 15n], ['ERR', 'host:trap']],\n"
     "  ['lhoist_tag0_nil', [4096n, 7n, 15n], ['OK', '0']],\n"
+    "  ['f64x2_cond_mismatch', [65536n, 65792n, 0n, 128n, 100.0, 100.0, 784.0, 1], ['OK', '1600']],\n"
     "];\n"
     "for (const [fn, args, exp] of checks) {\n"
     "  const got = run(fn, ...args);\n"
@@ -250,8 +272,23 @@
     "           (n5 (if (not (f64> nan 1.0)) 32 0)))\n"
     "      (sw-and-peep (fx- k 1) (fxxor (fxshl state 3) (fx+ k 2147483648))\n"
     "                   (fx+ s1 (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 n5)))))))))))))\n"
+    "(def pair-mv ((x i64)) -> (values i64 i64) (values x (fx+ x 777)))\n"
+    "(def find-hit-mv ((xs f64-vec) (ys f64-vec) (j i64) (n i64) (xi f64) (yi f64))\n"
+    "  (if (fx< j n)\n"
+    "    (let* ((dx (f64- (f64-vec-ref xs j) xi)) (dy (f64- (f64-vec-ref ys j) yi)))\n"
+    "      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 784.0) j\n"
+    "        (find-hit-mv xs ys (fx+ j 1) n xi yi)))\n"
+    "    n))\n"
+    "(def- f64x2-mvn-check () -> i64\n"
+    "  (let* ((xs (f64-vec-set (f64-vec-make 16 100.0) 2 0.0))\n"
+    "         (ys (f64-vec-set (f64-vec-make 16 100.0) 2 0.0))\n"
+    "         (fn (lambda (a b c d e g) (find-hit-mv a b c d e g))))\n"
+    "    (bind (p q) (pair-mv 10)\n"
+    "      (let ((_ (fx+ p q)))\n"
+    "        (bind (a b) (funcall fn xs ys 0 16 0.0 0.0)\n"
+    "          (if (and (fx= a 2) (null b)) 1 999))))))\n"
     "(def main () !io\n"
-    "  (print (cat (str (grow-and-loop 1000)) \" \" (str (slot-stress 40 (list 1) (list 2) (list 3) 0)) \" \" (str (sw-and-peep 50 1 0))))\n"
+    "  (print (cat (str (grow-and-loop 1000)) \" \" (str (slot-stress 40 (list 1) (list 2) (list 3) 0)) \" \" (str (sw-and-peep 50 1 0)) \" \" (str (f64x2-mvn-check))))\n"
     "  0)\n"))
 
 ;; Verify one JS runtime (`node` or `bun`) on both the raw-AIR soundness module and the three E2E Wasm32 builds.
@@ -290,7 +327,7 @@
     (wh-exec-ok "compile air" (list "./build/alien-compiler" "--call" "xa-be-wasm-airl-fixture-cli" "--" air-p air-w))
     (wh-exec-ok "compile x64 -O2" (list "./build/alien" "-O2" "--file" e2e-p "--out-elf" e2e-elf))
     (wh-exec-ok "compile wasm default"
-      (list "./build/alien" "--target" "wasm32-wasi" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w1))
+      (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w1))
     (wh-exec-ok "compile wasm compact"
       (list "./build/alien" "--target" "wasm32-wasi" "--wasm-compact" "--gc-size" "65536" "--file" e2e-p "--out-obj" e2e-w2))
     (wh-exec-ok "compile wasm strip"

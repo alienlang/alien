@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 66 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -58,16 +58,23 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 /**
  * Scan string literal state across [i, end)
- * Count leading ASCII space characters on a line to compute relative indentation shifts.
+ * Tail-recursive counter for leading ASCII spaces on a line.
  */
-function xafCountLeadSpaces(s, i, n) {
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
+function xafCountLeadSpacesLoop(s, i, n, acc) {
   if ((i >= n)) {
-    return 0n;
+    return acc;
   } else if ((al_at(s, i) === 32n)) {
-    return al_wrap((1n + xafCountLeadSpaces(s, al_wrap((i + 1n)), n)));
+    return xafCountLeadSpacesLoop(s, al_wrap((i + 1n)), n, al_wrap((acc + 1n)));
   } else {
-    return 0n;
+    return acc;
   }
+}
+
+/** Count leading ASCII space characters on a line to compute relative indentation shifts. */
+function xafCountLeadSpaces(s, i, n) {
+  return xafCountLeadSpacesLoop(s, i, n, 0n);
 }
 
 /** Shift indentation of subsequent lines in a verbatim span while leaving multi-line string/|symbol| bodies untouched. */

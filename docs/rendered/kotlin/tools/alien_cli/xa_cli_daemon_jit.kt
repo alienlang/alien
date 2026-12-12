@@ -959,6 +959,9 @@ fun xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: String): Any? {
         opts["lib-prefix"] != null -> {
             return mode + " does not support --lib-prefix"
         }
+        opts["freestanding"] != null -> {
+            return mode + " does not support --freestanding"
+        }
         else -> {
             return null
         }

@@ -1746,6 +1746,29 @@
                                     ((res/Ok rm) (fx= (map-len rm) 11))
                                     (_ nil))))))))))))))))))
 
+;; Build n alternating-table WriteOps across tid 1 and tid 2 (exercises apply-ops-cached O(1) Wasm32 stack).
+(def- mk-alt-tid-ops ((i i64) (n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((tid (if (fx= (fxand i 1) 0) 1 2)) (pk (fx+ (fxshr i 1) 1)))
+      (mk-alt-tid-ops (fx+ i 1) n (cons (cd/OpPut tid (mk-row2 pk "x")) acc)))))
+
+;; Group 10: alternating 2-table 4,000-op batch stays O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- g-alternating-tid-stack () -> bool
+  (let* ((t1 (mk-tbl 1 "t1" (val/SyncLocal) 'local 64))
+         (t2 (mk-tbl 2 "t2" (val/SyncLocal) 'local 64))
+         (ops (mk-alt-tid-ops 0 4000 nil)))
+    (match (en/eng-create (list t1 t2) 1 0 0 67108864 0 99 "SALT0010")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (match (en/eng-stage-write (en/createresult-engine cr) ops 100000000)
+         ((res/Err _) nil)
+         ((res/Ok sr)
+          (let* ((snap (en/engine-staged-head-snap (en/stageresult-engine sr)))
+                 (ts1 (get (en/dbsnap-tables snap) 1))
+                 (ts2 (get (en/dbsnap-tables snap) 2)))
+            (and (fx= (en/tablesnap-row-count ts1) 2000) (fx= (en/tablesnap-row-count ts2) 2000)))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1758,4 +1781,5 @@
     ((not (g-c3-regressions)) 7)
     ((not (g-c4-regressions)) 8)
     ((not (g-chunk-accounting-and-diff)) 9)
+    ((not (g-alternating-tid-stack)) 10)
     (t 0)))

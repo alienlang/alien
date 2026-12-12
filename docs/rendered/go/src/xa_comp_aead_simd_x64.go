@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,39 @@ func alTruthy(x any) bool { return x != nil && x != false } // only nil is false
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
+	default:
+		return 0
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -462,6 +495,11 @@ func xaSimdYalignq(acc any, dst any, a any, b any, imm any) any {
 // local
 func xaSimdYext128(acc any, dst any, src any, imm any) any {
 	return xaSimdEv(acc, 1, 1, 3, 1, 0, 57, src, dst, imm)
+}
+
+// local
+func xaSimdYext32x4(acc any, dst any, src any, imm any) any {
+	return xaSimdEv(acc, 1, 1, 3, 0, 0, 57, src, dst, imm)
 }
 
 // local
@@ -3331,6 +3369,252 @@ func xaAeadGcmZghashKPair(acc any, j any, first any, nr any, q any, qk any, xin 
 			150,
 		)
 	}
+}
+
+// Emit AES rounds `r..nr` in parallel across `n` quads (`zmm0 .. zmm(n-1)`) using `zmm(16 + r)`.
+// local
+func xaSimdZrndN(acc any, n any, r any, nr any) any {
+	k := (16 + r)
+	m := func() any { if (r == 0) { return 1 }; return 2 }()
+	o := func() any {
+		if (r == 0) {
+			return 239
+		} else if (r == nr) {
+			return 221
+		} else {
+			return 220
+		}
+	}()
+	a0 := xaSimdZ3(acc, m, 0, o, 0, 0, k, -1)
+	a1 := func() any { if (n >= 2) { return xaSimdZ3(a0, m, 0, o, 1, 1, k, -1) }; return a0 }()
+	a2 := func() any { if (n >= 3) { return xaSimdZ3(a1, m, 0, o, 2, 2, k, -1) }; return a1 }()
+	if (r == nr) {
+		return a2
+	} else {
+		return xaSimdZrndN(a2, n, (r + 1), nr)
+	}
+}
+
+// Single-quad 3-vpclmulqdq Karatsuba ZMM GHASH accumulator for `reg` against Q(qidx) (qidx=1..3 -> Q1..Q3);
+// `xin`: 0=none, 1=fold xmm10 into lane 0, 2=fold xmm10 into lane 1. `first`: init or XOR-add into zmm8/9/14.
+// local
+func xaSimdZghashQ(acc any, reg any, qidx any, first any, nr any, xin any) any {
+	h := func() any { if (nr == 10) { return (27 + qidx) }; return -1 }()
+	qo := (960 + (64 * qidx))
+	qko := (448 + (64 * qidx))
+	a0 := xaSimdZ3(acc, 2, 0, 0, reg, reg, 31, -1)
+	a1 := func() any {
+		if (xin == 1) {
+			return xaSimdZxor(a0, reg, reg, 10)
+		} else if (xin == 2) {
+			return xaSimdZxor(xaSimdEv(xaSimdZxor(a0, 11, 11, 11), 2, 1, 3, 0, 11, 56, 11, 10, 1), reg, reg, 11)
+		} else {
+			return a0
+		}
+	}()
+	a2 := func() any { if alTruthy(first) { return xaSimdZclmulQ(a1, 8, reg, h, qo, 0) }; return xaSimdZxor(xaSimdZclmulQ(a1, 11, reg, h, qo, 0), 8, 8, 11) }()
+	a3 := func() any { if alTruthy(first) { return xaSimdZclmulQ(a2, 9, reg, h, qo, 17) }; return xaSimdZxor(xaSimdZclmulQ(a2, 11, reg, h, qo, 17), 9, 9, 11) }()
+	a4 := xaSimdZxor(xaSimdZpshufd(a3, 11, reg, 78), reg, reg, 11)
+	if alTruthy(first) {
+		return xaSimdZclmulM(a4, 14, reg, 10, qko, 0)
+	} else {
+		return xaSimdZxor(xaSimdZclmulM(a4, 11, reg, 10, qko, 0), 14, 14, 11)
+	}
+}
+
+// Finish Karatsuba `zmm14 ^= zmm8 ^ zmm9`, reduce 4 lanes with `[rsp + 1472]`, and fold into xmm10 (zeroing upper 384 bits).
+// local
+func xaSimdZghashFin(acc any) any {
+	a0 := xaSimdZtern(acc, 14, 8, 9, 150)
+	a1 := xaSimdZxor(xaSimdZxor(xaSimdZsrldq(xaSimdZslldq(a0, 12, 14, 8), 14, 14, 8), 8, 8, 12), 9, 9, 14)
+	a2 := xaSimdZxor(
+		xaSimdZpshufd(xaSimdEvm(a1, 2, 1, 3, 0, 8, 68, 12, 4, 1472, 64, 0), 8, 8, 78),
+		8,
+		8,
+		12,
+	)
+	a3 := xaSimdZtern(
+		xaSimdZpshufd(xaSimdEvm(a2, 2, 1, 3, 0, 8, 68, 12, 4, 1472, 64, 0), 8, 8, 78),
+		9,
+		8,
+		12,
+		150,
+	)
+	a4 := xaSimdVpxorq(xaSimdEv(a3, 2, 1, 3, 1, 0, 59, 9, 12, 1), 1, 9, 9, 12)
+	return xaSimdVpxorq(xaSimdYext32x4(a4, 12, 9, 1), 0, 10, 9, 12)
+}
+
+// Emit AES rounds `r..nr` on `zmm0..zmm2` stitched with forward GHASH instruction list `g` (`k` insns/round).
+// local
+func xaSimdZrnd3Stitch(acc any, r any, nr any, g any, k any) any {
+	m := func() any { if (r == 0) { return 1 }; return 2 }()
+	o := func() any {
+		if (r == 0) {
+			return 239
+		} else if (r == nr) {
+			return 221
+		} else {
+			return 220
+		}
+	}()
+	rk := (16 + r)
+	a0 := xaSimdZ3(
+		xaSimdZ3(xaSimdZ3(acc, m, 0, o, 0, 0, rk, -1), m, 0, o, 1, 1, rk, -1),
+		m,
+		0,
+		o,
+		2,
+		2,
+		rk,
+		-1,
+	)
+	pr := xaSimdPushN(a0, g, k)
+	if (r == nr) {
+		return alHead(xaSimdPushN(alHead(pr), alTail(pr), 1000000))
+	} else {
+		return xaSimdZrnd3Stitch(alHead(pr), (r + 1), nr, alTail(pr), k)
+	}
+}
+
+// Drain 176 B (11 blocks = 48+64+64 B, e.g. 1,200 B QUIC/TLS MTU) in one 3-quad VAES pass + single GHASH reduction.
+// When `pre-g` is non-nil (stitched from `_zf2` seal flush), overlaps `pre-g` with the 3-quad VAES rounds!
+// local
+func xaSimdZtail11Core(acc any, nr any, lp any, jp any, preG any) any {
+	a1 := xaSimdZ3(acc, 2, 0, 0, 0, 13, 31, -1)
+	a2 := xaSimdZaddd(
+		xaSimdZbcast(xaSimdStoreU32s(a1, 0, 256, []any{3, 0, 0, 0}), 11, 4, 256),
+		13,
+		13,
+		11,
+	)
+	a3 := xaSimdZaddd(
+		xaSimdZ3(xaSimdZaddd(xaSimdZ3(a2, 2, 0, 0, 1, 13, 31, -1), 13, 13, 15), 2, 0, 0, 2, 13, 31, -1),
+		13,
+		13,
+		15,
+	)
+	a4 := func() any {
+		if (preG == nil) {
+			return xaSimdZrndN(a3, 3, 0, nr)
+		} else {
+			gl := reverse(preG)
+			return xaSimdZrnd3Stitch(a3, 0, nr, gl, alDiv((alLen(gl) + nr), (nr + 1)))
+		}
+	}()
+	a5 := xaSimdYst64(xaSimdVpxorq(xaSimdYld64(a4, 4, 6, 0), 1, 12, 0, 4), 2, 0, 12)
+	a6 := xaSimdXst64(
+		xaSimdVpxorq(xaSimdXld64(xaSimdEv(a5, 2, 1, 3, 0, 0, 57, 0, 11, 2), 5, 6, 32), 0, 14, 11, 5),
+		2,
+		32,
+		14,
+	)
+	a7 := xaSimdZst(xaSimdZxor(xaSimdZld(a6, 6, 6, 48), 1, 1, 6), 2, 48, 1)
+	a8 := xaAsm(
+		xaSimdZst(xaSimdZxor(xaSimdZld(a7, 7, 6, 112), 2, 2, 7), 2, 112, 2),
+		cmpRi(9, 0),
+		jcc("ne", alCat(lp, "_zt11h")),
+	)
+	a9 := xaAsm(
+		xaSimdVmovq64(
+			xaSimdVmovq64(xaSimdVmovq64(xaSimdVmovq64(a8, 1, 4, 12), 0, 5, 14), 2, 6, 1),
+			2,
+			7,
+			2,
+		),
+		label(alCat(lp, "_zt11h")),
+	)
+	a10 := xaSimdEv(
+		xaSimdEv(
+			xaSimdYext32x4(xaSimdEv(xaSimdZxor(a9, 12, 12, 12), 2, 1, 3, 0, 12, 56, 12, 4, 1), 11, 4, 1),
+			2,
+			1,
+			3,
+			0,
+			12,
+			56,
+			12,
+			11,
+			2,
+		),
+		2,
+		1,
+		3,
+		0,
+		12,
+		56,
+		5,
+		5,
+		3,
+	)
+	a11 := xaSimdZghashFin(
+		xaSimdZghashQ(
+			xaSimdZghashQ(xaSimdZghashQ(a10, 5, 1, true, nr, 2), 6, 2, nil, nr, 0),
+			7,
+			3,
+			nil,
+			nr,
+			0,
+		),
+	)
+	return xaAsm(a11, addRi(6, 176), addRi(2, 176), subRi(1, 176), jmp(alCat(jp, "_zt4")))
+}
+
+// Exported stitched 11-block tail for `_zf2` seal flush (overlaps pending Q0..Q3 GHASH with the 176 B VAES rounds).
+func xaAeadGcmZtail11Stitched(acc any, nr any, p any, preG any) any {
+	return xaSimdZtail11Core(acc, nr, alCat(p, "_sf"), p, preG)
+}
+
+// Drain 176 B (11 blocks) when `rcx >= 176`, else branch to `_zt8`.
+// local
+func xaSimdZtail11(acc any, nr any, p any) any {
+	return xaSimdZtail11Core(xaAsm(acc, cmpRi(1, 176), jcc("b", alCat(p, "_zt8"))), nr, p, p, nil)
+}
+
+// Drain 64..255 B remainders inside AVX-512 GCM (`176 B` 11-block, `128 B` 8-block, `64 B` 4-block) before `zexit`.
+func xaAeadGcmZtail(acc any, nr any, p any) any {
+	a0 := xaAsm(
+		xaSimdZtail11(acc, nr, p),
+		label(alCat(p, "_zt8")),
+		cmpRi(1, 128),
+		jcc("b", alCat(p, "_zt4")),
+	)
+	a1 := xaSimdZaddd(
+		xaSimdZ3(xaSimdZaddd(xaSimdZ3(a0, 2, 0, 0, 0, 13, 31, -1), 13, 13, 15), 2, 0, 0, 1, 13, 31, -1),
+		13,
+		13,
+		15,
+	)
+	a2 := xaSimdZrndN(a1, 2, 0, nr)
+	a3 := xaSimdZst(xaSimdZxor(xaSimdZld(a2, 6, 6, 0), 0, 0, 6), 2, 0, 0)
+	a4 := xaAsm(
+		xaSimdZst(xaSimdZxor(xaSimdZld(a3, 7, 6, 64), 1, 1, 7), 2, 64, 1),
+		cmpRi(9, 0),
+		jcc("ne", alCat(p, "_zt8h")),
+	)
+	a5 := xaAsm(xaSimdVmovq64(xaSimdVmovq64(a4, 2, 6, 0), 2, 7, 1), label(alCat(p, "_zt8h")))
+	a6 := xaAsm(
+		xaSimdZghashFin(xaSimdZghashQ(xaSimdZghashQ(a5, 6, 2, true, nr, 1), 7, 3, nil, nr, 0)),
+		addRi(6, 128),
+		addRi(2, 128),
+		subRi(1, 128),
+		label(alCat(p, "_zt4")),
+		cmpRi(1, 64),
+		jcc("b", alCat(p, "_zt_done")),
+	)
+	a7 := xaSimdZrndN(xaSimdZaddd(xaSimdZ3(a6, 2, 0, 0, 0, 13, 31, -1), 13, 13, 15), 1, 0, nr)
+	a8 := xaAsm(
+		xaSimdZst(xaSimdZxor(xaSimdZld(a7, 4, 6, 0), 0, 0, 4), 2, 0, 0),
+		cmpRi(9, 0),
+		jcc("ne", alCat(p, "_zt4h")),
+	)
+	a9 := xaAsm(xaSimdVmovq64(a8, 2, 4, 0), label(alCat(p, "_zt4h")))
+	return xaAsm(
+		xaSimdZghashFin(xaSimdZghashQ(a9, 4, 3, true, nr, 1)),
+		addRi(6, 64),
+		addRi(2, 64),
+		subRi(1, 64),
+		label(alCat(p, "_zt_done")),
+	)
 }
 
 // Keccak rho rotation count of lane i = x + 5y.

@@ -38,6 +38,7 @@
          (inc (sh/path-join root "ext/audio_rt"))
          (srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                      (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                     (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
                      (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                      (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
                      (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
@@ -57,8 +58,23 @@
                         (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
              (rr (sh/exec-cmd run-cmd "")))
         (if (fx= (at rr 0) 0)
-          (progn (print (cat "[OK] native_shim_test (" tag ")")) 0)
+          (progn
+            (if (equal tag "rt_interpose") (print (s/trim (at rr 1))) nil)
+            (print (cat "[OK] native_shim_test (" tag ")"))
+            0)
           (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1))))))
+
+;; Verify `ext/audio_rt/native/adsp_swap_rack.h` compiles cleanly under strict C++17.
+(def- check-swap-rack-cxx17 ((clangxx str) (root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (cxx-src (sh/path-join tmp "swap_rack_cxx17_check.cc"))
+         (_ (write-file cxx-src
+                        "#include \"native/adsp_swap_rack.h\"\nint check_sr(struct adsp_swap_rack *r) { return (int)adsp_swap_rack_state(r) + (int)adsp_swap_rack_active_idx(r); }\n"))
+         (r (sh/exec-cmd (list clangxx "-std=c++17" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                               (cat "-I" inc) cxx-src) "")))
+    (if (fx= (at r 0) 0)
+      (progn (print "[OK] adsp_swap_rack.h (strict C++17)") 0)
+      (progn (print-err (cat "[FAIL] adsp_swap_rack.h C++17:\n" (at r 2))) 1))))
 
 ;; Build and run `native_oboe_test.cc` (C++17 Oboe comparator host parity).
 (def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str)) -> i64 (!io !fs-ro !exec)
@@ -153,7 +169,8 @@
                         (r-tsan (build-and-run-shim clang root abs-tmp kpath "tsan"
                                                     (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") ""))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
-                                  (build-and-run-oboe cxx clang root abs-tmp kpath)
+                                  (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath)
+                                       (check-swap-rack-cxx17 cxx root abs-tmp))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp)))
                    (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))

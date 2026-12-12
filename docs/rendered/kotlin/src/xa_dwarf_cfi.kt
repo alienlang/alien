@@ -1058,7 +1058,7 @@ fun xaDwcStepFrame(st: Any?, pk: Any?, a64: Any?): Any? {
             return xaDwcSt(if (sp < 0L) -1L else sp + a, fp, sv)
         }
         4L -> {
-            return xaDwcSt(if (sp < a) -1L else sp - a, fp, sv)
+            return xaDwcSt(if (sp < 0L || sp < a) -1L else sp - a, fp, sv)
         }
         5L -> {
             return xaDwcSt(sp, sp, lost)

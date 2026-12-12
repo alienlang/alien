@@ -5853,7 +5853,7 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 %% W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 xa_air_opt_l_fn_pre(Fn0) ->
-    F0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0))))))),
+    F0 = xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0)))))))),
     F1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(F0)),
     Caps1 = xa_air_fn_caps(F1),
     F2 = case ((not (F1 =:= F0)) andalso
@@ -6062,7 +6062,8 @@ end),
         al_truthy(al_cdr(Dr)) orelse
         al_truthy(al_nth(2, Pc))) of
         true -> Nfn = xa_air_opt_rebuild_fn_bi(Fn, al_car(Cr), al_nth(1, Pc)),
-        case (al_truthy(O2P) andalso (al_truthy(al_nth(2, Gv)) orelse al_truthy(al_nth(2, Pc)))) of
+        case (al_truthy(O2P) andalso
+            (al_truthy(SrChg) orelse al_truthy(al_nth(2, Gv)) orelse al_truthy(al_nth(2, Pc)))) of
             true ->
                 Dfn = xa_air_opt_l_dom_prop_fn(Nfn),
                 case (Dfn =:= Nfn) of

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 92 fns, 7 structs | 14 effectful]
+% [Alien pure view (erlang) | 93 fns, 7 structs | 15 effectful]
 % effects: spawn=1
 -module(acr_pg).
 -export([pg_protocol_v3/0, pg_max_msg_len/0, pg_max_cols/0, pg_max_rows/0, pg_max_result_bytes/0, pg_max_startup_msgs/0, pg_max_query_msgs/0, pg_max_startup_len/0, pg_max_err_fields/0, pg_max_timeout_ms/0, pg_md5_hex/1, pg_md5_password/3, pg_encode_startup/3, pg_encode_password/1, pg_encode_query/1, pg_encode_terminate/0, pg_encode_copy_fail/1, pg_encode_auth_ok/0, pg_encode_auth_cleartext/0, pg_encode_auth_md5/1, pg_encode_param_status/2, pg_encode_backend_key/2, pg_encode_ready/1, pg_encode_row_desc/1, pg_encode_data_row/1, pg_encode_cmd_complete/1, pg_encode_error/1, pg_decode_msg_at/2, pg_decode_msg/1, pg_error_message/1, pg_connect/6, pg_query/2, pg_close/1]).
@@ -879,17 +879,26 @@ decode_pg_counted(Blen, Buf, Bstart, Bend, Label, DecFn, Ctor) ->
         ]
     ].
 
-%% Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
+%% Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
 % @macro
-pg_conn_rpc(Conn, ReqCtor, ReqArgs, ReplyCtor, TimeoutVal) ->
+pg_conn_rpc(Conn, ReqCtor, ReqArgs, ReplyCtor, DeadVal, TimeoutVal) ->
     [
-        progn,
-        ['drain-pg-replies'],
+        'let',
+        [[actor, ['pgconn-actor', Conn]]],
         [
-            'let',
-            [[actor, ['pgconn-actor', Conn]], [ref, ['fresh-ref']], [wait, ['reply-wait-ms', Conn]]],
-            [send, actor, [ReqCtor | [[self] | al_cons(ref, ReqArgs)]]],
-            ['recv-match', [[ReplyCtor, r, val], ':when', ['fx=', r, ref], val], [[':after', wait], TimeoutVal]]
+            'if',
+            ['not', ['__acr_rt_pid_alive', actor]],
+            DeadVal,
+            [
+                progn,
+                ['drain-pg-replies'],
+                [
+                    'let',
+                    [[ref, ['fresh-ref']], [wait, ['reply-wait-ms', Conn]]],
+                    [send, actor, [ReqCtor | [[self] | al_cons(ref, ReqArgs)]]],
+                    ['recv-match', [[ReplyCtor, r, val], ':when', ['fx=', r, ref], val], [[':after', wait], TimeoutVal]]
+                ]
+            ]
         ]
     ].
 
@@ -1161,13 +1170,27 @@ end ++ ": " ++ case (Msg =:= nil orelse Msg =:= []) of
     false -> Msg
 end).
 
-%% Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
-%% before each request, so a late reply to a timed-out request can never match a later one.
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
 % local
-% !caps: !io
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
+%% Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
+% local
+% !caps: (!io !actors)
 % -spec fresh_ref() -> integer().
 fresh_ref() ->
-    sys_time_ns().
+    R = acr_ref:acr_make_ref(),
+    case (R =:= nil orelse R =:= []) of
+        true -> sys_time_ns();
+        false -> R
+    end.
 
 %% Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
 % local
@@ -1652,15 +1675,43 @@ pg_query(Conn, Sql) ->
         true -> err("protocol: NUL byte in Postgres simple-query SQL");
         false -> case (al_len(Sql) > 16777211) of
             true -> err("limit: Postgres message body exceeds 16 MiB");
-            false -> pg_conn_rpc(Conn, pgreqquery, Sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
+            false -> pg_conn_rpc(
+                Conn,
+                pgreqquery,
+                Sql(),
+                pgqueryreply,
+                err("io: Postgres connection closed"),
+                err("io: pg-query actor reply timeout")
+            )
         end
     end.
 
-%% Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
+%% Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
+%% its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
 % !caps: (!io !actors)
 % -spec pg_close(pgconn()) -> boolean().
 pg_close(Conn) ->
-    pg_conn_rpc(Conn, pgreqclose, nil, pgclosereply, nil).
+    Actor = pgconn_actor(Conn),
+    case (not al_truthy(a___acr_rt_pid_alive(Actor))) of
+        true -> nil;
+        false ->
+            drain_pg_replies(),
+            Ref = fresh_ref(),
+            Wait = reply_wait_ms(Conn),
+            erlang:monitor(process, Actor),
+            (Actor ! {pgreqclose, self(), Ref}),
+            receive
+                {pgclosereply, R, Ok} when (R =:= Ref) -> receive
+                    [down, P, _] when (P =:= Actor) -> true
+                after 2000 ->
+                    nil
+                end,
+                Ok;
+                [down, P_1, _] when (P_1 =:= Actor) -> nil
+            after Wait ->
+                nil
+            end
+    end.
 
 %% Alien semantics helpers
 

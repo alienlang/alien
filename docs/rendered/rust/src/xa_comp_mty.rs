@@ -739,6 +739,8 @@ pub fn xa_mty_tm_covers_p(tm: Val, m: Val, cls: Val, ex: Val, cx: Val) -> Val {
         None
     } else if (cls == "R") {
         xa_mty_sub_p(m, tm, cx)
+    } else if ((cls == "SYM") && al_truthy(&(xa_sym_lit_p(tm)))) {
+        None
     } else if ((cls == "VEC") && (!xa_mty_nom(tm).is_none())) {
         None
     } else if ((cls == "MAP") && pairp(tm) && (head(tm) == "g") && al_truthy(&(xa_gtrec_name_p(nth(1, tm))))) {
@@ -2411,13 +2413,18 @@ pub fn xa_mty_msrc(sdxs: Val, env: Val, state: Val, dyn_: Val, acc: Val) -> Val 
     }
 }
 
-/// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
-/// default never binds as a refined newtype); returns `(type . dyn)`.
+/// Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
+/// and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
 pub fn xa_mty_eval_dflt(spec: Val, e: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let mr = xa_mty_sync(nth(1, spec), env, state, dyn_);
     let fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_nth_safe(4, spec), xa_mty_cx(state, tail(mr)));
     let exp = head(fr);
     let dr = xa_mty_sync(e, env, state, tail(fr));
+    let _bc = if (exp.is_none() || (head(dr) == "__err__")) {
+        true
+    } else {
+        xa_gtrec_chk_binder_cast(head(dr), exp, head(tail(dr)), "record pattern default")
+    };
     let _nt = (if exp.is_none() { true } else { xa_nt_gchk_refined(head(dr), exp, state, tail(dr)) });
     if exp.is_none() {
         dr

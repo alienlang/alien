@@ -2900,6 +2900,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       case int64_t{138}:
       case int64_t{207}:
       case int64_t{139}:
+      case int64_t{177}:
       case int64_t{183}:
       case int64_t{235}:
       case int64_t{236}:
@@ -2911,6 +2912,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return std::make_tuple(xav_vk_set(vk, d, int64_t{2}), rslots, xav_nfx_clr(nfx, d));
       }
       case int64_t{53}:
+      {
+        return std::make_tuple(xav_vk_set(
+          xav_vk_set(xav_vk_set(vk, int64_t{0}, int64_t{2}), int64_t{1}, int64_t{2}),
+          int64_t{11},
+          int64_t{2}
+        ), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, int64_t{0}), int64_t{1}), int64_t{11}));
+      }
       case int64_t{227}:
       case int64_t{228}:
       case int64_t{229}:
@@ -3030,12 +3038,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
           is_static_tag,
           [&]() -> AlVal {
             return al_or(
-              ((base == int64_t{12}) && (!(lo == int64_t{0}))),
+              ((base == int64_t{12}) && al_is_int(disp) && (disp >= int64_t{1}) && (disp <= int64_t{6})),
               [&]() -> AlVal {
                 return al_and(
                   (base == int64_t{10}),
                   [&]() -> AlVal {
-                    return al_and((!(lo == int64_t{0})), [&]() -> AlVal { return r10_alloc; });
+                    return al_and(
+                      al_is_int(disp),
+                      [&]() -> AlVal {
+                        return al_and(
+                          (disp >= int64_t{1}),
+                          [&]() -> AlVal {
+                            return al_and((disp <= int64_t{6}), [&]() -> AlVal { return r10_alloc; });
+                          }
+                        );
+                      }
+                    );
                   }
                 );
               }
@@ -3556,6 +3574,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_or(xav_nfx_p(nfx, d), [&]() -> AlVal { return xav_nfx_p(nfx, s); })
         ));
       }
+      case int64_t{54}:
+      case int64_t{55}:
+      {
+        return std::make_tuple(xav_vk_set(
+          xav_vk_set(xav_vk_set(vk, int64_t{1}, int64_t{2}), int64_t{6}, int64_t{2}),
+          int64_t{7},
+          int64_t{2}
+        ), rslots, xav_nfx_clr(xav_nfx_clr(xav_nfx_clr(nfx, int64_t{1}), int64_t{6}), int64_t{7}));
+      }
+      case int64_t{243}:
+      case int64_t{244}:
+      {
+        return std::make_tuple(xav_vk_set(xav_vk_set(vk, int64_t{1}, int64_t{2}), int64_t{7}, int64_t{2}), rslots, xav_nfx_clr(xav_nfx_clr(nfx, int64_t{1}), int64_t{7}));
+      }
       case int64_t{63}:
       case int64_t{64}:
       {
@@ -3570,7 +3602,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             return int64_t{3};
           }
         }();
-        return std::make_tuple(xav_vk_set(xav_vk_set(vk, int64_t{0}, k), int64_t{2}, k), rslots, xav_nfx_clr(xav_nfx_clr(nfx, int64_t{0}), int64_t{2}));
+        return std::make_tuple(xav_vk_set(xav_vk_set(vk, int64_t{0}, k), int64_t{2}, int64_t{2}), rslots, xav_nfx_clr(xav_nfx_clr(nfx, int64_t{0}), int64_t{2}));
       }
       case int64_t{104}:
       {

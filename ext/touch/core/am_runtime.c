@@ -1177,76 +1177,88 @@ static int step_quarantine(AmApp *app, const AmEvHdr *h, AmPatchEnvelope *op) {
     return turn_stage_patch(app, w.len, op);
 }
 
-/* Intra-window LazyList scroll fast path: when an unbound single-list scroll
- * batch leaves state, viewport, code slot, and the sole live LAZY_LIST's
- * materialized window [first_idx, end_idx) unchanged, emit only the exact
- * OP_LIST_WINDOW (or 0-op header) and stage an in-place commit without running
- * view(), render_row(), layout, reconcile, or copying tree_buf. Byte-identical
- * AMBP wire output and committed tree state; falls back cleanly on any edge case. */
+/* Intra-window LazyList & ScrollView 120 Hz scroll fast path: when an unbound
+ * scroll batch leaves state, viewport, code slot, and (for LAZY_LIST) the sole
+ * live list's materialized window [first_idx, end_idx) unchanged, emit only the
+ * exact OP_LIST_WINDOW or 0-op header and stage an in-place commit without
+ * running view(), render_row(), layout, reconcile, or copying tree_buf.
+ * Byte-identical AMBP wire output and committed tree state; falls back cleanly. */
 AM_WASM_NOINLINE static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnvelope *op, int *out_rc) {
     AmTurn *t = &app->turn;
     /* t->want_full_reset already implies !app->has_tree || app->force_full_reset || req_reset;
      * step_inner never changes staged_code_slot. */
-    if (t->want_full_reset || t->staged_scroll_count != 1U ||
-        (t->staged_sv_count | t->staged_edit_count | t->effect_count | t->consumed_count) != 0U ||
+    if (t->want_full_reset ||
+        (t->staged_scroll_count + t->staged_sv_count) != 1U ||
+        (t->staged_edit_count | t->effect_count | t->consumed_count) != 0U ||
         app->mcache_env_gen != t->measure_env_gen ||
         app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT) {
         return false;
     }
+    bool is_sv = (t->staged_sv_count != 0U);
     uint8_t *cb = app->tree_buf[app->tree_active];
     const AmTreeHdr *ch = am_tree_hdr(cb);
     const AmTNode *cn = am_tree_nodes(cb);
     uint32_t list_idx = UINT32_MAX;
     for (uint32_t i = 0; i < ch->node_count; ++i) {
-        uint8_t k = cn[i].kind;
-        if (k == AM_VIEW_SCROLL_VIEW && cn[i].req_jump_seq > cn[i].jump_seq) return false;
-        if (k == AM_VIEW_LAZY_LIST) {
-            if (list_idx != UINT32_MAX) return false;
-            list_idx = i;
+        const AmTNode *c = &cn[i];
+        uint8_t k = c->kind;
+        if (k == AM_VIEW_SCROLL_VIEW || k == AM_VIEW_LAZY_LIST) {
+            if (c->req_jump_seq > c->jump_seq || (c->flags & AM_TN_NEW_JUMP) != 0U) return false;
+            if (k == AM_VIEW_SCROLL_VIEW) {
+                if (is_sv && c->node_id == app->staged_sv[0].old_node_id) list_idx = i;
+            } else if (is_sv) {
+                if (c->velocity != 0) return false;
+            } else {
+                if (list_idx != UINT32_MAX) return false;
+                list_idx = i;
+            }
         }
     }
     if (list_idx == UINT32_MAX) return false;
     const AmTNode *o = &cn[list_idx];
     AmStagedScroll *ss = &app->staged_scroll[0];
-    if (o->list_id != ss->list_id || o->req_jump_seq > o->jump_seq) return false;
-    int64_t clamped = am_clamp_i64(ss->scroll_y, 0, o->max_scroll);
-    int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;
-    int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;
-    if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return false;
-    if (o->total_items > 0U && o->h > 0) {
-        if (o->item_h <= 0) return false;
-        uint64_t ih = (uint64_t)o->item_h;
-        uint64_t vh = (uint64_t)o->h;
-        uint64_t tot = (uint64_t)o->total_items;
-        uint64_t oc = (uint64_t)o->eff_scroll;
-        uint64_t nc = (uint64_t)clamped;
-        if (nc / ih != oc / ih) return false;
-        uint64_t ove = (oc + vh + ih - 1U) / ih;
-        uint64_t nve = (nc + vh + ih - 1U) / ih;
-        if (ove > tot) ove = tot;
-        if (nve > tot) nve = tot;
-        if (nve != ove) return false;
-    }
-    uint32_t sample = ss->sample_seq;
-    bool bumped = (clamped < ss->scroll_y) || (sample >= AM_ROLLOVER_LIMIT);
-    uint32_t next_gen = o->scroll_gen + (bumped ? 1U : 0U);
-    if (next_gen >= AM_ROLLOVER_LIMIT) return false;
+    int64_t raw_y = is_sv ? app->staged_sv[0].scroll_y : ss->scroll_y;
+    int64_t clamped = am_clamp_i64(raw_y, 0, o->max_scroll);
     AmPw w;
     am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
-    if (clamped != o->eff_scroll || next_gen != o->scroll_gen) {
-        am_pw_list_window(&w, o->node_id, o->list_id, o->total_items, o->first_idx, o->end_idx,
-                          o->item_h, o->content_h, (int64_t)o->first_idx * o->item_h,
-                          clamped, next_gen, o->jump_seq);
-        if (w.overflow) return false;
+    if (!is_sv) {
+        if (o->list_id != ss->list_id) return false;
+        int64_t nv = ss->velocity < 0 ? -(int64_t)ss->velocity : (int64_t)ss->velocity;
+        int64_t ov = o->velocity < 0 ? -(int64_t)o->velocity : (int64_t)o->velocity;
+        if ((uint64_t)nv / 256U != (uint64_t)ov / 256U) return false;
+        if (o->total_items > 0U && o->h > 0) {
+            if (o->item_h <= 0) return false;
+            uint64_t ih = (uint64_t)o->item_h;
+            uint64_t vh = (uint64_t)o->h;
+            uint64_t tot = (uint64_t)o->total_items;
+            uint64_t oc = (uint64_t)o->eff_scroll;
+            uint64_t nc = (uint64_t)clamped;
+            if (nc / ih != oc / ih) return false;
+            uint64_t ove = (oc + vh + ih - 1U) / ih;
+            uint64_t nve = (nc + vh + ih - 1U) / ih;
+            if (ove > tot) ove = tot;
+            if (nve > tot) nve = tot;
+            if (nve != ove) return false;
+        }
+        uint32_t sample = ss->sample_seq;
+        bool bumped = (clamped < ss->scroll_y) || (sample >= AM_ROLLOVER_LIMIT);
+        uint32_t next_gen = o->scroll_gen + (bumped ? 1U : 0U);
+        if (next_gen >= AM_ROLLOVER_LIMIT) return false;
+        if (clamped != o->eff_scroll || next_gen != o->scroll_gen) {
+            am_pw_list_window(&w, o->node_id, o->list_id, o->total_items, o->first_idx, o->end_idx,
+                              o->item_h, o->content_h, (int64_t)o->first_idx * o->item_h,
+                              clamped, next_gen, o->jump_seq);
+            if (w.overflow) return false;
+        }
+        ss->sample_seq = bumped ? 0U : sample;
+        ss->origin_gen = next_gen;
     }
-    t->staged_frame_seq = app->committed_frame_seq + 1U;
-    am_pw_finish(&w, 0U, t->staged_view_epoch, t->staged_frame_seq);
     ss->list_id = list_idx;
     ss->scroll_y = clamped;
-    ss->sample_seq = bumped ? 0U : sample;
-    ss->origin_gen = next_gen;
+    t->fast_scroll_state = is_sv ? 3U : 2U;
+    t->staged_frame_seq = app->committed_frame_seq + 1U;
+    am_pw_finish(&w, 0U, t->staged_view_epoch, t->staged_frame_seq);
     t->tree_changed = true;
-    t->fast_scroll_state = 2U;
     app->stats.last_patch_bytes = w.len;
     app->stats.last_patch_ops = w.ops;
     am_arena_reset(&app->frame);
@@ -1486,12 +1498,14 @@ int am_app_commit(AmApp *app, uint64_t token) {
     app->committed_measure_env_gen = t->measure_env_gen;
     app->committed_vp = t->vp;
     if (t->tree_changed) {
-        if (t->fast_scroll_state == 2U) {
+        if (t->fast_scroll_state >= 2U) {
             AmTNode *n = &am_tree_nodes(app->tree_buf[app->tree_active])[app->staged_scroll[0].list_id];
             n->eff_scroll = app->staged_scroll[0].scroll_y;
-            n->velocity = app->staged_scroll[0].velocity;
-            n->last_sample_seq = app->staged_scroll[0].sample_seq;
-            n->scroll_gen = app->staged_scroll[0].origin_gen;
+            if (t->fast_scroll_state == 2U) {
+                n->velocity = app->staged_scroll[0].velocity;
+                n->last_sample_seq = app->staged_scroll[0].sample_seq;
+                n->scroll_gen = app->staged_scroll[0].origin_gen;
+            }
         } else {
             app->tree_active ^= 1U;
         }

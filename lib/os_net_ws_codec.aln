@@ -495,24 +495,24 @@
                     (wsdecoder-frag-count dec) (wsdecoder-msg-bytes dec) (wsdecoder-msg-chunks dec)
                     (wsdecoder-utf8 dec) (wsdecoder-remaining-quota dec) (wsdecoder-closed dec)))
 
-  ;; Dispatch one complete parsed server frame and continue decode-loop on remaining bytes.
+  ;; Dispatch one complete parsed server frame, returning updated (decoder . events) so decode-loop stays self-tail-recursive.
   (def- dispatch-frame ((dec1 WsDecoder) (fin bool) (op i64) (payload str)
-                        (evs-rev (list WsEvent))) -> (res/Result WsDecodeStep str)
+                        (evs-rev (list WsEvent))) -> (res/Result (pair WsDecoder (list WsEvent)) str)
     (cond
       ((fx= op (WS-OP-PING))
-       (decode-loop dec1 (cons (WsEvPing payload) evs-rev)))
+       (res/Ok (cons dec1 (cons (WsEvPing payload) evs-rev))))
       ((fx= op (WS-OP-PONG))
-       (decode-loop dec1 (cons (WsEvPong payload) evs-rev)))
+       (res/Ok (cons dec1 (cons (WsEvPong payload) evs-rev))))
       ((fx= op (WS-OP-CLOSE))
        (match (handle-close-frame dec1 payload)
          ((res/Err e) (res/Err e))
-         ((res/Ok cp) (decode-loop (car cp) (cons (cdr cp) evs-rev)))))
+         ((res/Ok cp) (res/Ok (cons (car cp) (cons (cdr cp) evs-rev))))))
       (t
        (match (handle-data-frame dec1 fin op payload)
          ((res/Err e) (res/Err e))
          ((res/Ok dp)
           (let ((ev-opt (cdr dp)))
-            (decode-loop (car dp) (if (null ev-opt) evs-rev (cons ev-opt evs-rev)))))))))
+            (res/Ok (cons (car dp) (if (null ev-opt) evs-rev (cons ev-opt evs-rev))))))))))
 
   ;; Try to parse complete RFC 6455 server frames from dec's chunked buffer, validating
   ;; cumulative size, fragment cap, and quota at header-parse time before waiting for payload.
@@ -567,7 +567,9 @@
                                    (rlen (fx- blen frame-len))
                                    (rchunks (if (fx> rlen 0) (list (sub buf frame-len blen)) nil))
                                    (dec1 (dec-with-buf dec rchunks rlen 2)))
-                              (dispatch-frame dec1 fin op payload evs-rev)))))))))))))))))
+                              (match (dispatch-frame dec1 fin op payload evs-rev)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok nxt) (decode-loop (car nxt) (cdr nxt))))))))))))))))))))
 
   ;; Feed newly decrypted server bytes (or HTTP 101 plaintext spill) into WsDecoder incrementally.
   (def os-net-ws-decoder-feed ((dec WsDecoder) (bytes str)) -> (res/Result WsDecodeStep str)

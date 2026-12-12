@@ -804,16 +804,12 @@ func xaBeA64EmitAluGpr(_ rrOp: Any?, _ kind: Any?, _ dstXloc: Any?, _ opA: Any?,
         let __th_4 = xaBeA64WrapRegWidth(rD, dty, true, __th_3)
         return xaBeA64StoreGpr(dstXloc, rD, __th_4)
     } else {
-        let t0 = xaBeA64PickGprTemp((dg >= 0 ? [dg] : nil))
-        let tmp0 = xaBeA64FrTmp0(fr)
         let __th_1 = st
-        let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, __th_1)
-        let __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, nil, dataMap, __th_2)
-        let __th_4 = xaBeA64LoadOpGpr(rhs, 16, locMap, vmap, fr, nil, dataMap, __th_3)
-        let __th_5 = xaBeA64Emit([rrOp, rD, t0, 16], __th_4)
-        let __th_6 = xaBeA64WrapRegWidth(rD, dty, true, __th_5)
-        let __th_7 = xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, __th_6)
-        return xaBeA64StoreGpr(dstXloc, rD, __th_7)
+        let __th_2 = xaBeA64LoadOpGpr(lhs, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+        let __th_3 = xaBeA64LoadOpGpr(rhs, 16, locMap, vmap, fr, nil, dataMap, __th_2)
+        let __th_4 = xaBeA64Emit([rrOp, rD, 17, 16], __th_3)
+        let __th_5 = xaBeA64WrapRegWidth(rD, dty, true, __th_4)
+        return xaBeA64StoreGpr(dstXloc, rD, __th_5)
     }
 }
 
@@ -822,7 +818,7 @@ func xaBeA64EmitAluOvfCore(_ opKind: Any?, _ dRes: Any?, _ dFlag: Any?, _ matFla
     let dg = xaBeA64OpGprId(dRes)
     let fg = (matFlagP != nil ? xaBeA64OpGprId(dFlag) : 0)
     let isMul = opKind == "mul-ovf"
-    let commP = ((opKind == "add-ovf" || opKind == "add-c") &&
+    let commP = ((isMul != nil || opKind == "add-ovf" || opKind == "add-c") &&
         xaAirVOpTag(opA) == "imm-i" &&
         !(xaAirVOpTag(opB) == "imm-i"))
     let lhs = (commP != nil ? opB : opA)
@@ -883,14 +879,10 @@ func xaBeA64EmitAluOvfCore(_ opKind: Any?, _ dRes: Any?, _ dFlag: Any?, _ matFla
                 let __th_2 = xaBeA64LoadOpGpr(lhs, 16, locMap, vmap, fr, nil, dataMap, __th_1)
                 return xaBeA64Emit([rrOp, rRes, 16, bg], __th_2)
             } else {
-                let t0 = xaBeA64PickGprTemp((dg >= 0 ? [dg] : nil))
-                let tmp0 = xaBeA64FrTmp0(fr)
                 let __th_1 = st
-                let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, __th_1)
-                let __th_3 = xaBeA64LoadOpGpr(lhs, t0, locMap, vmap, fr, nil, dataMap, __th_2)
-                let __th_4 = xaBeA64LoadOpGpr(rhs, 16, locMap, vmap, fr, nil, dataMap, __th_3)
-                let __th_5 = xaBeA64Emit([rrOp, rRes, t0, 16], __th_4)
-                return xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, __th_5)
+                let __th_2 = xaBeA64LoadOpGpr(lhs, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+                let __th_3 = xaBeA64LoadOpGpr(rhs, 16, locMap, vmap, fr, nil, dataMap, __th_2)
+                return xaBeA64Emit([rrOp, rRes, 17, 16], __th_3)
             }
         }())
         let st2 = (dg < 0 ? xaBeA64StoreGpr(dRes, rRes, st1) : st1)
@@ -906,46 +898,22 @@ func xaBeA64EmitAluOvfCore(_ opKind: Any?, _ dRes: Any?, _ dFlag: Any?, _ matFla
         }())
         return (cc, st3)
     } else {
-        let tmp0 = xaBeA64FrTmp0(fr)
-        let tmp1 = xaBeA64FrTmp1(fr)
-        let forb0 = ({
-            let f0 = (bg >= 0 ? [bg] : nil)
-            if dg >= 0 {
-                return (dg, f0)
-            } else {
-                return f0
-            }
-        }())
-        let t0 = (ag >= 0 ? ag : xaBeA64PickGprTemp(forb0))
-        let forb1 = (dg >= 0 ? [t0, dg] : [t0])
-        let t1 = (bg >= 0 ? bg : xaBeA64PickGprTemp(forb1))
-        let saveT0 = ag < 0
-        let saveT1 = (bg < 0 && !(t1 == t0))
-        let rRes = (dg >= 0 ? dg : 17)
-        let s0 = (saveT0 != nil ? xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, st) : st)
-        let s1 = (saveT1 != nil ? xaBeA64EmitStoreOff("x", t1, 29, tmp1, 17, s0) : s0)
-        let s2 = (saveT0 != nil ? xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, nil, dataMap, s1) : s1)
-        let s3 = (bg < 0 ? xaBeA64LoadOpGpr(opB, t1, locMap, vmap, fr, nil, dataMap, s2) : s2)
-        let s4 = ({
-            let __th_1 = s3
-            let __th_2 = xaBeA64Emit(["smulh", 16, t0, t1], __th_1)
-            let __th_3 = xaBeA64Emit(["mul", rRes, t0, t1], __th_2)
-            return xaBeA64Emit(["cmp-r-asr63", 16, rRes], __th_3)
-        }())
-        let s5 = (saveT1 != nil ? xaBeA64EmitLoadOff("x", t1, 29, tmp1, 17, s4) : s4)
-        let s6 = (saveT0 != nil ? xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, s5) : s5)
-        let s7 = (dg < 0 ? xaBeA64StoreGpr(dRes, rRes, s6) : s6)
-        let s8 = ({
-            if !(matFlagP != nil) {
-                return s7
-            } else {
-                let rFlg = (fg >= 0 ? fg : 16)
-                let __th_1 = s7
-                let __th_2 = xaBeA64Emit(["cset", rFlg, "ne"], __th_1)
-                return xaBeA64StoreGpr(dFlag, rFlg, __th_2)
-            }
-        }())
-        return ("ne", s8)
+        return xaBeA64EmitMulOvfCore(
+            dRes,
+            dFlag,
+            matFlagP,
+            dg,
+            fg,
+            lhs,
+            rhs,
+            ag,
+            bg,
+            locMap,
+            vmap,
+            fr,
+            dataMap,
+            st
+        )
     }
 }
 
@@ -1038,14 +1006,10 @@ func xaBeA64EmitCmpFlags(_ forbid: Any?, _ opA: Any?, _ opB: Any?, _ locMap: Any
         let __th_2 = xaBeA64LoadOpGpr(opA, 16, locMap, vmap, fr, nil, dataMap, __th_1)
         return xaBeA64Emit(["cmp-r", 16, bg], __th_2)
     } else {
-        let t0 = xaBeA64PickGprTemp(forbid)
-        let tmp0 = xaBeA64FrTmp0(fr)
         let __th_1 = st
-        let __th_2 = xaBeA64EmitStoreOff("x", t0, 29, tmp0, 17, __th_1)
-        let __th_3 = xaBeA64LoadOpGpr(opA, t0, locMap, vmap, fr, nil, dataMap, __th_2)
-        let __th_4 = xaBeA64LoadOpGpr(opB, 16, locMap, vmap, fr, nil, dataMap, __th_3)
-        let __th_5 = xaBeA64Emit(["cmp-r", t0, 16], __th_4)
-        return xaBeA64EmitLoadOff("x", t0, 29, tmp0, 17, __th_5)
+        let __th_2 = xaBeA64LoadOpGpr(opA, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+        let __th_3 = xaBeA64LoadOpGpr(opB, 16, locMap, vmap, fr, nil, dataMap, __th_2)
+        return xaBeA64Emit(["cmp-r", 17, 16], __th_3)
     }
 }
 
@@ -1265,6 +1229,11 @@ func xaBeA64EmitAddrAdd(_ addrReg: Any?, _ opBase: Any?, _ opOff: Any?, _ locMap
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64Emit(["add-r", addrReg, addrReg, og], __th_2)
+        } else if !(addrReg == 17) {
+            let __th_1 = st
+            let __th_2 = xaBeA64LoadOpGpr(opOff, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+            let __th_3 = xaBeA64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, nil, dataMap, __th_2)
+            return xaBeA64Emit(["add-r", addrReg, addrReg, 17], __th_3)
         } else {
             let t0 = xaBeA64PickGprTemp((bg >= 0 ? [addrReg, bg] : [addrReg]))
             let tmp2 = xaBeA64FrTmp2(fr)
@@ -1547,35 +1516,58 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
                 return "stlr-x"
             }
         }())
-        let t0 = xaBeA64PickGprTemp([baseReg])
-        let tmp1 = xaBeA64FrTmp1(fr)
-        let s0 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, st)
-        let s1 = ({
-            if ty == "f32" {
-                let __th_1 = s0
-                let __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30, ctmp, locMap, vmap, fr, dataMap, __th_1)
-                return xaBeA64Emit(["fmov-xs", t0, 30], __th_2)
-            } else if ty == "f64" {
-                let __th_1 = s0
-                let __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30, ctmp, locMap, vmap, fr, dataMap, __th_1)
-                return xaBeA64Emit(["fmov-xd", t0, 30], __th_2)
+        let plainIntP = (!(ty == "b1") && !(ty == "f32") && !(ty == "f64"))
+        let imm0P = (plainIntP != nil && xaAirVOpTag(opVal) == "imm-i" && xaAirVOpArg1(opVal) == 0)
+        if (plainIntP != nil && (vg >= 0 || imm0P != nil)) {
+            let vreg = (vg >= 0 ? vg : 31)
+            if disp == 0 {
+                return xaBeA64Emit([stlrOp, vreg, baseReg], st)
             } else {
-                return xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, s0)
+                let __th_1 = st
+                let __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, (areg == 17 ? 16 : 17), __th_1)
+                return xaBeA64Emit([stlrOp, vreg, areg], __th_2)
             }
-        }())
-        let s2 = ({
-            if ty == "b1" {
-                let __th_1 = s1
-                let __th_2 = xaBeA64Emit(["cmp-i", t0, 0], __th_1)
-                return xaBeA64Emit(["cset", t0, "ne"], __th_2)
-            } else {
-                return s1
-            }
-        }())
-        let __th_1 = s2
-        let __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, (areg == 17 ? 16 : 17), __th_1)
-        let __th_3 = xaBeA64Emit([stlrOp, t0, areg], __th_2)
-        return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, __th_3)
+        } else if (plainIntP != nil && disp == 0) {
+            let vreg = (baseReg == 16 ? 17 : 16)
+            let __th_1 = st
+            let __th_2 = xaBeA64LoadOpGpr(opVal, vreg, locMap, vmap, fr, nil, dataMap, __th_1)
+            return xaBeA64Emit([stlrOp, vreg, baseReg], __th_2)
+        } else if (plainIntP != nil && !(baseReg == 16) && !(baseReg == 17) && disp >= -4095 && disp <= 4095) {
+            let __th_1 = st
+            let __th_2 = xaBeA64LoadOpGpr(opVal, 16, locMap, vmap, fr, nil, dataMap, __th_1)
+            let __th_3 = xaBeA64EmitAddOff(17, baseReg, disp, 17, __th_2)
+            return xaBeA64Emit([stlrOp, 16, 17], __th_3)
+        } else {
+            let t0 = xaBeA64PickGprTemp([baseReg])
+            let tmp1 = xaBeA64FrTmp1(fr)
+            let s0 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, st)
+            let s1 = ({
+                if ty == "f32" {
+                    let __th_1 = s0
+                    let __th_2 = xaBeA64LoadOpFprTypedWithTmp(opVal, "f32", 30, ctmp, locMap, vmap, fr, dataMap, __th_1)
+                    return xaBeA64Emit(["fmov-xs", t0, 30], __th_2)
+                } else if ty == "f64" {
+                    let __th_1 = s0
+                    let __th_2 = xaBeA64LoadOpFprWithTmp(opVal, 30, ctmp, locMap, vmap, fr, dataMap, __th_1)
+                    return xaBeA64Emit(["fmov-xd", t0, 30], __th_2)
+                } else {
+                    return xaBeA64LoadOpGpr(opVal, t0, locMap, vmap, fr, nil, dataMap, s0)
+                }
+            }())
+            let s2 = ({
+                if ty == "b1" {
+                    let __th_1 = s1
+                    let __th_2 = xaBeA64Emit(["cmp-i", t0, 0], __th_1)
+                    return xaBeA64Emit(["cset", t0, "ne"], __th_2)
+                } else {
+                    return s1
+                }
+            }())
+            let __th_1 = s2
+            let __th_2 = xaBeA64EmitAddOff(areg, baseReg, disp, (areg == 17 ? 16 : 17), __th_1)
+            let __th_3 = xaBeA64Emit([stlrOp, t0, areg], __th_2)
+            return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, __th_3)
+        }
     } else if ty == "f64" {
         if vx >= 0 {
             return xaBeA64EmitStoreOff("d", vx, baseReg, disp, (baseReg == 17 ? 16 : 17), st)
@@ -1600,6 +1592,12 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             let __th_3 = xaBeA64Emit(["cmp-i", 16, 0], __th_2)
             let __th_4 = xaBeA64Emit(["cset", 16, "ne"], __th_3)
             return xaBeA64EmitStoreOff("b", 16, baseReg, disp, 17, __th_4)
+        } else if xaBeA64OffDirectP(disp, 1) != nil {
+            let __th_1 = st
+            let __th_2 = xaBeA64LoadOpGpr(opVal, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+            let __th_3 = xaBeA64Emit(["cmp-i", 17, 0], __th_2)
+            let __th_4 = xaBeA64Emit(["cset", 17, "ne"], __th_3)
+            return xaBeA64EmitStoreOff("b", 17, baseReg, disp, 17, __th_4)
         } else {
             let t0 = xaBeA64PickGprTemp([baseReg])
             let tmp1 = xaBeA64FrTmp1(fr)
@@ -1632,8 +1630,7 @@ func xaBeA64StoreToMem(_ ty: Any?, _ baseReg: Any?, _ disp: Any?, _ opVal: Any?,
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opVal, 16, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64EmitStoreOff(wk, 16, baseReg, disp, 17, __th_2)
-        } else if (xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != nil &&
-            (xaAirVOpTag(opVal) == "imm-i" || xaAirVOpTag(opVal) == "imm-nil")) {
+        } else if xaBeA64OffDirectP(disp, xaBeA64WkScale(wk)) != nil {
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(opVal, 17, locMap, vmap, fr, nil, dataMap, __th_1)
             return xaBeA64EmitStoreOff(wk, 17, baseReg, disp, 17, __th_2)
@@ -1734,6 +1731,7 @@ func xaBeA64EmitStore(_ args: Any?, _ atomP: Any?, _ locMap: Any?, _ vmap: Any?,
 func xaBeA64EmitIdxAddr(_ areg: Any?, _ opBase: Any?, _ opIdx: Any?, _ opSc: Any?, _ opDisp: Any?, _ locMap: Any?, _ vmap: Any?, _ fr: Any?, _ dataMap: Any?, _ st: Any?) -> Any? {
     let bVarP = xaAirVOpTag(opBase) == "var"
     let bg = (bVarP != nil ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opBase), locMap, vmap, fr)) : -1)
+    let ig = (xaAirVOpTag(opIdx) == "var" ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opIdx), locMap, vmap, fr)) : -1)
     let scVarP = (opSc != nil && xaAirVOpTag(opSc) == "var")
     let sg = (scVarP != nil ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opSc), locMap, vmap, fr)) : -1)
     let dispVarP = (opDisp != nil && xaAirVOpTag(opDisp) == "var")
@@ -1750,48 +1748,74 @@ func xaBeA64EmitIdxAddr(_ areg: Any?, _ opBase: Any?, _ opIdx: Any?, _ opSc: Any
     }())
     let dispImmP = (opDisp == nil || xaAirVOpTag(opDisp) == "imm-i")
     let dispVal = ((opDisp != nil && dispImmP != nil) ? xaAirVOpArg1(opDisp) : 0)
-    let forb0 = (bg >= 0 ? [areg, bg] : [areg])
-    let forb1 = (sg >= 0 ? (sg, forb0) : forb0)
-    let forb = (dg >= 0 ? (dg, forb1) : forb1)
-    let t0 = xaBeA64PickGprTemp(forb)
-    let tmp1 = xaBeA64FrTmp1(fr)
-    let s0 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, st)
-    let s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, s0)
-    let s2 = ({
+    let sh = ({
         if scVal == 1 {
-            return s1
+            return 0
         } else if scVal == 2 {
-            return xaBeA64Emit(["ubfm", t0, t0, 63, 62], s1)
+            return 1
         } else if scVal == 4 {
-            return xaBeA64Emit(["ubfm", t0, t0, 62, 61], s1)
+            return 2
         } else if scVal == 8 {
-            return xaBeA64Emit(["ubfm", t0, t0, 61, 60], s1)
-        } else if scVal >= 0 {
-            let __th_1 = s1
-            let __th_2 = xaBeA64EmitImm64(17, scVal, __th_1)
-            return xaBeA64Emit(["mul", t0, t0, 17], __th_2)
+            return 3
         } else {
-            let __th_1 = s1
-            let __th_2 = xaBeA64LoadOpGpr(opSc, 17, locMap, vmap, fr, nil, dataMap, __th_1)
-            return xaBeA64Emit(["mul", t0, t0, 17], __th_2)
+            return -1
         }
     }())
-    let s3 = ({
-        if (opDisp != nil && !(dispImmP != nil)) {
-            let __th_1 = s2
-            let __th_2 = xaBeA64LoadOpGpr(opDisp, 17, locMap, vmap, fr, nil, dataMap, __th_1)
-            return xaBeA64Emit(["add-r", t0, t0, 17], __th_2)
+    if (!(areg == 17) && dispImmP != nil && sh >= 0) {
+        let ri = ((ig >= 0 && !(ig == areg)) ? ig : 17)
+        let s0 = (ri == 17 ? xaBeA64LoadOpGpr(opIdx, 17, locMap, vmap, fr, nil, dataMap, st) : st)
+        let rb = ((bg >= 0 && !(bg == areg)) ? bg : areg)
+        let s1 = (rb == areg ? xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, s0) : s0)
+        let s2 = (sh == 0 ? xaBeA64Emit(["add-r", areg, rb, ri], s1) : xaBeA64Emit(["add-r-lsl", areg, rb, ri, sh], s1))
+        if !(dispVal == 0) {
+            return xaBeA64EmitAddOff(areg, areg, dispVal, 17, s2)
         } else {
             return s2
         }
-    }())
-    let s4 = ({
-        let __th_1 = s3
-        let __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
-        return xaBeA64Emit(["add-r", areg, areg, t0], __th_2)
-    }())
-    let s5 = ((dispImmP != nil && !(dispVal == 0)) ? xaBeA64EmitAddOff(areg, areg, dispVal, 17, s4) : s4)
-    return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, s5)
+    } else {
+        let forb0 = (bg >= 0 ? [areg, bg] : [areg])
+        let forb1 = (sg >= 0 ? (sg, forb0) : forb0)
+        let forb = (dg >= 0 ? (dg, forb1) : forb1)
+        let t0 = xaBeA64PickGprTemp(forb)
+        let tmp1 = xaBeA64FrTmp1(fr)
+        let s0 = xaBeA64EmitStoreOff("x", t0, 29, tmp1, 17, st)
+        let s1 = xaBeA64LoadOpGpr(opIdx, t0, locMap, vmap, fr, nil, dataMap, s0)
+        let s2 = ({
+            if scVal == 1 {
+                return s1
+            } else if scVal == 2 {
+                return xaBeA64Emit(["ubfm", t0, t0, 63, 62], s1)
+            } else if scVal == 4 {
+                return xaBeA64Emit(["ubfm", t0, t0, 62, 61], s1)
+            } else if scVal == 8 {
+                return xaBeA64Emit(["ubfm", t0, t0, 61, 60], s1)
+            } else if scVal >= 0 {
+                let __th_1 = s1
+                let __th_2 = xaBeA64EmitImm64(17, scVal, __th_1)
+                return xaBeA64Emit(["mul", t0, t0, 17], __th_2)
+            } else {
+                let __th_1 = s1
+                let __th_2 = xaBeA64LoadOpGpr(opSc, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+                return xaBeA64Emit(["mul", t0, t0, 17], __th_2)
+            }
+        }())
+        let s3 = ({
+            if (opDisp != nil && !(dispImmP != nil)) {
+                let __th_1 = s2
+                let __th_2 = xaBeA64LoadOpGpr(opDisp, 17, locMap, vmap, fr, nil, dataMap, __th_1)
+                return xaBeA64Emit(["add-r", t0, t0, 17], __th_2)
+            } else {
+                return s2
+            }
+        }())
+        let s4 = ({
+            let __th_1 = s3
+            let __th_2 = xaBeA64LoadOpGpr(opBase, areg, locMap, vmap, fr, nil, dataMap, __th_1)
+            return xaBeA64Emit(["add-r", areg, areg, t0], __th_2)
+        }())
+        let s5 = ((dispImmP != nil && !(dispVal == 0)) ? xaBeA64EmitAddOff(areg, areg, dispVal, 17, s4) : s4)
+        return xaBeA64EmitLoadOff("x", t0, 29, tmp1, 17, s5)
+    }
 }
 
 /// Test whether an optional indexed-memory displacement operand is absent or immediate zero.
