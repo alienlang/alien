@@ -1057,13 +1057,17 @@
          (emit-lz-matches (strbuf-push-byte! sb (fxand nb 255)) (fxshr nb 8) (fx- nc 8) (fx- k 1)))
         (t (emit-lz-matches sb nb nc (fx- k 1)))))))
 
-;; Verifies chunked zlib-inflate-png handles >260k LZ77 matches in O(1) stack on Wasm32 --wasm-no-tail-call.
+;; Verifies chunked zlib-inflate-png handles >260k LZ77 matches in O(1) stack on Wasm32 --wasm-no-tail-call,
+;; and direct streaming helpers reject 61-bit wrapping height without div-by-zero.
 (def- test-chunked-inflate-stack-safe () -> bool
   (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 460000) 120) 1))
-         (z (strbuf-to-str (emit-lz-matches sb0 99 11 260112))))
-    (match (pz/zlib-inflate-png z 0 (len z) 67108865)
-      ((res/Err m) (equal m "deflate: output exceeds limit"))
-      ((res/Ok _) nil))))
+         (z (strbuf-to-str (emit-lz-matches sb0 99 11 260112)))
+         (wrap-ok (and (res/err-p (pz/zlib-inflate-direct-stream "x" nil 100 1 576460752303423488 4))
+                       (res/err-p (pz/zlib-inflate-direct-pal8 "x" nil 100 1 576460752303423488 (u8-vec-make 1024 0))))))
+    (and wrap-ok
+         (match (pz/zlib-inflate-png z 0 (len z) 67108865)
+           ((res/Err m) (equal m "deflate: output exceeds limit"))
+           ((res/Ok _) nil)))))
 
 ;; Runs all png pure tests.
 (def main () -> str

@@ -72,15 +72,21 @@
              (nc (fxand (fxxor (fxshl c 8) (i64-vec-ref tb idx)) (U32-MASK))))
         (crc32-loop tb s (fx+ i 1) n nc))))
 
-  ;; Compute Ogg CRC-32 over slice `[from, to)` of `s`.
+  ;; Compute Ogg CRC-32 over slice `[from, to)` of `s` (returns 0 on out-of-range bounds).
   (def ogg-crc32 ((tb i64-vec) (s str) (from i64) (to i64)) -> i64
-    (crc32-loop tb s from to 0))
+    (let ((n (len s)))
+      (if (or (fx< from 0) (fx> to n) (fx>= from to))
+        0
+        (crc32-loop tb s from to 0))))
 
   ;; Compute Ogg page CRC-32 over `s[base .. base + page-len)`, treating checksum bytes `[base+22 .. base+26)` as 0.
   (def ogg-crc32-page ((tb i64-vec) (s str) (base i64) (page-len i64)) -> i64
-    (let* ((c1 (crc32-loop tb s base (fx+ base 22) 0))
-           (c2 (crc32-loop tb "\x00\x00\x00\x00" 0 4 c1)))
-      (crc32-loop tb s (fx+ base 26) (fx+ base page-len) c2)))
+    (let ((n (len s)))
+      (if (or (fx< base 0) (fx< page-len 27) (fx> page-len (fx- n base)))
+        0
+        (let* ((c1 (crc32-loop tb s base (fx+ base 22) 0))
+               (c2 (crc32-loop tb "\x00\x00\x00\x00" 0 4 c1)))
+          (crc32-loop tb s (fx+ base 26) (fx+ base page-len) c2)))))
 
   ;; ===========================================================================
   ;; RFC 7845 Data Structures & Header Parsers
@@ -383,13 +389,21 @@
 
   ;; Build a canonical 19-byte RFC 7845 `OpusHead` packet (version 1, family 0).
   (def ogg-build-opus-head ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)) -> (res/Result str str)
-    (if (or (fx< channels 1) (fx> channels 2))
-      (res/Err "opus_ogg: family-0 channels must be 1 or 2")
-      (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 19) "OpusHead"))
-             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 1) channels))
-             ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! s1 (fxand pre-skip 65535)) input-rate))
-             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-u16! s2 (fxand output-gain 65535)) 0)))
-        (res/Ok (strbuf-to-str s3)))))
+    (cond
+      ((or (fx< channels 1) (fx> channels 2))
+       (res/Err "opus_ogg: family-0 channels must be 1 or 2"))
+      ((or (fx< pre-skip 0) (fx> pre-skip 65535))
+       (res/Err "opus_ogg: pre-skip out of u16 range"))
+      ((or (fx< input-rate 0) (fx> input-rate (U32-MASK)))
+       (res/Err "opus_ogg: input-rate out of u32 range"))
+      ((or (fx< output-gain -32768) (fx> output-gain 32767))
+       (res/Err "opus_ogg: output-gain out of s16 range"))
+      (t
+       (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 19) "OpusHead"))
+              ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 1) channels))
+              ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u16! s1 pre-skip) input-rate))
+              ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-u16! s2 (fxand output-gain 65535)) 0)))
+         (res/Ok (strbuf-to-str s3))))))
 
   ;; Push length-prefixed comment strings onto `sb`.
   (def- push-tag-comments ((sb !strbuf) (cmts (list str))) -> !strbuf
@@ -466,30 +480,35 @@
            (let* ((next-g (fx+ gran (toc/opuspacket-total-samples-48k parsed)))
                   (pg-g (if (and is-last (fx>= end-gran 0) (fx< end-gran next-g)) end-gran next-g))
                   (flags (if is-last 4 0)))
-             (match (ogg-build-page tb flags pg-g serial seq (list pkt))
-               ((res/Err e) (res/Err e))
-               ((res/Ok pg)
-                (mux-audio-pages tb serial (fx+ seq 1) pg-g end-gran (cdr pkts)
-                                 (strbuf-push-str! sb pg))))))))))
+             (if (fx< pg-g gran)
+               (res/Err "opus_ogg: total_pcm_frames smaller than preceding page granule")
+               (match (ogg-build-page tb flags pg-g serial seq (list pkt))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pg)
+                  (mux-audio-pages tb serial (fx+ seq 1) pg-g end-gran (cdr pkts)
+                                   (strbuf-push-str! sb pg)))))))))))
 
   ;; Mux Opus audio packets into a canonical RFC 7845 single-stream family-0 Ogg Opus byte stream.
   ;; `total-pcm-frames` (`< 0` to disable EOS end-trimming) sets the exact final EOS granule `pre-skip + total-pcm-frames`.
   (def ogg-mux-opus ((channels i64) (pre-skip i64) (input-rate i64) (output-gain i64)
                      (serial i64) (vendor str) (packets (list str)) (total-pcm-frames i64))
     -> (res/Result str str)
-    (if (null packets)
-      (res/Err "opus_ogg: cannot mux empty packet list")
-      (match (ogg-build-opus-head channels pre-skip input-rate output-gain)
-        ((res/Err e) (res/Err e))
-        ((res/Ok head-pkt)
-         (let* ((tb (ogg-crc32-table))
-                (tags-pkt (ogg-build-opus-tags vendor nil))
-                (end-gran (if (fx>= total-pcm-frames 0) (fx+ pre-skip total-pcm-frames) -1)))
-           (match (ogg-build-page tb 2 0 serial 0 (list head-pkt))
-             ((res/Err e) (res/Err e))
-             ((res/Ok p0)
-              (match (ogg-build-page tb 0 0 serial 1 (list tags-pkt))
-                ((res/Err e) (res/Err e))
-                ((res/Ok p1)
-                 (let (((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 256) p0) p1)))
-                   (mux-audio-pages tb serial 2 0 end-gran packets sb))))))))))))
+    (cond
+      ((null packets) (res/Err "opus_ogg: cannot mux empty packet list"))
+      ((fx> total-pcm-frames 1152921504606781440)
+       (res/Err "opus_ogg: total_pcm_frames exceeds max granule"))
+      (t
+       (match (ogg-build-opus-head channels pre-skip input-rate output-gain)
+         ((res/Err e) (res/Err e))
+         ((res/Ok head-pkt)
+          (let* ((tb (ogg-crc32-table))
+                 (tags-pkt (ogg-build-opus-tags vendor nil))
+                 (end-gran (if (fx>= total-pcm-frames 0) (fx+ pre-skip total-pcm-frames) -1)))
+            (match (ogg-build-page tb 2 0 serial 0 (list head-pkt))
+              ((res/Err e) (res/Err e))
+              ((res/Ok p0)
+               (match (ogg-build-page tb 0 0 serial 1 (list tags-pkt))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok p1)
+                  (let (((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 256) p0) p1)))
+                    (mux-audio-pages tb serial 2 0 end-gran packets sb)))))))))))))

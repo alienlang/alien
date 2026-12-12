@@ -83,6 +83,15 @@
       ((not (fx= (sb/sb-state-world st4) 4)) 305)
       ((not (fx= (sb/sb-state-world st5) 5)) 306)
       ((not (fx= (sb/sb-state-world st6) 0)) 307)
+      ;; Regression: negative signed i32 body field (u32 >= 2^31) must be rejected by sb-restore.
+      ((let* ((snap (sb/sb-snapshot st0))
+              (b0 (gcore/ag-agst-body snap))
+              ((sbb !strbuf) (strbuf-new (len b0)))
+              ((sbb !strbuf) (strbuf-push-str! sbb (sub b0 0 8)))
+              ((sbb !strbuf) (strbuf-push-u32! sbb 4294967295))
+              ((sbb !strbuf) (strbuf-push-str! sbb (sub b0 12 (len b0))))
+              (evil (gcore/ag-encode-agst (sb/sb-schema-hash) 0 0 0 0 0 0 (sb/sb-fixed-dt-us) 0 "" (strbuf-to-str sbb))))
+         (not (r/err-p (sb/sb-restore evil)))) 308)
       (t 0))))
 
 (def main () -> i64

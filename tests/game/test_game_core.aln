@@ -164,6 +164,9 @@
       ((gcol/circle-circle-hit? 0.0 0.0 1.0e200 3.0e200 0.0 1.0e200) 628)
       ((not (gcol/circleaabbhit-hit (gcol/circle-aabb-test 0.0 0.0 1.0e200 0.0 0.0 10.0 10.0))) 629)
       ((gcol/circleaabbhit-hit (gcol/circle-aabb-test 0.0 0.0 1.0e200 2.0e200 0.0 10.0 10.0)) 630)
+      ;; collide.aln center inside huge finite box where rx+rw overflows f64 must pick exact shallowest axis (+y).
+      ((let ((lh (gcol/circle-aabb-test 1.7e308 1.7e308 1.0 1.0e308 1.0e308 1.0e308 1.0e308)))
+         (or (not (gcol/circleaabbhit-hit lh)) (not (f64= (gcol/circleaabbhit-ny lh) 1.0)))) 638)
       ;; draw.aln out-of-i32 header dimensions must fail closed to "" on finish without trapping in begin
       ((not (fx= (len (gdraw/agdl-finish (gdraw/agdl-begin 4294967296 640 0 1 1 0 1024))) 0)) 631)
       ;; soa.aln pairwise step with 2,500 entities must stay O(1) stack on Wasm32 --wasm-no-tail-call

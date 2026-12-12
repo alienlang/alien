@@ -221,11 +221,18 @@
            ((r/Err rc) (cons rc st))
            ((r/Ok ov-opt) (cons 1 (step-one st inp ov-opt dt-us))))))))
 
+  ;; Overflow-free f64 remainder for canyon scroll offsets (avoids f64->int trap on huge restored floats).
+  (def- safe-fmod4 ((v f64)) -> f64
+    (let ((q (f64/ v 4.0)))
+      (if (or (not (f64= (f64- q q) 0.0)) (f64< q -4.5e15) (f64> q 4.5e15))
+        0.0
+        (f64- v (f64* (gcore/ag-i64->f64 (f64->int q)) 4.0)))))
+
   (def- emit-canyon ((db gdraw/AgDrawBuf) (k i64) (zsc f64) (camx f64) (camy f64)
                      (cx f64) (cy f64) (focal f64) (cr f64) (sr f64) (mut-gen i64)) -> gdraw/AgDrawBuf
     (if (fx< k 0)
       db
-      (let* ((frac (f64- zsc (f64* (gcore/ag-i64->f64 (f64->int (f64/ zsc 4.0))) 4.0)))
+      (let* ((frac (safe-fmod4 zsc))
              (z0 (f64+ 1.6 (f64- (f64* (gcore/ag-i64->f64 k) 4.0) frac)))
              (z1 (f64+ z0 4.0))
              (wpos (f64+ zsc z0))

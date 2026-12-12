@@ -96,5 +96,7 @@
         (need (equal (fmt-hit u1) "0:22:5") "unsorted linemap picks maximal pc<=100 (tie breaks to latest)")
         (need (equal (fmt-hit u2) "0:10:1") "unsorted linemap finds fn=1 past leading fn=2 entry")
         (need (equal (fmt-hit u3) "none") "unsorted linemap returns none when no pc<=8")
+        ;; Regression: 61-bit signed fixnum wrap in ambs-chunk-count must return 1, never 0.
+        (need (= (s/ambs-chunk-count 1152921504606846975 1152921504606846975) 1) "ambs-chunk-count I61_MAX no wrap")
         (print "[PASS] Touch ambp_stream: 8-chunk 5,000-op AMBS v2 + fail-closed guards + AOT line map")
         0))))
