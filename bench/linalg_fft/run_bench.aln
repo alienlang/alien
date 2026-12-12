@@ -96,40 +96,89 @@
       (at r 1)
       (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
 
+;; Resolves an executable checking ordered env keys first, then PATH fallback.
+(def- locate-env ((envs (list str)) (fallback str)) -> str (!fs-ro !exec)
+  (cond
+    ((pairp envs)
+     (let* ((v (getenv-str (car envs))) (p (if (fx> (len v) 0) (locate-tool v) "")))
+       (if (fx> (len p) 0) p (locate-env (cdr envs) fallback))))
+    (t (locate-tool fallback))))
+
+;; Strips URL/path suffixes and +build tags from tool version banners.
+(def- clean-ver ((raw str)) -> str
+  (let* ((ln (s/trim (car (s/split-lines raw))))
+         (i1 (string-find ln " (" 0))
+         (s1 (if (and (fx>= i1 0) (or (s/contains ln "://") (s/contains ln "/"))) (s/trim (sub ln 0 i1)) ln))
+         (i2 (string-find s1 "+" 0)))
+    (if (fx>= i2 0) (s/trim (sub s1 0 i2)) s1)))
+
+;; Runs C ASan+UBSan+LSan on representative workloads before timing.
+(def- run-c-sanitizers ((repo str) (san-cc str) (tmp-dir str)) -> bool (!io !fs-ro !exec)
+  (if (equal san-cc "")
+    (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer compiler not found") nil)
+    (let* ((bin (sh/path-join tmp-dir "c_san"))
+           (r (sh/exec-in-dir repo nil
+                (list san-cc "-std=c11" "-O1" "-g" "-no-pie" "-ffp-contract=off" "-pthread"
+                      "-fsanitize=address,undefined,leak" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"
+                      "bench/linalg_fft/baseline.c" "-lm" "-o" bin) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer link unavailable") nil)
+        (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1:halt_on_error=1:hard_rss_limit_mb=512")
+                          (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+               (checks (list "fft_64k" "fft2_512" "gemm_256_1c" "lu_solve_256" "chol_256" "qr_256")))
+          (san-check-loop repo env bin checks))))))
+
+;; Executes each sanitized C workload with 1 rep and fails closed on any sanitizer error.
+(def- san-check-loop ((repo str) (env (list (pair str (? str)))) (bin str) (ws (list str))) -> bool (!io !fs-ro !exec)
+  (if (null ws)
+    (progn (print "[PASS] C ASan+UBSan+LSan clean on representative FFT/BLAS/LAPACK workloads.") t)
+    (let* ((w (car ws)) (r (sh/exec-in-dir repo env (list bin w "1") "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 2)) ""))
+        (san-check-loop repo env bin (cdr ws))
+        (error (cat "C sanitizer failed on " w ": " (at r 2) " " (at r 1)))))))
+
+;; Captures clean portable tool versions for results.json provenance.
+(def- collect-versions ((repo str) (gcc str) (san-cc str) (rustc str) (go-bin str) (node-bin str) (py-bin str)) -> any (!fs-ro !exec)
+  (let* ((cv (if (equal gcc "") "skip" (clean-ver (checked-cmd repo (list gcc "--version") "cc version"))))
+         (sv (if (equal san-cc "") "skip" (clean-ver (checked-cmd repo (list san-cc "--version") "san version"))))
+         (rv (if (equal rustc "") "skip" (clean-ver (checked-cmd repo (list rustc "--version") "rustc version"))))
+         (gv (if (equal go-bin "") "skip" (clean-ver (checked-cmd repo (list go-bin "version") "go version"))))
+         (nv (if (equal node-bin "") "skip" (cat "Node " (s/trim (checked-cmd repo (list node-bin "--version") "node version")))))
+         (pv (if (equal py-bin "") "skip"
+               (s/trim (checked-cmd repo (list py-bin "-c"
+                         "import numpy,sys;print('Python '+'.'.join(map(str,sys.version_info[:3]))+' / NumPy '+numpy.__version__)") "py version")))))
+    (map-from-pairs
+      (list (cons "alien" "-O2 --strict-types") (cons "c" cv) (cons "sanitizer" sv)
+            (cons "rust" rv) (cons "go" gv) (cons "node" nv) (cons "python" pv)))))
+
 ;; Builds all available comparison arms in tmp-dir and prints [SKIP] for missing optional tools.
-(def- build-arms ((repo str) (alien-bin str) (tmp-dir str)) -> (list ArmSpec) (!io !fs-ro !exec)
+(def- build-arms ((repo str) (alien-bin str) (tmp-dir str)
+                  (gcc str) (rustc str) (go-bin str) (node-bin str) (py-bin str)) -> (list ArmSpec) (!io !fs-ro !exec)
   (let* ((a-bin (sh/path-join tmp-dir "alien_arm"))
          (_ba (checked-cmd repo (list alien-bin "-O2" "--strict-types" "--lib-dir" "lib"
                                       "--file" "bench/linalg_fft/alien_arm.aln" "--bin" a-bin) "alien build"))
          (arm-a (make-armspec "alien" (list a-bin "--call" "main" "--") ""))
-         (gcc (locate-tool "gcc"))
          (arm-c (if (equal gcc "")
                   (progn (print "[SKIP] linalg_fft C -O3 AVX2 arm: gcc not found") (make-armspec "c" nil "gcc not found"))
                   (let ((cb (sh/path-join tmp-dir "c_arm")))
                     (checked-cmd repo (list gcc "-O3" "-mavx2" "-mfma" "-std=c11" "-Wall" "-Wextra" "-pthread"
                                             "bench/linalg_fft/baseline.c" "-o" cb "-lm") "C build")
                     (make-armspec "c" (list cb) ""))))
-         (rustc (locate-tool "rustc"))
          (arm-rs (if (equal rustc "")
                    (progn (print "[SKIP] linalg_fft Rust -O AVX2 arm: rustc not found") (make-armspec "rust" nil "rustc not found"))
                    (let ((rb (sh/path-join tmp-dir "rs_arm")))
                      (checked-cmd repo (list rustc "--edition=2021" "-O" "-C" "target-feature=+avx2,+fma"
                                              "bench/linalg_fft/baseline.rs" "-o" rb) "Rust build")
                      (make-armspec "rust" (list rb) ""))))
-         (go-bin (locate-tool "go"))
          (arm-go (if (equal go-bin "")
                    (progn (print "[SKIP] linalg_fft Go arm: go not found") (make-armspec "go" nil "go not found"))
                    (let ((gb (sh/path-join tmp-dir "go_arm")))
                      (checked-cmd repo (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOPROXY=off" "GO111MODULE=off"
                                              "CGO_ENABLED=0" go-bin "build" "-o" gb "bench/linalg_fft/baseline.go") "Go build")
                      (make-armspec "go" (list gb) ""))))
-         (node-bin (let ((n1 (locate-tool "/usr/bin/node"))) (if (equal n1 "") (locate-tool "node") n1)))
          (arm-js (if (equal node-bin "")
                    (progn (print "[SKIP] linalg_fft Node arm: node not found") (make-armspec "node" nil "node not found"))
                    (make-armspec "node" (list node-bin "bench/linalg_fft/baseline.js") "")))
-         (py-env (getenv-str "ALIEN_PYTHON_BIN"))
-         (py-path (locate-tool "python3"))
-         (py-bin (find-numpy-py (list py-env py-path "/usr/bin/python3")))
          (arm-np (if (equal py-bin "")
                    (progn (print "[SKIP] linalg_fft NumPy arm: python3 with numpy not found")
                           (make-armspec "numpy" nil "numpy not found"))
@@ -323,21 +372,31 @@
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((opts (parse-cli (cdr (sys-argv)) 7 ""))
          (n-rounds (car opts))
-         (out-json (cdr opts))
+         (out-arg (cdr opts))
+         (out-json (if (fx> (len out-arg) 0) out-arg (getenv-str "ALIEN_OUT_JSON")))
          (repo (resolve-repo))
          (alien-env (getenv-str "ALIEN_BIN"))
          (alien-bin (if (fx> (len alien-env) 0) alien-env (sh/path-join repo "build/alien")))
+         (gcc (locate-env (list "ALIEN_CC" "ALIEN_GCC" "CC") "gcc"))
+         (san-cc (locate-env (list "ALIEN_SANITIZER_CC" "ALIEN_CC" "ALIEN_GCC") "clang"))
+         (rustc (locate-env (list "ALIEN_RUSTC" "RUSTC") "rustc"))
+         (go-bin (locate-env (list "ALIEN_GO" "GO") "go"))
+         (node-bin (let ((n0 (locate-env (list "ALIEN_NODE_BIN") "/usr/bin/node")))
+                     (if (equal n0 "") (locate-tool "node") n0)))
+         (py-bin (find-numpy-py (list (getenv-str "ALIEN_PYTHON_BIN") (locate-tool "python3") "/usr/bin/python3")))
          (pins (bench-pins))
-         (up-before (read-uptime))
          (tmp-dir (sh/mktemp-dir "bench_linalg_fft")))
     (if (null tmp-dir)
       (error "failed to create temp dir")
       (let* ((_h1 (print (cat "=== Alien FFT & Dense Linear Algebra 6-Language Benchmark (rounds=" (str n-rounds) ") ===")))
-             (_h2 (print (cat "uptime (start): " up-before)))
              (_h3 (if (equal (benchpins-command pins) "")
                     (print "[SKIP] CPU pinning: taskset not found")
                     (print (cat "CPU pinning: taskset -c " (benchpins-single pins) " (1c), taskset -c " (benchpins-multi pins) " (8c)"))))
-             (arms (build-arms repo alien-bin tmp-dir))
+             (tv (collect-versions repo gcc san-cc rustc go-bin node-bin py-bin))
+             (san-ok (run-c-sanitizers repo san-cc tmp-dir))
+             (arms (build-arms repo alien-bin tmp-dir gcc rustc go-bin node-bin py-bin))
+             (up-before (read-uptime))
+             (_h2 (print (cat "uptime (start): " up-before)))
              (_t1 (print ""))
              (_t2 (print "| Workload | Alien -O2 (ms) | Alien before (ms) | C -O3 AVX2 (ms) | Rust -O AVX2 (ms) | Go (ms) | Node (ms) | NumPy (ms) |"))
              (_t3 (print "|---|---:|---:|---:|---:|---:|---:|---:|"))
@@ -348,14 +407,20 @@
              (_h6 (print "[PASS] All arm checksums and numerical residuals verified."))
              (_wj (if (fx> (len out-json) 0)
                     (write-file out-json
-                      (sjson/encode-pretty
-                        (map-from-pairs
-                          (list (cons "rounds" n-rounds)
-                                (cons "uptime_start" up-before)
-                                (cons "uptime_end" up-after)
-                                (cons "cpu_1c" (benchpins-single pins))
-                                (cons "cpu_8c" (benchpins-multi pins))
-                                (cons "workloads" (map-from-pairs jrows))))))
+                      (cat (sjson/encode-pretty
+                             (map-from-pairs
+                               (list (cons "schema" 1)
+                                     (cons "suite" "linalg_fft")
+                                     (cons "rounds" n-rounds)
+                                     (cons "timing_mode" "in_process_wall_ms")
+                                     (cons "c_sanitizers" (sjson/json-bool san-ok))
+                                     (cons "tool_versions" tv)
+                                     (cons "uptime_start" up-before)
+                                     (cons "uptime_end" up-after)
+                                     (cons "cpu_1c" (benchpins-single pins))
+                                     (cons "cpu_8c" (benchpins-multi pins))
+                                     (cons "workloads" (map-from-pairs jrows)))))
+                           "\n"))
                     t))
              (_rm (sh/rm-rf tmp-dir)))
         0))))

@@ -43,9 +43,11 @@
   (let ((p (locate tool)))
     (if (equal p "") (error (cat "[SKIP] json_web bench: " tool " not found")) p)))
 
-;; First line of a tool banner, with no installation path.
+;; First line of a tool banner, with no installation path or build suffix.
 (def- version ((bin str) (opt str)) -> str !exec
-  (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+  (let* ((ln (car (s/split-lines (stdout (checked (list bin opt) "tool version")))))
+         (i (string-find ln "+" 0)))
+    (if (fx>= i 0) (sub ln 0 i) ln)))
 
 ;; Builds one standard-library comparator; module downloads stay disabled for Go.
 (def- compiled ((name str) (tool str) (src str) (dir str) (works (list str))) -> (list Arm) (!io !fs-ro !exec)
@@ -76,8 +78,8 @@
             (compiled "c" (sh/getenv-or "ALIEN_CC" "gcc") (cat src "/baseline.c") dir json-only)
             (compiled "rust" "rustc" (cat src "/baseline.rs") dir json-only)
             (compiled "go" "go" (cat src "/baseline.go") dir (all-works))
-            (interpreted "node" "/usr/bin/node" (list (cat src "/baseline.js")) (all-works))
-            (interpreted "python" "/usr/bin/python3" (list "-I" (cat src "/baseline.py"))
+            (interpreted "node" (sh/getenv-or "ALIEN_NODE_BIN" "/usr/bin/node") (list (cat src "/baseline.js")) (all-works))
+            (interpreted "python" (sh/getenv-or "ALIEN_PYTHON_BIN" "/usr/bin/python3") (list "-I" (cat src "/baseline.py"))
                          (list "json" "sjson" "jsonl" "jsonrpc" "sse" "jwt-hs256" "semver" "glob")))))
 
 ;; Leaves timeouts, affinity and environment setup outside the wait4 measurement.
