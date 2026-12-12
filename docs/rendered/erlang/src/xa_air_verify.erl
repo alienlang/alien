@@ -1905,10 +1905,19 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                 true -> E2_1;
                 false -> xa_air_v_push_err(E2_1, FnName, BlkName, Src, "l.loadx base must be val or ptr")
             end,
-            case ((not (Ity =:= nil orelse Ity =:= [])) andalso al_truthy(xa_air_v_type_is_p(Ity, "i64"))) of
-                true -> E3_1;
-                false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, "l.loadx index must be i64")
-            end;
+            xa_air_v_check_idx_tail(
+                Rem_1,
+                nil,
+                Valtbl,
+                FnName,
+                BlkName,
+                Src,
+                "l.loadx",
+                case ((not (Ity =:= nil orelse Ity =:= [])) andalso al_truthy(xa_air_v_type_is_p(Ity, "i64"))) of
+                    true -> E3_1;
+                    false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, "l.loadx index must be i64")
+                end
+            );
             false -> case ((Opstr =:= "l.store") orelse
                 (Opstr =:= "l.store.vol") orelse
                 (Opstr =:= "l.store.rel") orelse
@@ -1922,8 +1931,12 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     true -> al_cdr(Args);
                     false -> Args
                 end,
+                Bop = case (is_list(Rem_2) andalso Rem_2 =/= []) of
+                    true -> al_car(Rem_2);
+                    false -> nil
+                end,
                 Bty_2 = case (is_list(Rem_2) andalso Rem_2 =/= []) of
-                    true -> xa_air_v_op_type(al_car(Rem_2), Valtbl);
+                    true -> xa_air_v_op_type(Bop, Valtbl);
                     false -> nil
                 end,
                 Oty_1 = case ((is_list(Rem_2) andalso Rem_2 =/= []) andalso al_pairp(al_cdr(Rem_2))) of
@@ -1948,11 +1961,19 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     true -> E2_2;
                     false -> xa_air_v_push_err(E2_2, FnName, BlkName, Src, (Opstr ++ " offset must be i64"))
                 end,
-                E4_1 = case ((not (Vty =:= nil orelse Vty =:= [])) andalso
-                    ((Mty_2 =:= nil orelse Mty_2 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty, Mty_2)))) of
-                    true -> E3_2;
-                    false -> xa_air_v_push_err(E3_2, FnName, BlkName, Src, (Opstr ++ " stored value mismatches imm-type"))
-                end,
+                E4_1 = xa_air_v_check_mut_base(
+                    Bop,
+                    PrivP,
+                    FnName,
+                    BlkName,
+                    Src,
+                    Opstr,
+                    case ((not (Vty =:= nil orelse Vty =:= [])) andalso
+                        ((Mty_2 =:= nil orelse Mty_2 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty, Mty_2)))) of
+                        true -> E3_2;
+                        false -> xa_air_v_push_err(E3_2, FnName, BlkName, Src, (Opstr ++ " stored value mismatches imm-type"))
+                    end
+                ),
                 case (al_truthy(xa_air_v_type_is_p(Mty_2, "val")) andalso
                     (not al_truthy(xa_air_v_op_is_val_p(Vop, Valtbl, DataMap)))) of
                     true -> xa_air_v_push_err(E4_1, FnName, BlkName, Src, (Opstr ++ " val store requires tagged val operand"));
@@ -1968,8 +1989,12 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                         true -> al_cdr(Args);
                         false -> Args
                     end,
+                    Bop_1 = case (is_list(Rem_3) andalso Rem_3 =/= []) of
+                        true -> al_car(Rem_3);
+                        false -> nil
+                    end,
                     Bty_3 = case (is_list(Rem_3) andalso Rem_3 =/= []) of
-                        true -> xa_air_v_op_type(al_car(Rem_3), Valtbl);
+                        true -> xa_air_v_op_type(Bop_1, Valtbl);
                         false -> nil
                     end,
                     Ity_1 = case ((is_list(Rem_3) andalso Rem_3 =/= []) andalso al_pairp(al_cdr(Rem_3))) of
@@ -1990,15 +2015,32 @@ xa_air_v_check_inst_typing_mem(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                         true -> E1_3;
                         false -> xa_air_v_push_err(E1_3, FnName, BlkName, Src, "l.storex base must be val or ptr")
                     end,
-                    E3_3 = case ((not (Ity_1 =:= nil orelse Ity_1 =:= [])) andalso al_truthy(xa_air_v_type_is_p(Ity_1, "i64"))) of
-                        true -> E2_3;
-                        false -> xa_air_v_push_err(E2_3, FnName, BlkName, Src, "l.storex index must be i64")
-                    end,
-                    E4_2 = case ((not (Vty_1 =:= nil orelse Vty_1 =:= [])) andalso
-                        ((Mty_3 =:= nil orelse Mty_3 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty_1, Mty_3)))) of
-                        true -> E3_3;
-                        false -> xa_air_v_push_err(E3_3, FnName, BlkName, Src, "l.storex stored value mismatches imm-type")
-                    end,
+                    E3_3 = xa_air_v_check_idx_tail(
+                        Rem_3,
+                        true,
+                        Valtbl,
+                        FnName,
+                        BlkName,
+                        Src,
+                        "l.storex",
+                        case ((not (Ity_1 =:= nil orelse Ity_1 =:= [])) andalso al_truthy(xa_air_v_type_is_p(Ity_1, "i64"))) of
+                            true -> E2_3;
+                            false -> xa_air_v_push_err(E2_3, FnName, BlkName, Src, "l.storex index must be i64")
+                        end
+                    ),
+                    E4_2 = xa_air_v_check_mut_base(
+                        Bop_1,
+                        PrivP,
+                        FnName,
+                        BlkName,
+                        Src,
+                        "l.storex",
+                        case ((not (Vty_1 =:= nil orelse Vty_1 =:= [])) andalso
+                            ((Mty_3 =:= nil orelse Mty_3 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty_1, Mty_3)))) of
+                            true -> E3_3;
+                            false -> xa_air_v_push_err(E3_3, FnName, BlkName, Src, "l.storex stored value mismatches imm-type")
+                        end
+                    ),
                     case (al_truthy(xa_air_v_type_is_p(Mty_3, "val")) andalso
                         (not al_truthy(xa_air_v_op_is_val_p(Vop_1, Valtbl, DataMap)))) of
                         true -> xa_air_v_push_err(E4_2, FnName, BlkName, Src, "l.storex val store requires tagged val operand");
@@ -2431,28 +2473,7 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
         end,
         xa_air_v_check_all_args_int_or_ptr(Args, Valtbl, FnName, BlkName, Src, Opstr, E1);
         false -> case (Opstr =:= "l.fcmp") of
-            true -> Rem = case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                true -> al_cdr(Args);
-                false -> Args
-            end,
-            A0ty = case (is_list(Rem) andalso Rem =/= []) of
-                true -> xa_air_v_op_type(al_nth(0, Rem), Valtbl);
-                false -> nil
-            end,
-            A1ty = case ((is_list(Rem) andalso Rem =/= []) andalso al_pairp(al_cdr(Rem))) of
-                true -> xa_air_v_op_type(al_nth(1, Rem), Valtbl);
-                false -> nil
-            end,
-            E1_1 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "b1"))) of
-                true -> Errs;
-                false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.fcmp must produce 1 b1 dst")
-            end,
-            case (al_truthy(xa_air_v_float_type_p(A0ty)) andalso
-                al_truthy(xa_air_v_float_type_p(A1ty)) andalso
-                al_truthy(xa_air_type_eq_p(A0ty, A1ty))) of
-                true -> E1_1;
-                false -> xa_air_v_push_err(E1_1, FnName, BlkName, Src, "l.fcmp expects matching float operands")
-            end;
+            true -> xa_air_v_check_fcmp(Args, Ndsts, D0ty, Valtbl, FnName, BlkName, Src, Errs);
             false -> case (Opstr =:= "l.select") of
                 true -> Cty = case (is_list(Args) andalso Args =/= []) of
                     true -> xa_air_v_op_type(al_nth(0, Args), Valtbl);
@@ -2466,13 +2487,13 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     true -> xa_air_v_op_type(al_nth(2, Args), Valtbl);
                     false -> nil
                 end,
-                E1_2 = case (Ndsts =:= 1) of
+                E1_1 = case (Ndsts =:= 1) of
                     true -> Errs;
                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.select requires 1 dst")
                 end,
                 E2 = case ((not (Cty =:= nil orelse Cty =:= [])) andalso al_truthy(xa_air_v_type_is_p(Cty, "b1"))) of
-                    true -> E1_2;
-                    false -> xa_air_v_push_err(E1_2, FnName, BlkName, Src, "l.select cond must be b1")
+                    true -> E1_1;
+                    false -> xa_air_v_push_err(E1_1, FnName, BlkName, Src, "l.select cond must be b1")
                 end,
                 case ((not (D0ty =:= nil orelse D0ty =:= [])) andalso
                     (not (T1 =:= nil orelse T1 =:= [])) andalso
@@ -2489,87 +2510,99 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                     (Opstr =:= "l.fsqrt") orelse
                     (Opstr =:= "l.fma") orelse
                     (Opstr =:= "l.fmsub")) of
-                    true -> E1_3 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_float_type_p(D0ty))) of
+                    true -> E1_2 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_float_type_p(D0ty))) of
                         true -> Errs;
                         false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 float dst"))
                     end,
-                    xa_air_v_check_all_args_type(Args, D0ty, Valtbl, FnName, BlkName, Src, Opstr, E1_3);
+                    xa_air_v_check_all_args_type(Args, D0ty, Valtbl, FnName, BlkName, Src, Opstr, E1_2);
                     false -> case ((Opstr =:= "l.fmin") orelse (Opstr =:= "l.fmax")) of
-                        true -> E1_4 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
+                        true -> E1_3 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
                             true -> Errs;
                             false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce 1 f64 dst"))
                         end,
-                        xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_4);
+                        xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_3);
                         false -> case (Opstr =:= "l.cvt.i64.f64") of
-                            true -> E1_5 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "i64"))) of
+                            true -> E1_4 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "i64"))) of
                                 true -> Errs;
                                 false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.cvt.i64.f64 must produce i64")
                             end,
-                            xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_5);
+                            xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_4);
                             false -> case (Opstr =:= "l.cvt.f64.i64") of
-                                true -> E1_6 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
+                                true -> E1_5 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
                                     true -> Errs;
                                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.cvt.f64.i64 must produce f64")
                                 end,
-                                xa_air_v_check_all_args_type(Args, "i64", Valtbl, FnName, BlkName, Src, Opstr, E1_6);
+                                xa_air_v_check_all_args_type(Args, "i64", Valtbl, FnName, BlkName, Src, Opstr, E1_5);
                                 false -> case (Opstr =:= "l.cvt.f32.f64") of
-                                    true -> E1_7 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f32"))) of
+                                    true -> E1_6 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f32"))) of
                                         true -> Errs;
                                         false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.cvt.f32.f64 must produce f32")
                                     end,
-                                    xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_7);
+                                    xa_air_v_check_all_args_type(Args, "f64", Valtbl, FnName, BlkName, Src, Opstr, E1_6);
                                     false -> case (Opstr =:= "l.cvt.f64.f32") of
-                                        true -> E1_8 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
+                                        true -> E1_7 = case ((Ndsts =:= 1) andalso al_truthy(xa_air_v_type_is_p(D0ty, "f64"))) of
                                             true -> Errs;
                                             false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.cvt.f64.f32 must produce f64")
                                         end,
-                                        xa_air_v_check_all_args_type(Args, "f32", Valtbl, FnName, BlkName, Src, Opstr, E1_8);
+                                        xa_air_v_check_all_args_type(Args, "f32", Valtbl, FnName, BlkName, Src, Opstr, E1_7);
                                         false -> case (Opstr =:= "l.cas") of
                                             true -> HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
                                             Mty = case al_truthy(HasTy) of
                                                 true -> xa_air_v_op_arg1(al_car(Args));
                                                 false -> nil
                                             end,
-                                            Rem_1 = case al_truthy(HasTy) of
+                                            Rem = case al_truthy(HasTy) of
                                                 true -> al_cdr(Args);
                                                 false -> Args
                                             end,
-                                            Bty = case (is_list(Rem_1) andalso Rem_1 =/= []) of
-                                                true -> xa_air_v_op_type(al_nth(0, Rem_1), Valtbl);
+                                            Bty = case (is_list(Rem) andalso Rem =/= []) of
+                                                true -> xa_air_v_op_type(al_nth(0, Rem), Valtbl);
                                                 false -> nil
                                             end,
-                                            Oty = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(Rem_1))) of
-                                                true -> xa_air_v_op_type(al_nth(1, Rem_1), Valtbl);
+                                            Oty = case ((is_list(Rem) andalso Rem =/= []) andalso al_pairp(al_cdr(Rem))) of
+                                                true -> xa_air_v_op_type(al_nth(1, Rem), Valtbl);
                                                 false -> nil
                                             end,
-                                            Oldty = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(al_cdr(Rem_1)))) of
-                                                true -> xa_air_v_op_type(al_nth(2, Rem_1), Valtbl);
+                                            Oldty = case ((is_list(Rem) andalso Rem =/= []) andalso al_pairp(al_cdr(al_cdr(Rem)))) of
+                                                true -> xa_air_v_op_type(al_nth(2, Rem), Valtbl);
                                                 false -> nil
                                             end,
-                                            Newty = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(al_cdr(al_cdr(Rem_1))))) of
-                                                true -> xa_air_v_op_type(al_nth(3, Rem_1), Valtbl);
+                                            Newty = case ((is_list(Rem) andalso Rem =/= []) andalso al_pairp(al_cdr(al_cdr(al_cdr(Rem))))) of
+                                                true -> xa_air_v_op_type(al_nth(3, Rem), Valtbl);
                                                 false -> nil
                                             end,
-                                            E1_9 = case ((Ndsts =:= 1) orelse (Ndsts =:= 2)) of
+                                            E1_8 = case ((Ndsts =:= 1) orelse (Ndsts =:= 2)) of
                                                 true -> Errs;
                                                 false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.cas must have 1 or 2 dsts")
                                             end,
                                             E2_1 = case ((not (Bty =:= nil orelse Bty =:= [])) andalso
                                                 (al_truthy(xa_air_v_type_is_p(Bty, "val")) orelse al_truthy(xa_air_v_type_is_p(Bty, "ptr")))) of
-                                                true -> E1_9;
-                                                false -> xa_air_v_push_err(E1_9, FnName, BlkName, Src, "l.cas base must be val or ptr")
+                                                true -> E1_8;
+                                                false -> xa_air_v_push_err(E1_8, FnName, BlkName, Src, "l.cas base must be val or ptr")
                                             end,
                                             E3 = case ((not (Oty =:= nil orelse Oty =:= [])) andalso al_truthy(xa_air_v_type_is_p(Oty, "i64"))) of
                                                 true -> E2_1;
                                                 false -> xa_air_v_push_err(E2_1, FnName, BlkName, Src, "l.cas offset must be i64")
                                             end,
+                                            E3b = xa_air_v_check_mut_base(
+                                                case (is_list(Rem) andalso Rem =/= []) of
+                                                    true -> al_nth(0, Rem);
+                                                    false -> nil
+                                                end,
+                                                PrivP,
+                                                FnName,
+                                                BlkName,
+                                                Src,
+                                                "l.cas",
+                                                E3
+                                            ),
                                             case ((not (Mty =:= nil orelse Mty =:= [])) andalso
                                                 (not (Oldty =:= nil orelse Oldty =:= [])) andalso
                                                 (not (Newty =:= nil orelse Newty =:= [])) andalso
                                                 al_truthy(xa_air_type_eq_p(Oldty, Mty)) andalso
                                                 al_truthy(xa_air_type_eq_p(Newty, Mty))) of
-                                                true -> E3;
-                                                false -> xa_air_v_push_err(E3, FnName, BlkName, Src, "l.cas old/new types must match imm-type")
+                                                true -> E3b;
+                                                false -> xa_air_v_push_err(E3b, FnName, BlkName, Src, "l.cas old/new types must match imm-type")
                                             end;
                                             false -> case ((Opstr =:= "l.xchg") orelse (Opstr =:= "l.xadd")) of
                                                 true -> HasTy_1 = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
@@ -2577,40 +2610,52 @@ xa_air_v_check_inst_typing_cmp(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
                                                     true -> xa_air_v_op_arg1(al_car(Args));
                                                     false -> nil
                                                 end,
-                                                Rem_2 = case al_truthy(HasTy_1) of
+                                                Rem_1 = case al_truthy(HasTy_1) of
                                                     true -> al_cdr(Args);
                                                     false -> Args
                                                 end,
-                                                Bty_1 = case (is_list(Rem_2) andalso Rem_2 =/= []) of
-                                                    true -> xa_air_v_op_type(al_nth(0, Rem_2), Valtbl);
+                                                Bty_1 = case (is_list(Rem_1) andalso Rem_1 =/= []) of
+                                                    true -> xa_air_v_op_type(al_nth(0, Rem_1), Valtbl);
                                                     false -> nil
                                                 end,
-                                                Oty_1 = case ((is_list(Rem_2) andalso Rem_2 =/= []) andalso al_pairp(al_cdr(Rem_2))) of
-                                                    true -> xa_air_v_op_type(al_nth(1, Rem_2), Valtbl);
+                                                Oty_1 = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(Rem_1))) of
+                                                    true -> xa_air_v_op_type(al_nth(1, Rem_1), Valtbl);
                                                     false -> nil
                                                 end,
-                                                Vty = case ((is_list(Rem_2) andalso Rem_2 =/= []) andalso al_pairp(al_cdr(al_cdr(Rem_2)))) of
-                                                    true -> xa_air_v_op_type(al_nth(2, Rem_2), Valtbl);
+                                                Vty = case ((is_list(Rem_1) andalso Rem_1 =/= []) andalso al_pairp(al_cdr(al_cdr(Rem_1)))) of
+                                                    true -> xa_air_v_op_type(al_nth(2, Rem_1), Valtbl);
                                                     false -> nil
                                                 end,
-                                                E1_10 = case ((Ndsts =:= 1) andalso
+                                                E1_9 = case ((Ndsts =:= 1) andalso
                                                     ((Mty_1 =:= nil orelse Mty_1 =:= []) orelse al_truthy(xa_air_type_eq_p(D0ty, Mty_1)))) of
                                                     true -> Errs;
                                                     false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " dst must match imm-type"))
                                                 end,
                                                 E2_2 = case ((not (Bty_1 =:= nil orelse Bty_1 =:= [])) andalso
                                                     (al_truthy(xa_air_v_type_is_p(Bty_1, "val")) orelse al_truthy(xa_air_v_type_is_p(Bty_1, "ptr")))) of
-                                                    true -> E1_10;
-                                                    false -> xa_air_v_push_err(E1_10, FnName, BlkName, Src, (Opstr ++ " base must be val or ptr"))
+                                                    true -> E1_9;
+                                                    false -> xa_air_v_push_err(E1_9, FnName, BlkName, Src, (Opstr ++ " base must be val or ptr"))
                                                 end,
                                                 E3_1 = case ((not (Oty_1 =:= nil orelse Oty_1 =:= [])) andalso al_truthy(xa_air_v_type_is_p(Oty_1, "i64"))) of
                                                     true -> E2_2;
                                                     false -> xa_air_v_push_err(E2_2, FnName, BlkName, Src, (Opstr ++ " offset must be i64"))
                                                 end,
+                                                E3b_1 = xa_air_v_check_mut_base(
+                                                    case (is_list(Rem_1) andalso Rem_1 =/= []) of
+                                                        true -> al_nth(0, Rem_1);
+                                                        false -> nil
+                                                    end,
+                                                    PrivP,
+                                                    FnName,
+                                                    BlkName,
+                                                    Src,
+                                                    Opstr,
+                                                    E3_1
+                                                ),
                                                 case ((not (Vty =:= nil orelse Vty =:= [])) andalso
                                                     ((Mty_1 =:= nil orelse Mty_1 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty, Mty_1)))) of
-                                                    true -> E3_1;
-                                                    false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, (Opstr ++ " value must match imm-type"))
+                                                    true -> E3b_1;
+                                                    false -> xa_air_v_push_err(E3b_1, FnName, BlkName, Src, (Opstr ++ " value must match imm-type"))
                                                 end;
                                                 false -> Errs
                                             end
@@ -2978,10 +3023,22 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                 true -> E2_1;
                 false -> xa_air_v_push_err(E2_1, FnName, BlkName, Src, "v.store offset must be i64")
             end,
+            E3b = xa_air_v_check_mut_base(
+                case (is_list(Rem_1) andalso Rem_1 =/= []) of
+                    true -> al_nth(0, Rem_1);
+                    false -> nil
+                end,
+                PrivP,
+                FnName,
+                BlkName,
+                Src,
+                "v.store",
+                E3_1
+            ),
             case (al_truthy(xa_air_v_vec_type_p(Vty)) andalso
                 ((Mty_1 =:= nil orelse Mty_1 =:= []) orelse al_truthy(xa_air_type_eq_p(Vty, Mty_1)))) of
-                true -> E3_1;
-                false -> xa_air_v_push_err(E3_1, FnName, BlkName, Src, "v.store value must be vec matching imm-type")
+                true -> E3b;
+                false -> xa_air_v_push_err(E3b, FnName, BlkName, Src, "v.store value must be vec matching imm-type")
             end;
             false -> case ((Opstr =:= "v.add") orelse
                 (Opstr =:= "v.sub") orelse

@@ -1877,11 +1877,20 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, "l.loadx base must be val or ptr")
         };
-        if ((!ity.is_none()) && al_truthy(&(xa_air_v_type_is_p(ity, "i64")))) {
-            e3
-        } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
-        }
+        xa_air_v_check_idx_tail(
+            rem,
+            None,
+            valtbl,
+            fn_name,
+            blk_name,
+            src,
+            "l.loadx",
+            if ((!ity.is_none()) && al_truthy(&(xa_air_v_type_is_p(ity, "i64")))) {
+                e3
+            } else {
+                xa_air_v_push_err(e3, fn_name, blk_name, src, "l.loadx index must be i64")
+            }
+        )
     } else if ((opstr == "l.store") ||
         (opstr == "l.store.vol") ||
         (opstr == "l.store.rel") ||
@@ -1889,7 +1898,8 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { None });
         let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
-        let bty = (if pairp(rem) { xa_air_v_op_type(head(rem), valtbl) } else { None });
+        let bop = (if pairp(rem) { head(rem) } else { None });
+        let bty = (if pairp(rem) { xa_air_v_op_type(bop, valtbl) } else { None });
         let oty = (if (pairp(rem) && pairp(tail(rem))) { xa_air_v_op_type(nth(1, rem), valtbl) } else { None });
         let vop = (if (pairp(rem) && pairp(tail(tail(rem)))) { nth(2, rem) } else { None });
         let vty = xa_air_v_op_type(vop, valtbl);
@@ -1909,11 +1919,19 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, concat(opstr, " offset must be i64"))
         };
-        let e4 = if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
-            e3
-        } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, concat(opstr, " stored value mismatches imm-type"))
-        };
+        let e4 = xa_air_v_check_mut_base(
+            bop,
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            opstr,
+            if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+                e3
+            } else {
+                xa_air_v_push_err(e3, fn_name, blk_name, src, concat(opstr, " stored value mismatches imm-type"))
+            }
+        );
         if (al_truthy(&(xa_air_v_type_is_p(mty, "val"))) &&
             (!(al_truthy(&(xa_air_v_op_is_val_p(vop, valtbl, data_map)))))) {
             xa_air_v_push_err(
@@ -1930,7 +1948,8 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
         let mty = (if al_truthy(&(has_ty)) { xa_air_v_op_arg1(head(args)) } else { None });
         let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
-        let bty = (if pairp(rem) { xa_air_v_op_type(head(rem), valtbl) } else { None });
+        let bop = (if pairp(rem) { head(rem) } else { None });
+        let bty = (if pairp(rem) { xa_air_v_op_type(bop, valtbl) } else { None });
         let ity = (if (pairp(rem) && pairp(tail(rem))) { xa_air_v_op_type(nth(1, rem), valtbl) } else { None });
         let vop = (if pairp(rem) { head(reverse(rem)) } else { None });
         let vty = xa_air_v_op_type(vop, valtbl);
@@ -1945,16 +1964,33 @@ pub fn xa_air_v_check_inst_typing_mem(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e1, fn_name, blk_name, src, "l.storex base must be val or ptr")
         };
-        let e3 = if ((!ity.is_none()) && al_truthy(&(xa_air_v_type_is_p(ity, "i64")))) {
-            e2
-        } else {
-            xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64")
-        };
-        let e4 = if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
-            e3
-        } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type")
-        };
+        let e3 = xa_air_v_check_idx_tail(
+            rem,
+            true,
+            valtbl,
+            fn_name,
+            blk_name,
+            src,
+            "l.storex",
+            if ((!ity.is_none()) && al_truthy(&(xa_air_v_type_is_p(ity, "i64")))) {
+                e2
+            } else {
+                xa_air_v_push_err(e2, fn_name, blk_name, src, "l.storex index must be i64")
+            }
+        );
+        let e4 = xa_air_v_check_mut_base(
+            bop,
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "l.storex",
+            if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+                e3
+            } else {
+                xa_air_v_push_err(e3, fn_name, blk_name, src, "l.storex stored value mismatches imm-type")
+            }
+        );
         if (al_truthy(&(xa_air_v_type_is_p(mty, "val"))) &&
             (!(al_truthy(&(xa_air_v_op_is_val_p(vop, valtbl, data_map)))))) {
             xa_air_v_push_err(e4, fn_name, blk_name, src, "l.storex val store requires tagged val operand")
@@ -2464,25 +2500,7 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
         };
         xa_air_v_check_all_args_int_or_ptr(args, valtbl, fn_name, blk_name, src, opstr, e1)
     } else if (opstr == "l.fcmp") {
-        let rem = if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
-            tail(args)
-        } else {
-            args
-        };
-        let a0ty = (if pairp(rem) { xa_air_v_op_type(nth(0, rem), valtbl) } else { None });
-        let a1ty = (if (pairp(rem) && pairp(tail(rem))) { xa_air_v_op_type(nth(1, rem), valtbl) } else { None });
-        let e1 = if ((ndsts == 1) && al_truthy(&(xa_air_v_type_is_p(d0ty, "b1")))) {
-            errs
-        } else {
-            xa_air_v_push_err(errs, fn_name, blk_name, src, "l.fcmp must produce 1 b1 dst")
-        };
-        if (al_truthy(&(xa_air_v_float_type_p(a0ty))) &&
-            al_truthy(&(xa_air_v_float_type_p(a1ty))) &&
-            al_truthy(&(xa_air_type_eq_p(a0ty, a1ty)))) {
-            e1
-        } else {
-            xa_air_v_push_err(e1, fn_name, blk_name, src, "l.fcmp expects matching float operands")
-        }
+        xa_air_v_check_fcmp(args, ndsts, d0ty, valtbl, fn_name, blk_name, src, errs)
     } else if (opstr == "l.select") {
         let cty = (if pairp(args) { xa_air_v_op_type(nth(0, args), valtbl) } else { None });
         let t1 = (if (pairp(args) && pairp(tail(args))) { xa_air_v_op_type(nth(1, args), valtbl) } else { None });
@@ -2590,14 +2608,23 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, "l.cas offset must be i64")
         };
+        let e3b = xa_air_v_check_mut_base(
+            (if pairp(rem) { nth(0, rem) } else { None }),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "l.cas",
+            e3
+        );
         if ((!mty.is_none()) &&
             (!oldty.is_none()) &&
             (!newty.is_none()) &&
             al_truthy(&(xa_air_type_eq_p(oldty, mty))) &&
             al_truthy(&(xa_air_type_eq_p(newty, mty)))) {
-            e3
+            e3b
         } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, "l.cas old/new types must match imm-type")
+            xa_air_v_push_err(e3b, fn_name, blk_name, src, "l.cas old/new types must match imm-type")
         }
     } else if ((opstr == "l.xchg") || (opstr == "l.xadd")) {
         let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
@@ -2626,10 +2653,19 @@ pub fn xa_air_v_check_inst_typing_cmp(inst: Val, valtbl: Val, blocks: Val, data_
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, concat(opstr, " offset must be i64"))
         };
-        if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+        let e3b = xa_air_v_check_mut_base(
+            (if pairp(rem) { nth(0, rem) } else { None }),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            opstr,
             e3
+        );
+        if ((!vty.is_none()) && (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
+            e3b
         } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, concat(opstr, " value must match imm-type"))
+            xa_air_v_push_err(e3b, fn_name, blk_name, src, concat(opstr, " value must match imm-type"))
         }
     } else {
         errs
@@ -3072,11 +3108,20 @@ pub fn xa_air_v_check_inst_typing_vec_a(inst: Val, valtbl: Val, blocks: Val, dat
         } else {
             xa_air_v_push_err(e2, fn_name, blk_name, src, "v.store offset must be i64")
         };
+        let e3b = xa_air_v_check_mut_base(
+            (if pairp(rem) { nth(0, rem) } else { None }),
+            priv_p,
+            fn_name,
+            blk_name,
+            src,
+            "v.store",
+            e3
+        );
         if (al_truthy(&(xa_air_v_vec_type_p(vty))) &&
             (mty.is_none() || al_truthy(&(xa_air_type_eq_p(vty, mty))))) {
-            e3
+            e3b
         } else {
-            xa_air_v_push_err(e3, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
+            xa_air_v_push_err(e3b, fn_name, blk_name, src, "v.store value must be vec matching imm-type")
         }
     } else if ((opstr == "v.add") ||
         (opstr == "v.sub") ||
@@ -3835,7 +3880,7 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
             if tail(args).is_none() {
                 al_or(
                     xa_air_v_acr_clo_target_p(name),
-                    || if (!((xa_air_v_clo_ext(name, fn_map)).is_none())) {
+                    || if (!(xa_air_v_clo_ext(name, fn_map)).is_none()) {
                         true
                     } else {
                         {
@@ -3846,7 +3891,7 @@ pub fn xa_air_v_boxed_clo_target_p(args: Val, fn_map: Val) -> Val {
                                     name
                                 }
                             );
-                            (pairp(bi) && (!((nth(2, bi)).is_none())))
+                            (pairp(bi) && (!(nth(2, bi)).is_none()))
                         }
                     }
                 )
@@ -5022,7 +5067,7 @@ pub fn xa_air_v_check_term_struct(term: Val, blocks: Val, blkidx: Val, valtbl: V
         };
         let e2a = xa_air_v_check_op_list(args, blocks, blkidx, valtbl, data_map, fn_name, blk_name, src, None, e1a);
         let e2 = if ((!al_truthy(&(xa_air_v_tailcall_op_p(opstr)))) &&
-                (!((xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none()))) {
+                (!(xa_air_v_get_attr(xa_air_term_attrs(term), "ret-guard")).is_none())) {
             xa_air_v_push_err(
                 e2a,
                 fn_name,
