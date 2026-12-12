@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 53 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 54 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -425,6 +425,77 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
                 vec![sym("lbl"), ".Lskip"],
                 vec![sym("ldur-x"), 19, 29, -16],
                 vec![sym("ldur-x"), 25, 29, -32],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-r672-pos-tcb-store-keeps-slot-alias",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p1", 2, vec![
+                vec![sym("lbl"), "xfn_r672p1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("stur-x"), 0, 29, -24],
+                vec![sym("ldur-x"), 1, 29, -24],
+                vec![sym("str-x"), 31, 28, 200],
+                vec![sym("tst-bm"), 1, 0, 2],
+                vec![sym("bcond"), "ne", ".Lskip"],
+                vec![sym("ldur-x"), 2, 29, -24],
+                vec![sym("add-i"), 19, 2, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("lbl"), ".Lskip"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-r672-pos-movz-csel-pfix",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p2", 2, vec![
+                vec![sym("lbl"), "xfn_r672p2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("movz"), 2, 0, 0],
+                vec![sym("csel"), 0, 0, 2, "eq"],
+                vec![sym("add-i"), 19, 0, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-r672-pos-orrbm-tag0-gcslot",
+            None,
+            xav_a64_csp_t_dump("xfn_r672p3", 2, vec![
+                vec![sym("lbl"), "xfn_r672p3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("orr-bm"), 16, 31, 61, 51],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
                 vec![sym("mov-rr"), 31, 29],
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
@@ -2699,6 +2770,86 @@ fn xav_a64_neg_gc_csop_cases() -> Vec<Val> {
     ]
 }
 
+/// R672 negative soundness pins for stack-alias kill, wrong `csel` cc after `tst-bm`, and non-tag0 `orr-bm` in GC slot.
+// local
+fn xav_a64_neg_r672_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-r672-neg-stk-store-kills-slot-alias",
+            None,
+            xav_a64_r14_v1("xfn_r672n1", 2, vec![
+                vec![sym("lbl"), "xfn_r672n1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("stur-x"), 0, 29, -24],
+                vec![sym("ldur-x"), 1, 29, -24],
+                vec![sym("movz"), 5, 5, 0],
+                vec![sym("stur-x"), 5, 29, -24],
+                vec![sym("tst-bm"), 1, 0, 2],
+                vec![sym("bcond"), "ne", ".Lskip"],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("lbl"), ".Lskip"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "a64-r672-neg-csel-wrong-cc-raw",
+            None,
+            xav_a64_r14_v1("xfn_r672n2", 2, vec![
+                vec![sym("lbl"), "xfn_r672n2"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("tst-bm"), 0, 0, 2],
+                vec![sym("movz"), 2, 0, 0],
+                vec![sym("csel"), 0, 0, 2, "ne"],
+                vec![sym("add-i"), 19, 0, 8],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        vec![
+            "a64-r672-neg-orrbm-tag7-gcslot",
+            None,
+            xav_a64_csp_t_dump("xfn_r672n3", 2, vec![
+                vec![sym("lbl"), "xfn_r672n3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 16, 2, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("movz"), 16, 7, 0],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("orr-bm"), 16, 31, 0, 51],
+                vec![sym("stur-x"), 16, 29, -24],
+                vec![sym("bl"), "rt_b_cons"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "stur-x stores the raw constant 4503599627370495 into a GC slot"
+        ]
+    ]
+}
+
 /// All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 // local
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
@@ -2712,7 +2863,10 @@ fn xav_a64_neg_csp_cases() -> Vec<Val> {
                     xav_a64_neg_gc_r14_cases(),
                     append(
                         xav_a64_neg_gc_r14_cases_b(),
-                        append(xav_a64_neg_gc_csop_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                        append(
+                            xav_a64_neg_gc_csop_cases(),
+                            append(xav_a64_neg_r672_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+                        )
                     )
                 )
             )

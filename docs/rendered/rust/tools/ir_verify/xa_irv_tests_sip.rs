@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 50 fns, 0 structs | 4 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -9790,7 +9790,7 @@ pub fn xav_a64_neg_r191i_cases() -> Vec<Val> {
                 "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
             ]
         ],
-        xav_a64_neg_r536_cases(ltm_sink)
+        append(xav_a64_neg_r536_cases(ltm_sink), xav_a64_neg_r672_sip_cases())
     )
 }
 
@@ -10369,6 +10369,58 @@ pub fn xav_a64_neg_r536_cases(ltm_sink: Vec<Val>) -> Vec<Val> {
     ]
 }
 
+/// R672 negative SIP fixtures: high TC slot `TCB+768` (`k=32`) exact pass-through.
+// local
+fn xav_a64_neg_r672_sip_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-r672-hi-tc-slot-exact",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r672tcnc",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r672tcnc"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            vec![sym("str-x"), 1, 28, 768],
+                            vec![sym("bl"), "xfn_r672tcng"],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_r672tcng",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r672tcng"],
+                            vec![sym("ldr-x"), 2, 28, 768],
+                            vec![sym("movz"), 5, 7, 0],
+                            vec![sym("stur-x"), 5, 2, 3],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_r672tcnc@5: forbidden static code/data label address passed in tc to xfn_r672tcng"
+        ]
+    ]
+}
+
 /// Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
 pub fn xav_a64_r191h_pos_cases() -> Vec<Val> {
     vec![
@@ -10874,6 +10926,52 @@ pub fn xav_a64_r191h_pos_cases() -> Vec<Val> {
                             vec![sym("lbl"), "xfn_r581qs"],
                             vec![sym("movz"), 5, 7, 0],
                             vec![sym("stur-x"), 5, 0, 3],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            "a64-pos-r672-hi-tc-slot-exact",
+            true,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r672tcpc",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r672tcpc"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("adr-lbl-add"), 1, "xstr_7", 2],
+                            vec![sym("str-x"), 1, 28, 512],
+                            vec![sym("movz"), 2, 7, 0],
+                            vec![sym("str-x"), 2, 28, 768],
+                            vec![sym("bl"), "xfn_r672tcpg"],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("mov-rr"), 31, 29],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_r672tcpg",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r672tcpg"],
+                            vec![sym("ldr-x"), 2, 28, 768],
+                            vec![sym("movz"), 5, 7, 0],
+                            vec![sym("stur-x"), 5, 2, 3],
                             vec![sym("movz"), 0, 7, 0],
                             vec![sym("ret")]
                         ]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1207,8 +1207,87 @@ func xaAirR3sdPathOk(cur int64, src int64, blocks any, idom any, instTgts any, f
 	}
 }
 
+// True when operand list `ops` references any variable present in map `m`.
+func xaAirR3sdOpsInP(ops any, m any) any {
+	if (ops == nil) {
+		return nil
+	} else if (alEq(xaAirVOpTag(alHead(ops)), alSym("var")) && alHas(m, xaAirVOpArg1(alHead(ops)))) {
+		return true
+	} else {
+		return xaAirR3sdOpsInP(alTail(ops), m)
+	}
+}
+
+// Mark any block parameter of type `ptr` into `m`.
 // local
-func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom any, instTgts any, um any, frefs any, kept any, movedM any) any {
+func xaAirR3sdRawPs(ps any, m any) any {
+	if (ps == nil) {
+		return m
+	} else {
+		p := alHead(ps)
+		return xaAirR3sdRawPs(
+			alTail(ps),
+			func() any { if alEqual(alStr(xaAirVParamType(p)), "ptr") { return alPut(m, xaAirVParamName(p), true) }; return m }(),
+		)
+	}
+}
+
+// Mark dsts of `iv[i..n)` that are `ptr`, `l.val.bits` of a non-fixnum `val`, or `i64` derived from `m`.
+// local
+func xaAirR3sdRawIs(iv []any, i int64, n int64, vt any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := alVecRef(iv, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		one := (pairp(ds) && (alTail(ds) == nil))
+		dn := func() any { if alTruthy(one) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		dty := func() any { if alTruthy(one) { return alStr(xaAirVDstType(alHead(ds))) }; return "" }()
+		bad := alAnd(
+			one,
+			func() any {
+				return alOr(
+					alEqual(dty, "ptr"),
+					func() any {
+						return alOr(
+							(alEqual(op, "l.val.bits") &&
+								(!(pairp(as) &&
+									alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+									alTruthy(xaAirOptLicmTagP(xaAirVValFacts(xaAirVOpArg1(alHead(as)), vt), "fix"))))),
+							func() any {
+								return alAnd(alEqual(dty, "i64"), func() any { return xaAirR3sdOpsInP(as, m) })
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaAirR3sdRawIs(
+			iv,
+			alWrap((i + 1)),
+			n,
+			vt,
+			func() any { if alTruthy(bad) { return alPut(m, dn, true) }; return m }(),
+		)
+	}
+}
+
+// Collect variables holding raw heap pointers or non-fixnum `l.val.bits` (never sink their consumers across safepoints).
+func xaAirR3sdRawBlks(rpo any, blocks []any, vt any, m any) any {
+	if (rpo == nil) {
+		return m
+	} else {
+		blk := alVecRef(blocks, alHead(rpo))
+		m1 := xaAirR3sdRawPs(xaAirBlkParams(blk), m)
+		iv := xaAirBlkInsts(blk)
+		return xaAirR3sdRawBlks(alTail(rpo), blocks, vt, xaAirR3sdRawIs(iv, 0, alLen(iv), vt, m1))
+	}
+}
+
+// local
+func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom any, instTgts any, um any, frefs any, rawM any, kept any, movedM any) any {
 	if (i >= n) {
 		return alCons(xaAirListToVec(reverse(kept)), movedM)
 	} else {
@@ -1246,7 +1325,12 @@ func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom an
 																		return alAnd(
 																			(!(alTruthy(xaAirR1BlkPinnedUsesP(blocks, tgt, dn)))),
 																			func() any {
-																				return xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16)
+																				return alAnd(
+																					(!(alTruthy(xaAirR3sdOpsInP(xaAirInstArgs(ins), rawM)))),
+																					func() any {
+																						return xaAirR3sdPathOk(tgt, src, blocks, idom, instTgts, 16)
+																					},
+																				)
 																			},
 																		)
 																	},
@@ -1276,6 +1360,7 @@ func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom an
 				instTgts,
 				um,
 				frefs,
+				rawM,
 				kept,
 				alPut(movedM, tgt, alCons(ins, alGet(movedM, tgt))),
 			)
@@ -1290,6 +1375,7 @@ func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom an
 				instTgts,
 				um,
 				frefs,
+				rawM,
 				alCons(ins, kept),
 				movedM,
 			)
@@ -1298,7 +1384,7 @@ func xaAirR3sdScanBlk(iv []any, i int64, n int64, src int64, blocks any, idom an
 }
 
 // local
-func xaAirR3sdPass(rpo any, blocks []any, idom any, instTgts any, um any, frefs any, stripM any, movedM any, chg any) any {
+func xaAirR3sdPass(rpo any, blocks []any, idom any, instTgts any, um any, frefs any, rawM any, stripM any, movedM any, chg any) any {
 	if (rpo == nil) {
 		return []any{stripM, movedM, chg}
 	} else {
@@ -1306,10 +1392,10 @@ func xaAirR3sdPass(rpo any, blocks []any, idom any, instTgts any, um any, frefs 
 		blk := alVecRef(blocks, b)
 		at := xaAirBlkAttrs(blk)
 		if (alTruthy(xaAirVHasAttrP(at, "handler")) || alHas(instTgts, alStr(xaAirBlkName(blk)))) {
-			return xaAirR3sdPass(alTail(rpo), blocks, idom, instTgts, um, frefs, stripM, movedM, chg)
+			return xaAirR3sdPass(alTail(rpo), blocks, idom, instTgts, um, frefs, rawM, stripM, movedM, chg)
 		} else {
 			iv := xaAirBlkInsts(blk)
-			r := xaAirR3sdScanBlk(iv, 0, alLen(iv), b, blocks, idom, instTgts, um, frefs, nil, movedM)
+			r := xaAirR3sdScanBlk(iv, 0, alLen(iv), b, blocks, idom, instTgts, um, frefs, rawM, nil, movedM)
 			bchg := (!(alLen(alHead(r)) == alLen(iv)))
 			return xaAirR3sdPass(
 				alTail(rpo),
@@ -1318,6 +1404,7 @@ func xaAirR3sdPass(rpo any, blocks []any, idom any, instTgts any, um any, frefs 
 				instTgts,
 				um,
 				frefs,
+				rawM,
 				func() any { if alTruthy(bchg) { return alPut(stripM, b, alHead(r)) }; return stripM }(),
 				alTail(r),
 				alOr(chg, func() any { return bchg }),
@@ -1389,7 +1476,8 @@ func xaAirR3sdRounds(fn any, rem int64) any {
 				it := xaAirDbpInstTgtsBlks(blocks, 0, nb, map[any]any{})
 				um := xaAirR3sdUblks(blocks, 0, nb, idom, map[any]any{})
 				frefs := xaAirUivFactRefs(fn, blocks, 0, nb, xaAirDbpMarkPfacts(xaAirFnParams(fn), map[any]any{}))
-				pr := xaAirR3sdPass(rpo, blocks, idom, it, um, frefs, map[any]any{}, map[any]any{}, nil)
+				rawM := xaAirR3sdRawBlks(rpo, blocks, xaAirFnValtbl(fn), map[any]any{})
+				pr := xaAirR3sdPass(rpo, blocks, idom, it, um, frefs, rawM, map[any]any{}, map[any]any{}, nil)
 				if (!(alTruthy(nth(2, pr)))) {
 					return fn
 				} else {

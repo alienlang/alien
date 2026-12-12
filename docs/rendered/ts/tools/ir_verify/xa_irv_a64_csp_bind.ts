@@ -1199,7 +1199,7 @@ function xavA64CspEdgeMovSync(st: readonly unknown[], v: readonly unknown[], cfg
 
 /**
  * Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
- * holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+ * and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
  */
 // local
 function xavA64CspRefineTag0(st: readonly unknown[], r: bigint, gcs: ReadonlyMap<unknown, unknown>): readonly unknown[] {
@@ -1211,7 +1211,7 @@ function xavA64CspRefineTag0(st: readonly unknown[], r: bigint, gcs: ReadonlyMap
       return st;
     } else if (pairp(xavA64CspTnames(cur))) {
       const nw = cons(sym("f0"), tail(cur));
-      return xavA64CspStMapRegs(
+      const s1 = xavA64CspStMapRegs(
         st,
         0n,
         ((x: any): unknown => {
@@ -1222,6 +1222,15 @@ function xavA64CspRefineTag0(st: readonly unknown[], r: bigint, gcs: ReadonlyMap
           }
         })
       );
+      const sm = al_at(s1, 64n);
+      const sm1 = al_map_fold(((m: ReadonlyMap<unknown, unknown>, k: bigint, v: any): ReadonlyMap<unknown, unknown> => {
+        if (al_equal(v, cur)) {
+          return mapPut(m, k, nw);
+        } else {
+          return m;
+        }
+      }), sm, sm);
+      return mapPut(s1, 64n, sm1);
     } else if (al_truthy(xavA64CspTag0P(cur, gcs))) {
       return st;
     } else {
@@ -5357,7 +5366,7 @@ export function xavA64SaCallEffect(sv: unknown, rtPm: bigint, p0: bigint, p1: bi
   } else {
     const afp = xavA64FpCallerUnion(fp0, fp1, fph);
     const trRaw = ((al_len(sv) >= 8n) ? al_at(sv, 7n) : 8589934591n);
-    const tcrd = (trRaw & 8589934591n);
+    const tcrd = ((trRaw & 8589934591n) | al_wrap((((trRaw >> 51n) & 255n) << 51n)));
     const tsink = xavA64SaTsinkMask(trRaw);
     const [atc, ptcr] = xavA64SaTcArgFor(tc, tcrd, 0n, 0n, tcProbe);
     const [atcSt, _ps] = ((tsink === tcrd) ? [atc, ptcr] : xavA64SaTcArgFor(tc, tsink, 0n, 0n, tcProbe));
@@ -5540,13 +5549,14 @@ export function xavA64SpoffJoin(a: unknown, b: unknown): unknown {
 }
 
 /**
- * Extract the effective 33-bit TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set
- * and probed `tsink[8..15]` when bit 50 is set, falling back to raw `tcrd` bits otherwise).
+ * Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
+ * probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
  */
 export function xavA64SaTsinkMask(tr: bigint): bigint {
   const lo = ((!((tr & 2199023255552n) === 0n)) ? ((tr >> 33n) & 255n) : (tr & 255n));
   const hi = ((!((tr & 1125899906842624n) === 0n)) ? al_wrap((((tr >> 42n) & 255n) << 8n)) : (tr & 65280n));
-  return (lo | (hi | (tr & 8589869056n)));
+  const hn = al_wrap((((tr >> 51n) & 255n) << 51n));
+  return (lo | (hi | (hn | (tr & 8589869056n))));
 }
 
 /**

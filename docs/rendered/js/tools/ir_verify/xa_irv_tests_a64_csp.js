@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 53 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 54 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -461,6 +461,77 @@ function xavA64CspPosCases() {
         [sym("lbl"), ".Lskip"],
         [sym("ldur-x"), 19n, 29n, -16n],
         [sym("ldur-x"), 25n, 29n, -32n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-r672-pos-tcb-store-keeps-slot-alias",
+      null,
+      xavA64CspTDump("xfn_r672p1", 2n, [
+        [sym("lbl"), "xfn_r672p1"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("stur-x"), 0n, 29n, -24n],
+        [sym("ldur-x"), 1n, 29n, -24n],
+        [sym("str-x"), 31n, 28n, 200n],
+        [sym("tst-bm"), 1n, 0n, 2n],
+        [sym("bcond"), "ne", ".Lskip"],
+        [sym("ldur-x"), 2n, 29n, -24n],
+        [sym("add-i"), 19n, 2n, 8n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("lbl"), ".Lskip"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-r672-pos-movz-csel-pfix",
+      null,
+      xavA64CspTDump("xfn_r672p2", 2n, [
+        [sym("lbl"), "xfn_r672p2"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("movz"), 2n, 0n, 0n],
+        [sym("csel"), 0n, 0n, 2n, "eq"],
+        [sym("add-i"), 19n, 0n, 8n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-r672-pos-orrbm-tag0-gcslot",
+      null,
+      xavA64CspTDump("xfn_r672p3", 2n, [
+        [sym("lbl"), "xfn_r672p3"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("orr-bm"), 16n, 31n, 61n, 51n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldur-x"), 19n, 29n, -16n],
         [sym("mov-rr"), 31n, 29n],
         [sym("ldp-post"), 29n, 30n, 31n, 2n],
         [sym("ret")]
@@ -2667,6 +2738,87 @@ function xavA64NegGcCsopCases() {
   ];
 }
 
+/** R672 negative soundness pins for stack-alias kill, wrong `csel` cc after `tst-bm`, and non-tag0 `orr-bm` in GC slot. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegR672Cases() {
+  return [
+    [
+      "a64-r672-neg-stk-store-kills-slot-alias",
+      null,
+      xavA64R14V1("xfn_r672n1", 2n, [
+        [sym("lbl"), "xfn_r672n1"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("stur-x"), 0n, 29n, -24n],
+        [sym("ldur-x"), 1n, 29n, -24n],
+        [sym("movz"), 5n, 5n, 0n],
+        [sym("stur-x"), 5n, 29n, -24n],
+        [sym("tst-bm"), 1n, 0n, 2n],
+        [sym("bcond"), "ne", ".Lskip"],
+        [sym("bl"), "rt_b_cons"],
+        [sym("lbl"), ".Lskip"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "a64-r672-neg-csel-wrong-cc-raw",
+      null,
+      xavA64R14V1("xfn_r672n2", 2n, [
+        [sym("lbl"), "xfn_r672n2"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("tst-bm"), 0n, 0n, 2n],
+        [sym("movz"), 2n, 0n, 0n],
+        [sym("csel"), 0n, 0n, 2n, "ne"],
+        [sym("add-i"), 19n, 0n, 8n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+    ],
+    [
+      "a64-r672-neg-orrbm-tag7-gcslot",
+      null,
+      xavA64CspTDump("xfn_r672n3", 2n, [
+        [sym("lbl"), "xfn_r672n3"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("orr-bm"), 16n, 31n, 0n, 51n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "stur-x stores the raw constant 4503599627370495 into a GC slot"
+    ]
+  ];
+}
+
 /** All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures. */
 // local
 /** @returns {readonly unknown[]} */
@@ -2681,7 +2833,10 @@ function xavA64NegCspCases() {
           xavA64NegGcR14Cases(),
           append(
             xavA64NegGcR14CasesB(),
-            append(xavA64NegGcCsopCases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases()))
+            append(
+              xavA64NegGcCsopCases(),
+              append(xavA64NegR672Cases(), append(xavA64NegL2Cases(), xavA64NegX27PinCases()))
+            )
           )
         )
       )

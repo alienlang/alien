@@ -3187,7 +3187,9 @@ private fun xavA64StepSa(ins: List<Any?>, st: List<Any?>, wmask: Long, csa: Long
                     val lHi = (!((lm1 and hi) == 0L) || (!xstrB && st[23].size > 0L && (xavA64LoadReadsHiP(ins, st)) != null))
                     return (if (lSa != null) sa0 or w30 else sa0) or ((if (lHi != null) hi0 or w30 else hi0) shl 30L)
                 }
-                (op == "and-bm" && xavI4(ins) <= 7L && (xavI4(ins) + ((64L - xavI3(ins)) and 63L)) < 12L) -> {
+                (op == "and-bm" &&
+                    xavI4(ins) <= 15L &&
+                    ((xavI4(ins) + ((64L - xavI3(ins)) and 63L)) < 16L || xavI3(ins) == 61L)) -> {
                     return sa0 or (hi0 shl 30L)
                 }
                 else -> {
