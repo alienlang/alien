@@ -6158,7 +6158,147 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       al_list(int64_t{1}, int64_t{4}, int64_t{5}),
       al_list(int64_t{19}, int64_t{5}),
       al_list(int64_t{21})
-    )
+    ),
+    xav_amir_neg(
+      "air-mir-neg-fx-guard-or-killed-slot",
+      "xfn_snd_11",
+      int64_t{2},
+      true,
+      al_list(int64_t{0}, "xfn_snd_11"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{2}),
+      al_list(int64_t{18}, int64_t{3}),
+      al_list(int64_t{20}, int64_t{7}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+      al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{2}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-64}, int64_t{0}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{6}),
+      al_list(int64_t{1}, int64_t{0}, int64_t{2}),
+      al_list(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-64}),
+      al_list(int64_t{25}, int64_t{0}, int64_t{11}),
+      al_list(int64_t{13}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{5}, "ne", int64_t{9}),
+      al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+      al_list(int64_t{2}, int64_t{11}, int64_t{5}, int64_t{-64}),
+      al_list(int64_t{24}, int64_t{0}, int64_t{11}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+      al_list(int64_t{9}, "rt_b_cons"),
+      al_list(int64_t{0}, int64_t{9}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+      al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    al_cons("air-mir-neg-fxret-nonfx-branch", al_list(
+      al_sym("xa-air-mir-dump"),
+      "neg",
+      nullptr,
+      nullptr,
+      al_list(
+        al_list(
+          "xfn_snd_12_cal",
+          int64_t{0},
+          int64_t{80},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_snd_12_cal"),
+            al_list(int64_t{10}, int64_t{7}, int64_t{0}),
+            al_list(int64_t{5}, "e", int64_t{1}),
+            al_list(int64_t{163}, int64_t{0}, int64_t{0}),
+            al_list(int64_t{21}),
+            al_list(int64_t{0}, int64_t{1}),
+            al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+            al_list(int64_t{21})
+          )
+        ),
+        al_list(
+          "xfn_snd_12",
+          int64_t{2},
+          int64_t{80},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_snd_12"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{2}),
+            al_list(int64_t{18}, int64_t{3}),
+            al_list(int64_t{20}, int64_t{7}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{32}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{9}, "xfn_snd_12_cal"),
+            al_list(int64_t{4}, int64_t{1}, int64_t{3}),
+            al_list(int64_t{37}, int64_t{1}, int64_t{0}),
+            al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{1}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{9}, "rt_b_cons"),
+            al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+            al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
+            al_list(int64_t{21})
+          )
+        )
+      )
+    )),
+    al_cons("air-mir-neg-fxret-nonfx-tail", al_list(
+      al_sym("xa-air-mir-dump"),
+      "neg",
+      nullptr,
+      nullptr,
+      al_list(
+        al_list(
+          "xfn_snd_13_cal",
+          int64_t{0},
+          int64_t{80},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_snd_13_cal"),
+            al_list(int64_t{10}, int64_t{7}, int64_t{0}),
+            al_list(int64_t{5}, "e", int64_t{1}),
+            al_list(int64_t{163}, int64_t{0}, int64_t{0}),
+            al_list(int64_t{21}),
+            al_list(int64_t{0}, int64_t{1}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{7}, "rt_b_cons")
+          )
+        ),
+        al_list(
+          "xfn_snd_13",
+          int64_t{2},
+          int64_t{80},
+          true,
+          al_list(
+            al_list(int64_t{0}, "xfn_snd_13"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{2}),
+            al_list(int64_t{18}, int64_t{3}),
+            al_list(int64_t{20}, int64_t{7}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{32}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{9}, "xfn_snd_13_cal"),
+            al_list(int64_t{4}, int64_t{1}, int64_t{3}),
+            al_list(int64_t{37}, int64_t{1}, int64_t{0}),
+            al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{1}),
+            al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+            al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+            al_list(int64_t{9}, "rt_b_cons"),
+            al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+            al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
+            al_list(int64_t{21})
+          )
+        )
+      )
+    ))
   );
 }
 
@@ -6174,7 +6314,10 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
     al_cons("air-mir-neg-cfi-mi64-abs-imm", "xfn_snd_07@14: unverified call-r target r11"),
     al_cons("air-mir-neg-cfi-gsi64-abs-imm", "xfn_snd_08@14: unverified call-r target r11"),
     al_cons("air-mir-neg-lea-amask-tag7", "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-    al_cons("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    al_cons("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+    al_cons("air-mir-neg-fx-guard-or-killed-slot", "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+    al_cons("air-mir-neg-fxret-nonfx-branch", "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+    al_cons("air-mir-neg-fxret-nonfx-tail", "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
   );
 }
 

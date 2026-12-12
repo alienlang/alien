@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -806,10 +806,223 @@ def xa_be_x64_ra_remat_ipra(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra
     else:
         return r
 
-# xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
-# first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+# Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
+def xa_be_x64_r1w_fix_params(params, acc):
+    if (params is None):
+        return acc
+    else:
+        p = head(params)
+        nm = xa_air_v_param_name(p)
+        ty = str(xa_air_v_param_type(p))
+        return xa_be_x64_r1w_fix_params(tail(params), (map_put(acc, nm, True) if al_equal(ty, "val") else acc))
+
+# Remove every key in list `ks` from map `m`.
+def xa_be_x64_r1w_del_all(ks, m):
+    if (ks is None):
+        return m
+    else:
+        return xa_be_x64_r1w_del_all(tail(ks), map_del(m, head(ks)))
+
+# Scan entry block `insts[i..n)` dropping param(s) `p` from `pm` only when `(l.val.bits p)` (optionally combined by
+# `l.or`) -> `(l.and b (i 7))` -> `(l.eq m (i 0))` completes with no intervening `l.select` or call (which would split
+# the MIR block and break single-block tag-guard witnesses in alien-ir-verify).
+def xa_be_x64_r1w_entry_chk(insts, i, n, pm, bits_m, mask_m):
+    if (i >= n):
+        return pm
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(op, "l.select") or al_truthy(xa_air_l_r1w_call_ins_p(ins))):
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, pm, bits_m, {})
+        elif (al_equal(op, "l.val.bits") and
+            pairp(ds) and
+            pairp(as_) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+            (xa_air_v_op_arg1(head(as_)) in pm)):
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, pm, map_put(bits_m, xa_air_v_dst_name(head(ds)), [xa_air_v_op_arg1(head(as_))]), mask_m)
+        elif (al_equal(op, "l.or") and pairp(ds) and pairp(as_) and pairp(tail(as_))):
+            a0 = head(as_)
+            a1 = head(tail(as_))
+            p0 = (
+                bits_m.get(xa_air_v_op_arg1(a0))
+                if (al_eq(xa_air_v_op_tag(a0), sym("var")) and (xa_air_v_op_arg1(a0) in bits_m))
+                else None
+            )
+            p1 = (
+                bits_m.get(xa_air_v_op_arg1(a1))
+                if (al_eq(xa_air_v_op_tag(a1), sym("var")) and (xa_air_v_op_arg1(a1) in bits_m))
+                else None
+            )
+            ps = (p1 if (p0 is None) else (p0 if (p1 is None) else xa_append_fast(p0, p1)))
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, pm, (bits_m if (ps is None) else map_put(bits_m, xa_air_v_dst_name(head(ds)), ps)), mask_m)
+        elif (al_equal(op, "l.and") and
+            pairp(ds) and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+            (xa_air_v_op_arg1(head(as_)) in bits_m) and
+            al_eq(xa_air_v_op_tag(head(tail(as_))), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(head(tail(as_))), 7)):
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, pm, bits_m, map_put(mask_m, xa_air_v_dst_name(head(ds)), bits_m.get(xa_air_v_op_arg1(head(as_)))))
+        elif (al_equal(op, "l.eq") and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+            (xa_air_v_op_arg1(head(as_)) in mask_m) and
+            al_eq(xa_air_v_op_tag(head(tail(as_))), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(head(tail(as_))), 0)):
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, xa_be_x64_r1w_del_all(mask_m.get(xa_air_v_op_arg1(head(as_))), pm), bits_m, mask_m)
+        else:
+            return xa_be_x64_r1w_entry_chk(insts, al_wrap((i + 1)), n, pm, bits_m, mask_m)
+
+# Scan `blocks[b..nb)` for bit 1 = any call/alloc/wb (`xa-air-l-r1w-calls-p`), bit 2 = any `tag0` `l.fix.word`.
+def xa_be_x64_r1w_pneed_insts(insts, i, n, mask):
+    if ((i >= n) or al_num_eq(mask, 3)):
+        return mask
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        m1 = ((mask | 1) if al_truthy(xa_air_l_r1w_call_ins_p(ins)) else mask)
+        m2 = (
+            (m1 | 2)
+            if (al_equal(op, "l.fix.word") and al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "tag0")))
+            else m1
+        )
+        return xa_be_x64_r1w_pneed_insts(insts, al_wrap((i + 1)), n, m2)
+
+# True when `blocks[b..nb)` contains both a call/alloc safepoint and a `tag0` `l.fix.word`.
+def xa_be_x64_r1w_pneed_p(blocks, b, nb, mask):
+    if al_num_eq(mask, 3):
+        return True
+    elif (b >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_be_x64_r1w_pneed_p(blocks, al_wrap((b + 1)), nb, xa_be_x64_r1w_pneed_insts(insts, 0, al_len(insts), mask))
+
+# Propagate unguarded-fixnum-param taint through `l.val.bits` and `i64` ops in `insts[j..n)` into `tm`.
+def xa_be_x64_r1w_pt_insts(insts, j, n, vtm, tm):
+    if (j >= n):
+        return tm
+    else:
+        ins = al_vec_ref(insts, j)
+        ds = xa_air_inst_dsts(ins)
+        op = str(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        taint_p = (
+            (
+                ((
+                    pairp(as_) and
+                    (
+                        al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and
+                        al_bool((xa_air_v_op_arg1(head(as_)) in vtm))
+                    )
+                ) if al_equal(op, "l.val.bits") else (None if al_truthy(xa_air_l_r1w_clears_p(ins)) else (xa_air_l_r1w_any_tainted_p(as_, tm) if al_truthy(string_eq_at(op, 0, "l.")) else None)))
+                if al_equal(str(xa_air_v_dst_type(head(ds))), "i64")
+                else None
+            )
+            if pairp(ds)
+            else None
+        )
+        return xa_be_x64_r1w_pt_insts(insts, al_wrap((j + 1)), n, vtm, (map_put(tm, xa_air_v_dst_name(head(ds)), True) if al_truthy(taint_p) else tm))
+
+# Propagate `val` and `i64` param taint along one edge `(params, vals)`.
+def xa_be_x64_r1w_pt_params(params, vals, vtm, tm):
+    if ((params is None) or (vals is None)):
+        return cons(vtm, tm)
+    else:
+        p = head(params)
+        ty = str(xa_air_v_param_type(p))
+        nm = xa_air_v_param_name(p)
+        v = head(vals)
+        return xa_be_x64_r1w_pt_params(tail(params), tail(vals), (
+            map_put(vtm, nm, True)
+            if (al_equal(ty, "val") and al_truthy(xa_air_l_r1w_tainted_op_p(v, vtm)))
+            else vtm
+        ), (
+            map_put(tm, nm, True)
+            if (al_equal(ty, "i64") and al_truthy(xa_air_l_r1w_tainted_op_p(v, tm)))
+            else tm
+        ))
+
+# Propagate `(vtm . tm)` across all outgoing terminator edges `args` of a block.
+def xa_be_x64_r1w_pt_edges(args, fn, vtm, tm):
+    if (args is None):
+        return cons(vtm, tm)
+    else:
+        a = head(args)
+        br = (a if al_eq(xa_air_v_op_tag(a), sym("blk-ref")) else (nth(2, a) if al_eq(xa_air_v_op_tag(a), sym("sw-arm")) else None))
+        bi = (None if (br is None) else xa_air_fn_blkidx(fn).get(xa_air_v_op_arg1(br)))
+        if numberp(bi):
+            r = xa_be_x64_r1w_pt_params(xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(fn), bi)), nth(2, br), vtm, tm)
+            return xa_be_x64_r1w_pt_edges(tail(args), fn, head(r), tail(r))
+        else:
+            return xa_be_x64_r1w_pt_edges(tail(args), fn, vtm, tm)
+
+# One pass of unguarded-fixnum-param taint over `blocks[b..nb)`.
+def xa_be_x64_r1w_pt_blks(blocks, b, nb, fn, vtm, tm):
+    if (b >= nb):
+        return cons(vtm, tm)
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        tm1 = xa_be_x64_r1w_pt_insts(insts, 0, al_len(insts), vtm, tm)
+        term = xa_air_blk_term(blk)
+        if (not (term is None)):
+            r = xa_be_x64_r1w_pt_edges(xa_air_term_args(term), fn, vtm, tm1)
+            return xa_be_x64_r1w_pt_blks(blocks, al_wrap((b + 1)), nb, fn, head(r), tail(r))
+        else:
+            return xa_be_x64_r1w_pt_blks(blocks, al_wrap((b + 1)), nb, fn, vtm, tm1)
+
+# Fixpoint of unguarded-fixnum-param taint returning the tainted `i64` map.
+def xa_be_x64_r1w_pt_fix(blocks, nb, fn, vtm, tm):
+    r = xa_be_x64_r1w_pt_blks(blocks, 0, nb, fn, vtm, tm)
+    if (al_num_eq(al_len(head(r)), al_len(vtm)) and al_num_eq(al_len(tail(r)), al_len(tm))):
+        return tail(r)
+    else:
+        return xa_be_x64_r1w_pt_fix(blocks, nb, fn, head(r), tail(r))
+
+# Legalize `l.fix.word (attr tag0 t)` derived via `i64` arithmetic from an unguarded closed-world `(fix)` function
+# parameter in a function with calls/allocs: strip `tag0` so x86-64 emits `and -8` as a local R1 fixnum witness.
+def xa_be_x64_r1w_param_fn(fn):
+    blocks = xa_air_fn_blocks(fn)
+    nb = xa_air_v_nblks(blocks)
+    if (al_num_eq(nb, 0) or (not al_truthy(xa_be_x64_r1w_pneed_p(blocks, 0, nb, 0)))):
+        return fn
+    else:
+        pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(fn), {})
+        if al_num_eq(al_len(pm0), 0):
+            return fn
+        else:
+            einsts = xa_air_blk_insts(blocks[0])
+            vtm0 = xa_be_x64_r1w_entry_chk(einsts, 0, al_len(einsts), pm0, {}, {})
+            if al_num_eq(al_len(vtm0), 0):
+                return fn
+            else:
+                tm = xa_be_x64_r1w_pt_fix(blocks, nb, fn, vtm0, {})
+                nbs = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(blocks, 0, nb, tm, None, None))
+                if (nbs is None):
+                    return fn
+                else:
+                    return xa_air_mk_fn(
+                        xa_air_fn_name(fn),
+                        xa_air_fn_params(fn),
+                        xa_air_fn_rets(fn),
+                        xa_air_fn_effects(fn),
+                        xa_air_fn_caps(fn),
+                        nbs,
+                        xa_air_fn_valtbl(fn),
+                        xa_air_fn_valord(fn),
+                        xa_air_fn_blkidx(fn),
+                        xa_air_fn_attrs(fn)
+                    )
+
+# xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product and unguarded-fix-param tags are legalized
+# for GC-root rule R1 first, then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
 def xa_be_x64_ra_remat_core(air_fn00, fast_ra_p, check_p, target, nogc_fns, ipra_m):
-    air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00))
+    air_fn0 = xa_be_x64_vsib_fold_fn(xa_be_x64_r1w_param_fn(xa_air_l_r1w_fn(air_fn00)))
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
     mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m)
     ra0 = (

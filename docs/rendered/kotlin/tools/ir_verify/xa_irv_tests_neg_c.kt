@@ -5836,7 +5836,147 @@ private fun xavAirNegSoundnessCases(): Any? {
             listOf(1L, 4L, 5L),
             listOf(19L, 5L),
             listOf(21L)
-        )
+        ),
+        xavAmirNeg(
+            "air-mir-neg-fx-guard-or-killed-slot",
+            "xfn_snd_11",
+            2L,
+            true,
+            listOf(0L, "xfn_snd_11"),
+            listOf(18L, 5L),
+            listOf(1L, 5L, 4L),
+            listOf(20L, 2L),
+            listOf(18L, 3L),
+            listOf(20L, 7L),
+            listOf(12L, 4L, 64L),
+            listOf(4L, 6L, 7L),
+            listOf(3L, 5L, -56L, 2L),
+            listOf(3L, 5L, -64L, 0L),
+            listOf(3L, 5L, -56L, 6L),
+            listOf(1L, 0L, 2L),
+            listOf(2L, 11L, 5L, -64L),
+            listOf(25L, 0L, 11L),
+            listOf(13L, 0L, 7L),
+            listOf(5L, "ne", 9L),
+            listOf(2L, 0L, 5L, -56L),
+            listOf(2L, 11L, 5L, -64L),
+            listOf(24L, 0L, 11L),
+            listOf(3L, 5L, -24L, 0L),
+            listOf(9L, "rt_b_cons"),
+            listOf(0L, 9L),
+            listOf(4L, 0L, 7L),
+            listOf(2L, 3L, 5L, -16L),
+            listOf(1L, 4L, 5L),
+            listOf(19L, 5L),
+            listOf(21L)
+        ),
+        Pair("air-mir-neg-fxret-nonfx-branch", listOf(
+            "xa-air-mir-dump",
+            "neg",
+            null,
+            null,
+            listOf(
+                listOf(
+                    "xfn_snd_12_cal",
+                    0L,
+                    80L,
+                    true,
+                    listOf(
+                        listOf(0L, "xfn_snd_12_cal"),
+                        listOf(10L, 7L, 0L),
+                        listOf(5L, "e", 1L),
+                        listOf(163L, 0L, 0L),
+                        listOf(21L),
+                        listOf(0L, 1L),
+                        listOf(4L, 0L, 7L),
+                        listOf(21L)
+                    )
+                ),
+                listOf(
+                    "xfn_snd_12",
+                    2L,
+                    80L,
+                    true,
+                    listOf(
+                        listOf(0L, "xfn_snd_12"),
+                        listOf(18L, 5L),
+                        listOf(1L, 5L, 4L),
+                        listOf(20L, 2L),
+                        listOf(18L, 3L),
+                        listOf(20L, 7L),
+                        listOf(12L, 4L, 32L),
+                        listOf(4L, 7L, 7L),
+                        listOf(4L, 6L, 7L),
+                        listOf(9L, "xfn_snd_12_cal"),
+                        listOf(4L, 1L, 3L),
+                        listOf(37L, 1L, 0L),
+                        listOf(3L, 5L, -24L, 1L),
+                        listOf(4L, 7L, 7L),
+                        listOf(4L, 6L, 7L),
+                        listOf(9L, "rt_b_cons"),
+                        listOf(4L, 0L, 7L),
+                        listOf(2L, 3L, 5L, -16L),
+                        listOf(1L, 4L, 5L),
+                        listOf(19L, 5L),
+                        listOf(21L)
+                    )
+                )
+            )
+        )),
+        Pair("air-mir-neg-fxret-nonfx-tail", listOf(
+            "xa-air-mir-dump",
+            "neg",
+            null,
+            null,
+            listOf(
+                listOf(
+                    "xfn_snd_13_cal",
+                    0L,
+                    80L,
+                    true,
+                    listOf(
+                        listOf(0L, "xfn_snd_13_cal"),
+                        listOf(10L, 7L, 0L),
+                        listOf(5L, "e", 1L),
+                        listOf(163L, 0L, 0L),
+                        listOf(21L),
+                        listOf(0L, 1L),
+                        listOf(4L, 7L, 7L),
+                        listOf(4L, 6L, 7L),
+                        listOf(7L, "rt_b_cons")
+                    )
+                ),
+                listOf(
+                    "xfn_snd_13",
+                    2L,
+                    80L,
+                    true,
+                    listOf(
+                        listOf(0L, "xfn_snd_13"),
+                        listOf(18L, 5L),
+                        listOf(1L, 5L, 4L),
+                        listOf(20L, 2L),
+                        listOf(18L, 3L),
+                        listOf(20L, 7L),
+                        listOf(12L, 4L, 32L),
+                        listOf(4L, 7L, 7L),
+                        listOf(4L, 6L, 7L),
+                        listOf(9L, "xfn_snd_13_cal"),
+                        listOf(4L, 1L, 3L),
+                        listOf(37L, 1L, 0L),
+                        listOf(3L, 5L, -24L, 1L),
+                        listOf(4L, 7L, 7L),
+                        listOf(4L, 6L, 7L),
+                        listOf(9L, "rt_b_cons"),
+                        listOf(4L, 0L, 7L),
+                        listOf(2L, 3L, 5L, -16L),
+                        listOf(1L, 4L, 5L),
+                        listOf(19L, 5L),
+                        listOf(21L)
+                    )
+                )
+            )
+        ))
     )
 }
 
@@ -5852,7 +5992,10 @@ fun xavAirNegExpectedSoundness(): XaiStrPairList {
         Pair("air-mir-neg-cfi-mi64-abs-imm", "xfn_snd_07@14: unverified call-r target r11"),
         Pair("air-mir-neg-cfi-gsi64-abs-imm", "xfn_snd_08@14: unverified call-r target r11"),
         Pair("air-mir-neg-lea-amask-tag7", "xfn_snd_09@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-        Pair("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+        Pair("air-mir-neg-lea-amask-neg1", "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-fx-guard-or-killed-slot", "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-fxret-nonfx-branch", "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-fxret-nonfx-tail", "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     )
 }
 

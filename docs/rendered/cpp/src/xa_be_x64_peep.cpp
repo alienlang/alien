@@ -336,6 +336,13 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
+  else if constexpr (requires { x.is_f64(); }) return x.is_f64();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -3783,7 +3790,32 @@ template <typename C> inline auto al_reverse(const C& xs) {
       {
         const auto off = al_head(al_tail(ins));
         const auto r = al_nth(int64_t{2}, ins);
-        if ((off == int64_t{224}) &&
+        if ((off == int64_t{216}) &&
+          (r == int64_t{11}) &&
+          (!al_is_null(const_m)) &&
+          (!(al_is_pair(acc) &&
+            (al_head(al_head(acc)) == int64_t{4}) &&
+            al_equal(al_head(al_tail(al_head(acc))), int64_t{11}))) &&
+          al_truthy([&]() -> AlVal {
+            const auto kv = xa_be_x64_peep_al_get(int64_t{11}, const_m);
+            return (al_is_int(kv) && (!al_is_f64(kv)) && (kv >= int64_t{2}) && (kv <= int64_t{8}));
+          }())) {
+          const auto kv = xa_be_x64_peep_al_get(int64_t{11}, const_m);
+          return xa_be_x64_peep_run_ex(
+            r1,
+            ref_m,
+            safe_slot_min,
+            has_jtbl_p,
+            copy_m,
+            and_m,
+            slot_m,
+            const_m,
+            last_flags,
+            back_m,
+            edge_cm,
+            al_cons(al_list(int64_t{150}, int64_t{216}, kv), acc)
+          );
+        } else if ((off == int64_t{224}) &&
           (!al_is_null(const_m)) &&
           al_equal(xa_be_x64_peep_al_get(r, const_m), int64_t{0})) {
           const auto km1 = al_if((!(al_is_null(xa_be_x64_peep_al_get(int64_t{-1}, const_m)))), [&]() { return const_m; }, [&]() { return al_cons(al_cons(int64_t{-1}, true), const_m); });

@@ -5867,6 +5867,152 @@ function xavAirNegSoundnessCases() {
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-fx-guard-or-killed-slot",
+      "xfn_snd_11",
+      2n,
+      true,
+      [0n, "xfn_snd_11"],
+      [18n, 5n],
+      [1n, 5n, 4n],
+      [20n, 2n],
+      [18n, 3n],
+      [20n, 7n],
+      [12n, 4n, 64n],
+      [4n, 6n, 7n],
+      [3n, 5n, -56n, 2n],
+      [3n, 5n, -64n, 0n],
+      [3n, 5n, -56n, 6n],
+      [1n, 0n, 2n],
+      [2n, 11n, 5n, -64n],
+      [25n, 0n, 11n],
+      [13n, 0n, 7n],
+      [5n, "ne", 9n],
+      [2n, 0n, 5n, -56n],
+      [2n, 11n, 5n, -64n],
+      [24n, 0n, 11n],
+      [3n, 5n, -24n, 0n],
+      [9n, "rt_b_cons"],
+      [0n, 9n],
+      [4n, 0n, 7n],
+      [2n, 3n, 5n, -16n],
+      [1n, 4n, 5n],
+      [19n, 5n],
+      [21n]
+    ),
+    cons(
+      "air-mir-neg-fxret-nonfx-branch",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_snd_12_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_snd_12_cal"],
+              [10n, 7n, 0n],
+              [5n, "e", 1n],
+              [163n, 0n, 0n],
+              [21n],
+              [0n, 1n],
+              [4n, 0n, 7n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_snd_12",
+            2n,
+            80n,
+            true,
+            [
+              [0n, "xfn_snd_12"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 2n],
+              [18n, 3n],
+              [20n, 7n],
+              [12n, 4n, 32n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "xfn_snd_12_cal"],
+              [4n, 1n, 3n],
+              [37n, 1n, 0n],
+              [3n, 5n, -24n, 1n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "rt_b_cons"],
+              [4n, 0n, 7n],
+              [2n, 3n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-fxret-nonfx-tail",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_snd_13_cal",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_snd_13_cal"],
+              [10n, 7n, 0n],
+              [5n, "e", 1n],
+              [163n, 0n, 0n],
+              [21n],
+              [0n, 1n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [7n, "rt_b_cons"]
+            ]
+          ],
+          [
+            "xfn_snd_13",
+            2n,
+            80n,
+            true,
+            [
+              [0n, "xfn_snd_13"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 2n],
+              [18n, 3n],
+              [20n, 7n],
+              [12n, 4n, 32n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "xfn_snd_13_cal"],
+              [4n, 1n, 3n],
+              [37n, 1n, 0n],
+              [3n, 5n, -24n, 1n],
+              [4n, 7n, 7n],
+              [4n, 6n, 7n],
+              [9n, "rt_b_cons"],
+              [4n, 0n, 7n],
+              [2n, 3n, 5n, -16n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ]
+        ]
+      ]
     )
   ];
 }
@@ -5908,6 +6054,18 @@ function xavAirNegExpectedSoundness() {
     cons(
       "air-mir-neg-lea-amask-neg1",
       "xfn_snd_10@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-fx-guard-or-killed-slot",
+      "xfn_snd_11@20: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-fxret-nonfx-branch",
+      "xfn_snd_12@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-fxret-nonfx-tail",
+      "xfn_snd_13@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     )
   ];
 }
