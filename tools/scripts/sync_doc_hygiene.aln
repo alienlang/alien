@@ -1797,7 +1797,7 @@
   ;; Checks one required documentation path under root for coverage of all Makefile verify-* prerequisites.
   (def- sdh-check-one-verify-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
     (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
-           (st (sys-lstat raw-p)))
+           (st (sdh-try-lstat raw-p)))
       (cond
         ((null st)
          (list (cat "[VERIFY-TARGET-DOC] " doc-rel ": required documentation file is missing")))
@@ -1819,7 +1819,7 @@
   ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
   (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
     (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
-           (st (sys-lstat mk-p)))
+           (st (sdh-try-lstat mk-p)))
       (cond
         ((null st)
          nil)
@@ -1937,7 +1937,7 @@
   ;; Checks one required doc path under root for visible coverage of all Makefile test-* targets.
   (def- sdh-check-one-test-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
     (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
-           (st (sys-lstat raw-p)))
+           (st (sdh-try-lstat raw-p)))
       (cond
         ((null st)
          (list (cat "[TEST-TARGET-DOC] " doc-rel ": required documentation file is missing")))
@@ -1957,7 +1957,7 @@
   ;; Verifies that every test-* target defined in Makefile is visibly documented in docs/cli-and-tooling.md.
   (def sdh-check-test-targets ((root str)) -> (list str) (!fs-ro !try)
     (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
-           (st (sys-lstat mk-p)))
+           (st (sdh-try-lstat mk-p)))
       (cond
         ((null st)
          nil)
@@ -2041,7 +2041,7 @@
       (cons (s/sort-strings dirs-rev) (reverse errs-rev))
       (let* ((p (car parents))
              (abs-p (path/normalize-lexical (sh/path-join root p)))
-             (st (sys-lstat abs-p)))
+             (st (sdh-try-lstat abs-p)))
         (cond
           ((null st)
            (sdh-collect-layout-dirs root (cdr parents) dirs-rev errs-rev))
@@ -2084,7 +2084,7 @@
       (if (null dirs)
         dir-errs
         (let* ((raw-p (path/normalize-lexical (sh/path-join root "README.md")))
-               (st (sys-lstat raw-p)))
+               (st (sdh-try-lstat raw-p)))
           (cond
             ((null st)
              (append dir-errs (list "[LAYOUT-DIR-DOC] README.md: required documentation file is missing")))
