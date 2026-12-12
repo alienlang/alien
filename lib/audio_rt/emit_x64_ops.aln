@@ -24,7 +24,7 @@
     emit-mov-f32 emit-mov-f64 emit-v4-const-w emit-v4-const emit-pin-vconsts-for emit-bcast-ymm-regs
     pow2-sh iexpr-g0-safe-p emit-iadd32 expr-ty simple-leaf-p ivar-reg
     ix-nonneg-p peel-ix-rec emit-clamp-gpr
-    iexpr-bounds expr-i32-bounds stmts-collect-ib loop-exit-ib simplify-iexpr iexpr-key ix-peel-const match-pack4-load collect-for-cse
+    reserved-ib-name-p iexpr-bounds expr-i32-bounds stmts-collect-ib loop-exit-ib simplify-iexpr iexpr-key ix-peel-const match-pack4-load collect-for-cse
     const-icmp-val stmts-has-for-p build-reg-info prune-ixc peel-sib-scale stmts-uses-xvar-p
     stmts-mutated-vars drop-vars-from-cse
     ty-slot-bytes ty-vmov-kind emit-load-memsrc-w delay-after-c-p sched-free emit-hoist-kconsts filter-evict-regs)
@@ -175,8 +175,8 @@
       (emit-fma b ty dst ra rb rc)))
 
   ;; Emit VEX FMA/FNMA with one memory operand when two register operands `r1`, `r2` are already evaluated.
-  ;; `is-c-mem`: `t` -> `r1 * r2 + m` (`213`); `nil` -> `r1 * m + r2` (`231`/`132`).
-  (def emit-fma-mem-tri ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (wp bool) (is-c-mem bool)
+  ;; `is-c-mem`: `t` -> `r1 * r2 + m` (`213`, swapping `r1`/`r2` only when `comm-p`); `nil` -> `r1 * m + r2` (`231`/`132`).
+  (def emit-fma-mem-tri ((b enc/X64Buf) (ty ir/Ty) (neg-p bool) (wp bool) (is-c-mem bool) (comm-p bool)
                          (dst i64) (r1 i64) (r2 i64) (m MemSrc)) -> enc/X64Buf
     (let* ((w (and wp (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))))
            (mv
@@ -191,13 +191,13 @@
         (is-c-mem
          (cond
            ((and (fx= dst r1) (not (fx= dst r2))) (funcall em b 213 dst r2))
-           ((and (fx= dst r2) (not (fx= dst r1))) (funcall em b 213 dst r1))
+           ((and comm-p (fx= dst r2) (not (fx= dst r1))) (funcall em b 213 dst r1))
            ((not (fx= dst r2)) (funcall em (funcall mv b dst r1) 213 dst r2))
-           (t (funcall mv (funcall em b 213 r1 r2) dst r1))))
+           (t (let ((t1 (SCR-V1))) (funcall mv (funcall em (funcall mv b t1 r1) 213 t1 r2) dst t1)))))
         ((and (fx= dst r2) (not (fx= dst r1))) (funcall em b 231 dst r1))
         ((and (fx= dst r1) (not (fx= dst r2))) (funcall em b 132 dst r2))
         ((not (fx= dst r1)) (funcall em (funcall mv b dst r2) 231 dst r1))
-        (t (funcall mv (funcall em b 231 r2 r1) dst r2)))))
+        (t (let ((t1 (SCR-V1))) (funcall mv (funcall em (funcall mv b t1 r2) 231 t1 r1) dst t1))))))
 
   ;; Emit FMA3 with direct memory `rm` operand (`kind` in `{132, 213, 231}`).
   (def emit-fma-mem ((b enc/X64Buf) (ty ir/Ty) (kind i64) (dst i64) (s1 i64) (m MemSrc)) -> enc/X64Buf
@@ -1314,18 +1314,23 @@
   ;; True when exact integer `v` fits inside signed 32-bit `[-2^31, 2^31 - 1]` with no wraparound.
   (def- fits-i32-p ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
 
+  ;; True when variable name `nm` uses the `"__"` prefix reserved for internal `ib` metadata keys.
+  (def reserved-ib-name-p ((nm str)) -> bool
+    (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")))
+
   ;; Compute exact overflow-free signed 32-bit `[lo, hi]` bounds for `IExpr` `ix`, or `nil` if unbounded/wrapping.
   (def iexpr-bounds ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> (? (pair i64 i64))
     (match ix
       ((ir/IConst c) (if (fits-i32-p c) (cons c c) nil))
-      ((ir/IVar nm) (map-get ib nm))
+      ((ir/IVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
       ((ir/IAdd a b)
        (let ((sum-hit
                (match a
                  ((ir/IVar na)
                   (match b
                     ((ir/IVar nb)
-                     (or (map-get ib (cat "__sum_" na "+" nb)) (map-get ib (cat "__sum_" nb "+" na))))
+                     (if (or (reserved-ib-name-p na) (reserved-ib-name-p nb)) nil
+                       (or (map-get ib (cat "__sum_" na "+" nb)) (map-get ib (cat "__sum_" nb "+" na)))))
                     (_ nil)))
                  (_ nil))))
          (if (not (null sum-hit)) sum-hit
@@ -1375,9 +1380,10 @@
   (def expr-i32-bounds ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair i64 i64))
     (match e
       ((ir/XInt (ir/TI32) k) (if (and (fixnump k) (fits-i32-p k)) (cons k k) nil))
-      ((ir/XVar nm) (map-get ib nm))
+      ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
       ((ir/XIdx ix) (iexpr-bounds ib ix))
-      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar nm)) (map-get ib (cat "__fb_" nm)))
+      ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar nm))
+       (if (reserved-ib-name-p nm) nil (map-get ib (cat "__fb_" nm))))
       ((ir/XIBin (ir/IAnd) (ir/TI32) a b)
        (match b
          ((ir/XInt (ir/TI32) m) (if (and (fixnump m) (fx>= m 0) (fx<= m 1073741823)) (cons 0 m) nil))
@@ -1429,23 +1435,66 @@
       (let ((ib1
               (match (car ss)
                 ((ir/SLet nm (ir/TI32) e)
-                  (if-some (bd (expr-i32-bounds ib e))
-                    (map-put ib nm bd)
-                    (map-del ib nm)))
-                ((ir/SSet nm _) (map-del ib nm))
+                  (if (reserved-ib-name-p nm) ib
+                    (if-some (bd (expr-i32-bounds ib e))
+                      (map-put ib nm bd)
+                      (map-del ib nm))))
+                ((ir/SSet nm _) (if (reserved-ib-name-p nm) ib (map-del ib nm)))
                 (_ ib))))
         (stmts-collect-ib (cdr ss) ib1))))
 
-  ;; Derive `vn + kv` sum bound `[0, lim - 1]` from `SLoopExit` test `vn < lim - kv` when `kv >= 0` and unmutated.
+  ;; Extract variable name from `XVar nm` or `XIdx (IVar nm)`, or `nil`.
+  (def- match-i32-var ((e ir/Expr)) -> (? str)
+    (match e ((ir/XVar nm) nm) ((ir/XIdx (ir/IVar nm)) nm) (_ nil)))
+
+  ;; Extract peer variable `kv != vn` when `a + b` is `(vn, kv)` or `(kv, vn)`, or `nil`.
+  (def- match-add-peer ((vn str) (a ir/Expr) (b ir/Expr)) -> (? str)
+    (if-some (va (match-i32-var a))
+      (if-some (vb (match-i32-var b))
+        (cond ((and (equal va vn) (not (equal vb vn))) vb)
+              ((and (equal vb vn) (not (equal va vn))) va)
+              (t nil))
+        nil)
+      nil))
+
+  ;; Derive `vn + kv` sum bound `[0, hi]` from negated `SLoopExit` exit test when `kv >= 0`, unmutated, and overflow-free.
   (def loop-exit-ib ((ib (map str (pair i64 i64))) (vn str) (n i64) (test ir/Expr)
                      (body (list ir/Stmt))) -> (map str (pair i64 i64))
-    (let ((ib1 (map-put ib vn (cons 0 (if (fx> n 0) (fx- n 1) 0)))))
+    (let* ((vmax (if (fx> n 0) (fx- n 1) 0))
+           (ib1 (if (reserved-ib-name-p vn) ib (map-put ib vn (cons 0 vmax))))
+           (add-sum
+             (lambda ((kv str) (hi i64) (no-ovf bool)) -> (map str (pair i64 i64))
+               (if (and no-ovf (fx>= hi 0) (fx<= hi 1073741822)
+                        (not (equal kv vn)) (not (reserved-ib-name-p vn)) (not (reserved-ib-name-p kv))
+                        (not (ra/stmts-mutates-var-p body vn)) (not (ra/stmts-mutates-var-p body kv)))
+                 (map-put ib1 (cat "__sum_" vn "+" kv) (cons 0 hi))
+                 ib1))))
       (match test
-        ((ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar v1) (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XInt (ir/TI32) lim) (ir/XVar kv)))
-         (if (and (equal v1 vn) (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
-                  (not (ra/stmts-mutates-var-p body vn)) (not (ra/stmts-mutates-var-p body kv)))
-           (if-some (bk (map-get ib kv))
-             (if (fx>= (car bk) 0) (map-put ib1 (cat "__sum_" vn "+" kv) (cons 0 (fx- lim 1))) ib1)
+        ;; Exit when `lim - kv <= vn` -> body has `vn < lim - kv` => `vn + kv <= lim - 1`.
+        ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XInt (ir/TI32) lim) ek) ev)
+         (if-some (kv (if (equal (or (match-i32-var ev) "") vn) (match-i32-var ek) nil))
+           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
+             (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
+                      (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
+                           (fx>= (car bk) 0) (fits-i32-p (- lim (cdr bk)))))
+             ib1)
+           ib1))
+        ;; Exit when `lim <= vn + kv` -> body has `vn + kv < lim` => `vn + kv <= lim - 1`.
+        ((ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) lim) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
+         (if-some (kv (match-add-peer vn a b))
+           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
+             (funcall add-sum kv (if (fixnump lim) (fx- lim 1) -1)
+                      (and (fixnump lim) (fx> lim 0) (fx<= lim 1073741823)
+                           (fx>= (car bk) 0) (fits-i32-p (+ vmax (cdr bk)))))
+             ib1)
+           ib1))
+        ;; Exit when `lim1 < vn + kv` -> body has `vn + kv <= lim1`.
+        ((ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) lim1) (ir/XIBin (ir/IAddW) (ir/TI32) a b))
+         (if-some (kv (match-add-peer vn a b))
+           (if-some (bk (if (reserved-ib-name-p kv) nil (map-get ib kv)))
+             (funcall add-sum kv (if (fixnump lim1) lim1 -1)
+                      (and (fixnump lim1) (fx>= lim1 0) (fx<= lim1 1073741822)
+                           (fx>= (car bk) 0) (fits-i32-p (+ vmax (cdr bk)))))
              ib1)
            ib1))
         (_ ib1))))
@@ -1464,9 +1513,10 @@
   (def simplify-iexpr ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> ir/IExpr
     (match ix
       ((ir/IVar nm)
-       (if-some (ba (map-get ib nm))
-         (if (fx= (car ba) (cdr ba)) (ir/IConst (car ba)) ix)
-         ix))
+       (if (reserved-ib-name-p nm) ix
+         (if-some (ba (map-get ib nm))
+           (if (fx= (car ba) (cdr ba)) (ir/IConst (car ba)) ix)
+           ix)))
       ((ir/IClamp lo hi a)
        (let ((a1 (simplify-iexpr ib a)))
          (if-some (ba (iexpr-bounds ib a1))
@@ -1926,8 +1976,9 @@
   (def drop-vars-from-cse ((vs (list str)) (u32 (map str bool)) (ib (map str (pair i64 i64))) (ixc (map str i64)))
       -> (pair (map str bool) (pair (map str (pair i64 i64)) (map str i64)))
     (if (null vs) (cons u32 (cons ib ixc))
-      (let ((nm (car vs)))
-        (drop-vars-from-cse (cdr vs) (map-del u32 nm) (map-del (map-del ib nm) (cat "__fb_" nm))
+      (let* ((nm (car vs))
+             (ib1 (if (reserved-ib-name-p nm) ib (map-del (map-del ib nm) (cat "__fb_" nm)))))
+        (drop-vars-from-cse (cdr vs) (map-del u32 nm) ib1
                             (prune-ixc (map-keys ixc) ixc (cat "$" nm) (map))))))
 
   ;; Drop any eviction candidates whose physical GPR is currently owned by `kregs`, `ixc`, or `dregs`, taking up to `limit`.

@@ -29,7 +29,11 @@
   (def- fp-vreg-ty-p ((ty ir/Ty)) -> bool
     (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
 
-  ;; True when evaluating `e` is guaranteed never to write `RDI` (pure FP/vector ops with zero `XLoad`/`IExpr`/int ops).
+  ;; True when `ty` is a float vector type whose lane ops (`XSplat`/`XExtract`/`XInsert`/`XHadd`) stay in XMM/YMM.
+  (def- fp-vec-ty-p ((ty ir/Ty)) -> bool
+    (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2))))
+
+  ;; True when evaluating `e` is guaranteed never to write `RDI` (pure FP/vector ops with zero `XLoad`/`IExpr`/int/scalar-mask ops).
   (def- expr-rdi-clean-p ((e ir/Expr)) -> bool
     (match e
       ((ir/XF32 _) t)
@@ -39,14 +43,14 @@
       ((ir/XFBin _ ty a b) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p b)))
       ((ir/XFUn _ ty a) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a)))
       ((ir/XFma ty a b c) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p b) (expr-rdi-clean-p c)))
-      ((ir/XFCmp _ ty a b) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p b)))
+      ((ir/XFCmp _ ty a b) (and (fp-vec-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p b)))
       ((ir/XSelect ty m a b)
-       (and (fp-vreg-ty-p ty) (expr-rdi-clean-p m) (expr-rdi-clean-p a) (expr-rdi-clean-p b)))
+       (and (fp-vec-ty-p ty) (expr-rdi-clean-p m) (expr-rdi-clean-p a) (expr-rdi-clean-p b)))
       ((ir/XGuard ty a r) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p r)))
-      ((ir/XSplat ty a) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a)))
-      ((ir/XExtract ty _ a) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a)))
-      ((ir/XInsert ty _ a v) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p v)))
-      ((ir/XHadd ty a) (and (fp-vreg-ty-p ty) (expr-rdi-clean-p a)))
+      ((ir/XSplat ty a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p a)))
+      ((ir/XExtract ty _ a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p a)))
+      ((ir/XInsert ty _ a v) (and (fp-vec-ty-p ty) (expr-rdi-clean-p a) (expr-rdi-clean-p v)))
+      ((ir/XHadd ty a) (and (fp-vec-ty-p ty) (expr-rdi-clean-p a)))
       (_ nil)))
 
   ;; Extract `(ty . (rn . ix))` when `e` is a single FP/vector `XLoad` wrapped only in `RDI`-clean FP ops, else `nil`.
@@ -63,7 +67,7 @@
          ((expr-rdi-clean-p a) (expr-single-fp-load b))
          (t nil)))
       ((ir/XSelect ty m a b)
-       (if (not (fp-vreg-ty-p ty)) nil
+       (if (not (fp-vec-ty-p ty)) nil
          (let ((is-dn (match m
                         ((ir/XFCmp (ir/FEq) mty x1 x2) (and (equal mty ty) (equal x1 x2) (equal x1 a)))
                         (_ nil))))
