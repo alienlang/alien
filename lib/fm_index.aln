@@ -1,13 +1,13 @@
 ;;; Byte FM-index with block occurrence checkpoints and one suffix-position sample per 32 bytes.
 (module fm_index
-  (export FmIndex fm-build fm-build-with-limits fm-count fm-locate fm-encode fm-decode fm-decode-with-limits)
+  (export FmIndex fm-build fm-build-with-limits fm-count fm-count-slice fm-locate fm-encode fm-decode fm-decode-with-limits)
   (import result :as res)
   (import automata_limits :as lim)
   (import suffix_array :as sa)
 
   ;; Physically omit the sentinel from BWT. Gaps in row space are adjusted at the primary row.
   (struct FmIndex (bwt str) (primary i64) (rank Occ) (mark i64-vec) (sample i32-vec) (seeds i64-vec)
-    (limits lim/AutomataLimits))
+    (seeds5 i32-vec) (limits lim/AutomataLimits))
 
   ;; Small alphabets use absolute rank plus a 32-bit mask per byte/block. Large ones keep byte offsets.
   (struct Occ (base i32-vec) (codes i32-vec) (width i64) (check i32-vec) (offsets u8-vec) (masks i64-vec))
@@ -137,6 +137,38 @@
                (fx<= total (lim/automatalimits-lanes l)) (fx<= (fx* total 8) (lim/automatalimits-bytes l)))
         (build-seeds masks w p n 0 (i64-vec-make count 0)) (i64-vec-make 0 0))))
 
+  ;; Populates the compact 5-byte seed table (lo<<10 | min(hi-lo, 1023)) by pruning empty subtrees.
+  (def- seed5-level ((masks i64-vec) (w i64) (p i64) (depth i64) (base i64) (step i64)
+                     (blo i64) (bhi i64) (k i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= k w) out
+      (let ((l1 (masked-rank masks w k blo)) (h1 (masked-rank masks w k bhi)))
+        (if (fx= l1 h1)
+          (seed5-level masks w p depth base step blo bhi (fx+ k 1) out)
+          (let ((idx (fx+ base (fx* k step))))
+            (seed5-level masks w p depth base step blo bhi (fx+ k 1)
+              (if (fx= depth 1)
+                (let* ((d (fx- h1 l1)) (clamped (if (fx>= d 1023) 1023 d)))
+                  (i32-vec-set out idx (fxor (fxshl l1 10) clamped)))
+                (seed5-level masks w p (fx- depth 1) idx (fx* step w) (physical p l1) (physical p h1) 0 out))))))))
+
+  ;; Builds 5-byte compact seeds for large small-alphabet indexes within AutomataLimits.
+  (def- build-seeds5 ((masks i64-vec) (w i64) (p i64) (n i64) (d i64) (out !i32-vec)) -> i32-vec
+    (if (fx= d w) out
+      (let* ((lo (fxshr (i64-vec-ref masks d) 32))
+             (hi (if (fx= (fx+ d 1) w) (fx+ n 1) (fxshr (i64-vec-ref masks (fx+ d 1)) 32))))
+        (build-seeds5 masks w p n (fx+ d 1)
+          (if (fx= lo hi) out (seed5-level masks w p 4 d w (physical p lo) (physical p hi) 0 out))))))
+
+  ;; Optional compact 5-byte seed table (4 B/entry, lo<<10 | min(cnt, 1023)) for texts in [256 KiB, 2 MiB).
+  (def- make-seeds5 ((occ Occ) (p i64) (n i64) (l lim/AutomataLimits)) -> i32-vec
+    (let* ((w (occ-width occ)) (masks (occ-masks occ)) (sq (fx* w w)) (count (fx* (fx* sq sq) w))
+           (total (fx+ (len masks) count)))
+      (if (and (fx>= n 262144) (fx< n 2097151) (fx<= w 16) (fx> (len masks) 0)
+               (fx<= total (lim/automatalimits-lanes l))
+               (fx<= (fx+ (fx* (len masks) 8) (fx* count 4)) (lim/automatalimits-bytes l)))
+        (build-seeds5 masks w p n 0 (i32-vec-make count 0))
+        (i32-vec-make 0 0))))
+
   ;; The implicit sentinel occupies a row but not a physical BWT byte.
   (def- physical ((p i64) (row i64)) -> i64 (if (fx> row p) (fx- row 1) row))
 
@@ -146,7 +178,10 @@
            (occ (make-rank bwt (bases freq 0 0 (i32-vec-make 256 0)) code w limits)))
       (bind ((marks i64-vec) (samples i32-vec))
         (sample-rows order 0 0 0 0 (i64-vec-make (fxshr (fx+ n 32) 5) 0) (i32-vec-make (fx+ (fxshr n 5) 1) 0))
-        (make-fmindex bwt primary occ marks samples (make-seeds occ primary n limits) limits))))
+        (let ((s5 (make-seeds5 occ primary n limits)))
+          (make-fmindex bwt primary occ marks samples
+            (if (fx> (len s5) 0) (i64-vec-make 0 0) (make-seeds occ primary n limits))
+            s5 limits)))))
 
   ;; Copies predecessor bytes in suffix order and records where the implicit sentinel occurs.
   (def- transform ((text str) (order i32-vec) (i i64) (primary i64) (bwt !strbuf)) -> (values str i64)
@@ -178,59 +213,84 @@
   (def fm-build ((text str)) -> (res/Result FmIndex str)
     (fm-build-with-limits text (lim/default-automata-limits)))
 
-  ;; Backward search refines both ends once per pattern byte. Pack the two 26-bit endpoints.
-  (def- interval ((occ Occ) (primary i64) (pat str) (i i64) (lo i64) (hi i64)) -> i64
+  ;; Backward search over pat[start..end) refines both ends once per pattern byte. Packs the two 26-bit endpoints.
+  (def- interval ((occ Occ) (primary i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
     (cond ((fx= lo hi) 0)
-          ((fx< i 0) (fxor (fxshl hi 26) lo))
+          ((fx< i start) (fxor (fxshl hi 26) lo))
           (t (let* ((c (byte pat i)) (d (i32-vec-ref (occ-codes occ) c)))
                (if (fx< d 0) 0
-                 (interval occ primary pat (fx- i 1) (rank-boundary occ primary c d lo) (rank-boundary occ primary c d hi)))))))
+                 (interval occ primary pat start (fx- i 1) (rank-boundary occ primary c d lo) (rank-boundary occ primary c d hi)))))))
 
-  ;; The small-alphabet loop uses hardware popcnt, sharing one packed load when both endpoints stay in one 32-byte block.
-  (def- masked-interval ((masks i64-vec) (codes i32-vec) (w i64) (p i64) (bwt str) (pat str) (i i64) (lo i64) (hi i64)) -> i64
+  ;; Small-alphabet loop uses hardware popcnt; single-row steps check the mask bit directly without reading bwt.
+  (def- masked-interval ((masks i64-vec) (codes i32-vec) (w i64) (p i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
     (cond ((fx= lo hi) 0)
-          ((fx< i 0) (fxor (fxshl hi 26) lo))
+          ((fx< i start) (fxor (fxshl hi 26) lo))
           (t (let* ((c (byte pat i)) (d (i32-vec-ref codes c)) (blo (if (fx> lo p) (fx- lo 1) lo)))
                (cond ((fx< d 0) 0)
                      ((fx= hi (fx+ lo 1))
-                      (if (or (fx= lo p) (not (fx= c (byte bwt blo)))) 0
-                        (let ((row (masked-rank masks w d blo)))
-                          (masked-interval masks codes w p bwt pat (fx- i 1) row (fx+ row 1)))))
+                      (if (fx= lo p) 0
+                        (let* ((lane (i64-vec-ref masks (fx+ (fx* (fxshr blo 5) w) d)))
+                               (bit (fxshl 1 (fxand blo 31))))
+                          (if (fx= (fxand lane bit) 0) 0
+                            (let ((row (fx+ (fxshr lane 32) (i64-popcnt (fxand lane (fx- bit 1))))))
+                              (masked-interval masks codes w p pat start (fx- i 1) row (fx+ row 1)))))))
                      (t (let* ((bhi (if (fx> hi p) (fx- hi 1) hi)) (qlo (fxshr blo 5)) (qhi (fxshr bhi 5)))
                           (if (fx= qlo qhi)
                             (let* ((lane (i64-vec-ref masks (fx+ (fx* qlo w) d))) (base (fxshr lane 32)))
-                              (masked-interval masks codes w p bwt pat (fx- i 1)
+                              (masked-interval masks codes w p pat start (fx- i 1)
                                 (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand blo 31)) 1))))
                                 (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand bhi 31)) 1))))))
-                            (masked-interval masks codes w p bwt pat (fx- i 1)
+                            (masked-interval masks codes w p pat start (fx- i 1)
                               (masked-rank masks w d blo) (masked-rank masks w d bhi))))))))))
 
-  ;; Look up the exact interval for the last four bytes before entering the regular loop.
-  (def- seeded-interval ((bwt str) (pat str) (p i64) (occ Occ) (masks i64-vec) (seeds i64-vec) (i i64)) -> i64
+  ;; Looks up the exact interval for the last four bytes of pat[start..i] before entering the regular loop.
+  (def- seeded-interval ((pat str) (start i64) (p i64) (occ Occ) (masks i64-vec) (seeds i64-vec) (i i64)) -> i64
     (let* ((codes (occ-codes occ)) (w (occ-width occ)) (a (i32-vec-ref codes (byte pat (fx- i 3))))
            (b (i32-vec-ref codes (byte pat (fx- i 2)))) (c (i32-vec-ref codes (byte pat (fx- i 1))))
            (d (i32-vec-ref codes (byte pat i))))
       (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) 0
         (let* ((ab (fx+ (fx* a w) b)) (abc (fx+ (fx* ab w) c))
                (r (i64-vec-ref seeds (fx+ (fx* abc w) d))))
-          (masked-interval masks codes w p bwt pat (fx- i 4) (fxand r 67108863) (fxshr r 26))))))
+          (masked-interval masks codes w p pat start (fx- i 4) (fxand r 67108863) (fxshr r 26))))))
 
-  ;; Empty patterns count the n+1 byte boundaries; nonempty searches begin with one or four bytes.
-  (def- search ((idx FmIndex) (pat str)) -> i64
-    (let* ((bwt (fmindex-bwt idx)) (n (len bwt)) (m (len pat)))
-      (cond ((fx> m n) 0)
+  ;; Looks up the exact interval for the last five bytes of pat[start..i] (falls back if count >= 1023).
+  (def- seeded5-interval ((pat str) (start i64) (p i64) (n i64) (occ Occ) (masks i64-vec) (s5 i32-vec) (i i64)) -> i64
+    (let* ((codes (occ-codes occ)) (w (occ-width occ))
+           (a (i32-vec-ref codes (byte pat (fx- i 4)))) (b (i32-vec-ref codes (byte pat (fx- i 3))))
+           (c (i32-vec-ref codes (byte pat (fx- i 2)))) (d (i32-vec-ref codes (byte pat (fx- i 1))))
+           (e (i32-vec-ref codes (byte pat i))))
+      (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0) (fx< e 0)) 0
+        (let* ((idx (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* a w) b) w) c) w) d) w) e))
+               (v (i32-vec-ref s5 idx)) (cnt (fxand v 1023)))
+          (cond ((fx= cnt 0) 0)
+                ((fx< cnt 1023)
+                 (let ((lo (fxshr v 10)))
+                   (masked-interval masks codes w p pat start (fx- i 5) lo (fx+ lo cnt))))
+                (t (let* ((ch (byte pat i)) (base (occ-base occ)) (lo (fx+ 1 (i32-vec-ref base ch)))
+                          (hi (if (fx= ch 255) (fx+ n 1) (fx+ 1 (i32-vec-ref base (fx+ ch 1))))))
+                     (masked-interval masks codes w p pat start (fx- i 1) lo hi))))))))
+
+  ;; Searches pat[start..end) without allocating a slice; empty patterns count all n+1 byte boundaries.
+  (def- search-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
+    (let* ((bwt (fmindex-bwt idx)) (n (len bwt)) (m (fx- end start)))
+      (cond ((or (fx< start 0) (fx< m 0) (fx> end (len pat)) (fx> m n)) 0)
             ((fx= m 0) (fxshl (fx+ n 1) 26))
             (t (let* ((occ (fmindex-rank idx)) (masks (occ-masks occ)) (p (fmindex-primary idx))
-                      (i (fx- m 1)) (seeds (fmindex-seeds idx)))
-                 (if (and (fx>= i 3) (fx> (len seeds) 0)) (seeded-interval bwt pat p occ masks seeds i)
-                   (let* ((c (byte pat i)) (base (occ-base occ)) (lo (fx+ 1 (i32-vec-ref base c)))
-                          (hi (if (fx= c 255) (fx+ n 1) (fx+ 1 (i32-vec-ref base (fx+ c 1))))))
-                     (if (fx= (len masks) 0) (interval occ p pat (fx- i 1) lo hi)
-                       (masked-interval masks (occ-codes occ) (occ-width occ) p bwt pat (fx- i 1) lo hi)))))))))
+                      (i (fx- end 1)) (s5 (fmindex-seeds5 idx)) (seeds (fmindex-seeds idx)))
+                 (cond ((and (fx>= m 5) (fx> (len s5) 0)) (seeded5-interval pat start p n occ masks s5 i))
+                       ((and (fx>= m 4) (fx> (len seeds) 0)) (seeded-interval pat start p occ masks seeds i))
+                       (t (let* ((c (byte pat i)) (base (occ-base occ)) (lo (fx+ 1 (i32-vec-ref base c)))
+                                 (hi (if (fx= c 255) (fx+ n 1) (fx+ 1 (i32-vec-ref base (fx+ c 1))))))
+                            (if (fx= (len masks) 0) (interval occ p pat start (fx- i 1) lo hi)
+                              (masked-interval masks (occ-codes occ) (occ-width occ) p pat start (fx- i 1) lo hi))))))))))
+
+  ;; Exact substring count for pat[start..end) in O(m) time with zero slice allocation.
+  (def fm-count-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
+    (let ((r (search-slice idx pat start end))) (fx- (fxshr r 26) (fxand r 67108863))))
 
   ;; Exact substring count in O(pattern bytes), with a fixed bound per occurrence lookup.
   (def fm-count ((idx FmIndex) (pat str)) -> i64
-    (let ((r (search idx pat))) (fx- (fxshr r 26) (fxand r 67108863))))
+    (let ((r (search-slice idx pat 0 (len pat)))) (fx- (fxshr r 26) (fxand r 67108863))))
 
   ;; At most 31 LF steps reach the preceding suffix-position sample.
   (def- resolve-row ((idx FmIndex) (row i64) (steps i64)) -> i64
@@ -248,7 +308,7 @@
 
   ;; Returns ascending byte offsets, or an error without allocating an oversized result.
   (def fm-locate ((idx FmIndex) (pat str)) -> (res/Result i32-vec str)
-    (let* ((r (search idx pat)) (lo (fxand r 67108863)) (count (fx- (fxshr r 26) lo)))
+    (let* ((r (search-slice idx pat 0 (len pat))) (lo (fxand r 67108863)) (count (fx- (fxshr r 26) lo)))
       (if (fx> count (lim/automatalimits-results (fmindex-limits idx))) (res/Err "fm: result limit")
         (res/Ok (lim/sort-offsets (locate-rows idx lo 0 (i32-vec-make count 0)) (len (fmindex-bwt idx)))))))
 
