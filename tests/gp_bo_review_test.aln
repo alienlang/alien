@@ -170,8 +170,14 @@
                    (f64< (rel-err (f64-vec-ref pb 10) (f64-vec-ref rm 1)) 1.0e-12)
                    (f64< (rel-err (f64-vec-ref pb 11) (f64-vec-ref rv 1)) 1.0e-12)))
          ((nbuf !f64-vec) (f64-vec-set (f64-vec-make 12 0.0) 8 (f64 "nan")))
-         (rej (not (k/gp-finite? (f64-vec-ref (g/gp-predict-pair-2d! lim fit nbuf) 9)))))
-    (if (and gok pok rej) "W3D_OK" (cat "W3D_FAIL g=" (str gok) " p=" (str pok) " rej=" (str rej)))))
+         (rej (not (k/gp-finite? (f64-vec-ref (g/gp-predict-pair-2d! lim fit nbuf) 9))))
+         ((bigbuf !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 12 0.0) 8 1.0e50) 9 0.0) 10 0.5) 11 0.5))
+         (rej-big (not (k/gp-finite? (f64-vec-ref (g/gp-predict-pair-2d! lim fit bigbuf) 9))))
+         ((negbuf !f64-vec) (f64-vec-make 4 7.0))
+         (neg-out (k/gp-gram-m52-iso-2d-dot! ker x alp -1 negbuf))
+         (rej-neg (and (f64= (f64-vec-ref neg-out 1) 7.0) (f64= (f64-vec-ref neg-out 3) 7.0))))
+    (if (and gok pok rej rej-big rej-neg) "W3D_OK"
+      (cat "W3D_FAIL g=" (str gok) " p=" (str pok) " rej=" (str rej) " big=" (str rej-big) " neg=" (str rej-neg)))))
 
 ;; Reports an exact, portable transcript after all regression assertions pass.
 (def main () -> str
