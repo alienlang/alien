@@ -1520,7 +1520,8 @@
     out
     (let ((k (car ks)))
       (xa-air-opt-dp-keep-vl (cdr ks) add-m
-        (if (and (stringp k) (fx>= (len k) 3) (string-eq-at k 0 "vl:"))
+        (if (and (stringp k) (fx>= (len k) 3)
+                 (or (string-eq-at k 0 "vl:") (string-eq-at k 0 "vb:")))
           (put out k (get add-m k))
           out)))))
 
