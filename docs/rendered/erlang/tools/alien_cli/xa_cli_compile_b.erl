@@ -98,6 +98,7 @@ xac_mc_hashed_opt_keys() ->
         "check-contracts",
         "lib",
         "lib-prefix",
+        "freestanding",
         "minos",
         "sdk-version",
         "android-api",

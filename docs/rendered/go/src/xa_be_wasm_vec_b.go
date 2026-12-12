@@ -723,7 +723,7 @@ func xaBeWasmSlotFidxMap(pfx any, k any, lim any, mc any, m any) any {
 // Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: `$ssp`-only stack reserve for `N=0, alloca=0, !fp.get` fns.
 // local
 func xaBeWasmProNatBody(ng any, mc any) any {
-	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
+	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLoMc(mc) }; return xaBeWasmShadowSoftMc(mc) }()
 	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
 		[]any{126},
@@ -746,7 +746,7 @@ func xaBeWasmProNatBody(ng any, mc any) any {
 // Body of 0-arg `__wasm_pro_ssp384` / `__wasm_pro_ssp384_ng`: fixed 384-byte `$ssp` reserve for small `N=0` fns.
 // local
 func xaBeWasmProSsp384Body(ng any, mc any) any {
-	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
+	lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLoMc(mc) }; return xaBeWasmShadowSoftMc(mc) }()
 	err := func() any { if (alTruthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil)) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
 	return []any{
 		[]any{126},
@@ -5603,14 +5603,14 @@ func xaBeWasmVShadowFns(fns any, maxSlots any) any {
 	return xaBeWasmVShadowFnsMc(fns, maxSlots, 0, nil)
 }
 
-// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190).
+// Compute the target shadow-stack slot cap for Wasm options context `mc` (default 61,438; compact 8,190; MCU 1,534).
 func xaBeWasmVMaxSlots(mc any) any {
-	return alWrap((alShr(alWrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())), 4) - 2))
+	return alWrap((alShr(alWrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc))), 4) - 2))
 }
 
 // Compute the usable shadow-stack byte cap (leaving 16 KiB headroom above `shadow-soft`, matching `xa-be-wasm-q-check-cap`).
 func xaBeWasmVAvailBytes(mc any) any {
-	return alWrap((alWrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoft())) - 16384))
+	return alWrap((alWrap((xaBeWasmShadowHi(mc) - xaBeWasmShadowSoftMc(mc))) - 16384))
 }
 
 // Fail-closed `--verify-ir` post-lowering gate for Wasm32: bounds lowered functions' shadow frames (roots + staging +

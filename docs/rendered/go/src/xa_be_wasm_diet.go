@@ -1624,148 +1624,158 @@ func xaBeWasmDietSymRoutines(hasCstrNum any) any {
 	)
 }
 
-// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil
-// and skips unused nursery mmap when `uses-heap` is nil.
+// Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
+// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
 // local
-func xaBeWasmDietInitTcRoutine(usesSyms any, usesHeap any) any {
-	return []any{
-		alSym("routine"),
-		"rt_init_main_tc",
+func xaBeWasmDietInitTcRoutine(usesSyms any, usesHeap any, mcuP any) any {
+	return xaAppendFast(
 		[]any{
-			[]any{alSym("argc"), alSym("i64")},
-			[]any{alSym("argv"), alSym("i64")},
-			[]any{alSym("nursery_bytes"), alSym("i64")},
-		},
-		alSym("->"),
-		nil,
-		[]any{alSym("attrs"), alSym("noguard")},
-		func() any {
-			if alTruthy(usesHeap) {
-				return []any{
-					alSym("let"),
-					[]any{
+			alSym("routine"),
+			"rt_init_main_tc",
+			[]any{
+				[]any{alSym("argc"), alSym("i64")},
+				[]any{alSym("argv"), alSym("i64")},
+				[]any{alSym("nursery_bytes"), alSym("i64")},
+			},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			func() any {
+				if alTruthy(usesHeap) {
+					return []any{
+						alSym("let"),
 						[]any{
-							alSym("nur"),
-							alSym("i64"),
-							[]any{alSym("call"), "rt_pal_mmap_anon_raw", alSym("nursery_bytes")},
+							[]any{
+								alSym("nur"),
+								alSym("i64"),
+								[]any{alSym("call"), "rt_pal_mmap_anon_raw", alSym("nursery_bytes")},
+							},
 						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("or"), []any{alSym("<="), alSym("nur"), 0}, []any{alSym("u>"), alSym("nur"), -4096}},
-						[]any{alSym("call-void"), "rt_pal_exit", 1},
-					},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_semi_size"}},
-						0,
-						alSym("nursery_bytes"),
-					},
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("nur"), alSym("nursery_bytes")}}},
-						[]any{alSym("tc-store"), alSym("nursery-start"), alSym("nur")},
-						[]any{alSym("tc-store"), alSym("nursery-end"), alSym("end")},
-						[]any{alSym("tc-store"), alSym("nursery-size"), alSym("nursery_bytes")},
-						[]any{alSym("tc-store"), alSym("semi-size"), alSym("nursery_bytes")},
-						[]any{alSym("tc-store"), alSym("ffi-saved-hp"), alSym("nur")},
-						[]any{alSym("tc-store"), alSym("ffi-saved-hl"), alSym("end")},
-						[]any{alSym("hp-set"), alSym("nur")},
-						[]any{alSym("hl-set"), alSym("end")},
-					},
-				}
-			} else {
-				return []any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_semi_size"}},
-					0,
-					alSym("nursery_bytes"),
-				}
-			}
-		}(),
-		[]any{
-			alSym("store"),
-			alSym("i64"),
-			[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_hash_seed"}},
-			0,
-			-7046029254386353131,
-		},
-		[]any{
-			alSym("store"),
-			alSym("i64"),
-			[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_val_empty_str"}},
-			0,
-			[]any{alSym("+"), []any{alSym("sym-addr"), "rt_str_empty"}, 2},
-		},
-		func() any {
-			if alTruthy(usesSyms) {
-				return []any{
-					alSym("progn"),
-					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 135168}}},
 						[]any{
 							alSym("if"),
-							[]any{alSym("or"), []any{alSym("<="), alSym("tab"), 0}, []any{alSym("u>"), alSym("tab"), -4096}},
+							[]any{alSym("or"), []any{alSym("<="), alSym("nur"), 0}, []any{alSym("u>"), alSym("nur"), -4096}},
 							[]any{alSym("call-void"), "rt_pal_exit", 1},
 						},
 						[]any{
 							alSym("store"),
 							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_semi_size"}},
 							0,
-							alSym("tab"),
+							alSym("nursery_bytes"),
 						},
-					},
-					[]any{
-						alSym("let"),
 						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("nur"), alSym("nursery_bytes")}}},
+							[]any{alSym("tc-store"), alSym("nursery-start"), alSym("nur")},
+							[]any{alSym("tc-store"), alSym("nursery-end"), alSym("end")},
+							[]any{alSym("tc-store"), alSym("nursery-size"), alSym("nursery_bytes")},
+							[]any{alSym("tc-store"), alSym("semi-size"), alSym("nursery_bytes")},
+							[]any{alSym("tc-store"), alSym("ffi-saved-hp"), alSym("nur")},
+							[]any{alSym("tc-store"), alSym("ffi-saved-hl"), alSym("end")},
+							[]any{alSym("hp-set"), alSym("nur")},
+							[]any{alSym("hl-set"), alSym("end")},
+						},
+					}
+				} else {
+					return []any{
+						alSym("store"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_semi_size"}},
+						0,
+						alSym("nursery_bytes"),
+					}
+				}
+			}(),
+			[]any{
+				alSym("store"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_hash_seed"}},
+				0,
+				-7046029254386353131,
+			},
+			[]any{
+				alSym("store"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_val_empty_str"}},
+				0,
+				[]any{alSym("+"), []any{alSym("sym-addr"), "rt_str_empty"}, 2},
+			},
+			func() any {
+				if alTruthy(usesSyms) {
+					return []any{
+						alSym("progn"),
+						[]any{
+							alSym("let"),
+							[]any{[]any{alSym("tab"), alSym("i64"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 135168}}},
 							[]any{
-								alSym("tv"),
-								alSym("val"),
-								[]any{
-									alSym("call"),
-									"rt_intern_buf_ptr",
-									[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_str_t"}, 16},
-									1,
-								},
+								alSym("if"),
+								[]any{alSym("or"), []any{alSym("<="), alSym("tab"), 0}, []any{alSym("u>"), alSym("tab"), -4096}},
+								[]any{alSym("call-void"), "rt_pal_exit", 1},
+							},
+							[]any{
+								alSym("store"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
+								0,
+								alSym("tab"),
 							},
 						},
 						[]any{
+							alSym("let"),
+							[]any{
+								[]any{
+									alSym("tv"),
+									alSym("val"),
+									[]any{
+										alSym("call"),
+										"rt_intern_buf_ptr",
+										[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_str_t"}, 16},
+										1,
+									},
+								},
+							},
+							[]any{
+								alSym("store"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_val_t"}},
+								0,
+								alSym("tv"),
+							},
+						},
+					}
+				} else {
+					return []any{
+						alSym("progn"),
+						[]any{
 							alSym("store"),
-							alSym("val"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_wasm_static_sym_t"}},
+							8,
+							[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_str_t"}, 2},
+						},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
 							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_val_t"}},
 							0,
-							alSym("tv"),
+							[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_sym_t"}, 3},
 						},
-					},
+					}
 				}
+			}(),
+		},
+		func() any {
+			if alTruthy(mcuP) {
+				return nil
 			} else {
 				return []any{
-					alSym("progn"),
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_wasm_static_sym_t"}},
-						8,
-						[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_str_t"}, 2},
-					},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_val_t"}},
-						0,
-						[]any{alSym("+"), []any{alSym("sym-addr"), "rt_wasm_static_sym_t"}, 3},
-					},
+					[]any{alSym("tc-store"), alSym("ffi-saved-hp"), []any{alSym("hp-get")}},
+					[]any{alSym("tc-store"), alSym("ffi-saved-hl"), []any{alSym("hl-get")}},
+					[]any{alSym("tc-store"), alSym("ffi-tramp-prev"), 1},
 				}
 			}
 		}(),
-		[]any{alSym("tc-store"), alSym("ffi-saved-hp"), []any{alSym("hp-get")}},
-		[]any{alSym("tc-store"), alSym("ffi-saved-hl"), []any{alSym("hl-get")}},
-		[]any{alSym("tc-store"), alSym("ffi-tramp-prev"), 1},
-	}
+	)
 }
 
 // Compact `rt_b_number_to_string` (dropping the 2.4 KiB `rt_d_w1n_i100_strs` table and pruning `rt_w1n_fmt_big` when
@@ -9530,7 +9540,7 @@ func xaBeWasmDietFfiFixRoutines() any {
 
 // Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 // local
-func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any) any {
+func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any, mcuP any) any {
 	usesSyms := (!(alGet(caps, "uses-syms") == nil))
 	usesHeap := (!(alGet(caps, "uses-heap") == nil))
 	hasBig := (!(alGet(caps, "has-big") == nil))
@@ -9546,7 +9556,7 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any, ffiFixP any) 
 		nil,
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{alSym("ret")},
-	}, alCons(xaBeWasmDietInitTcRoutine(usesSyms, usesHeap), xaAppendFast(
+	}, alCons(xaBeWasmDietInitTcRoutine(usesSyms, usesHeap, mcuP), xaAppendFast(
 		xaBeWasmDietGcHooks(usesSyms, rtSet, compactP),
 		xaAppendFast(
 			xaBeWasmDietEqRoutines(caps, hasFlt, compactP),
@@ -10420,14 +10430,14 @@ func xaBeWasmEbZbLoop(nms any, baseFmap any, ovrmap any, acc any) any {
 
 // Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownBase any, baseRoots any, td any, bcloTbl any, compactP any, ebFmap any, ffiFixP any) any {
+func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownBase any, baseRoots any, td any, bcloTbl any, compactP any, ebFmap any, ffiFixP any, mcuP any) any {
 	ovrs0 := xaAppendFast(
 		ownBase,
 		xaAppendFast(
 			xaBeWasmRtOverrideRoutines(),
 			xaAppendFast(
 				xaBeWasmBulkRtOverrides(),
-				xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP),
+				xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP, ffiFixP, mcuP),
 			),
 		),
 	)
@@ -10457,6 +10467,7 @@ func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownB
 			compactP,
 			ebFmap,
 			ffiFixP,
+			mcuP,
 		)
 	}
 }
@@ -10674,18 +10685,20 @@ func xaBeWasmFindFn(nm any, fns any) any {
 	}
 }
 
-// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
-// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
-func xaBeWasmBuildRt(td any, lmod any, cmod any, dm any, bcloFlbls any, bcloRefs0 any, exps any, exts any, caps0 any) any {
+// Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
+func xaBeWasmBuildRtMode(td any, lmod any, cmod any, dm any, bcloFlbls any, bcloRefs0 any, exps any, exts any, caps0 any, libP any, allowMcu any) any {
 	bcloTbl := xaAirRtBcloTable()
 	ufns := xaAirModFuncs(lmod)
 	ffiFixP := alAnd(pairp(exps), func() any { return xaBeWasmExpsFixP(exps, ufns) })
 	capsIn := func() any { if alTruthy(ffiFixP) { return xaBeWasmAnalyzeCaps(lmod, dm, nil, exts, bcloFlbls) }; return caps0 }()
-	r0 := xaBeWasmRootFns(
-		ufns,
-		dm,
-		xaAppendFast(bcloFlbls, []any{"rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"}),
+	mcuP := alAnd(
+		allowMcu,
+		func() any {
+			return xaBeWasmMcuCandP(td, libP, capsIn, exps, exts, bcloFlbls, ufns)
+		},
 	)
+	seedRt := func() any { if alTruthy(mcuP) { return []any{"rt_init_main_tc"} }; return []any{"rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"} }()
+	r0 := xaBeWasmRootFns(ufns, dm, xaAppendFast(bcloFlbls, seedRt))
 	r1 := func() any { if pairp(bcloFlbls) { return alCons("rt_err_arity_clo", r0) }; return r0 }()
 	r2 := func() any { if pairp(exps) { return xaBeWasmExpRoots(exps, r1) }; return r1 }()
 	r3a := func() any { if (pairp(exts) || alTruthy(alGet(capsIn, "uses-ffi-cleanup"))) { return alCons("rt_ffi_cleanup_unwind", r2) }; return r2 }()
@@ -10728,7 +10741,7 @@ func xaBeWasmBuildRt(td any, lmod any, cmod any, dm any, bcloFlbls any, bcloRefs
 		(bcloFlbls == nil))
 	fastForms := func() any {
 		if alTruthy(fastTry) {
-			return alCons(xaBeWasmDietInitTcRoutine(nil, nil), alCons([]any{
+			return alCons(xaBeWasmDietInitTcRoutine(nil, nil, nil), alCons([]any{
 				alSym("routine"),
 				"rt_restore_heap_regs",
 				nil,
@@ -10772,15 +10785,15 @@ func xaBeWasmBuildRt(td any, lmod any, cmod any, dm any, bcloFlbls any, bcloRefs
 	if (alTruthy(fastTry) && alTruthy(xaBeWasmAllFastOkP(mapKeys(fvis), nth(1, fst)))) {
 		ofrms := xaBeWasmPickOwn(mapKeys(nth(5, fst)), fvis, nth(4, fst), map[any]any{}, nil)
 		ofns := xaAirRtLowerRoutines(ofrms, td, nth(2, fst))
-		return []any{nil, ofns, map[any]any{}, map[any]any{}, nil, capsIn, bcloRefs0}
+		return []any{nil, ofns, map[any]any{}, map[any]any{}, nil, capsIn, bcloRefs0, nil}
 	} else {
-		return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP)
+		return xaBeWasmBuildRtGeneral(td, cmod, r6, ownBase, bcloRefs0, bcloTbl, capsIn, ffiFixP, mcuP)
 	}
 }
 
 // General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 // local
-func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 any, bcloTbl any, caps0 any, ffiFixP any) any {
+func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 any, bcloTbl any, caps0 any, ffiFixP any, mcuP any) any {
 	wo := nth(8, td)
 	compactP := ((!(wo == nil)) && (!(alGet(wo, "compact") == nil)))
 	forms := xaAirRtFullMergedFormsFor(td)
@@ -10822,6 +10835,7 @@ func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 
 		compactP,
 		ebFmap,
 		ffiFixP,
+		mcuP,
 	)
 	caps := nth(0, fp)
 	vis := nth(1, fp)
@@ -10836,7 +10850,7 @@ func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 
 	bcloRefs1 := xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod))
 	rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
 	rtLblMap := xaAirRtAddTrampLbls(nth(3, st))
-	return []any{rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1}
+	return []any{rfns, ownFns, rtDm, rtLblMap, rtModData, caps, bcloRefs1, mcuP}
 }
 
 // Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.

@@ -954,7 +954,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       }
     } else {
       const auto ta = al_get(fx, "ta");
-      const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo(); }, [&]() { return xa_be_wasm_shadow_soft(); });
+      const auto lim = al_if(al_truthy(ng), [&]() { return xa_be_wasm_shadow_lo_mc(mc); }, [&]() { return xa_be_wasm_shadow_soft_mc(mc); });
       const auto err = xa_be_wasm_fidx((al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err"), mc);
       const auto a0 = xa_be_wasm_asm(
         acc,

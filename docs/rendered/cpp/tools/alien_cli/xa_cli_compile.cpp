@@ -2808,7 +2808,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   const auto r_tc = xac_push_opt_flag(r_base, "--strict-types", al_get(opts, "strict-types"));
   const auto r0 = al_append(al_list(obj_path, "--out-obj", xac_target_name(opts), "--target", "--"), r_tc);
   const auto r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-  const auto r2 = xac_push_opt_kv(r1, "--lib-prefix", al_get(opts, "lib-prefix"));
+  const auto r1f = xac_push_opt_flag(r1, "--freestanding", al_get(opts, "freestanding"));
+  const auto r2 = xac_push_opt_kv(r1f, "--lib-prefix", al_get(opts, "lib-prefix"));
   const auto r2a = xac_push_opt_kv(r2, "--gc-size", al_get(opts, "gc-size"));
   const auto r2b = xac_push_opt_kv(r2a, "--emit-header", al_get(opts, "emit-header"));
   const auto r2c = xac_push_opt_kv(r2b, "--emit-modulemap", al_get(opts, "emit-modulemap"));
@@ -2846,7 +2847,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     obj_path
   ));
   const auto r1 = xac_push_opt_flag(r0, "--lib", xac_effective_lib_p(opts));
-  const auto r2 = xac_push_opt_kv(r1, "--lib-prefix", al_get(opts, "lib-prefix"));
+  const auto r1f = xac_push_opt_flag(r1, "--freestanding", al_get(opts, "freestanding"));
+  const auto r2 = xac_push_opt_kv(r1f, "--lib-prefix", al_get(opts, "lib-prefix"));
   const auto r3a = xac_push_opt_kv(r2, "--emit-header", al_get(opts, "emit-header"));
   const auto r3 = xac_push_opt_kv(r3a, "--emit-modulemap", al_get(opts, "emit-modulemap"));
   const auto r4 = xac_push_opt_kv(r3, "--minos", al_get(opts, "minos"));

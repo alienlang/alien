@@ -4639,7 +4639,7 @@ func xaAirPtwPostFnsData(_ fns: Any?, _ modData: Any?) -> Any? {
     let fns1b = xaAirOptLInlineRoLoopFns(fns1)
     let fns2 = xaAirIpaSvnmPromoteX64(fns1b)
     let roFns = xaAirPwfRoFns(fns2, [:])
-    return xaAirPtwPostFnsRo(fns2, roFns, nil)
+    return xaAirOptLInlineStraightMod(xaAirPtwPostFnsRo(fns2, roFns, nil))
 }
 
 func xaAirPtwPostFnsRo(_ fns: Any?, _ roFns: Any?, _ acc: Any?) -> Any? {
