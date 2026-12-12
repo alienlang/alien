@@ -401,49 +401,63 @@
                     (ops/t-mul g-fp inv-t)))
                 grads)))))))
 
-  ;; Checks whether any value in map m across keys ks contains a non-finite float.
-  (def- map-nonfinite-loop ((m any) (ks (list any))) -> bool
-    (cond
-      ((null ks) nil)
-      ((host-list-nonfinite-p (get m (car ks))) t)
-      (t (map-nonfinite-loop m (cdr ks)))))
-
-  ;; Checks whether any element of vector v at index i..n-1 contains a non-finite float.
-  (def- vec-nonfinite-loop ((v any) (i i64) (n i64)) -> bool
+  ;; Direct unboxed scan checking whether any lane in f64-vec v[i..n) is NaN or Inf (O(1) stack).
+  (def- f64-vec-nonfinite-p ((v f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((host-list-nonfinite-p (at v i)) t)
-      (t (vec-nonfinite-loop v (fx+ i 1) n))))
+      ((not (num/f64-finite-p (f64-vec-ref v i))) t)
+      (t (f64-vec-nonfinite-p v (fx+ i 1) n))))
 
-  ;; Checks whether any element of persistent vector pv at index i..n-1 contains a non-finite float.
-  (def- pvec-nonfinite-loop ((pv any) (i i64) (n i64)) -> bool
+  ;; Direct unboxed scan checking whether any lane in f32-vec v[i..n) is NaN or Inf (O(1) stack).
+  (def- f32-vec-nonfinite-p ((v f32-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((host-list-nonfinite-p (pvec-ref pv i)) t)
-      (t (pvec-nonfinite-loop pv (fx+ i 1) n))))
+      ((not (num/f64-finite-p (f32-vec-ref v i))) t)
+      (t (f32-vec-nonfinite-p v (fx+ i 1) n))))
 
-  ;; Checks recursively whether any float leaf in host lists, pairs, maps, vectors, pvecs, or pure Tensors is NaN or Inf.
-  (def- host-list-nonfinite-p ((xs any)) -> bool
-    (cond
-      ((null xs) nil)
-      ((f64p xs) (not (num/f64-finite-p xs)))
-      ((ten/tensor-p xs)
-       (if (ten/tensor-is-rt-p xs)
-         (error "grad-scaler-has-nonfinite-p: runtime tensor must be copied to host list first")
-         (host-list-nonfinite-p (ten/tensor-to-list xs))))
-      ((pairp xs)
-       (if (host-list-nonfinite-p (car xs))
-         t
-         (host-list-nonfinite-p (cdr xs))))
-      ((mapp xs) (map-nonfinite-loop xs (map-keys xs)))
-      ((pvecp xs) (pvec-nonfinite-loop xs 0 (pvec-len xs)))
-      ((or (vecp xs) (f32-vecp xs) (f64-vecp xs))
-       (vec-nonfinite-loop xs 0 (len xs)))
-      (t nil)))
+  ;; Pushes map values for keys ks onto the iterative non-finite worklist (pure self-tail leaf).
+  (def- push-map-vals ((m any) (ks (list any)) (work (list any))) -> (list any)
+    (if (null ks) work (push-map-vals m (cdr ks) (cons (get m (car ks)) work))))
+
+  ;; Pushes vector elements [i..n) onto the iterative non-finite worklist (pure self-tail leaf).
+  (def- push-vec-elems ((v any) (i i64) (n i64) (work (list any))) -> (list any)
+    (if (fx>= i n) work (push-vec-elems v (fx+ i 1) n (cons (at v i) work))))
+
+  ;; Pushes persistent-vector elements [i..n) onto the iterative non-finite worklist (pure self-tail leaf).
+  (def- push-pvec-elems ((pv any) (i i64) (n i64) (work (list any))) -> (list any)
+    (if (fx>= i n) work (push-pvec-elems pv (fx+ i 1) n (cons (pvec-ref pv i) work))))
+
+  ;; Iterative O(1)-stack worklist scanner checking whether any float leaf in arbitrarily nested containers is NaN or Inf.
+  (def- host-nonfinite-worklist ((work (list any))) -> bool
+    (if (null work)
+      nil
+      (let ((xs (car work))
+            (rest (cdr work)))
+        (cond
+          ((null xs) (host-nonfinite-worklist rest))
+          ((f64p xs)
+           (if (not (num/f64-finite-p xs)) t (host-nonfinite-worklist rest)))
+          ((ten/tensor-p xs)
+           (if (ten/tensor-is-rt-p xs)
+             (error "grad-scaler-has-nonfinite-p: runtime tensor must be copied to host list first")
+             (host-nonfinite-worklist (cons (ten/tensor-to-list xs) rest))))
+          ((pairp xs)
+           (host-nonfinite-worklist (cons (car xs) (cons (cdr xs) rest))))
+          ((mapp xs)
+           (host-nonfinite-worklist (push-map-vals xs (map-keys xs) rest)))
+          ((pvecp xs)
+           (host-nonfinite-worklist (push-pvec-elems xs 0 (pvec-len xs) rest)))
+          ((f64-vecp xs)
+           (if (f64-vec-nonfinite-p xs 0 (len xs)) t (host-nonfinite-worklist rest)))
+          ((f32-vecp xs)
+           (if (f32-vec-nonfinite-p xs 0 (len xs)) t (host-nonfinite-worklist rest)))
+          ((vecp xs)
+           (host-nonfinite-worklist (push-vec-elems xs 0 (len xs) rest)))
+          (t (host-nonfinite-worklist rest))))))
 
   ;; Returns t iff any value across grads-host-lists (nested lists, pairs, maps, vectors, or pure Tensors) is Inf or NaN.
   (def grad-scaler-has-nonfinite-p ((grads-host-lists any)) -> bool
-    (host-list-nonfinite-p grads-host-lists))
+    (host-nonfinite-worklist (list grads-host-lists)))
 
   ;; Returns t iff scale s and its reciprocal 1/s both round to finite binary32 values (matching scale-loss and unscale-grads).
   (def- f32-scale-safe-p ((s f64)) -> bool
