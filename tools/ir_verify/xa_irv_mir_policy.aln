@@ -1308,6 +1308,10 @@
        (if (fx= (fxand c0 (xav-bitm (xav-i2 ins))) 0)
          (fxand c0 notw)
          (fxor (fxand c0 notw) (xav-bitm (xav-i1 ins)))))
+      ((xav-amir-bsx-cmove-p ins prev-ins)
+       (if (fx= (fxand c0 (fxor (xav-bitm (xav-i2 prev-ins)) (xav-bitm (xav-i3 ins)))) 0)
+         (fxand c0 notw)
+         (fxor (fxand c0 notw) (xav-bitm (xav-i2 ins)))))
       ((fx= op 76)
        (if (fx= (fxand c0 (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins)))) 0)
          c0
