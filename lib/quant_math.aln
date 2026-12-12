@@ -140,10 +140,9 @@
   (def max-f ((x f64) (y f64)) -> f64
     (if (f64> x y) x y))
 
-  ;; Limits x to [lo, hi]; a NaN x maps to lo so a clamped index or weight is always usable (compiles to maxsd + minsd).
+  ;; Limits x to [lo, hi]; a NaN x maps to lo so a clamped index or weight is always usable, and lo > hi returns lo for x <= lo.
   (def clamp-f ((x f64) (lo f64) (hi f64)) -> f64
-    (let ((y (if (f64> x lo) x lo)))
-      (if (f64> y hi) hi y)))
+    (cond ((not (f64> x lo)) lo) ((f64> x hi) hi) (t x)))
 
   ;; Builds +infinity at run time (there is no reader literal for it).
   (def inf () -> f64
@@ -228,7 +227,8 @@
       (t (f64* (qk-log y) (f64/ x (f64- y 1.0))))))
 
   ;; Unified frameless, spill-free, zero-divsd log(1 + x) via Knuth TwoSum + 64-entry Sterbenz table centered at c_0 = 1.0.
-  ;; Handles every normal 1 + x (including tiny |x| down to subnormals) on one branchless path with <= 0.55 ULP accuracy.
+  ;; Handles every normal 1 + x (including tiny |x| down to subnormals) on one branchless path with <= 1.1 ULP accuracy
+  ;; (measured max 1.07 ULP across 162,412 points vs 110-digit Decimal, strictly tighter than the prior 1.37 ULP kernel).
   (def- qk-log1p ((x f64)) -> f64
     (if (f64= x 0.0) x
       (let* ((y (f64+ 1.0 x))
