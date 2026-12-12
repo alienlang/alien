@@ -1672,9 +1672,11 @@
 (def- xav-cfi-src-bits ((a i64) (r i64)) -> i64
   (fxor (if (xav-cfi-has-p a 0 r) 1 0) (if (xav-cfi-has-p a 16 r) 2 0)))
 
-;; F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+;; F/S bits a qword store records for an immediate: forged (1) when its low 3 bits are the closure tag 4, and
+;; static-derived (2) when it may be an absolute mapped address (>= 64 KiB, xav-cfi-abs-imm-p).
 (def- xav-cfi-imm-bits (imm) -> i64
-  (if (and (numberp imm) (not (f64p imm)) (equal (mod imm 8) 4)) 1 0))
+  (fxor (if (and (numberp imm) (not (f64p imm)) (equal (mod imm 8) 4)) 1 0)
+        (if (xav-cfi-abs-imm-p imm) 2 0)))
 
 ;; True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
 ;; below mmap_min_addr, so nil, small fixnums and other small constants that merge with pointers stay clean).
@@ -1773,7 +1775,8 @@
                  (bits (if (and (numberp off) (xav-tc-value-off-p off)) (xav-cfm-get (at st 16) (fx+ 1099511627776 off)) 1)))
             (values (xav-cfa-put a0 d (not (fx= (fxand bits 1) 0)) (not (fx= (fxand bits 2) 0)) nil)
                     (xav-cfb-put b0 d nil nil (equal off 328) nil))))
-      (4 (values (xav-cfa-put a0 d (fx= (xav-cfi-imm-bits (xav-i2 ins)) 1) (xav-cfi-abs-imm-p (xav-i2 ins)) nil) b0))
+      (4 (values (xav-cfa-put a0 d (not (fx= (fxand (xav-cfi-imm-bits (xav-i2 ins)) 1) 0))
+                   (xav-cfi-abs-imm-p (xav-i2 ins)) nil) b0))
       (148 (values (xav-cfa-put a0 d (not dfx) (xav-cfi-has-p a 16 (xav-i2 ins)) nil) b0))
       (16 (values (xav-cfa-put a0 d (not (xav-amir-rrip-val-lbl-p (xav-i2 ins) code-lbls)) nil nil) b0))
       (15 (values (xav-cfa-put a0 d t (xav-amir-static-obj-lbl-p (xav-i2 ins) code-lbls) (xav-amir-cfi-entry-lbl-p (xav-i2 ins) l2b))
@@ -1798,8 +1801,8 @@
     (cond
       ((not (numberp k)) a0)
       ((xav-amir-static-tag-p prev-ins base k code-lbls) (xav-cfa-put a0 d nil t nil))
-      ((and (not (fx= (fxand (at st 3) (xav-bit base)) 0)) (not (fx= (fxand k 7) 0)))
-       (xav-cfa-put a0 d (fx= (fxand k 7) 4) nil nil))
+      ((and (not (fx= (fxand (at st 3) (xav-bit base)) 0)) (>= k 1) (<= k 6))
+       (xav-cfa-put a0 d (fx= k 4) nil nil))
       ((and (fx= op 14) (equal k 0))
        (xav-cfa-put a0 d (and (not dfx) (xav-cfi-has-p a 0 base)) (xav-cfi-has-p a 16 base) (xav-cfi-has-p a 32 base)))
       (t a0))))
