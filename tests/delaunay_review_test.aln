@@ -108,13 +108,30 @@
          (b (v/make-box 0.0 0.0 7.0e-80 7.0e-80)) (l (r/ok-val (d/delaunay-limits 12 24 12 350))))
     (if (not (r/ok-p (v/voronoi-clipped p b l))) "FAIL initial diagram exceeded budget"
       (match (v/voronoi-lloyd p b 1 l) ((r/Ok _) "FAIL budget ignored") ((r/Err e) e)))))
+;; Fills n deterministic extreme-scale 2D sites at 1e150 to force exact Lawson flips in O(1) stack.
+(def- fill-extreme-cloud ((out !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (o (fx* i 2)))
+      (fill-extreme-cloud (put (put out o (f64* (f64 s1) 1.0e141)) (fx+ o 1) (f64* (f64 s2) 1.0e141)) (fx+ i 1) n s2))))
+
+;; Exercises flattened Lawson, CDT recovery, and Ruppert refinement on extreme-scale clouds.
+(def- case-exact-stack () -> bool
+  (let* ((p (fill-extreme-cloud (f64-vec-make 600 0.0) 0 300 42))
+         (l (d/delaunay-default-limits)))
+    (match (d/delaunay-triangulate p l)
+      ((r/Err _) nil)
+      ((r/Ok m) (fx> (fx/ (len (d/delaunay-triangles m)) 3) 500)))))
+
 ;; Require every former failure to return the intended semantic result, not merely terminate.
 (def main () -> str
   (let* ((a (case-acute)) (a1 (case-acute-narrow)) (b (case-decimal)) (c (case-hypotenuse)) (e (case-rotated)) (f (case-star))
          (h (case-hull-seed)) (j (case-open-triangle)) (k (case-open-square)) (m (case-exact-fuel)) (n (case-lloyd-fuel))
+         (xs (case-exact-stack))
          (numbers (cat b "," c "," e "," f "," j "," k))
          (ok (and (equal a "delaunay: protected corner is below the requested angle") (equal a a1)
                   (fx< (string-find numbers "FAIL" 0) 0) (fx= h 0) (equal m "delaunay: flip work limit")
-                  (fx>= (string-find n "work limit" 0) 0))))
+                  (fx>= (string-find n "work limit" 0) 0) xs)))
     (cat "acute=" a " narrow=" a1 " meshes=" numbers " hull accepted=" (str h) " exact=" m " Lloyd=" n
          (if ok " DELAUNAY_REVIEW_OK ALL_TESTS_PASSED" " DELAUNAY_REVIEW_FAILED"))))
