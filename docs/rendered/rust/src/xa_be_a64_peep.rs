@@ -2578,6 +2578,10 @@ pub fn xa_be_a64_own_source(ins: Val, iv: Val, dv: Val, nth: Val) -> Val {
     let k = (if (k0 >= 0) { k0 } else { xa_be_a64_own_last_op(head(ins), iv, dv, dv.len()) });
     if (al_truthy(&(member(head(ins), vec![sym("mov-rr"), sym("fmov-dd")]))) && (kw >= 0)) {
         kw
+    } else if ((kw >= 0) && (al_at(iv, kw) == ins)) {
+        kw
+    } else if (km0 >= 0) {
+        km0
     } else if ((kw >= 0) && al_eq(head(al_at(iv, kw)), head(ins))) {
         kw
     } else if (km >= 0) {

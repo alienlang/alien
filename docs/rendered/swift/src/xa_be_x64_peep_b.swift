@@ -5063,16 +5063,18 @@ private func xaBeX64StSlotDeadP(_ xs: Any?, _ off: Any?, _ fuel: Int64) -> Any? 
             return xaBeX64StSlotDeadP(xs.1, off, fuel - 1)
         } else if ((op == 3 || op == 142) && nth(1, ins) == 5 && nth(2, ins) == off) {
             return true
-        } else if (op == 2 && nth(2, ins) == 5 && nth(3, ins) == off) {
-            return nil
-        } else if ({
-            switch op {
-            case 1, 2, 3, 4, 11, 12, 14, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 77, 142, 148, 163, 183:
-                return true
-            default:
-                return nil
-            }
-        }()) != nil {
+        } else if (op == 2 && nth(2, ins) == 5 && (nth(3, ins) >= (off + 8) || (nth(3, ins) + 8) <= off)) {
+            return xaBeX64StSlotDeadP(xs.1, off, fuel - 1)
+        } else if (({
+                switch op {
+                case 1, 3, 4, 11, 12, 14, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 61, 62, 77, 142, 148, 163, 183:
+                    return true
+                default:
+                    return nil
+                }
+            }()) != nil &&
+            !((op == 1 || op == 14) && nth(2, ins) == 5) &&
+            !(op == 148 && (nth(2, ins) == 5 || nth(3, ins) == 5))) {
             return xaBeX64StSlotDeadP(xs.1, off, fuel - 1)
         } else {
             return nil

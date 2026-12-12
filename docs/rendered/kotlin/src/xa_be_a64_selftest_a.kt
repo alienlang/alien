@@ -2019,6 +2019,22 @@ fun xaBeA64TdX1617Selftest(): Any? {
     val ownOin = listOf(o4, o5, o6, listOf(6L, 7L, null), o8, o10, o10)
     val ownOut = listOf(iSt, listOf("ldr-x", 19L, 0L, 24L), listOf("add-i", 20L, 20L, 8L), iB)
     val ownRes = xaBeA64OwnStep(ownIn, ownOin, ownOut)
+    val o56 = listOf(56L, 0L, null)
+    val o57 = listOf(57L, 0L, null)
+    val o59 = listOf(59L, 0L, null)
+    val ldIn = listOf(
+        iSt,
+        listOf("ldur-x", 0L, 21L, 35L),
+        listOf("ldur-x", 1L, 21L, 43L),
+        listOf("mov-rr", 2L, 1L),
+        listOf("mov-rr", 1L, 0L),
+        iB
+    )
+    val ldRes = xaBeA64OwnStep(
+        ldIn,
+        listOf(o4, o56, o57, o59, o59, o10),
+        listOf(iSt, listOf("ldur-x", 1L, 21L, 35L), listOf("ldur-x", 2L, 21L, 43L), iB)
+    )
     return ((xaBeA64PeepFoldTailDiamond(br, tdX16, 10L, ref, bm)) == null &&
         (xaBeA64PeepFoldTailDiamond(br, tdX17, 10L, ref, bm)) == null &&
         (xaBeA64PeepFoldTailDiamond(br, tdMovk, 10L, ref, bm)) == null &&
@@ -2026,7 +2042,9 @@ fun xaBeA64TdX1617Selftest(): Any? {
         pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10L, ref, bm)) &&
         pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10L, ref, bm)) &&
         nth(1L, ownRes) == o6 &&
-        nth(2L, ownRes) == o8)
+        nth(2L, ownRes) == o8 &&
+        nth(1L, ldRes) == o56 &&
+        nth(2L, ldRes) == o57)
 }
 
 // Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

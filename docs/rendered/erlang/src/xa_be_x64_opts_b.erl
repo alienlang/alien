@@ -2826,7 +2826,7 @@ xa_be_x64_sw_fallback(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod) ->
             end
     end.
 
-%% Rotation pin: `(t t t)` when a header store to a slot the header loads stays in the loop and an exit-only store still sinks.
+%% Rotation pin: `(t t t t t)` for header-loaded slot kept, exit-only store sunk, and `mov`/`lea rbp` escapes fail closed.
 xa_be_x64_lr_selftest() ->
     A = [
         [18, 5],
@@ -2871,12 +2871,58 @@ xa_be_x64_lr_selftest() ->
         [19, 5],
         [21]
     ],
+    C = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [1, 10, 5],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -24],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    D = [
+        [18, 5],
+        [1, 5, 4],
+        [20, 0],
+        [12, 4, 32],
+        [14, 10, 5, -8],
+        [4, 6, 10],
+        [4, 0, 0],
+        [0, 1],
+        [3, 5, -24, 7],
+        [22, 7, 6],
+        [5, "ge", 2],
+        [2, 8, 10, -16],
+        [23, 0, 8],
+        [11, 7, 1],
+        [7, 1],
+        [0, 2],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
     Ra = xa_be_x64_liveness_opt_r3(A, xa_be_x64_collect_ref_lbls(A, #{}), nil, nil, -1000000000, nil),
     Rb = xa_be_x64_liveness_opt_r3(B, xa_be_x64_collect_ref_lbls(B, #{}), nil, nil, -1000000000, nil),
+    Rc = xa_be_x64_liveness_opt_r3(C, xa_be_x64_collect_ref_lbls(C, #{}), nil, nil, -1000000000, nil),
+    Rd = xa_be_x64_liveness_opt_r3(D, xa_be_x64_collect_ref_lbls(D, #{}), nil, nil, -1000000000, nil),
     [
         al_null(member([0, ".Llrx_1"], Ra)),
         (not al_null(member([5, "l", ".Llrb_1"], member([3, 5, -24, 2], al_cdr(member([3, 5, -24, 2], Ra)))))),
-        (al_car(al_cdr(member([0, ".Llrx_1"], Rb))) =:= [3, 5, -24, 2])
+        (al_car(al_cdr(member([0, ".Llrx_1"], Rb))) =:= [3, 5, -24, 2]),
+        al_null(member([0, ".Llrx_1"], Rc)),
+        al_null(member([0, ".Llrx_1"], Rd))
     ].
 
 %% Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist

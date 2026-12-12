@@ -2575,6 +2575,22 @@ def xa_be_a64_td_x1617_selftest():
     own_oin = [o4, o5, o6, [6, 7, None], o8, o10, o10]
     own_out = [i_st, [sym("ldr-x"), 19, 0, 24], [sym("add-i"), 20, 20, 8], i_b]
     own_res = xa_be_a64_own_step(own_in, own_oin, own_out)
+    o56 = [56, 0, None]
+    o57 = [57, 0, None]
+    o59 = [59, 0, None]
+    ld_in = [
+        i_st,
+        [sym("ldur-x"), 0, 21, 35],
+        [sym("ldur-x"), 1, 21, 43],
+        [sym("mov-rr"), 2, 1],
+        [sym("mov-rr"), 1, 0],
+        i_b
+    ]
+    ld_res = xa_be_a64_own_step(
+        ld_in,
+        [o4, o56, o57, o59, o59, o10],
+        [i_st, [sym("ldur-x"), 1, 21, 35], [sym("ldur-x"), 2, 21, 43], i_b]
+    )
     return (
         al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref, bm) is None)) and
         (
@@ -2587,7 +2603,13 @@ def xa_be_a64_td_x1617_selftest():
                         pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref, bm)) and
                         (
                             pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref, bm)) and
-                            (al_equal(nth(1, own_res), o6) and al_equal(nth(2, own_res), o8))
+                            (
+                                al_equal(nth(1, own_res), o6) and
+                                (
+                                    al_equal(nth(2, own_res), o8) and
+                                    (al_equal(nth(1, ld_res), o56) and al_equal(nth(2, ld_res), o57))
+                                )
+                            )
                         )
                     )
                 )

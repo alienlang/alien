@@ -5734,7 +5734,7 @@ func xaBeX64LvRwExtra(ins any, op any, rem any, o0 any, o0Op any, l0 any, out an
 }
 
 // Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
-// proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
+// proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
 func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 	if (xs == nil) {
 		return alCons(true, slotOk)
@@ -5745,15 +5745,43 @@ func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 			return nil
 		} else if (!alTruthy(slotOk)) {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
+		} else if (alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 0, 5, 6, 7, 8, 9, 21, 59:
+					return true
+				default:
+					return nil
+				}
+			}()) ||
+			alEqual(ins, []any{18, 5}) ||
+			alEqual(ins, []any{19, 5}) ||
+			alEqual(ins, []any{1, 5, 4}) ||
+			alEqual(ins, []any{1, 4, 5}) ||
+			(alEqual(ins, []any{14, 11, 5, 16}) &&
+				pairp(alTail(xs)) &&
+				alEqual(alHead(alTail(xs)), []any{71, 224, 11})) ||
+			((op == 14) &&
+				(nth(2, ins) == 5) &&
+				(nth(3, ins) >= gcLo) &&
+				pairp(alTail(xs)) &&
+				((alHead(alHead(alTail(xs))) == 9) ||
+					(alEqual(alHead(alTail(xs)), []any{163, 11, 11}) &&
+						pairp(alTail(alTail(xs))) &&
+						alEqual(nth(2, xs), []any{71, 224, 11}) &&
+						pairp(alTail(alTail(alTail(xs)))) &&
+						(alHead(nth(3, xs)) == 9))))) {
+			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, slotOk)
 		} else if (((op == 2) || (op == 3) || (op == 142)) &&
 			(func() any { if (op == 2) { return nth(2, ins) }; return nth(1, ins) }() == 5) &&
-			(!((op == 3) && (nth(3, ins) == 5)))) {
+			(!((op == 3) && (nth(3, ins) == 5))) &&
+			(!((op == 2) && (nth(1, ins) == 5)))) {
 			off := func() any { if (op == 2) { return nth(3, ins) }; return nth(2, ins) }()
 			return xaBeX64LrFnOk(
 				alTail(xs),
 				gcLo,
 				safeMin,
-				((off >= gcLo) || ((off >= safeMin) && ((off & 7) == 0))),
+				(((off & 7) == 0) && ((off >= gcLo) || (off >= safeMin))),
 			)
 		} else if (alTruthy(func() any {
 				__xar_case_k := op
@@ -5764,49 +5792,10 @@ func xaBeX64LrFnOk(xs any, gcLo any, safeMin any, slotOk any) any {
 					return nil
 				}
 			}()) ||
-			((op == 1) && (!(nth(1, ins) == 4)) && (nth(2, ins) == 5)) ||
-			((op == 3) && (nth(3, ins) == 5)) ||
-			((op == 14) && (nth(2, ins) == 5) && (nth(3, ins) < gcLo)) ||
-			(alTruthy(func() any {
-					__xar_case_k := op
-					switch __xar_case_k {
-					case 40, 42, 44, 120, 148, 187, 196, 197, 210, 246, 247:
-						return true
-					default:
-						return nil
-					}
-				}()) &&
-				((nth(2, ins) == 5) || (nth(3, ins) == 5))) ||
-			(alTruthy(func() any {
-					__xar_case_k := op
-					switch __xar_case_k {
-					case 41, 43, 45, 188, 190, 211, 248:
-						return true
-					default:
-						return nil
-					}
-				}()) &&
-				((nth(1, ins) == 5) || (nth(2, ins) == 5))) ||
-			(alTruthy(func() any {
-					__xar_case_k := op
-					switch __xar_case_k {
-					case 38, 81, 95, 97, 106, 111, 114, 121, 126, 127, 134, 135, 143, 171, 245:
-						return true
-					default:
-						return nil
-					}
-				}()) &&
-				(nth(2, ins) == 5)) ||
-			(alTruthy(func() any {
-					__xar_case_k := op
-					switch __xar_case_k {
-					case 39, 72, 73, 74, 96, 98, 107, 115, 122, 128, 136, 144, 151:
-						return true
-					default:
-						return nil
-					}
-				}()) &&
-				(nth(1, ins) == 5))) {
+			(((op == 2) || (op == 3) || (op == 142)) &&
+				(func() any { if (op == 2) { return nth(2, ins) }; return nth(1, ins) }() == 4)) ||
+			(!((xaBeX64LvStep(ins, 0, nil, nil, nil, 0) & 32) == 0)) ||
+			((xaBeX64LvStep(ins, 131071, nil, nil, nil, 65535) & 32) == 0)) {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, nil)
 		} else {
 			return xaBeX64LrFnOk(alTail(xs), gcLo, safeMin, slotOk)

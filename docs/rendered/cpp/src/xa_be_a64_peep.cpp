@@ -3845,6 +3845,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_truthy(al_member(al_head(ins), sexp(al_sym("mov-rr"), al_sym("fmov-dd")))) &&
     (kw >= int64_t{0})) {
     return kw;
+  } else if ((kw >= int64_t{0}) && al_equal(al_at(iv, kw), ins)) {
+    return kw;
+  } else if (km0 >= int64_t{0}) {
+    return km0;
   } else if ((kw >= int64_t{0}) && al_eq(al_head(al_at(iv, kw)), al_head(ins))) {
     return kw;
   } else if (km >= int64_t{0}) {

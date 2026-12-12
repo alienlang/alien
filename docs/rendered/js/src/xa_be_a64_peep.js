@@ -3008,6 +3008,10 @@ function xaBeA64OwnSource(ins, iv, dv, nth) {
   const k = ((k0 >= 0n) ? k0 : xaBeA64OwnLastOp(head(ins), iv, dv, al_len(dv)));
   if ((al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])) && (kw >= 0n))) {
     return kw;
+  } else if (((kw >= 0n) && al_equal(al_at(iv, kw), ins))) {
+    return kw;
+  } else if ((km0 >= 0n)) {
+    return km0;
   } else if (((kw >= 0n) && al_eq(head(al_at(iv, kw)), head(ins)))) {
     return kw;
   } else if ((km >= 0n)) {
