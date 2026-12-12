@@ -373,7 +373,12 @@
                     (funcall too-big? (pf/asciihex-decode "" -1))
                     (funcall too-big? (pf/ascii85-decode "" -1))
                     (funcall too-big? (pf/runlength-decode "" -1))
-                    (funcall too-big? (pf/lzw-decode "" 1 -1)))))))
+                    (funcall too-big? (pf/lzw-decode "" 1 -1)))))
+        (chk "over-64MiB max-out clamps to 64 MiB on RunLengthDecode bomb"
+             (let ((bomb (rep (cat (bytes-byte 129) "A") 524289)))
+               (match (pf/runlength-decode bomb 500000000)
+                 ((r/Err msg) (equal msg "pdf: decoded stream exceeds limit"))
+                 (_ nil))))))
 
 ;; Entry point: every check must pass.
 (def main () -> str
