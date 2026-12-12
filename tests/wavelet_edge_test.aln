@@ -441,11 +441,26 @@
          (fx= (f64-vec-len f97s) 0) (fx= (f64-vec-len f97b) 2)
          (fx= (f64-vec-len i97s) 0) (fx= (f64-vec-len i97b) 2))))
 
+;; Verifies BayesShrink denoising on pure subnormal signals where 1.0 / m overflows to +Inf.
+;; On Haar level 1 of [1e-315, -1e-315, ...], rms_y < MAD/0.6745 so BayesShrink must zero the detail subband.
+(def- check-subnormal-bayesshrink () -> bool
+  (let* ((a 1.0e-315) (b (f64- 0.0 a))
+         (x (f64-vec-from-list (list a b a b a b a b))))
+    (match (wd/wavelet-denoise x 'haar 1 'symmetric 'bayesshrink 'soft)
+      ((res/Err _) nil)
+      ((res/Ok y)
+       (and (fx= (f64-vec-len y) 8)
+            (f64= (f64-vec-ref y 0) 0.0) (f64= (f64-vec-ref y 1) 0.0)
+            (f64= (f64-vec-ref y 2) 0.0) (f64= (f64-vec-ref y 3) 0.0)
+            (f64= (f64-vec-ref y 4) 0.0) (f64= (f64-vec-ref y 5) 0.0)
+            (f64= (f64-vec-ref y 6) 0.0) (f64= (f64-vec-ref y 7) 0.0))))))
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
   (assert! (check-crafted-edges) "crafted edges")
   (assert! (check-low-hardening) "low hardening")
+  (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
   (let ((n (fuzz-loop 0 56000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
@@ -455,6 +470,7 @@
   (assert! (check-wide-ints) "wide ints")
   (assert! (check-crafted-edges) "crafted edges")
   (assert! (check-low-hardening) "low hardening")
+  (assert! (check-subnormal-bayesshrink) "subnormal bayesshrink")
   (assert! (check-cwt-slabs) "cwt slabs")
   (let ((n (fuzz-loop 0 2000 20261206 (i64-vec-make 1 0))))
     (cat "WAVELET_EDGE_OK trials=" (cat (str n) " raises=0"))))
