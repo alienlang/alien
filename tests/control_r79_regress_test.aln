@@ -511,7 +511,23 @@
                         ovf-u0 ovf-u1 mpc-x0 mpc-x1 2 2 1 l))
            "r410 MPC rejects >DBL_MAX constraint row norm cleanly"))))
 
-;; Executes all R79/R81/R83/R85/R86/R88/R104/R410 control regression checks across native modes and AArch64.
+;; Verifies control_num LU, Cholesky, PSD, and Francis QR eigensolver stay O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-r635-wasm-o1-stack () -> bool
+  (let* ((a100 (cn/mat-eye 100))
+         (x100 (match (cn/lu-solve-mat a100 a100 100 100) ((r/Ok x) x) ((r/Err e) (error e))))
+         (a64 (cn/mat-eye 64))
+         (l64 (match (cn/chol-factor a64 64) ((r/Ok l) l) ((r/Err e) (error e))))
+         (y64 (cn/chol-solve-vec l64 (f64-vec-make 64 2.0) 64))
+         (e48 (cn/mat-eig-parts (cn/mat-eye 48) 48)))
+    (and (check (and (fx= (f64-vec-len x100) 10000) (f64= (f64-vec-ref x100 0) 1.0) (f64= (f64-vec-ref x100 9999) 1.0))
+           "r635 lu-solve-mat 100x100 O(1) stack")
+         (check (and (fx= (f64-vec-len y64) 64) (f64= (f64-vec-ref y64 0) 2.0) (f64= (f64-vec-ref y64 63) 2.0))
+           "r635 chol-solve-vec 64 O(1) stack")
+         (check (cn/is-psd? a64 64) "r635 is-psd? 64 O(1) stack")
+         (check (and (fx= (f64-vec-len (car e48)) 48) (f64= (f64-vec-ref (car e48) 0) 1.0))
+           "r635 mat-eig-parts 48 O(1) stack"))))
+
+;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635 control regression checks across native modes and AArch64.
 (def main () -> str
   (test-psd-and-riccati-indef)
   (test-r84-l1-psd-monotonicity)
@@ -525,4 +541,5 @@
   (test-stiff-stability-and-mpc-overflow)
   (test-r104-clustered-eigs)
   (test-r410-nan-overflow-seals)
+  (test-r635-wasm-o1-stack)
   "CONTROL_R79_REGRESS_OK")
