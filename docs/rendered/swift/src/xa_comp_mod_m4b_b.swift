@@ -3011,13 +3011,18 @@ private func xaAirPwfPtwTagCparams(_ ps: Any?, _ idx: Any?, _ orig: Any?, _ cam:
 /// Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 /// BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 /// When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ acc: Any?) -> Any? {
+func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ wtbl: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {
         let fn = fns.0
         let nm = xaAirFnName(fn)
-        let blks = (!(esc.index(forKey: nm) != nil) ? xaAirFnBlocks(fn) : nil)
+        let wpPin = (wtbl != nil &&
+            ({
+                let we = xaSbGetVal(nm, wtbl)
+                return (we != nil && stringp(we[1]))
+            }()))
+        let blks = (((esc.index(forKey: nm) != nil) || wpPin != nil) ? nil : xaAirFnBlocks(fn))
         let nb = (vecp(blks) ? Int64(blks.count) : 0)
         let ok = (nb >= 1 &&
             !(xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != nil) &&
@@ -3025,14 +3030,14 @@ func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ acc: Any?) -
             !(xaAirFnBlkidx(fn).index(forKey: "ptwc_pre0") != nil) &&
             !(xaAirPwfPtwHasPtwcP(mapKeys(xaAirFnValtbl(fn))) != nil))
         if !(ok != nil) {
-            return xaAirPwfPtwApplyCargs(fns.1, esc, cam, (fn, acc))
+            return xaAirPwfPtwApplyCargs(fns.1, esc, cam, wtbl, (fn, acc))
         } else {
             let b0 = blks[0]
             let b0n = xaAirBlkName(b0)
             if !(xaAirPwfPtwB0ReenteredP(blks, 0, nb, b0n) != nil) {
                 let pr = xaAirPwfPtwTagCparams(xaAirBlkParams(b0), 0, nm, cam, nil, nil)
                 if !(pr.1 != nil) {
-                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, (fn, acc))
+                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, wtbl, (fn, acc))
                 } else {
                     let nb0 = xaAirMkBlk(xaAirBlkId(b0), b0n, pr.0, xaAirBlkInsts(b0), xaAirBlkTerm(b0), xaAirBlkAttrs(b0))
                     let nblks = vecSet(blks, 0, nb0)
@@ -3048,12 +3053,12 @@ func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ acc: Any?) -
                         [:],
                         xaAirFnAttrs(fn)
                     )
-                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, (xaAirOptRebuildFn(fn1, nblks), acc))
+                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, wtbl, (xaAirOptRebuildFn(fn1, nblks), acc))
                 }
             } else {
                 let cp = xaAirPwfPtwCpreBuild(xaAirBlkParams(b0), 0, nm, cam, nil, nil, nil, nil)
                 if !(nth(3, cp) != nil) {
-                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, (fn, acc))
+                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, wtbl, (fn, acc))
                 } else {
                     let pre = xaAirMkBlk(
                         0,
@@ -3076,7 +3081,7 @@ func xaAirPwfPtwApplyCargs(_ fns: Any?, _ esc: Any?, _ cam: Any?, _ acc: Any?) -
                         [:],
                         xaAirFnAttrs(fn)
                     )
-                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, (xaAirOptRebuildFn(fn1, nblks), acc))
+                    return xaAirPwfPtwApplyCargs(fns.1, esc, cam, wtbl, (xaAirOptRebuildFn(fn1, nblks), acc))
                 }
             }
         }
@@ -3214,7 +3219,7 @@ func xaAirPwfPtwParPrep(_ hfuncs: Any?, _ dataKinds: Any?, _ modData: Any?, _ fl
         } else {
             let pt = xaAirPwfPtwPart(hfuncs, sel, nil, nil)
             let ca = xaAirPwfPtwScanCargs(hfuncs, [:], [:])
-            let pfns = xaAirPwfPtwApplyCargs(pt.0, ca.0, ca.1, nil)
+            let pfns = xaAirPwfPtwApplyCargs(pt.0, ca.0, ca.1, xaAirWproofTbl(dataKinds), nil)
             let tg = xaAirOptParTagAll(pfns, 0, nil, 0)
             let pre = ({
                 if (nth(1, tg) < 16 || nth(2, tg) < 200) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 176 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5250,6 +5250,152 @@ pub fn xa_air_opt_loop_lin_sar_u(x: Val, iv: Val, fx: Val) -> Val {
             }
         } else {
             None
+        }
+    }
+}
+
+/// Collect all single-result `i64` SSA instruction defs across every block in the function (excluding block params).
+pub fn xa_air_s3_collect_defs(blocks: Vec<Val>, b: i64, nb: i64, def_m: Val) -> Val {
+    if (b >= nb) {
+        def_m
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_s3_collect_defs(blocks, al_wrap((b + 1)), nb, xa_air_s3_collect_insts(insts, 0, insts.len(), def_m))
+    }
+}
+
+// local
+fn xa_air_s3_collect_insts(insts: Vec<Val>, i: i64, n: i64, def_m: Val) -> Val {
+    if (i >= n) {
+        def_m
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        xa_air_s3_collect_insts(insts, al_wrap((i + 1)), n, if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_type(head(ds)).to_string() == "i64")) {
+            map_put(def_m, xa_air_v_dst_name(head(ds)), ins)
+        } else {
+            def_m
+        })
+    }
+}
+
+/// Bounded 3-round unsigned bit-width propagation over function-wide `def-m` (monotone, no phi cycles).
+pub fn xa_air_s3_prop_uw(blocks: Vec<Val>, rounds: i64, uw_m: Val, valtbl: Val) -> Val {
+    if (rounds <= 0) {
+        uw_m
+    } else {
+        xa_air_s3_prop_uw(blocks, al_wrap((rounds - 1)), xa_air_s3_uw_blks(blocks, 0, blocks.len(), uw_m, valtbl), valtbl)
+    }
+}
+
+// local
+fn xa_air_s3_uw_blks(blocks: Vec<Val>, b: i64, nb: i64, uw_m: Val, valtbl: Val) -> Val {
+    if (b >= nb) {
+        uw_m
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_s3_uw_blks(blocks, al_wrap((b + 1)), nb, xa_air_s3_uw_insts(insts, 0, insts.len(), uw_m, valtbl), valtbl)
+    }
+}
+
+// local
+fn xa_air_s3_uw_insts(insts: Vec<Val>, i: i64, n: i64, uw_m: Val, valtbl: Val) -> Val {
+    if (i >= n) {
+        uw_m
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_type(head(ds)).to_string() == "i64")) {
+            let d0 = xa_air_v_dst_name(head(ds));
+            let nw = xa_air_s3_inst_uw(xa_air_inst_op(ins).to_string(), xa_air_inst_args(ins), uw_m, valtbl);
+            let cur = uw_m.get(d0);
+            xa_air_s3_uw_insts(insts, al_wrap((i + 1)), n, if ((nw >= 0) && (nw < 64) && (cur.is_none() || (nw < cur))) {
+                map_put(uw_m, d0, nw)
+            } else {
+                uw_m
+            }, valtbl)
+        } else {
+            xa_air_s3_uw_insts(insts, al_wrap((i + 1)), n, uw_m, valtbl)
+        }
+    }
+}
+
+/// True when `op` is a signed/equality 64-bit integer comparison safe for `shl 3` cancellation under `fits60`.
+pub fn xa_air_s3_cmp_op_p(op: Val) -> Val {
+    (
+        (op == "l.eq") ||
+        ((op == "l.ne") || ((op == "l.lt") || ((op == "l.le") || ((op == "l.gt") || (op == "l.ge")))))
+    )
+}
+
+/// Match `(l.shl x (i 3))` with `fits60(x)` -> `x`, else nil.
+pub fn xa_air_s3_shl3_fit(v: Val, def_m: Val, uw_m: Val, valtbl: Val) -> Val {
+    let ins = def_m.get(v);
+    if ins.is_none() {
+        None
+    } else {
+        let op = xa_air_inst_op(ins).to_string();
+        let as_ = xa_air_inst_args(ins);
+        if ((op == "l.shl") &&
+            pairp(as_) &&
+            pairp(tail(as_)) &&
+            tail(tail(as_)).is_none() &&
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(1, as_)) == 3) &&
+            al_truthy(&(xa_air_s3_fits60_p(xa_air_v_op_arg1(nth(0, as_)), def_m, uw_m, valtbl)))) {
+            xa_air_v_op_arg1(nth(0, as_))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match `(l.and (l.shl x (i 3)) (i M))` (either order) with `M >= 0` and `(M & 7) == 0` -> `(cons x (fxshr M 3))`.
+pub fn xa_air_s3_and_shl3(v: Val, def_m: Val) -> Val {
+    let ins = def_m.get(v);
+    if ins.is_none() {
+        None
+    } else {
+        let op = xa_air_inst_op(ins).to_string();
+        let as_ = xa_air_inst_args(ins);
+        if (!((op == "l.and") && pairp(as_) && pairp(tail(as_)) && tail(tail(as_)).is_none())) {
+            None
+        } else {
+            let t0 = xa_air_v_op_tag(nth(0, as_));
+            let t1 = xa_air_v_op_tag(nth(1, as_));
+            let vp = (if (al_eq(t0, sym("var")) && al_eq(t1, sym("imm-i"))) { cons(xa_air_v_op_arg1(nth(0, as_)), xa_air_v_op_arg1(nth(1, as_))) } else { (if (al_eq(t1, sym("var")) && al_eq(t0, sym("imm-i"))) { cons(xa_air_v_op_arg1(nth(1, as_)), xa_air_v_op_arg1(nth(0, as_))) } else { None }) });
+            if vp.is_none() {
+                None
+            } else {
+                let m = tail(vp);
+                let sins = def_m.get(head(vp));
+                if (al_truthy(&(xa_air_s3_fixnum_p(m))) &&
+                    (m >= 0) &&
+                    ((m & 7) == 0) &&
+                    (!sins.is_none()) &&
+                    (xa_air_inst_op(sins).to_string() == "l.shl") &&
+                    al_truthy(&({
+                        let sas = xa_air_inst_args(sins);
+                        (
+                            pairp(sas) &&
+                            (
+                                pairp(tail(sas)) &&
+                                (
+                                    tail(tail(sas)).is_none() &&
+                                    (
+                                        al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) &&
+                                        (al_eq(xa_air_v_op_tag(nth(1, sas)), sym("imm-i")) && (xa_air_v_op_arg1(nth(1, sas)) == 3))
+                                    )
+                                )
+                            )
+                        )
+                    }))) {
+                    cons(xa_air_v_op_arg1(nth(0, xa_air_inst_args(sins))), (m >> 3))
+                } else {
+                    None
+                }
+            }
         }
     }
 }

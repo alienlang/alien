@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 257 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 259 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -518,6 +518,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
 }
+[[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -3439,17 +3440,110 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return al_and(al_is_null(wf), [&]() -> AlVal { return xa_air_opt_loop_has_clen_p(cks); });
 }
 
+/// Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
+/// exact strided BCE works on every function regardless of whether its effect set carries `div`.
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_semit_urem(auto st, auto rd, int64_t c, auto fx) {
+  const auto lp = xa_air_opt_ceil_log2_pair(c, int64_t{2}, int64_t{1});
+  const auto l = al_head(lp);
+  const auto p_l = al_tail(lp);
+  const auto s = al_fx_sub(l, int64_t{1});
+  const auto p_s = al_div(p_l, int64_t{2});
+  const auto w64 = al_big_int("18446744073709551616");
+  const auto p64s = (w64 * p_s);
+  const auto r2 = (c - al_mod(p64s, c));
+  const auto nworst = ((w64 - int64_t{1}) - al_mod(w64, c));
+  const auto q = [&]() -> AlVal {
+    if ((nworst * r2) < p64s) {
+      const auto t1 = xa_air_opt_loop_semit(
+        st,
+        "lv_um",
+        "i64",
+        "l.umulh",
+        al_list(rd, al_list(al_sym("imm-i"), (al_div(p64s, c) + int64_t{1}))),
+        fx
+      );
+      return xa_air_opt_loop_semit(
+        al_tail(t1),
+        "lv_uq",
+        "i64",
+        "l.shr",
+        al_list(al_head(t1), al_list(al_sym("imm-i"), s)),
+        fx
+      );
+    } else {
+      const auto m1 = (al_div((w64 * (p_l - c)), c) + int64_t{1});
+      const auto t1 = xa_air_opt_loop_semit(
+        st,
+        "lv_um",
+        "i64",
+        "l.umulh",
+        al_list(rd, al_list(al_sym("imm-i"), m1)),
+        fx
+      );
+      const auto t2 = xa_air_opt_loop_semit(
+        al_tail(t1),
+        "lv_ud",
+        "i64",
+        "l.sub",
+        al_list(rd, al_head(t1)),
+        fx
+      );
+      const auto t3 = xa_air_opt_loop_semit(
+        al_tail(t2),
+        "lv_uh",
+        "i64",
+        "l.shr",
+        al_list(al_head(t2), al_list(al_sym("imm-i"), int64_t{1})),
+        fx
+      );
+      const auto t4 = xa_air_opt_loop_semit(
+        al_tail(t3),
+        "lv_ua",
+        "i64",
+        "l.add",
+        al_list(al_head(t1), al_head(t3)),
+        fx
+      );
+      return xa_air_opt_loop_semit(
+        al_tail(t4),
+        "lv_uq",
+        "i64",
+        "l.shr",
+        al_list(al_head(t4), al_list(al_sym("imm-i"), s)),
+        fx
+      );
+    }
+  }();
+  const auto qd = xa_air_opt_loop_semit(
+    al_tail(q),
+    "lv_qd",
+    "i64",
+    "l.mul",
+    al_list(al_head(q), al_list(al_sym("imm-i"), c)),
+    fx
+  );
+  return xa_air_opt_loop_semit(
+    al_tail(qd),
+    "lv_rm",
+    "i64",
+    "l.sub",
+    al_list(rd, al_head(qd)),
+    fx
+  );
+}
+
 /// BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 /// `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-/// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
+/// constant positive stride c (power-of-two via bitmask, non-power-of-two via pure Granlund-Montgomery `l.umulh`),
 /// else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 /// guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 /// Returns nil when a term cannot be materialized.
 [[nodiscard]] AlVal xa_air_opt_loop_bce_cond(auto cks, auto fcks, auto wf, auto lp, auto iv, auto fx, auto dk) {
-  return xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, nullptr);
+  return xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, true);
 }
 
-[[nodiscard]] AlVal xa_air_opt_loop_bce_cond_ex(auto cks, auto fcks, auto wf, auto lp, auto iv, auto fx, auto dk, auto trap_ok) {
+[[nodiscard]] AlVal xa_air_opt_loop_bce_cond_ex(auto cks, auto fcks, auto wf, auto lp, auto iv, auto fx, auto dk, [[maybe_unused]] auto trap_ok) {
   const auto am = al_at_c<2>(dk);
   const auto pval = al_at_c<2>(iv);
   const auto c = al_at_c<5>(iv);
@@ -3589,17 +3683,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     }();
     const auto p2 = ((!al_truthy(t0_s8)) && (c > int64_t{1}) && ((c & al_fx_sub(c, int64_t{1})) == int64_t{0}));
-    const auto np2 = al_and(
-      (!al_truthy(t0_s8)),
-      [&]() -> AlVal {
-        return al_and(
-          trap_ok,
-          [&]() -> AlVal {
-            return ((!al_truthy(p2)) && (c > (al_truthy(pval) ? int64_t{8} : int64_t{1})));
-          }
-        );
-      }
-    );
+    const auto np2 = ((!al_truthy(t0_s8)) &&
+      (!al_truthy(p2)) &&
+      (c > (al_truthy(pval) ? int64_t{8} : int64_t{1})));
     const auto rd = [&]() -> AlVal {
       if (al_truthy(p2) || al_truthy(np2)) {
         return xa_air_opt_loop_semit(
@@ -3625,14 +3711,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           fx
         );
       } else if (al_truthy(np2)) {
-        return xa_air_opt_loop_semit(
-          al_tail(rd),
-          "lv_rm",
-          "i64",
-          "l.urem",
-          al_list(al_head(rd), al_list(al_sym("imm-i"), c)),
-          fx
-        );
+        return xa_air_opt_loop_semit_urem(al_tail(rd), al_head(rd), c, fx);
       } else {
         return rd;
       }
@@ -4353,9 +4432,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       const auto wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks);
       const auto dk = xa_air_opt_loop_disp(lp, fx, al_tail(lc));
-      const auto eff = xa_air_fn_effects(fn);
-      const auto trap_ok = (al_is_int(eff) && (!((eff & int64_t{32}) == int64_t{0})));
-      const auto cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok);
+      const auto cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, true);
       if (al_is_null(cr)) {
         return nullptr;
       } else {
@@ -4773,7 +4850,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
-// local
 [[nodiscard]] AlVal xa_air_opt_loop_find_ivx(std::vector<AlVal> insts, int64_t i, int64_t n, auto ivp) {
   if (i >= n) {
     return nullptr;
@@ -4843,6 +4919,31 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
+// local
+[[nodiscard]] AlVal xa_air_opt_loop_tag_bce_fh(auto blks, auto fh, auto acc) {
+  if (al_is_null(blks)) {
+    return al_reverse(acc);
+  } else {
+    const auto b = al_head(blks);
+    const auto b1 = [&]() -> AlVal {
+      if (al_equal(xa_air_blk_name(b), fh)) {
+        return xa_air_mk_blk(
+          xa_air_blk_id(b),
+          xa_air_blk_name(b),
+          xa_air_blk_params(b),
+          xa_air_blk_insts(b),
+          xa_air_blk_term(b),
+          al_cons("lv-bce-fh", xa_air_blk_attrs(b))
+        );
+      } else {
+        return b;
+      }
+    }();
+    return xa_air_opt_loop_tag_bce_fh(al_tail(blks), fh, al_cons(b1, acc));
+  }
+}
+
 /// Emit dispatch blocks + fast clone for one BCE'd loop.
 [[nodiscard]] AlVal xa_air_opt_loop_bce_apply(auto fn, auto fx, auto lp, auto iv, auto cks, auto fcks, auto rm, auto dk, auto cr, auto rids, auto wf) {
   const auto blocks = al_at_c<0>(fx);
@@ -4885,7 +4986,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   }();
-  const auto cb3 = xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, al_at_c<3>(cl));
+  const auto cb3 = xa_air_opt_loop_tag_bce_fh(
+    xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, al_at_c<3>(cl)),
+    fh,
+    nullptr
+  );
   const auto dps = xa_air_opt_loop_param_vars(al_at_c<1>(dk), nullptr);
   const auto sp = xa_air_opt_loop_split(al_reverse(al_at_c<0>(ms)), al_at_c<2>(cr), nullptr);
   const auto tn = xa_air_opt_loop_fresh_blk(

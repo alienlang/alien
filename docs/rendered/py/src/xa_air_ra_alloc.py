@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 254 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -931,13 +931,14 @@ def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
         return [next_idx, act2, free1, al_wrap((next_idx + 1))]
 
 # Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-# (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+# (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+# in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 # local
 def xa_air_ra_spill_cc_key(iv, allow_gc_p):
     rk = xa_air_ra_rep_kind(iv[1])
     if (al_eq(rk, sym("simd")) or (al_len(iv) < 6)):
         return None
-    elif (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp"))):
+    elif (al_truthy(allow_gc_p) and (al_truthy(iv[4]) or al_eq(xa_air_ra_iv_xp(iv), sym("csp")))):
         return None
     else:
         return cons(
@@ -1074,7 +1075,7 @@ def xa_air_ra_w_blks(ord, blks, dv, wm):
         bw = xa_air_ra_w_blk_bw(blk, bid, dv)
         minsts = blk[4]
         __th_1 = wm
-        __th_2 = xa_air_ra_w_vids(blk[3], bw, __th_1)
+        __th_2 = xa_air_ra_w_vids(blk[3], (al_wrap((bw * 4)) if (bw >= 100) else bw), __th_1)
         __th_3 = xa_air_ra_w_insts(minsts, 0, al_len(minsts), bw, __th_2)
         __th_4 = xa_air_ra_w_ecs(blk[6], bw, __th_3)
         return xa_air_ra_w_blks(tail(ord), blks, dv, __th_4)
@@ -1155,7 +1156,7 @@ def xa_air_ra_wv_blks(ord, blks, dv, wm: list[int]) -> list[int]:
         blk = al_vec_ref(blks, bid)
         bw = xa_air_ra_w_blk_bw(blk, bid, dv)
         minsts = blk[4]
-        return xa_air_ra_wv_blks(tail(ord), blks, dv, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, al_len(minsts), bw, xa_air_ra_wv_vids(blk[3], bw, wm))))
+        return xa_air_ra_wv_blks(tail(ord), blks, dv, xa_air_ra_wv_ecs(blk[6], bw, xa_air_ra_wv_insts(minsts, 0, al_len(minsts), bw, xa_air_ra_wv_vids(blk[3], (al_wrap((bw * 4)) if (bw >= 100) else bw), wm))))
 
 # Dense weight-vector length (one past the largest vreg id), or -1 when an id is not a non-negative fixnum or the ids
 # are too sparse to index densely (the map-based weights then apply).
@@ -1172,15 +1173,38 @@ def xa_air_ra_w_dense_len(vregs, i, n, hi):
         else:
             return -1
 
-# Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-# xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+# Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+# local
+# !unique: wm: !i64-vec, -> !i64-vec
+def xa_air_ra_wv_depri_pwf(vregs, i: int, n: int, wm: list[int]) -> list[int]:
+    if (i >= n):
+        return wm
+    else:
+        vr = al_vec_ref(vregs, i)
+        vid = vr[0]
+        nm = vr[1]
+        return xa_air_ra_wv_depri_pwf(vregs, al_wrap((i + 1)), n, (
+            (
+                lambda cur:
+                    i64_vec_set(wm, vid, ((cur >> 3) if (cur > 8) else (1 if (cur > 0) else 0)))
+            )(al_vec_ref(wm, vid))
+            if (stringp(nm) and
+                (al_len(nm) >= 4) and
+                al_truthy(string_eq_at(nm, 0, "pwf_")) and
+                numberp(vid) and
+                (vid >= 0) and
+                (vid < al_len(wm)))
+            else wm
+        ))
+
+# Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 def xa_air_ra_compute_weights(order, blks, vregs):
     dv = xa_air_ra_loop_depths(order, blks)
     n = (xa_air_ra_w_dense_len(vregs, 0, al_len(vregs), 0) if vecp(vregs) else -1)
     if (n < 0):
         return xa_air_ra_w_blks(order, blks, dv, {})
     else:
-        return xa_air_ra_wv_blks(order, blks, dv, ([0] * n))
+        return xa_air_ra_wv_depri_pwf(vregs, 0, al_len(vregs), xa_air_ra_wv_blks(order, blks, dv, ([0] * n)))
 
 # Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
 # table is active.

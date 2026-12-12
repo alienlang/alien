@@ -3249,13 +3249,21 @@ fn xa_air_pwf_ptw_tag_cparams(ps: Val, idx: Val, orig: Val, cam: Val, acc: Val, 
 /// Apply sound whole-module constant-fixnum entry facts to non-escaping `mod-local` AIR-H functions in `pfns`
 /// BEFORE H-to-L + Loop BCE so `xa-air-opt-loop-b0-lp` folds `lv_b0` to `(imm-i (* k 8))` on the first pass.
 /// When block 0 is a loop header, prepends `ptwc_pre0` materializing `(h.const (i k))` so backedges stay un-narrowed.
-pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, acc: Val) -> Val {
+pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, wtbl: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
         let fn_ = head(fns);
         let nm = xa_air_fn_name(fn_);
-        let blks = (if (!esc.contains_key(nm)) { xa_air_fn_blocks(fn_) } else { None });
+        let wp_pin = if (!wtbl.is_none()) {
+            {
+                let we = xa_sb_get_val(nm, wtbl);
+                ((!we.is_none()) && stringp(we[1]))
+            }
+        } else {
+            None
+        };
+        let blks = (if (esc.contains_key(nm) || al_truthy(&(wp_pin))) { None } else { xa_air_fn_blocks(fn_) });
         let nb = (if vecp(blks) { blks.len() } else { 0 });
         let ok = if (nb >= 1) {
             if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "h-final"))))) {
@@ -3274,14 +3282,14 @@ pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, acc: Val) -> Val
             None
         };
         if (!al_truthy(&(ok))) {
-            xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn_, acc))
+            xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn_, acc))
         } else {
             let b0 = blks[0];
             let b0n = xa_air_blk_name(b0);
             if (!(al_truthy(&(xa_air_pwf_ptw_b0_reentered_p(blks, 0, nb, b0n))))) {
                 let pr = xa_air_pwf_ptw_tag_cparams(xa_air_blk_params(b0), 0, nm, cam, None, None);
                 if (!al_truthy(&(tail(pr)))) {
-                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn_, acc))
+                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn_, acc))
                 } else {
                     let nb0 = xa_air_mk_blk(
                         xa_air_blk_id(b0),
@@ -3304,12 +3312,12 @@ pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, acc: Val) -> Val
                         HashMap::new(),
                         xa_air_fn_attrs(fn_)
                     );
-                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
+                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
                 }
             } else {
                 let cp = xa_air_pwf_ptw_cpre_build(xa_air_blk_params(b0), 0, nm, cam, None, None, None, None);
                 if (!(al_truthy(&(nth(3, cp))))) {
-                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(fn_, acc))
+                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(fn_, acc))
                 } else {
                     let pre = xa_air_mk_blk(
                         0,
@@ -3332,7 +3340,7 @@ pub fn xa_air_pwf_ptw_apply_cargs(fns: Val, esc: Val, cam: Val, acc: Val) -> Val
                         HashMap::new(),
                         xa_air_fn_attrs(fn_)
                     );
-                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
+                    xa_air_pwf_ptw_apply_cargs(tail(fns), esc, cam, wtbl, cons(xa_air_opt_rebuild_fn(fn1, nblks), acc))
                 }
             }
         }
@@ -3499,7 +3507,7 @@ pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0
         } else {
             let pt = xa_air_pwf_ptw_part(hfuncs, sel, None, None);
             let ca = xa_air_pwf_ptw_scan_cargs(hfuncs, HashMap::new(), HashMap::new());
-            let pfns = xa_air_pwf_ptw_apply_cargs(head(pt), head(ca), tail(ca), None);
+            let pfns = xa_air_pwf_ptw_apply_cargs(head(pt), head(ca), tail(ca), xa_air_wproof_tbl(data_kinds), None);
             let tg = xa_air_opt_par_tag_all(pfns, 0, None, 0);
             let pre = if ((nth(1, tg) < 16) || (nth(2, tg) < 200)) {
                 xa_air_opt_hl_fns_loop(pfns, data_kinds, None, None)

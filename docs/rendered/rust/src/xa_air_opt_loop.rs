@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 257 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 259 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2180,14 +2180,46 @@ fn xa_air_opt_loop_low_mt_p(cks: Val, wf: Val, lp: Val, iv: Val, fx: Val) -> Val
     (if wf.is_none() { xa_air_opt_loop_has_clen_p(cks) } else { None })
 }
 
+/// Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
+/// exact strided BCE works on every function regardless of whether its effect set carries `div`.
+// local
+fn xa_air_opt_loop_semit_urem(st: Val, rd: Val, c: i64, fx: Val) -> Val {
+    let lp = xa_air_opt_ceil_log2_pair(c, 2, 1);
+    let l = head(lp);
+    let p_l = tail(lp);
+    let s = al_wrap((l - 1));
+    let p_s = al_div(p_l, 2);
+    let w64 = 18446744073709551616i128;
+    let p64s = (w64 * p_s);
+    let r2 = (c - al_mod(p64s, c));
+    let nworst = ((w64 - 1) - al_mod(w64, c));
+    let q = if ((nworst * r2) < p64s) {
+        {
+            let t1 = xa_air_opt_loop_semit(st, "lv_um", "i64", "l.umulh", vec![rd, vec![sym("imm-i"), (al_div(p64s, c) + 1)]], fx);
+            xa_air_opt_loop_semit(tail(t1), "lv_uq", "i64", "l.shr", vec![head(t1), vec![sym("imm-i"), s]], fx)
+        }
+    } else {
+        {
+            let m1 = (al_div((w64 * (p_l - c)), c) + 1);
+            let t1 = xa_air_opt_loop_semit(st, "lv_um", "i64", "l.umulh", vec![rd, vec![sym("imm-i"), m1]], fx);
+            let t2 = xa_air_opt_loop_semit(tail(t1), "lv_ud", "i64", "l.sub", vec![rd, head(t1)], fx);
+            let t3 = xa_air_opt_loop_semit(tail(t2), "lv_uh", "i64", "l.shr", vec![head(t2), vec![sym("imm-i"), 1]], fx);
+            let t4 = xa_air_opt_loop_semit(tail(t3), "lv_ua", "i64", "l.add", vec![head(t1), head(t3)], fx);
+            xa_air_opt_loop_semit(tail(t4), "lv_uq", "i64", "l.shr", vec![head(t4), vec![sym("imm-i"), s]], fx)
+        }
+    };
+    let qd = xa_air_opt_loop_semit(tail(q), "lv_qd", "i64", "l.mul", vec![head(q), vec![sym("imm-i"), c]], fx);
+    xa_air_opt_loop_semit(tail(qd), "lv_rm", "i64", "l.sub", vec![rd, head(qd)], fx)
+}
+
 /// BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 /// `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-/// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
+/// constant positive stride c (power-of-two via bitmask, non-power-of-two via pure Granlund-Montgomery `l.umulh`),
 /// else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 /// guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 /// Returns nil when a term cannot be materialized.
 pub fn xa_air_opt_loop_bce_cond(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, fx: Val, dk: Val) -> Val {
-    xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, None)
+    xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, true)
 }
 
 pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Val, fx: Val, dk: Val, trap_ok: Val) -> Val {
@@ -2252,21 +2284,16 @@ pub fn xa_air_opt_loop_bce_cond_ex(cks: Val, fcks: Val, wf: Val, lp: Val, iv: Va
             xa_air_opt_loop_semit(s3, "lv_lm1", "i64", "l.sub", vec![lim, vec![sym("imm-i"), 1]], fx)
         };
         let p2 = ((!al_truthy(&(t0_s8))) && ((c > 1) && ((c & al_wrap((c - 1))) == 0)));
-        let np2 = if (!al_truthy(&(t0_s8))) {
-            if al_truthy(&(trap_ok)) {
-                ((!al_truthy(&(p2))) && (c > (if al_truthy(&(pval)) { 8 } else { 1 })))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let np2 = (
+            (!al_truthy(&(t0_s8))) &&
+            ((!al_truthy(&(p2))) && (c > (if al_truthy(&(pval)) { 8 } else { 1 })))
+        );
         let rd = if (al_truthy(&(p2)) || al_truthy(&(np2))) {
             xa_air_opt_loop_semit(tail(lm1), "lv_rd", "i64", "l.sub", vec![head(lm1), head(b0)], fx)
         } else {
             lm1
         };
-        let rm = (if al_truthy(&(p2)) { xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", vec![head(rd), vec![sym("imm-i"), al_wrap((c - 1))]], fx) } else { (if al_truthy(&(np2)) { xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.urem", vec![head(rd), vec![sym("imm-i"), c]], fx) } else { rd }) });
+        let rm = (if al_truthy(&(p2)) { xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", vec![head(rd), vec![sym("imm-i"), al_wrap((c - 1))]], fx) } else { (if al_truthy(&(np2)) { xa_air_opt_loop_semit_urem(tail(rd), head(rd), c, fx) } else { rd }) });
         let xhi = (if al_truthy(&(t0_s8)) { xa_air_opt_loop_semit(s3, "lv_xh", "i64", "l.sub", vec![lim, vec![sym("imm-i"), 8]], fx) } else { (if (al_truthy(&(p2)) || al_truthy(&(np2))) { xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", vec![head(lm1), head(rm)], fx) } else { (if al_truthy(&(pval)) { xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", vec![head(lm1), vec![sym("imm-i"), -8]], fx) } else { lm1 }) }) });
         let ulo = if al_truthy(&(pval)) {
             xa_air_opt_loop_semit(tail(xhi), "lv_ul", "i64", "l.sar", vec![head(b0), vec![sym("imm-i"), 3]], fx)
@@ -2735,9 +2762,7 @@ pub fn xa_air_opt_loop_bce_n(fn_: Val, fx: Val, lp: Val, iv: Val, mn: i64) -> Va
         } else {
             let wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks);
             let dk = xa_air_opt_loop_disp(lp, fx, tail(lc));
-            let eff = xa_air_fn_effects(fn_);
-            let trap_ok = (numberp(eff) && (!((eff & 32) == 0)));
-            let cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok);
+            let cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, true);
             if cr.is_none() {
                 None
             } else {
@@ -3027,8 +3052,7 @@ fn xa_air_opt_loop_find_blk(blks: Val, nm: Val) -> Val {
 }
 
 /// Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
-// local
-fn xa_air_opt_loop_find_ivx(insts: Vec<Val>, i: i64, n: i64, ivp: Val) -> Val {
+pub fn xa_air_opt_loop_find_ivx(insts: Vec<Val>, i: i64, n: i64, ivp: Val) -> Val {
     if (i >= n) {
         None
     } else {
@@ -3099,6 +3123,29 @@ fn xa_air_opt_loop_fold_iv_sar(cblks: Val, fh: Val, iv: Val, fn_: Val, fx: Val, 
     }
 }
 
+/// Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
+// local
+fn xa_air_opt_loop_tag_bce_fh(blks: Val, fh: Val, acc: Val) -> Val {
+    if blks.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(blks);
+        let b1 = if (xa_air_blk_name(b) == fh) {
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                xa_air_blk_name(b),
+                xa_air_blk_params(b),
+                xa_air_blk_insts(b),
+                xa_air_blk_term(b),
+                cons("lv-bce-fh", xa_air_blk_attrs(b))
+            )
+        } else {
+            b
+        };
+        xa_air_opt_loop_tag_bce_fh(tail(blks), fh, cons(b1, acc))
+    }
+}
+
 /// Emit dispatch blocks + fast clone for one BCE'd loop.
 pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, fcks: Val, rm: Val, dk: Val, cr: Val, rids: Val, wf: Val) -> Val {
     let blocks = fx[0];
@@ -3119,7 +3166,7 @@ pub fn xa_air_opt_loop_bce_apply(fn_: Val, fx: Val, lp: Val, iv: Val, cks: Val, 
     } else {
         xa_air_opt_loop_mark_fh(xa_air_opt_loop_wf_force(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh)
     };
-    let cb3 = xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn_, fx, rids, bmap, cl[3]);
+    let cb3 = xa_air_opt_loop_tag_bce_fh(xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn_, fx, rids, bmap, cl[3]), fh, None);
     let dps = xa_air_opt_loop_param_vars(dk[1], None);
     let sp = xa_air_opt_loop_split(reverse(ms[0]), cr[2], None);
     let tn = xa_air_opt_loop_fresh_blk(dk[0], "_t", 0, fx[1], cl[3]);

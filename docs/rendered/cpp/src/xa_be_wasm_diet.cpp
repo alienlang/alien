@@ -782,6 +782,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     sexp(
       al_sym("routine"),
+      "rt_w1s_pfree_large_alloc",
+      sexp(sexp(al_sym("sz"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("tailcall"), "rt_alloc", al_sym("sz"))
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_w1s_ring_leave",
       sexp(sexp(al_sym("os"), al_sym("i64")), sexp(al_sym("oe"), al_sym("i64"))),
       al_sym("->"),

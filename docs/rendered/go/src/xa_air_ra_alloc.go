@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 254 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -61,6 +61,7 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1341,13 +1342,14 @@ func xaAirRaAllocSlot(actHeap any, freeHeap any, nextIdx any, s any, e any) any 
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
+// (in GC-allowing functions, skips intervals crossing any safepoint/`'csp` and separates `'gc`/`'raw` banks;
+// in `nogc` functions where `allow-gc-p` is nil, no GC can occur even at cold traps so all share `'raw`).
 // local
 func xaAirRaSpillCcKey(iv any, allowGcP any) any {
 	rk := xaAirRaRepKind(alVecRef(iv, 1))
 	if (alEq(rk, alSym("simd")) || (alLen(iv) < 6)) {
 		return nil
-	} else if (alTruthy(alVecRef(iv, 4)) || alEq(xaAirRaIvXp(iv), alSym("csp"))) {
+	} else if (alTruthy(allowGcP) && (alTruthy(alVecRef(iv, 4)) || alEq(xaAirRaIvXp(iv), alSym("csp")))) {
 		return nil
 	} else {
 		return alCons(xaAirRaIvClass(iv), func() any { if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) { return alSym("gc") }; return alSym("raw") }())
@@ -1561,7 +1563,11 @@ func xaAirRaWBlks(ord any, blks any, dv any, wm any) any {
 		bw := xaAirRaWBlkBw(blk, bid, dv)
 		minsts := alVecRef(blk, 4)
 		__th_1 := wm
-		__th_2 := xaAirRaWVids(alVecRef(blk, 3), bw, __th_1)
+		__th_2 := xaAirRaWVids(
+			alVecRef(blk, 3),
+			func() any { if (bw >= 100) { return alWrap((bw * 4)) }; return bw }(),
+			__th_1,
+		)
 		__th_3 := xaAirRaWInsts(minsts, 0, alLen(minsts), bw, __th_2)
 		__th_4 := xaAirRaWEcs(alVecRef(blk, 6), bw, __th_3)
 		return xaAirRaWBlks(alTail(ord), blks, dv, __th_4)
@@ -1670,7 +1676,17 @@ func xaAirRaWvBlks(ord any, blks any, dv any, wm []int64) []int64 {
 			xaAirRaWvEcs(
 				alVecRef(blk, 6),
 				bw,
-				xaAirRaWvInsts(minsts, 0, alLen(minsts), bw, xaAirRaWvVids(alVecRef(blk, 3), bw, wm)),
+				xaAirRaWvInsts(
+					minsts,
+					0,
+					alLen(minsts),
+					bw,
+					xaAirRaWvVids(
+						alVecRef(blk, 3),
+						func() any { if (bw >= 100) { return alWrap((bw * 4)) }; return bw }(),
+						wm,
+					),
+				),
 			),
 		)
 	}
@@ -1700,15 +1716,49 @@ func xaAirRaWDenseLen(vregs any, i any, n any, hi any) any {
 	}
 }
 
-// Computes per-vreg loop-depth-weighted spill costs for multi-block linear-scan eviction (natural-loop depths,
-// xa-air-ra-loop-depths): a dense vid-indexed vector when the vreg ids of `vregs` allow it (the normal case), else a map.
+// Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+// local
+// !unique: wm: !i64-vec, -> !i64-vec
+func xaAirRaWvDepriPwf(vregs any, i int64, n int64, wm []int64) []int64 {
+	if (i >= n) {
+		return wm
+	} else {
+		vr := alVecRef(vregs, i)
+		vid := alVecRef(vr, 0)
+		nm := alVecRef(vr, 1)
+		return xaAirRaWvDepriPwf(
+			vregs,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if (stringp(nm) &&
+					(alLen(nm) >= 4) &&
+					alTruthy(stringEqAt(nm, 0, "pwf_")) &&
+					numberp(vid) &&
+					(vid >= 0) &&
+					(vid < alLen(wm))) {
+					cur := alVecRef(wm, vid)
+					return i64VecSet(
+						wm,
+						vid,
+						func() any { if (cur > 8) { return alShr(cur, 3) }; return func() any { if (cur > 0) { return 1 }; return 0 }() }(),
+					)
+				} else {
+					return wm
+				}
+			}(),
+		)
+	}
+}
+
+// Computes per-vreg loop-depth-weighted spill costs (dense vector when vid range allows, else map).
 func xaAirRaComputeWeights(order any, blks any, vregs any) any {
 	dv := xaAirRaLoopDepths(order, blks)
 	n := func() any { if vecp(vregs) { return xaAirRaWDenseLen(vregs, 0, alLen(vregs), 0) }; return -1 }()
 	if (n < 0) {
 		return xaAirRaWBlks(order, blks, dv, map[any]any{})
 	} else {
-		return xaAirRaWvBlks(order, blks, dv, i64VecMake(n, 0))
+		return xaAirRaWvDepriPwf(vregs, 0, alLen(vregs), xaAirRaWvBlks(order, blks, dv, i64VecMake(n, 0)))
 	}
 }
 

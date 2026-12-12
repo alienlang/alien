@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3137,62 +3137,6 @@ func xaAirSbbChainSets(ch any, blocks any, blkidx any, bset any, dset any, first
 			)
 			return xaAirSbbChainSets(alTail(ch), blocks, blkidx, b4, d2, nil)
 		}
-	}
-}
-
-// True when no block outside `bset` uses any variable in `dset`.
-// local
-func xaAirSbbNoEscapeP(blocks []any, b int64, nb int64, bset any, dset any) any {
-	if (b >= nb) {
-		return true
-	} else if alHas(bset, b) {
-		return xaAirSbbNoEscapeP(blocks, alWrap((b + 1)), nb, bset, dset)
-	} else {
-		blk := alVecRef(blocks, b)
-		insts := xaAirBlkInsts(blk)
-		tm := xaAirBlkTerm(blk)
-		if (alTruthy(xaAirSbbInstsUsesAnyP(insts, 0, alLen(insts), dset)) ||
-			((!(tm == nil)) && alTruthy(xaAirSbbOpsUsesAnyP(xaAirTermArgs(tm), dset)))) {
-			return nil
-		} else {
-			return xaAirSbbNoEscapeP(blocks, alWrap((b + 1)), nb, bset, dset)
-		}
-	}
-}
-
-// local
-func xaAirSbbBrefUsesAnyP(as any, dset any) any {
-	if (as == nil) {
-		return nil
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("var")) && alHas(dset, xaAirVOpArg1(alHead(as)))) {
-		return true
-	} else {
-		return xaAirSbbBrefUsesAnyP(alTail(as), dset)
-	}
-}
-
-// local
-func xaAirSbbOpsUsesAnyP(as any, dset any) any {
-	if (as == nil) {
-		return nil
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("var")) && alHas(dset, xaAirVOpArg1(alHead(as)))) {
-		return true
-	} else if (alEq(xaAirVOpTag(alHead(as)), alSym("blk-ref")) &&
-		alTruthy(xaAirSbbBrefUsesAnyP(xaAirVOpArg2(alHead(as)), dset))) {
-		return true
-	} else {
-		return xaAirSbbOpsUsesAnyP(alTail(as), dset)
-	}
-}
-
-// local
-func xaAirSbbInstsUsesAnyP(insts []any, i int64, n int64, dset any) any {
-	if (i >= n) {
-		return nil
-	} else if alTruthy(xaAirSbbOpsUsesAnyP(xaAirInstArgs(alVecRef(insts, i)), dset)) {
-		return true
-	} else {
-		return xaAirSbbInstsUsesAnyP(insts, alWrap((i + 1)), n, dset)
 	}
 }
 

@@ -142,6 +142,15 @@ private func xaBeWasmDietGcHooks(_ usesSyms: Any?, _ rtSet: Any?, _ compactP: An
         ["routine", "rt_w1s_ring_ok", [["ns", "i64"]], "->", ["i64"], ["attrs", "noguard"], ["ret", 0]],
         [
             "routine",
+            "rt_w1s_pfree_large_alloc",
+            [["sz", "i64"]],
+            "->",
+            ["i64"],
+            ["attrs", "noguard"],
+            ["tailcall", "rt_alloc", "sz"]
+        ],
+        [
+            "routine",
             "rt_w1s_ring_leave",
             [["os", "i64"], ["oe", "i64"]],
             "->",

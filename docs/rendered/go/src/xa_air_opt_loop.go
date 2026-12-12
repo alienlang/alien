@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 257 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -170,6 +170,7 @@ func alDel(m any, k any) map[any]any {
 	for mk, mv := range mp { if mk != k { out[mk] = mv } }
 	return out
 }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // True when the function carries the `loop-opt` attribute that enables this pass.
 func xaAirOptLoopEnabledP(fn any) any {
@@ -2645,14 +2646,79 @@ func xaAirOptLoopLowMtP(cks any, wf any, lp any, iv any, fx any) any {
 	return alAnd((wf == nil), func() any { return xaAirOptLoopHasClenP(cks) })
 }
 
+// Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
+// exact strided BCE works on every function regardless of whether its effect set carries `div`.
+// local
+func xaAirOptLoopSemitUrem(st any, rd any, c int64, fx any) any {
+	lp := xaAirOptCeilLog2Pair(c, 2, 1)
+	l := alHead(lp)
+	pL := alTail(lp)
+	s := alWrap((l - 1))
+	pS := alDiv(pL, 2)
+	w64 := alBigInt("18446744073709551616")
+	p64s := (w64 * pS)
+	r2 := (c - alMod(p64s, c))
+	nworst := ((w64 - 1) - alMod(w64, c))
+	q := func() any {
+		if ((nworst * r2) < p64s) {
+			t1 := xaAirOptLoopSemit(
+				st,
+				"lv_um",
+				"i64",
+				"l.umulh",
+				[]any{rd, []any{alSym("imm-i"), (alDiv(p64s, c) + 1)}},
+				fx,
+			)
+			return xaAirOptLoopSemit(
+				alTail(t1),
+				"lv_uq",
+				"i64",
+				"l.shr",
+				[]any{alHead(t1), []any{alSym("imm-i"), s}},
+				fx,
+			)
+		} else {
+			m1 := (alDiv((w64 * (pL - c)), c) + 1)
+			t1 := xaAirOptLoopSemit(st, "lv_um", "i64", "l.umulh", []any{rd, []any{alSym("imm-i"), m1}}, fx)
+			t2 := xaAirOptLoopSemit(alTail(t1), "lv_ud", "i64", "l.sub", []any{rd, alHead(t1)}, fx)
+			t3 := xaAirOptLoopSemit(
+				alTail(t2),
+				"lv_uh",
+				"i64",
+				"l.shr",
+				[]any{alHead(t2), []any{alSym("imm-i"), 1}},
+				fx,
+			)
+			t4 := xaAirOptLoopSemit(alTail(t3), "lv_ua", "i64", "l.add", []any{alHead(t1), alHead(t3)}, fx)
+			return xaAirOptLoopSemit(
+				alTail(t4),
+				"lv_uq",
+				"i64",
+				"l.shr",
+				[]any{alHead(t4), []any{alSym("imm-i"), s}},
+				fx,
+			)
+		}
+	}()
+	qd := xaAirOptLoopSemit(
+		alTail(q),
+		"lv_qd",
+		"i64",
+		"l.mul",
+		[]any{alHead(q), []any{alSym("imm-i"), c}},
+		fx,
+	)
+	return xaAirOptLoopSemit(alTail(qd), "lv_rm", "i64", "l.sub", []any{rd, alHead(qd)}, fx)
+}
+
 // BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 // `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
+// constant positive stride c (power-of-two via bitmask, non-power-of-two via pure Granlund-Montgomery `l.umulh`),
 // else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 // guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 // Returns nil when a term cannot be materialized.
 func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk any) any {
-	return xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, nil)
+	return xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, true)
 }
 
 func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk any, trapOk any) any {
@@ -2746,17 +2812,9 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 		)
 		lm1 := func() any { if alTruthy(t0S8) { return nil }; return xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx) }()
 		p2 := ((!alTruthy(t0S8)) && (c > 1) && ((c & alWrap((c - 1))) == 0))
-		np2 := alAnd(
-			(!alTruthy(t0S8)),
-			func() any {
-				return alAnd(
-					trapOk,
-					func() any {
-						return ((!alTruthy(p2)) && (c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
-					},
-				)
-			},
-		)
+		np2 := ((!alTruthy(t0S8)) &&
+			(!alTruthy(p2)) &&
+			(c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
 		rd := func() any { if (alTruthy(p2) || alTruthy(np2)) { return xaAirOptLoopSemit(alTail(lm1), "lv_rd", "i64", "l.sub", []any{alHead(lm1), alHead(b0)}, fx) }; return lm1 }()
 		rm := func() any {
 			if alTruthy(p2) {
@@ -2769,14 +2827,7 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 					fx,
 				)
 			} else if alTruthy(np2) {
-				return xaAirOptLoopSemit(
-					alTail(rd),
-					"lv_rm",
-					"i64",
-					"l.urem",
-					[]any{alHead(rd), []any{alSym("imm-i"), c}},
-					fx,
-				)
+				return xaAirOptLoopSemitUrem(alTail(rd), alHead(rd), c, fx)
 			} else {
 				return rd
 			}
@@ -3388,9 +3439,7 @@ func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 		} else {
 			wf := xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks)
 			dk := xaAirOptLoopDisp(lp, fx, alTail(lc))
-			eff := xaAirFnEffects(fn)
-			trapOk := (numberp(eff) && (!((eff & 32) == 0)))
-			cr := xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk)
+			cr := xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, true)
 			if (cr == nil) {
 				return nil
 			} else {
@@ -3731,7 +3780,6 @@ func xaAirOptLoopFindBlk(blks any, nm any) any {
 }
 
 // Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
-// local
 func xaAirOptLoopFindIvx(insts []any, i int64, n int64, ivp any) any {
 	if (i >= n) {
 		return nil
@@ -3791,6 +3839,31 @@ func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, rids any, 
 	}
 }
 
+// Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
+// local
+func xaAirOptLoopTagBceFh(blks any, fh any, acc any) any {
+	if (blks == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(blks)
+		b1 := func() any {
+			if alEqual(xaAirBlkName(b), fh) {
+				return xaAirMkBlk(
+					xaAirBlkId(b),
+					xaAirBlkName(b),
+					xaAirBlkParams(b),
+					xaAirBlkInsts(b),
+					xaAirBlkTerm(b),
+					alCons("lv-bce-fh", xaAirBlkAttrs(b)),
+				)
+			} else {
+				return b
+			}
+		}()
+		return xaAirOptLoopTagBceFh(alTail(blks), fh, alCons(b1, acc))
+	}
+}
+
 // Emit dispatch blocks + fast clone for one BCE'd loop.
 func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm any, dk any, cr any, rids any, wf any) any {
 	blocks := alVecRef(fx, 0)
@@ -3807,7 +3880,11 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 	hn := alVecRef(lp, 5)
 	fh := alGet(bmap, hn)
 	cb3a := func() any { if (wf == nil) { return cb2 }; return xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh) }()
-	cb3 := xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, alVecRef(cl, 3))
+	cb3 := xaAirOptLoopTagBceFh(
+		xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, alVecRef(cl, 3)),
+		fh,
+		nil,
+	)
 	dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
 	sp := xaAirOptLoopSplit(reverse(alVecRef(ms, 0)), alVecRef(cr, 2), nil)
 	tn := xaAirOptLoopFreshBlk(alVecRef(dk, 0), "_t", 0, alVecRef(fx, 1), alVecRef(cl, 3))

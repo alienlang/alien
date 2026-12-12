@@ -411,6 +411,15 @@ func xaBeWasmDietGcHooks(usesSyms any, rtSet any, compactP any) any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_w1s_pfree_large_alloc",
+			[]any{[]any{alSym("sz"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("tailcall"), "rt_alloc", alSym("sz")},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_w1s_ring_leave",
 			[]any{[]any{alSym("os"), alSym("i64")}, []any{alSym("oe"), alSym("i64")}},
 			alSym("->"),

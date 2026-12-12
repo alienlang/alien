@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 257 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -29,6 +29,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -1855,14 +1863,53 @@ def xa_air_opt_loop_has_clen_p(cks):
 def xa_air_opt_loop_low_mt_p(cks, wf, lp, iv, fx):
     return (xa_air_opt_loop_has_clen_p(cks) if (wf is None) else None)
 
+# Emit pure unsigned remainder `rd mod c` (`c > 1`, non-power-of-two) via Granlund-Montgomery `l.umulh`+shifts so
+# exact strided BCE works on every function regardless of whether its effect set carries `div`.
+# local
+def xa_air_opt_loop_semit_urem(st, rd, c: int, fx):
+    lp = xa_air_opt_ceil_log2_pair(c, 2, 1)
+    l = head(lp)
+    p_l = tail(lp)
+    s = al_wrap((l - 1))
+    p_s = al_div(p_l, 2)
+    w64 = 18446744073709551616
+    p64s = (w64 * p_s)
+    r2 = (c - (p64s % c))
+    nworst = ((w64 - 1) - (w64 % c))
+    q = (
+        (
+            lambda t1:
+                xa_air_opt_loop_semit(tail(t1), "lv_uq", "i64", "l.shr", [head(t1), [sym("imm-i"), s]], fx)
+        )(xa_air_opt_loop_semit(st, "lv_um", "i64", "l.umulh", [rd, [sym("imm-i"), (al_div(p64s, c) + 1)]], fx))
+        if ((nworst * r2) < p64s)
+        else (
+            lambda m1:
+                (
+                    lambda t1:
+                        (
+                            lambda t2:
+                                (
+                                    lambda t3:
+                                        (
+                                            lambda t4:
+                                                xa_air_opt_loop_semit(tail(t4), "lv_uq", "i64", "l.shr", [head(t4), [sym("imm-i"), s]], fx)
+                                        )(xa_air_opt_loop_semit(tail(t3), "lv_ua", "i64", "l.add", [head(t1), head(t3)], fx))
+                                )(xa_air_opt_loop_semit(tail(t2), "lv_uh", "i64", "l.shr", [head(t2), [sym("imm-i"), 1]], fx))
+                        )(xa_air_opt_loop_semit(tail(t1), "lv_ud", "i64", "l.sub", [rd, head(t1)], fx))
+                )(xa_air_opt_loop_semit(st, "lv_um", "i64", "l.umulh", [rd, [sym("imm-i"), m1]], fx))
+        )((al_div((w64 * (p_l - c)), c) + 1))
+    )
+    qd = xa_air_opt_loop_semit(tail(q), "lv_qd", "i64", "l.mul", [head(q), [sym("imm-i"), c]], fx)
+    return xa_air_opt_loop_semit(tail(qd), "lv_rm", "i64", "l.sub", [rd, head(qd)], fx)
+
 # BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
 # `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
-# constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
+# constant positive stride c (power-of-two via bitmask, non-power-of-two via pure Granlund-Montgomery `l.umulh`),
 # else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
 # guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
 # Returns nil when a term cannot be materialized.
 def xa_air_opt_loop_bce_cond(cks, fcks, wf, lp, iv, fx, dk):
-    return xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, None)
+    return xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, True)
 
 def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok):
     am = dk[2]
@@ -1918,20 +1965,15 @@ def xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok):
             (al_bool((c > 1)) and al_bool(al_num_eq((c & al_wrap((c - 1))), 0)))
         )
         np2 = (
-            (
-                (al_bool((not al_truthy(p2))) and al_bool((c > (8 if al_truthy(pval) else 1))))
-                if al_truthy(trap_ok)
-                else None
-            )
-            if (not al_truthy(t0_s8))
-            else None
+            al_bool((not al_truthy(t0_s8))) and
+            (al_bool((not al_truthy(p2))) and al_bool((c > (8 if al_truthy(pval) else 1))))
         )
         rd = (
             xa_air_opt_loop_semit(tail(lm1), "lv_rd", "i64", "l.sub", [head(lm1), head(b0)], fx)
             if (al_truthy(p2) or al_truthy(np2))
             else lm1
         )
-        rm = (xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", [head(rd), [sym("imm-i"), al_wrap((c - 1))]], fx) if al_truthy(p2) else (xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.urem", [head(rd), [sym("imm-i"), c]], fx) if al_truthy(np2) else rd))
+        rm = (xa_air_opt_loop_semit(tail(rd), "lv_rm", "i64", "l.and", [head(rd), [sym("imm-i"), al_wrap((c - 1))]], fx) if al_truthy(p2) else (xa_air_opt_loop_semit_urem(tail(rd), head(rd), c, fx) if al_truthy(np2) else rd))
         xhi = (xa_air_opt_loop_semit(s3, "lv_xh", "i64", "l.sub", [lim, [sym("imm-i"), 8]], fx) if al_truthy(t0_s8) else (xa_air_opt_loop_semit(tail(rm), "lv_xh", "i64", "l.sub", [head(lm1), head(rm)], fx) if (al_truthy(p2) or al_truthy(np2)) else (xa_air_opt_loop_semit(tail(lm1), "lv_xh", "i64", "l.and", [head(lm1), [sym("imm-i"), -8]], fx) if al_truthy(pval) else lm1)))
         ulo = (
             xa_air_opt_loop_semit(tail(xhi), "lv_ul", "i64", "l.sar", [head(b0), [sym("imm-i"), 3]], fx)
@@ -2325,9 +2367,7 @@ def xa_air_opt_loop_bce_n(fn, fx, lp, iv, mn: int):
         else:
             wf = xa_air_opt_loop_wf_plan(fx, lp, iv, cks, fcks)
             dk = xa_air_opt_loop_disp(lp, fx, tail(lc))
-            eff = xa_air_fn_effects(fn)
-            trap_ok = (numberp(eff) and al_bool((not al_num_eq((eff & 32), 0))))
-            cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, trap_ok)
+            cr = xa_air_opt_loop_bce_cond_ex(cks, fcks, wf, lp, iv, fx, dk, True)
             if (cr is None):
                 return None
             else:
@@ -2580,7 +2620,6 @@ def xa_air_opt_loop_find_blk(blks, nm):
         return xa_air_opt_loop_find_blk(tail(blks), nm)
 
 # Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
-# local
 def xa_air_opt_loop_find_ivx(insts: list[Any], i: int, n: int, ivp):
     if (i >= n):
         return None
@@ -2638,6 +2677,27 @@ def xa_air_opt_loop_fold_iv_sar(cblks, fh, iv, fn, fx, rids, bmap, taken):
             else:
                 return cblks
 
+# Stamp `"lv-bce-fh"` on BCE fast-clone header `fh` (whose dispatch proved `lim + c > lim` and `B0 < lim`).
+# local
+def xa_air_opt_loop_tag_bce_fh(blks, fh, acc):
+    if (blks is None):
+        return reverse(acc)
+    else:
+        b = head(blks)
+        b1 = (
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                xa_air_blk_name(b),
+                xa_air_blk_params(b),
+                xa_air_blk_insts(b),
+                xa_air_blk_term(b),
+                cons("lv-bce-fh", xa_air_blk_attrs(b))
+            )
+            if al_equal(xa_air_blk_name(b), fh)
+            else b
+        )
+        return xa_air_opt_loop_tag_bce_fh(tail(blks), fh, cons(b1, acc))
+
 # Emit dispatch blocks + fast clone for one BCE'd loop.
 def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf):
     blocks = fx[0]
@@ -2658,7 +2718,7 @@ def xa_air_opt_loop_bce_apply(fn, fx, lp, iv, cks, fcks, rm, dk, cr, rids, wf):
         if (wf is None)
         else xa_air_opt_loop_mark_fh(xa_air_opt_loop_wf_force(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh)
     )
-    cb3 = xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3])
+    cb3 = xa_air_opt_loop_tag_bce_fh(xa_air_opt_loop_fold_iv_sar(cb3a, fh, iv, fn, fx, rids, bmap, cl[3]), fh, None)
     dps = xa_air_opt_loop_param_vars(dk[1], None)
     sp = xa_air_opt_loop_split(reverse(ms[0]), cr[2], None)
     tn = xa_air_opt_loop_fresh_blk(dk[0], "_t", 0, fx[1], cl[3])

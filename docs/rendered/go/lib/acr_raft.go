@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 15 structs | 89 effectful]
+// [Alien pure view (go) | 157 fns, 15 structs | 90 effectful]
 // effects: spawn=11
 package acr_raft
 
@@ -3616,6 +3616,18 @@ func aliveAll(id int64, n int64, acc map[int64]bool) map[int64]bool {
 	}
 }
 
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
 // Use a process-local reference on ACR; stock retains the router allocation protocol.
 // local
 // !caps: !actors
@@ -3624,18 +3636,23 @@ func newRef(cluster RaftCluster) int64 {
 	if (!(r == nil)) {
 		return r
 	} else {
-		send(raftclusterRouter(cluster), RouterNewRef{ReplyTo: self()})
-		__xar_msg := alRecvTimeout(2000) // recv-match
-		if __xar_msg == nil {
+		rt := raftclusterRouter(cluster)
+		if (!alTruthy(__acr_rt_pid_alive(rt))) {
 			return -1
 		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(RaftRefReply); ok {
-				fallback := __xar_v.Ref
-				_ = fallback
-				return fallback
+			send(rt, RouterNewRef{ReplyTo: self()})
+			__xar_msg := alRecvTimeout(2000) // recv-match
+			if __xar_msg == nil {
+				return -1
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(RaftRefReply); ok {
+					fallback := __xar_v.Ref
+					_ = fallback
+					return fallback
+				}
+				panic("non-exhaustive")
 			}
-			panic("non-exhaustive")
 		}
 	}
 }
@@ -3667,46 +3684,93 @@ func drainStale(ref int64) bool {
 	}
 }
 
-// Wait at most timeout-ms for the reply carrying exactly ref; nil on timeout.
+// Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors).
 // local
 // !caps: !actors
-func awaitReply(ref int64, timeoutMs int64) *RaftResult {
-	ms := func() any { if (timeoutMs > 0) { return timeoutMs }; return 0 }()
-	__xar_msg := alRecvTimeout(ms) // recv-match
-	if __xar_msg == nil {
+func awaitReply(router AlPid[RaftRouterMsg], ref int64, slice int64, rem int64) *RaftResult {
+	w := func() any {
+		if (rem <= 0) {
+			return 0
+		} else if (rem < slice) {
+			return rem
+		} else {
+			return slice
+		}
+	}()
+	got := func() any {
+		__xar_msg := alRecvTimeout(w) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) && (alHead(__xar_m) == alSym("raft-write-ok")) && true) {
+				r := alTail(__xar_m)
+				_ = r
+				if (alTruthy(fixnump(r)) && (r == ref)) {
+					return ResBool{Ok: true}
+				}
+			}
+			if __xar_v, ok := __xar_m.(RaftReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				res := __xar_v.Res
+				_ = res
+				if (r == ref) {
+					return res
+				}
+			}
+			return nil
+		}
+	}()
+	if (!(got == nil)) {
+		return got
+	} else if (alWrap((rem - w)) <= 0) {
 		return nil
+	} else if alTruthy(__acr_rt_pid_alive(router)) {
+		return awaitReply(
+			router,
+			ref,
+			func() any { if (slice < 250) { return alWrap((slice * 2)) }; return 500 }(),
+			alWrap((rem - w)),
+		)
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) && (alHead(__xar_m) == alSym("raft-write-ok")) && true) {
-			r := alTail(__xar_m)
-			_ = r
-			if (alTruthy(fixnump(r)) && (r == ref)) {
-				return ResBool{Ok: true}
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) && (alHead(__xar_m) == alSym("raft-write-ok")) && true) {
+				r := alTail(__xar_m)
+				_ = r
+				if (alTruthy(fixnump(r)) && (r == ref)) {
+					return ResBool{Ok: true}
+				}
 			}
-		}
-		if __xar_v, ok := __xar_m.(RaftReply); ok {
-			r := __xar_v.Ref
-			_ = r
-			res := __xar_v.Res
-			_ = res
-			if (r == ref) {
-				return res
+			if __xar_v, ok := __xar_m.(RaftReply); ok {
+				r := __xar_v.Ref
+				_ = r
+				res := __xar_v.Res
+				_ = res
+				if (r == ref) {
+					return res
+				}
 			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 
-// Send one correlated control request to the router and await its typed result.
+// Send one correlated control request to the router and await its typed result; fast-fails if router is dead.
 // local
 // !caps: !actors
 func routerCall(cluster RaftCluster, ref int64, msg RaftRouterMsg, timeoutMs int64) *RaftResult {
-	if (ref < 0) {
+	rt := raftclusterRouter(cluster)
+	if ((ref < 0) || (!alTruthy(__acr_rt_pid_alive(rt)))) {
 		return nil
 	} else {
 		drainStale(ref)
-		send(raftclusterRouter(cluster), msg)
-		return awaitReply(ref, timeoutMs)
+		send(rt, msg)
+		return awaitReply(rt, ref, 25, func() any { if (timeoutMs > 0) { return timeoutMs }; return 0 }())
 	}
 }
 
@@ -3722,38 +3786,39 @@ func sleepMs(ms int64) bool {
 	}
 }
 
-// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
-// remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
+// Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; fast-fails if router died.
 // local
 // !caps: !actors
 func clientCall(cluster RaftCluster, target int64, req RaftClientReq, budget int64) *RaftResult {
-	ref_2 := newRef(cluster)
-	if (ref_2 < 0) {
+	rt := raftclusterRouter(cluster)
+	if (!alTruthy(__acr_rt_pid_alive(rt))) {
 		return nil
 	} else {
-		drainStale(ref_2)
-		send(
-			raftclusterRouter(cluster),
-			RouterClient{ReplyTo: self(), Ref: ref_2, Target: target, Req: req},
-		)
-		res := awaitReply(ref_2, budget)
-		if (res == nil) {
+		ref_2 := newRef(cluster)
+		if (ref_2 < 0) {
 			return nil
-		} else if ((budget > 20) &&
-			alTruthy(func() any {
-				__xar_m := res
-				if _, ok := __xar_m.(ResNotLeader); ok {
-					return (target < 0)
-				}
-				if _, ok := __xar_m.(ResNotReady); ok {
-					return true
-				}
-				return nil
-			}())) {
-			sleepMs(15)
-			return clientCall(cluster, target, req, alWrap((budget - 20)))
 		} else {
-			return res
+			drainStale(ref_2)
+			send(rt, RouterClient{ReplyTo: self(), Ref: ref_2, Target: target, Req: req})
+			res := awaitReply(rt, ref_2, 25, func() any { if (budget > 0) { return budget }; return 0 }())
+			if (res == nil) {
+				return nil
+			} else if ((budget > 20) &&
+				alTruthy(func() any {
+					__xar_m := res
+					if _, ok := __xar_m.(ResNotLeader); ok {
+						return (target < 0)
+					}
+					if _, ok := __xar_m.(ResNotReady); ok {
+						return true
+					}
+					return nil
+				}())) {
+				sleepMs(15)
+				return clientCall(cluster, target, req, alWrap((budget - 20)))
+			} else {
+				return res
+			}
 		}
 	}
 }
@@ -4000,15 +4065,19 @@ func raftLeader(cluster RaftCluster) int64 {
 	return rcallAs(cluster, routerleader, nil, -1, ResLeader{LeaderId: id}, id)
 }
 
-// Poll for a majority-backed leader for up to timeout-ms, returning its id or -1.
+// Poll for a majority-backed leader for up to timeout-ms, returning -1 immediately if the router stopped.
 // !caps: !actors
 func raftAwaitLeader(cluster RaftCluster, timeoutMs int64) int64 {
-	lid := raftLeader(cluster)
-	if ((lid >= 0) || (timeoutMs <= 0)) {
-		return lid
+	if (!alTruthy(__acr_rt_pid_alive(raftclusterRouter(cluster)))) {
+		return -1
 	} else {
-		sleepMs(10)
-		return raftAwaitLeader(cluster, alWrap((timeoutMs - 10)))
+		lid := raftLeader(cluster)
+		if ((lid >= 0) || (timeoutMs <= 0) || (!alTruthy(__acr_rt_pid_alive(raftclusterRouter(cluster))))) {
+			return lid
+		} else {
+			sleepMs(10)
+			return raftAwaitLeader(cluster, alWrap((timeoutMs - 10)))
+		}
 	}
 }
 
@@ -4024,9 +4093,64 @@ func raftSnapshot(cluster RaftCluster) bool {
 	return resultBool(rcall(cluster, routersnapshot))
 }
 
-// Stop the router and every replica actor.
+// Stop the router and every replica actor, consuming router's DOWN notice so follow-up calls see it dead at once.
 // !caps: !actors
 func raftClusterStop(cluster RaftCluster) bool {
-	return resultBool(rcall(cluster, routerstop))
+	rt := raftclusterRouter(cluster)
+	if (!alTruthy(__acr_rt_pid_alive(rt))) {
+		return nil
+	} else {
+		ref_2 := newRef(cluster)
+		if (ref_2 < 0) {
+			return nil
+		} else {
+			drainStale(ref_2)
+			monitor(rt)
+			send(rt, RouterStop{ReplyTo: self(), Ref: ref_2})
+			__xar_msg := alRecvTimeout(2000) // recv-match
+			if __xar_msg == nil {
+				return nil
+			} else {
+				__xar_m := alAt(__xar_msg, 1)
+				if __xar_v, ok := __xar_m.(RaftReply); ok {
+					r := __xar_v.Ref
+					_ = r
+					res := __xar_v.Res
+					_ = res
+					if (r == ref_2) {
+						{
+							__xar_msg_2 := alRecvTimeout(2000) // recv-match
+							if __xar_msg_2 == nil {
+								_ = nil
+							} else {
+								__xar_m_2 := alAt(__xar_msg_2, 1)
+								if ((alIsPair(__xar_m_2) &&
+										(alHead(__xar_m_2) == alSym("down")) &&
+										(alIsPair(alTail(__xar_m_2)) &&
+											(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+									func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, rt) }()) {
+									p := alHead(alTail(__xar_m_2))
+									_ = p
+									_ = true
+								}
+							}
+						}
+						return resultBool(res)
+					}
+				}
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+					p := alHead(alTail(__xar_m))
+					_ = p
+					if alEqual(p, rt) {
+						return nil
+					}
+				}
+				panic("non-exhaustive")
+			}
+		}
+	}
 }
 

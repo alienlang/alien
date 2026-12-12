@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2700,53 +2700,6 @@ def xa_air_sbb_chain_sets(ch, blocks, blkidx, bset, dset, first_p):
             d1c = (d1b if (pnm is None) else map_put(d1b, pnm, True))
             d2 = xa_air_sbb_add_defs(nth(2, jn), (d1c if (peq is None) else map_put(d1c, peq, True)))
             return xa_air_sbb_chain_sets(tail(ch), blocks, blkidx, b4, d2, None)
-
-# True when no block outside `bset` uses any variable in `dset`.
-# local
-def xa_air_sbb_no_escape_p(blocks: list[Any], b: int, nb: int, bset, dset):
-    if (b >= nb):
-        return True
-    elif (b in bset):
-        return xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-    else:
-        blk = al_vec_ref(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        tm = xa_air_blk_term(blk)
-        if (al_truthy(xa_air_sbb_insts_uses_any_p(insts, 0, al_len(insts), dset)) or
-            ((not (tm is None)) and al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_term_args(tm), dset)))):
-            return None
-        else:
-            return xa_air_sbb_no_escape_p(blocks, al_wrap((b + 1)), nb, bset, dset)
-
-# local
-def xa_air_sbb_bref_uses_any_p(as_, dset):
-    if (as_ is None):
-        return None
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and (xa_air_v_op_arg1(head(as_)) in dset)):
-        return True
-    else:
-        return xa_air_sbb_bref_uses_any_p(tail(as_), dset)
-
-# local
-def xa_air_sbb_ops_uses_any_p(as_, dset):
-    if (as_ is None):
-        return None
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("var")) and (xa_air_v_op_arg1(head(as_)) in dset)):
-        return True
-    elif (al_eq(xa_air_v_op_tag(head(as_)), sym("blk-ref")) and
-        al_truthy(xa_air_sbb_bref_uses_any_p(xa_air_v_op_arg2(head(as_)), dset))):
-        return True
-    else:
-        return xa_air_sbb_ops_uses_any_p(tail(as_), dset)
-
-# local
-def xa_air_sbb_insts_uses_any_p(insts: list[Any], i: int, n: int, dset):
-    if (i >= n):
-        return None
-    elif al_truthy(xa_air_sbb_ops_uses_any_p(xa_air_inst_args(al_vec_ref(insts, i)), dset)):
-        return True
-    else:
-        return xa_air_sbb_insts_uses_any_p(insts, al_wrap((i + 1)), n, dset)
 
 # Clone instruction list `is` with fresh `valtbl`-checked destination names and operand map `vm`; returns `(list rev-insts vm1 taken1)`.
 # local
