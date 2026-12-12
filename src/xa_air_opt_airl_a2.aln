@@ -2417,10 +2417,9 @@
                         (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
                         (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 2 args)) 3))
                    (let ((lv (xa-air-ipa-lr-val-len (nth 1 args) lm1)))
-                     (cond
-                       ((eq lv 'top) (put rm d0 'bot))
-                       ((and (pairp lv) (eq (car lv) 'len)) (put rm d0 (cons (cdr lv) (cdr lv))))
-                       (t rm))))
+                     (if (and (pairp lv) (eq (car lv) 'len))
+                       (put rm d0 (cons (cdr lv) (cdr lv)))
+                       (if (has rm d0) (del rm d0) rm))))
                   ((and (equal op "l.shl") (pairp args) (pairp (cdr args))
                         (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (= (xa-air-v-op-arg1 (nth 1 args)) 3))
                    (let ((ra (xa-air-ipa-lr-i64-rng (nth 0 args) rm addk-m)))

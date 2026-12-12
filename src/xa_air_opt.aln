@@ -2854,7 +2854,7 @@
            (op (xa-air-pwf-op ins))
            (args (xa-air-inst-args ins)))
       (cond
-        ((and (xa-air-pwf-safe-op-p op) (not (equal op "l.store")) (not (equal op "l.storex")))
+        ((xa-air-pwf-ro-op-p op)
          (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
         ((and (equal op "call.rt") (pairp args) (xa-air-pwf-ro-rt-ok-p (xa-air-v-callee-name args)))
          (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))

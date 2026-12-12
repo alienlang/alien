@@ -348,8 +348,9 @@
                (fb (ndstate-fb st)) (bi (fx+ 5 (fx* i 4))) (bj (fx+ 5 (fx* j 4)))
                (xi (f64-vec-ref fb bi)) (yi (f64-vec-ref fb (fx+ bi 1)))
                (xj (f64-vec-ref fb bj)) (yj (f64-vec-ref fb (fx+ bj 1))))
-          (if (let* ((cdx (f64- xj xi)) (cdy (f64- yj yi)) (crs (f64+ ri rj)))
-                (f64> (f64+ (f64* cdx cdx) (f64* cdy cdy)) (f64* crs crs)))
+          (if (let* ((cdx (f64- xj xi)) (cdy (f64- yj yi)) (crs (f64+ ri rj))
+                     (d2 (f64+ (f64* cdx cdx) (f64* cdy cdy))) (r2 (f64* crs crs)))
+                (not (or (f64< d2 r2) (f64= d2 r2))))
             st
             (if (and allow-merge (fx= ti tj))
               ;; SAME-TIER ALIEN MERGE!

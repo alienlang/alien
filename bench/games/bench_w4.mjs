@@ -150,13 +150,15 @@ function jsRunG2(ticks) {
 
 function measureRuns(fn, ticks, runs = 7) {
   // Warmup
-  const ref = fn(20);
+  fn(20);
   const samples = [];
-  let lastVal = 0;
+  let firstVal = null;
   for (let r = 0; r < runs; r++) {
     const t0 = performance.now();
-    lastVal = fn(ticks);
+    const v = fn(ticks);
     samples.push(performance.now() - t0);
+    if (firstVal === null) firstVal = v;
+    else assert.equal(v, firstVal, `Non-deterministic run ${r}: ${v} !== ${firstVal}`);
   }
   samples.sort((a, b) => a - b);
   const med = samples[Math.floor(samples.length / 2)];
@@ -167,7 +169,8 @@ function measureRuns(fn, ticks, runs = 7) {
     us_per_tick: +((med * 1000) / ticks).toFixed(2),
     min_ms: +samples[0].toFixed(3),
     max_ms: +samples[samples.length - 1].toFixed(3),
-    checksum: +lastVal.toFixed(4),
+    checksum: +firstVal.toFixed(4),
+    checksum_raw: firstVal,
   };
 }
 
@@ -179,13 +182,15 @@ async function main() {
 
   const alienG1 = measureRuns((t) => ex.bench_g1_swarm(t), 300, 7);
   const jsG1 = measureRuns((t) => jsRunG1(t), 300, 7);
-  assert.ok(Math.abs(alienG1.checksum - jsG1.checksum) < 1e-2,
-    `G1 parity mismatch: alien=${alienG1.checksum} js=${jsG1.checksum}`);
+  assert.ok(Number.isFinite(alienG1.checksum_raw) && Number.isFinite(jsG1.checksum_raw) &&
+    Math.abs(alienG1.checksum_raw - jsG1.checksum_raw) < 1e-4,
+    `G1 parity mismatch: alien=${alienG1.checksum_raw} js=${jsG1.checksum_raw}`);
 
   const alienG2 = measureRuns((t) => ex.bench_g2_collide(t), 300, 7);
   const jsG2 = measureRuns((t) => jsRunG2(t), 300, 7);
-  assert.ok(Math.abs(alienG2.checksum - jsG2.checksum) < 1e-2,
-    `G2 parity mismatch: alien=${alienG2.checksum} js=${jsG2.checksum}`);
+  assert.ok(Number.isFinite(alienG2.checksum_raw) && Number.isFinite(jsG2.checksum_raw) &&
+    Math.abs(alienG2.checksum_raw - jsG2.checksum_raw) < 1e-4,
+    `G2 parity mismatch: alien=${alienG2.checksum_raw} js=${jsG2.checksum_raw}`);
 
   const out = {
     runtime: typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`,
