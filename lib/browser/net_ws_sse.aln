@@ -360,36 +360,38 @@
   ;; reassembled cap, and validates complete UTF-8 on final text fragment.
   ;; Returns `(tuple frame-or-nil next-frag-op next-frag-buf trailing-wire)`.
   (def v18-ws-reassemble-frame ((frag-op i64) (frag-buf str) (wire str)) -> (res/Result (tuple (? WsFrameV18) i64 str str) str)
-    (match (ws-decode-raw-frame-ex wire)
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-        (let* ((fr (car pr))
-               (tail (cdr pr))
-               (fin (wsframev18-fin fr))
-               (op (wsframev18-opcode fr))
-               (pay (wsframev18-payload fr)))
-          (cond
-            ;; Interleaved control frame (already validated FIN=1, <= 125 B): preserves fragment state.
-            ((fx>= op 8) (res/Ok (vec fr frag-op frag-buf tail)))
-            ;; Continuation frame: requires active fragmented message.
-            ((fx= op 0)
-             (if (fx= frag-op 0)
-               (res/Err "ERR_PROTO: orphan WS continuation frame without opener")
-               (let ((tot (fx+ (len frag-buf) (len pay))))
-                 (if (fx> tot (V18-WS-MAX-FRAME-BYTES))
-                   (res/Err "ERR_QUOTA: reassembled WS message exceeds 64 KiB cap")
-                   (let ((nbuf (cat frag-buf pay)))
-                     (cond
-                       ((not fin) (res/Ok (vec nil frag-op nbuf tail)))
-                       ((and (fx= frag-op 1) (not (wsw/ws-valid-utf8-p nbuf)))
-                        (res/Err "ERR_PROTO: invalid UTF-8 in fragmented WS Text message"))
-                       (t
-                        (res/Ok (vec (make-wsframev18 t frag-op nbuf) 0 "" tail)))))))))
-            ;; Data opener (op=1/2): forbidden while another fragmented message is active.
-            ((not (fx= frag-op 0))
-             (res/Err "ERR_PROTO: nested WS data frame while fragmented message active"))
-            (fin (res/Ok (vec fr 0 "" tail)))
-            (t (res/Ok (vec nil op pay tail))))))))
+    (if (not (or (fx= frag-op 0) (fx= frag-op 1) (fx= frag-op 2)))
+      (res/Err "ERR_PROTO: invalid WS fragment state opcode")
+      (match (ws-decode-raw-frame-ex wire)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+          (let* ((fr (car pr))
+                 (tail (cdr pr))
+                 (fin (wsframev18-fin fr))
+                 (op (wsframev18-opcode fr))
+                 (pay (wsframev18-payload fr)))
+            (cond
+              ;; Interleaved control frame (already validated FIN=1, <= 125 B): preserves fragment state.
+              ((fx>= op 8) (res/Ok (vec fr frag-op frag-buf tail)))
+              ;; Continuation frame: requires active fragmented message.
+              ((fx= op 0)
+               (if (fx= frag-op 0)
+                 (res/Err "ERR_PROTO: orphan WS continuation frame without opener")
+                 (let ((tot (fx+ (len frag-buf) (len pay))))
+                   (if (fx> tot (V18-WS-MAX-FRAME-BYTES))
+                     (res/Err "ERR_QUOTA: reassembled WS message exceeds 64 KiB cap")
+                     (let ((nbuf (cat frag-buf pay)))
+                       (cond
+                         ((not fin) (res/Ok (vec nil frag-op nbuf tail)))
+                         ((and (fx= frag-op 1) (not (wsw/ws-valid-utf8-p nbuf)))
+                          (res/Err "ERR_PROTO: invalid UTF-8 in fragmented WS Text message"))
+                         (t
+                          (res/Ok (vec (make-wsframev18 t frag-op nbuf) 0 "" tail)))))))))
+              ;; Data opener (op=1/2): forbidden while another fragmented message is active.
+              ((not (fx= frag-op 0))
+               (res/Err "ERR_PROTO: nested WS data frame while fragmented message active"))
+              (fin (res/Ok (vec fr 0 "" tail)))
+              (t (res/Ok (vec nil op pay tail)))))))))
 
   ;; Stream-safe RFC 6455 standalone server frame decoder (rejects orphan continuations and unreassembled non-FIN text).
   (def v18-ws-decode-server-frame-ex ((wire str)) -> (res/Result (pair WsFrameV18 str) str)
@@ -749,16 +751,20 @@
   (def- is-truncated-err? ((e str)) -> bool
     (and (fx>= (len e) 20) (equal (sub e 0 20) "ERR_INVAL: truncated")))
 
-  ;; Multi-record & multi-fragment WS frame assembly under an absolute monotonic deadline (up to 16 TLS records / 131 KiB).
+  ;; Multi-record & multi-fragment WS frame assembly under an absolute monotonic deadline (<= 16 TLS reads, <= 64 fragments, <= 131 KiB).
   (def- ws-recv-loop! ((tc tls/TLSConnection) (orig str) (host str) (rx-b i64) (buf str)
-                       (fop i64) (fbuf str) (reads i64) (deadline-ns i64))
+                       (fop i64) (fbuf str) (reads i64) (frags i64) (deadline-ns i64))
       -> (res/Result (pair WsFrameV18 WsConnV18) (pair WsConnV18 str)) !io
     (match (v18-ws-reassemble-frame fop fbuf buf)
       ((res/Ok tup)
        (let ((mfr (at tup 0)) (nfop (at tup 1)) (nfbuf (at tup 2)) (ntail (at tup 3)))
-         (if (not (null mfr))
-           (res/Ok (cons mfr (make-wsconnv18 tc orig host nil rx-b ntail nfop nfbuf)))
-           (ws-recv-loop! tc orig host rx-b ntail nfop nfbuf reads deadline-ns))))
+         (cond
+           ((not (null mfr))
+            (res/Ok (cons mfr (make-wsconnv18 tc orig host nil rx-b ntail nfop nfbuf))))
+           ((fx>= frags 64)
+            (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub tc) orig host t rx-b "" 0 "")
+                           "ERR_QUOTA: WS fragment count exceeds 64-frame cap")))
+           (t (ws-recv-loop! tc orig host rx-b ntail nfop nfbuf reads (fx+ frags 1) deadline-ns)))))
       ((res/Err e)
        (if (or (not (is-truncated-err? e)) (fx>= reads 16) (fx>= (len buf) 131072))
          (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub tc) orig host t rx-b "" 0 "") e))
@@ -771,7 +777,7 @@
                  (res/Err (cons (make-wsconnv18 (tls/acr-tls-close-scrub (tlsreadres-tc r)) orig host t rx-b "" 0 "")
                                 "ERR_NET: wss TLS EOF or timeout"))
                  (ws-recv-loop! (tlsreadres-tc r) orig host (fx+ rx-b (len (tlsreadres-data r)))
-                   (cat buf (tlsreadres-data r)) fop fbuf (fx+ reads 1) deadline-ns)))))))))
+                   (cat buf (tlsreadres-data r)) fop fbuf (fx+ reads 1) frags deadline-ns)))))))))
 
   ;; Receive one server frame across arbitrary TLS record & RFC 6455 fragment boundaries (absolute deadline).
   (def v18-ws-recv! ((c WsConnV18) (timeout-ms i64))
@@ -782,7 +788,7 @@
              (deadline-ns (fx+ (anet/acr-monotonic-ns) (fx* tmo 1000000))))
         (ws-recv-loop! (wsconnv18-tls c) (wsconnv18-origin c) (wsconnv18-host c)
           (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c) (wsconnv18-frag-op c) (wsconnv18-frag-buf c)
-          0 deadline-ns))))
+          0 0 deadline-ns))))
 
   ;; Complete single-message dual-scrubbed `wss://` exchange (connect -> CSPRNG-masked send -> recv -> close-scrub).
   ;; Always draws fresh OS CSPRNG mask bytes (never trusts caller mask predictability/zeros).
