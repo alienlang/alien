@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Singleton symbol type pattern `(: y 'foo)` must not cover the whole `sym` class in exhaustiveness checking.
+
+;; Missing all non-'foo, non-t symbols; must be rejected as non-exhaustive.
+(def f ((x sym)) -> i64
+  (match x
+    ((: y 'foo) 1)
+    (t 2)))
+
+;; Entry passing a symbol not covered by `'foo` or `t`.
+(def main () -> i64
+  (f 'bar))
