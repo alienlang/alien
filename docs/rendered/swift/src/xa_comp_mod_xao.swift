@@ -4,7 +4,7 @@
 
 /// Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 func xaXaoTextRel5(_ opc: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: Any?, _ chs: Any?, _ defs: Any?, _ rels: Any?) -> Any? {
-    if !(xaSbHasP(lbl, tbl) != nil) {
+    if !((xaSbHasP(lbl, tbl)) != nil) {
         return xaXaoTextLoop(rem, pos + 5, tbl, (xaPk1U32(opc, 0), chs), defs, ((pos + 1, lbl), rels))
     } else {
         return xaXaoTextLoop(rem, pos + 5, tbl, xaEncRel5Raw(opc, lbl, pos, tbl, chs), defs, rels)
@@ -13,7 +13,7 @@ func xaXaoTextRel5(_ opc: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: An
 
 /// Encode a 6-byte conditional `jcc` in an XAO `.text` stream, deferring unresolved external labels to relocations.
 func xaXaoTextJcc(_ cc: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: Any?, _ chs: Any?, _ defs: Any?, _ rels: Any?) -> Any? {
-    if !(xaSbHasP(lbl, tbl) != nil) {
+    if !((xaSbHasP(lbl, tbl)) != nil) {
         return xaXaoTextJccExt(cc, lbl, pos, rem, tbl, chs, defs, rels)
     } else {
         return xaXaoTextLoop(rem, pos + 6, tbl, xaEncJccRaw(cc, lbl, pos, tbl, chs), defs, rels)
@@ -30,7 +30,7 @@ func xaXaoTextJccExt(_ cc: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: A
 
 /// Encode a 7-byte RIP-relative `lea`/`mov` in an XAO `.text` stream, emitting a relocation when `lbl` is external.
 func xaXaoTextRipop(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: Any?, _ chs: Any?, _ defs: Any?, _ rels: Any?) -> Any? {
-    if !(xaSbHasP(lbl, tbl) != nil) {
+    if !((xaSbHasP(lbl, tbl)) != nil) {
         return xaXaoTextRipopExt(opc, r, lbl, pos, rem, tbl, chs, defs, rels)
     } else {
         return xaXaoTextLoop(rem, pos + 7, tbl, xaEncRipopRaw(opc, r, lbl, pos, tbl, chs), defs, rels)
@@ -48,7 +48,7 @@ func xaXaoTextRipopExt(_ opc: Any?, _ r: Any?, _ lbl: Any?, _ pos: Any?, _ rem: 
 /// Encode an 8/9-byte RIP-relative `movdqu` (op 180) in XAO `.text`, emitting a relocation when `lbl` is external.
 func xaXaoTextMovdquXrip(_ xmm: Any?, _ lbl: Any?, _ pos: Any?, _ rem: Any?, _ tbl: Any?, _ chs: Any?, _ defs: Any?, _ rels: Any?) -> Any? {
     let sz = (xaRegHi(xaChkReg16(xmm, "movdqu-xrip")) == 1 ? 9 : 8)
-    if !(xaSbHasP(lbl, tbl) != nil) {
+    if !((xaSbHasP(lbl, tbl)) != nil) {
         return xaXaoTextLoop(
             rem,
             pos + sz,
@@ -749,7 +749,7 @@ func xaXao6MergeStr(_ a: XaCompStrList, _ b: XaCompStrList, _ acc: XaCompStrList
         return xaRevPrepend(acc, b)
     } else if b == nil {
         return xaRevPrepend(acc, a)
-    } else if xaXao6StrLt(b.0, a.0) != nil {
+    } else if (xaXao6StrLt(b.0, a.0)) != nil {
         return xaXao6MergeStr(a, b.1, (b.0, acc))
     } else {
         return xaXao6MergeStr(a.1, b, (a.0, acc))
@@ -773,7 +773,7 @@ func xaXao6RunsStr(_ xs: XaCompStrList, _ curRev: XaCompStrList, _ runs: [XaComp
         return reverse((curRev == nil ? runs : (reverse(curRev), runs)))
     } else {
         let x = xs.0
-        if (curRev == nil || !(xaXao6StrLt(x, curRev.0) != nil)) {
+        if (curRev == nil || !((xaXao6StrLt(x, curRev.0)) != nil)) {
             return xaXao6RunsStr(xs.1, (x, curRev), runs)
         } else {
             return xaXao6RunsStr(xs.1, [x], (reverse(curRev), runs))
@@ -886,8 +886,8 @@ func xaXao6ObjHasLocalPfx(_ objId: Any?) -> Any? {
 
 /// Check whether a symbol is internal to the current object (prefixed by `obj-id` or a text `xbody:` label).
 func xaXao6IsPrivateSym(_ sym: Any?, _ objId: Any?, _ hasPfx: Any?, _ isText: Any?) -> Any? {
-    return ((hasPfx != nil && stringEqAt(sym, 0, objId) != nil) ||
-        (isText != nil && stringEqAt(sym, 0, "xbody:") != nil))
+    return ((hasPfx != nil && (stringEqAt(sym, 0, objId)) != nil) ||
+        (isText != nil && (stringEqAt(sym, 0, "xbody:")) != nil))
 }
 
 /// Split section definitions into binary public entries and an internal local-offset map (`bit31 | sec<<29 | off`) for `XAO7`.
@@ -900,7 +900,7 @@ func xaXao6SplitDefsLoop(_ defs: Any?, _ objId: Any?, _ hasPfx: Any?, _ sec: Any
         let off = d.1
         if (off < 0 || off > secLen || off >= 536870912 || ((sec == 1 || sec == 2) && secLen == 0)) {
             fatalError("Object " + objId + ": def " + sym + " offset " + String(off) + " out of range")
-        } else if xaXao6IsPrivateSym(sym, objId, hasPfx, sec == 0) != nil {
+        } else if (xaXao6IsPrivateSym(sym, objId, hasPfx, sec == 0)) != nil {
             let code = 2147483648 | ((sec << 29) | off)
             return xaXao6SplitDefsLoop(
                 defs.1,
@@ -940,7 +940,7 @@ func xaXao6SplitCdataDefsLoop(_ defs: Any?, _ objId: Any?, _ hasPfx: Any?, _ cle
         let off = d.1
         if (off < 0 || off > clen || off >= 536870912 || clen == 0) {
             fatalError("Object " + objId + ": CDATA_DEF " + sym + " offset " + String(off) + " out of range")
-        } else if xaXao6IsPrivateSym(sym, objId, hasPfx, nil) != nil {
+        } else if (xaXao6IsPrivateSym(sym, objId, hasPfx, nil)) != nil {
             let code = 2147483648 | (1610612736 | off)
             return xaXao6SplitCdataDefsLoop(
                 defs.1,
@@ -952,7 +952,7 @@ func xaXao6SplitCdataDefsLoop(_ defs: Any?, _ objId: Any?, _ hasPfx: Any?, _ cle
                 gacc,
                 xacc
             )
-        } else if (Int64(sym.count) >= 5 && stringEqAt(sym, 0, "xclo:") != nil) {
+        } else if (Int64(sym.count) >= 5 && (stringEqAt(sym, 0, "xclo:")) != nil) {
             return xaXao6SplitCdataDefsLoop(
                 defs.1,
                 objId,
@@ -1476,7 +1476,7 @@ func xaXaoEffFnArity(_ arg: Any?, _ shad: Any?, _ funs: Any?, _ globs: Any?) -> 
     } else {
         let nm = String(arg)
         let low = stringDowncase(nm)
-        if (xaSbHasP(nm, shad) != nil || xaSbHasP(low, shad) != nil) {
+        if ((xaSbHasP(nm, shad)) != nil || (xaSbHasP(low, shad)) != nil) {
             return -1
         } else {
             let frec = ({
@@ -1544,7 +1544,7 @@ func xaXaoEtaWrapApplyArgs(_ args: Any?, _ npos: Any?, _ epmask: Any?, _ shad: A
 /// Looks up the effect-parameter boolean mask for an unshadowed callee `cname` when `nargs` matches (or is <= arity for `apply`).
 func xaXaoCalleeEffMask(_ cname: Any?, _ nargs: Any?, _ isApply: Any?, _ shad: Any?, _ stypes: Any?) -> Any? {
     let low = stringDowncase(cname)
-    if (xaSbHasP(cname, shad) != nil || xaSbHasP(low, shad) != nil || stypes == nil) {
+    if ((xaSbHasP(cname, shad)) != nil || (xaSbHasP(low, shad)) != nil || stypes == nil) {
         return nil
     } else {
         let gh = xaSbGetVal(" ?gfn:" + low, stypes)
@@ -1633,7 +1633,7 @@ func xaXaoEtaEval(_ expr: Any?, _ shad: Any?, _ funs: Any?, _ globs: Any?, _ sty
                     let lh = xaParseLambdaHdr(args)
                     let nshad = xaSymSetAddList(nth(1, lh), shad)
                     let body = nth(4, lh)
-                    let pfx = (nth(2, lh) != nil ? [hd, args.0, "->", nth(3, lh)] : [hd, args.0])
+                    let pfx = ((nth(2, lh)) != nil ? [hd, args.0, "->", nth(3, lh)] : [hd, args.0])
                     if body == nil {
                         return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
                     } else {
@@ -1935,7 +1935,7 @@ func xaXaoStdConflict(_ std: Any?, _ defs: Any?) -> Any? {
         let f = std.0
         if (pairp(f) && pairp(f.1) && symbolp(nth(1, f))) {
             let nm = stringDowncase(String(nth(1, f)))
-            if (xaPrepStdNameP(nm) != nil && xaSbHasP(nm, defs) != nil) {
+            if (xaPrepStdNameP(nm) != nil && (xaSbHasP(nm, defs)) != nil) {
                 return nm
             } else {
                 return xaXaoStdConflict(std.1, defs)
@@ -1958,7 +1958,7 @@ func xaXaoChkReservedDefs(_ forms: Any?) -> Any? {
         let conflict = (defs == nil ? nil : xaXaoStdConflict(std, defs))
         if pdef != nil {
             fatalError("Reserved internal name: " + pdef)
-        } else if (conflict != nil && xaPrepStdMissing(std, defs) != nil) {
+        } else if (conflict != nil && (xaPrepStdMissing(std, defs)) != nil) {
             fatalError("Reserved internal name: " + conflict)
         } else {
             return true
@@ -2026,7 +2026,7 @@ func xaXaoDbasePinOkP(_ m: Any?) -> Any? {
         stringp(nth(1, m)) &&
         Int64((nth(1, m)).count) > 0 &&
         numberp(nth(2, m)) &&
-        xaFixnumFits(nth(2, m)) != nil &&
+        (xaFixnumFits(nth(2, m))) != nil &&
         nth(2, m) >= 1000 &&
         nth(2, m) < 6401000 &&
         ((nth(2, m) - 1000) % 64) == 0)
@@ -2169,7 +2169,7 @@ func xaXaoT21TypesChk(_ stk: Any?, _ found: Any?) -> Any? {
             } else if (hs == "fn" && pairp(x.1) && pairp(x.1.1)) {
                 let rem1 = (nth(2, x), rem)
                 return xaXaoT21TypesChk(
-                    (xaProperListP(nth(1, x)) != nil ? xaAppendFast(nth(1, x), rem1) : rem1),
+                    ((xaProperListP(nth(1, x))) != nil ? xaAppendFast(nth(1, x), rem1) : rem1),
                     found
                 )
             } else if (hs == "dyn" && pairp(x.1) && pairp(nth(1, x))) {
@@ -2341,7 +2341,7 @@ func xaXaoT21UnitOkP(_ it: Any?) -> Any? {
 /// Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
 func xaXaoT21ChkMarker(_ need: Any?, _ inGrp: Any?, _ grpId: Any?, _ grpT21: Any?) -> Any? {
     if (need != nil && (inGrp == nil || grpT21 == nil)) {
-        fatalError("cross-unit interface of " + (inGrp != nil ? grpId : "unknown") + " uses Wave-T21 records without the t21 marker")
+        fatalError("cross-unit interface of " + ((inGrp != nil ? grpId : "unknown")) + " uses Wave-T21 records without the t21 marker")
     } else {
         return true
     }
@@ -2381,7 +2381,7 @@ func xaXaoChkIfitemsGrp(_ xs: Any?, _ inGrp: Any?, _ grpId: Any?, _ grpT21: Any?
         fatalError("Malformed XAO interface items")
     } else {
         let it = xs.0
-        if xaXifItemKindP(it, "xif-unit") != nil {
+        if (xaXifItemKindP(it, "xif-unit")) != nil {
             if xaXaoT21UnitOkP(it) == nil {
                 fatalError("Malformed XAO interface unit item")
             } else if seenPre != nil {
@@ -2389,8 +2389,8 @@ func xaXaoChkIfitemsGrp(_ xs: Any?, _ inGrp: Any?, _ grpId: Any?, _ grpT21: Any?
             } else {
                 return xaXaoChkIfitemsGrp(xs.1, true, String(nth(1, it)), (nth(2, it)) != nil, nil)
             }
-        } else if xaXifItemKindP(it, "xif-meta") != nil {
-            if xaXaoChkMetaItemP(it, inGrp, grpT21) != nil {
+        } else if (xaXifItemKindP(it, "xif-meta")) != nil {
+            if (xaXaoChkMetaItemP(it, inGrp, grpT21)) != nil {
                 let neutral = xaXifDbasePinItemP(it)
                 let _t21 = (neutral != nil ? true : xaXaoT21ChkMarker(xaXaoT21MetaNeedsP(nth(1, it)), inGrp, grpId, grpT21))
                 return xaXaoChkIfitemsGrp(
@@ -2403,7 +2403,7 @@ func xaXaoChkIfitemsGrp(_ xs: Any?, _ inGrp: Any?, _ grpId: Any?, _ grpT21: Any?
             } else {
                 fatalError("Malformed XAO interface meta item")
             }
-        } else if xaXifItemKindP(it, "xif-sig") != nil {
+        } else if (xaXifItemKindP(it, "xif-sig")) != nil {
             if (pairp(it.1) &&
                 pairp(it.1.1) &&
                 pairp(it.1.1.1) &&
@@ -2430,7 +2430,7 @@ func xaXaoChkIfitemsGrp(_ xs: Any?, _ inGrp: Any?, _ grpId: Any?, _ grpT21: Any?
             } else {
                 fatalError("Malformed XAO interface sig item")
             }
-        } else if xaXifItemKindP(it, "xif-ustd") != nil {
+        } else if (xaXifItemKindP(it, "xif-ustd")) != nil {
             if (pairp(it.1) && it.1.1 == nil && stringp(nth(1, it)) && Int64((nth(1, it)).count) > 0) {
                 return xaXaoChkIfitemsGrp(xs.1, inGrp, grpId, grpT21, seenPre)
             } else {
@@ -2451,7 +2451,7 @@ func xaXaoChkIfitems(_ xs: Any?) -> Any? {
 func xaXaoDropUnitItems(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
-    } else if xaXifItemKindP(xs.0, "xif-unit") != nil {
+    } else if (xaXifItemKindP(xs.0, "xif-unit")) != nil {
         return xaXaoDropUnitItems(xs.1, acc)
     } else {
         return xaXaoDropUnitItems(xs.1, (xs.0, acc))
@@ -2533,7 +2533,7 @@ func xaXaoA64MvRetMap(_ items: Any?, _ aliasMetas: Any?, _ acc: Any?) -> Any? {
         return acc
     } else {
         let it = items.0
-        if xaXifItemKindP(it, "xif-sig") != nil {
+        if (xaXifItemKindP(it, "xif-sig")) != nil {
             let nm = stringDowncase(nth(1, it))
             let stub0 = nth(3, it)
             let stub = ({
@@ -2941,7 +2941,7 @@ func xaMcHex64Loop(_ s: Any?, _ i: Any?) -> Any? {
 
 /// Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
 func xaMcValidFpP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) == 64 && xaMcHex64Loop(s, 0) != nil)
+    return (stringp(s) && Int64(s.count) == 64 && (xaMcHex64Loop(s, 0)) != nil)
 }
 
 /// Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
@@ -2950,7 +2950,10 @@ func xaMcDirSafeP(_ mcDir: Any?) -> Any? {
     let r = xaTry(
         {
             let st = sysLstat(mcDir)
-            return (pairp(st) && nth(3, st) != nil && (nth(2, st) & 4095) == 448 && pairp(sysLstat(mcDir + "/.")))
+            return (pairp(st) &&
+                (nth(3, st)) != nil &&
+                (nth(2, st) & 4095) == 448 &&
+                pairp(sysLstat(mcDir + "/.")))
         }
     )
     return (r[0] == "ok" && r[1] != nil)

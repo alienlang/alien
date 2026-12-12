@@ -364,8 +364,8 @@ func xaAcrValAsmRoots(_ roots: Any?, _ asmLbls: Any?, _ stockRt: Any?, _ stockDa
             xaAirProperListP(it) != nil &&
             xaListLen(it) == 3 &&
             stringp(nth(0, it)) &&
-            xaAirProperListP(nth(1, it)) != nil &&
-            xaAirProperListP(nth(2, it)) != nil) {
+            (xaAirProperListP(nth(1, it))) != nil &&
+            (xaAirProperListP(nth(2, it))) != nil) {
             return xaAcrErr("acr-manifest: malformed asm-roots entry")
         } else {
             let nm = nth(0, it)
@@ -690,7 +690,8 @@ private func xaAcrAsmArgsMatch(_ args: Any?, _ types: Any?, _ table: Any?) -> An
 /// AIR's built-in verifier does not enforce handwritten call.rt signatures.
 private func xaAcrAsmSignatureOk(_ args: Any?, _ rets: Any?, _ table: Any?, _ rootsM: Any?) -> Any? {
     let root = xaSbGetVal(xaAirVCalleeName(args), rootsM)
-    return (root == nil || (nth(2, root) == rets && xaAcrAsmArgsMatch(args.1, nth(1, root), table) != nil))
+    return (root == nil ||
+        (nth(2, root) == rets && (xaAcrAsmArgsMatch(args.1, nth(1, root), table)) != nil))
 }
 
 /// Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
@@ -701,7 +702,7 @@ private func xaAcrCheckAsmInsts(_ `is`: Any?, _ i: Any?, _ n: Any?, _ table: Any
         let ins = xaAirVInstAt(`is`, i)
         let op = xaAirInstOp(ins)
         if (xaAirVAnyCallOpP(op) != nil &&
-            !(xaAcrAsmSignatureOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM) != nil)) {
+            !((xaAcrAsmSignatureOk(xaAirInstArgs(ins), xaAcrParamTypes(xaAirInstDsts(ins), nil), table, rootsM)) != nil)) {
             fatalError(pfx + ": ASM call signature mismatch: " + xaAirVCalleeName(xaAirInstArgs(ins)))
         } else {
             return xaAcrCheckAsmInsts(`is`, i + 1, n, table, rootsM, pfx)
@@ -720,7 +721,7 @@ private func xaAcrCheckAsmBlocks(_ bs: Any?, _ i: Any?, _ n: Any?, _ table: Any?
         let op = xaAirTermOp(term)
         xaAcrCheckAsmInsts(`is`, 0, xaAirVNinsts(`is`), table, rootsM, pfx)
         if ((op == "tailcall.rt" || op == "tailcall" || op == "tailcall.u") &&
-            !(xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, rootsM) != nil)) {
+            !((xaAcrAsmSignatureOk(xaAirTermArgs(term), rets, table, rootsM)) != nil)) {
             fatalError(pfx + ": ASM tailcall signature mismatch: " + xaAirVCalleeName(xaAirTermArgs(term)))
         } else {
             return xaAcrCheckAsmBlocks(bs, i + 1, n, table, rets, rootsM, pfx)
@@ -819,7 +820,7 @@ private func xaAcrShakeDataNorm(_ xs: Any?, _ visited: Any?, _ aliasM0: Any?, _ 
         if hit != nil {
             let flbl = nth(1, hit)
             let canon = xaSbGetVal(flbl, aliasM0)
-            let keep = (canon == nil || xaSbHasP(canon, visited) != nil)
+            let keep = (canon == nil || (xaSbHasP(canon, visited)) != nil)
             if keep != nil {
                 let xs1 = xs.1
                 let xs2 = xs1.1
@@ -959,7 +960,7 @@ private func xaAcrFeatureTarget(_ target: Any?, _ nodeP: Any?, _ reactorP: Any?,
 /// Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
 private func xaAcrReachedReactorP(_ sigs: Any?, _ visited: Any?) -> Any? {
     return (pairp(sigs) &&
-        (xaSbHasP(sigs.0.0, visited) != nil || xaAcrReachedReactorP(sigs.1, visited) != nil))
+        ((xaSbHasP(sigs.0.0, visited)) != nil || (xaAcrReachedReactorP(sigs.1, visited)) != nil))
 }
 
 /// Stock node builtin labels may also be roots (e.g. address-taken aliases).
@@ -974,7 +975,7 @@ private func xaAcrStockNodeRefP(_ refs: Any?) -> Any? {
 
 /// Return true iff refs contains string name nm.
 func xaAcrRefsHasP(_ nm: Any?, _ refs: Any?) -> Any? {
-    return (pairp(refs) && (refs.0 == nm || xaAcrRefsHasP(nm, refs.1) != nil))
+    return (pairp(refs) && (refs.0 == nm || (xaAcrRefsHasP(nm, refs.1)) != nil))
 }
 
 /// Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
@@ -992,8 +993,8 @@ func xaAcrDropStashRefs(_ refs: Any?, _ acc: Any?) -> Any? {
 
 /// Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
 func xaAcrAddStashOptRefs(_ uRefs: Any?, _ optRefs: Any?) -> Any? {
-    let r1 = (xaAcrRefsHasP("rt_b_recv_stash_put", uRefs) != nil ? ("rt_acr_recv_stash_put", optRefs) : optRefs)
-    if xaAcrRefsHasP("rt_b_recv_stash_take", uRefs) != nil {
+    let r1 = ((xaAcrRefsHasP("rt_b_recv_stash_put", uRefs)) != nil ? ("rt_acr_recv_stash_put", optRefs) : optRefs)
+    if (xaAcrRefsHasP("rt_b_recv_stash_take", uRefs)) != nil {
         return ("rt_acr_recv_stash_take", r1)
     } else {
         return r1
@@ -1003,7 +1004,7 @@ func xaAcrAddStashOptRefs(_ uRefs: Any?, _ optRefs: Any?) -> Any? {
 /// Recognize any node routine or remote registration endpoint, even without a node builtin root.
 private func xaAcrReachedNodeP(_ names: Any?) -> Any? {
     return (pairp(names) &&
-        (xaAcrPStartsWithP(names.0, "rt_acr_node_") != nil ||
+        ((xaAcrPStartsWithP(names.0, "rt_acr_node_")) != nil ||
             names.0 == "rt_acr_rmon_add" ||
             names.0 == "rt_acr_rwatch_attach" ||
             xaAcrReachedNodeP(names.1) != nil))
@@ -1017,7 +1018,7 @@ private func xaAcrFeatureReach(_ roots: Any?, _ aliases: Any?, _ bodies: Any?, _
     let node1 = (nodeP != nil || xaAcrReachedNodeP(mapKeys(seen)) != nil)
     let reactor1 = (reactorP != nil ||
         node1 != nil ||
-        xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen) != nil)
+        (xaAcrReachedReactorP(xaAcrReactorExpectedSigs(), seen)) != nil)
     if (node1 == nodeP && reactor1 == reactorP) {
         return (seen, td)
     } else {
@@ -1050,7 +1051,7 @@ private func xaAcrPruneAsmLeaves(_ ir: Any?, _ lblOp: Any?, _ leaves: Any?, _ vi
         let keep1 = ({
             if (label == nil || label == "rt_acr_signal_return_failed") {
                 return keep
-            } else if xaSbHasP(label, leaves) != nil {
+            } else if (xaSbHasP(label, leaves)) != nil {
                 return xaSbHasP(label, visited)
             } else {
                 return true
@@ -1081,8 +1082,8 @@ func xaAcrShakeOptBundle(_ optRforms: Any?, _ dataNorm: Any?, _ asmRefs: Any?, _
     let stashMode = ({
         if pairp(target) {
             return "open"
-        } else if (xaAcrRefsHasP("rt_b_recv_stash_put", wl0) != nil ||
-            xaAcrRefsHasP("rt_b_recv_stash_take", wl0) != nil) {
+        } else if ((xaAcrRefsHasP("rt_b_recv_stash_put", wl0)) != nil ||
+            (xaAcrRefsHasP("rt_b_recv_stash_take", wl0)) != nil) {
             return "tracked"
         } else {
             return "none"
@@ -1844,7 +1845,7 @@ private func xaAcrStAddAcrBclos(_ fm: Any?) -> Any? {
 private func xaAcrStExpectAuditErr(_ label: Any?, _ forms: Any?) -> Any? {
     let s1 = xaAirM4bStage1User(forms, "all", true, nil, nil)
     let r = xaTry({ xaAcrAuditAndRewriteMod(nth(4, s1), nth(2, s1), nth(6, s1), true) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-pass:") != nil) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-pass:")) != nil) {
         return true
     } else {
         fatalError("acr-pass-selftest FAILED (expected acr-pass reject for " + label + "): " + formatSexp(r))
@@ -1855,7 +1856,7 @@ private func xaAcrStExpectAuditErr(_ label: Any?, _ forms: Any?) -> Any? {
 /// rejected for its own reason rather than by an earlier, unrelated check.
 private func xaAcrStExpectMsg(_ label: Any?, _ r: Any?, _ needle: Any?) -> Any? {
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-pass:") != nil &&
+        (xaAcrPStartsWithP(r[1], "acr-pass:")) != nil &&
         stringFind(r[1], needle, 0) >= 0) {
         return true
     } else {
@@ -1921,7 +1922,7 @@ private func xaAcrStCapInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ rtName: Any?
     } else {
         let ins = xaAirVInstAt(insts, i)
         if (String(xaAirInstOp(ins)) == "call.rt" && xaAirVCalleeName(xaAirInstArgs(ins)) == rtName) {
-            if xaAcrStAttrsCapP(xaAirInstAttrs(ins), c) != nil {
+            if (xaAcrStAttrsCapP(xaAirInstAttrs(ins), c)) != nil {
                 return xaAcrStCapInsts(insts, i + 1, n, rtName, c, miss, pres + 1)
             } else {
                 return xaAcrStCapInsts(insts, i + 1, n, rtName, c, miss + 1, pres)
@@ -1947,7 +1948,7 @@ private func xaAcrStCapBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ rtName: Any?,
         let r2 = ({
             if !(tailP != nil) {
                 return r
-            } else if xaAcrStAttrsCapP(xaAirTermAttrs(tm), c) != nil {
+            } else if (xaAcrStAttrsCapP(xaAirTermAttrs(tm), c)) != nil {
                 return (r.0, r.1 + 1)
             } else {
                 return (r.0 + 1, r.1)
@@ -1980,7 +1981,7 @@ private func xaAcrStAssertHookCap(_ fns: Any?, _ rtName: Any?, _ c: Any?, _ acc:
 // !caps: !try
 private func xaAcrStExpectCfgErrMode(_ label: Any?, _ fnName: Any?, _ ir: Any?, _ r15P: Any?) -> Any? {
     let r = xaTry({ xaAcrVerifyPostRaCfgNorm(fnName, xaNormInsts(ir), nil, r15P) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-cfg:") != nil) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-cfg:")) != nil) {
         return true
     } else {
         fatalError("acr-pass-selftest FAILED (expected acr-cfg reject for " + label + "): " + formatSexp(r))
@@ -1997,7 +1998,7 @@ private func xaAcrStExpectCfgErr(_ label: Any?, _ fnName: Any?, _ ir: Any?) -> A
 // !caps: !try
 private func xaAcrStExpectCfgErrJt(_ label: Any?, _ fnName: Any?, _ ir: Any?, _ jm: Any?) -> Any? {
     let r = xaTry({ xaAcrVerifyPostRaCfgOpts(fnName, ir, jm) })
-    if (r[0] == "err" && xaAcrPStartsWithP(r[1], "acr-cfg:") != nil) {
+    if (r[0] == "err" && (xaAcrPStartsWithP(r[1], "acr-cfg:")) != nil) {
         return true
     } else {
         fatalError("acr-pass-selftest FAILED (expected acr-cfg reject for " + label + "): " + formatSexp(r))
@@ -2446,11 +2447,11 @@ private func xaAcrStAuditCases() -> Any? {
     let aFns = xaAirModFuncs(nth(0, aR))
     let aRt = (xaAcrStScanMod(aFns, [:], [:])).0
     xaAcrStAssert(
-        !(xaSbHasP("rt_acr_exit_signal", hRt) != nil),
+        !((xaSbHasP("rt_acr_exit_signal", hRt)) != nil),
         "suffix-named function rewritten to a hook"
     )
     xaAcrStAssert(
-        !(xaSbHasP("rt_acr_epoll_wait_fd", hRt) != nil),
+        !((xaSbHasP("rt_acr_epoll_wait_fd", hRt)) != nil),
         "raw-i64 epoll name rewritten to a hook"
     )
     xaAcrStAssert(xaSbHasP("rt_acr_unlink", hRt), "missing rt_acr_unlink hook rewrite")
@@ -2654,19 +2655,19 @@ private func xaAcrStRewriteProgram() -> Any? {
         xaAcrStNoStockActorBclos(bcloNew),
         "stock actor rt_clo_* leaked into bclo-refs-new"
     )
-    xaAcrStAssert(!(xaSbHasP("rt_b_self", rtSeen) != nil), "rt_b_self not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_spawn", rtSeen) != nil), "rt_b_spawn not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_send", rtSeen) != nil), "rt_b_send not rewritten")
-    xaAcrStAssert(!(xaSbHasP("rt_b_recv", rtSeen) != nil), "rt_b_recv not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_self", rtSeen)) != nil), "rt_b_self not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_spawn", rtSeen)) != nil), "rt_b_spawn not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_send", rtSeen)) != nil), "rt_b_send not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_recv", rtSeen)) != nil), "rt_b_recv not rewritten")
     xaAcrStAssert(
-        !(xaSbHasP("rt_b_recv_timeout", rtSeen) != nil),
+        !((xaSbHasP("rt_b_recv_timeout", rtSeen)) != nil),
         "rt_b_recv_timeout not rewritten"
     )
     xaAcrStAssert(
-        !(xaSbHasP("rt_b_recv_mbox_raw", rtSeen) != nil),
+        !((xaSbHasP("rt_b_recv_mbox_raw", rtSeen)) != nil),
         "rt_b_recv_mbox_raw not rewritten"
     )
-    xaAcrStAssert(!(xaSbHasP("rt_b_monitor", rtSeen) != nil), "rt_b_monitor not rewritten")
+    xaAcrStAssert(!((xaSbHasP("rt_b_monitor", rtSeen)) != nil), "rt_b_monitor not rewritten")
     xaAcrStAssert(xaSbHasP("rt_acr_self", rtSeen), "missing rt_acr_self")
     xaAcrStAssert(xaSbHasP("rt_acr_spawn", rtSeen), "missing rt_acr_spawn")
     xaAcrStAssert(xaSbHasP("rt_acr_send", rtSeen), "missing rt_acr_send")
@@ -3007,7 +3008,7 @@ private func xaAcrStJrCycleIr(_ mid: Any?) -> Any? {
 private func xaAcrStExpectCfgMsg(_ label: Any?, _ ir: Any?, _ jm: Any?, _ needle: Any?) -> Any? {
     let r = xaTry({ xaAcrVerifyPostRaCfgOpts(label, ir, jm) })
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-cfg:") != nil &&
+        (xaAcrPStartsWithP(r[1], "acr-cfg:")) != nil &&
         stringFind(r[1], needle, 0) >= 0) {
         return true
     } else {
@@ -3404,7 +3405,7 @@ private func xaAcrStInlinePollCases() -> Any? {
 private func xaAcrStExpectCfgPfxMsg(_ label: Any?, _ ir: Any?, _ jm: Any?, _ pfx: Any?, _ needle: Any?) -> Any? {
     let r = xaTry({ xaAcrVerifyPostRaCfgNormPfx(label, ir, jm, nil, pfx) })
     if (r[0] == "err" &&
-        xaAcrPStartsWithP(r[1], "acr-cfg:") != nil &&
+        (xaAcrPStartsWithP(r[1], "acr-cfg:")) != nil &&
         stringFind(r[1], needle, 0) >= 0) {
         return true
     } else {
@@ -3522,13 +3523,16 @@ private func xaAcrStJtblPfxCases() -> Any? {
         xaSbGetVal("o16070c67_xjtbl_1", ext) == ["o16070c67_xjta_b_1"],
         "extract-jtbls-pfx dropped own prefixed table"
     )
-    xaAcrStAssert(!(xaSbHasP("xjtbl_2", ext) != nil), "extract-jtbls-pfx accepted unprefixed table")
     xaAcrStAssert(
-        !(xaSbHasP("o99999999_xjtbl_3", ext) != nil),
+        !((xaSbHasP("xjtbl_2", ext)) != nil),
+        "extract-jtbls-pfx accepted unprefixed table"
+    )
+    xaAcrStAssert(
+        !((xaSbHasP("o99999999_xjtbl_3", ext)) != nil),
         "extract-jtbls-pfx accepted foreign-unit table"
     )
     xaAcrStAssert(
-        !(xaSbHasP("o16070c67_3_xjtbl_4", ext) != nil),
+        !((xaSbHasP("o16070c67_3_xjtbl_4", ext)) != nil),
         "extract-jtbls-pfx accepted collision-prefix table"
     )
     xaAcrStAssert(

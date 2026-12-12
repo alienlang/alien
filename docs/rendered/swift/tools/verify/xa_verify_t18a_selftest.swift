@@ -119,7 +119,7 @@ private func xanStT18aAllBad(_ cases: Any?, _ n: Int64) -> Any? {
         let r = xanVerifySource(cases.0.0)
         if r.0 != nil {
             return (nil, "accepted: " + cases.0.0)
-        } else if !(xanStrContainsP(r.1, cases.0.1) != nil) {
+        } else if !((xanStrContainsP(r.1, cases.0.1)) != nil) {
             return (nil, "wrong reason (" + r.1 + ") for: " + cases.0.0)
         } else {
             return xanStT18aAllBad(cases.1, n + 1)

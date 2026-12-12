@@ -8,7 +8,7 @@ fun xaGtypEffSubP(eff1: Any?, eff2: Any?): Any? {
         eff2 == null -> {
             return true
         }
-        xaGtypEvarsHasEuvP(nth(2L, eff2)) != null -> {
+        (xaGtypEvarsHasEuvP(nth(2L, eff2))) != null -> {
             return true
         }
         eff1 == null -> {
@@ -16,7 +16,7 @@ fun xaGtypEffSubP(eff1: Any?, eff2: Any?): Any? {
         }
         else -> {
             return ((nth(1L, eff1) and nth(1L, eff2)) == nth(1L, eff1) &&
-                xaGtypEvarsSubsetP(nth(2L, eff1), nth(2L, eff2)) != null)
+                (xaGtypEvarsSubsetP(nth(2L, eff1), nth(2L, eff2))) != null)
         }
     }
 }
@@ -92,7 +92,7 @@ fun xaGtypEffClaimPolP(stk: Any?, subst: Any?, n: Any?): Any? {
                 return true
             }
             pairp(t0) == null -> {
-                if (stringp(t0) && xaGtypNomPolClaimP(t0, pos, subst) != null) {
+                if (stringp(t0) && (xaGtypNomPolClaimP(t0, pos, subst)) != null) {
                     return true
                 } else {
                     return xaGtypEffClaimPolP(rem, subst, n + 1L)
@@ -117,7 +117,7 @@ fun xaGtypEffClaimPolP(stk: Any?, subst: Any?, n: Any?): Any? {
                 }
             }
             (t0.first == "g" || t0.first == "m") -> {
-                if (xaGtypNomPolClaimP(t0, pos, subst) != null) {
+                if ((xaGtypNomPolClaimP(t0, pos, subst)) != null) {
                     return true
                 } else {
                     val lits = xaNthSafe(3L, t0)
@@ -136,7 +136,7 @@ fun xaGtypEffClaimPolP(stk: Any?, subst: Any?, n: Any?): Any? {
                 }
             }
             t0.first == "tp" -> {
-                if (if (pos != null) xaGtypTpMarkedP(nth(1L, t0), subst) else xaGtypTpNmarkedP(nth(1L, t0), subst) != null) {
+                if ((if (pos != null) xaGtypTpMarkedP(nth(1L, t0), subst) else xaGtypTpNmarkedP(nth(1L, t0), subst)) != null) {
                     return true
                 } else {
                     return xaGtypEffClaimPolP(rem, subst, n + 1L)
@@ -182,15 +182,15 @@ fun xaGtypEffClaimPolP(stk: Any?, subst: Any?, n: Any?): Any? {
 fun xaGtypEffCastBadP(t2: Any?, subst: Any?): Any? {
     return (t2 != null &&
         !(t2 == "__err__") &&
-        (xaGtypClaimBotP(listOf(t2), subst) != null || xaGtrecCastBadP(t2, subst) != null))
+        ((xaGtypClaimBotP(listOf(t2), subst)) != null || (xaGtrecCastBadP(t2, subst)) != null))
 }
 
 // True when a type in `ts` makes a definite effect claim (`xa-gtyp-eff-claim-p`) or holds a bottom slot `"__err__"` in
 // a POSITIVE position (bound unification variables followed): a bottom slot claims its values never exist, which no
 // unknown or wider value satisfies, so every guard keeping a claiming type against `any` must keep bottom out too.
 fun xaGtypClaimBotP(ts: Any?, subst: Any?): Any? {
-    return (xaGtypEffClaimP(ts, subst, 0L) != null ||
-        xaGtypBotPosLoop(xaGtypClaimPushPol(ts, true, null), subst, 0L, null) != null)
+    return ((xaGtypEffClaimP(ts, subst, 0L)) != null ||
+        (xaGtypBotPosLoop(xaGtypClaimPushPol(ts, true, null), subst, 0L, null)) != null)
 }
 
 // Worker of `xa-gtyp-claim-bot-p` over `(type . positive-p)` items (a function type's parameters flip polarity, the
@@ -292,7 +292,7 @@ fun xaGtypRigidMark(key: Any?, subst: Any?): Any? {
 fun xaGtypFlexBotKey(r: Any?, subst: Any?): Any? {
     if (pairp(r) && r.first == "uv" && pairp(r.second) && (subst[xaGtypUvKey(nth(1L, r))]) != null) {
         val key = xaGtypUvKey(nth(1L, xaGtypUvChainEnd(r, subst)))
-        if ((xaGtypRigidKeyP(key, subst)) == null && xaGtypHasBotP(subst[key], subst) != null) {
+        if ((xaGtypRigidKeyP(key, subst)) == null && (xaGtypHasBotP(subst[key], subst)) != null) {
             return key
         } else {
             return null
@@ -308,7 +308,7 @@ fun xaGtypEffEraseArgsBadP(name: Any?, mode: Any?, args: Any?, idx: Any?, subst:
         return null
     } else {
         val m = xaGtypInvModeAt(name, mode, idx, subst)
-        if ((m == "strict" || m == "contra") && xaGtypEffClaimEitherP(args.first, subst) != null) {
+        if ((m == "strict" || m == "contra") && (xaGtypEffClaimEitherP(args.first, subst)) != null) {
             return true
         } else {
             return xaGtypEffEraseArgsBadP(name, mode, args.second, idx + 1L, subst)
@@ -320,11 +320,11 @@ fun xaGtypEffEraseArgsBadP(name: Any?, mode: Any?, args: Any?, idx: Any?, subst:
 // invariant or contravariant definite effect claim, or a negative effect obligation its readers would see as `any`
 // (`xa-gtyp-erase-neg-p`, `(list pure-g)` as `list`, `(vec pure-g 1)` as `vec`).
 fun xaGtypEffEraseBadP(t1: Any?, subst: Any?): Any? {
-    return ((xaGtypVnP(t1) != null && xaGtypEffClaimNegP(nth(2L, t1), subst) != null) ||
+    return ((xaGtypVnP(t1) != null && (xaGtypEffClaimNegP(nth(2L, t1), subst)) != null) ||
         (pairp(t1) &&
             (t1.first == "g" || t1.first == "m") &&
-            (xaGtypEffEraseArgsBadP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst) != null ||
-                xaGtypEraseNegP(t1, subst) != null)))
+            ((xaGtypEffEraseArgsBadP(nth(1L, t1), xaGtypInvMode(nth(1L, t1)), nth(2L, t1), 0L, subst)) != null ||
+                (xaGtypEraseNegP(t1, subst)) != null)))
 }
 
 // Binds every unbound unification variable inside expected type `t2` to `any` when an unknown actual meets it,
@@ -397,13 +397,13 @@ fun xaGtypClaimNomName(t0: Any?): Any? {
         stringp(t0) -> {
             val n = t0.size
             when {
-                (n > 7L && stringEqAt(t0, 0L, "struct:") != null) -> {
+                (n > 7L && (stringEqAt(t0, 0L, "struct:")) != null) -> {
                     return sub(t0, 7L, n)
                 }
-                (n > 5L && stringEqAt(t0, 0L, "data:") != null) -> {
+                (n > 5L && (stringEqAt(t0, 0L, "data:")) != null) -> {
                     return sub(t0, 5L, n)
                 }
-                (n > 4L && stringEqAt(t0, 0L, "adt:") != null) -> {
+                (n > 4L && (stringEqAt(t0, 0L, "adt:")) != null) -> {
                     return sub(t0, 4L, n)
                 }
                 xaNtCodeP(t0) != null -> {
@@ -461,7 +461,7 @@ fun xaGtypNomTblClaimP(t0: Any?, key: Any?, subst: Any?): Any? {
 fun xaGtypTpMarkedP(nm: Any?, subst: Any?): Any? {
     val ms = if (subst == null) null else subst[" ?efftp"]
     val root = xaGtypTpRootName(nm)
-    return (ms != null && !(root == "") && xaSbHasP(root, ms) != null)
+    return (ms != null && !(root == "") && (xaSbHasP(root, ms)) != null)
 }
 
 // True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked as owing a negative effect
@@ -469,7 +469,7 @@ fun xaGtypTpMarkedP(nm: Any?, subst: Any?): Any? {
 fun xaGtypTpNmarkedP(nm: Any?, subst: Any?): Any? {
     val ms = if (subst == null) null else subst[" ?effntp"]
     val root = xaGtypTpRootName(nm)
-    return (ms != null && !(root == "") && xaSbHasP(root, ms) != null)
+    return (ms != null && !(root == "") && (xaSbHasP(root, ms)) != null)
 }
 
 // Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
@@ -527,13 +527,13 @@ fun xaGtypTvarDecls(keys: Any?, st0: Any?, decls: Any?, tbl: Any?): Any? {
         return Pair(decls, tbl)
     } else {
         val k = keys.first
-        if (stringp(k) && k.size > 10L && stringEqAt(k, 0L, " ?typmeta:") != null) {
+        if (stringp(k) && k.size > 10L && (stringEqAt(k, 0L, " ?typmeta:")) != null) {
             val tm = st0[k]
             val ntp = nth(0L, tm)
             if (numberp(ntp) && ntp > 0L) {
                 val nm = sub(k, 10L, k.size)
                 val tps = nth(1L, tm)
-                val raws = if (xaNthSafe(3L, tm) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
+                val raws = if ((xaNthSafe(3L, tm)) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
                 return xaGtypTvarDecls(
                     keys.second,
                     st0,
@@ -652,19 +652,19 @@ fun xaGtypTvarWalk(stk: Any?, tps: Any?, tbl: Any?, vmap: Any?, n: Any?): Any? {
                             val r3 = if (xaProperListP(fps) != null) xaGtypTvarPushPol(fps, xaGtypVarCompose(pol, "contra"), r2) else r2
                             return xaGtypTvarWalk(r3, tps, tbl, vmap, n + 1L)
                         }
-                        xaStrIn(hs, "pid", "!vec", "!map") != null -> {
+                        (xaStrIn(hs, "pid", "!vec", "!map")) != null -> {
                             return xaGtypTvarWalk(xaGtypTvarPushPol(args, "inv", rem), tps, tbl, vmap, n + 1L)
                         }
-                        xaStrIn(hs, "pair", "tuple", "future") != null -> {
+                        (xaStrIn(hs, "pair", "tuple", "future")) != null -> {
                             return xaGtypTvarWalk(xaGtypTvarPushPol(args, "invt", rem), tps, tbl, vmap, n + 1L)
                         }
                         hs == "map" -> {
                             return xaGtypTvarWalk(xaGtypTvarPushMap(args, pol, rem), tps, tbl, vmap, n + 1L)
                         }
-                        xaStrIn(hs, "vec", "list", "pvec", "?", "or", "values") != null -> {
+                        (xaStrIn(hs, "vec", "list", "pvec", "?", "or", "values")) != null -> {
                             return xaGtypTvarWalk(xaGtypTvarPushPol(args, pol, rem), tps, tbl, vmap, n + 1L)
                         }
-                        xaStrIn(hs, "record", "!record") != null -> {
+                        (xaStrIn(hs, "record", "!record")) != null -> {
                             return xaGtypTvarWalk(
                                 xaGtypTvarPushPol(xaRecRawFieldTypes(x), if (hs == "record") pol else "inv", rem),
                                 tps,
@@ -776,7 +776,7 @@ fun xaGtypWithClaimNoms(keys: Any?, st0: Any?): Any? {
 fun xaGtypClaimNoms(keys: Any?, st0: Any?): Any? {
     val decls = xaGtypClaimDecls(keys, st0, null)
     val tvtbl = xaSbGetVal(" ?tvar", st0)
-    val rtbl = if (xaSbHasP(" ?nt", st0) != null) xaNtRefinedClaims(keys, st0, null) else null
+    val rtbl = if ((xaSbHasP(" ?nt", st0)) != null) xaNtRefinedClaims(keys, st0, null) else null
     if (decls == null) {
         return Pair(rtbl, null)
     } else {
@@ -791,9 +791,9 @@ fun xaGtypClaimDecls(keys: Any?, st0: Any?, acc: Any?): Any? {
         return acc
     } else {
         val k = keys.first
-        if (stringp(k) && k.size > 10L && stringEqAt(k, 0L, " ?typmeta:") != null) {
+        if (stringp(k) && k.size > 10L && (stringEqAt(k, 0L, " ?typmeta:")) != null) {
             val tm = st0[k]
-            val raws = if (xaNthSafe(3L, tm) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
+            val raws = if ((xaNthSafe(3L, tm)) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
             val fts = xaGtypRawList(raws, xaGtypClaimTmap(nth(1L, tm), null), st0, null)
             return xaGtypClaimDecls(
                 keys.second,
@@ -831,7 +831,7 @@ fun xaGtypClaimTmap(tps: Any?, acc: Any?): Any? {
 // per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
 fun xaGtypClaimFix(decls: Any?, ptbl: Any?, ntbl: Any?, tvtbl: Any?): Any? {
     val r = xaGtypClaimPass(decls, ptbl, ntbl, tvtbl, null, null)
-    if (nth(0L, r) != null) {
+    if ((nth(0L, r)) != null) {
         return xaGtypClaimFix(nth(3L, r), nth(1L, r), nth(2L, r), tvtbl)
     } else {
         return Pair(ptbl, ntbl)
@@ -852,8 +852,8 @@ fun xaGtypClaimPass(decls: Any?, ptbl: Any?, ntbl: Any?, tvtbl: Any?, moved: Any
         )
         val p0 = (xaSbGetVal(nm, ptbl)) != null
         val n0 = (xaSbGetVal(nm, ntbl)) != null
-        val p1 = (p0 != null || xaGtypEffClaimP(d.second, s0, 0L) != null)
-        val n1 = (n0 != null || xaGtypEffClaimPolP(xaGtypClaimPushPol(d.second, null, null), s0, 0L) != null)
+        val p1 = (p0 != null || (xaGtypEffClaimP(d.second, s0, 0L)) != null)
+        val n1 = (n0 != null || (xaGtypEffClaimPolP(xaGtypClaimPushPol(d.second, null, null), s0, 0L)) != null)
         val moved1 = (moved != null || (p1 != null && !(p0 != null)) || (n1 != null && !(n0 != null)))
         return xaGtypClaimPass(
             decls.second,
@@ -875,7 +875,7 @@ fun xaGtypEffTpBound(tps: Any?, tmap: Any?, subst: Any?, acc: Any?, neg: Any?): 
         val hit = xaAvlGet(tps.first, tmap)
         val hot = (hit != null &&
             hit.second != null &&
-            if (neg != null) xaGtypEffClaimNegP(hit.second, subst) else xaGtypEffClaimP(listOf(hit.second), subst, 0L) != null)
+            (if (neg != null) xaGtypEffClaimNegP(hit.second, subst) else xaGtypEffClaimP(listOf(hit.second), subst, 0L)) != null)
         return xaGtypEffTpBound(tps.second, tmap, subst, if (hot != null) Pair(tps.first, acc) else acc, neg)
     }
 }
@@ -892,12 +892,12 @@ fun xaGtypTpOutFilter(tps: Any?, ghit: Any?, grhit: Any?, acc: Any?): Any? {
             return reverse(acc)
         }
         (ghit == null ||
-            xaGtypRawTpOutP(
+            (xaGtypRawTpOutP(
                 tps.first,
                 Pair(Pair(ghit.second, "pos"), xaGtypRawPolPush(ghit.first, "neg", null)),
                 0L
-            ) != null ||
-            (ghit.second == null && xaGtypInfRetTpOutP(tps.first, grhit) != null)) -> {
+            )) != null ||
+            (ghit.second == null && (xaGtypInfRetTpOutP(tps.first, grhit)) != null)) -> {
             return xaGtypTpOutFilter(tps.second, ghit, grhit, Pair(tps.first, acc))
         }
         else -> {
@@ -913,7 +913,7 @@ fun xaGtypTpOutFilter(tps: Any?, ghit: Any?, grhit: Any?, acc: Any?): Any? {
 fun xaGtypInfRetTpOutP(nm: Any?, grhit: Any?): Any? {
     return (grhit == null ||
         xaGtypWidenedP(grhit) != null ||
-        xaGtypResTpOutP(nm, listOf(Pair(grhit, "pos")), 0L) != null)
+        (xaGtypResTpOutP(nm, listOf(Pair(grhit, "pos")), 0L)) != null)
 }
 
 // `xa-gtyp-raw-tp-out-p` over resolved type terms: true when the rigid parameter `("tp" nm)` occurs at a positive or
@@ -945,7 +945,7 @@ fun xaGtypResTpOutP(nm: Any?, stk: Any?, n: Any?): Any? {
                         return xaGtypResTpOutP(nm, rem, n + 1L)
                     }
                 }
-                xaStrIn(x.first, "uv", "eff") != null -> {
+                (xaStrIn(x.first, "uv", "eff")) != null -> {
                     return xaGtypResTpOutP(nm, rem, n + 1L)
                 }
                 x.first == "fn" -> {
@@ -957,7 +957,7 @@ fun xaGtypResTpOutP(nm: Any?, stk: Any?, n: Any?): Any? {
                 }
                 (x.first == "g" || x.first == "m") -> {
                     val lits = xaNthSafe(3L, x)
-                    val p1 = if (xaStrIn(nth(1L, x), "list", "vec", "pvec", "pair", "tuple", "map", "future") != null) pol else "both"
+                    val p1 = if ((xaStrIn(nth(1L, x), "list", "vec", "pvec", "pair", "tuple", "map", "future")) != null) pol else "both"
                     return xaGtypResTpOutP(
                         nm,
                         xaGtypRawPolPush(nth(2L, x), p1, if (pairp(lits)) xaGtypRawPolPush(lits, p1, rem) else rem),
@@ -1047,7 +1047,7 @@ fun xaGtypRawTpOutP(nm: Any?, stk: Any?, n: Any?): Any? {
                     )
                 }
                 (symbolp(x.first) &&
-                    xaStrIn(
+                    (xaStrIn(
                         stringDowncase(x.first.toString()),
                         "list",
                         "vec",
@@ -1059,7 +1059,7 @@ fun xaGtypRawTpOutP(nm: Any?, stk: Any?, n: Any?): Any? {
                         "values",
                         "map",
                         "future"
-                    ) != null) -> {
+                    )) != null) -> {
                     return xaGtypRawTpOutP(nm, xaGtypRawPolPush(x.second, pol, rem), n + 1L)
                 }
                 else -> {
@@ -1209,7 +1209,7 @@ fun xaGtypEffTpRecheckIf(hn: Any?, frec: Any?, ghit: Any?, bound0: Any?, neg: An
     } else {
         val bound = xaGtypLrPlainList(bound0, null)
         val prev = xaSbGetVal((if (neg != null) " ?effntp-active:" else " ?efftp-active:") + hn, state[3])
-        if (xaGtypStrListInAvlP(bound, prev) != null) {
+        if ((xaGtypStrListInAvlP(bound, prev)) != null) {
             return dyn
         } else {
             val w = xaGtypEffTpRecheck(hn, frec, ghit, xaStrListToAvl(bound, prev), neg, state, dyn.second)
@@ -1274,7 +1274,7 @@ fun xaGtypEffRefsGe(refs: Any?, bgid: Any?, subst: Any?, acc: Any?): Any? {
             refs.second,
             bgid,
             subst,
-            if (xaGtypHasUvGeDeepP(xaGtypTmapVals(nth(1L, r), nth(2L, r), null), bgid, subst, 0L) != null) Pair(r, acc) else acc
+            if ((xaGtypHasUvGeDeepP(xaGtypTmapVals(nth(1L, r), nth(2L, r), null), bgid, subst, 0L)) != null) Pair(r, acc) else acc
         )
     }
 }
@@ -1785,7 +1785,7 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
         val t2 = xaGtypDeref(pr.second, subst)
         when {
             t1 == "xa-gtyp-inv-recheck" -> {
-                if (xaGtypInvArgsClaimOkP(nth(0L, t2), nth(1L, t2), nth(2L, t2), nth(3L, t2), subst) != null) {
+                if ((xaGtypInvArgsClaimOkP(nth(0L, t2), nth(1L, t2), nth(2L, t2), nth(3L, t2), subst)) != null) {
                     return xaGtypUnifyLoopN(rem, subst, n)
                 } else {
                     return Pair(null, subst)
@@ -1795,7 +1795,7 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
                 val key = xaGtypUvKey(nth(1L, t2))
                 val nb = xaGtypResolveEval(xaGtypBotNarrow(nth(2L, t2), nth(3L, t2), subst), subst, null)
                 val s1 = xaAvlPut(key, nb, subst)
-                return xaGtypUnifyLoopN(rem, if (xaGtypHasBotP(nb, s1) != null) xaGtypRigidMark(key, s1) else s1, n)
+                return xaGtypUnifyLoopN(rem, if ((xaGtypHasBotP(nb, s1)) != null) xaGtypRigidMark(key, s1) else s1, n)
             }
             (!(t1 == "__err__") &&
                 !(pairp(t1) && t1.first == "uv") &&
@@ -1807,11 +1807,11 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
             }
             (pairp(pr.second) &&
                 pr.second.first == "uv" &&
-                xaGtypRigidRawP(pr.second, subst) != null &&
-                xaGtypBotSinkBadP(t1, t2, subst) != null) -> {
+                (xaGtypRigidRawP(pr.second, subst)) != null &&
+                (xaGtypBotSinkBadP(t1, t2, subst)) != null) -> {
                 return Pair(null, subst)
             }
-            xaGtypBotRebindP(pr.first, t2, t1, subst) != null -> {
+            (xaGtypBotRebindP(pr.first, t2, t1, subst)) != null -> {
                 return xaGtypUnifyLoopN(Pair(Pair(t1, t2), xaGtypBotRebindPush(pr, t1, t2, subst, rem)), subst, n)
             }
             t1 == "xa-gtyp-eff-cov" -> {
@@ -1820,23 +1820,23 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
             (t1 == null &&
                 t2 != null &&
                 !(pairp(t2) && t2.first == "eff") &&
-                xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(pr.second, subst)) != null) -> {
+                (xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(pr.second, subst))) != null) -> {
                 return Pair(null, subst)
             }
             (t2 == null && pairp(t1) && t1.first == "eff" && (xaGtypEvarsHasEuvP(nth(2L, t1))) == null) -> {
                 return Pair(null, subst)
             }
-            (t2 == null && xaGtypEffClaimNegP(t1, subst) != null) -> {
+            (t2 == null && (xaGtypEffClaimNegP(t1, subst)) != null) -> {
                 return Pair(null, subst)
             }
-            (t1 == null && xaGtrecTopRecP(t2, subst) != null) -> {
+            (t1 == null && (xaGtrecTopRecP(t2, subst)) != null) -> {
                 return Pair(null, subst)
             }
             (t1 == null &&
                 pairp(t2) &&
                 t2.first == "uv" &&
-                (xaGtypJaP(xaGtypDerefRaw(pr.first, subst)) != null ||
-                    xaGtypEaP(xaGtypDerefRaw(pr.first, subst)) != null)) -> {
+                ((xaGtypJaP(xaGtypDerefRaw(pr.first, subst))) != null ||
+                    (xaGtypEaP(xaGtypDerefRaw(pr.first, subst))) != null)) -> {
                 return xaGtypUnifyLoopN(
                     rem,
                     xaAvlPut(xaGtypUvKey(nth(1L, t2)), xaGtypDerefRaw(pr.first, subst), subst),
@@ -1881,7 +1881,7 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
                 return xaGtypUnifyOrT2(t1, t2, rem, subst, n)
             }
             (pairp(t1) && t1.first == "eff" && pairp(t2) && t2.first == "eff") -> {
-                if (xaGtypEffSubP(t1, t2) != null && xaGtypEffSubP(t2, t1) != null) {
+                if ((xaGtypEffSubP(t1, t2)) != null && (xaGtypEffSubP(t2, t1)) != null) {
                     return xaGtypUnifyLoopN(rem, subst, n)
                 } else {
                     return Pair(null, subst)
@@ -1918,7 +1918,7 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
                 return xaGtypUnifyHH(t1, t2, rem, subst, n)
             }
             (pairp(t1) && t1.first == "h" && stringp(t2)) -> {
-                if (xaGtypHetCompatStrP(t1, t2) != null && (xaGtypEffClaimNegP(t1, subst)) == null) {
+                if ((xaGtypHetCompatStrP(t1, t2)) != null && (xaGtypEffClaimNegP(t1, subst)) == null) {
                     return xaGtypUnifyLoopN(rem, subst, n)
                 } else {
                     return Pair(null, subst)
@@ -1934,14 +1934,14 @@ fun xaGtypUnifyLoopN(stk: Any?, subst: Any?, n0: Any?): Any? {
                 return xaGtypUnifyGH(t1, t2, rem, subst, n)
             }
             (pairp(t1) && (t1.first == "g" || t1.first == "m") && stringp(t2)) -> {
-                if (xaGtypGradualCompatP(t1, t2) != null && (xaGtypEraseNegP(t1, subst)) == null) {
+                if ((xaGtypGradualCompatP(t1, t2)) != null && (xaGtypEraseNegP(t1, subst)) == null) {
                     return xaGtypUnifyLoopN(rem, subst, n)
                 } else {
                     return Pair(null, subst)
                 }
             }
             (stringp(t1) && pairp(t2) && (t2.first == "g" || t2.first == "m")) -> {
-                if (xaGtypGradualCompatP(t2, t1) != null && (xaGtypEffCastBadP(t2, subst)) == null) {
+                if ((xaGtypGradualCompatP(t2, t1)) != null && (xaGtypEffCastBadP(t2, subst)) == null) {
                     return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
                 } else {
                     return Pair(null, subst)
@@ -1986,14 +1986,14 @@ private fun xaGtypUnifyUvT1(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?)
         t2 == "__het__" -> {
             return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1L, t1)), null, subst), n)
         }
-        xaGtypOccursP(nth(1L, t1), listOf(t2), subst) != null -> {
+        (xaGtypOccursP(nth(1L, t1), listOf(t2), subst)) != null -> {
             return Pair(null, subst)
         }
         else -> {
             val s1 = xaAvlPut(xaGtypUvKey(nth(1L, t1)), xaGtypStripVecTp(t2), subst)
             return xaGtypUnifyLoopN(
                 rem,
-                if (xaGtypHasBotP(t2, subst) != null) xaGtypRigidMark(xaGtypUvKey(nth(1L, t1)), s1) else s1,
+                if ((xaGtypHasBotP(t2, subst)) != null) xaGtypRigidMark(xaGtypUvKey(nth(1L, t1)), s1) else s1,
                 n
             )
         }
@@ -2006,7 +2006,7 @@ private fun xaGtypUnifyUvT2(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?)
         t1 == "__het__" -> {
             return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1L, t2)), null, subst), n)
         }
-        xaGtypOccursP(nth(1L, t2), listOf(t1), subst) != null -> {
+        (xaGtypOccursP(nth(1L, t2), listOf(t1), subst)) != null -> {
             return Pair(null, subst)
         }
         else -> {
@@ -2039,7 +2039,7 @@ private fun xaGtypUnifyNilT1(t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
             return xaGtypUnifyLoopN(Pair(Pair("nil", nth(1L, t2)), Pair(Pair("nil", nth(2L, t2)), rem)), subst, n)
         }
         xaGtypOrP(t2) != null -> {
-            if (xaGtypOrNilOkP(nth(1L, t2)) != null) {
+            if ((xaGtypOrNilOkP(nth(1L, t2))) != null) {
                 return xaGtypUnifyLoopN(rem, subst, n)
             } else {
                 return Pair(null, subst)
@@ -2088,16 +2088,16 @@ private fun xaGtypUnifyStrs(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?)
         t1 == t2 -> {
             return xaGtypUnifyLoopN(rem, subst, n)
         }
-        xaGtypNumWidenOkP(t1, t2) != null -> {
+        (xaGtypNumWidenOkP(t1, t2)) != null -> {
             return xaGtypUnifyLoopN(rem, subst, n)
         }
-        xaSymWidenOkP(t1, t2) != null -> {
+        (xaSymWidenOkP(t1, t2)) != null -> {
             return xaGtypUnifyLoopN(rem, subst, n)
         }
-        (t1 == "vec" && xaTypIsStructP(t2) != null && xaGtypNomClaimP(t2, subst) != null) -> {
+        (t1 == "vec" && xaTypIsStructP(t2) != null && (xaGtypNomClaimP(t2, subst)) != null) -> {
             return Pair(null, subst)
         }
-        (t2 == "vec" && xaTypIsStructP(t1) != null && xaGtypNomNegclaimP(t1, subst) != null) -> {
+        (t2 == "vec" && xaTypIsStructP(t1) != null && (xaGtypNomNegclaimP(t1, subst)) != null) -> {
             return Pair(null, subst)
         }
         ((xaTypIsStructP(t1) != null && t2 == "vec") ||
@@ -2167,15 +2167,15 @@ private fun xaGtypUnifyHG(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): 
                 return Pair(null, subst)
             }
         }
-        xaGtypHetOrElemP(t1, t2, subst) != null -> {
+        (xaGtypHetOrElemP(t1, t2, subst)) != null -> {
             return xaGtypUnifyLoopN(xaGtypPushAllToOne(nth(2L, t1), (nth(2L, t2)).first, rem), subst, n)
         }
-        xaGtypHetCompatGP(t1, t2, subst) != null -> {
+        (xaGtypHetCompatGP(t1, t2, subst)) != null -> {
             when {
                 pairp(xaNthSafe(3L, t2)) -> {
                     return xaGtypUnifyLitSlots(xaNthSafe(2L, t1), nth(3L, t2), t2, rem, subst, n)
                 }
-                xaGtypEffClaimNegP(t1, subst) != null -> {
+                (xaGtypEffClaimNegP(t1, subst)) != null -> {
                     return Pair(null, subst)
                 }
                 else -> {
@@ -2209,14 +2209,14 @@ private fun xaGtypUnifyGH(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): 
 private fun xaGtypUnifyFn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
     when {
         (pairp(t1) && t1.first == "fn" && t2 == "fn") -> {
-            if (xaGtypEffClaimNegP(t1, subst) != null) {
+            if ((xaGtypEffClaimNegP(t1, subst)) != null) {
                 return Pair(null, subst)
             } else {
                 return xaGtypUnifyLoopN(rem, subst, n)
             }
         }
         (t1 == "fn" && pairp(t2) && t2.first == "fn") -> {
-            if (xaGtypEffCastBadP(t2, subst) != null) {
+            if ((xaGtypEffCastBadP(t2, subst)) != null) {
                 return Pair(null, subst)
             } else {
                 return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnkDeep(t2, subst), n)
@@ -2224,7 +2224,7 @@ private fun xaGtypUnifyFn(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): 
         }
         (pairp(t1) && t1.first == "fn" && pairp(t2) && t2.first == "fn") -> {
             if (xaListLen(nth(1L, t1)) == xaListLen(nth(1L, t2)) &&
-                xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2)) != null &&
+                (xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2))) != null &&
                 (xaGtypBotSinksBadP(nth(1L, t2), nth(1L, t1), subst)) == null) {
                 return xaGtypUnifyLoopN(
                     Pair(Pair(nth(2L, t1), nth(2L, t2)), xaGtypPushPairs(nth(1L, t2), nth(1L, t1), rem)),
@@ -2247,7 +2247,7 @@ private fun xaGtypUnifyGmGm(t1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?)
     when {
         (nth(1L, t1) == nth(1L, t2) && xaListLen(nth(2L, t1)) == xaListLen(nth(2L, t2))) -> {
             val mode = xaGtypInvMode(nth(1L, t1))
-            if (xaGtypInvArgsClaimOkP(nth(1L, t1), mode, nth(2L, t1), nth(2L, t2), subst) != null) {
+            if ((xaGtypInvArgsClaimOkP(nth(1L, t1), mode, nth(2L, t1), nth(2L, t2), subst)) != null) {
                 if (pairp(xaNthSafe(3L, t2))) {
                     return xaGtypUnifyLitSlots(
                         xaNthSafe(3L, t1),
@@ -2328,7 +2328,7 @@ fun xaGtypUnifyEffCov(t2: Any?, rem: Any?, subst: Any?, n: Any?): Any? {
     val ea = xaGtypDeref(t2.first, subst)
     val eb = xaGtypDeref(t2.second, subst)
     if (pairp(ea) && ea.first == "eff" && pairp(eb) && eb.first == "eff") {
-        if (xaGtypEffSubP(ea, eb) != null) {
+        if ((xaGtypEffSubP(ea, eb)) != null) {
             return xaGtypUnifyLoopN(rem, subst, n)
         } else {
             return Pair(null, subst)
@@ -2350,7 +2350,7 @@ fun xaGtypUnifyHetSlots(ls1: Any?, t2: Any?, rem: Any?, subst: Any?, n: Any?): A
         pairp(ls1) -> {
             return Pair(null, subst)
         }
-        xaGtypEffCastBadP(t2, subst) != null -> {
+        (xaGtypEffCastBadP(t2, subst)) != null -> {
             return Pair(null, subst)
         }
         else -> {
@@ -2370,7 +2370,7 @@ fun xaGtypUnifyLitSlots(ls1: Any?, ls2: Any?, t2: Any?, rem: Any?, subst: Any?, 
         pairp(ls1) -> {
             return Pair(null, subst)
         }
-        xaGtypClaimBotP(ls2, subst) != null -> {
+        (xaGtypClaimBotP(ls2, subst)) != null -> {
             return Pair(null, subst)
         }
         else -> {
@@ -2382,7 +2382,7 @@ fun xaGtypUnifyLitSlots(ls1: Any?, ls2: Any?, t2: Any?, rem: Any?, subst: Any?, 
 // True when the raw term `r` is a bound unification variable whose chain end is rigid (`xa-gtyp-rigid-key-p`).
 fun xaGtypRigidRawP(r: Any?, subst: Any?): Any? {
     return ((subst[xaGtypUvKey(nth(1L, r))]) != null &&
-        xaGtypRigidKeyP(xaGtypUvKey(nth(1L, xaGtypUvChainEnd(r, subst))), subst) != null)
+        (xaGtypRigidKeyP(xaGtypUvKey(nth(1L, xaGtypUvChainEnd(r, subst))), subst)) != null)
 }
 
 // True when a value of type `a` flowing into a receiver of type `e` would put a value into one of `e`'s bottom slots:
@@ -2391,7 +2391,7 @@ fun xaGtypRigidRawP(r: Any?, subst: Any?): Any? {
 // function's parameter, a rigid binding): its body or users assumed the slot empty, so the value must be refused.
 // Never inside a bottom-flag probe (`" ?probe"`, `xa-gtyp-probe-body`), whose parameters are bottom by construction.
 fun xaGtypBotSinkBadP(a: Any?, e: Any?, subst: Any?): Any? {
-    return ((subst[" ?probe"]) == null && xaGtypBotSinkLoop(listOf(Pair(a, e)), subst, 0L, null) != null)
+    return ((subst[" ?probe"]) == null && (xaGtypBotSinkLoop(listOf(Pair(a, e)), subst, 0L, null)) != null)
 }
 
 // True when some argument type of `as` would put a value into a bottom slot of the matching receiver type in `es`.
@@ -2400,7 +2400,7 @@ fun xaGtypBotSinksBadP(`as`: Any?, es: Any?, subst: Any?): Any? {
         (pairp(`as`) == null || pairp(es) == null) -> {
             return null
         }
-        xaGtypBotSinkBadP(`as`.first, es.first, subst) != null -> {
+        (xaGtypBotSinkBadP(`as`.first, es.first, subst)) != null -> {
             return true
         }
         else -> {
@@ -2439,7 +2439,7 @@ fun xaGtypBotSinkLoop(stk: Any?, subst: Any?, n: Any?, seen: Any?): Any? {
             }
             (pairp(e) &&
                 (a == null || (stringp(a) && !(a == "nil") && !(a == "__err__"))) &&
-                xaGtypBotPosLoop(listOf(Pair(e, true)), subst, 1L, null) != null) -> {
+                (xaGtypBotPosLoop(listOf(Pair(e, true)), subst, 1L, null)) != null) -> {
                 return true
             }
             (pairp(a) == null || pairp(e) == null) -> {
@@ -2499,7 +2499,7 @@ fun xaGtypBotSinkLoop(stk: Any?, subst: Any?, n: Any?, seen: Any?): Any? {
 // `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
 // step count `n` bounds the search.
 fun xaGtypUnifyOrSome(t1: Any?, ms: Any?, subst: Any?, n: Any?): Any? {
-    if (subst != null && (subst[" ?vltx"]) != null && xaVluOrHasVnP(ms, subst) != null) {
+    if (subst != null && (subst[" ?vltx"]) != null && (xaVluOrHasVnP(ms, subst)) != null) {
         return xaVluOrSome(t1, ms, subst, n)
     } else {
         return xaGtypUnifyOrSomePlain(t1, ms, subst, n)
@@ -2557,7 +2557,7 @@ fun xaGtypOrSubsetP(`as`: Any?, bs: Any?): Any? {
         `as` == null -> {
             return true
         }
-        xaGtypOrMemberP(`as`.first, bs) != null -> {
+        (xaGtypOrMemberP(`as`.first, bs)) != null -> {
             return xaGtypOrSubsetP(`as`.second, bs)
         }
         else -> {
@@ -2568,7 +2568,7 @@ fun xaGtypOrSubsetP(`as`: Any?, bs: Any?): Any? {
 
 // Set equality of two closed-union member lists.
 fun xaGtypOrSetEqP(`as`: Any?, bs: Any?): Any? {
-    return (xaListLen(`as`) == xaListLen(bs) && xaGtypOrSubsetP(`as`, bs) != null)
+    return (xaListLen(`as`) == xaListLen(bs) && (xaGtypOrSubsetP(`as`, bs)) != null)
 }
 
 // Tests for an unbound unification variable left by `xa-gtyp-deref`: inference may still bind it to any
@@ -2628,12 +2628,12 @@ fun xaGtypSubstStrictP(subst: Any?): Any? {
 // function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
 fun xaGtypEffOpaqueAtomOkP(s: Any?): Any? {
     return (xaSymLitP(s) != null ||
-        xaStrIn(
+        (xaStrIn(
             s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice",
             "strbuf", "ext-bytes", "pid"
-        ) != null ||
-        xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") != null ||
-        xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__") != null)
+        )) != null ||
+        (xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != null ||
+        (xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")) != null)
 }
 
 // Builtin generic container constructors whose type arguments alone determine effect opacity.
@@ -2671,7 +2671,7 @@ fun xaGtypEffOpaqueTmap(tps: Any?, acc: Any?): Any? {
 // already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
 // effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
 fun xaGtypEffOpaqueNomExpand(nm: Any?, targs: Any?, hasArgs: Any?, rem: Any?, st0: Any?, seen: Any?): Any? {
-    if (xaSbHasP(nm, seen) != null) {
+    if ((xaSbHasP(nm, seen)) != null) {
         return Pair(null, Pair(rem, seen))
     } else {
         val tm = if (st0 == null) null else xaSbGetVal(" ?typmeta:" + nm, st0)
@@ -2682,7 +2682,7 @@ fun xaGtypEffOpaqueNomExpand(nm: Any?, targs: Any?, hasArgs: Any?, rem: Any?, st
             (hasArgs == null && nth(0L, tm) > 0L) -> {
                 return Pair(true, null)
             }
-            xaGtypTparamsHasEffP(nth(1L, tm)) != null -> {
+            (xaGtypTparamsHasEffP(nth(1L, tm))) != null -> {
                 return Pair(true, null)
             }
             (hasArgs != null && xaListLen(targs) < nth(0L, tm)) -> {
@@ -2690,7 +2690,7 @@ fun xaGtypEffOpaqueNomExpand(nm: Any?, targs: Any?, hasArgs: Any?, rem: Any?, st
             }
             else -> {
                 val tmap = if (hasArgs != null) xaGtypEffOpaqueTmap(nth(1L, tm), null) else null
-                val rawts = if (nth(3L, tm) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
+                val rawts = if ((nth(3L, tm)) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
                 val ftys = xaGtypRawList(rawts, tmap, st0, null)
                 val seen1 = xaSbPut(nm, true, seen)
                 return Pair(null, Pair(xaRevPrepend(ftys, rem), seen1))
@@ -2739,7 +2739,7 @@ fun xaGtypEffOpaqueP(stk: Any?, subst: Any?, st0: Any?, seen: Any?, n: Any?): An
             pairp(t0) == null -> {
                 return true
             }
-            xaStrIn(t0.first, "eff", "tp", "uv", "fn", "poly") != null -> {
+            (xaStrIn(t0.first, "eff", "tp", "uv", "fn", "poly")) != null -> {
                 return true
             }
             (t0.first == "g" || t0.first == "m") -> {
@@ -2815,10 +2815,10 @@ fun xaGtypInvArgOkP(a: Any?, b: Any?, subst: Any?): Any? {
         (xaGtypOpenUvP(da) != null || xaGtypOpenUvP(db) != null) -> {
             return true
         }
-        xaGtypGradualUnionOkP(da, db, subst) != null -> {
+        (xaGtypGradualUnionOkP(da, db, subst)) != null -> {
             return true
         }
-        xaSymUnionWidenOkP(da, db) != null -> {
+        (xaSymUnionWidenOkP(da, db)) != null -> {
             return true
         }
         (xaGtypOrP(da) != null && xaGtypOrP(db) != null) -> {
@@ -2844,13 +2844,13 @@ fun xaGtypCovArgOkP(a: Any?, b: Any?, subst: Any?): Any? {
     val da = xaGtypDeref(a, subst)
     val db = xaGtypDeref(b, subst)
     when {
-        xaGtypGradualUnionOkP(da, db, subst) != null -> {
+        (xaGtypGradualUnionOkP(da, db, subst)) != null -> {
             return true
         }
         (pairp(db) && db.first == "?") -> {
             return xaGtypCovArgOkP(da, nth(1L, db), subst)
         }
-        xaSymUnionWidenOkP(da, db) != null -> {
+        (xaSymUnionWidenOkP(da, db)) != null -> {
             return true
         }
         (xaGtypOrP(da) != null && xaGtypOrP(db) != null) -> {
@@ -2876,7 +2876,7 @@ fun xaGtypEffEqP(e1: Any?, e2: Any?): Any? {
             return null
         }
         else -> {
-            return (xaGtypEffSubP(e1, e2) != null && xaGtypEffSubP(e2, e1) != null)
+            return ((xaGtypEffSubP(e1, e2)) != null && (xaGtypEffSubP(e2, e1)) != null)
         }
     }
 }
@@ -2941,7 +2941,7 @@ fun xaGtypInvEqLoop(stk: Any?, subst: Any?): Any? {
                     return null
                 }
                 xaGtypOrP(a) != null -> {
-                    if (xaGtypOrP(b) != null && xaGtypOrSetEqP(nth(1L, a), nth(1L, b)) != null) {
+                    if (xaGtypOrP(b) != null && (xaGtypOrSetEqP(nth(1L, a), nth(1L, b))) != null) {
                         return xaGtypInvEqLoop(rem, subst)
                     } else {
                         return null
@@ -2964,7 +2964,7 @@ fun xaGtypInvEqLoop(stk: Any?, subst: Any?): Any? {
                     }
                 }
                 a.first == "eff" -> {
-                    if (xaGtypEffEqP(a, b) != null) {
+                    if ((xaGtypEffEqP(a, b)) != null) {
                         return xaGtypInvEqLoop(rem, subst)
                     } else {
                         return null
@@ -2972,7 +2972,7 @@ fun xaGtypInvEqLoop(stk: Any?, subst: Any?): Any? {
                 }
                 a.first == "fn" -> {
                     if (xaListLen(nth(1L, a)) == xaListLen(nth(1L, b)) &&
-                        xaGtypEffEqP(xaGtypFnEff(a), xaGtypFnEff(b)) != null) {
+                        (xaGtypEffEqP(xaGtypFnEff(a), xaGtypFnEff(b))) != null) {
                         return xaGtypInvEqLoop(
                             xaGtypPushPairs(nth(1L, a), nth(1L, b), Pair(Pair(nth(2L, a), nth(2L, b)), rem)),
                             subst
@@ -3050,17 +3050,17 @@ fun xaGtypEffvarDecls(keys: Any?, st0: Any?, acc: Any?): Any? {
         return acc
     } else {
         val k = keys.first
-        if (stringp(k) && k.size > 10L && stringEqAt(k, 0L, " ?typmeta:") != null) {
+        if (stringp(k) && k.size > 10L && (stringEqAt(k, 0L, " ?typmeta:")) != null) {
             val tm = st0[k]
             return xaGtypEffvarDecls(
                 keys.second,
                 st0,
                 run {
-                    if (xaGtypHasEffparamP(nth(1L, tm)) != null) {
+                    if ((xaGtypHasEffparamP(nth(1L, tm))) != null) {
                         Pair(listOf(
                             sub(k, 10L, k.size),
                             nth(1L, tm),
-                            if (xaNthSafe(3L, tm) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
+                            if ((xaNthSafe(3L, tm)) != null) xaDataVarsRawTypes(nth(2L, tm), null) else nth(2L, tm)
                         ), acc)
                     } else {
                         acc
@@ -3160,7 +3160,7 @@ fun xaGtypEvScan(stk: Any?, tbl: Any?, bad: Any?, n: Any?): Any? {
                             n1
                         )
                     }
-                    xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future") != null -> {
+                    (xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "future")) != null -> {
                         return xaGtypEvScan(xaGtypEvPush(x.second, pol, rem), tbl, bad, n1)
                     }
                     hs == "map" -> {
@@ -3291,7 +3291,7 @@ fun xaGtypJoinEvArgs(name: Any?, xs: Any?, ys: Any?, idx: Any?, subst: Any?, acc
             idx + 1L,
             subst,
             Pair(run {
-                if (xaGtypEffCovAtP(name, idx, subst) != null &&
+                if ((xaGtypEffCovAtP(name, idx, subst)) != null &&
                     pairp(da) &&
                     da.first == "eff" &&
                     pairp(db) &&
@@ -3335,7 +3335,7 @@ fun xaGtypInvModeAt(name: Any?, mode: Any?, idx: Any?, subst: Any?): Any? {
         name == "pid" -> {
             return "strict"
         }
-        xaStrIn(name, "list", "vec", "pvec") != null -> {
+        (xaStrIn(name, "list", "vec", "pvec")) != null -> {
             return "cov"
         }
         name == "map" -> {
@@ -3345,7 +3345,7 @@ fun xaGtypInvModeAt(name: Any?, mode: Any?, idx: Any?, subst: Any?): Any? {
                 return "inv"
             }
         }
-        xaStrIn(name, "pair", "tuple", "future") != null -> {
+        (xaStrIn(name, "pair", "tuple", "future")) != null -> {
             return "inv"
         }
         else -> {
@@ -3405,12 +3405,12 @@ fun xaGtypInvArgsOkP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any?, 
         (`as` == null || bs == null) -> {
             return true
         }
-        xaGtypInvArgModeOkP(
+        (xaGtypInvArgModeOkP(
             xaGtypInvModeAt(name, mode, idx, subst),
             `as`.first,
             bs.first,
             if (name == "pid" && (subst[" ?spid_rechk"]) != null) xaAvlPut(" ?spid_rechk", null, subst) else subst
-        ) != null -> {
+        )) != null -> {
             return xaGtypInvArgsOkP(name, mode, `as`.second, bs.second, subst, idx + 1L)
         }
         else -> {
@@ -3437,7 +3437,7 @@ fun xaGtypPushGArgs(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any?, i
         val rem1 = run {
             when {
                 effp != null -> {
-                    if (xaGtypEffCovAtP(name, idx, subst) != null) {
+                    if ((xaGtypEffCovAtP(name, idx, subst)) != null) {
                         Pair(Pair("xa-gtyp-eff-cov", Pair(a, b)), rem)
                     } else {
                         Pair(Pair(a, b), rem)
@@ -3470,8 +3470,8 @@ fun xaGtypNeedsRecheckP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any
                 return true
             }
             ((m == "inv" || m == "contra") &&
-                (xaGtypOpenUvP(xaGtypDeref(`as`.first, subst)) != null ||
-                    xaGtypOpenUvP(xaGtypDeref(bs.first, subst)) != null)) -> {
+                ((xaGtypOpenUvP(xaGtypDeref(`as`.first, subst))) != null ||
+                    (xaGtypOpenUvP(xaGtypDeref(bs.first, subst))) != null)) -> {
                 return true
             }
             else -> {
@@ -3484,7 +3484,7 @@ fun xaGtypNeedsRecheckP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any
 // Queues a re-check of an invariant or contravariant container/nominal's arguments under the live substitution,
 // below the argument pairs so it runs after them.
 fun xaGtypInvRecheckPush(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any?, rem: Any?): Any? {
-    if (xaGtypNeedsRecheckP(name, mode, `as`, bs, subst, 0L) != null) {
+    if ((xaGtypNeedsRecheckP(name, mode, `as`, bs, subst, 0L)) != null) {
         return Pair(Pair("xa-gtyp-inv-recheck", listOf(name, mode, `as`, bs)), rem)
     } else {
         return rem
@@ -3497,7 +3497,7 @@ fun xaGtypAnyOpenUvP(ts: Any?, subst: Any?): Any? {
         ts == null -> {
             return null
         }
-        xaGtypOpenUvP(xaGtypDeref(ts.first, subst)) != null -> {
+        (xaGtypOpenUvP(xaGtypDeref(ts.first, subst))) != null -> {
             return true
         }
         else -> {
@@ -3520,7 +3520,7 @@ fun xaGtypArgsSplitP(name: Any?, mode: Any?, `as`: Any?, bs: Any?, subst: Any?, 
         if ((m == "strict" || m == "contra") &&
             effp == null &&
             ((xaGtypInvEqLoop(listOf(Pair(a, b)), subst)) == null ||
-                xaGtypAnyClaimPairBadP(listOf(Pair(a, b)), subst, 0L) != null)) {
+                (xaGtypAnyClaimPairBadP(listOf(Pair(a, b)), subst, 0L)) != null)) {
             return true
         } else {
             return xaGtypArgsSplitP(name, mode, `as`.second, bs.second, subst, idx + 1L)
@@ -3538,7 +3538,7 @@ fun xaGtypPidSplitP(d1: Any?, d2: Any?, subst: Any?): Any? {
         d2.first == "g" &&
         nth(1L, d1) == nth(1L, d2) &&
         xaListLen(nth(2L, d1)) == xaListLen(nth(2L, d2)) &&
-        xaGtypArgsSplitP(nth(1L, d1), xaGtypInvMode(nth(1L, d1)), nth(2L, d1), nth(2L, d2), subst, 0L) != null)
+        (xaGtypArgsSplitP(nth(1L, d1), xaGtypInvMode(nth(1L, d1)), nth(2L, d1), nth(2L, d2), subst, 0L)) != null)
 }
 
 // Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
@@ -3552,16 +3552,16 @@ fun xaGtypUnifyOne(t1: Any?, t2: Any?, dyn: Any?): Any? {
         (p1 != null && xaGtypOpenUvP(d2) != null) -> {
             return Pair(true, Pair(xaAvlPut(xaGtypUvKey(nth(1L, d2)), t1, dyn.first), dyn.second))
         }
-        (a1 != null && xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, dyn.first)) != null) -> {
+        (a1 != null && (xaGtypEffCastBadP(t2, xaGtypAbsorbUnkDeep(t2, dyn.first))) != null) -> {
             return Pair(null, dyn)
         }
         a1 != null -> {
             return Pair(true, Pair(xaGtypAbsorbUnkDeep(t2, dyn.first), dyn.second))
         }
-        xaGtrecMapBoundaryP(t1, t2, dyn.first) != null -> {
+        (xaGtrecMapBoundaryP(t1, t2, dyn.first)) != null -> {
             return Pair(true, Pair(xaGtypAbsorbUnkDeep(t2, dyn.first), dyn.second))
         }
-        (a2 != null && xaGtypEffClaimNegP(t1, dyn.first) != null) -> {
+        (a2 != null && (xaGtypEffClaimNegP(t1, dyn.first)) != null) -> {
             return Pair(null, dyn)
         }
         (a2 != null || t1 == "__err__" || t2 == "__err__" || (stringp(t1) && t1 == t2)) -> {
@@ -3601,7 +3601,7 @@ fun xaGtypCompatOne(ta: Any?, tk: Any?, dyn: Any?): Any? {
                 xaGtypTpScalarRefP(rk) != null -> {
                     return xaGtypUnifyOne(rk, dk, dyn)
                 }
-                xaGtypEffClaimNegP(da, subst) != null -> {
+                (xaGtypEffClaimNegP(da, subst)) != null -> {
                     return Pair(null, dyn)
                 }
                 rk == "fn" -> {
@@ -4144,7 +4144,7 @@ fun xaGtypBotFillHlits(de: Any?, da: Any?): Any? {
 // its bottom slots filled from `ta` (`xa-gtyp-bot-keep`, `any` for an unknown value), since the update keeps that
 // filled type; `tk` itself when it holds no bottom.
 fun xaGtypBotExp(ta: Any?, tk: Any?, subst: Any?): Any? {
-    if (xaGtypHasBotP(tk, subst) != null) {
+    if ((xaGtypHasBotP(tk, subst)) != null) {
         return xaGtypBotKeep(ta, tk, subst)
     } else {
         return tk
@@ -4205,7 +4205,7 @@ fun xaGtypBotRebindP(r: Any?, to: Any?, tb: Any?, subst: Any?): Any? {
         !(to == "__het__") &&
         !(pairp(to) && to.first == "uv") &&
         !(pairp(tb) && tb.first == "uv") &&
-        xaGtypHasBotP(tb, subst) != null)
+        (xaGtypHasBotP(tb, subst)) != null)
 }
 
 // Queues the `'xa-gtyp-bot-rebind` marker below a pair (it runs once the pair unified) narrowing the actual-side
@@ -4298,10 +4298,10 @@ fun xaGtypParamSubP(ta: Any?, tb: Any?, subst: Any?): Any? {
 // `!io` router for `f1`, or a `(pair str (list str))` for a `(list i64)`.
 fun xaGtypMeetListPair(da: Any?, db: Any?, dyn: Any?): Any? {
     when {
-        xaGtypListPairShapesP(da, db) != null -> {
+        (xaGtypListPairShapesP(da, db)) != null -> {
             return xaGtypMeetPairFit(db, da, dyn)
         }
-        xaGtypListPairShapesP(db, da) != null -> {
+        (xaGtypListPairShapesP(db, da)) != null -> {
             return xaGtypMeetPairFit(da, db, dyn)
         }
         else -> {
@@ -4351,22 +4351,22 @@ fun xaGtypMeetParamList(p1: Any?, p2: Any?, dyn: Any?, acc: Any?): Any? {
             db == null -> {
                 return xaGtypMeetParamList(p1.second, p2.second, dyn, Pair(da, acc))
             }
-            xaGtypParamSubP(da, db, subst) != null -> {
+            (xaGtypParamSubP(da, db, subst)) != null -> {
                 return xaGtypMeetParamList(p1.second, p2.second, dyn, Pair(da, acc))
             }
-            xaGtypParamSubP(db, da, subst) != null -> {
+            (xaGtypParamSubP(db, da, subst)) != null -> {
                 return xaGtypMeetParamList(p1.second, p2.second, dyn, Pair(db, acc))
             }
             (stringp(da) &&
                 pairp(db) &&
                 (db.first == "g" || db.first == "m") &&
-                xaGtypGradualCompatP(db, da) != null) -> {
+                (xaGtypGradualCompatP(db, da)) != null) -> {
                 return xaGtypMeetParamList(p1.second, p2.second, dyn, Pair(db, acc))
             }
             (stringp(db) &&
                 pairp(da) &&
                 (da.first == "g" || da.first == "m") &&
-                xaGtypGradualCompatP(da, db) != null) -> {
+                (xaGtypGradualCompatP(da, db)) != null) -> {
                 return xaGtypMeetParamList(p1.second, p2.second, dyn, Pair(da, acc))
             }
             lp != null -> {
@@ -4433,7 +4433,7 @@ fun xaGtypJoinVn(d1: Any?, d2: Any?, subst: Any?): Any? {
                         nth(1L, d1),
                         nth(2L, d1),
                         xaVecnDerefLen(nth(3L, d1), subst),
-                        (xaNthSafe(4L, d1) != null || xaNthSafe(4L, d2) != null)
+                        ((xaNthSafe(4L, d1)) != null || (xaNthSafe(4L, d2)) != null)
                     )
                 }
                 else -> {

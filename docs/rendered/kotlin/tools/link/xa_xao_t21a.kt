@@ -57,9 +57,9 @@ private fun xalT21aCleanP(stk: List<Any?>, n: Long): Boolean {
 
 // Validates a 7-element `(__xa_newtype_meta name ntparams tparams base-raw field preds)` XIF1 record.
 fun xalT21aMetaP(m: String, f: Any?): Boolean {
-    return (stringEqAt(m, 0L, "(__xa_newtype_meta ") != null &&
+    return ((stringEqAt(m, 0L, "(__xa_newtype_meta ")) != null &&
         xalListLen(f) == 7L &&
-        run {
+        (run {
             val nm = nth(1L, f)
             val ntp = nth(2L, f)
             val tps = nth(3L, f)
@@ -79,7 +79,7 @@ fun xalT21aMetaP(m: String, f: Any?): Boolean {
                 xalT15NameP(fld) != null &&
                 (preds == null ||
                     (pairp(preds) && xalXifProperListP(preds) != null && xalT21aCleanP(listOf(preds), 0L))))
-        } != null)
+        }) != null)
 }
 
 // Duplicate-detection key `(cons "nt" <name>)` for a `__xa_newtype_meta` record, or nil if unparseable.
@@ -466,7 +466,7 @@ private fun xalT21aNtMetasRefineP(metas: XalStrlist, self: Long, tmap: Map<Strin
         metas == null -> {
             return null
         }
-        (stringEqAt(metas.first, 0L, "(__xa_newtype_meta ") != null &&
+        ((stringEqAt(metas.first, 0L, "(__xa_newtype_meta ")) != null &&
             xalT21aNtMetaNeedsP(metas.first, self, tmap)) -> {
             return true
         }
@@ -482,11 +482,11 @@ private fun xalT21aSigsRefineP(sigs: XalVeclist, self: Long, ntNames: XalStrset,
         sigs == null -> {
             return null
         }
-        run {
+        (run {
             val stub = sigs.first[2]
             (xalT21aSigNeedsT21P(stub, ntNames) &&
-                xalXifSymsHitSib(xalXifMetaTrigSyms(stub), null, self, tmap) != null)
-        } != null -> {
+                (xalXifSymsHitSib(xalXifMetaTrigSyms(stub), null, self, tmap)) != null)
+        }) != null -> {
             return true
         }
         else -> {
@@ -660,10 +660,13 @@ private fun xalT21aStRecords(): String? {
     val (hk1, may1) = xalIfaceHeaderKey("(newtype UserId i64)\n", "0123456789abcdef")
     val (hk2, may2) = xalIfaceHeaderKey("(newtype UserId f64)\n", "fedcba9876543210")
     when {
-        !(xalSigScannerVer() == "xsg8-scan-v9") -> {
-            return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9"
+        !(xalSigScannerVer() == "xsg8-scan-v10") -> {
+            return "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v10"
         }
-        !(xalXifValidMetaP("(__xa_xif_feat \"t21\")") != null &&
+        !(((xalScanSigs("(def f-rec ((r (!record (:x i64)))) -> i64 1)"))[8]).getOrDefault("f-rec", 0L) == 1L) -> {
+            return "Self-test failed: xal-scan-sigs missed !record uniqueness bit"
+        }
+        !((xalXifValidMetaP("(__xa_xif_feat \"t21\")")) != null &&
             (xalXifMetaDupKey("(__xa_xif_feat \"t21\")")) == null) -> {
             return "Self-test failed: t21a feature marker validation or dup key"
         }
@@ -746,27 +749,27 @@ private fun xalT21aStProducers(): String? {
     val cUse = bytesConcat(listOf(bytesU32(6L), "use-id"))
     val cBoth = bytesConcat(listOf(bytesU32(6L), "userid", bytesU32(5L), "plain"))
     val cGrow = bytesConcat(listOf(bytesU32(4L), "grow"))
-    return (xalT21aStExpectErr(
+    return ((xalT21aStExpectErr(
             "meta-without-marker",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifMetaTextFor(1L, cUid, "", "", icNomk) }
-        ) != null ||
-        xalT21aStExpectErr(
+        )) != null ||
+        (xalT21aStExpectErr(
             "sig-only-without-marker",
             "cross-unit interface of 1 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(2L, cUse, "", "", icSigBad) }
-        ) != null ||
-        xalT21aStExpectErr(
+        )) != null ||
+        (xalT21aStExpectErr(
             "two-prods-ba-rej",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(2L, cUse, "", "", icRevBad) }
-        ) != null ||
-        xalT21aStExpectErr(
+        )) != null ||
+        (xalT21aStExpectErr(
             "compound-len-without-marker",
             "cross-unit interface of 0 uses Wave-T21 records without the t21 marker",
             { xalXifTextFor(1L, cGrow, "", "", icClBad) }
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val ok1 = xalXifTextFor(2L, cUse, "", "", icSigOk)
             val ok2 = xalXifTextFor(2L, cBoth, "", "", icAbOk)
             val ok3 = xalXifTextFor(2L, cBoth, "", "", icBaOk)
@@ -786,7 +789,7 @@ private fun xalT21aStProducers(): String? {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Checks grouping layout: legacy units keep zero boundaries, T21 units emit per-producer groups, `xif-ustd` and pins

@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 16 fns, 0 structs | 4 effectful]
-// effects: sys-exec=2
+// [Alien pure view (rust) | 17 fns, 0 structs | 5 effectful]
+// effects: sys-exec=6
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -157,7 +157,7 @@ fn xar_st_sk_touch_src() -> String {
 /// Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 // local
 fn xar_st_sk_regress_src() -> String {
-    concat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n")
+    concat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n", "(def prec-neg-diff ((a i64) (b i64) (c i64) (d i64)) -> i64 (- (- (+ a b) (+ c d))))\n", "(def prec-not-eq ((a i64) (b i64) (c i64) (d i64)) -> bool (not (= (+ a b) (+ c d))))\n", "(def prec-str-diff ((a i64) (b i64) (c i64) (d i64)) -> str (str (- (+ a b) (+ c d))))\n", "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n", "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n", "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n")
 }
 
 /// Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
@@ -184,19 +184,31 @@ fn xar_st_swift_regress_ok(s: String) -> bool {
                 "func optVecFn(_ x: [(Int64) -> Int64]?) -> [(Int64) -> Int64]?",
                 "func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?",
                 "func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?",
-                "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?"
+                "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?",
+                "return -((a + b) - (c + d))",
+                "return !((a + b) == (c + d))",
+                "return s + (x == nil)"
             ))) {
             (
-                (!(al_truthy(&(xar_str_contains_p(s, "if a > b {"))))) &&
+                (!(al_truthy(&(xar_str_contains_p(s, "return -(a + b) - (c + d)"))))) &&
                 (
-                    (!(al_truthy(&(xar_str_contains_p(s, "let v2"))))) &&
+                    (!(al_truthy(&(xar_str_contains_p(s, "return !(a + b) == (c + d)"))))) &&
                     (
-                        (!(al_truthy(&(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")"))))) &&
+                        (!(al_truthy(&(xar_str_contains_p(s, "return s + x == nil"))))) &&
                         (
-                            (!(al_truthy(&(xar_str_contains_p(s, "_ _:"))))) &&
+                            (!(al_truthy(&(xar_str_contains_p(s, "if a > b {"))))) &&
                             (
-                                (!(al_truthy(&(xar_str_contains_p(s, "[String? /* 'a | 'b */: Int64]"))))) &&
-                                (!(al_truthy(&(xar_str_contains_p(s, "opt/ */bin")))))
+                                (!(al_truthy(&(xar_str_contains_p(s, "let v2"))))) &&
+                                (
+                                    (!(al_truthy(&(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")"))))) &&
+                                    (
+                                        (!(al_truthy(&(xar_str_contains_p(s, "_ _:"))))) &&
+                                        (
+                                            (!(al_truthy(&(xar_str_contains_p(s, "[String? /* 'a | 'b */: Int64]"))))) &&
+                                            (!(al_truthy(&(xar_str_contains_p(s, "opt/ */bin")))))
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -241,19 +253,57 @@ fn xar_st_kotlin_regress_ok(s: String) -> bool {
                 "fun optVecFn(x: List<(Long) -> Long>?): List<(Long) -> Long>?",
                 "fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?",
                 "fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?",
-                "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?"
+                "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?",
+                "return -((a + b) - (c + d))",
+                "return !((a + b) == (c + d))",
+                "return ((a + b) - (c + d)).toString()",
+                "if ((if (a != null) x else y) != null) {",
+                "if ((if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")) {"
             ))) {
             (
-                (!(al_truthy(&(xar_str_contains_p(s, "10000L,\n        20000L,"))))) &&
+                (!(al_truthy(&(xar_str_contains_p(s, "return -(a + b) - (c + d)"))))) &&
                 (
-                    (!(al_truthy(&(xar_str_contains_p(s, "s.size"))))) &&
+                    (!(al_truthy(&(xar_str_contains_p(s, "return !(a + b) == (c + d)"))))) &&
                     (
-                        (!(al_truthy(&(xar_str_contains_p(s, "s2.size"))))) &&
+                        (!(al_truthy(&(xar_str_contains_p(s, "return (a + b) - (c + d).toString()"))))) &&
                         (
-                            (!(al_truthy(&(xar_str_contains_p(s, "error(\"non-exhaustive\")"))))) &&
+                            (!(al_truthy(&(xar_str_contains_p(s, "if (if (a != null) x else y != null)"))))) &&
                             (
-                                (!(al_truthy(&(xar_str_contains_p(s, "Map<String? /* 'a | 'b */, Long>"))))) &&
-                                (!(al_truthy(&(xar_str_contains_p(s, "opt/ */bin")))))
+                                (!(al_truthy(&(xar_str_contains_p(s, "if (if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")"))))) &&
+                                (
+                                    (xar_wrap_recv("(a + b) - (c + d)") == "((a + b) - (c + d))") &&
+                                    (
+                                        (xar_wrap_recv("[1] + [2]") == "([1] + [2])") &&
+                                        (
+                                            (xar_go_wrap_recv("(a + b) - (c + d)") == "((a + b) - (c + d))") &&
+                                            (
+                                                (xar_cpp_wrap_recv("(a + b) - (c + d)") == "((a + b) - (c + d))") &&
+                                                (
+                                                    (xar_t21_pat_binders(
+                                                        vec![sym("record"), vec![sym(":s")], vec![sym(":t"), sym(":opt"), sym("u"), "fb"]],
+                                                        None
+                                                    ) == vec![sym("u"), sym("s")]) &&
+                                                    (
+                                                        (!(al_truthy(&(xar_str_contains_p(s, "10000L,\n        20000L,"))))) &&
+                                                        (
+                                                            (!(al_truthy(&(xar_str_contains_p(s, "s.size"))))) &&
+                                                            (
+                                                                (!(al_truthy(&(xar_str_contains_p(s, "s2.size"))))) &&
+                                                                (
+                                                                    (!(al_truthy(&(xar_str_contains_p(s, "error(\"non-exhaustive\")"))))) &&
+                                                                    (
+                                                                        (!(al_truthy(&(xar_str_contains_p(s, "Map<String? /* 'a | 'b */, Long>"))))) &&
+                                                                        (!(al_truthy(&(xar_str_contains_p(s, "opt/ */bin")))))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -441,6 +491,76 @@ pub fn xar_st_swift(td: Val) -> Val {
     }
 }
 
+/// Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
+// local
+// !caps: (!io !fs !exec)
+fn xar_st_out_guard_ok(td: Val) -> bool {
+    let src_p = xar_path_join(td, "og_src.aln");
+    let tgt_p = xar_path_join(td, "og_tgt.txt");
+    let sym_p = xar_path_join(td, "og_sym.out");
+    let _w1 = write_file(src_p, "(def f ((x i64)) -> i64 (+ x 1))\n");
+    let _w2 = write_file(tgt_p, "KEEP");
+    let _ln = sys_exec(vec!["/bin/ln", "-s", tgt_p, sym_p], "");
+    let self_bin = head(sys_argv());
+    let r_sym = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            "exec -- \"$@\"",
+            "_",
+            self_bin,
+            "--file",
+            src_p,
+            "--lang",
+            "py",
+            "--out",
+            sym_p
+        ],
+        ""
+    );
+    let r_ali = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            "exec -- \"$@\"",
+            "_",
+            self_bin,
+            "--file",
+            src_p,
+            "--lang",
+            "py",
+            "--out",
+            src_p
+        ],
+        ""
+    );
+    let r_dir = sys_exec(
+        vec!["/bin/sh", "-c", "exec -- \"$@\"", "_", self_bin, "--file", src_p, "--lang", "py", "--out", td],
+        ""
+    );
+    let ok = if (!(head(r_sym) == 0)) {
+        if (read_file(tgt_p) == "KEEP") {
+            if (!(head(r_ali) == 0)) {
+                if al_truthy(&(xar_str_contains_p(read_file(src_p), "(def f"))) {
+                    (!(head(r_dir) == 0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    xar_safe_unlink(sym_p);
+    xar_safe_unlink(tgt_p);
+    xar_safe_unlink(src_p);
+    ok
+}
+
 /// Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 // !caps: (!io !fs !exec)
 pub fn xar_st_kotlin(td: Val) -> Val {
@@ -535,12 +655,17 @@ pub fn xar_st_kotlin(td: Val) -> Val {
             None
         };
         let tool_ok = xar_st_kotlin_tool_check(td, kt1);
+        let out_ok = xar_st_out_guard_ok(td);
         let ok = if al_truthy(&(det)) {
             if al_truthy(&(bal)) {
                 if al_truthy(&(core_ok)) {
                     if al_truthy(&(edge_ok)) {
                         if al_truthy(&(reg_ok)) {
-                            (if al_truthy(&(ann_ok)) { (if al_truthy(&(mob_ok)) { tool_ok } else { None }) } else { None })
+                            if al_truthy(&(ann_ok)) {
+                                (if al_truthy(&(mob_ok)) { (if al_truthy(&(tool_ok)) { out_ok } else { None }) } else { None })
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -570,7 +695,8 @@ pub fn xar_st_kotlin(td: Val) -> Val {
                     "reg"(reg_ok),
                     "ann"(ann_ok),
                     "mob"(mob_ok),
-                    "tool"(tool_ok)
+                    "tool"(tool_ok),
+                    "out"(out_ok)
                 ))
             }
         )

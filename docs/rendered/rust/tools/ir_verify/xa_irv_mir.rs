@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -945,10 +945,35 @@ fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, a
     }
 }
 
+/// Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`).
+// local
+fn xav_amir_check_avx2_lane(ins: Val, fn_name: String, idx: i64, op: i64, alen: i64) -> Option<String> {
+    if (op == 257) {
+        if ((alen == 5) &&
+            al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+            al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+            al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
+            al_truthy(&(fixnump(xav_i4(ins)))) &&
+            ((xav_i4(ins) == 0) || (xav_i4(ins) == 1))) {
+            None
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid vinserti128 operand in op 257")
+        }
+    } else if ((alen == 4) &&
+        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+        al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+        al_truthy(&(fixnump(xav_i3(ins)))) &&
+        ((xav_i3(ins) == 0) || (xav_i3(ins) == 1))) {
+        None
+    } else {
+        concat(fn_name, "@", idx.to_string(), ": invalid vextracti128 operand in op 258")
+    }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-/// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+/// SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
 pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts: Val) -> Val {
     if (!pairp(ins)) {
@@ -958,12 +983,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 248) ||
+            (op > 260) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..248: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..260: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -978,7 +1003,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": forbidden wrgsbase: the GS base is the thread-context pointer")
                     }
                 }
-                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 | 214 => {
+                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 | 214 | 256 | 259 | 260 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
@@ -1010,7 +1035,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 => {
                     xav_check_fpx_inst(ins, fn_name, idx, op, alen)
                 }
-                172 | 174 | 175 | 176 | 212 | 213 => {
+                172 | 174 | 175 | 176 | 212 | 213 | 249 | 250 | 251 | 252 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -1182,7 +1207,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid SSE/SHA-NI reg-reg operand in op ", op.to_string())
                     }
                 }
-                155 | 157 | 239 => {
+                155 | 157 | 239 | 253 | 254 | 255 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -1193,6 +1218,9 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid SSE/SSSE3 xxi imm8 operand in op ", op.to_string())
                     }
+                }
+                257 | 258 => {
+                    xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen)
                 }
                 161 | 162 => {
                     if ((alen == 4) &&
@@ -2290,7 +2318,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 248) ||
+            (op > 260) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
@@ -3237,18 +3265,18 @@ pub fn xav_amir_raw_load_p(ins: Vec<Val>, st: XaiAmirSt, rc_frame: bool, aux1: i
         }
         44 | 187 => {
             (
-                (!(xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)).is_none()) ||
+                (!((xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)).is_none())) ||
                 (
-                    (!(xav_fp_base_ea(nth(3, ins), rsp, framed, fpm)).is_none()) ||
+                    (!((xav_fp_base_ea(nth(3, ins), rsp, framed, fpm)).is_none())) ||
                     (
-                        (!(xav_fpm_tc_prov(fpm, nth(2, ins))).is_none()) ||
-                        (!(xav_fpm_tc_prov(fpm, nth(3, ins))).is_none())
+                        (!((xav_fpm_tc_prov(fpm, nth(2, ins))).is_none())) ||
+                        (!((xav_fpm_tc_prov(fpm, nth(3, ins))).is_none()))
                     )
                 )
             )
         }
         72 | 73 | 74 => {
-            if (!(xav_fp_base_ea(nth(1, ins), rsp, framed, fpm)).is_none()) {
+            if (!((xav_fp_base_ea(nth(1, ins), rsp, framed, fpm)).is_none())) {
                 true
             } else {
                 xav_tc_raw_load_p(xav_fpm_tc_prov(fpm, nth(1, ins)), nth(2, ins))
@@ -3851,7 +3879,7 @@ pub fn xav_amir_escape_src(ins: Vec<Val>) -> i64 {
         3 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 72 | 73 | 74 | 136 | 144 => {
             xav_i3(ins)
         }
-        17 | 71 | 79 | 92 => {
+        17 | 71 | 79 | 92 | 259 => {
             xav_i2(ins)
         }
         18 => {
@@ -3898,7 +3926,7 @@ pub fn xav_amir_escape_err(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap)
         ""
     } else if (head(ins) == 18) {
         "frame-derived address escapes through push"
-    } else if ((head(ins) == 79) || (head(ins) == 92)) {
+    } else if ((head(ins) == 79) || (head(ins) == 92) || (head(ins) == 259)) {
         "frame-derived address escapes into an XMM register"
     } else {
         "frame-derived address escapes through a memory store"
@@ -3928,7 +3956,7 @@ pub fn xav_amir_tc_escape_err(ins: Vec<Val>, fpm: XaiFpMap) -> String {
             ""
         } else if (op == 18) {
             "thread-context address escapes through push"
-        } else if ((op == 79) || (op == 92)) {
+        } else if ((op == 79) || (op == 92) || (op == 259)) {
             "thread-context address escapes into an XMM register"
         } else {
             "thread-context address escapes through a memory store"
@@ -4701,8 +4729,8 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         let b = xav_bit(nth(1, ins));
         if (al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(2, ins)))) ||
             al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(3, ins)))) ||
-            (!(xav_fpm_tc_prov(fpm, nth(2, ins))).is_none()) ||
-            (!(xav_fpm_tc_prov(fpm, nth(3, ins))).is_none())) {
+            (!((xav_fpm_tc_prov(fpm, nth(2, ins))).is_none())) ||
+            (!((xav_fpm_tc_prov(fpm, nth(3, ins))).is_none()))) {
             (m0 | b)
         } else {
             (m0 & ((b ^ 65535) & 65535))
@@ -4710,6 +4738,7 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
     } } else { (if (op == 53) { ((m0 & ((2051 ^ 65535) & 65535)) | 2) } else { (if ((m0 == 0) || (wmask == 0)) { m0 } else { (if ((op == 9) || (op == 59)) { m0 } else { (if ((op == 4) ||
         (op == 80) ||
         (op == 93) ||
+        (op == 260) ||
         al_truthy(&(xav_amir_setcc_zext_p(ins, prev_ins))) ||
         (((op == 24) || (op == 27) || (op == 163)) && (nth(1, ins) == nth(2, ins)))) { (m0 & ((wmask ^ 65535) & 65535)) } else { (if (((op == 11) &&
             al_truthy(&(xav_amir_static_tag_p(prev_ins, nth(1, ins), nth(2, ins), code_lbls)))) ||
@@ -4951,7 +4980,7 @@ fn xav_amir_elbl_escape_err(ins: Vec<Val>, be: Val, tcbp: Val, fpm: XaiFpMap) ->
         let op = head(ins);
         if ((src < 0) || ((al_map_get_or(fpm, 37, 0) & xav_bitm(src)) == 0)) {
             ""
-        } else if ((op == 79) || (op == 92)) {
+        } else if ((op == 79) || (op == 92) || (op == 259)) {
             "rip-relative label address escapes into an XMM register"
         } else if ((op == 18) || (!be.is_none())) {
             "rip-relative label address escapes into a frame slot"
@@ -5034,7 +5063,7 @@ pub fn xav_amir_throw_edge(ins: Vec<Val>, st: XaiAmirSt, nst: XaiAmirSt, tail_p:
                 (None, edges, concat(fn_name, "@", idx.to_string(), ": unwind to saved rsp=", tail(top).to_string(), " above active GC root slots (nhi=", s_nhi.to_string(), ")"))
             } else if (fpm_st.contains_key(38) || (!(al_map_get_or(fpm_st, 39, 0) == 0))) {
                 (None, edges, concat(fn_name, "@", idx.to_string(), ": R4 violation: unwind into catch handler while r12/r13 borrowed"))
-            } else if ((!(al_truthy(&(xav_flag_pm(s_fl, 1))))) && (!(al_at(st, 7)).is_none())) {
+            } else if ((!(al_truthy(&(xav_flag_pm(s_fl, 1))))) && (!((al_at(st, 7)).is_none()))) {
                 (None, edges, concat(fn_name, "@", idx.to_string(), ": R3 violation: unwind with live compact callee-save slot"))
             } else {
                 (true, cons(

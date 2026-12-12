@@ -2302,7 +2302,7 @@ fn xa_be_x64_fcs_prune(ks: Val, cands: Val, d: Val, sz: Val, wmask: Val, acc: Va
 fn xa_be_x64_fcs_validate(xs: Val, cands: Val, save_m: Val) -> Val {
     if (xs.is_none() || (cands.len() == 0)) {
         cands
-    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+    } else if (!((xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none())) {
         xa_be_x64_fcs_validate(xa_be_x64_fcs_epi_tail(xs, save_m, 0), cands, save_m)
     } else {
         let ins = head(xs);
@@ -2515,7 +2515,7 @@ fn xa_be_x64_fcs_subst_ins(ins: Val, dup_m: Val) -> Val {
 fn xa_be_x64_fcs_val_dup(xs: Val, dup_m: Val, save_m: Val) -> Val {
     if (xs.is_none() || (dup_m.len() == 0)) {
         dup_m
-    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+    } else if (!((xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none())) {
         xa_be_x64_fcs_val_dup(xa_be_x64_fcs_epi_tail(xs, save_m, 0), dup_m, save_m)
     } else {
         let ins = head(xs);
@@ -2550,7 +2550,7 @@ fn xa_be_x64_fcs_prune_dup(ks: Val, dup_m: Val, wmask: Val, acc: Val) -> Val {
 fn xa_be_x64_fcs_rewrite_dup(xs: Val, dup_m: Val, save_m: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
-    } else if (!(xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none()) {
+    } else if (!((xa_be_x64_fcs_epi_tail(xs, save_m, 0)).is_none())) {
         let et = xa_be_x64_fcs_epi_tail(xs, save_m, 0);
         xa_be_x64_fcs_rewrite_dup(et, dup_m, save_m, xa_be_x64_fcs_push_until(xs, et, acc))
     } else {

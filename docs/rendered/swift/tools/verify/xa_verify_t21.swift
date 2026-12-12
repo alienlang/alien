@@ -74,7 +74,7 @@ func xat21DefHeadP(_ h: Any?) -> Bool {
 /// True for an effect symbol `!e` / `!io` (never the unique sigil `!T` of a type: those are lists or longer names
 /// the caller never passes here).
 func xat21EffSymP(_ x: Any?) -> Bool {
-    return (xat21NameP(x) && stringEqAt(xat21Lc(x), 0, "!") != nil)
+    return (xat21NameP(x) && (stringEqAt(xat21Lc(x), 0, "!")) != nil)
 }
 
 /// True for an effect clause: an effect symbol or a non-empty proper list of them.
@@ -156,7 +156,7 @@ func xat21ZencLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: String) -> String
             s,
             i + 1,
             n,
-            acc + (((c >= 97 && c <= 121) || (c >= 48 && c <= 57)) ? sub(s, i, i + 1) : "z" + xat21Hex(c / 16) + xat21Hex(c % 16))
+            acc + ((((c >= 97 && c <= 121) || (c >= 48 && c <= 57)) ? sub(s, i, i + 1) : "z" + xat21Hex(c / 16) + xat21Hex(c % 16)))
         )
     }
 }
@@ -219,7 +219,7 @@ func xat21SplitDef(_ f: Any?) -> Any? {
 func xat21HdrTvs(_ hdr: Any?, _ acc: Any?) -> Any? {
     if !pairp(hdr) {
         return reverse(acc)
-    } else if (xat21NameP(hdr.0) && stringEqAt(xat21Lc(hdr.0), 0, ":") != nil) {
+    } else if (xat21NameP(hdr.0) && (stringEqAt(xat21Lc(hdr.0), 0, ":")) != nil) {
         return reverse(acc)
     } else if xat21EffSymP(hdr.0) {
         return xat21HdrTvs(hdr.1, acc)
@@ -435,7 +435,7 @@ func xat21MakerNames(_ nlc: String, _ i: Int64, _ acc: Any?) -> Any? {
             i + 1,
             (sub(nlc, 0, i + 1) + "make-" + sub(nlc, i + 1, Int64(nlc.count)), acc)
         )
-    } else if (stringEqAt(nlc, i, "__") != nil && i > 0 && (i + 2) < Int64(nlc.count)) {
+    } else if ((stringEqAt(nlc, i, "__")) != nil && i > 0 && (i + 2) < Int64(nlc.count)) {
         return xat21MakerNames(
             nlc,
             i + 1,
@@ -2471,7 +2471,11 @@ func xat21CgIndex(_ forms: Any?, _ st: Any?, _ nodes: Any?, _ tg: Any?) -> Any? 
             return xat21CgIndex(
                 forms.1,
                 st,
-                nodes.merging([lb: [sd[4], !(stringEqAt(lc, 0, "__xa_dyn") != nil), xat21HasDecreasesP(xat21Contracts(sd[4], nil))]]) { _, new in new },
+                nodes.merging([lb: [
+                    sd[4],
+                    !((stringEqAt(lc, 0, "__xa_dyn")) != nil),
+                    xat21HasDecreasesP(xat21Contracts(sd[4], nil))
+                ]]) { _, new in new },
                 tg.merging([lc: [lb]]) { _, new in new }
             )
         } else if xat21FormP(f, "impl") {
@@ -2482,7 +2486,7 @@ func xat21CgIndex(_ forms: Any?, _ st: Any?, _ nodes: Any?, _ tg: Any?) -> Any? 
                 let r = xat21CgMethods(
                     ir[5],
                     "m:" + ir[0] + "|" + ir[2] + "|",
-                    !(stringEqAt(ir[2], 0, "__xa_dyn") != nil),
+                    !((stringEqAt(ir[2], 0, "__xa_dyn")) != nil),
                     st[0][ir[0]],
                     nodes,
                     tg
@@ -2592,7 +2596,7 @@ func xat21Bfs(_ stk: Any?, _ idx: Any?, _ seen: Any?) -> Any? {
 func xat21ChkD8(_ lbs: Any?, _ idx: Any?) -> Any? {
     if lbs == nil {
         return (true, nil)
-    } else if !(stringEqAt(lbs.0, 0, "m:") != nil && stringFind(lbs.0, "|__xa_dyn", 0) >= 0) {
+    } else if !((stringEqAt(lbs.0, 0, "m:")) != nil && stringFind(lbs.0, "|__xa_dyn", 0) >= 0) {
         return xat21ChkD8(lbs.1, idx)
     } else {
         let fwd = xat21Bfs(xat21Succ(lbs.0, idx), idx, [:])
@@ -2820,7 +2824,7 @@ func xat21MsgDup(_ what: String, _ nm: Any?, _ form: String, _ ctx: String) -> S
 
 /// True for a user binder spelled with the reserved `__xa_` prefix.
 func xat21ReservedP(_ b: Any?) -> Bool {
-    return (xat21NameP(b) && stringEqAt(xat21Lc(b), 0, "__xa_") != nil)
+    return (xat21NameP(b) && (stringEqAt(xat21Lc(b), 0, "__xa_")) != nil)
 }
 
 /// True for a binder name the compiler refuses with "Forbidden internal compiler op" (a refinement binder, a `let`,
@@ -2919,7 +2923,7 @@ func xat21RefineShapeP(_ ty: Any?, _ ptys: Any?) -> Bool {
         !xat21TypeHeadP(ty.0) &&
         !(ptys.index(forKey: xat21Lc(ty.0)) != nil) &&
         !(ptys.index(forKey: xat21Base(xat21Lc(ty.0))) != nil) &&
-        !(stringEqAt(xat21Lc(ty.0), 0, "!") != nil) &&
+        !((stringEqAt(xat21Lc(ty.0), 0, "!")) != nil) &&
         xat21NameP(cadr(ty)) &&
         !xat21BuiltinTyP(cadr(ty)) &&
         xat21AllListsP(cddr(ty)))
@@ -3258,7 +3262,7 @@ func xat21AndTests(_ ts: Any?, _ body: Any?) -> Any? {
 /// `let*` (whose initializers are checked outside their own binding), or nil.
 func xat21PredFree(_ e: Any?, _ bound: Any?) -> Any? {
     if xat21NameP(e) {
-        if ((bound.index(forKey: xat21Lc(e)) != nil) || stringEqAt(xat21Lc(e), 0, ":") != nil) {
+        if ((bound.index(forKey: xat21Lc(e)) != nil) || (stringEqAt(xat21Lc(e), 0, ":")) != nil) {
             return nil
         } else {
             return e
@@ -3770,7 +3774,7 @@ func xat21RfItems(_ its: Any?, _ ptys: Any?, _ rs: Any?, _ sigOk: Any?, _ acc: A
         xat21NameP(its.0.0) &&
         pairp(its.0.1) &&
         xat21PlistP(cadr(its.0)) &&
-        !(stringEqAt(xat21Lc(its.0.0), 0, ":") != nil)) {
+        !((stringEqAt(xat21Lc(its.0.0), 0, ":")) != nil)) {
         return xat21LetOk(
             (r(xat21RfDef(its.0, 1, ptys, rs)))(),
             xat21RfItems(its.1, ptys, r.1, sigOk, (r.0, acc))

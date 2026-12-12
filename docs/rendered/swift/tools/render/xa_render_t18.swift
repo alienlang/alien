@@ -366,7 +366,7 @@ private func xarT18ValueStrDisjointP(_ v: Any?, _ aliases: [AnyHashable: Any]) -
 /// True when Swift or Kotlin tests `sym`/`symbol` on a value whose static type excludes `str`.
 private func xarT18SkSymDisjointP(_ ty: Any?, _ v: Any?, _ aliases: [AnyHashable: Any], _ lang: String) -> Bool {
     return ((lang == "swift" || lang == "kotlin") &&
-        xarStrEq2(xarT18StTyName(ty), "sym", "symbol") != nil &&
+        (xarStrEq2(xarT18StTyName(ty), "sym", "symbol")) != nil &&
         xarT18ValueStrDisjointP(v, aliases))
 }
 
@@ -472,7 +472,7 @@ private func xarT18Plan(_ p: Any?, _ v: Any?, _ aliases: Any?, _ lang: String) -
 
 /// A default belongs to the whole arm and has no defined order inside an alternative.
 private func xarT18DefaultBindsP(_ bs: Any?) -> Bool {
-    return (pairp(bs) && (nth(2, bs.0) != nil || xarT18DefaultBindsP(bs.1)))
+    return (pairp(bs) && ((nth(2, bs.0)) != nil || xarT18DefaultBindsP(bs.1)))
 }
 
 /// Match refutable alternatives that bind nothing; binding alternatives need a selection slot.
@@ -504,7 +504,7 @@ private func xarT18Field(_ f: Any?) -> Any? {
     let opt = (pairp(f) && cadr(f) == ":opt")
     if (!pairp(f) || n < 1 || n > 4 || (opt != nil && n < 3) || (!(opt != nil) && n > 2)) {
         fatalError("Match error: malformed record field pattern " + formatSexp(f) + ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")
-    } else if !(Int64(ks.count) > 1 && stringEqAt(ks, 0, ":") != nil) {
+    } else if !(Int64(ks.count) > 1 && (stringEqAt(ks, 0, ":")) != nil) {
         fatalError("Match error: record pattern key must be a keyword symbol, got " + formatSexp(k))
     } else {
         let dflt = n == 4
@@ -521,7 +521,7 @@ private func xarT18Field(_ f: Any?) -> Any? {
             fatalError("Match error: record pattern default for " + ks + " needs a binder or _ (a refutable pattern cannot follow a default)")
         } else if ((dflt != nil || n == 1) &&
             (pat == true || pat == nil || (symbolp(pat) && String(pat) == "nil"))) {
-            fatalError("Match error: record pattern pun " + formatSexp(f) + " cannot bind " + (pat == nil ? "nil" : String(pat)) + "; write (" + ks + " name)")
+            fatalError("Match error: record pattern pun " + formatSexp(f) + " cannot bind " + ((pat == nil ? "nil" : String(pat))) + "; write (" + ks + " name)")
         } else {
             return [k, pat, opt, dflt, (dflt != nil ? nth(3, f) : nil)]
         }
@@ -702,7 +702,7 @@ private func xarT18Binds(_ bs: Any?, _ used: [AnyHashable: Any], _ gate: Any?, _
         let b = bs.0
         let name = b.0
         let rhs = cadr(b)
-        if nth(2, b) != nil {
+        if (nth(2, b)) != nil {
             let live = (!(name == "_") && xarT18UsesP(name, observe))
             let tmp = (live != nil ? xarT18Fresh(used) : "_")
             return xarT18Binds(
@@ -848,7 +848,7 @@ private func xarT18ProbePattern(_ p: Any?, _ v: Any?, _ aliases: Any?, _ lang: S
             lang,
             xarT18ProbeTest(xarT18Op("__xar_t18_nominal", p.0, v), state)
         )
-    } else if (symbolp(p) && xarT18Owner(p, aliases) != nil) {
+    } else if (symbolp(p) && (xarT18Owner(p, aliases)) != nil) {
         return xarT18ProbeTest(xarT18Op("__xar_t18_nominal", p, v), state)
     } else {
         return xarT18ProbePlan(xarT18Plan(p, v, aliases, lang), state)
@@ -858,7 +858,7 @@ private func xarT18ProbePattern(_ p: Any?, _ v: Any?, _ aliases: Any?, _ lang: S
 /// Only declared structs and variants have a stable target projection.
 private func xarT18KnownNominalP(_ h: Any?, _ index: [AnyHashable: Any]) -> Bool {
     return (symbolp(h) &&
-        ((index.index(forKey: "struct:" + String(h)) != nil) || xarT18Owner(h, index) != nil))
+        ((index.index(forKey: "struct:" + String(h)) != nil) || (xarT18Owner(h, index)) != nil))
 }
 
 /// Descend through nominal fields in source order without executing an outer binder early.
@@ -966,8 +966,8 @@ private func xarT18Arms(_ cs: Any?, _ v: Any?, _ end: Any?, _ aliases: Any?, _ u
         let (pat, hasGuard, `guard`, body) = xarSplitMatchClause(cs.0)
         let next = xarT18Arms(cs.1, v, end, aliases, used, lang)
         if (!xarT18PatternP(pat) &&
-            (xarT18Owner(pat, aliases) != nil || (pairp(pat) && !(pat.0 == "quote")))) {
-            if (xarT18Owner(pat, aliases) != nil && lang == "rust") {
+            ((xarT18Owner(pat, aliases)) != nil || (pairp(pat) && !(pat.0 == "quote")))) {
+            if ((xarT18Owner(pat, aliases)) != nil && lang == "rust") {
                 return xarT18Unsupported("mixed nominal match", lang)
             } else {
                 return ["match", v, cs.0, ["_", next]]
@@ -1229,7 +1229,7 @@ private func xarT18ClearTparams(_ tps: Any?, _ index: [AnyHashable: Any]) -> [An
         let tn = (pairp(tp) ? tp.0 : tp)
         return xarT18ClearTparams(
             tps.1,
-            ((symbolp(tn) && tn != nil && !(stringEqAt(String(tn), 0, "!") != nil)) ? xarT18ClearTypeKeys(index, tn) : index)
+            ((symbolp(tn) && tn != nil && !((stringEqAt(String(tn), 0, "!")) != nil)) ? xarT18ClearTypeKeys(index, tn) : index)
         )
     }
 }
@@ -1256,14 +1256,14 @@ private func xarT18ClearRecBinders(_ fs: Any?, _ index: [AnyHashable: Any]) -> [
             ({
                 if f == "&open" {
                     return index
-                } else if (symbolp(f) && Int64(String(f).count) > 1 && stringEqAt(String(f), 0, ":") != nil) {
+                } else if (symbolp(f) && Int64(String(f).count) > 1 && (stringEqAt(String(f), 0, ":")) != nil) {
                     return xarT18ClearPatBinders(sym(sub(String(f), 1, Int64(String(f).count))), index)
                 } else if pairp(f) {
                     let n = xarProperListLen(f)
                     let k = f.0
                     let ks = (symbolp(k) ? String(k) : "")
                     let opt = (pairp(f.1) && cadr(f) == ":opt")
-                    if (n == 1 && Int64(ks.count) > 1 && stringEqAt(ks, 0, ":") != nil) {
+                    if (n == 1 && Int64(ks.count) > 1 && (stringEqAt(ks, 0, ":")) != nil) {
                         return xarT18ClearPatBinders(sym(sub(ks, 1, Int64(ks.count))), index)
                     } else if (opt != nil && pairp(cddr(f))) {
                         return xarT18ClearPatBinders(nth(2, f), index)
@@ -1292,7 +1292,7 @@ private func xarT18ClearPatBinders(_ pat: Any?, _ index: [AnyHashable: Any]) -> 
             s == "t" ||
             s == "&rest" ||
             s == "&open" ||
-            stringEqAt(s, 0, ":") != nil) {
+            (stringEqAt(s, 0, ":")) != nil) {
             return index
         } else {
             return index.merging(["value:" + s: Optional<Any>.none as Any]) { _, new in new }
@@ -1570,7 +1570,7 @@ private func xarT18JsKind(_ ty: Any?, _ v: String, _ lang: String) -> String {
 /// Keep ordinary Alien symbols named true/false disjoint from BEAM's boolean atoms.
 func xarT18ErlSymbolSpelling(_ raw: String) -> String {
     let prefix = "$alien:sym:"
-    if (raw == "true" || raw == "false" || stringEqAt(raw, 0, prefix) != nil) {
+    if (raw == "true" || raw == "false" || (stringEqAt(raw, 0, prefix)) != nil) {
         return prefix + raw
     } else {
         return raw
@@ -1700,7 +1700,7 @@ private func xarT18FieldExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ lang: Strin
         return "element(" + String(i + 2) + ", " + v + ")"
     } else if (lang == "py" || lang == "js" || lang == "ts") {
         let f = xarSanitizeIdent(String(nth(i, fs)), lang, xarStblKw(stbl, lang))
-        return "(" + (lang == "ts" ? "(" + v + " as any)" : v) + ")." + f
+        return "(" + ((lang == "ts" ? "(" + v + " as any)" : v)) + ")." + f
     } else {
         return xarT18Unsupported("nested nominal pattern " + name, lang)
     }
@@ -1717,7 +1717,7 @@ private func xarT18EqualExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ lang: Strin
     } else if lang == "erl" {
         return "(" + a + " =:= " + b + ")"
     } else if lang == "go" {
-        if fixnump(nth(2, e)) != nil {
+        if (fixnump(nth(2, e))) != nil {
             return "func(v any) bool { switch n := v.(type) { case int64: return n == int64(" + b + "); " + "case int: return int64(n) == int64(" + b + "); case *int64: return n != nil && *n == int64(" + b + "); " + "default: return false } }(" + a + ")"
         } else {
             return "alEqual(" + a + ", " + b + ")"
@@ -1761,7 +1761,7 @@ private func xarT18ExactExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ lang: Strin
         } else {
             return " == "
         }
-    }()) + (parts == nil ? zero : "(" + stringJoin(parts, " + ") + ")") + ")"
+    }()) + ((parts == nil ? zero : "(" + stringJoin(parts, " + ") + ")")) + ")"
 }
 
 /// Render one count contribution in the same host integer type as the map size.
@@ -1787,7 +1787,7 @@ private func xarT18ExactParts(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ lang: Str
 /// Remember source types inherited by generated Go lets so pointer-backed optionals can be unwrapped.
 func xarT18GoLetType(_ name: Any?, _ rhs: Any?, _ env: Any?, _ stbl: Any?) -> Any? {
     if (symbolp(name) &&
-        stringEqAt(String(name), 0, "__xar_t18_tmp") != nil &&
+        (stringEqAt(String(name), 0, "__xar_t18_tmp")) != nil &&
         symbolp(rhs) &&
         stbl != nil) {
         return stbl["__go_ltype_" + xarGoEnvLookup(String(rhs), env, stbl)]
@@ -1798,7 +1798,7 @@ func xarT18GoLetType(_ name: Any?, _ rhs: Any?, _ env: Any?, _ stbl: Any?) -> An
 
 /// Emit Swift's typed optional projection only for generated bodies that use it.
 func xarT18SwiftPrelude(_ body: String) -> String {
-    if xarStrContainsP(body, "__alienT18Unwrap(") != nil {
+    if (xarStrContainsP(body, "__alienT18Unwrap(")) != nil {
         return "private func __alienT18Unwrap<T>(_ value: T?) -> T { value! }\n\n"
     } else {
         return ""
@@ -1833,7 +1833,7 @@ private func xarT18NonnilExpr(_ e: Any?, _ env: Any?, _ stbl: Any?, _ lang: Stri
     let v = xarT18RenderOperand(arg, env, stbl, lang)
     if (lang == "go" && symbolp(arg) && stbl != nil) {
         let tgt = stbl["__go_ltype_" + v]
-        if (stringp(tgt) && stringEqAt(tgt, 0, "*") != nil) {
+        if (stringp(tgt) && (stringEqAt(tgt, 0, "*")) != nil) {
             return "(*" + v + ")"
         } else {
             return v
@@ -2030,19 +2030,19 @@ private func xarT18StGoKind(_ ty0: Any?, _ opExpr: Any?, _ v: String, _ env: Any
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if nm == "nil" {
         return xarT18StGoNilKind(opExpr, v, env, stbl)
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "func(x any) bool { switch n := x.(type) { " + "case int64: return n >= -(int64(1)<<60) && n < (int64(1)<<60); " + "case int: m := int64(n); return m >= -(int64(1)<<60) && m < (int64(1)<<60); " + "case *int64: return n != nil && *n >= -(int64(1)<<60) && *n < (int64(1)<<60); " + "default: return false } }(" + v + ")"
     } else if nm == "int" {
         return "func(x any) bool { switch n := x.(type) { " + "case int64, int: return true; case *int64: return n != nil; default: return false } }(" + v + ")"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "func(x any) bool { switch n := x.(type) { " + "case float64: return true; case *float64: return n != nil; default: return false } }(" + v + ")"
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return "func(x any) bool { switch n := x.(type) { " + "case int64, int, float64: return true; case *int64: return n != nil; " + "case *float64: return n != nil; default: return false } }(" + v + ")"
     } else if (nm == "str" || nm == "string") {
         return "func(x any) bool { switch s := x.(type) { " + "case string: return true; case *string: return s != nil; default: return false } }(" + v + ")"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "func(x any) bool { switch s := x.(type) { " + "case AlSym: return true; case *AlSym: return s != nil; " + "case bool: return s; case *bool: return s != nil && *s; default: return false } }(" + v + ")"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "func(x any) bool { switch p := x.(type) { " + "case nil, bool, *bool: return true; " + "case *int64: return p == nil; case *int: return p == nil; " + "case *float64: return p == nil; case *string: return p == nil; " + "case *AlSym: return p == nil; case *map[any]any: return p == nil; " + "default: return false } }(" + v + ")"
     } else if nm == "map" {
         return xarT18StGoMapKind(lt, v)
@@ -2066,13 +2066,13 @@ private func xarT18StGoAs(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?) -
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if (nm == "i64" || nm == "fixnum" || nm == "int") {
         return "alNarrow[int64](" + v + ")"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "func(x any) float64 { if p, ok := x.(*float64); ok && p != nil { return *p }; return x.(float64) }(" + v + ")"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "func(x any) string { if p, ok := x.(*string); ok && p != nil { return *p }; return x.(string) }(" + v + ")"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "func(x any) bool { switch b := x.(type) { case bool: return b; case *bool: return b != nil && *b; default: return false } }(" + v + ")"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "func(x any) AlSym { switch s := x.(type) { case AlSym: return s; case *AlSym: if s != nil { return *s }; case bool: if s { return alSym(\"t\") } }; return x.(AlSym) }(" + v + ")"
     } else if (nm == "map" || xarT15RecordP(ty) != nil) {
         return "func(x any) map[any]any { if p, ok := x.(*map[any]any); ok && p != nil { return *p }; return x.(map[any]any) }(" + v + ")"
@@ -2094,7 +2094,7 @@ private func xarT18StGoAs(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?) -
 
 /// Emit a Go map-kind guard handling `map[any]any`, `map[AlSym]any`, pointer optionals, and typed maps.
 private func xarT18StGoMapKind(_ lt: Any, _ v: String) -> String {
-    if (stringp(lt) && stringEqAt(lt, 0, "map[") != nil) {
+    if (stringp(lt) && (stringEqAt(lt, 0, "map[")) != nil) {
         return "(" + v + " != nil)"
     } else {
         return "func(x any) bool { switch m := x.(type) { " + "case map[any]any: return m != nil; " + "case *map[any]any: return m != nil && *m != nil; " + "case map[AlSym]any: return m != nil; " + "case *map[AlSym]any: return m != nil && *m != nil; " + "default: return false } }(" + v + ")"
@@ -2103,15 +2103,15 @@ private func xarT18StGoMapKind(_ lt: Any, _ v: String) -> String {
 
 /// True when a Go local type string is a typed map whose key type accepts `AlSym` (`map[AlSym]...`).
 private func xarT18StGoAlsymMapP(_ lt: Any?) -> Bool {
-    return (stringp(lt) && stringEqAt(lt, 0, "map[AlSym]") != nil)
+    return (stringp(lt) && (stringEqAt(lt, 0, "map[AlSym]")) != nil)
 }
 
 /// True when a Go local type string is a typed map with a non-`any`, non-`AlSym` key type.
 private func xarT18StGoOtherMapP(_ lt: Any?) -> Bool {
     return (stringp(lt) &&
-        stringEqAt(lt, 0, "map[") != nil &&
-        !(stringEqAt(lt, 0, "map[any]") != nil) &&
-        !(stringEqAt(lt, 0, "map[AlSym]") != nil))
+        (stringEqAt(lt, 0, "map[")) != nil &&
+        !((stringEqAt(lt, 0, "map[any]")) != nil) &&
+        !((stringEqAt(lt, 0, "map[AlSym]")) != nil))
 }
 
 /// Dispatch all Wave-T18 internal markers for Go.
@@ -2157,7 +2157,7 @@ private func xarT18StGoExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
         let mop = cadr(expr)
         let lt = xarT18StGoLtype(mop, env, stbl)
         let m = xarT18RenderOperand(mop, env, stbl, "go")
-        if (stringp(lt) && stringEqAt(lt, 0, "map[") != nil) {
+        if (stringp(lt) && (stringEqAt(lt, 0, "map[")) != nil) {
             return "func() int { if " + m + " == nil { return -1 }; return len(" + m + ") }()"
         } else {
             return "func(m any) int { switch mp := m.(type) { " + "case map[any]any: return len(mp); " + "case *map[any]any: if mp == nil || *mp == nil { return -1 }; return len(*mp); " + "case map[AlSym]any: return len(mp); " + "case *map[AlSym]any: if mp == nil || *mp == nil { return -1 }; return len(*mp); " + "default: return -1 } }(" + m + ")"
@@ -2175,19 +2175,19 @@ private func xarT18StCppKind(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if nm == "nil" {
         return "al_is_null(" + v + ")"
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_integral_v<_D> && !std::is_same_v<_D, bool>) { " + "const int64_t _n = static_cast<int64_t>(_x); return _n >= -(int64_t{1} << 60) && _n < (int64_t{1} << 60); } " + "else if constexpr (std::is_same_v<_D, AlVal>) { " + "return _x.is_int() && _x.iv >= -(int64_t{1} << 60) && _x.iv < (int64_t{1} << 60); } " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; " + "const AlVal _v(*_x); return _v.is_int() && _v.iv >= -(int64_t{1} << 60) && _v.iv < (int64_t{1} << 60); } " + "else { (void)_x; return false; } }(" + v + "))"
     } else if nm == "int" {
         return "al_is_int(" + v + ")"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "al_is_f64(" + v + ")"
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return "([&](const auto& _x) -> bool { return al_is_int(_x) || al_is_f64(_x); }(" + v + "))"
     } else if (nm == "str" || nm == "string") {
         return "al_is_str(" + v + ")"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool>) return _x; " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.is_sym() || _x.kind == AlVal::Kind::Bool; " + "else if constexpr (requires { _x.name; requires std::is_same_v<std::decay_t<decltype(_x.name)>, std::string>; }) { (void)_x; return true; } " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; " + "const AlVal _v(*_x); return _v.is_sym() || _v.kind == AlVal::Kind::Bool; } " + "else { (void)_x; return false; } }(" + v + "))"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool> || std::is_same_v<_D, std::nullptr_t>) { (void)_x; return true; } " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.kind == AlVal::Kind::Nil || _x.kind == AlVal::Kind::Bool; " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return true; " + "const AlVal _v(*_x); return _v.kind == AlVal::Kind::Nil || _v.kind == AlVal::Kind::Bool; } " + "else { (void)_x; return false; } }(" + v + "))"
     } else if nm == "map" {
         return "([&](const auto& _x) -> bool { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (requires { typename _D::mapped_type; }) { (void)_x; return true; } " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.template try_as<AlMap>() != nullptr; " + "else if constexpr (requires { _x.has_value(); *_x; }) { if (!_x.has_value()) return false; " + "using _E = std::decay_t<decltype(*_x)>; " + "if constexpr (requires { typename _E::mapped_type; }) return true; " + "else if constexpr (std::is_same_v<_E, AlVal>) return _x->template try_as<AlMap>() != nullptr; " + "else return false; } " + "else { (void)_x; return false; } }(" + v + "))"
@@ -2211,13 +2211,13 @@ private func xarT18StCppAs(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?) 
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if (nm == "i64" || nm == "fixnum" || nm == "int") {
         return "al_narrow<int64_t>(" + v + ")"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "al_narrow<double>(" + v + ")"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "al_narrow<std::string>(" + v + ")"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "al_narrow<bool>(" + v + ")"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "([&](const auto& _x) -> AlSym { using _D = std::decay_t<decltype(_x)>; " + "if constexpr (std::is_same_v<_D, bool>) return al_sym(_x ? \"t\" : \"nil\"); " + "else if constexpr (std::is_same_v<_D, AlVal>) return _x.kind == AlVal::Kind::Bool ? al_sym(\"t\") : AlSym{_x.sv}; " + "else return al_narrow<AlSym>(_x); }(" + v + "))"
     } else if (nm == "map" || xarT15RecordP(ty) != nil) {
         return "al_narrow<AlMap>(" + v + ")"
@@ -2269,17 +2269,17 @@ private func xarT18StSwKind(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?)
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if nm == "nil" {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return true }; " + "if let b = v as? Bool { return !b }; " + "if case Optional<Any>.none = v { return true }; return false }(" + v + "))"
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; " + "if let n = v as? Int64 { return n >= -(Int64(1) << 60) && n < (Int64(1) << 60) }; " + "if let n = v as? Int { let m = Int64(n); return m >= -(Int64(1) << 60) && m < (Int64(1) << 60) }; " + "return false }(" + v + "))"
     } else if nm == "int" {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return (v is Int64) || (v is Int) }(" + v + "))"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is Double }(" + v + "))"
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return (v is Int64) || (v is Int) || (v is Double) }(" + v + "))"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is String }(" + v + "))"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return true }; " + "if v is Bool { return true }; if case Optional<Any>.none = v { return true }; return false }(" + v + "))"
     } else if nm == "map" {
         return "({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(" + v + "))"
@@ -2299,15 +2299,15 @@ private func xarT18StSwAs(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?) -
     let nm = xarT18StTyName(ty)
     let pv = xarT18StPackedVecType(nm, "swift")
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
-    if xarStrEq2(nm, "i64", "fixnum") != nil {
+    if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "({ (_ x: Any?) -> Int64 in if let n = x as? Int64 { return n }; " + "if let n = x as? Int { return Int64(n) }; fatalError(\"Match narrow failed\") }(" + v + "))"
     } else if nm == "int" {
         return "({ (_ x: Any?) -> Int in if let n = x as? Int { return n }; " + "if let n = x as? Int64 { return Int(n) }; fatalError(\"Match narrow failed\") }(" + v + "))"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "({ (_ x: Any?) -> Double in x as! Double }(" + v + "))"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "({ (_ x: Any?) -> String in x as! String }(" + v + "))"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "({ (_ x: Any?) -> Bool in (x as? Bool) ?? false }(" + v + "))"
     } else if (nm == "map" || xarT15RecordP(ty) != nil) {
         return "({ (_ x: Any?) -> [AnyHashable: Any] in x as! [AnyHashable: Any] }(" + v + "))"
@@ -2364,17 +2364,17 @@ private func xarT18StKtKind(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?)
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if nm == "nil" {
         return "((" + v + " as Any?).let { _x -> _x == null || _x == false })"
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "((" + v + " as Any?).let { _x -> when (_x) { " + "is Long -> _x >= -(1L shl 60) && _x < (1L shl 60); " + "is Int -> true; else -> false } })"
     } else if nm == "int" {
         return "((" + v + " as Any?).let { _x -> _x is Long || _x is Int || _x is java.math.BigInteger })"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "((" + v + " as Any?) is Double)"
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return "((" + v + " as Any?).let { _x -> _x is Long || _x is Int || _x is java.math.BigInteger || _x is Double })"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "((" + v + " as Any?) is String)"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "((" + v + " as Any?).let { _x -> _x == null || _x is Boolean })"
     } else if nm == "map" {
         return "((" + v + " as Any?) is Map<*, *>)"
@@ -2399,11 +2399,11 @@ private func xarT18StKtAs(_ ty0: Any?, _ v: String, _ env: Any?, _ stbl: Any?) -
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
     if (nm == "i64" || nm == "fixnum" || nm == "int") {
         return "((" + v + " as Any?).let { _x -> when (_x) { is Long -> _x; is Int -> _x.toLong(); else -> _x as Long } })"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "((" + v + " as Any?) as Double)"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "((" + v + " as Any?) as String)"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "((" + v + " as Any?).let { _x -> (_x as? Boolean) ?: false })"
     } else if (nm == "map" || xarT15RecordP(ty) != nil) {
         return "((" + v + " as Any?) as Map<Any?, Any?>)"
@@ -2457,7 +2457,7 @@ private func xarT18StKtExpr(_ expr: Any?, _ env: Any?, _ stbl: Any?) -> String {
 private func xarT18StRsAllRecordsP(_ ms: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
     if ms == nil {
         return true
-    } else if xarT15RecordP(xarT18StResolveTy(ms.0, env, stbl)) != nil {
+    } else if (xarT15RecordP(xarT18StResolveTy(ms.0, env, stbl))) != nil {
         return xarT18StRsAllRecordsP(ms.1, env, stbl)
     } else {
         return nil
@@ -2502,19 +2502,19 @@ private func xarT18StRsClassify(_ rawTy: Any?, _ env: Any?, _ stbl: Any?) -> [An
     } else if symbolp(ty) {
         let nm = xarT18StTyName(ty)
         let nom = xarT18StMonoNominalKey(ty, env, stbl)
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return ["i64", nil]
         } else if nm == "int" {
             return ["int", nil]
-        } else if xarStrEq2(nm, "f64", "float") != nil {
+        } else if (xarStrEq2(nm, "f64", "float")) != nil {
             return ["f64", nil]
-        } else if xarStrEq2(nm, "num", "number") != nil {
+        } else if (xarStrEq2(nm, "num", "number")) != nil {
             return ["num", nil]
-        } else if xarStrEq2(nm, "bool", "boolean") != nil {
+        } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
             return ["bool", nil]
         } else if (nm == "str" || nm == "string" || nm == "slice") {
             return ["str", nil]
-        } else if xarStrEq2(nm, "sym", "symbol") != nil {
+        } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return ["sym", nil]
         } else if nm == "map" {
             return ["umap", nil]
@@ -2550,15 +2550,15 @@ private func xarT18StRsClassify(_ rawTy: Any?, _ env: Any?, _ stbl: Any?) -> [An
 /// True when `ty` names a concrete Rust-decidable kind (used to return `false` on disjoint concrete values).
 private func xarT18StRsKnownKindP(_ nm: String, _ ty: Any?, _ env: Any?, _ stbl: Any?) -> Bool {
     return (nm == "nil" ||
-        xarStrEq2(nm, "i64", "fixnum") != nil ||
+        (xarStrEq2(nm, "i64", "fixnum")) != nil ||
         nm == "int" ||
-        xarStrEq2(nm, "f64", "float") != nil ||
-        xarStrEq2(nm, "num", "number") != nil ||
-        xarStrEq2(nm, "bool", "boolean") != nil ||
+        (xarStrEq2(nm, "f64", "float")) != nil ||
+        (xarStrEq2(nm, "num", "number")) != nil ||
+        (xarStrEq2(nm, "bool", "boolean")) != nil ||
         nm == "str" ||
         nm == "string" ||
         nm == "slice" ||
-        xarStrEq2(nm, "sym", "symbol") != nil ||
+        (xarStrEq2(nm, "sym", "symbol")) != nil ||
         nm == "map" ||
         (xarT18StPackedVecType(nm, "rust")) != nil ||
         (xarT18StMonoNominalKey(ty, env, stbl)) != nil)
@@ -2573,35 +2573,35 @@ private func xarT18StRsKindConcrete(_ cls: [Any], _ ty0: Any?, _ ty: Any?, _ nm:
     if !(xarT18StRsKnownKindP(nm, ty, env, stbl)) {
         return xarT18Unsupported("type pattern " + formatSexp(ty0), "rust")
     } else if tag == "i64" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "((" + v + ") >= -(1_i64 << 60) && (" + v + ") < (1_i64 << 60))"
-        } else if (nm == "int" || xarStrEq2(nm, "num", "number") != nil) {
+        } else if (nm == "int" || (xarStrEq2(nm, "num", "number")) != nil) {
             return "true"
         } else {
             return "false"
         }
     } else if tag == "int" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "((" + v + ") >= -(1_i128 << 60) && (" + v + ") < (1_i128 << 60))"
-        } else if (nm == "int" || xarStrEq2(nm, "num", "number") != nil) {
+        } else if (nm == "int" || (xarStrEq2(nm, "num", "number")) != nil) {
             return "true"
         } else {
             return "false"
         }
     } else if tag == "num" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "matches!(" + v + ", " + nname + "::Int(__n) if __n >= -(1_i128 << 60) && __n < (1_i128 << 60))"
         } else if nm == "int" {
             return "matches!(" + v + ", " + nname + "::Int(_))"
-        } else if xarStrEq2(nm, "f64", "float") != nil {
+        } else if (xarStrEq2(nm, "f64", "float")) != nil {
             return "matches!(" + v + ", " + nname + "::F64(_))"
-        } else if xarStrEq2(nm, "num", "number") != nil {
+        } else if (xarStrEq2(nm, "num", "number")) != nil {
             return "true"
         } else {
             return "false"
         }
     } else if tag == "f64" {
-        if (xarStrEq2(nm, "f64", "float") != nil || xarStrEq2(nm, "num", "number") != nil) {
+        if ((xarStrEq2(nm, "f64", "float")) != nil || (xarStrEq2(nm, "num", "number")) != nil) {
             return "true"
         } else {
             return "false"
@@ -2609,9 +2609,9 @@ private func xarT18StRsKindConcrete(_ cls: [Any], _ ty0: Any?, _ ty: Any?, _ nm:
     } else if tag == "bool" {
         if nm == "nil" {
             return "(!(" + v + "))"
-        } else if xarStrEq2(nm, "bool", "boolean") != nil {
+        } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
             return "true"
-        } else if xarStrEq2(nm, "sym", "symbol") != nil {
+        } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "(" + v + ")"
         } else {
             return "false"
@@ -2623,7 +2623,7 @@ private func xarT18StRsKindConcrete(_ cls: [Any], _ ty0: Any?, _ ty: Any?, _ nm:
             return "false"
         }
     } else if tag == "sym" {
-        if xarStrEq2(nm, "sym", "symbol") != nil {
+        if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "true"
         } else {
             return "false"
@@ -2657,19 +2657,19 @@ private func xarT18StRsKindDyn(_ nm: String, _ v: String) -> String {
         return "(" + v + ").is_none()"
     } else if nm == "map" {
         return "mapp(" + v + ")"
-    } else if xarStrEq2(nm, "i64", "fixnum") != nil {
+    } else if (xarStrEq2(nm, "i64", "fixnum")) != nil {
         return "fixnump(" + v + ")"
     } else if nm == "int" {
         return "intp(" + v + ")"
-    } else if xarStrEq2(nm, "f64", "float") != nil {
+    } else if (xarStrEq2(nm, "f64", "float")) != nil {
         return "f64p(" + v + ")"
-    } else if xarStrEq2(nm, "num", "number") != nil {
+    } else if (xarStrEq2(nm, "num", "number")) != nil {
         return "numberp(" + v + ")"
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         return "boolp(" + v + ")"
     } else if (nm == "str" || nm == "string" || nm == "slice") {
         return "stringp(" + v + ")"
-    } else if xarStrEq2(nm, "sym", "symbol") != nil {
+    } else if (xarStrEq2(nm, "sym", "symbol")) != nil {
         return "symbolp(" + v + ")"
     } else if nm == "vec" {
         return "vecp(" + v + ")"
@@ -2701,48 +2701,48 @@ private func xarT18StRsKindOpt(_ innerTy: Any?, _ ty0: Any?, _ ty: Any?, _ nm: S
         } else {
             return "(" + v + ").is_none()"
         }
-    } else if xarStrEq2(nm, "bool", "boolean") != nil {
+    } else if (xarStrEq2(nm, "bool", "boolean")) != nil {
         if itag == "bool" {
             return "true"
         } else {
             return "(" + v + ").is_none()"
         }
     } else if itag == "i64" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "(" + v + ").map_or(false, |__n| __n >= -(1_i64 << 60) && __n < (1_i64 << 60))"
-        } else if (nm == "int" || xarStrEq2(nm, "num", "number") != nil) {
+        } else if (nm == "int" || (xarStrEq2(nm, "num", "number")) != nil) {
             return "(" + v + ").is_some()"
         } else {
             return "false"
         }
     } else if itag == "int" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "(" + v + ").map_or(false, |__n| __n >= -(1_i128 << 60) && __n < (1_i128 << 60))"
-        } else if (nm == "int" || xarStrEq2(nm, "num", "number") != nil) {
+        } else if (nm == "int" || (xarStrEq2(nm, "num", "number")) != nil) {
             return "(" + v + ").is_some()"
         } else {
             return "false"
         }
     } else if itag == "num" {
-        if xarStrEq2(nm, "i64", "fixnum") != nil {
+        if (xarStrEq2(nm, "i64", "fixnum")) != nil {
             return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::Int(__n) if *__n >= -(1_i128 << 60) && *__n < (1_i128 << 60)))"
         } else if nm == "int" {
             return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::Int(_)))"
-        } else if xarStrEq2(nm, "f64", "float") != nil {
+        } else if (xarStrEq2(nm, "f64", "float")) != nil {
             return "(" + v + ").as_ref().map_or(false, |__v| matches!(__v, " + nname + "::F64(_)))"
-        } else if xarStrEq2(nm, "num", "number") != nil {
+        } else if (xarStrEq2(nm, "num", "number")) != nil {
             return "(" + v + ").is_some()"
         } else {
             return "false"
         }
     } else if itag == "bool" {
-        if xarStrEq2(nm, "sym", "symbol") != nil {
+        if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "(" + v + ").unwrap_or(false)"
         } else {
             return "false"
         }
     } else if itag == "f64" {
-        if (xarStrEq2(nm, "f64", "float") != nil || xarStrEq2(nm, "num", "number") != nil) {
+        if ((xarStrEq2(nm, "f64", "float")) != nil || (xarStrEq2(nm, "num", "number")) != nil) {
             return "(" + v + ").is_some()"
         } else {
             return "false"
@@ -2754,7 +2754,7 @@ private func xarT18StRsKindOpt(_ innerTy: Any?, _ ty0: Any?, _ ty: Any?, _ nm: S
             return "false"
         }
     } else if itag == "sym" {
-        if xarStrEq2(nm, "sym", "symbol") != nil {
+        if (xarStrEq2(nm, "sym", "symbol")) != nil {
             return "(" + v + ").is_some()"
         } else {
             return "false"
@@ -2789,25 +2789,25 @@ private func xarT18StRsAsOpt(_ innerTy: Any?, _ ty0: Any?, _ ty: Any?, _ nm: Str
     let idet = ic[1]
     let nname = xarT11NumName(stbl)
     let nom = xarT18StMonoNominalKey(ty, env, stbl)
-    if (itag == "i64" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    if (itag == "i64" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return "((" + v + ").as_ref().unwrap().clone())"
     } else if (itag == "i64" && nm == "int") {
         return "(*((" + v + ").as_ref().unwrap()) as i128)"
-    } else if (itag == "int" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    } else if (itag == "int" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return "(*((" + v + ").as_ref().unwrap()) as i64)"
     } else if (itag == "int" && nm == "int") {
         return "((" + v + ").as_ref().unwrap().clone())"
-    } else if (itag == "num" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    } else if (itag == "num" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return "(match (" + v + ").as_ref().unwrap() { " + nname + "::Int(__n) => *__n as i64, _ => panic!(\"Match narrow failed\") })"
     } else if (itag == "num" && nm == "int") {
         return "(match (" + v + ").as_ref().unwrap() { " + nname + "::Int(__n) => *__n, _ => panic!(\"Match narrow failed\") })"
-    } else if (itag == "num" && xarStrEq2(nm, "f64", "float") != nil) {
+    } else if (itag == "num" && (xarStrEq2(nm, "f64", "float")) != nil) {
         return "(match (" + v + ").as_ref().unwrap() { " + nname + "::F64(__f) => *__f, _ => panic!(\"Match narrow failed\") })"
-    } else if (itag == "bool" && xarStrEq2(nm, "bool", "boolean") != nil) {
+    } else if (itag == "bool" && (xarStrEq2(nm, "bool", "boolean")) != nil) {
         return "((" + v + ").unwrap_or(false))"
-    } else if ((itag == "f64" && xarStrEq2(nm, "f64", "float") != nil) ||
+    } else if ((itag == "f64" && (xarStrEq2(nm, "f64", "float")) != nil) ||
         (itag == "str" && (nm == "str" || nm == "string" || nm == "slice")) ||
-        (itag == "sym" && xarStrEq2(nm, "sym", "symbol") != nil) ||
+        (itag == "sym" && (xarStrEq2(nm, "sym", "symbol")) != nil) ||
         ((itag == "hmap" || itag == "umap") && (nm == "map" || xarT15RecordP(ty) != nil)) ||
         (itag == "pvec" && idet == nm) ||
         (itag == "nom" && nom != nil && idet == nom)) {
@@ -2830,27 +2830,27 @@ private func xarT18StRsAs(_ ty0: Any?, _ opExpr: Any?, _ v: String, _ env: Any?,
         return xarT18StRsAsOpt(det, ty0, ty, nm, v, env, stbl)
     } else if tag == "dyn" {
         return "((" + v + ").clone())"
-    } else if (tag == "i64" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    } else if (tag == "i64" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return v
     } else if (tag == "i64" && nm == "int") {
         return "((" + v + ") as i128)"
-    } else if (tag == "int" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    } else if (tag == "int" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return "((" + v + ") as i64)"
     } else if (tag == "int" && nm == "int") {
         return v
-    } else if (tag == "num" && xarStrEq2(nm, "i64", "fixnum") != nil) {
+    } else if (tag == "num" && (xarStrEq2(nm, "i64", "fixnum")) != nil) {
         return "(match (" + v + ") { " + nname + "::Int(__n) => __n as i64, _ => panic!(\"Match narrow failed\") })"
     } else if (tag == "num" && nm == "int") {
         return "(match (" + v + ") { " + nname + "::Int(__n) => __n, _ => panic!(\"Match narrow failed\") })"
-    } else if (tag == "num" && xarStrEq2(nm, "f64", "float") != nil) {
+    } else if (tag == "num" && (xarStrEq2(nm, "f64", "float")) != nil) {
         return "(match (" + v + ") { " + nname + "::F64(__f) => __f, _ => panic!(\"Match narrow failed\") })"
-    } else if (tag == "num" && xarStrEq2(nm, "num", "number") != nil) {
+    } else if (tag == "num" && (xarStrEq2(nm, "num", "number")) != nil) {
         return v
-    } else if ((tag == "f64" && xarStrEq2(nm, "f64", "float") != nil) ||
-        (tag == "bool" && xarStrEq2(nm, "bool", "boolean") != nil)) {
+    } else if ((tag == "f64" && (xarStrEq2(nm, "f64", "float")) != nil) ||
+        (tag == "bool" && (xarStrEq2(nm, "bool", "boolean")) != nil)) {
         return v
     } else if ((tag == "str" && (nm == "str" || nm == "string" || nm == "slice")) ||
-        (tag == "sym" && xarStrEq2(nm, "sym", "symbol") != nil) ||
+        (tag == "sym" && (xarStrEq2(nm, "sym", "symbol")) != nil) ||
         ((tag == "hmap" || tag == "umap") && (nm == "map" || xarT15RecordP(ty) != nil)) ||
         (tag == "pvec" && det == nm) ||
         (tag == "nom" && nom != nil && det == nom)) {

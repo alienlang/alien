@@ -354,7 +354,7 @@ pub fn xae_t12_raise_tapp(texpr: Val, smap: Val) -> Val {
 /// checked over the whole program by `xae-t12-sc-walk`.
 pub fn xae_t12_chk_binder_tp_own(texpr: Val, smap: Val, tpset: Val) -> Val {
     if (al_truthy(&(xae_t12_binder_tp_p(texpr, smap, tpset))) &&
-        (!(al_map_get_or(smap, sym("__all_tparams"), HashMap::new())).contains_key(string_downcase(head(tail(texpr)).to_string())))) {
+        (!((al_map_get_or(smap, sym("__all_tparams"), HashMap::new())).contains_key(string_downcase(head(tail(texpr)).to_string()))))) {
         xae_t12_chk_binder_tp(texpr, smap, tpset)
     } else {
         true
@@ -1710,7 +1710,7 @@ pub fn xae_t12_field_refined_p(sp: Val, smap: Val) -> Val {
     if (!pairp(sp)) {
         None
     } else if (symbolp(head(sp)) && (!head(sp).is_none()) && pairp(tail(sp)) && tail(tail(sp)).is_none()) {
-        (!(xae_t12_refine_of(head(tail(sp)), smap, HashMap::new())).is_none())
+        (!((xae_t12_refine_of(head(tail(sp)), smap, HashMap::new())).is_none()))
     } else {
         xae_t12_any_refined_field_p(sp, smap)
     }
@@ -1787,7 +1787,13 @@ pub fn xae_t12_fv_binder_head_p(s: String) -> bool {
                         (s == "bind") ||
                         (
                             (s == "mv-let") ||
-                            ((s == "case") || ((s == "match") || ((s == "recv-match") || (s == "cond"))))
+                            (
+                                (s == "if-some") ||
+                                (
+                                    (s == "when-some") ||
+                                    ((s == "case") || ((s == "match") || ((s == "recv-match") || (s == "cond"))))
+                                )
+                            )
                         )
                     )
                 )
@@ -2243,7 +2249,7 @@ pub fn xae_t12_ctr_elems(u: Val, smap: Val) -> Val {
     } else {
         let h = string_downcase(head(u).to_string());
         let n = xae_proper_list_len_loop(u, 0);
-        if (!(xae_lookup_tdecl_arity(h, smap)).is_none()) {
+        if (!((xae_lookup_tdecl_arity(h, smap)).is_none())) {
             None
         } else if ((n == 2) &&
             ((h == "list") || (h == "vec") || (h == "vector") || (h == "pvec") || (h == "!vec"))) {
@@ -2476,6 +2482,13 @@ pub fn xae_t12_fv_push_binder(e: Val, sc: Val, smap: Val, rem: Val) -> Val {
         xae_t12_fv_push_bnd_specs(bs, sc, None, smap, xae_t12_fv_push_inits(bs, sc, xae_t12_fv_push_body(tail(tail(e)), nsc, rem)))
     } else if (hs == "let*") {
         xae_t12_fv_push_bnd_specs(bs, sc, true, smap, xae_t12_fv_push_inits_seq(bs, sc, xae_t12_fv_push_body(tail(tail(e)), nsc, rem)))
+    } else if ((hs == "if-some") || (hs == "when-some")) {
+        let sbs = (if (pairp(bs) && symbolp(head(bs))) { vec![bs] } else { bs });
+        let snsc = xae_t12_fv_add_names(sbs, sc);
+        let rest = tail(tail(e));
+        let then_es = (if (hs == "if-some") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-some") && pairp(rest)) { tail(rest) } else { None });
+        xae_t12_fv_push_bnd_specs(sbs, sc, true, smap, xae_t12_fv_push_inits_seq(sbs, sc, xae_t12_fv_push_body(then_es, snsc, xae_t12_fv_push_body(else_es, sc, rem))))
     } else if ((hs == "bind") || (hs == "mv-let")) {
         xae_t12_fv_push_var_specs(bs, nsc, smap, cons(
             cons((if pairp(tail(tail(e))) { head(tail(tail(e))) } else { None }), sc),
@@ -2969,7 +2982,7 @@ pub fn xae_t12_ctr_alias_part(rawt: Val, smap: Val, tpset: Val, to: Val) -> Val 
 /// is a container or a nullable container whose elements may be refined; nil otherwise.
 pub fn xae_t12_ctr_alias_rhs(nm: String, smap: Val, n: i64) -> Val {
     let arec = (if (n > 16) { None } else { xae_lookup_alias(nm, smap) });
-    if (arec.is_none() || (!(al_at(arec, 0)).is_none())) {
+    if (arec.is_none() || (!((al_at(arec, 0)).is_none()))) {
         None
     } else {
         let u = xae_t12_unwrap_opt(al_at(arec, 1));
@@ -3215,7 +3228,7 @@ pub fn xae_t12_ctr_tps(f: Val, hn: String) -> Val {
         pairp(head(tail(f))) &&
         pairp(nth(2, f)) &&
         symbolp(head(nth(2, f))) &&
-        (!(head(nth(2, f))).is_none()) &&
+        (!((head(nth(2, f))).is_none())) &&
         (!(al_truthy(&({
             let h = string_downcase((head(nth(2, f))).to_string());
             ((h == "def") || (h == "defun"))
@@ -3281,7 +3294,10 @@ pub fn xae_t12_req_method_p(m: Val) -> bool {
                                 pairp(tail(tail(m))) &&
                                 (
                                     symbolp(nth(2, m)) &&
-                                    ((!(nth(2, m)).is_none()) && (((nth(2, m)).to_string() == "->") && pairp(tail(tail(tail(m))))))
+                                    (
+                                        (!((nth(2, m)).is_none())) &&
+                                        (((nth(2, m)).to_string() == "->") && pairp(tail(tail(tail(m)))))
+                                    )
                                 )
                             )
                         )
@@ -3390,7 +3406,7 @@ pub fn xae_t12_tp_chk_loop(stk: Val, smap: Val, tps: Val) -> Val {
         } else if (((m == 2) || (m == 3)) &&
             (xae_proper_list_len_loop(x, 0) == 2) &&
             al_truthy(&(xae_proper_list_p(x))) &&
-            (!(tail(xae_split_ret_refinement_tp(x, smap, tps))).is_none())) {
+            (!((tail(xae_split_ret_refinement_tp(x, smap, tps))).is_none()))) {
             xae_t12_tp_chk_loop(cons(cons(head(x), 1), rem), smap, tps)
         } else if al_truthy(&(xae_t12_fn_type_p(x))) {
             xae_t12_tp_chk_loop(xae_t12_tp_push(head(tail(x)), 0, xae_t12_tp_push(tail(tail(x)), 0, rem)), smap, tps)
@@ -3720,6 +3736,13 @@ pub fn xae_t12_sc_push(x: Val, hs: String, env: Val, stk: Val, smap: Val) -> Val
         xae_t12_sc_push_bnd_specs(xae_t12_nth_or(1, x), env, None, xae_t12_sc_push_inits(xae_t12_nth_or(1, x), env, xae_t12_sc_push_list(xae_t12_tail(2, x), xae_t12_sc_env_add(xae_t12_nth_or(1, x), env), stk)), smap)
     } else if (hs == "let*") {
         xae_t12_sc_push_bnd_specs(xae_t12_nth_or(1, x), env, true, xae_t12_sc_push_seq(xae_t12_nth_or(1, x), env, xae_t12_tail(2, x), stk), smap)
+    } else if ((hs == "if-some") || (hs == "when-some")) {
+        let bs0 = xae_t12_nth_or(1, x);
+        let sbs = (if (pairp(bs0) && symbolp(head(bs0))) { vec![bs0] } else { bs0 });
+        let rest = xae_t12_tail(2, x);
+        let then_es = (if (hs == "if-some") { (if pairp(rest) { vec![head(rest)] } else { None }) } else { rest });
+        let else_es = (if ((hs == "if-some") && pairp(rest)) { tail(rest) } else { None });
+        xae_t12_sc_push_bnd_specs(sbs, env, true, xae_t12_sc_push_seq(sbs, env, then_es, xae_t12_sc_push_list(else_es, env, stk)), smap)
     } else if (hs == "lambda") {
         xae_t12_sc_push_lam(xae_t12_nth_or(1, x), xae_t12_tail(2, x), env, stk, smap)
     } else if ((hs == "bind") || (hs == "mv-let")) {
@@ -4050,6 +4073,13 @@ pub fn xae_t12_sc_chk_node(x: Val, hs: String, env: Val, smap: Val) -> Val {
         xae_t12_sc_chk_let(xae_t12_nth_or(1, x), hs, head(env), smap, tps)
     } else if (hs == "let*") {
         xae_t12_sc_chk_seq(xae_t12_nth_or(1, x), head(env), smap, tps)
+    } else if ((hs == "if-some") || (hs == "when-some")) {
+        let bs = xae_t12_nth_or(1, x);
+        if (pairp(bs) && pairp(head(bs))) {
+            xae_t12_sc_chk_seq(bs, head(env), smap, tps)
+        } else {
+            true
+        }
     } else if ((hs == "bind") || (hs == "mv-let")) {
         xae_t12_sc_chk_vars(xae_t12_nth_or(1, x), hs, xae_t12_fv_add_names(xae_t12_nth_or(1, x), head(env)), smap, tps)
     } else {
@@ -4172,7 +4202,7 @@ pub fn xae_t12_priv_hit(stk: Val, privmap: Val) -> Val {
             xae_t12_priv_hit(xae_t12_vec_onto(x, al_wrap((x.len() - 1)), tail(stk)), privmap)
         } else if (symbolp(x) &&
             (!x.is_none()) &&
-            (!(xae_mod_priv_hit(string_downcase(x.to_string()), privmap)).is_none())) {
+            (!((xae_mod_priv_hit(string_downcase(x.to_string()), privmap)).is_none()))) {
             xae_mod_priv_hit(string_downcase(x.to_string()), privmap)
         } else {
             xae_t12_priv_hit(tail(stk), privmap)
@@ -4319,7 +4349,7 @@ pub fn xae_t12_ctral_name(u: Val, smap: Val, tpset: Val) -> String {
 /// plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
 pub fn xae_t12_ctral_rhs(nm: String, smap: Val, n: i64) -> Val {
     let arec = (if (n > 16) { None } else { xae_lookup_alias(nm, smap) });
-    if (arec.is_none() || (!(al_at(arec, 0)).is_none())) {
+    if (arec.is_none() || (!((al_at(arec, 0)).is_none()))) {
         None
     } else {
         let u = xae_t12_unwrap_opt(al_at(arec, 1));

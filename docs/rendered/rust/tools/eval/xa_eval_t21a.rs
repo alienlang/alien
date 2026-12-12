@@ -641,7 +641,7 @@ fn xae_t21a_base_target(ty: Val, tpset: Val, smap: Val, depth: i64) -> Val {
             None
         } else if smap.contains_key(string_to_symbol(concat("__nt_base:", s))) {
             s
-        } else if (!(xae_lookup_alias(s, smap)).is_none()) {
+        } else if (!((xae_lookup_alias(s, smap)).is_none())) {
             let ar = xae_lookup_alias(s, smap);
             if (al_at(ar, 0)).is_none() {
                 xae_t21a_base_target(al_at(ar, 1), HashMap::new(), smap, al_wrap((depth + 1)))
@@ -657,7 +657,7 @@ fn xae_t21a_base_target(ty: Val, tpset: Val, smap: Val, depth: i64) -> Val {
             hs
         } else if al_truthy(&(xae_t12_refine_p(ty, smap, tpset))) {
             xae_t21a_base_target(head(ty), tpset, smap, al_wrap((depth + 1)))
-        } else if (!(xae_lookup_alias(hs, smap)).is_none()) {
+        } else if (!((xae_lookup_alias(hs, smap)).is_none())) {
             let ar = xae_lookup_alias(hs, smap);
             xae_t21a_base_target(al_at(ar, 1), xae_tparam_set(al_at(ar, 0), HashMap::new()), smap, al_wrap((depth + 1)))
         } else {
@@ -1067,7 +1067,7 @@ pub fn xae_t21a_qual_nt_ok_p(is_amp: bool, s: String, smap: Val) -> bool {
         if al_truthy(&(is_amp)) {
             is_amp
         } else {
-            (!(al_map_get_or(smap, string_to_symbol(concat("__nt_affine:", s)), None)).is_none())
+            (!((al_map_get_or(smap, string_to_symbol(concat("__nt_affine:", s)), None)).is_none()))
         }
     } else {
         None
@@ -1315,7 +1315,7 @@ fn xae_t21a_decl_names(hn: String, f: Val, smap: Val) -> Val {
     let hdr = head(tail(f));
     let h = xae_def_hdr_name(hdr);
     let nm = (if h.is_none() { "" } else { string_downcase(h.to_string()) });
-    if ((nm == "") || (!(smap.get(string_to_symbol(concat("__nt_base:", nm)))).is_none())) {
+    if ((nm == "") || (!((smap.get(string_to_symbol(concat("__nt_base:", nm)))).is_none()))) {
         None
     } else if (hn == "data") {
         reverse(xae_t21a_variant_names(tail(tail(f)), vec![concat(nm, "-p")]))
@@ -2474,7 +2474,7 @@ pub fn xae_t21n_disp(tnm: String, m: String, d: Val, cx: Val) -> Val {
             if ((!al_truthy(&(ok))) || bl.is_none()) {
                 None
             } else if ((al_truthy(&(xae_t21n_ment_p(bl, al_at(cx, 1)))) || (al_at(cx, 1)).contains_key(hn)) &&
-                (!(xae_t21n_bdef(bi, tnm, m, cx)).is_none())) {
+                (!((xae_t21n_bdef(bi, tnm, m, cx)).is_none()))) {
                 string_to_symbol(xae_t21n_spec_name("b", concat(tnm, " ", hn, " ", m), bl))
             } else if (al_at(cx, 1)).contains_key(hn) {
                 xae_impl_fn_sym(tnm, hn, m)
@@ -2545,7 +2545,7 @@ pub fn xae_t21n_builtin_ty_p(h: String) -> bool {
         xae_str_pfx_p(h, " dyn:"),
         || al_or(
             xae_str_pfx_p(h, "__struct_ dyn:"),
-            || (!(member(
+            || (!((member(
                 h,
                 vec![
                     "any",
@@ -2571,7 +2571,7 @@ pub fn xae_t21n_builtin_ty_p(h: String) -> bool {
                     "f32-vec",
                     "u8-vec"
                 ]
-            )).is_none())
+            )).is_none()))
         )
     )
 }
@@ -2588,7 +2588,7 @@ pub fn xae_t21n_impl_ok_p(tn: String, ty: Val, cx: Val, d: i64) -> bool {
     } else if (!(al_truthy(&(xae_t21n_known_ty_p(ty, tn, cx))))) {
         true
     } else if symbolp(ty) {
-        if (!(al_at(cx, 5)).contains_key(ty.to_string())) {
+        if (!((al_at(cx, 5)).contains_key(ty.to_string()))) {
             xae_t21n_conc_impl_p(tn, ty.to_string(), ents)
         } else {
             None
@@ -2840,7 +2840,7 @@ pub fn xae_t21n_chk_calls(trs: Val, d: Val, cx: Val) -> bool {
 
 /// True when static type `d` mentions a type variable of the template being rewritten (context slot 6).
 pub fn xae_t21n_abs_ment_p(d: Val, cx: Val) -> bool {
-    (if (!(al_at(cx, 6)).is_none()) { xae_t21n_open_p(d, al_at(al_at(cx, 6), 1)) } else { None })
+    (if (!((al_at(cx, 6)).is_none())) { xae_t21n_open_p(d, al_at(al_at(cx, 6), 1)) } else { None })
 }
 
 /// Checks a call of a method of trait `tn` at receiver `d` over the template's own type variables as the compiler's
@@ -3131,7 +3131,7 @@ pub fn xae_t21n_gspec(h: String, atys: Val, cx: Val) -> Val {
         let (ok, b) = xae_t21n_gmatch(ptys, atys, xae_tparam_set(tps, HashMap::new()), al_at(al_at(cx, 0), 0), true, HashMap::new());
         let bl = (if al_truthy(&(ok)) { xae_t21n_binds_list(tps, b, None) } else { None });
         let bc = xae_t21n_fill_unbound(tps, b);
-        let _ab = if (!(al_at(cx, 6)).is_none()) {
+        let _ab = if (!((al_at(cx, 6)).is_none())) {
             xae_t21n_gcs_walk(al_at(sig, 6), al_at(sig, 4), bc, (|trs, bt| {
                 xae_t21n_ent_open(trs, bt, cx)
             }))
@@ -3891,7 +3891,7 @@ pub fn xae_t21n_dflt_ms(ds: Val, tnm: String, tp: String, tg: Val, items: Val, c
         } else {
             ""
         };
-        xae_t21n_dflt_ms(tail(ds), tnm, tp, tg, items, cx, if ((m == "") || (!(xae_t21n_item_def(items, m)).is_none()) || (!pairp(tail(tail(d))))) {
+        xae_t21n_dflt_ms(tail(ds), tnm, tp, tg, items, cx, if ((m == "") || (!((xae_t21n_item_def(items, m)).is_none())) || (!pairp(tail(tail(d))))) {
             acc
         } else {
             {

@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=2
+// effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -502,11 +502,55 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
     };
     let ex_m = xal_as_exec_self(vec!["--alien-s", "--file", src_path, "--module", "Foo.end"]);
     let ex_p = xal_as_exec_self(vec!["--alien-s", "--file", src_path, "--import-prelude", "--prelude-module", "Foo.Bar"]);
+    let pure_p = concat(as_dir, "/pure_mod.aln");
+    let _wp = write_file(pure_p, "(def f ((x i64)) -> i64 (+ x 1))\n");
+    let ex_pm = xal_as_exec_self(vec!["--file", pure_p, "--module", "Bad\naxiom evil : False"]);
+    let badlet_p = concat(as_dir, "/bad_let.aln");
+    let _wb = write_file(badlet_p, "(def f () (let (x) x))\n");
+    let ex_bl = xal_as_exec_self(vec!["--file", badlet_p]);
+    let bl_ok = ((!(nth(0, ex_bl) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_bl), "Backtrace"))))));
+    let sym_tgt = concat(as_dir, "/sym_tgt.txt");
+    let sym_out = concat(as_dir, "/sym.out");
+    let _wtgt = write_file(sym_tgt, "KEEP");
+    let _wln = sys_exec(vec!["/bin/ln", "-s", sym_tgt, sym_out], "");
+    let ex_sym = xal_as_exec_self(vec!["--file", pure_p, "--out", sym_out]);
+    let sym_ok = ((!(nth(0, ex_sym) == 0)) && (read_file(sym_tgt) == "KEEP"));
+    let ex_ali = xal_as_exec_self(vec!["--file", pure_p, "--out", pure_p]);
+    let ali_ok = (if (!(nth(0, ex_ali) == 0)) { xal_str_contains_p(read_file(pure_p), "(def f") } else { None });
+    let ex_dir = xal_as_exec_self(vec!["--file", pure_p, "--out", as_dir]);
+    let dir_ok = ((!(nth(0, ex_dir) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_dir), "Backtrace"))))));
+    let ex_dd = xal_as_exec_self(vec!["--file", pure_p, "--", "--bogus"]);
+    let dd_ok = (!(nth(0, ex_dd) == 0));
     let ok = if al_truthy(&(gen_ok)) {
-        (
-            (nth(0, ex_ok) == 0) &&
-            ((!(nth(0, ex_bad) == 0)) && ((!(nth(0, ex_m) == 0)) && (!(nth(0, ex_p) == 0))))
-        )
+        if (nth(0, ex_ok) == 0) {
+            if (!(nth(0, ex_bad) == 0)) {
+                if (!(nth(0, ex_m) == 0)) {
+                    if (!(nth(0, ex_p) == 0)) {
+                        if (!(nth(0, ex_pm) == 0)) {
+                            if al_truthy(&(bl_ok)) {
+                                if al_truthy(&(sym_ok)) {
+                                    (if al_truthy(&(ali_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };

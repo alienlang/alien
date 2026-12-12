@@ -20,7 +20,7 @@ fun xatAllDigits(s: Any?, idx: Any?, n: Any?): Any? {
 
 // Validate and store `--only N` (strictly 0..23).
 fun xatParseOnly(cfg: Any?, v: Any?): Any? {
-    if (v.size > 0L && v.size <= 2L && xatAllDigits(v, 0L, v.size) != null && v.toLong() < 24L) {
+    if (v.size > 0L && v.size <= 2L && (xatAllDigits(v, 0L, v.size)) != null && v.toLong() < 24L) {
         return (cfg + ("only" to v.toLong()))
     } else {
         return (cfg + ("bad-arg" to "--only expects a phase number 0..23, got '" + xatTrunc(v, 40L) + "'"))
@@ -29,7 +29,7 @@ fun xatParseOnly(cfg: Any?, v: Any?): Any? {
 
 // Validate and store `--jobs N` (strictly 1..64).
 fun xatParseJobs(cfg: Any?, v: Any?): Any? {
-    if (v.size > 0L && v.size <= 2L && xatAllDigits(v, 0L, v.size) != null) {
+    if (v.size > 0L && v.size <= 2L && (xatAllDigits(v, 0L, v.size)) != null) {
         val n = v.toLong()
         if (n >= 1L && n <= 64L) {
             return (cfg + ("jobs" to n))
@@ -62,13 +62,13 @@ fun xatParsePhasesLoop(s: Any?, acc: Any?): Any? {
     val tok = if (c < 0L) s else sub(s, 0L, c)
     if (!(tok.size > 0L &&
         tok.size <= 2L &&
-        xatAllDigits(tok, 0L, tok.size) != null &&
+        (xatAllDigits(tok, 0L, tok.size)) != null &&
         tok.toLong() < 24L)) {
         return Pair("--phases expects comma-separated numbers 0..23, got '" + xatTrunc(s, 40L) + "'", null)
     } else {
         val p = tok.toLong()
         when {
-            xatIntInList(p, acc) != null -> {
+            (xatIntInList(p, acc)) != null -> {
                 return Pair("--phases contains duplicate phase " + p.toString(), null)
             }
             c < 0L -> {
@@ -99,14 +99,17 @@ fun xatParseArgsLoop(args: Any?, cfg: Any?): Any? {
         val a = args.first
         val rem = args.second
         when {
-            (member(
+            ((member(
                     a,
                     listOf(
                         "--dir", "--compiler", "--eval", "--linker", "--cli", "--only", "--phases",
                         "--jobs", "--skip-out", "--summary-out", "--work-dir", "--regress-dir"
                     )
-                ) != null &&
-                (rem == null || rem.first == "" || xatStartswith(rem.first, "--") != null || rem.first == "-h")) -> {
+                )) != null &&
+                (rem == null ||
+                    rem.first == "" ||
+                    (xatStartswith(rem.first, "--")) != null ||
+                    rem.first == "-h")) -> {
                 return (cfg + ("bad-arg" to "missing value for " + a))
             }
             (a == "--dir" && pairp(rem)) -> {
@@ -214,7 +217,7 @@ fun xatDarwinPhase(n: Any?, cfg: Any?, td: Any?): Any? {
     val phase = n.toString()
     val label = "Phase " + phase + ": Linux ELF/kernel or unported fixtures"
     appendFile(xatPathJoin(td, "skips.log"), "Darwin|" + label + "\n")
-    if (!(xatIntInList(n, listOf(1L, 6L, 7L, 8L, 9L, 17L, 18L, 19L, 21L)) != null)) {
+    if (!((xatIntInList(n, listOf(1L, 6L, 7L, 8L, 9L, 17L, 18L, 19L, 21L))) != null)) {
         return "xat-skipped"
     } else {
         val root = xatSlRoot(cfg["dir"])
@@ -367,7 +370,7 @@ fun xatOrderPhaseDeps(phases: Any?, defer3: Any?): Any? {
                 return phases
             }
         }
-        (phases.first == 3L && xatIntInList(1L, phases.second) != null) -> {
+        (phases.first == 3L && (xatIntInList(1L, phases.second)) != null) -> {
             return xatOrderPhaseDeps(phases.second, true)
         }
         else -> {
@@ -956,7 +959,7 @@ fun xatSplitLinesLoop(s: Any?, idx: Any?, n: Any?, acc: Any?): Any? {
 
 // Validate a 1..9 digit unsigned decimal counter parsed from a worker summary file.
 fun xatValidUintP(s: Any?): Any? {
-    return (s.size > 0L && s.size <= 9L && xatAllDigits(s, 0L, s.size) != null)
+    return (s.size > 0L && s.size <= 9L && (xatAllDigits(s, 0L, s.size)) != null)
 }
 
 // Drop empty lines from parsed worker summary failure lists.
@@ -1257,8 +1260,8 @@ fun xatResolveDefaults(cfg: Any?): Any? {
     val root0 = if (sd == "") "" else xatDirname(sd)
     val root = run {
         if (!(root0 == "") &&
-            xatStatExists(xatPathJoin(root0, "src/xa_ir_asm.aln")) != null &&
-            xatStatExists(xatPathJoin(root0, "tests/regress/README")) != null) {
+            (xatStatExists(xatPathJoin(root0, "src/xa_ir_asm.aln"))) != null &&
+            (xatStatExists(xatPathJoin(root0, "tests/regress/README"))) != null) {
             root0
         } else {
             ""

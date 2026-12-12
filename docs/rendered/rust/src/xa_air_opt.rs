@@ -1385,7 +1385,7 @@ pub fn xa_air_opt_rn_get(rn: Val, b: Val) -> Val {
 /// True when block `b` is reachable in a rank table.
 pub fn xa_air_opt_rn_has(rn: Val, b: Val) -> Val {
     if i64_vecp(rn) {
-        (!(xa_air_opt_rn_get(rn, b)).is_none())
+        (!((xa_air_opt_rn_get(rn, b)).is_none()))
     } else {
         rn.contains_key(b)
     }
@@ -3293,7 +3293,7 @@ pub fn xa_air_opt_loop_st_wf_checks(m: Val) -> Val {
                         (xa_air_opt_loop_st_n(um, "lp_wf", sym("lv-wfh")) == 0) &&
                         (
                             (xa_air_opt_loop_st_n(um, "lp_wf", "call.rt") == 2) &&
-                            (!(head(xa_air_verify_mod_opts(um, true))).is_none())
+                            (!((head(xa_air_verify_mod_opts(um, true))).is_none()))
                         )
                     )
                 ),
@@ -3318,7 +3318,7 @@ pub fn xa_air_opt_loop_st_wf_checks(m: Val) -> Val {
                         (xa_air_opt_loop_st_n(ucm, "lp_const", sym("lv-wfh")) == 0) &&
                         (
                             (xa_air_opt_loop_st_n(ucm, "lp_const", "l.fadd") == 1) &&
-                            (!(head(xa_air_verify_mod_opts(ucm, true))).is_none())
+                            (!((head(xa_air_verify_mod_opts(ucm, true))).is_none()))
                         )
                     )
                 ),
@@ -3717,7 +3717,7 @@ pub fn xa_air_pwf_ro_scan_insts(insts: Val, i: Val, n: Val, cs: Val) -> Val {
         let ins = xa_air_v_inst_at(insts, i);
         let op = xa_air_pwf_op(ins);
         let args = xa_air_inst_args(ins);
-        if (al_truthy(&(xa_air_pwf_safe_op_p(op))) && (!(op == "l.store")) && (!(op == "l.storex"))) {
+        if al_truthy(&(xa_air_pwf_ro_op_p(op))) {
             xa_air_pwf_ro_scan_insts(insts, al_wrap((i + 1)), n, cs)
         } else if ((op == "call.rt") &&
             pairp(args) &&

@@ -3155,7 +3155,7 @@ fn xaf_first_pool_err_idx(res_map: XafzPoolResMap, i: i64, total: i64) -> i64 {
         total
     } else if (!res_map.contains_key(i)) {
         i
-    } else if (!(al_at(res_map.get(i), 1)).is_none()) {
+    } else if (!((al_at(res_map.get(i), 1)).is_none())) {
         i
     } else {
         xaf_first_pool_err_idx(res_map, al_wrap((i + 1)), total)
@@ -3388,10 +3388,10 @@ fn xaf_m_uint_flag_spec(a: String) -> Val {
 /// True for the flags that take one tool-path value stored under the flag name without its `--`.
 // local
 fn xaf_m_path_flag_p(a: String) -> bool {
-    (!(member(
+    (!((member(
         a,
         vec!["--compiler", "--eval", "--air-eval", "--opt", "--ir-verifier", "--lean", "--lean-bin"]
-    )).is_none())
+    )).is_none()))
 }
 
 /// Consume the value of a validated numeric flag described by SPEC and continue parsing.

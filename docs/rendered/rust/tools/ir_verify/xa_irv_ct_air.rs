@@ -1152,7 +1152,7 @@ pub fn xct_reach_secret_p(c: XaiCfgMap, v: Val) -> bool {
         xav_list_any_p(
             (|id: String| -> bool {
                 let r = xct_rg_get(c, id);
-                ((!(al_at(r, 0)).is_none()) || (!(al_at(r, 1)).is_none()))
+                ((!((al_at(r, 0)).is_none())) || (!((al_at(r, 1)).is_none())))
             }),
             map_keys(xct_rs(v))
         )
@@ -2101,7 +2101,7 @@ pub fn xct_parse_idx_list(s: String, i: i64, acc: i64, have: bool, out: Vec<Val>
     } else if ((al_at(s, i) >= 48) && (al_at(s, i) <= 57) && (acc < 100000)) {
         xct_parse_idx_list(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), true, out, ovr)
     } else if (al_truthy(&(have)) &&
-        (!(xct_suffix_kind(al_at(s, i))).is_none()) &&
+        (!((xct_suffix_kind(al_at(s, i))).is_none())) &&
         ((al_wrap((i + 1)) == s.len()) || (al_at(s, al_wrap((i + 1))) == 44))) {
         xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
     } else if (al_truthy(&(have)) && al_truthy(&(xct_struct_open_p(s, i)))) {
@@ -2968,7 +2968,7 @@ pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
         xct_def(c, dst, xct_mul(a, b))
     } else if (op == "l.and") {
         xct_def(if (symbolp(nth(0, args)) &&
-                (!(nth(0, args)).is_none()) &&
+                (!((nth(0, args)).is_none())) &&
                 al_truthy(&(xct_known_p(b))) &&
                 (xct_ko(b) == 7)) {
             map_put(c, "cdefs", map_put(c.get("cdefs"), concat("t7:", dst), (nth(0, args)).to_string()))
@@ -3002,7 +3002,7 @@ pub fn xct_eval_cmp(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> Va
         c
     } else {
         let same = ((!va.is_none()) && (va == vb));
-        let c1 = if (symbolp(nth(0, args)) && (!(nth(0, args)).is_none())) {
+        let c1 = if (symbolp(nth(0, args)) && (!((nth(0, args)).is_none()))) {
             map_put(c, "cdefs", map_put(c.get("cdefs"), dst, vec![
                 (&op[2..op.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                 (nth(0, args)).to_string(),

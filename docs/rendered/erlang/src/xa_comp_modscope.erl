@@ -2509,7 +2509,12 @@ xa_obj_fs_x64_tramp(D, Flbl, Idx, FnLblMap, Td, Need) ->
     Params = xa_ffi_exp_params(D),
     RetTy = al_str(xa_ffi_exp_ret(D)),
     OnErr = xa_ffi_exp_on_error(D),
-    Clone0 = xa_be_x64_leaf_clone_try(D, Flbl, Idx, Td),
+    Untag0 = xa_be_x64_leaf_untag_clone_try(D, Flbl, Idx, Td),
+    Clone0 = case (Untag0 =:= nil orelse Untag0 =:= []) of
+        true -> xa_be_x64_leaf_clone_try(D, Flbl, Idx, Td);
+        false -> Untag0
+    end,
+    UntagP = (not (Untag0 =:= nil orelse Untag0 =:= [])),
     ClRes = case (not (Clone0 =:= nil orelse Clone0 =:= [])) of
         true -> al_cons(Clone0, Need);
         false -> case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
@@ -2544,7 +2549,10 @@ xa_obj_fs_x64_tramp(D, Flbl, Idx, FnLblMap, Td, Need) ->
                 false -> al_cons([10, 11, 0], G0a)
             end,
             G1 = al_cons([5, "ne", LSlow], xa_be_x64_leaf_chk_args_td(Params, nil, G0)),
-            G2 = xa_be_x64_leaf_tag_args_td(Params, 0, 0, 0, nil, al_cons([0, LTag], G1)),
+            G2 = case al_truthy(UntagP) of
+                true -> al_cons([0, LTag], G1);
+                false -> xa_be_x64_leaf_tag_args_td(Params, 0, 0, 0, nil, al_cons([0, LTag], G1))
+            end,
             S0 = [[27, 11, 11] | [[0, LSlow]]],
             S1 = case al_truthy(Has64) of
                 true -> al_cons([5, "ne", LOvf], xa_be_x64_leaf_chk_args_td(Params, nil, S0));
@@ -3294,7 +3302,12 @@ xa_obj_fs_a64_tramp(D, Flbl, Idx, FnLblMap, Need) ->
     Params = xa_ffi_exp_params(D),
     RetTy = al_str(xa_ffi_exp_ret(D)),
     OnErr = xa_ffi_exp_on_error(D),
-    Clone0 = xa_be_a64_leaf_clone_try(D, Flbl, Idx),
+    Untag0 = xa_be_a64_leaf_untag_clone_try(D, Flbl, Idx),
+    Clone0 = case (Untag0 =:= nil orelse Untag0 =:= []) of
+        true -> xa_be_a64_leaf_clone_try(D, Flbl, Idx);
+        false -> Untag0
+    end,
+    UntagP = (not (Untag0 =:= nil orelse Untag0 =:= [])),
     ClRes = case (not (Clone0 =:= nil orelse Clone0 =:= [])) of
         true -> al_cons(Clone0, Need);
         false -> case (not al_truthy(xa_obj_fs_call_sig_ok_p(Params, RetTy))) of
@@ -3335,7 +3348,10 @@ xa_obj_fs_a64_tramp(D, Flbl, Idx, FnLblMap, Need) ->
                 al_cons([cbnz, 9, LSlow], _Th3)
             end,
             G1 = xa_be_a64_leaf_check_args(Params, 0, LSlow, G0),
-            G2 = xa_be_a64_leaf_tag_args(Params, 0, al_cons([lbl, LTag], G1)),
+            G2 = case al_truthy(UntagP) of
+                true -> al_cons([lbl, LTag], G1);
+                false -> xa_be_a64_leaf_tag_args(Params, 0, al_cons([lbl, LTag], G1))
+            end,
             S0 = xa_be_a64_leaf_check_args(Params, 0, LOvf, [[lbl, LSlow]]),
             S1 = begin
                 _Th1_1 = S0,

@@ -103,7 +103,7 @@ func xaireCallRt(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeState) -> Any? 
                     vals,
                     xaireOkStar(
                         (dc(xaireDeref(nth(0, vals), dgen)))(),
-                        (xaireTagHeadP(dc, "xaire-clo") != nil ? (true, [xaireWrapArena(xaireMkFut(nth(0, vals)), astk)]) : xaireTrap("type", "rt_b_future expects closure"))
+                        ((xaireTagHeadP(dc, "xaire-clo")) != nil ? (true, [xaireWrapArena(xaireMkFut(nth(0, vals)), astk)]) : xaireTrap("type", "rt_b_future expects closure"))
                     )
                 )
             case "rt_b_futurep", "rt_b_strbufp":
@@ -364,13 +364,13 @@ private func xaireCallRtNumStr(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeS
                                     (idx(xaireResolveIdx(nth(1, vals), Int64(dv.count), rname)))(),
                                     (true, [xaireWrapArena(vecSet(dv, idx, nth(2, vals)), astk)])
                                 )
-                            } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+                            } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
                                 let fs = nth(2, dv)
                                 return xaireOkStar(
                                     (idx(xaireResolveIdx(nth(1, vals), xaireListLen(fs), rname)))(),
                                     (true, [xaireWrapArena(xaireMkStruct(nth(1, dv), xaireListSet(fs, idx, nth(2, vals))), astk)])
                                 )
-                            } else if (xaireTagHeadP(dv, "xaire-href") != nil &&
+                            } else if ((xaireTagHeadP(dv, "xaire-href")) != nil &&
                                 nth(2, dv) == 5 &&
                                 xaireHrefHdrKind(nth(1, dv), mem) == 104) {
                                 let addr = nth(1, dv)
@@ -628,7 +628,7 @@ private func xaireCallRtConv(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeSta
                             let (okf, fv) = xaireRtUnboxF64(dv, dgen, mem)
                             if okf != nil {
                                 return (true, [xaireWrapArena(f64ToStr(fv), astk)])
-                            } else if (xaireTagHeadP(fv, "trap") != nil && nth(1, fv) == "type") {
+                            } else if ((xaireTagHeadP(fv, "trap")) != nil && nth(1, fv) == "type") {
                                 return xaireTrap("type", "Expected integer")
                             } else {
                                 return (nil, fv)
@@ -691,7 +691,7 @@ private func xaireCallRtConv(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeSta
                         ({
                             if mapp(dm) {
                                 return (true, [xaireMapCount(dm)])
-                            } else if (xaireTagHeadP(dm, "xaire-href") != nil &&
+                            } else if ((xaireTagHeadP(dm, "xaire-href")) != nil &&
                                 nth(2, dm) == 5 &&
                                 xaireHrefHdrKind(nth(1, dm), mem) == 168) {
                                 return (true, [xaireUnwrapInt(xaireMemLoad(mem, nth(1, dm) + 8, "i64"))])
@@ -854,7 +854,7 @@ private func xaireCallRtMap(_ rname: String, _ vals: XaaeAnyList, _ st: XaaeStat
                     )
                 )
             default:
-                if stringEqAt(rname, 0, "rt_b_fx") != nil {
+                if (stringEqAt(rname, 0, "rt_b_fx")) != nil {
                     let op = xaireRtFxName(rname)
                     if op == nil {
                         return xaireTrap("user", "unknown runtime routine: " + rname)
@@ -992,7 +992,7 @@ func xaireEvalHFxOp(_ op: String, _ a: Any, _ b: Any) -> Any? {
 func xaireEvalHCmp(_ op: String, _ a: Any, _ b: Any, _ deadGens: XaaeGenSet, _ mem: XaaeMemMap) -> Any? {
     switch op {
     case "h.eq", "h.ne":
-        let same = ((xaireTagHeadP(a, "xaire-href") != nil && xaireTagHeadP(b, "xaire-href") != nil) ? (nth(1, a) == nth(1, b) && nth(2, a) == nth(2, b)) : a == b)
+        let same = (((xaireTagHeadP(a, "xaire-href")) != nil && (xaireTagHeadP(b, "xaire-href")) != nil) ? (nth(1, a) == nth(1, b) && nth(2, a) == nth(2, b)) : a == b)
         return (true, xaireMkB1((op == "h.eq" ? same : !(same != nil))))
     case "h.equal":
         return xaireOkStar((eqr(xaireDeepEqualWl([(a, b)], deadGens, mem)))(), (true, xaireMkB1(eqr)))
@@ -1107,7 +1107,7 @@ func xaireEvalLInt2(_ op: String, _ a: Any, _ b: Any, _ w: Int64) -> Any? {
 func xaireHostTag5Subtag(_ dv: Any?) -> Any? {
     if vecp(dv) {
         return 104
-    } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+    } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
         let ki = xaireKindInfo(nth(1, dv))
         if ki == nil {
             return 104
@@ -1134,7 +1134,7 @@ func xaireHostTag5Subtag(_ dv: Any?) -> Any? {
         return 248
     } else if pidp(dv) != nil {
         return 72
-    } else if (futurep(dv) != nil || xaireTagHeadP(dv, "xaire-fut") != nil) {
+    } else if (futurep(dv) != nil || (xaireTagHeadP(dv, "xaire-fut")) != nil) {
         return 176
     } else {
         return nil
@@ -1157,7 +1157,7 @@ func xaireHostLoadShortcut(_ op: String, _ mty: Any, _ base: Any, _ off: Any, _ 
             } else {
                 return (nil, nil)
             }
-        } else if xaireTagHeadP(dv, "xaire-clo") != nil {
+        } else if (xaireTagHeadP(dv, "xaire-clo")) != nil {
             if (off >= 36 && ((off - 36) % 8) == 0) {
                 let idx = (off - 36) / 8
                 let caps = nth(2, dv)
@@ -1237,7 +1237,7 @@ func xaireHostLoadShortcut(_ op: String, _ mty: Any, _ base: Any, _ off: Any, _ 
             } else {
                 return (true, ["xaire-hamt-fallback"])
             }
-        } else if (xaireTagHeadP(dv, "xaire-hamt-fallback") != nil && off == 3) {
+        } else if ((xaireTagHeadP(dv, "xaire-hamt-fallback")) != nil && off == 3) {
             return (true, xaireMkI64(4294967296))
         } else if ((dv == true || (dv != nil && symbolp(dv))) && mty == "val" && off == 5) {
             return (true, (dv == true ? "t" : stringDowncase(symbolToString(dv))))
@@ -1251,7 +1251,7 @@ func xaireHostLoadShortcut(_ op: String, _ mty: Any, _ base: Any, _ off: Any, _ 
                 let totb = ({
                     if vecp(dv) {
                         return 16 + (Int64(dv.count) * 8)
-                    } else if xaireTagHeadP(dv, "xaire-struct") != nil {
+                    } else if (xaireTagHeadP(dv, "xaire-struct")) != nil {
                         if nth(1, dv) == "vec" {
                             return 16 + (xaireListLen(nth(2, dv)) * 8)
                         } else {
@@ -1441,7 +1441,7 @@ func xaireEvalLFloat(_ op: String, _ args: XaaeAnyList, _ d0ty: Any) -> Any? {
             args,
             xaireOkStar(
                 (a(xaireReqF64(nth(0, args), op)))(b(xaireReqF64(nth(1, args), op))),
-                (true, xaireMkF64((xaireFcmp((op == "l.fmin" ? "olt" : "ogt"), a, b) != nil ? a : b)))
+                (true, xaireMkF64(((xaireFcmp((op == "l.fmin" ? "olt" : "ogt"), a, b)) != nil ? a : b)))
             )
         )
     case "l.fsqrt":
@@ -1990,7 +1990,7 @@ func xaireExtractMtyAndRest(_ args: XaaeAnyList, _ defaultTy: Any) -> (Any, Xaae
 /// Performs width- and representation-exact equality comparison for atomic `l.cas` (bitwise for floats, width-masked for ints).
 func xaireCasEqP(_ mty: Any, _ cur: Any, _ expv: Any) -> Bool {
     if mty == "val" {
-        if (xaireTagHeadP(cur, "xaire-href") != nil && xaireTagHeadP(expv, "xaire-href") != nil) {
+        if ((xaireTagHeadP(cur, "xaire-href")) != nil && (xaireTagHeadP(expv, "xaire-href")) != nil) {
             return (nth(1, cur) == nth(1, expv) && nth(2, cur) == nth(2, expv))
         } else {
             return cur == expv
@@ -2176,9 +2176,9 @@ func xaireEvalLMem(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOps(args, env, mdata, vt)))(dv(xaireDeref(nth(0, vals), dgen))),
                         ({
                             let addr = ({
-                                if xaireTagHeadP(dv, "xaire-href") != nil {
+                                if (xaireTagHeadP(dv, "xaire-href")) != nil {
                                     return nth(1, dv)
-                                } else if xaireTagHeadP(dv, "xaire-ptr") != nil {
+                                } else if (xaireTagHeadP(dv, "xaire-ptr")) != nil {
                                     let p = nth(1, dv)
                                     return p - (p % 8)
                                 } else if dv == nil {
@@ -2410,7 +2410,7 @@ private func xaireEvalLMemAtomic(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                                 let res = ({
                                     if rawV != nil {
                                         return rawV
-                                    } else if nth(1, sinfo) != nil {
+                                    } else if (nth(1, sinfo)) != nil {
                                         return nil
                                     } else if mty == "val" {
                                         return nil
@@ -2538,9 +2538,9 @@ private func xaireSdot(_ cs: Any?, _ xs: Any?, _ ys: Any?) -> Any? {
         }
     }())
     if (count > 0 &&
-        xaireTagHeadP(cs, "xaire-vec") != nil &&
-        xaireTagHeadP(xs, "xaire-vec") != nil &&
-        xaireTagHeadP(ys, "xaire-vec") != nil &&
+        (xaireTagHeadP(cs, "xaire-vec")) != nil &&
+        (xaireTagHeadP(xs, "xaire-vec")) != nil &&
+        (xaireTagHeadP(ys, "xaire-vec")) != nil &&
         nth(1, cs) == "i32" &&
         nth(1, ys) == ety &&
         xaireListLen(nth(2, cs)) == 4 &&
@@ -2577,7 +2577,7 @@ private func xaireEvalVF16(_ op: String, _ args: XaaeAnyList, _ env: Any, _ mdat
                     return xaireOkStar(
                         (half(xaireReqInt(hi, op)))(),
                         ({
-                            if (xaireTagHeadP(lo, "xaire-vec") != nil &&
+                            if ((xaireTagHeadP(lo, "xaire-vec")) != nil &&
                                 xaireSimdVecMatchesMtyP(lo, ["vec", "i16", 8]) &&
                                 (half == 0 || half == 1)) {
                                 return (true, xaireMkVec("f32", xaireF16Lanes(true, xaireSimdDrop(nth(2, lo), half * 4), 4, nil)))
@@ -2586,8 +2586,8 @@ private func xaireEvalVF16(_ op: String, _ args: XaaeAnyList, _ env: Any, _ mdat
                             }
                         }())
                     )
-                } else if (xaireTagHeadP(lo, "xaire-vec") != nil &&
-                    xaireTagHeadP(hi, "xaire-vec") != nil &&
+                } else if ((xaireTagHeadP(lo, "xaire-vec")) != nil &&
+                    (xaireTagHeadP(hi, "xaire-vec")) != nil &&
                     xaireSimdVecMatchesMtyP(lo, ["vec", "f32", 4]) &&
                     xaireSimdVecMatchesMtyP(hi, ["vec", "f32", 4])) {
                     return (true, xaireMkVec("i16", xaireF16Lanes(nil, append(nth(2, lo), nth(2, hi)), 8, nil)))
@@ -2634,7 +2634,7 @@ func xaireEvalSimd(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                         ({
                             let vv = nth(2, vals)
-                            if !(xaireTagHeadP(vv, "xaire-vec") != nil) {
+                            if !((xaireTagHeadP(vv, "xaire-vec")) != nil) {
                                 return xaireTrap("type", "v.store expects vector value")
                             } else {
                                 return xaireOkStar(
@@ -2685,8 +2685,8 @@ func xaireEvalSimd(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         ({
                             let v0 = nth(0, vals)
                             let v1 = nth(1, vals)
-                            if (!(xaireTagHeadP(v0, "xaire-vec") != nil) ||
-                                !(xaireTagHeadP(v1, "xaire-vec") != nil) ||
+                            if (!((xaireTagHeadP(v0, "xaire-vec")) != nil) ||
+                                !((xaireTagHeadP(v1, "xaire-vec")) != nil) ||
                                 !(nth(1, v0) == nth(1, v1)) ||
                                 !(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1)))) {
                                 return xaireTrap("type", op + " expects matching xaire-vec operands")
@@ -2713,9 +2713,9 @@ func xaireEvalSimd(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                             let v0 = nth(0, vals)
                             let v1 = nth(1, vals)
                             let v2 = nth(2, vals)
-                            if (!(xaireTagHeadP(v0, "xaire-vec") != nil) ||
-                                !(xaireTagHeadP(v1, "xaire-vec") != nil) ||
-                                !(xaireTagHeadP(v2, "xaire-vec") != nil) ||
+                            if (!((xaireTagHeadP(v0, "xaire-vec")) != nil) ||
+                                !((xaireTagHeadP(v1, "xaire-vec")) != nil) ||
+                                !((xaireTagHeadP(v2, "xaire-vec")) != nil) ||
                                 !(nth(1, v0) == nth(1, v1)) ||
                                 !(nth(1, v0) == nth(1, v2)) ||
                                 !(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1))) ||
@@ -2744,7 +2744,7 @@ func xaireEvalSimd(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                         ({
                             let v0 = nth(0, vals)
-                            if !(xaireTagHeadP(v0, "xaire-vec") != nil) {
+                            if !((xaireTagHeadP(v0, "xaire-vec")) != nil) {
                                 return xaireTrap("type", "v.movemask expects xaire-vec")
                             } else if !(xaireSimdVecMatchesMtyP(v0, mty)) {
                                 return xaireTrap("type", "v.movemask operand mismatches imm-type")
@@ -2772,15 +2772,15 @@ private func xaireEvalSimdLanes(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
             case "v.div", "v.sqrt":
                 let n = (op == "v.div" ? 2 : 1)
                 if !(xaireListLen(args) == n) {
-                    return xaireTrap("arity", op + (n == 2 ? " expects 2 vectors" : " expects 1 vector"))
+                    return xaireTrap("arity", op + ((n == 2 ? " expects 2 vectors" : " expects 1 vector")))
                 } else {
                     return xaireOkStar(
                         (vals(xaireEvalOps(args, env, mdata, vt)))(),
                         ({
                             let v0 = nth(0, vals)
                             let v1 = nth(n - 1, vals)
-                            if (!(xaireTagHeadP(v0, "xaire-vec") != nil) ||
-                                !(xaireTagHeadP(v1, "xaire-vec") != nil) ||
+                            if (!((xaireTagHeadP(v0, "xaire-vec")) != nil) ||
+                                !((xaireTagHeadP(v1, "xaire-vec")) != nil) ||
                                 !(nth(1, v0) == "f64") ||
                                 !(nth(1, v1) == "f64") ||
                                 !(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1)))) {
@@ -2810,7 +2810,7 @@ private func xaireEvalSimdLanes(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                         ({
                             let v0 = nth(0, vals)
-                            if (!(xaireTagHeadP(v0, "xaire-vec") != nil) || (nth(2, v0)) == nil) {
+                            if (!((xaireTagHeadP(v0, "xaire-vec")) != nil) || (nth(2, v0)) == nil) {
                                 return xaireTrap("type", "v.reduce expects non-empty xaire-vec")
                             } else if !(xaireSimdVecMatchesMtyP(v0, mty)) {
                                 return xaireTrap("type", "v.reduce operand mismatches imm-type")
@@ -2841,7 +2841,7 @@ private func xaireEvalSimdLanes(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                         ({
                             let v0 = nth(0, vals)
-                            if (!(xaireTagHeadP(v0, "xaire-vec") != nil) || xaireListLen(nth(2, v0)) < nth(2, vty)) {
+                            if (!((xaireTagHeadP(v0, "xaire-vec")) != nil) || xaireListLen(nth(2, v0)) < nth(2, vty)) {
                                 return xaireTrap("type", "v.widen expects a xaire-vec with enough lanes")
                             } else {
                                 let res = xaireMkVec(
@@ -2866,7 +2866,7 @@ private func xaireEvalSimdLanes(_ inst: XaaeAnyList, _ st: XaaeState) -> Any? {
                         (vals(xaireEvalOpsLoop([rem.0], env, mdata, vt, nil)))(),
                         ({
                             let v0 = nth(0, vals)
-                            let ety = (xaireTagHeadP(v0, "xaire-vec") != nil ? nth(1, v0) : nil)
+                            let ety = ((xaireTagHeadP(v0, "xaire-vec")) != nil ? nth(1, v0) : nil)
                             let es = (ety == nil ? nil : nth(2, v0))
                             let vecP = (pairp(rty) && rty.0 == "vec")
                             let m = (vecP != nil ? nth(2, rty) : 1)

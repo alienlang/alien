@@ -49,7 +49,7 @@ func xaeT12SingletonOkP(_ pt: String, _ v: Any?) -> Bool {
 
 /// Recognizes a length-variable vector descriptor `xlen:<head>:<var>`, built for `(f64-vec N)` with a symbolic N.
 func xaeT12LenvarPtP(_ pt: Any?) -> Bool {
-    return (stringp(pt) && xaeStrPfxP(pt, "xlen:") != nil)
+    return (stringp(pt) && (xaeStrPfxP(pt, "xlen:")) != nil)
 }
 
 /// Container head name of a length-variable descriptor (`vec`, `f64-vec`, `u8-vec`, ...).
@@ -93,7 +93,7 @@ func xaeT12LenSymP(_ x: Any?) -> Bool {
 
 /// Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 func xaeT12ChkLenvarScope(_ x: Any?, _ tpset: Any?, _ texpr: Any?) -> Any? {
-    if (xaeT12LenSymP(x) && !(xaeLrTpP(tpset, stringDowncase(String(x))) != nil)) {
+    if (xaeT12LenSymP(x) && !((xaeLrTpP(tpset, stringDowncase(String(x)))) != nil)) {
         return xaeRaise("Type error: undeclared length variable " + stringDowncase(String(x)) + " in " + xaeFormatSexp(texpr))
     } else {
         return true
@@ -267,7 +267,7 @@ func xaeT12ChkBinderTp(_ texpr: Any?, _ smap: Any?, _ tpset: Any?) -> Any? {
 /// its 0-arity base, which names a type alias (`Type alias pos ...`) or any other type (`Type i64 ...`).
 func xaeT12RaiseTapp(_ texpr: Any?, _ smap: Any?) -> Any? {
     let b = stringDowncase(String(texpr.0))
-    return xaeRaise("Type error: Type " + ((xaeLookupAlias(b, smap)) == nil ? "" : "alias ") + b + " expects 0 type arguments, got " + String(xaeProperListLenLoop(texpr.1, 0)))
+    return xaeRaise("Type error: Type " + (((xaeLookupAlias(b, smap)) == nil ? "" : "alias ")) + b + " expects 0 type arguments, got " + String(xaeProperListLenLoop(texpr.1, 0)))
 }
 
 /// `xae-t12-chk-binder-tp` for an annotation validated under `tpset`, which for a non-generic definition is the implicit
@@ -959,7 +959,7 @@ func xaeT12CaseKeys(_ cls: Any?, _ acc: Any?, _ dflt: Any?) -> Any? {
 /// list and can never match the symbol the scrutinee holds.
 func xaeT12RejectQuotedKey(_ k: Any?) -> Any? {
     let nm = xaeT12SingletonName(k)
-    return xaeRaise("Type error: case key " + xaeFormatSexp(k) + " never matches a symbol (case keys are unevaluated datums); write the bare key (" + (nm == nil ? "sym" : nm) + ")")
+    return xaeRaise("Type error: case key " + xaeFormatSexp(k) + " never matches a symbol (case keys are unevaluated datums); write the bare key (" + ((nm == nil ? "sym" : nm)) + ")")
 }
 
 /// Checks each `case` key of a closed singleton-union scrutinee: non-members are unreachable and repeats are
@@ -1570,7 +1570,7 @@ func xaeT12FieldRefinedP(_ sp: Any?, _ smap: Any?) -> Any? {
 func xaeT12AnyRefinedFieldP(_ xs: Any?, _ smap: Any?) -> Bool {
     if !pairp(xs) {
         return nil
-    } else if xaeT12FieldRefinedP(xs.0, smap) != nil {
+    } else if (xaeT12FieldRefinedP(xs.0, smap)) != nil {
         return true
     } else {
         return xaeT12AnyRefinedFieldP(xs.1, smap)
@@ -1631,6 +1631,8 @@ func xaeT12FvBinderHeadP(_ s: String) -> Bool {
         s == "par-let" ||
         s == "bind" ||
         s == "mv-let" ||
+        s == "if-some" ||
+        s == "when-some" ||
         s == "case" ||
         s == "match" ||
         s == "recv-match" ||
@@ -2033,7 +2035,7 @@ func xaeT12CtrElems(_ u: Any?, _ smap: Any?) -> Any? {
 /// `xae-t12-ctr-elems` of a non-unique container, whose element and key types the compiler refines (Wave-T18D); a
 /// unique `(!vec E)` / `(!map K V)` carries no element refinement.
 func xaeT12CtrRefElems(_ u: Any?, _ smap: Any?) -> Any? {
-    if (pairp(u) && symbolp(u.0) && u.0 != nil && stringEqAt(String(u.0), 0, "!") != nil) {
+    if (pairp(u) && symbolp(u.0) && u.0 != nil && (stringEqAt(String(u.0), 0, "!")) != nil) {
         return nil
     } else {
         return xaeT12CtrElems(u, smap)
@@ -2247,6 +2249,19 @@ func xaeT12FvPushBinder(_ e: Any?, _ sc: Any?, _ smap: Any?, _ rem: Any?) -> Any
             smap,
             xaeT12FvPushInitsSeq(bs, sc, xaeT12FvPushBody(cddr(e), nsc, rem))
         )
+    } else if (hs == "if-some" || hs == "when-some") {
+        let sbs = ((pairp(bs) && symbolp(bs.0)) ? [bs] : bs)
+        let snsc = xaeT12FvAddNames(sbs, sc)
+        let rest = cddr(e)
+        let thenEs = (hs == "if-some" ? (pairp(rest) ? [rest.0] : nil) : rest)
+        let elseEs = ((hs == "if-some" && pairp(rest)) ? rest.1 : nil)
+        return xaeT12FvPushBndSpecs(
+            sbs,
+            sc,
+            true,
+            smap,
+            xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem)))
+        )
     } else if (hs == "bind" || hs == "mv-let") {
         return xaeT12FvPushVarSpecs(
             bs,
@@ -2369,7 +2384,7 @@ func xaeT12ChkAliasFv(_ f: Any?, _ smap: Any?, _ bans: Any?, _ mode: Int64) -> A
     if !(pairp(f) &&
         xaeProperListLenLoop(f, 0) == 3 &&
         (xaeT12RefineShapeP(nth(2, f)) ||
-            xaeT15RecordFormP(nth(2, f)) != nil ||
+            (xaeT15RecordFormP(nth(2, f))) != nil ||
             xaeT12CtrFormP(nth(2, f), smap))) {
         return true
     } else {
@@ -2468,7 +2483,7 @@ func xaeT12TypeForms(_ forms: Any?, _ acc: Any?) -> Any? {
 func xaeT12RecAliasSeed(_ tfs: Any?, _ acc: Any?) -> Any? {
     if !pairp(tfs) {
         return acc
-    } else if xaeT15RecordFormP(nth(2, tfs.0)) != nil {
+    } else if (xaeT15RecordFormP(nth(2, tfs.0))) != nil {
         return xaeT12RecAliasSeed(tfs.1, xaeT12AddNom(cadr(tfs.0), acc))
     } else {
         return xaeT12RecAliasSeed(tfs.1, acc)
@@ -3483,7 +3498,7 @@ func xaeT12ScPushDecl(_ f: Any?, _ hs: String, _ env: Any?, _ stk: Any?, _ smap:
         return xaeT12ScPushVars(xaeT12Tail(2, f), env, stk, smap)
     } else if !(xaeProperListLenLoop(f, 0) == 3) {
         return stk
-    } else if xaeT15RecordFormP(nth(2, f)) != nil {
+    } else if (xaeT15RecordFormP(nth(2, f))) != nil {
         return xaeT12ScPushRawLeaves(xaeT12RecLeaves([nth(2, f)], nil), env, stk, smap)
     } else if (symbolp(cadr(f)) && cadr(f) != nil && xaeT12RefineP(nth(2, f), smap, env.1)) {
         return xaeT12ScPushSpec(nth(2, f), env, stk, smap)
@@ -3534,6 +3549,19 @@ func xaeT12ScPush(_ x: Any?, _ hs: String, _ env: Any?, _ stk: Any?, _ smap: Any
             env,
             true,
             xaeT12ScPushSeq(xaeT12NthOr(1, x), env, xaeT12Tail(2, x), stk),
+            smap
+        )
+    } else if (hs == "if-some" || hs == "when-some") {
+        let bs0 = xaeT12NthOr(1, x)
+        let sbs = ((pairp(bs0) && symbolp(bs0.0)) ? [bs0] : bs0)
+        let rest = xaeT12Tail(2, x)
+        let thenEs = (hs == "if-some" ? (pairp(rest) ? [rest.0] : nil) : rest)
+        let elseEs = ((hs == "if-some" && pairp(rest)) ? rest.1 : nil)
+        return xaeT12ScPushBndSpecs(
+            sbs,
+            env,
+            true,
+            xaeT12ScPushSeq(sbs, env, thenEs, xaeT12ScPushList(elseEs, env, stk)),
             smap
         )
     } else if hs == "lambda" {
@@ -3906,6 +3934,13 @@ func xaeT12ScChkNode(_ x: Any?, _ hs: String, _ env: Any?, _ smap: Any?) -> Any?
         return xaeT12ScChkLet(xaeT12NthOr(1, x), hs, env.0, smap, tps)
     } else if hs == "let*" {
         return xaeT12ScChkSeq(xaeT12NthOr(1, x), env.0, smap, tps)
+    } else if (hs == "if-some" || hs == "when-some") {
+        let bs = xaeT12NthOr(1, x)
+        if (pairp(bs) && pairp(bs.0)) {
+            return xaeT12ScChkSeq(bs, env.0, smap, tps)
+        } else {
+            return true
+        }
     } else if (hs == "bind" || hs == "mv-let") {
         return xaeT12ScChkVars(xaeT12NthOr(1, x), hs, xaeT12FvAddNames(xaeT12NthOr(1, x), env.0), smap, tps)
     } else {
@@ -4068,7 +4103,7 @@ func xaeT12ChkExported(_ forms: Any?, _ smap: Any?, _ privmap: Any?) -> Any? {
             f.0 != nil &&
             stringDowncase(String(f.0)) == "type" &&
             xaeProperListLenLoop(f, 0) == 3)
-        let rec = (ty != nil && xaeT15RecordFormP(nth(2, f)) != nil)
+        let rec = (ty != nil && (xaeT15RecordFormP(nth(2, f))) != nil)
         let hdr = (ty != nil ? cadr(f) : nil)
         let ctr = (ty != nil && !(rec != nil) && !(xaeT12CtralName(hdr, smap, [:]) == ""))
         let nm = ({

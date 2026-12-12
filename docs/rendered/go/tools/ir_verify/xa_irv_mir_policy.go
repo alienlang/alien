@@ -2828,6 +2828,7 @@ func xavAmirClobDeadMask(ins []any, prevIns any, c0 int64, spill bool, rsp int64
 		(op == 70) ||
 		(op == 80) ||
 		(op == 93) ||
+		(op == 260) ||
 		alTruthy(xavAmirSetccZextP(ins, prevIns)) ||
 		(((op == 24) || (op == 27) || (op == 163)) && alEqual(xavI1(ins), xavI2(ins)))) {
 		return (c0 & notw)
@@ -4333,7 +4334,7 @@ func xavAmirCfiSlotEligP(st XaiAmirSt, base int64, disp any) bool {
 			return (((ea & 7) == 0) &&
 				(alWrap((ea + 8)) <= -16) &&
 				((xavCfmGet(alAt(st, 16), ea) & 5) == 0) &&
-				((tag == nil) || alEq(tag, alSym("nfx"))))
+				((tag == nil) || alEq(tag, alSym("nfx")) || alEq(tag, alSym("nfx-nil"))))
 		}()))
 }
 

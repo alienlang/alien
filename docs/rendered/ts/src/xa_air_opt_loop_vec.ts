@@ -1956,7 +1956,7 @@ export function xaAirOptLvNoBypassP(wl: unknown, seen: unknown, sbid: unknown, l
     return true;
   } else {
     const b = head(wl);
-    if ((seen.has(b) || (b === sbid) || (!(al_vec_ref(lp, 1n)).has(b)))) {
+    if ((seen.has(b) || (b === sbid) || (!((al_vec_ref(lp, 1n)).has(b))))) {
       return xaAirOptLvNoBypassP(tail(wl), seen, sbid, lp, fx);
     } else if ((b === al_vec_ref(lp, 3n))) {
       return null;

@@ -63,13 +63,13 @@ fun xaFncapAddCap(c: Any?, acc: Any?): Any? {
             return acc
         }
         stringp(c) -> {
-            if (xaStrInListP(c, acc) != null) {
+            if ((xaStrInListP(c, acc)) != null) {
                 return acc
             } else {
                 return Pair(c, acc)
             }
         }
-        xaFncapCapMemberP(c, acc) != null -> {
+        (xaFncapCapMemberP(c, acc)) != null -> {
             return acc
         }
         else -> {
@@ -669,12 +669,12 @@ fun xaFncapPureErrLamP(`val`: Any?, bnd: Any?, funs: Any?): Any? {
         xaListLen(`val`) == 5L &&
         symbolp(`val`.first) &&
         stringDowncase(`val`.first.toString()) == "lambda" &&
-        xaFncapStubParamsOkP(nth(1L, `val`)) != null &&
+        (xaFncapStubParamsOkP(nth(1L, `val`))) != null &&
         symbolp(nth(2L, `val`)) &&
         (nth(2L, `val`)).toString() == "->" &&
         (xaSbHasP("error", bnd)) == null &&
         (xaSbHasP("error", funs)) == null &&
-        run {
+        (run {
             val body = nth(4L, `val`)
             (pairp(body) &&
                 xaProperListP(body) != null &&
@@ -682,7 +682,7 @@ fun xaFncapPureErrLamP(`val`: Any?, bnd: Any?, funs: Any?): Any? {
                 symbolp(body.first) &&
                 body.first.toString() == "error" &&
                 stringp(nth(1L, body)))
-        } != null)
+        }) != null)
 }
 
 // Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
@@ -707,7 +707,7 @@ fun xaFncapLetBndPeff(b: Any?, notc: Any?, bnd: Any?, funs: Any?): Any? {
             if (pairp(`val`) &&
                 symbolp(`val`.first) &&
                 stringDowncase(`val`.first.toString()) == "lambda" &&
-                (notc == null || (!(funs == "no-funs") && xaFncapPureErrLamP(`val`, bnd, funs) != null))) {
+                (notc == null || (!(funs == "no-funs") && (xaFncapPureErrLamP(`val`, bnd, funs)) != null))) {
                 return pe
             } else {
                 return null
@@ -821,7 +821,7 @@ fun xaFncapParamEff(rawt: Any?, decl: Any?): Any? {
         return direct
     } else {
         val pe = xaFncapRawtArgEff(rawt)
-        if (pairp(pe) && xaFncapEvarsAllInP(nth(2L, pe), decl) != null) {
+        if (pairp(pe) && (xaFncapEvarsAllInP(nth(2L, pe), decl)) != null) {
             return pe
         } else {
             return null
@@ -835,7 +835,7 @@ fun xaFncapEvarsAllInP(evs: Any?, target: Any?): Any? {
         evs == null -> {
             return true
         }
-        (stringp(evs.first) && xaStrInListP(evs.first, target) != null) -> {
+        (stringp(evs.first) && (xaStrInListP(evs.first, target)) != null) -> {
             return xaFncapEvarsAllInP(evs.second, target)
         }
         else -> {
@@ -935,7 +935,7 @@ fun xaFncapFnRetEvarsP(fn: Any?, stypes: Any?): Any? {
     } else {
         val revs = xaFncapRawtEvars(listOf(ghit.second), null)
         return (revs != null &&
-            xaFncapEvarsAllInP(revs, xaFncapRawtEvars(ghit.first, null)) != null &&
+            (xaFncapEvarsAllInP(revs, xaFncapRawtEvars(ghit.first, null))) != null &&
             xaFncapRawtCallsEffP(listOf(ghit.second)) != null)
     }
 }
@@ -973,7 +973,7 @@ fun xaFncapRawtCallsEffP(stk: Any?): Any? {
                             return xaFncapRawtCallsEffP(rem)
                         }
                     }
-                    xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future") != null -> {
+                    (xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future")) != null -> {
                         return xaFncapRawtCallsEffP(xaRevPrepend(x.second, rem))
                     }
                     xaFncapRawtScalarP(hs) != null -> {
@@ -990,11 +990,11 @@ fun xaFncapRawtCallsEffP(stk: Any?): Any? {
 
 // Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
 fun xaFncapRawtScalarP(s: Any?): Any? {
-    return (xaStrIn(
+    return ((xaStrIn(
             s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice",
             "strbuf", "ext-bytes", "pid"
-        ) != null ||
-        xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") != null)
+        )) != null ||
+        (xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")) != null)
 }
 
 // Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
@@ -1071,13 +1071,13 @@ fun xaFncapEffTrackedP(e: Any?, bnd: Any?, stypes: Any?, depth: Any?): Any? {
             val spec = xaGtypMfldSpec(e.second)
             return ((spec != null &&
                     (xaSbHasP(spec.first.toString(), bnd)) == null &&
-                    xaFncapFnRetEvarsP(spec.first.toString(), stypes) != null) ||
-                xaFncapEffTrackedP(nth(2L, e), bnd, stypes, depth + 1L) != null)
+                    (xaFncapFnRetEvarsP(spec.first.toString(), stypes)) != null) ||
+                (xaFncapEffTrackedP(nth(2L, e), bnd, stypes, depth + 1L)) != null)
         }
         else -> {
             val hn = stringDowncase(e.first.toString())
             when {
-                xaFncapFnRetEvarsP(hn, stypes) != null -> {
+                (xaFncapFnRetEvarsP(hn, stypes)) != null -> {
                     return true
                 }
                 xaBiName(hn) == "nth" -> {
@@ -1112,7 +1112,7 @@ fun xaFncapNoret(bnd: Any?, effctx: Any?): Any? {
 // `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
 fun xaFncapRetCtorP(hn: Any?, bnd: Any?): Any? {
     return ((xaSbHasP(hn, bnd)) == null &&
-        xaStrIn(
+        (xaStrIn(
             xaBiName(hn),
             "list",
             "vec",
@@ -1125,7 +1125,7 @@ fun xaFncapRetCtorP(hn: Any?, bnd: Any?): Any? {
             "map-put",
             "__xa_raw_i64_struct",
             "__xa_raw_f64_struct"
-        ) != null)
+        )) != null)
 }
 
 // Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
@@ -1148,7 +1148,7 @@ fun xaFncapLetBndVal(b: Any?, rhs: Any?, bnd: Any?, funs: Any?, effctx: Any?): A
         pe != null -> {
             return pe
         }
-        xaFncapEffTrackedCtxP(rhs, bnd, effctx) != null -> {
+        (xaFncapEffTrackedCtxP(rhs, bnd, effctx)) != null -> {
             return "tracked-val"
         }
         else -> {
@@ -1163,7 +1163,7 @@ fun xaFncapChkEvarsDecl(evars: Any?, effdeclSet: Any?, curfn: Any?, what: Any?):
         evars == null -> {
             return true
         }
-        (effdeclSet != null && xaSbHasP(evars.first, effdeclSet) != null) -> {
+        (effdeclSet != null && (xaSbHasP(evars.first, effdeclSet)) != null) -> {
             return xaFncapChkEvarsDecl(evars.second, effdeclSet, curfn, what)
         }
         else -> {
@@ -1202,7 +1202,7 @@ fun xaFncapAnyInListP(evs: Any?, targetList: Any?): Any? {
         (evs == null || targetList == null) -> {
             return null
         }
-        xaStrInListP(evs.first, targetList) != null -> {
+        (xaStrInListP(evs.first, targetList)) != null -> {
             return true
         }
         else -> {
@@ -1322,7 +1322,7 @@ fun xaFncapScanPureArg(targ: Any?, kind: Any?, bnd: Any?, funs: Any?, stypes: An
     when {
         (symbolp(targ) && (xaSbHasP(targ.toString(), bnd)) == null) -> {
             val tn = targ.toString()
-            if (xaSbHasP(tn, funs) != null) {
+            if ((xaSbHasP(tn, funs)) != null) {
                 return Pair(xaFncapStPmapfn(st, tn), sr)
             } else {
                 val extP = xaExternCP(tn, stypes)
@@ -1360,8 +1360,8 @@ fun xaFncapScanPureArg(targ: Any?, kind: Any?, bnd: Any?, funs: Any?, stypes: An
             val _lhok = xaChkLamHdrTypes(lh)
             val nbnd = xaSymSetAddList(nth(1L, lh), bnd)
             val lbody = nth(4L, lh)
-            val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st) else st
-            val st2 = if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) xaFncapStUniqBit(st1, 2L) else st1
+            val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st) else st
+            val st2 = if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) xaFncapStUniqBit(st1, 2L) else st1
             return Pair(xaFncapStPmaplam(st2, nbnd, lbody), sr)
         }
         else -> {
@@ -1435,12 +1435,12 @@ fun xaFncapScanHo(kind: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: 
                 }
                 (symbolp(targ) && (xaSbHasP(targ.toString(), bnd)) == null) -> {
                     val tn = targ.toString()
-                    if (xaSbHasP(tn, funs) != null) {
+                    if ((xaSbHasP(tn, funs)) != null) {
                         return xaFncapScanLoop(
                             sr,
                             funs,
                             xaFncapStCallee(
-                                if (xaFncapFnNomEvarsP(tn, nth(0L, effctx)) != null) xaFncapStInd(st0) else st0,
+                                if ((xaFncapFnNomEvarsP(tn, nth(0L, effctx))) != null) xaFncapStInd(st0) else st0,
                                 tn
                             ),
                             effctx
@@ -1476,10 +1476,10 @@ fun xaFncapScanHo(kind: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: 
                     val _lhok = xaChkLamHdrTypes(lh)
                     val nbnd = xaSymSetAddList(nth(1L, lh), bnd)
                     val lbody = nth(4L, lh)
-                    val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st0) else st0
+                    val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st0) else st0
                     val st2 = xaFncapStUniqBit(
                         st1,
-                        if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) 10L else 8L
+                        if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) 10L else 8L
                     )
                     return xaFncapScanLoop(xaPushExprsWith(nbnd, sr, lbody), funs, st2, effctx)
                 }
@@ -1490,7 +1490,7 @@ fun xaFncapScanHo(kind: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: 
                         run {
                             if (kind == 3L &&
                                 (xaNthSafe(3L, effctx)) == null &&
-                                xaFncapEffTrackedCtxP(targ, bnd, effctx) != null) {
+                                (xaFncapEffTrackedCtxP(targ, bnd, effctx)) != null) {
                                 xaFncapStIndTracked(st0)
                             } else {
                                 xaFncapStInd(st0)
@@ -1582,8 +1582,8 @@ fun xaFncapScanEffArgsLoop(callee: Any?, args: Any?, idx: Any?, eps: Any?, bnd: 
                     val lh = xaParseLambdaHdr(a.second)
                     val _lhok = xaChkLamHdrTypes(lh)
                     val nbnd = xaSymSetAddList(nth(1L, lh), bnd)
-                    val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st) else st
-                    val st2 = if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) xaFncapStUniqBit(st1, 2L) else st1
+                    val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st) else st
+                    val st2 = if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) xaFncapStUniqBit(st1, 2L) else st1
                     val st3 = xaFncapStTarg(st2, listOf(callee, emask, eevars, "lam", listOf(nbnd, nth(4L, lh)), ecnt))
                     return xaFncapScanEffArgsLoop(callee, args.second, idx + 1L, eps, bnd, funs, stypes, notc, st3, sr)
                 }
@@ -1597,7 +1597,7 @@ fun xaFncapScanEffArgsLoop(callee: Any?, args: Any?, idx: Any?, eps: Any?, bnd: 
                 (symbolp(a) && (xaSbHasP(a.toString(), bnd)) == null) -> {
                     val sn = a.toString()
                     when {
-                        xaSbHasP(sn, funs) != null -> {
+                        (xaSbHasP(sn, funs)) != null -> {
                             return xaFncapScanEffArgsLoop(
                                 callee,
                                 args.second,
@@ -1695,7 +1695,7 @@ fun xaFncapScanEffArgsLoop(callee: Any?, args: Any?, idx: Any?, eps: Any?, bnd: 
                         stypes,
                         notc,
                         xaFncapStTarg(
-                            if (notc == null && xaFncapEffTrackedP(a, bnd, stypes, 0L) != null) xaFncapStIndTracked(st) else xaFncapStInd(st),
+                            if (notc == null && (xaFncapEffTrackedP(a, bnd, stypes, 0L)) != null) xaFncapStIndTracked(st) else xaFncapStInd(st),
                             listOf(callee, emask, eevars, "dyn", null, ecnt)
                         ),
                         Pair(Pair(a, bnd), sr)
@@ -1719,10 +1719,10 @@ fun xaFncapContKind(a: Any?, bnd: Any?): Any? {
     } else {
         val bn = xaBiName(a.first.toString())
         when {
-            xaStrIn(bn, "list", "vec", "__xa_vec_lit") != null -> {
+            (xaStrIn(bn, "list", "vec", "__xa_vec_lit")) != null -> {
                 return 1L
             }
-            (xaStrIn(bn, "put", "map-put") != null && xaListLen(a.second) == 3L) -> {
+            ((xaStrIn(bn, "put", "map-put")) != null && xaListLen(a.second) == 3L) -> {
                 return 2L
             }
             else -> {
@@ -1832,7 +1832,7 @@ fun xaFncapCbTarget(args: Any?, bnd: Any?, funs: Any?, stypes: Any?): Any? {
         args.first != null &&
         (xaSbHasP(args.first.toString(), bnd)) == null) {
         val tn = args.first.toString()
-        if (xaSbHasP(tn, funs) != null) {
+        if ((xaSbHasP(tn, funs)) != null) {
             val eps = xaFncapCalleeEffParams(tn, stypes)
             if (eps == null) {
                 return null
@@ -1904,7 +1904,7 @@ fun xaFncapScanHoCb(bn: Any?, cbt: Any?, args: Any?, bnd: Any?, rem: Any?, funs:
         xaPushExprsWith(abnd, rem, td.second)
     )
     val st1 = if (bn == "funcall") pr.first else xaFncapDynEffParams(tn, eps, npos, pr.first)
-    val st2 = if (xaFncapFnNomEvarsP(tn, nth(0L, effctx)) != null) xaFncapStInd(st1) else st1
+    val st2 = if ((xaFncapFnNomEvarsP(tn, nth(0L, effctx))) != null) xaFncapStInd(st1) else st1
     return xaFncapScanLoop(pr.second, funs, st2, effctx)
 }
 
@@ -1933,7 +1933,7 @@ fun xaFncapMarkUqName(st: Any?, nm: Any?, effctx: Any?): Any? {
             up.first.containsKey(nm) -> {
                 return xaFncapStUniqBit(st, 16L)
             }
-            (xaStrHasUpperP(nm, 0L, nm.size) != null && up.second.containsKey(stringDowncase(nm))) -> {
+            ((xaStrHasUpperP(nm, 0L, nm.size)) != null && up.second.containsKey(stringDowncase(nm))) -> {
                 return xaFncapStUniqBit(st, 16L)
             }
             else -> {
@@ -1950,7 +1950,7 @@ fun xaFncapNamesInUpP(nms: Any?, up: Any?): Any? {
     } else {
         val nm = nms.first
         if (up.first.containsKey(nm) ||
-            (xaStrHasUpperP(nm, 0L, nm.size) != null && up.second.containsKey(stringDowncase(nm)))) {
+            ((xaStrHasUpperP(nm, 0L, nm.size)) != null && up.second.containsKey(stringDowncase(nm)))) {
             return true
         } else {
             return xaFncapNamesInUpP(nms.second, up)
@@ -1970,7 +1970,7 @@ fun xaFncapTargsInUpP(stk: Any?, up: Any?): Any? {
         when {
             kind == "fn" -> {
                 if (up.first.containsKey(aval) ||
-                    (xaStrHasUpperP(aval, 0L, aval.size) != null && up.second.containsKey(stringDowncase(aval)))) {
+                    ((xaStrHasUpperP(aval, 0L, aval.size)) != null && up.second.containsKey(stringDowncase(aval)))) {
                     return true
                 } else {
                     return xaFncapTargsInUpP(rem, up)
@@ -2032,9 +2032,9 @@ fun xaFncapRecNeedsUqP(rec1: Any?, fidx: Any?): Any? {
         }
         else -> {
             val up = fidx[4]
-            return (xaFncapNamesInUpP(nth(2L, rec1), up) != null ||
-                xaFncapNamesInUpP(nth(6L, rec1), up) != null ||
-                ((nth(10L, rec1)) != null && xaFncapTargsInUpP(nth(10L, rec1), up) != null))
+            return ((xaFncapNamesInUpP(nth(2L, rec1), up)) != null ||
+                (xaFncapNamesInUpP(nth(6L, rec1), up)) != null ||
+                ((nth(10L, rec1)) != null && (xaFncapTargsInUpP(nth(10L, rec1), up)) != null))
         }
     }
 }
@@ -2042,7 +2042,7 @@ fun xaFncapRecNeedsUqP(rec1: Any?, fidx: Any?): Any? {
 // Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 // `extern-c` calls, local effect variables, and callee typed-effect arguments.
 fun xaFncapScanCall(hn: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: Any?, effctx: Any?): Any? {
-    val abnd = if ((xaNthSafe(4L, effctx)) == null || xaFncapRetCtorP(hn, bnd) != null) bnd else xaFncapNoret(bnd, effctx)
+    val abnd = if ((xaNthSafe(4L, effctx)) == null || (xaFncapRetCtorP(hn, bnd)) != null) bnd else xaFncapNoret(bnd, effctx)
     val s1 = xaFncapPushExprs(abnd, rem, args)
     val st_2 = xaFncapMarkUqName(st, hn, effctx)
     when {
@@ -2082,7 +2082,7 @@ fun xaFncapScanCall(hn: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: 
                         }
                     }
                 }
-                xaExternCP(hn, nth(0L, effctx)) != null -> {
+                (xaExternCP(hn, nth(0L, effctx))) != null -> {
                     return xaFncapScanLoop(s1, funs, xaFncapStCap(st_2, "ffi"), effctx)
                 }
                 else -> {
@@ -2149,7 +2149,7 @@ fun xaFncapScanCall(hn: Any?, args: Any?, bnd: Any?, rem: Any?, funs: Any?, st: 
                                         pairp(args) &&
                                         args.second == null &&
                                         symbolp(args.first) &&
-                                        xaSbHasP(" ?has_eff_bnd", bnd) != null &&
+                                        (xaSbHasP(" ?has_eff_bnd", bnd)) != null &&
                                         (xaFncapBndPeff(args.first.toString(), bnd)) != null) {
                                         rem
                                     } else {
@@ -2387,7 +2387,7 @@ fun xaFncapVarDirectLoop(stk: Any?, nm: Any?): Any? {
                                 return null
                             } else {
                                 val lh = xaParseLambdaHdr(args)
-                                if (xaFncapSymInListP(nm, nth(1L, lh)) != null) {
+                                if ((xaFncapSymInListP(nm, nth(1L, lh))) != null) {
                                     return xaFncapVarDirectLoop(rem, nm)
                                 } else {
                                     return xaFncapVarDirectLoop(xaPushExprsWith(true, rem, nth(4L, lh)), nm)
@@ -2484,17 +2484,17 @@ fun xaFncapScanLetBnds(bnds: Any?, allb: Any?, body: Any?, obnd: Any?, nbnd: Any
                 b.second.second == null &&
                 xaFncapIsInlineLamP(rhs) != null &&
                 (xaFncapDupBndP(nm, allb, 0L)) == null &&
-                run {
+                (run {
                     val lh = xaParseLambdaHdr(rhs.second)
                     ((xaFncapLamHasEffParamP(nth(0L, lh))) == null &&
-                        xaFncapVarDirectLoop(xaPushExprsWith(null, null, body), nm) != null)
-                } != null) {
+                        (xaFncapVarDirectLoop(xaPushExprsWith(null, null, body), nm)) != null)
+                }) != null) {
                 val lh = xaParseLambdaHdr(rhs.second)
                 val lbnd = xaFncapBindLamParams(nth(0L, lh), xaFncapNoret(obnd, effctx))
-                val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st) else st
+                val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st) else st
                 val st2 = xaFncapStUniqBit(
                     st1,
-                    if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) 10L else 8L
+                    if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) 10L else 8L
                 )
                 val stk1 = xaPushExprsWith(lbnd, stk, nth(4L, lh))
                 return xaFncapScanLetBnds(
@@ -2543,20 +2543,20 @@ fun xaFncapScanLetstarBnds(bnds: Any?, body: Any?, cbnd: Any?, funs: Any?, st: A
                 v0 != null &&
                 b.second.second == null &&
                 xaFncapIsInlineLamP(rhs) != null &&
-                run {
+                (run {
                     val lh = xaParseLambdaHdr(rhs.second)
                     ((xaFncapLamHasEffParamP(nth(0L, lh))) == null &&
-                        run {
+                        (run {
                             val s0 = xaFncapDirectPushLetstar(tail, body, nm, null, null)
-                            (!(s0 == "bad") && xaFncapVarDirectLoop(s0, nm) != null)
-                        } != null)
-                } != null) {
+                            (!(s0 == "bad") && (xaFncapVarDirectLoop(s0, nm)) != null)
+                        }) != null)
+                }) != null) {
                 val lh = xaParseLambdaHdr(rhs.second)
                 val lbnd = xaFncapBindLamParams(nth(0L, lh), xaFncapNoret(cbnd, effctx))
-                val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st) else st
+                val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st) else st
                 val st2 = xaFncapStUniqBit(
                     st1,
-                    if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) 10L else 8L
+                    if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) 10L else 8L
                 )
                 val stk1 = xaPushExprsWith(lbnd, stk, nth(4L, lh))
                 return xaFncapScanLetstarBnds(tail, body, xaAvlPut(nm, "local-lam", cbnd), funs, st2, stk1, effctx)
@@ -2577,7 +2577,7 @@ fun xaFncapScanLetstarBnds(bnds: Any?, body: Any?, cbnd: Any?, funs: Any?, st: A
 
 // Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
 fun xaFncapPushSeq(bnd: Any?, stk: Any?, exprs: Any?, effctx: Any?): Any? {
-    if ((xaNthSafe(4L, effctx)) == null || xaSbHasP(" ?noret", bnd) != null) {
+    if ((xaNthSafe(4L, effctx)) == null || (xaSbHasP(" ?noret", bnd)) != null) {
         return xaPushExprsWith(bnd, stk, exprs)
     } else {
         return xaFncapPushBodyLoop(bnd, xaFncapNoret(bnd, effctx), exprs, stk)
@@ -2613,7 +2613,7 @@ fun xaFncapPushIfRet(args: Any?, bnd: Any?, stk: Any?, effctx: Any?): Any? {
         return stk
     } else {
         val skipTest = (symbolp(args.first) &&
-            xaSbHasP(" ?has_eff_bnd", bnd) != null &&
+            (xaSbHasP(" ?has_eff_bnd", bnd)) != null &&
             (xaFncapBndPeff(args.first.toString(), bnd)) != null)
         if (skipTest != null) {
             return xaFncapPushExprs(bnd, stk, args.second)
@@ -2692,12 +2692,12 @@ fun xaFncapScanLoop(stk: Any?, funs: Any?, st: Any?, effctx: Any?): Any? {
                             error("Capability error: " + nm + " cannot be used as first-class value (worker purity requires direct call)")
                         } else {
                             val st0 = xaFncapMarkUqName(st, nm, effctx)
-                            val rc = if (xaExternCP(nm, nth(0L, effctx)) != null) "ffi" else xaOpRequiredCap(nm)
+                            val rc = if ((xaExternCP(nm, nth(0L, effctx))) != null) "ffi" else xaOpRequiredCap(nm)
                             when {
                                 rc != null -> {
                                     return xaFncapScanLoop(rem, funs, xaFncapStEscbi(st0, nm, rc), effctx)
                                 }
-                                xaSbHasP(nm, funs) != null -> {
+                                (xaSbHasP(nm, funs)) != null -> {
                                     return xaFncapScanLoop(rem, funs, xaFncapStEscfn(st0, nm), effctx)
                                 }
                                 else -> {
@@ -2717,7 +2717,7 @@ fun xaFncapScanLoop(stk: Any?, funs: Any?, st: Any?, effctx: Any?): Any? {
                             (!(nth(1L, bv) == 0L) || (nth(2L, bv)) != null)) {
                             val _evok = xaFncapChkEvarsDecl(nth(2L, bv), nth(2L, effctx), nth(1L, effctx), "escaping " + nm)
                             val retok = ((xaSbHasP(" ?noret", bnd)) == null &&
-                                xaFncapEvarsAllInP(nth(2L, bv), xaNthSafe(4L, effctx)) != null)
+                                (xaFncapEvarsAllInP(nth(2L, bv), xaNthSafe(4L, effctx))) != null)
                             val st1 = xaFncapStEvars(xaFncapStMask(st, nth(1L, bv)), nth(2L, bv))
                             return xaFncapScanLoop(
                                 rem,
@@ -2802,13 +2802,13 @@ fun xaFncapScanLoop(stk: Any?, funs: Any?, st: Any?, effctx: Any?): Any? {
                                 return xaFncapScanLoop(rem, funs, st, effctx)
                             } else {
                                 val lh = xaParseLambdaHdr(args)
-                                val _rtok = if (nth(2L, lh) != null && xaLamRetHasUniqP(nth(3L, lh)) != null) error("Type error: uniqueness annotation ! is not supported in lambda return type") else true
+                                val _rtok = if ((nth(2L, lh)) != null && (xaLamRetHasUniqP(nth(3L, lh))) != null) error("Type error: uniqueness annotation ! is not supported in lambda return type") else true
                                 val _lhok = xaChkLamHdrTypes(lh)
                                 val nbnd = xaSymSetAddList(nth(1L, lh), bnd)
-                                val st1 = if (xaUqPsHasUniqP(nth(0L, lh)) != null) xaFncapStUniq(st) else st
+                                val st1 = if ((xaUqPsHasUniqP(nth(0L, lh))) != null) xaFncapStUniq(st) else st
                                 val st2 = xaFncapStUniqBit(
                                     st1,
-                                    if (xaPureTypedBinderP(nth(0L, lh)) != null || nth(2L, lh) != null) 10L else 8L
+                                    if ((xaPureTypedBinderP(nth(0L, lh))) != null || (nth(2L, lh)) != null) 10L else 8L
                                 )
                                 return xaFncapScanLoop(rem, funs, xaFncapStEsclam(st2, nbnd, nth(4L, lh)), effctx)
                             }
@@ -2898,7 +2898,7 @@ fun xaFncapEscbisMask(escbis: Any?, stypes: Any?, mask: Any?): Any? {
     if (escbis == null) {
         return mask
     } else {
-        val rc = if (xaExternCP(escbis.first, stypes) != null) "ffi" else xaOpRequiredCap(escbis.first)
+        val rc = if ((xaExternCP(escbis.first, stypes)) != null) "ffi" else xaOpRequiredCap(escbis.first)
         return xaFncapEscbisMask(escbis.second, stypes, if (rc == null) mask else mask or xaCapOneMask(rc))
     }
 }
@@ -2922,8 +2922,8 @@ fun xaFncapAnalyzeLamWork(work: Any?, funs: Any?, caps: Any?, ind: Any?, effesc:
             nwork,
             funs,
             nth(0L, lst) or caps,
-            (ind != null || nth(3L, lst) != null),
-            (effesc != null || nth(4L, lst) != null),
+            (ind != null || (nth(3L, lst)) != null),
+            (effesc != null || (nth(4L, lst)) != null),
             xaFncapUnionCaps(nth(2L, lst), callist),
             xaFncapUnionCaps(nth(5L, lst), escfns),
             xaFncapUnionCaps(nth(7L, lst), pmapfns),
@@ -2971,8 +2971,8 @@ fun xaFncapAnalyzeTargsLoop(todo: Any?, funs: Any?, effctx: Any?, ind: Any?, eff
                 ntodo,
                 funs,
                 effctx,
-                (ind != null || nth(1L, lr) != null),
-                (effesc != null || nth(2L, lr) != null),
+                (ind != null || (nth(1L, lr)) != null),
+                (effesc != null || (nth(2L, lr)) != null),
                 xaFncapUnionCaps(nth(4L, lr), escfns),
                 xaFncapUnionCaps(nth(5L, lr), pmapfns),
                 xaAppendFast(nth(6L, lr), pmaplams),
@@ -3046,8 +3046,8 @@ fun xaFncapAnalyzeLams(lams: Any?, funs: Any?, caps: Any?, ind: Any?, callist: A
         val atargs = nth(4L, tr)
         val r = listOf(
             nth(0L, r0),
-            (nth(1L, r0) != null || nth(0L, tr) != null),
-            (nth(2L, r0) != null || nth(5L, tr) != null),
+            ((nth(1L, r0)) != null || (nth(0L, tr)) != null),
+            ((nth(2L, r0)) != null || (nth(5L, tr)) != null),
             nth(3L, r0),
             xaFncapUnionCaps(nth(6L, tr), nth(4L, r0)),
             xaFncapUnionCaps(nth(1L, tr), nth(5L, r0)),
@@ -3061,7 +3061,7 @@ fun xaFncapAnalyzeLams(lams: Any?, funs: Any?, caps: Any?, ind: Any?, callist: A
             lams.second,
             funs,
             nth(0L, r) or caps,
-            (ind != null || nth(1L, r) != null),
+            (ind != null || (nth(1L, r)) != null),
             xaFncapUnionCaps(nth(3L, r), callist),
             xaFncapUnionCaps(nth(4L, r), escfns),
             xaFncapUnionCaps(nth(5L, r), pmapfns),
@@ -3100,7 +3100,7 @@ fun xaFncapCollectPlamsLoop(todo: Any?, funs: Any?, ind: Any?, pmapfns: Any?, pe
         return xaFncapCollectPlamsLoop(
             nth(5L, pr),
             funs,
-            (ind != null || nth(1L, pr) != null),
+            (ind != null || (nth(1L, pr)) != null),
             xaFncapUnionCaps(nth(4L, pr), pmapfns),
             xaAppendFast(nth(7L, pr), pelams),
             hasu or nth(6L, pr),
@@ -3144,7 +3144,7 @@ fun xaFncapScanExprs(exprs: Any?, bnd0: Any?, funs: Any?, globs: Any?, effctx: A
         val prop0 = xaFncapUnionCaps(xaTrdynDropThunks(nth(5L, st0), null), nth(2L, st0))
         val ownInd = xaFncapIndJoin(
             nth(3L, st0),
-            if (xaFncapHasUnknownExtP(prop0, funs, globs) != null) true else null
+            if ((xaFncapHasUnknownExtP(prop0, funs, globs)) != null) true else null
         )
         return listOf(
             nth(0L, st0),
@@ -3179,7 +3179,7 @@ fun xaFncapScanExprs(exprs: Any?, bnd0: Any?, funs: Any?, globs: Any?, effctx: A
         val allPlams = xaAppendFast(nth(2L, tr), xaAppendFast(nth(8L, st0), nth(5L, er)))
         val pr = xaFncapCollectPlamsLoop(allPlams, funs, null, null, null, 0L, null, effctx)
         val allTargs = xaAppendFast(nth(4L, tr), xaAppendFast(nth(8L, er), nth(4L, pr)))
-        val allEffesc = (nth(4L, st0) != null || nth(5L, tr) != null)
+        val allEffesc = ((nth(4L, st0)) != null || (nth(5L, tr)) != null)
         val allEscfns = xaFncapUnionCaps(nth(6L, tr), nth(5L, st0))
         val allEscbis = xaFncapUnionCaps(nth(7L, tr), nth(9L, st0))
         val prop0 = xaFncapUnionCaps(
@@ -3197,7 +3197,7 @@ fun xaFncapScanExprs(exprs: Any?, bnd0: Any?, funs: Any?, globs: Any?, effctx: A
                     nth(0L, tr),
                     xaFncapIndJoin(
                         nth(0L, pr),
-                        if (xaFncapHasUnknownExtP(prop0, funs, globs) != null) true else null
+                        if ((xaFncapHasUnknownExtP(prop0, funs, globs)) != null) true else null
                     )
                 )
             )
@@ -3295,13 +3295,13 @@ fun xaFncapIndexStypes(ks: Any?, stypes: Any?, gfn: Any?, fneff: Any?, retp: Any
         val k = ks.first
         val n = k.size
         when {
-            (n >= 6L && stringEqAt(k, 0L, " ?gfn:") != null) -> {
+            (n >= 6L && (stringEqAt(k, 0L, " ?gfn:")) != null) -> {
                 val fn = sub(k, 6L, n)
                 val g = stypes[k]
                 val nretp = if (retp != null || g.second == null) retp else xaFncapRawtHasEvarP(listOf(g.second))
                 return xaFncapIndexStypes(ks.second, stypes, (gfn + (fn to g)), fneff, nretp)
             }
-            (n >= 12L && stringEqAt(k, 0L, " ?fneffdecl:") != null) -> {
+            (n >= 12L && (stringEqAt(k, 0L, " ?fneffdecl:")) != null) -> {
                 return xaFncapIndexStypes(ks.second, stypes, gfn, (fneff + (sub(k, 12L, n) to stypes[k])), retp)
             }
             else -> {
@@ -3399,7 +3399,7 @@ fun xaFncapInitOne(fn: Any?, fncaps: Any?, funs: Any?, globs: Any?, stypes: Any?
         val cspec = if (chit == null || chit.second == null) null else chit.second
         val dcaps = if (cspec == null) null else cspec.first
         val rec1 = run {
-            if (xaStrInListP("dyn", dcaps) != null) {
+            if ((xaStrInListP("dyn", dcaps)) != null) {
                 val c1 = 256L or nth(0L, rec)
                 listOf(
                     c1,
@@ -3448,8 +3448,8 @@ fun xaFncapInitInfoSeq(names: Any?, fncaps: Any?, funs: Any?, globs: Any?, stype
             val has5 = r.second
             val h = nth(9L, rec1)
             val ndep = if ((nth(2L, rec1)) == null && (nth(10L, rec1)) == null) depnames else Pair(fn, depnames)
-            val nuq = if (xaFncapRecNeedsUqP(rec1, fidx) != null) (uqfns + (fn to true)) else uqfns
-            val nla = if (xaFncapRecNeedsLaP(rec1, has5) != null) Pair(fn, lafns) else lafns
+            val nuq = if ((xaFncapRecNeedsUqP(rec1, fidx)) != null) (uqfns + (fn to true)) else uqfns
+            val nla = if ((xaFncapRecNeedsLaP(rec1, has5)) != null) Pair(fn, lafns) else lafns
             val nsq = if ((h and 4L) == 0L) sqfns else Pair(fn, sqfns)
             return xaFncapInitInfoSeq(
                 names.second,
@@ -3490,7 +3490,7 @@ fun xaFncapInitChunkLoop(names: Any?, fncaps: Any?, funs: Any?, globs: Any?, sty
                 stypes,
                 notc,
                 fidx,
-                Pair(if (xaAstExceedsDepthP(rec1, 200L) != null) Pair("deep", fn) else listOf(fn, rec1, has5), acc)
+                Pair(if ((xaAstExceedsDepthP(rec1, 200L)) != null) Pair("deep", fn) else listOf(fn, rec1, has5), acc)
             )
         }
     }
@@ -3532,8 +3532,8 @@ fun xaFncapMergeInitItems(items: Any?, tbl: Any?, depnames: Any?, hasu: Any?, uq
             val has5 = r.second
             val h = nth(9L, rec1)
             val ndep = if ((nth(2L, rec1)) == null && (nth(10L, rec1)) == null) depnames else Pair(fn, depnames)
-            val nuq = if (xaFncapRecNeedsUqP(rec1, fidx) != null) (uqfns + (fn to true)) else uqfns
-            val nla = if (xaFncapRecNeedsLaP(rec1, has5) != null) Pair(fn, lafns) else lafns
+            val nuq = if ((xaFncapRecNeedsUqP(rec1, fidx)) != null) (uqfns + (fn to true)) else uqfns
+            val nla = if ((xaFncapRecNeedsLaP(rec1, has5)) != null) Pair(fn, lafns) else lafns
             val nsq = if ((h and 4L) == 0L) sqfns else Pair(fn, sqfns)
             return xaFncapMergeInitItems(
                 items.second,
@@ -3556,8 +3556,8 @@ fun xaFncapMergeInitItems(items: Any?, tbl: Any?, depnames: Any?, hasu: Any?, uq
             val has5 = nth(2L, it)
             val h = nth(9L, rec1)
             val ndep = if ((nth(2L, rec1)) == null && (nth(10L, rec1)) == null) depnames else Pair(fn, depnames)
-            val nuq = if (xaFncapRecNeedsUqP(rec1, fidx) != null) (uqfns + (fn to true)) else uqfns
-            val nla = if (xaFncapRecNeedsLaP(rec1, has5) != null) Pair(fn, lafns) else lafns
+            val nuq = if ((xaFncapRecNeedsUqP(rec1, fidx)) != null) (uqfns + (fn to true)) else uqfns
+            val nla = if ((xaFncapRecNeedsLaP(rec1, has5)) != null) Pair(fn, lafns) else lafns
             val nsq = if ((h and 4L) == 0L) sqfns else Pair(fn, sqfns)
             return xaFncapMergeInitItems(
                 items.second,
@@ -3778,15 +3778,15 @@ fun xaFncapTargsHasPolyOrIndP(stk: Any?, funs: Any?, info: Any?, globs: Any?, st
             kind == "fn" -> {
                 val irec = xaSbGetVal(aval, info)
                 if ((stypes != null && (xaSbGetVal(" ?fneffdecl:" + aval, stypes)) != null) ||
-                    xaFncapUnknownExtP(aval, funs, info, globs) != null ||
-                    (irec != null && nth(1L, irec) != null)) {
+                    (xaFncapUnknownExtP(aval, funs, info, globs)) != null ||
+                    (irec != null && (nth(1L, irec)) != null)) {
                     return true
                 } else {
                     return xaFncapTargsHasPolyOrIndP(rem, funs, info, globs, stypes)
                 }
             }
             kind == "lamrec" -> {
-                if (nth(1L, aval) != null || (nth(10L, aval)) != null) {
+                if ((nth(1L, aval)) != null || (nth(10L, aval)) != null) {
                     return true
                 } else {
                     return xaFncapTargsHasPolyOrIndP(xaAppendFast(nth(9L, aval), rem), funs, info, globs, stypes)
@@ -3808,8 +3808,8 @@ fun xaFncapMergeTargs(targs: Any?, fncaps: Any?, info: Any?, globs: Any?, stypes
         val callee = nth(0L, ta)
         val eevars = nth(2L, ta)
         val cdecl = if (eevars == null || stypes == null) null else xaSbGetVal(" ?fneffdecl:" + callee, stypes)
-        val prop = (xaFncapAnyInListP(eevars, cdecl) != null ||
-            (eevars != null && xaFncapFnHasdynP(callee, fncaps, info, globs) != null))
+        val prop = ((xaFncapAnyInListP(eevars, cdecl)) != null ||
+            (eevars != null && (xaFncapFnHasdynP(callee, fncaps, info, globs)) != null))
         if (prop != null) {
             val am = xaFncapTargMaskWork(listOf(ta), info, globs, stypes, 0L)
             return xaFncapMergeTargs(targs.second, fncaps, info, globs, stypes, mask or am)
@@ -3837,7 +3837,7 @@ fun xaFncapCheckTargsLoop(fn: Any?, effdeclSet: Any?, targs: Any?, funs: Any?, f
                     !((amask and emask) == amask) -> {
                         error("Capability error in " + fn + ": argument to " + callee + " has effect " + xaFncapFmtMask(amask) + " exceeding expected " + xaFncapFmtMask(emask))
                     }
-                    xaFncapTargsHasPolyOrIndP(listOf(ta), funs, info, globs, stypes) != null -> {
+                    (xaFncapTargsHasPolyOrIndP(listOf(ta), funs, info, globs, stypes)) != null -> {
                         error("Capability error in " + fn + ": polymorphic or dynamic effect argument to " + callee + " exceeds expected " + xaFncapFmtMask(emask))
                     }
                     else -> {
@@ -3847,8 +3847,8 @@ fun xaFncapCheckTargsLoop(fn: Any?, effdeclSet: Any?, targs: Any?, funs: Any?, f
             }
             else -> {
                 val cdecl = if (stypes == null) null else xaSbGetVal(" ?fneffdecl:" + callee, stypes)
-                val prop = (xaFncapAnyInListP(eevars, cdecl) != null ||
-                    xaFncapFnHasdynP(callee, fncaps, info, globs) != null)
+                val prop = ((xaFncapAnyInListP(eevars, cdecl)) != null ||
+                    (xaFncapFnHasdynP(callee, fncaps, info, globs)) != null)
                 val _evok = run {
                     when {
                         (kind == "peff" && prop != null) -> {
@@ -3877,9 +3877,9 @@ fun xaFncapTargsDynEeP(targs: Any?, funs: Any?, fncaps: Any?, info: Any?, globs:
         val callee = nth(0L, ta)
         val eevars = nth(2L, ta)
         if (eevars != null &&
-            xaFncapFnHasdynP(callee, fncaps, info, globs) != null &&
+            (xaFncapFnHasdynP(callee, fncaps, info, globs)) != null &&
             (!(xaFncapTargMaskWork(listOf(ta), info, globs, stypes, 0L) == 0L) ||
-                xaFncapTargsHasPolyOrUnkP(listOf(ta), funs, info, globs) != null)) {
+                (xaFncapTargsHasPolyOrUnkP(listOf(ta), funs, info, globs)) != null)) {
             return true
         } else {
             return xaFncapTargsDynEeP(targs.second, funs, fncaps, info, globs, stypes)
@@ -3902,9 +3902,9 @@ fun xaFncapTargsContEeP(targs: Any?, encl: Any?, funs: Any?, info: Any?, globs: 
     } else {
         val ta = targs.first
         val cont = (xaNthSafe(5L, ta)) != null
-        if ((cont != null || xaFncapRetPubsEvarsP(nth(0L, ta), nth(2L, ta), stypes) != null) &&
+        if ((cont != null || (xaFncapRetPubsEvarsP(nth(0L, ta), nth(2L, ta), stypes)) != null) &&
             (!(xaFncapTargMaskWork(listOf(ta), info, globs, stypes, 0L) == 0L) ||
-                (xaFncapTargsHasPolyOrUnkP(listOf(ta), funs, info, globs) != null &&
+                ((xaFncapTargsHasPolyOrUnkP(listOf(ta), funs, info, globs)) != null &&
                     (cont != null || (xaFncapTargRepubP(ta, encl, funs, info, globs, stypes)) == null)))) {
             return true
         } else {
@@ -3947,7 +3947,7 @@ fun xaFncapRetPubsEvarsP(callee: Any?, evs: Any?, stypes: Any?): Any? {
         return null
     } else {
         val ghit = xaSbGetVal(" ?gfn:" + callee, stypes)
-        return (ghit != null && xaFncapAnyInListP(evs, xaFncapRawtEvars(listOf(ghit.second), null)) != null)
+        return (ghit != null && (xaFncapAnyInListP(evs, xaFncapRawtEvars(listOf(ghit.second), null))) != null)
     }
 }
 
@@ -3958,7 +3958,7 @@ fun xaFncapAnyContEeP(names: Any?, funs: Any?, info: Any?, globs: Any?, stypes: 
     } else {
         val rec = xaSbGetVal(names.first, info)
         if (rec != null &&
-            xaFncapTargsContEeP(nth(10L, rec), names.first, funs, info, globs, stypes) != null) {
+            (xaFncapTargsContEeP(nth(10L, rec), names.first, funs, info, globs, stypes)) != null) {
             return true
         } else {
             return xaFncapAnyContEeP(names.second, funs, info, globs, stypes)
@@ -4021,7 +4021,7 @@ fun xaFncapChkDeclAllowed(fn: Any?, dcaps: Any?, allowed: Any?): Any? {
         return true
     } else {
         val dc = dcaps.first
-        if (dc == "dyn" || xaCapAllowedP(dc, allowed) != null) {
+        if (dc == "dyn" || (xaCapAllowedP(dc, allowed)) != null) {
             return xaFncapChkDeclAllowed(fn, dcaps.second, allowed)
         } else {
             error("Capability error in " + fn + ": declared !" + dc + " not allowed by module --caps")
@@ -4036,7 +4036,7 @@ fun xaFncapChkInfCaps(fn: Any?, icaps: Any?, deffcaps: Any?, hasdecl: Any?, raws
     } else {
         val ic = icaps.first
         when {
-            xaCapAllowedP(ic, deffcaps) != null -> {
+            (xaCapAllowedP(ic, deffcaps)) != null -> {
                 return xaFncapChkInfCaps(fn, icaps.second, deffcaps, hasdecl, rawstr)
             }
             hasdecl != null -> {
@@ -4106,7 +4106,8 @@ fun xaFncapCheckPmapfns(fn: Any?, pmapfns: Any?, funs: Any?, info: Any?, globs: 
         return true
     } else {
         val pfn = pmapfns.first
-        if (!(xaFncapFnMask(pfn, info, globs) == 0L) || xaFncapUnknownExtP(pfn, funs, info, globs) != null) {
+        if (!(xaFncapFnMask(pfn, info, globs) == 0L) ||
+            (xaFncapUnknownExtP(pfn, funs, info, globs)) != null) {
             error("Capability error in " + fn + ": pmap target " + pfn + " must be pure")
         } else {
             return xaFncapCheckPmapfns(fn, pmapfns.second, funs, info, globs)
@@ -4121,8 +4122,8 @@ fun xaFncapAnyDepEffP(deps: Any?, funs: Any?, info: Any?, globs: Any?, chkDyn: A
     } else {
         val d = deps.first
         if (!(xaFncapFnMask(d, info, globs) == 0L) ||
-            xaFncapUnknownExtP(d, funs, info, globs) != null ||
-            (chkDyn != null && xaFncapFnHasdynP(d, fncaps, info, globs) != null)) {
+            (xaFncapUnknownExtP(d, funs, info, globs)) != null ||
+            (chkDyn != null && (xaFncapFnHasdynP(d, fncaps, info, globs)) != null)) {
             return true
         } else {
             return xaFncapAnyDepEffP(deps.second, funs, info, globs, chkDyn, fncaps)
@@ -4145,7 +4146,7 @@ fun xaFncapTargsHasPolyOrUnkP(stk: Any?, funs: Any?, info: Any?, globs: Any?): A
             (kind == "peff" && (nth(2L, aval)) != null) -> {
                 return true
             }
-            (kind == "fn" && xaFncapUnknownExtP(aval, funs, info, globs) != null) -> {
+            (kind == "fn" && (xaFncapUnknownExtP(aval, funs, info, globs)) != null) -> {
                 return true
             }
             kind == "lamrec" -> {
@@ -4168,14 +4169,14 @@ fun xaFncapTargsHasPolyOrUnkP(stk: Any?, funs: Any?, info: Any?, globs: Any?): A
 // in `xa-fncap-check-elams`.
 fun xaFncapLamEffP(lam: Any?, funs: Any?, info: Any?, globs: Any?, fncaps: Any?, stypes: Any?): Any? {
     return (!(nth(0L, lam) == 0L) ||
-        nth(2L, lam) != null ||
+        (nth(2L, lam)) != null ||
         (nth(7L, lam)) != null ||
         (xaNthSafe(10L, lam)) != null ||
         !(xaFncapTargMaskWork(nth(9L, lam), info, globs, stypes, 0L) == 0L) ||
-        xaFncapTargsHasPolyOrUnkP(nth(9L, lam), funs, info, globs) != null ||
-        xaFncapAnyDepEffP(nth(3L, lam), funs, info, globs, true, fncaps) != null ||
-        xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4L, lam), null), funs, info, globs, true, fncaps) != null ||
-        xaFncapAnyDepEffP(nth(5L, lam), funs, info, globs, true, fncaps) != null)
+        (xaFncapTargsHasPolyOrUnkP(nth(9L, lam), funs, info, globs)) != null ||
+        (xaFncapAnyDepEffP(nth(3L, lam), funs, info, globs, true, fncaps)) != null ||
+        (xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4L, lam), null), funs, info, globs, true, fncaps)) != null ||
+        (xaFncapAnyDepEffP(nth(5L, lam), funs, info, globs, true, fncaps)) != null)
 }
 
 // Enforces that every inline parallel-worker lambda is strictly pure.
@@ -4184,7 +4185,7 @@ fun xaFncapCheckPelams(fn: Any?, pelams: Any?, funs: Any?, info: Any?, globs: An
         pelams == null -> {
             return true
         }
-        xaFncapLamEffP(pelams.first, funs, info, globs, fncaps, stypes) != null -> {
+        (xaFncapLamEffP(pelams.first, funs, info, globs, fncaps, stypes)) != null -> {
             error("Capability error in " + fn + ": pmap worker function must be pure")
         }
         else -> {
@@ -4227,7 +4228,8 @@ fun xaFncapCheckEscfns(fn: Any?, hasdyn: Any?, istop: Any?, escfns: Any?, funs: 
         return hasEe
     } else {
         val efn = escfns.first
-        if (!(xaFncapFnMask(efn, info, globs) == 0L) || xaFncapUnknownExtP(efn, funs, info, globs) != null) {
+        if (!(xaFncapFnMask(efn, info, globs) == 0L) ||
+            (xaFncapUnknownExtP(efn, funs, info, globs)) != null) {
             if (istop == null && hasdyn == null && xaTrdynThunkFnP(efn) == null) {
                 error("Capability error in " + fn + ": effectful function " + efn + " cannot escape as first-class value without !dyn")
             } else {
@@ -4245,7 +4247,7 @@ fun xaFncapCheckElams(fn: Any?, hasdyn: Any?, istop: Any?, elams: Any?, funs: An
         elams == null -> {
             return hasEe
         }
-        xaFncapLamEffP(elams.first, funs, info, globs, fncaps, stypes) != null -> {
+        (xaFncapLamEffP(elams.first, funs, info, globs, fncaps, stypes)) != null -> {
             if (istop == null && hasdyn == null) {
                 error("Capability error in " + fn + ": effectful closure cannot escape as first-class value without !dyn")
             } else {
@@ -4264,14 +4266,14 @@ fun xaFncapCheckElams(fn: Any?, hasdyn: Any?, istop: Any?, elams: Any?, funs: An
                 fncaps,
                 stypes,
                 (hasEe != null ||
-                    xaFncapAnyDepEffP(
+                    (xaFncapAnyDepEffP(
                         xaTrdynKeepThunks(nth(4L, elams.first), null),
                         funs,
                         info,
                         globs,
                         true,
                         fncaps
-                    ) != null)
+                    )) != null)
             )
         }
     }
@@ -4329,8 +4331,8 @@ fun xaFncapPass1Loop(names: Any?, fncaps: Any?, funs: Any?, info: Any?, globs: A
             val imask = nth(0L, rec)
             val _cck = if (imask == 0L) true else xaFncapChkInfCaps(fn, xaMaskToCaps(imask), dcaps, hasdecl, rawstr)
             val ee4 = (ee3 != null ||
-                xaFncapTargsDynEeP(nth(10L, rec), funs, fncaps, info, globs, stypes) != null ||
-                xaFncapDepsExtDyneffP(nth(2L, rec), info, globs) != null)
+                (xaFncapTargsDynEeP(nth(10L, rec), funs, fncaps, info, globs, stypes)) != null ||
+                (xaFncapDepsExtDyneffP(nth(2L, rec), info, globs)) != null)
             val dmask = xaCapsToMask(dcaps)
             val globs1 = xaSbPut(
                 " ?xd " + stringDowncase(fn),
@@ -4352,10 +4354,10 @@ fun xaFncapPelamsIndP(pelams: Any?, info: Any?, stypes: Any?): Any? {
         pelams == null -> {
             return null
         }
-        nth(1L, pelams.first) != null -> {
+        (nth(1L, pelams.first)) != null -> {
             return true
         }
-        xaFncapDepsPolyOrIndP(nth(3L, pelams.first), info, stypes) != null -> {
+        (xaFncapDepsPolyOrIndP(nth(3L, pelams.first), info, stypes)) != null -> {
             return true
         }
         else -> {
@@ -4374,7 +4376,7 @@ fun xaFncapDepsPolyOrIndP(deps: Any?, info: Any?, stypes: Any?): Any? {
         deps == null -> {
             return null
         }
-        xaFncapDepPolyOrIndP(deps.first, info, stypes) != null -> {
+        (xaFncapDepPolyOrIndP(deps.first, info, stypes)) != null -> {
             return true
         }
         else -> {
@@ -4399,8 +4401,8 @@ fun xaFncapPmapfnsIndP(pmapfns: Any?, info: Any?, stypes: Any?): Any? {
     } else {
         val pfn = pmapfns.first
         val irec = xaSbGetVal(pfn, info)
-        if ((irec != null && nth(1L, irec) != null) ||
-            (irec != null && xaFncapDepsPolyOrIndP(nth(2L, irec), info, stypes) != null) ||
+        if ((irec != null && (nth(1L, irec)) != null) ||
+            (irec != null && (xaFncapDepsPolyOrIndP(nth(2L, irec), info, stypes)) != null) ||
             (stypes != null && (xaSbGetVal(" ?fneffdecl:" + pfn, stypes)) != null) ||
             (xaFncapCalleeEffParams(pfn, stypes)) != null) {
             return true
@@ -4545,7 +4547,7 @@ fun xaFncapParamIndLoop(stk: Any?, pmap: Any?, pset: Any?, funs: Any?, info: Any
                                 null,
                                 listOf(stypes, "", null)
                             )
-                            if (nth(1L, lr) != null || xaFncapHasUnknownExtP(nth(3L, lr), funs, globs) != null) {
+                            if ((nth(1L, lr)) != null || (xaFncapHasUnknownExtP(nth(3L, lr), funs, globs)) != null) {
                                 return "bad"
                             } else {
                                 return xaFncapParamIndLoop(rem, pmap, pset, funs, info, globs, stypes, pidxs)
@@ -4614,12 +4616,12 @@ fun xaFncapParamIndLoop(stk: Any?, pmap: Any?, pset: Any?, funs: Any?, info: Any
                                     pidxs
                                 )
                             }
-                            xaSbHasP(hn, sh) != null -> {
+                            (xaSbHasP(hn, sh)) != null -> {
                                 return "bad"
                             }
                             (xaAvlGet(hn, pmap)) != null -> {
                                 val pidx = (xaAvlGet(hn, pmap)).second
-                                val np = if (xaFncapIntInListP(pidx, pidxs) != null) pidxs else Pair(pidx, pidxs)
+                                val np = if ((xaFncapIntInListP(pidx, pidxs)) != null) pidxs else Pair(pidx, pidxs)
                                 return xaFncapParamIndLoop(xaPushExprsWith(sh, rem, args), pmap, pset, funs, info, globs, stypes, np)
                             }
                             (xaSbGetVal(hn, funs)) != null -> {
@@ -4670,10 +4672,10 @@ fun xaFncapParamIndLoop(stk: Any?, pmap: Any?, pset: Any?, funs: Any?, info: Any
                                                     when {
                                                         ph != null -> {
                                                             val pidx = ph.second
-                                                            val np = if (xaFncapIntInListP(pidx, pidxs) != null) pidxs else Pair(pidx, pidxs)
+                                                            val np = if ((xaFncapIntInListP(pidx, pidxs)) != null) pidxs else Pair(pidx, pidxs)
                                                             return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, np)
                                                         }
-                                                        (xaSbHasP(tn, funs) != null &&
+                                                        ((xaSbHasP(tn, funs)) != null &&
                                                             (xaFncapUnknownExtP(tn, funs, info, globs)) == null &&
                                                             (stypes == null || (xaSbGetVal(" ?fneffdecl:" + tn, stypes)) == null)) -> {
                                                             return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
@@ -4731,7 +4733,7 @@ fun xaFncapParamIndLoop(stk: Any?, pmap: Any?, pset: Any?, funs: Any?, info: Any
                                                 }
                                                 (symbolp(t0) &&
                                                     (xaSbHasP(t0.toString(), sh)) == null &&
-                                                    xaSbHasP(t0.toString(), funs) != null &&
+                                                    (xaSbHasP(t0.toString(), funs)) != null &&
                                                     (xaFncapUnknownExtP(t0.toString(), funs, info, globs)) == null &&
                                                     (stypes == null || (xaSbGetVal(" ?fneffdecl:" + t0.toString(), stypes)) == null)) -> {
                                                     return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)

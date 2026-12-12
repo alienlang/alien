@@ -899,7 +899,7 @@ pub fn xal_read_authentic_notry(key: String, path: String) -> Val {
 /// Return true if a cached file exists and passes HMAC-SHA256 authentication under key.
 // !caps: (!fs-ro !try)
 pub fn xal_authentic_p(key: String, path: String) -> bool {
-    (!(xal_read_authentic(key, path)).is_none())
+    (!((xal_read_authentic(key, path)).is_none()))
 }
 
 /// Keep the authenticated object bytes for decoding after the entire plan has passed validation.
@@ -3121,7 +3121,7 @@ pub fn xal_xao1_line(text: String, l0: i64, l1: i64, lineno: i64, st: Vec<Val>) 
     } else if (tag == "END") {
         (st, true, None)
     } else if (tag == "XAO1") {
-        if (!(al_at(st, 0)).is_none()) {
+        if (!((al_at(st, 0)).is_none())) {
             xal_xao1_bad(lineno, "Duplicate XAO1 directive")
         } else if (r0 >= l1) {
             xal_xao1_bad(lineno, "XAO1 missing obj_id")

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
+-export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
 %% Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
 %% Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
@@ -5895,7 +5895,6 @@ xa_be_wasm_exps_fix_p(Exps, Fns) ->
     end.
 
 %% Find AIR-L function named `nm` in list `fns`, or nil.
-% local
 xa_be_wasm_find_fn(Nm, Fns) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> nil;

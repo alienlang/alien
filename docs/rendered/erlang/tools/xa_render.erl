@@ -1,4 +1,5 @@
-% [Alien pure view (erlang) | 9 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 14 fns, 0 structs | 6 effectful]
+% effects: sys-exec=1
 -module(alien_mod).
 -export([xar_print_help/0, xar_norm_lang/1, xar_default_opts/0, xar_take_str/4, xar_parse_args_loop/2, xar_format_stats/6, xar_run_render_file/1, xar_digits_only_p/3, xa_cli_main/0]).
 
@@ -127,74 +128,194 @@ xar_parse_args_loop(Args, Opts) ->
 xar_format_stats(Lang, Df, St, Ef, Lines, Ms) ->
     ("RENDER lang=" ++ Lang ++ " defuns=" ++ al_str(Df) ++ " structs=" ++ al_str(St) ++ " effectful=" ++ al_str(Ef) ++ " lines=" ++ al_str(Lines) ++ " ms=" ++ al_str(Ms)).
 
+%% Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+% local
+% -spec xar_path_bad_ctrl_p(string(), integer(), integer()) -> boolean().
+xar_path_bad_ctrl_p(P, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            C = al_at(P, I),
+            ((C < 32) orelse (C =:= 127))
+        end) of
+            true -> true;
+            false -> xar_path_bad_ctrl_p(P, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Strip trailing slashes from a path while preserving `"/"`.
+% local
+% -spec xar_strip_slashes(string(), integer()) -> string().
+xar_strip_slashes(P, N) ->
+    case ((N > 1) andalso (al_at(P, al_wrap((N - 1))) =:= 47)) of
+        true -> xar_strip_slashes(P, al_wrap((N - 1)));
+        false -> al_sub(P, 0, N)
+    end.
+
+%% Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xar_out_symlink_hit_loop(string(), integer(), integer()) -> any().
+xar_out_symlink_hit_loop(P, I, N) ->
+    case (I > N) of
+        true -> nil;
+        false -> case ((I < N) andalso (not (al_at(P, I) =:= 47))) of
+            true -> xar_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+            false -> Pfx = al_sub(P, 0, I),
+            case ((al_len(Pfx) =:= 0) orelse (Pfx =:= ".") orelse (Pfx =:= "..")) of
+                true -> xar_out_symlink_hit_loop(P, al_wrap((I + 1)), N);
+                false ->
+                    Lr = al_try(fun() -> sys_lstat(Pfx) end),
+                    St = case ((is_tuple(Lr) andalso element(1, Lr) =:= al_vec) andalso (al_at(Lr, 0) =:= ok)) of
+                        true -> al_at(Lr, 1);
+                        false -> nil
+                    end,
+                    case ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 40960)) of
+                        true -> Pfx;
+                        false -> xar_out_symlink_hit_loop(P, al_wrap((I + 1)), N)
+                    end
+            end
+        end
+    end.
+
+%% Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xar_same_file_p(string(), string()) -> boolean().
+xar_same_file_p(A, B) ->
+    Ra = al_try(fun() -> sys_stat(A) end),
+    Rb = al_try(fun() -> sys_stat(B) end),
+    Sa = case ((is_tuple(Ra) andalso element(1, Ra) =:= al_vec) andalso (al_at(Ra, 0) =:= ok)) of
+        true -> al_at(Ra, 1);
+        false -> nil
+    end,
+    Sb = case ((is_tuple(Rb) andalso element(1, Rb) =:= al_vec) andalso (al_at(Rb, 0) =:= ok)) of
+        true -> al_at(Rb, 1);
+        false -> nil
+    end,
+    case ((Sa =:= nil orelse Sa =:= []) orelse (Sb =:= nil orelse Sb =:= [])) of
+        true -> nil;
+        false -> case ((not (al_nth(0, Sa) =:= al_nth(0, Sb))) orelse
+            (not (al_nth(1, Sa) =:= al_nth(1, Sb))) orelse
+            (not (al_nth(2, Sa) =:= al_nth(2, Sb)))) of
+            true -> nil;
+            false -> case (A =:= B) of
+                true -> true;
+                false -> (al_car(sys_exec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", A, B], "")) =:= 0)
+            end
+        end
+    end.
+
+%% Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xar_validate_out_path(any(), string()) -> any().
+xar_validate_out_path(OutPath, InPath) ->
+    case (OutPath =:= nil orelse OutPath =:= []) of
+        true -> nil;
+        false -> case ((al_len(OutPath) =:= 0) orelse al_truthy(xar_path_bad_ctrl_p(OutPath, 0, al_len(OutPath)))) of
+            true -> ("invalid --out path: " ++ OutPath);
+            false -> P = xar_strip_slashes(OutPath, al_len(OutPath)),
+            Shit = xar_out_symlink_hit_loop(
+                P,
+                case ((al_len(P) > 0) andalso (al_at(P, 0) =:= 47)) of
+                    true -> 1;
+                    false -> 0
+                end,
+                al_len(P)
+            ),
+            case (not (Shit =:= nil orelse Shit =:= [])) of
+                true -> ("Security error: refusing symlinked --out path: " ++ Shit);
+                false -> case al_truthy(xar_same_file_p(OutPath, InPath)) of
+                    true -> ("refusing to overwrite input file: " ++ OutPath);
+                    false -> case al_truthy(begin
+                        Sr = al_try(fun() -> sys_stat(OutPath) end),
+                        St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+                            true -> al_at(Sr, 1);
+                            false -> nil
+                        end,
+                        case (not (St =:= nil orelse St =:= [])) of true -> al_nth(3, St); false -> nil end
+                    end) of
+                        true -> ("--out path is a directory: " ++ OutPath);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
 %% Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 %% catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-% !caps: (!io !fs !try)
+% !caps: (!io !fs !exec !try)
 % -spec xar_run_render_file(map()) -> integer().
 xar_run_render_file(Opts) ->
     InPath = maps:get("file", Opts, nil),
+    OutPath = maps:get("out", Opts, nil),
     case (InPath =:= nil orelse InPath =:= []) of
         true -> xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)");
         false -> case (not al_truthy(xar_regular_file_p(InPath))) of
             true -> xar_err(("input file not found: " ++ InPath));
-            false -> T0 = sys_time_ns(),
-            Rd = al_try(fun() -> read_file(InPath) end),
-            case (not ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok))) of
-                true -> xar_err(("cannot read input file: " ++ InPath));
-                false ->
-                    Src = al_at(Rd, 1),
-                    Pres = xar_parse_lisp(Src),
-                    case al_null(al_car(Pres)) of
-                        true -> xar_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
-                        false ->
-                            Lang = al_map_get_or(Opts, "lang", "py"),
-                            OutPath = maps:get("out", Opts, nil),
-                            WantAnn = maps:get("annotate", Opts, nil),
-                            WantStats = maps:get("stats", Opts, nil),
-                            Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
+            false -> case (not al_null(xar_validate_out_path(OutPath, InPath))) of
+                true -> xar_err(xar_validate_out_path(OutPath, InPath));
+                false -> T0 = sys_time_ns(),
+                Rd = al_try(fun() -> read_file(InPath) end),
+                case (not ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok))) of
+                    true -> xar_err(("cannot read input file: " ++ InPath));
+                    false ->
+                        Src = al_at(Rd, 1),
+                        Pres = xar_parse_lisp(Src),
+                        case al_null(al_car(Pres)) of
+                            true -> xar_err(("parse error in " ++ InPath ++ ": " ++ al_cdr(Pres)));
+                            false ->
+                                Lang = al_map_get_or(Opts, "lang", "py"),
+                                OutPath_1 = maps:get("out", Opts, nil),
+                                WantAnn = maps:get("annotate", Opts, nil),
+                                WantStats = maps:get("stats", Opts, nil),
+                                Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
         true -> xar_render_compact_src(Src, al_cdr(Pres), Opts);
         false -> xar_render_program_src(Src, al_cdr(Pres), Lang, WantAnn)
     end,
     al_vec([Out, Df, St, Ef, Lines]) end),
-                            case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
-                                true ->
-                                    xar_err(
-                                        ("render error in " ++ InPath ++ ": " ++ al_str(case (is_tuple(Tr) andalso element(1, Tr) =:= al_vec) of
-                                            true -> al_at(Tr, 1);
-                                            false -> Tr
-                                        end))
-                                    );
-                                false ->
-                                    Res = al_at(Tr, 1),
-                                    Out_1 = al_at(Res, 0),
-                                    Df_1 = al_at(Res, 1),
-                                    St_1 = al_at(Res, 2),
-                                    Ef_1 = al_at(Res, 3),
-                                    Lines_1 = al_at(Res, 4),
-                                    Ms = xar_ms_since(T0),
-                                    StLine = xar_format_stats(Lang, Df_1, St_1, Ef_1, Lines_1, Ms),
-                                    case (not (OutPath =:= nil orelse OutPath =:= [])) of
-                                        true ->
-                                            Wr = al_try(fun() -> write_file(OutPath, Out_1) end),
-                                            case (not ((is_tuple(Wr) andalso element(1, Wr) =:= al_vec) andalso (al_at(Wr, 0) =:= ok))) of
-                                                true -> xar_err(("cannot write output file: " ++ OutPath));
-                                                false ->
-                                                    case al_truthy(WantStats) of
-                                                        true -> print(StLine);
-                                                        false -> nil
-                                                    end,
-                                                    0
-                                            end;
-                                        false ->
-                                            xar_write_stdout(Out_1),
-                                            case al_truthy(WantStats) of
-                                                true -> xar_write_stderr((StLine ++ "\n"));
-                                                false -> nil
-                                            end,
-                                            0
-                                    end
-                            end
-                    end
+                                case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
+                                    true ->
+                                        xar_err(
+                                            ("render error in " ++ InPath ++ ": " ++ al_str(case (is_tuple(Tr) andalso element(1, Tr) =:= al_vec) of
+                                                true -> al_at(Tr, 1);
+                                                false -> Tr
+                                            end))
+                                        );
+                                    false ->
+                                        Res = al_at(Tr, 1),
+                                        Out_1 = al_at(Res, 0),
+                                        Df_1 = al_at(Res, 1),
+                                        St_1 = al_at(Res, 2),
+                                        Ef_1 = al_at(Res, 3),
+                                        Lines_1 = al_at(Res, 4),
+                                        Ms = xar_ms_since(T0),
+                                        StLine = xar_format_stats(Lang, Df_1, St_1, Ef_1, Lines_1, Ms),
+                                        case (not (OutPath_1 =:= nil orelse OutPath_1 =:= [])) of
+                                            true ->
+                                                Wr = al_try(fun() -> write_file(OutPath_1, Out_1) end),
+                                                case (not ((is_tuple(Wr) andalso element(1, Wr) =:= al_vec) andalso (al_at(Wr, 0) =:= ok))) of
+                                                    true -> xar_err(("cannot write output file: " ++ OutPath_1));
+                                                    false ->
+                                                        case al_truthy(WantStats) of
+                                                            true -> print(StLine);
+                                                            false -> nil
+                                                        end,
+                                                        0
+                                                end;
+                                            false ->
+                                                xar_write_stdout(Out_1),
+                                                case al_truthy(WantStats) of
+                                                    true -> xar_write_stderr((StLine ++ "\n"));
+                                                    false -> nil
+                                                end,
+                                                0
+                                        end
+                                end
+                        end
+                end
             end
         end
     end.
@@ -228,7 +349,7 @@ xa_cli_main() ->
             al_pairp(al_cdr(Args)) andalso
             al_pairp(al_cdr(al_cdr(Args)))) of
             true -> Sidx = al_car(al_cdr(Args)),
-            case (not al_truthy(xar_digits_only_p(Sidx, 0, al_len(Sidx)))) of
+            case ((al_len(Sidx) > 9) orelse (not al_truthy(xar_digits_only_p(Sidx, 0, al_len(Sidx))))) of
                 true -> xar_err(("invalid --st-case index: " ++ Sidx));
                 false ->
                     Idx = al_int(Sidx),
@@ -296,6 +417,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

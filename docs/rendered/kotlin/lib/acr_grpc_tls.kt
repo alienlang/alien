@@ -253,18 +253,18 @@ object AcrGrpcTls {
     fun tlsTicketOk(msg: String): Boolean {
         val end = msg.length
         return (end >= 17L &&
-            run {
+            (run {
                 val ticket = 13L + byte(msg, 12L)
                 ((ticket + 2L) <= end &&
-                    run {
+                    (run {
                         val n = Gc.rdU16(msg, ticket)
                         val ext = (ticket + 2L) + n
                         (n > 0L &&
                             (ext + 2L) <= end &&
                             ((ext + 2L) + Gc.rdU16(msg, ext)) == end &&
                             tlsTicketExtensions(msg, ext + 2L, end))
-                    } != null)
-            } != null)
+                    }) != null)
+            }) != null)
     }
 
     // A bounded in-progress post-handshake message, with fragments held newest first.
@@ -579,7 +579,7 @@ object AcrGrpcTls {
                 }
             }
         }
-        check(pair(H2.h2transport, pid(grpctlsctl)) != null) { "ensures contract failed" }
+        check((pair(H2.h2transport, pid(grpctlsctl))) != null) { "ensures contract failed" }
         return result
     }
 
@@ -615,7 +615,7 @@ object AcrGrpcTls {
                 }
             }
         }
-        check(pair(H2.h2transport, pid(grpctlsctl)) != null) { "ensures contract failed" }
+        check((pair(H2.h2transport, pid(grpctlsctl))) != null) { "ensures contract failed" }
         return result
     }
 

@@ -313,7 +313,7 @@ pub fn xa_dwl_fn_inv(fname: Val, rec: Val, pnames: Val) -> Val {
         pairp(tail(rec)) &&
         pairp(tail(tail(rec))) &&
         pairp(tail(tail(tail(rec)))) &&
-        (!(nth(3, rec)).is_none())) {
+        (!((nth(3, rec)).is_none()))) {
         xa_dwl_inv_walk(vec![cons(nth(3, rec), HashMap::new())], string_downcase(fname), pnames, xa_dwl_inv_all_mask(pnames.len()), 0)
     } else {
         cons(0, 0)
@@ -1256,7 +1256,7 @@ pub fn xa_dwl_emit_finish(accs: Val, out: Val) -> Val {
         reverse(out)
     } else {
         let a = head(accs);
-        let rs = if ((!(al_at(a, 0)).is_none()) && (al_at(a, 1) < al_at(a, 2))) {
+        let rs = if ((!((al_at(a, 0)).is_none())) && (al_at(a, 1) < al_at(a, 2))) {
             cons(vec![al_at(a, 1), al_at(a, 2), al_at(a, 0)], al_at(a, 3))
         } else {
             al_at(a, 3)

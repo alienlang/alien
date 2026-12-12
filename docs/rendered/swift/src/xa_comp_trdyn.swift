@@ -39,7 +39,7 @@ func xaTrdynTyName(_ ty: Any?) -> Any? {
 /// Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 /// dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
 func xaTrdynUnref(_ ty: Any?) -> Any? {
-    if (xaTrStructRefP(ty) != nil && xaTrdynNameP(stringDowncase(String(nth(1, ty)))) != nil) {
+    if (xaTrStructRefP(ty) != nil && (xaTrdynNameP(stringDowncase(String(nth(1, ty))))) != nil) {
         return nth(1, ty)
     } else {
         return ty
@@ -167,7 +167,7 @@ func xaTrdynSortBinds(_ bs: Any?, _ acc: Any?) -> Any? {
 func xaTrdynInsBind(_ b: Any?, _ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return xaTrRevOnto(acc, [b])
-    } else if xaTrefStrLt(b.0, xs.0.0) != nil {
+    } else if (xaTrefStrLt(b.0, xs.0.0)) != nil {
         return xaTrRevOnto(acc, (b, xs))
     } else {
         return xaTrdynInsBind(b, xs.1, (xs.0, acc))
@@ -220,7 +220,7 @@ func xaTrdynSlotOrder(_ tlow: Any?, _ ctx: Any?) -> Any? {
 func xaTrdynOrderLoop(_ stk: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?, _ n: Any?) -> Any? {
     if (stk == nil || n > xaTrSuperCap()) {
         return reverse(acc)
-    } else if xaSbHasP(stk.0, seen) != nil {
+    } else if (xaSbHasP(stk.0, seen)) != nil {
         return xaTrdynOrderLoop(stk.1, ctx, seen, acc, n + 1)
     } else {
         let trec = xaTrmpTrec(stk.0, ctx)
@@ -317,7 +317,7 @@ func xaTrdynSafeTry(_ tlow: Any?, _ binds: Any?, _ ctx: Any?, _ d: Any?) -> Any?
     let tps = xaTrmpTrecTps(trec)
     return (trec != nil &&
         xaListLen(tps) == 1 &&
-        xaTrdynMethodsOkP(nth(2, trec), tps.0, binds, tlow, ctx) != nil)
+        (xaTrdynMethodsOkP(nth(2, trec), tps.0, binds, tlow, ctx)) != nil)
 }
 
 /// Boolean form of the O2 / O3 method checks.
@@ -351,10 +351,10 @@ func xaTrdynMethodWhy(_ r: Any?, _ tp: Any?, _ binds: Any?, _ tlow: Any?, _ ctx:
     let p0 = (pairp(ps) ? ps.0.1 : nil)
     if (pairp(ps) && symbolp(p0) && p0 != nil && stringDowncase(String(p0)) == tp) == nil {
         return "method " + nth(1, r) + " does not take Self as its first parameter"
-    } else if xaTrdynMentionsP(
+    } else if (xaTrdynMentionsP(
         [xaTrdynBindTys(xaTrefPtys(ps.1, nil), binds, tp, nil), xaTrdynBindTy(nth(3, r), binds, tp)],
         tp
-    ) != nil {
+    )) != nil {
         return "method " + nth(1, r) + " mentions Self outside its receiver"
     } else {
         return nil
@@ -372,7 +372,7 @@ func xaTrdynBindTy(_ ty: Any?, _ binds: Any?, _ tp: Any?) -> Any? {
         ty.1.1 == nil &&
         symbolp(nth(1, ty)) &&
         stringDowncase(String(nth(1, ty))) == tp &&
-        xaTrdynBindOf(xaTrBaseName(stringDowncase(String(ty.0))), binds) != nil) {
+        (xaTrdynBindOf(xaTrBaseName(stringDowncase(String(ty.0))), binds)) != nil) {
         return (xaTrdynBindOf(xaTrBaseName(stringDowncase(String(ty.0))), binds)).1
     } else if pairp(ty) {
         return (xaTrdynBindTy1(ty.0, binds, tp), xaTrdynBindTy1(ty.1, binds, tp))
@@ -443,7 +443,7 @@ func xaTrdynProjIn(_ stk: Any?, _ tp: Any?, _ assocs: Any?, _ binds: Any?) -> An
             ty.1.1 == nil &&
             symbolp(nth(1, ty)) &&
             stringDowncase(String(nth(1, ty))) == tp &&
-            xaTrdynAssocDeclaredP(xaTrBaseName(stringDowncase(String(ty.0))), assocs) != nil &&
+            (xaTrdynAssocDeclaredP(xaTrBaseName(stringDowncase(String(ty.0))), assocs)) != nil &&
             (xaTrdynBindOf(xaTrBaseName(stringDowncase(String(ty.0))), binds)) == nil)
     }()) != nil {
         return String(stk.0.0)
@@ -601,7 +601,7 @@ func xaTrdynColMcls(_ cls: Any?, _ recvP: Any?, _ rem: Any?) -> Any? {
             if pairp(cl) {
                 let pat = cl.0
                 let r0 = xaTrdynPushMode(cl.1, "expr", rem)
-                if (recvP != nil && xaTrdynHeadP(pat, ":after") != nil) {
+                if (recvP != nil && (xaTrdynHeadP(pat, ":after")) != nil) {
                     return xaTrdynPushMode(pat.1, "expr", r0)
                 } else {
                     return ((pat, "pat"), r0)
@@ -646,7 +646,7 @@ func xaTrdynColImpl(_ es: Any?, _ rem: Any?) -> Any? {
         return rem
     } else {
         let e = es.0
-        let r1 = ((xaTrdynHeadP(e, ":type") != nil && pairp(e.1) && pairp(e.1.1)) ? ((nth(2, e), "ty"), rem) : ((e, "expr"), rem))
+        let r1 = (((xaTrdynHeadP(e, ":type")) != nil && pairp(e.1) && pairp(e.1.1)) ? ((nth(2, e), "ty"), rem) : ((e, "expr"), rem))
         return xaTrdynColImpl(es.1, r1)
     }
 }
@@ -670,35 +670,35 @@ func xaTrdynColExprStep(_ x: Any?, _ rem: Any?, _ acc: Any?, _ ctx: Any?) -> Any
             )
         } else if (hn == "case" && pairp(args)) {
             return xaTrdynCollectM(((args.0, "expr"), xaTrdynColCaseCls(args.1, rem)), acc, ctx)
-        } else if (xaStrIn(hn, "let", "let*", "par-let") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "let", "let*", "par-let")) != nil && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColBnds(args.0, xaTrdynPushMode(args.1, "expr", rem)), acc, ctx)
-        } else if (xaStrIn(hn, "mv-let", "bind") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "mv-let", "bind")) != nil && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColParams(args.0, xaTrdynPushMode(args.1, "expr", rem)), acc, ctx)
-        } else if (xaStrIn(hn, "if-some", "when-some") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "if-some", "when-some")) != nil && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColSome(args.0, xaTrdynPushMode(args.1, "expr", rem)), acc, ctx)
         } else if (hn == "match" && pairp(args)) {
             return xaTrdynCollectM(((args.0, "expr"), xaTrdynColMcls(args.1, nil, rem)), acc, ctx)
         } else if hn == "recv-match" {
             return xaTrdynCollectM(xaTrdynColMcls(args, true, rem), acc, ctx)
-        } else if (xaStrIn(hn, "if-match", "when-match") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "if-match", "when-match")) != nil && pairp(args)) {
             return xaTrdynCollectM(((args.0, "pat"), xaTrdynPushMode(args.1, "expr", rem)), acc, ctx)
         } else if (hn == "lambda" && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColParams(args.0, xaTrdynColSigTail(args.1, rem)), acc, ctx)
-        } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil && pairp(args) && pairp(args.1)) {
             let r1 = xaTrdynColParams(nth(1, args), xaTrdynColSigTail(args.1.1, rem))
             let r2 = (pairp(args.0) ? xaTrdynPushMode(args.0.1, "ty", r1) : r1)
             return xaTrdynCollectM(r2, acc, ctx)
-        } else if (xaStrIn(hn, "struct", "defstruct") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "struct", "defstruct")) != nil && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColSfields(args.1, rem), acc, ctx)
         } else if (hn == "data" && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColDvars(args.1, rem), acc, ctx)
-        } else if (xaStrIn(hn, "type", "newtype") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "type", "newtype")) != nil && pairp(args) && pairp(args.1)) {
             return xaTrdynCollectM(((nth(1, args), "ty"), rem), acc, ctx)
         } else if (hn == "impl" && pairp(args)) {
             return xaTrdynCollectM(xaTrdynColImpl(args.1, rem), acc, ctx)
         } else if (hn == "__xa_mod_top" && pairp(args) && pairp(args.1)) {
             return xaTrdynCollectM(((nth(1, args), "expr"), rem), acc, ctx)
-        } else if xaStrIn(
+        } else if (xaStrIn(
             hn,
             "__xa_struct_meta",
             "__xa_data_meta",
@@ -706,13 +706,13 @@ func xaTrdynColExprStep(_ x: Any?, _ rem: Any?, _ acc: Any?, _ ctx: Any?) -> Any
             "__xa_newtype_meta",
             "__xa_trait_meta",
             "__xa_trait_meta2"
-        ) != nil {
+        )) != nil {
             return xaTrdynCollectM(xaTrdynPushMode(args, "ty", rem), acc, ctx)
         } else if (hn == "__xa_uniq" && pairp(args) && pairp(args.1)) {
             let q = xaNthSafe(2, args)
-            let r1 = ((xaTrdynHeadP(q, "quote") != nil && pairp(q.1)) ? ((nth(1, q), "ty"), rem) : rem)
+            let r1 = (((xaTrdynHeadP(q, "quote")) != nil && pairp(q.1)) ? ((nth(1, q), "ty"), rem) : rem)
             return xaTrdynCollectM(((nth(1, args), "expr"), r1), acc, ctx)
-        } else if (xaStrIn(hn, "law", "bidi-law", "verify-theorem") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "law", "bidi-law", "verify-theorem")) != nil && pairp(args) && pairp(args.1)) {
             return xaTrdynCollectM(
                 xaTrdynColParams(nth(1, args), xaTrdynPushMode(args.1.1, "expr", rem)),
                 acc,
@@ -738,27 +738,27 @@ func xaTrdynCollectM(_ stk: Any?, _ acc: Any?, _ ctx: Any?) -> Any? {
         if pairp(x) == nil {
             return xaTrdynCollectM(rem, acc, ctx)
         } else if mode == "ty" {
-            if (xaTrdynHeadP(x, "quote") != nil || xaTrdynHeadP(x, "__xa_vec_lit") != nil) {
+            if ((xaTrdynHeadP(x, "quote")) != nil || (xaTrdynHeadP(x, "__xa_vec_lit")) != nil) {
                 return xaTrdynCollectM(rem, acc, ctx)
             } else if xaTrdynQqFormP(x) != nil {
                 return xaTrdynCollectM(xaTrdynPushMode(xaTrdynQqHoles(x, nil), "expr", rem), acc, ctx)
-            } else if xaTrdynDynTyP(x, ctx) != nil {
+            } else if (xaTrdynDynTyP(x, ctx)) != nil {
                 return xaTrdynCollectM(rem, (nth(1, x), acc), ctx)
             } else if xaTrdynPackFormP(x) != nil {
                 return xaTrdynCollectM(
                     xaTrdynPushMode(x.1.1, "expr", rem),
-                    (xaTrdynTyName(nth(1, x)) != nil ? acc : (nth(1, x), acc)),
+                    ((xaTrdynTyName(nth(1, x))) != nil ? acc : (nth(1, x), acc)),
                     ctx
                 )
             } else {
                 return xaTrdynCollectM(xaTrdynPushMode(x, "ty", rem), acc, ctx)
             }
         } else if mode == "pat" {
-            if (xaTrdynHeadP(x, "quote") != nil || xaTrdynHeadP(x, "__xa_vec_lit") != nil) {
+            if ((xaTrdynHeadP(x, "quote")) != nil || (xaTrdynHeadP(x, "__xa_vec_lit")) != nil) {
                 return xaTrdynCollectM(rem, acc, ctx)
-            } else if (xaTrdynHeadP(x, ":") != nil && xaProperListP(x) != nil && xaListLen(x) == 3) {
+            } else if ((xaTrdynHeadP(x, ":")) != nil && xaProperListP(x) != nil && xaListLen(x) == 3) {
                 return xaTrdynCollectM(((nth(1, x), "pat"), ((nth(2, x), "ty"), rem)), acc, ctx)
-            } else if xaTrdynHeadP(x, "record") != nil {
+            } else if (xaTrdynHeadP(x, "record")) != nil {
                 return xaTrdynCollectM(xaTrdynColRecItems(x.1, rem), acc, ctx)
             } else {
                 return xaTrdynCollectM(xaTrdynPushMode(x.1, "pat", rem), acc, ctx)
@@ -783,7 +783,7 @@ func xaTrdynCollectTy(_ stk: Any?, _ acc: Any?, _ ctx: Any?) -> Any? {
 /// Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 /// `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
 func xaTrdynDynTyP(_ x: Any?, _ ctx: Any?) -> Any? {
-    return (xaTrdynHeadP(x, "dyn") != nil &&
+    return ((xaTrdynHeadP(x, "dyn")) != nil &&
         pairp(x.1) &&
         x.1.1 == nil &&
         (ctx == "all" ||
@@ -802,13 +802,13 @@ func xaTrdynDynTyP(_ x: Any?, _ ctx: Any?) -> Any? {
 /// Tests whether a form is a `(pack-dyn spec expr)` coercion: exactly two operands, so a `case` clause such as
 /// `(pack-dyn t)` that merely names the symbol is never read as one.
 func xaTrdynPackFormP(_ x: Any?) -> Any? {
-    return (xaTrdynHeadP(x, "pack-dyn") != nil && pairp(x.1) && pairp(x.1.1) && x.1.1.1 == nil)
+    return ((xaTrdynHeadP(x, "pack-dyn")) != nil && pairp(x.1) && pairp(x.1.1) && x.1.1.1 == nil)
 }
 
 /// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 /// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
 func xaTrdynQqFormP(_ x: Any?) -> Any? {
-    return (xaTrdynHeadP(x, "quasiquote") != nil && pairp(x.1) && x.1.1 == nil)
+    return ((xaTrdynHeadP(x, "quasiquote")) != nil && pairp(x.1) && x.1.1 == nil)
 }
 
 /// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
@@ -898,7 +898,7 @@ func xaTrdynMetas(_ specs: Any?, _ ctx: Any?, _ seen: Any?, _ acc: Any?) -> Any?
     } else {
         let p = xaTrdynSpecParseX(specs.0, ctx)
         let nm = xaTrdynNomName(nth(0, p), nth(2, p))
-        if xaSbHasP(nm, seen) != nil {
+        if (xaSbHasP(nm, seen)) != nil {
             return xaTrdynMetas(specs.1, ctx, seen, acc)
         } else {
             let _t = xaTrdynSpecType(specs.0, ctx)
@@ -973,11 +973,11 @@ func xaTrdynMethodFty(_ ent: Any?, _ selft: Any?, _ binds: Any?, _ ctx: Any?, _ 
 func xaTrdynRwTy(_ x: Any?, _ ctx: Any?) -> Any? {
     if pairp(x) == nil {
         return x
-    } else if (xaTrdynHeadP(x, "quote") != nil || xaTrdynHeadP(x, "__xa_vec_lit") != nil) {
+    } else if ((xaTrdynHeadP(x, "quote")) != nil || (xaTrdynHeadP(x, "__xa_vec_lit")) != nil) {
         return x
     } else if xaTrdynQqFormP(x) != nil {
         return [x.0, xaTrdynRwQq(nth(1, x), 0, ctx)]
-    } else if xaTrdynDynTyP(x, ctx) != nil {
+    } else if (xaTrdynDynTyP(x, ctx)) != nil {
         return xaTrdynSpecType(nth(1, x), ctx)
     } else if xaTrdynPackFormP(x) != nil {
         return (x.0, (xaTrdynNominal(nth(1, x), ctx), xaTrdynRwElems(x.1.1, ctx, nil)))
@@ -1109,11 +1109,11 @@ func xaTrdynRwCaseCls(_ cls: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
 func xaTrdynRwPat(_ p: Any?, _ ctx: Any?) -> Any? {
     if !pairp(p) {
         return p
-    } else if (xaTrdynHeadP(p, "quote") != nil || xaTrdynHeadP(p, "__xa_vec_lit") != nil) {
+    } else if ((xaTrdynHeadP(p, "quote")) != nil || (xaTrdynHeadP(p, "__xa_vec_lit")) != nil) {
         return p
-    } else if (xaTrdynHeadP(p, ":") != nil && xaProperListP(p) != nil && xaListLen(p) == 3) {
+    } else if ((xaTrdynHeadP(p, ":")) != nil && xaProperListP(p) != nil && xaListLen(p) == 3) {
         return [p.0, xaTrdynRwPat1(nth(1, p), ctx), xaTrdynRwTy1(nth(2, p), ctx)]
-    } else if xaTrdynHeadP(p, "record") != nil {
+    } else if (xaTrdynHeadP(p, "record")) != nil {
         return (p.0, xaTrdynRwRecItems(p.1, ctx, nil))
     } else {
         return (p.0, xaTrdynRwPatElems(p.1, ctx, nil))
@@ -1169,7 +1169,7 @@ func xaTrdynRwMcls(_ cls: Any?, _ recvP: Any?, _ ctx: Any?, _ acc: Any?) -> Any?
         let ncl = ({
             if pairp(cl) {
                 let pat = cl.0
-                return (((recvP != nil && xaTrdynHeadP(pat, ":after") != nil) ? (pat.0, xaTrdynRwElems(pat.1, ctx, nil)) : xaTrdynRwPat1(pat, ctx)), xaTrdynRwElems(cl.1, ctx, nil))
+                return (((recvP != nil && (xaTrdynHeadP(pat, ":after")) != nil) ? (pat.0, xaTrdynRwElems(pat.1, ctx, nil)) : xaTrdynRwPat1(pat, ctx)), xaTrdynRwElems(cl.1, ctx, nil))
             } else {
                 return cl
             }
@@ -1184,7 +1184,7 @@ func xaTrdynRwImpl(_ es: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
         return xaRevPrepend(acc, es)
     } else {
         let e = es.0
-        let ne = ((xaTrdynHeadP(e, ":type") != nil && pairp(e.1) && pairp(e.1.1)) ? [nth(0, e), nth(1, e), xaTrdynRwTy1(nth(2, e), ctx)] : xaTrdynRw1(e, ctx))
+        let ne = (((xaTrdynHeadP(e, ":type")) != nil && pairp(e.1) && pairp(e.1.1)) ? [nth(0, e), nth(1, e), xaTrdynRwTy1(nth(2, e), ctx)] : xaTrdynRw1(e, ctx))
         return xaTrdynRwImpl(es.1, ctx, (ne, acc))
     }
 }
@@ -1209,34 +1209,34 @@ func xaTrdynRw(_ x: Any?, _ ctx: Any?) -> Any? {
             return (hd, (xaTrdynNominal(args.0, ctx), xaTrdynRwElems(args.1, ctx, nil)))
         } else if (hn == "case" && pairp(args)) {
             return (hd, (xaTrdynRw1(args.0, ctx), xaTrdynRwCaseCls(args.1, ctx, nil)))
-        } else if (xaStrIn(hn, "let", "let*", "par-let") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "let", "let*", "par-let")) != nil && pairp(args)) {
             return (hd, (xaTrdynRwBnds(args.0, ctx, nil), xaTrdynRwElems(args.1, ctx, nil)))
-        } else if (xaStrIn(hn, "mv-let", "bind") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "mv-let", "bind")) != nil && pairp(args)) {
             return (hd, (xaTrdynRwParams(args.0, ctx, nil), xaTrdynRwElems(args.1, ctx, nil)))
-        } else if (xaStrIn(hn, "if-some", "when-some") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "if-some", "when-some")) != nil && pairp(args)) {
             return (hd, (xaTrdynRwSome(args.0, ctx), xaTrdynRwElems(args.1, ctx, nil)))
         } else if (hn == "match" && pairp(args)) {
             return (hd, (xaTrdynRw1(args.0, ctx), xaTrdynRwMcls(args.1, nil, ctx, nil)))
         } else if hn == "recv-match" {
             return (hd, xaTrdynRwMcls(args, true, ctx, nil))
-        } else if (xaStrIn(hn, "if-match", "when-match") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "if-match", "when-match")) != nil && pairp(args)) {
             return (hd, (xaTrdynRwPat1(args.0, ctx), xaTrdynRwElems(args.1, ctx, nil)))
         } else if (hn == "lambda" && pairp(args)) {
             return (hd, (xaTrdynRwParams(args.0, ctx, nil), xaTrdynRwSigTail(args.1, ctx)))
-        } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil && pairp(args) && pairp(args.1)) {
             let nhdr = (pairp(args.0) ? (args.0.0, xaTrdynRwTyElems(args.0.1, ctx, nil)) : args.0)
             return (hd, (nhdr, (xaTrdynRwParams(nth(1, args), ctx, nil), xaTrdynRwSigTail(args.1.1, ctx))))
-        } else if (xaStrIn(hn, "struct", "defstruct") != nil && pairp(args)) {
+        } else if ((xaStrIn(hn, "struct", "defstruct")) != nil && pairp(args)) {
             return (hd, (args.0, xaTrdynRwSfields(args.1, ctx, nil)))
         } else if (hn == "data" && pairp(args)) {
             return (hd, (args.0, xaTrdynRwDvars(args.1, ctx, nil)))
-        } else if (xaStrIn(hn, "type", "newtype") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "type", "newtype")) != nil && pairp(args) && pairp(args.1)) {
             return (hd, (args.0, (xaTrdynRwTy1(nth(1, args), ctx), args.1.1)))
         } else if (hn == "impl" && pairp(args)) {
             return (hd, (args.0, xaTrdynRwImpl(args.1, ctx, nil)))
         } else if (hn == "__xa_mod_top" && pairp(args) && pairp(args.1)) {
             return [hd, args.0, xaTrdynRw1(nth(1, args), ctx)]
-        } else if xaStrIn(
+        } else if (xaStrIn(
             hn,
             "__xa_struct_meta",
             "__xa_data_meta",
@@ -1244,17 +1244,17 @@ func xaTrdynRw(_ x: Any?, _ ctx: Any?) -> Any? {
             "__xa_newtype_meta",
             "__xa_trait_meta",
             "__xa_trait_meta2"
-        ) != nil {
+        )) != nil {
             return (hd, xaTrdynRwTyElems(args, ctx, nil))
         } else if (hn == "__xa_uniq" && pairp(args) && pairp(args.1)) {
             let q = xaNthSafe(2, args)
-            let nq = ((xaTrdynHeadP(q, "quote") != nil && pairp(q.1)) ? [q.0, xaTrdynRwTy1(nth(1, q), ctx)] : q)
+            let nq = (((xaTrdynHeadP(q, "quote")) != nil && pairp(q.1)) ? [q.0, xaTrdynRwTy1(nth(1, q), ctx)] : q)
             if pairp(args.1.1) {
                 return (hd, (args.0, (xaTrdynRw1(nth(1, args), ctx), (nq, args.1.1.1))))
             } else {
                 return [hd, args.0, xaTrdynRw1(nth(1, args), ctx)]
             }
-        } else if (xaStrIn(hn, "law", "bidi-law", "verify-theorem") != nil && pairp(args) && pairp(args.1)) {
+        } else if ((xaStrIn(hn, "law", "bidi-law", "verify-theorem")) != nil && pairp(args) && pairp(args.1)) {
             return (hd, (args.0, (xaTrdynRwParams(nth(1, args), ctx, nil), xaTrdynRwElems(args.1.1, ctx, nil))))
         } else {
             return (hd, xaTrdynRwElems(args, ctx, nil))
@@ -1281,13 +1281,13 @@ func xaTrdynRw1(_ x: Any?, _ ctx: Any?) -> Any? {
 func xaTrdynRwQq(_ x: Any?, _ depth: Any?, _ ctx: Any?) -> Any? {
     if pairp(x) == nil {
         return x
-    } else if ((xaTrdynHeadP(x, "unquote") != nil || xaTrdynHeadP(x, "unquote-splicing") != nil) &&
+    } else if (((xaTrdynHeadP(x, "unquote")) != nil || (xaTrdynHeadP(x, "unquote-splicing")) != nil) &&
         pairp(x.1) &&
         x.1.1 == nil) {
         return [x.0, (depth == 0 ? xaTrdynRw1(nth(1, x), ctx) : xaTrdynRwQq1(nth(1, x), depth - 1, ctx))]
     } else if xaTrdynQqFormP(x) != nil {
         return [x.0, xaTrdynRwQq1(nth(1, x), depth + 1, ctx)]
-    } else if xaTrdynHeadP(x, "__xa_vec_lit") != nil {
+    } else if (xaTrdynHeadP(x, "__xa_vec_lit")) != nil {
         return (x.0, xaTrdynRwQqElems(x.1, depth, ctx, nil))
     } else {
         return (xaTrdynRwQq1(x.0, depth, ctx), xaTrdynRwQq1(x.1, depth, ctx))
@@ -1341,7 +1341,7 @@ func xaTrdynPassA(_ forms0: Any?, _ r: Any?) -> Any? {
 func xaTrdynTraitNames(_ forms: Any?, _ ifm: Any?, _ acc: Any?) -> Any? {
     if pairp(forms) {
         let f = forms.0
-        let h = ((xaTrdynHeadP(f, "trait") != nil && pairp(f.1)) ? nth(1, f) : nil)
+        let h = (((xaTrdynHeadP(f, "trait")) != nil && pairp(f.1)) ? nth(1, f) : nil)
         let nm = ({
             if (symbolp(h) && h != nil) {
                 return h
@@ -1358,7 +1358,7 @@ func xaTrdynTraitNames(_ forms: Any?, _ ifm: Any?, _ acc: Any?) -> Any? {
             nil,
             ifm.1,
             ({
-                if ((xaTrdynHeadP(m, "__xa_trait_meta2") != nil || xaTrdynHeadP(m, "__xa_trait_meta") != nil) &&
+                if (((xaTrdynHeadP(m, "__xa_trait_meta2")) != nil || (xaTrdynHeadP(m, "__xa_trait_meta")) != nil) &&
                     pairp(m.1) &&
                     stringp(nth(1, m))) {
                     return (stringDowncase(nth(1, m)), acc)
@@ -1526,7 +1526,7 @@ func xaTrdynShowSets(_ sets: Any?, _ acc: Any?) -> Any? {
 
 /// Tests whether an inferred receiver type is unusable for packing: unknown, `any`, open or itself dyn.
 func xaTrdynBadRecvP(_ c: Any?, _ tps: Any?) -> Any? {
-    return (c == nil || xaTrTyKey(c) == "any" || xaTrdynTyName(c) != nil || xaTrTyOpenP(c, tps) != nil)
+    return (c == nil || xaTrTyKey(c) == "any" || xaTrdynTyName(c) != nil || (xaTrTyOpenP(c, tps)) != nil)
 }
 
 /// Variance check of a pack's effect arguments against the receiver's instance effects (Section 4.4).
@@ -1537,7 +1537,7 @@ func xaTrdynChkPackEffs(_ teps: Any?, _ vars: Any?, _ eff: Any?, _ req: Any?, _ 
         let `var` = (pairp(vars) ? vars.0 : "inv")
         let e = (pairp(eff) ? eff.0 : nil)
         let r = (pairp(req) ? req.0 : nil)
-        if xaTrefVarOkP(`var`, e, r) != nil {
+        if (xaTrefVarOkP(`var`, e, r)) != nil {
             return xaTrdynChkPackEffs(
                 teps.1,
                 (pairp(vars) ? vars.1 : nil),
@@ -1609,7 +1609,7 @@ func xaTrdynChkPackBinds(_ binds: Any?, _ tlow: Any?, _ c: Any?, _ tdisp: Any?, 
 /// every impl, as `(name . type)`, or nil when no impl selects it.
 func xaTrdynProjBind(_ aname: Any?, _ c: Any?, _ ctx: Any?) -> Any? {
     let proj = [sym(aname), c]
-    let nt = (xaTratProjP(proj, ctx) != nil ? xaTratNormalize(proj, ctx, nil) : proj)
+    let nt = ((xaTratProjP(proj, ctx)) != nil ? xaTratNormalize(proj, ctx, nil) : proj)
     if nt == proj {
         return nil
     } else {
@@ -1717,12 +1717,12 @@ func xaTrdynRwPack(_ args: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?, _ st: An
     let tdisp = xaTrTraitDisp(tlow, ctx)
     let re = xaTrRwExpr(nth(1, args), env, xaTrmpWantClear(tps), ctx, st)
     let c = nth(1, re)
-    if (xaTrAbsP(tps) != nil && c != nil && xaTrTyOpenP(c, tps) != nil) {
+    if (xaTrAbsP(tps) != nil && c != nil && (xaTrTyOpenP(c, tps)) != nil) {
         let _e = xaTrmpChkEntailed(tlow, tdisp, [c], tps, ctx)
         return [["__xa_uniq", nil, nth(0, re), nil, ["quote", ["__xa_dynabs", nt]]], nt, nth(2, re)]
-    } else if xaTrdynErasableP(c, nth(1, info), tlow, tps, ctx) != nil {
+    } else if (xaTrdynErasableP(c, nth(1, info), tlow, tps, ctx)) != nil {
         return xaTrdynRwPackC(nt, nm, info, tlow, tdisp, nth(0, re), xaTrdynMark(c), ctx, nth(2, re))
-    } else if xaTrdynBadRecvP(c, tps) != nil {
+    } else if (xaTrdynBadRecvP(c, tps)) != nil {
         fatalError("Type error: pack-dyn needs a statically known receiver type for trait " + tdisp + "; annotate the operand")
     } else {
         return xaTrdynRwPackC(nt, nm, info, tlow, tdisp, nth(0, re), c, ctx, nth(2, re))
@@ -1740,9 +1740,9 @@ func xaTrdynErasableP(_ c: Any?, _ binds: Any?, _ tlow: Any?, _ tps: Any?, _ ctx
         xaTrAbsP(tps) == nil &&
         pairp(c) &&
         xaProperListP(c) != nil &&
-        xaTrTyOpenP(c, tps) != nil &&
+        (xaTrTyOpenP(c, tps)) != nil &&
         xaTrTyHead(c) != nil &&
-        xaTrdynFreeImplsP((tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx) != nil)
+        (xaTrdynFreeImplsP((tlow, xaTrAllSupers(tlow, ctx)), xaTrTyHead(c), ctx)) != nil)
 }
 
 /// True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
@@ -1752,8 +1752,8 @@ func xaTrdynFreeImplsP(_ tls: Any?, _ head: Any?, _ ctx: Any?) -> Any? {
     } else {
         let pr = xaAvlGet("p:" + xaTrK2(tls.0, head), ctx)
         return (pr != nil &&
-            xaTrdynCpsFreeP(nth(0, pr.1)) != nil &&
-            xaTrdynFreeImplsP(tls.1, head, ctx) != nil)
+            (xaTrdynCpsFreeP(nth(0, pr.1))) != nil &&
+            (xaTrdynFreeImplsP(tls.1, head, ctx)) != nil)
     }
 }
 
@@ -1826,7 +1826,7 @@ func xaTrdynDispTy(_ dty: Any?, _ tlow: Any?, _ tps: Any?, _ ctx: Any?) -> Any? 
         if (pairp(dty) &&
             xaProperListP(dty) != nil &&
             xaTrAbsP(tps) == nil &&
-            xaTrTyOpenP(dty, tps) != nil &&
+            (xaTrTyOpenP(dty, tps)) != nil &&
             xaTrTyHead(dty) != nil) {
             return xaAvlGet("p:" + xaTrK2(tlow, xaTrTyHead(dty)), ctx)
         } else {
@@ -1834,7 +1834,7 @@ func xaTrdynDispTy(_ dty: Any?, _ tlow: Any?, _ tps: Any?, _ ctx: Any?) -> Any? 
         }
     }())
     if (pr != nil &&
-        xaTrdynCpsFreeP(nth(0, pr.1)) != nil &&
+        (xaTrdynCpsFreeP(nth(0, pr.1))) != nil &&
         xaListLen(nth(1, pr.1)) == xaListLen(dty.1)) {
         return xaTrdynMark(dty)
     } else {
@@ -1874,7 +1874,7 @@ func xaTrdynUnmarkEnv(_ tvs: Any?, _ benv: Any?) -> Any? {
 func xaTrdynRwPackC(_ nt: Any?, _ nm: Any?, _ info: Any?, _ tlow: Any?, _ tdisp: Any?, _ e: Any?, _ c: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
     let cshow = xaTrTyShow(xaTrdynUnmark(c))
     let spec = sub(xaTrdynShow(nt, ctx), 1, Int64((xaTrdynShow(nt, ctx)).count) - 1)
-    let _im = (xaTrmpHasImplP(tlow, [c], ctx, 0) != nil ? true : xaTrmpNoImpl(tdisp, [c], ctx))
+    let _im = ((xaTrmpHasImplP(tlow, [c], ctx, 0)) != nil ? true : xaTrmpNoImpl(tdisp, [c], ctx))
     let trec = xaTrmpTrec(tlow, ctx)
     let eff = xaTrefInstEffs(tlow, [c], ctx, 0)
     let _ef = xaTrdynChkPackEffs(
@@ -1902,7 +1902,7 @@ func xaTrdynRwPackC(_ nt: Any?, _ nm: Any?, _ info: Any?, _ tlow: Any?, _ tdisp:
                     "__xa_dynpack",
                     nt,
                     xaTrdynUnmark(c),
-                    (xaStrInListP("contra", xaTrefTrecVars(trec)) != nil ? nil : dt)
+                    ((xaStrInListP("contra", xaTrefTrecVars(trec))) != nil ? nil : dt)
                 ]
             ]
         ],
@@ -1924,7 +1924,7 @@ func xaTrdynSlotOf(_ m: Any?, _ order: Any?, _ i: Any?) -> Any? {
 
 /// Tests whether a trait method call's receiver (its first argument type) is a dyn value.
 func xaTrdynRecvP(_ tys: Any?) -> Any? {
-    return (pairp(tys) && (xaTrdynTyName(tys.0) != nil || xaTrdynHeadP(tys.0, "dyn") != nil))
+    return (pairp(tys) && (xaTrdynTyName(tys.0) != nil || (xaTrdynHeadP(tys.0, "dyn")) != nil))
 }
 
 /// The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
@@ -1932,7 +1932,7 @@ func xaTrdynRecvP(_ tys: Any?) -> Any? {
 func xaTrdynNominal(_ x: Any?, _ ctx: Any?) -> Any? {
     if xaTrdynTyName(x) != nil {
         return xaTrdynUnref(x)
-    } else if (xaTrdynHeadP(x, "dyn") != nil && pairp(x.1)) {
+    } else if ((xaTrdynHeadP(x, "dyn")) != nil && pairp(x.1)) {
         return xaTrdynSpecType(nth(1, x), ctx)
     } else {
         return xaTrdynSpecType(x, ctx)
@@ -1976,7 +1976,7 @@ func xaTrdynRwCall(_ hn: Any?, _ args: Any?, _ tys: Any?, _ ctx: Any?, _ st: Any
 /// arguments `r0`.
 func xaTrdynNullWrap(_ hn: Any?, _ r0: Any?, _ e: Any?, _ env: Any?, _ tps: Any?, _ ctx: Any?) -> Any? {
     let r = [(e.0, nth(0, r0)), xaTrCallTy(hn, nth(1, r0), nth(0, r0), tps, ctx), nth(2, r0)]
-    let vf = ((pairp(e.1) || xaTrEnvHasP(hn, env) != nil) ? nil : xaAvlGet("vf:" + hn, ctx))
+    let vf = ((pairp(e.1) || (xaTrEnvHasP(hn, env)) != nil) ? nil : xaAvlGet("vf:" + hn, ctx))
     let w = (vf == nil ? nil : xaTrmpUnopt(xaTrmpWantGet(tps)))
     if (vf != nil &&
         vf.1.1.1 == nil &&
@@ -1987,7 +1987,7 @@ func xaTrdynNullWrap(_ hn: Any?, _ r0: Any?, _ e: Any?, _ env: Any?, _ tps: Any?
         xaListLen(w.1) == xaListLen(vf.1.1.0) &&
         (xaTrdynMentionsP([w], "__xat_w")) == nil &&
         (xaTratHasProjP(w, ctx)) == nil &&
-        (xaTrTyOpenP(w, tps) != nil || xaTrdynHasNomP([w]) != nil)) {
+        ((xaTrTyOpenP(w, tps)) != nil || xaTrdynHasNomP([w]) != nil)) {
         return [["__xa_uniq", nil, nth(0, r), nil, ["quote", ["__xa_dynnull", w]]], w, nth(2, r)]
     } else {
         return r
@@ -2005,19 +2005,19 @@ func xaTrdynMspec(_ args: Any?) -> Any? {
         pairp(args.1.1.1) &&
         args.1.1.1.1 == nil) {
         let q = nth(3, args)
-        if (xaTrdynHeadP(q, "quote") != nil &&
+        if ((xaTrdynHeadP(q, "quote")) != nil &&
             pairp(q.1) &&
             pairp(nth(1, q)) &&
             symbolp((nth(1, q)).0) &&
             ((nth(1, q)).0) != nil &&
-            xaStrIn(
+            (xaStrIn(
                 stringDowncase(String((nth(1, q)).0)),
                 "__xa_dynpack",
                 "__xa_dynm",
                 "__xa_dynself",
                 "__xa_dynabs",
                 "__xa_dynnull"
-            ) != nil) {
+            )) != nil) {
             return nth(1, q)
         } else {
             return nil
@@ -2123,7 +2123,7 @@ func xaTrdynEvalNull(_ spec: Any?, _ rhs: Any?, _ env: Any?, _ kstk: Any?, _ sta
     let r = xaGtypEval(rhs, env, nil, state, dyn)
     let dt = xaTrdynRaw(nth(1, spec), state)
     let ct = xaGtypDeref(r.0, r.1.0)
-    return xaGtypCont((xaTrdynNullOkP(rhs, ct, dt, env, state) != nil ? dt : r.0), env, kstk, state, r.1)
+    return xaGtypCont(((xaTrdynNullOkP(rhs, ct, dt, env, state)) != nil ? dt : r.0), env, kstk, state, r.1)
 }
 
 /// Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
@@ -2197,9 +2197,9 @@ func xaTrdynCtyName(_ t0: Any?) -> Any? {
     if (stringp(t0) &&
         Int64(t0.count) > 12 &&
         sub(t0, 0, 7) == "struct:" &&
-        xaTrdynNameP(sub(t0, 7, Int64(t0.count))) != nil) {
+        (xaTrdynNameP(sub(t0, 7, Int64(t0.count)))) != nil) {
         return sub(t0, 7, Int64(t0.count))
-    } else if (pairp(t0) && t0.0 == "g" && pairp(t0.1) && xaTrdynNameP(nth(1, t0)) != nil) {
+    } else if (pairp(t0) && t0.0 == "g" && pairp(t0.1) && (xaTrdynNameP(nth(1, t0))) != nil) {
         return nth(1, t0)
     } else {
         return nil
@@ -2213,9 +2213,12 @@ func xaTrdynCtyFind(_ stk: Any?, _ n: Any?) -> Any? {
         return nil
     } else if xaTrdynCtyName(stk.0) != nil {
         return xaTrdynCtyName(stk.0)
-    } else if (pairp(stk.0) && xaStrIn(stk.0.0, "or", "ja") != nil && pairp(stk.0.1) && pairp(nth(1, stk.0))) {
+    } else if (pairp(stk.0) &&
+        (xaStrIn(stk.0.0, "or", "ja")) != nil &&
+        pairp(stk.0.1) &&
+        pairp(nth(1, stk.0))) {
         return xaTrdynCtyFind(xaAppendFast(nth(1, stk.0), stk.1), n + 1)
-    } else if (pairp(stk.0) && xaStrIn(stk.0.0, "u", "?") != nil) {
+    } else if (pairp(stk.0) && (xaStrIn(stk.0.0, "u", "?")) != nil) {
         return xaTrdynCtyFind(xaAppendFast(stk.0.1, stk.1), n + 1)
     } else {
         return xaTrdynCtyFind(stk.1, n + 1)
@@ -2236,7 +2239,7 @@ func xaTrdynOpaqueChk(_ hn: Any?, _ t0: Any?, _ state: Any?) -> Any? {
 /// dyn value in any argument, keyed collection operations in their target or key position, and a `map` literal
 /// in a key position; storing a dyn value (a list or vector element, a map value) and passing it stay legal.
 func xaTrdynBiOpaque(_ hn: Any?, _ argVals: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
-    if xaStrIn(
+    if (xaStrIn(
         hn,
         "at",
         "vec-ref",
@@ -2271,9 +2274,9 @@ func xaTrdynBiOpaque(_ hn: Any?, _ argVals: Any?, _ state: Any?, _ dyn: Any?) ->
         "reverse",
         "string-length",
         "aref"
-    ) != nil {
+    )) != nil {
         return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 1000)
-    } else if xaStrIn(
+    } else if (xaStrIn(
         hn,
         "put",
         "get",
@@ -2287,9 +2290,9 @@ func xaTrdynBiOpaque(_ hn: Any?, _ argVals: Any?, _ state: Any?, _ dyn: Any?) ->
         "map-del",
         "vec-set",
         "vec-get-or"
-    ) != nil {
+    )) != nil {
         return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 2)
-    } else if xaStrIn(hn, "vec-push", "pvec-push", "pvec-set") != nil {
+    } else if (xaStrIn(hn, "vec-push", "pvec-push", "pvec-set")) != nil {
         return xaTrdynOpaqueArgs(hn, argVals, state, dyn, 0, 1)
     } else if hn == "pmap-vec" {
         if (pairp(argVals) && pairp(argVals.1)) {
@@ -2424,7 +2427,8 @@ func xaTrdynPostAlias(_ forms: Any?, _ ctx: Any?) -> Any? {
 func xaTrdynDeclared(_ forms: Any?, _ acc: Any?) -> Any? {
     if pairp(forms) == nil {
         return acc
-    } else if (xaTrdynHeadP(forms.0, "__xa_struct_meta") != nil && xaTrdynNameP(xaNthSafe(1, forms.0)) != nil) {
+    } else if ((xaTrdynHeadP(forms.0, "__xa_struct_meta")) != nil &&
+        (xaTrdynNameP(xaNthSafe(1, forms.0))) != nil) {
         return xaTrdynDeclared(forms.1, xaAvlPut(nth(1, forms.0), true, acc))
     } else {
         return xaTrdynDeclared(forms.1, acc)
@@ -2436,9 +2440,9 @@ func xaTrdynDeclared(_ forms: Any?, _ acc: Any?) -> Any? {
 func xaTrdynCanon(_ x: Any?) -> Any? {
     if pairp(x) == nil {
         return x
-    } else if xaTrdynHeadP(x, "quote") != nil {
+    } else if (xaTrdynHeadP(x, "quote")) != nil {
         return x
-    } else if (xaTrdynHeadP(x, "dyn") != nil &&
+    } else if ((xaTrdynHeadP(x, "dyn")) != nil &&
         pairp(x.1) &&
         x.1.1 == nil &&
         pairp(nth(1, x)) &&
@@ -2494,8 +2498,8 @@ func xaTrdynPatUntestable(_ nm: Any?) -> Any? {
 /// opacity): a `vec` / `tuple` pattern against a dyn member.
 func xaTrdynMtyOpaqueP(_ tm: Any?, _ m: Any?) -> Any? {
     return ((xaTrdynCtyFind([m], 0)) != nil &&
-        ((stringp(tm) && xaStrIn(tm, "vec", "tuple", "vector") != nil) ||
-            (pairp(tm) && tm.0 == "g" && xaStrIn(nth(1, tm), "vec", "tuple", "vector") != nil)))
+        ((stringp(tm) && (xaStrIn(tm, "vec", "tuple", "vector")) != nil) ||
+            (pairp(tm) && tm.0 == "g" && (xaStrIn(nth(1, tm), "vec", "tuple", "vector")) != nil)))
 }
 
 /// Trait of the dyn nominal inside a checker member, for diagnostics.

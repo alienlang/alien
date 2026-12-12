@@ -56,7 +56,7 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
     } else if (pairp(d1) && (head(d1) == "values") && pairp(d2) && (head(d2) == "values")) {
         let a1 = nth(1, d1);
         let a2 = nth(1, d2);
-        let expl = ((!(xa_nth_safe(2, d1)).is_none()) || (!(xa_nth_safe(2, d2)).is_none()));
+        let expl = ((!((xa_nth_safe(2, d1)).is_none())) || (!((xa_nth_safe(2, d2)).is_none())));
         if (a1.is_none() && a2.is_none()) {
             xa_gtyp_join_cont((if al_truthy(&(expl)) { vec!["values", None, true] } else { vec!["values", None] }), kstk, dyn_, n1, strict_p)
         } else if (pairp(a1) && (xa_list_len(a1) == xa_list_len(a2))) {
@@ -86,7 +86,7 @@ pub fn xa_gtyp_join_eval(t1: Val, t2: Val, kstk: Val, dyn_: Val, n: Val, strict_
         xa_gtyp_join_cont(xa_gtyp_pid_strict_join(d1, d2), kstk, dyn_, n1, strict_p)
     } else if (al_truthy(&(xa_gtyp_or_p(d1))) ||
         al_truthy(&(xa_gtyp_or_p(d2))) ||
-        (!(xa_sym_join_gen(d1, d2)).is_none())) {
+        (!((xa_sym_join_gen(d1, d2)).is_none()))) {
         xa_gtyp_join_cont(xa_sym_join_or(d1, d2), kstk, dyn_, n1, strict_p)
     } else if (al_truthy(&(xa_gtyp_vn_p(d1))) || al_truthy(&(xa_gtyp_vn_p(d2)))) {
         xa_gtyp_join_cont(xa_gtyp_join_keep_neg(xa_gtyp_join_vn(d1, d2, subst), d1, d2, subst), kstk, dyn_, n1, strict_p)
@@ -223,7 +223,7 @@ fn xa_gtyp_join_strs(d1: Val, d2: Val) -> Val {
     let s2 = xa_gtyp_norm_base(d2);
     if (s1 == s2) {
         s1
-    } else if (!(xa_gtyp_num_join_base(s1, s2)).is_none()) {
+    } else if (!((xa_gtyp_num_join_base(s1, s2)).is_none())) {
         xa_gtyp_num_join_base(s1, s2)
     } else if (((s1 == "pair") && (s2 == "list")) || ((s2 == "pair") && (s1 == "list"))) {
         "list"
@@ -862,7 +862,7 @@ pub fn xa_gtyp_struct_boxed_p(base: Val, st0: Val) -> Val {
     if (srec.is_none() || numberp(head(srec)).is_none()) {
         true
     } else {
-        let isgen = (!(xa_sb_get_val(concat(" ?gstruct:", base), st0)).is_none());
+        let isgen = (!((xa_sb_get_val(concat(" ?gstruct:", base), st0)).is_none()));
         let isf64 = (if isgen.is_none() { xa_typ_all_f64_fields_p(tail(srec)) } else { None });
         let isi64 = if isgen.is_none() {
             (if isf64.is_none() { xa_typ_all_i64_fields_p(tail(srec)) } else { None })
@@ -1313,7 +1313,7 @@ pub fn xa_gtyp_gen_pred_p(rhn: Val, base: Val, funs: Val, st0: Val) -> Val {
     if (frec.is_none() ||
         (!(nth(1, frec) == 1)) ||
         (pairp(nth(3, frec))).is_none() ||
-        (!(tail(nth(3, frec))).is_none())) {
+        (!((tail(nth(3, frec))).is_none()))) {
         None
     } else {
         let b0 = head(nth(3, frec));
@@ -1321,7 +1321,7 @@ pub fn xa_gtyp_gen_pred_p(rhn: Val, base: Val, funs: Val, st0: Val) -> Val {
         if ((!srec.is_none()) && numberp(head(srec)) && (head(srec) >= 0)) {
             let nf = head(srec);
             let tag = string_to_symbol(concat("__struct_", base));
-            let isgen = (!(xa_sb_get_val(concat(" ?gstruct:", base), st0)).is_none());
+            let isgen = (!((xa_sb_get_val(concat(" ?gstruct:", base), st0)).is_none()));
             let isf64 = (if isgen.is_none() { xa_typ_all_f64_fields_p(tail(srec)) } else { None });
             let isi64 = if isgen.is_none() {
                 (if isf64.is_none() { xa_typ_all_i64_fields_p(tail(srec)) } else { None })
@@ -1664,7 +1664,7 @@ pub fn xa_gtyp_narrow_env_loop(stk: Val, env: Val, state: Val, dyn_: Val) -> Val
                     pairp(args) &&
                     pairp(tail(args)) &&
                     tail(tail(args)).is_none() &&
-                    (!(xa_sym_eq_test_pair(args, state[4])).is_none())) {
+                    (!((xa_sym_eq_test_pair(args, state[4])).is_none()))) {
                     xa_gtyp_narrow_env_loop(rem, xa_sym_narrow_eq_env(args, env, state, dyn_, truth), state, dyn_)
                 } else if ((rhn == "__xa_raw_f64_struct_p") || (rhn == "__xa_raw_i64_struct_p")) {
                     let spr = xa_struct_match_test_pair(c);
@@ -1974,7 +1974,7 @@ pub fn xa_gtyp_lit_fit(e: Val, ta: Val, tk: Val, env: Val, state: Val, dyn_: Val
         (nth(1, da) == nth(1, dk)) &&
         ((nth(1, da) == "list") ||
             ((nth(1, da) == "vec") &&
-                (!(xa_gtyp_het_distinct(xa_gtyp_het_elems(da), head(dyn_), None, 0)).is_none()))) &&
+                (!((xa_gtyp_het_distinct(xa_gtyp_het_elems(da), head(dyn_), None, 0)).is_none())))) &&
         (xa_list_len(nth(2, dk)) == 1) &&
         al_truthy(&(xa_gtyp_lit_ctor_expr_p(e, env, state)))) {
         xa_gtyp_lit_elems_fit(xa_gtyp_het_elems(da), head(nth(2, dk)), dyn_)
@@ -2766,7 +2766,7 @@ pub fn xa_gtyp_noidx_known_p(t0: Val) -> Val {
 /// builtin argument of a statically known wrong kind is rejected instead of left to the runtime check; untyped
 /// modules stay gradual even when inference derives a precise type.
 pub fn xa_gtyp_gen_ctx_p(state: Val) -> Val {
-    (!(xa_sb_has_p(" ?has_gen", state[3])).is_none())
+    (!((xa_sb_has_p(" ?has_gen", state[3])).is_none()))
 }
 
 /// Infers element/field types of `vec-ref`/`at`, handling `(tuple T1 ... TN)` constant-index bounds and slot types,
@@ -2969,7 +2969,8 @@ pub fn xa_gtyp_eval_vecset_struct(hn: Val, tp: Val, name: Val, targs: Val, idx: 
         (idx <= xa_list_len(nth(2, tm)))) {
         let tmap = xa_gtyp_bind_tmap(nth(1, tm), targs, None);
         let expf = xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), tmap, st0, None);
-        if ((!(xa_gtyp_deref(expf, head(dyn1))).is_none()) && (xa_gtyp_deref(tval, head(dyn1))).is_none()) {
+        if ((!((xa_gtyp_deref(expf, head(dyn1))).is_none())) &&
+            (xa_gtyp_deref(tval, head(dyn1))).is_none()) {
             cons(wide, dyn1)
         } else {
             let dyn2 = xa_gtyp_chk_arg_pairs(hn, vec![tval], vec![expf], state, dyn1);

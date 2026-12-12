@@ -408,13 +408,13 @@ private func xaeHasNanLoop(_ stk: [Any], _ seen: [AnyHashable: Any]) -> Bool {
                 return xaeHasNanLoop(rem, seen)
             }
         } else if xaeRawStructP(item) != nil {
-            if xaeEqtHas(seen, item) != nil {
+            if (xaeEqtHas(seen, item)) != nil {
                 return xaeHasNanLoop(rem, seen)
             } else {
                 return xaeHasNanLoop((xaeRawStructInner(item), rem), xaeEqtAdd(seen, item))
             }
         } else if (pairp(item) || vecp(item)) {
-            if xaeEqtHas(seen, item) != nil {
+            if (xaeEqtHas(seen, item)) != nil {
                 return xaeHasNanLoop(rem, seen)
             } else {
                 let ns = xaeEqtAdd(seen, item)
@@ -812,7 +812,7 @@ func xaeAppendChkLongRev(_ rxs: Any?) -> Any? {
 func xaeBAppend(_ args: Any?, _ genv: Any?) -> Any? {
     if args == nil {
         return nil
-    } else if xaeLenGtP(args, 1030) != nil {
+    } else if (xaeLenGtP(args, 1030)) != nil {
         xaeAppendChkLongRev(reverse(args).1)
         return apply(append, args)
     } else {
@@ -1072,7 +1072,7 @@ xaeDefBRef(xaeBStringRef, "string-ref", str, idx, len, stringRef)
 xaeDefB(xaeBSubstring, "substring", sub, str, idx, idx)
 /// Builtin handler for string-append using compiler-parity >1030-arg diagnostics and bytes-concat.
 func xaeBStringAppend(_ args: Any?, _ genv: Any?) -> Any? {
-    if xaeLenGtP(args, 1030) != nil {
+    if (xaeLenGtP(args, 1030)) != nil {
         xaeCheckStrListLong(args)
     } else {
         xaeCheckStrList(args, "string-append")
@@ -1379,7 +1379,7 @@ func xaeValHasRawLoop(_ stk: [Any], _ seen: [AnyHashable: Any]) -> Bool {
         if xaeRawStructP(item) != nil {
             return true
         } else if (pairp(item) || vecp(item) || mapp(item)) {
-            if xaeEqtHas(seen, item) != nil {
+            if (xaeEqtHas(seen, item)) != nil {
                 return xaeValHasRawLoop(rem, seen)
             } else {
                 let ns = xaeEqtAdd(seen, item)
@@ -1777,7 +1777,7 @@ func xaeModValidSegP(_ s: Any?) -> Any? {
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
         xaeModAlphaP(s[0]) != nil &&
-        xaeModValidSegLoop(s, 1, Int64(s.count)) != nil)
+        (xaeModValidSegLoop(s, 1, Int64(s.count))) != nil)
 }
 
 /// Validates dot-separated module path segments (at most 8 segments, each starting with alpha/_).
@@ -1811,7 +1811,7 @@ func xaeModValidNameP(_ s: Any?) -> Any? {
     return (stringp(s) &&
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
-        xaeModValidNameLoop(s, 0, Int64(s.count), 0, 1) != nil)
+        (xaeModValidNameLoop(s, 0, Int64(s.count), 0, 1)) != nil)
 }
 
 /// Finds the byte index of the rightmost '/' in a string, or -1 if unqualified.
@@ -2884,7 +2884,7 @@ func xaeModRwType(_ texpr: Any?, _ tpset: Any?, _ env: Any?) -> Any? {
         return xaeT18bModRwDynType(texpr, tpset, env)
     } else if xaeT15RecordFormP(texpr) != nil {
         return xaeT15ModRwRecord(texpr, tpset, env, [:])
-    } else if (xaeT12RefineShapeP(texpr) != nil && xaeT12ModRefineBaseP(texpr.0, tpset, env) != nil) {
+    } else if (xaeT12RefineShapeP(texpr) != nil && (xaeT12ModRefineBaseP(texpr.0, tpset, env)) != nil) {
         return xaeT12ModRwRtype(texpr, tpset, env, [:])
     } else if (pairp(texpr) && xaeProperListLenLoop(texpr, 0) >= 0) {
         let hd = texpr.0
@@ -2943,7 +2943,7 @@ func xaeModSubpatEval(_ pat: Any?, _ headp: Any?, _ env: Any?, _ pvars: Any?, _ 
             return (pat, pvars)
         } else if headp != nil {
             return (xaeModRwSym(pat, [:], nil, env), pvars)
-        } else if (xaeModLastSlash(sn, 0, -1) >= 0 || xaeModIsAdtCtorP(sn, env[4], env) != nil) {
+        } else if (xaeModLastSlash(sn, 0, -1) >= 0 || (xaeModIsAdtCtorP(sn, env[4], env)) != nil) {
             return (xaeModRwSym(pat, [:], nil, env), pvars)
         } else {
             return (pat, pvars.merging([sn: true]) { _, new in new })

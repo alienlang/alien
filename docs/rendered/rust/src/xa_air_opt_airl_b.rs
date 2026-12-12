@@ -1783,7 +1783,7 @@ pub fn xa_air_opt_jt_args_bound_p(args: Val, sig: Val) -> Val {
     if args.is_none() {
         None
     } else if (al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
-        (!(xa_air_opt_jt_aget(sig, xa_air_v_op_arg1(head(args)))).is_none())) {
+        (!((xa_air_opt_jt_aget(sig, xa_air_v_op_arg1(head(args)))).is_none()))) {
         true
     } else {
         xa_air_opt_jt_args_bound_p(tail(args), sig)
@@ -2315,7 +2315,7 @@ pub fn xa_air_opt_jt_rename_params(params: Val, sfx: Val, valtbl: Val, pacc: Val
         let p = head(params);
         let nm = xa_air_v_param_name(p);
         let nnm = concat(nm, sfx);
-        if (!(xa_air_v_val_entry(nnm, valtbl)).is_none()) {
+        if (!((xa_air_v_val_entry(nnm, valtbl)).is_none())) {
             None
         } else {
             let np = if xa_air_v_param_facts(p).is_none() {
@@ -2373,7 +2373,7 @@ pub fn xa_air_opt_jt_lift_ok_p(p: Val, b: Val, s: Val, sref: Val, blocks: Val, u
                             if (head(sps) == b) {
                                 if (!(al_truthy(&(xa_air_opt_jt_dom_p(s, p, idom, fuel))))) {
                                     if al_truthy(&(xa_air_opt_jt_all_dom_p(us, s, idom, fuel))) {
-                                        (!(xa_air_opt_jt_rename_params(bparams, concat("__jt", b.to_string()), valtbl, None, HashMap::new(), None)).is_none())
+                                        (!((xa_air_opt_jt_rename_params(bparams, concat("__jt", b.to_string()), valtbl, None, HashMap::new(), None)).is_none()))
                                     } else {
                                         None
                                     }
@@ -2772,7 +2772,7 @@ pub fn xa_air_opt_h_pre_scan(blocks: Val, b: Val, nb: Val, blkidx: Val, valtbl: 
                     let pm_iargs = nth(2, miss);
                     let pre_name = concat("__pre_", b.to_string(), "_", pm.to_string());
                     let nd0 = concat(d0, "__pre_", pm.to_string());
-                    if (blkidx.contains_key(pre_name) || (!(xa_air_v_val_entry(nd0, valtbl)).is_none())) {
+                    if (blkidx.contains_key(pre_name) || (!((xa_air_v_val_entry(nd0, valtbl)).is_none()))) {
                         xa_air_opt_h_pre_scan(blocks, al_wrap((b + 1)), nb, blkidx, valtbl, pred_m, exit_m, touched, grp, mod_s, new_blks, next_id)
                     } else {
                         let pre_ins = xa_air_mk_inst(vec![vec![nd0, dty]], op, pm_iargs, f0, xa_air_inst_src(ins0), attrs);
@@ -4332,7 +4332,7 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 pub fn xa_air_opt_l_fn_pre(fn0: Val) -> Val {
-    let f0 = xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))));
+    let f0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))))));
     let f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
     let caps1 = xa_air_fn_caps(f1);
     let f2 = if ((!(al_eq(f1, f0))) &&

@@ -1923,45 +1923,27 @@
       (xa-be-x64-xs-dep-break (xa-be-x64-fcmp-br-opt s1 nil) nil nil))))
 
 ;;; ============================================================================
-;;; 8f. General-purpose Hybrid Scalar + SSE2/SSSE3 counted-loop codegen (0..248)
+;;; 8f. General-purpose Hybrid Scalar + 256-bit AVX2 counted-loop codegen (0..260)
 ;;; ============================================================================
 
-;; Compute the `pmuludq` power-of-2 multiplier (`2^e`, `1 <= e <= 31`) for SSE2 shift/rotate `(op k)`, or nil for `k=32`.
-(def- xa-be-x64-avx-sh-mult (op (k i64))
-  (if (fx= k 32)
-    nil
-    (xa-be-x64-avx-pow2
-      (cond
-        ((eq op 'shl) (if (fx< k 32) k (fx- k 32)))
-        ((fx< k 32) (fx- 32 k))
-        (t (fx- 64 k))))))
-
-;; Deduplicate shift multiplier `m` in `sh-m` / `sh-rev`, returning `(cons new-m new-rev)`.
-(def- xa-be-x64-avx-add-sh (m sh-m sh-rev)
-  (if (or (null m) (has sh-m m))
-    (cons sh-m sh-rev)
-    (cons (put sh-m m t) (cons m sh-rev))))
-
-;; Scan template DAG `tdag` to compute node use-counts, shift-mult list, `h2l`/`l2h`/`ones`/`zero`/`mul` flags, and `mul-inv`.
-(def- xa-be-x64-avx-dag-info-loop (tdag i n uses iv-uses flg sh-m sh-rev mul-inv)
+;; Scan template DAG `tdag` to compute node use-counts, `iv-uses`, `ones`/`zero`/`mul` flags, and `mul-inv`.
+(def- xa-be-x64-avx-dag-info-loop (tdag i n uses iv-uses flg mul-inv)
   (if (fx>= i n)
-    (list uses iv-uses (nth 0 flg) (nth 1 flg) (nth 2 flg) (nth 3 flg) (nth 4 flg) (reverse sh-rev) mul-inv)
+    (list uses iv-uses (nth 0 flg) (nth 1 flg) (nth 2 flg) mul-inv)
     (let* ((nd (vec-ref tdag i)) (tag (car nd))
-           (h2l (nth 0 flg)) (l2h (nth 1 flg)) (ones (nth 2 flg)) (zr (nth 3 flg)) (hmul (nth 4 flg)))
+           (ones (nth 0 flg)) (zr (nth 1 flg)) (hmul (nth 2 flg)))
       (cond
-        ((or (eq tag 'iv) (eq tag 'inv))
-         (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n uses iv-uses flg sh-m sh-rev mul-inv))
+        ((or (eq tag 'iv) (eq tag 'inv) (eq tag 'ld))
+         (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n uses iv-uses flg mul-inv))
         ((eq tag 'un)
          (let* ((op (nth 1 nd)) (a (nth 2 nd))
                 (u1 (i64-vec-set uses a (fx+ (i64-vec-ref uses a) 1))))
            (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n u1 iv-uses
-             (list h2l l2h (or ones (eq op 'not)) (or zr (eq op 'neg)) hmul) sh-m sh-rev mul-inv)))
+             (list (or ones (eq op 'not)) (or zr (eq op 'neg)) hmul) mul-inv)))
         ((eq tag 'sh)
-         (let* ((op (nth 1 nd)) (a (nth 2 nd)) (k (nth 3 nd))
-                (u1 (i64-vec-set uses a (fx+ (i64-vec-ref uses a) 1)))
-                (sm (xa-be-x64-avx-add-sh (xa-be-x64-avx-sh-mult op k) sh-m sh-rev)))
-           (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n u1 iv-uses
-             (list (or h2l (eq op 'shr)) (or l2h (eq op 'shl)) ones zr hmul) (car sm) (cdr sm) mul-inv)))
+         (let* ((a (nth 2 nd))
+                (u1 (i64-vec-set uses a (fx+ (i64-vec-ref uses a) 1))))
+           (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n u1 iv-uses flg mul-inv)))
         (t
          (let* ((op (nth 1 nd)) (a (nth 2 nd)) (b (nth 3 nd))
                 (u1 (i64-vec-set uses a (fx+ (i64-vec-ref uses a) 1)))
@@ -1975,7 +1957,7 @@
                            (t mul-inv)))
                        mul-inv)))
            (xa-be-x64-avx-dag-info-loop tdag (fx+ i 1) n u2 iv-uses
-             (list h2l (or l2h mp) ones zr (or hmul mp)) sh-m sh-rev mi1)))))))
+             (list ones zr (or hmul mp)) mi1)))))))
 
 ;; Add accumulator root references into `uses`.
 (def- xa-be-x64-avx-dag-add-roots (roots uses)
@@ -1995,19 +1977,19 @@
             (i64-vec-set iv-uses idx (fx+ (i64-vec-ref iv-uses idx) (i64-vec-ref uses i)))))
         (xa-be-x64-avx-dag-sum-ivs tdag (fx+ i 1) n uses iv-uses)))))
 
-;; Build a list `(0 1 k k+1 ... 15)` of free XMM register indices with reserved scratch `0` and `1` first.
+;; Build a list `(0 1 k k+1 ... 15)` of free YMM register indices with reserved scratch `0` and `1` first.
 (def- xa-be-x64-avx-free-list (k acc)
   (if (fx>= k 16)
     (cons 0 (cons 1 (reverse acc)))
     (xa-be-x64-avx-free-list (fx+ k 1) (cons k acc))))
 
-;; Allocate sequential XMM registers for list `xs` starting at `nxt`, returning `(list vec-of-xmms next-xmm)`.
+;; Allocate sequential YMM registers for list `xs` starting at `nxt`, returning `(list vec-of-ymms next-ymm)`.
 (def- xa-be-x64-avx-alloc-seq (xs nxt acc)
   (if (null xs)
     (list (xa-air-list-to-vec (reverse acc)) nxt)
     (xa-be-x64-avx-alloc-seq (cdr xs) (fx+ nxt 1) (cons nxt acc))))
 
-;; Allocate sequential XMM registers for each key in `ks`, returning `(list map next-xmm)`.
+;; Allocate sequential YMM registers for each key in `ks`, returning `(list map next-ymm)`.
 (def- xa-be-x64-avx-alloc-map (ks nxt m)
   (if (null ks)
     (list m nxt)
@@ -2017,31 +1999,27 @@
 (def- xa-be-x64-avx-iv-regs (ivs acc)
   (if (null ivs) (reverse acc) (xa-be-x64-avx-iv-regs (cdr ivs) (cons (car (car ivs)) acc))))
 
-;; Assign pinned XMM registers (starting at `xmm2`, keeping `xmm0`/`xmm1` always free) for `nv` (`1` or `2`) 2-lane groups.
-;; Returns a 13-slot vec: `0:inv-xs 1:mhi-m 2:sh-m 3:h2l-x 4:l2h-x 5:ones-x 6:zero-x 7:delta-m 8:iv0 9:iv1 10:acc0 11:acc1 12:free`.
+;; Assign pinned YMM registers (starting at `ymm2`, keeping `ymm0`/`ymm1` always free) for `nv` (`1` or `2`) 4-lane groups.
+;; Returns a 10-slot vec: `0:inv-ys 1:mhi-m 2:ones-y 3:zero-y 4:delta-m 5:iv0 6:iv1 7:acc0 8:acc1 9:free`.
 (def- xa-be-x64-avx-alloc-pins (plan info (nv i64))
   (let* ((iv-vecs (nth 1 plan)) (inv-consts (nth 2 plan)) (acc-roots (nth 3 plan)) (ivs (nth 4 plan))
-         (h2l-p (nth 2 info)) (l2h-p (nth 3 info)) (ones-p (nth 4 info)) (zero-p (nth 5 info))
-         (sh-ks (nth 7 info)) (mul-inv (nth 8 info))
+         (ones-p (nth 2 info)) (zero-p (nth 3 info)) (mul-inv (nth 5 info))
          (r0 (xa-be-x64-avx-alloc-seq inv-consts 2 nil))
          (r1 (xa-be-x64-avx-alloc-map (map-keys mul-inv) (nth 1 r0) (map)))
-         (rsh (xa-be-x64-avx-alloc-map sh-ks (nth 1 r1) (map)))
-         (n0 (nth 1 rsh))
-         (h2l-x (if h2l-p n0 -1)) (n1 (if h2l-p (fx+ n0 1) n0))
-         (l2h-x (if l2h-p n1 -1)) (n2 (if l2h-p (fx+ n1 1) n1))
-         (ones-x (if ones-p n2 -1)) (n3 (if ones-p (fx+ n2 1) n2))
-         (zero-x (if zero-p n3 -1)) (n4 (if zero-p (fx+ n3 1) n3))
+         (n0 (nth 1 r1))
+         (ones-y (if ones-p n0 -1)) (n1 (if ones-p (fx+ n0 1) n0))
+         (zero-y (if zero-p n1 -1)) (n2 (if zero-p (fx+ n1 1) n1))
          (iv-rs (xa-be-x64-avx-iv-regs ivs nil))
-         (rd (xa-be-x64-avx-alloc-map iv-rs n4 (map)))
+         (rd (xa-be-x64-avx-alloc-map iv-rs n2 (map)))
          (ri0 (xa-be-x64-avx-alloc-seq iv-vecs (nth 1 rd) nil))
          (ri1 (if (fx= nv 2) (xa-be-x64-avx-alloc-seq iv-vecs (nth 1 ri0) nil) (list nil (nth 1 ri0))))
          (ra0 (xa-be-x64-avx-alloc-seq acc-roots (nth 1 ri1) nil))
          (ra1 (if (fx= nv 2) (xa-be-x64-avx-alloc-seq acc-roots (nth 1 ra0) nil) (list nil (nth 1 ra0))))
-         (end-x (nth 1 ra1)))
-    (if (fx> end-x 16)
+         (end-y (nth 1 ra1)))
+    (if (fx> end-y 16)
       nil
-      (vec (nth 0 r0) (nth 0 r1) (nth 0 rsh) h2l-x l2h-x ones-x zero-x
-           (nth 0 rd) (nth 0 ri0) (nth 0 ri1) (nth 0 ra0) (nth 0 ra1) (xa-be-x64-avx-free-list end-x nil)))))
+      (vec (nth 0 r0) (nth 0 r1) ones-y zero-y
+           (nth 0 rd) (nth 0 ri0) (nth 0 ri1) (nth 0 ra0) (nth 0 ra1) (xa-be-x64-avx-free-list end-y nil)))))
 
 ;; Emit GPR instructions computing affine `(base pos neg imm)` into `tmp`, prepended onto reversed `acc`.
 (def- xa-be-x64-avx-emit-aff (tmp base pos neg imm acc)
@@ -2060,71 +2038,61 @@
 (def- xa-be-x64-avx-emit-aff-ops (tmp op rs acc)
   (if (null rs) acc (xa-be-x64-avx-emit-aff-ops tmp op (cdr rs) (cons (list op tmp (car rs)) acc))))
 
-;; Emit SSE2 preheader broadcasts for invariant constants and `pshufd $0xB1` high-dword multiplier copies.
-(def- xa-be-x64-avx-emit-consts (ics i inv-xs mhi-m tmp acc)
+;; Emit 256-bit AVX2 preheader broadcasts for invariant constants and `vpshufd $0xB1` high-dword multiplier copies.
+(def- xa-be-x64-avx-emit-consts (ics i inv-ys mhi-m tmp acc)
   (if (null ics)
     acc
-    (let* ((ck (car ics)) (x (vec-ref inv-xs i))
+    (let* ((ck (car ics)) (y (vec-ref inv-ys i))
            (a1 (if (eq (car ck) 'reg)
-                 (xa-be-x64-avx-s2-bcast x (cdr ck) acc)
-                 (xa-be-x64-avx-s2-bcast-imm x (cdr ck) tmp acc)))
+                 (xa-be-x64-avx-v256-bcast y (cdr ck) acc)
+                 (xa-be-x64-avx-v256-bcast-imm y (cdr ck) tmp acc)))
            (mh (get mhi-m i))
-           (a2 (if (null mh) a1 (cons (list 155 mh x 177) a1))))
-      (xa-be-x64-avx-emit-consts (cdr ics) (fx+ i 1) inv-xs mhi-m tmp a2))))
+           (a2 (if (null mh) a1 (cons (list 255 mh y 177) a1))))
+      (xa-be-x64-avx-emit-consts (cdr ics) (fx+ i 1) inv-ys mhi-m tmp a2))))
 
-;; Emit SSE2 preheader broadcasts for all deduplicated `pmuludq` shift multipliers in `sh-ks`.
-(def- xa-be-x64-avx-emit-sh-ks (sh-ks sh-m tmp acc)
-  (if (null sh-ks)
-    acc
-    (let* ((m (car sh-ks)) (x (get sh-m m)))
-      (xa-be-x64-avx-emit-sh-ks (cdr sh-ks) sh-m tmp (xa-be-x64-avx-s2-bcast-imm x m tmp acc)))))
+;; Emit 256-bit `ones` (`vpcmpeqb`) and `zero` (`vpxor`) constant masks when needed by `not`/`neg`.
+(def- xa-be-x64-avx-emit-v256-masks (pins acc)
+  (let* ((oy (vec-ref pins 2))
+         (a1 (if (fx< oy 0) acc (cons (list 131 oy oy oy) acc)))
+         (zy (vec-ref pins 3)))
+    (if (fx< zy 0) a1 (cons (list 113 zy zy zy) a1))))
 
-;; Emit `pshufb` shuffle masks (`h2l` and `l2h`), `ones` (`pcmpeqb`), and `zero` (`pxor`) using Stage-0-safe fixnums.
-(def- xa-be-x64-avx-emit-s2-masks (pins tmp acc)
-  (let* ((h2l (vec-ref pins 3))
-         (a1 (if (fx< h2l 0) acc
-               (cons (list 85 h2l 0)
-                 (cons (list 79 0 tmp)
-                   (cons (list 4 tmp -4042388212)
-                     (cons (list 79 h2l tmp) (cons (list 4 tmp -4177132284) acc)))))))
-         (l2h (vec-ref pins 4))
-         (a2 (if (fx< l2h 0) a1
-               (cons (list 85 l2h 0)
-                 (cons (list 79 0 tmp)
-                   (cons (list 12 tmp 1) (cons (list 34 tmp 32) (cons (list 4 tmp 185207049)
-                     (cons (list 79 l2h tmp)
-                       (cons (list 12 tmp 1) (cons (list 34 tmp 32) (cons (list 4 tmp 50462977) a1)))))))))))
-         (ox (vec-ref pins 5))
-         (a3 (if (fx< ox 0) a2 (cons (list 82 ox ox) a2)))
-         (zx (vec-ref pins 6)))
-    (if (fx< zx 0) a3 (cons (list 168 zx zx) a3))))
-
-;; Emit SSE2 IV delta broadcasts `xd = (2^doublings) * D` for each IV in `ivs`.
-(def- xa-be-x64-avx-emit-deltas (ivs delta-m (doublings i64) tmp acc)
+;; Broadcast `1 * D` into each IV's delta YMM register `delta-m[r]`.
+(def- xa-be-x64-avx-emit-deltas1 (ivs delta-m tmp acc)
   (if (null ivs)
     acc
-    (let* ((ent (car ivs))
-           (r (car ent))
-           (d (cdr ent))
-           (xd (get delta-m r)))
+    (let* ((ent (car ivs)) (r (car ent)) (d (cdr ent)) (yd (get delta-m r)))
       (->> acc
         (xa-be-x64-avx-emit-aff tmp nil (nth 1 d) (nth 2 d) (nth 3 d))
-        (xa-be-x64-avx-s2-bcast xd tmp)
-        (xa-be-x64-avx-double-x xd doublings)
-        (xa-be-x64-avx-emit-deltas (cdr ivs) delta-m doublings tmp)))))
+        (xa-be-x64-avx-v256-bcast yd tmp)
+        (xa-be-x64-avx-emit-deltas1 (cdr ivs) delta-m tmp)))))
 
-;; Double `xmm_x` `k` times via `(192 x x)` (`paddq`).
-(def- xa-be-x64-avx-double-x (x (k i64) acc)
-  (if (fx<= k 0) acc (xa-be-x64-avx-double-x x (fx- k 1) (cons (list 192 x x) acc))))
+;; Scale every IV delta YMM in `delta-m` from `1 * D` to `scale-k * D` (`1..4`).
+(def- xa-be-x64-avx-scale-deltas (ivs delta-m (scale-k i64) acc)
+  (if (null ivs)
+    acc
+    (xa-be-x64-avx-scale-deltas (cdr ivs) delta-m scale-k
+      (xa-be-x64-avx-scale-y (get delta-m (car (car ivs))) scale-k acc))))
 
-;; Pack one 2-lane SSE2 vector `[r + oa, r + ob]` (with optional `+ D` shift when `add-d-p`) into `xmm_x`.
-(def- xa-be-x64-avx-pack2 (x r oa ob d add-d-p tmp acc)
-  (let* ((a0 (xa-be-x64-avx-emit-aff tmp r (nth 1 oa) (nth 2 oa) (nth 3 oa) acc))
-         (a1 (if add-d-p (xa-be-x64-avx-emit-aff-add tmp d a0) a0))
-         (a2 (cons (list 79 x tmp) a1))
-         (a3 (xa-be-x64-avx-emit-aff tmp r (nth 1 ob) (nth 2 ob) (nth 3 ob) a2))
-         (a4 (if add-d-p (xa-be-x64-avx-emit-aff-add tmp d a3) a3)))
-    (cons (list 85 x 0) (cons (list 79 0 tmp) a4))))
+;; Pack four 64-bit lanes `[r+o0, r+o1, r+o2, r+o3]` into `ymm_y` (`y >= 2`) via 100% VEX ops using scratch `ymm0`/`ymm1`/`tmp`.
+(def- xa-be-x64-avx-pack4 (y r o0 o1 o2 o3 tmp acc)
+  (let* ((a0 (cons (list 259 y tmp) (xa-be-x64-avx-emit-aff tmp r (nth 1 o0) (nth 2 o0) (nth 3 o0) acc)))
+         (a1 (cons (list 252 y y 0)
+               (cons (list 259 0 tmp) (xa-be-x64-avx-emit-aff tmp r (nth 1 o1) (nth 2 o1) (nth 3 o1) a0))))
+         (a2 (cons (list 259 0 tmp) (xa-be-x64-avx-emit-aff tmp r (nth 1 o2) (nth 2 o2) (nth 3 o2) a1)))
+         (a3 (cons (list 252 0 0 1)
+               (cons (list 259 1 tmp) (xa-be-x64-avx-emit-aff tmp r (nth 1 o3) (nth 2 o3) (nth 3 o3) a2)))))
+    (cons (list 257 y y 0 1) a3)))
+
+;; Pack 4-lane AVX2 IV vectors `iv0` (and `iv1 = iv0 + D` when `nv = 2`), optionally shifting `iv0` by `+D` for hybrid modes.
+(def- xa-be-x64-avx-pack-ivs (iv-vecs i iv0-ys iv1-ys delta-m (nv i64) shift0-p tmp acc)
+  (if (null iv-vecs)
+    acc
+    (let* ((ivk (car iv-vecs)) (r (nth 0 ivk)) (y0 (vec-ref iv0-ys i)) (yd (get delta-m r))
+           (a1 (xa-be-x64-avx-pack4 y0 r (nth 1 ivk) (nth 2 ivk) (nth 3 ivk) (nth 4 ivk) tmp acc))
+           (a2 (if shift0-p (cons (list 172 y0 y0 yd) a1) a1))
+           (a3 (if (fx= nv 2) (cons (list 172 (vec-ref iv1-ys i) y0 yd) a2) a2)))
+      (xa-be-x64-avx-pack-ivs (cdr iv-vecs) (fx+ i 1) iv0-ys iv1-ys delta-m nv shift0-p tmp a3))))
 
 ;; Add invariant affine delta `d = (nil pos neg imm)` into GPR `tmp`.
 (def- xa-be-x64-avx-emit-aff-add (tmp d acc)
@@ -2133,32 +2101,30 @@
          (im (nth 3 d)))
     (if (fx= im 0) a2 (cons (list 11 tmp im) a2))))
 
-;; Emit identity initialization (`0` via `pxor`, `-1` via `pcmpeqb`) for each SSE2 accumulator in `acc-roots`.
-(def- xa-be-x64-avx-emit-acc-inits (acc-roots i acc-xs acc)
+;; Emit identity initialization (`0` via `vpxor`, `-1` via `vpcmpeqb`) for each 256-bit AVX2 accumulator in `acc-roots`.
+(def- xa-be-x64-avx-emit-acc-inits (acc-roots i acc-ys acc)
   (if (null acc-roots)
     acc
-    (let* ((rop (nth 1 (car acc-roots))) (xa (vec-ref acc-xs i))
-           (ins (if (eq rop 'and) (list 82 xa xa) (list 168 xa xa))))
-      (xa-be-x64-avx-emit-acc-inits (cdr acc-roots) (fx+ i 1) acc-xs (cons ins acc)))))
+    (let* ((rop (nth 1 (car acc-roots))) (ya (vec-ref acc-ys i))
+           (ins (if (eq rop 'and) (list 131 ya ya ya) (list 113 ya ya ya))))
+      (xa-be-x64-avx-emit-acc-inits (cdr acc-roots) (fx+ i 1) acc-ys (cons ins acc)))))
 
-;; Emit common SSE2 preheader constants, shift multipliers, masks, and IV deltas (with `doublings` on `D`).
-(def- xa-be-x64-avx-emit-s2-base (plan info pins (doublings i64) tmp acc)
-  (->> acc
-    (xa-be-x64-avx-emit-consts (nth 2 plan)
-      0
-      (vec-ref pins 0)
-      (vec-ref pins 1)
-      tmp)
-    (xa-be-x64-avx-emit-sh-ks (nth 7 info) (vec-ref pins 2) tmp)
-    (xa-be-x64-avx-emit-s2-masks pins tmp)
-    (xa-be-x64-avx-emit-deltas (nth 4 plan) (vec-ref pins 7) doublings tmp)))
+;; Emit common 256-bit AVX2 preheader: constants, masks, `1*D` deltas, packed IVs (`iv0`/`iv1`), scaled deltas, and acc inits.
+(def- xa-be-x64-avx-emit-v256-pre (plan pins (nv i64) shift0-p (scale-k i64) tmp acc)
+  (let* ((a1 (xa-be-x64-avx-emit-consts (nth 2 plan) 0 (vec-ref pins 0) (vec-ref pins 1) tmp acc))
+         (a2 (xa-be-x64-avx-emit-v256-masks pins a1))
+         (a3 (xa-be-x64-avx-emit-deltas1 (nth 4 plan) (vec-ref pins 4) tmp a2))
+         (a4 (xa-be-x64-avx-pack-ivs (nth 1 plan) 0 (vec-ref pins 5) (vec-ref pins 6) (vec-ref pins 4) nv shift0-p tmp a3))
+         (a5 (xa-be-x64-avx-scale-deltas (nth 4 plan) (vec-ref pins 4) scale-k a4))
+         (a6 (xa-be-x64-avx-emit-acc-inits (nth 3 plan) 0 (vec-ref pins 7) a5)))
+    (if (fx= nv 2) (xa-be-x64-avx-emit-acc-inits (nth 3 plan) 0 (vec-ref pins 8) a6) a6)))
 
 ;; Copy an `i64-vec` of length `n` into a fresh `i64-vec`.
 (def- xa-be-x64-avx-copy-iv (src i n dst)
   (if (fx>= i n) dst (xa-be-x64-avx-copy-iv src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
 
-;; Decrement remaining use of `cid`: frees dead temp XMM, or advances IV via `paddq` on final consumer.
-(def- xa-be-x64-avx-s2-dec (cid keep-x tdag iv-vecs rem iv-rem loc iv-xs delta-m free acc)
+;; Decrement remaining use of `cid`: frees dead temp YMM, or advances IV via `vpaddq` on final consumer.
+(def- xa-be-x64-avx-v256-dec (cid keep-y tdag iv-vecs rem iv-rem loc iv-ys delta-m free acc)
   (let* ((r1 (fx- (i64-vec-ref rem cid) 1))
          (rem1 (i64-vec-set rem cid r1))
          (nd (vec-ref tdag cid)) (tag (car nd)))
@@ -2167,11 +2133,11 @@
        (let* ((idx (nth 1 nd)) (ir1 (fx- (i64-vec-ref iv-rem idx) 1))
               (ivr1 (i64-vec-set iv-rem idx ir1)))
          (if (fx= ir1 0)
-           (let ((xiv (vec-ref iv-xs idx)) (xd (get delta-m (nth 0 (nth idx iv-vecs)))))
-             (list rem1 ivr1 free (cons (list 192 xiv xd) acc)))
+           (let ((yiv (vec-ref iv-ys idx)) (yd (get delta-m (nth 0 (nth idx iv-vecs)))))
+             (list rem1 ivr1 free (cons (list 172 yiv yiv yd) acc)))
            (list rem1 ivr1 free acc))))
       ((eq tag 'inv) (list rem1 iv-rem free acc))
-      ((and (fx= r1 0) (not (fx= (i64-vec-ref loc cid) keep-x)))
+      ((and (fx= r1 0) (not (fx= (i64-vec-ref loc cid) keep-y)))
        (list rem1 iv-rem (cons (i64-vec-ref loc cid) free) acc))
       (t (list rem1 iv-rem free acc)))))
 
@@ -2180,219 +2146,135 @@
   (let ((tag (car (vec-ref tdag cid))))
     (and (not (eq tag 'iv)) (not (eq tag 'inv)) (fx= (i64-vec-ref rem cid) 1))))
 
-;; Emit first-class SSE2/SSSE3 64-bit shift or rotate `(op ra k)` (2×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
-(def- xa-be-x64-avx-emit-s2-sh (op a k tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)
+;; Emit first-class 256-bit AVX2 64-bit shift or rotate `(op ra k)` (4×64-bit lanes); returns `(list dst rem iv-rem free acc)` or nil.
+(def- xa-be-x64-avx-emit-v256-sh (op a k tdag iv-vecs rem iv-rem loc iv-ys delta-m free acc)
   (let* ((ra (i64-vec-ref loc a))
-         (reuse (xa-be-x64-avx-temp-dies-p a tdag rem))
-         (h2l (vec-ref pins 3))
-         (l2h (vec-ref pins 4)))
+         (reuse (xa-be-x64-avx-temp-dies-p a tdag rem)))
     (cond
-      ((fx= k 32)
-       (if (and (not reuse) (null free))
-         nil
-         (let* ((dst (if reuse ra (car free)))
-                (f1 (if reuse free (cdr free))))
-           (->>
-             (cond
-               ((eq op 'ror) (cons (list 155 dst ra 177) acc))
-               ((eq op 'shr) (cons (list 156 dst h2l) (if reuse acc (cons (list 152 dst ra) acc))))
-               (t (cons (list 156 dst l2h) (if reuse acc (cons (list 152 dst ra) acc)))))
-             (xa-be-x64-avx-s2-dec a
-               dst
-               tdag
-               iv-vecs
-               rem
-               iv-rem
-               loc
-               iv-xs
-               delta-m
-               f1)
-             (cons dst)))))
-      ((and (or (eq op 'shr) (eq op 'shl)) (fx> k 32))
-       (if (and (not reuse) (null free))
-         nil
-         (let* ((dst (if reuse ra (car free)))
-                (f1 (if reuse free (cdr free)))
-                (xc (get (vec-ref pins 2) (xa-be-x64-avx-sh-mult op k))))
-           (->>
-             (if (eq op 'shr)
-               (cons (list 156 dst h2l) (cons (list 205 dst xc) (cons (list 155 dst ra 177) acc)))
-               (cons (list 156 dst l2h) (cons (list 205 dst xc) (if reuse acc (cons (list 152 dst ra) acc)))))
-             (xa-be-x64-avx-s2-dec a
-               dst
-               tdag
-               iv-vecs
-               rem
-               iv-rem
-               loc
-               iv-xs
-               delta-m
-               f1)
-             (cons dst)))))
-      (t
+      ((and (eq op 'ror) (not (fx= k 32)))
        (if (or (null free) (and (not reuse) (null (cdr free))))
          nil
          (let* ((t0 (if reuse ra (car free)))
                 (t1 (if reuse (car free) (cadr free)))
                 (f1 (if reuse (cdr free) (cdr (cdr free))))
-                (xc (get (vec-ref pins 2) (xa-be-x64-avx-sh-mult op k)))
-                (a0 (cons (list 155 t1 ra 177) acc))
-                (a1 (if reuse a0 (cons (list 152 t0 ra) a0)))
-                (a2 (cons (list 205 t1 xc) (cons (list 205 t0 xc) a1))))
-           (->>
-             (cond
-               ((and (eq op 'ror) (fx> k 32)) (cons (list 83 t0 t1) (cons (list 155 t1 t1 177) a2)))
-               ((eq op 'ror) (cons (list 83 t0 t1) (cons (list 155 t0 t0 177) a2)))
-               ((eq op 'shr) (cons (list 83 t0 t1) (cons (list 156 t0 h2l) a2)))
-               (t (cons (list 83 t0 t1) (cons (list 156 t1 l2h) a2))))
-             (xa-be-x64-avx-s2-dec a
-               t0
-               tdag
-               iv-vecs
-               rem
-               iv-rem
-               loc
-               iv-xs
-               delta-m
-               (cons t1 f1))
-             (cons t0))))))))
+                (a1 (cons (list 174 t0 t0 t1)
+                      (cons (list 253 t0 ra k) (cons (list 254 t1 ra (fx- 64 k)) acc)))))
+           (cons t0 (xa-be-x64-avx-v256-dec a t0 tdag iv-vecs rem iv-rem loc iv-ys delta-m (cons t1 f1) a1)))))
+      ((and (not reuse) (null free)) nil)
+      (t
+       (let* ((dst (if reuse ra (car free)))
+              (f1 (if reuse free (cdr free)))
+              (ins (cond
+                     ((eq op 'shr) (list 253 dst ra k))
+                     ((eq op 'shl) (list 254 dst ra k))
+                     (t (list 255 dst ra 177)))))
+         (cons dst (xa-be-x64-avx-v256-dec a dst tdag iv-vecs rem iv-rem loc iv-ys delta-m f1 (cons ins acc))))))))
 
-;; Emit first-class SSE2/SSSE3 64-bit multiply `(a * b)` mod 2^64 (invariant or variable); returns `(list dst rem iv-rem free acc)` or nil.
-(def- xa-be-x64-avx-emit-s2-mul (a b tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)
-  (let* ((na (vec-ref tdag a))
-         (nb (vec-ref tdag b))
+;; Emit first-class 256-bit AVX2 64-bit multiply `(a * b)` mod 2^64 (invariant or variable); returns `(list dst rem iv-rem free acc)` or nil.
+(def- xa-be-x64-avx-emit-v256-mul (a b tdag iv-vecs rem iv-rem loc pins iv-ys delta-m free acc)
+  (let* ((na (vec-ref tdag a)) (nb (vec-ref tdag b))
          (inv-b (eq (car nb) 'inv))
-         (inv-a (and (not inv-b) (eq (car na) 'inv)))
-         (l2h (vec-ref pins 4)))
+         (inv-a (and (not inv-b) (eq (car na) 'inv))))
     (cond
       ((or inv-b inv-a)
        (let* ((xid (if inv-b a b)) (mid (if inv-b b a)) (inv-idx (nth 1 (if inv-b nb na)))
-              (rx (i64-vec-ref loc xid)) (xm (vec-ref (vec-ref pins 0) inv-idx))
-              (xmh (get (vec-ref pins 1) inv-idx))
+              (rx (i64-vec-ref loc xid)) (ym (vec-ref (vec-ref pins 0) inv-idx))
+              (ymh (get (vec-ref pins 1) inv-idx))
               (reuse-x (xa-be-x64-avx-temp-dies-p xid tdag rem)))
          (if (or (null free) (null (cdr free)) (and (not reuse-x) (null (cdr (cdr free))))) nil
            (let* ((t0 (if reuse-x rx (car free)))
                   (t1 (if reuse-x (car free) (cadr free)))
                   (t2 (if reuse-x (cadr free) (nth 2 free)))
                   (f1 (if reuse-x (cdr (cdr free)) (cdr (cdr (cdr free)))))
-                  (a0 (cons (list 152 t2 rx) (cons (list 155 t1 rx 177) acc)))
-                  (a1 (if reuse-x a0 (cons (list 152 t0 rx) a0)))
-                  (a2 (cons (list 192 t0 t2) (cons (list 156 t2 l2h) (cons (list 154 t2 t1)
-                        (cons (list 205 t2 xmh) (cons (list 205 t1 xm) (cons (list 205 t0 xm) a1)))))))
+                  (a1 (cons (list 172 t0 t0 t1)
+                        (cons (list 254 t1 t1 32)
+                          (cons (list 172 t1 t1 t2)
+                            (cons (list 251 t1 t1 ym)
+                              (cons (list 251 t0 rx ym)
+                                (cons (list 251 t2 rx ymh) (cons (list 255 t1 rx 177) acc))))))))
                   (f2 (cons t1 (cons t2 f1)))
-                  (d1 (xa-be-x64-avx-s2-dec xid t0 tdag iv-vecs rem iv-rem loc iv-xs delta-m f2 a2))
-                  (d2 (xa-be-x64-avx-s2-dec mid t0 tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-xs delta-m (nth 2 d1) (nth 3 d1))))
+                  (d1 (xa-be-x64-avx-v256-dec xid t0 tdag iv-vecs rem iv-rem loc iv-ys delta-m f2 a1))
+                  (d2 (xa-be-x64-avx-v256-dec mid t0 tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-ys delta-m (nth 2 d1) (nth 3 d1))))
              (cons t0 d2)))))
       ((or (null free) (null (cdr free)) (null (cdr (cdr free)))) nil)
       (t
        (let* ((ra (i64-vec-ref loc a)) (rb (i64-vec-ref loc b))
               (t0 (car free)) (t1 (cadr free)) (t2 (nth 2 free)) (f1 (cdr (cdr (cdr free))))
-              (a1 (cons (list 192 t0 t2) (cons (list 205 t0 rb) (cons (list 152 t0 ra)
-                    (cons (list 156 t2 l2h) (cons (list 154 t2 t1)
-                      (cons (list 205 t2 ra) (cons (list 205 t1 rb)
-                        (cons (list 155 t2 rb 177) (cons (list 155 t1 ra 177) acc))))))))))
+              (a1 (cons (list 172 t0 t0 t1)
+                    (cons (list 254 t1 t1 32)
+                      (cons (list 172 t1 t1 t2)
+                        (cons (list 251 t0 ra rb)
+                          (cons (list 251 t2 t2 ra)
+                            (cons (list 251 t1 t1 rb)
+                              (cons (list 255 t2 rb 177) (cons (list 255 t1 ra 177) acc)))))))))
               (f2 (cons t1 (cons t2 f1)))
-              (d1 (xa-be-x64-avx-s2-dec a t0 tdag iv-vecs rem iv-rem loc iv-xs delta-m f2 a1))
-              (d2 (xa-be-x64-avx-s2-dec b t0 tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-xs delta-m (nth 2 d1) (nth 3 d1))))
+              (d1 (xa-be-x64-avx-v256-dec a t0 tdag iv-vecs rem iv-rem loc iv-ys delta-m f2 a1))
+              (d2 (xa-be-x64-avx-v256-dec b t0 tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-ys delta-m (nth 2 d1) (nth 3 d1))))
          (cons t0 d2))))))
 
-;; Emit one SSE2 template DAG node `i`, returning `(list loc rem iv-rem free acc)` or nil on XMM exhaustion.
-(def- xa-be-x64-avx-emit-s2-node (i tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)
-  (let* ((nd (vec-ref tdag i))
-         (tag (car nd)))
+;; Emit one 256-bit AVX2 template DAG node `i`, returning `(list loc rem iv-rem free acc)` or nil on YMM exhaustion.
+(def- xa-be-x64-avx-emit-v256-node (i tdag iv-vecs rem iv-rem loc pins iv-ys delta-m free acc)
+  (let* ((nd (vec-ref tdag i)) (tag (car nd)))
     (cond
-      ((eq tag 'iv) (list (i64-vec-set loc i (vec-ref iv-xs (nth 1 nd))) rem iv-rem free acc))
+      ((eq tag 'iv) (list (i64-vec-set loc i (vec-ref iv-ys (nth 1 nd))) rem iv-rem free acc))
       ((eq tag 'inv) (list (i64-vec-set loc i (vec-ref (vec-ref pins 0) (nth 1 nd))) rem iv-rem free acc))
       ((eq tag 'un)
-       (let* ((op (nth 1 nd))
-              (a (nth 2 nd))
-              (ra (i64-vec-ref loc a)))
-         (cond
-           ((eq op 'not)
-            (let ((reuse (xa-be-x64-avx-temp-dies-p a tdag rem)))
-              (if (and (not reuse) (null free))
-                nil
-                (let* ((dst (if reuse ra (car free)))
-                       (f1 (if reuse free (cdr free))))
-                  (->> (cons (list 168 dst (vec-ref pins 5)) (if reuse acc (cons (list 152 dst ra) acc)))
-                    (xa-be-x64-avx-s2-dec a
-                      dst
-                      tdag
-                      iv-vecs
-                      rem
-                      iv-rem
-                      loc
-                      iv-xs
-                      delta-m
-                      f1)
-                    (cons (i64-vec-set loc i dst)))))))
-           ((null free) nil)
-           (t
-            (let* ((dst (car free))
-                   (f1 (cdr free)))
-              (->> (cons (list 193 dst ra) (cons (list 152 dst (vec-ref pins 6)) acc))
-                (xa-be-x64-avx-s2-dec a
-                  dst
-                  tdag
-                  iv-vecs
-                  rem
-                  iv-rem
-                  loc
-                  iv-xs
-                  delta-m
-                  f1)
-                (cons (i64-vec-set loc i dst))))))))
+       (let* ((op (nth 1 nd)) (a (nth 2 nd)) (ra (i64-vec-ref loc a))
+              (reuse (xa-be-x64-avx-temp-dies-p a tdag rem)))
+         (if (and (not reuse) (null free)) nil
+           (let* ((dst (if reuse ra (car free)))
+                  (f1 (if reuse free (cdr free)))
+                  (ins (if (eq op 'not) (list 113 dst ra (vec-ref pins 2)) (list 249 dst (vec-ref pins 3) ra))))
+             (cons (i64-vec-set loc i dst)
+               (xa-be-x64-avx-v256-dec a dst tdag iv-vecs rem iv-rem loc iv-ys delta-m f1 (cons ins acc)))))))
       ((eq tag 'sh)
-       (let ((sr (xa-be-x64-avx-emit-s2-sh (nth 1 nd) (nth 2 nd) (nth 3 nd) tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)))
+       (let ((sr (xa-be-x64-avx-emit-v256-sh (nth 1 nd) (nth 2 nd) (nth 3 nd) tdag iv-vecs rem iv-rem loc iv-ys delta-m free acc)))
          (if (null sr) nil (cons (i64-vec-set loc i (car sr)) (cdr sr)))))
       (t
        (let ((op (nth 1 nd)) (a (nth 2 nd)) (b (nth 3 nd)))
          (if (eq op 'mul)
-           (let ((mr (xa-be-x64-avx-emit-s2-mul a b tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)))
+           (let ((mr (xa-be-x64-avx-emit-v256-mul a b tdag iv-vecs rem iv-rem loc pins iv-ys delta-m free acc)))
              (if (null mr) nil (cons (i64-vec-set loc i (car mr)) (cdr mr))))
            (let* ((ra (i64-vec-ref loc a)) (rb (i64-vec-ref loc b))
                   (ra-ok (xa-be-x64-avx-temp-dies-p a tdag rem))
-                  (rb-ok (and (not ra-ok) (not (eq op 'sub)) (xa-be-x64-avx-temp-dies-p b tdag rem)))
+                  (rb-ok (and (not ra-ok) (xa-be-x64-avx-temp-dies-p b tdag rem)))
                   (reuse (or ra-ok rb-ok)))
              (if (and (not reuse) (null free)) nil
                (let* ((dst (cond (ra-ok ra) (rb-ok rb) (t (car free))))
                       (f1 (if reuse free (cdr free)))
-                      (a1 (cond
-                            (ra-ok (cons (xa-be-x64-avx-s2-bin op ra rb) acc))
-                            (rb-ok (cons (xa-be-x64-avx-s2-bin op rb ra) acc))
-                            (t (cons (xa-be-x64-avx-s2-bin op dst rb) (cons (list 152 dst ra) acc)))))
-                      (d1 (xa-be-x64-avx-s2-dec a dst tdag iv-vecs rem iv-rem loc iv-xs delta-m f1 a1))
-                      (d2 (xa-be-x64-avx-s2-dec b dst tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-xs delta-m (nth 2 d1) (nth 3 d1))))
+                      (a1 (cons (xa-be-x64-avx-v256-bin op dst ra rb) acc))
+                      (d1 (xa-be-x64-avx-v256-dec a dst tdag iv-vecs rem iv-rem loc iv-ys delta-m f1 a1))
+                      (d2 (xa-be-x64-avx-v256-dec b dst tdag iv-vecs (nth 0 d1) (nth 1 d1) loc iv-ys delta-m (nth 2 d1) (nth 3 d1))))
                  (cons (i64-vec-set loc i dst) d2))))))))))
 
-;; Emit all SSE2 DAG nodes `0..n-1`, returning `(list loc rem iv-rem free acc)` or nil.
-(def- xa-be-x64-avx-emit-s2-loop (i n tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)
+;; Emit all 256-bit AVX2 DAG nodes `0..n-1`, returning `(list loc rem iv-rem free acc)` or nil.
+(def- xa-be-x64-avx-emit-v256-loop (i n tdag iv-vecs rem iv-rem loc pins iv-ys delta-m free acc)
   (if (fx>= i n)
     (list loc rem iv-rem free acc)
-    (let ((r (xa-be-x64-avx-emit-s2-node i tdag iv-vecs rem iv-rem loc pins iv-xs delta-m free acc)))
+    (let ((r (xa-be-x64-avx-emit-v256-node i tdag iv-vecs rem iv-rem loc pins iv-ys delta-m free acc)))
       (if (null r) nil
-        (xa-be-x64-avx-emit-s2-loop (fx+ i 1) n tdag iv-vecs (nth 1 r) (nth 2 r) (nth 0 r)
-          pins iv-xs delta-m (nth 3 r) (nth 4 r))))))
+        (xa-be-x64-avx-emit-v256-loop (fx+ i 1) n tdag iv-vecs (nth 1 r) (nth 2 r) (nth 0 r)
+          pins iv-ys delta-m (nth 3 r) (nth 4 r))))))
 
-;; Fold each DAG accumulator root into its SSE2 accumulator `acc-xs[j]`.
-(def- xa-be-x64-avx-emit-s2-accs (roots j tdag iv-vecs rem iv-rem loc iv-xs delta-m acc-xs free acc)
+;; Fold each DAG accumulator root into its 256-bit AVX2 accumulator `acc-ys[j]`.
+(def- xa-be-x64-avx-emit-v256-accs (roots j tdag iv-vecs rem iv-rem loc iv-ys delta-m acc-ys free acc)
   (if (null roots)
     acc
-    (let* ((rt (car roots)) (rop (nth 1 rt)) (tid (nth 2 rt)) (xa (vec-ref acc-xs j))
-           (ins (xa-be-x64-avx-s2-bin rop xa (i64-vec-ref loc tid)))
-           (d1 (xa-be-x64-avx-s2-dec tid -1 tdag iv-vecs rem iv-rem loc iv-xs delta-m free (cons ins acc))))
-      (xa-be-x64-avx-emit-s2-accs (cdr roots) (fx+ j 1) tdag iv-vecs (nth 0 d1) (nth 1 d1)
-        loc iv-xs delta-m acc-xs (nth 2 d1) (nth 3 d1)))))
+    (let* ((rt (car roots)) (rop (nth 1 rt)) (tid (nth 2 rt)) (ya (vec-ref acc-ys j))
+           (ins (xa-be-x64-avx-v256-bin rop ya ya (i64-vec-ref loc tid)))
+           (d1 (xa-be-x64-avx-v256-dec tid -1 tdag iv-vecs rem iv-rem loc iv-ys delta-m free (cons ins acc))))
+      (xa-be-x64-avx-emit-v256-accs (cdr roots) (fx+ j 1) tdag iv-vecs (nth 0 d1) (nth 1 d1)
+        loc iv-ys delta-m acc-ys (nth 2 d1) (nth 3 d1)))))
 
-;; Emit one complete 2-lane SSE2 DAG body + accumulator updates; returns reversed IR or nil.
-(def- xa-be-x64-avx-emit-s2-dag (plan info pins iv-xs delta-m acc-xs free acc)
+;; Emit one complete 4-lane 256-bit AVX2 DAG body + accumulator updates; returns reversed IR or nil.
+(def- xa-be-x64-avx-emit-v256-dag (plan info pins iv-ys delta-m acc-ys free acc)
   (let* ((tdag (nth 0 plan)) (nt (vec-len tdag)) (iv-vecs (nth 1 plan)) (ni (xa-list-len iv-vecs))
          (rem (xa-be-x64-avx-copy-iv (nth 0 info) 0 nt (i64-vec-make nt 0)))
          (iv-rem (xa-be-x64-avx-copy-iv (nth 1 info) 0 ni (i64-vec-make ni 0)))
-         (r (xa-be-x64-avx-emit-s2-loop 0 nt tdag iv-vecs rem iv-rem (i64-vec-make nt -1) pins iv-xs delta-m free acc)))
+         (r (xa-be-x64-avx-emit-v256-loop 0 nt tdag iv-vecs rem iv-rem (i64-vec-make nt -1) pins iv-ys delta-m free acc)))
     (if (null r) nil
-      (xa-be-x64-avx-emit-s2-accs (nth 3 plan) 0 tdag iv-vecs (nth 1 r) (nth 2 r) (nth 0 r)
-        iv-xs delta-m acc-xs (nth 3 r) (nth 4 r)))))
+      (xa-be-x64-avx-emit-v256-accs (nth 3 plan) 0 tdag iv-vecs (nth 1 r) (nth 2 r) (nth 0 r)
+        iv-ys delta-m acc-ys (nth 3 r) (nth 4 r)))))
 
 ;; Decrement scalar DAG node use in hybrid emitter; advances scalar IV on final use unless ping-pong already stepped it.
 (def- xa-be-x64-avx-sc-dec (cid keep-r tdag inv-consts rem loc pp-p iv-step free acc)
@@ -2521,54 +2403,56 @@
           (xa-be-x64-avx-stash-gprs (cdr cands) (fxor forbid (fxshl 1 r)) f1 (fx- need 1)
             (cons (cons r xs) acc)))))))
 
-;; Emit `(79 x r)` saves for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+;; Emit `(259 x r)` (`vmovq xmm, r`) saves for stashed `(r . x)` pairs, prepended onto reversed `acc`.
 (def- xa-be-x64-avx-emit-stashes (stashes acc)
   (if (null stashes) acc
-    (xa-be-x64-avx-emit-stashes (cdr stashes) (cons (list 79 (cdr (car stashes)) (car (car stashes))) acc))))
+    (xa-be-x64-avx-emit-stashes (cdr stashes) (cons (list 259 (cdr (car stashes)) (car (car stashes))) acc))))
 
-;; Emit `(80 r x)` restores for stashed `(r . x)` pairs, prepended onto reversed `acc`.
+;; Emit `(260 r x)` (`vmovq r, xmm`) restores for stashed `(r . x)` pairs, prepended onto reversed `acc`.
 (def- xa-be-x64-avx-emit-restores (stashes acc)
   (if (null stashes) acc
-    (xa-be-x64-avx-emit-restores (cdr stashes) (cons (list 80 (car (car stashes)) (cdr (car stashes))) acc))))
+    (xa-be-x64-avx-emit-restores (cdr stashes) (cons (list 260 (car (car stashes)) (cdr (car stashes))) acc))))
 
 ;; Emit scalar accumulator identity init (`xor r, r` for xor/add/or, `mov r, -1` for and) onto reversed `acc`.
 (def- xa-be-x64-avx-init-sc-acc (r rop acc)
   (cons (if (eq rop 'and) (list 4 r -1) (list 163 r r)) acc))
 
-;; Merge 2nd-group SSE2 accumulators `acc1-xs` into `acc0-xs`.
-(def- xa-be-x64-avx-merge-accs (roots j acc0-xs acc1-xs acc)
+;; Merge 2nd-group 256-bit AVX2 accumulators `acc1-ys` into `acc0-ys`.
+(def- xa-be-x64-avx-merge-accs (roots j acc0-ys acc1-ys acc)
   (if (null roots) acc
-    (let ((rop (nth 1 (car roots))) (x0 (vec-ref acc0-xs j)) (x1 (vec-ref acc1-xs j)))
-      (xa-be-x64-avx-merge-accs (cdr roots) (fx+ j 1) acc0-xs acc1-xs
-        (cons (xa-be-x64-avx-s2-bin rop x0 x1) acc)))))
+    (let ((rop (nth 1 (car roots))) (y0 (vec-ref acc0-ys j)) (y1 (vec-ref acc1-ys j)))
+      (xa-be-x64-avx-merge-accs (cdr roots) (fx+ j 1) acc0-ys acc1-ys
+        (cons (xa-be-x64-avx-v256-bin rop y0 y0 y1) acc)))))
 
-;; Horizontally reduce each 2-lane SSE2 accumulator `acc0-xs[j]` into its scalar GPR `r` via `tmp`.
-(def- xa-be-x64-avx-hreduce-accs (roots j acc0-xs tmp acc)
+;; Horizontally reduce each 4-lane 256-bit AVX2 accumulator `acc0-ys[j]` into its scalar GPR `r` via scratch `ymm0`/`tmp`.
+(def- xa-be-x64-avx-hreduce-accs (roots j acc0-ys tmp acc)
   (if (null roots)
     acc
-    (let* ((rt (car roots)) (r (nth 0 rt)) (rop (nth 1 rt)) (x0 (vec-ref acc0-xs j))
+    (let* ((rt (car roots)) (r (nth 0 rt)) (rop (nth 1 rt)) (y0 (vec-ref acc0-ys j))
            (a1 (cons (xa-be-x64-avx-sc-bin rop r tmp)
-                 (cons (list 80 tmp x0)
-                   (cons (list 153 x0 x0)
-                     (cons (xa-be-x64-avx-sc-bin rop r tmp) (cons (list 80 tmp x0) acc)))))))
-      (xa-be-x64-avx-hreduce-accs (cdr roots) (fx+ j 1) acc0-xs tmp a1))))
+                 (cons (list 260 tmp y0)
+                   (cons (xa-be-x64-avx-v256-bin rop y0 y0 0)
+                     (cons (list 255 0 y0 238)
+                       (cons (xa-be-x64-avx-v256-bin rop y0 y0 0)
+                         (cons (list 258 0 y0 1) acc))))))))
+      (xa-be-x64-avx-hreduce-accs (cdr roots) (fx+ j 1) acc0-ys tmp a1))))
 
 ;; Locate the first `iv-vec` entry whose base GPR is `r`, returning `(cons index lane0-offset)`.
 (def- xa-be-x64-avx-find-iv-vec (r iv-vecs i)
   (if (fx= (nth 0 (car iv-vecs)) r) (cons i (nth 1 (car iv-vecs))) (xa-be-x64-avx-find-iv-vec r (cdr iv-vecs) (fx+ i 1))))
 
-;; Recover final scalar value for each IV `r` as `lane0(xmmIV0) - off_0` (exact mod 2^64).
-(def- xa-be-x64-avx-recover-ivs (ivs iv-vecs iv0-xs tmp acc)
+;; Recover final scalar value for each IV `r` as `lane0(ymmIV0) - off_0` (exact mod 2^64).
+(def- xa-be-x64-avx-recover-ivs (ivs iv-vecs iv0-ys tmp acc)
   (if (null ivs)
     acc
     (let* ((r (car (car ivs))) (iv-info (xa-be-x64-avx-find-iv-vec r iv-vecs 0))
            (idx (car iv-info)) (o0 (cdr iv-info))
-           (a1 (cons (list 80 r (vec-ref iv0-xs idx)) acc))
+           (a1 (cons (list 260 r (vec-ref iv0-ys idx)) acc))
            (has-off (or (pairp (nth 1 o0)) (pairp (nth 2 o0)) (not (fx= (nth 3 o0) 0))))
            (a2 (if has-off
                  (cons (list 24 r tmp) (xa-be-x64-avx-emit-aff tmp nil (nth 1 o0) (nth 2 o0) (nth 3 o0) a1))
                  a1)))
-      (xa-be-x64-avx-recover-ivs (cdr ivs) iv-vecs iv0-xs tmp a2))))
+      (xa-be-x64-avx-recover-ivs (cdr ivs) iv-vecs iv0-ys tmp a2))))
 
 ;; Recover scalar IV `r` directly from live scalar `r = s_final + o0` as `r - o0` via `tmp`.
 (def- xa-be-x64-avx-recover-sc-iv (r o0 tmp acc)
@@ -2645,186 +2529,174 @@
 (def- xa-be-x64-avx-reg-list-mask (rs m)
   (if (null rs) m (xa-be-x64-avx-reg-list-mask (cdr rs) (fxor m (fxshl 1 (car rs))))))
 
-;; Build Hybrid Mode 1 (`4s + 4v` zero-mov 2-round ping-pong = 16 lanes/iter, `vstep = 4 * step`), or nil.
+;; Build Hybrid Mode 1 (`8s + 16v` zero-mov 2-round ping-pong = 24 lanes/iter, `vstep = 6 * step`), or nil.
 (def- xa-be-x64-avx-try-hyb-pp (l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod)
   (let* ((kind (nth 0 latch)) (cnt (nth 1 latch)) (step (nth 2 latch)) (lim (nth 3 latch))
          (tdag (nth 0 plan)) (iv-vecs (nth 1 plan)) (acc-roots (nth 3 plan)) (ivs (nth 4 plan)) (u (nth 5 plan))
-         (s4 (fx* 4 step))
+         (s6 (fx* 6 step))
          (ok (and (fx= u 4) (fx= (xa-list-len ivs) 1) (fx= (xa-list-len iv-vecs) 1) (fx= (xa-list-len acc-roots) 1)
                   (fx= (xa-be-x64-avx-count-iv-nodes tdag 0 (vec-len tdag) 0) 1) (eq (car (vec-ref tdag 0)) 'iv)
-                  (not (nth 6 info)) (fx<= (vec-len tdag) 6) (fx= (i64-vec-ref (nth 0 info) 0) 1)
-                  (fx>= (xa-list-len free-gs) 4) (xa-be-x64-i32-fits (* 4 step))
-                  (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim (* 4 step)))))))
+                  (not (nth 4 info)) (fx<= (vec-len tdag) 6) (fx= (i64-vec-ref (nth 0 info) 0) 1)
+                  (fx>= (xa-list-len free-gs) 4) (xa-be-x64-i32-fits (* 6 step))
+                  (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim (* 6 step)))))))
     (if (not ok) nil
       (let ((pins (xa-be-x64-avx-alloc-pins plan info 2)))
         (if (null pins) nil
           (let* ((s0 (car (car ivs))) (d (cdr (car ivs))) (ivk (car iv-vecs))
                  (o0 (nth 1 ivk)) (o1 (nth 2 ivk)) (o2 (nth 3 ivk)) (o3 (nth 4 ivk))
                  (a0 (nth 0 (car acc-roots))) (rop (nth 1 (car acc-roots)))
-                 (s1 (nth 0 free-gs)) (s2 (nth 1 free-gs)) (s3 (nth 2 free-gs)) (st8 (nth 3 free-gs))
+                 (s1 (nth 0 free-gs)) (s2 (nth 1 free-gs)) (s3 (nth 2 free-gs)) (st12 (nth 3 free-gs))
                  (rest-gs (cdr (cdr (cdr (cdr free-gs)))))
                  (need-st (fx- 3 (xa-list-len rest-gs)))
                  (fb (fxor forbid-st (xa-be-x64-avx-reg-list-mask free-gs 0)))
                  (sr (if (fx> need-st 0)
-                       (xa-be-x64-avx-stash-gprs '(7 8 9 10 11 0 1 2 6) fb (vec-ref pins 12) need-st nil)
-                       (list nil (vec-ref pins 12))))
-                 (stashes (nth 0 sr)) (fxs (nth 1 sr))
+                       (xa-be-x64-avx-stash-gprs '(7 8 9 10 11 0 1 2 6) fb (vec-ref pins 9) need-st nil)
+                       (list nil (vec-ref pins 9))))
+                 (stashes (nth 0 sr)) (fys (nth 1 sr))
                  (pool (xa-append-fast rest-gs (xa-be-x64-avx-iv-regs stashes nil))))
             (if (fx< (xa-list-len pool) 2) nil
               (let* ((p0 (nth 0 pool)) (p1 (nth 1 pool))
                      (a1 (if (fx>= (xa-list-len pool) 3) (nth 2 pool) -1))
                      (acc-b (if (fx>= a1 0) a1 a0))
-                     (l0 (xa-be-x64-avx-emit-sc-lane plan info s0 t (list 148 p0 s0 st8 0 0) a0 nil))
-                     (l1 (xa-be-x64-avx-emit-sc-lane plan info s1 t (list 148 p1 s1 st8 0 0) acc-b nil))
-                     (l2 (xa-be-x64-avx-emit-sc-lane plan info s2 t (list 148 s0 s2 st8 0 0) a0 nil))
-                     (l3 (xa-be-x64-avx-emit-sc-lane plan info s3 t (list 148 s1 s3 st8 0 0) acc-b nil))
-                     (l4 (xa-be-x64-avx-emit-sc-lane plan info s0 t (list 148 s2 s0 st8 0 0) a0 nil))
-                     (l5 (xa-be-x64-avx-emit-sc-lane plan info s1 t (list 148 s3 s1 st8 0 0) acc-b nil))
-                     (l6 (xa-be-x64-avx-emit-sc-lane plan info p0 t (list 148 s0 p0 st8 0 0) a0 nil))
-                     (l7 (xa-be-x64-avx-emit-sc-lane plan info p1 t (list 148 s1 p1 st8 0 0) acc-b nil))
-                     (v0 (xa-be-x64-avx-emit-s2-dag plan info pins (vec-ref pins 8) (vec-ref pins 7) (vec-ref pins 10) fxs nil))
-                     (v1 (xa-be-x64-avx-emit-s2-dag plan info pins (vec-ref pins 9) (vec-ref pins 7) (vec-ref pins 11) fxs nil)))
+                     (l0 (xa-be-x64-avx-emit-sc-lane plan info s0 t (list 148 p0 s0 st12 0 0) a0 nil))
+                     (l1 (xa-be-x64-avx-emit-sc-lane plan info s1 t (list 148 p1 s1 st12 0 0) acc-b nil))
+                     (l2 (xa-be-x64-avx-emit-sc-lane plan info s2 t (list 148 s0 s2 st12 0 0) a0 nil))
+                     (l3 (xa-be-x64-avx-emit-sc-lane plan info s3 t (list 148 s1 s3 st12 0 0) acc-b nil))
+                     (l4 (xa-be-x64-avx-emit-sc-lane plan info s0 t (list 148 s2 s0 st12 0 0) a0 nil))
+                     (l5 (xa-be-x64-avx-emit-sc-lane plan info s1 t (list 148 s3 s1 st12 0 0) acc-b nil))
+                     (l6 (xa-be-x64-avx-emit-sc-lane plan info p0 t (list 148 s0 p0 st12 0 0) a0 nil))
+                     (l7 (xa-be-x64-avx-emit-sc-lane plan info p1 t (list 148 s1 p1 st12 0 0) acc-b nil))
+                     (v0 (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 5) (vec-ref pins 4) (vec-ref pins 7) fys nil))
+                     (v1 (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 6) (vec-ref pins 4) (vec-ref pins 8) fys nil)))
                 (if (or (null l0) (null l1) (null l2) (null l3) (null l4) (null l5) (null l6) (null l7) (null v0) (null v1))
                   nil
                   (let* ((al (xa-be-x64-avx-alloc-lbls 2 cmod nil)) (ls (car al)) (cm1 (cdr al))
                          (l-hyb (nth 0 ls)) (l-sc (nth 1 ls))
-                         (p-0 (xa-be-x64-avx-emit-guard kind cnt s4 lim tmp l-sc (list (list 0 l-hdr))))
+                         (p-0 (xa-be-x64-avx-emit-guard kind cnt s6 lim tmp l-sc (list (list 0 l-hdr))))
                          (p-1 (cons (list 5 "e" l-sc) (cons (list 28 tmp tmp) (cons (list 16 tmp "rt_has_avx2_fma") p-0))))
-                         (p-2 (xa-be-x64-avx-emit-s2-base plan info pins 1 tmp p-1))
-                         (p-3 (xa-be-x64-avx-pack2 (vec-ref (vec-ref pins 8) 0) s0 o0 o1 d t tmp p-2))
-                         (p-4 (xa-be-x64-avx-pack2 (vec-ref (vec-ref pins 9) 0) s0 o2 o3 d t tmp p-3))
-                         (p-5 (xa-be-x64-avx-emit-acc-inits acc-roots 0 (vec-ref pins 10) p-4))
-                         (p-6 (xa-be-x64-avx-emit-acc-inits acc-roots 0 (vec-ref pins 11) p-5))
-                         (p-7 (xa-be-x64-avx-emit-aff s1 s0 (nth 1 o1) (nth 2 o1) (nth 3 o1) p-6))
-                         (p-8 (xa-be-x64-avx-emit-aff s2 s0 (nth 1 o2) (nth 2 o2) (nth 3 o2) p-7))
-                         (p-9 (xa-be-x64-avx-emit-aff s3 s0 (nth 1 o3) (nth 2 o3) (nth 3 o3) p-8))
-                         (p-10 (xa-be-x64-avx-emit-aff-add s0 o0 p-9))
-                         (p-11 (cons (list 23 st8 st8) (xa-be-x64-avx-emit-aff st8 nil (nth 1 d) (nth 2 d) (nth 3 d) p-10)))
-                         (p-12 (xa-be-x64-avx-emit-stashes stashes p-11))
-                         (p-13 (if (fx>= a1 0) (xa-be-x64-avx-init-sc-acc a1 rop p-12) p-12))
-                         (p-14 (xa-be-x64-avx-emit-bias kind cnt s4 lim tmp p-13))
-                         (b-0 (cons (list 0 l-hyb) (cons '(191) p-14)))
+                         (p-2 (xa-be-x64-avx-emit-v256-pre plan pins 2 t 3 tmp p-1))
+                         (p-3 (xa-be-x64-avx-emit-aff s1 s0 (nth 1 o1) (nth 2 o1) (nth 3 o1) p-2))
+                         (p-4 (xa-be-x64-avx-emit-aff s2 s0 (nth 1 o2) (nth 2 o2) (nth 3 o2) p-3))
+                         (p-5 (xa-be-x64-avx-emit-aff s3 s0 (nth 1 o3) (nth 2 o3) (nth 3 o3) p-4))
+                         (p-6 (xa-be-x64-avx-emit-aff-add s0 o0 p-5))
+                         (p-7 (cons (list 148 st12 st12 st12 1 0)
+                                (xa-be-x64-avx-emit-aff st12 nil (nth 1 d) (nth 2 d) (nth 3 d) p-6)))
+                         (p-8 (xa-be-x64-avx-emit-stashes stashes p-7))
+                         (p-9 (if (fx>= a1 0) (xa-be-x64-avx-init-sc-acc a1 rop p-8) p-8))
+                         (p-10 (xa-be-x64-avx-emit-bias kind cnt s6 lim tmp p-9))
+                         (b-0 (cons (list 0 l-hyb) (cons '(191) p-10)))
                          (b-1 (xa-be-x64-avx-interleave (list l0 l1) (reverse v0) 2 b-0))
                          (b-2 (xa-be-x64-avx-interleave (list l2 l3) (reverse v1) 2 b-1))
                          (b-3 (xa-be-x64-avx-interleave (list l4 l5) (reverse v0) 2 b-2))
                          (b-4 (xa-be-x64-avx-interleave (list l6 l7) (reverse v1) 2 b-3))
-                         (e-0 (xa-be-x64-avx-emit-latch kind cnt s4 lim tmp l-hyb b-4))
+                         (e-0 (xa-be-x64-avx-emit-latch kind cnt s6 lim tmp l-hyb b-4))
                          (e-1 (if (fx>= a1 0) (cons (xa-be-x64-avx-sc-bin rop a0 a1) e-0) e-0))
-                         (e-2 (xa-be-x64-avx-merge-accs acc-roots 0 (vec-ref pins 10) (vec-ref pins 11) e-1))
-                         (e-3 (xa-be-x64-avx-hreduce-accs acc-roots 0 (vec-ref pins 10) p0 e-2))
-                         (e-4 (xa-be-x64-avx-emit-restores stashes e-3))
+                         (e-2 (xa-be-x64-avx-merge-accs acc-roots 0 (vec-ref pins 7) (vec-ref pins 8) e-1))
+                         (e-3 (xa-be-x64-avx-hreduce-accs acc-roots 0 (vec-ref pins 7) p0 e-2))
+                         (e-4 (cons '(105) (xa-be-x64-avx-emit-restores stashes e-3)))
                          (e-5 (xa-be-x64-avx-recover-sc-iv s0 o0 s1 e-4))
-                         (e-6 (xa-be-x64-avx-emit-unbias kind cnt s4 e-5))
+                         (e-6 (xa-be-x64-avx-emit-unbias kind cnt s6 e-5))
                          (sc (cons (list 0 l-sc) (xa-be-x64-avx-retarget-sc orig-rev l-sc))))
                     (cons (xa-rev-prepend e-6 sc) cm1)))))))))))
 
-;; Build Hybrid Mode 2 (`6s + 2v` = 8 lanes/iter, `vstep = 2 * step`, 2 scalar IVs + interleaved SSE2), or nil.
-(def- xa-be-x64-avx-try-hyb-6s2v (l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod)
+;; Build Hybrid Mode 2 (`4s + 8v` = 12 lanes/iter for `nv=2`, or `4s + 4v` = 8 lanes/iter for `nv=1`), or nil.
+(def- xa-be-x64-avx-try-hyb-heavy-nv (l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod (nv i64))
   (let* ((kind (nth 0 latch)) (cnt (nth 1 latch)) (step (nth 2 latch)) (lim (nth 3 latch))
          (tdag (nth 0 plan)) (iv-vecs (nth 1 plan)) (acc-roots (nth 3 plan)) (ivs (nth 4 plan)) (u (nth 5 plan))
-         (s2 (fx* 2 step))
+         (mult (fx+ nv 1))
+         (vstep (fx* mult step))
          (step2 (if (and (fx= u 4) (fx= (xa-list-len ivs) 1) (fx= (xa-list-len iv-vecs) 1) (fx= (xa-list-len acc-roots) 1)
                          (fx= (xa-be-x64-avx-count-iv-nodes tdag 0 (vec-len tdag) 0) 1))
                   (let ((ivk (car iv-vecs)))
                     (xa-be-x64-avx-step2 (nth 1 ivk) (nth 2 ivk) (nth 3 ivk) (nth 4 ivk) (cdr (car ivs))))
                   nil))
-         (ok (and (not (null step2)) (fx>= (xa-list-len free-gs) 2) (xa-be-x64-i32-fits (* 2 step))
-                  (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim (* 2 step)))))))
+         (ok (and (not (null step2)) (fx>= (xa-list-len free-gs) 2) (xa-be-x64-i32-fits (* mult step))
+                  (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim (* mult step)))))))
     (if (not ok) nil
-      (let ((pins (xa-be-x64-avx-alloc-pins plan info 1)))
+      (let ((pins (xa-be-x64-avx-alloc-pins plan info nv)))
         (if (null pins) nil
-          (let* ((s0 (car (car ivs))) (d (cdr (car ivs))) (ivk (car iv-vecs))
-                 (o0 (nth 1 ivk)) (o1 (nth 2 ivk)) (o2 (nth 3 ivk)) (o3 (nth 4 ivk))
+          (let* ((s0 (car (car ivs))) (ivk (car iv-vecs))
+                 (o0 (nth 1 ivk)) (o1 (nth 2 ivk))
                  (a0 (nth 0 (car acc-roots))) (rop (nth 1 (car acc-roots)))
                  (s1 (nth 0 free-gs)) (st2 (nth 1 free-gs)) (rest-gs (cdr (cdr free-gs)))
-                 (need-st (fx- 3 (xa-list-len rest-gs)))
+                 (need-st (fx- 4 (xa-list-len rest-gs)))
                  (fb (fxor forbid-st (xa-be-x64-avx-reg-list-mask free-gs 0)))
                  (sr (if (fx> need-st 0)
-                       (xa-be-x64-avx-stash-gprs '(10 8 9 11 0 1 2 6 7) fb (vec-ref pins 12) need-st nil)
-                       (list nil (vec-ref pins 12))))
-                 (stashes (nth 0 sr)) (fxs (nth 1 sr))
+                       (xa-be-x64-avx-stash-gprs '(10 8 9 11 0 1 2 6 7) fb (vec-ref pins 9) need-st nil)
+                       (list nil (vec-ref pins 9))))
+                 (stashes (nth 0 sr)) (fys (nth 1 sr))
                  (pool (xa-append-fast rest-gs (xa-be-x64-avx-iv-regs stashes nil))))
-            (if (fx< (xa-list-len pool) 2) nil
-              (let* ((sc-t0 (nth 0 pool)) (sc-t1 (nth 1 pool))
-                     (a1 (if (fx>= (xa-list-len pool) 3) (nth 2 pool) -1))
+            (if (fx< (xa-list-len pool) 3) nil
+              (let* ((sc-t0 (nth 0 pool)) (sc-t1 (nth 1 pool)) (st-big (nth 2 pool))
+                     (a1 (if (fx>= (xa-list-len pool) 4) (nth 3 pool) -1))
                      (acc-b (if (fx>= a1 0) a1 a0))
                      (sc-free (list sc-t0 sc-t1))
                      (l0 (xa-be-x64-avx-emit-sc-lane plan info s0 nil (list 23 s0 st2) a0 sc-free))
                      (l1 (xa-be-x64-avx-emit-sc-lane plan info s1 nil (list 23 s1 st2) acc-b sc-free))
-                     (l2 (xa-be-x64-avx-emit-sc-lane plan info s0 nil (list 23 s0 st2) a0 sc-free))
-                     (l3 (xa-be-x64-avx-emit-sc-lane plan info s1 nil (list 23 s1 st2) acc-b sc-free))
-                     (l4 (xa-be-x64-avx-emit-sc-lane plan info s0 nil (list 148 s0 s0 st2 1 0) a0 sc-free))
-                     (l5 (xa-be-x64-avx-emit-sc-lane plan info s1 nil (list 148 s1 s1 st2 1 0) acc-b sc-free))
-                     (v0 (xa-be-x64-avx-emit-s2-dag plan info pins (vec-ref pins 8) (vec-ref pins 7) (vec-ref pins 10) fxs nil)))
-                (if (or (null l0) (null l1) (null l2) (null l3) (null l4) (null l5) (null v0)) nil
+                     (l2 (xa-be-x64-avx-emit-sc-lane plan info s0 nil (list 23 s0 st-big) a0 sc-free))
+                     (l3 (xa-be-x64-avx-emit-sc-lane plan info s1 nil (list 23 s1 st-big) acc-b sc-free))
+                     (v0 (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 5) (vec-ref pins 4) (vec-ref pins 7) fys nil))
+                     (v1 (if (or (null v0) (fx= nv 1)) v0
+                           (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 6) (vec-ref pins 4) (vec-ref pins 8) fys nil))))
+                (if (or (null l0) (null l1) (null l2) (null l3) (null v0) (null v1)) nil
                   (let* ((al (xa-be-x64-avx-alloc-lbls 2 cmod nil)) (ls (car al)) (cm1 (cdr al))
                          (l-hyb (nth 0 ls)) (l-sc (nth 1 ls))
-                         (p-0 (xa-be-x64-avx-emit-guard kind cnt s2 lim tmp l-sc (list (list 0 l-hdr))))
+                         (p-0 (xa-be-x64-avx-emit-guard kind cnt vstep lim tmp l-sc (list (list 0 l-hdr))))
                          (p-1 (cons (list 5 "e" l-sc) (cons (list 28 tmp tmp) (cons (list 16 tmp "rt_has_avx2_fma") p-0))))
-                         (p-2 (xa-be-x64-avx-emit-s2-base plan info pins 1 tmp p-1))
-                         (p-3 (xa-be-x64-avx-pack2 (vec-ref (vec-ref pins 8) 0) s0 o2 o3 d t tmp p-2))
-                         (p-4 (xa-be-x64-avx-emit-acc-inits acc-roots 0 (vec-ref pins 10) p-3))
-                         (p-5 (xa-be-x64-avx-emit-aff s1 s0 (nth 1 o1) (nth 2 o1) (nth 3 o1) p-4))
-                         (p-6 (xa-be-x64-avx-emit-aff-add s0 o0 p-5))
-                         (p-7 (xa-be-x64-avx-emit-aff st2 nil (nth 1 step2) (nth 2 step2) (nth 3 step2) p-6))
-                         (p-8 (xa-be-x64-avx-emit-stashes stashes p-7))
-                         (p-9 (if (fx>= a1 0) (xa-be-x64-avx-init-sc-acc a1 rop p-8) p-8))
-                         (p-10 (xa-be-x64-avx-emit-bias kind cnt s2 lim tmp p-9))
-                         (b-0 (cons (list 0 l-hyb) (cons '(191) p-10)))
-                         (b-1 (xa-be-x64-avx-interleave (list l0 l1 l2 l3 l4 l5) (reverse v0) 6 b-0))
-                         (e-0 (xa-be-x64-avx-emit-latch kind cnt s2 lim tmp l-hyb b-1))
+                         (p-2 (xa-be-x64-avx-emit-v256-pre plan pins nv t mult tmp p-1))
+                         (p-3 (xa-be-x64-avx-emit-aff s1 s0 (nth 1 o1) (nth 2 o1) (nth 3 o1) p-2))
+                         (p-4 (xa-be-x64-avx-emit-aff-add s0 o0 p-3))
+                         (p-5 (xa-be-x64-avx-emit-aff st2 nil (nth 1 step2) (nth 2 step2) (nth 3 step2) p-4))
+                         (p-6 (xa-be-x64-avx-emit-stashes stashes p-5))
+                         (p-7 (cons (list 148 st-big st2 st2 (if (fx= nv 2) 2 1) 0) p-6))
+                         (p-8 (if (fx>= a1 0) (xa-be-x64-avx-init-sc-acc a1 rop p-7) p-7))
+                         (p-9 (xa-be-x64-avx-emit-bias kind cnt vstep lim tmp p-8))
+                         (b-0 (cons (list 0 l-hyb) (cons '(191) p-9)))
+                         (b-1 (if (fx= nv 2)
+                                (xa-be-x64-avx-interleave (list l2 l3) (reverse v1) 2
+                                  (xa-be-x64-avx-interleave (list l0 l1) (reverse v0) 2 b-0))
+                                (xa-be-x64-avx-interleave (list l0 l1 l2 l3) (reverse v0) 4 b-0)))
+                         (e-0 (xa-be-x64-avx-emit-latch kind cnt vstep lim tmp l-hyb b-1))
                          (e-1 (if (fx>= a1 0) (cons (xa-be-x64-avx-sc-bin rop a0 a1) e-0) e-0))
-                         (e-2 (xa-be-x64-avx-hreduce-accs acc-roots 0 (vec-ref pins 10) sc-t0 e-1))
-                         (e-3 (xa-be-x64-avx-emit-restores stashes e-2))
-                         (e-4 (xa-be-x64-avx-recover-sc-iv s0 o0 s1 e-3))
-                         (e-5 (xa-be-x64-avx-emit-unbias kind cnt s2 e-4))
+                         (e-2 (if (fx= nv 2) (xa-be-x64-avx-merge-accs acc-roots 0 (vec-ref pins 7) (vec-ref pins 8) e-1) e-1))
+                         (e-3 (xa-be-x64-avx-hreduce-accs acc-roots 0 (vec-ref pins 7) sc-t0 e-2))
+                         (e-4 (cons '(105) (xa-be-x64-avx-emit-restores stashes e-3)))
+                         (e-5 (xa-be-x64-avx-recover-sc-iv s0 o0 s1 e-4))
+                         (e-6 (xa-be-x64-avx-emit-unbias kind cnt vstep e-5))
                          (sc (cons (list 0 l-sc) (xa-be-x64-avx-retarget-sc orig-rev l-sc))))
-                    (cons (xa-rev-prepend e-5 sc) cm1)))))))))))
+                    (cons (xa-rev-prepend e-6 sc) cm1)))))))))))
 
-;; Pack initial 2-lane SSE2 IV vectors for Pure SSE2 mode (`nv = 2`: `[o0,o1]` and `[o2,o3]`; `nv = 1`: `[o0,o1]`).
-(def- xa-be-x64-avx-pack-pure-ivs (iv-vecs i iv0-xs iv1-xs (nv i64) tmp acc)
-  (if (null iv-vecs)
-    acc
-    (let* ((ivk (car iv-vecs)) (r (nth 0 ivk))
-           (a1 (xa-be-x64-avx-pack2 (vec-ref iv0-xs i) r (nth 1 ivk) (nth 2 ivk) nil nil tmp acc))
-           (a2 (if (fx= nv 2) (xa-be-x64-avx-pack2 (vec-ref iv1-xs i) r (nth 3 ivk) (nth 4 ivk) nil nil tmp a1) a1)))
-      (xa-be-x64-avx-pack-pure-ivs (cdr iv-vecs) (fx+ i 1) iv0-xs iv1-xs nv tmp a2))))
-
-;; Build Pure SSE2 fallback mode (multi-IV / multi-acc / `U=1,2` / tight GPRs, mul-free when `U=4`), or nil.
-(def- xa-be-x64-avx-try-pure-s2 (l-hdr latch plan info orig-rev tmp cmod)
+;; Build Pure 256-bit AVX2 mode (`0s + 8v` for `u=4, nv=2` or `0s + 4v` for `u=1,2,4, nv=1`), or nil.
+(def- xa-be-x64-avx-try-pure-v256-nv (l-hdr latch plan info orig-rev tmp cmod (nv i64))
   (let* ((kind (nth 0 latch)) (cnt (nth 1 latch)) (step (nth 2 latch)) (lim (nth 3 latch)) (u (nth 5 plan))
-         (nv (if (fx= u 4) 2 1))
-         (mult (case u (4 1) (2 1) (else 2)))
-         (doub (if (fx= u 1) 1 0))
-         (vstep (fx* mult step))
-         (lim-ok (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim vstep)))))
-    (if (or (not lim-ok) (and (fx= u 4) (nth 6 info))) nil
+         (scale-k (case u (4 nv) (2 2) (else 4)))
+         (vstep (fx* scale-k step))
+         (lim-ok (and (xa-be-x64-i32-fits (* scale-k step))
+                      (or (not (eq kind 'jl-i)) (xa-be-x64-i32-fits (- lim (* scale-k step)))))))
+    (if (not lim-ok) nil
       (let ((pins (xa-be-x64-avx-alloc-pins plan info nv)))
         (if (null pins) nil
-          (let* ((fxs (vec-ref pins 12))
-                 (b0 (xa-be-x64-avx-emit-s2-dag plan info pins (vec-ref pins 8) (vec-ref pins 7) (vec-ref pins 10) fxs nil))
+          (let* ((fys (vec-ref pins 9))
+                 (b0 (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 5) (vec-ref pins 4) (vec-ref pins 7) fys nil))
                  (b1 (if (or (null b0) (fx= nv 1)) b0
-                       (xa-be-x64-avx-emit-s2-dag plan info pins (vec-ref pins 9) (vec-ref pins 7) (vec-ref pins 11) fxs b0))))
+                       (xa-be-x64-avx-emit-v256-dag plan info pins (vec-ref pins 6) (vec-ref pins 4) (vec-ref pins 8) fys b0))))
             (if (null b1) nil
               (let* ((al (xa-be-x64-avx-alloc-lbls 2 cmod nil)) (ls (car al)) (cm1 (cdr al))
                      (l-vec (nth 0 ls)) (l-sc (nth 1 ls))
                      (a0 (xa-be-x64-avx-emit-guard kind cnt vstep lim tmp l-sc (list (list 0 l-hdr))))
                      (a1 (cons (list 5 "e" l-sc) (cons (list 28 tmp tmp) (cons (list 16 tmp "rt_has_avx2_fma") a0))))
-                     (a2 (xa-be-x64-avx-emit-s2-base plan info pins doub tmp a1))
-                     (a3 (xa-be-x64-avx-pack-pure-ivs (nth 1 plan) 0 (vec-ref pins 8) (vec-ref pins 9) nv tmp a2))
-                     (a4 (xa-be-x64-avx-emit-acc-inits (nth 3 plan) 0 (vec-ref pins 10) a3))
-                     (a5 (if (fx= nv 2) (xa-be-x64-avx-emit-acc-inits (nth 3 plan) 0 (vec-ref pins 11) a4) a4))
-                     (a6 (xa-be-x64-avx-emit-bias kind cnt vstep lim tmp a5))
-                     (a7 (xa-append-fast b1 (cons (list 0 l-vec) (cons '(191) a6))))
-                     (a8 (xa-be-x64-avx-emit-latch kind cnt vstep lim tmp l-vec a7))
-                     (a9 (if (fx= nv 2) (xa-be-x64-avx-merge-accs (nth 3 plan) 0 (vec-ref pins 10) (vec-ref pins 11) a8) a8))
-                     (a10 (xa-be-x64-avx-hreduce-accs (nth 3 plan) 0 (vec-ref pins 10) tmp a9))
-                     (a11 (xa-be-x64-avx-recover-ivs (nth 4 plan) (nth 1 plan) (vec-ref pins 8) tmp a10))
-                     (a12 (xa-be-x64-avx-emit-unbias kind cnt vstep a11))
+                     (a2 (xa-be-x64-avx-emit-v256-pre plan pins nv nil scale-k tmp a1))
+                     (a3 (xa-be-x64-avx-emit-bias kind cnt vstep lim tmp a2))
+                     (a4 (xa-append-fast b1 (cons (list 0 l-vec) (cons '(191) a3))))
+                     (a5 (xa-be-x64-avx-emit-latch kind cnt vstep lim tmp l-vec a4))
+                     (a6 (if (fx= nv 2) (xa-be-x64-avx-merge-accs (nth 3 plan) 0 (vec-ref pins 7) (vec-ref pins 8) a5) a5))
+                     (a7 (xa-be-x64-avx-hreduce-accs (nth 3 plan) 0 (vec-ref pins 7) tmp a6))
+                     (a8 (cons '(105) (xa-be-x64-avx-recover-ivs (nth 4 plan) (nth 1 plan) (vec-ref pins 5) tmp a7)))
+                     (a9 (xa-be-x64-avx-emit-unbias kind cnt vstep a8))
                      (sc (cons (list 0 l-sc) (xa-be-x64-avx-retarget-sc orig-rev l-sc))))
-                (cons (xa-rev-prepend a12 sc) cm1)))))))))
+                (cons (xa-rev-prepend a9 sc) cm1)))))))))
 
-;; Build guarded Hybrid Scalar+SSE2 or Pure SSE2 loop IR for one analyzed loop using 100% first-class opcodes 0..248.
+;; Build guarded Hybrid Scalar+AVX2 or Pure 256-bit AVX2 loop IR using 100% first-class opcodes 0..260.
 (def- xa-be-x64-avx-build-loop (l-hdr latch plan orig-rev entry-live exit-live cmod)
   (let* ((kind (nth 0 latch)) (cnt (nth 1 latch)) (lim (nth 3 latch)) (copy-r (nth 5 latch))
          (def-m (nth 6 plan)) (use-m (nth 7 plan))
@@ -2837,17 +2709,17 @@
     (if (or (fx< tmp 0) (not (fx= (fxand entry-live 65536) 0)) (not (fx= (fxand exit-live 65536) 0)))
       nil
       (let* ((i0 (xa-be-x64-avx-dag-info-loop tdag 0 nt (i64-vec-make nt 0) (i64-vec-make ni 0)
-                   (list nil nil nil nil nil) (map) nil (map)))
+                   (list nil nil nil) (map)))
              (u1 (xa-be-x64-avx-dag-add-roots (nth 3 plan) (nth 0 i0)))
              (info (list u1 (xa-be-x64-avx-dag-sum-ivs tdag 0 nt u1 (nth 1 i0))
-                     (nth 2 i0) (nth 3 i0) (nth 4 i0) (nth 5 i0) (nth 6 i0) (nth 7 i0) (nth 8 i0)))
+                     (nth 2 i0) (nth 3 i0) (nth 4 i0) (nth 5 i0)))
              (inv-rm (xa-be-x64-avx-inv-reg-mask (nth 2 plan) 0))
              (keep-tmp (if (or (eq kind 'jl-r) (eq kind 'jl-m)) (fxshl 1 tmp) 0))
              (live-hyb (fxor 48 (fxor entry-live (fxor exit-live (fxor inv-rm (fxor keep-tmp
                          (fxor (fxshl 1 cnt) (fxor (if (eq kind 'jl-r) (fxshl 1 lim) 0)
                                                    (if (fx>= copy-r 0) (fxshl 1 copy-r) 0)))))))))
              (free-gs (xa-be-x64-avx-free-gprs live-hyb '(2 11 6 7 9 10 0 1 8) nil))
-             ;; Never XMM-stash any exit-live GPR: `movq r, xmm` marks `r` raw in `alien-ir-verify`, which would taint
+             ;; Never YMM-stash any exit-live GPR: `vmovq r, xmm` marks `r` raw in `alien-ir-verify`, which would taint
              ;; tagged values carried past the loop into GC roots (only loop-local IV-step constants dead at exit qualify).
              (forbid-st (fxor 61496 (fxor (fxand exit-live 65535) (fxor inv-rm (fxor keep-tmp (fxor (fxshl 1 cnt)
                           (fxor (if (eq kind 'jl-r) (fxshl 1 lim) 0)
@@ -2855,10 +2727,16 @@
                               (fxor (if (pairp (nth 4 plan)) (fxshl 1 (car (car (nth 4 plan)))) 0)
                                     (if (pairp (nth 3 plan)) (fxshl 1 (nth 0 (car (nth 3 plan)))) 0))))))))))
              (r1 (xa-be-x64-avx-try-hyb-pp l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod)))
-        (if (not (null r1))
-          r1
-          (let ((r2 (xa-be-x64-avx-try-hyb-6s2v l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod)))
-            (if (not (null r2)) r2 (xa-be-x64-avx-try-pure-s2 l-hdr latch plan info orig-rev tmp cmod))))))))
+        (if (not (null r1)) r1
+          (let ((r2 (xa-be-x64-avx-try-hyb-heavy-nv l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod 2)))
+            (if (not (null r2)) r2
+              (let ((r3 (xa-be-x64-avx-try-hyb-heavy-nv l-hdr latch plan info orig-rev free-gs forbid-st tmp cmod 1)))
+                (if (not (null r3)) r3
+                  (let ((r4 (if (fx= (nth 5 plan) 4)
+                              (xa-be-x64-avx-try-pure-v256-nv l-hdr latch plan info orig-rev tmp cmod 2)
+                              nil)))
+                    (if (not (null r4)) r4
+                      (xa-be-x64-avx-try-pure-v256-nv l-hdr latch plan info orig-rev tmp cmod 1))))))))))))
 
 ;; Compute live-mask right after the first matching backedge `(5/6 cc l-hdr)` inside block `blk` (walking backward).
 (def- xa-be-x64-avx-exit-live (rev-body live l-hdr lbl-to-bid live-in-m ret-mask)
@@ -2885,8 +2763,65 @@
           nil)
          (t (xa-be-x64-avx-collect-loop (cdr xs) l-hdr (fx+ n 1) (cons ins acc))))))))
 
+;; Build guarded 4-lane 256-bit AVX2 u64 load-prep + serial scalar fold loop IR (reusing 8f AVX2 DAG codegen).
+(def- xa-be-x64-lf-build (lh lf entry-live exit-live orig-rev cmod)
+  (let* ((kind (nth 0 lf)) (cnt (nth 1 lf)) (lim (nth 2 lf)) (idx-r (nth 3 lf)) (step (nth 4 lf))
+         (base (nth 5 lf)) (disp (nth 6 lf)) (tdag (nth 7 lf)) (inv-consts (nth 8 lf))
+         (k-out (nth 9 lf)) (k-tid (nth 10 lf)) (fold (nth 11 lf))
+         (lane-wm (nth 12 lf)) (lane-rm (nth 13 lf)) (inv-rm (nth 14 lf))
+         (busy (fxor 48 (fxor entry-live (fxor exit-live (fxor lane-wm (fxor lane-rm (fxor inv-rm
+                 (fxor (fxshl 1 base) (fxor (fxshl 1 cnt) (if (eq kind 'jl-r) (fxshl 1 lim) 0))))))))))
+         (u-cands (xa-be-x64-avx-free-gprs busy '(9 10 11 2 8 6 7 0 1) nil))
+         (lim-ok (or (eq kind 'jl-r) (and (xa-be-x64-i32-fits (+ lim step)) (xa-be-x64-i32-fits (* 4 step))))))
+    (if (or (null u-cands) (not lim-ok)) nil
+      (let* ((u-idx (car u-cands)) (nt (vec-len tdag))
+             (i0 (xa-be-x64-avx-dag-info-loop tdag 0 nt (i64-vec-make nt 0) (i64-vec-make 1 0) (list nil nil nil) (map)))
+             (u1 (i64-vec-set (nth 0 i0) k-tid (fx+ (i64-vec-ref (nth 0 i0) k-tid) 1)))
+             (r0 (xa-be-x64-avx-alloc-seq inv-consts 2 nil))
+             (r1 (xa-be-x64-avx-alloc-map (map-keys (nth 5 i0)) (nth 1 r0) (map)))
+             (n0 (nth 1 r1))
+             (oy (if (nth 2 i0) n0 -1)) (n1 (if (nth 2 i0) (fx+ n0 1) n0))
+             (zy (if (nth 3 i0) n1 -1)) (n2 (if (nth 3 i0) (fx+ n1 1) n1)))
+        (if (fx> n2 13) nil
+          (let* ((pins (vec (nth 0 r0) (nth 0 r1) oy zy nil nil nil nil nil nil))
+                 (fys (cdr (xa-be-x64-avx-free-list n2 nil)))
+                 (loc0 (i64-vec-set (i64-vec-make nt -1) 0 0))
+                 (dr (xa-be-x64-avx-emit-v256-loop 1 nt tdag nil u1 (i64-vec-make 1 0) loc0 pins nil nil fys nil)))
+            (if (or (null dr) (null (nth 3 dr)) (null (cdr (nth 3 dr)))) nil
+              (let* ((res-y (i64-vec-ref (nth 0 dr) k-tid))
+                     (t-y (car (nth 3 dr))) (hi-y (cadr (nth 3 dr)))
+                     (al (xa-be-x64-avx-alloc-lbls 3 cmod nil)) (ls (car al)) (cm1 (cdr al))
+                     (l-vec (nth 0 ls)) (l-sc (nth 1 ls)) (l-done (nth 2 ls))
+                     (p0 (cons (list 5 "ge" l-sc) (cons (if (eq kind 'jl-r) (list 22 cnt lim) (list 10 cnt lim)) (list (list 0 lh)))))
+                     (p1 (if (eq kind 'jl-r)
+                           (cons (list 5 "o" l-sc) (cons (list 11 u-idx step) (cons (list 1 u-idx lim) p0)))
+                           p0))
+                     (p2 (cons (list 5 "l" l-sc) (cons (list 10 u-idx (fx* 4 step)) (cons (list 5 "o" l-sc)
+                           (cons (list 24 u-idx cnt)
+                             (cons (if (eq kind 'jl-r) (list 1 u-idx lim) (list 4 u-idx lim)) p1))))))
+                     (p3 (cons (list 5 "e" l-sc) (cons (list 28 u-idx u-idx) (cons (list 16 u-idx "rt_has_avx2_fma") p2))))
+                     (p4 (xa-be-x64-avx-emit-v256-masks pins
+                           (xa-be-x64-avx-emit-consts inv-consts 0 (vec-ref pins 0) (vec-ref pins 1) u-idx p3)))
+                     (p5 (if (fx= step 256) (cons (list 36 u-idx 3) (cons (list 1 u-idx cnt) p4)) (cons (list 1 u-idx cnt) p4)))
+                     (b0 (cons (list 210 0 base u-idx disp 0 3) (cons (list 0 l-vec) (cons '(191) p5))))
+                     (b1 (xa-append-fast (nth 4 dr) b0))
+                     (b2 (xa-rev-prepend fold (cons (list 260 k-out res-y) (cons (list 258 hi-y res-y 1) b1))))
+                     (b3 (xa-rev-prepend fold (cons (list 260 k-out t-y) (cons (list 255 t-y res-y 238) b2))))
+                     (b4 (xa-rev-prepend fold (cons (list 260 k-out hi-y) b3)))
+                     (b5 (xa-rev-prepend fold (cons (list 260 k-out t-y) (cons (list 255 t-y hi-y 238) b4))))
+                     (b6 (cons (list 5 "l" l-vec)
+                           (cons (if (eq kind 'jl-r) (list 22 cnt lim) (list 10 cnt lim))
+                             (cons (list 11 cnt step) (cons (list 11 u-idx 32) b5)))))
+                     (e0 (cons '(105) b6))
+                     (e1 (if (and (fx>= idx-r 0) (not (fx= (fxand exit-live (fxshl 1 idx-r)) 0)))
+                           (cons (list 36 idx-r 3) (cons (list 1 idx-r cnt) e0))
+                           e0))
+                     (e2 (cons (list 7 l-done) e1))
+                     (sc (cons (list 0 l-sc) (xa-append-fast (xa-be-x64-avx-retarget-sc orig-rev l-sc) (list (list 0 l-done))))))
+                (cons (xa-rev-prepend e2 sc) cm1)))))))))
+
 ;; Walk IR `xs`, rewriting eligible single-block counted loops (up to `budget` loops per function).
-(def- xa-be-x64-avx-rewrite-ir (xs prev-lbl-p blks nb lbl-to-bid live-in-m ret-mask cmod (budget i64) chg acc)
+(def- xa-be-x64-avx-rewrite-ir (xs ir-all prev-lbl-p blks nb lbl-to-bid live-in-m ret-mask cmod (budget i64) chg acc)
   (if (null xs)
     (list (reverse acc) cmod chg)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -2896,7 +2831,7 @@
                (col (xa-be-x64-avx-collect-loop r1 lh 0 nil))
                (bid (if (null col) nil (get lbl-to-bid lh))))
           (if (or (null col) (null bid))
-            (xa-be-x64-avx-rewrite-ir r1 t blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))
+            (xa-be-x64-avx-rewrite-ir r1 ir-all t blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))
             (let* ((orig-rev (car col)) (after-jcc (cdr col)) (blk (vec-ref blks bid)) (nxt-b (fx+ bid 1))
                    (ft-raw (if (and (vec-ref blk 3) (fx< nxt-b nb)) (xa-be-x64-lv-get live-in-m nxt-b) nil))
                    (ft-live (if (null ft-raw) 0 ft-raw))
@@ -2905,14 +2840,19 @@
                    (exit-live (xa-be-x64-avx-exit-live (vec-ref blk 2) ft-live lh lbl-to-bid live-in-m ret-mask))
                    (latch (if (fx< exit-live 0) nil (xa-be-x64-avx-match-latch (cdr orig-rev) (car orig-rev))))
                    (plan (if (null latch) nil (xa-be-x64-avx-analyze latch exit-live)))
-                   (built (if (null plan) nil (xa-be-x64-avx-build-loop lh latch plan orig-rev entry-live exit-live cmod))))
+                   (built (cond
+                            ((not (null plan)) (xa-be-x64-avx-build-loop lh latch plan orig-rev entry-live exit-live cmod))
+                            ((fx< exit-live 0) nil)
+                            (t (let ((lf (xa-be-x64-lf-analyze orig-rev acc entry-live exit-live
+                                           (xa-be-x64-lf-count-refs ir-all lh 0))))
+                                 (if (null lf) nil (xa-be-x64-lf-build lh lf entry-live exit-live orig-rev cmod)))))))
               (if (null built)
-                (xa-be-x64-avx-rewrite-ir r1 t blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))
-                (xa-be-x64-avx-rewrite-ir after-jcc nil blks nb lbl-to-bid live-in-m ret-mask
+                (xa-be-x64-avx-rewrite-ir r1 ir-all t blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))
+                (xa-be-x64-avx-rewrite-ir after-jcc ir-all nil blks nb lbl-to-bid live-in-m ret-mask
                   (cdr built) (fx- budget 1) t (xa-rev-prepend (car built) acc))))))
-        (xa-be-x64-avx-rewrite-ir r1 (fx= op 0) blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))))))
+        (xa-be-x64-avx-rewrite-ir r1 ir-all (fx= op 0) blks nb lbl-to-bid live-in-m ret-mask cmod budget chg (cons ins acc))))))
 
-;; General-purpose x86-64 Hybrid Scalar + SSE2/SSSE3 counted-loop auto-vectorizer over `(cons ir cmod)`.
+;; General-purpose x86-64 Hybrid Scalar + 256-bit AVX2 counted-loop auto-vectorizer over `(cons ir cmod)`.
 ;; Vectorizes pure 64-bit integer affine-IV + associative-reduction loops behind `rt_has_avx2_fma` using first-class MIR opcodes.
 (def xa-be-x64-avx2-vec-wrap (pair air-fn fr)
   (let ((ir (car pair)) (cmod (cdr pair)))
@@ -2931,7 +2871,7 @@
                  (live-in-m (xa-be-x64-lv-solve blks nb)))
             (if (null live-in-m)
               pair
-              (let ((rw (xa-be-x64-avx-rewrite-ir ir nil blks nb lbl-to-bid live-in-m ret-mask cmod 4 nil nil)))
+              (let ((rw (xa-be-x64-avx-rewrite-ir ir ir nil blks nb lbl-to-bid live-in-m ret-mask cmod 4 nil nil)))
                 (if (nth 2 rw) (cons (nth 0 rw) (nth 1 rw)) pair)))))))))
 
 ;; Branch-site edge-stub hoisting: `cmp/test; (5 cc Ls)` whose taken arm is an out-of-line edge-copy stub

@@ -2227,7 +2227,7 @@ func xaAirRaBridgeBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: Any?,
         let blk = xaAirVBlkAt(blocks, i)
         let bname = xaAirBlkName(blk)
         let battrs = xaAirBlkAttrs(blk)
-        let coldP = (xaAirVHasAttrP(battrs, "cold") != nil || xaAirVHasAttrP(battrs, "pwf-cold") != nil)
+        let coldP = ((xaAirVHasAttrP(battrs, "cold")) != nil || (xaAirVHasAttrP(battrs, "pwf-cold")) != nil)
         let handlerP = xaAirVHasAttrP(battrs, "handler")
         let params = bpvids[i]
         let insts = xaAirBlkInsts(blk)
@@ -2267,8 +2267,8 @@ func xaAirRaBridgeBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: Any?,
         let ecs = xaAppendFast(hcaseRefs.1, trefs.1)
         let hasCe = xaAirRaBridgeAnyFlagP(minstsBody, 64)
         let ceTargets = (hasCe != nil ? xaAirRaBridgeCatchEntersInsts(insts, 0, xaAirVNinsts(insts), bmap, nil) : nil)
-        let blkCatch = (handlerP != nil || hasCe != nil || xaAirRaBridgeAnyFlagP(minsts, 128) != nil || cretP != nil)
-        let blkSp = (blkCatch != nil || xaAirRaBridgeAnyFlagP(minsts, 1) != nil)
+        let blkCatch = (handlerP != nil || hasCe != nil || (xaAirRaBridgeAnyFlagP(minsts, 128)) != nil || cretP != nil)
+        let blkSp = (blkCatch != nil || (xaAirRaBridgeAnyFlagP(minsts, 1)) != nil)
         let mblk = (abnSuccs == nil ? xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets) : xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs))
         return xaAirRaBridgeBlocksLoop(
             blocks,
@@ -2291,7 +2291,7 @@ func xaAirRaBridgeBlocksLoop(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bmap: Any?,
 func xaAirRaBlocksHaveHandlerP(_ blocks: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler") != nil {
+    } else if (xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(blocks, i)), "handler")) != nil {
         return true
     } else {
         return xaAirRaBlocksHaveHandlerP(blocks, i + 1, n)
@@ -2311,7 +2311,7 @@ func xaAirRaFromAirFn(_ airFn: Any?, _ target: Any?) -> Any? {
     let bmap = xaAirRaBridgeBlkMapLoop(blocks, 0, nblks, [:])
     let bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0, nblks, vmap, nil)
     let abnEdgesM = ({
-        if (nblks == 0 || !(xaAirRaBlocksHaveHandlerP(blocks, 0, nblks) != nil)) {
+        if (nblks == 0 || !((xaAirRaBlocksHaveHandlerP(blocks, 0, nblks)) != nil)) {
             return [:]
         } else {
             return xaAirRaBridgeCatchWl(
@@ -2375,11 +2375,11 @@ func xaAirRaColdNameP(_ nm: Any?) -> Any? {
         return nil
     } else if (n == 5 && nm == "entry") {
         return nil
-    } else if (n >= 4 && charCodeAt(nm, 2) == 95 && xaAirRaAllDigitsP(nm, 3, n) != nil) {
+    } else if (n >= 4 && charCodeAt(nm, 2) == 95 && (xaAirRaAllDigitsP(nm, 3, n)) != nil) {
         return nil
     } else if (n >= 5 &&
         charCodeAt(nm, 3) == 95 &&
-        xaAirRaAllDigitsP(nm, 4, n) != nil &&
+        (xaAirRaAllDigitsP(nm, 4, n)) != nil &&
         ({
             let c0 = charCodeAt(nm, 0)
             return (!(c0 == 101) && !(c0 == 69) && !(c0 == 111) && !(c0 == 79))
@@ -2387,11 +2387,11 @@ func xaAirRaColdNameP(_ nm: Any?) -> Any? {
         return nil
     } else {
         let low = stringDowncase(nm)
-        return (xaAirRaStrHasP(low, "slow") != nil ||
-            xaAirRaStrHasP(low, "err") != nil ||
-            xaAirRaStrHasP(low, "trap") != nil ||
-            xaAirRaStrHasP(low, "oob") != nil ||
-            xaAirRaStrHasP(low, "fail") != nil)
+        return ((xaAirRaStrHasP(low, "slow")) != nil ||
+            (xaAirRaStrHasP(low, "err")) != nil ||
+            (xaAirRaStrHasP(low, "trap")) != nil ||
+            (xaAirRaStrHasP(low, "oob")) != nil ||
+            (xaAirRaStrHasP(low, "fail")) != nil)
     }
 }
 
@@ -2505,11 +2505,11 @@ func xaAirRaRpoHeadsLoop(_ stk: Any?, _ blks: Any?, _ nblks: Any?, _ vis: Any?, 
             let nstk = ((bid, remSuccs.1), remStk)
             if (s < 0 || s >= nblks) {
                 return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
-            } else if xaAirRaBsetHas(onstk, s) != nil {
+            } else if (xaAirRaBsetHas(onstk, s)) != nil {
                 let d = xaAirRaRpoHdDepth(nstk, s)
                 let nh = xaAirRaRpoMarkPath(nstk, s, d, heads)
                 return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, nh)
-            } else if xaAirRaBsetHas(vis, s) != nil {
+            } else if (xaAirRaBsetHas(vis, s)) != nil {
                 return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads)
             } else {
                 return xaAirRaRpoHeadsLoop(
@@ -2578,7 +2578,7 @@ func xaAirRaRpoDfsLoop(_ stk: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, 
         } else {
             let s = remSuccs.0
             let nstk = ((bid, remSuccs.1), remStk)
-            if (s >= 0 && s < nblks && !(xaAirRaBsetHas(vis, s) != nil)) {
+            if (s >= 0 && s < nblks && !((xaAirRaBsetHas(vis, s)) != nil)) {
                 let ssuccs = xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks)
                 return xaAirRaRpoDfsLoop(((s, ssuccs), nstk), blks, coldV, heads, nblks, xaAirRaBsetAdd(vis, s), rpo)
             } else {
@@ -2592,7 +2592,7 @@ func xaAirRaRpoDfsLoop(_ stk: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, 
 func xaAirRaRpoUnreachedLoop(_ i: Any?, _ nblks: Any?, _ blks: Any?, _ coldV: Any?, _ heads: Any?, _ vis: Any?, _ acc: Any?) -> Any? {
     if i >= nblks {
         return acc
-    } else if !(xaAirRaBsetHas(vis, i) != nil) {
+    } else if !((xaAirRaBsetHas(vis, i)) != nil) {
         let ssuccs = xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks)
         let res = xaAirRaRpoDfsLoop([(i, ssuccs)], blks, coldV, heads, nblks, xaAirRaBsetAdd(vis, i), nil)
         return xaAirRaRpoUnreachedLoop(i + 1, nblks, blks, coldV, heads, res.0, xaAppendFast(acc, res.1))
@@ -2922,7 +2922,7 @@ func xaAirRaXcBlocks(_ blocks: Any?, _ i: Any?, _ n: Any?, _ bm: Any?, _ succs: 
             bm,
             (sc[0], succs),
             ((trapP != nil ? 0 : sc[1]), calls),
-            (region != nil || sc[2] != nil || (pairp(ba) && xaAirVHasAttrP(ba, "handler") != nil))
+            (region != nil || sc[2] != nil || (pairp(ba) && (xaAirVHasAttrP(ba, "handler")) != nil))
         )
     }
 }
@@ -3068,7 +3068,7 @@ func xaAirRaXcCands(_ blocks: Any?, _ i: Any?, _ n: Any?, _ calls: Any?, _ done:
             (done.index(forKey: i) != nil) &&
             (seen.index(forKey: i) != nil) &&
             !(byp.index(forKey: i) != nil) &&
-            !(pairp(ba) && xaAirVHasAttrP(ba, "cold") != nil))
+            !(pairp(ba) && (xaAirVHasAttrP(ba, "cold")) != nil))
         return xaAirRaXcCands(
             blocks,
             i + 1,
@@ -3140,7 +3140,7 @@ func xaAirRaXcAnyOutP(_ vs: Any?, _ dv: Any?) -> Any? {
 func xaAirRaXcAfterCall(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return n
-    } else if xaAirRaXcCallOpP(String(xaAirInstOp(xaAirVInstAt(insts, i)))) != nil {
+    } else if (xaAirRaXcCallOpP(String(xaAirInstOp(xaAirVInstAt(insts, i))))) != nil {
         return i + 1
     } else {
         return xaAirRaXcAfterCall(insts, i + 1, n)
@@ -3152,15 +3152,15 @@ func xaAirRaXcAfterCall(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
 func xaAirRaXcBlkOutP(_ blk: Any?, _ i: Any?, _ dv: Any?) -> Any? {
     let insts = xaAirBlkInsts(blk)
     let tm = xaAirBlkTerm(blk)
-    return (xaAirRaXcInstsOutP(insts, i, xaAirVNinsts(insts), dv) != nil ||
-        (tm != nil && xaAirRaXcAnyOutP(xaAirVTermVars(tm), dv) != nil))
+    return ((xaAirRaXcInstsOutP(insts, i, xaAirVNinsts(insts), dv)) != nil ||
+        (tm != nil && (xaAirRaXcAnyOutP(xaAirVTermVars(tm), dv)) != nil))
 }
 
 /// True when an instruction of [i, n) reads a raw value from outside the exit region (`dv`).
 func xaAirRaXcInstsOutP(_ insts: Any?, _ i: Any?, _ n: Any?, _ dv: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaAirRaXcAnyOutP(xaAirVInstVars(xaAirVInstAt(insts, i)), dv) != nil {
+    } else if (xaAirRaXcAnyOutP(xaAirVInstVars(xaAirVInstAt(insts, i)), dv)) != nil {
         return true
     } else {
         return xaAirRaXcInstsOutP(insts, i + 1, n, dv)
@@ -3174,7 +3174,7 @@ func xaAirRaXcReachOutP(_ wl: Any?, _ blocks: Any?, _ sv: Any?, _ done: Any?, _ 
         return nil
     } else if ((seen.index(forKey: wl.0) != nil) || !(done.index(forKey: wl.0) != nil)) {
         return xaAirRaXcReachOutP(wl.1, blocks, sv, done, dv, seen)
-    } else if xaAirRaXcBlkOutP(blocks[wl.0], 0, dv) != nil {
+    } else if (xaAirRaXcBlkOutP(blocks[wl.0], 0, dv)) != nil {
         return true
     } else {
         return xaAirRaXcReachOutP(
@@ -3196,8 +3196,8 @@ func xaAirRaXcGainers(_ ks: Any?, _ blocks: Any?, _ sv: Any?, _ done: Any?, _ dv
     } else {
         let b = ks.0
         let insts = xaAirBlkInsts(blocks[b])
-        let g = (xaAirRaXcBlkOutP(blocks[b], xaAirRaXcAfterCall(insts, 0, xaAirVNinsts(insts)), dv) != nil ||
-            xaAirRaXcReachOutP(sv[b], blocks, sv, done, dv, [:]) != nil)
+        let g = ((xaAirRaXcBlkOutP(blocks[b], xaAirRaXcAfterCall(insts, 0, xaAirVNinsts(insts)), dv)) != nil ||
+            (xaAirRaXcReachOutP(sv[b], blocks, sv, done, dv, [:])) != nil)
         return xaAirRaXcGainers(
             ks.1,
             blocks,
@@ -3258,7 +3258,7 @@ func xaAirRaXcMarkExitCalls(_ airFn: Any?, _ target: Any?) -> Any? {
     } else {
         let bi0 = xaAirFnBlkidx(airFn)
         let bmap = ((mapp(bi0) && Int64(bi0.count) == n) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0, n, [:]))
-        if !(xaAirOptLicmHasRetreatP(blocks, 0, n, bmap) != nil) {
+        if !((xaAirOptLicmHasRetreatP(blocks, 0, n, bmap)) != nil) {
             return airFn
         } else {
             let bi = xaAirRaXcBlocks(blocks, 0, n, bmap, nil, nil, nil)
@@ -3347,7 +3347,7 @@ func xaAirRaLxPartner(_ iv: Any?, _ cmask: Any?, _ active: Any?, _ rs: Any?, _ s
                 return -1
             } else if locs.1 == nil {
                 let i = locs.0
-                if (!((eligible & (1 << i)) == 0) && xaAirRaLxFitsP(active[i], rs, s) != nil) {
+                if (!((eligible & (1 << i)) == 0) && (xaAirRaLxFitsP(active[i], rs, s)) != nil) {
                     return i
                 } else {
                     return -1
@@ -3414,7 +3414,7 @@ func xaAirRaLxPartnerBest(_ ps: Any?, _ all: Any?, _ eligible: Any?, _ active: A
         } else {
             let k = (pairp(all) ? xaAirRaLxCountEq(i, all, 0) : all[i])
             let restMask = eligible - bit
-            if (k > bestK && xaAirRaLxFitsP(active[i], rs, s) != nil) {
+            if (k > bestK && (xaAirRaLxFitsP(active[i], rs, s)) != nil) {
                 return xaAirRaLxPartnerBest(ps.1, all, restMask, active, rs, s, i, k)
             } else {
                 return xaAirRaLxPartnerBest(ps.1, all, restMask, active, rs, s, best, bestK)
@@ -3467,7 +3467,7 @@ func xaAirRaEcwBlks(_ ord: Any?, _ blks: Any?, _ dv: Any?, _ m: Any?) -> Any? {
 /// slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 /// active-range spill density).
 func xaAirRaLxLoopCx(_ cx: Any?, _ target: Any?, _ ord: Any?, _ blks: Any?, _ blkSpans: Any?, _ nv: Any?, _ ivs: Any?) -> Any? {
-    if (nv >= 16777216 || !(xaAirRaHasAnyEcsP(ord, blks) != nil)) {
+    if (nv >= 16777216 || !((xaAirRaHasAnyEcsP(ord, blks)) != nil)) {
         return cx
     } else {
         let ch = xaAirRaChainMaps(ivs, [:], [:])
@@ -3537,7 +3537,7 @@ func xaAirRaChainWalk(_ q: Any?, _ nq: Any?, _ seen: Any?, _ k: Any?, _ ch: Any?
         } else {
             return xaAirRaChainWalk(reverse(nq), nil, seen, k, ch, eo, ecw, eligible, active, rs, s, locMap, idxM)
         }
-    } else if xaAirRaMemqInt(q.0, seen) != nil {
+    } else if (xaAirRaMemqInt(q.0, seen)) != nil {
         return xaAirRaChainWalk(q.1, nq, seen, k, ch, eo, ecw, eligible, active, rs, s, locMap, idxM)
     } else {
         let v = q.0
@@ -3578,7 +3578,7 @@ func xaAirRaChainFit(_ ps: Any?, _ src: Any?, _ ecw: Any?, _ eligible: Any?, _ a
         if (i != nil &&
             w > bestW &&
             !((eligible & (1 << i)) == 0) &&
-            xaAirRaLxFitsP(active[i], rs, s) != nil) {
+            (xaAirRaLxFitsP(active[i], rs, s)) != nil) {
             return xaAirRaChainFit(ps.1, src, ecw, eligible, active, rs, s, locMap, idxM, i, w)
         } else {
             return xaAirRaChainFit(ps.1, src, ecw, eligible, active, rs, s, locMap, idxM, best, bestW)
@@ -3655,7 +3655,7 @@ func xaAirRaPwAdd(_ ps: Any?, _ vid: Any?, _ inP: Any?, _ locMap: Any?, _ idxM: 
 func xaAirRaPwBest(_ ws: Any?, _ active: Any?, _ rs: Any?, _ s: Any?, _ best: Any?, _ bestW: Any?) -> Any? {
     if ws == nil {
         return best
-    } else if (ws.0.1 > bestW && xaAirRaLxFitsP(active[ws.0.0], rs, s) != nil) {
+    } else if (ws.0.1 > bestW && (xaAirRaLxFitsP(active[ws.0.0], rs, s)) != nil) {
         return xaAirRaPwBest(ws.1, active, rs, s, ws.0.0, ws.0.1)
     } else {
         return xaAirRaPwBest(ws.1, active, rs, s, best, bestW)
@@ -3918,7 +3918,7 @@ func xaAirRaBsRf64OkP(_ airFn: Any?, _ mir0: Any?, _ rm: Any?, _ target: Any?) -
     return (!(nth(0, rm) == airFn) &&
         xaAirRaResTotalFrameBytes(ra1) < xaAirRaResTotalFrameBytes(ra0) &&
         ((xaAirRaCheckResult(mfn1, target, ra1)).0) != nil &&
-        xaAirRaBsRf64NoneLeftP(nth(0, rm), mfn1, ra1, target) != nil)
+        (xaAirRaBsRf64NoneLeftP(nth(0, rm), mfn1, ra1, target)) != nil)
 }
 
 /// Bench-suite group: x86-64 splits `+0.0` across calls before allocation (no callee-saved FP register), AArch64 keeps
@@ -3927,14 +3927,14 @@ func xaAirRaBsRf64OkP(_ airFn: Any?, _ mir0: Any?, _ rm: Any?, _ target: Any?) -
 func xaAirRaBsRematF64(_ tx64: Any?, _ ta64: Any?) -> Any? {
     let f0 = xaAirParseFunc(xaStdParseLisp(xaAirRaBsRematF64Src(0)).0).1
     let f12 = xaAirParseFunc(xaStdParseLisp(xaAirRaBsRematF64Src(12)).0).1
-    return (xaAirRaBsRf64OkP(f0, xaBeX64BuildMir(f0, tx64), xaBeX64RaRemat(f0, nil, true, tx64, nil), tx64) != nil &&
+    return ((xaAirRaBsRf64OkP(f0, xaBeX64BuildMir(f0, tx64), xaBeX64RaRemat(f0, nil, true, tx64, nil), tx64)) != nil &&
         xaAirRaRematPresplit(f0, ta64) == f0 &&
-        xaAirRaBsRf64OkP(
+        (xaAirRaBsRf64OkP(
             f12,
             xaBeA64BuildMirWithScan(f12, ta64, nil),
             xaBeA64RaRemat(f12, nil, true, ta64, nil),
             ta64
-        ) != nil)
+        )) != nil)
 }
 
 /// AIR-L loop-coalescing fixture 1: four `val` accumulators updated through raw arithmetic and re-tagged with
@@ -3965,7 +3965,7 @@ func xaAirRaBsLcOkP(_ rm: Any?, _ target: Any?, _ maxMovs: Any?, _ a: Any?, _ b:
     return (((xaAirRaCheckResult(mfn, target, res)).0) != nil &&
         (xaAirRaLoopDepths(xaAirRaResOrder(res), mfn[3])) != nil &&
         nth(1, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs &&
-        (a == nil || xaAirRaBsLcSameP(rm, a, b) != nil))
+        (a == nil || (xaAirRaBsLcSameP(rm, a, b)) != nil))
 }
 
 /// Bench-suite group: the loop accumulators of fixture 1 keep their registers across the backedge (x86-64: only the
@@ -3974,10 +3974,10 @@ func xaAirRaBsLcOkP(_ rm: Any?, _ target: Any?, _ maxMovs: Any?, _ a: Any?, _ b:
 func xaAirRaBsLoopCoalesce(_ tx64: Any?, _ ta64: Any?) -> Any? {
     let f1 = xaAirParseFunc(xaStdParseLisp(xaAirRaBsLcSrc1()).0).1
     let f2 = xaAirParseFunc(xaStdParseLisp(xaAirRaBsLcSrc2()).0).1
-    return (xaAirRaBsLcOkP(xaBeX64RaRemat(f1, nil, true, tx64, nil), tx64, 2, nil, nil) != nil &&
-        xaAirRaBsLcOkP(xaBeA64RaRemat(f1, nil, true, ta64, nil), ta64, 1, nil, nil) != nil &&
-        xaAirRaBsLcOkP(xaBeX64RaRemat(f2, nil, true, tx64, nil), tx64, 2, "p", "sh") != nil &&
-        xaAirRaBsLcOkP(xaBeA64RaRemat(f2, nil, true, ta64, nil), ta64, 4, "p", "sh") != nil)
+    return ((xaAirRaBsLcOkP(xaBeX64RaRemat(f1, nil, true, tx64, nil), tx64, 2, nil, nil)) != nil &&
+        (xaAirRaBsLcOkP(xaBeA64RaRemat(f1, nil, true, ta64, nil), ta64, 1, nil, nil)) != nil &&
+        (xaAirRaBsLcOkP(xaBeX64RaRemat(f2, nil, true, tx64, nil), tx64, 2, "p", "sh")) != nil &&
+        (xaAirRaBsLcOkP(xaBeA64RaRemat(f2, nil, true, ta64, nil), ta64, 4, "p", "sh")) != nil)
 }
 
 /// Loop depth of block `b` under the depth vector `dv` (nil: no loop), 0 for a cold block.
@@ -4147,7 +4147,7 @@ func xaAirRaLsTag0Insts(_ insts: Any?, _ i: Any?, _ n: Any?, _ vmap: Any?, _ m: 
         let vid = ({
             if (String(xaAirInstOp(ins)) == "l.fix.word" &&
                 pairp(dsts) &&
-                xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil) {
+                (xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")) != nil) {
                 return xaAirRaVmapGet(vmap, nth(0, dsts.0))
             } else {
                 return nil
@@ -4241,7 +4241,7 @@ func xaAirRaLoopStatsForms(_ forms: Any?, _ tx: Any?, _ ta: Any?, _ acc: Any?) -
         return reverse(acc)
     } else if (pairp(forms.0) &&
         xaAirIdentStr(forms.0.0) == "func" &&
-        !(xaAirRaParcopyStartsWithP(xaAirIdentStr(nth(1, forms.0)), "xa-") != nil)) {
+        !((xaAirRaParcopyStartsWithP(xaAirIdentStr(nth(1, forms.0)), "xa-")) != nil)) {
         let pr = xaAirParseFunc(forms.0)
         return xaAirRaLoopStatsForms(
             forms.1,
@@ -4354,7 +4354,7 @@ private func xaAirRaLxRefillPick(_ cands: Any?, _ elig: Int64, _ occ: Any?, _ rs
         return -1
     } else {
         let r = cands.0
-        if (!((elig & (1 << r)) == 0) && xaAirRaLxFitsAllP(occ[r], rs) != nil) {
+        if (!((elig & (1 << r)) == 0) && (xaAirRaLxFitsAllP(occ[r], rs)) != nil) {
             return r
         } else {
             return xaAirRaLxRefillPick(cands.1, elig, occ, rs)
@@ -4378,7 +4378,7 @@ private func xaAirRaLxRefillLoop(_ pairs: Any?, _ cx: Any?, _ locMap: Any?, _ oc
             let rs = xaAirRaIvRanges(iv)
             let rp = cx[12]
             let valP = code0 == 1
-            let hot = (valP != nil && rp != nil && xaAirRaRawHotP(rp, rs) != nil)
+            let hot = (valP != nil && rp != nil && (xaAirRaRawHotP(rp, rs)) != nil)
             let code = (hot != nil ? 9 : code0)
             let cands = cx[6][code]
             let pmask = cx[7]
@@ -4397,9 +4397,9 @@ private func xaAirRaLxRefillLoop(_ pairs: Any?, _ cx: Any?, _ locMap: Any?, _ oc
             let tl = (iv[7] == nil ? nil : locMap[iv[7]])
             let ti = (stringp(tl) ? xaAirRaLxCandIdx(tl, cx[5], elig1) : -1)
             let r0 = ({
-                if (fi >= 0 && xaAirRaLxFitsAllP(occ[fi], rs) != nil) {
+                if (fi >= 0 && (xaAirRaLxFitsAllP(occ[fi], rs)) != nil) {
                     return fi
-                } else if (ti >= 0 && xaAirRaLxFitsAllP(occ[ti], rs) != nil) {
+                } else if (ti >= 0 && (xaAirRaLxFitsAllP(occ[ti], rs)) != nil) {
                     return ti
                 } else if !(elig1 == 0) {
                     return xaAirRaLxRefillPick(cands, elig1, occ, rs)
@@ -4554,14 +4554,14 @@ func xaAirRaRematPresplitKeepBlks(_ split: Any?, _ defs: Any?, _ target: Any?, _
         return xaAirRaRematKeepVal(mapKeys(split), defs, split)
     } else {
         let ks = mapKeys(split)
-        if !(xaAirRaRematAnyRipP(ks, defs) != nil) {
+        if !((xaAirRaRematAnyRipP(ks, defs)) != nil) {
             return split
         } else {
             let blocks = xaAirFnBlocks(airFn)
             let nb = Int64(blocks.count)
             let bi0 = xaAirFnBlkidx(airFn)
             let bmap = ((mapp(bi0) && Int64(bi0.count) == nb) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0, nb, [:]))
-            if xaAirOptLicmHasRetreatP(blocks, 0, nb, bmap) != nil {
+            if (xaAirOptLicmHasRetreatP(blocks, 0, nb, bmap)) != nil {
                 return xaAirRaRematDropRips(ks, defs, split)
             } else {
                 return xaAirRaRematPruneRipUses(ks, defs, xaAirRaRematCntBlks(blocks, 0, nb, split, [:]), 3, split)
@@ -4638,7 +4638,7 @@ private func xaAirRaRematAnyWideI64P(_ ks: Any?, _ defs: Any?) -> Any? {
 /// Prunes high-fanout wide 64-bit `i64` constants (> 8 uses) from spill-driven rematerialization set `split`.
 func xaAirRaRematFilterI64(_ blocks: Any?, _ nb: Int64, _ defs: Any?, _ split: Any?) -> Any? {
     let ks = mapKeys(split)
-    if !(xaAirRaRematAnyWideI64P(ks, defs) != nil) {
+    if !((xaAirRaRematAnyWideI64P(ks, defs)) != nil) {
         return split
     } else {
         return xaAirRaRematPruneWideI64(ks, defs, xaAirRaRematCntBlks(blocks, 0, nb, split, [:]), 8, split)
@@ -4743,7 +4743,7 @@ func xaAirRaWvDepriPwf(_ vregs: Any?, _ i: Int64, _ n: Int64, _ wm: [Int64]) -> 
             ({
                 if (stringp(nm) &&
                     Int64(nm.count) >= 4 &&
-                    stringEqAt(nm, 0, "pwf_") != nil &&
+                    (stringEqAt(nm, 0, "pwf_")) != nil &&
                     numberp(vid) &&
                     vid >= 0 &&
                     vid < Int64(wm.count)) {

@@ -31,7 +31,7 @@ private func xanT18aFindRes(_ stk: Any?) -> Any? {
         } else {
             return xanT18aFindRes((stk.0.0, (stk.0.1, stk.1)))
         }
-    } else if xanStrContainsP(xanT18aNm(stk.0), "__xt18a_") != nil {
+    } else if (xanStrContainsP(xanT18aNm(stk.0), "__xt18a_")) != nil {
         return stk.0
     } else {
         return xanT18aFindRes(stk.1)
@@ -169,7 +169,7 @@ private func xanT18aParseBinds(_ b: Any?, _ who: String) -> Any? {
         } else {
             return (nil, msg)
         }
-    } else if xanListAllP({ (x) in xanT18aBindOkP(x) }, b) != nil {
+    } else if (xanListAllP({ (x) in xanT18aBindOkP(x) }, b)) != nil {
         return (true, b)
     } else {
         return (nil, msg)
@@ -512,7 +512,7 @@ private func xanT18aMentions(_ stk: Any?, _ names: Any?) -> Any? {
         } else {
             return xanT18aMentions((stk.0.0, (stk.0.1, stk.1)), names)
         }
-    } else if (symbolp(stk.0) && stk.0 != nil && !(stk.0 == "_") && member(stk.0, names) != nil) {
+    } else if (symbolp(stk.0) && stk.0 != nil && !(stk.0 == "_") && (member(stk.0, names)) != nil) {
         return stk.0
     } else {
         return xanT18aMentions(stk.1, names)
@@ -655,8 +655,8 @@ private func xanT18aAdtTypedP(_ cls: Any?, _ vars: Any?) -> Bool {
         )
     )
     return (ds != nil &&
-        (xanListAnyP({ (cl) in (pairp(cl) && cl.0 == nil) }, cls) != nil ||
-            xanListAnyP({ (d) in !(d == ds.0) }, ds) != nil))
+        ((xanListAnyP({ (cl) in (pairp(cl) && cl.0 == nil) }, cls)) != nil ||
+            (xanListAnyP({ (d) in !(d == ds.0) }, ds)) != nil))
 }
 
 /// Second pass over the rewritten program: matches typed by their variant arms gain the fallthrough arm, and in every
@@ -777,7 +777,7 @@ private func xanT18aTyClassSym(_ ty: Any?, _ genv: Any?) -> Any? {
         return (true, "map")
     } else if pk != nil {
         return (true, ["pk", sym(s + "p"), pk])
-    } else if member(s, ["fn", "function", "slice", "pid", "future", "strbuf", "pvec"]) != nil {
+    } else if (member(s, ["fn", "function", "slice", "pid", "future", "strbuf", "pvec"])) != nil {
         return xanT18aUnmod(ty)
     } else if (tps != nil && (tps.index(forKey: ty) != nil)) {
         return xanT18aCannot(ty)
@@ -798,7 +798,7 @@ private func xanT18aTyClassNamed(_ ty: Any?, _ genv: Any?) -> Any? {
             let ex = rr.1.0
             let k = rr.1.1
             if (pairp(k) && k.0 == "struct" && cddr(k) == nil) {
-                return (true, (xanStrContainsP(xanT18aNm(cadr(k)), xanT15RecPfx()) != nil ? ["rec", k] : ["nom", k]))
+                return (true, ((xanStrContainsP(xanT18aNm(cadr(k)), xanT15RecPfx())) != nil ? ["rec", k] : ["nom", k]))
             } else if (pairp(k) && k.0 == "data" && cddr(k) == nil) {
                 return (true, ["nom", k])
             } else if (pairp(k) && (k.0 == "struct" || k.0 == "data")) {
@@ -847,7 +847,7 @@ private func xanT18aTyClassForm(_ ty: Any?, _ genv: Any?) -> Any? {
         return (true, "map")
     } else if (s == "__xan_nom" && n == 1) {
         return xanT18aTyClassNamed(cadr(ty), genv)
-    } else if member(s, ["fn", "pid", "future", "pvec", "record", "!record", "pair", "values", "__xan_ref"]) != nil {
+    } else if (member(s, ["fn", "pid", "future", "pvec", "record", "!record", "pair", "values", "__xan_ref"])) != nil {
         return xanT18aUnmod(ty)
     } else if xanT15RecFormP(ty) != nil {
         return xanT18aUnmod(ty)
@@ -948,7 +948,7 @@ private func xanT18aCmLeaf(_ c: Any?, _ m: Any?) -> Any? {
         } else if (lst != nil || m == "sym") {
             return "maybe"
         } else if xanT12SymsetKP(m) != nil {
-            if member("t", m.1) != nil {
+            if (member("t", m.1)) != nil {
                 return "maybe"
             } else {
                 return "no"
@@ -1001,7 +1001,7 @@ private func xanT18aCmLeaf(_ c: Any?, _ m: Any?) -> Any? {
 
 /// True for the struct kind a structural record (Wave-T15 encoding) has.
 private func xanT18aRecKindP(_ m: Any?) -> Bool {
-    return (pairp(m) && m.0 == "struct" && xanStrContainsP(xanT18aNm(cadr(m)), xanT15RecPfx()) != nil)
+    return (pairp(m) && m.0 == "struct" && (xanStrContainsP(xanT18aNm(cadr(m)), xanT15RecPfx())) != nil)
 }
 
 /// xan-t18a-cm for compound classes.
@@ -1015,7 +1015,7 @@ private func xanT18aCmForm(_ c: Any?, _ m: Any?) -> Any? {
         }
     } else if hd == "symlit" {
         if xanT12SymsetKP(m) != nil {
-            if member(cadr(c), m.1) != nil {
+            if (member(cadr(c), m.1)) != nil {
                 if cddr(m) == nil {
                     return "yes"
                 } else {
@@ -1104,7 +1104,7 @@ private func xanT18aNatKind(_ c: Any?) -> Any? {
             }
         case "or":
             let ks = xanListMap({ (x) in xanT18aNatKind(x) }, c.1)
-            if member(nil, ks) != nil {
+            if (member(nil, ks)) != nil {
                 return nil
             } else {
                 return xanMakeUnionKind(ks)
@@ -1359,11 +1359,11 @@ func xanT18aTySplit(_ c: Any?, _ ty: Any?, _ sv: Any?, _ sk0: Any?, _ st: Any?) 
     let base = xanT18aBase(sk0)
     let ms = xanT18aMembers(base)
     let vs = xanListMap({ (m) in xanT18aCm(c, m) }, ms)
-    if xanListAllP({ (v) in v == "yes" }, vs) != nil {
+    if (xanListAllP({ (v) in v == "yes" }, vs)) != nil {
         return (true, [[[sv, sk0, st]], nil])
-    } else if xanListAllP({ (v) in v == "no" }, vs) != nil {
+    } else if (xanListAllP({ (v) in v == "no" }, vs)) != nil {
         return (true, [nil, [st]])
-    } else if xanListAnyP({ (m) in xanT18aRecKindP(m) }, ms) != nil {
+    } else if (xanListAnyP({ (m) in xanT18aRecKindP(m) }, ms)) != nil {
         return (nil, "Unmodelled type pattern " + formatSexp(ty) + " against a value of kind " + String(base) + " (structural record member)")
     } else {
         let fp = xanT18aFindPred(xanT18aPreds(), ms, vs)
@@ -1379,14 +1379,14 @@ func xanT18aTySplit(_ c: Any?, _ ty: Any?, _ sv: Any?, _ sk0: Any?, _ st: Any?) 
 
 /// Members that are pairwise-disjoint runtime classes decided by the verdicts: distinct struct / data types and nil.
 private func xanT18aNominalMembersP(_ ms: Any?, _ vs: Any?) -> Bool {
-    return (xanListAllP({ (v) in !(v == "maybe") }, vs) != nil &&
-        xanListAllP(
+    return ((xanListAllP({ (v) in !(v == "maybe") }, vs)) != nil &&
+        (xanListAllP(
             { (m) in
                 return (m == "null" ||
                     (pairp(m) && (m.0 == "struct" || m.0 == "data") && cddr(m) == nil && !xanT18aRecKindP(m)))
             },
             ms
-        ) != nil)
+        )) != nil)
 }
 
 /// Case split on which member a value of a union of disjoint nominal types holds: a member-index term keyed by the
@@ -1460,7 +1460,7 @@ private func xanT18aNoTags(_ ms: Any?, _ vs: Any?, _ acc: Any?) -> Any? {
         let tg = xanKindDisjointTag(ms.0)
         if tg == nil {
             return nil
-        } else if member(tg, acc) != nil {
+        } else if (member(tg, acc)) != nil {
             return xanT18aNoTags(ms.1, vs.1, acc)
         } else {
             return xanT18aNoTags(ms.1, vs.1, (tg, acc))
@@ -1536,7 +1536,7 @@ private func xanT18aMapView(_ sv: Any?, _ sk0: Any?, _ st: Any?) -> Any? {
     let anyp = xanListAnyP({ (m) in xanT18aOpaqueP(m) }, ms)
     if xanT18aMapKP(base) {
         return (true, [[[sv, xanT18aMapVk(base), st]], nil])
-    } else if xanListAnyP({ (m) in xanT18aRecKindP(m) }, ms) != nil {
+    } else if (xanListAnyP({ (m) in xanT18aRecKindP(m) }, ms)) != nil {
         return (nil, "Unmodelled record pattern on a structural record value of kind " + String(base) + " (alien-verify models record patterns over map values)")
     } else if (maps == nil && !(anyp != nil)) {
         return (true, [nil, [st]])
@@ -1705,7 +1705,7 @@ private func xanT18aKnownLoop(_ mid: Any?, _ terms: Any?, _ tnes: Any?, _ acc: A
             mid,
             terms,
             tnes.1,
-            ((kid == nil || member(kid, acc) != nil) ? acc : (kid, acc))
+            ((kid == nil || (member(kid, acc)) != nil) ? acc : (kid, acc))
         )
     }
 }
@@ -1837,7 +1837,7 @@ private func xanT18aTySplitSts(_ c: Any?, _ ty: Any?, _ sv: Any?, _ sk0: Any?, _
 /// disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
 private func xanT18aBoolCases(_ sv: Any?, _ sk0: Any?, _ st: Any?) -> Any? {
     let ms = (xanUtdP(sk0) != nil ? nil : xanT18aMembers(xanT18aBase(sk0)))
-    if !(member("bool", ms) != nil) {
+    if !((member("bool", ms)) != nil) {
         return (true, [st])
     } else {
         let root = xanVcNarrowRootVid(sv, st[1])
@@ -1928,7 +1928,7 @@ func xanT18aGuardEsts(_ hasg: Any?, _ `guard`: Any?, _ ests: Any?, _ env: Any?, 
             (e2(xanT18aRunDflts(ests, cadr(`guard`).1, env, genv, nil)))(),
             (nth(2, `guard`) == true ? (true, (e2, nil)) : xanVcEvalGuardEsts(nth(2, `guard`), e2, genv, nil, nil))
         )
-    } else if xanListAnyP({ (es) in (es.0.index(forKey: xanT18aPendKey()) != nil) }, ests) != nil {
+    } else if (xanListAnyP({ (es) in (es.0.index(forKey: xanT18aPendKey()) != nil) }, ests)) != nil {
         return (nil, "Internal verifier error: record pattern defaults without their carrier guard")
     } else if hasg != nil {
         return xanVcEvalGuardEsts(`guard`, ests, genv, nil, nil)
@@ -1993,7 +1993,7 @@ private func xanT18aEvalDflt(_ b: Any?, _ d: Any?, _ env: Any?, _ ests: Any?, _ 
 
 /// A typed match carries the `__xt18a_end` arm (its static exhaustiveness belongs to the compiler's checker).
 func xanT18aTypedClsP(_ cls: Any?) -> Bool {
-    return (pairp(cls) && xanListAnyP({ (cl) in (pairp(cl) && cl.0 == "__xt18a_end") }, cls) != nil)
+    return (pairp(cls) && (xanListAnyP({ (cl) in (pairp(cl) && cl.0 == "__xt18a_end") }, cls)) != nil)
 }
 
 /// Pattern heads the audit walks as structure: record, field and type encodings.
@@ -2057,7 +2057,7 @@ private func xanT18aT15Pat(_ p: Any?, _ sname: String, _ rc: Any?) -> Any? {
 private func xanT18aT15Unlisted(_ ri: Any?, _ fs: Any?, _ listed: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
-    } else if member(fs.0[0], listed) != nil {
+    } else if (member(fs.0[0], listed)) != nil {
         return xanT18aT15Unlisted(ri, fs.1, listed, acc)
     } else {
         return xanT18aT15Unlisted(

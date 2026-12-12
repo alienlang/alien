@@ -43,7 +43,7 @@ fun xaeT12sUniq(ms: Any?, acc: Any?): Any? {
         !pairp(ms) -> {
             return reverse(acc)
         }
-        xaeT12MemP(ms.first, acc) != null -> {
+        (xaeT12MemP(ms.first, acc)) != null -> {
             return xaeT12sUniq(ms.second, acc)
         }
         else -> {
@@ -58,7 +58,7 @@ fun xaeT12sSubsetP(a: Any?, b: Any?): Boolean {
         !pairp(a) -> {
             return true
         }
-        xaeT12MemP(a.first, b) != null -> {
+        (xaeT12MemP(a.first, b)) != null -> {
             return xaeT12sSubsetP(a.second, b)
         }
         else -> {
@@ -812,7 +812,7 @@ fun xaeT12sFromlistKind(hn: String): Any? {
     val n = hn.length
     if (n > 10L &&
         sub(hn, n - 10L, n) == "-from-list" &&
-        xaeTypedVecHeadP(sub(hn, 0L, n - 10L)) != null) {
+        (xaeTypedVecHeadP(sub(hn, 0L, n - 10L))) != null) {
         return sub(hn, 0L, n - 10L)
     } else {
         return null
@@ -822,7 +822,7 @@ fun xaeT12sFromlistKind(hn: String): Any? {
 // Packed kind constructed by a 2-argument `<kind>-make`, or nil.
 fun xaeT12sMakeKind(hn: String): Any? {
     val n = hn.length
-    if (n > 5L && sub(hn, n - 5L, n) == "-make" && xaeTypedVecHeadP(sub(hn, 0L, n - 5L)) != null) {
+    if (n > 5L && sub(hn, n - 5L, n) == "-make" && (xaeTypedVecHeadP(sub(hn, 0L, n - 5L))) != null) {
         return sub(hn, 0L, n - 5L)
     } else {
         return null
@@ -1202,7 +1202,7 @@ fun xaeT12sNarrowEq(c: Any?, pol: Boolean, env: Any?): Any? {
                     }
                 }
                 (tg == "syms" && pol) -> {
-                    if (xaeT12MemP(nm, ty[1]) != null) {
+                    if ((xaeT12MemP(nm, ty[1])) != null) {
                         return (env + (k to listOf("syms", listOf(nm))))
                     } else {
                         return xaeT12sDead(env)

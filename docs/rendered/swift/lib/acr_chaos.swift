@@ -980,10 +980,10 @@ enum AcrChaos {
         let p = st.partitioned
         let dl = st.delayed
         let dd = st.droppedDead
-        if parts[linkKey(a, b), default: nil] != nil {
+        if (parts[linkKey(a, b), default: nil]) != nil {
             return ChaosProxyStats(delivered: d, dropped: dr, partitioned: p + 1, delayed: dl, droppedDead: dd)
         } else if !(nodes.index(forKey: b) != nil) {
-            if dead[b, default: nil] != nil {
+            if (dead[b, default: nil]) != nil {
                 return ChaosProxyStats(delivered: d, dropped: dr, partitioned: p, delayed: dl, droppedDead: dd + 1)
             } else {
                 return ChaosProxyStats(delivered: d, dropped: dr + 1, partitioned: p, delayed: dl, droppedDead: dd)
@@ -1142,7 +1142,7 @@ enum AcrChaos {
                 let a = ({ if case ChaosProxyMsg.proxysend(let _e, _, _) = __match { return _e }; fatalError("match") }())
                 let b = ({ if case ChaosProxyMsg.proxysend(_, let _e, _) = __match { return _e }; fatalError("match") }())
                 let payload = ({ if case ChaosProxyMsg.proxysend(_, _, let _e) = __match { return _e }; fatalError("match") }())
-                if parts[linkKey(a, b), default: nil] != nil {
+                if (parts[linkKey(a, b), default: nil]) != nil {
                     return proxyLoop(
                         rng,
                         cfg,

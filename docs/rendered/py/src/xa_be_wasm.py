@@ -2067,9 +2067,10 @@ def xa_be_wasm_buf_append(buf, cap, len_addr, lsrc, ln, lt, nul_term_p, acc):
     else:
         return xa_obj_wasm_mem(54, 2, 0, base)
 
-# Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
+# Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated)
+# and mark `g_inited = 3` when initialized so pure-leaf fast paths detect dirty `lasterr` without a linear-memory load.
 def xa_be_wasm_lasterr_append(lsrc, ln, lt, mc, acc):
-    return xa_be_wasm_buf_append(xa_be_wasm_lasterr(mc), 4095, (xa_be_wasm_scratch(mc) + 24), lsrc, ln, lt, True, acc)
+    return xa_be_wasm_asm(xa_be_wasm_buf_append(xa_be_wasm_lasterr(mc), 4095, (xa_be_wasm_scratch(mc) + 24), lsrc, ln, lt, True, acc), gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), i32(3), gset(xa_be_wasm_g_inited()), end())
 
 # Load the table index only after checking the untagged closure address.
 def xa_be_wasm_load_clo_index(clo, fx, mc, acc):
@@ -2862,7 +2863,7 @@ def xa_be_wasm_init_quotes(quos, fx, mc, acc):
 # recorded in mc, program init).
 def xa_be_wasm_gen_rt_init(mc):
     tc = xa_be_wasm_tc_base()
-    a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64((12288 if al_truthy(mc.get("mcu-nogc")) else 266240)), mem(55, 3, 0), xa_be_wasm_init_sync_memlim(mc), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_init_ffi_arena(mc), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_init_call_prog(mc), xa_be_wasm_init_gc_stress(mc), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_catch(mc))
+    a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(78), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64((12288 if al_truthy(mc.get("mcu-nogc")) else 266240)), mem(55, 3, 0), xa_be_wasm_init_sync_memlim(mc), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_init_ffi_arena(mc), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_init_call_prog(mc), xa_be_wasm_init_gc_stress(mc), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_catch(mc))
     return ["__wasm_rt_init", None, None, None, a]
 
 # Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init.
@@ -3032,7 +3033,7 @@ def xa_be_wasm_gen_export(d, mc):
                     else xa_be_wasm_conv(xa_be_wasm_info_rvt(info), 126, xa_be_wasm_call_legacy(info, a))
                 )
         )(xa_obj_wasm_call(nth(0, info), xa_be_wasm_push_slots(0, np, fx, None)))
-        body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc))
+        body = xa_be_wasm_asm(None, call_fn("__wasm_rt_init", mc), i32((xa_be_wasm_scratch(mc) + 24)), i32(0), mem(54, 2, 0), i32(xa_be_wasm_lasterr(mc)), i32(0), mem(58, 0, 0), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_pro(fx, mc), xa_be_wasm_exp_params(ps, 0, fx, mc), xa_be_wasm_acc_append(call), xa_be_wasm_ffi_out(ret, mc))
         a0 = xa_be_wasm_helper_guard(sv, bt, body, xa_be_wasm_ffi_err_val(ret, xa_ffi_exp_on_error(d), None), mc)
         return [
             csym,
@@ -3654,7 +3655,8 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
         if al_truthy(shake_p)
         else lmod
     )
-    lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(lmod1, data_map), cmod, td)
+    wl_pr = xa_be_wasm_prep_leaf_mod(lmod1, exps, td)
+    lmod2 = xa_be_wasm_spec_f64_mod(xa_be_wasm_spec_print_mod(head(wl_pr), data_map), cmod, td)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod)
     bclo_flbls0 = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)
@@ -3730,8 +3732,11 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
                                                                                                                                                 lambda __th_18:
                                                                                                                                                     (
                                                                                                                                                         lambda __th_19:
-                                                                                                                                                            xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_19)
-                                                                                                                                                    )(xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_18))
+                                                                                                                                                            (
+                                                                                                                                                                lambda __th_20:
+                                                                                                                                                                    xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_20)
+                                                                                                                                                            )(xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_19))
+                                                                                                                                                    )(xa_be_wasm_mput("wleaf-map", tail(wl_pr), __th_18))
                                                                                                                                             )(xa_be_wasm_mput("mcu-nogc", mcu_ok, __th_17))
                                                                                                                                     )(xa_be_wasm_mput("wo", nth(8, td), __th_16))
                                                                                                                             )(xa_be_wasm_mput("flm-any", fn_lbl_map, __th_15))
@@ -3811,7 +3816,7 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     )
     mc3 = tail(gi)
     rti = xa_be_wasm_gen_rt_init(mc3)
-    exp_recs = xa_be_wasm_gen_exports(exps, mc3, None)
+    exp_recs = xa_be_wasm_gen_exports(exps, xa_be_wasm_mput("wleaf-recs", xa_be_wasm_index_wleaf_recs(head(cu), {}), mc3), None)
     gens = (
         exp_recs
         if al_truthy(lib_p)

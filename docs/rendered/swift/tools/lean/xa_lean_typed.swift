@@ -7,10 +7,10 @@ func xalVtAddCmpBounds(_ hd: Any?, _ a: Any?, _ b: Any?, _ isFx: Any?, _ vt: Any
     let bl = xalVecLenExprSym(b, vt)
     let ba = xalExprIbound(a, vt)
     let bb = xalExprIbound(b, vt)
-    let blo = (xalSafeBoundForCmp(bb.0, isFx) != nil ? bb.0 : nil)
-    let bhi = (xalSafeBoundForCmp(bb.1, isFx) != nil ? bb.1 : nil)
-    let alo = (xalSafeBoundForCmp(ba.0, isFx) != nil ? ba.0 : nil)
-    let ahi = (xalSafeBoundForCmp(ba.1, isFx) != nil ? ba.1 : nil)
+    let blo = ((xalSafeBoundForCmp(bb.0, isFx)) != nil ? bb.0 : nil)
+    let bhi = ((xalSafeBoundForCmp(bb.1, isFx)) != nil ? bb.1 : nil)
+    let alo = ((xalSafeBoundForCmp(ba.0, isFx)) != nil ? ba.0 : nil)
+    let ahi = ((xalSafeBoundForCmp(ba.1, isFx)) != nil ? ba.1 : nil)
     if (hd == ">=" || hd == "fx>=") {
         let vt1 = ((symbolp(a) && blo != nil) ? xalVtRefineIbound(vt, a, blo, nil) : vt)
         let vt2 = ((symbolp(b) && ahi != nil) ? xalVtRefineIbound(vt1, b, nil, ahi) : vt1)
@@ -68,7 +68,7 @@ func xalVtIsFix61CallP(_ vt: [Any: Any], _ hd: Any) -> Bool {
 func xalFix61ExprListP(_ args: Any?, _ vt: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xalFix61ExprP(args.0, vt) != nil {
+    } else if (xalFix61ExprP(args.0, vt)) != nil {
         return xalFix61ExprListP(args.1, vt)
     } else {
         return nil
@@ -87,7 +87,7 @@ func xalFix61ExprP(_ expr: Any?, _ vt: Any?) -> Any? {
         if xalFxBinIntFn(hd) != nil {
             return xalFix61ExprListP(args, vt)
         } else if (hd == "if" && xalProperListLen(args) == 3) {
-            return (xalFix61ExprP(nth(1, args), vt) != nil && xalFix61ExprP(nth(2, args), vt) != nil)
+            return ((xalFix61ExprP(nth(1, args), vt)) != nil && (xalFix61ExprP(nth(2, args), vt)) != nil)
         } else if xalVtIsFix61CallP(vt, hd) {
             return true
         } else {
@@ -146,9 +146,9 @@ func xalVtAddNzFromPred(_ pred: Any?, _ vt: Any?) -> Any? {
                     let a = nth(0, iargs)
                     let b = nth(1, iargs)
                     let isFx = ihd == "fx="
-                    if (symbolp(a) && xalZeroLitP(b, isFx) != nil) {
+                    if (symbolp(a) && (xalZeroLitP(b, isFx)) != nil) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalZeroLitP(a, isFx) != nil) {
+                    } else if (symbolp(b) && (xalZeroLitP(a, isFx)) != nil) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
@@ -179,41 +179,41 @@ func xalVtAddNzFromPred(_ pred: Any?, _ vt: Any?) -> Any? {
             let isFx = xalFxCmpOpP(hd)
             let vt1 = ({
                 if (hd == ">" || hd == "fx>") {
-                    if (symbolp(a) && xalSafeConstForCmp(b, isFx) != nil && b >= 0) {
+                    if (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != nil && b >= 0) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalSafeConstForCmp(a, isFx) != nil && a <= 0) {
+                    } else if (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != nil && a <= 0) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
                     }
                 } else if (hd == "<" || hd == "fx<") {
-                    if (symbolp(a) && xalSafeConstForCmp(b, isFx) != nil && b <= 0) {
+                    if (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != nil && b <= 0) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalSafeConstForCmp(a, isFx) != nil && a >= 0) {
+                    } else if (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != nil && a >= 0) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
                     }
                 } else if (hd == ">=" || hd == "fx>=") {
-                    if (symbolp(a) && xalSafeConstForCmp(b, isFx) != nil && b >= 1) {
+                    if (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != nil && b >= 1) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalSafeConstForCmp(a, isFx) != nil && a <= -1) {
+                    } else if (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != nil && a <= -1) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
                     }
                 } else if (hd == "<=" || hd == "fx<=") {
-                    if (symbolp(a) && xalSafeConstForCmp(b, isFx) != nil && b <= -1) {
+                    if (symbolp(a) && (xalSafeConstForCmp(b, isFx)) != nil && b <= -1) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalSafeConstForCmp(a, isFx) != nil && a >= 1) {
+                    } else if (symbolp(b) && (xalSafeConstForCmp(a, isFx)) != nil && a >= 1) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
                     }
                 } else if (hd == "=" || hd == "fx=") {
-                    if (symbolp(a) && xalNonzeroLitP(b, isFx) != nil) {
+                    if (symbolp(a) && (xalNonzeroLitP(b, isFx)) != nil) {
                         return xalVtMarkNz(vt, a, isFx)
-                    } else if (symbolp(b) && xalNonzeroLitP(a, isFx) != nil) {
+                    } else if (symbolp(b) && (xalNonzeroLitP(a, isFx)) != nil) {
                         return xalVtMarkNz(vt, b, isFx)
                     } else {
                         return vt
@@ -252,7 +252,7 @@ func xalVecLenArgSafeP(_ nexpr: Any?, _ maxcap: Any?, _ vt: Any?) -> Any? {
 
 /// Proves a packed lane is either a fixnum or an integer within the full signed 64-bit range.
 func xalI64ValSafeP(_ vexpr: Any?, _ vt: Any?) -> Any? {
-    return (xalFix61ExprP(vexpr, vt) != nil ||
+    return ((xalFix61ExprP(vexpr, vt)) != nil ||
         ({
             let b = xalExprIbound(vexpr, vt)
             return (b.0 != nil && b.0 >= xalI64MinVal() && b.1 != nil && b.1 <= xalI64MaxVal())
@@ -275,7 +275,7 @@ func xalU8ValSafeP(_ vexpr: Any?, _ vt: Any?) -> Any? {
 func xalF32ArgsSafeP(_ args: Any?, _ vt: Any?) -> Any? {
     if args == nil {
         return true
-    } else if xalF32ValSafeP(args.0, vt) != nil {
+    } else if (xalF32ValSafeP(args.0, vt)) != nil {
         return xalF32ArgsSafeP(args.1, vt)
     } else {
         return nil
@@ -289,8 +289,8 @@ func xalF32ValSafeP(_ vexpr: Any?, _ vt: Any?) -> Any? {
     } else if symbolp(vexpr) {
         let k = vt[vexpr]
         return (k == "float" ||
-            (k == "int" && !(xalVtIsExactIntP(vt, vexpr) != nil)) ||
-            xalVtIsFixP(vt, vexpr) != nil ||
+            (k == "int" && !((xalVtIsExactIntP(vt, vexpr)) != nil)) ||
+            (xalVtIsFixP(vt, vexpr)) != nil ||
             ((xalVtGetIbound(vt, vexpr)).0) != nil ||
             ((xalVtGetIbound(vt, vexpr)).1) != nil)
     } else if (pairp(vexpr) && xalProperListP(vexpr) != nil && symbolp(vexpr.0)) {
@@ -300,12 +300,12 @@ func xalF32ValSafeP(_ vexpr: Any?, _ vt: Any?) -> Any? {
         if (hd == "+" || hd == "*") {
             return xalF32ArgsSafeP(args, vt)
         } else if hd == "-" {
-            return (alen >= 1 && xalF32ArgsSafeP(args, vt) != nil)
+            return (alen >= 1 && (xalF32ArgsSafeP(args, vt)) != nil)
         } else if (hd == "/" || hd == "mod") {
             return (alen == 2 &&
-                xalF32ValSafeP(nth(0, args), vt) != nil &&
-                xalF32ValSafeP(nth(1, args), vt) != nil &&
-                xalDivDivisorSafeP(nth(1, args), vt, nil) != nil)
+                (xalF32ValSafeP(nth(0, args), vt)) != nil &&
+                (xalF32ValSafeP(nth(1, args), vt)) != nil &&
+                (xalDivDivisorSafeP(nth(1, args), vt, nil)) != nil)
         } else if (hd == "f32-vec-ref" ||
             hd == "i32-vec-ref" ||
             hd == "u8-vec-ref" ||
@@ -364,7 +364,7 @@ func xalVecFromListSafeP(_ kind: Any?, _ lexpr: Any?, _ maxcap: Any?, _ vt: Any?
         elems(xalLiteralListElems(lexpr))(),
         ({
             let k = xalProperListLen(elems)
-            return (k >= 0 && k <= maxcap && xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, "quote")) != nil)
+            return (k >= 0 && k <= maxcap && (xalVecElemsSafeP(kind, elems, vt, xalnTagP(lexpr, "quote"))) != nil)
         }())
     )
 }
@@ -380,7 +380,7 @@ private func xalVtLtVlenViaEqP(_ vt: Any?, _ isym: Any?, _ vexpr: Any?) -> Any? 
 func xalT12LtVlenPeerP(_ pairs: Any?, _ vt: Any?, _ isym: Any?, _ vexpr: Any?) -> Any? {
     if pairs == nil {
         return nil
-    } else if (pairs.0.0 == isym && xalVecSameLenP(pairs.0.1, vexpr, vt) != nil) {
+    } else if (pairs.0.0 == isym && (xalVecSameLenP(pairs.0.1, vexpr, vt)) != nil) {
         return true
     } else {
         return xalT12LtVlenPeerP(pairs.1, vt, isym, vexpr)
@@ -399,9 +399,9 @@ func xalVecIdxSafeP(_ vexpr: Any?, _ iexpr: Any?, _ vt: Any?) -> Any? {
         let lsym = xalVecExprLenSym(vexpr, vt)
         return (ib.0 != nil &&
             ib.0 >= 0 &&
-            ((vsym != nil && xalVtIsLtVlenP(vt, iexpr, vsym) != nil) ||
-                (lsym != nil && xalVtIsLtVlenP(vt, iexpr, lsym) != nil) ||
-                (vsym != nil && xalVtLtVlenViaEqP(vt, iexpr, vsym) != nil)))
+            ((vsym != nil && (xalVtIsLtVlenP(vt, iexpr, vsym)) != nil) ||
+                (lsym != nil && (xalVtIsLtVlenP(vt, iexpr, lsym)) != nil) ||
+                (vsym != nil && (xalVtLtVlenViaEqP(vt, iexpr, vsym)) != nil)))
     } else {
         return nil
     }
@@ -424,8 +424,8 @@ func xalVecStartSafeP(_ vexpr: Any?, _ sexpr: Any?, _ vt: Any?) -> Any? {
         let lsym = xalVecExprLenSym(vexpr, vt)
         return (sb.0 != nil &&
             sb.0 >= 0 &&
-            ((vsym != nil && xalVtIsLeVlenP(vt, sexpr, vsym) != nil) ||
-                (lsym != nil && xalVtIsLeVlenP(vt, sexpr, lsym) != nil)))
+            ((vsym != nil && (xalVtIsLeVlenP(vt, sexpr, vsym)) != nil) ||
+                (lsym != nil && (xalVtIsLeVlenP(vt, sexpr, lsym)) != nil)))
     } else {
         return nil
     }
@@ -461,50 +461,50 @@ func xalVecSafeOpP(_ hd: Any?) -> Any? {
 func xalVecSafeP(_ op: Any?, _ args: Any?, _ vt: Any?) -> Any? {
     let alen = xalProperListLen(args)
     if (op == "i64-vec-make" && alen == 2) {
-        return (xalVecLenArgSafeP(nth(0, args), xalI64vecMaxLen(), vt) != nil &&
-            xalI64ValSafeP(nth(1, args), vt) != nil)
+        return ((xalVecLenArgSafeP(nth(0, args), xalI64vecMaxLen(), vt)) != nil &&
+            (xalI64ValSafeP(nth(1, args), vt)) != nil)
     } else if (op == "i64-vec-from-list" && alen == 1) {
         return xalVecFromListSafeP("i64", nth(0, args), xalI64vecMaxLen(), vt)
     } else if (op == "i64-vec-ref" && alen == 2) {
         return xalVecIdxSafeP(nth(0, args), nth(1, args), vt)
     } else if (op == "i64-vec-set" && alen == 3) {
-        return (xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil &&
-            xalI64ValSafeP(nth(2, args), vt) != nil)
+        return ((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil &&
+            (xalI64ValSafeP(nth(2, args), vt)) != nil)
     } else if (op == "i32-vec-make" && alen == 2) {
-        return (xalVecLenArgSafeP(nth(0, args), xalI32vecMaxLen(), vt) != nil &&
-            xalI32ValSafeP(nth(1, args), vt) != nil)
+        return ((xalVecLenArgSafeP(nth(0, args), xalI32vecMaxLen(), vt)) != nil &&
+            (xalI32ValSafeP(nth(1, args), vt)) != nil)
     } else if (op == "i32-vec-from-list" && alen == 1) {
         return xalVecFromListSafeP("i32", nth(0, args), xalI32vecMaxLen(), vt)
     } else if (op == "i32-vec-ref" && alen == 2) {
         return xalVecIdxSafeP(nth(0, args), nth(1, args), vt)
     } else if (op == "i32-vec-set" && alen == 3) {
-        return (xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil &&
-            xalI32ValSafeP(nth(2, args), vt) != nil)
+        return ((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil &&
+            (xalI32ValSafeP(nth(2, args), vt)) != nil)
     } else if ((op == "i32-vec-add" || op == "i32-vec-dot") && alen == 2) {
         return xalVecSameLenP(nth(0, args), nth(1, args), vt)
     } else if (op == "u8-vec-make" && alen == 2) {
-        return (xalVecLenArgSafeP(nth(0, args), xalU8vecMaxLen(), vt) != nil &&
-            xalU8ValSafeP(nth(1, args), vt) != nil)
+        return ((xalVecLenArgSafeP(nth(0, args), xalU8vecMaxLen(), vt)) != nil &&
+            (xalU8ValSafeP(nth(1, args), vt)) != nil)
     } else if (op == "u8-vec-from-list" && alen == 1) {
         return xalVecFromListSafeP("u8", nth(0, args), xalU8vecMaxLen(), vt)
     } else if (op == "u8-vec-ref" && alen == 2) {
         return xalVecIdxSafeP(nth(0, args), nth(1, args), vt)
     } else if (op == "u8-vec-set" && alen == 3) {
-        return (xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil &&
-            xalU8ValSafeP(nth(2, args), vt) != nil)
+        return ((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil &&
+            (xalU8ValSafeP(nth(2, args), vt)) != nil)
     } else if (op == "u8-vec-find" && alen == 3) {
-        return (xalU8ValSafeP(nth(1, args), vt) != nil &&
-            xalVecStartSafeP(nth(0, args), nth(2, args), vt) != nil)
+        return ((xalU8ValSafeP(nth(1, args), vt)) != nil &&
+            (xalVecStartSafeP(nth(0, args), nth(2, args), vt)) != nil)
     } else if (op == "f32-vec-make" && alen == 2) {
-        return (xalVecLenArgSafeP(nth(0, args), xalF32vecMaxLen(), vt) != nil &&
-            xalF32ValSafeP(nth(1, args), vt) != nil)
+        return ((xalVecLenArgSafeP(nth(0, args), xalF32vecMaxLen(), vt)) != nil &&
+            (xalF32ValSafeP(nth(1, args), vt)) != nil)
     } else if (op == "f32-vec-from-list" && alen == 1) {
         return xalVecFromListSafeP("f32", nth(0, args), xalF32vecMaxLen(), vt)
     } else if (op == "f32-vec-ref" && alen == 2) {
         return xalVecIdxSafeP(nth(0, args), nth(1, args), vt)
     } else if (op == "f32-vec-set" && alen == 3) {
-        return (xalVecIdxSafeP(nth(0, args), nth(1, args), vt) != nil &&
-            xalF32ValSafeP(nth(2, args), vt) != nil)
+        return ((xalVecIdxSafeP(nth(0, args), nth(1, args), vt)) != nil &&
+            (xalF32ValSafeP(nth(2, args), vt)) != nil)
     } else if ((op == "f32-vec-add" || op == "f32-vec-dot") && alen == 2) {
         return xalVecSameLenP(nth(0, args), nth(1, args), vt)
     } else if (op == "f32-vec-scale" && alen == 2) {
@@ -583,7 +583,7 @@ func xalUnifyTypeTerm(_ ft: Any?, _ argK: Any?, _ tps: Any?, _ tpEnv: Any?, _ sm
         let rk = xalT14RefKind(ft, tpEnv, smap, dmap)
         if rk == nil {
             return xalUnifyTypeTerm(cadr(ft), argK, tps, tpEnv, smap, dmap)
-        } else if xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true) != nil {
+        } else if (xalKindBoundaryOkP(argK, xalT14ValueKind(rk), true)) != nil {
             return (true, tpEnv)
         } else {
             return (nil, nil)
@@ -604,13 +604,13 @@ func xalUnifyTypeTerm(_ ft: Any?, _ argK: Any?, _ tps: Any?, _ tpEnv: Any?, _ sm
         if (hs == "list" && xalProperListLen(fargs) == 1 && xalListKindP(argK) != nil) {
             return xalUnifyTypeTerm(fargs.0, cadr(argK), tps, tpEnv, smap, dmap)
         } else if (pairp(argK) &&
-            (xalnTagP(argK, "data") != nil || xalnTagP(argK, "struct") != nil) &&
-            xalnTagP(ft, cadr(argK)) != nil) {
+            ((xalnTagP(argK, "data")) != nil || (xalnTagP(argK, "struct")) != nil) &&
+            (xalnTagP(ft, cadr(argK))) != nil) {
             let nm = cadr(argK)
             let allPs = ({
-                if (xalnTagP(argK, "data") != nil && dmap != nil && (dmap.index(forKey: nm) != nil)) {
+                if ((xalnTagP(argK, "data")) != nil && dmap != nil && (dmap.index(forKey: nm) != nil)) {
                     return xalDarecAllParams(dmap[nm])
-                } else if (xalnTagP(argK, "struct") != nil && smap != nil && (smap.index(forKey: nm) != nil)) {
+                } else if ((xalnTagP(argK, "struct")) != nil && smap != nil && (smap.index(forKey: nm) != nil)) {
                     return xalSrecAllParams(smap[nm])
                 } else {
                     return nil
@@ -656,7 +656,7 @@ func xalTypedInferCtorArgs(_ args: Any?, _ ftypes: Any?, _ tps: Any?, _ tpEnv: A
     } else {
         let ft = ftypes.0
         let ref = (xalT14RefTypeP(ft) != nil ? xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) : nil)
-        let ek = ((symbolp(ft) && member(ft, tps) != nil && (tpEnv.index(forKey: ft) != nil)) ? tpEnv[ft] : nil)
+        let ek = ((symbolp(ft) && (member(ft, tps)) != nil && (tpEnv.index(forKey: ft) != nil)) ? tpEnv[ft] : nil)
         let ar = xalTypedExpr(args.0, vt, tsigs, tenv, nil, ek)
         if ar == nil {
             return (nil, nil)
@@ -688,7 +688,7 @@ func xalContractInferCtorArgs(_ args: Any?, _ ftypes: Any?, _ tps: Any?, _ tpEnv
     } else {
         let ft = ftypes.0
         let ref = (xalT14RefTypeP(ft) != nil ? xalT14RefKind(ft, tpEnv, xalTenvSmap(tenv), xalTenvDmap(tenv)) : nil)
-        let ek = ((symbolp(ft) && member(ft, tps) != nil && (tpEnv.index(forKey: ft) != nil)) ? tpEnv[ft] : nil)
+        let ek = ((symbolp(ft) && (member(ft, tps)) != nil && (tpEnv.index(forKey: ft) != nil)) ? tpEnv[ft] : nil)
         let ar = xalContractTerm(args.0, vt, tsigs, tenv, ek)
         if ar == nil {
             return (nil, nil)
@@ -727,7 +727,7 @@ func xalTaintKind(_ k: Any?) -> Any? {
 
 /// True for an unvalidated (utd . K) kind.
 func xalUtdP(_ k: Any?) -> Any? {
-    return (pairp(k) && xalnTagP(k, "utd") != nil)
+    return (pairp(k) && (xalnTagP(k, "utd")) != nil)
 }
 
 /// Strip a top-level unvalidated wrapper.
@@ -762,8 +762,8 @@ func xalKindBoundaryOkP(_ actual: Any?, _ expected: Any?, _ allowTbool: Any?) ->
     return (actual == expected ||
         (xalUtdP(actual) != nil && actual.1 == expected && !(expected == "bool")) ||
         (allowTbool != nil && actual == "tbool" && expected == "bool") ||
-        xalT12SymsetFlowOkP(xalStripUtd(actual), expected) != nil ||
-        xalT18KindFlowOkP(xalStripUtd(actual), expected) != nil)
+        (xalT12SymsetFlowOkP(xalStripUtd(actual), expected)) != nil ||
+        (xalT18KindFlowOkP(xalStripUtd(actual), expected)) != nil)
 }
 
 /// Join of two branch kinds at a control-flow merge: equal kinds, K with (utd . K) -> (utd . K), the union of two
@@ -777,7 +777,7 @@ func xalKindJoin(_ a: Any?, _ b: Any?) -> Any? {
         return b
     } else if (xalT12SymsetKindP(a) != nil && xalT12SymsetKindP(b) != nil) {
         return xalT12SymsetJoin(a, b)
-    } else if xalT18KindFlowOkP(a, b) != nil {
+    } else if (xalT18KindFlowOkP(a, b)) != nil {
         return a
     } else {
         return nil
@@ -837,7 +837,7 @@ func xalIntKindsLoop(_ ks: Any?) -> Any? {
 
 /// Checks whether a typed expression result carries either a trusted `'bool` or truthiness-only `'tbool` kind.
 func xalBoolishP(_ r: Any?) -> Any? {
-    return (r != nil && (xalnTagP(r, "bool") != nil || xalnTagP(r, "tbool") != nil))
+    return (r != nil && ((xalnTagP(r, "bool")) != nil || (xalnTagP(r, "tbool")) != nil))
 }
 
 /// Lists operators and typed user functions guaranteed to return canonical runtime booleans (`t`/`nil`).
@@ -886,7 +886,7 @@ func xalTaintResult(_ expr: Any?, _ tsigs: Any?, _ r: Any?) -> Any? {
         r.0 == "bool" &&
         pairp(expr) &&
         symbolp(expr.0) &&
-        !(xalRealBoolHeadP(expr.0, tsigs) != nil)) {
+        !((xalRealBoolHeadP(expr.0, tsigs)) != nil)) {
         return ("tbool", r.1)
     } else {
         return r
@@ -1074,7 +1074,7 @@ func xalTypedCallArgs(_ args: Any?, _ paramKinds: Any?, _ vt: Any?, _ tsigs: Any
         let storage = paramKinds.0
         let base = xalT14ValueKind(storage)
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, base)
-        if (r == nil || !(xalKindBoundaryOkP(r.0, base, true) != nil)) {
+        if (r == nil || !((xalKindBoundaryOkP(r.0, base, true)) != nil)) {
             return (nil, nil)
         } else {
             return xalTypedCallArgs(args.1, paramKinds.1, vt, tsigs, tenv, (xalT14Pack(storage, r.1), acc))
@@ -1240,7 +1240,7 @@ private func xalExprExactVecLen(_ expr: Any?, _ vt: Any?, _ tsigs: Any?) -> Any?
             let sig = tsigs[hd]
             let rvl = sig[3]
             let pvlens = sig[2]
-            if (rvl != nil && xalCallVlensOkP(args, pvlens, vt, tsigs) != nil) {
+            if (rvl != nil && (xalCallVlensOkP(args, pvlens, vt, tsigs)) != nil) {
                 return rvl
             } else {
                 return nil
@@ -1249,7 +1249,7 @@ private func xalExprExactVecLen(_ expr: Any?, _ vt: Any?, _ tsigs: Any?) -> Any?
             let ent = (xalVtGetMapK(vt, 14))[hd]
             let rvl = ent.0
             let pvlens = ent.1
-            if (rvl != nil && xalCallVlensOkP(args, pvlens, vt, tsigs) != nil) {
+            if (rvl != nil && (xalCallVlensOkP(args, pvlens, vt, tsigs)) != nil) {
                 return rvl
             } else {
                 return nil
@@ -1312,7 +1312,7 @@ func xalTypedLetBindsIn(_ binds: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, 
                 } else {
                     let vt1 = xalVtPutVar(vtCur, vsym, r.0)
                     let vt1x = ((hasTy != nil && xalIntExactTypeP(vty) != nil) ? xalVtMarkExactInt(vt1, vsym) : vt1)
-                    let vt2a = ((xalnTagP(r, "int") != nil && xalFix61ExprP(cadr(b), evVt) != nil) ? xalVtMarkFix(vt1x, vsym) : vt1x)
+                    let vt2a = (((xalnTagP(r, "int")) != nil && (xalFix61ExprP(cadr(b), evVt)) != nil) ? xalVtMarkFix(vt1x, vsym) : vt1x)
                     let vt2b = xalVtBindI64vecInfoIn(vt2a, vsym, cadr(b), evVt, boundSet)
                     let vt2 = (rhsVl == nil ? vt2b : xalVtMarkVlenExact(vt2b, vsym, rhsVl))
                     return xalTypedLetBindsIn(
@@ -1437,12 +1437,12 @@ func xalTypedCond(_ clauses: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ ex
 func xalTypedCaseOneKey(_ k: Any?, _ svar: Any?, _ sk: Any?) -> Any? {
     if (xalT12SymishP(sk) != nil && xalT12SymOkP(k) != nil) {
         return "(" + svar + " = (AVal.sym " + xalLeanStr(String(k)) + "))"
-    } else if (sk == "int" && numberp(k) && xalSafeConstForCmp(k, nil) != nil) {
-        return "(" + svar + " = " + (k < 0 ? "(" + String(k) + " : Int)" : "(" + String(k) + " : Int)") + ")"
+    } else if (sk == "int" && numberp(k) && (xalSafeConstForCmp(k, nil)) != nil) {
+        return "(" + svar + " = " + ((k < 0 ? "(" + String(k) + " : Int)" : "(" + String(k) + " : Int)")) + ")"
     } else if (sk == "str" && stringp(k)) {
         return "(" + svar + " = " + xalLeanBytes(k) + ")"
     } else if (sk == "bool" && (k == nil || k == true)) {
-        return "(" + svar + " = " + (k == nil ? "false" : "true") + ")"
+        return "(" + svar + " = " + ((k == nil ? "false" : "true")) + ")"
     } else {
         return nil
     }
@@ -1518,7 +1518,7 @@ func xalTypedCaseClauses(_ clauses: Any?, _ svar: Any?, _ sref: Any?, _ sk: Any?
 
 /// Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
 func xalTypedCase(_ scrut: Any?, _ clauses: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ expectedK: Any?) -> Any? {
-    if (clauses == nil || !(xalValidCaseClausesP(clauses, nil) != nil)) {
+    if (clauses == nil || !((xalValidCaseClausesP(clauses, nil)) != nil)) {
         return nil
     } else {
         let rs = xalTypedExpr(scrut, vt, tsigs, tenv, nil, nil)
@@ -1550,7 +1550,7 @@ func xalTypedCase(_ scrut: Any?, _ clauses: Any?, _ vt: Any?, _ tsigs: Any?, _ t
 func xalPatListIrrefutableP(_ pats: Any?, _ tenv: Any?) -> Any? {
     if pats == nil {
         return true
-    } else if xalPatIrrefutableP(pats.0, tenv) != nil {
+    } else if (xalPatIrrefutableP(pats.0, tenv)) != nil {
         return xalPatListIrrefutableP(pats.1, tenv)
     } else {
         return nil
@@ -1605,7 +1605,7 @@ func xalPatTopCtorCovered(_ pat: Any?, _ tenv: Any?) -> Any? {
         symbolp(pat.0) &&
         vmap != nil &&
         (vmap.index(forKey: pat.0) != nil) &&
-        xalPatListIrrefutableP(pat.1, tenv) != nil) {
+        (xalPatListIrrefutableP(pat.1, tenv)) != nil) {
         return vmap[pat.0][1]
     } else {
         return nil
@@ -1635,7 +1635,7 @@ func xalClausesHaveFallbackP(_ clauses: Any?, _ tenv: Any?) -> Any? {
         if (sr[0] != nil && sr[2] == nil) {
             let p = sr[1]
             if (!(fromOr != nil && xalPatOrLitTP(p) != nil) &&
-                (xalPatIrrefutableP(p, tenv) != nil || (p == true && pairp(clauses)))) {
+                ((xalPatIrrefutableP(p, tenv)) != nil || (p == true && pairp(clauses)))) {
                 return true
             } else {
                 return xalClausesHaveFallbackP(clauses.1, tenv)
@@ -1699,7 +1699,7 @@ func xalTypedMatchSubpats(_ pats: Any?, _ ftypes: Any?, _ tpEnv: Any?, _ vt: Any
             ({
                 let pstr = pinfo[0]
                 let vt1 = pinfo[1]
-                let seg = (xalStrContainsP(pstr, " ") != nil ? "(" + pstr + ")" : pstr)
+                let seg = ((xalStrContainsP(pstr, " ")) != nil ? "(" + pstr + ")" : pstr)
                 return xalTypedMatchSubpats(pats.1, ftypes.1, tpEnv, vt1, tenv, (seg, acc))
             }())
         )
@@ -1718,14 +1718,14 @@ func xalLiteralPatP(_ pat: Any?) -> Any? {
         pat == true ||
         numberp(pat) ||
         stringp(pat) ||
-        (pairp(pat) && xalnTagP(pat, "quote") != nil))
+        (pairp(pat) && (xalnTagP(pat, "quote")) != nil))
 }
 
 /// Pattern compiler behind xal-typed-match-pat: `expected-k` drives the structural checks, `bind-k` is the kind a
 /// variable pattern binds (the possibly-unvalidated scrutinee kind).
 func xalTypedMatchPatCore(_ pat: Any?, _ expectedK: Any?, _ bindK: Any?, _ vt: Any?, _ tenv: Any?, _ topP: Any?, _ isLast: Any?) -> Any? {
     if (topP != nil &&
-        (pat == "_" || (pat == true && pairp(expectedK) && xalnTagP(expectedK, "data") != nil))) {
+        (pat == "_" || (pat == true && pairp(expectedK) && (xalnTagP(expectedK, "data")) != nil))) {
         return (true, ["_", vt])
     } else if (xalUtdP(bindK) != nil && xalLiteralPatP(pat) != nil) {
         return (nil, nil)
@@ -1761,7 +1761,7 @@ func xalTypedMatchPatCore(_ pat: Any?, _ expectedK: Any?, _ bindK: Any?, _ vt: A
             (vmap.index(forKey: pat) != nil) &&
             vmap[pat][2] == nil &&
             pairp(expectedK) &&
-            xalnTagP(expectedK, "data") != nil &&
+            (xalnTagP(expectedK, "data")) != nil &&
             cadr(expectedK) == vmap[pat][0]) {
             let vi = vmap[pat]
             return (true, ["." + xalLeanVariantIdent(vi[1]), vt])
@@ -1794,7 +1794,7 @@ func xalTypedMatchPatCore(_ pat: Any?, _ expectedK: Any?, _ bindK: Any?, _ vt: A
             let ftypes = vi[3]
             let tps = vi[4]
             if !(pairp(expectedK) &&
-                xalnTagP(expectedK, "data") != nil &&
+                (xalnTagP(expectedK, "data")) != nil &&
                 cadr(expectedK) == tname &&
                 xalProperListLen(args) == xalProperListLen(fields)) {
                 return (nil, nil)
@@ -1820,7 +1820,7 @@ func xalTypedMatchPatCore(_ pat: Any?, _ expectedK: Any?, _ bindK: Any?, _ vt: A
             let ftypes = srec[2]
             let tps = srec[4]
             if !(pairp(expectedK) &&
-                xalnTagP(expectedK, "struct") != nil &&
+                (xalnTagP(expectedK, "struct")) != nil &&
                 cadr(expectedK) == hd &&
                 xalProperListLen(args) == xalProperListLen(fields)) {
                 return (nil, nil)
@@ -1852,7 +1852,7 @@ func xalPatBoolLit(_ pat: Any?) -> Any? {
         return "bool_true"
     } else if (pairp(pat) &&
         xalProperListP(pat) != nil &&
-        xalnTagP(pat, "quote") != nil &&
+        (xalnTagP(pat, "quote")) != nil &&
         xalProperListLen(pat) == 2) {
         let q = cadr(pat)
         if q == nil {
@@ -1874,9 +1874,9 @@ func xalMatchCovCompleteP(_ sk: Any?, _ seenCtors: Any?, _ covWild: Any?, _ tenv
     } else if sk == "bool" {
         return ((seenCtors.index(forKey: "bool_true") != nil) &&
             (seenCtors.index(forKey: "bool_false") != nil))
-    } else if (pairp(sk) && xalnTagP(sk, "data") != nil) {
+    } else if (pairp(sk) && (xalnTagP(sk, "data")) != nil) {
         let drec = xalTenvDmap(tenv)[cadr(sk)]
-        return (drec != nil && xalAllVariantsCoveredP(drec[1], seenCtors) != nil)
+        return (drec != nil && (xalAllVariantsCoveredP(drec[1], seenCtors)) != nil)
     } else {
         return nil
     }
@@ -1884,9 +1884,9 @@ func xalMatchCovCompleteP(_ sk: Any?, _ seenCtors: Any?, _ covWild: Any?, _ tenv
 
 /// True iff pattern `p` is catch-all-like (including inside `(or ...)` alternatives) for V-05 nested-payload checks.
 func xalPatWildOrP(_ p: Any?, _ tenv: Any?) -> Any? {
-    if xalPatCatchAllLikeP(p, tenv) != nil {
+    if (xalPatCatchAllLikeP(p, tenv)) != nil {
         return true
-    } else if (pairp(p) && xalProperListP(p) != nil && xalnTagP(p, "or") != nil) {
+    } else if (pairp(p) && xalProperListP(p) != nil && (xalnTagP(p, "or")) != nil) {
         return xalPatsAnyWildOrP(p.1, tenv)
     } else {
         return nil
@@ -1897,7 +1897,7 @@ func xalPatWildOrP(_ p: Any?, _ tenv: Any?) -> Any? {
 func xalPatsAnyWildOrP(_ ps: Any?, _ tenv: Any?) -> Any? {
     if !pairp(ps) {
         return nil
-    } else if xalPatWildOrP(ps.0, tenv) != nil {
+    } else if (xalPatWildOrP(ps.0, tenv)) != nil {
         return true
     } else {
         return xalPatsAnyWildOrP(ps.1, tenv)
@@ -1910,7 +1910,7 @@ func xalPatCtorRefutP(_ p: Any?, _ tenv: Any?) -> Any? {
     let smap = xalTenvSmap(tenv)
     if (symbolp(p) && p != nil && vmap != nil && (vmap.index(forKey: p) != nil) && vmap[p][2] == nil) {
         return true
-    } else if (pairp(p) && xalProperListP(p) != nil && xalnTagP(p, "or") != nil) {
+    } else if (pairp(p) && xalProperListP(p) != nil && (xalnTagP(p, "or")) != nil) {
         return xalPatsAnyCtorRefutP(p.1, tenv)
     } else if (pairp(p) &&
         xalProperListP(p) != nil &&
@@ -1927,7 +1927,7 @@ func xalPatCtorRefutP(_ p: Any?, _ tenv: Any?) -> Any? {
 func xalPatsAnyCtorRefutP(_ ps: Any?, _ tenv: Any?) -> Any? {
     if !pairp(ps) {
         return nil
-    } else if xalPatCtorRefutP(ps.0, tenv) != nil {
+    } else if (xalPatCtorRefutP(ps.0, tenv)) != nil {
         return true
     } else {
         return xalPatsAnyCtorRefutP(ps.1, tenv)
@@ -1951,16 +1951,16 @@ func xalPrescanNestedPat(_ pat: Any?, _ tenv: Any?, _ marks: Any?) -> Any? {
 
 /// Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
 func xalPrescanCtorArg(_ k: Any?, _ a: Any?, _ tenv: Any?, _ marks: Any?) -> Any? {
-    if (pairp(a) && xalProperListP(a) != nil && xalnTagP(a, "or") != nil) {
+    if (pairp(a) && xalProperListP(a) != nil && (xalnTagP(a, "or")) != nil) {
         return xalPrescanArgOr(k, a.1, tenv, marks)
-    } else if ((marks.index(forKey: k) != nil) && xalPatWildOrP(a, tenv) != nil) {
+    } else if ((marks.index(forKey: k) != nil) && (xalPatWildOrP(a, tenv)) != nil) {
         return (nil, true)
     } else {
         let r = xalPrescanNestedPat(a, tenv, marks)
         if r.0 == nil {
             return r
         } else {
-            return (true, (xalPatCtorRefutP(a, tenv) != nil ? r.1.merging([k: true]) { _, new in new } : r.1))
+            return (true, ((xalPatCtorRefutP(a, tenv)) != nil ? r.1.merging([k: true]) { _, new in new } : r.1))
         }
     }
 }
@@ -1996,9 +1996,9 @@ func xalPrescanCtorArgs(_ cname: Any?, _ args: Any?, _ idx: Any?, _ tenv: Any?, 
 
 /// Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
 func xalPrescanTopPat(_ pat: Any?, _ tenv: Any?, _ marks: Any?) -> Any? {
-    if (pairp(pat) && xalProperListP(pat) != nil && xalnTagP(pat, "or") != nil) {
+    if (pairp(pat) && xalProperListP(pat) != nil && (xalnTagP(pat, "or")) != nil) {
         return xalPrescanTopOr(pat.1, tenv, marks)
-    } else if (Int64(marks.count) > 0 && xalPatWildOrP(pat, tenv) != nil) {
+    } else if (Int64(marks.count) > 0 && (xalPatWildOrP(pat, tenv)) != nil) {
         return (nil, true)
     } else {
         return xalPrescanNestedPat(pat, tenv, marks)
@@ -2080,9 +2080,9 @@ func xalEtaFlatBinders(_ args: Any?, _ idx: Any?, _ vmap: Any?, _ acc: Any?) -> 
 /// constructor arm `(cons pstr bstr)` (`| .C b0.. => (D.C b0.. : D T1..Tn)`) so Lean 4 typechecks the retyping.
 func xalTypedMatchCtorEta(_ pat: Any?, _ body: Any?, _ origScrut: Any?, _ bk: Any?, _ retK: Any?, _ tenv: Any?) -> Any? {
     if !(pairp(bk) &&
-        xalnTagP(bk, "data") != nil &&
+        (xalnTagP(bk, "data")) != nil &&
         pairp(retK) &&
-        xalnTagP(retK, "data") != nil &&
+        (xalnTagP(retK, "data")) != nil &&
         cadr(bk) == cadr(retK) &&
         !(bk == retK) &&
         pairp(body) &&
@@ -2236,7 +2236,7 @@ func xalFirstAdtInPats(_ pats: Any?, _ vmap: Any?) -> Any? {
 func xalAnyAllIrrefRowP(_ rows: Any?, _ tenv: Any?) -> Any? {
     if rows == nil {
         return nil
-    } else if xalPatListIrrefutableP(rows.0, tenv) != nil {
+    } else if (xalPatListIrrefutableP(rows.0, tenv)) != nil {
         return true
     } else {
         return xalAnyAllIrrefRowP(rows.1, tenv)
@@ -2255,7 +2255,7 @@ func xalSpecRowsCtor(_ vn: Any?, _ nf: Any?, _ rows: Any?, _ tenv: Any?, _ acc: 
             return xalSpecRowsCtor(vn, nf, rows.1, tenv, (rest, acc))
         } else if (pairp(p0) && p0.0 == vn && xalProperListLen(p0.1) == nf) {
             return xalSpecRowsCtor(vn, nf, rows.1, tenv, (xalAppendFast(p0.1, rest), acc))
-        } else if xalPatIrrefutableP(p0, tenv) != nil {
+        } else if (xalPatIrrefutableP(p0, tenv)) != nil {
             return xalSpecRowsCtor(vn, nf, rows.1, tenv, (xalAppendFast(xalRepeatPat(nf, "_", nil), rest), acc))
         } else {
             return xalSpecRowsCtor(vn, nf, rows.1, tenv, acc)
@@ -2269,7 +2269,7 @@ func xalFilterIrrefCol0(_ rows: Any?, _ tenv: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let row = rows.0
-        if xalPatIrrefutableP(row.0, tenv) != nil {
+        if (xalPatIrrefutableP(row.0, tenv)) != nil {
             return xalFilterIrrefCol0(rows.1, tenv, (row.1, acc))
         } else {
             return xalFilterIrrefCol0(rows.1, tenv, acc)
@@ -2286,7 +2286,7 @@ func xalAllVariantsRowsCovP(_ vlist: Any?, _ rows: Any?, _ tenv: Any?, _ depth: 
         let vn = v[0]
         let nf = xalProperListLen(v[1])
         let srows = xalSpecRowsCtor(vn, nf, rows, tenv, nil)
-        if xalSubpatRowsExhaustiveP(srows, tenv, depth + 1) != nil {
+        if (xalSubpatRowsExhaustiveP(srows, tenv, depth + 1)) != nil {
             return xalAllVariantsRowsCovP(vlist.1, rows, tenv, depth)
         } else {
             return nil
@@ -2300,7 +2300,7 @@ func xalSubpatRowsExhaustiveP(_ rows: Any?, _ tenv: Any?, _ depth: Any?) -> Any?
         return nil
     } else if rows.0 == nil {
         return true
-    } else if xalAnyAllIrrefRowP(rows, tenv) != nil {
+    } else if (xalAnyAllIrrefRowP(rows, tenv)) != nil {
         return true
     } else {
         let col0 = xalMapCarPats(rows, nil)
@@ -2329,7 +2329,7 @@ func xalAdtPatsExhaustiveP(_ dname: Any?, _ pats: Any?, _ tenv: Any?) -> Any? {
     return (dname != nil &&
         dmap != nil &&
         (dmap.index(forKey: dname) != nil) &&
-        xalAllVariantsRowsCovP(dmap[dname][1], xalPatsToRows(pats, nil), tenv, 0) != nil)
+        (xalAllVariantsRowsCovP(dmap[dname][1], xalPatsToRows(pats, nil), tenv, 0)) != nil)
 }
 
 /// Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
@@ -2337,7 +2337,7 @@ func xalAdtPatsExhaustiveP(_ dname: Any?, _ pats: Any?, _ tenv: Any?) -> Any? {
 func xalTypedMatchWrapAcc(_ acc: Any?, _ scrutStr: Any?, _ bk: Any?, _ synCtors: Any?, _ synWild: Any?, _ tenv: Any?, _ gexpr: Any?) -> Any? {
     if acc == nil {
         return gexpr
-    } else if xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != nil {
+    } else if (xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != nil {
         return "(match " + scrutStr + " with " + xalJoin(reverse(acc), " ") + ")"
     } else {
         return "(match " + scrutStr + " with " + xalJoin(reverse(("| _ => " + gexpr, acc)), " ") + ")"
@@ -2356,11 +2356,11 @@ func xalTypedMatchGuardAlts(_ alts: Any?, _ fromOr: Any?, _ `guard`: Any?, _ bod
     } else {
         let pat = alts.0
         let isOrTElse = (fromOr != nil && xalPatOrLitTP(pat) != nil)
-        if ((isOrTElse != nil && pairp(bk) && xalnTagP(bk, "data") != nil) ||
+        if ((isOrTElse != nil && pairp(bk) && (xalnTagP(bk, "data")) != nil) ||
             (xalUtdP(sk) != nil &&
                 pairp(bk) &&
-                (xalnTagP(bk, "data") != nil || xalnTagP(bk, "struct") != nil) &&
-                xalPatCatchAllLikeP(pat, tenv) != nil)) {
+                ((xalnTagP(bk, "data")) != nil || (xalnTagP(bk, "struct")) != nil) &&
+                (xalPatCatchAllLikeP(pat, tenv)) != nil)) {
             return (nil, nil)
         } else {
             return xalLetOkOr(
@@ -2421,7 +2421,7 @@ func xalTypedMatchGuardAlts(_ alts: Any?, _ fromOr: Any?, _ `guard`: Any?, _ bod
 /// without a fallback, earlier unguarded constructor arms they miss are re-added so the nested match stays exhaustive.
 func xalTypedMatchRemExpr(_ rem0: Any?, _ bk: Any?, _ seenUng: Any?, _ scrutStr: Any?, _ origScrut: Any?, _ sk: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ rk: Any?) -> Any? {
     let remCls = ({
-        if (pairp(bk) && bk.0 == "data" && !(xalClausesHaveFallbackP(rem0, tenv) != nil)) {
+        if (pairp(bk) && bk.0 == "data" && !((xalClausesHaveFallbackP(rem0, tenv)) != nil)) {
             let rct = xalClausesCollectTopCtors(rem0, tenv, [:])
             return xalAppendFast(xalFilterMissingUnguarded(reverse(seenUng), rct, nil), rem0)
         } else {
@@ -2450,11 +2450,11 @@ func xalTypedMatchRemExpr(_ rem0: Any?, _ bk: Any?, _ seenUng: Any?, _ scrutStr:
 /// Track exhaustiveness and avoid emitting redundant constructors while lowering unguarded arms.
 private func xalTypedMatchUnguardedArm(_ clauses: Any?, _ scrutStr: Any?, _ origScrut: Any?, _ sk: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ retK: Any?, _ acc: Any?, _ seenCtors: Any?, _ seenUng: Any?, _ covWild: Any?, _ synCtors: Any?, _ synWild: Any?, _ ungPats: Any?, _ bk: Any?, _ pat: Any?, _ body: Any?, _ fromOr: Any?, _ isLast: Any?, _ item: Any?) -> Any? {
     let isOrTElse = (fromOr != nil && xalPatOrLitTP(pat) != nil)
-    if ((isOrTElse != nil && pairp(bk) && xalnTagP(bk, "data") != nil) ||
+    if ((isOrTElse != nil && pairp(bk) && (xalnTagP(bk, "data")) != nil) ||
         (xalUtdP(sk) != nil &&
             pairp(bk) &&
-            (xalnTagP(bk, "data") != nil || xalnTagP(bk, "struct") != nil) &&
-            xalPatCatchAllLikeP(pat, tenv) != nil)) {
+            ((xalnTagP(bk, "data")) != nil || (xalnTagP(bk, "struct")) != nil) &&
+            (xalPatCatchAllLikeP(pat, tenv)) != nil)) {
         return (nil, nil)
     } else {
         return xalLetOkOr(
@@ -2495,10 +2495,10 @@ private func xalTypedMatchUnguardedArm(_ clauses: Any?, _ scrutStr: Any?, _ orig
                     let syc2 = (cv == nil ? synCtors : synCtors.merging([cv: true]) { _, new in new })
                     let su2 = (cv == nil ? seenUng : ((cv, item), seenUng))
                     let prevAllSyn = (acc != nil &&
-                        (xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != nil ||
+                        ((xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != nil ||
                             (pairp(bk) &&
-                                xalnTagP(bk, "data") != nil &&
-                                xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != nil)))
+                                (xalnTagP(bk, "data")) != nil &&
+                                (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != nil)))
                     let dupCtor = (cv != nil && (synCtors.index(forKey: cv) != nil))
                     let acc2 = ((prevAllSyn != nil || dupCtor != nil) ? acc : (arm, acc))
                     return xalTypedMatchClausesWith(
@@ -2529,11 +2529,11 @@ private func xalTypedMatchGuardedArm(_ clauses: Any?, _ scrutStr: Any?, _ origSc
     let isOrTElse = (fromOr != nil && xalPatOrLitTP(pat) != nil)
     let rem0 = clauses.1
     if (rem0 == nil ||
-        (isOrTElse != nil && pairp(bk) && xalnTagP(bk, "data") != nil) ||
+        (isOrTElse != nil && pairp(bk) && (xalnTagP(bk, "data")) != nil) ||
         (xalUtdP(sk) != nil &&
             pairp(bk) &&
-            (xalnTagP(bk, "data") != nil || xalnTagP(bk, "struct") != nil) &&
-            xalPatCatchAllLikeP(pat, tenv) != nil)) {
+            ((xalnTagP(bk, "data")) != nil || (xalnTagP(bk, "struct")) != nil) &&
+            (xalPatCatchAllLikeP(pat, tenv)) != nil)) {
         return (nil, nil)
     } else {
         return xalLetOkOr(
@@ -2560,7 +2560,7 @@ private func xalTypedMatchGuardedArm(_ clauses: Any?, _ scrutStr: Any?, _ origSc
                 } else {
                     let pvars = (irref != nil ? xalCollectPatVars(pat, xalTenvVmap(tenv), nil) : nil)
                     let safeVtRem = (irref != nil &&
-                        (pvars == nil || !(xalExprMentionsAnySymWork([`guard`], xalSymsToMap(pvars, [:])) != nil)))
+                        (pvars == nil || !((xalExprMentionsAnySymWork([`guard`], xalSymsToMap(pvars, [:]))) != nil)))
                     let vtRem = (safeVtRem != nil ? xalVtAddNzFromPred(["not", `guard`], vt) : vt)
                     let rr = xalTypedMatchRemExpr(rem0, bk, seenUng, scrutStr, origScrut, sk, vtRem, tsigs, tenv, jk)
                     if rr.0 == nil {
@@ -2583,10 +2583,10 @@ private func xalTypedMatchGuardedArm(_ clauses: Any?, _ scrutStr: Any?, _ origSc
                             }())
                             let isWildSyn = (irref != nil || (!(fromOr != nil) && pat == true && pairp(bk) && bk.0 == "data"))
                             let prevAllSyn = (acc != nil &&
-                                (xalMatchCovCompleteP(bk, synCtors, synWild, tenv) != nil ||
+                                ((xalMatchCovCompleteP(bk, synCtors, synWild, tenv)) != nil ||
                                     (pairp(bk) &&
-                                        xalnTagP(bk, "data") != nil &&
-                                        xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != nil)))
+                                        (xalnTagP(bk, "data")) != nil &&
+                                        (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != nil)))
                             if prevAllSyn != nil {
                                 return (kres, "(match " + scrutStr + " with " + xalJoin(reverse(acc), " ") + ")")
                             } else if (cv != nil && (synCtors.index(forKey: cv) != nil)) {
@@ -2640,10 +2640,10 @@ private func xalTypedMatchGuardedOr(_ clauses: Any?, _ scrutStr: Any?, _ origScr
 func xalTypedMatchClausesWith(_ clauses: Any?, _ scrutStr: Any?, _ origScrut: Any?, _ sk: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ retK: Any?, _ acc: Any?, _ seenCtors: Any?, _ seenUng: Any?, _ covWild: Any?, _ synCtors: Any?, _ synWild: Any?, _ ungPats: Any?) -> Any? {
     let bk = xalStripUtd(sk)
     if clauses == nil {
-        let covOk = (xalMatchCovCompleteP(bk, seenCtors, covWild, tenv) != nil ||
+        let covOk = ((xalMatchCovCompleteP(bk, seenCtors, covWild, tenv)) != nil ||
             (pairp(bk) &&
-                xalnTagP(bk, "data") != nil &&
-                xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv) != nil))
+                (xalnTagP(bk, "data")) != nil &&
+                (xalAdtPatsExhaustiveP(cadr(bk), reverse(ungPats), tenv)) != nil))
         if (retK == nil || !(covOk != nil)) {
             return (nil, nil)
         } else {
@@ -2662,7 +2662,7 @@ func xalTypedMatchClausesWith(_ clauses: Any?, _ scrutStr: Any?, _ origScrut: An
             let hasg = sr[2]
             let `guard` = sr[3]
             let body = sr[4]
-            let topOr = (pairp(pat) && xalProperListP(pat) != nil && xalnTagP(pat, "or") != nil)
+            let topOr = (pairp(pat) && xalProperListP(pat) != nil && (xalnTagP(pat, "or")) != nil)
             let nestedOr = (!(topOr != nil) && xalPatHasOrP(pat) != nil)
             let isOrPat = (topOr != nil || nestedOr != nil)
             if (isOrPat != nil && hasg == nil) {
@@ -2771,10 +2771,10 @@ func xalTypedMatch(_ scrut: Any?, _ clauses: Any?, _ vt: Any?, _ tsigs: Any?, _ 
             let tcls = xalTagMatchClauses(clauses, nil, nil)
             let useLet = (!symbolp(scrut) ||
                 (xalMatchClausesHaveGuardP(tcls) != nil &&
-                    xalMatchClausesBindSymP(tcls, scrut, xalTenvVmap(tenv)) != nil))
+                    (xalMatchClausesBindSymP(tcls, scrut, xalTenvVmap(tenv))) != nil))
             let scId = (useLet != nil ? "__xal_tm" : sstr)
             let cr = ({
-                if xalMatchHasUnsafeNestedCatchallP(tcls, tenv, [:]) != nil {
+                if (xalMatchHasUnsafeNestedCatchallP(tcls, tenv, [:])) != nil {
                     return (nil, nil)
                 } else {
                     return xalTypedMatchClausesWith(
@@ -2823,7 +2823,7 @@ func xalOptCoerceRes(_ r: Any?, _ expK: Any?) -> Any? {
         return nil
     } else if (xalOptKindP(expK) != nil &&
         !(xalOptKindP(xalStripUtd(r.0)) != nil) &&
-        xalKindBoundaryOkP(r.0, cadr(expK), nil) != nil) {
+        (xalKindBoundaryOkP(r.0, cadr(expK), nil)) != nil) {
         return (expK, "(some " + r.1 + ")")
     } else {
         return r
@@ -2865,9 +2865,9 @@ func xalTypedAsFloat(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?) -> A
     let r = xalTypedExpr(expr, vt, tsigs, tenv, nil, "float")
     if r == nil {
         return nil
-    } else if xalnTagP(r, "float") != nil {
+    } else if (xalnTagP(r, "float")) != nil {
         return r.1
-    } else if xalnTagP(r, "int") != nil {
+    } else if (xalnTagP(r, "int")) != nil {
         return "(aIntToF32Float " + r.1 + ")"
     } else {
         return nil
@@ -2894,7 +2894,7 @@ func xalTypedIntList(_ xs: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ wrap
         return (true, reverse(acc))
     } else {
         let r = xalTypedExpr(xs.0, vt, tsigs, tenv, nil, "int")
-        if (r == nil || !(xalnTagP(r, "int") != nil)) {
+        if (r == nil || !((xalnTagP(r, "int")) != nil)) {
             return (nil, nil)
         } else {
             return xalTypedIntList(
@@ -3038,7 +3038,7 @@ private func xalTypedExprAdt(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, 
     if !(len == xalProperListLen(ftypes)) {
         return nil
     } else if tps == nil {
-        if xalAnyAvalFieldGuardedP(ftypes, nil, nil, smap, dmap) != nil {
+        if (xalAnyAvalFieldGuardedP(ftypes, nil, nil, smap, dmap)) != nil {
             return nil
         } else {
             let fkinds = xalFieldKindsList(ftypes, smap, dmap, nil)
@@ -3048,10 +3048,10 @@ private func xalTypedExprAdt(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, 
             )
         }
     } else {
-        let expTargs = ((pairp(expectedK) && xalnTagP(expectedK, "data") != nil && cadr(expectedK) == tname) ? xalKindTargs(expectedK) : nil)
+        let expTargs = ((pairp(expectedK) && (xalnTagP(expectedK, "data")) != nil && cadr(expectedK) == tname) ? xalKindTargs(expectedK) : nil)
         if expTargs != nil {
             let tpEnv = xalMakeTpEnv(tps, expTargs, [:])
-            if xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != nil {
+            if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != nil {
                 return nil
             } else {
                 let fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, nil)
@@ -3070,7 +3070,7 @@ private func xalTypedExprAdt(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, 
             } else {
                 let tpEnv = cadr(ir)
                 let astrs = cddr(ir)
-                if xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != nil {
+                if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != nil {
                     return nil
                 } else {
                     return xalLetOkNil(
@@ -3099,7 +3099,7 @@ private func xalTypedExprStruct(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any
         if !(len == xalProperListLen(ftypes)) {
             return nil
         } else if tps == nil {
-            if xalAnyAvalFieldGuardedP(ftypes, nil, nil, smap, dmap) != nil {
+            if (xalAnyAvalFieldGuardedP(ftypes, nil, nil, smap, dmap)) != nil {
                 return nil
             } else {
                 let fkinds = xalFieldKindsList(ftypes, smap, dmap, nil)
@@ -3109,10 +3109,10 @@ private func xalTypedExprStruct(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any
                 )
             }
         } else {
-            let expTargs = ((pairp(expectedK) && xalnTagP(expectedK, "struct") != nil && cadr(expectedK) == sn) ? xalKindTargs(expectedK) : nil)
+            let expTargs = ((pairp(expectedK) && (xalnTagP(expectedK, "struct")) != nil && cadr(expectedK) == sn) ? xalKindTargs(expectedK) : nil)
             if expTargs != nil {
                 let tpEnv = xalMakeTpEnv(tps, expTargs, [:])
-                if xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != nil {
+                if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != nil {
                     return nil
                 } else {
                     let fkinds = xalFieldKindsListIn(ftypes, tpEnv, smap, dmap, nil)
@@ -3131,7 +3131,7 @@ private func xalTypedExprStruct(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any
                 } else {
                     let tpEnv = cadr(ir)
                     let astrs = cddr(ir)
-                    if xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap) != nil {
+                    if (xalAnyAvalFieldGuardedP(ftypes, tps, tpEnv, smap, dmap)) != nil {
                         return nil
                     } else {
                         return xalLetOkNil(
@@ -3150,12 +3150,12 @@ private func xalTypedExprStruct(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any
         let r0 = xalTypedExpr(args.0, vt, tsigs, tenv, nil, nil)
         if (r0 == nil ||
             !pairp(xalStripUtd(r0.0)) ||
-            !(xalnTagP(xalStripUtd(r0.0), "struct") != nil) ||
+            !((xalnTagP(xalStripUtd(r0.0), "struct")) != nil) ||
             !(cadr(xalStripUtd(r0.0)) == sn)) {
             return nil
         } else {
             let tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(r0.0)), [:])
-            if xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap) != nil {
+            if (xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap)) != nil {
                 return nil
             } else {
                 let fk0 = xalFieldTypeKindIn(opinfo[3], tpEnv, smap, dmap)
@@ -3167,17 +3167,17 @@ private func xalTypedExprStruct(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any
         let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, nil)
         if (r0 == nil ||
             !pairp(xalStripUtd(r0.0)) ||
-            !(xalnTagP(xalStripUtd(r0.0), "struct") != nil) ||
+            !((xalnTagP(xalStripUtd(r0.0), "struct")) != nil) ||
             !(cadr(xalStripUtd(r0.0)) == sn)) {
             return nil
         } else {
             let tpEnv = xalMakeTpEnv(tps, xalKindTargs(xalStripUtd(r0.0)), [:])
-            if xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap) != nil {
+            if (xalAvalFieldGuardedP(opinfo[3], tps, tpEnv, smap, dmap)) != nil {
                 return nil
             } else {
                 let fk = xalFieldTypeKindIn(opinfo[3], tpEnv, smap, dmap)
                 let r1 = xalTypedExpr(nth(1, args), vt, tsigs, tenv, nil, fk)
-                if (r1 != nil && xalKindBoundaryOkP(r1.0, fk, true) != nil) {
+                if (r1 != nil && (xalKindBoundaryOkP(r1.0, fk, true)) != nil) {
                     return (xalStripUtd(r0.0), "{ " + r0.1 + " with " + xalLeanIdent(opinfo[2]) + " := " + r1.1 + " }")
                 } else {
                     return nil
@@ -3195,37 +3195,37 @@ private func xalTypedExprI64Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
         return xalT21cTypedExpr(hd, args, len, vt, tsigs, tenv, nil)
     } else if (hd == "i64-vec-len" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "i64vec")
-        if (r != nil && xalnTagP(r, "i64vec") != nil) {
+        if (r != nil && (xalnTagP(r, "i64vec")) != nil) {
             return ("int", "(aI64VecLenTyped " + r.1 + ")")
         } else {
             return nil
         }
     } else if (hd == "i64-vec-make" && len == 2) {
-        if !(xalI64vecSafeP("i64-vec-make", args, vt) != nil) {
+        if !((xalI64vecSafeP("i64-vec-make", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "int")
             let r1 = xalTypedExpr(nth(1, args), vt, tsigs, tenv, nil, "int")
-            if (r0 != nil && r1 != nil && xalnTagP(r0, "int") != nil && xalnTagP(r1, "int") != nil) {
+            if (r0 != nil && r1 != nil && (xalnTagP(r0, "int")) != nil && (xalnTagP(r1, "int")) != nil) {
                 return ("i64vec", "(aI64VecMakeTyped " + r0.1 + " " + r1.1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "i64-vec-ref" && len == 2) {
-        if !(xalI64vecSafeP("i64-vec-ref", args, vt) != nil) {
+        if !((xalI64vecSafeP("i64-vec-ref", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "i64vec")
             let r1 = xalTypedExpr(nth(1, args), vt, tsigs, tenv, nil, "int")
-            if (r0 != nil && r1 != nil && xalnTagP(r0, "i64vec") != nil && xalnTagP(r1, "int") != nil) {
+            if (r0 != nil && r1 != nil && (xalnTagP(r0, "i64vec")) != nil && (xalnTagP(r1, "int")) != nil) {
                 return ("int", "(aI64VecRefTyped " + r0.1 + " " + r1.1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "i64-vec-set" && len == 3) {
-        if !(xalI64vecSafeP("i64-vec-set", args, vt) != nil) {
+        if !((xalI64vecSafeP("i64-vec-set", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "i64vec")
@@ -3234,9 +3234,9 @@ private func xalTypedExprI64Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             if (r0 != nil &&
                 r1 != nil &&
                 r2 != nil &&
-                xalnTagP(r0, "i64vec") != nil &&
-                xalnTagP(r1, "int") != nil &&
-                xalnTagP(r2, "int") != nil) {
+                (xalnTagP(r0, "i64vec")) != nil &&
+                (xalnTagP(r1, "int")) != nil &&
+                (xalnTagP(r2, "int")) != nil) {
                 return ("i64vec", "(aI64VecSetTyped " + r0.1 + " " + r1.1 + " " + r2.1 + ")")
             } else {
                 return nil
@@ -3244,7 +3244,7 @@ private func xalTypedExprI64Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
         }
     } else if (hd == "i64-vec-sum" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "i64vec")
-        if (r != nil && xalnTagP(r, "i64vec") != nil) {
+        if (r != nil && (xalnTagP(r, "i64vec")) != nil) {
             return ("int", "(aSumInts " + r.1 + ")")
         } else {
             return nil
@@ -3271,25 +3271,25 @@ private func xalTypedExprI64Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
 private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ propCtx: Any?, _ expectedK: Any?, _ vmap: Any?, _ sop: Any?, _ smap: Any?, _ dmap: Any?) -> Any? {
     if (hd == "f32-vec-len" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "f32vec")
-        if (r != nil && xalnTagP(r, "f32vec") != nil) {
+        if (r != nil && (xalnTagP(r, "f32vec")) != nil) {
             return ("int", "(aF32VecLenTyped " + r.1 + ")")
         } else {
             return nil
         }
     } else if (hd == "f32-vec-make" && len == 2) {
-        if !(xalVecSafeP("f32-vec-make", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-make", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "int")
             let s1 = xalTypedAsFloat(nth(1, args), vt, tsigs, tenv)
-            if (r0 != nil && xalnTagP(r0, "int") != nil && s1 != nil) {
+            if (r0 != nil && (xalnTagP(r0, "int")) != nil && s1 != nil) {
                 return ("f32vec", "(aF32VecMakeTyped " + r0.1 + " " + s1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "f32-vec-from-list" && len == 1) {
-        if !(xalVecSafeP("f32-vec-from-list", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-from-list", args, vt)) != nil) {
             return nil
         } else {
             return xalLetOkNil(
@@ -3298,7 +3298,7 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "f32-vec-ref" && len == 2) {
-        if !(xalVecSafeP("f32-vec-ref", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-ref", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3311,7 +3311,7 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "f32-vec-set" && len == 3) {
-        if !(xalVecSafeP("f32-vec-set", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-set", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "f32vec")
@@ -3320,15 +3320,15 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             if (r0 != nil &&
                 r1 != nil &&
                 s2 != nil &&
-                xalnTagP(r0, "f32vec") != nil &&
-                xalnTagP(r1, "int") != nil) {
+                (xalnTagP(r0, "f32vec")) != nil &&
+                (xalnTagP(r1, "int")) != nil) {
                 return ("f32vec", "(aF32VecSetTyped " + r0.1 + " " + r1.1 + " " + s2 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "f32-vec-add" && len == 2) {
-        if !(xalVecSafeP("f32-vec-add", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-add", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3341,19 +3341,19 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "f32-vec-scale" && len == 2) {
-        if !(xalVecSafeP("f32-vec-scale", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-scale", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "f32vec")
             let s1 = xalTypedAsFloat(nth(1, args), vt, tsigs, tenv)
-            if (r0 != nil && xalnTagP(r0, "f32vec") != nil && s1 != nil) {
+            if (r0 != nil && (xalnTagP(r0, "f32vec")) != nil && s1 != nil) {
                 return ("f32vec", "(aF32VecScaleTyped " + r0.1 + " " + s1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "f32-vec-dot" && len == 2) {
-        if !(xalVecSafeP("f32-vec-dot", args, vt) != nil) {
+        if !((xalVecSafeP("f32-vec-dot", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3367,7 +3367,7 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
         }
     } else if (hd == "f32-vec-sum" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "f32vec")
-        if (r != nil && xalnTagP(r, "f32vec") != nil) {
+        if (r != nil && (xalnTagP(r, "f32vec")) != nil) {
             return ("float", "(aF32VecSumTyped " + r.1 + ")")
         } else {
             return nil
@@ -3394,13 +3394,13 @@ private func xalTypedExprF32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
 private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ propCtx: Any?, _ expectedK: Any?, _ vmap: Any?, _ sop: Any?, _ smap: Any?, _ dmap: Any?) -> Any? {
     if (hd == "i32-vec-len" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "i32vec")
-        if (r != nil && xalnTagP(r, "i32vec") != nil) {
+        if (r != nil && (xalnTagP(r, "i32vec")) != nil) {
             return ("int", "(aI32VecLenTyped " + r.1 + ")")
         } else {
             return nil
         }
     } else if (hd == "i32-vec-make" && len == 2) {
-        if !(xalVecSafeP("i32-vec-make", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-make", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3413,7 +3413,7 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "i32-vec-from-list" && len == 1) {
-        if !(xalVecSafeP("i32-vec-from-list", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-from-list", args, vt)) != nil) {
             return nil
         } else {
             return xalLetOkNil(
@@ -3422,7 +3422,7 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "i32-vec-ref" && len == 2) {
-        if !(xalVecSafeP("i32-vec-ref", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-ref", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3435,7 +3435,7 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "i32-vec-set" && len == 3) {
-        if !(xalVecSafeP("i32-vec-set", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-set", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "i32vec")
@@ -3444,16 +3444,16 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             if (r0 != nil &&
                 r1 != nil &&
                 r2 != nil &&
-                xalnTagP(r0, "i32vec") != nil &&
-                xalnTagP(r1, "int") != nil &&
-                xalnTagP(r2, "int") != nil) {
+                (xalnTagP(r0, "i32vec")) != nil &&
+                (xalnTagP(r1, "int")) != nil &&
+                (xalnTagP(r2, "int")) != nil) {
                 return ("i32vec", "(aI32VecSetTyped " + r0.1 + " " + r1.1 + " " + r2.1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "i32-vec-add" && len == 2) {
-        if !(xalVecSafeP("i32-vec-add", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-add", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3466,7 +3466,7 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
             )
         }
     } else if (hd == "i32-vec-dot" && len == 2) {
-        if !(xalVecSafeP("i32-vec-dot", args, vt) != nil) {
+        if !((xalVecSafeP("i32-vec-dot", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3480,7 +3480,7 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
         }
     } else if (hd == "i32-vec-sum" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "i32vec")
-        if (r != nil && xalnTagP(r, "i32vec") != nil) {
+        if (r != nil && (xalnTagP(r, "i32vec")) != nil) {
             return ("int", "(aSumInts ((" + r.1 + ").map aI32Wrap))")
         } else {
             return nil
@@ -3494,13 +3494,13 @@ private func xalTypedExprI32Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt:
 private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ propCtx: Any?, _ expectedK: Any?, _ vmap: Any?, _ sop: Any?, _ smap: Any?, _ dmap: Any?) -> Any? {
     if (hd == "u8-vec-len" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "u8vec")
-        if (r != nil && xalnTagP(r, "u8vec") != nil) {
+        if (r != nil && (xalnTagP(r, "u8vec")) != nil) {
             return ("int", "(aU8VecLenTyped " + r.1 + ")")
         } else {
             return nil
         }
     } else if (hd == "u8-vec-make" && len == 2) {
-        if !(xalVecSafeP("u8-vec-make", args, vt) != nil) {
+        if !((xalVecSafeP("u8-vec-make", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3513,7 +3513,7 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
             )
         }
     } else if (hd == "u8-vec-from-list" && len == 1) {
-        if !(xalVecSafeP("u8-vec-from-list", args, vt) != nil) {
+        if !((xalVecSafeP("u8-vec-from-list", args, vt)) != nil) {
             return nil
         } else {
             return xalLetOkNil(
@@ -3522,7 +3522,7 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
             )
         }
     } else if (hd == "u8-vec-ref" && len == 2) {
-        if !(xalVecSafeP("u8-vec-ref", args, vt) != nil) {
+        if !((xalVecSafeP("u8-vec-ref", args, vt)) != nil) {
             return nil
         } else {
             return xalnEmitBinop(
@@ -3535,7 +3535,7 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
             )
         }
     } else if (hd == "u8-vec-set" && len == 3) {
-        if !(xalVecSafeP("u8-vec-set", args, vt) != nil) {
+        if !((xalVecSafeP("u8-vec-set", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "u8vec")
@@ -3544,16 +3544,16 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
             if (r0 != nil &&
                 r1 != nil &&
                 r2 != nil &&
-                xalnTagP(r0, "u8vec") != nil &&
-                xalnTagP(r1, "int") != nil &&
-                xalnTagP(r2, "int") != nil) {
+                (xalnTagP(r0, "u8vec")) != nil &&
+                (xalnTagP(r1, "int")) != nil &&
+                (xalnTagP(r2, "int")) != nil) {
                 return ("u8vec", "(aU8VecSetTyped " + r0.1 + " " + r1.1 + " " + r2.1 + ")")
             } else {
                 return nil
             }
         }
     } else if (hd == "u8-vec-find" && len == 3) {
-        if !(xalVecSafeP("u8-vec-find", args, vt) != nil) {
+        if !((xalVecSafeP("u8-vec-find", args, vt)) != nil) {
             return nil
         } else {
             let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, "u8vec")
@@ -3562,9 +3562,9 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
             if (r0 != nil &&
                 r1 != nil &&
                 r2 != nil &&
-                xalnTagP(r0, "u8vec") != nil &&
-                xalnTagP(r1, "int") != nil &&
-                xalnTagP(r2, "int") != nil) {
+                (xalnTagP(r0, "u8vec")) != nil &&
+                (xalnTagP(r1, "int")) != nil &&
+                (xalnTagP(r2, "int")) != nil) {
                 return ("int", "(aU8VecFindTyped " + r0.1 + " " + r1.1 + " " + r2.1 + ")")
             } else {
                 return nil
@@ -3572,7 +3572,7 @@ private func xalTypedExprU8Vectors(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: 
         }
     } else if (hd == "u8-vec-sum" && len == 1) {
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "u8vec")
-        if (r != nil && xalnTagP(r, "u8vec") != nil) {
+        if (r != nil && (xalnTagP(r, "u8vec")) != nil) {
             return ("int", "(aSumInts ((" + r.1 + ").map aU8Wrap))")
         } else {
             return nil
@@ -3604,7 +3604,7 @@ private func xalTypedExprControl(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: An
         let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, nil)
         if r == nil {
             return nil
-        } else if (xalnTagP(r, "str") != nil && (hd == "len" || hd == "string-length")) {
+        } else if ((xalnTagP(r, "str")) != nil && (hd == "len" || hd == "string-length")) {
             return ("int", "(Int.ofNat (" + r.1 + ").length)")
         } else if (hd == "vec-len" && r.0 == "bvec") {
             return ("int", "(Int.ofNat (" + r.1 + ").length)")
@@ -3626,7 +3626,7 @@ private func xalTypedExprControl(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: An
             } else {
                 return nil
             }
-        } else if xalExprHasTsigsCallP(args.1, tsigs) != nil {
+        } else if (xalExprHasTsigsCallP(args.1, tsigs)) != nil {
             return xalTypedAndDep(args, vt, tsigs, tenv)
         } else {
             let ro = xalTypedBoolOperands(args, vt, tsigs, tenv, nil, nil)
@@ -3646,7 +3646,7 @@ private func xalTypedExprControl(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: An
             } else {
                 return nil
             }
-        } else if xalExprHasTsigsCallP(args.1, tsigs) != nil {
+        } else if (xalExprHasTsigsCallP(args.1, tsigs)) != nil {
             return xalTypedOrDep(args, vt, tsigs, tenv)
         } else {
             let ro = xalTypedBoolOperands(args, vt, tsigs, tenv, nil, nil)
@@ -3754,7 +3754,7 @@ private func xalTypedExprCall(_ hd: Any?, _ args: Any?, _ len: Any?, _ vt: Any?,
         let rk = sig[0]
         let pks = sig[1]
         let pvlens = sig[2]
-        if !(xalCallVlensOkP(args, pvlens, vt, tsigs) != nil) {
+        if !((xalCallVlensOkP(args, pvlens, vt, tsigs)) != nil) {
             return nil
         } else {
             return xalLetOkNil(
@@ -3803,7 +3803,7 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
                 let cname = xalLeanTypeIdent(tname) + "." + xalLeanVariantIdent(vname)
                 if tps == nil {
                     return (["data", tname, nil], cname)
-                } else if (pairp(expectedK) && xalnTagP(expectedK, "data") != nil && cadr(expectedK) == tname) {
+                } else if (pairp(expectedK) && (xalnTagP(expectedK, "data")) != nil && cadr(expectedK) == tname) {
                     return (expectedK, "(" + cname + " : " + xalKindLeanType(expectedK) + ")")
                 } else {
                     return nil
@@ -3831,7 +3831,7 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
         let dmap = xalTenvDmap(tenv)
         if aop != nil {
             if (aop == "Int.fdiv" || aop == "Int.fmod") {
-                if (!(len == 2) || !(xalDivDivisorSafeP(nth(1, args), vt, nil) != nil)) {
+                if (!(len == 2) || !((xalDivDivisorSafeP(nth(1, args), vt, nil)) != nil)) {
                     return nil
                 } else {
                     return xalLetOkNil(
@@ -3849,7 +3849,7 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
                 }
             } else if len == 1 {
                 let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "int")
-                if (r == nil || !(xalnTagP(r, "int") != nil || xalUtdIntP(r.0) != nil)) {
+                if (r == nil || !((xalnTagP(r, "int")) != nil || xalUtdIntP(r.0) != nil)) {
                     return nil
                 } else if aop == "-" {
                     return ("int", "(0 - " + r.1 + ")")
@@ -3863,24 +3863,24 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
                 )
             }
         } else if fxop != nil {
-            if !(xalFix61ExprListP(args, vt) != nil) {
+            if !((xalFix61ExprListP(args, vt)) != nil) {
                 return nil
             } else if (hd == "fx-" && len == 1) {
                 let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "int")
-                if (r == nil || !(xalnTagP(r, "int") != nil)) {
+                if (r == nil || !((xalnTagP(r, "int")) != nil)) {
                     return nil
                 } else {
                     return ("int", "(aFxSubInt 0 " + r.1 + ")")
                 }
             } else if ((hd == "fx+" || hd == "fx*") && len == 1) {
                 let r = xalTypedExpr(args.0, vt, tsigs, tenv, nil, "int")
-                if (r == nil || !(xalnTagP(r, "int") != nil)) {
+                if (r == nil || !((xalnTagP(r, "int")) != nil)) {
                     return nil
                 } else {
                     return ("int", "(aFxWrap " + r.1 + ")")
                 }
             } else if xalFxDivOpP(hd) != nil {
-                if (!(len == 2) || !(xalDivDivisorSafeP(nth(1, args), vt, true) != nil)) {
+                if (!(len == 2) || !((xalDivDivisorSafeP(nth(1, args), vt, true)) != nil)) {
                     return nil
                 } else {
                     return xalLetOkNil(
@@ -3897,15 +3897,15 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
                 return nil
             }
         } else if cop != nil {
-            if (!(len == 2) || (xalFxCmpOpP(hd) != nil && !(xalFix61ExprListP(args, vt) != nil))) {
+            if (!(len == 2) || (xalFxCmpOpP(hd) != nil && !((xalFix61ExprListP(args, vt)) != nil))) {
                 return nil
             } else {
                 let r0 = xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, nil)
                 let r1 = xalTypedExpr(nth(1, args), vt, tsigs, tenv, nil, nil)
                 if (r0 != nil &&
                     r1 != nil &&
-                    (xalIntOperandPairOkP(r0.0, r1.0, xalFxCmpOpP(hd)) != nil ||
-                        (r0.0 == r1.0 && xalT21aNtCmpKindP(hd, r0.0, tenv) != nil))) {
+                    ((xalIntOperandPairOkP(r0.0, r1.0, xalFxCmpOpP(hd))) != nil ||
+                        (r0.0 == r1.0 && (xalT21aNtCmpKindP(hd, r0.0, tenv)) != nil))) {
                     let isFx = xalFxCmpOpP(hd)
                     let s0 = (isFx != nil ? "(aFxWrap " + r0.1 + ")" : xalT21aNtCmpTerm(r0.0, r0.1, tenv))
                     let s1 = (isFx != nil ? "(aFxWrap " + r1.1 + ")" : xalT21aNtCmpTerm(r1.0, r1.1, tenv))
@@ -3924,8 +3924,8 @@ func xalTypedExprCore(_ expr: Any?, _ vt: Any?, _ tsigs: Any?, _ tenv: Any?, _ p
                 let r0 = ((r0a == nil && r1 != nil) ? xalTypedExpr(nth(0, args), vt, tsigs, tenv, nil, r1.0) : r0a)
                 if (r0 != nil &&
                     r1 != nil &&
-                    (xalT12SymCmpOkP(r0.0, r1.0) != nil ||
-                        (r0.0 == r1.0 && xalComparisonKindP(hd, r0.0, tenv) != nil))) {
+                    ((xalT12SymCmpOkP(r0.0, r1.0)) != nil ||
+                        (r0.0 == r1.0 && (xalComparisonKindP(hd, r0.0, tenv)) != nil))) {
                     let cmp = xalT21aNtCmpTerm(r0.0, r0.1, tenv) + " = " + xalT21aNtCmpTerm(r1.0, r1.1, tenv)
                     return ("bool", (propCtx != nil ? cmp : "(decide (" + cmp + "))"))
                 } else {

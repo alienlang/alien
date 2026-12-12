@@ -13,14 +13,14 @@ func xatPhase0T7Selfcheck() -> Any? {
     let (okErr, _ar, _names, _tnames) = xatScPositive("t7 positive", okSrc)
     if okErr != nil {
         return okErr
-    } else if xatMissingAny(btr, ["xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"]) != nil {
+    } else if (xatMissingAny(btr, ["xa-t7-nt-lam", "xa-t7-nt-bind1", "xa-t7-nt-bind2"])) != nil {
         return "t7 missed non-tail self-rec in typed lambda or bind"
-    } else if xatMissingAny(
+    } else if (xatMissingAny(
         bst,
         ["xa-t7-ub-lam:unbound:z", "xa-t7-ub-bind:unbound:w", "xa-t7-bad-cl:unbound:missing-v"]
-    ) != nil {
+    )) != nil {
         return "t7 missed unbound var in typed lambda, bind, or malformed cap list"
-    } else if xatMissingAny(
+    } else if (xatMissingAny(
         bst,
         [
             "xa-t7-bad-lu:bad_lambda",
@@ -33,12 +33,12 @@ func xatPhase0T7Selfcheck() -> Any? {
             "xa-t7-bad-bus:bad_mv_let",
             "xa-t7-bad-bd:bad_mv_let"
         ]
-    ) != nil {
+    )) != nil {
         return "t7 missed invalid typed lambda or bind form"
     } else if ((member("def:bad_hdr", bcap)) == nil ||
         (member("def:bad_hdr", buniq)) == nil ||
         (member("def:bad_hdr", bemp)) == nil ||
-        xatMissingAny(bst, ["type:bad_decl", "struct:bad_hdr", "data:bad_hdr"]) != nil) {
+        (xatMissingAny(bst, ["type:bad_decl", "struct:bad_hdr", "data:bad_hdr"])) != nil) {
         return "t7 missed invalid effect/type parameter header"
     } else {
         return nil
@@ -236,7 +236,7 @@ func xatPhase0RegressLintLoop(_ rdir: Any?, _ files: Any?) -> Any? {
             return f + ": bad header modes: " + mres.0
         } else if mres.1 == nil {
             return f + ": no modes would execute"
-        } else if !(xatStatExists(xatPathJoin(rdir, name + ".expected")) != nil) {
+        } else if !((xatStatExists(xatPathJoin(rdir, name + ".expected"))) != nil) {
             return f + ": missing " + name + ".expected"
         } else {
             return xatPhase0RegressLintLoop(rdir, files.1)
@@ -247,7 +247,7 @@ func xatPhase0RegressLintLoop(_ rdir: Any?, _ files: Any?) -> Any? {
 /// Map the Phase 0 `--dir` source directory to its checkout root (`.` for a bare relative `src`).
 func xatSlRoot(_ dir: Any?) -> Any? {
     let d = sub(dir, 0, xatStripTrailingSlash(dir, Int64(dir.count)))
-    if xatContains(d, "/") != nil {
+    if (xatContains(d, "/")) != nil {
         return xatDirname(d)
     } else {
         return "."
@@ -319,7 +319,7 @@ private func xatSlDelimEnd(_ s: Any?, _ i: Any?, _ lo: Any?, _ term: Any?) -> An
 private func xatSlBarStartP(_ s: Any?, _ m: Any?, _ le: Any?) -> Any? {
     return (m == 0 ||
         m == le ||
-        xatSlDelimP(s[m - 1]) != nil ||
+        (xatSlDelimP(s[m - 1])) != nil ||
         (m >= 2 && s[m - 1] == 64 && s[m - 2] == 44))
 }
 
@@ -358,7 +358,7 @@ private func xatSlSkipRare(_ s: Any?, _ m: Any?, _ n: Any?, _ depth: Any?, _ po:
             } else {
                 return nl + 1
             }
-        } else if (c == 124 && !(xatSlBarStartP(s, m, le) != nil)) {
+        } else if (c == 124 && !((xatSlBarStartP(s, m, le)) != nil)) {
             return m1
         } else {
             return xatSlDelimEnd(s, m1, m1, c)
@@ -485,7 +485,7 @@ private func xatSlImplHdr(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
     } else {
         let xe = xatSlSkipDatum(s, j, n)
         let k = (xe < 0 ? n : xatSlWs(s, xe, n))
-        if xatSlPimplYP(s, k, n) != nil {
+        if (xatSlPimplYP(s, k, n)) != nil {
             return xatSlHdrList(s, k, n)
         } else {
             return xatSlHdrList(s, j, n)
@@ -660,7 +660,7 @@ func xatSlLoc(_ s: Any?) -> Any? {
 /// Scan one source text into `(values defs err)` with defs in source order, skipping a line-0 `#!` like the reader.
 func xatSlScanDefs(_ s: Any?) -> Any? {
     let n = Int64(s.count)
-    let e0 = ((n >= 2 && stringEqAt(s, 0, "#!") != nil) ? bytesFindByte(s, 0, 10) : 0)
+    let e0 = ((n >= 2 && (stringEqAt(s, 0, "#!")) != nil) ? bytesFindByte(s, 0, 10) : 0)
     let i0 = (e0 < 0 ? n : e0)
     let (e, acc, err) = xatSlBody(s, i0, n, 0, "top", "", nil)
     return (reverse(acc), (err == nil ? nil : err + " near line " + String(xatSlCountNl(s, 0, xatSlMin(e, n), 0) + 1)))
@@ -731,9 +731,9 @@ private func xatSlDocWaiver(_ s: Any?, _ ls: Any?, _ found: Any?) -> Any? {
     } else {
         let ps = xatSlLineStart(s, ls - 1)
         let ln = xatTrim(sub(s, ps, ls - 1))
-        if !(xatStartswith(ln, ";;") != nil) {
+        if !((xatStartswith(ln, ";;")) != nil) {
             return found
-        } else if xatStartswith(ln, ";; lint:allow-long-fn") != nil {
+        } else if (xatStartswith(ln, ";; lint:allow-long-fn")) != nil {
             let rest = sub(ln, 21, Int64(ln.count))
             if (xatTrim(rest) == "" || !(xatIsWsCc(rest[0]) != nil)) {
                 return "`;; lint:allow-long-fn` waiver needs a non-empty reason"
@@ -749,7 +749,7 @@ private func xatSlDocWaiver(_ s: Any?, _ ls: Any?, _ found: Any?) -> Any? {
 /// Waiver state of the definition starting at p: its `(` must lead its line so the adjacent docblock attaches.
 private func xatSlWaiver(_ s: Any?, _ p: Any?) -> Any? {
     let ls = xatSlLineStart(s, p)
-    if xatSlBlankP(s, ls, p) != nil {
+    if (xatSlBlankP(s, ls, p)) != nil {
         return xatSlDocWaiver(s, ls, 0)
     } else {
         return 0
@@ -758,7 +758,7 @@ private func xatSlWaiver(_ s: Any?, _ p: Any?) -> Any? {
 
 /// File LOC cap for a repo-relative path: 2,000 under lib/, 3,000 under src/ and tools/.
 private func xatSlFileCap(_ p: Any?) -> Any? {
-    if xatStartswith(p, "lib/") != nil {
+    if (xatStartswith(p, "lib/")) != nil {
         return 2000
     } else {
         return 3000
@@ -769,13 +769,13 @@ private func xatSlFileCap(_ p: Any?) -> Any? {
 private func xatSlCanonPathP(_ p: Any?) -> Any? {
     return (stringp(p) &&
         Int64(p.count) > 4 &&
-        xatEndswith(p, ".aln") != nil &&
-        (xatStartswith(p, "src/") != nil ||
-            xatStartswith(p, "tools/") != nil ||
-            xatStartswith(p, "lib/") != nil) &&
-        !(xatContains(p, "//") != nil) &&
-        !(xatContains(p, "/./") != nil) &&
-        !(xatContains(p, "..") != nil))
+        (xatEndswith(p, ".aln")) != nil &&
+        ((xatStartswith(p, "src/")) != nil ||
+            (xatStartswith(p, "tools/")) != nil ||
+            (xatStartswith(p, "lib/")) != nil) &&
+        !((xatContains(p, "//")) != nil) &&
+        !((xatContains(p, "/./")) != nil) &&
+        !((xatContains(p, "..")) != nil))
 }
 
 /// Report whether every element of a proper list is a string.
@@ -832,7 +832,7 @@ private func xatSlParseFiles(_ es: Any?, _ fmap: Any?, _ order: Any?) -> Any? {
         let ok = (pairp(e) &&
             xatListLen(e) == 2 &&
             xatSlCanonPathP(e.0) != nil &&
-            xatSlLimitP(nth(1, e), 0) != nil)
+            (xatSlLimitP(nth(1, e), 0)) != nil)
         if !(ok != nil) {
             return ("bad (files ...) entry " + txt + " (want (\"<canonical path>\" <positive ceiling>))", fmap, order)
         } else if (fmap.index(forKey: e.0) != nil) {
@@ -860,7 +860,7 @@ private func xatSlParseFuncs(_ es: Any?, _ fnmap: Any?, _ order: Any?) -> Any? {
             stringp(nth(2, e)) &&
             Int64((nth(2, e)).count) > 0 &&
             nth(2, e) == stringDowncase(nth(2, e)) &&
-            xatSlLimitP(nth(3, e), 0) != nil)
+            (xatSlLimitP(nth(3, e), 0)) != nil)
         let key = (ok != nil ? xatSlKey(e.0, xatSlScopeText(nth(1, e)), nth(2, e)) : "")
         if !(ok != nil) {
             return ("bad (funcs ...) entry " + txt + " (want (\"<canonical path>\" <scope> \"<lowercase name>\" <ceiling>))", fnmap, order)
@@ -893,18 +893,18 @@ func xatSlParseRatchet(_ txt: Any?) -> Any? {
     } else {
         let forms = r[1]
         let f = ((pairp(forms) && forms.1 == nil) ? forms.0 : nil)
-        let ok = (xatSlHeadP(f, "size-ratchet") != nil &&
+        let ok = ((xatSlHeadP(f, "size-ratchet")) != nil &&
             xatListLen(f) == 5 &&
-            xatSlHeadP(nth(1, f), "caps") != nil &&
-            xatSlHeadP(nth(2, f), "max-waivers") != nil &&
-            xatSlHeadP(nth(3, f), "files") != nil &&
-            xatSlHeadP(nth(4, f), "funcs") != nil)
+            (xatSlHeadP(nth(1, f), "caps")) != nil &&
+            (xatSlHeadP(nth(2, f), "max-waivers")) != nil &&
+            (xatSlHeadP(nth(3, f), "files")) != nil &&
+            (xatSlHeadP(nth(4, f), "funcs")) != nil)
         let mw = (ok != nil ? nth(2, f) : nil)
         if !(ok != nil) {
             return "tools/size_ratchet.sexp: want exactly one (size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...)) form"
         } else if !(formatSexp(nth(1, f)) == "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))") {
             return "tools/size_ratchet.sexp: (caps ...) must stay exactly (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"
-        } else if !(xatListLen(mw) == 2 && xatSlLimitP(nth(1, mw), -1) != nil) {
+        } else if !(xatListLen(mw) == 2 && (xatSlLimitP(nth(1, mw), -1)) != nil) {
             return "tools/size_ratchet.sexp: want (max-waivers <non-negative integer>)"
         } else {
             let (e1, fmap, forder) = xatSlParseFiles((nth(3, f)).1, [:], nil)
@@ -1259,7 +1259,7 @@ private func xatSlTake(_ xs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 
 /// Report whether a path names a generated compiler source exempt from the size policy.
 private func xatSlGeneratedP(_ p: Any?) -> Any? {
-    return (p == "src/xa_compiler_all.aln" || xatStartswith(p, "src/xa_air_rt_x64_tmpl_") != nil)
+    return (p == "src/xa_compiler_all.aln" || (xatStartswith(p, "src/xa_air_rt_x64_tmpl_")) != nil)
 }
 
 /// Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
@@ -1269,18 +1269,18 @@ private func xatSlLs(_ dir: Any?, _ prefix: Any?, _ ents: Any?, _ files: Any?, _
         return (files, dirs)
     } else {
         let e = ents.0
-        let st = (xatStartswith(e, ".") != nil ? nil : sysStat(xatPathJoin(dir, e)))
+        let st = ((xatStartswith(e, ".")) != nil ? nil : sysStat(xatPathJoin(dir, e)))
         if st == nil {
             return xatSlLs(dir, prefix, ents.1, files, dirs)
-        } else if nth(3, st) != nil {
+        } else if (nth(3, st)) != nil {
             return xatSlLs(
                 dir,
                 prefix,
                 ents.1,
                 files,
-                (nth(3, sysLstat(xatPathJoin(dir, e))) != nil ? (e, dirs) : dirs)
+                ((nth(3, sysLstat(xatPathJoin(dir, e)))) != nil ? (e, dirs) : dirs)
             )
-        } else if (xatEndswith(e, ".aln") != nil && !(xatSlGeneratedP(prefix + e) != nil)) {
+        } else if ((xatEndswith(e, ".aln")) != nil && !((xatSlGeneratedP(prefix + e)) != nil)) {
             return xatSlLs(dir, prefix, ents.1, (prefix + e, files), dirs)
         } else {
             return xatSlLs(dir, prefix, ents.1, files, dirs)
@@ -1338,7 +1338,7 @@ private func xatSlReadAll(_ root: Any?, _ rels: Any?, _ acc: Any?) -> Any? {
 func xatPhase0SizeLint(_ root: Any?) -> Any? {
     let rp = xatPathJoin(root, "tools/size_ratchet.sexp")
     if !(xatStatExists(rp) != nil) {
-        if xatStatExists(xatPathJoin(root, "Makefile")) != nil {
+        if (xatStatExists(xatPathJoin(root, "Makefile"))) != nil {
             return rp + " is missing from a checkout (fail closed)"
         } else {
             return nil
@@ -1348,15 +1348,15 @@ func xatPhase0SizeLint(_ root: Any?) -> Any? {
         if errs == nil {
             return nil
         } else {
-            return String(xatListLen(errs)) + " violation(s): " + stringJoin(xatSlTake(errs, 8, nil), "; ") + (xatListLen(errs) > 8 ? "; ..." : "")
+            return String(xatListLen(errs)) + " violation(s): " + stringJoin(xatSlTake(errs, 8, nil), "; ") + ((xatListLen(errs) > 8 ? "; ..." : ""))
         }
     }
 }
 
 /// Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
 private func xatMsStem(_ p: Any?) -> Any? {
-    let a = (xatStartswith(p, "src/") != nil ? sub(p, 4, Int64(p.count)) : p)
-    if xatEndswith(a, ".aln") != nil {
+    let a = ((xatStartswith(p, "src/")) != nil ? sub(p, 4, Int64(p.count)) : p)
+    if (xatEndswith(a, ".aln")) != nil {
         return sub(a, 0, Int64(a.count) - 4)
     } else {
         return a
@@ -1530,11 +1530,11 @@ private func xatR2Kind64CheckFile(_ root: Any?, _ rel: Any?, _ chkTc: Any?) -> A
     let txt = (xatStatExists(p) != nil ? readFile(p) : "")
     if Int64(txt.count) == 0 {
         return nil
-    } else if xatContains(txt, "38305832") != nil {
+    } else if (xatContains(txt, "38305832")) != nil {
         return rel + ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)"
-    } else if xatContains(txt, "577282104") != nil {
+    } else if (xatContains(txt, "577282104")) != nil {
         return rel + ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)"
-    } else if xatContains(txt, "577282106") != nil {
+    } else if (xatContains(txt, "577282106")) != nil {
         return rel + ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)"
     } else if chkTc != nil {
         return xatR2ScanRawTcOffs(rel, txt, 0)
@@ -1561,7 +1561,7 @@ private func xatR2CheckRoutines(_ root: Any?, _ specs: Any?) -> Any? {
             let body = xatR2RoutineSlice(txt, rname)
             if Int64(body.count) == 0 {
                 return rel + ": missing expected R2 scanner routine " + rname
-            } else if !(xatContains(body, tok) != nil) {
+            } else if !((xatContains(body, tok)) != nil) {
                 return rel + ": routine " + rname + " missing kind-64 marker " + tok
             } else {
                 return xatR2CheckRoutines(root, specs.1)
@@ -1592,14 +1592,14 @@ private func xatR2TcOverlapCheck(_ root: Any?) -> Any? {
     let airS = (xatStatExists(airP) != nil ? readFile(airP) : "")
     if Int64(airS.count) == 0 {
         return nil
-    } else if !(xatContains(airS, "\"ext-bytes-owner-id\"") != nil &&
-        xatContains(airS, "(73728 nil)") != nil &&
-        xatContains(airS, "\"ext-bytes-tab-ptr\"") != nil &&
-        xatContains(airS, "(73736 nil)") != nil &&
-        xatContains(airS, "\"ext-bytes-tab-cap\"") != nil &&
-        xatContains(airS, "(73744 nil)") != nil &&
-        xatContains(airS, "\"ext-bytes-live-cnt\"") != nil &&
-        xatContains(airS, "(73752 nil)") != nil) {
+    } else if !((xatContains(airS, "\"ext-bytes-owner-id\"")) != nil &&
+        (xatContains(airS, "(73728 nil)")) != nil &&
+        (xatContains(airS, "\"ext-bytes-tab-ptr\"")) != nil &&
+        (xatContains(airS, "(73736 nil)")) != nil &&
+        (xatContains(airS, "\"ext-bytes-tab-cap\"")) != nil &&
+        (xatContains(airS, "(73744 nil)")) != nil &&
+        (xatContains(airS, "\"ext-bytes-live-cnt\"")) != nil &&
+        (xatContains(airS, "(73752 nil)")) != nil) {
         return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
     } else {
         return xatR2Kind64Loop(
@@ -1685,7 +1685,7 @@ func xatPhase0ModlistSync(_ root: Any?) -> Any? {
 /// forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
 // !caps: !fs-ro
 func xatPhase0T18Selfcheck(_ root: Any?) -> Any? {
-    if !(xatStatExists(xatPathJoin(root, "Makefile")) != nil) {
+    if !((xatStatExists(xatPathJoin(root, "Makefile"))) != nil) {
         return nil
     } else {
         return xatT18ModsLoop(root, xatCompilerModules())
@@ -1832,7 +1832,7 @@ private func xatSlFakeFn(_ head: Any?, _ name: Any?, _ n: Any?) -> Any? {
 private func xatSlAnyHas(_ xs: Any?, _ needle: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xatContains(xs.0, needle) != nil {
+    } else if (xatContains(xs.0, needle)) != nil {
         return true
     } else {
         return xatSlAnyHas(xs.1, needle)
@@ -1848,10 +1848,10 @@ private func xatSlExpect(_ label: Any?, _ rtxt: Any?, _ srcs: Any?, _ needle: An
         } else {
             return label + ": unexpected violation: " + errs.0
         }
-    } else if xatSlAnyHas(errs, needle) != nil {
+    } else if (xatSlAnyHas(errs, needle)) != nil {
         return nil
     } else {
-        return label + ": expected a violation containing '" + needle + "', got " + (errs == nil ? "none" : errs.0)
+        return label + ": expected a violation containing '" + needle + "', got " + ((errs == nil ? "none" : errs.0))
     }
 }
 
@@ -2303,7 +2303,7 @@ private func xatIrvpLopP(_ s: Any?) -> Any? {
 private func xatIrvpMissingFile(_ root: Any?, _ rels: Any?) -> Any? {
     if rels == nil {
         return nil
-    } else if !(xatStatExists(xatPathJoin(root, rels.0)) != nil) {
+    } else if !((xatStatExists(xatPathJoin(root, rels.0))) != nil) {
         return rels.0
     } else {
         return xatIrvpMissingFile(root, rels.1)
@@ -2401,7 +2401,7 @@ private func xatIrvpSelfcheck() -> Any? {
 /// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing verifier files or empty defs.
 // !caps: !fs-ro
 func xatPhase0IrvParity(_ root: Any?) -> Any? {
-    if !(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln")) != nil) {
+    if !((xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln"))) != nil) {
         return nil
     } else {
         let missF = xatIrvpMissingFile(
@@ -2549,7 +2549,7 @@ func xatPhase0InitPrefixHostP(_ sm: Any?) -> Any? {
 // !caps: (!fs-ro !exec)
 func xatPhase0InitPrefix(_ comp: Any?) -> Any? {
     if (!(xatStatExists(comp) != nil) ||
-        !(xatPhase0InitPrefixHostP(cadr(sysExec(["uname", "-sm"], ""))) != nil)) {
+        !((xatPhase0InitPrefixHostP(cadr(sysExec(["uname", "-sm"], "")))) != nil)) {
         return -1
     } else {
         let res = sysExec([comp, "--gc-stats", "--call", "xa-qs-min-cells"], "")
@@ -2640,7 +2640,7 @@ func xatRunPhase0(_ cfg: Any?) -> Any? {
                 } else if badNs != nil {
                     return "Phase 0 namespace violation: " + badNs.0
                 } else {
-                    let toolsDir = (xatContains(dir, "/") != nil ? xatPathJoin(parentDir, "tools") : "tools")
+                    let toolsDir = ((xatContains(dir, "/")) != nil ? xatPathJoin(parentDir, "tools") : "tools")
                     let entries = sysReaddir(toolsDir)
                     let (sibMap0, fcnt0) = xatScanSiblingsLoop(toolsDir, entries, [:], 0)
                     let (sibMap, fcnt) = xatScanToolSubdirsLoop(toolsDir, entries, sibMap0, fcnt0)
@@ -2855,7 +2855,7 @@ func xatRunPhase0(_ cfg: Any?) -> Any? {
                     } else if fcnt < 8 {
                         return "Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir
                     } else {
-                        print("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(Int64(assembled.count)) + " B), " + String(xatListLen(xatCompilerModules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(Int64(sibMap.count)) + " tool defuns (" + String(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (ip < 0 ? "init prefix skipped (unsupported host), " : "init prefix " + String(ip) + " B <= " + String(xatPhase0InitPrefixBudget()) + " B, ") + (xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp")) != nil ? "module lists in sync + size ratchet OK (" : "module lists + size ratchet skipped (scratch --dir without a Makefile) (") + String(slMs) + " ms)")
+                        print("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(Int64(assembled.count)) + " B), " + String(xatListLen(xatCompilerModules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(Int64(sibMap.count)) + " tool defuns (" + String(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + ((ip < 0 ? "init prefix skipped (unsupported host), " : "init prefix " + String(ip) + " B <= " + String(xatPhase0InitPrefixBudget()) + " B, ")) + (((xatStatExists(xatPathJoin(root, "tools/size_ratchet.sexp"))) != nil ? "module lists in sync + size ratchet OK (" : "module lists + size ratchet skipped (scratch --dir without a Makefile) (")) + String(slMs) + " ms)")
                         return nil
                     }
                 }
@@ -3059,7 +3059,7 @@ func xatT18cGuardLoop(_ stk: Any?) -> Any? {
 func xatPhase0T18cGuardSelfcheck() -> Any? {
     if (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)"))) == nil {
         return "auditor self-check: a (&vec i64) parameter was not caught"
-    } else if xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")) != nil {
+    } else if (xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) != nil {
         return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
     } else {
         return nil

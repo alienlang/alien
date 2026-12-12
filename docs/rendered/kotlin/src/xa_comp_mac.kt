@@ -3026,7 +3026,7 @@ fun xaDeclNameBadP(x: Any?): Any? {
 // marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 fun xaParseTypeHdr(hdr: Any?, errpfx: Any?): Any? {
     when {
-        xaDeclNameBadP(if (pairp(hdr)) hdr.first else hdr) != null -> {
+        (xaDeclNameBadP(if (pairp(hdr)) hdr.first else hdr)) != null -> {
             val _sp = xaRecChkDeclName((if (pairp(hdr)) hdr.first else hdr).toString())
             error("Type error: invalid type name " + (if (pairp(hdr)) hdr.first else hdr).toString())
         }
@@ -3301,7 +3301,7 @@ fun xaParseFnTypeEffList(xs: Any?, effset: Any?, checkScope: Any?, mask: Any?, s
                     (checkScope != null && (effset == null || (xaSbHasP(low, effset)) == null)) -> {
                         error("Capability error: undeclared effect variable " + raw)
                     }
-                    xaSbHasP(low, seen) != null -> {
+                    (xaSbHasP(low, seen)) != null -> {
                         return xaParseFnTypeEffList(xs.second, effset, checkScope, mask, seen, evs)
                     }
                     else -> {
@@ -3392,10 +3392,10 @@ fun xaLookupTdeclInfo(nm: Any?, stbl: Any?, isstypes: Any?): Any? {
                 tm != null -> {
                     return listOf(true, tm.first)
                 }
-                xaSbHasP("data:" + nm, stbl) != null -> {
+                (xaSbHasP("data:" + nm, stbl)) != null -> {
                     return listOf(true, 0L)
                 }
-                xaSbHasP("struct:" + nm, stbl) != null -> {
+                (xaSbHasP("struct:" + nm, stbl)) != null -> {
                     return listOf(true, 0L)
                 }
                 else -> {
@@ -3482,7 +3482,7 @@ fun xaTparamShadowedP(low: Any?, stbl: Any?, isstypes: Any?): Any? {
 // outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
 // `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
 fun xaAllTparamsTypeP(low: Any?, stbl: Any?, isstypes: Any?): Any? {
-    return (xaAllTparamsHasP(low, stbl, isstypes) != null &&
+    return ((xaAllTparamsHasP(low, stbl, isstypes)) != null &&
         (xaTparamShadowedP(low, stbl, isstypes)) == null)
 }
 
@@ -3577,7 +3577,7 @@ fun xaIsTypeExprLoop(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_a
                             xaEffTokenName(expr) != null -> {
                                 return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                             }
-                            (intarg == null && xaTypeFbipBaseP(sub(s, 1L, s.length)) != null) -> {
+                            (intarg == null && (xaTypeFbipBaseP(sub(s, 1L, s.length))) != null) -> {
                                 return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                             }
                             else -> {
@@ -3585,7 +3585,7 @@ fun xaIsTypeExprLoop(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_a
                             }
                         }
                     }
-                    xaPrimTypeNameInP(s, stbl, isstypes) != null -> {
+                    (xaPrimTypeNameInP(s, stbl, isstypes)) != null -> {
                         if (s == "values" ||
                             s == "struct" ||
                             s == "data" ||
@@ -3606,7 +3606,7 @@ fun xaIsTypeExprLoop(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_a
                     (tpset != null && (xaSbHasP(s, tpset)) != null) -> {
                         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                     }
-                    (allow_alltp != null && xaAllTparamsTypeP(s, stbl, isstypes) != null) -> {
+                    (allow_alltp != null && (xaAllTparamsTypeP(s, stbl, isstypes)) != null) -> {
                         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                     }
                     else -> {
@@ -3784,7 +3784,7 @@ fun xaIsTypeExprLoop(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_a
                                     return null
                                 }
                             }
-                            ((argc == 2L || (argc == 3L && xaFnEffSyntaxP(nth(2L, args)) != null)) &&
+                            ((argc == 2L || (argc == 3L && (xaFnEffSyntaxP(nth(2L, args))) != null)) &&
                                 xaProperListP(args.first) != null) -> {
                                 return xaIsTypeExprLoop(
                                     xaPushTargsTag(reverse(args.first), true, Pair(Pair(nth(1L, args), true), rem)),
@@ -3800,10 +3800,10 @@ fun xaIsTypeExprLoop(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_a
                             }
                         }
                     }
-                    run {
+                    (run {
                         val aar = xaMacAssocArity(s, stbl, isstypes)
                         (aar != null && aar == argc)
-                    } != null -> {
+                    }) != null -> {
                         return xaIsTypeExprLoop(
                             xaPushTargsTag(reverse(args), true, rem),
                             stbl,
@@ -3883,7 +3883,7 @@ fun xaNormTypeValidateCore(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, a
                             }
                         }
                     }
-                    xaPrimTypeNameInP(s, stbl, isstypes) != null -> {
+                    (xaPrimTypeNameInP(s, stbl, isstypes)) != null -> {
                         when {
                             s == "?" -> {
                                 error("Type error: Type ? expects 1 type argument, got 0")
@@ -3915,7 +3915,7 @@ fun xaNormTypeValidateCore(stk: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, a
                         }
                     }
                     ((tpset != null && (xaSbHasP(s, tpset)) != null) ||
-                        (allow_alltp != null && xaAllTparamsTypeP(s, stbl, isstypes) != null)) -> {
+                        (allow_alltp != null && (xaAllTparamsTypeP(s, stbl, isstypes)) != null)) -> {
                         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                     else -> {
@@ -3971,10 +3971,10 @@ fun xaNormTypeValidateApp(expr: Any?, intarg: Any?, rem: Any?, stbl: Any?, issty
                 pending
             )
         }
-        (intarg != null && xaStrIn(hs, "__xa_ntu", "__xa_ntb") != null) -> {
+        (intarg != null && (xaStrIn(hs, "__xa_ntu", "__xa_ntb")) != null) -> {
             error(if (hs == "__xa_ntb") xaBorPosMsg() else "Type error: uniqueness annotation ! is only allowed at top level")
         }
-        xaStrIn(hs, "__xa_ntu", "__xa_ntb") != null -> {
+        (xaStrIn(hs, "__xa_ntu", "__xa_ntb")) != null -> {
             return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
         }
         xaBorTypeP(expr) != null -> {
@@ -4244,8 +4244,8 @@ fun xaNormTypeValidateRec(expr: Any?, intarg: Any?, rem: Any?, stbl: Any?, issty
         }
         (rv != null &&
             stbl != null &&
-            (tpset != null && xaSbHasP(rv, tpset) != null) == null &&
-            (allow_alltp != null && xaAllTparamsHasP(rv, stbl, isstypes) != null) == null) -> {
+            (tpset != null && (xaSbHasP(rv, tpset)) != null) == null &&
+            (allow_alltp != null && (xaAllTparamsHasP(rv, stbl, isstypes)) != null) == null) -> {
             error("Type error: row variable " + rv + " is not declared in the header")
         }
         else -> {
@@ -4343,7 +4343,7 @@ fun xaNormOrAdd(c: Any?, acc: Any?): Any? {
         (stringp(c) && xaTypIsOptP(c) != null) -> {
             return xaNormOrAdd(xaTypOptInner(c), Pair(acc.first, true))
         }
-        xaNormDescMemberP(c, acc.first) != null -> {
+        (xaNormDescMemberP(c, acc.first)) != null -> {
             return acc
         }
         else -> {
@@ -4435,7 +4435,7 @@ fun xaNormOwnTparamP(typ: Any?, tpset: Any?): Any? {
 // Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 fun xaNormTypeIn(typ: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_alltp: Any?): Any? {
     val resolved = (stbl == null ||
-        xaNormTypeValidateLoop(listOf(Pair(typ, null)), stbl, isstypes, tpset, allow_alltp) != null)
+        (xaNormTypeValidateLoop(listOf(Pair(typ, null)), stbl, isstypes, tpset, allow_alltp)) != null)
     when {
         (resolved == null || typ == null) -> {
             return 0L
@@ -4489,11 +4489,11 @@ fun xaNormTypeIn(typ: Any?, stbl: Any?, isstypes: Any?, tpset: Any?, allow_alltp
             val s = stringDowncase(typ.toString())
             when {
                 ((tpset != null && (xaSbHasP(s, tpset)) != null) ||
-                    (allow_alltp != null && xaAllTparamsTypeP(s, stbl, isstypes) != null)) -> {
+                    (allow_alltp != null && (xaAllTparamsTypeP(s, stbl, isstypes)) != null)) -> {
                     return 0L
                 }
                 (xaNumPrimNameP(s) != null &&
-                    ((xaLookupTdeclInfo(s, stbl, isstypes)) != null || xaTdeclAnyP(s, stbl) != null)) -> {
+                    ((xaLookupTdeclInfo(s, stbl, isstypes)) != null || (xaTdeclAnyP(s, stbl)) != null)) -> {
                     return "struct:" + s
                 }
                 else -> {
@@ -4733,10 +4733,10 @@ fun xaTypCompatCoreP(t1: Any?, t2: Any?): Any? {
         t1 == t2 -> {
             return true
         }
-        xaTypNumWidenOkP(t1, t2) != null -> {
+        (xaTypNumWidenOkP(t1, t2)) != null -> {
             return true
         }
-        xaSymWidenOkP(t1, t2) != null -> {
+        (xaSymWidenOkP(t1, t2)) != null -> {
             return true
         }
         (xaTypRecCodeP(t1) != null || xaTypRecCodeP(t2) != null) -> {
@@ -4778,7 +4778,7 @@ fun xaTypCompatP(t1: Any?, t2: Any?): Any? {
             return xaTypCompatSomeP(t1.second, t2)
         }
         (pairp(t2) && t2.first == "opt") -> {
-            return (t1 == "nil" || xaTypCompatP(t1, t2.second) != null)
+            return (t1 == "nil" || (xaTypCompatP(t1, t2.second)) != null)
         }
         (pairp(t1) && t1.first == "opt") -> {
             return xaTypCompatP(t1.second, t2)
@@ -4922,7 +4922,7 @@ fun xaTypStructGenericP(sname: Any?, mod: Any?): Any? {
 
 // Reports whether a non-generic struct uses the unboxed raw-f64 struct representation.
 fun xaTypStructAllF64P(st: Any?, mod: Any?): Any? {
-    if (stringp(st) == null || xaTypStructGenericP(st, mod) != null) {
+    if (stringp(st) == null || (xaTypStructGenericP(st, mod)) != null) {
         return null
     } else {
         val rec = xaTypStructRec(st, mod)
@@ -4968,7 +4968,7 @@ fun xaTypAllI64FieldsP(ftypes: Any?): Any? {
 
 // Reports whether a non-generic struct uses the unboxed raw-i64 struct representation.
 fun xaTypStructAllI64P(st: Any?, mod: Any?): Any? {
-    if (stringp(st) == null || xaTypStructGenericP(st, mod) != null) {
+    if (stringp(st) == null || (xaTypStructGenericP(st, mod)) != null) {
         return null
     } else {
         val rec = xaTypStructRec(st, mod)
@@ -4997,14 +4997,14 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
             }
         }
         argc == 1L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname, "fx-", "string-length", "char-code", "length", "vec-len", "len",
                 "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len",
                 "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len",
                 "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison",
                 "ffi-handle-free", "ffi-handle-valid-p", "ext-bytes-len", "i64-popcnt",
                 "i64-ctz", "i64-clz"
-            ) != null) {
+            )) != null) {
                 return 1L
             } else {
                 return 0L
@@ -5012,7 +5012,7 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
         }
         argc == 2L -> {
             if (xaWordPure2P(hname) != null ||
-                xaStrIn(
+                (xaStrIn(
                     hname,
                     "fx-",
                     "fx+",
@@ -5046,14 +5046,14 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                     "ext-bytes-u8-at",
                     "ext-bytes-u16-at",
                     "ext-bytes-u32-at"
-                ) != null) {
+                )) != null) {
                 return 1L
             } else {
                 return 0L
             }
         }
         argc == 3L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname,
                 "string-find",
                 "bytes-find-byte",
@@ -5072,14 +5072,14 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "ffi-memset",
                 "ffi-write-f64-vec",
                 "ffi-write-i64-vec"
-            ) != null) {
+            )) != null) {
                 return 1L
             } else {
                 return 0L
             }
         }
         argc == 4L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname,
                 "bytes-find-byte-in",
                 "sys-fd-write-bytes",
@@ -5093,18 +5093,18 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "ffi-write-i64-dec",
                 "ext-bytes-crc32c",
                 "ext-bytes-cmp-str-range"
-            ) != null) {
+            )) != null) {
                 return 1L
             } else {
                 return 0L
             }
         }
         (argc == 5L &&
-            xaStrIn(
+            (xaStrIn(
                 hname, "ffi-copy-at", "ffi-parse-i64-to", "ffi-parse-f64-to",
                 "ffi-read-leb128-to", "ffi-read-zigzag-to", "ffi-read-zigzag-array",
                 "ffi-write-zigzag-from", "ffi-write-zigzag-array"
-            ) != null) -> {
+            )) != null) -> {
             return 1L
         }
         (argc == 6L && hname == "ffi-scan-copy-json-str") -> {
@@ -5119,31 +5119,31 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
     when {
-        (argc == 3L && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != null) -> {
+        (argc == 3L && (xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at")) != null) -> {
             return "bool"
         }
-        (argc == 5L && xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab") != null) -> {
+        (argc == 5L && (xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab")) != null) -> {
             return "bool"
         }
         argc == 1L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp",
                 "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp",
                 "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p",
                 "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close",
                 "secret-slot-live-p"
-            ) != null) {
+            )) != null) {
                 return "bool"
             } else {
                 return 0L
             }
         }
         argc == 2L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname, "eq", "equal", "map-has", "has", "slice-eq", "ext-bytes-eq",
                 "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=",
                 "<", ">", "<=", ">=", "="
-            ) != null) {
+            )) != null) {
                 return "bool"
             } else {
                 return 0L
@@ -5161,29 +5161,29 @@ fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
 // Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
 fun xaTypBuiltinRetStr(hname: Any?, argc: Any?): Any? {
     when {
-        xaStrIn(hname, "string-append", "cat") != null -> {
+        (xaStrIn(hname, "string-append", "cat")) != null -> {
             return "str"
         }
         argc == 1L -> {
-            if (xaStrIn(
+            if ((xaStrIn(
                 hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string",
                 "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file",
                 "strbuf-to-str"
-            ) != null) {
+            )) != null) {
                 return "str"
             } else {
                 return 0L
             }
         }
         argc == 2L -> {
-            if (xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str") != null) {
+            if ((xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str")) != null) {
                 return "str"
             } else {
                 return 0L
             }
         }
         argc == 3L -> {
-            if (xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str") != null) {
+            if ((xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str")) != null) {
                 return "str"
             } else {
                 return 0L
@@ -5211,99 +5211,99 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     return sr
                 }
                 (argc == 2L &&
-                    xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at") != null) -> {
+                    (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at")) != null) -> {
                     return "int"
                 }
-                ((argc == 1L && xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap") != null) ||
+                ((argc == 1L && (xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap")) != null) ||
                     (argc == 3L && hname == "ext-bytes-slice")) -> {
                     return "ext-bytes"
                 }
-                ((argc == 1L && xaStrIn(hname, "strbuf-new", "strbuf-clear!") != null) ||
-                    xaStrbufUpdateP(hname, argc) != null) -> {
+                ((argc == 1L && (xaStrIn(hname, "strbuf-new", "strbuf-clear!")) != null) ||
+                    (xaStrbufUpdateP(hname, argc)) != null) -> {
                     return "strbuf"
                 }
-                ((argc == 1L && xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum") != null) ||
+                ((argc == 1L && (xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum")) != null) ||
                     (argc == 2L &&
-                        xaStrIn(
+                        (xaStrIn(
                             hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot",
                             "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"
-                        ) != null) ||
-                    (argc == 3L && xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel") != null) ||
+                        )) != null) ||
+                    (argc == 3L && (xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel")) != null) ||
                     (argc == 4L &&
-                        xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != null) ||
+                        (xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")) != null) ||
                     (argc == 5L && hname == "f32-vec-dot-at")) -> {
                     return "f64"
                 }
                 ((argc == 1L && hname == "f64-vec-from-list") ||
-                    (argc == 2L && xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale") != null) ||
+                    (argc == 2L && (xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")) != null) ||
                     (argc == 2L && hname == "ffi-read-f64-vec") ||
                     (argc == 3L &&
-                        xaStrIn(
+                        (xaStrIn(
                             hname, "f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1",
                             "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"
-                        ) != null) ||
+                        )) != null) ||
                     (argc == 5L && hname == "f64-vec-scatter-add") ||
                     (argc == 8L && hname == "f32-vec-dot-batch") ||
                     (argc == 9L && hname == "ext-bytes-f32-dot-batch") ||
-                    (argc == 7L && xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge") != null) ||
-                    (argc == 10L && xaStrIn(hname, "f32-beam-step", "f32-beam-search") != null) ||
-                    (argc == 6L && xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows") != null) ||
-                    (argc == 4L && xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search") != null) ||
+                    (argc == 7L && (xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge")) != null) ||
+                    (argc == 10L && (xaStrIn(hname, "f32-beam-step", "f32-beam-search")) != null) ||
+                    (argc == 6L && (xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows")) != null) ||
+                    (argc == 4L && (xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search")) != null) ||
                     (argc == 2L && hname == "f64-beam-pop") ||
                     (argc == 3L && hname == "f64-beam-sort")) -> {
                     return "f64-vec"
                 }
                 ((argc == 1L && hname == "f32-vec-from-list") ||
-                    (argc == 2L && xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale") != null) ||
+                    (argc == 2L && (xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale")) != null) ||
                     (argc == 3L &&
-                        xaStrIn(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec") != null)) -> {
+                        (xaStrIn(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec")) != null)) -> {
                     return "f32-vec"
                 }
                 ((argc == 2L && hname == "i64-vec-make") ||
                     (argc == 1L && hname == "i64-vec-from-list") ||
                     (argc == 2L && hname == "ffi-read-i64-vec") ||
                     (argc == 3L &&
-                        xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec") != null) ||
+                        (xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")) != null) ||
                     (argc == 4L &&
-                        xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != null) ||
+                        (xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != null) ||
                     (argc == 7L && hname == "i64-vec-jpeg-fdct8x8")) -> {
                     return "i64-vec"
                 }
                 ((argc == 1L && hname == "i32-vec-from-list") ||
-                    (argc == 2L && xaStrIn(hname, "i32-vec-make", "i32-vec-add") != null) ||
+                    (argc == 2L && (xaStrIn(hname, "i32-vec-make", "i32-vec-add")) != null) ||
                     (argc == 3L &&
-                        xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec") != null) ||
+                        (xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")) != null) ||
                     (argc == 4L && hname == "i32-vec-filter-sel") ||
                     (argc == 5L &&
-                        xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8") != null) ||
+                        (xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8")) != null) ||
                     (argc == 6L && hname == "i32-vec-vp8l-xform") ||
-                    (argc == 7L && xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block") != null) ||
+                    (argc == 7L && (xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block")) != null) ||
                     (argc == 8L && hname == "u8-vec-resample-h") ||
                     (argc == 10L && hname == "f32-vec-rng-select")) -> {
                     return "i32-vec"
                 }
                 ((argc == 1L && hname == "u8-vec-from-list") ||
-                    (argc == 2L && xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes") != null) ||
+                    (argc == 2L && (xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")) != null) ||
                     (argc == 3L &&
-                        xaStrIn(
+                        (xaStrIn(
                             hname, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56",
                             "fd-mmap-read-u8"
-                        ) != null) ||
+                        )) != null) ||
                     (argc == 4L && hname == "u8-vec-fill") ||
                     (argc == 5L &&
-                        xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != null) ||
+                        (xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")) != null) ||
                     (argc == 6L &&
-                        xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf") != null) ||
-                    (argc == 7L && xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave") != null) ||
+                        (xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf")) != null) ||
+                    (argc == 7L && (xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave")) != null) ||
                     (argc == 8L &&
-                        xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != null) ||
+                        (xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")) != null) ||
                     (argc == 9L && hname == "u8-vec-png-unfilter-row")) -> {
                     return "u8-vec"
                 }
                 (argc == 2L && hname == "ffi-read-cstr") -> {
                     return "opt:str"
                 }
-                (argc == 1L && xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym") != null) -> {
+                (argc == 1L && (xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym")) != null) -> {
                     return "sym"
                 }
                 (argc == 3L && hname == "slice") -> {
@@ -5311,7 +5311,7 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                 }
                 ((argc == 0L && hname == "make-map") ||
                     (argc == 1L && hname == "map-from-pairs") ||
-                    (argc == 2L && xaStrIn(hname, "map-del", "del", "map-merge") != null) ||
+                    (argc == 2L && (xaStrIn(hname, "map-del", "del", "map-merge")) != null) ||
                     (argc == 3L && hname == "map-put")) -> {
                     return "map"
                 }
@@ -5320,21 +5320,22 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 3L && hname == "pvec-set")) -> {
                     return "pvec"
                 }
-                (xaStrIn(
+                ((xaStrIn(
                         hname,
                         "vec",
                         "__xa_par_vec",
                         "xa-jit-sandbox",
                         "xa-jit-sandbox-stats",
                         "xa-jit-sandbox-isolated"
-                    ) != null ||
+                    )) != null ||
                     (argc == 1L && hname == "try-parse-lisp") ||
                     (argc == 2L && hname == "pmap-vec") ||
                     (argc == 1L && hname == "__xa_par_run") ||
                     (argc == 3L && hname == "vec-set")) -> {
                     return "vec"
                 }
-                ((argc == 0L && hname == "self") || (argc == 2L && xaStrIn(hname, "spawn", "make-pid") != null)) -> {
+                ((argc == 0L && hname == "self") ||
+                    (argc == 2L && (xaStrIn(hname, "spawn", "make-pid")) != null)) -> {
                     return "pid"
                 }
                 else -> {

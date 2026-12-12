@@ -275,7 +275,7 @@ pub fn xa_mty_nt_member_p(m: Val, st0: Val) -> Val {
         xa_nt_code_p(m),
         || (
             pairp(m) &&
-            ((head(m) == "g") && (stringp(nth(1, m)) && (!(xa_nt_rep(nth(1, m), st0)).is_none())))
+            ((head(m) == "g") && (stringp(nth(1, m)) && (!((xa_nt_rep(nth(1, m), st0)).is_none()))))
         )
     )
 }
@@ -288,7 +288,7 @@ pub fn xa_mty_classes(m: Val, st0: Val) -> Val {
         xa_mty_base_classes(m, st0)
     } else if (pairp(m) && ((head(m) == "g") || (head(m) == "m"))) {
         let nm = nth(1, m);
-        if (!(xa_nt_rep(nm, st0)).is_none()) {
+        if (!((xa_nt_rep(nm, st0)).is_none())) {
             xa_mty_nt_classes(nm, st0)
         } else if al_truthy(&(xa_gtrec_name_p(nm))) {
             vec!["R"]
@@ -387,7 +387,7 @@ pub fn xa_mty_sub_p(m: Val, tm: Val, cx: Val) -> Val {
     } else if al_truthy(&(xa_mty_holes_p(vec![m], nth(0, cx), 0))) {
         None
     } else {
-        (!(head(xa_gtyp_unify_one(m, tm, nth(3, cx)))).is_none())
+        (!((head(xa_gtyp_unify_one(m, tm, nth(3, cx)))).is_none()))
     }
 }
 
@@ -461,7 +461,7 @@ pub fn xa_mty_exact_loop(stk: Val, cx: Val) -> Val {
             xa_mty_exact_loop(xa_append_fast(xa_mty_members(d, nth(0, cx)), rem), cx)
         } else if al_truthy(&(xa_nt_code_p(d))) {
             None
-        } else if (pairp(d) && (head(d) == "g") && (!(xa_nt_rep(nth(1, d), nth(1, cx))).is_none())) {
+        } else if (pairp(d) && (head(d) == "g") && (!((xa_nt_rep(nth(1, d), nth(1, cx))).is_none()))) {
             None
         } else if stringp(d) {
             if al_truthy(&(xa_typ_is_struct_p(d))) {
@@ -709,7 +709,7 @@ pub fn xa_mty_tm_may_p(tm: Val, m: Val, cls: Val, cx: Val) -> Val {
             xa_str_in(cls, "MAP", "R")
         } else if al_truthy(&(xa_str_in(nm, "pid", "future"))) {
             (cls == concat("K:", nm))
-        } else if (!(xa_nt_rep(nm, nth(1, cx))).is_none()) {
+        } else if (!((xa_nt_rep(nm, nth(1, cx))).is_none())) {
             xa_mty_nt_may_p(nm, m, cls, cx)
         } else {
             xa_mty_nom_may_p(nm, m, cls, cx)
@@ -1615,7 +1615,7 @@ pub fn xa_mty_slot_ok_p(s: Val, f: Val, cx: Val) -> Val {
                 } else {
                     xa_mty_holes_p(vec![s], nth(0, cx), 0)
                 })) {
-                (!(head(xa_gtyp_unify_one(s, f, nth(3, cx)))).is_none())
+                (!((head(xa_gtyp_unify_one(s, f, nth(3, cx)))).is_none()))
             } else {
                 None
             }

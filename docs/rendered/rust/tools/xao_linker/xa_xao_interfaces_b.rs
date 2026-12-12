@@ -69,7 +69,7 @@ pub fn xal_xif_rec_items_ok_p(items: Val, seen: Val) -> bool {
                     if ((xal_list_len(it) == 2) ||
                             ((xal_list_len(it) == 3) &&
                                 symbolp(nth(1, it)) &&
-                                (!(nth(1, it)).is_none()) &&
+                                (!((nth(1, it)).is_none())) &&
                                 (string_downcase((nth(1, it)).to_string()) == ":opt"))) {
                         if (!(al_truthy(&(xal_xif_rec_seen_p(head(it).to_string(), seen))))) {
                             xal_xif_rec_items_ok_p(tail(items), cons(head(it).to_string(), seen))
@@ -1038,7 +1038,7 @@ pub fn xal_xif_refine_plan(idx: Val, mode: Val, pins: Val, imap: Val, ictx: Val,
         let sum_2 = head(sums);
         let pin = al_map_get_or(pins, idx, "");
         let has_iface = if al_truthy(&(rec)) {
-            ((!(al_at(rec, 1)).is_none()) || (!(al_at(rec, 2)).is_none()))
+            ((!((al_at(rec, 1)).is_none())) || (!((al_at(rec, 2)).is_none())))
         } else {
             None
         };
@@ -1463,7 +1463,7 @@ pub fn xal_xif_trait_collide_loop(i: i64, n: i64, imap: XalIdxvecmap, owners: Ha
 pub fn xal_xif_any_trait_p(i: i64, n: i64, imap: XalIdxvecmap) -> bool {
     if (i >= n) {
         None
-    } else if (!(xal_xif_trait_methods_of(al_at(imap.get(i), 1), None)).is_none()) {
+    } else if (!((xal_xif_trait_methods_of(al_at(imap.get(i), 1), None)).is_none())) {
         true
     } else {
         xal_xif_any_trait_p(al_wrap((i + 1)), n, imap)
@@ -1564,7 +1564,7 @@ pub fn xal_prelude_macro_owners_loop(items: Vec<Val>, n_units: i64, acc: HashMap
                 (string_downcase(head(form).to_string()) == "defmacro") &&
                 pairp(tail(form)) &&
                 symbolp(nth(1, form)) &&
-                (!(nth(1, form)).is_none())) {
+                (!((nth(1, form)).is_none()))) {
                 xal_prelude_macro_owners_loop(tail(items), n_units, map_put(acc, string_downcase((nth(1, form)).to_string()), head(tail(it))))
             } else {
                 xal_prelude_macro_owners_loop(tail(items), n_units, acc)

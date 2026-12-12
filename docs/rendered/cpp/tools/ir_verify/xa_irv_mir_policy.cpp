@@ -3713,6 +3713,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (op == int64_t{70}) ||
     (op == int64_t{80}) ||
     (op == int64_t{93}) ||
+    (op == int64_t{260}) ||
     al_truthy(xav_amir_setcc_zext_p(ins, prev_ins)) ||
     (((op == int64_t{24}) || (op == int64_t{27}) || (op == int64_t{163})) &&
       al_equal(xav_i1(ins), xav_i2(ins)))) {
@@ -5590,7 +5591,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return (((ea & int64_t{7}) == int64_t{0}) &&
         (al_fx_add(ea, int64_t{8}) <= int64_t{-16}) &&
         ((xav_cfm_get(al_at_c<16>(st), ea) & int64_t{5}) == int64_t{0}) &&
-        (al_is_null(tag) || al_eq(tag, al_sym("nfx"))));
+        (al_is_null(tag) || al_eq(tag, al_sym("nfx")) || al_eq(tag, al_sym("nfx-nil"))));
     }()));
 }
 

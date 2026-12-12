@@ -665,7 +665,7 @@ function xavAmirAdrCdAlu(ins, prevIns, op, st, cd, rw) {
  */
 // macro
 function xavAmirAdrCdFast(ins, prevIns, op, mkind, base, st, cd0, fpm, amask, aux, rmask, wmask, codeLbls) {
-  return [sym("cond"), [[sym("and"), [sym("fx="), wmask, 0n], [sym("fx="), [sym("map-len"), fpm], 0n], [sym("not"), [sym("fx="), mkind, 2n]], [sym("not"), [sym("or"), [sym("fx="), op, 17n], [sym("fx="), op, 71n], [sym("fx="), op, 79n], [sym("fx="), op, 92n]]]], cd0], [[sym("or"), [sym("fx="), op, 9n], [sym("fx="), op, 18n], [sym("fx="), op, 20n], [sym("fx="), op, 59n]], cd0], [[sym("or"), [sym("fx="), op, 4n], [sym("fx="), op, 15n], [sym("fx="), op, 53n], [sym("and"), [sym("fx="), op, 2n], [sym("fx="), [sym("map-len"), fpm], 0n], [sym("not"), [sym("fx="), base, 4n]], [sym("not"), [sym("fx="), base, 5n]], [sym("not"), [sym("xav-cd-k59-p"), cd0]]]], [sym("let"), [[sym("_clr"), [sym("fxor"), [sym("fxshl"), wmask, 21n], [sym("fxshl"), wmask, 37n]]]], [sym("if"), [sym("fx="), [sym("fxand"), cd0, sym("_clr")], 0n], cd0, [sym("fxand"), cd0, [sym("fxxor"), sym("_clr"), -1n]]]]], [[sym("and"), [sym("fx="), op, 1n], [sym("fx="), [sym("map-len"), fpm], 0n]], [sym("let"), [[sym("_d"), [sym("xav-i1"), ins]], [sym("_s"), [sym("xav-i2"), ins]]], [sym("if"), [sym("or"), [sym("fx="), sym("_d"), 4n], [sym("fx="), sym("_d"), 5n]], cd0, [sym("let*"), [[sym("_db"), [sym("xav-bitm"), sym("_d")]], [sym("_sb"), [sym("xav-bitm"), sym("_s")]], [sym("_clr"), [sym("fxor"), [sym("fxshl"), sym("_db"), 21n], [sym("fxshl"), sym("_db"), 37n]]], [sym("_sa"), [sym("not"), [sym("fx="), [sym("fxand"), [sym("fxor"), 12336n, [sym("fxor"), amask, [sym("fxor"), [sym("fxand"), [sym("fxshr"), aux, 32n], 65535n], [sym("xav-cd-adr"), cd0]]]], sym("_sb")], 0n]]], [sym("_sp"), [sym("not"), [sym("fx="), [sym("fxand"), [sym("xav-cd-ptr60"), cd0], sym("_sb")], 0n]]]], [sym("fxor"), [sym("if"), [sym("fx="), [sym("fxand"), cd0, sym("_clr")], 0n], cd0, [sym("fxand"), cd0, [sym("fxxor"), sym("_clr"), -1n]]], [sym("fxor"), [sym("if"), sym("_sa"), [sym("fxshl"), sym("_db"), 21n], 0n], [sym("if"), sym("_sp"), [sym("fxshl"), sym("_db"), 37n], 0n]]]]]]], [true, [sym("xav-amir-adr-cd-step"), ins, prevIns, st, cd0, [sym("fxor"), rmask, [sym("fxshl"), wmask, 16n]], codeLbls]]];
+  return [sym("cond"), [[sym("and"), [sym("fx="), wmask, 0n], [sym("fx="), [sym("map-len"), fpm], 0n], [sym("not"), [sym("fx="), mkind, 2n]], [sym("not"), [sym("or"), [sym("fx="), op, 17n], [sym("fx="), op, 71n], [sym("fx="), op, 79n], [sym("fx="), op, 92n], [sym("fx="), op, 259n]]]], cd0], [[sym("or"), [sym("fx="), op, 9n], [sym("fx="), op, 18n], [sym("fx="), op, 20n], [sym("fx="), op, 59n]], cd0], [[sym("or"), [sym("fx="), op, 4n], [sym("fx="), op, 15n], [sym("fx="), op, 53n], [sym("and"), [sym("fx="), op, 2n], [sym("fx="), [sym("map-len"), fpm], 0n], [sym("not"), [sym("fx="), base, 4n]], [sym("not"), [sym("fx="), base, 5n]], [sym("not"), [sym("xav-cd-k59-p"), cd0]]]], [sym("let"), [[sym("_clr"), [sym("fxor"), [sym("fxshl"), wmask, 21n], [sym("fxshl"), wmask, 37n]]]], [sym("if"), [sym("fx="), [sym("fxand"), cd0, sym("_clr")], 0n], cd0, [sym("fxand"), cd0, [sym("fxxor"), sym("_clr"), -1n]]]]], [[sym("and"), [sym("fx="), op, 1n], [sym("fx="), [sym("map-len"), fpm], 0n]], [sym("let"), [[sym("_d"), [sym("xav-i1"), ins]], [sym("_s"), [sym("xav-i2"), ins]]], [sym("if"), [sym("or"), [sym("fx="), sym("_d"), 4n], [sym("fx="), sym("_d"), 5n]], cd0, [sym("let*"), [[sym("_db"), [sym("xav-bitm"), sym("_d")]], [sym("_sb"), [sym("xav-bitm"), sym("_s")]], [sym("_clr"), [sym("fxor"), [sym("fxshl"), sym("_db"), 21n], [sym("fxshl"), sym("_db"), 37n]]], [sym("_sa"), [sym("not"), [sym("fx="), [sym("fxand"), [sym("fxor"), 12336n, [sym("fxor"), amask, [sym("fxor"), [sym("fxand"), [sym("fxshr"), aux, 32n], 65535n], [sym("xav-cd-adr"), cd0]]]], sym("_sb")], 0n]]], [sym("_sp"), [sym("not"), [sym("fx="), [sym("fxand"), [sym("xav-cd-ptr60"), cd0], sym("_sb")], 0n]]]], [sym("fxor"), [sym("if"), [sym("fx="), [sym("fxand"), cd0, sym("_clr")], 0n], cd0, [sym("fxand"), cd0, [sym("fxxor"), sym("_clr"), -1n]]], [sym("fxor"), [sym("if"), sym("_sa"), [sym("fxshl"), sym("_db"), 21n], 0n], [sym("if"), sym("_sp"), [sym("fxshl"), sym("_db"), 37n], 0n]]]]]]], [true, [sym("xav-amir-adr-cd-step"), ins, prevIns, st, cd0, [sym("fxor"), rmask, [sym("fxshl"), wmask, 16n]], codeLbls]]];
 }
 
 /**
@@ -773,6 +773,16 @@ function xavAmirAdrCdStep(ins, prevIns, st, cd, rw, codeLbls) {
     case 241n:
     case 242n:
     case 248n:
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
     {
       return cd;
     }
@@ -983,6 +993,7 @@ function xavAmirAdrCdStep(ins, prevIns, st, cd, rw, codeLbls) {
     case 84n:
     case 93n:
     case 132n:
+    case 260n:
     {
       const db = (xavBitm(xavI1(ins)) & 65487n);
       const clr = (al_wrap((db << 21n)) | al_wrap((db << 37n)));
@@ -990,6 +1001,7 @@ function xavAmirAdrCdStep(ins, prevIns, st, cd, rw, codeLbls) {
     }
     case 79n:
     case 92n:
+    case 259n:
     {
       if (((!al_truthy(xavCdK57P(cd))) &&
         (al_truthy(xavAmirAdrRegP(xavI2(ins), al_at(st, 3n), al_at(st, 8n), al_at(st, 10n), cd)) ||

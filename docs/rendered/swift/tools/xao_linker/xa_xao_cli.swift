@@ -714,17 +714,17 @@ func xalStCacheChecks1() -> Any? {
         xalSha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
         xalHash8("abc") == "ba7816bf") {
         return "cache self-test: unexpected SHA-256 hex encoding"
-    } else if !(xalValidPlanPathP("/cache/object.xao2", "/cache") != nil &&
-        xalValidPlanPathP("/cache/.object", "/cache/") != nil &&
-        xalValidPlanPathP("nested/object.xao2", ".") != nil &&
-        !(xalValidPlanPathP("/cache2/object.xao2", "/cache") != nil) &&
-        !(xalValidPlanPathP("/cache/nested/object.xao2", "/cache") != nil) &&
-        !(xalValidPlanPathP("/cache/..", "/cache/") != nil) &&
-        !(xalValidPlanPathP("/cache/", "/cache") != nil) &&
-        !(xalValidPlanPathP("/object.xao2", ".") != nil) &&
-        !(xalValidPlanPathP("nested//object.xao2", ".") != nil) &&
-        !(xalValidPlanPathP("nested/", ".") != nil) &&
-        !(xalValidPlanPathP("object" + bytesByte(0), ".") != nil)) {
+    } else if !((xalValidPlanPathP("/cache/object.xao2", "/cache")) != nil &&
+        (xalValidPlanPathP("/cache/.object", "/cache/")) != nil &&
+        (xalValidPlanPathP("nested/object.xao2", ".")) != nil &&
+        !((xalValidPlanPathP("/cache2/object.xao2", "/cache")) != nil) &&
+        !((xalValidPlanPathP("/cache/nested/object.xao2", "/cache")) != nil) &&
+        !((xalValidPlanPathP("/cache/..", "/cache/")) != nil) &&
+        !((xalValidPlanPathP("/cache/", "/cache")) != nil) &&
+        !((xalValidPlanPathP("/object.xao2", ".")) != nil) &&
+        !((xalValidPlanPathP("nested//object.xao2", ".")) != nil) &&
+        !((xalValidPlanPathP("nested/", ".")) != nil) &&
+        !((xalValidPlanPathP("object" + bytesByte(0), ".")) != nil)) {
         return "cache self-test: plan path validation mismatch"
     } else if !xalStHexOkP(k1) {
         return "cache self-test: manifest key is not a 256-bit hex digest"
@@ -809,11 +809,11 @@ func xalStCacheDirChecks(_ td: String) -> Any? {
         return "cache self-test: old-format sig file was not removed"
     } else if sysStat(oldo) != nil {
         return "cache self-test: old-format 16-hex object was not removed"
-    } else if sysStat(oldp + ".mac") != nil {
+    } else if (sysStat(oldp + ".mac")) != nil {
         return "cache self-test: old-format plan sidecar was left behind"
-    } else if sysStat(olds + ".mac") != nil {
+    } else if (sysStat(olds + ".mac")) != nil {
         return "cache self-test: old-format sig sidecar was left behind"
-    } else if sysStat(oldo + ".mac") != nil {
+    } else if (sysStat(oldo + ".mac")) != nil {
         return "cache self-test: old-format object sidecar was left behind"
     } else if sysStat(orph) != nil {
         return "cache self-test: orphan old-format sidecar was not removed"
@@ -924,15 +924,15 @@ func xalStRefusedDirCheck(_ td: String) -> Any? {
         return "refused-dir self-test: old-format file deleted in a refused dir"
     } else if xalPrepareCacheDir(symc) != nil {
         return "refused-dir self-test: direct symlink cache dir was accepted"
-    } else if xalPrepareCacheDir(xalPathJoin(symc, "sub")) != nil {
+    } else if (xalPrepareCacheDir(xalPathJoin(symc, "sub"))) != nil {
         return "refused-dir self-test: child of symlink cache dir was accepted"
-    } else if xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub")) != nil {
+    } else if (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/sub"))) != nil {
         return "refused-dir self-test: ghost/../sym_cache/sub traversal was accepted"
-    } else if xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/..")) != nil {
+    } else if (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_sym_cache/.."))) != nil {
         return "refused-dir self-test: ghost/../sym_cache/.. traversal was accepted"
-    } else if xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/..")) != nil {
+    } else if (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/.."))) != nil {
         return "refused-dir self-test: ghost/../dang_sym/.. dangling symlink traversal was accepted"
-    } else if xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub")) != nil {
+    } else if (xalPrepareCacheDir(xalPathJoin(td, "refused_ghost/../refused_dang_sym/../sub"))) != nil {
         return "refused-dir self-test: ghost/../dang_sym/../sub dangling symlink traversal was accepted"
     } else if !(pfSym == "bad-cache") {
         return "refused-dir self-test: xal-preflight-build accepted existing 0700 dir under symlink parent"
@@ -942,9 +942,9 @@ func xalStRefusedDirCheck(_ td: String) -> Any? {
         return "refused-dir self-test: relative --cache-dir in symlinked CWD was accepted"
     } else if rCwdEx.0 == 0 {
         return "refused-dir self-test: relative existing --cache-dir in symlinked CWD was accepted"
-    } else if sysStat(xalPathJoin(victim, "sub")) != nil {
+    } else if (sysStat(xalPathJoin(victim, "sub"))) != nil {
         return "refused-dir self-test: sub dir created inside symlink target"
-    } else if sysStat(xalPathJoin(victim, "rel_sub")) != nil {
+    } else if (sysStat(xalPathJoin(victim, "rel_sub"))) != nil {
         return "refused-dir self-test: rel_sub created inside symlink target via CWD"
     } else {
         return nil
@@ -1068,9 +1068,9 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
     if !(setup.0 == 0 && wc[0] == "ok" && ws[0] == "ok" && wm[0] == "ok") {
         return "cache-alias self-test: cannot create fixtures"
     } else {
-        return (xalStAliasExpectHit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory") != nil ||
-            xalStAliasExpectHit("cache-dir-slash", cdir + "/", cdir, kfile, plan, sdir, "cache directory") != nil ||
-            xalStAliasExpectHit(
+        return ((xalStAliasExpectHit("cache-dir", cdir, cdir, kfile, plan, sdir, "cache directory")) != nil ||
+            (xalStAliasExpectHit("cache-dir-slash", cdir + "/", cdir, kfile, plan, sdir, "cache directory")) != nil ||
+            (xalStAliasExpectHit(
                 "cache-dir-dot",
                 xalPathJoin(cdir, "."),
                 cdir,
@@ -1078,8 +1078,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "cache-dir-dotdot",
                 xalPathJoin(cdir, ".."),
                 cdir,
@@ -1087,8 +1087,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "cache-dir-sub-dotdot2",
                 xalPathJoin(cdir, "sub/../.."),
                 cdir,
@@ -1096,13 +1096,13 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit("cache-dir-sym", symCdir, cdir, kfile, plan, sdir, "cache directory") != nil ||
-            xalStAliasExpectHit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file") != nil ||
-            xalStAliasExpectHit("key-sym", symKey, cdir, kfile, plan, sdir, "cache key file") != nil ||
-            xalStAliasExpectHit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file") != nil ||
-            xalStAliasExpectHit("plan-dangling-sym", symPlan, cdir, kfile, plan, sdir, "plan file") != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit("cache-dir-sym", symCdir, cdir, kfile, plan, sdir, "cache directory")) != nil ||
+            (xalStAliasExpectHit("key-file", kfile, cdir, kfile, plan, sdir, "cache key file")) != nil ||
+            (xalStAliasExpectHit("key-sym", symKey, cdir, kfile, plan, sdir, "cache key file")) != nil ||
+            (xalStAliasExpectHit("plan-missing", plan, cdir, kfile, plan, sdir, "plan file")) != nil ||
+            (xalStAliasExpectHit("plan-dangling-sym", symPlan, cdir, kfile, plan, sdir, "plan file")) != nil ||
+            (xalStAliasExpectHit(
                 "cache-new-file",
                 xalPathJoin(cdir, "new.elf"),
                 cdir,
@@ -1110,8 +1110,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "cache-new-sub",
                 xalPathJoin(cdir, "sub/new.elf"),
                 cdir,
@@ -1119,8 +1119,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "cache-sym-new",
                 xalPathJoin(symCdir, "new.elf"),
                 cdir,
@@ -1128,9 +1128,9 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit("cache-dangling-sym", symNew, cdir, kfile, plan, sdir, "cache directory") != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit("cache-dangling-sym", symNew, cdir, kfile, plan, sdir, "cache directory")) != nil ||
+            (xalStAliasExpectHit(
                 "cache-sym-pointing-out",
                 outInCache,
                 cdirSym,
@@ -1138,8 +1138,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 "",
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "cache-sym-pointing-out-slash",
                 outInCache + "/",
                 cdirSym,
@@ -1147,9 +1147,9 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 "",
                 sdir,
                 "cache directory"
-            ) != nil ||
-            xalStAliasExpectHit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory") != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit("stage-dir", sdir, cdir, kfile, plan, sdir, "staging directory")) != nil ||
+            (xalStAliasExpectHit(
                 "stage-file",
                 xalPathJoin(sdir, "compiler"),
                 cdir,
@@ -1157,8 +1157,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "staging directory"
-            ) != nil ||
-            xalStAliasExpectHit(
+            )) != nil ||
+            (xalStAliasExpectHit(
                 "stage-new",
                 xalPathJoin(sdir, "new.elf"),
                 cdir,
@@ -1166,18 +1166,18 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 plan,
                 sdir,
                 "staging directory"
-            ) != nil ||
-            xalStAliasExpectOk("normal-new", xalPathJoin(td, "normal.elf"), cdir, kfile, plan, sdir) != nil ||
-            xalStAliasExpectOk("sibling-prefix", xalPathJoin(cdir2, "sibling.elf"), cdir, kfile, plan, sdir) != nil ||
-            xalStAliasExpectOk(
+            )) != nil ||
+            (xalStAliasExpectOk("normal-new", xalPathJoin(td, "normal.elf"), cdir, kfile, plan, sdir)) != nil ||
+            (xalStAliasExpectOk("sibling-prefix", xalPathJoin(cdir2, "sibling.elf"), cdir, kfile, plan, sdir)) != nil ||
+            (xalStAliasExpectOk(
                 "new-parent-dir",
                 xalPathJoin(td, "fresh_out/normal.elf"),
                 cdir,
                 kfile,
                 plan,
                 sdir
-            ) != nil ||
-            xalBinds(
+            )) != nil ||
+            (xalBinds(
                 (a1(e1)(xalOutputInputAlias(symIn, [comp, man, src])))(
                     a2(e2)(xalOutputInputAlias(symDangIn, [xalPathJoin(td, "not_yet.aln")])),
                     a3(e3)(xalOutputInputAlias(xalPathJoin(symDir, "u.aln"), [comp, man, src])),
@@ -1196,7 +1196,7 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                         return nil
                     }
                 }())
-            ) != nil ||
+            )) != nil ||
             ({
                 let lfPath = xalPathJoin(td, "line\nbreak.aln")
                 let (alias, err) = xalOutputInputAlias(lfPath, [comp, lfPath, src])
@@ -1208,37 +1208,37 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
             }()) != nil ||
             ({
                 let fakeComp = [comp, "ck", comp, "0123456789abcdef0123456789abcdef", "x86_64-linux", kfile, sdir]
-                if xalStLacksP(
+                if (xalStLacksP(
                     xalErrOf(xalBuildManifestPrivate(man, plan, fakeComp, cdir, (1, 65536))),
                     "plan file"
-                ) != nil {
+                )) != nil {
                     return "cache-alias private: plan file not rejected"
-                } else if xalStLacksP(
+                } else if (xalStLacksP(
                     xalErrOf(xalBuildManifestPrivate(man, symPlan, fakeComp, cdir, (1, 65536))),
                     "plan file"
-                ) != nil {
+                )) != nil {
                     return "cache-alias private: dangling plan symlink not rejected"
-                } else if xalStLacksP(
+                } else if (xalStLacksP(
                     xalErrOf(xalBuildManifestPrivate(man, kfile, fakeComp, cdir, (1, 65536))),
                     "key file"
-                ) != nil {
+                )) != nil {
                     return "cache-alias private: key file not rejected"
-                } else if xalStLacksP(
+                } else if (xalStLacksP(
                     xalErrOf(xalBuildManifestPrivate(man, xalPathJoin(sdir, "new.elf"), fakeComp, cdir, (1, 65536))),
                     "staging directory"
-                ) != nil {
+                )) != nil {
                     return "cache-alias private: staging path not rejected"
                 } else {
                     return nil
                 }
             }()) != nil ||
-            xalStCliAliasReject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases") != nil ||
-            xalStCliAliasReject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file") != nil ||
-            xalStCliAliasReject("cli-sym-key", exe, kfile, man, comp, cdir, symKey, "cache key file") != nil ||
-            xalStCliAliasReject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file") != nil ||
-            xalStCliAliasReject("cli-sym-plan", exe, kfile, man, comp, cdir, symPlan, "plan file") != nil ||
-            xalStCliAliasReject("cli-sym-new", exe, kfile, man, comp, cdir, symNew, "cache directory") != nil ||
-            xalStCliAliasReject(
+            (xalStCliAliasReject("cli-cdir", exe, kfile, man, comp, cdir, cdir, "XAO output aliases")) != nil ||
+            (xalStCliAliasReject("cli-key", exe, kfile, man, comp, cdir, kfile, "cache key file")) != nil ||
+            (xalStCliAliasReject("cli-sym-key", exe, kfile, man, comp, cdir, symKey, "cache key file")) != nil ||
+            (xalStCliAliasReject("cli-plan", exe, kfile, man, comp, cdir, plan, "plan file")) != nil ||
+            (xalStCliAliasReject("cli-sym-plan", exe, kfile, man, comp, cdir, symPlan, "plan file")) != nil ||
+            (xalStCliAliasReject("cli-sym-new", exe, kfile, man, comp, cdir, symNew, "cache directory")) != nil ||
+            (xalStCliAliasReject(
                 "cli-sub-in-cache",
                 exe,
                 kfile,
@@ -1247,8 +1247,8 @@ func xalStCacheAliasChecks(_ td: String) -> Any? {
                 cdir,
                 xalPathJoin(cdir, "sub/evil"),
                 "cache directory"
-            ) != nil ||
-            (sysStat(xalPathJoin(cdir, "sub")) != nil ? "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" : nil) != nil ||
+            )) != nil ||
+            ((sysStat(xalPathJoin(cdir, "sub"))) != nil ? "cache-alias CLI: staging created subdirectory inside cache-dir before rejecting --out-elf" : nil) != nil ||
             ({
                 let rd = sysExec(
                     [
@@ -1505,15 +1505,15 @@ func xalStA64Xao6AndParse() -> Any? {
                 return "unaligned TEXT_REL_A64_CALL26 was not rejected"
             } else if (xalErrOf(xalParseXao1("XAO1 o_bad_\nARCH aarch64\nTEXT_LEN 3\nTEXT_HEX 010203\nEND\n"))) == nil {
                 return "non-4B-aligned AArch64 .text was not rejected"
-            } else if xalStLacksP(
+            } else if (xalStLacksP(
                 xalErrOf(xalParseXao1("XAO1 o_dup_\nARCH aarch64\nARCH aarch64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")),
                 "Duplicate ARCH directive in XAO1"
-            ) != nil {
+            )) != nil {
                 return "duplicate ARCH directive was not rejected"
-            } else if xalStLacksP(
+            } else if (xalStLacksP(
                 xalErrOf(xalParseXao1("XAO1 o_dup2_\nARCH aarch64\nARCH x86_64\nTEXT_LEN 4\nTEXT_HEX 1f2003d5\nEND\n")),
                 "Duplicate ARCH directive in XAO1"
-            ) != nil {
+            )) != nil {
                 return "conflicting ARCH directive was not rejected"
             } else if (xalErrOf(xalParseXao1("XAO1 o_bad_\nINIT NONE\nTEXT_LEN 4\nTEXT_HEX c3909090\nTEXT_DEF o_bad_fn 10000\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"))) == nil {
                 return "out-of-bounds private TEXT_DEF was not rejected"
@@ -1564,12 +1564,12 @@ func xalStA64LinkAndRelocs() -> Any? {
     let (p1, e1) = xalParseXao1(rtTxt)
     let (p2, e2) = xalParseXao1(o2Txt)
     if (e1 != nil || e2 != nil) {
-        return "a64 link parse failed: " + (e1 != nil || e2 != nil)
+        return "a64 link parse failed: " + ((e1 != nil || e2 != nil))
     } else {
         let (q1, d1) = xalDecodeXao2(xalEncodeXao2(p1))
         let (q2, d2) = xalDecodeXao2(xalEncodeXao2(p2))
         if (d1 != nil || d2 != nil) {
-            return "a64 link XAO7 failed: " + (d1 != nil || d2 != nil)
+            return "a64 link XAO7 failed: " + ((d1 != nil || d2 != nil))
         } else {
             let (td, tdErr) = xalMktempDir("xa_a64_linktest")
             if tdErr != nil {
@@ -1699,7 +1699,7 @@ func xalStA64VeneerAndGuards() -> Any? {
     )
     let (_ms, merr) = xalLinkXaoObjects([qX64, qO2], "/dev/null", 0, 1)
     if !(merr == "Cannot link mixed x86-64 and aarch64 objects") {
-        return "a64 mixed-arch guard mismatch: " + (merr != nil || "nil" != nil)
+        return "a64 mixed-arch guard mismatch: " + ((merr != nil || "nil" != nil))
     } else {
         let (td, tdErr) = xalMktempDir("xa_a64_veneer")
         if tdErr != nil {
@@ -1863,15 +1863,15 @@ func xalStA64FwdVeneerAndGuards() -> Any? {
                 return "a64 forward veneer bl mismatch: " + String(wBl)
             } else if !(v0 == expV0 && v1 == expV1 && v2 == expV2 && v3 == expV3) {
                 return "a64 forward veneer x16 words mismatch"
-            } else if xalStLacksP(
+            } else if (xalStLacksP(
                 xalErrOf(xalLinkXaoObjects([onop], "/dev/null", 65536, 1)),
                 "invalid AArch64 ADR21 template or rd=31"
-            ) != nil {
+            )) != nil {
                 return "a64 ADR21 NOP;NOP template was not rejected"
-            } else if xalStLacksP(
+            } else if (xalStLacksP(
                 xalErrOf(xalLinkXaoObjects([oxzr], "/dev/null", 65536, 1)),
                 "invalid AArch64 ADR21 template or rd=31"
-            ) != nil {
+            )) != nil {
                 return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
             } else if !(xalNormTarget("arm64-linux") == "aarch64-linux" &&
                 xalNormTarget("aarch64") == "aarch64-linux" &&
@@ -2116,7 +2116,7 @@ func xalStBtblShortCloGuards(_ rx1: [Any]) -> Any? {
     } else if es3 == nil {
         return "short local BTBL global closure (< 16B) was not rejected at parse time"
     } else if (eoaS != nil || eobS != nil || eoaOk != nil || eobOk != nil) {
-        return "cross-object BTBL fixture parse failed: " + (eoaS != nil || eobS != nil || eoaOk != nil || eobOk != nil)
+        return "cross-object BTBL fixture parse failed: " + ((eoaS != nil || eobS != nil || eoaOk != nil || eobOk != nil))
     } else {
         let xshortRes = xaTry({ xalLinkXaoObjects([rx1, oaShort, obShort], "/dev/null", 65536, 1) })
         let badExpBin = bytesConcat([bytesU32(1), "f", bytesU32(16), bytesU32(0), bytesU32(0)])
@@ -2213,10 +2213,10 @@ func xalStBtblAndXao7() -> Any? {
         return "unaligned AArch64 USER_TEXT_END was not rejected"
     } else if (xalErrOf(xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nBTBL @cdata+999 @cdata+0\nEND\n"))) == nil {
         return "out-of-bounds BTBL @cdata offset was not rejected"
-    } else if xalStLacksP(
+    } else if (xalStLacksP(
         xalErrOf(xalParseXao1("XAO1 o_b_\nTEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 8\nCDATA_HEX 0000000000000000\nEXPORT f @cdata+4 @cdata+0 0\nEND\n")),
         "EXPORT @cdata offset out of range"
-    ) != nil {
+    )) != nil {
         return "out-of-bounds EXPORT @cdata offset was not rejected"
     } else {
         return xalBinds(
@@ -2227,7 +2227,7 @@ func xalStBtblAndXao7() -> Any? {
             ),
             ({
                 if (er1 != nil || eo1 != nil || era1 != nil || eoa1 != nil) {
-                    return "btbl XAO1 parse failed: " + (er1 != nil || eo1 != nil || era1 != nil || eoa1 != nil)
+                    return "btbl XAO1 parse failed: " + ((er1 != nil || eo1 != nil || era1 != nil || eoa1 != nil))
                 } else {
                     let gerr = xalStBtblShortCloGuards(rx1)
                     if gerr != nil {
@@ -2238,8 +2238,8 @@ func xalStBtblAndXao7() -> Any? {
                         let (dx1, edx1) = xalDecodeXao2(ex1)
                         let (da1, eda1) = xalDecodeXao2(ea1)
                         if (edx1 != nil || eda1 != nil) {
-                            return "btbl XAO7 decode failed: " + (edx1 != nil || eda1 != nil)
-                        } else if (!(stringEqAt(ex1, 0, "XAO7") != nil) || !(stringEqAt(ea1, 0, "XAO7") != nil)) {
+                            return "btbl XAO7 decode failed: " + ((edx1 != nil || eda1 != nil))
+                        } else if (!((stringEqAt(ex1, 0, "XAO7")) != nil) || !((stringEqAt(ea1, 0, "XAO7")) != nil)) {
                             return "XAO7 magic missing from encoded object"
                         } else if (!(Int64(dx1.count) == 27) || !(dx1[24] == 12) || Int64(dx1[23].count) == 0) {
                             return "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch"
@@ -2262,7 +2262,7 @@ func xalStBtblAndXao7() -> Any? {
                                     ),
                                     ({
                                         if (eo2 != nil || eoa2 != nil) {
-                                            return "btbl XAO1 round-trip parse failed: " + (eo2 != nil || eoa2 != nil)
+                                            return "btbl XAO1 round-trip parse failed: " + ((eo2 != nil || eoa2 != nil))
                                         } else {
                                             let (td, tdErr) = xalMktempDir("xa_btbl_test")
                                             if tdErr != nil {
@@ -2274,7 +2274,7 @@ func xalStBtblAndXao7() -> Any? {
                                                 let (_s2, l2) = xalLinkXaoObjects([ra2, oa2], elfA64, 65536, 1)
                                                 if (l1 != nil || l2 != nil) {
                                                     xalRmTempDir(td)
-                                                    return "btbl link failed: " + (l1 != nil || l2 != nil)
+                                                    return "btbl link failed: " + ((l1 != nil || l2 != nil))
                                                 } else {
                                                     let bx = readFile(elfX64)
                                                     let ba = readFile(elfA64)
@@ -2334,16 +2334,16 @@ func xalStBtblFraming() -> Any? {
     let local = clo + name
     let extFirst = ext + name + local
     let extLast = local + clo + ext
-    if !(xalValidateBtblBin(local, 0, 8, 16) != nil) {
+    if !((xalValidateBtblBin(local, 0, 8, 16)) != nil) {
         return "Local BTBL boundary offsets were rejected"
-    } else if (xalValidateBtblBin(local, 0, 8, 15) != nil ||
-        xalValidateBtblBin(clo + bytesU32(16), 0, 8, 16) != nil ||
-        xalValidateBtblBin(local, 0, 7, 16) != nil) {
+    } else if ((xalValidateBtblBin(local, 0, 8, 15)) != nil ||
+        (xalValidateBtblBin(clo + bytesU32(16), 0, 8, 16)) != nil ||
+        (xalValidateBtblBin(local, 0, 7, 16)) != nil) {
         return "Invalid local BTBL framing or offset was accepted"
-    } else if !(xalValidateBtblBin(extFirst, 0, Int64(extFirst.count), 16) != nil &&
-        xalValidateBtblBin(extLast, 0, Int64(extLast.count), 16) != nil) {
+    } else if !((xalValidateBtblBin(extFirst, 0, Int64(extFirst.count), 16)) != nil &&
+        (xalValidateBtblBin(extLast, 0, Int64(extLast.count), 16)) != nil) {
         return "Mixed local/external BTBL framing was rejected"
-    } else if xalValidateBtblBin(extLast, 0, Int64(extLast.count) - 1, 16) != nil {
+    } else if (xalValidateBtblBin(extLast, 0, Int64(extLast.count) - 1, 16)) != nil {
         return "Truncated external BTBL field was accepted"
     } else {
         return nil
@@ -2528,7 +2528,7 @@ func xalStXifBackends(_ td: String, _ comp: String, _ man: String, _ targets: Xa
                 if (err != nil && stringFind(err, want, 0) >= 0) {
                     return nil
                 } else {
-                    return "expected " + want + ", got " + (err != nil || "success" != nil)
+                    return "expected " + want + ", got " + ((err != nil || "success" != nil))
                 }
             } else if err != nil {
                 return err
@@ -2585,7 +2585,7 @@ func xalStWhichIn(_ nm: String, _ dirs: XalStrlist) -> String {
     } else {
         let p = dirs.0 + "/" + nm
         let st = sysStat(p)
-        if (st != nil && !(nth(3, st) != nil) && !((nth(2, st) & 73) == 0)) {
+        if (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0)) {
             return p
         } else {
             return xalStWhichIn(nm, dirs.1)
@@ -2631,7 +2631,7 @@ func xalStFindQemu() -> String {
 /// Cover provisional fields, late Wave-2 activation, reserved twin defs/structs/ADTs/macros, and module flattening.
 // !caps: (!io !fs !exec !actors !try)
 func xalStXifResolution(_ comp: String) -> Any? {
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit fields",
             [
@@ -2641,22 +2641,22 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "((1.5 42) 24)",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "undefined generic field",
             ["(struct Hold (b (Missing i64)))", "(def main () 42)"],
             "unknown parameterized type missing",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "wrong sibling type arity",
             ["(struct (Box a) (val a))", "(struct Hold (b (Box i64 str))) (def main () 42)"],
             "Type box expects 1 type argument, got 2",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "caller-owned Wave-2 alias",
             [
@@ -2665,15 +2665,15 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "7",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved parser twin",
             ["(def xa-std-parse-lisp-try (s) nil)", "(def main () 42)"],
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved parser twin via data",
             [
@@ -2682,57 +2682,57 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved pvec len via data",
             ["(data Fake (xa-pvec-len (x any)))", "(def main () (xa-pvec-len (pvec-empty)))"],
             "Reserved internal name: xa-pvec-len",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved pvec pred via struct",
             ["(struct xa-pvec-ok (v i64))", "(def main () (xa-pvec-ok-p (pvec-empty)))"],
             "Reserved internal name: xa-pvec-ok-p",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved pvec acc via struct",
             ["(struct xa-pvec (len i64) (ref i64))", "(def main () (xa-pvec-len (pvec-empty)))"],
             "Reserved internal name: xa-pvec-len",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved parser acc via struct",
             ["(struct xa-std-parse-lisp (try i64))", "(def main () (xa-std-parse-lisp-try \"(+ 1 2)\"))"],
             "Reserved internal name: xa-std-parse-lisp-try",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "reserved pvec len via defmacro",
             ["(defmacro xa-pvec-len (x) 999)", "(def main () (xa-pvec-len (pvec-empty)))"],
             "reserved name",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit macro with mixed-case head",
             ["(DeFmAcRo inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit macro with escaped head",
             ["(|def\\macro| inc1 (x) `(+ ,x 1))", "(def main () (inc1 41))"],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "module field and macro prelude",
             [
@@ -2742,8 +2742,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "3.5",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "module field with outer type and sibling import",
             [
@@ -2753,8 +2753,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "(2.5 99)",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "genuine 2-field module import collision still rejected",
             [
@@ -2763,8 +2763,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "conflicts with local definition in b",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-poly direct effectful fn arg",
             [
@@ -2774,8 +2774,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-poly missing caller cap rejected",
             [
@@ -2785,8 +2785,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "requires !io",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "untyped cross-unit multiple values",
             [
@@ -2796,8 +2796,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "((1 2) (1 2) (5 6 7) done)",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit &rest packing (bare and typed, direct and apply)",
             [
@@ -2807,8 +2807,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "private defmacro with cross-unit module import",
             [
@@ -2818,8 +2818,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "private defmacro with unqualified cross-unit import",
             [
@@ -2829,8 +2829,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "private defmacro calling imported sibling pure helper",
             [
@@ -2840,8 +2840,8 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "42",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "chained private-macro helper called by needed sibling private macro",
             [
@@ -2851,7 +2851,7 @@ func xalStXifResolution(_ comp: String) -> Any? {
             ],
             "42",
             nil
-        ) != nil)
+        )) != nil)
 }
 
 /// Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
@@ -2864,7 +2864,7 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
     let implI64 = "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n"
     let bimplL = "(impl ((a Ord)) (Ord (list a)) (def cmp ((x (list a)) (y (list a))) -> i64 (- (len x) (len y))))\n"
     let implStr = "(impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n"
-    return (xalStXifBuild(
+    return ((xalStXifBuild(
             comp,
             "cross-unit trait call and constrained generic",
             [
@@ -2873,8 +2873,8 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
             ],
             "(7 8)",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "cross-unit effect-polymorphic constrained generic",
             [
@@ -2883,15 +2883,15 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
             ],
             "7",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "one trait implemented for two types across units",
             [traitU, implI64, implStr, "(def main () -> (list i64) (list (cmp 9 2) (cmp \"abc\" \"d\")))\n"],
             "(7 2)",
             nil
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "duplicate cross-unit impl rejected",
             [
@@ -2902,8 +2902,8 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
             ],
             "duplicate impl of trait",
             true
-        ) != nil ||
-        xalStXifBuild(
+        )) != nil ||
+        (xalStXifBuild(
             comp,
             "duplicate cross-unit blanket impl rejected",
             [
@@ -2912,7 +2912,7 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
             ],
             "duplicate impl of trait",
             true
-        ) != nil)
+        )) != nil)
 }
 
 /// Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
@@ -2921,7 +2921,7 @@ func xalStXifT9cCrossUnit(_ comp: String) -> Any? {
 // !caps: (!io !fs !exec !actors !try)
 func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
     let tgts = ["x86_64-linux", "aarch64-linux"]
-    return (xalStXifBuildOn(
+    return ((xalStXifBuildOn(
             comp,
             "whole-program ADT tag bases across colliding units",
             [
@@ -2934,8 +2934,8 @@ func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT field naming a sibling isolated at its pinned base",
             [
@@ -2948,8 +2948,8 @@ func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT field naming a generic sibling",
             [
@@ -2962,8 +2962,8 @@ func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "pinned ADT fields naming two siblings isolated at one base",
             [
@@ -2976,8 +2976,8 @@ func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "mutual and chained colliding ADTs across units",
             [
@@ -2992,7 +2992,7 @@ func xalStXifAdtBases(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil)
+        )) != nil)
 }
 
 /// Reject malformed/wraparound XAO1 directives, invalid XAO7 headers, malformed XIF1 meta/sig/trigger lines, and non-converging refinement.
@@ -3085,7 +3085,7 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
     let nireU1 = "(data Nire Red Green)"
     let clsU2 = "(def classify (c) (match c (Red 'red) (Green 'green) (_ 'other))) (def main () (list (classify (get-leak)) (classify (get-leak2)) (green-p (get-leak)) (nire-p (get-leak))))"
     return (xalStR16Malformed() != nil ||
-        xalStXifBuildOn(
+        (xalStXifBuildOn(
             comp,
             "r16 diamond cross-unit module import + raw-f64 struct",
             [
@@ -3098,8 +3098,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 cyclic cross-unit module imports",
             [
@@ -3111,8 +3111,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 3-hop module alias chain + 1-field raw-f64 struct",
             [
@@ -3125,8 +3125,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain + 1-field raw-f64 struct",
             xalStR18AliasChain(
@@ -3137,8 +3137,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain rejects wrong 2-arg ctor call",
             xalStR18AliasChain(9, "(import mw) (def main () (make-w 3.5 9.25))"),
@@ -3146,8 +3146,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             true,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 9-hop module alias chain rejects wrong 2-field struct pattern",
             xalStR18AliasChain(
@@ -3158,8 +3158,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             true,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 12-hop module alias chain + 1-field raw-f64 struct",
             xalStR18AliasChain(
@@ -3170,8 +3170,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 cross-unit imported ADT + defmacro",
             [
@@ -3182,8 +3182,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 duplicate module across units rejected",
             [
@@ -3195,8 +3195,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             true,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private struct ctor/accessor blocked",
             [
@@ -3207,8 +3207,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             true,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private opaque struct pass-through ok",
             [
@@ -3219,8 +3219,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 module private opaque struct external match blocked",
             [
@@ -3231,8 +3231,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             true,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (private first, hash 46197)",
             [privU0, nireU1, clsU2],
@@ -3240,8 +3240,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (public first, private pinned)",
             [nireU1, privU0, clsU2],
@@ -3249,8 +3249,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r18 colliding private module ADT vs public ADT (differing variant arities)",
             [privU0Ar, nireU1, clsU2],
@@ -3258,8 +3258,8 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil ||
-        xalStXifBuildOn(
+        )) != nil ||
+        (xalStXifBuildOn(
             comp,
             "r16 concrete effect fn param + alias + funcall/apply",
             [
@@ -3272,7 +3272,7 @@ func xalStR16XaoChecks(_ comp: String, _ qemu: String) -> Any? {
             nil,
             tgts,
             qemu
-        ) != nil)
+        )) != nil)
 }
 
 /// Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
@@ -3324,8 +3324,8 @@ private func xalStVerifyIr(_ comp: String) -> String? {
         ]
         let modes = [nil, true, true, nil]
         let misses = [2, 2, 0, 0]
-        let problem = (xalStVerifyIrModes(argv, modes, misses) != nil ||
-            xalStVerifyIrModes(append(argv, ["--target", "aarch64-linux"]), modes, misses) != nil)
+        let problem = ((xalStVerifyIrModes(argv, modes, misses)) != nil ||
+            (xalStVerifyIrModes(append(argv, ["--target", "aarch64-linux"]), modes, misses)) != nil)
         xalRmTempDir(td)
         return problem
     }
@@ -3342,7 +3342,7 @@ func xalRunSelfTestAll(_ comp: String) -> Any? {
     if xalRcCorpusPath() == nil {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     }
-    print((rerr == nil ? "[PASS] " : "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + (rerr == nil ? "" : ": " + rerr))
+    print(((rerr == nil ? "[PASS] " : "[FAIL] ")) + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ((rerr == nil ? "" : ": " + rerr)))
     let ierr = ({
         if rerr != nil {
             return rerr
@@ -3368,8 +3368,8 @@ func xalRunSelfTestAll(_ comp: String) -> Any? {
                             return print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                         }
                     }())
-                    let r16err = (xalStR16XaoChecks(c, qemu) != nil ||
-                        xalStXifT14CrossUnit(c, qemu) != nil ||
+                    let r16err = ((xalStR16XaoChecks(c, qemu)) != nil ||
+                        (xalStXifT14CrossUnit(c, qemu)) != nil ||
                         xalStT18cXif(c) != nil)
                     if r16err != nil {
                         return r16err

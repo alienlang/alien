@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 22 fns, 0 structs | 5 effectful]
-% effects: sys-exec=2
+% effects: sys-exec=3
 -module(alien_mod).
 -export([xal_as_translate_str/2, xal_as_axioms_strict_p/3, xal_as_run_lean_strict/5, xal_st_run_alien_s/2]).
 
@@ -505,12 +505,66 @@ xal_as_st_cli_check(AsDir, Src) ->
     end,
     ExM = xal_as_exec_self(["--alien-s", "--file", SrcPath, "--module", "Foo.end"]),
     ExP = xal_as_exec_self(["--alien-s", "--file", SrcPath, "--import-prelude", "--prelude-module", "Foo.Bar"]),
+    PureP = (AsDir ++ "/pure_mod.aln"),
+    _Wp = write_file(PureP, "(def f ((x i64)) -> i64 (+ x 1))\n"),
+    ExPm = xal_as_exec_self(["--file", PureP, "--module", "Bad\naxiom evil : False"]),
+    BadletP = (AsDir ++ "/bad_let.aln"),
+    _Wb = write_file(BadletP, "(def f () (let (x) x))\n"),
+    ExBl = xal_as_exec_self(["--file", BadletP]),
+    BlOk = ((not (al_nth(0, ExBl) =:= 0)) andalso
+        (not al_truthy(xal_str_contains_p(al_nth(2, ExBl), "Backtrace")))),
+    SymTgt = (AsDir ++ "/sym_tgt.txt"),
+    SymOut = (AsDir ++ "/sym.out"),
+    _Wtgt = write_file(SymTgt, "KEEP"),
+    _Wln = sys_exec(["/bin/ln", "-s", SymTgt, SymOut], ""),
+    ExSym = xal_as_exec_self(["--file", PureP, "--out", SymOut]),
+    SymOk = ((not (al_nth(0, ExSym) =:= 0)) andalso (read_file(SymTgt) =:= "KEEP")),
+    ExAli = xal_as_exec_self(["--file", PureP, "--out", PureP]),
+    AliOk = case (not (al_nth(0, ExAli) =:= 0)) of
+        true ->
+            xal_str_contains_p(read_file(PureP), "(def f");
+        false -> nil
+    end,
+    ExDir = xal_as_exec_self(["--file", PureP, "--out", AsDir]),
+    DirOk = ((not (al_nth(0, ExDir) =:= 0)) andalso
+        (not al_truthy(xal_str_contains_p(al_nth(2, ExDir), "Backtrace")))),
+    ExDd = xal_as_exec_self(["--file", PureP, "--", "--bogus"]),
+    DdOk = (not (al_nth(0, ExDd) =:= 0)),
     Ok = case al_truthy(GenOk) of
         true ->
-            ((al_nth(0, ExOk) =:= 0) andalso
-                (not (al_nth(0, ExBad) =:= 0)) andalso
-                (not (al_nth(0, ExM) =:= 0)) andalso
-                (not (al_nth(0, ExP) =:= 0)));
+            case (al_nth(0, ExOk) =:= 0) of
+                true ->
+                    case (not (al_nth(0, ExBad) =:= 0)) of
+                        true ->
+                            case (not (al_nth(0, ExM) =:= 0)) of
+                                true ->
+                                    case (not (al_nth(0, ExP) =:= 0)) of
+                                        true ->
+                                            case (not (al_nth(0, ExPm) =:= 0)) of
+                                                true ->
+                                                    case al_truthy(BlOk) of
+                                                        true ->
+                                                            case al_truthy(SymOk) of
+                                                                true ->
+                                                                    case al_truthy(AliOk) of
+                                                                        true ->
+                                                                            case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end,
     xal_st_report(

@@ -479,7 +479,7 @@ fun xaeCapsPushForms(fs: Any?, locals: Any?, rem: Any?): Any? {
 
 // True when `h` names a local of the scan or a binding of the closure's captured environment.
 fun xaeCapsLocalP(h: Any?, locals: Any?, clenv: Any?): Boolean {
-    return (xaeMemq(h, locals) != null || (xaeLenvFind(h, clenv)) != null)
+    return ((xaeMemq(h, locals)) != null || (xaeLenvFind(h, clenv)) != null)
 }
 
 // Special forms the lambda scan reads through (their operands are expressions).
@@ -748,7 +748,7 @@ fun xaeBiCapName2(nm: String): Any? {
         (nm == "sys-fd-read-ptr" || nm == "sys-fd-read-exact-ptr" || nm == "sys-fd-write-ptr") -> {
             return "io+ffi"
         }
-        (xaeStrPfxP(nm, "ffi-") != null &&
+        ((xaeStrPfxP(nm, "ffi-")) != null &&
             !(nm == "ffi-null-ptr") &&
             !(nm == "ffi-ptr-null?") &&
             !(nm == "ffi-callback")) -> {
@@ -757,20 +757,20 @@ fun xaeBiCapName2(nm: String): Any? {
         (nm == "fd-pread" ||
             nm == "fd-pread-u8" ||
             nm == "fd-size" ||
-            xaeStrPfxP(nm, "fd-mmap") != null ||
+            (xaeStrPfxP(nm, "fd-mmap")) != null ||
             nm == "fd-munmap") -> {
             return "fs-ro"
         }
-        xaeStrPfxP(nm, "fd-") != null -> {
+        (xaeStrPfxP(nm, "fd-")) != null -> {
             return "fs-rw"
         }
-        (xaeStrPfxP(nm, "unix-") != null || xaeStrPfxP(nm, "shm-ring-") != null) -> {
+        ((xaeStrPfxP(nm, "unix-")) != null || (xaeStrPfxP(nm, "shm-ring-")) != null) -> {
             return "net"
         }
         (nm == "uring-batch-pwrite-sync" || nm == "uring-ring-pwrite-sync") -> {
             return "fs-rw"
         }
-        xaeStrPfxP(nm, "uring-") != null -> {
+        (xaeStrPfxP(nm, "uring-")) != null -> {
             return "fs-ro"
         }
         else -> {

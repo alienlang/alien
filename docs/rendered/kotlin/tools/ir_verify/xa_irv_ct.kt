@@ -389,8 +389,8 @@ fun xcbArithSrc(r: Any?): Any? {
 
 // Sink checks for a memory operand [base + idx*scale + disp]: secret base or index registers leak the address.
 fun xcbAddrCheck(c: XaiCfgMap, st: Any?, b: Long, ix: Long, idx: Long): XaiCfgMap {
-    val c1 = if (xctS(xcbReg(st, b)) != null) xctViol(c, xcbWhere(c, idx) + ": secret base address register in memory operand") else c
-    if (ix >= 0L && xctS(xcbReg(st, ix)) != null) {
+    val c1 = if ((xctS(xcbReg(st, b))) != null) xctViol(c, xcbWhere(c, idx) + ": secret base address register in memory operand") else c
+    if (ix >= 0L && (xctS(xcbReg(st, ix))) != null) {
         return xctViol(
             c1,
             xcbWhere(c, idx) + ": secret index register in memory operand (secret table lookup)"
@@ -445,7 +445,7 @@ fun xcbNarrow(v: Any?, w: Long, signedP: Boolean): Any? {
 // join the "tcb" region taint.
 fun xcbTcLoadW(c: XaiCfgMap, st: Any?, off: Long, w: Long, signedP: Boolean, where: String): Any? {
     when {
-        !(xctTcInBlockP(off, w) != null) -> {
+        !((xctTcInBlockP(off, w)) != null) -> {
             return Pair(xctViol(c, where + ": thread-context load outside the 128 KiB block (fail closed)"), xcbNarrow(xctTop(), w, signedP))
         }
         (off == 0L && w == 8L) -> {
@@ -521,7 +521,7 @@ fun xcbLoad(c: XaiCfgMap, st: Any?, b: Long, ix: Long, disp: Long, w: Long, sign
                     fv != null -> {
                         fv
                     }
-                    (ix < 0L && xctMetaLoadP(c1, ab, orel) != null) -> {
+                    (ix < 0L && (xctMetaLoadP(c1, ab, orel)) != null) -> {
                         xctMetaAv(v, orel)
                     }
                     else -> {
@@ -587,13 +587,13 @@ fun xcbStackLoad(st: Any?, off: Long, w: Long, signedP: Boolean): Any? {
 // True when every region base may point into holds raw bytes/integers (strings, i64 vectors, string buffers).
 fun xcbRawRegionsP(c: XaiCfgMap, base: Any?): Boolean {
     return (xctRs(base) != null &&
-        xavListAllP({ id: String -> xctMetaKindP((xctRgGet(c, id))[3]) }, mapKeys(xctRs(base))) != null)
+        (xavListAllP({ id: String -> xctMetaKindP((xctRgGet(c, id))[3]) }, mapKeys(xctRs(base)))) != null)
 }
 
 // True when index register ix holds a value proven non-negative (by value or a dominating unsigned bounds check).
 fun xcbIdxNnP(st: Any?, ix: Long): Boolean {
     return (ix >= 0L &&
-        (xctNn(xcbReg(st, ix)) != null ||
+        ((xctNn(xcbReg(st, ix))) != null ||
             run {
                 val vn = xcbVn(st, ix)
                 (vn != null && st[3].containsKey("nn" + vn))
@@ -953,7 +953,7 @@ fun xcbStepFlagUse(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             val same = d == nth(2L, ins)
             val s = (fs != null ||
                 (!(same != null && op == 30L) &&
-                    (xctS(xcbReg(st, d)) != null || xctS(xcbReg(st, nth(2L, ins))) != null)))
+                    ((xctS(xcbReg(st, d))) != null || (xctS(xcbReg(st, nth(2L, ins)))) != null)))
             val rs = if (same != null && op == 30L) null else xctRsUnion(xctMemRs(xcbReg(st, d)), xctMemRs(xcbReg(st, nth(2L, ins))))
             return listOf(c, xcbSetFlags(xcbSet(st, d, xctMk(s, 0L, 0L, null, null, rs, null)), s, null), 0L, null)
         }
@@ -1017,7 +1017,7 @@ fun xcbStepFlagUse(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 fun xcbStepMov(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val op = nth(0L, ins)
     when {
-        (op == 1L && nth(2L, ins) == 12L && xctHpRegP(xcbReg(st, 12L)) != null) -> {
+        (op == 1L && nth(2L, ins) == 12L && (xctHpRegP(xcbReg(st, 12L))) != null) -> {
             val (c2, st2) = xcbHpCopy(c, st, nth(1L, ins), 12L, idx)
             return listOf(c2, st2, 0L, null)
         }
@@ -1045,7 +1045,7 @@ fun xcbStepMov(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                         if (nth(1L, ins) == nth(2L, ins)) xctConst(0L) else xctZext(xctXor(xcbReg(st, nth(1L, ins)), xcbReg(st, nth(2L, ins))), 32L)
                     ),
                     (!(nth(1L, ins) == nth(2L, ins)) &&
-                        (xctS(xcbReg(st, nth(1L, ins))) != null || xctS(xcbReg(st, nth(2L, ins))) != null)),
+                        ((xctS(xcbReg(st, nth(1L, ins)))) != null || (xctS(xcbReg(st, nth(2L, ins)))) != null)),
                     null
                 ),
                 0L,
@@ -1448,7 +1448,7 @@ fun xcbStepMem(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
 // `alu qword [base+idx+disp], src` (190): the loaded word combined with src by the ALU op (nth 5, only the
 // add/sub/or/and/xor arms 23..27 of xcb-alu, else fail closed) is stored back; the flags take both operands' taint.
 fun xcbStepRmw(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
-    if (!(fixnump(nth(5L, ins)) != null && nth(5L, ins) >= 23L && nth(5L, ins) <= 27L)) {
+    if (!((fixnump(nth(5L, ins))) != null && nth(5L, ins) >= 23L && nth(5L, ins) <= 27L)) {
         return listOf(
             xctViol(
                 c,
@@ -1522,7 +1522,7 @@ fun xcbLdX(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         xcbXmmLoadW(nth(0L, ins)),
         null
     )
-    if (nth(0L, ins) == 134L && xctS(xcbReg(st2, 16L + nth(1L, ins))) != null) {
+    if (nth(0L, ins) == 134L && (xctS(xcbReg(st2, 16L + nth(1L, ins)))) != null) {
         return listOf(
             xctViol(c2, xcbWhere(c, idx) + ": secret operand to floating-point MIR opcode 134"),
             st2,
@@ -1629,7 +1629,7 @@ fun xctTcSelfOverlapP(off: Long, w: Long): Boolean {
 // secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
 // public value, whose taint the slot keeps for every reader.
 fun xcbTcStoreCheck(c: XaiCfgMap, tco: Any?, w: Long, v: Any?, where: String): XaiCfgMap {
-    val c0 = if (tco != null && !(xctTcInBlockP(tco, w) != null)) xctViol(c, where + ": store outside the 128 KiB thread-context block (fail closed)") else c
+    val c0 = if (tco != null && !((xctTcInBlockP(tco, w)) != null)) xctViol(c, where + ": store outside the 128 KiB thread-context block (fail closed)") else c
     val c1 = if (tco != null && xctTcSelfOverlapP(tco, w)) xctViol(c0, where + ": store overlapping the TCB self-pointer word [0, 8) (fail closed)") else c0
     val c2 = run {
         if (xctSo(v) != null && !(tco == 224L && w == 8L)) {
@@ -1643,8 +1643,8 @@ fun xcbTcStoreCheck(c: XaiCfgMap, tco: Any?, w: Long, v: Any?, where: String): X
     }
     val fixOk = (tco != null &&
         w == 8L &&
-        (xctTcFixSlotP(tco, v) != null || (xctTcValSlotP(tco) != null && !(xctS(v) != null))))
-    if (xctReachTaint(c2, v) != null && !(fixOk != null)) {
+        ((xctTcFixSlotP(tco, v)) != null || (xctTcValSlotP(tco) != null && !(xctS(v) != null))))
+    if ((xctReachTaint(c2, v)) != null && !(fixOk != null)) {
         return xctViol(c2, where + ": secret store into the thread control block")
     } else {
         return c2
@@ -1723,7 +1723,7 @@ fun xcbDropTc(st: Any?): Any? {
     return listOf(
         xavListFold(
             { acc: XctAmap, k ->
-                if (stringp(k) && xavStrStartsWithP(k, "tc") != null) {
+                if (stringp(k) && (xavStrStartsWithP(k, "tc")) != null) {
                     (acc - k)
                 } else {
                     acc
@@ -1809,10 +1809,10 @@ fun xcbStepSimd(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val d = 16L + nth(1L, ins)
     val avs = run {
         when {
-            op == 79L -> {
+            (op == 79L || op == 259L) -> {
                 listOf(xcbReg(st, nth(2L, ins)))
             }
-            (op == 80L || op == 84L || op == 132L || op == 93L) -> {
+            (op == 80L || op == 84L || op == 132L || op == 93L || op == 260L) -> {
                 listOf(xcbReg(st, 16L + nth(2L, ins)))
             }
             op == 92L -> {
@@ -1831,7 +1831,12 @@ fun xcbStepSimd(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 op == 133L ||
                 op == 214L ||
                 op == 225L ||
-                op == 226L) -> {
+                op == 226L ||
+                op == 253L ||
+                op == 254L ||
+                op == 255L ||
+                op == 256L ||
+                op == 258L) -> {
                 listOf(xcbReg(st, 16L + nth(2L, ins)))
             }
             op == 220L -> {
@@ -1864,7 +1869,7 @@ fun xcbStepSimd(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     )
     val r = xctData(avs2)
     val c1 = if (fl != null && xctS(r) != null) xctViol(c, xcbWhere(c, idx) + ": secret operand to floating-point MIR opcode " + op.toString()) else c
-    val dst = if (op == 80L || op == 84L || op == 132L || op == 93L) nth(1L, ins) else d
+    val dst = if (op == 80L || op == 84L || op == 132L || op == 93L || op == 260L) nth(1L, ins) else d
     when {
         op == 91L -> {
             return listOf(c1, xcbSetFlags(st, xctS(r), null), 0L, null)
@@ -1872,7 +1877,7 @@ fun xcbStepSimd(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         op == 94L -> {
             return listOf(c1, xcbSet(st, dst, xctJoin(avs2.first, nth(1L, avs2))), 0L, null)
         }
-        (op == 79L || op == 80L || op == 152L || op == 164L) -> {
+        (op == 79L || op == 80L || op == 152L || op == 164L || op == 259L || op == 260L) -> {
             return listOf(c1, xcbSet(st, dst, avs2.first), 0L, null)
         }
         else -> {
@@ -1905,7 +1910,7 @@ fun xcbSimdThreeP(op: Long): Boolean {
         { x: Long -> x == op },
         listOf(
             108L, 109L, 110L, 113L, 123L, 124L, 125L, 129L, 130L, 131L, 161L, 162L,
-            172L, 174L, 175L, 176L, 212L, 213L
+            172L, 174L, 175L, 176L, 212L, 213L, 249L, 250L, 251L, 252L, 257L
         )
     )
 }
@@ -1914,15 +1919,16 @@ fun xcbSimdThreeP(op: Long): Boolean {
 fun xcbSimdOpP(op: Long): Boolean {
     return (xcbSimdFloatP(op) ||
         xcbSimdThreeP(op) ||
-        xavListAnyP(
+        (xavListAnyP(
             { x: Long -> x == op },
             listOf(
                 79L, 80L, 82L, 83L, 84L, 85L, 94L, 101L, 102L, 112L, 132L, 133L, 152L, 153L,
                 154L, 155L, 156L, 157L, 158L, 159L, 160L, 164L, 165L, 166L, 168L, 173L,
                 179L, 181L, 192L, 193L, 195L, 199L, 204L, 205L, 206L, 217L, 218L, 219L,
-                220L, 221L, 222L, 224L, 239L, 240L, 241L, 242L
+                220L, 221L, 222L, 224L, 239L, 240L, 241L, 242L, 253L, 254L, 255L, 256L,
+                258L, 259L, 260L
             )
-        ) != null)
+        )) != null)
 }
 
 // Argument registers of the runtime helper ABI (rdi, rsi, rdx, rcx, r8, r9).
@@ -2017,7 +2023,7 @@ fun xcbRtWriteAv(name: String, args: List<Any?>): Any? {
         kind == "sbpush" -> {
             return xctArg(args, 1L)
         }
-        (xavStrStartsWithP(name, "rt_fbip_") != null &&
+        ((xavStrStartsWithP(name, "rt_fbip_")) != null &&
             (kind == "vntt" ||
                 kind == "vpqmul" ||
                 kind == "vecc" ||
@@ -2050,7 +2056,7 @@ fun xcbRtUnkWrite(c: XaiCfgMap, st: Any?, name: String, args: List<Any?>, where:
             val c1 = xcbTcStoreCheck(c, null, 8L, v, where)
             return xcbUnkStore(xctRgWriteLoop(c1, listOf("unk"), null, xctStoreTaint(c1, v), null), st, v)
         }
-        xavListAnyP({ id: String -> id == "unk" }, xctBaseIds(a0)) != null -> {
+        (xavListAnyP({ id: String -> id == "unk" }, xctBaseIds(a0))) != null -> {
             return xcbUnkStore(c, st, v)
         }
         else -> {
@@ -2083,7 +2089,7 @@ fun xcbRtConsume(c: XaiCfgMap, st: Any?, name: String, args: List<Any?>, r: Any?
         )
         val rs = xavListFold(
             { acc, id: String ->
-                if (xavListAnyP({ d: String -> d == id }, ids) != null) {
+                if ((xavListAnyP({ d: String -> d == id }, ids)) != null) {
                     acc
                 } else {
                     (acc + (id to true))
@@ -2093,7 +2099,7 @@ fun xcbRtConsume(c: XaiCfgMap, st: Any?, name: String, args: List<Any?>, r: Any?
             mapKeys(xctRs(r))
         )
         return Triple(xcbDangleFld(
-            if (xavListAnyP({ id: String -> id == "unk" }, all) != null) xctViol(c, where + ": " + name + " consumes a builder of unattributed region (fail closed)") else c,
+            if ((xavListAnyP({ id: String -> id == "unk" }, all)) != null) xctViol(c, where + ": " + name + " consumes a builder of unattributed region (fail closed)") else c,
             ids
         ), xcbSbfreeAdd(xcbDangle(st, ids), ids), xctWithRs(r, rs, null))
     }
@@ -2118,7 +2124,7 @@ fun xcbDangleFld(c: XaiCfgMap, ids: XaiStrList): XaiCfgMap {
     } else {
         return xavListFold(
             { acc: XaiCfgMap, id: String ->
-                if (!(xctFldLiveP(acc, id) != null)) {
+                if (!((xctFldLiveP(acc, id)) != null)) {
                     acc
                 } else {
                     val m = acc["fld"][id]
@@ -2143,7 +2149,7 @@ fun xcbDangleMap(m: XctAmap, ids: XaiStrList): XctAmap {
             val v = m[k]
             if (!(k == "sbfree") &&
                 xctRs(v) != null &&
-                xavListAnyP({ id: String -> (id == "unk" || xctRs(v).containsKey(id)) }, ids) != null) {
+                (xavListAnyP({ id: String -> (id == "unk" || xctRs(v).containsKey(id)) }, ids)) != null) {
                 (acc + (k to xctWithRs(v, xctRsAddUnk(xctRs(v)), xctSo(v))))
             } else {
                 acc
@@ -2292,7 +2298,7 @@ fun xcbStepCall(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 return listOf(c2, st2, 0L, null)
             }
         }
-        (stringp(tgt) && xavStrStartsWithP(tgt, "rt_") != null) -> {
+        (stringp(tgt) && (xavStrStartsWithP(tgt, "rt_")) != null) -> {
             val (c2, st2) = xcbRtCall(c, st, tgt, idx)
             if (st2 == null) {
                 return listOf(c2, st, 3L, null)
@@ -2319,7 +2325,7 @@ fun xcbTail(c: XaiCfgMap, st: Any?, tgt: String, idx: Long): Any? {
             val (c2, ex) = xcbUserCall(c, st, tgt, sp, true, idx)
             return xcbAddExit(c2, ex)
         }
-        xavStrStartsWithP(tgt, "rt_") != null -> {
+        (xavStrStartsWithP(tgt, "rt_")) != null -> {
             val (c2, st2) = xcbRtCall(c, st, tgt, idx)
             return xcbAddExit(c2, st2)
         }
@@ -2350,7 +2356,7 @@ fun xcbPureTailP(c: XaiCfgMap, i: Long, n: Long): Boolean {
         }
         ((op == 7L || op == 8L) &&
             (numberp(nth(1L, ins)) ||
-                (stringp(nth(1L, ins)) && xavStrStartsWithP(nth(1L, ins), ".") != null)) &&
+                (stringp(nth(1L, ins)) && (xavStrStartsWithP(nth(1L, ins), ".")) != null)) &&
             c["lmap"].containsKey(nth(1L, ins))) -> {
             return xcbPureTailP(c, c["lmap"][nth(1L, ins)], n + 1L)
         }
@@ -2366,10 +2372,10 @@ fun xcbStepJcc(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
     val fl = xcbFlags(st)
     val dec = xcbDecide(nth(1L, ins), fl[1])
     val tgt = nth(2L, ins)
-    val local = ((numberp(tgt) || (stringp(tgt) && xavStrStartsWithP(tgt, ".") != null)) &&
+    val local = ((numberp(tgt) || (stringp(tgt) && (xavStrStartsWithP(tgt, ".")) != null)) &&
         c["lmap"].containsKey(tgt))
     val sel = (local != null &&
-        xctDeclassP(c, c["fnname"]) != null &&
+        (xctDeclassP(c, c["fnname"])) != null &&
         xcbPureTailP(c, c["lmap"][tgt], 0L) &&
         xcbPureTailP(c, idx + 1L, 0L))
     val cc = xcbCc(nth(1L, ins))
@@ -2486,7 +2492,7 @@ fun xcbJtblIdxs(c: XaiCfgMap): Any? {
                     (stringp(tg) && c["lmap"].containsKey(tg)) -> {
                         tg
                     }
-                    (stringp(tg) && tg.size > 0L && xavAllDigitsP(tg, 0L, tg.size) != null) -> {
+                    (stringp(tg) && tg.size > 0L && (xavAllDigitsP(tg, 0L, tg.size)) != null) -> {
                         xcbDigits(tg, 0L, 0L)
                     }
                     else -> {
@@ -2523,7 +2529,7 @@ fun xcbStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         }
         ((op == 7L || op == 8L) &&
             (numberp(nth(1L, ins)) ||
-                (stringp(nth(1L, ins)) && xavStrStartsWithP(nth(1L, ins), ".") != null)) &&
+                (stringp(nth(1L, ins)) && (xavStrStartsWithP(nth(1L, ins), ".")) != null)) &&
             c["lmap"].containsKey(nth(1L, ins))) -> {
             return listOf(c, st, 2L, c["lmap"][nth(1L, ins)])
         }
@@ -2534,7 +2540,7 @@ fun xcbStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
             return listOf(
                 xctViol(
                     c,
-                    xcbWhere(c, idx) + (if (xctS(xcbReg(st, nth(1L, ins))) != null) ": indirect call on secret target register" else ": indirect call (unaudited control transfer, fail closed)")
+                    xcbWhere(c, idx) + (if ((xctS(xcbReg(st, nth(1L, ins)))) != null) ": indirect call on secret target register" else ": indirect call (unaudited control transfer, fail closed)")
                 ),
                 st,
                 3L,
@@ -2544,7 +2550,7 @@ fun xcbStepJmp(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         op == 60L -> {
             val js = xcbJtblIdxs(c)
             when {
-                xctS(xcbReg(st, nth(1L, ins))) != null -> {
+                (xctS(xcbReg(st, nth(1L, ins)))) != null -> {
                     return listOf(xctViol(c, xcbWhere(c, idx) + ": indirect jmp on secret target register"), st, 3L, null)
                 }
                 (js == "bad" || js == null) -> {
@@ -2604,10 +2610,10 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         ((op == 11L || op == 12L || op == 31L) && nth(1L, ins) == 4L) -> {
             return xcbStepRsp(c, st, ins, idx)
         }
-        xavListAnyP(
+        (xavListAnyP(
             { x: Long -> x == op },
             listOf(11L, 12L, 23L, 24L, 25L, 26L, 27L, 31L, 32L, 33L, 37L)
-        ) != null -> {
+        )) != null -> {
             return xcbStepAlu(c, st, ins, idx)
         }
         (op == 34L || op == 35L || op == 36L) -> {
@@ -2622,16 +2628,16 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         (op == 29L || op == 30L || op == 76L || op == 140L) -> {
             return xcbStepFlagUse(c, st, ins, idx)
         }
-        xavListAnyP({ x: Long -> x == op }, listOf(1L, 4L, 14L, 56L, 141L, 145L, 148L, 163L)) != null -> {
+        (xavListAnyP({ x: Long -> x == op }, listOf(1L, 4L, 14L, 56L, 141L, 145L, 148L, 163L))) != null -> {
             return xcbStepMov(c, st, ins, idx)
         }
-        xavListAnyP(
+        (xavListAnyP(
             { x: Long -> x == op },
             listOf(52L, 61L, 62L, 63L, 64L, 65L, 66L, 238L, 69L, 77L, 78L, 189L, 137L, 138L, 207L, 139L)
-        ) != null -> {
+        )) != null -> {
             return xcbStepUnary(c, st, ins, idx)
         }
-        xavListAnyP(
+        (xavListAnyP(
             { x: Long -> x == op },
             listOf(
                 2L, 3L, 18L, 19L, 20L, 38L, 39L, 40L, 41L, 42L, 43L, 44L, 187L, 45L, 188L,
@@ -2639,10 +2645,10 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
                 98L, 106L, 107L, 111L, 114L, 115L, 120L, 121L, 122L, 126L, 127L, 128L, 134L,
                 135L, 136L, 142L, 143L, 144L, 151L, 171L
             )
-        ) != null -> {
+        )) != null -> {
             return xcbStepMem(c, st, ins, idx)
         }
-        xavListAnyP({ x: Long -> x == op }, listOf(15L, 16L, 17L, 70L, 71L, 150L, 180L)) != null -> {
+        (xavListAnyP({ x: Long -> x == op }, listOf(15L, 16L, 17L, 70L, 71L, 150L, 180L))) != null -> {
             return xcbStepGlobal(c, st, ins, idx)
         }
         (op == 5L || op == 6L) -> {
@@ -2651,7 +2657,7 @@ fun xcbStep(c: XaiCfgMap, st: Any?, ins: Any?, idx: Long): Any? {
         op == 9L -> {
             return xcbStepCall(c, st, ins, idx)
         }
-        xavListAnyP({ x: Long -> x == op }, listOf(7L, 8L, 21L, 59L, 60L)) != null -> {
+        (xavListAnyP({ x: Long -> x == op }, listOf(7L, 8L, 21L, 59L, 60L))) != null -> {
             return xcbStepJmp(c, st, ins, idx)
         }
         (op == 75L || op == 105L || op == 51L || op == 191L) -> {
@@ -3074,11 +3080,11 @@ fun xcbCheckMir(lmod: Any?, mir: List<Any?>, want: String, idxs: List<Any?>, ovr
         (f != null && xcbMixedOverflowP(nth(2L, f), xcbNreg(arch), 0L, 0L)) -> {
             return Triple(null, want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)", null)
         }
-        (xavListAnyP({ i -> i >= xcbNreg(arch) }, idxs) != null &&
+        ((xavListAnyP({ i -> i >= xcbNreg(arch) }, idxs)) != null &&
             (f == null || !(xcbGprParamsP(nth(2L, f))))) -> {
             return Triple(null, want + ": secret parameter index >= " + xcbNreg(arch).toString() + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)", null)
         }
-        xavListAnyP({ i -> i >= xavListLen(kinds) }, idxs) != null -> {
+        (xavListAnyP({ i -> i >= xavListLen(kinds) }, idxs)) != null -> {
             return Triple(null, want + ": secret parameter index out of range", null)
         }
         else -> {
@@ -3224,7 +3230,7 @@ fun xcbSplitDump(form: Any?): Any? {
         (pairp(ri) && ri.first == "x64" && xavListLen(form) == 6L) -> {
             return listOf(null, null, null, "rt-air-v1 requires linked-image verification with --image", "x64")
         }
-        (pairp(ri) && xavMirDumpLenOkP(ri, form) != null) -> {
+        (pairp(ri) && (xavMirDumpLenOkP(ri, form)) != null) -> {
             val ee = xavMirDumpEvErr(nth(1L, ri), nth(4L, form))
             if (ee == null) {
                 return listOf(true, nth(3L, form), xavMirDumpStripEvFns(nth(4L, form)), null, nth(0L, ri))
@@ -3257,7 +3263,7 @@ fun xcbCheckForm(form: Any?, spec: String, tag: String, level: String, declass: 
         okd == null -> {
             return Pair(null, listOf("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + derr))
         }
-        xcbLevelMissing(level, lmod, mir) != null -> {
+        (xcbLevelMissing(level, lmod, mir)) != null -> {
             return Pair(null, listOf("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir)))
         }
         else -> {
@@ -3317,10 +3323,10 @@ fun xcbCheckForm(form: Any?, spec: String, tag: String, level: String, declass: 
 // Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 fun xcbOptOf(tag: String): String {
     when {
-        xavStrContainsP(tag, "O1") != null -> {
+        (xavStrContainsP(tag, "O1")) != null -> {
             return "-O1"
         }
-        xavStrContainsP(tag, "O2") != null -> {
+        (xavStrContainsP(tag, "O2")) != null -> {
             return "-O2"
         }
         else -> {
@@ -3365,7 +3371,7 @@ fun xcbSecretDesc(idxs: List<Any?>, ovr: XctAmap): String {
 // Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
 // itself checked as a secret branch.
 fun xcbKindNote(idxs: List<Any?>, ovr: XctAmap): XaiStrList {
-    if (xavListAnyP({ i: Long -> ovr[i] == null }, idxs) != null) {
+    if ((xavListAnyP({ i: Long -> ovr[i] == null }, idxs)) != null) {
         return listOf("  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed")
     } else {
         return null

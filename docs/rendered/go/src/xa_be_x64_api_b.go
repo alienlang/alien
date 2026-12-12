@@ -2698,16 +2698,19 @@ func xaBeX64LblTailMap(xs any, m any) any {
 }
 
 // Walk worklist `wl` of acyclic instruction tails confirming `r11` (bit 11 = 2048) is killed before any read on every path.
+// Uses `'done` for cleanly terminated paths; falling off end-of-IR (`(null cur)`) fails closed (`nil`).
 // local
 func xaBeX64R11DeadWl(cur any, wl any, lblM any, defs any, seen any, budget int64) any {
 	if (budget <= 0) {
 		return nil
-	} else if (cur == nil) {
+	} else if alEq(cur, alSym("done")) {
 		if (wl == nil) {
 			return true
 		} else {
 			return xaBeX64R11DeadWl(alHead(wl), alTail(wl), lblM, defs, seen, alWrap((budget - 1)))
 		}
+	} else if (cur == nil) {
+		return nil
 	} else {
 		ins := alHead(cur)
 		op := alHead(ins)
@@ -2715,22 +2718,22 @@ func xaBeX64R11DeadWl(cur any, wl any, lblM any, defs any, seen any, budget int6
 		if (op == 0) {
 			lbl := nth(1, ins)
 			if alHas(seen, lbl) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+				return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 			} else {
 				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, alPut(seen, lbl, true), b1)
 			}
 		} else if (op == 21) {
-			return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+			return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 		} else if ((op == 7) || (op == 8)) {
 			tgt := nth(1, ins)
 			if alHas(lblM, tgt) {
 				if alHas(seen, tgt) {
-					return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+					return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 				} else {
 					return xaBeX64R11DeadWl(alGet(lblM, tgt), wl, lblM, defs, alPut(seen, tgt, true), b1)
 				}
 			} else if alTruthy(xaBeX64R11ExtClobberP(tgt, defs)) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+				return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 			} else {
 				return nil
 			}
@@ -2747,7 +2750,7 @@ func xaBeX64R11DeadWl(cur any, wl any, lblM any, defs any, seen any, budget int6
 			}
 		} else if (op == 9) {
 			if alTruthy(xaBeX64R11ExtClobberP(nth(1, ins), defs)) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+				return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 			} else {
 				return nil
 			}
@@ -2763,7 +2766,7 @@ func xaBeX64R11DeadWl(cur any, wl any, lblM any, defs any, seen any, budget int6
 			if (!((u & 2048) == 0)) {
 				return nil
 			} else if ((a & 2048) == 0) {
-				return xaBeX64R11DeadWl(nil, wl, lblM, defs, seen, b1)
+				return xaBeX64R11DeadWl(alSym("done"), wl, lblM, defs, seen, b1)
 			} else {
 				return xaBeX64R11DeadWl(alTail(cur), wl, lblM, defs, seen, b1)
 			}

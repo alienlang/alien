@@ -12,7 +12,7 @@ func xaVluSubstWorkN(_ slot: Any?, _ subst: Any?, _ depth: Any?) -> Any? {
     if (slot == nil || depth <= 0) {
         return nil
     } else if xaVecnIntLitP(slot) != nil {
-        if xaVlinInBoundP(slot, 1073741824) != nil {
+        if (xaVlinInBoundP(slot, 1073741824)) != nil {
             return [slot, nil]
         } else {
             return nil
@@ -30,7 +30,7 @@ func xaVluSubstWorkN(_ slot: Any?, _ subst: Any?, _ depth: Any?) -> Any? {
         }
     } else if xaVlinP(slot) != nil {
         let c0 = nth(1, slot)
-        if xaVlinInBoundP(c0, 1073741824) != nil {
+        if (xaVlinInBoundP(c0, 1073741824)) != nil {
             return xaVluSubstTerms(nth(2, slot), subst, depth - 1, [c0, nil])
         } else {
             return nil
@@ -330,7 +330,7 @@ func xaVluWidenVnEval(_ t0: Any?, _ uvset: Any?, _ kstk: Any?) -> Any? {
     if !pairp(t0) {
         return xaVluWidenVnCont(t0, uvset, kstk)
     } else if t0.0 == "vn" {
-        let len0 = (xaVluLenHasUvInP(nth(3, t0), uvset) != nil ? nil : nth(3, t0))
+        let len0 = ((xaVluLenHasUvInP(nth(3, t0), uvset)) != nil ? nil : nth(3, t0))
         return xaVluWidenVnEval(nth(2, t0), uvset, ([10, nth(1, t0), len0, xaNthSafe(4, t0)], kstk))
     } else if (t0.0 == "g" || t0.0 == "m") {
         let `as` = nth(2, t0)
@@ -650,7 +650,7 @@ func xaVluSolveOneVar(_ c0: Any?, _ u: Any?, _ a: Any?, _ rest: Any?, _ facts: A
         let sol = xaVlinWorkSlot([qc, qt.1])
         if sol == nil {
             return ["budget"]
-        } else if xaVlinNonnegP(sol, facts) != nil {
+        } else if (xaVlinNonnegP(sol, facts)) != nil {
             return ["bind", u, sol]
         } else {
             return ["neg", sol, u]
@@ -749,7 +749,7 @@ func xaVluChkRem(_ rem: Any?, _ subst: Any?, _ absorbed: Any?) -> Any? {
             return ["budget", l1, l2]
         } else {
             let fl = (xaVluSplitFlex(nth(1, diff), nil, nil)).0
-            if xaVluAnyAbsorbedP(fl, absorbed) != nil {
+            if (xaVluAnyAbsorbedP(fl, absorbed)) != nil {
                 return xaVluChkRem(rem.1, subst, absorbed)
             } else {
                 return ["underdet", xaVlinWorkSlot(w1), xaVlinWorkSlot(w2), (nth(0, fl)).0, (nth(1, fl)).0]
@@ -762,7 +762,7 @@ func xaVluChkRem(_ rem: Any?, _ subst: Any?, _ absorbed: Any?) -> Any? {
 func xaVluOrHasVnP(_ ms: Any?, _ subst: Any?) -> Any? {
     if ms == nil {
         return nil
-    } else if xaVluTypeHasVnP(ms.0, subst) != nil {
+    } else if (xaVluTypeHasVnP(ms.0, subst)) != nil {
         return true
     } else {
         return xaVluOrHasVnP(ms.1, subst)
@@ -1043,7 +1043,7 @@ func xaVluTxRaise(_ err: Any?, _ subst: Any?) -> Any? {
     } else if tag == "neg" {
         fatalError("Type error: length " + xaVluFmtSlot(nth(1, err), names) + " inferred for " + xaVluUvDispName(nth(2, err), names) + " may be negative")
     } else if tag == "budget" {
-        fatalError("Type error: length " + xaVluFmtSlot((xaVlinP(nth(2, err)) != nil ? nth(2, err) : nth(1, err)), names) + " exceeds the length budget")
+        fatalError("Type error: length " + xaVluFmtSlot(((xaVlinP(nth(2, err))) != nil ? nth(2, err) : nth(1, err)), names) + " exceeds the length budget")
     } else if tag == "replay" {
         fatalError("Type error: argument expected " + xaGtypFmtEval(nth(2, err), subst, nil) + ", got " + xaGtypFmtEval(nth(1, err), subst, nil))
     } else {
@@ -1085,7 +1085,7 @@ func xaVluApplyUnkTail(_ ps: Any?, _ npre: Any?, _ subst: Any?, _ acc: Any?) -> 
             ps.1,
             npre - 1,
             subst,
-            (((npre <= 0 && xaVluTypeHasVnP(p, subst) != nil && (xaGtypEffCastBadP(p, subst)) == nil) ? nil : p), acc)
+            (((npre <= 0 && (xaVluTypeHasVnP(p, subst)) != nil && (xaGtypEffCastBadP(p, subst)) == nil) ? nil : p), acc)
         )
     }
 }
@@ -1095,7 +1095,7 @@ func xaVluApplyUnkTail(_ ps: Any?, _ npre: Any?, _ subst: Any?, _ acc: Any?) -> 
 func xaVluApplyVn(_ hn: Any?, _ ft0: Any?, _ argsOrig: Any?, _ argVals: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let remOrig = (pairp(argsOrig) ? argsOrig.1 : nil)
     let ap = xaGtypApplyArgs(ft0, argVals.1, remOrig, env, state, dyn)
-    if nth(3, ap) != nil {
+    if (nth(3, ap)) != nil {
         return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
     } else {
         let dyn1 = xaGtypChkApplyClaims(hn, argVals.1, remOrig, nth(1, ft0), env, state, nth(2, ap))
@@ -1176,7 +1176,7 @@ func xaVluLeEval(_ expr: Any?, _ env: Any?, _ state: Any?, _ subst: Any?, _ dept
     } else {
         let n1 = nodes + 1
         if xaVecnIntLitP(expr) != nil {
-            if xaVlinInBoundP(expr, 1048576) != nil {
+            if (xaVlinInBoundP(expr, 1048576)) != nil {
                 return xaVluLeCont([expr, nil], env, state, subst, depth, n1, kstk)
             } else {
                 return nil
@@ -1184,7 +1184,7 @@ func xaVluLeEval(_ expr: Any?, _ env: Any?, _ state: Any?, _ subst: Any?, _ dept
         } else if (symbolp(expr) && expr != nil) {
             let nm = String(expr)
             let mset = state[4]
-            let lh = (xaSbHasP(nm, mset) != nil ? nil : xaAvlGet(" ?le:" + nm, env.1))
+            let lh = ((xaSbHasP(nm, mset)) != nil ? nil : xaAvlGet(" ?le:" + nm, env.1))
             if (lh != nil && lh.1 != nil) {
                 return xaVluLeCont(xaVluSubstWork(lh.1, subst), env, state, subst, depth, n1, kstk)
             } else {
@@ -1213,7 +1213,7 @@ func xaVluLeEval(_ expr: Any?, _ env: Any?, _ state: Any?, _ subst: Any?, _ dept
                 } else if (bn == "*" && argc == 2) {
                     if (xaVecnIntLitP(args.0) != nil && args.0 >= 0 && args.0 <= 1048576) {
                         return xaVluLeEval(nth(1, args), env, state, subst, depth + 1, n1, (["mul", args.0, depth], kstk))
-                    } else if (xaVecnIntLitP(nth(1, args)) != nil && nth(1, args) >= 0 && nth(1, args) <= 1048576) {
+                    } else if ((xaVecnIntLitP(nth(1, args))) != nil && nth(1, args) >= 0 && nth(1, args) <= 1048576) {
                         return xaVluLeEval(args.0, env, state, subst, depth + 1, n1, (["mul", nth(1, args), depth], kstk))
                     } else {
                         return nil
@@ -1298,7 +1298,7 @@ func xaVluEnvBindLen(_ vn: Any?, _ rhs: Any?, _ evalenv: Any?, _ mset: Any?, _ s
 
 /// Recognizes the six Wave-T21 length-aware vector builtins at their exact arities.
 func xaVluBiP(_ hn: Any?, _ argc: Any?) -> Any? {
-    if (argc == 2 && xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop") != nil) {
+    if (argc == 2 && (xaStrIn(hn, "vec-append", "vec-push", "vec-take", "vec-drop")) != nil) {
         return true
     } else if (argc == 3 && hn == "vec-sub") {
         return true
@@ -1388,7 +1388,7 @@ func xaVluTupleElemLoop(_ es: Any?, _ e0: Any?, _ subst: Any?) -> Any? {
 
 /// Builds a length-indexed vector type when `len` is valid and non-negativity is entailed, else unindexed.
 func xaVluMkVecRes(_ fam: Any?, _ elem: Any?, _ len: Any?, _ facts: Any?) -> Any? {
-    if (len != nil && xaVlinNonnegP(len, facts) != nil) {
+    if (len != nil && (xaVlinNonnegP(len, facts)) != nil) {
         return xaGtypMkVnK(fam, elem, len, "inf")
     } else if !(fam == "vec") {
         return fam
@@ -1410,13 +1410,13 @@ func xaVluElemUnifyNom(_ e1: Any?, _ e2: Any?, _ empty1: Any?, _ empty2: Any?, _
     } else if (d1 == nil && d2 == nil) {
         return (nil, dyn)
     } else if d1 == nil {
-        if xaGtypEffClaimNegP(d2, dyn.0) != nil {
+        if (xaGtypEffClaimNegP(d2, dyn.0)) != nil {
             fatalError("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
         } else {
             return (nil, dyn)
         }
     } else if d2 == nil {
-        if xaGtypEffClaimNegP(d1, dyn.0) != nil {
+        if (xaGtypEffClaimNegP(d1, dyn.0)) != nil {
             fatalError("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
         } else {
             return (nil, dyn)
@@ -1428,7 +1428,7 @@ func xaVluElemUnifyNom(_ e1: Any?, _ e2: Any?, _ empty1: Any?, _ empty2: Any?, _
         } else {
             let dyn1 = u1.1
             let u2 = xaGtypUnifyOne(d2, d1, dyn1)
-            if (u2.0 != nil && xaGtypInvEqLoop([(d1, d2)], u2.1.0) != nil) {
+            if (u2.0 != nil && (xaGtypInvEqLoop([(d1, d2)], u2.1.0)) != nil) {
                 let dyn2 = u2.1
                 return (xaGtypResolveEval(xaGtypBotKeep(d1, d2, dyn2.0), dyn2.0, nil), dyn2)
             } else {
@@ -1453,14 +1453,14 @@ func xaVluEvalAppend(_ argVals: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
         return (((i1 == "err" || i2 == "err") ? "__err__" : nil), dyn)
     } else if !pairp(i1) {
         let f2 = nth(0, i2)
-        if (f2 == "vec" && xaGtypEffClaimNegP(nth(1, i2), subst) != nil) {
+        if (f2 == "vec" && (xaGtypEffClaimNegP(nth(1, i2), subst)) != nil) {
             fatalError("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
         } else {
             return ((f2 == "vec" ? "vec" : f2), dyn)
         }
     } else if !pairp(i2) {
         let f1 = nth(0, i1)
-        if (f1 == "vec" && xaGtypEffClaimNegP(nth(1, i1), subst) != nil) {
+        if (f1 == "vec" && (xaGtypEffClaimNegP(nth(1, i1), subst)) != nil) {
             fatalError("Type error in " + state[0] + ": argument to vec-append cannot erase effect obligation")
         } else {
             return ((f1 == "vec" ? "vec" : f1), dyn)
@@ -1527,7 +1527,7 @@ func xaVluPushChkElem(_ fam: Any?, _ elem: Any?, _ empty0: Any?, _ tx: Any?, _ s
     } else if (empty0 != nil && (xaGtypDeref(elem, dyn.0)) == nil) {
         return ((dt == "__err__" ? nil : dt), dyn)
     } else if (xaGtypDeref(elem, dyn.0)) == nil {
-        if xaGtypEffClaimNegP(tx, dyn.0) != nil {
+        if (xaGtypEffClaimNegP(tx, dyn.0)) != nil {
             fatalError("Type error in " + state[0] + ": argument to vec-push cannot erase effect obligation")
         } else {
             return (nil, dyn)
@@ -1603,9 +1603,9 @@ func xaVluEvalSlice(_ hn: Any?, _ argc: Any?, _ argsOrig: Any?, _ argVals: Any?,
             let dtop = (dres == nil ? nil : xaVlinSub(vlen, hi))
             let ok = (dres != nil &&
                 dtop != nil &&
-                xaVlinNonnegP(lo, facts) != nil &&
-                xaVlinNonnegP(dres, facts) != nil &&
-                xaVlinNonnegP(dtop, facts) != nil)
+                (xaVlinNonnegP(lo, facts)) != nil &&
+                (xaVlinNonnegP(dres, facts)) != nil &&
+                (xaVlinNonnegP(dtop, facts)) != nil)
             return (xaVluMkVecRes(fam, elem, (ok != nil ? dres : nil), facts), dyn1)
         }
     }
@@ -1698,12 +1698,12 @@ func xaVluMonoChkBi(_ hn: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ state
         }
     } else if (hn == "vec-push" && argc == 2) {
         let t1 = xaTypInferVal(nth(1, args), env, state)
-        if (stringp(k0) && (k0 == "f64-vec" || k0 == "f32-vec") && !(xaTypCompatP(t1, "num") != nil)) {
+        if (stringp(k0) && (k0 == "f64-vec" || k0 == "f32-vec") && !((xaTypCompatP(t1, "num")) != nil)) {
             fatalError("Type error in " + state.0 + ": argument to vec-push expected num, got " + xaTypName(t1))
         } else if (stringp(k0) &&
             !(k0 == "vec") &&
             !(k0 == "f64-vec" || k0 == "f32-vec") &&
-            !(xaTypCompatP(t1, 1) != nil)) {
+            !((xaTypCompatP(t1, 1)) != nil)) {
             fatalError("Type error in " + state.0 + ": argument to vec-push expected i64, got " + xaTypName(t1))
         } else {
             return true
@@ -1711,16 +1711,16 @@ func xaVluMonoChkBi(_ hn: Any?, _ argc: Any?, _ args: Any?, _ env: Any?, _ state
     } else if (hn == "vec-sub" && argc == 3) {
         let t1 = xaTypInferVal(nth(1, args), env, state)
         let t2 = xaTypInferVal(nth(2, args), env, state)
-        if !(xaTypCompatP(t1, 1) != nil) {
+        if !((xaTypCompatP(t1, 1)) != nil) {
             fatalError("Type error in " + state.0 + ": argument to vec-sub expected i64, got " + xaTypName(t1))
-        } else if !(xaTypCompatP(t2, 1) != nil) {
+        } else if !((xaTypCompatP(t2, 1)) != nil) {
             fatalError("Type error in " + state.0 + ": argument to vec-sub expected i64, got " + xaTypName(t2))
         } else {
             return true
         }
     } else if ((hn == "vec-take" || hn == "vec-drop") && argc == 2) {
         let t1 = xaTypInferVal(nth(1, args), env, state)
-        if xaTypCompatP(t1, 1) != nil {
+        if (xaTypCompatP(t1, 1)) != nil {
             return true
         } else {
             fatalError("Type error in " + state.0 + ": argument to " + hn + " expected i64, got " + xaTypName(t1))

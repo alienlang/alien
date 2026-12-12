@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -404,7 +404,7 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((4 + xaMemTailLen(nth(1, ins), nth(2, ins))))
 	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 132, 133, 161, 162:
 		return 5
-	case 112:
+	case 112, 253, 254, 255, 257, 258:
 		return 6
 	case 120:
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
@@ -453,7 +453,7 @@ func xaInstSize(ins any, pos any) any {
 		} else {
 			return 8
 		}
-	case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178, 212, 213, 214:
+	case 164, 165, 166, 167, 172, 173, 174, 175, 176, 177, 178, 212, 213, 214, 249, 250, 251, 252, 256, 259, 260:
 		return 5
 	case 168:
 		if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
@@ -851,48 +851,104 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncPfxRexwXrRaw(102, 126, nth(2, ins), nth(1, ins), acc)
 	case 81:
 		return xaEncMovdquxmRaw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 82:
-		return xaEncXxRaw(102, 116, nth(1, ins), nth(2, ins), acc)
-	case 83:
-		return xaEncXxRaw(102, 235, nth(1, ins), nth(2, ins), acc)
+	case 82, 83, 85, 91, 99, 100, 101, 102:
+		return xaEncXxRaw(
+			102,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 82:
+					return 116
+				case 83:
+					return 235
+				case 85:
+					return 108
+				case 91:
+					return 46
+				case 99:
+					return 88
+				case 100:
+					return 89
+				case 101:
+					return 20
+				default:
+					return 21
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
 	case 84:
 		return xaEncPmovmskbRaw(nth(1, ins), nth(2, ins), acc)
-	case 85:
-		return xaEncXxRaw(102, 108, nth(1, ins), nth(2, ins), acc)
-	case 86:
-		return xaEncXxRaw(242, 88, nth(1, ins), nth(2, ins), acc)
-	case 87:
-		return xaEncXxRaw(242, 92, nth(1, ins), nth(2, ins), acc)
-	case 88:
-		return xaEncXxRaw(242, 89, nth(1, ins), nth(2, ins), acc)
-	case 89:
-		return xaEncXxRaw(242, 94, nth(1, ins), nth(2, ins), acc)
-	case 90:
-		return xaEncXxRaw(242, 81, nth(1, ins), nth(2, ins), acc)
-	case 91:
-		return xaEncXxRaw(102, 46, nth(1, ins), nth(2, ins), acc)
+	case 86, 87, 88, 89, 90, 94, 117:
+		return xaEncXxRaw(
+			242,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 86:
+					return 88
+				case 87:
+					return 92
+				case 88:
+					return 89
+				case 89:
+					return 94
+				case 90:
+					return 81
+				case 94:
+					return 16
+				default:
+					return 90
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
 	case 92:
 		return xaEncPfxRexwXrRaw(242, 42, nth(1, ins), nth(2, ins), acc)
 	case 93:
 		return xaEncCvttsd2siRaw(nth(1, ins), nth(2, ins), acc)
-	case 94:
-		return xaEncXxRaw(242, 16, nth(1, ins), nth(2, ins), acc)
-	case 95:
-		return xaEncPfxXmemRaw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 96:
-		return xaEncPfxXmemRaw(242, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-	case 97:
-		return xaEncPfxXmemRaw(102, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 98:
-		return xaEncPfxXmemRaw(102, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-	case 99:
-		return xaEncXxRaw(102, 88, nth(1, ins), nth(2, ins), acc)
-	case 100:
-		return xaEncXxRaw(102, 89, nth(1, ins), nth(2, ins), acc)
-	case 101:
-		return xaEncXxRaw(102, 20, nth(1, ins), nth(2, ins), acc)
-	case 102:
-		return xaEncXxRaw(102, 21, nth(1, ins), nth(2, ins), acc)
+	case 95, 97, 114:
+		return xaEncPfxXmemRaw(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 95:
+					return 242
+				case 97:
+					return 102
+				default:
+					return 243
+				}
+			}(),
+			16,
+			nth(1, ins),
+			nth(2, ins),
+			nth(3, ins),
+			acc,
+		)
+	case 96, 98, 115:
+		return xaEncPfxXmemRaw(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 96:
+					return 242
+				case 98:
+					return 102
+				default:
+					return 243
+				}
+			}(),
+			17,
+			nth(3, ins),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
 	case 103:
 		return alCons(xaPk2(15, 162), acc)
 	case 104:
@@ -903,10 +959,26 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVexYmemRaw(1, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 107:
 		return xaEncVexYmemRaw(1, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-	case 108:
-		return xaEncVexYyyRaw(1, 0, 88, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 109:
-		return xaEncVexYyyRaw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 108, 109, 113:
+		return xaEncVexYyyRaw(
+			1,
+			0,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 108:
+					return 88
+				case 109:
+					return 89
+				default:
+					return 239
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			nth(3, ins),
+			acc,
+		)
 	case 110:
 		return xaEncVexRrrPpRaw(
 			2,
@@ -923,20 +995,24 @@ func xaEncInstRawMid(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVexYmemRaw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 112:
 		return xaEncVextractf128Raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 113:
-		return xaEncVexYyyRaw(1, 0, 239, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 114:
-		return xaEncPfxXmemRaw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 115:
-		return xaEncPfxXmemRaw(243, 17, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-	case 116:
-		return xaEncXxRaw(243, 90, nth(1, ins), nth(2, ins), acc)
-	case 117:
-		return xaEncXxRaw(242, 90, nth(1, ins), nth(2, ins), acc)
-	case 118:
-		return xaEncXxRaw(243, 88, nth(1, ins), nth(2, ins), acc)
-	case 119:
-		return xaEncXxRaw(243, 89, nth(1, ins), nth(2, ins), acc)
+	case 116, 118, 119:
+		return xaEncXxRaw(
+			243,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 116:
+					return 90
+				case 118:
+					return 88
+				default:
+					return 89
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
 	case 120:
 		return xaEncIdxopDispRaw(1, 99, nth(1, ins), nth(2, ins), nth(3, ins), 2, xaIdxDisp(ins), acc)
 	case 121:
@@ -1022,34 +1098,106 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncMovGsi64Raw(nth(1, ins), nth(2, ins), acc)
 	case 151:
 		return xaEncPfxXmemRaw(243, 127, nth(3, ins), nth(1, ins), nth(2, ins), acc)
-	case 152:
-		return xaEncXxRaw(102, 111, nth(1, ins), nth(2, ins), acc)
-	case 153:
-		return xaEncXxRaw(102, 109, nth(1, ins), nth(2, ins), acc)
-	case 154:
-		return xaEncXxRaw(102, 254, nth(1, ins), nth(2, ins), acc)
-	case 179:
-		return xaEncXxRaw(102, 252, nth(1, ins), nth(2, ins), acc)
+	case 152, 153, 154, 168, 179, 181, 192, 193, 194, 195, 199, 201, 203, 204, 205, 206, 208, 209:
+		return xaEncXxRaw(
+			102,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 152:
+					return 111
+				case 153:
+					return 109
+				case 154:
+					return 254
+				case 168:
+					return 239
+				case 179:
+					return 252
+				case 181:
+					return 100
+				case 192:
+					return 212
+				case 193:
+					return 251
+				case 194:
+					return 92
+				case 195:
+					return 219
+				case 199:
+					return 250
+				case 201:
+					return 93
+				case 203:
+					return 95
+				case 204:
+					return 102
+				case 205:
+					return 244
+				case 206:
+					return 98
+				case 208:
+					return 94
+				default:
+					return 81
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
+	case 169, 170, 198, 200, 202:
+		return xaEnc0fXxRaw(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 169:
+					return 88
+				case 170:
+					return 89
+				case 198:
+					return 92
+				case 200:
+					return 93
+				default:
+					return 95
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
+	case 158, 159, 160, 240, 241, 242:
+		return xaEnc0f38XxRaw(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 158:
+					return 203
+				case 159:
+					return 204
+				case 160:
+					return 205
+				case 240:
+					return 200
+				case 241:
+					return 201
+				default:
+					return 202
+				}
+			}(),
+			nth(1, ins),
+			nth(2, ins),
+			acc,
+		)
 	case 155:
 		return xaEncXxiRaw(102, 112, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 156:
 		return xaEncPfx0f38XxRaw(102, 0, nth(1, ins), nth(2, ins), acc)
 	case 157:
 		return xaEncPfx0f3aXxiRaw(102, 15, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 158:
-		return xaEnc0f38XxRaw(203, nth(1, ins), nth(2, ins), acc)
-	case 159:
-		return xaEnc0f38XxRaw(204, nth(1, ins), nth(2, ins), acc)
-	case 160:
-		return xaEnc0f38XxRaw(205, nth(1, ins), nth(2, ins), acc)
 	case 239:
 		return xaEnc0f3aXxiRaw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 240:
-		return xaEnc0f38XxRaw(200, nth(1, ins), nth(2, ins), acc)
-	case 241:
-		return xaEnc0f38XxRaw(201, nth(1, ins), nth(2, ins), acc)
-	case 242:
-		return xaEnc0f38XxRaw(202, nth(1, ins), nth(2, ins), acc)
 	case 243:
 		return alCons(xaPk2(243, 170), acc)
 	case 244:
@@ -1076,12 +1224,6 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVexYyPpRaw(2, 1, 24, nth(1, ins), nth(2, ins), acc)
 	case 167:
 		return xaEncVexYyPpRaw(1, 0, 90, nth(1, ins), nth(2, ins), acc)
-	case 168:
-		return xaEncXxRaw(102, 239, nth(1, ins), nth(2, ins), acc)
-	case 169:
-		return xaEnc0fXxRaw(88, nth(1, ins), nth(2, ins), acc)
-	case 170:
-		return xaEnc0fXxRaw(89, nth(1, ins), nth(2, ins), acc)
 	case 171:
 		return xaEncVexYmemPpRaw(2, 1, 37, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 172:
@@ -1100,42 +1242,10 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncGsbaseRaw(3, nth(1, ins), acc)
 	case 180:
 		return xaEncMovdquXripRaw(nth(1, ins), nth(2, ins), vaddr, lbls, acc)
-	case 181:
-		return xaEncXxRaw(102, 100, nth(1, ins), nth(2, ins), acc)
 	case 184:
 		return xaEncXxRaw(242, 93, nth(1, ins), nth(2, ins), acc)
 	case 185:
 		return xaEncXxRaw(242, 95, nth(1, ins), nth(2, ins), acc)
-	case 192:
-		return xaEncXxRaw(102, 212, nth(1, ins), nth(2, ins), acc)
-	case 193:
-		return xaEncXxRaw(102, 251, nth(1, ins), nth(2, ins), acc)
-	case 194:
-		return xaEncXxRaw(102, 92, nth(1, ins), nth(2, ins), acc)
-	case 195:
-		return xaEncXxRaw(102, 219, nth(1, ins), nth(2, ins), acc)
-	case 198:
-		return xaEnc0fXxRaw(92, nth(1, ins), nth(2, ins), acc)
-	case 199:
-		return xaEncXxRaw(102, 250, nth(1, ins), nth(2, ins), acc)
-	case 200:
-		return xaEnc0fXxRaw(93, nth(1, ins), nth(2, ins), acc)
-	case 201:
-		return xaEncXxRaw(102, 93, nth(1, ins), nth(2, ins), acc)
-	case 202:
-		return xaEnc0fXxRaw(95, nth(1, ins), nth(2, ins), acc)
-	case 203:
-		return xaEncXxRaw(102, 95, nth(1, ins), nth(2, ins), acc)
-	case 204:
-		return xaEncXxRaw(102, 102, nth(1, ins), nth(2, ins), acc)
-	case 205:
-		return xaEncXxRaw(102, 244, nth(1, ins), nth(2, ins), acc)
-	case 206:
-		return xaEncXxRaw(102, 98, nth(1, ins), nth(2, ins), acc)
-	case 208:
-		return xaEncXxRaw(102, 94, nth(1, ins), nth(2, ins), acc)
-	case 209:
-		return xaEncXxRaw(102, 81, nth(1, ins), nth(2, ins), acc)
 	case 212:
 		return xaEncVexYyyRaw(1, 0, 92, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 213:
@@ -1156,30 +1266,44 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncVsibRaw(ins, acc)
 	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
 		return xaEncFpxRaw(op, ins, acc)
-	case 227:
-		return alCons(xaPk1(236), acc)
-	case 228:
-		return alCons(xaPk2(102, 237), acc)
-	case 229:
-		return alCons(xaPk1(237), acc)
-	case 230:
-		return alCons(xaPk1(238), acc)
-	case 231:
-		return alCons(xaPk2(102, 239), acc)
-	case 232:
-		return alCons(xaPk1(239), acc)
-	case 233:
-		return alCons(xaPk2(15, 50), acc)
-	case 234:
-		return alCons(xaPk2(15, 48), acc)
+	case 227, 229, 230, 232, 237:
+		return alCons(xaPk1(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 227:
+					return 236
+				case 229:
+					return 237
+				case 230:
+					return 238
+				case 232:
+					return 239
+				default:
+					return 244
+				}
+			}(),
+		), acc)
+	case 228, 231, 233, 234:
+		return alCons(func() any {
+			__xar_case_k_2 := op
+			switch __xar_case_k_2 {
+			case 228:
+				return xaPk2(102, 237)
+			case 231:
+				return xaPk2(102, 239)
+			case 233:
+				return xaPk2(15, 50)
+			default:
+				return xaPk2(15, 48)
+			}
+		}(), acc)
 	case 235:
 		r := xaChkReg16(nth(1, ins), "rdrand")
 		return alCons(xaPk4((72 | xaRegHi(r)), 15, 199, (240 | (r & 7))), acc)
 	case 236:
 		r := xaChkReg16(nth(1, ins), "rdseed")
 		return alCons(xaPk4((72 | xaRegHi(r)), 15, 199, (248 | (r & 7))), acc)
-	case 237:
-		return alCons(xaPk1(244), acc)
 	case 238:
 		return xaEncDiv32Raw(nth(1, ins), acc)
 	case 189:
@@ -1223,8 +1347,161 @@ func xaEncInstRaw(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncInstRawLow(ins, vaddr, lbls, acc)
 	} else if (op < 130) {
 		return xaEncInstRawMid(ins, vaddr, lbls, acc)
+	} else if (op >= 249) {
+		return xaEncAvx2IntRaw(op, ins, acc)
 	} else {
 		return xaEncInstRawHigh(ins, vaddr, lbls, acc)
+	}
+}
+
+// Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
+// local
+func xaChkU1(n any, what any) any {
+	if (numberp(n) && (!f64p(n)) && ((n == 0) || (n == 1))) {
+		return n
+	} else {
+		panic(alCat("Invalid 0..1 lane immediate in ", what, ": ", alStr(n)))
+	}
+}
+
+// Encode first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 (3-byte VEX).
+func xaEncAvx2IntRaw(op any, ins any, acc any) any {
+	d := xaChkReg16(nth(1, ins), "avx2-int")
+	s := xaChkReg16(nth(2, ins), "avx2-int")
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 249, 250, 251, 252:
+		return xaEncVexYyyPpRaw(
+			1,
+			1,
+			0,
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 249:
+					return 251
+				case 250:
+					return 219
+				case 251:
+					return 244
+				default:
+					return 108
+				}
+			}(),
+			d,
+			s,
+			xaChkReg16(nth(3, ins), "avx2-int"),
+			acc,
+		)
+	case 253, 254:
+		b1 := xaVexB1(0, xaRegHi(s), 1)
+		b2 := xaVexB2Pp(0, d, 1, 1)
+		mrm := xaModrm(3, func() any { if (op == 253) { return 2 }; return 6 }(), xaRegLo(s))
+		ib := xaChkU8(nth(3, ins), "vpsrlq/vpsllq")
+		return alCons(xaPk6(196, b1, b2, 115, mrm, ib), acc)
+	case 255:
+		b1 := xaVexB1(xaRegHi(d), xaRegHi(s), 1)
+		b2 := xaVexB2Pp(0, 0, 1, 1)
+		mrm := xaModrm(3, xaRegLo(d), xaRegLo(s))
+		ib := xaChkU8(nth(3, ins), "vpshufd")
+		return alCons(xaPk6(196, b1, b2, 112, mrm, ib), acc)
+	case 256:
+		return xaEncVexYyPpRaw(2, 1, 89, d, s, acc)
+	case 257:
+		s2 := xaChkReg16(nth(3, ins), "vinserti128")
+		ib := xaChkU1(nth(4, ins), "vinserti128")
+		b1 := xaVexB1(xaRegHi(d), xaRegHi(s2), 3)
+		b2 := xaVexB2Pp(0, s, 1, 1)
+		mrm := xaModrm(3, xaRegLo(d), xaRegLo(s2))
+		return alCons(xaPk6(196, b1, b2, 56, mrm, ib), acc)
+	case 258:
+		ib := xaChkU1(nth(3, ins), "vextracti128")
+		b1 := xaVexB1(xaRegHi(s), xaRegHi(d), 3)
+		b2 := xaVexB2Pp(0, 0, 1, 1)
+		mrm := xaModrm(3, xaRegLo(s), xaRegLo(d))
+		return alCons(xaPk6(196, b1, b2, 57, mrm, ib), acc)
+	case 259:
+		return xaEncVexRrrPpRaw(1, 1, 1, 0, 110, d, 0, s, acc)
+	case 260:
+		return xaEncVexRrrPpRaw(1, 1, 1, 0, 126, s, 0, d, acc)
+	default:
+		return xaX64MirUnknownErr(op)
+	}
+}
+
+// Render first-class 256-bit AVX2 integer and VEX.128 vmovq opcodes 249..260 in Intel-syntax GAS (same bounds as encoder).
+func xaGasAvx2Int(op any, ins any) any {
+	d := xaChkReg16(nth(1, ins), "avx2-int")
+	s := xaChkReg16(nth(2, ins), "avx2-int")
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 249, 250, 251, 252:
+		return xaGasYyy(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 249:
+					return "  vpsubq "
+				case 250:
+					return "  vpand "
+				case 251:
+					return "  vpmuludq "
+				default:
+					return "  vpunpcklqdq "
+				}
+			}(),
+			d,
+			s,
+			xaChkReg16(nth(3, ins), "avx2-int"),
+		)
+	case 253, 254, 255:
+		return xaCat5(
+			func() any {
+				__xar_case_k_2 := op
+				switch __xar_case_k_2 {
+				case 253:
+					return "  vpsrlq "
+				case 254:
+					return "  vpsllq "
+				default:
+					return "  vpshufd "
+				}
+			}(),
+			xaYmmName(d),
+			", ",
+			xaYmmName(s),
+			xaCat3(", ", alStr(xaChkU8(nth(3, ins), "avx2-int")), "\n"),
+		)
+	case 256:
+		return xaCat5("  vpbroadcastq ", xaYmmName(d), ", ", xaXmmName(s), "\n")
+	case 257:
+		return xaCat5(
+			"  vinserti128 ",
+			xaYmmName(d),
+			", ",
+			xaYmmName(s),
+			xaCat5(
+				", ",
+				xaXmmName(xaChkReg16(nth(3, ins), "vinserti128")),
+				", ",
+				alStr(xaChkU1(nth(4, ins), "vinserti128")),
+				"\n",
+			),
+		)
+	case 258:
+		return xaCat5(
+			"  vextracti128 ",
+			xaXmmName(d),
+			", ",
+			xaYmmName(s),
+			xaCat3(", ", alStr(xaChkU1(nth(3, ins), "vextracti128")), "\n"),
+		)
+	case 259:
+		return xaCat5("  vmovq ", xaXmmName(d), ", ", xaRegName(s), "\n")
+	case 260:
+		return xaCat5("  vmovq ", xaRegName(d), ", ", xaXmmName(s), "\n")
+	default:
+		return xaX64MirUnknownErr(op)
 	}
 }
 
@@ -1303,9 +1580,9 @@ func xaEncXorrr32Raw(dst any, src any, acc any) any {
 	}
 }
 
-// Assert that a register number lies in 0..15 before emitting REX/ModRM bits.
+// Assert that a register number lies in 0..15 (exact integer, never f64) before emitting REX/ModRM bits.
 func xaChkReg16(r any, what any) any {
-	if ((r >= 0) && (r <= 15)) {
+	if (numberp(r) && (!f64p(r)) && (r >= 0) && (r <= 15)) {
 		return r
 	} else {
 		panic(alCat(what, ": register out of range 0..15: ", alStr(r)))
@@ -1516,7 +1793,7 @@ func xaEncXxRaw(pfx any, opc2 any, xdst any, xsrc any, acc any) any {
 
 // Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
 func xaChkU8(n any, what any) any {
-	if (numberp(n) && (n >= 0) && (n <= 255)) {
+	if (numberp(n) && (!f64p(n)) && (n >= 0) && (n <= 255)) {
 		return n
 	} else {
 		panic(alCat("Invalid u8 immediate in ", what, ": ", alStr(n)))
@@ -5156,7 +5433,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183, 260:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

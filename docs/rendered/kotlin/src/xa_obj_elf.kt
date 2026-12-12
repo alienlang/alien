@@ -2209,12 +2209,12 @@ fun xaObjWriteFile(path: Any?, byteList: Any?): Any? {
 
 // Report whether GPR `r` is a SysV callee-saved register allowed in a framed prologue save list (excluding rbp/rsp).
 private fun xaFfiCstrCsaveRegP(r: Any?): Any? {
-    return (numberp(r) && xaBeX64LeafInP(r, listOf(3L, 12L, 13L, 14L, 15L)) != null)
+    return (numberp(r) && (xaBeX64LeafInP(r, listOf(3L, 12L, 13L, 14L, 15L))) != null)
 }
 
 // Report whether GPR `r` is volatile or saved by the function's own prologue.
 private fun xaFfiCstrRegOkP(r: Any?, allowed: Any?): Any? {
-    return (numberp(r) && (xaBeX64LeafRegOkP(r) != null || xaBeX64LeafInP(r, allowed) != null))
+    return (numberp(r) && (xaBeX64LeafRegOkP(r) != null || (xaBeX64LeafInP(r, allowed)) != null))
 }
 
 // Parse optional counted/NHR frame prologue right after entry label & stripped stack guard.
@@ -2224,7 +2224,7 @@ private fun xaFfiCstrParseProPush(xs: Any?, slotOff: Any?, saved: Any?, pro: Any
         (pairp(xs) &&
             pairp(xs.first) &&
             xs.first.first == 18L &&
-            xaFfiCstrCsaveRegP(nth(1L, xs.first)) != null) -> {
+            (xaFfiCstrCsaveRegP(nth(1L, xs.first))) != null) -> {
             return xaFfiCstrParseProPush(
                 xs.second,
                 slotOff - 8L,
@@ -2250,7 +2250,7 @@ private fun xaFfiCstrParseProRaw(xs: Any?, saved: Any?, pro: Any?): Any? {
             nth(1L, xs.first) == 5L &&
             numberp(nth(2L, xs.first)) &&
             nth(2L, xs.first) < 0L &&
-            xaFfiCstrCsaveRegP(nth(3L, xs.first)) != null) -> {
+            (xaFfiCstrCsaveRegP(nth(3L, xs.first))) != null) -> {
             return xaFfiCstrParseProRaw(
                 xs.second,
                 Pair(Pair(nth(3L, xs.first), nth(2L, xs.first)), saved),
@@ -2370,7 +2370,7 @@ private fun xaFfiCstrFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): 
                 return xaFfiCstrFlagsDeadP(xs.second, live, tails, (seen + (nth(1L, xs.first) to true)))
             }
         }
-        xaBeX64LeafInP(xs.first.first, listOf(7L, 8L)) != null -> {
+        (xaBeX64LeafInP(xs.first.first, listOf(7L, 8L))) != null -> {
             val tg = nth(1L, xs.first)
             when {
                 seen.containsKey(tg) -> {
@@ -2387,10 +2387,10 @@ private fun xaFfiCstrFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): 
         xaBeX64LeafFlagsUseP(xs.first) != null -> {
             return null
         }
-        xaBeX64LeafInP(xs.first.first, listOf(2L, 3L, 15L, 18L, 19L, 20L, 38L, 40L, 142L)) != null -> {
+        (xaBeX64LeafInP(xs.first.first, listOf(2L, 3L, 15L, 18L, 19L, 20L, 38L, 40L, 142L))) != null -> {
             return xaFfiCstrFlagsDeadP(xs.second, live, tails, seen)
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             xs.first.first,
             listOf(
                 1L, 4L, 10L, 11L, 12L, 13L, 14L, 16L, 22L, 23L, 24L, 25L, 26L, 27L, 28L,
@@ -2399,7 +2399,7 @@ private fun xaFfiCstrFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): 
                 168L, 184L, 185L, 189L, 195L, 137L, 183L, 138L, 207L, 139L, 141L, 145L,
                 148L, 163L
             )
-        ) != null -> {
+        )) != null -> {
             return xaFfiCstrFlagsDeadP(
                 xs.second,
                 xaBeX64LeafMinus(live, xaBeX64LeafFlagsDef(xs.first), null),
@@ -2417,13 +2417,13 @@ private fun xaFfiCstrFlagsDeadP(xs: Any?, live: Any?, tails: Any?, seen: Any?): 
 private fun xaFfiCstrReadsRegP(ins: Any?, r: Any?): Any? {
     val op = ins.first
     when {
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 0L, 4L, 5L, 6L, 7L, 8L, 15L, 16L, 19L, 20L, 21L, 51L, 80L, 83L, 86L, 87L,
                 88L, 89L, 90L, 91L, 94L, 152L, 168L, 184L, 185L, 191L, 195L
             )
-        ) != null -> {
+        )) != null -> {
             return null
         }
         op == 9L -> {
@@ -2451,30 +2451,30 @@ private fun xaFfiCstrReadsRegP(ins: Any?, r: Any?): Any? {
 private fun xaFfiCstrWritesRegP(ins: Any?, r: Any?): Any? {
     val op = ins.first
     when {
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 51L, 79L, 83L,
                 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 142L, 152L, 168L, 184L, 185L, 191L,
                 195L
             )
-        ) != null -> {
+        )) != null -> {
             return null
         }
         op == 9L -> {
             return xaBeX64LeafRegOkP(r)
         }
-        xaBeX64LeafInP(op, listOf(76L, 140L, 145L)) != null -> {
+        (xaBeX64LeafInP(op, listOf(76L, 140L, 145L))) != null -> {
             return nth(2L, ins) == r
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 1L, 2L, 4L, 11L, 12L, 14L, 15L, 16L, 19L, 23L, 24L, 25L, 26L, 27L, 29L, 30L,
                 31L, 32L, 33L, 34L, 35L, 36L, 37L, 38L, 40L, 56L, 57L, 58L, 61L, 62L, 67L,
                 69L, 77L, 78L, 80L, 137L, 138L, 139L, 141L, 148L, 163L, 183L, 189L, 207L
             )
-        ) != null -> {
+        )) != null -> {
             return nth(1L, ins) == r
         }
         else -> {
@@ -2547,7 +2547,7 @@ private fun xaFfiCstrRegDeadWl(wl: Any?, r: Any?, tails: Any?, seen: Any?): Any?
                     return xaFfiCstrRegDeadWl(Pair(xs.second, rest), r, tails, (seen + (l to true)))
                 }
             }
-            xaBeX64LeafInP(xs.first.first, listOf(7L, 8L)) != null -> {
+            (xaBeX64LeafInP(xs.first.first, listOf(7L, 8L))) != null -> {
                 val tg = nth(1L, xs.first)
                 when {
                     seen.containsKey(tg) -> {
@@ -2564,7 +2564,7 @@ private fun xaFfiCstrRegDeadWl(wl: Any?, r: Any?, tails: Any?, seen: Any?): Any?
                     }
                 }
             }
-            xaBeX64LeafInP(xs.first.first, listOf(5L, 6L)) != null -> {
+            (xaBeX64LeafInP(xs.first.first, listOf(5L, 6L))) != null -> {
                 val tg = nth(2L, xs.first)
                 val wl1 = Pair(xs.second, rest)
                 when {
@@ -2579,10 +2579,10 @@ private fun xaFfiCstrRegDeadWl(wl: Any?, r: Any?, tails: Any?, seen: Any?): Any?
                     }
                 }
             }
-            xaFfiCstrReadsRegP(xs.first, r) != null -> {
+            (xaFfiCstrReadsRegP(xs.first, r)) != null -> {
                 return null
             }
-            xaFfiCstrDefsRegP(xs.first, r) != null -> {
+            (xaFfiCstrDefsRegP(xs.first, r)) != null -> {
                 return xaFfiCstrRegDeadWl(rest, r, tails, seen)
             }
             else -> {
@@ -2603,18 +2603,18 @@ private fun xaFfiCstrStripTag2(xs: Any?, cregs: Any?, tails: Any?, acc: Any?): A
             pairp(nth(1L, xs)) &&
             pairp(nth(2L, xs)) &&
             xs.first.first == 14L &&
-            xaBeX64LeafInP(nth(2L, xs.first), cregs) != null &&
+            (xaBeX64LeafInP(nth(2L, xs.first), cregs)) != null &&
             nth(3L, xs.first) == -2L &&
             (nth(1L, xs)).first == 13L &&
             nth(1L, nth(1L, xs)) == nth(1L, xs.first) &&
             nth(2L, nth(1L, xs)) == 7L &&
-            xaBeX64LeafInP((nth(2L, xs)).first, listOf(5L, 6L)) != null &&
+            (xaBeX64LeafInP((nth(2L, xs)).first, listOf(5L, 6L))) != null &&
             nth(1L, nth(2L, xs)) == "ne") -> {
             val tmp = nth(1L, xs.first)
             val rest = cddr(xs).second
-            if (!(xaBeX64LeafInP(tmp, cregs) != null) &&
-                xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap()) != null &&
-                xaFfiCstrRegDeadWl(listOf(rest), tmp, tails, emptyMap()) != null) {
+            if (!((xaBeX64LeafInP(tmp, cregs)) != null) &&
+                (xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap())) != null &&
+                (xaFfiCstrRegDeadWl(listOf(rest), tmp, tails, emptyMap())) != null) {
                 return xaFfiCstrStripTag2(rest, cregs, tails, acc)
             } else {
                 return xaRevPrepend(acc, xs)
@@ -2624,7 +2624,7 @@ private fun xaFfiCstrStripTag2(xs: Any?, cregs: Any?, tails: Any?, acc: Any?): A
             val dst = nth(1L, xs.first)
             val src = nth(2L, xs.first)
             val cr1 = xaBeX64LeafDropReg(dst, cregs, null)
-            val cr2 = if (xaBeX64LeafInP(src, cregs) != null) Pair(dst, cr1) else cr1
+            val cr2 = if ((xaBeX64LeafInP(src, cregs)) != null) Pair(dst, cr1) else cr1
             return xaFfiCstrStripTag2(xs.second, cr2, tails, Pair(xs.first, acc))
         }
         else -> {
@@ -2677,7 +2677,7 @@ private fun xaFfiCstrEmptyFrameOkP(blks: Any?, seen: Any?, bailBm: Any?, clMap: 
         (seen[blks.first.first] == null || bailBm[blks.first.first] != null) -> {
             return xaFfiCstrEmptyFrameOkP(blks.second, seen, bailBm, clMap)
         }
-        xaFfiCstrEfInstsOkP(blks.first.second, clMap) != null -> {
+        (xaFfiCstrEfInstsOkP(blks.first.second, clMap)) != null -> {
             return xaFfiCstrEmptyFrameOkP(blks.second, seen, bailBm, clMap)
         }
         else -> {
@@ -2695,8 +2695,8 @@ private fun xaFfiCstrHoistSplit(xs: Any?, r: Any?, cur: Any?, lastPre: Any?, las
         val op = if (pairp(ins)) ins.first else null
         when {
             (!numberp(op) ||
-                xaBeX64LeafInP(op, listOf(5L, 6L, 7L, 8L, 9L, 21L, 38L, 40L)) != null ||
-                xaFfiCstrWritesRegP(ins, r) != null) -> {
+                (xaBeX64LeafInP(op, listOf(5L, 6L, 7L, 8L, 9L, 21L, 38L, 40L))) != null ||
+                (xaFfiCstrWritesRegP(ins, r)) != null) -> {
                 return Pair(lastPre, lastPost)
             }
             (op == 2L && nth(2L, ins) == r && nth(3L, ins) == 6L) -> {
@@ -2725,7 +2725,7 @@ private fun xaFfiCstrHoistTailOk(xs: Any?, r: Any?, lm: Any?, saw: Any?): Any? {
             ((op == 7L || op == 8L) && !(lm.containsKey(nth(1L, ins)))) -> {
                 return Pair(null, null)
             }
-            xaFfiCstrWritesRegP(ins, r) != null -> {
+            (xaFfiCstrWritesRegP(ins, r)) != null -> {
                 return Pair(null, null)
             }
             (op == 38L && nth(2L, ins) == r) -> {
@@ -2743,7 +2743,7 @@ private fun xaFfiCstrHoistTailOk(xs: Any?, r: Any?, lm: Any?, saw: Any?): Any? {
                     return Pair(null, null)
                 }
             }
-            xaFfiCstrReadsRegP(ins, r) != null -> {
+            (xaFfiCstrReadsRegP(ins, r)) != null -> {
                 return Pair(null, null)
             }
             else -> {
@@ -2759,10 +2759,10 @@ private fun xaFfiCstrHoistBlksOk(blks: Any?, seen: Any?, bailBm: Any?, entry: An
         blks == null -> {
             return saw
         }
-        run {
+        (run {
             val lbl = blks.first.first
             (lbl == entry || seen[lbl] == null || bailBm[lbl] != null)
-        } != null -> {
+        }) != null -> {
             return xaFfiCstrHoistBlksOk(blks.second, seen, bailBm, entry, r, lm, saw)
         }
         else -> {
@@ -2784,7 +2784,8 @@ private fun xaFfiCstrFindHoist(regs: Any?, entryXs: Any?, blks: Any?, seen: Any?
         val r = regs.first
         val sp = xaFfiCstrHoistSplit(entryXs, r, null, null, entryXs)
         val pr = xaFfiCstrHoistTailOk(sp.second, r, lm, null)
-        if (pr.first != null && xaFfiCstrHoistBlksOk(blks, seen, bailBm, entry, r, lm, pr.second) != null) {
+        if (pr.first != null &&
+            (xaFfiCstrHoistBlksOk(blks, seen, bailBm, entry, r, lm, pr.second)) != null) {
             return listOf(r, sp.first, sp.second)
         } else {
             return xaFfiCstrFindHoist(regs.second, entryXs, blks, seen, bailBm, entry, lm)
@@ -2802,50 +2803,50 @@ private fun xaFfiCstrAluOkP(ins: Any?, allowed: Any?): Any? {
         (op == 51L || op == 191L) -> {
             return true
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 1L, 14L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 77L,
                 78L, 189L, 139L, 163L
             )
-        ) != null -> {
-            return (xaFfiCstrRegOkP(nth(1L, ins), allowed) != null &&
-                xaFfiCstrRegOkP(nth(2L, ins), allowed) != null)
+        )) != null -> {
+            return ((xaFfiCstrRegOkP(nth(1L, ins), allowed)) != null &&
+                (xaFfiCstrRegOkP(nth(2L, ins), allowed)) != null)
         }
-        xaBeX64LeafInP(
+        (xaBeX64LeafInP(
             op,
             listOf(
                 4L, 10L, 11L, 12L, 13L, 31L, 32L, 33L, 34L, 35L, 36L, 57L, 58L, 61L, 62L,
                 67L, 137L, 183L, 138L, 207L, 141L
             )
-        ) != null -> {
+        )) != null -> {
             return xaFfiCstrRegOkP(nth(1L, ins), allowed)
         }
         op == 148L -> {
-            return (xaFfiCstrRegOkP(nth(1L, ins), allowed) != null &&
-                xaFfiCstrRegOkP(nth(2L, ins), allowed) != null &&
-                xaFfiCstrRegOkP(nth(3L, ins), allowed) != null)
+            return ((xaFfiCstrRegOkP(nth(1L, ins), allowed)) != null &&
+                (xaFfiCstrRegOkP(nth(2L, ins), allowed)) != null &&
+                (xaFfiCstrRegOkP(nth(3L, ins), allowed)) != null)
         }
         op == 76L -> {
-            return (xaFfiCstrRegOkP(nth(2L, ins), allowed) != null &&
-                xaFfiCstrRegOkP(nth(3L, ins), allowed) != null)
+            return ((xaFfiCstrRegOkP(nth(2L, ins), allowed)) != null &&
+                (xaFfiCstrRegOkP(nth(3L, ins), allowed)) != null)
         }
         op == 140L -> {
             return xaFfiCstrRegOkP(nth(2L, ins), allowed)
         }
         op == 145L -> {
-            return (xaBeX64LeafInP(nth(1L, ins), listOf(8L, 16L, 32L)) != null &&
-                xaFfiCstrRegOkP(nth(2L, ins), allowed) != null &&
-                xaFfiCstrRegOkP(nth(3L, ins), allowed) != null)
+            return ((xaBeX64LeafInP(nth(1L, ins), listOf(8L, 16L, 32L))) != null &&
+                (xaFfiCstrRegOkP(nth(2L, ins), allowed)) != null &&
+                (xaFfiCstrRegOkP(nth(3L, ins), allowed)) != null)
         }
         op == 16L -> {
-            return (xaFfiCstrRegOkP(nth(1L, ins), allowed) != null && nth(2L, ins) == "rt_val_t")
+            return ((xaFfiCstrRegOkP(nth(1L, ins), allowed)) != null && nth(2L, ins) == "rt_val_t")
         }
         op == 15L -> {
-            return (xaFfiCstrRegOkP(nth(1L, ins), allowed) != null &&
+            return ((xaFfiCstrRegOkP(nth(1L, ins), allowed)) != null &&
                 stringp(nth(2L, ins)) &&
-                (((nth(2L, ins)).size >= 5L && stringEqAt(nth(2L, ins), 0L, "xstr_") != null) ||
-                    ((nth(2L, ins)).size >= 7L && stringEqAt(nth(2L, ins), 0L, "xbx_db_") != null)))
+                (((nth(2L, ins)).size >= 5L && (stringEqAt(nth(2L, ins), 0L, "xstr_")) != null) ||
+                    ((nth(2L, ins)).size >= 7L && (stringEqAt(nth(2L, ins), 0L, "xbx_db_")) != null)))
         }
         else -> {
             return null
@@ -2982,7 +2983,7 @@ private fun xaFfiCstrEmitByteLd(dst: Any?, base: Any?, idx: Any?, disp: Any?, on
                 }
             }
         }
-        val r11Ok = (dst == 11L || xaFfiCstrRegDeadWl(listOf(rest), 11L, tails, emptyMap()) != null)
+        val r11Ok = (dst == 11L || (xaFfiCstrRegDeadWl(listOf(rest), 11L, tails, emptyMap())) != null)
         when {
             !(r11Ok != null) -> {
                 return "fail"
@@ -2990,7 +2991,7 @@ private fun xaFfiCstrEmitByteLd(dst: Any?, base: Any?, idx: Any?, disp: Any?, on
             onlyBor != null -> {
                 return Pair(cnt + 1L, Pair(ld, Pair(listOf(2L, 11L, base, 14L), acc)))
             }
-            !(xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap()) != null) -> {
+            !((xaFfiCstrFlagsDeadP(rest, xaBeX64LeafAllFlags(), tails, emptyMap())) != null) -> {
                 return "fail"
             }
             else -> {
@@ -3146,10 +3147,10 @@ private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: A
                 val d = nth(1L, ins)
                 val b = nth(2L, ins)
                 val disp = nth(3L, ins)
-                if (xaFfiCstrRegOkP(d, allowed) != null &&
+                if ((xaFfiCstrRegOkP(d, allowed)) != null &&
                     numberp(disp) &&
                     ((framedP != null && !(dropFr != null) && b == 5L && disp < 0L) ||
-                        (xaFfiCstrRegOkP(b, allowed) != null && (disp == 6L || (d == b && b == hreg && disp == 14L))))) {
+                        ((xaFfiCstrRegOkP(b, allowed)) != null && (disp == 6L || (d == b && b == hreg && disp == 14L))))) {
                     return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
                 } else {
                     return "fail"
@@ -3161,7 +3162,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: A
                     nth(1L, ins) == 5L &&
                     numberp(nth(2L, ins)) &&
                     nth(2L, ins) < 0L &&
-                    xaFfiCstrRegOkP(nth(3L, ins), allowed) != null) {
+                    (xaFfiCstrRegOkP(nth(3L, ins), allowed)) != null) {
                     return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
                 } else {
                     return "fail"
@@ -3183,8 +3184,8 @@ private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: A
                 val d = nth(1L, ins)
                 val b = nth(2L, ins)
                 val disp = nth(3L, ins)
-                if (xaFfiCstrRegOkP(d, allowed) != null &&
-                    xaFfiCstrRegOkP(b, allowed) != null &&
+                if ((xaFfiCstrRegOkP(d, allowed)) != null &&
+                    (xaFfiCstrRegOkP(b, allowed)) != null &&
                     !(b == 11L) &&
                     numberp(disp) &&
                     disp >= 14L) {
@@ -3215,9 +3216,9 @@ private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: A
                 val b = nth(2L, ins)
                 val ix = nth(3L, ins)
                 val disp = if (pairp(ins.second.second.second.second)) nth(4L, ins) else 0L
-                if (xaFfiCstrRegOkP(d, allowed) != null &&
-                    xaFfiCstrRegOkP(b, allowed) != null &&
-                    xaFfiCstrRegOkP(ix, allowed) != null &&
+                if ((xaFfiCstrRegOkP(d, allowed)) != null &&
+                    (xaFfiCstrRegOkP(b, allowed)) != null &&
+                    (xaFfiCstrRegOkP(ix, allowed)) != null &&
                     !(b == 11L) &&
                     !(ix == 11L) &&
                     numberp(disp) &&
@@ -3244,7 +3245,7 @@ private fun xaFfiCstrEmitInsts(xs: Any?, fall: Any?, cfg: Any?, cnt: Any?, ub: A
                     return "fail"
                 }
             }
-            xaFfiCstrAluOkP(ins, allowed) != null -> {
+            (xaFfiCstrAluOkP(ins, allowed)) != null -> {
                 return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, Pair(ins, acc))
             }
             else -> {
@@ -3340,9 +3341,9 @@ fun xaFfiCstrCloneOne(hlbl: Any?, uIr: Any?, clMap: Any?, onlyBor: Any?, cregs: 
     }
     val tails0 = if (body1 == "fail") null else xaBeX64LeafLabelTails(body1, emptyMap())
     val sgOk = (!(sd != null) ||
-        (xaFfiCstrFlagsDeadP(body1, xaBeX64LeafAllFlags(), tails0, emptyMap()) != null &&
-            xaFfiCstrRegDeadWl(listOf(body1), 11L, tails0, emptyMap()) != null))
-    val pro = if (body1 == "fail" || !(sgOk != null) || xaBeX64LeafRefsP(body1, hlbl) != null) "fail" else xaFfiCstrParsePrologue(body1)
+        ((xaFfiCstrFlagsDeadP(body1, xaBeX64LeafAllFlags(), tails0, emptyMap())) != null &&
+            (xaFfiCstrRegDeadWl(listOf(body1), 11L, tails0, emptyMap())) != null))
+    val pro = if (body1 == "fail" || !(sgOk != null) || (xaBeX64LeafRefsP(body1, hlbl)) != null) "fail" else xaFfiCstrParsePrologue(body1)
     if (pro == "fail") {
         return null
     } else {
@@ -3361,7 +3362,7 @@ fun xaFfiCstrCloneOne(hlbl: Any?, uIr: Any?, clMap: Any?, onlyBor: Any?, cregs: 
         val dropFr = (framedP != null &&
             saved == null &&
             !(seen == "fail") &&
-            xaFfiCstrEmptyFrameOkP(blks0, seen, bailBm, clMap) != null)
+            (xaFfiCstrEmptyFrameOkP(blks0, seen, bailBm, clMap)) != null)
         val proIr = if (dropFr != null) null else proIr0
         val hoist = run {
             if (onlyBor != null && !(seen == "fail")) {

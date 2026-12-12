@@ -162,7 +162,7 @@ enum AcrSupervisor {
             let sp = (0 == 1 ? "spec" : sp0)
             if !(pairp(sp) && pairp(sp.1) && pairp(sp.1.1) && sp.1.1.1 == nil) {
                 fatalError("supervisor: child spec must be (list id fn args)")
-            } else if !(functionp(nth(1, sp)) != nil) {
+            } else if !((functionp(nth(1, sp))) != nil) {
                 fatalError("supervisor: child fn must be callable for id: " + String(nth(0, sp)))
             } else if !(supProperListP(nth(2, sp))) {
                 fatalError("supervisor: child args must be a proper list for id: " + String(nth(0, sp)))

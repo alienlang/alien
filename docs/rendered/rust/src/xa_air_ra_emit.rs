@@ -1664,7 +1664,7 @@ pub fn xa_air_ra_check_result(mfn: Val, target: Val, res: Val) -> Val {
 pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> Val {
     let order = xa_air_ra_lin_order(mfn);
     let liv = xa_air_ra_liveness(mfn, order, 0);
-    let errs0 = if (!(nth(3, liv)).is_none()) {
+    let errs0 = if (!((nth(3, liv)).is_none())) {
         vec!["liveness worklist truncated before fixpoint"]
     } else {
         None
@@ -2159,7 +2159,7 @@ pub fn xa_air_ra_cc_chain_mfn(n: Val) -> Val {
 /// True when the full allocation of the `n`-copy chain passes the checker on `target`.
 pub fn xa_air_ra_cc_chain_ok_p(n: Val, target: Val) -> Val {
     let mfn = xa_air_ra_cc_chain_mfn(n);
-    (!(nth(0, xa_air_ra_check_result(mfn, target, xa_air_ra_allocate(mfn, target)))).is_none())
+    (!((nth(0, xa_air_ra_check_result(mfn, target, xa_air_ra_allocate(mfn, target)))).is_none()))
 }
 
 /// Compare both root walkers directly so the test cannot take the sparse dispatch in both arms.
@@ -4376,7 +4376,7 @@ pub fn xa_air_ra_bs_remat_ok_p(air_fn: Val, mir0: Val, rm: Val, target: Val) -> 
             (xa_air_ra_res_total_frame_bytes(ra1) < xa_air_ra_res_total_frame_bytes(ra0)) &&
             (
                 (xa_air_ra_res_n_gc_slots(ra1) < xa_air_ra_res_n_gc_slots(ra0)) &&
-                ((!(head(xa_air_ra_check_result(mfn1, target, ra1))).is_none()) && (left.len() == 0))
+                ((!((head(xa_air_ra_check_result(mfn1, target, ra1))).is_none())) && (left.len() == 0))
             )
         )
     )

@@ -130,8 +130,8 @@ private func xalStT18DnegsRefutedP(_ leanBin: Any?, _ tmpDir: Any?, _ resMap: An
         let ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.0.0, keys.0.1, usePre)
         let out = nth(1, ex) + "\n" + nth(2, ex)
         return (!(nth(0, ex) == 0) &&
-            (xalStErrKindsOk(out) != nil || xalStrContainsP(out, "`grind` failed") != nil) &&
-            xalStT18DnegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre) != nil)
+            (xalStErrKindsOk(out) != nil || (xalStrContainsP(out, "`grind` failed")) != nil) &&
+            (xalStT18DnegsRefutedP(leanBin, tmpDir, resMap, keys.1, usePre)) != nil)
     }
 }
 
@@ -157,16 +157,16 @@ func xalStPrepT18(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
             let p = tmpDir + "/t18_refine.lean"
             let full = xalStT15Insert(leanCode, "T18Test", xalStT18ExtraPosThms(opnPred))
             let thms = xalStCountOcc(full, "\ntheorem ", 0, 0)
-            let hasModel = (xalStrContainsP(leanCode, "theorem first_port_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem cfg_port_spec") != nil &&
-                xalStrContainsP(leanCode, "theorem opn_put_keeps_host_spec") != nil &&
-                xalStrContainsP(leanCode, "aAllList") != nil &&
-                xalStrContainsP(leanCode, "aAllVec") != nil &&
-                xalStrContainsP(leanCode, "aAllPvec") != nil &&
-                xalStrContainsP(leanCode, "aAllMapVals") != nil &&
-                xalStrContainsP(leanCode, "aVecSetChecked") != nil &&
-                xalStrContainsP(leanCode, "aMapPutChecked") != nil &&
-                !(xalStrContainsP(full, "sorry") != nil))
+            let hasModel = ((xalStrContainsP(leanCode, "theorem first_port_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem cfg_port_spec")) != nil &&
+                (xalStrContainsP(leanCode, "theorem opn_put_keeps_host_spec")) != nil &&
+                (xalStrContainsP(leanCode, "aAllList")) != nil &&
+                (xalStrContainsP(leanCode, "aAllVec")) != nil &&
+                (xalStrContainsP(leanCode, "aAllPvec")) != nil &&
+                (xalStrContainsP(leanCode, "aAllMapVals")) != nil &&
+                (xalStrContainsP(leanCode, "aVecSetChecked")) != nil &&
+                (xalStrContainsP(leanCode, "aMapPutChecked")) != nil &&
+                !((xalStrContainsP(full, "sorry")) != nil))
             let kn = ({
                 writeFile(p, full)
                 return xalStPrepNegBatches(xalStT18KernelNegs(), tmpDir, "T18Neg", 0, nil, nil)
@@ -204,7 +204,7 @@ func xalStFinishT18(_ leanBin: Any?, _ tmpDir: Any?, _ prep: Any?, _ resMap: Any
         return xalStReport(
             name,
             pass,
-            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(st[4]) + " defuns=" + String(st[1]) + " rejected=" + String(st[2]) + " kernel_refuted=" + String(xalProperListLen(xalStT18KernelNegs()) + xalProperListLen(st[6])) : "rc=" + String(rc) + " warn_ok=" + (noWarn != nil ? "t" : "nil") + " has_model=" + (st[3] != nil ? "t" : "nil") + " kern_ok=" + (kernOk != nil ? "t" : "nil") + " dir_ok=" + (dirOk != nil ? "t" : "nil") + " err=" + err + " out=" + out)
+            (pass != nil ? "exit=0 sorry=0 warnings=0 theorems=" + String(st[4]) + " defuns=" + String(st[1]) + " rejected=" + String(st[2]) + " kernel_refuted=" + String(xalProperListLen(xalStT18KernelNegs()) + xalProperListLen(st[6])) : "rc=" + String(rc) + " warn_ok=" + ((noWarn != nil ? "t" : "nil")) + " has_model=" + ((st[3] != nil ? "t" : "nil")) + " kern_ok=" + ((kernOk != nil ? "t" : "nil")) + " dir_ok=" + ((dirOk != nil ? "t" : "nil")) + " err=" + err + " out=" + out)
         )
     }
 }

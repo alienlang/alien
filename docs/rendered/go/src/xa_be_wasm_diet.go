@@ -10672,7 +10672,6 @@ func xaBeWasmExpsFixP(exps any, fns any) any {
 }
 
 // Find AIR-L function named `nm` in list `fns`, or nil.
-// local
 func xaBeWasmFindFn(nm any, fns any) any {
 	if (fns == nil) {
 		return nil

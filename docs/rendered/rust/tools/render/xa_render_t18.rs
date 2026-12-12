@@ -2668,7 +2668,7 @@ fn xar_t18_st_rs_classify(raw_ty: Val, env: Val, stbl: Val) -> Vec<Val> {
             vec![sym("sym"), None]
         } else if (nm == "map") {
             vec![sym("umap"), None]
-        } else if (!(xar_t18_st_packed_vec_type(nm, "rust")).is_none()) {
+        } else if (!((xar_t18_st_packed_vec_type(nm, "rust")).is_none())) {
             vec![sym("pvec"), nm]
         } else if (!nom.is_none()) {
             vec![sym("nom"), nom]
@@ -2730,8 +2730,8 @@ fn xar_t18_st_rs_known_kind_p(nm: String, ty: Val, env: Val, stbl: Val) -> bool 
                                             || (
                                                 (nm == "map") ||
                                                 (
-                                                    (!(xar_t18_st_packed_vec_type(nm, "rust")).is_none()) ||
-                                                    (!(xar_t18_st_mono_nominal_key(ty, env, stbl)).is_none())
+                                                    (!((xar_t18_st_packed_vec_type(nm, "rust")).is_none())) ||
+                                                    (!((xar_t18_st_mono_nominal_key(ty, env, stbl)).is_none()))
                                                 )
                                             )
                                         )

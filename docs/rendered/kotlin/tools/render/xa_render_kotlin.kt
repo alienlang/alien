@@ -83,7 +83,7 @@ fun xarKtKwMap(): Map<Any?, Any?> {
 
 // Ensure a Kotlin identifier is non-empty, not underscore-only, does not start with a digit, and backtick-escapes hard keywords.
 private fun xarKtFixHead(s: String, kw: Any?): String {
-    val s1 = if (s.length == 0L || xarGoAllUnderP(s, 0L, s.length) != null) "v_" else s
+    val s1 = if (s.length == 0L || (xarGoAllUnderP(s, 0L, s.length)) != null) "v_" else s
     val c0 = s1[0]
     val s2 = if (c0 >= 48L && c0 <= 57L) "_" + s1 else s1
     if (kw.containsKey(s2)) {
@@ -114,7 +114,7 @@ private fun xarKtSanitizeIdentBase(raw: String, kw: Any?): String {
     } else {
         val n = raw.length
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0L, 47L) < 0L) -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-        if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+        if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
             val pfx = sub(raw, 0L, sl)
             val mem = sub(raw, sl + 1L, n)
             return xarKtModNs(stringDowncase(pfx), kw) + "." + xarKtSanitizeIdent(mem, kw)
@@ -360,8 +360,8 @@ fun xarKtLookupPascal(raw: String, env: Any?, stbl: Any?, kw: Any?): String {
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
         if (sl > 0L &&
             (sl + 1L) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null &&
-            !(xarTopTypeP(raw, stbl) != null)) {
+            (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null &&
+            !((xarTopTypeP(raw, stbl)) != null)) {
             val pfx = sub(raw, 0L, sl)
             val mem_2 = sub(raw, sl + 1L, n)
             val hit = if (stbl == null) null else stbl["__pascal_" + stringDowncase(raw)]
@@ -453,13 +453,13 @@ private fun xarKtRenderAtomType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, effTp
         (nm == "i64" || nm == "fixnum" || nm == "int") -> {
             return "Long"
         }
-        xarStrEq2(nm, "f64", "float") != null -> {
+        (xarStrEq2(nm, "f64", "float")) != null -> {
             return "Double"
         }
         nm == "f32" -> {
             return "Float"
         }
-        xarStrEq2(nm, "bool", "boolean") != null -> {
+        (xarStrEq2(nm, "bool", "boolean")) != null -> {
             return "Boolean"
         }
         (nm == "str" || nm == "string" || nm == "slice" || nm == "sym" || nm == "symbol") -> {
@@ -579,7 +579,7 @@ private fun xarKtRenderCompoundType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, t
         (hn == "tuple" || hn == "values") -> {
             return xarKtRenderTupleType(xarKtRenderTypeList(args, kw, env, stbl, tpset, null))
         }
-        xarStrEq2(hn, "fn", "function") != null -> {
+        (xarStrEq2(hn, "fn", "function")) != null -> {
             val ps = if (pairp(args) && xarProperListP(args.first) != null) xarKtRenderTypeList(args.first, kw, env, stbl, tpset, null) else null
             val rt = if (pairp(args) && pairp(args.second)) xarKtRenderTypeTp(cadr(args), kw, env, stbl, tpset) else "Any?"
             return "(" + stringJoin(ps, ", ") + ") -> " + rt
@@ -615,7 +615,7 @@ private fun xarKtRenderCompoundType(ty: Any?, kw: Any?, env: Any?, stbl: Any?, t
                 return "Any?"
             }
         }
-        xarStrEq2(hn, "pid", "future") != null -> {
+        (xarStrEq2(hn, "pid", "future")) != null -> {
             if (pairp(args)) {
                 val inner = xarSkSanitizeBlkCmt(xarStripBlkCmts(xarKtRenderTypeTp(args.first, kw, env, stbl, tpset)))
                 return "Any? /* " + hn + "<" + inner + "> */"
@@ -646,13 +646,13 @@ fun xarKtRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
         xarT18bDynTypeP(ty) != null -> {
             return xarT18bRenderDynType(ty, "kotlin", kw, env, stbl, effTp)
         }
-        xarT15ProjectionTrait(ty, stbl) != null -> {
+        (xarT15ProjectionTrait(ty, stbl)) != null -> {
             return xarT15KtRenderProjection(ty, kw, env, stbl, effTp)
         }
         xarT12SymLitP(ty) != null -> {
             return "String" + xarSkSymCmt(listOf(xarT12SymLitName(ty)))
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarKtRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset) + " /* " + xarSkSanitizeBlkCmt(xarT12RefineNote(ty)) + " */"
         }
         symbolp(ty) -> {
@@ -772,8 +772,7 @@ fun xarKtWrapRecv(s: String): String {
         return "null"
     } else {
         val c0 = s[0]
-        val c1 = s[(n - 1L).toInt()]
-        if (c0 == 45L || (xarStrContainsP(s, " ") != null && !(c0 == 40L && c1 == 41L))) {
+        if (c0 == 45L || ((xarStrContainsP(s, " ")) != null && !((xarBalancedWrapP(s, 40L, 41L)) != null))) {
             return "(" + s + ")"
         } else {
             return s
@@ -808,7 +807,7 @@ private fun xarKtRenderCondList(xs: Any?, env: Any?, stbl: Any?, acc: Any?): Any
 // Check whether an expression statically produces a Kotlin `Boolean` (so conditions avoid bogus `!= null`).
 fun xarKtBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
     when {
-        xarStaticBoolP(expr, env) != null -> {
+        (xarStaticBoolP(expr, env)) != null -> {
             return true
         }
         symbolp(expr) -> {
@@ -824,9 +823,9 @@ fun xarKtBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
             when {
                 (hn == "__xar_t15_call" && pairp(args)) -> {
                     val rt = nth(5L, args.first)
-                    return (symbolp(rt) && xarStrEq2(stringDowncase(rt.toString()), "bool", "boolean") != null)
+                    return (symbolp(rt) && (xarStrEq2(stringDowncase(rt.toString()), "bool", "boolean")) != null)
                 }
-                (xarStrEq2(hn, "has", "map-has") != null && xarProperListLen(args) == 2L) -> {
+                ((xarStrEq2(hn, "has", "map-has")) != null && xarProperListLen(args) == 2L) -> {
                     return true
                 }
                 (hn == "progn" || hn == "with-arena") -> {
@@ -835,7 +834,7 @@ fun xarKtBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
                 ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.second)) -> {
                     return xarKtBoolExprP(xarListLast(args.second), env, stbl)
                 }
-                (xarStrEq2(hn, "mv-let", "bind") != null &&
+                ((xarStrEq2(hn, "mv-let", "bind")) != null &&
                     pairp(args) &&
                     pairp(args.second) &&
                     pairp(cddr(args))) -> {
@@ -865,7 +864,7 @@ fun xarKtBoolExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
 fun xarKtIsStringTyP(ty: String): Boolean {
     return (ty == "String" ||
         (ty.length >= 7L &&
-            (stringEqAt(ty, 0L, "String ") != null || stringEqAt(ty, 0L, "String?") != null)))
+            ((stringEqAt(ty, 0L, "String ")) != null || (stringEqAt(ty, 0L, "String?")) != null)))
 }
 
 // Check whether a built-in Alien operation always returns a `String` in Kotlin.
@@ -931,7 +930,7 @@ fun xarKtStrExprP(expr: Any?, env: Any?, stbl: Any?): Boolean {
                 ((hn == "let" || hn == "let*" || hn == "par-let") && pairp(args) && pairp(args.second)) -> {
                     return xarKtStrExprP(xarListLast(args.second), env, stbl)
                 }
-                (xarStrEq2(hn, "mv-let", "bind") != null &&
+                ((xarStrEq2(hn, "mv-let", "bind")) != null &&
                     pairp(args) &&
                     pairp(args.second) &&
                     pairp(cddr(args))) -> {
@@ -979,7 +978,7 @@ fun xarKtRenderCond(expr: Any?, env: Any?, stbl: Any?): String {
                 return "!" + xarKtWrapRecv(xarKtRenderCond(inner, env, stbl))
             }
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             return xarFmtBinChain(
                 xarKtRenderCondList(args, env, stbl, null),
                 if (hn == "and") "&&" else "||",
@@ -992,7 +991,7 @@ fun xarKtRenderCond(expr: Any?, env: Any?, stbl: Any?): String {
             if (xarKtBoolExprP(expr, env, stbl)) {
                 return s
             } else {
-                return s + " != null"
+                return xarKtWrapRecv(s) + " != null"
             }
         }
     }
@@ -1071,11 +1070,11 @@ private fun xarKtRenderInfixArg(arg: Any?, env: Any?, stbl: Any?): String {
     val s = xarKtRenderExpr(arg, env, stbl)
     if (pairp(arg) &&
         symbolp(arg.first) &&
-        !(s.length >= 5L && stringEqAt(s, 0L, "run {") != null) &&
-        run {
+        !(s.length >= 5L && (stringEqAt(s, 0L, "run {")) != null) &&
+        (run {
             val h = arg.first.toString()
-            (xarKtInfixOp(h) != null || xarStrEq2(h, "and", "or") != null || h == "if" || h == "null")
-        } != null) {
+            (xarKtInfixOp(h) != null || (xarStrEq2(h, "and", "or")) != null || h == "if" || h == "null")
+        }) != null) {
         return "(" + s + ")"
     } else {
         return s
@@ -1396,7 +1395,7 @@ fun xarKtRenderQq(q: Any?, env: Any?, stbl: Any?, depth: Long): String {
 // Render Kotlin collection, string, and conversion builtin expressions, returning nil if unhandled.
 private fun xarKtRenderStdBuiltin(hn: String, args: Any?, n: Long, env: Any?, stbl: Any?): Any? {
     when {
-        xarStrEq2(hn, "and", "or") != null -> {
+        (xarStrEq2(hn, "and", "or")) != null -> {
             when {
                 n == 0L -> {
                     if (hn == "and") {
@@ -1481,20 +1480,20 @@ private fun xarKtRenderStdBuiltin(hn: String, args: Any?, n: Long, env: Any?, st
             return xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + "[" + xarKtRenderIdxExpr(cadr(args), env, stbl) + "]"
         }
         ((hn == "map-get" || hn == "get") && n == 2L) -> {
-            return (xarT15KtRecordGet(args.first, cadr(args), env, stbl) != null ||
-                xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + "[" + xarKtRenderExpr(cadr(args), env, stbl) + "]" != null)
+            return ((xarT15KtRecordGet(args.first, cadr(args), env, stbl)) != null ||
+                (xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + "[" + xarKtRenderExpr(cadr(args), env, stbl) + "]") != null)
         }
         ((hn == "map-get-or" || hn == "get-or") && n == 3L) -> {
-            return (xarT15KtRecordGetOr(args.first, cadr(args), cddr(args).first, env, stbl) != null ||
-                xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(cadr(args), env, stbl) + ", " + xarKtRenderExpr(cddr(args).first, env, stbl) + ")" != null)
+            return ((xarT15KtRecordGetOr(args.first, cadr(args), cddr(args).first, env, stbl)) != null ||
+                (xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + ".getOrDefault(" + xarKtRenderExpr(cadr(args), env, stbl) + ", " + xarKtRenderExpr(cddr(args).first, env, stbl) + ")") != null)
         }
-        (xarStrEq2(hn, "has", "map-has") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "has", "map-has")) != null && n == 2L) -> {
             return xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + ".containsKey(" + xarKtRenderExpr(cadr(args), env, stbl) + ")"
         }
-        (xarStrEq2(hn, "put", "map-put") != null && n == 3L) -> {
+        ((xarStrEq2(hn, "put", "map-put")) != null && n == 3L) -> {
             return "(" + xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + " + (" + xarKtRenderExpr(cadr(args), env, stbl) + " to " + xarKtRenderExpr(cddr(args).first, env, stbl) + "))"
         }
-        (xarStrEq2(hn, "del", "map-del") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "del", "map-del")) != null && n == 2L) -> {
             return "(" + xarKtWrapRecv(xarKtRenderExpr(args.first, env, stbl)) + " - " + xarKtRenderExpr(cadr(args), env, stbl) + ")"
         }
         (hn == "map-fold" && n == 3L) -> {
@@ -1603,9 +1602,9 @@ private fun xarKtRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): String {
             val c = xarKtStripOuterParens(xarKtRenderCond(args.first, env, stbl))
             val th = xarKtRenderExpr(cadr(args), env, stbl)
             val el = if (n >= 3L) xarKtRenderExpr(cddr(args).first, env, stbl) else "null"
-            if (xarStrContainsP(c, "\n") != null ||
-                xarStrContainsP(th, "\n") != null ||
-                xarStrContainsP(el, "\n") != null) {
+            if ((xarStrContainsP(c, "\n")) != null ||
+                (xarStrContainsP(th, "\n")) != null ||
+                (xarStrContainsP(el, "\n")) != null) {
                 return xarKtRenderIife(expr, env, stbl)
             } else {
                 return "if (" + c + ") " + th + " else " + el
@@ -1649,7 +1648,7 @@ private fun xarKtRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): String {
                 std != null -> {
                     return std
                 }
-                xarT21aCallP(hn, env, stbl) != null -> {
+                (xarT21aCallP(hn, env, stbl)) != null -> {
                     return xarT21aKtCall(hn, args, env, stbl)
                 }
                 else -> {

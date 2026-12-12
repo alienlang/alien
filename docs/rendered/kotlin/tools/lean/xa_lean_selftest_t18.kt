@@ -137,8 +137,8 @@ private fun xalStT18DnegsRefutedP(leanBin: Any?, tmpDir: Any?, resMap: Any?, key
         val ex = xalStGetLeanRes(leanBin, tmpDir, resMap, keys.first.first, keys.first.second, usePre)
         val out = nth(1L, ex) + "\n" + nth(2L, ex)
         return (!(nth(0L, ex) == 0L) &&
-            (xalStErrKindsOk(out) != null || xalStrContainsP(out, "`grind` failed") != null) &&
-            xalStT18DnegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre) != null)
+            (xalStErrKindsOk(out) != null || (xalStrContainsP(out, "`grind` failed")) != null) &&
+            (xalStT18DnegsRefutedP(leanBin, tmpDir, resMap, keys.second, usePre)) != null)
     }
 }
 
@@ -168,16 +168,16 @@ fun xalStPrepT18(leanBin: Any?, tmpDir: Any?, usePre: Any?): Any? {
                 val p = tmpDir + "/t18_refine.lean"
                 val full = xalStT15Insert(leanCode, "T18Test", xalStT18ExtraPosThms(opnPred))
                 val thms = xalStCountOcc(full, "\ntheorem ", 0L, 0L)
-                val hasModel = (xalStrContainsP(leanCode, "theorem first_port_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem cfg_port_spec") != null &&
-                    xalStrContainsP(leanCode, "theorem opn_put_keeps_host_spec") != null &&
-                    xalStrContainsP(leanCode, "aAllList") != null &&
-                    xalStrContainsP(leanCode, "aAllVec") != null &&
-                    xalStrContainsP(leanCode, "aAllPvec") != null &&
-                    xalStrContainsP(leanCode, "aAllMapVals") != null &&
-                    xalStrContainsP(leanCode, "aVecSetChecked") != null &&
-                    xalStrContainsP(leanCode, "aMapPutChecked") != null &&
-                    !(xalStrContainsP(full, "sorry") != null))
+                val hasModel = ((xalStrContainsP(leanCode, "theorem first_port_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem cfg_port_spec")) != null &&
+                    (xalStrContainsP(leanCode, "theorem opn_put_keeps_host_spec")) != null &&
+                    (xalStrContainsP(leanCode, "aAllList")) != null &&
+                    (xalStrContainsP(leanCode, "aAllVec")) != null &&
+                    (xalStrContainsP(leanCode, "aAllPvec")) != null &&
+                    (xalStrContainsP(leanCode, "aAllMapVals")) != null &&
+                    (xalStrContainsP(leanCode, "aVecSetChecked")) != null &&
+                    (xalStrContainsP(leanCode, "aMapPutChecked")) != null &&
+                    !((xalStrContainsP(full, "sorry")) != null))
                 val kn = run {
                     writeFile(p, full)
                     xalStPrepNegBatches(xalStT18KernelNegs(), tmpDir, "T18Neg", 0L, null, null)

@@ -411,7 +411,7 @@ fun xanStT12SymPolyvecRefine(): Any? {
         eq3.first != null &&
         eqb1.first == null &&
         eqb2.first == null)
-    return (xanStReport(
+    return ((xanStReport(
             "t12-sym-polyvec-refine",
             ok,
             run {
@@ -448,7 +448,7 @@ fun xanStT12SymPolyvecRefine(): Any? {
                     }
                 }
             }
-        ) != null &&
+        )) != null &&
         xanStT21cVecn() != null)
 }
 

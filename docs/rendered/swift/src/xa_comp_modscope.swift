@@ -32,7 +32,7 @@ func xaModTraitElemName(_ x: Any?) -> Any? {
         return nil
     } else if symbolp(x.0) == nil {
         return nil
-    } else if xaStrIn(stringDowncase(String(x.0)), "def", "def-", "defun", "defun-local") != nil {
+    } else if (xaStrIn(stringDowncase(String(x.0)), "def", "def-", "defun", "defun-local")) != nil {
         return xaDefHdrName(xaListNthSafe(x, 1))
     } else if stringFind(String(x.0), "/", 0) >= 0 {
         return nil
@@ -177,13 +177,13 @@ func xaModUsesLoop(_ stk: Any?, _ acc: Any?) -> Any? {
         let hn = (pairp(x) ? xaMpmHead(x) : "")
         if pairp(x) == nil {
             return xaModUsesLoop(rem, acc)
-        } else if xaStrIn(hn, "quote", "__xa_vec_lit") != nil {
+        } else if (xaStrIn(hn, "quote", "__xa_vec_lit")) != nil {
             return xaModUsesLoop(rem, acc)
         } else if hn == "quasiquote" {
             return xaModUsesLoop(xaModUsesPush(xaChkPushQqUnqRaw([(xaListNthSafe(x, 1), 0)], nil), bnd, rem), acc)
-        } else if xaStrIn(hn, "let", "let*", "par-let") != nil {
+        } else if (xaStrIn(hn, "let", "let*", "par-let")) != nil {
             return xaModUsesLoop(xaModUsesLet(x, hn, bnd, rem), acc)
-        } else if xaStrIn(hn, "lambda", "bind", "mv-let") != nil {
+        } else if (xaStrIn(hn, "lambda", "bind", "mv-let")) != nil {
             return xaModUsesLoop(
                 xaModUsesPush(
                     xaListTailSafe(x, (hn == "lambda" ? 2 : 3)),
@@ -192,7 +192,7 @@ func xaModUsesLoop(_ stk: Any?, _ acc: Any?) -> Any? {
                 ),
                 acc
             )
-        } else if xaStrIn(hn, "match", "recv-match") != nil {
+        } else if (xaStrIn(hn, "match", "recv-match")) != nil {
             return xaModUsesLoop(
                 xaModUsesClauses(
                     xaListTailSafe(x, 2),
@@ -209,7 +209,7 @@ func xaModUsesLoop(_ stk: Any?, _ acc: Any?) -> Any? {
             )
         } else if hn == "cond" {
             return xaModUsesLoop(xaModUsesCondClauses(xaListTailSafe(x, 1), bnd, rem), acc)
-        } else if xaStrIn(hn, "->>", "->") != nil {
+        } else if (xaStrIn(hn, "->>", "->")) != nil {
             return xaModUsesLoop(xaModUsesSteps(xaListTailSafe(x, 1), bnd, rem), acc)
         } else {
             let h = x.0
@@ -320,9 +320,9 @@ func xaModUsesParamNames(_ ps: Any?, _ bnd: Any?) -> Any? {
 /// declarations and `import` / `export` clauses name nothing the body calls.
 func xaModFormUses(_ f: Any?, _ acc: Any?) -> Any? {
     let hn = xaMpmHead(f)
-    if xaStrIn(hn, "import", "export", "type") != nil {
+    if (xaStrIn(hn, "import", "export", "type")) != nil {
         return acc
-    } else if xaStrIn(hn, "struct", "defstruct") != nil {
+    } else if (xaStrIn(hn, "struct", "defstruct")) != nil {
         return xaModUsesLoop(xaModUsesSpecs(xaListTailSafe(f, 2), nil, nil), acc)
     } else if hn == "data" {
         return xaModUsesLoop(xaModUsesVariantSpecs(xaListTailSafe(f, 2), nil), acc)
@@ -330,7 +330,7 @@ func xaModFormUses(_ f: Any?, _ acc: Any?) -> Any? {
         return xaModTraitUses(xaListTailSafe(f, 2), acc)
     } else if (hn == "defmacro" && pairp(f.1)) {
         return xaMpmSymSetLoop([xaListTailSafe(f, 2)], acc)
-    } else if (xaStrIn(hn, "def", "def-", "defun", "defun-local") != nil && pairp(f.1)) {
+    } else if ((xaStrIn(hn, "def", "def-", "defun", "defun-local")) != nil && pairp(f.1)) {
         let bnd = xaModUsesParamNames(xaListNthSafe(f, 2), nil)
         return xaModUsesLoop(
             xaModUsesPush(
@@ -382,7 +382,7 @@ func xaModTraitUses(_ ms: Any?, _ acc: Any?) -> Any? {
             ({
                 if (pairp(ms.0) &&
                     symbolp(ms.0.0) &&
-                    xaStrIn(stringDowncase(String(ms.0.0)), "def", "def-", "defun", "defun-local") != nil) {
+                    (xaStrIn(stringDowncase(String(ms.0.0)), "def", "def-", "defun", "defun-local")) != nil) {
                     return xaModFormUses(ms.0, acc)
                 } else {
                     return acc
@@ -424,12 +424,12 @@ func xaModScopeBinds(_ ks: Any?, _ own: Any?, _ uses: Any?, _ pfx: Any?, _ mname
             pfx,
             mname,
             ({
-                if (xaSbHasP(ks.0, own) != nil || (xaSbHasP(ks.0, uses)) == nil) {
+                if ((xaSbHasP(ks.0, own)) != nil || (xaSbHasP(ks.0, uses)) == nil) {
                     return acc
                 } else {
                     return xaAvlPut(
                         ks.0,
-                        (pfx == nil ? "the definition of " + ks.0 : "imported " + pfx + "/" + ks.0) + " in module " + mname,
+                        ((pfx == nil ? "the definition of " + ks.0 : "imported " + pfx + "/" + ks.0)) + " in module " + mname,
                         acc
                     )
                 }
@@ -449,7 +449,7 @@ func xaModImportBinds(_ body: Any?, _ modmap: Any?, _ uses: Any?, _ mname: Any?,
         let mhit = (tname == nil ? nil : xaAvlGet(tname, modmap))
         let expmap = (mhit == nil ? nil : nth(0, mhit.1))
         let opts = (mhit == nil ? nil : xaModParseImpOpts(f.1.1, tname, expmap, nil, nil, nil))
-        let ks = ((opts == nil || (nth(0, opts)) != nil) ? nil : xaAvlKeysStk([(nth(2, opts) != nil ? nth(1, opts) : expmap)], nil))
+        let ks = ((opts == nil || (nth(0, opts)) != nil) ? nil : xaAvlKeysStk([((nth(2, opts)) != nil ? nth(1, opts) : expmap)], nil))
         return xaModImportBinds(body.1, modmap, uses, mname, xaModScopeBinds(ks, nil, uses, tname, mname, acc))
     }
 }
@@ -539,7 +539,7 @@ func xaModTraitForms(_ forms: Any?, _ acc: Any?) -> Any? {
         let hn = xaMpmHead(forms.0)
         return xaModTraitForms(
             forms.1,
-            (xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2") != nil ? (forms.0, acc) : acc)
+            ((xaStrIn(hn, "trait", "__xa_trait_meta", "__xa_trait_meta2")) != nil ? (forms.0, acc) : acc)
         )
     }
 }
@@ -850,7 +850,7 @@ func xaMppSource(_ forms0: Any?, _ ref: Any?) -> Any? {
         )
         if (chk[0] == "ok" &&
             chk[1] != nil &&
-            xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk[1])) != nil) {
+            (xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk[1]))) != nil) {
             return txt
         } else {
             return nil
@@ -919,7 +919,7 @@ func xaExpandProgramSourceMode(_ forms0: Any?, _ cacheable: Any?) -> Any? {
     let forms = fp.0
     if forms == nil {
         return ""
-    } else if (cacheable != nil && xaEsqLoop(forms, [:]) != nil) {
+    } else if (cacheable != nil && (xaEsqLoop(forms, [:])) != nil) {
         return ";; xa-nocache: shared vector literal\n"
     } else {
         let mp = xaMppSource(forms0, forms)
@@ -930,7 +930,7 @@ func xaExpandProgramSourceMode(_ forms0: Any?, _ cacheable: Any?) -> Any? {
             if (cacheable != nil && losesP != nil) {
                 return ";; xa-nocache: flattened module privacy\n"
             } else {
-                return (losesP != nil ? xaModNocacheMarker() : "") + xaFmtSrcProgLoop(forms, nil, xaStdLparen(), xaStdRparen())
+                return ((losesP != nil ? xaModNocacheMarker() : "")) + xaFmtSrcProgLoop(forms, nil, xaStdLparen(), xaStdRparen())
             }
         }
     }
@@ -960,7 +960,7 @@ func xaModPrivOwners(_ ks: Any?, _ privmap: Any?, _ acc: Any?) -> Any? {
 func xaModFlatDeclP(_ forms: Any?, _ owners: Any?) -> Any? {
     if pairp(forms) == nil {
         return nil
-    } else if xaModDeclOwnerP(forms.0, owners) != nil {
+    } else if (xaModDeclOwnerP(forms.0, owners)) != nil {
         return true
     } else {
         return xaModFlatDeclP(forms.1, owners)
@@ -970,7 +970,7 @@ func xaModFlatDeclP(_ forms: Any?, _ owners: Any?) -> Any? {
 /// Whether one form declares a `struct`, `data`, `trait` or `impl` owned by a module of `owners`.
 func xaModDeclOwnerP(_ f: Any?, _ owners: Any?) -> Any? {
     let hn = xaMpmHead(f)
-    let hdr = (xaStrIn(hn, "struct", "defstruct", "data", "trait", "impl") != nil ? xaListNthSafe(f, 1) : nil)
+    let hdr = ((xaStrIn(hn, "struct", "defstruct", "data", "trait", "impl")) != nil ? xaListNthSafe(f, 1) : nil)
     let nm0 = (pairp(hdr) ? hdr.0 : hdr)
     let nm = ((symbolp(nm0) && nm0 != nil) ? stringDowncase(String(nm0)) : nil)
     let sl = (nm == nil ? -1 : xaModLastSlash(nm, 0, -1))
@@ -1237,7 +1237,7 @@ func xaXmeRestoreLoop(_ stk: Any?, _ vals: Any?, _ i: Any?, _ pending: Any?, _ s
                 }
             } else {
                 let v = ({
-                    if xaNvlSameP(elems, kids) != nil {
+                    if (xaNvlSameP(elems, kids)) != nil {
                         return orig
                     } else if vecp(orig) {
                         return apply(vec, elems)
@@ -1305,7 +1305,7 @@ func xaEsqPlen(_ x: Any?, _ n: Any?) -> Any? {
 
 /// Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
 func xaEsqKey(_ d: Any?) -> Any? {
-    if xaAirLSmallSexpP(d, nil, 128) != nil {
+    if (xaAirLSmallSexpP(d, nil, 128)) != nil {
         return "C:" + xaStdFormatSexp(d)
     } else if vecp(d) {
         return "V:" + String(Int64(d.count))
@@ -1400,7 +1400,7 @@ private func xaObjFsFnTrivialP(_ fn: Any?) -> Any? {
         let insts = xaAirBlkInsts(b0)
         return (tm != nil &&
             String(xaAirTermOp(tm)) == "ret" &&
-            xaObjFsOnlyConstP(insts, 0, Int64(insts.count)) != nil)
+            (xaObjFsOnlyConstP(insts, 0, Int64(insts.count))) != nil)
     }
 }
 
@@ -1597,7 +1597,8 @@ private func xaObjFsAirBlksCallees(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fnLblM
             let rv = targs.0
             let rvOk = (reqFix == nil ||
                 (xaAirVOpTag(rv) == "imm-i" && xaAirLFixnumFits(xaAirVOpArg1(rv)) != nil) ||
-                (xaAirVOpTag(rv) == "var" && xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix") != nil))
+                (xaAirVOpTag(rv) == "var" &&
+                    (xaAirVHasFactP(xaAirVValFacts(xaAirVOpArg1(rv), vt), "fix")) != nil))
             if rvOk != nil {
                 return xaObjFsAirBlksCallees(blks, b + 1, nb, fnLblMap, vt, reqFix, ir.1)
             } else {
@@ -1662,7 +1663,7 @@ private func xaObjFsMergeKeys(_ ks: Any?, _ dst: Any?) -> Any? {
 }
 
 private func xaObjFsCallSigOkP(_ params: Any?, _ retTy: Any?) -> Any? {
-    return (xaBeX64LeafSigOkTdP(params, retTy, nil, 0, 0) != nil &&
+    return ((xaBeX64LeafSigOkTdP(params, retTy, nil, 0, 0)) != nil &&
         !(xaBeLeafHasF64P(params) != nil) &&
         (retTy == "i64" || retTy == "int" || retTy == "bool" || retTy == "void"))
 }
@@ -1781,9 +1782,9 @@ private func xaObjFsX64ParseProlSaves(_ xs: Any?, _ slotM: Any?, _ sOffs: Any?, 
     } else {
         let ins = xs.0
         let op = (pairp(ins) ? ins.0 : -1)
-        if (!(subSeen != nil) && op == 20 && !(xaObjFsOffHitsSlotP(pushOff, sOffs) != nil)) {
+        if (!(subSeen != nil) && op == 20 && !((xaObjFsOffHitsSlotP(pushOff, sOffs)) != nil)) {
             return xaObjFsX64ParseProlSaves(xs.1, slotM, (pushOff, sOffs), pushOff - 8, nil)
-        } else if (!(subSeen != nil) && op == 18 && !(xaObjFsOffHitsSlotP(pushOff, sOffs) != nil)) {
+        } else if (!(subSeen != nil) && op == 18 && !((xaObjFsOffHitsSlotP(pushOff, sOffs)) != nil)) {
             return xaObjFsX64ParseProlSaves(
                 xs.1,
                 slotM.merging([nth(1, ins): pushOff]) { _, new in new },
@@ -1795,10 +1796,10 @@ private func xaObjFsX64ParseProlSaves(_ xs: Any?, _ slotM: Any?, _ sOffs: Any?, 
             return xaObjFsX64ParseProlSaves(xs.1, slotM, sOffs, pushOff, true)
         } else if (op == 3 &&
             nth(1, ins) == 5 &&
-            xaObjFsX64CsaveP(nth(3, ins)) != nil &&
+            (xaObjFsX64CsaveP(nth(3, ins))) != nil &&
             numberp(nth(2, ins)) &&
             nth(2, ins) <= -8 &&
-            !(xaObjFsOffHitsSlotP(nth(2, ins), sOffs) != nil)) {
+            !((xaObjFsOffHitsSlotP(nth(2, ins), sOffs)) != nil)) {
             return xaObjFsX64ParseProlSaves(
                 xs.1,
                 slotM.merging([nth(3, ins): nth(2, ins)]) { _, new in new },
@@ -1827,7 +1828,7 @@ private func xaObjFsX64CollectRestores(_ revPrev: Any?, _ m: Any?) -> Any? {
     } else {
         let ins = revPrev.0
         let op = (pairp(ins) ? ins.0 : -1)
-        if (op == 2 && nth(2, ins) == 5 && xaObjFsX64CsaveP(nth(1, ins)) != nil) {
+        if (op == 2 && nth(2, ins) == 5 && (xaObjFsX64CsaveP(nth(1, ins))) != nil) {
             let r = nth(1, ins)
             return xaObjFsX64CollectRestores(
                 revPrev.1,
@@ -1924,7 +1925,7 @@ private func xaObjFsX64BlkStep(_ xs: Any?, _ st: Any?, _ slotM: Any?, _ sOffs: A
                     !(nth(1, ins) == 5) ||
                     !(numberp(nth(2, ins))) ||
                     nth(2, ins) > -8 ||
-                    xaObjFsOffHitsSlotP(nth(2, ins), sOffs) != nil))
+                    (xaObjFsOffHitsSlotP(nth(2, ins), sOffs)) != nil))
             let isEpilMovRsp = (st == "framed" && ins == [1, 4, 5] && pairp(xs.1) && xs.1.0 == [19, 5])
             let isEpilPop = (st == "framed" &&
                 ins == [19, 5] &&
@@ -1943,7 +1944,7 @@ private func xaObjFsX64BlkStep(_ xs: Any?, _ st: Any?, _ slotM: Any?, _ sOffs: A
                         pairp(prev.1) &&
                         prev.0 == [19, 5] &&
                         nth(1, prev) == [1, 4, 5] &&
-                        xaObjFsSlotsMatchP(mapKeys(slotM), slotM, xaObjFsX64CollectRestores(prev.1.1, [:])) != nil)
+                        (xaObjFsSlotsMatchP(mapKeys(slotM), slotM, xaObjFsX64CollectRestores(prev.1.1, [:]))) != nil)
                 }
             }())
             let err = ({
@@ -2099,11 +2100,13 @@ private func xaObjFsX64Tramp(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ fnLblMap: A
     let params = xaFfiExpParams(d)
     let retTy = String(xaFfiExpRet(d))
     let onErr = xaFfiExpOnError(d)
-    let clone0 = xaBeX64LeafCloneTry(d, flbl, idx, td)
+    let untag0 = xaBeX64LeafUntagCloneTry(d, flbl, idx, td)
+    let clone0 = (untag0 == nil ? xaBeX64LeafCloneTry(d, flbl, idx, td) : untag0)
+    let untagP = untag0 != nil
     let clRes = ({
         if clone0 != nil {
             return (clone0, need)
-        } else if !(xaObjFsCallSigOkP(params, retTy) != nil) {
+        } else if !((xaObjFsCallSigOkP(params, retTy)) != nil) {
             return nil
         } else {
             let reqFx = (retTy == "i64" || retTy == "int")
@@ -2130,7 +2133,7 @@ private func xaObjFsX64Tramp(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ fnLblMap: A
         let g0a = ([16, 11, "rt_lib_fs_guard"], [[0, cSym]])
         let g0 = (has64 != nil ? g0a : ([10, 11, 0], g0a))
         let g1 = ([5, "ne", lSlow], xaBeX64LeafChkArgsTd(params, nil, g0))
-        let g2 = xaBeX64LeafTagArgsTd(params, 0, 0, 0, nil, ([0, lTag], g1))
+        let g2 = (untagP != nil ? ([0, lTag], g1) : xaBeX64LeafTagArgsTd(params, 0, 0, 0, nil, ([0, lTag], g1)))
         let s0 = ([27, 11, 11], [[0, lSlow]])
         let s1 = (has64 != nil ? ([5, "ne", lOvf], xaBeX64LeafChkArgsTd(params, nil, s0)) : s0)
         let s2 = ({
@@ -2422,8 +2425,8 @@ private func xaObjFsA64ParseProlSaves(_ xs: Any?, _ slotM: Any?, _ sOffs: Any?) 
             ({
                 let b0 = nth(4, ins) * 8
                 return (b0 <= -16 &&
-                    !(xaObjFsOffHitsSlotP(b0, sOffs) != nil) &&
-                    !(xaObjFsOffHitsSlotP(b0 + 8, sOffs) != nil))
+                    !((xaObjFsOffHitsSlotP(b0, sOffs)) != nil) &&
+                    !((xaObjFsOffHitsSlotP(b0 + 8, sOffs)) != nil))
             }())) {
             let r1 = nth(1, ins)
             let r2 = nth(2, ins)
@@ -2436,7 +2439,7 @@ private func xaObjFsA64ParseProlSaves(_ xs: Any?, _ slotM: Any?, _ sOffs: Any?) 
             nth(2, ins) == 29 &&
             numberp(nth(3, ins)) &&
             nth(3, ins) <= -8 &&
-            !(xaObjFsOffHitsSlotP(nth(3, ins), sOffs) != nil)) {
+            !((xaObjFsOffHitsSlotP(nth(3, ins), sOffs)) != nil)) {
             let r1 = nth(1, ins)
             let off = nth(3, ins)
             return xaObjFsA64ParseProlSaves(
@@ -2541,14 +2544,14 @@ private func xaObjFsA64BlkStep(_ xs: Any?, _ st: Any?, _ slotM: Any?, _ sOffs: A
                         !(nth(3, ins) == 29) ||
                         !(numberp(nth(4, ins))) ||
                         (nth(4, ins) * 8) > -16 ||
-                        xaObjFsOffHitsSlotP(nth(4, ins) * 8, sOffs) != nil ||
-                        xaObjFsOffHitsSlotP((nth(4, ins) * 8) + 8, sOffs) != nil)) ||
+                        (xaObjFsOffHitsSlotP(nth(4, ins) * 8, sOffs)) != nil ||
+                        (xaObjFsOffHitsSlotP((nth(4, ins) * 8) + 8, sOffs)) != nil)) ||
                 (isStr != nil &&
                     (!(st == "framed") ||
                         !(nth(2, ins) == 29) ||
                         !(numberp(nth(3, ins))) ||
                         nth(3, ins) > -8 ||
-                        xaObjFsOffHitsSlotP(nth(3, ins), sOffs) != nil)))
+                        (xaObjFsOffHitsSlotP(nth(3, ins), sOffs)) != nil)))
             let isEpilMovSp = (st == "framed" &&
                 ins == ["mov-rr", 31, 29] &&
                 pairp(xs.1) &&
@@ -2569,7 +2572,7 @@ private func xaObjFsA64BlkStep(_ xs: Any?, _ st: Any?, _ slotM: Any?, _ sOffs: A
                         pairp(prev.1) &&
                         prev.0 == ["ldp-post", 29, 30, 31, 2] &&
                         nth(1, prev) == ["mov-rr", 31, 29] &&
-                        xaObjFsSlotsMatchP(mapKeys(slotM), slotM, xaObjFsA64CollectRestores(prev.1.1, [:])) != nil)
+                        (xaObjFsSlotsMatchP(mapKeys(slotM), slotM, xaObjFsA64CollectRestores(prev.1.1, [:]))) != nil)
                 }
             }())
             let wrOk = ({
@@ -2710,11 +2713,13 @@ private func xaObjFsA64Tramp(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ fnLblMap: A
     let params = xaFfiExpParams(d)
     let retTy = String(xaFfiExpRet(d))
     let onErr = xaFfiExpOnError(d)
-    let clone0 = xaBeA64LeafCloneTry(d, flbl, idx)
+    let untag0 = xaBeA64LeafUntagCloneTry(d, flbl, idx)
+    let clone0 = (untag0 == nil ? xaBeA64LeafCloneTry(d, flbl, idx) : untag0)
+    let untagP = untag0 != nil
     let clRes = ({
         if clone0 != nil {
             return (clone0, need)
-        } else if !(xaObjFsCallSigOkP(params, retTy) != nil) {
+        } else if !((xaObjFsCallSigOkP(params, retTy)) != nil) {
             return nil
         } else {
             let reqFx = (retTy == "i64" || retTy == "int")
@@ -2756,7 +2761,7 @@ private func xaObjFsA64Tramp(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ fnLblMap: A
             return (["cbnz", 9, lSlow], __th_3)
         }())
         let g1 = xaBeA64LeafCheckArgs(params, 0, lSlow, g0)
-        let g2 = xaBeA64LeafTagArgs(params, 0, (["lbl", lTag], g1))
+        let g2 = (untagP != nil ? (["lbl", lTag], g1) : xaBeA64LeafTagArgs(params, 0, (["lbl", lTag], g1)))
         let s0 = xaBeA64LeafCheckArgs(params, 0, lOvf, [["lbl", lSlow]])
         let s1 = ({
             let __th_1 = s0

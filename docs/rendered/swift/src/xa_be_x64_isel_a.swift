@@ -219,7 +219,7 @@ func xaBeX64EmitPrologueOpts(_ fnLbl: Any?, _ aliases: Any?, _ noguardP: Any?, _
     let kRoots = xaListLen(savedRoots)
     let rawSub = xaBeX64FrRawSub(fr)
     let totBytes = xaBeX64FrTotBytes(fr)
-    let sbP = (!(noguardP != nil) && xaCmodSandboxP(nth(2, st)) != nil)
+    let sbP = (!(noguardP != nil) && (xaCmodSandboxP(nth(2, st))) != nil)
     let _sbFchk = ((sbP != nil && totBytes > 32768) ? fatalError("Sandbox frame size limit exceeded") : true)
     let _gcFchk = (countedP != nil ? xaFrameSlotsCheck(nTot) : 0)
     let st0 = xaBeX64EmitEntryAliases(aliases, xaBeX64Emit([0, fnLbl], st))
@@ -361,13 +361,13 @@ func xaBeX64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
         let simdP = rk == "simd"
         let vid0 = xaAirRaVmapGet(vmap, pname)
         let vid = (vid0 == nil ? -1 : vid0)
-        let liveP = (vid >= 0 && xaBeX64LiveVidP(liveM, vid) != nil)
+        let liveP = (vid >= 0 && (xaBeX64LiveVidP(liveM, vid)) != nil)
         let locRaw = (!(liveP != nil) ? nil : locMap[vid])
         let loc = ((locRaw != nil && simdP != nil && xaAirRaRawSlotP(locRaw) != nil) ? ["simd-slot", nth(1, locRaw)] : locRaw)
         let targs = xaAirRaTgtArgs(target)
         let tfp = xaAirRaTgtFp(target)
         if fpOrSimd != nil {
-            if xaAirIntFpArgRegP(nil, fidx) != nil {
+            if (xaAirIntFpArgRegP(nil, fidx)) != nil {
                 return xaBeX64EntryParamSplit(
                     params.1,
                     gidx,
@@ -382,7 +382,7 @@ func xaBeX64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
                 )
             } else {
                 let nextEidx = eidx + ((simdP != nil ? 2 : 1))
-                if !(xaBeX64ExtraArgSlotOkP(eidx, rk) != nil) {
+                if !((xaBeX64ExtraArgSlotOkP(eidx, rk)) != nil) {
                     fatalError("x64 entry extra-args overflow at slot " + String(eidx))
                 } else {
                     return xaBeX64EntryParamSplit(
@@ -413,7 +413,7 @@ func xaBeX64EntryParamSplit(_ params: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: 
                 extras
             )
         } else {
-            if !(xaBeX64ExtraArgSlotOkP(eidx, "gpr") != nil) {
+            if !((xaBeX64ExtraArgSlotOkP(eidx, "gpr")) != nil) {
                 fatalError("x64 entry extra-args overflow at slot " + String(eidx))
             } else {
                 return xaBeX64EntryParamSplit(
@@ -453,7 +453,7 @@ func xaBeX64LoadExtraParamsLoop(_ extras: Any?, _ fr: Any?, _ st: Any?) -> Any? 
         let it = extras.0
         let eidx = nth(0, it)
         let rk = nth(1, it)
-        let _chk = (xaBeX64ExtraArgSlotOkP(eidx, rk) != nil ? nil : fatalError("x64 callee extra-args overflow at slot " + String(eidx)))
+        let _chk = ((xaBeX64ExtraArgSlotOkP(eidx, rk)) != nil ? nil : fatalError("x64 callee extra-args overflow at slot " + String(eidx)))
         let xloc = xaBeX64ResolveLocTyped(nth(2, it), rk == "simd", fr)
         let off = 512 + (8 * eidx)
         let st1 = ({
@@ -625,7 +625,7 @@ func xaBeX64EmitAluGpr(_ rrOp: Any?, _ riOp: Any?, _ dstXloc: Any?, _ opA0: Any?
                 return xaBeX64Emit([148, rD, ag, ag, mulSc, 0], st)
             } else if (riOp == 11 && ag >= 0 && !(rD == ag)) {
                 return xaBeX64Emit([14, rD, ag, imm], st)
-            } else if (riOp == 12 && ag >= 0 && !(rD == ag) && xaBeX64I32Fits(0 - imm) != nil) {
+            } else if (riOp == 12 && ag >= 0 && !(rD == ag) && (xaBeX64I32Fits(0 - imm)) != nil) {
                 return xaBeX64Emit([14, rD, ag, 0 - imm], st)
             } else {
                 let __th_1 = st
@@ -1056,7 +1056,7 @@ func xaBeX64EmitDivrem(_ opstr: Any?, _ d0Ty: Any?, _ dstXloc: Any?, _ opA: Any?
     let remP = (opstr == "l.srem" || opstr == "l.urem")
     let nzP = xaBeX64AttrFlagP(attrs, "nz")
     let wty = String(d0Ty)
-    let u32P = (!(signedP != nil) && !(remP != nil) && wty == "i64" && xaBeX64AttrFlagP(attrs, "u32") != nil)
+    let u32P = (!(signedP != nil) && !(remP != nil) && wty == "i64" && (xaBeX64AttrFlagP(attrs, "u32")) != nil)
     let st0 = ({
         let __th_1 = st
         let __th_2 = xaBeX64LoadOpGpr(opB, 11, locMap, vmap, fr, nil, dataMap, __th_1)
@@ -1319,8 +1319,8 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
             return xaBeX64LoadFromMem(dstXloc, mty, bg, disp, fr, st)
         }
     } else if ((mty == "i8" || mty == "b1") &&
-        (xaBeX64SibRegsOkP(bg, og) != nil || xaBeX64SibRegsOkP(og, bg) != nil)) {
-        let swapBo = !(xaBeX64SibRegsOkP(bg, og) != nil)
+        ((xaBeX64SibRegsOkP(bg, og)) != nil || (xaBeX64SibRegsOkP(og, bg)) != nil)) {
+        let swapBo = !((xaBeX64SibRegsOkP(bg, og)) != nil)
         let sb = (swapBo != nil ? og : bg)
         let si = (swapBo != nil ? bg : og)
         let rd = (dg >= 0 ? dg : 11)
@@ -1342,8 +1342,8 @@ func xaBeX64EmitLoadEx(_ dstXloc: Any?, _ args: Any?, _ dty: Any?, _ atomP: Any?
             return xaBeX64StoreGpr(dstXloc, rd, __th_3)
         }
     } else if ((xaBeX64W64P(mty) != nil || (zextP != nil && (mty == "i16" || mty == "i32"))) &&
-        (xaBeX64SibRegsOkP(bg, og) != nil || xaBeX64SibRegsOkP(og, bg) != nil)) {
-        let swapBo = !(xaBeX64SibRegsOkP(bg, og) != nil)
+        ((xaBeX64SibRegsOkP(bg, og)) != nil || (xaBeX64SibRegsOkP(og, bg)) != nil)) {
+        let swapBo = !((xaBeX64SibRegsOkP(bg, og)) != nil)
         let rd = (dg >= 0 ? dg : 11)
         let opc = ({
             if mty == "i16" {
@@ -1610,8 +1610,8 @@ func xaBeX64EmitStore(_ args: Any?, _ scP: Any?, _ locMap: Any?, _ vmap: Any?, _
         return xaBeX64StoreToMem(mty, bg, xaAirVOpArg1(opOff), opVal, scP, locMap, vmap, fr, dataMap, st)
     } else if (!(scP != nil) &&
         mty == "i8" &&
-        (xaBeX64SibRegsOkP(bg, og) != nil || xaBeX64SibRegsOkP(og, bg) != nil)) {
-        let swapBo = !(xaBeX64SibRegsOkP(bg, og) != nil)
+        ((xaBeX64SibRegsOkP(bg, og)) != nil || (xaBeX64SibRegsOkP(og, bg)) != nil)) {
+        let swapBo = !((xaBeX64SibRegsOkP(bg, og)) != nil)
         let sb = (swapBo != nil ? og : bg)
         let si = (swapBo != nil ? bg : og)
         if vg >= 0 {
@@ -1623,8 +1623,8 @@ func xaBeX64EmitStore(_ args: Any?, _ scP: Any?, _ locMap: Any?, _ vmap: Any?, _
         }
     } else if (!(scP != nil) &&
         xaBeX64W64P(mty) != nil &&
-        (xaBeX64SibRegsOkP(bg, og) != nil || xaBeX64SibRegsOkP(og, bg) != nil)) {
-        let swapBo = !(xaBeX64SibRegsOkP(bg, og) != nil)
+        ((xaBeX64SibRegsOkP(bg, og)) != nil || (xaBeX64SibRegsOkP(og, bg)) != nil)) {
+        let swapBo = !((xaBeX64SibRegsOkP(bg, og)) != nil)
         let sb = (swapBo != nil ? og : bg)
         let si = (swapBo != nil ? bg : og)
         if vg >= 0 {

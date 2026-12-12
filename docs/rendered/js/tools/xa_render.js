@@ -1,10 +1,12 @@
-// [Alien pure view (js) | 9 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 14 fns, 0 structs | 6 effectful]
+// effects: sys-exec=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -38,6 +40,10 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -176,17 +182,135 @@ function xarFormatStats(lang, df, st, ef, lines, ms) {
   return ("RENDER lang=" + lang + " defuns=" + al_str(df) + " structs=" + al_str(st) + " effectful=" + al_str(ef) + " lines=" + al_str(lines) + " ms=" + al_str(ms));
 }
 
+/** Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths. */
+// local
+/** @param {string} p @param {bigint} i @param {bigint} n @returns {boolean} */
+function xarPathBadCtrlP(p, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const c = al_at(p, i);
+    return (al_bool((c < 32n)) || al_bool((c === 127n)));
+  })())) {
+    return true;
+  } else {
+    return xarPathBadCtrlP(p, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Strip trailing slashes from a path while preserving `"/"`. */
+// local
+/** @param {string} p @param {bigint} n @returns {string} */
+function xarStripSlashes(p, n) {
+  if (((n > 1n) && (al_at(p, al_wrap((n - 1n))) === 47n))) {
+    return xarStripSlashes(p, al_wrap((n - 1n)));
+  } else {
+    return al_sub(p, 0n, n);
+  }
+}
+
+/** Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil. */
+// local
+/** @param {string} p @param {bigint} i @param {bigint} n @caps (!fs-ro !try) */
+function xarOutSymlinkHitLoop(p, i, n) {
+  if ((i > n)) {
+    return null;
+  } else if (((i < n) && (!(al_at(p, i) === 47n)))) {
+    return xarOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+  } else {
+    const pfx = al_sub(p, 0n, i);
+    if (((al_len(pfx) === 0n) || al_equal(pfx, ".") || al_equal(pfx, ".."))) {
+      return xarOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+    } else {
+      const lr = xaTry(
+        (() => {
+          return sysLstat(pfx);
+        })
+      );
+      const st = ((vecp(lr) && al_eq(al_at(lr, 0n), sym("ok"))) ? al_at(lr, 1n) : null);
+      if (((!(st === null)) && ((nth(2n, st) & 61440n) === 40960n))) {
+        return pfx;
+      } else {
+        return xarOutSymlinkHitLoop(p, al_wrap((i + 1n)), n);
+      }
+    }
+  }
+}
+
+/** Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`). */
+// local
+/** @param {string} a @param {string} b @caps (!fs-ro !exec !try) @returns {boolean} */
+function xarSameFileP(a, b) {
+  const ra = xaTry(
+    (() => {
+      return sysStat(a);
+    })
+  );
+  const rb = xaTry(
+    (() => {
+      return sysStat(b);
+    })
+  );
+  const sa = ((vecp(ra) && al_eq(al_at(ra, 0n), sym("ok"))) ? al_at(ra, 1n) : null);
+  const sb = ((vecp(rb) && al_eq(al_at(rb, 0n), sym("ok"))) ? al_at(rb, 1n) : null);
+  if (((sa === null) || (sb === null))) {
+    return null;
+  } else if (((!(al_equal(nth(0n, sa), nth(0n, sb)))) ||
+    (!(al_equal(nth(1n, sa), nth(1n, sb)))) ||
+    (!(nth(2n, sa) === nth(2n, sb))))) {
+    return null;
+  } else if (al_equal(a, b)) {
+    return true;
+  } else {
+    return al_bool((head(sysExec(["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")) === 0n));
+  }
+}
+
+/** Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil. */
+// local
+/** @param {string} inPath @caps (!fs-ro !exec !try) */
+function xarValidateOutPath(outPath, inPath) {
+  if ((outPath === null)) {
+    return null;
+  } else if (((al_len(outPath) === 0n) || al_truthy(xarPathBadCtrlP(outPath, 0n, al_len(outPath))))) {
+    return ("invalid --out path: " + outPath);
+  } else {
+    const p = xarStripSlashes(outPath, al_len(outPath));
+    const shit = xarOutSymlinkHitLoop(p, (((al_len(p) > 0n) && (al_at(p, 0n) === 47n)) ? 1n : 0n), al_len(p));
+    if ((!(shit === null))) {
+      return ("Security error: refusing symlinked --out path: " + shit);
+    } else if (al_truthy(xarSameFileP(outPath, inPath))) {
+      return ("refusing to overwrite input file: " + outPath);
+    } else if (al_truthy((() => {
+      const sr = xaTry(
+        (() => {
+          return sysStat(outPath);
+        })
+      );
+      const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+      return ((!(st === null)) ? nth(3n, st) : null);
+    })())) {
+      return ("--out path is a directory: " + outPath);
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
  * Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
  * catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
  */
-/** @param {ReadonlyMap<unknown, unknown>} opts @caps (!io !fs !try) @returns {bigint} */
+/** @param {ReadonlyMap<unknown, unknown>} opts @caps (!io !fs !exec !try) @returns {bigint} */
 function xarRunRenderFile(opts) {
   const inPath = (opts.get("file") ?? null);
+  const outPath = (opts.get("out") ?? null);
   if ((inPath === null)) {
     return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)");
   } else if ((!al_truthy(xarRegularFileP(inPath)))) {
     return xarErr(("input file not found: " + inPath));
+  } else if ((!(xarValidateOutPath(outPath, inPath) === null))) {
+    return xarErr(xarValidateOutPath(outPath, inPath));
   } else {
     const t0 = sysTimeNs();
     const rd = xaTry(
@@ -203,7 +327,7 @@ function xarRunRenderFile(opts) {
         return xarErr(("parse error in " + inPath + ": " + tail(pres)));
       } else {
         const lang = al_map_get_or(opts, "lang", "py");
-        const outPath = (opts.get("out") ?? null);
+        const outPath_2 = (opts.get("out") ?? null);
         const wantAnn = (opts.get("annotate") ?? null);
         const wantStats = (opts.get("stats") ?? null);
         const tr = xaTry(
@@ -227,14 +351,14 @@ function xarRunRenderFile(opts) {
           const lines = al_at(res, 4n);
           const ms = xarMsSince(t0);
           const stLine = xarFormatStats(lang, df, st, ef, lines, ms);
-          if ((!(outPath === null))) {
+          if ((!(outPath_2 === null))) {
             const wr = xaTry(
               (() => {
-                return writeFile(outPath, out);
+                return writeFile(outPath_2, out);
               })
             );
             if ((!(vecp(wr) && al_eq(al_at(wr, 0n), sym("ok"))))) {
-              return xarErr(("cannot write output file: " + outPath));
+              return xarErr(("cannot write output file: " + outPath_2));
             } else {
               if (al_truthy(wantStats)) {
                 print(stLine);
@@ -280,7 +404,7 @@ function xaCliMain() {
     return xarErr("no arguments given (use --help for usage)");
   } else if ((al_equal(head(args), "--st-case") && pairp(tail(args)) && pairp(tail(tail(args))))) {
     const sidx = head(tail(args));
-    if ((!(al_truthy(xarDigitsOnlyP(sidx, 0n, al_len(sidx)))))) {
+    if (((al_len(sidx) > 9n) || (!(al_truthy(xarDigitsOnlyP(sidx, 0n, al_len(sidx))))))) {
       return xarErr(("invalid --st-case index: " + sidx));
     } else {
       const idx = al_int(sidx);

@@ -1565,7 +1565,12 @@ func xaBeX64SteadyOvfR11OkP() any {
 							return alAnd(
 								xaBeX64IrHasExactOpP(outLive, []any{70, 0, 600}),
 								func() any {
-									return xaBeX64IrHasExactOpP(outBsr, []any{70, 11, 600})
+									return alAnd(
+										xaBeX64IrHasExactOpP(outBsr, []any{70, 11, 600}),
+										func() any {
+											return (!(alTruthy(xaBeX64R11DeadCfgP([]any{[]any{1, 0, 7}}, map[any]any{}, nil))))
+										},
+									)
 								},
 							)
 						},

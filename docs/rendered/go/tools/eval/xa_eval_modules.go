@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1691,6 +1691,60 @@ func xaeMtpCallHead(s any, sc any, env any) any {
 	}
 }
 
+// Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only.
+func xaeMtpSomeForm(f any, isIf any, sc any, mlex any, env any) any {
+	if (pairp(alTail(f)) == nil) {
+		return xaeMtpOpaque(f, mlex, env)
+	} else {
+		spec := nth(1, f)
+		rest := alTail(alTail(f))
+		if alTruthy(xaeMtpHoleP(spec)) {
+			return alCons(alHead(f), alCons(xaeMtpHole(spec, mlex, env), xaeMtpList(rest, sc, mlex, env)))
+		} else if (pairp(spec) &&
+			(symbolp(alHead(spec)) || alTruthy(xaeMtpHoleP(alHead(spec)))) &&
+			alTruthy(xaeProperListP(spec)) &&
+			(xaeProperListLenLoop(spec, 0) == 2)) {
+			br := xaeMtpBndsLoop([]any{spec}, sc, true, sc, mlex, env, nil)
+			nspec := alHead(alHead(br))
+			bsc := alTail(br)
+			if (alTruthy(isIf) && pairp(rest)) {
+				return alCons(alHead(f), alCons(nspec, alCons(xaeMtpSub(alHead(rest), bsc, mlex, env), xaeMtpList(alTail(rest), sc, mlex, env))))
+			} else {
+				return alCons(alHead(f), alCons(nspec, xaeMtpList(rest, bsc, mlex, env)))
+			}
+		} else if (pairp(spec) && alTruthy(xaeMtpBndsOk(spec))) {
+			br := xaeMtpBndsLoop(spec, sc, true, sc, mlex, env, nil)
+			bsc := alTail(br)
+			if (alTruthy(isIf) && pairp(rest)) {
+				return alCons(alHead(f), alCons(alHead(br), alCons(xaeMtpSub(alHead(rest), bsc, mlex, env), xaeMtpList(alTail(rest), sc, mlex, env))))
+			} else {
+				return alCons(alHead(f), alCons(alHead(br), xaeMtpList(rest, bsc, mlex, env)))
+			}
+		} else {
+			return xaeMtpOpaque(f, mlex, env)
+		}
+	}
+}
+
+// Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only.
+func xaeMtpIfmatchForm(f any, isIf any, sc any, mlex any, env any) any {
+	if ((pairp(alTail(f)) == nil) || (pairp(alTail(alTail(f))) == nil)) {
+		return xaeMtpOpaque(f, mlex, env)
+	} else {
+		pat := nth(1, f)
+		nscrut := xaeMtpSub(nth(2, f), sc, mlex, env)
+		rest := alTail(alTail(alTail(f)))
+		pr := func() any { if alTruthy(xaeMtpPatHasHole([]any{pat})) { return alCons(xaeMtpOpaque(pat, mlex, env), xaeMtpPatSyms([]any{pat}, sc)) }; return xaeModPatEval(pat, nil, env, sc) }()
+		npat := alHead(pr)
+		psc := alTail(pr)
+		if (alTruthy(isIf) && pairp(rest)) {
+			return alCons(alHead(f), alCons(npat, alCons(nscrut, alCons(xaeMtpSub(alHead(rest), psc, mlex, env), xaeMtpList(alTail(rest), sc, mlex, env)))))
+		} else {
+			return alCons(alHead(f), alCons(npat, alCons(nscrut, xaeMtpList(rest, psc, mlex, env))))
+		}
+	}
+}
+
 // Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 func xaeMtpExpr(f any, sc any, mlex any, env any) any {
 	if vecp(f) {
@@ -1728,6 +1782,10 @@ func xaeMtpExpr(f any, sc any, mlex any, env any) any {
 			return xaeMtpLambda(f, sc, mlex, env)
 		} else if (alEqual(hn, "bind") || alEqual(hn, "mv-let")) {
 			return xaeMtpBindForm(f, sc, mlex, env)
+		} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+			return xaeMtpSomeForm(f, alEqual(hn, "if-some"), sc, mlex, env)
+		} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+			return xaeMtpIfmatchForm(f, alEqual(hn, "if-match"), sc, mlex, env)
 		} else if (alEqual(hn, "def") ||
 			alEqual(hn, "defun") ||
 			alEqual(hn, "def-") ||

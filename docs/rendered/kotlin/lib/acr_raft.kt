@@ -660,7 +660,7 @@ object AcrRaft {
                     }
                 }
             }
-            return (st1.copy(log = newLog)).copy(snapshotIndex = idx).copy(snapshotTerm = tm).copy(snapshotKv = st1.kv)
+            return (((st1.copy(log = newLog)).copy(snapshotIndex = idx)).copy(snapshotTerm = tm)).copy(snapshotKv = st1.kv)
         }
     }
 
@@ -1069,7 +1069,7 @@ object AcrRaft {
     // Promote candidate to leader over dynamic voter set vs and append current-term no-op.
     private fun becomeLeaderVoters(st: RaftNodeState, vs: List<Long>): RaftNodeState {
         val maps = initLeaderMapsVoters(vs, st.lastIndex + 1L, emptyMap(), emptyMap())
-        val st1 = (st.copy(role = "leader")).copy(nextIndex = maps.first).copy(matchIndex = maps.second)
+        val st1 = ((st.copy(role = "leader")).copy(nextIndex = maps.first)).copy(matchIndex = maps.second)
         return raftClientAppend(st1, listOf("noop", "", "", ""))
     }
 
@@ -1136,7 +1136,7 @@ object AcrRaft {
             return countVotesVoters(
                 vs.second,
                 votes,
-                if (votes.getOrDefault(vs.first, null) != null) acc + 1L else acc
+                if ((votes.getOrDefault(vs.first, null)) != null) acc + 1L else acc
             )
         }
     }
@@ -1285,8 +1285,8 @@ object AcrRaft {
     private fun startElection(rt: RaftNodeRt): RaftNodeRt {
         val st = rt.st
         val id = st.id
-        val st1 = (st.copy(term = st.term + 1L)).copy(role = "candidate").copy(votedFor = id)
-        val pr = persistMeta((rt.copy(st = st1)).copy(votes = (emptyMap() + (id to true))).copy(leaderHint = -1L))
+        val st1 = ((st.copy(term = st.term + 1L)).copy(role = "candidate")).copy(votedFor = id)
+        val pr = persistMeta(((rt.copy(st = st1)).copy(votes = (emptyMap() + (id to true)))).copy(leaderHint = -1L))
         if (!(pr.second != null)) {
             return rt.copy(storeSeq = pr.first.storeSeq)
         } else {
@@ -1634,8 +1634,8 @@ object AcrRaft {
         when {
             (rt.configIndex > st.commitIndex ||
                 nid < 0L ||
-                (tag == "cfg-add" && Rs.votersHas(vs, nid) != null) ||
-                (tag == "cfg-rem" && (!(Rs.votersHas(vs, nid) != null) || vs.size <= 1L))) -> {
+                (tag == "cfg-add" && (Rs.votersHas(vs, nid)) != null) ||
+                (tag == "cfg-rem" && (!((Rs.votersHas(vs, nid)) != null) || vs.size <= 1L))) -> {
                 send(replyTo, RaftReplyControl.Raftreply(ref, RaftResult.Resbool(null)))
                 return rt
             }
@@ -1841,7 +1841,7 @@ object AcrRaft {
     private fun nodeProgress(old: RaftNodeState, rt: RaftNodeRt): RaftNodeRt {
         val st0 = rt.st
         val vs = rt.voters
-        val st = if (vs.size == 1L && Rs.votersHas(vs, st0.id) != null) advanceCommitVoters(st0, vs, st0.lastIndex) else st0
+        val st = if (vs.size == 1L && (Rs.votersHas(vs, st0.id)) != null) advanceCommitVoters(st0, vs, st0.lastIndex) else st0
         val rt1 = run {
             when {
                 st.commitIndex > st.lastApplied -> {
@@ -1858,7 +1858,7 @@ object AcrRaft {
         }
         val st1 = rt1.st
         val selfRemoved = (st1.role == "leader" &&
-            !(Rs.votersHas(rt1.voters, st1.id) != null) &&
+            !((Rs.votersHas(rt1.voters, st1.id)) != null) &&
             st1.commitIndex >= rt1.configIndex)
         val rt1b = if (selfRemoved != null) rt1.copy(st = st1.copy(role = "follower")) else rt1
         val leader = rt1b.st.role == "leader"
@@ -1896,7 +1896,7 @@ object AcrRaft {
     private fun nodeCrash(rt: RaftNodeRt): RaftNodeRt {
         val st = rt.st
         val st1 = (st.copy(role = "follower")).copy(alive = null)
-        val rt1 = persistClose((rt.copy(st = st1)).copy(votes = emptyMap()).copy(pendW = emptyMap()).copy(pendR = null).copy(down = true))
+        val rt1 = persistClose(((((rt.copy(st = st1)).copy(votes = emptyMap())).copy(pendW = emptyMap())).copy(pendR = null)).copy(down = true))
         announce(rt1)
         return rt1
     }
@@ -1949,13 +1949,13 @@ object AcrRaft {
         val lidle = if (lidle0 < 100L) lidle0 + 1L else 100L
         when (st.role) {
             "leader" -> {
-                val rt0 = rt.copy(leaderIdle = if (vs.size == 1L && Rs.votersHas(vs, st.id) != null) 0L else lidle)
+                val rt0 = rt.copy(leaderIdle = if (vs.size == 1L && (Rs.votersHas(vs, st.id)) != null) 0L else lidle)
                 return leaderRound(rt0)
             }
             "follower", "candidate" -> {
                 val rt0 = rt.copy(leaderIdle = lidle)
                 when {
-                    !(Rs.votersHas(vs, st.id) != null) -> {
+                    !((Rs.votersHas(vs, st.id)) != null) -> {
                         return rt0
                     }
                     idle >= electionTicks(st, vs.size, rt.store != null) -> {
@@ -2298,19 +2298,19 @@ object AcrRaft {
                 val offset = rs.counterOffset
                 val c = offset + fwd
                 when {
-                    Rw.chaosHit(rs.dropEvery, c) != null -> {
+                    (Rw.chaosHit(rs.dropEvery, c)) != null -> {
                         return setSt(
                             rs,
                             raftrouterstWithCounterOffset(offset + 1L),
                             raftrouterstWithStatDrop(rs.statDrop + 1L)
                         )
                     }
-                    Rw.chaosHit(rs.dupEvery, c) != null -> {
+                    (Rw.chaosHit(rs.dupEvery, c)) != null -> {
                         routerDeliver(rs, from, to, rpc)
                         routerDeliver(rs, from, to, rpc)
                         return releaseHeld(setSt(rs, raftrouterstWithStatFwd(fwd), raftrouterstWithStatDup(rs.statDup + 1L)))
                     }
-                    (Rw.chaosHit(rs.reorderEvery, c) != null && rs.held == null) -> {
+                    ((Rw.chaosHit(rs.reorderEvery, c)) != null && rs.held == null) -> {
                         return setSt(
                             rs,
                             raftrouterstWithCounterOffset(offset + 1L),
@@ -2798,7 +2798,7 @@ object AcrRaft {
                         return null
                     }
                     (budget > 20L &&
-                        run {
+                        (run {
                             when (res) {
                                 is RaftResult.Resnotleader -> {
                                     target < 0L
@@ -2810,7 +2810,7 @@ object AcrRaft {
                                     null
                                 }
                             }
-                        } != null) -> {
+                        }) != null) -> {
                         sleepMs(15L)
                         return clientCall(cluster, target, req, budget - 20L)
                     }

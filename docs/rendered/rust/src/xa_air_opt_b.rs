@@ -885,7 +885,7 @@ pub fn xa_air_opt_l_fmm_steps(ops: Val, r: Val, k0: i64, blocks: Val, blkidx: Va
 pub fn xa_air_opt_l_fmm_addr(ins: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
     let o = xa_air_inst_op(ins).to_string();
     let a = xa_air_inst_args(ins);
-    if (((o == "l.load") || (o == "l.store")) && (!(xa_air_opt_l_fmm_imm(nth(2, a))).is_none())) {
+    if (((o == "l.load") || (o == "l.store")) && (!((xa_air_opt_l_fmm_imm(nth(2, a))).is_none()))) {
         vec![None, 0, xa_air_opt_l_fmm_imm(nth(2, a))]
     } else if ((o == "l.loadx") || (o == "l.storex")) {
         let l = xa_air_opt_l_fmm_lin(nth(2, a), blocks, blkidx, valtbl, 24);
@@ -4783,13 +4783,13 @@ fn xa_air_opt_l_narrow50_p(xnm: Val, valtbl: Val, blocks: Val, depth: i64) -> bo
         None
     } else {
         let ent = valtbl.get(xnm);
-        let dty = (if (pairp(ent) && (!(nth(1, ent)).is_none())) { (nth(1, ent)).to_string() } else { "" });
-        let dop = (if (pairp(ent) && (!(nth(5, ent)).is_none())) { (nth(5, ent)).to_string() } else { "" });
+        let dty = (if (pairp(ent) && (!((nth(1, ent)).is_none()))) { (nth(1, ent)).to_string() } else { "" });
+        let dop = (if (pairp(ent) && (!((nth(5, ent)).is_none()))) { (nth(5, ent)).to_string() } else { "" });
         if (!(dty == "i64")) {
             None
         } else if ((dop == "l.sext") || (dop == "l.zext")) {
             let site = xa_air_opt_licm_site(xnm, valtbl, blocks);
-            let sargs = if ((!site.is_none()) && (!(nth(1, site)).is_none())) {
+            let sargs = if ((!site.is_none()) && (!((nth(1, site)).is_none()))) {
                 xa_air_inst_args(nth(1, site))
             } else {
                 None
@@ -4799,7 +4799,7 @@ fn xa_air_opt_l_narrow50_p(xnm: Val, valtbl: Val, blocks: Val, depth: i64) -> bo
             ((sw > 0) && (sw <= 32))
         } else if (dop == "l.and") {
             let site = xa_air_opt_licm_site(xnm, valtbl, blocks);
-            let sargs = if ((!site.is_none()) && (!(nth(1, site)).is_none())) {
+            let sargs = if ((!site.is_none()) && (!((nth(1, site)).is_none()))) {
                 xa_air_inst_args(nth(1, site))
             } else {
                 None
@@ -4828,7 +4828,7 @@ fn xa_air_opt_l_narrow50_p(xnm: Val, valtbl: Val, blocks: Val, depth: i64) -> bo
             )
         } else if (dop == "l.sar") {
             let site = xa_air_opt_licm_site(xnm, valtbl, blocks);
-            let sargs = if ((!site.is_none()) && (!(nth(1, site)).is_none())) {
+            let sargs = if ((!site.is_none()) && (!((nth(1, site)).is_none()))) {
                 xa_air_inst_args(nth(1, site))
             } else {
                 None
@@ -4859,7 +4859,7 @@ fn xa_air_opt_l_narrow50_p(xnm: Val, valtbl: Val, blocks: Val, depth: i64) -> bo
             }
         } else if (dop == "l.shr") {
             let site = xa_air_opt_licm_site(xnm, valtbl, blocks);
-            let sargs = if ((!site.is_none()) && (!(nth(1, site)).is_none())) {
+            let sargs = if ((!site.is_none()) && (!((nth(1, site)).is_none()))) {
                 xa_air_inst_args(nth(1, site))
             } else {
                 None
@@ -5493,7 +5493,7 @@ fn xa_air_ipa_chain_uniq_p(op: Val, vt: Val, blocks: Val, inc1: Val, uc: Val, fu
     } else {
         let nm = xa_air_v_op_arg1(op);
         let ve = vt.get(nm);
-        let dop = (if (pairp(ve) && (!(nth(5, ve)).is_none())) { (nth(5, ve)).to_string() } else { "" });
+        let dop = (if (pairp(ve) && (!((nth(5, ve)).is_none()))) { (nth(5, ve)).to_string() } else { "" });
         if (!(xa_air_ipa_get_cnt(uc, nm) == 1)) {
             None
         } else if (dop == "param") {

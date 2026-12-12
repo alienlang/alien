@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 9 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 14 fns, 0 structs | 6 effectful]
+// effects: sys-exec=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -131,15 +132,131 @@ pub fn xar_format_stats(lang: String, df: i64, st: i64, ef: i64, lines: i64, ms:
     concat("RENDER lang=", lang, " defuns=", df.to_string(), " structs=", st.to_string(), " effectful=", ef.to_string(), " lines=", lines.to_string(), " ms=", ms.to_string())
 }
 
+/// Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+// local
+fn xar_path_bad_ctrl_p(p: String, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let c = al_at(p, i);
+        ((c < 32) || (c == 127))
+    })) {
+        true
+    } else {
+        xar_path_bad_ctrl_p(p, al_wrap((i + 1)), n)
+    }
+}
+
+/// Strip trailing slashes from a path while preserving `"/"`.
+// local
+fn xar_strip_slashes(p: String, n: i64) -> String {
+    if ((n > 1) && (al_at(p, al_wrap((n - 1))) == 47)) {
+        xar_strip_slashes(p, al_wrap((n - 1)))
+    } else {
+        (&p[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// !caps: (!fs-ro !try)
+fn xar_out_symlink_hit_loop(p: String, i: i64, n: i64) -> Val {
+    if (i > n) {
+        None
+    } else if ((i < n) && (!(al_at(p, i) == 47))) {
+        xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+    } else {
+        let pfx = (&p[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if ((pfx.len() == 0) || (pfx == ".") || (pfx == "..")) {
+            xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+        } else {
+            let lr = xa_try(
+                (|| {
+                    sys_lstat(pfx)
+                })
+            );
+            let st = (if (vecp(lr) && al_eq(al_at(lr, 0), sym("ok"))) { al_at(lr, 1) } else { None });
+            if ((!st.is_none()) && ((nth(2, st) & 61440) == 40960)) {
+                pfx
+            } else {
+                xar_out_symlink_hit_loop(p, al_wrap((i + 1)), n)
+            }
+        }
+    }
+}
+
+/// Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+// local
+// !caps: (!fs-ro !exec !try)
+fn xar_same_file_p(a: String, b: String) -> bool {
+    let ra = xa_try(
+        (|| {
+            sys_stat(a)
+        })
+    );
+    let rb = xa_try(
+        (|| {
+            sys_stat(b)
+        })
+    );
+    let sa = (if (vecp(ra) && al_eq(al_at(ra, 0), sym("ok"))) { al_at(ra, 1) } else { None });
+    let sb = (if (vecp(rb) && al_eq(al_at(rb, 0), sym("ok"))) { al_at(rb, 1) } else { None });
+    if (sa.is_none() || sb.is_none()) {
+        None
+    } else if ((!(nth(0, sa) == nth(0, sb))) ||
+        (!(nth(1, sa) == nth(1, sb))) ||
+        (!(nth(2, sa) == nth(2, sb)))) {
+        None
+    } else if (a == b) {
+        true
+    } else {
+        (head(sys_exec(vec!["/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b], "")) == 0)
+    }
+}
+
+/// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// local
+// !caps: (!fs-ro !exec !try)
+fn xar_validate_out_path(out_path: Val, in_path: String) -> Val {
+    if out_path.is_none() {
+        None
+    } else if ((out_path.len() == 0) || al_truthy(&(xar_path_bad_ctrl_p(out_path, 0, out_path.len())))) {
+        concat("invalid --out path: ", out_path)
+    } else {
+        let p = xar_strip_slashes(out_path, out_path.len());
+        let shit = xar_out_symlink_hit_loop(p, (if ((p.len() > 0) && (al_at(p, 0) == 47)) { 1 } else { 0 }), p.len());
+        if (!shit.is_none()) {
+            concat("Security error: refusing symlinked --out path: ", shit)
+        } else if al_truthy(&(xar_same_file_p(out_path, in_path))) {
+            concat("refusing to overwrite input file: ", out_path)
+        } else if al_truthy(&({
+            let sr = xa_try(
+                (|| {
+                    sys_stat(out_path)
+                })
+            );
+            let st = (if (vecp(sr) && al_eq(al_at(sr, 0), sym("ok"))) { al_at(sr, 1) } else { None });
+            (if (!st.is_none()) { nth(3, st) } else { None })
+        })) {
+            concat("--out path is a directory: ", out_path)
+        } else {
+            None
+        }
+    }
+}
+
 /// Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 /// catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-// !caps: (!io !fs !try)
+// !caps: (!io !fs !exec !try)
 pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
     let in_path = opts.get("file");
+    let out_path = opts.get("out");
     if in_path.is_none() {
         xar_err("missing --file <in.aln> or <in.aln> (use --help for usage)")
     } else if (!al_truthy(&(xar_regular_file_p(in_path)))) {
         xar_err(concat("input file not found: ", in_path))
+    } else if (!((xar_validate_out_path(out_path, in_path)).is_none())) {
+        xar_err(xar_validate_out_path(out_path, in_path))
     } else {
         let t0 = sys_time_ns();
         let rd = xa_try(
@@ -156,7 +273,7 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
                 xar_err(concat("parse error in ", in_path, ": ", tail(pres)))
             } else {
                 let lang = al_map_get_or(opts, "lang", "py");
-                let out_path = opts.get("out");
+                let out_path_2 = opts.get("out");
                 let want_ann = opts.get("annotate");
                 let want_stats = opts.get("stats");
                 let tr = xa_try(
@@ -180,14 +297,14 @@ pub fn xar_run_render_file(opts: HashMap<Val, Val>) -> i64 {
                     let lines = al_at(res, 4);
                     let ms = xar_ms_since(t0);
                     let st_line = xar_format_stats(lang, df, st, ef, lines, ms);
-                    if (!out_path.is_none()) {
+                    if (!out_path_2.is_none()) {
                         let wr = xa_try(
                             (|| {
-                                write_file(out_path, out)
+                                write_file(out_path_2, out)
                             })
                         );
                         if (!(vecp(wr) && al_eq(al_at(wr, 0), sym("ok")))) {
-                            xar_err(concat("cannot write output file: ", out_path))
+                            xar_err(concat("cannot write output file: ", out_path_2))
                         } else {
                             if al_truthy(&(want_stats)) {
                                 print(st_line);
@@ -230,7 +347,7 @@ pub fn xa_cli_main() -> Val {
         xar_err("no arguments given (use --help for usage)")
     } else if ((head(args) == "--st-case") && pairp(tail(args)) && pairp(tail(tail(args)))) {
         let sidx = head(tail(args));
-        if (!(al_truthy(&(xar_digits_only_p(sidx, 0, sidx.len()))))) {
+        if ((sidx.len() > 9) || (!(al_truthy(&(xar_digits_only_p(sidx, 0, sidx.len())))))) {
             xar_err(concat("invalid --st-case index: ", sidx))
         } else {
             let idx = (sidx as i64);

@@ -86,7 +86,7 @@ func xacBuildStagingDir(_ destination: Any) -> XacResult<String> {
 // !caps: (!io !fs !try)
 private func xacFinishBuildSized(_ opts: XacOpts, _ staged: String, _ backend: String, _ err: String, _ t0: Int64, _ emitOk: Bool, _ knownSz: Int64) -> Int64 {
     let destination = opts["bin"]
-    if (destination != nil && !(sysRename(staged, destination) != nil)) {
+    if (destination != nil && !((sysRename(staged, destination)) != nil)) {
         return xacErrOpts(opts, "compile", "could not publish output: " + destination, 1, t0)
     } else {
         if emitOk {
@@ -365,9 +365,9 @@ private func xacDiagStrLt(_ a: String, _ b: String, _ i: Int64, _ na: Int64, _ n
 /// True when `s` is an internal compiler-generated symbol that should never be suggested.
 private func xacDiagInternalSymP(_ s: String) -> Bool {
     return (Int64(s.count) == 0 ||
-        (Int64(s.count) >= 5 && stringEqAt(s, 0, "__xa_") != nil) ||
-        (Int64(s.count) >= 6 && stringEqAt(s, 0, "__xam_") != nil) ||
-        (Int64(s.count) >= 5 && stringEqAt(s, 0, "__mg_") != nil))
+        (Int64(s.count) >= 5 && (stringEqAt(s, 0, "__xa_")) != nil) ||
+        (Int64(s.count) >= 6 && (stringEqAt(s, 0, "__xam_")) != nil) ||
+        (Int64(s.count) >= 5 && (stringEqAt(s, 0, "__mg_")) != nil))
 }
 
 /// Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`.
@@ -569,7 +569,7 @@ private func xacDiagReadSrc(_ path: Any) -> Any {
     } else {
         let st = xacTryStat(path)
         if (st == nil ||
-            nth(3, st) != nil ||
+            (nth(3, st)) != nil ||
             !((nth(2, st) & 61440) == 32768) ||
             st.0 < 0 ||
             st.0 > 2097152) {
@@ -704,7 +704,7 @@ func xacBuildXao(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ binPa
             e(xacErrOpts(opts, "compile", e, 1, t0)),
             (linker(xacResolveXaoLinker(opts, selfDir)))(),
             ({
-                if xacOutputAliasP(binPath, linker) != nil {
+                if (xacOutputAliasP(binPath, linker)) != nil {
                     return xacErrOpts(opts, "compile", "output aliases the XAO linker", 1, t0)
                 } else {
                     let manOpt = opts["manifest"]
@@ -842,7 +842,7 @@ private func xacO2Sexp(_ opts: XacOpts) -> String {
 func xacAirFullProfArgs(_ opts: XacOpts) -> String {
     let traceRaw = opts["trace"]
     let traceEnc = (traceRaw == nil ? "nil" : xacLispStr(traceRaw))
-    return "(" + xacLispStr(opts["caps", default: "all"]) + " " + (opts["no-shake"] != nil ? "nil " : "t ") + (opts["profile"] != nil ? "t " : "nil ") + "t " + xacO2Sexp(opts) + " " + (opts["check-contracts"] != nil ? "t " : "nil ") + traceEnc + ")"
+    return "(" + xacLispStr(opts["caps", default: "all"]) + " " + ((opts["no-shake"] != nil ? "nil " : "t ")) + ((opts["profile"] != nil ? "t " : "nil ")) + "t " + xacO2Sexp(opts) + " " + ((opts["check-contracts"] != nil ? "t " : "nil ")) + traceEnc + ")"
 }
 
 /// Return `"--a64-lse"`, `"--no-a64-lse"`, or `nil` for the effective AArch64 LSE override in `opts`.
@@ -926,7 +926,7 @@ func xacDebugInfoErr(_ opts: XacOpts) -> Any {
             }
         }()) + " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)"
     } else if (xacWindowsTargetP(opts) != nil && (opts["link-exe"] != nil || opts["link-shared"] != nil)) {
-        return "-g is not supported with " + (opts["link-shared"] != nil ? "--link-shared" : "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"
+        return "-g is not supported with " + ((opts["link-shared"] != nil ? "--link-shared" : "--link-exe")) + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"
     } else if ((opts["xao-cache"] != nil || opts["auto-xao"] != nil) && !(xacXaoTargetP(opts) != nil)) {
         return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets"
     } else {
@@ -950,7 +950,7 @@ func xacDebugBadMap(_ vals: Any) -> Any {
 func xacDebugInfoModeErr(_ opts: XacOpts) -> Any {
     let nc = xacActiveNonCompileFlag(opts)
     if (nc != nil && (opts["debug-info"] != nil || opts["debug-prefix-map-rev"] != nil)) {
-        return ("cli", (opts["debug-info"] != nil ? "-g" : "--debug-prefix-map") + " cannot be combined with " + nc + " (debug info is only produced by builds)")
+        return ("cli", ((opts["debug-info"] != nil ? "-g" : "--debug-prefix-map")) + " cannot be combined with " + nc + " (debug info is only produced by builds)")
     } else {
         return nil
     }
@@ -1039,12 +1039,12 @@ func xacDebugRtNames(_ names: Any, _ acrP: Bool, _ acc: XacStrlist) -> XacStrlis
             acrP,
             ({
                 if (stringp(n) &&
-                    xacStrEndsWithP(n, ".aln") != nil &&
+                    (xacStrEndsWithP(n, ".aln")) != nil &&
                     (n == "xa_comp_mod.aln" ||
-                        xacStartsWithP(n, "xa_comp_mod_") != nil ||
+                        (xacStartsWithP(n, "xa_comp_mod_")) != nil ||
                         n == "xa_stdlib_embed.aln" ||
-                        (acrP && xacStartsWithP(n, "xa_acr_") != nil && !(n == "xa_acr_pass.aln")) ||
-                        (xacStartsWithP(n, "xa_air_rt") != nil && stringFind(n, "_tmpl", 0) < 0))) {
+                        (acrP && (xacStartsWithP(n, "xa_acr_")) != nil && !(n == "xa_acr_pass.aln")) ||
+                        ((xacStartsWithP(n, "xa_air_rt")) != nil && stringFind(n, "_tmpl", 0) < 0))) {
                     return xacStrInsert(n, acc)
                 } else {
                     return acc
@@ -1073,7 +1073,7 @@ func xacLispStrList(_ xs: XacStrlist, _ acc: XacStrlist) -> String {
     if xs == nil {
         return "(" + bytesConcat(reverse(acc)) + ")"
     } else {
-        return xacLispStrList(xs.1, ((acc == nil ? "" : " ") + xacLispStr(xs.0), acc))
+        return xacLispStrList(xs.1, (((acc == nil ? "" : " ")) + xacLispStr(xs.0), acc))
     }
 }
 
@@ -1084,7 +1084,7 @@ func xacLispStrList(_ xs: XacStrlist, _ acc: XacStrlist) -> String {
 func xacDebugParts(_ opts: XacOpts, _ compiler: String) -> [Any] {
     let cwd = (xacCurrentDir() != nil || "/" != nil)
     let man = opts["manifest"]
-    let entry = xacCallerPath(cwd, (xacOrigLabel(opts, "file") != nil || man != nil || "" != nil))
+    let entry = xacCallerPath(cwd, ((xacOrigLabel(opts, "file")) != nil || man != nil || "" != nil))
     let prog = (man != nil ? xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0, xacDirname(man), nil), nil) : (entry, xacDebugImportPaths(opts, cwd, entry)))
     let rt = xacDebugRtSources(cwd, compiler, opts["acr"] != nil)
     return [cwd, prog, rt.1, xacDebugMaps(opts["debug-prefix-map-rev"], nil), rt.0]
@@ -1097,7 +1097,7 @@ func xacLispPairList(_ ps: Any, _ acc: XacStrlist) -> String {
     } else {
         return xacLispPairList(
             ps.1,
-            ((acc == nil ? "" : " ") + "(" + xacLispStr(ps.0.0) + " . " + xacLispStr(ps.0.1) + ")", acc)
+            (((acc == nil ? "" : " ")) + "(" + xacLispStr(ps.0.0) + " . " + xacLispStr(ps.0.1) + ")", acc)
         )
     }
 }
@@ -1106,7 +1106,7 @@ func xacLispPairList(_ ps: Any, _ acc: XacStrlist) -> String {
 // !caps: (!fs !exec !try)
 func xacDebugSpec(_ opts: XacOpts, _ compiler: String) -> String {
     let p = xacDebugParts(opts, compiler)
-    return "(" + xacLispStr(nth(0, p)) + " " + xacLispStrList(nth(1, p), nil) + " " + xacLispStrList(nth(2, p), nil) + " " + xacLispPairList(nth(3, p), nil) + " " + ((nth(4, p)) == nil ? "nil" : xacLispStr(nth(4, p))) + ")"
+    return "(" + xacLispStr(nth(0, p)) + " " + xacLispStrList(nth(1, p), nil) + " " + xacLispStrList(nth(2, p), nil) + " " + xacLispPairList(nth(3, p), nil) + " " + (((nth(4, p)) == nil ? "nil" : xacLispStr(nth(4, p)))) + ")"
 }
 
 /// Push the `-g` source description as `xa-compile-air-obj-cli` flags onto the reversed argv `acc` (unchanged for
@@ -1160,13 +1160,13 @@ func xacAcrOptsEntryP(_ opts: XacOpts) -> Bool {
 /// `xac-debug-spec` source description or nil.
 func xacAcrOptsArgs(_ opts: XacOpts) -> String {
     let spec = opts["debug-spec"]
-    return "(" + xacO2Sexp(opts) + " " + (opts["acr-coop"] != nil ? "nil " : "t ") + (opts["acr-rt-qos"] != nil ? "t " : "nil ") + xacLispStr(opts["caps", default: "all"]) + " " + (opts["check-contracts"] != nil ? "t " : "nil ") + (spec == nil ? "nil" : spec) + ")"
+    return "(" + xacO2Sexp(opts) + " " + ((opts["acr-coop"] != nil ? "nil " : "t ")) + ((opts["acr-rt-qos"] != nil ? "t " : "nil ")) + xacLispStr(opts["caps", default: "all"]) + " " + ((opts["check-contracts"] != nil ? "t " : "nil ")) + ((spec == nil ? "nil" : spec)) + ")"
 }
 
 /// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
 private func xacAirVerifiedArgs(_ opts: XacOpts, _ isA64: Bool) -> String {
     let full = xacAirFullProfArgs(opts)
-    return sub(full, 0, Int64(full.count) - 1) + (isA64 ? " t " : " nil ") + (opts["debug-spec"] != nil || "nil" != nil) + ")"
+    return sub(full, 0, Int64(full.count) - 1) + ((isA64 ? " t " : " nil ")) + ((opts["debug-spec"] != nil || "nil" != nil)) + ")"
 }
 
 /// Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
@@ -1651,7 +1651,7 @@ func xacBuildElfAs(_ opts: XacOpts, _ compiler: String, _ binPath: String, _ bna
         return xacEmitBuildFail(opts, out, err, rc, "compiler failed", t0)
     } else {
         let st = xacTryLstat(binPath)
-        if (st == nil || nth(3, st) != nil || !((nth(2, st) & 61440) == 32768) || nth(0, st) <= 0) {
+        if (st == nil || (nth(3, st)) != nil || !((nth(2, st) & 61440) == 32768) || nth(0, st) <= 0) {
             if opts["json"] != nil {
                 return xacEmitJsonErr("compile", xacPickErrMsg(out, err, "compiler produced no output"), 1, t0)
             } else {
@@ -1739,7 +1739,7 @@ func xacTryBuildFast(_ opts: XacOpts, _ compiler: String, _ binPath: String) -> 
         } else {
             let sock = endpoint.1.0
             let fingerprint = endpoint.1.1
-            if !(xacDaemonMatchesP(sock, fingerprint) != nil) {
+            if !((xacDaemonMatchesP(sock, fingerprint)) != nil) {
                 return nil
             } else {
                 let noTcPart = ({
@@ -1779,7 +1779,7 @@ func xacTryBuildFast(_ opts: XacOpts, _ compiler: String, _ binPath: String) -> 
                     ]
                 )
                 let res = xacUxRpc(sock, req, "30s", "30000")
-                return (res.0 != nil && xacStartsWithP(res.1, "OK ") != nil && xacRegularFileP(binPath) != nil)
+                return (res.0 != nil && (xacStartsWithP(res.1, "OK ")) != nil && xacRegularFileP(binPath) != nil)
             }
         }
     }
@@ -2289,7 +2289,7 @@ func xacSonameErr(_ opts: XacOpts) -> Any {
         so == "." ||
         so == ".." ||
         !(xacSonameCharsOkP(so, 0))) {
-        return "invalid " + (explicit != nil ? "--soname" : "Android soname derived from the --link-shared file name") + " value: '" + so + "' (expected 1..255 bytes of [A-Za-z0-9._+-]" + (explicit != nil ? ")" : "; pass --soname <name>)")
+        return "invalid " + ((explicit != nil ? "--soname" : "Android soname derived from the --link-shared file name")) + " value: '" + so + "' (expected 1..255 bytes of [A-Za-z0-9._+-]" + ((explicit != nil ? ")" : "; pass --soname <name>)"))
     } else {
         return nil
     }
@@ -2401,7 +2401,7 @@ private func xacPreflightAppleDsymutil(_ opts: XacOpts) -> XacResult<Any> {
     } else {
         let ds = xacFindAppleDsymutil()
         if ds == nil {
-            return (nil, "-g with --" + (xacLinkMode(opts) != nil || "link-exe" != nil) + " on Apple targets requires 'dsymutil' to generate <out>.dSYM" + " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)")
+            return (nil, "-g with --" + ((xacLinkMode(opts) != nil || "link-exe" != nil)) + " on Apple targets requires 'dsymutil' to generate <out>.dSYM" + " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)")
         } else {
             return (true, ds)
         }
@@ -2565,7 +2565,7 @@ private func xacDoCompileObjAt(_ opts: XacOpts, _ compiler: String, _ t0: Int64)
                                 xacForwardIo(lout, lerr)
                                 return xacErr(bname + " produced no output")
                             }
-                        } else if !(sysRename(stagedLink, dest) != nil) {
+                        } else if !((sysRename(stagedLink, dest)) != nil) {
                             if needDsym != nil {
                                 xacSafeUnlink(stagedObj)
                             }
@@ -2647,7 +2647,7 @@ func xacDoCompileWith(_ opts: XacOpts, _ compiler: String, _ selfDir: String, _ 
             ({
                 let tmpDir = stage[0]
                 let stagedFile = stage[1]
-                let staged = (xaoDestination != nil || stagedFile != nil || xacPathJoin(tmpDir, "out_bin") != nil)
+                let staged = (xaoDestination != nil || stagedFile != nil || (xacPathJoin(tmpDir, "out_bin")) != nil)
                 let fastStaged = (tmpDir != nil ? xacPathJoin(tmpDir, "out_fast") : nil)
                 let willRun = (opts["run"] != nil || (opts["acr"] != nil && destination == nil))
                 let emitOk = ({
@@ -2840,6 +2840,8 @@ func xacDoLean(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
         return xacErrOpts(opts, "lean", "--lean requires --file <path>", 1, t0)
     } else if !(xacRegularFileP(fileP) != nil) {
         return xacErrOpts(opts, "lean", "input file not found: " + fileP, 1, t0)
+    } else if (xacValidateExpandOut(opts, opts["lean-out"], "")) != nil {
+        return xacErrOpts(opts, "lean", xacValidateExpandOut(opts, opts["lean-out"], ""), 1, t0)
     } else {
         return xacLetTagged(
             e(xacErrOpts(opts, "lean", e, 1, t0)),
@@ -2949,6 +2951,8 @@ func xacDoRender(_ opts: XacOpts, _ selfDir: String, _ t0: Int64) -> Int64 {
         return xacErrOpts(opts, "render", "--render requires --file <path>", 1, t0)
     } else if !(xacRegularFileP(fileP) != nil) {
         return xacErrOpts(opts, "render", "input file not found: " + fileP, 1, t0)
+    } else if (xacValidateExpandOut(opts, opts["lean-out"], "")) != nil {
+        return xacErrOpts(opts, "render", xacValidateExpandOut(opts, opts["lean-out"], ""), 1, t0)
     } else {
         return xacLetTagged(
             e(xacErrOpts(opts, "render", e, 1, t0)),

@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 57 fns, 0 structs | 53 effectful]
-# effects: sys-exec=16, spawn=2
+# effects: sys-exec=17, spawn=2
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -5684,6 +5684,37 @@ def xao_run_self_test_in(tmp_dir):
         xao_st_test_t18b(laws),
         xao_st_test_t21(laws),
         xao_st_test_t21a(laws),
+        (
+            lambda sym_tgt:
+                (
+                    lambda sym_out:
+                        (
+                            lambda _w:
+                                (
+                                    lambda _l:
+                                        (
+                                            lambda e_sym:
+                                                (
+                                                    lambda e_dir:
+                                                        (
+                                                            lambda e_ok:
+                                                                (
+                                                                    lambda out_ok:
+                                                                        (print(("  [" + ("PASS" if al_truthy(out_ok) else "FAIL") + "] cli-out-symlink-and-dir-guard")), out_ok)[-1]
+                                                                )((
+                                                                        al_bool((not (e_sym is None))) and
+                                                                        (
+                                                                            al_bool((not (e_dir is None))) and
+                                                                            (al_bool((e_ok is None)) and al_equal(read_file(sym_tgt), "KEEP"))
+                                                                        )
+                                                                    ))
+                                                        )(xao_validate_out_path("--out", (tmp_dir + "/opt_ok.aln")))
+                                                )(xao_validate_out_path("--out", tmp_dir))
+                                        )(xao_validate_out_path("--out", sym_out))
+                                )(sys_exec(["/bin/ln", "-s", sym_tgt, sym_out], ""))
+                        )(write_file(sym_tgt, "KEEP"))
+                )((tmp_dir + "/opt_sym.out"))
+        )((tmp_dir + "/opt_sym_tgt.txt")),
         xao_st_finish_lean_chain(chain, certs)
     )
     ms = xao_format_ms((sys_time_ns() - t0))

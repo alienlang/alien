@@ -351,7 +351,7 @@ func xaBeA64InsMatchP(_ ins: Any?, _ pat: Any?) -> Any? {
 func xaBeA64IrMatchP(_ ir: Any?, _ pat: Any?) -> Any? {
     if ir == nil {
         return nil
-    } else if xaBeA64InsMatchP(ir.0, pat) != nil {
+    } else if (xaBeA64InsMatchP(ir.0, pat)) != nil {
         return true
     } else {
         return xaBeA64IrMatchP(ir.1, pat)
@@ -372,7 +372,7 @@ func xaBeA64NeonMissingLoop(_ ir: Any?, _ pats: Any?, _ acc: Any?) -> Any? {
     if pats == nil {
         return reverse(acc)
     } else {
-        return xaBeA64NeonMissingLoop(ir, pats.1, (xaBeA64IrMatchP(ir, pats.0) != nil ? acc : (pats.0, acc)))
+        return xaBeA64NeonMissingLoop(ir, pats.1, ((xaBeA64IrMatchP(ir, pats.0)) != nil ? acc : (pats.0, acc)))
     }
 }
 
@@ -434,8 +434,8 @@ func xaBeA64NeonLowerCheck(_ fastP: Any?) -> Any? {
     let ir = (xaAirErrP(cr) != nil ? nil : xaBeA64NeonCatIrs(nth(0, cr.1), nil))
     if xaAirErrP(cr) != nil {
         return ["compile", cr.1]
-    } else if (xaBeA64IrMatchP(ir, ["v-mul", "d2", "_", "_", "_"]) != nil ||
-        xaBeA64IrMatchP(ir, ["v-mla", "d2", "_", "_", "_"]) != nil) {
+    } else if ((xaBeA64IrMatchP(ir, ["v-mul", "d2", "_", "_", "_"])) != nil ||
+        (xaBeA64IrMatchP(ir, ["v-mla", "d2", "_", "_", "_"])) != nil) {
         return ["i64-mul-not-emulated"]
     } else {
         return xaBeA64NeonMissingLoop(
@@ -555,8 +555,8 @@ private func xaBeA64P4CodegenSelftestExactArmv8WordEncodings() -> Any? {
     let cspIr = (xaAirErrP(cspCr) != nil ? nil : nth(0, nth(0, cspCr.1)))
     let cspOk = (!(xaAirErrP(cspCr) != nil) &&
         pairp(xaAirRaResSavePlan(cspRa)) &&
-        xaBeA64IrHasOpP(cspIr, "bl") != nil &&
-        xaBeA64IrHasOpP(cspIr, "stp-off") != nil)
+        (xaBeA64IrHasOpP(cspIr, "bl")) != nil &&
+        (xaBeA64IrHasOpP(cspIr, "stp-off")) != nil)
     let jtblSrc = stringJoin(
         [
             "(air-module a64_jtbl_mask",
@@ -577,22 +577,22 @@ private func xaBeA64P4CodegenSelftestExactArmv8WordEncodings() -> Any? {
     let jtIrs = (xaAirErrP(jtCr) != nil ? nil : nth(0, jtCr.1))
     let jtOk = (pairp(jtIrs) &&
         pairp(jtIrs.1) &&
-        xaBeA64IrHasOpP(nth(0, jtIrs), "ldr-rx") != nil &&
-        xaBeA64IrHasCmpIP(nth(0, jtIrs), 129) != nil &&
-        xaBeA64IrHasOpP(nth(1, jtIrs), "ldr-rx") != nil &&
-        !(xaBeA64IrHasCmpIP(nth(1, jtIrs), 8) != nil))
+        (xaBeA64IrHasOpP(nth(0, jtIrs), "ldr-rx")) != nil &&
+        (xaBeA64IrHasCmpIP(nth(0, jtIrs), 129)) != nil &&
+        (xaBeA64IrHasOpP(nth(1, jtIrs), "ldr-rx")) != nil &&
+        !((xaBeA64IrHasCmpIP(nth(1, jtIrs), 8)) != nil))
     let fusSrc = "(air-module a64_fus_test\n              (func fus_all ((a i64) (b i64) (c i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((a i64) (b i64) (c i64))\n                  (= (lt b1) (l.ult a (i 4)))\n                  (= (cl i64) (l.select lt a (i 4)))\n                  (= (sh i64) (l.shl b (i 5)))\n                  (= (xr i64) (l.xor cl sh))\n                  (= (sh2 i64) (l.shr xr (i 16)))\n                  (= (bf i64) (l.and sh2 (i 127)))\n                  (= (p1 i64) (l.mul a b))\n                  (= (m1 i64) (l.add p1 bf))\n                  (= (p2 i64) (l.mul b c))\n                  (= (m2 i64) (l.sub m1 p2))\n                  (= (ng i64) (l.sub (i 0) m2))\n                  (ret ng))))"
     let fusPr = xaAirParseStr(fusSrc)
     let fusCr = (fusPr.0 != nil ? xaBeA64CompileModOpts(fusPr.1, [:], xaCmodNew(), nil, true) : xaAirErr("fus parse"))
     let fusIr = (xaAirErrP(fusCr) != nil ? nil : nth(0, nth(0, fusCr.1)))
     let fusOk = (!(xaAirErrP(fusCr) != nil) &&
-        !(xaBeA64IrHasOpP(fusIr, "cset") != nil) &&
-        xaBeA64IrHasOpP(fusIr, "csel") != nil &&
-        xaBeA64IrHasOpP(fusIr, "eor-r-lsl") != nil &&
-        xaBeA64IrHasOpP(fusIr, "ubfm") != nil &&
-        xaBeA64IrHasOpP(fusIr, "madd") != nil &&
-        xaBeA64IrHasOpP(fusIr, "msub") != nil &&
-        xaBeA64IrHasOpP(fusIr, "neg-r") != nil)
+        !((xaBeA64IrHasOpP(fusIr, "cset")) != nil) &&
+        (xaBeA64IrHasOpP(fusIr, "csel")) != nil &&
+        (xaBeA64IrHasOpP(fusIr, "eor-r-lsl")) != nil &&
+        (xaBeA64IrHasOpP(fusIr, "ubfm")) != nil &&
+        (xaBeA64IrHasOpP(fusIr, "madd")) != nil &&
+        (xaBeA64IrHasOpP(fusIr, "msub")) != nil &&
+        (xaBeA64IrHasOpP(fusIr, "neg-r")) != nil)
     return [encOk, cspOk, jtOk, fusOk]
 }
 
@@ -649,27 +649,27 @@ private func xaBeA64P4CodegenSelftestPeepholeUnitChecksJump() -> Any? {
         ]
     )
     let ld65k = reverse(xaBeA64EmitLoadOffOnto("x", 16, 28, 65496, 17, nil))
-    let peepOk = (xaBeA64IrHasExactOpP(pOut, ["and-bm", 1, 0, 0, 2]) != nil &&
+    let peepOk = ((xaBeA64IrHasExactOpP(pOut, ["and-bm", 1, 0, 0, 2])) != nil &&
         xaBeA64IrCountOpLoop(pOut, "add-i", 0) == 2 &&
         xaBeA64IrCountOpLoop(pOut, "movz", 0) == 2 &&
-        xaBeA64IrHasExactOpP(pOut, ["ubfm", 3, 0, 16, 22]) != nil &&
-        !(xaBeA64IrHasOpP(pOut, "sbfm") != nil) &&
-        xaBeA64IrHasExactOpP(pOut, ["add-i", 6, 0, 1]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["tbnz", 0, 3, 102]) != nil &&
-        !(xaBeA64IrHasOpP(pOut, "tst-bm") != nil) &&
-        !(xaBeA64IrHasExactOpP(pOut, ["ldur-q", 30, 29, -32]) != nil) &&
-        xaBeA64IrHasExactOpP(pOut, ["ldp-q-off", 1, 2, 0, 0]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["ldur-x", 0, 0, 0]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["ldur-x", 1, 0, 8]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["stp-off", 1, 3, 2, 1]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["stur-x", 2, 29, -48]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["ldr-rx", 7, 0, 1, 0]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["ldr-rx", 8, 0, 1, 1]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["cmp-i", 1, 7]) != nil &&
-        xaBeA64IrHasExactOpP(pOut, ["and-bm", 2, 1, 0, 2]) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["ubfm", 3, 0, 16, 22])) != nil &&
+        !((xaBeA64IrHasOpP(pOut, "sbfm")) != nil) &&
+        (xaBeA64IrHasExactOpP(pOut, ["add-i", 6, 0, 1])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["tbnz", 0, 3, 102])) != nil &&
+        !((xaBeA64IrHasOpP(pOut, "tst-bm")) != nil) &&
+        !((xaBeA64IrHasExactOpP(pOut, ["ldur-q", 30, 29, -32])) != nil) &&
+        (xaBeA64IrHasExactOpP(pOut, ["ldp-q-off", 1, 2, 0, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["ldur-x", 0, 0, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["ldur-x", 1, 0, 8])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["stp-off", 1, 3, 2, 1])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["stur-x", 2, 29, -48])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["ldr-rx", 7, 0, 1, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["ldr-rx", 8, 0, 1, 1])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["cmp-i", 1, 7])) != nil &&
+        (xaBeA64IrHasExactOpP(pOut, ["and-bm", 2, 1, 0, 2])) != nil &&
         xaListLen(ld65k) == 2 &&
-        xaBeA64IrHasExactOpP(ld65k, ["add-i12", 16, 28, 15]) != nil &&
-        xaBeA64IrHasExactOpP(ld65k, ["ldr-x", 16, 16, 4056]) != nil)
+        (xaBeA64IrHasExactOpP(ld65k, ["add-i12", 16, 28, 15])) != nil &&
+        (xaBeA64IrHasExactOpP(ld65k, ["ldr-x", 16, 16, 4056])) != nil)
     let pBX16 = xaBeA64Peephole(
         [
             ["lbl", "f_bx16"],
@@ -714,12 +714,12 @@ private func xaBeA64P4CodegenSelftestPeepholeUnitChecksJump() -> Any? {
             ["ret"]
         ]
     )
-    let peepSndOk = (xaBeA64IrHasExactOpP(pBX16, ["mov-rr", 16, 1]) != nil &&
-        xaBeA64IrHasExactOpP(pBRx17, ["add-r-lsl", 17, 20, 3, 3]) != nil &&
-        xaBeA64IrHasExactOpP(pOvlQ, ["ldur-q", 0, 29, -64]) != nil &&
-        xaBeA64IrHasExactOpP(pOvlX, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64InsFpBelowP(["add-r", 1, 2, 29], -8) != nil &&
-        xaBeA64InsFpBelowP(["ldr-rx", 1, 2, 29, 0], -8) != nil)
+    let peepSndOk = ((xaBeA64IrHasExactOpP(pBX16, ["mov-rr", 16, 1])) != nil &&
+        (xaBeA64IrHasExactOpP(pBRx17, ["add-r-lsl", 17, 20, 3, 3])) != nil &&
+        (xaBeA64IrHasExactOpP(pOvlQ, ["ldur-q", 0, 29, -64])) != nil &&
+        (xaBeA64IrHasExactOpP(pOvlX, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64InsFpBelowP(["add-r", 1, 2, 29], -8)) != nil &&
+        (xaBeA64InsFpBelowP(["ldr-rx", 1, 2, 29, 0], -8)) != nil)
     let badLdp = xaBeA64CheckIrOpts([["lbl", "f"], ["ldp-off", 1, 1, 29, -2], ["ret"]], nil, 0, true)
     return [pOut, peepOk, peepSndOk, badLdp]
 }
@@ -849,10 +849,10 @@ private func xaBeA64R2CodegenSelftestExactArmv8WordEncodings() -> Any? {
         wAadd.1 == 2432717824 &&
         wAstr.0 == 2415919234 &&
         wAstr.1 == 4177528897 &&
-        xaBeA64IrHasExactOpP(xaoExp, ["adr-lbl", 0, "rt_val_t"]) != nil &&
-        xaBeA64IrHasExactOpP(xaoExp, ["ldr-x", 0, 0, 0]) != nil &&
-        xaBeA64IrHasExactOpP(xaoExp, ["add-i", 1, 1, 2]) != nil &&
-        xaBeA64IrHasExactOpP(xaoExp, ["str-x", 3, 4, 0]) != nil)
+        (xaBeA64IrHasExactOpP(xaoExp, ["adr-lbl", 0, "rt_val_t"])) != nil &&
+        (xaBeA64IrHasExactOpP(xaoExp, ["ldr-x", 0, 0, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(xaoExp, ["add-i", 1, 1, 2])) != nil &&
+        (xaBeA64IrHasExactOpP(xaoExp, ["str-x", 3, 4, 0])) != nil)
     let bmOk = (xaBeA64EncodeBitmask(7) == [1, 0, 2] &&
         xaBeA64EncodeBitmask(-8) == [1, 61, 60] &&
         xaBeA64EncodeBitmask(15) == [1, 0, 3] &&
@@ -910,19 +910,19 @@ private func xaBeA64R2CodegenSelftestExactArmv8WordEncodings() -> Any? {
         ]
     )
     let r2Haz = xaBeA64PeepPairLdst([["stur-x", 16, 29, -8], ["movz", 16, 7, 0], ["stur-x", 16, 29, -16]], nil)
-    let peep2Ok = (!(xaBeA64IrHasExactOpP(r2P, ["add-i", 9, 0, 99]) != nil) &&
-        xaBeA64IrHasExactOpP(r2P, ["add-i", 0, 0, 8]) != nil &&
-        !(xaBeA64IrHasExactOpP(r2P, ["mov-rr", 0, 5]) != nil) &&
-        xaBeA64IrHasExactOpP(r2P, ["csneg", 1, 1, 1, "ge"]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["csinc", 2, 2, 2, "le"]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["bic-r", 3, 2, 3]) != nil &&
-        !(xaBeA64IrHasOpP(r2P, "and-bm") != nil) &&
-        xaBeA64IrHasExactOpP(r2P, ["sbfm", 6, 3, 0, 7]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["cmp-r-lsl", 6, 4, 3]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["stp-off", 31, 6, 29, -2]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["ldp-off", 14, 15, 29, -4]) != nil &&
-        xaBeA64IrHasExactOpP(r2P, ["adr-ldr-x", 16, "rt_val_t"]) != nil &&
-        !(xaBeA64IrHasOpP(r2Haz, "stp-off") != nil))
+    let peep2Ok = (!((xaBeA64IrHasExactOpP(r2P, ["add-i", 9, 0, 99])) != nil) &&
+        (xaBeA64IrHasExactOpP(r2P, ["add-i", 0, 0, 8])) != nil &&
+        !((xaBeA64IrHasExactOpP(r2P, ["mov-rr", 0, 5])) != nil) &&
+        (xaBeA64IrHasExactOpP(r2P, ["csneg", 1, 1, 1, "ge"])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["csinc", 2, 2, 2, "le"])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["bic-r", 3, 2, 3])) != nil &&
+        !((xaBeA64IrHasOpP(r2P, "and-bm")) != nil) &&
+        (xaBeA64IrHasExactOpP(r2P, ["sbfm", 6, 3, 0, 7])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["cmp-r-lsl", 6, 4, 3])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["stp-off", 31, 6, 29, -2])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["ldp-off", 14, 15, 29, -4])) != nil &&
+        (xaBeA64IrHasExactOpP(r2P, ["adr-ldr-x", 16, "rt_val_t"])) != nil &&
+        !((xaBeA64IrHasOpP(r2Haz, "stp-off")) != nil))
     return [encOk, adrOk, bmOk, r2P, peep2Ok]
 }
 
@@ -938,11 +938,11 @@ private func xaBeA64R2CodegenSelftestFullAirLCompilation() -> Any? {
     let irIsel = (pairp(r2Irs) ? nth(1, r2Irs) : nil)
     let irEpi = (pairp(r2Irs) ? nth(2, r2Irs) : nil)
     let iselOk = (!(xaAirErrP(r2Cr) != nil) &&
-        xaBeA64IrHasOpP(irIsel, "cmp-i12") != nil &&
-        xaBeA64IrHasOpP(irIsel, "cmn-i12") != nil &&
-        xaBeA64IrHasOpP(irIsel, "adds-i12") != nil &&
-        xaBeA64IrHasOpP(irIsel, "csinc") != nil &&
-        xaBeA64IrHasOpP(irIsel, "csinv") != nil &&
+        (xaBeA64IrHasOpP(irIsel, "cmp-i12")) != nil &&
+        (xaBeA64IrHasOpP(irIsel, "cmn-i12")) != nil &&
+        (xaBeA64IrHasOpP(irIsel, "adds-i12")) != nil &&
+        (xaBeA64IrHasOpP(irIsel, "csinc")) != nil &&
+        (xaBeA64IrHasOpP(irIsel, "csinv")) != nil &&
         xaBeA64IrCountOpLoop(irEpi, "ret", 0) == 1 &&
         xaBeA64IrCountOpLoop(irEpi, "csel", 0) == 1)
     let badAadd = xaBeA64CheckIrOpts([["lbl", "f"], ["adr-lbl-add", 0, "xstr_0", 8], ["ret"]], nil, 0, true)
@@ -1212,11 +1212,11 @@ private func xaBeA64R2CodegenSelftestRevOk(_ revHp: Any?, _ revFl: Any?, _ revAl
             ["ret"]
         ]
     )
-    let revOk = (xaBeA64IrHasExactOpP(revHp, ["add-i", 27, 27, 24]) != nil &&
-        xaBeA64IrHasExactOpP(revHp, ["mov-rr", 0, 27]) != nil &&
-        xaBeA64IrHasExactOpP(revHp, ["add-i", 26, 26, 16]) != nil &&
-        xaBeA64IrHasExactOpP(revFl, ["cmp-i", 2, 0]) != nil &&
-        xaBeA64IrHasExactOpP(revFl, ["cset", 2, "eq"]) != nil &&
+    let revOk = ((xaBeA64IrHasExactOpP(revHp, ["add-i", 27, 27, 24])) != nil &&
+        (xaBeA64IrHasExactOpP(revHp, ["mov-rr", 0, 27])) != nil &&
+        (xaBeA64IrHasExactOpP(revHp, ["add-i", 26, 26, 16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFl, ["cmp-i", 2, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(revFl, ["cset", 2, "eq"])) != nil &&
         !(xaBeA64PeepAligned8LblP("rt_gc_run") != nil) &&
         !(xaBeA64PeepAligned8LblP("rt_gc_entry") != nil) &&
         !(xaBeA64PeepAligned8LblP("rt_cli_file_arg") != nil) &&
@@ -1224,25 +1224,25 @@ private func xaBeA64R2CodegenSelftestRevOk(_ revHp: Any?, _ revFl: Any?, _ revAl
         xaBeA64PeepAligned8LblP("rt_val_t") != nil &&
         xaBeA64PeepAligned8LblP("rt_val_empty_str") != nil &&
         xaBeA64PeepAligned8LblP("rt_cli_argc") != nil &&
-        !(xaBeA64IrHasOpP(revAl, "adr-ldr-x") != nil) &&
-        xaBeA64IrHasExactOpP(revAl, ["adr-lbl", 0, "rt_gc_run"]) != nil &&
-        xaBeA64IrHasExactOpP(revTr, ["add-i", 19, 0, 5]) != nil &&
-        xaBeA64IrHasExactOpP(revGcBl, ["movz", 19, 7, 0]) != nil &&
-        xaBeA64IrHasExactOpP(revGcBl, ["movz", 20, 7, 0]) != nil &&
-        xaBeA64IrHasExactOpP(revGcTr, ["movz", 21, 7, 0]) != nil &&
-        xaBeA64IrHasExactOpP(revFpMv, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpSub, ["ldur-x", 0, 29, -16]) != nil &&
-        !(xaBeA64IrHasExactOpP(revXzr, ["mov-rr", 31, 1]) != nil) &&
-        xaBeA64IrHasExactOpP(revFpAlias, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpOff, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpLoop, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpEsc, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpCs, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpBr, ["ldur-x", 0, 29, -16]) != nil &&
-        xaBeA64IrHasExactOpP(revFpCatch, ["ldur-x", 0, 29, -16]) != nil &&
-        !(xaBeA64IrHasExactOpP(revFpAlloca, ["ldur-x", 0, 29, -16]) != nil) &&
-        xaBeA64IrHasExactOpP(revFpAlloca, ["ldur-x", 5, 29, -16]) != nil &&
-        !(xaBeA64IrHasExactOpP(revFpHeap, ["ldur-x", 0, 29, -16]) != nil))
+        !((xaBeA64IrHasOpP(revAl, "adr-ldr-x")) != nil) &&
+        (xaBeA64IrHasExactOpP(revAl, ["adr-lbl", 0, "rt_gc_run"])) != nil &&
+        (xaBeA64IrHasExactOpP(revTr, ["add-i", 19, 0, 5])) != nil &&
+        (xaBeA64IrHasExactOpP(revGcBl, ["movz", 19, 7, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(revGcBl, ["movz", 20, 7, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(revGcTr, ["movz", 21, 7, 0])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpMv, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpSub, ["ldur-x", 0, 29, -16])) != nil &&
+        !((xaBeA64IrHasExactOpP(revXzr, ["mov-rr", 31, 1])) != nil) &&
+        (xaBeA64IrHasExactOpP(revFpAlias, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpOff, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpLoop, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpEsc, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpCs, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpBr, ["ldur-x", 0, 29, -16])) != nil &&
+        (xaBeA64IrHasExactOpP(revFpCatch, ["ldur-x", 0, 29, -16])) != nil &&
+        !((xaBeA64IrHasExactOpP(revFpAlloca, ["ldur-x", 0, 29, -16])) != nil) &&
+        (xaBeA64IrHasExactOpP(revFpAlloca, ["ldur-x", 5, 29, -16])) != nil &&
+        !((xaBeA64IrHasExactOpP(revFpHeap, ["ldur-x", 0, 29, -16])) != nil))
     return revOk
 }
 
@@ -1330,15 +1330,15 @@ private func xaBeA64R3CodegenSelftestPeepholeRound3Cmp() -> Any? {
             ["ret"]
         ]
     )
-    let peep3Ok = (xaBeA64IrHasExactOpP(r3P, ["tbnz", 0, 63, 10]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["tbz", 1, 2, 10]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["ubfm", 2, 2, 10, 10]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["sbfm", 3, 3, 8, 47]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["cmp-r-lsl", 2, 1, 3]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["bcond", "gt", 10]) != nil &&
-        xaBeA64IrHasExactOpP(r3P, ["cmp-i", 8, 92]) != nil &&
-        !(xaBeA64IrHasExactOpP(r3P, ["mov-rr", 9, 0]) != nil) &&
-        xaBeA64IrHasExactOpP(r3P, ["movz", 11, 5, 0]) != nil &&
+    let peep3Ok = ((xaBeA64IrHasExactOpP(r3P, ["tbnz", 0, 63, 10])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["tbz", 1, 2, 10])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["ubfm", 2, 2, 10, 10])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["sbfm", 3, 3, 8, 47])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["cmp-r-lsl", 2, 1, 3])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["bcond", "gt", 10])) != nil &&
+        (xaBeA64IrHasExactOpP(r3P, ["cmp-i", 8, 92])) != nil &&
+        !((xaBeA64IrHasExactOpP(r3P, ["mov-rr", 9, 0])) != nil) &&
+        (xaBeA64IrHasExactOpP(r3P, ["movz", 11, 5, 0])) != nil &&
         xaBeA64IrCountOpLoop(r3P, "str-x", 0) == 2)
     let frUnc = [
         "a64-frame",
@@ -1412,14 +1412,14 @@ private func xaBeA64R3CodegenSelftestPeepholeRound3Cmp() -> Any? {
         ["ret"]
     ]
     let rcsCatch = xaBeA64RemapCalleeSaved(irCatchCs, frUnc, nil, nil, [:])
-    let rcsOk = (!(xaBeA64IrHasOpP(rcsLeaf, "stp-off") != nil) &&
-        !(xaBeA64IrHasOpP(rcsLeaf, "ldp-off") != nil) &&
-        !(xaBeA64IrHasOpP(rcsLeaf, "ldp-post") != nil) &&
+    let rcsOk = (!((xaBeA64IrHasOpP(rcsLeaf, "stp-off")) != nil) &&
+        !((xaBeA64IrHasOpP(rcsLeaf, "ldp-off")) != nil) &&
+        !((xaBeA64IrHasOpP(rcsLeaf, "ldp-post")) != nil) &&
         !(xaBeA64IrUsesNegFpP(rcsLeaf) != nil) &&
-        xaBeA64IrHasExactOpP(rcsLeaf, ["stp-pre", 29, 30, 31, -2]) != nil &&
-        (xaBeA64CheckIrOpts(rcsLeaf, nil, 0, nil)).0 != nil &&
-        xaBeA64IrHasOpP(rcsCatch, "stp-off") != nil &&
-        xaBeA64IrHasOpP(rcsCatch, "ldp-off") != nil)
+        (xaBeA64IrHasExactOpP(rcsLeaf, ["stp-pre", 29, 30, 31, -2])) != nil &&
+        ((xaBeA64CheckIrOpts(rcsLeaf, nil, 0, nil)).0) != nil &&
+        (xaBeA64IrHasOpP(rcsCatch, "stp-off")) != nil &&
+        (xaBeA64IrHasOpP(rcsCatch, "ldp-off")) != nil)
     let frCnt = [
         "a64-frame",
         true,
@@ -1688,10 +1688,10 @@ private func xaBeA64R3CodegenSelftestSwOk(_ frUnc: Any?, _ frCnt: Any?, _ swOut:
     let scmOkOut = xaBeA64PeepSinkColdMov(scmOkIr)
     let swOk = (xaBeA64IrIndexExact(swOut, ["tst-bm", 0, 0, 2], 0) < xaBeA64IrIndexExact(swOut, ["stp-pre", 29, 30, 31, -2], 0) &&
         xaBeA64IrIndexExact(swOut, ["cbz", 0, nth(2, nth(5, swOut))], 0) < xaBeA64IrIndexExact(swOut, ["stp-pre", 29, 30, 31, -2], 0) &&
-        (xaBeA64CheckIrOpts(swOut, true, 3, nil)).0 != nil &&
+        ((xaBeA64CheckIrOpts(swOut, true, 3, nil)).0) != nil &&
         xaBeA64IrIndexExact(swHaz, ["cbz", 2, 20], 0) > xaBeA64IrIndexExact(swHaz, ["stp-pre", 29, 30, 31, -2], 0) &&
         xaBeA64IrIndexExact(swX16a, ["movz", 16, 46080, 0], 0) < xaBeA64IrIndexExact(swX16a, ["movk", 16, 37282, 1], 0) &&
-        (xaBeA64CheckIrOpts(swX16a, nil, 0, nil)).0 != nil &&
+        ((xaBeA64CheckIrOpts(swX16a, nil, 0, nil)).0) != nil &&
         xaBeA64IrIndexExact(swX16b, ["mul", 3, 0, 16], 0) > xaBeA64IrIndexExact(swX16b, ["stp-pre", 29, 30, 31, -2], 0) &&
         xaBeA64IrIndexExact(swX16c, ["cbz", 0, 20], 0) > xaBeA64IrIndexExact(swX16c, ["stp-pre", 29, 30, 31, -2], 0) &&
         xaBeA64IrIndexExact(swX17a, ["csel", 0, 2, 17, "gt"], 0) > xaBeA64IrIndexExact(swX17a, ["stp-pre", 29, 30, 31, -2], 0) &&
@@ -1721,10 +1721,10 @@ private func xaBeA64R3CodegenSelftestFullAirLCompilation(_ frCnt: Any?) -> Any? 
     let r3Cr = xaBeA64CompileModOpts(r3Mod, r3Fmap, xaCmodNew(), nil, true)
     let irR3 = (xaAirErrP(r3Cr) != nil ? nil : nth(0, nth(0, r3Cr.1)))
     let isel3Ok = (!(xaAirErrP(r3Cr) != nil) &&
-        (xaBeA64IrHasOpP(irR3, "tbnz") != nil || xaBeA64IrHasOpP(irR3, "tbz") != nil) &&
-        xaBeA64IrHasExactOpP(irR3, ["ubfm", 2, 0, 10, 10]) != nil &&
-        xaBeA64IrHasOpP(irR3, "sbfm") != nil &&
-        xaBeA64IrHasOpP(irR3, "cmp-r-lsl") != nil &&
+        ((xaBeA64IrHasOpP(irR3, "tbnz")) != nil || (xaBeA64IrHasOpP(irR3, "tbz")) != nil) &&
+        (xaBeA64IrHasExactOpP(irR3, ["ubfm", 2, 0, 10, 10])) != nil &&
+        (xaBeA64IrHasOpP(irR3, "sbfm")) != nil &&
+        (xaBeA64IrHasOpP(irR3, "cmp-r-lsl")) != nil &&
         xaBeA64RtFixedArity1("rt_b_cons") == 2 &&
         xaBeA64RtFixedArity1("rt_b_self") == 0 &&
         xaBeA64RtFixedArity1("rt_jit_invoke_tramp") == 7 &&
@@ -1756,12 +1756,12 @@ private func xaBeA64R3CodegenSelftestFullAirLCompilation(_ frCnt: Any?) -> Any? 
             )
         )
     )
-    let mv3Ok = (!(xaBeA64IrHasOpP(mvDeadIr, "ldp-off") != nil) &&
-        !(xaBeA64IrHasExactOpP(mvDeadIr, ["ldr-x", 16, 28, 224]) != nil) &&
-        xaBeA64IrHasExactOpP(mvDeadIr, ["str-x", 31, 28, 224]) != nil &&
-        xaBeA64IrHasExactOpP(mvLiveIr, ["ldp-off", 17, 16, 28, 27]) != nil &&
-        xaBeA64IrHasExactOpP(mvLiveIr, ["ccmp-i", 17, 1, 4, "eq"]) != nil &&
-        !(xaBeA64IrHasOpP(mvLiveIr, "bcond") != nil))
+    let mv3Ok = (!((xaBeA64IrHasOpP(mvDeadIr, "ldp-off")) != nil) &&
+        !((xaBeA64IrHasExactOpP(mvDeadIr, ["ldr-x", 16, 28, 224])) != nil) &&
+        (xaBeA64IrHasExactOpP(mvDeadIr, ["str-x", 31, 28, 224])) != nil &&
+        (xaBeA64IrHasExactOpP(mvLiveIr, ["ldp-off", 17, 16, 28, 27])) != nil &&
+        (xaBeA64IrHasExactOpP(mvLiveIr, ["ccmp-i", 17, 1, 4, "eq"])) != nil &&
+        !((xaBeA64IrHasOpP(mvLiveIr, "bcond")) != nil))
     return [irR3, isel3Ok, mv3Ok]
 }
 
@@ -2074,7 +2074,7 @@ func xaBeA64PcmixRun(_ copies: Any?, _ fr: Any?) -> Any? {
     let ins = reverse((xaBeA64EmitParcopyMovs(movs, fr, [nil, nil, nil])).0)
     let `init` = xaBeA64PcmixInit(copies, [:], [:], fr)
     let fin = xaBeA64PcmixSim(ins, `init`.0, `init`.1)
-    return (fin != nil && xaBeA64PcmixCheck(copies, fin.0, fin.1, fr) != nil)
+    return (fin != nil && (xaBeA64PcmixCheck(copies, fin.0, fin.1, fr)) != nil)
 }
 
 /// Compile a standalone privileged AIR-L module with `main () -> (i64)` to a Linux AArch64 ELF64 executable
@@ -2796,9 +2796,9 @@ private func xaBeA64RtSvMatchesP(_ fns: Any?, _ fnLblMap: Any?, _ svM: Any?) -> 
         let blks = xaAirFnBlocks(fn)
         let nm = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap)
         let r = xaBeA64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
-        let ok = (r.0 != nil && xaBeA64SvDepsOkP(r.1, svM) != nil)
+        let ok = (r.0 != nil && (xaBeA64SvDepsOkP(r.1, svM)) != nil)
         return (ok != nil == (svM.index(forKey: nm) != nil) &&
-            xaBeA64RtSvMatchesP(fns.1, fnLblMap, svM) != nil)
+            (xaBeA64RtSvMatchesP(fns.1, fnLblMap, svM)) != nil)
     }
 }
 
@@ -2839,7 +2839,7 @@ private func xaBeA64FullRtChunk(_ task: Any?) -> Any? {
     let fns = xaAirRtLowerRoutines(nth(1, task), "aarch64", shared.0)
     let svM = shared.1
     let cm = xaBeA64CmodChunkInit(nth(2, task), task.0)
-    if xaBeA64RtSvMatchesP(fns, rtLbls, svM) != nil {
+    if (xaBeA64RtSvMatchesP(fns, rtLbls, svM)) != nil {
         return xaBeA64CompileFnsPackedLoopSv(
             fns,
             rtLbls,
@@ -2858,7 +2858,7 @@ private func xaBeA64FullRtChunk(_ task: Any?) -> Any? {
 
 /// A prediction mismatch discards every packed worker result before linking.
 private func xaBeA64FullRtLoweredP(_ chunks: Any?, _ i: Any?, _ n: Any?) -> Any? {
-    return (i >= n || (chunks[i] != nil && xaBeA64FullRtLoweredP(chunks, i + 1, n) != nil))
+    return (i >= n || (chunks[i] != nil && (xaBeA64FullRtLoweredP(chunks, i + 1, n)) != nil))
 }
 
 /// Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
@@ -2882,7 +2882,7 @@ func xaBeA64CompileFullRtPacked(_ rforms: Any?, _ sigs: Any?, _ fnLblMap: Any?, 
         let tasks = xaBeA64RrRtTasks(bmap, 0, nworkers, id0, idStep, cmod, fnLblMap, dataMap, nil, (sigs, svM), nil)
         let resVec = pmapVec(xaBeA64FullRtChunk, tasks)
         let newId = id0 + ((nworkers + 1) * idStep)
-        if xaBeA64FullRtLoweredP(resVec, 0, nworkers) != nil {
+        if (xaBeA64FullRtLoweredP(resVec, 0, nworkers)) != nil {
             return xaBeA64ParMergePackedRes(
                 resVec,
                 0,
@@ -3139,7 +3139,7 @@ func xaBeA64AstSvExprLoop(_ stk: Any?, _ fnSigs: Any?, _ fnLblMap: Any?, _ deps:
                         let an0 = symbolToString(args.0)
                         let aAli = xaBiAliasP(an0)
                         let an = (aAli != nil ? xaBiName(an0) : an0)
-                        return ((aAli != nil || !(xaSbHasP(an0, env) != nil)) &&
+                        return ((aAli != nil || !((xaSbHasP(an0, env)) != nil)) &&
                             (an == "+" ||
                                 an == "*" ||
                                 an == "list" ||
@@ -3159,9 +3159,9 @@ func xaBeA64AstSvExprLoop(_ stk: Any?, _ fnSigs: Any?, _ fnLblMap: Any?, _ deps:
                 } else {
                     return (nil, nil)
                 }
-            } else if xaSbHasP(hn, env) != nil {
+            } else if (xaSbHasP(hn, env)) != nil {
                 return (nil, nil)
-            } else if xaSbHasP(hn, fnSigs) != nil {
+            } else if (xaSbHasP(hn, fnSigs)) != nil {
                 return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, (xaBeA64FnLbl(hn, fnLblMap), deps))
             } else if xaBeA64AstSvBuiltinP(hn) != nil {
                 return xaBeA64AstSvExprLoop(rem, fnSigs, fnLblMap, deps)

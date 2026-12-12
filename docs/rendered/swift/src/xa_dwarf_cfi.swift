@@ -253,16 +253,16 @@ func xaDwcMemRbpP(_ s: Any?, _ j: Any?, _ rex: Any?) -> Any? {
 func xaDwcClsLea(_ s: Any?, _ j: Any?, _ len: Any?, _ m: Any?, _ rex: Any?) -> Any? {
     let dst = xaDwcMreg(m, rex)
     let w = !((rex & 8) == 0)
-    if (w != nil && dst == 4 && xaDwcMemRbpP(s, j, rex) != nil) {
+    if (w != nil && dst == 4 && (xaDwcMemRbpP(s, j, rex)) != nil) {
         return xaDwcPk(len, 16, xaDwcMemDisp(s, j))
-    } else if (w != nil && dst == 4 && xaDwcMemRspP(s, j, rex) != nil) {
+    } else if (w != nil && dst == 4 && (xaDwcMemRspP(s, j, rex)) != nil) {
         let d = xaDwcMemDisp(s, j)
         if d < 0 {
             return xaDwcPk(len, 3, 0 - d)
         } else {
             return xaDwcPk(len, 4, d)
         }
-    } else if (w != nil && dst == 5 && xaDwcMemRspP(s, j, rex) != nil) {
+    } else if (w != nil && dst == 5 && (xaDwcMemRspP(s, j, rex)) != nil) {
         return xaDwcPk(len, 17, xaDwcMemDisp(s, j))
     } else {
         return xaDwcClobber(len, xaDwcDestMask(dst, nil, rex))
@@ -617,7 +617,7 @@ func xaDwcDecVexBody(_ s: Any?, _ st: Any?, _ i: Any?, _ end: Any?, _ rex: Any?,
             if msz < 0 {
                 return 0
             } else {
-                let e = (j + msz) + ((xaDwcVexImmP(mp, op) != nil ? 1 : 0))
+                let e = (j + msz) + (((xaDwcVexImmP(mp, op)) != nil ? 1 : 0))
                 if e > end {
                     return 0
                 } else {
@@ -1410,7 +1410,7 @@ func xaDwcFnRows(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ seed: Any?, _ a64: Any
             return xaDwcCsMark(evs1, csr.1, nil)
         }
     }())
-    if (!(dec.0 != nil) || !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64) != nil)) {
+    if (!(dec.0 != nil) || !((xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64)) != nil)) {
         return nil
     } else {
         let pts = xaDwcDedup(xaDwcMergeAsc((0, xaDwcEvPoints(evs, fnlen, nil)), tgts, nil), -1, nil)
@@ -1444,7 +1444,7 @@ func xaDwcCsScan(_ evs: Any?, _ phase: Any?, _ sp: Any?, _ end: Any?, _ acc: Any
             return nil
         } else if !(adj != nil) {
             return xaDwcCsResult(acc)
-        } else if xaDwcCsTargetInP(tgts, ev.0) != nil {
+        } else if (xaDwcCsTargetInP(tgts, ev.0)) != nil {
             return nil
         } else if (phase == 1 && k == 5) {
             return xaDwcCsScan(evs.1, 2, sp, nend, nil, tgts)

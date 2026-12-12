@@ -119,7 +119,7 @@ fun xaO2SraRhsSpec(rhs: Any?, shad: Any?, rhsTenv: Any?, mset: Any?, ctxinfo: An
                 if (nlen >= 2L &&
                     nlen <= 7L &&
                     xaO2SraTagConstP(args.first) != null &&
-                    xaO2SraAllTypP(args.second, "f64", rhsTenv, mset, ctxinfo) != null) {
+                    (xaO2SraAllTypP(args.second, "f64", rhsTenv, mset, ctxinfo)) != null) {
                     return listOf("__xa_raw_f64_struct", 0L, nlen, args)
                 } else {
                     return null
@@ -130,7 +130,7 @@ fun xaO2SraRhsSpec(rhs: Any?, shad: Any?, rhsTenv: Any?, mset: Any?, ctxinfo: An
                 if (nlen >= 2L &&
                     nlen <= 7L &&
                     xaO2SraTagConstP(args.first) != null &&
-                    xaO2SraAllTypP(args.second, 1L, rhsTenv, mset, ctxinfo) != null) {
+                    (xaO2SraAllTypP(args.second, 1L, rhsTenv, mset, ctxinfo)) != null) {
                     return listOf("__xa_raw_i64_struct", 0L, nlen, args)
                 } else {
                     return null
@@ -357,15 +357,15 @@ fun xaO2SraCheckLoop(stk: Any?, vname: Any?, kind: Any?, minidx: Any?, nlen: Any
                                     (xaSbHasP(vname, imm)) == null &&
                                     hn == "if" &&
                                     (argc == 2L || argc == 3L) &&
-                                    xaO2IsVarP(args.first, vname) != null) -> {
+                                    (xaO2IsVarP(args.first, vname)) != null) -> {
                                     return xaO2SraCheckLoop(xaO2SraPushCheck(args.second, imm, op, inLam, rem), vname, kind, minidx, nlen)
                                 }
                                 (inLam == null &&
                                     (xaSbHasP(vname, imm)) == null &&
                                     (xaO2ShadowedP(hn, op)) == null &&
                                     pairp(args) &&
-                                    xaO2IsVarP(args.first, vname) != null &&
-                                    xaO2SraValidReadP(kind, minidx, nlen, nlen, hn, args, argc) != null) -> {
+                                    (xaO2IsVarP(args.first, vname)) != null &&
+                                    (xaO2SraValidReadP(kind, minidx, nlen, nlen, hn, args, argc)) != null) -> {
                                     return xaO2SraCheckLoop(rem, vname, kind, minidx, nlen)
                                 }
                                 else -> {
@@ -503,14 +503,14 @@ fun xaO2SraRwEval(expr: Any?, imm: Any?, op: Any?, kstk: Any?, vname: Any?, kind
                     ((xaSbHasP(vname, imm)) == null &&
                         (xaO2ShadowedP(hn, op)) == null &&
                         pairp(args) &&
-                        xaO2IsVarP(args.first, vname) != null &&
-                        xaO2SraValidReadP(kind, minidx, nlen, nlen, hn, args, argc) != null) -> {
+                        (xaO2IsVarP(args.first, vname)) != null &&
+                        (xaO2SraValidReadP(kind, minidx, nlen, nlen, hn, args, argc)) != null) -> {
                         return xaO2SraRwCont(xaO2SraReplVal(hn, args, kind, nlen, syms), kstk, vname, kind, minidx, nlen, syms)
                     }
                     ((xaSbHasP(vname, imm)) == null &&
                         hn == "if" &&
                         (argc == 2L || argc == 3L) &&
-                        xaO2IsVarP(args.first, vname) != null) -> {
+                        (xaO2IsVarP(args.first, vname)) != null) -> {
                         return xaO2SraRwList(
                             args.second,
                             imm,
@@ -921,7 +921,7 @@ fun xaO2SimplifyLetLoop(bnds: Any?, allb: Any?, idx: Any?, body: Any?, mset: Any
         val b = bnds.first
         val vname = xaMacBndVar(b).toString()
         val rhs = nth(1L, b)
-        val keep = (pairp(b.first) || xaO2LetOtherBindsP(allb, idx, 0L, vname) != null)
+        val keep = (pairp(b.first) || (xaO2LetOtherBindsP(allb, idx, 0L, vname)) != null)
         val sra = if (keep != null) null else xaO2TrySra(vname, rhs, body, allb, kept, mset, globs, shad, bshad, otenv, ctxinfo)
         if (sra != null) {
             return xaO2SimplifyLetLoop(
@@ -939,13 +939,13 @@ fun xaO2SimplifyLetLoop(bnds: Any?, allb: Any?, idx: Any?, body: Any?, mset: Any
                 xaAppendFast(sra.first, kept)
             )
         } else {
-            val sl = if (keep == null && xaO2AllTrapfreePureRhssP(bnds.second, shad) != null) xaO2SliceCallP(rhs) else null
+            val sl = if (keep == null && (xaO2AllTrapfreePureRhssP(bnds.second, shad)) != null) xaO2SliceCallP(rhs) else null
             val rw = run {
                 if (sl == null ||
-                    xaO2LetOtherBindsP(allb, idx, 0L, vname) != null ||
-                    xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(0L, sl))) != null ||
-                    xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(1L, sl))) != null ||
-                    xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(2L, sl))) != null) {
+                    (xaO2LetOtherBindsP(allb, idx, 0L, vname)) != null ||
+                    (xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(0L, sl)))) != null ||
+                    (xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(1L, sl)))) != null ||
+                    (xaO2LetOtherBindsP(allb, idx, 0L, xaO2ImmName(nth(2L, sl)))) != null) {
                     null
                 } else {
                     xaO2TrySinkSlice(vname, rhs, body, mset, globs, shad, bshad)
@@ -967,7 +967,7 @@ fun xaO2SimplifyLetLoop(bnds: Any?, allb: Any?, idx: Any?, body: Any?, mset: Any
                     kept
                 )
             } else {
-                val cp = if (keep != null || xaO2UniqSymP(rhs, ctxinfo) != null) null else xaO2TryCopyPropLet(vname, rhs, allb, idx, body, mset, globs, xaSbHasP("t", shad), shad)
+                val cp = if (keep != null || (xaO2UniqSymP(rhs, ctxinfo)) != null) null else xaO2TryCopyPropLet(vname, rhs, allb, idx, body, mset, globs, xaSbHasP("t", shad), shad)
                 if (cp != null) {
                     return xaO2SimplifyLetLoop(
                         bnds.second,
@@ -1004,7 +1004,7 @@ fun xaO2SimplifyLetLoop(bnds: Any?, allb: Any?, idx: Any?, body: Any?, mset: Any
                         }
                         (keep == null &&
                             (xaSbHasP(vname, mset)) == null &&
-                            xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo) != null &&
+                            (xaO2TfPureInP(rhs, shad, otenv, osf, mset, ctxinfo)) != null &&
                             (xaExprsUseVarP(body, vname)) == null) -> {
                             return xaO2SimplifyLetLoop(
                                 bnds.second,
@@ -1077,7 +1077,7 @@ fun xaO2SimplifyLetstarLoop(rbnds: Any?, renvs: Any?, curbody: Any?, kept: Any?,
             if (rw != null) {
                 return xaO2SimplifyLetstarLoop(rbnds.second, renvs.second, rw, null, mset, globs, ctxinfo)
             } else {
-                val cp = if (pairp(b.first) || xaO2UniqSymP(rhs, ctxinfo) != null) null else xaO2TryCopyPropLetstar(vname, rhs, scope, mset, globs, xaSbHasP("t", shad), shad)
+                val cp = if (pairp(b.first) || (xaO2UniqSymP(rhs, ctxinfo)) != null) null else xaO2TryCopyPropLetstar(vname, rhs, scope, mset, globs, xaSbHasP("t", shad), shad)
                 if (cp != null) {
                     return xaO2SimplifyLetstarLoop(rbnds.second, renvs.second, cp.second, null, mset, globs, ctxinfo)
                 } else {
@@ -1100,7 +1100,7 @@ fun xaO2SimplifyLetstarLoop(rbnds: Any?, renvs: Any?, curbody: Any?, kept: Any?,
                         }
                         (pairp(b.first) == null &&
                             (xaSbHasP(vname, mset)) == null &&
-                            xaO2TfPureInP(rhs, shad, rhsTenv, rhsSfenv, mset, ctxinfo) != null &&
+                            (xaO2TfPureInP(rhs, shad, rhsTenv, rhsSfenv, mset, ctxinfo)) != null &&
                             (xaExprsUseVarP(scope, vname)) == null) -> {
                             return xaO2SimplifyLetstarLoop(rbnds.second, renvs.second, curbody, kept, mset, globs, ctxinfo)
                         }
@@ -1424,7 +1424,7 @@ fun xaO2RwCont(`val`: Any?, kstk: Any?, mset: Any?, globs: Any?, ctxinfo: Any?):
                     if (isstar != null) {
                         xaAvlPut(
                             bnm,
-                            if (inm == null && xaO2RwStrictFixnumP(`val`, csf, cshad, ctenv, mset, ctxinfo) != null) true else null,
+                            if (inm == null && (xaO2RwStrictFixnumP(`val`, csf, cshad, ctenv, mset, ctxinfo)) != null) true else null,
                             csf
                         )
                     } else {
@@ -1661,7 +1661,7 @@ fun xaO2VarCall1P(e: Any?, fnm: Any?, pname: Any?): Any? {
         e.first.toString() == fnm &&
         pairp(e.second) &&
         e.second.second == null &&
-        xaO2IsVarP(nth(1L, e), pname) != null)
+        (xaO2IsVarP(nth(1L, e), pname)) != null)
 }
 
 // Recognizes `(vec-ref pname 0)` reading the discriminant tag slot inside generated predicate/accessor bodies.
@@ -1670,7 +1670,7 @@ fun xaO2VecRef0P(e: Any?, pname: Any?): Any? {
         symbolp(e.first) &&
         e.first.toString() == "vec-ref" &&
         xaListLen(e.second) == 2L &&
-        xaO2IsVarP(nth(1L, e), pname) != null &&
+        (xaO2IsVarP(nth(1L, e), pname)) != null &&
         nth(2L, e) == 0L)
 }
 
@@ -1712,7 +1712,7 @@ fun xaO2CtorArgsOkP(args: Any?, ptypes: Any?, tenv: Any?, mset: Any?, curfn: Any
     } else {
         val pt = if (ptypes == null) 0L else ptypes.first
         val rpt = if (ptypes == null) null else ptypes.second
-        if (xaO2CtorArgMatchP(args.first, pt, tenv, mset, curfn, ftypes, stypes, funs) != null) {
+        if ((xaO2CtorArgMatchP(args.first, pt, tenv, mset, curfn, ftypes, stypes, funs)) != null) {
             return xaO2CtorArgsOkP(args.second, rpt, tenv, mset, curfn, ftypes, stypes, funs)
         } else {
             return null
@@ -1726,7 +1726,7 @@ fun xaO2CtorAllSymsUnshadP(names: Any?, shad: Any?): Any? {
         names == null -> {
             return true
         }
-        xaO2ShadowedP(names.first, shad) != null -> {
+        (xaO2ShadowedP(names.first, shad)) != null -> {
             return null
         }
         else -> {
@@ -1741,7 +1741,7 @@ fun xaO2CtorSymsUnshadTenvP(names: Any?, shad: Any?, tenv: Any?): Any? {
         names == null -> {
             return true
         }
-        (xaO2ShadowedP(names.first, shad) != null || (xaSbHasP(names.first, tenv)) != null) -> {
+        ((xaO2ShadowedP(names.first, shad)) != null || (xaSbHasP(names.first, tenv)) != null) -> {
             return null
         }
         else -> {
@@ -1769,9 +1769,9 @@ fun xaO2CtorNoParamCollideP(names: Any?, params: Any?): Any? {
 fun xaO2CtorBodyHygienicP(b0: Any?, params: Any?, ops: Any?, shad: Any?, tenv: Any?): Any? {
     val bnd = xaSymSetAddList(params, null)
     val frees = (xaFreeVarsLoop(listOf(Pair(b0, bnd)), shad, null, null)).second
-    return (xaO2CtorNoParamCollideP(ops, params) != null &&
-        xaO2CtorSymsUnshadTenvP(ops, shad, tenv) != null &&
-        xaO2CtorSymsUnshadTenvP(frees, shad, tenv) != null)
+    return ((xaO2CtorNoParamCollideP(ops, params)) != null &&
+        (xaO2CtorSymsUnshadTenvP(ops, shad, tenv)) != null &&
+        (xaO2CtorSymsUnshadTenvP(frees, shad, tenv)) != null)
 }
 
 // Recognizes the `(and (fx= (vec-len x) k) (eq (vec-ref x 0) tag))` shape generated for struct/ADT predicates.
@@ -1781,23 +1781,23 @@ fun xaO2PredTailMatchP(e: Any?, pname: Any?, numonly: Any?): Any? {
     } else {
         val ea = e.second
         return (xaListLen(ea) == 2L &&
-            run {
+            (run {
                 val c1 = nth(0L, ea)
                 val c2 = nth(1L, ea)
                 (pairp(c1) &&
                     symbolp(c1.first) &&
                     c1.first.toString() == "fx=" &&
                     xaListLen(c1.second) == 2L &&
-                    xaO2VarCall1P(nth(1L, c1), "vec-len", pname) != null &&
+                    (xaO2VarCall1P(nth(1L, c1), "vec-len", pname)) != null &&
                     numberp(nth(2L, c1)) &&
                     nth(2L, c1) >= 1L &&
                     pairp(c2) &&
                     symbolp(c2.first) &&
                     c2.first.toString() == "eq" &&
                     xaListLen(c2.second) == 2L &&
-                    xaO2VecRef0P(nth(1L, c2), pname) != null &&
-                    if (numonly != null) numberp(nth(2L, c2)) else xaO2QuotedSymP(nth(2L, c2)) != null)
-            } != null)
+                    (xaO2VecRef0P(nth(1L, c2), pname)) != null &&
+                    (if (numonly != null) numberp(nth(2L, c2)) else xaO2QuotedSymP(nth(2L, c2))) != null)
+            }) != null)
     }
 }
 
@@ -1819,13 +1819,13 @@ fun xaO2AdtAccBodyP(b0: Any?, pname: Any?, shad: Any?): Any? {
                 symbolp(tst.first) &&
                 tst.first.toString() == "and" &&
                 xaListLen(tst.second) == 2L &&
-                xaO2VarCall1P(nth(1L, tst), "vecp", pname) != null &&
-                xaO2PredTailMatchP(nth(2L, tst), pname, true) != null &&
+                (xaO2VarCall1P(nth(1L, tst), "vecp", pname)) != null &&
+                (xaO2PredTailMatchP(nth(2L, tst), pname, true)) != null &&
                 pairp(thn) &&
                 symbolp(thn.first) &&
                 thn.first.toString() == "vec-ref" &&
                 xaListLen(thn.second) == 2L &&
-                xaO2IsVarP(nth(1L, thn), pname) != null &&
+                (xaO2IsVarP(nth(1L, thn), pname)) != null &&
                 numberp(nth(2L, thn)) &&
                 nth(2L, thn) >= 1L &&
                 (eh == "__xa_b_error" || (eh == "error" && (xaO2ShadowedP("error", shad)) == null)) &&
@@ -1846,49 +1846,49 @@ fun xaO2PredBodyP(b0: Any?, pname: Any?, shad: Any?): Any? {
         when {
             (hn == "__xa_raw_f64_struct_p" || hn == "__xa_raw_i64_struct_p") -> {
                 return (xaListLen(b0.second) == 3L &&
-                    xaO2IsVarP(nth(1L, b0), pname) != null &&
+                    (xaO2IsVarP(nth(1L, b0), pname)) != null &&
                     numberp(nth(2L, b0)) &&
                     nth(2L, b0) >= 1L &&
-                    xaO2QuotedSymP(nth(3L, b0)) != null)
+                    (xaO2QuotedSymP(nth(3L, b0))) != null)
             }
             (xaO2CtorAllSymsUnshadP(listOf("and", "if", "vecp", "fx=", "vec-len", "eq", "vec-ref"), shad)) == null -> {
                 return null
             }
             hn == "and" -> {
                 return (xaListLen(b0.second) == 2L &&
-                    (xaO2VarCall1P(nth(1L, b0), "__xa_plain_vec_p", pname) != null ||
-                        xaO2VarCall1P(nth(1L, b0), "vecp", pname) != null) &&
-                    xaO2PredTailMatchP(nth(2L, b0), pname, null) != null)
+                    ((xaO2VarCall1P(nth(1L, b0), "__xa_plain_vec_p", pname)) != null ||
+                        (xaO2VarCall1P(nth(1L, b0), "vecp", pname)) != null) &&
+                    (xaO2PredTailMatchP(nth(2L, b0), pname, null)) != null)
             }
             hn == "if" -> {
                 return (xaListLen(b0.second) == 3L &&
-                    xaO2VarCall1P(nth(1L, b0), "vecp", pname) != null &&
+                    (xaO2VarCall1P(nth(1L, b0), "vecp", pname)) != null &&
                     (nth(3L, b0)) == null &&
-                    run {
+                    (run {
                         val sub = nth(2L, b0)
                         (pairp(sub) &&
                             symbolp(sub.first) &&
                             sub.first.toString() == "if" &&
                             xaListLen(sub.second) == 3L &&
                             (nth(3L, sub)) == null &&
-                            run {
+                            (run {
                                 val c1 = nth(1L, sub)
                                 val c2 = nth(2L, sub)
                                 (pairp(c1) &&
                                     symbolp(c1.first) &&
                                     c1.first.toString() == "fx=" &&
                                     xaListLen(c1.second) == 2L &&
-                                    xaO2VarCall1P(nth(1L, c1), "vec-len", pname) != null &&
+                                    (xaO2VarCall1P(nth(1L, c1), "vec-len", pname)) != null &&
                                     numberp(nth(2L, c1)) &&
                                     nth(2L, c1) >= 1L &&
                                     pairp(c2) &&
                                     symbolp(c2.first) &&
                                     c2.first.toString() == "eq" &&
                                     xaListLen(c2.second) == 2L &&
-                                    xaO2VecRef0P(nth(1L, c2), pname) != null &&
+                                    (xaO2VecRef0P(nth(1L, c2), pname)) != null &&
                                     numberp(nth(2L, c2)))
-                            } != null)
-                    } != null)
+                            }) != null)
+                    }) != null)
             }
             else -> {
                 return null
@@ -1964,7 +1964,7 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
         hn == curfn ||
         (xaO2ShadowedP(hn, shad)) != null ||
         xaBuiltinInfo(hn) != null ||
-        xaTraceMatchesP(tfn, hn) != null) {
+        (xaTraceMatchesP(tfn, hn)) != null) {
         return null
     } else {
         val frec = xaSbGetVal(hn, funs)
@@ -1990,29 +1990,29 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                     when {
                         ((bh == "vec" ||
                                 bh == "__xa_raw_f64_struct" ||
-                                (bh == "__xa_raw_i64_struct" && xaTypStypesHasRi64CtorP(hn, body, stypes) != null)) &&
+                                (bh == "__xa_raw_i64_struct" && (xaTypStypesHasRi64CtorP(hn, body, stypes)) != null)) &&
                             fthit != null &&
                             xaListLen(ptypes) == arity &&
-                            xaO2CtorDirectElemsP(b0.second, params, 0L) != null &&
-                            xaO2CtorBodyHygienicP(b0, params, listOf(bh), shad, tenv) != null &&
-                            xaO2CtorArgsOkP(args, ptypes, tenv, mset, curfn, ftypes, stypes, funs) != null &&
-                            xaO2CtorRetOkP(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs) != null) -> {
+                            (xaO2CtorDirectElemsP(b0.second, params, 0L)) != null &&
+                            (xaO2CtorBodyHygienicP(b0, params, listOf(bh), shad, tenv)) != null &&
+                            (xaO2CtorArgsOkP(args, ptypes, tenv, mset, curfn, ftypes, stypes, funs)) != null &&
+                            (xaO2CtorRetOkP(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs)) != null) -> {
                             return Pair("expanded", xaO2CtorSubstEval(b0, params, args, null))
                         }
                         (arity == 1L &&
                             fthit != null &&
                             xaListLen(ptypes) == 1L &&
-                            xaO2CtorLocalImmutSymP(args.first, tenv, mset) != null &&
-                            xaO2AdtAccBodyP(b0, params.first.toString(), shad) != null &&
-                            xaO2CtorBodyHygienicP(
+                            (xaO2CtorLocalImmutSymP(args.first, tenv, mset)) != null &&
+                            (xaO2AdtAccBodyP(b0, params.first.toString(), shad)) != null &&
+                            (xaO2CtorBodyHygienicP(
                                 b0,
                                 params,
                                 if (((nth(3L, b0)).first).toString() == "__xa_b_error") listOf("if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref") else listOf("if", "and", "vecp", "fx=", "vec-len", "eq", "vec-ref", "error"),
                                 shad,
                                 tenv
-                            ) != null &&
-                            xaO2CtorArgMatchP(args.first, ptypes.first, tenv, mset, curfn, ftypes, stypes, funs) != null &&
-                            xaO2CtorFieldProvenP(
+                            )) != null &&
+                            (xaO2CtorArgMatchP(args.first, ptypes.first, tenv, mset, curfn, ftypes, stypes, funs)) != null &&
+                            (xaO2CtorFieldProvenP(
                                 args.first,
                                 nth(2L, nth(2L, b0)),
                                 rtype,
@@ -2024,7 +2024,7 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                                 ftypes,
                                 stypes,
                                 funs
-                            ) != null) -> {
+                            )) != null) -> {
                             return Pair("expanded", xaO2CtorSubstEval(b0, params, args, null))
                         }
                         (arity == 1L &&
@@ -2032,14 +2032,14 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                             xaListLen(ptypes) == 1L &&
                             xaListLen(b0.second) == 2L &&
                             (bh == "vec-ref" || bh == "__xa_raw_f64_ref" || bh == "__xa_raw_i64_ref") &&
-                            xaO2IsVarP(nth(1L, b0), params.first.toString()) != null &&
+                            (xaO2IsVarP(nth(1L, b0), params.first.toString())) != null &&
                             numberp(nth(2L, b0)) &&
                             nth(2L, b0) >= 1L &&
-                            xaO2CtorBodyHygienicP(b0, params, listOf(bh), shad, tenv) != null &&
-                            xaO2CtorArgMatchP(args.first, ptypes.first, tenv, mset, curfn, ftypes, stypes, funs) != null &&
-                            (xaO2CtorRetOkP(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs) != null ||
+                            (xaO2CtorBodyHygienicP(b0, params, listOf(bh), shad, tenv)) != null &&
+                            (xaO2CtorArgMatchP(args.first, ptypes.first, tenv, mset, curfn, ftypes, stypes, funs)) != null &&
+                            ((xaO2CtorRetOkP(hn, bh, b0, params, ptypes, rtype, ftypes, stypes, funs)) != null ||
                                 (bh == "vec-ref" &&
-                                    xaO2CtorFieldProvenP(
+                                    (xaO2CtorFieldProvenP(
                                         args.first,
                                         nth(2L, b0),
                                         rtype,
@@ -2051,14 +2051,14 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                                         ftypes,
                                         stypes,
                                         funs
-                                    ) != null))) -> {
+                                    )) != null))) -> {
                             return Pair("expanded", listOf(b0.first, args.first, nth(2L, b0)))
                         }
                         (arity == 1L &&
                             (fthit == null || xaListLen(ptypes) == 1L) &&
-                            xaO2CtorLocalImmutSymP(args.first, tenv, mset) != null &&
-                            xaO2PredBodyP(b0, params.first.toString(), shad) != null &&
-                            xaO2CtorBodyHygienicP(
+                            (xaO2CtorLocalImmutSymP(args.first, tenv, mset)) != null &&
+                            (xaO2PredBodyP(b0, params.first.toString(), shad)) != null &&
+                            (xaO2CtorBodyHygienicP(
                                 b0,
                                 params,
                                 listOf(
@@ -2067,8 +2067,8 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                                 ),
                                 shad,
                                 tenv
-                            ) != null &&
-                            xaO2CtorArgMatchP(
+                            )) != null &&
+                            (xaO2CtorArgMatchP(
                                 args.first,
                                 if (ptypes == null) 0L else ptypes.first,
                                 tenv,
@@ -2077,7 +2077,7 @@ fun xaO2TryExpandCtorCall(hn: Any?, args: Any?, shad: Any?, ctxinfo: Any?, tenv:
                                 ftypes,
                                 stypes,
                                 funs
-                            ) != null) -> {
+                            )) != null) -> {
                             return Pair("expanded", xaO2CtorSubstEval(b0, params, args, null))
                         }
                         else -> {
@@ -2095,7 +2095,7 @@ fun xaO2RwFixptPseed(body: Any?, pseed: Any?, funs: Any?, mset: Any?, globs: Any
     val nshad = xaO2BshadLoop(body, pseed)
     val nbody = xaO2RwList(body, nshad, tenv0, sfenv0, null, null, mset, globs, ctxinfo)
     when {
-        xaAstEqualP(nbody, body) != null -> {
+        (xaAstEqualP(nbody, body)) != null -> {
             return Pair(nbody, chg)
         }
         iter >= 4L -> {
@@ -2169,7 +2169,7 @@ fun xaO2IsCdrOfP(expr: Any?, vname: Any?): Any? {
         symbolp(expr.first) &&
         expr.first.toString() == "cdr" &&
         xaListLen(expr.second) == 1L &&
-        xaO2IsVarP(nth(1L, expr), vname) != null)
+        (xaO2IsVarP(nth(1L, expr), vname)) != null)
 }
 
 // Initializes `kenv` (`f64` vs `gpr` register class) and `tenv` from a function's formal parameters.
@@ -2191,7 +2191,7 @@ fun xaO2F64abiBindParams(params: Any?, ptypes: Any?, kenv: Any?, tenv: Any?): An
 
 // Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
 fun xaO2F64abiStRawF64Nf(st: Any?, stypes: Any?): Any? {
-    if (xaTypStypesGenericP(st, stypes) != null) {
+    if ((xaTypStypesGenericP(st, stypes)) != null) {
         return 0L
     } else {
         val rec = xaTypStypesRec(st, stypes)
@@ -2357,7 +2357,7 @@ fun xaO2F64abiAllF64Loop(stk: Any?, kenv: Any?, tenv: Any?, ftypes: Any?, stypes
                         when {
                             frec != null -> {
                                 if (argc == nth(1L, frec) &&
-                                    (xaSbHasP(hn, curset) != null || (xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes)) != null)) {
+                                    ((xaSbHasP(hn, curset)) != null || (xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes)) != null)) {
                                     return xaO2F64abiAllF64Loop(rem, kenv, tenv, ftypes, stypes, funs, fn, curset)
                                 } else {
                                     return null
@@ -2414,7 +2414,7 @@ fun xaO2F64abiNonrawVecP(at: Any?, stypes: Any?, hasraw: Any?): Any? {
             return hasraw == null
         }
         (stringp(at) && xaTypIsStructP(at) != null) -> {
-            if (xaTypStypesGenericP(at, stypes) != null) {
+            if ((xaTypStypesGenericP(at, stypes)) != null) {
                 return true
             } else {
                 val rec = xaTypStypesRec(at, stypes)
@@ -2457,22 +2457,22 @@ fun xaO2F64abiGprBiP(hn: Any?, args: Any?, argc: Any?, kenv: Any?, tenv: Any?, f
         }
         argc == 2L -> {
             return (xaWordPure2P(hn) != null ||
-                xaStrIn(
+                (xaStrIn(
                     hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl",
                     "fxshr", "fx<", "fx>", "fx<=", "fx>=", "fx=", "eq", "u8-vec-ref",
                     "i32-vec-ref", "char-code-at", "byte"
-                ) != null ||
+                )) != null ||
                 (hn == "vec-ref" &&
-                    run {
+                    (run {
                         val at = xaO2F64abiExprTyp(args.first, tenv, ftypes, stypes, funs, fn)
                         xaO2F64abiNonrawVecP(at, stypes, hasraw)
-                    } != null) ||
+                    }) != null) ||
                 (hn == "at" &&
-                    run {
+                    (run {
                         val at = xaO2F64abiExprTyp(args.first, tenv, ftypes, stypes, funs, fn)
-                        (xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair") != null ||
-                            xaO2F64abiNonrawVecP(at, stypes, hasraw) != null)
-                    } != null))
+                        ((xaStrIn(at, "u8-vec", "i32-vec", "str", "slice", "list", "pair")) != null ||
+                            (xaO2F64abiNonrawVecP(at, stypes, hasraw)) != null)
+                    }) != null))
         }
         else -> {
             return (argc == 3L && hn == "u8-vec-find")
@@ -2664,7 +2664,7 @@ fun xaO2F64abiPushCallArgs(args: Any?, ptypes: Any?, kenv: Any?, tenv: Any?, stk
                     fn
                 )
             }
-            xaO2F64abiGprArgOkP(args.first, pt, kenv, tenv, ftypes, stypes, funs, fn) != null -> {
+            (xaO2F64abiGprArgOkP(args.first, pt, kenv, tenv, ftypes, stypes, funs, fn)) != null -> {
                 return xaO2F64abiPushCallArgs(
                     args.second,
                     rpt,
@@ -2694,10 +2694,10 @@ fun xaO2F64abiStepCallF64(hn: Any?, args: Any?, argc: Any?, rem: Any?, kenv: Any
         }
         (argc == 1L && hn == "f64") -> {
             when {
-                xaO2F64abiIsF64ExprP(args.first, kenv, tenv, ftypes, stypes, funs, fn, curset) != null -> {
+                (xaO2F64abiIsF64ExprP(args.first, kenv, tenv, ftypes, stypes, funs, fn, curset)) != null -> {
                     return Pair("ok", Pair(listOf(args.first, "f64", null, kenv, tenv), rem))
                 }
-                xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn) != null -> {
+                (xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn)) != null -> {
                     return Pair("ok", Pair(listOf(args.first, "gpr", null, kenv, tenv), rem))
                 }
                 else -> {
@@ -2732,13 +2732,13 @@ fun xaO2F64abiStepCallF64(hn: Any?, args: Any?, argc: Any?, rem: Any?, kenv: Any
             (hn == "f64-vec-ref" ||
                 (hn == "at" && xaO2F64abiExprTyp(args.first, tenv, ftypes, stypes, funs, fn) == "f64-vec")) &&
             xaO2F64abiExprTyp(args.first, tenv, ftypes, stypes, funs, fn) == "f64-vec" &&
-            xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn) != null) -> {
+            (xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn)) != null) -> {
             return Pair("ok", Pair(listOf(args.first, "gpr", null, kenv, tenv), Pair(listOf(nth(1L, args), "gpr", null, kenv, tenv), rem)))
         }
         (argc == 2L &&
             xaWordF64loadP(hn) != null &&
             xaO2F64abiExprTyp(args.first, tenv, ftypes, stypes, funs, fn) == "str" &&
-            xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn) != null) -> {
+            (xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn)) != null) -> {
             return Pair("ok", Pair(listOf(args.first, "gpr", null, kenv, tenv), Pair(listOf(nth(1L, args), "gpr", null, kenv, tenv), rem)))
         }
         else -> {
@@ -2757,12 +2757,12 @@ fun xaO2F64abiStepCallGpr(hn: Any?, args: Any?, argc: Any?, rem: Any?, kenv: Any
         }
         (argc == 2L && (hn == "<" || hn == ">" || hn == "=")) -> {
             when {
-                (xaO2F64abiIsF64ExprP(args.first, kenv, tenv, ftypes, stypes, funs, fn, curset) != null &&
-                    xaO2F64abiIsF64ExprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn, curset) != null) -> {
+                ((xaO2F64abiIsF64ExprP(args.first, kenv, tenv, ftypes, stypes, funs, fn, curset)) != null &&
+                    (xaO2F64abiIsF64ExprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn, curset)) != null) -> {
                     return Pair("ok", Pair(listOf(args.first, "f64", null, kenv, tenv), Pair(listOf(nth(1L, args), "f64", null, kenv, tenv), rem)))
                 }
-                (xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn) != null &&
-                    xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn) != null) -> {
+                ((xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn)) != null &&
+                    (xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn)) != null) -> {
                     return Pair("ok", Pair(listOf(args.first, "gpr", null, kenv, tenv), Pair(listOf(nth(1L, args), "gpr", null, kenv, tenv), rem)))
                 }
                 else -> {
@@ -2771,14 +2771,14 @@ fun xaO2F64abiStepCallGpr(hn: Any?, args: Any?, argc: Any?, rem: Any?, kenv: Any
             }
         }
         (argc == 2L && (hn == "<=" || hn == ">=")) -> {
-            if (xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn) != null &&
-                xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn) != null) {
+            if ((xaO2F64abiFixexprP(args.first, kenv, tenv, ftypes, stypes, funs, fn)) != null &&
+                (xaO2F64abiFixexprP(nth(1L, args), kenv, tenv, ftypes, stypes, funs, fn)) != null) {
                 return Pair("ok", Pair(listOf(args.first, "gpr", null, kenv, tenv), Pair(listOf(nth(1L, args), "gpr", null, kenv, tenv), rem)))
             } else {
                 return null
             }
         }
-        xaO2F64abiGprBiP(hn, args, argc, kenv, tenv, ftypes, stypes, funs, fn, hasraw) != null -> {
+        (xaO2F64abiGprBiP(hn, args, argc, kenv, tenv, ftypes, stypes, funs, fn, hasraw)) != null -> {
             return Pair("ok", xaO2F64abiPushAll(args, "gpr", null, kenv, tenv, rem))
         }
         else -> {
@@ -2977,7 +2977,7 @@ fun xaO2F64abiBodyLoop(stk: Any?, fn: Any?, arity: Any?, ftypes: Any?, stypes: A
                                     !(argc == nth(1L, cfrec)) -> {
                                         return null
                                     }
-                                    (xaSbHasP(hn, curset) != null && (dem == "f64" || dem == "stmt")) -> {
+                                    ((xaSbHasP(hn, curset)) != null && (dem == "f64" || dem == "stmt")) -> {
                                         val cfhit = xaSbGetVal(hn, ftypes)
                                         val cpt = if (cfhit == null) null else cfhit.first
                                         val pr = xaO2F64abiPushCallArgs(args, cpt, kenv, tenv, rem, ftypes, stypes, funs, fn)
@@ -2991,7 +2991,7 @@ fun xaO2F64abiBodyLoop(stk: Any?, fn: Any?, arity: Any?, ftypes: Any?, stypes: A
                                         val rai = xaO2F64abiRawAccFnInfo(hn, funs, ftypes, stypes)
                                         if (dem == "f64" &&
                                             rai != null &&
-                                            xaO2F64abiGprArgOkP(args.first, rai.first, kenv, tenv, ftypes, stypes, funs, fn) != null) {
+                                            (xaO2F64abiGprArgOkP(args.first, rai.first, kenv, tenv, ftypes, stypes, funs, fn)) != null) {
                                             return xaO2F64abiBodyLoop(
                                                 Pair(listOf(args.first, "gpr", null, kenv, tenv), rem),
                                                 fn,
@@ -3103,7 +3103,7 @@ fun xaO2F64abiFixptStep(todo: Any?, ftypes: Any?, stypes: Any?, funs: Any?, curs
         }
     } else {
         val fn = todo.first
-        if (xaO2F64abiFnOkP(fn, ftypes, stypes, funs, curset, hasraw) != null) {
+        if ((xaO2F64abiFnOkP(fn, ftypes, stypes, funs, curset, hasraw)) != null) {
             return xaO2F64abiFixptStep(
                 todo.second,
                 ftypes,
@@ -3137,14 +3137,14 @@ fun xaO2AttachF64abi(mod: Any?): Any? {
         !(xaCmodXcmobjpfx(mod).size == 0L) ||
         xaCmodXcmprof(mod) != null ||
         xaCmodSandboxP(mod) != null ||
-        run {
+        (run {
             val tfn = xaCmodTraceFn(mod)
             if (tfn == null) {
                 null
             } else {
                 tfn.size > 0L
             }
-        } != null ||
+        }) != null ||
         xaCmodContractsP(mod) != null ||
         xaCmodRetguard(mod) != null) {
         return mod
@@ -3210,7 +3210,7 @@ fun xaO2MvPushCond(cls: Any?, curfn: Any?, depth: Any?, shad: Any?, stk: Any?): 
         } else {
             val nstk = Pair(listOf(xaO2MvLastExpr(cl.second), curfn, depth, shad), stk)
             if (cls.second == null) {
-                if (xaCondIsDefaultP(cl.first, xaAvlGet("t", shad)) != null) {
+                if ((xaCondIsDefaultP(cl.first, xaAvlGet("t", shad))) != null) {
                     return Pair(true, nstk)
                 } else {
                     return null
@@ -3259,9 +3259,9 @@ fun xaO2SingleRetCallTarget(hn: Any?, checkArity: Any?, argc: Any?, stk: Any?, s
     val declared = xaSbGetVal(hn, nth(2L, tables))
     when {
         frec == null -> {
-            return (!(xaSbHasP(stringDowncase(hn), nth(1L, tables)) != null) &&
+            return (!((xaSbHasP(stringDowncase(hn), nth(1L, tables))) != null) &&
                 xaBuiltinInfo(xaBiName(hn)) != null &&
-                xaO2SingleRetLoop(stk, seen, tables) != null)
+                (xaO2SingleRetLoop(stk, seen, tables)) != null)
         }
         declared != null -> {
             if (declared == 1L) {
@@ -3363,10 +3363,10 @@ fun xaO2SingleRetLoop(stk: Any?, seen: Any?, tables: Any?): Any? {
                                         return null
                                     }
                                 }
-                                xaSbHasP(tb, tables.first) != null -> {
+                                (xaSbHasP(tb, tables.first)) != null -> {
                                     return xaO2SingleRetCallTarget(tb, null, 0L, rem, seen, tables)
                                 }
-                                (!(xaSbHasP(stringDowncase(tb), nth(1L, tables)) != null) && xaBuiltinInfo(tb) != null) -> {
+                                (!((xaSbHasP(stringDowncase(tb), nth(1L, tables))) != null) && xaBuiltinInfo(tb) != null) -> {
                                     return xaO2SingleRetLoop(rem, seen, tables)
                                 }
                                 else -> {

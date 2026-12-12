@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -892,10 +892,32 @@ def xav_amir_check_d4a_isa(ins, fn_name: str, idx: int, strict_p: bool, allow_pr
     else:
         return None
 
+# Validate 128-bit lane-selector AVX2 opcodes `257` (`vinserti128 y, y, x, 0|1`) and `258` (`vextracti128 x, y, 0|1`).
+# local
+def xav_amir_check_avx2_lane(ins, fn_name: str, idx: int, op: int, alen: int) -> str | None:
+    if al_num_eq(op, 257):
+        if (al_num_eq(alen, 5) and
+            al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+            al_truthy(xav_reg_ok_p(xav_i2(ins))) and
+            al_truthy(xav_reg_ok_p(xav_i3(ins))) and
+            al_truthy(fixnump(xav_i4(ins))) and
+            (al_num_eq(xav_i4(ins), 0) or al_num_eq(xav_i4(ins), 1))):
+            return None
+        else:
+            return (fn_name + "@" + str(idx) + ": invalid vinserti128 operand in op 257")
+    elif (al_num_eq(alen, 4) and
+        al_truthy(xav_reg_ok_p(xav_i1(ins))) and
+        al_truthy(xav_reg_ok_p(xav_i2(ins))) and
+        al_truthy(fixnump(xav_i3(ins))) and
+        (al_num_eq(xav_i3(ins), 0) or al_num_eq(xav_i3(ins), 1))):
+        return None
+    else:
+        return (fn_name + "@" + str(idx) + ": invalid vextracti128 operand in op 258")
+
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 # Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-# SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
+# SSE SIB movsd/movss 196/197, SIB vector moves 210/211, AVX2 int 249..260; rejects Win64
 # probe 182); label ops route to `xav-amir-check-inst-labels`.
 def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[str, V], fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, bopts):
     if (not pairp(ins)):
@@ -905,12 +927,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 248) or
+            (op > 260) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..248: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..260: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -922,7 +944,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return (fn_name + "@" + str(idx) + ": forbidden rdgsbase: the GS base is the thread-context pointer")
                 else:
                     return (fn_name + "@" + str(idx) + ": forbidden wrgsbase: the GS base is the thread-context pointer")
-            elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 214):
+            elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 256) or al_equal(__xar_case_k, 259) or al_equal(__xar_case_k, 260):
                 if (al_num_eq(alen, 3) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins)))):
@@ -948,7 +970,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                 )
             elif al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224):
                 return xav_check_fpx_inst(ins, fn_name, idx, op, alen)
-            elif al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213):
+            elif al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 249) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 252):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins))) and
@@ -1090,7 +1112,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid SSE/SHA-NI reg-reg operand in op " + str(op))
-            elif al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 239):
+            elif al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 253) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 255):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins))) and
@@ -1100,6 +1122,8 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + str(op))
+            elif al_equal(__xar_case_k, 257) or al_equal(__xar_case_k, 258):
+                return xav_amir_check_avx2_lane(ins, fn_name, idx, op, alen)
             elif al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
@@ -2097,7 +2121,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 248) or
+            (op > 260) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
@@ -3453,7 +3477,7 @@ def xav_amir_escape_src(ins: list[Any]) -> int:
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
         return xav_i3(ins)
-    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92):
+    elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 259):
         return xav_i2(ins)
     elif al_equal(__xar_case_k, 18):
         return xav_i1(ins)
@@ -3495,7 +3519,7 @@ def xav_amir_escape_err(ins: list[Any], rsp: int, framed: bool, fpm: XaiFpMap) -
         return ""
     elif al_num_eq(head(ins), 18):
         return "frame-derived address escapes through push"
-    elif (al_num_eq(head(ins), 79) or al_num_eq(head(ins), 92)):
+    elif (al_num_eq(head(ins), 79) or al_num_eq(head(ins), 92) or al_num_eq(head(ins), 259)):
         return "frame-derived address escapes into an XMM register"
     else:
         return "frame-derived address escapes through a memory store"
@@ -3523,7 +3547,7 @@ def xav_amir_tc_escape_err(ins: list[Any], fpm: XaiFpMap) -> str:
             return ""
         elif al_num_eq(op, 18):
             return "thread-context address escapes through push"
-        elif (al_num_eq(op, 79) or al_num_eq(op, 92)):
+        elif (al_num_eq(op, 79) or al_num_eq(op, 92) or al_num_eq(op, 259)):
             return "thread-context address escapes into an XMM register"
         else:
             return "thread-context address escapes through a memory store"
@@ -4219,6 +4243,7 @@ def xav_amir_llbl_step(ins: list[Any], prev_ins, fpm: XaiFpMap, fpm1: XaiFpMap, 
         al_num_eq(op, 247)) else (((m0 & ((2051 ^ 65535) & 65535)) | 2) if al_num_eq(op, 53) else (m0 if (al_num_eq(m0, 0) or al_num_eq(wmask, 0)) else (m0 if (al_num_eq(op, 9) or al_num_eq(op, 59)) else ((m0 & ((wmask ^ 65535) & 65535)) if (al_num_eq(op, 4) or
         al_num_eq(op, 80) or
         al_num_eq(op, 93) or
+        al_num_eq(op, 260) or
         al_truthy(xav_amir_setcc_zext_p(ins, prev_ins)) or
         ((al_num_eq(op, 24) or al_num_eq(op, 27) or al_num_eq(op, 163)) and
             al_equal(nth(1, ins), nth(2, ins)))) else ((m0 & ((wmask ^ 65535) & 65535)) if ((al_num_eq(op, 11) and
@@ -4449,7 +4474,7 @@ def xav_amir_elbl_escape_err(ins: list[Any], be, tcbp, fpm: XaiFpMap) -> str:
         op = head(ins)
         if ((src < 0) or al_num_eq((al_map_get_or(fpm, 37, 0) & xav_bitm(src)), 0)):
             return ""
-        elif (al_num_eq(op, 79) or al_num_eq(op, 92)):
+        elif (al_num_eq(op, 79) or al_num_eq(op, 92) or al_num_eq(op, 259)):
             return "rip-relative label address escapes into an XMM register"
         elif (al_num_eq(op, 18) or (not (be is None))):
             return "rip-relative label address escapes into a frame slot"

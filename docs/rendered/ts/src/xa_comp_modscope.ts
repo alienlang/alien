@@ -2302,7 +2302,9 @@ function xaObjFsX64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const onErr = xaFfiExpOnError(d);
-  const clone0 = xaBeX64LeafCloneTry(d, flbl, idx, td);
+  const untag0 = xaBeX64LeafUntagCloneTry(d, flbl, idx, td);
+  const clone0 = ((untag0 === null) ? xaBeX64LeafCloneTry(d, flbl, idx, td) : untag0);
+  const untagP = al_bool((!(untag0 === null)));
   const clRes = ((!(clone0 === null)) ? cons(clone0, need) : ((!(al_truthy(xaObjFsCallSigOkP(params, retTy)))) ? null : (() => {
     const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
     const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
@@ -2330,7 +2332,11 @@ function xaObjFsX64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
     const g0a = cons([16n, 11n, "rt_lib_fs_guard"], [[0n, cSym]]);
     const g0 = (al_truthy(has64) ? g0a : cons([10n, 11n, 0n], g0a));
     const g1 = cons([5n, "ne", lSlow], xaBeX64LeafChkArgsTd(params, null, g0));
-    const g2 = xaBeX64LeafTagArgsTd(params, 0n, 0n, 0n, null, cons([0n, lTag], g1));
+    const g2 = (
+      al_truthy(untagP)
+        ? cons([0n, lTag], g1)
+        : xaBeX64LeafTagArgsTd(params, 0n, 0n, 0n, null, cons([0n, lTag], g1))
+    );
     const s0 = cons([27n, 11n, 11n], [[0n, lSlow]]);
     const s1 = (al_truthy(has64) ? cons([5n, "ne", lOvf], xaBeX64LeafChkArgsTd(params, null, s0)) : s0);
     const s2 = (() => {
@@ -3286,7 +3292,9 @@ function xaObjFsA64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const onErr = xaFfiExpOnError(d);
-  const clone0 = xaBeA64LeafCloneTry(d, flbl, idx);
+  const untag0 = xaBeA64LeafUntagCloneTry(d, flbl, idx);
+  const clone0 = ((untag0 === null) ? xaBeA64LeafCloneTry(d, flbl, idx) : untag0);
+  const untagP = al_bool((!(untag0 === null)));
   const clRes = ((!(clone0 === null)) ? cons(clone0, need) : ((!(al_truthy(xaObjFsCallSigOkP(params, retTy)))) ? null : (() => {
     const reqFx = (al_equal(retTy, "i64") || al_equal(retTy, "int"));
     const cl = xaObjFsAirClosure([cons(flbl, reqFx)], idx, fnLblMap, new Map());
@@ -3324,7 +3332,11 @@ function xaObjFsA64Tramp(d: unknown, flbl: unknown, idx: unknown, fnLblMap: unkn
       return cons([sym("cbnz"), 9n, lSlow], __th_3);
     })();
     const g1 = xaBeA64LeafCheckArgs(params, 0n, lSlow, g0);
-    const g2 = xaBeA64LeafTagArgs(params, 0n, cons([sym("lbl"), lTag], g1));
+    const g2 = (
+      al_truthy(untagP)
+        ? cons([sym("lbl"), lTag], g1)
+        : xaBeA64LeafTagArgs(params, 0n, cons([sym("lbl"), lTag], g1))
+    );
     const s0 = xaBeA64LeafCheckArgs(params, 0n, lOvf, [[sym("lbl"), lSlow]]);
     const s1 = (() => {
       const __th_1 = s0;

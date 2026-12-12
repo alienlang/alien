@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 16 fns, 0 structs | 4 effectful]
-// effects: sys-exec=2
+// [Alien pure view (cpp) | 17 fns, 0 structs | 5 effectful]
+// effects: sys-exec=6
 
 #include <any>
 #include <cstddef>
@@ -18,6 +18,14 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+struct AlSym {
+  std::string name;
+  bool operator==(const AlSym&) const = default;
+};
+template <> struct std::hash<AlSym> {
+  std::size_t operator()(const AlSym& s) const noexcept { return std::hash<std::string>{}(s.name); }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -64,6 +72,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator AlSym() const { return AlSym{sv}; }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -158,6 +167,8 @@ struct AlPair {
   operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
 };
 
+inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -310,8 +321,10 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
+inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Skip a double-quoted string literal in Swift/Kotlin source, handling backslash escapes.
 // local
@@ -456,7 +469,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 /// Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 // local
 [[nodiscard]] std::string xar_st_sk_regress_src() {
-  return al_cat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n");
+  return al_cat("(struct Pt (x i64) (y i64))\n", "(data (Res a) (Ok (v a)) (Err (v a)))\n", "(module m\n", "  (data Color (Red) (Blue))\n", "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n", "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n", "(def pair-guard ((p (pair i64 i64))) -> i64\n", "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n", "(def pt-guard ((pt Pt)) -> i64\n", "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n", "(def unwrap-or ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) v)))\n", "(def unwrap-or-pos ((x (Res i64))) -> i64\n", "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n", "(def greet ((flag bool)) -> str\n", "  (cat (if flag \"yes\" \"no\") \"!\"))\n", "(def str-lens ((s str) (arr (vec i64))) -> i64\n", "  (let ((s2 (cat s \"!\"))\n", "        (t2 (sub s 0 1))\n", "        (n2 (str (len arr))))\n", "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n", "(def mut-demo ((n i64)) -> i64\n", "  (let ((acc 0) (step 1))\n", "    (let* ((i 0) (k 2))\n", "      (while (< i n)\n", "        (setq acc (+ acc step))\n", "        (setq i (+ i 1)))\n", "      (+ acc k))))\n", "(def color-code ((c m/Color)) -> i64\n", "  (match c (m/Red 1) (m/Blue 2)))\n", "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n", "(def packed-nums () -> (list i64)\n", "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n", "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n", "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n", "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n", "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n", "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n", "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n", "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n", "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n", "(def prec-neg-diff ((a i64) (b i64) (c i64) (d i64)) -> i64 (- (- (+ a b) (+ c d))))\n", "(def prec-not-eq ((a i64) (b i64) (c i64) (d i64)) -> bool (not (= (+ a b) (+ c d))))\n", "(def prec-str-diff ((a i64) (b i64) (c i64) (d i64)) -> str (str (- (+ a b) (+ c d))))\n", "(def prec-cond-if ((a (? i64)) (x (? i64)) (y (? i64))) -> i64 (if (if a x y) 1 2))\n", "(def prec-cat-null ((s str) (x (? i64))) -> str (cat s (null x)))\n", "(def prec-str-paren ((a (? i64)) (b (? i64))) -> i64 (if (equal (if a \"(a\" \"b\") (if b \"c\" \")\")) 1 2))\n");
 }
 
 /// Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
@@ -483,8 +496,14 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       "func optVecFn(_ x: [(Int64) -> Int64]?) -> [(Int64) -> Int64]?",
       "func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?",
       "func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?",
-      "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?"
+      "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?",
+      "return -((a + b) - (c + d))",
+      "return !((a + b) == (c + d))",
+      "return s + (x == nil)"
     )) &&
+    (!(al_truthy(xar_str_contains_p(s, "return -(a + b) - (c + d)")))) &&
+    (!(al_truthy(xar_str_contains_p(s, "return !(a + b) == (c + d)")))) &&
+    (!(al_truthy(xar_str_contains_p(s, "return s + x == nil")))) &&
     (!(al_truthy(xar_str_contains_p(s, "if a > b {")))) &&
     (!(al_truthy(xar_str_contains_p(s, "let v2")))) &&
     (!(al_truthy(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")")))) &&
@@ -524,8 +543,33 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       "fun optVecFn(x: List<(Long) -> Long>?): List<(Long) -> Long>?",
       "fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?",
       "fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?",
-      "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?"
+      "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?",
+      "return -((a + b) - (c + d))",
+      "return !((a + b) == (c + d))",
+      "return ((a + b) - (c + d)).toString()",
+      "if ((if (a != null) x else y) != null) {",
+      "if ((if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")) {"
     )) &&
+    (!(al_truthy(xar_str_contains_p(s, "return -(a + b) - (c + d)")))) &&
+    (!(al_truthy(xar_str_contains_p(s, "return !(a + b) == (c + d)")))) &&
+    (!(al_truthy(xar_str_contains_p(s, "return (a + b) - (c + d).toString()")))) &&
+    (!(al_truthy(xar_str_contains_p(s, "if (if (a != null) x else y != null)")))) &&
+    (!(al_truthy(xar_str_contains_p(
+      s,
+      "if (if (a != null) \"(a\" else \"b\") == (if (b != null) \"c\" else \")\")"
+    )))) &&
+    al_equal(xar_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+    al_equal(xar_wrap_recv("[1] + [2]"), "([1] + [2])") &&
+    al_equal(xar_go_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+    al_equal(xar_cpp_wrap_recv("(a + b) - (c + d)"), "((a + b) - (c + d))") &&
+    al_equal(xar_t21_pat_binders(
+      sexp(
+        al_sym("record"),
+        sexp(al_sym(":s")),
+        sexp(al_sym(":t"), al_sym(":opt"), al_sym("u"), "fb")
+      ),
+      nullptr
+    ), sexp(al_sym("u"), al_sym("s"))) &&
     (!(al_truthy(xar_str_contains_p(s, "10000L,\n        20000L,")))) &&
     (!(al_truthy(xar_str_contains_p(s, "s.size")))) &&
     (!(al_truthy(xar_str_contains_p(s, "s2.size")))) &&
@@ -715,6 +759,83 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   }
 }
 
+/// Verify standalone alien-render --out rejects symlinks, input aliasing, and directories without clobbering targets.
+// local
+// effects: (!io !fs !exec)
+[[nodiscard]] bool xar_st_out_guard_ok(auto td) {
+  const auto src_p = xar_path_join(td, "og_src.aln");
+  const auto tgt_p = xar_path_join(td, "og_tgt.txt");
+  const auto sym_p = xar_path_join(td, "og_sym.out");
+  [[maybe_unused]] const auto _w1 = al_write_file(src_p, "(def f ((x i64)) -> i64 (+ x 1))\n");
+  [[maybe_unused]] const auto _w2 = al_write_file(tgt_p, "KEEP");
+  [[maybe_unused]] const auto _ln = al_sys_exec(al_list("/bin/ln", "-s", tgt_p, sym_p), "");
+  const auto self_bin = al_head(al_sys_argv());
+  const auto r_sym = al_sys_exec(al_list(
+    "/bin/sh",
+    "-c",
+    "exec -- \"$@\"",
+    "_",
+    self_bin,
+    "--file",
+    src_p,
+    "--lang",
+    "py",
+    "--out",
+    sym_p
+  ), "");
+  const auto r_ali = al_sys_exec(al_list(
+    "/bin/sh",
+    "-c",
+    "exec -- \"$@\"",
+    "_",
+    self_bin,
+    "--file",
+    src_p,
+    "--lang",
+    "py",
+    "--out",
+    src_p
+  ), "");
+  const auto r_dir = al_sys_exec(al_list(
+    "/bin/sh",
+    "-c",
+    "exec -- \"$@\"",
+    "_",
+    self_bin,
+    "--file",
+    src_p,
+    "--lang",
+    "py",
+    "--out",
+    td
+  ), "");
+  const auto ok = al_and(
+    (!(al_head(r_sym) == int64_t{0})),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_read_file(tgt_p), "KEEP"),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_head(r_ali) == int64_t{0})),
+            [&]() -> AlVal {
+              return al_and(
+                xar_str_contains_p(al_read_file(src_p), "(def f"),
+                [&]() -> AlVal {
+                  return (!(al_head(r_dir) == int64_t{0}));
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  (void)(xar_safe_unlink(sym_p));
+  (void)(xar_safe_unlink(tgt_p));
+  (void)(xar_safe_unlink(src_p));
+  return al_truthy(ok);
+}
+
 /// Self-test case 51: Kotlin renderer (`--lang kotlin` / `kt`) core language, regressions (H2-H5/M2-M9), mobile UI, `--annotate`, determinism, and balanced syntax.
 // effects: (!io !fs !exec)
 [[nodiscard]] AlVal xar_st_kotlin(auto td) {
@@ -808,6 +929,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       }
     );
     const auto tool_ok = xar_st_kotlin_tool_check(td, kt1);
+    const auto out_ok = xar_st_out_guard_ok(td);
     const auto ok = al_and(
       det,
       [&]() -> AlVal {
@@ -826,7 +948,12 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
                         return al_and(
                           ann_ok,
                           [&]() -> AlVal {
-                            return al_and(mob_ok, [&]() -> AlVal { return tool_ok; });
+                            return al_and(
+                              mob_ok,
+                              [&]() -> AlVal {
+                                return al_and(tool_ok, [&]() -> AlVal { return out_ok; });
+                              }
+                            );
                           }
                         );
                       }
@@ -854,7 +981,8 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
             "reg"(reg_ok),
             "ann"(ann_ok),
             "mob"(mob_ok),
-            "tool"(tool_ok)
+            "tool"(tool_ok),
+            "out"(out_ok)
           );
         }
       }()

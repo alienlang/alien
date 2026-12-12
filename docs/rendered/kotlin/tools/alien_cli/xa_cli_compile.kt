@@ -86,7 +86,7 @@ fun xacBuildStagingDir(destination: Any?): XacResult<String> {
 // !caps: (!io !fs !try)
 private fun xacFinishBuildSized(opts: XacOpts, staged: String, backend: String, err: String, t0: Long, emitOk: Boolean, knownSz: Long): Long {
     val destination = opts["bin"]
-    if (destination != null && !(sysRename(staged, destination) != null)) {
+    if (destination != null && !((sysRename(staged, destination)) != null)) {
         return xacErrOpts(opts, "compile", "could not publish output: " + destination, 1L, t0)
     } else {
         if (emitOk) {
@@ -424,9 +424,9 @@ private fun xacDiagStrLt(a: String, b: String, i: Long, na: Long, nb: Long): Boo
 // True when `s` is an internal compiler-generated symbol that should never be suggested.
 private fun xacDiagInternalSymP(s: String): Boolean {
     return (s.length == 0L ||
-        (s.length >= 5L && stringEqAt(s, 0L, "__xa_") != null) ||
-        (s.length >= 6L && stringEqAt(s, 0L, "__xam_") != null) ||
-        (s.length >= 5L && stringEqAt(s, 0L, "__mg_") != null))
+        (s.length >= 5L && (stringEqAt(s, 0L, "__xa_")) != null) ||
+        (s.length >= 6L && (stringEqAt(s, 0L, "__xam_")) != null) ||
+        (s.length >= 5L && (stringEqAt(s, 0L, "__mg_")) != null))
 }
 
 // Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`.
@@ -608,7 +608,7 @@ private fun xacDiagReadSrc(path: Any?): Any? {
     } else {
         val st = xacTryStat(path)
         if (st == null ||
-            nth(3L, st) != null ||
+            (nth(3L, st)) != null ||
             !((nth(2L, st) and 61440L) == 32768L) ||
             st.first < 0L ||
             st.first > 2097152L) {
@@ -752,7 +752,7 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                 e(xacErrOpts(opts, "compile", e, 1L, t0)),
                 (linker(xacResolveXaoLinker(opts, selfDir)))(),
                 run {
-                    if (xacOutputAliasP(binPath, linker) != null) {
+                    if ((xacOutputAliasP(binPath, linker)) != null) {
                         xacErrOpts(opts, "compile", "output aliases the XAO linker", 1L, t0)
                     } else {
                         val manOpt = opts["manifest"]
@@ -1133,12 +1133,12 @@ fun xacDebugRtNames(names: Any?, acrP: Boolean, acc: XacStrlist): XacStrlist {
             acrP,
             run {
                 if (stringp(n) &&
-                    xacStrEndsWithP(n, ".aln") != null &&
+                    (xacStrEndsWithP(n, ".aln")) != null &&
                     (n == "xa_comp_mod.aln" ||
-                        xacStartsWithP(n, "xa_comp_mod_") != null ||
+                        (xacStartsWithP(n, "xa_comp_mod_")) != null ||
                         n == "xa_stdlib_embed.aln" ||
-                        (acrP && xacStartsWithP(n, "xa_acr_") != null && !(n == "xa_acr_pass.aln")) ||
-                        (xacStartsWithP(n, "xa_air_rt") != null && stringFind(n, "_tmpl", 0L) < 0L))) {
+                        (acrP && (xacStartsWithP(n, "xa_acr_")) != null && !(n == "xa_acr_pass.aln")) ||
+                        ((xacStartsWithP(n, "xa_air_rt")) != null && stringFind(n, "_tmpl", 0L) < 0L))) {
                     xacStrInsert(n, acc)
                 } else {
                     acc
@@ -1178,7 +1178,7 @@ fun xacLispStrList(xs: XacStrlist, acc: XacStrlist): String {
 fun xacDebugParts(opts: XacOpts, compiler: String): List<Any?> {
     val cwd = (xacCurrentDir() != null || "/" != null)
     val man = opts["manifest"]
-    val entry = xacCallerPath(cwd, (xacOrigLabel(opts, "file") != null || man != null || "" != null))
+    val entry = xacCallerPath(cwd, ((xacOrigLabel(opts, "file")) != null || man != null || "" != null))
     val prog = if (man != null) xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0L, xacDirname(man), null), null) else Pair(entry, xacDebugImportPaths(opts, cwd, entry))
     val rt = xacDebugRtSources(cwd, compiler, opts["acr"] != null)
     return listOf(cwd, prog, rt.second, xacDebugMaps(opts["debug-prefix-map-rev"], null), rt.first)
@@ -1842,7 +1842,7 @@ fun xacBuildElfAs(opts: XacOpts, compiler: String, binPath: String, bname: Strin
     } else {
         val st = xacTryLstat(binPath)
         if (st == null ||
-            nth(3L, st) != null ||
+            (nth(3L, st)) != null ||
             !((nth(2L, st) and 61440L) == 32768L) ||
             nth(0L, st) <= 0L) {
             if (opts["json"] != null) {
@@ -1932,7 +1932,7 @@ fun xacTryBuildFast(opts: XacOpts, compiler: String, binPath: String): Boolean {
         } else {
             val sock = endpoint.second.first
             val fingerprint = endpoint.second.second
-            if (!(xacDaemonMatchesP(sock, fingerprint) != null)) {
+            if (!((xacDaemonMatchesP(sock, fingerprint)) != null)) {
                 return null
             } else {
                 val noTcPart = run {
@@ -1977,7 +1977,7 @@ fun xacTryBuildFast(opts: XacOpts, compiler: String, binPath: String): Boolean {
                 )
                 val res = xacUxRpc(sock, req, "30s", "30000")
                 return (res.first != null &&
-                    xacStartsWithP(res.second, "OK ") != null &&
+                    (xacStartsWithP(res.second, "OK ")) != null &&
                     xacRegularFileP(binPath) != null)
             }
         }
@@ -2843,7 +2843,7 @@ private fun xacDoCompileObjAt(opts: XacOpts, compiler: String, t0: Long): Long {
                                         xacErr(bname + " produced no output")
                                     }
                                 }
-                                !(sysRename(stagedLink, dest) != null) -> {
+                                !((sysRename(stagedLink, dest)) != null) -> {
                                     if (needDsym != null) {
                                         xacSafeUnlink(stagedObj)
                                     }
@@ -2927,7 +2927,7 @@ fun xacDoCompileWith(opts: XacOpts, compiler: String, selfDir: String, t0: Long)
                 run {
                     val tmpDir = stage[0]
                     val stagedFile = stage[1]
-                    val staged = (xaoDestination != null || stagedFile != null || xacPathJoin(tmpDir, "out_bin") != null)
+                    val staged = (xaoDestination != null || stagedFile != null || (xacPathJoin(tmpDir, "out_bin")) != null)
                     val fastStaged = if (tmpDir != null) xacPathJoin(tmpDir, "out_fast") else null
                     val willRun = (opts["run"] != null || (opts["acr"] != null && destination == null))
                     val emitOk = run {
@@ -2991,7 +2991,7 @@ fun xacDoCompileWith(opts: XacOpts, compiler: String, selfDir: String, t0: Long)
                             xacDoCompileWith(fbOpts, compiler, selfDir, t0)
                         }
                     } else {
-                        val runPath = (destination != null || if (usedBackend == "daemon") fastStaged else staged != null)
+                        val runPath = (destination != null || (if (usedBackend == "daemon") fastStaged else staged) != null)
                         val rc = if (brc == 0L) xacRunBuilt(opts, runPath, destination == null, usedBackend, t0) else brc
                         when {
                             tmpDir != null -> {
@@ -3150,6 +3150,9 @@ fun xacDoLean(opts: XacOpts, selfDir: String, t0: Long): Long {
         !(xacRegularFileP(fileP) != null) -> {
             return xacErrOpts(opts, "lean", "input file not found: " + fileP, 1L, t0)
         }
+        (xacValidateExpandOut(opts, opts["lean-out"], "")) != null -> {
+            return xacErrOpts(opts, "lean", xacValidateExpandOut(opts, opts["lean-out"], ""), 1L, t0)
+        }
         else -> {
             return xacLetTagged(
                 e(xacErrOpts(opts, "lean", e, 1L, t0)),
@@ -3263,6 +3266,9 @@ fun xacDoRender(opts: XacOpts, selfDir: String, t0: Long): Long {
         }
         !(xacRegularFileP(fileP) != null) -> {
             return xacErrOpts(opts, "render", "input file not found: " + fileP, 1L, t0)
+        }
+        (xacValidateExpandOut(opts, opts["lean-out"], "")) != null -> {
+            return xacErrOpts(opts, "render", xacValidateExpandOut(opts, opts["lean-out"], ""), 1L, t0)
         }
         else -> {
             return xacLetTagged(

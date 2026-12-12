@@ -254,12 +254,12 @@ object AcrTlsMsg {
     // A comma-separated ALPN option is "" (no ALPN) or names of 1..255 bytes with no empty entries.
     fun tlsAlpnCsvOk(s: String, off: Long): Boolean {
         return (s.length == 0L ||
-            run {
+            (run {
                 val comma = bytesFindByte(s, off, 44L)
                 val stop = if (comma < 0L) s.length else comma
                 val n = stop - off
                 (n > 0L && n <= 255L && (comma < 0L || tlsAlpnCsvOk(s, comma + 1L)))
-            } != null)
+            }) != null)
     }
 
     // Split a validated comma-separated ALPN option into protocol names in order.
@@ -671,14 +671,14 @@ object AcrTlsMsg {
     // extension need not offer DHE; that only makes its PSKs ineligible for selection.
     private fun tlsChPskValid(ch: String, ext: Map<Long, String>): Boolean {
         return (!ext.containsKey(41L) ||
-            run {
+            (run {
                 val modes = ext.getOrDefault(45L, "")
                 val n = modes.size
                 (n >= 2L &&
                     byte(modes, 0L) == (n - 1L) &&
                     tlsPskCheckLastExt(ch) != null &&
                     (tlsPskParseChExt(ch, ext[41L])) != null)
-            } != null)
+            }) != null)
     }
 
     // Check whether a psk_key_exchange_modes (45) extension body offers mode 1 (psk_dhe_ke).
@@ -1255,7 +1255,7 @@ object AcrTlsMsg {
     // Comparison always scans every verify byte.
     fun tlsFinishedOk(msg: String, key: String, th: String): Boolean {
         val n = 4L + key.length
-        return (msg.length == n && bytesCtEq(sub(msg, 4L, n), tls13FinishedVerify(key, th)) != null)
+        return (msg.length == n && (bytesCtEq(sub(msg, 4L, n), tls13FinishedVerify(key, th))) != null)
     }
 
     // A boolean option is set unless absent, "0", "false" or "no".
@@ -1285,14 +1285,14 @@ object AcrTlsMsg {
     fun tlsTicketOk(msg: String): Boolean {
         val n = msg.length
         return (n >= 17L &&
-            run {
+            (run {
                 val ticket = 13L + byte(msg, 12L)
                 ((ticket + 2L) <= n &&
                     run {
                         val size = u16BeAt(msg, ticket)
                         (size > 0L && (tlsExtAt(msg, (ticket + 2L) + size)) != null)
                     })
-            } != null)
+            }) != null)
     }
 
     // Split one post-handshake record into complete messages, holding at most one partial message as
@@ -1556,10 +1556,10 @@ object AcrTlsMsg {
     // Accept a header field value only if it is field-vchar, SP or HTAB throughout (RFC 9110 5.5): no CR or LF.
     private fun httpValueOk(s: String, i: Long): Boolean {
         return (i >= s.length ||
-            run {
+            (run {
                 val c = byte(s, i)
                 ((c == 9L || (c >= 32L && !(c == 127L))) && httpValueOk(s, i + 1L))
-            } != null)
+            }) != null)
     }
 
     // True when s[i..) is all ASCII digits.
@@ -1663,10 +1663,10 @@ object AcrTlsMsg {
     // Accept only trailing spaces/tabs after the decimal header value.
     private fun httpOwsOnly(s: String, i: Long, end: Long): Boolean {
         return (i == end ||
-            run {
+            (run {
                 val c = byte(s, i)
                 ((c == 32L || c == 9L) && httpOwsOnly(s, i + 1L, end))
-            } != null)
+            }) != null)
     }
 
     // Parse a bounded decimal Content-Length with optional whitespace on either side.

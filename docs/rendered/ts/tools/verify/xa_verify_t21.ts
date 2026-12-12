@@ -735,7 +735,7 @@ export function xat21NormTy(ty: unknown, st: unknown, fuel: bigint): unknown {
     return ty;
   } else if (al_truthy(xat21NameP(ty))) {
     const a = al_map_get_or(al_at(st, 4n), xat21Lc(ty), null);
-    if (((!(a === null)) && (al_at(a, 1n) === null) && (!(al_at(st, 9n)).has(xat21Lc(ty))))) {
+    if (((!(a === null)) && (al_at(a, 1n) === null) && (!((al_at(st, 9n)).has(xat21Lc(ty)))))) {
       return xat21NormTy(xat21Unrefine(al_at(a, 2n)), st, al_wrap((fuel - 1n)));
     } else {
       return ty;
@@ -1079,7 +1079,7 @@ export function xat21PatEnv(pat: unknown, env: unknown, tvs: unknown, st: unknow
     return xat21PatEnv(tail(pat), xat21PatEnv(head(pat), env, tvs, st), tvs, st);
   } else if ((al_truthy(xat21NameP(pat)) &&
     (!(al_equal(xat21Lc(pat), "_"))) &&
-    (!(al_at(st, 7n)).has(xat21Lc(pat))))) {
+    (!((al_at(st, 7n)).has(xat21Lc(pat)))))) {
     return xat21EnvBind(env, pat, null);
   } else {
     return env;
@@ -2024,7 +2024,7 @@ export function xat21AssocOkP(ks: unknown, am: unknown, ir: unknown, st: unknown
     return true;
   } else if (al_truthy(al_at(ir, 6n))) {
     return true;
-  } else if ((!(al_at(ir, 4n)).has(head(ks)))) {
+  } else if ((!((al_at(ir, 4n)).has(head(ks))))) {
     return xat21AssocOkP(tail(ks), am, ir, st);
   } else if (((!(al_equal(xat21TyKey(((al_at(ir, 4n)).get(head(ks)) ?? null), st), xat21TyKey((am.get(head(ks)) ?? null), st)))) &&
     al_truthy(xat21GroundP(xat21NormTy(((al_at(ir, 4n)).get(head(ks)) ?? null), st, 16n), st)) &&
@@ -2248,7 +2248,7 @@ export function xat21VariantErr(tn: string, vs: unknown, st: unknown): unknown {
  */
 export function xat21CheckGroup(g: unknown, sites: unknown, st: unknown, mi: unknown, whole: unknown): unknown {
   const tn = al_at(g, 0n);
-  if ((!(al_at(st, 0n)).has(tn))) {
+  if ((!((al_at(st, 0n)).has(tn)))) {
     return cons(null, xat21MsgD3(tn, al_at(g, 1n)));
   } else {
     return xat21LetOk((vr(xat21VariantsOf(reverse(sites), tn, g, st, null, null)))(), (() => {

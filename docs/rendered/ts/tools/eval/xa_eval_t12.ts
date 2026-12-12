@@ -399,7 +399,7 @@ export function xaeT12RaiseTapp(texpr: unknown, smap: unknown): unknown {
  */
 export function xaeT12ChkBinderTpOwn(texpr: unknown, smap: unknown, tpset: unknown): unknown {
   if ((al_truthy(xaeT12BinderTpP(texpr, smap, tpset)) &&
-    (!(al_map_get_or(smap, sym("__all_tparams"), new Map())).has(stringDowncase(al_str(head(tail(texpr)))))))) {
+    (!((al_map_get_or(smap, sym("__all_tparams"), new Map())).has(stringDowncase(al_str(head(tail(texpr))))))))) {
     return xaeT12ChkBinderTp(texpr, smap, tpset);
   } else {
     return true;
@@ -1883,8 +1883,14 @@ export function xaeT12FvBinderHeadP(s: string): boolean {
             (
               al_equal(s, "mv-let") ||
               (
-                al_equal(s, "case") ||
-                (al_equal(s, "match") || (al_equal(s, "recv-match") || al_equal(s, "cond")))
+                al_equal(s, "if-some") ||
+                (
+                  al_equal(s, "when-some") ||
+                  (
+                    al_equal(s, "case") ||
+                    (al_equal(s, "match") || (al_equal(s, "recv-match") || al_equal(s, "cond")))
+                  )
+                )
               )
             )
           )
@@ -2618,6 +2624,13 @@ export function xaeT12FvPushBinder(e: unknown, sc: unknown, smap: unknown, rem: 
     return xaeT12FvPushBndSpecs(bs, sc, null, smap, xaeT12FvPushInits(bs, sc, xaeT12FvPushBody(tail(tail(e)), nsc, rem)));
   } else if (al_equal(hs, "let*")) {
     return xaeT12FvPushBndSpecs(bs, sc, true, smap, xaeT12FvPushInitsSeq(bs, sc, xaeT12FvPushBody(tail(tail(e)), nsc, rem)));
+  } else if ((al_equal(hs, "if-some") || al_equal(hs, "when-some"))) {
+    const sbs = ((pairp(bs) && symbolp(head(bs))) ? [bs] : bs);
+    const snsc = xaeT12FvAddNames(sbs, sc);
+    const rest = tail(tail(e));
+    const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
+    return xaeT12FvPushBndSpecs(sbs, sc, true, smap, xaeT12FvPushInitsSeq(sbs, sc, xaeT12FvPushBody(thenEs, snsc, xaeT12FvPushBody(elseEs, sc, rem))));
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     return xaeT12FvPushVarSpecs(bs, nsc, smap, cons(
       cons((pairp(tail(tail(e))) ? head(tail(tail(e))) : null), sc),
@@ -3911,6 +3924,13 @@ export function xaeT12ScPush(x: unknown, hs: string, env: unknown, stk: unknown,
     return xaeT12ScPushBndSpecs(xaeT12NthOr(1n, x), env, null, xaeT12ScPushInits(xaeT12NthOr(1n, x), env, xaeT12ScPushList(xaeT12Tail(2n, x), xaeT12ScEnvAdd(xaeT12NthOr(1n, x), env), stk)), smap);
   } else if (al_equal(hs, "let*")) {
     return xaeT12ScPushBndSpecs(xaeT12NthOr(1n, x), env, true, xaeT12ScPushSeq(xaeT12NthOr(1n, x), env, xaeT12Tail(2n, x), stk), smap);
+  } else if ((al_equal(hs, "if-some") || al_equal(hs, "when-some"))) {
+    const bs0 = xaeT12NthOr(1n, x);
+    const sbs = ((pairp(bs0) && symbolp(head(bs0))) ? [bs0] : bs0);
+    const rest = xaeT12Tail(2n, x);
+    const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
+    return xaeT12ScPushBndSpecs(sbs, env, true, xaeT12ScPushSeq(sbs, env, thenEs, xaeT12ScPushList(elseEs, env, stk)), smap);
   } else if (al_equal(hs, "lambda")) {
     return xaeT12ScPushLam(xaeT12NthOr(1n, x), xaeT12Tail(2n, x), env, stk, smap);
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
@@ -4265,6 +4285,13 @@ export function xaeT12ScChkNode(x: unknown, hs: string, env: unknown, smap: unkn
     return xaeT12ScChkLet(xaeT12NthOr(1n, x), hs, head(env), smap, tps);
   } else if (al_equal(hs, "let*")) {
     return xaeT12ScChkSeq(xaeT12NthOr(1n, x), head(env), smap, tps);
+  } else if ((al_equal(hs, "if-some") || al_equal(hs, "when-some"))) {
+    const bs = xaeT12NthOr(1n, x);
+    if ((pairp(bs) && pairp(head(bs)))) {
+      return xaeT12ScChkSeq(bs, head(env), smap, tps);
+    } else {
+      return true;
+    }
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     return xaeT12ScChkVars(xaeT12NthOr(1n, x), hs, xaeT12FvAddNames(xaeT12NthOr(1n, x), head(env)), smap, tps);
   } else {

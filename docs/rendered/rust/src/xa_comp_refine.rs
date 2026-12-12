@@ -104,7 +104,7 @@ pub fn xa_ref_type_head_p(hd: Val, tnames: Val) -> Val {
             let s = xa_ref_low(hd);
             al_or(
                 xa_builtin_type_name_p(s),
-                || al_or(xa_numeric_type_name_p(s), || (!(xa_sb_has_p(s, tnames)).is_none()))
+                || al_or(xa_numeric_type_name_p(s), || (!((xa_sb_has_p(s, tnames)).is_none())))
             )
         }
     } else {
@@ -225,13 +225,13 @@ pub fn xa_ref_spec_kind(texpr: Val, tnames: Val, tpset: Val) -> Val {
         let atomic = xa_ref_base_atomic_p(head(texpr), tnames);
         if (xa_ref_base_ok_p(head(texpr), tnames)).is_none() {
             0
-        } else if (!(xa_sb_has_p(xa_ref_low2(head(texpr)), tpset)).is_none()) {
+        } else if (!((xa_sb_has_p(xa_ref_low2(head(texpr)), tpset)).is_none())) {
             0
         } else if xa_ref_preds_shape_p(ps).is_none() {
             0
-        } else if (!(xa_sb_has_p(xa_ref_low2(b), tpset)).is_none()) {
+        } else if (!((xa_sb_has_p(xa_ref_low2(b), tpset)).is_none())) {
             0
-        } else if (atomic.is_none() && (!(xa_sb_has_p(xa_ref_low2(b), tnames)).is_none())) {
+        } else if (atomic.is_none() && (!((xa_sb_has_p(xa_ref_low2(b), tnames)).is_none()))) {
             0
         } else if (atomic.is_none() && symbolp(b) && al_truthy(&(xa_ref_type_head_p(b, tnames)))) {
             0
@@ -459,7 +459,7 @@ pub fn xa_ref_fv_scan(stk: Val, bsym: Val, ctx: Val, hs: Val, tn: Val, n: Val) -
         } else if (symbolp(e) &&
             (ctx.is_none() ||
                 (xa_ref_low(e) == xa_ref_low(bsym)) ||
-                (!(xa_sb_has_p(xa_ref_low(e), sc)).is_none()))) {
+                (!((xa_sb_has_p(xa_ref_low(e), sc)).is_none())))) {
             xa_ref_fv_scan(rem, bsym, ctx, hs, tn, (n + 1))
         } else if (symbolp(e) && al_eq(ctx, true)) {
             xa_ref_fv_scan(rem, bsym, ctx, xa_avl_put(xa_ref_low(e), true, hs), tn, (n + 1))
@@ -488,7 +488,7 @@ pub fn xa_ref_fv_scan(stk: Val, bsym: Val, ctx: Val, hs: Val, tn: Val, n: Val) -
 pub fn xa_ref_fv_add_head(h: Val, bsym: Val, sc: Val, hs: Val) -> Val {
     let s = xa_ref_low(h);
     if ((s == xa_ref_low(bsym)) ||
-        (!(xa_sb_has_p(s, sc)).is_none()) ||
+        (!((xa_sb_has_p(s, sc)).is_none())) ||
         al_truthy(&(xa_chk_shape_special_p(s)))) {
         hs
     } else {
@@ -576,7 +576,7 @@ pub fn xa_ref_fv_push_spec(texpr: Val, sc: Val, tn: Val, stk: Val) -> Val {
         xa_ref_fv_push_body(tail(tail(u)), xa_avl_put(xa_ref_low(nth(1, u)), true, sc), stk)
     } else if al_truthy(&(xa_rec_type_p(u))) {
         xa_ref_fv_push_leaves(xa_ref_rec_leaves(vec![u], None), sc, tn, stk)
-    } else if (!(xa_ref_ctr_elems(u, tn)).is_none()) {
+    } else if (!((xa_ref_ctr_elems(u, tn)).is_none())) {
         xa_ref_fv_push_leaves(xa_ref_ctr_elems(u, tn), sc, tn, stk)
     } else {
         stk
@@ -837,7 +837,7 @@ pub fn xa_ref_collect_refs(forms: Val, tnames: Val, tab: Val, plains: Val, order
             if (!tps.is_none()) {
                 xa_ref_collect_refs(tail(forms), tnames, tab, plains, order)
             } else if (kind == 2) {
-                if (!(xa_sb_has_p(nm, tab)).is_none()) {
+                if (!((xa_sb_has_p(nm, tab)).is_none())) {
                     panic!("{}", concat("Type error: duplicate type alias ", nm));
                 } else {
                     let _fv = xa_ref_fv_chk_preds(tail(tail(tgt)), nth(1, tgt), concat("type ", nm), tnames);
@@ -858,7 +858,7 @@ pub fn xa_ref_collect_refs(forms: Val, tnames: Val, tab: Val, plains: Val, order
 /// outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
 /// `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
 pub fn xa_ref_chain_loop(nm: Val, tab: Val, plains: Val, seen: Val, acc: Val) -> Val {
-    if (!(xa_sb_has_p(nm, seen)).is_none()) {
+    if (!((xa_sb_has_p(nm, seen)).is_none())) {
         panic!("{}", concat("Type error: cyclic refined type alias ", nm));
     } else {
         let ent = xa_sb_get_val(nm, tab);
@@ -917,7 +917,7 @@ pub fn xa_ref_alias_pred(nm: Val, to: Val, rtab: Val) -> Val {
 /// shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
 /// parameter, never the alias, so it contributes no predicate.
 pub fn xa_ref_alias_pred_tp(nm: Val, to: Val, rtab: Val, tpset: Val) -> Val {
-    if (!(xa_sb_has_p(nm, tpset)).is_none()) {
+    if (!((xa_sb_has_p(nm, tpset)).is_none())) {
         None
     } else {
         xa_ref_alias_pred(nm, to, rtab)
@@ -961,7 +961,7 @@ pub fn xa_ref_alias_part(rawt: Val, to: Val, rtab: Val, tn: Val, tpset: Val, ret
         None
     } else if al_truthy(&(xa_rec_type_p(rawt))) {
         xa_ref_alias_parts(xa_ref_rec_leaves(vec![rawt], None), to, rtab, tn, tpset, None)
-    } else if (!(xa_ref_ctr_elems(rawt, tn)).is_none()) {
+    } else if (!((xa_ref_ctr_elems(rawt, tn)).is_none())) {
         xa_ref_alias_parts(xa_ref_ctr_elems(rawt, tn), xa_ref_el_var(), rtab, tn, tpset, None)
     } else if (symbolp(head(rawt)) && (!head(rawt).is_none()) && (xa_ref_spec_kind(rawt, tn, tpset) == 2)) {
         xa_ref_alias_pred_tp(xa_ref_low(head(rawt)), to, rtab, tpset)
@@ -999,7 +999,7 @@ pub fn xa_ref_alias_parts_decl(ts: Val, to: Val, rtab: Val, tn: Val, acc: Val, n
 /// when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
 pub fn xa_ref_recal_tgt(rawt: Val, ratab: Val, tpset: Val) -> Val {
     let h = (if (symbolp(rawt) && (!rawt.is_none())) { rawt } else { (if (pairp(rawt) && symbolp(head(rawt)) && (!head(rawt).is_none()) && xa_rec_type_p(rawt).is_none()) { head(rawt) } else { None }) });
-    if ((!h.is_none()) && (!(xa_sb_has_p(xa_ref_low(h), tpset)).is_none())) {
+    if ((!h.is_none()) && (!((xa_sb_has_p(xa_ref_low(h), tpset)).is_none()))) {
         None
     } else {
         xa_rec_refine_target(rawt, ratab)
@@ -1020,7 +1020,7 @@ pub fn xa_ref_ratab(rtab: Val, tn: Val) -> Val {
 /// element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
 /// parameter of `tpset` or any other name.
 pub fn xa_ref_ctr_alias_part(rawt: Val, to: Val, rtab: Val, tn: Val, tpset: Val) -> Val {
-    if (!(xa_sb_has_p(xa_ref_low(rawt), tpset)).is_none()) {
+    if (!((xa_sb_has_p(xa_ref_low(rawt), tpset)).is_none())) {
         None
     } else {
         tail(xa_ref_ctr_alias_pred(rawt, to, rtab, tn, tpset, concat("type ", xa_ref_low(rawt))))
@@ -1041,7 +1041,7 @@ pub fn xa_ref_alias_parts(ts: Val, to: Val, rtab: Val, tn: Val, tpset: Val, acc:
 pub fn xa_ref_hy_first_hit(ks: Val, locals: Val) -> Val {
     if ks.is_none() {
         None
-    } else if (!(xa_sb_has_p(head(ks), locals)).is_none()) {
+    } else if (!((xa_sb_has_p(head(ks), locals)).is_none())) {
         head(ks)
     } else {
         xa_ref_hy_first_hit(tail(ks), locals)
@@ -1271,7 +1271,7 @@ pub fn xa_ref_tp_chk_type(texpr: Val, tps: Val, rtab: Val, tn: Val) -> Val {
     let u = head(xa_ref_unwrap_opt(texpr, 0));
     if al_truthy(&(xa_rec_type_p(u))) {
         xa_ref_tp_chk_leaves(xa_ref_rec_leaves(vec![u], None), tps, rtab, tn)
-    } else if (!(xa_ref_ctr_elems(u, tn)).is_none()) {
+    } else if (!((xa_ref_ctr_elems(u, tn)).is_none())) {
         xa_ref_tp_chk_leaves(xa_ref_ctr_elems(u, tn), tps, rtab, tn)
     } else if (pairp(u) &&
         al_truthy(&(xa_proper_list_p(u))) &&
@@ -1281,8 +1281,8 @@ pub fn xa_ref_tp_chk_type(texpr: Val, tps: Val, rtab: Val, tn: Val) -> Val {
         (xa_sb_has_p(xa_ref_low2(head(u)), tps)).is_none() &&
         al_truthy(&(xa_ref_preds_shape_p(tail(tail(u))))) &&
         symbolp(nth(1, u)) &&
-        (!(nth(1, u)).is_none()) &&
-        (!(xa_sb_has_p(xa_ref_low(nth(1, u)), tps)).is_none())) {
+        (!((nth(1, u)).is_none())) &&
+        (!((xa_sb_has_p(xa_ref_low(nth(1, u)), tps)).is_none()))) {
         let b = xa_ref_low(head(u));
         panic!("{}", concat("Type error: Type ", concat(if (al_truthy(&(xa_sb_has_p(b, rtab))) ||
         al_truthy(&(xa_sb_has_p(b, xa_sb_get_val(" ?recalias", rtab))))) {
@@ -1697,9 +1697,9 @@ pub fn xa_ref_hy_push_ret(rawret: Val, env: Val, tn: Val, lam: Val, stk: Val) ->
         xa_ref_hy_push_leaves(tail(rawret), renv, tn, stk)
     } else if ((xa_ref_spec_kind(head(uw), tn, tail(env)) == 2) ||
         al_truthy(&(xa_rec_type_p(head(uw)))) ||
-        (!(xa_ref_recal_name(head(uw), env, tn)).is_none()) ||
-        (!(xa_ref_ctral_name(head(uw), env, tn)).is_none()) ||
-        (!(xa_ref_ctr_elems(head(uw), tn)).is_none())) {
+        (!((xa_ref_recal_name(head(uw), env, tn)).is_none())) ||
+        (!((xa_ref_ctral_name(head(uw), env, tn)).is_none())) ||
+        (!((xa_ref_ctr_elems(head(uw), tn)).is_none()))) {
         xa_ref_hy_push_spec(head(uw), renv, tn, stk)
     } else if ((tail(uw) == 0) &&
         pairp(rawret) &&
@@ -1728,9 +1728,10 @@ pub fn xa_ref_hy_push_spec(texpr: Val, env: Val, tn: Val, stk: Val) -> Val {
         xa_ref_hy_push_list(tail(tail(u)), xa_ref_hy_env_put(xa_ref_low(nth(1, u)), env), stk)
     } else if al_truthy(&(xa_rec_type_p(u))) {
         xa_ref_hy_push_leaves(xa_ref_rec_leaves(vec![u], None), env, tn, stk)
-    } else if ((!(xa_ref_recal_name(u, env, tn)).is_none()) || (!(xa_ref_ctral_name(u, env, tn)).is_none())) {
+    } else if ((!((xa_ref_recal_name(u, env, tn)).is_none())) ||
+        (!((xa_ref_ctral_name(u, env, tn)).is_none()))) {
         xa_ref_hy_push_recal(vec![u], None, env, tn, stk, 0)
-    } else if (!(xa_ref_ctr_elems(u, tn)).is_none()) {
+    } else if (!((xa_ref_ctr_elems(u, tn)).is_none())) {
         xa_ref_hy_push_leaves(xa_ref_ctr_elems(u, tn), env, tn, stk)
     } else {
         stk
@@ -1748,7 +1749,7 @@ pub fn xa_ref_recal_name(u: Val, env: Val, tn: Val) -> Val {
         xa_rec_type_p(u).is_none()) { head(u) } else { None }) });
     if (h.is_none() ||
         ratab.is_none() ||
-        (!(xa_sb_has_p(xa_ref_low(h), tail(env))).is_none()) ||
+        (!((xa_sb_has_p(xa_ref_low(h), tail(env))).is_none())) ||
         (xa_rec_refine_target(u, ratab)).is_none()) {
         None
     } else {
@@ -1763,7 +1764,7 @@ pub fn xa_ref_ctral_name(u: Val, env: Val, tn: Val) -> Val {
     if (ctab.is_none() ||
         symbolp(u).is_none() ||
         u.is_none() ||
-        (!(xa_sb_has_p(xa_ref_low(u), tail(env))).is_none()) ||
+        (!((xa_sb_has_p(xa_ref_low(u), tail(env))).is_none())) ||
         (xa_sb_get_val(xa_ref_low(u), ctab)).is_none()) {
         None
     } else {
@@ -1934,18 +1935,18 @@ pub fn xa_ref_rewrap_opt(base: Val, depth: Val) -> Val {
 /// unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 /// alias of the same spelling.
 pub fn xa_ref_type_pred_base(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
-    if (!(xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset)).is_none()) {
+    if (!((xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset)).is_none())) {
         xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
     } else if (symbolp(rawt) && (!rawt.is_none())) {
         let p = xa_ref_alias_pred_tp(xa_ref_low(rawt), to, rtab, tpset);
         if (!p.is_none()) {
             cons(rawt, p)
-        } else if (!(xa_sb_has_p(xa_ref_low(rawt), tpset)).is_none()) {
+        } else if (!((xa_sb_has_p(xa_ref_low(rawt), tpset)).is_none())) {
             None
         } else {
             xa_ref_ctr_alias_pred(rawt, to, rtab, tnames, tpset, ctx)
         }
-    } else if (!(xa_ref_ctr_parts(rawt, tnames)).is_none()) {
+    } else if (!((xa_ref_ctr_parts(rawt, tnames)).is_none())) {
         xa_ref_ctr_type_pred(rawt, to, rtab, tnames, tpset, ctx)
     } else {
         let kind = xa_ref_spec_kind(rawt, tnames, tpset);
@@ -2032,7 +2033,7 @@ pub fn xa_ref_rw_ret(rawret: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) 
                     ctx,
                     xa_sb_get_val(" ?recalias", rtab)
                 )),
-                || if (!(xa_sb_has_p(xa_ref_low(rawret), tpset)).is_none()) {
+                || if (!((xa_sb_has_p(xa_ref_low(rawret), tpset)).is_none())) {
                     None
                 } else {
                     tail(xa_ref_ctr_alias_pred(rawret, sym("result"), rtab, tnames, tpset, ctx))
@@ -2171,7 +2172,7 @@ pub fn xa_ref_promote_fields(fs: Val, tnames: Val, tpset: Val, acc: Val) -> Val 
         } else {
             let fnm = xa_ref_low(sp);
             let ar = xa_sb_get_val(fnm, tnames);
-            let prom = (if numberp(ar) { (ar == 0) } else { (if ((!(xa_sb_has_p(fnm, tpset)).is_none()) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) });
+            let prom = (if numberp(ar) { (ar == 0) } else { (if ((!((xa_sb_has_p(fnm, tpset)).is_none())) && (fnm.len() > 0) && (!(al_at(fnm, 0) == 33))) { true } else { xa_mac_promotable_builtin_p(fnm) }) });
             xa_ref_promote_fields(tail(fs), tnames, tpset, cons((if al_truthy(&(prom)) { vec![string_to_symbol(fnm), sp] } else { sp }), acc))
         }
     }
@@ -2238,7 +2239,7 @@ pub fn xa_ref_field_texpr_p(texpr: Val, tnames: Val, tpset: Val) -> Val {
         true
     } else if symbolp(texpr) {
         let nm = xa_ref_low(texpr);
-        ((string_find(nm, "/", 0) >= 0) || (!(xa_sb_has_p(nm, tnames)).is_none()))
+        ((string_find(nm, "/", 0) >= 0) || (!((xa_sb_has_p(nm, tnames)).is_none())))
     } else {
         None
     }
@@ -2287,7 +2288,7 @@ pub fn xa_ref_rw_type_form(f: Val, tnames: Val) -> Val {
         let kind = xa_ref_spec_kind(tgt, tnames, tpset);
         if (kind == 2) {
             vec![head(f), hdr, head(tgt)]
-        } else if (al_truthy(&(xa_rec_type_p(tgt))) || (!(xa_ref_ctr_parts(tgt, tnames)).is_none())) {
+        } else if (al_truthy(&(xa_rec_type_p(tgt))) || (!((xa_ref_ctr_parts(tgt, tnames)).is_none()))) {
             vec![head(f), hdr, xa_rec_strip_ref(tgt, tnames, tpset)]
         } else {
             f
@@ -3200,7 +3201,7 @@ pub fn xa_ref_names_alias_loop(stk: Val, rtab: Val, skip: Val) -> Val {
     } else if (symbolp(head(stk)) &&
         (!head(stk).is_none()) &&
         (xa_ref_low(head(stk)) == skip).is_none() &&
-        (!(xa_sb_has_p(xa_ref_low(head(stk)), rtab)).is_none())) {
+        (!((xa_sb_has_p(xa_ref_low(head(stk)), rtab)).is_none()))) {
         xa_ref_low(head(stk))
     } else {
         xa_ref_names_alias_loop(tail(stk), rtab, skip)
@@ -3319,13 +3320,13 @@ pub fn xa_ref_rec_alias_step(forms: Val, set_2: Val, added: Val) -> Val {
                 al_truthy(&(xa_proper_list_p(f))) &&
                 (xa_list_len(f) == 3) &&
                 symbolp(nth(2, f)) &&
-                (!(nth(2, f)).is_none()) &&
-                (!(xa_sb_has_p(xa_ref_low(nth(2, f)), set_2)).is_none())) {
+                (!((nth(2, f)).is_none())) &&
+                (!((xa_sb_has_p(xa_ref_low(nth(2, f)), set_2)).is_none()))) {
             xa_ref_type_form_name(nth(1, f))
         } else {
             ""
         };
-        if ((nm == "") || (!(xa_sb_has_p(nm, set_2)).is_none())) {
+        if ((nm == "") || (!((xa_sb_has_p(nm, set_2)).is_none()))) {
             xa_ref_rec_alias_step(tail(forms), set_2, added)
         } else {
             xa_ref_rec_alias_step(tail(forms), xa_avl_put(nm, true, set_2), (added + 1))
@@ -3367,9 +3368,9 @@ pub fn xa_ref_rec_cyc_walk(todo: Val, start: Val, seen: Val, ratab: Val, ctab: V
             true
         } else if al_truthy(&(xa_rec_type_p(u))) {
             xa_ref_rec_cyc_walk(xa_append_fast(xa_ref_rec_leaves(vec![u], None), rest), start, seen, ratab, ctab, tnames, (n + 1))
-        } else if (!(xa_ref_ctr_elems(u, tnames)).is_none()) {
+        } else if (!((xa_ref_ctr_elems(u, tnames)).is_none())) {
             xa_ref_rec_cyc_walk(xa_append_fast(xa_ref_ctr_elems(u, tnames), rest), start, seen, ratab, ctab, tnames, (n + 1))
-        } else if (h.is_none() || (!(xa_sb_has_p(h, seen)).is_none())) {
+        } else if (h.is_none() || (!((xa_sb_has_p(h, seen)).is_none()))) {
             xa_ref_rec_cyc_walk(rest, start, seen, ratab, ctab, tnames, (n + 1))
         } else {
             let rt = xa_rec_refine_target(u, ratab);
@@ -3731,7 +3732,7 @@ pub fn xa_ref_lower_rec(typ: Val, rtab: Val, tnames: Val, tps: Val) -> Val {
 pub fn xa_ref_lower_rec_core(typ: Val, rtab: Val, tnames: Val, tps: Val) -> Val {
     if al_truthy(&(xa_rec_type_p(typ))) {
         cons(head(typ), xa_ref_lower_rec_items(tail(typ), rtab, tnames, tps, None))
-    } else if (!(xa_ref_ctr_parts(typ, tnames)).is_none()) {
+    } else if (!((xa_ref_ctr_parts(typ, tnames)).is_none())) {
         cons(head(typ), xa_ref_lower_rec_list(tail(typ), rtab, tnames, tps, None))
     } else if (xa_ref_spec_kind(typ, tnames, tps) == 2) {
         cons(head(typ), cons(nth(1, typ), xa_ref_lam_eval(tail(tail(typ)), rtab, tnames, tps, None, None)))
@@ -3815,7 +3816,7 @@ pub fn xa_ref_chk_exported_loop(names: Val, rtab: Val, pm: Val) -> Val {
     } else {
         let nm = string_downcase(head(names));
         let sl = xa_mod_last_slash(nm, 0, -1);
-        let hit = if ((sl < 0) || (!(xa_mod_priv_hit(nm, pm)).is_none())) {
+        let hit = if ((sl < 0) || (!((xa_mod_priv_hit(nm, pm)).is_none()))) {
             None
         } else {
             xa_ref_priv_hit(vec![xa_sb_get_val(head(names), rtab)], pm)
@@ -3852,7 +3853,7 @@ pub fn xa_ref_chk_exported_recs(forms: Val, rtab: Val, tn: Val, pm: Val) -> Val 
         al_truthy(&(xa_ref_ctr_alias_form_p(head(forms), rtab)))) {
         let f = head(forms);
         let nm = xa_ref_type_form_name(nth(1, f));
-        let hit = if ((xa_mod_last_slash(nm, 0, -1) < 0) || (!(xa_mod_priv_hit(nm, pm)).is_none())) {
+        let hit = if ((xa_mod_last_slash(nm, 0, -1) < 0) || (!((xa_mod_priv_hit(nm, pm)).is_none()))) {
             None
         } else {
             xa_ref_priv_hit(xa_ref_rec_reach(vec![nth(2, f)], None, rtab, tn, xa_ref_hdr_tpset(nth(1, f)), None, 0), pm)
@@ -3878,8 +3879,8 @@ pub fn xa_ref_ctr_alias_form_p(f: Val, rtab: Val) -> Val {
                         (
                             symbolp(nth(1, f)) &&
                             (
-                                (!(nth(1, f)).is_none()) &&
-                                (!(xa_sb_get_val(xa_ref_low(nth(1, f)), xa_sb_get_val(" ?ctralias", rtab))).is_none())
+                                (!((nth(1, f)).is_none())) &&
+                                (!((xa_sb_get_val(xa_ref_low(nth(1, f)), xa_sb_get_val(" ?ctralias", rtab))).is_none()))
                             )
                         )
                     )
@@ -3912,14 +3913,14 @@ pub fn xa_ref_rec_reach(todo: Val, seen: Val, rtab: Val, tn: Val, tps: Val, acc:
             xa_rec_refine_target(u, xa_sb_get_val(" ?recalias", rtab))
         };
         let key = xa_ref_low2((if pairp(u) { head(u) } else { u }));
-        let ct = if ((!rt.is_none()) || symbolp(u).is_none() || (!(xa_sb_has_p(key, tps)).is_none())) {
+        let ct = if ((!rt.is_none()) || symbolp(u).is_none() || (!((xa_sb_has_p(key, tps)).is_none()))) {
             None
         } else {
             xa_sb_get_val(key, xa_sb_get_val(" ?ctralias", rtab))
         };
-        if (al_truthy(&(xa_rec_type_p(u))) || (!(xa_ref_ctr_elems(u, tn)).is_none())) {
+        if (al_truthy(&(xa_rec_type_p(u))) || (!((xa_ref_ctr_elems(u, tn)).is_none()))) {
             xa_ref_rec_reach(xa_append_fast(xa_ref_type_kids(u, tn), tail(todo)), seen, rtab, tn, tps, acc, (n + 1))
-        } else if (((!rt.is_none()) || (!ct.is_none())) && (!(xa_sb_has_p(key, seen)).is_none())) {
+        } else if (((!rt.is_none()) || (!ct.is_none())) && (!((xa_sb_has_p(key, seen)).is_none()))) {
             xa_ref_rec_reach(tail(todo), seen, rtab, tn, tps, acc, (n + 1))
         } else if (!rt.is_none()) {
             xa_ref_rec_reach(xa_append_fast(xa_ref_rec_leaves(vec![rt], None), tail(todo)), xa_avl_put(key, true, seen), rtab, tn, tps, acc, (n + 1))
@@ -3943,7 +3944,7 @@ pub fn xa_ref_priv_hit(stk: Val, pm: Val) -> Val {
         let x = head(stk);
         if pairp(x) {
             xa_ref_priv_hit(cons(head(x), cons(tail(x), tail(stk))), pm)
-        } else if (symbolp(x) && (!x.is_none()) && (!(xa_mod_priv_hit(xa_ref_low(x), pm)).is_none())) {
+        } else if (symbolp(x) && (!x.is_none()) && (!((xa_mod_priv_hit(xa_ref_low(x), pm)).is_none()))) {
             xa_mod_priv_hit(xa_ref_low(x), pm)
         } else {
             xa_ref_priv_hit(tail(stk), pm)

@@ -45,7 +45,7 @@ fun xarCgeMTwin(vararg forms: Any?): Any? {
         when {
             (symbolp(x) && x != null) -> {
                 val s = x.toString()
-                if (s.length > 6L && stringEqAt(stringDowncase(s), 0L, "xar-l-") != null) {
+                if (s.length > 6L && (stringEqAt(stringDowncase(s), 0L, "xar-l-")) != null) {
                     sym("xar-" + lang + "-" + sub(s, 6L, s.length))
                 } else {
                     x
@@ -390,7 +390,7 @@ private fun alInit17() {
 
 // Ensure a Go identifier is non-empty, not underscore-only, does not start with a digit, and appends `_` on keyword collisions.
 fun xarGoFixHead(s: Any?, kw: Any?): Any? {
-    val s1 = if (s.size == 0L || xarGoAllUnderP(s, 0L, s.size) != null) "v_" else s
+    val s1 = if (s.size == 0L || (xarGoAllUnderP(s, 0L, s.size)) != null) "v_" else s
     val c0 = s1[0]
     val s2 = if (c0 >= 48L && c0 <= 57L) "_" + s1 else s1
     if (kw.containsKey(s2)) {
@@ -431,7 +431,7 @@ fun xarGoSanitizeIdentBase(raw: Any?, kw: Any?): Any? {
     } else {
         val n = raw.size
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/" || bytesFindByte(raw, 0L, 47L) < 0L) -1L else xarLastSlashLoop(raw, 0L, n, -1L)
-        if (sl > 0L && (sl + 1L) < n && xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null) {
+        if (sl > 0L && (sl + 1L) < n && (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null) {
             val pfx = sub(raw, 0L, sl)
             val mem = sub(raw, sl + 1L, n)
             return xarGoFmtModPath(pfx, kw) + "." + xarGoSanitizeIdent(mem, kw)
@@ -775,7 +775,7 @@ fun xarGoLookupPascal(raw: Any?, env: Any?, stbl: Any?, kw: Any?): Any? {
         val qlow = tmod + "/" + stringDowncase(mem)
         val hit = if (stbl == null) null else stbl["__pascal_" + qlow]
         val mbase = if (hit == null) xarPascalLoop(mem, 0L, mem.size, true, null) else hit
-        if (xarGoSoleModP(tmod, stbl) != null) {
+        if ((xarGoSoleModP(tmod, stbl)) != null) {
             return xarGoFixHead(mbase, kw)
         } else {
             return xarGoFixHead(xarGoModPascalPfx(tmod, kw) + "__" + mbase, kw)
@@ -785,8 +785,8 @@ fun xarGoLookupPascal(raw: Any?, env: Any?, stbl: Any?, kw: Any?): Any? {
         val sl = if (raw == "/" || raw == "fx/" || raw == "f64/") -1L else xarLastSlashLoop(raw, 0L, n, -1L)
         if (sl > 0L &&
             (sl + 1L) < n &&
-            xarQualPrefixOk(raw, sub(raw, 0L, sl), kw) != null &&
-            !(xarTopTypeP(raw, stbl) != null)) {
+            (xarQualPrefixOk(raw, sub(raw, 0L, sl), kw)) != null &&
+            !((xarTopTypeP(raw, stbl)) != null)) {
             val pfx = sub(raw, 0L, sl)
             val mem_2 = sub(raw, sl + 1L, n)
             val low = stringDowncase(raw)
@@ -811,7 +811,7 @@ fun xarGoEnvLookup(raw: Any?, env: Any?, stbl: Any?): Any? {
         val kw = xarEnvKw(env)
         val (tmod, mem) = xarResolveModSym(raw, null, env, stbl)
         if (tmod != null) {
-            if (xarGoSoleModP(tmod, stbl) != null) {
+            if ((xarGoSoleModP(tmod, stbl)) != null) {
                 return xarGoSanitizeIdent(mem, kw)
             } else {
                 return xarGoFixHead(xarGoModFlatPfx(tmod, kw) + "__" + xarGoSanitizeIdent(mem, kw), kw)
@@ -898,7 +898,7 @@ fun xarGoCollectModFlatDefs(forms: Any?, kw: Any?, mlow: Any?, stbl: Any?, used:
                 (f.first == "defmacro" && symbolp(cadr(f))))) {
             val (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
             val baseFn = xarGoSanitizeIdent(fraw, kw)
-            val flatFn = if (xarGoSoleModP(mlow, stbl) != null) baseFn else xarGoFixHead(xarGoModFlatPfx(mlow, kw) + "__" + baseFn, kw)
+            val flatFn = if ((xarGoSoleModP(mlow, stbl)) != null) baseFn else xarGoFixHead(xarGoModFlatPfx(mlow, kw) + "__" + baseFn, kw)
             return xarGoCollectModFlatDefs(rem, kw, mlow, stbl, (used + (flatFn to true)))
         } else {
             return xarGoCollectModFlatDefs(rem, kw, mlow, stbl, used)
@@ -926,7 +926,7 @@ fun xarGoCollectTopDefs(forms: Any?, kw: Any?, curmod: Any?, stbl: Any?, used: A
                     val (_fsym, fraw, _tps) = xarSplitFnHdr(cadr(f))
                     val baseFn = xarGoSanitizeIdent(fraw, kw)
                     val u1 = (used + (baseFn to true))
-                    val u2 = if (curmod != null && !(xarGoSoleModP(curmod, stbl) != null)) (u1 + (xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + baseFn, kw) to true)) else u1
+                    val u2 = if (curmod != null && !((xarGoSoleModP(curmod, stbl)) != null)) (u1 + (xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + baseFn, kw) to true)) else u1
                     return xarGoCollectTopDefs(rem, kw, curmod, stbl, u2)
                 }
                 (hn == "module" && flen >= 2L && symbolp(cadr(f))) -> {
@@ -956,7 +956,7 @@ fun xarGoSeedDefNames(forms: Any?, rmap: Any?, kw: Any?, curmod: Any?, stbl: Any
                 (f.first == "defmacro" && symbolp(cadr(f))))) {
             val (_fsym, raw, _tps) = xarSplitFnHdr(cadr(f))
             val base = xarGoSanitizeIdent(raw, kw)
-            val nm = if (curmod != null && !(xarGoSoleModP(curmod, stbl) != null)) xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + base, kw) else base
+            val nm = if (curmod != null && !((xarGoSoleModP(curmod, stbl)) != null)) xarGoFixHead(xarGoModFlatPfx(curmod, kw) + "__" + base, kw) else base
             return xarGoSeedDefNames(forms.second, (rmap + (raw to nm)), kw, curmod, stbl)
         } else {
             return xarGoSeedDefNames(forms.second, rmap, kw, curmod, stbl)
@@ -1006,7 +1006,7 @@ fun xarGoRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
         xarT12SymLitP(ty) != null -> {
             return xarT12SymUnionAlsym(listOf(xarT12SymLitName(ty)))
         }
-        xarT12RefineP(ty, stbl, xarEnvToModCtx(env)) != null -> {
+        (xarT12RefineP(ty, stbl, xarEnvToModCtx(env))) != null -> {
             return xarT12RefineDecorate(
                 xarGoRenderTypeTp(xarT12RefineBase(ty), kw, env, stbl, tpset),
                 xarT12RefineNote(ty),
@@ -1019,7 +1019,7 @@ fun xarGoRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
         xarT18bDynTypeP(ty) != null -> {
             return xarT18bRenderDynType(ty, "go", kw, env, stbl, effTp)
         }
-        xarT15ProjectionTrait(ty, stbl) != null -> {
+        (xarT15ProjectionTrait(ty, stbl)) != null -> {
             return xarT15GoProjType(ty, kw, env, stbl, effTp)
         }
         symbolp(ty) -> {
@@ -1034,25 +1034,25 @@ fun xarGoRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
                         return xarGoPascalIdent(nm, kw)
                     }
                 }
-                xarStrEq2(nm, "i64", "fixnum") != null -> {
+                (xarStrEq2(nm, "i64", "fixnum")) != null -> {
                     return "int64"
                 }
                 nm == "int" -> {
                     return xarT11IntName(stbl, "go")
                 }
-                xarStrEq2(nm, "num", "number") != null -> {
+                (xarStrEq2(nm, "num", "number")) != null -> {
                     return "any"
                 }
-                xarStrEq2(nm, "f64", "float") != null -> {
+                (xarStrEq2(nm, "f64", "float")) != null -> {
                     return "float64"
                 }
-                xarStrEq2(nm, "bool", "boolean") != null -> {
+                (xarStrEq2(nm, "bool", "boolean")) != null -> {
                     return "bool"
                 }
                 (nm == "str" || nm == "string" || nm == "slice") -> {
                     return "string"
                 }
-                xarStrEq2(nm, "sym", "symbol") != null -> {
+                (xarStrEq2(nm, "sym", "symbol")) != null -> {
                     return "AlSym"
                 }
                 nm == "f64-vec" -> {
@@ -1127,7 +1127,7 @@ fun xarGoRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
                         vlen < 0L -> {
                             return "[]" + elem
                         }
-                        xarStrContainsP(elem, "/* len=") != null -> {
+                        (xarStrContainsP(elem, "/* len=")) != null -> {
                             return "[]" + xarLenCmt(vlen) + " " + elem
                         }
                         else -> {
@@ -1167,7 +1167,7 @@ fun xarGoRenderTypeTp(ty0: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?): 
                         return "[]any"
                     }
                 }
-                xarStrEq2(hn, "fn", "function") != null -> {
+                (xarStrEq2(hn, "fn", "function")) != null -> {
                     val ps = if (pairp(args) && xarProperListP(args.first) != null) xarGoRenderTypeList(args.first, kw, env, stbl, tpset, null) else null
                     val rt = if (pairp(args) && pairp(args.second)) xarGoRenderRetTypeTp(cadr(args), kw, env, stbl, tpset) else "any"
                     if (rt.size == 0L) {
@@ -1572,9 +1572,10 @@ fun xarGoWrapRecv(s: Any?): Any? {
         return "nil"
     } else {
         val c0 = s[0]
-        val c1 = s[-1]
         if (c0 == 45L ||
-            (xarStrContainsP(s, " ") != null && !(c0 == 40L && c1 == 41L) && !(c0 == 91L && c1 == 93L))) {
+            ((xarStrContainsP(s, " ")) != null &&
+                !((xarBalancedWrapP(s, 40L, 41L)) != null) &&
+                !((xarBalancedWrapP(s, 91L, 93L)) != null))) {
             return "(" + s + ")"
         } else {
             return s
@@ -1605,7 +1606,7 @@ fun xarGoRenderCond(expr: Any?, env: Any?, stbl: Any?): Any? {
         (!(local != null) && hn == "not" && n == 1L) -> {
             return "(!" + xarGoWrapRecv(xarGoRenderCond(args.first, env, stbl)) + ")"
         }
-        (!(local != null) && xarStrEq2(hn, "and", "or") != null && n >= 2L) -> {
+        (!(local != null) && (xarStrEq2(hn, "and", "or")) != null && n >= 2L) -> {
             return xarFmtBinChain(
                 xarGoRenderCondList(args, env, stbl, null),
                 if (hn == "and") "&&" else "||",
@@ -1615,7 +1616,7 @@ fun xarGoRenderCond(expr: Any?, env: Any?, stbl: Any?): Any? {
         }
         else -> {
             val s = xarGoRenderExpr(expr, env, stbl)
-            if (xarStaticBoolP(expr, env) != null) {
+            if ((xarStaticBoolP(expr, env)) != null) {
                 return s
             } else {
                 return "alTruthy(" + s + ")"
@@ -1638,7 +1639,7 @@ fun xarGoRenderAndor(hn: Any?, args: Any?, env: Any?, stbl: Any?): Any? {
         n == 1L -> {
             return xarGoRenderExpr(args.first, env, stbl)
         }
-        xarAllStaticBoolP(args, env) != null -> {
+        (xarAllStaticBoolP(args, env)) != null -> {
             val vals = xarGoRenderExprList(args, env, stbl, null)
             return xarFmtBinChain(vals, if (hn == "and") "&&" else "||", "\t", 96L)
         }
@@ -1767,7 +1768,7 @@ fun xarGoRenderInfixRaw(hn: Any?, args: Any?, env: Any?, stbl: Any?): Any? {
         (xarGoCmpOpP(op) != null && n >= 3L) -> {
             return xarGoRenderCmpChain(op, xarGoRenderExprList(args, env, stbl, null), null)
         }
-        (xarStrEq2(hn, "fxshl", "fxshr") != null && n == 2L) -> {
+        ((xarStrEq2(hn, "fxshl", "fxshr")) != null && n == 2L) -> {
             val a0 = xarGoRenderExpr(args.first, env, stbl)
             val a1 = xarGoRenderExpr(cadr(args), env, stbl)
             val fn = if (hn == "fxshl") "alShl" else "alShr"
@@ -1867,7 +1868,7 @@ private fun alInit77() {
                 if (stringp(tyStr) &&
                     stringp(adtName) &&
                     tyStr.size > adtName.size &&
-                    stringEqAt(tyStr, 0L, adtName + xarLPick("[", "<")) != null) {
+                    (stringEqAt(tyStr, 0L, adtName + xarLPick("[", "<"))) != null) {
                     sub(tyStr, adtName.size, tyStr.size)
                 } else {
                     ""
@@ -1923,7 +1924,7 @@ fun xarGoRenderCallArgs(xs: Any?, ptys: Any?, env: Any?, stbl: Any?, acc: Any?):
                     (et != null &&
                         pairp(a) &&
                         symbolp(a.first) &&
-                        xarAdtCtorHeadP(a.first.toString(), env, stbl) != null) -> {
+                        (xarAdtCtorHeadP(a.first.toString(), env, stbl)) != null) -> {
                         xarGoRenderAdtLitTy(
                             a.first.toString(),
                             a.second,
@@ -1935,7 +1936,7 @@ fun xarGoRenderCallArgs(xs: Any?, ptys: Any?, env: Any?, stbl: Any?, acc: Any?):
                     (et != null &&
                         symbolp(a) &&
                         xarEnvRmap(env)[a.toString()] == null &&
-                        xarAdtZeroFieldInP(a, env, stbl) != null) -> {
+                        (xarAdtZeroFieldInP(a, env, stbl)) != null) -> {
                         xarGoRenderAdtLitTy(
                             a.toString(),
                             null,
@@ -2048,24 +2049,24 @@ fun xarGoRenderRetExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
             rty.size > 0L &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            xarAdtCtorHeadP(expr.first.toString(), env, stbl) != null) -> {
+            (xarAdtCtorHeadP(expr.first.toString(), env, stbl)) != null) -> {
             return xarGoRenderAdtLitTy(expr.first.toString(), expr.second, env, stbl, rty)
         }
         (stringp(rty) &&
             rty.size > 0L &&
             symbolp(expr) &&
             xarEnvRmap(env)[expr.toString()] == null &&
-            xarAdtZeroFieldInP(expr, env, stbl) != null) -> {
+            (xarAdtZeroFieldInP(expr, env, stbl)) != null) -> {
             return xarGoRenderAdtLitTy(expr.toString(), null, env, stbl, rty)
         }
         (rty == "bool" &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            xarStrEq2(expr.first.toString(), "and", "or") != null &&
+            (xarStrEq2(expr.first.toString(), "and", "or")) != null &&
             xarEnvRmap(env)[expr.first.toString()] == null &&
             xarProperListP(expr.second) != null &&
             xarProperListLen(expr.second) >= 2L &&
-            !(xarAllStaticBoolP(expr.second, env) != null)) -> {
+            !((xarAllStaticBoolP(expr.second, env)) != null)) -> {
             return xarGoRenderCond(expr, env, stbl)
         }
         (stringp(rty) && rty.size > 0L) -> {
@@ -2140,7 +2141,7 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
         (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)),
         "alEq"(2L, "eq"),
         "alEqual"(2L, "equal"),
-        (xarStrEq2(hn, "/", "fx/") != null && n >= 2L)(
+        ((xarStrEq2(hn, "/", "fx/")) != null && n >= 2L)(
             run {
                 val vals = xarGoRenderExprList(args, env, stbl, null)
                 val folded = xarRenderHelperFold("alDiv", vals.second, vals.first)
@@ -2151,7 +2152,7 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
                 }
             }
         ),
-        (xarStrEq2(hn, "mod", "fxmod") != null && n >= 2L)(
+        ((xarStrEq2(hn, "mod", "fxmod")) != null && n >= 2L)(
             run {
                 val vals = xarGoRenderExprList(args, env, stbl, null)
                 xarRenderHelperFold("alMod", vals.second, vals.first)
@@ -2165,9 +2166,9 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
                 val c = xarGoRenderCond(args.first, env, stbl)
                 val th = xarGoRenderExpr(cadr(args), env, stbl)
                 val el = if (n >= 3L) xarGoRenderExpr(cddr(args).first, env, stbl) else "nil"
-                if (xarStrContainsP(c, "\n") != null ||
-                    xarStrContainsP(th, "\n") != null ||
-                    xarStrContainsP(el, "\n") != null) {
+                if ((xarStrContainsP(c, "\n")) != null ||
+                    (xarStrContainsP(th, "\n")) != null ||
+                    (xarStrContainsP(el, "\n")) != null) {
                     xarGoRenderIife(expr, env, stbl)
                 } else {
                     "func() any { if " + c + " { return " + th + " }; return " + el + " }()"
@@ -2184,8 +2185,8 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
             "i32-vec-from-list", "u8-vec-from-list"
         ),
         "alVecSum"(1L, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum"),
-        (xarStrEq2(hn, "map-get", "get") != null && n == 2L)(xarT15GoRenderMapRead(hn, args, env, stbl)),
-        (xarStrEq2(hn, "map-get-or", "get-or") != null && n == 3L)(xarT15GoRenderMapRead(hn, args, env, stbl)),
+        ((xarStrEq2(hn, "map-get", "get")) != null && n == 2L)(xarT15GoRenderMapRead(hn, args, env, stbl)),
+        ((xarStrEq2(hn, "map-get-or", "get-or")) != null && n == 3L)(xarT15GoRenderMapRead(hn, args, env, stbl)),
         "alVecGetOr"(3L, "vec-get-or", "pvec-get-or"),
         "alListHeadOr"(2L, "list-head-or"),
         "alHas"(2L, "map-has", "has"),
@@ -2319,7 +2320,7 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
                     (hn == "setq" && !(xarProperListLen(args) == 2L && symbolp(args.first))) -> {
                         "nil"
                     }
-                    (xarStrEq2(hn, "mv-let", "bind") != null && !(pairp(args) && pairp(args.second))) -> {
+                    ((xarStrEq2(hn, "mv-let", "bind")) != null && !(pairp(args) && pairp(args.second))) -> {
                         "nil"
                     }
                     ((hn == "let" ||
@@ -2366,7 +2367,7 @@ fun xarGoRenderExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
             return xarGoEscapeStr(expr)
         }
         symbolp(expr) -> {
-            if (xarEnvRmap(env)[expr.toString()] == null && xarAdtZeroFieldInP(expr, env, stbl) != null) {
+            if (xarEnvRmap(env)[expr.toString()] == null && (xarAdtZeroFieldInP(expr, env, stbl)) != null) {
                 return xarGoAdtVname(expr.toString(), env, stbl, xarEnvKw(env)) + "{}"
             } else {
                 return xarGoEnvLookup(expr.toString(), env, stbl)
@@ -2450,7 +2451,7 @@ private fun alInit92() {
                     val lt = stbl[xarLPick("__go_ltype_", "__cpp_ltype_") + scrut]
                     (stringp(lt) &&
                         (lt == sname ||
-                            (lt.size > sname.size && stringEqAt(lt, 0L, sname + xarLPick("[", "<")) != null)))
+                            (lt.size > sname.size && (stringEqAt(lt, 0L, sname + xarLPick("[", "<"))) != null)))
                 }
             }
         ),
@@ -2523,7 +2524,7 @@ fun xarGoPatStruct(hn: Any?, fields: Any?, args: Any?, scrut: Any?, env: Any?, s
     val kw = xarGoStblKw(stbl)
     val sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
     val isSingle = xarGoSingleAdtP(hn, env, stbl)
-    val direct = (isSingle != null && xarGoScrutIsStructP(scrut, sname, stbl) != null)
+    val direct = (isSingle != null && (xarGoScrutIsStructP(scrut, sname, stbl)) != null)
     val hdr = run {
         when {
             direct != null -> {
@@ -2604,7 +2605,7 @@ fun xarGoPatCond(pat: Any?, scrut: Any?, env: Any?, stbl: Any?): Any? {
                 nm == "t" -> {
                     return "(" + scrut + " == true)"
                 }
-                xarAdtZeroFieldInP(pat, env, stbl) != null -> {
+                (xarAdtZeroFieldInP(pat, env, stbl)) != null -> {
                     return xarGoPatStruct(nm, null, null, scrut, env, stbl)
                 }
                 else -> {
@@ -2641,7 +2642,7 @@ fun xarGoPatCond(pat: Any?, scrut: Any?, env: Any?, stbl: Any?): Any? {
                 hn == "vec" -> {
                     return xarGoPatVec(args, 0L, xarProperListLen(args), scrut, env, stbl, null)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     return xarGoPatStruct(hn, xarStblGetFieldsIn(hn, env, stbl), args, scrut, env, stbl)
                 }
                 else -> {
@@ -2734,7 +2735,7 @@ fun xarGoPatCollectBinds(pat: Any?, access: Any?, env: Any?, stbl: Any?, acc: An
         }
         symbolp(pat) -> {
             val nm = pat.toString()
-            if (nm == "_" || nm == "nil" || nm == "t" || xarAdtZeroFieldInP(pat, env, stbl) != null) {
+            if (nm == "_" || nm == "nil" || nm == "t" || (xarAdtZeroFieldInP(pat, env, stbl)) != null) {
                 return acc
             } else {
                 return Pair(Pair(pat, access), acc)
@@ -2766,10 +2767,10 @@ fun xarGoPatCollectBinds(pat: Any?, access: Any?, env: Any?, stbl: Any?, acc: An
                 hn == "vec" -> {
                     return xarGoPatCollectVecBinds(args, 0L, access, env, stbl, acc)
                 }
-                xarStblHasInP(hn, env, stbl) != null -> {
+                (xarStblHasInP(hn, env, stbl)) != null -> {
                     val sname = xarGoPatStructName(hn, access, env, stbl, xarGoStblKw(stbl))
                     val isSingle = xarGoSingleAdtP(hn, env, stbl)
-                    val direct = (isSingle != null && xarGoScrutIsStructP(access, sname, stbl) != null)
+                    val direct = (isSingle != null && (xarGoScrutIsStructP(access, sname, stbl)) != null)
                     return xarGoPatCollectStructBinds(
                         sname,
                         direct,
@@ -2834,18 +2835,18 @@ fun xarGoPatCollectStructBindsDirect(fields: Any?, args: Any?, sv: Any?, env: An
 fun xarGoMatchStructPatInfo(pat: Any?, scrut: Any?, env: Any?, stbl: Any?): Any? {
     val kw = xarGoStblKw(stbl)
     when {
-        (symbolp(pat) && xarAdtZeroFieldInP(pat, env, stbl) != null) -> {
+        (symbolp(pat) && (xarAdtZeroFieldInP(pat, env, stbl)) != null) -> {
             val hn = pat.toString()
             val sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
             val isSingle = xarGoSingleAdtP(hn, env, stbl)
-            val direct = (isSingle != null && xarGoScrutIsStructP(scrut, sname, stbl) != null)
+            val direct = (isSingle != null && (xarGoScrutIsStructP(scrut, sname, stbl)) != null)
             return listOf(true, sname, null, null, isSingle, direct)
         }
-        (pairp(pat) && symbolp(pat.first) && xarStblHasInP(pat.first.toString(), env, stbl) != null) -> {
+        (pairp(pat) && symbolp(pat.first) && (xarStblHasInP(pat.first.toString(), env, stbl)) != null) -> {
             val hn = pat.first.toString()
             val sname = xarGoPatStructName(hn, scrut, env, stbl, kw)
             val isSingle = xarGoSingleAdtP(hn, env, stbl)
-            val direct = (isSingle != null && xarGoScrutIsStructP(scrut, sname, stbl) != null)
+            val direct = (isSingle != null && (xarGoScrutIsStructP(scrut, sname, stbl)) != null)
             return listOf(true, sname, xarStblGetFieldsIn(hn, env, stbl), pat.second, isSingle, direct)
         }
         else -> {
@@ -2975,7 +2976,7 @@ fun xarGoRenderRetMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?
         } else {
             val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
             val body = if (rawBody == null) listOf(null) else rawBody
-            if (xarPatHasOrBindsInP(pat, env, stbl) != null) {
+            if ((xarPatHasOrBindsInP(pat, env, stbl)) != null) {
                 val alts = xarPatExpandOrsIn(pat, env, stbl)
                 if (hasG != null) {
                     return xarGoRenderRetMatchOrGuarded(
@@ -3044,7 +3045,7 @@ fun xarGoRenderRetMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?
                             }
                             else -> {
                                 val subC = if (subConds.second == null) subConds.first else xarFmtBinChain(subConds, "&&", "\t", 92L)
-                                val svUsed = (bnds != null || xarStrContainsP(subC, sv) != null)
+                                val svUsed = (bnds != null || (xarStrContainsP(subC, sv)) != null)
                                 val svLhs = if (svUsed != null) sv else "_"
                                 val pad2 = xarGoIndent(lvl + 2L)
                                 val (env2, bndS) = xarGoEmitPatBinds(bnds, lvl + 2L, envS, null)
@@ -3154,7 +3155,7 @@ fun xarGoRenderMatchClauses(scrut: Any?, clauses: Any?, mode: Any?, lvl: Any?, e
             } else {
                 val (pat, hasG, guard, rawBody) = xarSplitMatchClause(cl)
                 val body = if (rawBody == null) listOf(null) else rawBody
-                if (xarPatHasOrBindsInP(pat, env, stbl) != null) {
+                if ((xarPatHasOrBindsInP(pat, env, stbl)) != null) {
                     val alts = xarPatExpandOrsIn(pat, env, stbl)
                     if (hasG != null) {
                         return xarGoRenderMatchOrGuarded(
@@ -3251,7 +3252,7 @@ fun xarGoCallStmtP(s: Any?): Any? {
         } &&
         run {
             val p = stringFind(s, "(", 0L)
-            (p > 0L && !(xarStrContainsP(sub(s, 0L, p), " ") != null))
+            (p > 0L && !((xarStrContainsP(sub(s, 0L, p), " ")) != null))
         })
 }
 

@@ -101,22 +101,22 @@ fun xaAirLVnSpec(pt: Any?): Any? {
         !stringp(pt) -> {
             return null
         }
-        xaAirLVnPfxP(pt, "vecn:") != null -> {
+        (xaAirLVnPfxP(pt, "vecn:")) != null -> {
             return xaAirLVnMk("vec", sub(pt, 5L, pt.size))
         }
-        xaAirLVnPfxP(pt, "f64vn:") != null -> {
+        (xaAirLVnPfxP(pt, "f64vn:")) != null -> {
             return xaAirLVnMk("f64-vec", sub(pt, 6L, pt.size))
         }
-        xaAirLVnPfxP(pt, "i64vn:") != null -> {
+        (xaAirLVnPfxP(pt, "i64vn:")) != null -> {
             return xaAirLVnMk("i64-vec", sub(pt, 6L, pt.size))
         }
-        xaAirLVnPfxP(pt, "f32vn:") != null -> {
+        (xaAirLVnPfxP(pt, "f32vn:")) != null -> {
             return xaAirLVnMk("f32-vec", sub(pt, 6L, pt.size))
         }
-        xaAirLVnPfxP(pt, "i32vn:") != null -> {
+        (xaAirLVnPfxP(pt, "i32vn:")) != null -> {
             return xaAirLVnMk("i32-vec", sub(pt, 6L, pt.size))
         }
-        xaAirLVnPfxP(pt, "u8vn:") != null -> {
+        (xaAirLVnPfxP(pt, "u8vn:")) != null -> {
             return xaAirLVnMk("u8-vec", sub(pt, 5L, pt.size))
         }
         else -> {
@@ -304,10 +304,10 @@ fun xaAirLCmodStructGuardNonopt(varSym: Any?, pt: Any?, cmod: Any?): Any? {
                 numberp(nf) -> {
                     val tsym = sym(xaAirLCmodTagSymName(pt))
                     when {
-                        (xaTypStructAllF64P(pt, cmod) != null && nf >= 1L) -> {
+                        ((xaTypStructAllF64P(pt, cmod)) != null && nf >= 1L) -> {
                             return listOf("__xa_raw_f64_struct_p", varSym, nf, listOf("quote", tsym))
                         }
-                        (xaTypStructAllI64P(pt, cmod) != null && nf >= 1L) -> {
+                        ((xaTypStructAllI64P(pt, cmod)) != null && nf >= 1L) -> {
                             return listOf("__xa_raw_i64_struct_p", varSym, nf, listOf("quote", tsym))
                         }
                         else -> {
@@ -438,8 +438,8 @@ fun xaAirLCmodMemberGuardExpr(varSym: Any?, m: Any?, cmod: Any?): Any? {
         }
         else -> {
             val b = if (m.size > 1L && charCodeAt(m, 0L) == 33L) sub(m, 1L, m.size) else m
-            return (xaAirLCmodPrimGuardExpr(varSym, b) != null ||
-                xaAirLCmodStructGuardNonopt(varSym, b, cmod) != null)
+            return ((xaAirLCmodPrimGuardExpr(varSym, b)) != null ||
+                (xaAirLCmodStructGuardNonopt(varSym, b, cmod)) != null)
         }
     }
 }
@@ -464,8 +464,8 @@ fun xaAirLCmodOrGuardLoop(varSym: Any?, ms: Any?, cmod: Any?, acc: Any?): Any? {
 fun xaAirLCmodStrGuardExpr(varSym: Any?, pt: Any?, cmod: Any?): Any? {
     if (pt.size >= 5L && sub(pt, 0L, 4L) == "opt:") {
         val inner = xaAirLStripOptPfx(pt)
-        val ig = (xaAirLCmodPrimGuardExpr(varSym, inner) != null ||
-            xaAirLCmodStructGuardNonopt(varSym, inner, cmod) != null)
+        val ig = ((xaAirLCmodPrimGuardExpr(varSym, inner)) != null ||
+            (xaAirLCmodStructGuardNonopt(varSym, inner, cmod)) != null)
         if (ig == null) {
             return null
         } else {
@@ -691,7 +691,7 @@ fun xaAirLCmodCollectParams(ps: Any?, ptypes: Any?, allowbig: Any?, seen: Any?, 
                 nm == null -> {
                     return xaAirErr("air-lower: invalid parameter name")
                 }
-                xaSbHasP(nm, seen) != null -> {
+                (xaSbHasP(nm, seen)) != null -> {
                     return xaAirErr("air-lower: duplicate parameter " + nm)
                 }
                 else -> {
@@ -781,10 +781,10 @@ fun xaAirLCmodStructRetGuardNonopt(pt: Any?, cmod: Any?): Any? {
                 numberp(nf) -> {
                     val tsym = xaAirLCmodTagSymName(pt)
                     when {
-                        (xaTypStructAllF64P(pt, cmod) != null && nf >= 1L) -> {
+                        ((xaTypStructAllF64P(pt, cmod)) != null && nf >= 1L) -> {
                             return listOf("raw-f64-struct", nf, tsym)
                         }
-                        (xaTypStructAllI64P(pt, cmod) != null && nf >= 1L) -> {
+                        ((xaTypStructAllI64P(pt, cmod)) != null && nf >= 1L) -> {
                             return listOf("raw-i64-struct", nf, tsym)
                         }
                         else -> {
@@ -820,7 +820,7 @@ fun xaAirLCmodMemberRetGuard(m: Any?, cmod: Any?): Any? {
             return null
         }
         else -> {
-            return (xaAirLCmodStructRetGuardNonopt(m, cmod) != null || xaAirLCmodGuardKindStr(m) != null)
+            return ((xaAirLCmodStructRetGuardNonopt(m, cmod)) != null || xaAirLCmodGuardKindStr(m) != null)
         }
     }
 }
@@ -868,7 +868,7 @@ fun xaAirLCmodStructRetGuard(pt: Any?, cmod: Any?): Any? {
         }
         (pt.size >= 5L && sub(pt, 0L, 4L) == "opt:") -> {
             val inner = xaAirLStripOptPfx(pt)
-            val ig = (xaAirLCmodStructRetGuardNonopt(inner, cmod) != null || xaAirLGuardKindSym(inner) != null)
+            val ig = ((xaAirLCmodStructRetGuardNonopt(inner, cmod)) != null || xaAirLGuardKindSym(inner) != null)
             if (ig == null) {
                 return null
             } else {
@@ -940,11 +940,11 @@ fun xaAirLCmodBuildDef(fname: Any?, frec: Any?, cmod: Any?, ftypes: Any?, fncaps
             val rtype = if (fthit == null) 0L else xaAirLCmodGuardRetType(fname, fthit.second.second, cmod)
             val sguard = xaAirLCmodStructRetGuard(rtype, cmod)
             val symret = if (sguard == null) xaAirLCmodStructGuardExpr("__air_ret", rtype, cmod) else null
-            val guardP = (symret != null || xaAirLCmodHasStructParamP(ptypes, cmod) != null)
+            val guardP = (symret != null || (xaAirLCmodHasStructParamP(ptypes, cmod)) != null)
             val renameP = (guardP != null && xaAirLCmodAnyReservedParamP(oparams0))
             val params0 = if (renameP != null) xaAirLCmodGuardFreshParams(oparams0, 0L, null) else oparams0
             val body1 = if (renameP != null) listOf(Pair("let", Pair(xaTraceParamBnds(oparams0, params0, null), obody1))) else obody1
-            val tracedP = (tfn != null && xaTraceMatchesP(tfn, fname) != null)
+            val tracedP = (tfn != null && (xaTraceMatchesP(tfn, fname)) != null)
             val tr = if (tracedP != null) xaMaybeTraceFn(fname, params0, body1, cmod) else Pair(params0, body1)
             val useParams = tr.first
             val body3 = tr.second
@@ -1052,7 +1052,7 @@ fun xaAirLCmodBuildDef(fname: Any?, frec: Any?, cmod: Any?, ftypes: Any?, fncaps
 fun xaAirLCmodFbipSlot(fname: Any?, pnames: Any?, cmod: Any?): Any? {
     val pn = if (xaCmodO2P(cmod) != null) xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, null, null) else null
     val ut = xaCmodUtbl(cmod)
-    val uret = if (ut != null && xaSbHasP(" ?has_uniq", ut) != null) ut else null
+    val uret = if (ut != null && (xaSbHasP(" ?has_uniq", ut)) != null) ut else null
     when {
         uret == null -> {
             return pn
@@ -1153,7 +1153,7 @@ fun xaAirLCmodScanDefsLoop(names: Any?, funs: Any?, cmod: Any?, ftypes: Any?, fn
             fhit == null -> {
                 return xaAirLCmodScanDefsLoop(names.second, funs, cmod, ftypes, fncaps, tfn, fnSigs, defsRev)
             }
-            xaSbHasP(fname, fnSigs) != null -> {
+            (xaSbHasP(fname, fnSigs)) != null -> {
                 return xaAirErr("air-lower: duplicate function " + fname)
             }
             else -> {
@@ -1389,10 +1389,10 @@ fun xaAirLCwStJoin(a: Any?, b: Any?): Any? {
                 return listOf("r", lo, hi)
             }
         }
-        (a.first == "r" && b.first == "s" && xaAirLCwStSatP(a, b) != null) -> {
+        (a.first == "r" && b.first == "s" && (xaAirLCwStSatP(a, b)) != null) -> {
             return b
         }
-        (b.first == "r" && a.first == "s" && xaAirLCwStSatP(b, a) != null) -> {
+        (b.first == "r" && a.first == "s" && (xaAirLCwStSatP(b, a)) != null) -> {
             return a
         }
         else -> {
@@ -1627,7 +1627,7 @@ fun xaAirLCwSatP(k: Any?, g: Any?): Any? {
             }
         }
         xaAirLCwOptP(k) != null -> {
-            return (g == "list" && xaAirLCwSatP(k.second, "list") != null)
+            return (g == "list" && (xaAirLCwSatP(k.second, "list")) != null)
         }
         xaRecCwKP(g) != null -> {
             return xaRecCwSatP(k, g)
@@ -2001,13 +2001,13 @@ fun xaAirLCwCtxSetLogged(ctx: Any?, i: Any?, v: Any?, ev: Any?): Any? {
 // Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 // mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 fun xaAirLCwEscape(nm: Any?, ctx: Any?): Any? {
-    if (xaSbHasP(nm, ctx[0]) != null || xaCwhEligP(nm, ctx) != null) {
+    if ((xaSbHasP(nm, ctx[0])) != null || (xaCwhEligP(nm, ctx)) != null) {
         val lg = ctx[7]
         when {
             lg != null -> {
                 return xaAirLCwCtxSet(ctx, 7L, Pair("log", Pair(Pair("esc", nm), lg.second)))
             }
-            xaSbHasP(nm, ctx[3]) != null -> {
+            (xaSbHasP(nm, ctx[3])) != null -> {
                 return ctx
             }
             else -> {
@@ -2032,7 +2032,7 @@ fun xaAirLCwNoteCallRk(nm: Any?, inRk: Any?, ctx: Any?): Any? {
         return ctx
     } else {
         val cs = xaSbGetVal(nm, ctx[5])
-        if (cs != null && xaSbHasP(cur, cs) != null) {
+        if (cs != null && (xaSbHasP(cur, cs)) != null) {
             return ctx
         } else {
             return xaAirLCwCtxSet(
@@ -2049,7 +2049,7 @@ fun xaAirLCwNoteCallRk(nm: Any?, inRk: Any?, ctx: Any?): Any? {
 fun xaAirLCwBind(nm: Any?, k: Any?, env: Any?, ctx: Any?): Any? {
     val sq = env.second
     val vm = env.first
-    return Pair(Pair(if (xaBiAliasP(nm) != null) vm else (vm + (stringToSymbol(nm) to if (sq != null && xaSbHasP(nm, sq) != null) "none" else xaAirLCwK1(k))), sq), xaAirLCwEscape(nm, ctx))
+    return Pair(Pair(if (xaBiAliasP(nm) != null) vm else (vm + (stringToSymbol(nm) to if (sq != null && (xaSbHasP(nm, sq)) != null) "none" else xaAirLCwK1(k))), sq), xaAirLCwEscape(nm, ctx))
 }
 
 // Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
@@ -2164,10 +2164,10 @@ fun xaAirLCwSymKind(e: Any?, env: Any?, ctx: Any?): Any? {
             e == true -> {
                 return Pair("symbol", ctx)
             }
-            (xaSbHasP(nm, ctx[0]) != null || xaCwhEligP(nm, ctx) != null) -> {
+            ((xaSbHasP(nm, ctx[0])) != null || (xaCwhEligP(nm, ctx)) != null) -> {
                 return Pair("closure", xaAirLCwEscape(nm, ctx))
             }
-            xaSbHasP(nm, ctx[1]) != null -> {
+            (xaSbHasP(nm, ctx[1])) != null -> {
                 return Pair("closure", ctx)
             }
             nm == "nil" -> {
@@ -2259,7 +2259,7 @@ fun xaAirLCwBiHead(hd: Any?, env: Any?, ctx: Any?): Any? {
                 xaBiAliasP(hn) != null -> {
                     return xaBiName(hn)
                 }
-                xaSbHasP(hn, ctx[1]) != null -> {
+                (xaSbHasP(hn, ctx[1])) != null -> {
                     return null
                 }
                 else -> {
@@ -2277,8 +2277,8 @@ fun xaAirLCwNarrow(x: Any?, k: Any?, env: Any?): Any? {
     val cur = vm[x]
     val sq = env.second
     if (cur == null ||
-        (sq != null && xaSbHasP(symbolToString(x), sq) != null) ||
-        xaAirLCwSatP(cur, k) != null) {
+        (sq != null && (xaSbHasP(symbolToString(x), sq)) != null) ||
+        (xaAirLCwSatP(cur, k)) != null) {
         return env
     } else {
         return Pair((vm + (x to k)), sq)
@@ -2298,7 +2298,7 @@ fun xaAirLCwRefineAtom(tst: Any?, env: Any?, ctx: Any?): Any? {
             !(nth(1L, tst) == true) &&
             numberp(nth(2L, tst)) &&
             !(f64p(nth(2L, tst))) &&
-            xaAirLFixnumFits(nth(2L, tst)) != null &&
+            (xaAirLFixnumFits(nth(2L, tst))) != null &&
             nth(2L, tst) >= 1L &&
             symbolp(xaAirLUnwrapTagSym(nth(3L, tst))) &&
             (xaAirLUnwrapTagSym(nth(3L, tst))) != null) -> {
@@ -2433,11 +2433,11 @@ fun xaAirLCwCondHasDef(cls: Any?, env: Any?, fnSigs: Any?): Any? {
             return null
         }
         (pairp(cls.first) &&
-            run {
+            (run {
                 val tst = cls.first.first
-                (xaAirLCwCondDefaultP(tst, env.first, fnSigs) != null ||
+                ((xaAirLCwCondDefaultP(tst, env.first, fnSigs)) != null ||
                     (pairp(cls.first.second) && (numberp(tst) || stringp(tst))))
-            } != null) -> {
+            }) != null) -> {
             return true
         }
         else -> {
@@ -2464,7 +2464,7 @@ fun xaAirLCwPushCondRev(rcls: Any?, env: Any?, ctx: Any?, ks: Any?): Any? {
                 } else {
                     val tst = cl.first
                     val body = cl.second
-                    val dflt = (xaAirLCwCondDefaultP(tst, env.first, fnSigs) != null ||
+                    val dflt = ((xaAirLCwCondDefaultP(tst, env.first, fnSigs)) != null ||
                         (body != null && (numberp(tst) || stringp(tst))))
                     when {
                         (dflt != null && body == null) -> {
@@ -2587,7 +2587,7 @@ fun xaAirLCwThread(steps: Any?, env: Any?, ks: Any?, vs: Any?, ctx: Any?): Any? 
                     xaBiAliasP(hn) != null -> {
                         return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, Pair(listOf("bit", xaBiName(hn), argc), k1)), vs, ctx)
                     }
-                    xaSbHasP(hn, ctx[1]) != null -> {
+                    (xaSbHasP(hn, ctx[1])) != null -> {
                         if (argc == nth(0L, xaSbGetVal(hn, ctx[1]))) {
                             return xaAirLCwRun(xaAirLCwPushArgs(eargs, env, Pair(listOf("callt", hn, argc), k1)), vs, ctx)
                         } else {
@@ -2618,7 +2618,7 @@ fun xaAirLCwEvCall(hd: Any?, args: Any?, argc: Any?, env: Any?, ks: Any?, vs: An
         val isAl = (c0 == 95L && xaBiAliasP(hn) != null)
         when {
             ((hd == "vec" || (isAl != null && hd == "__xa_b_vec")) &&
-                (isAl != null || !(xaSbHasP(hn, ctx[1]) != null)) &&
+                (isAl != null || !((xaSbHasP(hn, ctx[1])) != null)) &&
                 (xaAirLCwVecLitKind(args, argc)) != null) -> {
                 return xaAirLCwRun(
                     xaAirLCwPushArgs(args, env, Pair(listOf("popn", argc, xaAirLCwVecLitKind(args, argc)), ks)),
@@ -2917,7 +2917,7 @@ fun xaAirLCwAndProofs(pg: Any?, kinds: Any?, old: Any?, acc: Any?): Any? {
         val ok = (pairp(old) &&
             old.first != null &&
             (pg.first == null ||
-                xaAirLCwSatP(if (pairp(kinds)) xaAirLCwK1(kinds.first) else "none", pg.first) != null))
+                (xaAirLCwSatP(if (pairp(kinds)) xaAirLCwK1(kinds.first) else "none", pg.first)) != null))
         return xaAirLCwAndProofs(
             pg.second,
             if (pairp(kinds)) kinds.second else null,
@@ -2932,7 +2932,7 @@ fun xaAirLCwAndProofs(pg: Any?, kinds: Any?, old: Any?, acc: Any?): Any? {
 fun xaAirLCwRecord(nm: Any?, kinds: Any?, ctx0: Any?): Any? {
     val lg = ctx0[7]
     if (lg != null) {
-        if (xaSbHasP(nm, ctx0[0]) != null || xaCwhEligP(nm, ctx0) != null) {
+        if ((xaSbHasP(nm, ctx0[0])) != null || (xaCwhEligP(nm, ctx0)) != null) {
             return xaAirLCwCtxSet(ctx0, 7L, Pair("log", Pair(Pair("rec", Pair(nm, kinds)), lg.second)))
         } else {
             return ctx0
@@ -2941,7 +2941,7 @@ fun xaAirLCwRecord(nm: Any?, kinds: Any?, ctx0: Any?): Any? {
         val ctx1 = xaCwhNote(nm, kinds, ctx0)
         val cs = ctx1[12]
         val candP = xaSbHasP(nm, ctx1[0])
-        val ctx = if (!(candP != null) || xaSbHasP(nm, cs) != null) ctx1 else xaAirLCwCtxSet(ctx1, 12L, xaSbPut(nm, true, cs))
+        val ctx = if (!(candP != null) || (xaSbHasP(nm, cs)) != null) ctx1 else xaAirLCwCtxSet(ctx1, 12L, xaSbPut(nm, true, cs))
         val pg = xaSbGetVal(nm, ctx[0])
         if (pg != null) {
             val old = xaSbGetVal(nm, ctx[2])
@@ -3049,7 +3049,7 @@ fun xaAirLCwRun(ks: Any?, vs: Any?, ctx: Any?): Any? {
                 }
             }
             tag == "bit" -> {
-                if (xaAirLCwBiDepP(nth(1L, fr)) != null) {
+                if ((xaAirLCwBiDepP(nth(1L, fr))) != null) {
                     val pr = xaAirLCwTake(vs, nth(2L, fr) - 1L, null)
                     val prev = if (pairp(pr.second)) pr.second.first else "none"
                     return xaAirLCwRun(
@@ -3154,7 +3154,7 @@ fun xaAirLCwParamEnv(rnames: Any?, pguards: Any?, sq: Any?, vm: Map<Any?, Any?>)
     } else {
         val nm = rnames.first
         val g = if (pairp(pguards)) pguards.first else null
-        val k = if (g == null || (sq != null && xaSbHasP(nm, sq) != null)) "none" else g
+        val k = if (g == null || (sq != null && (xaSbHasP(nm, sq)) != null)) "none" else g
         return xaAirLCwParamEnv(
             rnames.second,
             if (pairp(pguards)) pguards.second else null,
@@ -3203,7 +3203,7 @@ fun xaAirLCwScanDefs(defs: Any?, sqs: Any?, ctx: Any?, bks: Any?): Any? {
                     !stringp(nm) -> {
                         bks
                     }
-                    xaSbHasP(nm, bks) != null -> {
+                    (xaSbHasP(nm, bks)) != null -> {
                         xaSbPut(nm, "none", bks)
                     }
                     else -> {
@@ -3249,7 +3249,7 @@ fun xaAirLCwInferDefs(defs: Any?, sqs: Any?, dm: Any?, acc: Any?): Any? {
         if ((nth(5L, d)) != null ||
             (pairp(rg) && !(listRg != null)) ||
             !(stringp(nth(0L, d))) ||
-            xaSbHasP(nth(0L, d), dm) != null) {
+            (xaSbHasP(nth(0L, d), dm)) != null) {
             return xaAirLCwInferDefs(defs.second, sqs.second, dm, acc)
         } else {
             return xaAirLCwInferDefs(
@@ -3466,7 +3466,7 @@ fun xaAirLCwEnqueue(names: Any?, q: Any?, qs: Any?): Any? {
         names == null -> {
             return Pair(q, qs)
         }
-        xaSbHasP(names.first, qs) != null -> {
+        (xaSbHasP(names.first, qs)) != null -> {
             return xaAirLCwEnqueue(names.second, q, qs)
         }
         else -> {
@@ -3520,7 +3520,7 @@ fun xaAirLCwScanLogged(defs: Any?, sqs: Any?, dm: Any?, logs: Any?, ctx: Any?, b
                     !stringp(nm) -> {
                         bks
                     }
-                    xaSbHasP(nm, bks) != null -> {
+                    (xaSbHasP(nm, bks)) != null -> {
                         xaSbPut(nm, "none", bks)
                     }
                     else -> {
@@ -3601,13 +3601,13 @@ fun xaAirLCwCands(defs: Any?, locals: Any?, exports: Any?, tfn: Any?, acc: Any?)
     } else {
         val d = defs.first
         val nm = nth(0L, d)
-        val localP = (stringp(nm) && xaSbGetVal(nm, locals) != null)
+        val localP = (stringp(nm) && (xaSbGetVal(nm, locals)) != null)
         val keep = (localP != null &&
             (nth(5L, d)) == null &&
             !(nm == tfn) &&
             !xaAirLCwHookNameP(nm) &&
-            !(xaSbHasP(nm, exports) != null) &&
-            !(xaSbHasP(nm, acc) != null))
+            !((xaSbHasP(nm, exports)) != null) &&
+            !((xaSbHasP(nm, acc)) != null))
         val guards = if (keep != null) xaAirLCwGuards(d) else null
         return xaAirLCwCands(
             defs.second,
@@ -3799,7 +3799,7 @@ fun xaAirLCwRetProvenP(rg: Any?, rc: Any?, bk: Any?): Any? {
         rg.second == null &&
         rc == 1L &&
         bk != null &&
-        xaAirLCwSatP(bk, if (stringp(rg.first)) rg.first else xaAirLCwDescKind(rg.first)) != null)
+        (xaAirLCwSatP(bk, if (stringp(rg.first)) rg.first else xaAirLCwDescKind(rg.first))) != null)
 }
 
 // First `n` elements of a list.
@@ -3837,12 +3837,12 @@ fun xaAirLCwRewriteDefs(defs: Any?, ctx: Any?, bks: Any?, cmod: Any?, tfn: Any?,
     } else {
         val d = defs.first
         val nm = nth(0L, d)
-        val live = (xaSbHasP(nm, ctx[0]) != null && !(xaSbHasP(nm, ctx[3]) != null))
+        val live = ((xaSbHasP(nm, ctx[0])) != null && !((xaSbHasP(nm, ctx[3])) != null))
         val pf = if (live != null) xaSbGetVal(nm, ctx[2]) else null
         val d12 = xaAirLCwFirstN(d, 12L, null)
         val rgElide = ((nth(5L, d)) == null &&
             !(nm == tfn) &&
-            xaAirLCwRetProvenP(nth(7L, d), nth(2L, d), xaSbGetVal(nm, bks)) != null)
+            (xaAirLCwRetProvenP(nth(7L, d), nth(2L, d), xaSbGetVal(nm, bks))) != null)
         val rg = if (rgElide != null) null else nth(7L, d)
         val nd = run {
             when {
@@ -3999,12 +3999,12 @@ fun xaAirLRccTails(stk: Any?, fnSigs: Any?, acc: Any?): Any? {
                         return xaAirLRccTails(
                             rem,
                             fnSigs,
-                            if (lh != null && xaSbHasP(symbolToString(lh), fnSigs) != null) xaSbPut(symbolToString(lh), true, acc) else acc
+                            if (lh != null && (xaSbHasP(symbolToString(lh), fnSigs)) != null) xaSbPut(symbolToString(lh), true, acc) else acc
                         )
                     }
                     else -> {
                         val hn = symbolToString(hd)
-                        return xaAirLRccTails(rem, fnSigs, if (xaSbHasP(hn, fnSigs) != null) xaSbPut(hn, true, acc) else acc)
+                        return xaAirLRccTails(rem, fnSigs, if ((xaSbHasP(hn, fnSigs)) != null) xaSbPut(hn, true, acc) else acc)
                     }
                 }
             }
@@ -4040,7 +4040,7 @@ fun xaAirLRccTailMap(defs: Any?, fnSigs: Any?, skip: Any?, acc: Any?): Any? {
         val d = defs.first
         val nm = nth(0L, d)
         val body = nth(4L, d)
-        val t1 = if (xaSbHasP(nm, skip) != null) null else xaAirLRccTails(xaAirLRccPushLast(body, null), fnSigs, emptyMap())
+        val t1 = if ((xaSbHasP(nm, skip)) != null) null else xaAirLRccTails(xaAirLRccPushLast(body, null), fnSigs, emptyMap())
         val acc1 = xaAirLRccAddCallers(if (t1 == null) null else mapKeys(t1), if (stringp(nm)) nm else "", acc)
         val lams = xaAirLRccLambdas(listOf(body), null)
         return xaAirLRccTailMap(defs.second, fnSigs, skip, xaAirLRccLamTails(lams, fnSigs, acc1))
@@ -4083,7 +4083,7 @@ fun xaAirLRccBadCallerP(callers: Any?, self: Any?, rset: Any?): Any? {
         callers == null -> {
             return null
         }
-        (!(callers.first == self) && !(xaSbHasP(callers.first, rset) != null)) -> {
+        (!(callers.first == self) && !((xaSbHasP(callers.first, rset)) != null)) -> {
             return true
         }
         else -> {
@@ -4099,7 +4099,7 @@ fun xaAirLRccRetPass(names: Any?, tmap: Any?, rset: Any?, changed: Any?): Any? {
     } else {
         val nm = names.first
         val cs = xaSbGetVal(nm, tmap)
-        if (cs != null && xaAirLRccBadCallerP(mapKeys(cs), nm, rset) != null) {
+        if (cs != null && (xaAirLRccBadCallerP(mapKeys(cs), nm, rset)) != null) {
             return xaAirLRccRetPass(names.second, tmap, (rset - nm), true)
         } else {
             return xaAirLRccRetPass(names.second, tmap, rset, changed)
@@ -4138,7 +4138,7 @@ fun xaAirLRccPtys(cg: Any?, proofs: Any?, rnames: Any?, sq: Any?, acc: Any?): An
             proofs.first != null &&
             pairp(rnames) &&
             stringp(rnames.first) &&
-            !(sq != null && xaSbHasP(rnames.first, sq) != null))
+            !(sq != null && (xaSbHasP(rnames.first, sq)) != null))
         return xaAirLRccPtys(
             cg.second,
             if (pairp(proofs)) proofs.second else null,
@@ -4215,7 +4215,7 @@ fun xaAirLRccSeed(defs: Any?, ctx: Any?, pm: Any?, rset: Any?): Any? {
     } else {
         val d = defs.first
         val nm = nth(0L, d)
-        val live = (stringp(nm) && xaSbHasP(nm, ctx[0]) != null && !(xaSbHasP(nm, ctx[3]) != null))
+        val live = (stringp(nm) && (xaSbHasP(nm, ctx[0])) != null && !((xaSbHasP(nm, ctx[3])) != null))
         val gs = if (live != null) xaAirLCwGuards(d) else null
         val ptys = if (live != null && xaAirLRccAnyF64P(gs) != null) xaAirLRccPtys(gs, xaSbGetVal(nm, ctx[2]), nth(9L, d), xaAirLScanSetqNames(nth(4L, d)), null) else null
         val rg = nth(7L, d)
@@ -4224,8 +4224,8 @@ fun xaAirLRccSeed(defs: Any?, ctx: Any?, pm: Any?, rset: Any?): Any? {
             pairp(rg) &&
             rg.second == null &&
             rg.first == "f64" &&
-            !(xaAirLDualNorawP(nm, ctx) != null) &&
-            !(xaAirLRccBodyBadP(nth(4L, d)) != null))
+            !((xaAirLDualNorawP(nm, ctx)) != null) &&
+            !((xaAirLRccBodyBadP(nth(4L, d))) != null))
         return xaAirLRccSeed(
             defs.second,
             ctx,
@@ -4249,7 +4249,7 @@ fun xaAirLRccHead(e: Any?): Any? {
 // builtins).
 fun xaAirLRccF64OpClass(hn: Any?, fnSigs: Any?): Any? {
     when {
-        xaSbHasP(hn, fnSigs) != null -> {
+        (xaSbHasP(hn, fnSigs)) != null -> {
             return 0L
         }
         (hn == "f64-fma" || hn == "f32-fma") -> {
@@ -4292,7 +4292,7 @@ fun xaAirLRccKnownF64P(e: Any?, fpar: Any?, fnSigs: Any?): Any? {
                 hn == "quote" -> {
                     return (pairp(e.second) && f64p(e.second.first))
                 }
-                xaSbHasP(hn, fnSigs) != null -> {
+                (xaSbHasP(hn, fnSigs)) != null -> {
                     val rg = nth(3L, xaSbGetVal(hn, fnSigs))
                     return (pairp(rg) && rg.second == null && rg.first == "f64")
                 }
@@ -4381,7 +4381,7 @@ fun xaAirLRccKnownF64TailsP(stk: Any?, fpar: Any?, fnSigs: Any?): Any? {
             ((hn0 == "let" || hn0 == "let*") && pairp(e.second) && pairp(e.second.second)) -> {
                 return xaAirLRccKnownF64TailsP(xaAirLRccPushLast(e.second.second, stk.second), fpar, fnSigs)
             }
-            xaAirLRccKnownF64P(e, fpar, fnSigs) != null -> {
+            (xaAirLRccKnownF64P(e, fpar, fnSigs)) != null -> {
                 return xaAirLRccKnownF64TailsP(stk.second, fpar, fnSigs)
             }
             else -> {
@@ -4420,7 +4420,7 @@ fun xaAirLRccPushF64Args(args: Any?, cls: Any?, fpar: Any?, fnSigs: Any?, stk: A
         (cls == 2L && pairp(args) && pairp(args.second) && args.second.second == null) -> {
             val a = args.first
             val b = args.second.first
-            return Pair(Pair(b, if (xaAirLRccKnownF64TailsP(listOf(a), fpar, fnSigs) != null) "f64" else "none"), Pair(Pair(a, if (xaAirLRccKnownF64TailsP(listOf(b), fpar, fnSigs) != null) "f64" else "none"), stk))
+            return Pair(Pair(b, if ((xaAirLRccKnownF64TailsP(listOf(a), fpar, fnSigs)) != null) "f64" else "none"), Pair(Pair(a, if ((xaAirLRccKnownF64TailsP(listOf(b), fpar, fnSigs)) != null) "f64" else "none"), stk))
         }
         (cls == 3L && xaListLen(args) == 3L) -> {
             return xaAirLRccPushNoneCtx(args, "f64", stk)
@@ -4523,10 +4523,10 @@ fun xaAirLRccUsesOkP(stk: Any?, p: Any?, rraw: Any?, fpar: Any?, pm: Any?, fnSig
                             cls > 0L -> {
                                 xaAirLRccPushF64Args(args, cls, fpar, fnSigs, rem)
                             }
-                            xaAirLRccFsetP(hn, args, fnSigs) != null -> {
+                            (xaAirLRccFsetP(hn, args, fnSigs)) != null -> {
                                 xaAirLRccPushSetArgs(args, rem)
                             }
-                            xaSbHasP(hn0, pm) != null -> {
+                            (xaSbHasP(hn0, pm)) != null -> {
                                 xaAirLRccPushCallArgs(args, xaSbGetVal(hn0, pm), rem)
                             }
                             else -> {
@@ -4549,7 +4549,7 @@ fun xaAirLRccUsesOkP(stk: Any?, p: Any?, rraw: Any?, fpar: Any?, pm: Any?, fnSig
 // (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 fun xaAirLRccFsetP(hn: Any?, args: Any?, fnSigs: Any?): Any? {
     return ((hn == "f64-vec-set" || hn == "f32-vec-set" || hn == "ffi-write-f64" || hn == "ffi-write-f32") &&
-        !(xaSbHasP(hn, fnSigs) != null) &&
+        !((xaSbHasP(hn, fnSigs)) != null) &&
         pairp(args) &&
         pairp(args.second) &&
         pairp(args.second.second) &&
@@ -4589,7 +4589,7 @@ fun xaAirLRccRecheck(names: Any?, ptys: Any?, body: Any?, rraw: Any?, fpar: Any?
         return reverse(acc)
     } else {
         val ok = (!(ptys.first == "f64") ||
-            xaAirLRccUsesOkP(xaAirLRccPushBody(body, "tail", null), names.first, rraw, fpar, pm, fnSigs) != null)
+            (xaAirLRccUsesOkP(xaAirLRccPushBody(body, "tail", null), names.first, rraw, fpar, pm, fnSigs)) != null)
         return xaAirLRccRecheck(
             names.second,
             ptys.second,
@@ -4718,7 +4718,7 @@ fun xaAirLRccLetMerge(ks: Any?, bad: Any?, fpar: Any?): Any? {
         ks == null -> {
             return fpar
         }
-        xaSbHasP(ks.first, bad) != null -> {
+        (xaSbHasP(ks.first, bad)) != null -> {
             return xaAirLRccLetMerge(ks.second, bad, fpar)
         }
         else -> {
@@ -4781,7 +4781,7 @@ fun xaAirLRccLetBinds(bs: Any?, fpar: Any?, fnSigs: Any?, good: Any?, bad: Any?,
         val ok = (nm != null &&
             pairp(b) &&
             pairp(b.second) &&
-            xaAirLRccKnownF64TailsP(listOf(init), fpar, fnSigs) != null)
+            (xaAirLRccKnownF64TailsP(listOf(init), fpar, fnSigs)) != null)
         return xaAirLRccLetBinds(
             bs.second,
             fpar,
@@ -4812,7 +4812,7 @@ fun xaAirLRccAttach(names: Any?, pm: Any?, rset: Any?, arities: Any?, fnSigs: An
         val sig = xaSbGetVal(nm, fnSigs)
         val ptys0 = xaSbGetVal(nm, pm)
         val ptys = if (ptys0 == null) xaAirLNVals(xaSbGetVal(nm, arities), null) else ptys0
-        val rty = if (xaSbHasP(nm, rset) != null) "f64" else "val"
+        val rty = if ((xaSbHasP(nm, rset)) != null) "f64" else "val"
         return xaAirLRccAttach(
             names.second,
             pm,
@@ -4906,7 +4906,7 @@ fun xaAirLRccUnionLoop(ks: Any?, seen: Any?, acc: Any?): Any? {
         ks == null -> {
             return acc
         }
-        xaSbHasP(ks.first, seen) != null -> {
+        (xaSbHasP(ks.first, seen)) != null -> {
             return xaAirLRccUnionLoop(ks.second, seen, acc)
         }
         else -> {
@@ -4959,7 +4959,7 @@ fun xaAirLCwApply(sd: Any?, cmod: Any?, tfn: Any?): Any? {
         val cands0 = xaAirLCwCands(defs, locals, exports, tfn, emptyMap())
         val dset = if (xaAirLDualOnP(cmod) != null) xaAirLDualCands(defs, locals, exports, fnSigs, cmod, tfn, cands0, emptyMap()) else emptyMap()
         val cands = xaAirLDualMerge(mapKeys(dset), dset, cands0)
-        if (cands.size == 0L && !(xaAirLCwAnyRetguardP(defs, tfn) != null)) {
+        if (cands.size == 0L && !((xaAirLCwAnyRetguardP(defs, tfn)) != null)) {
             return listOf(fnSigs, xaVlinSvStripDefs(defs, cmod))
         } else {
             val sqs = xaAirLCwSetqSets(defs, null)
@@ -5067,9 +5067,9 @@ fun xaAirLSaccBodySlot(params: Any?, body: Any?, fnSigs: Any?): Any? {
             !(e.first == params.first) &&
             numberp(nth(2L, e)) &&
             !(f64p(nth(2L, e))) &&
-            xaAirLFixnumFits(nth(2L, e)) != null) {
+            (xaAirLFixnumFits(nth(2L, e))) != null) {
             val hn = symbolToString(e.first)
-            if ((hn == "vec-ref" && !(xaSbHasP(hn, fnSigs) != null)) ||
+            if ((hn == "vec-ref" && !((xaSbHasP(hn, fnSigs)) != null)) ||
                 (xaBiAliasP(hn) != null && xaBiName(hn) == "vec-ref")) {
                 return nth(2L, e)
             } else {
@@ -5105,7 +5105,7 @@ fun xaAirLSaccEntry(d: Any?, fnSigs: Any?, cmod: Any?): Any? {
         nth(1L, sig) == 1L &&
         nth(2L, sig) == 0L &&
         (xaAirLNthOrNil(sig, 5L)) == null &&
-        xaAirLSaccRgOkP(nth(7L, d)) != null) {
+        (xaAirLSaccRgOkP(nth(7L, d))) != null) {
         return listOf(k, nth(1L, desc), nth(2L, desc), nth(7L, d))
     } else {
         return null
@@ -5219,7 +5219,7 @@ fun xaAirLBceGroupOf(nm: Any?, groups: Any?): Any? {
         groups == null -> {
             return null
         }
-        xaAirH2lBceMemP(nm, groups.first) != null -> {
+        (xaAirH2lBceMemP(nm, groups.first)) != null -> {
             return groups.first
         }
         else -> {
@@ -5249,7 +5249,7 @@ fun xaAirLBceGroupIdx(nm: Any?, groups: Any?, i: Any?): Any? {
         groups == null -> {
             return null
         }
-        xaAirH2lBceMemP(nm, groups.first) != null -> {
+        (xaAirH2lBceMemP(nm, groups.first)) != null -> {
             return i
         }
         else -> {
@@ -5283,7 +5283,7 @@ fun xaAirLBceParams(ps: Any?, ge0s: Any?, lenks: Any?, groups: Any?, acc: Any?):
         val f0 = if (pairp(p) && pairp(p.second) && pairp(p.second.second)) nth(2L, p) else null
         val lk = if (stringp(pn)) xaAirLBceAssoc(pn, lenks) else null
         val gi = if (stringp(pn)) xaAirLBceGroupIdx(pn, groups, 0L) else null
-        val f1 = if (stringp(pn) && xaAirH2lBceMemP(pn, ge0s) != null) Pair(listOf("range", 0L, 1152921504606846975L), f0) else f0
+        val f1 = if (stringp(pn) && (xaAirH2lBceMemP(pn, ge0s)) != null) Pair(listOf("range", 0L, 1152921504606846975L), f0) else f0
         val f2 = if (numberp(lk)) Pair(listOf("len-is", lk), f1) else f1
         val f3 = if (numberp(gi)) Pair(listOf("len-class", "c" + gi.toString()), f2) else f2
         return xaAirLBceParams(
@@ -5360,7 +5360,7 @@ fun xaAirLScanCmod(cmod0: Any?, topFn: Any?, extSigs: Any?): Any? {
 // else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 fun xaAirLLoopOptApply(sd: Any?, cmod: Any?): Any? {
     val lo0 = (xaCmodO2P(cmod) != null &&
-        if (xaCmodAcrPreemptP(cmod) != null) "acr-preempt" else true != null)
+        (if (xaCmodAcrPreemptP(cmod) != null) "acr-preempt" else true) != null)
     val lo = if (lo0 != null && xaCmodOptSizeP(cmod) != null) Pair("size", lo0) else lo0
     val fast = xaCmodFpContractKey(cmod) == "fp-contract=fast"
     if (lo != null || fast != null) {

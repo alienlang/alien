@@ -2150,7 +2150,7 @@ func xaAirVDedupIntsLoop(_ xs: XaAirIntList, _ seen: Any?, _ acc: XaAirIntList) 
         return reverse(acc)
     } else {
         let x = xs.0
-        if !(xaSbHasP(x, seen) != nil) {
+        if !((xaSbHasP(x, seen)) != nil) {
             return xaAirVDedupIntsLoop(xs.1, xaSbPut(x, true, seen), (x, acc))
         } else {
             return xaAirVDedupIntsLoop(xs.1, seen, acc)
@@ -2172,7 +2172,7 @@ func xaAirVHasTagP(_ items: [Any], _ key: String) -> Bool {
         if ({
             if pairp(it) {
                 return (String(it.0) == key ||
-                    ((stringEqAt(key, 0, "(") != nil || stringEqAt(key, 0, "'") != nil) && String(it) == key))
+                    (((stringEqAt(key, 0, "(")) != nil || (stringEqAt(key, 0, "'")) != nil) && String(it) == key))
             } else {
                 return String(it) == key
             }
@@ -2288,7 +2288,7 @@ func xaAirVSetInterLoop(_ keys: Any?, _ m1: Any?, _ m2: Any?, _ acc: Any?) -> An
     } else {
         let k = keys.0
         let h1 = xaSbGet(k, m1)
-        if (h1 != nil && xaSbHasP(k, m2) != nil) {
+        if (h1 != nil && (xaSbHasP(k, m2)) != nil) {
             return xaAirVSetInterLoop(keys.1, m1, m2, xaSbPut(k, h1.1, acc))
         } else {
             return xaAirVSetInterLoop(keys.1, m1, m2, acc)
@@ -2304,7 +2304,7 @@ func xaAirVSetInter(_ m1: Any?, _ m2: Any?, _ orderedKeys: Any?) -> Any? {
     } else if (m2 == nil || Int64(m2.count) == 0) {
         return [:]
     } else if Int64(m1.count) <= Int64(m2.count) {
-        if xaAirVSetKeysSubP(m1, m2) != nil {
+        if (xaAirVSetKeysSubP(m1, m2)) != nil {
             return m1
         } else {
             return xaAirVSetInterLoop(mapKeys(m1), m1, m2, [:])
@@ -2330,12 +2330,12 @@ func xaAirVSetEqP(_ m1: Any?, _ m2: Any?, _ orderedKeys: Any?) -> Any? {
 /// True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
 /// `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
 func xaAirVSetGrewP(_ old: Any?, _ new: Any?) -> Any? {
-    return !((old == nil ? 0 : Int64(old.count))) == ((new == nil ? 0 : Int64(new.count)))
+    return !(((old == nil ? 0 : Int64(old.count))) == ((new == nil ? 0 : Int64(new.count))))
 }
 
 /// Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 func xaAirVWlPush(_ b: Any?, _ wl: Any?, _ inWl: Any?) -> Any? {
-    if !(xaSbHasP(b, inWl) != nil) {
+    if !((xaSbHasP(b, inWl)) != nil) {
         return ((b, wl), xaSbPut(b, true, inWl))
     } else {
         return (wl, inWl)
@@ -2358,7 +2358,7 @@ func xaAirVWlInitLoop(_ bs: Any?, _ wl: Any?, _ inWl: Any?) -> Any? {
         return (reverse(wl), inWl)
     } else {
         let b = bs.0
-        if !(xaSbHasP(b, inWl) != nil) {
+        if !((xaSbHasP(b, inWl)) != nil) {
             return xaAirVWlInitLoop(bs.1, (b, wl), xaSbPut(b, true, inWl))
         } else {
             return xaAirVWlInitLoop(bs.1, wl, inWl)
@@ -2372,7 +2372,7 @@ func xaAirVCollectAllVarsDsts(_ dsts: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
         return (seen, acc)
     } else {
         let nm = xaAirVDstName(dsts.0)
-        if !(xaSbHasP(nm, seen) != nil) {
+        if !((xaSbHasP(nm, seen)) != nil) {
             return xaAirVCollectAllVarsDsts(dsts.1, xaSbPut(nm, true, seen), (nm, acc))
         } else {
             return xaAirVCollectAllVarsDsts(dsts.1, seen, acc)
@@ -2386,7 +2386,7 @@ func xaAirVCollectAllVarsParams(_ params: Any?, _ seen: Any?, _ acc: Any?) -> An
         return (seen, acc)
     } else {
         let nm = xaAirVParamName(params.0)
-        if !(xaSbHasP(nm, seen) != nil) {
+        if !((xaSbHasP(nm, seen)) != nil) {
             return xaAirVCollectAllVarsParams(params.1, xaSbPut(nm, true, seen), (nm, acc))
         } else {
             return xaAirVCollectAllVarsParams(params.1, seen, acc)
@@ -2580,9 +2580,9 @@ func xaAirVCheckInstTypingW13(_ inst: Any?, _ valtbl: Any?, _ fnName: Any?, _ bl
                 xaAirVVecShapeP(t0, "f32", 4) &&
                 xaAirVVecShapeP(t1, "f32", 4))
         } else if opstr == "l.f16.widen" {
-            return (nargs == 1 && xaAirVTypeIsP(d0ty, "f32") != nil && xaAirVTypeIsP(t0, "i64") != nil)
+            return (nargs == 1 && (xaAirVTypeIsP(d0ty, "f32")) != nil && (xaAirVTypeIsP(t0, "i64")) != nil)
         } else {
-            return (nargs == 1 && xaAirVTypeIsP(d0ty, "i64") != nil && xaAirVTypeIsP(t0, "f32") != nil)
+            return (nargs == 1 && (xaAirVTypeIsP(d0ty, "i64")) != nil && (xaAirVTypeIsP(t0, "f32")) != nil)
         }
     }())
     if ok != nil {
@@ -2868,7 +2868,7 @@ func xaAirVEffDep(_ opstr: Any?, _ args: Any?, _ fnMap: Any?) -> Any? {
 /// backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
 /// map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
 func xaAirVCloBuiltinNameP(_ name: Any?) -> Any? {
-    return (stringEqAt(name, 0, "__xa_b_") != nil || stringEqAt(name, 0, "__acr_b_") != nil)
+    return ((stringEqAt(name, 0, "__xa_b_")) != nil || (stringEqAt(name, 0, "__acr_b_")) != nil)
 }
 
 /// Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
@@ -3206,7 +3206,7 @@ func xaAirVRefineInfo(_ vname: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
 
 /// Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
 func xaAirVChainGetFactLoop(_ vname: Any?, _ key: Any?, _ valtbl: Any?, _ blocks: Any?, _ visited: Any?, _ steps: Any?) -> Any? {
-    if (vname == nil || steps >= 64 || xaSbHasP(vname, visited) != nil) {
+    if (vname == nil || steps >= 64 || (xaSbHasP(vname, visited)) != nil) {
         return nil
     } else {
         let vf = xaAirVValFacts(vname, valtbl)
@@ -3232,7 +3232,7 @@ func xaAirVChainGetFactLoop(_ vname: Any?, _ key: Any?, _ valtbl: Any?, _ blocks
 
 /// Walks an SSA value's h.refine chain to test whether a named refinement fact holds on it or an ancestor.
 func xaAirVChainHasFactLoop(_ vname: Any?, _ key: Any?, _ valtbl: Any?, _ blocks: Any?, _ visited: Any?, _ steps: Any?) -> Any? {
-    if (vname == nil || steps >= 64 || xaSbHasP(vname, visited) != nil) {
+    if (vname == nil || steps >= 64 || (xaSbHasP(vname, visited)) != nil) {
         return nil
     } else {
         let vf = xaAirVValFacts(vname, valtbl)
@@ -3256,7 +3256,7 @@ func xaAirVChainHasFactLoop(_ vname: Any?, _ key: Any?, _ valtbl: Any?, _ blocks
 
 /// Follows h.refine parents to test whether an SSA value originates from h.const or static imm-data.
 func xaAirVValConstOriginLoop(_ vname: Any?, _ valtbl: Any?, _ blocks: Any?, _ visited: Any?, _ steps: Any?) -> Any? {
-    if (vname == nil || steps >= 64 || xaSbHasP(vname, visited) != nil) {
+    if (vname == nil || steps >= 64 || (xaSbHasP(vname, visited)) != nil) {
         return nil
     } else {
         let ve = xaAirVValEntry(vname, valtbl)
@@ -3282,13 +3282,13 @@ func xaAirVValConstOriginLoop(_ vname: Any?, _ valtbl: Any?, _ blocks: Any?, _ v
 
 /// Checks whether an SSA value is guaranteed immutable via an immutable fact or constant/static-data origin.
 func xaAirVValImmutableP(_ vname: Any?, _ valtbl: Any?, _ blocks: Any?) -> Any? {
-    return (xaAirVChainHasFactLoop(vname, "immutable", valtbl, blocks, [:], 0) != nil ||
-        xaAirVValConstOriginLoop(vname, valtbl, blocks, [:], 0) != nil)
+    return ((xaAirVChainHasFactLoop(vname, "immutable", valtbl, blocks, [:], 0)) != nil ||
+        (xaAirVValConstOriginLoop(vname, valtbl, blocks, [:], 0)) != nil)
 }
 
 /// Walks h.refine links back to the underlying root SSA value for aliasing and ownership tracking.
 func xaAirVRefineRoot(_ vname: Any?, _ valtbl: Any?, _ blocks: Any?, _ visited: Any?, _ steps: Any?) -> Any? {
-    if (vname == nil || steps >= 64 || xaSbHasP(vname, visited) != nil) {
+    if (vname == nil || steps >= 64 || (xaSbHasP(vname, visited)) != nil) {
         return vname
     } else {
         let ri = xaAirVRefineInfo(vname, valtbl, blocks)
@@ -3630,7 +3630,7 @@ private func xaAirVDfsRpoCursor(_ b: Any?, _ remS: Any?, _ parents: Any?, _ visi
     } else {
         let s = remS.0
         let rest = remS.1
-        if xaSbHasP(s, visited) != nil {
+        if (xaSbHasP(s, visited)) != nil {
             return xaAirVDfsRpoCursor(b, rest, parents, visited, post, succsM)
         } else {
             return xaAirVDfsRpoCursor(
@@ -3680,7 +3680,7 @@ func xaAirVChkIntersect(_ b1: Any?, _ b2: Any?, _ idom: Any?, _ rpoNum: Any?) ->
 func xaAirVChkFirstPred(_ preds: Any?, _ idom: Any?) -> Any? {
     if preds == nil {
         return nil
-    } else if !(xaSbHasP(preds.0, idom) != nil) {
+    } else if !((xaSbHasP(preds.0, idom)) != nil) {
         return xaAirVChkFirstPred(preds.1, idom)
     } else {
         return (preds.0, preds.1)
@@ -3693,7 +3693,7 @@ func xaAirVChkMergePreds(_ preds: Any?, _ curIdom: Any?, _ idom: Any?, _ rpoNum:
         return curIdom
     } else {
         let p = preds.0
-        if !(xaSbHasP(p, idom) != nil) {
+        if !((xaSbHasP(p, idom)) != nil) {
             return xaAirVChkMergePreds(preds.1, curIdom, idom, rpoNum)
         } else {
             return xaAirVChkMergePreds(preds.1, xaAirVChkIntersect(p, curIdom, idom, rpoNum), idom, rpoNum)
@@ -3844,7 +3844,7 @@ func xaAirVCheckDomBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ rpoNum: Any?, _
         let reachableP = xaSbHasP(b, rpoNum)
         let isH = xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")
         let e0 = ({
-            if (isH != nil && (reachableP == nil || !(xaSbHasP(b, htargetsM) != nil))) {
+            if (isH != nil && (reachableP == nil || !((xaSbHasP(b, htargetsM)) != nil))) {
                 return xaAirVPushErr(
                     errs,
                     fnName,
@@ -4028,12 +4028,12 @@ func xaAirLIdentFind(_ ents: Any?, _ src: Any?, _ lim: Any?) -> Any? {
 /// O(n^2) linear scans and large (>128-node) literals avoid megabyte formatting.
 func xaAirLIdentBkey(_ kind: Any?, _ payload: Any?) -> Any? {
     if kind == "vec" {
-        if xaAirLSmallSexpP(payload, nil, 128) != nil {
+        if (xaAirLSmallSexpP(payload, nil, 128)) != nil {
             return "QV:" + xaStdFormatSexp(payload)
         } else {
             return "QVL:" + String(Int64(payload.count))
         }
-    } else if xaAirLSmallSexpP(payload, nil, 128) != nil {
+    } else if (xaAirLSmallSexpP(payload, nil, 128)) != nil {
         return "QP:" + xaStdFormatSexp(payload)
     } else if symbolp(payload.0) {
         return "QPL:S:" + symbolToString(payload.0)
@@ -4157,64 +4157,64 @@ private func xaAirAsciiEqCiLoop(_ a: Any?, _ b: Any?, _ i: Any?, _ n: Any?) -> A
 private func xaAirAsciiEqCi(_ a: Any?, _ b: Any?) -> Any? {
     return (stringp(a) &&
         Int64(a.count) == Int64(b.count) &&
-        xaAirAsciiEqCiLoop(a, b, 0, Int64(b.count)) != nil)
+        (xaAirAsciiEqCiLoop(a, b, 0, Int64(b.count))) != nil)
 }
 
 /// Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
 func xaAirA64SysregInfo(_ name: Any?) -> Any? {
-    if xaAirAsciiEqCi(name, "CNTVCT_EL0") != nil {
+    if (xaAirAsciiEqCi(name, "CNTVCT_EL0")) != nil {
         return [24322, "ro"]
-    } else if xaAirAsciiEqCi(name, "CNTFRQ_EL0") != nil {
+    } else if (xaAirAsciiEqCi(name, "CNTFRQ_EL0")) != nil {
         return [24320, "ro"]
-    } else if xaAirAsciiEqCi(name, "CNTV_CTL_EL0") != nil {
+    } else if (xaAirAsciiEqCi(name, "CNTV_CTL_EL0")) != nil {
         return [24345, "rw"]
-    } else if xaAirAsciiEqCi(name, "CNTV_CVAL_EL0") != nil {
+    } else if (xaAirAsciiEqCi(name, "CNTV_CVAL_EL0")) != nil {
         return [24346, "rw"]
-    } else if xaAirAsciiEqCi(name, "CNTV_TVAL_EL0") != nil {
+    } else if (xaAirAsciiEqCi(name, "CNTV_TVAL_EL0")) != nil {
         return [24344, "rw"]
-    } else if xaAirAsciiEqCi(name, "MPIDR_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "MPIDR_EL1")) != nil {
         return [16389, "ro"]
-    } else if xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ID_AA64ISAR0_EL1")) != nil {
         return [16432, "ro"]
-    } else if xaAirAsciiEqCi(name, "RNDR") != nil {
+    } else if (xaAirAsciiEqCi(name, "RNDR")) != nil {
         return [22816, "ro"]
-    } else if xaAirAsciiEqCi(name, "RNDRRS") != nil {
+    } else if (xaAirAsciiEqCi(name, "RNDRRS")) != nil {
         return [22817, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_PMR_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_PMR_EL1")) != nil {
         return [16944, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_IAR0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_IAR0_EL1")) != nil {
         return [17984, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_EOIR0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_EOIR0_EL1")) != nil {
         return [17985, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_HPPIR0_EL1")) != nil {
         return [17986, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_BPR0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_BPR0_EL1")) != nil {
         return [17987, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_DIR_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_DIR_EL1")) != nil {
         return [18009, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_RPR_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_RPR_EL1")) != nil {
         return [18011, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_SGI1R_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_SGI1R_EL1")) != nil {
         return [18013, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_ASGI1R_EL1")) != nil {
         return [18014, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_SGI0R_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_SGI0R_EL1")) != nil {
         return [18015, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_IAR1_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_IAR1_EL1")) != nil {
         return [18016, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_EOIR1_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_EOIR1_EL1")) != nil {
         return [18017, "wo"]
-    } else if xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_HPPIR1_EL1")) != nil {
         return [18018, "ro"]
-    } else if xaAirAsciiEqCi(name, "ICC_BPR1_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_BPR1_EL1")) != nil {
         return [18019, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_CTLR_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_CTLR_EL1")) != nil {
         return [18020, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_SRE_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_SRE_EL1")) != nil {
         return [18021, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_IGRPEN0_EL1")) != nil {
         return [18022, "rw"]
-    } else if xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1") != nil {
+    } else if (xaAirAsciiEqCi(name, "ICC_IGRPEN1_EL1")) != nil {
         return [18023, "rw"]
     } else {
         return nil
@@ -4227,7 +4227,7 @@ private func xaAirVCheckIsaArgs(_ args: Any?, _ valtbl: Any?, _ fnName: Any?, _ 
         return errs
     } else {
         let ty = xaAirVOpType(args.0, valtbl)
-        let e1 = ((ty != nil && xaAirVTypeIsP(ty, "i64") != nil) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64"))
+        let e1 = ((ty != nil && (xaAirVTypeIsP(ty, "i64")) != nil) ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.isa operands must have type i64"))
         return xaAirVCheckIsaArgs(args.1, valtbl, fnName, blkName, src, e1)
     }
 }
@@ -4238,7 +4238,7 @@ private func xaAirVCheckIsaDsts(_ dsts: Any?, _ fnName: Any?, _ blkName: Any?, _
         return errs
     } else {
         let ty = xaAirVDstType(dsts.0)
-        let e1 = (xaAirVTypeIsP(ty, "i64") != nil ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64"))
+        let e1 = ((xaAirVTypeIsP(ty, "i64")) != nil ? errs : xaAirVPushErr(errs, fnName, blkName, src, "l.isa destinations must have type i64"))
         return xaAirVCheckIsaDsts(dsts.1, fnName, blkName, src, e1)
     }
 }
@@ -4386,8 +4386,8 @@ private func xaAirVP1ColAll(_ fparams: Any?, _ blocks: Any?, _ b: Int64, _ nb: I
     if pairp(fparams) {
         let p = fparams.0
         let nm = xaAirVParamName(p)
-        let isP = (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != nil ||
-            xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != nil)
+        let isP = ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != nil ||
+            (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != nil)
         if (isP != nil && !(pmap.index(forKey: nm) != nil)) {
             return xaAirVP1ColAll(
                 fparams.1,
@@ -4427,8 +4427,8 @@ private func xaAirVP1ColAll(_ fparams: Any?, _ blocks: Any?, _ b: Int64, _ nb: I
         let p = bparams.0
         let nm = xaAirVParamName(p)
         let isP = (b0P &&
-            (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != nil ||
-                xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != nil))
+            ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != nil ||
+                (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != nil))
         if !(pmap.index(forKey: nm) != nil) {
             return xaAirVP1ColAll(
                 nil,
@@ -4537,8 +4537,8 @@ private func xaAirVP1BsSeed(_ params: Any?, _ valtbl: Any?, _ pmap: Any?, _ bs: 
     } else {
         let p = params.0
         let nm = xaAirVParamName(p)
-        let isP = (xaAirVTypeIsP(xaAirVParamType(p), "ptr") != nil ||
-            xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr") != nil)
+        let isP = ((xaAirVTypeIsP(xaAirVParamType(p), "ptr")) != nil ||
+            (xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")) != nil)
         let bit = (isP != nil ? pmap[nm] : nil)
         return xaAirVP1BsSeed(params.1, valtbl, pmap, (bit == nil ? bs : xaAirVBsSet(bs, bit, nw)), nw)
     }
@@ -4570,7 +4570,7 @@ private func xaAirVP1BsAddPtrs(_ dsts: Any?, _ bs: Any?, _ pmap: Any?, _ nw: Int
         return bs
     } else {
         let d = dsts.0
-        let bit = (xaAirVTypeIsP(xaAirVDstType(d), "ptr") != nil ? pmap[xaAirVDstName(d)] : nil)
+        let bit = ((xaAirVTypeIsP(xaAirVDstType(d), "ptr")) != nil ? pmap[xaAirVDstName(d)] : nil)
         return xaAirVP1BsAddPtrs(dsts.1, (bit == nil ? bs : xaAirVBsSet(bs, bit, nw)), pmap, nw)
     }
 }
@@ -4720,17 +4720,17 @@ private func xaAirVP1BsStep(_ insts: Any?, _ i: Int64, _ n: Int64, _ rstk: Any?,
             (opstr == "call" || opstr == "call.u") &&
             ({
                 let cn = xaAirVCalleeName(args)
-                return (cn != nil && xaSbHasP(cn, fnMap) != nil)
+                return (cn != nil && (xaSbHasP(cn, fnMap)) != nil)
             }()) != nil)
         let e2 = ((emitP != nil && spP != nil && isCall != nil && calleeKnown == nil && !(dEmpty != nil)) ? xaAirVP1BsChkCall(ivars, defd, pmap, nw, opstr, ctx[8], blkName, xaAirInstSrc(inst), e1) : e1)
         let p1 = ((spP != nil && !(dEmpty != nil)) ? xaAirVBsOr(poisoned, defd, nw) : poisoned)
         let p2 = ((dsts == nil || xaAirVBsEmptyP(p1, nw)) ? p1 : xaAirVP1BsDelDsts(dsts, p1, pmap, nw))
         let d0 = (dsts == nil ? (spP != nil ? zbs : defd) : xaAirVP1BsAddPtrs(dsts, (spP != nil ? zbs : defd), pmap, nw))
-        let d1 = ((!(dEmpty != nil) && xaAirVP1BsStoresPtrP(opstr, args, defd, pmap, nw) != nil) ? xaAirVBsSet(d0, 0, nw) : d0)
+        let d1 = ((!(dEmpty != nil) && (xaAirVP1BsStoresPtrP(opstr, args, defd, pmap, nw)) != nil) ? xaAirVBsSet(d0, 0, nw) : d0)
         let p3 = ({
             if (dsts != nil &&
                 !(pEmpty != nil) &&
-                (xaAirVP1BsArgsAnyP(args, poisoned, pmap, nw) != nil ||
+                ((xaAirVP1BsArgsAnyP(args, poisoned, pmap, nw)) != nil ||
                     (xaAirVPtrMemLoadOpP(opstr) != nil && xaAirVBsHasP(poisoned, 0, nw)))) {
                 return xaAirVP1BsAddPtrs(dsts, p2, pmap, nw)
             } else {
@@ -4888,7 +4888,7 @@ private func xaAirVP1BsEmit(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ rpoNum: A
         let rh = xaSbGet(b, ctx[7])
         let rstk = (rh == nil ? nil : rh.1)
         let zbs = ctx[2]
-        let ok = (xaSbHasP(b, rpoNum) != nil && !(seen[b] == 0))
+        let ok = ((xaSbHasP(b, rpoNum)) != nil && !(seen[b] == 0))
         let sres = xaAirVP1BsStep(
             insts,
             0,
@@ -4922,9 +4922,9 @@ private func xaAirVP1BsEmit(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ rpoNum: A
                 (tcOp == "tailcall" || tcOp == "tailcall.u") &&
                 ({
                     let cn = xaAirVCalleeName(xaAirTermArgs(term))
-                    return (cn != nil && xaSbHasP(cn, fnMap) != nil)
+                    return (cn != nil && (xaSbHasP(cn, fnMap)) != nil)
                 }()) != nil)
-            let e3 = ((!(dEmpty != nil) && tcKnown == nil && xaAirVTailcallSafepointP(term, fnMap, ctx[6]) != nil) ? xaAirVP1BsChkCall(tvars, dout, pmap, nw, tcOp, ctx[8], bname, xaAirTermSrc(term), e2) : e2)
+            let e3 = ((!(dEmpty != nil) && tcKnown == nil && (xaAirVTailcallSafepointP(term, fnMap, ctx[6])) != nil) ? xaAirVP1BsChkCall(tvars, dout, pmap, nw, tcOp, ctx[8], bname, xaAirTermSrc(term), e2) : e2)
             return xaAirVP1BsEmit(blocks, b + 1, nb, rpoNum, din, pin, seen, ctx, e3)
         }
     }

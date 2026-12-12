@@ -760,7 +760,7 @@ func xalT12VlenSlotOkP(_ n: Any, _ tmap: Any) -> Bool {
             tmap != nil &&
             (tmap.index(forKey: n) != nil) &&
             xalTmapEntryIsZeroP(tmap[n]) != nil) ||
-        xalT21cLinSlotOkP(n, tmap) != nil)
+        (xalT21cLinSlotOkP(n, tmap)) != nil)
 }
 
 /// Is this internal kind a symbol-valued one? Both plain `sym` and a closed `(symset ...)` are
@@ -954,7 +954,7 @@ func xalT14RefKindP(_ k: Any) -> Bool {
 func xalT14RefKind(_ ty: Any, _ tpEnv: Any, _ smap: Any, _ dmap: Any) -> Any {
     let base = xalTypeKindIn(cadr(ty), tpEnv, smap, dmap, nil)
     let binder = cddr(ty).0
-    let vt = ((base == "int" || base == "str" || xalT12SymishP(base) || xalT21aNtKindP(base, smap) != nil) ? [:].merging([binder: base]) { _, new in new } : nil)
+    let vt = ((base == "int" || base == "str" || xalT12SymishP(base) || (xalT21aNtKindP(base, smap)) != nil) ? [:].merging([binder: base]) { _, new in new } : nil)
     let pred = (vt == nil ? nil : xalContractProp(xalT12Conj(cddr(ty).1), vt, [:], xalT21aRefTenv(base, smap, dmap)))
     if pred == nil {
         return nil
@@ -1157,7 +1157,7 @@ private func xalT14ProofGenericAdts(_ stk: [Any], _ tenv: Any, _ acc: [Any: Bool
             ty.0 != nil &&
             xalTenvDmap(tenv)[ty.0] != nil &&
             xalProperListP(ty) != nil &&
-            xalHasSymLoop([ty.1], "__xat_match_field") != nil) {
+            (xalHasSymLoop([ty.1], "__xat_match_field")) != nil) {
             return xalT14ProofGenericAdts(
                 xalRevAppend(ty, stk.1),
                 tenv,
@@ -1229,7 +1229,7 @@ private func xalT14Unextracted(_ parsed: [Any], _ topOther: [Any], _ acc: [Any])
 private func xalT14DropTypes(_ fs: [Any], _ acc: [Any]) -> [Any] {
     if fs == nil {
         return acc
-    } else if (pairp(fs.0) && xalnTagP(fs.0, "type") != nil) {
+    } else if (pairp(fs.0) && (xalnTagP(fs.0, "type")) != nil) {
         return xalT14DropTypes(fs.1, acc)
     } else {
         return xalT14DropTypes(fs.1, (fs.0, acc))
@@ -1283,7 +1283,7 @@ func xalT14CheckUnextracted(_ parsed: [Any], _ topOther: [Any], _ defuns: [Any],
     let fns = xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, [:]))
     let u0 = xalT14UnionNames(ctors, fns)
     let names0 = xalT14WithWrites(u0, ctors)
-    let names = (xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)) != nil ? ((names0.merging(["vec-set": true]) { _, new in new }).merging(["put": true]) { _, new in new }).merging(["map-put": true]) { _, new in new } : names0)
+    let names = ((xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) != nil ? ((names0.merging(["vec-set": true]) { _, new in new }).merging(["put": true]) { _, new in new }).merging(["map-put": true]) { _, new in new } : names0)
     if Int64(names.count) == 0 {
         return (true, nil)
     } else {
@@ -1311,7 +1311,7 @@ func xalT14WithWrites(_ names: [Any: Bool], _ ctors: [Any: Bool]) -> [Any: Bool]
 func xalT14CheckUntypedCtors(_ defuns: [Any], _ tsigs: Any, _ tenv: Any) -> (Bool, Any) {
     let ctors = xalT14ProofCtorNames(tenv, defuns)
     let names0 = xalT14WithWrites(ctors, ctors)
-    let names = (xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)) != nil ? ((names0.merging(["vec-set": true]) { _, new in new }).merging(["put": true]) { _, new in new }).merging(["map-put": true]) { _, new in new } : names0)
+    let names = ((xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) != nil ? ((names0.merging(["vec-set": true]) { _, new in new }).merging(["put": true]) { _, new in new }).merging(["map-put": true]) { _, new in new } : names0)
     if Int64(names.count) == 0 {
         return xalT14CheckTypedProofSigs(defuns, tsigs, tenv)
     } else {

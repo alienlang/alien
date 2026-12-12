@@ -747,6 +747,11 @@ func xaAirRtPalCoreOpenFlags() any {
 							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 512}, 0},
 							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 2048}},
 						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 1024}, 0},
+							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 131072}},
+						},
 					},
 					[]any{
 						alSym("aarch64"),
@@ -790,6 +795,11 @@ func xaAirRtPalCoreOpenFlags() any {
 							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 512}, 0},
 							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 128}},
 						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 1024}, 0},
+							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 256}},
+						},
 					},
 					[]any{
 						alSym("portable"),
@@ -832,6 +842,11 @@ func xaAirRtPalCoreOpenFlags() any {
 							alSym("if"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 512}, 0},
 							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 128}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), alSym("pal_flags"), 1024}, 0},
+							[]any{alSym("set!"), alSym("out"), []any{alSym("or"), alSym("out"), 256}},
 						},
 					},
 				},
@@ -6417,6 +6432,11 @@ func xaAirRtPalCompatMemoryAndTime() any {
 							alSym("if"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 16384}, 0},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 256}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 256}, 0},
+							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 1024}},
 						},
 						[]any{
 							alSym("let*"),

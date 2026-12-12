@@ -564,7 +564,7 @@ func xaWrapTraceBody(_ fname: Any?, _ params: Any?, _ tparams: Any?, _ body: Any
 
 /// Wrap a function's parameters and body with `--trace` logging if its name matches the active trace filter.
 func xaMaybeTraceFn(_ fname: Any?, _ params: Any?, _ body: Any?, _ mod: Any?) -> Any? {
-    if xaTraceMatchesP(xaCmodTraceFn(mod), fname) != nil {
+    if (xaTraceMatchesP(xaCmodTraceFn(mod), fname)) != nil {
         let tparams = xaTraceFreshParams(params, 0, nil)
         let retcnt = xaTraceRetcnt(fname, params, body, mod)
         return (tparams, xaWrapTraceBody(fname, params, tparams, body, retcnt))
@@ -598,7 +598,7 @@ func xaFnLblOf(_ fid: Any?, _ fname: Any?, _ mod: Any?) -> Any? {
     let op = xaCmodXcmobjpfx(mod)
     if Int64(op.count) == 0 {
         return "xfn_" + String(fid)
-    } else if xaIsLocalFnP(fname, mod) != nil {
+    } else if (xaIsLocalFnP(fname, mod)) != nil {
         return xaCat3(op, "xfn:", fname)
     } else {
         return "xfn:" + fname
@@ -610,7 +610,7 @@ func xaCloLblOf(_ fid: Any?, _ fname: Any?, _ mod: Any?) -> Any? {
     let op = xaCmodXcmobjpfx(mod)
     if Int64(op.count) == 0 {
         return "xclo_" + String(fid)
-    } else if xaIsLocalFnP(fname, mod) != nil {
+    } else if (xaIsLocalFnP(fname, mod)) != nil {
         return xaCat3(op, "xclo:", fname)
     } else {
         return "xclo:" + fname
@@ -775,7 +775,7 @@ func xaInitPreinternQvec(_ elems: Any?, _ slot: Any?, _ maxs: Any?, _ w: Any?, _
         if n == 0 {
             return [maxs, w + 3, mod]
         } else {
-            let slot1 = (xaInitQvecStagedP(slot, n) != nil ? slot + n : slot + 1)
+            let slot1 = ((xaInitQvecStagedP(slot, n)) != nil ? slot + n : slot + 1)
             let max1 = (slot1 > maxs ? slot1 : maxs)
             return xaInitPreinternQelems(elems, slot1, max1, w + 3, mod)
         }
@@ -870,7 +870,7 @@ func xaInitEmitQvecBuf(_ elems: Any?, _ slot: Any?, _ qenv: Any?, _ acc: Any?) -
     let n = xaListLen(elems)
     if n == 0 {
         return ([9, "rt_b_vec"], ([4, 6, 0], ([4, 7, 0], acc)))
-    } else if xaInitQvecStagedP(slot, n) != nil {
+    } else if (xaInitQvecStagedP(slot, n)) != nil {
         let slot1 = slot + n
         let topsl = slot1 - 1
         let a1 = xaInitEmitQvecLoopBuf(elems, topsl, slot1, qenv, acc)
@@ -1178,7 +1178,7 @@ func xaInitBuildQvec(_ elems: Any?, _ ctx: Any?, _ mod: Any?) -> Any? {
         let n = xaListLen(elems)
         if n == 0 {
             return xaInitBuildQvec0In(ctx, mod)
-        } else if !(xaInitQvecStagedP(xaFnctxXfcslot(ctx), n) != nil) {
+        } else if !((xaInitQvecStagedP(xaFnctxXfcslot(ctx), n)) != nil) {
             return xaInitBuildQvecHeap(elems, n, ctx, mod)
         } else {
             let saved = xaFnctxXfcslot(ctx)
@@ -1477,7 +1477,7 @@ func xaHostExportFilter(_ names: Any?, _ utbl: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let nm = names.0
-        if (xaModLastSlash(nm, 0, -1) >= 0 && xaExportUniqP(nm, utbl) != nil) {
+        if (xaModLastSlash(nm, 0, -1) >= 0 && (xaExportUniqP(nm, utbl)) != nil) {
             return xaHostExportFilter(names.1, utbl, acc)
         } else {
             return xaHostExportFilter(names.1, utbl, (nm, acc))
@@ -1581,7 +1581,7 @@ func xaSkipDigits(_ s: Any?, _ i: Any?, _ n: Any?) -> Any? {
 
 /// Skip an optional parallel-chunk prefix `_c<digits>_` starting at `pos` in `lbl`, returning the index after it.
 func xaSkipChunkPfx(_ lbl: Any?, _ pos: Any?, _ n: Any?) -> Any? {
-    if ((n - pos) >= 4 && stringEqAt(lbl, pos, "_c") != nil) {
+    if ((n - pos) >= 4 && (stringEqAt(lbl, pos, "_c")) != nil) {
         let p = xaSkipDigits(lbl, pos + 2, n)
         if (p > (pos + 2) && p < n && charCodeAt(lbl, p) == 95) {
             return p + 1
@@ -1597,9 +1597,9 @@ func xaSkipChunkPfx(_ lbl: Any?, _ pos: Any?, _ n: Any?) -> Any? {
 func xaParseLamBtblFid(_ lbl: Any?, _ objpfx: Any?) -> Any? {
     let pl = Int64(objpfx.count)
     let n = Int64(lbl.count)
-    if (n >= (pl + 12) && (pl == 0 || stringEqAt(lbl, 0, objpfx) != nil)) {
+    if (n >= (pl + 12) && (pl == 0 || (stringEqAt(lbl, 0, objpfx)) != nil)) {
         let p = xaSkipChunkPfx(lbl, pl, n)
-        if ((n - p) >= 12 && stringEqAt(lbl, p, "xclo_lam_f") != nil) {
+        if ((n - p) >= 12 && (stringEqAt(lbl, p, "xclo_lam_f")) != nil) {
             return xaParseUintUntil(lbl, p + 10, n, 95, 0, nil)
         } else {
             return nil
@@ -1716,7 +1716,7 @@ func xaAirPoolRawDataLoop(_ xs: Any?, _ table: Any?, _ aliases: Any?, _ acc: Any
         let body = cddr(xs)
         if (f.0 == 50 &&
             stringp(nm) &&
-            (stringEqAt(nm, 0, "xbx_dr_") != nil || stringEqAt(nm, 0, "xba_dr_") != nil) &&
+            ((stringEqAt(nm, 0, "xbx_dr_")) != nil || (stringEqAt(nm, 0, "xba_dr_")) != nil) &&
             caar(body) == 46) {
             let run = xaAirPoolQwords(body, nil)
             let words = run.0
@@ -1830,8 +1830,8 @@ private func xaEmitDataFnclosLive(_ names: Any?, _ mod: Any?, _ liveM: Any?, _ a
         let flbl = xaFnLblOf(fid, fname, mod)
         let clbl = xaCloLblOf(fid, fname, mod)
         let elbl = xaObjSym("xen_", fid, mod)
-        let a1 = (xaSbHasP(elbl, liveM) != nil ? xaRtDataCstr(elbl, fname, acc) : acc)
-        let a2 = (xaSbHasP(clbl, liveM) != nil ? xaRtDataBclo(clbl, flbl, arity, a1) : a1)
+        let a1 = ((xaSbHasP(elbl, liveM)) != nil ? xaRtDataCstr(elbl, fname, acc) : acc)
+        let a2 = ((xaSbHasP(clbl, liveM)) != nil ? xaRtDataBclo(clbl, flbl, arity, a1) : a1)
         return xaEmitDataFnclosLive(names.1, mod, liveM, a2)
     }
 }
@@ -1884,7 +1884,7 @@ private func xaEmitDataLamBtblLive(_ items: Any?, _ mod: Any?, _ xenSet: Any?, _
                     return xaEmitDataLamBtblLive(items.1, mod, xenSet, acc)
                 } else {
                     let elbl = xaObjSym("xen_", fid, mod)
-                    if !(xaSbHasP(elbl, xenSet) != nil) {
+                    if !((xaSbHasP(elbl, xenSet)) != nil) {
                         return xaEmitDataLamBtblLive(items.1, mod, xenSet, acc)
                     } else {
                         return xaAsm(
@@ -1927,7 +1927,7 @@ private func xaFilterXcmdataBcloFwd(_ xs: Any?, _ keptFlbls: Any?, _ acc: Any?) 
             pairp(r3.0) &&
             r3.0.0 == 47 &&
             stringp(nth(1, r3.0)) &&
-            !(xaSbHasP(nth(1, r3.0), keptFlbls) != nil))
+            !((xaSbHasP(nth(1, r3.0), keptFlbls)) != nil))
         if dropP != nil {
             return xaFilterXcmdataBcloFwd(r6.1, keptFlbls, acc)
         } else {
@@ -1950,7 +1950,7 @@ func xaFilterXcmdataLive(_ xcmdata: Any?, _ keptFlbls: Any?) -> Any? {
 func xaBuildUserDataShakenFns(_ mod: Any?, _ liveM: Any?, _ keptFns: Any?, _ keptFlbls: Any?) -> Any? {
     let xdat = xaFilterXcmdataLive(xaCmodXcmdata(mod), keptFlbls)
     let mod2 = (keptFlbls == nil ? mod : xaCmodUpd(mod, _data, xdat))
-    if (liveM == nil || !(xaSbHasP("xa_exports_table", liveM) != nil)) {
+    if (liveM == nil || !((xaSbHasP("xa_exports_table", liveM)) != nil)) {
         return xaBuildUserDataShaken(mod2, liveM)
     } else if keptFns == nil {
         return xaBuildUserDataOpts(mod2, true, true)
@@ -1984,14 +1984,14 @@ func xaBuildUserDataShakenFns(_ mod: Any?, _ liveM: Any?, _ keptFns: Any?, _ kep
             let __th_4 = xaEmitDataLamBtblLive(xdat, mod2, xenSet, __th_3)
             return xaEmitExportsTermOnto(__th_4)
         }())
-        let d13 = (xaSbHasP("xa_prof_table", liveM) != nil ? xaEmitDataProfTable(mod2, d12) : d12)
+        let d13 = ((xaSbHasP("xa_prof_table", liveM)) != nil ? xaEmitDataProfTable(mod2, d12) : d12)
         return reverse(d13)
     }
 }
 
 /// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 func xaBuildUserDataShaken(_ mod: Any?, _ liveM: Any?) -> Any? {
-    if (liveM == nil || xaSbHasP("xa_exports_table", liveM) != nil) {
+    if (liveM == nil || (xaSbHasP("xa_exports_table", liveM)) != nil) {
         return xaBuildUserDataOpts(mod, true, true)
     } else {
         let rbigs = reverse(xaCmodXcmbigord(mod))
@@ -2011,7 +2011,7 @@ func xaBuildUserDataShaken(_ mod: Any?, _ liveM: Any?) -> Any? {
         let d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
         let d8b = xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8)
         let d9 = xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b)
-        let d10 = (xaSbHasP("xa_prof_table", liveM) != nil ? xaEmitDataProfTable(mod, d9) : d9)
+        let d10 = ((xaSbHasP("xa_prof_table", liveM)) != nil ? xaEmitDataProfTable(mod, d9) : d9)
         return reverse(d10)
     }
 }
@@ -2082,7 +2082,7 @@ func xaParStreamFn(_ insts0: Any?, _ sst: Any?, _ sdefs: Any?) -> Any? {
             let usemap = nlbls > 8
             let ltbl = (usemap != nil ? [:] : nil)
             let lay = ({
-                if nth(4, p1) != nil {
+                if (nth(4, p1)) != nil {
                     let tbla = (usemap != nil ? xaBuildTblaMap(evts, [:]) : xaBuildTblaAlist(evts, nil))
                     let rel = xaRelaxFnEvents(evts, pos, 0, tbla, usemap, gtbl, ltbl, nil)
                     return (rel.0 + nth(1, p1), rel.1)

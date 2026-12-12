@@ -1443,7 +1443,11 @@ xa_be_x64_steady_ovf_r11_ok_p() ->
                         true ->
                             case al_truthy(xa_be_x64_ir_has_exact_op_p(OutLive, [70, 0, 600])) of
                                 true ->
-                                    xa_be_x64_ir_has_exact_op_p(OutBsr, [70, 11, 600]);
+                                    case al_truthy(xa_be_x64_ir_has_exact_op_p(OutBsr, [70, 11, 600])) of
+                                        true ->
+                                            (not al_truthy(xa_be_x64_r11_dead_cfg_p([[1, 0, 7]], #{}, nil)));
+                                        false -> nil
+                                    end;
                                 false -> nil
                             end;
                         false -> nil

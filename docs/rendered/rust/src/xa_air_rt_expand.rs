@@ -90,7 +90,7 @@ pub fn xa_air_rt_s_params(ps: Val, env: Val, abi_rev: Val, ptr_rev: Val) -> Val 
         };
         let nm = xa_air_rt_s_name(head(p));
         let ty = nth(1, p);
-        if (!(xa_sb_get(nm, env)).is_none()) {
+        if (!((xa_sb_get(nm, env)).is_none())) {
             panic!("{}", concat("Alien-S: duplicate parameter ", nm));
         } else if al_eq(ty, sym("i64")) {
             xa_air_rt_s_params(tail(ps), xa_sb_put(nm, sym("i64"), env), cons(p, abi_rev), ptr_rev)
@@ -259,7 +259,7 @@ pub fn xa_air_rt_s_src_edges(atoms: Val, src: Val, acc: Val) -> Val {
 
 /// Returns true unless fs is contradictory (a negative cycle, i.e. an unreachable program point).
 pub fn xa_air_rt_s_feasible_p(fs: Val) -> Val {
-    (!(xa_air_rt_s_dists(xa_air_rt_s_src_edges(xa_air_rt_s_atoms(fs, None), "xa-s-src", fs), "xa-s-src")).is_none())
+    (!((xa_air_rt_s_dists(xa_air_rt_s_src_edges(xa_air_rt_s_atoms(fs, None), "xa-s-src", fs), "xa-s-src")).is_none()))
 }
 
 /// Splits fs around atom x into (ins outs rest): ins are (u x c) facts and outs are (x v c) facts. A self-loop
@@ -1614,7 +1614,7 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             cons(sym("i64"), (if al_eq(op, sym("bit-not")) { vec![sym("xor"), e, -1] } else { vec![op, e] }))
         } else if (al_eq(op, sym("if")) &&
             al_truthy(&(xa_air_rt_s_form_p(x, 4))) &&
-            (!(xa_air_rt_s_bl_if(nth(1, x), nth(2, x), nth(3, x), env, fs)).is_none())) {
+            (!((xa_air_rt_s_bl_if(nth(1, x), nth(2, x), nth(3, x), env, fs)).is_none()))) {
             cons(sym("i64"), xa_air_rt_s_bl_if(nth(1, x), nth(2, x), nth(3, x), env, fs))
         } else if (al_eq(op, sym("if")) && al_truthy(&(xa_air_rt_s_form_p(x, 4)))) {
             let c = xa_air_rt_s_expr(nth(1, x), sym("bool"), env, fs);
@@ -1622,7 +1622,7 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
             let b = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, xa_air_rt_s_cond_facts(nth(1, x), None, env, fs));
             cons(
                 sym("i64"),
-                if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+                if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
                         al_truthy(&(xa_air_rt_s_bl_cond_p(nth(1, x), env))) &&
                         ((al_truthy(&(xa_air_rt_s_form_p(nth(2, x), 3))) &&
                                 al_eq(head(nth(2, x)), sym("-")) &&
@@ -1859,7 +1859,7 @@ pub fn xa_air_rt_s_vmax(w: Val) -> Val {
 pub fn xa_air_rt_s_val_atom_in_range_p(e: Val, vmax: Val, env: Val, fs: Val) -> Val {
     if (numberp(e) && (!f64p(e))) {
         ((e >= 0) && (e <= vmax))
-    } else if (!(xa_air_rt_s_read_span(e, env)).is_none()) {
+    } else if (!((xa_air_rt_s_read_span(e, env)).is_none())) {
         let rw = nth(3, xa_air_rt_s_read_span(e, env));
         ((rw < 8) && ((xa_air_opt_pow2_val((8 * rw), 1) - 1) <= vmax))
     } else {
@@ -2671,7 +2671,7 @@ pub fn xa_air_rt_s_bl_bits_args(xs: Val, pol: Val, env: Val, fs: Val, acc: Val) 
 pub fn xa_air_rt_s_bl_if(c: Val, a: Val, b: Val, env: Val, fs: Val) -> Val {
     if (!(al_truthy(&(xa_air_rt_s_bl_cond_p(c, env))))) {
         None
-    } else if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    } else if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
         (a == -1) &&
         al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
         al_eq(head(c), sym("<")) &&
@@ -2699,7 +2699,7 @@ pub fn xa_air_rt_s_bl_if(c: Val, a: Val, b: Val, env: Val, fs: Val) -> Val {
         } else {
             None
         }
-    } else if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    } else if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
         (((a == -1) && (b == 1)) || ((a == 1) && (b == -1)))) {
         vec![sym("-"), vec![sym("shl"), xa_air_rt_s_bl_bits(c, (a == 1), env, fs), 1], 1]
     } else {
@@ -3915,7 +3915,7 @@ fn xa_air_rt_s_scan_to_break(body: Val, i_sym: Val, k: Val) -> Val {
 /// ending strictly in `(set! i (+ i k))` and `i` is the sole loop-mutated local, else `nil`.
 // local
 fn xa_air_rt_s_try_unroll_2x(i_sym: Val, k: Val, b_form: Val, b_exp: Val, b_atom: Val, body: Val, env: Val, env2: Val, fs: Val, assigned: Val, depth: Val, r1: Val) -> Val {
-    let sb = if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    let sb = if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
             (assigned == vec![symbol_to_string(i_sym)]) &&
             pairp(body) &&
             pairp(tail(body))) {
@@ -3971,7 +3971,7 @@ fn xa_air_rt_s_try_unroll_2x(i_sym: Val, k: Val, b_form: Val, b_exp: Val, b_atom
 fn xa_air_rt_s_try_zero_slow_add(x: Val, env: Val, env2: Val, fs: Val, assigned: Val, depth: Val, brk: Val) -> Val {
     let c = nth(1, x);
     let body = tail(tail(x));
-    if (!((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    if (!((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
         al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
         al_eq(head(c), sym("<=")) &&
         (!al_truthy(&(xa_air_rt_s_has_continue_p(body)))))) {
@@ -4038,7 +4038,7 @@ fn xa_air_rt_s_try_zero_slow_add(x: Val, env: Val, env2: Val, fs: Val, assigned:
 fn xa_air_rt_s_try_zero_slow_iv(x: Val, env: Val, fs: Val, ivs: Val, r2: Val, depth: Val, assigned: Val, brk: Val) -> Val {
     let c = nth(1, x);
     let body = tail(tail(x));
-    if (!((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    if (!((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
         pairp(ivs) &&
         tail(ivs).is_none() &&
         al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
@@ -4164,7 +4164,7 @@ fn xa_air_rt_s_while_version(x: Val, env: Val, env2: Val, fs: Val, assigned: Val
 fn xa_air_rt_s_try_unroll_2x_g0(x: Val, env: Val, env2: Val, fs: Val, assigned: Val, depth: Val, r1: Val) -> Val {
     let c = nth(1, x);
     let body = tail(tail(x));
-    let sb = if ((!(xa_sb_get("xa-s-fns", env)).is_none()) &&
+    let sb = if ((!((xa_sb_get("xa-s-fns", env)).is_none())) &&
             (xa_sb_get("xa-s-nover", env)).is_none() &&
             al_truthy(&(xa_air_rt_s_form_p(c, 3))) &&
             (al_eq(head(c), sym("<")) || al_eq(head(c), sym("<="))) &&

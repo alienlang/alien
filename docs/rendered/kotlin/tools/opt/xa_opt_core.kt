@@ -350,7 +350,7 @@ fun xaoAllNonNilSymsP(xs: Any?): Boolean {
 // Return true if a symbol is a valid effect parameter (!e, not a builtin cap, !pure, unique base, or containing '/').
 fun xaoEparamSymP(x: Any?): Boolean {
     return (xaoNonNilSymP(x) &&
-        run {
+        (run {
             val raw = x.toString()
             (raw.length > 1L &&
                 raw[0] == 33L &&
@@ -359,7 +359,7 @@ fun xaoEparamSymP(x: Any?): Boolean {
                     val low = stringDowncase(sub(raw, 1L, raw.length))
                     (!(xaoCapNameValidP(low) != null) && !(low == "pure") && !(xaoTypeFbipBaseP(low) != null))
                 })
-        } != null)
+        }) != null)
 }
 
 // Trait names name a Wave-T9C trait, never a builtin type, effect sigil or module-qualified symbol, so a constraint
@@ -541,7 +541,7 @@ fun xaoFnHdrEparams(hdr: Any?): Any? {
 
 // Prepend an element onto a list only if not already present (preserving membership uniqueness).
 fun <A> xaoAddUniqElem(x: A, xs: List<A>): List<A> {
-    if (member(x, xs) != null) {
+    if ((member(x, xs)) != null) {
         return xs
     } else {
         return Pair(x, xs)
@@ -654,7 +654,7 @@ fun xaoPathJoin(dir: Any?, name: Any?): Any? {
 // !caps: !fs-ro
 fun xaoRegularFileP(path: Any?): Any? {
     val st = sysStat(path)
-    return (st != null && !(nth(3L, st) != null))
+    return (st != null && !((nth(3L, st)) != null))
 }
 
 // Stat a path safely under xa-try, returning #(ok stat) on success or #(err msg) on I/O errors (EACCES/ELOOP).
@@ -737,7 +737,7 @@ fun xaoValidateLibDirs(dirs: XaoStrList): Any? {
 // !caps: !fs-ro
 fun xaoExecutableP(path: Any?): Any? {
     val st = sysStat(path)
-    return (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L))
+    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Push vector elements in reverse index order onto an explicit traversal stack.
@@ -856,7 +856,7 @@ fun xaoStrHasF64PfxP(s: Any?): Any? {
 // Escape user symbols starting with "%f64" by inserting '~' so the internal float wrapper is unforgeable.
 fun xaoEscSym(x: Any?): Any? {
     val n = x.toString()
-    if (xaoF64PfxP(n, 4L) != null) {
+    if ((xaoF64PfxP(n, 4L)) != null) {
         return sym("%f64~" + sub(n, 4L, n.length))
     } else {
         return x
@@ -866,7 +866,7 @@ fun xaoEscSym(x: Any?): Any? {
 // Undo the "%f64~" escape on user symbols when decoding ASTs back to external form.
 fun xaoUnescSym(x: Any?): Any? {
     val n = x.toString()
-    if (xaoF64PfxP(n, 5L) != null) {
+    if ((xaoF64PfxP(n, 5L)) != null) {
         return sym("%f64" + sub(n, 5L, n.length))
     } else {
         return x
@@ -896,7 +896,7 @@ fun xaoNeedsDecVecP(v: Any?, i: Any?, mode: Any?): Any? {
         i < 0L -> {
             return null
         }
-        xaoNeedsDecLoop(listOf(v[i.toInt()]), mode) != null -> {
+        (xaoNeedsDecLoop(listOf(v[i.toInt()]), mode)) != null -> {
             return true
         }
         else -> {
@@ -920,13 +920,13 @@ fun xaoNeedsDecLoop(stk: Any?, mode: Any?): Any? {
                 return xaoNeedsDecLoop(Pair(x.first, Pair(x.second, rem)), mode)
             }
             vecp(x) -> {
-                if (xaoNeedsDecVecP(x, x.size - 1L, mode) != null) {
+                if ((xaoNeedsDecVecP(x, x.size - 1L, mode)) != null) {
                     return true
                 } else {
                     return xaoNeedsDecLoop(rem, mode)
                 }
             }
-            (mode == 1L && symbolp(x) && xaoF64PfxP(x.toString(), 5L) != null) -> {
+            (mode == 1L && symbolp(x) && (xaoF64PfxP(x.toString(), 5L)) != null) -> {
                 return true
             }
             else -> {
@@ -983,7 +983,7 @@ fun xaoFlDecMCore(x: Any?, mode: Any?): Any? {
 
 // Recursively decode internal float wrappers and symbol escapes in compare (1) or print (0) mode.
 fun xaoFlDecM(x: Any?, mode: Any?): Any? {
-    if (xaoNeedsDecLoop(listOf(x), mode) != null) {
+    if ((xaoNeedsDecLoop(listOf(x), mode)) != null) {
         return xaoFlDecMCore(x, mode)
     } else {
         return x
@@ -1080,7 +1080,7 @@ fun xaoRewriteAtom(tok: Any?): Any? {
         tok == "%f64ninf" -> {
             return "-1e999"
         }
-        xaoF64PfxP(tok, 5L) != null -> {
+        (xaoF64PfxP(tok, 5L)) != null -> {
             return "%f64" + sub(tok, 5L, tok.size)
         }
         else -> {
@@ -1170,7 +1170,7 @@ fun xaoNeedsEncVecP(v: Any?, i: Any?, checkSym: Any?): Any? {
         i < 0L -> {
             return null
         }
-        xaoNeedsEncLoop(listOf(v[i.toInt()]), checkSym) != null -> {
+        (xaoNeedsEncLoop(listOf(v[i.toInt()]), checkSym)) != null -> {
             return true
         }
         else -> {
@@ -1194,14 +1194,14 @@ fun xaoNeedsEncLoop(stk: Any?, checkSym: Any?): Any? {
                 return true
             }
             (checkSym != null && symbolp(x)) -> {
-                if (xaoF64PfxP(x.toString(), 4L) != null) {
+                if ((xaoF64PfxP(x.toString(), 4L)) != null) {
                     return true
                 } else {
                     return xaoNeedsEncLoop(rem, checkSym)
                 }
             }
             vecp(x) -> {
-                if (xaoNeedsEncVecP(x, x.size - 1L, checkSym) != null) {
+                if ((xaoNeedsEncVecP(x, x.size - 1L, checkSym)) != null) {
                     return true
                 } else {
                     return xaoNeedsEncLoop(rem, checkSym)
@@ -1255,7 +1255,7 @@ fun xaoEncCore(x: Any?): Any? {
 
 // Encode an AST for e-graph rewriting only when a fast pre-scan finds floats or (if `check-sym`) `%f64`-prefixed symbols.
 fun xaoEncWithHint(x: Any?, checkSym: Any?): Any? {
-    if (xaoNeedsEncLoop(listOf(x), checkSym) != null) {
+    if ((xaoNeedsEncLoop(listOf(x), checkSym)) != null) {
         return xaoEncCore(x)
     } else {
         return x
@@ -1426,7 +1426,7 @@ fun xaoImproperLoop(stack: Any?, macros: Any?): Any? {
                 return xaoImproperQq(x, 0L, rest, macros)
             }
             (x.first == "defmacro" && xaoCodeSpineOkP(x) && pairp(x.second) && pairp(cddr(x))) -> {
-                if (xaoMacroParamsOkP(nth(2L, x)) != null) {
+                if ((xaoMacroParamsOkP(nth(2L, x))) != null) {
                     return xaoImproperLoop(xaoImproperPush(cddr(x).second, 0L, rest), macros)
                 } else {
                     return nth(2L, x)
@@ -1930,7 +1930,7 @@ fun xaoCheckThreadExpr(expr: Any?, macros: Any?): Any? {
                                 return err
                             }
                         }
-                        (hn == "pack-dyn" && xaoListLenEqFast(args, 2L) != null) -> {
+                        (hn == "pack-dyn" && (xaoListLenEqFast(args, 2L)) != null) -> {
                             return xaoCheckThreadExpr(cadr(args), macros)
                         }
                         (hn == "match" && pairp(args)) -> {
@@ -2033,7 +2033,7 @@ fun xaoCheckThreadTop(forms: Any?, macros: Any?): Any? {
                         ((hn == "def" || hn == "defun" || hn == "def-" || hn == "defun-local") &&
                             xaoProperListLen(f) >= 4L &&
                             xaoFnHdrValidP(cadr(f)) != null &&
-                            xaoProperListP(nth(2L, f)) != null) -> {
+                            (xaoProperListP(nth(2L, f))) != null) -> {
                             val tpset = xaoTparamsSet(xaoFnHdrTparams(cadr(f)), emptyMap())
                             val epset = xaoEparamsSet(xaoFnHdrEparams(cadr(f)), emptyMap())
                             val pe = xaoCheckThreadParams(nth(2L, f), macros)
@@ -2176,7 +2176,7 @@ fun xaoCheckRes(forms: List<Any?>, src: String, res: List<Any?>): Any? {
         bad != null -> {
             return xaoImproperMsg(bad)
         }
-        !(xaoStrContainsP(src, ">>") != null || xaoStrContainsP(src, "|") != null) -> {
+        !((xaoStrContainsP(src, ">>")) != null || (xaoStrContainsP(src, "|")) != null) -> {
             return null
         }
         else -> {

@@ -27,7 +27,7 @@ private func xaoStT12Roundtrip(_ name: String, _ src: String, _ expectedText: St
 private func xaoStT12AllInP(_ txt: String, _ needles: [String]) -> Bool {
     if needles == nil {
         return true
-    } else if xaoStrContainsP(txt, needles.0) != nil {
+    } else if (xaoStrContainsP(txt, needles.0)) != nil {
         return xaoStT12AllInP(txt, needles.1)
     } else {
         return nil
@@ -39,7 +39,7 @@ private func xaoStT12AllInP(_ txt: String, _ needles: [String]) -> Bool {
 private func xaoStT12NoneInP(_ txt: String, _ needles: [String]) -> Bool {
     if needles == nil {
         return true
-    } else if xaoStrContainsP(txt, needles.0) != nil {
+    } else if (xaoStrContainsP(txt, needles.0)) != nil {
         return nil
     } else {
         return xaoStT12NoneInP(txt, needles.1)
@@ -141,15 +141,15 @@ private func xaoStT12SymNegatives(_ laws: Any?) -> Bool {
 private func xaoStT12SymGrammar() -> Bool {
     return xaoStReport(
         "t12-sym-type-grammar",
-        (xaoTypeExprPWith(["quote", "ok"], nil, nil) != nil &&
-            xaoTypeExprPWith(["or", ["quote", "get"], ["quote", "post"]], nil, nil) != nil &&
-            xaoTypeExprPWith(
+        ((xaoTypeExprPWith(["quote", "ok"], nil, nil)) != nil &&
+            (xaoTypeExprPWith(["or", ["quote", "get"], ["quote", "post"]], nil, nil)) != nil &&
+            (xaoTypeExprPWith(
                 ["or", ["quote", "get"], ["quote", "post"], ["quote", "put"], ["quote", "delete"]],
                 nil,
                 nil
-            ) != nil &&
-            xaoTypeExprPWith(["or", ["quote", "ok"], "str"], nil, nil) != nil &&
-            xaoTypeExprPWith(["or", ["or", "i64", "str"], "bool"], nil, nil) != nil &&
+            )) != nil &&
+            (xaoTypeExprPWith(["or", ["quote", "ok"], "str"], nil, nil)) != nil &&
+            (xaoTypeExprPWith(["or", ["or", "i64", "str"], "bool"], nil, nil)) != nil &&
             (xaoTypeExprPWith(["quote", nil], nil, true)) == nil &&
             (xaoTypeExprPWith(["quote", true], nil, true)) == nil &&
             (xaoTypeExprPWith(["quote", 3], nil, true)) == nil &&
@@ -245,9 +245,9 @@ private func xaoStT12VlenNegatives(_ laws: Any?) -> Bool {
         ),
         xaoStReport(
             "t12-vlen-literal-unchanged",
-            (xaoTypeExprPWith(["i64-vec", 0], nil, nil) != nil &&
-                xaoTypeExprPWith(["i64-vec", 1048576], nil, nil) != nil &&
-                xaoTypeExprPWith(["vec", "i64", 4], nil, nil) != nil &&
+            ((xaoTypeExprPWith(["i64-vec", 0], nil, nil)) != nil &&
+                (xaoTypeExprPWith(["i64-vec", 1048576], nil, nil)) != nil &&
+                (xaoTypeExprPWith(["vec", "i64", 4], nil, nil)) != nil &&
                 (xaoTypeExprPWith(["i64-vec", 1048577], nil, true)) == nil &&
                 (xaoTypeExprPWith(["i64-vec", -1], nil, true)) == nil &&
                 (xaoTypeExprPWith(["i64-vec", Double("4.0")], nil, true)) == nil),
@@ -265,7 +265,7 @@ func xaoStTestT12LengthVars(_ laws: Any?) -> Bool {
         xaoStT12Roundtrip("t12-vlen-roundtrip", xaoStT12VlenSrc(), xaoStT12VlenExpected(), 2, laws),
         xaoStReport(
             "t12-vlen-grammar",
-            (xaoProperListAllP(
+            ((xaoProperListAllP(
                     [
                         ["i64-vec", "n"],
                         ["!i64-vec", "n"],
@@ -282,8 +282,8 @@ func xaoStTestT12LengthVars(_ laws: Any?) -> Bool {
                         ["!vec", "i64", "n"]
                     ],
                     { (ty) in xaoTypeExprPWith(ty, tpN, nil) }
-                ) != nil &&
-                xaoProperListAllP(
+                )) != nil &&
+                (xaoProperListAllP(
                     [
                         ["i64-vec", "m"],
                         ["f64-vec", "m"],
@@ -293,7 +293,7 @@ func xaoStTestT12LengthVars(_ laws: Any?) -> Bool {
                         ["vec", "e", "e"]
                     ],
                     { (ty) in (xaoTypeExprPWith(ty, tpN, true)) == nil }
-                ) != nil),
+                )) != nil),
             "symbolic lengths accepted only for header-bound binders, never free, never dual-purpose"
         ),
         xaoStT12VlenNegatives(laws)
@@ -368,10 +368,10 @@ func xaoStTestT12Refinements(_ laws: Any?) -> Bool {
         ),
         xaoStReport(
             "t12-refine-grammar",
-            (xaoTypeExprPWith(["i64", "p", [">=", "p", 1]], nil, nil) != nil &&
-                xaoTypeExprPWith(["i64", "p", ["and", [">=", "p", 1], ["<=", "p", 65535]]], nil, nil) != nil &&
-                xaoTypeExprPWith(["i64", "p", [">=", "p", 1], ["<=", "p", 65535]], nil, nil) != nil &&
-                xaoTypeExprPWith(["str", "s", [">", ["string-length", "s"], 0]], nil, nil) != nil &&
+            ((xaoTypeExprPWith(["i64", "p", [">=", "p", 1]], nil, nil)) != nil &&
+                (xaoTypeExprPWith(["i64", "p", ["and", [">=", "p", 1], ["<=", "p", 65535]]], nil, nil)) != nil &&
+                (xaoTypeExprPWith(["i64", "p", [">=", "p", 1], ["<=", "p", 65535]], nil, nil)) != nil &&
+                (xaoTypeExprPWith(["str", "s", [">", ["string-length", "s"], 0]], nil, nil)) != nil &&
                 (xaoTypeExprPWith(["i64", "p"], nil, true)) == nil &&
                 (xaoTypeExprPWith(["i64", "i64", [">=", "i64", 1]], nil, true)) == nil &&
                 (xaoTypeExprPWith(["i64", true, [">=", true, 1]], nil, true)) == nil &&
@@ -637,7 +637,7 @@ private func xaoStT12LiveParity(_ name: String, _ src: String, _ laws: Any?, _ t
                 return xaoStReport(
                     name,
                     (r1.0 == r2.0 && nth(1, r1) == nth(1, r2)),
-                    "orig rc=" + String(r1.0) + " vs opt rc=" + String(r2.0) + " stdout " + (nth(1, r1) == nth(1, r2) ? "EXACT" : "MISMATCH")
+                    "orig rc=" + String(r1.0) + " vs opt rc=" + String(r2.0) + " stdout " + ((nth(1, r1) == nth(1, r2) ? "EXACT" : "MISMATCH"))
                 )
             }
         }
@@ -726,9 +726,9 @@ func xaoStTestT12ReviewB(_ laws: Any?, _ tmpDir: Any?) -> Bool {
         ),
         xaoStReport(
             "t12-grammar-caps",
-            (xaoTypeExprPWith(xaoStT12SymUnion(512, nil), nil, nil) != nil &&
+            ((xaoTypeExprPWith(xaoStT12SymUnion(512, nil), nil, nil)) != nil &&
                 (xaoTypeExprPWith(xaoStT12SymUnion(513, nil), nil, true)) == nil &&
-                xaoTypeExprPWith(xaoStT12RefineOf(64, nil), nil, nil) != nil &&
+                (xaoTypeExprPWith(xaoStT12RefineOf(64, nil), nil, nil)) != nil &&
                 (xaoTypeExprPWith(xaoStT12RefineOf(65, nil), nil, true)) == nil),
             "closed symbol union capped at 512 arms, refinement capped at 64 predicates"
         ),

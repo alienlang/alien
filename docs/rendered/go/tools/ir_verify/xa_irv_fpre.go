@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1212,6 +1212,28 @@ func xavFpVexM1Imm8P(op int64) bool {
 	return (((op >= 112) && (op <= 115)) || (op == 194) || (op == 196) || (op == 197) || (op == 198))
 }
 
+// True when VEX.256 (`L=1`) map/opcode is a 256-bit AVX/AVX2 integer instruction the x86-64 backend emits only behind
+// `rt_has_avx2_fma` (vpsubq/vpand/vpmuludq/vpunpcklqdq/shifts/vpshufd/vpbroadcastq/vinserti128/vextracti128 plus
+// vpaddq/vpxor/vpor/vpcmpeqb and vmovdqu loads/stores).
+// local
+func xavFpAvx2IntOpP(mapSel int64, op int64) bool {
+	return (((mapSel == 2) && (op == 89)) ||
+		((mapSel == 3) && ((op == 56) || (op == 57))) ||
+		((mapSel == 1) &&
+			((op == 251) ||
+				(op == 219) ||
+				(op == 244) ||
+				(op == 108) ||
+				(op == 115) ||
+				(op == 112) ||
+				(op == 212) ||
+				(op == 239) ||
+				(op == 235) ||
+				(op == 116) ||
+				(op == 111) ||
+				(op == 127))))
+}
+
 // Decode a 2-byte (`C5`) or 3-byte (`C4`) VEX instruction starting at `p`.
 // local
 func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
@@ -1225,6 +1247,7 @@ func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 		mapSel := func() any { if alTruthy(vex3) { return (b1 & 31) }; return 1 }()
 		rexR := func() any { if ((b1 & 128) == 0) { return 1 }; return 0 }()
 		rexB := func() any { if (alTruthy(vex3) && ((b1 & 32) == 0)) { return 1 }; return 0 }()
+		vexL := (!((alAt(s, alWrap((p + func() any { if alTruthy(vex3) { return 2 }; return 1 }()))) & 4) == 0))
 		op := alAt(s, alWrap((p + hdr)))
 		pMrm := alWrap((p + alWrap((hdr + 1))))
 		if ((mapSel < 1) || (mapSel > 3)) {
@@ -1243,6 +1266,10 @@ func xavFpDecVex(s string, p0 int64, p int64, end int64, pc int64) []any {
 			pEnd := func() any { if ((pImm >= 0) && alTruthy(hasImm)) { return alWrap((pImm + 1)) }; return pImm }()
 			fpx := func() any {
 				if ((mapSel == 2) && alTruthy(xavFpFma3OpP(op))) {
+					return alSym("fma")
+				} else if (alTruthy(vexL) && alTruthy(xavFpAvx2IntOpP(mapSel, op))) {
+					return alSym("fma")
+				} else if (alTruthy(vex3) && (mapSel == 1) && ((op == 110) || (op == 126))) {
 					return alSym("fma")
 				} else if (((mapSel == 2) && (op == 19)) || ((mapSel == 3) && (op == 29))) {
 					return alSym("f16c")
@@ -4336,6 +4363,48 @@ func xavFpreDecoderUnitTests() string {
 			alSym("stub"),
 			fmaRet,
 			"contains forbidden FMA/F16C instruction",
+		},
+		[]any{
+			"avx2-vpaddq-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{197, 245, 212, 194, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpxor-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 117, 239, 194, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vmovdqu-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 126, 111, 193, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpsubq-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 117, 251, 194, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx-vmovq-unguarded",
+			"xfn_u",
+			alSym("user"),
+			xavFpUBytes([]any{196, 225, 249, 110, 192, 195}, nil),
+			"UNGUARDED",
+		},
+		[]any{
+			"avx2-vpaddq-guarded",
+			"xfn_u",
+			alSym("user"),
+			alCat(xavFpUBytes([]any{76, 139, 29}, nil), xavFpURel32(alWrap((st + 7)), gFma), xavFpUBytes([]any{77, 133, 219, 117, 1, 195, 197, 245, 212, 194, 195}, nil)),
+			"GUARDED",
 		},
 		[]any{"highbyte", "rt_unit", alSym("rt"), cHb1, "UNGUARDED"},
 		[]any{"highbyte2", "rt_unit", alSym("rt"), cHb2, "UNGUARDED"},

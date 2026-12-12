@@ -157,7 +157,7 @@ fn xal_t12_forward_pass(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val>
             (!head(tail(f)).is_none()) &&
             (!acc.contains_key(head(tail(f)))) &&
             symbolp(nth(2, f)) &&
-            (!(nth(2, f)).is_none()) &&
+            (!((nth(2, f)).is_none())) &&
             acc.contains_key(nth(2, f))) {
             xal_t12_forward_pass(tail(forms), map_put(acc, head(tail(f)), acc.get(nth(2, f))))
         } else if ((xal_t12_head_name(f) == "type") &&
@@ -294,7 +294,7 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
         (xal_proper_list_len(ty) == 2) &&
         symbolp(head(ty)) &&
         (string_downcase(head(ty).to_string()) == "?") &&
-        (!(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none()) &&
+        (!((xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none())) &&
         al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))) {
         let inner = head(tail(ty));
         let ial = xal_t12_lookup_alias(inner, amap, tmap);
@@ -325,14 +325,14 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
             None,
             concat("Type error: refinement type declares a binder but no predicate: ", format_sexp(ty))
         ]
-    } else if (!(xal_t12_struct_invariant(ty, subject, srefs)).is_none()) {
+    } else if (!((xal_t12_struct_invariant(ty, subject, srefs)).is_none())) {
         vec![sym("ok"), ty, xal_t12_struct_invariant(ty, subject, srefs)]
     } else if (pairp(ty) &&
         al_truthy(&(xal_proper_list_p(ty))) &&
         (xal_proper_list_len(ty) == 2) &&
         symbolp(head(ty)) &&
         (string_downcase(head(ty).to_string()) == "?") &&
-        (!(xal_t12_struct_invariant(head(tail(ty)), subject, srefs)).is_none())) {
+        (!((xal_t12_struct_invariant(head(tail(ty)), subject, srefs)).is_none()))) {
         vec![
             sym("ok"),
             ty,
@@ -433,7 +433,7 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
         (xal_proper_list_len(ty) == 2) &&
         symbolp(head(ty)) &&
         (string_downcase(head(ty).to_string()) == "?") &&
-        (!(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none()) &&
+        (!((xal_t12_lookup_alias(head(tail(ty)), amap, tmap)).is_none())) &&
         al_eq(head(xal_t12_lookup_alias(head(tail(ty)), amap, tmap)), sym("refine"))) {
         let inner = head(tail(ty));
         let ial = xal_t12_lookup_alias(inner, amap, tmap);
@@ -456,7 +456,7 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
             vec![xal_t12_symset_fact(xal_t12_symset_members(xal_t12_symset_kind(ty)), b, None)]
         ]
     } else if (al_truthy(&(xal_t12_refine_form_p(ty, tmap))) &&
-        (!(xal_t12_lookup_alias(head(ty), amap, tmap)).is_none()) &&
+        (!((xal_t12_lookup_alias(head(ty), amap, tmap)).is_none())) &&
         al_eq(head(xal_t12_lookup_alias(head(ty), amap, tmap)), sym("refine"))) {
         vec![
             None,
@@ -476,7 +476,7 @@ fn xal_t12_rw_field_type(ty: Val, amap: HashMap<Val, Val>, tmap: Val) -> Vec<Val
             None,
             concat("Type error: refined field declares a binder but no predicate: ", format_sexp(ty))
         ]
-    } else if (!(xal_t18_check_field_ctr(ty, amap, tmap)).is_none()) {
+    } else if (!((xal_t18_check_field_ctr(ty, amap, tmap)).is_none())) {
         vec![None, xal_t18_check_field_ctr(ty, amap, tmap)]
     } else {
         vec![sym("ok"), ty, None, None]
@@ -684,7 +684,7 @@ fn xal_t12_rest_has_t12_p(rest: Val, amap: HashMap<Val, Val>, tmap: Val) -> bool
         al_truthy(&(xal_proper_list_p(head(rest)))) &&
         (xal_proper_list_len(head(rest)) == 2)) {
         let ty = head(tail(head(rest)));
-        if (!(xal_t12_lookup_alias(ty, amap, tmap)).is_none()) {
+        if (!((xal_t12_lookup_alias(ty, amap, tmap)).is_none())) {
             true
         } else {
             (if (!xal_t12_symset_kind(ty).is_none()) { true } else { xal_t12_refine_form_p(ty, tmap) })
@@ -713,7 +713,7 @@ fn xal_t12_nested_lenvar_p(ty: Val, top_p: bool, tparams: Val) -> bool {
     } else if (!al_truthy(&(xal_proper_list_p(ty)))) {
         None
     } else if ((!al_truthy(&(top_p))) &&
-        ((!(xal_t12_type_lenvar(ty, tparams)).is_none()) ||
+        ((!((xal_t12_type_lenvar(ty, tparams)).is_none())) ||
             al_truthy(&({
                 let p = xal_t12_vec_type_parts(ty);
                 (if (!p.is_none()) { xal_t21c_lin_shape_p(tail(p)) } else { None })
@@ -745,7 +745,7 @@ fn xal_t12_lenvar_params(names: Val, types: Val, lv: Val, tparams: Val, acc: Vec
     } else {
         let ty = head(types);
         xal_t12_lenvar_params(tail(names), tail(types), lv, tparams, if (al_eq(xal_t12_type_lenvar(ty, tparams), lv) &&
-                (!(xal_t12_len_term(ty, head(names))).is_none())) {
+                (!((xal_t12_len_term(ty, head(names))).is_none()))) {
             cons(cons(head(names), ty), acc)
         } else {
             acc
@@ -774,7 +774,7 @@ fn xal_t12_lenvar_facts(lv: Val, names: Val, types: Val, rawret: Val, tparams: V
     let ps = xal_t12_lenvar_params(names, types, lv, tparams, None);
     let ret_has = al_eq(xal_t12_type_lenvar(rawret, tparams), lv);
     let ret_modelled = if al_truthy(&(ret_has)) {
-        (!(xal_t12_len_term(rawret, sym("result"))).is_none())
+        (!((xal_t12_len_term(rawret, sym("result"))).is_none()))
     } else {
         None
     };
@@ -1416,7 +1416,7 @@ fn xal_t12_arg_len_desc(a: Val, tyof: HashMap<Val, Val>, tparams: Val) -> Val {
             None
         } else if (!xal_vec_len_lit_p(tail(parts)).is_none()) {
             cons(sym("lit"), tail(parts))
-        } else if (!(xal_t12_type_lenvar(ty, tparams)).is_none()) {
+        } else if (!((xal_t12_type_lenvar(ty, tparams)).is_none())) {
             cons(sym("var"), tail(parts))
         } else {
             None
@@ -1745,10 +1745,10 @@ fn xal_t12_sig_descs(types: Val, tparams: Val, acc: Vec<Val>, lvs: Vec<Val>) -> 
             if lv.is_none() {
                 None
             } else {
-                cons(lv, (!(xal_t12_len_term(head(types), sym("x"))).is_none()))
+                cons(lv, (!((xal_t12_len_term(head(types), sym("x"))).is_none())))
             },
             acc
-        ), (if (lv.is_none() || (!(member(lv, lvs)).is_none())) { lvs } else { cons(lv, lvs) }))
+        ), (if (lv.is_none() || (!((member(lv, lvs)).is_none()))) { lvs } else { cons(lv, lvs) }))
     }
 }
 
@@ -1913,7 +1913,7 @@ fn xal_t12_let_binders(binds: Val, counts: HashMap<Val, i64>, als: HashMap<Val, 
         let b = head(binds);
         let lp = (if (pairp(b) && (xal_proper_list_len(b) == 2)) { xal_let_lhs_parts(head(b)) } else { None });
         if lp.is_none() {
-            xal_t12_let_binders(tail(binds), xal_t12_bump(counts, xal_let_lhs_sym(head(b))), als)
+            xal_t12_let_binders(tail(binds), (if pairp(b) { xal_t12_bump(counts, xal_let_lhs_sym(head(b))) } else { counts }), als)
         } else {
             let v = al_at(lp, 0);
             let rhs = head(tail(b));

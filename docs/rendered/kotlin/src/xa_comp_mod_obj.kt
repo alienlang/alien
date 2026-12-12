@@ -787,7 +787,7 @@ fun xaObjA64HasFnP(fns: Any?, nm: Any?): Any? {
 // machine-level trampoline (x28/x27/x26 setup, terminated frame chain, [tc+192] release store, zero TPIDR_EL0 writes).
 // Returns (rt-fns . extra-tramp-ir); objects that never start a thread keep their runtime list and get no extra IR.
 fun xaObjA64ApplePthreadSwap(pthreadP: Any?, fns: Any?): Any? {
-    if (pthreadP != null && xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline") != null) {
+    if (pthreadP != null && (xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")) != null) {
         return Pair(xaAirRtPalDropFallbackTramp(fns, null), xaAirRtPalA64PthreadTrampIr())
     } else {
         return Pair(fns, null)
@@ -798,7 +798,7 @@ fun xaObjA64ApplePthreadSwap(pthreadP: Any?, fns: Any?): Any? {
 // machine-level tc-r15 trampoline (r15/r12/r13 setup, terminated frame, [tc+192] store, zero %gs/arch_prctl).
 // Returns (rt-fns . extra-tramp-ir); other x86-64 objects keep their runtime list unchanged and get no extra IR.
 fun xaObjX64AndroidPthreadSwap(androidP: Any?, fns: Any?): Any? {
-    if (androidP != null && xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline") != null) {
+    if (androidP != null && (xaObjA64HasFnP(fns, "rt_pal_pthread_trampoline")) != null) {
         return Pair(xaAirRtPalDropFallbackTramp(fns, null), xaAirRtPalX64PthreadTrampIr())
     } else {
         return Pair(fns, null)
@@ -832,23 +832,23 @@ fun xaObjA64StripCloneLoop(ir: Any?, acc: Any?): Any? {
 
 // Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths.
 fun xaObjA64RtTrampsShaken(stripCloneP: Any?, ffiP: Any?, usesJitP: Any?, gcRtP: Any?, refM: Any?, shaniP: Any?, crc32cP: Any?, cpuDetP: Any?): Any? {
-    val gcP = (usesJitP != null || gcRtP != null || xaSbHasP("rt_gc_entry", refM) != null)
+    val gcP = (usesJitP != null || gcRtP != null || (xaSbHasP("rt_gc_entry", refM)) != null)
     val tguardP = (usesJitP != null ||
-        xaSbHasP("rt_tail_guard", refM) != null ||
-        xaSbHasP("rt_tail_guard_chk", refM) != null)
-    val cvecP = (usesJitP != null || xaSbHasP("rt_call_clo_vec", refM) != null)
-    val cloneP = (usesJitP != null || xaSbHasP("rt_clone_thread", refM) != null)
+        (xaSbHasP("rt_tail_guard", refM)) != null ||
+        (xaSbHasP("rt_tail_guard_chk", refM)) != null)
+    val cvecP = (usesJitP != null || (xaSbHasP("rt_call_clo_vec", refM)) != null)
+    val cloneP = (usesJitP != null || (xaSbHasP("rt_clone_thread", refM)) != null)
     val tryP = (usesJitP != null ||
-        xaSbHasP("rt_b_xa_try", refM) != null ||
-        xaSbHasP("rt_try_catch", refM) != null)
-    val catchP = (xaSbHasP("rt_catch_barrier", refM) != null ||
-        xaSbHasP("rt_unwind_return", refM) != null ||
-        xaSbHasP("rt_bad_ret", refM) != null)
+        (xaSbHasP("rt_b_xa_try", refM)) != null ||
+        (xaSbHasP("rt_try_catch", refM)) != null)
+    val catchP = ((xaSbHasP("rt_catch_barrier", refM)) != null ||
+        (xaSbHasP("rt_unwind_return", refM)) != null ||
+        (xaSbHasP("rt_bad_ret", refM)) != null)
     val sbljP = (usesJitP != null ||
         tryP != null ||
         ffiP != null ||
-        xaSbHasP("rt_sb_longjmp", refM) != null ||
-        xaSbHasP("rt_jit_invoke_tramp", refM) != null)
+        (xaSbHasP("rt_sb_longjmp", refM)) != null ||
+        (xaSbHasP("rt_jit_invoke_tramp", refM)) != null)
     return xaAppendFast(
         xaBeA64TrampCoreIrShaken(gcP, tguardP, cvecP, cloneP, stripCloneP),
         xaAppendFast(
@@ -1017,7 +1017,7 @@ private fun xaObjX64IrRtRefs(insts: Any?, seen: Any?, acc: Any?): Any? {
                 }
             }
         }
-        if (stringp(lbl) && stringEqAt(lbl, 0L, "rt_") != null && seen[lbl] == null) {
+        if (stringp(lbl) && (stringEqAt(lbl, 0L, "rt_")) != null && seen[lbl] == null) {
             return xaObjX64IrRtRefs(insts.second, (seen + (lbl to true)), Pair(lbl, acc))
         } else {
             return xaObjX64IrRtRefs(insts.second, seen, acc)
@@ -1041,7 +1041,7 @@ private fun xaObjA64FormRtRefs(xs: Any?, seen: Any?, acc: Any?): Any? {
         return Pair(seen, acc)
     } else {
         val a = xs.first
-        if (stringp(a) && stringEqAt(a, 0L, "rt_") != null && seen[a] == null) {
+        if (stringp(a) && (stringEqAt(a, 0L, "rt_")) != null && seen[a] == null) {
             return xaObjA64FormRtRefs(xs.second, (seen + (a to true)), Pair(a, acc))
         } else {
             return xaObjA64FormRtRefs(xs.second, seen, acc)
@@ -1237,7 +1237,7 @@ private fun xaObjX64ShakePalData(xs: Any?, liveLbls: Any?, keep: Any?, pendAlign
                 return xaObjX64ShakePalData(xs.second, liveLbls, keep, it, acc)
             }
             (op == 0L || op == "label") -> {
-                if (xaSbHasP(nth(1L, it), liveLbls) != null) {
+                if ((xaSbHasP(nth(1L, it), liveLbls)) != null) {
                     val a1 = if (pendAlign == null) acc else Pair(pendAlign, acc)
                     return xaObjX64ShakePalData(xs.second, liveLbls, true, null, Pair(it, a1))
                 } else {
@@ -1256,9 +1256,9 @@ private fun xaObjX64ShakePalData(xs: Any?, liveLbls: Any?, keep: Any?, pendAlign
 
 // True when an AArch64 runtime `.data` label is pinned or referenced in `live-lbls`.
 private fun xaObjA64RtDataKeepP(nm: Any?, liveLbls: Any?): Any? {
-    return (xaSbHasP(nm, liveLbls) != null ||
-        stringEqAt(nm, 0L, "rt_clo_") != null ||
-        stringEqAt(nm, 0L, "rt_jsym_") != null ||
+    return ((xaSbHasP(nm, liveLbls)) != null ||
+        (stringEqAt(nm, 0L, "rt_clo_")) != null ||
+        (stringEqAt(nm, 0L, "rt_jsym_")) != null ||
         nm == "rt_jit_symtab" ||
         nm == "rt_jit_symtab_end")
 }
@@ -1298,7 +1298,7 @@ private fun xaObjA64ShakeRtDataLoop(xs: Any?, liveLbls: Any?, pin: Any?, keep: A
                     nm == "rt_cli_argc" -> {
                         return xaObjA64ShakeRtDataLoop(xs.second, liveLbls, "semi", true, null, Pair(it, accA))
                     }
-                    xaObjA64RtDataKeepP(nm, liveLbls) != null -> {
+                    (xaObjA64RtDataKeepP(nm, liveLbls)) != null -> {
                         return xaObjA64ShakeRtDataLoop(xs.second, liveLbls, null, true, null, Pair(it, accA))
                     }
                     else -> {
@@ -1324,10 +1324,10 @@ private fun xaObjX64CompactStubsLive(alts: Any?, rtFns: Any?, refM: Any?, seen: 
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!(xaSbHasP(orig, seen) != null) &&
-            xaSbHasP(orig, refM) != null &&
-            xaObjA64HasFnP(rtFns, alt) != null &&
-            !(xaObjA64HasFnP(rtFns, orig) != null))
+        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
+            (xaSbHasP(orig, refM)) != null &&
+            (xaObjA64HasFnP(rtFns, alt)) != null &&
+            !((xaObjA64HasFnP(rtFns, orig)) != null))
         val next = if (emitP != null) xaAsm(acc, label(orig), jmp(alt)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaObjX64CompactStubsLive(alts.second, rtFns, refM, seen1, next)
@@ -1342,10 +1342,10 @@ private fun xaObjA64CompactStubsLive(alts: Any?, rtFns: Any?, refM: Any?, seen: 
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!(xaSbHasP(orig, seen) != null) &&
-            xaSbHasP(orig, refM) != null &&
-            xaObjA64HasFnP(rtFns, alt) != null &&
-            !(xaObjA64HasFnP(rtFns, orig) != null))
+        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
+            (xaSbHasP(orig, refM)) != null &&
+            (xaObjA64HasFnP(rtFns, alt)) != null &&
+            !((xaObjA64HasFnP(rtFns, orig)) != null))
         val next = if (emitP != null) Pair(listOf("lbl", orig), Pair(listOf("b", alt), acc)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaObjA64CompactStubsLive(alts.second, rtFns, refM, seen1, next)
@@ -1468,10 +1468,10 @@ private fun xaObjX64CompactStubsLiveM(alts: Any?, keptM: Any?, refM: Any?, seen:
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!(xaSbHasP(orig, seen) != null) &&
-            xaSbHasP(orig, refM) != null &&
-            xaSbHasP(alt, keptM) != null &&
-            !(xaSbHasP(orig, keptM) != null))
+        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
+            (xaSbHasP(orig, refM)) != null &&
+            (xaSbHasP(alt, keptM)) != null &&
+            !((xaSbHasP(orig, keptM)) != null))
         val next = if (emitP != null) Pair(listOf(7L, alt), Pair(listOf(0L, orig), acc)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaObjX64CompactStubsLiveM(alts.second, keptM, refM, seen1, next)
@@ -1644,23 +1644,23 @@ private fun xaObjAddBcloFlbls(bcloRefs: Any?, bcloTbl: Any?, m: Any?): Any? {
 
 // Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffiP: Any?, usesJitP: Any?, gcRtP: Any?, bmi2P: Any?, refM: Any?, pswapIr: Any?): Any? {
-    val gcP = (usesJitP != null || gcRtP != null || xaSbHasP("rt_gc_entry", refM) != null)
+    val gcP = (usesJitP != null || gcRtP != null || (xaSbHasP("rt_gc_entry", refM)) != null)
     val tguardP = (usesJitP != null ||
-        xaSbHasP("rt_tail_guard", refM) != null ||
-        xaSbHasP("rt_tail_guard_chk", refM) != null)
-    val cvecP = (usesJitP != null || xaSbHasP("rt_call_clo_vec", refM) != null)
+        (xaSbHasP("rt_tail_guard", refM)) != null ||
+        (xaSbHasP("rt_tail_guard_chk", refM)) != null)
+    val cvecP = (usesJitP != null || (xaSbHasP("rt_call_clo_vec", refM)) != null)
     val tryP = (usesJitP != null ||
-        xaSbHasP("rt_b_xa_try", refM) != null ||
-        xaSbHasP("rt_try_catch", refM) != null)
-    val catchP = (xaSbHasP("rt_catch_barrier", refM) != null ||
-        xaSbHasP("rt_unwind_return", refM) != null ||
-        xaSbHasP("rt_bad_ret", refM) != null)
-    val cloneP = (usesJitP != null || xaSbHasP("rt_clone_thread", refM) != null)
+        (xaSbHasP("rt_b_xa_try", refM)) != null ||
+        (xaSbHasP("rt_try_catch", refM)) != null)
+    val catchP = ((xaSbHasP("rt_catch_barrier", refM)) != null ||
+        (xaSbHasP("rt_unwind_return", refM)) != null ||
+        (xaSbHasP("rt_bad_ret", refM)) != null)
+    val cloneP = (usesJitP != null || (xaSbHasP("rt_clone_thread", refM)) != null)
     val sbljP = (usesJitP != null ||
         tryP != null ||
         ffiP != null ||
-        xaSbHasP("rt_sb_longjmp", refM) != null ||
-        xaSbHasP("rt_jit_invoke_tramp", refM) != null)
+        (xaSbHasP("rt_sb_longjmp", refM)) != null ||
+        (xaSbHasP("rt_jit_invoke_tramp", refM)) != null)
     val t0 = xaAirM4bTrampCloIrShaken(null, tcR15P, gcP, tguardP, cvecP)
     val t1 = run {
         when {
@@ -1676,12 +1676,12 @@ private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffi
         }
     }
     val t2 = xaAirM4bTrampParSbIrShaken(t1, tcR15P, androidP, cloneP, sbljP, usesJitP)
-    val t2b = if (usesJitP != null || xaSbHasP("rt_crc32c_hw", refM) != null) xaRtCrc32cHwOnto(t2) else t2
-    val t2c = if (usesJitP != null || xaSbHasP("rt_x64_detect_avx2_fma", refM) != null) xaRtX64DetectAvx2Onto(t2b) else t2b
+    val t2b = if (usesJitP != null || (xaSbHasP("rt_crc32c_hw", refM)) != null) xaRtCrc32cHwOnto(t2) else t2
+    val t2c = if (usesJitP != null || (xaSbHasP("rt_x64_detect_avx2_fma", refM)) != null) xaRtX64DetectAvx2Onto(t2b) else t2b
     val t3 = run {
         if (usesJitP != null ||
-            xaSbHasP("rt_sha256_blocks_shani", refM) != null ||
-            xaSbHasP("rt_sha1_blocks_shani", refM) != null) {
+            (xaSbHasP("rt_sha256_blocks_shani", refM)) != null ||
+            (xaSbHasP("rt_sha1_blocks_shani", refM)) != null) {
             xaAirM4bTrampShaniOnlyIr(t2c)
         } else {
             t2c
@@ -1690,18 +1690,18 @@ private fun xaObjX64TrampsShaken(tcR15P: Any?, androidP: Any?, win64P: Any?, ffi
     val tb0 = xaAppendFast(reverse(t3), pswapIr)
     val aeadP = (!(win64P != null) &&
         (usesJitP != null ||
-            xaSbHasP("rt_aead_hw_probe", refM) != null ||
-            xaSbHasP("rt_sha512_hw_probe", refM) != null ||
-            xaSbHasP("rt_pqc_hw_probe", refM) != null ||
-            xaSbHasP("rt_aead_aes128_ecb_hw", refM) != null ||
-            xaSbHasP("rt_aead_aes128_gcm_hw", refM) != null ||
-            xaSbHasP("rt_aead_aes256_gcm_hw", refM) != null ||
-            xaSbHasP("rt_aead_chacha20_avx2", refM) != null ||
-            xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM) != null ||
-            xaSbHasP("rt_argon2_fill_block_avx2", refM) != null))
+            (xaSbHasP("rt_aead_hw_probe", refM)) != null ||
+            (xaSbHasP("rt_sha512_hw_probe", refM)) != null ||
+            (xaSbHasP("rt_pqc_hw_probe", refM)) != null ||
+            (xaSbHasP("rt_aead_aes128_ecb_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_aes128_gcm_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_aes256_gcm_hw", refM)) != null ||
+            (xaSbHasP("rt_aead_chacha20_avx2", refM)) != null ||
+            (xaSbHasP("rt_aead_aes256_gcm_siv_hw", refM)) != null ||
+            (xaSbHasP("rt_argon2_fill_block_avx2", refM)) != null))
     val tb1 = if (aeadP != null) xaAppendFast(tb0, xaRtAeadX64Ir()) else tb0
-    val tb2 = if (!(win64P != null) && (usesJitP != null || xaSbHasP("rt_ecc_hw_probe", refM) != null)) xaAppendFast(tb1, xaRtEccX64Ir()) else tb1
-    val tb3 = if (!(win64P != null) && (usesJitP != null || xaSbHasP("rt_modexp_hw_probe", refM) != null)) xaAppendFast(tb2, xaRtModexpX64Ir()) else tb2
+    val tb2 = if (!(win64P != null) && (usesJitP != null || (xaSbHasP("rt_ecc_hw_probe", refM)) != null)) xaAppendFast(tb1, xaRtEccX64Ir()) else tb1
+    val tb3 = if (!(win64P != null) && (usesJitP != null || (xaSbHasP("rt_modexp_hw_probe", refM)) != null)) xaAppendFast(tb2, xaRtModexpX64Ir()) else tb2
     if (!(win64P != null) && bmi2P != null) {
         return xaAppendFast(tb3, xaRtFfiBmi2X64Ir())
     } else {
@@ -1744,7 +1744,7 @@ private fun xaObjRefsUseEbP(refs: Any?): Any? {
 // True when `lmod` was compiled with `-Os` (`"opt-size"` stamped on its functions).
 private fun xaObjLmodOptSizeP(lmod: Any?): Any? {
     val fns = xaAirModFuncs(lmod)
-    return (pairp(fns) && xaAirVHasAttrP(xaAirFnAttrs(fns.first), "opt-size") != null)
+    return (pairp(fns) && (xaAirVHasAttrP(xaAirFnAttrs(fns.first), "opt-size")) != null)
 }
 
 // Return `--lib` lifecycle export names: all 18 (core + ext-bytes) when `eb-p`, else the 5 core lifecycle names.
@@ -1801,7 +1801,7 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
         preRefs,
         null
     )
-    val pthrIr = if (!(xaSbHasP("rt_thr_pthread_start", preRefs) != null)) null else xaBeX64EmitPthreadStartTramp(saP)
+    val pthrIr = if (!((xaSbHasP("rt_thr_pthread_start", preRefs)) != null)) null else xaBeX64EmitPthreadStartTramp(saP)
     val stubRefs = xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs))
     val cstubs = xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, emptyMap(), null)
     val codeAll = xaObjFlattenIrsRev(
@@ -1907,7 +1907,7 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
     )
     val cmod2 = ur.first
     val uIrs = ur.second
-    if (libP != null && xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding") != null) {
+    if (libP != null && (xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding")) != null) {
         return xaObjEmitX64Freestanding(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, tgtDesc, fnLblMap, uIrs)
     } else {
         val expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod1), uIrs)
@@ -2029,7 +2029,7 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
             val pthrIr = run {
                 if (tcR15P != null ||
                     win64P != null ||
-                    (!(usesJitP != null) && !(xaSbHasP("rt_thr_pthread_start", preRefs) != null))) {
+                    (!(usesJitP != null) && !((xaSbHasP("rt_thr_pthread_start", preRefs)) != null))) {
                     null
                 } else {
                     xaBeX64EmitPthreadStartTramp(saP)
@@ -2150,7 +2150,7 @@ private fun xaObjA64DropRform(rforms: Any?, nm: Any?, acc: Any?): Any? {
 
 // Raw-form twin of `xa-obj-a64-apple-pthread-swap`, returning `(rforms . extra-tramp-ir)`.
 private fun xaObjA64ApplePthreadSwapRforms(pthreadP: Any?, rforms: Any?, namesM: Any?): Any? {
-    if (pthreadP != null && xaSbHasP("rt_pal_pthread_trampoline", namesM) != null) {
+    if (pthreadP != null && (xaSbHasP("rt_pal_pthread_trampoline", namesM)) != null) {
         return Pair(xaObjA64DropRform(rforms, "rt_pal_pthread_trampoline", null), xaAirRtPalA64PthreadTrampIr())
     } else {
         return Pair(rforms, null)
@@ -2277,10 +2277,10 @@ private fun xaObjA64CompactStubsLiveM(alts: Any?, namesM: Any?, refM: Any?, seen
         val edge = alts.first
         val orig = edge.first
         val alt = edge.second
-        val emitP = (!(xaSbHasP(orig, seen) != null) &&
-            xaSbHasP(orig, refM) != null &&
-            xaSbHasP(alt, namesM) != null &&
-            !(xaSbHasP(orig, namesM) != null))
+        val emitP = (!((xaSbHasP(orig, seen)) != null) &&
+            (xaSbHasP(orig, refM)) != null &&
+            (xaSbHasP(alt, namesM)) != null &&
+            !((xaSbHasP(orig, namesM)) != null))
         val next = if (emitP != null) Pair(listOf("lbl", orig), Pair(listOf("b", alt), acc)) else acc
         val seen1 = if (emitP != null) xaSbPut(orig, true, seen) else seen
         return xaObjA64CompactStubsLiveM(alts.second, namesM, refM, seen1, next)
@@ -2295,7 +2295,7 @@ private fun xaObjA64BcloFilter(ks: Any?, bcloTbl: Any?, acc: Any?): Any? {
         return xaObjA64BcloFilter(
             ks.second,
             bcloTbl,
-            if (xaSbHasP(ks.first, bcloTbl) != null) Pair(ks.first, acc) else acc
+            if ((xaSbHasP(ks.first, bcloTbl)) != null) Pair(ks.first, acc) else acc
         )
     }
 }
@@ -2333,7 +2333,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
     )
     val cmod2 = ur.first
     val uIrs = ur.second
-    if (libP != null && xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding") != null) {
+    if (libP != null && (xaAirVHasAttrP(xaAirModAttrs(lmod), "freestanding")) != null) {
         return xaObjBuildA64FreestandingIr(lmod1, cmod0, topFn, exps, exts, cbs, libPfx, fnLblMap, uIrs)
     } else {
         val expIdx = if (libP != null && pairp(exps)) xaBeA64LeafIndex(xaAirModFuncs(lmod1), uIrs, emptyMap()) else null
@@ -2444,10 +2444,10 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
         val udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls), null)
         val udata = if (saP != null) xaAppendFast(udata0, xaObjA64SaAnchorData()) else udata0
         val preRefs = if (usesJitP != null) null else xaObjA64CollectRefLbls(udata, codeRefs)
-        val shaniP = (usesJitP != null || xaSbHasP("rt_sha256_blocks_shani", preRefs) != null)
-        val crc32cP = (usesJitP != null || xaSbHasP("rt_crc32c_hw", preRefs) != null)
+        val shaniP = (usesJitP != null || (xaSbHasP("rt_sha256_blocks_shani", preRefs)) != null)
+        val crc32cP = (usesJitP != null || (xaSbHasP("rt_crc32c_hw", preRefs)) != null)
         val cpuDetP = (usesJitP != null ||
-            (!(appleP != null) && !(libP != null) && xaSbHasP("a64_detect_cpu_features", preRefs) != null))
+            (!(appleP != null) && !(libP != null) && (xaSbHasP("a64_detect_cpu_features", preRefs)) != null))
         val trampBase = xaAppendFast(
             xaObjA64RtTrampsShaken(
                 (appleP != null || xaTgtAndroidP(tgtDesc) != null),
@@ -2463,7 +2463,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
         )
         val pthrIr = run {
             if (appleP != null ||
-                (!(usesJitP != null) && !(xaSbHasP("rt_thr_pthread_start", preRefs) != null))) {
+                (!(usesJitP != null) && !((xaSbHasP("rt_thr_pthread_start", preRefs)) != null))) {
                 null
             } else {
                 xaBeA64EmitPthreadStartTramp()
@@ -3724,7 +3724,7 @@ fun xaUmacScratchRoots(names: Any?, stdset: Any?, acc: Any?): Any? {
         return xaUmacScratchRoots(
             names.second,
             stdset,
-            if (xaSbHasP(names.first, stdset) != null) acc else Pair(names.first, acc)
+            if ((xaSbHasP(names.first, stdset)) != null) acc else Pair(names.first, acc)
         )
     }
 }
@@ -4229,7 +4229,7 @@ fun xaExpandModulePrivateMacrosSource(forms0: Any?): Any? {
                     xaMpmDefNames(body, null),
                     xaMpmDefNames(ebody, null)
                 )
-                val _sv = if (xaEsqLoop(ebody, emptyMap()) != null || xaEsqLoop(ref, emptyMap()) != null) xaMpmReject("macro expansion shares a vector literal") else true
+                val _sv = if ((xaEsqLoop(ebody, emptyMap())) != null || (xaEsqLoop(ref, emptyMap())) != null) xaMpmReject("macro expansion shares a vector literal") else true
                 val out = Pair("module", Pair(mname, xaAppendFast(hdrs, ebody)))
                 val txt = xaMpmUnwrap(
                     "format",
@@ -4238,7 +4238,7 @@ fun xaExpandModulePrivateMacrosSource(forms0: Any?): Any? {
                 val back = xaMpmUnwrap("re-read", xaTry({ xaNormVecLits(xaStdParseLisp(txt)) }))
                 val _one = if (pairp(back) && back.second == null) true else xaMpmReject("re-read yielded more than one form")
                 val chk = xaMpmUnwrap("re-flatten", xaTry({ xaMpmFlatten(xaAppendFast(deps, back)) }))
-                if (xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk)) != null) {
+                if ((xaMpmAlphaEq(xaNormVecLits(ref), xaNormVecLits(chk))) != null) {
                     return txt
                 } else {
                     return xaMpmReject("module-preserving expansion differs from the flattened reference expansion")

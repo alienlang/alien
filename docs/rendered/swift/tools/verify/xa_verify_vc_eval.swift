@@ -127,7 +127,7 @@ func xanVcProveAdtDec(_ adtPs: Any?, _ argIds: Any?, _ st: Any?) -> Any? {
 func xanTypeListHasTparamP(_ xs: Any?, _ tps: Any?) -> Any? {
     if xs == nil {
         return nil
-    } else if xanTypeHasTparamP(xs.0, tps) != nil {
+    } else if (xanTypeHasTparamP(xs.0, tps)) != nil {
         return true
     } else {
         return xanTypeListHasTparamP(xs.1, tps)
@@ -148,7 +148,7 @@ func xanTypeHasTparamP(_ ty: Any?, _ tps: Any?) -> Any? {
         } else if (s == "fn" &&
             (xanProperListLen(ty) == 3 || xanProperListLen(ty) == 4) &&
             xanProperListP(cadr(ty)) != nil) {
-            return (xanTypeListHasTparamP(cadr(ty), tps) != nil || xanTypeHasTparamP(nth(2, ty), tps) != nil)
+            return ((xanTypeListHasTparamP(cadr(ty), tps)) != nil || (xanTypeHasTparamP(nth(2, ty), tps)) != nil)
         } else {
             return xanTypeListHasTparamP(ty.1, tps)
         }
@@ -209,7 +209,7 @@ func xanMarkPolyRetKind(_ rawRt: Any?, _ instK: Any?, _ tps: Any?) -> Any? {
         symbolp(rawRt.0) &&
         stringDowncase(String(rawRt.0)) == "values") {
         return ("values", xanMarkPolyRetList(rawRt.1, instK.1, tps, nil))
-    } else if (xanTypeHasTparamP(rawRt, tps) != nil && !(xanKindHasTparamP(instK) != nil)) {
+    } else if ((xanTypeHasTparamP(rawRt, tps)) != nil && !(xanKindHasTparamP(instK) != nil)) {
         return xanUtdKind(instK)
     } else {
         return instK
@@ -256,7 +256,7 @@ func xanSigParamGuards(_ sig: Any?) -> Any? {
     if tps == nil {
         return xanRepeatKind(xanProperListLen(sig[0]), true, nil)
     } else {
-        return xanListMap({ (pt) in !(xanTypeHasTparamP(pt, tps) != nil) }, ptys)
+        return xanListMap({ (pt) in !((xanTypeHasTparamP(pt, tps)) != nil) }, ptys)
     }
 }
 
@@ -308,7 +308,7 @@ func xanVcGuardRetBrs(_ brs: Any?, _ retK: Any?, _ guarded: Any?, _ acc: Any?) -
             !(xanOptKindP(effRet) != nil) &&
             !(xanUnionKindP(effRet) != nil) &&
             !(xanTupleKindP(effRet) != nil) &&
-            xanKindCompatP(k.1, effRet) != nil) {
+            (xanKindCompatP(k.1, effRet)) != nil) {
             return xanLetOk(
                 (se(xanStEvent(b[2], xanEvGuardKind(effRet), [b[0]])))(),
                 xanVcGuardRetBrs(
@@ -331,7 +331,7 @@ func xanVcCheckArgKinds(_ aks: Any?, _ pkinds: Any?, _ fnNm: Any?) -> Any? {
         return (true, nil)
     } else if (aks == nil || pkinds == nil) {
         return xanErrCat("Arity mismatch in call to ", String(fnNm))
-    } else if !(xanKindGuardCompatP(aks.0, pkinds.0, true) != nil) {
+    } else if !((xanKindGuardCompatP(aks.0, pkinds.0, true)) != nil) {
         return (nil, "Type mismatch in call to " + String(fnNm) + ": expected " + String(pkinds.0) + ", got " + String(aks.0))
     } else {
         return xanVcCheckArgKinds(aks.1, pkinds.1, fnNm)
@@ -351,7 +351,7 @@ func xanVcEvalVecLitDatum(_ el: Any?, _ ek: Any?, _ st: Any?) -> Any? {
         let cr = xanStIntConst(st, el)
         let id = cr.0
         let s1 = cr.1
-        if !(xanKindCompatP("int", ek) != nil) {
+        if !((xanKindCompatP("int", ek)) != nil) {
             return (nil, "Tuple literal element type mismatch: expected " + String(ek) + ", got int")
         } else {
             return xanLetOk(
@@ -360,7 +360,7 @@ func xanVcEvalVecLitDatum(_ el: Any?, _ ek: Any?, _ st: Any?) -> Any? {
             )
         }
     } else if stringp(el) {
-        if !(xanKindCompatP("str", ek) != nil) {
+        if !((xanKindCompatP("str", ek)) != nil) {
             return (nil, "Tuple literal element type mismatch: expected " + String(ek) + ", got str")
         } else {
             let ar = xanStLit(st, el, "str")
@@ -369,7 +369,7 @@ func xanVcEvalVecLitDatum(_ el: Any?, _ ek: Any?, _ st: Any?) -> Any? {
             return (true, (ar.0, s2))
         }
     } else if el == true {
-        if !(xanKindCompatP("bool", ek) != nil) {
+        if !((xanKindCompatP("bool", ek)) != nil) {
             return (nil, "Tuple literal element type mismatch: expected " + String(ek) + ", got bool")
         } else {
             return (true, (xanStTrueId(), st))
@@ -389,7 +389,7 @@ func xanVcEvalVecLitDatum(_ el: Any?, _ ek: Any?, _ st: Any?) -> Any? {
             return (nil, "Tuple literal element type mismatch: expected " + String(ek) + ", got nil")
         }
     } else if symbolp(el) {
-        if !(xanKindCompatP("sym", ek) != nil) {
+        if !((xanKindCompatP("sym", ek)) != nil) {
             return (nil, "Tuple literal element type mismatch: expected " + String(ek) + ", got sym")
         } else {
             let ar = xanStLit(st, el, "sym")
@@ -400,7 +400,7 @@ func xanVcEvalVecLitDatum(_ el: Any?, _ ek: Any?, _ st: Any?) -> Any? {
             (brs(xanVcEvalVecLitTyped(st, xanVecToList(el), ek)))(),
             ({
                 let b = brs.0
-                if !(xanKindCompatP(b[1], ek) != nil) {
+                if !((xanKindCompatP(b[1], ek)) != nil) {
                     return (nil, "Tuple literal nested vector mismatch: expected " + String(ek) + ", got " + String(b[1]))
                 } else {
                     return (true, (b[0], b[2]))
@@ -468,7 +468,7 @@ func xanVcCheckVecHomogElems(_ aids: Any?, _ aks: Any?, _ ek: Any?, _ st: Any?) 
     } else {
         let aid = aids.0
         let ak = aks.0
-        if !(xanKindGuardCompatP(ak, ek, true) != nil) {
+        if !((xanKindGuardCompatP(ak, ek, true)) != nil) {
             return (nil, "vec element type mismatch: expected " + String(ek) + ", got " + String(ak))
         } else {
             return xanLetOk(
@@ -903,7 +903,7 @@ func xanVcBindOneSlotList(_ names: Any?, _ bks: Any?, _ slotIds: Any?, _ slotKs:
                 st,
                 ctx
             )
-        } else if !(xanKindGuardCompatP(sk, bk, true) != nil) {
+        } else if !((xanKindGuardCompatP(sk, bk, true)) != nil) {
             return (nil, "Type mismatch in " + ctx + " for binder '" + String(nm) + "': expected " + String(bk) + ", got " + String(sk))
         } else {
             return xanLetOk(
@@ -1059,7 +1059,7 @@ func xanVcCheckRetValue(_ rid: Any?, _ rk: Any?, _ retK: Any?, _ guardedRetP: An
     if (guardedRetP == nil &&
         (xanUtdP(effRk) != nil || (xanValuesKindP(effRk) != nil && xanAnyUtdP(effRk.1) != nil))) {
         return (nil, "Unvalidated value cannot be returned across unguarded return in " + nm + ": " + String(rk))
-    } else if !(xanKindGuardCompatP(effRk, effRet, nil) != nil) {
+    } else if !((xanKindGuardCompatP(effRk, effRet, nil)) != nil) {
         return (nil, "Return type mismatch in " + nm + ": expected " + String(retK) + ", got " + String(rk))
     } else if (xanValuesKindP(effRet) != nil && xanValuesKindP(effRk) != nil) {
         let rd = st[1][rid]
@@ -1129,9 +1129,9 @@ func xanVcCheckLambdaBrs(_ brs: Any?, _ retK: Any?, _ hasRet: Any?, _ infK: Any?
                 let nextK = ({
                     if infK == nil {
                         return effRk
-                    } else if xanKindCompatP(effRk, infK) != nil {
+                    } else if (xanKindCompatP(effRk, infK)) != nil {
                         return infK
-                    } else if xanKindCompatP(infK, effRk) != nil {
+                    } else if (xanKindCompatP(infK, effRk)) != nil {
                         return effRk
                     } else {
                         return nil
@@ -1417,7 +1417,7 @@ func xanVcEvalApp(_ hd: Any?, _ args: Any?, _ alen: Any?, _ expr: Any?, _ env: A
         return (nil, "Unsupported float literal syntax in Alien")
     } else if ((hd == "vec-set" || hd == "pvec-set" || hd == "put") &&
         alen >= 1 &&
-        xanT12StructValuedP(args.0, env, xanGeSmap(genv), xanGeDmap(genv)) != nil) {
+        (xanT12StructValuedP(args.0, env, xanGeSmap(genv), xanGeDmap(genv))) != nil) {
         return (nil, "Raw positional write (" + String(hd) + ") on a declared struct/ADT value is rejected: " + "it could install a field violating that type's declared invariant")
     } else if (hd == "quote" && alen == 1) {
         let qv = args.0
@@ -1844,8 +1844,8 @@ func xanCaseAddKeys(_ ks: Any?, _ seen: Any?) -> Any? {
         return (true, seen)
     } else {
         let tag = xanCaseKeyTag(ks.0)
-        if member(tag, seen) != nil {
-            return (nil, "Duplicate case key " + (ks.0 == nil ? "nil" : String(ks.0)))
+        if (member(tag, seen)) != nil {
+            return (nil, "Duplicate case key " + ((ks.0 == nil ? "nil" : String(ks.0))))
         } else {
             return xanCaseAddKeys(ks.1, (tag, seen))
         }
@@ -2008,9 +2008,9 @@ func xanVcEvalConsBrs(_ brs: Any?, _ expK: Any?, _ acc: Any?) -> Any? {
         if (pairp(expK) && expK.0 == "pair") {
             let ak = cadr(expK)
             let bk = cddr(expK)
-            if !(xanKindCompatP(xanStripUtd(hk), ak) != nil) {
+            if !((xanKindCompatP(xanStripUtd(hk), ak)) != nil) {
                 return (nil, "cons pair car type mismatch: expected " + String(ak) + ", got " + String(hk))
-            } else if !(xanKindCompatP(xanStripUtd(tk), bk) != nil) {
+            } else if !((xanKindCompatP(xanStripUtd(tk), bk)) != nil) {
                 return (nil, "cons pair cdr type mismatch: expected " + String(bk) + ", got " + String(tk))
             } else {
                 return xanLetOk(
@@ -2023,7 +2023,7 @@ func xanVcEvalConsBrs(_ brs: Any?, _ expK: Any?, _ acc: Any?) -> Any? {
             }
         } else if !(xanListKindP(tk) != nil) {
             return xanErrCat("cons tail must be a list in verified function, got ", String(tk))
-        } else if (pairp(tk) && tk.0 == "list" && !(xanKindCompatP(xanStripUtd(hk), tk.1) != nil)) {
+        } else if (pairp(tk) && tk.0 == "list" && !((xanKindCompatP(xanStripUtd(hk), tk.1)) != nil)) {
             return (nil, "cons element type mismatch: expected " + String(tk.1) + ", got " + String(hk))
         } else {
             let lk = ({
@@ -2111,7 +2111,7 @@ func xanVcEvalAdtCtor(_ cname: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?, _ 
         let fspecs = vrec[2]
         let drec = xanGeDmap(genv)[dname]
         let tps = drec[0]
-        if xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), [:]) != nil {
+        if (xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), [:])) != nil {
             return (nil, "Verification error: ADT '" + String(dname) + "' contains future/(future T) and fails closed in pure verification")
         } else if !(xanProperListLen(aids) == xanProperListLen(fspecs)) {
             return xanErrCat("Arity mismatch in ADT constructor ", String(cname))
@@ -2232,7 +2232,7 @@ func xanStructIsRawI64P(_ srec: Any?, _ smap: Any?, _ dmap: Any?) -> Any? {
     let tps = srec[0]
     let fspecs = srec[1]
     let nf = xanProperListLen(fspecs)
-    return (tps == nil && nf >= 1 && nf <= 6 && xanStructFieldsAllIntP(fspecs, smap, dmap) != nil)
+    return (tps == nil && nf >= 1 && nf <= 6 && (xanStructFieldsAllIntP(fspecs, smap, dmap)) != nil)
 }
 
 /// Symbolically evaluate make-S, S-f, and S-with-f (lowering updaters to make-S), checking field types and int bounds.
@@ -2249,11 +2249,11 @@ func xanVcEvalStructOp(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?, _
         let srec = sinfo[2]
         let tps = srec[0]
         let fspecs = srec[1]
-        let isRaw = (!(stringEqAt(stringDowncase(String(sn)), 0, xanT15RecPfx()) != nil) &&
-            xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv)) != nil)
+        let isRaw = (!((stringEqAt(stringDowncase(String(sn)), 0, xanT15RecPfx())) != nil) &&
+            (xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv))) != nil)
         let intLo = (isRaw != nil ? xanI64RawMin() : xanFxMin())
         let intHi = (isRaw != nil ? xanI64RawMax() : xanFxMax())
-        if xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), [:]) != nil {
+        if (xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), [:])) != nil {
             return (nil, "Verification error: struct '" + String(sn) + "' contains future/(future T) and fails closed in pure verification")
         } else if kind == "make" {
             if !(xanProperListLen(aids) == xanProperListLen(fspecs)) {
@@ -2292,7 +2292,7 @@ func xanVcEvalStructOp(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?, _
                                             intLo,
                                             intHi,
                                             xanStAddIntFacts(se, aids, aks),
-                                            "make-" + String(sn) + (isRaw != nil ? " i64 raw64" : " i64 fix61")
+                                            "make-" + String(sn) + ((isRaw != nil ? " i64 raw64" : " i64 fix61"))
                                         )
                                     ),
                                     finv(xanT12ProveFieldInvs(fspecs, aids, aks, brng, genv, "make-" + String(sn)))
@@ -2325,13 +2325,14 @@ func xanVcEvalStructOp(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?, _
                             !(xanOptKindP(fk) != nil) &&
                             !(xanUnionKindP(fk) != nil) &&
                             !(xanTupleKindP(fk) != nil) &&
-                            !(xanUtdP(nth(0, aks)) != nil && xanT12KindHasInvP(fk, xanGeSmap(genv), xanGeDmap(genv)) != nil))
+                            !((xanUtdP(nth(0, aks))) != nil &&
+                                (xanT12KindHasInvP(fk, xanGeSmap(genv), xanGeDmap(genv))) != nil))
                         let fieldGuarded = xanFieldTypeGuardedP(fty, tps)
                         let rk = ((checked != nil && !(inContract != nil)) ? fk : xanUtdKind(fk))
                         let ar = xanStApp(st, "sget:" + String(sn) + ":" + String(fidx), ("sget", (sn, fidx)), [sid], fk)
                         let gid = ar.0
                         let s1 = ar.1
-                        let mayTrap = (xanUtdP(nth(0, aks)) != nil || (fieldGuarded != nil && !(isRaw != nil)))
+                        let mayTrap = ((xanUtdP(nth(0, aks))) != nil || (fieldGuarded != nil && !(isRaw != nil)))
                         return xanLetOk(
                             (s1e((mayTrap != nil ? xanStEvent(s1, ("acc", String(sn) + ":" + String(fidx)), [sid]) : (true, s1))))(),
                             ({
@@ -2339,7 +2340,7 @@ func xanVcEvalStructOp(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?, _
                                 let sd = s1b[1][sid]
                                 let s2 = ((sd[0] == "app" && pairp(sd[1]) && sd[1].0 == "smake" && sd[1].1 == sn) ? xanT18LinkOptSmake(s1b, gid, nth(fidx, sd[2]), fk) : s1b)
                                 return xanLetOk(
-                                    (asts(xanT12AccessorSts((xanUtdP(nth(0, aks)) != nil ? nil : fty), gid, rk, s2, genv)))(),
+                                    (asts(xanT12AccessorSts(((xanUtdP(nth(0, aks))) != nil ? nil : fty), gid, rk, s2, genv)))(),
                                     xanVcEvalStructOp(
                                         sinfo,
                                         brs.1,
@@ -2394,7 +2395,7 @@ func xanVcEvalStructWith(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?,
             let tpBind = xanBindTparams(tps, cddr(sk), [:])
             let fk = xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind)
             let fg = xanFieldTypeGuardedP(fty, tps)
-            if (fk == nil || !(xanKindGuardCompatP(vk, fk, true) != nil)) {
+            if (fk == nil || !((xanKindGuardCompatP(vk, fk, true)) != nil)) {
                 return xanErrCat("Struct updater value type mismatch for ", String(sn))
             } else {
                 return xanLetOk(
@@ -2413,7 +2414,7 @@ func xanVcEvalStructWith(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?,
                                 }
                             }())
                         ),
-                        se(((xanUtdP(nth(0, aks)) != nil || xanUtdP(vk) != nil) ? xanStEvent(st, ("with", String(sn) + ":" + String(fidx)), [sid, vid]) : (true, st))),
+                        se((((xanUtdP(nth(0, aks))) != nil || xanUtdP(vk) != nil) ? xanStEvent(st, ("with", String(sn) + ":" + String(fidx)), [sid, vid]) : (true, st))),
                         brng(
                             xanVcGuardIntArgs(
                                 [vid],
@@ -2423,7 +2424,7 @@ func xanVcEvalStructWith(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?,
                                 intLo,
                                 intHi,
                                 se,
-                                String(sn) + "-with i64" + (isRaw != nil ? " raw64" : " fix61")
+                                String(sn) + "-with i64" + ((isRaw != nil ? " raw64" : " fix61"))
                             )
                         ),
                         finv(
@@ -2441,7 +2442,7 @@ func xanVcEvalStructWith(_ sinfo: Any?, _ brs: Any?, _ genv: Any?, _ expK: Any?,
                     ({
                         let fids = fr.0
                         let s1 = fr.1
-                        let rk2 = (xanUtdP(nth(0, aks)) != nil ? xanUtdKind(sk) : sk)
+                        let rk2 = ((xanUtdP(nth(0, aks))) != nil ? xanUtdKind(sk) : sk)
                         let ar = xanStApp(s1, "smake:" + String(sn), ("smake", sn), fids, sk)
                         return xanVcEvalStructOp(sinfo, brs.1, genv, expK, ([ar.0, rk2, ar.1], acc))
                     }())
@@ -2764,7 +2765,7 @@ func xanVcCheckValuesRetRanges(_ aids: Any?, _ aks: Any?, _ rks: Any?, _ guarded
         let aid = aids.0
         let ak = aks.0
         let rk = rks.0
-        if !(xanKindGuardCompatP(ak, rk, nil) != nil) {
+        if !((xanKindGuardCompatP(ak, rk, nil)) != nil) {
             return (nil, "Return values slot type mismatch in " + nm + ": expected " + String(rk) + ", got " + String(ak))
         } else if (xanKindOptOrUnionHasIntP(rk) != nil && xanUtdP(ak) != nil) {
             return (nil, "Unvalidated value cannot be returned as " + String(rk) + " in " + nm)
@@ -2880,7 +2881,7 @@ func xanVcVerifyTypedDefun(_ d: Any?, _ sig: Any?, _ smap: Any?, _ dmap: Any?, _
         return (nil, "Verification error in " + String(nm) + ": mutually recursive typed function is not supported")
     } else if (isRec != nil && decs == nil && !(xanHasAdtKindP(pkinds) != nil)) {
         return (nil, "Verification error in " + String(nm) + ": recursive typed function requires (decreases ...) or ADT structural param")
-    } else if member(nm, cCalls) != nil {
+    } else if (member(nm, cCalls)) != nil {
         return (nil, "Verification error in " + String(nm) + ": function cannot call itself (or mutual cycle) inside requires/ensures/decreases")
     } else {
         let st0 = xanStInit()
@@ -2988,7 +2989,7 @@ func xanUntypedElemConstOkP(_ vt: Any?, _ e: Any?) -> Any? {
 func xanUntypedElemListOkP(_ vt: Any?, _ xs: Any?) -> Any? {
     if xs == nil {
         return true
-    } else if xanUntypedElemConstOkP(vt, xs.0) != nil {
+    } else if (xanUntypedElemConstOkP(vt, xs.0)) != nil {
         return xanUntypedElemListOkP(vt, xs.1)
     } else {
         return nil
@@ -3049,9 +3050,9 @@ func xanUntypedFxConstOkP(_ op: Any?, _ args: Any?) -> Any? {
         } else if op == "fx*" {
             return xanUntypedIsFxLit(a * b)
         } else if op == "fx/" {
-            return (!(b == 0) && xanUntypedIsFxLit(a / b) != nil)
+            return (!(b == 0) && (xanUntypedIsFxLit(a / b)) != nil)
         } else if op == "fxmod" {
-            return (!(b == 0) && xanUntypedIsFxLit(a % b) != nil)
+            return (!(b == 0) && (xanUntypedIsFxLit(a % b)) != nil)
         } else if (op == "fx<" ||
             op == "fx<=" ||
             op == "fx>" ||
@@ -3062,7 +3063,7 @@ func xanUntypedFxConstOkP(_ op: Any?, _ args: Any?) -> Any? {
             op == "fxxor") {
             return true
         } else if op == "fxshl" {
-            return (b >= 0 && b <= 60 && xanUntypedIsFxLit(a * xanPow2Loop(b, 1)) != nil)
+            return (b >= 0 && b <= 60 && (xanUntypedIsFxLit(a * xanPow2Loop(b, 1))) != nil)
         } else if op == "fxshr" {
             return (b >= 0 && b <= 60)
         } else {
@@ -3074,11 +3075,11 @@ func xanUntypedFxConstOkP(_ op: Any?, _ args: Any?) -> Any? {
 /// Recognize any i64-vec-*, i32-vec-*, u8-vec-*, f32-vec-*, or f64-vec-* operator name.
 func xanIsTypedVecOpP(_ hd: Any?) -> Any? {
     let s = stringDowncase(String(hd))
-    return (xanStrStartsWithP(s, "i64-vec-") != nil ||
-        xanStrStartsWithP(s, "i32-vec-") != nil ||
-        xanStrStartsWithP(s, "u8-vec-") != nil ||
-        xanStrStartsWithP(s, "f32-vec-") != nil ||
-        xanStrStartsWithP(s, "f64-vec-") != nil)
+    return ((xanStrStartsWithP(s, "i64-vec-")) != nil ||
+        (xanStrStartsWithP(s, "i32-vec-")) != nil ||
+        (xanStrStartsWithP(s, "u8-vec-")) != nil ||
+        (xanStrStartsWithP(s, "f32-vec-")) != nil ||
+        (xanStrStartsWithP(s, "f64-vec-")) != nil)
 }
 
 /// Returns (cons vec-kind len) or nil
@@ -3110,7 +3111,7 @@ func xanUntypedConstVecInfo(_ expr: Any?, _ env: [String: Any]) -> Any? {
             }())
             let n = nth(0, args)
             let v = nth(1, args)
-            if (numberp(n) && n >= 0 && n <= xanVcVecCapFor(vt) && xanUntypedElemConstOkP(vt, v) != nil) {
+            if (numberp(n) && n >= 0 && n <= xanVcVecCapFor(vt) && (xanUntypedElemConstOkP(vt, v)) != nil) {
                 return (vt, n)
             } else {
                 return nil
@@ -3173,7 +3174,7 @@ func xanUntypedConstVecInfo(_ expr: Any?, _ env: [String: Any]) -> Any? {
             }())
             if (!(els == "bad") &&
                 xanProperListLen(els) <= xanVcVecCapFor(vt) &&
-                xanUntypedElemListOkP(vt, els) != nil) {
+                (xanUntypedElemListOkP(vt, els)) != nil) {
                 return (vt, xanProperListLen(els))
             } else {
                 return nil
@@ -3220,7 +3221,7 @@ func xanUntypedMatchHasCatchallP(_ cls: Any?, _ vmap: Any?) -> Any? {
         return nil
     } else {
         let sr = xanSplitMatchClause(cls.0)
-        if (sr[0] != nil && !(sr[2] != nil) && xanPatIrrefutableP(sr[1], vmap) != nil) {
+        if (sr[0] != nil && !(sr[2] != nil) && (xanPatIrrefutableP(sr[1], vmap)) != nil) {
             return true
         } else {
             return xanUntypedMatchHasCatchallP(cls.1, vmap)
@@ -3273,7 +3274,7 @@ func xanUntypedSafetyBinds(_ bs: Any?, _ bvars: Any?, _ outBvars: Any?, _ env: A
                 let nbv = outBvars.merging([nm: true]) { _, new in new }
                 let nenv = (vi != nil ? outEnv.merging([nm: vi]) { _, new in new } : outEnv.filter { $0.key != nm })
                 if (ty != nil &&
-                    !(want == "any" || (want != nil && got != nil && xanKindCompatP(got, want) != nil))) {
+                    !(want == "any" || (want != nil && got != nil && (xanKindCompatP(got, want)) != nil))) {
                     return (nil, "Cannot verify typed let binding " + String(nm) + " in untyped " + ctx)
                 } else {
                     return xanUntypedSafetyBinds(bs.1, bvars, nbv, env, nenv, seqP, tsigs, vmap, sopmap, fnmap, ctx)
@@ -3384,7 +3385,7 @@ func xanUntypedSafetyExpr(_ expr: Any?, _ bvars: Any?, _ env: Any?, _ tsigs: Any
                 xanUntypedSafetyCase(args.1, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
             )
         } else if (hd == "match" && alen >= 2) {
-            if !(xanUntypedMatchHasCatchallP(args.1, vmap) != nil) {
+            if !((xanUntypedMatchHasCatchallP(args.1, vmap)) != nil) {
                 return xanUsFail(ctx, "match requires an unconditional wildcard/variable catch-all clause")
             } else {
                 return xanLetOk(
@@ -3448,7 +3449,7 @@ func xanUntypedSafetyExpr(_ expr: Any?, _ bvars: Any?, _ env: Any?, _ tsigs: Any
             hd == "fxxor" ||
             hd == "fxshl" ||
             hd == "fxshr") {
-            if xanUntypedFxConstOkP(hd, args) != nil {
+            if (xanUntypedFxConstOkP(hd, args)) != nil {
                 return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
             } else {
                 return xanUsFail(ctx, "unprovable fixnum bounds/overflow in (" + String(hd) + " ...)")
@@ -3512,7 +3513,7 @@ func xanUntypedSafetyOps(_ hd: Any?, _ args: Any?, _ alen: Any?, _ expr: Any?, _
             numberp(nth(0, args)) &&
             nth(0, args) >= 0 &&
             nth(0, args) <= xanVcVecCapFor(vt) &&
-            xanUntypedElemConstOkP(vt, nth(1, args)) != nil) {
+            (xanUntypedElemConstOkP(vt, nth(1, args))) != nil) {
             return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
         } else {
             return xanUsFail(ctx, "unprovable cap/element domain in " + String(hd))
@@ -3610,7 +3611,7 @@ func xanUntypedSafetyOps(_ hd: Any?, _ args: Any?, _ alen: Any?, _ expr: Any?, _
             numberp(idx) &&
             idx >= 0 &&
             idx < vi.1 &&
-            xanUntypedElemConstOkP(want, val) != nil) {
+            (xanUntypedElemConstOkP(want, val)) != nil) {
             return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
         } else {
             return xanUsFail(ctx, "unprovable kind/bounds/domain in " + String(hd))
@@ -3732,7 +3733,7 @@ func xanVcVerifyLaw(_ lawForm: Any?, _ smap: Any?, _ dmap: Any?, _ vmap: Any?, _
     let lvars = nth(2, lawForm)
     let lhs = nth(3, lawForm)
     let rhs = nth(4, lawForm)
-    if xanKCheckPolyLaw(lvars, lhs, rhs) != nil {
+    if (xanKCheckPolyLaw(lvars, lhs, rhs)) != nil {
         return (true, (1, 1))
     } else {
         let pkinds = xanRepeatKind(xanProperListLen(lvars), "int", nil)
@@ -3811,8 +3812,8 @@ func xanTryBuildTsigCore(_ d: Any?, _ smap: Any?, _ dmap: Any?, _ recursion: Any
         return (true, nil)
     } else if d[12] != nil {
         return (nil, "Verification error in " + String(nm) + ": variadic &rest function is not modeled in pure verification (fails closed)")
-    } else if ((retTy != nil && xanTypeMentionsFutureP(retTy, smap, dmap, [:]) != nil) ||
-        xanTypeListMentionsFutureP(ptypes, smap, dmap, [:]) != nil) {
+    } else if ((retTy != nil && (xanTypeMentionsFutureP(retTy, smap, dmap, [:])) != nil) ||
+        (xanTypeListMentionsFutureP(ptypes, smap, dmap, [:])) != nil) {
         return (nil, "Verification error in " + String(nm) + ": future / (future T) is impure concurrency and fails closed in pure verification")
     } else {
         let tpBind = (fnTps == nil ? nil : xanBindFnTparams(fnTps, [:]))

@@ -22,7 +22,7 @@ func xaAirSroaImmInt(_ op: Any?) -> Any? {
         op.0 == "imm-i" &&
         numberp(nth(1, op)) &&
         !(f64p(nth(1, op))) &&
-        xaAirLFixnumFits(nth(1, op)) != nil) {
+        (xaAirLFixnumFits(nth(1, op))) != nil) {
         return nth(1, op)
     } else {
         return nil
@@ -128,7 +128,7 @@ func xaAirSroaKindTest(_ r: Any?, _ k: Any?) -> Any? {
             return "no"
         }
     } else if spec.0 == "subtags" {
-        if (tag == 5 && sub != nil && xaAirSroaIntInP(sub, spec.1) != nil) {
+        if (tag == 5 && sub != nil && (xaAirSroaIntInP(sub, spec.1)) != nil) {
             return "yes"
         } else {
             return "no"
@@ -266,7 +266,7 @@ func xaAirSroaStoreSlots(_ sts: Any?, _ ab: Any?, _ ai: Any?, _ ti: Any?, _ size
             (off + 8) <= size &&
             (off % 8) == 0 &&
             !(slots.index(forKey: key) != nil) &&
-            xaAirSroaOpOkP(nth(4, s), ty) != nil) {
+            (xaAirSroaOpOkP(nth(4, s), ty)) != nil) {
             return xaAirSroaStoreSlots(
                 sts.1,
                 ab,
@@ -326,7 +326,7 @@ func xaAirSroaAllocRoot(_ p: Any?, _ ainfo: Any?, _ stores: Any?, _ tags: Any?, 
 func xaAirSroaVecSlots(_ args: Any?, _ k: Any?, _ slots: Any?) -> Any? {
     if args == nil {
         return slots
-    } else if !(xaAirSroaOpOkP(args.0, "val") != nil) {
+    } else if !((xaAirSroaOpOkP(args.0, "val")) != nil) {
         return nil
     } else {
         return xaAirSroaVecSlots(
@@ -341,8 +341,8 @@ func xaAirSroaVecSlots(_ args: Any?, _ k: Any?, _ slots: Any?) -> Any? {
 func xaAirSroaValueRoot(_ op: Any?, _ args: Any?, _ key: Any?) -> Any? {
     if (op == "h.cons" &&
         xaListLen(args) == 2 &&
-        xaAirSroaOpOkP(nth(0, args), "val") != nil &&
-        xaAirSroaOpOkP(nth(1, args), "val") != nil) {
+        (xaAirSroaOpOkP(nth(0, args), "val")) != nil &&
+        (xaAirSroaOpOkP(nth(1, args), "val")) != nil) {
         return xaAirSroaMkRoot("pair", 1, nil, [:], args, nil, key, nil)
     } else if (op == "h.vec.new" && pairp(args)) {
         let n = xaListLen(args)
@@ -517,7 +517,7 @@ func xaAirSroaCfgLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt
     } else {
         let blk = blocks[b]
         let insts = xaAirBlkInsts(blk)
-        let badt1 = ((b == 0 || xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler") != nil) ? badt.merging([xaAirBlkName(blk): true]) { _, new in new } : badt)
+        let badt1 = ((b == 0 || (xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler")) != nil) ? badt.merging([xaAirBlkName(blk): true]) { _, new in new } : badt)
         return xaAirSroaCfgLoop(
             blocks,
             b + 1,
@@ -617,7 +617,7 @@ func xaAirSroaAliasBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ 
 func xaAirSroaAliasFix(_ blocks: Any?, _ inc: Any?, _ badt: Any?, _ fwds: Any?, _ alias: Any?, _ pmap: Any?, _ fuel: Int64) -> Any? {
     let fr = xaAirSroaAliasFwds(fwds, alias, nil)
     let br = xaAirSroaAliasBlocks(blocks, 0, Int64(blocks.count), inc, badt, fr.0, pmap, nil)
-    if (fuel > 0 && (fr.1 != nil || nth(2, br) != nil)) {
+    if (fuel > 0 && (fr.1 != nil || (nth(2, br)) != nil)) {
         return xaAirSroaAliasFix(blocks, inc, badt, fwds, nth(0, br), nth(1, br), fuel - 1)
     } else {
         return (nth(0, br), nth(1, br))
@@ -855,7 +855,7 @@ func xaAirSroaConstInst(_ ins: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> A
         } else {
             return [ci, cv.merging([d0: c]) { _, new in new }, cb]
         }
-    } else if (r1 != nil && op == "l.load" && xaAirSroaHdrLoadP(r1, args) != nil) {
+    } else if (r1 != nil && op == "l.load" && (xaAirSroaHdrLoadP(r1, args)) != nil) {
         return [ci.merging([d0: xaAirSroaRHdr(r1)]) { _, new in new }, cv, cb]
     } else if (r1 != nil && op == "l.load") {
         let f = xaAirSroaFieldOp(r1, op, args, ci, cv)
@@ -1115,7 +1115,7 @@ func xaAirSroaUseAction(_ r: Any?, _ rn: Any?, _ pos: Any?, _ ins: Any?, _ cs: A
         }
     } else if (op == "h.null?" && pos == 0) {
         return ["rep", xaAirOptHB1FoldInst(dsts, src, nil, nil)]
-    } else if (op == "l.load" && pos == 1 && xaAirSroaHdrLoadP(r, args) != nil) {
+    } else if (op == "l.load" && pos == 1 && (xaAirSroaHdrLoadP(r, args)) != nil) {
         return ["rep", xaAirMkInst(dsts, "l.add", [["imm-i", xaAirSroaRHdr(r)], ["imm-i", 0]], nil, src, nil)]
     } else if (op == "h.vec.len" && pos == 0 && xaAirSroaVecLen(r) != nil) {
         let c = ["imm-i", xaAirSroaVecLen(r)]
@@ -1190,7 +1190,7 @@ func xaAirSroaClassifyEdge(_ bname: Any?, _ args: Any?, _ j: Any?, _ ctx: Any?, 
         let ok = (rn == nil ||
             !(good.index(forKey: rn) != nil) ||
             (pn != nil && ((nth(4, ctx)).index(forKey: pn) != nil) && (nth(1, ctx))[pn] == rn) ||
-            xaAirSroaGrpEdgeP(ctx, good, pn, rn) != nil)
+            (xaAirSroaGrpEdgeP(ctx, good, pn, rn)) != nil)
         return xaAirSroaClassifyEdge(
             bname,
             args.1,
@@ -1207,7 +1207,7 @@ func xaAirSroaGrpEdgeP(_ ctx: Any?, _ good: Any?, _ pn: Any?, _ rn: Any?) -> Any
     let gid = (pn == nil ? nil : (nth(6, ctx))[pn])
     return (gid != nil &&
         (good.index(forKey: pn) != nil) &&
-        ((nth(6, ctx))[rn] == gid || xaAirSroaIntInP(gid, (nth(7, ctx))[rn]) != nil))
+        ((nth(6, ctx))[rn] == gid || (xaAirSroaIntInP(gid, (nth(7, ctx))[rn])) != nil))
 }
 
 /// Name of parameter `j` of block `bname`, or nil.
@@ -1306,7 +1306,7 @@ func xaAirSroaGrpProp(_ gids: Any?, _ gmem: Any?, _ good: Any?, _ chg: Any?) -> 
         return (good, chg)
     } else {
         let m = gmem[gids.0]
-        let dead = (!(xaAirSroaAllInP(m.0, good) != nil) || !(xaAirSroaAllInP(m.1, good) != nil))
+        let dead = (!((xaAirSroaAllInP(m.0, good)) != nil) || !((xaAirSroaAllInP(m.1, good)) != nil))
         let live = xaAirSroaAnyInP(m.0, good)
         if (dead != nil && live != nil) {
             return xaAirSroaGrpProp(gids.1, gmem, xaAirSroaDelAll(m.0, good), true)
@@ -1478,7 +1478,7 @@ func xaAirSroaDropArgs(_ args: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: A
     let se = (args == nil ? nil : xaAirSroaAssq(j, sp))
     if args == nil {
         return reverse(acc)
-    } else if xaAirSroaIntInP(j, dj) != nil {
+    } else if (xaAirSroaIntInP(j, dj)) != nil {
         return xaAirSroaDropArgs(args.1, j + 1, dj, sp, tbl, acc)
     } else if se != nil {
         return xaAirSroaDropArgs(args.1, j + 1, dj, sp, tbl, xaAirSroaExpand(args.0, se.1, tbl, acc))
@@ -1594,7 +1594,7 @@ func xaAirSroaRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ tbl: Any
 func xaAirSroaRwParams(_ ps: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
-    } else if xaAirSroaIntInP(j, dj) != nil {
+    } else if (xaAirSroaIntInP(j, dj)) != nil {
         return xaAirSroaRwParams(ps.1, j + 1, dj, sp, tbl, acc)
     } else if (xaAirSroaAssq(j, sp)) != nil {
         return xaAirSroaRwParams(ps.1, j + 1, dj, sp, tbl, xaAirSroaSpecParams((xaAirSroaAssq(j, sp)).1, acc))
@@ -1902,7 +1902,7 @@ func xaAirSroaGcBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ bad
                 if (ps == nil ||
                     es == nil ||
                     (badt.index(forKey: bname) != nil) ||
-                    !(xaAirSroaSrcLensP(es, xaListLen(ps)) != nil)) {
+                    !((xaAirSroaSrcLensP(es, xaListLen(ps))) != nil)) {
                     return cand
                 } else {
                     return xaAirSroaGcParams(ps, 0, bname, alias, cand)
@@ -1946,7 +1946,7 @@ func xaAirSroaGcSweep(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, 
         return (cand, chg)
     } else {
         let pj = cand[names.0]
-        if (pj == nil || xaAirSroaGcArgsOk(inc[pj.0], pj.1, alias, roots, cand, extOk) != nil) {
+        if (pj == nil || (xaAirSroaGcArgsOk(inc[pj.0], pj.1, alias, roots, cand, extOk)) != nil) {
             return xaAirSroaGcSweep(names.1, inc, alias, roots, cand, extOk, chg)
         } else {
             return xaAirSroaGcSweep(names.1, inc, alias, roots, cand.filter { $0.key != names.0 }, extOk, true)
@@ -2104,8 +2104,8 @@ func xaAirSroaShapesOk(_ fs: Any?, _ roots: Any?, _ r0: Any?) -> Any? {
             xaAirSroaRTag(r) == xaAirSroaRTag(r0) &&
             xaAirSroaRHdr(r) == xaAirSroaRHdr(r0) &&
             Int64(xaAirSroaRSlots(r).count) == Int64(xaAirSroaRSlots(r0).count) &&
-            xaAirSroaSlotsMatch(mapKeys(xaAirSroaRSlots(r0)), xaAirSroaRSlots(r0), xaAirSroaRSlots(r)) != nil &&
-            xaAirSroaShapesOk(fs.1, roots, r0) != nil)
+            (xaAirSroaSlotsMatch(mapKeys(xaAirSroaRSlots(r0)), xaAirSroaRSlots(r0), xaAirSroaRSlots(r))) != nil &&
+            (xaAirSroaShapesOk(fs.1, roots, r0)) != nil)
     }
 }
 
@@ -2159,7 +2159,7 @@ func xaAirSroaOnCycleP(_ bname: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
 func xaAirSroaLoopGrpP(_ ps: Any?, _ cand: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
     if ps == nil {
         return nil
-    } else if xaAirSroaOnCycleP(cand[ps.0].0, blocks, blkidx) != nil {
+    } else if (xaAirSroaOnCycleP(cand[ps.0].0, blocks, blkidx)) != nil {
         return true
     } else {
         return xaAirSroaLoopGrpP(ps.1, cand, blocks, blkidx)
@@ -2175,8 +2175,8 @@ func xaAirSroaMkGroup(_ ps: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ root
     let r0 = (fs == nil ? nil : roots[fs.0])
     if (r0 == nil ||
         (fe.1 != nil && !(extOk != nil)) ||
-        !(xaAirSroaShapesOk(fs, roots, r0) != nil) ||
-        (fe.1 != nil && !(xaAirSroaLoopGrpP(ps, cand, bx.0, bx.1) != nil))) {
+        !((xaAirSroaShapesOk(fs, roots, r0)) != nil) ||
+        (fe.1 != nil && !((xaAirSroaLoopGrpP(ps, cand, bx.0, bx.1)) != nil))) {
         return nil
     } else {
         let sp = (xaAirSroaRKind(r0) == "pair" ? ([:], [(-1, "val"), (-2, "val")]) : xaAirSroaSlotSplit(mapKeys(xaAirSroaRSlots(r0)), r0, fs, roots, cvm, [:], nil))
@@ -2405,7 +2405,7 @@ func xaAirSroaVpMap(_ gs: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
         return xaAirSroaVpMap(
             gs.1,
             cand,
-            (nth(5, gs.0) != nil ? xaAirSroaVpParams(nth(0, gs.0), gs.0, cand, vp) : vp)
+            ((nth(5, gs.0)) != nil ? xaAirSroaVpParams(nth(0, gs.0), gs.0, cand, vp) : vp)
         )
     }
 }
@@ -2487,7 +2487,7 @@ func xaAirSroaVgPureP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
                 op == "h.cons" ||
                 op == "h.vec.new" ||
                 op == "l.add") &&
-            xaAirSroaVgPureP(insts, i + 1, n) != nil)
+            (xaAirSroaVgPureP(insts, i + 1, n)) != nil)
     }
 }
 
@@ -2509,8 +2509,8 @@ func xaAirSroaVgTail(_ blocks: Any?, _ b: Any?, _ inc: Any?) -> Any? {
         nth(1, nth(1, pa)) == bn &&
         xaAirVOpTag(nth(2, pa)) == "blk-ref" &&
         !(nth(1, nth(2, pa)) == bn) &&
-        xaAirSroaVgPureP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count)) != nil &&
-        xaAirSroaVgPureP(xaAirBlkInsts(pb), 0, Int64(xaAirBlkInsts(pb).count)) != nil) {
+        (xaAirSroaVgPureP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count))) != nil &&
+        (xaAirSroaVgPureP(xaAirBlkInsts(pb), 0, Int64(xaAirBlkInsts(pb).count))) != nil) {
         return nth(2, pa)
     } else {
         return nil
@@ -2560,7 +2560,7 @@ func xaAirSroaVersionTry(_ fn: Any?, _ tailsOk: Any?) -> Any? {
             let bs = xaAirFnBlocks(r)
             if (vr != nil &&
                 !(r == vr.0) &&
-                !(xaAirSroaAnyInP(vr.1, xaAirSroaDefnames(bs, 0, Int64(bs.count), [:])) != nil)) {
+                !((xaAirSroaAnyInP(vr.1, xaAirSroaDefnames(bs, 0, Int64(bs.count), [:]))) != nil)) {
                 return r
             } else {
                 return fn
@@ -3400,7 +3400,7 @@ func xaAirSroaCloInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?, _ roots:
         let ok = (tgt != nil &&
             xaAirSroaLamOkP(tgt) != nil &&
             !(xaAirVIsConsumingP(ins) != nil) &&
-            !(xaAirVHasFactP(xaAirInstFacts(ins), "unique") != nil))
+            !((xaAirVHasFactP(xaAirInstFacts(ins), "unique")) != nil))
         return xaAirSroaCloInsts(
             insts,
             i + 1,
@@ -3890,7 +3890,7 @@ func xaAirSroaNamesPendP(_ ops: Any?, _ pend: Any?) -> Any? {
 func xaAirSroaInstsPendP(_ insts: Any?, _ i: Int64, _ n: Int64, _ pend: Any?) -> Any? {
     if i >= n {
         return nil
-    } else if xaAirSroaNamesPendP(xaAirInstArgs(insts[i]), pend) != nil {
+    } else if (xaAirSroaNamesPendP(xaAirInstArgs(insts[i]), pend)) != nil {
         return true
     } else {
         return xaAirSroaInstsPendP(insts, i + 1, n, pend)
@@ -3903,9 +3903,9 @@ func xaAirSroaRefsPendP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ pend: Any?) -
         return nil
     } else {
         let blk = blocks[b]
-        return (xaAirSroaInstsPendP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count), pend) != nil ||
-            xaAirSroaNamesPendP(xaAirTermArgs(xaAirBlkTerm(blk)), pend) != nil ||
-            xaAirSroaRefsPendP(blocks, b + 1, nb, pend) != nil)
+        return ((xaAirSroaInstsPendP(xaAirBlkInsts(blk), 0, Int64(xaAirBlkInsts(blk).count), pend)) != nil ||
+            (xaAirSroaNamesPendP(xaAirTermArgs(xaAirBlkTerm(blk)), pend)) != nil ||
+            (xaAirSroaRefsPendP(blocks, b + 1, nb, pend)) != nil)
     }
 }
 
@@ -3956,7 +3956,7 @@ func xaAirSroaCloHof(_ fn: Any?, _ an: Any?, _ rn: Any?, _ site: Any?, _ ename: 
     let pos = nth(2, site.1)
     let sname = xaAirSroaCloName(hname, fm, pend, 0)
     let hc = xaAirSroaHofSpec(fm[hname], pos - 1, ename, nth(1, info), xaListLen(nth(2, info)), sname, fm)
-    if (hc == nil || !(xaAirOptHInlineCalleeOkP(hc, xaAirSroaCloKinds(dk)) != nil)) {
+    if (hc == nil || !((xaAirOptHInlineCalleeOkP(hc, xaAirSroaCloKinds(dk))) != nil)) {
         return nil
     } else {
         let blocks = xaAirFnBlocks(fn)
@@ -3973,7 +3973,7 @@ func xaAirSroaCloHof(_ fn: Any?, _ an: Any?, _ rn: Any?, _ site: Any?, _ ename: 
         )
         let fn2 = xaAirOptHInlineFn(xaAirOptRebuildFn(fn, bs), [:].merging([sname: hc]) { _, new in new }, [:])
         let b2 = xaAirFnBlocks(fn2)
-        if xaAirSroaRefsPendP(b2, 0, Int64(b2.count), [:].merging([sname: true]) { _, new in new }) != nil {
+        if (xaAirSroaRefsPendP(b2, 0, Int64(b2.count), [:].merging([sname: true]) { _, new in new })) != nil {
             return nil
         } else {
             return fn2
@@ -3988,9 +3988,9 @@ func xaAirSroaCloStep(_ fn: Any?, _ an: Any?, _ rn: Any?, _ ef: Any?, _ fm: Any?
     let hs = xaAirSroaCloHofSite(sites)
     let ename = xaAirFnName(ef)
     let eb = xaAirFnBlocks(ef)
-    if !(xaAirOptHInlineCalleeOkP(ef, xaAirSroaCloKinds(dk)) != nil) {
+    if !((xaAirOptHInlineCalleeOkP(ef, xaAirSroaCloKinds(dk))) != nil) {
         return nil
-    } else if (xaAirSroaHasTailP(sites) != nil && !(xaAirSroaNoTailP(eb, 0, Int64(eb.count)) != nil)) {
+    } else if (xaAirSroaHasTailP(sites) != nil && !((xaAirSroaNoTailP(eb, 0, Int64(eb.count))) != nil)) {
         return nil
     } else if hs != nil {
         return xaAirSroaCloHof(fn, an, rn, hs, ename, fm, dk, pend)
@@ -4035,7 +4035,7 @@ func xaAirSroaCloIter(_ fn: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?, _ names:
 /// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 /// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
 func xaAirSroaCloFn(_ fn: Any?, _ fm: Any?, _ dk: Any?) -> Any? {
-    if !(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil) {
+    if !((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil) {
         return fn
     } else {
         let blocks = xaAirFnBlocks(fn)
@@ -4050,7 +4050,7 @@ func xaAirSroaCloFn(_ fn: Any?, _ fm: Any?, _ dk: Any?) -> Any? {
                 let fn2 = xaAirOptHInlineFn(nth(0, r), nth(1, r), [:])
                 let b2 = xaAirFnBlocks(fn2)
                 let nb = Int64(b2.count)
-                if xaAirSroaRefsPendP(b2, 0, nb, nth(1, r)) != nil {
+                if (xaAirSroaRefsPendP(b2, 0, nb, nth(1, r))) != nil {
                     return fn
                 } else {
                     return xaAirOptRebuildFn(
@@ -4138,11 +4138,11 @@ func xaAirOptSroaInlKinds(_ fn: Any?, _ dataKinds: Any?) -> Any? {
     let p0 = xaAirFnParams(fn).0
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
-    if (!(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil) ||
+    if (!((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil) ||
         (pairp(p0) && String(xaAirVParamName(p0)) == "__xa_sv")) {
         return dataKinds
-    } else if (xaAirSroaTrapsColdP(blocks, 0, nb) != nil ||
-        xaAirSroaReturnsFreshP(blocks, 0, nb) != nil ||
+    } else if ((xaAirSroaTrapsColdP(blocks, 0, nb)) != nil ||
+        (xaAirSroaReturnsFreshP(blocks, 0, nb)) != nil ||
         xaAirSroaNInsts(blocks, 0, nb, 0) <= 40) {
         return (dataKinds.merging(["rt-ok": true]) { _, new in new }).merging(["trap-ok": true]) { _, new in new }
     } else {
@@ -4168,7 +4168,7 @@ func xaAirSroaTrapsColdP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
         let term = xaAirBlkTerm(blk)
         if (term != nil &&
             String(xaAirTermOp(term)) == "trap" &&
-            !(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != nil)) {
+            !((xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != nil)) {
             return nil
         } else {
             return xaAirSroaTrapsColdP(blocks, b + 1, nb)
@@ -4185,7 +4185,7 @@ func xaAirSroaReturnsFreshP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
         let term = xaAirBlkTerm(blk)
         let v = ((term != nil && String(xaAirTermOp(term)) == "ret") ? xaAirSroaVname(xaAirTermArgs(term).0) : nil)
         let insts = xaAirBlkInsts(blk)
-        if (v != nil && xaAirSroaDefinedFreshP(insts, 0, Int64(insts.count), v) != nil) {
+        if (v != nil && (xaAirSroaDefinedFreshP(insts, 0, Int64(insts.count), v)) != nil) {
             return true
         } else {
             return xaAirSroaReturnsFreshP(blocks, b + 1, nb)
@@ -4245,7 +4245,7 @@ func xaAirOptSroaInlRtP(_ rtName: Any?, _ dataKinds: Any?) -> Any? {
 /// Per-function `-O2` entry with the module data kinds `dk` (or nil): SROA rounds, then f64 box forwarding, on
 /// `loop-opt` functions; other functions (the runtime, `-O1` code) are returned unchanged.
 func xaAirOptSroaFnDk(_ fn: Any?, _ dk: Any?) -> Any? {
-    if xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt") != nil {
+    if (xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil {
         return xaAirSroaBxFn(xaAirSroaFnLoop(fn, 6, nil), dk)
     } else {
         return fn
@@ -4263,11 +4263,11 @@ func xaAirOptHFnDk(_ fn: Any?, _ dk: Any?) -> Any? {
 /// `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
 /// already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 func xaAirOptHFnDkLit(_ fn: Any?, _ dk: Any?, _ literals: Any?) -> Any? {
-    if xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final") != nil {
+    if (xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) != nil {
         return fn
     } else {
         let h1 = xaAirOptHFnWithLiterals(xaAirOptSroaFnDk(fn, dk), literals)
-        if !(xaAirOptLicmTagP(xaAirFnAttrs(h1), "loop-opt") != nil) {
+        if !((xaAirOptLicmTagP(xaAirFnAttrs(h1), "loop-opt")) != nil) {
             return h1
         } else {
             let t1 = xaAirSroaTtClean(h1)
@@ -4413,8 +4413,8 @@ func xaAirSroaSelftest() -> Any? {
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "sroa_ret", "l.alloc") == 1, "sroa-returned-kept"),
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "sroa_vecp", "l.alloc") == 0 &&
-                        xaAirSroaStBlkP(m, "sroa_vecp", "yes") != nil &&
-                        !(xaAirSroaStBlkP(m, "sroa_vecp", "no") != nil)),
+                        (xaAirSroaStBlkP(m, "sroa_vecp", "yes")) != nil &&
+                        !((xaAirSroaStBlkP(m, "sroa_vecp", "no")) != nil)),
                     "sroa-raw-struct-is-vec"
                 ),
                 xaAirOptLicmStCheck(xaAirSroaStN(m, "sroa_pair", "h.cons") == 0, "sroa-pair-param-replaced"),
@@ -4429,8 +4429,8 @@ func xaAirSroaSelftest() -> Any? {
                 xaAirOptLicmStCheck(
                     (xaAirSroaStN(m, "sroa_big", "l.alloc") == 0 &&
                         xaAirSroaStN(m, "sroa_big", "l.eq") == 1 &&
-                        xaAirSroaStBlkP(m, "sroa_big", "y") != nil &&
-                        xaAirSroaStBlkP(m, "sroa_big", "n") != nil),
+                        (xaAirSroaStBlkP(m, "sroa_big", "y")) != nil &&
+                        (xaAirSroaStBlkP(m, "sroa_big", "n")) != nil),
                     "sroa-big-imm-not-folded"
                 ),
                 xaAirOptLicmStCheck(
@@ -4595,7 +4595,7 @@ private func xaAirBswPeelBits(_ vn: Any?, _ defs: Any?) -> Any? {
         let fi = (fv == nil ? nil : defs[fv])
         if (fi != nil &&
             xaAirBswOp(fi) == "l.fix.word" &&
-            xaAirOptTagsHasP(xaAirInstAttrs(fi), "tag0") != nil &&
+            (xaAirOptTagsHasP(xaAirInstAttrs(fi), "tag0")) != nil &&
             pairp(xaAirInstArgs(fi)) &&
             xaAirBswVar(xaAirInstArgs(fi).0) != nil) {
             return xaAirBswVar(xaAirInstArgs(fi).0)
@@ -4656,9 +4656,9 @@ private func xaAirBswLeaf(_ vn: Any?, _ defs: Any?, _ valtbl: Any?) -> Any? {
                 return (a1.0, (16, 2))
             } else if (a1 != nil && k == 8 && m == 522240) {
                 return (a1.0, (19, 2))
-            } else if (k == 24 && xaAirBswUboundP(sr.0, 4294967295, defs, valtbl) != nil) {
+            } else if (k == 24 && (xaAirBswUboundP(sr.0, 4294967295, defs, valtbl)) != nil) {
                 return (sr.0, (32, 8))
-            } else if (k == 8 && xaAirBswUboundP(sr.0, 65535, defs, valtbl) != nil) {
+            } else if (k == 8 && (xaAirBswUboundP(sr.0, 65535, defs, valtbl)) != nil) {
                 return (sr.0, (16, 2))
             } else {
                 return nil
@@ -4692,9 +4692,12 @@ private func xaAirBswLeaf(_ vn: Any?, _ defs: Any?, _ valtbl: Any?) -> Any? {
                 return (s1.0, (16, 2))
             } else if (s1 != nil && s1.1 == 8 && m == 2040) {
                 return (s1.0, (19, 2))
-            } else if (s1 != nil && s1.1 == 24 && m == -8 && xaAirBswUboundP(s1.0, 34359738360, defs, valtbl) != nil) {
+            } else if (s1 != nil &&
+                s1.1 == 24 &&
+                m == -8 &&
+                (xaAirBswUboundP(s1.0, 34359738360, defs, valtbl)) != nil) {
                 return (s1.0, (35, 8))
-            } else if (s1 != nil && s1.1 == 8 && m == -8 && xaAirBswUboundP(s1.0, 524280, defs, valtbl) != nil) {
+            } else if (s1 != nil && s1.1 == 8 && m == -8 && (xaAirBswUboundP(s1.0, 524280, defs, valtbl)) != nil) {
                 return (s1.0, (19, 2))
             } else {
                 return nil
@@ -4849,7 +4852,7 @@ private func xaAirBswRwInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ defs: Any
             let zi = (zv == nil ? nil : defs[zv])
             if (zi != nil &&
                 xaAirBswOp(zi) == "l.zext" &&
-                xaAirBswUboundP(zv, 4294967295, defs, valtbl) != nil) {
+                (xaAirBswUboundP(zv, 4294967295, defs, valtbl)) != nil) {
                 return xaAirBswRwInsts(
                     insts,
                     i + 1,
@@ -4959,7 +4962,7 @@ private func xaAirBswRwBlks(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ defs: An
         let ni = nth(0, r)
         let tm0 = xaAirBlkTerm(blk)
         let tm = ((tm0 == nil || Int64((nth(3, r)).count) == 0) ? tm0 : xaAirOptSubstTerm(tm0, nth(3, r)))
-        let bchg = (nth(4, r) != nil || !(tm == tm0))
+        let bchg = ((nth(4, r)) != nil || !(tm == tm0))
         let nbk = (bchg != nil ? xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), ni, tm, xaAirBlkAttrs(blk)) : blk)
         return xaAirBswRwBlks(
             blocks,
@@ -4988,7 +4991,7 @@ func xaAirOptLBswapFn(_ fn: Any?) -> Any? {
         } else {
             let valtbl = xaAirFnValtbl(fn)
             let r = xaAirBswRwBlks(blocks, 0, nb, sc.0, valtbl, 0, [:], nil, nil)
-            if !(nth(2, r) != nil) {
+            if !((nth(2, r)) != nil) {
                 return fn
             } else {
                 let bv0 = xaAirListToVec(nth(0, r))

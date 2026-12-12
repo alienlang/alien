@@ -83,7 +83,7 @@ pub fn xal_t15_methods_p(ms: Val, eparams: XalStrlist) -> bool {
                 if (xal_list_len(m) == 5) {
                     if al_truthy(&(xal_t15_str_p(nth(0, m)))) {
                         if al_truthy(&(xal_xif_trait_params_p(nth(1, m)))) {
-                            if (!(nth(2, m)).is_none()) {
+                            if (!((nth(2, m)).is_none())) {
                                 if al_truthy(&(xal_t18_method_effs_p(nth(3, m), eparams))) {
                                     if al_truthy(&((if (nth(4, m)).is_none() { true } else { xal_xif_trait_ctrs_p(nth(4, m)) }))) {
                                         xal_t15_methods_p(tail(ms), eparams)
@@ -375,7 +375,7 @@ pub fn xal_t15_binds_p(bs: Val) -> bool {
             if al_truthy(&(xal_xif_proper_list_p(b))) {
                 if (xal_list_len(b) == 2) {
                     if al_truthy(&(xal_t15_str_p(head(b)))) {
-                        (if (!(nth(1, b)).is_none()) { xal_t15_binds_p(tail(bs)) } else { None })
+                        (if (!((nth(1, b)).is_none())) { xal_t15_binds_p(tail(bs)) } else { None })
                     } else {
                         None
                     }
@@ -668,7 +668,7 @@ pub fn xal_run_self_test_t15() -> Option<String> {
         "in c.xao"
     ))))) {
         "Self-test failed: two parameterized impls overlapping across units were accepted"
-    } else if (!(xal_t15_overlap_check(0, 1, imap, paths, None)).is_none()) {
+    } else if (!((xal_t15_overlap_check(0, 1, imap, paths, None)).is_none())) {
         "Self-test failed: impls of one unit were reported by the manifest-wide overlap pass"
     } else if (!(al_truthy(&(xal_t15_where_p(vec![
         vec![sym("seq"), sym("c")],

@@ -481,7 +481,7 @@ pub fn xa_umac_parse_params_loop(ps: Val, seen: Val, fixed: Val, mname: Val) -> 
             al_truthy(&(xa_umac_xam_pfx_p(pn))) ||
             al_truthy(&(xa_chk_bad_bind_p(pn, None)))) {
             panic!("{}", concat("Invalid defmacro rest parameter in ", mname));
-        } else if (!(xa_avl_get(pn, seen)).is_none()) {
+        } else if (!((xa_avl_get(pn, seen)).is_none())) {
             panic!("{}", concat("Duplicate defmacro parameter ", concat(pn, concat(" in ", mname))));
         } else {
             cons(reverse(fixed), ps)
@@ -506,7 +506,7 @@ pub fn xa_umac_parse_params_loop(ps: Val, seen: Val, fixed: Val, mname: Val) -> 
                         al_truthy(&(xa_umac_xam_pfx_p(rn))) ||
                         al_truthy(&(xa_chk_bad_bind_p(rn, None)))) {
                         panic!("{}", concat("Invalid &rest parameter name in defmacro ", mname));
-                    } else if (!(xa_avl_get(rn, seen)).is_none()) {
+                    } else if (!((xa_avl_get(rn, seen)).is_none())) {
                         panic!("{}", concat("Duplicate defmacro parameter ", concat(rn, concat(" in ", mname))));
                     } else {
                         cons(reverse(fixed), head(tl))
@@ -514,7 +514,7 @@ pub fn xa_umac_parse_params_loop(ps: Val, seen: Val, fixed: Val, mname: Val) -> 
                 }
             } else if (al_truthy(&(xa_umac_xam_pfx_p(pn))) || al_truthy(&(xa_chk_bad_bind_p(pn, None)))) {
                 panic!("{}", concat("Invalid defmacro parameter ", concat(pn, concat(" in ", mname))));
-            } else if (!(xa_avl_get(pn, seen)).is_none()) {
+            } else if (!((xa_avl_get(pn, seen)).is_none())) {
                 panic!("{}", concat("Duplicate defmacro parameter ", concat(pn, concat(" in ", mname))));
             } else {
                 xa_umac_parse_params_loop(tl, xa_avl_put(pn, true, seen), cons(p, fixed), mname)
@@ -919,7 +919,7 @@ pub fn xa_umac_index_helpers_in(forms: Val, vmap: Val, tmap: Val, allow_pre: Val
             let hn = string_downcase(head(f).to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
                 (xa_list_len(f) >= 4) &&
-                (!(xa_def_hdr_name(nth(1, f))).is_none())) {
+                (!((xa_def_hdr_name(nth(1, f))).is_none()))) {
                 let sig = xa_split_defun_sig(tail(tail(tail(f))));
                 let nm = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                 if (al_truthy(&(nth(2, sig))) || al_truthy(&(xa_umac_xam_bad_p(nm, allow_pre)))) {
@@ -1191,7 +1191,7 @@ pub fn xa_umac_scan_eval_syms(stk: Val, out: Val) -> Val {
         let lex = tail(it);
         if symbolp(e) {
             let sn = string_downcase(e.to_string());
-            if (!(xa_avl_get(sn, lex)).is_none()) {
+            if (!((xa_avl_get(sn, lex)).is_none())) {
                 xa_umac_scan_eval_syms(rem, out)
             } else {
                 xa_umac_scan_eval_syms(rem, cons(sn, out))
@@ -1325,7 +1325,7 @@ pub fn xa_umac_param_ref_evals(ps: Val, lex: Val, stk: Val) -> Val {
 
 /// Check whether a return type annotation carries a refinement predicate.
 pub fn xa_umac_ret_ref_p(rt: Val) -> Val {
-    (!(tail(xa_split_ret_refinement_in(rt, None, None))).is_none())
+    (!((tail(xa_split_ret_refinement_in(rt, None, None))).is_none()))
 }
 
 /// Collect type-namespace symbols referenced inside a return-type annotation.
@@ -1394,7 +1394,7 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
         let nm = tail(it);
         let rem = tail(todo);
         if al_truthy(&(is_treq)) {
-            if (!(xa_avl_get(nm, tseen)).is_none()) {
+            if (!((xa_avl_get(nm, tseen)).is_none())) {
                 xa_umac_reach_loop(rem, vmap, tmap, all_mset, vseen, tseen, forms_acc)
             } else {
                 let hit = xa_avl_get(nm, tmap);
@@ -1403,16 +1403,16 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
                 } else {
                     let hf = tail(hit);
                     let hnm0 = string_downcase((if pairp(nth(1, hf)) { head(nth(1, hf)) } else { nth(1, hf) }).to_string());
-                    let already = (!(xa_avl_get(hnm0, tseen)).is_none());
+                    let already = (!((xa_avl_get(hnm0, tseen)).is_none()));
                     let tseen1 = xa_avl_put(nm, true, xa_avl_put(hnm0, true, tseen));
                     let facc1 = (if al_truthy(&(already)) { forms_acc } else { cons(hf, forms_acc) });
                     let hsyms = (if al_truthy(&(already)) { None } else { xa_umac_helper_extra_syms(hf, vmap) });
                     xa_umac_reach_loop(xa_rev_prepend(hsyms, rem), vmap, tmap, all_mset, vseen, tseen1, facc1)
                 }
             }
-        } else if (!(xa_avl_get(nm, all_mset)).is_none()) {
+        } else if (!((xa_avl_get(nm, all_mset)).is_none())) {
             cons(None, None)
-        } else if (!(xa_avl_get(nm, vseen)).is_none()) {
+        } else if (!((xa_avl_get(nm, vseen)).is_none())) {
             xa_umac_reach_loop(rem, vmap, tmap, all_mset, vseen, tseen, forms_acc)
         } else {
             let hit = xa_avl_get(nm, vmap);
@@ -1430,9 +1430,9 @@ pub fn xa_umac_reach_loop(todo: Val, vmap: Val, tmap: Val, all_mset: Val, vseen:
                 };
                 let tseen1 = (if al_truthy(&(is_type)) { xa_avl_put(hnm0, true, tseen) } else { tseen });
                 let already = if al_truthy(&(is_type)) {
-                    (!(xa_avl_get(hnm0, tseen)).is_none())
+                    (!((xa_avl_get(hnm0, tseen)).is_none()))
                 } else {
-                    (!(xa_avl_get(hnm0, vseen)).is_none())
+                    (!((xa_avl_get(hnm0, vseen)).is_none()))
                 };
                 let facc1 = (if al_truthy(&(already)) { forms_acc } else { cons(hf, forms_acc) });
                 let is_def = ((hhd == "def") || ((hhd == "defun") || ((hhd == "def-") || (hhd == "defun-local"))));
@@ -1479,12 +1479,12 @@ pub fn xa_umac_merge_helpers(hfs: Val, hseen: Val, acc: Val) -> Val {
         let vs = head(hseen);
         let ts = tail(hseen);
         if al_truthy(&(is_type)) {
-            if (!(xa_avl_get(hnm0, ts)).is_none()) {
+            if (!((xa_avl_get(hnm0, ts)).is_none())) {
                 xa_umac_merge_helpers(tail(hfs), hseen, acc)
             } else {
                 xa_umac_merge_helpers(tail(hfs), cons(vs, xa_avl_put(hnm0, true, ts)), cons(hf, acc))
             }
-        } else if (!(xa_avl_get(hnm0, vs)).is_none()) {
+        } else if (!((xa_avl_get(hnm0, vs)).is_none())) {
             xa_umac_merge_helpers(tail(hfs), hseen, acc)
         } else {
             xa_umac_merge_helpers(tail(hfs), cons(xa_avl_put(hnm0, true, vs), ts), cons(hf, acc))
@@ -1506,7 +1506,7 @@ pub fn xa_umac_collect_macros(forms: Val, mset: Val, macs: Val) -> Val {
                 let body = tail(tail(tail(f)));
                 if al_truthy(&(xa_umac_reserved_p(mnm))) {
                     panic!("{}", concat("Cannot define defmacro with reserved name: ", mnm));
-                } else if (!(xa_avl_get(mnm, mset)).is_none()) {
+                } else if (!((xa_avl_get(mnm, mset)).is_none())) {
                     panic!("{}", concat("Duplicate defmacro: ", mnm));
                 } else if (pairp(tail(body)) && al_truthy(&(xa_umac_cap_spec_p(head(body))))) {
                     panic!("{}", concat("defmacro must be pure; capability annotations are not allowed on ", mnm));
@@ -1527,7 +1527,7 @@ pub fn xa_umac_filter_type_syms(syms: Val, tmap: Val, acc: Val) -> Val {
         acc
     } else {
         let nm = head(syms);
-        if (!(xa_avl_get(nm, tmap)).is_none()) {
+        if (!((xa_avl_get(nm, tmap)).is_none())) {
             xa_umac_filter_type_syms(tail(syms), tmap, cons(cons(true, nm), acc))
         } else {
             xa_umac_filter_type_syms(tail(syms), tmap, acc)
@@ -1799,7 +1799,7 @@ pub fn xa_umac_compile_ready(ready: Val, idx: Val, fns_acc: Val, disp_acc: Val, 
         let icl = vec![sym("equal"), sym("h"), mname];
         let mids = xa_umac_mg_ids_loop(vec![tail(tail(tail(mf)))], None);
         let idcl = vec![vec![sym("equal"), sym("h"), mname], vec![sym("quote"), mids]];
-        let is_pre = ((!pre_mset.is_none()) && (!(xa_avl_get(mname, pre_mset)).is_none()));
+        let is_pre = ((!pre_mset.is_none()) && (!((xa_avl_get(mname, pre_mset)).is_none())));
         let is_xamp = xa_mod_xam_mangled_p(mname);
         let ownm0 = (if (al_truthy(&(is_pre)) || al_truthy(&(is_xamp))) { None } else { xa_mod_priv_of_fn(mname) });
         let mkey = (if ((!ownm0.is_none()) && al_truthy(&(hasauth))) { concat("mac:", mname) } else { None });
@@ -1962,7 +1962,7 @@ pub fn xa_mres_owners(ready: Val, pre_mset: Val, acc: Val) -> Val {
         acc
     } else {
         let mname = string_downcase((nth(1, head(ready))).to_string());
-        let own = if (((!pre_mset.is_none()) && (!(xa_avl_get(mname, pre_mset)).is_none())) ||
+        let own = if (((!pre_mset.is_none()) && (!((xa_avl_get(mname, pre_mset)).is_none()))) ||
                 al_truthy(&(xa_mod_xam_mangled_p(mname)))) {
             None
         } else {
@@ -2703,7 +2703,7 @@ pub fn xa_umac_shd_top(f: Val, snames: Val) -> Val {
     } else {
         ""
     };
-    let nm = if (((hn == "defun") || (hn == "def")) && symbolp(nth(1, f)) && (!(nth(1, f)).is_none())) {
+    let nm = if (((hn == "defun") || (hn == "def")) && symbolp(nth(1, f)) && (!((nth(1, f)).is_none()))) {
         string_downcase((nth(1, f)).to_string())
     } else {
         ""
@@ -2887,7 +2887,7 @@ pub fn xa_umac_partition(forms: Val, rset: Val, idx: Val, skel: Val, work: Val) 
             (string_downcase(head(f).to_string()) == "defmacro") &&
             pairp(tail(f)) &&
             symbolp(nth(1, f)) &&
-            (!(xa_avl_get(string_downcase((nth(1, f)).to_string()), rset)).is_none())) {
+            (!((xa_avl_get(string_downcase((nth(1, f)).to_string()), rset)).is_none()))) {
             xa_umac_partition(tail(forms), rset, idx, skel, work)
         } else if al_truthy(&(xa_umac_mentions_any(vec![f], rset))) {
             xa_umac_partition(tail(forms), rset, (idx + 1), cons(cons(sym("slot"), idx), skel), cons(cons(idx, f), work))
@@ -3002,7 +3002,7 @@ pub fn xa_umac_count_sites(stk: Val, rset: Val, n: Val, p: Val) -> Val {
                 tail(tail(x)).is_none()) {
                 xa_umac_count_sites(xa_umac_unq_forms(xa_umac_push_qq_unq(vec![cons(nth(1, x), 0)], None, None), rem), rset, n, (p + 1))
             } else {
-                xa_umac_count_sites(xa_mod_push_any(x, rem), rset, if (symbolp(hd) && (!(xa_avl_get(string_downcase(hd.to_string()), rset)).is_none())) {
+                xa_umac_count_sites(xa_mod_push_any(x, rem), rset, if (symbolp(hd) && (!((xa_avl_get(string_downcase(hd.to_string()), rset)).is_none()))) {
                     (n + 1)
                 } else {
                     n
@@ -3307,7 +3307,7 @@ pub fn xa_umac_chk_fn_macro_clash(forms: Val, mset: Val) -> Val {
             let hn = string_downcase(head(f).to_string());
             let nm = string_downcase(fn_.to_string());
             if (((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) &&
-                (!(xa_avl_get(nm, mset)).is_none())) {
+                (!((xa_avl_get(nm, mset)).is_none()))) {
                 panic!("{}", concat("Name defined as both a function and a macro: ", nm));
             } else {
                 xa_umac_chk_fn_macro_clash(tail(forms), mset)
@@ -3408,7 +3408,7 @@ pub fn xa_umac_def_has_spec_p(f: Val) -> Val {
             xa_umac_params_have_ref_p(nth(2, f)),
             || al_or(
                 (if al_truthy(&(head(sig))) { xa_umac_ret_ref_p(nth(1, sig)) } else { None }),
-                || ((!(nth(0, cs)).is_none()) || ((!(nth(1, cs)).is_none()) || (!(nth(2, cs)).is_none())))
+                || ((!((nth(0, cs)).is_none())) || ((!((nth(1, cs)).is_none())) || (!((nth(2, cs)).is_none()))))
             )
         )
     }
@@ -3427,8 +3427,8 @@ pub fn xa_umac_index_prune_cands(forms: Val, hset: Val, cmap: Val, dups: Val) ->
             let pnm = xa_umac_priv_def_name(f);
             if (pnm.is_none() ||
                 al_truthy(&(xa_umac_def_has_spec_p(f))) ||
-                (!(xa_avl_get(anm, cmap)).is_none()) ||
-                (!(xa_avl_get(anm, dups)).is_none())) {
+                (!((xa_avl_get(anm, cmap)).is_none())) ||
+                (!((xa_avl_get(anm, dups)).is_none()))) {
                 xa_umac_index_prune_cands(tail(forms), hset, cmap, xa_avl_put(anm, true, dups))
             } else {
                 xa_umac_index_prune_cands(tail(forms), hset, xa_avl_put(pnm, f, cmap), dups)
@@ -3440,7 +3440,7 @@ pub fn xa_umac_index_prune_cands(forms: Val, hset: Val, cmap: Val, dups: Val) ->
 /// Check whether a top-level form is a non-duplicate prunable private macro helper.
 pub fn xa_umac_is_prunable_cand_p(f: Val, cmap: Val, dups: Val) -> Val {
     let nm = xa_umac_priv_def_name(f);
-    ((!nm.is_none()) && ((!(xa_avl_get(nm, cmap)).is_none()) && (xa_avl_get(nm, dups)).is_none()))
+    ((!nm.is_none()) && ((!((xa_avl_get(nm, cmap)).is_none())) && (xa_avl_get(nm, dups)).is_none()))
 }
 
 /// Collect only symbols present in `cmap` from an AST worklist without allocating a full-program symbol list.
@@ -3535,7 +3535,7 @@ fn xa_umac_ready_meta(ready: Val, hasauth: Val, authcounts: Val, pre_mset: Val, 
         let mf = head(ready);
         let mname = string_downcase((nth(1, mf)).to_string());
         let mids = xa_umac_mg_ids_loop(vec![tail(tail(tail(mf)))], None);
-        let is_pre = ((!pre_mset.is_none()) && (!(xa_avl_get(mname, pre_mset)).is_none()));
+        let is_pre = ((!pre_mset.is_none()) && (!((xa_avl_get(mname, pre_mset)).is_none())));
         let is_xamp = xa_mod_xam_mangled_p(mname);
         let ownm0 = (if (al_truthy(&(is_pre)) || al_truthy(&(is_xamp))) { None } else { xa_mod_priv_of_fn(mname) });
         let mkey = (if ((!ownm0.is_none()) && al_truthy(&(hasauth))) { concat("mac:", mname) } else { None });

@@ -57,13 +57,13 @@ private fun xarT18StTryRender(src: String, lang: String): Any? {
 // Confirm rendered output is non-empty and leaks zero internal Wave-T18 or Wave-T15 markers.
 private fun xarT18StNoMarkersP(out: String): Boolean {
     return (out.length > 0L &&
-        xarStMHasNone(
+        (xarStMHasNone(
             out, "__xar_t18_kind", "__xar_t18_as", "__xar_t18_sym_kind",
             "__xar_t18_sym_as", "__xar_t18_map_has", "__xar_t18_map_get",
             "__xar_t18_map_size", "__xar_t18_failure", "__xar_t18_nominal",
             "__xar_t18_field", "__xar_t18_nonnil", "__xar_t18_equal", "__xar_t18_exact",
             "__xar_t18_rs_some", "__xar_t15_call", "__xar_t15_generic"
-        ) != null)
+        )) != null)
 }
 
 // Check that every substring in `needles` occurs in `hay`.
@@ -72,7 +72,7 @@ private fun xarT18StHasList(hay: String, needles: Any?): Boolean {
         needles == null -> {
             return true
         }
-        xarStrContainsP(hay, needles.first) != null -> {
+        (xarStrContainsP(hay, needles.first)) != null -> {
             return xarT18StHasList(hay, needles.second)
         }
         else -> {
@@ -83,8 +83,8 @@ private fun xarT18StHasList(hay: String, needles: Any?): Boolean {
 
 // Verify a fail-closed diagnostic uses the exact Section 10.2 unsupported-construct format for `lang`.
 private fun xarT18StUnsupportedP(msg: String, lang: String): Boolean {
-    return (xarStrContainsP(msg, "render: ") != null &&
-        xarStrContainsP(msg, " is not supported in " + lang) != null)
+    return ((xarStrContainsP(msg, "render: ")) != null &&
+        (xarStrContainsP(msg, " is not supported in " + lang)) != null)
 }
 
 // Probe whether the resolved `python3` binary is Python 3.12+ (supporting PEP 695 `type X = ...`).
@@ -106,7 +106,7 @@ private fun xarT18StPyCompatLoop(s: String, i: Long, n: Long, acc: Any?): String
         val nl = stringFind(s, "\n", i)
         val end = if (nl < 0L) n else nl + 1L
         val ln = sub(s, i, end)
-        val ln2 = if (ln.length > 5L && stringEqAt(ln, 0L, "type ") != null && stringFind(ln, " = ", 5L) >= 0L) sub(ln, 5L, ln.length) else ln
+        val ln2 = if (ln.length > 5L && (stringEqAt(ln, 0L, "type ")) != null && stringFind(ln, " = ", 5L) >= 0L) sub(ln, 5L, ln.length) else ln
         return xarT18StPyCompatLoop(s, end, n, Pair(ln2, acc))
     }
 }
@@ -331,7 +331,7 @@ private fun xarT18StSec7Dyn(td: Any?, is312: Boolean): Boolean {
     val (efOk, efMsg) = xarT18StTryRender(src, "erl")
     val (tscOk, tscErr) = xarT18StCheckTsc(td, "t18_sec7", ts)
     val erlFc = (!(efOk != null) &&
-        xarStrContainsP(efMsg, "render: type pattern str is not supported in erl") != null)
+        (xarStrContainsP(efMsg, "render: type pattern str is not supported in erl")) != null)
     val ok = (nom != null &&
         okPy != null &&
         okJs != null &&
@@ -402,10 +402,10 @@ private fun xarT18StAdtMixDyn(td: Any?): Boolean {
         xarT18StNoMarkersP(js) &&
         xarT18StNoMarkersP(ts) &&
         xarT18StNoMarkersP(erl) &&
-        xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf|0|105|mf") != null &&
-        xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf|0|105|mf") != null &&
-        xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf|0|105|mf") != null &&
-        xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf,0,105,mf}") != null)
+        (xarStRunPy(td, "t18-adt-mix-py", py, pyDrv, "0|5|17|mf|0|105|mf")) != null &&
+        (xarStRunJs(td, "t18-adt-mix-js", js, jsDrv, "0|5|17|mf|0|105|mf")) != null &&
+        (xarStRunTs(td, "t18_adt_mix_ts", ts, tsDrv, "0|5|17|mf|0|105|mf")) != null &&
+        (xarStRunErl(td, "t18-adt-mix-erl", erl, erlExpr, "{0,5,17,mf,0,105,mf}")) != null)
 }
 
 // Self-test 2: defaults-phase ordering, absent/present nil, strict bool, fix61, binding forms across py/js/ts/erl.
@@ -452,10 +452,10 @@ private fun xarT18StStaticGo(td: Any?): Boolean {
     val (ok7, g7) = xarT18StTryRender(s7, "go")
     val (okg, goOut) = xarT18StTryRender(gs, "go")
     val diag = (!(ok7 != null) &&
-        xarStrContainsP(
+        (xarStrContainsP(
             g7,
             "render: optional binding with erased numeric operands is not supported in go"
-        ) != null)
+        )) != null)
     if (!(okg != null)) {
         return xarStReport("t18-static-go", null, "render err: " + goOut)
     } else {
@@ -586,7 +586,7 @@ private fun xarT18StStaticRustSk(td: Any?): Boolean {
         xarT18StRunRust(td, "t18_rust_typed", "", rsOut, rsTail, "8|-1|9"))
     val r7Ok = if (okR7 != null) (xarT18StNoMarkersP(rs7) && xarStSkBalancedP(rs7) != null) else xarT18StUnsupportedP(rs7, "rust")
     val rmFc = (!(okRm != null) &&
-        xarStrContainsP(rsm, "render: mixed nominal match is not supported in rust") != null)
+        (xarStrContainsP(rsm, "render: mixed nominal match is not supported in rust")) != null)
     val sw = xarT18StCheckSkLang(td, "t18_swift_typed", xarT18StSkTypedSrc(), "swift")
     val kt = xarT18StCheckSkLang(td, "t18_kotlin_typed", xarT18StSkTypedSrc(), "kotlin")
     val swFc = xarT18StDiagAll(
@@ -620,7 +620,7 @@ private fun xarT18StDiagAll(src: String, langs: Any?, needle: String): Boolean {
         return true
     } else {
         val (ok, msg) = xarT18StTryRender(src, langs.first)
-        if (!(ok != null) && xarStrContainsP(msg, needle) != null) {
+        if (!(ok != null) && (xarStrContainsP(msg, needle)) != null) {
             return xarT18StDiagAll(src, langs.second, needle)
         } else {
             return null
@@ -907,12 +907,12 @@ private fun xarT18StSkSymLitNoNarrow(): Boolean {
         xarT18StNoMarkersP(ktOut) &&
         xarStSkBalancedP(swOut) != null &&
         xarStSkBalancedP(ktOut) != null &&
-        !(xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }") != null) &&
-        !(xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"") != null) &&
-        xarStrContainsP(swOut, ", true)") != null &&
-        xarStrContainsP(swOut, ", \"hello\")") != null &&
-        xarStrContainsP(ktOut, "== (true as Any?)") != null &&
-        xarStrContainsP(ktOut, "== (\"hello\" as Any?)") != null)
+        !((xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }")) != null) &&
+        !((xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"")) != null) &&
+        (xarStrContainsP(swOut, ", true)")) != null &&
+        (xarStrContainsP(swOut, ", \"hello\")")) != null &&
+        (xarStrContainsP(ktOut, "== (true as Any?)")) != null &&
+        (xarStrContainsP(ktOut, "== (\"hello\" as Any?)")) != null)
 }
 
 // Assert that every fixture in `srcs` fails closed on `sym` in both Swift and Kotlin.
@@ -968,13 +968,13 @@ private fun xarT18StSkSymDisjoint(td: Any?): Boolean {
     val swShape = (swOk != null &&
         xarT18StNoMarkersP(swOut) &&
         xarStSkBalancedP(swOut) != null &&
-        xarStrContainsP(swOut, "if v is String { return true }; if let b = v as? Bool { return b }") != null &&
-        xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }") != null)
+        (xarStrContainsP(swOut, "if v is String { return true }; if let b = v as? Bool { return b }")) != null &&
+        (xarStrContainsP(swOut, "if let b = x as? Bool, b { return \"t\" }")) != null)
     val ktShape = (ktOk != null &&
         xarT18StNoMarkersP(ktOut) &&
         xarStSkBalancedP(ktOut) != null &&
-        xarStrContainsP(ktOut, "_x is String || _x == true") != null &&
-        xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"") != null)
+        (xarStrContainsP(ktOut, "_x is String || _x == true")) != null &&
+        (xarStrContainsP(ktOut, "is String -> _x; true -> \"t\"")) != null)
     val litOk = xarT18StSkSymLitNoNarrow()
     val swRun = if (swShape != null) xarT18StRunSwiftSym(td, swOut) else null
     val ktRun = if (ktShape != null) xarT18StRunKotlinSym(td, ktOut) else null

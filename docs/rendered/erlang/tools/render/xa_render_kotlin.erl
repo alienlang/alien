@@ -866,9 +866,8 @@ xar_kt_wrap_recv(S) ->
         true -> "null";
         false ->
             C0 = al_at(S, 0),
-            C1 = al_at(S, al_wrap((N - 1))),
             case ((C0 =:= 45) orelse
-                (al_truthy(xar_str_contains_p(S, " ")) andalso (not ((C0 =:= 40) andalso (C1 =:= 41))))) of
+                (al_truthy(xar_str_contains_p(S, " ")) andalso (not al_truthy(xar_balanced_wrap_p(S, 40, 41))))) of
                 true -> ("(" ++ S ++ ")");
                 false -> S
             end
@@ -1126,7 +1125,7 @@ xar_kt_render_cond(Expr, Env, Stbl) ->
                 false -> S = xar_kt_render_expr(Expr, Env, Stbl),
                 case al_truthy(xar_kt_bool_expr_p(Expr, Env, Stbl)) of
                     true -> S;
-                    false -> (S ++ " != null")
+                    false -> (xar_kt_wrap_recv(S) ++ " != null")
                 end
             end
         end

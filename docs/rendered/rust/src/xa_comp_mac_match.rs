@@ -845,7 +845,7 @@ pub fn xa_mac_pat_has_or_vars_loop(stk: Val, allow_adt: Val, stbl: Val) -> Val {
             if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xa_mac_pat_has_or_vars_loop(rem, allow_adt, stbl)
             } else if (hn == "or") {
-                if (!(xa_mac_pat_flat_vars_loop(vec![p], allow_adt, stbl, None)).is_none()) {
+                if (!((xa_mac_pat_flat_vars_loop(vec![p], allow_adt, stbl, None)).is_none())) {
                     true
                 } else {
                     xa_mac_pat_has_or_vars_loop(rem, allow_adt, stbl)
@@ -1206,7 +1206,7 @@ pub fn xa_mac_has_any_adt_pat(stk: Val, stbl: Val) -> Val {
             let hn = string_downcase(head(pat).to_string());
             if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xa_mac_has_any_adt_pat(rem, stbl)
-            } else if (!(xa_sb_has_p(concat("__data_var:", hn), stbl)).is_none()) {
+            } else if (!((xa_sb_has_p(concat("__data_var:", hn), stbl)).is_none())) {
                 true
             } else {
                 xa_mac_has_any_adt_pat(xa_append_fast((if al_truthy(&(xa_mac_proper_list_p(tail(pat)))) { tail(pat) } else { None }), rem), stbl)
@@ -1215,7 +1215,7 @@ pub fn xa_mac_has_any_adt_pat(stk: Val, stbl: Val) -> Val {
             let sn = string_downcase(pat.to_string());
             if ((sn == "_") || (sn == "else") || (sn == "t") || (sn == "nil")) {
                 xa_mac_has_any_adt_pat(rem, stbl)
-            } else if (!(xa_sb_has_p(concat("__data_var:", sn), stbl)).is_none()) {
+            } else if (!((xa_sb_has_p(concat("__data_var:", sn), stbl)).is_none())) {
                 true
             } else {
                 xa_mac_has_any_adt_pat(rem, stbl)
@@ -1278,7 +1278,7 @@ pub fn xa_mac_adt_simple_fields_p(pats: Val, stbl: Val) -> Val {
             let nm = string_downcase(p.to_string());
             if ((nm == "nil") || (nm == "t")) {
                 None
-            } else if (!(xa_sb_has_p(concat("__data_var:", nm), stbl)).is_none()) {
+            } else if (!((xa_sb_has_p(concat("__data_var:", nm), stbl)).is_none())) {
                 None
             } else {
                 xa_mac_adt_simple_fields_p(tail(pats), stbl)
@@ -1449,7 +1449,7 @@ pub fn xa_mac_fn_tparam_p(s: Val, stbl: Val) -> Val {
     if h.is_none() {
         None
     } else {
-        (!(xa_sb_has_p(s, tail(h))).is_none())
+        (!((xa_sb_has_p(s, tail(h))).is_none()))
     }
 }
 
@@ -1681,7 +1681,7 @@ pub fn xa_mac_adt_check_exhaust(vmeta: Val, seen: Val, tname: Val, scls: Val, ta
         true
     } else {
         let vn = head(head(vmeta));
-        if (!(xa_sb_has_p(vn, seen)).is_none()) {
+        if (!((xa_sb_has_p(vn, seen)).is_none())) {
             xa_mac_adt_check_exhaust(tail(vmeta), seen, tname, scls, targs, stbl)
         } else {
             let rows = xa_mac_adt_ung_vrows(scls, vn, None);
@@ -1731,7 +1731,7 @@ pub fn xa_mac_adt_or_check2(stk: Val, tname: Val, stbl: Val, hasg: Val, preseen:
                         let got = xa_list_len(fargs);
                         if (!(got == exp)) {
                             panic!("{}", concat("Match error: variant ", concat(hn, concat(" expects ", concat(exp.to_string(), concat(" fields, got ", got.to_string()))))));
-                        } else if (!(xa_sb_has_p(hn, preseen)).is_none()) {
+                        } else if (!((xa_sb_has_p(hn, preseen)).is_none())) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", hn));
                         } else if (hasg.is_none() && al_truthy(&(xa_mac_adt_pat_in_list_p(p, seenpats)))) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", hn));
@@ -1764,7 +1764,7 @@ pub fn xa_mac_adt_or_check2(stk: Val, tname: Val, stbl: Val, hasg: Val, preseen:
                         let exp = xa_list_len(nth(3, vrec));
                         if (!(exp == 0)) {
                             panic!("{}", concat("Match error: variant ", concat(sn, concat(" expects ", concat(exp.to_string(), " fields, got 0")))));
-                        } else if (!(xa_sb_has_p(sn, preseen)).is_none()) {
+                        } else if (!((xa_sb_has_p(sn, preseen)).is_none())) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", sn));
                         } else if (hasg.is_none() && al_truthy(&(xa_mac_adt_pat_in_list_p(p, seenpats)))) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", sn));
@@ -1836,7 +1836,7 @@ pub fn xa_mac_adt_validate_scls(scls: Val, tname: Val, stbl: Val, seen: Val, see
                         let got = xa_list_len(fargs);
                         if (!(got == exp)) {
                             panic!("{}", concat("Match error: variant ", concat(hn, concat(" expects ", concat(exp.to_string(), concat(" fields, got ", got.to_string()))))));
-                        } else if (!(xa_sb_has_p(hn, seen)).is_none()) {
+                        } else if (!((xa_sb_has_p(hn, seen)).is_none())) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", hn));
                         } else if (hasg.is_none() && al_truthy(&(xa_mac_adt_pat_in_list_p(pat, seenpats)))) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", hn));
@@ -1878,7 +1878,7 @@ pub fn xa_mac_adt_validate_scls(scls: Val, tname: Val, stbl: Val, seen: Val, see
                         let exp = xa_list_len(nth(3, vrec));
                         if (!(exp == 0)) {
                             panic!("{}", concat("Match error: variant ", concat(sn, concat(" expects ", concat(exp.to_string(), " fields, got 0")))));
-                        } else if (!(xa_sb_has_p(sn, seen)).is_none()) {
+                        } else if (!((xa_sb_has_p(sn, seen)).is_none())) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", sn));
                         } else if (hasg.is_none() && al_truthy(&(xa_mac_adt_pat_in_list_p(pat, seenpats)))) {
                             panic!("{}", concat("Match error: duplicate pattern for variant ", sn));
@@ -2229,7 +2229,7 @@ pub fn xa_mac_pat_dup_loop(stk: Val, seen: Val, alts: Val, allow_adt: Val, stbl:
             })) {
                 let nm = p.to_string();
                 let low = string_downcase(nm);
-                if (!(xa_sb_has_p(low, seen)).is_none()) {
+                if (!((xa_sb_has_p(low, seen)).is_none())) {
                     panic!("{}", concat("Match error: duplicate pattern variable ", nm));
                 } else {
                     xa_mac_pat_dup_loop(rem, xa_avl_put(low, true, seen), alts, allow_adt, stbl, brcnt, orsteps, nsteps)
@@ -3027,7 +3027,7 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
     let hasafter = nth(1, sp);
     let aspec = nth(2, sp);
     let any_g = xa_mac_recv_has_guard_p(pcls);
-    let allow_adt = if (!(xa_mac_adt_detect_recv(pcls, stbl)).is_none()) {
+    let allow_adt = if (!((xa_mac_adt_detect_recv(pcls, stbl)).is_none())) {
         true
     } else {
         xa_mac_has_any_adt_recv(pcls, stbl)

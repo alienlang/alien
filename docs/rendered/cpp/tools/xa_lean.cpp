@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 27 fns, 0 structs | 13 effectful]
-// effects: sys-exec=5
+// [Alien pure view (cpp) | 36 fns, 0 structs | 19 effectful]
+// effects: sys-exec=6
 
 #include <any>
 #include <cstddef>
@@ -343,6 +343,19 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -464,15 +477,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline AlVal al_print(const AlVal&) { return nullptr; }
+inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
+  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
+  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
+inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 
 [[nodiscard]] XalRespair xal_parse_args_loop(XalStrlist args, std::unordered_map<std::string, AlVal> opts);
+[[nodiscard]] AlVal xal_source_paths(auto srcs, auto acc);
+[[nodiscard]] AlVal xal_safe_write_out(std::string out_path, std::string text, auto inputs);
+[[nodiscard]] AlVal xal_safe_read_file(std::string path);
 
 /// Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 // local
@@ -713,7 +735,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else if (al_equal(a, "--self-test")) {
       return xal_parse_args_loop(rest, al_put(opts, "self-test", true));
     } else if (al_equal(a, "--")) {
-      return al_cons(true, opts);
+      if (al_is_null(rest)) {
+        return al_cons(true, opts);
+      } else {
+        return al_cons(nullptr, al_cat("unexpected argument after --: ", al_head(rest)));
+      }
     } else {
       return al_cons(nullptr, al_cat("unknown argument: ", a));
     }
@@ -959,19 +985,37 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xal_err("--check requires --out <existing.lean>");
     } else if (!al_truthy(xal_regular_file_p(out_path))) {
       return xal_err(al_cat("--check target not found: ", out_path));
-    } else if (!(al_equal(al_read_file(out_path), res))) {
-      return xal_err(al_cat("--check drift detected: ", out_path, " differs from freshly extracted Lean 4"));
     } else {
-      return int64_t{0};
+      const auto rd = xal_safe_read_file(out_path);
+      if (al_is_null(al_head(rd))) {
+        return xal_err(al_tail(rd));
+      } else if (!(al_equal(al_tail(rd), res))) {
+        return xal_err(al_cat("--check drift detected: ", out_path, " differs from freshly extracted Lean 4"));
+      } else {
+        return int64_t{0};
+      }
     }
   } else {
     const auto st_line = al_if(al_is_null(stats), [&]() { return al_cat("ALIEN-S prelude=1 lines=", al_str(xal_count_lines(res)), " ms=", al_str(xal_ms_since(t0))); }, [&]() { return al_cat("ALIEN-S structs=", al_str(al_at_c<0>(stats)), " leaves=", al_str(al_at_c<1>(stats)), " isr_leaves=", al_str(al_at_c<2>(stats)), " priv_leaves=", al_str(al_at_c<3>(stats)), " lines=", al_str(al_at_c<4>(stats)), " ms=", al_str(xal_ms_since(t0))); });
-    if (!al_is_null(out_path)) {
-      (void)(al_write_file(out_path, res));
-      if (al_truthy(want_stats)) {
-        (void)(al_print(st_line));
+    const auto inputs = [&]() -> AlVal {
+      const auto f = al_map_get_or(opts, "file", nullptr);
+      const auto srcs = xal_source_paths(al_map_get_or(opts, "sources", nullptr), nullptr);
+      if (al_is_null(f)) {
+        return srcs;
+      } else {
+        return al_cons(f, srcs);
       }
-      return int64_t{0};
+    }();
+    if (!al_is_null(out_path)) {
+      const auto werr = xal_safe_write_out(out_path, res, inputs);
+      if (!al_is_null(werr)) {
+        return xal_err(werr);
+      } else {
+        if (al_truthy(want_stats)) {
+          (void)(al_print(st_line));
+        }
+        return int64_t{0};
+      }
     } else {
       (void)(xal_write_stdout(res));
       if (al_truthy(want_stats)) {
@@ -1123,57 +1167,242 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Return true when `p` contains ASCII control bytes unsafe in file paths.
+// local
+[[nodiscard]] bool xal_path_bad_ctrl_p(std::string p, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto c = al_at(p, i);
+    return ((c < int64_t{32}) || (c == int64_t{127}));
+  }())) {
+    return true;
+  } else {
+    return xal_path_bad_ctrl_p(p, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Strip trailing slashes from a path while preserving `"/"`.
+// local
+[[nodiscard]] std::string xal_strip_slashes(std::string p, int64_t n) {
+  if ((n > int64_t{1}) && (al_at(p, al_fx_sub(n, int64_t{1})) == int64_t{47})) {
+    return xal_strip_slashes(p, al_fx_sub(n, int64_t{1}));
+  } else {
+    return al_sub(p, int64_t{0}, n);
+  }
+}
+
+/// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xal_out_symlink_hit_loop(std::string p, int64_t i, int64_t n) {
+  if (i > n) {
+    return nullptr;
+  } else if ((i < n) && (!(al_at(p, i) == int64_t{47}))) {
+    return xal_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+  } else {
+    const auto pfx = al_sub(p, int64_t{0}, i);
+    if ((al_len(pfx) == int64_t{0}) || al_equal(pfx, ".") || al_equal(pfx, "..")) {
+      return xal_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+    } else {
+      const auto lr = al_try([=]() -> AlVal {
+        return sys_lstat(pfx);
+      });
+      const auto st = al_if((al_is_vec(lr) && al_eq(al_at_c<0>(lr), al_sym("ok"))), [&]() { return al_at_c<1>(lr); }, [&]() { return nullptr; });
+      if ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{40960})) {
+        return pfx;
+      } else {
+        return xal_out_symlink_hit_loop(p, al_fx_add(i, int64_t{1}), n);
+      }
+    }
+  }
+}
+
+/// Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xal_same_file_p(std::string a, std::string b) {
+  const auto ra = al_try([=]() -> AlVal {
+    return al_sys_stat(a);
+  });
+  const auto rb = al_try([=]() -> AlVal {
+    return al_sys_stat(b);
+  });
+  const auto sa = al_if((al_is_vec(ra) && al_eq(al_at_c<0>(ra), al_sym("ok"))), [&]() { return al_at_c<1>(ra); }, [&]() { return nullptr; });
+  const auto sb = al_if((al_is_vec(rb) && al_eq(al_at_c<0>(rb), al_sym("ok"))), [&]() { return al_at_c<1>(rb); }, [&]() { return nullptr; });
+  if (al_is_null(sa) || al_is_null(sb)) {
+    return false;
+  } else if ((!(al_equal(al_nth(int64_t{0}, sa), al_nth(int64_t{0}, sb)))) ||
+    (!(al_equal(al_nth(int64_t{1}, sa), al_nth(int64_t{1}, sb)))) ||
+    (!(al_nth(int64_t{2}, sa) == al_nth(int64_t{2}, sb)))) {
+    return false;
+  } else if (al_equal(a, b)) {
+    return true;
+  } else {
+    return (al_head(al_sys_exec(al_list("/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b), "")) == int64_t{0});
+  }
+}
+
+/// Check whether `out-path` aliases any input path in `inputs`.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xal_aliases_any_p(std::string out_path, auto inputs) {
+  if (al_is_null(inputs)) {
+    return false;
+  } else if (al_is_str(al_head(inputs)) && xal_same_file_p(out_path, al_head(inputs))) {
+    return true;
+  } else {
+    return xal_aliases_any_p(out_path, al_tail(inputs));
+  }
+}
+
+/// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xal_validate_out_path(auto out_path, auto inputs) {
+  if (al_is_null(out_path)) {
+    return nullptr;
+  } else if ((al_len(out_path) == int64_t{0}) ||
+    xal_path_bad_ctrl_p(al_narrow<std::string>(out_path), int64_t{0}, al_len(out_path))) {
+    return al_cat("invalid --out path: ", out_path);
+  } else {
+    const auto p = xal_strip_slashes(al_narrow<std::string>(out_path), al_len(out_path));
+    const auto shit = xal_out_symlink_hit_loop(
+      p,
+      (((al_len(p) > int64_t{0}) && (al_at_c<0>(p) == int64_t{47})) ? int64_t{1} : int64_t{0}),
+      al_len(p)
+    );
+    if (!al_is_null(shit)) {
+      return al_cat("Security error: refusing symlinked --out path: ", shit);
+    } else if (xal_aliases_any_p(al_narrow<std::string>(out_path), inputs)) {
+      return al_cat("refusing to overwrite input file: ", out_path);
+    } else if (al_truthy([&]() -> AlVal {
+      const auto sr = al_try([=]() -> AlVal {
+        return al_sys_stat(out_path);
+      });
+      const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+      return al_and((!al_is_null(st)), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
+    }())) {
+      return al_cat("--out path is a directory: ", out_path);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Extract path portion from `--source <path[:defs]>` entries for output alias checking.
+// local
+[[nodiscard]] AlVal xal_source_paths(auto srcs, auto acc) {
+  if (al_is_null(srcs)) {
+    return al_reverse(acc);
+  } else {
+    const auto s = al_head(srcs);
+    const auto c = al_bytes_find_byte(s, int64_t{0}, int64_t{58});
+    const auto p = al_if((c > int64_t{0}), [&]() { return al_sub(s, int64_t{0}, c); }, [&]() { return s; });
+    return xal_source_paths(al_tail(srcs), al_cons(p, al_cons(s, acc)));
+  }
+}
+
+/// Write `text` to `out-path` after validating safety, returning nil on success or an error message string.
+// local
+// effects: (!fs !fs-ro !exec !try)
+[[nodiscard]] AlVal xal_safe_write_out(std::string out_path, std::string text, auto inputs) {
+  const auto oerr = xal_validate_out_path(out_path, inputs);
+  if (!al_is_null(oerr)) {
+    return oerr;
+  } else {
+    const auto wr = al_try([=]() -> AlVal {
+      return al_write_file(out_path, text);
+    });
+    if (al_is_vec(wr) && al_eq(al_at_c<0>(wr), al_sym("ok"))) {
+      return nullptr;
+    } else {
+      return al_cat("cannot write output file: ", out_path);
+    }
+  }
+}
+
+/// Read `path` under `xa-try`, returning `(cons t content)` or `(cons nil err-msg)`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xal_safe_read_file(std::string path) {
+  const auto rd = al_try([=]() -> AlVal {
+    return al_read_file(path);
+  });
+  if (al_is_vec(rd) && al_eq(al_at_c<0>(rd), al_sym("ok"))) {
+    return al_cons(true, al_at_c<1>(rd));
+  } else {
+    return al_cons(nullptr, al_cat("cannot read file: ", path));
+  }
+}
+
 /// Reads an Alien source file, extracts it to Lean 4, writes to `--out` or stdout, and optionally prints stats.
-// effects: (!io !fs)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xal_run_extract_file(std::unordered_map<std::string, AlVal> opts) {
   const auto in_path = al_map_get_or(opts, "file", nullptr);
+  const auto out_path = al_map_get_or(opts, "out", nullptr);
   if (al_is_null(in_path)) {
     return xal_err("missing --file <in.aln> (or pass --self-test / --help)");
   } else if (!al_truthy(xal_regular_file_p(in_path))) {
     return xal_err(al_cat("input file not found: ", in_path));
+  } else if (!(al_is_null(xal_validate_out_path(out_path, al_list(in_path))))) {
+    return xal_err(xal_validate_out_path(out_path, al_list(in_path)));
   } else {
     const auto t0 = al_sys_time_ns();
     const auto roots_s = al_map_get_or(opts, "roots", nullptr);
     const auto roots = al_if(al_is_null(roots_s), [&]() { return nullptr; }, [&]() { return xal_split_commas(roots_s, int64_t{0}, int64_t{0}, {}); });
-    const auto src = al_read_file(in_path);
-    const auto pres = [&]() -> AlVal {
-      if ((!al_is_null(roots_s)) && al_list_empty(roots)) {
-        return al_cons(nullptr, "--roots needs at least one name");
-      } else if (al_list_empty(roots)) {
-        return xal_parse_lisp_guarded(src);
-      } else {
-        return xal_parse_lisp_for_roots(src);
-      }
-    }();
-    if (al_is_null(al_head(pres))) {
-      return xal_err(al_cat("parse error in ", in_path, ": ", al_tail(pres)));
+    const auto rd = xal_safe_read_file(in_path);
+    if (al_is_null(al_head(rd))) {
+      return xal_err(al_tail(rd));
     } else {
-      const auto mod_name = al_map_get_or(opts, "module", "AlienExtracted");
-      const auto out_path = al_map_get_or(opts, "out", nullptr);
-      const auto want_stats = al_map_get_or(opts, "stats", nullptr);
-      const auto [ok, res, dcnt, lcnt] = xal_translate_program_roots(
-        xal_t18c_lean_erase_forms(al_tail(pres), nullptr),
-        mod_name,
-        al_if(al_truthy(al_get(opts, "import-prelude")), [&]() { return al_sym("open"); }, [&]() { return nullptr; }),
-        roots
-      );
-      if (al_is_null(ok)) {
-        return xal_err(res);
-      } else {
-        const auto ms = xal_ms_since(t0);
-        const auto st_line = xal_format_stats(dcnt, true, lcnt, ms);
-        if (!al_is_null(out_path)) {
-          (void)(al_write_file(out_path, res));
-          if (al_truthy(want_stats)) {
-            (void)(al_print(st_line));
-          }
+      const auto src = al_tail(rd);
+      const auto pres = [&]() -> AlVal {
+        if ((!al_is_null(roots_s)) && al_list_empty(roots)) {
+          return al_cons(nullptr, "--roots needs at least one name");
+        } else if (al_list_empty(roots)) {
+          return xal_parse_lisp_guarded(src);
         } else {
-          (void)(xal_write_stdout(res));
-          if (al_truthy(want_stats)) {
-            (void)(xal_write_stderr(al_cat(st_line, "\n")));
+          return xal_parse_lisp_for_roots(src);
+        }
+      }();
+      if (al_is_null(al_head(pres))) {
+        return xal_err(al_cat("parse error in ", in_path, ": ", al_tail(pres)));
+      } else {
+        const auto mod_name = al_map_get_or(opts, "module", "AlienExtracted");
+        const auto want_stats = al_map_get_or(opts, "stats", nullptr);
+        if (!al_truthy(xal_as_valid_lean_mod_p(mod_name))) {
+          return xal_err(al_cat("invalid Lean --module name: ", mod_name));
+        } else {
+          const auto [ok, res, dcnt, lcnt] = xal_translate_program_roots(
+            xal_t18c_lean_erase_forms(al_tail(pres), nullptr),
+            mod_name,
+            al_if(al_truthy(al_get(opts, "import-prelude")), [&]() { return al_sym("open"); }, [&]() { return nullptr; }),
+            roots
+          );
+          if (al_is_null(ok)) {
+            return xal_err(res);
+          } else {
+            const auto ms = xal_ms_since(t0);
+            const auto st_line = xal_format_stats(dcnt, true, lcnt, ms);
+            if (!al_is_null(out_path)) {
+              const auto werr = xal_safe_write_out(out_path, res, al_list(in_path));
+              if (!al_is_null(werr)) {
+                return xal_err(werr);
+              } else {
+                if (al_truthy(want_stats)) {
+                  (void)(al_print(st_line));
+                }
+                return int64_t{0};
+              }
+            } else {
+              (void)(xal_write_stdout(res));
+              if (al_truthy(want_stats)) {
+                (void)(xal_write_stderr(al_cat(st_line, "\n")));
+              }
+              return int64_t{0};
+            }
           }
         }
-        return int64_t{0};
       }
     }
   }
@@ -1181,16 +1410,21 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
 // local
-// effects: (!io !fs)
+// effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xal_run_emit_prelude(std::unordered_map<std::string, AlVal> opts) {
   const auto out_path = al_map_get_or(opts, "out", nullptr);
   const auto res = xal_emit_prelude_standalone();
   if (!al_is_null(out_path)) {
-    (void)(al_write_file(out_path, res));
+    const auto werr = xal_safe_write_out(out_path, res, nullptr);
+    if (!al_is_null(werr)) {
+      return xal_err(werr);
+    } else {
+      return int64_t{0};
+    }
   } else {
     (void)(xal_write_stdout(res));
+    return int64_t{0};
   }
-  return int64_t{0};
 }
 
 /// Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.

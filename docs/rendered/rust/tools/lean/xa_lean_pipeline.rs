@@ -900,7 +900,7 @@ pub fn xal_translate_validate(tdecls: Val, defuns: Val, laws: Val, top_other: Va
 pub fn xal_collect_req_names(defuns: Val, tenv: Val, acc: Val) -> Val {
     if defuns.is_none() {
         acc
-    } else if ((!(al_at(head(defuns), 6)).is_none()) ||
+    } else if ((!((al_at(head(defuns), 6)).is_none())) ||
         al_truthy(&(xal_t14_signature_proof_p(head(defuns), tenv)))) {
         xal_collect_req_names(tail(defuns), tenv, map_put(acc, al_at(head(defuns), 0), true))
     } else {
@@ -1269,7 +1269,7 @@ pub fn xal_translate_program_opts(forms0: Val, mod_name: Val, use_pre: Val) -> V
 pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roots: Val) -> Val {
     xal_let_ok_or(
         xal_fail_mv4,
-        (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!(xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none()) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
+        (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!((xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none())) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
             t21af(xal_t21a_desugar(forms0)),
             rf0(xal_t21_refine_desugar(t21af)),
             t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))),
@@ -2790,7 +2790,7 @@ fn xal_t9c_impl_pairs(forms: Val, mts: HashMap<String, bool>, acc: Vec<Val>) -> 
                 al_truthy(&(xal_proper_list_p(hdr))) &&
                 (xal_proper_list_len(hdr) == 2) &&
                 symbolp(head(hdr)) &&
-                (!head(hdr).is_none()))) { acc } else { (if (symbolp(nth(1, hdr)) && (!(nth(1, hdr)).is_none())) { cons(cons(string_downcase(head(hdr).to_string()), string_downcase((nth(1, hdr)).to_string())), acc) } else { (if pairp(nth(1, hdr)) { cons(
+                (!head(hdr).is_none()))) { acc } else { (if (symbolp(nth(1, hdr)) && (!((nth(1, hdr)).is_none()))) { cons(cons(string_downcase(head(hdr).to_string()), string_downcase((nth(1, hdr)).to_string())), acc) } else { (if pairp(nth(1, hdr)) { cons(
                 cons(
                     string_downcase(head(hdr).to_string()),
                     xal_t9c_ty_key(xal_t9c_ty_of(nth(1, hdr), HashMap::new(), mts))
@@ -2892,7 +2892,7 @@ fn xal_t9c_lower_impl(f: Val, traits: HashMap<String, Val>, impls: HashMap<Strin
         (xal_proper_list_len(hdr) == 2) &&
         symbolp(head(hdr)) &&
         (!head(hdr).is_none()) &&
-        ((symbolp(nth(1, hdr)) && (!(nth(1, hdr)).is_none())) ||
+        ((symbolp(nth(1, hdr)) && (!((nth(1, hdr)).is_none()))) ||
             (pairp(nth(1, hdr)) && al_truthy(&(xal_proper_list_p(nth(1, hdr)))))))) {
         cons(None, "Trait error: malformed impl header, expected (TraitName ConcreteType)")
     } else {
@@ -4403,7 +4403,7 @@ fn xal_t9c_fold_functionp_p(hn: String, args: Val, arg_types: Vec<Val>, env: Has
                 (
                     (!env.contains_key(hn)) &&
                     (
-                        (!(al_at(ctx, 8)).contains_key(hn)) &&
+                        (!((al_at(ctx, 8)).contains_key(hn))) &&
                         (
                             pairp(args) &&
                             (

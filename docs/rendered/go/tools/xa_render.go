@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 9 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 14 fns, 0 structs | 6 effectful]
+// effects: sys-exec=1
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +12,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -114,6 +116,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alInt(x any) int64 {
@@ -302,15 +314,135 @@ func xarFormatStats(lang string, df int64, st int64, ef int64, lines int64, ms i
 	return alCat("RENDER lang=", lang, " defuns=", alStr(df), " structs=", alStr(st), " effectful=", alStr(ef), " lines=", alStr(lines), " ms=", alStr(ms))
 }
 
+// Return true when `p` contains ASCII control bytes (NUL, LF, CR, etc.) unsafe in file paths.
+// local
+func xarPathBadCtrlP(p string, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		c := alAt(p, i)
+		return ((c < 32) || (c == 127))
+	}()) {
+		return true
+	} else {
+		return xarPathBadCtrlP(p, alWrap((i + 1)), n)
+	}
+}
+
+// Strip trailing slashes from a path while preserving `"/"`.
+// local
+func xarStripSlashes(p string, n int64) string {
+	if ((n > 1) && (alAt(p, alWrap((n - 1))) == 47)) {
+		return xarStripSlashes(p, alWrap((n - 1)))
+	} else {
+		return alSub(p, 0, n)
+	}
+}
+
+// Walk every prefix component of `p` via `sys-lstat` and return the first symlinked prefix, or nil.
+// local
+// !caps: (!fs-ro !try)
+func xarOutSymlinkHitLoop(p string, i int64, n int64) any {
+	if (i > n) {
+		return nil
+	} else if ((i < n) && (!(alAt(p, i) == 47))) {
+		return xarOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+	} else {
+		pfx := alSub(p, 0, i)
+		if ((alLen(pfx) == 0) || alEqual(pfx, ".") || alEqual(pfx, "..")) {
+			return xarOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+		} else {
+			lr := xaTry(
+				func() any {
+					return sysLstat(pfx)
+				},
+			)
+			st := func() any { if (vecp(lr) && alEq(alAt(lr, 0), alSym("ok"))) { return alAt(lr, 1) }; return nil }()
+			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				return pfx
+			} else {
+				return xarOutSymlinkHitLoop(p, alWrap((i + 1)), n)
+			}
+		}
+	}
+}
+
+// Return true when two existing paths refer to the same file (via fast stat pre-filter plus `-ef`).
+// local
+// !caps: (!fs-ro !exec !try)
+func xarSameFileP(a string, b string) bool {
+	ra := xaTry(
+		func() any {
+			return sysStat(a)
+		},
+	)
+	rb := xaTry(
+		func() any {
+			return sysStat(b)
+		},
+	)
+	sa := func() any { if (vecp(ra) && alEq(alAt(ra, 0), alSym("ok"))) { return alAt(ra, 1) }; return nil }()
+	sb := func() any { if (vecp(rb) && alEq(alAt(rb, 0), alSym("ok"))) { return alAt(rb, 1) }; return nil }()
+	if ((sa == nil) || (sb == nil)) {
+		return nil
+	} else if ((!(alEqual(nth(0, sa), nth(0, sb)))) ||
+		(!(alEqual(nth(1, sa), nth(1, sb)))) ||
+		(!(nth(2, sa) == nth(2, sb)))) {
+		return nil
+	} else if alEqual(a, b) {
+		return true
+	} else {
+		return (alHead(sysExec([]any{"/bin/sh", "-c", "[ \"$1\" -ef \"$2\" ]", "_", a, b}, "")) == 0)
+	}
+}
+
+// Validate `--out` against control bytes, symlinks, input aliasing, and directories; return error string or nil.
+// local
+// !caps: (!fs-ro !exec !try)
+func xarValidateOutPath(outPath any, inPath string) any {
+	if (outPath == nil) {
+		return nil
+	} else if ((alLen(outPath) == 0) || alTruthy(xarPathBadCtrlP(outPath, 0, alLen(outPath)))) {
+		return alCat("invalid --out path: ", outPath)
+	} else {
+		p := xarStripSlashes(outPath, alLen(outPath))
+		shit := xarOutSymlinkHitLoop(
+			p,
+			func() any { if ((alLen(p) > 0) && (alAt(p, 0) == 47)) { return 1 }; return 0 }(),
+			alLen(p),
+		)
+		if (!(shit == nil)) {
+			return alCat("Security error: refusing symlinked --out path: ", shit)
+		} else if alTruthy(xarSameFileP(outPath, inPath)) {
+			return alCat("refusing to overwrite input file: ", outPath)
+		} else if alTruthy(func() any {
+			sr := xaTry(
+				func() any {
+					return sysStat(outPath)
+				},
+			)
+			st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
+			return alAnd((!(st == nil)), func() any { return nth(3, st) })
+		}()) {
+			return alCat("--out path is a directory: ", outPath)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Read, parse, and render the input `.aln` file to stdout or `--out`, emitting optional `--stats`,
 // catching render errors cleanly as `alien-render: error:`, and returning CLI exit code 0 or 1.
-// !caps: (!io !fs !try)
+// !caps: (!io !fs !exec !try)
 func xarRunRenderFile(opts map[any]any) int64 {
 	inPath := alGet(opts, "file")
+	outPath := alGet(opts, "out")
 	if (inPath == nil) {
 		return xarErr("missing --file <in.aln> or <in.aln> (use --help for usage)")
 	} else if (!alTruthy(xarRegularFileP(inPath))) {
 		return xarErr(alCat("input file not found: ", inPath))
+	} else if (!(xarValidateOutPath(outPath, inPath) == nil)) {
+		return xarErr(xarValidateOutPath(outPath, inPath))
 	} else {
 		t0 := sysTimeNs()
 		rd := xaTry(
@@ -327,7 +459,7 @@ func xarRunRenderFile(opts map[any]any) int64 {
 				return xarErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
 			} else {
 				lang := alMapGetOr(opts, "lang", "py")
-				outPath := alGet(opts, "out")
+				outPath_2 := alGet(opts, "out")
 				wantAnn := alGet(opts, "annotate")
 				wantStats := alGet(opts, "stats")
 				tr := xaTry(
@@ -347,14 +479,14 @@ func xarRunRenderFile(opts map[any]any) int64 {
 					lines := alAt(res, 4)
 					ms := xarMsSince(t0)
 					stLine := xarFormatStats(lang, df, st, ef, lines, ms)
-					if (!(outPath == nil)) {
+					if (!(outPath_2 == nil)) {
 						wr := xaTry(
 							func() any {
-								return writeFile(outPath, out)
+								return writeFile(outPath_2, out)
 							},
 						)
 						if (!(vecp(wr) && alEq(alAt(wr, 0), alSym("ok")))) {
-							return xarErr(alCat("cannot write output file: ", outPath))
+							return xarErr(alCat("cannot write output file: ", outPath_2))
 						} else {
 							if alTruthy(wantStats) {
 								print(stLine)
@@ -397,7 +529,7 @@ func xaCliMain() any {
 		return xarErr("no arguments given (use --help for usage)")
 	} else if (alEqual(alHead(args), "--st-case") && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
 		sidx := alHead(alTail(args))
-		if (!(alTruthy(xarDigitsOnlyP(sidx, 0, alLen(sidx))))) {
+		if ((alLen(sidx) > 9) || (!(alTruthy(xarDigitsOnlyP(sidx, 0, alLen(sidx)))))) {
 			return xarErr(alCat("invalid --st-case index: ", sidx))
 		} else {
 			idx := alInt(sidx)

@@ -282,7 +282,7 @@ fn xa_be_x64_mv_emit_blks(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live_in_m
         let blk = al_vec_ref(blks, i);
         let ft_p = blk[3];
         let ft_in = if al_truthy(&(ft_p)) {
-            ((al_wrap((i + 1)) < nb) && (!(live_in_m.get(al_wrap((i + 1)))).is_none()))
+            ((al_wrap((i + 1)) < nb) && (!((live_in_m.get(al_wrap((i + 1)))).is_none())))
         } else {
             None
         };
@@ -371,7 +371,7 @@ pub fn xa_be_x64_mv_any_dead_p(blks: Val, i: Val, nb: Val, lbl_to_bid: Val, live
     } else {
         let blk = al_vec_ref(blks, i);
         let ft_in = if al_truthy(&(blk[3])) {
-            ((al_wrap((i + 1)) < nb) && (!(live_in_m.get(al_wrap((i + 1)))).is_none()))
+            ((al_wrap((i + 1)) < nb) && (!((live_in_m.get(al_wrap((i + 1)))).is_none())))
         } else {
             None
         };
@@ -723,7 +723,7 @@ pub fn xa_be_x64_rcs_def_mask(ins: Val, lbl_to_bid: Val) -> Val {
             0
         }
         7 | 8 => {
-            if ((!lbl_to_bid.is_none()) && (!(lbl_to_bid.get(nth(1, ins))).is_none())) {
+            if ((!lbl_to_bid.is_none()) && (!((lbl_to_bid.get(nth(1, ins))).is_none()))) {
                 0
             } else {
                 4039
@@ -4031,7 +4031,7 @@ fn xa_be_x64_crf_all_tail_p(xs: Val, saves: Val) -> Val {
             let tgt = nth(1, head(xs));
             if stringp(tgt) {
                 if (!((tgt.len() >= 3) && al_truthy(&(string_eq_at(tgt, 0, "rt_"))))) {
-                    if (!(xa_be_x64_crf_match_epi(tail(xs), saves)).is_none()) {
+                    if (!((xa_be_x64_crf_match_epi(tail(xs), saves)).is_none())) {
                         xa_be_x64_crf_all_tail_p(tail(xa_be_x64_crf_match_epi(tail(xs), saves)), saves)
                     } else {
                         None
@@ -4502,10 +4502,10 @@ fn xa_be_x64_pp_raw_loop(xs: Val, lt_m: Val, align32_p: Val, single_ret_p: Val, 
                 vec![33, 11, -1]
             };
             xa_be_x64_pp_raw_loop(tail(tail(r1)), lt_m, align32_p, single_ret_p, cons(vec![190, nth(1, rmw), nth(2, rmw), 11, nth(4, rmw), aop], cons(inv, acc)))
-        } else if ((op == 143) && (!(xa_be_x64_pp_try_u16_mask(ins, r1, lt_m, single_ret_p)).is_none())) {
+        } else if ((op == 143) && (!((xa_be_x64_pp_try_u16_mask(ins, r1, lt_m, single_ret_p)).is_none()))) {
             let m = xa_be_x64_pp_try_u16_mask(ins, r1, lt_m, single_ret_p);
             xa_be_x64_pp_raw_loop(tail(m), lt_m, align32_p, single_ret_p, append(head(m), acc))
-        } else if ((op == 34) && (!(xa_be_x64_pp_try_shl_lea(ins, r1, acc, lt_m)).is_none())) {
+        } else if ((op == 34) && (!((xa_be_x64_pp_try_shl_lea(ins, r1, acc, lt_m)).is_none()))) {
             let m = xa_be_x64_pp_try_shl_lea(ins, r1, acc, lt_m);
             xa_be_x64_pp_raw_loop(nth(2, m), lt_m, align32_p, single_ret_p, append(nth(0, m), nth(1, m)))
         } else if (al_truthy(&(align32_p)) &&

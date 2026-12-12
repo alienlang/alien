@@ -1648,7 +1648,7 @@ pub fn xa_air_opt_bw_find(rpo: Val, cx: Val, failed: Val, budget: i64) -> Val {
         let nm = xa_air_blk_name(xa_air_opt_bw_blk(b, cx));
         let try_ = (
             (!failed.contains_key(nm)) &&
-            ((!(al_truthy(&(xa_air_opt_bw_cold_p(b, cx))))) && (!(xa_air_opt_bw_site(b, cx)).is_none()))
+            ((!(al_truthy(&(xa_air_opt_bw_cold_p(b, cx))))) && (!((xa_air_opt_bw_site(b, cx)).is_none())))
         );
         let pl = (if al_truthy(&(try_)) { xa_air_opt_bw_plan(b, cx) } else { None });
         if (!pl.is_none()) {
@@ -2520,10 +2520,10 @@ pub fn xa_air_opt_bw_selftest() -> Val {
         xa_air_opt_licm_st_fails(
             vec![
                 xa_air_opt_licm_st_check(
-                    (!(head(xa_air_verify_mod_opts(tail(pr), true))).is_none()),
+                    (!((head(xa_air_verify_mod_opts(tail(pr), true))).is_none())),
                     "bw-fixture-verify"
                 ),
-                xa_air_opt_licm_st_check((!(head(xa_air_verify_mod_opts(m, true))).is_none()), "bw-out-verify"),
+                xa_air_opt_licm_st_check((!((head(xa_air_verify_mod_opts(m, true))).is_none())), "bw-out-verify"),
                 xa_air_opt_licm_st_check((xa_air_opt_bw_st_hot(tail(pr), "bw_xyz", "l.ult") == 3), "bw-xyz-before"),
                 xa_air_opt_licm_st_check((xa_air_opt_bw_st_hot(m, "bw_xyz", "l.ult") == 2), "bw-xyz-two-hot-checks"),
                 xa_air_opt_licm_st_check((xa_air_opt_bw_st_hot(m, "bw_two", "l.ult") == 2), "bw-two-kept"),

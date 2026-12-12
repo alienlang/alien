@@ -2114,9 +2114,9 @@ func xaBuiltinArityRange(_ name: Any?, _ arity: Any?) -> Any? {
 func xaArityError(_ name: Any?, _ rng: Any?, _ argc: Any?) -> Any? {
     fatalError("Arity mismatch: " + name + " expects " + ({
     if rng.0 == rng.1 {
-        return String(rng.0) + (rng.0 == 1 ? " argument" : " arguments")
+        return String(rng.0) + ((rng.0 == 1 ? " argument" : " arguments"))
     } else if rng.1 < 0 {
-        return "at least " + String(rng.0) + (rng.0 == 1 ? " argument" : " arguments")
+        return "at least " + String(rng.0) + ((rng.0 == 1 ? " argument" : " arguments"))
     } else {
         return String(rng.0) + " to " + String(rng.1) + " arguments"
     }
@@ -2458,7 +2458,7 @@ func xaDeclNameBadP(_ x: Any?) -> Any? {
 /// `(name arity ordered-params effparams)`; `ordered-params` keeps declaration order with effect parameters
 /// marked by their `!` prefix, so arity checks and positional type-argument binding stay uniform.
 func xaParseTypeHdr(_ hdr: Any?, _ errpfx: Any?) -> Any? {
-    if xaDeclNameBadP((pairp(hdr) ? hdr.0 : hdr)) != nil {
+    if (xaDeclNameBadP((pairp(hdr) ? hdr.0 : hdr))) != nil {
         let _sp = xaRecChkDeclName(String((pairp(hdr) ? hdr.0 : hdr)))
         fatalError("Type error: invalid type name " + String((pairp(hdr) ? hdr.0 : hdr)))
     } else if symbolp(hdr) {
@@ -2674,7 +2674,7 @@ func xaParseFnTypeEffList(_ xs: Any?, _ effset: Any?, _ checkScope: Any?, _ mask
                     fatalError("Type error: invalid fn effect specifier " + raw)
                 } else if (checkScope != nil && (effset == nil || (xaSbHasP(low, effset)) == nil)) {
                     fatalError("Capability error: undeclared effect variable " + raw)
-                } else if xaSbHasP(low, seen) != nil {
+                } else if (xaSbHasP(low, seen)) != nil {
                     return xaParseFnTypeEffList(xs.1, effset, checkScope, mask, seen, evs)
                 } else {
                     return xaParseFnTypeEffList(xs.1, effset, checkScope, mask, xaAvlPut(low, true, seen), (low, evs))
@@ -2741,9 +2741,9 @@ func xaLookupTdeclInfo(_ nm: Any?, _ stbl: Any?, _ isstypes: Any?) -> Any? {
         let tm = xaSbGetVal(" ?typmeta:" + nm, stbl)
         if tm != nil {
             return [true, tm.0]
-        } else if xaSbHasP("data:" + nm, stbl) != nil {
+        } else if (xaSbHasP("data:" + nm, stbl)) != nil {
             return [true, 0]
-        } else if xaSbHasP("struct:" + nm, stbl) != nil {
+        } else if (xaSbHasP("struct:" + nm, stbl)) != nil {
             return [true, 0]
         } else {
             return nil
@@ -2814,7 +2814,7 @@ func xaTparamShadowedP(_ low: Any?, _ stbl: Any?, _ isstypes: Any?) -> Any? {
 /// outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
 /// `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
 func xaAllTparamsTypeP(_ low: Any?, _ stbl: Any?, _ isstypes: Any?) -> Any? {
-    return (xaAllTparamsHasP(low, stbl, isstypes) != nil &&
+    return ((xaAllTparamsHasP(low, stbl, isstypes)) != nil &&
         (xaTparamShadowedP(low, stbl, isstypes)) == nil)
 }
 
@@ -2885,12 +2885,12 @@ func xaIsTypeExprLoop(_ stk: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?
             if (Int64(s.count) > 1 && s[0] == 33) {
                 if xaEffTokenName(expr) != nil {
                     return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-                } else if (intarg == nil && xaTypeFbipBaseP(sub(s, 1, Int64(s.count))) != nil) {
+                } else if (intarg == nil && (xaTypeFbipBaseP(sub(s, 1, Int64(s.count)))) != nil) {
                     return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
                 } else {
                     return nil
                 }
-            } else if xaPrimTypeNameInP(s, stbl, isstypes) != nil {
+            } else if (xaPrimTypeNameInP(s, stbl, isstypes)) != nil {
                 if (s == "values" ||
                     s == "struct" ||
                     s == "data" ||
@@ -2909,7 +2909,7 @@ func xaIsTypeExprLoop(_ stk: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?
                 }
             } else if (tpset != nil && (xaSbHasP(s, tpset)) != nil) {
                 return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-            } else if (allow_alltp != nil && xaAllTparamsTypeP(s, stbl, isstypes) != nil) {
+            } else if (allow_alltp != nil && (xaAllTparamsTypeP(s, stbl, isstypes)) != nil) {
                 return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
             } else {
                 let td = xaLookupTdeclInfo(s, stbl, isstypes)
@@ -3061,7 +3061,7 @@ func xaIsTypeExprLoop(_ stk: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?
                     } else {
                         return nil
                     }
-                } else if ((argc == 2 || (argc == 3 && xaFnEffSyntaxP(nth(2, args)) != nil)) &&
+                } else if ((argc == 2 || (argc == 3 && (xaFnEffSyntaxP(nth(2, args))) != nil)) &&
                     xaProperListP(args.0) != nil) {
                     return xaIsTypeExprLoop(
                         xaPushTargsTag(reverse(args.0), true, ((nth(1, args), true), rem)),
@@ -3143,7 +3143,7 @@ func xaNormTypeValidateCore(_ stk: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset
                     let _ub = xaTypeUniqueBase(s)
                     return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
-            } else if xaPrimTypeNameInP(s, stbl, isstypes) != nil {
+            } else if (xaPrimTypeNameInP(s, stbl, isstypes)) != nil {
                 if s == "?" {
                     fatalError("Type error: Type ? expects 1 type argument, got 0")
                 } else if s == "or" {
@@ -3159,19 +3159,19 @@ func xaNormTypeValidateCore(_ stk: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset
                     s == "module" ||
                     s == "import" ||
                     s == "_") {
-                    fatalError((intarg != nil ? "Type error: invalid type argument " : "Type error: invalid type ") + s)
+                    fatalError(((intarg != nil ? "Type error: invalid type argument " : "Type error: invalid type ")) + s)
                 } else if (intarg != nil && (s == "t" || s == "nil")) {
                     fatalError("Type error: invalid type argument " + s)
                 } else {
                     return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if ((tpset != nil && (xaSbHasP(s, tpset)) != nil) ||
-                (allow_alltp != nil && xaAllTparamsTypeP(s, stbl, isstypes) != nil)) {
+                (allow_alltp != nil && (xaAllTparamsTypeP(s, stbl, isstypes)) != nil)) {
                 return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             } else {
                 let td = xaLookupTdeclInfo(s, stbl, isstypes)
                 if (td != nil && nth(1, td) > 0) {
-                    fatalError("Type error: Type " + s + " expects " + String(nth(1, td)) + (nth(1, td) == 1 ? " type argument" : " type arguments") + ", got 0")
+                    fatalError("Type error: Type " + s + " expects " + String(nth(1, td)) + ((nth(1, td) == 1 ? " type argument" : " type arguments")) + ", got 0")
                 } else if (td == nil && intarg != nil && xaNumericTypeNameP(s) != nil) {
                     return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 } else if (td == nil && intarg != nil) {
@@ -3210,9 +3210,9 @@ func xaNormTypeValidateApp(_ expr: Any?, _ intarg: Any?, _ rem: Any?, _ stbl: An
             partial,
             pending
         )
-    } else if (intarg != nil && xaStrIn(hs, "__xa_ntu", "__xa_ntb") != nil) {
+    } else if (intarg != nil && (xaStrIn(hs, "__xa_ntu", "__xa_ntb")) != nil) {
         fatalError((hs == "__xa_ntb" ? xaBorPosMsg() : "Type error: uniqueness annotation ! is only allowed at top level"))
-    } else if xaStrIn(hs, "__xa_ntu", "__xa_ntb") != nil {
+    } else if (xaStrIn(hs, "__xa_ntu", "__xa_ntb")) != nil {
         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
     } else if xaBorTypeP(expr) != nil {
         let _bb = (intarg != nil ? fatalError(xaBorPosMsg()) : xaBorBase(expr))
@@ -3268,7 +3268,7 @@ func xaNormTypeValidateApp(_ expr: Any?, _ intarg: Any?, _ rem: Any?, _ stbl: An
     } else if (td != nil && nth(1, td) > 0) {
         let want = nth(1, td)
         if !(want == got) {
-            fatalError("Type error: Type " + hs + " expects " + String(want) + (want == 1 ? " type argument, got " : " type arguments, got ") + String(got))
+            fatalError("Type error: Type " + hs + " expects " + String(want) + ((want == 1 ? " type argument, got " : " type arguments, got ")) + String(got))
         } else {
             return xaNormTypeValidateCore(
                 xaPushTargsTag(reverse(args), true, rem),
@@ -3384,7 +3384,7 @@ func xaNormTypeValidateApp(_ expr: Any?, _ intarg: Any?, _ rem: Any?, _ stbl: An
         let aar = xaMacAssocArity(hs, stbl, isstypes)
         if aar != nil {
             if !(aar == got) {
-                fatalError("Type error: associated type " + hs + " expects " + String(aar) + (aar == 1 ? " type argument, got " : " type arguments, got ") + String(got))
+                fatalError("Type error: associated type " + hs + " expects " + String(aar) + ((aar == 1 ? " type argument, got " : " type arguments, got ")) + String(got))
             } else {
                 return xaNormTypeValidateCore(
                     xaPushTargsTag(reverse(args), true, rem),
@@ -3414,7 +3414,7 @@ func xaNormTypeValidateApp(_ expr: Any?, _ intarg: Any?, _ rem: Any?, _ stbl: An
     } else {
         let want = nth(1, td)
         if !(want == got) {
-            fatalError("Type error: Type " + hs + " expects " + String(want) + (want == 1 ? " type argument, got " : " type arguments, got ") + String(got))
+            fatalError("Type error: Type " + hs + " expects " + String(want) + ((want == 1 ? " type argument, got " : " type arguments, got ")) + String(got))
         } else {
             return xaNormTypeValidateCore(
                 xaPushTargsTag(reverse(args), true, rem),
@@ -3440,8 +3440,8 @@ func xaNormTypeValidateRec(_ expr: Any?, _ intarg: Any?, _ rem: Any?, _ stbl: An
         fatalError("Type error: uniqueness annotation ! is only allowed at top level")
     } else if (rv != nil &&
         stbl != nil &&
-        (tpset != nil && xaSbHasP(rv, tpset) != nil) == nil &&
-        (allow_alltp != nil && xaAllTparamsHasP(rv, stbl, isstypes) != nil) == nil) {
+        (tpset != nil && (xaSbHasP(rv, tpset)) != nil) == nil &&
+        (allow_alltp != nil && (xaAllTparamsHasP(rv, stbl, isstypes)) != nil) == nil) {
         fatalError("Type error: row variable " + rv + " is not declared in the header")
     } else {
         return xaNormTypeValidateCore(
@@ -3518,7 +3518,7 @@ func xaNormOrAdd(_ c: Any?, _ acc: Any?) -> Any? {
         return xaNormOrAdd(c.1, (acc.0, true))
     } else if (stringp(c) && xaTypIsOptP(c) != nil) {
         return xaNormOrAdd(xaTypOptInner(c), (acc.0, true))
-    } else if xaNormDescMemberP(c, acc.0) != nil {
+    } else if (xaNormDescMemberP(c, acc.0)) != nil {
         return acc
     } else {
         return ((c, acc.0), acc.1)
@@ -3593,7 +3593,8 @@ func xaNormOwnTparamP(_ typ: Any?, _ tpset: Any?) -> Any? {
 
 /// Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 func xaNormTypeIn(_ typ: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?, _ allow_alltp: Any?) -> Any? {
-    let resolved = (stbl == nil || xaNormTypeValidateLoop([(typ, nil)], stbl, isstypes, tpset, allow_alltp) != nil)
+    let resolved = (stbl == nil ||
+        (xaNormTypeValidateLoop([(typ, nil)], stbl, isstypes, tpset, allow_alltp)) != nil)
     if (resolved == nil || typ == nil) {
         return 0
     } else if (typ == 0 || typ == 1) {
@@ -3629,10 +3630,10 @@ func xaNormTypeIn(_ typ: Any?, _ stbl: Any?, _ isstypes: Any?, _ tpset: Any?, _ 
     } else if symbolp(typ) {
         let s = stringDowncase(String(typ))
         if ((tpset != nil && (xaSbHasP(s, tpset)) != nil) ||
-            (allow_alltp != nil && xaAllTparamsTypeP(s, stbl, isstypes) != nil)) {
+            (allow_alltp != nil && (xaAllTparamsTypeP(s, stbl, isstypes)) != nil)) {
             return 0
         } else if (xaNumPrimNameP(s) != nil &&
-            ((xaLookupTdeclInfo(s, stbl, isstypes)) != nil || xaTdeclAnyP(s, stbl) != nil)) {
+            ((xaLookupTdeclInfo(s, stbl, isstypes)) != nil || (xaTdeclAnyP(s, stbl)) != nil)) {
             return "struct:" + s
         } else {
             return xaNormSymType(s)
@@ -3810,9 +3811,9 @@ func xaTypCompatCoreP(_ t1: Any?, _ t2: Any?) -> Any? {
         return true
     } else if t1 == t2 {
         return true
-    } else if xaTypNumWidenOkP(t1, t2) != nil {
+    } else if (xaTypNumWidenOkP(t1, t2)) != nil {
         return true
-    } else if xaSymWidenOkP(t1, t2) != nil {
+    } else if (xaSymWidenOkP(t1, t2)) != nil {
         return true
     } else if (xaTypRecCodeP(t1) != nil || xaTypRecCodeP(t2) != nil) {
         return (xaTypMapLikeP(t1) != nil && xaTypMapLikeP(t2) != nil)
@@ -3842,7 +3843,7 @@ func xaTypCompatP(_ t1: Any?, _ t2: Any?) -> Any? {
     } else if xaNormOrDescP(t1) != nil {
         return xaTypCompatSomeP(t1.1, t2)
     } else if (pairp(t2) && t2.0 == "opt") {
-        return (t1 == "nil" || xaTypCompatP(t1, t2.1) != nil)
+        return (t1 == "nil" || (xaTypCompatP(t1, t2.1)) != nil)
     } else if (pairp(t1) && t1.0 == "opt") {
         return xaTypCompatP(t1.1, t2)
     } else if t1 == "nil" {
@@ -3963,7 +3964,7 @@ func xaTypStructGenericP(_ sname: Any?, _ mod: Any?) -> Any? {
 
 /// Reports whether a non-generic struct uses the unboxed raw-f64 struct representation.
 func xaTypStructAllF64P(_ st: Any?, _ mod: Any?) -> Any? {
-    if (stringp(st) == nil || xaTypStructGenericP(st, mod) != nil) {
+    if (stringp(st) == nil || (xaTypStructGenericP(st, mod)) != nil) {
         return nil
     } else {
         let rec = xaTypStructRec(st, mod)
@@ -4001,7 +4002,7 @@ func xaTypAllI64FieldsP(_ ftypes: Any?) -> Any? {
 
 /// Reports whether a non-generic struct uses the unboxed raw-i64 struct representation.
 func xaTypStructAllI64P(_ st: Any?, _ mod: Any?) -> Any? {
-    if (stringp(st) == nil || xaTypStructGenericP(st, mod) != nil) {
+    if (stringp(st) == nil || (xaTypStructGenericP(st, mod)) != nil) {
         return nil
     } else {
         let rec = xaTypStructRec(st, mod)
@@ -4024,7 +4025,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             return 0
         }
     } else if argc == 1 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "fx-",
             "string-length",
@@ -4052,14 +4053,14 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "i64-popcnt",
             "i64-ctz",
             "i64-clz"
-        ) != nil {
+        )) != nil {
             return 1
         } else {
             return 0
         }
     } else if argc == 2 {
         if (xaWordPure2P(hname) != nil ||
-            xaStrIn(
+            (xaStrIn(
                 hname,
                 "fx-",
                 "fx+",
@@ -4093,13 +4094,13 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
                 "ext-bytes-u8-at",
                 "ext-bytes-u16-at",
                 "ext-bytes-u32-at"
-            ) != nil) {
+            )) != nil) {
             return 1
         } else {
             return 0
         }
     } else if argc == 3 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "string-find",
             "bytes-find-byte",
@@ -4118,13 +4119,13 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-memset",
             "ffi-write-f64-vec",
             "ffi-write-i64-vec"
-        ) != nil {
+        )) != nil {
             return 1
         } else {
             return 0
         }
     } else if argc == 4 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "bytes-find-byte-in",
             "sys-fd-write-bytes",
@@ -4138,13 +4139,13 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-write-i64-dec",
             "ext-bytes-crc32c",
             "ext-bytes-cmp-str-range"
-        ) != nil {
+        )) != nil {
             return 1
         } else {
             return 0
         }
     } else if (argc == 5 &&
-        xaStrIn(
+        (xaStrIn(
             hname,
             "ffi-copy-at",
             "ffi-parse-i64-to",
@@ -4154,7 +4155,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-read-zigzag-array",
             "ffi-write-zigzag-from",
             "ffi-write-zigzag-array"
-        ) != nil) {
+        )) != nil) {
         return 1
     } else if (argc == 6 && hname == "ffi-scan-copy-json-str") {
         return 1
@@ -4165,12 +4166,12 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
-    if (argc == 3 && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != nil) {
+    if (argc == 3 && (xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at")) != nil) {
         return "bool"
-    } else if (argc == 5 && xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab") != nil) {
+    } else if (argc == 5 && (xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab")) != nil) {
         return "bool"
     } else if argc == 1 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "null",
             "not",
@@ -4199,13 +4200,13 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-ptr-null?",
             "shm-ring-close",
             "secret-slot-live-p"
-        ) != nil {
+        )) != nil {
             return "bool"
         } else {
             return 0
         }
     } else if argc == 2 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "eq",
             "equal",
@@ -4227,7 +4228,7 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
             "<=",
             ">=",
             "="
-        ) != nil {
+        )) != nil {
             return "bool"
         } else {
             return 0
@@ -4241,10 +4242,10 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
 
 /// Builtin gradual-type return table partition for string (`"str"`) primitives by arity.
 func xaTypBuiltinRetStr(_ hname: Any?, _ argc: Any?) -> Any? {
-    if xaStrIn(hname, "string-append", "cat") != nil {
+    if (xaStrIn(hname, "string-append", "cat")) != nil {
         return "str"
     } else if argc == 1 {
-        if xaStrIn(
+        if (xaStrIn(
             hname,
             "string-downcase",
             "number-to-string",
@@ -4256,19 +4257,19 @@ func xaTypBuiltinRetStr(_ hname: Any?, _ argc: Any?) -> Any? {
             "str",
             "mmap-file",
             "strbuf-to-str"
-        ) != nil {
+        )) != nil {
             return "str"
         } else {
             return 0
         }
     } else if argc == 2 {
-        if xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str") != nil {
+        if (xaStrIn(hname, "hmac-sha256", "string-ref", "ffi-read-str")) != nil {
             return "str"
         } else {
             return 0
         }
     } else if argc == 3 {
-        if xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str") != nil {
+        if (xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str")) != nil {
             return "str"
         } else {
             return 0
@@ -4291,17 +4292,18 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
             let sr = xaTypBuiltinRetStr(hname, argc)
             if !(sr == 0) {
                 return sr
-            } else if (argc == 2 && xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at") != nil) {
+            } else if (argc == 2 &&
+                (xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at")) != nil) {
                 return "int"
-            } else if ((argc == 1 && xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap") != nil) ||
+            } else if ((argc == 1 && (xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap")) != nil) ||
                 (argc == 3 && hname == "ext-bytes-slice")) {
                 return "ext-bytes"
-            } else if ((argc == 1 && xaStrIn(hname, "strbuf-new", "strbuf-clear!") != nil) ||
-                xaStrbufUpdateP(hname, argc) != nil) {
+            } else if ((argc == 1 && (xaStrIn(hname, "strbuf-new", "strbuf-clear!")) != nil) ||
+                (xaStrbufUpdateP(hname, argc)) != nil) {
                 return "strbuf"
-            } else if ((argc == 1 && xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum") != nil) ||
+            } else if ((argc == 1 && (xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum")) != nil) ||
                 (argc == 2 &&
-                    xaStrIn(
+                    (xaStrIn(
                         hname,
                         "f64+",
                         "f64-",
@@ -4313,17 +4315,17 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                         "f32-vec-dot",
                         "ffi-read-f64",
                         "ffi-read-f32"
-                    ) != nil) ||
-                (argc == 3 && xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel") != nil) ||
+                    )) != nil) ||
+                (argc == 3 && (xaStrIn(hname, "ffi-f64-dot-ptr", "f64-vec-dot-sel")) != nil) ||
                 (argc == 4 &&
-                    xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != nil) ||
+                    (xaStrIn(hname, "f64-vec-mask-dot", "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at")) != nil) ||
                 (argc == 5 && hname == "f32-vec-dot-at")) {
                 return "f64"
             } else if ((argc == 1 && hname == "f64-vec-from-list") ||
-                (argc == 2 && xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale") != nil) ||
+                (argc == 2 && (xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale")) != nil) ||
                 (argc == 2 && hname == "ffi-read-f64-vec") ||
                 (argc == 3 &&
-                    xaStrIn(
+                    (xaStrIn(
                         hname,
                         "f64-vec-axpy",
                         "f64-vec-set",
@@ -4331,89 +4333,93 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                         "ffi-read-f64-vec-into!",
                         "fd-mmap-read-f64-vec",
                         "bytes-to-f64-vec"
-                    ) != nil) ||
+                    )) != nil) ||
                 (argc == 5 && hname == "f64-vec-scatter-add") ||
                 (argc == 8 && hname == "f32-vec-dot-batch") ||
                 (argc == 9 && hname == "ext-bytes-f32-dot-batch") ||
-                (argc == 7 && xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge") != nil) ||
-                (argc == 10 && xaStrIn(hname, "f32-beam-step", "f32-beam-search") != nil) ||
-                (argc == 6 && xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows") != nil) ||
-                (argc == 4 && xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search") != nil) ||
+                (argc == 7 && (xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge")) != nil) ||
+                (argc == 10 && (xaStrIn(hname, "f32-beam-step", "f32-beam-search")) != nil) ||
+                (argc == 6 && (xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows")) != nil) ||
+                (argc == 4 && (xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search")) != nil) ||
                 (argc == 2 && hname == "f64-beam-pop") ||
                 (argc == 3 && hname == "f64-beam-sort")) {
                 return "f64-vec"
             } else if ((argc == 1 && hname == "f32-vec-from-list") ||
-                (argc == 2 && xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale") != nil) ||
-                (argc == 3 && xaStrIn(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec") != nil)) {
+                (argc == 2 && (xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale")) != nil) ||
+                (argc == 3 &&
+                    (xaStrIn(hname, "f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec")) != nil)) {
                 return "f32-vec"
             } else if ((argc == 2 && hname == "i64-vec-make") ||
                 (argc == 1 && hname == "i64-vec-from-list") ||
                 (argc == 2 && hname == "ffi-read-i64-vec") ||
-                (argc == 3 && xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec") != nil) ||
+                (argc == 3 &&
+                    (xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")) != nil) ||
                 (argc == 4 &&
-                    xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != nil) ||
+                    (xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")) != nil) ||
                 (argc == 7 && hname == "i64-vec-jpeg-fdct8x8")) {
                 return "i64-vec"
             } else if ((argc == 1 && hname == "i32-vec-from-list") ||
-                (argc == 2 && xaStrIn(hname, "i32-vec-make", "i32-vec-add") != nil) ||
-                (argc == 3 && xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec") != nil) ||
+                (argc == 2 && (xaStrIn(hname, "i32-vec-make", "i32-vec-add")) != nil) ||
+                (argc == 3 &&
+                    (xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")) != nil) ||
                 (argc == 4 && hname == "i32-vec-filter-sel") ||
                 (argc == 5 &&
-                    xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8") != nil) ||
+                    (xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8")) != nil) ||
                 (argc == 6 && hname == "i32-vec-vp8l-xform") ||
-                (argc == 7 && xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block") != nil) ||
+                (argc == 7 && (xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block")) != nil) ||
                 (argc == 8 && hname == "u8-vec-resample-h") ||
                 (argc == 10 && hname == "f32-vec-rng-select")) {
                 return "i32-vec"
             } else if ((argc == 1 && hname == "u8-vec-from-list") ||
-                (argc == 2 && xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes") != nil) ||
+                (argc == 2 && (xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")) != nil) ||
                 (argc == 3 &&
-                    xaStrIn(
+                    (xaStrIn(
                         hname,
                         "u8-vec-set",
                         "u8-vec-set-u16",
                         "u8-vec-set-u32",
                         "u8-vec-set-u56",
                         "fd-mmap-read-u8"
-                    ) != nil) ||
+                    )) != nil) ||
                 (argc == 4 && hname == "u8-vec-fill") ||
-                (argc == 5 && xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != nil) ||
+                (argc == 5 &&
+                    (xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")) != nil) ||
                 (argc == 6 &&
-                    xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf") != nil) ||
-                (argc == 7 && xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave") != nil) ||
+                    (xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf")) != nil) ||
+                (argc == 7 && (xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave")) != nil) ||
                 (argc == 8 &&
-                    xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != nil) ||
+                    (xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")) != nil) ||
                 (argc == 9 && hname == "u8-vec-png-unfilter-row")) {
                 return "u8-vec"
             } else if (argc == 2 && hname == "ffi-read-cstr") {
                 return "opt:str"
-            } else if (argc == 1 && xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym") != nil) {
+            } else if (argc == 1 && (xaStrIn(hname, "string-to-symbol", "slice-to-symbol", "sym")) != nil) {
                 return "sym"
             } else if (argc == 3 && hname == "slice") {
                 return "slice"
             } else if ((argc == 0 && hname == "make-map") ||
                 (argc == 1 && hname == "map-from-pairs") ||
-                (argc == 2 && xaStrIn(hname, "map-del", "del", "map-merge") != nil) ||
+                (argc == 2 && (xaStrIn(hname, "map-del", "del", "map-merge")) != nil) ||
                 (argc == 3 && hname == "map-put")) {
                 return "map"
             } else if ((argc == 0 && hname == "pvec-empty") ||
                 (argc == 2 && hname == "pvec-push") ||
                 (argc == 3 && hname == "pvec-set")) {
                 return "pvec"
-            } else if (xaStrIn(
+            } else if ((xaStrIn(
                     hname,
                     "vec",
                     "__xa_par_vec",
                     "xa-jit-sandbox",
                     "xa-jit-sandbox-stats",
                     "xa-jit-sandbox-isolated"
-                ) != nil ||
+                )) != nil ||
                 (argc == 1 && hname == "try-parse-lisp") ||
                 (argc == 2 && hname == "pmap-vec") ||
                 (argc == 1 && hname == "__xa_par_run") ||
                 (argc == 3 && hname == "vec-set")) {
                 return "vec"
-            } else if ((argc == 0 && hname == "self") || (argc == 2 && xaStrIn(hname, "spawn", "make-pid") != nil)) {
+            } else if ((argc == 0 && hname == "self") || (argc == 2 && (xaStrIn(hname, "spawn", "make-pid")) != nil)) {
                 return "pid"
             } else {
                 return xaWordRetType(hname, argc)

@@ -795,7 +795,7 @@ pub fn xal_t18_rinfo_refined_p(ri: Val) -> bool {
 fn xal_t18_fields_refined_p(fs: Val) -> bool {
     if fs.is_none() {
         None
-    } else if (!(al_at(head(fs), 5)).is_none()) {
+    } else if (!((al_at(head(fs), 5)).is_none())) {
         true
     } else {
         xal_t18_fields_refined_p(tail(fs))
@@ -1080,7 +1080,7 @@ fn xal_t18_find_plain_alias(nm: Val, forms: Val) -> Val {
 
 /// True when `hs` is a built-in container or compound type head where an unmodelled nested refinement must fail closed.
 pub fn xal_t18_compound_ctr_head_p(hs: String) -> bool {
-    (!(member(hs, vec!["list", "vec", "vector", "pvec", "map", "pair", "tuple", "or", "pid", "future"])).is_none())
+    (!((member(hs, vec!["list", "vec", "vector", "pvec", "map", "pair", "tuple", "or", "pid", "future"])).is_none()))
 }
 
 /// Resolves a refined-element container type `(list R)` / `(vec R)` / `(pvec R)` / `(map K R)` into

@@ -219,7 +219,7 @@ fun xaAirCheckDupParamsLoop(ps: Any?, seen: Any?): Any? {
         return xaAirOk(true)
     } else {
         val nm = nth(0L, ps.first)
-        if (xaSbHasP(nm, seen) != null) {
+        if ((xaSbHasP(nm, seen)) != null) {
             return xaAirErr("air-parse: duplicate SSA value " + nm)
         } else {
             return xaAirCheckDupParamsLoop(ps.second, xaSbPut(nm, true, seen))
@@ -653,7 +653,7 @@ fun xaAirParseClausesLoop(xs: Any?, facts: Any?, src: Any?, attrs: Any?): Any? {
                         (!stringp(o) || !(xaAirOrdValidP(o) != null)) -> {
                             return xaAirErr("air-parse: invalid (ord ...) clause")
                         }
-                        xaAirAttrHasKeyP(attrs, "ord") != null -> {
+                        (xaAirAttrHasKeyP(attrs, "ord")) != null -> {
                             return xaAirErr("air-parse: duplicate (ord ...) clause")
                         }
                         else -> {
@@ -667,7 +667,7 @@ fun xaAirParseClausesLoop(xs: Any?, facts: Any?, src: Any?, attrs: Any?): Any? {
                         (rv != null && !(rv == true)) -> {
                             return xaAirErr("air-parse: (reuse ...) expects boolean or no args")
                         }
-                        xaAirAttrHasKeyP(attrs, "reuse") != null -> {
+                        (xaAirAttrHasKeyP(attrs, "reuse")) != null -> {
                             return xaAirErr("air-parse: duplicate (reuse ...) clause")
                         }
                         else -> {
@@ -686,7 +686,7 @@ fun xaAirParseClausesLoop(xs: Any?, facts: Any?, src: Any?, attrs: Any?): Any? {
                         (!stringp(cp) || xaAirCapBit(cp) == 0L) -> {
                             return xaAirErr("air-parse: invalid (cap ...) clause " + (if (stringp(cp)) cp else ""))
                         }
-                        xaAirAttrHasKeyP(attrs, "cap") != null -> {
+                        (xaAirAttrHasKeyP(attrs, "cap")) != null -> {
                             return xaAirErr("air-parse: duplicate (cap ...) clause")
                         }
                         else -> {
@@ -695,7 +695,7 @@ fun xaAirParseClausesLoop(xs: Any?, facts: Any?, src: Any?, attrs: Any?): Any? {
                     }
                 }
                 (hd == "eff" && n >= 2L) -> {
-                    if (xaAirAttrHasKeyP(attrs, "eff") != null) {
+                    if ((xaAirAttrHasKeyP(attrs, "eff")) != null) {
                         return xaAirErr("air-parse: duplicate (eff ...) clause")
                     } else {
                         val er = xaAirParseEffsLoop(cl.second, 0L)
@@ -1525,7 +1525,7 @@ fun xaAirParseSwitchTerm(rawArgs: Any?): Any? {
             val r1 = rest.first
             if (xaAirGroupedSwArmsP(r1) != null &&
                 xaListLen(rest) >= 2L &&
-                xaAirDefaultClauseP(nth(1L, rest)) != null) {
+                (xaAirDefaultClauseP(nth(1L, rest))) != null) {
                 val ar = xaAirParseSwArmsLoop(r1, null)
                 val dr = xaAirParseBlkRef(nth(1L, nth(1L, rest)))
                 val cr = xaAirParseClausesLoop(rest.second.second, null, null, null)
@@ -1788,7 +1788,7 @@ fun xaAirRegParamsValtbl(params: Any?, blkId: Any?, valtbl: Any?, valordRev: Any
         val pname = nth(0L, p)
         val pty = nth(1L, p)
         val pfacts = nth(2L, p)
-        if (xaSbHasP(pname, valtbl) != null) {
+        if ((xaSbHasP(pname, valtbl)) != null) {
             return xaAirErr("air-parse: duplicate SSA value " + pname)
         } else {
             return xaAirRegParamsValtbl(
@@ -1810,7 +1810,7 @@ fun xaAirRegDstsValtbl(dsts: Any?, op: Any?, facts: Any?, blkId: Any?, idx: Any?
         val d = dsts.first
         val dname = nth(0L, d)
         val dty = nth(1L, d)
-        if (xaSbHasP(dname, valtbl) != null) {
+        if ((xaSbHasP(dname, valtbl)) != null) {
             return xaAirErr("air-parse: duplicate SSA value " + dname)
         } else {
             return xaAirRegDstsValtbl(
@@ -1857,7 +1857,7 @@ fun xaAirParseBlocksLoop(bforms: Any?, blkId: Any?, blkAcc: Any?, valtbl: Any?, 
         } else {
             val blk = br1.second
             val bname = xaAirBlkName(blk)
-            val nblkidx = if (!(xaSbHasP(bname, blkidx) != null)) xaSbPut(bname, blkId, blkidx) else blkidx
+            val nblkidx = if (!((xaSbHasP(bname, blkidx)) != null)) xaSbPut(bname, blkId, blkidx) else blkidx
             val stpr = xaAirRegParamsValtbl(xaAirBlkParams(blk), blkId, valtbl, valordRev, vid)
             if (xaAirErrP(stpr) != null) {
                 return stpr
@@ -1983,7 +1983,7 @@ fun xaAirParseFunc(form: Any?): Any? {
                         return dpr
                     } else {
                         val hasArrow = (pairp(afterP) && xaAirIdentStr(afterP.first) == "->")
-                        val rr = if (hasArrow != null) if (pairp(afterP.second) && xaAirProperListP(nth(1L, afterP)) != null) xaAirParseRetsLoop(nth(1L, afterP), null) else xaAirErr("air-parse: -> must be followed by proper return type list") else xaAirOk(null)
+                        val rr = if (hasArrow != null) if (pairp(afterP.second) && (xaAirProperListP(nth(1L, afterP))) != null) xaAirParseRetsLoop(nth(1L, afterP), null) else xaAirErr("air-parse: -> must be followed by proper return type list") else xaAirOk(null)
                         val body0 = if (hasArrow != null) afterP.second.second else afterP
                         if (xaAirErrP(rr) != null) {
                             return rr
@@ -2074,7 +2074,7 @@ fun xaAirVByteVecOkLoop(v: Any?, i: Any?, n: Any?): Any? {
 
 // Tests whether a value is a vector of valid unsigned bytes (0..255).
 fun xaAirVByteVecOkP(v: Any?): Any? {
-    return (vecp(v) && xaAirVByteVecOkLoop(v, 0L, v.size) != null)
+    return (vecp(v) && (xaAirVByteVecOkLoop(v, 0L, v.size)) != null)
 }
 
 // Validates static (data ...) payload shapes for bytes (string/byte-list/byte-vec) and raw (plus integers).
@@ -2115,7 +2115,7 @@ fun xaAirParseData(form: Any?): Any? {
             !(xaAirDataKindValidP(kind) != null) -> {
                 return xaAirErr("air-parse: invalid data kind " + kind)
             }
-            !(xaAirVDataPayloadOkP(kind, payload) != null) -> {
+            !((xaAirVDataPayloadOkP(kind, payload)) != null) -> {
                 return xaAirErr(xaCat4("air-parse: invalid ", kind, " data payload on ", lbl))
             }
             else -> {
@@ -2824,9 +2824,9 @@ fun xaAirPrintMod(mod: Any?): Any? {
 // `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
 fun xaAirWproofFactErrs(fn: Any?, fname: Any?, acc: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
-    val lP = !(xaAirWproofHOpsP(blocks, 0L) != null)
+    val lP = !((xaAirWproofHOpsP(blocks, 0L)) != null)
     val e0 = xaAirWproofPsErrs(xaAirFnParams(fn), xaAirFnParams(fn), true, lP, fname, acc)
-    val e1 = if (xaAirWproofNtP(xaAirFnAttrs(fn), 4096L) != null) Pair("[AIR verify] " + fname + ": nt: string survives (C-N1)", e0) else e0
+    val e1 = if ((xaAirWproofNtP(xaAirFnAttrs(fn), 4096L)) != null) Pair("[AIR verify] " + fname + ": nt: string survives (C-N1)", e0) else e0
     return xaAirWproofBlkErrs(blocks, 0L, lP, fname, e1)
 }
 
@@ -2836,7 +2836,7 @@ fun xaAirWproofHOpsP(blocks: Any?, b: Any?): Any? {
         b >= blocks.size -> {
             return null
         }
-        xaAirWproofHInstsP(xaAirBlkInsts(blocks[b.toInt()]), 0L) != null -> {
+        (xaAirWproofHInstsP(xaAirBlkInsts(blocks[b.toInt()]), 0L)) != null -> {
             return true
         }
         else -> {
@@ -2851,10 +2851,10 @@ fun xaAirWproofHInstsP(insts: Any?, i: Any?): Any? {
         i >= insts.size -> {
             return null
         }
-        run {
+        (run {
             val o = xaAirInstOp(insts[i.toInt()]).toString()
-            (stringEqAt(o, 0L, "h.") != null && !(o == "h.const") && !(o == "h.refine"))
-        } != null -> {
+            ((stringEqAt(o, 0L, "h.")) != null && !(o == "h.const") && !(o == "h.refine"))
+        }) != null -> {
             return true
         }
         else -> {
@@ -2906,7 +2906,7 @@ fun xaAirWproofFsErrs(fs: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?,
         val h = if (pairp(f)) f.first.toString() else ""
         val e = run {
             when {
-                xaAirWproofNtP(f, 256L) != null -> {
+                (xaAirWproofNtP(f, 256L)) != null -> {
                     "nt: string survives (C-N1)"
                 }
                 h == "cert" -> {
@@ -2921,10 +2921,10 @@ fun xaAirWproofFsErrs(fs: Any?, all: Any?, okPlace: Any?, lP: Any?, fname: Any?,
                 !(okPlace != null) -> {
                     "len-lin / shape claim off an entry or body_0 parameter (C-F1)"
                 }
-                (h == "shape" && !(stringEqAt((nth(1L, f)).toString(), 0L, "__struct_") != null)) -> {
+                (h == "shape" && !((stringEqAt((nth(1L, f)).toString(), 0L, "__struct_")) != null)) -> {
                     "shape names no struct symbol (C-F3)"
                 }
-                (h == "len-lin" && !(xaAirWproofPeersInP(f.second.second, all) != null)) -> {
+                (h == "len-lin" && !((xaAirWproofPeersInP(f.second.second, all)) != null)) -> {
                     "len-lin peer is no parameter of the same list (C-F1)"
                 }
                 else -> {
@@ -2949,7 +2949,7 @@ fun xaAirWproofPeersInP(ts: Any?, ps: Any?): Any? {
         ts == null -> {
             return true
         }
-        (pairp(ts.first) && xaAirWproofParamNamedP(ps, (nth(1L, ts.first)).toString()) != null) -> {
+        (pairp(ts.first) && (xaAirWproofParamNamedP(ps, (nth(1L, ts.first)).toString())) != null) -> {
             return xaAirWproofPeersInP(ts.second, ps)
         }
         else -> {
@@ -2984,11 +2984,11 @@ fun xaAirWproofInstErrs(insts: Any?, i: Any?, fname: Any?, acc: Any?): Any? {
                 xaAirWproofFactsClaimP(xaAirInstFacts(x)) != null -> {
                     "claim or (cert ...) fact on an instruction (C-F1/C-F2)"
                 }
-                (xaAirWproofNtP(xaAirInstFacts(x), 256L) != null ||
-                    xaAirWproofNtP(xaAirInstAttrs(x), 256L) != null ||
+                ((xaAirWproofNtP(xaAirInstFacts(x), 256L)) != null ||
+                    (xaAirWproofNtP(xaAirInstAttrs(x), 256L)) != null ||
                     (xaAirInstOp(x).toString() == "h.const" &&
                         xaAirVOpTag(xaAirInstArgs(x).first) == "imm-type" &&
-                        xaAirWproofNtP(xaAirInstArgs(x), 64L) != null)) -> {
+                        (xaAirWproofNtP(xaAirInstArgs(x), 64L)) != null)) -> {
                     "nt: string survives (C-N1)"
                 }
                 else -> {
@@ -3020,7 +3020,7 @@ fun xaAirWproofNtLoop(stk: Any?, k: Any?): Any? {
             return xaAirWproofNtLoop(Pair(stk.first.first, Pair(stk.first.second, stk.second)), k - 1L)
         }
         ((stringp(stk.first) || (symbolp(stk.first) && stk.first != null)) &&
-            stringEqAt(stk.first.toString(), 0L, "nt:") != null) -> {
+            (stringEqAt(stk.first.toString(), 0L, "nt:")) != null) -> {
             return true
         }
         else -> {
@@ -3034,8 +3034,8 @@ fun xaAirWproofNtLoop(stk: Any?, k: Any?): Any? {
 fun xaAirWproofPeerDrop(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     if (!(vecp(blocks) &&
-        (xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn)) != null ||
-            xaAirWproofPdBlksP(blocks, 0L, xaAirFnValtbl(fn)) != null))) {
+        ((xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn))) != null ||
+            (xaAirWproofPdBlksP(blocks, 0L, xaAirFnValtbl(fn))) != null))) {
         return fn
     } else {
         return xaAirMkFn(
@@ -3068,7 +3068,7 @@ fun xaAirWproofPdPsP(ps: Any?, vt: Any?): Any? {
         ps == null -> {
             return null
         }
-        xaAirWproofPdFsP(xaAirVParamFacts(ps.first), vt) != null -> {
+        (xaAirWproofPdFsP(xaAirVParamFacts(ps.first), vt)) != null -> {
             return true
         }
         else -> {
@@ -3083,7 +3083,7 @@ fun xaAirWproofPdFsP(fs: Any?, vt: Any?): Any? {
         fs == null -> {
             return null
         }
-        xaAirWproofPdFactP(fs.first, vt) != null -> {
+        (xaAirWproofPdFactP(fs.first, vt)) != null -> {
             return true
         }
         else -> {
@@ -3098,7 +3098,7 @@ fun xaAirWproofPdBlksP(blocks: Any?, b: Any?, vt: Any?): Any? {
         b >= blocks.size -> {
             return null
         }
-        xaAirWproofPdPsP(xaAirBlkParams(blocks[b.toInt()]), vt) != null -> {
+        (xaAirWproofPdPsP(xaAirBlkParams(blocks[b.toInt()]), vt)) != null -> {
             return true
         }
         else -> {
@@ -3128,7 +3128,7 @@ fun xaAirWproofPdFs(fs: Any?, vt: Any?, acc: Any?): Any? {
         fs == null -> {
             return reverse(acc)
         }
-        xaAirWproofPdFactP(fs.first, vt) != null -> {
+        (xaAirWproofPdFactP(fs.first, vt)) != null -> {
             return xaAirWproofPdFs(fs.second, vt, acc)
         }
         else -> {
@@ -3148,7 +3148,7 @@ fun xaAirWproofPdBlks(blocks: Any?, b: Any?, vt: Any?, acc: Any?): Any? {
             b + 1L,
             vt,
             Pair(run {
-                if (xaAirWproofPdPsP(xaAirBlkParams(blk), vt) != null) {
+                if ((xaAirWproofPdPsP(xaAirBlkParams(blk), vt)) != null) {
                     xaAirMkBlk(
                         xaAirBlkId(blk),
                         xaAirBlkName(blk),
@@ -3363,7 +3363,14 @@ fun xaAirWproofStSites(blocks: Any?, b: Any?, wits: Any?, acc: Any?): Any? {
     } else {
         val blk = blocks[b.toInt()]
         val term = xaAirBlkTerm(blk)
-        val a1 = if (term != null && xaAirWproofStCallP(xaAirTermOp(term).toString(), xaAirTermArgs(term)) != null) (acc + (xaAirWproofSiteKey(b, -1L) to listOf(xaAirVCalleeName(xaAirTermArgs(term)), wits))) else acc
+        val a1 = run {
+            if (term != null &&
+                (xaAirWproofStCallP(xaAirTermOp(term).toString(), xaAirTermArgs(term))) != null) {
+                (acc + (xaAirWproofSiteKey(b, -1L) to listOf(xaAirVCalleeName(xaAirTermArgs(term)), wits)))
+            } else {
+                acc
+            }
+        }
         return xaAirWproofStSites(
             blocks,
             b + 1L,
@@ -3384,7 +3391,7 @@ fun xaAirWproofStIsites(insts: Any?, i: Any?, b: Any?, wits: Any?, acc: Any?): A
             i + 1L,
             b,
             wits,
-            if (xaAirWproofStCallP(xaAirInstOp(x).toString(), xaAirInstArgs(x)) != null) (acc + (xaAirWproofSiteKey(b, i) to listOf(xaAirVCalleeName(xaAirInstArgs(x)), wits))) else acc
+            if ((xaAirWproofStCallP(xaAirInstOp(x).toString(), xaAirInstArgs(x))) != null) (acc + (xaAirWproofSiteKey(b, i) to listOf(xaAirVCalleeName(xaAirInstArgs(x)), wits))) else acc
         )
     }
 }
@@ -3666,7 +3673,7 @@ fun xaAirWproofIpaStP(): Any? {
     val plFs = if (pairp(plFns)) xaAirVParamFacts(xaAirFnParams(plFns.first).first) else null
     val svOk = (pairp(svFns) &&
         pairp(cddr(svFns)) &&
-        !(xaAirVHasAttrP(xaAirFnAttrs(nth(2L, svFns)), "sv-nomv") != null))
+        !((xaAirVHasAttrP(xaAirFnAttrs(nth(2L, svFns)), "sv-nomv")) != null))
     val kdTup = if (pairp(kdSr)) kdSr.second["f"] else null
     val kdOk = (pairp(kdTup) && pairp(kdTup.first) && kdTup.first.first <= -40L)
     return (pairp(lrR) &&

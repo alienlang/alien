@@ -175,7 +175,7 @@ pub fn xan_type_has_tparam_p(ty: Val, tps: Val) -> Val {
     if tps.is_none() {
         None
     } else if symbolp(ty) {
-        (!(member(ty, tps)).is_none())
+        (!((member(ty, tps)).is_none()))
     } else if (pairp(ty) && al_truthy(&(xan_proper_list_p(ty))) && symbolp(head(ty))) {
         let hd = head(ty);
         let s = string_downcase(head(ty).to_string());
@@ -1112,7 +1112,7 @@ pub fn xan_vc_lambda_param_guards(pspecs: Val, acc: Val) -> Val {
     if pspecs.is_none() {
         reverse(acc)
     } else {
-        xan_vc_lambda_param_guards(tail(pspecs), cons((!(al_at(head(pspecs), 1)).is_none()), acc))
+        xan_vc_lambda_param_guards(tail(pspecs), cons((!((al_at(head(pspecs), 1)).is_none())), acc))
     }
 }
 
@@ -1775,7 +1775,7 @@ pub fn xan_vc_eval_app_b(hd: Val, args: Val, alen: Val, expr: Val, env: Val, st:
             xan_vc_eval_fn_call(hd, ar, genv, exp_k, None)
         )
     } else if ((alen == 1) &&
-        (!(xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv))).is_none())) {
+        (!((xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv))).is_none()))) {
         xan_t21a_eval_nom_pred(
             xan_t21a_nom_pred_target(hd, xan_ge_smap(genv), xan_ge_dmap(genv)),
             hd,
@@ -2176,7 +2176,7 @@ pub fn xan_field_type_guarded_p(ty0: Val, tps: Val) -> Val {
     let ty = xan_t12_fty_base(ty0);
     if symbolp(ty) {
         let s = string_downcase(ty.to_string());
-        (!((!(member(ty, tps)).is_none()) ||
+        (!((!((member(ty, tps)).is_none())) ||
             (s == "any") ||
             (s == "val") ||
             (s == "t") ||
@@ -3145,7 +3145,7 @@ pub fn xan_vc_verify_defun_on_req_sts(d: Val, sig: Val, req_ests: Val, g0: Val, 
     if req_ests.is_none() {
         cons(
             true,
-            vec![((!(al_at(sig, 3)).is_none()) || ((!ens.is_none()) || (!decs.is_none()))), vc_acc, cert_acc]
+            vec![((!((al_at(sig, 3)).is_none())) || ((!ens.is_none()) || (!decs.is_none()))), vc_acc, cert_acc]
         )
     } else {
         let nm = al_at(d, 0);
@@ -3750,7 +3750,7 @@ pub fn xan_untyped_safety_ops(hd: Val, args: Val, alen: Val, expr: Val, bvars: V
         al_eq(hd, sym("u8-vec-from-list")) ||
         al_eq(hd, sym("f32-vec-from-list")) ||
         al_eq(hd, sym("f64-vec-from-list"))) {
-        if (!(xan_untyped_const_vec_info(expr, env)).is_none()) {
+        if (!((xan_untyped_const_vec_info(expr, env)).is_none())) {
             xan_untyped_safety_list(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
         } else {
             xan_us_fail(ctx, concat("unprovable literal list/domain in ", hd.to_string()))

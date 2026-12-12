@@ -434,7 +434,7 @@ fun xaeRecvMatchAdtP(pcls: Any?, smap: Any?): Any? {
         return null
     } else {
         val pat = pcls.first[0]
-        if (xaeIsAdtMatchP(listOf(listOf(pat)), smap) != null) {
+        if ((xaeIsAdtMatchP(listOf(listOf(pat)), smap)) != null) {
             return true
         } else {
             return xaeRecvMatchAdtP(pcls.second, smap)
@@ -503,7 +503,7 @@ fun xaeRecvMatchFirstArmD(pcls: Any?, msg: Any?, menv: Any?, lenv: Any?, genv: A
             }
             else -> {
                 val (alenv, ng0) = xaeT18FinishArmD(res.second, lenv, genv, d)
-                val mg = if (xaeGenvHotRedef(ng0) == 0L && xaeLenvHasHotBiP(alenv, lenv) != null) (ng0 + (16L to 1L)) else ng0
+                val mg = if (xaeGenvHotRedef(ng0) == 0L && (xaeLenvHasHotBiP(alenv, lenv)) != null) (ng0 + (16L to 1L)) else ng0
                 if (!(hasg != null)) {
                     return listOf(Pair(alenv, body), mg, skRev, q, null, q0ok)
                 } else {
@@ -1385,7 +1385,7 @@ private fun xaeEvalMatchD(args: Any?, lenv: Any?, genv: Any?, d: Long): Any? {
         val (scrut, ng1) = xaeEvalNtD(args.first, lenv, genv, d)
         val cls = args.second
         val smap = xaeGenvStructs(ng1)
-        val mode = if (xaeT18TypedMatchP(cls, smap) != null) "typed" else xaeIsAdtMatchP(cls, smap)
+        val mode = if ((xaeT18TypedMatchP(cls, smap)) != null) "typed" else xaeIsAdtMatchP(cls, smap)
         xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv))
         return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d)
     }
@@ -1599,7 +1599,7 @@ private fun xaeEvalSpecialCodeD(code: Long, hd: Any?, args: Any?, lenv: Any?, ge
         }
         56L -> {
             when {
-                (xaeLenvFind(hd, lenv) != null || genv[0].containsKey(hd)) -> {
+                ((xaeLenvFind(hd, lenv)) != null || genv[0].containsKey(hd)) -> {
                     return xaeEvalCallSlow(hd, args, lenv, genv, d)
                 }
                 (pairp(args) && pairp(args.second)) -> {
@@ -1753,7 +1753,7 @@ fun xaeEvalCondClausesD(cls: Any?, lenv: Any?, genv: Any?, d: Long): Any? {
             } else {
                 val tst = cl.first
                 val body = cl.second
-                if (symbolp(tst) && xaeCondDefaultP(tst, lenv, genv) != null) {
+                if (symbolp(tst) && (xaeCondDefaultP(tst, lenv, genv)) != null) {
                     if (body == null) {
                         return Pair(true, genv)
                     } else {
@@ -2183,7 +2183,7 @@ private fun xaeEvalTopDecl(hd: Any?, args: Any?, genv: Any?): Any? {
 // function of that name is called and an unbound head raises the compiler's own diagnostic.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 private fun xaeEvalNontopDeclD(hd: Any?, args: Any?, lenv: Any?, genv: Any?, d: Long): Any? {
-    if (xaeLenvFind(hd, lenv) != null || xaeGenvBindings(genv).containsKey(hd)) {
+    if ((xaeLenvFind(hd, lenv)) != null || xaeGenvBindings(genv).containsKey(hd)) {
         return xaeEvalCallSlow(hd, args, lenv, genv, d)
     } else {
         return xaeRaise("Unbound variable: " + hd.toString())

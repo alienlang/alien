@@ -3099,14 +3099,14 @@ func xavT2StepTokX64(ins any, idx int64, rmap any, proSp any, lblToAir any, tmap
 			ta := func() any { if alHas(tmap, sk) { return alGet(tmap, sk) }; return nil }()
 			tag := func() any { if alEqual(op, 92) { return "(i2f " }; return "(f32tof64 " }()
 			return alPut(tmap, dk, func() any { if stringp(ta) { return alCat(tag, ta, ")") }; return alCat("inst:", alStr(idx)) }())
-		} else if (alEqual(op, 79) &&
+		} else if ((alEqual(op, 79) || alEqual(op, 259)) &&
 			(xavListLen(ins) >= 3) &&
 			alTruthy(fixnump(nth(1, ins))) &&
 			alTruthy(fixnump(nth(2, ins)))) {
 			sk := alCat("g:", alStr(nth(2, ins)))
 			dk := alCat("f:", alStr(nth(1, ins)))
 			return alPut(tmap, dk, func() any { if alHas(tmap, sk) { return alGet(tmap, sk) }; return alCat("inst:", alStr(idx)) }())
-		} else if (alEqual(op, 80) &&
+		} else if ((alEqual(op, 80) || alEqual(op, 260)) &&
 			(xavListLen(ins) >= 3) &&
 			alTruthy(fixnump(nth(1, ins))) &&
 			alTruthy(fixnump(nth(2, ins)))) {

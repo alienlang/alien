@@ -121,7 +121,7 @@ fun xafScanRightWhile(s: String, end: Long, lo: Long, pred: (Long) -> Boolean): 
         end <= lo -> {
             return lo
         }
-        pred(s[(end - 1L).toInt()]) != null -> {
+        (pred(s[(end - 1L).toInt()])) != null -> {
             return xafScanRightWhile(s, end - 1L, lo, pred)
         }
         else -> {
@@ -192,7 +192,7 @@ fun xafFileExistsP(path: String): Boolean {
 // !caps: !fs-ro
 fun xafExecutableP(path: String): Boolean {
     val st = sysStat(path)
-    return (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L))
+    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -281,7 +281,7 @@ fun xafFilterFixVars(vars: XafzVarList, seen: XafzStrList, acc: XafzVarList): Xa
     } else {
         val ent = vars.first
         val nm = ent.first
-        if (member(nm, seen) != null) {
+        if ((member(nm, seen)) != null) {
             return xafFilterFixVars(vars.second, seen, acc)
         } else {
             return xafFilterFixVars(vars.second, Pair(nm, seen), if (ent.second != null) Pair(ent, acc) else acc)
@@ -1394,7 +1394,7 @@ private fun xafProcEnvFind(buf: String, pos: Long, n: Long, name: String, nlen: 
         val nul = bytesFindByte(buf, pos, 0L)
         val end = if (nul < 0L) n else nul
         val elen = end - pos
-        if (elen > nlen && buf[(pos + nlen).toInt()] == 61L && stringEqAt(buf, pos, name) != null) {
+        if (elen > nlen && buf[(pos + nlen).toInt()] == 61L && (stringEqAt(buf, pos, name)) != null) {
             return sub(buf, pos + (nlen + 1L), end)
         } else {
             return xafProcEnvFind(buf, end + 1L, n, name, nlen)
@@ -1467,7 +1467,7 @@ private fun xafPrepareLeanPrelude(leanTool: String, td: String): String? {
                 return null
             } else {
                 val st = sysStat(probeLean)
-                if (st == null || nth(3L, st) != null || nth(0L, st) <= 0L) {
+                if (st == null || (nth(3L, st)) != null || nth(0L, st) <= 0L) {
                     return null
                 } else {
                     val rr = xaTry({ readFile(probeLean) })
@@ -1509,7 +1509,7 @@ private fun xafCompileLeanPrelude(leanBin: String, td: String): Boolean {
     val err = xafTrim(nth(2L, res))
     if (rc == 0L && out.length == 0L && err.length == 0L) {
         val st = sysStat(olean)
-        return (st != null && !(nth(3L, st) != null) && nth(0L, st) > 0L)
+        return (st != null && !((nth(3L, st)) != null) && nth(0L, st) > 0L)
     } else {
         return null
     }
@@ -1530,7 +1530,7 @@ private fun xafLeanExtractCase(leanTool: String, td: String, caseId: String, lp:
             return msgEx
         } else {
             val st = sysStat(leanFile)
-            if (st != null && !(nth(3L, st) != null) && nth(0L, st) > 0L) {
+            if (st != null && !((nth(3L, st)) != null) && nth(0L, st) > 0L) {
                 return null
             } else {
                 return caseId + " alien-lean produced no output file: " + leanFile
@@ -1654,7 +1654,7 @@ private fun xafLeanCheckExtracted(leanBin: String, td: String, caseId: String, n
             val useFast = (preludeOk &&
                 preludePrefix != null &&
                 xafLeanPathDirSafeP(td) &&
-                stringEqAt(lsrc, 0L, preludePrefix) != null)
+                (stringEqAt(lsrc, 0L, preludePrefix)) != null)
             val res = run {
                 if (useFast != null) {
                     val fastFile = xafPathJoin(td, caseId + "_fast.lean")
@@ -1743,16 +1743,16 @@ private fun xafIrPassSummaryP(out: String, pos: Long, n: Long, seen: Boolean): B
     } else {
         val end = xafFindNl(out, pos, n)
         when {
-            stringEqAt(out, pos, "IR-VERIFY FAIL") != null -> {
+            (stringEqAt(out, pos, "IR-VERIFY FAIL")) != null -> {
                 return null
             }
-            stringEqAt(out, pos, "IR-VERIFY PASS (") != null -> {
+            (stringEqAt(out, pos, "IR-VERIFY PASS (")) != null -> {
                 val start = pos + 16L
                 val after = xafIrSummaryDigits(out, start, end)
                 return (!seen &&
                     after > start &&
                     (after + 6L) < end &&
-                    stringEqAt(out, after, " ms): ") != null &&
+                    (stringEqAt(out, after, " ms): ")) != null &&
                     xafIrPassSummaryP(out, end + 1L, n, true))
             }
             else -> {
@@ -2119,7 +2119,7 @@ private fun xafVerifyPureCaseEx(cfg: XafzCfg, td: String, caseId: String, mode: 
                             return Triple(eIr, "", irSk)
                         }
                         (cfg["lean-oracle"] != null && (mode == 0L || mode == 1L)) -> {
-                            if (cfg.getOrDefault("defer-lean", null) != null) {
+                            if ((cfg.getOrDefault("defer-lean", null)) != null) {
                                 val eEx = xafLeanExtractCase(cfg["lean"], td, caseId, lp)
                                 if (eEx != null) {
                                     return Triple(eEx, "", irSk)

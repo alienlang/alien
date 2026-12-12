@@ -1057,7 +1057,7 @@ object AcrSession {
         if (i >= n) {
             return true
         } else {
-            return (run {
+            return ((run {
                     val __match = p[i.toInt()]
                     when (__match) {
                         is ProtocolStep.Protocolend -> {
@@ -1082,7 +1082,7 @@ object AcrSession {
                             (validIndex(l, n) && validIndex(r, n))
                         }
                     }
-                } != null &&
+                }) != null &&
                 validNodes(p, i + 1L, n))
         }
     }

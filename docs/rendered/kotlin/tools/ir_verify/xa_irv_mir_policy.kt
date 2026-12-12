@@ -415,7 +415,7 @@ fun xavAmirJtblLoadSite(imap: XaiInstVec, s: Long, cur: Long, dstReg: Long, rem:
                         if (i2.first == 15L &&
                             xavI1(i2) == xavI2(ins) &&
                             stringp(xavI2(i2)) &&
-                            xavAmirUserNsP(xavI2(i2), "xjtbl_") != null) {
+                            (xavAmirUserNsP(xavI2(i2), "xjtbl_")) != null) {
                             return Pair(cur, xavI2(i2))
                         } else {
                             return Pair(-1L, null)
@@ -686,7 +686,7 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
 // (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
 private fun xavAmirRtInternalErrP(lbl: String): Boolean {
     return (lbl.length >= 10L &&
-        stringEqAt(lbl, 0L, "rt_err_") != null &&
+        (stringEqAt(lbl, 0L, "rt_err_")) != null &&
         (lbl == "rt_err_i64_msg" ||
             lbl == "rt_err_arity_clo" ||
             lbl == "rt_err_vsz" ||
@@ -707,25 +707,25 @@ private fun xavAmirRtCallableFastP(lbl: String): Boolean {
         xavAmirRtInternalErrP(lbl) -> {
             return null
         }
-        stringEqAt(lbl, 0L, "rt_b_") != null -> {
-            return (!(stringEqAt(lbl, 5L, "pal_") != null) && !(stringEqAt(lbl, 5L, "lib_") != null))
+        (stringEqAt(lbl, 0L, "rt_b_")) != null -> {
+            return (!((stringEqAt(lbl, 5L, "pal_")) != null) && !((stringEqAt(lbl, 5L, "lib_")) != null))
         }
         xavTrapLabelP(lbl) != null -> {
             return true
         }
-        stringEqAt(lbl, 0L, "rt_err_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_err_")) != null -> {
             return true
         }
-        stringEqAt(lbl, 0L, "rt_prim_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_prim_")) != null -> {
             return true
         }
-        stringEqAt(lbl, 0L, "rt_fbip_") != null -> {
-            return (!(stringEqAt(lbl, 8L, "pal_") != null) && !(stringEqAt(lbl, 8L, "lib_") != null))
+        (stringEqAt(lbl, 0L, "rt_fbip_")) != null -> {
+            return (!((stringEqAt(lbl, 8L, "pal_")) != null) && !((stringEqAt(lbl, 8L, "lib_")) != null))
         }
-        stringEqAt(lbl, 0L, "rt_ffi_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_ffi_")) != null -> {
             return xavAmirRtFfiAllowP(lbl)
         }
-        stringEqAt(lbl, 0L, "rt_acr_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_acr_")) != null -> {
             return xavAmirRtAcrAllowP(lbl)
         }
         else -> {
@@ -743,7 +743,7 @@ fun xavAmirRtCallableP(lbl: Any?): Boolean {
         !stringp(lbl) -> {
             return null
         }
-        !(stringEqAt(lbl, 0L, "rt_") != null) -> {
+        !((stringEqAt(lbl, 0L, "rt_")) != null) -> {
             return true
         }
         xavAmirInternalUnwindP(lbl) != null -> {
@@ -778,70 +778,70 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
                 return stringEqAt(suf, 0L, "demonitor")
             }
             101L -> {
-                return (stringEqAt(suf, 0L, "exit_signal") != null ||
-                    stringEqAt(suf, 0L, "eval") != null ||
-                    stringEqAt(suf, 0L, "exit") != null)
+                return ((stringEqAt(suf, 0L, "exit_signal")) != null ||
+                    (stringEqAt(suf, 0L, "eval")) != null ||
+                    (stringEqAt(suf, 0L, "exit")) != null)
             }
             102L -> {
-                return (stringEqAt(suf, 0L, "fd_") != null ||
-                    stringEqAt(suf, 0L, "ffi_") != null ||
-                    stringEqAt(suf, 0L, "future") != null ||
-                    stringEqAt(suf, 0L, "force") != null)
+                return ((stringEqAt(suf, 0L, "fd_")) != null ||
+                    (stringEqAt(suf, 0L, "ffi_")) != null ||
+                    (stringEqAt(suf, 0L, "future")) != null ||
+                    (stringEqAt(suf, 0L, "force")) != null)
             }
             103L -> {
                 return stringEqAt(suf, 0L, "getenv")
             }
             108L -> {
-                return (stringEqAt(suf, 0L, "link") != null ||
-                    stringEqAt(suf, 0L, "load") != null ||
-                    stringEqAt(suf, 0L, "lib_") != null)
+                return ((stringEqAt(suf, 0L, "link")) != null ||
+                    (stringEqAt(suf, 0L, "load")) != null ||
+                    (stringEqAt(suf, 0L, "lib_")) != null)
             }
             109L -> {
-                return (stringEqAt(suf, 0L, "mmap_") != null ||
-                    stringEqAt(suf, 0L, "monitor") != null ||
-                    stringEqAt(suf, 0L, "monotonic_") != null ||
-                    stringEqAt(suf, 0L, "make_pid") != null)
+                return ((stringEqAt(suf, 0L, "mmap_")) != null ||
+                    (stringEqAt(suf, 0L, "monitor")) != null ||
+                    (stringEqAt(suf, 0L, "monotonic_")) != null ||
+                    (stringEqAt(suf, 0L, "make_pid")) != null)
             }
             110L -> {
                 return stringEqAt(suf, 0L, "node_")
             }
             112L -> {
-                return (stringEqAt(suf, 0L, "proc_") != null ||
-                    stringEqAt(suf, 0L, "print") != null ||
-                    stringEqAt(suf, 0L, "pid_alive") != null ||
-                    stringEqAt(suf, 0L, "par_run") != null ||
-                    stringEqAt(suf, 0L, "pmap") != null ||
-                    stringEqAt(suf, 0L, "pfold") != null ||
-                    stringEqAt(suf, 0L, "pal_") != null)
+                return ((stringEqAt(suf, 0L, "proc_")) != null ||
+                    (stringEqAt(suf, 0L, "print")) != null ||
+                    (stringEqAt(suf, 0L, "pid_alive")) != null ||
+                    (stringEqAt(suf, 0L, "par_run")) != null ||
+                    (stringEqAt(suf, 0L, "pmap")) != null ||
+                    (stringEqAt(suf, 0L, "pfold")) != null ||
+                    (stringEqAt(suf, 0L, "pal_")) != null)
             }
             114L -> {
-                return (stringEqAt(suf, 0L, "read_") != null || stringEqAt(suf, 0L, "recv") != null)
+                return ((stringEqAt(suf, 0L, "read_")) != null || (stringEqAt(suf, 0L, "recv")) != null)
             }
             115L -> {
-                return (stringEqAt(suf, 0L, "sys_") != null ||
-                    stringEqAt(suf, 0L, "shm_") != null ||
-                    stringEqAt(suf, 0L, "spawn") != null ||
-                    stringEqAt(suf, 0L, "send") != null ||
-                    stringEqAt(suf, 0L, "self") != null ||
-                    stringEqAt(suf, 0L, "sleep") != null ||
-                    stringEqAt(suf, 0L, "secret_slot_random") != null)
+                return ((stringEqAt(suf, 0L, "sys_")) != null ||
+                    (stringEqAt(suf, 0L, "shm_")) != null ||
+                    (stringEqAt(suf, 0L, "spawn")) != null ||
+                    (stringEqAt(suf, 0L, "send")) != null ||
+                    (stringEqAt(suf, 0L, "self")) != null ||
+                    (stringEqAt(suf, 0L, "sleep")) != null ||
+                    (stringEqAt(suf, 0L, "secret_slot_random")) != null)
             }
             116L -> {
-                return (stringEqAt(suf, 0L, "tcp_") != null ||
-                    stringEqAt(suf, 0L, "tcp6_") != null ||
-                    stringEqAt(suf, 0L, "trap_exit") != null)
+                return ((stringEqAt(suf, 0L, "tcp_")) != null ||
+                    (stringEqAt(suf, 0L, "tcp6_")) != null ||
+                    (stringEqAt(suf, 0L, "trap_exit")) != null)
             }
             117L -> {
-                return (stringEqAt(suf, 0L, "udp_") != null ||
-                    stringEqAt(suf, 0L, "unix_") != null ||
-                    stringEqAt(suf, 0L, "uring_") != null ||
-                    stringEqAt(suf, 0L, "unlink") != null)
+                return ((stringEqAt(suf, 0L, "udp_")) != null ||
+                    (stringEqAt(suf, 0L, "unix_")) != null ||
+                    (stringEqAt(suf, 0L, "uring_")) != null ||
+                    (stringEqAt(suf, 0L, "unlink")) != null)
             }
             119L -> {
-                return (stringEqAt(suf, 0L, "write_") != null || stringEqAt(suf, 0L, "wall_") != null)
+                return ((stringEqAt(suf, 0L, "write_")) != null || (stringEqAt(suf, 0L, "wall_")) != null)
             }
             120L -> {
-                return (stringEqAt(suf, 0L, "xa_jit_") != null || stringEqAt(suf, 0L, "xa_try") != null)
+                return ((stringEqAt(suf, 0L, "xa_jit_")) != null || (stringEqAt(suf, 0L, "xa_try")) != null)
             }
             else -> {
                 return null
@@ -853,16 +853,16 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
 // Tier B fast path for an `rt_*` string already cleared by Tier A (`xav-amir-rt-callable-fast-p`).
 private fun xavAmirRtStrictUnprivFastP(lbl: String): Boolean {
     when {
-        stringEqAt(lbl, 0L, "rt_b_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_b_")) != null -> {
             return !(xavAmirEffectfulBuiltinSuffixP(sub(lbl, 5L, lbl.length)))
         }
-        stringEqAt(lbl, 0L, "rt_ffi_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_ffi_")) != null -> {
             return null
         }
-        stringEqAt(lbl, 0L, "rt_fbip_ffi_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_fbip_ffi_")) != null -> {
             return null
         }
-        stringEqAt(lbl, 0L, "rt_acr_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_acr_")) != null -> {
             return null
         }
         else -> {
@@ -881,7 +881,7 @@ fun xavAmirRtStrictUnprivP(lbl: Any?): Boolean {
         !stringp(lbl) -> {
             return null
         }
-        !(stringEqAt(lbl, 0L, "rt_") != null) -> {
+        !((stringEqAt(lbl, 0L, "rt_")) != null) -> {
             return true
         }
         else -> {
@@ -896,10 +896,10 @@ fun xavAmirCloStrictUnprivP(lbl: Any?): Boolean {
         !stringp(lbl) -> {
             return true
         }
-        stringEqAt(lbl, 0L, "rt_acr_clo_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_acr_clo_")) != null -> {
             return null
         }
-        !(stringEqAt(lbl, 0L, "rt_clo_") != null) -> {
+        !((stringEqAt(lbl, 0L, "rt_clo_")) != null) -> {
             return true
         }
         else -> {
@@ -916,7 +916,7 @@ fun xavAmirStrictCrossUnitLblP(lbl: Any?, fnEntries: XaiStrSet): Boolean {
         !stringp(lbl) -> {
             return null
         }
-        stringEqAt(lbl, 0L, "rt_") != null -> {
+        (stringEqAt(lbl, 0L, "rt_")) != null -> {
             return null
         }
         fnEntries.containsKey(lbl) -> {
@@ -925,10 +925,10 @@ fun xavAmirStrictCrossUnitLblP(lbl: Any?, fnEntries: XaiStrSet): Boolean {
         xavAmirObjpfxLen(lbl) > 0L -> {
             return true
         }
-        (stringEqAt(lbl, 0L, "xfn_") != null || stringEqAt(lbl, 0L, "xfn:") != null) -> {
+        ((stringEqAt(lbl, 0L, "xfn_")) != null || (stringEqAt(lbl, 0L, "xfn:")) != null) -> {
             return true
         }
-        stringEqAt(lbl, 0L, "xclo:") != null -> {
+        (stringEqAt(lbl, 0L, "xclo:")) != null -> {
             return !(fnEntries.containsKey("xfn:" + sub(lbl, 5L, lbl.size)))
         }
         else -> {
@@ -1354,7 +1354,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_f32_fma") -> {
                     return 3L
                 }
-                xavStrStartsWithP(nm, "rt_b_fd_") != null -> {
+                (xavStrStartsWithP(nm, "rt_b_fd_")) != null -> {
                     return xavAmirRtArityFd(nm)
                 }
                 (nm == "rt_b_f64_beam_reset" || nm == "rt_b_f64_vec_mask_dot") -> {
@@ -1375,9 +1375,9 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_f32_vec_rng_select") -> {
                     return 6L
                 }
-                (xavStrStartsWithP(nm, "rt_b_fx") != null ||
-                    xavStrStartsWithP(nm, "rt_b_f64_") != null ||
-                    xavStrStartsWithP(nm, "rt_b_f32_") != null) -> {
+                ((xavStrStartsWithP(nm, "rt_b_fx")) != null ||
+                    (xavStrStartsWithP(nm, "rt_b_f64_")) != null ||
+                    (xavStrStartsWithP(nm, "rt_b_f32_")) != null) -> {
                     return 2L
                 }
                 else -> {
@@ -1434,8 +1434,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                 (nm == "rt_b_i32_vec_pack_cond" || nm == "rt_b_i32_vec_argon2_fill_block") -> {
                     return 6L
                 }
-                (xavStrStartsWithP(nm, "rt_b_i64_vec_") != null ||
-                    xavStrStartsWithP(nm, "rt_b_i32_vec_") != null) -> {
+                ((xavStrStartsWithP(nm, "rt_b_i64_vec_")) != null ||
+                    (xavStrStartsWithP(nm, "rt_b_i32_vec_")) != null) -> {
                     return 2L
                 }
                 else -> {
@@ -1669,7 +1669,7 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_secret_slot_aes128_ecb" ||
                     nm == "rt_b_secret_slot_ct_eq" ||
                     nm == "rt_b_secret_slot_concat" ||
-                    xavStrStartsWithP(nm, "rt_b_strbuf_push_") != null) -> {
+                    (xavStrStartsWithP(nm, "rt_b_strbuf_push_")) != null) -> {
                     return 2L
                 }
                 (nm == "rt_b_symbolp" ||
@@ -2079,7 +2079,7 @@ private fun xavAmirRtArityAcr(nm: String): Long {
         nm.length < 9L -> {
             return -1L
         }
-        stringEqAt(nm, 7L, "io_") != null -> {
+        (stringEqAt(nm, 7L, "io_")) != null -> {
             when {
                 (nm == "rt_acr_io_read_line" || nm == "rt_acr_io_sys_getcwd") -> {
                     return 0L
@@ -2114,7 +2114,7 @@ private fun xavAmirRtArityAcr(nm: String): Long {
                 }
             }
         }
-        stringEqAt(nm, 7L, "tcp") != null -> {
+        (stringEqAt(nm, 7L, "tcp")) != null -> {
             when {
                 (nm == "rt_acr_tcp_close" ||
                     nm == "rt_acr_tcp_listen" ||
@@ -2141,7 +2141,7 @@ private fun xavAmirRtArityAcr(nm: String): Long {
                 }
             }
         }
-        stringEqAt(nm, 7L, "udp_") != null -> {
+        (stringEqAt(nm, 7L, "udp_")) != null -> {
             when {
                 nm == "rt_acr_udp_close" -> {
                     return 1L
@@ -2166,7 +2166,7 @@ private fun xavAmirRtArityAcr(nm: String): Long {
                 }
             }
         }
-        stringEqAt(nm, 7L, "unix_") != null -> {
+        (stringEqAt(nm, 7L, "unix_")) != null -> {
             when {
                 (nm == "rt_acr_unix_accept" ||
                     nm == "rt_acr_unix_close" ||
@@ -2239,7 +2239,7 @@ private fun xavAmirRtArity(tgt: String): Long {
         xavTrapLabelP(tgt) != null -> {
             return 0L
         }
-        (tgt.length >= 6L && stringEqAt(tgt, 0L, "rt_b_") != null) -> {
+        (tgt.length >= 6L && (stringEqAt(tgt, 0L, "rt_b_")) != null) -> {
             val c5 = tgt[5]
             val ar = if (c5 < 108L) xavAmirRtArityBLo(tgt, c5) else xavAmirRtArityBHi(tgt, c5)
             if (ar >= 0L) {
@@ -2248,7 +2248,7 @@ private fun xavAmirRtArity(tgt: String): Long {
                 return 6L
             }
         }
-        (tgt.length >= 9L && stringEqAt(tgt, 0L, "rt_ffi_") != null) -> {
+        (tgt.length >= 9L && (stringEqAt(tgt, 0L, "rt_ffi_")) != null) -> {
             val ar = xavAmirRtArityFfi(tgt)
             if (ar >= 0L) {
                 return ar
@@ -2256,7 +2256,7 @@ private fun xavAmirRtArity(tgt: String): Long {
                 return 6L
             }
         }
-        (tgt.length >= 9L && stringEqAt(tgt, 0L, "rt_acr_") != null) -> {
+        (tgt.length >= 9L && (stringEqAt(tgt, 0L, "rt_acr_")) != null) -> {
             val ar = xavAmirRtArityAcr(tgt)
             if (ar >= 0L) {
                 return ar
@@ -2264,8 +2264,8 @@ private fun xavAmirRtArity(tgt: String): Long {
                 return 6L
             }
         }
-        (tgt.length >= 9L && stringEqAt(tgt, 0L, "rt_fbip_") != null) -> {
-            if (tgt.length >= 13L && stringEqAt(tgt, 8L, "ffi_") != null) {
+        (tgt.length >= 9L && (stringEqAt(tgt, 0L, "rt_fbip_")) != null) -> {
+            if (tgt.length >= 13L && (stringEqAt(tgt, 8L, "ffi_")) != null) {
                 val ar = xavAmirRtArityFfi("rt_" + sub(tgt, 8L, tgt.length))
                 if (ar >= 0L) {
                     return ar
@@ -2511,7 +2511,7 @@ fun xavAmirVecScratchErr(st: XaiAmirSt, sz: Long, tgt: String, fnName: String, i
                 endEa > (if (rbpSaved != null) -8L else 0L) -> {
                     return fnName + "@" + idx.toString() + ": unframed vector scratch buffer overlaps saved rbp/caller frame for " + tgt
                 }
-                (soffs != null && xavAmirSoffsOverlapP(soffs, be, endEa) != null) -> {
+                (soffs != null && (xavAmirSoffsOverlapP(soffs, be, endEa)) != null) -> {
                     return fnName + "@" + idx.toString() + ": vector scratch buffer overlaps saved callee-saved register slot for " + tgt
                 }
                 else -> {
@@ -2526,7 +2526,7 @@ fun xavAmirVecScratchErr(st: XaiAmirSt, sz: Long, tgt: String, fnName: String, i
                 rbpEnd > -8L -> {
                     return fnName + "@" + idx.toString() + ": vector scratch buffer [rbp" + rbpOff.toString() + ".." + rbpEnd.toString() + ") overlaps protected frame header for " + tgt
                 }
-                xavAmirSoffsOverlapP(soffs, rbpOff, rbpEnd) != null -> {
+                (xavAmirSoffsOverlapP(soffs, rbpOff, rbpEnd)) != null -> {
                     return fnName + "@" + idx.toString() + ": vector scratch buffer [rbp" + rbpOff.toString() + ".." + rbpEnd.toString() + ") overlaps saved callee-saved register slot for " + tgt
                 }
                 (hasPushi != null && nhi > 0L && rbpOff < -8L && rbpEnd > gcHi) -> {
@@ -2581,7 +2581,7 @@ private fun xavAmirRtValArgN(tgt: String): Long {
         (tgt == "rt_fbip_vec_set" || tgt == "rt_fbip_map_put") -> {
             return 3L
         }
-        !(tgt.length >= 6L && stringEqAt(tgt, 0L, "rt_b_") != null) -> {
+        !(tgt.length >= 6L && (stringEqAt(tgt, 0L, "rt_b_")) != null) -> {
             return 0L
         }
         else -> {
@@ -2888,7 +2888,7 @@ fun xavAmirCallProvErr(op: Long, tgt: Any?, st: XaiAmirSt, rtTbls: Any?, fnName:
         !stringp(tgt) -> {
             return ""
         }
-        !(stringEqAt(tgt, 0L, "rt_") != null) -> {
+        !((stringEqAt(tgt, 0L, "rt_")) != null) -> {
             if (clean != null) {
                 return ""
             } else {
@@ -3016,7 +3016,7 @@ fun xavAmirRetProvErr(st: XaiAmirSt, fnName: String, idx: Long): String {
     } else {
         val mvraw = xavCdMv(cd)
         val mvk = mvraw and 7L
-        val e0 = if (xavStrEndsWithP(fnName, "\$f64") != null) "" else xavAmirCheckArgReg(0L, fpm, dm, "<return>", -1L, -1L, -1L, fnName, idx)
+        val e0 = if ((xavStrEndsWithP(fnName, "\$f64")) != null) "" else xavAmirCheckArgReg(0L, fpm, dm, "<return>", -1L, -1L, -1L, fnName, idx)
         when {
             !(e0 == "") -> {
                 return e0
@@ -3095,7 +3095,8 @@ private fun xavAmirClobDeadMask(ins: List<Any?>, prevIns: Any?, c0: Long, spill:
             op == 70L ||
             op == 80L ||
             op == 93L ||
-            xavAmirSetccZextP(ins, prevIns) != null ||
+            op == 260L ||
+            (xavAmirSetccZextP(ins, prevIns)) != null ||
             ((op == 24L || op == 27L || op == 163L) && xavI1(ins) == xavI2(ins))) -> {
             return c0 and notw
         }
@@ -3197,14 +3198,14 @@ fun xavAmirClobSpillP(ins: List<Any?>, c0: Long, rsp: Long, framed: Boolean, fpm
         framed &&
         !(c0 == 0L) &&
         !((c0 and xavBitm(xavI3(ins))) == 0L) &&
-        run {
+        (run {
             val be = xavFpBaseEa(xavI1(ins), rsp, framed, fpm)
             (numberp(be) &&
                 run {
                     val roff = (be + xavI2(ins)) + 8L
                     ((roff and 7L) == 0L && roff <= -16L)
                 })
-        } != null)
+        }) != null)
 }
 
 // Advance the call-clobber fields of packed slot-13 word `cd` (bits 0..15 dead GPR mask, 16..19 multi-value publication
@@ -3328,14 +3329,14 @@ fun xavAmirClobDeadErr(ins: List<Any?>, mkind: Long, base: Long, rsp: Long, fram
         val esc = xavAmirEscapeSrc(ins)
         val frameSpillP = (op == 3L &&
             framed &&
-            run {
+            (run {
                 val be = xavFpBaseEa(xavI1(ins), rsp, framed, fpm)
                 (numberp(be) &&
                     run {
                         val roff = (be + xavI2(ins)) + 8L
                         ((roff and 7L) == 0L && roff <= -16L)
                     })
-            } != null)
+            }) != null)
         when {
             (mkind >= 1L && mkind <= 5L && !((c0 and xavBitm(base)) == 0L)) -> {
                 return "memory access through call-clobbered register " + xavRegName(base)
@@ -3382,7 +3383,7 @@ fun xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: Any?, fnName: Stri
                 (tgLbl == "rt_b_apply" || tgLbl == "rt_b_funcall") -> {
                     193L
                 }
-                (stringp(tgLbl) && !(stringEqAt(tgLbl, 0L, "rt_") != null)) -> {
+                (stringp(tgLbl) && !((stringEqAt(tgLbl, 0L, "rt_")) != null)) -> {
                     1L or xavAmirUserCalleeMask(tgLbl, rtTbls)
                 }
                 else -> {
@@ -3724,7 +3725,7 @@ fun xavAmirCfiLoadBits(st: XaiAmirSt, base: Long, disp: Any?): Long {
             return 1L
         }
         p != null -> {
-            if (pairp(p) && p.first == "tcb" && numberp(p.second) && xavTcValueOffP(p.second + disp) != null) {
+            if (pairp(p) && p.first == "tcb" && numberp(p.second) && (xavTcValueOffP(p.second + disp)) != null) {
                 return xavCfmGet(st[16], 1099511627776L + (p.second + disp))
             } else {
                 return 1L
@@ -3806,7 +3807,7 @@ fun xavAmirCfiStoreMap(ins: List<Any?>, st: XaiAmirSt, a: Long): Any? {
                 if (numberp(k) &&
                     k < 0L &&
                     (k + 8L) <= -16L &&
-                    xavFlagPm(st[2], 1L) != null &&
+                    (xavFlagPm(st[2], 1L)) != null &&
                     (sb and 1L) == 0L &&
                     xavCfiHasP(st[15], 0L, r)) {
                     4L
@@ -3870,8 +3871,8 @@ fun xavAmirCfiStoreMap(ins: List<Any?>, st: XaiAmirSt, a: Long): Any? {
 // prefix), never a local block label of the current function (xav-amir-code-ref-p) or a runtime routine.
 private fun xavAmirCfiEntryLblP(lbl: Any?, l2b: XaiStrIntMap): Boolean {
     return (stringp(lbl) &&
-        (xavAmirUserNsP(lbl, "xfn_") != null || xavAmirUserNsP(lbl, "xfn:") != null) &&
-        !(xavAmirCodeRefP(lbl, l2b) != null))
+        ((xavAmirUserNsP(lbl, "xfn_")) != null || (xavAmirUserNsP(lbl, "xfn:")) != null) &&
+        !((xavAmirCodeRefP(lbl, l2b)) != null))
 }
 
 // `(values cfa cfb)` for GPR destination `d` of a load (or the old memory word of xadd / xchg / cmpxchg) of
@@ -3970,7 +3971,7 @@ fun xavAmirCfiRegs(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, fxp: Long, nvk
             return Pair(xavCfaPut(a0, d, !(dfx != null), xavCfiHasP(a, 16L, xavI2(ins)), null), b0)
         }
         16L -> {
-            return Pair(xavCfaPut(a0, d, !(xavAmirRripValLblP(xavI2(ins), codeLbls) != null), null, null), b0)
+            return Pair(xavCfaPut(a0, d, !((xavAmirRripValLblP(xavI2(ins), codeLbls)) != null), null, null), b0)
         }
         15L -> {
             return Pair(xavCfaPut(
@@ -4016,7 +4017,7 @@ private fun xavAmirCfiTagA(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, a: Lon
         !numberp(k) -> {
             return a0
         }
-        xavAmirStaticTagP(prevIns, base, k, codeLbls) != null -> {
+        (xavAmirStaticTagP(prevIns, base, k, codeLbls)) != null -> {
             return xavCfaPut(a0, d, null, true, null)
         }
         (!((st[3] and xavBit(base)) == 0L) && k >= 1L && k <= 6L) -> {
@@ -4065,7 +4066,7 @@ fun xavAmirCfiCall(ins: List<Any?>, st: XaiAmirSt): Any? {
     val res = (if (tgc != null || xavAmirVecScratchSize(tgt) > 0L) 0L else 1L) or run {
         if (xavMvUserCallP(tgt) != null &&
             !(tgt == "rt_b_funcall") &&
-            !(stringp(tgt) && xavStrEndsWithP(tgt, "\$f64") != null)) {
+            !(stringp(tgt) && (xavStrEndsWithP(tgt, "\$f64")) != null)) {
             262L
         } else {
             0L
@@ -4304,7 +4305,7 @@ private fun xavAmirCfiArgv0Err(st: XaiAmirSt, tgt: String): String {
 // calling the closure in rdi, 6 one calling the closures in rdi and rsi (xav-amir-rt-clo-arg-mask), 7 rt_f16_widen_v
 // (needs half selector + cfm taint), 8 rt_f16_narrow_v / rt_fma_soft_v* (needs cfm taint), 0 anything else.
 fun xavAmirCfiRtKind(tgt: Any?): Long {
-    if (!(stringp(tgt) && stringEqAt(tgt, 0L, "rt_") != null)) {
+    if (!(stringp(tgt) && (stringEqAt(tgt, 0L, "rt_")) != null)) {
         return 0L
     } else {
         when (tgt.size) {
@@ -4601,7 +4602,7 @@ fun xavAmirCloGuardInfo(imap: XaiInstVec, s: Long, e: Long, l2b: XaiStrIntMap, f
             xavI3(i3) == xavI1(i2) &&
             fixnump(xavI1(i3)) != null &&
             !(xavI1(i3) == xavI3(i3)) &&
-            run {
+            (run {
                 val tr = xavI3(i3)
                 (fixnump(tr) != null &&
                     tr >= 0L &&
@@ -4610,7 +4611,7 @@ fun xavAmirCloGuardInfo(imap: XaiInstVec, s: Long, e: Long, l2b: XaiStrIntMap, f
                     !(tr == 5L) &&
                     !(tr == 12L) &&
                     !(tr == 13L))
-            } != null)
+            }) != null)
         val blk = if (leaP != null || andP != null || stP != null) xavAmirCloMatchBlk(i0, l2b, fallBlk) else -1L
         when {
             blk < 0L -> {
@@ -4677,7 +4678,7 @@ private fun xavAmirCfiSlotEligP(st: XaiAmirSt, base: Long, disp: Any?): Boolean 
             ((ea and 7L) == 0L &&
                 (ea + 8L) <= -16L &&
                 (xavCfmGet(st[16], ea) and 5L) == 0L &&
-                (tag == null || tag == "nfx"))
+                (tag == null || tag == "nfx" || tag == "nfx-nil"))
         })
 }
 
@@ -4695,7 +4696,7 @@ fun xavAmirMarkCloEdges(edges: XaiEdgeList, gi: Any?, acc: XaiEdgeList): XaiEdge
             !(ed.first == gi.first) -> {
                 return xavAmirMarkCloEdges(edges.second, gi, Pair(ed, acc))
             }
-            nth(5L, gi) != null -> {
+            (nth(5L, gi)) != null -> {
                 return xavAmirMarkCloEdges(edges.second, gi, acc)
             }
             (c >= 0L && xavAmirCfiEligP(st, c)) -> {
@@ -4841,7 +4842,7 @@ fun xavAmirCfiEnvErr(ins: List<Any?>, st: XaiAmirSt, imap: XaiInstVec, rtTbls: A
     }
     val lbl = run {
         when {
-            (stringp(tgt) && !(stringEqAt(tgt, 0L, "rt_") != null)) -> {
+            (stringp(tgt) && !((stringEqAt(tgt, 0L, "rt_")) != null)) -> {
                 tgt
             }
             (fixnump(ireg) != null &&

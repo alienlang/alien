@@ -139,7 +139,7 @@ fun xanTypeListHasTparamP(xs: Any?, tps: Any?): Any? {
         xs == null -> {
             return null
         }
-        xanTypeHasTparamP(xs.first, tps) != null -> {
+        (xanTypeHasTparamP(xs.first, tps)) != null -> {
             return true
         }
         else -> {
@@ -167,7 +167,8 @@ fun xanTypeHasTparamP(ty: Any?, tps: Any?): Any? {
                 (s == "fn" &&
                     (xanProperListLen(ty) == 3L || xanProperListLen(ty) == 4L) &&
                     xanProperListP(cadr(ty)) != null) -> {
-                    return (xanTypeListHasTparamP(cadr(ty), tps) != null || xanTypeHasTparamP(nth(2L, ty), tps) != null)
+                    return ((xanTypeListHasTparamP(cadr(ty), tps)) != null ||
+                        (xanTypeHasTparamP(nth(2L, ty), tps)) != null)
                 }
                 else -> {
                     return xanTypeListHasTparamP(ty.second, tps)
@@ -259,7 +260,7 @@ fun xanMarkPolyRetKind(rawRt: Any?, instK: Any?, tps: Any?): Any? {
             stringDowncase(rawRt.first.toString()) == "values") -> {
             return Pair("values", xanMarkPolyRetList(rawRt.second, instK.second, tps, null))
         }
-        (xanTypeHasTparamP(rawRt, tps) != null && !(xanKindHasTparamP(instK) != null)) -> {
+        ((xanTypeHasTparamP(rawRt, tps)) != null && !(xanKindHasTparamP(instK) != null)) -> {
             return xanUtdKind(instK)
         }
         else -> {
@@ -308,7 +309,7 @@ fun xanSigParamGuards(sig: Any?): Any? {
     if (tps == null) {
         return xanRepeatKind(xanProperListLen(sig[0]), true, null)
     } else {
-        return xanListMap({ pt -> !(xanTypeHasTparamP(pt, tps) != null) }, ptys)
+        return xanListMap({ pt -> !((xanTypeHasTparamP(pt, tps)) != null) }, ptys)
     }
 }
 
@@ -364,7 +365,7 @@ fun xanVcGuardRetBrs(brs: Any?, retK: Any?, guarded: Any?, acc: Any?): Any? {
             !(xanOptKindP(effRet) != null) &&
             !(xanUnionKindP(effRet) != null) &&
             !(xanTupleKindP(effRet) != null) &&
-            xanKindCompatP(k.second, effRet) != null) {
+            (xanKindCompatP(k.second, effRet)) != null) {
             return xanLetOk(
                 (se(xanStEvent(b[2], xanEvGuardKind(effRet), listOf(b[0]))))(),
                 xanVcGuardRetBrs(
@@ -394,7 +395,7 @@ fun xanVcCheckArgKinds(aks: Any?, pkinds: Any?, fnNm: Any?): Any? {
         (aks == null || pkinds == null) -> {
             return xanErrCat("Arity mismatch in call to ", fnNm.toString())
         }
-        !(xanKindGuardCompatP(aks.first, pkinds.first, true) != null) -> {
+        !((xanKindGuardCompatP(aks.first, pkinds.first, true)) != null) -> {
             return Pair(null, "Type mismatch in call to " + fnNm.toString() + ": expected " + pkinds.first.toString() + ", got " + aks.first.toString())
         }
         else -> {
@@ -417,7 +418,7 @@ fun xanVcEvalVecLitDatum(el: Any?, ek: Any?, st: Any?): Any? {
             val cr = xanStIntConst(st, el)
             val id = cr.first
             val s1 = cr.second
-            if (!(xanKindCompatP("int", ek) != null)) {
+            if (!((xanKindCompatP("int", ek)) != null)) {
                 return Pair(null, "Tuple literal element type mismatch: expected " + ek.toString() + ", got int")
             } else {
                 return xanLetOk(
@@ -427,7 +428,7 @@ fun xanVcEvalVecLitDatum(el: Any?, ek: Any?, st: Any?): Any? {
             }
         }
         stringp(el) -> {
-            if (!(xanKindCompatP("str", ek) != null)) {
+            if (!((xanKindCompatP("str", ek)) != null)) {
                 return Pair(null, "Tuple literal element type mismatch: expected " + ek.toString() + ", got str")
             } else {
                 val ar = xanStLit(st, el, "str")
@@ -437,7 +438,7 @@ fun xanVcEvalVecLitDatum(el: Any?, ek: Any?, st: Any?): Any? {
             }
         }
         el == true -> {
-            if (!(xanKindCompatP("bool", ek) != null)) {
+            if (!((xanKindCompatP("bool", ek)) != null)) {
                 return Pair(null, "Tuple literal element type mismatch: expected " + ek.toString() + ", got bool")
             } else {
                 return Pair(true, Pair(xanStTrueId(), st))
@@ -464,7 +465,7 @@ fun xanVcEvalVecLitDatum(el: Any?, ek: Any?, st: Any?): Any? {
             }
         }
         symbolp(el) -> {
-            if (!(xanKindCompatP("sym", ek) != null)) {
+            if (!((xanKindCompatP("sym", ek)) != null)) {
                 return Pair(null, "Tuple literal element type mismatch: expected " + ek.toString() + ", got sym")
             } else {
                 val ar = xanStLit(st, el, "sym")
@@ -476,7 +477,7 @@ fun xanVcEvalVecLitDatum(el: Any?, ek: Any?, st: Any?): Any? {
                 (brs(xanVcEvalVecLitTyped(st, xanVecToList(el), ek)))(),
                 run {
                     val b = brs.first
-                    if (!(xanKindCompatP(b[1], ek) != null)) {
+                    if (!((xanKindCompatP(b[1], ek)) != null)) {
                         Pair(null, "Tuple literal nested vector mismatch: expected " + ek.toString() + ", got " + b[1].toString())
                     } else {
                         Pair(true, Pair(b[0], b[2]))
@@ -554,7 +555,7 @@ fun xanVcCheckVecHomogElems(aids: Any?, aks: Any?, ek: Any?, st: Any?): Any? {
     } else {
         val aid = aids.first
         val ak = aks.first
-        if (!(xanKindGuardCompatP(ak, ek, true) != null)) {
+        if (!((xanKindGuardCompatP(ak, ek, true)) != null)) {
             return Pair(null, "vec element type mismatch: expected " + ek.toString() + ", got " + ak.toString())
         } else {
             return xanLetOk(
@@ -1073,7 +1074,7 @@ fun xanVcBindOneSlotList(names: Any?, bks: Any?, slotIds: Any?, slotKs: Any?, en
                         ctx
                     )
                 }
-                !(xanKindGuardCompatP(sk, bk, true) != null) -> {
+                !((xanKindGuardCompatP(sk, bk, true)) != null) -> {
                     return Pair(null, "Type mismatch in " + ctx + " for binder '" + nm.toString() + "': expected " + bk.toString() + ", got " + sk.toString())
                 }
                 else -> {
@@ -1256,7 +1257,7 @@ fun xanVcCheckRetValue(rid: Any?, rk: Any?, retK: Any?, guardedRetP: Any?, st: A
             (xanUtdP(effRk) != null || (xanValuesKindP(effRk) != null && xanAnyUtdP(effRk.second) != null))) -> {
             return Pair(null, "Unvalidated value cannot be returned across unguarded return in " + nm + ": " + rk.toString())
         }
-        !(xanKindGuardCompatP(effRk, effRet, null) != null) -> {
+        !((xanKindGuardCompatP(effRk, effRet, null)) != null) -> {
             return Pair(null, "Return type mismatch in " + nm + ": expected " + retK.toString() + ", got " + rk.toString())
         }
         (xanValuesKindP(effRet) != null && xanValuesKindP(effRk) != null) -> {
@@ -1352,10 +1353,10 @@ fun xanVcCheckLambdaBrs(brs: Any?, retK: Any?, hasRet: Any?, infK: Any?, vcAcc: 
                             infK == null -> {
                                 effRk
                             }
-                            xanKindCompatP(effRk, infK) != null -> {
+                            (xanKindCompatP(effRk, infK)) != null -> {
                                 infK
                             }
-                            xanKindCompatP(infK, effRk) != null -> {
+                            (xanKindCompatP(infK, effRk)) != null -> {
                                 effRk
                             }
                             else -> {
@@ -1681,7 +1682,7 @@ fun xanVcEvalApp(hd: Any?, args: Any?, alen: Any?, expr: Any?, env: Any?, st: An
         }
         ((hd == "vec-set" || hd == "pvec-set" || hd == "put") &&
             alen >= 1L &&
-            xanT12StructValuedP(args.first, env, xanGeSmap(genv), xanGeDmap(genv)) != null) -> {
+            (xanT12StructValuedP(args.first, env, xanGeSmap(genv), xanGeDmap(genv))) != null) -> {
             return Pair(null, "Raw positional write (" + hd.toString() + ") on a declared struct/ADT value is rejected: " + "it could install a field violating that type's declared invariant")
         }
         (hd == "quote" && alen == 1L) -> {
@@ -2187,7 +2188,7 @@ fun xanCaseAddKeys(ks: Any?, seen: Any?): Any? {
         return Pair(true, seen)
     } else {
         val tag = xanCaseKeyTag(ks.first)
-        if (member(tag, seen) != null) {
+        if ((member(tag, seen)) != null) {
             return Pair(null, "Duplicate case key " + (if (ks.first == null) "nil" else ks.first.toString()))
         } else {
             return xanCaseAddKeys(ks.second, Pair(tag, seen))
@@ -2377,10 +2378,10 @@ fun xanVcEvalConsBrs(brs: Any?, expK: Any?, acc: Any?): Any? {
                 val ak = cadr(expK)
                 val bk = cddr(expK)
                 when {
-                    !(xanKindCompatP(xanStripUtd(hk), ak) != null) -> {
+                    !((xanKindCompatP(xanStripUtd(hk), ak)) != null) -> {
                         return Pair(null, "cons pair car type mismatch: expected " + ak.toString() + ", got " + hk.toString())
                     }
-                    !(xanKindCompatP(xanStripUtd(tk), bk) != null) -> {
+                    !((xanKindCompatP(xanStripUtd(tk), bk)) != null) -> {
                         return Pair(null, "cons pair cdr type mismatch: expected " + bk.toString() + ", got " + tk.toString())
                     }
                     else -> {
@@ -2397,7 +2398,7 @@ fun xanVcEvalConsBrs(brs: Any?, expK: Any?, acc: Any?): Any? {
             !(xanListKindP(tk) != null) -> {
                 return xanErrCat("cons tail must be a list in verified function, got ", tk.toString())
             }
-            (pairp(tk) && tk.first == "list" && !(xanKindCompatP(xanStripUtd(hk), tk.second) != null)) -> {
+            (pairp(tk) && tk.first == "list" && !((xanKindCompatP(xanStripUtd(hk), tk.second)) != null)) -> {
                 return Pair(null, "cons element type mismatch: expected " + tk.second.toString() + ", got " + hk.toString())
             }
             else -> {
@@ -2499,7 +2500,7 @@ fun xanVcEvalAdtCtor(cname: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any?):
         val drec = xanGeDmap(genv)[dname]
         val tps = drec[0]
         when {
-            xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), emptyMap()) != null -> {
+            (xanTypeMentionsFutureP(dname, xanGeSmap(genv), xanGeDmap(genv), emptyMap())) != null -> {
                 return Pair(null, "Verification error: ADT '" + dname.toString() + "' contains future/(future T) and fails closed in pure verification")
             }
             !(xanProperListLen(aids) == xanProperListLen(fspecs)) -> {
@@ -2627,7 +2628,7 @@ fun xanStructIsRawI64P(srec: Any?, smap: Any?, dmap: Any?): Any? {
     val tps = srec[0]
     val fspecs = srec[1]
     val nf = xanProperListLen(fspecs)
-    return (tps == null && nf >= 1L && nf <= 6L && xanStructFieldsAllIntP(fspecs, smap, dmap) != null)
+    return (tps == null && nf >= 1L && nf <= 6L && (xanStructFieldsAllIntP(fspecs, smap, dmap)) != null)
 }
 
 // Symbolically evaluate make-S, S-f, and S-with-f (lowering updaters to make-S), checking field types and int bounds.
@@ -2644,12 +2645,12 @@ fun xanVcEvalStructOp(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any?)
         val srec = sinfo[2]
         val tps = srec[0]
         val fspecs = srec[1]
-        val isRaw = (!(stringEqAt(stringDowncase(sn.toString()), 0L, xanT15RecPfx()) != null) &&
-            xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv)) != null)
+        val isRaw = (!((stringEqAt(stringDowncase(sn.toString()), 0L, xanT15RecPfx())) != null) &&
+            (xanStructIsRawI64P(srec, xanGeSmap(genv), xanGeDmap(genv))) != null)
         val intLo = if (isRaw != null) xanI64RawMin() else xanFxMin()
         val intHi = if (isRaw != null) xanI64RawMax() else xanFxMax()
         when {
-            xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), emptyMap()) != null -> {
+            (xanTypeMentionsFutureP(sn, xanGeSmap(genv), xanGeDmap(genv), emptyMap())) != null -> {
                 return Pair(null, "Verification error: struct '" + sn.toString() + "' contains future/(future T) and fails closed in pure verification")
             }
             kind == "make" -> {
@@ -2733,8 +2734,8 @@ fun xanVcEvalStructOp(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any?)
                                 !(xanOptKindP(fk) != null) &&
                                 !(xanUnionKindP(fk) != null) &&
                                 !(xanTupleKindP(fk) != null) &&
-                                !(xanUtdP(nth(0L, aks)) != null &&
-                                    xanT12KindHasInvP(fk, xanGeSmap(genv), xanGeDmap(genv)) != null))
+                                !((xanUtdP(nth(0L, aks))) != null &&
+                                    (xanT12KindHasInvP(fk, xanGeSmap(genv), xanGeDmap(genv))) != null))
                             val fieldGuarded = xanFieldTypeGuardedP(fty, tps)
                             val rk = if (checked != null && !(inContract != null)) fk else xanUtdKind(fk)
                             val ar = xanStApp(
@@ -2746,7 +2747,7 @@ fun xanVcEvalStructOp(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any?)
                             )
                             val gid = ar.first
                             val s1 = ar.second
-                            val mayTrap = (xanUtdP(nth(0L, aks)) != null || (fieldGuarded != null && !(isRaw != null)))
+                            val mayTrap = ((xanUtdP(nth(0L, aks))) != null || (fieldGuarded != null && !(isRaw != null)))
                             return xanLetOk(
                                 (s1e(if (mayTrap != null) xanStEvent(s1, Pair("acc", sn.toString() + ":" + fidx.toString()), listOf(sid)) else Pair(true, s1)))(),
                                 run {
@@ -2754,7 +2755,7 @@ fun xanVcEvalStructOp(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any?)
                                     val sd = s1b[1][sid]
                                     val s2 = if (sd[0] == "app" && pairp(sd[1]) && sd[1].first == "smake" && sd[1].second == sn) xanT18LinkOptSmake(s1b, gid, nth(fidx, sd[2]), fk) else s1b
                                     xanLetOk(
-                                        (asts(xanT12AccessorSts(if (xanUtdP(nth(0L, aks)) != null) null else fty, gid, rk, s2, genv)))(),
+                                        (asts(xanT12AccessorSts(if ((xanUtdP(nth(0L, aks))) != null) null else fty, gid, rk, s2, genv)))(),
                                         xanVcEvalStructOp(
                                             sinfo,
                                             brs.second,
@@ -2800,7 +2801,7 @@ fun xanVcEvalStructWith(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any
             val tpBind = xanBindTparams(tps, cddr(sk), emptyMap())
             val fk = xanTypeKind(fty, xanGeSmap(genv), xanGeDmap(genv), tpBind)
             val fg = xanFieldTypeGuardedP(fty, tps)
-            if (fk == null || !(xanKindGuardCompatP(vk, fk, true) != null)) {
+            if (fk == null || !((xanKindGuardCompatP(vk, fk, true)) != null)) {
                 return xanErrCat("Struct updater value type mismatch for ", sn.toString())
             } else {
                 return xanLetOk(
@@ -2829,7 +2830,7 @@ fun xanVcEvalStructWith(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any
                                 }
                             }
                         ),
-                        se(if (xanUtdP(nth(0L, aks)) != null || xanUtdP(vk) != null) xanStEvent(st, Pair("with", sn.toString() + ":" + fidx.toString()), listOf(sid, vid)) else Pair(true, st)),
+                        se(if ((xanUtdP(nth(0L, aks))) != null || xanUtdP(vk) != null) xanStEvent(st, Pair("with", sn.toString() + ":" + fidx.toString()), listOf(sid, vid)) else Pair(true, st)),
                         brng(
                             xanVcGuardIntArgs(
                                 listOf(vid),
@@ -2857,7 +2858,7 @@ fun xanVcEvalStructWith(sinfo: Any?, brs: Any?, genv: Any?, expK: Any?, acc: Any
                     run {
                         val fids = fr.first
                         val s1 = fr.second
-                        val rk2 = if (xanUtdP(nth(0L, aks)) != null) xanUtdKind(sk) else sk
+                        val rk2 = if ((xanUtdP(nth(0L, aks))) != null) xanUtdKind(sk) else sk
                         val ar = xanStApp(s1, "smake:" + sn.toString(), Pair("smake", sn), fids, sk)
                         xanVcEvalStructOp(sinfo, brs.second, genv, expK, Pair(listOf(ar.first, rk2, ar.second), acc))
                     }
@@ -3255,7 +3256,7 @@ fun xanVcCheckValuesRetRanges(aids: Any?, aks: Any?, rks: Any?, guardedRetP: Any
             val ak = aks.first
             val rk = rks.first
             when {
-                !(xanKindGuardCompatP(ak, rk, null) != null) -> {
+                !((xanKindGuardCompatP(ak, rk, null)) != null) -> {
                     return Pair(null, "Return values slot type mismatch in " + nm + ": expected " + rk.toString() + ", got " + ak.toString())
                 }
                 (xanKindOptOrUnionHasIntP(rk) != null && xanUtdP(ak) != null) -> {
@@ -3404,7 +3405,7 @@ fun xanVcVerifyTypedDefun(d: Any?, sig: Any?, smap: Any?, dmap: Any?, vmap: Any?
         (isRec != null && decs == null && !(xanHasAdtKindP(pkinds) != null)) -> {
             return Pair(null, "Verification error in " + nm.toString() + ": recursive typed function requires (decreases ...) or ADT structural param")
         }
-        member(nm, cCalls) != null -> {
+        (member(nm, cCalls)) != null -> {
             return Pair(null, "Verification error in " + nm.toString() + ": function cannot call itself (or mutual cycle) inside requires/ensures/decreases")
         }
         else -> {
@@ -3546,7 +3547,7 @@ fun xanUntypedElemListOkP(vt: Any?, xs: Any?): Any? {
         xs == null -> {
             return true
         }
-        xanUntypedElemConstOkP(vt, xs.first) != null -> {
+        (xanUntypedElemConstOkP(vt, xs.first)) != null -> {
             return xanUntypedElemListOkP(vt, xs.second)
         }
         else -> {
@@ -3627,10 +3628,10 @@ fun xanUntypedFxConstOkP(op: Any?, args: Any?): Any? {
                 return xanUntypedIsFxLit(a * b)
             }
             op == "fx/" -> {
-                return (!(b == 0L) && xanUntypedIsFxLit(a / b) != null)
+                return (!(b == 0L) && (xanUntypedIsFxLit(a / b)) != null)
             }
             op == "fxmod" -> {
-                return (!(b == 0L) && xanUntypedIsFxLit(a % b) != null)
+                return (!(b == 0L) && (xanUntypedIsFxLit(a % b)) != null)
             }
             (op == "fx<" ||
                 op == "fx<=" ||
@@ -3643,7 +3644,7 @@ fun xanUntypedFxConstOkP(op: Any?, args: Any?): Any? {
                 return true
             }
             op == "fxshl" -> {
-                return (b >= 0L && b <= 60L && xanUntypedIsFxLit(a * xanPow2Loop(b, 1L)) != null)
+                return (b >= 0L && b <= 60L && (xanUntypedIsFxLit(a * xanPow2Loop(b, 1L))) != null)
             }
             op == "fxshr" -> {
                 return (b >= 0L && b <= 60L)
@@ -3658,11 +3659,11 @@ fun xanUntypedFxConstOkP(op: Any?, args: Any?): Any? {
 // Recognize any i64-vec-*, i32-vec-*, u8-vec-*, f32-vec-*, or f64-vec-* operator name.
 fun xanIsTypedVecOpP(hd: Any?): Any? {
     val s = stringDowncase(hd.toString())
-    return (xanStrStartsWithP(s, "i64-vec-") != null ||
-        xanStrStartsWithP(s, "i32-vec-") != null ||
-        xanStrStartsWithP(s, "u8-vec-") != null ||
-        xanStrStartsWithP(s, "f32-vec-") != null ||
-        xanStrStartsWithP(s, "f64-vec-") != null)
+    return ((xanStrStartsWithP(s, "i64-vec-")) != null ||
+        (xanStrStartsWithP(s, "i32-vec-")) != null ||
+        (xanStrStartsWithP(s, "u8-vec-")) != null ||
+        (xanStrStartsWithP(s, "f32-vec-")) != null ||
+        (xanStrStartsWithP(s, "f64-vec-")) != null)
 }
 
 // Returns (cons vec-kind len) or nil
@@ -3702,7 +3703,7 @@ fun xanUntypedConstVecInfo(expr: Any?, env: Map<String, Any?>): Any? {
                     }
                     val n = nth(0L, args)
                     val v = nth(1L, args)
-                    if (numberp(n) && n >= 0L && n <= xanVcVecCapFor(vt) && xanUntypedElemConstOkP(vt, v) != null) {
+                    if (numberp(n) && n >= 0L && n <= xanVcVecCapFor(vt) && (xanUntypedElemConstOkP(vt, v)) != null) {
                         return Pair(vt, n)
                     } else {
                         return null
@@ -3781,7 +3782,7 @@ fun xanUntypedConstVecInfo(expr: Any?, env: Map<String, Any?>): Any? {
                     }
                     if (!(els == "bad") &&
                         xanProperListLen(els) <= xanVcVecCapFor(vt) &&
-                        xanUntypedElemListOkP(vt, els) != null) {
+                        (xanUntypedElemListOkP(vt, els)) != null) {
                         return Pair(vt, xanProperListLen(els))
                     } else {
                         return null
@@ -3837,7 +3838,7 @@ fun xanUntypedMatchHasCatchallP(cls: Any?, vmap: Any?): Any? {
         return null
     } else {
         val sr = xanSplitMatchClause(cls.first)
-        if (sr[0] != null && !(sr[2] != null) && xanPatIrrefutableP(sr[1], vmap) != null) {
+        if (sr[0] != null && !(sr[2] != null) && (xanPatIrrefutableP(sr[1], vmap)) != null) {
             return true
         } else {
             return xanUntypedMatchHasCatchallP(cls.second, vmap)
@@ -3896,7 +3897,7 @@ fun xanUntypedSafetyBinds(bs: Any?, bvars: Any?, outBvars: Any?, env: Any?, outE
                 val nbv = (outBvars + (nm to true))
                 val nenv = if (vi != null) (outEnv + (nm to vi)) else (outEnv - nm)
                 if (ty != null &&
-                    !(want == "any" || (want != null && got != null && xanKindCompatP(got, want) != null))) {
+                    !(want == "any" || (want != null && got != null && (xanKindCompatP(got, want)) != null))) {
                     Pair(null, "Cannot verify typed let binding " + nm.toString() + " in untyped " + ctx)
                 } else {
                     xanUntypedSafetyBinds(bs.second, bvars, nbv, env, nenv, seqP, tsigs, vmap, sopmap, fnmap, ctx)
@@ -4031,7 +4032,7 @@ fun xanUntypedSafetyExpr(expr: Any?, bvars: Any?, env: Any?, tsigs: Any?, vmap: 
                     )
                 }
                 (hd == "match" && alen >= 2L) -> {
-                    if (!(xanUntypedMatchHasCatchallP(args.second, vmap) != null)) {
+                    if (!((xanUntypedMatchHasCatchallP(args.second, vmap)) != null)) {
                         return xanUsFail(ctx, "match requires an unconditional wildcard/variable catch-all clause")
                     } else {
                         return xanLetOk(
@@ -4103,7 +4104,7 @@ fun xanUntypedSafetyExpr(expr: Any?, bvars: Any?, env: Any?, tsigs: Any?, vmap: 
                     hd == "fxxor" ||
                     hd == "fxshl" ||
                     hd == "fxshr") -> {
-                    if (xanUntypedFxConstOkP(hd, args) != null) {
+                    if ((xanUntypedFxConstOkP(hd, args)) != null) {
                         return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
                     } else {
                         return xanUsFail(ctx, "unprovable fixnum bounds/overflow in (" + hd.toString() + " ...)")
@@ -4179,7 +4180,7 @@ fun xanUntypedSafetyOps(hd: Any?, args: Any?, alen: Any?, expr: Any?, bvars: Any
                 numberp(nth(0L, args)) &&
                 nth(0L, args) >= 0L &&
                 nth(0L, args) <= xanVcVecCapFor(vt) &&
-                xanUntypedElemConstOkP(vt, nth(1L, args)) != null) {
+                (xanUntypedElemConstOkP(vt, nth(1L, args))) != null) {
                 return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
             } else {
                 return xanUsFail(ctx, "unprovable cap/element domain in " + hd.toString())
@@ -4296,7 +4297,7 @@ fun xanUntypedSafetyOps(hd: Any?, args: Any?, alen: Any?, expr: Any?, bvars: Any
                 numberp(idx) &&
                 idx >= 0L &&
                 idx < vi.second &&
-                xanUntypedElemConstOkP(want, `val`) != null) {
+                (xanUntypedElemConstOkP(want, `val`)) != null) {
                 return xanUntypedSafetyList(args, bvars, env, tsigs, vmap, sopmap, fnmap, ctx)
             } else {
                 return xanUsFail(ctx, "unprovable kind/bounds/domain in " + hd.toString())
@@ -4432,7 +4433,7 @@ fun xanVcVerifyLaw(lawForm: Any?, smap: Any?, dmap: Any?, vmap: Any?, fnmap: Any
     val lvars = nth(2L, lawForm)
     val lhs = nth(3L, lawForm)
     val rhs = nth(4L, lawForm)
-    if (xanKCheckPolyLaw(lvars, lhs, rhs) != null) {
+    if ((xanKCheckPolyLaw(lvars, lhs, rhs)) != null) {
         return Pair(true, Pair(1L, 1L))
     } else {
         val pkinds = xanRepeatKind(xanProperListLen(lvars), "int", null)
@@ -4518,8 +4519,8 @@ fun xanTryBuildTsigCore(d: Any?, smap: Any?, dmap: Any?, recursion: Any?, allowE
         d[12] != null -> {
             return Pair(null, "Verification error in " + nm.toString() + ": variadic &rest function is not modeled in pure verification (fails closed)")
         }
-        ((retTy != null && xanTypeMentionsFutureP(retTy, smap, dmap, emptyMap()) != null) ||
-            xanTypeListMentionsFutureP(ptypes, smap, dmap, emptyMap()) != null) -> {
+        ((retTy != null && (xanTypeMentionsFutureP(retTy, smap, dmap, emptyMap())) != null) ||
+            (xanTypeListMentionsFutureP(ptypes, smap, dmap, emptyMap())) != null) -> {
             return Pair(null, "Verification error in " + nm.toString() + ": future / (future T) is impure concurrency and fails closed in pure verification")
         }
         else -> {

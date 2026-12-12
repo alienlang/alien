@@ -465,7 +465,7 @@ fun xaireRotr32(a: Any?, k: Any?, w: Any?): Any? {
 
 // Truncated-toward-zero integer division matching x86-64 IDIV/AIR-L l.sdiv semantics.
 fun xaireTruncDiv(a: Any?, b: Any?): Any? {
-    val neg = !(a < 0L) == (b < 0L)
+    val neg = !((a < 0L) == (b < 0L))
     val aa = if (a < 0L) 0L - a else a
     val bb = if (b < 0L) 0L - b else b
     val q = aa / bb
@@ -1527,7 +1527,7 @@ fun xaireUnwrapInt(v: Any?): Any? {
             return nth(1L, v)
         }
         xaireTagHeadP(v, "xaire-b1") -> {
-            if (nth(1L, v) != null) {
+            if ((nth(1L, v)) != null) {
                 return 1L
             } else {
                 return 0L
@@ -2755,7 +2755,7 @@ fun xaireEvacFinish(`val`: Any?, stk: XaaeAnyList, deadGens: XaaeGenSet, outerGe
                 val done = Pair(`val`, nth(3L, fr))
                 val todo = nth(4L, fr)
                 if (todo == null) {
-                    val nclo = if (nth(1L, fr) != null) listOf("xaire-clo", nth(2L, fr), reverse(done), "builtin") else xaireMkClo(nth(2L, fr), reverse(done))
+                    val nclo = if ((nth(1L, fr)) != null) listOf("xaire-clo", nth(2L, fr), reverse(done), "builtin") else xaireMkClo(nth(2L, fr), reverse(done))
                     return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst)
                 } else {
                     return xaireEvacPush(
@@ -3040,7 +3040,7 @@ fun xaireFmtLoop(stk: XaaeFmtStk, out: XaaeStrList): String {
                 return xaireFmtLoop(rem, Pair(xaireFmtF64(nth(1L, item)), out))
             }
             xaireTagHeadP(item, "xaire-b1") -> {
-                return xaireFmtLoop(rem, Pair(if (nth(1L, item) != null) "t" else "nil", out))
+                return xaireFmtLoop(rem, Pair(if ((nth(1L, item)) != null) "t" else "nil", out))
             }
             xaireTagHeadP(item, "xaire-ptr") -> {
                 return xaireFmtLoop(rem, Pair("#<ptr 0x" + xaireToHex(nth(1L, item)) + ">", out))

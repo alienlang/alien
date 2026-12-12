@@ -446,7 +446,7 @@ fun xaeT12eHeadEffs(hn: String, args: Any?, env: Any?, cx: Any?): Any? {
         env.containsKey(hn) -> {
             return null
         }
-        xaeT12sBiP(hn, env, cx) != null -> {
+        (xaeT12sBiP(hn, env, cx)) != null -> {
             if ((hn == "funcall" || hn == "apply") && pairp(args) && symbolp(args.first)) {
                 val s = xaeT12sSty(args.first, env, cx)
                 if (xaeT12sTag(s) == "fnref") {
@@ -518,7 +518,7 @@ fun xaeT12eScan(stk: Any?, cx: Any?, acc: Any?): Any? {
                 )
             }
             (hn == "funcall" &&
-                xaeT12sBiP(hn, env, cx) != null &&
+                (xaeT12sBiP(hn, env, cx)) != null &&
                 pairp(e.second) &&
                 xaeT12sHd(cadr(e)) == "lambda" &&
                 pairp(cadr(e).second)) -> {
@@ -697,7 +697,7 @@ fun xaeT12ePosEffArgP(sn: String, args: Any?, idx: Long, smap: Any?): Boolean {
         }
         ((symbolp(args.first) || pairp(args.first)) &&
             !(xaeT12eEffOf(args.first) == "unk") &&
-            (xaeT12eParamPol(sn, idx, smap, 6L)).first != null) -> {
+            ((xaeT12eParamPol(sn, idx, smap, 6L)).first) != null) -> {
             return true
         }
         else -> {
@@ -840,7 +840,7 @@ fun xaeT12eNomPureBadP(te: Any?, tps: Any?, s: Any?, cx: Any?): Boolean {
         !tps.containsKey(s[1]) &&
         xaeT12eEffOf(cadr(et)) == null &&
         !(xaeT12eEffOf(cadr(et)) == "unk") &&
-        (xaeT12eParamPol(s[1], 0L, xaeT12sCxSmap(cx), 6L)).first != null)
+        ((xaeT12eParamPol(s[1], 0L, xaeT12sCxSmap(cx), 6L)).first) != null)
 }
 
 // Element type of a resolved `(vec T ...)` / `(list T)` target with head `hd`, or nil.
@@ -1140,19 +1140,19 @@ fun xaeT12eSplitLamRet(rawret: Any?, smap: Any?, tpset: Any?): Any? {
     val ps = xaeT12PredsFor(rawret, smap, tpset, "__xa_lrr")
     when {
         pairp(ps) -> {
-            return Pair(if (xaeT12RefineP(rawret, smap, tpset) != null) rawret.first else rawret, xaeT12Conj(ps))
+            return Pair(if ((xaeT12RefineP(rawret, smap, tpset)) != null) rawret.first else rawret, xaeT12Conj(ps))
         }
         (pairp(rawret) &&
             xaeProperListP(rawret) != null &&
             xaeProperListLenLoop(rawret, 0L) == 2L &&
             rawret.first != null &&
-            xaeT12RetPredFormP(cadr(rawret), smap, tpset) != null) -> {
+            (xaeT12RetPredFormP(cadr(rawret), smap, tpset)) != null) -> {
             val ps2 = xaeT12PredsFor(rawret.first, smap, tpset, "__xa_lrr")
             if (ps2 == null) {
                 return Pair(rawret, null)
             } else {
                 val p2 = xaeT12RebindPred(cadr(rawret), "result", "__xa_lrr")
-                return Pair(if (xaeT12RefineP(rawret.first, smap, tpset) != null) rawret.first.first else rawret.first, xaeT12Conj(append(ps2, listOf(p2))))
+                return Pair(if ((xaeT12RefineP(rawret.first, smap, tpset)) != null) rawret.first.first else rawret.first, xaeT12Conj(append(ps2, listOf(p2))))
             }
         }
         else -> {
@@ -1248,7 +1248,7 @@ fun xaeT12eCtrParts(u: Any?, smap: Any?): Any? {
             (n == 2L && h == "pvec") -> {
                 return listOf("pvec", null, cadr(u))
             }
-            (n == 3L && (h == "vec" || h == "vector") && xaeT12LenIdxP(nth(2L, u)) != null) -> {
+            (n == 3L && (h == "vec" || h == "vector") && (xaeT12LenIdxP(nth(2L, u))) != null) -> {
                 return listOf("vec", null, cadr(u))
             }
             (n == 3L && h == "map") -> {
@@ -1257,7 +1257,7 @@ fun xaeT12eCtrParts(u: Any?, smap: Any?): Any? {
             (n == 2L && h == "!vec") -> {
                 return listOf("uniq", null, cadr(u))
             }
-            (n == 3L && h == "!vec" && xaeT12LenIdxP(nth(2L, u)) != null) -> {
+            (n == 3L && h == "!vec" && (xaeT12LenIdxP(nth(2L, u))) != null) -> {
                 return listOf("uniq", null, cadr(u))
             }
             (n == 3L && h == "!map") -> {

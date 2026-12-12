@@ -60,7 +60,7 @@ fun xavT2FnInBytes(fent: Any?, lmod: Any?): Long {
         val t2 = xavT2FindSection(nth(6L, fent))
         if (pairp(t2) &&
             xavListLen(t2) == 7L &&
-            fixnump(nth(3L, t2)) != null &&
+            (fixnump(nth(3L, t2))) != null &&
             nth(3L, t2) > 0L &&
             nth(3L, t2) <= 4096L) {
             return 8L * nth(3L, t2)
@@ -122,7 +122,7 @@ private fun xavT2A64AirMapsLoop(fents: Any?, posAfns: Any?, fmap: Any?, rmvM: Xa
                 val ng = if (parts == null) 8L else xavT2A64CountGprs(nth(0L, parts), 0L)
                 val pm = xavBit(ng) - 1L
                 val conv = if (parts == null) "legacy" else xavT2AirConv(nth(2L, parts))
-                val kr = if (parts != null && xavT2ConvHasP(conv, "raw-mv") != null) xavT2A64CountGprs(nth(1L, parts), 0L) else 0L
+                val kr = if (parts != null && (xavT2ConvHasP(conv, "raw-mv")) != null) xavT2A64CountGprs(nth(1L, parts), 0L) else 0L
                 return xavT2A64AirMapsLoop(
                     fents.second,
                     nextP,
@@ -196,7 +196,7 @@ private fun xavA64LinkLoadKind(ins: List<Any?>, st: List<Any?>, t2InB: Long): Lo
                         lo < st[0] ||
                         (st[2] != null && lo < (st[3] + 16L) && hi > st[3]) ||
                         (st[21] < 0L && lo < (st[21] + 16L) && hi > st[21]) ||
-                        xavA64WordBitOverlapP(st[23], lo, hi, 4L) != null) {
+                        (xavA64WordBitOverlapP(st[23], lo, hi, 4L)) != null) {
                         return 1L
                     } else {
                         return 0L
@@ -608,7 +608,7 @@ private fun xavA64UnwrittenReadErr(ins: List<Any?>, st: List<Any?>, fnName: Stri
                     } else {
                         val lo = boff + off
                         val hi = lo + w
-                        if (xavUsHitP(u, lo, hi) != null) {
+                        if ((xavUsHitP(u, lo, hi)) != null) {
                             return fnName + "@" + idx.toString() + ": read of unwritten stack bytes [" + lo.toString() + ".." + hi.toString() + ")"
                         } else {
                             return ""
@@ -689,10 +689,10 @@ fun xavA64StagedWindowErr(st: List<Any?>, cntReg: Long, baseReg: Long, tgt: Stri
                     (x9s < 0L && boff < (x9s + 16L) && end > x9s) -> {
                         return fnName + "@" + idx.toString() + ": staged-array footprint [" + boff.toString() + ".." + end.toString() + ") overlaps saved x9/x30 spill for " + tgt
                     }
-                    xavUsHitP(st[32], boff, end) != null -> {
+                    (xavUsHitP(st[32], boff, end)) != null -> {
                         return fnName + "@" + idx.toString() + ": staged-array footprint [" + boff.toString() + ".." + end.toString() + ") contains unwritten stack bytes for " + tgt
                     }
-                    xavA64WordBitOverlapP(st[23], boff, end, 12L) != null -> {
+                    (xavA64WordBitOverlapP(st[23], boff, end, 12L)) != null -> {
                         return fnName + "@" + idx.toString() + ": staged-array footprint [" + boff.toString() + ".." + end.toString() + ") contains dead scratch spill for " + tgt
                     }
                     else -> {
@@ -719,7 +719,7 @@ private fun xavA64RtArgErr(tgt: String, st: List<Any?>, ctx: List<Any?>, fnName:
     val pm = pmPtr or (st[33] and 2147483647L)
     val pm8 = pm and 255L
     when {
-        !(xavStrStartsWithP(tgt, "rt_") != null) -> {
+        !((xavStrStartsWithP(tgt, "rt_")) != null) -> {
             val pe = run {
                 if (pm8 == 0L) {
                     ""
@@ -877,7 +877,7 @@ private fun xavA64TgArgErr(st: List<Any?>, ctx: List<Any?>, m10: Long, fnName: S
         }
         (!((st[12] and xavBit(10L)) == 0L) &&
             !((st[11] and xavBit(9L)) == 0L) &&
-            xavA64EnvWrP(st, 10L) != null) -> {
+            (xavA64EnvWrP(st, 10L)) != null) -> {
             val am = if (!(pm8 == 0L) || !(ctx[9][4] == 0L)) xavEnvACloUse(ctx[3], idx - 1L, 32L, 10L, true) else 0L
             val bad = pm8 and am
             if (!(bad == 0L)) {
@@ -910,7 +910,7 @@ fun xavA64SinkErr(tgt: Any?, st: List<Any?>, fnEntries: XaiStrSet, ctx: List<Any
         !stringp(tgt) -> {
             return ""
         }
-        (xavA64EnvFnP(tgt, fnEntries) != null && !(tgt == fnName && xavA64EnvEnP(st) != null)) -> {
+        ((xavA64EnvFnP(tgt, fnEntries)) != null && !(tgt == fnName && xavA64EnvEnP(st) != null)) -> {
             return fnName + "@" + idx.toString() + ": function " + tgt + " reads x9 as its closure environment but is entered " + xavA64EnvEntryWhy(st, tgt == fnName)
         }
         (tgt == "rt_tail_guard" &&
@@ -945,14 +945,14 @@ fun xavA64SinkErr(tgt: Any?, st: List<Any?>, fnEntries: XaiStrSet, ctx: List<Any
         (tgt == "rt_tail_guard" &&
             !((st[12] and xavBit(10L)) == 0L) &&
             !((st[11] and xavBit(9L)) == 0L) &&
-            !(xavA64EnvWrP(st, 10L) != null)) -> {
+            !((xavA64EnvWrP(st, 10L)) != null)) -> {
             return fnName + "@" + idx.toString() + ": rt_tail_guard through x10 with the code word of a guarded closure other than the" + " closure environment x9 (mixed closure code word and environment)"
         }
         tgt == "rt_tail_guard" -> {
             val m10 = consts.getOrDefault(10L, 0L)
             if ((!((st[12] and xavBit(10L)) == 0L) &&
                     !((st[11] and xavBit(9L)) == 0L) &&
-                    xavA64EnvWrP(st, 10L) != null) ||
+                    (xavA64EnvWrP(st, 10L)) != null) ||
                 m10 == xavA64FnEntryMark() ||
                 (m10 == xavA64SelfEntryMark() && xavA64EnvEnP(st) != null) ||
                 (m10 == xavA64DispMark(1L) && xavA64CloDispOkP(1L, st)) ||
@@ -982,18 +982,18 @@ fun xavA64CdOwnSpillP(ins: List<Any?>, st: List<Any?>): Boolean {
                     xavI2(ins) < 31L &&
                     !((cd and xavBit(xavI2(ins))) == 0L)))
         } &&
-        run {
+        (run {
             val (isSt, sb, lo, hi) = xavA64StoreSpan(ins)
             (isSt != null &&
                 fixnump(sb) != null &&
-                run {
+                (run {
                     val (isStk, boff) = xavA64StkBaseOff(sb, st)
                     val elo = boff + lo
                     val ehi = boff + hi
                     val lim = if (st[1] != null || st[2] != null) st[3] else 0L
                     (isStk != null && (elo and 7L) == 0L && elo >= st[0] && ehi <= lim)
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // Mark the own-stack words of a `cd`-dead whole-word GPR store with `eslots` bit 8 and set sticky bit 31 in `cd-m`.
@@ -1134,7 +1134,7 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                 (didx >= 0L && didx < 31L && !((st[33] and xavBit(didx)) == 0L)) -> {
                     return fnName + "@" + idx.toString() + ": forbidden store through call-clobbered dead register x" + didx.toString()
                 }
-                (didx >= 0L && didx < 31L && xavA64FramePtrRegP(didx, st) != null) -> {
+                (didx >= 0L && didx < 31L && (xavA64FramePtrRegP(didx, st)) != null) -> {
                     return fnName + "@" + idx.toString() + ": forbidden indexed store with frame/stack/TC index x" + didx.toString()
                 }
                 dbase >= 0L -> {
@@ -1145,7 +1145,7 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                         (dbase < 31L && !((st[33] and xavBit(dbase)) == 0L)) -> {
                             return fnName + "@" + idx.toString() + ": forbidden store through call-clobbered dead register x" + dbase.toString()
                         }
-                        (dbase == 31L || xavA64FramePtrRegP(dbase, st) != null) -> {
+                        (dbase == 31L || (xavA64FramePtrRegP(dbase, st)) != null) -> {
                             return fnName + "@" + idx.toString() + ": forbidden indexed/atomic store through frame/stack/TC base x" + dbase.toString()
                         }
                         else -> {
@@ -1218,13 +1218,13 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                                         (elo < 232L && ehi > 216L && !(op == "str-x" || op == "stur-x")) -> {
                                             return fnName + "@" + idx.toString() + ": forbidden non-qword-GPR store to MV count/marker [x28 + " + elo.toString() + "]"
                                         }
-                                        !(xavA64TcStoreSpanOkP(elo, ehi, strictP) != null) -> {
+                                        !((xavA64TcStoreSpanOkP(elo, ehi, strictP)) != null) -> {
                                             return fnName + "@" + idx.toString() + ": forbidden write to private TC slot [x28 + " + elo.toString() + "]"
                                         }
-                                        (elo < 336L && ehi > 328L && !(xavA64FuelStoreOkP(ins, st, elo) != null)) -> {
+                                        (elo < 336L && ehi > 328L && !((xavA64FuelStoreOkP(ins, st, elo)) != null)) -> {
                                             return fnName + "@" + idx.toString() + ": sandbox fuel [x28 + 328] written with a value that is not the current" + " fuel minus a positive immediate"
                                         }
-                                        (elo < 8736L && ehi > 8704L && !(xavA64CrecStoreOkP(ins, elo - 8704L, st) != null)) -> {
+                                        (elo < 8736L && ehi > 8704L && !((xavA64CrecStoreOkP(ins, elo - 8704L, st)) != null)) -> {
                                             return fnName + "@" + idx.toString() + ": unverified catch record field store at [x28 + " + elo.toString() + "]"
                                         }
                                         (elo < 8736L && ehi > 8704L && !inPat) -> {
@@ -1232,10 +1232,10 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                                         }
                                         (elo < 216L &&
                                             ehi > 208L &&
-                                            (!(elo == 208L) || !(ehi == 216L) || !(xavA64CatchTopSrcOkP(ins, st) != null))) -> {
+                                            (!(elo == 208L) || !(ehi == 216L) || !((xavA64CatchTopSrcOkP(ins, st)) != null))) -> {
                                             return fnName + "@" + idx.toString() + ": catch top [x28 + 208] set to an unverified catch record"
                                         }
-                                        (elo == 208L && !inPat && xavA64CrecInstallSrcP(xavI1(ins), st) != null) -> {
+                                        (elo == 208L && !inPat && (xavA64CrecInstallSrcP(xavI1(ins), st)) != null) -> {
                                             return fnName + "@" + idx.toString() + ": catch record installed outside the verified catch-enter sequence"
                                         }
                                         else -> {
@@ -1245,7 +1245,7 @@ fun xavA64CheckStore(ins: List<Any?>, st: List<Any?>, strictP: Boolean, fnName: 
                                 }
                                 (base < 31L && !((crecM and xavBit(base)) == 0L)) -> {
                                     when {
-                                        !(xavA64CrecStoreOkP(ins, lo, st) != null) -> {
+                                        !((xavA64CrecStoreOkP(ins, lo, st)) != null) -> {
                                             return fnName + "@" + idx.toString() + ": unverified catch record field store at offset " + lo.toString()
                                         }
                                         !inPat -> {
@@ -1298,7 +1298,7 @@ private fun xavA64CdLoadErr(ins: List<Any?>, st: List<Any?>, fnName: String, idx
                 (di < 0L && !((cd and 2147483648L) == 0L) && xavA64FpLoadOpP(op)) -> {
                     val (isStk, boff) = xavA64StkBaseOff(b, st)
                     val lo = boff + xavA64LoadOff(ins)
-                    if (isStk != null && xavA64WordBitOverlapP(st[23], lo, lo + w, 8L) != null) {
+                    if (isStk != null && (xavA64WordBitOverlapP(st[23], lo, lo + w, 8L)) != null) {
                         return fnName + "@" + idx.toString() + ": call-clobbered dead register escapes into an FP/SIMD register"
                     } else {
                         return ""
@@ -1408,15 +1408,15 @@ fun xavA64StepCd(ins: List<Any?>, st: List<Any?>, wmask: Long, rmvM: XaiStrIntMa
                         val lo = boff + (if (op == "ldp-off") 8L * xavI4(ins) else 0L)
                         val r1 = xavI1(ins)
                         val r2 = xavI2(ins)
-                        val b1 = if (r1 >= 0L && r1 < 31L && xavA64WordBitOverlapP(es, lo, lo + 8L, 8L) != null) xavBit(r1) else 0L
-                        val b2 = if (r2 >= 0L && r2 < 31L && xavA64WordBitOverlapP(es, lo + 8L, lo + 16L, 8L) != null) xavBit(r2) else 0L
+                        val b1 = if (r1 >= 0L && r1 < 31L && (xavA64WordBitOverlapP(es, lo, lo + 8L, 8L)) != null) xavBit(r1) else 0L
+                        val b2 = if (r2 >= 0L && r2 < 31L && (xavA64WordBitOverlapP(es, lo + 8L, lo + 16L, 8L)) != null) xavBit(r2) else 0L
                         return cdKeep or (b1 or b2)
                     }
                 }
                 (xavA64LoadWidth(op) > 0L && xavA64DynIndex(ins) < 0L) -> {
                     val (isStk, boff) = xavA64StkBaseOff(xavI2(ins), st)
                     val lo = boff + xavA64LoadOff(ins)
-                    if (isStk != null && xavA64WordBitOverlapP(st[23], lo, lo + xavA64LoadWidth(op), 8L) != null) {
+                    if (isStk != null && (xavA64WordBitOverlapP(st[23], lo, lo + xavA64LoadWidth(op), 8L)) != null) {
                         return cdKeep or (wmask and 2147483647L)
                     } else {
                         return cdKeep
@@ -1643,7 +1643,7 @@ private fun xavA64ScanMvPub(imap: List<Any?>, i: Long, n: Long, l2b: XaiStrIntMa
                             tg == "rt_tail_guard") -> {
                             return Pair(true, ttgts)
                         }
-                        xavStrStartsWithP(tg, "rt_") != null -> {
+                        (xavStrStartsWithP(tg, "rt_")) != null -> {
                             return xavA64ScanMvPub(imap, i + 1L, n, l2b, cfgm, pub, ttgts)
                         }
                         !cfgm.containsKey(tg) -> {
@@ -1821,7 +1821,7 @@ private fun xavA64TgtMayMvP(tgt: Any?, mvPub: XaiStrSet, cfgm: Any?): Boolean {
         (tgt == "rt_call_clo" || tgt == "rt_b_funcall" || tgt == "rt_b_apply" || tgt == "rt_tail_guard") -> {
             return true
         }
-        xavStrStartsWithP(tgt, "rt_") != null -> {
+        (xavStrStartsWithP(tgt, "rt_")) != null -> {
             return null
         }
         mvPub.containsKey(tgt) -> {
@@ -1844,7 +1844,7 @@ private fun xavA64RtMvClrP(lbl: Any?): Boolean {
         byte(lbl, 0L) == 114L &&
         byte(lbl, 1L) == 116L &&
         byte(lbl, 2L) == 95L &&
-        run {
+        (run {
             when (byte(lbl, 3L)) {
                 97L -> {
                     (lbl == "rt_add2" || lbl == "rt_add2_fold" || lbl == "rt_alloc" || lbl == "rt_alloc_slow")
@@ -1928,7 +1928,7 @@ private fun xavA64RtMvClrP(lbl: Any?): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Step must-clear `[x28 + 224] == 0` state `clr` over block `imap[i..e)` under candidate must-clear set `sv`:
@@ -2023,7 +2023,7 @@ private fun xavA64MvClrPush(succs: List<Any?>, out: Boolean, addr: List<Any?>, i
         return Pair(inM, wl)
     } else {
         val sb = succs.first
-        val v = if (xavAmirHasBlkP(addr, sb) != null) null else out
+        val v = if ((xavAmirHasBlkP(addr, sb)) != null) null else out
         if (!inM.containsKey(sb)) {
             return xavA64MvClrPush(succs.second, out, addr, (inM + (sb to v)), Pair(sb, wl))
         } else {
@@ -2335,7 +2335,7 @@ private fun xavA64DeadBits(m: Long): Long {
 // unknown-offset pointers (xav-a64-link-load-kind, xav-a64-hdlv-dead) and no other store of a dead register passes.
 fun xavA64DeadSpillP(ins: List<Any?>, st: List<Any?>): Boolean {
     return ((ins.first == "str-x" || ins.first == "stur-x") &&
-        run {
+        (run {
             val r = xavI1(ins)
             (fixnump(r) != null &&
                 r >= 0L &&
@@ -2347,12 +2347,12 @@ fun xavA64DeadSpillP(ins: List<Any?>, st: List<Any?>): Boolean {
                 !st[15].containsKey(r) &&
                 fixnump(xavI2(ins)) != null &&
                 fixnump(xavI3(ins)) != null &&
-                run {
+                (run {
                     val (isStk, boff) = xavA64StkBaseOff(xavI2(ins), st)
                     val w = boff + xavI3(ins)
                     (isStk != null && (w and 7L) == 0L && w >= st[0])
-                } != null)
-        } != null)
+                }) != null)
+        }) != null)
 }
 
 // elig-m of a catch-handler entry: only x0, the delivered value, which on a trap edge is this function's own x0 and
@@ -2412,10 +2412,10 @@ fun xavA64MovwHi(op: Any?, imm: Long, hw: Long): Long {
 // tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 private fun xavA64ForgedCloConstP(r: Long, st: List<Any?>): Boolean {
     return (st[13].containsKey(r) &&
-        run {
+        (run {
             val c = st[13][r]
             (xavA64K48P(c) && (c and 7L) == 4L)
-        } != null)
+        }) != null)
 }
 
 // Mask of the lanes x0..x7 of `st` from lane `r` on that hold a forged closure constant (xav-a64-forged-clo-const-p).

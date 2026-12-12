@@ -218,7 +218,7 @@ func xaeSmvIdSub(_ tps: Any?, _ acc: Any?) -> Any? {
 
 /// Applies the compiler's alias pass to a declared type when the program has aliases (it skips the pass otherwise).
 func xaeSmvExpandType(_ te: Any?, _ sub: Any?, _ tbl: Any?) -> Any? {
-    if tbl[" al"] != nil {
+    if (tbl[" al"]) != nil {
         return xaeSmvTa(te, sub, [:], tbl, 64)
     } else {
         return te
@@ -468,7 +468,7 @@ func xaeSmvCheckOrAlts(_ alts: Any?, _ ref: Any?, _ allowAdt: Any?, _ tbl: Any?)
         return true
     } else if ({
         let vs = xaeSmvFlatVars([alts.0], allowAdt, tbl, [:])
-        return (Int64(vs.count) == Int64(ref.count) && xaeVarKeysInP(mapKeys(vs), ref) != nil)
+        return (Int64(vs.count) == Int64(ref.count) && (xaeVarKeysInP(mapKeys(vs), ref)) != nil)
     }()) != nil {
         return xaeSmvCheckOrAlts(alts.1, ref, allowAdt, tbl)
     } else {
@@ -584,7 +584,7 @@ func xaeSmvAnyAdtPat(_ stk: Any?, _ tbl: Any?) -> Any? {
 func xaeSmvAnyAdt(_ cls: Any?, _ tbl: Any?) -> Any? {
     if !pairp(cls) {
         return nil
-    } else if (pairp(cls.0) && xaeSmvAnyAdtPat([cls.0.0], tbl) != nil) {
+    } else if (pairp(cls.0) && (xaeSmvAnyAdtPat([cls.0.0], tbl)) != nil) {
         return true
     } else {
         return xaeSmvAnyAdt(cls.1, tbl)
@@ -654,11 +654,11 @@ func xaeSmvOrCheck(_ stk: Any?, _ tname: Any?, _ tbl: Any?, _ hasg: Any?, _ pres
                     return xaeRaise("Match error: unknown variant " + hn)
                 } else if !(v[0] == tname) {
                     return xaeRaise("Match error: variant " + hn + " does not belong to data type " + tname)
-                } else if !(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0)) != nil) {
+                } else if !((xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0))) != nil) {
                     return nil
                 } else if (preseen.index(forKey: hn) != nil) {
                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
-                } else if (!(hasg != nil) && xaeSmvMemberP(p, seenpats) != nil) {
+                } else if (!(hasg != nil) && (xaeSmvMemberP(p, seenpats)) != nil) {
                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
                 } else {
                     return xaeSmvOrCheck(
@@ -667,7 +667,7 @@ func xaeSmvOrCheck(_ stk: Any?, _ tname: Any?, _ tbl: Any?, _ hasg: Any?, _ pres
                         tbl,
                         hasg,
                         preseen,
-                        ((!(hasg != nil) && xaeSmvSimpleFieldsP(fargs, tbl) != nil) ? seen.merging([hn: true]) { _, new in new } : seen),
+                        ((!(hasg != nil) && (xaeSmvSimpleFieldsP(fargs, tbl)) != nil) ? seen.merging([hn: true]) { _, new in new } : seen),
                         (hasg != nil ? seenpats : (p, seenpats)),
                         owild
                     )
@@ -686,7 +686,7 @@ func xaeSmvOrCheck(_ stk: Any?, _ tname: Any?, _ tbl: Any?, _ hasg: Any?, _ pres
                 return xaeRaise("Match error: variant " + sn + " expects " + String(v[1]) + " fields, got 0")
             } else if (preseen.index(forKey: sn) != nil) {
                 return xaeRaise("Match error: duplicate pattern for variant " + sn)
-            } else if (!(hasg != nil) && xaeSmvMemberP(p, seenpats) != nil) {
+            } else if (!(hasg != nil) && (xaeSmvMemberP(p, seenpats)) != nil) {
                 return xaeRaise("Match error: duplicate pattern for variant " + sn)
             } else {
                 return xaeSmvOrCheck(
@@ -745,18 +745,18 @@ func xaeSmvAdtValidate(_ scls: Any?, _ tname: Any?, _ tbl: Any?, _ seen: Any?, _
                     return xaeRaise("Match error: unknown variant " + hn)
                 } else if !(v[0] == tname) {
                     return xaeRaise("Match error: variant " + hn + " does not belong to data type " + tname)
-                } else if !(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0)) != nil) {
+                } else if !((xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0))) != nil) {
                     return nil
                 } else if (seen.index(forKey: hn) != nil) {
                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
-                } else if (!(hasg != nil) && xaeSmvMemberP(pat, seenpats) != nil) {
+                } else if (!(hasg != nil) && (xaeSmvMemberP(pat, seenpats)) != nil) {
                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
                 } else {
                     return xaeSmvAdtValidate(
                         scls.1,
                         tname,
                         tbl,
-                        ((!(hasg != nil) && xaeSmvSimpleFieldsP(fargs, tbl) != nil) ? seen.merging([hn: true]) { _, new in new } : seen),
+                        ((!(hasg != nil) && (xaeSmvSimpleFieldsP(fargs, tbl)) != nil) ? seen.merging([hn: true]) { _, new in new } : seen),
                         (hasg != nil ? seenpats : (pat, seenpats)),
                         haswild
                     )
@@ -774,7 +774,7 @@ func xaeSmvAdtValidate(_ scls: Any?, _ tname: Any?, _ tbl: Any?, _ seen: Any?, _
                 return xaeRaise("Match error: variant " + sn + " expects " + String(v[1]) + " fields, got 0")
             } else if (seen.index(forKey: sn) != nil) {
                 return xaeRaise("Match error: duplicate pattern for variant " + sn)
-            } else if (!(hasg != nil) && xaeSmvMemberP(pat, seenpats) != nil) {
+            } else if (!(hasg != nil) && (xaeSmvMemberP(pat, seenpats)) != nil) {
                 return xaeRaise("Match error: duplicate pattern for variant " + sn)
             } else {
                 return xaeSmvAdtValidate(
@@ -927,7 +927,7 @@ func xaeSmvWildP(_ p: Any?, _ tbl: Any?) -> Bool {
 func xaeSmvWildRowP(_ rows: Any?, _ tbl: Any?) -> Any? {
     if rows == nil {
         return nil
-    } else if xaeSmvAllWildP(rows.0, tbl) != nil {
+    } else if (xaeSmvAllWildP(rows.0, tbl)) != nil {
         return true
     } else {
         return xaeSmvWildRowP(rows.1, tbl)
@@ -1003,7 +1003,7 @@ func xaeSmvExpandAlts(_ row: Any?, _ c: Int64, _ alts: Any?, _ acc: Any?) -> Any
 func xaeSmvFindCol(_ rows: Any?, _ c: Int64, _ ncols: Int64, _ tbl: Any?) -> Any? {
     if c >= ncols {
         return -1
-    } else if xaeSmvColNonwildP(rows, c, tbl) != nil {
+    } else if (xaeSmvColNonwildP(rows, c, tbl)) != nil {
         return c
     } else {
         return xaeSmvFindCol(rows, c + 1, ncols, tbl)
@@ -1082,7 +1082,7 @@ func xaeSmvExhaust(_ work: Any?, _ tbl: Any?, _ fntps: Any?) -> Any? {
         let rem = work.1
         if rows == nil {
             return nil
-        } else if xaeSmvWildRowP(rows, tbl) != nil {
+        } else if (xaeSmvWildRowP(rows, tbl)) != nil {
             return xaeSmvExhaust(rem, tbl, fntps)
         } else {
             let c = xaeSmvFindCol(rows, 0, xaeProperListLenLoop(types, 0), tbl)
@@ -1112,7 +1112,7 @@ func xaeSmvCheckExhaust(_ vs: Any?, _ seen: Any?, _ tname: String, _ scls: Any?,
         let vn = vs.0[0]
         let rows = xaeSmvUngRows(scls, vn, nil)
         if (rows != nil &&
-            xaeSmvExhaust([(rows, xaeSmvDomains(vs.0[2], drec[2], targs))], tbl, fntps) != nil) {
+            (xaeSmvExhaust([(rows, xaeSmvDomains(vs.0[2], drec[2], targs))], tbl, fntps)) != nil) {
             return xaeSmvCheckExhaust(vs.1, seen, tname, scls, targs, drec, tbl, fntps)
         } else {
             return xaeRaise("Non-exhaustive match on " + tname + ": missing variant " + vn)
@@ -1288,7 +1288,7 @@ func xaeSmvDistOrs(_ todo: Any?, _ done: Any?, _ cnt: Int64) -> Any? {
 /// into disjuncts lowered last-first, any other pattern is lowered as is.
 func xaeSmvArmChk(_ pat: Any?, _ allowAdt: Any?, _ tbl: Any?) -> Any? {
     xaeT18ChkNoDfltInOr(pat, nil)
-    if xaeSmvHasOrVars([pat], allowAdt, tbl) != nil {
+    if (xaeSmvHasOrVars([pat], allowAdt, tbl)) != nil {
         return xaeSmvPtChkList(reverse(xaeSmvDistOrs([pat], nil, 0)), allowAdt, tbl)
     } else {
         return xaeSmvPtChk(pat, allowAdt, tbl)
@@ -1357,7 +1357,7 @@ func xaeSmvAdtPatChkList(_ pats: Any?, _ tbl: Any?) -> Any? {
 
 /// Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
 func xaeSmvAdtArmChk(_ pat: Any?, _ tbl: Any?) -> Any? {
-    if xaeSmvHasOrVars([pat], true, tbl) != nil {
+    if (xaeSmvHasOrVars([pat], true, tbl)) != nil {
         return xaeSmvAdtPatChkList(reverse(xaeSmvDistOrs([pat], nil, 0)), tbl)
     } else {
         return xaeSmvAdtPatChk(pat, tbl)
@@ -1381,7 +1381,7 @@ func xaeSmvMatch(_ scrut: Any?, _ cls: Any?, _ ctx: Any?) -> Any? {
     let scls0 = xaeSmvSplitAll(cls, nil)
     let isTyped = xaeT18SmvTypedMatchP(scls0, tbl)
     let drec = (isTyped != nil ? nil : xaeSmvDetect(cls, tbl))
-    let allowAdt = (drec != nil || xaeSmvAnyAdt(cls, tbl) != nil)
+    let allowAdt = (drec != nil || (xaeSmvAnyAdt(cls, tbl)) != nil)
     let _d = xaeSmvCheckDups(scls0, allowAdt, tbl)
     if drec == nil {
         return xaeSmvArmsChk(reverse(scls0), allowAdt, tbl)
@@ -1471,7 +1471,7 @@ func xaeSmvDetectRecv(_ pcls: Any?, _ tbl: Any?) -> Any? {
 func xaeSmvAnyAdtRecv(_ pcls: Any?, _ tbl: Any?) -> Any? {
     if pcls == nil {
         return nil
-    } else if xaeSmvAnyAdtPat([pcls.0[0]], tbl) != nil {
+    } else if (xaeSmvAnyAdtPat([pcls.0[0]], tbl)) != nil {
         return true
     } else {
         return xaeSmvAnyAdtRecv(pcls.1, tbl)
@@ -1580,7 +1580,7 @@ func xaeSmvWalk(_ e: Any?, _ ctx: Any?) -> Any? {
                 xaeSmvWalkList(pr[2], ctx)
                 return xaeSmvRecvLoop(
                     reverse(pr[0]),
-                    ((xaeSmvDetectRecv(pr[0], rtbl)) != nil || xaeSmvAnyAdtRecv(pr[0], rtbl) != nil),
+                    ((xaeSmvDetectRecv(pr[0], rtbl)) != nil || (xaeSmvAnyAdtRecv(pr[0], rtbl)) != nil),
                     rtbl
                 )
             } else if (hn == "if-some" || hn == "when-some") {
@@ -2135,7 +2135,7 @@ func xaeTraitCycleStr(_ path: Any?, _ nm: String, _ acc: String) -> String {
 func xaeTraitTopoVisit(_ nm: String, _ nmap: Any?, _ path: Any?, _ done: Any?, _ acc: Any?) -> Any? {
     if (done.index(forKey: nm) != nil) {
         return (done, acc)
-    } else if xaeEffMemberP(nm, path) != nil {
+    } else if (xaeEffMemberP(nm, path)) != nil {
         return xaeRaise("Trait error: supertrait cycle: " + xaeTraitCycleStr(path, nm, nm))
     } else if !(nmap.index(forKey: nm) != nil) {
         return (done, acc)

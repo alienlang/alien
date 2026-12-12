@@ -27,9 +27,9 @@ fun xaBeX64MvPrescan(xs: Any?, cnt: Any?): Any? {
 // `"xfn_*"` plus an explicit fail-closed allowlist of live non-MV arithmetic/allocation/collection `rt_*` helpers.
 fun xaBeX64MvUserCallP(tgt: Any?): Any? {
     return (stringp(tgt) &&
-        (stringEqAt(tgt, 0L, "xfn_") != null ||
+        ((stringEqAt(tgt, 0L, "xfn_")) != null ||
             xaBeX64PeepRtSvP(tgt) != null ||
-            run {
+            (run {
                 when (tgt) {
                     "rt_cmp_i", "rt_alloc", "rt_alloc_clo", "rt_f64_box", "rt_f64_box_slow", "rt_f64_unbox", "rt_f64_from_i64_u", "rt_i64_to_val", "rt_u64_to_val", "rt_val_to_i64", "rt_rem_slot", "rt_b_map_has", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq", "rt_b_add", "rt_b_sub", "rt_b_mul", "rt_b_vec_set", "rt_b_vec_len", "rt_b_append", "rt_b_assoc", "rt_b_member" -> {
                         true
@@ -38,7 +38,7 @@ fun xaBeX64MvUserCallP(tgt: Any?): Any? {
                         null
                     }
                 }
-            } != null))
+            }) != null))
 }
 
 // Classify a direct call as forcing the marker live, killing it, or passing through its liveness.
@@ -349,7 +349,7 @@ fun xaBeX64MvAllLiveP(xs: Any?, svM: Any?): Any? {
             val ins = xs.first
             (ins.first == 150L && nth(1L, ins) == 224L && nth(2L, ins) == 0L)
         } -> {
-            if (xaBeX64MvScanLiveP(xs.second, svM) != null) {
+            if ((xaBeX64MvScanLiveP(xs.second, svM)) != null) {
                 return xaBeX64MvAllLiveP(xs.second, svM)
             } else {
                 return null
@@ -369,7 +369,7 @@ fun xaBeX64MvAnyDeadP(blks: Any?, i: Any?, nb: Any?, lblToBid: Any?, liveInM: An
     } else {
         val blk = blks[i.toInt()]
         val ftIn = (blk[3] != null && (i + 1L) < nb && (liveInM[i + 1L]) != null)
-        if (xaBeX64MvDeadInBlkP(blk[2], ftIn, lblToBid, liveInM, svM) != null) {
+        if ((xaBeX64MvDeadInBlkP(blk[2], ftIn, lblToBid, liveInM, svM)) != null) {
             return true
         } else {
             return xaBeX64MvAnyDeadP(blks, i - 1L, nb, lblToBid, liveInM, svM)
@@ -407,8 +407,8 @@ fun xaBeX64MvDeadInBlkP(revInsts: Any?, live: Any?, lblToBid: Any?, liveInM: Any
 fun xaBeX64DeadMvClear(ir: Any?, fr: Any?, svM: Any?): Any? {
     if (ir == null ||
         xaBeX64FrFramelessP(fr) != null ||
-        !(xaBeX64MvPrescan(ir, 0L) != null) ||
-        xaBeX64MvAllLiveP(ir, svM) != null) {
+        !((xaBeX64MvPrescan(ir, 0L)) != null) ||
+        (xaBeX64MvAllLiveP(ir, svM)) != null) {
         return ir
     } else {
         val sp = xaBeX64LvSplit(ir, null, null, 0L, null, null, null, null, null, emptyMap())
@@ -422,7 +422,7 @@ fun xaBeX64DeadMvClear(ir: Any?, fr: Any?, svM: Any?): Any? {
             val last = nb - 1L
             val deps = xaBeX64MvDepsVec(blks, last, nb, lblToBid, svM, null)
             val liveInM = xaBeX64MvSolve(deps, last, last, emptyMap(), 0L, null)
-            if (liveInM == null || !(xaBeX64MvAnyDeadP(blks, last, nb, lblToBid, liveInM, svM) != null)) {
+            if (liveInM == null || !((xaBeX64MvAnyDeadP(blks, last, nb, lblToBid, liveInM, svM)) != null)) {
                 return ir
             } else {
                 return xaBeX64MvEmitBlks(blks, last, nb, lblToBid, liveInM, svM, null)
@@ -481,7 +481,7 @@ fun xaBeX64PeepholeSvEx(irList: Any?, fr: Any?, hasJtblP: Any?, hasFpGetP: Any?,
             null
         )
         val pre = xaBeX64LlPrescan(p1, 2L, null, emptyMap())
-        val lc = if (nth(1L, pre) != null) xaBeX64LeaCse(p1, refM.first, null, null) else p1
+        val lc = if ((nth(1L, pre)) != null) xaBeX64LeaCse(p1, refM.first, null, null) else p1
         val rot = xaBeX64LoopLayout(lc, refM.first, coldFirst, nth(0L, pre), nth(2L, pre))
         val ref2 = xaBeX64CollectRefLbls(rot.first, ref0)
         val p2 = xaBeX64LivenessOptR3(
@@ -551,7 +551,7 @@ fun xaBeX64IrUsesRbpBelowP(ir: Any?, limit: Any?): Any? {
         ir == null -> {
             return null
         }
-        xaBeX64InsRbpBelowP(ir.first, limit) != null -> {
+        (xaBeX64InsRbpBelowP(ir.first, limit)) != null -> {
             return true
         }
         else -> {
@@ -607,7 +607,7 @@ fun xaBeX64TrimFrame(irList: Any?, fr: Any?): Any? {
         val newRawSub = newTot - topUsed
         if (newRawSub >= 0L &&
             newRawSub < oldRawSub &&
-            !(xaBeX64IrUsesRbpBelowP(irList, 0L - posProf) != null)) {
+            !((xaBeX64IrUsesRbpBelowP(irList, 0L - posProf)) != null)) {
             return xaBeX64PatchPrologueSub(irList, oldRawSub, newRawSub, null, null)
         } else {
             return irList
@@ -1295,7 +1295,7 @@ fun xaBeX64RemapCalleeSavedEx(ir0: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP:
         }
         xaBeX64FrSavedRawOffs(fr) == null -> {
             val ir = xaBeX64TcOvfLeafFwd(ir0)
-            if (xaBeX64RcsCanStripFrameP(ir, null) != null) {
+            if ((xaBeX64RcsCanStripFrameP(ir, null)) != null) {
                 return xaBeX64RcsStripFrame(ir, null, null)
             } else {
                 return ir
@@ -1317,7 +1317,7 @@ fun xaBeX64RemapCalleeSavedEx(ir0: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP:
                 val sp = xaBeX64LvSplit(irM, null, null, 0L, null, null, null, mvRetP, null, emptyMap())
                 val blksRaw = nth(0L, sp)
                 val lblToBid = nth(1L, sp)
-                val retMask = (if (nth(2L, sp) != null) 61759L else 61497L) and (131071L xor csMask)
+                val retMask = (if ((nth(2L, sp)) != null) 61759L else 61497L) and (131071L xor csMask)
                 if (blksRaw == null) {
                     return ir
                 } else {
@@ -1343,7 +1343,7 @@ fun xaBeX64RemapCalleeSavedEx(ir0: Any?, fr: Any?, cloSelfVids: Any?, hasFpGetP:
                             val irRw = if (oldHdr == newHdr) irRw0 else xaBeX64RcsPatchHdr(irRw0, oldHdr, newHdr, null)
                             if (!(hasCall != null) &&
                                 dropOffM.size == xaListLen(csList) &&
-                                xaBeX64RcsCanStripFrameP(irRw, null) != null) {
+                                (xaBeX64RcsCanStripFrameP(irRw, null)) != null) {
                                 return xaBeX64RcsStripFrame(irRw, null, null)
                             } else {
                                 return irRw
@@ -1483,8 +1483,8 @@ fun xaBeX64SwSubstBody(body: Any?, csCopyM: Any?, written: Any?, forbidWm: Any?,
             val wm = pi.second
             if (!((rm and 48L) == 0L) ||
                 !((wm and forbidWm) == 0L) ||
-                !(xaBeX64SwCsReadsOkP(rm, csCopyM) != null) ||
-                !(xaBeX64SwCsSrcsUnclobP(rm, csCopyM, written) != null)) {
+                !((xaBeX64SwCsReadsOkP(rm, csCopyM)) != null) ||
+                !((xaBeX64SwCsSrcsUnclobP(rm, csCopyM, written)) != null)) {
                 return listOf(null, null, 0L)
             } else {
                 val rw = if (csCopyM.size == 0L) ins else xaBeX64RcsSubstIns(ins, csCopyM)
@@ -1504,7 +1504,7 @@ private fun xaBeX64SwLocalTails(xs: Any?, m: Any?): Any? {
         return m
     } else {
         val ins = xs.first
-        if (ins.first == 0L && xaBeX64PeepLocalLblP(nth(1L, ins)) != null) {
+        if (ins.first == 0L && (xaBeX64PeepLocalLblP(nth(1L, ins))) != null) {
             val lbl = nth(1L, ins)
             return xaBeX64SwLocalTails(xs.second, if (m.containsKey(lbl)) m else (m + (lbl to xs.second)))
         } else {
@@ -1572,7 +1572,10 @@ fun xaBeX64SwSplitPro(xs: Any?, phase: Any?, preAcc: Any?, proAcc: Any?, nsp: An
             }
             4L -> {
                 when {
-                    (op == 3L && nth(1L, ins) == 5L && nth(2L, ins) < -8L && xaBeX64SwCsRegP(nth(3L, ins)) != null) -> {
+                    (op == 3L &&
+                        nth(1L, ins) == 5L &&
+                        nth(2L, ins) < -8L &&
+                        (xaBeX64SwCsRegP(nth(3L, ins))) != null) -> {
                         return xaBeX64SwSplitPro(xs.second, 4L, preAcc, Pair(ins, proAcc), nsp, spillM)
                     }
                     (op == 142L && nth(1L, ins) == 5L && nth(2L, ins) < -8L && nth(3L, ins) == 7L) -> {
@@ -1621,7 +1624,7 @@ fun xaBeX64SwParseEpi(xs: Any?, nrest: Any?): Any? {
             xs.first.first == 2L &&
             nth(2L, xs.first) == 5L &&
             nth(3L, xs.first) < 0L &&
-            xaBeX64SwCsRegP(nth(1L, xs.first)) != null) -> {
+            (xaBeX64SwCsRegP(nth(1L, xs.first))) != null) -> {
             return xaBeX64SwParseEpi(xs.second, nrest + 1L)
         }
         (xs.first == listOf(1L, 4L, 5L) &&
@@ -1634,7 +1637,7 @@ fun xaBeX64SwParseEpi(xs: Any?, nrest: Any?): Any? {
                 top == 21L -> {
                     return tm
                 }
-                (top == 7L && !(xaBeX64PeepLocalLblP(nth(1L, tm)) != null)) -> {
+                (top == 7L && !((xaBeX64PeepLocalLblP(nth(1L, tm))) != null)) -> {
                     return tm
                 }
                 else -> {
@@ -1686,7 +1689,7 @@ fun xaBeX64SwParseSplitExit(xs: Any?, k: Any?, acc: Any?, allowEmptyTailP: Any?)
         val ins = xs.first
         val op = ins.first
         when {
-            (op == 5L && xaBeX64PeepLocalLblP(nth(2L, ins)) != null) -> {
+            (op == 5L && (xaBeX64PeepLocalLblP(nth(2L, ins))) != null) -> {
                 val eb = xaBeX64SwParseExitBody(xs.second, 0L, null, allowEmptyTailP)
                 if (eb == null) {
                     return null
@@ -1733,8 +1736,8 @@ fun xaBeX64SwPrefixCands(xs: Any?, csCopyM: Any?, forbidWm: Any?, written: Any?,
                 }
             }
             (op == 1L &&
-                xaBeX64SwCsRegP(nth(1L, ins)) != null &&
-                xaBeX64SwCallerSrcP(nth(2L, ins)) != null &&
+                (xaBeX64SwCsRegP(nth(1L, ins))) != null &&
+                (xaBeX64SwCallerSrcP(nth(2L, ins))) != null &&
                 !(csCopyM.containsKey(nth(1L, ins))) &&
                 (written and (1L shl nth(2L, ins))) == 0L) -> {
                 return xaBeX64SwPrefixCands(
@@ -1748,7 +1751,7 @@ fun xaBeX64SwPrefixCands(xs: Any?, csCopyM: Any?, forbidWm: Any?, written: Any?,
             (op == 3L &&
                 nth(1L, ins) == 5L &&
                 nth(2L, ins) < -8L &&
-                xaBeX64SwCallerSrcP(nth(3L, ins)) != null &&
+                (xaBeX64SwCallerSrcP(nth(3L, ins))) != null &&
                 (written and (1L shl nth(3L, ins))) == 0L) -> {
                 return xaBeX64SwPrefixCands(xs.second, csCopyM, forbidWm or (1L shl nth(3L, ins)), written, candM)
             }
@@ -1757,7 +1760,7 @@ fun xaBeX64SwPrefixCands(xs: Any?, csCopyM: Any?, forbidWm: Any?, written: Any?,
                 if (pi != null &&
                     (pi.first and 48L) == 0L &&
                     (pi.second and forbidWm) == 0L &&
-                    xaBeX64SwCsReadsOkP(pi.first, csCopyM) != null) {
+                    (xaBeX64SwCsReadsOkP(pi.first, csCopyM)) != null) {
                     return xaBeX64SwPrefixCands(xs.second, csCopyM, forbidWm, written or pi.second, candM)
                 } else {
                     return candM
@@ -1777,7 +1780,7 @@ fun xaBeX64SwTrapBodyP(xs: Any?, k: Any?, r11DefP: Any?): Any? {
         val op = ins.first
         when {
             op == 9L -> {
-                return (xaBeX64GcdNoreturnLblP(nth(1L, ins)) != null && pairp(xs.second) && cadr(xs) == listOf(75L))
+                return ((xaBeX64GcdNoreturnLblP(nth(1L, ins))) != null && pairp(xs.second) && cadr(xs) == listOf(75L))
             }
             (op == 0L ||
                 op == 5L ||
@@ -1838,8 +1841,8 @@ fun xaBeX64SwCollectExits(xs: Any?, fullRest: Any?, candM: Any?, allowEmptyTailP
                 if (split == null) {
                     val m1 = run {
                         if (allowSplitP != null &&
-                            xaBeX64SwTrapBodyP(xs.second, 16L, null) != null &&
-                            xaBeX64PeepFlagsDeadNextP(xs.second, null, 16L) != null) {
+                            (xaBeX64SwTrapBodyP(xs.second, 16L, null)) != null &&
+                            (xaBeX64PeepFlagsDeadNextP(xs.second, null, 16L)) != null) {
                             (m + (nth(1L, ins) to "trap"))
                         } else {
                             m
@@ -1849,7 +1852,7 @@ fun xaBeX64SwCollectExits(xs: Any?, fullRest: Any?, candM: Any?, allowEmptyTailP
                 } else {
                     val index = if (tails == null) xaBeX64SwLocalTails(fullRest, emptyMap()) else tails
                     val target = index[nth(3L, split)]
-                    val m1 = if (xaBeX64PeepFlagsDeadNextP(target, null, 16L) != null) (m + (nth(1L, ins) to split)) else m
+                    val m1 = if ((xaBeX64PeepFlagsDeadNextP(target, null, 16L)) != null) (m + (nth(1L, ins) to split)) else m
                     return xaBeX64SwCollectExits(xs.second, fullRest, candM, allowEmptyTailP, allowSplitP, index, m1)
                 }
             }
@@ -1867,7 +1870,8 @@ fun xaBeX64SwBuildStub(spec: Any?, csCopyM: Any?, forbidWm: Any?, sunkMovs: Any?
         val eb = spec.second
         val term = eb.second
         val sb = xaBeX64SwSubstBody(eb.first, csCopyM, 0L, 61496L, true, null)
-        if (nth(0L, sb) != null && (allowEmptyTailP != null || !(term.first == 7L) || pairp(nth(1L, sb)))) {
+        if ((nth(0L, sb)) != null &&
+            (allowEmptyTailP != null || !(term.first == 7L) || pairp(nth(1L, sb)))) {
             return listOf("direct", nth(1L, sb), term)
         } else {
             return null
@@ -1879,11 +1883,11 @@ fun xaBeX64SwBuildStub(spec: Any?, csCopyM: Any?, forbidWm: Any?, sunkMovs: Any?
         val eb = nth(4L, spec)
         val term = eb.second
         val sb1 = xaBeX64SwSubstBody(chkBody, csCopyM, 0L, forbidWm, null, null)
-        if (!(nth(0L, sb1) != null)) {
+        if (!((nth(0L, sb1)) != null)) {
             return null
         } else {
             val sb2 = xaBeX64SwSubstBody(eb.first, csCopyM, nth(2L, sb1), 61496L, true, null)
-            if (nth(0L, sb2) != null &&
+            if ((nth(0L, sb2)) != null &&
                 (allowEmptyTailP != null || !(term.first == 7L) || pairp(nth(1L, sb2)))) {
                 return listOf("split", nth(1L, sb1), cc2, lfrm, nth(1L, sb2), term, reverse(sunkMovs), csCopyM)
             } else {
@@ -1929,15 +1933,15 @@ fun xaBeX64SwScanPrefix(xs: Any?, cleanExits: Any?, csCopyM: Any?, sunkMovs: Any
                             return best
                         } else {
                             val pfx1 = Pair(listOf("sw-br", nth(1L, ins), lex, built), pfxAcc)
-                            val nbest = if (xaBeX64PeepFlagsDeadNextP(r1, null, 16L) != null) listOf(pfx1, r1, reverse(sunkMovs)) else best
+                            val nbest = if ((xaBeX64PeepFlagsDeadNextP(r1, null, 16L)) != null) listOf(pfx1, r1, reverse(sunkMovs)) else best
                             return xaBeX64SwScanPrefix(r1, cleanExits, csCopyM, sunkMovs, forbidWm, written, allowEt, pfx1, nbest)
                         }
                     }
                 }
             }
             (op == 1L &&
-                xaBeX64SwCsRegP(nth(1L, ins)) != null &&
-                xaBeX64SwCallerSrcP(nth(2L, ins)) != null &&
+                (xaBeX64SwCsRegP(nth(1L, ins))) != null &&
+                (xaBeX64SwCallerSrcP(nth(2L, ins))) != null &&
                 !(csCopyM.containsKey(nth(1L, ins))) &&
                 (written and (1L shl nth(2L, ins))) == 0L) -> {
                 return xaBeX64SwScanPrefix(
@@ -1955,7 +1959,7 @@ fun xaBeX64SwScanPrefix(xs: Any?, cleanExits: Any?, csCopyM: Any?, sunkMovs: Any
             (op == 3L &&
                 nth(1L, ins) == 5L &&
                 nth(2L, ins) < -8L &&
-                xaBeX64SwCallerSrcP(nth(3L, ins)) != null &&
+                (xaBeX64SwCallerSrcP(nth(3L, ins))) != null &&
                 (written and (1L shl nth(3L, ins))) == 0L) -> {
                 return xaBeX64SwScanPrefix(
                     r1,
@@ -1974,7 +1978,7 @@ fun xaBeX64SwScanPrefix(xs: Any?, cleanExits: Any?, csCopyM: Any?, sunkMovs: Any
                 if (pi != null &&
                     (pi.first and 48L) == 0L &&
                     (pi.second and forbidWm) == 0L &&
-                    xaBeX64SwCsReadsOkP(pi.first, csCopyM) != null) {
+                    (xaBeX64SwCsReadsOkP(pi.first, csCopyM)) != null) {
                     val rw = if (csCopyM.size == 0L) ins else xaBeX64RcsSubstIns(ins, csCopyM)
                     return xaBeX64SwScanPrefix(
                         r1,
@@ -2116,10 +2120,10 @@ fun xaBeX64FnHasMvCallLoop(blks: Any?, i: Any?, n: Any?, useCntM: Any?): Any? {
         i >= n -> {
             return null
         }
-        run {
+        (run {
             val insts = xaAirBlkInsts(xaAirVBlkAt(blks, i))
             xaBeX64BlkHasMvDstP(insts, 0L, xaAirVNinsts(insts), useCntM)
-        } != null -> {
+        }) != null -> {
             return true
         }
         else -> {
@@ -2162,7 +2166,7 @@ fun xaBeX64SwFcSetup(xs: Any?, idx: Any?, k: Any?, csMap: Any?, svM: Any?, noMvR
         val ins = xs.first
         val op = ins.first
         when {
-            (op == 9L && xaBeX64SwFcCalleeOkP(nth(1L, ins), svM, noMvRxP) != null) -> {
+            (op == 9L && (xaBeX64SwFcCalleeOkP(nth(1L, ins), svM, noMvRxP)) != null) -> {
                 return listOf(reverse(acc), nth(1L, ins), idx + 1L, xs.second)
             }
             (k >= 4L || op == 76L || op == 140L) -> {
@@ -2173,7 +2177,7 @@ fun xaBeX64SwFcSetup(xs: Any?, idx: Any?, k: Any?, csMap: Any?, svM: Any?, noMvR
                 if (pi != null &&
                     (pi.first and 48L) == 0L &&
                     (pi.second and 61496L) == 0L &&
-                    xaBeX64SwCsReadsOkP(pi.first, csMap) != null) {
+                    (xaBeX64SwCsReadsOkP(pi.first, csMap)) != null) {
                     val rw = xaBeX64RcsSubstIns(ins, csMap)
                     if (rw == "drop") {
                         return xaBeX64SwFcSetup(xs.second, idx + 1L, k + 1L, csMap, svM, noMvRxP, writtenM, acc)
@@ -2213,8 +2217,8 @@ fun xaBeX64SwFcCheck(xs: Any?, idx: Any?, k: Any?, saveArgsM: Any?, acc: Any?): 
         when {
             (op == 5L &&
                 k > 0L &&
-                xaBeX64PeepLocalLblP(nth(2L, ins)) != null &&
-                xaBeX64PeepFlagsDeadNextP(xs.second, null, 12L) != null) -> {
+                (xaBeX64PeepLocalLblP(nth(2L, ins))) != null &&
+                (xaBeX64PeepFlagsDeadNextP(xs.second, null, 12L)) != null) -> {
                 return listOf(reverse(acc), nth(1L, ins), nth(2L, ins), idx + 1L, xs.second)
             }
             k >= 4L -> {
@@ -2254,7 +2258,7 @@ fun xaBeX64SwParseFastCall(rem: Any?, lcont: Any?, csMap: Any?, svM: Any?, noMvR
                     val eb = xaBeX64SwParseExitBody(retFound.second, 0L, null, null)
                     if (eb != null && eb.second.first == 21L) {
                         val sb = xaBeX64SwSubstBody(eb.first, emptyMap(), 0L, 61496L, true, null)
-                        if (nth(0L, sb) != null) {
+                        if ((nth(0L, sb)) != null) {
                             return listOf(nth(0L, su), nth(1L, su), nth(0L, ck), nth(1L, ck), nth(1L, sb), nth(3L, ck))
                         } else {
                             return null
@@ -2453,7 +2457,7 @@ fun xaBeX64SwRewritePfx(xs: Any?, pro: Any?, rem: Any?, airLFn: Any?, fr: Any?, 
                             airLFn != null &&
                             run {
                                 val blks = xaAirFnBlocks(airLFn)
-                                !(xaBeX64FnHasMvCallLoop(blks, 0L, xaAirVNblks(blks), useCntM) != null)
+                                !((xaBeX64FnHasMvCallLoop(blks, 0L, xaAirVNblks(blks), useCntM)) != null)
                             } &&
                             !(xaBeX64IrReadsMvP(rem) != null))
                         val fc = run {
@@ -2491,7 +2495,7 @@ fun xaBeX64SwRewritePfx(xs: Any?, pro: Any?, rem: Any?, airLFn: Any?, fr: Any?, 
                             val a2 = if ((kArgs and 1L) == 0L) Pair(listOf(12L, 4L, 8L), a1) else a1
                             val a3 = Pair(listOf(9L, nth(1L, fc)), xaRevPrepend(nth(0L, fc), a2))
                             val a4 = Pair(listOf(5L, xaBeX64InvertCc(nth(3L, fc)), plbl), xaRevPrepend(nth(2L, fc), a3))
-                            val fcSvP = (xaBeX64PeepRtSvP(nth(1L, fc)) != null || (svM != null && svM.containsKey(nth(1L, fc))))
+                            val fcSvP = ((xaBeX64PeepRtSvP(nth(1L, fc))) != null || (svM != null && svM.containsKey(nth(1L, fc))))
                             val retBody = if (fcSvP != null) xaBeX64SwDropMvclr(nth(4L, fc), null) else nth(4L, fc)
                             val a5 = Pair(listOf(21L), Pair(listOf(19L, 5L), Pair(listOf(1L, 4L, 5L), xaRevPrepend(retBody, a4))))
                             val a6 = xaBeX64SwReloadArgs(saveArgs, 0L, Pair(listOf(0L, plbl), a5))
@@ -2656,7 +2660,7 @@ fun xaBeX64ColdLblSet(ord: Any?, blks: Any?, bjoinM: Any?, blkLblMap: Any?, m: A
         val blk = xaAirVBlkAt(blks, bid)
         val coldP = (!(bid == 0L) &&
             pairp(xaAirBlkAttrs(blk)) &&
-            xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold") != null)
+            (xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) != null)
         return xaBeX64ColdLblSet(
             ord.second,
             blks,
@@ -2676,9 +2680,9 @@ fun xaBeX64ExtTailLbls(xs: Any?, m: Any?): Any? {
         val i0 = xs.first
         val i1 = xs.second.first
         if (i0.first == 0L &&
-            xaBeX64PeepLocalLblP(nth(1L, i0)) != null &&
+            (xaBeX64PeepLocalLblP(nth(1L, i0))) != null &&
             i1.first == 7L &&
-            !(xaBeX64PeepLocalLblP(nth(1L, i1)) != null) &&
+            !((xaBeX64PeepLocalLblP(nth(1L, i1))) != null) &&
             !(nth(1L, i1) == "rt_tail_guard") &&
             !(nth(1L, i1) == "rt_tail_guard_chk")) {
             return xaBeX64ExtTailLbls(xs.second, (m + (nth(1L, i0) to nth(1L, i1))))
@@ -2869,9 +2873,9 @@ fun xaBeX64CcwSplitColdLoop(xs: Any?, coldM: Any?, seenCold: Any?, acc: Any?): A
             }
             0L -> {
                 val sc = (seenCold != null || coldM.containsKey(nth(1L, ins)))
-                if (sc != null && !(xaBeX64CcwBlkCallfreeP(xs.second, -1L) != null)) {
+                if (sc != null && !((xaBeX64CcwBlkCallfreeP(xs.second, -1L)) != null)) {
                     return (pairp(acc) &&
-                        run {
+                        (run {
                             when (acc.first.first) {
                                 7L, 8L, 21L, 60L, 75L -> {
                                     Pair(reverse(acc), xs)
@@ -2880,7 +2884,7 @@ fun xaBeX64CcwSplitColdLoop(xs: Any?, coldM: Any?, seenCold: Any?, acc: Any?): A
                                     null
                                 }
                             }
-                        } != null)
+                        }) != null)
                 } else {
                     return xaBeX64CcwSplitColdLoop(xs.second, coldM, sc, Pair(ins, acc))
                 }
@@ -3361,8 +3365,8 @@ fun xaBeX64CcwColdFdeadOkP(xs: Any?, hcM: Any?): Any? {
             return true
         }
         (xs.first.first == 0L && hcM.containsKey(nth(1L, xs.first))) -> {
-            return (xaBeX64PeepFlagsDeadNextP(xs.second, null, 12L) != null &&
-                xaBeX64CcwColdFdeadOkP(xs.second, hcM) != null)
+            return ((xaBeX64PeepFlagsDeadNextP(xs.second, null, 12L)) != null &&
+                (xaBeX64CcwColdFdeadOkP(xs.second, hcM)) != null)
         }
         else -> {
             return xaBeX64CcwColdFdeadOkP(xs.second, hcM)
@@ -3400,7 +3404,7 @@ fun xaBeX64CcwR11DeadP(xs: Any?, lvL2b: Any?, lvIn: Any?, fuel: Any?): Any? {
                 val bid = lvL2b[nth(2L, ins)]
                 return (bid != null &&
                     (xaBeX64LvGet(lvIn, bid) and 2048L) == 0L &&
-                    xaBeX64CcwR11DeadP(xs.second, lvL2b, lvIn, fuel - 1L) != null)
+                    (xaBeX64CcwR11DeadP(xs.second, lvL2b, lvIn, fuel - 1L)) != null)
             }
             ((op == 4L || op == 15L || op == 16L || op == 70L) && nth(1L, ins) == 11L) -> {
                 return true
@@ -3528,7 +3532,7 @@ fun xaBeX64CcwRwHot(xs: Any?, csOffs: Any?, csRemap: Any?, rawRemap: Any?, hcLbl
                         pairp(xs.second) &&
                         xs.second.first.first == 10L &&
                         nth(1L, xs.second.first) == 11L &&
-                        xaBeX64CcwR11DeadP(xs.second.second, lvL2b, lvIn, 16L) != null) {
+                        (xaBeX64CcwR11DeadP(xs.second.second, lvL2b, lvIn, 16L)) != null) {
                         return xaBeX64CcwRwHot(
                             xs.second.second,
                             csOffs,
@@ -3820,7 +3824,7 @@ fun xaBeX64CcwDefFix(hotBody: Any?, csOffs: Any?, csAllM: Any?, coldLbls: Any?, 
             hotBody, csOffs, csAllM, coldLbls, hotLbls, reachM, mustM, mayM, hcR, hcM,
             hcY, true, 0L, 0L, null
         )
-        if (nth(6L, r) != null) {
+        if ((nth(6L, r)) != null) {
             return xaBeX64CcwDefFix(
                 hotBody,
                 csOffs,
@@ -4080,7 +4084,7 @@ fun xaBeX64CcwColdGcsOkP(xs: Any?, gcFloor: Any?, extraHi: Any?, wrM: Any?, maxK
             (op == 9L && maxK > 0L && curHdr < maxK) -> {
                 return null
             }
-            run {
+            (run {
                 when (op) {
                     14L -> {
                         (nth(2L, ins) == 5L && nth(3L, ins) >= gcFloor && nth(3L, ins) < extraHi)
@@ -4101,7 +4105,7 @@ fun xaBeX64CcwColdGcsOkP(xs: Any?, gcFloor: Any?, extraHi: Any?, wrM: Any?, maxK
                         null
                     }
                 }
-            } != null -> {
+            }) != null -> {
                 return null
             }
             else -> {
@@ -4139,7 +4143,7 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
         } else {
             val hotIr = sc.first
             val coldIr = sc.second
-            if (!(xaBeX64CcwCheckCold(coldIr, null) != null)) {
+            if (!((xaBeX64CcwCheckCold(coldIr, null)) != null)) {
                 return Pair(ir, cmod)
             } else {
                 val sp = xaBeX64CcwSplitPro(hotIr, 0L, null, null, 0L, null)
@@ -4157,7 +4161,7 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
                     val gcFloor = if (xaBeX64FrCountedP(fr) != null) -8L - (8L * nTot) else -8L - (8L * kCs)
                     val extraGcOk = (proUse != null &&
                         (!(unrollP != null) ||
-                            xaBeX64CcwColdGcsOkP(coldIr, gcFloor, -8L - (8L * kCs), emptyMap(), 0L, 0L) != null))
+                            (xaBeX64CcwColdGcsOkP(coldIr, gcFloor, -8L - (8L * kCs), emptyMap(), 0L, 0L)) != null))
                     val csSet = xaBeX64CcwCsSet(csOffs, emptyMap())
                     val ec = xaBeX64CcwPeelEntryCopies(hotBody, csSet, emptyMap())
                     val entryCopyM = ec.first
@@ -4180,13 +4184,13 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
                             val takenM = nth(1L, ca)
                             val rawOffs = mapKeys(rawM)
                             val rawRemap = xaBeX64CcwAssignRaw(rawOffs, usedM, entryArgM, takenM, emptyMap())
-                            if (rawRemap == null || !(xaBeX64CcwColdFdeadOkP(coldIr, hcM) != null)) {
+                            if (rawRemap == null || !((xaBeX64CcwColdFdeadOkP(coldIr, hcM)) != null)) {
                                 return Pair(ir, cmod)
                             } else {
                                 val lvSp = xaBeX64LvSplit(ir, null, null, 0L, null, null, null, null, null, emptyMap())
                                 val lvBlksRaw = nth(0L, lvSp)
                                 val lvL2b = nth(1L, lvSp)
-                                val lvRmask = if (nth(2L, lvSp) != null) 61759L else 61497L
+                                val lvRmask = if ((nth(2L, lvSp)) != null) 61759L else 61497L
                                 val lvBlks = if (lvBlksRaw == null) null else xaBeX64LvPrepBlks(lvBlksRaw, lvL2b, callArityM, lvRmask, null)
                                 val lvIn = if (lvBlks == null) null else xaBeX64LvSolve(lvBlks, lvBlks.size)
                                 if (lvIn == null) {
@@ -4223,7 +4227,7 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
                                             16L
                                         )
                                         if (hdefs == null ||
-                                            !(xaBeX64CcwHcDefsOkP(hcTgts, csAllM, lvL2b, lvIn, nth(0L, hdefs), nth(1L, hdefs), nth(2L, hdefs)) != null)) {
+                                            !((xaBeX64CcwHcDefsOkP(hcTgts, csAllM, lvL2b, lvIn, nth(0L, hdefs), nth(1L, hdefs), nth(2L, hdefs))) != null)) {
                                             return Pair(ir, cmod)
                                         } else {
                                             val hotRw = xaBeX64CcwRwHot(hotBody, csOffs, csRemap, rawRemap, hcLblM, lvL2b, lvIn, null)
@@ -4268,7 +4272,7 @@ private fun xaBeX64CrfMatchSaves(xs: Any?, seen: Any?, acc: Any?): Any? {
         xs.first.first == 3L &&
         nth(1L, xs.first) == 5L &&
         nth(2L, xs.first) < -8L &&
-        xaBeX64CrfCsP(nth(3L, xs.first)) != null &&
+        (xaBeX64CrfCsP(nth(3L, xs.first))) != null &&
         !(seen.containsKey(nth(3L, xs.first)))) {
         val off = nth(2L, xs.first)
         val r = nth(3L, xs.first)
@@ -4371,7 +4375,7 @@ private fun xaBeX64CrfAnySpbpP(args: Any?, op: Any?, p: Any?): Any? {
     } else {
         val a = args.first
         val isReg = (numberp(a) &&
-            run {
+            (run {
                 when (op) {
                     1L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L, 37L, 56L, 69L, 78L, 139L, 189L, 163L -> {
                         (p == 1L || p == 2L)
@@ -4411,7 +4415,7 @@ private fun xaBeX64CrfAnySpbpP(args: Any?, op: Any?, p: Any?): Any? {
                         true
                     }
                 }
-            } != null)
+            }) != null)
         if (isReg != null && (a == 4L || a == 5L)) {
             return true
         } else {
@@ -4636,7 +4640,7 @@ private fun xaBeX64CrfScan(xs: Any?, lbls: Any?, proSaves: Any?, hasRetCall: Any
                 )
             }
             op == 9L -> {
-                if (xaBeX64NoreturnRtP(nth(1L, ins)) != null) {
+                if ((xaBeX64NoreturnRtP(nth(1L, ins))) != null) {
                     return xaBeX64CrfScan(xs.second, lbls, proSaves, hasRetCall, true, hasTrapJmp, usedCs)
                 } else {
                     return xaBeX64CrfScan(xs.second, lbls, proSaves, true, hasTrapCall, hasTrapJmp, usedCs)
@@ -4726,12 +4730,12 @@ private fun xaBeX64CrfAllTailP(xs: Any?, saves: Any?): Any? {
             (op == 59L || op == 60L || op == 53L) -> {
                 return null
             }
-            (op == 9L && !(xaBeX64NoreturnRtP(nth(1L, xs.first)) != null)) -> {
+            (op == 9L && !((xaBeX64NoreturnRtP(nth(1L, xs.first))) != null)) -> {
                 val tgt = nth(1L, xs.first)
                 return (stringp(tgt) &&
-                    !(tgt.size >= 3L && stringEqAt(tgt, 0L, "rt_") != null) &&
+                    !(tgt.size >= 3L && (stringEqAt(tgt, 0L, "rt_")) != null) &&
                     (xaBeX64CrfMatchEpi(xs.second, saves)) != null &&
-                    xaBeX64CrfAllTailP((xaBeX64CrfMatchEpi(xs.second, saves)).second, saves) != null)
+                    (xaBeX64CrfAllTailP((xaBeX64CrfMatchEpi(xs.second, saves)).second, saves)) != null)
             }
             else -> {
                 return xaBeX64CrfAllTailP(xs.second, saves)
@@ -4762,7 +4766,7 @@ private fun xaBeX64CrfRewrite(xs: Any?, saves: Any?, proRev: Any?, epiRev: Any?,
                 append(proRev, acc)
             )
         }
-        (tailOpt != null && xs.first.first == 9L && !(xaBeX64NoreturnRtP(nth(1L, xs.first)) != null)) -> {
+        (tailOpt != null && xs.first.first == 9L && !((xaBeX64NoreturnRtP(nth(1L, xs.first))) != null)) -> {
             val em = xaBeX64CrfMatchEpi(xs.second, saves)
             return xaBeX64CrfRewrite(
                 em.second,
@@ -4791,7 +4795,7 @@ private fun xaBeX64CrfRewrite(xs: Any?, saves: Any?, proRev: Any?, epiRev: Any?,
                 Pair(listOf(21L), append(epiRev, acc))
             )
         }
-        (padTraps != null && xs.first.first == 9L && xaBeX64NoreturnRtP(nth(1L, xs.first)) != null) -> {
+        (padTraps != null && xs.first.first == 9L && (xaBeX64NoreturnRtP(nth(1L, xs.first))) != null) -> {
             return xaBeX64CrfRewrite(
                 xs.second,
                 saves,
@@ -4912,19 +4916,19 @@ private fun xaBeX64PpRcxShiftOnlyP(xs: Any?, ltM: Any?, fuel: Long, singleRetP: 
         val op = ins.first
         when {
             (op == 57L || op == 58L || op == 67L) -> {
-                return (!(cadr(ins) == 1L) && xaBeX64PpConstRetP(1L, xs.second, 8L, singleRetP) != null)
+                return (!(cadr(ins) == 1L) && (xaBeX64PpConstRetP(1L, xs.second, 8L, singleRetP)) != null)
             }
             (op == 10L || op == 12L || op == 11L || op == 4L) -> {
-                return (!(cadr(ins) == 1L) && xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP) != null)
+                return (!(cadr(ins) == 1L) && (xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP)) != null)
             }
             op == 22L -> {
                 return (!(cadr(ins) == 1L) &&
                     !(nth(2L, ins) == 1L) &&
-                    xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP) != null)
+                    (xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP)) != null)
             }
             (op == 5L || op == 6L) -> {
-                return (xaBeX64PpDeadAtLblP(1L, nth(2L, ins), ltM, singleRetP) != null &&
-                    xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP) != null)
+                return ((xaBeX64PpDeadAtLblP(1L, nth(2L, ins), ltM, singleRetP)) != null &&
+                    (xaBeX64PpRcxShiftOnlyP(xs.second, ltM, fuel - 1L, singleRetP)) != null)
             }
             else -> {
                 return null
@@ -4948,7 +4952,7 @@ private fun xaBeX64PpSkipIndep(r: Any?, xs: Any?, ltM: Any?, fuel: Long, singleR
             (op == 51L || op == 191L) -> {
                 return xaBeX64PpSkipIndep(r, xs.second, ltM, fuel - 1L, singleRetP, Pair(ins, acc))
             }
-            ((op == 5L || op == 6L) && xaBeX64PpDeadAtTgtP(r, nth(2L, ins), ltM, singleRetP) != null) -> {
+            ((op == 5L || op == 6L) && (xaBeX64PpDeadAtTgtP(r, nth(2L, ins), ltM, singleRetP)) != null) -> {
                 return xaBeX64PpSkipIndep(r, xs.second, ltM, fuel - 1L, singleRetP, Pair(ins, acc))
             }
             ((op == 1L ||
@@ -4998,21 +5002,21 @@ private fun xaBeX64PpTryU16Mask(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?
         when {
             ((op2 == 5L || op2 == 6L) &&
                 (cadr(i2) == "e" || cadr(i2) == "ne") &&
-                xaBeX64PpFlagsDeadP(r2.second, 16L) != null &&
-                xaBeX64PpFlagsDeadP(ltM[nth(2L, i2)], 16L) != null &&
-                xaBeX64PpDeadAtTgtP(r, nth(2L, i2), ltM, singleRetP) != null &&
-                xaBeX64PpOverwritesSoonSrP(r, r2.second, ltM, 24L, singleRetP) != null) -> {
+                (xaBeX64PpFlagsDeadP(r2.second, 16L)) != null &&
+                (xaBeX64PpFlagsDeadP(ltM[nth(2L, i2)], 16L)) != null &&
+                (xaBeX64PpDeadAtTgtP(r, nth(2L, i2), ltM, singleRetP)) != null &&
+                (xaBeX64PpOverwritesSoonSrP(r, r2.second, ltM, 24L, singleRetP)) != null) -> {
                 return Pair(listOf(i2, listOf(28L, r, r), ins), r2.second)
             }
             ((op2 == 144L || op2 == 39L) &&
                 nth(3L, i2) == r &&
                 !(nth(1L, i2) == r) &&
-                xaBeX64PpOverwritesSoonSrP(r, r2.second, ltM, 40L, singleRetP) != null &&
-                xaBeX64PpFlagsDeadP(r2.second, 16L) != null) -> {
+                (xaBeX64PpOverwritesSoonSrP(r, r2.second, ltM, 40L, singleRetP)) != null &&
+                (xaBeX64PpFlagsDeadP(r2.second, 16L)) != null) -> {
                 return Pair(listOf(i2, ins), r2.second)
             }
             else -> {
-                val sk = if (xaBeX64PpFlagsDeadP(r2, 16L) != null) xaBeX64PpSkipIndep(r, r2, ltM, 24L, singleRetP, null) else null
+                val sk = if ((xaBeX64PpFlagsDeadP(r2, 16L)) != null) xaBeX64PpSkipIndep(r, r2, ltM, 24L, singleRetP, null) else null
                 if (sk == null) {
                     return null
                 } else {
@@ -5027,8 +5031,8 @@ private fun xaBeX64PpTryU16Mask(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?
                         pairp(c2.second) &&
                         (cadr(c2).first == 5L || cadr(c2).first == 6L) &&
                         (cadr(cadr(c2)) == "e" || cadr(cadr(c2)) == "ne") &&
-                        xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(c2)), ltM, singleRetP) != null &&
-                        xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(c2))], 16L) != null)) {
+                        (xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(c2)), ltM, singleRetP)) != null &&
+                        (xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(c2))], 16L)) != null)) {
                         return null
                     } else {
                         val k1 = nth(2L, ci)
@@ -5037,8 +5041,8 @@ private fun xaBeX64PpTryU16Mask(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?
                         val r3 = c2.second.second
                         val mid = xaAppendFast(preRev, listOf(ins))
                         when {
-                            (xaBeX64PpOverwritesSoonSrP(r, r3, ltM, 8L, singleRetP) != null &&
-                                xaBeX64PpFlagsDeadP(r3, 16L) != null) -> {
+                            ((xaBeX64PpOverwritesSoonSrP(r, r3, ltM, 8L, singleRetP)) != null &&
+                                (xaBeX64PpFlagsDeadP(r3, 16L)) != null) -> {
                                 return Pair(Pair(j1, Pair(listOf(10L, r, sk1), mid)), r3)
                             }
                             (pairp(r3) &&
@@ -5050,10 +5054,10 @@ private fun xaBeX64PpTryU16Mask(ins: Any?, r1: Any?, ltM: Any?, singleRetP: Any?
                                 pairp(r3.second) &&
                                 (cadr(r3).first == 5L || cadr(r3).first == 6L) &&
                                 (cadr(cadr(r3)) == "e" || cadr(cadr(r3)) == "ne") &&
-                                xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(r3)), ltM, singleRetP) != null &&
-                                xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(r3))], 16L) != null &&
-                                xaBeX64PpFlagsDeadP(r3.second.second, 16L) != null &&
-                                xaBeX64PpOverwritesSoonSrP(r, r3.second.second, ltM, 16L, singleRetP) != null) -> {
+                                (xaBeX64PpDeadAtTgtP(r, nth(2L, cadr(r3)), ltM, singleRetP)) != null &&
+                                (xaBeX64PpFlagsDeadP(ltM[nth(2L, cadr(r3))], 16L)) != null &&
+                                (xaBeX64PpFlagsDeadP(r3.second.second, 16L)) != null &&
+                                (xaBeX64PpOverwritesSoonSrP(r, r3.second.second, ltM, 16L, singleRetP)) != null) -> {
                                 val k2 = nth(2L, r3.first)
                                 val sk2 = if (k2 >= 32768L) k2 - 65536L else k2
                                 val j2 = cadr(r3)
@@ -5087,15 +5091,15 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 (r1.first.first == 5L || r1.first.first == 6L) &&
                 pairp(r1.second) &&
                 cadr(r1).first == 12L &&
-                run {
+                (run {
                     val r = cadr(ins)
                     val k = nth(2L, ins)
                     val j = r1.first
                     val subi = cadr(r1)
                     (cadr(subi) == r &&
                         nth(2L, subi) == k &&
-                        xaBeX64PpDeadAtLblP(r, nth(2L, j), ltM, singleRetP) != null)
-                } != null) -> {
+                        (xaBeX64PpDeadAtLblP(r, nth(2L, j), ltM, singleRetP)) != null)
+                }) != null) -> {
                 return xaBeX64PpRawLoop(
                     r1.second.second,
                     ltM,
@@ -5135,7 +5139,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 cddr(r1).first.first == 22L &&
                 pairp(cddr(r1).second) &&
                 (cadr(cddr(r1)).first == 5L || cadr(cddr(r1)).first == 6L) &&
-                run {
+                (run {
                     val a = nth(2L, ins)
                     val b = nth(2L, r1.first)
                     val subi = cadr(r1)
@@ -5150,11 +5154,11 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                         cadr(cmpi) == a &&
                         !(nth(2L, cmpi) == 11L) &&
                         !(nth(2L, cmpi) == a) &&
-                        xaBeX64PpDeadAtLblP(a, nth(2L, j), ltM, singleRetP) != null &&
-                        xaBeX64PpDeadAtLblP(11L, nth(2L, j), ltM, singleRetP) != null &&
-                        xaBeX64PpOverwritesSoonSrP(a, cddr(r1).second.second, ltM, 10L, singleRetP) != null &&
-                        xaBeX64PpOverwritesSoonSrP(11L, cddr(r1).second.second, ltM, 10L, singleRetP) != null)
-                } != null) -> {
+                        (xaBeX64PpDeadAtLblP(a, nth(2L, j), ltM, singleRetP)) != null &&
+                        (xaBeX64PpDeadAtLblP(11L, nth(2L, j), ltM, singleRetP)) != null &&
+                        (xaBeX64PpOverwritesSoonSrP(a, cddr(r1).second.second, ltM, 10L, singleRetP)) != null &&
+                        (xaBeX64PpOverwritesSoonSrP(11L, cddr(r1).second.second, ltM, 10L, singleRetP)) != null)
+                }) != null) -> {
                 val a = nth(2L, ins)
                 val b = nth(2L, r1.first)
                 val cmpi = cddr(r1).first
@@ -5173,7 +5177,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 nth(2L, ins) == 63L &&
                 pairp(r1) &&
                 (r1.first.first == 10L || r1.first.first == 12L || r1.first.first == 22L) &&
-                xaBeX64PpRcxShiftOnlyP(r1, ltM, 8L, singleRetP) != null) -> {
+                (xaBeX64PpRcxShiftOnlyP(r1, ltM, 8L, singleRetP)) != null) -> {
                 return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, acc)
             }
             (op == 34L &&
@@ -5215,8 +5219,8 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 !(nth(2L, cadr(r1)) == cadr(ins)) &&
                 !(nth(1L, cadr(r1)) == 11L) &&
                 !(nth(2L, cadr(r1)) == 11L) &&
-                xaBeX64PpOverwritesSoonSrP(cadr(ins), r1.second.second, ltM, 8L, singleRetP) != null &&
-                xaBeX64PpOverwritesSoonSrP(11L, r1.second.second, ltM, 8L, singleRetP) != null) -> {
+                (xaBeX64PpOverwritesSoonSrP(cadr(ins), r1.second.second, ltM, 8L, singleRetP)) != null &&
+                (xaBeX64PpOverwritesSoonSrP(11L, r1.second.second, ltM, 8L, singleRetP)) != null) -> {
                 val rmw = cadr(r1)
                 val aop = nth(5L, rmw)
                 val inv = if (aop == 23L || aop == 24L || aop == 25L || aop == 26L || aop == 27L) listOf(62L, 11L) else listOf(33L, 11L, -1L)
@@ -5245,7 +5249,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 } &&
                 pairp(r1) &&
                 r1.first.first == 0L &&
-                xaBeX64PpTightLoopP(nth(1L, r1.first), r1.second, 42L) != null) -> {
+                (xaBeX64PpTightLoopP(nth(1L, r1.first), r1.second, 42L)) != null) -> {
                 return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, Pair(listOf(191L), acc))
             }
             (op == 3L &&
@@ -5280,7 +5284,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                 !(cadr(r1.first) == 5L)) -> {
                 val d = cadr(r1.first)
                 val k = nth(3L, ins)
-                val rep = if (k == 0L && xaBeX64PpFlagsDeadP(r1.second, 16L) != null) listOf(163L, d, d) else listOf(4L, d, k)
+                val rep = if (k == 0L && (xaBeX64PpFlagsDeadP(r1.second, 16L)) != null) listOf(163L, d, d) else listOf(4L, d, k)
                 return xaBeX64PpRawLoop(r1.second, ltM, align32P, singleRetP, Pair(rep, Pair(ins, acc)))
             }
             (op == 4L &&
@@ -5297,7 +5301,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                     val cc = cadr(cadr(r1))
                     (cc == "le" || cc == "l" || cc == "e" || cc == "s")
                 } &&
-                xaBeX64PpFlagsDeadP(r1.second.second, 16L) != null) -> {
+                (xaBeX64PpFlagsDeadP(r1.second.second, 16L)) != null) -> {
                 return xaBeX64PpRawLoop(r1.second.second, ltM, align32P, singleRetP, Pair(ins, acc))
             }
             (op == 2L &&
@@ -5346,7 +5350,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                     (has3 != null &&
                         xaBeX64I32Fits(dk12) != null &&
                         xaBeX64I32Fits(dk23) != null &&
-                        xaBeX64PpFlagsDeadP(cddr(rest2).second, 16L) != null) -> {
+                        (xaBeX64PpFlagsDeadP(cddr(rest2).second, 16L)) != null) -> {
                         return xaBeX64PpRawLoop(
                             cddr(rest2).second,
                             ltM,
@@ -5355,7 +5359,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
                             Pair(cddr(rest2).first, Pair(listOf(12L, r, dk23), Pair(st2, Pair(listOf(12L, r, dk12), Pair(st1, Pair(r1.first, Pair(ins, acc)))))))
                         )
                     }
-                    (xaBeX64I32Fits(dk12) != null && xaBeX64PpFlagsDeadP(rest2, 16L) != null) -> {
+                    (xaBeX64I32Fits(dk12) != null && (xaBeX64PpFlagsDeadP(rest2, 16L)) != null) -> {
                         return xaBeX64PpRawLoop(
                             rest2,
                             ltM,
@@ -5434,9 +5438,9 @@ private fun xaBeX64PpTryShlLea(ins: Any?, r1: Any?, acc: Any?, ltM: Any?): Any? 
                     xaBeX64I32Fits(sum) != null &&
                     !(other == 5L && sum < 0L) &&
                     (!(skipLd != null) || (!(cadr(m1) == other) && !(cadr(m1) == dst))) &&
-                    (dst == d || xaBeX64PpOverwritesSoonP(d, r3, ltM, 8L) != null) &&
-                    (treg == d || dst == treg || xaBeX64PpOverwritesSoonP(treg, r3, ltM, 8L) != null) &&
-                    xaBeX64PpFlagsDeadP(r3, 16L) != null) {
+                    (dst == d || (xaBeX64PpOverwritesSoonP(d, r3, ltM, 8L)) != null) &&
+                    (treg == d || dst == treg || (xaBeX64PpOverwritesSoonP(treg, r3, ltM, 8L)) != null) &&
+                    (xaBeX64PpFlagsDeadP(r3, 16L)) != null) {
                     if (sameSlot != null) {
                         return listOf(listOf(listOf(148L, dst, other, cadr(m1), k, sum), m1), acc.second, r3)
                     } else {

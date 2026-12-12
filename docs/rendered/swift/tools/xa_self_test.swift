@@ -18,7 +18,7 @@ func xatAllDigits(_ s: Any?, _ idx: Any?, _ n: Any?) -> Any? {
 func xatParseOnly(_ cfg: Any?, _ v: Any?) -> Any? {
     if (Int64(v.count) > 0 &&
         Int64(v.count) <= 2 &&
-        xatAllDigits(v, 0, Int64(v.count)) != nil &&
+        (xatAllDigits(v, 0, Int64(v.count))) != nil &&
         Int64(v) < 24) {
         return cfg.merging(["only": Int64(v)]) { _, new in new }
     } else {
@@ -28,7 +28,7 @@ func xatParseOnly(_ cfg: Any?, _ v: Any?) -> Any? {
 
 /// Validate and store `--jobs N` (strictly 1..64).
 func xatParseJobs(_ cfg: Any?, _ v: Any?) -> Any? {
-    if (Int64(v.count) > 0 && Int64(v.count) <= 2 && xatAllDigits(v, 0, Int64(v.count)) != nil) {
+    if (Int64(v.count) > 0 && Int64(v.count) <= 2 && (xatAllDigits(v, 0, Int64(v.count))) != nil) {
         let n = Int64(v)
         if (n >= 1 && n <= 64) {
             return cfg.merging(["jobs": n]) { _, new in new }
@@ -57,12 +57,12 @@ func xatParsePhasesLoop(_ s: Any?, _ acc: Any?) -> Any? {
     let tok = (c < 0 ? s : sub(s, 0, c))
     if !(Int64(tok.count) > 0 &&
         Int64(tok.count) <= 2 &&
-        xatAllDigits(tok, 0, Int64(tok.count)) != nil &&
+        (xatAllDigits(tok, 0, Int64(tok.count))) != nil &&
         Int64(tok) < 24) {
         return ("--phases expects comma-separated numbers 0..23, got '" + xatTrunc(s, 40) + "'", nil)
     } else {
         let p = Int64(tok)
-        if xatIntInList(p, acc) != nil {
+        if (xatIntInList(p, acc)) != nil {
             return ("--phases contains duplicate phase " + String(p), nil)
         } else if c < 0 {
             return (nil, reverse((p, acc)))
@@ -89,7 +89,7 @@ func xatParseArgsLoop(_ args: Any?, _ cfg: Any?) -> Any? {
     } else {
         let a = args.0
         let rem = args.1
-        if (member(
+        if ((member(
                 a,
                 [
                     "--dir",
@@ -105,8 +105,8 @@ func xatParseArgsLoop(_ args: Any?, _ cfg: Any?) -> Any? {
                     "--work-dir",
                     "--regress-dir"
                 ]
-            ) != nil &&
-            (rem == nil || rem.0 == "" || xatStartswith(rem.0, "--") != nil || rem.0 == "-h")) {
+            )) != nil &&
+            (rem == nil || rem.0 == "" || (xatStartswith(rem.0, "--")) != nil || rem.0 == "-h")) {
             return cfg.merging(["bad-arg": "missing value for " + a]) { _, new in new }
         } else if (a == "--dir" && pairp(rem)) {
             return xatParseArgsLoop(rem.1, cfg.merging(["dir": rem.0]) { _, new in new })
@@ -192,7 +192,7 @@ func xatDarwinPhase(_ n: Any?, _ cfg: Any?, _ td: Any?) -> Any? {
     let phase = String(n)
     let label = "Phase " + phase + ": Linux ELF/kernel or unported fixtures"
     appendFile(xatPathJoin(td, "skips.log"), "Darwin|" + label + "\n")
-    if !(xatIntInList(n, [1, 6, 7, 8, 9, 17, 18, 19, 21]) != nil) {
+    if !((xatIntInList(n, [1, 6, 7, 8, 9, 17, 18, 19, 21])) != nil) {
         return "xat-skipped"
     } else {
         let root = xatSlRoot(cfg["dir"])
@@ -312,7 +312,7 @@ func xatOrderPhaseDeps(_ phases: Any?, _ defer3: Any?) -> Any? {
         } else {
             return phases
         }
-    } else if (phases.0 == 3 && xatIntInList(1, phases.1) != nil) {
+    } else if (phases.0 == 3 && (xatIntInList(1, phases.1)) != nil) {
         return xatOrderPhaseDeps(phases.1, true)
     } else {
         return (phases.0, xatOrderPhaseDeps(phases.1, defer3))
@@ -848,7 +848,7 @@ func xatSplitLinesLoop(_ s: Any?, _ idx: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 
 /// Validate a 1..9 digit unsigned decimal counter parsed from a worker summary file.
 func xatValidUintP(_ s: Any?) -> Any? {
-    return (Int64(s.count) > 0 && Int64(s.count) <= 9 && xatAllDigits(s, 0, Int64(s.count)) != nil)
+    return (Int64(s.count) > 0 && Int64(s.count) <= 9 && (xatAllDigits(s, 0, Int64(s.count))) != nil)
 }
 
 /// Drop empty lines from parsed worker summary failure lists.
@@ -1135,8 +1135,8 @@ func xatResolveDefaults(_ cfg: Any?) -> Any? {
     let root0 = (sd == "" ? "" : xatDirname(sd))
     let root = ({
         if (!(root0 == "") &&
-            xatStatExists(xatPathJoin(root0, "src/xa_ir_asm.aln")) != nil &&
-            xatStatExists(xatPathJoin(root0, "tests/regress/README")) != nil) {
+            (xatStatExists(xatPathJoin(root0, "src/xa_ir_asm.aln"))) != nil &&
+            (xatStatExists(xatPathJoin(root0, "tests/regress/README"))) != nil) {
             return root0
         } else {
             return ""

@@ -3511,7 +3511,7 @@ fn xa_be_a64_full_rt_lowered_p(chunks: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         true
     } else {
-        if (!(al_at(chunks, i)).is_none()) {
+        if (!((al_at(chunks, i)).is_none())) {
             xa_be_a64_full_rt_lowered_p(chunks, al_wrap((i + 1)), n)
         } else {
             None

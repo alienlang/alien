@@ -290,7 +290,7 @@ fn xan_t15_nested_t12_p(ty: Val, aliases: Val, top: bool, depth: i64) -> bool {
     if (depth > 64) {
         true
     } else if (symbolp(ty) && (!ty.is_none())) {
-        ((!al_truthy(&(top))) && (!(xan_t18_rec_follow_refine(ty, aliases, 0)).is_none()))
+        ((!al_truthy(&(top))) && (!((xan_t18_rec_follow_refine(ty, aliases, 0)).is_none())))
     } else if (!(pairp(ty) && al_truthy(&(xan_proper_list_p(ty))))) {
         None
     } else if al_eq(head(ty), sym("quote")) {
@@ -419,7 +419,7 @@ fn xan_t15_nullable_p(ty: Val) -> bool {
                     al_or(
                         xan_t15_is(head(ty), "?"),
                         || if al_truthy(&(xan_t15_is(head(ty), "or"))) {
-                            (!(member(None, tail(ty))).is_none())
+                            (!((member(None, tail(ty))).is_none()))
                         } else {
                             None
                         }
@@ -467,7 +467,7 @@ pub fn xan_t15_refined_rec_p(ty: Val, rc: Val) -> bool {
 fn xan_t15_refined_fields_p(fs: Val, rc: Val) -> bool {
     if fs.is_none() {
         None
-    } else if (!(al_at(head(fs), 5)).is_none()) {
+    } else if (!((al_at(head(fs), 5)).is_none())) {
         true
     } else if al_truthy(&(xan_t15_refined_rec_p(al_at(head(fs), 2), rc))) {
         true
@@ -974,7 +974,7 @@ fn xan_t15_rw_form(e: Val, wenv: Val, want: Val) -> Val {
             xan_t15_ok(al_at(r, 1), sym("clo"))
         }
     } else if (al_truthy(&(xan_t15_rec_op_name_p(hd))) &&
-        (!(al_at(wenv, 2)).contains_key(string_downcase(hd.to_string())))) {
+        (!((al_at(wenv, 2)).contains_key(string_downcase(hd.to_string()))))) {
         xan_t15_rw_recop(e, wenv)
     } else if (al_at(wenv, 2)).contains_key(string_downcase(hd.to_string())) {
         xan_t15_rw_call(e, wenv)
@@ -1075,7 +1075,7 @@ fn xan_t15_rw_arms(cls: Val, wenv: Val, want: Val, pat: bool, acc: Val, ks: Val)
 /// Builtins that read or update maps: the record operations of design 4.4.
 // local
 fn xan_t15_rec_op_name_p(hd: Val) -> bool {
-    (!(member(
+    (!((member(
         hd,
         vec![
             sym("get"),
@@ -1094,7 +1094,7 @@ fn xan_t15_rec_op_name_p(hd: Val) -> bool {
             sym("map-keys"),
             sym("map-vals")
         ]
-    )).is_none())
+    )).is_none()))
 }
 
 /// An ordinary form: rewrite the arguments; a record argument here would escape the model, so it fails closed.
@@ -1361,7 +1361,7 @@ fn xan_t15_rw_call(e: Val, wenv: Val) -> Val {
     let sig = (al_at(wenv, 2)).get(string_downcase(head(e).to_string()));
     let pts = head(sig);
     if ((!(xan_proper_list_len(pts) == xan_proper_list_len(tail(e)))) ||
-        (!(member(sym("&rest"), pts)).is_none())) {
+        (!((member(sym("&rest"), pts)).is_none()))) {
         xan_t15_rw_generic(e, wenv)
     } else {
         let r = xan_t15_rw_call_args(tail(e), pts, wenv, head(e), 1, None);
@@ -1643,10 +1643,10 @@ fn xan_t15_nonnil_ty_p(ty: Val) -> bool {
         symbolp(ty) &&
         (
             (!ty.is_none()) &&
-            (!(member(
+            (!((member(
                 string_downcase(ty.to_string()),
                 vec!["i64", "fixnum", "int", "integer", "num", "number", "f64", "str", "string", "sym", "symbol"]
-            )).is_none())
+            )).is_none()))
         )
     )
 }
@@ -1801,7 +1801,7 @@ fn xan_t15_merge_build(ra: Val, rb: Val, ri: Val, rj: Val, rc: Val) -> Val {
     } else {
         let fs = xan_t15_renumber(xan_t15_sort_fields(mf, None), 0, None);
         let txt = xan_t15_canon_text(true, fs);
-        if (!(al_at(rc, 2)).contains_key(txt)) {
+        if (!((al_at(rc, 2)).contains_key(txt))) {
             xan_t15_bad(concat("Unmodelled record operation: map-merge result shape ", txt, " is not a declared record type"))
         } else {
             let nm = (al_at(rc, 2)).get(txt);
@@ -1944,7 +1944,7 @@ fn xan_t15_split_tail(tail_2: Val) -> Val {
 fn xan_t15_contract_p(x: Val) -> bool {
     (
         pairp(x) &&
-        (!(member(head(x), vec![sym("requires"), sym("ensures"), sym("decreases")])).is_none())
+        (!((member(head(x), vec![sym("requires"), sym("ensures"), sym("decreases")])).is_none()))
     )
 }
 
@@ -2220,7 +2220,7 @@ fn xan_t15_ref_rec_in(stk: Val, rc: Val) -> Val {
 fn xan_t15_has_preds(fs: Val) -> bool {
     if fs.is_none() {
         None
-    } else if (!(al_at(head(fs), 5)).is_none()) {
+    } else if (!((al_at(head(fs), 5)).is_none())) {
         true
     } else {
         xan_t15_has_preds(tail(fs))
@@ -2270,7 +2270,7 @@ fn xan_t15_defines_record_p(forms: Val) -> bool {
 pub fn xan_t15_records(forms: Val) -> Val {
     if (!al_truthy(&(xan_t15_records_present_p(forms)))) {
         cons(true, forms)
-    } else if (!(xan_t15_find_sym(vec![forms], "__xan_")).is_none()) {
+    } else if (!((xan_t15_find_sym(vec![forms], "__xan_")).is_none())) {
         cons(
             None,
             concat("Reserved verifier name is not allowed in source: ", (xan_t15_find_sym(vec![forms], "__xan_")).to_string())
@@ -2467,7 +2467,7 @@ pub fn xan_t15_trait_p(f: Val) -> bool {
 fn xan_t15_where_hdr_p(hdr: Val) -> bool {
     if pairp(hdr) {
         if al_truthy(&(xan_proper_list_p(hdr))) {
-            (!(member(sym(":where"), tail(hdr))).is_none())
+            (!((member(sym(":where"), tail(hdr))).is_none()))
         } else {
             None
         }
@@ -3025,7 +3025,7 @@ fn xan_t15_chk_impl(tr: Val, defs: Val, binds: Val, what: String) -> Val {
 fn xan_t15_missing_method(ms: Val, defs: Val) -> Val {
     if ms.is_none() {
         None
-    } else if (defs.contains_key(al_at(head(ms), 0)) || (!(al_at(head(ms), 4)).is_none())) {
+    } else if (defs.contains_key(al_at(head(ms), 0)) || (!((al_at(head(ms), 4)).is_none()))) {
         xan_t15_missing_method(tail(ms), defs)
     } else {
         al_at(head(ms), 0)
@@ -3162,7 +3162,7 @@ fn xan_t15_add_pimpl(f: Val, gt: Val) -> Val {
         (if (!(xan_proper_list_len(pats) == xan_proper_list_len(al_at(tr, 1)))) { cons(
             None,
             concat("Type error: trait ", tn, " expects ", (xan_proper_list_len(al_at(tr, 1))).to_string(), " type arguments, got ", xan_proper_list_len(pats).to_string())
-        ) } else { (if (!xan_t15_target_bad(pats).is_none()) { cons(None, xan_t15_target_bad(pats)) } else { (if (!(xan_t15_first_dup(xan_t15_pat_vars(pats, vars, None), HashMap::new())).is_none()) { cons(
+        ) } else { (if (!xan_t15_target_bad(pats).is_none()) { cons(None, xan_t15_target_bad(pats)) } else { (if (!((xan_t15_first_dup(xan_t15_pat_vars(pats, vars, None), HashMap::new())).is_none())) { cons(
             None,
             concat("Impl error: impl variable ", xan_t15_first_dup(xan_t15_pat_vars(pats, vars, None), HashMap::new()), " occurs twice in the target of trait ", tn)
         ) } else { (if (!(al_truthy(&(xan_t15_anchored_p(pats, vars))))) { cons(None, concat("Impl error: impl of ", tn, " must anchor at least one position")) } else { xan_let_ok(
@@ -3255,8 +3255,8 @@ fn xan_t15_has_all(trs: Val, ty: Val, gt: Val) -> bool {
 /// parameterized impl never counts here (its element bounds are not re-checked), so such a bound fails closed.
 pub fn xan_t15_has_impl1(tn: String, ty: Val, gt: Val) -> bool {
     (
-        (!(member(xan_t15_tkey(ty), al_map_get_or(al_at(gt, 5), tn, None))).is_none()) ||
-        (!(xan_t15_find_inst(tn, vec![ty], gt)).is_none())
+        (!((member(xan_t15_tkey(ty), al_map_get_or(al_at(gt, 5), tn, None))).is_none())) ||
+        (!((xan_t15_find_inst(tn, vec![ty], gt)).is_none()))
     )
 }
 
@@ -3535,7 +3535,7 @@ fn xan_t15_chk_inst_supers(ss: Val, tr: Val, inst: Val, gt: Val) -> Val {
         let bm = xan_t15_zip_map(al_at(tr, 1), al_at(inst, 1), HashMap::new());
         let tup = xan_t15_tsubst_list(tail(head(ss)), bm);
         let ok = if (al_at(gt, 0)).contains_key(sup) {
-            (!(xan_t15_find_inst(sup, tup, gt)).is_none())
+            (!((xan_t15_find_inst(sup, tup, gt)).is_none()))
         } else {
             (if (xan_proper_list_len(tup) == 1) { xan_t15_has_impl1(sup, head(tup), gt) } else { None })
         };
@@ -3668,7 +3668,7 @@ fn xan_t15_legacy_only_p(cs: Val, vars: Val, gt: Val) -> bool {
         (xan_proper_list_len(head(cs)) == 2) &&
         symbolp(head(head(cs))) &&
         (!(al_eq(head(head(cs)), sym("=")))) &&
-        (!(al_at(gt, 0)).contains_key(string_downcase(head(head(cs)).to_string()))) &&
+        (!((al_at(gt, 0)).contains_key(string_downcase(head(head(cs)).to_string())))) &&
         symbolp(head(tail(head(cs)))) &&
         al_truthy(&(member(head(tail(head(cs))).to_string(), vars)))) {
         xan_t15_legacy_only_p(tail(cs), vars, gt)
@@ -4091,7 +4091,7 @@ fn xan_t15_res_method(tr: Val, mrec: Val, atys: Val, want: Val, gt: Val) -> Val 
     let tps = al_at(tr, 1);
     let ptys = xan_t15_param_tys(al_at(mrec, 1), None);
     let m1 = xan_t15_match_list(ptys, atys, tps, HashMap::new(), al_at(gt, 6));
-    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!(al_at(mrec, 2)).is_none())) {
+    let m2 = if (al_truthy(&(head(m1))) && (!want.is_none()) && (!((al_at(mrec, 2)).is_none()))) {
         xan_t15_match(al_at(mrec, 2), want, tps, tail(m1), al_at(gt, 6))
     } else {
         m1
@@ -4135,7 +4135,7 @@ fn xan_t15_proj_args_ok(ptys: Val, atys: Val, bm: Val, gt: Val) -> bool {
         true
     } else if (al_truthy(&(xan_t15_wild_p(head(atys)))) ||
         (xan_t15_projs(vec![head(ptys)], al_at(gt, 6), None)).is_none() ||
-        (symbolp(head(ptys)) && (!(al_at(gt, 6)).contains_key(head(ptys).to_string())))) {
+        (symbolp(head(ptys)) && (!((al_at(gt, 6)).contains_key(head(ptys).to_string()))))) {
         xan_t15_proj_args_ok(tail(ptys), tail(atys), bm, gt)
     } else {
         let n = xan_t15_norm_or_nil(xan_t15_tsubst(head(ptys), bm), gt);
@@ -4298,8 +4298,8 @@ fn xan_t15_closed_wants(ptys: Val, vars: Val, assocs: Val) -> Val {
     if (!pairp(ptys)) {
         None
     } else if (head(ptys).is_none() ||
-        (!(xan_t15_vars_in(vec![head(ptys)], vars, None)).is_none()) ||
-        (!(xan_t15_projs(vec![head(ptys)], assocs, None)).is_none())) {
+        (!((xan_t15_vars_in(vec![head(ptys)], vars, None)).is_none())) ||
+        (!((xan_t15_projs(vec![head(ptys)], assocs, None)).is_none()))) {
         cons(None, xan_t15_closed_wants(tail(ptys), vars, assocs))
     } else {
         cons(head(ptys), xan_t15_closed_wants(tail(ptys), vars, assocs))
@@ -4446,7 +4446,8 @@ fn xan_t15_tw_call(e: Val, env: Val, want: Val, gt: Val) -> Val {
         if (al_at(r, 0)).is_none() {
             r
         } else {
-            xan_t15_wok(cons(head(e), al_at(r, 1)), if ((!(nth(2, sig)).is_none()) && (xan_t15_vars_in(vec![nth(2, sig)], head(sig), None)).is_none()) {
+            xan_t15_wok(cons(head(e), al_at(r, 1)), if ((!((nth(2, sig)).is_none())) &&
+                    (xan_t15_vars_in(vec![nth(2, sig)], head(sig), None)).is_none()) {
                 nth(2, sig)
             } else {
                 None
@@ -4701,7 +4702,7 @@ fn xan_t15_norm_def(d: Val, gt: Val) -> Val {
 // local
 fn xan_t15_finish_def(d: Val, gt: Val) -> Val {
     let nd = xan_t15_norm_def(d, gt);
-    if (!(xan_t15_find_sym(vec![nd], "__xan_unresolved")).is_none()) {
+    if (!((xan_t15_find_sym(vec![nd], "__xan_unresolved")).is_none())) {
         xan_t15_wbad(concat("Unmodelled associated type binding: unresolved projection in ", format_sexp(head(tail(d)))), None)
     } else {
         xan_t15_tw_def(nd, gt)
@@ -5202,7 +5203,7 @@ fn xan_t15_cons_each(x: Val, ts: Val, acc: Val) -> Val {
 /// Add an instance unless its tuple is already present.
 // local
 fn xan_t15_add_inst(inst: Val, gt: Val) -> Val {
-    if (inst.is_none() || (!(xan_t15_find_inst(al_at(inst, 0), al_at(inst, 1), gt)).is_none())) {
+    if (inst.is_none() || (!((xan_t15_find_inst(al_at(inst, 0), al_at(inst, 1), gt)).is_none()))) {
         gt
     } else {
         xan_t15_gt(al_at(gt, 0), al_at(gt, 1), map_put(al_at(gt, 2), al_at(inst, 0), xan_append_fast(al_map_get_or(al_at(gt, 2), al_at(inst, 0), None), vec![inst])), al_at(gt, 3), al_at(gt, 4), al_at(gt, 5), al_at(gt, 6), al_at(gt, 7))
@@ -5283,7 +5284,7 @@ fn xan_t15_chk_pimpl_used(tns: Val, gt: Val) -> Val {
 fn xan_t15_chk_default_used(tns: Val, gt: Val) -> Val {
     if tns.is_none() {
         cons(true, None)
-    } else if (!(xan_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None))).is_none()) {
+    } else if (!((xan_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None))).is_none())) {
         cons(
             None,
             concat("Verification target default method ", xan_t15_unused_default(al_at((al_at(gt, 0)).get(head(tns)), 3), al_map_get_or(al_at(gt, 2), head(tns), None)), " of trait ", head(tns), " has zero checked instances (every instance overrides it)")
@@ -5298,7 +5299,7 @@ fn xan_t15_chk_default_used(tns: Val, gt: Val) -> Val {
 fn xan_t15_has_default(ms: Val) -> bool {
     if ms.is_none() {
         None
-    } else if (!(al_at(head(ms), 4)).is_none()) {
+    } else if (!((al_at(head(ms), 4)).is_none())) {
         true
     } else {
         xan_t15_has_default(tail(ms))
@@ -5310,7 +5311,7 @@ fn xan_t15_has_default(ms: Val) -> bool {
 fn xan_t15_unused_default(ms: Val, is: Val) -> Val {
     if ms.is_none() {
         None
-    } else if ((!(al_at(head(ms), 4)).is_none()) &&
+    } else if ((!((al_at(head(ms), 4)).is_none())) &&
         (!(al_truthy(&(xan_t15_inherits_p(al_at(head(ms), 0), is)))))) {
         al_at(head(ms), 0)
     } else {
@@ -5323,7 +5324,7 @@ fn xan_t15_unused_default(ms: Val, is: Val) -> Val {
 fn xan_t15_inherits_p(m: String, is: Val) -> bool {
     if is.is_none() {
         None
-    } else if (!(al_at(head(is), 2)).contains_key(m)) {
+    } else if (!((al_at(head(is), 2)).contains_key(m))) {
         true
     } else {
         xan_t15_inherits_p(m, tail(is))
@@ -5374,7 +5375,9 @@ fn xan_t15_rounds(forms: Val, gt: Val, n: i64) -> Val {
                     (_u(xan_t15_chk_pimpl_used(map_keys(al_at(gt, 3)), gt2)))(_d(xan_t15_chk_default_used(map_keys(al_at(gt, 0)), gt2))),
                     cons(true, xan_append_fast(al_at(r, 1), reverse(al_at(g, 1))))
                 )
-            } else if ((!(al_at(g, 3)).is_none()) && (n < 8) && (!(xan_t15_serve_need(al_at(g, 3), gt)).is_none())) {
+            } else if ((!((al_at(g, 3)).is_none())) &&
+                (n < 8) &&
+                (!((xan_t15_serve_need(al_at(g, 3), gt)).is_none()))) {
                 xan_t15_rounds(forms, xan_t15_add_inst(xan_t15_serve_need(al_at(g, 3), gt), gt), al_wrap((n + 1)))
             } else {
                 cons(None, al_at(g, 1))

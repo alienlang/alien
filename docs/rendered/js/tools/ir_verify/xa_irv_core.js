@@ -3095,6 +3095,7 @@ function xavInstNeedsPtr60P(ins, op) {
     case 127n:
     case 134n:
     case 171n:
+    case 259n:
     {
       return true;
     }

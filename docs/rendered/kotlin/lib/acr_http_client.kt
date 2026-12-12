@@ -143,7 +143,7 @@ object AcrHttpClient {
                             ), ((hasTe != null || hasCl != null) &&
                                 br[2].size == 0L &&
                                 !(hasTe != null && version == "HTTP/1.0") &&
-                                httpShouldKeepAliveP(version, headers) != null))
+                                (httpShouldKeepAliveP(version, headers)) != null))
                         }
                     }
                 }
@@ -162,7 +162,7 @@ object AcrHttpClient {
     fun <K, U> httpRequestImpl(host: String, port: Long, method: String, path: String, headers: Map<K, U>?, body: String, timeoutMs: Long): HttpClientResp? {
         val reqPath = if (stringp(path) && path.length > 0L) path else "/"
         if (!(stringp(method) &&
-            httpTokenRangeP(method, 0L, method.length) != null &&
+            (httpTokenRangeP(method, 0L, method.length)) != null &&
             wireAtomP(reqPath) != null &&
             wireAtomP(host) != null)) {
             return null
@@ -337,7 +337,7 @@ object AcrHttpClient {
     // True when method and request target are valid for one HTTP/1.1 request line.
     private fun requestTargetOkP(method: String, reqPath: String): Boolean {
         return (stringp(method) &&
-            httpTokenRangeP(method, 0L, method.length) != null &&
+            (httpTokenRangeP(method, 0L, method.length)) != null &&
             wireAtomP(reqPath) != null)
     }
 
@@ -583,15 +583,15 @@ object AcrHttpClient {
                 (hasTe != null || hasCl != null) &&
                 dlresRest(br).size == 0L &&
                 !(hasTe != null && ver == "HTTP/1.0") &&
-                run {
+                (run {
                     val __match = dlresSrc(br)
                     when {
                         else -> {
                             Tls.acrTlsReadAhead(c).size == 0L
                         }
                     }
-                } != null &&
-                httpShouldKeepAliveP(ver, hm) != null)), dlresRest(br), dlresSrc(br))
+                }) != null &&
+                (httpShouldKeepAliveP(ver, hm)) != null)), dlresRest(br), dlresSrc(br))
         }
     }
 

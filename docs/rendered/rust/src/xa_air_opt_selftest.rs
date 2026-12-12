@@ -2301,14 +2301,14 @@ pub fn xa_air_opt_st_loop_rp8c3_checks() -> Val {
         xa_air_opt_st_check((if al_truthy(&(m0)) { head(xa_air_verify_mod_opts(m0, true)) } else { None }), "loop-rp8c3-fixture-verify"),
         xa_air_opt_st_check((if al_truthy(&(m)) { head(xa_air_verify_mod_opts(m, true)) } else { None }), "loop-rp8c3-out-verify"),
         xa_air_opt_st_check((if al_truthy(&(fp)) { al_eq(fp, xa_air_opt_st_find_fn(m0, "lp_gcb_ptr")) } else { None }), "loop-valbits-ptr-not-materialized"),
-        xa_air_opt_st_check((if al_truthy(&(ff)) { (!(xa_air_opt_st_blk_named_like(ff, "_lf")).is_none()) } else { None }), "loop-valbits-fix-versioned"),
+        xa_air_opt_st_check((if al_truthy(&(ff)) { (!((xa_air_opt_st_blk_named_like(ff, "_lf")).is_none())) } else { None }), "loop-valbits-fix-versioned"),
         xa_air_opt_st_check(if al_truthy(&(m0)) {
             xa_air_opt_st_lp_lenof_disp_p(xa_air_opt_st_find_fn(m0, "lp_lenof"))
         } else {
             None
         }, "loop-disp-lenof-renamed"),
         xa_air_opt_st_check(if al_truthy(&(fl)) {
-            if (!(xa_air_opt_st_blk_named_like(fl, "_lf")).is_none()) {
+            if (!((xa_air_opt_st_blk_named_like(fl, "_lf")).is_none())) {
                 xa_air_opt_st_param_lenof_ok_p(fl)
             } else {
                 None
@@ -3214,11 +3214,50 @@ pub fn xa_air_opt_r496_selftest() -> Val {
     } else {
         None
     };
+    let pst = map_put(map_put(map_put(map_put(HashMap::new(), "v0", cons(sym("f64"), "p0")), "v1", cons(sym("f64"), "p1")), "v2", cons(sym("f64"), "p0")), "v3", cons(sym("f64"), None));
+    let pl2 = vec![cons(0, "a"), cons(1, "b")];
+    let pl1 = vec![cons(0, "a")];
+    let ptw_prov_ok = if al_truthy(&(xa_air_ptw_call_args_ok_p(
+            pl2,
+            vec![vec![sym("var"), "v0"], vec![sym("var"), "v1"]],
+            pst,
+            sym("f64")
+        ))) {
+        if (!(al_truthy(&(xa_air_ptw_call_args_ok_p(
+                pl2,
+                vec![vec![sym("var"), "v0"], vec![sym("var"), "v2"]],
+                pst,
+                sym("f64")
+            ))))) {
+            if (!(al_truthy(&(xa_air_ptw_call_args_ok_p(
+                    pl2,
+                    vec![vec![sym("var"), "v0"], vec![sym("var"), "v3"]],
+                    pst,
+                    sym("f64")
+                ))))) {
+                if al_truthy(&(xa_air_ptw_call_args_ok_p(pl1, vec![vec![sym("var"), "v3"]], pst, sym("f64")))) {
+                    (
+                        (xa_air_ptw_meet_val(cons(sym("f64"), "p0"), cons(sym("f64"), "p1")) == cons(sym("f64"), None)) &&
+                        (xa_air_ptw_meet_val(cons(sym("f64"), "p0"), cons(sym("f64"), "p0")) == cons(sym("f64"), "p0"))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     append(
         xa_air_opt_licm_st_fails(
             vec![
                 xa_air_opt_licm_st_check(dp_ok, "r496-dp-raw-vec-set-no-vl-cse"),
-                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst")
+                xa_air_opt_licm_st_check(pw_ok, "r496-pwf-chain-lenof-fact-subst"),
+                xa_air_opt_licm_st_check(ptw_prov_ok, "ptw-provenance-alias-guard")
             ],
             None
         ),

@@ -2637,7 +2637,7 @@ export function xaeT21nImplOkP(tn: string, ty: unknown, cx: unknown, d: bigint):
   } else if ((!(al_truthy(xaeT21nKnownTyP(ty, tn, cx))))) {
     return true;
   } else if (symbolp(ty)) {
-    return ((!(al_at(cx, 5n)).has(al_str(ty))) ? xaeT21nConcImplP(tn, al_str(ty), ents) : null);
+    return ((!((al_at(cx, 5n)).has(al_str(ty)))) ? xaeT21nConcImplP(tn, al_str(ty), ents) : null);
   } else if (al_truthy(xaeT21nConcImplP(tn, al_str(head(ty)), ents))) {
     return true;
   } else {

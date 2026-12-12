@@ -844,11 +844,10 @@ def xar_sw_wrap_recv(s: str) -> str:
         return "nil"
     else:
         c0 = al_at(s, 0)
-        c1 = al_at(s, al_wrap((n - 1)))
         if (al_num_eq(c0, 45) or
             (al_truthy(xar_str_contains_p(s, " ")) and
-                (not (al_num_eq(c0, 40) and al_num_eq(c1, 41))) and
-                (not (al_num_eq(c0, 91) and al_num_eq(c1, 93))))):
+                (not al_truthy(xar_balanced_wrap_p(s, 40, 41))) and
+                (not al_truthy(xar_balanced_wrap_p(s, 91, 93))))):
             return ("(" + s + ")")
         else:
             return s
@@ -948,7 +947,7 @@ def xar_sw_render_cond(expr, env, stbl) -> str:
         if al_truthy(xar_sw_bool_expr_p(expr, env, stbl)):
             return s
         else:
-            return (s + " != nil")
+            return (xar_sw_wrap_recv(s) + " != nil")
 
 # Map Alien arithmetic, bitwise, and comparison primitives to Swift infix operators.
 # local
@@ -1312,13 +1311,12 @@ def xar_sw_render_std_builtin(hn: str, args, n: int, env, stbl):
     elif (al_equal(hn, "null") and al_num_eq(n, 1)):
         return (xar_sw_wrap_recv(xar_sw_render_expr(head(args), env, stbl)) + " == nil")
     elif (al_equal(hn, "string-append") or al_equal(hn, "cat") or al_equal(hn, "str-cat")):
-        vals = xar_sw_render_expr_list(args, env, stbl, None)
-        if (vals is None):
+        if (args is None):
             return "\"\""
-        elif (tail(vals) is None):
-            return head(vals)
+        elif (tail(args) is None):
+            return xar_sw_render_expr(head(args), env, stbl)
         else:
-            return string_join(vals, " + ")
+            return string_join(xar_sw_render_infix_args(args, env, stbl, None), " + ")
     elif ((al_equal(hn, "str") or al_equal(hn, "int->str") or al_equal(hn, "number-to-string")) and
         al_num_eq(n, 1)):
         return ("String(" + xar_sw_render_expr(head(args), env, stbl) + ")")

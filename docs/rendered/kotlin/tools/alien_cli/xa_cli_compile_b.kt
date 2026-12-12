@@ -89,7 +89,7 @@ private fun xacMcOptsAllowedLoop(opts: XacOpts, ks: XacStrlist, hashed: XacStrli
             opts[k] == null -> {
                 return xacMcOptsAllowedLoop(opts, ks.second, hashed, driver)
             }
-            (xacStrListContainsP(hashed, k) != null || xacStrListContainsP(driver, k) != null) -> {
+            ((xacStrListContainsP(hashed, k)) != null || (xacStrListContainsP(driver, k)) != null) -> {
                 return xacMcOptsAllowedLoop(opts, ks.second, hashed, driver)
             }
             else -> {
@@ -227,7 +227,7 @@ private fun xacMcArtWrite(dir: String, path: String, key: String, payload: Strin
         val hdr = "ALNMC3\n" + csum + "\n" + payload.length.toString() + "\n"
         val body = bytesConcat(listOf(hdr, payload))
         val tmp = xacPathJoin(dir, ".tmp." + id + ".mc3")
-        val wr = xaTry({ (bytesWriteFile(body, tmp, 384L) != null && sysRename(tmp, path) != null) })
+        val wr = xaTry({ ((bytesWriteFile(body, tmp, 384L)) != null && (sysRename(tmp, path)) != null) })
         if (wr[0] == "ok" && wr[1] != null) {
             return xacMcPruneDir(dir, path)
         } else {
@@ -248,7 +248,11 @@ private fun xacMcPublishHit(opts: XacOpts, artHit: String, bpair: Any?, t0: Long
     val uuid = if (xacStagingDirSafeForFileP(pdir) != null) xacReadProcUuid() else null
     val fastTmp = if (uuid != null) xacPathJoin(pdir, ".alien-out." + uuid) else null
     if (stringp(fastTmp) && xacTryLstat(fastTmp) == null) {
-        val wr = xaTry({ (bytesWriteFile(artHit, fastTmp, mode) != null && sysRename(fastTmp, outP) != null) })
+        val wr = xaTry(
+            {
+                ((bytesWriteFile(artHit, fastTmp, mode)) != null && (sysRename(fastTmp, outP)) != null)
+            }
+        )
         val ok = (wr[0] == "ok" && wr[1] != null)
         val _ul = if (ok != null) null else xaTry({ sysUnlink(fastTmp) })
         val _cb = xacCleanupBundle(bpair)
@@ -269,7 +273,11 @@ private fun xacMcPublishHit(opts: XacOpts, artHit: String, bpair: Any?, t0: Long
             tmpDir(xacBuildStagingDir(outP))(),
             run {
                 val staged = xacPathJoin(tmpDir, "out.bin")
-                val wr = xaTry({ (bytesWriteFile(artHit, staged, mode) != null && sysRename(staged, outP) != null) })
+                val wr = xaTry(
+                    {
+                        ((bytesWriteFile(artHit, staged, mode)) != null && (sysRename(staged, outP)) != null)
+                    }
+                )
                 val _rm = xacRmTempDir(tmpDir)
                 val _cb = xacCleanupBundle(bpair)
                 if (wr[0] == "ok" && wr[1] != null) {
@@ -572,7 +580,7 @@ private fun xacBuildOutputAliasWithStP(opts: XacOpts, output: Any?, compiler: St
             val manifest = opts["manifest"]
             val fileP = opts["file"]
             return (if (compSt == null) xacOutputAliasStP(output, outSt, compiler) else xacOutputAliasStsP(output, outSt, compiler, compSt) ||
-                run {
+                (run {
                     when {
                         fileP == null -> {
                             null
@@ -584,7 +592,7 @@ private fun xacBuildOutputAliasWithStP(opts: XacOpts, output: Any?, compiler: St
                             xacOutputAliasStsP(output, outSt, fileP, fileSt)
                         }
                     }
-                } != null ||
+                }) != null ||
                 xacOutputAliasStP(output, outSt, manifest) ||
                 (manifest != null &&
                     xacManifestOutputAliasLoop(
@@ -724,7 +732,7 @@ fun xacTopDefName(f: Any?): Any? {
     if (pairp(f) &&
         symbolp(f.first) &&
         pairp(f.second) &&
-        xacStrListContainsP(listOf("def", "defun", "def-", "defun-local"), f.first.toString()) != null) {
+        (xacStrListContainsP(listOf("def", "defun", "def-", "defun-local"), f.first.toString())) != null) {
         val nm = nth(1L, f)
         when {
             symbolp(nm) -> {
@@ -832,10 +840,10 @@ fun xacValidateOutPath(opts: XacOpts, flag: String, outP: Any?, compiler: String
                 xacBuildOutputAliasP(opts, outP, compiler) -> {
                     return flag + " aliases a compiler input"
                 }
-                run {
+                (run {
                     val st = xacTryStat(outP)
-                    (st != null && nth(3L, st) != null)
-                } != null -> {
+                    (st != null && (nth(3L, st)) != null)
+                }) != null -> {
                     return flag + " path is a directory: " + outP
                 }
                 else -> {
@@ -1054,7 +1062,7 @@ private fun xacEvalRpc(opts: XacOpts, compiler: String, req: String): XacResult<
                 idr.first == null -> {
                     idr
                 }
-                xacDaemonIdentityMatchesP(idr, endpoint.second) != null -> {
+                (xacDaemonIdentityMatchesP(idr, endpoint.second)) != null -> {
                     xacUxRpc(sock, req, "7s", "7000")
                 }
                 else -> {
@@ -1149,7 +1157,7 @@ fun xacDoEvalFast(opts: XacOpts, selfDir: String, t0: Long): Long {
                             (compiler(xacResolveCompiler(opts, selfDir)))(rep(xacEvalRpc(opts, compiler, req))),
                             run {
                                 when {
-                                    xacStartsWithP(rep, "OK ") != null -> {
+                                    (xacStartsWithP(rep, "OK ")) != null -> {
                                         val valS = sub(rep, 3L, rep.size)
                                         val ms = xacFormatMs(sysTimeNs() - t0)
                                         if (opts["json"] != null) {
@@ -1169,7 +1177,7 @@ fun xacDoEvalFast(opts: XacOpts, selfDir: String, t0: Long): Long {
                                         }
                                         0L
                                     }
-                                    xacStartsWithP(rep, "ERR ") != null -> {
+                                    (xacStartsWithP(rep, "ERR ")) != null -> {
                                         val emsg = sub(rep, 4L, rep.size)
                                         if (opts["json"] != null) {
                                             xacEmitJsonErrFn("eval-fast", emsg, fnName, 1L, t0)
@@ -1359,7 +1367,7 @@ fun xacHasLeanWarningLoop(text: String, i: Long, n: Long): Boolean {
         val nl = xacFindNl(text, i, n)
         val line = stringDowncase(sub(text, i, nl))
         val nxt = if (nl < n) nl + 1L else n
-        if (xacStrContainsP(line, "warning:") != null) {
+        if ((xacStrContainsP(line, "warning:")) != null) {
             return true
         } else {
             return xacHasLeanWarningLoop(text, nxt, n)

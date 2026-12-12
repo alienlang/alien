@@ -139,7 +139,7 @@ func xalXuTargetsComp(_ ts: Any?, _ ivs: XalStrlist, _ acc: Any?) -> Any {
     } else {
         let t0 = ts.0
         let c = ({
-            if (symbolp(t0) && t0 != nil && xalT15MemberP(stringDowncase(String(t0)), ivs) != nil) {
+            if (symbolp(t0) && t0 != nil && (xalT15MemberP(stringDowncase(String(t0)), ivs)) != nil) {
                 return "zv"
             } else if (symbolp(t0) && t0 != nil) {
                 return xalXuZenc(String(t0))
@@ -228,7 +228,7 @@ func xalXuBdefP(_ f: Any?, _ pfx: String) -> Bool {
         xalListLen(f) >= 4 &&
         symbolp(f.0) &&
         f.0 != nil &&
-        xalT15MemberP(stringDowncase(String(f.0)), ["def", "def-", "defun", "defun-local"]) != nil &&
+        (xalT15MemberP(stringDowncase(String(f.0)), ["def", "def-", "defun", "defun-local"])) != nil &&
         ({
             let hdr = nth(1, f)
             return (pairp(hdr) &&
@@ -239,12 +239,12 @@ func xalXuBdefP(_ f: Any?, _ pfx: String) -> Bool {
                 ({
                     let nm = stringDowncase(String(hdr.0))
                     return (Int64(nm.count) > Int64(pfx.count) &&
-                        stringEqAt(nm, 0, pfx) != nil &&
+                        (stringEqAt(nm, 0, pfx)) != nil &&
                         xalXuCompP(sub(nm, Int64(pfx.count), Int64(nm.count))))
                 }()) != nil &&
                 xalXuTpsP(hdr.1))
         }()) != nil &&
-        xalXifProperListP(nth(2, f)) != nil &&
+        (xalXifProperListP(nth(2, f))) != nil &&
         xalTgenHasBodyP(cddr(f).1) != nil)
 }
 
@@ -289,8 +289,8 @@ func xalXuLinksP(_ ls: Any?, _ own: String) -> Bool {
     } else if (pairp(ls.0) &&
         xalXifProperListP(ls.0) != nil &&
         xalListLen(ls.0) == 6 &&
-        xalTgenNameP(nth(0, ls.0)) != nil &&
-        xalTgenLinksP([ls.0], xalTgenModOf(nth(0, ls.0))) != nil &&
+        (xalTgenNameP(nth(0, ls.0))) != nil &&
+        (xalTgenLinksP([ls.0], xalTgenModOf(nth(0, ls.0)))) != nil &&
         (nth(4, ls.0) == true || (Int64(own.count) > 0 && xalTgenModOf(nth(0, ls.0)) == own))) {
         return xalXuLinksP(ls.1, own)
     } else {
@@ -306,30 +306,30 @@ func xalXuTargetsP(_ ts: Any?) -> Bool {
 /// `xal-xif-valid-meta-p` arm for the Wave-T18E heads (mirrors `xa-trxu-valid-meta-p` in the compiler); every
 /// record must be spelled in the compiler's lowercase.
 func xalXuValidP(_ h: String, _ m: String, _ f: Any?) -> Bool {
-    return (stringEqAt(m, 0, "(" + h + " ") != nil &&
+    return ((stringEqAt(m, 0, "(" + h + " ")) != nil &&
         xalXuTnameP(nth(1, f)) &&
         ({
             if h == "__xa_pimpl_meta" {
                 return (xalListLen(f) == 9 &&
                     xalXuCompP(nth(2, f)) &&
                     xalXuTargetsP(nth(3, f)) &&
-                    xalXifProperListP(nth(4, f)) != nil &&
+                    (xalXifProperListP(nth(4, f))) != nil &&
                     xalXuIvarsP(nth(4, f), [:]) &&
                     xalXuOwnerP(nth(5, f)) &&
-                    xalT15IvarsUsedP(xalT15IvarNames(nth(4, f), nil), nth(3, f)) != nil &&
+                    (xalT15IvarsUsedP(xalT15IvarNames(nth(4, f), nil), nth(3, f))) != nil &&
                     xalXuTargetsComp(nth(3, f), xalT15IvarNames(nth(4, f), nil), nil) == nth(2, f) &&
                     pairp(nth(6, f)) &&
                     xalXuBdefsP(nth(6, f), xalXuBimplPfx(nth(1, f), nth(2, f)), [:]) &&
                     xalXuLinksP(nth(7, f), nth(5, f)) &&
-                    xalTgenFreesP(nth(8, f)) != nil)
+                    (xalTgenFreesP(nth(8, f))) != nil)
             } else if h == "__xa_tdef_meta" {
                 return (xalListLen(f) == 7 &&
                     xalXuMethP(nth(2, f)) &&
                     xalXuOwnerP(nth(3, f)) &&
                     nth(3, f) == xalTgenModOf(nth(1, f)) &&
-                    xalTgenDefP(nth(4, f), xalXuTdefName(nth(1, f), nth(2, f))) != nil &&
+                    (xalTgenDefP(nth(4, f), xalXuTdefName(nth(1, f), nth(2, f)))) != nil &&
                     xalXuLinksP(nth(5, f), nth(3, f)) &&
-                    xalTgenFreesP(nth(6, f)) != nil)
+                    (xalTgenFreesP(nth(6, f))) != nil)
             } else if h == "__xa_pimpl_none" {
                 return (xalListLen(f) == 4 &&
                     xalXuCompP(nth(2, f)) &&
@@ -443,7 +443,7 @@ func xalXuPats(_ ts: Any?, _ ivs: XalStrlist, _ acc: [Any]) -> [Any] {
             ts.1,
             ivs,
             (({
-                if (symbolp(t0) && t0 != nil && xalT15MemberP(stringDowncase(String(t0)), ivs) != nil) {
+                if (symbolp(t0) && t0 != nil && (xalT15MemberP(stringDowncase(String(t0)), ivs)) != nil) {
                     return t0
                 } else if (pairp(t0) && symbolp(t0.0)) {
                     return t0
@@ -544,7 +544,7 @@ func xalXuOwnErr(_ h: String, _ f: Any?, _ all: XalStrlist, _ idx: Int64, _ tm: 
     if h == "__xa_pimpl_meta" {
         if !(nth(5, f) == "" || (mods.index(forKey: nth(5, f)) != nil)) {
             return "its owner module is not defined by that unit"
-        } else if xalXuLinksErr(nth(7, f), nth(5, f), mods, sn) != nil {
+        } else if (xalXuLinksErr(nth(7, f), nth(5, f), mods, sn)) != nil {
             return xalXuLinksErr(nth(7, f), nth(5, f), mods, sn)
         } else if tr == nil {
             return "no unit publishes the trait"
@@ -566,9 +566,9 @@ func xalXuOwnErr(_ h: String, _ f: Any?, _ all: XalStrlist, _ idx: Int64, _ tm: 
         }
     } else if (tr == nil || !(tr[0] == idx)) {
         return "that unit does not publish the trait"
-    } else if !(xalT15MemberP(nth(2, f), tr[1]) != nil) {
+    } else if !((xalT15MemberP(nth(2, f), tr[1])) != nil) {
         return "the trait declares no such method"
-    } else if (h == "__xa_tdef_meta" && !(tr[2] == "any") && !(xalT15MemberP(nth(2, f), tr[2]) != nil)) {
+    } else if (h == "__xa_tdef_meta" && !(tr[2] == "any") && !((xalT15MemberP(nth(2, f), tr[2])) != nil)) {
         return "the trait declares no default for that method"
     } else if h == "__xa_tdef_meta" {
         return xalXuLinksErr(nth(5, f), nth(3, f), mods, sn)
@@ -583,7 +583,7 @@ func xalXuTmplNamesOkP(_ ds: Any?, _ pfx: String, _ ms: XalStrlist) -> Bool {
         return true
     } else if ({
         let nm = stringDowncase(String((nth(1, ds.0)).0))
-        return (stringEqAt(nm, 0, pfx) != nil &&
+        return ((stringEqAt(nm, 0, pfx)) != nil &&
             xalXuZencMemberP(sub(nm, Int64(pfx.count), Int64(nm.count)), ms))
     }()) != nil {
         return xalXuTmplNamesOkP(ds.1, pfx, ms)
@@ -607,7 +607,7 @@ func xalXuZencMemberP(_ c: String, _ ms: XalStrlist) -> Bool {
 func xalXuPfxNamedP(_ ns: XalStrlist, _ pfx: String) -> Bool {
     if ns == nil {
         return nil
-    } else if stringEqAt(ns.0, 0, pfx) != nil {
+    } else if (stringEqAt(ns.0, 0, pfx)) != nil {
         return true
     } else {
         return xalXuPfxNamedP(ns.1, pfx)
@@ -805,10 +805,10 @@ func xalRunSelfTestXu() -> String? {
     )
     if !(xalXuZenc("m/ord") == "mz2ford" && xalXuZenc("zed") == "zzed") {
         return "Self-test failed: Wave-T18E z-encoding differs from the compiler's naming contract"
-    } else if !(xalXifValidMetaP(nth(0, ok)) != nil &&
-        xalXifValidMetaP(nth(1, ok)) != nil &&
-        xalXifValidMetaP(nth(2, ok)) != nil &&
-        xalXifValidMetaP(nth(3, ok)) != nil) {
+    } else if !((xalXifValidMetaP(nth(0, ok))) != nil &&
+        (xalXifValidMetaP(nth(1, ok))) != nil &&
+        (xalXifValidMetaP(nth(2, ok))) != nil &&
+        (xalXifValidMetaP(nth(3, ok))) != nil) {
         return "Self-test failed: XIF1 rejected a well-formed Wave-T18E transport or refusal record"
     } else if xalStAnyValidMetaP(bad) != nil {
         return "Self-test failed: XIF1 accepted a malformed or forged Wave-T18E record " + xalXuFirstValid(bad)
@@ -821,70 +821,70 @@ func xalRunSelfTestXu() -> String? {
         return "Self-test failed: Wave-T18E duplicate key"
     } else if (xalXuCoherence(1, [:].merging([0: [nil, u0]]) { _, new in new }, paths)) != nil {
         return "Self-test failed: records owned by their unit were rejected: " + String(xalXuCoherence(1, [:].merging([0: [nil, u0]]) { _, new in new }, paths))
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(1, [:].merging([0: [nil, [tr, md, pm]]]) { _, new in new }, paths),
         "matches no impl record"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a transport without an impl record of its unit was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(
             2,
             ([:].merging([0: [nil, [tr, md, imv, pm]]]) { _, new in new }).merging([1: [nil, [im]]]) { _, new in new },
             paths
         ),
         "overlapping impls of trait m/ord"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a transport overlapping another unit's impl was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(
             2,
             ([:].merging([0: [nil, [tr, md]]]) { _, new in new }).merging([1: [nil, [im, pm]]]) { _, new in new },
             paths
         ),
         "owner module is not defined by that unit"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a transport naming another unit's module as its owner was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(
             2,
             ([:].merging([0: [nil, [tr, md]]]) { _, new in new }).merging([1: [nil, [td]]]) { _, new in new },
             paths
         ),
         "does not publish the trait"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a default-method record published by a unit that does not own the trait was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(
             2,
             ([:].merging([0: [nil, [tr, md]]]) { _, new in new }).merging([1: [nil, [nth(3, ok)]]]) { _, new in new },
             paths
         ),
         "does not publish the trait"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a default-method refusal published by a unit that does not own the trait was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(
             2,
             ([:].merging([0: [nil, [tr, md, im]]]) { _, new in new }).merging([1: [nil, [nth(2, ok)]]]) { _, new in new },
             paths
         ),
         "matches no impl record"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a parameterized-impl refusal published by a unit without that impl was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(1, [:].merging([0: [nil, [sq, md, tdl]]]) { _, new in new }, paths),
         "declares no default"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a default-method record for a method without a default was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(1, [:].merging([0: [nil, [tr, md, im, rogue]]]) { _, new in new }, paths),
         "not a method of the trait"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a transport smuggling a template that is no method of the trait was accepted"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(1, [:].merging([0: [nil, [tr, md, im, pubq]]]) { _, new in new }, paths),
         "q/count is not a public function"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a transport link entry claiming another unit's function public was accepted"
     } else if (xalXuCoherence(
         1,
@@ -892,14 +892,14 @@ func xalRunSelfTestXu() -> String? {
         paths
     )) != nil {
         return "Self-test failed: a transport link entry naming a public function of its unit was rejected"
-    } else if !(xalStHasP(
+    } else if !((xalStHasP(
         xalXuCoherence(1, [:].merging([0: [nil, [md, tg]]]) { _, new in new }, paths),
         "its module is not defined by that unit"
-    ) != nil) {
+    )) != nil) {
         return "Self-test failed: a template record of a module its unit does not define was accepted"
     } else if (xalCheckDupSyms([(0, o1), (1, o2)])) != nil {
         return "Self-test failed: equal transported impl instances in two units were not folded"
-    } else if !(xalStHasP(xalCheckDupSyms([(0, o1), (1, o3)]), "differs between") != nil) {
+    } else if !((xalStHasP(xalCheckDupSyms([(0, o1), (1, o3)]), "differs between")) != nil) {
         return "Self-test failed: transported impl instances with different identities were folded"
     } else {
         return nil

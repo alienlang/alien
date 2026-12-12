@@ -198,7 +198,7 @@ func xalEmitRaw(codeRev XalStrlist, curLen int64, b string) (any, any) {
 // Construct a synthetic x86-64 XaoObject verifying global bounds, exports table, and cross-object relocations (returns exit code 42).
 func xalSelfTestBuildObj2() []any {
 	return xalBinds(
-		(c1(r1, l1))(xalEmitRip(nil, nil, 0, xalBytesOf([]any{72, 141, 5}), "xg_const_val"))(
+		((c1(r1, l1))(xalEmitRip(nil, nil, 0, xalBytesOf([]any{72, 141, 5}), "xg_const_val")))(
 			c2(l2)(xalEmitRaw(c1, l1, xalBytesOf([]any{72, 199, 0, 10, 0, 0, 0}))),
 			(c3(r3, l3))(xalEmitRip(c2, r1, l2, xalBytesOf([]any{72, 141, 5}), "xm_mut_accum")),
 			c4(l4)(xalEmitRaw(c3, l3, xalBytesOf([]any{72, 199, 0, 2, 0, 0, 0, 195}))),
@@ -208,7 +208,7 @@ func xalSelfTestBuildObj2() []any {
 			c5 := func() any { if (pad > 0) { return alCons(xalNops(pad), c4) }; return c4 }()
 			fnOff := alWrap((l4 + pad))
 			return xalBinds(
-				(c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([]any{72, 141, 53}), "obj2_glob_bounds"))(
+				((c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([]any{72, 141, 53}), "obj2_glob_bounds")))(
 					c7(l7)(xalEmitRaw(c6, l6, xalBytesOf([]any{72, 139, 6, 72, 59, 70, 8, 116, 6, 184, 91, 0, 0, 0, 195}))),
 					(c8(r8, l8))(xalEmitRip(c7, r6, l7, xalBytesOf([]any{72, 141, 21}), "xg_const_val")),
 					c9(l9)(

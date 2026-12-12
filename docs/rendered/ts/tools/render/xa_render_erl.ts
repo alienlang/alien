@@ -2790,7 +2790,7 @@ function xarErlRenderControlCall(hn: string, args: unknown, n: bigint, env: unkn
     xarErlMCall(args, env, stbl),
     "self"(0n, "self"),
     (al_equal(hn, "spawn"))(xarErlRenderSpawn(args, env, stbl)),
-    ("erlang:monitor(process, ")(")")(1n, "monitor"),
+    (("erlang:monitor(process, ")(")"))(1n, "monitor"),
     "erlang:demonitor"(1n, "demonitor"),
     (al_equal(hn, "send") && al_bool((n === 2n)))(
       (() => {

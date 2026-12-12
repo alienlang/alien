@@ -17,7 +17,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 
 /// True when stypes `st` declares at least one newtype, so the module needs erasure.
 pub fn xa_nte_needed_p(st: Val) -> Val {
-    ((!st.is_none()) && (!(xa_sb_get_val(" ?nt", st)).is_none()))
+    ((!st.is_none()) && (!((xa_sb_get_val(" ?nt", st)).is_none())))
 }
 
 /// Erased base code of newtype `n`, following its resolved raw base (`any` when unknown).
@@ -76,7 +76,7 @@ pub fn xa_nte_codes(xs: Val, st: Val, acc: Val) -> Val {
 /// Re-normalizes an erased union: duplicates merge, an `any` member widens to `any`, one member stands alone.
 pub fn xa_nte_union(hd: Val, ms: Val) -> Val {
     let u = xa_nte_dedupe(ms, None);
-    if (!(member(0, u)).is_none()) {
+    if (!((member(0, u)).is_none())) {
         0
     } else if u.is_none() {
         0
@@ -240,7 +240,7 @@ pub fn xa_nte_call_kind(hn: Val, e: Val, cx: Val) -> Val {
         } else {
             tail(fe)
         }
-    } else if (!(xa_sb_get_val(hn, nth(0, cx))).is_none()) {
+    } else if (!((xa_sb_get_val(hn, nth(0, cx))).is_none())) {
         None
     } else {
         let bt = xa_typ_builtin_ret(xa_bi_name(hn), xa_list_len(tail(e)));
@@ -552,7 +552,7 @@ pub fn xa_nte_unmark_list(xs: Val, acc: Val) -> Val {
 /// forms; sets ` ?nt_erased`. `ft` and `st` are the tables to erase and store.
 pub fn xa_nte_cmod_with(mod_: Val, ft: Val, st: Val) -> Val {
     let hm = xa_nte_helpers(xa_nte_names(st), st, HashMap::new());
-    let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none());
+    let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod_))).is_none()));
     let keep = (if al_truthy(&(xa_cmod_contracts_p(mod_))) { true } else { None });
     let hm2 = (if al_truthy(&(keep)) { xa_nte_drop_refined(hm, st) } else { hm });
     let ft1 = xa_nte_ftab(ft, st);
@@ -649,7 +649,7 @@ pub fn xa_nte_drop_refined_loop(ks: Val, hm: Val, st: Val) -> Val {
     } else {
         let h = hm.get(head(ks));
         let m = xa_sb_get_val(concat(" ?ntmeta:", nth(1, h)), st);
-        xa_nte_drop_refined_loop(tail(ks), if (pairp(m) && (!(nth(5, m)).is_none()) && (!(al_eq(nth(0, h), sym("pred"))))) {
+        xa_nte_drop_refined_loop(tail(ks), if (pairp(m) && (!((nth(5, m)).is_none())) && (!(al_eq(nth(0, h), sym("pred"))))) {
             map_del(hm, head(ks))
         } else {
             hm
@@ -799,7 +799,7 @@ pub fn xa_nte_stage(mod1c: Val, mres0: Val, o2: Val, pre_done: Val, defer_gtyp: 
         };
         xa_infer_types_mod_core(mod1t, (!al_truthy(&(pre_done))), true, defer_gtyp)
     } else {
-        let notc = (!(xa_nth_safe(6, xa_cmod_cflags(mod1c))).is_none());
+        let notc = (!((xa_nth_safe(6, xa_cmod_cflags(mod1c))).is_none()));
         let mode = if al_truthy(&(notc)) {
             xa_nte_cmod(mod1c)
         } else {
@@ -847,7 +847,7 @@ pub fn xa_nte_valid_meta_p(m: Val) -> Val {
                                                     None
                                                 }
                                             })) {
-                                            if (!(nth(4, m)).is_none()) {
+                                            if (!((nth(4, m)).is_none())) {
                                                 if al_truthy(&(xa_nte_clean_p(vec![nth(4, m)]))) {
                                                     if al_truthy(&(xa_nte_lc_name_p(nth(5, m)))) {
                                                         (if al_truthy(&(xa_proper_list_p(nth(6, m)))) { xa_nte_clean_p(vec![nth(6, m)]) } else { None })
@@ -967,7 +967,7 @@ pub fn xa_nte_mentions_p(stk: Val, ns: Val) -> Val {
 /// True when an interface needs the `(__xa_xif_feat "t21")` marker: it publishes a newtype record or a signature
 /// that mentions a newtype (local or imported).
 pub fn xa_nte_iface_t21_p(pub_metas: Val, defs: Val, ns: Val) -> Val {
-    if (!(xa_nte_meta_names(pub_metas, None)).is_none()) {
+    if (!((xa_nte_meta_names(pub_metas, None)).is_none())) {
         true
     } else {
         (if (!ns.is_none()) { xa_nte_mentions_p(vec![defs, pub_metas], ns) } else { None })
@@ -1011,7 +1011,7 @@ pub fn xa_nte_chk_groups(items: Val, ns: Val, cur: Val, ok: Val, acc: Val) -> Va
         reverse(acc)
     } else if al_truthy(&(xa_xif_item_kind_p(head(items), "xif-unit"))) {
         let b = head(items);
-        xa_nte_chk_groups(tail(items), ns, (if pairp(tail(b)) { nth(1, b) } else { "?" }), (pairp(tail(b)) && (pairp(tail(tail(b))) && (!(nth(2, b)).is_none()))), acc)
+        xa_nte_chk_groups(tail(items), ns, (if pairp(tail(b)) { nth(1, b) } else { "?" }), (pairp(tail(b)) && (pairp(tail(tail(b))) && (!((nth(2, b)).is_none())))), acc)
     } else if (ok.is_none() && al_truthy(&(xa_nte_item_t21_p(head(items), ns)))) {
         panic!("{}", concat("cross-unit interface of ", concat((if numberp(cur) { cur.to_string() } else { cur.to_string() }), " uses Wave-T21 records without the t21 marker")));
     } else {

@@ -4,16 +4,16 @@
 // xa_render_t15.aln: surface grammar, structural record types and static witness selection.
 // Identify a reserved keyword without confusing it with a type or declaration name.
 private fun xarT15KeywordP(x: Any?): Boolean {
-    return (symbolp(x) && x != null && stringEqAt(x.toString(), 0L, ":") != null)
+    return (symbolp(x) && x != null && (stringEqAt(x.toString(), 0L, ":")) != null)
 }
 
 // Recognize all four definition spellings, including private impl methods.
 private fun xarT15DefHeadP(x: Any?): Boolean {
     return (symbolp(x) &&
-        run {
+        (run {
             val s = xarKeyBase(stringDowncase(x.toString()))
-            (xarStrEq2(s, "def", "def-") != null || xarStrEq2(s, "defun", "defun-local") != null)
-        } != null)
+            ((xarStrEq2(s, "def", "def-")) != null || (xarStrEq2(s, "defun", "defun-local")) != null)
+        }) != null)
 }
 
 // Normalize bare impl parameters to one-element shorthand groups for unary-era render helpers.
@@ -88,10 +88,10 @@ fun xarT15FnHdrTailP(xs: Any?): Boolean {
         }
         xs.first == ":where" -> {
             return (pairp(xs.second) &&
-                xarAllP(
+                (xarAllP(
                     xs.second,
                     { c -> (pairp(c) && xarProperListP(c) != null && symbolp(c.first) && pairp(c.second)) }
-                ) != null)
+                )) != null)
         }
         xarT15KeywordP(xs.first) -> {
             return null
@@ -385,7 +385,7 @@ fun xarT15RenderRecord(ty: Any?, lang: String, kw: Any?, env: Any?, stbl: Any?, 
                 }
             }
             val fs = xarMapList(info.first, { f -> xarT15RecordFieldText(f, lang, kw, env, stbl, tpset) })
-            val s = stringJoin(fs, if (xarStrEq2(lang, "ts", "go") != null) "; " else ", ")
+            val s = stringJoin(fs, if ((xarStrEq2(lang, "ts", "go")) != null) "; " else ", ")
             when {
                 lang == "ts" -> {
                     return (if (uq != null) "/** @unique */ " else "") + "AlRecord<{ " + s + " }>"
@@ -416,7 +416,7 @@ private fun xarT15RowVars(todo: Any?, acc: Any?): Any? {
                 val info = xarT15RecordParts(x.second, null, x.first == "!record")
                 return xarT15RowVars(
                     xarRevAppend(xarMapList(info.first, xarT15RecordFieldType), rest),
-                    if (nth(2L, info) != null) (acc + ((nth(2L, info)).toString() to true)) else acc
+                    if ((nth(2L, info)) != null) (acc + ((nth(2L, info)).toString() to true)) else acc
                 )
             }
             pairp(x) -> {
@@ -662,10 +662,10 @@ private fun xarT15Index(forms: Any?, scope: String, rg: Any?): Any? {
                 (h == "type" && symbolp(cadr(f)) && pairp(cddr(f))) -> {
                     (rg + ("alias/" + xarT15Key(scope, cadr(f)) to nth(2L, f)))
                 }
-                (xarStrEq2(h, "struct", "defstruct") != null && pairp(f.second)) -> {
+                ((xarStrEq2(h, "struct", "defstruct")) != null && pairp(f.second)) -> {
                     xarT15IndexCtor(cadr(f), cddr(f), scope, rg)
                 }
-                (xarStrEq2(h, "data", "deftype") != null && pairp(f.second)) -> {
+                ((xarStrEq2(h, "data", "deftype")) != null && pairp(f.second)) -> {
                     xarT15IndexVariants(cddr(f), cadr(f), scope, rg)
                 }
                 else -> {
@@ -749,7 +749,9 @@ private fun xarT15InferField(x: Any?, h: String, stbl: Any?): Any? {
         return null
     } else {
         val ty = xarT15RecordFieldType(f)
-        if (xarStrEq2(h, "get", "map-get") != null && xarT15RecordOptionalP(f) && !(xarTyOptP(ty) != null)) {
+        if ((xarStrEq2(h, "get", "map-get")) != null &&
+            xarT15RecordOptionalP(f) &&
+            !(xarTyOptP(ty) != null)) {
             return listOf("?", ty)
         } else {
             return ty
@@ -774,14 +776,15 @@ fun xarT15Infer(x: Any?, stbl: Any?): Any? {
         h == "__xar_t15_call" -> {
             return nth(5L, cadr(x))
         }
-        (xarStrEq2(h, "get", "map-get") != null || xarStrEq2(h, "get-or", "map-get-or") != null) -> {
+        ((xarStrEq2(h, "get", "map-get")) != null || (xarStrEq2(h, "get-or", "map-get-or")) != null) -> {
             return xarT15InferField(x, h, stbl)
         }
-        (xarStrEq2(h, "put", "map-put") != null || xarStrEq2(h, "del", "map-del") != null) -> {
+        ((xarStrEq2(h, "put", "map-put")) != null || (xarStrEq2(h, "del", "map-del")) != null) -> {
             return xarT15Infer(cadr(x), stbl)
         }
         (pairp(x) && symbolp(x.first)) -> {
-            return (xarInferArgTy(x, stbl) != null || if (stbl != null) stbl["__t15_ret_" + h] else null != null)
+            return ((xarInferArgTy(x, stbl)) != null ||
+                (if (stbl != null) stbl["__t15_ret_" + h] else null) != null)
         }
         else -> {
             return xarInferArgTy(x, stbl)
@@ -791,7 +794,7 @@ fun xarT15Infer(x: Any?, stbl: Any?): Any? {
 
 // Keep known record returns available to later nested field reads.
 fun xarT15RegisterRecordReturn(f: Any?, rt: Any?, stbl: Any?): Any? {
-    if (rt != null && xarT15RecordInfo(rt, null, stbl) != null) {
+    if (rt != null && (xarT15RecordInfo(rt, null, stbl)) != null) {
         val (_sym, raw, _tps) = xarSplitFnHdr(cadr(f))
         return (stbl + ("__t15_ret_" + stringDowncase(raw) to rt))
     } else {
@@ -817,13 +820,13 @@ private fun xarT15BindKey(x: Any?): String {
 private fun xarT15ImpreciseP(x: Any?): Boolean {
     return (x == null ||
         (symbolp(x) &&
-            run {
+            (run {
                 val n = xarT15BindKey(x)
-                (xarStrEq2(n, "any", "val") != null ||
-                    xarStrEq2(n, "map", "vec") != null ||
-                    xarStrEq2(n, "list", "pvec") != null ||
+                ((xarStrEq2(n, "any", "val")) != null ||
+                    (xarStrEq2(n, "map", "vec")) != null ||
+                    (xarStrEq2(n, "list", "pvec")) != null ||
                     n == "pair")
-            } != null))
+            }) != null))
 }
 
 // Canonicalize only interchangeable primitive spellings, never erase their Alien distinctions.
@@ -908,7 +911,7 @@ private fun xarT15ResolveType(ty: Any?, st: Any?, depth: Long): Any? {
         val eqty = if (pairp(ty)) xarT15Equality(ty, st["where"]) else null
         val projection = if (pairp(ty) && symbolp(ty.first)) xarT15Find(rg, "assoc/", ty.first, sc, ctx) else null
         when {
-            xarT12RefineP(ty, st["renderer-stbl"], ctx) != null -> {
+            (xarT12RefineP(ty, st["renderer-stbl"], ctx)) != null -> {
                 return xarT15ResolveType(xarT12RefineBase(ty), st, depth + 1L)
             }
             eqty != null -> {
@@ -1005,7 +1008,7 @@ private fun xarT15Match(p: Any?, actual: Any?, vars: Any?, bs: Any?, st: Any?): 
             }
         }
         (pairp(p_2) &&
-            xarT15Find(st["registry"], "assoc/", p_2.first, st["scope"], st["imports"]) != null) -> {
+            (xarT15Find(st["registry"], "assoc/", p_2.first, st["scope"], st["imports"])) != null) -> {
             return bs
         }
         (pairp(p_2) && pairp(a) && xarT15Head(p_2) == xarT15Head(a)) -> {
@@ -1137,7 +1140,7 @@ private fun xarT15ScopeMatch(xs: Any?, key: String, tuple: Any?, st: Any?, hit: 
         val item = xs.first
         val c = item.second
         if (xarT15TraitKey(c.first, st) == key &&
-            xarT15MatchList(c.second, tuple, emptyMap(), emptyMap(), st) != null) {
+            (xarT15MatchList(c.second, tuple, emptyMap(), emptyMap(), st)) != null) {
             if (hit != null) {
                 return null
             } else {
@@ -1193,7 +1196,7 @@ private fun xarT15CallInfo(key: String, tuple: Any?, ret: Any?, st: Any?): Any? 
         (scoped != null && scoped.first != null) -> {
             return listOf(trait, chosen, chosen, null, scoped.first, ret, null)
         }
-        xarAllP(chosen, { a -> !xarT15ImpreciseP(a) }) != null -> {
+        (xarAllP(chosen, { a -> !xarT15ImpreciseP(a) })) != null -> {
             val hit = xarT15SelectImpl(xarT15KnownImpls(key, st), chosen, st, null)
             if (hit != null) {
                 val f = hit.first
@@ -1399,7 +1402,7 @@ private fun xarT15TraitKey(x: Any?, st: Any?): String {
 
 // Classify backends which materialize runtime dictionary parameters on generic declarations.
 private fun xarT15DictionaryTargetP(lang: String): Boolean {
-    return !(xarStrEq2(lang, "rust", "cpp") != null)
+    return !((xarStrEq2(lang, "rust", "cpp")) != null)
 }
 
 // Infer structural values and primitive operations not covered by the old local type inferencer.
@@ -1427,7 +1430,7 @@ private fun xarT15ApplicationResult(x: Any?, tys: Any?, want: Any?, st: Any?): A
         }
         ((h == "list" || h == "vec" || h == "pvec") &&
             tys.first != null &&
-            xarAllP(tys.second, { ty -> ty == tys.first }) != null) -> {
+            (xarAllP(tys.second, { ty -> ty == tys.first })) != null) -> {
             return listOf(sym(h), tys.first)
         }
         (h == "car" && ch == "pair") -> {
@@ -1514,7 +1517,7 @@ private fun xarT15RustNeedsCloneP(x: Any?, later: Any?, st: Any?): Boolean {
     return (ty != null &&
         pairp(later) &&
         xarT15Head(later) == "__xar_t15_call" &&
-        member(x, cddr(later).second) != null &&
+        (member(x, cddr(later).second)) != null &&
         xarT15RustTypeBoundedP(ty, st["where"]))
 }
 
@@ -1534,10 +1537,10 @@ private fun xarT15WalkCall(x: Any?, sig: Any?, want: Any?, st: Any?): Any? {
     val vars = xarT15BindingSet(xarT15HeaderParams(hdr))
     val needed = xarT15ResolveType(want, st, 0L)
     val constraints = xarT15Where(hdr)
-    val bs0 = (if (decl != null && needed != null) xarT15Match(decl, needed, vars, emptyMap(), st) else null != null ||
+    val bs0 = ((if (decl != null && needed != null) xarT15Match(decl, needed, vars, emptyMap(), st) else null) != null ||
         emptyMap() != null)
     val (es, tys, bs) = xarT15WalkArgs(x.second, cadr(sig), vars, bs0, st, x, needed, 0L, null, null)
-    val native = (constraints != null && xarStrEq2(st["lang"], "rust", "cpp") != null)
+    val native = (constraints != null && (xarStrEq2(st["lang"], "rust", "cpp")) != null)
     val es1 = if (native != null) xarT15OwnedArgs(es, cadr(sig), vars, (bs != null || bs0 != null), null) else es
     val e = xarT15RustCloneConstructor(x, es1, st)
     val rt = if (decl != null) xarT15ResolveType(xarT15Subst(decl, (bs != null || bs0 != null)), st, 0L) else xarT15ApplicationResult(e, tys, needed, st)
@@ -1644,7 +1647,7 @@ private fun xarT15Lambda(x: Any?, st: Any?): Any? {
 private fun xarT15Expr(x: Any?, want: Any?, st: Any?): Any? {
     val h = xarT15Head(x)
     when {
-        (!pairp(x) || xarStrEq2(h, "quote", "quasiquote") != null) -> {
+        (!pairp(x) || (xarStrEq2(h, "quote", "quasiquote")) != null) -> {
             return Pair(x, xarT15Infer(x, st))
         }
         !(xarProperListP(x) != null) -> {
@@ -1670,7 +1673,7 @@ private fun xarT15Expr(x: Any?, want: Any?, st: Any?): Any? {
             val (es, ty) = xarT15WalkBody(cddr(x).second, want, inner, null)
             return Pair(Pair(x.first, Pair(vs, Pair(producer, es))), ty)
         }
-        xarStrEq2(h, "lambda", "fn") != null -> {
+        (xarStrEq2(h, "lambda", "fn")) != null -> {
             return xarT15Lambda(x, st)
         }
         h == "progn" -> {
@@ -1830,7 +1833,7 @@ private fun xarT15WalkDef(f: Any?, st: Any?, aliases: Any?, extra: Any?): Any? {
 private fun xarT15FillDefaults(f: Any?, tf: Any?): Any? {
     val ms = xarMapList(xarImplMembers(f), { d -> stringDowncase(xarImplMemberName(d)) })
     val sub = xarT15ZipBindings(xarT15TraitParams(tf), xarT15ImplTypes(f), emptyMap())
-    val ds = xarFilter(xarTraitDefaults(tf), { d -> !(xarStrInListP(xarT15BindKey(cadr(d)), ms) != null) })
+    val ds = xarFilter(xarTraitDefaults(tf), { d -> !((xarStrInListP(xarT15BindKey(cadr(d)), ms)) != null) })
     return xarAppendFast(f, xarMapList(ds, { d -> xarT15SubstDefault(d, sub) }))
 }
 
@@ -1882,8 +1885,8 @@ private fun xarT15WalkForm(f: Any?, st: Any?): Any? {
         xarImplFormP(f) != null -> {
             return xarT15WalkImpl(f, st)
         }
-        (xarStrEq2(h, "struct", "defstruct") != null ||
-            xarStrEq2(h, "data", "deftype") != null ||
+        ((xarStrEq2(h, "struct", "defstruct")) != null ||
+            (xarStrEq2(h, "data", "deftype")) != null ||
             h == "type") -> {
             return xarT15WalkTypeDecl(f)
         }
@@ -1891,7 +1894,7 @@ private fun xarT15WalkForm(f: Any?, st: Any?): Any? {
             h == "export" ||
             h == "newtype" ||
             h == "defmacro" ||
-            xarStrEq2(h, "defextern", "defvar") != null) -> {
+            (xarStrEq2(h, "defextern", "defvar")) != null) -> {
             return f
         }
         else -> {
@@ -2002,7 +2005,7 @@ private fun xarT15CheckErasure(ks: Any?, st: Any?, seen: Any?): Any? {
     } else {
         val k = ks.first
         val rg = st["registry"]
-        if (stringEqAt(k, 0L, "trait/") != null) {
+        if ((stringEqAt(k, 0L, "trait/")) != null) {
             val owner = sub(k, 6L, k.size)
             val tf = rg[k]
             val fs = xarTraitImplRecs(owner, st["renderer-stbl"])
@@ -2649,14 +2652,14 @@ fun xarT15GoWitnessExpr(meta: Any?, env: Any?, stbl: Any?, wrapIface: Boolean): 
 fun xarT15GoRenderTypedArg(arg: Any?, gty: String, env: Any?, stbl: Any?): String {
     val gc = xarStripBlkCmts(gty)
     when {
-        (stringEqAt(gc, 0L, "struct{ Head ") != null &&
+        ((stringEqAt(gc, 0L, "struct{ Head ")) != null &&
             pairp(arg) &&
             symbolp(arg.first) &&
             arg.first.toString() == "cons" &&
             xarProperListLen(arg.second) == 2L) -> {
             return gc + "{Head: " + xarGoRenderExpr(cadr(arg), env, stbl) + ", Tail: " + xarGoRenderExpr(cddr(arg).first, env, stbl) + "}"
         }
-        (stringEqAt(gc, 0L, "[]") != null &&
+        ((stringEqAt(gc, 0L, "[]")) != null &&
             !(gc == "[]any") &&
             pairp(arg) &&
             symbolp(arg.first) &&
@@ -2766,16 +2769,16 @@ fun xarT15GoRenderGeneric(args: Any?, env: Any?, stbl: Any?): String {
         if (stbl == null) {
             null
         } else {
-            (if (cm == null) null else stbl["__go_fn_ptys_" + cm + "/" + low] != null ||
-                stbl["__go_fn_ptys_" + low] != null)
+            ((if (cm == null) null else stbl["__go_fn_ptys_" + cm + "/" + low]) != null ||
+                (stbl["__go_fn_ptys_" + low]) != null)
         }
     }
     val wcs = run {
         if (stbl == null) {
             null
         } else {
-            (if (cm == null) null else stbl["__go_fn_where_" + cm + "/" + low] != null ||
-                stbl["__go_fn_where_" + low] != null)
+            ((if (cm == null) null else stbl["__go_fn_where_" + cm + "/" + low]) != null ||
+                (stbl["__go_fn_where_" + low]) != null)
         }
     }
     val bs = xarT15NatGenericSubst(xarT15NatNonEqWhere(wcs), dinfos, emptyMap())
@@ -2849,7 +2852,7 @@ fun xarT15GoRenderMapRead(hn: String, args: Any?, env: Any?, stbl: Any?): String
     val vals = xarGoRenderExprList(args, env, stbl, null)
     val lt = if (isGet != null && pairp(args) && symbolp(args.first) && stbl != null) stbl["__go_ltype_" + xarGoEnvLookup(args.first.toString(), env, stbl)] else null
     val ltC = if (stringp(lt)) xarStripBlkCmts(lt) else ""
-    if (stringEqAt(ltC, 0L, "map[") != null && !(ltC == "map[any]any")) {
+    if ((stringEqAt(ltC, 0L, "map[")) != null && !(ltC == "map[any]any")) {
         return vals.first + "[" + cadr(vals) + "]"
     } else {
         val helper = if (isGet != null) "alGet" else "alMapGetOr"
@@ -2867,14 +2870,14 @@ fun xarT15GoRenderMapRead(hn: String, args: Any?, env: Any?, stbl: Any?): String
 fun xarT15GoRenderRetHook(expr: Any?, rty: String, env: Any?, stbl: Any?): Any? {
     val rtyC = xarStripBlkCmts(rty)
     when {
-        (stringEqAt(rtyC, 0L, "struct{ Head ") != null &&
+        ((stringEqAt(rtyC, 0L, "struct{ Head ")) != null &&
             pairp(expr) &&
             symbolp(expr.first) &&
             expr.first.toString() == "cons" &&
             xarProperListLen(expr.second) == 2L) -> {
             return rtyC + "{Head: " + xarGoRenderExpr(cadr(expr), env, stbl) + ", Tail: " + xarGoRenderExpr(cddr(expr).first, env, stbl) + "}"
         }
-        (stringEqAt(rtyC, 0L, "map[") != null &&
+        ((stringEqAt(rtyC, 0L, "map[")) != null &&
             !(rtyC == "map[any]any") &&
             pairp(expr) &&
             symbolp(expr.first) &&
@@ -2896,39 +2899,39 @@ fun xarT15GoRenderRetHook(expr: Any?, rty: String, env: Any?, stbl: Any?): Any? 
                 return null
             }
         }
-        (stringEqAt(rtyC, 0L, "*") != null &&
+        ((stringEqAt(rtyC, 0L, "*")) != null &&
             pairp(expr) &&
             symbolp(expr.first) &&
             expr.first.toString() == "car" &&
             xarProperListLen(expr.second) == 1L &&
             symbolp(cadr(expr)) &&
             stbl != null &&
-            run {
+            (run {
                 val lt = stbl["__go_ltype_" + xarGoEnvLookup(cadr(expr).toString(), env, stbl)]
-                (stringp(lt) && stringEqAt(lt, 0L, "[]") != null)
-            } != null) -> {
+                (stringp(lt) && (stringEqAt(lt, 0L, "[]")) != null)
+            }) != null) -> {
             return "alSliceHeadOpt(" + xarGoRenderExpr(cadr(expr), env, stbl) + ")"
         }
         (rtyC.size > 0L &&
             !(rtyC == "any") &&
             pairp(expr) &&
             symbolp(expr.first) &&
-            run {
+            (run {
                 val hn = expr.first.toString()
-                (xarStrEq2(hn, "get", "map-get") != null ||
-                    xarStrEq2(hn, "get-or", "map-get-or") != null ||
-                    xarStrEq2(hn, "put", "map-put") != null ||
-                    xarStrEq2(hn, "del", "map-del") != null ||
-                    (stringEqAt(rtyC, 0L, "*") != null && (hn == "at" || hn == "byte" || hn == "char-code-at")))
-            } != null) -> {
+                ((xarStrEq2(hn, "get", "map-get")) != null ||
+                    (xarStrEq2(hn, "get-or", "map-get-or")) != null ||
+                    (xarStrEq2(hn, "put", "map-put")) != null ||
+                    (xarStrEq2(hn, "del", "map-del")) != null ||
+                    ((stringEqAt(rtyC, 0L, "*")) != null && (hn == "at" || hn == "byte" || hn == "char-code-at")))
+            }) != null) -> {
             val s = xarGoRenderExpr(expr, env, stbl)
-            if ((stringEqAt(s, 0L, "alNarrow[") != null ||
-                stringEqAt(s, 0L, "alTypedGetOr(") != null ||
-                (!(stringEqAt(s, 0L, "alGet(") != null) &&
-                    !(stringEqAt(s, 0L, "alMapGetOr(") != null) &&
-                    !(stringEqAt(s, 0L, "alPut(") != null) &&
-                    !(stringEqAt(s, 0L, "alDel(") != null) &&
-                    !(stringEqAt(s, 0L, "alAt(") != null)))) {
+            if ((stringEqAt(s, 0L, "alNarrow[")) != null ||
+                (stringEqAt(s, 0L, "alTypedGetOr(")) != null ||
+                (!((stringEqAt(s, 0L, "alGet(")) != null) &&
+                    !((stringEqAt(s, 0L, "alMapGetOr(")) != null) &&
+                    !((stringEqAt(s, 0L, "alPut(")) != null) &&
+                    !((stringEqAt(s, 0L, "alDel(")) != null) &&
+                    !((stringEqAt(s, 0L, "alAt(")) != null))) {
                 return s
             } else {
                 return "alNarrow[" + rtyC + "](" + s + ")"
@@ -2963,7 +2966,7 @@ fun xarT15GoPairFieldAccess(hn: String, arg: Any?, env: Any?, stbl: Any?): Any? 
     if (symbolp(arg) && stbl != null) {
         val vnm = xarGoEnvLookup(arg.toString(), env, stbl)
         val lt = stbl["__go_ltype_" + vnm]
-        if (stringp(lt) && stringEqAt(lt, 0L, "struct{ Head ") != null) {
+        if (stringp(lt) && (stringEqAt(lt, 0L, "struct{ Head ")) != null) {
             return vnm + (if (hn == "car") ".Head" else ".Tail")
         } else {
             return null
@@ -3012,7 +3015,7 @@ fun xarT15ErlRenderTrait(f: Any?, env: Any?, stbl: Any?, doc: Any?, annotate: An
     val cm = xarErlEnvCurmod(env)
     val tkey = xarResolveTraitKeyRaw(traw, cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
     val tbase = stbl.getOrDefault("__trait_pascal_" + tkey, xarKeyBase(tkey))
-    val tname = if (cm != null && !(xarErlIsSingleModP(cm, stbl) != null)) xarErlModAtom(cm, kw) + "__" + tbase else tbase
+    val tname = if (cm != null && !((xarErlIsSingleModP(cm, stbl)) != null)) xarErlModAtom(cm, kw) + "__" + tbase else tbase
     val tps = xarMapList(xarT15TraitParams(f), { p -> stringDowncase(p.toString()) })
     val `as` = xarMapList(xarT15NatTraitAssocNames(f), { a -> stringDowncase(a.toString()) })
     val tvs = xarMapList(tps, xarErlTvarName)
@@ -3079,7 +3082,7 @@ fun xarT15ErlRenderImpl(f: Any?, env: Any?, stbl: Any?, doc: Any?, annotate: Any
     val tkey = xarResolveTraitKeyRaw(trait.toString(), cm, xarErlEnvAliases(env), xarErlEnvUnqual(env), stbl)
     val tmod = xarKeyMod(tkey)
     val tbase = stbl.getOrDefault("__trait_pascal_" + tkey, xarKeyBase(tkey))
-    val tname = if (tmod != null && !(xarErlIsSingleModP(tmod, stbl) != null)) xarErlModAtom(tmod, kw) + "__" + tbase else tbase
+    val tname = if (tmod != null && !((xarErlIsSingleModP(tmod, stbl)) != null)) xarErlModAtom(tmod, kw) + "__" + tbase else tbase
     val ann = if (annotate != null) xarErlAnnotateLine(f) else ""
     val mems = xarT15ErlImplRenamedMembers(f, kw, stbl)
     val ivars = xarT15NatImplConsVars(f)
@@ -3232,7 +3235,7 @@ private fun xarT15ErlAnyFieldUsesP(tp: Any?, fs: Any?): Boolean {
         !pairp(fs) -> {
             return null
         }
-        xarErlTvarUsedP(tp, xarT15RecordFieldType(fs.first)) != null -> {
+        (xarErlTvarUsedP(tp, xarT15RecordFieldType(fs.first))) != null -> {
             return true
         }
         else -> {
@@ -3574,7 +3577,7 @@ fun xarT15CppGenericTargs(hn: String, rtyRes: String, env: Any?, stbl: Any?): An
         val rmap = stbl["__cpp_fn_t15_ret"]
         val cm = if (env == null) null else xarEnvCurmod(env)
         val low = stringDowncase(hn)
-        val entry = if (rmap == null) null else (if (cm == null) null else rmap[cm + "/" + low] != null || rmap[low] != null)
+        val entry = if (rmap == null) null else ((if (cm == null) null else rmap[cm + "/" + low]) != null || rmap[low] != null)
         if (entry == null) {
             return null
         } else {
@@ -3583,7 +3586,7 @@ fun xarT15CppGenericTargs(hn: String, rtyRes: String, env: Any?, stbl: Any?): An
             val vset = xarTparamStrsToSet(vtps, emptyMap())
             val bs = xarT15CppMatchRetTy(retAst, rtyRes, vset, emptyMap())
             val resolved = xarMapList(vtps, { v -> bs[v] })
-            if (xarAllP(resolved, { x -> (stringp(x) && x.size > 0L) }) != null) {
+            if ((xarAllP(resolved, { x -> (stringp(x) && x.size > 0L) })) != null) {
                 return "<" + stringJoin(resolved, ", ") + ">"
             } else {
                 return null
@@ -3768,7 +3771,7 @@ fun xarT15SkRecordFieldFor(mExpr: Any?, kExpr: Any?, env: Any?, stbl: Any?): Any
         kExpr.first == "quote" &&
         pairp(kExpr.second) &&
         symbolp(cadr(kExpr)) &&
-        stringEqAt(cadr(kExpr).toString(), 0L, ":") != null)) {
+        (stringEqAt(cadr(kExpr).toString(), 0L, ":")) != null)) {
         return null
     } else {
         val mty0 = xarT15Infer(mExpr, stbl)
@@ -4019,8 +4022,8 @@ fun xarT15SwRenderProjection(ty: Any?, kw: Any?, env: Any?, stbl: Any?, effTp: A
         val owner = xarT15ProjectionTrait(ty, stbl)
         val okey = if (owner == null) "" else stringDowncase(owner.toString())
         val wlist = if (stbl == null) null else stbl["__sw_t15_wlist"]
-        val hit = (xarT15SwMatchWitness(wlist, okey, ty.second, true) != null ||
-            xarT15SwMatchWitness(wlist, okey, ty.second, null) != null)
+        val hit = ((xarT15SwMatchWitness(wlist, okey, ty.second, true)) != null ||
+            (xarT15SwMatchWitness(wlist, okey, ty.second, null)) != null)
         if (hit != null) {
             return hit + "." + apas
         } else {
@@ -5230,7 +5233,7 @@ private fun xarT15PjtrDedupAdd(xs: Any?, acc: Any?): Any? {
     } else {
         return xarT15PjtrDedupAdd(
             xs.second,
-            if (xarStrInListP(xs.first, acc) != null) acc else xarAppendFast(acc, listOf(xs.first))
+            if ((xarStrInListP(xs.first, acc)) != null) acc else xarAppendFast(acc, listOf(xs.first))
         )
     }
 }
@@ -5542,7 +5545,7 @@ private fun xarT15PjtrSeedRustLoop(forms: Any?, scope: String, stbl: Any?): Any?
                     val ns = if (scope == "") stringDowncase(cadr(f).toString()) else scope + "/" + stringDowncase(cadr(f).toString())
                     xarT15PjtrSeedRustLoop(cddr(f), ns, stbl)
                 }
-                ((xarStrEq2(hn, "def", "def-") != null || xarStrEq2(hn, "defun", "defun-local") != null) &&
+                (((xarStrEq2(hn, "def", "def-")) != null || (xarStrEq2(hn, "defun", "defun-local")) != null) &&
                     pairp(cddr(f)) &&
                     xarFnHdrP(cadr(f)) != null &&
                     xarT15Where(cadr(f)) != null) -> {
@@ -5590,7 +5593,7 @@ private fun xarT15PjtrSeedTsLoop(forms: Any?, scope: String, stbl: Any?): Any? {
                     val ns = if (scope == "") stringDowncase(cadr(f).toString()) else scope + "/" + stringDowncase(cadr(f).toString())
                     xarT15PjtrSeedTsLoop(cddr(f), ns, stbl)
                 }
-                ((xarStrEq2(hn, "def", "def-") != null || xarStrEq2(hn, "defun", "defun-local") != null) &&
+                (((xarStrEq2(hn, "def", "def-")) != null || (xarStrEq2(hn, "defun", "defun-local")) != null) &&
                     pairp(cddr(f)) &&
                     xarFnHdrP(cadr(f)) != null) -> {
                     val hdr = cadr(f)
@@ -5705,7 +5708,7 @@ fun xarT15PjtrLambdaTys(stbl: Any?, params: Any?, lang: String): Any? {
 // Match a row-polymorphic function return against an actual argument sharing the same row variable.
 private fun xarT15PjtrRowRet(rty: Any?, formalPs: Any?, actualArgs: Any?, env: Any?, stbl: Any?): Any? {
     val rinfo = xarT15PjtrRecInfo(rty, env, stbl)
-    if (rinfo != null && nth(2L, rinfo) != null) {
+    if (rinfo != null && (nth(2L, rinfo)) != null) {
         val rv = stringDowncase((nth(2L, rinfo)).toString())
         return xarT15PjtrRowRetLoop(formalPs, actualArgs, rv, rty, env, stbl)
     } else {
@@ -5719,9 +5722,9 @@ private fun xarT15PjtrRowRetLoop(fps: Any?, args: Any?, rv: String, fallback: An
         return fallback
     } else {
         val pinfo = xarT15PjtrRecInfo(fps.first, env, stbl)
-        if (pinfo != null && nth(2L, pinfo) != null && stringDowncase((nth(2L, pinfo)).toString()) == rv) {
+        if (pinfo != null && (nth(2L, pinfo)) != null && stringDowncase((nth(2L, pinfo)).toString()) == rv) {
             val aty = xarT15PjtrInferTy(args.first, env, stbl)
-            if (aty != null && xarT15PjtrRecInfo(aty, env, stbl) != null) {
+            if (aty != null && (xarT15PjtrRecInfo(aty, env, stbl)) != null) {
                 return aty
             } else {
                 return fallback
@@ -5746,11 +5749,11 @@ private fun xarT15PjtrInferTy(e: Any?, env: Any?, stbl: Any?): Any? {
                 hn == "__xar_t15_call" -> {
                     return nth(5L, cadr(e))
                 }
-                ((xarStrEq2(hn, "put", "map-put") != null || xarStrEq2(hn, "del", "map-del") != null) &&
+                (((xarStrEq2(hn, "put", "map-put")) != null || (xarStrEq2(hn, "del", "map-del")) != null) &&
                     pairp(args)) -> {
                     return xarT15PjtrInferTy(args.first, env, stbl)
                 }
-                (xarStrEq2(hn, "get", "map-get") != null && pairp(args) && pairp(args.second)) -> {
+                ((xarStrEq2(hn, "get", "map-get")) != null && pairp(args) && pairp(args.second)) -> {
                     val mty = xarT15PjtrInferTy(args.first, env, stbl)
                     val info = if (mty != null) xarT15PjtrRecInfo(mty, env, stbl) else null
                     val k = cadr(args)
@@ -5766,8 +5769,8 @@ private fun xarT15PjtrInferTy(e: Any?, env: Any?, stbl: Any?): Any? {
                     }
                 }
                 (hn == "if" && pairp(args) && pairp(args.second)) -> {
-                    return (xarT15PjtrInferTy(cadr(args), env, stbl) != null ||
-                        if (pairp(cddr(args))) xarT15PjtrInferTy(cddr(args).first, env, stbl) else null != null)
+                    return ((xarT15PjtrInferTy(cadr(args), env, stbl)) != null ||
+                        (if (pairp(cddr(args))) xarT15PjtrInferTy(cddr(args).first, env, stbl) else null) != null)
                 }
                 (hn == "progn" && pairp(args)) -> {
                     return xarT15PjtrInferTy(xarListLast(args), env, stbl)
@@ -5775,8 +5778,8 @@ private fun xarT15PjtrInferTy(e: Any?, env: Any?, stbl: Any?): Any? {
                 else -> {
                     val cm = if (env == null) null else xarEnvCurmod(env)
                     val k1 = if (cm == null) hn else cm + "/" + hn
-                    val rt = (stbl["__t15_fn_ret_" + k1] != null || stbl["__t15_fn_ret_" + hn] != null)
-                    val ps = (stbl["__t15_fn_ps_" + k1] != null || stbl["__t15_fn_ps_" + hn] != null)
+                    val rt = ((stbl["__t15_fn_ret_" + k1]) != null || (stbl["__t15_fn_ret_" + hn]) != null)
+                    val ps = ((stbl["__t15_fn_ps_" + k1]) != null || (stbl["__t15_fn_ps_" + hn]) != null)
                     if (rt != null) {
                         return xarT15PjtrRowRet(rt, ps, args, env, stbl)
                     } else {
@@ -5848,7 +5851,7 @@ private fun xarT15PjtrTsGetSpec(args: Any?, env: Any?, stbl: Any?): Any? {
             karg.first == "quote" &&
             pairp(karg.second) &&
             symbolp(cadr(karg)) &&
-            stringEqAt(cadr(karg).toString(), 0L, ":") != null)) {
+            (stringEqAt(cadr(karg).toString(), 0L, ":")) != null)) {
             return null
         } else {
             val mty = xarT15PjtrInferTy(args.first, env, stbl)
@@ -5868,7 +5871,7 @@ private fun xarT15PjtrTsGetSpec(args: Any?, env: Any?, stbl: Any?): Any? {
                 val opt = xarT15RecordOptionalP(fld)
                 val isNull = (opt != null || xarTyOptP(fty) != null)
                 val rt0 = xarRenderTypeIn(fty, "ts", kw, env, stbl)
-                val retTs = if (opt != null && !(xarTyOptP(fty) != null)) if (xarStrContainsP(rt0, "=>") != null && !(xarParenWrappedP(rt0) != null)) "(" + rt0 + ") | null" else rt0 + " | null" else rt0
+                val retTs = if (opt != null && !(xarTyOptP(fty) != null)) if ((xarStrContainsP(rt0, "=>")) != null && !(xarParenWrappedP(rt0) != null)) "(" + rt0 + ") | null" else rt0 + " | null" else rt0
                 val inMod = xarEnvCurmod(env) != null
                 val recTs = if (symbolp(mty) && !(inMod != null)) xarRenderTypeIn(mty, "ts", kw, env, stbl) else xarT15RenderRecord(mty, "ts", kw, env, stbl, null)
                 val tpset = xarEffTpset(null, stbl)
@@ -5918,7 +5921,7 @@ fun xarT15PjtrRenderGet(args: Any?, env: Any?, stbl: Any?, lang: String): String
                 return spec[1] + "(" + mstr + ")"
             }
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             return "(" + xarWrapRecv(xarRenderExpr(args.first, env, stbl, lang)) + ".get(" + xarRenderExpr(cadr(args), env, stbl, lang) + ") ?? null)"
         }
         else -> {
@@ -5991,10 +5994,10 @@ private fun xarT15PjtrTsCollectExpr(e: Any?, env: Any?, stbl: Any?, seen: Any?, 
         val hn = stringDowncase(e.first.toString())
         val args = e.second
         when {
-            xarStrEq2(hn, "quote", "quasiquote") != null -> {
+            (xarStrEq2(hn, "quote", "quasiquote")) != null -> {
                 return Pair(seen, acc)
             }
-            (xarStrEq2(hn, "get", "map-get") != null && xarProperListLen(args) == 2L) -> {
+            ((xarStrEq2(hn, "get", "map-get")) != null && xarProperListLen(args) == 2L) -> {
                 val spec = xarT15PjtrTsGetSpec(args, env, stbl)
                 val add = (spec != null && !(spec[0] != null) && !seen.containsKey(spec[1]))
                 val s1 = if (add != null) (seen + (spec[1] to true)) else seen
@@ -6005,19 +6008,19 @@ private fun xarT15PjtrTsCollectExpr(e: Any?, env: Any?, stbl: Any?, seen: Any?, 
                 val (st2, s1, a1) = xarT15PjtrTsCollectLet(args.first, hn == "let*", env, stbl, stbl, seen, acc)
                 return xarT15PjtrTsCollectList(args.second, env, st2, s1, a1)
             }
-            (xarStrEq2(hn, "bind", "mv-let") != null && pairp(args) && pairp(args.second)) -> {
+            ((xarStrEq2(hn, "bind", "mv-let")) != null && pairp(args) && pairp(args.second)) -> {
                 val (s1, a1) = xarT15PjtrTsCollectExpr(cadr(args), env, stbl, seen, acc)
                 val st2 = xarT15PjtrMvletTys(stbl, args.first, cadr(args), "ts")
                 return xarT15PjtrTsCollectList(cddr(args), env, st2, s1, a1)
             }
-            (xarStrEq2(hn, "lambda", "fn") != null && pairp(args)) -> {
+            ((xarStrEq2(hn, "lambda", "fn")) != null && pairp(args)) -> {
                 val st2 = xarT15PjtrLambdaTys(stbl, args.first, "ts")
                 return xarT15PjtrTsCollectList(args.second, env, st2, seen, acc)
             }
             hn == "cond" -> {
                 return xarT15PjtrTsCollectClauses(args, true, env, stbl, seen, acc)
             }
-            (xarStrEq2(hn, "case", "match") != null && pairp(args)) -> {
+            ((xarStrEq2(hn, "case", "match")) != null && pairp(args)) -> {
                 val (s1, a1) = xarT15PjtrTsCollectExpr(args.first, env, stbl, seen, acc)
                 return xarT15PjtrTsCollectClauses(args.second, null, env, stbl, s1, a1)
             }
@@ -6061,7 +6064,7 @@ private fun xarT15PjtrTsCollectForms(forms: Any?, env: Any?, stbl: Any?, seen: A
                     val menv = xarEnvWithMod(env, nmod, xarEnvAliases(env), xarEnvUnqual(env))
                     xarT15PjtrTsCollectForms(cddr(f), menv, stbl, seen, acc)
                 }
-                ((xarStrEq2(hn, "def", "def-") != null || xarStrEq2(hn, "defun", "defun-local") != null) &&
+                (((xarStrEq2(hn, "def", "def-")) != null || (xarStrEq2(hn, "defun", "defun-local")) != null) &&
                     pairp(cddr(f)) &&
                     xarFnHdrP(cadr(f)) != null) -> {
                     xarT15PjtrTsCollectDef(f, env, stbl, seen, acc)
@@ -6070,9 +6073,9 @@ private fun xarT15PjtrTsCollectForms(forms: Any?, env: Any?, stbl: Any?, seen: A
                     xarT15PjtrTsCollectForms(xarImplMembers(f), env, stbl, seen, acc)
                 }
                 (xarTraitFormP(f) != null ||
-                    xarStrEq2(hn, "struct", "defstruct") != null ||
-                    xarStrEq2(hn, "data", "type") != null ||
-                    xarStrEq2(hn, "import", "export") != null) -> {
+                    (xarStrEq2(hn, "struct", "defstruct")) != null ||
+                    (xarStrEq2(hn, "data", "type")) != null ||
+                    (xarStrEq2(hn, "import", "export")) != null) -> {
                     Pair(seen, acc)
                 }
                 else -> {
@@ -6147,31 +6150,31 @@ private fun xarT15PjtrSplitCsv(s: String, i: Long, n: Long, st: Long, acc: Any?)
 private fun xarT15PjtrPreludePy(body: String): String {
     val tvs = xarT15PjtrPyProtoTvarsLoop(body, 0L, null)
     val hasRec = xarStrContainsP(body, "Annotated[dict[")
-    val hasT15 = (tvs != null || hasRec != null || xarStrContainsP(body, "__xar_w0") != null)
+    val hasT15 = (tvs != null || hasRec != null || (xarStrContainsP(body, "__xar_w0")) != null)
     val tvS = if (tvs == null) "" else "from typing import TypeVar\n" + bytesConcat(xarMapList(tvs, { v -> v + " = TypeVar(\"" + v + "\")\n" }))
     val annS = if (hasRec != null) "from typing import Annotated, Any\n" else ""
     val mput = run {
-        if ((hasRec != null &&
-            xarStrContainsP(body, "map_put(") != null &&
-            !(xarStrContainsP(body, "def map_put(") != null))) {
+        if (hasRec != null &&
+            (xarStrContainsP(body, "map_put(")) != null &&
+            !((xarStrContainsP(body, "def map_put(")) != null)) {
             "def map_put(m, k, v): return {**m, k: v}\n"
         } else {
             ""
         }
     }
     val mdel = run {
-        if ((hasRec != null &&
-            xarStrContainsP(body, "map_del(") != null &&
-            !(xarStrContainsP(body, "def map_del(") != null))) {
+        if (hasRec != null &&
+            (xarStrContainsP(body, "map_del(")) != null &&
+            !((xarStrContainsP(body, "def map_del(")) != null)) {
             "def map_del(m, k): return {kk: vv for kk, vv in m.items() if kk != k}\n"
         } else {
             ""
         }
     }
     val consS = run {
-        if ((hasT15 != null &&
-            xarStrContainsP(body, "cons(") != null &&
-            !(xarStrContainsP(body, "def cons(") != null))) {
+        if (hasT15 != null &&
+            (xarStrContainsP(body, "cons(")) != null &&
+            !((xarStrContainsP(body, "def cons(")) != null)) {
             "def cons(a, b): return (a, b)\n"
         } else {
             ""
@@ -6182,38 +6185,38 @@ private fun xarT15PjtrPreludePy(body: String): String {
 
 // Emit TS `AlRecord<T>` alias and JS/TS T15 record/pair helpers only when referenced.
 private fun xarT15PjtrPreludeJsts(body: String, isTs: Boolean): String {
-    val hasAlrec = (isTs && xarStrContainsP(body, "AlRecord<") != null)
+    val hasAlrec = (isTs && (xarStrContainsP(body, "AlRecord<")) != null)
     val hasRec = (hasAlrec != null ||
-        (isTs && xarStrContainsP(body, "ReadonlyMap<unknown, unknown>") != null) ||
-        (!isTs && xarStrContainsP(body, "Map<symbol, *>") != null))
+        (isTs && (xarStrContainsP(body, "ReadonlyMap<unknown, unknown>")) != null) ||
+        (!isTs && (xarStrContainsP(body, "Map<symbol, *>")) != null))
     val hasT15 = (hasRec != null ||
-        xarStrContainsP(body, "__xar_w0") != null ||
-        xarStrContainsP(body, "Object.freeze({") != null ||
-        xarStrContainsP(body, "export const ") != null)
+        (xarStrContainsP(body, "__xar_w0")) != null ||
+        (xarStrContainsP(body, "Object.freeze({")) != null ||
+        (xarStrContainsP(body, "export const ")) != null)
     val alrecS = if (hasAlrec != null) "type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;\n" else ""
     val a = if (isTs) ": any" else ""
     val mput = run {
-        if ((hasRec != null &&
-            xarStrContainsP(body, "mapPut(") != null &&
-            !(xarStrContainsP(body, "function mapPut(") != null))) {
+        if (hasRec != null &&
+            (xarStrContainsP(body, "mapPut(")) != null &&
+            !((xarStrContainsP(body, "function mapPut(")) != null)) {
             "function mapPut(m" + a + ", k" + a + ", v" + a + ")" + a + " { const out = new Map(m); out.set(k, v); return out; }\n"
         } else {
             ""
         }
     }
     val mdel = run {
-        if ((hasRec != null &&
-            xarStrContainsP(body, "mapDel(") != null &&
-            !(xarStrContainsP(body, "function mapDel(") != null))) {
+        if (hasRec != null &&
+            (xarStrContainsP(body, "mapDel(")) != null &&
+            !((xarStrContainsP(body, "function mapDel(")) != null)) {
             "function mapDel(m" + a + ", k" + a + ")" + a + " { const out = new Map(m); out.delete(k); return out; }\n"
         } else {
             ""
         }
     }
     val consS = run {
-        if ((hasT15 != null &&
-            xarStrContainsP(body, "cons(") != null &&
-            !(xarStrContainsP(body, "function cons") != null))) {
+        if (hasT15 != null &&
+            (xarStrContainsP(body, "cons(")) != null &&
+            !((xarStrContainsP(body, "function cons")) != null)) {
             if (isTs) {
                 "function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }\n"
             } else {
@@ -6228,22 +6231,22 @@ private fun xarT15PjtrPreludeJsts(body: String, isTs: Boolean): String {
 
 // Emit Rust T15 `cons` and `concat` helpers only when T15 traits/impls reference them.
 private fun xarT15PjtrPreludeRust(body: String): String {
-    val hasT15 = (xarStrContainsP(body, " where ") != null ||
-        xarStrContainsP(body, "> for ") != null ||
-        xarStrContainsP(body, ">::") != null)
+    val hasT15 = ((xarStrContainsP(body, " where ")) != null ||
+        (xarStrContainsP(body, "> for ")) != null ||
+        (xarStrContainsP(body, ">::")) != null)
     val consS = run {
-        if ((hasT15 != null &&
-            xarStrContainsP(body, "cons(") != null &&
-            !(xarStrContainsP(body, "fn cons") != null))) {
+        if (hasT15 != null &&
+            (xarStrContainsP(body, "cons(")) != null &&
+            !((xarStrContainsP(body, "fn cons")) != null)) {
             "fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }\n"
         } else {
             ""
         }
     }
     val catS = run {
-        if ((hasT15 != null &&
-            xarStrContainsP(body, "concat(") != null &&
-            !(xarStrContainsP(body, "fn concat") != null))) {
+        if (hasT15 != null &&
+            (xarStrContainsP(body, "concat(")) != null &&
+            !((xarStrContainsP(body, "fn concat")) != null)) {
             "fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!(\"{}{}\", a.as_ref(), b.as_ref()) }\n"
         } else {
             ""

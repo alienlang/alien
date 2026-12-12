@@ -363,7 +363,7 @@ func xavElfBindForm(_ elf: String, _ form0: Any?, _ comp: String, _ td: String) 
         return "unsupported ELF layout (expected closed packed x86-64 ELF)"
     } else if !(pairp(form0) &&
         pairp(ri) &&
-        xavMirDumpLenOkP(ri, form0) != nil &&
+        (xavMirDumpLenOkP(ri, form0)) != nil &&
         nth(0, ri) == "x64" &&
         pairp(nth(4, form0))) {
         return "ELF binding requires a nonempty x86-64 MIR dump"

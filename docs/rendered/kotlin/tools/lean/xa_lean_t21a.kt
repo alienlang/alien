@@ -52,7 +52,7 @@ private fun xalT21aCarrierField(f: Any?): Any? {
 // Unwraps `(__xa_ntbase base)` (and any refinement wrapper) for trait-pass struct field scans.
 fun xalT21aStripNtbase(ty: Any?): Any? {
     val t1 = if (xalT21aNtbaseP(ty)) cadr(ty) else ty
-    if (xalT12RefineFormP(t1, null) != null) {
+    if ((xalT12RefineFormP(t1, null)) != null) {
         return t1.first
     } else {
         return t1
@@ -182,7 +182,7 @@ private fun xalT21aValidTparamP(p: Any?): Boolean {
     return (symbolp(p) &&
         p != null &&
         !(p == true) &&
-        run {
+        (run {
             val low = stringDowncase(p.toString())
             when {
                 low.length == 0L -> {
@@ -194,16 +194,16 @@ private fun xalT21aValidTparamP(p: Any?): Boolean {
                         !(rest == "pure") &&
                         !(rest == "unique") &&
                         !xalT21aBangBaseP(rest) &&
-                        !(member(
+                        !((member(
                             rest,
                             listOf("io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi")
-                        ) != null))
+                        )) != null))
                 }
                 else -> {
                     (!(low[0] == 58L) && !(low[0] == 38L) && !xalT21aReservedTypeP(low))
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Validates a non-empty list of newtype parameters with no duplicates.
@@ -413,7 +413,7 @@ private fun xalT21aCheckDecl(hdr: Any?, base: Any?, fld: Any?): XalRespair {
 
 // Strips refinement wrapper `(Base binder pred ...)` to inspect the head type symbol.
 private fun xalT21aUnrefine(base: Any?): Any? {
-    if (xalT12RefineFormP(base, null) != null) {
+    if ((xalT12RefineFormP(base, null)) != null) {
         return base.first
     } else {
         return base
@@ -422,7 +422,7 @@ private fun xalT21aUnrefine(base: Any?): Any? {
 
 // Walks local newtype chains to detect cyclic declarations.
 private fun xalT21aCheckCycleOne(nm: String, ntmap: Map<String, Any?>, vis: List<String>): XalRespair {
-    if (member(nm, vis) != null) {
+    if ((member(nm, vis)) != null) {
         return Pair(null, "newtype: cyclic newtype definition " + stringJoin(reverse(Pair(nm, vis)), " -> "))
     } else {
         val d = ntmap[nm]
@@ -936,7 +936,7 @@ fun xalT21aNtOptInnerP(ik: Any?, smap: Any?): Boolean {
     return (xalT21aNtKindP(ik, smap) &&
         pairp(cddr(ik)) &&
         (nth(2L, ik)) == null &&
-        run {
+        (run {
             val info = smap[cadr(ik)][7]
             (pairp(info) &&
                 symbolp(info.first) &&
@@ -945,7 +945,7 @@ fun xalT21aNtOptInnerP(ik: Any?, smap: Any?): Boolean {
                     val sk = xalScalarKind(info.first)
                     (sk == "int" || sk == "str" || sk == "sym")
                 })
-        } != null)
+        }) != null)
 }
 
 // Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.

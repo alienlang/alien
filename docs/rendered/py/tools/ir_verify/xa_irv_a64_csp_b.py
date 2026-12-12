@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -922,7 +922,7 @@ def xav_a64_csp_clob_read_err(st: list[Any], ins: list[Any], j: int, air_p: bool
         )
     )
     gm0 = (xav_a64_csp_gpr_reads(ins) | ((xav_bit(30) | al_wrap((127 << 19))) if al_eq(head(ins), sym("ret")) else 0))
-    gm = ((xav_a64_csp_store_src_mask(ins) | (xav_bit(head(ss)) if (head(ss) < 31) else 0)) if al_truthy(frame_p) else (0 if ((not al_truthy(air_p)) and al_truthy(xav_a64_csp_sp_push_p(ins))) else (0 if al_truthy(xav_a64_csp_far_x16_save_p(v, j)) else gm0)))
+    gm = ((xav_a64_csp_store_src_mask(ins) | (xav_bit(head(ss)) if (head(ss) < 31) else 0)) if al_truthy(frame_p) else (0 if ((not al_truthy(air_p)) and al_truthy(xav_a64_csp_sp_push_p(ins))) else (0 if al_truthy(xav_a64_csp_far_x16_save_p(v, j)) else (0 if al_truthy(xav_a64_csp_arena_uw_push_p(v, j)) else gm0))))
     fm = (0 if al_truthy(frame_p) else xav_a64_csp_fp_reads(ins))
     g = xav_a64_csp_first_clob(st, gm, 0, 31, 0)
     f = xav_a64_csp_first_clob(st, fm, 0, 32, 32)
@@ -936,6 +936,37 @@ def xav_a64_csp_clob_read_err(st: list[Any], ins: list[Any], j: int, air_p: bool
         return ("@" + str(j) + ": d" + str(xav_a64_csp_first_stale(st, fm, 0, 32, 32)) + " read after a safepoint left it stale (a GC word outside the roots)")
     else:
         return None
+
+# True when `v[j]` is one of the 5 `stp-pre` saves of the exact 13-instruction `h.catch-ret` `rt_arena_unwind_to`
+# save/restore bracket (xav-a64-arena-uw-bracket-p): `stp-pre`/`ldp-post` preserves any clobbered tokens verbatim.
+# local
+def xav_a64_csp_arena_uw_push_p(v: list[Any], j: int) -> bool:
+    n = al_len(v)
+    return (
+        (
+            (
+                al_or(
+                    xav_a64_arena_uw_bracket_p(v, j, n),
+                    lambda: al_or(
+                        (xav_a64_arena_uw_bracket_p(v, al_wrap((j - 1)), n) if (j >= 1) else None),
+                        lambda: al_or(
+                            (xav_a64_arena_uw_bracket_p(v, al_wrap((j - 2)), n) if (j >= 2) else None),
+                            lambda: al_or(
+                                (xav_a64_arena_uw_bracket_p(v, al_wrap((j - 3)), n) if (j >= 3) else None),
+                                lambda: (xav_a64_arena_uw_bracket_p(v, al_wrap((j - 4)), n) if (j >= 4) else None)
+                            )
+                        )
+                    )
+                )
+                if al_eq(head(al_at(v, j)), sym("stp-pre"))
+                else None
+            )
+            if (j < n)
+            else None
+        )
+        if (j >= 0)
+        else None
+    )
 
 # True for an X store or pair store through `sp` (a register push below the frame, as the Typed Alien-S `l.cas`
 # lowering saves its scratch registers): the pushed registers' values travel into the stack, not into a computation.

@@ -175,7 +175,7 @@ fn xaf_t21_flat_len_list(src: String, items: Vec<Vec<Val>>, col: i64, acc: Vec<S
 /// Render a comment-free compound length CST node as a single line, or nil if comments or newlines block it.
 pub fn xaf_t21_flat_len_node(src: String, nd: Vec<Val>, col: i64) -> Val {
     if al_eq(al_at(nd, 0), sym("list")) {
-        if (!(xaf_strip_blank_triv(al_at(nd, 2), None)).is_none()) {
+        if (!((xaf_strip_blank_triv(al_at(nd, 2), None)).is_none())) {
             None
         } else {
             let inside = xaf_t21_flat_len_list(src, al_at(nd, 1), al_wrap((col + 1)), None);

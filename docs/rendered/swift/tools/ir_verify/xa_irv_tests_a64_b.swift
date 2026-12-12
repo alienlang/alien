@@ -2963,6 +2963,69 @@ private func xavA64IsrX9PosCases() -> [Any] {
                     ]
                 ]
             ]
+        ],
+        [
+            "a64-pos-isr-arg-save-loop",
+            true,
+            [
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_p",
+                        0,
+                        32,
+                        true,
+                        [
+                            ["lbl", "isr_loop_p"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 32],
+                            ["stp-off", 19, 20, 29, -2],
+                            ["mov-rr", 19, 0],
+                            ["movz", 20, 0, 0],
+                            ["lbl", 1],
+                            ["cmp-r", 20, 19],
+                            ["bcond", "ge", 2],
+                            ["mov-rr", 0, 20],
+                            ["movz", 1, 1, 0],
+                            ["bl", "isr_hlp_p"],
+                            ["add-i", 20, 20, 1],
+                            ["b", 1],
+                            ["lbl", 2],
+                            ["mov-rr", 0, 20],
+                            ["ldp-off", 19, 20, 29, -2],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_p",
+                        0,
+                        48,
+                        true,
+                        [
+                            ["lbl", "isr_hlp_p"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 48],
+                            ["stp-off", 3, 2, 29, -2],
+                            ["stp-off", 5, 4, 29, -4],
+                            ["stp-off", 7, 6, 29, -6],
+                            ["add-r", 0, 0, 1],
+                            ["ldp-off", 3, 2, 29, -2],
+                            ["ldp-off", 5, 4, 29, -4],
+                            ["ldp-off", 7, 6, 29, -6],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ]
+                ]
+            ]
         ]
     ]
 }
@@ -3017,6 +3080,128 @@ private func xavA64IsrX9NegCases() -> [Any] {
                 ]
             ],
             "reads x9 as its closure environment"
+        ],
+        [
+            "a64-neg-isr-arg-mid-reload",
+            true,
+            [
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_n1",
+                        0,
+                        32,
+                        true,
+                        [
+                            ["lbl", "isr_loop_n1"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 32],
+                            ["stp-off", 19, 20, 29, -2],
+                            ["mov-rr", 19, 0],
+                            ["movz", 20, 0, 0],
+                            ["lbl", 1],
+                            ["cmp-r", 20, 19],
+                            ["bcond", "ge", 2],
+                            ["mov-rr", 0, 20],
+                            ["movz", 1, 1, 0],
+                            ["bl", "isr_hlp_n1"],
+                            ["add-i", 20, 20, 1],
+                            ["b", 1],
+                            ["lbl", 2],
+                            ["mov-rr", 0, 20],
+                            ["ldp-off", 19, 20, 29, -2],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n1",
+                        0,
+                        32,
+                        true,
+                        [
+                            ["lbl", "isr_hlp_n1"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 32],
+                            ["stp-off", 3, 2, 29, -2],
+                            ["ldur-x", 0, 29, -16],
+                            ["ldp-off", 3, 2, 29, -2],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x3 to isr_hlp_n1"
+        ],
+        [
+            "a64-neg-isr-arg-mv-store",
+            true,
+            [
+                "xa-air-a64-mir-dump",
+                "a64-alien-s",
+                nil,
+                nil,
+                [
+                    [
+                        "isr_loop_n2",
+                        0,
+                        32,
+                        true,
+                        [
+                            ["lbl", "isr_loop_n2"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 32],
+                            ["stp-off", 19, 20, 29, -2],
+                            ["mov-rr", 19, 0],
+                            ["movz", 20, 0, 0],
+                            ["lbl", 1],
+                            ["cmp-r", 20, 19],
+                            ["bcond", "ge", 2],
+                            ["mov-rr", 0, 20],
+                            ["movz", 1, 1, 0],
+                            ["bl", "isr_hlp_n2"],
+                            ["add-i", 20, 20, 1],
+                            ["b", 1],
+                            ["lbl", 2],
+                            ["mov-rr", 0, 20],
+                            ["ldp-off", 19, 20, 29, -2],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ],
+                    [
+                        "isr_hlp_n2",
+                        0,
+                        32,
+                        true,
+                        [
+                            ["lbl", "isr_hlp_n2"],
+                            ["stp-pre", 29, 30, 31, -2],
+                            ["mov-rr", 29, 31],
+                            ["sub-i", 31, 31, 32],
+                            ["stp-off", 3, 2, 29, -2],
+                            ["movz", 16, 4, 0],
+                            ["stur-x", 16, 28, 216],
+                            ["add-r", 0, 0, 1],
+                            ["ldp-off", 3, 2, 29, -2],
+                            ["mov-rr", 31, 29],
+                            ["ldp-post", 29, 30, 31, 2],
+                            ["ret"]
+                        ]
+                    ]
+                ]
+            ],
+            "call-clobbered dead register passed in x2 to isr_hlp_n2"
         ],
         [
             "a64-neg-isr-x9-sp-ldpoff",
@@ -4210,7 +4395,7 @@ private func xavA64RunNegLoop(_ cases: [Any], _ rtA: [Any], _ rtB: [Any], _ cnt:
         let (ok, msg, _a, _f, _i) = xavA64VerifyFormRt(dump, tbls)
         if ok != nil {
             return (nil, cnt, "A64 negative unexpectedly passed: " + nm)
-        } else if !(xavStrContainsP(msg, want) != nil) {
+        } else if !((xavStrContainsP(msg, want)) != nil) {
             return (nil, cnt, "A64 negative wrong reason: " + nm + " (want \"" + want + "\", got \"" + msg + "\")")
         } else {
             return xavA64RunNegLoop(cases.1, rtA, rtB, cnt + 1)
@@ -4537,7 +4722,7 @@ private func xavA64RunCtSimdLoop(_ cases: [Any], _ rtA: [Any], _ cnt: Int64) -> 
         let joined = bytesConcat(xavListFold({ (acc: [Any], v) -> [Any] in (String(v), (" ", acc)) }, nil, viols))
         if ok != nil {
             return (nil, cnt, "A64 CT SIMD negative unexpectedly passed: " + nm)
-        } else if !(xavStrContainsP(joined, want) != nil) {
+        } else if !((xavStrContainsP(joined, want)) != nil) {
             return (nil, cnt, "A64 CT SIMD wrong reason: " + nm + " (want \"" + want + "\", got \"" + joined + "\" / " + msg + ")")
         } else {
             return xavA64RunCtSimdLoop(cases.1, rtA, cnt + 1)
@@ -5136,7 +5321,7 @@ private func xavFsRunRows(_ rows: [Any], _ rtTbls: [Any], _ reqArch: Any?, _ fsP
             return "fs-irv positive failed [" + lbl + "]: " + msg
         } else if (!(wantOk != nil) && ok != nil) {
             return "fs-irv negative unexpectedly passed [" + lbl + "]"
-        } else if (!(wantOk != nil) && stringp(subS) && !(xavStrContainsP(msg, subS) != nil)) {
+        } else if (!(wantOk != nil) && stringp(subS) && !((xavStrContainsP(msg, subS)) != nil)) {
             return "fs-irv negative wrong msg [" + lbl + "]: got '" + msg + "' expected '" + subS + "'"
         } else {
             return xavFsRunRows(rows.1, rtTbls, reqArch, fsP)
@@ -5765,7 +5950,7 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
     } else if badT.0 != nil {
         return "fs-irv invalid --target riscv64-none unexpectedly parsed"
     } else {
-        return (xavFsRunRows(
+        return ((xavFsRunRows(
                 [
                     ["bind-fs-x64-v1", x64V1, true, nil],
                     ["bind-fs-x64-v2", x64V2, true, nil],
@@ -5776,8 +5961,8 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
                 rtB,
                 "x86-64",
                 true
-            ) != nil ||
-            xavFsRunRows(
+            )) != nil ||
+            (xavFsRunRows(
                 [
                     ["bind-fs-a64-v2", a64V2, true, nil],
                     ["bind-fs-a64-v1-noleg", a64V1, nil, "requires --legacy-dump"],
@@ -5788,9 +5973,9 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
                 rtB,
                 "aarch64",
                 true
-            ) != nil ||
-            xavFsRunRows([["bind-fs-a64-v1-leg", a64V1, true, nil]], rtLeg, "aarch64", true) != nil ||
-            xavFsRunRows(
+            )) != nil ||
+            (xavFsRunRows([["bind-fs-a64-v1-leg", a64V1, true, nil]], rtLeg, "aarch64", true)) != nil ||
+            (xavFsRunRows(
                 [
                     ["bind-hosted-x64-v2", x64V2, true, nil],
                     ["bind-hosted-x64-air", airOk, true, nil],
@@ -5799,8 +5984,8 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
                 rtA,
                 "x86-64",
                 nil
-            ) != nil ||
-            xavFsRunRows(
+            )) != nil ||
+            (xavFsRunRows(
                 [
                     ["bind-hosted-a64-v2", a64V2, true, nil],
                     ["bind-hosted-a64-rej-x64", x64V2, nil, "does not match"]
@@ -5808,8 +5993,8 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
                 rtA,
                 "aarch64",
                 nil
-            ) != nil ||
-            xavFsRunRows(
+            )) != nil ||
+            (xavFsRunRows(
                 [
                     ["bind-auto-x64-v1", x64V1, true, nil],
                     ["bind-auto-x64-v2", x64V2, true, nil],
@@ -5819,7 +6004,7 @@ private func xavFsTestTargetAndRootBinding(_ rtA: [Any], _ rtB: [Any]) -> String
                 rtA,
                 nil,
                 nil
-            ) != nil)
+            )) != nil)
     }
 }
 
@@ -5906,9 +6091,9 @@ private func xavFsTestCliGuards() -> String? {
 /// Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
 func xavRunFsIrvTests(_ rtA: [Any], _ rtB: [Any]) -> String? {
     let rtBp = xavRtWithAllowPrivIsa(rtB)
-    return (xavFsTestX64PrivIsa(rtB, rtBp) != nil ||
-        xavFsTestA64PrivIsa(rtB, rtBp) != nil ||
-        xavFsTestTargetAndRootBinding(rtA, rtB) != nil ||
+    return ((xavFsTestX64PrivIsa(rtB, rtBp)) != nil ||
+        (xavFsTestA64PrivIsa(rtB, rtBp)) != nil ||
+        (xavFsTestTargetAndRootBinding(rtA, rtB)) != nil ||
         xavFsTestCliGuards() != nil)
 }
 

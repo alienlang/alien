@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -201,7 +201,7 @@ pub fn xa_gtrec_f_fields(fv: Val) -> Val {
 
 /// True when a flattened view is open (an anonymous tail or a row variable).
 pub fn xa_gtrec_f_open(fv: Val) -> Val {
-    al_or(nth(1, fv), || (!(nth(2, fv)).is_none()))
+    al_or(nth(1, fv), || (!((nth(2, fv)).is_none())))
 }
 
 /// Row variable of a flattened view, or nil.
@@ -563,7 +563,7 @@ pub fn xa_gtrec_claim_pairs(a: Val, b: Val, rem: Val) -> Val {
     let va = xa_gtrec_view(a);
     let vb = xa_gtrec_view(b);
     let c = xa_gtrec_cmp(nth(0, va), nth(0, vb), true, None, None, None);
-    let rows = if ((!(nth(2, va)).is_none()) && (!(nth(2, vb)).is_none())) {
+    let rows = if ((!((nth(2, va)).is_none())) && (!((nth(2, vb)).is_none()))) {
         cons(cons(nth(2, va), nth(2, vb)), rem)
     } else {
         rem
@@ -910,7 +910,7 @@ pub fn xa_gtrec_op_site_p(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, use
                         || if (op == "put") {
                             if pairp(args_orig) {
                                 if al_truthy(&(xa_gtrec_empty_map_expr_p(head(args_orig)))) {
-                                    (!(xa_gtrec_key_lit(nth(1, arg_vals), subst)).is_none())
+                                    (!((xa_gtrec_key_lit(nth(1, arg_vals), subst)).is_none()))
                                 } else {
                                     None
                                 }
@@ -1552,11 +1552,41 @@ pub fn xa_air_ptw_pick_params(params: Val, idx: Val, limit: Val, acc: Val) -> Va
     }
 }
 
+/// Extract kind symbol and object-provenance root from a PTW state entry `(kind . root)` (or nil).
+pub fn xa_air_ptw_vk(v: Val) -> Val {
+    if pairp(v) {
+        head(v)
+    } else {
+        v
+    }
+}
+
+pub fn xa_air_ptw_vroot(v: Val) -> Val {
+    if pairp(v) {
+        tail(v)
+    } else {
+        None
+    }
+}
+
+/// Lattice meet of two PTW entries `(kind . root)`: keeps kind when equal, and keeps root only when equal & non-nil.
+pub fn xa_air_ptw_meet_val(v1: Val, v2: Val) -> Val {
+    let k1 = xa_air_ptw_vk(v1);
+    let k2 = xa_air_ptw_vk(v2);
+    if (k1.is_none() || (!(al_eq(k1, k2)))) {
+        None
+    } else {
+        let r1 = xa_air_ptw_vroot(v1);
+        let r2 = xa_air_ptw_vroot(v2);
+        cons(k1, (if ((!r1.is_none()) && (r1 == r2)) { r1 } else { None }))
+    }
+}
+
 pub fn xa_air_ptw_seed_est(plist: Val, sk: Val, acc: Val) -> Val {
     if plist.is_none() {
         acc
     } else {
-        xa_air_ptw_seed_est(tail(plist), sk, map_put(acc, tail(head(plist)), sk))
+        xa_air_ptw_seed_est(tail(plist), sk, map_put(acc, tail(head(plist)), cons(sk, tail(head(plist)))))
     }
 }
 
@@ -1577,8 +1607,9 @@ fn xa_air_ptw_local_xfer(insts: Val, i: Val, n: Val, st: Val) -> Val {
         } else if ((op == "call.rt") && al_truthy(&(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args))))) {
             let fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
             let v = (if (pairp(args) && pairp(tail(args))) { xa_air_pwf_var(nth(1, args)) } else { None });
-            let st1 = if ((!v.is_none()) && al_eq(st.get(v), fk) && (!dst.is_none())) {
-                map_put(st, dst, fk)
+            let ve = (if v.is_none() { None } else { st.get(v) });
+            let st1 = if ((!v.is_none()) && al_eq(xa_air_ptw_vk(ve), fk) && (!dst.is_none())) {
+                map_put(st, dst, ve)
             } else {
                 xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
             };
@@ -1647,40 +1678,76 @@ pub fn xa_air_ptw_wrap_checks(plist: Val, k: Val, bid: Val, wvs: Val, sub: Val, 
         let v_vb = concat("ptw_vb", ks);
         let v_t = concat("ptw_t", ks);
         let v_tc = concat("ptw_tc", ks);
+        let v_dx = concat("ptw_dx", ks);
+        let v_ds = concat("ptw_ds", ks);
+        let v_td = concat("ptw_td", ks);
         let v_h = concat("ptw_h", ks);
         let v_st = concat("ptw_st", ks);
         let v_hc = concat("ptw_hc", ks);
         let v_ob = concat("ptw_ob", ks);
         let v_ow = concat("ptw_ow", ks);
         let v_oc = concat("ptw_oc", ks);
-        let b_tg = xa_air_mk_blk(
-            bid,
-            concat("ptw_tg", ks),
-            None,
-            xa_air_list_to_vec(
+        let tg_base = vec![
+            xa_air_mk_inst(vec![vec![v_vb, "i64"]], "l.val.bits", vec![vp], None, None, None),
+            xa_air_mk_inst(
+                vec![vec![v_t, "i64"]],
+                "l.and",
+                vec![vec![sym("var"), v_vb], vec![sym("imm-i"), 7]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
+                vec![vec![v_tc, "b1"]],
+                "l.eq",
+                vec![vec![sym("var"), v_t], vec![sym("imm-i"), 5]],
+                None,
+                None,
+                None
+            )
+        ];
+        let tg_ins = if (k == 0) {
+            tg_base
+        } else {
+            append(
+                tg_base,
                 vec![
-                    xa_air_mk_inst(vec![vec![v_vb, "i64"]], "l.val.bits", vec![vp], None, None, None),
                     xa_air_mk_inst(
-                        vec![vec![v_t, "i64"]],
-                        "l.and",
-                        vec![vec![sym("var"), v_vb], vec![sym("imm-i"), 7]],
+                        vec![vec![v_dx, "i64"]],
+                        "l.xor",
+                        vec![vec![sym("var"), v_vb], vec![sym("var"), "ptw_vb"]],
                         None,
                         None,
                         None
                     ),
                     xa_air_mk_inst(
-                        vec![vec![v_tc, "b1"]],
-                        "l.eq",
-                        vec![vec![sym("var"), v_t], vec![sym("imm-i"), 5]],
+                        vec![vec![v_ds, "i64"]],
+                        "l.select",
+                        vec![vec![sym("var"), v_tc], vec![sym("var"), v_dx], vec![sym("imm-i"), 0]],
+                        None,
+                        None,
+                        None
+                    ),
+                    xa_air_mk_inst(
+                        vec![vec![v_td, "b1"]],
+                        "l.ne",
+                        vec![vec![sym("var"), v_ds], vec![sym("imm-i"), 0]],
                         None,
                         None,
                         None
                     )
                 ]
-            ),
+            )
+        };
+        let tg_c = (if (k == 0) { v_tc } else { v_td });
+        let b_tg = xa_air_mk_blk(
+            bid,
+            concat("ptw_tg", ks),
+            None,
+            xa_air_list_to_vec(tg_ins),
             xa_air_mk_term(
                 "br",
-                vec![vec![sym("var"), v_tc], vec![sym("blk-ref"), concat("ptw_hd", ks), None], fbref],
+                vec![vec![sym("var"), tg_c], vec![sym("blk-ref"), concat("ptw_hd", ks), None], fbref],
                 None,
                 None
             ),
@@ -2242,7 +2309,12 @@ fn xa_air_brs_rewrite_blks(blocks: Val, i: i64, nb: i64, bmap: Val, uses_m: Val,
         } else {
             let extra = xa_append_fast(nth(1, r1), xa_append_fast(nth(1, r2), nth(0, m)));
             let ninsts = xa_air_brs_append_insts(xa_air_blk_insts(blk), extra);
-            let nterm = xa_air_opt_loop_jump(vec![sym("blk-ref"), nth(0, r1), nth(1, m)]);
+            let nterm = xa_air_mk_term(
+                "jump",
+                vec![vec![sym("blk-ref"), nth(0, r1), nth(1, m)]],
+                xa_air_term_src(term),
+                None
+            );
             let nblk = xa_air_mk_blk(xa_air_blk_id(blk), bnm, xa_air_blk_params(blk), ninsts, nterm, xa_air_blk_attrs(blk));
             xa_air_brs_rewrite_blks(blocks, al_wrap((i + 1)), nb, bmap, uses_m, nth(2, m), nth(3, m), cons(nblk, acc), true)
         }

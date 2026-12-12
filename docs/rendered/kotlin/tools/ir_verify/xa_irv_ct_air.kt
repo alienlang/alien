@@ -807,7 +807,7 @@ fun xctRgGet(c: XaiCfgMap, id: String): Any? {
         id == "const" -> {
             return listOf(null, null, true, "obj")
         }
-        (xavStrStartsWithP(id, "g:") != null &&
+        ((xavStrStartsWithP(id, "g:")) != null &&
             (xctConstCellP(sub(id, 2L, id.length)) || !(c["unkst"] != null))) -> {
             return listOf(null, null, true, "obj")
         }
@@ -930,13 +930,13 @@ fun xctMetaLoadP(c: XaiCfgMap, base: Any?, objrel: Any?): Boolean {
     return (numberp(objrel) &&
         objrel >= 0L &&
         xctRs(base) != null &&
-        xavListAllP(
+        (xavListAllP(
             { id: String ->
                 val k = (xctRgGet(c, id))[3]
                 (xctMetaKindP(k) && objrel < xctMetaEnd(k))
             },
             mapKeys(xctRs(base))
-        ) != null)
+        )) != null)
 }
 
 // Tag a metadata load as non-negative, and as a fixnum length word (`xct-sm`) when reading a length/capacity word
@@ -962,7 +962,7 @@ fun xctRgReadLoop(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, s: Any?, fx: Any?
     } else {
         val r = xctRgGet(c, ids.first)
         val k = xctCls(r[3], objrel)
-        val ids_2 = if (xavStrStartsWithP(ids.first, "hp@") != null) Pair(ids.first, Pair("hp", ids.second)) else ids
+        val ids_2 = if ((xavStrStartsWithP(ids.first, "hp@")) != null) Pair(ids.first, Pair("hp", ids.second)) else ids
         when {
             k == 0L -> {
                 return xctRgReadLoop(c, ids_2.second, objrel, (s != null || r[0] != null), fx)
@@ -1034,7 +1034,7 @@ fun xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, s: Any?, fx: Any?
         val k = xctCls(r[3], objrel)
         val c1 = run {
             when {
-                xavStrStartsWithP(id, "hp@") != null -> {
+                (xavStrStartsWithP(id, "hp@")) != null -> {
                     xctRgPut(c, "hp", s, s, fx, "obj")
                 }
                 id == "hp" -> {
@@ -1074,7 +1074,7 @@ fun xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, s: Any?, fx: Any?
 fun xctHpJoinAll(c: XaiCfgMap, s: Any?, fx: Any?): XaiCfgMap {
     return xavListFold(
         { acc: XaiCfgMap, id: String ->
-            if (xavStrStartsWithP(id, "hp@") != null) {
+            if ((xavStrStartsWithP(id, "hp@")) != null) {
                 xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
             } else {
                 acc
@@ -1151,7 +1151,7 @@ fun xctFldPut(c: XaiCfgMap, id: String, off: Long, v: Any?): XaiCfgMap {
 // of every tracked region and joins the region-wide bits; any other store (or one through an unattributed pointer)
 // drops the slots of every region it may reach.
 fun xctHeapStore(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, w: Long, v: Any?, s: Any?, fx: Any?): XaiCfgMap {
-    if (xctFldWordP(objrel, w) && !(xavListAnyP({ id: String -> id == "unk" }, ids) != null)) {
+    if (xctFldWordP(objrel, w) && !((xavListAnyP({ id: String -> id == "unk" }, ids)) != null)) {
         return xavListFold(
             { acc: XaiCfgMap, id: String -> xctFldPut(acc, id, objrel, v) },
             xctRgJoinLoop(c, ids, objrel, s, fx),
@@ -1166,7 +1166,7 @@ fun xctHeapStore(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, w: Long, v: Any?, 
 // tracked and holds that slot, else nil (the caller uses the region-wide bits).
 fun xctFldLoad(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, w: Long): Any? {
     if (xctFldWordP(objrel, w) &&
-        xavListAllP({ id: String -> (xctFldLiveP(c, id) && c["fld"][id].containsKey(objrel)) }, ids) != null) {
+        (xavListAllP({ id: String -> (xctFldLiveP(c, id) && c["fld"][id].containsKey(objrel)) }, ids)) != null) {
         return xavListFold({ acc, id: String -> xctJoin(acc, c["fld"][id][objrel]) }, null, ids)
     } else {
         return null
@@ -1207,7 +1207,7 @@ fun xctTcInitAv(off: Long): Any? {
         0L,
         null,
         null,
-        if (xavTcCleanP(off, 8L) != null) xctUnkRs() else (xctUnkRs() + ("tcb" to true)),
+        if ((xavTcCleanP(off, 8L)) != null) xctUnkRs() else (xctUnkRs() + ("tcb" to true)),
         null
     )
 }
@@ -1267,9 +1267,9 @@ fun xctTcLoadSpan(c: XaiCfgMap, off: Long, w: Long, where: String): Any? {
 // The value it holds points into constant data, which no code writes (the Level B counterpart of a Level A h.const).
 fun xctConstCellP(lbl: Any?): Boolean {
     return (stringp(lbl) &&
-        (xavStrStartsWithP(lbl, "xq_") != null ||
-            xavStrStartsWithP(lbl, "xsym_") != null ||
-            xavStrStartsWithP(lbl, "xbig_") != null ||
+        ((xavStrStartsWithP(lbl, "xq_")) != null ||
+            (xavStrStartsWithP(lbl, "xsym_")) != null ||
+            (xavStrStartsWithP(lbl, "xbig_")) != null ||
             lbl == "rt_val_empty_str"))
 }
 
@@ -1519,7 +1519,7 @@ fun xctRtKind(name: String): Any? {
             name == "rt_b_error" ||
             name == "rt_sb_stack_err" ||
             name == "rt_div_zero" ||
-            xavStrStartsWithP(name, "rt_err_") != null) -> {
+            (xavStrStartsWithP(name, "rt_err_")) != null) -> {
             return "abort"
         }
         else -> {
@@ -2390,7 +2390,7 @@ fun xctRtApply(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
             return Triple(xctNeedPub(c, xctArg(args, 0L), "pointer passed to " + name, where), xctMk(null, 65534L, 0L, true, true, null, null), true)
         }
         kind == "mulhi" -> {
-            return Triple(xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0L), name, where), xctArg(args, 1L), name, where), xctFixnumAv((xctS(xctArg(args, 0L)) != null || xctS(xctArg(args, 1L)) != null)), true)
+            return Triple(xctNeedFixnum(xctNeedFixnum(c, xctArg(args, 0L), name, where), xctArg(args, 1L), name, where), xctFixnumAv(((xctS(xctArg(args, 0L))) != null || (xctS(xctArg(args, 1L))) != null)), true)
         }
         else -> {
             val (c2, r) = xctRtWrite(c, kind, name, args, site, where)
@@ -2568,10 +2568,10 @@ fun xctParseFields(s: String, i: Long, rawP: Boolean, acc: List<Any?>): Any? {
                 return "bad"
             }
         }
-        xavListAnyP(
+        (xavListAnyP(
             { b: Long -> b == s[i.toInt()] },
             if (rawP) listOf(112L, 120L) else listOf(112L, 120L, 80L, 115L, 83L, 118L, 86L, 110L)
-        ) != null -> {
+        )) != null -> {
             return xctParseFields(s, i + 1L, rawP, Pair(sub(s, i, i + 1L), acc))
         }
         else -> {
@@ -2582,7 +2582,7 @@ fun xctParseFields(s: String, i: Long, rawP: Boolean, acc: List<Any?>): Any? {
 
 // True when the function name matches the requested name exactly or after a module "/" prefix.
 fun xctNameMatchP(fname: String, want: String): Boolean {
-    return (fname == want || xavStrEndsWithP(fname, "/" + want) != null)
+    return (fname == want || (xavStrEndsWithP(fname, "/" + want)) != null)
 }
 
 // Kind of an AIR parameter form: "raw" for unboxed scalars, "fix", "str", "i64vec", or "val" when unknown.
@@ -2610,18 +2610,18 @@ fun xctParamKind(p: Any?): String {
 
 // True when an AIR facts list contains the bare fact key.
 fun xctFactsHasP(fs: Any?, key: String): Boolean {
-    return (pairp(fs) && xavListAnyP({ f -> xavAirId(f) == key }, fs) != null)
+    return (pairp(fs) && (xavListAnyP({ f -> xavAirId(f) == key }, fs)) != null)
 }
 
 // True when an AIR facts list contains (kind k).
 fun xctFactsKindP(fs: Any?, k: String): Boolean {
     return (pairp(fs) &&
-        xavListAnyP(
+        (xavListAnyP(
             { f ->
                 (pairp(f) && xavAirId(f.first) == "kind" && pairp(f.second) && xavAirId(nth(1L, f)) == k)
             },
             fs
-        ) != null)
+        )) != null)
 }
 
 // Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -2764,7 +2764,7 @@ fun xctParseBody(forms: Any?, acc: List<Any?>): Any? {
                     return listOf(null, null, null, err)
                 }
                 forms.second == null -> {
-                    if (xavAirTermOpP(nth(1L, p)) != null) {
+                    if ((xavAirTermOpP(nth(1L, p))) != null) {
                         return listOf(true, reverse(acc), p, null)
                     } else {
                         return listOf(null, null, null, "block does not end in a terminator")
@@ -2913,7 +2913,7 @@ fun xctResolveName(names: List<Any?>, want: String): Any? {
         hits == null -> {
             return Pair(null, "function not found: " + want)
         }
-        xavListAnyP({ n -> n == want }, hits) != null -> {
+        (xavListAnyP({ n -> n == want }, hits)) != null -> {
             return Pair(want, null)
         }
         hits.second == null -> {
@@ -3312,8 +3312,8 @@ fun xctAddNn(c: XaiCfgMap, xa: Any?, a: Any?, xb: Any?, b: Any?): Any? {
             ((symbolp(x) && x != null && c["facts"].containsKey("ub:" + x.toString())) ||
                 (vn != null && c["facts"].containsKey("ub:" + vn))))
     }
-    if ((ubP(xa, a) != null && xctKnownP(b) && xctNn(b) != null) ||
-        (ubP(xb, b) != null && xctKnownP(a) && xctNn(a) != null)) {
+    if (((ubP(xa, a)) != null && xctKnownP(b) && xctNn(b) != null) ||
+        ((ubP(xb, b)) != null && xctKnownP(a) && xctNn(a) != null)) {
         return xctWithNn(r)
     } else {
         return r
@@ -3374,13 +3374,13 @@ fun xctOffNnP(c: XaiCfgMap, vn: String): Boolean {
             if (kk == null) {
                 acc
             } else {
-                listOf((acc.first != null || kk <= k), (nth(1L, acc) != null || kk >= k))
+                listOf((acc.first != null || kk <= k), ((nth(1L, acc)) != null || kk >= k))
             }
         },
         listOf(null, null),
         mapKeys(c["facts"])
     )
-    return (lh.first != null && nth(1L, lh) != null)
+    return (lh.first != null && (nth(1L, lh)) != null)
 }
 
 // Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
@@ -3898,7 +3898,7 @@ fun xctDoCall(c: XaiCfgMap, op: String, args: List<Any?>, dst: String): Any? {
                 handled != null -> {
                     return Pair(c2, r)
                 }
-                xavListAnyP({ v -> xctReachSecretP(c2, v) }, avs) != null -> {
+                (xavListAnyP({ v -> xctReachSecretP(c2, v) }, avs)) != null -> {
                     return Pair(xctViol(c2, where + ": call to non-CT-summarized function " + name + " with secret input"), r)
                 }
                 else -> {
@@ -4022,8 +4022,8 @@ fun xctResultTailP(c: XaiCfgMap, bname: String, depth: Long): Boolean {
     val b = c["pf"][3][bname]
     return (b != null &&
         depth < 4L &&
-        xavListAllP({ ins -> nth(1L, ins) == "h.const" }, b[2]) != null &&
-        run {
+        (xavListAllP({ ins -> nth(1L, ins) == "h.const" }, b[2])) != null &&
+        (run {
             val tm = b[3]
             when {
                 nth(1L, tm) == "ret" -> {
@@ -4036,7 +4036,7 @@ fun xctResultTailP(c: XaiCfgMap, bname: String, depth: Long): Boolean {
                     null
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // br terminator: a known condition prunes the dead edge; an unknown secret condition is a sink unless the function's
@@ -4093,7 +4093,7 @@ fun xctBrFacts(c: XaiCfgMap, condX: Any?): Pair<List<Any?>, List<Any?>> {
                 c["cdefs"].containsKey("t7:" + nm)) -> {
                 return Pair(listOf("t0:" + c["cdefs"]["t7:" + nm]), null)
             }
-            !(xctNn(nth(2L, d)) != null) -> {
+            !((xctNn(nth(2L, d))) != null) -> {
                 return Pair(null, null)
             }
             (d.first == "ult" || d.first == "ule") -> {
@@ -4102,8 +4102,8 @@ fun xctBrFacts(c: XaiCfgMap, condX: Any?): Pair<List<Any?>, List<Any?>> {
             (d.first == "uge" || d.first == "ugt") -> {
                 return Pair(null, both(""))
             }
-            !((xctKnownP(nth(2L, d)) || xctHz(nth(2L, d)) != null) &&
-                !(xctS(nth(2L, d)) != null) &&
+            !((xctKnownP(nth(2L, d)) || (xctHz(nth(2L, d))) != null) &&
+                !((xctS(nth(2L, d))) != null) &&
                 (xctRs(nth(2L, d))) == null) -> {
                 return Pair(null, null)
             }
@@ -4186,7 +4186,7 @@ fun xctEvalTerm(c: XaiCfgMap, term: Any?): XaiCfgMap {
             return xctAddRet(c2, r)
         }
         op == "trap" -> {
-            if (xavListAnyP({ v -> (v != null && xctS(v) != null) }, xctOpnds(c, args.second)) != null) {
+            if ((xavListAnyP({ v -> (v != null && xctS(v) != null) }, xctOpnds(c, args.second))) != null) {
                 return xctViol(c, xctWhere(c) + ": secret payload passed to trap")
             } else {
                 return c
@@ -4203,7 +4203,7 @@ fun xctEvalTerm(c: XaiCfgMap, term: Any?): XaiCfgMap {
 
 // True when fact key k ("x", "ub:x", "t0:x", optionally with an "@+k" offset) is about a value defs redefines.
 fun xctFactRedefP(defs: XctAmap, k: String): Boolean {
-    val k1 = if (xavStrStartsWithP(k, "ub:") != null || xavStrStartsWithP(k, "t0:") != null) sub(k, 3L, k.length) else k
+    val k1 = if ((xavStrStartsWithP(k, "ub:")) != null || (xavStrStartsWithP(k, "t0:")) != null) sub(k, 3L, k.length) else k
     val atI = stringFind(k1, "@+", 0L)
     return (defs.containsKey(k) ||
         defs.containsKey(k1) ||

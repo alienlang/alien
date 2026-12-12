@@ -552,6 +552,11 @@ private fun xaAirRtPalCoreOpenFlags(): Any? {
                             "if",
                             listOf("!=", listOf("and", "pal_flags", 512L), 0L),
                             listOf("set!", "out", listOf("or", "out", 2048L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "pal_flags", 1024L), 0L),
+                            listOf("set!", "out", listOf("or", "out", 131072L))
                         )
                     ),
                     listOf(
@@ -595,6 +600,11 @@ private fun xaAirRtPalCoreOpenFlags(): Any? {
                             "if",
                             listOf("!=", listOf("and", "pal_flags", 512L), 0L),
                             listOf("set!", "out", listOf("or", "out", 128L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "pal_flags", 1024L), 0L),
+                            listOf("set!", "out", listOf("or", "out", 256L))
                         )
                     ),
                     listOf(
@@ -638,6 +648,11 @@ private fun xaAirRtPalCoreOpenFlags(): Any? {
                             "if",
                             listOf("!=", listOf("and", "pal_flags", 512L), 0L),
                             listOf("set!", "out", listOf("or", "out", 128L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "pal_flags", 1024L), 0L),
+                            listOf("set!", "out", listOf("or", "out", 256L))
                         )
                     )
                 ),
@@ -4543,6 +4558,11 @@ private fun xaAirRtPalCompatMemoryAndTime(): Any? {
                             "if",
                             listOf("!=", listOf("and", "lfl", 16384L), 0L),
                             listOf("set!", "pfl", listOf("or", "pfl", 256L))
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", listOf("and", "lfl", 256L), 0L),
+                            listOf("set!", "pfl", listOf("or", "pfl", 1024L))
                         ),
                         listOf(
                             "let*",

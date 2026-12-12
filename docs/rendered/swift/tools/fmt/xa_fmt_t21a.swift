@@ -43,7 +43,7 @@ func xafT21aEmitNewtype(_ src: String, _ nd: [Any], _ hdS: String, _ args: [[Any
     let n = xafListLen(args)
     if (n < 2 || n > 3) {
         return xafEmitClose(
-            "(" + hdS + (args == nil ? "" : "\n" + xafEmitLinesLoop(src, args, col + 2, nil)),
+            "(" + hdS + ((args == nil ? "" : "\n" + xafEmitLinesLoop(src, args, col + 2, nil))),
             trail,
             col + 2
         )
@@ -162,7 +162,7 @@ func xafRunWaveT21aSelfTests() -> Any? {
             let s1 = "(newtype AccountTransactionIdentifier (i64 p (and (>= p 1) (<= p 999999999)))\n" + "  transaction-id)\n"
             let okIdem = xafStUnchanged("t21a-newtype-wrap-idempotent", s1, flags)
             let okBad = xafThreadBadHeadP("newtype")
-            print((okBad != nil ? "  [PASS] " : "[FAIL] ") + "t21a-newtype-thread-bad-head")
+            print(((okBad != nil ? "  [PASS] " : "[FAIL] ")) + "t21a-newtype-thread-bad-head")
             return (okIdem != nil && okBad != nil)
         }())
     )

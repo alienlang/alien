@@ -544,7 +544,7 @@ fun xavStrStartsWithP(s: String, pfx: String): Boolean {
 // Match a literal suffix, rejecting shorter strings before computing the offset.
 fun xavStrEndsWithP(s: String, sfx: String): Boolean {
     val start = s.length - sfx.length
-    return (start >= 0L && stringEqAt(s, start, sfx) != null)
+    return (start >= 0L && (stringEqAt(s, start, sfx)) != null)
 }
 
 // Return true if haystack contains the literal substring.
@@ -665,7 +665,7 @@ fun xavFileExistsP(path: String): Boolean {
 // !caps: !fs-ro
 fun xavExecutableP(path: String): Boolean {
     val st = sysStat(path)
-    return (st != null && !(nth(3L, st) != null) && !((nth(2L, st) and 73L) == 0L))
+    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
@@ -1465,7 +1465,7 @@ fun xavValidCcP(cc: Any?): Boolean {
 // NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
 // Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
 fun xavTrapLabelP(lbl: Any?): Boolean {
-    if (!(stringp(lbl) && lbl.size >= 6L && stringEqAt(lbl, 0L, "rt_") != null)) {
+    if (!(stringp(lbl) && lbl.size >= 6L && (stringEqAt(lbl, 0L, "rt_")) != null)) {
         return null
     } else {
         when (lbl[3]) {
@@ -1500,7 +1500,7 @@ fun xavTrapLabelP(lbl: Any?): Boolean {
                 return lbl == "rt_prim_oob"
             }
             115L -> {
-                return (stringEqAt(lbl, 0L, "rt_sb_unwind") != null ||
+                return ((stringEqAt(lbl, 0L, "rt_sb_unwind")) != null ||
                     lbl == "rt_sandbox_fuel_err" ||
                     lbl == "rt_sandbox_mem_err" ||
                     lbl == "rt_sandbox_stack_err" ||
@@ -1529,7 +1529,7 @@ fun xavTrapLabelP(lbl: Any?): Boolean {
 
 // O(1) byte-dispatched check for variadic `(rdi=argc, rsi=argv)` runtime helpers matching `xa-be-x64-rt-variadic-p`.
 fun xavRtVariadicNameP(lbl: String): Boolean {
-    if (!(lbl.length >= 8L && stringEqAt(lbl, 0L, "rt_b_") != null)) {
+    if (!(lbl.length >= 8L && (stringEqAt(lbl, 0L, "rt_b_")) != null)) {
         return null
     } else {
         when (lbl[5]) {
@@ -1617,7 +1617,7 @@ fun xavRtI64UnboxP(tgt: Any?): Any? {
         tgt == "rt_ffi_set_last_err" ||
         tgt == "rt_ffi_clear_last_err" ||
         tgt == "rt_ffi_set_last_err_val" ||
-        (stringp(tgt) && stringEqAt(tgt, 0L, "rt_ffi_val_to_") != null) ||
+        (stringp(tgt) && (stringEqAt(tgt, 0L, "rt_ffi_val_to_")) != null) ||
         xavAmirVecScratchSize(tgt) > 0L)
 }
 
@@ -2317,7 +2317,7 @@ fun xavCheckFpxInst(ins: Any?, fnName: String, idx: Long, op: Long, alen: Long):
     val s = xavI2(ins)
     val u = xavI3(ins)
     val ok = (xavRegOkP(xavI1(ins)) &&
-        run {
+        (run {
             when (op) {
                 215L, 216L -> {
                     (alen == 4L && xavRegOkP(s) && xavRegOkP(u))
@@ -2335,7 +2335,7 @@ fun xavCheckFpxInst(ins: Any?, fnName: String, idx: Long, op: Long, alen: Long):
                     (alen == 3L && xavRegOkP(s))
                 }
             }
-        } != null)
+        }) != null)
     if (ok != null) {
         return null
     } else {
@@ -2435,7 +2435,7 @@ fun <V> xavCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: Map<
                         val k = xavLblKey(tgt)
                         if (localLbls.containsKey(k) ||
                             fnEntries.containsKey(k) ||
-                            (stringp(tgt) && stringEqAt(tgt, 0L, "rt_") != null)) {
+                            (stringp(tgt) && (stringEqAt(tgt, 0L, "rt_")) != null)) {
                             return null
                         } else {
                             return fnName + "@" + idx.toString() + ": jmp target neither local nor valid fn entry/rt_*: " + tgt.toString()
@@ -2448,7 +2448,7 @@ fun <V> xavCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: Map<
                     } else {
                         val tgt = xavI1(ins)
                         val k = xavLblKey(tgt)
-                        if (fnEntries.containsKey(k) || (stringp(tgt) && stringEqAt(tgt, 0L, "rt_") != null)) {
+                        if (fnEntries.containsKey(k) || (stringp(tgt) && (stringEqAt(tgt, 0L, "rt_")) != null)) {
                             return null
                         } else {
                             return fnName + "@" + idx.toString() + ": call target not a valid fn entry or rt_* helper: " + tgt.toString()
@@ -2707,7 +2707,7 @@ private fun xavInstNeedsUbndP(ins: List<Any?>, op: Long): Boolean {
 // GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 private fun xavInstNeedsPtr60P(ins: List<Any?>, op: Long): Boolean {
     when (op) {
-        10L, 17L, 26L, 72L, 73L, 74L, 79L, 81L, 92L, 95L, 97L, 106L, 111L, 114L, 121L, 126L, 127L, 134L, 171L -> {
+        10L, 17L, 26L, 72L, 73L, 74L, 79L, 81L, 92L, 95L, 97L, 106L, 111L, 114L, 121L, 126L, 127L, 134L, 171L, 259L -> {
             return true
         }
         31L -> {
@@ -2799,7 +2799,7 @@ fun xavIndexFnLoop(insts: List<Any?>, idx: Long, curStart: Long, nb: Long, prevT
         val er1 = run {
             if (lrip != null &&
                 stringFind(xavI2(ins), "xfn", 0L) >= 0L &&
-                (xavAmirUserNsP(xavI2(ins), "xfn_") != null || xavAmirUserNsP(xavI2(ins), "xfn:") != null)) {
+                ((xavAmirUserNsP(xavI2(ins), "xfn_")) != null || (xavAmirUserNsP(xavI2(ins), "xfn:")) != null)) {
                 Pair(xavI2(ins), erefs)
             } else {
                 erefs

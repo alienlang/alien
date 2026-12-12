@@ -2835,13 +2835,12 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
     return "nullptr";
   } else {
     const auto c0 = al_at_c<0>(s);
-    const auto c1 = al_at(s, int64_t{-1});
     if ((c0 == int64_t{45}) ||
       (c0 == int64_t{33}) ||
       (c0 == int64_t{126}) ||
       (al_truthy(xar_str_contains_p(s, " ")) &&
-        (!((c0 == int64_t{40}) && (c1 == int64_t{41}))) &&
-        (!((c0 == int64_t{91}) && (c1 == int64_t{93}))))) {
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{40}, int64_t{41})))) &&
+        (!(al_truthy(xar_balanced_wrap_p(s, int64_t{91}, int64_t{93})))))) {
       return al_cat("(", s, ")");
     } else {
       return s;

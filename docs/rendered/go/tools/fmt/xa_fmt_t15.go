@@ -395,8 +395,9 @@ func xafT15XformWhereHdr(hdrNd any, bound any) (any, any) {
 	if (!(alEq(alAt(hdrNd, 0), alSym("list")) && pairp(alAt(hdrNd, 1)))) {
 		return nil, hdrNd
 	} else {
-		_, wIt, ctrs := xafT15SplitWhere(alAt(hdrNd, 1), nil)
-		if ((!(wIt == nil)) &&
+		pre, wIt, ctrs := xafT15SplitWhere(alAt(hdrNd, 1), nil)
+		if (pairp(pre) &&
+			(!(wIt == nil)) &&
 			pairp(ctrs) &&
 			(alTruthy(xafNodeOverColP(hdrNd, alGet(bound, "__xaf_src__"), 80)) ||
 				alTruthy(xafT18bTraitHdrChangeP(ctrs, bound)))) {
@@ -475,8 +476,16 @@ func xafT15EmitWhereHdr(src any, nd any, col any) any {
 		return alCat("(", alSub(inl, 1, alLen(inl)), ")")
 	} else {
 		pre, wIt, ctrs := xafT15SplitWhere(items, nil)
-		preInl := xafEmitInlineArgs(src, pre, alWrap((col + 1)), nil)
-		preS := func() any { if (!(preInl == nil)) { return alSub(preInl, 1, alLen(preInl)) }; return xafEmitLinesLoop(src, pre, alWrap((col + 2)), nil) }()
+		preInl := func() any { if (pre == nil) { return nil }; return xafEmitInlineArgs(src, pre, alWrap((col + 1)), nil) }()
+		preS := func() any {
+			if (pre == nil) {
+				return ""
+			} else if ((!(preInl == nil)) && (alLen(preInl) > 0)) {
+				return alSub(preInl, 1, alLen(preInl))
+			} else {
+				return xafEmitLinesLoop(src, pre, alWrap((col + 2)), nil)
+			}
+		}()
 		wS := xafEmitItemBody(src, wIt, alWrap((col + 2)))
 		c0 := alHead(ctrs)
 		onSameCol := (col + 3 + alLen(preS) + alLen(wS))
@@ -530,6 +539,11 @@ func xafStT15Traits() any {
 			"t15-where-long-wraps-under-first",
 			alCat("(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n", "  (convert (convert x)))\n"),
 			alCat("(def (transform-seq-values a b c :where (Convert a b)\n", "                                        (Convert b c)\n", "                                        (Show a)\n", "                                        (Show c))\n", "  ((x a)) -> c\n", "  (convert (convert x)))\n"),
+			all,
+		),
+		xafStUnchanged(
+			"t15-where-empty-prefix-malformed-no-corrupt",
+			"(def (:where (Show a) (Eq b) (Ord c) (Convert a b) (Convert b c) (Show d) (Show e) (Show f)) ((x a)) -> a x)\n",
 			all,
 		),
 		xafStUnchanged(

@@ -2465,7 +2465,7 @@ fn xa_ffi_cstr_ef_insts_ok_p(xs: Val, cl_map: Val) -> Val {
         let rest = tail(xs);
         let op = (if pairp(ins) { head(ins) } else { None });
         if ((op == 9) &&
-            (!(xa_ffi_cstr_map_callee(nth(1, ins), cl_map)).is_none()) &&
+            (!((xa_ffi_cstr_map_callee(nth(1, ins), cl_map)).is_none())) &&
             pairp(rest) &&
             (head(rest) == vec![1, 4, 5]) &&
             pairp(tail(rest)) &&
@@ -2688,7 +2688,7 @@ fn xa_ffi_cstr_mir_succs(xs: Val, lm: Val, cl_map: Val, acc: Val) -> Val {
             let tg = nth(1, ins);
             if lm.contains_key(tg) {
                 cons(cons(tg, acc), None)
-            } else if (!(xa_ffi_cstr_map_callee(tg, cl_map)).is_none()) {
+            } else if (!((xa_ffi_cstr_map_callee(tg, cl_map)).is_none())) {
                 cons(acc, None)
             } else {
                 sym("fail")
@@ -2850,7 +2850,7 @@ fn xa_ffi_cstr_emit_insts(xs: Val, fall: Val, cfg: Val, cnt: Val, ub: Val, dead:
             let tg = nth(1, ins);
             if lm.contains_key(tg) {
                 xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, cons(vec![7, lm.get(tg)], acc))
-            } else if ((!al_truthy(&(framed_p))) && (!(xa_ffi_cstr_map_callee(tg, cl_map)).is_none())) {
+            } else if ((!al_truthy(&(framed_p))) && (!((xa_ffi_cstr_map_callee(tg, cl_map)).is_none()))) {
                 xa_ffi_cstr_emit_insts(rest, fall, cfg, cnt, ub, true, cons(vec![7, xa_ffi_cstr_map_callee(tg, cl_map)], acc))
             } else {
                 sym("fail")

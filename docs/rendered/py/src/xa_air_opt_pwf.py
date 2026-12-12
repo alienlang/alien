@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 270 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 271 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -106,10 +106,8 @@ def xa_air_pwf_var(op):
 def xa_air_pwf_imm_p(op, k):
     return (al_eq(xa_air_v_op_tag(op), sym("imm-i")) and al_equal(xa_air_v_op_arg1(op), k))
 
-# Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
-# plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
-# thread context or an arena, or returns abnormally except by a noreturn trap.
-def xa_air_pwf_safe_op_p(op):
+# Strictly read-only pure/load op allowlist for `ro-fns` (zero stores, atomics, calls, allocs, or TC writes).
+def xa_air_pwf_ro_op_p(op):
     return (
         al_equal(op, "h.const") or
         (
@@ -191,72 +189,66 @@ def xa_air_pwf_safe_op_p(op):
                                                                                                                                                                 (
                                                                                                                                                                     al_equal(op, "l.tc.load") or
                                                                                                                                                                     (
-                                                                                                                                                                        al_equal(op, "l.store") or
+                                                                                                                                                                        al_equal(op, "l.fix.word") or
                                                                                                                                                                         (
-                                                                                                                                                                            al_equal(op, "l.storex") or
+                                                                                                                                                                            al_equal(op, "l.val.bits") or
                                                                                                                                                                             (
-                                                                                                                                                                                al_equal(op, "l.fix.word") or
+                                                                                                                                                                                al_equal(op, "l.tag") or
                                                                                                                                                                                 (
-                                                                                                                                                                                    al_equal(op, "l.val.bits") or
+                                                                                                                                                                                    al_equal(op, "l.untag") or
                                                                                                                                                                                     (
-                                                                                                                                                                                        al_equal(op, "l.tag") or
+                                                                                                                                                                                        al_equal(op, "l.i64.to.ptr") or
                                                                                                                                                                                         (
-                                                                                                                                                                                            al_equal(op, "l.untag") or
+                                                                                                                                                                                            al_equal(op, "l.ptr.to.i64") or
                                                                                                                                                                                             (
-                                                                                                                                                                                                al_equal(op, "l.i64.to.ptr") or
+                                                                                                                                                                                                al_equal(op, "l.ptr.add") or
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    al_equal(op, "l.ptr.to.i64") or
+                                                                                                                                                                                                    al_equal(op, "l.trunc") or
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        al_equal(op, "l.ptr.add") or
+                                                                                                                                                                                                        al_equal(op, "l.zext") or
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            al_equal(op, "l.trunc") or
+                                                                                                                                                                                                            al_equal(op, "l.sext") or
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                al_equal(op, "l.zext") or
+                                                                                                                                                                                                                al_equal(op, "l.fadd") or
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    al_equal(op, "l.sext") or
+                                                                                                                                                                                                                    al_equal(op, "l.fsub") or
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        al_equal(op, "l.fadd") or
+                                                                                                                                                                                                                        al_equal(op, "l.fmul") or
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            al_equal(op, "l.fsub") or
+                                                                                                                                                                                                                            al_equal(op, "l.fdiv") or
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                al_equal(op, "l.fmul") or
+                                                                                                                                                                                                                                al_equal(op, "l.fsqrt") or
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    al_equal(op, "l.fdiv") or
+                                                                                                                                                                                                                                    al_equal(op, "l.fma") or
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        al_equal(op, "l.fsqrt") or
+                                                                                                                                                                                                                                        al_equal(op, "l.fmsub") or
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            al_equal(op, "l.fma") or
+                                                                                                                                                                                                                                            al_equal(op, "l.fmin") or
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                al_equal(op, "l.fmsub") or
+                                                                                                                                                                                                                                                al_equal(op, "l.fmax") or
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    al_equal(op, "l.fmin") or
+                                                                                                                                                                                                                                                    al_equal(op, "l.fcmp") or
                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                        al_equal(op, "l.fmax") or
+                                                                                                                                                                                                                                                        al_equal(op, "l.cvt.i64.f64") or
                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                            al_equal(op, "l.fcmp") or
+                                                                                                                                                                                                                                                            al_equal(op, "l.cvt.f64.i64") or
                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                al_equal(op, "l.cvt.i64.f64") or
+                                                                                                                                                                                                                                                                al_equal(op, "l.cvt.f32.f64") or
                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                    al_equal(op, "l.cvt.f64.i64") or
+                                                                                                                                                                                                                                                                    al_equal(op, "l.cvt.f64.f32") or
                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                        al_equal(op, "l.cvt.f32.f64") or
+                                                                                                                                                                                                                                                                        al_equal(op, "l.bitcast") or
                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                            al_equal(op, "l.cvt.f64.f32") or
+                                                                                                                                                                                                                                                                            al_equal(op, "l.bits.f64") or
                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                al_equal(op, "l.bitcast") or
+                                                                                                                                                                                                                                                                                al_equal(op, "l.f64.bits") or
                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                    al_equal(op, "l.bits.f64") or
+                                                                                                                                                                                                                                                                                    al_equal(op, "l.clz") or
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        al_equal(op, "l.f64.bits") or
+                                                                                                                                                                                                                                                                                        al_equal(op, "l.ctz") or
                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                            al_equal(op, "l.clz") or
-                                                                                                                                                                                                                                                                                            (
-                                                                                                                                                                                                                                                                                                al_equal(op, "l.ctz") or
-                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                    al_equal(op, "l.popcnt") or
-                                                                                                                                                                                                                                                                                                    (al_equal(op, "l.bswap") or (al_equal(op, "l.rotr32") or al_equal(op, "l.nop")))
-                                                                                                                                                                                                                                                                                                )
-                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                            al_equal(op, "l.popcnt") or
+                                                                                                                                                                                                                                                                                            (al_equal(op, "l.bswap") or (al_equal(op, "l.rotr32") or al_equal(op, "l.nop")))
                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                 )
@@ -327,6 +319,12 @@ def xa_air_pwf_safe_op_p(op):
             )
         )
     )
+
+# Instructions that leave every proof intact: pure value computation, loads (including thread-context reads),
+# plain stores and the inline ownership probes. Nothing here calls, allocates, reaches a GC safepoint, changes the
+# thread context or an arena, or returns abnormally except by a noreturn trap.
+def xa_air_pwf_safe_op_p(op):
+    return al_or(xa_air_pwf_ro_op_p(op), lambda: (al_equal(op, "l.store") or al_equal(op, "l.storex")))
 
 # True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
 def xa_air_pwf_safe_inst_p(ins):
@@ -892,9 +890,7 @@ def xa_air_pwf_ro_insts_p(insts, i, n):
         return True
     else:
         op = xa_air_pwf_op(xa_air_v_inst_at(insts, i))
-        if (al_truthy(xa_air_pwf_safe_op_p(op)) and
-            (not al_equal(op, "l.store")) and
-            (not al_equal(op, "l.storex"))):
+        if al_truthy(xa_air_pwf_ro_op_p(op)):
             return xa_air_pwf_ro_insts_p(insts, al_wrap((i + 1)), n)
         else:
             return None

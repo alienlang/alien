@@ -80,7 +80,7 @@ private fun xalAsIdentUsedLoop(nm: String, nlen: Long, src: String, slen: Long, 
                 return xalAsIdentUsedLoop(nm, nlen, src, slen, i + 1L, true)
             }
             ((i + nlen) <= slen &&
-                stringEqAt(src, i, nm) != null &&
+                (stringEqAt(src, i, nm)) != null &&
                 (i == 0L || !(xalAsIdentByteP(src[(i - 1L).toInt()]))) &&
                 ((i + nlen) == slen || !(xalAsIdentByteP(src[(i + nlen).toInt()])))) -> {
                 return true

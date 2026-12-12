@@ -3778,8 +3778,8 @@ export function xaBeX64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 248n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..248 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 260n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..260 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -4114,6 +4114,7 @@ export function xaBeX64ChkOneInstExt(ins: unknown, op: unknown, idx: unknown, er
       if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) &&
         al_truthy(xaBeX64ChkRegP(nth(2n, ins))) &&
         numberp(nth(3n, ins)) &&
+        (!(f64p(nth(3n, ins)))) &&
         (nth(3n, ins) >= 0n) &&
         (nth(3n, ins) <= 255n))) {
         return errs;
@@ -4353,6 +4354,25 @@ export function xaBeX64ChkOneInstExt(ins: unknown, op: unknown, idx: unknown, er
         return errs;
       } else {
         return cons(("invalid 3-reg AVX operand at #" + al_str(idx)), errs);
+      }
+    }
+    case 249n:
+    case 250n:
+    case 251n:
+    case 252n:
+    case 253n:
+    case 254n:
+    case 255n:
+    case 256n:
+    case 257n:
+    case 258n:
+    case 259n:
+    case 260n:
+    {
+      if (al_truthy(xaBeX64ChkAvx2IntOk(op, ins))) {
+        return errs;
+      } else {
+        return cons(("invalid AVX2 int operand at #" + al_str(idx)), errs);
       }
     }
     case 112n:

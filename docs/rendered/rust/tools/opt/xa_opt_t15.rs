@@ -650,7 +650,7 @@ fn xao_t15_scan(stk: Vec<Val>, mode: Symbol, visiting: XaoStrSet, budget: i64) -
                 let eal = if ((entry.len() > 3) &&
                         vecp(entry) &&
                         (!(symbolp(al_at(entry, 3)))) &&
-                        (!(al_at(entry, 3)).is_none())) {
+                        (!((al_at(entry, 3)).is_none()))) {
                     al_at(entry, 3)
                 } else {
                     al
@@ -1214,7 +1214,7 @@ pub fn xao_t15_form_shadow(e: Val, shadow: Val) -> Val {
 pub fn xao_t15_lg_opaque_head_p(h: Val) -> bool {
     (
         symbolp(h) &&
-        (!(member(
+        (!((member(
             h,
             vec![
                 sym("quote"),
@@ -1232,7 +1232,7 @@ pub fn xao_t15_lg_opaque_head_p(h: Val) -> bool {
                 sym("if-match"),
                 sym("when-match")
             ]
-        )).is_none())
+        )).is_none()))
     )
 }
 

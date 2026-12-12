@@ -132,7 +132,7 @@ pub fn xa_air_h2l_tvec_ref_kind(cname: Val, args: Val, orig_args: Val, dsts: Val
         (xa_list_len(args) == 3) &&
         pairp(dsts) &&
         tail(dsts).is_none() &&
-        (!(nth(0, head(dsts))).is_none()) &&
+        (!((nth(0, head(dsts))).is_none())) &&
         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
         (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
         (xa_air_v_op_type(nth(2, args), valtbl) == "val"))) {
@@ -343,7 +343,7 @@ fn xa_air_h2l_tvec_trap_p(ek: Val, rtn: Val, known: Val, attrs: Val, dst: Val, s
     if al_truthy(&(if (!(al_eq(ek, sym("i64")))) {
             true
         } else {
-            if (!(xa_air_v_get_attr(attrs, "fxuse")).is_none()) {
+            if (!((xa_air_v_get_attr(attrs, "fxuse")).is_none())) {
                 true
             } else {
                 xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))
@@ -412,7 +412,7 @@ pub fn xa_air_h2l_emit_tvec_ref_trap(ek: Val, rtn: Val, x_op: Val, i_op: Val, kn
             )
         }
     };
-    let ui_op = if ((!cr.is_none()) && (!(nth(1, cr)).is_none())) {
+    let ui_op = if ((!cr.is_none()) && (!((nth(1, cr)).is_none()))) {
         vec![sym("var"), nth(1, cr)]
     } else {
         None
@@ -729,7 +729,7 @@ fn xa_air_h2l_emit_packed_set_store(ek: Val, v: Val, i_var: Val, x: Val, known_x
     } else if (al_eq(ek, sym("i64")) &&
         al_eq(xa_air_v_op_tag(x), sym("var")) &&
         al_truthy(&(xa_sb_has_p(xa_air_v_op_arg1(x), xa_air_h2l_st_elideu64(st)))) &&
-        (!(xa_word_u64_lookup_signed(x, st)).is_none())) {
+        (!((xa_word_u64_lookup_signed(x, st)).is_none()))) {
         xa_air_h2l_emit_facts(
             None,
             "l.storex",

@@ -943,12 +943,12 @@ enum AcrH2 {
             return ws
         } else {
             let cap = writerCap(ws)
-            let ws1 = (outbufFitsP(ws.out, Int64(wire.count), cap) != nil ? ws : writerFlush(ws, 15000))
+            let ws1 = ((outbufFitsP(ws.out, Int64(wire.count), cap)) != nil ? ws : writerFlush(ws, 15000))
             if ws1.closed != nil {
                 return ws1
             } else {
                 let ws2 = h2wstateWithOut(ws1, outbufPush(ws1.out, wire))
-                if outbufFullP(ws2.out, cap) != nil {
+                if (outbufFullP(ws2.out, cap)) != nil {
                     return writerFlush(ws2, 15000)
                 } else {
                     return ws2
@@ -1123,7 +1123,7 @@ enum AcrH2 {
             let sw0 = ws.swins
             let sw1 = (delta == 0 ? sw0 : adjustStreamWins(sw0, mapKeys(sw0), delta))
             let ws1 = H2WState(tr: ws.tr, hpack: acrH2HpackSetProtoMax(ws.hpack, ht), connWin: ws.connWin, peerInitWin: iw, maxFrame: mf, swins: sw1, pending: ws.pending, closed: nil, srvOwner: ws.srvOwner, cliOwner: ws.cliOwner, out: ws.out, rcache: nil)
-            if streamWinsOverflowP(sw1, mapKeys(sw1)) != nil {
+            if (streamWinsOverflowP(sw1, mapKeys(sw1))) != nil {
                 return writerClose(writerWrite(ws1, acrH2FrameGoaway(0, 3, "initial window size overflow")), 5000)
             } else {
                 return drainPendingAll(ws1)
@@ -1244,7 +1244,7 @@ enum AcrH2 {
                 sid,
                 makeReqMap(method, path, scheme, authority, headers, trailers, body)
             )
-            if srvWorkerVerdict(coord, sysTimeNs() + 10000000000, 10000) != nil {
+            if (srvWorkerVerdict(coord, sysTimeNs() + 10000000000, 10000)) != nil {
                 return h2SrvWorkerLoop(handler, writer, coord, nil)
             } else {
                 return "stopped"
@@ -1443,7 +1443,7 @@ enum AcrH2 {
             if updC != nil {
                 send(writer, h2wsendraw(acrH2FrameWindowUpdate(0, ccons1)))
             }
-            if srvIdleP(ss1, sid) != nil {
+            if (srvIdleP(ss1, sid)) != nil {
                 return srvGoaway(ss1, 1, "DATA on idle stream")
             } else if !(h2srvstateStreams(ss1).index(forKey: sid) != nil) {
                 return srvResetStreamChecked(ss1, sid, 5)
@@ -1537,7 +1537,7 @@ enum AcrH2 {
             if sid == 0 {
                 send(writer, h2wwindowupdate(0, Hp.readU31Be(payload, 0)))
                 return ss
-            } else if srvIdleP(ss, sid) != nil {
+            } else if (srvIdleP(ss, sid)) != nil {
                 return srvGoaway(ss, 1, "WINDOW_UPDATE on idle stream")
             } else if (h2srvstateActive(ss).index(forKey: sid) != nil) {
                 send(writer, h2wwindowupdate(sid, Hp.readU31Be(payload, 0)))
@@ -1546,7 +1546,7 @@ enum AcrH2 {
                 return ss
             }
         } else if ftype == 3 {
-            if srvIdleP(ss, sid) != nil {
+            if (srvIdleP(ss, sid)) != nil {
                 return srvGoaway(ss, 1, "RST_STREAM on idle stream")
             } else {
                 return srvOnRst(ss, sid)

@@ -233,7 +233,7 @@ func xanCeilDiv(_ a: Any?, _ d: Any?) -> Any? {
 // !caps: !fs-ro
 func xanRegularFileP(_ path: String) -> Bool {
     let st = sysStat(path)
-    return (st != nil && !(nth(3, st) != nil))
+    return (st != nil && !((nth(3, st)) != nil))
 }
 
 /// Format a nanosecond duration as milliseconds with one decimal place.
@@ -752,7 +752,7 @@ func xanInsertStrSorted(_ s: Any?, _ xs: Any?) -> Any? {
         return [s]
     } else if s == xs.0 {
         return xs
-    } else if xanStrLtLoop(s, xs.0, 0, Int64(s.count), Int64(xs.0.count)) != nil {
+    } else if (xanStrLtLoop(s, xs.0, 0, Int64(s.count), Int64(xs.0.count))) != nil {
         return (s, xs)
     } else {
         return (xs.0, xanInsertStrSorted(s, xs.1))
@@ -1394,7 +1394,7 @@ func xanModValidNameP(_ s: Any?) -> Any? {
     return (stringp(s) &&
         Int64(s.count) >= 1 &&
         Int64(s.count) <= 64 &&
-        xanModValidNameLoop(s, 0, Int64(s.count), 0, 1) != nil)
+        (xanModValidNameLoop(s, 0, Int64(s.count), 0, 1)) != nil)
 }
 
 /// Find the index of the final '/' byte in a symbol/module string, or -1 if none.
@@ -1925,7 +1925,7 @@ func xanModAddDataVars(_ tname: Any?, _ vars: Any?, _ defmap: Any?, _ adtset: An
                     return nil
                 }
             }())
-            if (xanReservedOpP(vsym) != nil || xanReservedOpP(sym(vn + "-p")) != nil) {
+            if (xanReservedOpP(vsym) != nil || (xanReservedOpP(sym(vn + "-p"))) != nil) {
                 return (nil, "Module error: variant '" + vn + "' shadows builtin/special op")
             } else {
                 let d1 = (defmap.merging([vn + "-p": true]) { _, new in new }).merging([vn: true]) { _, new in new }
@@ -2124,8 +2124,8 @@ func xanModScanBody(_ body: Any?, _ mname: Any?, _ exps: Any?, _ expseen: Any?, 
                 } else {
                     let tn = stringDowncase(String(hdr.0))
                     if (xanReservedOpP(hdr.0) != nil ||
-                        xanReservedOpP(sym("make-" + tn)) != nil ||
-                        xanReservedOpP(sym(tn + "-p")) != nil) {
+                        (xanReservedOpP(sym("make-" + tn))) != nil ||
+                        (xanReservedOpP(sym(tn + "-p"))) != nil) {
                         return (nil, "Module error: struct '" + tn + "' shadows builtin/special op in module " + mname)
                     } else {
                         return xanLetOk(
@@ -2155,7 +2155,7 @@ func xanModScanBody(_ body: Any?, _ mname: Any?, _ exps: Any?, _ expseen: Any?, 
                     return xanErrCat("Module error: invalid data in module ", mname)
                 } else {
                     let tn = stringDowncase(String(hdr.0))
-                    if (xanReservedOpP(hdr.0) != nil || xanReservedOpP(sym(tn + "-p")) != nil) {
+                    if (xanReservedOpP(hdr.0) != nil || (xanReservedOpP(sym(tn + "-p"))) != nil) {
                         return (nil, "Module error: data '" + tn + "' shadows builtin/special op in module " + mname)
                     } else {
                         return xanLetOk(
@@ -2268,8 +2268,8 @@ func xanModAddUnqualExps(_ exps: Any?, _ target: Any?, _ onlySet: Any?, _ hasOnl
             if ((umap.index(forKey: nm) != nil) && !(umap[nm] == q)) {
                 let oldO = uorig[nm, default: nil]
                 let anyNull = (oldO == "amb-null" ||
-                    xanModIsNullaryOrigP(oldO, mods) != nil ||
-                    xanModIsNullaryOrigP((target, nm), mods) != nil)
+                    (xanModIsNullaryOrigP(oldO, mods)) != nil ||
+                    (xanModIsNullaryOrigP((target, nm), mods)) != nil)
                 let uorig1 = (anyNull != nil ? uorig.merging([nm: "amb-null"]) { _, new in new } : uorig.filter { $0.key != nm })
                 return xanModAddUnqualExps(
                     exps.1,
@@ -2569,7 +2569,7 @@ func xanModRwPat(_ pat: Any?, _ curMod: Any?, _ ldefs: Any?, _ ltyps: Any?, _ im
                 !(curMod != nil && (ldefs.index(forKey: s) != nil)) &&
                 impOrig == "amb-null") {
                 return (nil, "Module error: ambiguous imported nullary ADT constructor '" + s + "' in match pattern")
-            } else if (isLocNull != nil || xanModIsNullaryOrigP(impOrig, mods) != nil || xanHasSlashP(s) != nil) {
+            } else if (isLocNull != nil || (xanModIsNullaryOrigP(impOrig, mods)) != nil || xanHasSlashP(s) != nil) {
                 return xanLetOk(
                     (rr(xanModRewriteSym(pat, curMod, ldefs, ltyps, impenv, mods, [:])))(),
                     (true, (rr, bnd))
@@ -3021,7 +3021,7 @@ func xanRetMentionsResultLoop(_ stk: Any?, _ curMod: Any?, _ ltyps: Any?, _ impe
             let hd = e.0
             if (symbolp(hd) && (hd == "quote" || hd == "__xa_vec_lit" || hd == "__xan_float")) {
                 return xanRetMentionsResultLoop(rem, curMod, ltyps, impenv, mods)
-            } else if (symbolp(hd) && xanModIsTypeHeadP(hd, curMod, ltyps, impenv, mods) != nil) {
+            } else if (symbolp(hd) && (xanModIsTypeHeadP(hd, curMod, ltyps, impenv, mods)) != nil) {
                 return xanRetMentionsResultLoop((e.1, rem), curMod, ltyps, impenv, mods)
             } else {
                 return xanRetMentionsResultLoop((hd, (e.1, rem)), curMod, ltyps, impenv, mods)
@@ -3047,7 +3047,8 @@ func xanModOrMembersTypeP(_ xs: Any?, _ curMod: Any?, _ ltyps: Any?, _ impenv: A
                 if m == nil {
                     return true
                 } else if symbolp(m) {
-                    return ((tparams.index(forKey: m) != nil) || xanModIsTypeHeadP(m, curMod, ltyps, impenv, mods) != nil)
+                    return ((tparams.index(forKey: m) != nil) ||
+                        (xanModIsTypeHeadP(m, curMod, ltyps, impenv, mods)) != nil)
                 } else if (pairp(m) && xanProperListP(m) && symbolp(m.0)) {
                     if stringDowncase(String(m.0)) == "or" {
                         return xanModOrTypeP(m, curMod, ltyps, impenv, mods, tparams)
@@ -3058,7 +3059,7 @@ func xanModOrMembersTypeP(_ xs: Any?, _ curMod: Any?, _ ltyps: Any?, _ impenv: A
                     return nil
                 }
             }()) != nil &&
-            xanModOrMembersTypeP(xs.1, curMod, ltyps, impenv, mods, tparams) != nil)
+            (xanModOrMembersTypeP(xs.1, curMod, ltyps, impenv, mods, tparams)) != nil)
     } else {
         return nil
     }
@@ -3071,7 +3072,7 @@ func xanModOrTypeP(_ expr: Any?, _ curMod: Any?, _ ltyps: Any?, _ impenv: Any?, 
         xanProperListLen(expr) >= 3 &&
         symbolp(expr.0) &&
         stringDowncase(String(expr.0)) == "or" &&
-        xanModOrMembersTypeP(expr.1, curMod, ltyps, impenv, mods, tparams) != nil)
+        (xanModOrMembersTypeP(expr.1, curMod, ltyps, impenv, mods, tparams)) != nil)
 }
 
 /// Rewrite a return type or inline refined return spec (with 'result bound) during module flattening.
@@ -3094,12 +3095,12 @@ func xanModRwRetSpec(_ spec: Any?, _ curMod: Any?, _ ldefs: Any?, _ ltyps: Any?,
                     s0 == "future" ||
                     s0 == "pid" ||
                     (!(xanKnownPrimTypeP(spec.0) != nil) &&
-                        xanModIsTypeHeadP(spec.0, curMod, ltyps, impenv, mods) != nil))
+                        (xanModIsTypeHeadP(spec.0, curMod, ltyps, impenv, mods)) != nil))
             }()) != nil &&
-            xanModOrTypeP(cadr(spec), curMod, ltyps, impenv, mods, tparams) != nil &&
-            !(xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods) != nil)) &&
-        (xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods) != nil ||
-            !(xanModIsTypeHeadP(cadr(spec).0, curMod, ltyps, impenv, mods) != nil))) {
+            (xanModOrTypeP(cadr(spec), curMod, ltyps, impenv, mods, tparams)) != nil &&
+            !((xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods)) != nil)) &&
+        ((xanRetMentionsResultP(cadr(spec), curMod, ltyps, impenv, mods)) != nil ||
+            !((xanModIsTypeHeadP(cadr(spec).0, curMod, ltyps, impenv, mods)) != nil))) {
         return xanLetOk(
             (tr(xanModRwType(spec.0, curMod, ltyps, impenv, mods, tparams)))(
                 er(
@@ -3249,7 +3250,7 @@ func xanModRwMethodSpec(_ m: Any?, _ curMod: Any?, _ ldefs: Any?, _ ltyps: Any?,
     if !(xanProperListLen(m) >= 4 &&
         symbolp(m.0) &&
         xanProperListP(cadr(m)) &&
-        xanArrowSymP(nth(2, m)) != nil) {
+        (xanArrowSymP(nth(2, m))) != nil) {
         return (nil, "Module error: malformed trait method spec")
     } else {
         return xanLetOk(
@@ -3766,7 +3767,7 @@ func xanModAddNewExports(_ ms: Any?, _ exps: Any?, _ acc: Any?) -> Any? {
         return xanModAddNewExports(
             ms.1,
             exps,
-            ((xanT9cStrMemP(ms.0, exps) != nil || xanT9cStrMemP(ms.0, acc) != nil) ? acc : (ms.0, acc))
+            (((xanT9cStrMemP(ms.0, exps)) != nil || (xanT9cStrMemP(ms.0, acc)) != nil) ? acc : (ms.0, acc))
         )
     }
 }
@@ -3871,7 +3872,7 @@ func xanModCollectTopDefs(_ forms: Any?, _ acc: Any?) -> Any? {
 func xanModForgedNameP(_ s: Any?, _ mnames: Any?) -> Any? {
     if mnames == nil {
         return nil
-    } else if (Int64(s.count) > (Int64(mnames.0.count) + 2) && stringEqAt(s, 0, mnames.0 + "__") != nil) {
+    } else if (Int64(s.count) > (Int64(mnames.0.count) + 2) && (stringEqAt(s, 0, mnames.0 + "__")) != nil) {
         return true
     } else {
         return xanModForgedNameP(s, mnames.1)
@@ -3888,7 +3889,7 @@ func xanModScanForged(_ stk: Any?, _ mnames: Any?) -> Any? {
             return xanModScanForged((e.0, (e.1, stk.1)), mnames)
         } else if vecp(e) {
             return xanModScanForged(xanT9cPushVec(e, Int64(e.count) - 1, stk.1), mnames)
-        } else if (symbolp(e) && e != nil && xanModForgedNameP(stringDowncase(String(e)), mnames) != nil) {
+        } else if (symbolp(e) && e != nil && (xanModForgedNameP(stringDowncase(String(e)), mnames)) != nil) {
             return String(e)
         } else {
             return xanModScanForged(stk.1, mnames)

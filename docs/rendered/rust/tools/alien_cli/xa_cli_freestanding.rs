@@ -995,11 +995,22 @@ pub fn xac_lean_alien_s_pre_err(opts: XacOpts) -> Val {
         cons("lean", concat("--lean --alien-s accepts only --out (got ", opts.get("lean-out-flag"), ")"))
     } else if ((!out_p.is_none()) && ((out_p.len() == 0) || al_truthy(&(xac_has_bad_path_ctrl_p(out_p))))) {
         cons("lean", concat("invalid --out path: ", out_p))
+    } else if ((!out_p.is_none()) &&
+        (!al_truthy(&(opts.get("check")))) &&
+        (!xac_path_symlink_hit(out_p).is_none())) {
+        cons("lean", concat("Security error: refusing symlinked --out path: ", xac_path_symlink_hit(out_p)))
+    } else if ((!out_p.is_none()) &&
+        (!al_truthy(&(opts.get("check")))) &&
+        al_truthy(&({
+            let st = xac_try_stat(out_p);
+            (if al_truthy(&(st)) { nth(3, st) } else { None })
+        }))) {
+        cons("lean", concat("--out path is a directory: ", out_p))
     } else if ((!file_p.is_none()) && (!out_p.is_none()) && al_truthy(&(xac_fs_paths_alias_p(file_p, out_p)))) {
         cons("lean", concat("path alias: --file and --out refer to the same path (", file_p, ")"))
     } else if ((!srcs.is_none()) &&
         (!out_p.is_none()) &&
-        (!(xac_lean_sources_alias_err(srcs, out_p)).is_none())) {
+        (!((xac_lean_sources_alias_err(srcs, out_p)).is_none()))) {
         cons("lean", xac_lean_sources_alias_err(srcs, out_p))
     } else {
         None

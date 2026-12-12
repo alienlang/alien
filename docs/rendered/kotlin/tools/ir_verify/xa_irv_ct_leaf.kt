@@ -575,7 +575,7 @@ fun xclCmpSlots(st: Any?, ins: Any?, fk: Long): Any? {
         c != null -> {
             return xclSet(xclSet(xclSet(st, 81L, c[0]), 82L, c[1]), 83L, c[2])
         }
-        member(fk, ins[2]) != null -> {
+        (member(fk, ins[2])) != null -> {
             return xclSet(st, 81L, -1L)
         }
         else -> {
@@ -789,7 +789,7 @@ fun xclStep(st: Any?, ins: Any?, av: Any?): Any? {
     val pubm = av[3]
     val ml = xclMload(st, ins, pubm)
     val lv = ml.first
-    val err = (xclA64FrameErr(st, ins, av) != null || ml.second != null || xclSaddrErr(st, ins) != null)
+    val err = ((xclA64FrameErr(st, ins, av)) != null || ml.second != null || (xclSaddrErr(st, ins)) != null)
     val e0 = if (err == null) null else listOf(err)
     val sv = xclJkeys(st, ins[3], if (lv == -1L) -1L else lv)
     val gv = if (sv == -1L) 1L else sv
@@ -941,7 +941,7 @@ fun xclProp(cx: Any?, j0: Long, st: Any?): Any? {
 
 // Check that no branch can enter a verdict sequence after its first instruction.
 fun xclVerdictLinear(lo: Long, hi: Long, leaders: Any?): Any? {
-    return (lo > hi || (!leaders.containsKey(lo) && xclVerdictLinear(lo + 1L, hi, leaders) != null))
+    return (lo > hi || (!leaders.containsKey(lo) && (xclVerdictLinear(lo + 1L, hi, leaders)) != null))
 }
 
 // The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
@@ -954,8 +954,8 @@ fun xclCcVerdict(cx: Any?, i: Long, ins: Any?, st: Any?, key: Long): Any? {
             key == 8L &&
             ins[9] == 10L &&
             xclRv(st, 15L) == 3L &&
-            xclVerdictLinear(i - 5L, i, cx["lead"]) != null &&
-            stringEqAt(cx["code"], cx["base"] + off, sig) != null))
+            (xclVerdictLinear(i - 5L, i, cx["lead"])) != null &&
+            (stringEqAt(cx["code"], cx["base"] + off, sig)) != null))
 }
 
 // Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
@@ -969,10 +969,10 @@ fun xclCondChk(cx: Any?, i: Long, ins: Any?, st: Any?, prev: Any?): Any? {
         }
         (prev != null &&
             prev[7] != null &&
-            member(key, prev[2]) != null &&
+            (member(key, prev[2])) != null &&
             cx["pol"][1] > 0L &&
-            if (cx["arch"] == "aarch64") (member(ins[9], listOf(10L, 11L)) != null && !cx["lead"].containsKey(i)) else (member(ins[9], listOf(5L, 6L)) != null && !cx["lead"].containsKey(i)) != null &&
-            xclCcVerdict(cx, i, ins, st, key) != null) -> {
+            (if (cx["arch"] == "aarch64") ((member(ins[9], listOf(10L, 11L))) != null && !cx["lead"].containsKey(i)) else ((member(ins[9], listOf(5L, 6L))) != null && !cx["lead"].containsKey(i))) != null &&
+            (xclCcVerdict(cx, i, ins, st, key)) != null) -> {
             return Pair((cx + ("vd" to (cx["vd"] + (i to true)))), true)
         }
         else -> {
@@ -1342,7 +1342,7 @@ fun xclPolicy(arch: String, name: String): Any? {
         (arch == "x86-64" && (name == "rt_ecc_hw_probe" || name == "rt_modexp_hw_probe")) -> {
             return listOf(0L, 0L)
         }
-        (arch == "x86-64" && member(name, xclX64EccLeaves()) != null) -> {
+        (arch == "x86-64" && (member(name, xclX64EccLeaves())) != null) -> {
             return listOf(3L, 0L)
         }
         else -> {
@@ -2551,7 +2551,7 @@ fun xclX86Sse(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long, b
     val wq = if ((rex and 8L) == 0L) 4L else 8L
     val rb = (rex and 4L) == ((rex and 1L) shl 2L)
     when {
-        (pf == 1L && member(b, listOf(239L)) != null && xclSameRr(code, q, end) && rb != null) -> {
+        (pf == 1L && (member(b, listOf(239L))) != null && xclSameRr(code, q, end) && rb != null) -> {
             return xclPub(
                 (q - p0) + 2L,
                 listOf(16L + (((code[(q + 1L).toInt()] shr 3L) and 7L) or (if ((rex and 4L) == 0L) 0L else 8L))),
@@ -2560,13 +2560,13 @@ fun xclX86Sse(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long, b
             )
         }
         (pf == 1L &&
-            member(
+            (member(
                 b,
                 listOf(
                     212L, 219L, 223L, 235L, 239L, 254L, 250L, 251L, 108L, 109L, 98L, 106L, 97L,
                     105L, 244L, 118L, 102L
                 )
-            ) != null) -> {
+            )) != null) -> {
             return xclXop(code, p0, q, end, rex, 0L, 16L, 0L, "sse", null, null, null)
         }
         ((pf == 1L || pf == 4L) && b == 111L) -> {
@@ -2639,7 +2639,7 @@ fun xclX860f38(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long):
             (b == 246L && (pf == 1L || pf == 4L)) -> {
                 return xclX86Adx(code, p0, q, end, pf, rex)
             }
-            (pf == 1L && member(b, listOf(0L, 220L, 221L, 222L, 223L, 4L, 11L, 28L, 29L, 30L)) != null) -> {
+            (pf == 1L && (member(b, listOf(0L, 220L, 221L, 222L, 223L, 4L, 11L, 28L, 29L, 30L))) != null) -> {
                 return xclXop(code, p0, q, end, rex, 0L, 16L, 0L, "sse38", null, null, null)
             }
             (pf == 1L && b == 219L) -> {
@@ -2671,7 +2671,7 @@ fun xclX860f3a(code: String, p0: Long, q: Long, end: Long, pf: Long, rex: Long):
     } else {
         val b = code[q.toInt()]
         when {
-            (pf == 1L && member(b, listOf(15L, 68L, 14L)) != null) -> {
+            (pf == 1L && (member(b, listOf(15L, 68L, 14L))) != null) -> {
                 return xclXop(code, p0, q, end, rex, 0L, 16L, 1L, "sse3a", null, null, null)
             }
             (pf == 1L && b == 223L) -> {
@@ -2732,13 +2732,13 @@ fun xclVexForm(mm: Long, pp: Long, o: Long): Long {
     when {
         (mm == 1L && pp == 1L) -> {
             when {
-                member(
+                (member(
                     o,
                     listOf(
                         212L, 219L, 223L, 235L, 239L, 254L, 250L, 251L, 108L, 109L, 98L, 106L, 97L,
                         105L, 244L, 118L, 102L, 252L, 213L, 214L
                     )
-                ) != null -> {
+                )) != null -> {
                     if (o == 214L) {
                         return 4L
                     } else {
@@ -2748,7 +2748,7 @@ fun xclVexForm(mm: Long, pp: Long, o: Long): Long {
                 (o == 111L || o == 112L) -> {
                     return 2L
                 }
-                member(o, listOf(113L, 114L, 115L)) != null -> {
+                (member(o, listOf(113L, 114L, 115L))) != null -> {
                     return 3L
                 }
                 o == 127L -> {
@@ -2796,16 +2796,16 @@ fun xclVexForm(mm: Long, pp: Long, o: Long): Long {
         }
         (mm == 2L && pp == 1L) -> {
             when {
-                member(
+                (member(
                     o,
                     listOf(
                         0L, 220L, 221L, 222L, 223L, 40L, 64L, 54L, 69L, 70L, 71L, 11L, 43L, 57L,
                         59L, 61L, 63L, 62L, 4L, 28L, 29L, 30L
                     )
-                ) != null -> {
+                )) != null -> {
                     return 1L
                 }
-                member(o, listOf(88L, 89L, 90L, 37L, 24L, 25L, 32L, 33L, 35L, 36L)) != null -> {
+                (member(o, listOf(88L, 89L, 90L, 37L, 24L, 25L, 32L, 33L, 35L, 36L))) != null -> {
                     return 2L
                 }
                 o == 23L -> {
@@ -2824,7 +2824,7 @@ fun xclVexForm(mm: Long, pp: Long, o: Long): Long {
         }
         (mm == 3L && pp == 1L) -> {
             when {
-                member(o, listOf(15L, 68L, 70L, 56L, 2L, 14L, 0L, 1L)) != null -> {
+                (member(o, listOf(15L, 68L, 70L, 56L, 2L, 14L, 0L, 1L))) != null -> {
                     if (o <= 1L) {
                         return 2L
                     } else {
@@ -3007,13 +3007,13 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long, w: Long): Pair<Long, Long
     when {
         (mm == 1L && pp == 1L) -> {
             when {
-                member(o, listOf(239L, 254L, 212L, 219L, 235L, 223L, 108L, 109L, 98L, 106L, 244L, 250L, 251L)) != null -> {
+                (member(o, listOf(239L, 254L, 212L, 219L, 235L, 223L, 108L, 109L, 98L, 106L, 244L, 250L, 251L))) != null -> {
                     return Pair(1L, fv)
                 }
                 (o == 111L || o == 112L) -> {
                     return Pair(2L, fv)
                 }
-                member(o, listOf(113L, 114L, 115L)) != null -> {
+                (member(o, listOf(113L, 114L, 115L))) != null -> {
                     return Pair(3L, fv)
                 }
                 o == 127L -> {
@@ -3051,7 +3051,7 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long, w: Long): Pair<Long, Long
         }
         (mm == 2L && pp == 1L) -> {
             when {
-                member(o, listOf(0L, 220L, 221L, 222L, 223L, 64L, 180L, 181L)) != null -> {
+                (member(o, listOf(0L, 220L, 221L, 222L, 223L, 64L, 180L, 181L))) != null -> {
                     return Pair(1L, fv)
                 }
                 (o == 88L && !(w1 != null)) -> {
@@ -3070,7 +3070,7 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long, w: Long): Pair<Long, Long
         }
         (mm == 3L && pp == 1L) -> {
             when {
-                member(o, listOf(68L, 37L, 67L, 3L, 15L)) != null -> {
+                (member(o, listOf(68L, 37L, 67L, 3L, 15L))) != null -> {
                     return Pair(1L, fv)
                 }
                 (o == 0L && ll > 0L && w1 != null) -> {
@@ -3167,7 +3167,7 @@ fun xclUnhex(s: String, i: Long, acc: Any?): Any? {
         }
         ((i + 1L) < s.length &&
             xavIsHexCharP(s[i.toInt()]) != null &&
-            xavIsHexCharP(s[(i + 1L).toInt()]) != null) -> {
+            (xavIsHexCharP(s[(i + 1L).toInt()])) != null) -> {
             return xclUnhex(
                 s,
                 i + 2L,

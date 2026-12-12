@@ -4590,7 +4590,7 @@ fn xa_be_a64_post_cset_bitop_loop(fwd: Val, lafts: Val, b1m: Val, acc: Val, chg:
             let d = nth(1, head(fwd));
             let la1 = head(tail(lafts));
             let dead_p = ((la1 & xa_be_a64_peep_gbit(d)) == 0);
-            (!(xa_be_a64_peep_fold_shift_alu_core(head(fwd), head(tail(fwd)), dead_p)).is_none())
+            (!((xa_be_a64_peep_fold_shift_alu_core(head(fwd), head(tail(fwd)), dead_p)).is_none()))
         }))) {
         let d = nth(1, head(fwd));
         let dead_p = ((head(tail(lafts)) & xa_be_a64_peep_gbit(d)) == 0);

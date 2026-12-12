@@ -743,7 +743,7 @@ fun xaXaoAeRelDiagCached(sym: String, oi: Long, obj: List<Any?>, ctx: List<Any?>
         }
         else -> {
             val (lay, lc1) = xaXaoAeX64LayoutCached(oi, obj, lcache)
-            val derr = (lay[0] != null || xaXaoAeX64Direct(lay[1], trels, oid, sym) != null)
+            val derr = (lay[0] != null || (xaXaoAeX64Direct(lay[1], trels, oid, sym)) != null)
             if (derr != null) {
                 return Pair(derr, lc1)
             } else {
@@ -829,7 +829,7 @@ fun xaXaoAbiEntryCheckAt(text: String, pos: Long): Boolean {
 
 // True unless line `[s, e)` of an interface is an `M` line naming an `abi-entry` that is not one valid record.
 fun xaXaoAeLineOkP(text: String, s: Long, e: Long): Boolean {
-    val mP = ((e - s) > 2L && stringEqAt(text, s, "M ") != null)
+    val mP = ((e - s) > 2L && (stringEqAt(text, s, "M ")) != null)
     val body = if (mP != null) xalXifUnescLine(text, s + 2L, e) else null
     val r = if (stringp(body)) tryParseLisp(body) else null
     val fs = if (vecp(r) && r[0] == "ok") r[1] else null
@@ -1070,7 +1070,7 @@ fun xaXaoAbiEntryFormOkP(f: Any?): Boolean {
         stringp(nth(1L, f)) &&
         stringp(nth(2L, f)) &&
         (nth(1L, f)).size > 0L &&
-        run {
+        (run {
             val fs = f.second.second.second
             val ab = xaXaoAeField(fs, "abi")
             val ob = xaXaoAeField(fs, "obj")
@@ -1097,7 +1097,7 @@ fun xaXaoAbiEntryFormOkP(f: Any?): Boolean {
                 xaXaoAeWorkerKindOkP(k, nth(1L, tg), ps, rs) &&
                 xaXaoAeGuardsP((xaXaoAeField(fs, "dropped-guards")).second) &&
                 nth(2L, f) == xaXaoAeAlias(f))
-        } != null)
+        }) != null)
 }
 
 // Vet the `abi-entry` records of one XIF1 interface text before it is parsed.
@@ -1168,7 +1168,7 @@ fun xaXaoAbiEntryObjRels(rbin: String, pos: Long, n: Long, oi: Long, obj: List<A
         return Pair(null, lcache)
     } else {
         val (sym, npos) = xalReadStrAt(rbin, pos)
-        if (stringEqAt(sym, 0L, "__air_w_") != null) {
+        if ((stringEqAt(sym, 0L, "__air_w_")) != null) {
             val (err, lc1) = xaXaoAeRelDiagCached(sym, oi, obj, ctx, lcache)
             if (err != null) {
                 return Pair(err, lc1)

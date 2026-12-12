@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 62 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 12 effectful]
 -module(alien_mod).
 -export([xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_int_range/3, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_gen_align32_shifts_loop/2, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_print_lines/1, xav_write_n22_reg/1, xav_write_r3_reg/1, xav_write_tailfall_reg/1]).
 
@@ -489,7 +489,19 @@ xav_gen_fpx_ops(Acc) ->
     _Th14 = xav_gen_cross(235, [[0, 3, 7, 8, 11, 15]], _Th13),
     _Th15 = xav_gen_cross(236, [[0, 3, 7, 8, 11, 15]], _Th14),
     _Th16 = xav_gen_cross(238, [[0, 3, 6, 7, 8, 11, 15]], _Th15),
-    ([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]] ++ _Th16).
+    _Th17 = xav_gen_cross(249, Rrr, _Th16),
+    _Th18 = xav_gen_cross(250, Rrr, _Th17),
+    _Th19 = xav_gen_cross(251, Rrr, _Th18),
+    _Th20 = xav_gen_cross(252, Rrr, _Th19),
+    _Th21 = xav_gen_cross(253, [R, R, [0, 1, 27, 30, 31, 32, 63, 255]], _Th20),
+    _Th22 = xav_gen_cross(254, [R, R, [0, 1, 27, 30, 31, 32, 63, 255]], _Th21),
+    _Th23 = xav_gen_cross(255, [R, R, [0, 177, 238, 255]], _Th22),
+    _Th24 = xav_gen_cross(256, Rr, _Th23),
+    _Th25 = xav_gen_cross(257, [R, R, R, [0, 1]], _Th24),
+    _Th26 = xav_gen_cross(258, [R, R, [0, 1]], _Th25),
+    _Th27 = xav_gen_cross(259, Rr, _Th26),
+    _Th28 = xav_gen_cross(260, Rr, _Th27),
+    ([[227], [228], [229], [230], [231], [232], [233], [234], [237], [243], [244]] ++ _Th28).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -1317,6 +1329,28 @@ xav_check_fpx_encoding(Comp, Td) ->
             end
     end.
 
+%% Pin every 256-bit AVX2 integer & VEX.128 vmovq opcode 249..260 against exact VEX bytes.
+% local
+% !caps: (!fs !exec)
+% -spec xav_check_avx2_int_encoding(string(), string()) -> {boolean(), string()}.
+xav_check_avx2_int_encoding(Comp, Td) ->
+    Path = xav_path_join(Td, "enc_avx2_int.elf"),
+    Args = ("(((0 \"_start\") (249 15 8 12) (250 0 15 8) (251 8 15 0) (252 15 0 8) " ++ "(253 15 8 30) (254 0 15 32) (255 8 15 177) (256 15 8) " ++ "(257 15 8 7 1) (258 8 15 1) (259 15 8) (260 8 15) (21)) ((46 1)) 0)"),
+    Hex = ("c4413dfbfcc4c105dbc0c46105f4c0c4417d6cf8c4c10573d01ec4c17d73f720" ++ "c4417d70c7b1c4427d59f8c4633d38ff01c4437d39f801c441f96ef8c441f97ef8c3"),
+    {values, Ok, Msg} = xav_run_cmd(
+        [Comp, "--call", "xa-emit-elf-packed", "--args", Args, "--out-elf", Path],
+        "AVX2 integer x86 encoder fixture"
+    ),
+    case (Ok =:= nil orelse Ok =:= []) of
+        true -> {values, nil, Msg};
+        false ->
+            Raw = read_file(Path),
+            case ((al_len(Raw) >= 258) andalso al_truthy(xav_enc_hex_at_p(Raw, 192, Hex, 0))) of
+                true -> {values, true, "avx2_int_bytes=OK"};
+                false -> {values, nil, "AVX2 integer x86 fixture: text bytes differ"}
+            end
+    end.
+
 %% Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 % !caps: (!fs !exec)
 % -spec xav_run_check_encoder_quiet(string(), string()) -> any().
@@ -1329,10 +1363,15 @@ xav_run_check_encoder_quiet(Comp, Td) ->
             case (OkF =:= nil orelse OkF =:= []) of
                 true -> {values, nil, FpxMsg, nil};
                 false ->
-                    {values, OkG, GasMsg, SkipMsg} = xav_run_check_enc_vs_gas_quiet(Comp, Td),
-                    case al_truthy(OkG) of
-                        true -> {values, true, (Msg ++ " " ++ FpxMsg ++ " " ++ GasMsg), SkipMsg};
-                        false -> {values, nil, GasMsg, SkipMsg}
+                    {values, OkA, AvxMsg} = xav_check_avx2_int_encoding(Comp, Td),
+                    case (OkA =:= nil orelse OkA =:= []) of
+                        true -> {values, nil, AvxMsg, nil};
+                        false ->
+                            {values, OkG, GasMsg, SkipMsg} = xav_run_check_enc_vs_gas_quiet(Comp, Td),
+                            case al_truthy(OkG) of
+                                true -> {values, true, (Msg ++ " " ++ FpxMsg ++ " " ++ AvxMsg ++ " " ++ GasMsg), SkipMsg};
+                                false -> {values, nil, GasMsg, SkipMsg}
+                            end
                     end
             end
     end.

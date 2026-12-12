@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=16, spawn=2
+// effects: sys-exec=17, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -8202,6 +8202,21 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     xao_st_test_t18b(laws),
     xao_st_test_t21(laws),
     xao_st_test_t21a(laws),
+    [&]() -> AlVal {
+      const auto sym_tgt = al_cat(tmp_dir, "/opt_sym_tgt.txt");
+      const auto sym_out = al_cat(tmp_dir, "/opt_sym.out");
+      [[maybe_unused]] const auto _w = al_write_file(sym_tgt, "KEEP");
+      [[maybe_unused]] const auto _l = al_sys_exec(al_list("/bin/ln", "-s", sym_tgt, sym_out), "");
+      const auto e_sym = xao_validate_out_path("--out", sym_out);
+      const auto e_dir = xao_validate_out_path("--out", tmp_dir);
+      const auto e_ok = xao_validate_out_path("--out", al_cat(tmp_dir, "/opt_ok.aln"));
+      const auto out_ok = ((!al_is_null(e_sym)) &&
+        (!al_is_null(e_dir)) &&
+        al_is_null(e_ok) &&
+        al_equal(al_read_file(sym_tgt), "KEEP"));
+      (void)(al_print(al_cat("  [", (al_truthy(out_ok) ? "PASS" : "FAIL"), "] cli-out-symlink-and-dir-guard")));
+      return out_ok;
+    }(),
     xao_st_finish_lean_chain(chain, certs)
   );
   const auto ms = xao_format_ms((al_sys_time_ns() - t0));

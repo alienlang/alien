@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 87 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -52,33 +52,11 @@ function al_list_head_or(xs: any, d: any): any { // head of list or default
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Strip one redundant outer `(...)` pair around a Kotlin `if (...)` condition when those parens match across the whole string. */
-// local
-function xarKtStripOuterParensLoop(s: string, i: bigint, n: bigint, d: bigint): boolean {
-  if ((i >= al_wrap((n - 1n)))) {
-    return al_bool((d === 1n));
-  } else if ((al_at(s, i) === 40n)) {
-    return xarKtStripOuterParensLoop(s, al_wrap((i + 1n)), n, al_wrap((d + 1n)));
-  } else if ((al_at(s, i) === 41n)) {
-    if ((d <= 1n)) {
-      return null;
-    } else {
-      return xarKtStripOuterParensLoop(s, al_wrap((i + 1n)), n, al_wrap((d - 1n)));
-    }
-  } else {
-    return xarKtStripOuterParensLoop(s, al_wrap((i + 1n)), n, d);
-  }
-}
-
-/** Remove one layer of wrapping parentheses around a Kotlin condition string when safe. */
+/** Remove one layer of wrapping parentheses around a Kotlin condition string when safe (string-aware balanced check). */
 // local
 function xarKtStripOuterParens(s: string): string {
-  const n = al_len(s);
-  if (((n >= 2n) &&
-    (al_at(s, 0n) === 40n) &&
-    (al_at(s, al_wrap((n - 1n))) === 41n) &&
-    al_truthy(xarKtStripOuterParensLoop(s, 1n, n, 1n)))) {
-    return al_sub(s, 1n, al_wrap((n - 1n)));
+  if (al_truthy(xarBalancedWrapP(s, 40n, 41n))) {
+    return al_sub(s, 1n, al_wrap((al_len(s) - 1n)));
   } else {
     return s;
   }

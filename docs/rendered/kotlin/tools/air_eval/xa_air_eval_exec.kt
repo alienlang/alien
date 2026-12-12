@@ -116,7 +116,7 @@ fun xaireCallRt(rname: String, vals: XaaeAnyList, st: XaaeState): Any? {
                         vals,
                         xaireOkStar(
                             (dc(xaireDeref(nth(0L, vals), dgen)))(),
-                            if (xaireTagHeadP(dc, "xaire-clo") != null) Pair(true, listOf(xaireWrapArena(xaireMkFut(nth(0L, vals)), astk))) else xaireTrap("type", "rt_b_future expects closure")
+                            if ((xaireTagHeadP(dc, "xaire-clo")) != null) Pair(true, listOf(xaireWrapArena(xaireMkFut(nth(0L, vals)), astk))) else xaireTrap("type", "rt_b_future expects closure")
                         )
                     )
                 }
@@ -428,14 +428,14 @@ private fun xaireCallRtNumStr(rname: String, vals: XaaeAnyList, st: XaaeState): 
                                             Pair(true, listOf(xaireWrapArena(vecSet(dv, idx, nth(2L, vals)), astk)))
                                         )
                                     }
-                                    xaireTagHeadP(dv, "xaire-struct") != null -> {
+                                    (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                                         val fs = nth(2L, dv)
                                         xaireOkStar(
                                             (idx(xaireResolveIdx(nth(1L, vals), xaireListLen(fs), rname)))(),
                                             Pair(true, listOf(xaireWrapArena(xaireMkStruct(nth(1L, dv), xaireListSet(fs, idx, nth(2L, vals))), astk)))
                                         )
                                     }
-                                    (xaireTagHeadP(dv, "xaire-href") != null &&
+                                    ((xaireTagHeadP(dv, "xaire-href")) != null &&
                                         nth(2L, dv) == 5L &&
                                         xaireHrefHdrKind(nth(1L, dv), mem) == 104L) -> {
                                         val addr = nth(1L, dv)
@@ -736,7 +736,7 @@ private fun xaireCallRtConv(rname: String, vals: XaaeAnyList, st: XaaeState): An
                                     okf != null -> {
                                         Pair(true, listOf(xaireWrapArena(f64ToStr(fv), astk)))
                                     }
-                                    (xaireTagHeadP(fv, "trap") != null && nth(1L, fv) == "type") -> {
+                                    ((xaireTagHeadP(fv, "trap")) != null && nth(1L, fv) == "type") -> {
                                         xaireTrap("type", "Expected integer")
                                     }
                                     else -> {
@@ -809,7 +809,7 @@ private fun xaireCallRtConv(rname: String, vals: XaaeAnyList, st: XaaeState): An
                                     mapp(dm) -> {
                                         Pair(true, listOf(xaireMapCount(dm)))
                                     }
-                                    (xaireTagHeadP(dm, "xaire-href") != null &&
+                                    ((xaireTagHeadP(dm, "xaire-href")) != null &&
                                         nth(2L, dm) == 5L &&
                                         xaireHrefHdrKind(nth(1L, dm), mem) == 168L) -> {
                                         Pair(true, listOf(xaireUnwrapInt(xaireMemLoad(mem, nth(1L, dm) + 8L, "i64"))))
@@ -994,7 +994,7 @@ private fun xaireCallRtMap(rname: String, vals: XaaeAnyList, st: XaaeState): Any
                 }
                 else -> {
                     when {
-                        stringEqAt(rname, 0L, "rt_b_fx") != null -> {
+                        (stringEqAt(rname, 0L, "rt_b_fx")) != null -> {
                             val op = xaireRtFxName(rname)
                             if (op == null) {
                                 xaireTrap("user", "unknown runtime routine: " + rname)
@@ -1160,7 +1160,7 @@ fun xaireEvalHFxOp(op: String, a: Any?, b: Any?): Any? {
 fun xaireEvalHCmp(op: String, a: Any?, b: Any?, deadGens: XaaeGenSet, mem: XaaeMemMap): Any? {
     when (op) {
         "h.eq", "h.ne" -> {
-            val same = if (xaireTagHeadP(a, "xaire-href") != null && xaireTagHeadP(b, "xaire-href") != null) (nth(1L, a) == nth(1L, b) && nth(2L, a) == nth(2L, b)) else a == b
+            val same = if ((xaireTagHeadP(a, "xaire-href")) != null && (xaireTagHeadP(b, "xaire-href")) != null) (nth(1L, a) == nth(1L, b) && nth(2L, a) == nth(2L, b)) else a == b
             return Pair(true, xaireMkB1(if (op == "h.eq") same else !(same != null)))
         }
         "h.equal" -> {
@@ -1318,7 +1318,7 @@ fun xaireHostTag5Subtag(dv: Any?): Any? {
         vecp(dv) -> {
             return 104L
         }
-        xaireTagHeadP(dv, "xaire-struct") != null -> {
+        (xaireTagHeadP(dv, "xaire-struct")) != null -> {
             val ki = xaireKindInfo(nth(1L, dv))
             if (ki == null) {
                 return 104L
@@ -1356,7 +1356,7 @@ fun xaireHostTag5Subtag(dv: Any?): Any? {
         pidp(dv) != null -> {
             return 72L
         }
-        (futurep(dv) != null || xaireTagHeadP(dv, "xaire-fut") != null) -> {
+        (futurep(dv) != null || (xaireTagHeadP(dv, "xaire-fut")) != null) -> {
             return 176L
         }
         else -> {
@@ -1388,7 +1388,7 @@ fun xaireHostLoadShortcut(op: String, mty: Any?, base: Any?, off: Any?, dgen: Xa
                     }
                 }
             }
-            xaireTagHeadP(dv, "xaire-clo") != null -> {
+            (xaireTagHeadP(dv, "xaire-clo")) != null -> {
                 if (off >= 36L && ((off - 36L) % 8L) == 0L) {
                     val idx = (off - 36L) / 8L
                     val caps = nth(2L, dv)
@@ -1490,7 +1490,7 @@ fun xaireHostLoadShortcut(op: String, mty: Any?, base: Any?, off: Any?, dgen: Xa
                     return Pair(true, listOf("xaire-hamt-fallback"))
                 }
             }
-            (xaireTagHeadP(dv, "xaire-hamt-fallback") != null && off == 3L) -> {
+            ((xaireTagHeadP(dv, "xaire-hamt-fallback")) != null && off == 3L) -> {
                 return Pair(true, xaireMkI64(4294967296L))
             }
             ((dv == true || (dv != null && symbolp(dv))) && mty == "val" && off == 5L) -> {
@@ -1509,7 +1509,7 @@ fun xaireHostLoadShortcut(op: String, mty: Any?, base: Any?, off: Any?, dgen: Xa
                             vecp(dv) -> {
                                 16L + (dv.size * 8L)
                             }
-                            xaireTagHeadP(dv, "xaire-struct") != null -> {
+                            (xaireTagHeadP(dv, "xaire-struct")) != null -> {
                                 if (nth(1L, dv) == "vec") {
                                     16L + (xaireListLen(nth(2L, dv)) * 8L)
                                 } else {
@@ -1742,7 +1742,7 @@ fun xaireEvalLFloat(op: String, args: XaaeAnyList, d0ty: Any?): Any? {
                 args,
                 xaireOkStar(
                     (a(xaireReqF64(nth(0L, args), op)))(b(xaireReqF64(nth(1L, args), op))),
-                    Pair(true, xaireMkF64(if (xaireFcmp(if (op == "l.fmin") "olt" else "ogt", a, b) != null) a else b))
+                    Pair(true, xaireMkF64(if ((xaireFcmp(if (op == "l.fmin") "olt" else "ogt", a, b)) != null) a else b))
                 )
             )
         }
@@ -2368,7 +2368,7 @@ fun xaireExtractMtyAndRest(args: XaaeAnyList, defaultTy: Any?): Pair<Any?, XaaeA
 fun xaireCasEqP(mty: Any?, cur: Any?, expv: Any?): Boolean {
     when {
         mty == "val" -> {
-            if (xaireTagHeadP(cur, "xaire-href") != null && xaireTagHeadP(expv, "xaire-href") != null) {
+            if ((xaireTagHeadP(cur, "xaire-href")) != null && (xaireTagHeadP(expv, "xaire-href")) != null) {
                 return (nth(1L, cur) == nth(1L, expv) && nth(2L, cur) == nth(2L, expv))
             } else {
                 return cur == expv
@@ -2565,10 +2565,10 @@ fun xaireEvalLMem(inst: XaaeAnyList, st: XaaeState): Any? {
                             run {
                                 val addr = run {
                                     when {
-                                        xaireTagHeadP(dv, "xaire-href") != null -> {
+                                        (xaireTagHeadP(dv, "xaire-href")) != null -> {
                                             nth(1L, dv)
                                         }
-                                        xaireTagHeadP(dv, "xaire-ptr") != null -> {
+                                        (xaireTagHeadP(dv, "xaire-ptr")) != null -> {
                                             val p = nth(1L, dv)
                                             p - (p % 8L)
                                         }
@@ -2830,7 +2830,7 @@ private fun xaireEvalLMemAtomic(inst: XaaeAnyList, st: XaaeState): Any? {
                                                 rawV != null -> {
                                                     rawV
                                                 }
-                                                nth(1L, sinfo) != null -> {
+                                                (nth(1L, sinfo)) != null -> {
                                                     null
                                                 }
                                                 mty == "val" -> {
@@ -2974,9 +2974,9 @@ private fun xaireSdot(cs: Any?, xs: Any?, ys: Any?): Any? {
         }
     }
     if (count > 0L &&
-        xaireTagHeadP(cs, "xaire-vec") != null &&
-        xaireTagHeadP(xs, "xaire-vec") != null &&
-        xaireTagHeadP(ys, "xaire-vec") != null &&
+        (xaireTagHeadP(cs, "xaire-vec")) != null &&
+        (xaireTagHeadP(xs, "xaire-vec")) != null &&
+        (xaireTagHeadP(ys, "xaire-vec")) != null &&
         nth(1L, cs) == "i32" &&
         nth(1L, ys) == ety &&
         xaireListLen(nth(2L, cs)) == 4L &&
@@ -3014,7 +3014,7 @@ private fun xaireEvalVF16(op: String, args: XaaeAnyList, env: Any?, mdata: Any?,
                         xaireOkStar(
                             (half(xaireReqInt(hi, op)))(),
                             run {
-                                if (xaireTagHeadP(lo, "xaire-vec") != null &&
+                                if ((xaireTagHeadP(lo, "xaire-vec")) != null &&
                                     xaireSimdVecMatchesMtyP(lo, listOf("vec", "i16", 8L)) &&
                                     (half == 0L || half == 1L)) {
                                     Pair(true, xaireMkVec("f32", xaireF16Lanes(true, xaireSimdDrop(nth(2L, lo), half * 4L), 4L, null)))
@@ -3024,8 +3024,8 @@ private fun xaireEvalVF16(op: String, args: XaaeAnyList, env: Any?, mdata: Any?,
                             }
                         )
                     }
-                    (xaireTagHeadP(lo, "xaire-vec") != null &&
-                        xaireTagHeadP(hi, "xaire-vec") != null &&
+                    ((xaireTagHeadP(lo, "xaire-vec")) != null &&
+                        (xaireTagHeadP(hi, "xaire-vec")) != null &&
                         xaireSimdVecMatchesMtyP(lo, listOf("vec", "f32", 4L)) &&
                         xaireSimdVecMatchesMtyP(hi, listOf("vec", "f32", 4L))) -> {
                         Pair(true, xaireMkVec("i16", xaireF16Lanes(null, append(nth(2L, lo), nth(2L, hi)), 8L, null)))
@@ -3075,7 +3075,7 @@ fun xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): Any? {
                             (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                             run {
                                 val vv = nth(2L, vals)
-                                if (!(xaireTagHeadP(vv, "xaire-vec") != null)) {
+                                if (!((xaireTagHeadP(vv, "xaire-vec")) != null)) {
                                     xaireTrap("type", "v.store expects vector value")
                                 } else {
                                     xaireOkStar(
@@ -3131,8 +3131,8 @@ fun xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): Any? {
                             run {
                                 val v0 = nth(0L, vals)
                                 val v1 = nth(1L, vals)
-                                if (!(xaireTagHeadP(v0, "xaire-vec") != null) ||
-                                    !(xaireTagHeadP(v1, "xaire-vec") != null) ||
+                                if (!((xaireTagHeadP(v0, "xaire-vec")) != null) ||
+                                    !((xaireTagHeadP(v1, "xaire-vec")) != null) ||
                                     !(nth(1L, v0) == nth(1L, v1)) ||
                                     !(xaireListLen(nth(2L, v0)) == xaireListLen(nth(2L, v1)))) {
                                     xaireTrap("type", op + " expects matching xaire-vec operands")
@@ -3161,9 +3161,9 @@ fun xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): Any? {
                                 val v0 = nth(0L, vals)
                                 val v1 = nth(1L, vals)
                                 val v2 = nth(2L, vals)
-                                if (!(xaireTagHeadP(v0, "xaire-vec") != null) ||
-                                    !(xaireTagHeadP(v1, "xaire-vec") != null) ||
-                                    !(xaireTagHeadP(v2, "xaire-vec") != null) ||
+                                if (!((xaireTagHeadP(v0, "xaire-vec")) != null) ||
+                                    !((xaireTagHeadP(v1, "xaire-vec")) != null) ||
+                                    !((xaireTagHeadP(v2, "xaire-vec")) != null) ||
                                     !(nth(1L, v0) == nth(1L, v1)) ||
                                     !(nth(1L, v0) == nth(1L, v2)) ||
                                     !(xaireListLen(nth(2L, v0)) == xaireListLen(nth(2L, v1))) ||
@@ -3194,7 +3194,7 @@ fun xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): Any? {
                             run {
                                 val v0 = nth(0L, vals)
                                 when {
-                                    !(xaireTagHeadP(v0, "xaire-vec") != null) -> {
+                                    !((xaireTagHeadP(v0, "xaire-vec")) != null) -> {
                                         xaireTrap("type", "v.movemask expects xaire-vec")
                                     }
                                     !(xaireSimdVecMatchesMtyP(v0, mty)) -> {
@@ -3240,8 +3240,8 @@ private fun xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): Any? {
                             run {
                                 val v0 = nth(0L, vals)
                                 val v1 = nth(n - 1L, vals)
-                                if (!(xaireTagHeadP(v0, "xaire-vec") != null) ||
-                                    !(xaireTagHeadP(v1, "xaire-vec") != null) ||
+                                if (!((xaireTagHeadP(v0, "xaire-vec")) != null) ||
+                                    !((xaireTagHeadP(v1, "xaire-vec")) != null) ||
                                     !(nth(1L, v0) == "f64") ||
                                     !(nth(1L, v1) == "f64") ||
                                     !(xaireListLen(nth(2L, v0)) == xaireListLen(nth(2L, v1)))) {
@@ -3273,7 +3273,7 @@ private fun xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): Any? {
                             run {
                                 val v0 = nth(0L, vals)
                                 when {
-                                    (!(xaireTagHeadP(v0, "xaire-vec") != null) || (nth(2L, v0)) == null) -> {
+                                    (!((xaireTagHeadP(v0, "xaire-vec")) != null) || (nth(2L, v0)) == null) -> {
                                         xaireTrap("type", "v.reduce expects non-empty xaire-vec")
                                     }
                                     !(xaireSimdVecMatchesMtyP(v0, mty)) -> {
@@ -3308,7 +3308,7 @@ private fun xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): Any? {
                             (vals(xaireEvalOps(rem, env, mdata, vt)))(),
                             run {
                                 val v0 = nth(0L, vals)
-                                if (!(xaireTagHeadP(v0, "xaire-vec") != null) || xaireListLen(nth(2L, v0)) < nth(2L, vty)) {
+                                if (!((xaireTagHeadP(v0, "xaire-vec")) != null) || xaireListLen(nth(2L, v0)) < nth(2L, vty)) {
                                     xaireTrap("type", "v.widen expects a xaire-vec with enough lanes")
                                 } else {
                                     val res = xaireMkVec(
@@ -3334,7 +3334,7 @@ private fun xaireEvalSimdLanes(inst: XaaeAnyList, st: XaaeState): Any? {
                             (vals(xaireEvalOpsLoop(listOf(rem.first), env, mdata, vt, null)))(),
                             run {
                                 val v0 = nth(0L, vals)
-                                val ety = if (xaireTagHeadP(v0, "xaire-vec") != null) nth(1L, v0) else null
+                                val ety = if ((xaireTagHeadP(v0, "xaire-vec")) != null) nth(1L, v0) else null
                                 val es = if (ety == null) null else nth(2L, v0)
                                 val vecP = (pairp(rty) && rty.first == "vec")
                                 val m = if (vecP != null) nth(2L, rty) else 1L

@@ -72,7 +72,7 @@ function xalEmitRaw(codeRev, curLen, b) {
 /** @returns {readonly unknown[]} */
 function xalSelfTestBuildObj2() {
   return xalBinds(
-    (c1(r1, l1))(xalEmitRip(null, null, 0n, xalBytesOf([72n, 141n, 5n]), "xg_const_val"))(
+    ((c1(r1, l1))(xalEmitRip(null, null, 0n, xalBytesOf([72n, 141n, 5n]), "xg_const_val")))(
       c2(l2)(xalEmitRaw(c1, l1, xalBytesOf([72n, 199n, 0n, 10n, 0n, 0n, 0n]))),
       (c3(r3, l3))(xalEmitRip(c2, r1, l2, xalBytesOf([72n, 141n, 5n]), "xm_mut_accum")),
       c4(l4)(xalEmitRaw(c3, l3, xalBytesOf([72n, 199n, 0n, 2n, 0n, 0n, 0n, 195n])))
@@ -82,7 +82,7 @@ function xalSelfTestBuildObj2() {
       const c5 = ((pad > 0n) ? cons(xalNops(pad), c4) : c4);
       const fnOff = al_wrap((l4 + pad));
       return xalBinds(
-        (c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([72n, 141n, 53n]), "obj2_glob_bounds"))(
+        ((c6(r6, l6))(xalEmitRip(c5, r3, fnOff, xalBytesOf([72n, 141n, 53n]), "obj2_glob_bounds")))(
           c7(l7)(xalEmitRaw(c6, l6, xalBytesOf([72n, 139n, 6n, 72n, 59n, 70n, 8n, 116n, 6n, 184n, 91n, 0n, 0n, 0n, 195n]))),
           (c8(r8, l8))(xalEmitRip(c7, r6, l7, xalBytesOf([72n, 141n, 21n]), "xg_const_val")),
           c9(l9)(
@@ -247,7 +247,7 @@ function xalStSigsReader() {
       (tail(head(head(parsedE))) === 0n))));
   })())) {
     return "Self-test failed: xal-format-externs did not neutralize symbol injection";
-  } else if ((!(al_at(xalScanSigs("(def f (xs) `(1 ,@xs))\n"), 3n)).has("xa-std-proper-list-p"))) {
+  } else if ((!((al_at(xalScanSigs("(def f (xs) `(1 ,@xs))\n"), 3n)).has("xa-std-proper-list-p")))) {
     return "Self-test failed: ,@ splice scanner missed xa-std-proper-list-p ref";
   } else if ((!(al_truthy(xalIsIntSlice("99999999999999999999", 0n, 20n))))) {
     return "Self-test failed: BigInt token should scan as integer";
@@ -735,7 +735,7 @@ function xalRunSelfTestT7Types() {
   } else if (al_truthy(xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)"))) {
     return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list";
   } else if ((!((((al_at(sigEff, 0n)).get("option-map") ?? null) === 2n) &&
-    (!(al_at(sigEff, 9n)).has("option-map")) &&
+    (!((al_at(sigEff, 9n)).has("option-map"))) &&
     (((al_at(sigIoe, 0n)).get("option-map") ?? null) === 2n) &&
     (((al_at(sigIoe, 9n)).get("option-map") ?? null) === 1n) &&
     (((al_at(sigRev, 0n)).get("rev-cap") ?? null) === 1n) &&

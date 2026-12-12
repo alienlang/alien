@@ -43,10 +43,10 @@ fun xanT9cScalarTypeP(s: Any?): Any? {
 // the modelled scalars plus the declared pure struct and data types collected in `mts`.
 fun xanT9cModeledTypeP(ty: Any?, mts: Any?): Any? {
     return (xanNameSymP(ty) != null &&
-        run {
+        (run {
             val s = xanT9cTyKey(ty)
             (xanT9cScalarTypeP(s) != null || mts.containsKey(s))
-        } != null)
+        }) != null)
 }
 
 // A readable type expression: a plain symbol, or a proper list of such shapes and numeric lengths. Anything
@@ -151,7 +151,7 @@ fun xanT9cVecElemTy(ty: Any?): Any? {
 // elements `car`, `cdr`, `at` and `vec-ref` can be read back at a known type.
 fun xanT9cEnvTypeP(ty: Any?, mts: Any?): Any? {
     when {
-        xanT9cModeledTypeP(ty, mts) != null -> {
+        (xanT9cModeledTypeP(ty, mts)) != null -> {
             return true
         }
         !pairp(ty) -> {
@@ -168,7 +168,7 @@ fun xanT9cEnvTypeP(ty: Any?, mts: Any?): Any? {
                     return xanT9cEnvTypeP(nth(1L, ty), mts)
                 }
                 (n == 3L && h == "pair") -> {
-                    return (xanT9cEnvTypeP(nth(1L, ty), mts) != null && xanT9cEnvTypeP(nth(2L, ty), mts) != null)
+                    return ((xanT9cEnvTypeP(nth(1L, ty), mts)) != null && (xanT9cEnvTypeP(nth(2L, ty), mts)) != null)
                 }
                 else -> {
                     return null
@@ -287,10 +287,10 @@ fun xanT9cMtsFieldsOkP(tys: Any?, cur: Any?): Any? {
             return true
         }
         !(xanNameSymP(tys.first) != null &&
-            run {
+            (run {
                 val s = xanT9cLc(tys.first)
                 (xanT9cScalarTypeP(s) != null || cur.containsKey(s))
-            } != null) -> {
+            }) != null) -> {
             return null
         }
         else -> {
@@ -308,7 +308,7 @@ fun xanT9cMtsRound(keys: Any?, cands: Any?, cur: Any?, acc: Any?): Any? {
             keys.second,
             cands,
             cur,
-            if (xanT9cMtsFieldsOkP(cands.getOrDefault(keys.first, null), cur) != null) (acc + (keys.first to true)) else acc
+            if ((xanT9cMtsFieldsOkP(cands.getOrDefault(keys.first, null), cur)) != null) (acc + (keys.first to true)) else acc
         )
     }
 }
@@ -509,7 +509,7 @@ fun xanT9cLastUu(s: Any?, i: Any?, last: Any?): Any? {
 // injective and identical to the compiler's, which also names the method by its base name.
 fun xanT9cMethBase(trlc: Any?, mlc: Any?): Any? {
     val cut = xanT9cLastUu(trlc, 0L, 0L)
-    if (cut > 0L && mlc.size > cut && stringEqAt(mlc, 0L, sub(trlc, 0L, cut)) != null) {
+    if (cut > 0L && mlc.size > cut && (stringEqAt(mlc, 0L, sub(trlc, 0L, cut))) != null) {
         return sub(mlc, cut, mlc.size)
     } else {
         return mlc
@@ -682,7 +682,7 @@ fun xanT9cScanReserved(stk: Any?): Any? {
             vecp(e) -> {
                 return xanT9cScanReserved(xanT9cPushVec(e, e.size - 1L, stk.second))
             }
-            (symbolp(e) && e != null && xanStrContainsP(xanT9cLc(e), "__xat_") != null) -> {
+            (symbolp(e) && e != null && (xanStrContainsP(xanT9cLc(e), "__xat_")) != null) -> {
                 return e.toString()
             }
             else -> {
@@ -761,7 +761,7 @@ fun xanT9cSyntaxNameP(s: Any?): Any? {
 // never produces. Operator-shaped and reserved-prefix names are refused structurally, not by enumeration.
 fun xanT9cReservedNameP(nm: Any?): Any? {
     return (xanReservedOpP(nm) != null ||
-        run {
+        (run {
             val s = xanT9cLc(nm)
             (s == "type" ||
                 s == "trait" ||
@@ -774,9 +774,9 @@ fun xanT9cReservedNameP(nm: Any?): Any? {
                 s == "nil" ||
                 xanBuiltinTypeNameP(s) != null ||
                 xanT9cSyntaxNameP(s) != null ||
-                stringEqAt(s, 0L, "__") != null ||
-                !(xanT9cHasLetterP(s, 0L) != null))
-        } != null)
+                (stringEqAt(s, 0L, "__")) != null ||
+                !((xanT9cHasLetterP(s, 0L)) != null))
+        }) != null)
 }
 
 // True for an inline refinement type spelling `(T (>= result 0))`: a named base type followed by a
@@ -803,7 +803,7 @@ fun xanT9cTyBase(ty: Any?): Any? {
 // A trait method parameter or return type is either the trait's own type variable or a modelled type.
 fun xanT9cMtypeOkP(ty: Any?, tvlc: Any?, mts: Any?): Any? {
     val b = xanT9cTyBase(ty)
-    return ((xanNameSymP(b) != null && xanT9cLc(b) == tvlc) || xanT9cModeledTypeP(b, mts) != null)
+    return ((xanNameSymP(b) != null && xanT9cLc(b) == tvlc) || (xanT9cModeledTypeP(b, mts)) != null)
 }
 
 // Validate a trait method's typed parameter list: unique names, no sigils, and only modelled or self types.
@@ -834,7 +834,7 @@ fun xanT9cParseMparams(ps: Any?, tvlc: Any?, seen: Any?, acc: Any?, ctx: Any?, m
                         ctx
                     )
                 }
-                !(xanT9cMtypeOkP(nth(1L, p), tvlc, mts) != null) -> {
+                !((xanT9cMtypeOkP(nth(1L, p), tvlc, mts)) != null) -> {
                     return xanErrCat("Unmodelled trait method parameter type in ", ctx)
                 }
                 else -> {
@@ -908,16 +908,16 @@ fun xanT9cParseMethod(spec: Any?, tvlc: Any?, tname: Any?, mts: Any?): Any? {
         xanT9cReservedNameP(spec.first) != null -> {
             return xanErrCat("A trait method may not redefine a builtin or special name: ", spec.first.toString())
         }
-        !(xanProperListP(nth(1L, spec)) != null) -> {
+        !((xanProperListP(nth(1L, spec))) != null) -> {
             return xanErrCat("Malformed parameter list in ", ctx + ": " + spec.first.toString())
         }
         (nth(1L, spec)) == null -> {
             return xanErrCat("A trait method needs a receiver parameter in ", ctx + ": " + spec.first.toString())
         }
-        !(xanArrowSymP(nth(2L, spec)) != null) -> {
+        !((xanArrowSymP(nth(2L, spec))) != null) -> {
             return xanErrCat("Missing -> return type in ", ctx + ": " + spec.first.toString())
         }
-        !(xanT9cMtypeOkP(nth(3L, spec), tvlc, mts) != null) -> {
+        !((xanT9cMtypeOkP(nth(3L, spec), tvlc, mts)) != null) -> {
             return xanErrCat("Unmodelled trait method return type in ", ctx + ": " + spec.first.toString())
         }
         else -> {
@@ -962,16 +962,16 @@ fun xanT9cParseMethodSig(spec: Any?, tvlc: Any?, tname: Any?, mts: Any?, ctx: An
         xanT9cReservedNameP(spec.first) != null -> {
             return xanErrCat("A trait method may not redefine a builtin or special name: ", spec.first.toString())
         }
-        !(xanProperListP(nth(1L, spec)) != null) -> {
+        !((xanProperListP(nth(1L, spec))) != null) -> {
             return xanErrCat("Malformed parameter list in ", ctx + ": " + spec.first.toString())
         }
         (nth(1L, spec)) == null -> {
             return xanErrCat("A trait method needs a receiver parameter in ", ctx + ": " + spec.first.toString())
         }
-        !(xanArrowSymP(nth(2L, spec)) != null) -> {
+        !((xanArrowSymP(nth(2L, spec))) != null) -> {
             return xanErrCat("Missing -> return type in ", ctx + ": " + spec.first.toString())
         }
-        !(xanT9cMtypeOkP(nth(3L, spec), tvlc, mts) != null) -> {
+        !((xanT9cMtypeOkP(nth(3L, spec), tvlc, mts)) != null) -> {
             return xanErrCat("Unmodelled trait method return type in ", ctx + ": " + spec.first.toString())
         }
         else -> {
@@ -1085,7 +1085,7 @@ fun xanT9cSuperAdd(trlc: Any?, traits: Any?, acc: Any?, fuel: Any?): Any? {
         fuel <= 0L -> {
             return acc
         }
-        xanT9cStrMemP(trlc, acc) != null -> {
+        (xanT9cStrMemP(trlc, acc)) != null -> {
             return acc
         }
         !traits.containsKey(trlc) -> {
@@ -1119,7 +1119,7 @@ fun xanT9cCheckSuperTypes(tys: Any?, sups: Any?, trlc: Any?, implset: Any?): Any
         tys == null -> {
             return Pair(true, null)
         }
-        !(xanT9cHasAllImpls(sups, xanT9cTyKey(tys.first), implset) != null) -> {
+        !((xanT9cHasAllImpls(sups, xanT9cTyKey(tys.first), implset)) != null) -> {
             return xanErrCat("Missing supertrait impl for ", trlc + " at type " + xanT9cTyKey(tys.first))
         }
         else -> {
@@ -1169,9 +1169,9 @@ fun xanT9cAddTrait(f: Any?, traits: Any?, mmap: Any?, mts: Any?): Any? {
         }
         ((nth(1L, hdr)) == null ||
             nth(1L, hdr) == true ||
-            xanSymBangP(nth(1L, hdr)) != null ||
-            xanHasSlashP((nth(1L, hdr)).toString()) != null ||
-            xanBuiltinTypeNameP(xanT9cLc(nth(1L, hdr))) != null) -> {
+            (xanSymBangP(nth(1L, hdr))) != null ||
+            (xanHasSlashP((nth(1L, hdr)).toString())) != null ||
+            (xanBuiltinTypeNameP(xanT9cLc(nth(1L, hdr)))) != null) -> {
             return xanErrCat("Invalid trait type parameter in trait ", hdr.first.toString())
         }
         traits.containsKey(xanT9cLc(hdr.first)) -> {
@@ -1219,9 +1219,9 @@ fun xanT9cParamsMatchP(ips: Any?, tps: Any?, tvlc: Any?, tylc: Any?): Any? {
         !(pairp(ips.first) &&
             xanProperListP(ips.first) != null &&
             (xanProperListLen(ips.first) == 2L ||
-                (xanProperListLen(ips.first) == 3L && xanCcRetPredHeadP(nth(2L, ips.first)) != null)) &&
+                (xanProperListLen(ips.first) == 3L && (xanCcRetPredHeadP(nth(2L, ips.first))) != null)) &&
             symbolp(ips.first.first) &&
-            xanT9cTypeExprP(nth(1L, ips.first)) != null) -> {
+            (xanT9cTypeExprP(nth(1L, ips.first))) != null) -> {
             return null
         }
         !(xanT9cLc(ips.first.first) == xanT9cLc(tps.first.first)) -> {
@@ -1312,10 +1312,10 @@ fun xanT9cParseImplDef(d: Any?, trec: Any?, trlc: Any?, tylc: Any?, tname: Any?)
                         mctx
                     )
                 }
-                !(xanT9cParamsMatchP(ps, mrec[1], tvlc, tylc) != null) -> {
+                !((xanT9cParamsMatchP(ps, mrec[1], tvlc, tylc)) != null) -> {
                     return xanErrCat("Impl method signature does not match its trait method in ", mctx)
                 }
-                !(xanArrowSymP(nth(3L, d)) != null) -> {
+                !((xanArrowSymP(nth(3L, d))) != null) -> {
                     return xanErrCat("Missing -> return type in ", mctx)
                 }
                 !(xanT9cTyKey(xanT9cTyBase(nth(4L, d))) == run {
@@ -1440,7 +1440,7 @@ fun xanT9cAddImpl(f: Any?, traits: Any?, implset: Any?, implmeth: Any?, impltype
         !traits.containsKey(xanT9cLc(hdr.first)) -> {
             return xanErrCat("Impl for undeclared trait: ", hdr.first.toString())
         }
-        !(xanT9cEnvTypeP(nth(1L, hdr), mts) != null) -> {
+        !((xanT9cEnvTypeP(nth(1L, hdr), mts)) != null) -> {
             return xanErrCat("Unmodelled trait type in impl of ", hdr.first.toString())
         }
         implset.containsKey(xanT9cImplKey(xanT9cLc(hdr.first), xanT9cTyKey(nth(1L, hdr)))) -> {
@@ -1522,7 +1522,7 @@ fun xanT9cTvsAllUsedP(tvs: Any?, tmpl: Any?): Any? {
         tvs == null -> {
             return true
         }
-        !(xanT9cStrMemP(xanT9cLc(tvs.first), xanT9cTyTvs(tmpl, tvs, null)) != null) -> {
+        !((xanT9cStrMemP(xanT9cLc(tvs.first), xanT9cTyTvs(tmpl, tvs, null))) != null) -> {
             return null
         }
         else -> {
@@ -1566,7 +1566,7 @@ fun xanT9cParsePimpl(f: Any?, traits: Any?): Any? {
                         !(pairp(tmpl) && xanT9cTypeExprP(tmpl) != null) -> {
                             xanErrCat("A parameterized impl needs a container type in impl of ", hdr.first.toString())
                         }
-                        !(xanT9cTvsAllUsedP(tvs, tmpl) != null) -> {
+                        !((xanT9cTvsAllUsedP(tvs, tmpl)) != null) -> {
                             xanErrCat(
                                 "Every type parameter must occur in the implemented type in impl of ",
                                 hdr.first.toString()
@@ -1647,7 +1647,7 @@ fun xanT9cBoundsOkP(tvs: Any?, trs: Any?, bm: Any?, implset: Any?): Any? {
         (tvs == null || trs == null) -> {
             return true
         }
-        !(xanT9cHasAllImpls(trs.first, xanT9cTyKey(bm[xanT9cLc(tvs.first)]), implset) != null) -> {
+        !((xanT9cHasAllImpls(trs.first, xanT9cTyKey(bm[xanT9cLc(tvs.first)]), implset)) != null) -> {
             return null
         }
         else -> {
@@ -1662,7 +1662,7 @@ fun xanT9cSubstDef(d: Any?, tymap: Any?, tvs: Any?, mts: Any?): Any? {
     if (!(pairp(d) &&
         xanProperListP(d) != null &&
         xanProperListLen(d) >= 4L &&
-        xanProperListP(nth(2L, d)) != null)) {
+        (xanProperListP(nth(2L, d))) != null)) {
         return d
     } else {
         return Pair(d.first, Pair(cadr(d), Pair(xanT9cSubstParams(nth(2L, d), tymap, null, mts), xanT9cSubstTail(cddr(d).second, tymap, tvs, mts))))
@@ -1694,9 +1694,9 @@ fun xanT9cPimplTry(pi: Any?, ty: Any?, traits: Any?, implset: Any?, implmeth: An
         val u = xanT9cUnifyTy(pi[3], ty, pi[1], emptyMap())
         when {
             (u.first == null ||
-                !(xanT9cBmCompleteP(pi[1], u.second) != null) ||
+                !((xanT9cBmCompleteP(pi[1], u.second)) != null) ||
                 !(xanT9cTyKey(xanT9cSubstTy(pi[3], u.second)) == xanT9cTyKey(ty)) ||
-                !(xanT9cBoundsOkP(pi[1], pi[2], u.second, implset) != null)) -> {
+                !((xanT9cBoundsOkP(pi[1], pi[2], u.second, implset)) != null)) -> {
                 return Pair(true, null)
             }
             implset.containsKey(xanT9cImplKey(pi[0], xanT9cTyKey(ty))) -> {
@@ -1786,7 +1786,7 @@ fun xanT9cPimplFix(pis: Any?, tys: Any?, traits: Any?, st: Any?, mts: Any?, fuel
 // Record one candidate receiver type and, so a nested instance can be built from the inside out, every
 // container type nested inside it.
 fun xanT9cDemandAdd(ty: Any?, acc: Any?): Any? {
-    if (!pairp(ty) || !(xanT9cTypeExprP(ty) != null) || xanT9cTyMemP(ty, acc) != null) {
+    if (!pairp(ty) || !(xanT9cTypeExprP(ty) != null) || (xanT9cTyMemP(ty, acc)) != null) {
         return acc
     } else {
         return xanT9cDemandAddList(ty.second, Pair(ty, acc))
@@ -1989,13 +1989,13 @@ fun xanT9cRetRefP(rt: Any?, tvs: Any?, mts: Any?): Any? {
         xanProperListLen(rt) == 2L &&
         symbolp(rt.first) &&
         pairp(cadr(rt)) &&
-        (xanT9cModeledTypeP(rt.first, mts) != null ||
-            (tvs != null && xanT9cMemberLcP(rt.first, tvs) != null)))
+        ((xanT9cModeledTypeP(rt.first, mts)) != null ||
+            (tvs != null && (xanT9cMemberLcP(rt.first, tvs)) != null)))
 }
 
 // Unwrap an inline refined scalar return type `(T pred)` to its base symbol `T`, leaving other shapes untouched.
 fun xanT9cRetBase(rt: Any?, tvs: Any?, mts: Any?): Any? {
-    if (xanT9cRetRefP(rt, tvs, mts) != null) {
+    if ((xanT9cRetRefP(rt, tvs, mts)) != null) {
         return rt.first
     } else {
         return rt
@@ -2383,7 +2383,7 @@ fun xanT9cFilterTypes(tys: Any?, other: Any?, acc: Any?): Any? {
         tys == null -> {
             return reverse(acc)
         }
-        xanT9cTyMemP(tys.first, other) != null -> {
+        (xanT9cTyMemP(tys.first, other)) != null -> {
             return xanT9cFilterTypes(tys.second, other, Pair(tys.first, acc))
         }
         else -> {
@@ -2583,7 +2583,7 @@ fun xanT9cSubstBodyList(es: Any?, tymap: Any?, acc: Any?, mts: Any?): Any? {
 fun xanT9cSubstTail(tail: Any?, tymap: Any?, tvs: Any?, mts: Any?): Any? {
     if (pairp(tail) && xanArrowSymP(tail.first) != null && pairp(tail.second)) {
         val rt = cadr(tail)
-        return Pair(tail.first, Pair(if (xanT9cRetRefP(rt, tvs, mts) != null) listOf(xanT9cSubstTy(rt.first, tymap), xanT9cSubstBody(cadr(rt), tymap, mts)) else xanT9cSubstTy(rt, tymap), xanT9cSubstBodyList(cddr(tail), tymap, null, mts)))
+        return Pair(tail.first, Pair(if ((xanT9cRetRefP(rt, tvs, mts)) != null) listOf(xanT9cSubstTy(rt.first, tymap), xanT9cSubstBody(cadr(rt), tymap, mts)) else xanT9cSubstTy(rt, tymap), xanT9cSubstBodyList(cddr(tail), tymap, null, mts)))
     } else {
         return xanT9cSubstBodyList(tail, tymap, null, mts)
     }
@@ -2670,7 +2670,7 @@ fun xanT9cAllI64P(args: Any?, env: Any?, gt: Any?): Any? {
         }
         else -> {
             val ty = xanT9cTypeof(args.first, env, gt)
-            return (ty != null && xanT9cLc(ty) == "i64" && xanT9cAllI64P(args.second, env, gt) != null)
+            return (ty != null && xanT9cLc(ty) == "i64" && (xanT9cAllI64P(args.second, env, gt)) != null)
         }
     }
 }
@@ -2679,7 +2679,7 @@ fun xanT9cAllI64P(args: Any?, env: Any?, gt: Any?): Any? {
 // unknown type leaves the receiver unresolved, which fails the trait call closed.
 fun xanT9cTypeof(e: Any?, env: Any?, gt: Any?): Any? {
     val ty = xanT9cFtypeof(e, env, gt)
-    if (xanT9cEnvTypeP(ty, xanT9cGtMts(gt)) != null) {
+    if ((xanT9cEnvTypeP(ty, xanT9cGtMts(gt))) != null) {
         return ty
     } else {
         return null
@@ -2804,7 +2804,7 @@ fun xanT9cFtypeofCall(e: Any?, env: Any?, gt: Any?): Any? {
         xanT9cStrOpP(hlc) != null -> {
             return "str"
         }
-        (xanT9cRingOpP(hlc) != null && pairp(e.second) && xanT9cAllI64P(e.second, env, gt) != null) -> {
+        (xanT9cRingOpP(hlc) != null && pairp(e.second) && (xanT9cAllI64P(e.second, env, gt)) != null) -> {
             return "i64"
         }
         (xanProperListLen(e) == 2L && (hlc == "car" || hlc == "cdr")) -> {
@@ -2858,7 +2858,7 @@ fun xanT9cSigRet(sig: Any?, args: Any?, env: Any?, gt: Any?): Any? {
 fun xanT9cTyTvs(ty: Any?, tvs: Any?, acc: Any?): Any? {
     when {
         xanNameSymP(ty) != null -> {
-            if (xanT9cMemberLcP(ty, tvs) != null && !(xanT9cStrMemP(xanT9cLc(ty), acc) != null)) {
+            if ((xanT9cMemberLcP(ty, tvs)) != null && !((xanT9cStrMemP(xanT9cLc(ty), acc)) != null)) {
                 return Pair(xanT9cLc(ty), acc)
             } else {
                 return acc
@@ -2890,7 +2890,7 @@ fun xanT9cUnifyTy(pty: Any?, aty: Any?, tvs: Any?, bm: Any?): Any? {
         aty == null -> {
             return Pair(true, bm)
         }
-        (symbolp(pty) && pty != null && xanT9cMemberLcP(pty, tvs) != null) -> {
+        (symbolp(pty) && pty != null && (xanT9cMemberLcP(pty, tvs)) != null) -> {
             val lc = xanT9cLc(pty)
             when {
                 (bm.containsKey(lc) && !(xanT9cTyKey(bm[lc]) == xanT9cTyKey(aty))) -> {
@@ -2972,7 +2972,7 @@ fun xanT9cSolveLoop(ps: Any?, args: Any?, env: Any?, gt: Any?, tvs: Any?, bm: An
     } else {
         val pty = xanT9cParamType(ps.first)
         when {
-            (symbolp(pty) && pty != null && xanT9cMemberLcP(pty, tvs) != null) -> {
+            (symbolp(pty) && pty != null && (xanT9cMemberLcP(pty, tvs)) != null) -> {
                 val tvlc = xanT9cLc(pty)
                 val aty = xanT9cTypeof(args.first, env, gt)
                 when {
@@ -3026,7 +3026,7 @@ fun xanT9cOrderSol(tvs: Any?, trs: Any?, bm: Any?, gt: Any?, gname: Any?, acc: A
         !bm.containsKey(xanT9cLc(tvs.first)) -> {
             return xanErrCat("Unresolved type parameter in call to constrained generic ", gname)
         }
-        !(xanT9cHasAllImpls(trs.first, xanT9cTyKey(bm[xanT9cLc(tvs.first)]), xanT9cGtImplset(gt)) != null) -> {
+        !((xanT9cHasAllImpls(trs.first, xanT9cTyKey(bm[xanT9cLc(tvs.first)]), xanT9cGtImplset(gt))) != null) -> {
             return xanErrCat("Missing impl for the type argument of constrained generic ", gname)
         }
         else -> {
@@ -3049,11 +3049,11 @@ fun xanT9cSolve(g: Any?, args: Any?, env: Any?, gt: Any?): Any? {
 
 // A map's annotation can solve a type argument without making a map a supported trait receiver.
 fun xanT9cParamEvidenceP(ty: Any?, mts: Any?): Any? {
-    return (xanT9cEnvTypeP(ty, mts) != null ||
+    return ((xanT9cEnvTypeP(ty, mts)) != null ||
         (xanT9cTyHead(ty) == "map" &&
             xanProperListLen(ty) == 3L &&
-            xanT9cEnvTypeP(nth(1L, ty), mts) != null &&
-            xanT9cEnvTypeP(nth(2L, ty), mts) != null))
+            (xanT9cEnvTypeP(nth(1L, ty), mts)) != null &&
+            (xanT9cEnvTypeP(nth(2L, ty), mts)) != null))
 }
 
 // Type environment of a typed or refined parameter list, holding the modelled types and the containers of
@@ -3068,7 +3068,7 @@ fun xanT9cParamEnv(ps: Any?, env: Any?, mts: Any?): Any? {
             ps.second,
             run {
                 when {
-                    (pty != null && xanT9cParamEvidenceP(pty, mts) != null) -> {
+                    (pty != null && (xanT9cParamEvidenceP(pty, mts)) != null) -> {
                         (env + (xanT9cLc(p.first) to pty))
                     }
                     (pairp(p) && symbolp(p.first)) -> {
@@ -3292,7 +3292,7 @@ fun xanT9cTvsUnion(a: Any?, b: Any?): Any? {
         a == null -> {
             return b
         }
-        xanT9cStrMemP(a.first, b) != null -> {
+        (xanT9cStrMemP(a.first, b)) != null -> {
             return xanT9cTvsUnion(a.second, b)
         }
         else -> {
@@ -3676,7 +3676,7 @@ fun xanT9cTvsHaveTraitP(tvs: Any?, trlc: Any?, cmap: Any?): Any? {
         tvs == null -> {
             return true
         }
-        !(xanT9cStrMemP(trlc, cmap.getOrDefault(tvs.first, null)) != null) -> {
+        !((xanT9cStrMemP(trlc, cmap.getOrDefault(tvs.first, null))) != null) -> {
             return null
         }
         else -> {
@@ -3691,7 +3691,7 @@ fun xanT9cTvsHaveAllP(tvs: Any?, reqTrs: Any?, cmap: Any?): Any? {
         reqTrs == null -> {
             return true
         }
-        !(xanT9cTvsHaveTraitP(tvs, reqTrs.first, cmap) != null) -> {
+        !((xanT9cTvsHaveTraitP(tvs, reqTrs.first, cmap)) != null) -> {
             return null
         }
         else -> {
@@ -3724,7 +3724,7 @@ fun xanT9cCheckGenArgs(ps: Any?, args: Any?, g: Any?, tvenv: Any?, cmap: Any?, g
             if (pty != null &&
                 !(xanT9cDynamicAnnP(epty) != null) &&
                 (xanT9cTvsOf(args.first, tvenv, gt)) != null &&
-                !(xanT9cArgMixedOkP(epty, args.first, tvenv, gt) != null)) {
+                !((xanT9cArgMixedOkP(epty, args.first, tvenv, gt)) != null)) {
                 return xanErrCat(
                     "Unconstrained call to constrained generic ",
                     g[1].toString() + " (caller type variable at concrete parameter) in " + ctx
@@ -3736,7 +3736,7 @@ fun xanT9cCheckGenArgs(ps: Any?, args: Any?, g: Any?, tvenv: Any?, cmap: Any?, g
             val argTvs = xanT9cTvsOf(args.first, tvenv, gt)
             val gCmap = xanT9cCmap(g[2], g[3], emptyMap())
             val reqTrs = xanT9cTvsBounds(ptvs, gCmap, null)
-            if (!(xanT9cTvsHaveAllP(argTvs, reqTrs, cmap) != null)) {
+            if (!((xanT9cTvsHaveAllP(argTvs, reqTrs, cmap)) != null)) {
                 return xanErrCat("Unconstrained call to constrained generic ", g[1].toString() + " in " + ctx)
             } else {
                 return xanT9cCheckGenArgs(ps.second, args.second, g, tvenv, cmap, gt, ctx)
@@ -3764,7 +3764,7 @@ fun xanT9cRwBinds(bs: Any?, cmap: Any?, gt: Any?, ctx: Any?, seq: Any?, ienv: An
                     val dty = if (pairp(b.first) && xanProperListP(b.first) != null && xanProperListLen(b.first) == 2L) nth(1L, b.first) else null
                     val ty = run {
                         when {
-                            xanT9cEnvTypeP(dty, xanT9cGtMts(gt)) != null -> {
+                            (xanT9cEnvTypeP(dty, xanT9cGtMts(gt))) != null -> {
                                 dty
                             }
                             dty != null -> {
@@ -3792,7 +3792,7 @@ fun xanT9cRwBinds(bs: Any?, cmap: Any?, gt: Any?, ctx: Any?, seq: Any?, ienv: An
                                 seq,
                                 ienv,
                                 itv,
-                                if (xanT9cEnvTypeP(ty, xanT9cGtMts(gt)) != null) (cenv + (xanT9cLc(nm) to ty)) else (cenv - xanT9cLc(nm)),
+                                if ((xanT9cEnvTypeP(ty, xanT9cGtMts(gt))) != null) (cenv + (xanT9cLc(nm) to ty)) else (cenv - xanT9cLc(nm)),
                                 if (tvs != null) (ctv + (xanT9cLc(nm) to tvs)) else (ctv - xanT9cLc(nm)),
                                 Pair(listOf(b.first, iv), acc)
                             )
@@ -3941,7 +3941,7 @@ fun xanT9cRwTraitCall(e: Any?, env: Any?, tvenv: Any?, cmap: Any?, gt: Any?, ctx
         !(xanProperListLen(args) == xanProperListLen(mrec[1])) -> {
             return xanErrCat("Trait method call arity mismatch for ", m.toString() + " in " + ctx)
         }
-        !(xanT9cTvsHaveTraitP(xanT9cTvsOf(args.first, tvenv, gt), trlc, cmap) != null) -> {
+        !((xanT9cTvsHaveTraitP(xanT9cTvsOf(args.first, tvenv, gt), trlc, cmap)) != null) -> {
             return xanErrCat("Unconstrained trait method call: ", m.toString() + " in " + ctx)
         }
         else -> {
@@ -3995,7 +3995,7 @@ fun xanT9cCheckRecvArgs(ps: Any?, args: Any?, tvlc: Any?, rty: Any?, trlc: Any?,
             val argTvs = xanT9cTvsOf(args.first, tvenv, gt)
             when {
                 (pty != null && (xanT9cTyTvs(pty, listOf(sym(tvlc)), null)) != null) -> {
-                    if (!(xanT9cTvsHaveTraitP(argTvs, trlc, cmap) != null)) {
+                    if (!((xanT9cTvsHaveTraitP(argTvs, trlc, cmap)) != null)) {
                         return xanErrCat("Unconstrained trait method call: ", what)
                     } else {
                         return xanT9cCheckRecvArgs(ps.second, args.second, tvlc, rty, trlc, env, tvenv, cmap, gt, what)
@@ -4006,7 +4006,7 @@ fun xanT9cCheckRecvArgs(ps: Any?, args: Any?, tvlc: Any?, rty: Any?, trlc: Any?,
                         val epty = xat9ExpandAnn(pty, gt[11], emptyMap())
                         (!(xanT9cDynamicAnnP(epty) != null) &&
                             argTvs != null &&
-                            !(xanT9cArgMixedOkP(epty, args.first, tvenv, gt) != null))
+                            !((xanT9cArgMixedOkP(epty, args.first, tvenv, gt)) != null))
                     }) -> {
                     return xanErrCat(
                         "Unconstrained trait method call (caller type variable at concrete parameter): ",
@@ -4018,7 +4018,7 @@ fun xanT9cCheckRecvArgs(ps: Any?, args: Any?, tvlc: Any?, rty: Any?, trlc: Any?,
                 }
             }
         }
-        !(xanT9cTvsHaveTraitP(xanT9cTvsOf(args.first, tvenv, gt), trlc, cmap) != null) -> {
+        !((xanT9cTvsHaveTraitP(xanT9cTvsOf(args.first, tvenv, gt), trlc, cmap)) != null) -> {
             return xanErrCat("Unconstrained trait method call: ", what)
         }
         !(run {
@@ -4117,7 +4117,7 @@ fun xanT9cRwDefBody(es: Any?, env: Any?, tvenv: Any?, cmap: Any?, gt: Any?, ctx:
     } else {
         val e = es.first
         val isEns = (pairp(e) && xanProperListP(e) != null && symbolp(e.first) && xanT9cLc(e.first) == "ensures")
-        val eEnv = if (isEns != null && xanT9cEnvTypeP(retTy, xanT9cGtMts(gt)) != null) (env + ("result" to retTy)) else env
+        val eEnv = if (isEns != null && (xanT9cEnvTypeP(retTy, xanT9cGtMts(gt))) != null) (env + ("result" to retTy)) else env
         val eTv = if (isEns != null && retTvs != null) (tvenv + ("result" to retTvs)) else tvenv
         return xanLetOk(
             (r(xanT9cRw(e, eEnv, eTv, cmap, gt, ctx)))(),
@@ -4132,10 +4132,10 @@ fun xanT9cRwTail(tl: Any?, env: Any?, tvenv: Any?, cmap: Any?, gt: Any?, ctx: An
     val hasRet = (pairp(tl) && xanArrowSymP(tl.first) != null && pairp(tl.second))
     val rt = if (hasRet != null) cadr(tl) else null
     val mts = xanT9cGtMts(gt)
-    val isRef = (hasRet != null && xanT9cRetRefP(rt, null, mts) != null)
+    val isRef = (hasRet != null && (xanT9cRetRefP(rt, null, mts)) != null)
     val rbase = if (hasRet != null) xanT9cRetBase(rt, null, mts) else null
     val rest1 = if (hasRet != null) cddr(tl) else tl
-    val rEnv = if (xanT9cEnvTypeP(rbase, mts) != null) (env + ("result" to rbase)) else env
+    val rEnv = if ((xanT9cEnvTypeP(rbase, mts)) != null) (env + ("result" to rbase)) else env
     val rTv = if (retTvs != null) (tvenv + ("result" to retTvs)) else tvenv
     return xanLetOk(
         (rt2(if (isRef != null) xanLetOk((pr(xanT9cRw(cadr(rt), rEnv, rTv, cmap, gt, ctx)))(), Pair(true, listOf(rt.first, pr))) else Pair(true, rt)))(bd(xanT9cRwDefBody(rest1, env, tvenv, cmap, gt, ctx, rbase, retTvs, null))),
@@ -4303,7 +4303,7 @@ fun xanT9cEmitLoop(forms: Any?, gt: Any?, acc: Any?): Any? {
             }
             (xanDefHeadP(f.first) != null &&
                 xanProperListLen(f) >= 4L &&
-                xanProperListP(nth(2L, f)) != null) -> {
+                (xanProperListP(nth(2L, f))) != null) -> {
                 return xanLetOk((nf(xanT9cEmitDef(f, gt)))(), xanT9cEmitLoop(forms.second, gt, Pair(nf, acc)))
             }
             else -> {
@@ -4596,7 +4596,7 @@ fun xanPrepareForms1(rawForms0: Any?): Any? {
     return xanLetOk(
         t21af(xanT21aDesugar(structForms))(
             t18f(xanT18aDesugar(t21af)),
-            nforms(if (xanMnormNeededP(t18f, null) != null) xanMnormEval(t18f, null) else Pair(true, t18f)),
+            nforms(if ((xanMnormNeededP(t18f, null)) != null) xanMnormEval(t18f, null) else Pair(true, t18f)),
             flat(xanFlattenModules(nforms)),
             threaded(xanExpandThreadForms(flat)),
             t21f(if (xat21HasDynP(listOf(threaded)) != null) xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded), nts) else Pair(true, threaded)),

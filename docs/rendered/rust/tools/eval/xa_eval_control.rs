@@ -1239,7 +1239,7 @@ pub fn xae_dvar_lookup(s: Val, smap: XaeSymMap) -> Val {
 
 /// Tests whether a symbol names a registered ADT variant (stored under __dvar: so structs and variants never collide).
 pub fn xae_is_adt_variant_sym_p(s: Val, smap: XaeSymMap) -> bool {
-    (!(xae_dvar_lookup(s, smap)).is_none())
+    (!((xae_dvar_lookup(s, smap)).is_none()))
 }
 
 /// Determines whether a match form targets an ADT so exhaustiveness, wildcard, and t/else rules match AOT.

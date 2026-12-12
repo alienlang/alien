@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3012,5 +3012,47 @@ func xarT18cBorHeadP(s any) bool {
 		(alAt(s, 0) == 38) &&
 		(!(alEqual(s, "&rest"))) &&
 		(!(alEqual(s, "&open"))))
+}
+
+// Scan `s[i..last)` tracking double-quoted strings and `(open, close)` nesting depth to verify `s[0]` matches `s[last]`.
+func xarBalancedWrapLoop(s any, i int64, last int64, depth int64, open int64, close_2 int64, inStr any, esc any) bool {
+	if (i >= last) {
+		return (depth == 1)
+	} else {
+		c := alAt(s, i)
+		if alTruthy(inStr) {
+			if alTruthy(esc) {
+				return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, true, nil)
+			} else if (c == 92) {
+				return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, true, true)
+			} else if (c == 34) {
+				return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, nil, nil)
+			} else {
+				return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, true, nil)
+			}
+		} else if (c == 34) {
+			return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, true, nil)
+		} else if (c == open) {
+			return xarBalancedWrapLoop(s, alWrap((i + 1)), last, alWrap((depth + 1)), open, close_2, nil, nil)
+		} else if (c == close_2) {
+			nd := alWrap((depth - 1))
+			if (nd <= 0) {
+				return nil
+			} else {
+				return xarBalancedWrapLoop(s, alWrap((i + 1)), last, nd, open, close_2, nil, nil)
+			}
+		} else {
+			return xarBalancedWrapLoop(s, alWrap((i + 1)), last, depth, open, close_2, nil, nil)
+		}
+	}
+}
+
+// True only when `s` is wrapped in one balanced `(open, close)` delimiter pair spanning `s[0]` to `s[n-1]`.
+func xarBalancedWrapP(s any, open int64, close_2 int64) bool {
+	n := alLen(s)
+	return ((n >= 2) &&
+		(alAt(s, 0) == open) &&
+		(alAt(s, alWrap((n - 1))) == close_2) &&
+		alTruthy(xarBalancedWrapLoop(s, 1, alWrap((n - 1)), 1, open, close_2, nil, nil)))
 }
 

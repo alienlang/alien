@@ -77,7 +77,7 @@ private func xalStT21ChkBad(_ cases: Any?, _ n: Int64) -> Any? {
         let r = xalStT21Extract(c[1], "T21Bad", nil, nil)
         if r[0] != nil {
             return (nil, "accepted fail-closed case " + c[0])
-        } else if !(xalStrContainsP(r[1], c[2]) != nil) {
+        } else if !((xalStrContainsP(r[1], c[2])) != nil) {
             return (nil, c[0] + ": wrong diagnostic (" + r[1] + ") expected (" + c[2] + ")")
         } else {
             return xalStT21ChkBad(cases.1, n + 1)
@@ -347,8 +347,8 @@ func xalStPrepT21(_ leanBin: Any?, _ tmpDir: Any?, _ usePre: Any?) -> Any? {
 /// A clean run: exit 0, no sorry / sorryAx, no warnings, standard axioms only.
 private func xalStT21CleanP(_ e: Any?) -> Bool {
     return (nth(0, e) == 0 &&
-        xalStNoSorryAxP(nth(1, e), nth(2, e)) != nil &&
-        xalStNoWarnP(nth(1, e), nth(2, e)) != nil &&
+        (xalStNoSorryAxP(nth(1, e), nth(2, e))) != nil &&
+        (xalStNoWarnP(nth(1, e), nth(2, e))) != nil &&
         xalStT21StdAxiomsP(nth(1, e) + "\n" + nth(2, e), 0))
 }
 

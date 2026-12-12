@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2146,6 +2146,60 @@ template <typename A = AlVal>
   }
 }
 
+/// Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only.
+[[nodiscard]] AlVal xae_mtp_some_form(auto f, auto is_if, auto sc, auto mlex, auto env) {
+  if (al_is_null(al_is_pair(al_tail(f)))) {
+    return xae_mtp_opaque(f, mlex, env);
+  } else {
+    const auto spec = al_nth(int64_t{1}, f);
+    const auto rest = al_tail(al_tail(f));
+    if (al_truthy(xae_mtp_hole_p(spec))) {
+      return al_cons(al_head(f), al_cons(xae_mtp_hole(spec, mlex, env), xae_mtp_list(rest, sc, mlex, env)));
+    } else if (al_is_pair(spec) &&
+      (al_is_sym(al_head(spec)) || al_truthy(xae_mtp_hole_p(al_head(spec)))) &&
+      al_truthy(xae_proper_list_p(spec)) &&
+      (xae_proper_list_len_loop(spec, int64_t{0}) == int64_t{2})) {
+      const auto br = xae_mtp_bnds_loop(al_list(spec), sc, true, sc, mlex, env, nullptr);
+      const auto nspec = al_head(al_head(br));
+      const auto bsc = al_tail(br);
+      if (al_truthy(is_if) && al_is_pair(rest)) {
+        return al_cons(al_head(f), al_cons(nspec, al_cons(xae_mtp_sub(al_head(rest), bsc, mlex, env), xae_mtp_list(al_tail(rest), sc, mlex, env))));
+      } else {
+        return al_cons(al_head(f), al_cons(nspec, xae_mtp_list(rest, bsc, mlex, env)));
+      }
+    } else if (al_is_pair(spec) && al_truthy(xae_mtp_bnds_ok(spec))) {
+      const auto br = xae_mtp_bnds_loop(spec, sc, true, sc, mlex, env, nullptr);
+      const auto bsc = al_tail(br);
+      if (al_truthy(is_if) && al_is_pair(rest)) {
+        return al_cons(al_head(f), al_cons(al_head(br), al_cons(xae_mtp_sub(al_head(rest), bsc, mlex, env), xae_mtp_list(al_tail(rest), sc, mlex, env))));
+      } else {
+        return al_cons(al_head(f), al_cons(al_head(br), xae_mtp_list(rest, bsc, mlex, env)));
+      }
+    } else {
+      return xae_mtp_opaque(f, mlex, env);
+    }
+  }
+}
+
+/// Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only.
+[[nodiscard]] AlVal xae_mtp_ifmatch_form(auto f, auto is_if, auto sc, auto mlex, auto env) {
+  if (al_is_null(al_is_pair(al_tail(f))) || al_is_null(al_is_pair(al_tail(al_tail(f))))) {
+    return xae_mtp_opaque(f, mlex, env);
+  } else {
+    const auto pat = al_nth(int64_t{1}, f);
+    const auto nscrut = xae_mtp_sub(al_nth(int64_t{2}, f), sc, mlex, env);
+    const auto rest = al_tail(al_tail(al_tail(f)));
+    const auto pr = al_if(al_truthy(xae_mtp_pat_has_hole(al_list(pat))), [&]() { return al_cons(xae_mtp_opaque(pat, mlex, env), xae_mtp_pat_syms(al_list(pat), sc)); }, [&]() { return xae_mod_pat_eval(pat, nullptr, env, sc); });
+    const auto npat = al_head(pr);
+    const auto psc = al_tail(pr);
+    if (al_truthy(is_if) && al_is_pair(rest)) {
+      return al_cons(al_head(f), al_cons(npat, al_cons(nscrut, al_cons(xae_mtp_sub(al_head(rest), psc, mlex, env), xae_mtp_list(al_tail(rest), sc, mlex, env)))));
+    } else {
+      return al_cons(al_head(f), al_cons(npat, al_cons(nscrut, xae_mtp_list(rest, psc, mlex, env))));
+    }
+  }
+}
+
 /// Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 [[nodiscard]] AlVal xae_mtp_expr(auto f, auto sc, auto mlex, auto env) {
   if (al_is_vec(f)) {
@@ -2183,6 +2237,10 @@ template <typename A = AlVal>
       return xae_mtp_lambda(f, sc, mlex, env);
     } else if (al_equal(hn, "bind") || al_equal(hn, "mv-let")) {
       return xae_mtp_bind_form(f, sc, mlex, env);
+    } else if (al_equal(hn, "if-some") || al_equal(hn, "when-some")) {
+      return xae_mtp_some_form(f, al_equal(hn, "if-some"), sc, mlex, env);
+    } else if (al_equal(hn, "if-match") || al_equal(hn, "when-match")) {
+      return xae_mtp_ifmatch_form(f, al_equal(hn, "if-match"), sc, mlex, env);
     } else if (al_equal(hn, "def") ||
       al_equal(hn, "defun") ||
       al_equal(hn, "def-") ||

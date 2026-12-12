@@ -118,7 +118,7 @@ fun xaeCliEvalFile(path: Any?, callFn: Any?, argsStr: Any?, rawFlag: Any?, contr
             println(listOf("Error: file not found:", path).joinToString(" "))
             return 1L
         }
-        nth(3L, st) != null -> {
+        (nth(3L, st)) != null -> {
             println(listOf("Error: cannot read file:", path).joinToString(" "))
             return 1L
         }

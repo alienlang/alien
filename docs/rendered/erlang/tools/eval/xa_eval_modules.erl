@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 212 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 214 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_pred_call_p/5, xae_mtp_or_type_p/4, xae_mtp_or_args_p/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_promote_fields/4, xae_mod_rw_data_vars/6, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_chk_mtop_members/2, xae_mod_decl_names/2, xae_mod_trait_members/2, xae_mod_impl_members/2, xae_mod_chk_names_own/2, xae_mod_ac_decl/2, xae_mod_decl_auth/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_chk_gen_collisions/2, xae_mod_gen_own_all/3, xae_mod_gen_own_rev/3, xae_mod_gen_head/1, xae_mod_gen_def_head_p/1, xae_mod_gen_decl_head_p/1, xae_mod_gen_units/2, xae_mod_gen_hdr_str/1, xae_mod_gen_scan/5, xae_mod_gen_note_all/7, xae_mod_gen_note/7, xae_mod_gen_scope/1, xae_mod_gen_decl_names/3, xae_mod_gen_sfields/3, xae_mod_gen_sure_type_p/3, xae_mod_gen_builtin_type_p/2, xae_mod_gen_decls/2, xae_mod_chk_decl_members/3, xae_mod_chk_variant_members/2, xae_mod_chk_no_slash_names/1, xae_mod_gen_sure_fields/1, xae_mod_gen_sym_in_p/2, xae_mod_gen_variant_names/2, xae_mod_gen_same_p/3, xae_mod_gen_mg_span/1, xae_mod_gen_digits_end/3, xae_mod_gen_canon/5, xae_mod_gen_pins/3, xae_mod_gen_pin_strs/2, xae_mod_gen_pin_walk/2, xae_mod_gen_pin_rec/3, xae_mod_gen_pin_vec/4, xae_mod_gen_pin_clauses/3, xae_mod_enforce_privs_loop/5, xae_mres_xam_mangled_p/1, xae_mres_split/1, xae_mres_member/1, xae_mres_field_sym/1, xae_mres_field_names/3, xae_mres_vfield_names/3, xae_mres_variant_names/2, xae_mres_form_names/3, xae_mres_put_all/2, xae_mres_index/2, xae_mres_cands/1, xae_mres_def_mod/2, xae_mres_ctx/2, xae_mres_out/3, xae_mres_sym/4, xae_mres_opq_p/1, xae_mres_spf_p/1, xae_mres_ctr_p/1, xae_mres_cap_p/1, xae_mres_len/1, xae_mres_revon/2, xae_mres_xr/3, xae_mres_xs/3, xae_mres_pop/3, xae_mres_pr/3, xae_mres_ps/3, xae_mres_rt/3, xae_mres_cb/4, xae_mres_def/3, xae_mres_lam/3, xae_mres_bn/8, xae_mres_let/4, xae_mres_aft_p/1, xae_mres_cl/4, xae_mres_clr/4, xae_mres_form/4, xae_mres_ex/5, xae_mres_qq/4, xae_mres_run/4, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
+-export([xae_mfl_consume_p/1, xae_mfl_derive_p/1, xae_mfl_lookup_p/1, xae_mfl_memq/2, xae_mfl_name_in_p/2, xae_mfl_names_in_p/2, xae_mfl_quote_form_p/1, xae_mfl_definer_quote_p/1, xae_mfl_sub/4, xae_mfl_list/4, xae_mfl_call_form_p/1, xae_mfl_any_quote_p/1, xae_mfl_lookup_args_in/5, xae_mfl_lookup_args/4, xae_mfl_list_args/3, xae_mfl_push_vec/4, xae_mfl_qq_loop/4, xae_mfl_clauses/4, xae_mfl_body_clauses/4, xae_mfl_let_bnds/3, xae_mfl_call/7, xae_mfl_expr/4, xae_mfl_body_loop/3, xae_mfl_def_body/1, xae_mfl_specs/2, xae_mfl_has_macro_p/1, xae_mfl_pass/3, xae_mfl_grow/2, xae_mfl_nodes/2, xae_mfl_fix/2, xae_mfl_module/1, xae_mtp_hole_p/1, xae_mtp_hole/3, xae_mtp_opaque/3, xae_mtp_sym/3, xae_mtp_bind/2, xae_mtp_rev_onto/2, xae_mtp_sub/4, xae_mtp_list_loop/5, xae_mtp_list/4, xae_mtp_params_ok/1, xae_mtp_rw_type_list/4, xae_mtp_rw_type/3, xae_mtp_hdr_tps_ok/1, xae_mtp_hdr_ok/1, xae_mtp_hdr_tpset/2, xae_mtp_rw_hdr_list/4, xae_mtp_rw_hdr/3, xae_mtp_rw_ret/4, xae_mtp_pred_call_p/5, xae_mtp_or_type_p/4, xae_mtp_or_args_p/4, xae_mtp_params_scope/2, xae_mtp_params_loop/5, xae_mtp_params/4, xae_mtp_lambda/4, xae_mtp_contracts_body/5, xae_mtp_def/4, xae_mtp_bnds_ok/1, xae_mtp_bnds_loop/7, xae_mtp_let/4, xae_mtp_bind_form/4, xae_mtp_cond_cls/5, xae_mtp_case_cls/5, xae_mtp_pat_has_hole/1, xae_mtp_pat_syms/2, xae_mtp_match_cls/6, xae_mtp_call_head/3, xae_mtp_some_form/5, xae_mtp_ifmatch_form/5, xae_mtp_expr/4, xae_mtp_def_names/2, xae_mod_tpl_root/3, xae_mod_rw_qq_vec/7, xae_mod_rw_qq/4, xae_mod_rw_csym/4, xae_mod_bnds_pair_list_p/1, xae_mod_all_proper_pairs_p/1, xae_mod_rw_expr/3, xae_mod_rw_exprs_loop/4, xae_mod_rw_exprs/3, xae_mod_all_types_map/1, xae_mod_collect_typs_unqual/4, xae_mod_lookup_type_arity/4, xae_mod_type_expr_list_p/5, xae_mod_type_expr_p/5, xae_mod_rw_ret_sig/3, xae_mod_rw_contracts_body/4, xae_mod_env_mt/1, xae_mfl_copyset/3, xae_mod_rw_def_form/2, xae_mod_rw_struct_fields/4, xae_rev_onto/2, xae_mod_promote_fields/4, xae_mod_rw_data_vars/6, xae_mod_rw_top_hdr/2, xae_mod_rw_def_copy/2, xae_mod_rw_trait_ctrs/4, xae_mod_rw_trait_msig/4, xae_mod_rw_trait_method/5, xae_mod_rw_super_spec/2, xae_mod_rw_super_list/3, xae_mod_rw_trait_methods/6, xae_mod_rw_trait_form/2, xae_mod_tp_set/2, xae_mod_rw_impl_method/4, xae_mod_rw_impl_methods/5, xae_mod_rw_impl_form/2, xae_mod_cs_tp_set/2, xae_mod_rw_impl_par_form/2, xae_mod_rw_impl_plain_form/2, xae_mod_rw_hdr_tnames/3, xae_mod_rw_hdr_tcon/2, xae_mod_rw_hdr_tcons/3, xae_mod_rw_def_hdr_cons/2, xae_mod_rw_top_list_u/5, xae_mod_ac_inc/2, xae_mod_ac_consume/2, xae_mod_build_authcounts/2, xae_mod_chk_mtop_inner_def/1, xae_mod_chk_mtop_members/2, xae_mod_decl_names/2, xae_mod_trait_members/2, xae_mod_impl_members/2, xae_mod_chk_names_own/2, xae_mod_ac_decl/2, xae_mod_decl_auth/5, xae_mod_add_privs_for/4, xae_mod_build_privmap_loop/3, xae_mod_chk_priv_stk/3, xae_mod_chk_gen_collisions/2, xae_mod_gen_own_all/3, xae_mod_gen_own_rev/3, xae_mod_gen_head/1, xae_mod_gen_def_head_p/1, xae_mod_gen_decl_head_p/1, xae_mod_gen_units/2, xae_mod_gen_hdr_str/1, xae_mod_gen_scan/5, xae_mod_gen_note_all/7, xae_mod_gen_note/7, xae_mod_gen_scope/1, xae_mod_gen_decl_names/3, xae_mod_gen_sfields/3, xae_mod_gen_sure_type_p/3, xae_mod_gen_builtin_type_p/2, xae_mod_gen_decls/2, xae_mod_chk_decl_members/3, xae_mod_chk_variant_members/2, xae_mod_chk_no_slash_names/1, xae_mod_gen_sure_fields/1, xae_mod_gen_sym_in_p/2, xae_mod_gen_variant_names/2, xae_mod_gen_same_p/3, xae_mod_gen_mg_span/1, xae_mod_gen_digits_end/3, xae_mod_gen_canon/5, xae_mod_gen_pins/3, xae_mod_gen_pin_strs/2, xae_mod_gen_pin_walk/2, xae_mod_gen_pin_rec/3, xae_mod_gen_pin_vec/4, xae_mod_gen_pin_clauses/3, xae_mod_enforce_privs_loop/5, xae_mres_xam_mangled_p/1, xae_mres_split/1, xae_mres_member/1, xae_mres_field_sym/1, xae_mres_field_names/3, xae_mres_vfield_names/3, xae_mres_variant_names/2, xae_mres_form_names/3, xae_mres_put_all/2, xae_mres_index/2, xae_mres_cands/1, xae_mres_def_mod/2, xae_mres_ctx/2, xae_mres_out/3, xae_mres_sym/4, xae_mres_opq_p/1, xae_mres_spf_p/1, xae_mres_ctr_p/1, xae_mres_cap_p/1, xae_mres_len/1, xae_mres_revon/2, xae_mres_xr/3, xae_mres_xs/3, xae_mres_pop/3, xae_mres_pr/3, xae_mres_ps/3, xae_mres_rt/3, xae_mres_cb/4, xae_mres_def/3, xae_mres_lam/3, xae_mres_bn/8, xae_mres_let/4, xae_mres_aft_p/1, xae_mres_cl/4, xae_mres_clr/4, xae_mres_form/4, xae_mres_ex/5, xae_mres_qq/4, xae_mres_run/4, xae_mod_imp_only_set/2, xae_mod_imp_unqual_opts/3, xae_mod_imp_add_types/6, xae_mod_imp_types_step/3, xae_mod_top_decl_defs/4, xae_expand_modules_with_privs_u/1, xae_prescan_collect_loop/5, xae_prescan_validate_aliases/2, xae_prescan_type_decls_soft/2, xae_prescan_type_decls_loop/2]).
 
 %% ---- flow analysis: which quasiquote nodes / quoted symbols of a module's macros (and of the helper functions
 %% whose result reaches a macro result) can become part of an expansion ----
@@ -1497,6 +1497,59 @@ xae_mtp_call_head(S, Sc, Env) ->
         false -> R
     end.
 
+%% Scope-aware template rewriter for (if-some/when-some bnds body...), scoping binders over then/body only.
+xae_mtp_some_form(F, IsIf, Sc, Mlex, Env) ->
+    case al_null(al_pairp(al_cdr(F))) of
+        true -> xae_mtp_opaque(F, Mlex, Env);
+        false ->
+            Spec = al_nth(1, F),
+            Rest = al_cdr(al_cdr(F)),
+            case al_truthy(xae_mtp_hole_p(Spec)) of
+                true -> [al_car(F) | al_cons(xae_mtp_hole(Spec, Mlex, Env), xae_mtp_list(Rest, Sc, Mlex, Env))];
+                false -> case ((is_list(Spec) andalso Spec =/= []) andalso
+                    (is_atom(al_car(Spec)) orelse al_truthy(xae_mtp_hole_p(al_car(Spec)))) andalso
+                    al_truthy(xae_proper_list_p(Spec)) andalso
+                    (xae_proper_list_len_loop(Spec, 0) =:= 2)) of
+                    true -> Br = xae_mtp_bnds_loop([Spec], Sc, true, Sc, Mlex, Env, nil),
+                    Nspec = al_car(al_car(Br)),
+                    Bsc = al_cdr(Br),
+                    case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                        true -> [al_car(F) | [Nspec | al_cons(xae_mtp_sub(al_car(Rest), Bsc, Mlex, Env), xae_mtp_list(al_cdr(Rest), Sc, Mlex, Env))]];
+                        false -> [al_car(F) | al_cons(Nspec, xae_mtp_list(Rest, Bsc, Mlex, Env))]
+                    end;
+                    false -> case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xae_mtp_bnds_ok(Spec))) of
+                        true -> Br_1 = xae_mtp_bnds_loop(Spec, Sc, true, Sc, Mlex, Env, nil),
+                        Bsc_1 = al_cdr(Br_1),
+                        case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                            true -> [al_car(F) | [al_car(Br_1) | al_cons(xae_mtp_sub(al_car(Rest), Bsc_1, Mlex, Env), xae_mtp_list(al_cdr(Rest), Sc, Mlex, Env))]];
+                            false -> [al_car(F) | al_cons(al_car(Br_1), xae_mtp_list(Rest, Bsc_1, Mlex, Env))]
+                        end;
+                        false -> xae_mtp_opaque(F, Mlex, Env)
+                    end
+                end
+            end
+    end.
+
+%% Scope-aware template rewriter for (if-match/when-match pat scrut body...), scoping pattern binders over then/body only.
+xae_mtp_ifmatch_form(F, IsIf, Sc, Mlex, Env) ->
+    case (al_null(al_pairp(al_cdr(F))) orelse al_null(al_pairp(al_cdr(al_cdr(F))))) of
+        true -> xae_mtp_opaque(F, Mlex, Env);
+        false ->
+            Pat = al_nth(1, F),
+            Nscrut = xae_mtp_sub(al_nth(2, F), Sc, Mlex, Env),
+            Rest = al_cdr(al_cdr(al_cdr(F))),
+            Pr = case al_truthy(xae_mtp_pat_has_hole([Pat])) of
+                true -> al_cons(xae_mtp_opaque(Pat, Mlex, Env), xae_mtp_pat_syms([Pat], Sc));
+                false -> xae_mod_pat_eval(Pat, nil, Env, Sc)
+            end,
+            Npat = al_car(Pr),
+            Psc = al_cdr(Pr),
+            case (al_truthy(IsIf) andalso (is_list(Rest) andalso Rest =/= [])) of
+                true -> [al_car(F) | [Npat | [Nscrut | al_cons(xae_mtp_sub(al_car(Rest), Psc, Mlex, Env), xae_mtp_list(al_cdr(Rest), Sc, Mlex, Env))]]];
+                false -> [al_car(F) | [Npat | al_cons(Nscrut, xae_mtp_list(Rest, Psc, Mlex, Env))]]
+            end
+    end.
+
 %% Main scope-aware quasiquote template rewriter qualifying free module symbols without capturing template binders.
 xae_mtp_expr(F, Sc, Mlex, Env) ->
     case (is_tuple(F) andalso element(1, F) =:= al_vec) of
@@ -1532,39 +1585,45 @@ xae_mtp_expr(F, Sc, Mlex, Env) ->
                                     true -> xae_mtp_lambda(F, Sc, Mlex, Env);
                                     false -> case ((Hn =:= "bind") orelse (Hn =:= "mv-let")) of
                                         true -> xae_mtp_bind_form(F, Sc, Mlex, Env);
-                                        false -> case ((Hn =:= "def") orelse
-                                            (Hn =:= "defun") orelse
-                                            (Hn =:= "def-") orelse
-                                            (Hn =:= "defun-local") orelse
-                                            (Hn =:= "defmacro")) of
-                                            true -> xae_mtp_def(F, Sc, Mlex, Env);
-                                            false -> case (Hn =:= "cond") of
-                                                true -> al_cons(al_car(F), xae_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, nil));
-                                                false -> case (Hn =:= "case") of
-                                                    true -> case al_pairp(al_cdr(F)) of
-                                                        true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, nil))];
-                                                        false -> F
-                                                    end;
-                                                    false -> case (Hn =:= "match") of
-                                                        true -> case al_pairp(al_cdr(F)) of
-                                                            true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, nil))];
-                                                            false -> F
-                                                        end;
-                                                        false -> case (Hn =:= "recv-match") of
-                                                            true -> al_cons(al_car(F), xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil));
-                                                            false -> case ((Hn =:= "if") orelse
-                                                                (Hn =:= "and") orelse
-                                                                (Hn =:= "or") orelse
-                                                                (Hn =:= "progn") orelse
-                                                                (Hn =:= "__xa_while") orelse
-                                                                (Hn =:= "catch-return") orelse
-                                                                (Hn =:= "return-val") orelse
-                                                                (Hn =:= "values") orelse
-                                                                (Hn =:= "with-arena") orelse
-                                                                (Hn =:= "future") orelse
-                                                                (Hn =:= "->>")) of
-                                                                true -> al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env));
-                                                                false -> al_cons(xae_mtp_call_head(al_car(F), Sc, Env), xae_mtp_list(al_cdr(F), Sc, Mlex, Env))
+                                        false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                            true -> xae_mtp_some_form(F, (Hn =:= "if-some"), Sc, Mlex, Env);
+                                            false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                true -> xae_mtp_ifmatch_form(F, (Hn =:= "if-match"), Sc, Mlex, Env);
+                                                false -> case ((Hn =:= "def") orelse
+                                                    (Hn =:= "defun") orelse
+                                                    (Hn =:= "def-") orelse
+                                                    (Hn =:= "defun-local") orelse
+                                                    (Hn =:= "defmacro")) of
+                                                    true -> xae_mtp_def(F, Sc, Mlex, Env);
+                                                    false -> case (Hn =:= "cond") of
+                                                        true -> al_cons(al_car(F), xae_mtp_cond_cls(al_cdr(F), Sc, Mlex, Env, nil));
+                                                        false -> case (Hn =:= "case") of
+                                                            true -> case al_pairp(al_cdr(F)) of
+                                                                true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_case_cls(al_cdr(al_cdr(F)), Sc, Mlex, Env, nil))];
+                                                                false -> F
+                                                            end;
+                                                            false -> case (Hn =:= "match") of
+                                                                true -> case al_pairp(al_cdr(F)) of
+                                                                    true -> [al_car(F) | al_cons(xae_mtp_sub(al_nth(1, F), Sc, Mlex, Env), xae_mtp_match_cls(al_cdr(al_cdr(F)), nil, Sc, Mlex, Env, nil))];
+                                                                    false -> F
+                                                                end;
+                                                                false -> case (Hn =:= "recv-match") of
+                                                                    true -> al_cons(al_car(F), xae_mtp_match_cls(al_cdr(F), true, Sc, Mlex, Env, nil));
+                                                                    false -> case ((Hn =:= "if") orelse
+                                                                        (Hn =:= "and") orelse
+                                                                        (Hn =:= "or") orelse
+                                                                        (Hn =:= "progn") orelse
+                                                                        (Hn =:= "__xa_while") orelse
+                                                                        (Hn =:= "catch-return") orelse
+                                                                        (Hn =:= "return-val") orelse
+                                                                        (Hn =:= "values") orelse
+                                                                        (Hn =:= "with-arena") orelse
+                                                                        (Hn =:= "future") orelse
+                                                                        (Hn =:= "->>")) of
+                                                                        true -> al_cons(al_car(F), xae_mtp_list(al_cdr(F), Sc, Mlex, Env));
+                                                                        false -> al_cons(xae_mtp_call_head(al_car(F), Sc, Env), xae_mtp_list(al_cdr(F), Sc, Mlex, Env))
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end

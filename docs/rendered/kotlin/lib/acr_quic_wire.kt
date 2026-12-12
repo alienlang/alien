@@ -1099,14 +1099,14 @@ object AcrQuicWire {
         val migBad = (m.containsKey(12L) && !(m[12L].size == 0L))
         val srtBad = (m.containsKey(2L) && !(m[2L].size == 16L))
         val paBad = (m.containsKey(13L) &&
-            run {
+            (run {
                 val pa = m[13L]
                 (pa.size < 41L ||
                     run {
                         val cl = byte(pa, 24L)
                         (cl > 20L || !(pa.size == (41L + cl)))
                     })
-            } != null)
+            }) != null)
         val cidOk = (m.containsKey(15L) && m[15L] == dcid)
         val odcidOk = (!client || (m.containsKey(0L) && m[0L] == odcid))
         val roleOk = if (client) !m.containsKey(16L) else !(m.containsKey(0L) || m.containsKey(2L) || m.containsKey(13L) || m.containsKey(16L))
@@ -1129,7 +1129,7 @@ object AcrQuicWire {
         if (bad != null || !(cidOk != null) || !(odcidOk != null) || !(roleOk != null)) {
             return null
         } else {
-            return (fl.copy(peerMaxData = md)).copy(peerSdBl = bl).copy(peerSdBr = br).copy(peerSdUni = uni).copy(peerMaxBidi = mb).copy(peerMaxUni = mu).copy(peerAcl = acl).copy(peerNoMig = m.containsKey(12L)).copy(peerMaxUdp = imin(1452L, udp))
+            return ((((((((fl.copy(peerMaxData = md)).copy(peerSdBl = bl)).copy(peerSdBr = br)).copy(peerSdUni = uni)).copy(peerMaxBidi = mb)).copy(peerMaxUni = mu)).copy(peerAcl = acl)).copy(peerNoMig = m.containsKey(12L))).copy(peerMaxUdp = imin(1452L, udp))
         }
     }
 
@@ -1618,10 +1618,10 @@ object AcrQuicWire {
     fun rttUpdate(cc: QCong, sample: Long): QCong {
         val s = imax(sample, 1000L)
         if (cc.latest == 0L) {
-            return (cc.copy(srtt = s)).copy(rttvar = s / 2L).copy(latest = s)
+            return ((cc.copy(srtt = s)).copy(rttvar = s / 2L)).copy(latest = s)
         } else {
             val `var` = ((3L * cc.rttvar) / 4L) + (imax(cc.srtt - s, s - cc.srtt) / 4L)
-            return (cc.copy(srtt = ((7L * cc.srtt) / 8L) + (s / 8L))).copy(rttvar = `var`).copy(latest = s)
+            return ((cc.copy(srtt = ((7L * cc.srtt) / 8L) + (s / 8L))).copy(rttvar = `var`)).copy(latest = s)
         }
     }
 
@@ -1647,7 +1647,7 @@ object AcrQuicWire {
             return cc
         } else {
             val half = imax(2400L, cc.cwnd / 2L)
-            return (cc.copy(recovery = now)).copy(ssthresh = half).copy(cwnd = half)
+            return ((cc.copy(recovery = now)).copy(ssthresh = half)).copy(cwnd = half)
         }
     }
 
@@ -2204,7 +2204,7 @@ object AcrQuicWire {
                     val ch = st.rxChunks
                     val dlen = d.length
                     if (off == rxo &&
-                        run {
+                        (run {
                             when (ch) {
                                 is ChunkTree.Cktip -> {
                                     true
@@ -2213,7 +2213,7 @@ object AcrQuicWire {
                                     null
                                 }
                             }
-                        } != null) {
+                        }) != null) {
                         val st2 = QStream(sid, st.txHead, st.txPos, st.txQ, st.txRq, st.txUnsent, st.txOff, st.txFin, st.txFinSent, st.txMax, st.txReset, ch, end, if (dlen > 0L) Pair(d, st.rxReady) else st.rxReady, st.rxReadyLen + dlen, if (fin) end else rxfin, imax(high, end), st.rxMax, st.rxRead, st.rxReset, st.finDelivered)
                         return StreamRxRes(-1L, "", st2, if (delta == 0L) fl else fl.copy(rxData = fl.rxData + delta))
                     } else {
@@ -2264,7 +2264,7 @@ object AcrQuicWire {
                 return StreamResetRes(3L, "reset final size exceeds connection flow control", st, fl, 0L)
             }
             else -> {
-                val st2 = (st.copy(rxReset = code)).copy(rxFin = final).copy(rxReady = null).copy(rxReadyLen = 0L).copy(rxChunks = ChunkTree.Cktip)
+                val st2 = ((((st.copy(rxReset = code)).copy(rxFin = final)).copy(rxReady = null)).copy(rxReadyLen = 0L)).copy(rxChunks = ChunkTree.Cktip)
                 return StreamResetRes(-1L, "", st2, fl.copy(rxData = fl.rxData + delta), imax(0L, final - st.rxRead))
             }
         }

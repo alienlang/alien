@@ -21,7 +21,7 @@ fun xarT21aFieldName(f: Any?): String {
 
 // Unwrap a refinement `(Base x pred ...)` and detect `!`-prefixed affine bases, returning `(values base-clean is-affine)`.
 fun xarT21aUnwrapBase(base: Any?, stbl: Any?, modCtx: Any?): Any? {
-    val b1 = if (xarT12RefineP(base, stbl, modCtx) != null) xarT12RefineBase(base) else base
+    val b1 = if ((xarT12RefineP(base, stbl, modCtx)) != null) xarT12RefineBase(base) else base
     val isAff = run {
         when {
             (symbolp(b1) && b1 != null) -> {
@@ -498,7 +498,7 @@ private fun xarT21aPjtrPred(v: String, baseClean: Any?, tpset: Any?, stbl: Any?,
                 }
             }
         }
-        xarStrEq2(lang, "js", "ts") != null -> {
+        (xarStrEq2(lang, "js", "ts")) != null -> {
             when {
                 bk == "int" -> {
                     return "(typeof " + v + " === \"bigint\")"

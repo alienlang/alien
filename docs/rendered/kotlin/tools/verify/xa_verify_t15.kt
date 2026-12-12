@@ -79,7 +79,7 @@ private fun xanT15FindSym(stk: Any?, needle: String): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            xanStrContainsP(stringDowncase(stk.first.toString()), needle) != null) -> {
+            (xanStrContainsP(stringDowncase(stk.first.toString()), needle)) != null) -> {
             return stk.first
         }
         else -> {
@@ -221,7 +221,7 @@ private fun xanT15NestedRecP(ty: Any?, rc: Any?, top: Boolean, depth: Long): Boo
         }
         (symbolp(ty) && ty != null) -> {
             val s = stringDowncase(ty.toString())
-            return ((!top && rc[0].containsKey(s)) || (!top && stringEqAt(s, 0L, xanT15RecPfx()) != null))
+            return ((!top && rc[0].containsKey(s)) || (!top && (stringEqAt(s, 0L, xanT15RecPfx())) != null))
         }
         (pairp(ty) && ty.first == "quote") -> {
             return null
@@ -920,22 +920,22 @@ private fun xanT15RwForm(e: Any?, wenv: Any?, want: Any?): Any? {
         wenv[0].containsKey(hd) -> {
             return xanT15RwGeneric(e, wenv)
         }
-        member(hd, listOf("let", "let*", "par-let")) != null -> {
+        (member(hd, listOf("let", "let*", "par-let"))) != null -> {
             return xanT15RwLet(e, wenv, want)
         }
-        member(hd, listOf("bind", "mv-let", "match", "case")) != null -> {
+        (member(hd, listOf("bind", "mv-let", "match", "case"))) != null -> {
             return xanT15RwScoped(e, wenv, want)
         }
         hd == "lambda" -> {
             return xanT15RwLambda(e, wenv)
         }
-        member(hd, listOf("if", "progn", "when", "unless")) != null -> {
+        (member(hd, listOf("if", "progn", "when", "unless"))) != null -> {
             return xanT15RwCtl(e, wenv, want)
         }
         hd == "cond" -> {
             return xanT15RwCond(e, wenv, want)
         }
-        member(hd, listOf("funcall", "apply")) != null -> {
+        (member(hd, listOf("funcall", "apply"))) != null -> {
             val r = xanT15RwGeneric(e, wenv)
             if (r[0] == null) {
                 return r
@@ -989,7 +989,7 @@ private fun xanT15RwScoped(e: Any?, wenv: Any?, want: Any?): Any? {
         !(pairp(e.second) && pairp(cddr(e))) -> {
             return xanT15RwGeneric(e, wenv)
         }
-        member(e.first, listOf("bind", "mv-let")) != null -> {
+        (member(e.first, listOf("bind", "mv-let"))) != null -> {
             val pr = xanT15RwExpr(nth(2L, e), wenv, null)
             when {
                 pr[0] == null -> {
@@ -1095,7 +1095,7 @@ private fun xanT15RwCtl(e: Any?, wenv: Any?, want: Any?): Any? {
             val head = if (e.first == "progn") listOf("progn") else listOf(e.first, c[1])
             val rest = if (e.first == "progn") e.second else cddr(e)
             val r = xanT15RwTails(rest, wenv, want, e.first == "if", null, null)
-            val implicitNil = (member(e.first, listOf("when", "unless")) != null || (e.first == "if" && n == 3L))
+            val implicitNil = ((member(e.first, listOf("when", "unless"))) != null || (e.first == "if" && n == 3L))
             if (r[0] == null) {
                 return r
             } else {
@@ -1323,7 +1323,7 @@ private fun xanT15RwLambda(e: Any?, wenv: Any?): Any? {
     if (!(pairp(e.second) && xanProperListP(cadr(e)) != null)) {
         return xanT15RwGeneric(e, wenv)
     } else {
-        val hasRet = (pairp(cddr(e)) && xanArrowSymP(nth(2L, e)) != null && pairp(cddr(e).second))
+        val hasRet = (pairp(cddr(e)) && (xanArrowSymP(nth(2L, e))) != null && pairp(cddr(e).second))
         val want = if (hasRet != null) xanT15TyRec(nth(3L, e), wenv[1]) else null
         val head = if (hasRet != null) listOf("lambda", cadr(e), nth(2L, e), nth(3L, e)) else listOf("lambda", cadr(e))
         val body = if (hasRet != null) cddr(e).second.second else cddr(e)
@@ -1526,13 +1526,13 @@ private fun xanT15RwRecop(e: Any?, wenv: Any?): Any? {
 private fun xanT15RecopOn(op: Any?, rx: Any?, ri: Any?, rest: Any?, wenv: Any?): Any? {
     val s = stringDowncase(op.toString())
     when {
-        member(op, listOf("map-merge")) != null -> {
+        (member(op, listOf("map-merge"))) != null -> {
             return xanT15OpMerge(rx, ri, rest, wenv)
         }
-        member(op, listOf("len", "map-len")) != null -> {
+        (member(op, listOf("len", "map-len"))) != null -> {
             return xanT15OpLen(rx, ri, rest)
         }
-        member(op, listOf("map-keys", "map-vals")) != null -> {
+        (member(op, listOf("map-keys", "map-vals"))) != null -> {
             return xanT15Bad("Unmodelled record operation: " + s + " of a record")
         }
         !(pairp(rest) && xanT15LitKey(rest.first) != null) -> {
@@ -1542,19 +1542,19 @@ private fun xanT15RecopOn(op: Any?, rx: Any?, ri: Any?, rest: Any?, wenv: Any?):
             val k = xanT15LitKey(rest.first)
             val f = xanT15FieldOf(ri, k)
             when {
-                (f == null && !(ri[1] != null) && !(member(op, listOf("put", "map-put")) != null)) -> {
+                (f == null && !(ri[1] != null) && !((member(op, listOf("put", "map-put"))) != null)) -> {
                     return xanT15Bad("Unmodelled record operation: undeclared key " + k + " of an open record in " + s)
                 }
-                member(op, listOf("get", "map-get")) != null -> {
+                (member(op, listOf("get", "map-get"))) != null -> {
                     return xanT15OpGet(rx, ri, f, k, rest.second)
                 }
-                member(op, listOf("get-or", "map-get-or")) != null -> {
+                (member(op, listOf("get-or", "map-get-or"))) != null -> {
                     return xanT15OpGetOr(rx, ri, f, k, rest.second, wenv)
                 }
-                member(op, listOf("has", "map-has")) != null -> {
+                (member(op, listOf("has", "map-has"))) != null -> {
                     return xanT15OpHas(rx, ri, f, rest.second)
                 }
-                member(op, listOf("put", "map-put")) != null -> {
+                (member(op, listOf("put", "map-put"))) != null -> {
                     return xanT15OpPut(rx, ri, f, k, rest.second, wenv)
                 }
                 else -> {
@@ -1581,7 +1581,7 @@ private fun xanT15NoKey(ri: Any?, k: String): Any? {
 
 // Struct name of a canonicalized field type that is itself a record, else nil.
 private fun xanT15SnameOf(ty: Any?): Any? {
-    if (symbolp(ty) && ty != null && stringEqAt(ty.toString(), 0L, xanT15RecPfx()) != null) {
+    if (symbolp(ty) && ty != null && (stringEqAt(ty.toString(), 0L, xanT15RecPfx())) != null) {
         return ty.toString()
     } else {
         return null
@@ -2075,7 +2075,7 @@ private fun xanT15RwContracts(xs: Any?, wenv: Any?, rk: Any?, acc: Any?): Any? {
 // Rewrite one def: bind its parameters, rewrite contracts and body, add the refinement contracts of record
 // parameters and of a record return, and keep every record value inside record-typed positions.
 fun xanT15RecDef(f: Any?, rc: Any?, sigs: Any?): Any? {
-    if (!(xanProperListP(f) != null && xanProperListLen(f) >= 4L && xanProperListP(nth(2L, f)) != null)) {
+    if (!(xanProperListP(f) != null && xanProperListLen(f) >= 4L && (xanProperListP(nth(2L, f))) != null)) {
         return xanT15Ok(f, null)
     } else {
         val ps = nth(2L, f)
@@ -2197,7 +2197,7 @@ private fun xanT15CollectSigs(forms: Any?, sigs: Any?): Any? {
                 (pairp(f) &&
                     xanDefHeadP(f.first) != null &&
                     xanProperListLen(f) >= 4L &&
-                    xanProperListP(nth(2L, f)) != null) -> {
+                    (xanProperListP(nth(2L, f))) != null) -> {
                     val hdr = cadr(f)
                     val nm = if (pairp(hdr)) hdr.first else hdr
                     val sp = xanT15SplitTail(cddr(f).second)
@@ -2208,7 +2208,7 @@ private fun xanT15CollectSigs(forms: Any?, sigs: Any?): Any? {
                     )
                 }
                 (pairp(f) &&
-                    member(f.first, listOf("struct", "defstruct")) != null &&
+                    (member(f.first, listOf("struct", "defstruct"))) != null &&
                     pairp(f.second) &&
                     symbolp(cadr(f))) -> {
                     return xanT15CollectSigs(forms.second, xanT15StructSigs(cadr(f), cddr(f), sigs))
@@ -2255,12 +2255,12 @@ private fun xanT15RecForms(forms: Any?, rc: Any?, sigs: Any?, acc: Any?): Any? {
                     return xanT15RecForms(forms.second, rc, sigs, Pair(r[1], acc))
                 }
             }
-            (pairp(f) && member(f.first, listOf("impl", "trait")) != null && pairp(f.second)) -> {
+            (pairp(f) && (member(f.first, listOf("impl", "trait"))) != null && pairp(f.second)) -> {
                 val skip = run {
                     if (f.first == "impl" &&
                         pairp(cddr(f)) &&
                         pairp(nth(2L, f)) &&
-                        !(xanDefHeadP((nth(2L, f)).first) != null) &&
+                        !((xanDefHeadP((nth(2L, f)).first)) != null) &&
                         !(xanT15KwP((nth(2L, f)).first))) {
                         3L
                     } else {
@@ -2305,7 +2305,8 @@ private fun xanT15StructRefRec(forms: Any?, rc: Any?): Any? {
         forms == null -> {
             return null
         }
-        (pairp(forms.first) && member(forms.first.first, listOf("struct", "defstruct", "data")) != null) -> {
+        (pairp(forms.first) &&
+            (member(forms.first.first, listOf("struct", "defstruct", "data"))) != null) -> {
             val bad = xanT15RefRecIn(cddr(forms.first), rc)
             if (bad == null) {
                 return xanT15StructRefRec(forms.second, rc)
@@ -2470,7 +2471,7 @@ private fun xanT15SpaceDecls(forms: Any?): Any? {
             val f = forms.first
             val hit = run {
                 when {
-                    member(f.first, listOf("struct", "defstruct", "data", "type", "newtype")) != null -> {
+                    (member(f.first, listOf("struct", "defstruct", "data", "type", "newtype"))) != null -> {
                         xanT15SpaceIn(listOf(cadr(f)))
                     }
                     f.first == "trait" -> {
@@ -2651,7 +2652,7 @@ fun xanT15PimplP(f: Any?): Boolean {
         f.first == "impl" &&
         xanProperListP(f) != null &&
         xanProperListLen(f) >= 3L &&
-        run {
+        (run {
             val y = nth(2L, f)
             (pairp(y) &&
                 xanProperListP(y) != null &&
@@ -2659,7 +2660,7 @@ fun xanT15PimplP(f: Any?): Boolean {
                 y.first != null &&
                 !(xanDefHeadP(y.first) != null) &&
                 !xanT15KwP(y.first))
-        } != null)
+        }) != null)
 }
 
 // Validate a distinct, non-keyword, non-space type-variable list.
@@ -2909,7 +2910,7 @@ private fun xanT15AllIn(xs: Any?, ys: Any?): Boolean {
         xs == null -> {
             return true
         }
-        member(xs.first, ys) != null -> {
+        (member(xs.first, ys)) != null -> {
             return xanT15AllIn(xs.second, ys)
         }
         else -> {
@@ -2999,7 +3000,7 @@ fun xanT15Match(pty: Any?, aty: Any?, vars: Any?, bm: Any?, assocs: Any?): Any? 
         xanT15WildP(aty) -> {
             return Pair(true, bm)
         }
-        (symbolp(pty) && pty != null && member(pty.toString(), vars) != null) -> {
+        (symbolp(pty) && pty != null && (member(pty.toString(), vars)) != null) -> {
             when {
                 !bm.containsKey(pty.toString()) -> {
                     return Pair(true, (bm + (pty.toString() to aty)))
@@ -3321,7 +3322,7 @@ private fun xanT15PatVars(ps: Any?, vars: Any?, acc: Any?): Any? {
         !pairp(ps) -> {
             return acc
         }
-        (symbolp(ps.first) && ps.first != null && member(ps.first.toString(), vars) != null) -> {
+        (symbolp(ps.first) && ps.first != null && (member(ps.first.toString(), vars)) != null) -> {
             return xanT15PatVars(ps.second, vars, Pair(ps.first.toString(), acc))
         }
         pairp(ps.first) -> {
@@ -3354,7 +3355,7 @@ private fun xanT15AnchoredP(ps: Any?, vars: Any?): Boolean {
         !pairp(ps) -> {
             return null
         }
-        (symbolp(ps.first) && member(ps.first.toString(), vars) != null) -> {
+        (symbolp(ps.first) && (member(ps.first.toString(), vars)) != null) -> {
             return xanT15AnchoredP(ps.second, vars)
         }
         else -> {
@@ -3569,13 +3570,13 @@ private fun xanT15MaBody(e: Any?, fn: Any?): Any? {
         e.first == "quote" -> {
             return e
         }
-        (member(e.first, listOf("let", "let*")) != null &&
+        ((member(e.first, listOf("let", "let*"))) != null &&
             pairp(e.second) &&
             xanProperListP(cadr(e)) != null) -> {
             return Pair(e.first, Pair(xanT15MaBinders(cadr(e), fn), xanT15MaBodyList(cddr(e), fn)))
         }
         (e.first == "lambda" && pairp(e.second) && xanProperListP(cadr(e)) != null) -> {
-            return Pair("lambda", Pair(xanT15MaParams(cadr(e), fn), if (pairp(cddr(e)) && xanArrowSymP(nth(2L, e)) != null && pairp(cddr(e).second)) Pair(nth(2L, e), Pair(fn(nth(3L, e)), xanT15MaBodyList(cddr(e).second.second, fn))) else xanT15MaBodyList(cddr(e), fn)))
+            return Pair("lambda", Pair(xanT15MaParams(cadr(e), fn), if (pairp(cddr(e)) && (xanArrowSymP(nth(2L, e))) != null && pairp(cddr(e).second)) Pair(nth(2L, e), Pair(fn(nth(3L, e)), xanT15MaBodyList(cddr(e).second.second, fn))) else xanT15MaBodyList(cddr(e), fn)))
         }
         else -> {
             return Pair(e.first, xanT15MaBodyList(e.second, fn))
@@ -3601,10 +3602,10 @@ private fun xanT15MaBinders(bs: Any?, fn: Any?): Any? {
 // Two impl target positions unify (a bare impl variable unifies with anything).
 private fun xanT15UnifyPos(p: Any?, q: Any?, vp: Any?, vq: Any?): Boolean {
     when {
-        (symbolp(p) && p != null && member(p.toString(), vp) != null) -> {
+        (symbolp(p) && p != null && (member(p.toString(), vp)) != null) -> {
             return true
         }
-        (symbolp(q) && q != null && member(q.toString(), vq) != null) -> {
+        (symbolp(q) && q != null && (member(q.toString(), vq)) != null) -> {
             return true
         }
         (pairp(p) && pairp(q) && p.first == q.first && xanProperListLen(p) == xanProperListLen(q)) -> {
@@ -3857,10 +3858,10 @@ private fun xanT15Shorthand(trs: Any?, v: Any?, cs: Any?): Any? {
 private fun xanT15GenP(hdr: Any?, gt: Any?): Boolean {
     return (pairp(hdr) &&
         xanProperListP(hdr) != null &&
-        run {
+        (run {
             val sw = xanT15SplitWhere(hdr.second, null)
             (!(sw.second == "none") || xanT15CsT15P((xanT15PreVars(sw.first, null, null)).second, gt))
-        } != null)
+        }) != null)
 }
 
 // True when some constraint names a Wave-T15 trait.
@@ -3892,7 +3893,7 @@ private fun xanT15LegacyOnlyP(cs: Any?, vars: Any?, gt: Any?): Boolean {
             !(cs.first.first == "=") &&
             !gt[0].containsKey(stringDowncase(cs.first.first.toString())) &&
             symbolp(cadr(cs.first)) &&
-            member(cadr(cs.first).toString(), vars) != null) -> {
+            (member(cadr(cs.first).toString(), vars)) != null) -> {
             return xanT15LegacyOnlyP(cs.second, vars, gt)
         }
         else -> {
@@ -4122,7 +4123,7 @@ private fun xanT15ExtLegacy(v: String, s: Any?, keys: Any?, acc: Any?): Any? {
         keys == null -> {
             return acc
         }
-        stringEqAt(keys.first, 0L, "ctor:") != null -> {
+        (stringEqAt(keys.first, 0L, "ctor:")) != null -> {
             return xanT15ExtLegacy(v, s, keys.second, acc)
         }
         else -> {
@@ -4162,8 +4163,8 @@ private fun xanT15VarsIn(stk: Any?, vars: Any?, acc: Any?): Any? {
         }
         (symbolp(stk.first) &&
             stk.first != null &&
-            member(stk.first.toString(), vars) != null &&
-            !(member(stk.first.toString(), acc) != null)) -> {
+            (member(stk.first.toString(), vars)) != null &&
+            !((member(stk.first.toString(), acc)) != null)) -> {
             return xanT15VarsIn(stk.second, vars, Pair(stk.first.toString(), acc))
         }
         else -> {
@@ -4609,16 +4610,16 @@ fun xanT15Tw(e: Any?, env: Any?, want: Any?, gt: Any?): Any? {
         env.containsKey(e.first) -> {
             return xanT15TwPlain(e, env, gt)
         }
-        member(e.first, listOf("let", "let*", "par-let")) != null -> {
+        (member(e.first, listOf("let", "let*", "par-let"))) != null -> {
             return xanT15TwLet(e, env, want, gt)
         }
-        member(e.first, listOf("bind", "mv-let", "match", "case")) != null -> {
+        (member(e.first, listOf("bind", "mv-let", "match", "case"))) != null -> {
             return xanT15TwScoped(e, env, gt)
         }
         e.first == "lambda" -> {
             return xanT15TwLambda(e, env, gt)
         }
-        member(e.first, listOf("if", "progn", "when", "unless")) != null -> {
+        (member(e.first, listOf("if", "progn", "when", "unless"))) != null -> {
             return xanT15TwCtl(e, env, want, gt)
         }
         e.first == "cond" -> {
@@ -4999,7 +5000,7 @@ private fun xanT15TwLambda(e: Any?, env: Any?, gt: Any?): Any? {
     if (!(pairp(e.second) && xanProperListP(cadr(e)) != null)) {
         return xanT15TwPlain(e, env, gt)
     } else {
-        val hasRet = (pairp(cddr(e)) && xanArrowSymP(nth(2L, e)) != null && pairp(cddr(e).second))
+        val hasRet = (pairp(cddr(e)) && (xanArrowSymP(nth(2L, e))) != null && pairp(cddr(e).second))
         val head = if (hasRet != null) listOf("lambda", cadr(e), nth(2L, e), nth(3L, e)) else listOf("lambda", cadr(e))
         val body = if (hasRet != null) cddr(e).second.second else cddr(e)
         val r = xanT15TwTails(
@@ -5020,7 +5021,7 @@ private fun xanT15TwLambda(e: Any?, env: Any?, gt: Any?): Any? {
 
 // Rewrite one def's contracts and body under its parameter types, the return type being the body's expectation.
 fun xanT15TwDef(d: Any?, gt: Any?): Any? {
-    if (!(xanProperListP(d) != null && xanProperListLen(d) >= 4L && xanProperListP(nth(2L, d)) != null)) {
+    if (!(xanProperListP(d) != null && xanProperListLen(d) >= 4L && (xanProperListP(nth(2L, d))) != null)) {
         return xanT15Wok(d, null)
     } else {
         val sp = xanT15SplitTail(cddr(d).second)
@@ -5135,7 +5136,7 @@ private fun xanT15FreeVars(vars: Any?, cvars: Any?): Any? {
         vars == null -> {
             return null
         }
-        member(vars.first, cvars) != null -> {
+        (member(vars.first, cvars)) != null -> {
             return xanT15FreeVars(vars.second, cvars)
         }
         else -> {
@@ -5192,7 +5193,7 @@ private fun xanT15EmitForm(f: Any?, gt: Any?): Any? {
                 return xanT15Wok(listOf(r[1]), null)
             }
         }
-        (member(f.first, listOf("impl", "trait")) != null && xanProperListP(f) != null) -> {
+        ((member(f.first, listOf("impl", "trait"))) != null && xanProperListP(f) != null) -> {
             val r = xanT15TwMembers(f.second, gt, null)
             if (r[0] == null) {
                 return r
@@ -5375,7 +5376,7 @@ private fun xanT15CollectPsigs(forms: Any?, gt: Any?, sigs: Any?): Any? {
         (pairp(forms.first) &&
             xanDefHeadP(forms.first.first) != null &&
             xanProperListLen(forms.first) >= 4L &&
-            xanProperListP(nth(2L, forms.first)) != null &&
+            (xanProperListP(nth(2L, forms.first))) != null &&
             !(xanT15GenP(cadr(forms.first), gt))) -> {
             val f = forms.first
             val hdr = cadr(f)
@@ -5480,7 +5481,7 @@ private fun xanT15BodyAnnots(stk: Any?, acc: Any?): Any? {
         stk.first.first == "quote" -> {
             return xanT15BodyAnnots(stk.second, acc)
         }
-        (member(stk.first.first, listOf("let", "let*")) != null && pairp(stk.first.second)) -> {
+        ((member(stk.first.first, listOf("let", "let*"))) != null && pairp(stk.first.second)) -> {
             return xanT15BodyAnnots(
                 xanAppendFast(cddr(stk.first), stk.second),
                 xanT15BinderTys(cadr(stk.first), acc)
@@ -5572,7 +5573,7 @@ private fun xanT15PosCands(p: Any?, vars: Any?, dem: Any?, acc: Any?): Any? {
         dem == null -> {
             return acc
         }
-        (xanT15Match(p, dem.first, vars, emptyMap(), emptyMap())).first != null -> {
+        ((xanT15Match(p, dem.first, vars, emptyMap(), emptyMap())).first) != null -> {
             return xanT15PosCands(p, vars, dem.second, Pair(dem.first, acc))
         }
         else -> {
@@ -5777,7 +5778,7 @@ private fun xanT15SomeInstOf(pi: Any?, `is`: Any?): Boolean {
             return null
         }
         (`is`.first[4] == "param" &&
-            (xanT15MatchList(pi[2], `is`.first[1], xanT15MapCar(pi[1]), emptyMap(), emptyMap())).first != null) -> {
+            ((xanT15MatchList(pi[2], `is`.first[1], xanT15MapCar(pi[1]), emptyMap(), emptyMap())).first) != null) -> {
             return true
         }
         else -> {

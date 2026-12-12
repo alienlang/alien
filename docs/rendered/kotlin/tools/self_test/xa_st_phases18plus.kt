@@ -161,7 +161,7 @@ fun xatCheckP17b(cliBin: Any?, comp: Any?, td: Any?): Any? {
         "p17b_bad_verify.aln",
         "(def p17b-badv ((x i64)) -> i64 !io\n  (ensures (> result 0))\n  0)\n"
     )
-    return (xatChecks(
+    return ((xatChecks(
             _ok(
                 cliBin("--compiler", comp, "--file", lp, "-O1", "--bin", bO1),
                 "Built"(),
@@ -187,8 +187,8 @@ fun xatCheckP17b(cliBin: Any?, comp: Any?, td: Any?): Any? {
                 "error"(),
                 "Phase17B --verify !io+ensures fail-closed"
             )
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val eRt = xatChecks(
                 xatCallOk(bO1, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O1"),
                 xatCallOk(bO2, "p17b-ok", "(20 25 9 (4))", "Phase17B valid -O2"),
@@ -241,8 +241,8 @@ fun xatCheckP17b(cliBin: Any?, comp: Any?, td: Any?): Any? {
                 eRt != null -> {
                     eRt
                 }
-                !(!(xatLeanSkip("Phase17B --verify refinement checks (7)", td) != null) &&
-                    (xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean")) != null ||
+                !(!((xatLeanSkip("Phase17B --verify refinement checks (7)", td)) != null) &&
+                    ((xatStatExists(xatPathJoin(xatDirname(cliBin), "alien-lean"))) != null ||
                         xatStatExists("build/alien-lean") != null)) -> {
                     null
                 }
@@ -302,7 +302,7 @@ fun xatCheckP17b(cliBin: Any?, comp: Any?, td: Any?): Any? {
                     )
                 }
             }
-        } != null)
+        }) != null)
 }
 
 // Return the Phase 18C deep-`match` fixture (`:when` guards, `or`/`OR` patterns, nested ADTs, `recv-match` nested `or`, sentinel hygiene).
@@ -409,7 +409,7 @@ fun xatP17cHygieneSrc(): Any? {
 // Phase 18C: verify deep `match` and hygiene parity plus 8 static exhaustiveness, duplicate-arm, `:when`, `or`-var, and internal-alias rejects.
 // !caps: (!io !fs !exec)
 fun xatCheckP17c(cliBin: Any?, comp: Any?, td: Any?): Any? {
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatP14CheckParity(
                     comp,
@@ -432,8 +432,8 @@ fun xatCheckP17c(cliBin: Any?, comp: Any?, td: Any?): Any? {
                     "Phase17C-match-hygiene-and-equality-trap"
                 )
             )
-        ) != null ||
-        xatCheckCliRejectsLoop(
+        )) != null ||
+        (xatCheckCliRejectsLoop(
             cliBin,
             comp,
             td,
@@ -495,7 +495,7 @@ fun xatCheckP17c(cliBin: Any?, comp: Any?, td: Any?): Any? {
                     "Phase17C-rej-nested-t"
                 )
             )
-        ) != null)
+        )) != null)
 }
 
 // Return the Phase 18D single-file `(module ...)` / `(import ...)` fixture testing `:only`, `:as`, private defs, and case-insensitive shadowing.
@@ -647,16 +647,16 @@ fun xatCheckP17dMultifile(cliBin: Any?, comp: Any?, linkerBin: Any?, td: Any?): 
         ep != null -> {
             return ep
         }
-        !(xatStatExists(xatPathJoin(xaod, ".alien_xao_cache")) != null) -> {
+        !((xatStatExists(xatPathJoin(xaod, ".alien_xao_cache"))) != null) -> {
             return "Phase17D --auto-xao did not create .alien_xao_cache"
         }
-        !(xatStatExists(xatPathJoin(proj, ".alien_xao_cache")) != null) -> {
+        !((xatStatExists(xatPathJoin(proj, ".alien_xao_cache"))) != null) -> {
             return "Phase17D --auto-xao did not create proj/.alien_xao_cache"
         }
         else -> {
             val _mg = sysMkdir(gate)
             val _wedit = writeFile(baseP, "(module base (export inc) (def inc (x) (+ x 2)))\n")
-            return (xatChecks(
+            return ((xatChecks(
                     _ok(
                         cliBin(
                             "--compiler", comp, "--xao-linker", linkerBin, "--file", mainP, "--lib-dir",
@@ -673,8 +673,8 @@ fun xatCheckP17dMultifile(cliBin: Any?, comp: Any?, linkerBin: Any?, td: Any?): 
                         expEdit(),
                         "Phase17D --auto-xao -O2 multi-file"
                     )
-                ) != null ||
-                xatExpectOkExact(
+                )) != null ||
+                (xatExpectOkExact(
                     listOf(
                         "/bin/sh",
                         "-c",
@@ -706,8 +706,8 @@ fun xatCheckP17dMultifile(cliBin: Any?, comp: Any?, linkerBin: Any?, td: Any?): 
                     ),
                     "ok",
                     "Phase17D concurrent --auto-xao builds share cache cleanly"
-                ) != null ||
-                xatExpectOkExact(
+                )) != null ||
+                (xatExpectOkExact(
                     listOf(
                         "/bin/sh",
                         "-c",
@@ -717,7 +717,7 @@ fun xatCheckP17dMultifile(cliBin: Any?, comp: Any?, linkerBin: Any?, td: Any?): 
                     ),
                     "ok",
                     "Phase17D --auto-xao uses per-module .xao2 objects without _bundle concatenation"
-                ) != null)
+                )) != null)
         }
     }
 }
@@ -1198,12 +1198,12 @@ fun xatCheckFrontendFixes(cliBin: Any?, comp: Any?, td: Any?): Any? {
 fun xatCheckFrontendEvalfast(cliBin: Any?, comp: Any?, td: Any?): Any? {
     val ddir = xatPathJoin(td, "fe_daemon")
     val _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
             listOf("\"ok\":true"),
             "Phase18F daemon-start"
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val eBody = xatChecks(
                 _failOut(
                     cliBin(
@@ -1276,7 +1276,7 @@ fun xatCheckFrontendEvalfast(cliBin: Any?, comp: Any?, td: Any?): Any? {
             } else {
                 eStop
             }
-        } != null)
+        }) != null)
 }
 
 // Compiles each negative contract-type fixture both with and without `--check-contracts` at `-O1` and `-O2`.
@@ -1291,7 +1291,7 @@ fun xatCheckUniqueContractTypesLoop(cli: Any?, comp: Any?, td: Any?, cases: Any?
         val tok = nth(2L, c)
         val lp = xatPutFile(td, "n4_ct_" + nm + ".aln", src)
         val bp = xatPathJoin(td, "n4_ct_" + nm + "_bin")
-        return (xatChecks(
+        return ((xatChecks(
                 _fail(
                     cli("--compiler", comp, "--file", lp, "-O1", "--bin", bp),
                     ("Type error")(tok),
@@ -1307,8 +1307,8 @@ fun xatCheckUniqueContractTypesLoop(cli: Any?, comp: Any?, td: Any?, cases: Any?
                     ("Type error")(tok),
                     "Phase18B contract type " + nm + " -O2 --check-contracts"
                 )
-            ) != null ||
-            xatCheckUniqueContractTypesLoop(cli, comp, td, cases.second) != null)
+            )) != null ||
+            (xatCheckUniqueContractTypesLoop(cli, comp, td, cases.second)) != null)
     }
 }
 
@@ -1369,12 +1369,12 @@ fun xatCheckUniqueContractOrder(cfg: Any?, td: Any?, modes: Any?): Any? {
         )
         val bp = xatPathJoin(td, "n4_contract_" + mode.first)
         val label = "Phase18B unique contract order " + mode.first
-        return (xatExpectOkTokens(
+        return ((xatExpectOkTokens(
                 append(listOf(cli, "--compiler", comp, "--file", lp, "--check-contracts", "--bin", bp), flags),
                 listOf("Built"),
                 label + " build"
-            ) != null ||
-            run {
+            )) != null ||
+            (run {
                 val okErr = xatExpectOkExact(
                     listOf(bp, "--call", "main"),
                     "(#(err \"empty input\") 7 11 0 11 7 8 5 99 21)",
@@ -1385,8 +1385,10 @@ fun xatCheckUniqueContractOrder(cfg: Any?, td: Any?, modes: Any?): Any? {
                     listOf("Contract violation: ensures in check-first"),
                     label
                 )
-                (okErr != null || badErr != null || xatCheckUniqueContractOrder(cfg, td, modes.second) != null)
-            } != null)
+                (okErr != null ||
+                    badErr != null ||
+                    (xatCheckUniqueContractOrder(cfg, td, modes.second)) != null)
+            }) != null)
     }
 }
 
@@ -1397,12 +1399,12 @@ fun xatRunPhase18(cfg: Any?, td: Any?): Any? {
     val comp = cfg["compiler"]
     val cliBin = cfg["cli"]
     val linkerBin = cfg["linker"]
-    return (xatCheckP17a(cliBin, comp, td) != null ||
-        xatCheckP17b(cliBin, comp, td) != null ||
-        xatCheckUniqueContractOrder(cfg, td, listOf(listOf("o1", "-O1"), listOf("o2", "-O2"))) != null ||
-        xatCheckUniqueContractTypes(cfg, td) != null ||
-        xatCheckP17c(cliBin, comp, td) != null ||
-        xatBindErr(
+    return ((xatCheckP17a(cliBin, comp, td)) != null ||
+        (xatCheckP17b(cliBin, comp, td)) != null ||
+        (xatCheckUniqueContractOrder(cfg, td, listOf(listOf("o1", "-O1"), listOf("o2", "-O2")))) != null ||
+        (xatCheckUniqueContractTypes(cfg, td)) != null ||
+        (xatCheckP17c(cliBin, comp, td)) != null ||
+        (xatBindErr(
             e17d1(_g1),
             xatP14CheckParity(
                 comp,
@@ -1414,15 +1416,15 @@ fun xatRunPhase18(cfg: Any?, td: Any?): Any? {
                 true,
                 "Phase17D-single-mod"
             ),
-            (xatCheckP17dMultifile(cliBin, comp, linkerBin, td) != null ||
-                xatCheckP17dRejects(cliBin, comp, td) != null ||
-                xatCheckFrontendFixes(cliBin, comp, td) != null ||
-                xatPass(
+            ((xatCheckP17dMultifile(cliBin, comp, linkerBin, td)) != null ||
+                (xatCheckP17dRejects(cliBin, comp, td)) != null ||
+                (xatCheckFrontendFixes(cliBin, comp, td)) != null ||
+                (xatPass(
                     t0,
                     "Phase 18",
                     "generics(Option/Result/Box/nested+5 rejects)+refinements(--check-contracts+OOB+--verify)+" + "deep-match(:when/nested-O1-jtbl/OR+5 rejects)+module/import(single+multi+util.math+diamond+--lib-dir+--auto-xao+14 rejects)+" + "parse-lisp(AOT/JIT/sandbox fuel+mem+AST bounds)+dup-param/let/case/stdlib-redef rejects(AOT/JIT/sandbox/--eval-fast) OK"
-                ) != null)
-        ) != null)
+                )) != null)
+        )) != null)
 }
 
 // Generate a space-separated `i .. n-1` integer sequence for large literal/call fixtures.
@@ -1623,15 +1625,15 @@ fun xatP19RunCalls(comp: Any?, bp1: Any?, bp2: Any?, lp: Any?, calls: Any?): Any
         val c = calls.first
         val fn = c.first
         val exp = cadr(c)
-        return (xatFirstErr(
+        return ((xatFirstErr(
                 listOf(
                     xatCallOk(bp1, fn, exp, "P19 -O1 " + fn),
                     xatCallOk(bp2, fn, exp, "P19 -O2 " + fn),
                     xatCmdCallOk(bp1, "--gc-size", "65536", fn, exp, "P19 GC64K " + fn),
                     xatCmdCallOk(comp, "--jit-aln", lp, fn, exp, "P19 JIT " + fn)
                 )
-            ) != null ||
-            xatP19RunCalls(comp, bp1, bp2, lp, calls.second) != null)
+            )) != null ||
+            (xatP19RunCalls(comp, bp1, bp2, lp, calls.second)) != null)
     }
 }
 
@@ -1806,8 +1808,8 @@ fun xatP19BuiltinParity(cfg: Any?, cliBin: Any?, comp: Any?, td: Any?): Any? {
     } else {
         writeFile(lp, src)
         writeFile(lps, srcs)
-        return (xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity") != null ||
-            xatFirstErr(
+        return ((xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp, "Phase19 builtin parity")) != null ||
+            (xatFirstErr(
                 listOf(
                     xatCallOk(bp, "pb-all", n.toString(), "Phase19 builtin parity AOT"),
                     xatCmdCallOk(comp, "--jit-aln", lp, "pb-all", n.toString(), "Phase19 builtin parity --jit-aln"),
@@ -1830,7 +1832,7 @@ fun xatP19BuiltinParity(cfg: Any?, cliBin: Any?, comp: Any?, td: Any?): Any? {
                         "Phase19 builtin parity sandbox"
                     )
                 )
-            ) != null)
+            )) != null)
     }
 }
 
@@ -2039,12 +2041,12 @@ fun xatP19JitRejectSrc(n: Any?): Any? {
 fun xatP19Evalfast(cliBin: Any?, comp: Any?, td: Any?): Any? {
     val ddir = xatPathJoin(td, "p19_daemon")
     val _mk = sysMkdir(ddir)
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(cliBin, "--compiler", comp, "--daemon-start", "--daemon-dir", ddir, "--json"),
             listOf("\"ok\":true"),
             "Phase19 daemon-start"
-        ) != null ||
-        run {
+        )) != null ||
+        (run {
             val eBody = xatChecks(
                 _ok(
                     cliBin(
@@ -2129,7 +2131,7 @@ fun xatP19Evalfast(cliBin: Any?, comp: Any?, td: Any?): Any? {
             } else {
                 eStop
             }
-        } != null)
+        }) != null)
 }
 
 // Phase 19: run runtime/compiler parity checks across AOT -O1/-O2/GC64K, `--jit-aln`, sandbox, builtin tables, 29 malformed forms, and `--eval-fast`.
@@ -2145,13 +2147,13 @@ fun xatRunPhase19(cfg: Any?, td: Any?): Any? {
     val jp1 = xatPutFile(td, "p19_jitrej1.aln", xatP19JitRejectSrc(1L))
     val jp2 = xatPutFile(td, "p19_jitrej2.aln", xatP19JitRejectSrc(2L))
     val jp3 = xatPutFile(td, "p19_jitrej3.aln", xatP19JitRejectSrc(3L))
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase19 -O1"),
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase19 -O2")
             )
-        ) != null ||
-        xatChecks(
+        )) != null ||
+        (xatChecks(
             xatP19RunCalls(comp, bp1, bp2, lp, xatP19Calls()),
             xatCmdCallOk(
                 comp,
@@ -2180,12 +2182,12 @@ fun xatRunPhase19(cfg: Any?, td: Any?): Any? {
             ),
             xatCheckCliRejectsLoop(cliBin, comp, td, xatP19RejectCases()),
             xatP19Evalfast(cliBin, comp, td)
-        ) != null ||
-        xatPass(
+        )) != null ||
+        (xatPass(
             t0,
             "Phase 19",
             "quoted/unquoted/1500-element vector literals(AOT/JIT/sandbox/--eval-fast)+pvec in JIT/sandbox+" + "builtin-table availability parity(AOT/JIT/sandbox)+dynamic f64 arithmetic == typed(NaN/inf/-0)+" + "tail-position apply(1M iterations)+f32-vec f64 accumulation(len 0..300)+raw-i64 struct errors+" + "malformed special forms(AOT/JIT/sandbox/--eval-fast) OK"
-        ) != null)
+        )) != null)
 }
 
 // Generate space-separated `a1 a2 ...` parameter names for the 200-arg TLS error-buffer test.
@@ -2289,13 +2291,13 @@ fun xatRunPhase20(cfg: Any?, td: Any?): Any? {
     val fifo = xatPathJoin(td, "p20_fifo")
     val flp = xatPutFile(td, "p20_fifo.aln", xatP20FifoSrc(fifo))
     val mk = sysExec(listOf("/usr/bin/mkfifo", fifo), "")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-packed", lp, bp1, "Phase20 -O1"),
                 xatCompileElf(comp, "xa-compile-air-m4b-elf-o2", lp, bp2, "Phase20 -O2")
             )
-        ) != null ||
-        xatFirstErr(
+        )) != null ||
+        (xatFirstErr(
             listOf(
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP20Calls()),
                 xatCmdCallOk(
@@ -2341,12 +2343,12 @@ fun xatRunPhase20(cfg: Any?, td: Any?): Any? {
                     "Phase20 --gc-size mmap failure is a clean error"
                 )
             )
-        ) != null ||
-        xatPass(
+        )) != null ||
+        (xatPass(
             t0,
             "Phase 20",
             "boxed-f64 chained compare/arith register contract(-O1/-O2/GC64K/JIT)+4-actor error-message race+" + "sandbox FIFO open(read/write/mmap)+procfs read-file+--gc-size mmap failure+xa-try stack overflow label OK"
-        ) != null)
+        )) != null)
 }
 
 // Return the Phase 21 canonical `map-keys` fixture (mixed/nested/map/NaN/fn keys, 200k-deep lists, 20k-deep maps, 100k sort, slice/f64 perf, sandbox fuel/mem).
@@ -2494,15 +2496,15 @@ fun xatP21EvalCalls(evalBin: Any?, lp: Any?, calls: Any?): Any? {
     if (calls == null) {
         return null
     } else {
-        return (xatCmdCallOk(
+        return ((xatCmdCallOk(
                 evalBin,
                 "--eval-file",
                 lp,
                 calls.first.first,
                 cadr(calls.first),
                 "P21 evaluator " + calls.first.first
-            ) != null ||
-            xatP21EvalCalls(evalBin, lp, calls.second) != null)
+            )) != null ||
+            (xatP21EvalCalls(evalBin, lp, calls.second)) != null)
     }
 }
 
@@ -2617,13 +2619,13 @@ fun xatP21ThreadRun(dm: Any?, comp: Any?, evalBin: Any?, td: Any?): Any? {
     val bad5 = xatPutFile(td, "p21_th_bad5.aln", "(def f () (->> 1 (nil 2)))\n")
     val bad6 = xatPutFile(td, "p21_th_bad6.aln", "(def f () (->> 1 (42 2)))\n")
     val badOut = xatPathJoin(td, "p21_th_bad_out")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatDmCompileElf(dm, comp, lp, bp1, null, "Phase21 thread -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 thread -O2")
             )
-        ) != null ||
-        xatFirstErr(
+        )) != null ||
+        (xatFirstErr(
             listOf(
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21ThreadCalls()),
                 if (evalBin == "") null else xatP21EvalCalls(evalBin, lp, xatP21ThreadCalls()),
@@ -2674,7 +2676,7 @@ fun xatP21ThreadRun(dm: Any?, comp: Any?, evalBin: Any?, td: Any?): Any? {
                     "Phase21 reject (42 ...) ->> step"
                 )
             )
-        ) != null)
+        )) != null)
 }
 
 // Compile and run the 25-builtin stdlib-shadowing immunity suite across -O1, -O2, GC64K, and JIT.
@@ -2683,13 +2685,13 @@ fun xatP21ShadowRun(dm: Any?, comp: Any?, td: Any?): Any? {
     val lp = xatPutFile(td, "p21_s.aln", xatP21ShadowSrc())
     val bp1 = xatPathJoin(td, "p21_s_o1")
     val bp2 = xatPathJoin(td, "p21_s_o2")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatDmCompileElf(dm, comp, lp, bp1, null, "Phase21 shadow -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 shadow -O2")
             )
-        ) != null ||
-        xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls()) != null)
+        )) != null ||
+        (xatP19RunCalls(comp, bp1, bp2, lp, xatP21ShadowCalls())) != null)
 }
 
 // Verify CLI `--fmt` / `--fmt-check` / `--fmt-in-place` / `--json`, flag conflicts, symlink/device/arg-injection guards, and mode preservation.
@@ -2792,8 +2794,8 @@ fun xatP21FmtCliRun(cliBin: Any?, td: Any?): Any? {
                     "Phase21 CLI --fmt --json"
                 )
                 if (ok != null &&
-                    xatContains(out, "\"stage\":\"fmt\"") != null &&
-                    xatContains(out, "\"ok\":true") != null) {
+                    (xatContains(out, "\"stage\":\"fmt\"")) != null &&
+                    (xatContains(out, "\"ok\":true")) != null) {
                     null
                 } else {
                     "Phase21 CLI --fmt --json bad output: " + out
@@ -2956,13 +2958,13 @@ fun xatP21DefmacroRun(dm: Any?, cfg: Any?, td: Any?): Any? {
     val bImp = xatPutFile(td, "p21_dm_imp.aln", "(defmacro m (x) x)\n(def main () (m 1 . 2))\n")
     val bVbad = xatPutFile(td, "p21_dm_vbad.aln", "(def f ((x i64)) -> i64 (let 123 456))\n")
     val bout = xatPathJoin(td, "p21_dm_bad_out")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatDmCompileElf(dm, comp, lp, bp1, null, "Phase21 defmacro -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 defmacro -O2")
             )
-        ) != null ||
-        xatFirstErr(
+        )) != null ||
+        (xatFirstErr(
             listOf(
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21DefmacroCalls()),
                 if (evalBin == "") null else xatP21EvalCalls(evalBin, lp, xatP21DefmacroCalls()),
@@ -3022,6 +3024,16 @@ fun xatP21DefmacroRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                                 cli("--compiler", comp, "--render", "py", "--file", lp),
                                 ("def p21m_plus10")(),
                                 "Phase21 CLI --render py defmacro"
+                            ),
+                            _fail(
+                                cli("--compiler", comp, "--render", "py", "--file", lp, "--out", lp),
+                                "aliases"(),
+                                "Phase21 CLI --render --out input alias rejected"
+                            ),
+                            _fail(
+                                cli("--compiler", comp, "--lean", "--file", lp, "--out", lp),
+                                "aliases"(),
+                                "Phase21 CLI --lean --out input alias rejected"
                             ),
                             _ok(
                                 cli("--compiler", comp, "--verify-native", "--file", vnatLp),
@@ -3182,7 +3194,7 @@ fun xatP21DefmacroRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                 xatP21AuditRegressionsRun(dm, cfg, td),
                 xatP21Audit2RegressionsRun(dm, cfg, td)
             )
-        ) != null)
+        )) != null)
 }
 
 // Verify XAO linking does not collide tail-loop `_body` labels when a user also defines `read_body` (cold and warm cache builds).
@@ -3218,18 +3230,18 @@ fun xatP21XaoBodyLabels(cfg: Any?, td: Any?): Any? {
             "2",
             "--json"
         )
-        return (xatExpectOkTokens(
+        return ((xatExpectOkTokens(
                 append(cmd, listOf("--out-elf", cold)),
                 listOf("\"user_misses\": 2"),
                 "Phase21 XAO tail body labels cold build"
-            ) != null ||
-            xatCallOk(cold, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels cold run") != null ||
-            xatExpectOkTokens(
+            )) != null ||
+            (xatCallOk(cold, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels cold run")) != null ||
+            (xatExpectOkTokens(
                 append(cmd, listOf("--out-elf", warm)),
                 listOf("\"user_hits\": 2"),
                 "Phase21 XAO tail body labels warm build"
-            ) != null ||
-            xatCallOk(warm, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels warm run") != null)
+            )) != null ||
+            (xatCallOk(warm, "run-body-name", "(100000 7)", "Phase21 XAO tail body labels warm run")) != null)
     }
 }
 
@@ -3372,41 +3384,41 @@ private fun xatP21LibMacrosCliChecks(cli: Any?, comp: Any?, libd: Any?, td: Any?
 // Phase 21 XAO cross-file macro cache/invalidation/tamper-recovery/dup-defmacro checks, extracted from xat-p21-xao-and-lib-macros-run.
 // !caps: (!io !fs !exec)
 private fun xatP21XaoLinkerChecks(linker: Any?, comp: Any?, xm: Any?, xelf: Any?, xcache: Any?, xdm: Any?, xelfD: Any?, xfMac: Any?, xfHlp: Any?): Any? {
-    return (xatExpectOkTokens(
+    return ((xatExpectOkTokens(
             listOf(
                 linker, "--manifest", xm, "--out-elf", xelf, "--compiler", comp,
                 "--cache-dir", xcache, "--workers", "2"
             ),
             listOf("Built "),
             "Phase21 XAO cross-file macro cold build"
-        ) != null ||
-        xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1") != null ||
-        run {
+        )) != null ||
+        (xatCallOk(xelf, "main", "42", "Phase21 XAO cross-file macro run 1")) != null ||
+        (run {
             val _u1 = writeFile(
                 xfMac,
                 "(defmacro xmac-addk (x) `(+ ,x 20))\n(defmacro xmac-w2 (x) (list 'xmac-addk (list '* x 2)))\n"
             )
-            (xatExpectOkTokens(
+            ((xatExpectOkTokens(
                     listOf(
                         linker, "--manifest", xm, "--out-elf", xelf, "--compiler", comp,
                         "--cache-dir", xcache, "--workers", "2"
                     ),
                     listOf("Built "),
                     "Phase21 XAO macro-edit invalidation build"
-                ) != null ||
-                xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run") != null ||
-                run {
+                )) != null ||
+                (xatCallOk(xelf, "main", "52", "Phase21 XAO macro-edit invalidation run")) != null ||
+                (run {
                     val _u2 = writeFile(xfHlp, "(def xmac-base () 20)\n")
-                    (xatExpectOkTokens(
+                    ((xatExpectOkTokens(
                             listOf(
                                 linker, "--manifest", xm, "--out-elf", xelf, "--compiler", comp,
                                 "--cache-dir", xcache, "--workers", "2", "--json"
                             ),
                             listOf("\"user_hits\": 2", "\"user_misses\": 1"),
                             "Phase21 XAO non-macro edit preserves macro cache hits"
-                        ) != null ||
-                        xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run") != null ||
-                        run {
+                        )) != null ||
+                        (xatCallOk(xelf, "main", "60", "Phase21 XAO non-macro edit run")) != null ||
+                        (run {
                             val _tmp = sysExec(
                                 listOf(
                                     "/bin/sh",
@@ -3417,15 +3429,15 @@ private fun xatP21XaoLinkerChecks(linker: Any?, comp: Any?, xm: Any?, xelf: Any?
                                 ),
                                 ""
                             )
-                            (xatExpectOkTokens(
+                            ((xatExpectOkTokens(
                                     listOf(
                                         linker, "--manifest", xm, "--out-elf", xelf, "--compiler", comp,
                                         "--cache-dir", xcache, "--workers", "2"
                                     ),
                                     listOf("Built "),
                                     "Phase21 XAO tampered .xme recovery build"
-                                ) != null ||
-                                xatFirstErr(
+                                )) != null ||
+                                (xatFirstErr(
                                     listOf(
                                         xatCallOk(xelf, "main", "60", "Phase21 XAO tampered .xme recovery run"),
                                         xatExpectFailTokens(
@@ -3437,10 +3449,10 @@ private fun xatP21XaoLinkerChecks(linker: Any?, comp: Any?, xm: Any?, xelf: Any?
                                             "Phase21 XAO duplicate cross-file defmacro rejected"
                                         )
                                     )
-                                ) != null)
-                        } != null)
-                } != null)
-        } != null)
+                                )) != null)
+                        }) != null)
+                }) != null)
+        }) != null)
 }
 
 // Verify standard `lib/macros.aln` (16 macros), dead macro-helper pruning, `--verify-native`, and cross-file XAO macro caching/invalidation/tamper recovery.
@@ -3664,8 +3676,8 @@ fun xatP21AuditRegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
     val _wpmm = writeFile(pmMan, pmU0 + "\n" + pmU1 + "\n")
     return xatFirstErr(
         listOf(
-            (xatDmCompileElf(dm, comp, lc1, lc1Bin, null, "Phase21 Lean C1 10^15 hygiene compile") != null ||
-                xatCallOk(lc1Bin, "test", "42", "Phase21 Lean C1 10^15 hygiene run") != null),
+            ((xatDmCompileElf(dm, comp, lc1, lc1Bin, null, "Phase21 Lean C1 10^15 hygiene compile")) != null ||
+                (xatCallOk(lc1Bin, "test", "42", "Phase21 Lean C1 10^15 hygiene run")) != null),
             xatDmExpectFailTokens(
                 dm,
                 comp,
@@ -3689,15 +3701,15 @@ fun xatP21AuditRegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                     null
                 } else {
                     xatChecks(
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", aMan, "--out-elf", aElf, "--compiler", comp,
                                     "--cache-dir", acache, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO C1+C2+C3+H3 audit build"
-                            ) != null ||
-                            xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run") != null),
+                            )) != null ||
+                            (xatCallOk(aElf, "main", "(42 42 7 42 41)", "Phase21 XAO C1+C2+C3+H3 audit run")) != null),
                         _fail(
                             linker(
                                 "--manifest", pMan, "--out-elf", pElf, "--compiler", comp, "--cache-dir",
@@ -3706,33 +3718,33 @@ fun xatP21AuditRegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                             ("Unbound variable")("sec/priv-mac"),
                             "Phase21 XAO H2 private module macro blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", gMan, "--out-elf", gElf, "--compiler", comp,
                                     "--cache-dir", acache, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO C1+H2+M1 macgen+priv-mod-mac build"
-                            ) != null ||
-                            xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run") != null),
-                        (xatExpectOkTokens(
+                            )) != null ||
+                            (xatCallOk(gElf, "main", "(42 42 42 7)", "Phase21 XAO C1+H2+M1 run")) != null),
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", tMan, "--out-elf", tElf, "--compiler", comp,
                                     "--cache-dir", acache, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO C2+H1 pub-def+type-ns build"
-                            ) != null ||
-                            xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run") != null),
-                        (xatExpectOkTokens(
+                            )) != null ||
+                            (xatCallOk(tElf, "main", "(42 7 42 9)", "Phase21 XAO C2+H1 run")) != null),
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", cbMan, "--out-elf", cbElf, "--compiler", comp,
                                     "--cache-dir", acache, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO unit0-cb+nested-ret build"
-                            ) != null ||
-                            xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run") != null),
+                            )) != null ||
+                            (xatCallOk(cbElf, "main", "(42 0)", "Phase21 XAO unit0-cb+nested-ret run")) != null),
                         _fail(
                             linker(
                                 "--manifest", pmMan, "--out-elf", pmElf, "--compiler", comp, "--cache-dir",
@@ -3868,10 +3880,10 @@ fun xatP21Audit2RegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                     )
                 }
             },
-            (xatDmCompileElf(dm, comp, fNgen, bNgen, null, "Phase21 nested generic return type compile") != null ||
-                xatCallOk(bNgen, "main", "42", "Phase21 nested generic return type run") != null),
-            (xatDmCompileElf(dm, comp, fTcol, bTcol, null, "Phase21 \$t: type/val separation compile") != null ||
-                xatCallOk(bTcol, "main", "(40 2 4)", "Phase21 \$t: type/val separation run") != null),
+            ((xatDmCompileElf(dm, comp, fNgen, bNgen, null, "Phase21 nested generic return type compile")) != null ||
+                (xatCallOk(bNgen, "main", "42", "Phase21 nested generic return type run")) != null),
+            ((xatDmCompileElf(dm, comp, fTcol, bTcol, null, "Phase21 \$t: type/val separation compile")) != null ||
+                (xatCallOk(bTcol, "main", "(40 2 4)", "Phase21 \$t: type/val separation run")) != null),
             xatDmExpectFailTokens(
                 dm,
                 comp,
@@ -3894,15 +3906,15 @@ fun xatP21Audit2RegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                             "Unbound"(),
                             "Phase21 XAO colon-injection blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", hjM, "--out-elf", hjE, "--compiler", comp,
                                     "--cache-dir", c2, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO public-wins mg-alias build"
-                            ) != null ||
-                            xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private") != null),
+                            )) != null ||
+                            (xatCallOk(hjE, "main", "6", "Phase21 XAO public helper not hijacked by private")) != null),
                         _fail(
                             linker(
                                 "--manifest", ubM, "--out-elf", ubE, "--compiler", comp, "--cache-dir", c2,
@@ -3911,15 +3923,15 @@ fun xatP21Audit2RegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                             "Unclosed"(),
                             "Phase21 XAO unbalanced unit paren rejected"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", mhM1, "--out-elf", mhE1, "--compiler", comp,
                                     "--cache-dir", c2, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO mod-helper calling priv-mac build"
-                            ) != null ||
-                            xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run") != null),
+                            )) != null ||
+                            (xatCallOk(mhE1, "main", "42", "Phase21 XAO mod-helper calling priv-mac run")) != null),
                         _fail(
                             linker(
                                 "--manifest", mhM2, "--out-elf", mhE2, "--compiler", comp, "--cache-dir",
@@ -3928,15 +3940,15 @@ fun xatP21Audit2RegressionsRun(dm: Any?, cfg: Any?, td: Any?): Any? {
                             "Unbound"(),
                             "Phase21 XAO generated unexported mod-mac blocked"
                         ),
-                        (xatExpectOkTokens(
+                        ((xatExpectOkTokens(
                                 listOf(
                                     linker, "--manifest", pmhM, "--out-elf", pmhE, "--compiler", comp,
                                     "--cache-dir", c2, "--workers", "2"
                                 ),
                                 listOf("Built "),
                                 "Phase21 XAO helper-only mod priv-mac build"
-                            ) != null ||
-                            xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run") != null)
+                            )) != null ||
+                            (xatCallOk(pmhE, "main", "(15)", "Phase21 XAO helper-only mod priv-mac run")) != null)
                     )
                 }
             }
@@ -3952,13 +3964,13 @@ fun xatRunPhase21Body(dm: Any?, cfg: Any?, td: Any?): Any? {
     val lp = xatPutFile(td, "p21_a.aln", xatP21Src())
     val bp1 = xatPathJoin(td, "p21_a_o1")
     val bp2 = xatPathJoin(td, "p21_a_o2")
-    return (xatFirstErr(
+    return ((xatFirstErr(
             listOf(
                 xatDmCompileElf(dm, comp, lp, bp1, null, "Phase21 -O1"),
                 xatDmCompileElf(dm, comp, lp, bp2, true, "Phase21 -O2")
             )
-        ) != null ||
-        xatFirstErr(
+        )) != null ||
+        (xatFirstErr(
             listOf(
                 xatP19RunCalls(comp, bp1, bp2, lp, xatP21Calls()),
                 xatP21Repeat(bp1, xatP21Calls(), 3L),
@@ -4044,7 +4056,7 @@ fun xatRunPhase21Body(dm: Any?, cfg: Any?, td: Any?): Any? {
                 xatT21aRun(cfg, td),
                 xatP21SeedCheck(bp1)
             )
-        ) != null)
+        )) != null)
 }
 
 // Phase 21: run canonical `map-keys` parity/repeat/seed/sandbox checks, stdlib shadowing, `->>`, `--fmt` CLI, and full `defmacro`/XAO suites.
@@ -4054,12 +4066,12 @@ fun xatRunPhase21(cfg: Any?, td: Any?): Any? {
     val dm = xatDmStart(cfg["compiler"], td, "p21")
     val tr = xaTry({ xatRunPhase21Body(dm, cfg, td) })
     val _st = xatDmStop(dm)
-    return (if (vecp(tr) && tr[0] == "ok") tr[1] else "Phase21 exception: " + tr[1].toString() != null ||
-        xatPass(
+    return ((if (vecp(tr) && tr[0] == "ok") tr[1] else "Phase21 exception: " + tr[1].toString()) != null ||
+        (xatPass(
             t0,
             "Phase 21",
             "canonical map-keys order (mixed/nested/map keys, 200000-deep lists, 20000-deep maps)+builtin-shadowing immunity+slice/f64 key speed+3 repeated runs+-O1/-O2/GC64K/JIT/evaluator parity+" + "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK"
-        ) != null)
+        )) != null)
 }
 
 // Return the first line of a string with trailing LF/CR stripped.
@@ -4097,7 +4109,7 @@ fun xatRgExpectCerr(comp: Any?, entry: Any?, lp: Any?, bp: Any?, sub: Any?, labe
         r.first == 0L -> {
             return label + " expected compile failure containing '" + sub + "' but compilation succeeded"
         }
-        xatContains(comb, sub) != null -> {
+        (xatContains(comb, sub)) != null -> {
             return null
         }
         else -> {
@@ -4115,7 +4127,7 @@ fun xatRgExpectEvalCerr(argv: Any?, sub: Any?, label: Any?): Any? {
         r.first == 0L -> {
             return label + " expected evaluator rejection containing '" + sub + "' but it succeeded"
         }
-        xatContains(comb, sub) != null -> {
+        (xatContains(comb, sub)) != null -> {
             return null
         }
         else -> {
@@ -4149,12 +4161,12 @@ fun xatRgExpectLine(argv: Any?, exp: Any?, label: Any?): Any? {
 // Compile a regression case to an ELF binary and verify its `main` output line (optionally under 64KB GC).
 // !caps: !exec
 fun xatRgRunCompiled(comp: Any?, bin: Any?, entry: Any?, lp: Any?, bp: Any?, exp: Any?, label: Any?, gc: Any?): Any? {
-    return (xatCompileElf(comp, entry, lp, bp, label) != null ||
-        xatRgExpectLine(
+    return ((xatCompileElf(comp, entry, lp, bp, label)) != null ||
+        (xatRgExpectLine(
             if (gc != null) listOf(bp, "--gc-size", "65536", "--call", "main") else listOf(bp, "--call", "main"),
             exp,
             label
-        ) != null)
+        )) != null)
 }
 
 // Format one executed case/mode result as (err . log-line).
@@ -4194,12 +4206,12 @@ fun xatRgDropTok(modes: Any?, tok: Any?, acc: Any?): Any? {
 // Effective mode list: an explicit a64 or `noa64` wins; otherwise compiled x86-64 modes imply a64.
 fun xatRgEffectiveModes(modes: Any?): Any? {
     when {
-        (xatRgHas(modes, "a64") != null || xatRgHas(modes, "noa64") != null) -> {
+        ((xatRgHas(modes, "a64")) != null || (xatRgHas(modes, "noa64")) != null) -> {
             return xatRgDropTok(modes, "noa64", null)
         }
-        (xatRgHas(modes, "o1") != null ||
-            xatRgHas(modes, "o2") != null ||
-            xatRgHas(modes, "gc64k") != null) -> {
+        ((xatRgHas(modes, "o1")) != null ||
+            (xatRgHas(modes, "o2")) != null ||
+            (xatRgHas(modes, "gc64k")) != null) -> {
             return append(modes, listOf("a64"))
         }
         else -> {
@@ -4227,7 +4239,7 @@ fun xatRgA64Build(comp: Any?, entry: Any?, lp: Any?, bp: Any?, label: Any?, cerr
                 r.first == 0L -> {
                     return Pair(label + " expected compile failure containing '" + sub + "' but compilation succeeded", null)
                 }
-                xatContains(comb, sub) != null -> {
+                (xatContains(comb, sub)) != null -> {
                     return Pair(null, null)
                 }
                 else -> {
@@ -4285,7 +4297,7 @@ fun xatRgRunA64(comp: Any?, qemu: Any?, name: Any?, lp: Any?, bp: Any?, exp: Any
         sub,
         gc
     )
-    if (e1 != null || !(xatRgHas(modes, "o2") != null)) {
+    if (e1 != null || !((xatRgHas(modes, "o2")) != null)) {
         return e1
     } else {
         return xatRgRunA64Tier(
@@ -4317,7 +4329,7 @@ fun xatRgPrintLines(lines: Any?): Any? {
 // Check monotonic filename order before allocating merge runs.
 fun xatSortedStrsP(prev: Any?, xs: Any?): Any? {
     return (xs == null ||
-        (!(xatStrLt(xs.first, prev) != null) && xatSortedStrsP(xs.first, xs.second) != null))
+        (!((xatStrLt(xs.first, prev)) != null) && (xatSortedStrsP(xs.first, xs.second)) != null))
 }
 
 // Compare filename bytes using the same lexicographic order as canonical map keys.
@@ -4343,7 +4355,7 @@ fun xatSortStrsMerge(a: Any?, b: Any?, acc: Any?): Any? {
         b == null -> {
             return xatRevPrepend(acc, a)
         }
-        xatStrLt(b.first, a.first) != null -> {
+        (xatStrLt(b.first, a.first)) != null -> {
             return xatSortStrsMerge(a, b.second, Pair(b.first, acc))
         }
         else -> {
@@ -4354,7 +4366,7 @@ fun xatSortStrsMerge(a: Any?, b: Any?, acc: Any?): Any? {
 
 // Sort a filename list in O(n log n), or reuse a run already in bytewise order.
 fun xatSortStrs(xs: Any?): Any? {
-    if (xs == null || xatSortedStrsP(xs.first, xs.second) != null) {
+    if (xs == null || (xatSortedStrsP(xs.first, xs.second)) != null) {
         return xs
     } else {
         val (left, right) = xatSortStrsSplit(xs, xatListLen(xs) / 2L, null)
@@ -4411,7 +4423,7 @@ fun xatRgCollectFiles(files: Any?, acc: Any?): Any? {
         return acc
     } else {
         val f = files.first
-        if (xatEndswith(f, ".aln") != null && f.size > 4L) {
+        if ((xatEndswith(f, ".aln")) != null && f.size > 4L) {
             return xatRgCollectFiles(files.second, Pair(f, acc))
         } else {
             return xatRgCollectFiles(files.second, acc)
@@ -4452,7 +4464,7 @@ fun xatRgPrepareLoop(files: Any?, dir: Any?, qemu: Any?, specsRev: Any?, bkts: A
         val src = readFile(lp)
         val hdr = xatFirstLine(src)
         when {
-            !(xatStartswith(hdr, ";; regress:") != null) -> {
+            !((xatStartswith(hdr, ";; regress:")) != null) -> {
                 val pe = "regress " + name + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xatTrunc(hdr, 80L) + "')"
                 return xatRgPrepareLoop(
                     files.second,
@@ -4503,9 +4515,9 @@ fun xatRgPrepareLoop(files: Any?, dir: Any?, qemu: Any?, specsRev: Any?, bkts: A
                         val sub = if (cerr != null) xatTrim(sub(exp, 14L, exp.size)) else ""
                         val spec = listOf(f, name, lp, modes, exp, cerr, sub, null)
                         val heavy = (!(cerr != null) && xatRgHeavySrcP(src) != null)
-                        val hasO1 = (xatRgHas(modes, "o1") != null || xatRgHas(modes, "gc64k") != null)
+                        val hasO1 = ((xatRgHas(modes, "o1")) != null || (xatRgHas(modes, "gc64k")) != null)
                         val b1 = run {
-                            if (xatRgHas(modes, "eval") != null) {
+                            if ((xatRgHas(modes, "eval")) != null) {
                                 xatRgPushBkt(
                                     bkts,
                                     if (heavy != null) 0L else 13L,
@@ -4516,7 +4528,7 @@ fun xatRgPrepareLoop(files: Any?, dir: Any?, qemu: Any?, specsRev: Any?, bkts: A
                             }
                         }
                         val b2 = run {
-                            if (xatRgHas(modes, "a64") != null && !(qemu == "")) {
+                            if ((xatRgHas(modes, "a64")) != null && !(qemu == "")) {
                                 xatRgPushBkt(
                                     b1,
                                     if (heavy != null) 1L else 7L,
@@ -4527,7 +4539,7 @@ fun xatRgPrepareLoop(files: Any?, dir: Any?, qemu: Any?, specsRev: Any?, bkts: A
                             }
                         }
                         val b3 = run {
-                            if (xatRgHas(modes, "o2") != null) {
+                            if ((xatRgHas(modes, "o2")) != null) {
                                 xatRgPushBkt(
                                     b2,
                                     if (heavy != null) 5L else 11L,
@@ -4549,7 +4561,7 @@ fun xatRgPrepareLoop(files: Any?, dir: Any?, qemu: Any?, specsRev: Any?, bkts: A
                             }
                         }
                         val b5 = run {
-                            if (xatRgHas(modes, "notc") != null) {
+                            if ((xatRgHas(modes, "notc")) != null) {
                                 xatRgPushBkt(
                                     b4,
                                     if (heavy != null) 2L else 8L,
@@ -4605,7 +4617,7 @@ fun xatRgCheckCerrRes(ok: Any?, comb: Any?, sub: Any?, label: Any?): Any? {
         ok != null -> {
             return label + " expected compile failure containing '" + sub + "' but compilation succeeded"
         }
-        xatContains(comb, sub) != null -> {
+        (xatContains(comb, sub)) != null -> {
             return null
         }
         else -> {
@@ -4655,7 +4667,7 @@ fun xatRgExecO1(dm: Any?, comp: Any?, td: Any?, name: Any?, lp: Any?, exp: Any?,
     val b1 = xatPathJoin(td, "rg_" + name + "_o1")
     if (mO1 != null || mGc != null) {
         val (ok0, comb0, dmh) = xatDmCompileEx(dm, comp, lp, b1, null)
-        val (ok1, comb1) = if (cerr != null && !(ok0 != null) && dm != null && !(xatContains(comb0, sub) != null)) xatDmColdCompile(comp, lp, b1, null) else Pair(ok0, comb0)
+        val (ok1, comb1) = if (cerr != null && !(ok0 != null) && dm != null && !((xatContains(comb0, sub)) != null)) xatDmColdCompile(comp, lp, b1, null) else Pair(ok0, comb0)
         val rO1 = run {
             if (mO1 != null) {
                 Pair("o1", xatRgNoteLine(
@@ -4719,7 +4731,7 @@ fun xatRgExecO1(dm: Any?, comp: Any?, td: Any?, name: Any?, lp: Any?, exp: Any?,
 fun xatRgExecO2(dm: Any?, comp: Any?, td: Any?, name: Any?, lp: Any?, exp: Any?, cerr: Any?, sub: Any?): Any? {
     val b2 = xatPathJoin(td, "rg_" + name + "_o2")
     val (ok0, comb0, dmh) = xatDmCompileEx(dm, comp, lp, b2, true)
-    val (ok2, comb2) = if (cerr != null && !(ok0 != null) && dm != null && !(xatContains(comb0, sub) != null)) xatDmColdCompile(comp, lp, b2, true) else Pair(ok0, comb0)
+    val (ok2, comb2) = if (cerr != null && !(ok0 != null) && dm != null && !((xatContains(comb0, sub)) != null)) xatDmColdCompile(comp, lp, b2, true) else Pair(ok0, comb0)
     val e2 = run {
         when {
             cerr != null -> {
@@ -4859,8 +4871,8 @@ fun xatRgUnitFailPairs(unit: Any?, msg: Any?): Any? {
             return listOf(Pair("eval", Pair(msg, null)))
         }
         kind == "o1" -> {
-            val b = if (xatRgHas(modes, "gc64k") != null) listOf(Pair("gc64k", Pair(msg, null))) else null
-            if (xatRgHas(modes, "o1") != null) {
+            val b = if ((xatRgHas(modes, "gc64k")) != null) listOf(Pair("gc64k", Pair(msg, null))) else null
+            if ((xatRgHas(modes, "o1")) != null) {
                 return Pair(Pair("o1", Pair(msg, null)), b)
             } else {
                 return b
@@ -5029,12 +5041,12 @@ fun xatRgPoolLoop(remJobs: Any?, pending: Any?, alive: Any?, resMap: Any?, activ
 // Order a regression case's active execution modes (`o1`, `o2`, `gc64k`, `eval`, `notc`, then `a64` when
 // qemu-aarch64 is present) for deterministic result reporting.
 fun xatRgDisplayModes(modes: Any?, qemu: Any?): Any? {
-    val tail = if (xatRgHas(modes, "a64") != null && !(qemu == "")) listOf("a64") else null
-    val n = if (xatRgHas(modes, "notc") != null) Pair("notc", tail) else tail
-    val a = if (xatRgHas(modes, "eval") != null) Pair("eval", n) else n
-    val b = if (xatRgHas(modes, "gc64k") != null) Pair("gc64k", a) else a
-    val c = if (xatRgHas(modes, "o2") != null) Pair("o2", b) else b
-    if (xatRgHas(modes, "o1") != null) {
+    val tail = if ((xatRgHas(modes, "a64")) != null && !(qemu == "")) listOf("a64") else null
+    val n = if ((xatRgHas(modes, "notc")) != null) Pair("notc", tail) else tail
+    val a = if ((xatRgHas(modes, "eval")) != null) Pair("eval", n) else n
+    val b = if ((xatRgHas(modes, "gc64k")) != null) Pair("gc64k", a) else a
+    val c = if ((xatRgHas(modes, "o2")) != null) Pair("o2", b) else b
+    if ((xatRgHas(modes, "o1")) != null) {
         return Pair("o1", c)
     } else {
         return c
@@ -5101,7 +5113,7 @@ fun xatRgAnyNotcP(specs: Any?): Any? {
         specs == null -> {
             return null
         }
-        xatRgHas(specs.first[3], "notc") != null -> {
+        (xatRgHas(specs.first[3], "notc")) != null -> {
             return true
         }
         else -> {

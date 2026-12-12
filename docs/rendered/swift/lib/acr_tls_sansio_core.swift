@@ -1160,7 +1160,7 @@ enum AcrTlsSansioCore {
     private static func pinMatchesAnyP(_ pin: String, _ pins: [String]) -> Bool {
         if pins == nil {
             return nil
-        } else if (Int64(pin.count) == 32 && Int64(pins.0.count) == 32 && Tc.bytesCtEq(pin, pins.0) != nil) {
+        } else if (Int64(pin.count) == 32 && Int64(pins.0.count) == 32 && (Tc.bytesCtEq(pin, pins.0)) != nil) {
             return true
         } else {
             return pinMatchesAnyP(pin, pins.1)
@@ -1481,7 +1481,7 @@ enum AcrTlsSansioCore {
             !(byte(rec, 0) == 22) ||
             !(byte(rec, 1) == 3) ||
             !(byte(rec, 2) == 3) ||
-            !(5 + Tc.u16BeAt(rec, 3)) == Int64(rec.count) ||
+            !((5 + Tc.u16BeAt(rec, 3)) == Int64(rec.count)) ||
             ephSlot <= 0 ||
             !(secretSlotLiveP(ephSlot) != nil) ||
             !(Int64(hs.wrappedSec.count) == 48)) {
@@ -1725,7 +1725,7 @@ enum AcrTlsSansioCore {
             !(byte(rec, 0) == 23) ||
             !(byte(rec, 1) == 3) ||
             !(byte(rec, 2) == 3) ||
-            !(5 + Tc.u16BeAt(rec, 3)) == Int64(rec.count) ||
+            !((5 + Tc.u16BeAt(rec, 3)) == Int64(rec.count)) ||
             Tc.u16BeAt(rec, 3) > maxCiphertext() ||
             cipher <= 0 ||
             sShs <= 0 ||
@@ -1925,7 +1925,7 @@ enum AcrTlsSansioCore {
             !(byte(recBytes, 0) == 23) ||
             !(byte(recBytes, 1) == 3) ||
             !(byte(recBytes, 2) == 3) ||
-            !(5 + Tc.u16BeAt(recBytes, 3)) == Int64(recBytes.count) ||
+            !((5 + Tc.u16BeAt(recBytes, 3)) == Int64(recBytes.count)) ||
             Tc.u16BeAt(recBytes, 3) > maxCiphertext()) {
             return failStep(ctx, "ERR_NET_PROTO")
         } else {
@@ -2141,7 +2141,7 @@ enum AcrTlsSansioCore {
     private static func extractChFirstKex(_ chRec: String) -> R.Result<(String, Int64, String), String> {
         if (Int64(chRec.count) < 50 ||
             !(byte(chRec, 0) == 22) ||
-            !(5 + Tc.u16BeAt(chRec, 3)) == Int64(chRec.count)) {
+            !((5 + Tc.u16BeAt(chRec, 3)) == Int64(chRec.count))) {
             return R.err("ERR_NET_PROTO")
         } else {
             let chMsg = sub(chRec, 5, Int64(chRec.count))

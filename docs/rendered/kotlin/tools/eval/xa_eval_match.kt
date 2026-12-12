@@ -248,7 +248,7 @@ fun xaeSmvIdSub(tps: Any?, acc: Any?): Any? {
 
 // Applies the compiler's alias pass to a declared type when the program has aliases (it skips the pass otherwise).
 fun xaeSmvExpandType(te: Any?, sub: Any?, tbl: Any?): Any? {
-    if (tbl[" al"] != null) {
+    if ((tbl[" al"]) != null) {
         return xaeSmvTa(te, sub, emptyMap(), tbl, 64L)
     } else {
         return te
@@ -562,10 +562,10 @@ fun xaeSmvCheckOrAlts(alts: Any?, ref: Any?, allowAdt: Any?, tbl: Any?): Any? {
         alts == null -> {
             return true
         }
-        run {
+        (run {
             val vs = xaeSmvFlatVars(listOf(alts.first), allowAdt, tbl, emptyMap())
-            (vs.size == ref.size && xaeVarKeysInP(mapKeys(vs), ref) != null)
-        } != null -> {
+            (vs.size == ref.size && (xaeVarKeysInP(mapKeys(vs), ref)) != null)
+        }) != null -> {
             return xaeSmvCheckOrAlts(alts.second, ref, allowAdt, tbl)
         }
         else -> {
@@ -710,7 +710,7 @@ fun xaeSmvAnyAdt(cls: Any?, tbl: Any?): Any? {
         !pairp(cls) -> {
             return null
         }
-        (pairp(cls.first) && xaeSmvAnyAdtPat(listOf(cls.first.first), tbl) != null) -> {
+        (pairp(cls.first) && (xaeSmvAnyAdtPat(listOf(cls.first.first), tbl)) != null) -> {
             return true
         }
         else -> {
@@ -798,13 +798,13 @@ fun xaeSmvOrCheck(stk: Any?, tname: Any?, tbl: Any?, hasg: Any?, preseen: Any?, 
                             !(v[0] == tname) -> {
                                 return xaeRaise("Match error: variant " + hn + " does not belong to data type " + tname)
                             }
-                            !(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0L)) != null) -> {
+                            !((xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0L))) != null) -> {
                                 return null
                             }
                             preseen.containsKey(hn) -> {
                                 return xaeRaise("Match error: duplicate pattern for variant " + hn)
                             }
-                            (!(hasg != null) && xaeSmvMemberP(p, seenpats) != null) -> {
+                            (!(hasg != null) && (xaeSmvMemberP(p, seenpats)) != null) -> {
                                 return xaeRaise("Match error: duplicate pattern for variant " + hn)
                             }
                             else -> {
@@ -814,7 +814,7 @@ fun xaeSmvOrCheck(stk: Any?, tname: Any?, tbl: Any?, hasg: Any?, preseen: Any?, 
                                     tbl,
                                     hasg,
                                     preseen,
-                                    if (!(hasg != null) && xaeSmvSimpleFieldsP(fargs, tbl) != null) (seen + (hn to true)) else seen,
+                                    if (!(hasg != null) && (xaeSmvSimpleFieldsP(fargs, tbl)) != null) (seen + (hn to true)) else seen,
                                     if (hasg != null) seenpats else Pair(p, seenpats),
                                     owild
                                 )
@@ -842,7 +842,7 @@ fun xaeSmvOrCheck(stk: Any?, tname: Any?, tbl: Any?, hasg: Any?, preseen: Any?, 
                     preseen.containsKey(sn) -> {
                         return xaeRaise("Match error: duplicate pattern for variant " + sn)
                     }
-                    (!(hasg != null) && xaeSmvMemberP(p, seenpats) != null) -> {
+                    (!(hasg != null) && (xaeSmvMemberP(p, seenpats)) != null) -> {
                         return xaeRaise("Match error: duplicate pattern for variant " + sn)
                     }
                     else -> {
@@ -916,13 +916,13 @@ fun xaeSmvAdtValidate(scls: Any?, tname: Any?, tbl: Any?, seen: Any?, seenpats: 
                                 !(v[0] == tname) -> {
                                     return xaeRaise("Match error: variant " + hn + " does not belong to data type " + tname)
                                 }
-                                !(xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0L)) != null) -> {
+                                !((xaeSmvChkArity(hn, v, xaeProperListLenLoop(fargs, 0L))) != null) -> {
                                     return null
                                 }
                                 seen.containsKey(hn) -> {
                                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
                                 }
-                                (!(hasg != null) && xaeSmvMemberP(pat, seenpats) != null) -> {
+                                (!(hasg != null) && (xaeSmvMemberP(pat, seenpats)) != null) -> {
                                     return xaeRaise("Match error: duplicate pattern for variant " + hn)
                                 }
                                 else -> {
@@ -930,7 +930,7 @@ fun xaeSmvAdtValidate(scls: Any?, tname: Any?, tbl: Any?, seen: Any?, seenpats: 
                                         scls.second,
                                         tname,
                                         tbl,
-                                        if (!(hasg != null) && xaeSmvSimpleFieldsP(fargs, tbl) != null) (seen + (hn to true)) else seen,
+                                        if (!(hasg != null) && (xaeSmvSimpleFieldsP(fargs, tbl)) != null) (seen + (hn to true)) else seen,
                                         if (hasg != null) seenpats else Pair(pat, seenpats),
                                         haswild
                                     )
@@ -956,7 +956,7 @@ fun xaeSmvAdtValidate(scls: Any?, tname: Any?, tbl: Any?, seen: Any?, seenpats: 
                         seen.containsKey(sn) -> {
                             return xaeRaise("Match error: duplicate pattern for variant " + sn)
                         }
-                        (!(hasg != null) && xaeSmvMemberP(pat, seenpats) != null) -> {
+                        (!(hasg != null) && (xaeSmvMemberP(pat, seenpats)) != null) -> {
                             return xaeRaise("Match error: duplicate pattern for variant " + sn)
                         }
                         else -> {
@@ -1146,7 +1146,7 @@ fun xaeSmvWildRowP(rows: Any?, tbl: Any?): Any? {
         rows == null -> {
             return null
         }
-        xaeSmvAllWildP(rows.first, tbl) != null -> {
+        (xaeSmvAllWildP(rows.first, tbl)) != null -> {
             return true
         }
         else -> {
@@ -1249,7 +1249,7 @@ fun xaeSmvFindCol(rows: Any?, c: Long, ncols: Long, tbl: Any?): Any? {
         c >= ncols -> {
             return -1L
         }
-        xaeSmvColNonwildP(rows, c, tbl) != null -> {
+        (xaeSmvColNonwildP(rows, c, tbl)) != null -> {
             return c
         }
         else -> {
@@ -1355,7 +1355,7 @@ fun xaeSmvExhaust(work: Any?, tbl: Any?, fntps: Any?): Any? {
             rows == null -> {
                 return null
             }
-            xaeSmvWildRowP(rows, tbl) != null -> {
+            (xaeSmvWildRowP(rows, tbl)) != null -> {
                 return xaeSmvExhaust(rem, tbl, fntps)
             }
             else -> {
@@ -1394,7 +1394,7 @@ fun xaeSmvCheckExhaust(vs: Any?, seen: Any?, tname: String, scls: Any?, targs: A
             val vn = vs.first[0]
             val rows = xaeSmvUngRows(scls, vn, null)
             if (rows != null &&
-                xaeSmvExhaust(listOf(Pair(rows, xaeSmvDomains(vs.first[2], drec[2], targs))), tbl, fntps) != null) {
+                (xaeSmvExhaust(listOf(Pair(rows, xaeSmvDomains(vs.first[2], drec[2], targs))), tbl, fntps)) != null) {
                 return xaeSmvCheckExhaust(vs.second, seen, tname, scls, targs, drec, tbl, fntps)
             } else {
                 return xaeRaise("Non-exhaustive match on " + tname + ": missing variant " + vn)
@@ -1602,7 +1602,7 @@ fun xaeSmvDistOrs(todo: Any?, done: Any?, cnt: Long): Any? {
 // into disjuncts lowered last-first, any other pattern is lowered as is.
 fun xaeSmvArmChk(pat: Any?, allowAdt: Any?, tbl: Any?): Any? {
     xaeT18ChkNoDfltInOr(pat, null)
-    if (xaeSmvHasOrVars(listOf(pat), allowAdt, tbl) != null) {
+    if ((xaeSmvHasOrVars(listOf(pat), allowAdt, tbl)) != null) {
         return xaeSmvPtChkList(reverse(xaeSmvDistOrs(listOf(pat), null, 0L)), allowAdt, tbl)
     } else {
         return xaeSmvPtChk(pat, allowAdt, tbl)
@@ -1682,7 +1682,7 @@ fun xaeSmvAdtPatChkList(pats: Any?, tbl: Any?): Any? {
 
 // Lowers a single ADT match arm: distributes variable-binding `or` subpatterns then checks each variant's field subpatterns.
 fun xaeSmvAdtArmChk(pat: Any?, tbl: Any?): Any? {
-    if (xaeSmvHasOrVars(listOf(pat), true, tbl) != null) {
+    if ((xaeSmvHasOrVars(listOf(pat), true, tbl)) != null) {
         return xaeSmvAdtPatChkList(reverse(xaeSmvDistOrs(listOf(pat), null, 0L)), tbl)
     } else {
         return xaeSmvAdtPatChk(pat, tbl)
@@ -1706,7 +1706,7 @@ fun xaeSmvMatch(scrut: Any?, cls: Any?, ctx: Any?): Any? {
     val scls0 = xaeSmvSplitAll(cls, null)
     val isTyped = xaeT18SmvTypedMatchP(scls0, tbl)
     val drec = if (isTyped != null) null else xaeSmvDetect(cls, tbl)
-    val allowAdt = (drec != null || xaeSmvAnyAdt(cls, tbl) != null)
+    val allowAdt = (drec != null || (xaeSmvAnyAdt(cls, tbl)) != null)
     val _d = xaeSmvCheckDups(scls0, allowAdt, tbl)
     if (drec == null) {
         return xaeSmvArmsChk(reverse(scls0), allowAdt, tbl)
@@ -1814,7 +1814,7 @@ fun xaeSmvAnyAdtRecv(pcls: Any?, tbl: Any?): Any? {
         pcls == null -> {
             return null
         }
-        xaeSmvAnyAdtPat(listOf(pcls.first[0]), tbl) != null -> {
+        (xaeSmvAnyAdtPat(listOf(pcls.first[0]), tbl)) != null -> {
             return true
         }
         else -> {
@@ -1936,7 +1936,7 @@ fun xaeSmvWalk(e: Any?, ctx: Any?): Any? {
                     xaeSmvWalkList(pr[2], ctx)
                     return xaeSmvRecvLoop(
                         reverse(pr[0]),
-                        ((xaeSmvDetectRecv(pr[0], rtbl)) != null || xaeSmvAnyAdtRecv(pr[0], rtbl) != null),
+                        ((xaeSmvDetectRecv(pr[0], rtbl)) != null || (xaeSmvAnyAdtRecv(pr[0], rtbl)) != null),
                         rtbl
                     )
                 }
@@ -2586,7 +2586,7 @@ fun xaeTraitTopoVisit(nm: String, nmap: Any?, path: Any?, done: Any?, acc: Any?)
         done.containsKey(nm) -> {
             return Pair(done, acc)
         }
-        xaeEffMemberP(nm, path) != null -> {
+        (xaeEffMemberP(nm, path)) != null -> {
             return xaeRaise("Trait error: supertrait cycle: " + xaeTraitCycleStr(path, nm, nm))
         }
         !nmap.containsKey(nm) -> {

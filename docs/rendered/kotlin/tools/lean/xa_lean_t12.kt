@@ -889,7 +889,7 @@ fun xalT12VlenSlotOkP(n: Any?, tmap: Any?): Boolean {
             tmap != null &&
             tmap.containsKey(n) &&
             xalTmapEntryIsZeroP(tmap[n]) != null) ||
-        xalT21cLinSlotOkP(n, tmap) != null)
+        (xalT21cLinSlotOkP(n, tmap)) != null)
 }
 
 // Is this internal kind a symbol-valued one? Both plain `sym` and a closed `(symset ...)` are
@@ -1115,7 +1115,7 @@ fun xalT14RefKindP(k: Any?): Boolean {
 fun xalT14RefKind(ty: Any?, tpEnv: Any?, smap: Any?, dmap: Any?): Any? {
     val base = xalTypeKindIn(cadr(ty), tpEnv, smap, dmap, null)
     val binder = cddr(ty).first
-    val vt = if (base == "int" || base == "str" || xalT12SymishP(base) || xalT21aNtKindP(base, smap) != null) (emptyMap() + (binder to base)) else null
+    val vt = if (base == "int" || base == "str" || xalT12SymishP(base) || (xalT21aNtKindP(base, smap)) != null) (emptyMap() + (binder to base)) else null
     val pred = if (vt == null) null else xalContractProp(xalT12Conj(cddr(ty).second), vt, emptyMap(), xalT21aRefTenv(base, smap, dmap))
     if (pred == null) {
         return null
@@ -1342,7 +1342,7 @@ private fun xalT14ProofGenericAdts(stk: List<Any?>, tenv: Any?, acc: Map<Any?, B
                 ty.first != null &&
                 xalTenvDmap(tenv)[ty.first] != null &&
                 xalProperListP(ty) != null &&
-                xalHasSymLoop(listOf(ty.second), "__xat_match_field") != null) -> {
+                (xalHasSymLoop(listOf(ty.second), "__xat_match_field")) != null) -> {
                 return xalT14ProofGenericAdts(xalRevAppend(ty, stk.second), tenv, (acc + (ty.first to true)))
             }
             else -> {
@@ -1414,7 +1414,7 @@ private fun xalT14DropTypes(fs: List<Any?>, acc: List<Any?>): List<Any?> {
         fs == null -> {
             return acc
         }
-        (pairp(fs.first) && xalnTagP(fs.first, "type") != null) -> {
+        (pairp(fs.first) && (xalnTagP(fs.first, "type")) != null) -> {
             return xalT14DropTypes(fs.second, acc)
         }
         else -> {
@@ -1483,7 +1483,7 @@ fun xalT14CheckUnextracted(parsed: List<Any?>, topOther: List<Any?>, defuns: Lis
     val fns = xalCollectReqNames(defuns, tenv, xalT14ProofFnNames(defuns, tenv, emptyMap()))
     val u0 = xalT14UnionNames(ctors, fns)
     val names0 = xalT14WithWrites(u0, ctors)
-    val names = if (xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)) != null) (((names0 + ("vec-set" to true)) + ("put" to true)) + ("map-put" to true)) else names0
+    val names = if ((xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) != null) (((names0 + ("vec-set" to true)) + ("put" to true)) + ("map-put" to true)) else names0
     if (names.size == 0L) {
         return Pair(true, null)
     } else {
@@ -1511,7 +1511,7 @@ fun xalT14WithWrites(names: Map<Any?, Boolean>, ctors: Map<Any?, Boolean>): Map<
 fun xalT14CheckUntypedCtors(defuns: List<Any?>, tsigs: Any?, tenv: Any?): Pair<Boolean, Any?> {
     val ctors = xalT14ProofCtorNames(tenv, defuns)
     val names0 = xalT14WithWrites(ctors, ctors)
-    val names = if (xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv)) != null) (((names0 + ("vec-set" to true)) + ("put" to true)) + ("map-put" to true)) else names0
+    val names = if ((xalT18HasRefinedTypesP(defuns, xalTenvRmap(tenv))) != null) (((names0 + ("vec-set" to true)) + ("put" to true)) + ("map-put" to true)) else names0
     if (names.size == 0L) {
         return xalT14CheckTypedProofSigs(defuns, tsigs, tenv)
     } else {

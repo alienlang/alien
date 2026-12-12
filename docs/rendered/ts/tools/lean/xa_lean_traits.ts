@@ -586,7 +586,7 @@ function xalT9cRwTraitCall(e: unknown, hn: string, env: ReadonlyMap<string, unkn
               )
               : cons(true, [cons(head(e), al_at(ar, 0n)), rt])
           ) : ((!(al_truthy(xalT9cConcreteTyP(rty, al_at(ctx, 7n))) ||
-            al_truthy(xalT9cContainerTyP(rty, al_at(ctx, 7n))))) ? cons(null, ("Trait error: unconstrained trait method call " + hn)) : ((!(al_at(ctx, 2n)).has((tlow + "/" + rkey))) ? cons(null, ("Trait error: missing impl of trait " + tlow + " for " + rkey)) : cons(true, [cons(xalT9cImplName(tlow, rkey, hn), al_at(ar, 0n)), rt]))))
+            al_truthy(xalT9cContainerTyP(rty, al_at(ctx, 7n))))) ? cons(null, ("Trait error: unconstrained trait method call " + hn)) : ((!((al_at(ctx, 2n)).has((tlow + "/" + rkey)))) ? cons(null, ("Trait error: missing impl of trait " + tlow + " for " + rkey)) : cons(true, [cons(xalT9cImplName(tlow, rkey, hn), al_at(ar, 0n)), rt]))))
         );
       })()
     );

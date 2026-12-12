@@ -1261,7 +1261,7 @@ fn xal_as_check_mem_expr(x: Vec<Val>, op: Symbol, n: i64, env: HashMap<String, S
                     fnm(xal_as_valid_name(nth(2, x))),
                     slnm(xal_as_check_slice_arg(nth(3, x), env, None))
                 ),
-                (if (!smap.contains_key(snm)) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!(al_at(smap.get(snm), 5)).contains_key(fnm)) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { xal_let_ok(
+                (if (!smap.contains_key(snm)) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!((al_at(smap.get(snm), 5)).contains_key(fnm))) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { xal_let_ok(
                     (st1(xal_as_check_expr(nth(4, x), sym("i64"), env, ctx, st)))(),
                     xal_as_mark_slice(st1, slnm, 1)
                 ) }) })
@@ -1390,7 +1390,7 @@ fn xal_as_check_expr_form(x: Vec<Val>, op: Symbol, n: i64, want: Symbol, env: Ha
         } else {
             xal_let_ok(
                 (snm(xal_as_valid_name(nth(1, x))))(fnm(xal_as_valid_name(nth(2, x)))),
-                (if (!(al_at(ctx, 1)).contains_key(snm)) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!(al_at((al_at(ctx, 1)).get(snm), 5)).contains_key(fnm)) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { cons(true, st) }) })
+                (if (!((al_at(ctx, 1)).contains_key(snm))) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!((al_at((al_at(ctx, 1)).get(snm), 5)).contains_key(fnm))) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { cons(true, st) }) })
             )
         }
     } else if (al_eq(op, sym("call-leaf")) && (n >= 2)) {
@@ -1586,7 +1586,7 @@ fn xal_as_check_mem_stmt(x: Vec<Val>, op: Symbol, n: i64, env: HashMap<String, S
                     fnm(xal_as_valid_name(nth(2, x))),
                     slnm(xal_as_check_slice_arg(nth(3, x), env, true))
                 ),
-                (if (!smap.contains_key(snm)) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!(al_at(smap.get(snm), 5)).contains_key(fnm)) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { xal_let_ok(
+                (if (!smap.contains_key(snm)) { cons(None, concat("Alien-S: unknown struct-layout ", snm)) } else { (if (!((al_at(smap.get(snm), 5)).contains_key(fnm))) { cons(None, concat("Alien-S: unknown field ", fnm, " in ", snm)) } else { xal_let_ok(
                     (st1(xal_as_check_i64_list(vec![nth(4, x), nth(5, x)], env, ctx, st)))(st2(xal_as_mark_slice(st1, slnm, 1))),
                     cons(true, cons(None, st2))
                 ) }) })
