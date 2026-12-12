@@ -413,6 +413,11 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -5029,10 +5034,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (xa_air_opt_st_count_callee(fc, "h_fix") == int64_t{1}) &&
     (xa_air_opt_st_count_callee(fc, "id_i") == int64_t{1}) &&
     (xa_air_opt_st_count_callee(fc, "lp_fix") == int64_t{1}));
-  return xa_air_opt_licm_st_fails(
+  return al_append(xa_air_opt_licm_st_fails(
     al_list(xa_air_opt_licm_st_check(ok, "c3-sl-fix-imm-loop-guards")),
     nullptr
-  );
+  ), xa_air_opt_r2_selftest());
 }
 
 /// True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow.

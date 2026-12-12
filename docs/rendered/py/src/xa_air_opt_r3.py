@@ -765,7 +765,15 @@ def xa_air_r3sd_scan_blk(iv: list[Any], i: int, n: int, src: int, blocks, idom, 
                         (
                             (
                                 (
-                                    (xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16) if (not (dn in frefs)) else None)
+                                    (
+                                        (
+                                            xa_air_r3sd_path_ok(tgt, src, blocks, idom, inst_tgts, 16)
+                                            if (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, tgt, dn)))
+                                            else None
+                                        )
+                                        if (not (dn in frefs))
+                                        else None
+                                    )
                                     if (xa_air_inst_attrs(ins) is None)
                                     else None
                                 )
@@ -816,11 +824,7 @@ def xa_air_r3sd_rebuild(blocks: list[Any], b: int, nb: int, strip_m, moved_m, ac
         blk = al_vec_ref(blocks, b)
         iv0 = (strip_m.get(b) if (b in strip_m) else xa_air_blk_insts(blk))
         mv = moved_m.get(b)
-        iv1 = (
-            iv0
-            if (mv is None)
-            else xa_air_list_to_vec(xa_append_fast(reverse(mv), reverse(xa_air_opt_gvn_prefix(iv0, 0, al_len(iv0), None))))
-        )
+        iv1 = (iv0 if (mv is None) else xa_air_r1_prepend_vec(reverse(mv), iv0, 0, al_len(iv0), None))
         nbk = (
             blk
             if ((not (b in strip_m)) and (mv is None))
@@ -942,13 +946,12 @@ def xa_air_r3ol_find(blocks: list[Any], b: int, nb: int, blkidx, pred_cnt):
 def xa_air_r3ol_reorder(blocks: list[Any], i: int, nb: int, after: int, mv: int, acc):
     if (i >= nb):
         return xa_air_list_to_vec(reverse(acc))
+    elif al_num_eq(i, mv):
+        return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, acc)
+    elif al_num_eq(i, after):
+        return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, cons(al_vec_ref(blocks, mv), cons(al_vec_ref(blocks, i), acc)))
     else:
-        if al_num_eq(i, mv):
-            return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, acc)
-        elif al_num_eq(i, after):
-            return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, cons(al_vec_ref(blocks, mv), cons(al_vec_ref(blocks, i), acc)))
-        else:
-            return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, cons(al_vec_ref(blocks, i), acc))
+        return xa_air_r3ol_reorder(blocks, al_wrap((i + 1)), nb, after, mv, cons(al_vec_ref(blocks, i), acc))
 
 def xa_air_opt_r3_order_latch_fn(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
@@ -3743,22 +3746,14 @@ def xa_air_r3pf_apply_blks(blks: list[Any], b: int, nb: int, mbid: int, mnm, pid
             if (nth(2, rt) is None)
             else xa_air_opt_licm_vec_append(iv, 0, al_len(iv), reverse(nth(2, rt)), None)
         )
-        nbk = (
-            xa_air_mk_blk(
-                b,
-                xa_air_blk_name(blk),
-                xa_append_fast(xa_air_blk_params(blk), [ndst]),
-                xa_air_r1_vec_slice(iv, 1, al_len(iv), None),
-                ntm,
-                xa_air_blk_attrs(blk)
-            )
-            if al_num_eq(b, mbid)
-            else (
-                xa_air_mk_blk(b, xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, xa_air_blk_attrs(blk))
-                if al_truthy(nth(1, rt))
-                else blk
-            )
-        )
+        nbk = (xa_air_mk_blk(
+            b,
+            xa_air_blk_name(blk),
+            xa_append_fast(xa_air_blk_params(blk), [ndst]),
+            xa_air_r1_vec_slice(iv, 1, al_len(iv), None),
+            ntm,
+            xa_air_blk_attrs(blk)
+        ) if al_num_eq(b, mbid) else (xa_air_mk_blk(b, xa_air_blk_name(blk), xa_air_blk_params(blk), niv, ntm, xa_air_blk_attrs(blk)) if al_truthy(nth(1, rt)) else blk))
         return xa_air_r3pf_apply_blks(blks, al_wrap((b + 1)), nb, mbid, mnm, pidx, bnm, off, ndst, lsrc, vt, cons(nbk, acc))
 
 # local
@@ -5411,11 +5406,7 @@ def xa_air_r3wg_once(fn):
                     ]
                 )
                 is_imm = al_eq(xa_air_v_op_tag(lim), sym("imm-i"))
-                l_op = (
-                    [sym("imm-i"), (al_wrap((xa_air_v_op_arg1(lim) - span)) if (xa_air_v_op_arg1(lim) >= span) else 0)]
-                    if al_truthy(is_imm)
-                    else (lim if al_num_eq(span, 0) else [sym("var"), lnm])
-                )
+                l_op = ([sym("imm-i"), (al_wrap((xa_air_v_op_arg1(lim) - span)) if (xa_air_v_op_arg1(lim) >= span) else 0)] if al_truthy(is_imm) else (lim if al_num_eq(span, 0) else [sym("var"), lnm]))
                 l_is = (
                     None
                     if (al_truthy(is_imm) or al_num_eq(span, 0))

@@ -580,21 +580,24 @@ def xa_air_sroa_cv_of(op, cv):
     else:
         return None
 
-# 2^k for 0 <= k < 62.
-def xa_air_sroa_pow2(k: int, acc: int):
+# Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+def xa_air_sroa_pow2(k: int, acc):
     if (k <= 0):
         return acc
     else:
-        return xa_air_sroa_pow2(al_wrap((k - 1)), al_wrap((acc * 2)))
+        return xa_air_sroa_pow2(al_wrap((k - 1)), (acc * 2))
 
-# Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+# Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 def xa_air_sroa_fold_i64(op, args, ci):
     a = xa_air_sroa_ci_of(nth(0, args), ci)
     k = xa_air_sroa_imm_int(nth(1, args))
     if ((a is None) or (k is None) or (a < 0) or (k < 0)):
         return None
-    elif (al_equal(op, "l.shr") and (k < 62)):
-        return al_wrap((a // xa_air_sroa_pow2(k, 1)))
+    elif (al_equal(op, "l.shr") and (k < 64)):
+        if (k >= 60):
+            return 0
+        else:
+            return (a >> (k & 63))
     elif al_equal(op, "l.and"):
         return (a & k)
     else:

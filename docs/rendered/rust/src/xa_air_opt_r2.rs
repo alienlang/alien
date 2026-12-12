@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 98 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4376,5 +4376,119 @@ pub fn xa_air_opt_r2_tvec_clean_fn(fn_: Val) -> Val {
             }
         }
     }
+}
+
+/// Build a valid verified AIR-L 2-load window fixture whose `b3` has a backedge from `b4` (`lh-attr` toggles `loop-header`).
+// local
+fn xa_air_opt_r2_st_l2_src(lh_attr: String) -> Val {
+    concat("(air-module r2_l2_back\n", "  (func l2_back ((m val ((kind u8-vec))) (x i64) (lim i64)) -> (i64) (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((m val ((kind u8-vec))) (x i64) (lim i64))\n", "      (= (ln i64) (l.load (type i64) m (i 3)))\n", "      (= (c1 b1) (l.ult x ln)) (br c1 (b2 x) (trapb)))\n", "    (block b2 ((p1 i64))\n", "      (= (ld1 i8) (l.loadx (type i8) m p1 (i 1) (i 11)))\n", "      (= (ex1 i64) (l.zext (type i64) ld1))\n", "      (= (x2 i64) (l.add x (i 1))) (= (c2 b1) (l.ult x2 ln)) (br c2 (b3 x2) (trapb)))\n", "    (block b3 ((p2 i64)) ", lh_attr, "\n", "      (= (ld2 i8) (l.loadx (type i8) m p2 (i 1) (i 11)))\n", "      (= (ex2 i64) (l.zext (type i64) ld2))\n", "      (= (sum i64) (l.add ex1 ex2)) (= (done b1) (l.ge sum lim)) (br done (exit sum) (b4)))\n", "    (block b4 () (= (nx i64) (l.and ex2 (i 7))) (jump (b3 nx)))\n", "    (block exit ((res i64)) (ret res))\n", "    (block trapb () (attrs cold) (trap (sym bounds)))))\n")
+}
+
+/// Check that `xa-air-opt-r1-load2-win-fn` rejects a `b3` with a backedge and keeps `xa-air-verify-mod` clean.
+// local
+fn xa_air_opt_r2_st_l2_ok_p(lh_attr: String) -> Val {
+    let p = xa_air_parse_str(xa_air_opt_r2_st_l2_src(lh_attr));
+    let m0 = (if al_truthy(&(xa_air_err_p(p))) { None } else { tail(p) });
+    let v0 = (if m0.is_none() { None } else { xa_air_verify_mod(m0) });
+    let f0 = (if m0.is_none() { None } else { head(xa_air_mod_funcs(m0)) });
+    let f1 = (if f0.is_none() { None } else { xa_air_opt_r1_load2_win_fn(f0) });
+    let v1 = if f1.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("r2_l2_back", None, vec![f1], None))
+    };
+    (
+        (!v0.is_none()) &&
+        (
+            (!head(v0).is_none()) &&
+            (
+                (!v1.is_none()) &&
+                ((!head(v1).is_none()) && (xa_air_fn_blocks(f1).len() == xa_air_fn_blocks(f0).len()))
+            )
+        )
+    )
+}
+
+/// Check that `xa-air-opt-r3-sink-dom-fn` preserves leading `h.refine` pinned-op prefix when sinking into a block.
+// local
+fn xa_air_opt_r2_st_r3sd_ok_p() -> Val {
+    let s = concat("(air-module r2_r3sd_pin\n", "  (func sink_pin ((v val) (x i64) (c b1)) -> (i64) (attrs (effects read) loop-opt)\n", "    (block entry ((v val) (x i64) (c b1))\n", "      (= (k i64) (l.add x (i 7))) (br c (hot) (cold)))\n", "    (block hot ()\n", "      (= (vr val) (h.refine v (fact (kind vec))))\n", "      (= (ln i64) (l.load (type i64) vr (i 3)))\n", "      (= (res i64) (l.add ln k)) (ret res))\n", "    (block cold () (ret (i 0)))))\n");
+    let p = xa_air_parse_str(s);
+    let m0 = (if al_truthy(&(xa_air_err_p(p))) { None } else { tail(p) });
+    let v0 = (if m0.is_none() { None } else { xa_air_verify_mod(m0) });
+    let f0 = (if m0.is_none() { None } else { head(xa_air_mod_funcs(m0)) });
+    let f1 = (if f0.is_none() { None } else { xa_air_opt_r3_sink_dom_fn(f0) });
+    let v1 = if f1.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("r2_r3sd_pin", None, vec![f1], None))
+    };
+    ((!v0.is_none()) && ((!head(v0).is_none()) && ((!v1.is_none()) && (!head(v1).is_none()))))
+}
+
+/// Soundness regressions: (1) SROA `l.shr` by 60/61/63 on non-negative fixnums folds to 0 without 61-bit wrap or div-by-zero,
+/// (2) R1-H `load2-win` rejects loop-header/backedge `B3` blocks so `B2` dominance of `nb3` stays intact, and
+/// (3) R3-W1B `sink-dom` inserts sunk defs after leading `h.refine` pinned ops instead of breaking the pinned prefix.
+pub fn xa_air_opt_r2_selftest() -> Val {
+    let sroa_u_ok = (
+        (xa_air_sroa_pow2(59, 1) == 576460752303423488) &&
+        (
+            (xa_air_sroa_pow2(60, 1) == 1152921504606846976) &&
+            (
+                (xa_air_sroa_pow2(61, 1) == 2305843009213693952) &&
+                (
+                    (xa_air_sroa_fold_i64(
+                        "l.shr",
+                        vec![vec![sym("imm-i"), 1152921504606846975], vec![sym("imm-i"), 59]],
+                        HashMap::new()
+                    ) == 1) &&
+                    (
+                        (xa_air_sroa_fold_i64("l.shr", vec![vec![sym("imm-i"), 104], vec![sym("imm-i"), 60]], HashMap::new()) == 0) &&
+                        (
+                            (xa_air_sroa_fold_i64(
+                                "l.shr",
+                                vec![vec![sym("imm-i"), 1152921504606846975], vec![sym("imm-i"), 60]],
+                                HashMap::new()
+                            ) == 0) &&
+                            (
+                                (xa_air_sroa_fold_i64(
+                                    "l.shr",
+                                    vec![vec![sym("imm-i"), 1152921504606846975], vec![sym("imm-i"), 61]],
+                                    HashMap::new()
+                                ) == 0) &&
+                                (xa_air_sroa_fold_i64(
+                                    "l.shr",
+                                    vec![vec![sym("imm-i"), 1152921504606846975], vec![sym("imm-i"), 63]],
+                                    HashMap::new()
+                                ) == 0)
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+    let s_sr = concat("(air-module r2_sroa_shr\n", "  (func sroa_shr61 ((x val)) -> (i64) (attrs (effects read alloc) loop-opt)\n", "    (block entry ((x val))\n", "      (= (v val) (h.vec.new x))\n", "      (= (hdr i64) (l.load (type i64) v (i -5)))\n", "      (= (q60 i64) (l.shr hdr (i 60))) (= (q61 i64) (l.shr hdr (i 61)))\n", "      (= (c0 b1) (l.eq q60 (i 0))) (br c0 (ok) (bad)))\n", "    (block ok () (ret q61))\n", "    (block bad () (ret (i 99)))))\n");
+    let p_sr = xa_air_parse_str(s_sr);
+    let m_sr = (if al_truthy(&(xa_air_err_p(p_sr))) { None } else { tail(p_sr) });
+    let f_sr = (if m_sr.is_none() { None } else { xa_air_opt_sroa_fn(head(xa_air_mod_funcs(m_sr))) });
+    let v_sr = if f_sr.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("r2_sroa_shr", None, vec![f_sr], None))
+    };
+    let sroa_ok = (if al_truthy(&(sroa_u_ok)) { ((!v_sr.is_none()) && (!head(v_sr).is_none())) } else { None });
+    let l2_lh_ok = xa_air_opt_r2_st_l2_ok_p("(attrs loop-header)");
+    let l2_be_ok = xa_air_opt_r2_st_l2_ok_p("");
+    let sd_pin_ok = xa_air_opt_r2_st_r3sd_ok_p();
+    xa_air_opt_licm_st_fails(
+        vec![
+            xa_air_opt_licm_st_check(sroa_ok, "sroa-shr60-shr61-no-wrap-div0"),
+            xa_air_opt_licm_st_check(l2_lh_ok, "r1-l2-reject-loop-header-b3"),
+            xa_air_opt_licm_st_check(l2_be_ok, "r1-l2-reject-unmarked-backedge-b3"),
+            xa_air_opt_licm_st_check(sd_pin_ok, "r3-sink-dom-after-pinned-refine")
+        ],
+        None
+    )
 }
 
