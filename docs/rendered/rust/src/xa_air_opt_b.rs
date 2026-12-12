@@ -1554,20 +1554,8 @@ fn xa_air_opt_l_dp_fn_nogc_p(blocks: Vec<Val>, b: i64, nb: i64) -> Val {
 fn xa_air_opt_l_dp_pure_st(st: Val, nogc_notc_p: Val) -> Val {
     let pm = al_at(st, 4);
     let am = al_at(st, 5);
-    let pm1 = if al_truthy(&(nogc_notc_p)) {
-        pm
-    } else {
-        if (pm.len() == 0) {
-            pm
-        } else {
-            xa_air_opt_dp_keep_ptr_inv(map_keys(pm), pm, HashMap::new())
-        }
-    };
-    let am1 = if al_truthy(&(nogc_notc_p)) {
-        am
-    } else {
-        (if (am.len() == 0) { am } else { xa_air_opt_dp_keep_vl(map_keys(am), am, HashMap::new()) })
-    };
+    let pm1 = (if al_truthy(&(nogc_notc_p)) { pm } else { (if (pm.len() == 0) { pm } else { xa_air_opt_dp_keep_ptr_inv(map_keys(pm), pm, HashMap::new()) }) });
+    let am1 = (if al_truthy(&(nogc_notc_p)) { am } else { (if (am.len() == 0) { am } else { xa_air_opt_dp_keep_vl(map_keys(am), am, HashMap::new()) }) });
     vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), pm1, am1, al_at(st, 6), al_at(st, 7)]
 }
 
@@ -2177,7 +2165,16 @@ pub fn xa_air_opt_l_dp_insts(insts: Vec<Val>, i: i64, n: i64, st: Val, gsubst: V
             (op == "call.rt") &&
             pairp(tail(args)) &&
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
-            al_truthy(&(xa_air_opt_dp_len_pres_rt_p(xa_air_v_callee_name(args))))) { xa_air_v_op_arg1(nth(1, args)) } else { None }) });
+            al_truthy(&({
+                let rtn = xa_air_v_callee_name(args);
+                al_or(
+                    xa_air_opt_dp_len_pres_rt_p(rtn),
+                    || (
+                        ((rtn == "rt_fbip_vec_set") || (rtn == "rt_b_vec_set")) &&
+                        ptr_m0a.contains_key(concat("s104:", xa_air_opt_dp_ref_get(xa_air_v_op_arg1(nth(1, args)), ptr_m0a)))
+                    )
+                )
+            }))) { xa_air_v_op_arg1(nth(1, args)) } else { None }) });
         let ptr_m0 = if ref_src.is_none() {
             ptr_m0a
         } else {

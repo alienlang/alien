@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2871,6 +2871,30 @@ function xaAirDpVecKindP(fs: unknown): unknown {
   }
 }
 
+/** True when `fs` proves a packed vector kind (excluding plain `vec` which admits raw structs 120/152) whose element count always lives at `+3`. */
+// local
+function xaAirDpPackedVecKindP(fs: unknown): unknown {
+  if ((fs === null)) {
+    return null;
+  } else if ((pairp(head(fs)) &&
+    al_equal(al_str(head(head(fs))), "kind") &&
+    pairp(tail(head(fs))) &&
+    al_truthy((() => {
+      const k = al_str(nth(1n, head(fs)));
+      return (
+        al_equal(k, "i64-vec") ||
+        (
+          al_equal(k, "i32-vec") ||
+          (al_equal(k, "f64-vec") || (al_equal(k, "f32-vec") || al_equal(k, "u8-vec")))
+        )
+      );
+    })()))) {
+    return true;
+  } else {
+    return xaAirDpPackedVecKindP(tail(fs));
+  }
+}
+
 /** Largest power-of-two factor <= 2^16 dividing nonzero mask `m` (so every value matching `m` is a multiple of it). */
 export function xaAirOptKbLowStep(m: unknown, step: bigint): unknown {
   if (((step >= 65536n) || (!(al_mod(m, al_wrap((step * 2n))) === 0n)))) {
@@ -2934,7 +2958,7 @@ export function xaAirOptDpFastSub(one: unknown, op: unknown, dty: unknown, args:
     const k = (al_truthy(vk) ? xaAirDpLenIsFact(fs) : null);
     if ((!(k === null))) {
       return cons(sym("imm"), k);
-    } else if ((al_truthy(vk) ||
+    } else if ((al_truthy(xaAirDpPackedVecKindP(fs)) ||
       ((al_len(ptrM) > 0n) && (ptrM.has(("s104:" + vn)) || ptrM.has(("s104:" + rv)))))) {
       const ck = ("vl:" + rv);
       const hit = (addM0.get(ck) ?? null);

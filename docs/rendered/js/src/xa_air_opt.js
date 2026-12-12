@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2510,7 +2510,10 @@ function xaAirOptLDpSrngEdgeShl(cinfo, pol, valtbl, ptrM, srng) {
   }
 }
 
-/** True when runtime routine `rtn` returns a fixed-length vector with identical subtag and element count as arg 0. */
+/**
+ * True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
+ * Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
+ */
 function xaAirOptDpLenPresRtP(rtn) {
   return (
     stringp(rtn) &&
@@ -2554,13 +2557,7 @@ function xaAirOptDpLenPresRtP(rtn) {
                                           al_equal(rtn, "rt_fbip_i32_vec_set") ||
                                           (
                                             al_equal(rtn, "rt_b_i32_vec_set") ||
-                                            (
-                                              al_equal(rtn, "rt_fbip_f32_vec_set") ||
-                                              (
-                                                al_equal(rtn, "rt_b_f32_vec_set") ||
-                                                (al_equal(rtn, "rt_fbip_vec_set") || al_equal(rtn, "rt_b_vec_set"))
-                                              )
-                                            )
+                                            (al_equal(rtn, "rt_fbip_f32_vec_set") || al_equal(rtn, "rt_b_f32_vec_set"))
                                           )
                                         )
                                       )
@@ -2719,20 +2716,21 @@ function xaAirPwfJumpTgt(blk, blkidx, nargs) {
 
 /** Fast-store tail `(j-id . p-extra-or-nil)` of site `s`: accepts 1-block `P -> J(v)` or 2-block `P -> P2 -> J(v)`. */
 // local
-function xaAirPwfPTail(p, v, blocks, blkidx, preds) {
+function xaAirPwfPTail(p, v, blocks, blkidx, preds, irr) {
   const jp1 = xaAirPwfJumpTgt(al_vec_ref(blocks, p), blkidx, 1n);
   if ((pairp(jp1) && numberp(head(jp1)) && al_equal(xaAirPwfVar(head(tail(jp1))), v))) {
     return cons(head(jp1), null);
   } else {
     const jp0 = xaAirPwfJumpTgt(al_vec_ref(blocks, p), blkidx, 0n);
     const p2 = ((pairp(jp0) && numberp(head(jp0))) ? head(jp0) : null);
-    const ep = ((p2 === null) ? null : xaAirPwfSolePred(preds, p2));
+    const ep = (((p2 === null) || irr.has(p2)) ? null : xaAirPwfSolePred(preds, p2));
     const b2 = ((pairp(ep) && (nth(0n, ep) === p)) ? al_vec_ref(blocks, p2) : null);
     const jp2 = ((b2 === null) ? null : xaAirPwfJumpTgt(b2, blkidx, 1n));
     if ((pairp(jp2) &&
       numberp(head(jp2)) &&
       al_equal(xaAirPwfVar(head(tail(jp2))), v) &&
       (xaAirBlkParams(b2) === null) &&
+      (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b2), "handler")))) &&
       al_truthy(xaAirPwfChainInstsOkP(xaAirBlkInsts(b2), 0n, xaAirVNinsts(xaAirBlkInsts(b2)))))) {
       return cons(head(jp2), p2);
     } else {
@@ -2743,11 +2741,11 @@ function xaAirPwfPTail(p, v, blocks, blkidx, preds) {
 
 /** Join info `(j-id j-param p-extra-or-nil)` of site `s` when `P` (1 or 2 blocks) and `F` join into 2-pred val-param `J`. */
 // local
-function xaAirPwfSiteJoin(s, blocks, blkidx, preds) {
+function xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr) {
   const p = nth(2n, s);
   const f = nth(3n, s);
   const v = nth(4n, s);
-  const pt = xaAirPwfPTail(p, v, blocks, blkidx, preds);
+  const pt = xaAirPwfPTail(p, v, blocks, blkidx, preds, irr);
   const jf = xaAirPwfJumpTgt(al_vec_ref(blocks, f), blkidx, 1n);
   if ((pairp(pt) && pairp(jf) && numberp(head(jf)) && al_equal(head(pt), head(jf)))) {
     const j = head(pt);
@@ -2757,6 +2755,7 @@ function xaAirPwfSiteJoin(s, blocks, blkidx, preds) {
     if (((xaListLen(ps) === 1n) &&
       al_equal(al_str(xaAirVParamType(head(ps))), "val") &&
       (xaListLen(es) === 2n) &&
+      (!irr.has(j)) &&
       (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(jb), "handler")))))) {
       return [j, xaAirVParamName(head(ps)), tail(pt)];
     } else {
@@ -2769,8 +2768,8 @@ function xaAirPwfSiteJoin(s, blocks, blkidx, preds) {
 
 /** Next site `(s2 j-in j-out p2-extra-or-nil)` linked after `s` through `J` (and optional `J -> H2`), else nil. */
 // local
-function xaAirPwfChainNext(s, blocks, blkidx, preds, uses, hsite) {
-  const jn = xaAirPwfSiteJoin(s, blocks, blkidx, preds);
+function xaAirPwfChainNext(s, blocks, blkidx, preds, irr, uses, hsite) {
+  const jn = xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr);
   if ((jn === null)) {
     return null;
   } else {
@@ -2783,12 +2782,13 @@ function xaAirPwfChainNext(s, blocks, blkidx, preds, uses, hsite) {
     const h2 = ((!(s2a === null)) ? j : (al_truthy(xaAirPwfChainInstsOkP(ji, 0n, jni)) ? (() => {
       const jt = xaAirPwfJumpTgt(jb, blkidx, 0n);
       const t0 = (pairp(jt) ? head(jt) : null);
-      const ep = (numberp(t0) ? xaAirPwfSolePred(preds, t0) : null);
+      const ep = ((numberp(t0) && (!irr.has(t0))) ? xaAirPwfSolePred(preds, t0) : null);
       if ((numberp(t0) &&
         (!((hsite.get(t0) ?? null) === null)) &&
         pairp(ep) &&
         (nth(0n, ep) === j) &&
-        (xaAirBlkParams(al_vec_ref(blocks, t0)) === null))) {
+        (xaAirBlkParams(al_vec_ref(blocks, t0)) === null) &&
+        (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, t0)), "handler")))))) {
         return t0;
       } else {
         return null;
@@ -2798,10 +2798,12 @@ function xaAirPwfChainNext(s, blocks, blkidx, preds, uses, hsite) {
     if (((s2 === null) ||
       (h2 === nth(0n, s)) ||
       (!(al_equal(nth(4n, s2), vj))) ||
-      (!(al_eq(nth(5n, s2), nth(5n, s)))))) {
+      (!(al_eq(nth(5n, s2), nth(5n, s)))) ||
+      irr.has(nth(2n, s2)) ||
+      al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blocks, nth(2n, s2))), "handler")))) {
       return null;
     } else {
-      const jn2 = xaAirPwfSiteJoin(s2, blocks, blkidx, preds);
+      const jn2 = xaAirPwfSiteJoin(s2, blocks, blkidx, preds, irr);
       const hb2 = al_vec_ref(blocks, h2);
       const hi2 = xaAirBlkInsts(hb2);
       const hn2 = xaAirVNinsts(hi2);
@@ -2831,16 +2833,16 @@ function xaAirPwfHsiteMap(sites, m) {
 
 /** Build edge maps `(next-m . prev-m)` over `sites` keyed by site `h`. */
 // local
-function xaAirPwfChainEdges(sites, blocks, blkidx, preds, uses, hsite, nm, pm) {
+function xaAirPwfChainEdges(sites, blocks, blkidx, preds, irr, uses, hsite, nm, pm) {
   if ((sites === null)) {
     return cons(nm, pm);
   } else {
     const s = head(sites);
-    const nx = xaAirPwfChainNext(s, blocks, blkidx, preds, uses, hsite);
+    const nx = xaAirPwfChainNext(s, blocks, blkidx, preds, irr, uses, hsite);
     if ((nx === null)) {
-      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, uses, hsite, nm, pm);
+      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, nm, pm);
     } else {
-      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, uses, hsite, mapPut(nm, nth(0n, s), nx), mapPut(pm, nth(0n, head(nx)), true));
+      return xaAirPwfChainEdges(tail(sites), blocks, blkidx, preds, irr, uses, hsite, mapPut(nm, nth(0n, s), nx), mapPut(pm, nth(0n, head(nx)), true));
     }
   }
 }
@@ -2919,7 +2921,7 @@ function xaAirPwfChainNoescP(steps, blocks, uses, lu) {
   }
 }
 
-/** Clone `insts[i..n)` with fresh `pfc_*` destinations and operand map `sub`, returning `(rev-acc sub fl)`. */
+/** Clone `insts[i..n)` with fresh `pfc_*` destinations, operand map `sub`, and rewritten `len-of` facts, returning `(rev-acc sub fl)`. */
 // local
 function xaAirPwfCloneInsts(insts, i, n, sub, fl, acc) {
   if ((i >= n)) {
@@ -2928,18 +2930,14 @@ function xaAirPwfCloneInsts(insts, i, n, sub, fl, acc) {
     const ins = xaAirVInstAt(insts, i);
     const ds = xaAirInstDsts(ins);
     const nargs = xaAirOptSubstOps(xaAirInstArgs(ins), sub, null);
+    const fs = xaAirInstFacts(ins);
+    const nfs = (
+      (pairp(fs) && al_truthy(xaAirOptSubstFactsNeedP(fs, sub)))
+        ? xaAirOptSubstFacts(fs, sub, null)
+        : fs
+    );
     if ((ds === null)) {
-      return xaAirPwfCloneInsts(insts, al_wrap((i + 1n)), n, sub, fl, cons(
-        xaAirMkInst(
-          null,
-          xaAirInstOp(ins),
-          nargs,
-          xaAirInstFacts(ins),
-          xaAirInstSrc(ins),
-          xaAirInstAttrs(ins)
-        ),
-        acc
-      ));
+      return xaAirPwfCloneInsts(insts, al_wrap((i + 1n)), n, sub, fl, cons(xaAirMkInst(null, xaAirInstOp(ins), nargs, nfs, xaAirInstSrc(ins), xaAirInstAttrs(ins)), acc));
     } else {
       const d0 = head(ds);
       const old = xaAirVDstName(d0);
@@ -2949,7 +2947,7 @@ function xaAirPwfCloneInsts(insts, i, n, sub, fl, acc) {
         [[nw, xaAirVDstType(d0)]],
         xaAirInstOp(ins),
         nargs,
-        xaAirInstFacts(ins),
+        nfs,
         xaAirInstSrc(ins),
         xaAirInstAttrs(ins)
       );
@@ -2999,24 +2997,24 @@ function xaAirPwfFuseSteps(steps, blocks, uses, v0, sub, fl, acc, lastJ) {
 
 /** Fuse straight-line chains (`>= 3` sites) in `sites` into single check-free fast-path blocks (`(hmap . fl)`). */
 // local
-function xaAirPwfFuseLoop(sites, blocks, blkidx, preds, uses, nm, pm, hmap, fl) {
+function xaAirPwfFuseLoop(sites, blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl) {
   if ((sites === null)) {
     return cons(hmap, fl);
   } else {
     const s = head(sites);
     const h = nth(0n, s);
     if ((pm.has(h) || (!nm.has(h)))) {
-      return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+      return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
     } else {
       const steps = xaAirPwfChainWalk(s, nm, mapPut(new Map(), h, true), null);
       if ((xaListLen(steps) < 2n)) {
-        return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+        return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
       } else {
         const cbs = xaAirPwfChainBlks(steps, null);
         const lu = xaAirPwfLocalUses(blocks, cbs, new Map());
-        const jn1 = xaAirPwfSiteJoin(s, blocks, blkidx, preds);
+        const jn1 = xaAirPwfSiteJoin(s, blocks, blkidx, preds, irr);
         if (((jn1 === null) || (!(al_truthy(xaAirPwfChainNoescP(steps, blocks, uses, lu)))))) {
-          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hmap, fl);
+          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hmap, fl);
         } else {
           const p1 = ((nth(2n, jn1) === null) ? nth(2n, s) : nth(2n, jn1));
           const pb1 = al_vec_ref(blocks, p1);
@@ -3040,7 +3038,7 @@ function xaAirPwfFuseLoop(sites, blocks, blkidx, preds, uses, nm, pm, hmap, fl) 
             xaAirBlkAttrs(pb1)
           );
           const hm1 = mapPut(xaAirPwfColdIds(cbs, blocks, hmap), p1, np1);
-          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, uses, nm, pm, hm1, nth(1n, fr));
+          return xaAirPwfFuseLoop(tail(sites), blocks, blkidx, preds, irr, uses, nm, pm, hm1, nth(1n, fr));
         }
       }
     }
@@ -3051,13 +3049,13 @@ function xaAirPwfFuseLoop(sites, blocks, blkidx, preds, uses, nm, pm, hmap, fl) 
  * Fuse straight-line chains of `>= 3` inline FBIP updates on one container into a single check-free fast block
  * (slow path falls through the untouched original chain, marked `"pwf-cold"`). Returns `fn` unchanged if none match.
  */
-function xaAirPwfFuseChains(fn, blocks, nb, blkidx, preds, uses, sites) {
+function xaAirPwfFuseChains(fn, blocks, nb, blkidx, preds, irr, uses, sites) {
   const hsite = xaAirPwfHsiteMap(sites, new Map());
-  const ep = xaAirPwfChainEdges(sites, blocks, blkidx, preds, uses, hsite, new Map(), new Map());
+  const ep = xaAirPwfChainEdges(sites, blocks, blkidx, preds, irr, uses, hsite, new Map(), new Map());
   if ((al_len(head(ep)) === 0n)) {
     return fn;
   } else {
-    const fr = xaAirPwfFuseLoop(sites, blocks, blkidx, preds, uses, head(ep), tail(ep), new Map(), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()]);
+    const fr = xaAirPwfFuseLoop(sites, blocks, blkidx, preds, irr, uses, head(ep), tail(ep), new Map(), [0n, null, xaAirFnValtbl(fn), blkidx, new Map()]);
     if ((al_len(head(fr)) === 0n)) {
       return fn;
     } else {
@@ -3791,6 +3789,224 @@ function xaAirOptLicmSinkSelftest() {
       ],
       null
     );
+  }
+}
+
+/** Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`). */
+function xaAirPwfRoRtOkP(rtn) {
+  return (
+    stringp(rtn)
+      ? al_or(
+        stringEqAt(rtn, 0n, "rt_err_"),
+        () => al_or(
+          stringEqAt(rtn, 0n, "rt_prim_oob"),
+          () => al_or(
+            stringEqAt(rtn, 0n, "rt_w1d_err_"),
+            () => (
+              al_equal(rtn, "rt_sb_stack_err") ||
+              (
+                al_equal(rtn, "rt_b_u8_vec_ref") ||
+                (
+                  al_equal(rtn, "rt_b_i32_vec_ref") ||
+                  (
+                    al_equal(rtn, "rt_b_u8_vec_u16_at") ||
+                    (
+                      al_equal(rtn, "rt_b_u8_vec_u32_at") ||
+                      (
+                        al_equal(rtn, "rt_b_u8_vec_u56_at") ||
+                        (
+                          al_equal(rtn, "rt_b_u8_vec_len") ||
+                          (
+                            al_equal(rtn, "rt_b_i32_vec_len") ||
+                            (
+                              al_equal(rtn, "rt_b_i64_vec_len") ||
+                              (al_equal(rtn, "rt_b_f64_vec_len") || al_equal(rtn, "rt_b_f32_vec_len"))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`. */
+function xaAirPwfRoScanInsts(insts, i, n, cs) {
+  if ((i >= n)) {
+    return cons(true, cs);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = xaAirPwfOp(ins);
+    const args = xaAirInstArgs(ins);
+    if ((al_truthy(xaAirPwfSafeOpP(op)) &&
+      (!(al_equal(op, "l.store"))) &&
+      (!(al_equal(op, "l.storex"))))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);
+    } else if ((al_equal(op, "call.rt") && pairp(args) && al_truthy(xaAirPwfRoRtOkP(xaAirVCalleeName(args))))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cs);
+    } else if ((al_equal(op, "call") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
+      return xaAirPwfRoScanInsts(insts, al_wrap((i + 1n)), n, cons(al_str(xaAirVOpArg1(head(args))), cs));
+    } else {
+      return cons(null, null);
+    }
+  }
+}
+
+/** Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`. */
+function xaAirPwfRoScanBlks(blocks, b, nb, cs) {
+  if ((b >= nb)) {
+    return cons(true, cs);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    if (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"))) {
+      return cons(null, null);
+    } else {
+      const ir = xaAirPwfRoScanInsts(xaAirBlkInsts(blk), 0n, xaAirVNinsts(xaAirBlkInsts(blk)), cs);
+      if ((!al_truthy(head(ir)))) {
+        return cons(null, null);
+      } else if ((al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable"))) {
+        return xaAirPwfRoScanBlks(blocks, al_wrap((b + 1n)), nb, tail(ir));
+      } else if ((al_equal(top, "tailcall") && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))) {
+        return xaAirPwfRoScanBlks(blocks, al_wrap((b + 1n)), nb, cons(al_str(xaAirVOpArg1(head(targs))), tail(ir)));
+      } else {
+        return cons(null, null);
+      }
+    }
+  }
+}
+
+/** Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`). */
+function xaAirPwfRoCands(fns, acc) {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = (vecp(blks) ? al_len(blks) : 0n);
+    const ok0 = (al_bool((nb > 0n)) && al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "acr-preempt"))))));
+    const sr = (al_truthy(ok0) ? xaAirPwfRoScanBlks(blks, 0n, nb, null) : cons(null, null));
+    return xaAirPwfRoCands(tail(fns), (al_truthy(head(sr)) ? mapPut(acc, al_str(xaAirFnName(fn)), tail(sr)) : acc));
+  }
+}
+
+/** True when every callee name in `cs` is present in candidate map `m`. */
+function xaAirPwfRoCsInP(cs, m) {
+  if ((cs === null)) {
+    return true;
+  } else if ((!m.has(head(cs)))) {
+    return null;
+  } else {
+    return xaAirPwfRoCsInP(tail(cs), m);
+  }
+}
+
+/** Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`. */
+function xaAirPwfRoPrune(ks, m, chg) {
+  if ((ks === null)) {
+    return cons(m, chg);
+  } else {
+    const nm = head(ks);
+    if (al_truthy(xaAirPwfRoCsInP((m.get(nm) ?? null), m))) {
+      return xaAirPwfRoPrune(tail(ks), m, chg);
+    } else {
+      return xaAirPwfRoPrune(tail(ks), mapDel(m, nm), true);
+    }
+  }
+}
+
+/** Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions. */
+function xaAirPwfRoFnsGfp(fns) {
+  return xaAirPwfRoGfpLoop(xaAirPwfRoCands(fns, new Map()), 16n);
+}
+
+/** Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed). */
+function xaAirPwfRoGfpLoop(m, rounds) {
+  if ((rounds <= 0n)) {
+    return new Map();
+  } else {
+    const pr = xaAirPwfRoPrune(mapKeys(m), m, null);
+    if (al_truthy(tail(pr))) {
+      return xaAirPwfRoGfpLoop(head(pr), al_wrap((rounds - 1n)));
+    } else {
+      return head(pr);
+    }
+  }
+}
+
+/** Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`. */
+function xaAirPtwMarkCargs(cplist, cargs, vps, used) {
+  if ((cplist === null)) {
+    return used;
+  } else {
+    const ca = nth(head(head(cplist)), cargs);
+    const cv = ((ca === null) ? null : xaAirPwfVar(ca));
+    return xaAirPtwMarkCargs(tail(cplist), cargs, vps, xaAirPtwMarkVp(vps, cv, used));
+  }
+}
+
+/** Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`. */
+function xaAirPtwMarkVp(vps, cv, used) {
+  if (((vps === null) || (cv === null))) {
+    return used;
+  } else if (al_equal(tail(head(vps)), cv)) {
+    return mapPut(used, head(head(vps)), true);
+  } else {
+    return xaAirPtwMarkVp(tail(vps), cv, used);
+  }
+}
+
+/** Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots. */
+function xaAirPtwCallerUsed(cs, cands, vps, used) {
+  if ((cs === null)) {
+    return used;
+  } else {
+    const c = head(cs);
+    const cr = (cands.get(head(tail(c))) ?? null);
+    return xaAirPtwCallerUsed(tail(cs), cands, vps, ((cr === null) ? used : xaAirPtwMarkCargs(al_vec_ref(cr, 1n), tail(tail(c)), vps, used)));
+  }
+}
+
+/** Filter `vps` in original parameter order to entries whose index is present in `used`. */
+function xaAirPtwFilterVps(vps, used, acc) {
+  if ((vps === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirPtwFilterVps(tail(vps), used, (used.has(head(head(vps))) ? cons(head(vps), acc) : acc));
+  }
+}
+
+/** Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params. */
+function xaAirPtwInferCallerPl(cs, cands, vps, pl0, sites, nnp) {
+  if ((pairp(sites) || (!pairp(tail(vps))))) {
+    if (((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp))) {
+      return vps;
+    } else {
+      return pl0;
+    }
+  } else {
+    const sub = xaAirPtwFilterVps(vps, xaAirPtwCallerUsed(cs, cands, vps, new Map()), null);
+    if (pairp(sub)) {
+      return sub;
+    } else if (((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp))) {
+      return vps;
+    } else {
+      return pl0;
+    }
   }
 }
 

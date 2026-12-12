@@ -5556,7 +5556,7 @@ func xaAirOptStScanIvSelftest() -> Any? {
                 ],
                 xaAirOptStSrngBinopChecks()
             ),
-            append(xaAirOptSuSelftest(), xaAirOptKdSelftest())
+            append(xaAirOptSuSelftest(), append(xaAirOptKdSelftest(), xaAirOptR496Selftest()))
         )
     }
 }
