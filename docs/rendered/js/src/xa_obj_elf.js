@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 162 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -169,32 +169,32 @@ function xaObjMkTreloc(off, kind, symKind, symName, addend, nextOff) {
 
 /** Return the byte offset inside .text of a text relocation record. */
 function xaObjTrOff(r) {
-  return head(r);
+  return nth(0n, r);
 }
 
 /** Return the relocation kind symbol (x64-plt32, x64-pc32, a64-call26, a64-adrp, etc.). */
 function xaObjTrKind(r) {
-  return head(tail(r));
+  return nth(1n, r);
 }
 
 /** Return the target section/binding symbol (ext, text, data, bss). */
 function xaObjTrSkind(r) {
-  return head(tail(tail(r)));
+  return nth(2n, r);
 }
 
 /** Return the logical target symbol name string. */
 function xaObjTrSname(r) {
-  return head(tail(tail(tail(r))));
+  return nth(3n, r);
 }
 
 /** Return the signed byte addend of a text relocation record. */
 function xaObjTrAddend(r) {
-  return head(tail(tail(tail(tail(r)))));
+  return nth(4n, r);
 }
 
 /** Return the byte offset of the instruction immediately following this relocation. */
 function xaObjTrNextoff(r) {
-  return head(tail(tail(tail(tail(tail(r))))));
+  return nth(5n, r);
 }
 
 /** Construct one .data 64-bit pointer relocation record: (off sym-kind sym-name addend). */
@@ -204,22 +204,22 @@ function xaObjMkDreloc(off, symKind, symName, addend) {
 
 /** Return the byte offset inside .data of a data relocation record. */
 function xaObjDrOff(r) {
-  return head(r);
+  return nth(0n, r);
 }
 
 /** Return the target section/binding symbol (ext, text, data, bss). */
 function xaObjDrSkind(r) {
-  return head(tail(r));
+  return nth(1n, r);
 }
 
 /** Return the logical target symbol name string. */
 function xaObjDrSname(r) {
-  return head(tail(tail(r)));
+  return nth(2n, r);
 }
 
 /** Return the signed byte addend of a data relocation record. */
 function xaObjDrAddend(r) {
-  return head(tail(tail(tail(r))));
+  return nth(3n, r);
 }
 
 /** Construct one symbol definition record: (name sec off size kind). */
@@ -229,36 +229,35 @@ function xaObjMkSym(name, sec, off, size, kind) {
 
 /** Return the symbol name string of a symbol definition record. */
 function xaObjSymName(s) {
-  return head(s);
+  return nth(0n, s);
 }
 
 /** Return the section symbol (text, data, bss) of a symbol definition record. */
 function xaObjSymSec(s) {
-  return head(tail(s));
+  return nth(1n, s);
 }
 
 /** Return the section-relative byte offset of a symbol definition record. */
 function xaObjSymOff(s) {
-  return head(tail(tail(s)));
+  return nth(2n, s);
 }
 
 /** Return the byte size of a symbol definition record. */
 function xaObjSymSize(s) {
-  return head(tail(tail(tail(s))));
+  return nth(3n, s);
 }
 
 /** Return the symbol kind (func or obj) of a symbol definition record. */
 function xaObjSymKind(s) {
-  return head(tail(tail(tail(tail(s)))));
+  return nth(4n, s);
 }
 
 /** Return the optional human-readable display name of a symbol definition record, falling back to its internal name. */
 function xaObjSymDisplayName(s) {
-  const t5 = tail(tail(tail(tail(tail(s)))));
-  if (pairp(t5)) {
-    return head(t5);
+  if ((xaListLen(s) >= 6n)) {
+    return nth(5n, s);
   } else {
-    return head(s);
+    return nth(0n, s);
   }
 }
 
@@ -455,27 +454,12 @@ function xaObjElfPayloadStr(p) {
   }
 }
 
-/** Repeat a 16-byte zero block `k` times onto reversed chunk list `acc` and join with a trailing `rem`-byte slice. */
-// local
-function xaObjElfZerosRep(z16, k, rem, acc) {
-  if ((k <= 0n)) {
-    return bytesConcat(((rem > 0n) ? cons(al_sub(z16, 0n, rem), acc) : acc));
-  } else {
-    return xaObjElfZerosRep(z16, al_wrap((k - 1n)), rem, cons(z16, acc));
-  }
-}
-
 /** Return a flat string of n zero bytes (used for small ELF section alignment pads). */
 function xaObjElfZerosStr(n) {
   if ((n <= 0n)) {
     return "";
   } else {
-    const z16 = bytesConcat([bytesU64(0n), bytesU64(0n)]);
-    if ((n <= 16n)) {
-      return al_sub(z16, 0n, n);
-    } else {
-      return xaObjElfZerosRep(z16, (n >> 4n), (n & 15n), null);
-    }
+    return xaObjElfBlistStrLoop(xaObjElfPushZeros(n, null), null, 0n, null);
   }
 }
 
@@ -570,49 +554,6 @@ function xaObjElfSymType(kind) {
   }
 }
 
-/** Merge two ascending string lists using xa-str-cmp, dropping duplicates. */
-// local
-function xaObjElfMergeStrs(a, b, acc) {
-  if ((a === null)) {
-    return xaRevPrepend(acc, b);
-  } else if ((b === null)) {
-    return xaRevPrepend(acc, a);
-  } else {
-    const c = xaStrCmp(head(a), head(b));
-    if ((c < 0n)) {
-      return xaObjElfMergeStrs(tail(a), b, cons(head(a), acc));
-    } else if ((c > 0n)) {
-      return xaObjElfMergeStrs(a, tail(b), cons(head(b), acc));
-    } else {
-      return xaObjElfMergeStrs(tail(a), tail(b), cons(head(a), acc));
-    }
-  }
-}
-
-/** One pairwise merge pass over a list of ascending string runs. */
-// local
-function xaObjElfMergeStrRuns(runs, acc) {
-  if ((runs === null)) {
-    return reverse(acc);
-  } else if ((tail(runs) === null)) {
-    return reverse(cons(head(runs), acc));
-  } else {
-    return xaObjElfMergeStrRuns(tail(tail(runs)), cons(xaObjElfMergeStrs(head(runs), head(tail(runs)), null), acc));
-  }
-}
-
-/** Bottom-up O(N log N) merge sort of a string run list down to one ascending duplicate-free run. */
-// local
-function xaObjElfSortStrRuns(runs) {
-  if ((runs === null)) {
-    return null;
-  } else if ((tail(runs) === null)) {
-    return head(runs);
-  } else {
-    return xaObjElfSortStrRuns(xaObjElfMergeStrRuns(runs, null));
-  }
-}
-
 /** Insert string into sorted unique list using xa-str-cmp. */
 function xaObjElfInsertSorted(s, xs, acc) {
   if ((xs === null)) {
@@ -626,13 +567,12 @@ function xaObjElfInsertSorted(s, xs, acc) {
   }
 }
 
-/** Deduplicate and sort external symbol name strings deterministically in O(N log N) time. */
+/** Deduplicate and sort external symbol name strings deterministically. */
 function xaObjElfSortUniqueStrs(xs, acc) {
-  const s = xaObjElfSortStrRuns(xaObjElfSingletons(xs, null));
-  if ((acc === null)) {
-    return s;
+  if ((xs === null)) {
+    return acc;
   } else {
-    return xaObjElfMergeStrs(s, acc, null);
+    return xaObjElfSortUniqueStrs(tail(xs), xaObjElfInsertSorted(head(xs), acc, null));
   }
 }
 
@@ -1520,310 +1460,6 @@ function xaObjElfTailMeta(bundle) {
   return [sec, al, szm];
 }
 
-/** Map ELF64 section index (1, 2, 3) back to its logical section name for mismatch diagnostics. */
-// local
-function xaObjElfShndxName(shndx) {
-  if ((shndx === 1n)) {
-    return "text";
-  } else if ((shndx === 2n)) {
-    return "data";
-  } else {
-    return "bss";
-  }
-}
-
-/** Single-pass local symbol indexer: validates bounds, stores `name -> (shndx . off)` in `m`, and collects code-entry func offsets. */
-// local
-function xaObjElfIndexLocalsFast(defs, textSz, dataSz, bssSz, m, foffs) {
-  if ((defs === null)) {
-    return cons(m, foffs);
-  } else {
-    const d = head(defs);
-    const nm = head(d);
-    const r1 = tail(d);
-    const sec = head(r1);
-    const r2 = tail(r1);
-    const off = head(r2);
-    const r3 = tail(r2);
-    const sz = head(r3);
-    const kind = head(tail(r3));
-    const shndx = xaObjElfSecShndx(sec);
-    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : bssSz));
-    if (((off < 0n) || (off > lim) || (sz < 0n) || ((off + sz) > lim))) {
-      throw new Error(("xa-obj-elf-emit: local symbol out of section bounds: " + nm));
-    } else {
-      const foffs1 = (
-        ((shndx === 1n) &&
-          (xaObjElfSymType(kind) === 2n) &&
-          stringp(nm) &&
-          (!((al_len(nm) >= 1n) && (al_at(nm, 0n) === 46n))))
-          ? cons(off, foffs)
-          : foffs
-      );
-      return xaObjElfIndexLocalsFast(tail(defs), textSz, dataSz, bssSz, mapPut(m, nm, cons(shndx, off)), foffs1);
-    }
-  }
-}
-
-/** Single-pass global symbol validator: checks duplicates/bounds and collects code-entry func offsets into `foffs`. */
-// local
-function xaObjElfCheckGlobalsFast(defs, textSz, dataSz, bssSz, seen, foffs) {
-  if ((defs === null)) {
-    return cons(seen, foffs);
-  } else {
-    const d = head(defs);
-    const nm = head(d);
-    const r1 = tail(d);
-    const sec = head(r1);
-    const r2 = tail(r1);
-    const off = head(r2);
-    const r3 = tail(r2);
-    const sz = head(r3);
-    const kind = head(tail(r3));
-    const shndx = xaObjElfSecShndx(sec);
-    const lim = ((shndx === 1n) ? textSz : ((shndx === 2n) ? dataSz : bssSz));
-    if (seen.has(nm)) {
-      throw new Error(("xa-obj-elf-emit: duplicate global symbol: " + nm));
-    } else if (((off < 0n) || (off > lim) || (sz < 0n) || ((off + sz) > lim))) {
-      throw new Error(("xa-obj-elf-emit: global symbol out of section bounds: " + nm));
-    } else {
-      const foffs1 = (
-        ((shndx === 1n) &&
-          (xaObjElfSymType(kind) === 2n) &&
-          stringp(nm) &&
-          (!((al_len(nm) >= 1n) && (al_at(nm, 0n) === 46n))))
-          ? cons(off, foffs)
-          : foffs
-      );
-      return xaObjElfCheckGlobalsFast(tail(defs), textSz, dataSz, bssSz, mapPut(seen, nm, true), foffs1);
-    }
-  }
-}
-
-/**
- * Fused single-pass defined-symbol emitter: optionally filters locals, sizes zero-size entry funcs (honoring explicit-sz-m),
- * interns names into `.strtab`, and packs 24-byte `Elf64_Sym` chunks without intermediate list or state-tuple allocations.
- */
-// local
-function xaObjElfEmitSymsFast(defs, bind, gseen, nxt, explicitSzM, filterP, om, strOff, sblk, sn, sdone, yblk, yn, ydone, cnt, nul) {
-  if ((defs === null)) {
-    return [cnt, om, strOff, sblk, sn, sdone, yblk, yn, ydone];
-  } else {
-    const d = head(defs);
-    const nm = head(d);
-    if ((al_truthy(filterP) && (gseen.has(nm) || al_truthy(xaObjElfPrivateLblP(nm))))) {
-      return xaObjElfEmitSymsFast(tail(defs), bind, gseen, nxt, explicitSzM, filterP, om, strOff, sblk, sn, sdone, yblk, yn, ydone, cnt, nul);
-    } else {
-      const r1 = tail(d);
-      const shndx = xaObjElfSecShndx(head(r1));
-      const r2 = tail(r1);
-      const off = head(r2);
-      const r3 = tail(r2);
-      const sz0 = head(r3);
-      const r4 = tail(r3);
-      const stt = xaObjElfSymType(head(r4));
-      const dnm = (((bind === 0n) && pairp(tail(r4))) ? head(tail(r4)) : nm);
-      const ex = (((!(explicitSzM === null)) && explicitSzM.has(nm)) ? (explicitSzM.get(nm) ?? null) : null);
-      const nx = (
-        ((ex === null) &&
-          al_equal(sz0, 0n) &&
-          (stt === 2n) &&
-          (shndx === 1n) &&
-          stringp(nm) &&
-          (!((al_len(nm) >= 1n) && (al_at(nm, 0n) === 46n))))
-          ? (nxt.get(off) ?? null)
-          : null
-      );
-      const sz = (numberp(ex) ? ex : ((numberp(nx) && (nx > off)) ? (nx - off) : sz0));
-      const hit = (om.get(dnm) ?? null);
-      const stName = ((hit === null) ? strOff : hit);
-      const om1 = ((hit === null) ? mapPut(om, dnm, strOff) : om);
-      const strOff1 = ((hit === null) ? al_wrap((strOff + al_wrap((al_len(dnm) + 1n)))) : strOff);
-      const sflush = (al_bool((hit === null)) && al_bool((sn >= 1024n)));
-      const sdone1 = (al_truthy(sflush) ? xaObjElfCloseBlk(sblk, sdone) : sdone);
-      const sblk0 = (al_truthy(sflush) ? null : sblk);
-      const sblk1 = ((hit === null) ? cons(nul, cons(dnm, sblk0)) : sblk);
-      const sn1 = ((hit === null) ? al_wrap(((al_truthy(sflush) ? 0n : sn) + 2n)) : sn);
-      const yflush = al_bool((yn >= 512n));
-      const ydone1 = (al_truthy(yflush) ? xaObjElfCloseBlk(yblk, ydone) : ydone);
-      const yblk0 = (al_truthy(yflush) ? null : yblk);
-      const w1 = ((al_wrap((bind << 4n)) | stt) | al_wrap((shndx << 16n)));
-      const yblk1 = cons(bytesU64(sz), cons(bytesU64(off), cons(bytesU32(w1), cons(bytesU32(stName), yblk0))));
-      return xaObjElfEmitSymsFast(tail(defs), bind, gseen, nxt, explicitSzM, filterP, om1, strOff1, sblk1, sn1, sdone1, yblk1, al_wrap(((al_truthy(yflush) ? 0n : yn) + 1n)), ydone1, al_wrap((cnt + 1n)), nul);
-    }
-  }
-}
-
-/** Fused single-pass external undefined symbol emitter: indexes `ext-idx-m`, interns names, and packs `Elf64_Sym` chunks. */
-// local
-function xaObjElfEmitExtsFast(exts, idx, extIdxM, om, strOff, sblk, sn, sdone, yblk, yn, ydone, nul) {
-  if ((exts === null)) {
-    return [
-      extIdxM,
-      xaObjElfJoinDone(xaObjElfCloseBlk(yblk, ydone)),
-      xaObjElfJoinDone(xaObjElfCloseBlk(sblk, sdone)),
-      strOff
-    ];
-  } else {
-    const nm = head(exts);
-    const hit = (om.get(nm) ?? null);
-    const stName = ((hit === null) ? strOff : hit);
-    const om1 = ((hit === null) ? mapPut(om, nm, strOff) : om);
-    const strOff1 = ((hit === null) ? al_wrap((strOff + al_wrap((al_len(nm) + 1n)))) : strOff);
-    const sflush = (al_bool((hit === null)) && al_bool((sn >= 1024n)));
-    const sdone1 = (al_truthy(sflush) ? xaObjElfCloseBlk(sblk, sdone) : sdone);
-    const sblk0 = (al_truthy(sflush) ? null : sblk);
-    const sblk1 = ((hit === null) ? cons(nul, cons(nm, sblk0)) : sblk);
-    const sn1 = ((hit === null) ? al_wrap(((al_truthy(sflush) ? 0n : sn) + 2n)) : sn);
-    const yflush = al_bool((yn >= 512n));
-    const ydone1 = (al_truthy(yflush) ? xaObjElfCloseBlk(yblk, ydone) : ydone);
-    const yblk0 = (al_truthy(yflush) ? null : yblk);
-    const z8 = bytesU64(0n);
-    const yblk1 = cons(z8, cons(z8, cons(bytesU32(16n), cons(bytesU32(stName), yblk0))));
-    return xaObjElfEmitExtsFast(tail(exts), al_wrap((idx + 1n)), mapPut(extIdxM, nm, idx), om1, strOff1, sblk1, sn1, sdone1, yblk1, al_wrap(((al_truthy(yflush) ? 0n : yn) + 1n)), ydone1, nul);
-  }
-}
-
-/** Resolve an internal relocation against the compact `name -> (shndx . off)` map with exact section validation. */
-// local
-function xaObjElfResolveLocalFast(skind, sname, localM) {
-  const lr = (localM.get(sname) ?? null);
-  if ((lr === null)) {
-    throw new Error(("xa-obj-elf-emit: unresolved internal reloc symbol: " + sname));
-  } else {
-    const want = xaObjElfSecShndx(skind);
-    if ((!(head(lr) === want))) {
-      throw new Error(("xa-obj-elf-emit: section mismatch for symbol " + (sname + (": expected " + (al_str(skind) + (", got " + xaObjElfShndxName(head(lr))))))));
-    } else {
-      return lr;
-    }
-  }
-}
-
-/** Fused zero-tuple x86-64 `.rela.text` emitter writing directly to bounded 512-entry blocks. */
-// local
-function xaObjElfEmitX64TrelocsFast(trelocs, textSz, localM, extIdxM, blk, nblk, done) {
-  if ((trelocs === null)) {
-    return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done));
-  } else {
-    const r = head(trelocs);
-    const off = head(r);
-    const r1 = tail(r);
-    const kind = head(r1);
-    const r2 = tail(r1);
-    const skind = head(r2);
-    const r3 = tail(r2);
-    const sname = head(r3);
-    const r4 = tail(r3);
-    const addend = head(r4);
-    const nextoff = head(tail(r4));
-    const delta = ((nextoff > off) ? al_wrap((nextoff - off)) : 4n);
-    if (((off < 0n) || ((off + 4n) > textSz))) {
-      throw new Error(("xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " + al_str(off)));
-    } else {
-      const rtype = ((al_eq(kind, sym("x64-plt32")) || al_equal(kind, "x64-plt32")) ? 4n : ((al_eq(kind, sym("x64-pc32")) || al_equal(kind, "x64-pc32")) ? 2n : (() => { throw new Error(("xa-obj-elf-emit: unsupported x86-64 text reloc kind: " + al_str(kind))); })()));
-      const isExt = (al_eq(skind, sym("ext")) || al_equal(skind, "ext"));
-      const lr = (al_truthy(isExt) ? null : xaObjElfResolveLocalFast(skind, sname, localM));
-      const sidx = (al_truthy(isExt) ? xaObjElfResolveExt(sname, extIdxM) : head(lr));
-      const ra = (al_truthy(isExt) ? al_wrap((addend - delta)) : al_wrap(((tail(lr) + addend) - delta)));
-      const _chk = xaObjElfChkPicAddend(ra, sname);
-      const flush = al_bool((nblk >= 512n));
-      const done1 = (al_truthy(flush) ? xaObjElfCloseBlk(blk, done) : done);
-      const blk0 = (al_truthy(flush) ? null : blk);
-      const blk1 = cons(bytesU64(ra), cons(bytesU32(sidx), cons(bytesU32(rtype), cons(bytesU64(off), blk0))));
-      return xaObjElfEmitX64TrelocsFast(tail(trelocs), textSz, localM, extIdxM, blk1, al_wrap(((al_truthy(flush) ? 0n : nblk) + 1n)), done1);
-    }
-  }
-}
-
-/** Map an AArch64 relocation kind to `(rtype . allow-ext-p)`, failing closed on unsupported kinds. */
-// local
-function xaObjElfA64KindInfo(kind) {
-  if ((al_eq(kind, sym("a64-call26")) || al_equal(kind, "a64-call26"))) {
-    return cons(283n, true);
-  } else if ((al_eq(kind, sym("a64-jump26")) || al_equal(kind, "a64-jump26"))) {
-    return cons(282n, true);
-  } else if ((al_eq(kind, sym("a64-adrp")) || al_equal(kind, "a64-adrp"))) {
-    return cons(275n, null);
-  } else if ((al_eq(kind, sym("a64-add-lo12")) || al_equal(kind, "a64-add-lo12"))) {
-    return cons(277n, null);
-  } else if ((al_eq(kind, sym("a64-ldst64-lo12")) || al_equal(kind, "a64-ldst64-lo12"))) {
-    return cons(286n, null);
-  } else if ((al_eq(kind, sym("a64-ldst32-lo12")) || al_equal(kind, "a64-ldst32-lo12"))) {
-    return cons(285n, null);
-  } else if ((al_eq(kind, sym("a64-ldst16-lo12")) || al_equal(kind, "a64-ldst16-lo12"))) {
-    return cons(284n, null);
-  } else if ((al_eq(kind, sym("a64-ldst8-lo12")) || al_equal(kind, "a64-ldst8-lo12"))) {
-    return cons(278n, null);
-  } else {
-    throw new Error(("xa-obj-elf-emit: unsupported AArch64 text reloc kind: " + al_str(kind)));
-  }
-}
-
-/** Fused zero-tuple AArch64 `.rela.text` emitter writing directly to bounded 512-entry blocks. */
-// local
-function xaObjElfEmitA64TrelocsFast(trelocs, textSz, localM, extIdxM, blk, nblk, done) {
-  if ((trelocs === null)) {
-    return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done));
-  } else {
-    const r = head(trelocs);
-    const off = head(r);
-    const r1 = tail(r);
-    const kind = head(r1);
-    const r2 = tail(r1);
-    const skind = head(r2);
-    const r3 = tail(r2);
-    const sname = head(r3);
-    const addend = head(tail(r3));
-    if (((off < 0n) || ((off + 4n) > textSz) || (!((off & 3n) === 0n)))) {
-      throw new Error(("xa-obj-elf-emit: AArch64 text reloc offset invalid/unaligned: " + al_str(off)));
-    } else {
-      const ki = xaObjElfA64KindInfo(kind);
-      const rtype = head(ki);
-      const isExt = (al_truthy(tail(ki)) ? (al_eq(skind, sym("ext")) || al_equal(skind, "ext")) : null);
-      const lr = (al_truthy(isExt) ? null : xaObjElfResolveLocalFast(skind, sname, localM));
-      const sidx = (al_truthy(isExt) ? xaObjElfResolveExt(sname, extIdxM) : head(lr));
-      const ra = (al_truthy(isExt) ? addend : (tail(lr) + addend));
-      const _align = (((rtype === 286n) && (!((ra & 7n) === 0n))) ? (() => { throw new Error(("xa-obj-elf-emit: misaligned 8B target for a64-ldst64-lo12: " + sname)); })() : (((rtype === 285n) && (!((ra & 3n) === 0n))) ? (() => { throw new Error(("xa-obj-elf-emit: misaligned 4B target for a64-ldst32-lo12: " + sname)); })() : (((rtype === 284n) && (!((ra & 1n) === 0n))) ? (() => { throw new Error(("xa-obj-elf-emit: misaligned 2B target for a64-ldst16-lo12: " + sname)); })() : null)));
-      const _chk = xaObjElfChkPicAddend(ra, sname);
-      const flush = al_bool((nblk >= 512n));
-      const done1 = (al_truthy(flush) ? xaObjElfCloseBlk(blk, done) : done);
-      const blk0 = (al_truthy(flush) ? null : blk);
-      const blk1 = cons(bytesU64(ra), cons(bytesU32(sidx), cons(bytesU32(rtype), cons(bytesU64(off), blk0))));
-      return xaObjElfEmitA64TrelocsFast(tail(trelocs), textSz, localM, extIdxM, blk1, al_wrap(((al_truthy(flush) ? 0n : nblk) + 1n)), done1);
-    }
-  }
-}
-
-/** Fused zero-tuple `.rela.data` emitter writing directly to bounded 512-entry blocks. */
-// local
-function xaObjElfEmitDrelocsFast(drelocs, rtypeS, dataSz, localM, extIdxM, blk, nblk, done) {
-  if ((drelocs === null)) {
-    return xaObjElfJoinDone(xaObjElfCloseBlk(blk, done));
-  } else {
-    const r = head(drelocs);
-    const off = head(r);
-    const r1 = tail(r);
-    const skind = head(r1);
-    const r2 = tail(r1);
-    const sname = head(r2);
-    const addend = head(tail(r2));
-    if (((off < 0n) || ((off + 8n) > dataSz))) {
-      throw new Error(("xa-obj-elf-emit: data reloc offset out of bounds: " + al_str(off)));
-    } else {
-      const isExt = (al_eq(skind, sym("ext")) || al_equal(skind, "ext"));
-      const lr = (al_truthy(isExt) ? null : xaObjElfResolveLocalFast(skind, sname, localM));
-      const sidx = (al_truthy(isExt) ? xaObjElfResolveExt(sname, extIdxM) : head(lr));
-      const ra = (al_truthy(isExt) ? addend : (tail(lr) + addend));
-      const flush = al_bool((nblk >= 512n));
-      const done1 = (al_truthy(flush) ? xaObjElfCloseBlk(blk, done) : done);
-      const blk0 = (al_truthy(flush) ? null : blk);
-      const blk1 = cons(xaObjElfU64Str(ra), cons(bytesU32(sidx), cons(rtypeS, cons(bytesU64(off), blk0))));
-      return xaObjElfEmitDrelocsFast(tail(drelocs), rtypeS, dataSz, localM, extIdxM, blk1, al_wrap(((al_truthy(flush) ? 0n : nblk) + 1n)), done1);
-    }
-  }
-}
-
 /**
  * Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
  * Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
@@ -1856,49 +1492,32 @@ function xaObjElfEmit(bundle0) {
       : true
   );
   const extSyms = xaObjElfSortUniqueStrs(rawExts, null);
-  const gpair = xaObjElfCheckGlobalsFast(globalDefs, textSz, dataSz, bssSz, new Map(), null);
-  const gseen = head(gpair);
-  const lpair = xaObjElfIndexLocalsFast(localDefs, textSz, dataSz, bssSz, new Map(), tail(gpair));
-  const localM = head(lpair);
+  const localM = xaObjElfIndexLocals(localDefs, textSz, dataSz, bssSz, new Map());
+  const gseen = xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, new Map());
   const __2 = xaObjElfCheckExts(extSyms, gseen);
-  const nxt = xaObjElfNextMap(xaObjElfSortInts(tail(lpair)), textSz, new Map());
-  const nul = bytesByte(0n);
-  const z8 = bytesU64(0n);
-  const z4 = bytesU32(0n);
-  const sym0Blk = [
-    z8,
-    z8,
-    bytesU32(196611n),
-    z4,
-    z8,
-    z8,
-    bytesU32(131075n),
-    z4,
-    z8,
-    z8,
-    bytesU32(65539n),
-    z4,
-    z8,
-    z8,
-    z4,
-    z4
-  ];
-  const locR = xaObjElfEmitSymsFast(localDefs, 0n, gseen, nxt, explicitSzM, true, new Map(), 1n, [nul], 1n, null, sym0Blk, 4n, null, 0n, nul);
-  const firstGlobal = al_wrap((4n + head(locR)));
-  const globR = xaObjElfEmitSymsFast(globalDefs, 1n, gseen, nxt, explicitSzM, null, nth(1n, locR), nth(2n, locR), nth(3n, locR), nth(4n, locR), nth(5n, locR), nth(6n, locR), nth(7n, locR), nth(8n, locR), 0n, nul);
-  const extStart = al_wrap((firstGlobal + head(globR)));
-  const extR = xaObjElfEmitExtsFast(extSyms, extStart, new Map(), nth(1n, globR), nth(2n, globR), nth(3n, globR), nth(4n, globR), nth(5n, globR), nth(6n, globR), nth(7n, globR), nth(8n, globR), nul);
-  const extIdxM = head(extR);
-  const symStr = head(tail(extR));
-  const strStr = head(tail(tail(extR)));
-  const strSz = head(tail(tail(tail(extR))));
+  const nxt = xaObjElfNextMap(xaObjElfSortInts(xaObjElfFuncOffs(localDefs, xaObjElfFuncOffs(globalDefs, null))), textSz, new Map());
+  const emitLocals = xaObjElfSizeFuncsEx(xaObjElfFilterLocals(localDefs, gseen, null), nxt, explicitSzM, null);
+  const strSt0 = [new Map(), 1n, [bytesByte(0n)], 1n, null];
+  const sym0 = (() => {
+    const __th_1 = [null, 0n, null];
+    const __th_2 = xaObjElfSymblkPush(0n, 0n, 0n, 0n, 0n, 0n, __th_1);
+    const __th_3 = xaObjElfSymblkPush(0n, 3n, 0n, 1n, 0n, 0n, __th_2);
+    const __th_4 = xaObjElfSymblkPush(0n, 3n, 0n, 2n, 0n, 0n, __th_3);
+    return xaObjElfSymblkPush(0n, 3n, 0n, 3n, 0n, 0n, __th_4);
+  })();
+  const locR = xaObjElfEmitDefSymsBlk(emitLocals, 0n, sym0, strSt0);
+  const firstGlobal = al_wrap((4n + xaListLen(emitLocals)));
+  const globR = xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncsEx(globalDefs, nxt, explicitSzM, null), 1n, head(locR), tail(locR));
+  const extStart = al_wrap((firstGlobal + xaListLen(globalDefs)));
+  const extR = xaObjElfEmitExtSymsBlk(extSyms, extStart, new Map(), head(globR), tail(globR));
+  const extIdxM = nth(0n, extR);
+  const symStr = xaObjElfBlkFinish(nth(1n, extR));
+  const strStFinal = nth(2n, extR);
+  const strSz = nth(1n, strStFinal);
+  const strStr = xaObjElfStrtabFinish(strStFinal);
   const symSz = al_len(symStr);
-  const rtStr = (
-    al_truthy(isX64)
-      ? xaObjElfEmitX64TrelocsFast(trelocs, textSz, localM, extIdxM, null, 0n, null)
-      : xaObjElfEmitA64TrelocsFast(trelocs, textSz, localM, extIdxM, null, 0n, null)
-  );
-  const rdStr = xaObjElfEmitDrelocsFast(drelocs, bytesU32((al_truthy(isX64) ? 1n : 257n)), dataSz, localM, extIdxM, null, 0n, null);
+  const rtStr = xaObjElfEmitTrelocsStr(trelocs, isX64, textSz, localM, extIdxM, [null, 0n, null]);
+  const rdStr = xaObjElfEmitDrelocsStr(drelocs, (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, [null, 0n, null]);
   const rtSz = al_len(rtStr);
   const rdSz = al_len(rdStr);
   const shs = xaObjElfBuildShstr(textSecName);
@@ -2372,7 +1991,7 @@ function xaFfiCstrDefsRegP(ins, r) {
         )
         : null
     );
-  } else if ((al_equal(op, 15n) || al_equal(op, 70n))) {
+  } else if (al_equal(op, 15n)) {
     return al_equal(nth(1n, ins), r);
   } else if ((al_equal(op, 2n) || al_equal(op, 38n))) {
     return (al_equal(nth(1n, ins), r) && al_bool((!(al_equal(nth(2n, ins), r)))));
@@ -2386,7 +2005,7 @@ function xaFfiCstrDefsRegP(ins, r) {
   }
 }
 
-/** Worklist check proving GPR `r` is dead on every path in `wl` (fails closed at end-of-stream). */
+/** Worklist check proving GPR `r` is dead on every path in `wl`. */
 // local
 function xaFfiCstrRegDeadWl(wl, r, tails, seen) {
   if ((wl === null)) {
@@ -2394,11 +2013,10 @@ function xaFfiCstrRegDeadWl(wl, r, tails, seen) {
   } else {
     const xs = head(wl);
     const rest = tail(wl);
-    if (((xs === null) || (!pairp(head(xs))))) {
-      return null;
-    } else if (((al_equal(r, 0n) || al_equal(r, 10n) || al_equal(r, 11n)) &&
-      al_truthy(xaFfiCstrMirBailBlkP(xs)))) {
+    if ((xs === null)) {
       return xaFfiCstrRegDeadWl(rest, r, tails, seen);
+    } else if ((!pairp(head(xs)))) {
+      return null;
     } else if (al_equal(head(head(xs)), 21n)) {
       if (al_equal(r, 0n)) {
         return null;
@@ -2837,10 +2455,10 @@ function xaFfiCstrEmitByteLd(dst, base, idx, disp, onlyBor, hreg, pfx, cnt, rest
 
 /**
  * Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
- * `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails nxt)`. Returns `(acc cnt ub)` or `'fail`.
+ * `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
  */
 // local
-function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
+function xaFfiCstrEmitInsts(xs, cfg, cnt, ub, dead, acc) {
   if ((xs === null)) {
     return [acc, cnt, ub];
   } else {
@@ -2858,7 +2476,7 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
     const rest = tail(xs);
     const op = (pairp(ins) ? head(ins) : null);
     if (al_truthy(dead)) {
-      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
     } else if (al_truthy(xaFfiCstrMirBailBlkP(xs))) {
       return [cons([7n, lBail], acc), cnt, true];
     } else if ((al_truthy(dropFr) &&
@@ -2873,7 +2491,7 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
       if ((mp === null)) {
         return sym("fail");
       } else {
-        return xaFfiCstrEmitInsts(tail(tail(tail(rest))), fall, cfg, cnt, ub, true, cons([7n, mp], acc));
+        return xaFfiCstrEmitInsts(tail(tail(tail(rest))), cfg, cnt, ub, true, cons([7n, mp], acc));
       }
     } else if ((al_truthy(framedP) &&
       al_equal(ins, [1n, 4n, 5n]) &&
@@ -2884,40 +2502,40 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
       const eop = (pairp(ex) ? head(ex) : null);
       const acc1 = (al_truthy(dropFr) ? acc : cons([19n, 5n], cons([1n, 4n, 5n], acc)));
       if (al_equal(eop, 21n)) {
-        return xaFfiCstrEmitInsts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons(ex, acc1));
+        return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons(ex, acc1));
       } else if (al_equal(eop, 7n)) {
         const mp = xaFfiCstrMapCallee(nth(1n, ex), clMap);
         if ((mp === null)) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(tail(tail(rest)), fall, cfg, cnt, ub, true, cons([7n, mp], acc1));
+          return xaFfiCstrEmitInsts(tail(tail(rest)), cfg, cnt, ub, true, cons([7n, mp], acc1));
         }
       } else {
         return sym("fail");
       }
     } else if (((!al_truthy(framedP)) && al_equal(op, 21n))) {
-      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons(ins, acc));
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons(ins, acc));
     } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
       const tg = nth(1n, ins);
       if (lm.has(tg)) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons([7n, (lm.get(tg) ?? null)], acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, (lm.get(tg) ?? null)], acc));
       } else if (((!al_truthy(framedP)) && (!(xaFfiCstrMapCallee(tg, clMap) === null)))) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, true, cons([7n, xaFfiCstrMapCallee(tg, clMap)], acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, true, cons([7n, xaFfiCstrMapCallee(tg, clMap)], acc));
       } else {
         return sym("fail");
       }
     } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
       if ((stringp(nth(1n, ins)) && lm.has(nth(2n, ins)))) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
       } else {
         return sym("fail");
       }
-    } else if ((al_truthy(framedP) && (!al_truthy(dropFr)) && al_equal(op, 9n))) {
+    } else if (al_equal(op, 9n)) {
       const mp = xaFfiCstrMapCallee(nth(1n, ins), clMap);
       if ((mp === null)) {
         return sym("fail");
       } else {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, true, null, cons([5n, "e", lBail], cons([10n, 0n, 15n], cons([9n, mp], acc))));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, true, null, cons([5n, "e", lBail], cons([10n, 0n, 15n], cons([9n, mp], acc))));
       }
     } else if (al_equal(op, 2n)) {
       const d = nth(1n, ins);
@@ -2928,7 +2546,7 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
         ((al_truthy(framedP) && (!al_truthy(dropFr)) && al_equal(b, 5n) && (disp < 0n)) ||
           (al_truthy(xaFfiCstrRegOkP(b, allowed)) &&
             (al_equal(disp, 6n) || (al_equal(d, b) && al_equal(b, hreg) && al_equal(disp, 14n))))))) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2939,7 +2557,7 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
         numberp(nth(2n, ins)) &&
         (nth(2n, ins) < 0n) &&
         al_truthy(xaFfiCstrRegOkP(nth(3n, ins), allowed)))) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2950,7 +2568,7 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
         numberp(nth(2n, ins)) &&
         (nth(2n, ins) < 0n) &&
         numberp(nth(3n, ins)))) {
-        return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+        return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
       } else {
         return sym("fail");
       }
@@ -2963,11 +2581,11 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
         (!(al_equal(b, 11n))) &&
         numberp(disp) &&
         (disp >= 14n))) {
-        const br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, xaAppendFast(rest, fall), tails, acc);
+        const br = xaFfiCstrEmitByteLd(d, b, null, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
         if (al_eq(br, sym("fail"))) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(rest, fall, cfg, head(br), ub, null, tail(br));
+          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
         }
       } else {
         return sym("fail");
@@ -2984,17 +2602,17 @@ function xaFfiCstrEmitInsts(xs, fall, cfg, cnt, ub, dead, acc) {
         (!(al_equal(ix, 11n))) &&
         numberp(disp) &&
         (disp >= 14n))) {
-        const br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, xaAppendFast(rest, fall), tails, acc);
+        const br = xaFfiCstrEmitByteLd(d, b, ix, disp, onlyBor, hreg, pfx, cnt, rest, tails, acc);
         if (al_eq(br, sym("fail"))) {
           return sym("fail");
         } else {
-          return xaFfiCstrEmitInsts(rest, fall, cfg, head(br), ub, null, tail(br));
+          return xaFfiCstrEmitInsts(rest, cfg, head(br), ub, null, tail(br));
         }
       } else {
         return sym("fail");
       }
     } else if (al_truthy(xaFfiCstrAluOkP(ins, allowed))) {
-      return xaFfiCstrEmitInsts(rest, fall, cfg, cnt, ub, null, cons(ins, acc));
+      return xaFfiCstrEmitInsts(rest, cfg, cnt, ub, null, cons(ins, acc));
     } else {
       return sym("fail");
     }
@@ -3013,19 +2631,12 @@ function xaFfiCstrEmitBlks(blks, seen, bailBm, cfg, proIr, entry, cnt, ub, acc) 
     const lbl = head(b);
     const lm = nth(0n, cfg);
     const lBail = nth(7n, cfg);
-    const tails = nth(9n, cfg);
-    const nxt = nth(10n, cfg);
-    const fall = (
-      nxt.has(lbl)
-        ? cons([0n, (nxt.get(lbl) ?? null)], (tails.get((nxt.get(lbl) ?? null)) ?? null))
-        : null
-    );
     const acc0 = cons([0n, (lm.get(lbl) ?? null)], acc);
     const acc1 = (al_equal(lbl, entry) ? xaRevPrepend(proIr, acc0) : acc0);
     if (al_truthy((bailBm.get(lbl) ?? null))) {
       return xaFfiCstrEmitBlks(tail(blks), seen, bailBm, cfg, proIr, entry, cnt, true, cons([7n, lBail], acc1));
     } else {
-      const r = xaFfiCstrEmitInsts(tail(b), fall, cfg, cnt, ub, null, acc1);
+      const r = xaFfiCstrEmitInsts(tail(b), cfg, cnt, ub, null, acc1);
       if (al_eq(r, sym("fail"))) {
         return sym("fail");
       } else {
@@ -3116,7 +2727,7 @@ function xaFfiCstrCloneOne(hlbl, uIr, clMap, onlyBor, cregs, lCl, pfx) {
     );
     const lBail = (pfx + "bail");
     const tails = xaBeX64LeafLabelTails(rest, new Map());
-    const cfg = [mapPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails, nxt0];
+    const cfg = [mapPut(lm, hlbl, lCl), clMap, allowed, framedP, dropFr, onlyBor, hreg, lBail, pfx, tails];
     const er = (
       al_eq(seen, sym("fail"))
         ? sym("fail")

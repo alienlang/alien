@@ -78,10 +78,7 @@ xac_fs_flag_name(Opts, K) ->
                                                 true -> "--debug-prefix-map";
                                                 false -> case (K =:= "target-set") of
                                                     true -> "--target";
-                                                    false -> case (K =:= "freestanding") of
-                                                        true -> "--freestanding";
-                                                        false -> xac_flag_for_key(Opts, K)
-                                                    end
+                                                    false -> xac_flag_for_key(Opts, K)
                                                 end
                                             end
                                         end

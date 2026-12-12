@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -565,22 +565,22 @@ pub fn xa_air_ra_chk_ivs_loop(ivs: Val, loc_map: Val, target: Val, counted_p: Va
 }
 
 /// Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-/// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
-pub fn xa_air_ra_chk_bucket_sorted(sorted_ivs: Val, prev_iv: Val, loc: Val, adj_m: Val, ccm: Val, errs: Val) -> Val {
+/// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
+/// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
+pub fn xa_air_ra_chk_bucket_sorted(sorted_ivs: Val, prev_iv: Val, loc: Val, adj_m: Val, errs: Val) -> Val {
     if sorted_ivs.is_none() {
         errs
     } else {
         let cur = head(sorted_ivs);
         if ((!prev_iv.is_none()) &&
             (cur[2] <= prev_iv[3]) &&
-            (!((cur[2] == prev_iv[3]) && adj_m.contains_key(cons(cur[0], prev_iv[0])))) &&
-            (!((!ccm.is_none()) && (xa_air_ra_chk_cls(cur[0], ccm) == xa_air_ra_chk_cls(prev_iv[0], ccm))))) {
-            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (cur[3] >= prev_iv[3]) { cur } else { prev_iv }), loc, adj_m, ccm, cons(
+            (!((cur[2] == prev_iv[3]) && adj_m.contains_key(cons(cur[0], prev_iv[0]))))) {
+            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (cur[3] >= prev_iv[3]) { cur } else { prev_iv }), loc, adj_m, cons(
                 concat("overlap at loc ", concat(format_sexp(loc), concat(" between vregs ", concat(prev_iv[0].to_string(), concat(" and ", cur[0].to_string()))))),
                 errs
             ))
         } else {
-            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (prev_iv.is_none() || (cur[3] >= prev_iv[3])) { cur } else { prev_iv }), loc, adj_m, ccm, errs)
+            xa_air_ra_chk_bucket_sorted(tail(sorted_ivs), (if (prev_iv.is_none() || (cur[3] >= prev_iv[3])) { cur } else { prev_iv }), loc, adj_m, errs)
         }
     }
 }
@@ -615,15 +615,15 @@ pub fn xa_air_ra_chk_adj_ecs(ecs: Val, m: Val) -> Val {
 }
 
 /// Runs non-overlap verification across every physical register and stack slot bucket.
-pub fn xa_air_ra_chk_all_buckets(keys: Val, buckets: Val, adj_m: Val, ccm: Val, errs: Val) -> Val {
+pub fn xa_air_ra_chk_all_buckets(keys: Val, buckets: Val, adj_m: Val, errs: Val) -> Val {
     if keys.is_none() {
         errs
     } else {
         let loc = head(keys);
         let ivs = buckets.get(loc);
         let sorted = xa_air_ra_sort(ivs, sym("iv-start"));
-        let errs1 = xa_air_ra_chk_bucket_sorted(sorted, None, loc, adj_m, ccm, errs);
-        xa_air_ra_chk_all_buckets(tail(keys), buckets, adj_m, ccm, errs1)
+        let errs1 = xa_air_ra_chk_bucket_sorted(sorted, None, loc, adj_m, errs);
+        xa_air_ra_chk_all_buckets(tail(keys), buckets, adj_m, errs1)
     }
 }
 
@@ -1438,20 +1438,14 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
                 }
             }
         };
-        let coloc_p = if al_truthy(&(sp_p)) {
-            sp_p
-        } else {
-            (if al_truthy(&(csp_p)) { csp_p } else { (!((fl & 32) == 0)) })
-        };
-        let errs1a = if (!al_truthy(&(special_p))) {
+        let errs1 = if (!al_truthy(&(special_p))) {
             errs
         } else {
-            xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (if al_truthy(&(csp_p)) { plan_m.get(ipos) } else { None }), loc_map, vrep_m, target, counted_p, ipos, errs)
-        };
-        let errs1 = if (!al_truthy(&(coloc_p))) {
-            errs1a
-        } else {
-            xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, errs1a)
+            {
+                let __th_1 = errs;
+                let __th_2 = xa_air_ra_chk_precise_vids(map_keys(live), dset, sp_p, call_p, csp_p, clobs, (if al_truthy(&(csp_p)) { plan_m.get(ipos) } else { None }), loc_map, vrep_m, target, counted_p, ipos, __th_1);
+                xa_air_ra_chk_coloc(map_keys(live), xa_air_ra_chk_live_kill(defs, live), occ, loc_map, ipos, __th_2)
+            }
         };
         let errs2 = {
             let __th_1 = errs1;
@@ -1771,7 +1765,7 @@ pub fn xa_air_ra_check_result_core(mfn: Val, target: Val, res: Val, pr: Val) -> 
     } else {
         errs9
     };
-    let errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(mfn[3], 0, mfn[3].len(), HashMap::new()), xa_air_ra_chk_cc_roots(mfn, order), errs10);
+    let errs11 = xa_air_ra_chk_all_buckets(map_keys(buckets), buckets, xa_air_ra_chk_adj_blks(mfn[3], 0, mfn[3].len(), HashMap::new()), errs10);
     let errs12 = xa_air_ra_chk_moves_flags(xa_air_ra_res_moves(res), xa_air_ra_ivinfo_flag_ranges(ivinfo), errs11);
     let errs13 = xa_air_ra_chk_flag_clobs(xa_air_ra_ivinfo_flag_clobs(ivinfo), errs12);
     let mv_map = xa_air_ra_chk_index_moves(xa_air_ra_res_moves(res), HashMap::new());
@@ -4655,101 +4649,5 @@ pub fn xa_air_ra_bench_suite() -> Val {
         vec![sym("stress-x64"), b_stress_x64],
         vec![sym("stress-a64"), b_stress_a64]
     ]
-}
-
-/// Removes the occupancy entry for `vid` from `occ`.
-// local
-fn xa_air_ra_occ_drop_vid(occ: Val, vid: i64, acc: Val) -> Val {
-    if occ.is_none() {
-        reverse(acc)
-    } else if (tail(tail(head(occ)))[0] == vid) {
-        xa_rev_prepend(acc, tail(occ))
-    } else {
-        xa_air_ra_occ_drop_vid(tail(occ), vid, cons(head(occ), acc))
-    }
-}
-
-/// True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
-// local
-fn xa_air_ra_recoal_has_reg_p(ps: Val, reg_s: Val, loc_map: Val) -> Val {
-    if ps.is_none() {
-        None
-    } else if (loc_map.get(head(ps)) == reg_s) {
-        true
-    } else {
-        xa_air_ra_recoal_has_reg_p(tail(ps), reg_s, loc_map)
-    }
-}
-
-/// First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
-// local
-fn xa_air_ra_recoal_pick(ps: Val, cur: i64, elig: Val, occ: Val, rs: Val, softv: Val, vid: i64, loc_map: Val, idx_m: Val) -> Val {
-    if ps.is_none() {
-        -1
-    } else {
-        let l = loc_map.get(head(ps));
-        let r = (if stringp(l) { idx_m.get(l) } else { None });
-        if ((!r.is_none()) &&
-            (!(r == cur)) &&
-            (!((elig & al_wrap((1 << (r & 63)))) == 0)) &&
-            al_truthy(&(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs))) &&
-            (softv.is_none() ||
-                (al_vec_ref(softv, r)).is_none() ||
-                (!(al_truthy(&(xa_air_ra_soft_hit_p(al_vec_ref(softv, r), vid, rs))))))) {
-            r
-        } else {
-            xa_air_ra_recoal_pick(tail(ps), cur, elig, occ, rs, softv, vid, loc_map, idx_m)
-        }
-    }
-}
-
-/// Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
-/// freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
-pub fn xa_air_ra_lx_recoal_loop(ivs: Val, cx: Val, loc_map: Val, occ: Val, used: i64) -> Val {
-    if ivs.is_none() {
-        loc_map
-    } else {
-        let iv = head(ivs);
-        let vid = iv[0];
-        let eout = xa_air_ra_iv_eout(iv);
-        let cur_s = if ((!eout.is_none()) &&
-                (iv[2] >= 0) &&
-                iv[6].is_none() &&
-                iv[7].is_none() &&
-                xa_air_ra_iv_tied2(iv).is_none() &&
-                xa_air_ra_iv_croot(iv).is_none() &&
-                (!cx[13].contains_key(vid))) {
-            loc_map.get(vid)
-        } else {
-            None
-        };
-        if ((!stringp(cur_s)) ||
-            al_truthy(&(xa_air_ra_recoal_has_reg_p(xa_air_ra_iv_ein(iv), cur_s, loc_map))) ||
-            al_truthy(&(xa_air_ra_recoal_has_reg_p(eout, cur_s, loc_map))) ||
-            ((cx.len() > 16) && al_truthy(&(xa_air_ra_recoal_has_reg_p(cx[16].get(vid), cur_s, loc_map))))) {
-            xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
-        } else {
-            let code = xa_air_ra_lx_cand_code(iv, cx[3]);
-            let cur = cx[5].get(cur_s);
-            let rs = xa_air_ra_iv_ranges(iv);
-            let elig = if (code.is_none() || cur.is_none()) {
-                0
-            } else {
-                (xa_air_ra_bm_andnot(al_vec_ref(cx[7], code), xa_air_ra_lx_clob_mask(iv, cx)) & used)
-            };
-            let r = if (elig == 0) {
-                -1
-            } else {
-                xa_air_ra_recoal_pick(eout, cur, elig, occ, rs, cx[11], vid, loc_map, cx[5])
-            };
-            if (r < 0) {
-                xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
-            } else {
-                let occ1 = vec_set(occ, cur, xa_air_ra_occ_drop_vid(al_vec_ref(occ, cur), vid, None));
-                let occ2 = vec_set(occ1, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ1, r)));
-                xa_air_ra_lx_recoal_loop(tail(ivs), cx, map_put(loc_map, vid, al_vec_ref(cx[4], r)), occ2, used)
-            }
-        }
-    }
 }
 

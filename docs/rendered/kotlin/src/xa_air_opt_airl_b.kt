@@ -5540,7 +5540,7 @@ fun xaAirOptLKindGuardFold(fn: Any?): Any? {
 // FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 // W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 fun xaAirOptLFnPre(fn0: Any?): Any? {
-    val f0 = xaAirOptLIfconvFn(xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0))))))))
+    val f0 = xaAirOptLFminmaxFn(xaAirOptLStrBypassFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLBswapFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))))
     val f1 = xaAirOptLicmFn(xaAirOptLicmVsumFn(f0))
     val caps1 = xaAirFnCaps(f1)
     val f2 = run {
@@ -5711,7 +5711,7 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
             dr.second != null ||
             nth(2L, pc) != null) -> {
             val nfn = xaAirOptRebuildFnBi(fn, cr.first, nth(1L, pc))
-            if (o2P != null && (srChg != null || nth(2L, gv) != null || nth(2L, pc) != null)) {
+            if (o2P != null && (nth(2L, gv) != null || nth(2L, pc) != null)) {
                 val dfn = xaAirOptLDomPropFn(nfn)
                 if (dfn == nfn) {
                     return nfn

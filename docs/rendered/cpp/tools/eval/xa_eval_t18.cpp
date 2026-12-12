@@ -716,7 +716,7 @@ inline std::string al_string_downcase(std::string s) {
         return al_and((!al_is_f64(val)), [&]() -> AlVal { return xae_fix61p(val); });
       }
     ));
-  } else if (al_equal(s, "int") || al_equal(s, "integer")) {
+  } else if (al_equal(s, "int")) {
     return al_cons(al_sym("ok"), (al_is_int(val) && (!al_is_f64(val))));
   } else if (al_equal(s, "num") || al_equal(s, "number")) {
     return al_cons(al_sym("ok"), (al_is_int(val) || al_is_f64(val)));
@@ -736,7 +736,7 @@ inline std::string al_string_downcase(std::string s) {
     return al_cons(al_sym("ok"), (al_is_null(val) || al_is_pair(val)));
   } else if (al_equal(s, "pair")) {
     return al_cons(al_sym("ok"), al_is_pair(val));
-  } else if (al_equal(s, "vec") || al_equal(s, "vector") || al_equal(s, "tuple")) {
+  } else if (al_equal(s, "vec") || al_equal(s, "vector")) {
     return al_cons(al_sym("ok"), xae_vecp(val));
   } else if (al_equal(s, "pvec")) {
     return al_cons(al_sym("ok"), al_and(xae_plain_vec_p(val), [&]() -> AlVal { return al_is_vec(val); }));
@@ -871,16 +871,11 @@ inline std::string al_string_downcase(std::string s) {
   const auto n = xae_proper_list_len_loop(args, int64_t{0});
   if (n < int64_t{0}) {
     return al_truthy(xae_raise(al_cat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty))));
-  } else if (al_equal(hs, "quote") && (n == int64_t{1})) {
-    const auto qv = al_head(args);
-    if (al_is_sym(qv) &&
-      (!al_is_null(qv)) &&
-      (!(al_eq(qv, true))) &&
-      (al_len(al_str(qv)) > int64_t{0})) {
-      return al_eq(val, qv);
-    } else {
-      return al_truthy(xae_raise(al_cat("Type error: invalid quoted type '", xae_format_sexp(qv), ", expected a symbol literal")));
-    }
+  } else if (al_equal(hs, "quote") &&
+    (n == int64_t{1}) &&
+    al_is_sym(al_head(args)) &&
+    (!al_is_null(al_head(args)))) {
+    return al_eq(val, al_head(args));
   } else if (al_equal(hs, "?") && (n == int64_t{1})) {
     return (al_is_null(val) || xae_t18_type_test_p(al_head(args), val, smap, tpset));
   } else if (al_equal(hs, "or") && (n >= int64_t{1})) {
@@ -1000,16 +995,11 @@ inline std::string al_string_downcase(std::string s) {
   const auto n = xae_proper_list_len_loop(args, int64_t{0});
   if (n < int64_t{0}) {
     return al_truthy(xae_raise(al_cat("Match error: type pattern cannot test ", xae_format_sexp(raw_ty))));
-  } else if (al_equal(hs, "quote") && (n == int64_t{1})) {
-    const auto qv = al_head(args);
-    if (al_is_sym(qv) &&
-      (!al_is_null(qv)) &&
-      (!(al_eq(qv, true))) &&
-      (al_len(al_str(qv)) > int64_t{0})) {
-      return true;
-    } else {
-      return al_truthy(xae_raise(al_cat("Type error: invalid quoted type '", xae_format_sexp(qv), ", expected a symbol literal")));
-    }
+  } else if (al_equal(hs, "quote") &&
+    (n == int64_t{1}) &&
+    al_is_sym(al_head(args)) &&
+    (!al_is_null(al_head(args)))) {
+    return true;
   } else if (al_equal(hs, "?") && (n == int64_t{1})) {
     return al_truthy(rec_chk(al_head(args)));
   } else if (al_equal(hs, "or") && (n >= int64_t{1})) {
@@ -2902,17 +2892,6 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(h, "hash") ||
     al_equal(h, "vec->list") ||
     al_equal(h, "vec-slice") ||
-    al_equal(h, "vec-sub") ||
-    al_equal(h, "vec-append") ||
-    al_equal(h, "vec-take") ||
-    al_equal(h, "vec-drop") ||
-    al_equal(h, "vec-tail") ||
-    al_equal(h, "vec-copy") ||
-    al_equal(h, "vec-concat") ||
-    al_equal(h, "pvec-ref") ||
-    al_equal(h, "pvec-get") ||
-    al_equal(h, "pvec-get-or") ||
-    al_equal(h, "pvec-len") ||
     al_equal(h, "slice") ||
     al_equal(h, "sub") ||
     al_equal(h, "car") ||
@@ -2936,30 +2915,6 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(h, "vec-set") ||
     al_equal(h, "vec-get-or")) {
     return xae_t18b_chk_opaque_args(args, int64_t{0}, int64_t{2}, env, tpset, ctx);
-  } else if (al_equal(h, "vec-push") || al_equal(h, "pvec-push") || al_equal(h, "pvec-set")) {
-    return xae_t18b_chk_opaque_args(args, int64_t{0}, int64_t{1}, env, tpset, ctx);
-  } else if (al_equal(h, "pmap-vec")) {
-    if (al_is_pair(args) && al_is_pair(al_tail(args))) {
-      return xae_t18b_chk_opaque_args(al_tail(args), int64_t{0}, int64_t{1}, env, tpset, ctx);
-    } else {
-      return true;
-    }
-  } else if (al_equal(h, "pfold")) {
-    if (al_is_pair(args) &&
-      al_is_pair(al_tail(args)) &&
-      al_is_pair(al_tail(al_tail(args))) &&
-      al_is_pair(al_tail(al_tail(al_tail(args))))) {
-      return xae_t18b_chk_opaque_args(
-        al_tail(al_tail(al_tail(args))),
-        int64_t{0},
-        int64_t{1},
-        env,
-        tpset,
-        ctx
-      );
-    } else {
-      return true;
-    }
   } else if (al_equal(h, "map")) {
     return xae_t18b_chk_opaque_keys(args, env, tpset, ctx);
   } else {

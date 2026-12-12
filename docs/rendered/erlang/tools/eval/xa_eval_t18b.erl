@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 231 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 229 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_try_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_nom/1, xae_t18b_dyn_unnom/1, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_zip_binds/3, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_has_forged_dyn_p/1, xae_t18b_infer_ty/4, xae_t18b_rec_fty/3, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
 
@@ -3498,32 +3498,7 @@ xae_t18b_infer_ty(E, Env, Tpset, Ctx) ->
         end
     end.
 
-%% Joins two branch types, preserving an `(or ...)` union whenever either branch carries a `(dyn Trait)` type so
-%% opacity checks still see dyn values flowing through mixed-type conditionals.
-% local
-xae_t18b_join_dyn(T1, T2, Smap, Tpset) ->
-    case ((not (T1 =:= nil orelse T1 =:= [])) andalso
-        (not (T2 =:= nil orelse T2 =:= [])) andalso
-        (string:lowercase(xae_format_sexp(T1)) =:= string:lowercase(xae_format_sexp(T2)))) of
-        true -> T1;
-        false -> case ((not al_null(xae_t18b_dyn_trait_in(T1, Smap, Tpset, 0))) orelse
-            (not al_null(xae_t18b_dyn_trait_in(T2, Smap, Tpset, 0)))) of
-            true -> [
-                'or',
-                case (T1 =:= nil orelse T1 =:= []) of
-                    true -> any;
-                    false -> T1
-                end,
-                case (T2 =:= nil orelse T2 =:= []) of
-                    true -> any;
-                    false -> T2
-                end
-            ];
-            false -> nil
-        end
-    end.
-
-%% Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`, keeping dyn unions.
+%% Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
 % local
 xae_t18b_infer_cond(Cls, Env, Tpset, Ctx, First) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
@@ -3537,32 +3512,38 @@ xae_t18b_infer_cond(Cls, Env, Tpset, Ctx, First) ->
                 true -> nil;
                 false ->
                     Ty = xae_t18b_infer_seq(al_cdr(Cl), Env, Tpset, Ctx),
-                    Acc = case (First =:= nil orelse First =:= []) of
-                        true -> Ty;
-                        false -> xae_t18b_join_dyn(First, Ty, al_at(Ctx, 0), Tpset)
-                    end,
-                    case (Acc =:= nil orelse Acc =:= []) of
+                    case (Ty =:= nil orelse Ty =:= []) of
                         true -> nil;
-                        false -> case (Rem =:= nil orelse Rem =:= []) of
-                            true -> case (is_atom(al_car(Cl)) andalso
-                                (not al_null(al_car(Cl))) andalso
-                                al_truthy(begin
-                                    S = string:lowercase(al_str(al_car(Cl))),
-                                    (((S =:= "t") orelse (S =:= "else")) andalso (not maps:is_key(S, Env)))
-                                end)) of
-                                true -> Acc;
-                                false -> case (not al_null(xae_t18b_dyn_trait_in(Acc, al_at(Ctx, 0), Tpset, 0))) of
-                                    true -> ['?', Acc];
+                        false -> case ((not (First =:= nil orelse First =:= [])) andalso
+                            (not (string:lowercase(xae_format_sexp(Ty)) =:= string:lowercase(xae_format_sexp(First))))) of
+                            true -> nil;
+                            false -> case (Rem =:= nil orelse Rem =:= []) of
+                                true -> case (is_atom(al_car(Cl)) andalso
+                                    (not al_null(al_car(Cl))) andalso
+                                    al_truthy(begin
+                                        S = string:lowercase(al_str(al_car(Cl))),
+                                        (((S =:= "t") orelse (S =:= "else")) andalso (not maps:is_key(S, Env)))
+                                    end)) of
+                                    true -> Ty;
                                     false -> nil
-                                end
-                            end;
-                            false -> xae_t18b_infer_cond(Rem, Env, Tpset, Ctx, Acc)
+                                end;
+                                false -> xae_t18b_infer_cond(
+                                    Rem,
+                                    Env,
+                                    Tpset,
+                                    Ctx,
+                                    case (First =:= nil orelse First =:= []) of
+                                        true -> Ty;
+                                        false -> First
+                                    end
+                                )
+                            end
                         end
                     end
             end
     end.
 
-%% Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`, keeping dyn unions.
+%% Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
 % local
 xae_t18b_infer_match(Cls, Env, Tpset, Ctx, First) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
@@ -3585,37 +3566,22 @@ xae_t18b_infer_match(Cls, Env, Tpset, Ctx, First) ->
                         false -> Rest
                     end,
                     Ty = xae_t18b_infer_seq(Body, Env2, Tpset, Ctx),
-                    Acc = case (First =:= nil orelse First =:= []) of
-                        true -> Ty;
-                        false -> xae_t18b_join_dyn(First, Ty, al_at(Ctx, 0), Tpset)
-                    end,
-                    case (Acc =:= nil orelse Acc =:= []) of
+                    case (Ty =:= nil orelse Ty =:= []) of
                         true -> nil;
-                        false -> xae_t18b_infer_match(al_cdr(Cls), Env, Tpset, Ctx, Acc)
-                    end
-            end
-    end.
-
-%% Infers the joined raw surface type of a `case` form under `xae-t18b-infer-ty`, keeping dyn unions.
-% local
-xae_t18b_infer_case(Cls, Env, Tpset, Ctx, First) ->
-    case (not (is_list(Cls) andalso Cls =/= [])) of
-        true -> First;
-        false ->
-            Cl = al_car(Cls),
-            case (not ((is_list(Cl) andalso Cl =/= []) andalso
-                al_truthy(xae_proper_list_p(Cl)) andalso
-                al_pairp(al_cdr(Cl)))) of
-                true -> nil;
-                false ->
-                    Ty = xae_t18b_infer_seq(al_cdr(Cl), Env, Tpset, Ctx),
-                    Acc = case (First =:= nil orelse First =:= []) of
-                        true -> Ty;
-                        false -> xae_t18b_join_dyn(First, Ty, al_at(Ctx, 0), Tpset)
-                    end,
-                    case (Acc =:= nil orelse Acc =:= []) of
-                        true -> nil;
-                        false -> xae_t18b_infer_case(al_cdr(Cls), Env, Tpset, Ctx, Acc)
+                        false -> case ((not (First =:= nil orelse First =:= [])) andalso
+                            (not (string:lowercase(xae_format_sexp(Ty)) =:= string:lowercase(xae_format_sexp(First))))) of
+                            true -> nil;
+                            false -> xae_t18b_infer_match(
+                                al_cdr(Cls),
+                                Env,
+                                Tpset,
+                                Ctx,
+                                case (First =:= nil orelse First =:= []) of
+                                    true -> Ty;
+                                    false -> First
+                                end
+                            )
+                        end
                     end
             end
     end.
@@ -3663,64 +3629,59 @@ xae_t18b_infer_call(H, Args, Env, Tpset, Ctx) ->
                     false -> case ((H =:= "if") andalso (xae_proper_list_len_loop(Args, 0) =:= 3)) of
                         true -> T1 = xae_t18b_infer_ty(al_car(al_cdr(Args)), Env, Tpset, Ctx),
                         T2 = xae_t18b_infer_ty(al_nth(2, Args), Env, Tpset, Ctx),
-                        case ((not (T1 =:= nil orelse T1 =:= [])) andalso al_null(al_nth(2, Args))) of
-                            true -> ['?', T1];
-                            false -> case (al_null(al_car(al_cdr(Args))) andalso (not (T2 =:= nil orelse T2 =:= []))) of
-                                true -> ['?', T2];
-                                false -> xae_t18b_join_dyn(T1, T2, Smap, Tpset)
+                        case ((not (T1 =:= nil orelse T1 =:= [])) andalso
+                            (not (T2 =:= nil orelse T2 =:= [])) andalso
+                            (string:lowercase(xae_format_sexp(T1)) =:= string:lowercase(xae_format_sexp(T2)))) of
+                            true -> T1;
+                            false -> case ((not (T1 =:= nil orelse T1 =:= [])) andalso al_null(al_nth(2, Args))) of
+                                true -> ['?', T1];
+                                false -> case (al_null(al_car(al_cdr(Args))) andalso (not (T2 =:= nil orelse T2 =:= []))) of
+                                    true -> ['?', T2];
+                                    false -> nil
+                                end
                             end
                         end;
-                        false -> case ((H =:= "if") andalso (xae_proper_list_len_loop(Args, 0) =:= 2)) of
-                            true -> T1_1 = xae_t18b_infer_ty(al_car(al_cdr(Args)), Env, Tpset, Ctx),
-                            case (not al_null(xae_t18b_dyn_trait_in(T1_1, Smap, Tpset, 0))) of
-                                true -> ['?', T1_1];
-                                false -> nil
-                            end;
-                            false -> case (H =:= "cond") of
-                                true -> xae_t18b_infer_cond(Args, Env, Tpset, Ctx, nil);
-                                false -> case ((H =:= "case") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                    true -> xae_t18b_infer_case(al_cdr(Args), Env, Tpset, Ctx, nil);
-                                    false -> case ((H =:= "match") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                        true -> xae_t18b_infer_match(al_cdr(Args), Env, Tpset, Ctx, nil);
-                                        false -> case ((H =:= "car") orelse
-                                            (H =:= "first") orelse
-                                            (H =:= "list-head-or") orelse
-                                            (H =:= "cadr") orelse
-                                            (H =:= "cdr") orelse
-                                            (H =:= "rest") orelse
-                                            (H =:= "cddr") orelse
-                                            (H =:= "at") orelse
-                                            (H =:= "vec-ref") orelse
-                                            (H =:= "vec-get-or") orelse
-                                            (H =:= "elt") orelse
-                                            (H =:= "nth") orelse
-                                            (H =:= "pvec-ref") orelse
-                                            (H =:= "pvec-get") orelse
-                                            (H =:= "pvec-get-or") orelse
-                                            (H =:= "get") orelse
-                                            (H =:= "map-get") orelse
-                                            (H =:= "get-or") orelse
-                                            (H =:= "map-get-or") orelse
-                                            (H =:= "vec-set") orelse
-                                            (H =:= "pvec-set") orelse
-                                            (H =:= "pvec-push") orelse
-                                            (H =:= "put") orelse
-                                            (H =:= "map-put")) of
-                                            true -> case maps:is_key(H, Env) of
-                                                true -> nil;
-                                                false -> xae_t18b_infer_coll(H, Args, Env, Tpset, Ctx)
-                                            end;
-                                            false -> case maps:is_key(H, Env) of
-                                                true -> nil;
-                                                false -> case maps:is_key(H, al_at(Ctx, 2)) of
-                                                    true -> xae_t18b_infer_ctor(maps:get(H, al_at(Ctx, 2), nil), Args, Env, Tpset, Ctx);
-                                                    false -> case maps:is_key(H, al_at(Ctx, 3)) of
-                                                        true -> xae_t18b_infer_acc(maps:get(H, al_at(Ctx, 3), nil), Args, Env, Tpset, Ctx);
-                                                        false -> case maps:is_key(H, al_at(Ctx, 1)) of
-                                                            true -> xae_t18b_infer_fn_call(maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
-                                                            false -> xae_t18b_infer_bi(H, Args, Env, Tpset, Ctx)
-                                                        end
-                                                    end
+                        false -> case (H =:= "cond") of
+                            true -> xae_t18b_infer_cond(Args, Env, Tpset, Ctx, nil);
+                            false -> case ((H =:= "match") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                true -> xae_t18b_infer_match(al_cdr(Args), Env, Tpset, Ctx, nil);
+                                false -> case ((H =:= "car") orelse
+                                    (H =:= "first") orelse
+                                    (H =:= "list-head-or") orelse
+                                    (H =:= "cadr") orelse
+                                    (H =:= "cdr") orelse
+                                    (H =:= "rest") orelse
+                                    (H =:= "cddr") orelse
+                                    (H =:= "at") orelse
+                                    (H =:= "vec-ref") orelse
+                                    (H =:= "vec-get-or") orelse
+                                    (H =:= "elt") orelse
+                                    (H =:= "nth") orelse
+                                    (H =:= "pvec-ref") orelse
+                                    (H =:= "pvec-get") orelse
+                                    (H =:= "pvec-get-or") orelse
+                                    (H =:= "get") orelse
+                                    (H =:= "map-get") orelse
+                                    (H =:= "get-or") orelse
+                                    (H =:= "map-get-or") orelse
+                                    (H =:= "vec-set") orelse
+                                    (H =:= "pvec-set") orelse
+                                    (H =:= "pvec-push") orelse
+                                    (H =:= "put") orelse
+                                    (H =:= "map-put")) of
+                                    true -> case maps:is_key(H, Env) of
+                                        true -> nil;
+                                        false -> xae_t18b_infer_coll(H, Args, Env, Tpset, Ctx)
+                                    end;
+                                    false -> case maps:is_key(H, Env) of
+                                        true -> nil;
+                                        false -> case maps:is_key(H, al_at(Ctx, 2)) of
+                                            true -> xae_t18b_infer_ctor(maps:get(H, al_at(Ctx, 2), nil), Args, Env, Tpset, Ctx);
+                                            false -> case maps:is_key(H, al_at(Ctx, 3)) of
+                                                true -> xae_t18b_infer_acc(maps:get(H, al_at(Ctx, 3), nil), Args, Env, Tpset, Ctx);
+                                                false -> case maps:is_key(H, al_at(Ctx, 1)) of
+                                                    true -> xae_t18b_infer_fn_call(maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
+                                                    false -> xae_t18b_infer_bi(H, Args, Env, Tpset, Ctx)
                                                 end
                                             end
                                         end

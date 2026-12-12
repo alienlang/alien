@@ -1120,16 +1120,11 @@
   (let ((op (car ins)))
     (case op
       ;; Unconditional raw producers -> 2 ('raw)
-      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 177 183 235 236 245 246 247)
+      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 183 235 236 245 246 247)
        (let ((d (xav-i1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
-      (53
-       ;; syscall clobbers rax(0) with return status, rcx(1) with return RIP, and r11(11) with RFLAGS -> ALL raw (2)!
-       (values (xav-vk-set (xav-vk-set (xav-vk-set vk 0 2) 1 2) 11 2)
-               rslots
-               (xav-nfx-clr (xav-nfx-clr (xav-nfx-clr nfx 0) 1) 11)))
-      ((227 228 229)
-       ;; x86-64 port input (in8/16/32) clobbers rax with raw bits!
+      ((53 227 228 229)
+       ;; syscall and x86-64 port input (in8/16/32) clobber rax with raw bits!
        (values (xav-vk-set vk 0 2) rslots (xav-nfx-clr nfx 0)))
       ((35 36)
        ;; shr/sar by >= 1 untags fixnum -> 'raw, EXCEPT (34 dst sh) followed by (35 dst sh) on a non-nfx tagged fixnum
@@ -1204,8 +1199,8 @@
                                   (fx= (xav-i1 prev-ins) base)
                                   (xav-static-data-tag-p (xav-i2 prev-ins) disp code-lbls)))
               (is-ptr-tag (or is-static-tag
-                              (and (fx= base 12) (numberp disp) (>= disp 1) (<= disp 6))
-                              (and (fx= base 10) (numberp disp) (>= disp 1) (<= disp 6) r10-alloc)))
+                              (and (fx= base 12) (not (fx= lo 0)))
+                              (and (fx= base 10) (not (fx= lo 0)) r10-alloc)))
               (k (cond
                    (is-ptr-tag 1)
                    ((and (fx= base 12) (fx= lo 0)) 2)
@@ -1451,24 +1446,13 @@
          (values (xav-vk-set vk d (xav-vk-join1 (xav-vk-get vk d) (xav-vk-get vk s)))
                  rslots
                  (xav-nfx-put nfx d (or (xav-nfx-p nfx d) (xav-nfx-p nfx s))))))
-      ((54 55)
-       ;; rep movsb/movsq advances rsi(6)/rdi(7) by rcx (or 8*rcx) and zeroes rcx(1) -> all raw (2)!
-       (values (xav-vk-set (xav-vk-set (xav-vk-set vk 1 2) 6 2) 7 2)
-               rslots
-               (xav-nfx-clr (xav-nfx-clr (xav-nfx-clr nfx 1) 6) 7)))
-      ((243 244)
-       ;; rep stosb/stosq advances rdi(7) by rcx (or 8*rcx) and zeroes rcx(1) -> all raw (2)!
-       (values (xav-vk-set (xav-vk-set vk 1 2) 7 2)
-               rslots
-               (xav-nfx-clr (xav-nfx-clr nfx 1) 7)))
       ((63 64)
-       ;; mul-r / imul-r: low 64 bits in rax keep sticky raw/nfx -> raw (2), while high 64 bits in rdx have arbitrary
-       ;; tag bits even for tagged fixnum inputs (e.g. 2^61 * 8 >> 64 = 1) -> ALWAYS raw (2)!
+       ;; mul-r / imul-r: sticky raw/nfx -> raw (2)!
        (let* ((r (nth 1 ins))
               (k (if (or (fx= (xav-vk-get vk 0) 2) (fx= (xav-vk-get vk r) 2)
                          (xav-nfx-p nfx 0) (xav-nfx-p nfx r))
                    2 3)))
-         (values (xav-vk-set (xav-vk-set vk 0 k) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2))))
+         (values (xav-vk-set (xav-vk-set vk 0 k) 2 k) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2))))
       (104
        ;; xgetbv produces raw 64-bit XCR0 feature register halves in rax/rdx -> ALWAYS raw (2)!
        (values (xav-vk-set (xav-vk-set vk 0 2) 2 2) rslots (xav-nfx-clr (xav-nfx-clr nfx 0) 2)))
@@ -1925,11 +1909,9 @@
                 (if (and (fx= (car prev) 25) (fx= (nth 1 prev) tr) (fx>= (fx- k 2) s))
                   (let ((r2 (nth 2 prev))
                         (s1 (xav-fx-guard-slot-scan imap s (fx- k 2) tr)))
-                    (cond
-                      ((not (null s1)) s1)
-                      ((and (numberp r2) (not (fx= r2 5)))
-                       (xav-fx-guard-slot-scan imap s (fx- k 2) r2))
-                      (t nil)))
+                    (if (not (null s1))
+                      s1
+                      (if (and (numberp r2) (not (fx= r2 5))) (xav-fx-guard-slot-scan imap s (fx- k 2) r2) nil)))
                   (xav-fx-guard-slot-scan imap s (fx- k 1) tr))))))))))
 
 ;; Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding

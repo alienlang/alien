@@ -997,23 +997,17 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 					return xacErrOpts(opts, "compile", "output aliases the XAO linker", 1, t0)
 				} else {
 					manOpt := alGet(opts, "manifest")
-					mtxt := func() any {
-						if (manOpt == nil) {
-							xfiles := alGet(opts, "xao-files")
-							if (xfiles == nil) {
-								return alCat(alGet(opts, "file"), "\n")
-							} else {
-								return alCat(stringJoin(xfiles, "\n"), "\n")
-							}
-						} else {
-							return nil
-						}
-					}()
 					return xacLetOkWith(
 						e(xacErrOpts(opts, "compile", e, 1, t0)),
-						(manStage(func() any { if (manOpt == nil) { return xacStageSource(mtxt) }; return alCons(true, nil) }()))(),
+						(tmpDir(func() any { if (manOpt == nil) { return xacMktempDir("xa_cli_man") }; return alCons(true, nil) }()))(),
 						func() any {
-							manPath := func() any { if (manOpt == nil) { return alTail(manStage) }; return manOpt }()
+							tmpMan := func() any { if (manOpt == nil) { return xacPathJoin(tmpDir, "tmp.manifest") }; return nil }()
+							manPath := func() any { if (manOpt == nil) { return tmpMan }; return manOpt }()
+							if (!(tmpMan == nil)) {
+								xfiles := alGet(opts, "xao-files")
+								mtxt := func() any { if (xfiles == nil) { return alCat(alGet(opts, "file"), "\n") }; return alCat(stringJoin(xfiles, "\n"), "\n") }()
+								writeFile(tmpMan, mtxt)
+							}
 							workersS := alGet(opts, "workers")
 							r0 := reverse(
 								[]any{
@@ -1057,7 +1051,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							rc := nth(0, ex)
 							out := nth(1, ex)
 							err := nth(2, ex)
-							xacCleanupSourceStage(manStage)
+							xacRmTempDir(tmpDir)
 							if ((!(rc == 0)) &&
 								alTruthy(xacElfExeTargetP(opts)) &&
 								alTruthy(alGet(opts, "xao-nan-fallback")) &&
@@ -2299,8 +2293,7 @@ func xacAppleAcrObjArgv(opts XacOpts, compiler string, objPath string) XacStrlis
 	rTc := xacPushOptFlag(rBase, "--strict-types", alGet(opts, "strict-types"))
 	r0 := append([]any{objPath, "--out-obj", xacTargetName(opts), "--target", "--"}, rTc)
 	r1 := xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
-	r1f := xacPushOptFlag(r1, "--freestanding", alGet(opts, "freestanding"))
-	r2 := xacPushOptKv(r1f, "--lib-prefix", alGet(opts, "lib-prefix"))
+	r2 := xacPushOptKv(r1, "--lib-prefix", alGet(opts, "lib-prefix"))
 	r2a := xacPushOptKv(r2, "--gc-size", alGet(opts, "gc-size"))
 	r2b := xacPushOptKv(r2a, "--emit-header", alGet(opts, "emit-header"))
 	r2c := xacPushOptKv(r2b, "--emit-modulemap", alGet(opts, "emit-modulemap"))
@@ -2340,8 +2333,7 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 		},
 	)
 	r1 := xacPushOptFlag(r0, "--lib", xacEffectiveLibP(opts))
-	r1f := xacPushOptFlag(r1, "--freestanding", alGet(opts, "freestanding"))
-	r2 := xacPushOptKv(r1f, "--lib-prefix", alGet(opts, "lib-prefix"))
+	r2 := xacPushOptKv(r1, "--lib-prefix", alGet(opts, "lib-prefix"))
 	r3a := xacPushOptKv(r2, "--emit-header", alGet(opts, "emit-header"))
 	r3 := xacPushOptKv(r3a, "--emit-modulemap", alGet(opts, "emit-modulemap"))
 	r4 := xacPushOptKv(r3, "--minos", alGet(opts, "minos"))

@@ -2448,7 +2448,6 @@ template <typename A = AlVal>
   (void)(al_print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools"));
   (void)(al_print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)"));
   (void)(al_print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports"));
-  (void)(al_print("  --freestanding            native --lib --out-obj (x86-64/aarch64-linux): zero-GC, zero-libc, 0-undef leaf .o"));
   (void)(al_print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries"));
   (void)(xac_print_help_wasm());
   (void)(al_print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols"));
@@ -3249,8 +3248,6 @@ template <typename A = AlVal>
     return "no-actor-fastpath";
   } else if (al_equal(a, "--lib")) {
     return "lib";
-  } else if (al_equal(a, "--freestanding")) {
-    return "freestanding";
   } else if (al_equal(a, "--wasm-no-eh")) {
     return "wasm-no-eh";
   } else if (al_equal(a, "--wasm-no-simd")) {

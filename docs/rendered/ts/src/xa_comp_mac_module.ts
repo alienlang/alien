@@ -245,11 +245,10 @@ export function xaModRwStructFields(fields: unknown, tpset: unknown, env: unknow
 }
 
 /**
- * Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
- * fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
- * and an improper variant tail verbatim for the post-expansion `data` validator.
+ * Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+ * keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
  */
-export function xaModRwDataVars(vars: unknown, curmod: unknown, alltyps: unknown, tpset: unknown, env: unknown, acc: unknown): unknown {
+export function xaModRwDataVars(vars: unknown, curmod: unknown, tpset: unknown, env: unknown, acc: unknown): unknown {
   if ((vars === null)) {
     return reverse(acc);
   } else if ((!pairp(vars))) {
@@ -259,15 +258,14 @@ export function xaModRwDataVars(vars: unknown, curmod: unknown, alltyps: unknown
     if (symbolp(v)) {
       const vn = stringDowncase(al_str(v));
       const nv = ((curmod === null) ? v : stringToSymbol((curmod + ("/" + vn))));
-      return xaModRwDataVars(tail(vars), curmod, alltyps, tpset, env, cons(nv, acc));
+      return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(nv, acc));
     } else if (pairp(v)) {
       const vn = stringDowncase(al_str(head(v)));
       const nv = ((curmod === null) ? head(v) : stringToSymbol((curmod + ("/" + vn))));
-      const fspecs = xaMacRewriteFieldsTypePromote(tail(v), alltyps, tpset, null);
-      const rfs = xaModRwStructFields(fspecs, tpset, env, null);
-      return xaModRwDataVars(tail(vars), curmod, alltyps, tpset, env, cons(cons(nv, rfs), acc));
+      const rfs = xaModRwStructFields(tail(v), tpset, env, null);
+      return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc));
     } else {
-      return xaModRwDataVars(tail(vars), curmod, alltyps, tpset, env, cons(v, acc));
+      return xaModRwDataVars(tail(vars), curmod, tpset, env, cons(v, acc));
     }
   }
 }
@@ -1018,8 +1016,7 @@ export function xaModRwTopListU(globalDecls: unknown, partial: unknown, forms: u
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
         const alltypmap = xaModAllTypesEnv(env);
         const alltyps = xaModPutTdecls(xaAvlKeysStk([alltypmap], null), alltypmap, xaAvlPut("__all_tparams", tpset, globalDecls));
-        const fields0 = xaMacStructFieldsInWith(f, alltyps, tpset);
-        const fields = xaMacRewriteFieldsTypePromote(fields0, alltyps, tpset, null);
+        const fields = xaMacStructFieldsInWith(f, alltyps, tpset);
         const qname = ((curmod === null) ? nth(0n, hinfo) : (curmod + ("/" + nth(0n, hinfo))));
         const _fchk = xaMacValidateFields(fields, "Struct error", qname, null);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
@@ -1028,10 +1025,8 @@ export function xaModRwTopListU(globalDecls: unknown, partial: unknown, forms: u
       } else if (al_equal(hn, "data")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
-        const alltypmap = xaModAllTypesEnv(env);
-        const alltyps = xaModPutTdecls(xaAvlKeysStk([alltypmap], null), alltypmap, xaAvlPut("__all_tparams", tpset, globalDecls));
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
-        const nvs = xaModRwDataVars(tail(tail(f)), curmod, alltyps, tpset, env, null);
+        const nvs = xaModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
         return xaModRwTopListU(globalDecls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
@@ -1743,7 +1738,7 @@ export function xaModIfmTypes(ifm: unknown, acc: unknown): unknown {
       return xaModIfmTypes(tail(ifm), acc);
     } else {
       const nm = stringDowncase(nth(1n, m));
-      const arity = ((al_equal(hn, sym("__xa_type_meta")) || al_equal(hn, sym("__xa_newtype_meta"))) ? nth(2n, m) : ((pairp(tail(tail(tail(tail(m))))) && numberp(nth(4n, m))) ? nth(4n, m) : 0n));
+      const arity = (al_equal(hn, sym("__xa_type_meta")) ? nth(2n, m) : ((pairp(tail(tail(tail(tail(m))))) && numberp(nth(4n, m))) ? nth(4n, m) : 0n));
       return xaModIfmTypes(tail(ifm), xaAvlPut(nm, arity, acc));
     }
   }
@@ -4221,11 +4216,8 @@ export function xaTaRwStructFields(fields: unknown, submap: unknown, sdmap: unkn
   }
 }
 
-/**
- * Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
- * declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
- */
-export function xaTaRwDataVars(vars: unknown, declstbl: unknown, tpset: unknown, submap: unknown, sdmap: unknown, tamap: unknown, tlim: unknown, acc: unknown): unknown {
+/** Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept). */
+export function xaTaRwDataVars(vars: unknown, submap: unknown, sdmap: unknown, tamap: unknown, tlim: unknown, acc: unknown): unknown {
   if ((vars === null)) {
     return reverse(acc);
   } else if ((!pairp(vars))) {
@@ -4233,10 +4225,9 @@ export function xaTaRwDataVars(vars: unknown, declstbl: unknown, tpset: unknown,
   } else {
     const v = head(vars);
     if (pairp(v)) {
-      const fspecs = xaMacRewriteFieldsTypePromote(tail(v), declstbl, tpset, null);
-      return xaTaRwDataVars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(cons(head(v), xaTaRwStructFields(fspecs, submap, sdmap, tamap, tlim, null)), acc));
+      return xaTaRwDataVars(tail(vars), submap, sdmap, tamap, tlim, cons(cons(head(v), xaTaRwStructFields(tail(v), submap, sdmap, tamap, tlim, null)), acc));
     } else {
-      return xaTaRwDataVars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(v, acc));
+      return xaTaRwDataVars(tail(vars), submap, sdmap, tamap, tlim, cons(v, acc));
     }
   }
 }
@@ -4283,17 +4274,14 @@ export function xaTaRwTopLoop(forms: unknown, sdmap: unknown, declstbl: unknown,
         const tps = nth(2n, hinfo);
         const tpset = xaStrListToAvl(tps, null);
         const sub0 = xaTaTpsetSubmap(tps, null);
-        const fields0 = xaMacStructFieldsInWith(f, declstbl, tpset);
-        const fields = xaMacRewriteFieldsTypePromote(fields0, declstbl, tpset, null);
+        const fields = xaMacStructFieldsInWith(f, declstbl, tpset);
         const nfields = xaTaRwStructFields(fields, sub0, sdmap, tamap, tlim, null);
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nfields)), acc));
       } else if (al_equal(hn, "data")) {
         const hdr = nth(1n, f);
         const hinfo = xaParseTypeHdr(hdr, "Data error");
-        const tps = nth(2n, hinfo);
-        const tpset = xaStrListToAvl(tps, null);
-        const sub0 = xaTaTpsetSubmap(tps, null);
-        const nvs = xaTaRwDataVars(tail(tail(f)), declstbl, tpset, sub0, sdmap, tamap, tlim, null);
+        const sub0 = xaTaTpsetSubmap(nth(2n, hinfo), null);
+        const nvs = xaTaRwDataVars(tail(tail(f)), sub0, sdmap, tamap, tlim, null);
         return xaTaRwTopLoop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nvs)), acc));
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||

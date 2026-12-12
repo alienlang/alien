@@ -664,8 +664,6 @@ func xaMtyTmCoversP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ ex: Any?, _ cx: Any?) 
         return nil
     } else if cls == "R" {
         return xaMtySubP(m, tm, cx)
-    } else if (cls == "SYM" && xaSymLitP(tm) != nil) {
-        return nil
     } else if (cls == "VEC" && xaMtyNom(tm) != nil) {
         return nil
     } else if (cls == "MAP" && pairp(tm) && tm.0 == "g" && xaGtrecNameP(nth(1, tm)) != nil) {
@@ -2232,8 +2230,8 @@ func xaMtyMsrc(_ sdxs: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?, _ acc: Any
     }
 }
 
-/// Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
-/// and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
+/// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+/// default never binds as a refined newtype); returns `(type . dyn)`.
 func xaMtyEvalDflt(_ spec: Any?, _ e: Any?, _ env: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
     let mr = xaMtySync(nth(1, spec), env, state, dyn)
     let fr = xaMtyFieldType(
@@ -2246,7 +2244,6 @@ func xaMtyEvalDflt(_ spec: Any?, _ e: Any?, _ env: Any?, _ state: Any?, _ dyn: A
     )
     let exp = fr.0
     let dr = xaMtySync(e, env, state, fr.1)
-    let _bc = ((exp == nil || dr.0 == "__err__") ? true : xaGtrecChkBinderCast(dr.0, exp, dr.1.0, "record pattern default"))
     let _nt = (exp == nil ? true : xaNtGchkRefined(dr.0, exp, state, dr.1))
     if exp == nil {
         return dr

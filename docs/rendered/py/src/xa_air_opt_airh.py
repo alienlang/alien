@@ -1846,10 +1846,7 @@ def xa_air_opt_h_cfold_insts(insts, i, n, cval_m, cb1_m, acc, chg):
             return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (cval_m if (cv is None) else map_put(cval_m, d0, cv)), cb1_m, cons(ins, acc), chg)
         elif (al_equal(opstr, "h.refine") and stringp(d0) and pairp(args)):
             cv = xa_air_opt_h_resolve_cval(head(args), cval_m)
-            if (pairp(cv) and
-                al_eq(head(cv), sym("fix")) and
-                (attrs is None) and
-                al_truthy(xa_air_opt_h_refine_prefix_ok_p(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv)))):
+            if (pairp(cv) and al_eq(head(cv), sym("fix")) and (attrs is None)):
                 return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, map_put(cval_m, d0, cv), cb1_m, cons(xa_air_mk_inst(dsts, "h.const", [[sym("imm-i"), tail(cv)]], ["fix"], src, None), acc), True)
             else:
                 return xa_air_opt_h_cfold_insts(insts, al_wrap((i + 1)), n, (map_put(cval_m, d0, cv) if (not (cv is None)) else cval_m), cb1_m, cons(ins, acc), chg)
@@ -2612,7 +2609,15 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         elif ((not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size"))) and
             (nb >= 2) and
             (nrets <= 4) and
-            al_truthy((al_bool((nb <= 3)) if al_truthy(compact_p) else (al_bool((nb <= (12 if (nrets > 1) else 360))) if al_truthy(pure_p) else al_bool((nb <= (28 if (nrets > 1) else 36))))))):
+            al_truthy((
+                al_bool((nb <= 3))
+                if al_truthy(compact_p)
+                else (
+                    al_bool((nb <= (12 if (nrets > 1) else 360)))
+                    if al_truthy(pure_p)
+                    else al_bool((nb <= (28 if (nrets > 1) else 36)))
+                )
+            ))):
             blk0 = blocks[0]
             blkidx = xa_air_fn_blkidx(fn)
             return (

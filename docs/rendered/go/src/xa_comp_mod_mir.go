@@ -439,7 +439,7 @@ func xaAirParCompileChunk(task any) any {
 	csst := nth(1, res)
 	sdefs := nth(2, res)
 	cpos0 := alHead(csst)
-	cpad := xaAlign32Pad(cpos0)
+	cpad := xaAlign16Pad(cpos0)
 	cpos := alWrap((cpos0 + cpad))
 	cacc := xaPushNops(cpad, nth(2, csst))
 	packed := xaParPackCacc(cacc, 0, nil, nil)
@@ -528,7 +528,7 @@ func xaAirParCompileFns(funcs any, modData any, labels any, dataMap any, cmod an
 		tasks := xaAirSplitChunksRr(funcs, nworkers, id0, 10000000, cmodw, fnLblMap, dataMap, fastRaP, facts)
 		resVec := pmapVec(xaAirParCompileChunk, tasks)
 		pos0 := alHead(sst0)
-		pad0 := xaAlign32Pad(pos0)
+		pad0 := xaAlign16Pad(pos0)
 		pos0a := alWrap((pos0 + pad0))
 		acc0a := xaPushNops(pad0, nth(2, sst0))
 		return xaParMergeChunksOpts(
@@ -715,7 +715,7 @@ func xaAirParRtLowerCompileChunk(task any) any {
 	mf := nth(0, res)
 	csst := nth(1, res)
 	cpos0 := alHead(csst)
-	cpad := xaAlign32Pad(cpos0)
+	cpad := xaAlign16Pad(cpos0)
 	cpos := alWrap((cpos0 + cpad))
 	cacc := xaPushNops(cpad, nth(2, csst))
 	packed := xaParPackCacc(cacc, 0, nil, nil)
@@ -1236,7 +1236,7 @@ func xaCompTmplLinkDirect(index any, start any, curId any, mod any, vbase any, p
 	bclos := func() any { if alTruthy(hasBc) { return alTail(bc) }; return nil }()
 	pad := func() any {
 		if (kind == 65) {
-			return xaAlign32Pad(pos)
+			return xaAlign16Pad(pos)
 		} else if (kind == 85) {
 			return 0
 		} else {
@@ -1342,7 +1342,7 @@ func xaCompRtStreamBuckets(bmap any, k any, nworkers any, id0 any, cmodp any, cm
 		)
 		mf := nth(0, r)
 		pos1 := nth(1, r)
-		cpad := xaAlign32Pad(pos1)
+		cpad := xaAlign16Pad(pos1)
 		pos2 := alWrap((pos1 + cpad))
 		acc2 := xaPushNops(cpad, nth(2, r))
 		csyms := xaCmodXcmsymord(mf)
@@ -1499,7 +1499,7 @@ func xaCompTmplLinkFast(index any, start any, curId any, mod any, pos any, acc a
 	bclos := func() any { if alTruthy(hasBc) { return alTail(bc) }; return nil }()
 	pad := func() any {
 		if (kind == 65) {
-			return xaAlign32Pad(pos)
+			return xaAlign16Pad(pos)
 		} else if (kind == 85) {
 			return 0
 		} else {
@@ -1653,7 +1653,7 @@ func xaCompRtParTmplChunk(task any) any {
 	mf := nth(0, res)
 	csst := nth(1, res)
 	cpos0 := alHead(csst)
-	cpad := xaAlign32Pad(cpos0)
+	cpad := xaAlign16Pad(cpos0)
 	cpos := alWrap((cpos0 + cpad))
 	cacc := xaPushNops(cpad, nth(2, csst))
 	packed := xaParPackCacc(cacc, 0, nil, nil)
@@ -2434,7 +2434,7 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 			tmpl1 := xaCompTmplMaterializePieces(tmpl, starts)
 			bmap := xaAirRrDealLoop(starts, 0, nworkers, map[any]any{})
 			pos0 := alHead(sst0)
-			pad0 := xaAlign32Pad(pos0)
+			pad0 := xaAlign16Pad(pos0)
 			pos0a := alWrap((pos0 + pad0))
 			acc0a := xaPushNops(pad0, nth(2, sst0))
 			cmodEmpty := xaCmodUpd(
@@ -2506,7 +2506,7 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 			)
 			resVec := func() any { if (nworkers == 1) { return []any{xaAirParRtLowerCompileChunk(alAt(tasks, 0))} }; return pmapVec(xaAirParRtLowerCompileChunk, tasks) }()
 			pos0 := alHead(sst0)
-			pad0 := xaAlign32Pad(pos0)
+			pad0 := xaAlign16Pad(pos0)
 			pos0a := alWrap((pos0 + pad0))
 			acc0a := xaPushNops(pad0, nth(2, sst0))
 			mpr := xaParMergeChunksOpts(
@@ -2767,7 +2767,7 @@ func xaAirMergeChunkCmod(cres any, mod any) any {
 // Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 func xaAirAppendChunkCode(cres any, vbase any, sst any) any {
 	pos0 := alHead(sst)
-	pad0 := xaAlign32Pad(pos0)
+	pad0 := xaAlign16Pad(pos0)
 	pos0a := alWrap((pos0 + pad0))
 	acc0a := xaPushNops(pad0, nth(2, sst))
 	cpos := nth(0, cres)

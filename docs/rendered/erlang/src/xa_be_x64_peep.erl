@@ -764,19 +764,15 @@ xa_be_x64_peep_static_jcc(Cc, LastFlags, ConstM) ->
                     end,
                     ConstM
                 ),
-                K64 = case is_number(K) of
-                    true -> al_mod(K, 18446744073709551616);
-                    false -> K
-                end,
-                case (K64 =:= nil orelse K64 =:= []) of
+                case (K =:= nil orelse K =:= []) of
                     true -> nil;
-                    false -> case (K64 =:= 0) of
+                    false -> case (K =:= 0) of
                         true -> case Cc of
                             "e" -> taken;
                             "ne" -> 'not-taken';
                             _ -> nil
                         end;
-                        false -> case ((K64 =:= nz) orelse (is_number(K64) andalso (not (K64 =:= 0)))) of
+                        false -> case ((K =:= nz) orelse (is_number(K) andalso (not (K =:= 0)))) of
                             true -> case Cc of
                                 "e" -> 'not-taken';
                                 "ne" -> taken;

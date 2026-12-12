@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -355,12 +355,10 @@ func xaObjCoffEncodeUop(op any, useFpP any, slotsRev any) any {
 		}
 	} else if alEq(kind, alSym("alloc")) {
 		sz := nth(2, op)
-		if (!(numberp(sz) && (!f64p(sz)) && (sz > 0) && (sz <= 4294967288) && ((sz & 7) == 0))) {
-			panic(alCat("xa-obj-coff-emit: invalid Win64 unwind alloc size: ", alStr(sz)))
-		} else if ((sz >= 8) && (sz <= 128)) {
+		if ((sz >= 8) && (sz <= 128) && ((sz & 7) == 0)) {
 			info := alWrap((alShr(sz, 3) - 1))
 			return alCons((off | alWrap(alShl((2 | alWrap(alShl(info, 4))), 8))), slotsRev)
-		} else if (sz <= 524280) {
+		} else if ((sz > 128) && (sz <= 524280) && ((sz & 7) == 0)) {
 			s0 := (off | alWrap(alShl(1, 8)))
 			s1 := alShr(sz, 3)
 			return alCons(s1, alCons(s0, slotsRev))
@@ -373,19 +371,15 @@ func xaObjCoffEncodeUop(op any, useFpP any, slotsRev any) any {
 	} else if alEq(kind, alSym("save-xmm128")) {
 		xmm := (nth(2, op) & 15)
 		disp := nth(3, op)
-		if (!(numberp(disp) && (!f64p(disp)) && (disp >= 0) && (disp <= 4294967280) && ((disp & 15) == 0))) {
-			panic(alCat("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: ", alStr(disp)))
+		scaled := alShr(disp, 4)
+		if (scaled <= 65535) {
+			s0 := (off | alWrap(alShl((8 | alWrap(alShl(xmm, 4))), 8)))
+			return alCons(scaled, alCons(s0, slotsRev))
 		} else {
-			scaled := alShr(disp, 4)
-			if (scaled <= 65535) {
-				s0 := (off | alWrap(alShl((8 | alWrap(alShl(xmm, 4))), 8)))
-				return alCons(scaled, alCons(s0, slotsRev))
-			} else {
-				s0 := (off | alWrap(alShl((9 | alWrap(alShl(xmm, 4))), 8)))
-				s1 := (disp & 65535)
-				s2 := (alShr(disp, 16) & 65535)
-				return alCons(s2, alCons(s1, alCons(s0, slotsRev)))
-			}
+			s0 := (off | alWrap(alShl((9 | alWrap(alShl(xmm, 4))), 8)))
+			s1 := (disp & 65535)
+			s2 := (alShr(disp, 16) & 65535)
+			return alCons(s2, alCons(s1, alCons(s0, slotsRev)))
 		}
 	} else {
 		return slotsRev
@@ -607,16 +601,6 @@ func xaObjCoffEmitExtSyms(exts any, idx any, extM any, strRev any, strOff any, a
 	}
 }
 
-// Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow.
-// local
-func xaObjCoffChkRel32(val any, sname any) any {
-	if (numberp(val) && (!f64p(val)) && (val >= -2147483648) && (val <= 2147483647)) {
-		return val
-	} else {
-		panic(alCat("xa-obj-coff-emit: 32-bit relocation addend out of range for ", alCat(alStr(sname), alCat(": ", alStr(val)))))
-	}
-}
-
 // Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching.
 func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM any, acc any) any {
 	if (trelocs == nil) {
@@ -641,8 +625,7 @@ func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM 
 				if (sidx == nil) {
 					panic(alCat("xa-obj-coff-emit: undefined external symbol: ", sname))
 				} else {
-					a32 := xaObjCoffChkRel32(addend, sname)
-					pm1 := func() any { if (!(a32 == 0)) { return xaObjCoffPatchU32(patchM, off, a32) }; return patchM }()
+					pm1 := func() any { if (!(addend == 0)) { return xaObjCoffPatchU32(patchM, off, addend) }; return patchM }()
 					return xaObjCoffProcTrelocs(
 						alTail(trelocs),
 						textSz,
@@ -658,7 +641,7 @@ func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM 
 					panic(alCat("xa-obj-coff-emit: undefined local symbol: ", sname))
 				} else {
 					sidx := alHead(hit)
-					inl := xaObjCoffChkRel32((alTail(hit) + addend), sname)
+					inl := (alTail(hit) + addend)
 					pm1 := xaObjCoffPatchU32(patchM, off, inl)
 					return xaObjCoffProcTrelocs(
 						alTail(trelocs),
@@ -2779,58 +2762,11 @@ func xaBeX64LeafChkLoopTd(params any, pos any, gi any, win64P any, useBias any, 
 	}
 }
 
-// Count total non-f64 (GPR) parameters in `params`.
-// local
-func xaBeX64LeafCntGpr(params any, n any) any {
-	if (params == nil) {
-		return n
-	} else {
-		return xaBeX64LeafCntGpr(
-			alTail(params),
-			func() any { if alEqual(xaBeX64ParamFty(alHead(params)), "f64") { return n }; return alWrap((n + 1)) }(),
-		)
-	}
-}
-
-// Fast SysV path for 2..5 GPR params with >=2 `i64`/`int` args: accumulate `(arg + 2^60)` via OR into `rax`
-// (using unused volatile `r9`) and perform ONE `shr rax, 61; or r11, rax` instead of N serial shifts.
-// local
-func xaBeX64LeafChkI64OrLoop(params any, gi any, seenI64 any, acc any) any {
-	if (params == nil) {
-		if alTruthy(seenI64) {
-			return alCons([]any{25, 11, 0}, alCons([]any{35, 0, 61}, acc))
-		} else {
-			return acc
-		}
-	} else {
-		fty := xaBeX64ParamFty(alHead(params))
-		if alEqual(fty, "f64") {
-			return xaBeX64LeafChkI64OrLoop(alTail(params), gi, seenI64, acc)
-		} else {
-			reg := nth(gi, []any{7, 6, 2, 1, 8, 9})
-			if (alEqual(fty, "i64") || alEqual(fty, "int")) {
-				a1 := func() any { if alTruthy(seenI64) { return alCons([]any{25, 0, 9}, alCons([]any{148, 9, reg, 10, 0, 0}, acc)) }; return alCons([]any{148, 0, reg, 10, 0, 0}, acc) }()
-				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), true, a1)
-			} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
-				a1 := alCons([]any{25, 11, 9}, alCons([]any{35, 9, 60}, alCons([]any{1, 9, reg}, acc)))
-				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, a1)
-			} else {
-				return xaBeX64LeafChkI64OrLoop(alTail(params), alWrap((gi + 1)), seenI64, acc)
-			}
-		}
-	}
-}
-
 // Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
 func xaBeX64LeafChkArgsTd(params any, win64P any, acc any) any {
-	ni64 := xaBeX64LeafCntI64(params, 0)
-	useBias := (ni64 >= 2)
+	useBias := (xaBeX64LeafCntI64(params, 0) >= 2)
 	a0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, acc) }; return acc }()
-	if (alTruthy(useBias) && (!alTruthy(win64P)) && (xaBeX64LeafCntGpr(params, 0) <= 5)) {
-		return xaBeX64LeafChkI64OrLoop(params, 0, nil, a0)
-	} else {
-		return xaBeX64LeafChkLoopTd(params, 0, 0, win64P, useBias, a0)
-	}
+	return xaBeX64LeafChkLoopTd(params, 0, 0, win64P, useBias, a0)
 }
 
 // Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so

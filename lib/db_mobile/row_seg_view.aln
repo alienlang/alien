@@ -1614,38 +1614,42 @@
               (vv/make-vblkresult (vv/vblkresult-vcache rb) (vv/vblkresult-dirty rb) nil
                                   (assemble-adms-adrs-v2 adsc-bytes blks fp sver cut ckpt-id eff-fmt)))))))))
 
-  ;; Walk sorted chunk IDs cids[ci..nc) and slots j in 0..63 in one self-tail-recursive pass (0 HAMT row lookups!).
+  ;; Walk sorted chunk IDs cids[ci..nc) emitting all validated rows in ascending PK order (0 HAMT row lookups!).
   (def- enc-delta-chunks-loop ((cids i64-vec) (ci i64) (nc i64) (chunks (map i64 (vec (? dbt/DbRow))))
+                               (out-i i64) (nr i64) (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
+      -> (? (pair str (pair i32-vec str)))
+    (if (fx>= ci nc)
+      (if (fx= out-i nr)
+        (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs nr (strbuf-len dat-sb)) (strbuf-to-str dat-sb)))
+        nil)
+      (let ((cid (i64-vec-ref cids ci)))
+        (if (or (fx< cid 0) (fx> cid 18014398509481983))
+          nil
+          (let ((cv (get chunks cid)))
+            (if (not (fx= (vec-len cv) 64))
+              nil
+              (enc-delta-chunks-step cids ci nc chunks (fxshl cid 6) cv 0 out-i nr pk-sb offs dat-sb)))))))
+
+  ;; Inner slot loop for enc-delta-chunks-loop verifying slot PK alignment & canonical DbVal validity (tail-rec).
+  (def- enc-delta-chunks-step ((cids i64-vec) (ci i64) (nc i64) (chunks (map i64 (vec (? dbt/DbRow))))
                                (base-pk i64) (cv (vec (? dbt/DbRow))) (j i64) (out-i i64) (nr i64)
                                (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
       -> (? (pair str (pair i32-vec str)))
-    (cond
-      ((fx>= j 64)
-       (if (fx>= ci nc)
-         (if (fx= out-i nr)
-           (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs nr (strbuf-len dat-sb)) (strbuf-to-str dat-sb)))
-           nil)
-         (let ((cid (i64-vec-ref cids ci)))
-           (if (or (fx< cid 0) (fx> cid 18014398509481983))
-             nil
-             (let ((ncv (get chunks cid)))
-               (if (not (fx= (vec-len ncv) 64))
-                 nil
-                 (enc-delta-chunks-loop cids (fx+ ci 1) nc chunks (fxshl cid 6) ncv 0 out-i nr pk-sb offs dat-sb)))))))
-      (t
-       (let ((r (vec-ref cv j)))
-         (if (null r)
-           (enc-delta-chunks-loop cids ci nc chunks base-pk cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
-           (let* ((vs (dbt/dbrow-vals r))
-                  (vlen (vec-len vs)))
-             (if (or (fx>= out-i nr) (not (fx= (dbt/dbrow-pk r) (fx+ base-pk j)))
-                     (fx< vlen 1) (fx> vlen (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 vlen)))
-               nil
-               (let* ((rel (strbuf-len dat-sb))
-                      ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
-                      ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
-                 (enc-delta-chunks-loop cids ci nc chunks base-pk cv (fx+ j 1) (fx+ out-i 1) nr
-                                        pk1 (i32-vec-set offs out-i rel) dat1)))))))))
+    (if (fx>= j 64)
+      (enc-delta-chunks-loop cids (fx+ ci 1) nc chunks out-i nr pk-sb offs dat-sb)
+      (let ((r (vec-ref cv j)))
+        (if (null r)
+          (enc-delta-chunks-step cids ci nc chunks base-pk cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
+          (let* ((vs (dbt/dbrow-vals r))
+                 (vlen (vec-len vs)))
+            (if (or (fx>= out-i nr) (not (fx= (dbt/dbrow-pk r) (fx+ base-pk j)))
+                    (fx< vlen 1) (fx> vlen (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 vlen)))
+              nil
+              (let* ((rel (strbuf-len dat-sb))
+                     ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
+                     ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
+                (enc-delta-chunks-step cids ci nc chunks base-pk cv (fx+ j 1) (fx+ out-i 1) nr
+                                       pk1 (i32-vec-set offs out-i rel) dat1))))))))
 
   ;; Pre-encode one delta-only table using pre-sorted 64-slot delta-chunks when disjoint sparse delta is empty.
   (def- enc-one-src-delta-chunks ((tid i64) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
@@ -1661,7 +1665,7 @@
              ((fx= nr 0) (enc-one-src-delta tid delta))
              (t
               (let* ((cids (sort-i64-to-vec (map-keys chunks) nc))
-                     (fast (enc-delta-chunks-loop cids 0 nc chunks 0 (vec-make 0 nil) 64 0 nr (strbuf-new (fx* nr 8))
+                     (fast (enc-delta-chunks-loop cids 0 nc chunks 0 nr (strbuf-new (fx* nr 8))
                                                   (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))))
                 (if (null fast)
                   (enc-one-src-delta tid (cd/materialize-delta-map delta chunks))

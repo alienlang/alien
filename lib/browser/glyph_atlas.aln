@@ -486,7 +486,7 @@
   ;; Tight coverage bounds of a white-on-transparent packed RGBA glyph cell as `x0 | y0<<8 | x1<<16 | y1<<24`
   ;; Pure analytic nonzero-winding scanline alpha rasterizer over rp/Edges (eliminates 97 KB raster_scan from cold Wasm).
   (def- ga-floor ((v f64)) -> i64
-    (let ((iv (fx+ (f64->int v) 0)))
+    (let ((iv (f64->int v)))
       (if (and (f64< v 0.0) (not (f64= v (f64 iv)))) (fx- iv 1) iv)))
 
   (def- f64-vec-zero! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -1100,7 +1100,7 @@
   (def- atlas-draw-loop! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
                           (at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)
                           (txt str) (i i64) (n i64) (pen-q4 i64) (base-y i64) (prev-gid i64)
-                          (rr i64) (gg i64) (bb i64) (aa i64) (rem-fb i64)) -> !u8-vec
+                          (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (if (or (fx>= i n) (fx>= (fxshr pen-q4 4) cx1))
       buf
       (let* ((b0 (byte txt i))
@@ -1115,7 +1115,7 @@
                  (gy (fx- base-y (atlasglyph-off-y ag-fast)))
                  ((b1 !u8-vec) (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx gy ag-fast 0 rr gg bb aa)))
             (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt (fx+ i 1) n
-              (fx+ p1 (atlasglyph-adv-q4 ag-fast)) base-y gid rr gg bb aa rem-fb))
+              (fx+ p1 (atlasglyph-adv-q4 ag-fast)) base-y gid rr gg bb aa))
           (let* ((cp-next (if (fx< b0 128) (cons b0 (fx+ i 1)) (utf8-next-cp txt i n)))
                  (ch (car cp-next))
                  (ni (cdr cp-next))
@@ -1130,20 +1130,19 @@
                      (gw0 (clamp-i (fx+ (fxshr adv-q4 4) (fx+ (fxshr px 1) 6)) 12 128))
                      (gh0 (clamp-i (fx+ px (fx+ (fxshr px 1) 6)) 16 192))
                      (asc0 (clamp-i (fx+ px 2) 8 (fx- gh0 4)))
-                     (do-fb? (and (not (fx= ch 32)) (fx> rem-fb 0)))
-                     ((b1 !u8-vec) (if (not do-fb?)
+                     ((b1 !u8-vec) (if (fx= ch 32)
                                      buf
                                      (let* ((ag1 (raster-compact-glyph font gid gw0 gh0 asc0 px adv-q4))
                                             (gx1 (fx- (fxshr p1 4) (atlasglyph-off-x ag1)))
                                             (gy1 (fx- base-y (atlasglyph-off-y ag1))))
                                        (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx1 gy1 ag1 0 rr gg bb aa)))))
                 (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
-                  (fx+ p1 adv-q4) base-y gid rr gg bb aa (if do-fb? (fx- rem-fb 1) rem-fb)))
+                  (fx+ p1 adv-q4) base-y gid rr gg bb aa))
               (let* ((gx (fx- (fxshr p1 4) (atlasglyph-off-x ag)))
                      (gy (fx- base-y (atlasglyph-off-y ag)))
                      ((b1 !u8-vec) (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx gy ag 0 rr gg bb aa)))
                 (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
-                  (fx+ p1 (atlasglyph-adv-q4 ag)) base-y gid rr gg bb aa rem-fb))))))))
+                  (fx+ p1 (atlasglyph-adv-q4 ag)) base-y gid rr gg bb aa))))))))
 
   ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks
   ;; with O(1) ASCII table lookup and on-the-fly TrueType fallback for uncached px sizes or codepoints.
@@ -1162,7 +1161,7 @@
                (has-avec (fx= (len avec) 95)))
           (atlas-draw-loop! buf w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px (ttf/ttf-units-per-em font)
             txt 0 (len txt) x-q4 (fxshr y-q4 4) -1
-            (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa 64)))))
+            (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa)))))
 
   ;; Measure exact kerning-aware horizontal width in Q4 fixed-point using O(1) ASCII table + TrueType fallback.
   (def- atlas-measure-loop ((at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)

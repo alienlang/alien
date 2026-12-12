@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_ccsw_ec_clobber_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0, xa_be_a64_scalar_dens_selftest/0, xa_be_a64_opt_codegen_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_ccsw_ec_clobber_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0, xa_be_a64_scalar_dens_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1739,7 +1739,6 @@ xa_be_a64_selftest() ->
         al_truthy(xa_be_a64_neon_selftest()) andalso
         al_truthy(xa_be_a64_w256_selftest()) andalso
         al_truthy(xa_be_a64_scalar_dens_selftest()) andalso
-        al_truthy(xa_be_a64_opt_codegen_selftest()) andalso
         al_truthy(xa_be_a64_p4_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r2_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r3_codegen_selftest()) andalso
@@ -2790,7 +2789,7 @@ xa_be_a64_selftest_r3_checks_combined_rt(ShkU, RxL64, RxL32, RxL1, RxLf64, RxS64
     ),
     RtFullPr = xa_air_rt_full_mod_and_lbl_map("aarch64"),
     RtShkPr = xa_air_rt_shaken_mod_and_lbl_map_opts("aarch64", ShkU, nil, nil),
-    R3Src = "(air-module r3_test (attrs privileged)\n              (func leaf_ok ((x i64) (y i64) (flag b1)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64) (flag b1))\n                  (br flag (bt) (bf)))\n                (block bt ()\n                  (= (z i64) (l.add x y))\n                  (= (c b1) (l.eq z (i 0)))\n                  (br c (bz) (bnz)))\n                (block bf ()\n                  (= (s i64) (l.select flag (i 42) (i 0)))\n                  (ret s))\n                (block bz ()\n                  (ret (i 1)))\n                (block bnz ()\n                  (ret z)))\n              (func leaf_need_frame ((x ptr) (y i64)) -> (i64)\n                (attrs (effects read) (caps))\n                (block entry ((x ptr) (y i64))\n                  (= (h i64) (l.loadx (type i64) x y (i 3) (i 0)))\n                  (= (c b1) (l.eq h (i 0)))\n                  (br c (bt) (bf)))\n                (block bt ()\n                  (ret (i 7)))\n                (block bf ()\n                  (ret h)))\n              (func leaf_mulh ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (h0 i64) (l.mulh x y))\n                  (= (h1 i64) (l.umulh x y))\n                  (= (s i64) (l.add h0 h1))\n                  (ret s)))\n              (func tbz_demo ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (m0 i64) (l.and x (i 8)))\n                  (= (c0 b1) (l.ne m0 (i 0)))\n                  (br c0 (bset) (bclr)))\n                (block bset ()\n                  (= (m1 i64) (l.and y (i 16)))\n                  (= (c1 b1) (l.eq m1 (i 0)))\n                  (br c1 (b1set) (b1clr)))\n                (block bclr ()\n                  (ret (i 0)))\n                (block b1set ()\n                  (ret (i 1)))\n                (block b1clr ()\n                  (ret (i 2))))\n              (func mem_ops ((d ptr) (s ptr) (n i64)) -> (i64)\n                (attrs (effects read write) (caps))\n                (block entry ((d ptr) (s ptr) (n i64))\n                  (l.memcpy d s n)\n                  (l.memset d (i 65) n)\n                  (ret n))))",
+    R3Src = "(air-module r3_test (attrs privileged)\n              (func leaf_ok ((x i64) (y i64) (flag b1)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64) (flag b1))\n                  (br flag (bt) (bf)))\n                (block bt ()\n                  (= (z i64) (l.add x y))\n                  (= (c b1) (l.eq z (i 0)))\n                  (br c (bz) (bnz)))\n                (block bf ()\n                  (= (s i64) (l.select flag (i 42) (i 0)))\n                  (ret s))\n                (block bz ()\n                  (ret (i 1)))\n                (block bnz ()\n                  (ret z)))\n              (func leaf_need_frame ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= ((h i64) (ov b1)) (l.mul.ovf x (i 3)))\n                  (= (c b1) (l.eq h (i 0)))\n                  (br c (bt) (bf)))\n                (block bt ()\n                  (ret (i 7)))\n                (block bf ()\n                  (ret h)))\n              (func leaf_mulh ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (h0 i64) (l.mulh x y))\n                  (= (h1 i64) (l.umulh x y))\n                  (= (s i64) (l.add h0 h1))\n                  (ret s)))\n              (func tbz_demo ((x i64) (y i64)) -> (i64)\n                (attrs (effects) (caps))\n                (block entry ((x i64) (y i64))\n                  (= (m0 i64) (l.and x (i 8)))\n                  (= (c0 b1) (l.ne m0 (i 0)))\n                  (br c0 (bset) (bclr)))\n                (block bset ()\n                  (= (m1 i64) (l.and y (i 16)))\n                  (= (c1 b1) (l.eq m1 (i 0)))\n                  (br c1 (b1set) (b1clr)))\n                (block bclr ()\n                  (ret (i 0)))\n                (block b1set ()\n                  (ret (i 1)))\n                (block b1clr ()\n                  (ret (i 2))))\n              (func mem_ops ((d ptr) (s ptr) (n i64)) -> (i64)\n                (attrs (effects read write) (caps))\n                (block entry ((d ptr) (s ptr) (n i64))\n                  (l.memcpy d s n)\n                  (l.memset d (i 65) n)\n                  (ret n))))",
     R3Pr = xa_air_parse_str(R3Src),
     R3Mod = case al_truthy(al_car(R3Pr)) of
         true -> al_cdr(R3Pr);
@@ -4819,244 +4818,6 @@ xa_be_a64_scalar_dens_selftest() ->
         Mul3,
         'cs-id',
         CsId
-    ]
-)))
-    end.
-
-%% Unit & adversarial tests for AArch64 mul.ovf strength reduction, tbz/cbz loop rotation, chunk-local external
-%% branch veneer reuse, ubfiz/cset-csel/cset-cbz/and-cmp0/tail-merge peepholes, and NEON i64x2/f64x2 reduce.
-xa_be_a64_opt_codegen_selftest() ->
-    Src = "(air-module opt_cg\n                (func mul8_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 8)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mulm1_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i -1)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i 0)))\n                  (block bok () (ret p)))\n                (func mul0_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 0)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mul1_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 1)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i -1)))\n                  (block bok () (ret p)))\n                (func mul3_ovf ((x i64)) -> (i64)\n                  (attrs (effects) (caps))\n                  (block entry ((x i64))\n                    (= ((p i64) (ov b1)) (l.mul.ovf x (i 3)))\n                    (br ov (bov) (bok)))\n                  (block bov () (ret (i 0)))\n                  (block bok () (ret p)))\n                (func red_v2 ((a (vec i64 2)) (b (vec f64 2))) -> (f64)\n                  (attrs (effects) (caps))\n                  (block entry ((a (vec i64 2)) (b (vec f64 2)))\n                    (= (m i64) (v.reduce (sym mul) (type (vec i64 2)) a))\n                    (= (d f64) (v.reduce (sym mul) (type (vec f64 2)) b))\n                    (= (fm f64) (l.cvt.f64.i64 m))\n                    (= (r f64) (l.fadd fm d))\n                    (ret r))))",
-    Pr = xa_air_parse_str(Src),
-    M = case al_truthy(al_car(Pr)) of
-        true -> al_cdr(Pr);
-        false -> error(("opt-cg parse: " ++ al_cdr(Pr)))
-    end,
-    Fm = al_put(al_put(al_put(al_put(al_put(al_put(#{}, "red_v2", ["xfn_red_v2", "xclo_red_v2", 2]), "mul3_ovf", ["xfn_mul3_ovf", "xclo_mul3_ovf", 1]), "mul1_ovf", ["xfn_mul1_ovf", "xclo_mul1_ovf", 1]), "mul0_ovf", ["xfn_mul0_ovf", "xclo_mul0_ovf", 1]), "mulm1_ovf", ["xfn_mulm1_ovf", "xclo_mulm1_ovf", 1]), "mul8_ovf", ["xfn_mul8_ovf", "xclo_mul8_ovf", 1]),
-    Cr = xa_be_a64_compile_mod_opts(M, Fm, xa_cmod_new(), nil, true),
-    _Chk = case al_truthy(xa_air_err_p(Cr)) of
-        true -> error(al_cdr(Cr));
-        false -> nil
-    end,
-    Irs = al_nth(0, al_cdr(Cr)),
-    IrM8 = al_nth(0, Irs),
-    IrMm1 = al_nth(1, Irs),
-    IrM0 = al_nth(2, Irs),
-    IrM1 = al_nth(3, Irs),
-    IrM3 = al_nth(4, Irs),
-    IrRv = al_nth(5, Irs),
-    Vfn1 = [[lbl, "f1"], [bcond, "ls", "rt_sb_stack_err"], [ret]],
-    Vfn2 = [[lbl, "f2"], [bcond, "ls", "rt_sb_stack_err"], [ret]],
-    S0 = xa_be_a64_stream_new(0, #{}),
-    S1 = xa_be_a64_stream_add_fn_ir(Vfn1, 4194304, S0),
-    S2 = xa_be_a64_stream_add_fn_ir(Vfn2, 4194304, S1),
-    SFar0 = [950000, al_nth(1, S1), nil, nil, 0, nil],
-    SFar1 = xa_be_a64_stream_add_fn_ir(Vfn2, 4194304, SFar0),
-    VenOk = ((al_nth(0, S1) =:= 12) andalso
-        (al_nth(0, S2) =:= 20) andalso
-        (al_nth(0, SFar1) =:= 950012) andalso
-        maps:is_key(".L_a64ven_rt_sb_stack_err", al_nth(1, S1)) andalso
-        (not al_truthy(xa_be_a64_ir_has_op_p(al_nth(5, S1), ".L_a64ven_rt_sb_stack_err")))),
-    RotIr = xa_be_a64_rot_run(
-        [
-            [lbl, "rf"],
-            [movz, 0, 0, 0],
-            [lbl, 10],
-            [tbz, 1, 63, 20],
-            ['add-i', 1, 1, 1],
-            [b, 10],
-            [lbl, 20],
-            [ret]
-        ]
-    ),
-    PUbf = xa_be_a64_peephole([[lbl, "pu"], [ubfm, 0, 0, 61, 60], ['and-bm', 0, 0, 0, 7], [ret]]),
-    PM17 = xa_be_a64_peephole([[lbl, "pm"], ['mov-rr', 17, 16], ['stur-x', 17, 29, -16], [ret]]),
-    PEpi = xa_be_a64_peephole(
-        [
-            [lbl, "pe"],
-            [cbz, 0, 10],
-            ['adr-ldr-x', 0, "xsym_a"],
-            [ret],
-            [lbl, 10],
-            ['adr-ldr-x', 0, "xsym_a"],
-            [ret]
-        ]
-    ),
-    PXq = xa_be_a64_peephole(
-        [
-            [lbl, "px"],
-            [cbz, 0, 10],
-            ['adr-ldr-x', 0, "xq_0"],
-            [ret],
-            [lbl, 10],
-            ['adr-ldr-x', 0, "xq_0"],
-            [ret]
-        ]
-    ),
-    PpCneg = xa_be_a64_post_peep(
-        [
-            [lbl, "pc"],
-            ['cmp-i', 1, 0],
-            ['neg-r', 4, 1],
-            [cset, 3, "lt"],
-            ['cmp-i', 3, 0],
-            [csel, 1, 4, 1, "ne"],
-            ['mov-rr', 0, 1],
-            ['str-x', 31, 28, 224],
-            [ret]
-        ],
-        #{},
-        nil,
-        nil
-    ),
-    PpUbw = xa_be_a64_post_peep(
-        [[lbl, "pw"], [ubfm, 2, 0, 0, 31], ['stur-w', 2, 1, 32], ['str-x', 31, 28, 224], [ret]],
-        #{},
-        nil,
-        nil
-    ),
-    PpUbwMv = xa_be_a64_post_peep(
-        [[lbl, "pw2"], [ubfm, 2, 0, 0, 31], ['stur-w', 2, 1, 32], ['str-x', 31, 28, 224], [ret]],
-        #{},
-        nil,
-        true
-    ),
-    Ok = case al_truthy(xa_be_a64_ir_has_exact_op_p(IrM8, ['cmp-r-asr', 0, 16, 3])) of
-        true ->
-            case (not al_truthy(xa_be_a64_ir_has_op_p(IrM8, smulh))) of
-                true ->
-                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrM8, 'stp-pre'))) of
-                        true ->
-                            case al_truthy(xa_be_a64_ir_has_exact_op_p(IrMm1, ['subs-r', 0, 31, 0])) of
-                                true ->
-                                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrMm1, smulh))) of
-                                        true ->
-                                            case (not al_truthy(xa_be_a64_ir_has_op_p(IrM0, 'cmp-r'))) of
-                                                true ->
-                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrM0, smulh))) of
-                                                        true ->
-                                                            case (xa_be_a64_ir_count_op_loop(IrM0, bcond, 0) =:= 1) of
-                                                                true ->
-                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrM1, 'cmp-r'))) of
-                                                                        true ->
-                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(IrM1, smulh))) of
-                                                                                true ->
-                                                                                    case (xa_be_a64_ir_count_op_loop(IrM1, bcond, 0) =:= 1) of
-                                                                                        true ->
-                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(IrM3, 'stp-pre'))) of
-                                                                                                true ->
-                                                                                                    case al_truthy(xa_be_a64_ir_has_op_p(IrRv, 'v-umov-d')) of
-                                                                                                        true ->
-                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(IrRv, 'v-dup-d')) of
-                                                                                                                true ->
-                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrRv, 'stur-q'))) of
-                                                                                                                        true ->
-                                                                                                                            case al_truthy(VenOk) of
-                                                                                                                                true ->
-                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(RotIr, [tbnz, 1, 63, 10])) of
-                                                                                                                                        true ->
-                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(PUbf, [ubfm, 0, 0, 61, 4])) of
-                                                                                                                                                true ->
-                                                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(PUbf, 'and-bm'))) of
-                                                                                                                                                        true ->
-                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(PM17, ['stur-x', 16, 29, -16])) of
-                                                                                                                                                                true ->
-                                                                                                                                                                    case (xa_be_a64_ir_count_op_loop(PEpi, 'adr-ldr-x', 0) =:= 1) of
-                                                                                                                                                                        true ->
-                                                                                                                                                                            case (xa_be_a64_ir_count_op_loop(PXq, 'adr-ldr-x', 0) =:= 2) of
-                                                                                                                                                                                true ->
-                                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(PpCneg, [csneg, 1, 1, 1, "ge"])) of
-                                                                                                                                                                                        true ->
-                                                                                                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(PpCneg, cset))) of
-                                                                                                                                                                                                true ->
-                                                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(PpUbw, ['stur-w', 0, 1, 32])) of
-                                                                                                                                                                                                        true ->
-                                                                                                                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(PpUbw, ubfm))) of
-                                                                                                                                                                                                                true ->
-                                                                                                                                                                                                                    xa_be_a64_ir_has_op_p(PpUbwMv, ubfm);
-                                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                                            end;
-                                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                                    end;
-                                                                                                                                                                                                false -> nil
-                                                                                                                                                                                            end;
-                                                                                                                                                                                        false -> nil
-                                                                                                                                                                                    end;
-                                                                                                                                                                                false -> nil
-                                                                                                                                                                            end;
-                                                                                                                                                                        false -> nil
-                                                                                                                                                                    end;
-                                                                                                                                                                false -> nil
-                                                                                                                                                            end;
-                                                                                                                                                        false -> nil
-                                                                                                                                                    end;
-                                                                                                                                                false -> nil
-                                                                                                                                            end;
-                                                                                                                                        false -> nil
-                                                                                                                                    end;
-                                                                                                                                false -> nil
-                                                                                                                            end;
-                                                                                                                        false -> nil
-                                                                                                                    end;
-                                                                                                                false -> nil
-                                                                                                            end;
-                                                                                                        false -> nil
-                                                                                                    end;
-                                                                                                false -> nil
-                                                                                            end;
-                                                                                        false -> nil
-                                                                                    end;
-                                                                                false -> nil
-                                                                            end;
-                                                                        false -> nil
-                                                                    end;
-                                                                false -> nil
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
-    case al_truthy(Ok) of
-        true -> true;
-        false ->
-            error(("a64 opt-codegen selftest failed: " ++ format_sexp(
-    [
-        m8,
-        IrM8,
-        mm1,
-        IrMm1,
-        m3,
-        IrM3,
-        rv,
-        IrRv,
-        ven,
-        VenOk,
-        rot,
-        RotIr,
-        ubf,
-        PUbf,
-        m17,
-        PM17,
-        epi,
-        PEpi,
-        xq,
-        PXq,
-        cneg,
-        PpCneg,
-        ubw,
-        PpUbw,
-        mv,
-        PpUbwMv
     ]
 )))
     end.

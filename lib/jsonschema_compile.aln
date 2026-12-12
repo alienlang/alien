@@ -174,7 +174,7 @@
   (def- (rev-onto-list a) ((acc (list a)) (tail (list a))) -> (list a)
     (if (null acc) tail (rev-onto-list (cdr acc) (cons (car acc) tail))))
 
-  ;; Indexes all queued subschemas iteratively in DFS pre-order (self-tail-recursive for O(1) Wasm32 stack).
+  ;; Indexes all queued subschemas iteratively in DFS pre-order.
   (def- ix-loop ((ix Idx) (tasks (list IxTask))) -> (res/Result Idx str)
     (if (null tasks)
       (res/Ok ix)
@@ -186,23 +186,20 @@
         (if (fx> depth 512)
           (res/Err "jsonschema: schema nesting exceeds 512 levels")
           (match (ixtask-v t0)
-            ((jp/JObj m)
-             (match (ix-obj ix m loc base depth rest)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r) (ix-loop (car r) (cdr r)))))
+            ((jp/JObj m) (ix-obj ix m loc base depth rest))
             (_ (ix-loop (idx-with-bases ix (put (idx-bases ix) loc base)) rest)))))))
 
-  ;; Indexes one object schema: $id (ignored beside a Draft-07 $ref), anchors, and returns updated (ix . tasks).
+  ;; Indexes an object schema: $id (ignored beside a Draft-07 $ref), anchors, then queues its subschemas.
   (def- ix-obj ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
-               -> (res/Result (pair Idx (list IxTask)) str)
+               -> (res/Result Idx str)
     (let* ((d7 (fx= (idx-draft ix) 7))
            (idv (if (and d7 (has m "$ref")) nil (str-mem m "$id"))))
       (cond
-        ((null idv) (res/Ok (ix-anchors ix m loc base depth rest)))
+        ((null idv) (ix-anchors ix m loc base depth rest))
         ((and (fx> (len idv) 0) (fx= (byte idv 0) 35))
          (if (and d7 (fx> (len idv) 1))
-           (res/Ok (ix-anchors (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) m loc base depth rest))
-           (res/Ok (ix-anchors ix m loc base depth rest))))
+           (ix-anchors (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) m loc base depth rest)
+           (ix-anchors ix m loc base depth rest)))
         (t
          (match (resolve-uri base idv)
            ((res/Err e) (res/Err e))
@@ -213,11 +210,11 @@
                    (ix2 (if (and d7 (fx> (len frag) 1) (not (fx= (byte frag 1) 47)))
                           (idx-with-anch ix1 (put (idx-anch ix1) (cat nb frag) loc))
                           ix1)))
-              (res/Ok (ix-anchors ix2 m loc nb depth rest)))))))))
+              (ix-anchors ix2 m loc nb depth rest))))))))
 
-  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, and returns updated (ix . tasks) in DFS order.
+  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, then queues child subschemas in DFS order.
   (def- ix-anchors ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
-                   -> (pair Idx (list IxTask))
+                   -> (res/Result Idx str)
     (let* ((ix1 (idx-with-bases ix (put (idx-bases ix) loc base)))
            (d20 (fx= (idx-draft ix) 2020))
            (a (if d20 (str-mem m "$anchor") nil))
@@ -228,7 +225,7 @@
                   (idx-with-dyn (idx-with-anch ix2 (put (idx-anch ix2) (cat base "#" da) loc))
                                 (put (idx-dyn ix2) (cat base "#" da) loc))))
            (kids (ix-kids m (kid-kws) loc base depth nil)))
-      (cons ix3 (rev-onto-list kids rest))))
+      (ix-loop ix3 (rev-onto-list kids rest))))
 
   ;; Collects child IxTasks (newest first) for the keywords kws of m.
   (def- ix-kids ((m (map str jp/JVal)) (kws (list (pair str i64))) (loc str) (base str) (depth i64) (acc (list IxTask)))

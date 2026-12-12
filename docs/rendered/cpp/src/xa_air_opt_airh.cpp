@@ -2862,15 +2862,7 @@ inline std::string al_string_downcase(std::string s) {
       );
     } else if (al_equal(opstr, "h.refine") && al_is_str(d0) && al_is_pair(args)) {
       const auto cv = xa_air_opt_h_resolve_cval(al_head(args), cval_m);
-      if (al_is_pair(cv) &&
-        al_eq(al_head(cv), al_sym("fix")) &&
-        al_is_null(attrs) &&
-        al_truthy(xa_air_opt_h_refine_prefix_ok_p(
-          insts,
-          al_fx_add(i, int64_t{1}),
-          n,
-          al_put(cval_m, d0, cv)
-        ))) {
+      if (al_is_pair(cv) && al_eq(al_head(cv), al_sym("fix")) && al_is_null(attrs)) {
         return xa_air_opt_h_cfold_insts(
           insts,
           al_fx_add(i, int64_t{1}),

@@ -3008,21 +3008,18 @@ func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 	if alTruthy(xaTrAbsP(tps)) {
 		_en := xaTrChkEntail(cps, tyargs, tps, ctx, hn)
 		_mu := xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-		econs := xaNthSafe(14, g)
-		esig := func() any { if (econs == nil) { return nil }; return xaTrefGenSigma(econs, benv, tps, ctx, nil) }()
-		rty1 := func() any { if ((rty == nil) || (esig == nil)) { return rty }; return xaTrefSubst(rty, esig) }()
 		call := xaTrefWrapCharge(xaTrefGenCharge(g, benv, tps, ctx), alCons(alSym(xaTrChkName(hn)), args))
 		needTy := alAnd(
-			rty1,
+			rty,
 			func() any {
 				return alAnd(
 					nth(3, g),
 					func() any {
 						return alAnd(
-							(!(pairp(rty1) && symbolp(alHead(rty1)) && alEqual(stringDowncase(alStr(alHead(rty1))), "values"))),
+							(!(pairp(rty) && symbolp(alHead(rty)) && alEqual(stringDowncase(alStr(alHead(rty))), "values"))),
 							func() any {
 								return alAnd(
-									xaTrmpSkolemsBoundP([]any{rty1}, tps),
+									xaTrmpSkolemsBoundP([]any{rty}, tps),
 									func() any {
 										return alOr(
 											xaTratHasProjP(nth(4, g), ctx),
@@ -3039,25 +3036,17 @@ func xaTrmpRwGeneric(hn any, args any, tys any, tps any, ctx any, st any) any {
 			},
 		)
 		return []any{
-			func() any { if alTruthy(needTy) { return []any{alSym("__xa_uniq"), nil, call, []any{alSym("quote"), rty1}} }; return call }(),
-			rty1,
+			func() any { if alTruthy(needTy) { return []any{alSym("__xa_uniq"), nil, call, []any{alSym("quote"), rty}} }; return call }(),
+			rty,
 			st,
 		}
 	} else {
 		idents := xaTrCpIdents(tyargs, cps, hn, nil)
 		_im := xaTrChkImpls(cps, tyargs, ctx)
 		_mu := xaTrmpChkGcons(mu, eqs, benv, tps, ctx, hn)
-		effenv := xaTrefSpecEffenv(
-			xaNthSafe(14, g),
-			xaTrefBangNames(nth(11, g), nil),
-			xaTrmpSpecEnv(tyenv, ctx),
-			hn,
-			ctx,
-		)
-		rty1 := func() any { if ((rty == nil) || (effenv == nil)) { return rty }; return xaTrefSubst(rty, effenv) }()
 		spec := xaTrSpecName(hn, xaTrCpComps(tyargs, cps, hn, nil))
 		st1 := xaTrEnqueue(hn, spec, idents, tyargs, nil, xaTrxuGenOwner(hn, ctx), st)
-		return []any{alCons(alSym(spec), args), rty1, st1}
+		return []any{alCons(alSym(spec), args), rty, st1}
 	}
 }
 

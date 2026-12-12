@@ -6,17 +6,14 @@
   (export
     EC-SYM-BITS EC-CODE-BITS EC-SYM-MAX EC-CODE-SHIFT EC-CODE-TOP EC-CODE-BOT EC-CODE-EXTRA EC-UINT-BITS BITRES
     ec-ilog
-    EcDec make-ecdec ecdec-buf ecdec-storage ecdec-offs ecdec-end-offs ecdec-rng ecdec-val ecdec-error
+    EcDec make-ecdec ecdec-storage ecdec-offs ecdec-end-offs ecdec-rng ecdec-val ecdec-error
     ec-dec-init ec-dec-init-slice ec-dec-tell ec-dec-tell-frac ec-dec-skip-to ec-dec-shrink
     ec-decode ec-decode-bin ec-dec-update ec-dec-bit-logp ec-dec-icdf ec-dec-icdf16 ec-dec-uint ec-dec-bits
     ec-laplace-decode
     EcEnc make-ecenc ecenc-storage ecenc-offs ecenc-end-offs ecenc-rng ecenc-val ecenc-error
     ec-enc-init ec-enc-tell ec-enc-tell-frac ec-enc-range-bytes
     ec-encode ec-encode-bin ec-enc-bit-logp ec-enc-icdf ec-enc-icdf16 ec-enc-uint ec-enc-bits
-    ec-enc-patch-initial-bits ec-enc-shrink ec-enc-done ec-laplace-encode
-    ec-encf-from-enc ec-encf-to-enc ec-encf-tell ec-encf-tell-frac ec-encf-error
-    ec-encf-encode ec-encf-encode-bin ec-encf-bit-logp ec-encf-icdf ec-encf-bits ec-encf-uint
-    ec-decf-from-dec ec-decf-to-dec ec-decf-icdf ec-decf-icdf-bin2)
+    ec-enc-patch-initial-bits ec-enc-shrink ec-enc-done ec-laplace-encode)
 
   ;; Number of bits per output/input range-coder symbol (1 byte).
   (def EC-SYM-BITS () -> i64 8)
@@ -78,16 +75,13 @@
       (4 50535) (5 55109) (6 60097) (else 65535)))
 
   ;; Shared `ec_tell_frac` helper over `(nbits-total, rng)` returning 1/8-bit count.
-  ;; Guards degenerate `rng <= 0` or `l < 16` so shift counts stay non-negative across all targets.
   (def- tell-frac-core ((nbits-total i64) (rng i64)) -> i64
-    (let ((nbits (fxshl nbits-total 3)))
-      (if (fx<= rng 0)
-        nbits
-        (let* ((l (ec-ilog rng))
-               (r (if (fx>= l 16) (fxshr rng (fx- l 16)) (fxshl rng (fx- 16 l))))
-               (b0 (fx- (fxshr r 12) 8))
-               (b (if (fx> r (tell-frac-corr b0)) (fx+ b0 1) b0)))
-          (fx- nbits (fx+ (fxshl l 3) b))))))
+    (let* ((nbits (fxshl nbits-total 3))
+           (l (ec-ilog rng))
+           (r (fxshr rng (fx- l 16)))
+           (b0 (fx- (fxshr r 12) 8))
+           (b (if (fx> r (tell-frac-corr b0)) (fx+ b0 1) b0)))
+      (fx- nbits (fx+ (fxshl l 3) b))))
 
   ;; ===========================================================================
   ;; Range Decoder (`EcDec`) -- RFC 6716 section 4.1 / `celt/entdec.c`
@@ -115,46 +109,25 @@
                 (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) (ecdec-rng d) (ecdec-val d)
                 (ecdec-ext d) (ecdec-rem d) t))
 
-  ;; Scalar renormalization loop for `EcDec` (avoids intermediate 13-field struct allocations).
-  (def- dec-norm-scalars ((buf str) (base i64) (stor i64) (nbits i64) (offs i64) (rng i64) (val i64) (rem i64))
-    -> (values i64 i64 i64 i64 i64)
-    (if (or (fx> rng (EC-CODE-BOT)) (fx<= rng 0))
-      (values nbits offs rng val rem)
-      (let* ((has-b (fx< offs stor))
-             (next-b (if has-b (byte buf (fx+ base offs)) 0))
-             (new-offs (if has-b (fx+ offs 1) offs))
-             (sym0 (fxshr (fxor (fxshl rem 8) next-b) 1))
-             (inv (fxxor (fxand sym0 255) 255))
-             (new-val (fxand (fx+ (fxshl val 8) inv) (TOP-MASK)))
-             (new-rng (fxand (fxshl rng 8) (U32-MASK))))
-        (dec-norm-scalars buf base stor (fx+ nbits 8) new-offs new-rng new-val next-b))))
-
-  ;; Update `(rng, val)` on `EcDec` and renormalize in one struct allocation (flags `rng <= 0` error).
-  (def- dec-set-vr ((d EcDec) (nrng i64) (nval i64)) -> EcDec
-    (cond
-      ((fx<= nrng 0)
-       (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
-                   (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) nrng nval
-                   (ecdec-ext d) (ecdec-rem d) t))
-      ((fx> nrng (EC-CODE-BOT))
-       (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
-                   (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) nrng nval
-                   (ecdec-ext d) (ecdec-rem d) (ecdec-error d)))
-      (t
-       (bind (nb offs rng val rem)
-         (dec-norm-scalars (ecdec-buf d) (ecdec-base d) (ecdec-storage d)
-                           (ecdec-nbits-total d) (ecdec-offs d) nrng nval (ecdec-rem d))
-         (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
-                     (ecdec-nend-bits d) nb offs rng val (ecdec-ext d) rem
-                     (or (ecdec-error d) (fx<= rng 0)))))))
-
   ;; Renormalize `EcDec` until `rng > EC_CODE_BOT`, feeding zero bytes past `storage` (guards `rng <= 0`).
   (def- dec-normalize ((d EcDec)) -> EcDec
-    (let ((r (ecdec-rng d)))
-      (cond
-        ((fx<= r 0) (dec-set-err d))
-        ((fx> r (EC-CODE-BOT)) d)
-        (t (dec-set-vr d r (ecdec-val d))))))
+    (cond
+      ((fx<= (ecdec-rng d) 0) (dec-set-err d))
+      ((fx> (ecdec-rng d) (EC-CODE-BOT)) d)
+      (t
+       (let* ((offs (ecdec-offs d))
+              (stor (ecdec-storage d))
+              (has-b (fx< offs stor))
+              (next-b (if has-b (byte (ecdec-buf d) (fx+ (ecdec-base d) offs)) 0))
+              (new-offs (if has-b (fx+ offs 1) offs))
+              (sym0 (fxshr (fxor (fxshl (ecdec-rem d) 8) next-b) 1))
+              (inv (fxxor (fxand sym0 255) 255))
+              (new-val (fxand (fx+ (fxshl (ecdec-val d) 8) inv) (TOP-MASK)))
+              (new-rng (fxand (fxshl (ecdec-rng d) 8) (U32-MASK))))
+         (dec-normalize
+           (make-ecdec (ecdec-buf d) (ecdec-base d) stor (ecdec-end-offs d) (ecdec-end-window d)
+                       (ecdec-nend-bits d) (fx+ (ecdec-nbits-total d) 8) new-offs new-rng new-val
+                       (ecdec-ext d) next-b (ecdec-error d)))))))
 
   ;; Initialize an `EcDec` over slice `[base, base + storage)` of `buf` (clamped strictly to `buf` bounds).
   (def ec-dec-init-slice ((buf str) (base i64) (storage i64)) -> EcDec
@@ -234,7 +207,10 @@
            (s (fxand (fx* ext (fx- ft fh)) (U32-MASK)))
            (nval (fxand (fx- (ecdec-val d) s) (U32-MASK)))
            (nrng (if (fx> fl 0) (fxand (fx* ext (fx- fh fl)) (U32-MASK)) (fxand (fx- (ecdec-rng d) s) (U32-MASK)))))
-      (dec-set-vr d nrng nval)))
+      (dec-normalize
+        (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
+                    (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) nrng nval ext (ecdec-rem d)
+                    (ecdec-error d)))))
 
   ;; Decode a single bit with `P(1) = 1 / 2^logp` (`ec_dec_bit_logp`).
   (def ec-dec-bit-logp ((d EcDec) (logp i64)) -> (values i64 EcDec)
@@ -246,33 +222,33 @@
              (ret (if (fx< dv s) 1 0))
              (nval (if (fx= ret 0) (fx- dv s) dv))
              (nrng (if (fx= ret 1) s (fx- r s))))
-        (values ret (dec-set-vr d nrng nval)))))
+        (values ret
+                (dec-normalize
+                  (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
+                              (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
+                              (ecdec-offs d) nrng nval (ecdec-ext d) (ecdec-rem d) (ecdec-error d)))))))
 
   ;; Walk an inverse CDF vector starting at `base-idx` until `dval >= r * icdf[base-idx + ret]`.
-  ;; Bounds-checked against `n = (i64-vec-len icdf)` so unterminated tables fail closed instead of trapping OOB.
-  (def- dec-icdf-loop ((icdf i64-vec) (base-idx i64) (n i64) (r i64) (dval i64) (s i64) (ret i64))
-    -> (values i64 i64 i64 bool)
+  (def- dec-icdf-loop ((icdf i64-vec) (base-idx i64) (r i64) (dval i64) (s i64) (ret i64)) -> (values i64 i64 i64)
     (let* ((nret (fx+ ret 1))
-           (idx (fx+ base-idx nret)))
-      (if (fx>= idx n)
-        (values nret s 0 t)
-        (let ((ns (fxand (fx* r (i64-vec-ref icdf idx)) (U32-MASK))))
-          (if (fx< dval ns)
-            (dec-icdf-loop icdf base-idx n r dval ns nret)
-            (values nret s ns nil))))))
+           (ns (fxand (fx* r (i64-vec-ref icdf (fx+ base-idx nret))) (U32-MASK))))
+      (if (fx< dval ns)
+        (dec-icdf-loop icdf base-idx r dval ns nret)
+        (values nret s ns))))
 
   ;; Decode a symbol using an 8-bit or 16-bit inverse CDF table at `icdf[base-idx..]` with total `2^ftb`.
   (def ec-dec-icdf ((d EcDec) (icdf i64-vec) (base-idx i64) (ftb i64)) -> (values i64 EcDec)
-    (let ((s0 (ecdec-rng d))
-          (n (i64-vec-len icdf)))
-      (if (or (fx<= s0 0) (fx< ftb 0) (fx> ftb 30) (fx< base-idx 0) (fx>= base-idx n))
-        (values 0 (dec-set-err d))
-        (let* ((dval (ecdec-val d))
-               (r (fxshr s0 ftb)))
-          (bind (ret t-hi s-lo oob) (dec-icdf-loop icdf base-idx n r dval s0 -1)
-            (if oob
-              (values 0 (dec-set-err d))
-              (values ret (dec-set-vr d (fxand (fx- t-hi s-lo) (U32-MASK)) (fxand (fx- dval s-lo) (U32-MASK))))))))))
+    (let* ((s0 (ecdec-rng d))
+           (dval (ecdec-val d))
+           (r (fxshr s0 ftb)))
+      (bind (ret t-hi s-lo) (dec-icdf-loop icdf base-idx r dval s0 -1)
+        (values ret
+                (dec-normalize
+                  (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
+                              (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
+                              (ecdec-offs d) (fxand (fx- t-hi s-lo) (U32-MASK))
+                              (fxand (fx- dval s-lo) (U32-MASK)) (ecdec-ext d) (ecdec-rem d)
+                              (ecdec-error d)))))))
 
   ;; Decode a symbol using a 16-bit inverse CDF table at `icdf[base-idx..]` (identical logic on `i64-vec`).
   (def ec-dec-icdf16 ((d EcDec) (icdf i64-vec) (base-idx i64) (ftb i64)) -> (values i64 EcDec)
@@ -419,69 +395,28 @@
                 (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
                 (ecenc-offs e) (ecenc-rng e) (ecenc-val e) (ecenc-ext e) (ecenc-rem e) t))
 
-  ;; Scalar front-byte append helper for `enc-norm-scalars`.
-  (def- enc-push-ext-s ((stor i64) (eo i64) (fb i64) (fr (list i64)) (offs i64) (err bool) (sym i64) (n i64)) -> (values i64 (list i64) i64 bool)
-    (cond
-      ((fx<= n 0) (values fb fr offs err))
-      ((fx>= (fx+ offs eo) stor)
-       (enc-push-ext-s stor eo fb fr offs t sym (fx- n 1)))
-      (t
-       (let ((bv (fxand sym 255)))
-         (if (fx= offs 0)
-           (enc-push-ext-s stor eo bv fr 1 err sym (fx- n 1))
-           (enc-push-ext-s stor eo fb (cons bv fr) (fx+ offs 1) err sym (fx- n 1)))))))
-
-  ;; Scalar renormalization loop for `EcEnc` (allocates a SINGLE `EcEnc` at termination).
-  (def- enc-norm-scalars ((e EcEnc) (stor i64) (eo i64) (fb i64) (fr (list i64)) (nbits i64) (offs i64)
-                          (rng i64) (val i64) (ext i64) (rem i64) (err bool)) -> EcEnc
-    (cond
-      ((fx<= rng 0)
-       (make-ecenc stor fb fr (ecenc-tail-rev e) eo (ecenc-end-window e) (ecenc-nend-bits e) nbits offs rng val ext rem t))
-      ((fx> rng (EC-CODE-BOT))
-       (make-ecenc stor fb fr (ecenc-tail-rev e) eo (ecenc-end-window e) (ecenc-nend-bits e) nbits offs rng val ext rem err))
-      (t
-       (let* ((c (fxshr val (EC-CODE-SHIFT)))
-              (nval (fxand (fxshl val 8) (TOP-MASK)))
-              (nrng (fxand (fxshl rng 8) (U32-MASK))))
-         (if (fx= c (EC-SYM-MAX))
-           (enc-norm-scalars e stor eo fb fr (fx+ nbits 8) offs nrng nval (fx+ ext 1) rem err)
-           (let ((carry (fxshr c 8)))
-             (bind (fb1 fr1 offs1 err1)
-               (if (fx>= rem 0)
-                 (enc-push-ext-s stor eo fb fr offs err (fx+ rem carry) 1)
-                 (values fb fr offs err))
-               (bind (fb2 fr2 offs2 err2)
-                 (if (fx> ext 0)
-                   (enc-push-ext-s stor eo fb1 fr1 offs1 err1 (fxand (fx+ 255 carry) 255) ext)
-                   (values fb1 fr1 offs1 err1))
-                 (enc-norm-scalars e stor eo fb2 fr2 (fx+ nbits 8) offs2 nrng nval 0 (fxand c 255) err2)))))))))
-
   ;; Renormalize `EcEnc` until `rng > EC_CODE_BOT` (`ec_enc_normalize`, guards `rng <= 0`).
   (def- enc-normalize ((e EcEnc)) -> EcEnc
-    (let ((r (ecenc-rng e)))
-      (cond
-        ((fx<= r 0) (enc-set-err e))
-        ((fx> r (EC-CODE-BOT)) e)
-        (t (enc-norm-scalars e (ecenc-storage e) (ecenc-end-offs e) (ecenc-first-byte e) (ecenc-front-rev e)
-                             (ecenc-nbits-total e) (ecenc-offs e) r (ecenc-val e) (ecenc-ext e)
-                             (ecenc-rem e) (ecenc-error e))))))
+    (cond
+      ((fx<= (ecenc-rng e) 0) (enc-set-err e))
+      ((fx> (ecenc-rng e) (EC-CODE-BOT)) e)
+      (t
+       (let* ((e1 (enc-carry-out e (fxshr (ecenc-val e) (EC-CODE-SHIFT))))
+              (nval (fxand (fxshl (ecenc-val e1) 8) (TOP-MASK)))
+              (nrng (fxand (fxshl (ecenc-rng e1) 8) (U32-MASK))))
+         (enc-normalize
+           (make-ecenc (ecenc-storage e1) (ecenc-first-byte e1) (ecenc-front-rev e1) (ecenc-tail-rev e1)
+                       (ecenc-end-offs e1) (ecenc-end-window e1) (ecenc-nend-bits e1)
+                       (fx+ (ecenc-nbits-total e1) 8) (ecenc-offs e1) nrng nval (ecenc-ext e1)
+                       (ecenc-rem e1) (ecenc-error e1)))))))
 
-  ;; Update `(val, rng)` on `e` and renormalize in a single `EcEnc` allocation.
+  ;; Update `(val, rng)` on `e` and renormalize.
   (def- enc-set-vr ((e EcEnc) (nval i64) (nrng i64)) -> EcEnc
-    (let ((r (fxand nrng (U32-MASK)))
-          (v (fxand nval (U32-MASK))))
-      (cond
-        ((fx<= r 0)
-         (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
-                     (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
-                     (ecenc-offs e) r v (ecenc-ext e) (ecenc-rem e) t))
-        ((fx> r (EC-CODE-BOT))
-         (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
-                     (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
-                     (ecenc-offs e) r v (ecenc-ext e) (ecenc-rem e) (ecenc-error e)))
-        (t (enc-norm-scalars e (ecenc-storage e) (ecenc-end-offs e) (ecenc-first-byte e) (ecenc-front-rev e)
-                             (ecenc-nbits-total e) (ecenc-offs e) r v (ecenc-ext e)
-                             (ecenc-rem e) (ecenc-error e))))))
+    (enc-normalize
+      (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
+                  (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
+                  (ecenc-offs e) (fxand nrng (U32-MASK)) (fxand nval (U32-MASK)) (ecenc-ext e)
+                  (ecenc-rem e) (ecenc-error e))))
 
   ;; Encode a symbol with cumulative range `[fl, fh)` out of `ft` (`ec_encode`).
   (def ec-encode ((e EcEnc) (fl i64) (fh i64) (ft i64)) -> EcEnc
@@ -496,41 +431,34 @@
 
   ;; Encode a symbol with cumulative range `[fl, fh)` out of `2^bits` (`ec_encode_bin`).
   (def ec-encode-bin ((e EcEnc) (fl i64) (fh i64) (bits i64)) -> EcEnc
-    (let ((rng (ecenc-rng e)))
-      (if (or (fx<= rng 0) (fx< bits 0) (fx> bits 30))
-        (enc-set-err e)
-        (let* ((val (ecenc-val e))
-               (ft (fxshl 1 bits))
-               (r (fxshr rng bits)))
-          (if (fx> fl 0)
-            (enc-set-vr e (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
-            (enc-set-vr e val (fx- rng (fx* r (fx- ft fh)))))))))
+    (let* ((rng (ecenc-rng e))
+           (val (ecenc-val e))
+           (ft (fxshl 1 bits))
+           (r (fxshr rng bits)))
+      (if (fx> fl 0)
+        (enc-set-vr e (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
+        (enc-set-vr e val (fx- rng (fx* r (fx- ft fh)))))))
 
   ;; Encode a single bit `b` (`0` or non-zero) with `P(1) = 1 / 2^logp` (`ec_enc_bit_logp`).
   (def ec-enc-bit-logp ((e EcEnc) (b i64) (logp i64)) -> EcEnc
-    (let ((r0 (ecenc-rng e)))
-      (if (or (fx<= r0 0) (fx< logp 0) (fx> logp 30))
-        (enc-set-err e)
-        (let* ((l (ecenc-val e))
-               (s (fxshr r0 logp))
-               (r (fx- r0 s)))
-          (if (not (fx= b 0))
-            (enc-set-vr e (fx+ l r) s)
-            (enc-set-vr e l r))))))
+    (let* ((r0 (ecenc-rng e))
+           (l (ecenc-val e))
+           (s (fxshr r0 logp))
+           (r (fx- r0 s)))
+      (if (not (fx= b 0))
+        (enc-set-vr e (fx+ l r) s)
+        (enc-set-vr e l r))))
 
   ;; Encode symbol `s` using an 8-bit or 16-bit inverse CDF vector at `icdf[base-idx..]` with total `2^ftb`.
   (def ec-enc-icdf ((e EcEnc) (s i64) (icdf i64-vec) (base-idx i64) (ftb i64)) -> EcEnc
-    (let ((rng (ecenc-rng e))
-          (n (i64-vec-len icdf)))
-      (if (or (fx<= rng 0) (fx< ftb 0) (fx> ftb 30) (fx< s 0) (fx< base-idx 0) (fx>= (fx+ base-idx s) n))
-        (enc-set-err e)
-        (let* ((val (ecenc-val e))
-               (r (fxshr rng ftb))
-               (cur (i64-vec-ref icdf (fx+ base-idx s))))
-          (if (fx> s 0)
-            (let ((prev (i64-vec-ref icdf (fx+ base-idx (fx- s 1)))))
-              (enc-set-vr e (fx+ val (fx- rng (fx* r prev))) (fx* r (fx- prev cur))))
-            (enc-set-vr e val (fx- rng (fx* r cur))))))))
+    (let* ((rng (ecenc-rng e))
+           (val (ecenc-val e))
+           (r (fxshr rng ftb))
+           (cur (i64-vec-ref icdf (fx+ base-idx s))))
+      (if (fx> s 0)
+        (let ((prev (i64-vec-ref icdf (fx+ base-idx (fx- s 1)))))
+          (enc-set-vr e (fx+ val (fx- rng (fx* r prev))) (fx* r (fx- prev cur))))
+        (enc-set-vr e val (fx- rng (fx* r cur))))))
 
   ;; Encode symbol `s` using a 16-bit inverse CDF vector at `icdf[base-idx..]`.
   (def ec-enc-icdf16 ((e EcEnc) (s i64) (icdf i64-vec) (base-idx i64) (ftb i64)) -> EcEnc
@@ -558,45 +486,43 @@
 
   ;; Encode a uniformly distributed integer `fl` in `[0, ft)` (`ec_enc_uint`, `ft > 1`).
   (def ec-enc-uint ((e EcEnc) (fl i64) (ft-in i64)) -> EcEnc
-    (if (or (fx<= ft-in 1) (fx< fl 0) (fx>= fl ft-in))
-      (enc-set-err e)
-      (let* ((ft1 (fx- ft-in 1))
-             (ftb0 (ec-ilog ft1)))
-        (if (fx> ftb0 (EC-UINT-BITS))
-          (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
-                 (ft (fx+ (fxshr ft1 ftb) 1))
-                 (hi (fxshr fl ftb))
-                 (e1 (ec-encode e hi (fx+ hi 1) ft)))
-            (ec-enc-bits e1 (fxand fl (fx- (fxshl 1 ftb) 1)) ftb))
-          (ec-encode e fl (fx+ fl 1) ft-in)))))
+    (let* ((ft1 (fx- ft-in 1))
+           (ftb0 (ec-ilog ft1)))
+      (if (fx> ftb0 (EC-UINT-BITS))
+        (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
+               (ft (fx+ (fxshr ft1 ftb) 1))
+               (hi (fxshr fl ftb))
+               (e1 (ec-encode e hi (fx+ hi 1) ft)))
+          (ec-enc-bits e1 (fxand fl (fx- (fxshl 1 ftb) 1)) ftb))
+        (ec-encode e fl (fx+ fl 1) ft-in))))
 
-  ;; Overwrite the first `nbits` (`1..8`) of the range-coded stream (`ec_enc_patch_initial_bits`).
+  ;; Overwrite the first `nbits` (`<= 8`) of the range-coded stream (`ec_enc_patch_initial_bits`).
   (def ec-enc-patch-initial-bits ((e EcEnc) (pval i64) (nbits i64)) -> EcEnc
-    (if (or (fx<= nbits 0) (fx> nbits 8))
-      (enc-set-err e)
-      (let* ((shift (fx- 8 nbits))
-             (mask (fxshl (fx- (fxshl 1 nbits) 1) shift))
-             (ins (fxshl (fxand pval (fx- (fxshl 1 nbits) 1)) shift)))
-        (cond
-          ((fx> (ecenc-offs e) 0)
-           (let ((fb (fxor (fxand (ecenc-first-byte e) (fxxor mask 255)) ins)))
-             (make-ecenc (ecenc-storage e) fb (ecenc-front-rev e) (ecenc-tail-rev e) (ecenc-end-offs e)
-                         (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e) (ecenc-offs e)
-                         (ecenc-rng e) (ecenc-val e) (ecenc-ext e) (ecenc-rem e) (ecenc-error e))))
-          ((fx>= (ecenc-rem e) 0)
-           (let ((nr (fxor (fxand (ecenc-rem e) (fxxor mask 255)) ins)))
-             (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
-                         (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
-                         (ecenc-offs e) (ecenc-rng e) (ecenc-val e) (ecenc-ext e) nr (ecenc-error e))))
-          ((fx<= (ecenc-rng e) (fxshr (EC-CODE-TOP) nbits))
-           (let* ((vmask (fxshl mask (EC-CODE-SHIFT)))
-                  (nval (fxand (fxor (fx- (ecenc-val e) (fxand (ecenc-val e) vmask))
-                                     (fxshl (fxand pval (fx- (fxshl 1 nbits) 1)) (fx+ (EC-CODE-SHIFT) shift)))
-                               (U32-MASK))))
-             (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
-                         (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
-                         (ecenc-offs e) (ecenc-rng e) nval (ecenc-ext e) (ecenc-rem e) (ecenc-error e))))
-          (t (enc-set-err e))))))
+    (let* ((shift (fx- 8 nbits))
+           (mask (fxshl (fx- (fxshl 1 nbits) 1) shift))
+           (ins (fxshl pval shift)))
+      (cond
+        ((fx> (ecenc-offs e) 0)
+         (let ((fb (fxor (fxand (ecenc-first-byte e) (fxxor mask 255)) ins)))
+           (make-ecenc (ecenc-storage e) fb (ecenc-front-rev e) (ecenc-tail-rev e) (ecenc-end-offs e)
+                       (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e) (ecenc-offs e)
+                       (ecenc-rng e) (ecenc-val e) (ecenc-ext e) (ecenc-rem e) (ecenc-error e))))
+        ((fx>= (ecenc-rem e) 0)
+         (let ((nr (fxor (fxand (ecenc-rem e) (fxxor mask 255)) ins)))
+           (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
+                       (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
+                       (ecenc-offs e) (ecenc-rng e) (ecenc-val e) (ecenc-ext e) nr (ecenc-error e))))
+        ((fx<= (ecenc-rng e) (fxshr (EC-CODE-TOP) nbits))
+         (let* ((vmask (fxshl mask (EC-CODE-SHIFT)))
+                (nval (fxand (fxor (fx- (ecenc-val e) (fxand (ecenc-val e) vmask))
+                                   (fxshl pval (fx+ (EC-CODE-SHIFT) shift))) (U32-MASK))))
+           (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
+                       (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
+                       (ecenc-offs e) (ecenc-rng e) nval (ecenc-ext e) (ecenc-rem e) (ecenc-error e))))
+        (t
+         (make-ecenc (ecenc-storage e) (ecenc-first-byte e) (ecenc-front-rev e) (ecenc-tail-rev e)
+                     (ecenc-end-offs e) (ecenc-end-window e) (ecenc-nend-bits e) (ecenc-nbits-total e)
+                     (ecenc-offs e) (ecenc-rng e) (ecenc-val e) (ecenc-ext e) (ecenc-rem e) t)))))
 
   ;; Shrink the encoder buffer capacity to `new-size` (`>= offs + end_offs`, `ec_enc_shrink`).
   (def ec-enc-shrink ((e EcEnc) (new-size i64)) -> EcEnc
@@ -741,260 +667,4 @@
                    (fl3 (if is-neg fl2 (fx+ fl2 fs2)))
                    (fh0 (fx+ fl3 fs2))
                    (fh (if (fx< fh0 32768) fh0 32768)))
-              (values val3 (ec-dec-update d1 fl3 fh 32768))))))))
-
-  ;; ===========================================================================
-  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Encoder (`EcEncFast`)
-  ;; Layout: `[0=stor, 1=eo, 2=ewin, 3=nebits, 4=nbits, 5=offs, 6=rng, 7=val, 8=ext, 9=rem, 10=err, 11=0, 12..12+stor=bytes]`
-  ;; ===========================================================================
-
-  ;; Copy reversed list `xs` into `st[idx..]` stepping by `delta` (`-1` or `+1`).
-  (def- encf-fill-list ((st !i64-vec) (xs (list i64)) (idx i64) (delta i64)) -> !i64-vec
-    (if (null xs) st (encf-fill-list (i64-vec-set st idx (car xs)) (cdr xs) (fx+ idx delta) delta)))
-
-  ;; Convert an immutable `EcEnc` into a zero-alloc unique `!i64-vec` fast encoder state.
-  (def ec-encf-from-enc ((e EcEnc)) -> !i64-vec
-    (let* ((stor (ecenc-storage e))
-           (offs (ecenc-offs e))
-           (eo (ecenc-end-offs e))
-           ((s0 !i64-vec) (i64-vec-make (fx+ 12 stor) 0))
-           ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s0 0 stor) 1 eo) 2 (ecenc-end-window e)) 3 (ecenc-nend-bits e)))
-           ((s2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s1 4 (ecenc-nbits-total e)) 5 offs) 6 (ecenc-rng e)) 7 (ecenc-val e)))
-           ((s3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set s2 8 (ecenc-ext e)) 9 (ecenc-rem e)) 10 (if (ecenc-error e) 1 0)))
-           ((s4 !i64-vec) (if (fx> offs 0) (i64-vec-set s3 12 (ecenc-first-byte e)) s3))
-           ((s5 !i64-vec) (if (fx> offs 1) (encf-fill-list s4 (ecenc-front-rev e) (fx+ 11 offs) -1) s4)))
-      (if (fx> eo 0) (encf-fill-list s5 (ecenc-tail-rev e) (fx- (fx+ 12 stor) eo) 1) s5)))
-
-  ;; Build `front-rev` list from `st[13..12+offs)`.
-  (def- encf-read-front ((st i64-vec) (i i64) (lim i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i lim) acc (encf-read-front st (fx+ i 1) lim (cons (i64-vec-ref st i) acc))))
-
-  ;; Build `tail-rev` list from `st[12+stor-1]` down to `st[12+stor-eo]`.
-  (def- encf-read-tail ((st i64-vec) (i i64) (lo i64) (acc (list i64))) -> (list i64)
-    (if (fx< i lo) acc (encf-read-tail st (fx- i 1) lo (cons (i64-vec-ref st i) acc))))
-
-  ;; Convert a fast encoder `i64-vec` back into an immutable `EcEnc`.
-  (def ec-encf-to-enc ((st i64-vec)) -> EcEnc
-    (let* ((stor (i64-vec-ref st 0))
-           (eo (i64-vec-ref st 1))
-           (offs (i64-vec-ref st 5))
-           (fb (if (fx> offs 0) (i64-vec-ref st 12) 0))
-           (fr (if (fx> offs 1) (encf-read-front st 13 (fx+ 12 offs) nil) nil))
-           (tr (if (fx> eo 0) (encf-read-tail st (fx+ 11 stor) (fx- (fx+ 12 stor) eo) nil) nil)))
-      (make-ecenc stor fb fr tr eo (i64-vec-ref st 2) (i64-vec-ref st 3) (i64-vec-ref st 4)
-                  offs (i64-vec-ref st 6) (i64-vec-ref st 7) (i64-vec-ref st 8) (i64-vec-ref st 9)
-                  (not (fx= (i64-vec-ref st 10) 0)))))
-
-  ;; Whole bits consumed by `EcEncFast`.
-  (def ec-encf-tell ((st i64-vec)) -> i64
-    (fx- (i64-vec-ref st 4) (ec-ilog (i64-vec-ref st 6))))
-
-  ;; Fractional 1/8-bits consumed by `EcEncFast`.
-  (def ec-encf-tell-frac ((st i64-vec)) -> i64
-    (tell-frac-core (i64-vec-ref st 4) (i64-vec-ref st 6)))
-
-  ;; Error predicate for `EcEncFast`.
-  (def ec-encf-error ((st i64-vec)) -> bool
-    (not (fx= (i64-vec-ref st 10) 0)))
-
-  ;; Emit `n` front bytes `sym` into `EcEncFast` in-place.
-  (def- encf-write-ext ((st !i64-vec) (stor i64) (eo i64) (offs i64) (sym i64) (n i64)) -> !i64-vec
-    (cond
-      ((fx<= n 0) (i64-vec-set st 5 offs))
-      ((fx>= (fx+ offs eo) stor)
-       (encf-write-ext (i64-vec-set st 10 1) stor eo offs sym (fx- n 1)))
-      (t
-       (encf-write-ext (i64-vec-set st (fx+ 12 offs) (fxand sym 255)) stor eo (fx+ offs 1) sym (fx- n 1)))))
-
-  ;; In-place renormalization loop for `EcEncFast`.
-  (def- encf-norm ((st !i64-vec) (stor i64) (eo i64) (nbits i64) (offs i64)
-                   (rng i64) (val i64) (ext i64) (rem i64)) -> !i64-vec
-    (cond
-      ((fx<= rng 0)
-       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 4 nbits) 5 offs) 6 rng) 7 val) 8 ext) 9 rem) 10 1))
-      ((fx> rng (EC-CODE-BOT))
-       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 4 nbits) 5 offs) 6 rng) 7 val) 8 ext) 9 rem))
-      (t
-       (let* ((c (fxshr val (EC-CODE-SHIFT)))
-              (nval (fxand (fxshl val 8) (TOP-MASK)))
-              (nrng (fxand (fxshl rng 8) (U32-MASK))))
-         (if (fx= c (EC-SYM-MAX))
-           (encf-norm st stor eo (fx+ nbits 8) offs nrng nval (fx+ ext 1) rem)
-           (let* ((carry (fxshr c 8))
-                  ((s1 !i64-vec)
-                    (if (fx>= rem 0)
-                      (if (fx>= (fx+ offs eo) stor)
-                        (i64-vec-set st 10 1)
-                        (i64-vec-set st (fx+ 12 offs) (fxand (fx+ rem carry) 255)))
-                      st))
-                  (offs1 (if (and (fx>= rem 0) (fx< (fx+ offs eo) stor)) (fx+ offs 1) offs))
-                  ((s2 !i64-vec)
-                    (if (fx> ext 0)
-                      (encf-write-ext s1 stor eo offs1 (fxand (fx+ 255 carry) 255) ext)
-                      s1))
-                  (offs2 (if (fx> ext 0) (i64-vec-ref s2 5) offs1)))
-             (encf-norm s2 stor eo (fx+ nbits 8) offs2 nrng nval 0 (fxand c 255))))))))
-
-  ;; Update `(val, rng)` on `EcEncFast` and renormalize in-place (preserving bit-32 carry in `nval`!).
-  (def- encf-set-vr ((st !i64-vec) (nval i64) (nrng i64)) -> !i64-vec
-    (let ((r (fxand nrng (U32-MASK))))
-      (cond
-        ((fx<= r 0) (i64-vec-set (i64-vec-set (i64-vec-set st 6 r) 7 nval) 10 1))
-        ((fx> r (EC-CODE-BOT)) (i64-vec-set (i64-vec-set st 6 r) 7 nval))
-        (t
-         (let ((stor (i64-vec-ref st 0)) (eo (i64-vec-ref st 1)) (nb (i64-vec-ref st 4))
-               (offs (i64-vec-ref st 5)) (ext (i64-vec-ref st 8)) (rem (i64-vec-ref st 9)))
-           (encf-norm st stor eo nb offs r nval ext rem))))))
-
-  ;; Fast in-place `ec_encode` on `EcEncFast`.
-  (def ec-encf-encode ((st !i64-vec) (fl i64) (fh i64) (ft i64)) -> !i64-vec
-    (let ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7)))
-      (if (or (fx<= ft 0) (fx<= rng 0) (fx> ft rng))
-        (i64-vec-set st 10 1)
-        (let ((r (fx/ rng ft)))
-          (if (fx> fl 0)
-            (encf-set-vr st (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
-            (encf-set-vr st val (fx- rng (fx* r (fx- ft fh)))))))))
-
-  ;; Fast in-place `ec_encode_bin` on `EcEncFast`.
-  (def ec-encf-encode-bin ((st !i64-vec) (fl i64) (fh i64) (bits i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7))
-           (ft (fxshl 1 bits)) (r (fxshr rng bits)))
-      (if (fx> fl 0)
-        (encf-set-vr st (fx+ val (fx- rng (fx* r (fx- ft fl)))) (fx* r (fx- fh fl)))
-        (encf-set-vr st val (fx- rng (fx* r (fx- ft fh)))))))
-
-  ;; Fast in-place `ec_enc_bit_logp` on `EcEncFast`.
-  (def ec-encf-bit-logp ((st !i64-vec) (b i64) (logp i64)) -> !i64-vec
-    (let* ((r0 (i64-vec-ref st 6)) (l (i64-vec-ref st 7))
-           (s (fxshr r0 logp)) (r (fx- r0 s)))
-      (if (not (fx= b 0)) (encf-set-vr st (fx+ l r) s) (encf-set-vr st l r))))
-
-  ;; Fast in-place `ec_enc_icdf` on `EcEncFast`.
-  (def ec-encf-icdf ((st !i64-vec) (s i64) (icdf i64-vec) (base-idx i64) (ftb i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 6)) (val (i64-vec-ref st 7))
-           (r (fxshr rng ftb))
-           (cur (i64-vec-ref icdf (fx+ base-idx s))))
-      (if (fx> s 0)
-        (let ((prev (i64-vec-ref icdf (fx+ base-idx (fx- s 1)))))
-          (encf-set-vr st (fx+ val (fx- rng (fx* r prev))) (fx* r (fx- prev cur))))
-        (encf-set-vr st val (fx- rng (fx* r cur))))))
-
-  ;; Flush full bytes from `end-window` to the tail of `EcEncFast` in-place.
-  (def- encf-flush-tail ((st !i64-vec) (stor i64) (offs i64) (eo i64) (win i64) (used i64)) -> !i64-vec
-    (cond
-      ((fx< used 8)
-       (i64-vec-set (i64-vec-set (i64-vec-set st 1 eo) 2 win) 3 used))
-      ((fx>= (fx+ offs eo) stor)
-       (encf-flush-tail (i64-vec-set st 10 1) stor offs eo (fxshr win 8) (fx- used 8)))
-      (t
-       (encf-flush-tail (i64-vec-set st (fx- (fx+ 11 stor) eo) (fxand win 255))
-                        stor offs (fx+ eo 1) (fxshr win 8) (fx- used 8)))))
-
-  ;; Fast in-place `ec_enc_bits` on `EcEncFast`.
-  (def ec-encf-bits ((st !i64-vec) (fl i64) (bits i64)) -> !i64-vec
-    (if (fx<= bits 0)
-      st
-      (let* ((used0 (i64-vec-ref st 3))
-             (stor0 (i64-vec-ref st 0))
-             (offs0 (i64-vec-ref st 5))
-             (eo0 (i64-vec-ref st 1))
-             (win0 (i64-vec-ref st 2))
-             ((s1 !i64-vec)
-               (if (fx> (fx+ used0 bits) 32)
-                 (encf-flush-tail st stor0 offs0 eo0 win0 used0)
-                 st))
-             (win1 (i64-vec-ref s1 2))
-             (used1 (i64-vec-ref s1 3))
-             (nwin (fxand (fxor win1 (fxshl (fxand fl (U32-MASK)) used1)) (U32-MASK)))
-             (nbits (fx+ (i64-vec-ref s1 4) bits)))
-        (i64-vec-set (i64-vec-set (i64-vec-set s1 2 nwin) 3 (fx+ used1 bits)) 4 nbits))))
-
-  ;; Fast in-place `ec_enc_uint` on `EcEncFast`.
-  (def ec-encf-uint ((st !i64-vec) (fl i64) (ft-in i64)) -> !i64-vec
-    (let* ((ft1 (fx- ft-in 1))
-           (ftb0 (ec-ilog ft1)))
-      (if (fx> ftb0 (EC-UINT-BITS))
-        (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
-               (ft (fx+ (fxshr ft1 ftb) 1))
-               (hi (fxshr fl ftb))
-               (mask (fx- (fxshl 1 ftb) 1)))
-          (ec-encf-bits (ec-encf-encode st hi (fx+ hi 1) ft) (fxand fl mask) ftb))
-        (ec-encf-encode st fl (fx+ fl 1) ft-in))))
-
-  ;; ===========================================================================
-  ;; Zero-Alloc Mutable `!i64-vec` Fast Range Decoder (`EcDecFast`)
-  ;; Layout: `[0=base, 1=stor, 2=eo, 3=ewin, 4=nebits, 5=nbits, 6=offs, 7=rng, 8=val, 9=ext, 10=rem, 11=sym, 12=err, 13..=user]`
-  ;; ===========================================================================
-
-  ;; Convert immutable `EcDec` into a unique `!i64-vec` of length `13 + extra` for zero-alloc decoding.
-  (def ec-decf-from-dec ((d EcDec) (extra i64)) -> !i64-vec
-    (let* (((s0 !i64-vec) (i64-vec-make (fx+ 13 extra) 0))
-           ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s0 0 (ecdec-base d)) 1 (ecdec-storage d)) 2 (ecdec-end-offs d)) 3 (ecdec-end-window d)))
-           ((s2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s1 4 (ecdec-nend-bits d)) 5 (ecdec-nbits-total d)) 6 (ecdec-offs d)) 7 (ecdec-rng d)))
-           ((s3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set s2 8 (ecdec-val d)) 9 (ecdec-ext d)) 10 (ecdec-rem d))))
-      (i64-vec-set s3 12 (if (ecdec-error d) 1 0))))
-
-  ;; Convert `EcDecFast` back into an immutable `EcDec` over `buf`.
-  (def ec-decf-to-dec ((buf str) (st i64-vec)) -> EcDec
-    (make-ecdec buf (i64-vec-ref st 0) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3)
-                (i64-vec-ref st 4) (i64-vec-ref st 5) (i64-vec-ref st 6) (i64-vec-ref st 7)
-                (i64-vec-ref st 8) (i64-vec-ref st 9) (i64-vec-ref st 10)
-                (not (fx= (i64-vec-ref st 12) 0))))
-
-  ;; In-place renormalization loop for `EcDecFast`.
-  (def- decf-norm ((buf str) (st !i64-vec) (base i64) (stor i64) (nbits i64) (offs i64)
-                   (rng i64) (val i64) (rem i64)) -> !i64-vec
-    (cond
-      ((fx<= rng 0)
-       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 5 nbits) 6 offs) 7 rng) 8 val) 10 rem) 12 1))
-      ((fx> rng (EC-CODE-BOT))
-       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 5 nbits) 6 offs) 7 rng) 8 val) 10 rem))
-      (t
-       (let* ((has-b (fx< offs stor))
-              (next-b (if has-b (byte buf (fx+ base offs)) 0))
-              (new-offs (if has-b (fx+ offs 1) offs))
-              (sym0 (fxshr (fxor (fxshl rem 8) next-b) 1))
-              (inv (fxxor (fxand sym0 255) 255))
-              (new-val (fxand (fx+ (fxshl val 8) inv) (TOP-MASK)))
-              (new-rng (fxand (fxshl rng 8) (U32-MASK))))
-         (decf-norm buf st base stor (fx+ nbits 8) new-offs new-rng new-val next-b)))))
-
-  ;; Update `(rng, val, sym)` on `EcDecFast` and renormalize in-place.
-  (def- decf-set-vrs ((buf str) (st !i64-vec) (nrng i64) (nval i64) (sym i64)) -> !i64-vec
-    (let (((s1 !i64-vec) (i64-vec-set st 11 sym)))
-      (cond
-        ((fx<= nrng 0) (i64-vec-set (i64-vec-set (i64-vec-set s1 7 nrng) 8 nval) 12 1))
-        ((fx> nrng (EC-CODE-BOT)) (i64-vec-set (i64-vec-set s1 7 nrng) 8 nval))
-        (t
-         (let ((base (i64-vec-ref s1 0)) (stor (i64-vec-ref s1 1))
-               (nb (i64-vec-ref s1 5)) (offs (i64-vec-ref s1 6)) (rem (i64-vec-ref s1 10)))
-           (decf-norm buf s1 base stor nb offs nrng nval rem))))))
-
-  ;; Inner search loop for `ec-decf-icdf` returning updated `EcDecFast` with decoded symbol in slot `11`.
-  (def- decf-icdf-loop ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (s i64) (r i64)
-                        (rng i64) (val i64) (u i64)) -> !i64-vec
-    (let* ((v (fxand (fx* r (i64-vec-ref icdf (fx+ base-idx s))) (U32-MASK)))
-           (done (or (fx>= val v) (fx= v 0))))
-      (if done
-        (let* ((nval (fxand (fx- val v) (U32-MASK)))
-               (nrng (fxand (fx- u v) (U32-MASK))))
-          (decf-set-vrs buf st nrng nval s))
-        (decf-icdf-loop buf st icdf base-idx (fx+ s 1) r rng val v))))
-
-  ;; Fast in-place `ec_dec_icdf` on `EcDecFast` (writes decoded symbol to `st[11]`, zero heap allocations).
-  (def ec-decf-icdf ((buf str) (st !i64-vec) (icdf i64-vec) (base-idx i64) (ftb i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 7))
-           (val (i64-vec-ref st 8))
-           (r (fxshr rng ftb)))
-      (decf-icdf-loop buf st icdf base-idx 0 r rng val rng)))
-
-  ;; Fast in-place binary 8-bit iCDF decode (`icdf = [p0, 0]`, writes `0` or `1` to `st[11]`, zero allocations).
-  (def ec-decf-icdf-bin2 ((buf str) (st !i64-vec) (p0 i64)) -> !i64-vec
-    (let* ((rng (i64-vec-ref st 7))
-           (val (i64-vec-ref st 8))
-           (r (fxshr rng 8))
-           (v (fxand (fx* r p0) (U32-MASK))))
-      (if (or (fx>= val v) (fx= v 0))
-        (decf-set-vrs buf st (fxand (fx- rng v) (U32-MASK)) (fxand (fx- val v) (U32-MASK)) 0)
-        (decf-set-vrs buf st v val 1)))))
+              (values val3 (ec-dec-update d1 fl3 fh 32768)))))))))

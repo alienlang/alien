@@ -326,19 +326,33 @@
         (comp-loop-peak x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk g2))))
 
   ;; Shrinks the adaptive RMS exponent e (true_ms = at * 2^(2*e), sc = 2^(-e)) by 256 while the decayed state drops
-  ;; below 1.0, returning updated (e, sc, at) so comp-loop-rms stays strictly self-tail-recursive on Wasm32.
-  (def- comp-rms-shrink ((e i64) (sc f64) (at f64)) -> (values i64 f64 f64)
+  ;; below 1.0, then hands off to comp-rms-grow so causality and precision hold across mixed-magnitude spikes.
+  (def- comp-rms-shrink ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                         (mk f64) (e i64) (sc f64) (at f64) (gs f64) (xi f64)) -> !f64-vec
     (cond
-      ((and (fx> e 0) (f64= at 0.0)) (values 0 1.0 0.0))
+      ((and (fx> e 0) (f64= at 0.0))
+       (comp-rms-grow x y i n thr ratio knee aa ar mk 0 1.0 0.0 gs xi))
       ((and (fx> e 0) (f64< at 1.0))
-       (comp-rms-shrink (fx- e 256) (f64* sc 1.157920892373162e77) (f64* at 1.3407807929942597e154)))
-      (t (values e sc at))))
+       (comp-rms-shrink x y i n thr ratio knee aa ar mk (fx- e 256) (f64* sc 1.157920892373162e77)
+                        (f64* at 1.3407807929942597e154) gs xi))
+      (t (comp-rms-grow x y i n thr ratio knee aa ar mk e sc at gs xi))))
 
-  ;; Grows the adaptive RMS exponent e by 256 while |xi * sc| exceeds 1e150 (at most 3 steps for any finite f64).
-  (def- comp-rms-grow ((e i64) (sc f64) (at f64) (axi f64)) -> (values i64 f64 f64)
-    (if (and (fx< e 1024) (f64> (f64* axi sc) 1.0e150))
-      (comp-rms-grow (fx+ e 256) (f64* sc 8.636168555094445e-78) (f64* at 7.458340731200207e-155) axi)
-      (values e sc at)))
+  ;; Grows the adaptive RMS exponent e by 256 while |xi * sc| exceeds 1e150 (at most 3 steps for any finite f64),
+  ;; completes the one-pole mean-square step, and returns to comp-loop-rms.
+  (def- comp-rms-grow ((x f64-vec) (y !f64-vec) (i i64) (n i64) (thr f64) (ratio f64) (knee f64) (aa f64) (ar f64)
+                       (mk f64) (e i64) (sc f64) (at f64) (gs f64) (xi f64)) -> !f64-vec
+    (if (and (fx< e 1024) (f64> (f64* (dc/dsp-fabs xi) sc) 1.0e150))
+      (comp-rms-grow x y i n thr ratio knee aa ar mk (fx+ e 256) (f64* sc 8.636168555094445e-78)
+                     (f64* at 7.458340731200207e-155) gs xi)
+      (let* ((sx (f64* xi sc))
+             (ms2 (f64+ at (f64* (f64- 1.0 aa) (f64* sx sx))))
+             (xl (cond
+                   ((fx= e 0) (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax ms2 1.0e-24))))
+                   ((f64> ms2 0.0) (dc/dsp-fmax -240.0 (f64+ (f64* 10.0 (dc/dsp-log10 ms2)) (f64* (f64 e) 6.020599913279624))))
+                   (t -240.0)))
+             (gc (f64- (knee-out xl thr ratio knee) xl))
+             (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
+        (comp-loop-rms x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk e sc ms2 g2))))
 
   ;; Causal RMS-detector compressor loop: runs bit-identical unscaled arithmetic on normal samples (e = 0, |x| < 1e150)
   ;; and adapts the power-of-two exponent per sample only when an extreme sample enters or decays out of the state.
@@ -353,17 +367,7 @@
                  (gc (f64- (knee-out xl thr ratio knee) xl))
                  (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
             (comp-loop-rms x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk 0 1.0 ms2 g2))
-          (bind (e1 sc1 at1) (comp-rms-shrink e sc (f64* aa ms))
-            (bind (e2 sc2 at2) (comp-rms-grow e1 sc1 at1 (dc/dsp-fabs xi))
-              (let* ((sx (f64* xi sc2))
-                     (ms2 (f64+ at2 (f64* (f64- 1.0 aa) (f64* sx sx))))
-                     (xl (cond
-                           ((fx= e2 0) (f64* 10.0 (dc/dsp-log10 (dc/dsp-fmax ms2 1.0e-24))))
-                           ((f64> ms2 0.0) (dc/dsp-fmax -240.0 (f64+ (f64* 10.0 (dc/dsp-log10 ms2)) (f64* (f64 e2) 6.020599913279624))))
-                           (t -240.0)))
-                     (gc (f64- (knee-out xl thr ratio knee) xl))
-                     (g2 (if (f64< gc gs) (f64+ (f64* aa gs) (f64* (f64- 1.0 aa) gc)) (f64+ (f64* ar gs) (f64* (f64- 1.0 ar) gc)))))
-                (comp-loop-rms x (f64-vec-set y i (f64* xi (dc/dsp-db-to-amp (f64+ g2 mk)))) (fx+ i 1) n thr ratio knee aa ar mk e2 sc2 ms2 g2))))))))
+          (comp-rms-shrink x y i n thr ratio knee aa ar mk e sc (f64* aa ms) gs xi)))))
 
   ;; One-pole smoothing coefficient exp(-1 / (fs * t)) for a time constant of ms milliseconds (0 for ms = 0).
   (def- tc-coef ((ms f64) (fs f64)) -> f64

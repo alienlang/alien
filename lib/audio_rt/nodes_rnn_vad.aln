@@ -121,26 +121,29 @@
           (ir/make-region "rv_gru_h" (ir/EF32) 24 16 (ir/KState) owner)
           ;; Unpacked once on first block from compact `KConst` (`rv_i[3] == 0`):
           (ir/make-region "rv_w" (ir/EF32) 4584 16 (ir/KState) owner)
-          (ir/make-region "rv_dct22" (ir/EF32) 528 16 (ir/KState) owner)
-          (ir/make-region "rv_opus_w" (ir/EF32) 480 16 (ir/KState) owner)
-          (ir/make-region "rv_hvorb480" (ir/EF32) 480 16 (ir/KState) owner)
+          (ir/make-region "rv_dct22" (ir/EF32) 484 16 (ir/KState) owner)
+          (ir/make-region "rv_opus_w" (ir/EF32) 240 16 (ir/KState) owner)
           (ir/make-region "rv_opus_b" (ir/EI32) 240 16 (ir/KState) owner)
           (ir/make-region "rv480_perm" (ir/EI32) 240 16 (ir/KState) owner)
           (ir/make-region "rv480_tw" (ir/EF32) 472 16 (ir/KState) owner)
           (ir/make-region "rv480_unp" (ir/EF32) 240 16 (ir/KState) owner)
+          (ir/make-region "rv512_perm" (ir/EI32) 512 16 (ir/KState) owner)
+          (ir/make-region "rv512_tw" (ir/EF32) 1008 16 (ir/KState) owner)
           ;; Invocation-local scratch buffers:
           (ir/make-region "rv_in24" (ir/EF32) 240 16 (ir/KScratch) owner)
           (ir/make-region "rv_lpr" (ir/EF32) 864 16 (ir/KScratch) owner)
-          (ir/make-region "rv_lpr1" (ir/EF32) 864 16 (ir/KScratch) owner)
-          (ir/make-region "rv_lpr2" (ir/EF32) 864 16 (ir/KScratch) owner)
-          (ir/make-region "rv_lpr3" (ir/EF32) 864 16 (ir/KScratch) owner)
           (ir/make-region "rv_p12" (ir/EF32) 432 16 (ir/KScratch) owner)
-          (ir/make-region "rv_p12_1" (ir/EF32) 432 16 (ir/KScratch) owner)
-          (ir/make-region "rv_p12_2" (ir/EF32) 432 16 (ir/KScratch) owner)
-          (ir/make-region "rv_p12_3" (ir/EF32) 432 16 (ir/KScratch) owner)
-          (ir/make-region "rv_ac12" (ir/EF32) 148 16 (ir/KScratch) owner)
-          (ir/make-region "rv_ac24" (ir/EF32) 296 16 (ir/KScratch) owner)
-          (ir/make-region "rv_yy" (ir/EF32) 388 16 (ir/KScratch) owner)
+          (ir/make-region "rv_ac12" (ir/EF32) 147 16 (ir/KScratch) owner)
+          (ir/make-region "rv_ac24" (ir/EF32) 294 16 (ir/KScratch) owner)
+          (ir/make-region "rv_yy" (ir/EF32) 385 16 (ir/KScratch) owner)
+          (ir/make-region "rv_x512" (ir/EF32) 512 16 (ir/KScratch) owner)
+          (ir/make-region "rv_h512" (ir/EF32) 512 16 (ir/KScratch) owner)
+          (ir/make-region "rv_f512r" (ir/EF32) 512 16 (ir/KScratch) owner)
+          (ir/make-region "rv_f512m" (ir/EF32) 512 16 (ir/KScratch) owner)
+          (ir/make-region "rv_x512r" (ir/EF32) 260 16 (ir/KScratch) owner)
+          (ir/make-region "rv_x512m" (ir/EF32) 260 16 (ir/KScratch) owner)
+          (ir/make-region "rv_h512r" (ir/EF32) 260 16 (ir/KScratch) owner)
+          (ir/make-region "rv_h512m" (ir/EF32) 260 16 (ir/KScratch) owner)
           (ir/make-region "rv_w480" (ir/EF32) 480 16 (ir/KScratch) owner)
           (ir/make-region "rv_f240r" (ir/EF32) 240 16 (ir/KScratch) owner)
           (ir/make-region "rv_f240m" (ir/EF32) 240 16 (ir/KScratch) owner)
@@ -149,10 +152,10 @@
           (ir/make-region "rv_ebref" (ir/EF32) 20 16 (ir/KScratch) owner)
           (ir/make-region "rv_eblag" (ir/EF32) 20 16 (ir/KScratch) owner)
           (ir/make-region "rv_xcc" (ir/EF32) 20 16 (ir/KScratch) owner)
-          (ir/make-region "rv_log22" (ir/EF32) 24 16 (ir/KScratch) owner)
-          (ir/make-region "rv_cep" (ir/EF32) 24 16 (ir/KScratch) owner)
+          (ir/make-region "rv_log22" (ir/EF32) 22 16 (ir/KScratch) owner)
+          (ir/make-region "rv_cep" (ir/EF32) 22 16 (ir/KScratch) owner)
           (ir/make-region "rv_dist" (ir/EF32) 7 16 (ir/KScratch) owner)
-          (ir/make-region "rv_feat" (ir/EF32) 44 16 (ir/KScratch) owner)
+          (ir/make-region "rv_feat" (ir/EF32) 42 16 (ir/KScratch) owner)
           (ir/make-region "rv_u" (ir/EF32) 24 16 (ir/KScratch) owner)
           (ir/make-region "rv_hold" (ir/EF32) 24 16 (ir/KScratch) owner)
           (ir/make-region "rv_z" (ir/EF32) 24 16 (ir/KScratch) owner)
@@ -186,17 +189,15 @@
             (ir/SStore f32 "rv_w" (ir/IAdd w4 (ir/IConst 2)) (s8-lane-f32 8))
             (ir/SStore f32 "rv_w" (ir/IAdd w4 (ir/IConst 3)) (s8-lane-f32 0)))))))
 
-  ;; Unpack `rv_dct22[0..527]` (22 rows padded to stride 24 for 256-bit YMM GEMV!) and `rv_opus_w`/`rv_opus_b`.
+  ;; Unpack `rv_dct22[0..483]` from 23-float `rv_dct_c` and `rv_opus_w`/`rv_opus_b` from 19-entry `rv_opus_nw`.
   (def- emit-unpack-dct-opus () -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
-        ;; `rv_dct22[i * 24 + j] = cos((2*i + 1) * j * pi / 44)` (`j = 0` is `sqrt(0.5)`, `j = 22, 23` are `0.0`).
+        ;; `rv_dct22[i * 22 + j] = cos((2*i + 1) * j * pi / 44)` (`j = 0` is `sqrt(0.5)`).
         (ir/SFor "di" 22
-          (let ((row (ir/IMulc 24 (ir/IVar "di"))))
+          (let ((row (ir/IMulc 22 (ir/IVar "di"))))
             (list
               (ir/SStore f32 "rv_dct22" row (safe-f (kf32 0.7071067811865475244)))
-              (ir/SStore f32 "rv_dct22" (ir/IAdd row (ir/IConst 22)) (kf32 0.0))
-              (ir/SStore f32 "rv_dct22" (ir/IAdd row (ir/IConst 23)) (kf32 0.0))
               (ir/SLet "dm" i32 (ki32 0))
               (ir/SLet "dst" i32 (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XIdx (ir/IVar "di")) (ki32 1)) (ki32 1)))
               (ir/SFor "dj0" 21
@@ -212,7 +213,7 @@
                   (ir/SLet "dv0" f32 (ir/XLoad f32 "rv_dct_c" (ir/IClamp 0 22 (ir/IVar "dix"))))
                   (ir/SStore f32 "rv_dct22" (ir/IAdd row (ir/IAdd (ir/IVar "dj0") (ir/IConst 1)))
                              (safe-f (ir/XSelect f32 (ir/XVar "dneg") (ir/XFUn (ir/FNeg) f32 (ir/XVar "dv0")) (ir/XVar "dv0")))))))))
-        ;; `rv_opus_w[0..479]` (duplicated re/im weights for 4-wide SIMD) and `rv_opus_b[0..239]`.
+        ;; `rv_opus_w[0..239]` and `rv_opus_b[0..239]` from 19 segment widths `rv_opus_nw[0..18]`.
         (ir/SLet "ok" i32 (ki32 0))
         (ir/SFor "bi" 19
           (list
@@ -220,22 +221,16 @@
             (ir/SLet "nif" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "ni")))
             (ir/SLoopExit "oj" 48 (ir/XICmp (ir/ILeS) i32 (ir/XVar "ni") (ir/XIdx (ir/IVar "oj")))
               (list
-                (ir/SLet "ow" f32 (safe-f (ir/XFBin (ir/FDiv) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "oj"))) (ir/XVar "nif"))))
-                (ir/SStore f32 "rv_opus_w" (ir/IMulc 2 (ir/IClamp 0 239 (ir/IVar "ok"))) (ir/XVar "ow"))
-                (ir/SStore f32 "rv_opus_w" (ir/IAdd (ir/IMulc 2 (ir/IClamp 0 239 (ir/IVar "ok"))) (ir/IConst 1)) (ir/XVar "ow"))
+                (ir/SStore f32 "rv_opus_w" (ir/IClamp 0 239 (ir/IVar "ok"))
+                           (safe-f (ir/XFBin (ir/FDiv) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "oj"))) (ir/XVar "nif"))))
                 (ir/SStore i32 "rv_opus_b" (ir/IClamp 0 239 (ir/IVar "ok")) (ir/XIdx (ir/IVar "bi")))
-                (ir/SSet "ok" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ok") (ki32 1)))))))
-        ;; Symmetric 480-sample half-Vorbis window `rv_hvorb480[0..479]` for 4-wide SIMD windowing.
-        (ir/SFor "hi" 240
-          (list
-            (ir/SLet "hv" f32 (safe-f (ir/XLoad f32 "rv_hvorb" (ir/IVar "hi"))))
-            (ir/SStore f32 "rv_hvorb480" (ir/IVar "hi") (ir/XVar "hv"))
-            (ir/SStore f32 "rv_hvorb480" (ir/IAdd (ir/IConst 479) (ir/IMulc -1 (ir/IVar "hi"))) (ir/XVar "hv")))))))
+                (ir/SSet "ok" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ok") (ki32 1))))))))))
 
-  ;; Unpack `rv480_{perm,unp,tw}` via shared `nodes_fft` quarter-wave unpackers.
+  ;; Unpack `rv480_{perm,unp,tw}` and `rv512_{perm,tw}` via shared `nodes_fft` quarter-wave unpackers.
   (def- emit-unpack-fft-tables () -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (list
+      (append
+        (list
           ;; `rv480_perm[0..239]` via flat depth-1 loop with running `(n0, n1, n2, n3)` counters (zero divisions/nesting).
           (ir/SLet "p0" i32 (ki32 0)) (ir/SLet "p1" i32 (ki32 0))
           (ir/SLet "p2" i32 (ki32 0)) (ir/SLet "p3" i32 (ki32 0))
@@ -289,7 +284,8 @@
                         (ir/SLet "ta" i32 (ir/XIBin (ir/IMulW) i32 (ir/XVar "km") (ir/XIdx (ir/IVar "tj"))))
                         (ir/SLet "dc" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "cb") (ir/XIdx (ir/IVar "tj"))))
                         (ir/SLet "ds" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "dc") (ir/XVar "sq"))))
-                      (nfft/emit-qcos-cs-store "rv480_qcos" "rv480_tw" 471 480 "ta" "dc" "ds"))))))))))
+                      (nfft/emit-qcos-cs-store "rv480_qcos" "rv480_tw" 471 480 "ta" "dc" "ds"))))))))
+        (nfft/emit-unpack-fft-qcos "rv512" 512))))
 
   ;; One-time frame-0 unpack guard: expands compact `KConst` tables into `KState` once when `rv_i[3] == 0`.
   (def- emit-rnn-vad-unpack-once () -> (list ir/Stmt)
@@ -449,19 +445,11 @@
                                  (safe-v4 (ir/XLoad v4 "rv_rbuf" (ir/IAdd (ir/IConst blk) i4))))))))
           (case sr
             (48000
-              (let ((j4 (ir/IMulc 4 (ir/IVar "j"))) (j2 (ir/IMulc 2 (ir/IVar "j"))) (t4 (ir/IMulc 4 (ir/IVar "t"))))
+              (let ((j4 (ir/IMulc 4 (ir/IVar "j"))) (j2 (ir/IMulc 2 (ir/IVar "j"))))
                 (append (emit-shift-rbuf "rv_rbuf2" rlen 2)
                   (list (ir/SFor "j" 120
-                          (list
-                            (ir/SLet "r48a_v" v4 (kf32x4 0.0))
-                            (ir/SLet "r48b_v" v4 (kf32x4 0.0))
-                            (ir/SFor "t" 8
-                              (list
-                                (ir/SLet "kv" v4 (ir/XLoad v4 "rv_sinc_k" t4))
-                                (ir/SSet "r48a_v" (fmac fused v4 (ir/XVar "kv") (ir/XLoad v4 "rv_rbuf" (ir/IAdd j4 t4)) (ir/XVar "r48a_v")))
-                                (ir/SSet "r48b_v" (fmac fused v4 (ir/XVar "kv") (ir/XLoad v4 "rv_rbuf2" (ir/IAdd j4 t4)) (ir/XVar "r48b_v")))))
-                            (ir/SStore f32 "rv_in24" j2 (ir/XHadd v4 (ir/XVar "r48a_v")))
-                            (ir/SStore f32 "rv_in24" (ir/IAdd j2 (ir/IConst 1)) (ir/XHadd v4 (ir/XVar "r48b_v")))))))))
+                          (append (emit-sinc-dot-v4 fused "r48a" "rv_rbuf" j4 0 "rv_in24" j2)
+                                  (emit-sinc-dot-v4 fused "r48b" "rv_rbuf2" j4 0 "rv_in24" (ir/IAdd j2 (ir/IConst 1)))))))))
             (16000
               (let ((j4 (ir/IMulc 4 (ir/IVar "j"))) (j6 (ir/IMulc 6 (ir/IVar "j"))))
                 (append (emit-shift-rbuf "rv_rbuf1" rlen 1)
@@ -485,15 +473,9 @@
 
   ;; ---- 2. LP Residual (`864`-sample buffer -> 4th-order LPC -> `rv_lpr[0..863]`) ----
 
-  ;; Pack 4 scalar `TF32` expressions into a `TF32x4` vector (hits single `vmovups` on x86-64 and Clang C11!).
-  (def- pack4 ((e0 ir/Expr) (e1 ir/Expr) (e2 ir/Expr) (e3 ir/Expr)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1) e2) e3)))
-
-  ;; Emit 4-wide SIMD128 5-lag autocorrelation and 4-step Levinson-Durbin LPC producing `lp0..lp4`.
-  (def- emit-lp-residual-lpc ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-          (i4 (ir/IMulc 4 (ir/IVar "i"))))
+  ;; Emit 4th-order autocorrelation, Levinson-Durbin LPC, post-processing, and LP residual into `rv_lpr[0..863]`.
+  (def- emit-lp-residual ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
         ;; Push `rv_in24[0..239]` into `rv_pbuf[0..863]` (shift left 240, append 240).
         (ir/SFor "i" 624
@@ -502,35 +484,17 @@
         (ir/SFor "i" 240
           (list (ir/SStore f32 "rv_pbuf" (ir/IAdd (ir/IConst 624) (ir/IVar "i"))
                            (safe-f (ir/XLoad f32 "rv_in24" (ir/IVar "i"))))))
-        ;; 4-wide SIMD128 5-lag autocorrelation (`vac0..vac4`) over `860 = 215 * 4` samples.
-        (ir/SLet "vac0" v4 (kf32x4 0.0)) (ir/SLet "vac1" v4 (kf32x4 0.0))
-        (ir/SLet "vac2" v4 (kf32x4 0.0)) (ir/SLet "vac3" v4 (kf32x4 0.0)) (ir/SLet "vac4" v4 (kf32x4 0.0))
-        (ir/SFor "i" 215
+        ;; Single-pass 5-lag autocorrelation (`ac0..ac4`) with 5 independent accumulators (0-ULP identical to upstream).
+        (ir/SLet "ac0" f32 (kf32 0.0)) (ir/SLet "ac1" f32 (kf32 0.0))
+        (ir/SLet "ac2" f32 (kf32 0.0)) (ir/SLet "ac3" f32 (kf32 0.0)) (ir/SLet "ac4" f32 (kf32 0.0))
+        (ir/SFor "i" 860
           (list
-            (ir/SLet "vx0" v4 (ir/XLoad v4 "rv_pbuf" i4))
-            (ir/SLet "vx4" v4 (ir/XLoad v4 "rv_pbuf" (ir/IAdd i4 (ir/IConst 4))))
-            (ir/SSet "vac0" (fmac fused v4 (ir/XVar "vx0") (ir/XVar "vx0") (ir/XVar "vac0")))
-            (ir/SSet "vac4" (fmac fused v4 (ir/XVar "vx0") (ir/XVar "vx4") (ir/XVar "vac4")))
-            (ir/SSet "vac1" (fmac fused v4 (ir/XVar "vx0")
-                                  (pack4 (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 1)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 2)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 3)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 4)))) (ir/XVar "vac1")))
-            (ir/SSet "vac2" (fmac fused v4 (ir/XVar "vx0")
-                                  (pack4 (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 2)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 3)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 4)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 5)))) (ir/XVar "vac2")))
-            (ir/SSet "vac3" (fmac fused v4 (ir/XVar "vx0")
-                                  (pack4 (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 3)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 4)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 5)))
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd i4 (ir/IConst 6)))) (ir/XVar "vac3")))))
-        (ir/SLet "ac0" f32 (ir/XHadd v4 (ir/XVar "vac0")))
-        (ir/SLet "ac1" f32 (ir/XHadd v4 (ir/XVar "vac1")))
-        (ir/SLet "ac2" f32 (ir/XHadd v4 (ir/XVar "vac2")))
-        (ir/SLet "ac3" f32 (ir/XHadd v4 (ir/XVar "vac3")))
-        (ir/SLet "ac4" f32 (ir/XHadd v4 (ir/XVar "vac4")))
+            (ir/SLet "x0" f32 (ir/XLoad f32 "rv_pbuf" (ir/IVar "i")))
+            (ir/SSet "ac0" (fmac fused f32 (ir/XVar "x0") (ir/XVar "x0") (ir/XVar "ac0")))
+            (ir/SSet "ac1" (fmac fused f32 (ir/XVar "x0") (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IVar "i") (ir/IConst 1))) (ir/XVar "ac1")))
+            (ir/SSet "ac2" (fmac fused f32 (ir/XVar "x0") (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IVar "i") (ir/IConst 2))) (ir/XVar "ac2")))
+            (ir/SSet "ac3" (fmac fused f32 (ir/XVar "x0") (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IVar "i") (ir/IConst 3))) (ir/XVar "ac3")))
+            (ir/SSet "ac4" (fmac fused f32 (ir/XVar "x0") (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IVar "i") (ir/IConst 4))) (ir/XVar "ac4")))))
         (ir/SLet "xt0" f32 (ir/XLoad f32 "rv_pbuf" (ir/IConst 860)))
         (ir/SLet "xt1" f32 (ir/XLoad f32 "rv_pbuf" (ir/IConst 861)))
         (ir/SLet "xt2" f32 (ir/XLoad f32 "rv_pbuf" (ir/IConst 862)))
@@ -626,18 +590,11 @@
             (ir/SSet "lp1" (fmac fused f32 (kf32 0.8) (ir/XVar "a0") (ir/XVar "a1")))
             (ir/SSet "lp2" (fmac fused f32 (kf32 0.8) (ir/XVar "a1") (ir/XVar "a2")))
             (ir/SSet "lp3" (fmac fused f32 (kf32 0.8) (ir/XVar "a2") (ir/XVar "a3")))
-            (ir/SSet "lp4" (ir/XFBin (ir/FMul) f32 (kf32 0.8) (ir/XVar "a3"))))))))
-
-  ;; Emit 5-tap FIR LP residual into `rv_lpr[0..863]` and shifted 16B-aligned views `rv_lpr1..3`.
-  (def- emit-lp-residual-fir ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-          (i4 (ir/IMulc 4 (ir/IVar "i"))))
-      (list
-        ;; FIR LP residual filter over `864` samples (`0..7` scalar boundary, `8..863 = 214 * 4` 4-wide `TF32x4` SIMD, 0-ULP exact!).
-        (emit-zero-v4 "rv_lpr" 864)
+            (ir/SSet "lp4" (ir/XFBin (ir/FMul) f32 (kf32 0.8) (ir/XVar "a3")))))
+        ;; FIR LP residual filter over `864` samples.
         (ir/SLet "ic0" f32 (kf32 0.0)) (ir/SLet "ic1" f32 (kf32 0.0))
         (ir/SLet "ic2" f32 (kf32 0.0)) (ir/SLet "ic3" f32 (kf32 0.0)) (ir/SLet "ic4" f32 (kf32 0.0))
-        (ir/SFor "i" 8
+        (ir/SFor "i" 864
           (list
             (ir/SLet "xv" f32 (ir/XLoad f32 "rv_pbuf" (ir/IVar "i")))
             (ir/SLet "ys" f32
@@ -648,117 +605,64 @@
                                              (fmac fused f32 (ir/XVar "ic0") (ir/XVar "lp0") (ir/XVar "xv")))))))
             (ir/SSet "ic4" (ir/XVar "ic3")) (ir/SSet "ic3" (ir/XVar "ic2"))
             (ir/SSet "ic2" (ir/XVar "ic1")) (ir/SSet "ic1" (ir/XVar "ic0")) (ir/SSet "ic0" (ir/XVar "xv"))
-            (ir/SStore f32 "rv_lpr" (ir/IVar "i") (ir/XVar "ys"))))
-        (ir/SLet "vl0" v4 (ir/XSplat v4 (ir/XVar "lp0")))
-        (ir/SLet "vl1" v4 (ir/XSplat v4 (ir/XVar "lp1")))
-        (ir/SLet "vl2" v4 (ir/XSplat v4 (ir/XVar "lp2")))
-        (ir/SLet "vl3" v4 (ir/XSplat v4 (ir/XVar "lp3")))
-        (ir/SLet "vl4" v4 (ir/XSplat v4 (ir/XVar "lp4")))
-        (ir/SFor "i" 214
-          (let ((b0 (ir/IAdd (ir/IConst 8) i4))
-                (bm1 (ir/IAdd (ir/IConst 7) i4)) (bm2 (ir/IAdd (ir/IConst 6) i4))
-                (bm3 (ir/IAdd (ir/IConst 5) i4)) (bm4 (ir/IAdd (ir/IConst 4) i4))
-                (bm5 (ir/IAdd (ir/IConst 3) i4)))
-            (list
-              (ir/SLet "x_0" v4 (ir/XLoad v4 "rv_pbuf" b0))
-              (ir/SLet "x_1" v4 (pack4 (ir/XLoad f32 "rv_pbuf" bm1) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm1 (ir/IConst 1)))
-                                       (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm1 (ir/IConst 2))) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm1 (ir/IConst 3)))))
-              (ir/SLet "x_2" v4 (pack4 (ir/XLoad f32 "rv_pbuf" bm2) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm2 (ir/IConst 1)))
-                                       (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm2 (ir/IConst 2))) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm2 (ir/IConst 3)))))
-              (ir/SLet "x_3" v4 (pack4 (ir/XLoad f32 "rv_pbuf" bm3) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm3 (ir/IConst 1)))
-                                       (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm3 (ir/IConst 2))) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm3 (ir/IConst 3)))))
-              (ir/SLet "x_4" v4 (ir/XLoad v4 "rv_pbuf" bm4))
-              (ir/SLet "x_5" v4 (pack4 (ir/XLoad f32 "rv_pbuf" bm5) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm5 (ir/IConst 1)))
-                                       (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm5 (ir/IConst 2))) (ir/XLoad f32 "rv_pbuf" (ir/IAdd bm5 (ir/IConst 3)))))
-              (ir/SStore v4 "rv_lpr" b0
-                         (fmac fused v4 (ir/XVar "x_5") (ir/XVar "vl4")
-                               (fmac fused v4 (ir/XVar "x_4") (ir/XVar "vl3")
-                                     (fmac fused v4 (ir/XVar "x_3") (ir/XVar "vl2")
-                                           (fmac fused v4 (ir/XVar "x_2") (ir/XVar "vl1")
-                                                 (fmac fused v4 (ir/XVar "x_1") (ir/XVar "vl0") (ir/XVar "x_0"))))))))))
-        ;; Build 3 shifted 16B-aligned views of `rv_lpr` (`rv_lpr1..3`) so all 480-sample pitch dots run 4-wide SIMD128!
-        (emit-zero-v4 "rv_lpr1" 864)
-        (ir/SFor "i" 863 (list (ir/SStore f32 "rv_lpr1" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IVar "i") (ir/IConst 1))))))
-        (emit-zero-v4 "rv_lpr2" 864)
-        (ir/SFor "i" 862 (list (ir/SStore f32 "rv_lpr2" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
-        (emit-zero-v4 "rv_lpr3" 864)
-        (ir/SFor "i" 861 (list (ir/SStore f32 "rv_lpr3" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IVar "i") (ir/IConst 3)))))))))
-
-  ;; Emit 4th-order autocorrelation, Levinson-Durbin LPC, post-processing, and LP residual into `rv_lpr[0..863]`.
-  (def- emit-lp-residual ((fused bool)) -> (list ir/Stmt)
-    (append (emit-lp-residual-lpc fused) (emit-lp-residual-fir fused)))
+            (ir/SStore f32 "rv_lpr" (ir/IVar "i") (ir/XVar "ys")))))))
 
   ;; ---- 3. Multi-Stage Pitch Search (`12 kHz` FFT autocorr -> `24 kHz` refine -> `48 kHz` sub-harmonics) ----
 
-  ;; Compute 12 kHz autocorrelation `rv_ac12[0..146]` via 4-lag 8-wide paired `TF32x4` SIMD dot products
-  ;; (`rv_ac12[i] = sum_{j=0..239} rv_p12[192+j] * rv_p12[i+j]`, hits 256-bit YMM on x64 and 8-acc NEON on A64!).
+  ;; Compute 12 kHz autocorrelation `rv_ac12[0..146]` via 2-in-1 512-pt SIMD128 FFT convolution,
+  ;; sharing ONE forward FFT stage tree for both forward (`fp=0`) and conjugated inverse (`fp=1`, 0-ULP exact).
   (def- emit-ac12-fft512 ((fused bool)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-           (g4 (ir/IMulc 4 (ir/IVar "g")))
-           (j8 (ir/IMulc 8 (ir/IVar "j")))
-           (a0 (ir/IAdd (ir/IConst 192) j8))
-           (a1 (ir/IAdd (ir/IConst 196) j8))
-           (b0 (ir/IAdd g4 j8))
-           (b1 (ir/IAdd (ir/IAdd g4 j8) (ir/IConst 4))))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
       (list
         (ir/SFor "sac12" 1
           (list
-            (emit-zero-v4 "rv_p12" 432) (emit-zero-v4 "rv_p12_1" 432)
-            (emit-zero-v4 "rv_p12_2" 432) (emit-zero-v4 "rv_p12_3" 432)
-            (emit-zero-v4 "rv_ac12" 148)
+            (emit-zero-v4 "rv_x512" 512) (emit-zero-v4 "rv_h512" 512)
+            (emit-zero-v4 "rv_x512r" 260) (emit-zero-v4 "rv_x512m" 260)
+            (emit-zero-v4 "rv_h512r" 260) (emit-zero-v4 "rv_h512m" 260)
             (ir/SFor "i" 432 (list (ir/SStore f32 "rv_p12" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IMulc 2 (ir/IVar "i"))))))
-            (ir/SFor "i" 431 (list (ir/SStore f32 "rv_p12_1" (ir/IVar "i") (ir/XLoad f32 "rv_p12" (ir/IAdd (ir/IVar "i") (ir/IConst 1))))))
-            (ir/SFor "i" 430 (list (ir/SStore f32 "rv_p12_2" (ir/IVar "i") (ir/XLoad f32 "rv_p12" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
-            (ir/SFor "i" 429 (list (ir/SStore f32 "rv_p12_3" (ir/IVar "i") (ir/XLoad f32 "rv_p12" (ir/IAdd (ir/IVar "i") (ir/IConst 3))))))
-            (ir/SFor "g" 37
-              (list
-                (ir/SLet "c0a" v4 (kf32x4 0.0)) (ir/SLet "c1a" v4 (kf32x4 0.0))
-                (ir/SLet "c2a" v4 (kf32x4 0.0)) (ir/SLet "c3a" v4 (kf32x4 0.0))
-                (ir/SLet "c0b" v4 (kf32x4 0.0)) (ir/SLet "c1b" v4 (kf32x4 0.0))
-                (ir/SLet "c2b" v4 (kf32x4 0.0)) (ir/SLet "c3b" v4 (kf32x4 0.0))
-                (ir/SFor "j" 30
+            (ir/SFor "i" 387 (list (ir/SStore f32 "rv_x512" (ir/IVar "i") (ir/XLoad f32 "rv_p12" (ir/IVar "i")))))
+            (ir/SFor "i" 240 (list (ir/SStore f32 "rv_h512" (ir/IVar "i")
+                                              (ir/XLoad f32 "rv_p12" (ir/IAdd (ir/IConst 431) (ir/IMulc -1 (ir/IVar "i")))))))
+            (ir/SFor "fp" 2
+              (append (nfft/emit-fft-perm-load-bufs 512 "rv512_perm" "rv_x512" "rv_h512" "rv_f512r" "rv_f512m")
+                (append (nfft/emit-fft-stages 512 nil fused "rv_f512r" "rv_f512m" "rv512_tw")
                   (list
-                    (ir/SLet "x0" v4 (ir/XLoad v4 "rv_p12" a0))
-                    (ir/SLet "x1" v4 (ir/XLoad v4 "rv_p12" a1))
-                    (ir/SSet "c0a" (fmac fused v4 (ir/XVar "x0") (ir/XLoad v4 "rv_p12" b0) (ir/XVar "c0a")))
-                    (ir/SSet "c1a" (fmac fused v4 (ir/XVar "x0") (ir/XLoad v4 "rv_p12_1" b0) (ir/XVar "c1a")))
-                    (ir/SSet "c2a" (fmac fused v4 (ir/XVar "x0") (ir/XLoad v4 "rv_p12_2" b0) (ir/XVar "c2a")))
-                    (ir/SSet "c3a" (fmac fused v4 (ir/XVar "x0") (ir/XLoad v4 "rv_p12_3" b0) (ir/XVar "c3a")))
-                    (ir/SSet "c0b" (fmac fused v4 (ir/XVar "x1") (ir/XLoad v4 "rv_p12" b1) (ir/XVar "c0b")))
-                    (ir/SSet "c1b" (fmac fused v4 (ir/XVar "x1") (ir/XLoad v4 "rv_p12_1" b1) (ir/XVar "c1b")))
-                    (ir/SSet "c2b" (fmac fused v4 (ir/XVar "x1") (ir/XLoad v4 "rv_p12_2" b1) (ir/XVar "c2b")))
-                    (ir/SSet "c3b" (fmac fused v4 (ir/XVar "x1") (ir/XLoad v4 "rv_p12_3" b1) (ir/XVar "c3b")))))
-                (ir/SStore f32 "rv_ac12" g4 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "c0a") (ir/XVar "c0b"))))
-                (ir/SStore f32 "rv_ac12" (ir/IAdd g4 (ir/IConst 1)) (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "c1a") (ir/XVar "c1b"))))
-                (ir/SStore f32 "rv_ac12" (ir/IAdd g4 (ir/IConst 2)) (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "c2a") (ir/XVar "c2b"))))
-                (ir/SStore f32 "rv_ac12" (ir/IAdd g4 (ir/IConst 3)) (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "c3a") (ir/XVar "c3b")))))))))))
+                    (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "fp")) (ki32 0))
+                      (append (nfft/emit-stereo-fft-unpack 512 "rv_f512r" "rv_f512m" "rv_x512r" "rv_x512m" "rv_h512r" "rv_h512m")
+                        (append
+                          (list
+                            (ir/SFor "j" 65
+                              (let ((j4 (ir/IMulc 4 (ir/IVar "j"))))
+                                (list
+                                  (ir/SLet "xr" v4 (ir/XLoad v4 "rv_x512r" j4)) (ir/SLet "xm" v4 (ir/XLoad v4 "rv_x512m" j4))
+                                  (ir/SLet "hr" v4 (ir/XLoad v4 "rv_h512r" j4)) (ir/SLet "hm" v4 (ir/XLoad v4 "rv_h512m" j4))
+                                  (ir/SStore v4 "rv_x512r" j4 (fmsub fused v4 (ir/XVar "xm") (ir/XVar "hm")
+                                                                     (ir/XFBin (ir/FMul) v4 (ir/XVar "xr") (ir/XVar "hr"))))
+                                  ;; Negate imag part so forward FFT on pass `fp=1` computes exact `Re(IFFT(W))`.
+                                  (ir/SStore v4 "rv_x512m" j4 (ir/XFUn (ir/FNeg) v4
+                                                                       (fmac fused v4 (ir/XVar "xm") (ir/XVar "hr")
+                                                                             (ir/XFBin (ir/FMul) v4 (ir/XVar "xr") (ir/XVar "hm")))))
+                                  (ir/SStore v4 "rv_h512r" j4 (kf32x4 0.0))
+                                  (ir/SStore v4 "rv_h512m" j4 (kf32x4 0.0))))))
+                          (nfft/emit-stereo-ifft-pack 512 "rv_x512r" "rv_x512m" "rv_h512r" "rv_h512m" "rv_x512" "rv_h512")))
+                      nil)))))
+            (ir/SFor "i" 147
+              (list (ir/SStore f32 "rv_ac12" (ir/IVar "i")
+                               (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rv_f512r" (ir/IAdd (ir/IConst 239) (ir/IVar "i")))
+                                         (kf32 (f64/ 1.0 512.0)))))))))))
 
   ;; Emit exact `FindBestPitchPeriods` (strict `>` ratio tie-breaking) binding `b1-v` (best) and `b2-v` (2nd).
   (def- emit-find-best-pitch ((fused bool) (pfx str) (ac-rn str) (ac-n i64) (pb-rn str) (fr-n i64)
                               (b1-v str) (b2-v str)) -> (list ir/Stmt)
-    (let* ((_ (if (fx= (fxand fr-n 15) 0) t (error "audio_rt.nodes_rnn_vad: fr-n must be multiple of 16")))
-           (f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (yyv (cat pfx "_yy")) (bnv (cat pfx "_bn")) (bdv (cat pfx "_bd"))
-           (snv (cat pfx "_sn")) (sdv (cat pfx "_sd"))
-           (xlv (cat pfx "_xl"))
-           (e0 (cat pfx "_e0")) (e1 (cat pfx "_e1")) (e2 (cat pfx "_e2")) (e3 (cat pfx "_e3"))
-           (j16 (ir/IMulc 16 (ir/IVar "k")))
-           (mk-e (lambda ((av str) (off i64)) -> ir/Stmt
-                   (let ((ix (if (fx= off 0) j16 (ir/IAdd j16 (ir/IConst off)))))
-                     (ir/SSet av (fmac fused v4 (ir/XLoad v4 pb-rn ix) (ir/XLoad v4 pb-rn ix) (ir/XVar av)))))))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
+          (yyv (cat pfx "_yy")) (bnv (cat pfx "_bn")) (bdv (cat pfx "_bd"))
+          (snv (cat pfx "_sn")) (sdv (cat pfx "_sd")))
       (list
-        ;; `yy = 1.0f + sum_{k=0..fr-n} pb[k]^2` (`fr-n + 1` elements, 4-acc `TF32x4` SIMD + final scalar).
-        (ir/SLet e0 v4 (kf32x4 0.0)) (ir/SLet e1 v4 (kf32x4 0.0))
-        (ir/SLet e2 v4 (kf32x4 0.0)) (ir/SLet e3 v4 (kf32x4 0.0))
-        (ir/SFor "k" (fx/ fr-n 16)
-          (list (funcall mk-e e0 0) (funcall mk-e e1 4) (funcall mk-e e2 8) (funcall mk-e e3 12)))
-        (ir/SLet xlv f32 (ir/XLoad f32 pb-rn (ir/IConst fr-n)))
-        (ir/SLet yyv f32
-                 (ir/XFBin (ir/FAdd) f32
-                           (fmac fused f32 (ir/XVar xlv) (ir/XVar xlv) (kf32 1.0))
-                           (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4
-                                                  (ir/XFBin (ir/FAdd) v4 (ir/XVar e0) (ir/XVar e1))
-                                                  (ir/XFBin (ir/FAdd) v4 (ir/XVar e2) (ir/XVar e3))))))
+        ;; `yy = 1.0f + sum_{k=0..fr-n} pb[k]^2` (`fr-n + 1` elements, matching `pitch_search_internal.cc:219`).
+        (ir/SLet yyv f32 (kf32 1.0))
+        (ir/SFor "k" (fx+ fr-n 1)
+          (list (ir/SLet "x" f32 (ir/XLoad f32 pb-rn (ir/IVar "k")))
+                (ir/SSet yyv (fmac fused f32 (ir/XVar "x") (ir/XVar "x") (ir/XVar yyv)))))
         (ir/SLet b1-v i32 (ki32 0)) (ir/SLet bnv f32 (kf32 -1.0)) (ir/SLet bdv f32 (kf32 0.0))
         (ir/SLet b2-v i32 (ki32 1)) (ir/SLet snv f32 (kf32 -1.0)) (ir/SLet sdv f32 (kf32 0.0))
         (ir/SFor "il" ac-n
@@ -784,42 +688,28 @@
                                    (fmac fused f32 (ir/XVar "nc") (ir/XVar "nc")
                                          (fmsub fused f32 (ir/XVar "oc") (ir/XVar "oc") (ir/XVar yyv))))))))))
 
-  ;; Emit 4-accumulator `TF32x4` SIMD dot product `sum_{j=0..479} rv_lpr[384+j] * rv_lpr[clamp(0, 384, inv-lag-v) + j]`
-  ;; using aligned shifted views `rv_lpr{,1,2,3}` (4 independent FMA chains break the 4-cycle FMA latency bottleneck!).
+  ;; Emit 4x-unrolled dot product `sum_{j=0..479} rv_lpr[384+j] * rv_lpr[clamp(0, 384, inv-lag-v) + j]` into `out-v`.
   (def- emit-lpr-dot ((fused bool) (inv-lag-v str) (out-v str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (lv (cat out-v "_lc")) (qv (cat out-v "_q")) (pv (cat out-v "_ph"))
-           (a0v (cat out-v "_v0")) (a1v (cat out-v "_v1")) (a2v (cat out-v "_v2")) (a3v (cat out-v "_v3"))
-           (q4 (ir/IMulc 4 (ir/IClamp 0 96 (ir/IVar qv))))
-           (j16 (ir/IMulc 16 (ir/IVar "j")))
-           (mk-step (lambda ((rn str) (av str) (off i64)) -> ir/Stmt
-                      (let ((ax (ir/IAdd (ir/IConst (fx+ 384 off)) j16))
-                            (bx (if (fx= off 0) (ir/IAdd q4 j16) (ir/IAdd (ir/IAdd q4 j16) (ir/IConst off)))))
-                        (ir/SSet av (fmac fused v4 (ir/XLoad v4 "rv_lpr" ax) (ir/XLoad v4 rn bx) (ir/XVar av))))))
-           (mk-dot (lambda ((rn str)) -> (list ir/Stmt)
-                     (list (ir/SFor "j" 30
-                             (list (funcall mk-step rn a0v 0) (funcall mk-step rn a1v 4)
-                                   (funcall mk-step rn a2v 8) (funcall mk-step rn a3v 12)))))))
+    (let* ((f32 (ir/TF32))
+           (base (ir/IClamp 0 384 (ir/IVar inv-lag-v)))
+           (j4 (ir/IMulc 4 (ir/IVar "j")))
+           (a0 (ir/IAdd (ir/IConst 384) j4)) (b0 (ir/IAdd base j4))
+           (d0 (cat out-v "_0")) (d1 (cat out-v "_1")) (d2 (cat out-v "_2")) (d3 (cat out-v "_3")))
       (list
-        (ir/SLet lv i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar inv-lag-v) (ki32 0)) (ki32 0)
-                                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 384) (ir/XVar inv-lag-v))
-                                                (ki32 384) (ir/XVar inv-lag-v))))
-        (ir/SLet qv i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar lv) (ki32 2)))
-        (ir/SLet pv i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar lv) (ki32 3)))
-        (ir/SLet a0v v4 (kf32x4 0.0)) (ir/SLet a1v v4 (kf32x4 0.0))
-        (ir/SLet a2v v4 (kf32x4 0.0)) (ir/SLet a3v v4 (kf32x4 0.0))
-        (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar pv) (ki32 0))
-          (funcall mk-dot "rv_lpr")
+        (ir/SLet d0 f32 (kf32 0.0)) (ir/SLet d1 f32 (kf32 0.0))
+        (ir/SLet d2 f32 (kf32 0.0)) (ir/SLet d3 f32 (kf32 0.0))
+        (ir/SFor "j" 120
           (list
-            (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar pv) (ki32 1))
-              (funcall mk-dot "rv_lpr1")
-              (list
-                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar pv) (ki32 2))
-                  (funcall mk-dot "rv_lpr2")
-                  (funcall mk-dot "rv_lpr3"))))))
-        (ir/SLet out-v f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4
-                                                  (ir/XFBin (ir/FAdd) v4 (ir/XVar a0v) (ir/XVar a1v))
-                                                  (ir/XFBin (ir/FAdd) v4 (ir/XVar a2v) (ir/XVar a3v))))))))
+            (ir/SSet d0 (fmac fused f32 (ir/XLoad f32 "rv_lpr" a0) (ir/XLoad f32 "rv_lpr" b0) (ir/XVar d0)))
+            (ir/SSet d1 (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd a0 (ir/IConst 1)))
+                              (ir/XLoad f32 "rv_lpr" (ir/IAdd b0 (ir/IConst 1))) (ir/XVar d1)))
+            (ir/SSet d2 (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd a0 (ir/IConst 2)))
+                              (ir/XLoad f32 "rv_lpr" (ir/IAdd b0 (ir/IConst 2))) (ir/XVar d2)))
+            (ir/SSet d3 (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd a0 (ir/IConst 3)))
+                              (ir/XLoad f32 "rv_lpr" (ir/IAdd b0 (ir/IConst 3))) (ir/XVar d3)))))
+        (ir/SLet out-v f32 (ir/XFBin (ir/FAdd) f32
+                                     (ir/XFBin (ir/FAdd) f32 (ir/XVar d0) (ir/XVar d1))
+                                     (ir/XFBin (ir/FAdd) f32 (ir/XVar d2) (ir/XVar d3)))))))
 
   ;; Emit `GetPitchPseudoInterpolationOffset(a, b, c)` into `out-v` (`-1`, `0`, or `+1`).
   (def- emit-pseudo-off ((a-e ir/Expr) (b-e ir/Expr) (c-e ir/Expr) (out-v str)) -> (list ir/Stmt)
@@ -841,31 +731,38 @@
         (ir/SFor "sprf" 1
           (append
             (list
-              (emit-zero-v4 "rv_yy" 388)
-              (emit-zero-v4 "rv_ac24" 296)
+              (emit-zero-f32 "rv_yy" 385)
               (ir/SLet "pc0" i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b12_0") (ki32 1)))
               (ir/SLet "pc1" i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b12_1") (ki32 1)))
-              (ir/SFor "dk" 5
+              (ir/SFor "il" 294
                 (list
-                  (ir/SLet "il_v" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pc0")
-                                                (ir/XIBin (ir/ISubW) i32 (ir/XIdx (ir/IVar "dk")) (ki32 2))))
-                  (ir/SIf (ir/XICmp (ir/ILtU) i32 (ir/XVar "il_v") (ki32 294))
-                    (append (emit-lpr-dot fused "il_v" "ac24v")
-                            (list (ir/SStore f32 "rv_ac24" (ir/IClamp 0 293 (ir/IVar "il_v")) (ir/XVar "ac24v"))))
-                    nil)))
-              (ir/SFor "dk" 5
-                (list
-                  (ir/SLet "il_v" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pc1")
-                                                (ir/XIBin (ir/ISubW) i32 (ir/XIdx (ir/IVar "dk")) (ki32 2))))
-                  (ir/SIf (ir/XICmp (ir/ILtU) i32 (ir/XVar "il_v") (ki32 294))
-                    (list
-                      (ir/SLet "d0" i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar "il_v") (ir/XVar "pc0")))
-                      (ir/SLet "a0" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "d0") (ki32 0))
-                                                    (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "d0")) (ir/XVar "d0")))
-                      (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 2) (ir/XVar "a0"))
-                        (append (emit-lpr-dot fused "il_v" "ac24v2")
-                                (list (ir/SStore f32 "rv_ac24" (ir/IClamp 0 293 (ir/IVar "il_v")) (ir/XVar "ac24v2"))))
-                        nil))
+                  (ir/SLet "d0" i32 (ir/XIBin (ir/ISubW) i32 (ir/XIdx (ir/IVar "il")) (ir/XVar "pc0")))
+                  (ir/SLet "d1" i32 (ir/XIBin (ir/ISubW) i32 (ir/XIdx (ir/IVar "il")) (ir/XVar "pc1")))
+                  (ir/SLet "a0" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "d0") (ki32 0))
+                                                (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "d0")) (ir/XVar "d0")))
+                  (ir/SLet "a1" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "d1") (ki32 0))
+                                                (ir/XIBin (ir/ISubW) i32 (ki32 0) (ir/XVar "d1")) (ir/XVar "d1")))
+                  (ir/SStore f32 "rv_ac24" (ir/IVar "il") (kf32 0.0))
+                  (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "a0") (ir/XVar "a1"))
+                                                              (ir/XVar "a0") (ir/XVar "a1")) (ki32 2))
+                    (let* ((j4 (ir/IMulc 4 (ir/IVar "j")))
+                           (p0 (ir/IAdd (ir/IConst 384) j4))
+                           (q0 (ir/IAdd (ir/IVar "il") j4)))
+                      (list
+                        (ir/SLet "q_0" f32 (kf32 0.0)) (ir/SLet "q_1" f32 (kf32 0.0))
+                        (ir/SLet "q_2" f32 (kf32 0.0)) (ir/SLet "q_3" f32 (kf32 0.0))
+                        (ir/SFor "j" 120
+                          (list
+                            (ir/SSet "q_0" (fmac fused f32 (ir/XLoad f32 "rv_lpr" p0) (ir/XLoad f32 "rv_lpr" q0) (ir/XVar "q_0")))
+                            (ir/SSet "q_1" (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd p0 (ir/IConst 1)))
+                                                 (ir/XLoad f32 "rv_lpr" (ir/IAdd q0 (ir/IConst 1))) (ir/XVar "q_1")))
+                            (ir/SSet "q_2" (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd p0 (ir/IConst 2)))
+                                                 (ir/XLoad f32 "rv_lpr" (ir/IAdd q0 (ir/IConst 2))) (ir/XVar "q_2")))
+                            (ir/SSet "q_3" (fmac fused f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd p0 (ir/IConst 3)))
+                                                 (ir/XLoad f32 "rv_lpr" (ir/IAdd q0 (ir/IConst 3))) (ir/XVar "q_3")))))
+                        (ir/SStore f32 "rv_ac24" (ir/IVar "il")
+                                   (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "q_0") (ir/XVar "q_1"))
+                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "q_2") (ir/XVar "q_3"))))))
                     nil))))
             (append (emit-find-best-pitch fused "p24" "rv_ac24" 294 "rv_lpr" 480 "b24_0" "b24_1")
               (append
@@ -884,15 +781,13 @@
                             nil))
                     nil)
                   (ir/SLet "ip48" i32 (ir/XIBin (ir/ISubW) i32 (ki32 768)
-                                                (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b24_0") (ki32 1))
+                                                (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShl) i32 (ir/XVar "b24_0") (ki32 1))
                                                           (ir/XVar "ioff"))))
-                  ;; Sliding frame square energies `rv_yy[0..384]` (initial 480-pt sum via 4-wide `TF32x4` dot!).
-                  (ir/SLet "svy" (ir/TF32x4) (kf32x4 0.0))
-                  (ir/SFor "j" 120
-                    (let ((ix (ir/IAdd (ir/IConst 384) (ir/IMulc 4 (ir/IVar "j")))))
-                      (list (ir/SSet "svy" (fmac fused (ir/TF32x4) (ir/XLoad (ir/TF32x4) "rv_lpr" ix)
-                                                 (ir/XLoad (ir/TF32x4) "rv_lpr" ix) (ir/XVar "svy"))))))
-                  (ir/SLet "syy" f32 (ir/XHadd (ir/TF32x4) (ir/XVar "svy")))
+                  ;; Sliding frame square energies `rv_yy[0..384]`.
+                  (ir/SLet "syy" f32 (kf32 0.0))
+                  (ir/SFor "j" 480
+                    (list (ir/SLet "x" f32 (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IConst 384) (ir/IVar "j"))))
+                          (ir/SSet "syy" (fmac fused f32 (ir/XVar "x") (ir/XVar "x") (ir/XVar "syy")))))
                   (ir/SStore f32 "rv_yy" (ir/IConst 0) (ir/XVar "syy"))
                   (ir/SLet "xx" f32 (ir/XVar "syy"))
                   (ir/SFor "i0" 384
@@ -1011,80 +906,53 @@
 
   ;; ---- 4. Spectral Features (`20`-band Opus corr, `22`-band smoothed log10, DCT, ring, variability) ----
 
-  ;; Apply half-Vorbis window symmetrically to `rv_pbuf[off-e .. off-e+479]` -> `rv_w480` (16B-aligned SIMD when `wb%4==0`) and run 480-pt real FFT.
+  ;; Apply half-Vorbis window symmetrically to `rv_pbuf[off-e .. off-e+479]` -> `rv_w480` and run 480-pt real FFT.
   (def- emit-win-rfft480 ((fused bool) (off-e ir/Expr) (out-rn str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-          (i4 (ir/IMulc 4 (ir/IVar "i")))
-          (wbq4 (ir/IMulc 4 (ir/IClamp 0 96 (ir/IVar "wbq")))))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
+          (j-ix (ir/IAdd (ir/IConst 479) (ir/IMulc -1 (ir/IVar "i")))))
       (append
         (list
           (emit-zero-v4 "rv_w480" 480)
-          (ir/SLet "wbase" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 off-e (ki32 0)) (ki32 0)
-                                           (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 384) off-e) (ki32 384) off-e)))
-          (ir/SLet "wbq" i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "wbase") (ki32 2)))
-          (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "wbase") (ki32 3)) (ki32 0))
+          (ir/SFor "i" 240
             (list
-              (ir/SFor "i" 120
-                (list
-                  (ir/SStore v4 "rv_w480" i4
-                             (ir/XFBin (ir/FMul) v4
-                                       (ir/XLoad v4 "rv_pbuf" (ir/IAdd wbq4 i4))
-                                       (ir/XLoad v4 "rv_hvorb480" i4))))))
-            (list
-              (ir/SFor "i" 240
-                (let ((i2 (ir/IAdd (ir/IVar "i") (ir/IConst 240))))
-                  (list
-                    (ir/SStore f32 "rv_w480" (ir/IVar "i")
-                               (ir/XFBin (ir/FMul) f32
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IClamp 0 384 (ir/IVar "wbase")) (ir/IVar "i")))
-                                         (ir/XLoad f32 "rv_hvorb480" (ir/IVar "i"))))
-                    (ir/SStore f32 "rv_w480" i2
-                               (ir/XFBin (ir/FMul) f32
-                                         (ir/XLoad f32 "rv_pbuf" (ir/IAdd (ir/IClamp 0 384 (ir/IVar "wbase")) i2))
-                                         (ir/XLoad f32 "rv_hvorb480" i2)))))))))
+              (ir/SLet "hw" f32 (ir/XLoad f32 "rv_hvorb" (ir/IVar "i")))
+              (ir/SLet "wbase" i32 off-e)
+              (ir/SLet "wp1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wbase") (ir/XIdx (ir/IVar "i"))))
+              (ir/SLet "wp2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wbase")
+                                           (ir/XIBin (ir/ISubW) i32 (ki32 479) (ir/XIdx (ir/IVar "i")))))
+              (ir/SStore f32 "rv_w480" (ir/IVar "i")
+                         (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rv_pbuf" (ir/IClamp 0 863 (ir/IVar "wp1"))) (ir/XVar "hw")))
+              (ir/SStore f32 "rv_w480" j-ix
+                         (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rv_pbuf" (ir/IClamp 0 863 (ir/IVar "wp2"))) (ir/XVar "hw"))))))
         (rvfft/emit-rfft480 fused "rv480" "rv_w480" "rv_f240r" "rv_f240m" out-rn t))))
 
-  ;; Compute 20-band Opus spectral cross-correlation into `rv_xcc[0..19]` (`rv_xcc[0] *= 2.0f`) via 4-wide `TF32x4` SIMD
-  ;; (every Opus band width is a multiple of 4; `rv_opus_w[0..479]` duplicates re/im weights for zero-shuffle SIMD!).
+  ;; Compute 20-band Opus spectral cross-correlation into `rv_xcc[0..19]` (`rv_xcc[0] *= 2.0f`):
+  ;; when `use-ref-x` is 1 correlates `rv_rfft` with `rv_lfft`, otherwise auto-correlates `rv_lfft` with `rv_lfft`.
   (def- emit-opus-corr-sel ((fused bool) (use-ref-v str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (k8 (ir/IMulc 8 (ir/IClamp 0 59 (ir/IVar "kb"))))
-           (k8p (ir/IAdd k8 (ir/IConst 4)))
-           (mk-loop (lambda ((is-ref bool)) -> ir/Stmt
-                      (ir/SLoopExit "oj" 12 (ir/XICmp (ir/ILeS) i32 (ir/XVar "ni4") (ir/XIdx (ir/IVar "oj")))
-                        (list
-                          (ir/SLet "kb" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ok4") (ir/XIdx (ir/IVar "oj"))))
-                          (ir/SLet "y0" v4 (ir/XLoad v4 "rv_lfft" k8))
-                          (ir/SLet "y1" v4 (ir/XLoad v4 "rv_lfft" k8p))
-                          (ir/SLet "v0" v4 (if is-ref (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "rv_rfft" k8) (ir/XVar "y0"))
-                                             (ir/XFBin (ir/FMul) v4 (ir/XVar "y0") (ir/XVar "y0"))))
-                          (ir/SLet "v1" v4 (if is-ref (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "rv_rfft" k8p) (ir/XVar "y1"))
-                                             (ir/XFBin (ir/FMul) v4 (ir/XVar "y1") (ir/XVar "y1"))))
-                          (ir/SLet "t0" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "rv_opus_w" k8) (ir/XVar "v0")))
-                          (ir/SLet "t1" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "rv_opus_w" k8p) (ir/XVar "v1")))
-                          (ir/SSet "alo0" (ir/XFBin (ir/FAdd) v4 (ir/XVar "alo0") (ir/XFBin (ir/FSub) v4 (ir/XVar "v0") (ir/XVar "t0"))))
-                          (ir/SSet "alo1" (ir/XFBin (ir/FAdd) v4 (ir/XVar "alo1") (ir/XFBin (ir/FSub) v4 (ir/XVar "v1") (ir/XVar "t1"))))
-                          (ir/SSet "ahi0" (ir/XFBin (ir/FAdd) v4 (ir/XVar "ahi0") (ir/XVar "t0")))
-                          (ir/SSet "ahi1" (ir/XFBin (ir/FAdd) v4 (ir/XVar "ahi1") (ir/XVar "t1"))))))))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
+          (k2 (ir/IMulc 2 (ir/IVar "k"))) (k2p (ir/IAdd (ir/IMulc 2 (ir/IVar "k")) (ir/IConst 1))))
       (list
-        (ir/SLet "acur" f32 (kf32 0.0))
-        (ir/SLet "ok4" i32 (ki32 0))
-        (ir/SFor "bi" 19
+        (ir/SFor "b" 20 (list (ir/SStore f32 "rv_xcc" (ir/IVar "b") (kf32 0.0))))
+        (ir/SFor "k" 240
           (list
-            (ir/SLet "ni4" i32 (ir/XIBin (ir/IShrU) i32 (ir/XLoad i32 "rv_opus_nw" (ir/IVar "bi")) (ki32 2)))
-            (ir/SLet "alo0" v4 (kf32x4 0.0)) (ir/SLet "alo1" v4 (kf32x4 0.0))
-            (ir/SLet "ahi0" v4 (kf32x4 0.0)) (ir/SLet "ahi1" v4 (kf32x4 0.0))
-            (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar use-ref-v) (ki32 1))
-              (list (funcall mk-loop t))
-              (list (funcall mk-loop nil)))
-            (ir/SLet "alo" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acur")
-                                         (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "alo0") (ir/XVar "alo1")))))
-            (ir/SStore f32 "rv_xcc" (ir/IVar "bi")
-                       (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "bi")) (ki32 0))
-                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "alo") (kf32 2.0)) (ir/XVar "alo")))
-            (ir/SSet "acur" (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ahi0") (ir/XVar "ahi1"))))
-            (ir/SSet "ok4" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ok4") (ir/XVar "ni4")))))
-        (ir/SStore f32 "rv_xcc" (ir/IConst 19) (ir/XVar "acur")))))
+            (ir/SLet "y0" f32 (ir/XLoad f32 "rv_lfft" k2))
+            (ir/SLet "y1" f32 (ir/XLoad f32 "rv_lfft" k2p))
+            (ir/SLet "x0" f32 (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XVar use-ref-v) (ki32 1))
+                                          (ir/XLoad f32 "rv_rfft" k2) (ir/XVar "y0")))
+            (ir/SLet "x1" f32 (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XVar use-ref-v) (ki32 1))
+                                          (ir/XLoad f32 "rv_rfft" k2p) (ir/XVar "y1")))
+            (ir/SLet "v" f32 (fmac fused f32 (ir/XVar "x1") (ir/XVar "y1")
+                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "x0") (ir/XVar "y0"))))
+            (ir/SLet "tmp" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rv_opus_w" (ir/IVar "k")) (ir/XVar "v")))
+            (ir/SLet "b0" i32 (ir/XLoad i32 "rv_opus_b" (ir/IVar "k")))
+            (ir/SStore f32 "rv_xcc" (ir/IClamp 0 18 (ir/IVar "b0"))
+                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rv_xcc" (ir/IClamp 0 18 (ir/IVar "b0")))
+                                 (ir/XFBin (ir/FSub) f32 (ir/XVar "v") (ir/XVar "tmp"))))
+            (ir/SStore f32 "rv_xcc" (ir/IAdd (ir/IClamp 0 18 (ir/IVar "b0")) (ir/IConst 1))
+                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rv_xcc" (ir/IAdd (ir/IClamp 0 18 (ir/IVar "b0")) (ir/IConst 1)))
+                                 (ir/XVar "tmp")))))
+        (ir/SStore f32 "rv_xcc" (ir/IConst 0)
+                   (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rv_xcc" (ir/IConst 0)) (kf32 2.0))))))
 
   ;; Emit non-silence spectral features after `rv_rfft`/`rv_lfft`/`rv_ebref`/`rv_eblag` are populated:
   ;; smoothed log10, DCT, cepstral ring, diff-stats, cross-corr, and variability.
@@ -1093,8 +961,7 @@
       (append
         ;; 22-band smoothed log10 spectrum (`spectral_features_internal.cc:129-146`).
         (list
-          (emit-zero-v4 "rv_log22" 24)
-          (emit-zero-v4 "rv_cep" 24)
+          (emit-zero-f32 "rv_log22" 22)
           (ir/SLet "lmax" f32 (kf32 -2.0))
           (ir/SLet "foll" f32 (kf32 -2.0))
           (ir/SFor "i" 20
@@ -1114,21 +981,15 @@
               (ir/SSet "lmax" (ir/XFBin (ir/FPmax) f32 (ir/XVar "lmax") (ir/XVar "sx")))
               (ir/SSet "foll" (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "foll") (kf32 1.5)) (ir/XVar "sx")))
               (ir/SStore f32 "rv_log22" (ir/IAdd (ir/IConst 20) (ir/IVar "i")) (ir/XVar "sx"))))
-          ;; 22x22 DCT via 6-tile YMM GEMV over stride-24 `rv_dct22` (0-ULP exact, 3x 256-bit YMM FMAs/iter!)
-          (let ((v4 (ir/TF32x4)))
-            (ir/SFor "sdct" 1
-              (append
-                (list (ir/SLet "a0" v4 (kf32x4 0.0)) (ir/SLet "a1" v4 (kf32x4 0.0))
-                      (ir/SLet "a2" v4 (kf32x4 0.0)) (ir/SLet "a3" v4 (kf32x4 0.0))
-                      (ir/SLet "a4" v4 (kf32x4 0.0)) (ir/SLet "a5" v4 (kf32x4 0.0))
-                      (ir/SFor "j" 22 (emit-gemv6-mac-ix fused "rv_log22" "rv_dct22" "j" (ir/IConst 0) 24))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 0) (ir/XFBin (ir/FMul) v4 (ir/XVar "a0") (kf32x4 0.301511345)))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 4) (ir/XFBin (ir/FMul) v4 (ir/XVar "a1") (kf32x4 0.301511345)))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 8) (ir/XFBin (ir/FMul) v4 (ir/XVar "a2") (kf32x4 0.301511345)))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 12) (ir/XFBin (ir/FMul) v4 (ir/XVar "a3") (kf32x4 0.301511345)))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 16) (ir/XFBin (ir/FMul) v4 (ir/XVar "a4") (kf32x4 0.301511345)))
-                      (ir/SStore v4 "rv_cep" (ir/IConst 20) (ir/XFBin (ir/FMul) v4 (ir/XVar "a5") (kf32x4 0.301511345))))
-                nil)))
+          ;; 22x22 DCT scaled by `0.301511345f` (`sqrt(2/22)`) + ad-hoc offsets `cep[0]-=12, cep[1]-=4`.
+          (ir/SFor "i" 22
+            (list
+              (ir/SLet "ds" f32 (kf32 0.0))
+              (ir/SFor "j" 22
+                (list (ir/SSet "ds" (fmac fused f32 (ir/XLoad f32 "rv_log22" (ir/IVar "j"))
+                                          (ir/XLoad f32 "rv_dct22" (ir/IAdd (ir/IMulc 22 (ir/IVar "j")) (ir/IVar "i")))
+                                          (ir/XVar "ds")))))
+              (ir/SStore f32 "rv_cep" (ir/IVar "i") (ir/XFBin (ir/FMul) f32 (ir/XVar "ds") (kf32 0.301511345)))))
           (ir/SStore f32 "rv_cep" (ir/IConst 0) (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "rv_cep" (ir/IConst 0)) (kf32 12.0)))
           (ir/SStore f32 "rv_cep" (ir/IConst 1) (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "rv_cep" (ir/IConst 1)) (kf32 4.0))))
         (emit-cep-ring-and-rest fused))))
@@ -1192,26 +1053,17 @@
                                        (ir/XFUn (ir/FSqrt) f32
                                                 (fmac fused f32 (ir/XLoad f32 "rv_ebref" (ir/IVar "i"))
                                                       (ir/XLoad f32 "rv_eblag" (ir/IVar "i")) (kf32 0.001)))))))
-          ;; Cross-correlation 6x20 DCT via 2-tile 256-bit YMM GEMV over stride-24 `rv_dct22` (0-ULP exact!)
-          (let ((v4 (ir/TF32x4)))
-            (ir/SFor "sxd" 1
-              (list
-                (ir/SLet "xa0" v4 (kf32x4 0.0))
-                (ir/SLet "xa1" v4 (kf32x4 0.0))
-                (ir/SFor "j" 20
-                  (let ((b0 (ir/IMulc 24 (ir/IVar "j"))))
-                    (list
-                      (ir/SLet "xv" v4 (ir/XSplat v4 (ir/XLoad f32 "rv_xcc" (ir/IVar "j"))))
-                      (ir/SSet "xa0" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rv_dct22" b0) (ir/XVar "xa0")))
-                      (ir/SSet "xa1" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rv_dct22" (ir/IAdd b0 (ir/IConst 4))) (ir/XVar "xa1"))))))
-                (ir/SLet "xs0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "xa0") (kf32x4 0.301511345)))
-                (ir/SLet "xs1" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "xa1") (kf32x4 0.301511345)))
-                (ir/SStore f32 "rv_feat" (ir/IConst 34) (ir/XFBin (ir/FSub) f32 (ir/XExtract v4 0 (ir/XVar "xs0")) (kf32 1.3)))
-                (ir/SStore f32 "rv_feat" (ir/IConst 35) (ir/XFBin (ir/FSub) f32 (ir/XExtract v4 1 (ir/XVar "xs0")) (kf32 0.9)))
-                (ir/SStore f32 "rv_feat" (ir/IConst 36) (ir/XExtract v4 2 (ir/XVar "xs0")))
-                (ir/SStore f32 "rv_feat" (ir/IConst 37) (ir/XExtract v4 3 (ir/XVar "xs0")))
-                (ir/SStore f32 "rv_feat" (ir/IConst 38) (ir/XExtract v4 0 (ir/XVar "xs1")))
-                (ir/SStore f32 "rv_feat" (ir/IConst 39) (ir/XExtract v4 1 (ir/XVar "xs1"))))))
+          (ir/SFor "i" 6
+            (list
+              (ir/SLet "cs" f32 (kf32 0.0))
+              (ir/SFor "j" 20
+                (list (ir/SSet "cs" (fmac fused f32 (ir/XLoad f32 "rv_xcc" (ir/IVar "j"))
+                                          (ir/XLoad f32 "rv_dct22" (ir/IAdd (ir/IMulc 22 (ir/IVar "j")) (ir/IVar "i")))
+                                          (ir/XVar "cs")))))
+              (ir/SStore f32 "rv_feat" (ir/IAdd (ir/IConst 34) (ir/IVar "i"))
+                         (ir/XFBin (ir/FMul) f32 (ir/XVar "cs") (kf32 0.301511345)))))
+          (ir/SStore f32 "rv_feat" (ir/IConst 34) (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "rv_feat" (ir/IConst 34)) (kf32 1.3)))
+          (ir/SStore f32 "rv_feat" (ir/IConst 35) (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "rv_feat" (ir/IConst 35)) (kf32 0.9)))
           ;; Cepstral variability `feat[41] = mean_over_8(min_other_dist) - 2.1f`.
           (ir/SLet "vsum" f32 (kf32 0.0))
           (ir/SFor "d1" 8
@@ -1237,19 +1089,19 @@
 
   ;; ---- 5. 4-Wide SIMD128 `RnnBasedVad` (`42->24` Dense -> `24->24` GRU -> `24->1` Dense) ----
 
-  ;; Emit 6-tile contiguous row-major `TF32x4` GEMV step (`stride = 24`, offsets `0, 4, 8, 12, 16, 20`):
-  ;; hits 3x 256-bit YMM paired FMAs in `emit_x64_gemv` and contiguous L1 NEON streaming in `emit_a64_gemv`!
-  (def- emit-gemv6-mac-ix ((fused bool) (src-rn str) (w-rn str) (iv str) (w-base-ix ir/IExpr) (row-stride i64))
+  ;; Emit 6-tile parallel register-resident `TF32x4` GEMV step with base `IExpr`:
+  ;; `a0..a5 += splat(src[iv]) * w[w-base-ix + g*stride + 4*iv]`.
+  (def- emit-gemv6-mac-ix ((fused bool) (src-rn str) (w-rn str) (iv str) (w-base-ix ir/IExpr) (tile-stride i64))
       -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (b0 (ir/IAdd w-base-ix (ir/IMulc row-stride (ir/IVar iv)))))
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (b0 (ir/IAdd w-base-ix (ir/IMulc 4 (ir/IVar iv)))))
       (list
         (ir/SLet "xv" v4 (ir/XSplat v4 (ir/XLoad f32 src-rn (ir/IVar iv))))
         (ir/SSet "a0" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn b0) (ir/XVar "a0")))
-        (ir/SSet "a1" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst 4))) (ir/XVar "a1")))
-        (ir/SSet "a2" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst 8))) (ir/XVar "a2")))
-        (ir/SSet "a3" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst 12))) (ir/XVar "a3")))
-        (ir/SSet "a4" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst 16))) (ir/XVar "a4")))
-        (ir/SSet "a5" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst 20))) (ir/XVar "a5"))))))
+        (ir/SSet "a1" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst tile-stride))) (ir/XVar "a1")))
+        (ir/SSet "a2" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst (fx* 2 tile-stride)))) (ir/XVar "a2")))
+        (ir/SSet "a3" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst (fx* 3 tile-stride)))) (ir/XVar "a3")))
+        (ir/SSet "a4" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst (fx* 4 tile-stride)))) (ir/XVar "a4")))
+        (ir/SSet "a5" (fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 w-rn (ir/IAdd b0 (ir/IConst (fx* 5 tile-stride)))) (ir/XVar "a5"))))))
 
   ;; Load 6 `TF32x4` bias tiles `a0..a5` from `b-rn[b-base-ix + 0..20]`.
   (def- emit-load6-bias-ix ((b-rn str) (b-base-ix ir/IExpr)) -> (list ir/Stmt)
@@ -1284,10 +1136,10 @@
       (append
         (list
           (emit-zero-v4 "rv_u" 24) (emit-zero-v4 "rv_z" 24) (emit-zero-v4 "rv_r" 24)
-          ;; Layer 1: Input Dense `42 -> 24` (`TansigApproximated`), reading contiguous `[i][0..23]` `rv_w[0..1031]`.
+          ;; Layer 1: Input Dense `42 -> 24` (`TansigApproximated`), reading `rv_w[0..1031]`.
           (ir/SFor "sin" 1
             (append (emit-load6-bias-ix "rv_w" (ir/IConst 1008))
-              (append (list (ir/SFor "i" 42 (emit-gemv6-mac-ix fused feat-rn "rv_w" "i" (ir/IConst 0) 24)))
+              (append (list (ir/SFor "i" 42 (emit-gemv6-mac-ix fused feat-rn "rv_w" "i" (ir/IConst 0) 168)))
                       (emit-store6 "rv_u"))))
           (ir/SFor "o" 24
             (append (emit-tansig-approx "in" (ir/XLoad f32 "rv_u" (ir/IVar "o")) "uv")
@@ -1303,8 +1155,8 @@
             (append (emit-load6-bias-ix "rv_w" (ir/IAdd (ir/IConst 4488) q24))
               (append
                 (list
-                  (ir/SFor "i" 24 (emit-gemv6-mac-ix fused "rv_u" "rv_w" "i" (ir/IAdd (ir/IConst 1032) q576) 24))
-                  (ir/SFor "s" 24 (emit-gemv6-mac-ix fused "rv_hr" "rv_w" "s" (ir/IAdd (ir/IConst 2760) q576) 24)))
+                  (ir/SFor "i" 24 (emit-gemv6-mac-ix fused "rv_u" "rv_w" "i" (ir/IAdd (ir/IConst 1032) q576) 96))
+                  (ir/SFor "s" 24 (emit-gemv6-mac-ix fused "rv_hr" "rv_w" "s" (ir/IAdd (ir/IConst 2760) q576) 96)))
                 (append (emit-store6 "rv_r")
                   (list
                     (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "q")) (ki32 2))
@@ -1344,7 +1196,7 @@
   ;; Shares ONE `emit-win-rfft480` + `emit-opus-corr` across reference (`rp=0`) and lagged (`rp=1`) frames.
   (def emit-features-extractor ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
-      (cons (emit-zero-v4 "rv_feat" 44)
+      (cons (emit-zero-f32 "rv_feat" 42)
         (append (emit-lp-residual fused)
           (append (emit-ac12-fft512 fused)
             (append (emit-find-best-pitch fused "p12" "rv_ac12" 147 "rv_p12" 240 "b12_0" "b12_1")

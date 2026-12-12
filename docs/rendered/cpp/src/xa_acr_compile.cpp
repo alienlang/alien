@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 81 fns, 0 structs | 14 effectful]
+// [Alien pure view (cpp) | 78 fns, 0 structs | 14 effectful]
 
 #include <any>
 #include <cstddef>
@@ -853,7 +853,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto sdefs = al_nth(int64_t{2}, res);
   const auto chunk_mf = al_nth(int64_t{3}, res);
   const auto cpos0 = al_head(csst);
-  const auto cpad = xa_align32_pad(cpos0);
+  const auto cpad = xa_align16_pad(cpos0);
   const auto cpos = al_fx_add(cpos0, cpad);
   const auto cacc = xa_acr_c_norm_cacc_strs(xa_push_nops(cpad, al_nth(int64_t{2}, csst)), nullptr);
   const auto packed = xa_par_pack_cacc(cacc, int64_t{0}, nullptr, nullptr);
@@ -912,7 +912,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto res_vec = al_pmap(xa_acr_c_par_compile_user_chunk, tasks);
     const auto mf1 = xa_acr_c_fold_chunk_mf(res_vec, int64_t{0}, al_len(res_vec), mf);
     const auto pos0 = al_head(sst);
-    const auto pad0 = xa_align32_pad(pos0);
+    const auto pad0 = xa_align16_pad(pos0);
     const auto pos0a = al_fx_add(pos0, pad0);
     const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst));
     const auto merged = xa_par_merge_chunks_opts(
@@ -972,7 +972,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto res_vec = al_pmap(xa_air_par_compile_chunk, tasks);
     const auto pos0 = al_head(sst2);
-    const auto pad0 = xa_align32_pad(pos0);
+    const auto pad0 = xa_align16_pad(pos0);
     const auto pos0a = al_fx_add(pos0, pad0);
     const auto acc0a = xa_push_nops(pad0, al_nth(int64_t{2}, sst2));
     return xa_par_merge_chunks_opts(
@@ -3225,34 +3225,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             )
           ),
           int64_t{15},
-          sexp(
-            al_sym("if"),
-            sexp(
-              al_sym("and"),
-              sexp(
-                al_sym("=="),
-                sexp(
-                  al_sym("load-acq"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), al_sym("w")),
-                  int64_t{80}
-                ),
-                int64_t{0}
-              ),
-              sexp(
-                al_sym("=="),
-                sexp(
-                  al_sym("load-acq"),
-                  al_sym("i64"),
-                  sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
-                  int64_t{0}
-                ),
-                int64_t{0}
-              )
-            ),
-            int64_t{127},
-            int64_t{63}
-          )
+          int64_t{63}
         )
       )
     ),
@@ -3305,16 +3278,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                     al_sym("i64"),
                     sexp(al_sym("i64->ptr"), al_sym("w")),
                     int64_t{80}
-                  ),
-                  int64_t{0}
-                ),
-                sexp(
-                  al_sym("=="),
-                  sexp(
-                    al_sym("load-acq"),
-                    al_sym("i64"),
-                    sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
-                    int64_t{0}
                   ),
                   int64_t{0}
                 ),
@@ -7727,59 +7690,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// True when nested S-expression `form` contains a sublist equal to `needle` (bounded worklist scan, Stage-0 safe).
-// local
-[[nodiscard]] AlVal xa_acr_c_form_has_sub_p(auto wl, auto needle) {
-  if (al_is_null(wl)) {
-    return nullptr;
-  } else if (al_equal(al_head(wl), needle)) {
-    return true;
-  } else if (al_is_pair(al_head(wl))) {
-    return xa_acr_c_form_has_sub_p(
-      al_cons(al_head(al_head(wl)), al_cons(al_tail(al_head(wl)), al_tail(wl))),
-      needle
-    );
-  } else {
-    return xa_acr_c_form_has_sub_p(al_tail(wl), needle);
-  }
-}
-
-/// Find named `(routine name ...)` form in `forms`, or nil.
-// local
-[[nodiscard]] AlVal xa_acr_c_find_routine(auto forms, auto name) {
-  if (al_is_null(forms)) {
-    return nullptr;
-  } else if (al_is_pair(al_head(forms)) &&
-    al_equal(al_str(al_head(al_head(forms))), "routine") &&
-    al_equal(al_nth(int64_t{1}, al_head(forms)), name)) {
-    return al_head(forms);
-  } else {
-    return xa_acr_c_find_routine(al_tail(forms), name);
-  }
-}
-
-/// Verify rt_acr_spawn and rt_acr_deliver_msg preserve the ql <= 2 Dekker StoreLoad + napping-peer wake trigger.
-// local
-[[nodiscard]] AlVal xa_acr_c_check_dekker_peer_wake() {
-  const auto rforms = xa_acr_man_rt_forms(xa_acr_rt_manifest());
-  const auto sp = xa_acr_c_find_routine(rforms, "rt_acr_spawn_enqueue");
-  const auto dl = xa_acr_c_find_routine(rforms, "rt_acr_deliver_msg");
-  const auto ql_pat = sexp(al_sym("<="), al_sym("ql"), int64_t{2});
-  if (!((!al_is_null(sp)) &&
-    (!al_is_null(dl)) &&
-    al_truthy(xa_acr_c_form_has_sub_p(al_list(sp), ql_pat)) &&
-    al_truthy(xa_acr_c_form_has_sub_p(al_list(dl), ql_pat)))) {
-    throw std::runtime_error(al_str("acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate"));
-  } else {
-    return true;
-  }
-}
-
 /// Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 /// par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_acr_selftest_all() {
-  [[maybe_unused]] const auto _dk = xa_acr_c_check_dekker_peer_wake();
   const auto r1 = xa_acr_selftest_manifest();
   [[maybe_unused]] const auto _1 = xa_acr_c_show_selftest(r1);
   const auto r2 = xa_acr_selftest_asm_signature();

@@ -802,8 +802,6 @@ function xaMtyTmCoversP(tm, m, cls, ex, cx) {
     return null;
   } else if (al_equal(cls, "R")) {
     return xaMtySubP(m, tm, cx);
-  } else if ((al_equal(cls, "SYM") && al_truthy(xaSymLitP(tm)))) {
-    return null;
   } else if ((al_equal(cls, "VEC") && (!(xaMtyNom(tm) === null)))) {
     return null;
   } else if ((al_equal(cls, "MAP") &&
@@ -2533,19 +2531,14 @@ function xaMtyMsrc(sdxs, env, state, dyn, acc) {
 }
 
 /**
- * Types a defaulted field's default against the field type (rule 5 default diagnostic, unguarded record-cast ban,
- * and message 18: an `any` default never binds as a refined newtype); returns `(type . dyn)`.
+ * Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+ * default never binds as a refined newtype); returns `(type . dyn)`.
  */
 function xaMtyEvalDflt(spec, e, env, state, dyn) {
   const mr = xaMtySync(nth(1n, spec), env, state, dyn);
   const fr = xaMtyFieldType(head(mr), nth(2n, spec), sym("dflt"), nth(3n, spec), xaNthSafe(4n, spec), xaMtyCx(state, tail(mr)));
   const exp = head(fr);
   const dr = xaMtySync(e, env, state, tail(fr));
-  const _bc = (
-    ((exp === null) || al_equal(head(dr), "__err__"))
-      ? true
-      : xaGtrecChkBinderCast(head(dr), exp, head(tail(dr)), "record pattern default")
-  );
   const _nt = ((exp === null) ? true : xaNtGchkRefined(head(dr), exp, state, tail(dr)));
   if ((exp === null)) {
     return dr;

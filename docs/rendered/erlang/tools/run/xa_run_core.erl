@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 174 fns, 0 structs | 53 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 49 effectful]
 % effects: sys-exec=7, io=6
 -module(alien_mod).
 -export([xar_shell_argv/1, xar_write_stdout/1, xar_safe_sh_argv/2, xar_print_err_raw/2, xar_write_stderr/1, xar_forward_io/2, xar_norm_rc/1, xar_err/2, xar_hex_nibble/1, xar_hex_val/1, xar_bytes_to_hex_loop/4, xar_sha256_hex/1, xar_hex_char_p/1, xar_digit_byte_p/1, xar_str_all_bytes_loop/4, xar_hex64_p/1, xar_bad_ctrl_byte_p/1, xar_has_bad_ctrl_loop/3, xar_has_bad_ctrl_p/1, xar_strip_one_nl/1, xar_uint_str_p/1, xar_ws_byte_p/1, xar_trim_right/3, xar_trim/1, xar_last_slash/2, xar_strip_trailing_slashes/2, xar_dirname/1, xar_basename/1, xar_path_join/2, xar_abs_path_p/1, xar_explicit_path/1, xar_starts_with_dash_p/1, xar_match_at_loop/5, xar_str_contains_p/2, xar_str_list_contains_p/2, xar_format_ms/1, xar_lc_first/1, xar_split_slashes_loop/4, xar_split_slashes/1, xar_has_dot_seg_p/1, xar_try_read_file/1, xar_try_mmap_file/1, xar_load_proc_env/0, xar_proc_env_find_loop/5, xar_getenv/2, xar_split_ws_loop/5, xar_parse_proc_status_loop/5, xar_load_proc_status/0, xar_skip_spaces_loop/4, xar_parse_uint_slice_loop/4, xar_parse_uint_slice/3, xar_mount_prefix_at_p/5, xar_mountinfo_tail_in_line/3, xar_mount_collect_loop/6, xar_mount_has_mid_p/2, xar_mount_find_root_loop/3, xar_mount_find_same_child_loop/4, xar_mount_find_shallow_child_loop/6, xar_mount_walk_loop/3, xar_mount_resolve/2, xar_load_mountinfo/0, xar_mount_has_opt_loop/5, xar_posix_dac_fstype_p/1, xar_posix_dac_mount_p/2, xar_mount_exec_ok_p/2, xar_reg_stat_p/1, xar_dir_stat_p/1, xar_symlink_stat_p/1, xar_try_stat/1, xar_try_lstat/1, xar_regular_file_p/1, xar_dir_p/1, xar_executable_p/1, xar_exec_ok_slow_p/1, xar_exec_ok_p/2, xar_try_getcwd/0, xar_realpath_loop/4, xar_realpath/1, xar_logical_cwd/1, xar_walk_abs_symlink_stack/2, xar_walk_rel_symlink_stack/2, xar_check_abs_symlink_hit/1, xar_check_rel_symlink_hit/1, xar_mod_path_symlink_hit/1, xar_path_symlink_hit/2, xar_real_self_exe/1, xar_host_is_macos_p/0, xar_apple_os_symlink_target/1, xar_sh_portable_fns/0, xar_real_self_dir/1, xar_sh_trust_fns/0, xar_which/1, xar_join_abs_all/3, xar_probe_exec/2, xar_which_first/1, xar_resolve_tool/6, xar_detect_repo_root/2, xar_resolve_lib_dir/2, xar_mktemp_dir/1, xar_mktemp_dir_in/2, xar_rm_temp_dir/1, xar_hex_val_ci/1, xar_parse_hex_uint_loop/4, xar_parse_hex_uint/1, xar_split_byte_loop/6, xar_parse_stat_rec/1, xar_parse_stat_lines_loop/2, xar_stat_batch/2, xar_stat_rec_dir_0700_p/2, xar_stat_rec_reg_p/3, xar_stat_rec_any_reg_p/1, xar_stat_fingerprint/2, xar_parse_lisp/1, xar_ascii_tolower/1, xar_import_at_p/3, xar_may_have_import_p/1, xar_mod_seg_start_p/1, xar_mod_seg_char_p/1, xar_valid_mod_name_loop/5, xar_valid_mod_name_p/1, xar_split_mod_segs_loop/5, xar_split_mod_segs/1, xar_probe_mod_segs_loop/2, xar_probe_one_mod_root/2, xar_probe_mod_roots/3, xar_find_mod_file/3, xar_format_bad_mod_arg/1, xar_check_import_form/4, xar_scan_mod_children/4, xar_scan_ast_mods_loop/4, xar_scan_ast_mods_imports/1, xar_filter_ext_imports_loop/3, xar_format_cycle_loop/3, xar_push_visit_frames/3, xar_scan_file_imports/2, xar_resolve_dfs_loop/8, xar_collect_script_deps/2, xar_entry_diagnostic/4, xar_key_append_mods/2, xar_compute_hint_key/7, xar_compute_cache_key/4]).
@@ -1496,21 +1496,7 @@ xar_join_abs_all(Dir, Names, Acc) ->
             xar_join_abs_all(Dir, al_cdr(Names), al_cons(P, Acc))
     end.
 
-%% Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free).
-% local
-% -spec xar_abs_clean_p(string()) -> boolean().
-xar_abs_clean_p(P) ->
-    case al_truthy(xar_abs_path_p(P)) of
-        true ->
-            ((string_find(P, "//", 0) < 0) andalso
-                (string_find(P, "/./", 0) < 0) andalso
-                (string_find(P, "/../", 0) < 0) andalso
-                (not ((al_len(P) >= 2) andalso (al_sub(P, al_wrap((al_len(P) - 2)), al_len(P)) =:= "/."))) andalso
-                (not ((al_len(P) >= 3) andalso (al_sub(P, al_wrap((al_len(P) - 3)), al_len(P)) =:= "/.."))));
-        false -> nil
-    end.
-
-%% Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`.
+%% Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
 % !caps: (!fs-ro !exec !try)
 % -spec xar_probe_exec(xar_strlist(), any()) -> any().
 xar_probe_exec(Paths, Mnts) ->
@@ -1522,14 +1508,10 @@ xar_probe_exec(Paths, Mnts) ->
                 (al_len(P) > 0) andalso
                 al_truthy(xar_exec_ok_p(P, Mnts))) of
                 true ->
-                    case (al_truthy(xar_abs_clean_p(P)) andalso al_truthy(xar_reg_stat_p(xar_try_lstat(P)))) of
-                        true -> P;
-                        false ->
-                            Rp = xar_realpath(P),
-                            case (not (Rp =:= nil orelse Rp =:= [])) of
-                                true -> Rp;
-                                false -> P
-                            end
+                    Rp = xar_realpath(P),
+                    case (not (Rp =:= nil orelse Rp =:= [])) of
+                        true -> Rp;
+                        false -> P
                     end;
                 false -> xar_probe_exec(al_cdr(Paths), Mnts)
             end
@@ -2051,16 +2033,14 @@ xar_probe_mod_segs_loop(Cur, Segs) ->
             end
     end.
 
-%% Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
-% local
+%% Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
 % !caps: (!fs-ro !try)
-% -spec xar_prep_mod_root(any()) -> xar_tagresult().
-xar_prep_mod_root(Root) ->
+% -spec xar_probe_one_mod_root(any(), xar_strlist()) -> xar_tagresult().
+xar_probe_one_mod_root(Root, Segs) ->
     case ((Root =:= nil orelse Root =:= []) orelse (al_len(Root) =:= 0)) of
         true -> [missing];
-        false -> case al_truthy(xar_has_bad_ctrl_p(Root)) of
-            true -> al_cons(sec, ("Security error: invalid search root: " ++ Root));
-            false -> Clean = xar_strip_trailing_slashes(Root, al_len(Root)),
+        false ->
+            Clean = xar_strip_trailing_slashes(Root, al_len(Root)),
             Shit = xar_mod_path_symlink_hit(Clean),
             case (not (Shit =:= nil orelse Shit =:= [])) of
                 true -> al_cons(sec, ("Security error: refusing symlinked module path: " ++ Shit));
@@ -2068,67 +2048,27 @@ xar_prep_mod_root(Root) ->
                     St = xar_try_lstat(Clean),
                     case (not al_truthy(xar_dir_stat_p(St))) of
                         true -> [missing];
-                        false -> al_cons(ok, Clean)
+                        false -> xar_probe_mod_segs_loop(Clean, Segs)
                     end
             end
-        end
     end.
-
-%% Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
-% local
-% !caps: (!fs-ro !try)
-% -spec xar_probe_prepped_root(xar_tagresult(), xar_strlist()) -> xar_tagresult().
-xar_probe_prepped_root(Prep, Segs) ->
-    case (al_car(Prep) =:= ok) of
-        true -> xar_probe_mod_segs_loop(al_cdr(Prep), Segs);
-        false -> Prep
-    end.
-
-%% Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
-% local
-% !caps: (!fs-ro !try)
-% -spec xar_find_mod_file_prepped(string(), xar_tagresult(), xar_tagresult(), string(), any()) -> xar_tagresult().
-xar_find_mod_file_prepped(ModName, EntryR, LibR, EntryDir, LibDir) ->
-    case (not al_truthy(xar_valid_mod_name_p(ModName))) of
-        true -> al_cons(err, ("Security error: invalid module name: " ++ ModName));
-        false ->
-            Segs = xar_split_mod_segs(ModName),
-            R1 = xar_probe_prepped_root(EntryR, Segs),
-            case (al_car(R1) =:= ok) of
-                true -> R1;
-                false -> case (al_car(R1) =:= sec) of
-                    true -> al_cons(err, al_cdr(R1));
-                    false -> case (not (LibDir =:= nil orelse LibDir =:= [])) of
-                        true -> R2 = xar_probe_prepped_root(LibR, Segs),
-                        case (al_car(R2) =:= ok) of
-                            true -> R2;
-                            false -> case (al_car(R2) =:= sec) of
-                                true -> al_cons(err, al_cdr(R2));
-                                false -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir ++ " or " ++ LibDir))
-                            end
-                        end;
-                        false -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir))
-                    end
-                end
-            end
-    end.
-
-%% Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
-% !caps: (!fs-ro !try)
-% -spec xar_probe_one_mod_root(any(), xar_strlist()) -> xar_tagresult().
-xar_probe_one_mod_root(Root, Segs) ->
-    xar_probe_prepped_root(xar_prep_mod_root(Root), Segs).
 
 %% Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 % !caps: (!fs-ro !try)
 % -spec xar_probe_mod_roots(string(), any(), xar_strlist()) -> xar_tagresult().
 xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
-    R1 = xar_probe_one_mod_root(EntryDir, Segs),
-    case (not (al_car(R1) =:= missing)) of
-        true -> R1;
-        false -> case (not (LibDir =:= nil orelse LibDir =:= [])) of
-            true -> xar_probe_one_mod_root(LibDir, Segs);
-            false -> [missing]
+    case al_truthy(xar_has_bad_ctrl_p(EntryDir)) of
+        true -> al_cons(sec, ("Security error: invalid search root: " ++ EntryDir));
+        false -> case ((not (LibDir =:= nil orelse LibDir =:= [])) andalso al_truthy(xar_has_bad_ctrl_p(LibDir))) of
+            true -> al_cons(sec, ("Security error: invalid search root: " ++ LibDir));
+            false -> R1 = xar_probe_one_mod_root(EntryDir, Segs),
+            case (not (al_car(R1) =:= missing)) of
+                true -> R1;
+                false -> case (not (LibDir =:= nil orelse LibDir =:= [])) of
+                    true -> xar_probe_one_mod_root(LibDir, Segs);
+                    false -> [missing]
+                end
+            end
         end
     end.
 
@@ -2136,13 +2076,22 @@ xar_probe_mod_roots(EntryDir, LibDir, Segs) ->
 % !caps: (!fs-ro !try)
 % -spec xar_find_mod_file(string(), string(), any()) -> xar_tagresult().
 xar_find_mod_file(ModName, EntryDir, LibDir) ->
-    xar_find_mod_file_prepped(
-        ModName,
-        xar_prep_mod_root(EntryDir),
-        xar_prep_mod_root(LibDir),
-        EntryDir,
-        LibDir
-    ).
+    case (not al_truthy(xar_valid_mod_name_p(ModName))) of
+        true -> al_cons(err, ("Security error: invalid module name: " ++ ModName));
+        false ->
+            Segs = xar_split_mod_segs(ModName),
+            R = xar_probe_mod_roots(EntryDir, LibDir, Segs),
+            case (al_car(R) =:= ok) of
+                true -> R;
+                false -> case (al_car(R) =:= sec) of
+                    true -> al_cons(err, al_cdr(R));
+                    false -> case (not (LibDir =:= nil orelse LibDir =:= [])) of
+                        true -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir ++ " or " ++ LibDir));
+                        false -> al_cons(err, ("Module error: module '" ++ ModName ++ "' not found in " ++ EntryDir))
+                    end
+                end
+            end
+    end.
 
 %% Format a non-symbol (import ...) argument for error diagnostics.
 % -spec xar_format_bad_mod_arg(any()) -> string().
@@ -2723,11 +2672,10 @@ xar_scan_file_imports(Path, Txt) ->
         end
     end.
 
-%% Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots.
-% local
+%% Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
 % !caps: (!fs-ro !try)
-% -spec xar_resolve_dfs_prepped(list(any()), xar_strset(), xar_strlist(), xar_strset(), integer(), list(xar_vecres()), string(), any(), xar_tagresult(), xar_tagresult()) -> xar_result().
-xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir, EntryR, LibR) ->
+% -spec xar_resolve_dfs_loop(list(any()), xar_strset(), xar_strlist(), xar_strset(), integer(), list(xar_vecres()), string(), any()) -> xar_result().
+xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir) ->
     case (Stack =:= nil orelse Stack =:= []) of
         true -> al_cons(true, lists:reverse(OrderedRev));
         false ->
@@ -2739,7 +2687,7 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                 true ->
                     Mpath = al_nth(2, Fr),
                     Mtxt = al_nth(3, Fr),
-                    xar_resolve_dfs_prepped(
+                    xar_resolve_dfs_loop(
                         Rem,
                         maps:remove(Mname, Visiting),
                         al_cdr(Active),
@@ -2747,25 +2695,12 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                         Cnt,
                         al_cons(al_vec([Mname, Mpath, Mtxt]), OrderedRev),
                         EntryDir,
-                        LibDir,
-                        EntryR,
-                        LibR
+                        LibDir
                     );
                 false ->
                     Depth = al_nth(2, Fr),
                     case maps:is_key(Mname, Visited) of
-                        true -> xar_resolve_dfs_prepped(
-                            Rem,
-                            Visiting,
-                            Active,
-                            Visited,
-                            Cnt,
-                            OrderedRev,
-                            EntryDir,
-                            LibDir,
-                            EntryR,
-                            LibR
-                        );
+                        true -> xar_resolve_dfs_loop(Rem, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir);
                         false -> case maps:is_key(Mname, Visiting) of
                             true -> al_cons(nil, ("Module error: circular import detected: " ++ xar_format_cycle_loop(Active, Mname, [Mname])));
                             false -> case (Depth > 64) of
@@ -2774,7 +2709,7 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                     true -> al_cons(nil, "Module error: resolved module count exceeds limit (256)");
                                     false -> xar_let_err_with(
                                         e(al_cons(nil, e)),
-                                        (mpath(xar_find_mod_file_prepped(Mname, EntryR, LibR, EntryDir, LibDir)))(),
+                                        (mpath(xar_find_mod_file(Mname, EntryDir, LibDir)))(),
                                         [xar_let_ok(
                                             (mtxt(xar_try_read_file(mpath)))(info(xar_scan_file_imports(mpath, mtxt))),
                                             [begin
@@ -2787,7 +2722,7 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                                         false -> ExtImps = xar_filter_ext_imports_loop(Imps, Inlines, nil),
                                                         St1 = al_cons([finish, Mname, mpath, mtxt], Rem),
                                                         St2 = xar_push_visit_frames(lists:reverse(ExtImps), al_wrap((Depth + 1)), St1),
-                                                        xar_resolve_dfs_prepped(
+                                                        xar_resolve_dfs_loop(
                                                             St2,
                                                             al_put(Visiting, Mname, true),
                                                             al_cons(Mname, Active),
@@ -2795,9 +2730,7 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                                                             al_wrap((Cnt + 1)),
                                                             OrderedRev,
                                                             EntryDir,
-                                                            LibDir,
-                                                            EntryR,
-                                                            LibR
+                                                            LibDir
                                                         )
                                                     end
                                                 end
@@ -2810,23 +2743,6 @@ xar_resolve_dfs_prepped(Stack, Visiting, Active, Visited, Cnt, OrderedRev, Entry
                     end
             end
     end.
-
-%% Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
-% !caps: (!fs-ro !try)
-% -spec xar_resolve_dfs_loop(list(any()), xar_strset(), xar_strlist(), xar_strset(), integer(), list(xar_vecres()), string(), any()) -> xar_result().
-xar_resolve_dfs_loop(Stack, Visiting, Active, Visited, Cnt, OrderedRev, EntryDir, LibDir) ->
-    xar_resolve_dfs_prepped(
-        Stack,
-        Visiting,
-        Active,
-        Visited,
-        Cnt,
-        OrderedRev,
-        EntryDir,
-        LibDir,
-        xar_prep_mod_root(EntryDir),
-        xar_prep_mod_root(LibDir)
-    ).
 
 %% Read the script source and resolve all transitive imported modules into (t . #(src mods)).
 % !caps: (!fs-ro !try)
@@ -3154,16 +3070,10 @@ xar_build_key_body_blob(Src, Mods) ->
     Acc0 = ["\n", Src, ":", al_str(al_len(Src)), "script:"],
     bytes_concat(lists:reverse(xar_key_push_mods_rev(Mods, Acc0))).
 
-%% Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
+%% Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
 % local
-% -spec xar_build_key_body_sha(string(), list(xar_vecres())) -> string().
-xar_build_key_body_sha(Src, Mods) ->
-    xar_sha256_hex(xar_build_key_body_blob(Src, Mods)).
-
-%% Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
-% local
-% -spec xar_compute_hint_key_sha(xar_opts(), string(), any(), string(), any(), string()) -> string().
-xar_compute_hint_key_sha(Opts, Rp1, St1, Rp2, St2, BodySha) ->
+% -spec xar_compute_hint_key_blob(xar_opts(), string(), any(), string(), any(), string()) -> string().
+xar_compute_hint_key_blob(Opts, Rp1, St1, Rp2, St2, BodyBlob) ->
     FastFp = (Rp1 ++ ":" ++ al_str(al_nth(0, St1)) ++ ":" ++ al_str(al_nth(1, St1)) ++ ":" ++ al_str(al_nth(2, St1)) ++ "\n" ++ Rp2 ++ ":" ++ al_str(al_nth(0, St2)) ++ ":" ++ al_str(al_nth(1, St2)) ++ ":" ++ al_str(al_nth(2, St2))),
     Tier = case al_truthy(al_map_get_or(Opts, "o2", nil)) of
         true -> "O2";
@@ -3194,7 +3104,7 @@ xar_compute_hint_key_sha(Opts, Rp1, St1, Rp2, St2, BodySha) ->
         false -> "0"
     end,
     Parts = [
-        "alien-run-hint-v2\n",
+        "alien-run-hint-v1\n",
         "tier:",
         al_str(al_len(Tier)),
         ":",
@@ -3230,21 +3140,20 @@ xar_compute_hint_key_sha(Opts, Rp1, St1, Rp2, St2, BodySha) ->
         ":",
         FastFp,
         "\n",
-        "body:",
-        BodySha,
-        "\n"
+        BodyBlob
     ],
     xar_sha256_hex(bytes_concat(Parts)).
 
 %% Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
 % -spec xar_compute_hint_key(xar_opts(), string(), any(), string(), any(), string(), list(xar_vecres())) -> string().
 xar_compute_hint_key(Opts, Rp1, St1, Rp2, St2, Src, Mods) ->
-    xar_compute_hint_key_sha(Opts, Rp1, St1, Rp2, St2, xar_build_key_body_sha(Src, Mods)).
+    xar_compute_hint_key_blob(Opts, Rp1, St1, Rp2, St2, xar_build_key_body_blob(Src, Mods)).
 
-%% Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
+%% Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+%% entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
 % local
-% -spec xar_compute_cache_key_sha(xar_opts(), string(), string()) -> string().
-xar_compute_cache_key_sha(Opts, ToolFp, BodySha) ->
+% -spec xar_compute_cache_key_blob(xar_opts(), string(), string()) -> string().
+xar_compute_cache_key_blob(Opts, ToolFp, BodyBlob) ->
     Tier = case al_truthy(al_map_get_or(Opts, "o2", nil)) of
         true -> "O2";
         false -> "O1"
@@ -3274,7 +3183,7 @@ xar_compute_cache_key_sha(Opts, ToolFp, BodySha) ->
         false -> "0"
     end,
     Parts = [
-        "alien-run-v4\n",
+        "alien-run-v3\n",
         "tier:",
         al_str(al_len(Tier)),
         ":",
@@ -3310,16 +3219,14 @@ xar_compute_cache_key_sha(Opts, ToolFp, BodySha) ->
         ":",
         ToolFp,
         "\n",
-        "body:",
-        BodySha,
-        "\n"
+        BodyBlob
     ],
     xar_sha256_hex(bytes_concat(Parts)).
 
-%% Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+%% Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 % -spec xar_compute_cache_key(xar_opts(), string(), string(), list(xar_vecres())) -> string().
 xar_compute_cache_key(Opts, ToolFp, Src, Mods) ->
-    xar_compute_cache_key_sha(Opts, ToolFp, xar_build_key_body_sha(Src, Mods)).
+    xar_compute_cache_key_blob(Opts, ToolFp, xar_build_key_body_blob(Src, Mods)).
 
 %% Alien semantics helpers
 

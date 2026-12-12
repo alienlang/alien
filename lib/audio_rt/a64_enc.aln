@@ -41,19 +41,19 @@
     enc-ldr-fp-imm enc-str-fp-imm enc-ldr-fp-reg enc-str-fp-reg
     enc-stp-d-off enc-ldp-d-off
     ;; Scalar FP (f32 / f64)
-    enc-fadd-s enc-fsub-s enc-fmul-s enc-fdiv-s enc-fsqrt-s enc-fmadd-s enc-fmsub-s
+    enc-fadd-s enc-fsub-s enc-fmul-s enc-fdiv-s enc-fsqrt-s enc-fmadd-s
     enc-fneg-s enc-fabs-s enc-fmov-s enc-fcmp-s enc-fcmp-s-zero enc-fcsel-s
-    enc-fadd-d enc-fsub-d enc-fmul-d enc-fdiv-d enc-fsqrt-d enc-fmadd-d enc-fmsub-d
+    enc-fadd-d enc-fsub-d enc-fmul-d enc-fdiv-d enc-fsqrt-d enc-fmadd-d
     enc-fneg-d enc-fabs-d enc-fmov-d enc-fcmp-d enc-fcmp-d-zero enc-fcsel-d
     enc-fmov-w-to-s enc-fmov-s-to-w enc-fmov-x-to-d enc-fmov-d-to-x
     enc-scvtf-w-to-s enc-scvtf-x-to-s enc-scvtf-w-to-d enc-scvtf-x-to-d
     enc-ucvtf-w-to-s enc-ucvtf-x-to-s enc-ucvtf-w-to-d enc-ucvtf-x-to-d
     enc-fcvtzs-s-to-w enc-fcvtzs-d-to-w enc-fcvt-s-to-d enc-fcvt-d-to-s
     ;; NEON 128-bit vector FP (4S / 2D)
-    enc-vfadd-4s enc-vfsub-4s enc-vfmul-4s enc-vfdiv-4s enc-vfsqrt-4s enc-vfmla-4s enc-vfmls-4s
+    enc-vfadd-4s enc-vfsub-4s enc-vfmul-4s enc-vfdiv-4s enc-vfsqrt-4s enc-vfmla-4s
     enc-vfneg-4s enc-vfabs-4s enc-vfcmeq-4s enc-vfcmgt-4s enc-vfcmge-4s
     enc-vfaddp-4s enc-vfcvtzs-4s enc-vscvtf-4s
-    enc-vfadd-2d enc-vfsub-2d enc-vfmul-2d enc-vfdiv-2d enc-vfsqrt-2d enc-vfmla-2d enc-vfmls-2d
+    enc-vfadd-2d enc-vfsub-2d enc-vfmul-2d enc-vfdiv-2d enc-vfsqrt-2d enc-vfmla-2d
     enc-vfneg-2d enc-vfabs-2d enc-vfcmeq-2d enc-vfcmgt-2d enc-vfcmge-2d enc-vfaddp-2d
     ;; NEON 128-bit vector integer & bitwise (16B / 4S / 8H)
     enc-vand-16b enc-vorr-16b enc-veor-16b enc-vbic-16b enc-vmvn-16b
@@ -685,9 +685,6 @@
   ;; `fmadd sd, sn, sm, sa` (`sd = sa + sn * sm`).
   (def enc-fmadd-s ((vd i64) (vn i64) (vm i64) (va i64)) -> i64
     (u32 (b5 520093696 (fxshl (vreg vm) 16) (fxshl (vreg va) 10) (fxshl (vreg vn) 5) (vreg vd))))
-  ;; `fmsub sd, sn, sm, sa` (`sd = sa - sn * sm`, `0x1F008000`).
-  (def enc-fmsub-s ((vd i64) (vn i64) (vm i64) (va i64)) -> i64
-    (u32 (b5 520126464 (fxshl (vreg vm) 16) (fxshl (vreg va) 10) (fxshl (vreg vn) 5) (vreg vd))))
   ;; `fcmp sn, sm`.
   (def enc-fcmp-s ((vn i64) (vm i64)) -> i64
     (u32 (b3 505421824 (fxshl (vreg vm) 16) (fxshl (vreg vn) 5))))
@@ -717,9 +714,6 @@
   ;; `fmadd dd, dn, dm, da`.
   (def enc-fmadd-d ((vd i64) (vn i64) (vm i64) (va i64)) -> i64
     (u32 (b5 524288000 (fxshl (vreg vm) 16) (fxshl (vreg va) 10) (fxshl (vreg vn) 5) (vreg vd))))
-  ;; `fmsub dd, dn, dm, da` (`dd = da - dn * dm`, `0x1F408000`).
-  (def enc-fmsub-d ((vd i64) (vn i64) (vm i64) (va i64)) -> i64
-    (u32 (b5 524320768 (fxshl (vreg vm) 16) (fxshl (vreg va) 10) (fxshl (vreg vn) 5) (vreg vd))))
   ;; `fcmp dn, dm`.
   (def enc-fcmp-d ((vn i64) (vm i64)) -> i64
     (u32 (b3 509616128 (fxshl (vreg vm) 16) (fxshl (vreg vn) 5))))
@@ -787,8 +781,6 @@
   (def enc-vfsqrt-4s ((vd i64) (vn i64)) -> i64 (enc-v2 1856108544 vd vn))
   ;; `fmla vd.4s, vn.4s, vm.4s` (`vd = vd + vn * vm`, single-rounding fused).
   (def enc-vfmla-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1310772224 vd vn vm))
-  ;; `fmls vd.4s, vn.4s, vm.4s` (`vd = vd - vn * vm`, single-rounding fused, `0x4EA0CC00`).
-  (def enc-vfmls-4s ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1319160832 vd vn vm))
   ;; `fneg vd.4s, vn.4s`.
   (def enc-vfneg-4s ((vd i64) (vn i64)) -> i64 (enc-v2 1856043008 vd vn))
   ;; `fabs vd.4s, vn.4s`.
@@ -818,8 +810,6 @@
   (def enc-vfsqrt-2d ((vd i64) (vn i64)) -> i64 (enc-v2 1860302848 vd vn))
   ;; `fmla vd.2d, vn.2d, vm.2d`.
   (def enc-vfmla-2d ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1314966528 vd vn vm))
-  ;; `fmls vd.2d, vn.2d, vm.2d` (`vd = vd - vn * vm`, `0x4EE0CC00`).
-  (def enc-vfmls-2d ((vd i64) (vn i64) (vm i64)) -> i64 (enc-v3 1323355136 vd vn vm))
   ;; `fneg vd.2d, vn.2d`.
   (def enc-vfneg-2d ((vd i64) (vn i64)) -> i64 (enc-v2 1860237312 vd vn))
   ;; `fabs vd.2d, vn.2d`.

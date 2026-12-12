@@ -1460,7 +1460,6 @@ xav_a64_csp_rt_val_ret_p(Sym) ->
                 "rt_b_bytes_scan_atom",
                 "rt_b_bytes_sha256_from_midstate",
                 "rt_b_bytes_sha256_midstate",
-                "rt_b_bytes_sha256_slice",
                 "rt_b_bytes_sha384",
                 "rt_b_bytes_sha512",
                 "rt_b_bytes_skip_json_ws",

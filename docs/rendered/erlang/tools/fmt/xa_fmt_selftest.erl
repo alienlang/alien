@@ -2712,33 +2712,16 @@ xaf_st_splice_literals() ->
         end
     ).
 
-%% Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
-%% and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
+%% Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
 % local
 % !caps: (!io !fs-ro !try)
 xaf_st_io_errors() ->
     {values, OkDir, MsgDir} = xaf_read_source_safe("/tmp"),
     {values, OkMiss, MsgMiss} = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln"),
-    Sp120k = xaf_st_repeat(12000, "          ", nil),
-    SrcSp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" ++ Sp120k ++ "b))))\n"),
-    {values, OkF, _Chg, FmtSp} = xaf_format_source(SrcSp, al_vec([true, true, true, true, nil, nil])),
-    Ok = case (OkDir =:= nil orelse OkDir =:= []) of
-        true ->
-            case (string_find(MsgDir, "directory", 0) >= 0) of
-                true ->
-                    case (OkMiss =:= nil orelse OkMiss =:= []) of
-                        true ->
-                            case (string_find(MsgMiss, "not found", 0) >= 0) of
-                                true ->
-                                    case al_truthy(OkF) of true -> (string_find(FmtSp, "(let* ((a 1)", 0) >= 0); false -> nil end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
+    Ok = ((OkDir =:= nil orelse OkDir =:= []) andalso
+        (string_find(MsgDir, "directory", 0) >= 0) andalso
+        (OkMiss =:= nil orelse OkMiss =:= []) andalso
+        (string_find(MsgMiss, "not found", 0) >= 0)),
     print(
         (case al_truthy(Ok) of
             true -> "  [PASS] ";

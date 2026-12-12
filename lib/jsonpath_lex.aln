@@ -257,31 +257,21 @@
       (let ((c (byte s j)))
         (cond
           ((fx= c q) (POk (sub s st j) (fx+ j 1)))
-          ((fx= c 92)
-           (bind ((nxt i64) (cp i64) (err str)) (decode-escape s q j n)
-             (if (fx< nxt 0)
-               (PFail err (fx- -1 nxt))
-               (let (((o1 !strbuf) (strbuf-push-slice! (strbuf-new 64) s st j)))
-                 (str-buf-loop s q nxt nxt n (if (fx< cp 128) (strbuf-push-byte! o1 cp) (strbuf-push-str! o1 (utf8-encode cp))))))))
+          ((fx= c 92) (str-escape s q j n (strbuf-push-slice! (strbuf-new 64) s st j)))
           ((fx< c 32) (PFail "control character in string literal" j))
           ((fx< c 128) (str-loop s q st (fx+ j 1) n))
           (t
            (let ((k (scan/utf8-len s j n)))
              (if (fx= k 0) (PFail "invalid UTF-8 in string literal" j) (str-loop s q st (fx+ j k) n))))))))
 
-  ;; Continues a literal after an escape (self-tail-recursive for O(1) Wasm32 stack): out holds decoded text before st.
+  ;; Continues a literal after an escape: out holds the decoded text before st, and s[st, j) is plain.
   (def- str-buf-loop ((s str) (q i64) (st i64) (j i64) (n i64) (out !strbuf)) -> (Pr str)
     (if (fx>= j n)
       (PFail "unterminated string literal" j)
       (let ((c (byte s j)))
         (cond
           ((fx= c q) (POk (strbuf-to-str (strbuf-push-slice! out s st j)) (fx+ j 1)))
-          ((fx= c 92)
-           (bind ((nxt i64) (cp i64) (err str)) (decode-escape s q j n)
-             (if (fx< nxt 0)
-               (PFail err (fx- -1 nxt))
-               (let (((o1 !strbuf) (strbuf-push-slice! out s st j)))
-                 (str-buf-loop s q nxt nxt n (if (fx< cp 128) (strbuf-push-byte! o1 cp) (strbuf-push-str! o1 (utf8-encode cp))))))))
+          ((fx= c 92) (str-escape s q j n (strbuf-push-slice! out s st j)))
           ((fx< c 32) (PFail "control character in string literal" j))
           ((fx< c 128) (str-buf-loop s q st (fx+ j 1) n out))
           (t
@@ -301,28 +291,28 @@
         ((47 92) e)
         (else -1))))
 
-  ;; Decodes the escape sequence at j (a backslash) inside a string quoted by q, returning (values next-pos cp err)
-  ;; where next-pos < 0 encodes failure at (-1 - next-pos).
-  (def- decode-escape ((s str) (q i64) (j i64) (n i64)) -> (values i64 i64 str)
+  ;; Decodes the escape sequence at j (a backslash) inside a string quoted by q into out.
+  (def- str-escape ((s str) (q i64) (j i64) (n i64) (out !strbuf)) -> (Pr str)
     (if (fx>= (fx+ j 1) n)
-      (values (fx- -1 j) 0 "unterminated string literal")
+      (PFail "unterminated string literal" j)
       (let* ((e (byte s (fx+ j 1)))
              (k (fx+ j 2))
              (b (short-escape-byte e q)))
         (cond
-          ((fx>= b 0) (values k b ""))
+          ((fx>= b 0) (str-buf-loop s q k k n (strbuf-push-byte! out b)))
           ((fx= e 117)
            (let ((u (hex4 s k n)))
              (cond
-               ((fx< u 0) (values (fx- -1 j) 0 "invalid \\u escape"))
-               ((and (fx>= u 56320) (fx<= u 57343)) (values (fx- -1 j) 0 "unpaired low surrogate escape"))
+               ((fx< u 0) (PFail "invalid \\u escape" j))
+               ((and (fx>= u 56320) (fx<= u 57343)) (PFail "unpaired low surrogate escape" j))
                ((and (fx>= u 55296) (fx<= u 56319))
                 (let ((lo (if (and (byte-is? s (fx+ k 4) n 92) (byte-is? s (fx+ k 5) n 117)) (hex4 s (fx+ k 6) n) -1)))
                   (if (and (fx>= lo 56320) (fx<= lo 57343))
-                    (values (fx+ k 10) (fx+ 65536 (fx+ (fx* (fx- u 55296) 1024) (fx- lo 56320))) "")
-                    (values (fx- -1 j) 0 "unpaired high surrogate escape"))))
-               (t (values (fx+ k 4) u "")))))
-          (t (values (fx- -1 j) 0 "invalid escape in string literal"))))))
+                    (str-buf-loop s q (fx+ k 10) (fx+ k 10) n
+                                  (strbuf-push-str! out (utf8-encode (fx+ 65536 (fx+ (fx* (fx- u 55296) 1024) (fx- lo 56320))))))
+                    (PFail "unpaired high surrogate escape" j))))
+               (t (str-buf-loop s q (fx+ k 4) (fx+ k 4) n (strbuf-push-str! out (utf8-encode u)))))))
+          (t (PFail "invalid escape in string literal" j))))))
 
   ;; Comparison operator code and length at q (op codes as in ExCmp), or (values -1 0).
   (def- cmp-op-at ((s str) (q i64) (n i64)) -> (values i64 i64)

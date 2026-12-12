@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 57 effectful]
 // effects: sys-exec=28
 package alien
 
@@ -1003,31 +1003,9 @@ func xarReadValidHintKey(canonDir string, hkey string) any {
 	}
 }
 
-// Return `(cons canon-path lstat-tuple)` avoiding redundant ancestor `xar-realpath` walks when `p` is already clean & non-symlink.
-// local
-// !caps: (!fs-ro !try)
-func xarFastCanonReg(p string) any {
-	st0 := func() any { if alTruthy(xarAbsCleanP(p)) { return sysLstat(p) }; return nil }()
-	if alTruthy(xarRegStatP(st0)) {
-		return alCons(p, st0)
-	} else {
-		rp := xarRealpath(p)
-		if (rp == nil) {
-			return nil
-		} else {
-			st := sysLstat(rp)
-			if alTruthy(xarRegStatP(st)) {
-				return alCons(rp, st)
-			} else {
-				return nil
-			}
-		}
-	}
-}
-
 // Execute the single combined stat check + sentinel/sidecar/binary mmap verification for a speculative warm-hit candidate.
 // !caps: (!fs-ro !exec !try)
-func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any, rpComp string, stC1 any, rpCli string, stC2 any, candKey string, opts XarOpts, bodySha string, uidStr string) XarTagresult {
+func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any, rpComp string, stC1 any, rpCli string, stC2 any, candKey string, opts XarOpts, bodyBlob string, uidStr string) XarTagresult {
 	entry := xarPathJoin(canonDir, alCat("script-", candKey))
 	sidecar := alCat(entry, ".sha256")
 	stBin := sysLstat(entry)
@@ -1058,7 +1036,7 @@ func xarVerifyFastWarmEntry(canonDir string, stDir0 any, sent string, stSent any
 				return alCons(alSym("miss"), nil)
 			} else {
 				toolFp := alCat(rpComp, ":", alAt(rComp, 3), "\n", rpCli, ":", alAt(rCli, 3))
-				realKey := xarComputeCacheKeySha(opts, toolFp, bodySha)
+				realKey := xarComputeCacheKeyBlob(opts, toolFp, bodyBlob)
 				if (!(alEqual(realKey, candKey))) {
 					return alCons(alSym("miss"), nil)
 				} else {
@@ -1106,41 +1084,45 @@ func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, sr
 			if (!(alTruthy(xarDirStatP(stDir0)) && ((nth(2, stDir0) & 4095) == 448))) {
 				return alCons(alSym("miss"), nil)
 			} else {
-				canonDir := func() any { if alTruthy(xarAbsCleanP(clean)) { return clean }; return xarRealpath(clean) }()
+				canonDir := xarRealpath(clean)
 				if ((canonDir == nil) || (!(alTruthy(xarPosixDacMountP(mnts, canonDir))))) {
 					return alCons(alSym("miss"), nil)
 				} else {
 					sent := xarPathJoin(canonDir, ".alien-run-v2-owner")
 					stSent := sysLstat(sent)
-					c1 := func() any { if (alTruthy(xarRegStatP(stSent)) && ((nth(2, stSent) & 4095) == 384)) { return xarFastCanonReg(compiler) }; return nil }()
-					c2 := func() any { if (!(c1 == nil)) { return xarFastCanonReg(cli) }; return nil }()
-					if (c2 == nil) {
+					rpComp := xarRealpath(compiler)
+					rpCli := xarRealpath(cli)
+					if ((!(alTruthy(xarRegStatP(stSent)) && ((nth(2, stSent) & 4095) == 384))) ||
+						(rpComp == nil) ||
+						(rpCli == nil)) {
 						return alCons(alSym("miss"), nil)
 					} else {
-						rpComp := alHead(c1)
-						stC1 := alTail(c1)
-						rpCli := alHead(c2)
-						stC2 := alTail(c2)
-						bodySha := xarBuildKeyBodySha(src, mods)
-						hkey := xarComputeHintKeySha(opts, rpComp, stC1, rpCli, stC2, bodySha)
-						candKey := xarReadValidHintKey(canonDir, hkey)
-						if (candKey == nil) {
+						stC1 := sysLstat(rpComp)
+						stC2 := sysLstat(rpCli)
+						if ((!alTruthy(xarRegStatP(stC1))) || (!alTruthy(xarRegStatP(stC2)))) {
 							return alCons(alSym("miss"), nil)
 						} else {
-							return xarVerifyFastWarmEntry(
-								canonDir,
-								stDir0,
-								sent,
-								stSent,
-								rpComp,
-								stC1,
-								rpCli,
-								stC2,
-								candKey,
-								opts,
-								bodySha,
-								uidStr,
-							)
+							bodyBlob := xarBuildKeyBodyBlob(src, mods)
+							hkey := xarComputeHintKeyBlob(opts, rpComp, stC1, rpCli, stC2, bodyBlob)
+							candKey := xarReadValidHintKey(canonDir, hkey)
+							if (candKey == nil) {
+								return alCons(alSym("miss"), nil)
+							} else {
+								return xarVerifyFastWarmEntry(
+									canonDir,
+									stDir0,
+									sent,
+									stSent,
+									rpComp,
+									stC1,
+									rpCli,
+									stC2,
+									candKey,
+									opts,
+									bodyBlob,
+									uidStr,
+								)
+							}
 						}
 					}
 				}

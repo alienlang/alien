@@ -205,10 +205,9 @@ pub fn xa_mod_rw_struct_fields(fields: Val, tpset: Val, env: Val, acc: Val) -> V
     }
 }
 
-/// Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
-/// fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
-/// and an improper variant tail verbatim for the post-expansion `data` validator.
-pub fn xa_mod_rw_data_vars(vars: Val, curmod: Val, alltyps: Val, tpset: Val, env: Val, acc: Val) -> Val {
+/// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+/// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
+pub fn xa_mod_rw_data_vars(vars: Val, curmod: Val, tpset: Val, env: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
     } else if (!pairp(vars)) {
@@ -218,15 +217,14 @@ pub fn xa_mod_rw_data_vars(vars: Val, curmod: Val, alltyps: Val, tpset: Val, env
         if symbolp(v) {
             let vn = string_downcase(v.to_string());
             let nv = (if curmod.is_none() { v } else { string_to_symbol(concat(curmod, concat("/", vn))) });
-            xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(nv, acc))
+            xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(nv, acc))
         } else if pairp(v) {
             let vn = string_downcase(head(v).to_string());
             let nv = (if curmod.is_none() { head(v) } else { string_to_symbol(concat(curmod, concat("/", vn))) });
-            let fspecs = xa_mac_rewrite_fields_type_promote(tail(v), alltyps, tpset, None);
-            let rfs = xa_mod_rw_struct_fields(fspecs, tpset, env, None);
-            xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(cons(nv, rfs), acc))
+            let rfs = xa_mod_rw_struct_fields(tail(v), tpset, env, None);
+            xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(cons(nv, rfs), acc))
         } else {
-            xa_mod_rw_data_vars(tail(vars), curmod, alltyps, tpset, env, cons(v, acc))
+            xa_mod_rw_data_vars(tail(vars), curmod, tpset, env, cons(v, acc))
         }
     }
 }
@@ -943,8 +941,7 @@ pub fn xa_mod_rw_top_list_u(global_decls: Val, partial: Val, forms: Val, env: Va
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                 let alltypmap = xa_mod_all_types_env(env);
                 let alltyps = xa_mod_put_tdecls(xa_avl_keys_stk(vec![alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls));
-                let fields0 = xa_mac_struct_fields_in_with(f, alltyps, tpset);
-                let fields = xa_mac_rewrite_fields_type_promote(fields0, alltyps, tpset, None);
+                let fields = xa_mac_struct_fields_in_with(f, alltyps, tpset);
                 let qname = (if curmod.is_none() { nth(0, hinfo) } else { concat(curmod, concat("/", nth(0, hinfo))) });
                 let _fchk = xa_mac_validate_fields(fields, "Struct error", qname, None);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
@@ -953,10 +950,8 @@ pub fn xa_mod_rw_top_list_u(global_decls: Val, partial: Val, forms: Val, env: Va
             } else if (hn == "data") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
-                let alltypmap = xa_mod_all_types_env(env);
-                let alltyps = xa_mod_put_tdecls(xa_avl_keys_stk(vec![alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls));
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
-                let nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, alltyps, tpset, env, None);
+                let nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
                 xa_mod_rw_top_list_u(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             } else if (hn == "type") {
                 if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
@@ -1676,7 +1671,7 @@ pub fn xa_mod_ifm_types(ifm: Val, acc: Val) -> Val {
             xa_mod_ifm_types(tail(ifm), acc)
         } else {
             let nm = string_downcase(nth(1, m));
-            let arity = (if ((hn == sym("__xa_type_meta")) || (hn == sym("__xa_newtype_meta"))) { nth(2, m) } else { (if (pairp(tail(tail(tail(tail(m))))) && numberp(nth(4, m))) { nth(4, m) } else { 0 }) });
+            let arity = (if (hn == sym("__xa_type_meta")) { nth(2, m) } else { (if (pairp(tail(tail(tail(tail(m))))) && numberp(nth(4, m))) { nth(4, m) } else { 0 }) });
             xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
         }
     }
@@ -4065,9 +4060,8 @@ pub fn xa_ta_rw_struct_fields(fields: Val, submap: Val, sdmap: Val, tamap: Val, 
     }
 }
 
-/// Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
-/// declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
-pub fn xa_ta_rw_data_vars(vars: Val, declstbl: Val, tpset: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
+/// Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
+pub fn xa_ta_rw_data_vars(vars: Val, submap: Val, sdmap: Val, tamap: Val, tlim: Val, acc: Val) -> Val {
     if vars.is_none() {
         reverse(acc)
     } else if (!pairp(vars)) {
@@ -4075,10 +4069,9 @@ pub fn xa_ta_rw_data_vars(vars: Val, declstbl: Val, tpset: Val, submap: Val, sdm
     } else {
         let v = head(vars);
         if pairp(v) {
-            let fspecs = xa_mac_rewrite_fields_type_promote(tail(v), declstbl, tpset, None);
-            xa_ta_rw_data_vars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(cons(head(v), xa_ta_rw_struct_fields(fspecs, submap, sdmap, tamap, tlim, None)), acc))
+            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(cons(head(v), xa_ta_rw_struct_fields(tail(v), submap, sdmap, tamap, tlim, None)), acc))
         } else {
-            xa_ta_rw_data_vars(tail(vars), declstbl, tpset, submap, sdmap, tamap, tlim, cons(v, acc))
+            xa_ta_rw_data_vars(tail(vars), submap, sdmap, tamap, tlim, cons(v, acc))
         }
     }
 }
@@ -4125,17 +4118,14 @@ pub fn xa_ta_rw_top_loop(forms: Val, sdmap: Val, declstbl: Val, tamap: Val, tlim
                 let tps = nth(2, hinfo);
                 let tpset = xa_str_list_to_avl(tps, None);
                 let sub0 = xa_ta_tpset_submap(tps, None);
-                let fields0 = xa_mac_struct_fields_in_with(f, declstbl, tpset);
-                let fields = xa_mac_rewrite_fields_type_promote(fields0, declstbl, tpset, None);
+                let fields = xa_mac_struct_fields_in_with(f, declstbl, tpset);
                 let nfields = xa_ta_rw_struct_fields(fields, sub0, sdmap, tamap, tlim, None);
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nfields)), acc))
             } else if (hn == "data") {
                 let hdr = nth(1, f);
                 let hinfo = xa_parse_type_hdr(hdr, "Data error");
-                let tps = nth(2, hinfo);
-                let tpset = xa_str_list_to_avl(tps, None);
-                let sub0 = xa_ta_tpset_submap(tps, None);
-                let nvs = xa_ta_rw_data_vars(tail(tail(f)), declstbl, tpset, sub0, sdmap, tamap, tlim, None);
+                let sub0 = xa_ta_tpset_submap(nth(2, hinfo), None);
+                let nvs = xa_ta_rw_data_vars(tail(tail(f)), sub0, sdmap, tamap, tlim, None);
                 xa_ta_rw_top_loop(tail(forms), sdmap, declstbl, tamap, tlim, cons(cons(head(f), cons(hdr, nvs)), acc))
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let hdr = nth(1, f);

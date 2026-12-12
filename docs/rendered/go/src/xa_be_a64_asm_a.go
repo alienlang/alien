@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -120,16 +120,6 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
-	}
-}
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
 	}
 }
 func alStr(x any) string {
@@ -1974,7 +1964,7 @@ func xaBeA64PeepCopyPropFpd(ins any, copyM any, fpd any) any {
 			a := nth(1, ins)
 			b := nth(2, ins)
 			fpBase := alOr(xaBeA64PeepFpdSrcP(b, fpd), func() any { return (b == 17) })
-			na := func() any { if (alTruthy(fpBase) && (!(a == 17))) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
+			na := func() any { if alTruthy(fpBase) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
 			nb := xaBeA64PeepCpReg(b, copyM)
 			if ((na == a) && (nb == b)) {
 				return ins
@@ -2007,8 +1997,8 @@ func xaBeA64PeepCopyPropFpd(ins any, copyM any, fpd any) any {
 			b := nth(2, ins)
 			c := nth(3, ins)
 			fpBase := alOr(xaBeA64PeepFpdSrcP(c, fpd), func() any { return (c == 17) })
-			na := func() any { if (alTruthy(fpBase) && (!(a == 17))) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
-			nb := func() any { if (alTruthy(fpBase) && (!(b == 17))) { return b }; return xaBeA64PeepCpReg(b, copyM) }()
+			na := func() any { if alTruthy(fpBase) { return a }; return xaBeA64PeepCpReg(a, copyM) }()
+			nb := func() any { if alTruthy(fpBase) { return b }; return xaBeA64PeepCpReg(b, copyM) }()
 			nc := xaBeA64PeepCpReg(c, copyM)
 			if ((na == a) && (nb == b) && (nc == c)) {
 				return ins
@@ -3149,38 +3139,9 @@ func xaBeA64PeepEpiTermP(ins any) any {
 			(!(alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))))))
 }
 
-// True when `lbl` names an immutable non-quote `.data` constant safe for `(adr-ldr-x 0 lbl) (ret)` tail merging (excludes `xq_`).
-// local
-func xaBeA64PeepEpiConstLblP(lbl any) any {
-	return alAnd(
-		stringp(lbl),
-		func() any {
-			return alOr(
-				alEqual(lbl, "rt_val_t"),
-				func() any {
-					return alOr(
-						alEqual(lbl, "rt_val_empty_str"),
-						func() any {
-							return alAnd(
-								(alLen(lbl) >= 5),
-								func() any {
-									return func() any {
-										p5 := alSub(lbl, 0, 5)
-										return (alEqual(p5, "xsym_") || alEqual(p5, "xstr_") || alEqual(p5, "xbig_"))
-									}()
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
-}
-
 // Match a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
 // returns `(list n has-clr key)` where `key` is `(cons term core-seq)` (`n >= 2` framed core insns ending in
-// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or an `adr-ldr-x 0` return tail.
+// `ldp-post 29 30 31 2`, with optional preceding `(str-x 31 28 224)` tracked in `has-clr`), or the `rt_val_t` return tail.
 // local
 func xaBeA64PeepEpiMatch(term any, revPref any) any {
 	if (pairp(revPref) && alEqual(alHead(revPref), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
@@ -3198,16 +3159,12 @@ func xaBeA64PeepEpiMatch(term any, revPref any) any {
 		pairp(revPref) &&
 		alEqual(alHead(revPref), []any{alSym("str-x"), 31, 28, 224}) &&
 		pairp(alTail(revPref)) &&
-		alEq(alHead(alHead(alTail(revPref))), alSym("adr-ldr-x")) &&
-		alEqual(nth(1, alHead(alTail(revPref))), 0) &&
-		alTruthy(xaBeA64PeepEpiConstLblP(nth(2, alHead(alTail(revPref)))))) {
-		return []any{2, nil, []any{term, alHead(alTail(revPref)), []any{alSym("str-x"), 31, 28, 224}}}
-	} else if (alEq(alHead(term), alSym("ret")) &&
-		pairp(revPref) &&
-		alEq(alHead(alHead(revPref)), alSym("adr-ldr-x")) &&
-		alEqual(nth(1, alHead(revPref)), 0) &&
-		alTruthy(xaBeA64PeepEpiConstLblP(nth(2, alHead(revPref))))) {
-		return []any{1, nil, []any{term, alHead(revPref)}}
+		alEqual(alHead(alTail(revPref)), []any{alSym("adr-ldr-x"), 0, "rt_val_t"})) {
+		return []any{
+			2,
+			nil,
+			[]any{term, []any{alSym("adr-ldr-x"), 0, "rt_val_t"}, []any{alSym("str-x"), 31, 28, 224}},
+		}
 	} else {
 		return nil
 	}

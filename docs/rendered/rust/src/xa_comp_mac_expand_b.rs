@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1834,7 +1834,7 @@ fn xa_fev_tchk_uargs_p(atys: Val, ptys: Val) -> Val {
     }
 }
 
-/// Join two branch static types conservatively, preserving `"lam-p"` polymorphism taint as `"unk"` when mixed.
+/// Join two branch static types conservatively.
 // local
 fn xa_fev_ty_join(t1: Val, t2: Val) -> Val {
     if (t1 == "bot") {
@@ -1843,7 +1843,7 @@ fn xa_fev_ty_join(t1: Val, t2: Val) -> Val {
         t1
     } else if (t1 == t2) {
         t1
-    } else if ((t1 == "unk") || (t2 == "unk") || (t1 == "lam-p") || (t2 == "lam-p")) {
+    } else if ((t1 == "unk") || (t2 == "unk")) {
         "unk"
     } else if (((t1 == "pair") || (t1 == "list") || (pairp(t1) && al_eq(head(t1), sym("list-of")))) &&
         ((t2 == "pair") || (t2 == "list") || (pairp(t2) && al_eq(head(t2), sym("list-of"))))) {
@@ -1890,44 +1890,6 @@ fn xa_fev_tchk_all_p(atys: Val, exp: Val) -> Val {
         true
     } else if al_truthy(&(xa_fev_ty_compat_p(head(atys), exp))) {
         xa_fev_tchk_all_p(tail(atys), exp)
-    } else {
-        None
-    }
-}
-
-/// Static result type for list/pair accessors (`car`/`cdr`/`caar`/`cadr`/`cdar`/`cddr`) preserving `(list T)` element types
-/// and tainting unannotated lambda parameters (`"lam-p"`) as `"unk"` so polymorphic dead-branch mismatches fall back.
-// local
-fn xa_fev_bi_list_acc(hn: Val, ty: Val) -> Val {
-    if (ty == "lam-p") {
-        "unk"
-    } else if (ty == "unk") {
-        "unk"
-    } else if (pairp(ty) && al_eq(head(ty), sym("list-of"))) {
-        let el = tail(ty);
-        if ((hn == "car") || (hn == "cadr")) {
-            el
-        } else if ((hn == "cdr") || (hn == "cddr")) {
-            ty
-        } else if (hn == "caar") {
-            if (pairp(el) && al_eq(head(el), sym("list-of"))) {
-                tail(el)
-            } else if ((el == "any") || (el == "list") || (el == "pair") || (el == "bot")) {
-                "any"
-            } else {
-                None
-            }
-        } else {
-            if (pairp(el) && al_eq(head(el), sym("list-of"))) {
-                el
-            } else if ((el == "any") || (el == "list") || (el == "pair") || (el == "bot")) {
-                "any"
-            } else {
-                None
-            }
-        }
-    } else if ((ty == "any") || (ty == "list") || (ty == "pair") || (ty == "nil") || (ty == "bot")) {
-        "any"
     } else {
         None
     }
@@ -1983,12 +1945,9 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
     } else if (hn == "at") {
         if ((!al_truthy(&(xa_fev_fn_ty_p(head(atys))))) &&
             al_truthy(&(xa_fev_ty_compat_p(nth(1, atys), "i64")))) {
-            let a0 = head(atys);
-            if (a0 == "str") {
+            if (head(atys) == "str") {
                 "i64"
-            } else if (pairp(a0) && al_eq(head(a0), sym("list-of"))) {
-                tail(a0)
-            } else if ((a0 == "unk") || (a0 == "lam-p")) {
+            } else if (head(atys) == "unk") {
                 "unk"
             } else {
                 "any"
@@ -2053,19 +2012,10 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
         "bool"
     } else if (hn == "nth") {
         if al_truthy(&(xa_fev_ty_compat_p(head(atys), "i64"))) {
-            let a1 = nth(1, atys);
-            if (pairp(a1) && al_eq(head(a1), sym("list-of"))) {
-                tail(a1)
-            } else if ((a1 == "unk") || (a1 == "lam-p")) {
-                "unk"
-            } else {
-                "any"
-            }
+            "any"
         } else {
             None
         }
-    } else if al_truthy(&(xa_str_in(hn, "car", "cdr", "caar", "cadr", "cdar", "cddr"))) {
-        xa_fev_bi_list_acc(hn, head(atys))
     } else if (hn == "__xam_mg") {
         if al_truthy(&(xa_fev_tchk_args_p(atys, vec!["i64", "str"]))) {
             "sym"
@@ -2084,14 +2034,7 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
         } else {
             None
         }
-    } else if (hn == "reverse") {
-        let a0 = head(atys);
-        if (pairp(a0) && al_eq(head(a0), sym("list-of"))) {
-            a0
-        } else {
-            "list"
-        }
-    } else if (hn == "list") {
+    } else if al_truthy(&(xa_str_in(hn, "list", "reverse"))) {
         "list"
     } else if (hn == "cons") {
         "pair"
@@ -2189,8 +2132,7 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
                     xa_fev_tchk_list(args, tenv, fn_map, cons(vec![13, "any", req], kstk))
                 }
             } else if (pairp(tv) && al_eq(head(tv), sym("fn")) && (head(tail(tv)) == xa_fev_plen(args, 0))) {
-                let rt0 = tail(tail(tv));
-                let rt = (if (rt0 == "lam-p") { "unk" } else { rt0 });
+                let rt = tail(tail(tv));
                 if args.is_none() {
                     xa_fev_tchk_co(rt, fn_map, req, kstk)
                 } else {

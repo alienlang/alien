@@ -5226,15 +5226,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_eq(xa_air_v_op_tag(al_head(al_tail(args))), al_sym("var")) &&
     al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i"))) {
     const auto v = xa_air_v_op_arg1(al_head(al_tail(args)));
-    const auto rv = xa_air_opt_dp_ref_get(v, ptr_m);
     const auto off = xa_air_v_op_arg1(al_nth(int64_t{2}, args));
     if (!(al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val")))) {
       return nullptr;
     } else if (al_equal(off, int64_t{-5})) {
-      return al_cons(al_put(ptr_m, al_cat("hdr:", d0), rv), srng);
+      return al_cons(al_put(ptr_m, al_cat("hdr:", d0), v), srng);
     } else if (al_equal(off, int64_t{3}) &&
-      (((al_len(ptr_m) > int64_t{0}) &&
-          (al_has(ptr_m, al_cat("s104:", v)) || al_has(ptr_m, al_cat("s104:", rv)))) ||
+      (((al_len(ptr_m) > int64_t{0}) && al_has(ptr_m, al_cat("s104:", v))) ||
         al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
       return al_cons(ptr_m, al_put(srng, d0, al_cons(int64_t{0}, int64_t{1152921504606846975LL})));
     } else if (al_equal(off, int64_t{6}) && al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))) {
@@ -5282,7 +5280,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
+/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
 [[nodiscard]] AlVal xa_air_opt_dp_sub104_edge(auto cinfo, auto ptr_m) {
   if ((al_len(ptr_m) == int64_t{0}) || (!al_is_pair(cinfo))) {
     return ptr_m;
@@ -5294,11 +5292,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto sn = [&]() -> AlVal {
       if (al_eq(ta, al_sym("var")) &&
         al_eq(tb, al_sym("imm-i")) &&
-        al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b)))) {
+        al_equal(xa_air_v_op_arg1(b), int64_t{104})) {
         return xa_air_v_op_arg1(a);
       } else if (al_eq(tb, al_sym("var")) &&
         al_eq(ta, al_sym("imm-i")) &&
-        al_truthy(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a)))) {
+        al_equal(xa_air_v_op_arg1(a), int64_t{104})) {
         return xa_air_v_op_arg1(b);
       } else {
         return nullptr;
@@ -5411,6 +5409,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+// local
 [[nodiscard]] AlVal xa_be_x64_r11_ext_clobber_p(auto tgt, auto defs) {
   return (al_is_str(tgt) &&
     (!(al_has(defs, tgt))) &&
@@ -6099,7 +6098,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 // local
-[[nodiscard]] AlVal xa_be_x64_tc_ovf_rewrite(auto xs, auto slot_m, auto lbl_m, auto defs, auto acc) {
+[[nodiscard]] AlVal xa_be_x64_tc_ovf_rewrite(auto xs, auto slot_m, auto defs, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
   } else {
@@ -6117,25 +6116,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           (al_nth(int64_t{3}, n1) == int64_t{11}) &&
           al_has(slot_m, al_nth(int64_t{2}, n1)));
       }()) &&
-      (al_truthy(xa_be_x64_r11_dead_at_p(al_tail(r1), defs)) ||
-        al_truthy(xa_be_x64_r11_dead_cfg_p(al_tail(r1), lbl_m, defs)))) {
-      return xa_be_x64_tc_ovf_rewrite(al_tail(r1), slot_m, lbl_m, defs, acc);
+      al_truthy(xa_be_x64_r11_dead_at_p(al_tail(r1), defs))) {
+      return xa_be_x64_tc_ovf_rewrite(al_tail(r1), slot_m, defs, acc);
     } else if ((op == int64_t{3}) &&
       (al_nth(int64_t{1}, ins) == int64_t{5}) &&
       al_has(slot_m, al_nth(int64_t{2}, ins))) {
-      return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, acc);
+      return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc);
     } else if ((op == int64_t{2}) &&
       (al_nth(int64_t{2}, ins) == int64_t{5}) &&
       al_has(slot_m, al_nth(int64_t{3}, ins))) {
       return xa_be_x64_tc_ovf_rewrite(
         r1,
         slot_m,
-        lbl_m,
         defs,
         al_cons(al_list(int64_t{70}, al_nth(int64_t{1}, ins), al_get(slot_m, al_nth(int64_t{3}, ins))), acc)
       );
     } else {
-      return xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, al_cons(ins, acc));
+      return xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, al_cons(ins, acc));
     }
   }
 }
@@ -6165,7 +6162,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         if (al_len(slot_m) == int64_t{0}) {
           return ir;
         } else {
-          return xa_be_x64_tc_ovf_rewrite(ir, slot_m, xa_be_x64_tc_ovf_lbl_tails(ir), defs, nullptr);
+          return xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, nullptr);
         }
       }
     }

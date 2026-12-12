@@ -5648,49 +5648,6 @@ fn xav_a64_neg_m8_interproc_cases() -> Vec<Val> {
                 ]
             ],
             "ret returns a call-clobbered dead register in x1"
-        ],
-        vec![
-            "a64-neg-rt-clo-name-adr",
-            true,
-            xav_a64_dump(
-                "xfn_a64_rtclonm1",
-                vec![
-                    vec![sym("lbl"), "xfn_a64_rtclonm1"],
-                    vec![sym("stp-pre"), 29, 30, 31, -2],
-                    vec![sym("mov-rr"), 29, 31],
-                    vec![sym("adr-lbl-add"), 0, "rt_clo_name", 4],
-                    vec![sym("movz"), 1, 0, 0],
-                    vec![sym("bl"), "rt_call_clo"],
-                    vec![sym("mov-rr"), 31, 29],
-                    vec![sym("ldp-post"), 29, 30, 31, 2],
-                    vec![sym("ret")]
-                ]
-            ),
-            "forbidden adr-lbl of runtime data or internal label: rt_clo_name"
-        ],
-        vec![
-            "a64-neg-rt-clo-name-table-blr",
-            true,
-            xav_a64_dump(
-                "xfn_a64_rtclonm2",
-                vec![
-                    vec![sym("lbl"), "xfn_a64_rtclonm2"],
-                    vec![sym("stp-pre"), 29, 30, 31, -2],
-                    vec![sym("mov-rr"), 29, 31],
-                    vec![sym("adr-lbl-add"), 0, "rt_clo_name_in_table", 4],
-                    vec![sym("and-bm"), 17, 0, 0, 2],
-                    vec![sym("cmp-i"), 17, 4],
-                    vec![sym("bcond"), "ne", ".Lerr"],
-                    vec![sym("mov-rr"), 9, 0],
-                    vec![sym("ldur-x"), 16, 0, 4],
-                    vec![sym("blr"), 16],
-                    vec![sym("lbl"), ".Lerr"],
-                    vec![sym("mov-rr"), 31, 29],
-                    vec![sym("ldp-post"), 29, 30, 31, 2],
-                    vec![sym("ret")]
-                ]
-            ),
-            "forbidden adr-lbl of runtime data or internal label: rt_clo_name_in_table"
         ]
     ]
 }

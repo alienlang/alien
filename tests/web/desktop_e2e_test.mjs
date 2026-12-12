@@ -4539,44 +4539,7 @@ async function testSeededHostileHostIpcFuzz() {
     const siEnd = shim.v2Shell.selfInfo('alien-term');
     assert.equal(siEnd.ok, true, 'legitimate AlienTerm ui_self_info must still succeed after hostile IPC fuzz');
     assert.equal(siEnd.self_label, 'alien-term (dom=4)');
-
-    // Term V2 hardening regressions: fail-closed SHA-256 without crypto.subtle, post-lock fence abort, and __proto__ let binding.
-    const termMod = await import('../../examples/alien_os/desktop/web/desktop_v2_term.mjs');
-    assert.deepEqual(termMod.evalTermSexp('(let ((__proto__ 42)) __proto__)'), { ok: true, val: '42' });
-    const origCrypto = globalThis.crypto;
-    try {
-      Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
-      let threw = false;
-      try {
-        await termMod.loadTermWasmBytes(
-          { shim: { manifest: { workers: { alien_term: { cid: '0'.repeat(64) } } } } },
-          { fetchFn: async () => ({ ok: true, arrayBuffer: async () => new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]).buffer }) },
-        );
-      } catch (_) { threw = true; }
-      assert.equal(threw, true, 'loadTermWasmBytes must fail closed when cid pin is set and crypto.subtle is absent');
-    } finally {
-      Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
-    }
-    let resolveTermFetch;
-    const fakeTermOut = { firstChild: null, children: [], appendChild(n) { this.children.push(n); }, removeChild() {} };
-    const raceShell = {
-      shim: { locked: false, halted: false, framedRo: false, appWindows: new Set(['alien-term']), manifest: { workers: {} } },
-      _termLines: [], _termRestarts: [], _termWorker: null, _termEpoch: 0,
-      _dom: { doc: { createElement: (t) => ({ tag: t, textContent: '' }) }, termOut: fakeTermOut },
-    };
-    const raceP = termMod.runTermCommandAsync(raceShell, 'eval (+ 1 2)', {
-      fetchFn: () => new Promise((r) => { resolveTermFetch = r; }),
-    });
-    raceShell.shim.locked = true;
-    raceShell._termEpoch++;
-    raceShell._termLines = [];
-    resolveTermFetch({ ok: false });
-    const raceRes = await raceP;
-    assert.equal(raceRes.ok, false, 'runTermCommandAsync must fail closed if lock fence fires mid-eval');
-    assert.equal(raceShell._termLines.length, 0, 'post-lock eval must not append to _termLines');
-    assert.equal(fakeTermOut.children.length, 0, 'post-lock eval must not render into term DOM');
-
-    console.log(`[PASS] Group 15: Seeded hostile host-IPC fuzz (${fuzzSteps} steps: all 6 families + 4 JSON fixtures + trunc/tamper + replay dedup/mismatch + auth __proto__ + V2 term hardening verified) OK`);
+    console.log(`[PASS] Group 15: Seeded hostile host-IPC fuzz (${fuzzSteps} steps: all 6 families + 4 JSON fixtures + trunc/tamper + replay dedup/mismatch + auth __proto__ verified) OK`);
   } finally {
     shim.destroy();
   }

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 98 fns, 8 structs | 0 effectful]
+% [Alien pure view (erlang) | 97 fns, 8 structs | 0 effectful]
 -module(acr_quic_sansio_core).
--export([qso_suite_gcm128/0, qso_aead_limit_gcm/0, qso_space_initial/0, qso_space_handshake/0, qso_space_1rtt/0, qso_epoch_keys_open/1, qso_epoch_keys_live_p/1, qso_epoch_seal_1rtt/4, qso_epoch_open_1rtt/4, qso_epoch_seal_1rtt_into/6, qso_epoch_open_1rtt_into/6, qso_epoch_open_1rtt_into_bang/6, qso_epoch_hp_mask/3, qso_epoch_hp_mask_bang/3, qso_epoch_keys_wipe_bang/1, qso_init_ctx/5, qso_rekey_initial_bang/2, qso_discard_hs_keys_bang/1, qso_ku_retire_prev_bang/1, qso_scrub_keys_bang/1, qso_slots_live_p/1, qso_compute_retry_tag/2, qso_verify_retry_tag/2, qso_seal_initial/4, qso_open_initial/4, qso_seal_hs/4, qso_open_hs/4, qso_seal_1rtt/4, qso_open_1rtt_cur/4, qso_open_1rtt_prev/4, qso_open_1rtt_cand/4, qso_ku_commit_rx_and_respond_tx_bang/2, qso_ku_commit_port_epoch_bang/8, qso_ku_advance_tx_port_bang/1, qso_ku_advance_tx_bang/1, qso_hp_mask/3, qso_tls_step/5, qso_build_server_flight/7, qso_srv_seal_1rtt/4, qso_srv_open_1rtt/4, qso_srv_ku_advance_bang/3]).
+-export([qso_suite_gcm128/0, qso_aead_limit_gcm/0, qso_space_initial/0, qso_space_handshake/0, qso_space_1rtt/0, qso_epoch_keys_open/1, qso_epoch_keys_live_p/1, qso_epoch_seal_1rtt/4, qso_epoch_open_1rtt/4, qso_epoch_seal_1rtt_into/6, qso_epoch_open_1rtt_into/6, qso_epoch_open_1rtt_into_bang/6, qso_epoch_hp_mask/3, qso_epoch_keys_wipe_bang/1, qso_init_ctx/5, qso_rekey_initial_bang/2, qso_discard_hs_keys_bang/1, qso_ku_retire_prev_bang/1, qso_scrub_keys_bang/1, qso_slots_live_p/1, qso_compute_retry_tag/2, qso_verify_retry_tag/2, qso_seal_initial/4, qso_open_initial/4, qso_seal_hs/4, qso_open_hs/4, qso_seal_1rtt/4, qso_open_1rtt_cur/4, qso_open_1rtt_prev/4, qso_open_1rtt_cand/4, qso_ku_commit_rx_and_respond_tx_bang/2, qso_ku_commit_port_epoch_bang/8, qso_ku_advance_tx_port_bang/1, qso_ku_advance_tx_bang/1, qso_hp_mask/3, qso_tls_step/5, qso_build_server_flight/7, qso_srv_seal_1rtt/4, qso_srv_open_1rtt/4, qso_srv_ku_advance_bang/3]).
 
 %% Per-connection TLS policy passed into qso-tls-step.
 -record(qsopolicy, {sni, pins, kex_policy}).
@@ -712,19 +712,6 @@ qso_epoch_hp_mask(K, TxP, Sample16) ->
         (not (al_len(Sample16) =:= 16))) of
         true -> result:err("ERR_STATE");
         false -> result:ok(al_sub(secret_slot_aes128_ecb(Hps, Sample16), 0, 5))
-    end.
-
-%% Fast non-Result 5-byte 1-RTT AES-128-ECB header protection mask (fails closed via error on wiped/invalid key).
-%% secret-slot-aes128-ecb validates handle generation and sample length atomically.
-% -spec qso_epoch_hp_mask_bang(qso1rttkeys(), boolean(), string()) -> string().
-qso_epoch_hp_mask_bang(K, TxP, Sample16) ->
-    Hps = case al_truthy(TxP) of
-        true -> qso1rttkeys_tx_hp_sl(K);
-        false -> qso1rttkeys_rx_hp_sl(K)
-    end,
-    case (al_truthy(qso1rttkeys_wiped(K)) orelse (Hps =< 0)) of
-        true -> error("qso: wiped or invalid 1-RTT HP key");
-        false -> al_sub(secret_slot_aes128_ecb(Hps, Sample16), 0, 5)
     end.
 
 %% Deterministically wipe all four SecretSlots in Qso1RttKeys k.

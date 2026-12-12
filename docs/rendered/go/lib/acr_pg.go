@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 7 structs | 15 effectful]
+// [Alien pure view (go) | 92 fns, 7 structs | 14 effectful]
 // effects: spawn=1
 package acr_pg
 
@@ -163,7 +163,6 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alRecv() any { return nil }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
@@ -172,8 +171,6 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // export: pg-protocol-v3, pg-max-msg-len, pg-max-cols, pg-max-rows, pg-max-result-bytes, pg-max-startup-msgs, pg-max-query-msgs, pg-max-startup-len, pg-max-err-fields, pg-max-timeout-ms, pgcoldesc, make-pgcoldesc, pgcoldesc-p, pgcoldesc-name, pgcoldesc-table-oid, pgcoldesc-attr-num, pgcoldesc-type-oid, pgcoldesc-type-size, pgcoldesc-type-mod, pgcoldesc-fmt-code, pgmsg, pgauthok, pgauthcleartext, pgauthmd5, pgauthunsupported, pgparamstatus, pgbackendkey, pgreadyforquery, pgrowdesc, pgdatarow, pgcmdcomplete, pgemptyquery, pgerrorresp, pgnoticeresp, pgunknown, pgqueryresult, make-pgqueryresult, pgqueryresult-p, pgqueryresult-cols, pgqueryresult-rows, pgqueryresult-command-tag, pgconn, make-pgconn, pgconn-p, pgconn-actor, pgconn-backend-pid, pgconn-backend-secret, pgconn-params, pgconn-timeout-ms, pgconnmsg, pgreqquery, pgreqclose, pgconnreply, pgqueryreply, pgclosereply, pg-md5-hex, pg-md5-password, pg-error-message, pg-encode-startup, pg-encode-password, pg-encode-query, pg-encode-terminate, pg-encode-copy-fail, pg-encode-auth-ok, pg-encode-auth-cleartext, pg-encode-auth-md5, pg-encode-param-status, pg-encode-backend-key, pg-encode-ready, pg-encode-row-desc, pg-encode-data-row, pg-encode-cmd-complete, pg-encode-error, pg-decode-msg-at, pg-decode-msg, pg-connect, pg-query, pg-close
 
 // import acr_net as net
-
-// import acr_ref as ref
 
 // import result
 
@@ -1173,41 +1170,33 @@ func decodePgCounted(blen any, buf any, bstart any, bend any, label any, decFn a
 	}
 }
 
-// Emit a synchronous connection-actor RPC: fast-fail if dead, drain stale replies, send req, await matching ref.
+// Emit a synchronous connection-actor RPC: drain stale replies, send req, await reply matching ref.
 // macro
-func pgConnRpc(conn any, reqCtor any, reqArgs any, replyCtor any, deadVal any, timeoutVal any) any {
+func pgConnRpc(conn any, reqCtor any, reqArgs any, replyCtor any, timeoutVal any) any {
 	return []any{
-		alSym("let"),
-		[]any{[]any{alSym("actor"), []any{alSym("pgconn-actor"), conn}}},
+		alSym("progn"),
+		[]any{alSym("drain-pg-replies")},
 		[]any{
-			alSym("if"),
-			[]any{alSym("not"), []any{alSym("__acr_rt_pid_alive"), alSym("actor")}},
-			deadVal,
+			alSym("let"),
 			[]any{
-				alSym("progn"),
-				[]any{alSym("drain-pg-replies")},
+				[]any{alSym("actor"), []any{alSym("pgconn-actor"), conn}},
+				[]any{alSym("ref"), []any{alSym("fresh-ref")}},
+				[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
+			},
+			[]any{
+				alSym("send"),
+				alSym("actor"),
+				alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
+			},
+			[]any{
+				alSym("recv-match"),
 				[]any{
-					alSym("let"),
-					[]any{
-						[]any{alSym("ref"), []any{alSym("fresh-ref")}},
-						[]any{alSym("wait"), []any{alSym("reply-wait-ms"), conn}},
-					},
-					[]any{
-						alSym("send"),
-						alSym("actor"),
-						alCons(reqCtor, alCons([]any{alSym("self")}, alCons(alSym("ref"), reqArgs))),
-					},
-					[]any{
-						alSym("recv-match"),
-						[]any{
-							[]any{replyCtor, alSym("r"), alSym("val")},
-							alSym(":when"),
-							[]any{alSym("fx="), alSym("r"), alSym("ref")},
-							alSym("val"),
-						},
-						[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
-					},
+					[]any{replyCtor, alSym("r"), alSym("val")},
+					alSym(":when"),
+					[]any{alSym("fx="), alSym("r"), alSym("ref")},
+					alSym("val"),
 				},
+				[]any{[]any{alSym(":after"), alSym("wait")}, timeoutVal},
 			},
 		},
 	}
@@ -1466,28 +1455,12 @@ func pgErrorMessage(fields []struct{ Head int64; Tail string }) string {
 	return alCat(func() any { if (sev == nil) { return "ERROR" }; return sev }(), func() any { if (sqlstate == nil) { return "" }; return alCat(" [", sqlstate, "]") }(), ": ", func() any { if (msg == nil) { return "unknown Postgres error" }; return msg }())
 }
 
-// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// Fresh per-request correlation ref from the monotonic clock. Callers also drain stale replies
+// before each request, so a late reply to a timed-out request can never match a later one.
 // local
-// !caps: !actors
-func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
-	_s := self()
-	if alEq(p, _s) {
-		return true
-	} else {
-		return pidp(p)
-	}
-}
-
-// Process-wide unique correlation ref via acr-make-ref (falling back to monotonic clock on stock runtime).
-// local
-// !caps: (!io !actors)
+// !caps: !io
 func freshRef() int64 {
-	r := ref.acrMakeRef()
-	if (r == nil) {
-		return sysTimeNs()
-	} else {
-		return r
-	}
+	return sysTimeNs()
 }
 
 // Return t iff err starts with "incomplete:" (indicating more socket bytes are needed).
@@ -1944,34 +1917,34 @@ func pgConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 	if __xar_v, ok := __xar_msg.(PgReqQuery); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref_2 := __xar_v.Ref
-		_ = ref_2
+		ref := __xar_v.Ref
+		_ = ref
 		sql := __xar_v.Sql
 		_ = sql
 		if alTruthy(closed) {
-			send(reply, PgQueryReply{Ref: ref_2, Res: err("io: Postgres connection closed")})
+			send(reply, PgQueryReply{Ref: ref, Res: err("io: Postgres connection closed")})
 			return pgConnLoop(fd, buf, timeoutMs, true)
 		} else {
 			_ = pgEncodeQuery(sql)
 			if false {
-				send(reply, PgQueryReply{Ref: ref_2, Res: err(e)})
+				send(reply, PgQueryReply{Ref: ref, Res: err(e)})
 				return pgConnLoop(fd, buf, timeoutMs, nil)
 			}
 			if false {
 				deadline := deadlineAfter(timeoutMs)
 				if (!(alTruthy(tcpWriteAll(fd, wbytes, deadline)))) {
 					net.acrTcpClose(fd)
-					send(reply, PgQueryReply{Ref: ref_2, Res: err("io: failed writing Query message")})
+					send(reply, PgQueryReply{Ref: ref, Res: err("io: failed writing Query message")})
 					return pgConnLoop(fd, "", timeoutMs, true)
 				} else {
 					_ = pgQueryLoop(fd, alCons(buf, 0), deadline, nil, nil, 0, nil, 0, 0, "", nil, 0, nil)
 					if false {
-						send(reply, PgQueryReply{Ref: ref_2, Res: alHead(p)})
+						send(reply, PgQueryReply{Ref: ref, Res: alHead(p)})
 						return pgConnLoop(fd, curRest(alTail(p)), timeoutMs, nil)
 					}
 					if false {
 						net.acrTcpClose(fd)
-						send(reply, PgQueryReply{Ref: ref_2, Res: err(e)})
+						send(reply, PgQueryReply{Ref: ref, Res: err(e)})
 						return pgConnLoop(fd, "", timeoutMs, true)
 					}
 					panic("non-exhaustive")
@@ -1983,13 +1956,13 @@ func pgConnLoop(fd int64, buf string, timeoutMs int64, closed bool) AlSym {
 	if __xar_v, ok := __xar_msg.(PgReqClose); ok {
 		reply := __xar_v.Reply
 		_ = reply
-		ref_2 := __xar_v.Ref
-		_ = ref_2
+		ref := __xar_v.Ref
+		_ = ref
 		if (!alTruthy(closed)) {
 			tcpWriteAll(fd, pgEncodeTerminate(), deadlineAfter(timeoutMs))
 			net.acrTcpClose(fd)
 		}
-		send(reply, PgCloseReply{Ref: ref_2, Ok: true})
+		send(reply, PgCloseReply{Ref: ref, Ok: true})
 		return alSym("closed")
 	}
 	panic("non-exhaustive")
@@ -2102,73 +2075,13 @@ func pgQuery(conn PgConn, sql string) Result[PgQueryResult, string] {
 	} else if (alLen(sql) > 16777211) {
 		return err("limit: Postgres message body exceeds 16 MiB")
 	} else {
-		return pgConnRpc(
-			conn,
-			pgreqquery,
-			sql(),
-			pgqueryreply,
-			err("io: Postgres connection closed"),
-			err("io: pg-query actor reply timeout"),
-		)
+		return pgConnRpc(conn, pgreqquery, sql(), pgqueryreply, err("io: pg-query actor reply timeout"))
 	}
 }
 
-// Send PostgreSQL Terminate ('X'), close the TCP socket, stop the connection actor, and consume
-// its DOWN so subsequent operations observe the closed actor immediately with zero stale mail.
+// Send PostgreSQL Terminate ('X'), close the TCP socket, and stop the connection actor.
 // !caps: (!io !actors)
 func pgClose(conn PgConn) bool {
-	actor := pgconnActor(conn)
-	if (!alTruthy(__acr_rt_pid_alive(actor))) {
-		return nil
-	} else {
-		drainPgReplies()
-		ref_2 := freshRef()
-		wait := replyWaitMs(conn)
-		monitor(actor)
-		send(actor, PgReqClose{Reply: self(), Ref: ref_2})
-		__xar_msg := alRecvTimeout(wait) // recv-match
-		if __xar_msg == nil {
-			return nil
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if __xar_v, ok := __xar_m.(PgCloseReply); ok {
-				r := __xar_v.Ref
-				_ = r
-				ok := __xar_v.Ok
-				_ = ok
-				if (r == ref_2) {
-					{
-						__xar_msg_2 := alRecvTimeout(2000) // recv-match
-						if __xar_msg_2 == nil {
-							_ = nil
-						} else {
-							__xar_m_2 := alAt(__xar_msg_2, 1)
-							if ((alIsPair(__xar_m_2) &&
-									(alHead(__xar_m_2) == alSym("down")) &&
-									(alIsPair(alTail(__xar_m_2)) &&
-										(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
-								func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, actor) }()) {
-								p := alHead(alTail(__xar_m_2))
-								_ = p
-								_ = true
-							}
-						}
-					}
-					return ok
-				}
-			}
-			if (alIsPair(__xar_m) &&
-				(alHead(__xar_m) == alSym("down")) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				p := alHead(alTail(__xar_m))
-				_ = p
-				if alEqual(p, actor) {
-					return nil
-				}
-			}
-			panic("non-exhaustive")
-		}
-	}
+	return pgConnRpc(conn, pgreqclose, nil, pgclosereply, nil)
 }
 

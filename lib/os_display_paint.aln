@@ -158,10 +158,10 @@
     (if (fx< nbytes 4)
       buf
       (let ((le (fxor (fxand rgb24 16777215) 4278190080)))
-        (if (fx<= nbytes 640)
+        (if (fx<= nbytes 256)
           (clear-u32-span! buf base (fx+ base nbytes) le)
-          (let (((b1 !u8-vec) (clear-u32-span! buf base (fx+ base 256) le)))
-            (fill-double! b1 base 256 nbytes))))))
+          (let (((b1 !u8-vec) (clear-u32-span! buf base (fx+ base 64) le)))
+            (fill-double! b1 base 64 nbytes))))))
 
   ;; Fill a contiguous span of `nbytes` bytes (multiple of 4) at `base` with opaque RGBA `rgba` in place (zero alloc).
   (def- fill-span! ((buf !u8-vec) (base i64) (nbytes i64) (rgba i64)) -> !u8-vec
@@ -795,16 +795,19 @@
   ;; Write one unclipped delta-skipping 5-col glyph row at byte offset `off` from pre-looked-up 40-bit `packed`
   ;; using 5 unconditional `u8-vec-set-u32` stores with cmov color select when any pixel changed.
   (def- write-glyph-ow-1! ((row !u8-vec) (off i64) (packed i64) (sc i64)) -> !u8-vec
-    (let ((p0 (fxshr packed (fxshr sc 48))))
-      (if (fx= (fxand (fxxor p0 (fxshr p0 5)) 31) 0)
+    (let* ((sh (fxshr sc 48))
+           (p0 (fxshr packed sh))
+           (b5 (fxand p0 31))
+           (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
+      (if (fx= diff 0)
         row
         (let* ((le-bg (fxor (fxand sc 16777215) 4278190080))
                (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
-               ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand p0 16) 0) le-bg le-fg)))
-               ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand p0 8) 0) le-bg le-fg)))
-               ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand p0 4) 0) le-bg le-fg)))
-               ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand p0 2) 0) le-bg le-fg))))
-          (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand p0 1) 0) le-bg le-fg))))))
+               ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+               ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+               ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+               ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg))))
+          (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))))
 
   ;; Delta-skipping `u8-vec-set-u32` overwriter for n-full unclipped chars: fits in 6 register args (zero TLS spills
   ;; on x86-64), keeps `base` loop-invariant so Loop BCE hoists all 5 `row` bounds checks out of the loop.
@@ -814,38 +817,46 @@
       (let ((ch (byte s i)))
         (if (fx= ch 32)
           (draw-row-ow-full! row base s (fx+ i 1) n-full sc)
-          (let ((p0 (fxshr (vec-ref (glyph-bits-tbl) ch) (fxshr sc 48))))
-            (if (fx= (fxand (fxxor p0 (fxshr p0 5)) 31) 0)
+          (let* ((sh (fxshr sc 48))
+                 (packed (vec-ref (glyph-bits-tbl) ch))
+                 (p0 (fxshr packed sh))
+                 (b5 (fxand p0 31))
+                 (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
+            (if (fx= diff 0)
               (draw-row-ow-full! row base s (fx+ i 1) n-full sc)
               (let* ((off (fx+ base (fxshl i 5)))
                      (le-bg (fxor (fxand sc 16777215) 4278190080))
                      (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
-                     ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand p0 16) 0) le-bg le-fg)))
-                     ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand p0 8) 0) le-bg le-fg)))
-                     ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand p0 4) 0) le-bg le-fg)))
-                     ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand p0 2) 0) le-bg le-fg)))
-                     ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand p0 1) 0) le-bg le-fg))))
+                     ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+                     ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+                     ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+                     ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg)))
+                     ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))
                 (draw-row-ow-full! r5 base s (fx+ i 1) n-full sc))))))))
 
-  ;; 5-arg branchless unclipped glyph-row writer taking `base4 = base + 4` and using `(len s)` directly as loop bound:
-  ;; literal `(glyph-bits-tbl)` has static len 256 so `(byte s i)` needs zero bounds checks; zero data-dependent branches.
-  (def- draw-row-ow-str! ((row !u8-vec) (base4 i64) (s str) (i i64) (sc i64)) -> !u8-vec
+  ;; 5-arg unclipped variant of `draw-row-ow-full!` using `(len s)` directly as the loop bound (frees 1 GPR on x86-64).
+  (def- draw-row-ow-str! ((row !u8-vec) (base i64) (s str) (i i64) (sc i64)) -> !u8-vec
     (if (or (fx< i 0) (fx>= i (len s)))
       row
-      (let* ((p0 (fxshr (vec-ref (glyph-bits-tbl) (byte s i)) (fxshr sc 48)))
-             (off (fx+ base4 (fxshl i 5)))
-             (le-bg (fxor (fxand sc 16777215) 4278190080))
-             (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
-             ((r1 !u8-vec) (u8-vec-set-u32 row off (if (fx= (fxand p0 16) 0) le-bg le-fg)))
-             ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 4) (if (fx= (fxand p0 8) 0) le-bg le-fg)))
-             ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 8) (if (fx= (fxand p0 4) 0) le-bg le-fg)))
-             ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 12) (if (fx= (fxand p0 2) 0) le-bg le-fg)))
-             ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 16) (if (fx= (fxand p0 1) 0) le-bg le-fg))))
-        (draw-row-ow-str! r5 base4 s (fx+ i 1) sc))))
-
-  ;; 2-char prefix for active indicator slot index k ("C ", "M ", "S ") matching `slot-glyph-packed` + 1-cell gap.
-  (def- slot-glyph-prefix ((k i64)) -> str
-    (cond ((fx= k 0) "C ") ((fx= k 1) "M ") (t "S ")))
+      (let ((ch (byte s i)))
+        (if (fx= ch 32)
+          (draw-row-ow-str! row base s (fx+ i 1) sc)
+          (let* ((sh (fxshr sc 48))
+                 (packed (vec-ref (glyph-bits-tbl) ch))
+                 (p0 (fxshr packed sh))
+                 (b5 (fxand p0 31))
+                 (diff (fxxor b5 (fxand (fxshr p0 5) 31))))
+            (if (fx= diff 0)
+              (draw-row-ow-str! row base s (fx+ i 1) sc)
+              (let* ((off (fx+ base (fxshl i 5)))
+                     (le-bg (fxor (fxand sc 16777215) 4278190080))
+                     (le-fg (fxor (fxand (fxshr sc 24) 16777215) 4278190080))
+                     ((r1 !u8-vec) (u8-vec-set-u32 row (fx+ off 4) (if (fx= (fxand b5 16) 0) le-bg le-fg)))
+                     ((r2 !u8-vec) (u8-vec-set-u32 r1 (fx+ off 8) (if (fx= (fxand b5 8) 0) le-bg le-fg)))
+                     ((r3 !u8-vec) (u8-vec-set-u32 r2 (fx+ off 12) (if (fx= (fxand b5 4) 0) le-bg le-fg)))
+                     ((r4 !u8-vec) (u8-vec-set-u32 r3 (fx+ off 16) (if (fx= (fxand b5 2) 0) le-bg le-fg)))
+                     ((r5 !u8-vec) (u8-vec-set-u32 r4 (fx+ off 20) (if (fx= (fxand b5 1) 0) le-bg le-fg))))
+                (draw-row-ow-str! r5 base s (fx+ i 1) sc))))))))
 
   ;; Overwrite scanline shift sh of string s starting at x into 1-row buffer work (uniform bg24 in [x, eff-cx1)).
   (def- draw-text-ow! ((row !u8-vec) (x i64) (s str) (n i64) (sc i64) (sbg24 i64)
@@ -937,7 +948,7 @@
     (cond
       ((or (fx<= n 0) (fx>= x cx1)) row)
       ((fx<= (fx+ x (fxshl n 3)) cx1)
-       (draw-row-ow-str! row (fx+ (fxshl x 2) 4) s 0 sc))
+       (draw-row-ow-str! row (fxshl x 2) s 0 sc))
       (t (draw-text-ow! row x s n sc (fxand sc 16777215) cx1 cx1))))
 
   ;; Overwrite scanline shift `sh48` of one active slot's row1 (`row1?=t`) or row2 (`row1?=nil`) into `row`.
@@ -946,7 +957,7 @@
     (let* (((r1 !u8-vec) (if (fx<= (fx+ sx 9) eff1) (write-glyph-ow-1! row (fxshl (fx+ sx 4) 2) gbits sc) row))
            (tx (fx+ sx 20)))
       (if (fx<= (fx+ tx (fxshl tn 3)) eff1)
-        (draw-row-ow-str! r1 (fx+ (fxshl tx 2) 4) tg 0 sc)
+        (draw-row-ow-str! r1 (fxshl tx 2) tg 0 sc)
         (draw-text-ow! r1 tx tg tn sc bg24 eff1 sx1))))
 
   ;; Overwrite scanline shift `sh48` of one active slot's row2 owner string into `row`.
@@ -954,7 +965,7 @@
                            (ow str) (on i64) (bg24 i64)) -> !u8-vec
     (let ((ox (fx+ sx 4)))
       (if (fx<= (fx+ ox (fxshl on 3)) eff1)
-        (draw-row-ow-str! row (fx+ (fxshl ox 2) 4) ow 0 sc)
+        (draw-row-ow-str! row (fxshl ox 2) ow 0 sc)
         (draw-text-ow! row ox ow on sc bg24 eff1 sx1))))
 
   ;; Overwrite scanline shift `sh48` of one optional active slot descriptor into `row` (`__pwf`-safe).
@@ -1044,112 +1055,14 @@
       (draw-span-ow! w1 (fx+ (stripvplan-cx vp) 4) (stripvplan-clk-s vp) (stripvplan-clk-len vp)
                      (fxor (stripvplan-clk-c vp) sh48) (stripvplan-bw vp))))
 
-  ;; Flat zero-struct fast path for 0/1-active-slot unclipped strips: verifies rows `3..36` in one `__pwf`-chained
-  ;; loop with zero `StripVPlan` allocation and unified slot-0 row1 `"<letter> <tag>"` (1 call per slot row).
-  (def- verify-fast-01-rows ((work !u8-vec) (fb-px u8-vec) (rb i64) (off i64) (y i64)
-                             (r1-off i64) (r1-s str) (r1-c i64) (r2-s str) (r2-c i64)
-                             (clk-off i64) (clk-s str) (clk-c i64) (btn-c i64)
-                             (s0-off i64) (s0-r1 str) (s0-c1 i64) (s0-own str) (s0-c2 i64)) -> bool
-    (cond
-      ((fx> y 35) t)
-      ((fx<= y 9)
-       (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 3) 1))) 48))
-              ((w1 !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r1-s 0 (fxor r1-c sh48)))
-              ((w2 !u8-vec)
-               (if (fx< s0-off 0)
-                 w1
-                 (draw-row-ow-str! w1 (fx+ s0-off 20) s0-r1 0 (fxor s0-c1 sh48)))))
-         (and (u8-vec-eq-range fb-px off w2 0 rb)
-              (u8-vec-eq-range fb-px (fx+ off rb) w2 0 rb)
-              (verify-fast-01-rows w2 fb-px rb (fx+ off (fxshl rb 1)) (fx+ y 2)
-                                   r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                   s0-off s0-r1 s0-c1 s0-own s0-c2))))
-      ((fx>= y 29)
-       (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 21) 1))) 48))
-              ((w1 !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r2-s 0 (fxor r2-c sh48)))
-              ((w2 !u8-vec)
-               (if (fx< s0-off 0)
-                 w1
-                 (draw-row-ow-str! w1 (fx+ s0-off 20) s0-own 0 (fxor s0-c2 sh48)))))
-         (and (u8-vec-eq-range fb-px off w2 0 rb)
-              (u8-vec-eq-range fb-px (fx+ off rb) w2 0 rb)
-              (verify-fast-01-rows w2 fb-px rb (fx+ off (fxshl rb 1)) (fx+ y 2)
-                                   r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                   s0-off s0-r1 s0-c1 s0-own s0-c2))))
-      (t
-       (let (((w1 !u8-vec)
-              (cond
-                ((fx= y 19)
-                 (let* ((bg-le (fxor (fxand r1-c 16777215) 4278190080))
-                        ((wa !u8-vec) (clear-u32-span! work r1-off (fx+ r1-off (fxshl (len r1-s) 5)) bg-le)))
-                   (if (fx< s0-off 0)
-                     wa
-                     (clear-u32-span! wa s0-off (fx+ (fx+ s0-off 16) (fxshl (len s0-r1) 5))
-                                      (fxor (fxand s0-c1 16777215) 4278190080)))))
-                ((fx= y 28)
-                 (let* (((wa !u8-vec) (clear-u32-span! work 64 96 (fxor (fxand btn-c 16777215) 4278190080))))
-                   (clear-u32-span! wa clk-off (fx+ clk-off (fxshl (len clk-s) 5))
-                                    (fxor (fxand clk-c 16777215) 4278190080))))
-                ((fx= (fxand y 1) 0)
-                 (let* ((sh (fx* 5 (fx- 7 (fxshr (fx- y 12) 1))))
-                        (p0 (fxshr 499893454368 sh))
-                        (le-bg (fxor (fxand btn-c 16777215) 4278190080))
-                        (le-fg (fxor (fxand (fxshr btn-c 24) 16777215) 4278190080))
-                        ((a1 !u8-vec) (u8-vec-set-u32 work 68 (if (fx= (fxand p0 16) 0) le-bg le-fg)))
-                        ((a2 !u8-vec) (u8-vec-set-u32 a1 72 (if (fx= (fxand p0 8) 0) le-bg le-fg)))
-                        ((a3 !u8-vec) (u8-vec-set-u32 a2 76 (if (fx= (fxand p0 4) 0) le-bg le-fg)))
-                        ((a4 !u8-vec) (u8-vec-set-u32 a3 80 (if (fx= (fxand p0 2) 0) le-bg le-fg)))
-                        ((wa !u8-vec) (u8-vec-set-u32 a4 84 (if (fx= (fxand p0 1) 0) le-bg le-fg))))
-                   (draw-row-ow-str! wa (fx+ clk-off 4) clk-s 0 (fxor clk-c (fxshl sh 48)))))
-                ((fx< y 19)
-                 (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 3) 1))) 48))
-                        ((wa !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r1-s 0 (fxor r1-c sh48))))
-                   (if (fx< s0-off 0)
-                     wa
-                     (draw-row-ow-str! wa (fx+ s0-off 20) s0-r1 0 (fxor s0-c1 sh48)))))
-                (t
-                 (let* ((sh48 (fxshl (fx* 5 (fx- 7 (fxshr (fx- y 21) 1))) 48))
-                        ((wa !u8-vec) (draw-row-ow-str! work (fx+ r1-off 4) r2-s 0 (fxor r2-c sh48))))
-                   (if (fx< s0-off 0)
-                     wa
-                     (draw-row-ow-str! wa (fx+ s0-off 20) s0-own 0 (fxor s0-c2 sh48))))))))
-         (and (u8-vec-eq-range fb-px off w1 0 rb)
-              (verify-fast-01-rows w1 fb-px rb (fx+ off rb) (fx+ y 1)
-                                   r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                   s0-off s0-r1 s0-c1 s0-own s0-c2))))))
-
-  ;; Verify trailing pure body rows `[off, end-off)` against L1-resident `work`, then run the flat 0/1-slot fast path.
-  (def- verify-fast-01-entry ((work !u8-vec) (fb-px u8-vec) (rb i64) (off i64) (end-off i64)
-                              (r1-off i64) (r1-s str) (r1-c i64) (r2-s str) (r2-c i64)
-                              (clk-off i64) (clk-s str) (clk-c i64) (btn-c i64)
-                              (s0-off i64) (s0-r1 str) (s0-c1 i64) (s0-own str) (s0-c2 i64)) -> bool
+  ;; Verify trailing pure body rows `[off, end-off)` against already-verified row 2 (`fb[2] == body`), then verify
+  ;; the final two border rows `[end-off, end-off + 2*rb)` against already-verified rows `0..1` (`fb[0..1] == bdr`),
+  ;; so the rows under test advance monotonically `0..strip_h-1` across the framebuffer.
+  (def- verify-tail-rows ((fb-px u8-vec) (rb i64) (off i64) (end-off i64)) -> bool
     (if (fx>= off end-off)
-      (verify-fast-01-rows work fb-px rb (fx* 3 rb) 3
-                           r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                           s0-off s0-r1 s0-c1 s0-own s0-c2)
-      (and (u8-vec-eq-range fb-px off work 0 rb)
-           (verify-fast-01-entry work fb-px rb (fx+ off rb) end-off
-                                 r1-off r1-s r1-c r2-s r2-c clk-off clk-s clk-c btn-c
-                                 s0-off s0-r1 s0-c1 s0-own s0-c2))))
-
-  ;; Count active slots in `ks` (indices `k..2`), returning `(count . first-active-idx)` where idx=-1 if 0 active.
-  (def- count-active-slots ((ks (list disp/UiStripSlot)) (k i64) (cnt i64) (first-k i64)) -> (pair i64 i64)
-    (cond
-      ((or (null ks) (fx>= k 3)) (cons cnt first-k))
-      ((disp/uistripslot-active (car ks))
-       (count-active-slots (cdr ks) (fx+ k 1) (fx+ cnt 1) (if (fx< first-k 0) k first-k)))
-      (t (count-active-slots (cdr ks) (fx+ k 1) cnt first-k))))
-
-  ;; Return the `k`-th slot in `ks` (caller guarantees `0 <= k < 3` and present).
-  (def- nth-strip-slot ((ks (list disp/UiStripSlot)) (k i64)) -> disp/UiStripSlot
-    (if (fx<= k 0) (car ks) (nth-strip-slot (cdr ks) (fx- k 1))))
-
-  ;; Verify trailing pure body rows `[off, end-off)` against L1-resident `work`, then verify text rows 3..36.
-  (def- verify-body-then-mid ((work !u8-vec) (fb-px u8-vec) (vp StripVPlan) (rb i64) (off i64) (end-off i64)) -> bool
-    (if (fx>= off end-off)
-      (verify-mid1-pairs work fb-px vp rb (fx* 3 rb) 3)
-      (and (u8-vec-eq-range fb-px off work 0 rb)
-           (verify-body-then-mid work fb-px vp rb (fx+ off rb) end-off))))
+      (u8-vec-eq-range fb-px end-off fb-px 0 (fxshl rb 1))
+      (and (u8-vec-eq-range fb-px off fb-px (fxshl rb 1) rb)
+           (verify-tail-rows fb-px rb (fx+ off rb) end-off))))
 
   ;; Verify 2x-doubled mid1-only text row pairs (3..10), then enter interleaved zone at y=11 (all `__pwf`-eligible).
   (def- verify-mid1-pairs ((work !u8-vec) (fb-px u8-vec) (vp StripVPlan) (rb i64) (off i64) (y i64)) -> bool
@@ -1227,14 +1140,10 @@
   ;; Mandatory Section 5.2 strip self-check: validates certified framebuffer & strip dimensions (ensuring every
   ;; indicator slot, label and Alien button fits on screen without overlap) AND exact full length 4 * w * h
   ;; (rejecting truncated buffers), then independently re-renders every strip row from TCB state into a single
-  ;; L1-resident 1-row scratch buffer and compares all 4 * w * strip-h bytes while `bdr` and `work` stay L1-hot.
+  ;; L1-resident 1-row scratch buffer and compares all 4 * w * strip-h bytes monotonically in row order 0..strip_h-1.
   (def os-paint-strip-verify ((fb UiFramebuffer) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> bool
-    (let* ((w (uiframebuffer-w fb)) (h (uiframebuffer-h fb)) (fb-px (uiframebuffer-pixels fb))
-           (btn-w (disp/UI-STRIP-BUTTON-W)) (nslots (disp/UI-STRIP-SLOTS))
-           (sw (disp/UI-STRIP-SLOT-W)) (clk-w (disp/UI-STRIP-CLOCK-W))
-           (min-w (fx+ btn-w (fx+ (fx* nslots sw) clk-w))))
-      (if (or (fx< w 1) (fx> w (UI-MAX-FB-W)) (fx< h 1) (fx> h (UI-MAX-FB-H))
-              (fx< w min-w) (fx< strip-h 40) (fx> strip-h h)
+    (let* ((w (uiframebuffer-w fb)) (h (uiframebuffer-h fb)) (fb-px (uiframebuffer-pixels fb)))
+      (if (or (not (strip-dims-ok-p w h strip-h))
               (not (fx= (u8-vec-len fb-px) (fxshl (fx* w h) 2))))
         nil
         (with-arena
@@ -1242,75 +1151,22 @@
                  (sec (disp/uistrip-secure st))
                  (bg24 (if sec 1576778 2300426))
                  (btn24 (if sec 1776537 7239183))
-                 (lx btn-w)
-                 (lx1 (fx- w (fx+ (fx* nslots sw) clk-w)))
-                 (cx (fx- w clk-w))
+                 (lx (disp/os-display-strip-label-x))
+                 (lx1 (fx+ lx (disp/os-display-strip-label-w w)))
+                 (sw (disp/UI-STRIP-SLOT-W))
+                 (cx (fx- w (disp/UI-STRIP-CLOCK-W)))
                  (slots (disp/uistrip-slots st))
-                 (btn-bytes (fxshl btn-w 2))
-                 (end-bdr (fx* (fx- strip-h 2) rbytes))
+                 (btn-bytes (fxshl (disp/UI-STRIP-BUTTON-W) 2))
                  ((b0 !u8-vec) (u8-vec-make rbytes 255))
                  ((b1 !u8-vec) (fill-span-rgb24! b0 0 btn-bytes btn24))
                  ((bdr !u8-vec) (fill-span-rgb24! b1 btn-bytes (fx- rbytes btn-bytes) bg24)))
             (and (u8-vec-eq-range fb-px 0 bdr 0 rbytes)
                  (u8-vec-eq-range fb-px rbytes bdr 0 rbytes)
-                 (u8-vec-eq-range fb-px end-bdr bdr 0 rbytes)
-                 (u8-vec-eq-range fb-px (fx+ end-bdr rbytes) bdr 0 rbytes)
                  (let (((work !u8-vec) (fill-strip-body-slots! bdr w lx1 sw slots 0 -1)))
                    (and (u8-vec-eq-range fb-px (fxshl rbytes 1) work 0 rbytes)
-                        (let* ((as (count-active-slots slots 0 0 -1))
-                               (acnt (car as)) (fk (cdr as))
-                               (r1-s (disp/uistrip-row1 st)) (r2-s (disp/uistrip-row2 st))
-                               (r1-x0 (fx+ lx 8)) (ck-x0 (fx+ cx 4))
-                               (base-fit (and (fx<= acnt 1)
-                                              (fx<= (fx+ r1-x0 (fxshl (len r1-s) 3)) lx1)
-                                              (fx<= (fx+ r1-x0 (fxshl (len r2-s) 3)) lx1)
-                                              (fx<= (fx+ ck-x0 (fxshl (len clock-str) 3)) w)))
-                               (r2-24 (if sec 9103101 13953630))
-                               (r1-c (fxor bg24 (fxshl 16449008 24)))
-                               (r2-c (fxor bg24 (fxshl r2-24 24)))
-                               (btn-c (fxor btn24 (fxshl 16777215 24)))
-                               (clk-c (fxor bg24 (fxshl 15005337 24))))
-                          (cond
-                            ((and base-fit (fx= acnt 0))
-                             (if (fx= strip-h 40)
-                               (and (u8-vec-eq-range fb-px (fx* 37 rbytes) work 0 rbytes)
-                                    (verify-fast-01-rows work fb-px rbytes (fx* 3 rbytes) 3
-                                                         (fxshl r1-x0 2) r1-s r1-c r2-s r2-c
-                                                         (fxshl ck-x0 2) clock-str clk-c btn-c
-                                                         -1 "" 0 "" 0))
-                               (verify-fast-01-entry work fb-px rbytes (fx* 37 rbytes) end-bdr
-                                                     (fxshl r1-x0 2) r1-s r1-c r2-s r2-c
-                                                     (fxshl ck-x0 2) clock-str clk-c btn-c
-                                                     -1 "" 0 "" 0)))
-                            ((and base-fit (fx= acnt 1))
-                             (let* ((sl (nth-strip-slot slots fk))
-                                    (sx (fx+ lx1 (fx* fk sw)))
-                                    (eff1 (min-i w (fx+ sx (fx- sw 2))))
-                                    (tg (disp/uistripslot-kind-tag sl))
-                                    (ow (disp/uistripslot-owner sl)))
-                               (if (and (fx<= (fx+ (fx+ sx 20) (fxshl (len tg) 3)) eff1)
-                                        (fx<= (fx+ (fx+ sx 4) (fxshl (len ow) 3)) eff1))
-                                 (let ((sbg24 (slot-active-rgb24 fk))
-                                       (s0-r1 (cat (slot-glyph-prefix fk) tg)))
-                                   (if (fx= strip-h 40)
-                                     (and (u8-vec-eq-range fb-px (fx* 37 rbytes) work 0 rbytes)
-                                          (verify-fast-01-rows work fb-px rbytes (fx* 3 rbytes) 3
-                                                               (fxshl r1-x0 2) r1-s r1-c r2-s r2-c
-                                                               (fxshl ck-x0 2) clock-str clk-c btn-c
-                                                               (fxshl sx 2) s0-r1
-                                                               (fxor sbg24 (fxshl 16777215 24))
-                                                               ow (fxor sbg24 (fxshl 16186088 24))))
-                                     (verify-fast-01-entry work fb-px rbytes (fx* 37 rbytes) end-bdr
-                                                           (fxshl r1-x0 2) r1-s r1-c r2-s r2-c
-                                                           (fxshl ck-x0 2) clock-str clk-c btn-c
-                                                           (fxshl sx 2) s0-r1
-                                                           (fxor sbg24 (fxshl 16777215 24))
-                                                           ow (fxor sbg24 (fxshl 16186088 24)))))
-                                 (let ((vp (build-vplan-slots w st clock-str lx lx1 cx bg24 btn24 lx1 sw slots 0)))
-                                   (verify-body-then-mid work fb-px vp rbytes (fx* 37 rbytes) end-bdr)))))
-                            (t
-                             (let ((vp (build-vplan-slots w st clock-str lx lx1 cx bg24 btn24 lx1 sw slots 0)))
-                               (verify-body-then-mid work fb-px vp rbytes (fx* 37 rbytes) end-bdr)))))))))))))
+                        (let ((vp (build-vplan-slots w st clock-str lx lx1 cx bg24 btn24 lx1 sw slots 0)))
+                          (and (verify-mid1-pairs work fb-px vp rbytes (fx* 3 rbytes) 3)
+                               (verify-tail-rows fb-px rbytes (fx* 37 rbytes) (fx* (fx- strip-h 2) rbytes))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Scene composition, launcher tile rendering and non-forgeable sealing

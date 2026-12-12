@@ -58,7 +58,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1669,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"css_v18\":true,\"bidi_v18\":true,\"js_sched_v18\":true,\"webauthn_v18\":true,\"imgdec_sandbox_64m\":true,\"atomic_present_v18\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1629,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"css_v18\":true,\"bidi_v18\":true,\"js_sched_v18\":true,\"webauthn_v18\":true,\"imgdec_sandbox_64m\":true,\"atomic_present_v18\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_audit_url_json" browser-audit-url-json
@@ -638,7 +638,7 @@
                   ",\"changed\":" (if changed "true" "false")
                   ",\"needs_js\":" (if (at r 4) "true" "false")
                   ",\"title\":" (qstr (we/webpage-title pg1))
-                  ",\"content_h\":" (lim/lim-i64->str (we/webpage-content-h pg1))
+                  ",\"content_h\":" (str (we/webpage-content-h pg1))
                   ",\"kind\":" (qstr kind)
                   ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
     (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
@@ -676,9 +676,9 @@
     -1
     (let* ((st (bw-state))
            (pg (bwstate-page st))
-           (nf (lim/lim-i64->str (bw-fonts-loaded st))))
+           (nf (str (bw-fonts-loaded st))))
       (if (null pg)
-        (write-out (cat "{\"ok\":false,\"fonts_loaded\":" nf ",\"loads\":" (lim/lim-i64->str (bwstate-loads st)) "}")
+        (write-out (cat "{\"ok\":false,\"fonts_loaded\":" nf ",\"loads\":" (str (bwstate-loads st)) "}")
                    out-buf out-cap)
         (with-arena
           (write-out (wb/wb-meta-page-json pg (bwstate-pframe st) nf (bwstate-loads st) (bwstate-gen st)
@@ -851,8 +851,8 @@
                   (base (we/web-find-in-page-v12-json pg q))
                   (bn (len base))
                   (tagged (if (and (fx> bn 1) (fx= (byte base (fx- bn 1)) 125))
-                            (cat (sub base 0 (fx- bn 1)) ",\"content_rev\":" (lim/lim-i64->str (bwstate-content-rev st))
-                                 ",\"frame_id\":" (lim/lim-i64->str (wl17/presentedframe-frame-id pf)) "}")
+                            (cat (sub base 0 (fx- bn 1)) ",\"content_rev\":" (str (bwstate-content-rev st))
+                                 ",\"frame_id\":" (str (wl17/presentedframe-frame-id pf)) "}")
                             base)))
              (write-out tagged out-ptr out-cap))))))))
 
@@ -894,7 +894,7 @@
                     (let* ((act (we/webcontrol-form-action c))
                            (ah (hash-str-go act 0 (len act) 5381))
                            (dhttps (fx= (url-scheme-code (we/webpage-url pg)) (vs/SCHEME-HTTPS)))
-                           (ent (make-bwpwdentry val (we/webpage-parse-gen pg) id kind (lim/lim-i64->str (we/webcontrol-form-id c)) ah "POST" dhttps)))
+                           (ent (make-bwpwdentry val (we/webpage-parse-gen pg) id kind (str (we/webcontrol-form-id c)) ah "POST" dhttps)))
                       (put (bwstate-pwd-ephem st) ck ent))
                     (bwstate-pwd-ephem st)))
              (js (if (fx= submit 0) "{\"ok\":true,\"action\":\"update\"}" (submit-json pg c fvs))))
@@ -1104,7 +1104,7 @@
                (write-out "{\"ok\":false,\"error\":\"ERR_STALE_STATE_TURN\"}" out-buf out-cap)
                (let* ((inc-bump? (and v16? (not has-hdr?)))
                       (base-fv (if v16? (put (purge-nul-str-go (map-keys fv0) fv0 (map)) (v16-reg-hdr-key)
-                                          (cat (lim/lim-i64->str n-nav) "|" (lim/lim-i64->str n-inc) "|" (lim/lim-i64->str n-turn))) fv0))
+                                          (cat (str n-nav) "|" (str n-inc) "|" (str n-turn))) fv0))
                       (base-im (if v16? (purge-nul-prefix-go (map-keys im0) im0 (map)) im0))
                       (rec (if v16?
                              (wb/wb-reconcile-canv-go (wb/jsstateenv-canvases env) n-inc
@@ -1124,9 +1124,9 @@
                              (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits) pg st-map logs ran ckeys
                              (we/webpage-parse-gen pg)))
                       (out (cat "{\"ok\":true,\"title\":" (qstr (we/webpage-title pg1))
-                                ",\"content_h\":" (lim/lim-i64->str (we/webpage-content-h pg1))
-                                ",\"boxes\":" (lim/lim-i64->str (len (we/webpage-boxes pg1)))
-                                ",\"scripts_ran\":" (lim/lim-i64->str (we/webpage-scripts-ran pg1))
+                                ",\"content_h\":" (str (we/webpage-content-h pg1))
+                                ",\"boxes\":" (str (len (we/webpage-boxes pg1)))
+                                ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg1))
                                 ",\"default_prevented\":" (if dp? "true" "false")
                                 ",\"missing_canvases\":" miss-json "}")))
                  (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
@@ -1158,7 +1158,7 @@
              (ah (hash-str-go act 0 (len act) 5381))
              (dhttps (fx= (url-scheme-code (we/webpage-url pg)) (vs/SCHEME-HTTPS)))
              (pws1 (put (bwstate-pwd-ephem st) ck
-                        (make-bwpwdentry nv (we/webpage-parse-gen pg) fid "password" (lim/lim-i64->str (we/webcontrol-form-id c)) ah "POST" dhttps)))
+                        (make-bwpwdentry nv (we/webpage-parse-gen pg) fid "password" (str (we/webcontrol-form-id c)) ah "POST" dhttps)))
              (pg1 (we/web-render-page-nojs (we/webpage-url pg) (we/webpage-raw-html pg) (bwsub-ext-css sb)
                     (bwsub-imgs sb) fv2 fid (we/webpage-vw pg) (we/webpage-vh pg) (bwstate-dark st)
                     (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st) (bwstate-f2 st) (bwstate-m2 st)
@@ -1228,7 +1228,7 @@
         0
         (let* ((sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
                (fv1 (put (purge-nul-str-go (map-keys fv) fv (map)) (v16-reg-hdr-key)
-                      (cat (lim/lim-i64->str nav-seq) "|" (lim/lim-i64->str new-inc) "|0")))
+                      (cat (str nav-seq) "|" (str new-inc) "|0")))
                (im1 (purge-nul-prefix-go (map-keys (bwsub-imgs sb)) (bwsub-imgs sb) (map)))
                (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
                       (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
@@ -1282,7 +1282,7 @@
             (cur-inc (if (fx> (bwrealmfence-inc fc) 0) (bwrealmfence-inc fc) (parse-pipe-i64 hdr 0 1 0 (len hdr))))
             (mk (v16-canvas-meta-key uid))
             (mstr (get-or fv mk ""))
-            (want (cat (lim/lim-i64->str inc) "|" (lim/lim-i64->str cturn) "|" (lim/lim-i64->str cgen) "|" (lim/lim-i64->str w) "|" (lim/lim-i64->str h))))
+            (want (cat (str inc) "|" (str cturn) "|" (str cgen) "|" (str w) "|" (str h))))
        (if (or (bwrealmfence-closed fc) (not (fx= nav-seq cur-nav)) (not (fx= inc cur-inc)) (not (equal mstr want)))
          0
          (let* (((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 (ffi-read-str rgba-ptr rgba-len)))
@@ -1382,7 +1382,7 @@
          (let ((hb (wl17/pf-hit-dev-box pf ix iy)))
            (if (null hb)
              (write-out (cat "{\"ok\":true,\"nav_url\":\"\",\"hit_id\":\"\",\"changed\":false,\"needs_js\":false,\"title\":"
-                             (qstr (we/webpage-title pg)) ",\"content_h\":" (lim/lim-i64->str (we/webpage-content-h pg))
+                             (qstr (we/webpage-title pg)) ",\"content_h\":" (str (we/webpage-content-h pg))
                              ",\"kind\":\"none\",\"info\":{}}") out-buf out-cap)
              (let* ((vp (wl17/presentedframe-vp pf)) (dq (w17/viewportdesc-eff-dpr-q4 vp))
                     (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq)) (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq)))

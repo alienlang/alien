@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1450,59 +1450,6 @@ def xa_mac_validate_fields(fields, pfx, ctx, seen):
             else:
                 return xa_mac_validate_fields(tail(fields), pfx, ctx, xa_sb_put(fnm, True, seen))
 
-# Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
-# excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
-def xa_mac_promotable_builtin_p(s):
-    return (
-        al_bool((xa_str_in(
-            s,
-            "type",
-            "module",
-            "import",
-            "struct",
-            "data",
-            "values",
-            "_",
-            "t",
-            "nil",
-            "?",
-            "tuple",
-            "or",
-            "record",
-            "dyn"
-        ) is None))
-        if al_truthy(al_or(xa_builtin_type_name_p(s), lambda: xa_numeric_type_name_p(s)))
-        else None
-    )
-
-# Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
-# (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
-# type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
-# `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
-# NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
-# ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
-# (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
-# parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
-# field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
-def xa_mac_rewrite_fields_type_promote(fields, stbl, tpset, acc):
-    if (fields is None):
-        return reverse(acc)
-    elif (not pairp(fields)):
-        return xa_rev_prepend(acc, fields)
-    else:
-        sp = head(fields)
-        bare = (symbolp(sp) and (al_bool((not (sp is None))) and al_bool((not al_eq(sp, True)))))
-        if (bare is None):
-            return xa_mac_rewrite_fields_type_promote(tail(fields), stbl, tpset, cons(sp, acc))
-        else:
-            fnm = string_downcase(str(sp))
-            td = xa_avl_get(("__typ_decl:" + fnm), stbl)
-            nt = (xa_avl_get((" ?ntmeta:" + fnm), stbl) if (td is None) else None)
-            prom = (al_equal(nth(1, tail(td)), 0) if (not (td is None)) else (al_equal(nth(1, tail(nt)), 0) if (not (nt is None)) else (True if ((not (xa_sb_has_p(fnm, tpset) is None)) and
-                (al_len(fnm) > 0) and
-                (not al_equal(al_at(fnm, 0), 33))) else xa_mac_promotable_builtin_p(fnm))))
-            return xa_mac_rewrite_fields_type_promote(tail(fields), stbl, tpset, cons(([string_to_symbol(fnm), sp] if al_truthy(prom) else sp), acc))
-
 # Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
     if (vars is None):
@@ -1520,8 +1467,7 @@ def xa_mac_data_build_vmeta_in(tname, vars, base, idx, acc, racc, stbl, tpset):
             if al_truthy(xa_str_in(vname, "nil", "t", "_", "record", ":")):
                 raise RuntimeError(("Data error: reserved variant name " + vname))
             else:
-                fspecs0 = (tail(v) if pairp(v) else None)
-                fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, None)
+                fspecs = (tail(v) if pairp(v) else None)
                 _fchk = xa_mac_validate_fields(fspecs, "Data error", (tname + ("/" + vname)), None)
                 fnames = xa_mac_struct_fnames(fspecs, None)
                 ftypes = xa_mac_struct_ftypes_in(fspecs, stbl, tpset, None)
@@ -1702,8 +1648,7 @@ def xa_mac_collect_bodies(forms, stbl):
                 ntparams = nth(1, hinfo)
                 tparams = nth(2, hinfo)
                 tpset = xa_str_list_to_avl(tparams, None)
-                fields0 = xa_mac_struct_fields_in_with(f, stbl, tpset)
-                fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, None)
+                fields = xa_mac_struct_fields_in_with(f, stbl, tpset)
                 _fchk = xa_mac_validate_fields(fields, "Struct error", nstr, None)
                 ftypes = xa_mac_struct_ftypes_in(fields, stbl, tpset, None)
                 isf64raw = (xa_typ_all_f64_fields_p(ftypes) if al_equal(ntparams, 0) else None)
@@ -1866,8 +1811,7 @@ def xa_mac_expand_defstruct(form, stbl, acc):
     tparams = nth(2, hinfo)
     tpsyms = (tail(hdr) if pairp(hdr) else None)
     tpset = xa_str_list_to_avl(tparams, None)
-    fields0 = xa_mac_struct_fields_in_with(form, stbl, tpset)
-    fields = xa_mac_rewrite_fields_type_promote(fields0, stbl, tpset, None)
+    fields = xa_mac_struct_fields_in_with(form, stbl, tpset)
     tag = string_to_symbol(("__struct_" + nstr))
     nf = xa_list_len(fields)
     fnames = xa_mac_struct_fnames(fields, None)
@@ -1954,8 +1898,7 @@ def xa_mac_data_expand_vars(vars, tsym, tpsyms, base, idx, tpset, stbl, acc):
     else:
         v = head(vars)
         vname = (string_downcase(str(v)) if symbolp(v) else string_downcase(str(head(v))))
-        fspecs0 = (None if symbolp(v) else tail(v))
-        fspecs = xa_mac_rewrite_fields_type_promote(fspecs0, stbl, tpset, None)
+        fspecs = (None if symbolp(v) else tail(v))
         tagk = (base + idx)
         m = xa_list_len(fspecs)
         fnames = xa_mac_struct_fnames(fspecs, None)

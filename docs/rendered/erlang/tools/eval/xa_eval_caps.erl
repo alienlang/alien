@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 53 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_caps_all/0, xae_caps_dyn_bit/0, xae_cap_name_mask/1, xae_cap_sym_mask/2, xae_cap_list_mask/3, xae_caps_typed_params_p/1, xae_caps_spec_mask/3, xae_caps_clause/1, xae_caps_of_def/6, xae_caps_unbound_var_p/3, xae_caps_params_mention_p/2, xae_caps_concrete/2, xae_caps_concrete_list/3, xae_caps_eff_idxs/4, xae_caps_mentions_p/2, xae_caps_eff/1, xae_caps_narrow/2, xae_caps_keeps_p/2, xae_caps_resolve/3, xae_caps_resolve_idxs/5, xae_caps_val_ub/2, xae_caps_bi_ub/1, xae_caps_lam_ub/2, xae_caps_param_names/2, xae_caps_push_forms/3, xae_caps_local_p/3, xae_caps_plain_form_p/1, xae_caps_scan/5, xae_caps_scan_form/9, xae_caps_val_ub_flat/1, xae_caps_callee_ub/4, xae_caps_push_clauses/3, xae_caps_push_inits/3, xae_caps_push_letstar_inits/3, xae_bi_cap_name/1, xae_bi_cap_name_2/1, xae_bi_stdio_call_p/2, xae_caps_check/3, xae_t12c_clause_disp/1, xae_t12c_fail/3, xae_t12c_missing_part/2, xae_t12c_missing_loop/2, xae_t12c_head_cap/4, xae_t12c_shadow_binders/2, xae_t12c_push/3, xae_t12c_push_arms/4, xae_t12c_scan/5, xae_t12c_step/8, xae_t12c_inits/2, xae_t12c_push_letstar_inits/3, xae_t12c_chk_def/6, xae_t12c_chk_impl/2, xae_t12c_chk_impl_defs/3]).
+-export([xae_caps_all/0, xae_caps_dyn_bit/0, xae_cap_name_mask/1, xae_cap_sym_mask/2, xae_cap_list_mask/3, xae_caps_typed_params_p/1, xae_caps_spec_mask/3, xae_caps_clause/1, xae_caps_of_def/6, xae_caps_unbound_var_p/3, xae_caps_params_mention_p/2, xae_caps_concrete/2, xae_caps_concrete_list/3, xae_caps_eff_idxs/4, xae_caps_mentions_p/2, xae_caps_eff/1, xae_caps_narrow/2, xae_caps_keeps_p/2, xae_caps_resolve/3, xae_caps_resolve_idxs/5, xae_caps_val_ub/2, xae_caps_bi_ub/1, xae_caps_lam_ub/2, xae_caps_param_names/2, xae_caps_push_forms/3, xae_caps_local_p/3, xae_caps_plain_form_p/1, xae_caps_scan/5, xae_caps_scan_form/9, xae_caps_val_ub_flat/1, xae_caps_callee_ub/4, xae_caps_push_clauses/3, xae_caps_push_inits/3, xae_bi_cap_name/1, xae_bi_cap_name_2/1, xae_bi_stdio_call_p/2, xae_caps_check/3, xae_t12c_clause_disp/1, xae_t12c_fail/3, xae_t12c_missing_part/2, xae_t12c_missing_loop/2, xae_t12c_head_cap/4, xae_t12c_shadow_binders/2, xae_t12c_push/3, xae_t12c_push_arms/4, xae_t12c_scan/5, xae_t12c_step/8, xae_t12c_inits/2, xae_t12c_chk_def/6, xae_t12c_chk_impl/2, xae_t12c_chk_impl_defs/3]).
 
 %% Every capability, outside any `!dyn` region: the context of top-level code, `--call`, actors and jit units.
 % -spec xae_caps_all() -> integer().
@@ -480,50 +480,40 @@ xae_caps_scan_form(H, S, E, Locals, Rem, Clenv, Genv, N, Acc) ->
                         al_wrap((N + 1)),
                         Acc
                     );
-                    false -> case ((S =:= "let") andalso al_pairp(al_cdr(E))) of
+                    false -> case (((S =:= "let") orelse (S =:= "let*")) andalso al_pairp(al_cdr(E))) of
                         true -> L2 = xae_caps_param_names(al_car(al_cdr(E)), Locals),
                         xae_caps_scan(
-                            xae_caps_push_inits(al_car(al_cdr(E)), Locals, xae_caps_push_forms(al_cdr(al_cdr(E)), L2, Rem)),
+                            xae_caps_push_inits(al_car(al_cdr(E)), L2, xae_caps_push_forms(al_cdr(al_cdr(E)), L2, Rem)),
                             Clenv,
                             Genv,
                             al_wrap((N + 1)),
                             Acc
                         );
-                        false -> case ((S =:= "let*") andalso al_pairp(al_cdr(E))) of
-                            true -> Pr = xae_caps_push_letstar_inits(al_car(al_cdr(E)), Locals, Rem),
-                            xae_caps_scan(
-                                xae_caps_push_forms(al_cdr(al_cdr(E)), al_car(Pr), al_cdr(Pr)),
-                                Clenv,
-                                Genv,
-                                al_wrap((N + 1)),
-                                Acc
-                            );
-                            false -> G = maps:get(H, xae_genv_bindings(Genv), nil),
-                            U = case (G =:= nil orelse G =:= []) of
-                                true -> -1;
-                                false -> case (((S =:= "funcall") orelse (S =:= "apply")) andalso al_pairp(al_cdr(E))) of
-                                    true -> xae_caps_callee_ub(al_car(al_cdr(E)), Locals, Clenv, Genv);
-                                    false -> xae_caps_val_ub_flat(G)
-                                end
-                            end,
-                            case (U < 0) of
-                                true -> -1;
-                                false ->
-                                    xae_caps_scan(
-                                        xae_caps_push_forms(
-                                            case ((S =:= "funcall") orelse (S =:= "apply")) of
-                                                true -> al_cdr(al_cdr(E));
-                                                false -> al_cdr(E)
-                                            end,
-                                            Locals,
-                                            Rem
-                                        ),
-                                        Clenv,
-                                        Genv,
-                                        al_wrap((N + 1)),
-                                        (Acc bor U)
-                                    )
+                        false -> G = maps:get(H, xae_genv_bindings(Genv), nil),
+                        U = case (G =:= nil orelse G =:= []) of
+                            true -> -1;
+                            false -> case (((S =:= "funcall") orelse (S =:= "apply")) andalso al_pairp(al_cdr(E))) of
+                                true -> xae_caps_callee_ub(al_car(al_cdr(E)), Locals, Clenv, Genv);
+                                false -> xae_caps_val_ub_flat(G)
                             end
+                        end,
+                        case (U < 0) of
+                            true -> -1;
+                            false ->
+                                xae_caps_scan(
+                                    xae_caps_push_forms(
+                                        case ((S =:= "funcall") orelse (S =:= "apply")) of
+                                            true -> al_cdr(al_cdr(E));
+                                            false -> al_cdr(E)
+                                        end,
+                                        Locals,
+                                        Rem
+                                    ),
+                                    Clenv,
+                                    Genv,
+                                    al_wrap((N + 1)),
+                                    (Acc bor U)
+                                )
                         end
                     end
                 end
@@ -584,20 +574,6 @@ xae_caps_push_inits(Bnds, Locals, Rem) ->
                     false -> Rem
                 end
             )
-    end.
-
-%% Pushes `let*` binding initializers sequentially, each seeing only earlier bindings, returning `(final-locals . stk)`.
-xae_caps_push_letstar_inits(Bnds, Locals, Rem) ->
-    case (not (is_list(Bnds) andalso Bnds =/= [])) of
-        true -> al_cons(Locals, Rem);
-        false ->
-            B = al_car(Bnds),
-            Nrem = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                true -> al_cons(al_cons(al_car(al_cdr(B)), Locals), Rem);
-                false -> Rem
-            end,
-            Nl = xae_caps_param_names([B], Locals),
-            xae_caps_push_letstar_inits(al_cdr(Bnds), Nl, Nrem)
     end.
 
 %% Capability a builtin requires, mirroring `xa-op-required-cap` in src/xa_comp_traits_prepass.aln (keep in sync), or
@@ -876,31 +852,27 @@ xae_t12c_step(Hn, E, Sh, Rem, Cx, Fname, M, Spec) ->
         true -> Rem;
         false -> case ((Hn =:= "lambda") andalso al_pairp(al_cdr(E))) of
             true -> xae_t12c_push(xae_t12s_body(al_cdr(al_cdr(E))), xae_t12c_shadow_binders(al_car(al_cdr(E)), Sh), Rem);
-            false -> case (((Hn =:= "let") orelse (Hn =:= "par-let")) andalso al_pairp(al_cdr(E))) of
+            false -> case (((Hn =:= "let") orelse (Hn =:= "let*") orelse (Hn =:= "par-let")) andalso al_pairp(al_cdr(E))) of
                 true -> S2 = xae_t12c_shadow_binders(al_car(al_cdr(E)), Sh),
-                xae_t12c_push(al_cdr(al_cdr(E)), S2, xae_t12c_push(xae_t12c_inits(al_car(al_cdr(E)), nil), Sh, Rem));
-                false -> case ((Hn =:= "let*") andalso al_pairp(al_cdr(E))) of
-                    true -> Pr = xae_t12c_push_letstar_inits(al_car(al_cdr(E)), Sh, Rem),
-                    xae_t12c_push(al_cdr(al_cdr(E)), al_car(Pr), al_cdr(Pr));
-                    false -> case (((Hn =:= "bind") orelse (Hn =:= "mv-let")) andalso
-                        al_pairp(al_cdr(E)) andalso
-                        al_pairp(al_cdr(al_cdr(E)))) of
-                        true -> al_cons(al_cons(al_nth(2, E), Sh), xae_t12c_push(al_cdr(al_cdr(al_cdr(E))), xae_t12c_shadow_binders(al_car(al_cdr(E)), Sh), Rem));
-                        false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(E))) of
-                            true -> al_cons(al_cons(al_car(al_cdr(E)), Sh), xae_t12c_push_arms(al_cdr(al_cdr(E)), Sh, nil, Rem));
-                            false -> case ((Hn =:= "match") andalso al_pairp(al_cdr(E))) of
-                                true -> al_cons(al_cons(al_car(al_cdr(E)), Sh), xae_t12c_push_arms(al_cdr(al_cdr(E)), Sh, true, Rem));
-                                false -> case (Hn =:= "recv-match") of
-                                    true -> xae_t12c_push_arms(al_cdr(E), Sh, true, Rem);
-                                    false -> Cn = xae_t12c_head_cap(Hn, al_cdr(E), Sh, Cx),
-                                    Miss = case (Cn =:= nil orelse Cn =:= []) of
-                                        true -> nil;
-                                        false -> xae_t12c_missing_part(Cn, M)
-                                    end,
-                                    case (Miss =:= nil orelse Miss =:= []) of
-                                        true -> xae_t12c_push(al_cdr(E), Sh, Rem);
-                                        false -> xae_t12c_fail(Fname, Miss, Spec)
-                                    end
+                xae_t12c_push(al_cdr(al_cdr(E)), S2, xae_t12c_push(xae_t12c_inits(al_car(al_cdr(E)), nil), S2, Rem));
+                false -> case (((Hn =:= "bind") orelse (Hn =:= "mv-let")) andalso
+                    al_pairp(al_cdr(E)) andalso
+                    al_pairp(al_cdr(al_cdr(E)))) of
+                    true -> al_cons(al_cons(al_nth(2, E), Sh), xae_t12c_push(al_cdr(al_cdr(al_cdr(E))), xae_t12c_shadow_binders(al_car(al_cdr(E)), Sh), Rem));
+                    false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(E))) of
+                        true -> al_cons(al_cons(al_car(al_cdr(E)), Sh), xae_t12c_push_arms(al_cdr(al_cdr(E)), Sh, nil, Rem));
+                        false -> case ((Hn =:= "match") andalso al_pairp(al_cdr(E))) of
+                            true -> al_cons(al_cons(al_car(al_cdr(E)), Sh), xae_t12c_push_arms(al_cdr(al_cdr(E)), Sh, true, Rem));
+                            false -> case (Hn =:= "recv-match") of
+                                true -> xae_t12c_push_arms(al_cdr(E), Sh, true, Rem);
+                                false -> Cn = xae_t12c_head_cap(Hn, al_cdr(E), Sh, Cx),
+                                Miss = case (Cn =:= nil orelse Cn =:= []) of
+                                    true -> nil;
+                                    false -> xae_t12c_missing_part(Cn, M)
+                                end,
+                                case (Miss =:= nil orelse Miss =:= []) of
+                                    true -> xae_t12c_push(al_cdr(E), Sh, Rem);
+                                    false -> xae_t12c_fail(Fname, Miss, Spec)
                                 end
                             end
                         end
@@ -922,20 +894,6 @@ xae_t12c_inits(Bnds, Acc) ->
                     false -> Acc
                 end
             )
-    end.
-
-%% Pushes `let*` initializers sequentially so each initializer sees only earlier binders, returning `(final-sh . stk)`.
-xae_t12c_push_letstar_inits(Bnds, Sh, Rem) ->
-    case (not (is_list(Bnds) andalso Bnds =/= [])) of
-        true -> al_cons(Sh, Rem);
-        false ->
-            B = al_car(Bnds),
-            Nrem = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
-                true -> al_cons(al_cons(al_car(al_cdr(B)), Sh), Rem);
-                false -> Rem
-            end,
-            Nsh = xae_t12c_shadow_binders([B], Sh),
-            xae_t12c_push_letstar_inits(al_cdr(Bnds), Nsh, Nrem)
     end.
 
 %% Static check of one definition's own body: a typed or capability-annotated definition that directly uses an

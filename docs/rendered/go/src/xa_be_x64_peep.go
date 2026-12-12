@@ -134,7 +134,6 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
-func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 func xaBeX64PeepAlGet(k any, al any) any {
@@ -862,10 +861,9 @@ func xaBeX64PeepStaticJcc(cc any, lastFlags any, constM any) any {
 				func() any { if alEq(tag, alSym("logic")) { return alTail(lf) }; return nth(1, lf) }(),
 				constM,
 			)
-			k64 := func() any { if numberp(k) { return alMod(k, alBigInt("18446744073709551616")) }; return k }()
-			if (k64 == nil) {
+			if (k == nil) {
 				return nil
-			} else if alEqual(k64, 0) {
+			} else if alEqual(k, 0) {
 				__xar_case_k := cc
 				switch __xar_case_k {
 				case "e":
@@ -875,7 +873,7 @@ func xaBeX64PeepStaticJcc(cc any, lastFlags any, constM any) any {
 				default:
 					return nil
 				}
-			} else if (alEq(k64, alSym("nz")) || (numberp(k64) && (!(alEqual(k64, 0))))) {
+			} else if (alEq(k, alSym("nz")) || (numberp(k) && (!(alEqual(k, 0))))) {
 				__xar_case_k := cc
 				switch __xar_case_k {
 				case "e":

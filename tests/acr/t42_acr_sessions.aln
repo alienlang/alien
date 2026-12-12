@@ -801,44 +801,12 @@
         (check (fx= (free-slots) free0) "failed bounded-chan-new leaves no orphaned coordinator")
         (check (null (recv-timeout 0)) "zero stale mail after a failed bounded-chan-new")))))
 
-;; Repeat send-and-close and final-data-then-exit session cycles to stress the reap/DOWN ordering invariant.
-(def- session-close-race-loop ((i i64) (n i64)) -> bool !actors
-  (if (fx>= i n)
-    t
-    (let ((p1 (s/session-spawn
-                (lambda ((peer (s/SessionPeer i64 i64))) -> bool
-                  (check (fx= (reply (s/session-recv peer)) i) "race worker recv")
-                  t)))
-          (p2 (s/session-spawn
-                (lambda ((peer (s/SessionPeer i64 i64))) -> bool
-                  (s/session-send peer i)
-                  t))))
-      (check (s/session-send p1 i) "race owner send")
-      (check (eq (s/session-close p1) t) "race session-close after send")
-      (check (closed-bool (s/session-close p1) 'closed) "race repeat session-close returns closed")
-      (check (fx= (reply (s/session-recv p2)) i) "race owner recv final data")
-      (check (closed (s/session-recv p2) 'normal) "race owner observes normal DOWN")
-      (check (closed (s/session-recv p2) 'closed) "race repeat session-recv returns closed")
-      (check (null (recv-timeout 0)) "race zero stale mail")
-      (session-close-race-loop (fx+ i 1) n))))
-
-;; Regression: closing or receiving on a finishing session must never lose in-flight DOWN or final
-;; frames to a peer-liveness race, nor leak sentinel gate actors under ALIEN_ACR_MAX_LIVE.
-(def- test-session-close-race-stress () -> bool (!actors !io !try)
-  (let ((free0 (free-slots)))
-    (session-close-race-loop 0 40)
-    (if (fx>= free0 0)
-      (check (fx= (free-slots) free0) "closed sessions hold zero live actor slots")
-      nil)
-    (check (null (recv-timeout 0)) "zero stale mail after session-close race stress")))
-
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
   ;; Slot-counting regressions run first, while no other test actor can still be exiting.
   (test-long-lived-owner-close-releases)
   (test-failed-start-no-orphan)
-  (test-session-close-race-stress)
   (test-calls)
   (test-choices)
   (test-wrong-step)

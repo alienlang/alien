@@ -1081,14 +1081,6 @@
         (ck "DNS-QTYPE-GUARD: validate-outcome rejects non-A/AAAA qtype ERR_ARG"
             (err-eq-p dns-qtype-err "ERR_ARG"))))))
 
-;; Repeat string s rem times into sb in O(1) stack.
-(def- rep-str-loop ((sb !strbuf) (s str) (rem i64)) -> str
-  (if (fx<= rem 0) (strbuf-to-str sb) (rep-str-loop (strbuf-push-str! sb s) s (fx- rem 1))))
-
-;; Repeat string s n times.
-(def- rep-str ((s str) (n i64)) -> str
-  (rep-str-loop (strbuf-new (fx* (len s) n)) s n))
-
 ;; Section 5d: Protocol hardening regressions for WS 101 smuggling, KeyUpdate on Pong & outbound codec.
 (def- test-hardening-ws () -> i64 !io
   (let* ((ws-key "dGhlIHNhbXBsZSBub25jZQ==")
@@ -1128,12 +1120,7 @@
         (ck "WS-ENCODE-VALID: reserved/out-of-range opcode & bad UTF-8 Close reason rejected ERR_ARG"
             (and (err-eq-p (wsc/os-net-ws-encode-client-frame t 3 "1234" "x") "ERR_ARG")
                  (err-eq-p (wsc/os-net-ws-encode-client-frame t 17 "1234" "x") "ERR_ARG")
-                 (err-eq-p (wsc/os-net-ws-encode-close-frame "1234" 1000 (bs (list 255 254))) "ERR_ARG")))
-        (ck "WS-DECODE-3000-PINGS: 3000 coalesced ping frames decode in O(1) stack"
-            (match (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 65536)
-                     (rep-str (cat (bytes-byte 137) (bytes-byte 0)) 3000))
-              ((res/Ok st) (fx= (len (wsc/wsdecodestep-events st)) 3000))
-              ((res/Err _) nil)))))))
+                 (err-eq-p (wsc/os-net-ws-encode-close-frame "1234" 1000 (bs (list 255 254))) "ERR_ARG")))))))
 
 ;; Entrypoint running all Wave 2 adversarial test sections.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)

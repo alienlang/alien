@@ -1,11 +1,6 @@
 # Freestanding Embedded Safety-Critical Reference Kit (`--wasm-embedded`)
 
-Four freestanding, zero-allocation, zero-GC embedded modules compiled from single-source pure Alien across Wasm32 (`--wasm-embedded --wasm-max-pages 1 --verify-ir`, `1` page / `64 KiB` RAM, `0` imports, no EH/SIMD/tail-call proposals, stripped debug names, `3.7–4.6 KiB` raw / `1.9–2.2 KiB` gzip-9), freestanding native x86-64 ELF64 (`--lib --freestanding`, `1,026–3,123 B` `.text`, `0` undefined symbols, links with `-nostdlib -static`), and freestanding native AArch64 ELF64 (`--lib --freestanding`, `1,104–2,952 B` `.text`, `0` undefined symbols), with **zero-drift Lean 4 formal proofs** extracted directly via `build/alien-lean` across all four modules. See [`bench/embedded/README.md`](../../bench/embedded/README.md) for live native (`clang -O3` / `rustc no_std`) and Wasm32 V8 benchmarks.
-
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/embedded-native-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/embedded-native-light.svg"><img src="../../docs/assets/bench/embedded-native-light.svg" alt="Alien Freestanding Native x86-64 Throughput" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/embedded-wasm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/embedded-wasm-light.svg"><img src="../../docs/assets/bench/embedded-wasm-light.svg" alt="Alien Wasm32 Embedded 1-Page MCU and V8 Throughput" width="390"></picture>
-</p>
+Four freestanding, zero-allocation, zero-GC embedded modules compiled from single-source pure Alien across Wasm32 (`--wasm-embedded --verify-ir`, `0` imports, no EH/SIMD/tail-call proposals, stripped debug names, `5.3–6.5 KiB` raw / `2.7–3.1 KiB` gzip-9), x86-64 ELF64 `--lib`, and AArch64 ELF64 `--lib`, with **zero-drift Lean 4 formal proofs** extracted directly via `build/alien-lean` across all four modules.
 
 ## Modules
 
@@ -16,14 +11,10 @@ Four freestanding, zero-allocation, zero-GC embedded modules compiled from singl
 
 ## Build and Verify
 
-- Build a 1-page (`64 KiB` RAM) freestanding Wasm32 module with IR verification:
-  `build/alien --target wasm32-unknown-unknown --lib -O2 --wasm-embedded --wasm-max-pages 1 --verify-ir --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.wasm`
-- Build a zero-libc, zero-GC freestanding native ELF64 object (`0` undefined symbols, `-nostdlib` linkable) for x86-64 or AArch64:
-  `build/alien --target x86-64-linux --lib --freestanding -O2 --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.o`
-- Run the 4-module Wasm32 1-page build, size ratchet (`<= 4,000–4,700 B` raw / `<= 2,100–2,300 B` gzip-9), and live Node/V8 runtime audit:
+- Build a freestanding Wasm32 module with IR verification:
+  `build/alien --target wasm32-unknown-unknown --lib -O2 --wasm-embedded --verify-ir --file examples/wasm_embedded/dsp_signal.aln --out-obj /tmp/dsp_signal.wasm`
+- Run the 4-module Wasm32 build, size ratchet (`<= 6,200–6,800 B` raw / `<= 3,379 B` gzip-9), and live Node/V8 runtime audit:
   `build/alien-run --lib-dir lib tests/multi_target/wasm_embedded_example_test.aln`
-- Run the freestanding native ELF64 (`x86-64-linux` + `aarch64-linux` bare-metal `-nostdlib -static`, `qemu-aarch64`, negative fail-closed rejections, and AIR-L optimizer) suite:
-  `build/alien-run --lib-dir lib tests/multi_target/freestanding_lib_and_air_opt_test.aln`
 - Run the hostile 64-bit boundary fuzz (host Linux native ELF `--lib` + Wasm32) and `--gc-max-heap` / `ALIEN_MAX_HEAP` fail-closed OOM security gate (Linux x86-64 and AArch64):
   `build/alien-run --lib-dir lib tests/multi_target/embedded_maturity_security_test.aln`
 - Run the zero-drift `alien-lean` extraction check + Lean 4 kernel proof gate (24 public theorems across `InterlockFsm.lean` and `EmbeddedKitProofs.lean`, `-DwarningAsError=true` across all 7 modules, audited by `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard axioms only) + SHA-256 tamper gate:

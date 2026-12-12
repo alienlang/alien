@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 40 fns, 13 structs | 30 effectful]
-# effects: spawn=5
+# [Alien pure view (python) | 36 fns, 13 structs | 26 effectful]
+# effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -106,61 +106,12 @@ class AcrSession__Offer:
 
 # The two wire types are fixed together so data receives infer the payload
 # from the endpoint, not from an unrelated caller-chosen return annotation.
-# gate is an endpoint-local sentinel actor retired synchronously the instant
-# this endpoint consumes its peer's terminal DOWN, cleanly separating an
-# already-consumed DOWN from one still in flight in rt_acr_reap_actor.
 @dataclass(frozen=True)
 class AcrSession__SessionPeer(Generic[Incoming, Outgoing]):
     local: Pid[AcrSession__SessionWire[Incoming]]
     remote: Pid[AcrSession__SessionWire[Outgoing]]
     remote_id: Pid[str]
     capacity: int
-    gate: Pid[str]
-
-# Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
-# peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
-# local
-# !caps: !actors
-def acr_session__session_gate_loop(owner: Pid[str]) -> bool:
-    __xar_msg = recv()  # recv-match
-    match __xar_msg:
-        case _xa_m0 if _xa_m0 == sym("close"):
-            return True
-        case [_xa_m0, from_, _] if (_xa_m0 == sym("down") and al_equal(from_, owner)):
-            return True
-
-# Spawn a sentinel gate actor bound to owner's lifetime.
-# local
-# !caps: !actors
-def acr_session__session_spawn_gate(owner: Pid[str]) -> Pid[str]:
-    return spawn((lambda : (monitor(owner), acr_session__session_gate_loop(owner))[-1]), None)
-
-# Discard any unread mail in an exiting worker's private mailbox before retiring its gate
-# so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
-# local
-# !caps: !actors
-def acr_session__session_drain_all() -> bool:
-    __xar_msg = recv_timeout(0)  # recv-match
-    if __xar_msg is None:
-        return True
-    else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case _:
-                return acr_session__session_drain_all()
-
-# Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
-# nil before returning and zero stale notices or live-actor slots remain.
-# local
-# !caps: !actors
-def acr_session__session_retire_gate(gate: Pid[str]) -> bool:
-    if (not al_truthy(acr_session____acr_rt_pid_alive(gate))):
-        return True
-    else:
-        monitor(gate)
-        send(gate, sym("close"))
-        acr_session__await_down(gate)
-        return True
 
 # Start a local typed worker with an explicit per-lane credit window.
 # Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -171,17 +122,10 @@ def acr_session__session_spawn_bounded[Incoming, Outgoing, Ignored](capacity: in
     else:
         owner_id: Pid[str] = self()
         owner: Pid[AcrSession__SessionWire[Incoming]] = self()
-        owner_gate = acr_session__session_spawn_gate(owner_id)
         raw_peer = spawn(
             (lambda : (monitor(owner), (
                 lambda local:
-                    (
-                        lambda local_id:
-                            (
-                                lambda peer_gate:
-                                    (send(local, AcrSession__SessionAck(owner_id, capacity)), worker(acr_session__make_sessionpeer(local, owner, owner_id, capacity, peer_gate)), acr_session__session_drain_all(), acr_session__session_retire_gate(peer_gate))[-1]
-                            )(acr_session__session_spawn_gate(local_id))
-                    )(self())
+                    (send(local, AcrSession__SessionAck(owner_id, capacity)), worker(acr_session__make_sessionpeer(local, owner, owner_id, capacity)))[-1]
             )(self()))[-1]),
             None
         )
@@ -189,7 +133,7 @@ def acr_session__session_spawn_bounded[Incoming, Outgoing, Ignored](capacity: in
         peer: Pid[AcrSession__SessionWire[Outgoing]] = raw_peer
         monitor(peer)
         send(owner, AcrSession__SessionAck(peer_id, capacity))
-        return acr_session__make_sessionpeer(owner, peer, peer_id, capacity, owner_gate)
+        return acr_session__make_sessionpeer(owner, peer, peer_id, capacity)
 
 # Start a local typed worker with a default credit window of 2 per lane
 # (safe under ALIEN_ACR_MAX_MBOX=4).
@@ -286,14 +230,13 @@ def acr_session__session_return_credit[A, B](owner: Pid[AcrSession__SessionWire[
             return True
 
 # Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-# immediately if this endpoint's gate is already retired (peer DOWN already consumed).
+# immediately if the peer is already dead with its DOWN previously consumed.
 # local
 # !caps: !actors
 def acr_session__session_spend[A, B](endpoint: AcrSession__SessionPeer[A, B]) -> bool:
     owner = acr_session__sessionpeer_local(endpoint)
     peer = acr_session__sessionpeer_remote(endpoint)
-    gate = acr_session__sessionpeer_gate(endpoint)
-    if ((not al_equal(self(), owner)) or (not al_truthy(acr_session____acr_rt_pid_alive(gate)))):
+    if (not al_equal(self(), owner)):
         return None
     else:
         dead = (
@@ -318,19 +261,49 @@ def acr_session__session_spend[A, B](endpoint: AcrSession__SessionPeer[A, B]) ->
         if al_truthy(dead):
             return None
         else:
-            __xar_msg = recv()  # recv-match
-            match __xar_msg:
-                case AcrSession__SessionAck(from_, count) if al_equal(from_, peer):
-                    if (count > 1):
-                        send(owner, AcrSession__SessionAck(from_, al_wrap((count - 1))))
-                    return True
-                case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
-                    send(owner, AcrSession__SessionPeerDown(from_, reason))
-                    return None
-                case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
-                    acr_session__session_drain_acks(peer)
-                    send(owner, AcrSession__SessionPeerDown(from_, reason))
-                    return None
+            fast = (
+                lambda __xar_msg:
+                    (
+                        sym("none")
+                        if (__xar_msg is None)
+                        else (
+                            lambda __xar_m:
+                                (
+                                    (lambda from_, count: ((send(owner, AcrSession__SessionAck(from_, al_wrap((count - 1)))) if (count > 1) else None), sym("ok"))[-1])(__xar_m.from_, __xar_m.count)
+                                    if (isinstance(__xar_m, AcrSession__SessionAck) and (lambda from_, count: al_equal(from_, peer))(__xar_m.from_, __xar_m.count))
+                                    else (
+                                        (lambda from_, reason: (send(owner, AcrSession__SessionPeerDown(from_, reason)), sym("dead"))[-1])(__xar_m.from_, __xar_m.reason)
+                                        if (isinstance(__xar_m, AcrSession__SessionPeerDown) and (lambda from_, reason: al_equal(from_, peer))(__xar_m.from_, __xar_m.reason))
+                                        else (
+                                            (lambda from_, reason: (acr_session__session_drain_acks(peer), send(owner, AcrSession__SessionPeerDown(from_, reason)), sym("dead"))[-1])(head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda from_, reason: al_equal(from_, peer))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
+                                            else None
+                                        )
+                                    )
+                                )
+                        )(__xar_msg[1])
+                    )
+            )(recv_timeout(0))
+            if al_eq(fast, sym("ok")):
+                return True
+            elif al_eq(fast, sym("dead")):
+                return None
+            elif (not al_truthy(acr_session____acr_rt_pid_alive(peer))):
+                return None
+            else:
+                __xar_msg = recv()  # recv-match
+                match __xar_msg:
+                    case AcrSession__SessionAck(from_, count) if al_equal(from_, peer):
+                        if (count > 1):
+                            send(owner, AcrSession__SessionAck(from_, al_wrap((count - 1))))
+                        return True
+                    case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
+                        send(owner, AcrSession__SessionPeerDown(from_, reason))
+                        return None
+                    case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
+                        acr_session__session_drain_acks(peer)
+                        send(owner, AcrSession__SessionPeerDown(from_, reason))
+                        return None
 
 # Send a credited typed data step to the peer in a local session.
 # !caps: !actors
@@ -349,28 +322,56 @@ def acr_session__session_recv[A, B](endpoint: AcrSession__SessionPeer[A, B]) -> 
     peer = acr_session__sessionpeer_remote(endpoint)
     peer_id = acr_session__sessionpeer_remote_id(endpoint)
     cap = acr_session__sessionpeer_capacity(endpoint)
-    gate = acr_session__sessionpeer_gate(endpoint)
     if (not al_equal(self(), owner)):
         return acr_session__make_sessionclosed(sym("not-owner"))
-    elif (not al_truthy(acr_session____acr_rt_pid_alive(gate))):
-        return acr_session__make_sessionclosed(sym("closed"))
     else:
-        __xar_msg = recv()  # recv-match
-        match __xar_msg:
-            case AcrSession__SessionData(from_, value) if al_equal(from_, peer):
-                acr_session__session_return_credit(owner, peer, peer_id, cap)
-                return acr_session__make_sessionreply(value)
-            case AcrSession__Select(from_, _) if al_equal(from_, peer):
-                acr_session__session_return_credit(owner, peer, peer_id, cap)
-                return acr_session__make_sessionclosed(sym("protocol"))
-            case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
-                acr_session__session_drain_acks(peer)
-                acr_session__session_retire_gate(gate)
-                return acr_session__make_sessionclosed(reason)
-            case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
-                acr_session__session_drain_acks(peer)
-                acr_session__session_retire_gate(gate)
-                return acr_session__make_sessionclosed(reason)
+        queued = (
+            lambda __xar_msg:
+                (
+                    None
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda from_, value: (acr_session__session_return_credit(owner, peer, peer_id, cap), acr_session__make_sessionreply(value))[-1])(__xar_m.from_, __xar_m.value)
+                                if (isinstance(__xar_m, AcrSession__SessionData) and (lambda from_, value: al_equal(from_, peer))(__xar_m.from_, __xar_m.value))
+                                else (
+                                    (lambda from_: (acr_session__session_return_credit(owner, peer, peer_id, cap), acr_session__make_sessionclosed(sym("protocol")))[-1])(__xar_m.from_)
+                                    if (isinstance(__xar_m, AcrSession__Select) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                    else (
+                                        (lambda from_, reason: (acr_session__session_drain_acks(peer), acr_session__make_sessionclosed(reason))[-1])(__xar_m.from_, __xar_m.reason)
+                                        if (isinstance(__xar_m, AcrSession__SessionPeerDown) and (lambda from_, reason: al_equal(from_, peer))(__xar_m.from_, __xar_m.reason))
+                                        else (
+                                            (lambda from_, reason: (acr_session__session_drain_acks(peer), acr_session__make_sessionclosed(reason))[-1])(head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda from_, reason: al_equal(from_, peer))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
+                                            else None
+                                        )
+                                    )
+                                )
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(0))
+        if (not (queued is None)):
+            return queued
+        elif (not al_truthy(acr_session____acr_rt_pid_alive(peer))):
+            acr_session__session_drain_acks(peer)
+            return acr_session__make_sessionclosed(sym("closed"))
+        else:
+            __xar_msg = recv()  # recv-match
+            match __xar_msg:
+                case AcrSession__SessionData(from_, value) if al_equal(from_, peer):
+                    acr_session__session_return_credit(owner, peer, peer_id, cap)
+                    return acr_session__make_sessionreply(value)
+                case AcrSession__Select(from_, _) if al_equal(from_, peer):
+                    acr_session__session_return_credit(owner, peer, peer_id, cap)
+                    return acr_session__make_sessionclosed(sym("protocol"))
+                case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
+                    acr_session__session_drain_acks(peer)
+                    return acr_session__make_sessionclosed(reason)
+                case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
+                    acr_session__session_drain_acks(peer)
+                    return acr_session__make_sessionclosed(reason)
 
 # Choose the next branch (nil left, t right) for both session participants.
 # !caps: !actors
@@ -388,71 +389,137 @@ def acr_session__session_offer[A, B](endpoint: AcrSession__SessionPeer[A, B]) ->
     peer = acr_session__sessionpeer_remote(endpoint)
     peer_id = acr_session__sessionpeer_remote_id(endpoint)
     cap = acr_session__sessionpeer_capacity(endpoint)
-    gate = acr_session__sessionpeer_gate(endpoint)
     if (not al_equal(self(), owner)):
         return acr_session__make_sessionclosed(sym("not-owner"))
-    elif (not al_truthy(acr_session____acr_rt_pid_alive(gate))):
+    else:
+        queued = (
+            lambda __xar_msg:
+                (
+                    None
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda from_, right: (acr_session__session_return_credit(owner, peer, peer_id, cap), acr_session__make_offer(right))[-1])(__xar_m.from_, __xar_m.right)
+                                if (isinstance(__xar_m, AcrSession__Select) and (lambda from_, right: al_equal(from_, peer))(__xar_m.from_, __xar_m.right))
+                                else (
+                                    (lambda from_: (acr_session__session_return_credit(owner, peer, peer_id, cap), acr_session__make_sessionclosed(sym("protocol")))[-1])(__xar_m.from_)
+                                    if (isinstance(__xar_m, AcrSession__SessionData) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                    else (
+                                        (lambda from_, reason: (acr_session__session_drain_acks(peer), acr_session__make_sessionclosed(reason))[-1])(__xar_m.from_, __xar_m.reason)
+                                        if (isinstance(__xar_m, AcrSession__SessionPeerDown) and (lambda from_, reason: al_equal(from_, peer))(__xar_m.from_, __xar_m.reason))
+                                        else (
+                                            (lambda from_, reason: (acr_session__session_drain_acks(peer), acr_session__make_sessionclosed(reason))[-1])(head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda from_, reason: al_equal(from_, peer))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
+                                            else None
+                                        )
+                                    )
+                                )
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(0))
+        if (not (queued is None)):
+            return queued
+        elif (not al_truthy(acr_session____acr_rt_pid_alive(peer))):
+            acr_session__session_drain_acks(peer)
+            return acr_session__make_sessionclosed(sym("closed"))
+        else:
+            __xar_msg = recv()  # recv-match
+            match __xar_msg:
+                case AcrSession__Select(from_, right) if al_equal(from_, peer):
+                    acr_session__session_return_credit(owner, peer, peer_id, cap)
+                    return acr_session__make_offer(right)
+                case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
+                    acr_session__session_return_credit(owner, peer, peer_id, cap)
+                    return acr_session__make_sessionclosed(sym("protocol"))
+                case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
+                    acr_session__session_drain_acks(peer)
+                    return acr_session__make_sessionclosed(reason)
+                case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
+                    acr_session__session_drain_acks(peer)
+                    return acr_session__make_sessionclosed(reason)
+
+# Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+# SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
+# local
+# !caps: !actors
+def acr_session__session_join_peer[M](peer: Pid[M]) -> bool | AcrSession__SessionClosed:
+    step = (
+        lambda __xar_msg:
+            (
+                sym("empty")
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda from_, reason: (acr_session__session_drain_acks(peer), (True if al_eq(reason, sym("normal")) else acr_session__make_sessionclosed(reason)))[-1])(__xar_m.from_, __xar_m.reason)
+                            if (isinstance(__xar_m, AcrSession__SessionPeerDown) and (lambda from_, reason: al_equal(from_, peer))(__xar_m.from_, __xar_m.reason))
+                            else (
+                                (lambda from_, reason: (acr_session__session_drain_acks(peer), (True if al_eq(reason, sym("normal")) else acr_session__make_sessionclosed(reason)))[-1])(head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                                if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda from_, reason: al_equal(from_, peer))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
+                                else (
+                                    (lambda from_: sym("more"))(__xar_m.from_)
+                                    if (isinstance(__xar_m, AcrSession__SessionAck) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                    else (
+                                        (lambda from_: sym("more"))(__xar_m.from_)
+                                        if (isinstance(__xar_m, AcrSession__SessionPending) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                        else (
+                                            (lambda from_: sym("more"))(__xar_m.from_)
+                                            if (isinstance(__xar_m, AcrSession__SessionData) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                            else (
+                                                (lambda from_: sym("more"))(__xar_m.from_)
+                                                if (isinstance(__xar_m, AcrSession__Select) and (lambda from_: al_equal(from_, peer))(__xar_m.from_))
+                                                else None
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(0))
+    if al_eq(step, sym("more")):
+        return acr_session__session_join_peer(peer)
+    elif (not al_eq(step, sym("empty"))):
+        return step
+    elif (not al_truthy(acr_session____acr_rt_pid_alive(peer))):
+        acr_session__session_drain_acks(peer)
         return acr_session__make_sessionclosed(sym("closed"))
     else:
         __xar_msg = recv()  # recv-match
         match __xar_msg:
-            case AcrSession__Select(from_, right) if al_equal(from_, peer):
-                acr_session__session_return_credit(owner, peer, peer_id, cap)
-                return acr_session__make_offer(right)
-            case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
-                acr_session__session_return_credit(owner, peer, peer_id, cap)
-                return acr_session__make_sessionclosed(sym("protocol"))
             case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
                 acr_session__session_drain_acks(peer)
-                acr_session__session_retire_gate(gate)
-                return acr_session__make_sessionclosed(reason)
+                if al_eq(reason, sym("normal")):
+                    return True
+                else:
+                    return acr_session__make_sessionclosed(reason)
             case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
                 acr_session__session_drain_acks(peer)
-                acr_session__session_retire_gate(gate)
-                return acr_session__make_sessionclosed(reason)
-
-# Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
-# then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
-# local
-# !caps: !actors
-def acr_session__session_join_peer[M](peer: Pid[M], gate: Pid[str]) -> bool | AcrSession__SessionClosed:
-    __xar_msg = recv()  # recv-match
-    match __xar_msg:
-        case AcrSession__SessionPeerDown(from_, reason) if al_equal(from_, peer):
-            acr_session__session_drain_acks(peer)
-            acr_session__session_retire_gate(gate)
-            if al_eq(reason, sym("normal")):
-                return True
-            else:
-                return acr_session__make_sessionclosed(reason)
-        case [_xa_m0, from_, reason] if (_xa_m0 == sym("down") and al_equal(from_, peer)):
-            acr_session__session_drain_acks(peer)
-            acr_session__session_retire_gate(gate)
-            if al_eq(reason, sym("normal")):
-                return True
-            else:
-                return acr_session__make_sessionclosed(reason)
-        case AcrSession__SessionAck(from_, _) if al_equal(from_, peer):
-            return acr_session__session_join_peer(peer, gate)
-        case AcrSession__SessionPending(from_, _) if al_equal(from_, peer):
-            return acr_session__session_join_peer(peer, gate)
-        case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
-            return acr_session__session_join_peer(peer, gate)
-        case AcrSession__Select(from_, _) if al_equal(from_, peer):
-            return acr_session__session_join_peer(peer, gate)
+                if al_eq(reason, sym("normal")):
+                    return True
+                else:
+                    return acr_session__make_sessionclosed(reason)
+            case AcrSession__SessionAck(from_, _) if al_equal(from_, peer):
+                return acr_session__session_join_peer(peer)
+            case AcrSession__SessionPending(from_, _) if al_equal(from_, peer):
+                return acr_session__session_join_peer(peer)
+            case AcrSession__SessionData(from_, _) if al_equal(from_, peer):
+                return acr_session__session_join_peer(peer)
+            case AcrSession__Select(from_, _) if al_equal(from_, peer):
+                return acr_session__session_join_peer(peer)
 
 # Finish a local session cleanly when the owner ends on send/select, draining
 # remaining credits and consuming the peer's DOWN notice with zero stale messages.
 # !caps: !actors
 def acr_session__session_close[A, B](endpoint: AcrSession__SessionPeer[A, B]) -> bool | AcrSession__SessionClosed:
     peer = acr_session__sessionpeer_remote(endpoint)
-    gate = acr_session__sessionpeer_gate(endpoint)
     if (not al_equal(self(), acr_session__sessionpeer_local(endpoint))):
         return acr_session__make_sessionclosed(sym("not-owner"))
-    elif (not al_truthy(acr_session____acr_rt_pid_alive(gate))):
-        return acr_session__make_sessionclosed(sym("closed"))
     else:
-        return acr_session__session_join_peer(peer, gate)
+        return acr_session__session_join_peer(peer)
 
 # The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
 @dataclass(frozen=True)

@@ -363,8 +363,7 @@ private fun xaGtypJoinStrs(d1: Any?, d2: Any?): Any? {
         ((s1 == "pair" && s2 == "list") || (s2 == "pair" && s1 == "list")) -> {
             return "list"
         }
-        ((s1 == "vec" && xaTypIsStructP(s2) != null && xaTrdynCtyName(s2) == null) ||
-            (s2 == "vec" && xaTypIsStructP(s1) != null && xaTrdynCtyName(s1) == null)) -> {
+        ((s1 == "vec" && xaTypIsStructP(s2) != null) || (s2 == "vec" && xaTypIsStructP(s1) != null)) -> {
             return "vec"
         }
         else -> {

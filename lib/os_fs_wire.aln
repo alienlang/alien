@@ -1418,8 +1418,8 @@
           (cdr ds)))))
 
   (def os-fs-encode-commit-payload ((cp CommitPayload)) -> str
-    (let* ((ops (commitpayload-ops cp)) (cap0 (if (and (not (null ops)) (null (cdr ops))) (fx+ 256 (len (commitop-inline-bytes (car ops)))) 256)))
-      (strbuf-to-str (push-sync-deltas (push-u32-le (push-fence-list (push-u32-le (push-commit-ops (push-u32-le (push-u64-le (push-u8 (push-u8 (push-u64-le (push-u64-le (strbuf-push-str! (strbuf-push-str! (push-u64-le (strbuf-new cap0) (commitpayload-space-gen cp)) (commitpayload-prev-root-cid cp)) (commitpayload-root-cid cp)) (commitpayload-next-obj-id cp)) (commitpayload-obj-epoch cp)) (commitpayload-min-cls cp)) (commitpayload-sync-enabled cp)) (commitpayload-last-snap-op-seq cp)) (len ops)) ops) (len (commitpayload-fences cp))) (commitpayload-fences cp)) (len (commitpayload-sync-deltas cp))) (commitpayload-sync-deltas cp)))))
+    (strbuf-to-str
+      (push-sync-deltas (push-u32-le (push-fence-list (push-u32-le (push-commit-ops (push-u32-le (push-u64-le (push-u8 (push-u8 (push-u64-le (push-u64-le (strbuf-push-str! (strbuf-push-str! (push-u64-le (strbuf-new 256) (commitpayload-space-gen cp)) (commitpayload-prev-root-cid cp)) (commitpayload-root-cid cp)) (commitpayload-next-obj-id cp)) (commitpayload-obj-epoch cp)) (commitpayload-min-cls cp)) (commitpayload-sync-enabled cp)) (commitpayload-last-snap-op-seq cp)) (len (commitpayload-ops cp))) (commitpayload-ops cp)) (len (commitpayload-fences cp))) (commitpayload-fences cp)) (len (commitpayload-sync-deltas cp))) (commitpayload-sync-deltas cp))))
 
   (def- dec-commit-ops ((b str) (off i64) (end i64) (cnt i64) (acc (list CommitOp)))
       -> (res/Result (pair (list CommitOp) i64) str)
@@ -1718,14 +1718,15 @@
           (let ((nxt (if (fx= rem 0) ls (fx+ cur rlen))))
             (place-frames-loop (cdr frs) nxt ls le max-pad (if (fx= (len acc) 0) fr (cat acc fr))))))))
 
-  (def os-fs-plan-records-bytes ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
-    (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (end0 (fx+ cur-off rl0)) (rem0 (fx- log-end end0)))
-      (if (and (fx> rl0 0) (fx>= rem0 0) (or (fx= rem0 0) (and (fx>= rem0 32) (os-fs-pow2-p prog-unit) (fx= (fxand end0 (fx- prog-unit 1)) 0))))
-        (cons (if (fx= rem0 0) log-start end0) fr0)
-        (let* ((p1 (place-frames-loop frs cur-off log-start log-end max-pad "")) (c1 (car p1))
-               (apads (if (fx= c1 log-start) "" (os-fs-encode-pad-frames (os-fs-plan-pad-sizes c1 log-end prog-unit max-pad))))
-               (c2 (fx+ c1 (len apads))))
-          (cons (if (fx= c2 log-end) log-start c2) (if (fx= (len apads) 0) (cdr p1) (cat (cdr p1) apads)))))))
+  (def os-fs-plan-records-bytes ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64)
+                                 (prog-unit i64) (max-pad i64)) -> (pair i64 str)
+    (let* ((p1 (place-frames-loop frs cur-off log-start log-end max-pad ""))
+           (c1 (car p1))
+           (apads (if (fx= c1 log-start) ""
+                    (os-fs-encode-pad-frames (os-fs-plan-pad-sizes c1 log-end prog-unit max-pad))))
+           (c2 (fx+ c1 (len apads)))
+           (nxt (if (fx= c2 log-end) log-start c2)))
+      (cons nxt (if (fx= (len apads) 0) (cdr p1) (cat (cdr p1) apads)))))
 
   ;; Align an already-concatenated batch of records placed at cur-off against prog-unit & log-end.
   ;; Returns (pair (pair start-off next-off) full-bytes-including-wrap-and-align-pads).

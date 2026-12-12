@@ -136,7 +136,7 @@ typedef struct {
 /* A plain search gets RT_LT_PLAIN_BUDGET_SCALE times the cost of timing heuristic #0, clamped
  * to [BUDGET, MAX_BUDGET], for empirical timing-based selection across up to 32 candidates and classic cuBLAS. */
 #define RT_LT_PLAIN_BUDGET_NS UINT64_C(80000000)
-#define RT_LT_PLAIN_MAX_BUDGET_NS UINT64_C(800000000)
+#define RT_LT_PLAIN_MAX_BUDGET_NS UINT64_C(500000000)
 #define RT_LT_PLAIN_BUDGET_SCALE 32
 /* Earlier eager work may still be queued; wait this long for it before timing anything. */
 #define RT_LT_PLAIN_DRAIN_NS UINT64_C(200000000)
@@ -745,7 +745,6 @@ static uint64_t rt_lt_select_budget_ns(void) {
 /* Returns true when a cold cuBLASLt epilogue shape should run empirical autotuning immediately
  * (explicit LT_GEMM_PREPARE, PLAN_RUN warmup before CUDA Graph capture, or ALIEN_ML_LT_TUNE_MIN_HITS=1). */
 static bool rt_lt_should_tune_now(RtState *st, bool prepare) {
-    if (st->deterministic) return false;
     if (prepare) return true;
     if (rt_sym_gemm_no_stall_cache(st)) return false;
     return st->plan_warmup_dry || rt_lt_tune_min_hits(st) <= 1u;
@@ -798,7 +797,6 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
                              const RtSlot *b, const RtSlot *c_in, const RtLtHeuristic *candidates, int first, int count,
                              bool *prefer_classic_out) {
     if (prefer_classic_out) *prefer_classic_out = false;
-    if (st->deterministic) return first;
     RtLtKey key = e->key;
     if (!a || !b || a->dtype != key.dtype || b->dtype != key.dtype) return first;
     uint64_t output_elems = (uint64_t)key.m * key.n;
@@ -927,18 +925,15 @@ static bool rt_lt_wait_event(RtState *st, CUevent event, uint64_t deadline) {
     return false;
 }
 
-/* Plain candidates write the same output on the same stream: batched 4x for sub-ms shapes (<=5e11 FLOPs)
- * and ultra-lean 1+1 for large/frontier shapes (>5e11 FLOPs) to keep Blackwell TDP boost clocks cool. */
+/* Plain candidates write the same output on the same stream: 2 warmups + median of 5 GPU events.
+ * Stop polling at the deadline instead of synchronizing an arbitrarily long existing queue. */
 static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e,
                                  const RtSlot *a, const RtSlot *b, const RtSlot *out,
                                  const RtLtHeuristic *candidate, uint64_t deadline) {
     CudaApi *cu = &st->cu;
     RtLtKey key = e->key;
-    double flops = 2.0 * (double)key.m * (double)key.n * (double)key.k;
-    int batch_reps = (flops <= 5.0e11) ? 4 : 1;
-    int n_samples = (flops > 5.0e11) ? 1 : 3;
-    if (!rt_lt_budget_left(deadline)) return INFINITY;
-    {
+    for (int w = 0; w < RT_LT_TUNE_WARMUPS; ++w) {
+        if (!rt_lt_budget_left(deadline)) return INFINITY;
         cublasStatus_t status = candidate
             ? rt_lt_matmul_raw(st, bufs, e, (const void *)(uintptr_t)b->dev_ptr, a,
                                (void *)(uintptr_t)out->dev_ptr, &candidate->algo, candidate->workspace_size)
@@ -949,19 +944,17 @@ static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const 
             return INFINITY;
         }
     }
-    float samples[3];
-    for (int i = 0; i < n_samples; ++i) {
+    float samples[RT_LT_TUNE_SAMPLES];
+    for (int i = 0; i < RT_LT_TUNE_SAMPLES; ++i) {
         if (!rt_lt_budget_left(deadline) || !rt_lt_record_trial(st, bufs->plain_start)) return INFINITY;
-        for (int r = 0; r < batch_reps; ++r) {
-            cublasStatus_t status = candidate
-                ? rt_lt_matmul_raw(st, bufs, e, (const void *)(uintptr_t)b->dev_ptr, a,
-                                   (void *)(uintptr_t)out->dev_ptr, &candidate->algo, candidate->workspace_size)
-                : rt_cublas_classic_gemm(st, a, b, out, key.m, key.n, key.k, key.ta, key.tb, key.lda, key.ldb, key.ldc);
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                if (status != (cublasStatus_t)15 /* CUBLAS_STATUS_NOT_SUPPORTED */)
-                    st->poisoned = true;
-                return INFINITY;
-            }
+        cublasStatus_t status = candidate
+            ? rt_lt_matmul_raw(st, bufs, e, (const void *)(uintptr_t)b->dev_ptr, a,
+                               (void *)(uintptr_t)out->dev_ptr, &candidate->algo, candidate->workspace_size)
+            : rt_cublas_classic_gemm(st, a, b, out, key.m, key.n, key.k, key.ta, key.tb, key.lda, key.ldb, key.ldc);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            if (status != (cublasStatus_t)15 /* CUBLAS_STATUS_NOT_SUPPORTED */)
+                st->poisoned = true;
+            return INFINITY;
         }
         if (!rt_lt_budget_left(deadline) || !rt_lt_record_trial(st, bufs->plain_stop) ||
             !rt_lt_wait_event(st, bufs->plain_stop, deadline)) return INFINITY;
@@ -969,15 +962,9 @@ static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const 
             st->poisoned = true;
             return INFINITY;
         }
-        samples[i] /= (float)batch_reps;
         if (!(samples[i] > 0.0f && isfinite(samples[i]))) return INFINITY;
     }
-    if (n_samples == 1) return samples[0];
-    if (n_samples == 2) return samples[0] < samples[1] ? samples[0] : samples[1];
-    if (samples[0] > samples[1]) { float t = samples[0]; samples[0] = samples[1]; samples[1] = t; }
-    if (samples[1] > samples[2]) { float t = samples[1]; samples[1] = samples[2]; samples[2] = t; }
-    if (samples[0] > samples[1]) { float t = samples[0]; samples[0] = samples[1]; samples[1] = t; }
-    return samples[1];
+    return rt_lt_median5(samples);
 }
 
 /* Times the remaining Lt heuristics against the current best while a whole
@@ -997,7 +984,7 @@ static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, 
         uint64_t now = rt_lt_monotonic_ns();
         if (!now || now + cost_ns >= deadline) return; /* Never abandon a trial mid-flight. */
         float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cand, deadline);
-        if (ms < *best * 0.995f) {
+        if (ms < *best * 0.98f) {
             *best = ms;
             e->algo = cand->algo;
             e->workspace_size = cand->workspace_size;
@@ -1010,7 +997,6 @@ static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, 
  * cuBLAS. Earlier queued work drains first so it cannot eat the budget. */
 static RtLtTuneResult rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e,
                                        const RtSlot *a, const RtSlot *b, const RtSlot *out) {
-    if (st->deterministic) return RT_LT_TUNE_SETTLED;
     struct RtCublasLt *lt = st->cublaslt;
     RtLtKey key = e->key;
     uint64_t elems = (uint64_t)key.m * key.n;
@@ -1032,15 +1018,12 @@ static RtLtTuneResult rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEn
     uint64_t budget = cost > RT_LT_PLAIN_MAX_BUDGET_NS / RT_LT_PLAIN_BUDGET_SCALE
                           ? RT_LT_PLAIN_MAX_BUDGET_NS : cost * RT_LT_PLAIN_BUDGET_SCALE;
     uint64_t deadline = start + (budget > RT_LT_PLAIN_BUDGET_NS ? budget : RT_LT_PLAIN_BUDGET_NS);
-    bool is_blackwell_bf16 = (key.dtype == DT_BF16 &&
-                              st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_' &&
-                              strtoul(st->sm_arch + 3, NULL, 10) >= 100u);
-    float classic = (is_blackwell_bf16 || (key.tf32 && !st->cublas.cublasGemmEx))
+    float classic = (key.tf32 && !st->cublas.cublasGemmEx)
                         ? INFINITY
                         : rt_lt_measure_plain(st, bufs, e, a, b, out, NULL, deadline);
     if (st->poisoned) return RT_LT_TUNE_SETTLED;
     rt_lt_search_plain(st, bufs, e, a, b, out, &top, &best, cost, deadline);
-    if (!st->poisoned) e->prefer_classic = classic < best * 0.995f;
+    if (!st->poisoned) e->prefer_classic = classic < best * 0.98f;
     return RT_LT_TUNE_SETTLED;
 }
 
@@ -1177,7 +1160,7 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
 static bool rt_lt_maybe_tune_hot(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *hit, bool force,
                                  const RtSlot *a, const RtSlot *b, const RtSlot *c_in, RtSlot *bias, RtSlot *aux,
                                  char *errcode, char *errbuf, size_t errsz) {
-    if (!hit || hit->tune_done || st->cu.is_capturing || !bufs || st->deterministic) return true;
+    if (!hit || hit->tune_done || st->cu.is_capturing || !bufs) return true;
     if (!force && rt_sym_gemm_no_stall_cache(st)) {
         hit->tune_done = true;
         return true;
@@ -1588,10 +1571,10 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
     RtLtStreamBufs *bufs = NULL;
     if (!st->cu.is_capturing) {
         /* Repeated sweeps with dozens of distinct shapes are not hot reuse.
-         * Promote to empirical autotuning once hit reaches rt_lt_tune_min_hits(st) (default 2). */
-        if (!hit->tune_done && !st->deterministic)
+         * Preserve heuristic-only service until the third nearby call. */
+        if (!hit->tune_done)
             hit->hot_calls = last && tick - last <= RT_LT_PLAIN_HOT_WINDOW ? hit->hot_calls + 1 : 1;
-        bool tune = !st->deterministic && !hit->tune_done && hit->hot_calls >= rt_lt_tune_min_hits(st) && !rt_sym_gemm_no_stall_cache(st);
+        bool tune = !hit->tune_done && hit->hot_calls >= 3 && !rt_sym_gemm_no_stall_cache(st);
         if (tune || (!hit->prefer_classic && hit->workspace_size)) {
             char details[256];
             bufs = rt_lt_stream_bufs(st, details, sizeof(details));

@@ -178,7 +178,7 @@
              (x (if (or (fx= c id) (and last (fx> c id))) (if (f64= w 0.0) 1.0 (f64sqrt w)) 0.0)))
         (null-vector d labels id last (fx+ u 1) n (put a u x)))))
 
-  ;; Appends an exact nullspace direction or computes the next projected power mode (self-tail-recursive).
+  ;; Appends an exact nullspace direction or computes the next projected power mode.
   (def- modes ((k Kernel) (labels i32-vec) (components i64) (j i64) (count i64) (tol f64) (steps i64)
                (vectors (!vec f64-vec))) -> (r/Result Basis str)
     (let ((n (kernel-n k)))
@@ -187,16 +187,11 @@
              (let* ((a (null-vector (kernel-degree k) labels j (fx= j (fx- count 1)) 0 n (f64-vec-make n 0.0)))
                     (v (combine (f64/ 1.0 (f64sqrt (dot 0.0 a a 0 n))) 0.0 a a 0 n (f64-vec-make n 0.0))))
                (modes k labels components (fx+ j 1) count tol steps (put vectors j v))))
-            (t (let ((snap vectors))
-                 (match (numeric-mode k j count tol steps snap)
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok v)
-                    (modes k labels components (fx+ j 1) count tol steps
-                      (copy-mode snap j v 0 count (vec-make count v))))))))))
+            (t (numeric-mode k labels components j count tol steps vectors)))))
 
-  ;; Computes one projected power mode against read-only basis snapshot vectors.
-  (def- numeric-mode ((k Kernel) (j i64) (count i64) (tol f64) (steps i64)
-                      (vectors (vec f64-vec))) -> (r/Result f64-vec str)
+  ;; Uses a read-only snapshot of the small basis handle to keep subsequent appends affine.
+  (def- numeric-mode ((k Kernel) (labels i32-vec) (components i64) (j i64) (count i64) (tol f64) (steps i64)
+                     (vectors (vec f64-vec))) -> (r/Result Basis str)
     (let* ((n (kernel-n k)) (guess (seed j 0 n (f64-vec-make n 0.0)))
            (x (project guess vectors j n))
            (start (if (f64< (dot 0.0 x x 0 n) 1e-12)
@@ -205,7 +200,9 @@
            (target (f64/ tol (f64 (fx* 4 count)))) (inner (if (f64< target 6e-16) 6e-16 target)))
       (match (power k vectors j start inner steps)
         ((r/Err e) (r/Err e))
-        ((r/Ok v) (r/Ok (fiedler-vector v))))))
+        ((r/Ok v)
+         (modes k labels components (fx+ j 1) count tol steps
+           (copy-mode vectors j (fiedler-vector v) 0 count (vec-make count guess)))))))
 
   ;; Copies the small vector of column handles while appending one completed column.
   (def- copy-mode ((a (vec f64-vec)) (j i64) (v f64-vec) (i i64) (n i64) (out (!vec f64-vec))) -> (!vec f64-vec)
@@ -228,41 +225,34 @@
   (def- eye ((a !f64-vec) (m i64) (i i64)) -> !f64-vec
     (if (fx= i m) a (eye (put a (fx+ (fx* i m) i) 1.0) m (fx+ i 1))))
 
-  ;; Accumulates one right-hand Givens rotation into eigenvector matrix q.
-  (def- jacobi-q-rows ((q !f64-vec) (m i64) (i i64) (a i64) (b i64) (c f64) (s f64)) -> !f64-vec
-    (if (fx= i m) q
+  ;; Applies one symmetric similarity and accumulates its right-hand rotation.
+  (def- jacobi-rows ((h !f64-vec) (q !f64-vec) (m i64) (i i64) (a i64) (b i64) (c f64) (s f64) (tangent f64) (rounds i64))
+    -> (values f64-vec f64-vec)
+    (if (fx= i m)
+      (let* ((aa (fx+ (fx* a m) a)) (bb (fx+ (fx* b m) b)) (ab (fx+ (fx* a m) b)) (ba (fx+ (fx* b m) a))
+             (d (f64* tangent (f64-vec-ref h ab))) (x (f64- (f64-vec-ref h aa) d)) (y (f64+ (f64-vec-ref h bb) d)))
+        (jacobi (put (put (put (put h aa x) bb y) ab 0.0) ba 0.0) q m a (fx+ b 1) rounds t))
       (let* ((ia (fx+ (fx* i m) a)) (ib (fx+ (fx* i m) b))
-             (u (f64-vec-ref q ia)) (v (f64-vec-ref q ib)))
-        (jacobi-q-rows (put (put q ia (f64- (f64* c u) (f64* s v))) ib (f64+ (f64* s u) (f64* c v)))
-          m (fx+ i 1) a b c s))))
+             (u (f64-vec-ref q ia)) (v (f64-vec-ref q ib))
+             ((q !f64-vec) (put (put q ia (f64- (f64* c u) (f64* s v))) ib (f64+ (f64* s u) (f64* c v)))))
+        (if (or (fx= i a) (fx= i b)) (jacobi-rows h q m (fx+ i 1) a b c s tangent rounds)
+          (let* ((x (f64-vec-ref h ia)) (y (f64-vec-ref h ib))
+                 (ra (f64- (f64* c x) (f64* s y))) (rb (f64+ (f64* s x) (f64* c y))))
+            (jacobi-rows (put (put (put (put h ia ra) ib rb) (fx+ (fx* a m) i) ra) (fx+ (fx* b m) i) rb)
+              q m (fx+ i 1) a b c s tangent rounds))))))
 
-  ;; Applies one symmetric off-diagonal similarity rotation to Rayleigh matrix h.
-  (def- jacobi-h-rows ((h !f64-vec) (m i64) (i i64) (a i64) (b i64) (c f64) (s f64)) -> !f64-vec
-    (cond
-      ((fx= i m) h)
-      ((or (fx= i a) (fx= i b)) (jacobi-h-rows h m (fx+ i 1) a b c s))
-      (t (let* ((ia (fx+ (fx* i m) a)) (ib (fx+ (fx* i m) b))
-                (x (f64-vec-ref h ia)) (y (f64-vec-ref h ib))
-                (ra (f64- (f64* c x) (f64* s y))) (rb (f64+ (f64* s x) (f64* c y))))
-           (jacobi-h-rows (put (put (put (put h ia ra) ib rb) (fx+ (fx* a m) i) ra) (fx+ (fx* b m) i) rb)
-             m (fx+ i 1) a b c s)))))
-
-  ;; Cyclic Jacobi diagonalizes the small Rayleigh matrix deterministically (self-tail-recursive, O(1) stack).
+  ;; Cyclic Jacobi diagonalizes the small Rayleigh matrix deterministically.
   (def- jacobi ((h !f64-vec) (q !f64-vec) (m i64) (a i64) (b i64) (rounds i64) (changed bool)) -> (values f64-vec f64-vec)
     (cond ((fx>= a (fx- m 1))
            (if (and changed (fx> rounds 1)) (jacobi h q m 0 1 (fx- rounds 1) nil) (values h q)))
           ((fx= b m) (jacobi h q m (fx+ a 1) (fx+ a 2) rounds changed))
-          (t (let* ((ab (fx+ (fx* a m) b)) (x (f64-vec-ref h ab)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+          (t (let* ((x (f64-vec-ref h (fx+ (fx* a m) b))) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
                (if (f64< ax 1e-16) (jacobi h q m a (fx+ b 1) rounds changed)
-                 (let* ((aa (fx+ (fx* a m) a)) (bb (fx+ (fx* b m) b)) (ba (fx+ (fx* b m) a))
-                        (delta (f64- (f64-vec-ref h bb) (f64-vec-ref h aa)))
+                 (let* ((delta (f64- (f64-vec-ref h (fx+ (fx* b m) b)) (f64-vec-ref h (fx+ (fx* a m) a))))
                         (tau (f64/ delta (f64* 2.0 x))) (abs-t (if (f64< tau 0.0) (f64- 0.0 tau) tau))
                         (r (f64/ (if (f64< tau 0.0) -1.0 1.0) (f64+ abs-t (f64sqrt (f64+ 1.0 (f64* tau tau))))))
-                        (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* r r))))) (s (f64* c r))
-                        (d (f64* r x)) (hx (f64- (f64-vec-ref h aa) d)) (hy (f64+ (f64-vec-ref h bb) d))
-                        ((q1 !f64-vec) (jacobi-q-rows q m 0 a b c s))
-                        ((h1 !f64-vec) (jacobi-h-rows h m 0 a b c s)))
-                   (jacobi (put (put (put (put h1 aa hx) bb hy) ab 0.0) ba 0.0) q1 m a (fx+ b 1) rounds t)))))))
+                        (c (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* r r))))))
+                   (jacobi-rows h q m 0 a b c (f64* c r) r rounds)))))))
 
   ;; Materializes the small Ritz diagonal with tiny negative roundoff clipped to the PSD bound.
   (def- diagonal ((h f64-vec) (m i64) (i i64) (v !f64-vec)) -> f64-vec
@@ -455,41 +445,38 @@
   (def- copy-row ((a f64-vec) (p i64) (q i64) (end i64) (out !f64-vec)) -> !f64-vec
     (if (fx= p end) out (copy-row a (fx+ p 1) (fx+ q 1) end (put out q (f64-vec-ref a p)))))
 
-  ;; Updates minimum squared distance from every point to the newly installed seed.
-  (def- min-dist-update ((a f64-vec) (n i64) (k i64) (picked i64) (u i64) (d !f64-vec)) -> !f64-vec
-    (if (fx= u n) d
+  ;; Keeps the smallest squared distance to the latest or any previous seed.
+  (def- min-distance ((a f64-vec) (n i64) (k i64) (picked i64) (u i64) (s f64) (d !f64-vec)
+                      (labels !i32-vec) (centers !f64-vec) (j i64) (rng-state i64) (steps i64)) -> (r/Result i32-vec str)
+    (if (fx= u n) (seed-next a n k d labels centers j rng-state s steps)
       (let* ((p (fx* u k)) (x (squared-distance a a p (fx* picked k) (fx+ p k) 0.0))
-             (prev (f64-vec-ref d u)))
-        (min-dist-update a n k picked (fx+ u 1) (if (f64< x prev) (put d u x) d)))))
+             (prev (f64-vec-ref d u)) (v (if (f64< x prev) x prev)))
+        (min-distance a n k picked (fx+ u 1) (f64+ s v) (put d u v) labels centers j rng-state steps))))
 
-  ;; Sums D-squared mass over borrowed distance vector d.
-  (def- sum-dist ((d &f64-vec) (u i64) (n i64) (s f64)) -> f64
-    (if (fx= u n) s (sum-dist d (fx+ u 1) n (f64+ s (f64-vec-ref d u)))))
-
-  ;; Samples the next unseeded point proportional to D-squared mass over borrowed arrays.
-  (def- sample-idx ((d &f64-vec) (labels &i32-vec) (n i64) (roll f64) (sum f64) (u i64) (fallback i64)) -> i64
-    (cond
-      ((fx= u n) fallback)
-      ((fx>= (i32-vec-ref labels u) 0) (sample-idx d labels n roll sum (fx+ u 1) fallback))
-      (t (let ((s (f64+ sum (f64-vec-ref d u))))
-           (if (f64< roll s) u (sample-idx d labels n roll s (fx+ u 1) u))))))
-
-  ;; Seeds k-means++ centers iteratively in O(1) stack, then starts Lloyd refinement.
-  (def- seed-loop ((a f64-vec) (n i64) (k i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
-                   (j i64) (state i64) (steps i64)) -> (r/Result i32-vec str)
+  ;; Samples a center by its D-squared mass without first consuming the ownership of scratch.
+  (def- seed-next ((a f64-vec) (n i64) (k i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
+                   (j i64) (state i64) (mass f64) (steps i64)) -> (r/Result i32-vec str)
     (if (fx= j k) (lloyd a n k centers labels (fx+ steps 1))
-      (let* ((mass (sum-dist d 0 n 0.0)) (s (rng state))
-             (roll (f64* mass (f64/ (f64 s) 4294967296.0)))
-             (u (sample-idx d labels n roll 0.0 0 -1)) (p (fx* u k)))
-        (seed-loop a n k (min-dist-update a n k u 0 d) (put labels u j)
-          (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) s steps))))
+      (let* ((s (rng state)) (roll (f64* mass (f64/ (f64 s) 4294967296.0))))
+        (sample-next a n k d labels centers j s roll 0.0 0 -1 steps))))
 
-  ;; Records the initial seed and enters the self-tail-recursive k-means++ seeding loop.
+  ;; Affine sampling carries the distance and label arrays into the next seeding pass.
+  (def- sample-next ((a f64-vec) (n i64) (k i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
+                     (j i64) (state i64) (roll f64) (sum f64) (u i64) (fallback i64) (steps i64)) -> (r/Result i32-vec str)
+    (cond
+      ((fx= u n) (install-seed a n k fallback d labels centers j state steps))
+      ((fx>= (i32-vec-ref labels u) 0)
+       (sample-next a n k d labels centers j state roll sum (fx+ u 1) fallback steps))
+      (t
+       (let ((s (f64+ sum (f64-vec-ref d u))))
+         (if (f64< roll s) (install-seed a n k u d labels centers j state steps)
+           (sample-next a n k d labels centers j state roll s (fx+ u 1) u steps))))))
+
+  ;; Records a seed owner so equal-distance ties keep identical seed rows in distinct groups.
   (def- install-seed ((a f64-vec) (n i64) (k i64) (u i64) (d !f64-vec) (labels !i32-vec) (centers !f64-vec)
                       (j i64) (state i64) (steps i64)) -> (r/Result i32-vec str)
     (let ((p (fx* u k)))
-      (seed-loop a n k (min-dist-update a n k u 0 d) (put labels u j)
-        (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) state steps)))
+      (min-distance a n k u 0 0.0 d (put labels u j) (copy-row a p (fx* j k) (fx+ p k) centers) (fx+ j 1) state steps)))
 
   ;; Chooses a closest center, preferring the old label only on exact ties.
   (def- closest ((a f64-vec) (b f64-vec) (p i64) (end i64) (k i64) (j i64) (old i64) (best i64) (s f64)) -> i64
@@ -502,58 +489,36 @@
     (if (fx= p end) b
       (add-row a (fx+ p 1) end (fx+ q 1) (put b q (f64+ (f64-vec-ref a p) (f64-vec-ref b q))))))
 
-  ;; Assigns every vertex to its closest center, writing new labels into next-labels.
-  (def- assign-labels ((a f64-vec) (n i64) (k i64) (centers f64-vec) (old &i32-vec) (u i64) (next !i32-vec)) -> !i32-vec
-    (if (fx= u n) next
-      (let* ((p (fx* u k)) (o (i32-vec-ref old u)))
-        (assign-labels a n k centers old (fx+ u 1) (put next u (closest a centers p (fx+ p k) k 0 o 0 1e200))))))
+  ;; Collects means in vertex order and detects exact membership convergence.
+  (def- assign ((a f64-vec) (n i64) (k i64) (centers f64-vec) (u i64) (changed bool) (steps i64)
+                 (labels !i32-vec) (counts !i32-vec) (acc !f64-vec)) -> (r/Result i32-vec str)
+    (if (fx= u n)
+      (means a n k labels counts acc 0 changed steps)
+      (let* ((p (fx* u k)) (end (fx+ p k)) (old (i32-vec-ref labels u))
+             (next (closest a centers p end k 0 old 0 1e200)))
+        (assign a n k centers (fx+ u 1) (or changed (not (fx= next old))) steps (put labels u next)
+          (put counts next (fx+ 1 (i32-vec-ref counts next))) (add-row a p end (fx* next k) acc)))))
 
-  ;; True when any vertex changed cluster assignment between old and next.
-  (def- labels-changed? ((old &i32-vec) (next &i32-vec) (u i64) (n i64)) -> bool
-    (cond ((fx= u n) nil)
-          ((not (fx= (i32-vec-ref old u) (i32-vec-ref next u))) t)
-          (t (labels-changed? old next (fx+ u 1) n))))
+  ;; Rejects empty clusters and divides each accumulated coordinate once per Lloyd pass.
+  (def- means ((a f64-vec) (n i64) (k i64) (labels !i32-vec) (counts !i32-vec) (acc !f64-vec)
+                (j i64) (changed bool) (steps i64)) -> (r/Result i32-vec str)
+    (cond ((fx= j k) (cond ((not changed) (r/Ok labels))
+                          ((fx= steps 1) (r/Err "graph: spectral k-means did not converge"))
+                          (t (lloyd a n k acc labels (fx- steps 1)))))
+          (t (let ((c (i32-vec-ref counts j)))
+               (if (fx= c 0) (r/Err "graph: spectral k-means produced an empty cluster")
+                 (mean-row a n k labels counts acc j 0 (f64 c) changed steps))))))
 
-  ;; Counts cluster sizes from assigned labels.
-  (def- count-clusters ((labels &i32-vec) (u i64) (n i64) (counts !i32-vec)) -> !i32-vec
-    (if (fx= u n) counts
-      (let ((c (i32-vec-ref labels u)))
-        (count-clusters labels (fx+ u 1) n (put counts c (fx+ 1 (i32-vec-ref counts c)))))))
+  ;; Finishes one centroid and advances the outer cluster loop.
+  (def- mean-row ((a f64-vec) (n i64) (k i64) (labels !i32-vec) (counts !i32-vec) (acc !f64-vec)
+                   (j i64) (i i64) (d f64) (changed bool) (steps i64)) -> (r/Result i32-vec str)
+    (if (fx= i k) (means a n k labels counts acc (fx+ j 1) changed steps)
+      (let ((p (fx+ (fx* j k) i)))
+        (mean-row a n k labels counts (put acc p (f64/ (f64-vec-ref acc p) d)) j (fx+ i 1) d changed steps))))
 
-  ;; True when any cluster in [j..k) has zero assigned vertices.
-  (def- has-empty-cluster? ((counts &i32-vec) (j i64) (k i64)) -> bool
-    (cond ((fx= j k) nil)
-          ((fx= (i32-vec-ref counts j) 0) t)
-          (t (has-empty-cluster? counts (fx+ j 1) k))))
-
-  ;; Accumulates coordinate sums for all vertices into row-major centroid buffer acc.
-  (def- sum-clusters ((a f64-vec) (labels &i32-vec) (u i64) (n i64) (k i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx= u n) acc
-      (let* ((p (fx* u k)) (c (i32-vec-ref labels u)))
-        (sum-clusters a labels (fx+ u 1) n k (add-row a p (fx+ p k) (fx* c k) acc)))))
-
-  ;; Divides one centroid row by its cluster size.
-  (def- scale-row ((acc !f64-vec) (p i64) (end i64) (d f64)) -> !f64-vec
-    (if (fx= p end) acc (scale-row (put acc p (f64/ (f64-vec-ref acc p) d)) (fx+ p 1) end d)))
-
-  ;; Divides every accumulated centroid row by its cluster size.
-  (def- divide-means ((counts &i32-vec) (j i64) (k i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx= j k) acc
-      (let ((base (fx* j k)))
-        (divide-means counts (fx+ j 1) k (scale-row acc base (fx+ base k) (f64 (i32-vec-ref counts j)))))))
-
-  ;; Runs deterministic batch updates of all centroids in O(1) stack (self-tail-recursive).
+  ;; Runs one deterministic batch update of all centroids.
   (def- lloyd ((a f64-vec) (n i64) (k i64) (centers f64-vec) (labels !i32-vec) (steps i64)) -> (r/Result i32-vec str)
-    (let* (((next !i32-vec) (assign-labels a n k centers labels 0 (i32-vec-make n 0)))
-           (changed (labels-changed? labels next 0 n))
-           ((counts !i32-vec) (count-clusters next 0 n (i32-vec-make k 0))))
-      (cond
-        ((has-empty-cluster? counts 0 k) (r/Err "graph: spectral k-means produced an empty cluster"))
-        ((not changed) (r/Ok next))
-        ((fx= steps 1) (r/Err "graph: spectral k-means did not converge"))
-        (t (let* (((acc !f64-vec) (sum-clusters a next 0 n k (f64-vec-make (fx* k k) 0.0)))
-                  ((means !f64-vec) (divide-means counts 0 k acc)))
-             (lloyd a n k means next (fx- steps 1)))))))
+    (assign a n k centers 0 nil steps labels (i32-vec-make k 0) (f64-vec-make (fx* k k) 0.0)))
 
   ;; Embeds the lowest k normalized Laplacian modes and clusters the rows using seeded k-means++.
   (def (graph-spectral-cluster a) ((raw a) (clusters int) (tol f64) (iterations int) (random-seed int))

@@ -370,10 +370,13 @@
                    (<= -1000000000 dim) (<= dim 1000000000)
                    (<= -1000000000 dpr-q4) (<= dpr-q4 1000000000)))
     (ensures (and (<= 1 result) (<= result 4096)))
-    (let* ((d (if (fx< dim lo) lo (if (fx> dim hi) hi dim)))
-           (q (if (fx< dpr-q4 16) 16 (if (fx> dpr-q4 48) 48 dpr-q4)))
-           (px (fx/ (fx* d q) 16)))
-      (if (fx< px 1) 1 (if (fx> px 4096) 4096 px))))
+    (let* ((d (cond ((< dim lo) lo) ((> dim hi) hi) (t dim)))
+           (q (cond ((< dpr-q4 16) 16) ((> dpr-q4 48) 48) (t dpr-q4)))
+           (px (/ (* d q) 16)))
+      (cond
+        ((< px 1) 1)
+        ((> px 4096) 4096)
+        (t px))))
 
   ;; Strip-scroll blit bounds guard: verifies 0 <= dy < h and exposed strip [strip-y, strip-y + strip-h)
   ;; lies strictly within [0, h] with exact strip height dy.
@@ -389,11 +392,10 @@
                            (<= 0 strip-y) (<= 0 strip-h)
                            (= strip-h dy)
                            (<= (+ strip-y strip-h) h)))))
-    (if (and (fx<= 0 dy) (fx< dy h)
-             (fx<= 0 strip-y) (fx<= 0 strip-h)
-             (fx= strip-h dy)
-             (fx<= strip-y h)
-             (fx<= (fx+ strip-y strip-h) h))
+    (if (and (<= 0 dy) (< dy h)
+             (<= 0 strip-y) (<= 0 strip-h)
+             (= strip-h dy)
+             (<= (+ strip-y strip-h) h))
       1
       0))
 
@@ -454,11 +456,12 @@
                    (<= 1 dr) (< dr ph)
                    (<= 1 u) (<= u 48)))
     (ensures (and (<= 0 result) (<= result (- ph dr)) (<= result ph)))
-    (if (fx> u 0)
-      (let* ((e (fx- ph dr))
-             (r0 (fx* (fx/ e u) u)))
-        (if (fx< r0 0) 0 (if (fx> r0 e) e r0)))
-      0))
+    (let* ((e (- ph dr))
+           (r0 (* (/ e u) u)))
+      (cond
+        ((< r0 0) 0)
+        ((> r0 e) e)
+        (t r0))))
 
   ;; JBC try-scalar-dom fuel equivalence guard: deducts 4*k + 7 ticks for k >= 0 loop iterations,
   ;; requiring strictly positive remaining fuel (>= 1) to match generic VM HALT fuel > 0 check.
@@ -523,10 +526,10 @@
                       (< count 0) (>= count 8)
                       (< total-bytes 0) (< add-bytes 0)
                       (> (+ total-bytes add-bytes) 524288))))
-    (if (and (fx<= 0 count) (fx< count 8)
-             (fx<= 0 total-bytes) (fx<= 0 add-bytes)
-             (fx<= total-bytes 524288)
-             (fx<= add-bytes (fx- 524288 total-bytes)))
+    (if (and (<= 0 count) (< count 8)
+             (<= 0 total-bytes) (<= 0 add-bytes)
+             (<= total-bytes 524288)
+             (<= add-bytes (- 524288 total-bytes)))
       1
       0))
 
@@ -545,10 +548,10 @@
                       (< count 0) (>= count 24)
                       (< total-px 0) (< add-px 0)
                       (> (+ total-px add-px) 4194304))))
-    (if (and (fx<= 0 count) (fx< count 24)
-             (fx<= 0 total-px) (fx<= 0 add-px)
-             (fx<= total-px 4194304)
-             (fx<= add-px (fx- 4194304 total-px)))
+    (if (and (<= 0 count) (< count 24)
+             (<= 0 total-px) (<= 0 add-px)
+             (<= total-px 4194304)
+             (<= add-px (- 4194304 total-px)))
       1
       0))
 
@@ -564,11 +567,11 @@
                            (<= max-dim 4096)
                            (<= (* w h) 4194304)
                            (<= (* (* w h) 4) 16777216)))))
-    (if (or (fx< max-dim 1) (fx> max-dim 4096))
-      0
-      (if (or (fx< w 1) (fx> w max-dim) (fx< h 1) (fx> h max-dim))
-        0
-        (if (fx<= (fx* w h) 4194304) 1 0))))
+    (cond
+      ((or (< max-dim 1) (> max-dim 4096)) 0)
+      ((or (< w 1) (> w max-dim) (< h 1) (> h max-dim)) 0)
+      ((<= (* w h) 4194304) 1)
+      (t 0)))
 
   ;; Form submission URL scheme-lock and length guard: permits only HTTP(2)/HTTPS(1) and 1 <= len <= 4096.
   ;; Blocks javascript:/file:/data:/aml: scheme escalation on form submission.
@@ -1223,28 +1226,15 @@
                            (<= -65536 min-px) (<= min-px max-px) (<= max-px 65536)
                            (or (= is-root 0) (= is-fs 0) (and (= min-px 6) (= max-px 96)))
                            (<= min-px out-px) (<= out-px max-px)))))
-    (if (and (<= 1 in-b)
-          (<= in-b 512)
-          (<= 0 depth)
-          (<= depth 8)
-          (<= 0 ops)
-          (<= ops 32)
-          (<= 0 opk)
-          (<= opk 5)
-          (<= is-root odim)
-          (<= -65536 min-px)
-          (<= min-px max-px)
-          (<= max-px 65536)
-          (<= min-px out-px)
-          (<= out-px max-px)
-          (<= (- -16777216 (* ldim 34342961152)) lhs)
-          (<= lhs (+ 16777216 (* ldim 34342961152)))
-          (<= (- -16777216 (* rdim 34342961152)) rhs)
-          (<= rhs (+ 16777216 (* rdim 34342961152)))
-          (<= (- -16777216 (* odim 34342961152)) res-q16)
-          (<= res-q16 (+ 16777216 (* odim 34342961152)))
-          (or (= is-root 0) (= is-fs 0) (and (= min-px 6) (= max-px 96)))
-          (or (and (>= res-q16 0)
+    (if (and (<= 1 in-b) (<= in-b 512) (<= 0 depth) (<= depth 8) (<= 0 ops) (<= ops 32)
+             (<= 0 opk) (<= opk 5) (<= is-root odim)
+             (<= -65536 min-px) (<= min-px max-px) (<= max-px 65536)
+             (<= min-px out-px) (<= out-px max-px)
+             (<= (- -16777216 (* ldim 34342961152)) lhs) (<= lhs (+ 16777216 (* ldim 34342961152)))
+             (<= (- -16777216 (* rdim 34342961152)) rhs) (<= rhs (+ 16777216 (* rdim 34342961152)))
+             (<= (- -16777216 (* odim 34342961152)) res-q16) (<= res-q16 (+ 16777216 (* odim 34342961152)))
+             (or (= is-root 0) (= is-fs 0) (and (= min-px 6) (= max-px 96))))
+      (if (or (and (>= res-q16 0)
                    (or (and (< (/ res-q16 65536) min-px) (= out-px min-px))
                        (and (> (/ res-q16 65536) max-px) (= out-px max-px))
                        (and (<= min-px (/ res-q16 65536)) (<= (/ res-q16 65536) max-px) (= out-px (/ res-q16 65536)))))
@@ -1252,27 +1242,25 @@
                    (or (and (< (- 0 (/ (- 0 res-q16) 65536)) min-px) (= out-px min-px))
                        (and (> (- 0 (/ (- 0 res-q16) 65536)) max-px) (= out-px max-px))
                        (and (<= min-px (- 0 (/ (- 0 res-q16) 65536))) (<= (- 0 (/ (- 0 res-q16) 65536)) max-px)
-                            (= out-px (- 0 (/ (- 0 res-q16) 65536))))))))
-      (cond
-        ((= ops 0) (if (and (= res-q16 lhs) (= odim ldim)) 1 0))
-        ((= opk 0) (if (and (= ldim rdim) (= odim ldim) (= res-q16 (+ lhs rhs))) 1 0))
-        ((= opk 1) (if (and (= ldim rdim) (= odim ldim) (= res-q16 (- lhs rhs))) 1 0))
-        ((= opk 2)
-         (if (and (<= (+ ldim rdim) 1) (= odim (+ ldim rdim))
-                  (or (and (>= (* lhs rhs) 0) (= res-q16 (/ (* lhs rhs) 65536)))
-                      (and (< (* lhs rhs) 0) (= res-q16 (- 0 (/ (- 0 (* lhs rhs)) 65536)))))) 1 0))
-        ((= opk 3)
-         (cond
-           ((= rhs 0) 0)
-           ((and (= rdim 0) (= odim ldim)
-                 (or (and (>= lhs 0) (> rhs 0) (<= (* res-q16 rhs) (* lhs 65536)) (< (- (* lhs 65536) (* res-q16 rhs)) rhs))
-                     (and (>= lhs 0) (< rhs 0) (<= (* res-q16 rhs) (* lhs 65536)) (< (- (* lhs 65536) (* res-q16 rhs)) (- 0 rhs)))
-                     (and (< lhs 0) (> rhs 0) (<= (* lhs 65536) (* res-q16 rhs)) (< (- (* res-q16 rhs) (* lhs 65536)) rhs))
-                     (and (< lhs 0) (< rhs 0) (<= (* lhs 65536) (* res-q16 rhs)) (< (- (* res-q16 rhs) (* lhs 65536)) (- 0 rhs)))))
-            1)
-           (t 0)))
-        ((= opk 4) (if (and (= ldim rdim) (= odim ldim) (<= res-q16 lhs) (<= res-q16 rhs) (or (= res-q16 lhs) (= res-q16 rhs))) 1 0))
-        (t (if (and (= ldim rdim) (= odim ldim) (>= res-q16 lhs) (>= res-q16 rhs) (or (= res-q16 lhs) (= res-q16 rhs))) 1 0)))
+                            (= out-px (- 0 (/ (- 0 res-q16) 65536)))))))
+        (cond
+          ((= ops 0) (if (and (= res-q16 lhs) (= odim ldim)) 1 0))
+          ((= opk 0) (if (and (= ldim rdim) (= odim ldim) (= res-q16 (+ lhs rhs))) 1 0))
+          ((= opk 1) (if (and (= ldim rdim) (= odim ldim) (= res-q16 (- lhs rhs))) 1 0))
+          ((= opk 2)
+           (if (and (<= (+ ldim rdim) 1) (= odim (+ ldim rdim))
+                    (or (and (>= (* lhs rhs) 0) (= res-q16 (/ (* lhs rhs) 65536)))
+                        (and (< (* lhs rhs) 0) (= res-q16 (- 0 (/ (- 0 (* lhs rhs)) 65536)))))) 1 0))
+          ((= opk 3)
+           (if (= rhs 0) 0
+             (if (and (= rdim 0) (= odim ldim)
+                      (or (and (>= lhs 0) (> rhs 0) (<= (* res-q16 rhs) (* lhs 65536)) (< (- (* lhs 65536) (* res-q16 rhs)) rhs))
+                          (and (>= lhs 0) (< rhs 0) (<= (* res-q16 rhs) (* lhs 65536)) (< (- (* lhs 65536) (* res-q16 rhs)) (- 0 rhs)))
+                          (and (< lhs 0) (> rhs 0) (<= (* lhs 65536) (* res-q16 rhs)) (< (- (* res-q16 rhs) (* lhs 65536)) rhs))
+                          (and (< lhs 0) (< rhs 0) (<= (* lhs 65536) (* res-q16 rhs)) (< (- (* res-q16 rhs) (* lhs 65536)) (- 0 rhs))))) 1 0)))
+          ((= opk 4) (if (and (= ldim rdim) (= odim ldim) (<= res-q16 lhs) (<= res-q16 rhs) (or (= res-q16 lhs) (= res-q16 rhs))) 1 0))
+          (t (if (and (= ldim rdim) (= odim ldim) (>= res-q16 lhs) (>= res-q16 rhs) (or (= res-q16 lhs) (= res-q16 rhs))) 1 0)))
+        0)
       0))
 
   ;; #75 V17 mode-specific object-fit rect contract (0=fill, 1=contain, 2=cover, 3=none, 4=scale-down) with
@@ -1351,11 +1339,7 @@
       ((or (and (not (= axis 0)) (not (= axis 1))) (< num 1) (> num 10000) (< den 1) (> den 10000) (< known 1) (> known 16384)) 0)
       (t
        (let* ((raw (if (= axis 0) (/ (* known den) num) (/ (* known num) den)))
-              (exp
-                (cond
-                  ((< raw 1) 1)
-                  ((> raw 16384) 16384)
-                  (t raw))))
+              (exp (if (< raw 1) 1 (if (> raw 16384) 16384 raw))))
          (if (= derived exp) 1 0)))))
 
   ;; #78 V17 UTF-8 form input, password redaction, direct-HTTPS document provenance & commit-time autofill gate.

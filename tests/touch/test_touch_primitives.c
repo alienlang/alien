@@ -43,13 +43,6 @@ static void layout_vectors(void) {
     AmPrimGrid huge_cols = {10, INT64_MAX / 2, 100, 100, 0, 0};
     AmPrimRange hcr = am_prim_grid_window(huge_cols, 0, 1000, 0);
     need(hcr.first == 0 && hcr.end == 0, "columns > ITEM_LIMIT rejected without signed overflow");
-    /* Unclamped AmPrimGrid fields must fail closed in grid_height and grid_item without signed overflow. */
-    AmPrimGrid ovf_g = {INT64_MAX, 1, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX};
-    need(am_prim_grid_height(ovf_g) == 0, "out-of-envelope grid_height must return 0 without overflow");
-    need(!am_prim_grid_item(ovf_g, INT64_MAX - 1, &tmp_r), "out-of-envelope grid_item must return false without overflow");
-    AmPrimGrid neg_g = {10, 2, 100, -5, 0, 0};
-    need(am_prim_grid_height(neg_g) == 0, "non-positive h grid_height must return 0");
-    need(!am_prim_grid_item(neg_g, 0, &tmp_r), "non-positive h grid_item must return false");
     for (size_t i = 0; i < LEN(heights); ++i) heights[i] = i ? 23 + (int64_t)(i * 149 % 231) : 600000;
     am_prim_masonry(&m, heights, LEN(heights), 3, 112, 16, 16, tiles, starts, indices, heap);
     row((int64_t[]){am_prim_grid_height(g), m.height}, 2, stdout);

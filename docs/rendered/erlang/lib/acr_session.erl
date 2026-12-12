@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 40 fns, 13 structs | 30 effectful]
-% effects: spawn=5
+% [Alien pure view (erlang) | 36 fns, 13 structs | 26 effectful]
+% effects: spawn=4
 -module(acr_session).
 -export([session_spawn_bounded/2, session_spawn/1, session_call/2, session_send/2, session_recv/1, session_select/2, session_offer/1, session_close/1, bounded_chan_new/2, bounded_chan_send/2, bounded_chan_recv/1, bounded_chan_close/1, protocol_dual/1, protocol_compatible_p/2, protocol_deadlock_free_p/3]).
 -export_type([replychan/1]).
@@ -15,10 +15,7 @@
 
 %% The two wire types are fixed together so data receives infer the payload
 %% from the endpoint, not from an unrelated caller-chosen return annotation.
-%% gate is an endpoint-local sentinel actor retired synchronously the instant
-%% this endpoint consumes its peer's terminal DOWN, cleanly separating an
-%% already-consumed DOWN from one still in flight in rt_acr_reap_actor.
--record(sessionpeer, {local, remote, remote_id, capacity, gate}).
+-record(sessionpeer, {local, remote, remote_id, capacity}).
 
 %% An actor-local SPSC writer backed by a monitored credit and handoff coordinator.
 -record(boundedchan, {owner, ctrl, capacity}).
@@ -74,7 +71,7 @@ offer_p(X) -> is_record(X, offer).
 offer_right(#offer{right = Val}) -> Val.
 offer_with_right(Rec, Val) -> Rec#offer{right = Val}.
 
-make_sessionpeer(Local, Remote, RemoteId, Capacity, Gate) -> #sessionpeer{local = Local, remote = Remote, remote_id = RemoteId, capacity = Capacity, gate = Gate}.
+make_sessionpeer(Local, Remote, RemoteId, Capacity) -> #sessionpeer{local = Local, remote = Remote, remote_id = RemoteId, capacity = Capacity}.
 sessionpeer_p(X) -> is_record(X, sessionpeer).
 sessionpeer_local(#sessionpeer{local = Val}) -> Val.
 sessionpeer_with_local(Rec, Val) -> Rec#sessionpeer{local = Val}.
@@ -84,54 +81,6 @@ sessionpeer_remote_id(#sessionpeer{remote_id = Val}) -> Val.
 sessionpeer_with_remote_id(Rec, Val) -> Rec#sessionpeer{remote_id = Val}.
 sessionpeer_capacity(#sessionpeer{capacity = Val}) -> Val.
 sessionpeer_with_capacity(Rec, Val) -> Rec#sessionpeer{capacity = Val}.
-sessionpeer_gate(#sessionpeer{gate = Val}) -> Val.
-sessionpeer_with_gate(Rec, Val) -> Rec#sessionpeer{gate = Val}.
-
-%% Endpoint-local sentinel actor: exits on 'close (when its owning endpoint consumes
-%% peer DOWN) or when its owner exits, leaving zero leaked actors or stale mail.
-% local
-% !caps: !actors
-% -spec session_gate_loop(pid()) -> boolean().
-session_gate_loop(Owner) ->
-    receive
-        close -> true;
-        [down, From, _] when (From =:= Owner) -> true
-    end.
-
-%% Spawn a sentinel gate actor bound to owner's lifetime.
-% local
-% !caps: !actors
-% -spec session_spawn_gate(pid()) -> pid().
-session_spawn_gate(Owner) ->
-    spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
-    session_gate_loop(Owner) end, nil) end).
-
-%% Discard any unread mail in an exiting worker's private mailbox before retiring its gate
-%% so ALIEN_ACR_MAX_MBOX=4 always has headroom for the gate's DOWN notice.
-% local
-% !caps: !actors
-% -spec session_drain_all() -> boolean().
-session_drain_all() ->
-    receive
-        _ -> session_drain_all()
-    after 0 ->
-        true
-    end.
-
-%% Synchronously retire gate and consume its DOWN so (__acr_rt_pid_alive gate) is guaranteed
-%% nil before returning and zero stale notices or live-actor slots remain.
-% local
-% !caps: !actors
-% -spec session_retire_gate(pid()) -> boolean().
-session_retire_gate(Gate) ->
-    case (not al_truthy(a___acr_rt_pid_alive(Gate))) of
-        true -> true;
-        false ->
-            erlang:monitor(process, Gate),
-            (Gate ! close),
-            await_down(Gate),
-            true
-    end.
 
 %% Start a local typed worker with an explicit per-lane credit window.
 %% Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -143,20 +92,15 @@ session_spawn_bounded(Capacity, Worker) ->
         false ->
             OwnerId = self(),
             Owner = self(),
-            OwnerGate = session_spawn_gate(OwnerId),
             RawPeer = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Owner),
     Local = self(),
-    LocalId = self(),
-    PeerGate = session_spawn_gate(LocalId),
     (Local ! {sessionack, OwnerId, Capacity}),
-    Worker(make_sessionpeer(Local, Owner, OwnerId, Capacity, PeerGate)),
-    session_drain_all(),
-    session_retire_gate(PeerGate) end, nil) end),
+    Worker(make_sessionpeer(Local, Owner, OwnerId, Capacity)) end, nil) end),
             PeerId = RawPeer,
             Peer = RawPeer,
             erlang:monitor(process, Peer),
             (Owner ! {sessionack, PeerId, Capacity}),
-            make_sessionpeer(Owner, Peer, PeerId, Capacity, OwnerGate)
+            make_sessionpeer(Owner, Peer, PeerId, Capacity)
     end.
 
 %% Start a local typed worker with a default credit window of 2 per lane
@@ -245,15 +189,14 @@ session_return_credit(Owner, Peer, PeerId, Cap) ->
     end.
 
 %% Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
-%% immediately if this endpoint's gate is already retired (peer DOWN already consumed).
+%% immediately if the peer is already dead with its DOWN previously consumed.
 % local
 % !caps: !actors
 % -spec session_spend(sessionpeer(A, B)) -> boolean().
 session_spend(Endpoint) ->
     Owner = sessionpeer_local(Endpoint),
     Peer = sessionpeer_remote(Endpoint),
-    Gate = sessionpeer_gate(Endpoint),
-    case ((not (self() =:= Owner)) orelse (not al_truthy(a___acr_rt_pid_alive(Gate)))) of
+    case (not (self() =:= Owner)) of
         true -> nil;
         false ->
             Dead = receive
@@ -268,17 +211,40 @@ session_spend(Endpoint) ->
             case al_truthy(Dead) of
                 true -> nil;
                 false ->
-                    receive
+                    Fast = receive
                         {sessionack, From_2, Count} when (From_2 =:= Peer) -> case (Count > 1) of
                             true -> (Owner ! {sessionack, From_2, al_wrap((Count - 1))});
                             false -> nil
                         end,
-                        true;
+                        ok;
                         {sessionpeerdown, From_3, Reason_2} when (From_3 =:= Peer) -> (Owner ! {sessionpeerdown, From_3, Reason_2}),
-                        nil;
+                        dead;
                         [down, From_4, Reason_3] when (From_4 =:= Peer) -> session_drain_acks(Peer),
                         (Owner ! {sessionpeerdown, From_4, Reason_3}),
-                        nil
+                        dead
+                    after 0 ->
+                        none
+                    end,
+                    case (Fast =:= ok) of
+                        true -> true;
+                        false -> case (Fast =:= dead) of
+                            true -> nil;
+                            false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                                true -> nil;
+                                false -> receive
+                                    {sessionack, From_5, Count_1} when (From_5 =:= Peer) -> case (Count_1 > 1) of
+                                        true -> (Owner ! {sessionack, From_5, al_wrap((Count_1 - 1))});
+                                        false -> nil
+                                    end,
+                                    true;
+                                    {sessionpeerdown, From_6, Reason_4} when (From_6 =:= Peer) -> (Owner ! {sessionpeerdown, From_6, Reason_4}),
+                                    nil;
+                                    [down, From_7, Reason_5] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                                    (Owner ! {sessionpeerdown, From_7, Reason_5}),
+                                    nil
+                                end
+                            end
+                        end
                     end
             end
     end.
@@ -303,24 +269,38 @@ session_recv(Endpoint) ->
     Peer = sessionpeer_remote(Endpoint),
     PeerId = sessionpeer_remote_id(Endpoint),
     Cap = sessionpeer_capacity(Endpoint),
-    Gate = sessionpeer_gate(Endpoint),
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
-        false -> case (not al_truthy(a___acr_rt_pid_alive(Gate))) of
-            true -> make_sessionclosed(closed);
-            false -> receive
+        false ->
+            Queued = receive
                 {sessiondata, From, Value} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionreply(Value);
                 {select, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionclosed(protocol);
                 {sessionpeerdown, From_2, Reason} when (From_2 =:= Peer) -> session_drain_acks(Peer),
-                session_retire_gate(Gate),
                 make_sessionclosed(Reason);
                 [down, From_3, Reason_1] when (From_3 =:= Peer) -> session_drain_acks(Peer),
-                session_retire_gate(Gate),
                 make_sessionclosed(Reason_1)
+            after 0 ->
+                nil
+            end,
+            case (not (Queued =:= nil orelse Queued =:= [])) of
+                true -> Queued;
+                false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                    true -> session_drain_acks(Peer),
+                    make_sessionclosed(closed);
+                    false -> receive
+                        {sessiondata, From_4, Value_1} when (From_4 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionreply(Value_1);
+                        {select, From_5, _} when (From_5 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionclosed(protocol);
+                        {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_2);
+                        [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_3)
+                    end
+                end
             end
-        end
     end.
 
 %% Choose the next branch (nil left, t right) for both session participants.
@@ -342,49 +322,89 @@ session_offer(Endpoint) ->
     Peer = sessionpeer_remote(Endpoint),
     PeerId = sessionpeer_remote_id(Endpoint),
     Cap = sessionpeer_capacity(Endpoint),
-    Gate = sessionpeer_gate(Endpoint),
     case (not (self() =:= Owner)) of
         true -> make_sessionclosed('not-owner');
-        false -> case (not al_truthy(a___acr_rt_pid_alive(Gate))) of
-            true -> make_sessionclosed(closed);
-            false -> receive
+        false ->
+            Queued = receive
                 {select, From, Right} when (From =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_offer(Right);
                 {sessiondata, From_1, _} when (From_1 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
                 make_sessionclosed(protocol);
                 {sessionpeerdown, From_2, Reason} when (From_2 =:= Peer) -> session_drain_acks(Peer),
-                session_retire_gate(Gate),
                 make_sessionclosed(Reason);
                 [down, From_3, Reason_1] when (From_3 =:= Peer) -> session_drain_acks(Peer),
-                session_retire_gate(Gate),
                 make_sessionclosed(Reason_1)
+            after 0 ->
+                nil
+            end,
+            case (not (Queued =:= nil orelse Queued =:= [])) of
+                true -> Queued;
+                false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                    true -> session_drain_acks(Peer),
+                    make_sessionclosed(closed);
+                    false -> receive
+                        {select, From_4, Right_1} when (From_4 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_offer(Right_1);
+                        {sessiondata, From_5, _} when (From_5 =:= Peer) -> session_return_credit(Owner, Peer, PeerId, Cap),
+                        make_sessionclosed(protocol);
+                        {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_2);
+                        [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                        make_sessionclosed(Reason_3)
+                    end
+                end
             end
-        end
     end.
 
-%% Drain remaining peer frames and credits until the peer's terminal DOWN arrives,
-%% then retire the endpoint gate so subsequent calls return SessionClosed 'closed immediately.
+%% Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+%% SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
 % local
 % !caps: !actors
-% -spec session_join_peer(pid(), pid()) -> boolean() | sessionclosed().
-session_join_peer(Peer, Gate) ->
-    receive
+% -spec session_join_peer(pid()) -> boolean() | sessionclosed().
+session_join_peer(Peer) ->
+    Step = receive
         {sessionpeerdown, From, Reason} when (From =:= Peer) -> session_drain_acks(Peer),
-        session_retire_gate(Gate),
         case (Reason =:= normal) of
             true -> true;
             false -> make_sessionclosed(Reason)
         end;
         [down, From_1, Reason_1] when (From_1 =:= Peer) -> session_drain_acks(Peer),
-        session_retire_gate(Gate),
         case (Reason_1 =:= normal) of
             true -> true;
             false -> make_sessionclosed(Reason_1)
         end;
-        {sessionack, From_2, _} when (From_2 =:= Peer) -> session_join_peer(Peer, Gate);
-        {sessionpending, From_3, _} when (From_3 =:= Peer) -> session_join_peer(Peer, Gate);
-        {sessiondata, From_4, _} when (From_4 =:= Peer) -> session_join_peer(Peer, Gate);
-        {select, From_5, _} when (From_5 =:= Peer) -> session_join_peer(Peer, Gate)
+        {sessionack, From_2, _} when (From_2 =:= Peer) -> more;
+        {sessionpending, From_3, _} when (From_3 =:= Peer) -> more;
+        {sessiondata, From_4, _} when (From_4 =:= Peer) -> more;
+        {select, From_5, _} when (From_5 =:= Peer) -> more
+    after 0 ->
+        empty
+    end,
+    case (Step =:= more) of
+        true -> session_join_peer(Peer);
+        false -> case (not (Step =:= empty)) of
+            true -> Step;
+            false -> case (not al_truthy(a___acr_rt_pid_alive(Peer))) of
+                true -> session_drain_acks(Peer),
+                make_sessionclosed(closed);
+                false -> receive
+                    {sessionpeerdown, From_6, Reason_2} when (From_6 =:= Peer) -> session_drain_acks(Peer),
+                    case (Reason_2 =:= normal) of
+                        true -> true;
+                        false -> make_sessionclosed(Reason_2)
+                    end;
+                    [down, From_7, Reason_3] when (From_7 =:= Peer) -> session_drain_acks(Peer),
+                    case (Reason_3 =:= normal) of
+                        true -> true;
+                        false -> make_sessionclosed(Reason_3)
+                    end;
+                    {sessionack, From_8, _} when (From_8 =:= Peer) -> session_join_peer(Peer);
+                    {sessionpending, From_9, _} when (From_9 =:= Peer) -> session_join_peer(Peer);
+                    {sessiondata, From_10, _} when (From_10 =:= Peer) -> session_join_peer(Peer);
+                    {select, From_11, _} when (From_11 =:= Peer) -> session_join_peer(Peer)
+                end
+            end
+        end
     end.
 
 %% Finish a local session cleanly when the owner ends on send/select, draining
@@ -393,13 +413,9 @@ session_join_peer(Peer, Gate) ->
 % -spec session_close(sessionpeer(A, B)) -> boolean() | sessionclosed().
 session_close(Endpoint) ->
     Peer = sessionpeer_remote(Endpoint),
-    Gate = sessionpeer_gate(Endpoint),
     case (not (self() =:= sessionpeer_local(Endpoint))) of
         true -> make_sessionclosed('not-owner');
-        false -> case (not al_truthy(a___acr_rt_pid_alive(Gate))) of
-            true -> make_sessionclosed(closed);
-            false -> session_join_peer(Peer, Gate)
-        end
+        false -> session_join_peer(Peer)
     end.
 
 make_boundedchan(Owner, Ctrl, Capacity) -> #boundedchan{owner = Owner, ctrl = Ctrl, capacity = Capacity}.

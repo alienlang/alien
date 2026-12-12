@@ -3940,15 +3940,13 @@ pub fn xa_air_opt_dp_track_i64(d0: Val, op: Val, args: Val, valtbl: Val, ptr_m: 
         al_eq(xa_air_v_op_tag(head(tail(args))), sym("var")) &&
         al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))) {
         let v = xa_air_v_op_arg1(head(tail(args)));
-        let rv = xa_air_opt_dp_ref_get(v, ptr_m);
         let off = xa_air_v_op_arg1(nth(2, args));
         if (!(al_truthy(&(xa_air_v_type_is_p(xa_air_v_val_type(v, valtbl), "val"))))) {
             None
         } else if (off == -5) {
-            cons(map_put(ptr_m, concat("hdr:", d0), rv), srng)
+            cons(map_put(ptr_m, concat("hdr:", d0), v), srng)
         } else if ((off == 3) &&
-            (((ptr_m.len() > 0) &&
-                    (ptr_m.contains_key(concat("s104:", v)) || ptr_m.contains_key(concat("s104:", rv)))) ||
+            (((ptr_m.len() > 0) && ptr_m.contains_key(concat("s104:", v))) ||
                 al_truthy(&(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))))) {
             cons(ptr_m, map_put(srng, d0, cons(0, 1152921504606846975)))
         } else if ((off == 6) && al_truthy(&(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl)))) {
@@ -3981,7 +3979,7 @@ pub fn xa_air_opt_dp_track_i64(d0: Val, op: Val, args: Val, valtbl: Val, ptr_m: 
     }
 }
 
-/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248)` equals a fixed-length vector subtag.
+/// Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
 pub fn xa_air_opt_dp_sub104_edge(cinfo: Val, ptr_m: Val) -> Val {
     if ((ptr_m.len() == 0) || (!pairp(cinfo))) {
         ptr_m
@@ -3990,11 +3988,7 @@ pub fn xa_air_opt_dp_sub104_edge(cinfo: Val, ptr_m: Val) -> Val {
         let b = nth(2, cinfo);
         let ta = xa_air_v_op_tag(a);
         let tb = xa_air_v_op_tag(b);
-        let sn = (if (al_eq(ta, sym("var")) &&
-            al_eq(tb, sym("imm-i")) &&
-            al_truthy(&(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(b))))) { xa_air_v_op_arg1(a) } else { (if (al_eq(tb, sym("var")) &&
-            al_eq(ta, sym("imm-i")) &&
-            al_truthy(&(xa_air_opt_dp_vec_subtag_p(xa_air_v_op_arg1(a))))) { xa_air_v_op_arg1(b) } else { None }) });
+        let sn = (if (al_eq(ta, sym("var")) && al_eq(tb, sym("imm-i")) && (xa_air_v_op_arg1(b) == 104)) { xa_air_v_op_arg1(a) } else { (if (al_eq(tb, sym("var")) && al_eq(ta, sym("imm-i")) && (xa_air_v_op_arg1(a) == 104)) { xa_air_v_op_arg1(b) } else { None }) });
         let v = (if sn.is_none() { None } else { ptr_m.get(concat("sub:", sn)) });
         if v.is_none() {
             ptr_m
@@ -4080,7 +4074,8 @@ fn xa_be_x64_ovf_collect_defs(xs: Val, defs: Val) -> Val {
 }
 
 /// True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
-pub fn xa_be_x64_r11_ext_clobber_p(tgt: Val, defs: Val) -> Val {
+// local
+fn xa_be_x64_r11_ext_clobber_p(tgt: Val, defs: Val) -> Val {
     (
         stringp(tgt) &&
         (
@@ -4610,7 +4605,7 @@ fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Va
 
 /// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 // local
-fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, lbl_m: Val, defs: Val, acc: Val) -> Val {
+fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, defs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -4628,15 +4623,14 @@ fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, lbl_m: Val, defs: Val, acc: Va
                     ((nth(1, n1) == 5) && ((nth(3, n1) == 11) && slot_m.contains_key(nth(2, n1))))
                 )
             })) &&
-            (al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1), defs))) ||
-                al_truthy(&(xa_be_x64_r11_dead_cfg_p(tail(r1), lbl_m, defs))))) {
-            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, lbl_m, defs, acc)
+            al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1), defs)))) {
+            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
         } else if ((op == 3) && (nth(1, ins) == 5) && slot_m.contains_key(nth(2, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, acc)
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
         } else if ((op == 2) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         } else {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, lbl_m, defs, cons(ins, acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
         }
     }
 }
@@ -4659,7 +4653,7 @@ pub fn xa_be_x64_tc_ovf_leaf_fwd(ir: Val) -> Val {
                 if (slot_m.len() == 0) {
                     ir
                 } else {
-                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, xa_be_x64_tc_ovf_lbl_tails(ir), defs, None)
+                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
                 }
             }
         }

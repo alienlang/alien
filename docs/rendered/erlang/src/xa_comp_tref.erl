@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_tref_cat_all/2, xa_tref_pure_tok_p/1, xa_tref_evar_name/1, xa_tref_efftok_p/1, xa_tref_efflist_p/1, xa_tref_efflist_p1/1, xa_tref_effarg_p/1, xa_tref_split_args/1, xa_tref_split_args_loop/2, xa_tref_str_lt/2, xa_tref_str_lt_loop/5, xa_tref_ins/3, xa_tref_norm/2, xa_tref_norm_loop/3, xa_tref_union/2, xa_tref_set_eq_p/2, xa_tref_render/1, xa_tref_show/1, xa_tref_var_ok_p/3, xa_tref_var_word/1, xa_tref_hdr_eps/4, xa_tref_hdr_types/2, xa_tref_hdr_evars/2, xa_tref_eff_ok_p/2, xa_tref_chk_clause/4, xa_tref_chk_sig_vars/4, xa_tref_occ_loop/3, xa_tref_strs_p/1, xa_tref_cov_head_p/1, xa_tref_occ_fn/3, xa_tref_occ_push/3, xa_tref_occ_seed/2, xa_tref_ptys/2, xa_tref_variances/4, xa_tref_chk_trait/3, xa_tref_chk_recs/3, xa_tref_trec_eff/1, xa_tref_trec_eps/1, xa_tref_trec_vars/1, xa_tref_trec_with_eff/2, xa_tref_subst/2, xa_tref_subst_elems/3, xa_tref_pure_sym_p/1, xa_tref_drop_pure_clause/2, xa_tref_subst1/2, xa_tref_mentions_p/2, xa_tref_mentions_p1/2, xa_tref_subst_ps/3, xa_tref_put_nth/4, xa_tref_sigma_recs/3, xa_tref_sig_tail/2, xa_tref_mk_sigma/3, xa_tref_impl_raw_hdr/1, xa_tref_strip_app/1, xa_tref_impl_effargs/1, xa_tref_where_kw_p/1, xa_tref_pimpl_split/5, xa_tref_effarg_set/5, xa_tref_chk_set_vars/6, xa_tref_effarg_sets/6, xa_tref_pad/3, xa_tref_wcons/5, xa_tref_wc_sets/5, xa_tref_first_undeclared/2, xa_tref_determined_p/2, xa_tref_in_sets_p/2, xa_tref_chk_determined/3, xa_tref_chk_shorthand/3, xa_tref_chk_short_1/4, xa_tref_merge_ivars/3, xa_tref_unary_traits/3, xa_tref_impl_eff/8, xa_tref_pimpl_hps/3, xa_tref_sym_list/2, xa_tref_reg/7, xa_tref_inst_effs/4, xa_tref_pimpl_effs/5, xa_tref_norm_sets/3, xa_tref_det_sigma/6, xa_tref_det_union/6, xa_tref_inst_effs1/4, xa_tref_union_at/4, xa_tref_subst_tys/3, xa_tref_bang_names/2, xa_tref_undet/3, xa_tref_spec_effenv/5, xa_tref_det_only/3, xa_tref_chk_econs/5, xa_tref_chk_positions/8, xa_tref_hdr_econs/4, xa_tref_spec_parts/2, xa_tref_subst_body/2, xa_tref_subst_params/3, xa_tref_subst_body_elems/3, xa_tref_subst_body1/2, xa_tref_subst_bnds/3, xa_tref_take/3, xa_tref_scope_sets/4, xa_tref_ty_keys/2, xa_tref_find_econ/3, xa_tref_stub/10, xa_tref_wrap_charge/2, xa_tref_gen_charge/4, xa_tref_gen_sigma/5, xa_tref_pos_map/3, xa_tref_keep_mapped/4, xa_tref_stub_fn/7, xa_tref_open_syms/3, xa_tref_sym_names/2, xa_tref_evar_syms/2, xa_tref_meta2_trait_slot/1, xa_tref_meta_wcons/2, xa_tref_meta_tyargs/2, xa_tref_meta_sets/2, xa_tref_meta2_impl_slot/1, xa_tref_pimpl_split_raw/3, xa_tref_pimpl_tparams/1, xa_tref_xif_t18_p/1, xa_tref_meta_eff_p/1, xa_tref_eff_kw_p/1, xa_tref_meta_ep_p/1, xa_tref_meta_eps_p/2, xa_tref_meta_vars_p/2, xa_tref_valid_trait_slot_p/1, xa_tref_valid_meth_effs_p/2, xa_tref_set_ok_p/2, xa_tref_meta_earg_p/2, xa_tref_meta_eargs_p/2, xa_tref_meta_wcon_p/3, xa_tref_meta_tyarg_p/2, xa_tref_meta_wcon_args_p/4, xa_tref_meta_det_p/2, xa_tref_meta_named_p/2, xa_tref_meta_arg_names_p/2, xa_tref_valid_impl_slot_p/2, xa_tref_meta_wcons_p/3, xa_tref_any_in_p/2, xa_tref_ivars_clean_p/1, xa_tref_unpub_set/1, xa_tref_unpub_sets/2, xa_tref_unpub_wcon/1, xa_tref_unpub_wcon_loop/4, xa_tref_unpub_wcons/2, xa_tref_seed_impl/6, xa_tref_read_type/1, xa_tref_chk_items_t18/3, xa_tref_super_effs/5, xa_tref_chk_super_args/3, xa_tref_eff_ok_all_p/2, xa_tref_with_super_effs/2, xa_tref_inv_mapped/4, xa_tref_seffs_mention_p/2, xa_tref_mentions_name_p/2, xa_tref_trec_seffs/1, xa_tref_super_scope/5, xa_tref_assoc_str/2, xa_tref_effarg_sets_s/3]).
+-export([xa_tref_cat_all/2, xa_tref_pure_tok_p/1, xa_tref_evar_name/1, xa_tref_efftok_p/1, xa_tref_efflist_p/1, xa_tref_efflist_p1/1, xa_tref_effarg_p/1, xa_tref_split_args/1, xa_tref_split_args_loop/2, xa_tref_str_lt/2, xa_tref_str_lt_loop/5, xa_tref_ins/3, xa_tref_norm/2, xa_tref_norm_loop/3, xa_tref_union/2, xa_tref_set_eq_p/2, xa_tref_render/1, xa_tref_show/1, xa_tref_var_ok_p/3, xa_tref_var_word/1, xa_tref_hdr_eps/4, xa_tref_hdr_types/2, xa_tref_hdr_evars/2, xa_tref_eff_ok_p/2, xa_tref_chk_clause/4, xa_tref_chk_sig_vars/4, xa_tref_occ_loop/3, xa_tref_strs_p/1, xa_tref_cov_head_p/1, xa_tref_occ_fn/3, xa_tref_occ_push/3, xa_tref_occ_seed/2, xa_tref_ptys/2, xa_tref_variances/4, xa_tref_chk_trait/3, xa_tref_chk_recs/3, xa_tref_trec_eff/1, xa_tref_trec_eps/1, xa_tref_trec_vars/1, xa_tref_trec_with_eff/2, xa_tref_subst/2, xa_tref_subst_elems/3, xa_tref_pure_sym_p/1, xa_tref_drop_pure_clause/2, xa_tref_subst1/2, xa_tref_mentions_p/2, xa_tref_mentions_p1/2, xa_tref_subst_ps/3, xa_tref_put_nth/4, xa_tref_sigma_recs/3, xa_tref_sig_tail/2, xa_tref_mk_sigma/3, xa_tref_impl_raw_hdr/1, xa_tref_strip_app/1, xa_tref_impl_effargs/1, xa_tref_where_kw_p/1, xa_tref_pimpl_split/5, xa_tref_effarg_set/5, xa_tref_chk_set_vars/6, xa_tref_effarg_sets/6, xa_tref_pad/3, xa_tref_wcons/5, xa_tref_wc_sets/5, xa_tref_first_undeclared/2, xa_tref_determined_p/2, xa_tref_in_sets_p/2, xa_tref_chk_determined/3, xa_tref_chk_shorthand/3, xa_tref_chk_short_1/4, xa_tref_merge_ivars/3, xa_tref_unary_traits/3, xa_tref_impl_eff/8, xa_tref_pimpl_hps/3, xa_tref_sym_list/2, xa_tref_reg/7, xa_tref_inst_effs/4, xa_tref_pimpl_effs/5, xa_tref_norm_sets/3, xa_tref_det_sigma/6, xa_tref_det_union/6, xa_tref_inst_effs1/4, xa_tref_union_at/4, xa_tref_subst_tys/3, xa_tref_bang_names/2, xa_tref_undet/3, xa_tref_spec_effenv/5, xa_tref_det_only/3, xa_tref_chk_econs/5, xa_tref_chk_positions/8, xa_tref_hdr_econs/4, xa_tref_spec_parts/2, xa_tref_subst_body/2, xa_tref_subst_body_elems/3, xa_tref_subst_body1/2, xa_tref_subst_bnds/3, xa_tref_take/3, xa_tref_scope_sets/4, xa_tref_ty_keys/2, xa_tref_find_econ/3, xa_tref_stub/10, xa_tref_wrap_charge/2, xa_tref_gen_charge/4, xa_tref_gen_sigma/5, xa_tref_pos_map/3, xa_tref_keep_mapped/4, xa_tref_stub_fn/7, xa_tref_open_syms/3, xa_tref_sym_names/2, xa_tref_evar_syms/2, xa_tref_meta2_trait_slot/1, xa_tref_meta_wcons/2, xa_tref_meta_tyargs/2, xa_tref_meta_sets/2, xa_tref_meta2_impl_slot/1, xa_tref_pimpl_split_raw/3, xa_tref_pimpl_tparams/1, xa_tref_xif_t18_p/1, xa_tref_meta_eff_p/1, xa_tref_eff_kw_p/1, xa_tref_meta_ep_p/1, xa_tref_meta_eps_p/2, xa_tref_meta_vars_p/2, xa_tref_valid_trait_slot_p/1, xa_tref_valid_meth_effs_p/2, xa_tref_set_ok_p/2, xa_tref_meta_earg_p/2, xa_tref_meta_eargs_p/2, xa_tref_meta_wcon_p/3, xa_tref_meta_tyarg_p/2, xa_tref_meta_wcon_args_p/4, xa_tref_meta_det_p/2, xa_tref_meta_named_p/2, xa_tref_meta_arg_names_p/2, xa_tref_valid_impl_slot_p/2, xa_tref_meta_wcons_p/3, xa_tref_any_in_p/2, xa_tref_ivars_clean_p/1, xa_tref_unpub_set/1, xa_tref_unpub_sets/2, xa_tref_unpub_wcon/1, xa_tref_unpub_wcon_loop/4, xa_tref_unpub_wcons/2, xa_tref_seed_impl/6, xa_tref_read_type/1, xa_tref_chk_items_t18/3, xa_tref_super_effs/5, xa_tref_chk_super_args/3, xa_tref_eff_ok_all_p/2, xa_tref_with_super_effs/2, xa_tref_inv_mapped/4, xa_tref_seffs_mention_p/2, xa_tref_mentions_name_p/2, xa_tref_trec_seffs/1, xa_tref_super_scope/5, xa_tref_assoc_str/2, xa_tref_effarg_sets_s/3]).
 
 %% Concatenates a list of strings onto `acc`, for diagnostics with many parts.
 xa_tref_cat_all(Xs, Acc) ->
@@ -1220,61 +1220,33 @@ xa_tref_spec_parts(G, Effenv) ->
     ].
 
 %% Substitutes determined effects inside a body's type positions only: lambda headers (parameter types, result
-%% type and effect clause), `pack-dyn` specs, and typed `let`/`let*`/`par-let`/`bind`/`mv-let` binders.
-%% Expressions are walked but never rewritten, so a variable that happens to be spelled `!e` keeps its name.
+%% type and effect clause) and typed `let` / `let*` binders. Expressions are walked but never rewritten, so a
+%% variable that happens to be spelled `!e` keeps its name.
 xa_tref_subst_body(X, Sigma) ->
     case ((Sigma =:= nil orelse Sigma =:= []) orelse al_null((is_list(X) andalso X =/= []))) of
         true -> X;
         false -> case al_truthy(xa_trdyn_head_p(X, "quote")) of
             true -> X;
-            false -> case (al_truthy(xa_trdyn_head_p(X, "pack-dyn")) andalso
+            false -> case (al_truthy(xa_trdyn_head_p(X, "lambda")) andalso
                 al_pairp(al_cdr(X)) andalso
                 al_truthy(xa_proper_list_p(X))) of
-                true -> [al_car(X) | al_cons(xa_tref_subst(al_nth(1, X), Sigma), xa_tref_subst_body_elems(al_cdr(al_cdr(X)), Sigma, nil))];
-                false -> case (al_truthy(xa_trdyn_head_p(X, "lambda")) andalso
+                true -> Body = al_nth(4, xa_parse_lambda_hdr(al_cdr(X))),
+                Nh = (xa_list_len(X) - xa_list_len(Body)),
+                xa_tref_drop_pure_clause(
+                    xa_append_fast(
+                        xa_tref_subst(xa_tref_take(X, Nh, nil), Sigma),
+                        xa_tref_subst_body_elems(Body, Sigma, nil)
+                    ),
+                    nil
+                );
+                false -> case ((al_truthy(xa_trdyn_head_p(X, "let")) orelse al_truthy(xa_trdyn_head_p(X, "let*"))) andalso
                     al_pairp(al_cdr(X)) andalso
-                    al_truthy(xa_proper_list_p(X))) of
-                    true -> Body = al_nth(4, xa_parse_lambda_hdr(al_cdr(X))),
-                    Nh = (xa_list_len(X) - xa_list_len(Body)),
-                    xa_tref_drop_pure_clause(
-                        xa_append_fast(
-                            xa_tref_subst(xa_tref_take(X, Nh, nil), Sigma),
-                            xa_tref_subst_body_elems(Body, Sigma, nil)
-                        ),
-                        nil
-                    );
-                    false -> case ((al_truthy(xa_trdyn_head_p(X, "let")) orelse
-                            al_truthy(xa_trdyn_head_p(X, "let*")) orelse
-                            al_truthy(xa_trdyn_head_p(X, "par-let"))) andalso
-                        al_pairp(al_cdr(X)) andalso
-                        al_truthy(xa_proper_list_p(al_nth(1, X)))) of
-                        true -> [al_car(X) | al_cons(xa_tref_subst_bnds(al_nth(1, X), Sigma, nil), xa_tref_subst_body_elems(al_cdr(al_cdr(X)), Sigma, nil))];
-                        false -> case ((al_truthy(xa_trdyn_head_p(X, "bind")) orelse al_truthy(xa_trdyn_head_p(X, "mv-let"))) andalso
-                            al_pairp(al_cdr(X)) andalso
-                            al_truthy(xa_proper_list_p(al_nth(1, X)))) of
-                            true -> [al_car(X) | al_cons(xa_tref_subst_params(al_nth(1, X), Sigma, nil), xa_tref_subst_body_elems(al_cdr(al_cdr(X)), Sigma, nil))];
-                            false -> xa_tref_subst_body_elems(X, Sigma, nil)
-                        end
-                    end
+                    al_truthy(xa_proper_list_p(al_nth(1, X)))) of
+                    true -> [al_car(X) | al_cons(xa_tref_subst_bnds(al_nth(1, X), Sigma, nil), xa_tref_subst_body_elems(al_cdr(al_cdr(X)), Sigma, nil))];
+                    false -> xa_tref_subst_body_elems(X, Sigma, nil)
                 end
             end
         end
-    end.
-
-%% Typed `bind` / `mv-let` parameter entries `(name T ...)` with `T` substituted and refinement predicates walked.
-xa_tref_subst_params(Ps, Sigma, Acc) ->
-    case al_null((is_list(Ps) andalso Ps =/= [])) of
-        true -> xa_rev_prepend(Acc, Ps);
-        false ->
-            P = al_car(Ps),
-            xa_tref_subst_params(
-                al_cdr(Ps),
-                Sigma,
-                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
-                    true -> [al_car(P) | al_cons(xa_tref_subst(al_nth(1, P), Sigma), xa_tref_subst_body_elems(al_cdr(al_cdr(P)), Sigma, nil))];
-                    false -> P
-                end, Acc)
-            )
     end.
 
 %% `xa-tref-subst-body` over each element of a list (a dotted tail kept as written).

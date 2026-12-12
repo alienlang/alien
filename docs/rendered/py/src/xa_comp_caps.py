@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 174 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1918,7 +1918,7 @@ def xa_fncap_scan_let_bnds(bnds, allb, body, obnd, nbnd, funs, st, stk, effctx):
                         )
                 )(xa_parse_lambda_hdr(tail(rhs))))):
                 lh = xa_parse_lambda_hdr(tail(rhs))
-                lbnd = xa_fncap_bind_lam_params(nth(0, lh), xa_fncap_noret(obnd, effctx))
+                lbnd = xa_fncap_bind_lam_params(nth(0, lh), obnd)
                 st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                 st2 = xa_fncap_st_uniq_bit(st1, (10 if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))) else 8))
                 stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh))
@@ -1956,66 +1956,13 @@ def xa_fncap_scan_letstar_bnds(bnds, body, cbnd, funs, st, stk, effctx):
                         )
                 )(xa_parse_lambda_hdr(tail(rhs))))):
                 lh = xa_parse_lambda_hdr(tail(rhs))
-                lbnd = xa_fncap_bind_lam_params(nth(0, lh), xa_fncap_noret(cbnd, effctx))
+                lbnd = xa_fncap_bind_lam_params(nth(0, lh), cbnd)
                 st1 = (xa_fncap_st_uniq(st) if al_truthy(xa_uq_ps_has_uniq_p(nth(0, lh))) else st)
                 st2 = xa_fncap_st_uniq_bit(st1, (10 if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))) else 8))
                 stk1 = xa_push_exprs_with(lbnd, stk, nth(4, lh))
                 return xa_fncap_scan_letstar_bnds(tail_2, body, xa_avl_put(nm, sym("local-lam"), cbnd), funs, st2, stk1, effctx)
             else:
                 return xa_fncap_scan_letstar_bnds(tail_2, body, xa_fncap_put_bnd(nm, xa_fncap_let_bnd_val(b, rhs, cbnd, funs, effctx), cbnd), funs, st, cons(cons(rhs, xa_fncap_noret(cbnd, effctx)), stk), effctx)
-
-# Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
-def xa_fncap_push_seq(bnd, stk, exprs, effctx):
-    if ((xa_nth_safe(4, effctx) is None) or al_truthy(xa_sb_has_p(" ?noret", bnd))):
-        return xa_push_exprs_with(bnd, stk, exprs)
-    else:
-        return xa_fncap_push_body_loop(bnd, xa_fncap_noret(bnd, effctx), exprs, stk)
-
-# Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
-# non-final body expressions are marked outside return position (`?noret`).
-def xa_fncap_push_cond_ret(cls, bnd, stk, effctx):
-    if (pairp(cls) is None):
-        return stk
-    else:
-        cl = head(cls)
-        s1 = (
-            (
-                cons(cons(head(cl), bnd), stk)
-                if (tail(cl) is None)
-                else cons(cons(head(cl), xa_fncap_noret(bnd, effctx)), xa_fncap_push_seq(bnd, stk, tail(cl), effctx))
-            )
-            if pairp(cl)
-            else stk
-        )
-        return xa_fncap_push_cond_ret(tail(cls), bnd, s1, effctx)
-
-# Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
-def xa_fncap_push_case_ret(cls, bnd, stk, effctx):
-    if (pairp(cls) is None):
-        return stk
-    else:
-        cl = head(cls)
-        s1 = (xa_fncap_push_seq(bnd, stk, tail(cl), effctx) if pairp(cl) else stk)
-        return xa_fncap_push_case_ret(tail(cls), bnd, s1, effctx)
-
-# Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
-def xa_fncap_push_if_ret(args, bnd, stk, effctx):
-    if (pairp(args) is None):
-        return stk
-    else:
-        skip_test = (
-            (
-                al_bool((not (xa_fncap_bnd_peff(str(head(args)), bnd) is None)))
-                if al_truthy(xa_sb_has_p(" ?has_eff_bnd", bnd))
-                else None
-            )
-            if symbolp(head(args))
-            else None
-        )
-        if al_truthy(skip_test):
-            return xa_fncap_push_exprs(bnd, stk, tail(args))
-        else:
-            return cons(cons(head(args), xa_fncap_noret(bnd, effctx)), xa_fncap_push_exprs(bnd, stk, tail(args)))
 
 # Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
 def xa_fncap_values_comps(rawret):
@@ -2112,14 +2059,14 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                         bnds = head(args)
                         body = tail(args)
                         lr = xa_fncap_scan_let_bnds(bnds, bnds, body, bnd, bnd, funs, st, rem, effctx)
-                        return xa_fncap_scan_loop(xa_fncap_push_seq(nth(0, lr), nth(2, lr), body, effctx), funs, nth(1, lr), effctx)
+                        return xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                 elif al_equal(__xar_case_k, sym("let*")):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None)):
                         return xa_fncap_scan_loop(rem, funs, st, effctx)
                     else:
                         body = tail(args)
                         lr = xa_fncap_scan_letstar_bnds(head(args), body, bnd, funs, st, rem, effctx)
-                        return xa_fncap_scan_loop(xa_fncap_push_seq(nth(0, lr), nth(2, lr), body, effctx), funs, nth(1, lr), effctx)
+                        return xa_fncap_scan_loop(xa_push_exprs_with(nth(0, lr), nth(2, lr), body), funs, nth(1, lr), effctx)
                 elif al_equal(__xar_case_k, sym("mv-let")) or al_equal(__xar_case_k, sym("bind")):
                     if ((pairp(args) is None) or (pairp(tail(args)) is None) or (pairp(tail(tail(args))) is None)):
                         return xa_fncap_scan_loop(rem, funs, st, effctx)
@@ -2130,7 +2077,7 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                         st1 = (xa_fncap_st_uniq_bit(st, 10) if al_truthy(xa_pure_typed_binder_p(head(args))) else st)
                         s1 = cons(
                             cons(nth(1, args), xa_fncap_noret(bnd, effctx)),
-                            xa_fncap_push_seq(nbnd, rem, tail(tail(args)), effctx)
+                            xa_push_exprs_with(nbnd, rem, tail(tail(args)))
                         )
                         return xa_fncap_scan_loop(s1, funs, st1, effctx)
                 elif al_equal(__xar_case_k, sym("lambda")):
@@ -2149,32 +2096,36 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                         st2 = xa_fncap_st_uniq_bit(st1, (10 if (al_truthy(xa_pure_typed_binder_p(nth(0, lh))) or al_truthy(nth(2, lh))) else 8))
                         return xa_fncap_scan_loop(rem, funs, xa_fncap_st_esclam(st2, nbnd, nth(4, lh)), effctx)
                 elif al_equal(__xar_case_k, sym("cond")):
-                    return xa_fncap_scan_loop(xa_fncap_push_cond_ret(args, bnd, rem, effctx), funs, st, effctx)
+                    return xa_fncap_scan_loop(xa_fncap_push_cond(args, bnd, rem), funs, st, effctx)
                 elif al_equal(__xar_case_k, sym("case")):
                     if (pairp(args) is None):
                         return xa_fncap_scan_loop(rem, funs, st, effctx)
                     else:
-                        s1 = cons(cons(head(args), xa_fncap_noret(bnd, effctx)), rem)
-                        return xa_fncap_scan_loop(xa_fncap_push_case_ret(tail(args), bnd, s1, effctx), funs, st, effctx)
+                        s1 = cons(cons(head(args), bnd), rem)
+                        return xa_fncap_scan_loop(xa_fncap_push_case(tail(args), bnd, s1), funs, st, effctx)
                 elif al_equal(__xar_case_k, sym("if")):
-                    return xa_fncap_scan_loop(xa_fncap_push_if_ret(args, bnd, rem, effctx), funs, st, effctx)
-                elif al_equal(__xar_case_k, sym("and")) or al_equal(__xar_case_k, sym("progn")) or al_equal(__xar_case_k, sym("catch-return")):
-                    return xa_fncap_scan_loop(xa_fncap_push_seq(bnd, rem, args, effctx), funs, st, effctx)
-                elif al_equal(__xar_case_k, sym("or")):
+                    s1 = (
+                        xa_fncap_push_exprs(bnd, rem, tail(args))
+                        if (pairp(args) and
+                            symbolp(head(args)) and
+                            al_truthy(xa_sb_has_p(" ?has_eff_bnd", bnd)) and
+                            (not (xa_fncap_bnd_peff(str(head(args)), bnd) is None)))
+                        else xa_fncap_push_exprs(bnd, rem, args)
+                    )
+                    return xa_fncap_scan_loop(s1, funs, st, effctx)
+                elif al_equal(__xar_case_k, sym("and")) or al_equal(__xar_case_k, sym("or")) or al_equal(__xar_case_k, sym("progn")) or al_equal(__xar_case_k, sym("catch-return")) or al_equal(__xar_case_k, sym("return-val")):
                     return xa_fncap_scan_loop(xa_fncap_push_exprs(bnd, rem, args), funs, st, effctx)
-                elif al_equal(__xar_case_k, sym("return-val")):
-                    return xa_fncap_scan_loop(xa_fncap_push_exprs(xa_fncap_noret(bnd, effctx), rem, args), funs, st, effctx)
                 elif al_equal(__xar_case_k, sym("values")):
                     return xa_fncap_scan_loop(xa_fncap_push_values(args, bnd, rem, effctx), funs, st, effctx)
                 elif al_equal(__xar_case_k, sym("with-arena")):
-                    return xa_fncap_scan_loop(xa_fncap_push_seq(bnd, rem, args, effctx), funs, xa_fncap_st_uniq(st), effctx)
+                    return xa_fncap_scan_loop(xa_push_exprs_with(bnd, rem, args), funs, xa_fncap_st_uniq(st), effctx)
                 else:
                     hn = str(hd)
                     if ((al_len(hn) > 0) and al_num_eq(al_at(hn, 0), 95)):
                         if al_equal(hn, "__xa_vec_lit"):
                             return xa_fncap_scan_loop(rem, funs, st, effctx)
                         elif al_equal(hn, "__xa_setq"):
-                            s1 = (cons(cons(nth(1, args), xa_fncap_noret(bnd, effctx)), rem) if pairp(tail(args)) else rem)
+                            s1 = (cons(cons(nth(1, args), bnd), rem) if pairp(tail(args)) else rem)
                             return xa_fncap_scan_loop(s1, funs, xa_fncap_st_uniq_bit(st, 4), effctx)
                         elif (al_truthy(xa_nt_cast_head_p(hn)) and pairp(tail(args))):
                             return xa_fncap_scan_loop(cons(cons(nth(1, args), bnd), rem), funs, st, effctx)
@@ -2186,7 +2137,7 @@ def xa_fncap_scan_loop(stk, funs, st, effctx):
                             st1 = xa_fncap_st_uniq_bit(st, bits)
                             return xa_fncap_scan_loop(s1, funs, st1, effctx)
                         elif al_equal(hn, "__xa_while"):
-                            return xa_fncap_scan_loop(xa_push_exprs_with(xa_fncap_noret(bnd, effctx), rem, args), funs, st, effctx)
+                            return xa_fncap_scan_loop(xa_push_exprs_with(bnd, rem, args), funs, st, effctx)
                         else:
                             return xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx)
                     else:

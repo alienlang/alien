@@ -104,8 +104,6 @@ def xac_fs_flag_name(opts: XacOpts, k: str) -> str:
         return "--debug-prefix-map"
     elif al_equal(k, "target-set"):
         return "--target"
-    elif al_equal(k, "freestanding"):
-        return "--freestanding"
     else:
         return xac_flag_for_key(opts, k)
 

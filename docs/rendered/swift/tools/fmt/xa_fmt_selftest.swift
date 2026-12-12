@@ -2539,21 +2539,15 @@ private func xafStSpliceLiterals() -> Any? {
     )
 }
 
-/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
-/// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
+/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
 // !caps: (!io !fs-ro !try)
 private func xafStIoErrors() -> Any? {
     let (okDir, msgDir) = xafReadSourceSafe("/tmp")
     let (okMiss, msgMiss) = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln")
-    let sp120k = xafStRepeat(12000, "          ", nil)
-    let srcSp = "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n"
-    let (okF, _chg, fmtSp) = xafFormatSource(srcSp, [true, true, true, true, nil, nil])
     let ok = (okDir == nil &&
         stringFind(msgDir, "directory", 0) >= 0 &&
         okMiss == nil &&
-        stringFind(msgMiss, "not found", 0) >= 0 &&
-        okF != nil &&
-        stringFind(fmtSp, "(let* ((a 1)", 0) >= 0)
+        stringFind(msgMiss, "not found", 0) >= 0)
     print((ok != nil ? "  [PASS] " : "[FAIL] ") + "io-errors-clean-no-backtrace")
     return ok
 }

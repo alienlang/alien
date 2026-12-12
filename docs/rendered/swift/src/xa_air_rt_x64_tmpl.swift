@@ -343,11 +343,10 @@ func xaAirM4bTmplAlignP(_ ir: Any?) -> Any? {
     }
 }
 
-/// Pad a runtime chunk's stream with NOPs up to the next 32-byte boundary (prevents 32B fetch/op-cache splits in
-/// aligned SIMD/AVX2 runtime loops such as `rt_w1x_eq_bytes_avx_val` and preserves 16-byte alignment invariants).
+/// Pad a runtime chunk's stream with NOPs up to the next 16-byte boundary.
 func xaAirM4bTmplAlign(_ sst: Any?) -> Any? {
     let pos = sst.0
-    let pad = xaAlign32Pad(pos)
+    let pad = xaAlign16Pad(pos)
     if pad == 0 {
         return sst
     } else {

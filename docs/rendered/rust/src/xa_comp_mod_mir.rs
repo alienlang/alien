@@ -246,7 +246,7 @@ pub fn xa_air_par_compile_chunk(task: Val) -> Val {
     let csst = nth(1, res);
     let sdefs = nth(2, res);
     let cpos0 = head(csst);
-    let cpad = xa_align32_pad(cpos0);
+    let cpad = xa_align16_pad(cpos0);
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
@@ -323,7 +323,7 @@ pub fn xa_air_par_compile_fns(funcs: Val, mod_data: Val, labels: Val, data_map: 
         let tasks = xa_air_split_chunks_rr(funcs, nworkers, id0, 10000000, cmodw, fn_lbl_map, data_map, fast_ra_p, facts);
         let res_vec = pmap_vec(xa_air_par_compile_chunk, tasks);
         let pos0 = head(sst0);
-        let pad0 = xa_align32_pad(pos0);
+        let pad0 = xa_align16_pad(pos0);
         let pos0a = al_wrap((pos0 + pad0));
         let acc0a = xa_push_nops(pad0, nth(2, sst0));
         xa_par_merge_chunks_opts(
@@ -464,7 +464,7 @@ pub fn xa_air_par_rt_lower_compile_chunk(task: Val) -> Val {
     let mf = nth(0, res);
     let csst = nth(1, res);
     let cpos0 = head(csst);
-    let cpad = xa_align32_pad(cpos0);
+    let cpad = xa_align16_pad(cpos0);
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
@@ -919,7 +919,7 @@ fn xa_comp_tmpl_link_direct(index: Val, start: Val, cur_id: Val, mod_: Val, vbas
     let bc = (if al_truthy(&(has_bc)) { xa_air_m4b_tmpl_bclos(lut, s, i1, end, dict_2, None) } else { None });
     let i2 = (if al_truthy(&(has_bc)) { head(bc) } else { i1 });
     let bclos = (if al_truthy(&(has_bc)) { tail(bc) } else { None });
-    let pad = (if (kind == 65) { xa_align32_pad(pos) } else { (if (kind == 85) { 0 } else { xa_air_m4b_tmpl_corrupt() }) });
+    let pad = (if (kind == 65) { xa_align16_pad(pos) } else { (if (kind == 85) { 0 } else { xa_air_m4b_tmpl_corrupt() }) });
     let pos1 = al_wrap((pos + pad));
     let acc1 = (if (pad == 0) { acc } else { xa_push_nops_raw(pad, acc) });
     let df = xa_comp_tmpl_defs_direct(lut, s, i2, end, dict_2, labels, vbase, pos1, gtbl);
@@ -1001,7 +1001,7 @@ fn xa_comp_rt_stream_buckets(bmap: Val, k: Val, nworkers: Val, id0: Val, cmodp: 
         let r = xa_comp_rt_stream_chunk_loop(st, base_id, xa_air_m4b_cmod_set_id(cmod_empty, base_id), vbase, pos, acc, gtbl, collect_bc_p, None, tmpl);
         let mf = nth(0, r);
         let pos1 = nth(1, r);
-        let cpad = xa_align32_pad(pos1);
+        let cpad = xa_align16_pad(pos1);
         let pos2 = al_wrap((pos1 + cpad));
         let acc2 = xa_push_nops(cpad, nth(2, r));
         let csyms = xa_cmod_xcmsymord(mf);
@@ -1108,7 +1108,7 @@ pub fn xa_comp_tmpl_link_fast(index: Val, start: Val, cur_id: Val, mod_: Val, po
     let bc = (if al_truthy(&(has_bc)) { xa_air_m4b_tmpl_bclos(lut, s, i1, end, dict_2, None) } else { None });
     let i2 = (if al_truthy(&(has_bc)) { head(bc) } else { i1 });
     let bclos = (if al_truthy(&(has_bc)) { tail(bc) } else { None });
-    let pad = (if (kind == 65) { xa_align32_pad(pos) } else { (if (kind == 85) { 0 } else { xa_air_m4b_tmpl_corrupt() }) });
+    let pad = (if (kind == 65) { xa_align16_pad(pos) } else { (if (kind == 85) { 0 } else { xa_air_m4b_tmpl_corrupt() }) });
     let pos1 = al_wrap((pos + pad));
     let acc1 = (if (pad == 0) { acc } else { xa_push_nops_raw(pad, acc) });
     let df = xa_comp_tmpl_defs(lut, s, i2, end, dict_2, labels, pos1, sdefs);
@@ -1246,7 +1246,7 @@ pub fn xa_comp_rt_par_tmpl_chunk(task: Val) -> Val {
     let mf = nth(0, res);
     let csst = nth(1, res);
     let cpos0 = head(csst);
-    let cpad = xa_align32_pad(cpos0);
+    let cpad = xa_align16_pad(cpos0);
     let cpos = al_wrap((cpos0 + cpad));
     let cacc = xa_push_nops(cpad, nth(2, csst));
     let packed = xa_par_pack_cacc(cacc, 0, None, None);
@@ -1824,7 +1824,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
             let tmpl1 = xa_comp_tmpl_materialize_pieces(tmpl, starts);
             let bmap = xa_air_rr_deal_loop(starts, 0, nworkers, HashMap::new());
             let pos0 = head(sst0);
-            let pad0 = xa_align32_pad(pos0);
+            let pad0 = xa_align16_pad(pos0);
             let pos0a = al_wrap((pos0 + pad0));
             let acc0a = xa_push_nops(pad0, nth(2, sst0));
             let cmod_empty = xa_cmod_upd(
@@ -1883,7 +1883,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
                 pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
             };
             let pos0 = head(sst0);
-            let pad0 = xa_align32_pad(pos0);
+            let pad0 = xa_align16_pad(pos0);
             let pos0a = al_wrap((pos0 + pad0));
             let acc0a = xa_push_nops(pad0, nth(2, sst0));
             let mpr = xa_par_merge_chunks_opts(
@@ -2122,7 +2122,7 @@ pub fn xa_air_merge_chunk_cmod(cres: Val, mod_: Val) -> Val {
 /// Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 pub fn xa_air_append_chunk_code(cres: Val, vbase: Val, sst: Val) -> Val {
     let pos0 = head(sst);
-    let pad0 = xa_align32_pad(pos0);
+    let pad0 = xa_align16_pad(pos0);
     let pos0a = al_wrap((pos0 + pad0));
     let acc0a = xa_push_nops(pad0, nth(2, sst));
     let cpos = nth(0, cres);

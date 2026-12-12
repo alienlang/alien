@@ -18,21 +18,21 @@
       "metrics": {
         "seg1220": {
           "iters": 2000,
-          "mib_per_sec": 2209.919,
+          "mib_per_sec": 2376.972,
           "ok_iters": 2000,
-          "ops_per_sec": 1899400.169,
-          "p50_us": 0.371,
-          "p95_us": 0.691,
-          "p99_us": 0.921
+          "ops_per_sec": 2042980.218,
+          "p50_us": 0.361,
+          "p95_us": 0.581,
+          "p99_us": 0.771
         },
         "seg64": {
           "iters": 2000,
-          "mib_per_sec": 119.485,
+          "mib_per_sec": 126.02,
           "ok_iters": 2000,
-          "ops_per_sec": 1957642.489,
-          "p50_us": 0.371,
-          "p95_us": 0.681,
-          "p99_us": 0.901
+          "ops_per_sec": 2064714.342,
+          "p50_us": 0.37,
+          "p95_us": 0.61,
+          "p99_us": 0.731
         }
       },
       "role": "ranked-userspace",
@@ -53,21 +53,21 @@
       "metrics": {
         "seg1220": {
           "iters": 2000,
-          "mib_per_sec": 2614.515,
+          "mib_per_sec": 2679.588,
           "ok_iters": 2000,
-          "ops_per_sec": 2247145.563,
-          "p50_us": 0.361,
-          "p95_us": 0.411,
-          "p99_us": 0.621
+          "ops_per_sec": 2303075.527,
+          "p50_us": 0.351,
+          "p95_us": 0.401,
+          "p99_us": 0.631
         },
         "seg64": {
           "iters": 2000,
-          "mib_per_sec": 130.568,
+          "mib_per_sec": 137.89,
           "ok_iters": 2000,
-          "ops_per_sec": 2139231.909,
-          "p50_us": 0.37,
-          "p95_us": 0.641,
-          "p99_us": 0.771
+          "ops_per_sec": 2259195.207,
+          "p50_us": 0.36,
+          "p95_us": 0.501,
+          "p99_us": 0.681
         }
       },
       "role": "standalone-loopback",
@@ -85,18 +85,18 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "seg1220": {
-          "mib_per_sec": 328.357,
-          "ops_per_sec": 141109.4,
-          "p50_us": 6.46,
-          "p95_us": 9.304,
-          "p99_us": 15.323
+          "mib_per_sec": 281.602,
+          "ops_per_sec": 121016.9,
+          "p50_us": 7.361,
+          "p95_us": 11.377,
+          "p99_us": 17.818
         },
         "seg64": {
-          "mib_per_sec": 15.05,
-          "ops_per_sec": 123287.4,
-          "p50_us": 6.941,
-          "p95_us": 10.576,
-          "p99_us": 16.495
+          "mib_per_sec": 16.735,
+          "ops_per_sec": 137090.8,
+          "p50_us": 6.389,
+          "p95_us": 10.736,
+          "p99_us": 17.867
         },
         "stripped_bytes": 15248
       },
@@ -163,10 +163,10 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 569609.726,
-        "p50_us": 1.512,
-        "p95_us": 2.854,
-        "p99_us": 3.405
+        "ops_per_sec": 366560.114,
+        "p50_us": 2.534,
+        "p95_us": 2.654,
+        "p99_us": 4.877
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -183,10 +183,10 @@
       ],
       "io_boundary": "in-memory-codec",
       "metrics": {
-        "ops_per_sec": 56340.2,
-        "p50_us": 13.631,
-        "p95_us": 29.836,
-        "p99_us": 53.812,
+        "ops_per_sec": 81031.7,
+        "p50_us": 10.335,
+        "p95_us": 20.282,
+        "p99_us": 34.522,
         "stripped_bytes": 4002055
       },
       "role": "ranked-codec",
@@ -194,29 +194,7 @@
     },
     {
       "exercised_features": [
-        "http1_12hdr_resp_parse",
-        "zero_alloc_swar_simd_spans",
-        "rfc9110_strict"
-      ],
-      "id": "alien_os_net_http1_span_parse",
-      "included_artifacts": [
-        "lib/os_net_http1_codec.aln"
-      ],
-      "io_boundary": "in-memory-codec",
-      "metrics": {
-        "iters": 2000,
-        "ok_iters": 2000,
-        "ops_per_sec": 1853082.092,
-        "p50_us": 0.41,
-        "p95_us": 0.761,
-        "p99_us": 0.801
-      },
-      "role": "ranked-codec",
-      "status": "ok"
-    },
-    {
-      "exercised_features": [
-        "http1_12hdr_resp_parse",
+        "http1_12hdr_req_resp",
         "callback_span_parser_no_gc_map",
         "gcc_O3_march_native"
       ],
@@ -229,13 +207,13 @@
       "metrics": {
         "iters": 2000,
         "ok_iters": 2000,
-        "ops_per_sec": 1496813.285,
-        "p50_us": 0.611,
-        "p95_us": 0.681,
-        "p99_us": 0.721,
-        "stripped_bytes": 68280
+        "ops_per_sec": 1689386.094,
+        "p50_us": 0.451,
+        "p95_us": 0.771,
+        "p99_us": 0.851,
+        "stripped_bytes": 68288
       },
-      "role": "ranked-codec",
+      "role": "standalone-codec",
       "status": "ok"
     },
     {
@@ -252,12 +230,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3690.464,
+        "mib_per_sec": 3905.707,
         "ok_iters": 2000,
-        "ops_per_sec": 236189.665,
-        "p50_us": 3.695,
-        "p95_us": 5.9,
-        "p99_us": 6.37
+        "ops_per_sec": 249965.224,
+        "p50_us": 3.666,
+        "p95_us": 5.738,
+        "p99_us": 6.279
       },
       "role": "ranked-codec",
       "status": "ok"
@@ -277,12 +255,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 2684.934,
+        "mib_per_sec": 2600.853,
         "ok_iters": 2000,
-        "ops_per_sec": 171835.758,
-        "p50_us": 5.65,
-        "p95_us": 5.889,
-        "p99_us": 14.031,
+        "ops_per_sec": 166454.576,
+        "p50_us": 5.748,
+        "p95_us": 6.079,
+        "p99_us": 14.863,
         "stripped_bytes": 77240
       },
       "role": "ranked-codec",
@@ -301,12 +279,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 6809.394,
+        "mib_per_sec": 7246.765,
         "ok_iters": 2000,
-        "ops_per_sec": 435801.247,
-        "p50_us": 1.983,
-        "p95_us": 2.744,
-        "p99_us": 13.04
+        "ops_per_sec": 463792.959,
+        "p50_us": 1.923,
+        "p95_us": 2.644,
+        "p99_us": 8.273
       },
       "role": "standalone-codec",
       "status": "ok"
@@ -325,12 +303,12 @@
       "io_boundary": "in-memory-codec",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 4263.787,
+        "mib_per_sec": 4514.238,
         "ok_iters": 2000,
-        "ops_per_sec": 272882.344,
-        "p50_us": 3.135,
-        "p95_us": 4.697,
-        "p99_us": 8.423,
+        "ops_per_sec": 288911.254,
+        "p50_us": 3.084,
+        "p95_us": 4.828,
+        "p99_us": 5.678,
         "stripped_bytes": 875264
       },
       "role": "standalone-codec",
@@ -442,13 +420,13 @@
         "iters": 1000,
         "kex": "X25519MLKEM768",
         "ok_iters": 1000,
-        "ops_per_sec": 3161.691,
-        "p50_ms": 0.3043,
-        "p50_us": 304.331,
-        "p95_ms": 0.3866,
-        "p95_us": 386.626,
-        "p99_ms": 0.4179,
-        "p99_us": 417.902,
+        "ops_per_sec": 2929.1,
+        "p50_ms": 0.3243,
+        "p50_us": 324.34,
+        "p95_ms": 0.425,
+        "p95_us": 424.994,
+        "p99_ms": 0.462,
+        "p99_us": 461.96,
         "qualification_gate": "tls-sans-io-port-v2-live-p",
         "scope": "client_only_pin_verified"
       },
@@ -476,13 +454,13 @@
         "iters": 200,
         "kex": "X25519MLKEM768",
         "ok_iters": 200,
-        "ops_per_sec": 1935.927,
-        "p50_ms": 0.5106,
-        "p50_us": 510.583,
-        "p95_ms": 0.5924,
-        "p95_us": 592.447,
-        "p99_ms": 0.6368,
-        "p99_us": 636.824,
+        "ops_per_sec": 1922.985,
+        "p50_ms": 0.506,
+        "p50_us": 505.986,
+        "p95_ms": 0.6254,
+        "p95_us": 625.407,
+        "p99_ms": 0.6766,
+        "p99_us": 676.614,
         "qualification_gate": "tls-sans-io-port-v2-live-p",
         "scope": "client_full_plus_server_flight_build_pin"
       },
@@ -504,19 +482,19 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 6993.187,
+        "mib_per_sec": 6420.822,
         "ok_iters": 2000,
-        "ops_per_sec": 447563.965,
-        "p50_us": 2.033,
-        "p95_us": 2.514,
-        "p99_us": 2.874,
+        "ops_per_sec": 410932.616,
+        "p50_us": 2.273,
+        "p95_us": 2.825,
+        "p99_us": 3.225,
         "wrapper_only_noop_aead": {
           "iters": 2000,
-          "mib_per_sec": 119715.288,
+          "mib_per_sec": 119687.778,
           "ok_iters": 2000,
-          "ops_per_sec": 7661778.452,
+          "ops_per_sec": 7660017.771,
           "p50_us": 0.08,
-          "p95_us": 0.121,
+          "p95_us": 0.12,
           "p99_us": 0.131
         }
       },
@@ -538,12 +516,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 3207.97,
+        "mib_per_sec": 3154.712,
         "ok_iters": 2000,
-        "ops_per_sec": 205310.057,
-        "p50_us": 4.506,
-        "p95_us": 5.738,
-        "p99_us": 14.912
+        "ops_per_sec": 201901.59,
+        "p50_us": 4.587,
+        "p95_us": 5.929,
+        "p99_us": 13.781
       },
       "role": "ranked-tls-record-rw",
       "status": "ok"
@@ -551,11 +529,10 @@
     {
       "exercised_features": [
         "quic_v1_rfc9001",
-        "aes128_gcm_1rtt_aead_plus_aes128_ecb_hp_apply_remove",
-        "advancing_pn_header_encoded",
-        "cached_epoch_secret_slot",
+        "aes128_gcm_1rtt_aead_no_hp",
         "1200b_payload_client_seal_server_open",
-        "plaintext_and_hp_unmask_verified",
+        "per_call_key_iv_kdf",
+        "plaintext_verified",
         "live_acr_quic_sansio"
       ],
       "id": "alien_os_net_quic_1rtt_1200b_seal_open",
@@ -566,12 +543,12 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 1159.32,
+        "mib_per_sec": 353.579,
         "ok_iters": 2000,
-        "ops_per_sec": 1013029.587,
-        "p50_us": 0.901,
-        "p95_us": 1.252,
-        "p99_us": 1.362
+        "ops_per_sec": 308962.094,
+        "p50_us": 2.935,
+        "p95_us": 4.227,
+        "p99_us": 4.657
       },
       "role": "standalone-quic-1rtt",
       "status": "ok"
@@ -592,24 +569,24 @@
       "metrics": {
         "handshake_x25519": {
           "iters": 1000,
-          "ops_per_sec": 1503.3,
-          "p50_ms": 0.6718,
-          "p50_us": 671.807,
-          "p95_ms": 0.7231,
-          "p95_us": 723.134,
-          "p99_ms": 0.762,
-          "p99_us": 761.983,
+          "ops_per_sec": 1441.6,
+          "p50_ms": 0.6792,
+          "p50_us": 679.188,
+          "p95_ms": 0.8361,
+          "p95_us": 836.115,
+          "p99_ms": 0.9066,
+          "p99_us": 906.583,
           "warmup": 200
         },
         "handshake_x25519mlkem768": {
           "iters": 1000,
-          "ops_per_sec": 1065.1,
-          "p50_ms": 0.9229,
-          "p50_us": 922.948,
-          "p95_ms": 1.1326,
-          "p95_us": 1132.565,
-          "p99_ms": 1.2927,
-          "p99_us": 1292.687,
+          "ops_per_sec": 980.2,
+          "p50_ms": 0.975,
+          "p50_us": 975.037,
+          "p95_ms": 1.2729,
+          "p95_us": 1272.906,
+          "p99_ms": 1.3691,
+          "p99_us": 1369.103,
           "supported": true,
           "warmup": 200
         },
@@ -633,11 +610,11 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 5095.47,
-        "ops_per_sec": 326110.3,
-        "p50_us": 2.844,
-        "p95_us": 3.546,
-        "p99_us": 3.696,
+        "mib_per_sec": 4817.3,
+        "ops_per_sec": 308306.9,
+        "p50_us": 2.924,
+        "p95_us": 3.705,
+        "p99_us": 3.926,
         "warmup": 200
       },
       "role": "ranked-tls-record-seal",
@@ -657,11 +634,11 @@
       "io_boundary": "in-memory-bio",
       "metrics": {
         "iters": 2000,
-        "mib_per_sec": 2306.08,
-        "ops_per_sec": 147588.9,
-        "p50_us": 6.9,
-        "p95_us": 7.983,
-        "p99_us": 16.616,
+        "mib_per_sec": 2515.24,
+        "ops_per_sec": 160975.4,
+        "p50_us": 5.629,
+        "p95_us": 7.121,
+        "p99_us": 15.644,
         "warmup": 200
       },
       "role": "ranked-tls-record-rw",
@@ -727,15 +704,15 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1264,
-        "pss_kb": 9496,
+        "gc_anon_rw_kb": 1284,
+        "pss_kb": 9576,
         "qualification_note": "Qualified via tls-sans-io-port-v2-live-p (acr_tls_sansio passing tls-sans-io-port-self-test-p; distinct from legacy v1 tls-sans-io-port-live-p)",
-        "rss_kb": 9496,
+        "rss_kb": 9576,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 9758160,
-        "unstripped_bytes": 9758160
+        "stripped_bytes": 9788368,
+        "unstripped_bytes": 9788368
       },
       "role": "ranked-userspace-pin-tls",
       "status": "ok"
@@ -754,13 +731,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 268,
-        "pss_kb": 5172,
-        "rss_kb": 5172,
+        "pss_kb": 5104,
+        "rss_kb": 5104,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 7015712,
-        "unstripped_bytes": 7015712
+        "stripped_bytes": 6988832,
+        "unstripped_bytes": 6988832
       },
       "role": "stub_overhead_only",
       "status": "ok"
@@ -779,14 +756,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1224,
-        "pss_kb": 10096,
-        "rss_kb": 10096,
+        "gc_anon_rw_kb": 1240,
+        "pss_kb": 9984,
+        "rss_kb": 9984,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 10119680,
-        "unstripped_bytes": 10119680
+        "stripped_bytes": 10135264,
+        "unstripped_bytes": 10135264
       },
       "role": "standalone-userspace-ca-interval",
       "status": "ok"
@@ -806,13 +783,13 @@
       "metrics": {
         "exit_code": 0,
         "gc_anon_rw_kb": 192,
-        "pss_kb": 5480,
-        "rss_kb": 5484,
+        "pss_kb": 5408,
+        "rss_kb": 5412,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 6393360,
-        "unstripped_bytes": 6393360
+        "stripped_bytes": 6364656,
+        "unstripped_bytes": 6364656
       },
       "role": "ranked-userspace-plain",
       "status": "ok"
@@ -831,14 +808,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 1128,
-        "pss_kb": 8336,
-        "rss_kb": 8336,
+        "gc_anon_rw_kb": 1132,
+        "pss_kb": 8276,
+        "rss_kb": 8276,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 7971344,
-        "unstripped_bytes": 7971344
+        "stripped_bytes": 7904160,
+        "unstripped_bytes": 7904160
       },
       "role": "ranked-userspace-tls-http",
       "status": "ok"
@@ -858,14 +835,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 740,
-        "pss_kb": 10444,
-        "rss_kb": 10444,
+        "gc_anon_rw_kb": 732,
+        "pss_kb": 10180,
+        "rss_kb": 10180,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 11649104,
-        "unstripped_bytes": 11649104
+        "stripped_bytes": 11625168,
+        "unstripped_bytes": 11625168
       },
       "role": "standalone-userspace-full",
       "status": "ok"
@@ -884,14 +861,14 @@
       "io_boundary": "userspace-ring",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 796,
-        "pss_kb": 11652,
-        "rss_kb": 11656,
+        "gc_anon_rw_kb": 784,
+        "pss_kb": 11636,
+        "rss_kb": 11640,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 12409760,
-        "unstripped_bytes": 12409760
+        "stripped_bytes": 12240896,
+        "unstripped_bytes": 12240896
       },
       "role": "standalone-userspace-quic-h3",
       "status": "ok"
@@ -909,14 +886,14 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "exit_code": 0,
-        "gc_anon_rw_kb": 264,
-        "pss_kb": 9044,
-        "rss_kb": 9044,
+        "gc_anon_rw_kb": 268,
+        "pss_kb": 9204,
+        "rss_kb": 9204,
         "smaps_probe_status": "ok",
         "status": "ok",
         "strip_noop": true,
-        "stripped_bytes": 12171104,
-        "unstripped_bytes": 12171104,
+        "stripped_bytes": 12129104,
+        "unstripped_bytes": 12129104,
         "workload_state": "boot_selftest_exit"
       },
       "role": "standalone-process-only",
@@ -934,8 +911,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 176,
-        "pss_kb": 9718,
-        "rss_kb": 11320,
+        "pss_kb": 9231,
+        "rss_kb": 10804,
         "smaps_probe_status": "ok",
         "stripped_bytes": 4002055,
         "workload_state": "post_benchmark_exit"
@@ -954,7 +931,7 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 56,
-        "pss_kb": 3421,
+        "pss_kb": 4502,
         "rss_kb": 8660,
         "smaps_probe_status": "ok",
         "stripped_bytes": 23584,
@@ -974,8 +951,8 @@
       "io_boundary": "os-kernel-socket",
       "metrics": {
         "anon_rw_kb": 52,
-        "pss_kb": 191,
-        "rss_kb": 1932,
+        "pss_kb": 193,
+        "rss_kb": 1940,
         "smaps_probe_status": "ok",
         "stripped_bytes": 15248,
         "workload_state": "post_benchmark_exit"
@@ -997,10 +974,10 @@
       "metrics": {
         "bridge_gzip_bytes": 9348,
         "bridge_raw_bytes": 38563,
-        "bundle_total_gzip_bytes": 172008,
-        "bundle_total_raw_bytes": 488352,
-        "wasm_gzip_bytes": 162660,
-        "wasm_raw_bytes": 449789
+        "bundle_total_gzip_bytes": 207562,
+        "bundle_total_raw_bytes": 570721,
+        "wasm_gzip_bytes": 198214,
+        "wasm_raw_bytes": 532158
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"
@@ -1020,10 +997,10 @@
       "metrics": {
         "bridge_gzip_bytes": 9348,
         "bridge_raw_bytes": 38563,
-        "bundle_total_gzip_bytes": 164424,
-        "bundle_total_raw_bytes": 470657,
-        "wasm_gzip_bytes": 155076,
-        "wasm_raw_bytes": 432094
+        "bundle_total_gzip_bytes": 193778,
+        "bundle_total_raw_bytes": 547022,
+        "wasm_gzip_bytes": 184430,
+        "wasm_raw_bytes": 508459
       },
       "role": "standalone-wasm-bundle",
       "status": "ok"

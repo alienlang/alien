@@ -24,8 +24,6 @@ const ampk_tier ampk_tier_wasm = {
     ampk_dot_q6_k_a8_256_wasm,
     ampk_dot_q6_k_l3_a8_256_wasm,
     ampk_dot_q6_k_mt_a8_256_wasm,
-    NULL,
-    NULL,
     ampk_dot_f32_wasm,
 };
 #else

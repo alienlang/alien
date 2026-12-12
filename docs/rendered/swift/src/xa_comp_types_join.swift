@@ -272,8 +272,7 @@ private func xaGtypJoinStrs(_ d1: Any?, _ d2: Any?) -> Any? {
         return xaGtypNumJoinBase(s1, s2)
     } else if ((s1 == "pair" && s2 == "list") || (s2 == "pair" && s1 == "list")) {
         return "list"
-    } else if ((s1 == "vec" && xaTypIsStructP(s2) != nil && xaTrdynCtyName(s2) == nil) ||
-        (s2 == "vec" && xaTypIsStructP(s1) != nil && xaTrdynCtyName(s1) == nil)) {
+    } else if ((s1 == "vec" && xaTypIsStructP(s2) != nil) || (s2 == "vec" && xaTypIsStructP(s1) != nil)) {
         return "vec"
     } else {
         return nil

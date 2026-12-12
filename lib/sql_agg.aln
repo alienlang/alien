@@ -87,78 +87,83 @@
         (at row ci)
         (let ((ex (sarg-arg sa))) (if ex (funcall (aggcfg-ev cfg) ex row (aggcfg-env cfg)) (funcall (aggcfg-mk-null cfg)))))))
 
-  ;; Single self-tail-recursive streaming hash-aggregation loop (s < 0 fetches the next row, s >= 0 updates spec s).
-  (def- (stream-rows v ctx) ((s i64) (base i64) (cur-row (vec v)) (rows (list (vec v))) (cfg (AggCfg v ctx))
-                             (gmap (!map (list v) i64)) (ng i64) (cap i64)
-                             (keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v)))
-                             (cnts !i64-vec) (isums !i64-vec) (rsums !f64-vec) (flags !u8-vec)) -> (list (vec v))
-    (cond
-      ((and (fx>= s 0) (fx< s (aggcfg-ns cfg)))
-       (let* ((sa (vec-ref (aggcfg-specs cfg) s))
-              (code (sarg-code sa))
-              (slot (fx+ base s)))
-         (cond
-           ((fx= code 1)
-            (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev
+  ;; Updates accumulators for group gid across specs s..ns-1 on one row, then resumes stream-rows.
+  (def- (update-specs v ctx) ((s i64) (base i64) (row (vec v)) (rest (list (vec v))) (cfg (AggCfg v ctx))
+                              (gmap (!map (list v) i64)) (ng i64) (cap i64)
+                              (keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v)))
+                              (cnts !i64-vec) (isums !i64-vec) (rsums !f64-vec) (flags !u8-vec)) -> (list (vec v))
+    (if (fx>= s (aggcfg-ns cfg))
+      (stream-rows rest cfg gmap ng cap keys-rev reps-rev cnts isums rsums flags)
+      (let* ((sa (vec-ref (aggcfg-specs cfg) s))
+             (code (sarg-code sa))
+             (slot (fx+ base s)))
+        (cond
+          ((fx= code 1)
+           (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev
                          (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)) isums rsums flags))
-           ((fx= code 2)
-            (let ((val (eval-sarg sa cur-row cfg)))
-              (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev
+          ((fx= code 2)
+           (let ((val (eval-sarg sa row cfg)))
+             (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev
                            (if (funcall (aggcfg-null-p cfg) val) cnts (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)))
                            isums rsums flags)))
-           (t
-            (let ((val (eval-sarg sa cur-row cfg)))
-              (bind (kind iv rv wb) (funcall (aggcfg-num-info cfg) val)
-                (cond
-                  ((fx= kind 0)
-                   (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev cnts isums rsums flags))
-                  ((or (fx= kind 1) (fx= kind 3))
-                   (let* ((fl (u8-vec-ref flags slot))
-                          (c1 (fx+ (i64-vec-ref cnts slot) 1))
-                          (rs1 (f64+ (f64-vec-ref rsums slot) rv))
-                          (xv (if (and (fx= kind 3) wb) (box64-v wb) iv)))
-                     (if (not (fx= fl 0))
-                       (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev
+          (t
+           (let ((val (eval-sarg sa row cfg)))
+             (bind (kind iv rv wb) (funcall (aggcfg-num-info cfg) val)
+               (cond
+                 ((fx= kind 0)
+                  (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev cnts isums rsums flags))
+                 ((or (fx= kind 1) (fx= kind 3))
+                  (let* ((fl (u8-vec-ref flags slot))
+                         (c1 (fx+ (i64-vec-ref cnts slot) 1))
+                         (rs1 (f64+ (f64-vec-ref rsums slot) rv))
+                         (xv (if (and (fx= kind 3) wb) (box64-v wb) iv)))
+                    (if (not (fx= fl 0))
+                      (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev
                                     (i64-vec-set cnts slot c1) isums (f64-vec-set rsums slot rs1) flags)
-                       (let* ((is1 (+ (i64-vec-ref isums slot) xv))
-                              (bad (or (< is1 -9223372036854775808) (> is1 9223372036854775807))))
-                         (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev
+                      (let* ((is1 (+ (i64-vec-ref isums slot) xv))
+                             (bad (or (< is1 -9223372036854775808) (> is1 9223372036854775807))))
+                        (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev
                                       (i64-vec-set cnts slot c1)
                                       (if bad isums (i64-vec-set isums slot is1))
                                       (f64-vec-set rsums slot rs1)
                                       (if bad (u8-vec-set flags slot 3) flags))))))
-                  (t
-                   (let* ((fl (u8-vec-ref flags slot))
-                          (c1 (fx+ (i64-vec-ref cnts slot) 1))
-                          (rs1 (f64+ (f64-vec-ref rsums slot) rv)))
-                     (stream-rows (fx+ s 1) base cur-row rows cfg gmap ng cap keys-rev reps-rev
+                 (t
+                  (let* ((fl (u8-vec-ref flags slot))
+                         (c1 (fx+ (i64-vec-ref cnts slot) 1))
+                         (rs1 (f64+ (f64-vec-ref rsums slot) rv)))
+                    (update-specs (fx+ s 1) base row rest cfg gmap ng cap keys-rev reps-rev
                                   (i64-vec-set cnts slot c1) isums (f64-vec-set rsums slot rs1)
-                                  (if (fx= (fxand fl 1) 0) (u8-vec-set flags slot (fxor fl 1)) flags)))))))))))
-      ((null rows)
-       (stream-finish keys-rev reps-rev ng cfg cnts isums rsums flags))
-      (t
-       (let* ((row (car rows))
-              (rest (cdr rows))
-              (gb (aggcfg-gb cfg))
-              (ns (aggcfg-ns cfg))
-              (k (if (null gb) nil (eval-gkey gb row cfg nil)))
-              (gid (get-or gmap k -1)))
-         (cond
-           ((fx>= gid 0)
-            (stream-rows 0 (fx* gid ns) row rest cfg gmap ng cap keys-rev reps-rev cnts isums rsums flags))
-           ((fx< ng cap)
-            (stream-rows 0 (fx* ng ns) row rest cfg (put gmap k ng) (fx+ ng 1) cap
+                                  (if (fx= (fxand fl 1) 0) (u8-vec-set flags slot (fxor fl 1)) flags))))))))))))
+
+  ;; Streams input rows into per-group flat typed-vector accumulators; grows backing arrays on demand.
+  (def- (stream-rows v ctx) ((rows (list (vec v))) (cfg (AggCfg v ctx))
+                             (gmap (!map (list v) i64)) (ng i64) (cap i64)
+                             (keys-rev (list (pair (list v) i64))) (reps-rev (list (vec v)))
+                             (cnts !i64-vec) (isums !i64-vec) (rsums !f64-vec) (flags !u8-vec)) -> (list (vec v))
+    (if (null rows)
+      (stream-finish keys-rev reps-rev ng cfg cnts isums rsums flags)
+      (let* ((row (car rows))
+             (rest (cdr rows))
+             (gb (aggcfg-gb cfg))
+             (ns (aggcfg-ns cfg))
+             (k (if (null gb) nil (eval-gkey gb row cfg nil)))
+             (gid (get-or gmap k -1)))
+        (cond
+          ((fx>= gid 0)
+           (update-specs 0 (fx* gid ns) row rest cfg gmap ng cap keys-rev reps-rev cnts isums rsums flags))
+          ((fx< ng cap)
+           (update-specs 0 (fx* ng ns) row rest cfg (put gmap k ng) (fx+ ng 1) cap
                          (cons (cons k ng) keys-rev) (cons row reps-rev) cnts isums rsums flags))
-           (t
-            (let* ((ncap (fx* cap 2))
-                   (old-sz (fx* cap ns))
-                   (new-sz (fx* ncap ns))
-                   ((c2 !i64-vec) (copy-i64 cnts 0 old-sz (i64-vec-make new-sz 0)))
-                   ((i2 !i64-vec) (copy-i64 isums 0 old-sz (i64-vec-make new-sz 0)))
-                   ((r2 !f64-vec) (copy-f64 rsums 0 old-sz (f64-vec-from-list (f64-zeros new-sz nil))))
-                   ((f2 !u8-vec) (copy-u8 flags 0 old-sz (u8-vec-make new-sz 0))))
-              (stream-rows 0 (fx* ng ns) row rest cfg (put gmap k ng) (fx+ ng 1) ncap
-                           (cons (cons k ng) keys-rev) (cons row reps-rev) c2 i2 r2 f2))))))))
+          (t
+           (let* ((ncap (fx* cap 2))
+                  (old-sz (fx* cap ns))
+                  (new-sz (fx* ncap ns))
+                  ((c2 !i64-vec) (copy-i64 cnts 0 old-sz (i64-vec-make new-sz 0)))
+                  ((i2 !i64-vec) (copy-i64 isums 0 old-sz (i64-vec-make new-sz 0)))
+                  ((r2 !f64-vec) (copy-f64 rsums 0 old-sz (f64-vec-from-list (f64-zeros new-sz nil))))
+                  ((f2 !u8-vec) (copy-u8 flags 0 old-sz (u8-vec-make new-sz 0))))
+             (update-specs 0 (fx* ng ns) row rest cfg (put gmap k ng) (fx+ ng 1) ncap
+                           (cons (cons k ng) keys-rev) (cons row reps-rev) c2 i2 r2 f2)))))))
 
   ;; Lexicographic comparison of two group keys under vcompare.
   (def- (key-cmp v) ((a (list v)) (b (list v)) (vcompare (fn (v v) i64))) -> i64
@@ -248,5 +253,5 @@
            (cfg (make-aggcfg gb svec ns env ev vkey null-p num-info vcompare mk-null mk-int mk-real vcat-fn))
            (cap 64)
            (sz (if (fx> ns 0) (fx* cap ns) 1)))
-      (stream-rows -1 0 (vec) rows cfg (map) 0 cap nil nil
+      (stream-rows rows cfg (map) 0 cap nil nil
                    (i64-vec-make sz 0) (i64-vec-make sz 0) (f64-vec-from-list (f64-zeros sz nil)) (u8-vec-make sz 0)))))

@@ -331,19 +331,40 @@
                 ((o1 !i32-vec) (i32-vec-set out i v)))
            (copy-match-cc (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))))
 
-  ;; Executes a validated LZ77 match copy/fill [i, i1) at distance dist, returning updated affine out.
-  (def- apply-match-copy! ((out !i32-vec) (i i64) (i1 i64) (dist i64) (n i64) (cb i64)) -> !i32-vec
-    (cond
-      ((fx= dist 1)
-       (let* ((v (i32-vec-ref out (fx- i 1)))
-              ((o1 !i32-vec) (fill-match-i32 out i i1 v)))
-         (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
-      ((fx= cb 0) (copy-match-nc out i i1 dist))
-      (t (copy-match-cc out i i1 dist n cb))))
+  ;; Continues directly inside the SAME FlatGroup when match ended intra-tile (i < i-end), else refreshes tile.
+  (def- resume-same-or-next ((m Model) (fg FlatGroup) (p i64) (i i64) (x i64) (y i64) (i-end i64)
+                              (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
+        ((fx< i i-end) (enter-flat-group m fg p i x y i-end out))
+        (t (let ((w (model-width m)))
+             (if (fx< x w)
+               (dispatch-tile m p i x y out)
+               (let* ((dy (fx/ x w))
+                      (nx (fx- x (fx* dy w)))
+                      (ny (fx+ y dy)))
+                 (dispatch-tile m p i nx ny out))))))))
 
-  ;; Fast inline LZ77 match decode for safe window (p1 <= safe-end + 15); writes (p4, i+mlen, 0) or err tag into trailer.
+  ;; Executes a validated LZ77 match copy/fill [i, i1) at distance dist and resumes decoding.
+  (def- exec-match! ((m Model) (fg FlatGroup) (p-next i64) (i i64) (i1 i64) (dist i64)
+                     (x1 i64) (y i64) (i-end i64) (out !i32-vec)) -> !i32-vec
+    (let ((cb (model-cache-bits m))
+          (n (model-count m)))
+      (cond
+        ((fx= dist 1)
+         (let* ((v (i32-vec-ref out (fx- i 1)))
+                ((o1 !i32-vec) (fill-match-i32 out i i1 v))
+                ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+           (resume-same-or-next m fg p-next i1 x1 y i-end o2)))
+        ((fx= cb 0)
+         (resume-same-or-next m fg p-next i1 x1 y i-end (copy-match-nc out i i1 dist)))
+        (t
+         (resume-same-or-next m fg p-next i1 x1 y i-end (copy-match-cc out i i1 dist n cb))))))
+
+  ;; Fast inline LZ77 match decode for safe window (p1 <= safe-end + 15); stays in same FlatGroup if i1 < i-end!
   (def- fast-match ((m Model) (fg FlatGroup) (s str) (w1 i64) (p1 i64) (u1 i64) (sym0 i64)
-                    (i i64) (out !i32-vec)) -> !i32-vec
+                    (i i64) (x i64) (y i64) (i-end i64) (out !i32-vec)) -> !i32-vec
     (let* ((li (fx- sym0 256))
            (leb (if (fx< li 4) 0 (fxshr (fx- li 2) 1)))
            (mlen (if (fx< li 4) (fx+ li 1)
@@ -367,13 +388,10 @@
                     (fx+ (fxshl (fx+ 2 (fxand dsym 1)) deb) (fx+ (fxand w3 (fx- (fxshl 1 deb) 1)) 1))))
            (p4 (fx+ p3 deb))
            (dist (distance (model-dmap m) dcode (model-width m)))
-           (n (model-count m))
-           (tb (model-tbase m)))
+           (n (model-count m)))
       (if (or (fx> dist i) (fx> mlen (fx- n i)))
-        (i32-vec-set out (fx+ tb 2) -10)
-        (let* ((i1 (fx+ i mlen))
-               ((o1 !i32-vec) (apply-match-copy! out i i1 dist n (model-cache-bits m))))
-          (leaf-exit-plain o1 tb p4 i1)))))
+        (finish-owned out (model-tbase m) -10 0 (model-rem-huff m))
+        (exec-match! m fg p4 i (fx+ i mlen) dist (fx+ x mlen) y i-end out))))
 
   ;; Cold secondary-table fallback for one literal pixel in kind 0/1 (rgb+const-a) loops.
   (def- lit-sec-ca ((w0 i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
@@ -403,7 +421,7 @@
            ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 1) i)))
       (i32-vec-set o2 (fx+ tb 2) (fxor 1073741824 (fxor (fxshl sym0 5) gn)))))
 
-  ;; Cold secondary fallback for fast-lit-nc-grb (returns to dispatch-tile trampoline so loop stays O(1) stack).
+  ;; Cold tail-called secondary fallback for fast-lit-nc-grb (zero inline calls in hot literal loop).
   (def- fast-lit-nc-grb-sec ((s str) (safe-end i64) (grb i32-vec) (fg FlatGroup)
                              (w0 i64) (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
     (bind ((s0 i64) (nb i64) (v i64))
@@ -411,23 +429,21 @@
                       (flatgroup-masks-rgb fg) (flatgroup-const-px fg))
       (if (fx>= s0 256)
         (leaf-exit-match out tbase p i s0 nb)
-        (leaf-exit-plain (i32-vec-set out i v) tbase (fx+ p nb) (fx+ i 1)))))
+        (fast-lit-nc-grb s safe-end grb fg (fx+ p nb) (fx+ i 1) i-end tbase (i32-vec-set out i v)))))
 
-  ;; Ultra-tight 7-param fused-G+R literal loop (cache-bits == 0, kind == 1, len(out) == tbase + 3).
+  ;; Ultra-tight 9-param fused-G+R literal loop (cache-bits == 0, kind == 1, 2 lookups/px when gn+rn<=11!).
   ;; grb[0..2047]: fused G+R (>=2^24) / G-only (>0) / match (<0) / sec (0); [2048..3071]: R; [3072..4095]: B+A.
-  ;; Drops fg and tbase from the hot loop to eliminate callee-saved register spills; cold sec/match exits return
-  ;; via the 3-slot trailer at len(out)-3 (tag=536870912 for secondary Huffman, >=1073741824 for LZ77 match).
-  (def- fast-lit-nc-grb ((s str) (safe-end i64) (grb i32-vec)
-                         (p i64) (i i64) (i-end i64) (out !i32-vec)) -> !i32-vec
+  (def- fast-lit-nc-grb ((s str) (safe-end i64) (grb i32-vec) (fg FlatGroup)
+                         (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
     (if (or (fx>= i i-end) (fx> p safe-end))
-      (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-plain out tb p i))
+      (leaf-exit-plain out tbase p i)
       (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
              (ge (i32-vec-ref grb (fxand w0 2047))))
         (cond
           ((fx>= ge 16777216)
            (let* ((grn (fxand ge 15))
                   (w1 (fxshr w0 grn))
-                  (be (i32-vec-ref grb (fxor 3072 (fxand w1 1023)))))
+                  (be (i32-vec-ref grb (fx+ 3072 (fxand w1 1023)))))
              (if (not (fx= be 0))
                (let* ((bn (fxand (fxshr be 8) 15))
                       (b1 (fx+ grn bn))
@@ -441,129 +457,118 @@
                        (let* ((grn2 (fxand ge2 15)) (u1 (fx+ b1 grn2)))
                          (if (fx<= u1 39)
                            (let* ((wb (fxshr wa grn2))
-                                  (be2 (i32-vec-ref grb (fxor 3072 (fxand wb 1023)))))
+                                  (be2 (i32-vec-ref grb (fx+ 3072 (fxand wb 1023)))))
                              (if (not (fx= be2 0))
                                (let ((v2 (fxor (fxand be2 -16776961) (fxand ge2 16776960))))
-                                 (fast-lit-nc-grb s safe-end grb (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
-                                                  (fx+ i1 1) i-end (i32-vec-set o1 i1 v2)))
-                               (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                           (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                       (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-                   (fast-lit-nc-grb s safe-end grb p1 i1 i-end o1)))
-               (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))
+                                 (fast-lit-nc-grb s safe-end grb fg (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
+                                                  (fx+ i1 1) i-end tbase (i32-vec-set o1 i1 v2)))
+                               (fast-lit-nc-grb s safe-end grb fg p1 i1 i-end tbase o1)))
+                           (fast-lit-nc-grb s safe-end grb fg p1 i1 i-end tbase o1)))
+                       (fast-lit-nc-grb s safe-end grb fg p1 i1 i-end tbase o1)))
+                   (fast-lit-nc-grb s safe-end grb fg p1 i1 i-end tbase o1)))
+               (fast-lit-nc-grb-sec s safe-end grb fg w0 p i i-end tbase out))))
           ((fx> ge 0)
            (let* ((gn (fxand ge 15))
                   (w1 (fxshr w0 gn))
-                  (re (i32-vec-ref grb (fxor 2048 (fxand w1 1023)))))
+                  (re (i32-vec-ref grb (fx+ 2048 (fxand w1 1023)))))
              (if (fx> re 0)
                (let* ((rn (fxand re 15))
                       (w2 (fxshr w1 rn))
-                      (be (i32-vec-ref grb (fxor 3072 (fxand w2 1023)))))
+                      (be (i32-vec-ref grb (fx+ 3072 (fxand w2 1023)))))
                  (if (not (fx= be 0))
                    (let* ((bn (fxand (fxshr be 8) 15))
                           (v1 (fxor (fxand be -16776961) (fxor (fxand re 16711680) (fxand ge 65280)))))
-                     (fast-lit-nc-grb s safe-end grb (fx+ p (fx+ gn (fx+ rn bn)))
-                                      (fx+ i 1) i-end (i32-vec-set out i v1)))
-                   (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i))))
-               (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))
+                     (fast-lit-nc-grb s safe-end grb fg (fx+ p (fx+ gn (fx+ rn bn)))
+                                      (fx+ i 1) i-end tbase (i32-vec-set out i v1)))
+                   (fast-lit-nc-grb-sec s safe-end grb fg w0 p i i-end tbase out)))
+               (fast-lit-nc-grb-sec s safe-end grb fg w0 p i i-end tbase out))))
           ((fx< ge 0)
-           (let ((tb (fx- (i32-vec-len out) 3)))
-             (leaf-exit-match out tb p i (fxand (fxshr ge 4) 511) (fxand ge 15))))
-          (t (let ((tb (fx- (i32-vec-len out) 3))) (leaf-exit-sec out tb p i)))))))
+           (leaf-exit-match out tbase p i (fxand (fxshr ge 4) 511) (fxand ge 15)))
+          (t (fast-lit-nc-grb-sec s safe-end grb fg w0 p i i-end tbase out))))))
 
-  ;; Stores trailer state (p, i, sec-sentinel=536870912) for cold secondary Huffman fallback.
-  (def- leaf-exit-sec ((out !i32-vec) (tb i64) (p i64) (i i64)) -> !i32-vec
-    (let* (((o1 !i32-vec) (i32-vec-set out tb p))
-           ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 1) i)))
-      (i32-vec-set o2 (fx+ tb 2) 536870912)))
-
-  ;; Cold secondary fallback for fast-lit-cc-grb (returns to dispatch-tile trampoline so loop stays O(1) stack).
+  ;; Cold tail-called secondary fallback for fast-lit-cc-grb (cache-bits > 0, kind == 1).
   (def- fast-lit-cc-grb-sec ((s str) (safe-end i64) (grb i32-vec) (fg FlatGroup) (cb i64)
                              (w0 i64) (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
-    (let ((tb (fx+ cbase (fxshl 1 cb))))
-      (bind ((s0 i64) (nb i64) (v i64))
-            (lit-sec-ca w0 (flatgroup-g-tab fg) (flatgroup-r-tab fg) (flatgroup-b-tab fg)
-                        (flatgroup-masks-rgb fg) (flatgroup-const-px fg))
+    (bind ((s0 i64) (nb i64) (v i64))
+          (lit-sec-ca w0 (flatgroup-g-tab fg) (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                      (flatgroup-masks-rgb fg) (flatgroup-const-px fg))
+      (cond
+        ((fx< s0 256)
+         (let (((o1 !i32-vec) (i32-vec-set out i v)))
+           (fast-lit-cc-grb s safe-end grb fg cb (fx+ p nb) (fx+ i 1) i-end cbase
+                            (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v))))
+        ((fx< s0 280) (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i s0 nb))
+        (t (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- s0 280))))
+                  ((o1 !i32-vec) (i32-vec-set out i v1)))
+             (fast-lit-cc-grb s safe-end grb fg cb (fx+ p nb) (fx+ i 1) i-end cbase
+                              (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1)))))))
+
+  ;; Ultra-tight 10-param fused-G+R literal+cache loop (cache-bits > 0, kind == 1, 2 lookups/px when gn+rn<=11!).
+  (def- fast-lit-cc-grb ((s str) (safe-end i64) (grb i32-vec) (fg FlatGroup) (cb i64)
+                         (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
+    (if (or (fx>= i i-end) (fx> p safe-end))
+      (leaf-exit-plain out (fx+ cbase (fxshl 1 cb)) p i)
+      (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+             (ge (i32-vec-ref grb (fxand w0 2047))))
         (cond
-          ((fx< s0 256)
-           (let* (((o1 !i32-vec) (i32-vec-set out i v))
-                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v)))
-             (leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1))))
-          ((fx< s0 280) (leaf-exit-match out tb p i s0 nb))
-          (t (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- s0 280))))
-                    ((o1 !i32-vec) (i32-vec-set out i v1))
-                    ((o2 !i32-vec) (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1)))
-               (leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1))))))))
+          ((fx>= ge 16777216)
+           (let* ((grn (fxand ge 15)) (w1 (fxshr w0 grn))
+                  (be (i32-vec-ref grb (fx+ 3072 (fxand w1 1023)))))
+             (if (not (fx= be 0))
+               (let* ((bn (fxand (fxshr be 8) 15)) (b1 (fx+ grn bn))
+                      (v1 (fxor (fxand be -16776961) (fxand ge 16776960)))
+                      ((o1 !i32-vec) (i32-vec-set out i v1))
+                      ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
+                      (i1 (fx+ i 1)) (p1 (fx+ p b1)))
+                 (if (fx< i1 i-end)
+                   (let* ((wa (fxshr w1 bn)) (ge2 (i32-vec-ref grb (fxand wa 2047))))
+                     (if (fx>= ge2 16777216)
+                       (let* ((grn2 (fxand ge2 15)) (u1 (fx+ b1 grn2)))
+                         (if (fx<= u1 39)
+                           (let* ((wb (fxshr wa grn2)) (be2 (i32-vec-ref grb (fx+ 3072 (fxand wb 1023)))))
+                             (if (not (fx= be2 0))
+                               (let* ((v2 (fxor (fxand be2 -16776961) (fxand ge2 16776960)))
+                                      ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
+                                 (fast-lit-cc-grb s safe-end grb fg cb (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
+                                                  (fx+ i1 1) i-end cbase (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
+                               (fast-lit-cc-grb s safe-end grb fg cb p1 i1 i-end cbase o2)))
+                           (fast-lit-cc-grb s safe-end grb fg cb p1 i1 i-end cbase o2)))
+                       (fast-lit-cc-grb s safe-end grb fg cb p1 i1 i-end cbase o2)))
+                   (fast-lit-cc-grb s safe-end grb fg cb p1 i1 i-end cbase o2)))
+               (fast-lit-cc-grb-sec s safe-end grb fg cb w0 p i i-end cbase out))))
+          ((fx> ge 0)
+           (let* ((gn (fxand ge 15)) (w1 (fxshr w0 gn))
+                  (re (i32-vec-ref grb (fx+ 2048 (fxand w1 1023)))))
+             (if (fx> re 0)
+               (let* ((rn (fxand re 15)) (w2 (fxshr w1 rn))
+                      (be (i32-vec-ref grb (fx+ 3072 (fxand w2 1023)))))
+                 (if (not (fx= be 0))
+                   (let* ((bn (fxand (fxshr be 8) 15))
+                          (v1 (fxor (fxand be -16776961) (fxor (fxand re 16711680) (fxand ge 65280))))
+                          ((o1 !i32-vec) (i32-vec-set out i v1)))
+                     (fast-lit-cc-grb s safe-end grb fg cb (fx+ p (fx+ gn (fx+ rn bn)))
+                                      (fx+ i 1) i-end cbase (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1)))
+                   (fast-lit-cc-grb-sec s safe-end grb fg cb w0 p i i-end cbase out)))
+               (fast-lit-cc-grb-sec s safe-end grb fg cb w0 p i i-end cbase out))))
+          ((fx< ge 0)
+           (let ((sym0 (fxand (fxshr ge 4) 4095)) (gn (fxand ge 15)))
+             (if (fx< sym0 280)
+               (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i sym0 gn)
+               (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- sym0 280))))
+                      ((o1 !i32-vec) (i32-vec-set out i v1)))
+                 (fast-lit-cc-grb s safe-end grb fg cb (fx+ p gn) (fx+ i 1) i-end cbase
+                                  (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1))))))
+          (t (fast-lit-cc-grb-sec s safe-end grb fg cb w0 p i i-end cbase out))))))
 
-  ;; Ultra-tight 8-param fused-G+R literal+cache loop (cache-bits > 0, kind == 1, 2 lookups/px when gn+rn<=11!).
-  ;; Packs cb in low 4 bits of cbc (cbase = cbc >> 4) and drops fg to free callee-saved GPRs; cold secondary exits
-  ;; return via the trailer at cbase + (1 << cb) with tag 536870912.
-  (def- fast-lit-cc-grb ((s str) (safe-end i64) (grb i32-vec) (cbc i64)
-                         (p i64) (i i64) (i-end i64) (out !i32-vec)) -> !i32-vec
-    (let ((cb (fxand cbc 15))
-          (cbase (fxshr cbc 4)))
-      (if (or (fx>= i i-end) (fx> p safe-end))
-        (leaf-exit-plain out (fx+ cbase (fxshl 1 cb)) p i)
-        (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
-               (ge (i32-vec-ref grb (fxand w0 2047))))
-          (cond
-            ((fx>= ge 16777216)
-             (let* ((grn (fxand ge 15)) (w1 (fxshr w0 grn))
-                    (be (i32-vec-ref grb (fxor 3072 (fxand w1 1023)))))
-               (if (not (fx= be 0))
-                 (let* ((bn (fxand (fxshr be 8) 15)) (b1 (fx+ grn bn))
-                        (v1 (fxor (fxand be -16776961) (fxand ge 16776960)))
-                        ((o1 !i32-vec) (i32-vec-set out i v1))
-                        ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1))
-                        (i1 (fx+ i 1)) (p1 (fx+ p b1)))
-                   (if (fx< i1 i-end)
-                     (let* ((wa (fxshr w1 bn)) (ge2 (i32-vec-ref grb (fxand wa 2047))))
-                       (if (fx>= ge2 16777216)
-                         (let* ((grn2 (fxand ge2 15)) (u1 (fx+ b1 grn2)))
-                           (if (fx<= u1 39)
-                             (let* ((wb (fxshr wa grn2)) (be2 (i32-vec-ref grb (fxor 3072 (fxand wb 1023)))))
-                               (if (not (fx= be2 0))
-                                 (let* ((v2 (fxor (fxand be2 -16776961) (fxand ge2 16776960)))
-                                        ((o3 !i32-vec) (i32-vec-set o2 i1 v2)))
-                                   (fast-lit-cc-grb s safe-end grb cbc (fx+ p (fx+ u1 (fxand (fxshr be2 8) 15)))
-                                                    (fx+ i1 1) i-end (i32-vec-set o3 (fx+ cbase (hash-inl v2 cb)) v2)))
-                                 (fast-lit-cc-grb s safe-end grb cbc p1 i1 i-end o2)))
-                             (fast-lit-cc-grb s safe-end grb cbc p1 i1 i-end o2)))
-                         (fast-lit-cc-grb s safe-end grb cbc p1 i1 i-end o2)))
-                     (fast-lit-cc-grb s safe-end grb cbc p1 i1 i-end o2)))
-                 (leaf-exit-sec out (fx+ cbase (fxshl 1 cb)) p i))))
-            ((fx> ge 0)
-             (let* ((gn (fxand ge 15)) (w1 (fxshr w0 gn))
-                    (re (i32-vec-ref grb (fxor 2048 (fxand w1 1023)))))
-               (if (fx> re 0)
-                 (let* ((rn (fxand re 15)) (w2 (fxshr w1 rn))
-                        (be (i32-vec-ref grb (fxor 3072 (fxand w2 1023)))))
-                   (if (not (fx= be 0))
-                     (let* ((bn (fxand (fxshr be 8) 15))
-                            (v1 (fxor (fxand be -16776961) (fxor (fxand re 16711680) (fxand ge 65280))))
-                            ((o1 !i32-vec) (i32-vec-set out i v1)))
-                       (fast-lit-cc-grb s safe-end grb cbc (fx+ p (fx+ gn (fx+ rn bn)))
-                                        (fx+ i 1) i-end (i32-vec-set o1 (fx+ cbase (hash-inl v1 cb)) v1)))
-                     (leaf-exit-sec out (fx+ cbase (fxshl 1 cb)) p i)))
-                 (leaf-exit-sec out (fx+ cbase (fxshl 1 cb)) p i))))
-            ((fx< ge 0)
-             (let ((sym0 (fxand (fxshr ge 4) 4095)) (gn (fxand ge 15)))
-               (if (fx< sym0 280)
-                 (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i sym0 gn)
-                 (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- sym0 280))))
-                        ((o1 !i32-vec) (i32-vec-set out i v1)))
-                   (fast-lit-cc-grb s safe-end grb cbc (fx+ p gn) (fx+ i 1) i-end
-                                    (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1))))))
-            (t (leaf-exit-sec out (fx+ cbase (fxshl 1 cb)) p i)))))))
-
-  ;; Cold secondary fallback for fast-lit-nc-ca (returns to dispatch-tile trampoline so loop stays O(1) stack).
+  ;; Cold tail-called secondary fallback for fast-lit-nc-ca so fast-lit-nc-ca has ZERO inline callq instructions.
   (def- fast-lit-nc-ca-sec ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                             (masks i64) (a-hi i64) (w0 i64) (p i64) (i i64) (i-end i64) (tbase i64)
                             (out !i32-vec)) -> !i32-vec
     (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab masks a-hi)
       (if (fx>= s0 256)
         (leaf-exit-match out tbase p i s0 nb)
-        (leaf-exit-plain (i32-vec-set out i v) tbase (fx+ p nb) (fx+ i 1)))))
+        (fast-lit-nc-ca s safe-end g-tab r-tab b-tab masks a-hi (fx+ p nb) (fx+ i 1) i-end tbase
+                        (i32-vec-set out i v)))))
 
   ;; Zero-call 12-param literal loop for cache-bits == 0, kind == 1 (general masks, const alpha, 2px chain at <= 39b).
   (def- fast-lit-nc-ca ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
@@ -618,23 +623,22 @@
                   (fast-lit-nc-ca-sec s safe-end g-tab r-tab b-tab masks a-hi w0 p i i-end tbase out)))))
           (fast-lit-nc-ca-sec s safe-end g-tab r-tab b-tab masks a-hi w0 p i i-end tbase out)))))
 
-  ;; Cold secondary fallback for fast-lit-cc-ca (returns to dispatch-tile trampoline so loop stays O(1) stack).
+  ;; Cold tail-called secondary fallback for fast-lit-cc-ca so fast-lit-cc-ca has ZERO inline callq instructions.
   (def- fast-lit-cc-ca-sec ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                             (masks-cb i64) (a-hi i64) (w0 i64) (p i64) (i i64) (i-end i64) (cbase i64)
                             (out !i32-vec)) -> !i32-vec
-    (let* ((cb (fxshr masks-cb 33))
-           (tb (fx+ cbase (fxshl 1 cb))))
+    (let ((cb (fxshr masks-cb 33)))
       (bind ((s0 i64) (nb i64) (v i64)) (lit-sec-ca w0 g-tab r-tab b-tab (fxand masks-cb 8589934591) a-hi)
         (cond
           ((fx< s0 256)
-           (let* (((o1 !i32-vec) (i32-vec-set out i v))
-                  ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v)))
-             (leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1))))
-          ((fx< s0 280) (leaf-exit-match out tb p i s0 nb))
+           (let (((o1 !i32-vec) (i32-vec-set out i v)))
+             (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi (fx+ p nb) (fx+ i 1) i-end cbase
+                             (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v))))
+          ((fx< s0 280) (leaf-exit-match out (fx+ cbase (fxshl 1 cb)) p i s0 nb))
           (t (let* ((v1 (i32-vec-ref out (fx+ cbase (fx- s0 280))))
-                    ((o1 !i32-vec) (i32-vec-set out i v1))
-                    ((o2 !i32-vec) (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1)))
-               (leaf-exit-plain o2 tb (fx+ p nb) (fx+ i 1))))))))
+                    ((o1 !i32-vec) (i32-vec-set out i v1)))
+               (fast-lit-cc-ca s safe-end g-tab r-tab b-tab masks-cb a-hi (fx+ p nb) (fx+ i 1) i-end cbase
+                               (if (fx= v1 0) (i32-vec-set o1 cbase 0) o1))))))))
 
   ;; Zero-call 12-param literal+cache loop for cache-bits > 0, kind == 1 (embedded cache at out[cbase..]).
   ;; masks-cb packs: bits 0..10 = g-mask, 11..21 = r-mask, 22..32 = b-mask, 33..37 = cache-bits.
@@ -751,121 +755,132 @@
           (fast-sym-inl w -1 mask tab)))))
 
   ;; General safe-window tile loop for kind == 3 (variable alpha or arbitrary singleton combinations).
-  ;; Strictly self-tail-recursive; returns (p, i, tag) in trailer out[tb..tb+2] (O(1) stack under --wasm-no-tail-call).
+  ;; Uses primary-hit branch elision on all 4 channels before falling back to secondary table lookups.
   (def- fast-tile-gen ((m Model) (fg FlatGroup) (s str) (safe-end i64) (cb i64)
-                       (p i64) (i i64) (i-end i64) (out !i32-vec)) -> !i32-vec
-    (let ((n (model-count m))
-          (tb (model-tbase m)))
-      (if (or (fx>= i i-end) (fx> p safe-end))
-        (leaf-exit-plain out tb p i)
-        (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
-               (gr (fast-chan-prim w0 (flatgroup-g-one fg) (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
-               (sym0 (fxshr gr 5))
-               (gn (fxand gr 31))
-               (p1 (fx+ p gn))
-               (w1 (fxshr w0 gn)))
-          (cond
-            ((fx< sym0 256)
-             (let* ((rr (fast-chan-prim w1 (flatgroup-r-one fg) (flatgroup-r-mask fg) (flatgroup-r-tab fg)))
-                    (rv (fxshr rr 5))
-                    (rn (fxand rr 31))
-                    (p2 (fx+ p1 rn))
-                    (w2 (fxshr w1 rn))
-                    (br (fast-chan-prim w2 (flatgroup-b-one fg) (flatgroup-b-mask fg) (flatgroup-b-tab fg)))
-                    (bv (fxshr br 5))
-                    (bn (fxand br 31))
-                    (p3 (fx+ p2 bn))
-                    (u3 (fx+ gn (fx+ rn bn)))
-                    (ao (flatgroup-a-one fg))
-                    (wa
-                      (cond
-                        ((fx>= ao 0) 0)
-                        ((fx> u3 34)
-                         (fxshr (bytes-u56-at s (fxshr p3 3)) (fxand p3 7)))
-                        (t (fxshr w2 bn))))
-                    (ar (fast-chan-prim wa ao (flatgroup-a-mask fg) (flatgroup-a-tab fg)))
-                    (av (fxshr ar 5))
-                    (an (fxand ar 31))
-                    (v (pack-s32-argb av rv sym0 bv))
-                    ((o1 !i32-vec) (i32-vec-set out i v))
-                    ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
-               (fast-tile-gen m fg s safe-end cb (fx+ p3 an) (fx+ i 1) i-end o2)))
-            ((fx< sym0 280)
-             (leaf-exit-match out tb p i sym0 gn))
-            (t
-             (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
-                    ((o1 !i32-vec) (i32-vec-set out i v)))
-               (fast-tile-gen m fg s safe-end cb p1 (fx+ i 1) i-end
-                              (i32-vec-set o1 (fx+ n (hash-inl v cb)) v)))))))))
+                       (p i64) (i i64) (i-end i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx>= i i-end)
+         (cond
+           ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
+           ((fx= x (model-width m)) (dispatch-tile m p i 0 (fx+ y 1) out))
+           (t (dispatch-tile m p i x y out))))
+        ((fx> p safe-end) (tail-loop m p i x y out))
+        (t
+         (let* ((w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (gr (fast-chan-prim w0 (flatgroup-g-one fg) (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+                (sym0 (fxshr gr 5))
+                (gn (fxand gr 31))
+                (p1 (fx+ p gn))
+                (w1 (fxshr w0 gn)))
+           (cond
+             ((fx< sym0 256)
+              (let* ((rr (fast-chan-prim w1 (flatgroup-r-one fg) (flatgroup-r-mask fg) (flatgroup-r-tab fg)))
+                     (rv (fxshr rr 5))
+                     (rn (fxand rr 31))
+                     (p2 (fx+ p1 rn))
+                     (w2 (fxshr w1 rn))
+                     (br (fast-chan-prim w2 (flatgroup-b-one fg) (flatgroup-b-mask fg) (flatgroup-b-tab fg)))
+                     (bv (fxshr br 5))
+                     (bn (fxand br 31))
+                     (p3 (fx+ p2 bn))
+                     (u3 (fx+ gn (fx+ rn bn)))
+                     (ao (flatgroup-a-one fg))
+                     (wa
+                       (cond
+                         ((fx>= ao 0) 0)
+                         ((fx> u3 34)
+                          (fxshr (bytes-u56-at s (fxshr p3 3)) (fxand p3 7)))
+                         (t (fxshr w2 bn))))
+                     (ar (fast-chan-prim wa ao (flatgroup-a-mask fg) (flatgroup-a-tab fg)))
+                     (av (fxshr ar 5))
+                     (an (fxand ar 31))
+                     (v (pack-s32-argb av rv sym0 bv))
+                     ((o1 !i32-vec) (i32-vec-set out i v))
+                     ((o2 !i32-vec) (if (fx> cb 0) (i32-vec-set o1 (fx+ n (hash-inl v cb)) v) o1)))
+                (fast-tile-gen m fg s safe-end cb (fx+ p3 an) (fx+ i 1) i-end (fx+ x 1) y o2)))
+             ((fx< sym0 280)
+              (fast-match m fg s w1 p1 gn sym0 i x y i-end out))
+             (t
+              (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
+                     ((o1 !i32-vec) (i32-vec-set out i v)))
+                (fast-tile-gen m fg s safe-end cb p1 (fx+ i 1) i-end (fx+ x 1) y
+                               (i32-vec-set o1 (fx+ n (hash-inl v cb)) v))))))))))
 
-  ;; Runs one specialized leaf literal burst for FlatGroup fg over [i, i-end) and executes any exiting LZ77 match.
-  ;; Leaves updated (p, i, tag) in trailer out[tb..tb+2] (tag < 0 on match error, else 0).
-  (def- resume-after-leaf ((m Model) (fg FlatGroup) (p i64) (i i64) (i-end i64) (out !i32-vec)) -> !i32-vec
-    (let* ((safe-end (model-safe-end m))
-           (kind (flatgroup-kind fg))
-           (cb (model-cache-bits m))
-           (s (model-s m))
-           (n (model-count m))
+  ;; Handles exit from specialized leaf literal loops (tile end, match token, or safe-end tail handoff).
+  ;; Consumes and immediately clears bit-30 match handoff tag in out[tb + 2] to skip redundant g-tab lookup.
+  (def- resume-after-leaf ((m Model) (fg FlatGroup) (x0 i64) (i0 i64) (y i64) (i-end i64)
+                           (out !i32-vec)) -> !i32-vec
+    (let* ((n (model-count m))
            (tb (model-tbase m))
-           ((o1 !i32-vec)
-            (cond
-              ((and (fx= kind 1) (fx= cb 0))
-               (let ((grb (flatgroup-grb-tab fg)))
-                 (if (and (fx> (i32-vec-len grb) 0) (fx= (i32-vec-len out) (fx+ tb 3)))
-                   (fast-lit-nc-grb s safe-end grb p i i-end out)
-                   (fast-lit-nc-ca s safe-end (flatgroup-g-tab fg)
-                                   (flatgroup-r-tab fg) (flatgroup-b-tab fg)
-                                   (flatgroup-masks-rgb fg) (flatgroup-const-px fg)
-                                   p i i-end tb out))))
-              ((fx= kind 1)
-               (let ((grb (flatgroup-grb-tab fg)))
-                 (if (fx> (i32-vec-len grb) 0)
-                   (fast-lit-cc-grb s safe-end grb (fxor (fxshl n 4) cb) p i i-end out)
-                   (fast-lit-cc-ca s safe-end (flatgroup-g-tab fg)
-                                   (flatgroup-r-tab fg) (flatgroup-b-tab fg)
-                                   (fxor (flatgroup-masks-rgb fg) (fxshl cb 33))
-                                   (flatgroup-const-px fg) p i i-end n out))))
-              ((fx= kind 2)
-               (let ((gmcb (fxor (flatgroup-g-mask fg) (fxshl cb 11))))
-                 (fast-lit-gonly s safe-end (flatgroup-g-tab fg) gmcb
-                                 (flatgroup-const-px fg) p i i-end n out)))
-              (t (fast-tile-gen m fg s safe-end cb p i i-end out))))
-           (tag (i32-vec-ref o1 (fx+ tb 2))))
+           (p (i32-vec-ref out tb))
+           (i (i32-vec-ref out (fx+ tb 1)))
+           (tag (i32-vec-ref out (fx+ tb 2)))
+           (x (fx+ x0 (fx- i i0))))
       (cond
         ((fx>= tag 1073741824)
-         (let* ((pm (i32-vec-ref o1 tb))
-                (im (i32-vec-ref o1 (fx+ tb 1)))
-                ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 2) 0))
-                (w0 (fxshr (bytes-u56-at s (fxshr pm 3)) (fxand pm 7)))
+         (let* (((o0 !i32-vec) (i32-vec-set out (fx+ tb 2) 0))
+                (s (model-s m))
+                (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
                 (sym0 (fxand (fxshr tag 5) 511))
                 (gn (fxand tag 31)))
-           (fast-match m fg s (fxshr w0 gn) (fx+ pm gn) gn sym0 im o2)))
-        ((fx= tag 536870912)
-         (let* ((pm (i32-vec-ref o1 tb))
-                (im (i32-vec-ref o1 (fx+ tb 1)))
-                ((o2 !i32-vec) (i32-vec-set o1 (fx+ tb 2) 0))
-                (w0 (fxshr (bytes-u56-at s (fxshr pm 3)) (fxand pm 7)))
-                ((o3 !i32-vec)
-                 (if (fx= cb 0)
-                   (fast-lit-nc-grb-sec s safe-end (flatgroup-grb-tab fg) fg w0 pm im i-end tb o2)
-                   (fast-lit-cc-grb-sec s safe-end (flatgroup-grb-tab fg) fg cb w0 pm im i-end n o2)))
-                (t3 (i32-vec-ref o3 (fx+ tb 2))))
-           (if (fx>= t3 1073741824)
-             (let* ((pm3 (i32-vec-ref o3 tb))
-                    (im3 (i32-vec-ref o3 (fx+ tb 1)))
-                    ((o4 !i32-vec) (i32-vec-set o3 (fx+ tb 2) 0))
-                    (w3 (fxshr (bytes-u56-at s (fxshr pm3 3)) (fxand pm3 7))))
-               (fast-match m fg s (fxshr w3 (fxand t3 31)) (fx+ pm3 (fxand t3 31))
-                           (fxand t3 31) (fxand (fxshr t3 5) 511) im3 o4))
-             o3)))
-        (t o1))))
-
-  ;; Strictly self-tail-recursive tile dispatcher (O(1) stack under --wasm-no-tail-call across arbitrary matches/tiles).
-  (def- dispatch-tile ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
-    (let ((n (model-count m))
-          (tb (model-tbase m)))
-      (cond
+           (fast-match m fg s (fxshr w0 gn) (fx+ p gn) gn sym0 i x y i-end o0)))
         ((fx= i n) (finish-owned out tb 0 p (model-rem-huff m)))
+        ((fx>= i i-end)
+         (if (fx= x (model-width m)) (dispatch-tile m p i 0 (fx+ y 1) out) (dispatch-tile m p i x y out)))
+        ((fx> p (model-safe-end m)) (tail-loop m p i x y out))
+        (t
+         (let* ((s (model-s m))
+                (w0 (fxshr (bytes-u56-at s (fxshr p 3)) (fxand p 7)))
+                (gr (fast-sym-inl w0 -1 (flatgroup-g-mask fg) (flatgroup-g-tab fg)))
+                (sym0 (fxshr gr 5))
+                (gn (fxand gr 31)))
+           (fast-match m fg s (fxshr w0 gn) (fx+ p gn) gn sym0 i x y i-end out))))))
+
+  ;; Dispatches into the specialized leaf inner loop for already-selected FlatGroup fg over [i, i-end).
+  (def- enter-flat-group ((m Model) (fg FlatGroup) (p i64) (i i64) (x i64) (y i64) (i-end i64)
+                          (out !i32-vec)) -> !i32-vec
+    (let ((safe-end (model-safe-end m)))
+      (if (fx> p safe-end)
+        (tail-loop m p i x y out)
+        (let ((kind (flatgroup-kind fg))
+              (cb (model-cache-bits m))
+              (s (model-s m))
+              (n (model-count m))
+              (tb (model-tbase m)))
+          (cond
+            ((and (fx= kind 1) (fx= cb 0))
+             (let* ((grb (flatgroup-grb-tab fg))
+                    ((o1 !i32-vec)
+                     (if (fx> (i32-vec-len grb) 0)
+                       (fast-lit-nc-grb s safe-end grb fg p i i-end tb out)
+                       (fast-lit-nc-ca s safe-end (flatgroup-g-tab fg)
+                                       (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                       (flatgroup-masks-rgb fg) (flatgroup-const-px fg)
+                                       p i i-end tb out))))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((fx= kind 1)
+             (let* ((grb (flatgroup-grb-tab fg))
+                    ((o1 !i32-vec)
+                     (if (fx> (i32-vec-len grb) 0)
+                       (fast-lit-cc-grb s safe-end grb fg cb p i i-end n out)
+                       (fast-lit-cc-ca s safe-end (flatgroup-g-tab fg)
+                                       (flatgroup-r-tab fg) (flatgroup-b-tab fg)
+                                       (fxor (flatgroup-masks-rgb fg) (fxshl cb 33))
+                                       (flatgroup-const-px fg) p i i-end n out))))
+               (resume-after-leaf m fg x i y i-end o1)))
+            ((fx= kind 2)
+             (let* ((gmcb (fxor (flatgroup-g-mask fg) (fxshl cb 11)))
+                    ((o1 !i32-vec) (fast-lit-gonly s safe-end (flatgroup-g-tab fg) gmcb
+                                                   (flatgroup-const-px fg) p i i-end n out)))
+               (resume-after-leaf m fg x i y i-end o1)))
+            (t (fast-tile-gen m fg s safe-end cb p i i-end x y out)))))))
+
+  ;; Selects active tile FlatGroup once per horizontal tile span (checks i == n FIRST!) and enters specialized loop.
+  (def- dispatch-tile ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (let ((n (model-count m)))
+      (cond
+        ((fx= i n) (finish-owned out (model-tbase m) 0 p (model-rem-huff m)))
         ((fx> p (model-safe-end m)) (tail-loop m p i x y out))
         (t
          (let* ((w (model-width m))
@@ -873,20 +888,8 @@
                 (tex (if (fx= shift 0) w
                        (let ((te (fxshl (fx+ (fxshr x shift) 1) shift))) (if (fx< te w) te w))))
                 (i-end (fx+ i (fx- tex x)))
-                (fg (group-at-xy m x y))
-                ((o1 !i32-vec) (resume-after-leaf m fg p i i-end out))
-                (tag (i32-vec-ref o1 (fx+ tb 2))))
-           (if (fx< tag 0)
-             (finish-owned o1 tb tag 0 (model-rem-huff m))
-             (let* ((p1 (i32-vec-ref o1 tb))
-                    (i1 (i32-vec-ref o1 (fx+ tb 1)))
-                    (x1 (fx+ x (fx- i1 i))))
-               (if (fx< x1 w)
-                 (dispatch-tile m p1 i1 x1 y o1)
-                 (let* ((dy (fx/ x1 w))
-                        (nx (fx- x1 (fx* dy w)))
-                        (ny (fx+ y dy)))
-                   (dispatch-tile m p1 i1 nx ny o1))))))))))
+                (fg (group-at-xy m x y)))
+           (enter-flat-group m fg p i x y i-end out))))))
 
   ;; Checked symbol read for tail-loop using FlatGroup fields (exact truncation down to the final bit).
   (def- tail-read-sym ((in h/BitInput) (p i64) (one i64) (mask i64) (tab i32-vec)) -> i64
@@ -948,15 +951,7 @@
                         (dist (distance (model-dmap m) (fxand val 2097151) w)))
                    (if (or (fx> dist i) (fx> mlen (fx- n i)))
                      (finish-owned out tb -10 0 (model-rem-huff m))
-                     (let* ((i1 (fx+ i mlen))
-                            (x1 (fx+ cx mlen))
-                            ((o1 !i32-vec) (apply-match-copy! out i i1 dist n cb)))
-                       (if (fx< x1 w)
-                         (tail-loop m (fxshr val 21) i1 x1 cy o1)
-                         (let* ((dy (fx/ x1 w))
-                                (nx (fx- x1 (fx* dy w)))
-                                (ny (fx+ cy dy)))
-                           (tail-loop m (fxshr val 21) i1 nx ny o1)))))))))
+                     (exec-match! m fg (fxshr val 21) i (fx+ i mlen) dist (fx+ cx mlen) cy 0 out))))))
             (t
              (let* ((v (i32-vec-ref out (fx+ n (fx- sym0 280))))
                     ((o1 !i32-vec) (i32-vec-set out i v)))

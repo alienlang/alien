@@ -37,9 +37,9 @@
 #define RT_FP4_DESC_A_SCALE_MODE         31
 #define RT_FP4_DESC_B_SCALE_MODE         32
 #define RT_FP4_LT_CACHE_SIZE             128
-#define RT_FP4_LT_HEUR_MAX               64
+#define RT_FP4_LT_HEUR_MAX               32
 #define RT_FP4_LT_WORKSPACE_BYTES        ((size_t)256 * 1024 * 1024)
-#define RT_FP4_LT_TUNE_BUDGET_NS         UINT64_C(800000000)
+#define RT_FP4_LT_TUNE_BUDGET_NS         UINT64_C(400000000)
 
 /* === BEGIN EMBEDDED CUDA C SOURCE (fp4_blackwell.cu) ===
  * #include <stdint.h>
@@ -9254,9 +9254,10 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                 }
             }
         }
-        /* Empirically autotune up to RT_FP4_LT_HEUR_MAX (64) candidates into a temporary scratch output buffer
-         * (skipped under SET_DETERMINISTIC 1 so heuristic #0 stays bitwise reproducible across runs). */
-        if (best_i >= 0 && cnt > 1 && !st->cu.is_capturing && !st->deterministic && fs->ev_start && fs->ev_stop &&
+        /* Empirically autotune up to 32 candidates into a temporary scratch output buffer: lightly warm clocks,
+         * screen out slow candidates (>1.20x best) in one probe to avoid thermal TDP droop on large GEMMs,
+         * and rank competitive contenders by median of 3 batched GPU event timings. */
+        if (best_i >= 0 && cnt > 1 && !st->cu.is_capturing && fs->ev_start && fs->ev_stop &&
             st->cu.cuEventRecord && st->cu.cuEventSynchronize && st->cu.cuEventElapsedTime) {
             size_t elem_b = (key->d_cu_dt == (int)CUDA_R_32F) ? 4u : 2u;
             size_t tune_bytes = (size_t)key->m * (size_t)key->n * elem_b;
@@ -9264,41 +9265,36 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
             if (tune_bytes > 0 && tune_bytes <= ((size_t)1024 * 1024 * 1024) &&
                 st->cu.cuMemAlloc_v2(&tune_d, tune_bytes) == CUDA_SUCCESS && tune_d) {
                 float zero_beta = 0.0f;
-                /* Hybrid accuracy/TDP sweep:
-                 *  - <= 5e11 FLOPs (e.g. 4096^3): light 3-rep pre-warm + fast 1-probe screen (>1.20x pruned) +
-                 *    median of 3 batched timings (24 reps -> ~2 ms total, zero jitter & zero TDP droop).
-                 *  - > 5e11 FLOPs (8192^3 / 8192x28672): ultra-lean 1 warmup + 1 batched pair of 2 reps (~4-10 ms
-                 *    total) so Blackwell GPUs stay cool across back-to-back NVFP4 & MXFP4 shapes. */
-                double flops = 2.0 * (double)key->m * (double)key->n * (double)key->k;
-                uint64_t deadline = rt_fp4_now_ns() + RT_FP4_LT_TUNE_BUDGET_NS;
-                float best_ms = 1e30f;
-                if (flops <= 5.0e11) {
-                    int first_i = best_i;
-                    void *ws0 = hs[first_i].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
+                /* Lightly pre-warm GPU boost clocks & cuBLASLt state on candidate best_i without overheating TDP. */
+                {
+                    void *ws0 = hs[best_i].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
                     for (int pw = 0; pw < 3; ++pw) {
                         (void)lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
                                          (const void *)(uintptr_t)pa, f.lb, &zero_beta,
                                          (const void *)(uintptr_t)tune_d, f.lc,
-                                         (void *)(uintptr_t)tune_d, f.lc, &hs[first_i].algo, ws0,
-                                         hs[first_i].workspace_size, st->cu.stream);
+                                         (void *)(uintptr_t)tune_d, f.lc, &hs[best_i].algo, ws0,
+                                         hs[best_i].workspace_size, st->cu.stream);
                     }
                     (void)st->cu.cuStreamSynchronize(st->cu.stream);
-                    const int probe_rep = 8;
-                    const int n_rep = 24;
-                    int top_i[4] = {first_i, -1, -1, -1};
-                    float top_ms[4] = {1e30f, 1e30f, 1e30f, 1e30f};
-                    int n_top = 0;
-                    for (int i = 0; i < cnt; ++i) {
-                        if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > ws_cap) continue;
-                        if (i > 0 && rt_fp4_now_ns() > deadline) break;
-                        void *ws = hs[i].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
-                        bool ok_c = true;
-                        if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                       (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                       (const void *)(uintptr_t)tune_d, f.lc,
-                                       (void *)(uintptr_t)tune_d, f.lc, &hs[i].algo, ws, hs[i].workspace_size,
-                                       st->cu.stream) != CUBLAS_STATUS_SUCCESS) ok_c = false;
-                        if (!ok_c) continue;
+                }
+                double flops = 2.0 * (double)key->m * (double)key->n * (double)key->k;
+                int probe_rep = (flops <= 5.0e11) ? 8 : ((flops <= 2.0e12) ? 2 : 1);
+                int n_rep = (flops <= 5.0e11) ? 24 : ((flops <= 2.0e12) ? 4 : 2);
+                uint64_t deadline = rt_fp4_now_ns() + RT_FP4_LT_TUNE_BUDGET_NS;
+                float best_ms = 1e30f;
+                for (int i = 0; i < cnt; ++i) {
+                    if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > ws_cap) continue;
+                    if (i > 0 && rt_fp4_now_ns() > deadline) break;
+                    void *ws = hs[i].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
+                    bool ok_c = true;
+                    if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
+                                   (const void *)(uintptr_t)pa, f.lb, &zero_beta,
+                                   (const void *)(uintptr_t)tune_d, f.lc,
+                                   (void *)(uintptr_t)tune_d, f.lc, &hs[i].algo, ws, hs[i].workspace_size,
+                                   st->cu.stream) != CUBLAS_STATUS_SUCCESS) ok_c = false;
+                    if (!ok_c) continue;
+                    /* Fast 1-probe screen: reject slower candidates (>1.20x best) without heating the GPU. */
+                    if (best_ms < 1e20f) {
                         float p_ms = 0.0f;
                         if (st->cu.cuEventRecord(fs->ev_start, st->cu.stream) != CUDA_SUCCESS) continue;
                         for (int rr = 0; rr < probe_rep; ++rr) {
@@ -9311,137 +9307,32 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
                         if (!ok_c ||
                             st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                             st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
-                            st->cu.cuEventElapsedTime(&p_ms, fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                            p_ms <= 0.0f) continue;
-                        p_ms /= (float)probe_rep;
-                        if (n_top < 4 || p_ms < top_ms[n_top - 1]) {
-                            int pos = n_top < 4 ? n_top++ : 3;
-                            while (pos > 0 && p_ms < top_ms[pos - 1]) {
-                                top_ms[pos] = top_ms[pos - 1];
-                                top_i[pos] = top_i[pos - 1];
-                                --pos;
-                            }
-                            top_ms[pos] = p_ms;
-                            top_i[pos] = i;
-                        }
+                            st->cu.cuEventElapsedTime(&p_ms, fs->ev_start, fs->ev_stop) != CUDA_SUCCESS) continue;
+                        if ((p_ms / (float)probe_rep) > best_ms * 1.20f) continue;
                     }
-                    /* Ensure heuristic #0 is always included in Pass 2 head-to-head ranking (immune to cool-down drift). */
-                    bool has_first = false;
-                    for (int k = 0; k < n_top; ++k) if (top_i[k] == first_i) has_first = true;
-                    if (!has_first) {
-                        if (n_top < 4) top_i[n_top++] = first_i;
-                        else top_i[3] = first_i;
-                    }
-                    for (int k = 0; k < n_top; ++k) {
-                        int ci = top_i[k];
-                        if (ci < 0) continue;
-                        void *ws = hs[ci].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
-                        bool ok_c = (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                                (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                                (const void *)(uintptr_t)tune_d, f.lc,
-                                                (void *)(uintptr_t)tune_d, f.lc, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                                st->cu.stream) == CUBLAS_STATUS_SUCCESS);
-                        float ms_s[3];
-                        for (int s = 0; ok_c && s < 3; ++s) {
-                            if (st->cu.cuEventRecord(fs->ev_start, st->cu.stream) != CUDA_SUCCESS) { ok_c = false; break; }
-                            for (int rr = 0; rr < n_rep; ++rr) {
-                                if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                               (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                               (const void *)(uintptr_t)tune_d, f.lc,
-                                               (void *)(uintptr_t)tune_d, f.lc, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                               st->cu.stream) != CUBLAS_STATUS_SUCCESS) { ok_c = false; break; }
-                            }
-                            if (!ok_c ||
-                                st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
-                                st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
-                                st->cu.cuEventElapsedTime(&ms_s[s], fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                                ms_s[s] <= 0.0f) {
-                                ok_c = false; break;
-                            }
-                            ms_s[s] /= (float)n_rep;
-                        }
-                        if (!ok_c) continue;
-                        if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                        if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
-                        if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                        if (ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
-                    }
-                } else {
-                    /* Two-pass low-TDP sweep for > 5e11 FLOPs:
-                     *  Pass 1: 1 warmup + 2-rep screen across candidates, tracking the top-4 finalists.
-                     *  Pass 2: head-to-head median-of-3 (2-rep each) on only the top-4 finalists in matched
-                     *          thermal state (immune to single-sample clock-blip mispicks). */
-                    int top_i[4] = {best_i, -1, -1, -1};
-                    float top_ms[4] = {1e30f, 1e30f, 1e30f, 1e30f};
-                    int n_top = 0;
-                    for (int i = 0; i < cnt; ++i) {
-                        if (hs[i].state != CUBLAS_STATUS_SUCCESS || hs[i].workspace_size > ws_cap) continue;
-                        if (i > 0 && rt_fp4_now_ns() > deadline) break;
-                        void *ws = hs[i].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
-                        if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                       (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                       (const void *)(uintptr_t)tune_d, f.lc,
-                                       (void *)(uintptr_t)tune_d, f.lc, &hs[i].algo, ws, hs[i].workspace_size,
-                                       st->cu.stream) != CUBLAS_STATUS_SUCCESS) continue;
-                        float ms = 0.0f;
-                        bool ok_c = (st->cu.cuEventRecord(fs->ev_start, st->cu.stream) == CUDA_SUCCESS);
-                        for (int rr = 0; ok_c && rr < 2; ++rr) {
+                    float ms_s[3];
+                    for (int s = 0; s < 3; ++s) {
+                        if (st->cu.cuEventRecord(fs->ev_start, st->cu.stream) != CUDA_SUCCESS) { ok_c = false; break; }
+                        for (int rr = 0; rr < n_rep; ++rr) {
                             if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
                                            (const void *)(uintptr_t)pa, f.lb, &zero_beta,
                                            (const void *)(uintptr_t)tune_d, f.lc,
                                            (void *)(uintptr_t)tune_d, f.lc, &hs[i].algo, ws, hs[i].workspace_size,
-                                           st->cu.stream) != CUBLAS_STATUS_SUCCESS) ok_c = false;
+                                           st->cu.stream) != CUBLAS_STATUS_SUCCESS) { ok_c = false; break; }
                         }
                         if (!ok_c ||
                             st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
                             st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
-                            st->cu.cuEventElapsedTime(&ms, fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                            ms <= 0.0f) continue;
-                        ms *= 0.5f;
-                        if (n_top < 4 || ms < top_ms[n_top - 1]) {
-                            int pos = n_top < 4 ? n_top++ : 3;
-                            while (pos > 0 && ms < top_ms[pos - 1]) {
-                                top_ms[pos] = top_ms[pos - 1];
-                                top_i[pos] = top_i[pos - 1];
-                                --pos;
-                            }
-                            top_ms[pos] = ms;
-                            top_i[pos] = i;
+                            st->cu.cuEventElapsedTime(&ms_s[s], fs->ev_start, fs->ev_stop) != CUDA_SUCCESS) {
+                            ok_c = false; break;
                         }
+                        ms_s[s] /= (float)n_rep;
                     }
-                    for (int k = 0; k < n_top; ++k) {
-                        int ci = top_i[k];
-                        if (ci < 0) continue;
-                        void *ws = hs[ci].workspace_size ? (void *)(uintptr_t)fs->ws_eager : NULL;
-                        if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                       (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                       (const void *)(uintptr_t)tune_d, f.lc,
-                                       (void *)(uintptr_t)tune_d, f.lc, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                       st->cu.stream) != CUBLAS_STATUS_SUCCESS) continue;
-                        float ms_s[3];
-                        bool ok_c = true;
-                        for (int s = 0; ok_c && s < 3; ++s) {
-                            if (st->cu.cuEventRecord(fs->ev_start, st->cu.stream) != CUDA_SUCCESS) { ok_c = false; break; }
-                            for (int rr = 0; rr < 2; ++rr) {
-                                if (lt->matmul(lt->handle, f.op, &alpha, (const void *)(uintptr_t)pb, f.la,
-                                               (const void *)(uintptr_t)pa, f.lb, &zero_beta,
-                                               (const void *)(uintptr_t)tune_d, f.lc,
-                                               (void *)(uintptr_t)tune_d, f.lc, &hs[ci].algo, ws, hs[ci].workspace_size,
-                                               st->cu.stream) != CUBLAS_STATUS_SUCCESS) { ok_c = false; break; }
-                            }
-                            if (!ok_c ||
-                                st->cu.cuEventRecord(fs->ev_stop, st->cu.stream) != CUDA_SUCCESS ||
-                                st->cu.cuEventSynchronize(fs->ev_stop) != CUDA_SUCCESS ||
-                                st->cu.cuEventElapsedTime(&ms_s[s], fs->ev_start, fs->ev_stop) != CUDA_SUCCESS ||
-                                ms_s[s] <= 0.0f) { ok_c = false; break; }
-                            ms_s[s] *= 0.5f;
-                        }
-                        if (!ok_c) continue;
-                        if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                        if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
-                        if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
-                        if (ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = ci; }
-                    }
+                    if (!ok_c) continue;
+                    if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
+                    if (ms_s[1] > ms_s[2]) { float t = ms_s[1]; ms_s[1] = ms_s[2]; ms_s[2] = t; }
+                    if (ms_s[0] > ms_s[1]) { float t = ms_s[0]; ms_s[0] = ms_s[1]; ms_s[1] = t; }
+                    if (ms_s[1] > 0.0f && ms_s[1] < best_ms) { best_ms = ms_s[1]; best_i = i; }
                 }
                 (void)st->cu.cuStreamSynchronize(st->cu.stream);
                 (void)st->cu.cuMemFree_v2(tune_d);

@@ -2416,28 +2416,6 @@ fn xa_be_a64_peep_run_r6_g4(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             (d < 31) &&
             (rn < 31) &&
             pairp(r1) &&
-            al_eq(head(head(r1)), sym("and-bm")) &&
-            (nth(1, head(r1)) == d) &&
-            (nth(2, head(r1)) == d) &&
-            al_truthy(&({
-                let ir1 = nth(3, head(r1));
-                let lo = (if (ir1 == 0) { 0 } else { al_wrap((64 - ir1)) });
-                let hi = al_wrap((lo + nth(4, head(r1))));
-                ((lo <= lsl_k) && (hi < 63))
-            }))) {
-            let ir1 = nth(3, head(r1));
-            let lo = (if (ir1 == 0) { 0 } else { al_wrap((64 - ir1)) });
-            let hi = al_wrap((lo + nth(4, head(r1))));
-            let repl = if (hi < lsl_k) {
-                vec![sym("movz"), d, 0, 0]
-            } else {
-                vec![sym("ubfm"), d, rn, immr, al_wrap((hi - lsl_k))]
-            };
-            xa_be_a64_peep_run_r6(cons(repl, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
-        } else if (al_truthy(&(is_lsl)) &&
-            (d < 31) &&
-            (rn < 31) &&
-            pairp(r1) &&
             (al_eq(head(head(r1)), sym("sbfm")) || al_eq(head(head(r1)), sym("ubfm"))) &&
             (nth(1, head(r1)) == d) &&
             (nth(2, head(r1)) == d) &&
@@ -4941,10 +4919,9 @@ fn xa_be_a64_tramp_rest_tc_x9(specs: Val, acc: Val) -> Val {
 /// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
 pub fn xa_be_a64_tramp_shared_helpers() -> Val {
     let specs = xa_be_a64_tramp_tc_specs();
-    let __th_1 = xa_be_a64_tramp_save_tc_x9(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_save"]]);
-    let __th_2 = cons(vec![sym("lbl"), "__xa_a64_tramp_tc_rest"], __th_1);
-    let __th_3 = xa_be_a64_tramp_rest_tc_x9(specs, __th_2);
-    reverse(__th_3)
+    let a1 = xa_be_a64_tramp_save_tc_x9(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_save"]]);
+    let a2 = xa_be_a64_tramp_rest_tc_x9(specs, cons(vec![sym("lbl"), "__xa_a64_tramp_tc_rest"], a1));
+    reverse(a2)
 }
 
 /// Emit inline or outlined AArch64 15-slot TC save onto `acc`.

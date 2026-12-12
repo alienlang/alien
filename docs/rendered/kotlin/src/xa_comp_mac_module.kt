@@ -181,10 +181,9 @@ fun xaModRwStructFields(fields: Any?, tpset: Any?, env: Any?, acc: Any?): Any? {
     }
 }
 
-// Qualifies ADT variant constructor names with the current module prefix, auto-promotes bare 0-arity type
-// fields in the module's scope before qualifying each variant's field types, and keeps malformed variants
-// and an improper variant tail verbatim for the post-expansion `data` validator.
-fun xaModRwDataVars(vars: Any?, curmod: Any?, alltyps: Any?, tpset: Any?, env: Any?, acc: Any?): Any? {
+// Qualifies ADT variant constructor names with the current module prefix and qualifies each variant's field types,
+// keeping malformed variants and an improper variant tail verbatim for the post-expansion `data` validator.
+fun xaModRwDataVars(vars: Any?, curmod: Any?, tpset: Any?, env: Any?, acc: Any?): Any? {
     when {
         vars == null -> {
             return reverse(acc)
@@ -198,17 +197,16 @@ fun xaModRwDataVars(vars: Any?, curmod: Any?, alltyps: Any?, tpset: Any?, env: A
                 symbolp(v) -> {
                     val vn = stringDowncase(v.toString())
                     val nv = if (curmod == null) v else sym(curmod + "/" + vn)
-                    return xaModRwDataVars(vars.second, curmod, alltyps, tpset, env, Pair(nv, acc))
+                    return xaModRwDataVars(vars.second, curmod, tpset, env, Pair(nv, acc))
                 }
                 pairp(v) -> {
                     val vn = stringDowncase(v.first.toString())
                     val nv = if (curmod == null) v.first else sym(curmod + "/" + vn)
-                    val fspecs = xaMacRewriteFieldsTypePromote(v.second, alltyps, tpset, null)
-                    val rfs = xaModRwStructFields(fspecs, tpset, env, null)
-                    return xaModRwDataVars(vars.second, curmod, alltyps, tpset, env, Pair(Pair(nv, rfs), acc))
+                    val rfs = xaModRwStructFields(v.second, tpset, env, null)
+                    return xaModRwDataVars(vars.second, curmod, tpset, env, Pair(Pair(nv, rfs), acc))
                 }
                 else -> {
-                    return xaModRwDataVars(vars.second, curmod, alltyps, tpset, env, Pair(v, acc))
+                    return xaModRwDataVars(vars.second, curmod, tpset, env, Pair(v, acc))
                 }
             }
         }
@@ -1007,8 +1005,7 @@ fun xaModRwTopListU(globalDecls: Any?, partial: Any?, forms: Any?, env: Any?, st
                         alltypmap,
                         xaAvlPut("__all_tparams", tpset, globalDecls)
                     )
-                    val fields0 = xaMacStructFieldsInWith(f, alltyps, tpset)
-                    val fields = xaMacRewriteFieldsTypePromote(fields0, alltyps, tpset, null)
+                    val fields = xaMacStructFieldsInWith(f, alltyps, tpset)
                     val qname = if (curmod == null) nth(0L, hinfo) else curmod + "/" + nth(0L, hinfo)
                     val _fchk = xaMacValidateFields(fields, "Struct error", qname, null)
                     val nhdr = xaModRwTopHdr(nth(1L, f), curmod)
@@ -1025,14 +1022,8 @@ fun xaModRwTopListU(globalDecls: Any?, partial: Any?, forms: Any?, env: Any?, st
                 hn == "data" -> {
                     val hinfo = xaParseTypeHdr(nth(1L, f), "Data error")
                     val tpset = xaStrListToAvl(nth(2L, hinfo), null)
-                    val alltypmap = xaModAllTypesEnv(env)
-                    val alltyps = xaModPutTdecls(
-                        xaAvlKeysStk(listOf(alltypmap), null),
-                        alltypmap,
-                        xaAvlPut("__all_tparams", tpset, globalDecls)
-                    )
                     val nhdr = xaModRwTopHdr(nth(1L, f), curmod)
-                    val nvs = xaModRwDataVars(f.second.second, curmod, alltyps, tpset, env, null)
+                    val nvs = xaModRwDataVars(f.second.second, curmod, tpset, env, null)
                     return xaModRwTopListU(
                         globalDecls,
                         partial,
@@ -1841,7 +1832,7 @@ fun xaModIfmTypes(ifm: Any?, acc: Any?): Any? {
             val nm = stringDowncase(nth(1L, m))
             val arity = run {
                 when {
-                    (hn == "__xa_type_meta" || hn == "__xa_newtype_meta") -> {
+                    hn == "__xa_type_meta" -> {
                         nth(2L, m)
                     }
                     (pairp(m.second.second.second.second) && numberp(nth(4L, m))) -> {
@@ -4614,9 +4605,8 @@ fun xaTaRwStructFields(fields: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tli
     }
 }
 
-// Expands type aliases across all variant field lists of a `data` declaration, auto-promoting bare 0-arity
-// declared/alias/builtin/type-param fields first (an improper variant or field tail is kept verbatim).
-fun xaTaRwDataVars(vars: Any?, declstbl: Any?, tpset: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tlim: Any?, acc: Any?): Any? {
+// Expands type aliases across all variant field lists of a `data` declaration (an improper variant tail is kept).
+fun xaTaRwDataVars(vars: Any?, submap: Any?, sdmap: Any?, tamap: Any?, tlim: Any?, acc: Any?): Any? {
     when {
         vars == null -> {
             return reverse(acc)
@@ -4627,19 +4617,16 @@ fun xaTaRwDataVars(vars: Any?, declstbl: Any?, tpset: Any?, submap: Any?, sdmap:
         else -> {
             val v = vars.first
             if (pairp(v)) {
-                val fspecs = xaMacRewriteFieldsTypePromote(v.second, declstbl, tpset, null)
                 return xaTaRwDataVars(
                     vars.second,
-                    declstbl,
-                    tpset,
                     submap,
                     sdmap,
                     tamap,
                     tlim,
-                    Pair(Pair(v.first, xaTaRwStructFields(fspecs, submap, sdmap, tamap, tlim, null)), acc)
+                    Pair(Pair(v.first, xaTaRwStructFields(v.second, submap, sdmap, tamap, tlim, null)), acc)
                 )
             } else {
-                return xaTaRwDataVars(vars.second, declstbl, tpset, submap, sdmap, tamap, tlim, Pair(v, acc))
+                return xaTaRwDataVars(vars.second, submap, sdmap, tamap, tlim, Pair(v, acc))
             }
         }
     }
@@ -4702,8 +4689,7 @@ fun xaTaRwTopLoop(forms: Any?, sdmap: Any?, declstbl: Any?, tamap: Any?, tlim: A
                     val tps = nth(2L, hinfo)
                     val tpset = xaStrListToAvl(tps, null)
                     val sub0 = xaTaTpsetSubmap(tps, null)
-                    val fields0 = xaMacStructFieldsInWith(f, declstbl, tpset)
-                    val fields = xaMacRewriteFieldsTypePromote(fields0, declstbl, tpset, null)
+                    val fields = xaMacStructFieldsInWith(f, declstbl, tpset)
                     val nfields = xaTaRwStructFields(fields, sub0, sdmap, tamap, tlim, null)
                     return xaTaRwTopLoop(
                         forms.second,
@@ -4717,10 +4703,8 @@ fun xaTaRwTopLoop(forms: Any?, sdmap: Any?, declstbl: Any?, tamap: Any?, tlim: A
                 hn == "data" -> {
                     val hdr = nth(1L, f)
                     val hinfo = xaParseTypeHdr(hdr, "Data error")
-                    val tps = nth(2L, hinfo)
-                    val tpset = xaStrListToAvl(tps, null)
-                    val sub0 = xaTaTpsetSubmap(tps, null)
-                    val nvs = xaTaRwDataVars(f.second.second, declstbl, tpset, sub0, sdmap, tamap, tlim, null)
+                    val sub0 = xaTaTpsetSubmap(nth(2L, hinfo), null)
+                    val nvs = xaTaRwDataVars(f.second.second, sub0, sdmap, tamap, tlim, null)
                     return xaTaRwTopLoop(
                         forms.second,
                         sdmap,

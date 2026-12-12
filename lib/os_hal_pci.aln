@@ -426,7 +426,7 @@
               (sz (if is-16
                     (fxand (fx+ (fxxor m 65535) 1) 65535)
                     (fxand (fx+ (fxxor m 4294967295) 1) 4294967295))))
-         (if (and (fx> m 0) (or (not is-16) (fx= (fxand orig-lo 4294901760) 0)) (pow2-p sz) (fx= (fxand base (fx- sz 1)) 0))
+         (if (and (pow2-p sz) (fx= (fxand base (fx- sz 1)) 0))
            (res/Ok (make-pcibar idx base sz t nil nil))
            (res/Err "ERR_CORRUPT"))))
       (t
@@ -435,7 +435,7 @@
               (pref (fx= (fxand orig-lo 8) 8)))
          (cond
            ((and (not (fx= btype 0)) (not is-64)) (res/Err "ERR_CORRUPT"))
-           ((and is-64 (or (fx> idx 4) (not (fx= (fxand mask-hi 4293918720) 4293918720)))) (res/Err "ERR_CORRUPT"))
+           ((and is-64 (fx> idx 4)) (res/Err "ERR_CORRUPT"))
            ((and is-64 (fx> orig-hi 1048575)) (res/Err "ERR_ARG"))
            (t
             (let* ((base-lo (fxand orig-lo 4294967280))
@@ -445,7 +445,7 @@
                    (inv-hi (if is-64 (fxxor (fxand mask-hi 1048575) 1048575) 0))
                    (sz (if is-64 (fx+ (fxor (fxshl inv-hi 32) inv-lo) 1) (fx+ inv-lo 1))))
               (cond
-                ((or (and (not is-64) (fx= mlo 0)) (not (pow2-p sz)) (fx> sz (PCI-MAX-ADDR))) (res/Err "ERR_CORRUPT"))
+                ((or (not (pow2-p sz)) (fx> sz (PCI-MAX-ADDR))) (res/Err "ERR_CORRUPT"))
                 ((or (fx< base 0) (fx> base (PCI-MAX-ADDR)) (fx> sz (fx- (fx+ (PCI-MAX-ADDR) 1) base)))
                  (res/Err "ERR_ARG"))
                 ((not (fx= (fxand base (fx- sz 1)) 0)) (res/Err "ERR_CORRUPT"))

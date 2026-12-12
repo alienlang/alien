@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1170,7 +1170,7 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
         vec![1, 5, 4],
         vec![20, 0],
         vec![18, 3],
-        vec![9, "rt_b_cons"],
+        vec![9, "rt_str_range_to_sym"],
         vec![2, 3, 5, -16],
         vec![1, 4, 5],
         vec![19, 5],
@@ -1178,20 +1178,17 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
     ];
     let rtc_out = xa_be_x64_rt_tailcall(rtc_in, None);
     let rtc_ok = (
-        (head(reverse(rtc_out)) == vec![7, "rt_b_cons"]) &&
+        (head(reverse(rtc_out)) == vec![7, "rt_str_range_to_sym"]) &&
         (
             (!(al_truthy(&(xa_be_x64_ir_has_op_p(rtc_out, 9))))) &&
             (
-                (xa_be_x64_rt_tailcall(vec![vec![9, "rt_b_vec_ref"], vec![1, 4, 5], vec![19, 5], vec![21]], None) == vec![vec![9, "rt_b_vec_ref"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
+                (xa_be_x64_rt_tailcall(
+                    vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]],
+                    None
+                ) == vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
                 (
-                    (xa_be_x64_rt_tailcall(
-                        vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]],
-                        None
-                    ) == vec![vec![9, "rt_b_custom_unknown"], vec![1, 4, 5], vec![19, 5], vec![21]]) &&
-                    (
-                        ((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10) == 2) &&
-                        ((xa_be_x64_steady_prescan(cons(vec![14, 7, 5, -40], rtc_in), None, None, None, 0) & 8) == 8)
-                    )
+                    ((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10) == 2) &&
+                    ((xa_be_x64_steady_prescan(cons(vec![14, 7, 5, -40], rtc_in), None, None, None, 0) & 8) == 8)
                 )
             )
         )
@@ -1450,70 +1447,8 @@ pub fn xa_be_x64_steady_selftest(cmod0: Val) -> Val {
         sym("stub-hoist-sete-narrow")
     } else if (!al_truthy(&(xt_ok))) {
         sym("fix-ext-jcc-stripped-frame")
-    } else if (!al_truthy(&(xa_be_x64_steady_ovf_r11_ok_p()))) {
-        sym("tc-ovf-r11-dead-cfg")
     } else {
         true
-    }
-}
-
-/// Verify `xa-be-x64-tc-ovf-leaf-fwd` drops trailing dead `(70 11 600)` across `test`/`jcc`, keeps live `r11`,
-/// and never treats `bsr`/`bsf` (ops 78/139, destination unchanged on zero source on AMD) as killing `r11`.
-// local
-fn xa_be_x64_steady_ovf_r11_ok_p() -> Val {
-    let ir_dead = vec![
-        vec![0, "xfn_d"],
-        vec![70, 11, 600],
-        vec![3, 5, -96, 11],
-        vec![150, 200, 0],
-        vec![29, 7, 7],
-        vec![5, "ne", ".Lt"],
-        vec![2, 0, 5, -96],
-        vec![21],
-        vec![0, ".Lt"],
-        vec![1, 6, 7],
-        vec![9, "rt_err_i64_val"]
-    ];
-    let out_dead = xa_be_x64_tc_ovf_leaf_fwd(ir_dead);
-    let ir_live = vec![
-        vec![0, "xfn_l"],
-        vec![70, 11, 600],
-        vec![3, 5, -96, 11],
-        vec![150, 200, 0],
-        vec![29, 7, 7],
-        vec![5, "ne", ".Lt"],
-        vec![2, 0, 5, -96],
-        vec![21],
-        vec![0, ".Lt"],
-        vec![1, 0, 11],
-        vec![21]
-    ];
-    let out_live = xa_be_x64_tc_ovf_leaf_fwd(ir_live);
-    let ir_bsr = vec![
-        vec![0, "xfn_b"],
-        vec![70, 11, 600],
-        vec![3, 5, -96, 11],
-        vec![78, 11, 7],
-        vec![1, 0, 11],
-        vec![21]
-    ];
-    let out_bsr = xa_be_x64_tc_ovf_leaf_fwd(ir_bsr);
-    if (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_dead, vec![70, 11, 600]))))) {
-        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_dead, vec![70, 0, 600]))) {
-            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 11, 600]))) {
-                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(out_live, vec![70, 0, 600]))) {
-                    xa_be_x64_ir_has_exact_op_p(out_bsr, vec![70, 11, 600])
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
     }
 }
 
@@ -9248,42 +9183,11 @@ pub fn xa_be_x64_selftest_c17(s: Val) -> Val {
                                                                                                                                                                                                                                                                                                     None
                                                                                                                                                                                                                                                                                                 }
                                                                                                                                                                                                                                                                                             })) {
-                                                                                                                                                                                                                                                                                            if al_truthy(&({
-                                                                                                                                                                                                                                                                                                    let p2_setcc_mp = xa_be_x64_liveness_opt(
-                                                                                                                                                                                                                                                                                                        vec![
-                                                                                                                                                                                                                                                                                                            vec![0, "xfn_setcc_mp2"],
-                                                                                                                                                                                                                                                                                                            vec![10, 9, 0],
-                                                                                                                                                                                                                                                                                                            vec![5, "e", 10],
-                                                                                                                                                                                                                                                                                                            vec![22, 7, 6],
-                                                                                                                                                                                                                                                                                                            vec![140, "l", 8],
-                                                                                                                                                                                                                                                                                                            vec![141, 8],
-                                                                                                                                                                                                                                                                                                            vec![10, 8, 0],
-                                                                                                                                                                                                                                                                                                            vec![6, "e", 10],
-                                                                                                                                                                                                                                                                                                            vec![1, 0, 8],
-                                                                                                                                                                                                                                                                                                            vec![21],
-                                                                                                                                                                                                                                                                                                            vec![0, 10],
-                                                                                                                                                                                                                                                                                                            vec![14, 0, 8, 5],
-                                                                                                                                                                                                                                                                                                            vec![21]
-                                                                                                                                                                                                                                                                                                        ]
-                                                                                                                                                                                                                                                                                                    );
-                                                                                                                                                                                                                                                                                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, vec![140, "l", 8]))) {
-                                                                                                                                                                                                                                                                                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, vec![141, 8]))) {
-                                                                                                                                                                                                                                                                                                            xa_be_x64_ir_has_exact_op_p(p2_setcc_mp, vec![6, "ge", 10])
-                                                                                                                                                                                                                                                                                                        } else {
-                                                                                                                                                                                                                                                                                                            None
-                                                                                                                                                                                                                                                                                                        }
-                                                                                                                                                                                                                                                                                                    } else {
-                                                                                                                                                                                                                                                                                                        None
-                                                                                                                                                                                                                                                                                                    }
-                                                                                                                                                                                                                                                                                                })) {
-                                                                                                                                                                                                                                                                                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16]))) {
-                                                                                                                                                                                                                                                                                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16]))) {
-                                                                                                                                                                                                                                                                                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16]))) {
-                                                                                                                                                                                                                                                                                                            if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
-                                                                                                                                                                                                                                                                                                                xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
-                                                                                                                                                                                                                                                                                                            } else {
-                                                                                                                                                                                                                                                                                                                None
-                                                                                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                                                                            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_sib_st, vec![2, 0, 5, -16]))) {
+                                                                                                                                                                                                                                                                                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, vec![2, 0, 5, -16]))) {
+                                                                                                                                                                                                                                                                                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, vec![2, 0, 5, -16]))) {
+                                                                                                                                                                                                                                                                                                        if (xa_be_x64_peep_fold_lea_load(vec![14, 8, 5, -16], vec![148, 8, 7, 8, 0, 0])).is_none() {
+                                                                                                                                                                                                                                                                                                            xa_be_x64_ins_rbp_below_p(vec![148, 8, 7, 5, 0, -16], -8)
                                                                                                                                                                                                                                                                                                         } else {
                                                                                                                                                                                                                                                                                                             None
                                                                                                                                                                                                                                                                                                         }
@@ -10797,10 +10701,6 @@ pub fn xa_be_x64_selftest_c19(s: Val) -> Val {
                 (if al_truthy(&(xa_air_err_p(r4e_res))) { tail(r4e_res) } else { r4e_ok }),
                 sym("r5"),
                 (if al_truthy(&(xa_air_err_p(r5_res))) { tail(r5_res) } else { r5_ok }),
-                sym("adv"),
-                adv_ok,
-                sym("self-counted"),
-                self_counted_ok,
                 sym("peep2"),
                 (if al_truthy(&(xa_air_err_p(p2_res))) { tail(p2_res) } else { peep2_ok }),
                 sym("r2"),

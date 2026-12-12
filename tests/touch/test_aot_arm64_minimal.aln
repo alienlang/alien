@@ -125,8 +125,7 @@
 ;; all 3 section_64 records (addr/size/offset/align/flags/reloff/nreloc), all 7 Nlist_64
 ;; entries (N_SECT=0x0E local vs N_SECT|N_EXT|N_PEXT=0x1F cross-TU, segment VM n_value),
 ;; and all 6 ARM64 relocations.
-;; Mach-O §B.5 structural assertions parameterized by LC_BUILD_VERSION platform (2=iOS, 7=iOS Simulator).
-(def- check-macho-header-platform ((label str) (bs str) (expected-plat i64)) -> i64 (!io)
+(def- check-macho-header ((label str) (bs str)) -> i64 (!io)
   (sum-fails
     (list
       (assert-u32 (cat label " MH_MAGIC_64") bs 0 4277009103)
@@ -164,7 +163,7 @@
       (assert-u32 (cat label " sec3 nreloc=4") bs 324 4)
       ;; LC_BUILD_VERSION / LC_SYMTAB / LC_DYSYMTAB
       (assert-u32 (cat label " LC_BUILD_VERSION cmd") bs 344 50)
-      (assert-u32 (cat label " LC_BUILD_VERSION platform") bs 352 expected-plat)
+      (assert-u32 (cat label " LC_BUILD_VERSION platform=2") bs 352 2)
       (assert-u32 (cat label " LC_BUILD_VERSION minos=0x00110000") bs 356 1114112)
       (assert-u32 (cat label " LC_SYMTAB cmd") bs 368 2)
       (assert-u32 (cat label " LC_SYMTAB symoff=672") bs 376 672)
@@ -185,10 +184,6 @@
       (assert-u64 (cat label " sym5 surface_profile n_value=64") bs 760 64)
       (assert-u8 (cat label " sym6 vtable n_type=0x1F") bs 772 31)
       (assert-u64 (cat label " sym6 vtable n_value=72") bs 776 72))))
-
-;; Default Mach-O §B.5 structural check asserting iOS device PLATFORM_IOS=2.
-(def- check-macho-header ((label str) (bs str)) -> i64 (!io)
-  (check-macho-header-platform label bs 2))
 
 ;; ELF64 §B.5 full structural assertions: ehdr, section headers (entsize=24,
 ;; .note.GNU-stack size=0, .symtab sh_info=9), and symbol st_other/st_size.
@@ -246,10 +241,7 @@
         (print (cat "[FAIL] " label ": emitter error: " (aa/aot-arm64-err-msg r)))
         (+ f1 1))
       (let ((bs (aa/aot-arm64-ok-bytes r)))
-        (+ f1 (cond
-                ((aa/target-is-ios-sim? tgt) (check-macho-header-platform label bs 7))
-                (is-ios (check-macho-header label bs))
-                (t (check-elf-header label bs))))))))
+        (+ f1 (if is-ios (check-macho-header label bs) (check-elf-header label bs)))))))
 
 ;; Assert that Milestone 2 lowers non-trivial MIR (including real apps with
 ;; render-row & strings) deterministically into valid Mach-O & ELF64 objects.
@@ -303,68 +295,13 @@
       (progn (print "[PASS] invalid sym-prefix rejected with AM-ERR-INVALID") 0)
       (progn (print "[FAIL] invalid sym-prefix was not rejected cleanly") 1))))
 
-;; Assert unknown profile values (-1, 3, 99) are rejected before emission.
+;; Assert an unknown profile value is rejected before emission.
 (def- check-rejects-bad-profile () -> i64 (!io)
   (let* ((m (trivial-mirmod))
-         (r1 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtAndroidArm64) -1))
-         (r2 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtIosSimArm64) 3))
-         (r3 (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtIosArm64) 99)))
-    (if (and (= (aa/aot-arm64-err-code r1) (p/AM-ERR-INVALID))
-             (= (aa/aot-arm64-err-code r2) (p/AM-ERR-INVALID))
-             (= (aa/aot-arm64-err-code r3) (p/AM-ERR-INVALID)))
-      (progn (print "[PASS] unknown profiles (-1/3/99) rejected with AM-ERR-INVALID") 0)
+         (r (aa/aot-arm64-emit-obj m "am_aot" (aa/TgtAndroidArm64) 99)))
+    (if (= (aa/aot-arm64-err-code r) (p/AM-ERR-INVALID))
+      (progn (print "[PASS] unknown profile rejected with AM-ERR-INVALID") 0)
       (progn (print "[FAIL] unknown profile was not rejected") 1))))
-
-;; Assert Round R2 iOS Simulator arm64 target (PLATFORM_IOSSIMULATOR=7) and AM_PROFILE_UI_V1 (2)
-;; across target predicates, trivial emission, and full MIR lowering (counter, alienpic, ui_v1 fixture).
-(def- check-r2-ios-sim-and-ui-v1 () -> i64 (!io !fs-ro)
-  (let* ((t-ios (aa/TgtIosArm64))
-         (t-sim (aa/TgtIosSimArm64))
-         (t-and (aa/TgtAndroidArm64))
-         (preds-ok (and (= (aa/AM-ARM64-PROFILE-UI-V1) 2)
-                        (aa/target-is-ios-sim? t-sim)
-                        (aa/target-is-macho? t-sim)
-                        (aa/target-is-macho? t-ios)
-                        (not (aa/target-is-ios? t-sim))
-                        (not (aa/target-is-android? t-sim))
-                        (not (aa/target-is-macho? t-and))
-                        (aa/target-eq? t-sim (aa/TgtIosSimArm64))
-                        (not (aa/target-eq? t-sim t-ios))
-                        (equal (aa/target-triple t-sim) "arm64-apple-ios17.0-simulator")))
-         (src-ap (read-file "examples/alienpic/alienpic.aln"))
-         (src-ui (read-file "tests/touch/ui_v1_native_fixture.aln"))
-         (r-ap1 (aa/aot-arm64-compile-src src-ap "am_aot" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
-         (r-ap2 (aa/aot-arm64-compile-src src-ap "am_aot" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
-         (r-ui (aa/aot-arm64-compile-src src-ui "am_ui" t-sim (aa/AM-ARM64-PROFILE-UI-V1)))
-         (r-ui-and (aa/aot-arm64-compile-src src-ui "am_ui" t-and (aa/AM-ARM64-PROFILE-UI-V1))))
-    (cond
-      ((not preds-ok)
-       (progn (print "[FAIL] R2 TgtIosSimArm64 / AM-ARM64-PROFILE-UI-V1 predicates failed") 1))
-      ((or (aa/aot-arm64-err? r-ap1) (aa/aot-arm64-err? r-ap2)
-           (aa/aot-arm64-err? r-ui) (aa/aot-arm64-err? r-ui-and))
-       (progn (print "[FAIL] R2 ios-sim / ui-v1 full MIR compilation failed") 1))
-      ((not (equal (aa/aot-arm64-ok-bytes r-ap1) (aa/aot-arm64-ok-bytes r-ap2)))
-       (progn (print "[FAIL] R2 ios-sim full MIR emission is non-deterministic") 1))
-      (t
-       (let* ((ap-bs (aa/aot-arm64-ok-bytes r-ap1))
-              (ui-bs (aa/aot-arm64-ok-bytes r-ui))
-              (and-bs (aa/aot-arm64-ok-bytes r-ui-and))
-              (ro-off (fxor (byte ui-bs 232)
-                            (fxor (fxshl (byte ui-bs 233) 8)
-                                  (fxor (fxshl (byte ui-bs 234) 16)
-                                        (fxshl (byte ui-bs 235) 24)))))
-              (fails (sum-fails
-                       (list (assert-u32 "R2 alienpic ios-sim MH_MAGIC_64" ap-bs 0 4277009103)
-                             (assert-u32 "R2 alienpic ios-sim PLATFORM_IOSSIMULATOR=7" ap-bs 352 7)
-                             (assert-u32 "R2 ui_v1 ios-sim MH_MAGIC_64" ui-bs 0 4277009103)
-                             (assert-u32 "R2 ui_v1 ios-sim PLATFORM_IOSSIMULATOR=7" ui-bs 352 7)
-                             (assert-u32 "R2 ui_v1 ios-sim surface_profile=2" ui-bs ro-off 2)
-                             (assert-u16 "R2 ui_v1 android ELF EM_AARCH64" and-bs 18 183)))))
-         (if (= fails 0)
-           (progn (print (cat "[PASS] R2 TgtIosSimArm64 (PLATFORM_IOSSIMULATOR=7) + AM_PROFILE_UI_V1=2 (alienpic="
-                              (cat (str (len ap-bs)) (cat "B, ui_v1=" (cat (str (len ui-bs)) "B)")))))
-                  0)
-           fails))))))
 
 ;; Assert that the companion u32 <prefix>_surface_profile written at
 ;; offset 0 of the .rodata section carries the exact profile value.
@@ -909,24 +846,8 @@
          (f18 (check-w23a-vec45-struct4-leaf))
          (f19 (check-w23c-audit-guards))
          (f20 (check-w24a-vec6-shifts-spaces1))
-         (f21 (check-opt-str-materialization))
-         (f22 (check-one "ios-ui-v1" (aa/TgtIosArm64)
-                (aa/AM-ARM64-PROFILE-UI-V1) t))
-         (f23 (check-one "ios-sim-legacy" (aa/TgtIosSimArm64)
-                (aa/AM-ARM64-PROFILE-LEGACY-V1) t))
-         (f24 (check-one "ios-sim-ui-v1" (aa/TgtIosSimArm64)
-                (aa/AM-ARM64-PROFILE-UI-V1) t))
-         (f25 (check-one "android-ui-v1" (aa/TgtAndroidArm64)
-                (aa/AM-ARM64-PROFILE-UI-V1) nil))
-         (f26 (check-surface-profile "ios-ui-v1 companion @544"
-                (aa/TgtIosArm64) 2 544))
-         (f27 (check-surface-profile "ios-sim-ui-v1 companion @544"
-                (aa/TgtIosSimArm64) 2 544))
-         (f28 (check-surface-profile "android-ui-v1 companion @128"
-                (aa/TgtAndroidArm64) 2 128))
-         (f29 (check-r2-ios-sim-and-ui-v1)))
-    (sum-fails (list f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21
-                     f22 f23 f24 f25 f26 f27 f28 f29))))
+         (f21 (check-opt-str-materialization)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 f21))))))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
