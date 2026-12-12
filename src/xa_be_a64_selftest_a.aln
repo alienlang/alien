@@ -1689,7 +1689,10 @@
          (own-in (list i-st (list 'add-i 1 0 5) (list 'ldur-x 19 1 19) (list 'mov-rr 2 20) (list 'add-i 2 2 8) (list 'mov-rr 20 2) i-b))
          (own-oin (list o4 o5 o6 (vec 6 7 nil) o8 o10 o10))
          (own-out (list i-st (list 'ldr-x 19 0 24) (list 'add-i 20 20 8) i-b))
-         (own-res (xa-be-a64-own-step own-in own-oin own-out)))
+         (own-res (xa-be-a64-own-step own-in own-oin own-out))
+         (o56 (vec 56 0 nil)) (o57 (vec 57 0 nil)) (o59 (vec 59 0 nil))
+         (ld-in (list i-st (list 'ldur-x 0 21 35) (list 'ldur-x 1 21 43) (list 'mov-rr 2 1) (list 'mov-rr 1 0) i-b))
+         (ld-res (xa-be-a64-own-step ld-in (list o4 o56 o57 o59 o59 o10) (list i-st (list 'ldur-x 1 21 35) (list 'ldur-x 2 21 43) i-b))))
     (and (null (xa-be-a64-peep-fold-tail-diamond br td-x16 10 ref bm))
          (null (xa-be-a64-peep-fold-tail-diamond br td-x17 10 ref bm))
          (null (xa-be-a64-peep-fold-tail-diamond br td-movk 10 ref bm))
@@ -1697,7 +1700,9 @@
          (pairp (xa-be-a64-peep-fold-tail-diamond br td-def16k 10 ref bm))
          (pairp (xa-be-a64-peep-fold-tail-diamond br td-ok 10 ref bm))
          (equal (nth 1 own-res) o6)
-         (equal (nth 2 own-res) o8))))
+         (equal (nth 2 own-res) o8)
+         (equal (nth 1 ld-res) o56)
+         (equal (nth 2 ld-res) o57))))
 
 ;; Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
 ;; initially holds the location itself as a unique token.

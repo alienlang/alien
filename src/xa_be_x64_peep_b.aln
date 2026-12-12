@@ -2733,8 +2733,10 @@
       (cond
         ((or (fx= op 0) (fx= op 51) (fx= op 191)) (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
         ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) off)) t)
-        ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)) nil)
-        ((case op ((1 2 3 4 11 12 14 23 24 25 26 27 31 32 33 34 35 36 37 61 62 77 142 148 163 183) t) (else nil))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5) (or (fx>= (nth 3 ins) (fx+ off 8)) (fx<= (fx+ (nth 3 ins) 8) off)))
+         (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
+        ((and (case op ((1 3 4 11 12 14 23 24 25 26 27 31 32 33 34 35 36 37 61 62 77 142 148 163 183) t) (else nil))
+              (not (and (or (fx= op 1) (fx= op 14)) (fx= (nth 2 ins) 5))) (not (and (fx= op 148) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))))
          (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
         (t nil)))))
 
