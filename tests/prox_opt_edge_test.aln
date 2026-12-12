@@ -89,10 +89,20 @@
        (and (f64< (d/roffit-gap fit) 1.0e-160)
             (f64> (f64-vec-ref (d/roffit-dual fit) 0) 9.99e-251))))))
 
+;; Builds an alternating +/-1 test image of n pixels for deep ROF sweep regression.
+(def- rof-alt-img ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (rof-alt-img (f64-vec-set v i (if (fx= (fxand i 1) 0) 1.0 -1.0)) (fx+ i 1) n)))
+
+;; Verifies 1200-sweep dense/sparse isotropic ROF completes cleanly in O(1) Wasm32 stack.
+(def- rof-deep-sweep-ok? ((l p/ProxLimits)) -> bool
+  (match (d/prox-rof-tv2d-fixed (rof-alt-img (f64-vec-make 64 0.0) 0 64) 8 8 0.1 t 1200 l)
+    ((r/Err _) nil)
+    ((r/Ok fit) (and (= (d/roffit-iterations fit) 1200) (f64= (f64- (d/roffit-gap fit) (d/roffit-gap fit)) 0.0)))))
+
 ;; Keep fixtures small to make any allocation from a bogus shape observable as a regression.
 (def main () -> str
   (let* ((l (p/prox-default-limits)) (x (f64-vec-from-list (list 3.0 -2.0 0.75 0.0)))
          (n (campaign 0 712337 l x (f64-vec-make 0 0.0) (f64-vec-make 4 (f64/ 0.0 0.0)) (f64-vec-make 4 (f64/ 1.0 0.0)))))
-    (if (and (fx= n 60000) (overflow-controls x l) (rof-underflow-ok? l))
+    (if (and (fx= n 60000) (overflow-controls x l) (rof-underflow-ok? l) (rof-deep-sweep-ok? l))
       "PROX_EDGE_OK trials=60000 rejected=50000 finite_ok=10000 raises=0 ALL_TESTS_PASSED"
       (cat "PROX_EDGE_FAILED after " (str n) " trials or at fixed controls"))))
