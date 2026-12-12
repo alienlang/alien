@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2273,6 +2273,15 @@ inline std::string al_string_downcase(std::string s) {
     return acc;
   } else {
     return xa_gtyp_mk_nils((n - int64_t{1}), al_cons(nullptr, acc));
+  }
+}
+
+/// Generic return type of builtin `hn` at arity `argc`, preserving multi-value builtins like `ffi-f64-dot-norm-ptr`.
+[[nodiscard]] AlVal xa_gtyp_bi_ret_type(auto hn, auto argc) {
+  if (al_equal(argc, int64_t{3}) && al_equal(hn, "ffi-f64-dot-norm-ptr")) {
+    return al_list("values", al_list("f64", "f64"), true);
+  } else {
+    return xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc));
   }
 }
 
@@ -5004,7 +5013,7 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       const auto ar = al_head(binfo);
       const auto ps = xa_gtyp_bi_arg_types(bi, ar, int64_t{0}, nullptr);
-      const auto rt = xa_gtyp_norm_base(xa_typ_builtin_ret(bi, ar));
+      const auto rt = xa_gtyp_bi_ret_type(bi, ar);
       const auto rc = xa_op_required_cap(bi);
       const auto beff = [&]() -> AlVal {
         if (!al_is_null(xa_fncap_ho_kind(bi))) {

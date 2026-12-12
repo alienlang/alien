@@ -1851,6 +1851,8 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             102 => {
                 if ((argc == 1) && (hn == "ffi-ext-bytes-wrap")) {
                     1
+                } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")))) {
+                    "int"
                 } else if (((hn == "fx-") && ((argc == 1) || (argc == 2))) ||
                     ((argc == 2) &&
                         al_truthy(&(xa_str_in(

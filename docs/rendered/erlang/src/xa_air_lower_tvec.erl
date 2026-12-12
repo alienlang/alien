@@ -1006,10 +1006,14 @@ xa_air_wproof_solve_rels(Rels, Roots, Pos, Acc) ->
 
 %% True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
 xa_air_wproof_rel_eq_p(D1, D2) ->
-    A = xa_air_lin_sub(D1, D2, 0),
-    B = xa_air_lin_sub(D1, xa_air_lin_sub([0], D2, 0), 0),
-    (((is_list(A) andalso A =/= []) andalso (al_car(A) == 0) andalso al_null(al_cdr(A))) orelse
-        ((is_list(B) andalso B =/= []) andalso (al_car(B) == 0) andalso al_null(al_cdr(B)))).
+    case ((D1 =:= nil orelse D1 =:= []) orelse (D2 =:= nil orelse D2 =:= [])) of
+        true -> nil;
+        false ->
+            A = xa_air_lin_sub(D1, D2, 0),
+            B = xa_air_lin_sub(D1, xa_air_lin_sub([0], D2, 0), 0),
+            (((is_list(A) andalso A =/= []) andalso (al_car(A) == 0) andalso al_null(al_cdr(A))) orelse
+                ((is_list(B) andalso B =/= []) andalso (al_car(B) == 0) andalso al_null(al_cdr(B))))
+    end.
 
 %% Member test of relation `d` in `ds` (as the same equation).
 xa_air_wproof_rel_mem_p(D, Ds) ->

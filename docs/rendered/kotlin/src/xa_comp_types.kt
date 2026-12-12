@@ -2148,6 +2148,9 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 1L && hn == "ffi-ext-bytes-wrap") -> {
                         return 1L
                     }
+                    (argc == 3L && (xaStrIn(hn, "ffi-f64-dot-ptr", "ffi-f64-dot-norm-ptr")) != null) -> {
+                        return "int"
+                    }
                     ((hn == "fx-" && (argc == 1L || argc == 2L)) ||
                         (argc == 2L &&
                             (xaStrIn(

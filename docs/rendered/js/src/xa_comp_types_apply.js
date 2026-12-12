@@ -1530,7 +1530,7 @@ function xaGtypApcvBiSlow(hn, args_orig, arg_vals, env, state, dyn, argc) {
       } else if (al_truthy(xaStrIn(hn, "assoc", "member"))) {
         return xaGtypUpdKeepNeg(hn, arg_vals, cons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1), state);
       } else {
-        return cons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1);
+        return cons(xaGtypBiRetType(hn, argc), dyn1);
       }
     }
   }
