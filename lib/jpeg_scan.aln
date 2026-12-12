@@ -436,6 +436,10 @@
                     (rawv (fxand (fxshr b3 c4) (fx- (fxshl 1 cat) 1))))
                (base-after-dc data end bd ac-fast qzz ci (jext rawv cat) p3 b3 c4 m3 st0)))))))
 
+  ;; Refills bit buffer via jrefill-fast when bc0 < 16 and no marker is pending (typed 4-value wrapper for --strict-types).
+  (def- jrefill-if-needed ((data str) (end i64) (pos0 i64) (bb0 i64) (bc0 i64) (mk0 i64)) -> (values i64 i64 i64 i64)
+    (if (and (fx< bc0 16) (fx= mk0 0)) (jrefill-fast data end pos0 bb0 bc0) (values pos0 bb0 bc0 mk0)))
+
   ;; Decodes one baseline 8x8 block using hoisted BlkDec (unpacked once at block entry) and runs IDCT Pass 1.
   (def- base-decode-blk ((bd BlkDec) (ci i64) (st !i64-vec)) -> !i64-vec
     (let* ((data (blkdec-data bd))
@@ -450,7 +454,7 @@
            (bc0 (i64-vec-ref st0 2))
            (mk0 (i64-vec-ref st0 3)))
       (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-        (if (and (fx< bc0 16) (fx= mk0 0)) (jrefill-fast data end pos0 bb0 bc0) (values pos0 bb0 bc0 mk0))
+        (jrefill-if-needed data end pos0 bb0 bc0 mk0)
         (if (fx<= c1 0)
           (save-bits-err st0 p1 b1 c1 m1 1)
           (let* ((pk (if (fx>= c1 10) (fxand (fxshr b1 (fx- c1 10)) 1023) (fxand (fxshl b1 (fx- 10 c1)) 1023)))
