@@ -658,16 +658,21 @@ func xaObjCoffProcTrelocs(trelocs any, textSz any, localM any, extM any, patchM 
 					panic(alCat("xa-obj-coff-emit: undefined local symbol: ", sname))
 				} else {
 					sidx := alHead(hit)
-					inl := xaObjCoffChkRel32((alTail(hit) + addend), sname)
-					pm1 := xaObjCoffPatchU32(patchM, off, inl)
-					return xaObjCoffProcTrelocs(
-						alTail(trelocs),
-						textSz,
-						localM,
-						extM,
-						pm1,
-						alCons([]any{off, sidx, rtype}, acc),
-					)
+					want := xaObjCoffSecSymIdx(skind)
+					if (!(sidx == want)) {
+						panic(alCat("xa-obj-coff-emit: section mismatch for local symbol: ", sname))
+					} else {
+						inl := xaObjCoffChkRel32((alTail(hit) + addend), sname)
+						pm1 := xaObjCoffPatchU32(patchM, off, inl)
+						return xaObjCoffProcTrelocs(
+							alTail(trelocs),
+							textSz,
+							localM,
+							extM,
+							pm1,
+							alCons([]any{off, sidx, rtype}, acc),
+						)
+					}
 				}
 			}
 		}
@@ -707,16 +712,21 @@ func xaObjCoffProcDrelocs(drelocs any, dataSz any, localM any, extM any, patchM 
 				panic(alCat("xa-obj-coff-emit: undefined local .data symbol: ", sname))
 			} else {
 				sidx := alHead(hit)
-				inl := (alTail(hit) + addend)
-				pm1 := xaObjCoffPatchU64(patchM, off, inl)
-				return xaObjCoffProcDrelocs(
-					alTail(drelocs),
-					dataSz,
-					localM,
-					extM,
-					pm1,
-					alCons([]any{off, sidx, 1}, acc),
-				)
+				want := xaObjCoffSecSymIdx(skind)
+				if (!(sidx == want)) {
+					panic(alCat("xa-obj-coff-emit: section mismatch for local .data symbol: ", sname))
+				} else {
+					inl := (alTail(hit) + addend)
+					pm1 := xaObjCoffPatchU64(patchM, off, inl)
+					return xaObjCoffProcDrelocs(
+						alTail(drelocs),
+						dataSz,
+						localM,
+						extM,
+						pm1,
+						alCons([]any{off, sidx, 1}, acc),
+					)
+				}
 			}
 		}
 	}

@@ -4189,7 +4189,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         abn_acc
       );
     } else if (al_is_pair(cstk) &&
-      ((!((fl & int64_t{2}) == int64_t{0})) || al_equal(al_at_c<0>(mi), "h.catch-ret"))) {
+      ((!((fl & int64_t{19}) == int64_t{0})) ||
+        al_equal(al_at_c<0>(mi), "h.catch-ret") ||
+        al_equal(al_at_c<0>(mi), "trap"))) {
       return xa_air_ra_ae_post_abn_suf(
         minsts,
         al_fx_add(i, int64_t{1}),

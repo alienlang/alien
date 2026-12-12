@@ -3476,7 +3476,10 @@ func xaAirRaAePostAbnSuf(minsts any, i any, n any, cstk any, ceRem any, abnAcc a
 				ceNext,
 				abnAcc,
 			)
-		} else if (pairp(cstk) && ((!((fl & 2) == 0)) || alEqual(alVecRef(mi, 0), "h.catch-ret"))) {
+		} else if (pairp(cstk) &&
+			((!((fl & 19) == 0)) ||
+				alEqual(alVecRef(mi, 0), "h.catch-ret") ||
+				alEqual(alVecRef(mi, 0), "trap"))) {
 			return xaAirRaAePostAbnSuf(minsts, alWrap((i + 1)), n, cstk, ceNext, xaAppendFast(cstk, abnAcc))
 		} else {
 			return xaAirRaAePostAbnSuf(minsts, alWrap((i + 1)), n, cstk, ceNext, abnAcc)

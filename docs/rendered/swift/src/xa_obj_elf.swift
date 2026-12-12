@@ -1987,7 +1987,9 @@ func xaObjElfEmit(_ bundle0: Any?) -> Any? {
     let shs = xaObjElfBuildShstr(textSecName)
     let shstrStr = nth(0, shs)
     let shstrSz = Int64(shstrStr.count)
-    let textOff = 64
+    let _achk = ((textAlign & (textAlign - 1)) == 0 ? true : fatalError("xa-obj-elf-emit: text section alignment must be a power of two: " + String(textAlign)))
+    let textOff = xaObjElfAlign(64, textAlign)
+    let padEhdr = textOff - 64
     let dataOff = xaObjElfAlign(textOff + textSz, 16)
     let padText = dataOff - (textOff + textSz)
     let afterData = dataOff + dataSz
@@ -2019,6 +2021,7 @@ func xaObjElfEmit(_ bundle0: Any?) -> Any? {
     return bytesConcat(
         [
             ehdrStr,
+            xaObjElfZerosStr(padEhdr),
             textStr,
             xaObjElfZerosStr(padText),
             dataStr,

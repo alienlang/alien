@@ -1956,7 +1956,7 @@ function xaAirRaBridgeBuildUsesRaw(rawArgs, rawIdx, vmap, vrepM, opstr, target, 
         );
         const mulhP = (al_equal(opstr, "l.mulh") || al_equal(opstr, "l.umulh"));
         const shiftP = (al_equal(opstr, "l.shl") || (al_equal(opstr, "l.shr") || al_equal(opstr, "l.sar")));
-        const con = ((al_truthy(cloCallP) && (rawIdx === 0n)) ? [sym("fixed"), cloReg] : (al_truthy(callP) ? (al_eq(rk, sym("fp")) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : (al_eq(rk, sym("simd")) ? sym("fp") : ((gidx < xaListLen(targs)) ? [sym("fixed"), nth(gidx, targs)] : sym("any")))) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulhP)) && (rawIdx === 0n)) ? [sym("fixed"), "rax"] : ((al_truthy(x64P) && al_truthy(sdivP) && (rawIdx === 1n)) ? sym("scratch") : ((al_truthy(x64P) && al_truthy(shiftP) && (rawIdx === 1n)) ? [sym("fixed"), "rcx"] : ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) ? sym("fp") : sym("any")))))));
+        const con = ((al_truthy(cloCallP) && (rawIdx === 0n)) ? [sym("fixed"), cloReg] : (al_truthy(callP) ? (al_eq(rk, sym("fp")) ? (((fidx < 8n) && (fidx < xaListLen(tfp))) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : (al_eq(rk, sym("simd")) ? sym("fp") : ((gidx < xaListLen(targs)) ? [sym("fixed"), nth(gidx, targs)] : sym("any")))) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulhP)) && (rawIdx === 0n)) ? [sym("fixed"), "rax"] : ((al_truthy(x64P) && al_truthy(sdivP) && (rawIdx === 1n)) ? sym("scratch") : ((al_truthy(x64P) && al_truthy(shiftP) && (rawIdx === 1n)) ? [sym("fixed"), "rcx"] : ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) ? sym("fp") : sym("any")))))));
         const gidx1 = (
           (al_truthy(callP) &&
             (!(al_truthy(cloCallP) && (rawIdx === 0n))) &&
@@ -1986,7 +1986,7 @@ function xaAirRaBridgeBuildDefs(dvids, idx, vrepM, opstr, target, callP, retP, t
     const sdivP = (al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.udiv"));
     const sremP = (al_equal(opstr, "l.srem") || al_equal(opstr, "l.urem"));
     const mulhP = (al_equal(opstr, "l.mulh") || al_equal(opstr, "l.umulh"));
-    const con = (((idx === 0n) && al_truthy(x64P) && al_truthy(sdivP)) ? [sym("fixed"), "rax"] : (((idx === 0n) && al_truthy(x64P) && (al_truthy(sremP) || al_truthy(mulhP))) ? [sym("fixed"), "rdx"] : (((idx === 0n) && al_truthy(tied0Ok)) ? [sym("tied"), 0n] : ((al_truthy(callP) || al_truthy(retP)) ? (al_eq(rk, sym("fp")) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : (al_eq(rk, sym("simd")) ? sym("fp") : ((gidx < xaListLen(trets)) ? [sym("fixed"), nth(gidx, trets)] : sym("any")))) : ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) ? sym("fp") : sym("any"))))));
+    const con = (((idx === 0n) && al_truthy(x64P) && al_truthy(sdivP)) ? [sym("fixed"), "rax"] : (((idx === 0n) && al_truthy(x64P) && (al_truthy(sremP) || al_truthy(mulhP))) ? [sym("fixed"), "rdx"] : (((idx === 0n) && al_truthy(tied0Ok)) ? [sym("tied"), 0n] : ((al_truthy(callP) || al_truthy(retP)) ? (al_eq(rk, sym("fp")) ? (((fidx < 8n) && (fidx < xaListLen(tfp))) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : (al_eq(rk, sym("simd")) ? sym("fp") : ((gidx < xaListLen(trets)) ? [sym("fixed"), nth(gidx, trets)] : sym("any")))) : ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) ? sym("fp") : sym("any"))))));
     const gidx1 = (
       ((al_truthy(callP) || al_truthy(retP)) &&
         (!(al_eq(rk, sym("fp")))) &&
@@ -2216,8 +2216,14 @@ function xaAirRaBridgeCatchStepInsts(insts, i, n, bmap, cstk, abnAcc, htargetsAc
     } else if (al_equal(opstr, "h.catch.exit")) {
       return xaAirRaBridgeCatchStepInsts(insts, al_wrap((i + 1n)), n, bmap, (pairp(cstk) ? tail(cstk) : null), abnAcc, htargetsAcc, null);
     } else {
-      const callP = xaAirVAnyCallOpP(opstr);
-      if ((al_truthy(callP) && pairp(cstk))) {
+      const throwP = al_or(
+        xaAirVAnyCallOpP(opstr),
+        () => al_or(
+          xaAirRaBridgeIsHGcOpP(opstr),
+          () => (al_equal(opstr, "h.arena.enter") || al_equal(opstr, "h.arena.exit"))
+        )
+      );
+      if ((al_truthy(throwP) && pairp(cstk))) {
         if (al_truthy(pushedFull)) {
           return xaAirRaBridgeCatchStepInsts(insts, al_wrap((i + 1n)), n, bmap, cstk, abnAcc, htargetsAcc, true);
         } else {
@@ -2285,7 +2291,11 @@ function xaAirRaBridgeCatchWl(q, vis, blocks, bmap, cstkIn, abnEdgesM) {
     const stk1 = nth(0n, sr);
     const abn0 = nth(1n, sr);
     const htargets = nth(2n, sr);
-    const abn2 = ((pairp(stk1) && al_equal(tmOp, "h.catch-ret")) ? xaAppendFast(stk1, abn0) : abn0);
+    const abn2 = (
+      (pairp(stk1) && (al_equal(tmOp, "h.catch-ret") || al_equal(tmOp, "trap")))
+        ? xaAppendFast(stk1, abn0)
+        : abn0
+    );
     const abnM1 = ((abn2 === null) ? abnEdgesM : mapPut(abnEdgesM, bid, xaAirRaIsetFromList(abn2)));
     const succs = xaAirRaBridgeCatchSuccs(blocks, blk, bmap);
     const pr1 = xaAirRaBridgeCatchWlPush(succs, stk1, cstkIn, q1, vis);
