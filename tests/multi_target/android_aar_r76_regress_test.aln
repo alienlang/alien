@@ -283,6 +283,16 @@
     (r76-check st "Header parser: rejects non-field typedef smuggled inside ExtBytesRegistry block"
       (and (not (fx= (at r 0) 0)) (r76-has (at r 2) "unsupported")))))
 
+;; Oversized --android-api values (BigInt 20-digit and >4300-digit) must return exit 2 cleanly instead of crashing fx>=.
+(def r76-api-bigint ((st (list i64)) (tmp str) (plain str)) -> (list i64) (!io !exec)
+  (let* ((base (list "--file" plain "--name" "ApiDemo" "--package" "com.example.api" "--out" (cat tmp "/api_out")
+                     "--dry-run"))
+         (r1 (r76-pack (append base (list "--android-api" "99999999999999999999"))))
+         (r2 (r76-pack (append base (list "--android-api" (s/repeat "9" 4301))))))
+    (r76-check st "CLI: oversized --android-api (BigInt and 4301-digit) exits 2 cleanly"
+      (and (fx= (at r1 0) 2) (r76-has (at r1 2) "--android-api must be an integer in 26..36")
+           (fx= (at r2 0) 2) (r76-has (at r2 2) "--android-api must be an integer in 26..36")))))
+
 ;; Entry point: run every R76 regression in a private temp directory and fail on FAIL (or SKIP under --no-skip/CI).
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let ((tmp (sh/mktemp-dir "alien-aar-r76-")))
@@ -294,7 +304,8 @@
              (_w2 (write-file shadow (r76-shadow-src)))
              (_h (print "=== build-android-aar.aln R76 regression suite ==="))
              (s1 (r76-opt-level (list 0 0 0) tmp plain))
-             (s2 (r76-class-names s1 tmp plain (list "String" "System" "Long" "AutoCloseable" "StandardCharsets") t))
+             (s1b (r76-api-bigint s1 tmp plain))
+             (s2 (r76-class-names s1b tmp plain (list "String" "System" "Long" "AutoCloseable" "StandardCharsets") t))
              (s3 (r76-check s2 "Codegen: public-method/native clashes fail closed (native_abi_version, native_foo + foo)"
                    (r76-xns-loop tmp (r76-xns-srcs) 0 t)))
              (s4 (r76-dedupe s3 tmp))

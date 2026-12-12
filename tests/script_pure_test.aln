@@ -530,7 +530,12 @@
          (_15 (assert-true "M10 -4300-digit int ok" (eq (car (j/decode (cat "-" d4300))) 'ok)))
          (_16 (assert-err "M10 4301-digit int rejected" (j/decode (cat d4300 "0"))))
          (_17 (assert-err "M10 1M-digit int rejected fast" (j/decode (cat "1" (rep-str "0" 1000000)))))
-         (_18 (assert-true "M10 long fraction still ok" (eq (car (j/decode (cat "0." (rep-str "1" 100000)))) 'ok))))
+         (_18 (assert-true "M10 long fraction still ok" (eq (car (j/decode (cat "0." (rep-str "1" 100000)))) 'ok)))
+         (u10k (j/decode (cat "\"" (rep-str "\\u0041" 10000) "\"")))
+         (_19 (assert-ok-eq "wasm-no-tail-call 10k unicode escapes" u10k (rep-str "A" 10000)))
+         (sur2k (j/decode (cat "\"" (rep-str "\\uD83D\\uDE00" 2000) "\"")))
+         (_20 (assert-true "wasm-no-tail-call 2k surrogate pairs"
+                (and (eq (car sur2k) 'ok) (fx= (len (cdr sur2k)) 8000)))))
     'wave1-sjson-ok))
 
 ;; Wave-1 regressions for str: exact fixed-place formatting (Sol #3 / LOW 20), UTF-8-safe pad/trunc,
