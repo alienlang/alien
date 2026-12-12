@@ -5105,10 +5105,16 @@ fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any
         return null
     } else {
         val h = hdrs.first
-        val key = kind.toString() + ":" + xaAirBlkName(fx[0][h.toInt()])
+        val hn = xaAirBlkName(fx[0][h.toInt()])
+        val bi = fx[1]
+        val key = kind.toString() + ":" + hn
         val bce = (kind == "bce" || kind == "mbce")
+        val skip = (done.containsKey(key) ||
+            (bce != null &&
+                (bi.containsKey(hn + "_lf0") || bi.containsKey(hn + "_lvd0") || bi.containsKey(hn + "_lve0"))) ||
+            (kind == "unroll" && (bi.containsKey(hn + "_lu0") || bi.containsKey(hn + "_lvd0"))))
         val ls = fx[6][h]
-        val lp = if (done.containsKey(key)) null else xaAirOptLoopRecN(h, fx, if (bce != null) 128L else 24L)
+        val lp = if (skip != null) null else xaAirOptLoopRecN(h, fx, if (bce != null) 128L else 24L)
         val iv = run {
             if (lp == null) {
                 null
@@ -5133,8 +5139,8 @@ fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any
             }
         }
         when {
-            done.containsKey(key) -> {
-                return xaAirOptLoopTry(kind, hdrs.second, fn, fx, done)
+            skip != null -> {
+                return xaAirOptLoopTry(kind, hdrs.second, fn, fx, (done + (key to true)))
             }
             (kind == "mbce" && lp == null && pairp(ls.second) && xaListLen(ls) <= 4L) -> {
                 if (h == 0L) {

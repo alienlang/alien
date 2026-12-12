@@ -2783,7 +2783,9 @@ function xavT2StepStoreX64(ins, idx, mkind, base, disp, width, tmap) {
     } else if ((al_equal(op, 142n) &&
       (width === 8n) &&
       (xavListLen(ins) >= 4n) &&
-      al_truthy(fixnump(nth(3n, ins))))) {
+      al_truthy(fixnump(nth(3n, ins))) &&
+      (nth(3n, ins) >= -2147483648n) &&
+      (nth(3n, ins) <= 2147483647n))) {
       return mapPut(td, ("m:" + al_str(lo)), ("imm:" + al_str(nth(3n, ins))));
     } else {
       return td;

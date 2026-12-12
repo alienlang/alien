@@ -3109,7 +3109,9 @@ end);
                     false -> case ((Op =:= 142) andalso
                         (Width =:= 8) andalso
                         (xav_list_len(Ins) >= 4) andalso
-                        al_truthy(fixnump(al_nth(3, Ins)))) of
+                        al_truthy(fixnump(al_nth(3, Ins))) andalso
+                        (al_nth(3, Ins) >= -2147483648) andalso
+                        (al_nth(3, Ins) =< 2147483647)) of
                         true -> al_put(Td, ("m:" ++ al_str(Lo)), ("imm:" ++ al_str(al_nth(3, Ins))));
                         false -> Td
                     end
