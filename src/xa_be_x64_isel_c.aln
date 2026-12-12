@@ -1128,9 +1128,20 @@
      (->> st
        (xa-be-x64-emit (list 70 11 208))
        (xa-be-x64-emit (list 2 11 11 0))
-       (xa-be-x64-emit (list 71 208 11))))
+       (xa-be-x64-emit (list 71 208 11))
+       (xa-be-x64-emit (list 163 11 11))))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
 )
+
+;; Emit zero-scrubs for caller-saved MV regs rcx(1)/rdx(2)/r8(8) not holding any live handler param in `xlocs`.
+(def xa-be-x64-scrub-unused-mv-regs (xlocs lives mask st)
+  (if (null xlocs)
+    (let* ((st1 (if (fx= (fxand mask 2) 0) (xa-be-x64-emit (list 163 1 1) st) st))
+           (st2 (if (fx= (fxand mask 4) 0) (xa-be-x64-emit (list 163 2 2) st1) st1)))
+      (if (fx= (fxand mask 256) 0) (xa-be-x64-emit (list 163 8 8) st2) st2))
+    (let ((g (if (car lives) (xa-be-x64-op-gpr-id (car xlocs)) -1)))
+      (xa-be-x64-scrub-unused-mv-regs (cdr xlocs) (cdr lives)
+        (if (fx>= g 0) (fxor mask (fxshl 1 g)) mask) st))))
 
 ;; `c` dispatch arm extracted from `xa-be-x64-lower-inst-op` (argument setup, call, results; see
 ;; `xa-be-x64-lower-inst-op-c` for the cold-block save plan around it).

@@ -2947,6 +2947,27 @@
 (def xa-air-ra-density-len ((w i64) (rlen i64)) -> i64
   (if (fx<= w 0) 0 (fx/ (fx* w 1024) (if (fx> rlen 0) (fx+ 16 rlen) 16))))
 
+;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+(def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    wm
+    (let* ((vr (vec-ref vregs i))
+           (vid (vec-ref vr 0))
+           (nm (vec-ref vr 1)))
+      (xa-air-ra-wv-depri-pwf vregs
+        (fx+ i 1)
+        n
+        (if (and (stringp nm) (fx>= (len nm) 4) (string-eq-at nm 0 "pwf_")
+                 (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm)))
+          (let ((cur (i64-vec-ref wm vid)))
+            (i64-vec-set wm
+              vid
+              (cond
+                ((fx> cur 8) (fxshr cur 3))
+                ((fx> cur 0) 1)
+                (t 0))))
+          wm)))))
+
 ;; Eviction density of lone conflict `ent` over remaining hot active time from `s` (clamped at `hot-end`), or -1 when
 ;; too valuable: cheaper victims evict on lower density; heavier ones (<= 2x cost) need longer range and < 0.5x density.
 (def xa-air-ra-evict-one-w (ent (s i64) (hot-end i64) (iv-len i64) (iv-d i64) (iv-w i64) weight-m) -> i64
