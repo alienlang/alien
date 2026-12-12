@@ -29,6 +29,8 @@
 (import ml.lora :as lora)
 (import ml.hf_gpt2 :as gpt2)
 (import ml.ckpt :as ckpt)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
 (import ml.flash_attn :as fa)
 (import ml.cuda_ops :as cops)
 (import ml.gpu_fe :as fe)
@@ -262,7 +264,39 @@
     (assert-eq "safetensors scalar val" '(42.5) (ten/tensor-to-list (get dm "scalar")))
     (assert-eq "safetensors bf16 vals" '(1.0 -2.5) (ten/tensor-to-list (get dm "bf")))
     (assert-err "safetensors rejects duplicate JSON keys" (ckpt/safetensors-decode bad-dup)))
+  (test-deep-graph-fuse-ckpt!)
   t)
+
+;; Builds a deep gelu+add+matmul chain to exercise O(1)-stack graph capture, optimize, and fusion.
+(def- deep-fuse-chain ((x ten/Tensor) (i i64) (n i64)) -> ten/Tensor
+  (if (fx>= i n)
+    x
+    (let* ((y (ops/t-add (ops/t-gelu x) x))
+           (m (ops/t-matmul y y)))
+      (deep-fuse-chain m (fx+ i 1) n))))
+
+;; Populates n single-element f32 tensors into a map for self-tail-recursive safetensors-encode coverage.
+(def- build-many-tensors ((i i64) (n i64) (t0 ten/Tensor) (m (map str any))) -> (map str any)
+  (if (fx>= i n) m (build-many-tensors (fx+ i 1) n t0 (put m (cat "t" (str i)) t0))))
+
+;; Verifies O(1)-stack deep graph capture/optimize/fuse and multi-tensor safetensors roundtrip.
+(def- test-deep-graph-fuse-ckpt! () -> bool (!io !try)
+  (let* ((g (assert-ok "deep capture 150"
+                       (gr/ml-capture "deep_r585" 1
+                                      (lambda (ins) (deep-fuse-chain (nth 0 ins) 0 150))
+                                      (list (list "x" 'f32 '(2 2))) nil)))
+         (og (gr/graph-optimize g))
+         (fp (assert-ok "deep fuse 150" (fu/fuse-graph g)))
+         (t0 (ten/tensor-from-f32-list '(1) '(1.5)))
+         (tm (build-many-tensors 0 300 t0 (map)))
+         (enc (assert-ok "safetensors encode 300 tensors" (ckpt/safetensors-encode tm nil)))
+         (dec (assert-ok "safetensors decode 300 tensors" (ckpt/safetensors-decode enc))))
+    (assert-eq "deep capture node count" 451 (gr/graph-node-count g))
+    (assert-eq "deep optimize node count" 451 (gr/graph-node-count og))
+    (assert-eq "deep fuse step count" 301 (length (fu/fusedplan-steps fp)))
+    (assert-eq "safetensors 300-tensor count" 300 (map-len (car dec)))
+    (assert-eq "safetensors 300-tensor spot check" '(1.5) (ten/tensor-to-list (get (car dec) "t299")))
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. GPU-IR / PTX / FlashAttention-2 / cuda_ops regressions
