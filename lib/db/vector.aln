@@ -350,12 +350,19 @@
   (def- batch-lanes ((nq i64) (k i64)) -> i64
     (if (and (fx> nq 0) (fx> k (fx/ (avec-max-lanes) nq))) (fx+ (avec-max-lanes) 1) (fx* nq k)))
 
-  ;; Run the query block starting at q0 (up to 64 queries), then the next block.
+  ;; Sort all nb query beams in scratch s in place before borrowing s to copy result ids.
+  (def- flat-sort-beams ((s !f64-vec) (nk i64) (i i64) (nb i64)) -> !f64-vec
+    (if (fx>= i nb) s
+      (flat-sort-beams (f64-beam-sort s (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) nk) nk (fx+ i 1) nb)))
+
+  ;; Run the query block starting at q0 (up to 64 queries), then the next block (strictly self-tail, O(1) stack).
   (def- flat-blocks ((ix FlatVecIndex) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64) (q0 i64) (r !i64-vec)) -> i64-vec
     (if (fx>= q0 (len qs)) r
       (let* ((nb (imin 64 (fx- (len qs) q0)))
-             ((s1 !f64-vec) (flat-chunks ix (flat-resets s nk 0 nb) qs nk q0 nb 0)))
-        (flat-emit ix s1 qs k nk q0 nb 0 0 r))))
+             ((s1 !f64-vec) (flat-chunks ix (flat-resets s nk 0 nb) qs nk q0 nb 0))
+             ((s2 !f64-vec) (flat-sort-beams s1 nk 0 nb))
+             ((r2 !i64-vec) (flat-emit ix s2 k nk q0 nb 0 0 r)))
+        (flat-blocks ix s2 qs k nk (fx+ q0 nb) r2))))
 
   ;; Reset the beam blocks of queries i..nb-1 of a block (block i at 520 + i*(4+2nk), nk results, no candidates).
   (def- flat-resets ((s !f64-vec) (nk i64) (i i64) (nb i64)) -> !f64-vec
@@ -377,22 +384,20 @@
                               (u8-vec-make 0 0))))
         (flat-qloop ix s2 qs nk q0 nb start cnt (fx+ i 1)))))
 
-  ;; Sort each query's beam and copy its external ids into its row of r (query i of the block, result j).
-  (def- flat-emit ((ix FlatVecIndex) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64) (q0 i64) (nb i64) (i i64) (j i64)
-                   (r !i64-vec)) -> i64-vec
+  ;; Copy sorted external ids from borrowed beams s into r without calling back into flat-blocks.
+  (def- flat-emit ((ix FlatVecIndex) (s &f64-vec) (k i64) (nk i64) (q0 i64) (nb i64) (i i64) (j i64)
+                   (r !i64-vec)) -> !i64-vec
     (cond
-      ((fx>= i nb) (flat-blocks ix s qs k nk (fx+ q0 nb) r))
-      ((fx= j 0)
-       (flat-emit ix (f64-beam-sort s (fx+ 520 (fx* i (fx+ 4 (fx* 2 nk)))) nk) qs k nk q0 nb i 1 r))
-      ((fx> j nk) (flat-emit ix s qs k nk q0 nb (fx+ i 1) 0 r))
+      ((fx>= i nb) r)
+      ((fx>= j nk) (flat-emit ix s k nk q0 nb (fx+ i 1) 0 r))
       (t
-       (let* ((o (fx+ 520 (fx+ (fx* i (fx+ 4 (fx* 2 nk))) (fx+ 4 (fx* 2 (fx- j 1)))))))
+       (let* ((o (fx+ 520 (fx+ (fx* i (fx+ 4 (fx* 2 nk))) (fx+ 4 (fx* 2 j))))))
          (if (not (f64< (f64-vec-ref s o) 1.0e299))
-           (flat-emit ix s qs k nk q0 nb (fx+ i 1) 0 r)
+           (flat-emit ix s k nk q0 nb (fx+ i 1) 0 r)
            (let* ((p (f64->int (f64-vec-ref s (fx+ o 1))))
                   (ids (flatvecindex-ids ix))
                   (id (if (fx= (i64-vec-len ids) 0) p (i64-vec-ref ids p))))
-             (flat-emit ix s qs k nk q0 nb i (fx+ j 1) (i64-vec-set r (fx+ (fx* (fx+ q0 i) k) (fx- j 1)) id))))))))
+             (flat-emit ix s k nk q0 nb i (fx+ j 1) (i64-vec-set r (fx+ (fx* (fx+ q0 i) k) j) id))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HNSW Index: augmented vector slab + flat adjacency slab
@@ -1481,17 +1486,19 @@
           (i64-vec-make (batch-lanes (len qs) kk) -1)))))
 
   ;; Search query form i of an IVF batch (nk results) into the shared scratch, then emit its ids into a row of stride k.
+  ;; Self-tail-recursive batch IVF-SQ8 query driver (O(1) Wasm32 call stack).
   (def- ivf-batch ((ix IvfSq8Index) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64) (np i64) (i i64) (r !i64-vec)) -> i64-vec
     (if (fx>= i (len qs)) r
-      (ivf-emit ix (ivf-topk ix s (vec-ref qs i) nk np) qs k nk np i 0 r)))
+      (let* (((s1 !f64-vec) (ivf-topk ix s (vec-ref qs i) nk np))
+             ((r1 !i64-vec) (ivf-emit ix s1 k nk i 0 r)))
+        (ivf-batch ix s1 qs k nk np (fx+ i 1) r1))))
 
-  ;; Copy result ids j.. (below nk) of query i into row i of r, then continue with query i+1.
-  (def- ivf-emit ((ix IvfSq8Index) (s !f64-vec) (qs (vec f32-vec)) (k i64) (nk i64) (np i64) (i i64) (j i64) (r !i64-vec))
-      -> i64-vec
+  ;; Copy result ids j.. (below nk) of query i from borrowed beam s into row i of r.
+  (def- ivf-emit ((ix IvfSq8Index) (s &f64-vec) (k i64) (nk i64) (i i64) (j i64) (r !i64-vec)) -> !i64-vec
     (if (or (fx>= j nk) (not (f64< (f64-vec-ref s (fx+ 524 (fx* 2 j))) 1.0e299)))
-      (ivf-batch ix s qs k nk np (fx+ i 1) r)
+      r
       (let* ((p (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j))))))
-        (ivf-emit ix s qs k nk np i (fx+ j 1) (i64-vec-set r (fx+ (fx* i k) j) (ivf-ext ix p))))))
+        (ivf-emit ix s k nk i (fx+ j 1) (i64-vec-set r (fx+ (fx* i k) j) (ivf-ext ix p))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 10. Binary Serialization (AVEC v2 + CRC32C)
