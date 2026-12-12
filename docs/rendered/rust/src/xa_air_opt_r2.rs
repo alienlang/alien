@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4215,6 +4215,7 @@ fn xa_air_r2t_insts(insts: Vec<Val>, i: i64, n: i64, blocks: Vec<Val>, nb: i64, 
                 let tr1 = if ((op == "l.trunc") &&
                         (xa_list_len(args) == 2) &&
                         al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                        ((xa_air_v_op_type(nth(1, args), valtbl)).to_string() == "i64") &&
                         (xa_air_opt_kb_width(dty) > 0)) {
                     map_put(tr_m, d0, cons(xa_air_opt_kb_width(dty), xa_air_v_op_arg1(nth(1, args))))
                 } else {
@@ -4490,5 +4491,34 @@ pub fn xa_air_opt_r2_selftest() -> Val {
         ],
         None
     )
+}
+
+/// Self-test guards for R2 typed-vec trunc width check and R3 dom-NCA sinking past pinned `h.refine` prefixes.
+pub fn xa_air_opt_r2_st_guards_p() -> Val {
+    let s1 = "(air-module r2_trm (func f ((x i8)) -> (i64) (attrs loop-opt) (block entry ((x i8)) (= (a i32) (l.zext (type i32) x)) (= (b i8) (l.trunc (type i8) a)) (= (c i64) (l.zext (type i64) b)) (ret c))))";
+    let p1 = xa_air_parse_str(s1);
+    let f1 = if al_truthy(&(xa_air_err_p(p1))) {
+        None
+    } else {
+        xa_air_opt_r2_tvec_clean_fn(head(xa_air_mod_funcs(tail(p1))))
+    };
+    let v1 = if f1.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("r2_trm", None, vec![f1], None))
+    };
+    let s2 = concat("(air-module r3_ref (func f ((c b1) (p val) (k i64)) -> (i64) (attrs loop-opt) ", "(block entry ((c b1) (p val) (k i64)) (= (s i64) (l.select c (i 8) (i 0))) (= (g b1) (l.eq k (i 0))) (br g t_blk f_blk)) ", "(block t_blk () (= (pr val) (h.refine p (fact fix))) (= (pb i64) (l.val.bits pr)) (= (r i64) (l.add pb s)) (ret r)) ", "(block f_blk () (ret (i 0)))))");
+    let p2 = xa_air_parse_str(s2);
+    let f2 = if al_truthy(&(xa_air_err_p(p2))) {
+        None
+    } else {
+        xa_air_opt_r3_sink_dom_fn(head(xa_air_mod_funcs(tail(p2))))
+    };
+    let v2 = if f2.is_none() {
+        None
+    } else {
+        xa_air_verify_mod(xa_air_mk_mod("r3_ref", None, vec![f2], None))
+    };
+    ((!v1.is_none()) && ((!head(v1).is_none()) && ((!v2.is_none()) && (!head(v2).is_none()))))
 }
 
