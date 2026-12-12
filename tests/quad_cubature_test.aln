@@ -372,6 +372,19 @@
       ((lambda ((a0 Acc)) -> Acc (rec-f64 a0 "rev_m3_wynn_ok" m3-ok (if m3-ok 1.0 0.0))))
       ((lambda ((a0 Acc)) -> Acc (rec-f64 a0 "rev_l5_glag150" l5-ok (if l5-ok 1.0 0.0)))))))
 
+;; Verifies O(1) Wasm32 --wasm-no-tail-call stack on >900 3D hcubature subdivisions (sharp 3D peak).
+(def- check-hcub3d-deep ((lim qk/QuadLimits)) -> bool
+  (let ((f (lambda ((x f64-vec)) -> f64
+             (let ((dx (f64- (f64-vec-ref x 0) 0.37))
+                   (dy (f64- (f64-vec-ref x 1) 0.61))
+                   (dz (f64- (f64-vec-ref x 2) 0.23)))
+               (m/exp (f64* -400.0 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))))))
+    (match (qc/quad-hcubature f (fv 0.0 0.0 0.0) (fv 1.0 1.0 1.0) 1.0e-12 1.0e-11 1200 lim)
+      ((r/Err _) nil)
+      ((r/Ok qr)
+       (and (>= (qk/quad-result-nsub qr) 900)
+            (f64< (ab (f64- (qk/quad-result-value qr) 0.0006960408586)) 1.0e-7))))))
+
 ;; Entry point returning pass count and raw IEEE-754 SHA-256 parity digest for cross-target verification.
 (def main () -> str
   (let* ((lim (qk/quad-default-limits))
@@ -383,6 +396,7 @@
          (a5 (suite-cubature-vec a4 lim))
          (a6 (suite-review-regressions a5 lim))
          (dig (crypto/sha256-hex (acc-raw a6))))
-    (if (equal (acc-fail a6) "")
-      (cat "ALL_TESTS_PASSED checks=" (str (acc-passed a6)) " QUAD_SHA256=" dig)
-      (cat "QUAD_ORACLE_FAILED: " (acc-fail a6)))))
+    (cond
+      ((not (equal (acc-fail a6) "")) (cat "QUAD_ORACLE_FAILED: " (acc-fail a6)))
+      ((not (check-hcub3d-deep lim)) "QUAD_ORACLE_FAILED: hcub3d deep Wasm32 stack check")
+      (t (cat "ALL_TESTS_PASSED checks=" (str (acc-passed a6)) " QUAD_SHA256=" dig)))))

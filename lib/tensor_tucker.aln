@@ -284,22 +284,26 @@
              (z (inverse-sigma yd s (f64-vec-make (len yd) 0.0) width 0 tol)))
         (l/mat-mul v (l/make-matrix (l/matrix-rows y) width z)))))
 
-  ;; Fast small SPD Cholesky factorization of r x r Gram matrix G for rapid normal-equation solves.
-  (def- small-chol-dot ((acc f64) (l !f64-vec) (ri i64) (rj i64) (q i64) (j i64) (g f64-vec) (r i64) (i i64)) -> f64-vec
+  ;; Computes row dot product sum_{q=0..j-1} L[ri+q] * L[rj+q] over borrowed L (pure self-tail, O(1) stack).
+  (def- small-chol-dot ((acc f64) (l &f64-vec) (ri i64) (rj i64) (q i64) (j i64)) -> f64
     (if (fx>= q j)
-      (let ((idx (fx+ ri j)) (v (f64-vec-ref g (fx+ ri j))))
+      acc
+      (small-chol-dot (f64+ acc (f64* (f64-vec-ref l (fx+ ri q)) (f64-vec-ref l (fx+ rj q))))
+        l ri rj (fx+ q 1) j)))
+
+  ;; Outer driver for small r x r Cholesky factorization (pure self-tail, O(1) Wasm32 stack).
+  (def- small-chol-loop ((g f64-vec) (r i64) (i i64) (j i64) (l !f64-vec)) -> f64-vec
+    (if (fx>= i r)
+      l
+      (let* ((ri (fx* i r)) (rj (fx* j r))
+             (acc (small-chol-dot 0.0 l ri rj 0 j))
+             (idx (fx+ ri j)) (v (f64-vec-ref g idx)))
         (if (fx= i j)
           (let ((s (f64- v acc)))
             (if (and (f64> s (f64* 1.0e-12 (f64+ v 1.0e-30))) (l/f64-finite-p s))
               (small-chol-loop g r (fx+ i 1) 0 (f64-vec-set l idx (f64sqrt s)))
               (f64-vec-make 0 0.0)))
-          (small-chol-loop g r i (fx+ j 1) (f64-vec-set l idx (f64/ (f64- v acc) (f64-vec-ref l (fx+ rj j)))))))
-      (small-chol-dot (f64+ acc (f64* (f64-vec-ref l (fx+ ri q)) (f64-vec-ref l (fx+ rj q))))
-        l ri rj (fx+ q 1) j g r i)))
-
-  ;; Outer driver for small r x r Cholesky factorization.
-  (def- small-chol-loop ((g f64-vec) (r i64) (i i64) (j i64) (l !f64-vec)) -> f64-vec
-    (if (fx>= i r) l (small-chol-dot 0.0 l (fx* i r) (fx* j r) 0 j g r i)))
+          (small-chol-loop g r i (fx+ j 1) (f64-vec-set l idx (f64/ (f64- v acc) (f64-vec-ref l (fx+ rj j)))))))))
 
   ;; Solves L * y = b for one row b of M (length r) in place into out[off..off+r).
   (def- solve-l-row ((s f64) (l f64-vec) (m f64-vec) (off i64) (r i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
