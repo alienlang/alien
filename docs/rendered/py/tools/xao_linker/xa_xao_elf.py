@@ -1071,14 +1071,14 @@ def xal_read_manifest_loop(text: str, pos: int, n: int, man_dir: str, acc: XalSt
             return xal_read_manifest_loop(text, nxt, n, man_dir, acc)
         else:
             line = al_sub(text, l0, l1)
-            if al_truthy(xal_stat_quiet(line)):
+            if al_truthy(xal_reg_stat_p(xal_stat_quiet(line))):
                 return xal_read_manifest_loop(text, nxt, n, man_dir, cons(line, acc))
             else:
                 rel = xal_path_join(man_dir, line)
-                if al_truthy(xal_stat_quiet(rel)):
+                if al_truthy(xal_reg_stat_p(xal_stat_quiet(rel))):
                     return xal_read_manifest_loop(text, nxt, n, man_dir, cons(rel, acc))
                 else:
-                    return (None, ("Manifest entry not found: " + line))
+                    return (None, ("Manifest entry not found or not a regular file: " + line))
 
 # Cross-file duplicate top-level definitions (`def`/`defun`/`def-`/`defun-local` directly at file level; forms inside
 # `module` are namespaced and never collide) are a compile error in every build mode. Repeats inside one file keep
@@ -1105,21 +1105,25 @@ def xal_dup_def_name(f):
         return None
 
 # Parse and check a list of manifest source files for cross-file duplicate definitions.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_dup_scan_files(paths: XalStrlist, seen: dict[str, tuple[str, Any]], strict: bool):
     if (paths is None):
         return None
     else:
-        pr = xal_dup_parse(read_file(head(paths)))
-        r = (
-            xal_dup_merge_one(xal_dup_extract_defs(tail(pr), None), head(paths), seen, strict)
-            if al_truthy(head(pr))
-            else seen
-        )
-        if stringp(r):
-            return r
+        src = xal_read_input(head(paths))
+        if (src is None):
+            return ("Cannot read source during duplicate check: " + head(paths))
         else:
-            return xal_dup_scan_files(tail(paths), r, strict)
+            pr = xal_dup_parse(src)
+            r = (
+                xal_dup_merge_one(xal_dup_extract_defs(tail(pr), None), head(paths), seen, strict)
+                if al_truthy(head(pr))
+                else seen
+            )
+            if stringp(r):
+                return r
+            else:
+                return xal_dup_scan_files(tail(paths), r, strict)
 
 # Parse Alien source via pure try-parse-lisp for duplicate-definition checking, returning (nil . nil) on parse error.
 def xal_dup_parse(src: str) -> tuple[bool, list[Any]]:
@@ -1416,10 +1420,10 @@ def xal_manifest_dup_err_par(paths, workers):
         else:
             return xal_dup_merge_all(paths, 0, res_map, {}, None)
 
-# Read and resolve all source file paths from an Alien manifest file.
+# Read and resolve all source file paths from a regular Alien manifest file.
 # !caps: (!fs-ro !try)
 def xal_read_manifest(manifest_path: str):
-    text = (None if (xal_stat_quiet(manifest_path) is None) else xal_read_input(manifest_path))
+    text = xal_read_regular(manifest_path)
     if (text is None):
         return (None, ("Manifest file not found or unreadable: " + manifest_path))
     else:

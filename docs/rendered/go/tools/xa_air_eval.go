@@ -229,7 +229,7 @@ func xaireParseCli(args XaaeStrList, cfg XaaeStrMap) XaaeParseRes {
 				return alCons(nil, "missing value for --fuel")
 			} else {
 				fs := alHead(rem)
-				fv := func() any { if (alLen(fs) > 19) { return nil }; return xaireParseIntStr(fs) }()
+				fv := func() any { if ((alLen(fs) == 0) || (alLen(fs) > 19) || (alAt(fs, 0) == 45)) { return nil }; return xaireParseIntStr(fs) }()
 				if ((fv == nil) || (!alTruthy(fixnump(fv))) || (fv < 0)) {
 					return alCons(nil, alCat("invalid --fuel value: ", fs))
 				} else {

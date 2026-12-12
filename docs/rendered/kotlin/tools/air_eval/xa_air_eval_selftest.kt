@@ -1475,10 +1475,12 @@ private fun xaireTests23Vred(acc: XaaeStList): XaaeStList {
     val fBig = xaireParseCli(listOf("--fuel", "99999999999999999999999"), xaireDefaultCfg())
     val fOvf = xaireParseCli(listOf("--fuel", "1152921504606846976"), xaireDefaultCfg())
     val fNeg = xaireParseCli(listOf("--fuel", "-5"), xaireDefaultCfg())
+    val fNegz = xaireParseCli(listOf("--fuel", "-0"), xaireDefaultCfg())
     val fOk = xaireParseCli(listOf("--fuel", "1000"), xaireDefaultCfg())
     val cliOk = (fBig.first == null &&
         fOvf.first == null &&
         fNeg.first == null &&
+        fNegz.first == null &&
         fOk.first != null &&
         fOk.second["fuel"] == 1000L)
     val acc_2 = Pair(listOf("68c.cli_fuel_bigint_reject", cliOk, if (cliOk != null) "ok" else "bad", "ok"), acc)

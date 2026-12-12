@@ -1591,12 +1591,12 @@ pub fn xal_prelude_macro_owners(pre_txt: String, n_units: i64, acc: HashMap<Stri
 
 /// Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 /// when some unit declares a trait.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 pub fn xal_macro_owner_map(paths: XalStrlist, i: i64, acc: HashMap<String, i64>) -> Val {
     if paths.is_none() {
         acc
     } else {
-        let src = read_file(head(paths));
+        let src = xal_read_input(head(paths));
         xal_macro_owner_map(tail(paths), al_wrap((i + 1)), (if stringp(src) { xal_put_owner(xal_src_macro_names(src), i, acc) } else { acc }))
     }
 }

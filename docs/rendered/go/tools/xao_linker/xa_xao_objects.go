@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 256 fns, 0 structs | 42 effectful]
+// [Alien pure view (go) | 258 fns, 0 structs | 42 effectful]
 // effects: sys-exec=10, spawn=1
 package alien
 
@@ -1068,11 +1068,16 @@ func xalReadlinkQuiet(p string) any {
 	}
 }
 
-// Read a non-directory file under xa-try, returning nil if missing or unreadable.
+// Test whether a stat record represents a regular file (S_IFREG), excluding directories, FIFOs, sockets, and devices.
+func xalRegStatP(st any) bool {
+	return ((!(st == nil)) && ((nth(2, st) & 61440) == 32768))
+}
+
+// Read a regular file under xa-try, returning nil if missing, non-regular (dir/FIFO/device), or unreadable.
 // !caps: (!fs-ro !try)
 func xalReadRegular(path string) any {
 	st := xalStatQuiet(path)
-	if ((st == nil) || alTruthy(nth(3, st))) {
+	if (!alTruthy(xalRegStatP(st))) {
 		return nil
 	} else {
 		return xalReadInput(path)
@@ -1634,6 +1639,15 @@ func xalParseIntSlice(s string, start int64, end int64) any {
 				return alValues(0, nil)
 			}
 		}
+	} else {
+		return xalParseIntDigits(s, start, end, 0)
+	}
+}
+
+// Parse an unsigned non-negative decimal integer from a string slice (rejecting '-' including '-0').
+func xalParseUintSlice(s string, start int64, end int64) (any, any) {
+	if (start >= end) {
+		return 0, nil
 	} else {
 		return xalParseIntDigits(s, start, end, 0)
 	}
@@ -4015,7 +4029,12 @@ func xalMachoLoadMetasLoop(idx int64, n int64, fvec []any, srcMap any, compKey s
 			src := alOr(
 				cached,
 				func() any {
-					return alOr(xalReadMatchingSource(fpath, fhash), func() any { return readFile(fpath) })
+					return alOr(
+						xalReadMatchingSource(fpath, fhash),
+						func() any {
+							return alOr(xalReadInput(fpath), func() any { return "" })
+						},
+					)
 				},
 			)
 			meta := xalMachoFileMeta(src)

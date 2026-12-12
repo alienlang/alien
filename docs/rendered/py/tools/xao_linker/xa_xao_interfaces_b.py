@@ -1431,12 +1431,12 @@ def xal_prelude_macro_owners(pre_txt: str, n_units: int, acc: dict[str, int]) ->
 
 # Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 # when some unit declares a trait.
-# !caps: !fs-ro
+# !caps: (!fs-ro !try)
 def xal_macro_owner_map(paths: XalStrlist, i: int, acc: dict[str, int]):
     if (paths is None):
         return acc
     else:
-        src = read_file(head(paths))
+        src = xal_read_input(head(paths))
         return xal_macro_owner_map(tail(paths), al_wrap((i + 1)), (xal_put_owner(xal_src_macro_names(src), i, acc) if stringp(src) else acc))
 
 # Records every `(__xa_mod_meta mname exps ...)` export list from one unit's XIF1 metas into `acc`.

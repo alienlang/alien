@@ -887,17 +887,20 @@ def xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand)
             else:
                 return None
         elif (al_equal(dty, "i64") or al_equal(dty, "val")):
-            av = xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl)
-            if (av is None):
+            if al_truthy(xa_air_opt_r2_hoisted_var_p(dn)):
                 return None
             else:
-                return [
-                    map_put(av_m, dn, av),
-                    fold_m,
-                    slen_m,
-                    spec_m,
-                    (cand if al_truthy(cand) else xa_air_opt_kb_cand_p(ins, opstr, av, av_m))
-                ]
+                av = xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl)
+                if (av is None):
+                    return None
+                else:
+                    return [
+                        map_put(av_m, dn, av),
+                        fold_m,
+                        slen_m,
+                        spec_m,
+                        (cand if al_truthy(cand) else xa_air_opt_kb_cand_p(ins, opstr, av, av_m))
+                    ]
         else:
             return None
 
@@ -1493,7 +1496,10 @@ def xa_air_opt_kb_chain_p(insts: list[Any], i: int, args):
         else d
     )
     return (
-        xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(tail(d3)), xa_air_inst_args(tail(d3)))
+        al_or(
+            xa_air_opt_kb_link_shape_p(xa_air_opt_kb_op_of(tail(d3)), xa_air_inst_args(tail(d3))),
+            lambda: al_equal(xa_air_opt_kb_op_of(tail(d3)), "l.mul")
+        )
         if pairp(d3)
         else None
     )
@@ -1634,6 +1640,8 @@ def xa_air_opt_kb_def_av(v, valtbl, blocks):
         if (al_equal(op, "l.and") or
             al_equal(op, "l.shr") or
             al_equal(op, "l.sar") or
+            al_equal(op, "l.shl") or
+            al_equal(op, "l.mul") or
             al_equal(op, "l.zext") or
             al_equal(op, "l.sext") or
             al_equal(op, "call.rt")):
@@ -1746,6 +1754,7 @@ def xa_air_opt_kb_scan_insts(insts: list[Any], i: int, n: int, valtbl, blocks, f
                 ((al_num_eq(c2, 97) or al_num_eq(c2, 115)) and
                     al_truthy(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins))) and
                     al_truthy(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins)))) or
+                al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks)) or
                 (al_truthy(xa_air_opt_kb_cmp_op_p(opstr, c2)) and
                     al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks))))):
             return xa_air_opt_kb_scan_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, (flags | 1))
@@ -2188,7 +2197,7 @@ def xa_air_opt_l_eval_bin64(opstr, a, b):
     elif al_equal(opstr, "l.sar"):
         return cons(True, xa_air_opt_kb_sar(a, xa_air_opt_kb_shcount(b)))
     else:
-        return None
+        return xa_air_opt_r2_eval_bin64_arith(opstr, a, b)
 
 # Records extra defining shapes (`not`, `shl1`, `shr`, `sar`, `or`, `or-imm`, `and-imm`, `xor-imm`) into `def-m`.
 def xa_air_opt_l_sr_record_bit_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl):
@@ -2244,7 +2253,7 @@ def xa_air_opt_l_sr_record_bit_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl):
         al_equal(str(xa_air_v_op_type(a1, valtbl)), "i64")):
         return map_put(def_m, d0, [sym("or"), a0, a1])
     else:
-        return def_m
+        return xa_air_opt_r2_rec_mul_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl)
 
 # Matches associative constant folds for `l.or`/`l.and`/`l.xor`, chained constant shifts, and `(a | b) & mask`
 # where `b` has no bits in `mask`. Returns `(kind opnd val)` with kind in `'const`, `'copy`, or `'bin`, else nil.
