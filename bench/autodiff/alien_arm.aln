@@ -44,13 +44,13 @@
     (let* ((x (point-loop 0 1000 k (f64-vec-make 1000 0.0))) (g (ok (rev/ad-rev-grad rosen-tape x limits))))
       (gradients (fx+ k 1) passes (checksum g 0 acc) limits))))
 
-;; Evaluates the same scalar expression on hyper-duals for the 50x50 Hessian.
+;; Evaluates the same scalar expression on hyper-duals for the 50x50 Hessian (zero f64 boxing across module boundary).
 (def- rosen-hyper-loop ((x (vec ad/HyperDual)) (i i64) (end i64) (acc ad/HyperDual)
                        (one ad/HyperDual) (hundred ad/HyperDual)) -> ad/HyperDual
   (if (fx= i end) acc
-    (let* ((a (at x i)) (b (at x (fx+ i 1))) (r (ad/hyper-sub b (ad/hyper-mul a a)))
+    (let* ((a (at x i)) (b (at x (fx+ i 1))) (r (ad/hyper-sub b (ad/hyper-sq a)))
            (q (ad/hyper-sub one a))
-           (v (ad/hyper-add (ad/hyper-mul hundred (ad/hyper-mul r r)) (ad/hyper-mul q q))))
+           (v (ad/hyper-add (ad/hyper-mul hundred (ad/hyper-sq r)) (ad/hyper-sq q))))
       (rosen-hyper-loop x (fx+ i 1) end (ad/hyper-add acc (ad/hyper-add v (ad/hyper-sin a))) one hundred))))
 
 ;; Runs one mixed seed pair across every term, even when the coefficient is zero.
@@ -74,18 +74,25 @@
   (if (fx= i 200) out
     (targets p g (fx+ i 1) (put out i (target p (f64/ (f64 i) 199.0) g)))))
 
-;; Builds one sample residual in dual arithmetic, including the nonlinear center/decay parameter.
-(def- sample ((p (vec ad/Dual)) (t0 f64) (y f64) (g bool)) -> ad/Dual
-  (let* ((t1 (ad/make-dual t0 0.0)) (b (at p 1)) (u (ad/dual-sub t1 b))
-         (z (if g (ad/dual-mul (ad/make-dual -1.3 0.0) (ad/dual-mul u u))
-              (ad/dual-mul (ad/dual-neg b) t1)))
-         (v (ad/dual-add (ad/dual-mul (at p 0) (ad/dual-exp z)) (ad/dual-add (at p 2) (ad/dual-mul (at p 3) t1)))))
-    (ad/dual-sub v (ad/make-dual y 0.0))))
+;; Evaluates the 200-point residual vector in unboxed forward-mode dual lanes (zero intermediate Dual allocs).
+(def- samples-loop ((p0v f64) (p0d f64) (p1v f64) (p1d f64) (p2v f64) (p2d f64) (p3v f64) (p3d f64)
+                    (y f64-vec) (g bool) (i i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
+  (if (fx= i 200) out
+    (let* ((t0 (f64/ (f64 i) 199.0))
+           (u (f64- t0 p1v))
+           (zv (if g (f64* -1.3 (f64* u u)) (f64* (f64- 0.0 p1v) t0)))
+           (zd (if g (f64* (f64* 2.6 u) p1d) (f64* (f64- 0.0 t0) p1d)))
+           (ev (math/exp zv))
+           (ed (f64* ev zd))
+           (rv (f64- (f64+ (f64* p0v ev) (f64+ p2v (f64* p3v t0))) (f64-vec-ref y i)))
+           (rd (f64+ (f64+ (f64* p0d ev) (f64* p0v ed)) (f64+ p2d (f64* p3d t0)))))
+      (samples-loop p0v p0d p1v p1d p2v p2d p3v p3d y g (fx+ i 1) (put out i (ad/make-dual rv rd))))))
 
 ;; Evaluates the 200-point residual vector with affine output writes.
-(def- samples ((p (vec ad/Dual)) (y f64-vec) (g bool) (i i64) (out (!vec ad/Dual))) -> (vec ad/Dual)
-  (if (fx= i 200) out
-    (samples p y g (fx+ i 1) (put out i (sample p (f64/ (f64 i) 199.0) (at y i) g)))))
+(def- samples ((p (vec ad/Dual)) (y f64-vec) (g bool) (out (!vec ad/Dual))) -> (vec ad/Dual)
+  (let ((p0 (at p 0)) (p1 (at p 1)) (p2 (at p 2)) (p3 (at p 3)))
+    (samples-loop (ad/dual-val p0) (ad/dual-dot p0) (ad/dual-val p1) (ad/dual-dot p1)
+      (ad/dual-val p2) (ad/dual-dot p2) (ad/dual-val p3) (ad/dual-dot p3) y g 0 out)))
 
 ;; This callback is invalid if the forward-mode selection is not honored.
 (def- unused ((t0 rev/Tape) (_n i64)) -> rev/TapeOutputs
@@ -98,7 +105,7 @@
            (p (f64-vec-from-list (list (f64+ 2.0 (f64* 0.002 fk)) (f64+ 0.7 (f64* 0.001 fk))
                    (f64+ 0.2 (f64* 0.001 fk)) (f64+ -0.1 (f64* 0.0005 fk)))))
            (y (targets p g 0 (f64-vec-make 200 0.0)))
-           (f (lambda ((x (vec ad/Dual))) -> (vec ad/Dual) (samples x y g 0 (vec-make 200 (ad/make-dual 0.0 0.0)))))
+           (f (lambda ((x (vec ad/Dual))) -> (vec ad/Dual) (samples x y g (vec-make 200 (ad/make-dual 0.0 0.0)))))
            (r (ok (lm/nlsq-solve f unused (f64-vec-from-list (list 1.8 0.6 0.35 -0.06)) 200 opt))))
       (if (not (f64< (lm/nlsqresult-cost r) 1.0e-15)) (error "benchmark fit did not converge")
         (fit-loop (fx+ k 1) total opt (checksum (lm/nlsqresult-x r) 0 acc))))))
