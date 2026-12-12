@@ -86,11 +86,71 @@
      (trials (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* seed 1103515245))) v lim tiny))
     (t (error (cat "special-function edge failure at trial " (str i))))))
 
+;; Extracts a scalar Result or NaN for unboxed *-f64 parity checks.
+(def- res-f64 ((x (r/Result f64 str))) -> f64
+  (match x ((r/Ok v) v) ((r/Err _) (f64/ 0.0 0.0))))
+
+;; Compares two f64 values bit-for-bit, treating any two NaNs as equal.
+(def- same-f64? ((a f64) (b f64)) -> bool
+  (if (not (f64= a a)) (not (f64= b b)) (= (f64->bits a) (f64->bits b))))
+
+;; Deterministic edge/normal probe table covering NaN, +-Inf, +-0, poles, branch points, 1e300, and subnormals.
+(def- probe-val ((k i64)) -> f64
+  (case k
+    ((0) (f64/ 0.0 0.0)) ((1) (f64/ 1.0 0.0)) ((2) (f64/ -1.0 0.0)) ((3) 0.0) ((4) -0.0)
+    ((5) -1.0) ((6) -0.36787944117144233) ((7) -0.3678794411714424) ((8) -0.25) ((9) 0.5)
+    ((10) 1.0) ((11) 2.5) ((12) 15.0) ((13) 1.0e300) ((14) 1.0e-310) (else -26.62873571375149)))
+
+;; Verifies all 13 unboxed *-f64 and *-into APIs match their Result counterparts and overwrite stale lanes on error.
+(def- check-unboxed-one ((i i64) (s i64)) -> bool
+  (let* ((s1 (fxand 2147483647 (fx+ 12345 (fx* s 1103515245))))
+         (s2 (fxand 2147483647 (fx+ 12345 (fx* s1 1103515245))))
+         (s3 (fxand 2147483647 (fx+ 12345 (fx* s2 1103515245))))
+         (x (probe-val (fxmod i 16)))
+         (y (probe-val (fxmod (fx+ (fx/ i 16) (fxand (fxshr s1 4) 15)) 16)))
+         (z (probe-val (fxand (fxshr s2 4) 15)))
+         (p (probe-val (fxand (fxshr s3 4) 15)))
+         (nan (f64/ 0.0 0.0))
+         (jy (b/specfn-jy-into x y (f64-vec-make 2 5.0)))
+         (jyr (match (b/specfn-jy x y) ((r/Ok v) v) ((r/Err _) (f64-vec-make 2 nan))))
+         (ej (e/specfn-ellipj-into x y (f64-vec-make 4 5.0)))
+         (ejr (match (e/specfn-ellipj x y) ((r/Ok v) v) ((r/Err _) (f64-vec-make 4 nan)))))
+    (and (same-f64? (b/specfn-kv-f64 x y) (res-f64 (b/specfn-kv x y)))
+         (same-f64? (e/specfn-carlson-rf-f64 x y z) (res-f64 (e/specfn-carlson-rf x y z)))
+         (same-f64? (e/specfn-carlson-rd-f64 x y z) (res-f64 (e/specfn-carlson-rd x y z)))
+         (same-f64? (e/specfn-carlson-rj-f64 x y z p) (res-f64 (e/specfn-carlson-rj x y z p)))
+         (same-f64? (e/specfn-ellipkinc-f64 x y) (res-f64 (e/specfn-ellipkinc x y)))
+         (same-f64? (e/specfn-ellipeinc-f64 x y) (res-f64 (e/specfn-ellipeinc x y)))
+         (same-f64? (o/specfn-lambert-w0-f64 x) (res-f64 (o/specfn-lambert-w0 x)))
+         (same-f64? (o/specfn-lambert-wm1-f64 x) (res-f64 (o/specfn-lambert-wm1 x)))
+         (same-f64? (o/specfn-erfcx-f64 x) (res-f64 (o/specfn-erfcx x)))
+         (same-f64? (o/specfn-dawson-f64 x) (res-f64 (o/specfn-dawson x)))
+         (same-f64? (o/specfn-zeta-f64 x y) (res-f64 (o/specfn-zeta x y)))
+         (same-f64? (f64-vec-ref jy 0) (f64-vec-ref jyr 0))
+         (same-f64? (f64-vec-ref jy 1) (f64-vec-ref jyr 1))
+         (same-f64? (f64-vec-ref ej 0) (f64-vec-ref ejr 0))
+         (same-f64? (f64-vec-ref ej 1) (f64-vec-ref ejr 1))
+         (same-f64? (f64-vec-ref ej 2) (f64-vec-ref ejr 2))
+         (same-f64? (f64-vec-ref ej 3) (f64-vec-ref ejr 3)))))
+
+;; Runs 512 unboxed-API parity trials plus short-buffer NaN-fill checks for *-into helpers.
+(def- check-unboxed ((i i64) (s i64)) -> bool
+  (cond
+    ((fx= i 512)
+     (let ((s1 (b/specfn-jy-into 0.5 1.0 (f64-vec-make 1 5.0)))
+           (s3 (e/specfn-ellipj-into 0.5 0.5 (f64-vec-make 3 5.0))))
+       (and (not (f64= (f64-vec-ref s1 0) (f64-vec-ref s1 0)))
+            (not (f64= (f64-vec-ref s3 0) (f64-vec-ref s3 0)))
+            (not (f64= (f64-vec-ref s3 1) (f64-vec-ref s3 1)))
+            (not (f64= (f64-vec-ref s3 2) (f64-vec-ref s3 2))))))
+    ((check-unboxed-one i s) (check-unboxed (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* s 1103515245)))))
+    (t (error (cat "specfn unboxed API parity mismatch at trial " (str i))))))
+
 ;; Deliberately keeps the allocations tiny, checking the guarded caps separately from allocation.
 (def main () -> str
   (let* ((v (f64-vec-make 5 0.5)) (lim (match (b/specfn-limits 8) ((r/Ok p) p) ((r/Err msg) (error msg))))
          (tiny (match (b/specfn-limits 4) ((r/Ok p) p) ((r/Err msg) (error msg))))
          (count (trials 0 32761 v lim tiny)))
-    (if (and (fx= count 57600) (r/ok-p (b/specfn-limits 33554432)) (r/err-p (b/specfn-limits 0)))
+    (if (and (fx= count 57600) (check-unboxed 0 9137) (r/ok-p (b/specfn-limits 33554432)) (r/err-p (b/specfn-limits 0)))
       "SPECFN_EDGE_OK trials=57600 ok=7200 err=50400 raises=0"
       (error "special-function policy endpoints"))))
