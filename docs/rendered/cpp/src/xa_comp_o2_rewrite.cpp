@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3374,7 +3374,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
+/// Returns the field count (1-6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
 [[nodiscard]] AlVal xa_o2_f64abi_st_raw_f64_nf(auto st, auto stypes) {
   if (al_truthy(xa_typ_stypes_generic_p(st, stypes))) {
     return int64_t{0};
@@ -4331,7 +4331,7 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+/// Optimistically seeds unmutated, uncaptured `f64`-returning functions (1-6 params, 1-4 `f64` params) for
 /// `$f64` ABI fixpoint.
 [[nodiscard]] AlVal xa_o2_f64abi_seed(auto names, auto funs, auto ftypes, auto cands, auto candlist) {
   if (al_is_null(names)) {
@@ -5569,10 +5569,12 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
+/// so exit-only unboxing never bloats or runs inside a hot loop header.
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_rw_tas_g(auto tas, auto hnm, auto rmap, auto pmap, auto def_m, auto pfx, int64_t ei, auto vt, auto taken, auto ex_acc, auto t_acc) {
+[[nodiscard]] AlVal xa_air_r1_lh_rw_tas_g(auto tas, auto hnm, auto rmap, auto pmap, auto def_m, auto pfx, int64_t ei, auto is_br, auto vt, auto taken, auto blkidx, auto tb, int64_t nid, auto ex_acc, auto t_acc, auto eb_acc) {
   if (al_is_null(tas)) {
-    return al_list(al_reverse(t_acc), ex_acc, taken);
+    return al_list(al_reverse(t_acc), ex_acc, taken, tb, nid, eb_acc);
   } else {
     const auto a = al_head(tas);
     if (al_eq(xa_air_v_op_tag(a), al_sym("blk-ref")) && al_equal(xa_air_v_op_arg1(a), hnm)) {
@@ -5585,23 +5587,59 @@ inline std::string al_string_downcase(std::string s) {
         al_cat(pfx, al_str(ei)),
         vt,
         taken,
-        ex_acc,
+        al_if(al_truthy(is_br), [&]() { return nullptr; }, [&]() { return ex_acc; }),
         nullptr
       );
       const auto nb = al_list(al_sym("blk-ref"), hnm, al_nth(int64_t{0}, r));
-      return xa_air_r1_lh_rw_tas_g(
-        al_tail(tas),
-        hnm,
-        rmap,
-        pmap,
-        def_m,
-        pfx,
-        al_fx_add(ei, int64_t{1}),
-        vt,
-        al_nth(int64_t{2}, r),
-        al_nth(int64_t{1}, r),
-        al_cons(nb, t_acc)
-      );
+      const auto rex = al_nth(int64_t{1}, r);
+      if (al_truthy(is_br) && al_is_pair(rex)) {
+        const auto enm = xa_air_opt_loop_fresh_blk(al_cat(pfx, "e"), "", ei, blkidx, tb);
+        const auto eb = xa_air_mk_blk(
+          nid,
+          enm,
+          nullptr,
+          xa_air_list_to_vec(al_reverse(rex)),
+          xa_air_mk_term("jump", al_list(nb), nullptr, nullptr),
+          nullptr
+        );
+        return xa_air_r1_lh_rw_tas_g(
+          al_tail(tas),
+          hnm,
+          rmap,
+          pmap,
+          def_m,
+          pfx,
+          al_fx_add(ei, int64_t{1}),
+          is_br,
+          vt,
+          al_nth(int64_t{2}, r),
+          blkidx,
+          al_put(tb, enm, true),
+          al_fx_add(nid, int64_t{1}),
+          ex_acc,
+          al_cons(al_list(al_sym("blk-ref"), enm, nullptr), t_acc),
+          al_cons(eb, eb_acc)
+        );
+      } else {
+        return xa_air_r1_lh_rw_tas_g(
+          al_tail(tas),
+          hnm,
+          rmap,
+          pmap,
+          def_m,
+          pfx,
+          al_fx_add(ei, int64_t{1}),
+          is_br,
+          vt,
+          al_nth(int64_t{2}, r),
+          blkidx,
+          tb,
+          nid,
+          al_if(al_truthy(is_br), [&]() { return ex_acc; }, [&]() { return rex; }),
+          al_cons(nb, t_acc),
+          eb_acc
+        );
+      }
     } else {
       return xa_air_r1_lh_rw_tas_g(
         al_tail(tas),
@@ -5611,10 +5649,15 @@ inline std::string al_string_downcase(std::string s) {
         def_m,
         pfx,
         al_fx_add(ei, int64_t{1}),
+        is_br,
         vt,
         taken,
+        blkidx,
+        tb,
+        nid,
         ex_acc,
-        al_cons(a, t_acc)
+        al_cons(a, t_acc),
+        eb_acc
       );
     }
   }
@@ -5670,57 +5713,20 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Splice `ex` right BEFORE the trailing `b1` compare of a `br` block (when `ex` doesn't reference that compare's dst),
-/// preserving x86-64 `cmp + jcc` macro-fusion (never emits `setcc + movzx + test + jcc`)!
 // local
-[[nodiscard]] AlVal xa_air_r1_lh_splice_ex(auto il0, auto ex, auto tm) {
-  if (al_is_null(ex) ||
-    al_is_null(il0) ||
-    al_is_null(tm) ||
-    (!(al_equal(al_str(xa_air_term_op(tm)), "br")))) {
-    if (al_is_null(ex)) {
-      return il0;
-    } else {
-      return xa_append_fast(il0, ex);
-    }
-  } else {
-    const auto rev0 = al_reverse(il0);
-    const auto last = al_head(rev0);
-    const auto lds = xa_air_inst_dsts(last);
-    const auto tas = xa_air_term_args(tm);
-    if (al_is_pair(lds) &&
-      al_is_null(al_tail(lds)) &&
-      al_equal(al_str(xa_air_v_dst_type(al_head(lds))), "b1") &&
-      (!al_truthy(xa_air_r1_pinned_inst_p(last))) &&
-      al_is_pair(tas) &&
-      al_eq(xa_air_v_op_tag(al_head(tas)), al_sym("var")) &&
-      al_equal(xa_air_v_op_arg1(al_head(tas)), xa_air_v_dst_name(al_head(lds))) &&
-      (!(al_truthy(xa_air_sbb_insts_uses_any_p(
-        xa_air_list_to_vec(ex),
-        int64_t{0},
-        xa_list_len(ex),
-        al_put(AlMap{}, xa_air_v_dst_name(al_head(lds)), true)
-      ))))) {
-      return xa_append_fast(al_reverse(al_tail(rev0)), xa_append_fast(ex, al_list(last)));
-    } else {
-      return xa_append_fast(il0, ex);
-    }
-  }
-}
-
-// local
-[[nodiscard]] AlVal xa_air_r1_lh_apply_g(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t hid, auto hnm, auto rmap, auto pmap, auto def_m, auto vt, auto taken, auto acc) {
+[[nodiscard]] AlVal xa_air_r1_lh_apply_g(std::vector<AlVal> blocks, int64_t b, int64_t nb, int64_t hid, auto hnm, auto rmap, auto pmap, auto def_m, auto vt, auto taken, auto blkidx, auto tb, int64_t nid, auto acc, auto eb_acc) {
   if (b >= nb) {
-    return xa_air_list_to_vec(al_reverse(acc));
+    return xa_air_list_to_vec(xa_append_fast(al_reverse(acc), al_reverse(eb_acc)));
   } else {
     const auto blk = al_vec_ref(blocks, b);
     const auto insts = xa_air_blk_insts(blk);
     const auto tm0 = xa_air_blk_term(blk);
+    const auto is_br = ((!al_is_null(tm0)) && al_equal(al_str(xa_air_term_op(tm0)), "br"));
     const auto ps1 = al_if((b == hid), [&]() { return xa_air_r1_lh_rep_ps(xa_air_blk_params(blk), int64_t{0}, rmap, nullptr); }, [&]() { return xa_air_blk_params(blk); });
     const auto il0 = xa_air_r1_lh_rw_insts_g(insts, int64_t{0}, al_len(insts), pmap, nullptr);
     const auto tr = [&]() -> AlVal {
       if (al_is_null(tm0)) {
-        return al_list(nullptr, nullptr, taken);
+        return al_list(nullptr, nullptr, taken, tb, nid, eb_acc);
       } else {
         return xa_air_r1_lh_rw_tas_g(
           xa_air_term_args(tm0),
@@ -5730,10 +5736,15 @@ inline std::string al_string_downcase(std::string s) {
           def_m,
           al_cat("_r1u_", al_str(b), "_"),
           int64_t{0},
+          is_br,
           vt,
           taken,
+          blkidx,
+          tb,
+          nid,
           nullptr,
-          nullptr
+          nullptr,
+          eb_acc
         );
       }
     }();
@@ -5750,7 +5761,7 @@ inline std::string al_string_downcase(std::string s) {
       }
     }();
     const auto ex = al_reverse(al_nth(int64_t{1}, tr));
-    const auto i1 = xa_air_list_to_vec(xa_air_r1_lh_splice_ex(il0, ex, tm1));
+    const auto i1 = xa_air_list_to_vec(al_if(al_is_null(ex), [&]() { return il0; }, [&]() { return xa_append_fast(il0, ex); }));
     const auto nblk = xa_air_mk_blk(b, xa_air_blk_name(blk), ps1, i1, tm1, xa_air_blk_attrs(blk));
     return xa_air_r1_lh_apply_g(
       blocks,
@@ -5763,7 +5774,11 @@ inline std::string al_string_downcase(std::string s) {
       def_m,
       vt,
       al_nth(int64_t{2}, tr),
-      al_cons(nblk, acc)
+      blkidx,
+      al_nth(int64_t{3}, tr),
+      al_nth(int64_t{4}, tr),
+      al_cons(nblk, acc),
+      al_nth(int64_t{5}, tr)
     );
   }
 }
@@ -5949,6 +5964,10 @@ inline std::string al_string_downcase(std::string s) {
           def_m,
           vt,
           AlMap{},
+          blkidx,
+          AlMap{},
+          nb,
+          nullptr,
           nullptr
         )
       );

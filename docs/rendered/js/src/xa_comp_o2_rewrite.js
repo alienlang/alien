@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1891,7 +1891,7 @@ function xaO2F64abiBindParams(params, ptypes, kenv, tenv) {
   }
 }
 
-/** Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`. */
+/** Returns the field count (1-6) if a concrete struct uses unboxed raw-f64 layout, else `0`. */
 function xaO2F64abiStRawF64Nf(st, stypes) {
   if (al_truthy(xaTypStypesGenericP(st, stypes))) {
     return 0n;
@@ -2646,7 +2646,7 @@ function xaO2F64abiFnOkP(fn, ftypes, stypes, funs, curset, hasraw) {
 }
 
 /**
- * Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+ * Optimistically seeds unmutated, uncaptured `f64`-returning functions (1-6 params, 1-4 `f64` params) for
  * `$f64` ABI fixpoint.
  */
 function xaO2F64abiSeed(names, funs, ftypes, cands, candlist) {
@@ -3624,19 +3624,37 @@ function xaAirR1LhUnboxBargs(bargs, i, rmap, pmap, defM, pfx, vt, taken, exAcc, 
   }
 }
 
+/**
+ * Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
+ * so exit-only unboxing never bloats or runs inside a hot loop header.
+ */
 // local
-/** @param {bigint} ei */
-function xaAirR1LhRwTasG(tas, hnm, rmap, pmap, defM, pfx, ei, vt, taken, exAcc, tAcc) {
+/** @param {bigint} ei @param {bigint} nid */
+function xaAirR1LhRwTasG(tas, hnm, rmap, pmap, defM, pfx, ei, isBr, vt, taken, blkidx, tb, nid, exAcc, tAcc, ebAcc) {
   if ((tas === null)) {
-    return [reverse(tAcc), exAcc, taken];
+    return [reverse(tAcc), exAcc, taken, tb, nid, ebAcc];
   } else {
     const a = head(tas);
     if ((al_eq(xaAirVOpTag(a), sym("blk-ref")) && al_equal(xaAirVOpArg1(a), hnm))) {
-      const r = xaAirR1LhUnboxBargs(xaAirVOpArg2(a), 0n, rmap, pmap, defM, (pfx + numberToString(ei)), vt, taken, exAcc, null);
+      const r = xaAirR1LhUnboxBargs(xaAirVOpArg2(a), 0n, rmap, pmap, defM, (pfx + numberToString(ei)), vt, taken, (al_truthy(isBr) ? null : exAcc), null);
       const nb = [sym("blk-ref"), hnm, nth(0n, r)];
-      return xaAirR1LhRwTasG(tail(tas), hnm, rmap, pmap, defM, pfx, al_wrap((ei + 1n)), vt, nth(2n, r), nth(1n, r), cons(nb, tAcc));
+      const rex = nth(1n, r);
+      if ((al_truthy(isBr) && pairp(rex))) {
+        const enm = xaAirOptLoopFreshBlk((pfx + "e"), "", ei, blkidx, tb);
+        const eb = xaAirMkBlk(
+          nid,
+          enm,
+          null,
+          xaAirListToVec(reverse(rex)),
+          xaAirMkTerm("jump", [nb], null, null),
+          null
+        );
+        return xaAirR1LhRwTasG(tail(tas), hnm, rmap, pmap, defM, pfx, al_wrap((ei + 1n)), isBr, vt, nth(2n, r), blkidx, mapPut(tb, enm, true), al_wrap((nid + 1n)), exAcc, cons([sym("blk-ref"), enm, null], tAcc), cons(eb, ebAcc));
+      } else {
+        return xaAirR1LhRwTasG(tail(tas), hnm, rmap, pmap, defM, pfx, al_wrap((ei + 1n)), isBr, vt, nth(2n, r), blkidx, tb, nid, (al_truthy(isBr) ? exAcc : rex), cons(nb, tAcc), ebAcc);
+      }
     } else {
-      return xaAirR1LhRwTasG(tail(tas), hnm, rmap, pmap, defM, pfx, al_wrap((ei + 1n)), vt, taken, exAcc, cons(a, tAcc));
+      return xaAirR1LhRwTasG(tail(tas), hnm, rmap, pmap, defM, pfx, al_wrap((ei + 1n)), isBr, vt, taken, blkidx, tb, nid, exAcc, cons(a, tAcc), ebAcc);
     }
   }
 }
@@ -3684,61 +3702,22 @@ function xaAirR1LhRepPs(ps, i, rmap, acc) {
   }
 }
 
-/**
- * Splice `ex` right BEFORE the trailing `b1` compare of a `br` block (when `ex` doesn't reference that compare's dst),
- * preserving x86-64 `cmp + jcc` macro-fusion (never emits `setcc + movzx + test + jcc`)!
- */
 // local
-function xaAirR1LhSpliceEx(il0, ex, tm) {
-  if (((ex === null) ||
-    (il0 === null) ||
-    (tm === null) ||
-    (!(al_equal(al_str(xaAirTermOp(tm)), "br"))))) {
-    if ((ex === null)) {
-      return il0;
-    } else {
-      return xaAppendFast(il0, ex);
-    }
-  } else {
-    const rev0 = reverse(il0);
-    const last = head(rev0);
-    const lds = xaAirInstDsts(last);
-    const tas = xaAirTermArgs(tm);
-    if ((pairp(lds) &&
-      (tail(lds) === null) &&
-      al_equal(al_str(xaAirVDstType(head(lds))), "b1") &&
-      (!al_truthy(xaAirR1PinnedInstP(last))) &&
-      pairp(tas) &&
-      al_eq(xaAirVOpTag(head(tas)), sym("var")) &&
-      al_equal(xaAirVOpArg1(head(tas)), xaAirVDstName(head(lds))) &&
-      (!(al_truthy(xaAirSbbInstsUsesAnyP(
-        xaAirListToVec(ex),
-        0n,
-        xaListLen(ex),
-        mapPut(new Map(), xaAirVDstName(head(lds)), true)
-      )))))) {
-      return xaAppendFast(reverse(tail(rev0)), xaAppendFast(ex, [last]));
-    } else {
-      return xaAppendFast(il0, ex);
-    }
-  }
-}
-
-// local
-/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} hid */
-function xaAirR1LhApplyG(blocks, b, nb, hid, hnm, rmap, pmap, defM, vt, taken, acc) {
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} hid @param {bigint} nid */
+function xaAirR1LhApplyG(blocks, b, nb, hid, hnm, rmap, pmap, defM, vt, taken, blkidx, tb, nid, acc, ebAcc) {
   if ((b >= nb)) {
-    return xaAirListToVec(reverse(acc));
+    return xaAirListToVec(xaAppendFast(reverse(acc), reverse(ebAcc)));
   } else {
     const blk = al_vec_ref(blocks, b);
     const insts = xaAirBlkInsts(blk);
     const tm0 = xaAirBlkTerm(blk);
+    const isBr = (al_bool((!(tm0 === null))) && al_equal(al_str(xaAirTermOp(tm0)), "br"));
     const ps1 = ((b === hid) ? xaAirR1LhRepPs(xaAirBlkParams(blk), 0n, rmap, null) : xaAirBlkParams(blk));
     const il0 = xaAirR1LhRwInstsG(insts, 0n, al_len(insts), pmap, null);
     const tr = (
       (tm0 === null)
-        ? [null, null, taken]
-        : xaAirR1LhRwTasG(xaAirTermArgs(tm0), hnm, rmap, pmap, defM, ("_r1u_" + numberToString(b) + "_"), 0n, vt, taken, null, null)
+        ? [null, null, taken, tb, nid, ebAcc]
+        : xaAirR1LhRwTasG(xaAirTermArgs(tm0), hnm, rmap, pmap, defM, ("_r1u_" + numberToString(b) + "_"), 0n, isBr, vt, taken, blkidx, tb, nid, null, null, ebAcc)
     );
     const tm1 = (
       (tm0 === null)
@@ -3746,9 +3725,9 @@ function xaAirR1LhApplyG(blocks, b, nb, hid, hnm, rmap, pmap, defM, vt, taken, a
         : xaAirMkTerm(xaAirTermOp(tm0), nth(0n, tr), xaAirTermSrc(tm0), xaAirTermAttrs(tm0))
     );
     const ex = reverse(nth(1n, tr));
-    const i1 = xaAirListToVec(xaAirR1LhSpliceEx(il0, ex, tm1));
+    const i1 = xaAirListToVec(((ex === null) ? il0 : xaAppendFast(il0, ex)));
     const nblk = xaAirMkBlk(b, xaAirBlkName(blk), ps1, i1, tm1, xaAirBlkAttrs(blk));
-    return xaAirR1LhApplyG(blocks, al_wrap((b + 1n)), nb, hid, hnm, rmap, pmap, defM, vt, nth(2n, tr), cons(nblk, acc));
+    return xaAirR1LhApplyG(blocks, al_wrap((b + 1n)), nb, hid, hnm, rmap, pmap, defM, vt, nth(2n, tr), blkidx, nth(3n, tr), nth(4n, tr), cons(nblk, acc), nth(5n, tr));
   }
 }
 
@@ -3887,7 +3866,7 @@ function xaAirR1LhLoop(fn, rounds) {
     } else {
       const nfn = xaAirOptRebuildFn(
         fn,
-        xaAirR1LhApplyG(blocks, 0n, nb, nth(0n, hit), nth(1n, hit), nth(2n, hit), nth(3n, hit), defM, vt, new Map(), null)
+        xaAirR1LhApplyG(blocks, 0n, nb, nth(0n, hit), nth(1n, hit), nth(2n, hit), nth(3n, hit), defM, vt, new Map(), blkidx, new Map(), nb, null, null)
       );
       return xaAirR1LhLoop(nfn, al_wrap((rounds - 1n)));
     }

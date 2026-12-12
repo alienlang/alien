@@ -4346,20 +4346,21 @@ private func xaBeX64LfSink1(_ ins: Any?, _ xs: Any?, _ cnt: Any?, _ moved: Any?,
     }
 }
 
-/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 private func xaBeX64LfNormLeas(_ xs: Any?, _ cnt: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
     } else {
         let ins = xs.0
         let r1 = xs.1
-        let hoistP = (ins.0 == 14 &&
-            nth(2, ins) == cnt &&
-            ({
-                let d = nth(1, ins)
-                let k = nth(3, ins)
-                return ((d == cnt && k == 256) || (!(d == cnt) && (k == 64 || k == 128 || k == 192)))
-            }()))
+        let hoistP = ((ins.0 == 14 &&
+                nth(2, ins) == cnt &&
+                ({
+                    let d = nth(1, ins)
+                    let k = nth(3, ins)
+                    return ((d == cnt && k == 256) || (!(d == cnt) && (k == 64 || k == 128 || k == 192)))
+                }())) ||
+            (ins.0 == 11 && nth(1, ins) == cnt && (nth(2, ins) == 256 || nth(2, ins) == 32)))
         if hoistP != nil {
             let sr = xaBeX64LfSink1(ins, r1, cnt, nil, nil)
             if sr.0 != nil {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 178 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1631,7 +1631,7 @@ def xa_o2_f64abi_bind_params(params, ptypes, kenv, tenv):
         rpt = (None if (ptypes is None) else tail(ptypes))
         return xa_o2_f64abi_bind_params(tail(params), rpt, xa_avl_put(p, (sym("f64") if al_equal(pt, "f64") else sym("gpr")), kenv), xa_avl_put(p, pt, tenv))
 
-# Returns the field count (1–6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
+# Returns the field count (1-6) if a concrete struct uses unboxed raw-f64 layout, else `0`.
 def xa_o2_f64abi_st_raw_f64_nf(st, stypes):
     if al_truthy(xa_typ_stypes_generic_p(st, stypes)):
         return 0
@@ -2280,7 +2280,7 @@ def xa_o2_f64abi_fn_ok_p(fn, ftypes, stypes, funs, curset, hasraw):
     ep = xa_o2_f64abi_bind_params(params, ptypes, None, None)
     return xa_o2_f64abi_body_loop(xa_o2_f64abi_push_seq(body, sym("f64"), True, head(ep), tail(ep), None), fn, arity, ftypes, stypes, funs, curset, hasraw)
 
-# Optimistically seeds unmutated, uncaptured `f64`-returning functions (1–6 params, 1–4 `f64` params) for
+# Optimistically seeds unmutated, uncaptured `f64`-returning functions (1-6 params, 1-4 `f64` params) for
 # `$f64` ABI fixpoint.
 def xa_o2_f64abi_seed(names, funs, ftypes, cands, candlist):
     if (names is None):
@@ -3119,18 +3119,33 @@ def xa_air_r1_lh_unbox_bargs(bargs, i: int, rmap, pmap, def_m, pfx, vt, taken, e
         else:
             return xa_air_r1_lh_unbox_bargs(tail(bargs), al_wrap((i + 1)), rmap, pmap, def_m, pfx, vt, taken, ex_acc, cons(a, b_acc))
 
+# Rewrite `tas` for `hnm`; on conditional `br`, split any arm needing unboxing `ex` into a dedicated edge block
+# so exit-only unboxing never bloats or runs inside a hot loop header.
 # local
-def xa_air_r1_lh_rw_tas_g(tas, hnm, rmap, pmap, def_m, pfx, ei: int, vt, taken, ex_acc, t_acc):
+def xa_air_r1_lh_rw_tas_g(tas, hnm, rmap, pmap, def_m, pfx, ei: int, is_br, vt, taken, blkidx, tb, nid: int, ex_acc, t_acc, eb_acc):
     if (tas is None):
-        return [reverse(t_acc), ex_acc, taken]
+        return [reverse(t_acc), ex_acc, taken, tb, nid, eb_acc]
     else:
         a = head(tas)
         if (al_eq(xa_air_v_op_tag(a), sym("blk-ref")) and al_equal(xa_air_v_op_arg1(a), hnm)):
-            r = xa_air_r1_lh_unbox_bargs(xa_air_v_op_arg2(a), 0, rmap, pmap, def_m, (pfx + number_to_string(ei)), vt, taken, ex_acc, None)
+            r = xa_air_r1_lh_unbox_bargs(xa_air_v_op_arg2(a), 0, rmap, pmap, def_m, (pfx + number_to_string(ei)), vt, taken, (None if al_truthy(is_br) else ex_acc), None)
             nb = [sym("blk-ref"), hnm, nth(0, r)]
-            return xa_air_r1_lh_rw_tas_g(tail(tas), hnm, rmap, pmap, def_m, pfx, al_wrap((ei + 1)), vt, nth(2, r), nth(1, r), cons(nb, t_acc))
+            rex = nth(1, r)
+            if (al_truthy(is_br) and pairp(rex)):
+                enm = xa_air_opt_loop_fresh_blk((pfx + "e"), "", ei, blkidx, tb)
+                eb = xa_air_mk_blk(
+                    nid,
+                    enm,
+                    None,
+                    xa_air_list_to_vec(reverse(rex)),
+                    xa_air_mk_term("jump", [nb], None, None),
+                    None
+                )
+                return xa_air_r1_lh_rw_tas_g(tail(tas), hnm, rmap, pmap, def_m, pfx, al_wrap((ei + 1)), is_br, vt, nth(2, r), blkidx, map_put(tb, enm, True), al_wrap((nid + 1)), ex_acc, cons([sym("blk-ref"), enm, None], t_acc), cons(eb, eb_acc))
+            else:
+                return xa_air_r1_lh_rw_tas_g(tail(tas), hnm, rmap, pmap, def_m, pfx, al_wrap((ei + 1)), is_br, vt, nth(2, r), blkidx, tb, nid, (ex_acc if al_truthy(is_br) else rex), cons(nb, t_acc), eb_acc)
         else:
-            return xa_air_r1_lh_rw_tas_g(tail(tas), hnm, rmap, pmap, def_m, pfx, al_wrap((ei + 1)), vt, taken, ex_acc, cons(a, t_acc))
+            return xa_air_r1_lh_rw_tas_g(tail(tas), hnm, rmap, pmap, def_m, pfx, al_wrap((ei + 1)), is_br, vt, taken, blkidx, tb, nid, ex_acc, cons(a, t_acc), eb_acc)
 
 # local
 def xa_air_r1_lh_rw_insts_g(insts: list[Any], i: int, n: int, pmap, acc):
@@ -3169,45 +3184,15 @@ def xa_air_r1_lh_rep_ps(ps, i: int, rmap, acc):
         rnm = rmap.get(i)
         return xa_air_r1_lh_rep_ps(tail(ps), al_wrap((i + 1)), rmap, cons((head(ps) if (rnm is None) else [rnm, "i64"]), acc))
 
-# Splice `ex` right BEFORE the trailing `b1` compare of a `br` block (when `ex` doesn't reference that compare's dst),
-# preserving x86-64 `cmp + jcc` macro-fusion (never emits `setcc + movzx + test + jcc`)!
 # local
-def xa_air_r1_lh_splice_ex(il0, ex, tm):
-    if ((ex is None) or (il0 is None) or (tm is None) or (not al_equal(str(xa_air_term_op(tm)), "br"))):
-        if (ex is None):
-            return il0
-        else:
-            return xa_append_fast(il0, ex)
-    else:
-        rev0 = reverse(il0)
-        last = head(rev0)
-        lds = xa_air_inst_dsts(last)
-        tas = xa_air_term_args(tm)
-        if (pairp(lds) and
-            (tail(lds) is None) and
-            al_equal(str(xa_air_v_dst_type(head(lds))), "b1") and
-            (not al_truthy(xa_air_r1_pinned_inst_p(last))) and
-            pairp(tas) and
-            al_eq(xa_air_v_op_tag(head(tas)), sym("var")) and
-            al_equal(xa_air_v_op_arg1(head(tas)), xa_air_v_dst_name(head(lds))) and
-            (not al_truthy(xa_air_sbb_insts_uses_any_p(
-                xa_air_list_to_vec(ex),
-                0,
-                xa_list_len(ex),
-                map_put({}, xa_air_v_dst_name(head(lds)), True)
-            )))):
-            return xa_append_fast(reverse(tail(rev0)), xa_append_fast(ex, [last]))
-        else:
-            return xa_append_fast(il0, ex)
-
-# local
-def xa_air_r1_lh_apply_g(blocks: list[Any], b: int, nb: int, hid: int, hnm, rmap, pmap, def_m, vt, taken, acc):
+def xa_air_r1_lh_apply_g(blocks: list[Any], b: int, nb: int, hid: int, hnm, rmap, pmap, def_m, vt, taken, blkidx, tb, nid: int, acc, eb_acc):
     if (b >= nb):
-        return xa_air_list_to_vec(reverse(acc))
+        return xa_air_list_to_vec(xa_append_fast(reverse(acc), reverse(eb_acc)))
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
         tm0 = xa_air_blk_term(blk)
+        is_br = (al_bool((not (tm0 is None))) and al_equal(str(xa_air_term_op(tm0)), "br"))
         ps1 = (
             xa_air_r1_lh_rep_ps(xa_air_blk_params(blk), 0, rmap, None)
             if al_num_eq(b, hid)
@@ -3215,9 +3200,9 @@ def xa_air_r1_lh_apply_g(blocks: list[Any], b: int, nb: int, hid: int, hnm, rmap
         )
         il0 = xa_air_r1_lh_rw_insts_g(insts, 0, al_len(insts), pmap, None)
         tr = (
-            [None, None, taken]
+            [None, None, taken, tb, nid, eb_acc]
             if (tm0 is None)
-            else xa_air_r1_lh_rw_tas_g(xa_air_term_args(tm0), hnm, rmap, pmap, def_m, ("_r1u_" + number_to_string(b) + "_"), 0, vt, taken, None, None)
+            else xa_air_r1_lh_rw_tas_g(xa_air_term_args(tm0), hnm, rmap, pmap, def_m, ("_r1u_" + number_to_string(b) + "_"), 0, is_br, vt, taken, blkidx, tb, nid, None, None, eb_acc)
         )
         tm1 = (
             None
@@ -3225,9 +3210,9 @@ def xa_air_r1_lh_apply_g(blocks: list[Any], b: int, nb: int, hid: int, hnm, rmap
             else xa_air_mk_term(xa_air_term_op(tm0), nth(0, tr), xa_air_term_src(tm0), xa_air_term_attrs(tm0))
         )
         ex = reverse(nth(1, tr))
-        i1 = xa_air_list_to_vec(xa_air_r1_lh_splice_ex(il0, ex, tm1))
+        i1 = xa_air_list_to_vec((il0 if (ex is None) else xa_append_fast(il0, ex)))
         nblk = xa_air_mk_blk(b, xa_air_blk_name(blk), ps1, i1, tm1, xa_air_blk_attrs(blk))
-        return xa_air_r1_lh_apply_g(blocks, al_wrap((b + 1)), nb, hid, hnm, rmap, pmap, def_m, vt, nth(2, tr), cons(nblk, acc))
+        return xa_air_r1_lh_apply_g(blocks, al_wrap((b + 1)), nb, hid, hnm, rmap, pmap, def_m, vt, nth(2, tr), blkidx, nth(3, tr), nth(4, tr), cons(nblk, acc), nth(5, tr))
 
 # Collect candidate `val (fix)` param slots of `H` that only use `l.val.bits` or pass into other `fix` slots of `H`.
 # local
@@ -3346,7 +3331,7 @@ def xa_air_r1_lh_loop(fn, rounds: int):
         else:
             nfn = xa_air_opt_rebuild_fn(
                 fn,
-                xa_air_r1_lh_apply_g(blocks, 0, nb, nth(0, hit), nth(1, hit), nth(2, hit), nth(3, hit), def_m, vt, {}, None)
+                xa_air_r1_lh_apply_g(blocks, 0, nb, nth(0, hit), nth(1, hit), nth(2, hit), nth(3, hit), def_m, vt, {}, blkidx, {}, nb, None, None)
             )
             return xa_air_r1_lh_loop(nfn, al_wrap((rounds - 1)))
 

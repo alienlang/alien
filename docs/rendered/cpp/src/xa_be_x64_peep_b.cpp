@@ -6686,7 +6686,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+/// Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 // local
 [[nodiscard]] AlVal xa_be_x64_lf_norm_leas(auto xs, auto cnt, auto acc) {
   if (al_is_null(xs)) {
@@ -6694,20 +6694,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto ins = al_head(xs);
     const auto r1 = al_tail(xs);
-    const auto hoist_p = al_and(
-      (al_head(ins) == int64_t{14}),
+    const auto hoist_p = al_or(
+      al_and(
+        (al_head(ins) == int64_t{14}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_nth(int64_t{2}, ins) == cnt),
+            [&]() -> AlVal {
+              return [&]() -> AlVal {
+                const auto d = al_nth(int64_t{1}, ins);
+                const auto k = al_nth(int64_t{3}, ins);
+                return (((d == cnt) && (k == int64_t{256})) ||
+                  ((!(d == cnt)) && ((k == int64_t{64}) || (k == int64_t{128}) || (k == int64_t{192}))));
+              }();
+            }
+          );
+        }
+      ),
       [&]() -> AlVal {
-        return al_and(
-          (al_nth(int64_t{2}, ins) == cnt),
-          [&]() -> AlVal {
-            return [&]() -> AlVal {
-              const auto d = al_nth(int64_t{1}, ins);
-              const auto k = al_nth(int64_t{3}, ins);
-              return (((d == cnt) && (k == int64_t{256})) ||
-                ((!(d == cnt)) && ((k == int64_t{64}) || (k == int64_t{128}) || (k == int64_t{192}))));
-            }();
-          }
-        );
+        return ((al_head(ins) == int64_t{11}) &&
+          (al_nth(int64_t{1}, ins) == cnt) &&
+          ((al_nth(int64_t{2}, ins) == int64_t{256}) || (al_nth(int64_t{2}, ins) == int64_t{32})));
       }
     );
     if (al_truthy(hoist_p)) {

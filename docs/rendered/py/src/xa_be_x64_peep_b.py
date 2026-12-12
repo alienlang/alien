@@ -4112,7 +4112,7 @@ def xa_be_x64_lf_sink1(ins, xs, cnt, moved, acc):
         else:
             return cons(moved, xa_rev_prepend(cons(ins, acc), xs))
 
-# Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` with its adjacent `sar`/`187`/latch ops (100% flag-free & terminating).
+# Re-pair scheduler-hoisted `lea d, [cnt + 64/128/192/256]` or `add cnt, 256/32` with its adjacent `sar`/`187`/latch ops.
 # local
 def xa_be_x64_lf_norm_leas(xs, cnt, acc):
     if (xs is None):
@@ -4120,23 +4120,32 @@ def xa_be_x64_lf_norm_leas(xs, cnt, acc):
     else:
         ins = head(xs)
         r1 = tail(xs)
-        hoist_p = (
+        hoist_p = al_or(
             (
                 (
-                    lambda d, k:
-                        (
-                            (al_bool(al_num_eq(d, cnt)) and al_bool(al_num_eq(k, 256))) or
+                    (
+                        lambda d, k:
                             (
-                                al_bool((not al_num_eq(d, cnt))) and
-                                (al_bool(al_num_eq(k, 64)) or (al_bool(al_num_eq(k, 128)) or al_bool(al_num_eq(k, 192))))
+                                (al_bool(al_num_eq(d, cnt)) and al_bool(al_num_eq(k, 256))) or
+                                (
+                                    al_bool((not al_num_eq(d, cnt))) and
+                                    (al_bool(al_num_eq(k, 64)) or (al_bool(al_num_eq(k, 128)) or al_bool(al_num_eq(k, 192))))
+                                )
                             )
-                        )
-                )(nth(1, ins), nth(3, ins))
-                if al_num_eq(nth(2, ins), cnt)
+                    )(nth(1, ins), nth(3, ins))
+                    if al_num_eq(nth(2, ins), cnt)
+                    else None
+                )
+                if al_num_eq(head(ins), 14)
                 else None
+            ),
+            lambda: (
+                al_bool(al_num_eq(head(ins), 11)) and
+                (
+                    al_bool(al_num_eq(nth(1, ins), cnt)) and
+                    (al_bool(al_num_eq(nth(2, ins), 256)) or al_bool(al_num_eq(nth(2, ins), 32)))
+                )
             )
-            if al_num_eq(head(ins), 14)
-            else None
         )
         if al_truthy(hoist_p):
             sr = xa_be_x64_lf_sink1(ins, r1, cnt, None, None)
