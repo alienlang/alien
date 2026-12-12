@@ -1823,10 +1823,12 @@
     (if (fx>= i n) acc
       (let ((v (f64-vec-ref fpts i)))
         (censored-sum fpts t-max sc (fx+ i 1) n (f64+ acc (f64* sc (if (f64ge? v 0.0) v t-max)))))))
-  ;; Censored mean E[min(tau, T)]; a horizon T beyond [1e-100, 1e100] is summed in exact power-of-two units
-  ;; (sc = 1 otherwise, bit-identical), so n paths near DBL_MAX cannot overflow the sum.
+  ;; Censored mean E[min(tau, T)]; a horizon T beyond [1e-100, 1e100] (or overflowing T when all paths hit) is summed
+  ;; in exact power-of-two units (sc = 1 otherwise, bit-identical), so n paths near DBL_MAX cannot overflow the sum.
   (def- censored-mean ((fpts f64-vec) (t-max f64) (n i64)) -> f64
-    (let ((sc (num/unit-scale t-max))) (f64/ (f64/ (censored-sum fpts t-max sc 0 n 0.0) (f64 n)) sc)))
+    (let* ((ref (if (stoch-finite? t-max) t-max (fpt-max fpts 0 n 0.0)))
+           (sc (num/unit-scale ref)))
+      (f64/ (f64/ (censored-sum fpts t-max sc 0 n 0.0) (f64 n)) sc)))
   ;; Single-pass scan for normal-scale horizons (sc == 1.0): collects hitting times into out[0..hits),
   ;; writes sum-hits into out[hits] and sum-censored into out[hits+1].
   (def- scan-fpts-1pass ((fpts f64-vec) (t-max f64) (i i64) (n i64) (k i64) (sh f64) (scens f64) (out !f64-vec)) -> !f64-vec
@@ -1842,7 +1844,7 @@
   ;; Reduces gathered OU first-passage times and hit count into a validated FptStats struct.
   (def- finalize-ou-fpt ((fpts f64-vec) (hits i64) (t-max f64) (n i64)) -> (r/Result FptStats str)
     (let* ((hprob (f64/ (f64 hits) (f64 n))) (sc (num/unit-scale t-max)))
-      (if (f64= sc 1.0)
+      (if (and (stoch-finite? t-max) (f64= sc 1.0))
         (let* (((hbuf !f64-vec) (scan-fpts-1pass fpts t-max 0 n 0 0.0 0.0 (f64-vec-make (fx+ hits 2) 0.0)))
                (mfpt (if (fx> hits 0) (f64/ (f64-vec-ref hbuf hits) (f64 hits)) 0.0))
                (vfpt (if (fx> hits 1) (f64/ (hits-sq-dev hbuf mfpt 0 hits 0.0) (f64 (fx- hits 1))) 0.0))
