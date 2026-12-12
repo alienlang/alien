@@ -187,7 +187,9 @@ typedef struct {
 
 static void *stress_daemon(void *arg) {
     DaemonArg *da = (DaemonArg *)arg;
+    g_wire_st = da->st;
     (void)rt_shm_serve_loop(da->st, da->fd, &g_stress_stop, stress_line_fn);
+    g_wire_st = NULL;
     /* Process exit (rt_cleanup_all) marks the ring closed; after a stop, linger first so the client is parked in
      * FUTEX_WAIT on a request the server will never serve when the close lands. */
     if (g_stress_stop) {
@@ -298,6 +300,32 @@ int main(int argc, char **argv) {
         return 2;
     }
     g_wire_st = st;
+    /* Regression: rt_shm_handle_bin_download must not underflow resp_cap - RT_SHM_BIN_HDR when resp_cap < 12. */
+    {
+        uint64_t dh = 0;
+        char derr[128] = {0};
+        int dslot = rt_alloc_slot_ex(st, DT_F32, 4, true, &dh, derr, sizeof(derr));
+        CHECK(dslot >= 0, "short-cap bin download slot alloc");
+        if (dslot >= 0) {
+            uint8_t head[12] = {0};
+            head[0] = RT_SHM_BIN_DOWNLOAD;
+            rt_shm_write_u64_le(head + 4, dh);
+            uint32_t n0 = rt_shm_handle_bin_download(st, head, 12u, NULL, 0u);
+            CHECK(n0 == 0u, "bin download with resp_cap=0 returns 0");
+            uint8_t *small4 = (uint8_t *)malloc(4u);
+            uint8_t *small11 = (uint8_t *)malloc(11u);
+            CHECK(small4 != NULL && small11 != NULL, "short-cap resp buffers");
+            if (small4 && small11) {
+                uint32_t n4 = rt_shm_handle_bin_download(st, head, 12u, small4, 4u);
+                CHECK(n4 == 4u && small4[0] == RT_SHM_BIN_ERR, "bin download with resp_cap=4 fails closed");
+                uint32_t n11 = rt_shm_handle_bin_download(st, head, 12u, small11, 11u);
+                CHECK(n11 == 11u && small11[0] == RT_SHM_BIN_ERR, "bin download with resp_cap=11 fails closed");
+            }
+            free(small4);
+            free(small11);
+            rt_free_slot_idx(st, dslot);
+        }
+    }
     bool ok = true;
     for (int r = 0; r < rounds && ok; ++r) ok = stress_round(st, r);
     g_wire_st = NULL;
