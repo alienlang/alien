@@ -5240,10 +5240,105 @@
                         (_ nil))))
     (and opt-div0-ok w-hi-ok w-neg-ok w-lead-max-ok pq-ok ice-trunc-ok ice-rest-ok)))
 
+;; Build n 2-row chunks for Q3/QDG/Q4/Q5/Q9 O(1)-stack Wasm32 --wasm-no-tail-call regressions.
+(def- mk-q3-2row-chunks ((i i64) (n i64) (neg bool) (acc (pvec dw.column/DwChunk))) -> (pvec dw.column/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((ks (i64-vec-make 2 (fx+ (if neg 5 0) (fxmod i 16))))
+           (vs (f64-vec-make 2 (if (and neg (fx= (fxmod i 2) 1)) -0.5 1.5)))
+           (ch (dw.column/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI64 ks nil)) (dw.column/ChunkF64 vs nil)))))
+      (mk-q3-2row-chunks (fx+ i 1) n neg (pvec-push acc ch)))))
+
+;; Build n 2-row i32+f64 chunks for QDG O(1)-stack regression.
+(def- mk-qdg-2row-chunks ((i i64) (n i64) (acc (pvec dw.column/DwChunk))) -> (pvec dw.column/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((ks (i32-vec-make 2 (fxmod i 16))) (vs (f64-vec-make 2 1.5))
+           (ch (dw.column/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI32 ks nil)) (dw.column/ChunkF64 vs nil)))))
+      (mk-qdg-2row-chunks (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Build n 1-chunk stripes for ml_bridge O(1)-stack regression.
+(def- mk-mlb-stripes ((i i64) (n i64) (sc dw.schema/DwSchema) (acc (pvec dw.column/DwStripe))) -> (pvec dw.column/DwStripe)
+  (if (fx>= i n) acc
+    (let* ((ks (i32-vec-make 2 (fxmod i 16))) (vs (f64-vec-make 2 1.5))
+           (ch (dw.column/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI32 ks nil)) (dw.column/ChunkF64 vs nil))))
+           (st (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))
+      (mk-mlb-stripes (fx+ i 1) n sc (pvec-push acc st)))))
+
+;; Build n 2-row Q4 events chunks for dense & hash star-join O(1)-stack regression.
+(def- mk-q4-2row-chunks ((i i64) (n i64) (acc (pvec dw.column/DwChunk))) -> (pvec dw.column/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((ts (i64-vec-make 2 100)) (uid (i64-vec-make 2 (fxmod i 16))) (amt (f64-vec-make 2 1.5))
+           (ch (dw.column/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI64 ts nil))
+                                                              (dw.column/ChunkI64 uid nil)) (dw.column/ChunkF64 amt nil)))))
+      (mk-q4-2row-chunks (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Build n 2-row Q5/Q9 chunks for O(1)-stack Wasm32 --wasm-no-tail-call regression.
+(def- mk-q9-2row-chunks ((i i64) (n i64) (acc (pvec dw.column/DwChunk))) -> (pvec dw.column/DwChunk)
+  (if (fx>= i n) acc
+    (let* ((uv (i64-vec-make 2 100)) (rv (i32-vec-make 2 (fxmod i 4))) (cv (i32-vec-make 2 (fxmod i 4))) (mv (f64-vec-make 2 2.0))
+           (ch (dw.column/make-dwchunk 2 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI64 uv nil))
+                                                                         (dw.column/ChunkI32 rv nil))
+                                                              (dw.column/ChunkI32 cv nil))
+                                                    (dw.column/ChunkF64 mv nil)))))
+      (mk-q9-2row-chunks (fx+ i 1) n (pvec-push acc ch)))))
+
+;; Build a minimal 16-row users chunk with configurable key stride (1=dense LUT, 100000=hash join).
+(def- mk-q4-users-chunk ((i i64) (n i64) (step i64) (uid !i64-vec) (seg !i32-vec) (tier !i32-vec)) -> dw.column/DwChunk
+  (if (fx>= i n)
+    (dw.column/make-dwchunk n (pvec-push (pvec-push (pvec-push (pvec-empty) (dw.column/ChunkI64 uid nil))
+                                                    (dw.column/ChunkI32 seg nil)) (dw.column/ChunkI32 tier nil)))
+    (mk-q4-users-chunk (fx+ i 1) n step (i64-vec-set uid i (fx* i step)) (i32-vec-set seg i (fxmod i 4)) (i32-vec-set tier i 2))))
+
+;; Verify O(1)-stack multi-chunk/stripe DW loops (Q3/Q4/Q5/Q9/QDG/ml_bridge) and Snappy >32x bomb rejection.
+(def- audit-wasm-stack-and-snappy-bomb-ok () -> bool
+  (let* ((mksc (lambda ((nm str) (cols (list dw.schema/DwColDef))) -> dw.schema/DwSchema
+                 (match (dw.schema/dw-make-schema nm (dw.schema/dw-pvec-from-list cols) (pvec-empty))
+                   ((result/Ok sc) sc) (_ (error "bad sc")))))
+         (cfg (dw.schema/dw-default-config))
+         (sbbf (dw.schema/dw-sbbf-make-table))
+         (sc3 (funcall mksc "q3" (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "v" (dw.schema/DwF64) nil))))
+         (t3p (dw.column/dw-table-from-stripes sc3 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc3 (mk-q3-2row-chunks 0 2500 nil (pvec-empty)) 0))))
+         (t3g (dw.column/dw-table-from-stripes sc3 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc3 (mk-q3-2row-chunks 0 2500 t (pvec-empty)) 0))))
+         (q3-ok (and (fx= (len (dw.exec_agg/dw-exec-radix-group-topn sbbf cfg t3p 0 1 5)) 5)
+                     (fx= (len (dw.exec_agg/dw-exec-radix-group-topn sbbf cfg t3g 0 1 5)) 5)))
+         (sc-qdg (funcall mksc "qdg" (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI32) nil) (dw.schema/make-dwcoldef "v" (dw.schema/DwF64) nil))))
+         (t-qdg (dw.column/dw-table-from-stripes sc-qdg (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-qdg (mk-qdg-2row-chunks 0 2500 (pvec-empty)) 0))))
+         (qdg-ok (result/ok-p (dw.query_dsl/dw-qdg-run sc-qdg t-qdg 0 1 16)))
+         (t-mlb (dw.column/dw-table-from-stripes sc-qdg (mk-mlb-stripes 0 2500 sc-qdg (pvec-empty))))
+         (mlb-ok (fx= (dw.ml_bridge/dwmltensor-rows (dw.ml_bridge/dw-table-export-f32-matrix t-mlb (pvec-push (pvec-empty) 1))) 5000))
+         (esc (funcall mksc "ev" (list (dw.schema/make-dwcoldef "ts" (dw.schema/DwTsUs) nil) (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil))))
+         (usc (funcall mksc "u" (list (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "seg" (dw.schema/DwI32) nil) (dw.schema/make-dwcoldef "tier" (dw.schema/DwI32) nil))))
+         (etbl (dw.column/dw-table-from-stripes esc (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) esc (mk-q4-2row-chunks 0 2500 (pvec-empty)) 0))))
+         (utd (dw.column/dw-table-from-stripes usc (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) usc (pvec-push (pvec-empty) (mk-q4-users-chunk 0 16 1 (i64-vec-make 16 0) (i32-vec-make 16 0) (i32-vec-make 16 0))) 0))))
+         (uth (dw.column/dw-table-from-stripes usc (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) usc (pvec-push (pvec-empty) (mk-q4-users-chunk 0 16 100000 (i64-vec-make 16 0) (i32-vec-make 16 0) (i32-vec-make 16 0))) 0))))
+         (q4-ok (and (fx= (i64-vec-ref (car (dw.exec_join/dw-exec-q4-star-join sbbf cfg etbl utd 0 1 2 0 1 2 1 0 4)) 0) 1250)
+                     (fx= (i64-vec-ref (car (dw.exec_join/dw-exec-q4-star-join sbbf cfg etbl uth 0 1 2 0 1 2 1 0 4)) 0) 314)))
+         (sc9 (funcall mksc "q9" (list (dw.schema/make-dwcoldef "u" (dw.schema/DwI64) nil) (dw.schema/make-dwcoldef "r" (dw.schema/DwI32) nil) (dw.schema/make-dwcoldef "c" (dw.schema/DwI32) nil) (dw.schema/make-dwcoldef "m" (dw.schema/DwF64) nil))))
+         (t9 (dw.column/dw-table-from-stripes sc9 (pvec-push (pvec-empty) (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc9 (mk-q9-2row-chunks 0 2500 (pvec-empty)) 0))))
+         (q9-ok (result/ok-p (dw.exec_agg/dw-exec-q9-multi-nullable-group t9 0 1 2 3 50 4 16)))
+         ;; Snappy >32x impossible-expansion bomb page: declares raw=16 MiB (4,194,304 i32s) in a 5-byte compressed payload.
+         (bomb-hdr (match (thrift_compact/encode
+                            (thrift_compact/Fields
+                              (put (put (put (put (map) 1 (thrift_compact/Number 5 0))
+                                             2 (thrift_compact/Number 5 16777216))
+                                        3 (thrift_compact/Number 5 5))
+                                   5 (thrift_compact/Fields
+                                       (put (put (put (put (map) 1 (thrift_compact/Number 5 4194304))
+                                                      2 (thrift_compact/Number 5 0))
+                                                 3 (thrift_compact/Number 5 3))
+                                            4 (thrift_compact/Number 5 3))))))
+                     ((result/Ok h) h) (_ "")))
+         (bomb-pay (cat (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 8) (bytes-byte 0)))
+         (bomb-raw (cat bomb-hdr bomb-pay))
+         (bomb-lf (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (bomb-ch (pqm/make-chunk bomb-lf 1 4194304 4 (fx+ 4 (len bomb-raw)) 4 -1 16777216 (pqm/no-stats) (list 0) -1))
+         (bomb-ok (null (dw.parquet_footer_fast/dw-pq-fast-inflate-plain-page (dw.schema/DwI32) bomb-raw bomb-ch 4194304))))
+    (and q3-ok qdg-ok mlb-ok q4-ok q9-ok bomb-ok)))
+
 ;; Suite 34: Scan/zone-map/join/Arrow/optimizer/window adversarial hardening regressions.
 (def- test-audit-exec-codec-hardening () -> i64 !io
   (check "audit-exec-codec-hardening"
-         (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok) (audit-opt-win-stack-ok))))
+         (and (audit-scan-zone-ok) (audit-join-arrow-ok) (audit-like-agg-dec-ok)
+              (audit-opt-win-stack-ok) (audit-wasm-stack-and-snappy-bomb-ok))))
 
 ;; Execute all 34 DW test suites using a single per-run temporary root directory.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
