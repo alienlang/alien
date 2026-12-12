@@ -3899,19 +3899,18 @@ end of
                                                         OpF = al_nth(2, Args),
                                                         Dg = xa_be_a64_op_gpr_id(D0Xloc),
                                                         Dx = xa_be_a64_op_fpr_id(D0Xloc),
-                                                        Kt = case (Dg >= 0) of
+                                                        GprOk = (not al_truthy(xa_be_a64_rep_fp_simd_p(xa_air_ra_norm_rep(D0Ty)))),
+                                                        Kt = case al_truthy(GprOk) of
                                                             true -> xa_be_a64_sel_arm_kind(OpT, LocMap, Vmap, Fr);
                                                             false -> nil
                                                         end,
-                                                        Kf = case (Dg >= 0) of
+                                                        Kf = case al_truthy(GprOk) of
                                                             true -> xa_be_a64_sel_arm_kind(OpF, LocMap, Vmap, Fr);
                                                             false -> nil
                                                         end,
                                                         case (OpT =:= OpF) of
                                                             true -> xa_be_a64_move_op_to_xloc(D0Xloc, OpT, LocMap, Vmap, Fr, nil, DataMap, St);
-                                                            false -> case ((Dg >= 0) andalso
-                                                                (not al_truthy(xa_air_v_float_type_p(D0Ty))) andalso
-                                                                (not ((al_car(Kt) =:= mem) andalso (al_car(Kf) =:= mem)))) of
+                                                            false -> case (al_truthy(GprOk) andalso (not ((al_car(Kt) =:= mem) andalso (al_car(Kf) =:= mem)))) of
                                                                 true -> Cg = case (xa_air_v_op_tag(OpC) =:= var) of
                                                                     true -> xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpC), LocMap, Vmap, Fr));
                                                                     false -> -1
@@ -3923,7 +3922,15 @@ end of
                                                                         _Th2_1 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
                                                                         xa_be_a64_emit(['cmp-i', 16, 0], _Th2_1)
                                                                 end,
-                                                                xa_be_a64_emit_select_csel(Dg, "ne", Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, St1);
+                                                                RD_1 = case (Dg >= 0) of
+                                                                    true -> Dg;
+                                                                    false -> 16
+                                                                end,
+                                                                St2 = xa_be_a64_emit_select_csel(RD_1, "ne", Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, St1),
+                                                                case (Dg >= 0) of
+                                                                    true -> St2;
+                                                                    false -> xa_be_a64_store_gpr(D0Xloc, 16, St2)
+                                                                end;
                                                                 false -> case ((Dx >= 0) andalso (al_str(D0Ty) =:= "f64")) of
                                                                     true -> Cg_1 = case (xa_air_v_op_tag(OpC) =:= var) of
                                                                         true -> xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpC), LocMap, Vmap, Fr));
@@ -3955,13 +3962,13 @@ end of
                                                         false -> case (Opstr =:= "l.sym.addr") of
                                                             true -> Lbl = al_str(xa_air_v_op_arg1(al_nth(0, Args))),
                                                             Dg_1 = xa_be_a64_op_gpr_id(D0Xloc),
-                                                            RD_1 = case (Dg_1 >= 0) of
+                                                            RD_2 = case (Dg_1 >= 0) of
                                                                 true -> Dg_1;
                                                                 false -> 16
                                                             end,
                                                             _Th1_4 = St,
-                                                            _Th2_4 = xa_be_a64_emit(['adr-lbl', RD_1, Lbl], _Th1_4),
-                                                            xa_be_a64_store_gpr(D0Xloc, RD_1, _Th2_4);
+                                                            _Th2_4 = xa_be_a64_emit(['adr-lbl', RD_2, Lbl], _Th1_4),
+                                                            xa_be_a64_store_gpr(D0Xloc, RD_2, _Th2_4);
                                                             false -> case (Opstr =:= "l.sys") of
                                                                 true -> CmodC = case (al_len(Ctx) > 13) of
                                                                     true -> al_at(Ctx, 13);
