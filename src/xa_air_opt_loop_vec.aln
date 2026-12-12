@@ -2717,11 +2717,14 @@
     nil
     (let* ((h (car hdrs))
            (hn (xa-air-blk-name (vec-ref (vec-ref fx 0) h)))
+           (bi (vec-ref fx 1))
            (key (cat "vec:" hn))
-           (lp (if (has done key) nil (xa-air-opt-loop-rec h fx)))
+           (skip (or (has done key) (has bi (cat hn "_lf0")) (has bi (cat hn "_lvd0"))
+                     (has bi (cat hn "_lve0")) (has bi (cat hn "_vec0"))))
+           (lp (if skip nil (xa-air-opt-loop-rec h fx)))
            (iv (if (null lp) nil (xa-air-opt-loop-iv lp fx))))
       (cond
-        ((has done key) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx done))
+        (skip (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
         ((and (null iv) (not (null lp))) (xa-air-opt-lv-try-hdrs (cdr hdrs) fn fx (put done key t)))
         ((and (not (null lp)) (eq (vec-ref lp 4) 'entry)) (list (xa-air-opt-loop-canon-entry fn fx) done nil))
         (t

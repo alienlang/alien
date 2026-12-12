@@ -192,6 +192,19 @@
       (let ((p1 (string-find airl "\n  (func " (fx+ p0 1))))
         (if (fx< p1 0) (sub airl p0 (len airl)) (sub airl p0 p1))))))
 
+;; True when `(h.const (data ` occurs in `fn-txt` strictly inside a preheader/dispatch block (never in a loop block).
+(def- lut-hoisted-to-preheader-p ((fn-txt str)) -> bool
+  (let ((cpos (string-find fn-txt "(h.const (data " 0)))
+    (if (fx< cpos 0)
+      nil
+      (let* ((pfx (sub fn-txt 0 cpos))
+             (bpos (s/last-index-of pfx "(block "))
+             (nl (if (fx< bpos 0) -1 (string-find fn-txt "\n" bpos)))
+             (hdr (if (or (fx< bpos 0) (fx< nl 0)) "" (sub fn-txt bpos nl))))
+        (and (fx< (string-find fn-txt "(h.const (data " (fx+ cpos 15)) 0)
+             (or (s/contains hdr "entry ") (s/contains hdr "lb_")
+                 (s/contains hdr "licm_pre") (s/contains hdr "_lvd")))))))
+
 ;; Checks x86-64 parity (-O1, -O2 --verify-ir, -O2 GC64K), AIR-L opt firing, and standalone ir-verify.
 (def- check-x64 ((alien str) (comp str) (irv str) (dir str) (full-p str) (pure-p str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let* ((b1 (join-path dir "o1"))
@@ -214,17 +227,7 @@
          (fn-shl (extract-air-fn airl "shl-scale4-loop"))
          (fn-mlt (extract-air-fn airl "multi-lut-loop"))
          (fn-ptw (extract-air-fn airl "ptw-mut-walk__pwf"))
-         (pre-lut (let ((p (string-find fn-lut "(block body_0" 0))) (if (fx> p 0) (sub fn-lut 0 p) "")))
-         (lvd-lut (let ((p (string-find fn-lut "(block body_0_lvd0" 0)))
-                    (if (fx> p 0)
-                      (let ((q (string-find fn-lut "(block body_0_lf0" p)))
-                        (if (fx> q p) (sub fn-lut p q) (sub fn-lut p (len fn-lut))))
-                      "")))
-         (lf-lut (let ((p (string-find fn-lut "(block body_0_lf0" 0))) (if (fx> p 0) (sub fn-lut p (len fn-lut)) "")))
-         (f2 (fx+ (fx+ (ck (and (or (s/contains pre-lut "(h.const (data ")
-                                    (s/contains lvd-lut "(h.const (data "))
-                                (not (s/contains lf-lut "(h.const (data ")))
-                           "AIR-L: LICM hoisted static string LUT to preheader" (cat pre-lut lvd-lut))
+         (f2 (fx+ (fx+ (ck (lut-hoisted-to-preheader-p fn-lut) "AIR-L: LICM hoisted static string LUT to preheader" fn-lut)
                        (ck (and (s/contains fn-shl "_sf_") (s/contains fn-shl "(i 4) (i 14)"))
                            "AIR-L: shift-factor + l.loadx native scale=4 fired" fn-shl))
                   (fx+ (ck (s/contains fn-mlt "_lut") "AIR-L: multi-LUT combined preheader loop-BCE fired" fn-mlt)
