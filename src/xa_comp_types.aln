@@ -1157,6 +1157,7 @@
       (102
        (cond
          ((and (equal argc 1) (equal hn "ffi-ext-bytes-wrap")) 1)
+         ((and (equal argc 3) (xa-str-in hn "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr")) "int")
          ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
