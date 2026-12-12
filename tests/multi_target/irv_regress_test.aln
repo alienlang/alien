@@ -832,7 +832,15 @@
                "       (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))\n"
                "    ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))\n"
                "    (t ring)))\n"
-               "(def main () -> i64 (u8-vec-ref (copy-u32 (u8-vec-make 32 7) 0 8 11) 18))\n"))))
+               "(def main () -> i64 (u8-vec-ref (copy-u32 (u8-vec-make 32 7) 0 8 11) 18))\n"))
+    (cons "shrink-wrapped early-ret stub before cold rt_div_zero stub (a64 A-CSP cold-range isolation)"
+          (cat "(def- prealloc-divz ((fd i64) (end i64) (aend i64) (chunk i64)) -> i64 (!fs)\n"
+               "  (if (or (fx<= chunk 0) (fx< aend 0) (fx<= (fx+ end 4096) aend))\n"
+               "    aend\n"
+               "    (let ((new-end (fx* (fx+ (fx/ (fx+ end 4096) chunk) 1) chunk)))\n"
+               "      (if (fx< (fd-fallocate-keep-size fd end (fx- new-end end)) 0) -1 new-end))))\n"
+               "(def main () -> i64 (!fs)\n"
+               "  (fx+ (prealloc-divz 0 0 -1 65536) (prealloc-divz 0 0 -1 16384)))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
