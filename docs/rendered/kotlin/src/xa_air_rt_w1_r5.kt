@@ -5845,7 +5845,7 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf("and", listOf("==", "sl_mode", 0L), listOf("!=", "use_hw", 0L)),
+                        listOf("!=", "use_hw", 0L),
                         listOf(
                             "impl",
                             listOf("wasm32", listOf("progn")),
@@ -5854,8 +5854,14 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                             listOf(
                                 "portable",
                                 listOf(
-                                    "let",
+                                    "let*",
                                     listOf(
+                                        listOf("ft", "i64", listOf("if", listOf("==", "rb", 2L), 1L, 0L)),
+                                        listOf(
+                                            "base_p",
+                                            "i64",
+                                            listOf("if", listOf("!=", "sl_mode", 0L), listOf("+", "dp_b", listOf("*", "sz", "st")), "dp_b")
+                                        ),
                                         listOf(
                                             "cmd",
                                             "i64",
@@ -5865,12 +5871,16 @@ private fun xaAirRtW1r5Vp8LpfPlaneRoutine(): Any? {
                                                 listOf(
                                                     "or",
                                                     listOf("shl", listOf("if", listOf("!=", "is_y", 0L), 1L, 0L), 20L),
-                                                    listOf("or", listOf("shl", "mbw", 21L), listOf("shl", "mbh", 32L))
+                                                    listOf(
+                                                        "or",
+                                                        listOf("shl", "mbw", 21L),
+                                                        listOf("or", listOf("shl", "rows", 32L), listOf("shl", "ft", 43L))
+                                                    )
                                                 )
                                             )
                                         )
                                     ),
-                                    listOf("call-void", "rt_r5_vp8_lpf_hw", "cmd", "dp_b", "st", "mp_b"),
+                                    listOf("call-void", "rt_r5_vp8_lpf_hw", "cmd", "base_p", "st", "mp_b"),
                                     listOf("ret", "out")
                                 )
                             )
