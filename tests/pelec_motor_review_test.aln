@@ -95,6 +95,23 @@
 (def- lane3 ((src f64-vec) (off i64) (i i64) (n i64) (out f64-vec)) -> f64-vec
   (if (fx= i n) out (lane3 src off (fx+ i 1) n (f64-vec-set out i (f64-vec-ref src (fx+ (fx* i 3) off))))))
 
+;; Accumulates max squared parity error across all n samples comparing batch vs scalar PWM/Clarke/Park APIs.
+(def- batch-err-loop ((abc f64-vec) (th f64-vec) (al f64-vec) (be f64-vec) (dq0 f64-vec)
+                      (abc2 f64-vec) (abc3 f64-vec) (dut f64-vec) (i i64) (n i64) (e f64)) -> f64
+  (if (fx= i n) e
+    (let* ((j (fx* i 3)) (k (fx* i 4))
+           (s-ab (ok (p/pelec-clarke
+                       (ok (p/pelec-frame (f64-vec-ref abc j) (f64-vec-ref abc (fx+ j 1)) (f64-vec-ref abc (fx+ j 2))))
+                       'amplitude)))
+           (s-dq (ok (p/pelec-park s-ab (f64-vec-ref th i))))
+           (s-sv (ok (p/pelec-svpwm (f64-vec-ref al i) (f64-vec-ref be i) 400.0)))
+           (d0 (f64- (f64-vec-ref dq0 j) (p/pelecframe-x s-dq)))
+           (d1 (f64- (f64-vec-ref abc2 j) (f64-vec-ref abc3 j)))
+           (d2 (f64- (f64-vec-ref dut k) (p/pelecduties-a s-sv)))
+           (d3 (f64- (f64-vec-ref dut (fx+ k 3)) (f64 (p/pelecduties-sector s-sv))))
+           (m0 (f64+ (f64* d0 d0) (f64+ (f64* d1 d1) (f64+ (f64* d2 d2) (f64* d3 d3))))))
+      (batch-err-loop abc th al be dq0 abc2 abc3 dut (fx+ i 1) n (if (f64> m0 e) m0 e)))))
+
 ;; Verifies every new batch Clarke-Park-SVPWM API against scalar oracles and error guards.
 (def pwm-batch-parity () -> bool
   (let* ((n 137) (lim (p/pelec-default-limits)) (th (fill-angles 0 n (f64-vec-make n 0.0)))
@@ -107,20 +124,7 @@
          (abc3 (ok (p/pelec-dq0-to-abc-batch dq0 rot 'amplitude lim)))
          (al (lane3 ab0 0 0 n (f64-vec-make n 0.0))) (be (lane3 ab0 1 0 n (f64-vec-make n 0.0)))
          (dut (ok (p/pelec-svpwm-batch al be 400.0 lim)))
-         (max-err
-          (let ((go (lambda (self i e)
-                      (if (fx= i n) e
-                        (let* ((j (fx* i 3)) (k (fx* i 4))
-                               (s-ab (ok (p/pelec-clarke (ok (p/pelec-frame (f64-vec-ref abc j) (f64-vec-ref abc (fx+ j 1)) (f64-vec-ref abc (fx+ j 2)))) 'amplitude)))
-                               (s-dq (ok (p/pelec-park s-ab (f64-vec-ref th i))))
-                               (s-sv (ok (p/pelec-svpwm (f64-vec-ref al i) (f64-vec-ref be i) 400.0)))
-                               (d0 (f64- (f64-vec-ref dq0 j) (p/pelecframe-x s-dq)))
-                               (d1 (f64- (f64-vec-ref abc2 j) (f64-vec-ref abc3 j)))
-                               (d2 (f64- (f64-vec-ref dut k) (p/pelecduties-a s-sv)))
-                               (d3 (f64- (f64-vec-ref dut (fx+ k 3)) (f64 (p/pelecduties-sector s-sv))))
-                               (m0 (f64+ (f64* d0 d0) (f64+ (f64* d1 d1) (f64+ (f64* d2 d2) (f64* d3 d3))))))
-                          (self self (fx+ i 1) (if (f64> m0 e) m0 e)))))))
-            (go go 0 0.0))))
+         (max-err (batch-err-loop abc th al be dq0 abc2 abc3 dut 0 n 0.0)))
     (and (f64< max-err 1.0e-22)
          (fx= (len (ok (p/pelec-rotor-sweep 0.0 0.1 0 lim))) 0)
          (reject (p/pelec-rotor-sweep 0.0 0.1 -1 lim) "negative-length sweep accepted")
