@@ -8,9 +8,8 @@
     (xa-gtyp-chk-apply-unk-callee hn arg_vals args_orig env state dyn)))
 
 ;; Type-checks `(map-fold fn init m)`: unifies `m`'s key/value types into `fn`'s `(acc k v)` parameters,
-;; enforces callback effect bounds, checks the second fold step with `fn`'s return type, and joins `init` with it (an
-;; unknown side keeps the other side's negative effect obligation, `xa-gtyp-fold-unk-join`; disagreeing sides make the
-;; two-sided union `("u" init ret)`, which predicate narrowing filters member by member).
+;; enforces callback effect bounds and `--strict-types` pid/record soundness, checks the second fold step with
+;; `fn`'s return type, and joins `init` with it via `xa-gtyp-strict-fold-acc-join`.
 (def- xa-gtyp-apply-map-fold (hn args_orig arg_vals env state dyn)
   (let* ((gid (cdr dyn))
          (uk (list "uv" gid))
@@ -21,9 +20,37 @@
          (dyn0 (cons (car dyn) (+ gid 4)))
          (tm (xa-gtyp-vn-unindex (xa-gtyp-deref (nth 2 arg_vals) (car dyn0))))
          (is-gmap (and (pairp tm) (or (equal (car tm) "g") (equal (car tm) "m")) (equal (nth 1 tm) "map")))
-         (is-unk-m (or (null tm) (equal tm "map") (and (pairp tm) (equal (car tm) "uv")) (xa-gtrec-term-p tm)))
+         (is-rec (xa-gtrec-term-p tm))
+         (is-unk-m (or (null tm) (equal tm "map") (and (pairp tm) (equal (car tm) "uv"))))
          (dyn1
            (cond
+             (is-rec
+              (let* ((fv (xa-gtrec-flat tm (car dyn0)))
+                     (rr (xa-gtyp-rec-val-type tm dyn0 (vec-ref state 10)))
+                     (rv (car rr))
+                     (rdyn (cdr rr)))
+                (cond
+                  ((and (or (eq rv 'open) (eq rv 'het))
+                        (xa-gtrec-neg-claim-p (xa-gtrec-f-fields fv) (car rdyn)))
+                   (error
+                     (cat "Type error in "
+                       (cat (vec-ref state 0)
+                         ": map-fold cannot widen a record whose fields make a negative effect claim to any"))))
+                  ((eq rv 'open)
+                   (if (vec-ref state 10)
+                     (error
+                       (cat "Type error in "
+                         (cat (vec-ref state 0)
+                           ": map-fold on an open record leaves extra keys untyped under --strict-types")))
+                     (cons (xa-gtyp-absorb-unk-deep uv (xa-avl-put (xa-gtyp-uv-key gid) "sym" (car rdyn))) (cdr rdyn))))
+                  ((eq rv 'empty)
+                   (cons (xa-avl-put (xa-gtyp-uv-key gid) "sym" (car rdyn)) (cdr rdyn)))
+                  ((eq rv 'het)
+                   (cons (xa-gtyp-absorb-unk-deep uv (xa-avl-put (xa-gtyp-uv-key gid) "sym" (car rdyn))) (cdr rdyn)))
+                  (t
+                   (cons (xa-avl-put (xa-gtyp-uv-key (+ gid 1)) rv
+                           (xa-avl-put (xa-gtyp-uv-key gid) "sym" (car rdyn)))
+                     (cdr rdyn))))))
              (is-unk-m
               (cons (xa-gtyp-absorb-unk-deep uv (xa-gtyp-absorb-unk-deep uk (car dyn0))) (cdr dyn0)))
              ((or is-gmap (equal tm "__err__")) dyn0)
@@ -36,6 +63,7 @@
          (mexp (if is-gmap (list "g" "map" (list uk uv)) nil))
          (exps (list fexp uacc mexp))
          (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals exps state dyn1))
+         (_pe (xa-gtyp-strict-pid-chk-erasure hn arg_vals exps state dyn2))
          (_sl (xa-gtyp-chk-strict-lam-args args_orig exps state dyn2))
          (dyn3 (xa-gtyp-refine-lambda-args hn args_orig arg_vals exps env state dyn2))
          (ft (xa-gtyp-deref (nth 0 arg_vals) (car dyn3)))
@@ -57,23 +85,7 @@
                  (xa-gtyp-refine-lambda-args hn (list f0) (list (nth 0 arg_vals)) (list fexp2) env state dyn4a)
                  (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list fexp2) state dyn4a)))
              dyn3)))
-    (cond
-      ((equal tinit "__err__") (cons tret dyn4))
-      ((equal tret "__err__") (cons tinit dyn4))
-      ((or (null tinit) (xa-gtyp-ea-p tinit) (xa-gtyp-ja-p tinit))
-       (cons (xa-gtyp-fold-unk-join tinit tret (car dyn4)) dyn4))
-      ((or (null tret) (xa-gtyp-ea-p tret) (xa-gtyp-ja-p tret))
-       (cons (xa-gtyp-fold-unk-join tret tinit (car dyn4)) dyn4))
-      ((xa-gtyp-ja-wash-p tinit tret (car dyn4))
-       (xa-gtyp-join2-strict tinit tret dyn4 (vec-ref state 10)))
-      (t
-       (let ((ur (xa-gtyp-unify-one tinit tret dyn4)))
-         (if (car ur)
-           (let ((dyn5 (cdr ur))) (cons (xa-gtyp-bot-keep tinit tret (car dyn5)) dyn5))
-           (let ((ur2 (xa-gtyp-unify-one tret tinit dyn4)))
-             (if (car ur2)
-               (let ((dyn5 (cdr ur2))) (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
-               (cons (list "u" tinit tret) dyn4)))))))))
+    (xa-gtyp-strict-fold-acc-join tinit tret dyn4 (vec-ref state 10))))
 
 ;; Type inference and checking for higher-order builtins (`funcall`, `apply`, `spawn`, `xa-try`, `pmap-vec`, `pmap`,
 ;; `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and `spawn` route through `xa-gtyp-eval-apply-like` in
@@ -175,26 +187,8 @@
                 dyn3)))
        ;; An empty collection makes `pfold` return the initial value unchanged and every fold step returns the
        ;; combiner's result, so an unknown side never lets the other side's definite effect claim stand, nor drops
-       ;; the negative effect obligation it owes (`xa-gtyp-fold-unk-join`).
-       (cond
-         ((equal tinit "__err__") (cons tret dyn4))
-         ((equal tret "__err__") (cons tinit dyn4))
-         ((or (null tinit) (xa-gtyp-ea-p tinit) (xa-gtyp-ja-p tinit))
-          (cons (xa-gtyp-fold-unk-join tinit tret (car dyn4)) dyn4))
-         ((or (null tret) (xa-gtyp-ea-p tret) (xa-gtyp-ja-p tret))
-          (cons (xa-gtyp-fold-unk-join tret tinit (car dyn4)) dyn4))
-         ((xa-gtyp-ja-wash-p tinit tret (car dyn4))
-          (xa-gtyp-join2-strict tinit tret dyn4 (vec-ref state 10)))
-         (t
-          (let ((ur (xa-gtyp-unify-one tinit tret dyn4)))
-            (if (car ur)
-              (let ((dyn5 (cdr ur)))
-                (cons (xa-gtyp-bot-keep tinit tret (car dyn5)) dyn5))
-              (let ((ur2 (xa-gtyp-unify-one tret tinit dyn4)))
-                (if (car ur2)
-                  (let ((dyn5 (cdr ur2)))
-                    (cons (xa-gtyp-bot-keep tret tinit (car dyn5)) dyn5))
-                  (cons (list "u" tinit tret) dyn4)))))))))
+       ;; the negative effect obligation it owes, nor erases typed `(pid M)` protocols under `--strict-types`.
+       (xa-gtyp-strict-fold-acc-join tinit tret dyn4 (vec-ref state 10))))
     (t nil)))
 
 ;; Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3), or outside
