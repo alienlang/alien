@@ -4454,11 +4454,22 @@ def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):
     else:
         h = head(hdrs)
         hn = xa_air_blk_name(al_vec_ref(fx[0], h))
+        bi = fx[1]
         key = ("vec:" + hn)
-        lp = (None if (key in done) else xa_air_opt_loop_rec(h, fx))
+        skip = (
+            al_bool((key in done)) or
+            (
+                al_bool(((hn + "_lf0") in bi)) or
+                (
+                    al_bool(((hn + "_lvd0") in bi)) or
+                    (al_bool(((hn + "_lve0") in bi)) or al_bool(((hn + "_vec0") in bi)))
+                )
+            )
+        )
+        lp = (None if al_truthy(skip) else xa_air_opt_loop_rec(h, fx))
         iv = (None if (lp is None) else xa_air_opt_loop_iv(lp, fx))
-        if (key in done):
-            return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, done)
+        if al_truthy(skip):
+            return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
         elif ((iv is None) and (not (lp is None))):
             return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
         elif ((not (lp is None)) and al_eq(lp[4], sym("entry"))):

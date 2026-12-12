@@ -7339,11 +7339,17 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto h = al_head(hdrs);
     const auto hn = xa_air_blk_name(al_vec_ref(al_at_c<0>(fx), h));
+    const auto bi = al_at_c<1>(fx);
     const auto key = al_cat("vec:", hn);
-    const auto lp = al_if(al_has(done, key), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec(h, fx); });
+    const auto skip = (al_has(done, key) ||
+      al_has(bi, al_cat(hn, "_lf0")) ||
+      al_has(bi, al_cat(hn, "_lvd0")) ||
+      al_has(bi, al_cat(hn, "_lve0")) ||
+      al_has(bi, al_cat(hn, "_vec0")));
+    const auto lp = al_if(al_truthy(skip), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_rec(h, fx); });
     const auto iv = al_if(al_is_null(lp), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_iv(lp, fx); });
-    if (al_has(done, key)) {
-      return xa_air_opt_lv_try_hdrs(al_tail(hdrs), fn, fx, done);
+    if (al_truthy(skip)) {
+      return xa_air_opt_lv_try_hdrs(al_tail(hdrs), fn, fx, al_put(done, key, true));
     } else if (al_is_null(iv) && (!al_is_null(lp))) {
       return xa_air_opt_lv_try_hdrs(al_tail(hdrs), fn, fx, al_put(done, key, true));
     } else if ((!al_is_null(lp)) && al_eq(al_at_c<4>(lp), al_sym("entry"))) {

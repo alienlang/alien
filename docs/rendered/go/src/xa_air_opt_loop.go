@@ -5455,10 +5455,28 @@ func xaAirOptLoopTry(kind any, hdrs any, fn any, fx any, done any) any {
 		return nil
 	} else {
 		h := alHead(hdrs)
-		key := alCat(alStr(kind), alCat(":", xaAirBlkName(alVecRef(alVecRef(fx, 0), h))))
+		hn := xaAirBlkName(alVecRef(alVecRef(fx, 0), h))
+		bi := alVecRef(fx, 1)
+		key := alCat(alStr(kind), alCat(":", hn))
 		bce := (alEq(kind, alSym("bce")) || alEq(kind, alSym("mbce")))
+		skip := alOr(
+			alHas(done, key),
+			func() any {
+				return alOr(
+					alAnd(
+						bce,
+						func() any {
+							return (alHas(bi, alCat(hn, "_lf0")) || alHas(bi, alCat(hn, "_lvd0")) || alHas(bi, alCat(hn, "_lve0")))
+						},
+					),
+					func() any {
+						return (alEq(kind, alSym("unroll")) && (alHas(bi, alCat(hn, "_lu0")) || alHas(bi, alCat(hn, "_lvd0"))))
+					},
+				)
+			},
+		)
 		ls := alGet(alVecRef(fx, 6), h)
-		lp := func() any { if alHas(done, key) { return nil }; return xaAirOptLoopRecN(h, fx, func() any { if alTruthy(bce) { return 128 }; return 24 }()) }()
+		lp := func() any { if alTruthy(skip) { return nil }; return xaAirOptLoopRecN(h, fx, func() any { if alTruthy(bce) { return 128 }; return 24 }()) }()
 		iv := func() any {
 			if (lp == nil) {
 				return nil
@@ -5478,8 +5496,8 @@ func xaAirOptLoopTry(kind any, hdrs any, fn any, fx any, done any) any {
 				)
 			}
 		}()
-		if alHas(done, key) {
-			return xaAirOptLoopTry(kind, alTail(hdrs), fn, fx, done)
+		if alTruthy(skip) {
+			return xaAirOptLoopTry(kind, alTail(hdrs), fn, fx, alPut(done, key, true))
 		} else if (alEq(kind, alSym("mbce")) && (lp == nil) && pairp(alTail(ls)) && (xaListLen(ls) <= 4)) {
 			if (h == 0) {
 				return []any{xaAirOptLoopCanonEntry(fn, fx), done, nil}
