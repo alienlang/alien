@@ -981,6 +981,55 @@
     (chk-flt11-ref rgb0 rgb1 o11 w 0)
     (sha256 (cat (u8->str o9r) (u8->str o9a) (u8->str o9v) (u8->str o10r) (u8->str o10a) (u8->str o11)))))
 
+;; Fills 12 canonical huffval bytes into both DC slow tables (offsets 8320 and 8832).
+(def- fill-w21-dc-vals ((k i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= k 12) dst
+    (fill-w21-dc-vals (fx+ k 1) (u8-vec-set (u8-vec-set dst (fx+ 8320 k) k) (fx+ 8832 k) k))))
+
+;; Builds minimal 9216-byte flt=19 mode=3 DC table with 12 canonical 11-bit codes (sym 0..11) for slow-path testing.
+(def- mk-w21-dc-slow-tab ((i i64) (dst !u8-vec)) -> !u8-vec
+  (cond
+    ((fx>= i 16) (fill-w21-dc-vals 0 dst))
+    ((fx= i 10)
+     (mk-w21-dc-slow-tab 11 (u8-vec-set-u32 (u8-vec-set-u32 dst 8232 12) 8744 12)))
+    (t
+     (let ((o0 (fx+ 8192 (fxshl i 2)))
+           (o1 (fx+ 8704 (fxshl i 2))))
+       (mk-w21-dc-slow-tab (fx+ i 1) (u8-vec-set-u32 (u8-vec-set-u32 dst o0 4294967295) o1 4294967295))))))
+
+;; Verifies Wave 21 audit fixes: flt=19 m=3 slow 11-bit DC Huffman, flt=20 m=3 i32->i16 IDCT sat, flt=20 m=7 LPF plane.
+(def- test-w21-audit-fixes () -> i64
+  (let* (;; 1. flt=19 mode=3 slow 11-bit DC Huffman lookup (12 blocks, block 0 = cat 9 (+400), rest = cat 0).
+         (ht (mk-w21-dc-slow-tab 0 (u8-vec-make 9216 0)))
+         (ent-v (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 20 0) 0 1) 1 57) 17 7) 18 255) 19 217))
+         (ent (u8->str ent-v))
+         ((b0 !u8-vec) (u8-vec-make 88 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 48 (fxor 2 (fxshl 1 16))) 52 (fxor 4 (fxshl 2 16))))
+         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 56 16) 64 20))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 72 (fxor 0 (fxor (fxshl 1 8) (fxshl 1 16)))))
+         (dcb (u8-vec-png-unfilter-row 19 3 b3 24 ent 20 ht 0 0))
+         (dc-st (u8-vec-u32-at dcb 80))
+         ;; 2. flt=20 mode=3 extreme +/-32767 and -32768 4x4 VP8 IDCT must saturate cleanly (no mod-65536 wrap).
+         ((mpos !u8-vec) (u8-vec-set (u8-vec-make 896 0) 80 16))
+         ((mpos2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 mpos 128 32767) 130 32767) 136 32767) 144 32767))
+         (pl-p (u8-vec-png-unfilter-row 20 3 (u8-vec-make 64 128) 0 mpos2 8 mpos2 0 0))
+         ((mneg !u8-vec) (u8-vec-set (u8-vec-make 896 0) 80 16))
+         ((mneg2 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 (u8-vec-set-u16 mneg 128 32768) 130 32768) 136 32768) 144 32768))
+         (pl-n (u8-vec-png-unfilter-row 20 3 (u8-vec-make 64 128) 0 mneg2 8 mneg2 0 0))
+         ;; 3. flt=20 mode=7 whole-plane VP8 normal loop filter parity vs single-edge u8-vec-vp8-lpf (incl. Wasm32 SW path).
+         (c0 (make-rand-u8 64 664))
+         ((meta !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 20) 1 15) 2 1) 3 0))
+         (c-m7 (u8-vec-png-unfilter-row 20 7 c0 0 meta 1 meta 1 0))
+         (blh (fxor (fxshl 55 16) (fxor (fxshl 15 8) 1)))
+         (c-ref (u8-vec-vp8-lpf 2 (u8-vec-vp8-lpf 3 c0 4 8 8 blh) 32 8 8 blh)))
+    (if (not (fx= dc-st 0))
+      (chk (and (fx= dc-st 1) (fx= (u8-vec-u16-at dcb 0) 400) (fx= (u8-vec-u32-at dcb 24) 18)) "flt19 m3 11b slow DC")
+      0)
+    (if (not (fx= (u8-vec-ref pl-p 0) 128))
+      (chk (and (fx= (u8-vec-ref pl-p 0) 255) (fx= (u8-vec-ref pl-n 0) 0)) "flt20 m3 extreme IDCT saturation")
+      0)
+    (chk (equal (u8->str c-m7) (u8->str c-ref)) "flt20 m7 whole-plane LPF parity")))
+
 ;; Test 6: Wave 18 extended R5 ops (flt 7/8 pal8 bulk+str+low/high alpha, flt 9/10/11 scalar-verified, flt 12, fdct OOB).
 (def- test-w18-ext () -> str (!try)
   (let* ((pt-rgb (mk-pal8-lut 200 nil 0 (u8-vec-make 1024 255)))
@@ -1090,7 +1139,8 @@
       ;; w=16 direct-strip flt=10 bpp=11 fallback parity (cnt16 < 16 must return 0 -> exact SW, never enter 8px cpack path!).
       (let* ((cs16 (u8-vec-make 384 128))
              (o16 (u8-vec-png-unfilter-row 10 11 (u8-vec-make 768 0) 0 cs16 (fxor 0 (fxor (fxshl 16 8) (fxshl 16 24))) cs16 8 16)))
-        (chk (and (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt10 b11 w=16 parity")))
+        (chk (and (fx= (u8-vec-ref o16 0) 128) (fx= (u8-vec-ref o16 6) 128) (fx= (u8-vec-ref o16 767) 128)) "flt10 b11 w=16 parity"))
+      (test-w21-audit-fixes))
     (sha256 (cat (u8->str p7-64s) (u8->str p8-u8) (str u12) c1 c2 c3 c4 c5 c6 c7))))
 
 ;; Entry point: runs all R5 suites + Wave 18 extended ops + GC clone stress and returns deterministic hex digest.

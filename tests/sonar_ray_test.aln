@@ -289,8 +289,15 @@
            (o2 (ssp/sonar-seawater-batch-into mid-bad 3 (f64-vec-make 6 0.0)))
            (short-fail (and (f64= (f64-vec-ref o2 5) 1.0) (not (f64= (f64-vec-ref o2 0) (f64-vec-ref o2 0)))))
            (o3 (ssp/sonar-seawater-batch-into cells 0 (f64-vec-make 1 0.0)))
-           (zero-fail (f64= (f64-vec-ref o3 0) 1.0)))
-      (cons (and ok-vals mid-cleared short-fail zero-fail)
+           (zero-fail (f64= (f64-vec-ref o3 0) 1.0))
+           ;; 61-bit fixnum wraparound regressions: n*5 and n<<1 must never wrap negative to false success or OOB.
+           (o4 (ssp/sonar-seawater-batch-into cells 691752902764108186 (f64-vec-make 3 42.0)))
+           (o5 (ssp/sonar-seawater-batch-into cells 576460752303423488 (f64-vec-make 3 42.0)))
+           (o6 (ssp/sonar-seawater-batch-into cells 1152921504606846975 (f64-vec-make 3 42.0)))
+           (wrap-fail (and (f64= (f64-vec-ref o4 2) 1.0) (not (f64= (f64-vec-ref o4 0) (f64-vec-ref o4 0)))
+                           (f64= (f64-vec-ref o5 2) 1.0) (not (f64= (f64-vec-ref o5 0) (f64-vec-ref o5 0)))
+                           (f64= (f64-vec-ref o6 2) 1.0) (not (f64= (f64-vec-ref o6 0) (f64-vec-ref o6 0))))))
+      (cons (and ok-vals mid-cleared short-fail zero-fail wrap-fail)
             "sonar-seawater-batch-into parity and fail-closed rejection\n"))))
 
 ;; Tag each numerical review condition independently, including both eigenray subcases.
