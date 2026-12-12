@@ -2808,7 +2808,8 @@
 ;; Resolve constant initial `i64` (raw) or tagged `val` (`* 8`) value for `opnd`, returning `(cons is-val val-bits)` or nil.
 (def- xa-air-r2u-init-const (opnd is-val def-m vt)
   (cond
-    ((and (not is-val) (eq (xa-air-v-op-tag opnd) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 opnd)))
+    ((and (not is-val) (eq (xa-air-v-op-tag opnd) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 opnd))
+          (>= (xa-air-v-op-arg1 opnd) -1000000000000) (<= (xa-air-v-op-arg1 opnd) 1000000000000))
      (cons nil (xa-air-v-op-arg1 opnd)))
     ((and (not is-val) (eq (xa-air-v-op-tag opnd) 'var))
      (let ((ins (get def-m (xa-air-v-op-arg1 opnd))))
@@ -2816,6 +2817,8 @@
                 (eq (xa-air-v-op-tag (nth 0 (xa-air-inst-args ins))) 'imm-i)
                 (eq (xa-air-v-op-tag (nth 1 (xa-air-inst-args ins))) 'imm-i)
                 (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ins))))
+                (>= (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ins))) -1000000000000)
+                (<= (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ins))) 1000000000000)
                 (equal (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ins))) 3))
          (cons nil (fxshr (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args ins))) 3)) nil)))
     ((and is-val (eq (xa-air-v-op-tag opnd) 'var))
@@ -2824,11 +2827,15 @@
        (cond
          ((and (not (null ins)) (equal (str (xa-air-inst-op ins)) "h.const")
                (pairp (xa-air-inst-args ins)) (eq (xa-air-v-op-tag (car (xa-air-inst-args ins))) 'imm-i)
-               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
+               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car (xa-air-inst-args ins))))
+               (>= (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) -100000000000)
+               (<= (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) 100000000000))
           (cons t (* (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) 8)))
          ((and (not (null ins)) (equal (str (xa-air-inst-op ins)) "l.fix.word")
                (pairp (xa-air-inst-args ins)) (eq (xa-air-v-op-tag (car (xa-air-inst-args ins))) 'imm-i)
-               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
+               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (car (xa-air-inst-args ins))))
+               (>= (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) -1000000000000)
+               (<= (xa-air-v-op-arg1 (car (xa-air-inst-args ins))) 1000000000000))
           (cons t (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
          ((and (not (null rg)) (equal (car rg) (cdr rg)) (xa-air-s3-fixnum-p (car rg))
                (>= (car rg) -1000000000) (<= (car rg) 1000000000))
@@ -2892,7 +2899,7 @@
     (cond
       (exits (if (fx>= k 1) k -1))
       ((fx>= k max-t) -1)
-      ((or (< cur -1000000000000) (> cur 1000000000000)) -1)
+      ((or (< cur -1000000000000) (> cur 1000000000000) (< step -1000000000000) (> step 1000000000000)) -1)
       (t (xa-air-r2u-sim-trip (+ cur step) step op lim exit-on-true (fx+ k 1) max-t)))))
 
 (def xa-air-r2u-part-preds (ps (hbid i64) idom (nb i64) exts lats)
