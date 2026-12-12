@@ -6520,7 +6520,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+/// Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 [[nodiscard]] int64_t xa_be_x64_lf_count_refs(auto ir, auto lh, int64_t n) {
   if (al_is_null(ir)) {
     return n;
@@ -6528,9 +6528,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ins = al_head(ir);
     const auto op = al_head(ins);
     const auto hit = [&]() -> AlVal {
-      if ((op == int64_t{5}) || (op == int64_t{6})) {
+      if ((op == int64_t{5}) || (op == int64_t{6}) || (op == int64_t{15}) || (op == int64_t{16})) {
         return al_equal(al_nth(int64_t{2}, ins), lh);
-      } else if ((op == int64_t{7}) || (op == int64_t{8}) || (op == int64_t{9})) {
+      } else if ((op == int64_t{7}) || (op == int64_t{8}) || (op == int64_t{9}) || (op == int64_t{47})) {
         return al_equal(al_nth(int64_t{1}, ins), lh);
       } else {
         return nullptr;

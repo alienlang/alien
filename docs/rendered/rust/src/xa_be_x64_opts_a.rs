@@ -5599,7 +5599,7 @@ fn xa_be_x64_st_build_pipe(lh: Val, st: Val, exit_live: Val, orig_rev: Val, cmod
         };
         let e1 = cons(vec![105], cons(vec![11, cnt, step], ep0));
         let e1b = if (al_eq(kind, sym("jl-m")) && (!((exit_live & al_wrap((1 << (lim_r & 63)))) == 0))) {
-            cons(vec![11, lim_r, step], e1)
+            cons(vec![2, lim_r, 5, head(lim)], e1)
         } else {
             e1
         };

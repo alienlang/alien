@@ -6622,7 +6622,7 @@ function xaBeX64LvRwExtra(ins, op, rem, o0, o0Op, l0, out, outLives, lblToBid, l
 
 /**
  * Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
- * proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` escapes or aliasing ops.
+ * proves every frame access is an aligned 8-byte `(2/3/142)` slot access with zero `rbp`/`rsp` escapes.
  */
 function xaBeX64LrFnOk(xs, gcLo, safeMin, slotOk) {
   if ((xs === null)) {
@@ -6630,75 +6630,356 @@ function xaBeX64LrFnOk(xs, gcLo, safeMin, slotOk) {
   } else {
     const ins = head(xs);
     const op = head(ins);
+    const r1 = tail(xs);
     if ((op === 60n)) {
       return null;
     } else if ((!al_truthy(slotOk))) {
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
-    } else if ((al_truthy((() => {
-        switch (op) {
-          case 0n:
-          case 5n:
-          case 6n:
-          case 7n:
-          case 8n:
-          case 9n:
-          case 21n:
-          case 59n:
-          {
-            return true;
-          }
-          default:
-          {
-            return null;
-          }
-        }
-      })()) ||
-      al_equal(ins, [18n, 5n]) ||
-      al_equal(ins, [19n, 5n]) ||
-      al_equal(ins, [1n, 5n, 4n]) ||
-      al_equal(ins, [1n, 4n, 5n]) ||
-      (al_equal(ins, [14n, 11n, 5n, 16n]) &&
-        pairp(tail(xs)) &&
-        al_equal(head(tail(xs)), [71n, 224n, 11n])) ||
-      ((op === 14n) &&
-        (nth(2n, ins) === 5n) &&
-        (nth(3n, ins) >= gcLo) &&
-        pairp(tail(xs)) &&
-        ((head(head(tail(xs))) === 9n) ||
-          (al_equal(head(tail(xs)), [163n, 11n, 11n]) &&
-            pairp(tail(tail(xs))) &&
-            al_equal(nth(2n, xs), [71n, 224n, 11n]) &&
-            pairp(tail(tail(tail(xs)))) &&
-            (head(nth(3n, xs)) === 9n)))))) {
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, slotOk);
+      return xaBeX64LrFnOk(r1, gcLo, safeMin, null);
     } else if ((((op === 2n) || (op === 3n) || (op === 142n)) &&
       (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 5n) &&
-      (!((op === 3n) && (nth(3n, ins) === 5n))) &&
-      (!((op === 2n) && (nth(1n, ins) === 5n))))) {
+      ((op === 142n) || al_truthy(xaBeX64LrGprP(((op === 2n) ? nth(1n, ins) : nth(3n, ins))))))) {
       const off = ((op === 2n) ? nth(3n, ins) : nth(2n, ins));
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, (al_bool(((off & 7n) === 0n)) && (al_bool((off >= gcLo)) || al_bool((off >= safeMin)))));
-    } else if ((al_truthy((() => {
-        switch (op) {
-          case 54n:
-          case 55n:
-          case 243n:
-          case 244n:
-          {
-            return true;
-          }
-          default:
-          {
-            return null;
-          }
+      return xaBeX64LrFnOk(r1, gcLo, safeMin, (al_bool(((off & 7n) === 0n)) && (al_bool((off >= gcLo)) || al_bool((off >= safeMin)))));
+    } else if (al_truthy((() => {
+      switch (op) {
+        case 0n:
+        case 5n:
+        case 6n:
+        case 7n:
+        case 8n:
+        case 9n:
+        case 20n:
+        case 21n:
+        case 46n:
+        case 47n:
+        case 48n:
+        case 49n:
+        case 50n:
+        case 51n:
+        case 52n:
+        case 53n:
+        case 68n:
+        case 75n:
+        case 82n:
+        case 83n:
+        case 85n:
+        case 86n:
+        case 87n:
+        case 88n:
+        case 89n:
+        case 90n:
+        case 91n:
+        case 94n:
+        case 99n:
+        case 100n:
+        case 101n:
+        case 102n:
+        case 103n:
+        case 104n:
+        case 105n:
+        case 108n:
+        case 109n:
+        case 110n:
+        case 112n:
+        case 113n:
+        case 116n:
+        case 117n:
+        case 118n:
+        case 119n:
+        case 123n:
+        case 124n:
+        case 125n:
+        case 129n:
+        case 130n:
+        case 131n:
+        case 133n:
+        case 150n:
+        case 152n:
+        case 153n:
+        case 154n:
+        case 155n:
+        case 156n:
+        case 157n:
+        case 158n:
+        case 159n:
+        case 160n:
+        case 161n:
+        case 162n:
+        case 164n:
+        case 165n:
+        case 166n:
+        case 167n:
+        case 168n:
+        case 169n:
+        case 170n:
+        case 172n:
+        case 173n:
+        case 174n:
+        case 175n:
+        case 176n:
+        case 179n:
+        case 180n:
+        case 181n:
+        case 184n:
+        case 185n:
+        case 186n:
+        case 191n:
+        case 192n:
+        case 193n:
+        case 194n:
+        case 195n:
+        case 198n:
+        case 199n:
+        case 200n:
+        case 201n:
+        case 202n:
+        case 203n:
+        case 204n:
+        case 205n:
+        case 206n:
+        case 208n:
+        case 209n:
+        case 212n:
+        case 213n:
+        case 214n:
+        case 215n:
+        case 216n:
+        case 217n:
+        case 218n:
+        case 219n:
+        case 220n:
+        case 221n:
+        case 222n:
+        case 223n:
+        case 224n:
+        case 225n:
+        case 226n:
+        case 227n:
+        case 228n:
+        case 229n:
+        case 230n:
+        case 231n:
+        case 232n:
+        case 233n:
+        case 234n:
+        case 237n:
+        case 239n:
+        case 240n:
+        case 241n:
+        case 242n:
+        case 249n:
+        case 250n:
+        case 251n:
+        case 252n:
+        case 253n:
+        case 254n:
+        case 255n:
+        case 256n:
+        case 257n:
+        case 258n:
+        {
+          return null;
         }
-      })()) ||
-      (((op === 2n) || (op === 3n) || (op === 142n)) &&
-        (((op === 2n) ? nth(2n, ins) : nth(1n, ins)) === 4n)) ||
-      (!((xaBeX64LvStep(ins, 0n, null, null, null, 0n) & 32n) === 0n)) ||
-      ((xaBeX64LvStep(ins, 131071n, null, null, null, 65535n) & 32n) === 0n))) {
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, null);
+        case 54n:
+        case 55n:
+        case 243n:
+        case 244n:
+        {
+          return true;
+        }
+        case 1n:
+        {
+          return (
+            al_bool((!(al_equal(ins, [1n, 5n, 4n])))) &&
+            (
+              al_bool((!(al_equal(ins, [1n, 4n, 5n])))) &&
+              al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))) && al_truthy(xaBeX64LrGprP(nth(2n, ins))))))
+            )
+          );
+        }
+        case 14n:
+        {
+          return al_bool((!((al_truthy(xaBeX64LrGprP(nth(1n, ins))) && al_truthy(xaBeX64LrGprP(nth(2n, ins)))) ||
+            ((al_equal(ins, [14n, 11n, 4n, 8n]) || al_equal(ins, [14n, 11n, 5n, 16n])) &&
+              pairp(r1) &&
+              al_equal(head(r1), [71n, 224n, 11n])) ||
+            (al_equal(ins, [14n, 9n, 5n, 16n]) && pairp(r1) && al_equal(head(r1), [71n, 224n, 9n])) ||
+            (al_truthy(xaBeX64LrGprP(nth(1n, ins))) &&
+              (nth(2n, ins) === 5n) &&
+              (nth(3n, ins) >= gcLo) &&
+              pairp(r1) &&
+              ((head(head(r1)) === 9n) ||
+                (al_equal(head(r1), [163n, 11n, 11n]) &&
+                  pairp(tail(r1)) &&
+                  al_equal(head(tail(r1)), [71n, 224n, 11n]) &&
+                  pairp(tail(tail(r1))) &&
+                  (head(nth(2n, r1)) === 9n)))))));
+        }
+        case 18n:
+        {
+          return (
+            al_bool((nth(1n, ins) === 4n)) ||
+            (al_bool((nth(1n, ins) === 5n)) && al_bool((!(pairp(r1) && al_equal(head(r1), [1n, 5n, 4n])))))
+          );
+        }
+        case 11n:
+        case 12n:
+        {
+          return al_bool((nth(1n, ins) === 5n));
+        }
+        case 19n:
+        {
+          return al_bool((nth(1n, ins) === 4n));
+        }
+        case 22n:
+        {
+          return (
+            al_bool((!(al_equal(ins, [22n, 4n, 11n])))) &&
+            (
+              al_bool((!(al_equal(ins, [22n, 9n, 4n])))) &&
+              al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))) && al_truthy(xaBeX64LrGprP(nth(2n, ins))))))
+            )
+          );
+        }
+        case 4n:
+        case 10n:
+        case 13n:
+        case 15n:
+        case 16n:
+        case 31n:
+        case 32n:
+        case 33n:
+        case 34n:
+        case 35n:
+        case 36n:
+        case 57n:
+        case 58n:
+        case 59n:
+        case 61n:
+        case 62n:
+        case 63n:
+        case 64n:
+        case 65n:
+        case 66n:
+        case 67n:
+        case 70n:
+        case 80n:
+        case 84n:
+        case 93n:
+        case 96n:
+        case 98n:
+        case 107n:
+        case 115n:
+        case 122n:
+        case 128n:
+        case 132n:
+        case 137n:
+        case 138n:
+        case 141n:
+        case 142n:
+        case 151n:
+        case 177n:
+        case 178n:
+        case 183n:
+        case 207n:
+        case 235n:
+        case 236n:
+        case 238n:
+        case 260n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))))));
+        }
+        case 17n:
+        case 71n:
+        case 79n:
+        case 81n:
+        case 92n:
+        case 95n:
+        case 97n:
+        case 106n:
+        case 111n:
+        case 114n:
+        case 121n:
+        case 126n:
+        case 127n:
+        case 134n:
+        case 140n:
+        case 171n:
+        case 259n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(2n, ins))))));
+        }
+        case 2n:
+        case 23n:
+        case 24n:
+        case 25n:
+        case 26n:
+        case 27n:
+        case 28n:
+        case 29n:
+        case 30n:
+        case 37n:
+        case 38n:
+        case 56n:
+        case 69n:
+        case 77n:
+        case 78n:
+        case 135n:
+        case 139n:
+        case 143n:
+        case 163n:
+        case 189n:
+        case 211n:
+        case 245n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))) && al_truthy(xaBeX64LrGprP(nth(2n, ins))))));
+        }
+        case 3n:
+        case 39n:
+        case 72n:
+        case 73n:
+        case 74n:
+        case 136n:
+        case 144n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))) && al_truthy(xaBeX64LrGprP(nth(3n, ins))))));
+        }
+        case 76n:
+        case 145n:
+        case 196n:
+        case 197n:
+        case 210n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(2n, ins))) && al_truthy(xaBeX64LrGprP(nth(3n, ins))))));
+        }
+        case 40n:
+        case 41n:
+        case 42n:
+        case 43n:
+        case 44n:
+        case 45n:
+        case 120n:
+        case 148n:
+        case 187n:
+        case 188n:
+        case 190n:
+        case 246n:
+        case 247n:
+        case 248n:
+        {
+          return al_bool((!(al_truthy(xaBeX64LrGprP(nth(1n, ins))) &&
+            al_truthy(xaBeX64LrGprP(nth(2n, ins))) &&
+            al_truthy(xaBeX64LrGprP(nth(3n, ins))))));
+        }
+        default:
+        {
+          return true;
+        }
+      }
+    })())) {
+      return xaBeX64LrFnOk(r1, gcLo, safeMin, null);
     } else {
-      return xaBeX64LrFnOk(tail(xs), gcLo, safeMin, slotOk);
+      return xaBeX64LrFnOk(r1, gcLo, safeMin, slotOk);
     }
   }
 }

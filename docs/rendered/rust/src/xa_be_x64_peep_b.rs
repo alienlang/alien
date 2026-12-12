@@ -4373,14 +4373,14 @@ pub fn xa_be_x64_avx_analyze(latch: Val, exit_live: Val) -> Val {
     }
 }
 
-/// Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+/// Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 pub fn xa_be_x64_lf_count_refs(ir: Val, lh: Val, n: i64) -> i64 {
     if ir.is_none() {
         n
     } else {
         let ins = head(ir);
         let op = head(ins);
-        let hit = (if ((op == 5) || (op == 6)) { (nth(2, ins) == lh) } else { (if ((op == 7) || (op == 8) || (op == 9)) { (nth(1, ins) == lh) } else { None }) });
+        let hit = (if ((op == 5) || (op == 6) || (op == 15) || (op == 16)) { (nth(2, ins) == lh) } else { (if ((op == 7) || (op == 8) || (op == 9) || (op == 47)) { (nth(1, ins) == lh) } else { None }) });
         xa_be_x64_lf_count_refs(tail(ir), lh, (if al_truthy(&(hit)) { al_wrap((n + 1)) } else { n }))
     }
 }

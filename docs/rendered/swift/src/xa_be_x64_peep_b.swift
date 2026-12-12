@@ -4211,7 +4211,7 @@ func xaBeX64AvxAnalyze(_ latch: Any?, _ exitLive: Any?) -> Any? {
     }
 }
 
-/// Count how many branches (`5/6/7/8/9`) in `ir` target label `lh`.
+/// Count how many branches or label references (`5/6/7/8/9/15/16/47`) in `ir` target label `lh`.
 func xaBeX64LfCountRefs(_ ir: Any?, _ lh: Any?, _ n: Int64) -> Int64 {
     if ir == nil {
         return n
@@ -4219,9 +4219,9 @@ func xaBeX64LfCountRefs(_ ir: Any?, _ lh: Any?, _ n: Int64) -> Int64 {
         let ins = ir.0
         let op = ins.0
         let hit = ({
-            if (op == 5 || op == 6) {
+            if (op == 5 || op == 6 || op == 15 || op == 16) {
                 return nth(2, ins) == lh
-            } else if (op == 7 || op == 8 || op == 9) {
+            } else if (op == 7 || op == 8 || op == 9 || op == 47) {
                 return nth(1, ins) == lh
             } else {
                 return nil
