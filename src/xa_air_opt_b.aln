@@ -2239,7 +2239,8 @@
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (attrs (xa-air-fn-attrs fn))
            (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
            (sites (let ((c (get cnts nm))) (if (null c) 0 c)))
-           (ok0 (and (fx= sites 1) (equal (xa-air-fn-caps fn) 0)
+           (ok0 (and (or (fx= sites 1) (and (fx= sites 2) (fx<= nb 8)))
+                     (equal (xa-air-fn-caps fn) 0)
                      (xa-air-opt-licm-tag-p attrs "loop-opt")
                      (not (xa-air-v-has-attr-p attrs "opt-size"))
                      (not (xa-air-v-has-attr-p attrs "wasm-compact"))
@@ -2252,7 +2253,8 @@
                      (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))
                      (not (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn)))))
            (ni (if ok0 (xa-air-l-inl-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0 0) -1)))
-      (xa-air-l-inl-cands (cdr fns) cnts (if (fx>= ni 0) (put acc nm (cons fn ni)) acc)))))
+      (xa-air-l-inl-cands (cdr fns) cnts
+        (if (and (fx>= ni 0) (or (fx= sites 1) (fx<= ni 40))) (put acc nm (cons fn ni)) acc)))))
 
 ;; True when every block in `fn` contains only call-free, write-free, alloc-free AIR-L instructions (for `pwf` `ro-m`).
 (def xa-air-l-fn-ro-leaf-p (fn)

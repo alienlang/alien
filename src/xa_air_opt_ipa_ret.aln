@@ -1942,38 +1942,40 @@
                              ((or (equal rn "rt_fbip_i32_vec_set") (equal rn "rt_b_i32_vec_set")) (list "kind" "i32-vec"))
                              ((or (equal rn "rt_fbip_u8_vec_set") (equal rn "rt_b_u8_vec_set")) (list "kind" "u8-vec"))
                              (t (xa-air-opt-h-def-proven-fact op as)))))
+                        ((and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                              (xa-air-l-fixnum-fits (xa-air-v-op-arg1 (car as))))
+                         (list "range" (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (car as))))
                         (t (xa-air-opt-h-def-proven-fact op as)))))
-             (if (null pf) fs (xa-air-opt-facts-add fs pf)))
+             (let ((fs1 (if (null pf) fs (xa-air-opt-facts-add fs pf))))
+               (if (and (pairp pf) (equal (car pf) "range")) (xa-air-opt-facts-add fs1 "fix") fs1)))
            fs)))
       (t nil))))
 
-;; Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
+(def- xa-air-opt-ll-facts-cover-p (need have)
+  (cond
+    ((null need) t)
+    ((xa-air-opt-licm-facts-sub-p (list (car need)) have) (xa-air-opt-ll-facts-cover-p (cdr need) have))
+    ((and (pairp (car need)) (equal (str (car (car need))) "range") (fx= (xa-list-len (car need)) 3))
+     (let ((hr (xa-air-opt-bw-range-fact have)))
+       (if (and (not (null hr)) (<= (nth 1 (car need)) (car hr)) (<= (cdr hr) (nth 2 (car need))))
+         (xa-air-opt-ll-facts-cover-p (cdr need) have) nil)))
+    (t nil)))
 (def xa-air-opt-ll-args-ok-p (cargs cparams valtbl blocks)
   (cond
     ((and (null cargs) (null cparams)) t)
     ((or (null cargs) (null cparams)) nil)
-    (t
-     (let* ((a (car cargs)) (p (car cparams))
-            (aty (xa-air-v-op-type a valtbl))
-            (pty (xa-air-v-param-type p))
-            (pfs (xa-air-v-param-facts p)))
-       (if (and (not (null aty)) (xa-air-type-eq-p aty pty)
-                (or (null pfs) (xa-air-opt-licm-facts-sub-p pfs (xa-air-opt-ll-arg-facts a valtbl blocks))))
-         (xa-air-opt-ll-args-ok-p (cdr cargs) (cdr cparams) valtbl blocks)
-         nil)))))
-
-;; Verifies every `ret` operand in `cblocks` covers every fact in `need-facts` (so `post_bname`'s param stays sound).
+    (t (let* ((a (car cargs)) (p (car cparams)) (aty (xa-air-v-op-type a valtbl)) (pfs (xa-air-v-param-facts p)))
+         (if (and (not (null aty)) (xa-air-type-eq-p aty (xa-air-v-param-type p))
+                  (or (null pfs) (xa-air-opt-ll-facts-cover-p pfs (xa-air-opt-ll-arg-facts a valtbl blocks))))
+           (xa-air-opt-ll-args-ok-p (cdr cargs) (cdr cparams) valtbl blocks) nil)))))
 (def- xa-air-opt-ll-rets-cover-p ((cblocks vec) (b i64) (nb i64) cvaltbl need-facts)
   (cond
     ((or (null need-facts) (fx>= b nb)) t)
-    (t
-     (let* ((tm (xa-air-blk-term (vec-ref cblocks b)))
-            (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm)))))
-       (if (equal top "ret")
-         (if (xa-air-opt-licm-facts-sub-p need-facts (xa-air-opt-ll-arg-facts (car (xa-air-term-args tm)) cvaltbl cblocks))
-           (xa-air-opt-ll-rets-cover-p cblocks (fx+ b 1) nb cvaltbl need-facts)
-           nil)
-         (xa-air-opt-ll-rets-cover-p cblocks (fx+ b 1) nb cvaltbl need-facts))))))
+    (t (let ((tm (xa-air-blk-term (vec-ref cblocks b))))
+         (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "ret"))
+           (if (xa-air-opt-ll-facts-cover-p need-facts (xa-air-opt-ll-arg-facts (car (xa-air-term-args tm)) cvaltbl cblocks))
+             (xa-air-opt-ll-rets-cover-p cblocks (fx+ b 1) nb cvaltbl need-facts) nil)
+           (xa-air-opt-ll-rets-cover-p cblocks (fx+ b 1) nb cvaltbl need-facts))))))
 
 ;; Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`.
 (def xa-air-opt-ll-pick-pfx ((k i64) blkidx valtbl)
@@ -1984,23 +1986,16 @@
 
 ;; Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`.
 (def xa-air-opt-ll-ren-maps ((cblocks vec) (b i64) (nb i64) pfx vren bren)
-  (if (fx>= b nb)
-    (cons vren bren)
+  (if (fx>= b nb) (cons vren bren)
     (let* ((blk (vec-ref cblocks b))
            (v1 (xa-air-opt-ll-ren-ps (xa-air-blk-params blk) pfx vren))
            (v2 (xa-air-opt-ll-ren-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) pfx v1)))
       (xa-air-opt-ll-ren-maps cblocks (fx+ b 1) nb pfx v2 (put bren (xa-air-blk-name blk) (cat pfx (xa-air-blk-name blk)))))))
-
-;; Adds parameter/dst name renamings `nm -> (var pfx++nm)` to `vren`.
 (def- xa-air-opt-ll-ren-ps (ps pfx vren)
-  (if (null ps)
-    vren
+  (if (null ps) vren
     (let ((nm (car (car ps)))) (xa-air-opt-ll-ren-ps (cdr ps) pfx (put vren nm (list 'var (cat pfx nm)))))))
-
-;; Adds instruction dst renamings across `insts[i..n)` to `vren`.
 (def- xa-air-opt-ll-ren-is ((insts vec) (i i64) (n i64) pfx vren)
-  (if (fx>= i n)
-    vren
+  (if (fx>= i n) vren
     (xa-air-opt-ll-ren-is insts (fx+ i 1) n pfx (xa-air-opt-ll-ren-ps (xa-air-inst-dsts (vec-ref insts i)) pfx vren))))
 
 ;; Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`.
