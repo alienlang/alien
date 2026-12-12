@@ -476,13 +476,18 @@
   (def specfn-yv ((v f64) (x f64)) -> (r/Result f64 str)
     (if (and (order? v) (positive-x? x)) (finite-result (jy-one v x t)) (r/Err "yv: invalid argument or order")))
 
-  ;; Writes [J_v(x), Y_v(x)] into caller-owned out[0..1] (len >= 2) with zero heap allocations; sets NaN on domain error.
+  ;; Writes [J_v(x), Y_v(x)] into caller-owned out[0..1] (len >= 2) with zero heap allocations; fills out with NaN on error.
   (def specfn-jy-into ((v f64) (x f64) (out !f64-vec)) -> !f64-vec
-    (if (not (and (fx>= (f64-vec-len out) 2) (order? v) (positive-x? x)))
-      (if (fx>= (f64-vec-len out) 2) (f64-vec-set (f64-vec-set out 0 (invalid)) 1 (invalid)) out)
-      (let* (((o1 !f64-vec) (jy-into v x out))
-             (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1)))))
-        (if ok o1 (f64-vec-set (f64-vec-set o1 0 (invalid)) 1 (invalid))))))
+    (let ((n (f64-vec-len out))
+          (nan (invalid)))
+      (if (not (and (fx>= n 2) (order? v) (positive-x? x)))
+        (cond
+          ((fx>= n 2) (f64-vec-set (f64-vec-set out 0 nan) 1 nan))
+          ((fx= n 1) (f64-vec-set out 0 nan))
+          (t out))
+        (let* (((o1 !f64-vec) (jy-into v x out))
+               (ok (and (finite? (f64-vec-ref o1 0)) (finite? (f64-vec-ref o1 1)))))
+          (if ok o1 (f64-vec-set (f64-vec-set o1 0 nan) 1 nan))))))
 
   ;; Returns a packed pair [J,Y], sharing the numerical work between the two values with zero internal boxing.
   (def specfn-jy ((v f64) (x f64)) -> (r/Result f64-vec str)
