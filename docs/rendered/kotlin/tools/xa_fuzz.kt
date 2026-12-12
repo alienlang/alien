@@ -182,17 +182,20 @@ fun xafPathJoin(dir: String, name: String): String {
     }
 }
 
-// Check whether a path exists on disk via sys-stat.
-// !caps: !fs-ro
+// Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+// !caps: (!fs-ro !try)
 fun xafFileExistsP(path: String): Boolean {
-    return sysStat(path) != null
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L)
 }
 
-// Check that a path is a non-directory entry with at least one execute mode bit set.
-// !caps: !fs-ro
+// Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 fun xafExecutableP(path: String): Boolean {
-    val st = sysStat(path)
-    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -1243,7 +1246,7 @@ fun xafCuratedCases(): XafzCuratedList {
 }
 
 // Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fun xafResolveLean(explicit: String?): String? {
     if (explicit != null) {
         if (xafExecutableP(explicit)) {
@@ -1521,7 +1524,7 @@ private fun xafCompileLeanPrelude(leanBin: String, td: String): Boolean {
 }
 
 // Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private fun xafLeanExtractCase(leanTool: String, td: String, caseId: String, lp: String): String? {
     if (!xafExecutableP(leanTool)) {
         return caseId + " Lean oracle requested but alien-lean unavailable"
@@ -1846,7 +1849,7 @@ fun xafVerifyIrCase(cfg: XafzCfg, caseId: String, lp: String): String? {
 }
 
 // Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fun xafVerifyAirEvalCase(cfg: XafzCfg, td: String, caseId: String, lp: String, expected: String): String? {
     val comp = cfg["compiler"]
     val airBin = cfg["air-eval"]
@@ -1995,7 +1998,7 @@ private fun xafMBuildRun3(cfg: XafzCfg, td: String, caseId: String, lp: String, 
 
 // Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 // first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private fun xafMOptEvalCheck(cfg: XafzCfg, td: String, caseId: String, lp: String, cO2: String, want: String, optPfx: String, evalPfx: String): String? {
     val comp = cfg["compiler"]
     val evalBin = cfg["eval"]
@@ -2058,7 +2061,7 @@ private fun xafMOptEvalCheck(cfg: XafzCfg, td: String, caseId: String, lp: Strin
 }
 
 // Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private fun xafVerifyAdvCaseEx(cfg: XafzCfg, td: String, caseId: String, lp: String, src: String): Pair<String?, Long> {
     val expRes = xafAdvExpectedOutput(src)
     if (expRes.first == null) {
@@ -2102,7 +2105,7 @@ private fun xafVerifyAdvCaseEx(cfg: XafzCfg, td: String, caseId: String, lp: Str
 }
 
 // Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 fun xafVerifyAdvCase(cfg: XafzCfg, td: String, caseId: String, lp: String, src: String): String? {
     val (err, _sk) = xafVerifyAdvCaseEx(cfg, td, caseId, lp, src)
     return err

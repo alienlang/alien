@@ -516,23 +516,32 @@ xav_path_join(Dir, Name) ->
         end
     end.
 
-%% Return true if a filesystem path exists according to sys-stat.
-% !caps: !fs-ro
+%% Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+% !caps: (!fs-ro !try)
 % -spec xav_file_exists_p(string()) -> boolean().
 xav_file_exists_p(Path) ->
-    (not al_null(sys_stat(Path))).
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
+    ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 32768)).
 
-%% Return true if path is an existing non-directory file with any execute bit set.
-% !caps: !fs-ro
+%% Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+% !caps: (!fs-ro !try)
 % -spec xav_executable_p(string()) -> boolean().
 xav_executable_p(Path) ->
-    St = sys_stat(Path),
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
     ((not (St =:= nil orelse St =:= [])) andalso
-        (not al_truthy(al_nth(3, St))) andalso
+        ((al_nth(2, St) band 61440) =:= 32768) andalso
         (not ((al_nth(2, St) band 73) =:= 0))).
 
 %% Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xav_resolve_tool(string()) -> string() | nil.
 xav_resolve_tool(Name) ->
     case al_truthy(xav_executable_p(("/usr/bin/" ++ Name))) of
@@ -3146,6 +3155,11 @@ al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

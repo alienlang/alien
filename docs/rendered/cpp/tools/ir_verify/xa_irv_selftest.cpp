@@ -6591,7 +6591,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 
 /// Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
 // local
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::string xav_find_alien_cli(std::string comp) {
   const auto i = xav_last_slash(comp, al_fx_sub(al_len(comp), int64_t{1}));
   const auto cdir = [&]() -> AlVal {
@@ -6616,7 +6616,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
 
 /// Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 // local
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::string xav_write_gql_reg(std::string comp, std::string td) {
   const auto out_p = al_cat(td, "/reg_gql.aln");
   const auto cli = xav_find_alien_cli(comp);

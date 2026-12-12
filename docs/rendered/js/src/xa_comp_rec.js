@@ -4468,7 +4468,12 @@ function xaAirPtwReplaceB0(blocks, i, nb, nb0, acc) {
 // local
 function xaAirPtwTwinAttrs(attrs, acc) {
   if ((attrs === null)) {
-    return reverse(acc);
+    const res = reverse(acc);
+    if (al_truthy(xaAirVHasAttrP(res, "mod-local"))) {
+      return res;
+    } else {
+      return cons("mod-local", res);
+    }
   } else {
     const a = head(attrs);
     if ((al_equal(a, "entry") || al_equal(a, "ffi-export"))) {

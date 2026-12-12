@@ -157,17 +157,20 @@ func xafPathJoin(_ dir: String, _ name: String) -> String {
     }
 }
 
-/// Check whether a path exists on disk via sys-stat.
-// !caps: !fs-ro
+/// Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+// !caps: (!fs-ro !try)
 func xafFileExistsP(_ path: String) -> Bool {
-    return sysStat(path) != nil
+    let sr = xaTry({ sysStat(path) })
+    let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
+    return (st != nil && (nth(2, st) & 61440) == 32768)
 }
 
-/// Check that a path is a non-directory entry with at least one execute mode bit set.
-// !caps: !fs-ro
+/// Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 func xafExecutableP(_ path: String) -> Bool {
-    let st = sysStat(path)
-    return (st != nil && !((nth(3, st)) != nil) && !((nth(2, st) & 73) == 0))
+    let sr = xaTry({ sysStat(path) })
+    let st = ((vecp(sr) && sr[0] == "ok") ? sr[1] : nil)
+    return (st != nil && (nth(2, st) & 61440) == 32768 && !((nth(2, st) & 73) == 0))
 }
 
 /// Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -1178,7 +1181,7 @@ func xafCuratedCases() -> XafzCuratedList {
 }
 
 /// Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xafResolveLean(_ explicit: String?) -> String? {
     if explicit != nil {
         if xafExecutableP(explicit) {
@@ -1438,7 +1441,7 @@ private func xafCompileLeanPrelude(_ leanBin: String, _ td: String) -> Bool {
 }
 
 /// Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private func xafLeanExtractCase(_ leanTool: String, _ td: String, _ caseId: String, _ lp: String) -> String? {
     if !xafExecutableP(leanTool) {
         return caseId + " Lean oracle requested but alien-lean unavailable"
@@ -1735,7 +1738,7 @@ func xafVerifyIrCase(_ cfg: XafzCfg, _ caseId: String, _ lp: String) -> String? 
 }
 
 /// Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xafVerifyAirEvalCase(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ lp: String, _ expected: String) -> String? {
     let comp = cfg["compiler"]
     let airBin = cfg["air-eval"]
@@ -1873,7 +1876,7 @@ private func xafMBuildRun3(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ lp:
 
 /// Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 /// first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private func xafMOptEvalCheck(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ lp: String, _ cO2: String, _ want: String, _ optPfx: String, _ evalPfx: String) -> String? {
     let comp = cfg["compiler"]
     let evalBin = cfg["eval"]
@@ -1924,7 +1927,7 @@ private func xafMOptEvalCheck(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ 
 }
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 private func xafVerifyAdvCaseEx(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ lp: String, _ src: String) -> (String?, Int64) {
     let expRes = xafAdvExpectedOutput(src)
     if expRes.0 == nil {
@@ -1962,7 +1965,7 @@ private func xafVerifyAdvCaseEx(_ cfg: XafzCfg, _ td: String, _ caseId: String, 
 }
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-// !caps: (!fs !exec)
+// !caps: (!fs !exec !try)
 func xafVerifyAdvCase(_ cfg: XafzCfg, _ td: String, _ caseId: String, _ lp: String, _ src: String) -> String? {
     let (err, _sk) = xafVerifyAdvCaseEx(cfg, td, caseId, lp, src)
     return err

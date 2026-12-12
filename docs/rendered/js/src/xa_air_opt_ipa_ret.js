@@ -3345,7 +3345,15 @@ function xaAirOptLlArgFacts(opnd, valtbl, blocks) {
       })() : ((al_equal(op, "h.const") &&
         pairp(as) &&
         al_eq(xaAirVOpTag(head(as)), sym("imm-i")) &&
-        al_truthy(xaAirLFixnumFits(xaAirVOpArg1(head(as))))) ? ["range", xaAirVOpArg1(head(as)), xaAirVOpArg1(head(as))] : xaAirOptHDefProvenFact(op, as)));
+        al_truthy(xaAirLFixnumFits(xaAirVOpArg1(head(as))))) ? ["range", xaAirVOpArg1(head(as)), xaAirVOpArg1(head(as))] : ((al_equal(op, "l.fix.word") &&
+        pairp(as) &&
+        al_eq(xaAirVOpTag(head(as)), sym("imm-i")) &&
+        al_truthy(xaAirS3FixnumP(xaAirVOpArg1(head(as)))) &&
+        ((xaAirVOpArg1(head(as)) & 7n) === 0n) &&
+        al_truthy(xaAirLFixnumFits(al_div(xaAirVOpArg1(head(as)), 8n)))) ? (() => {
+        const kv = al_div(xaAirVOpArg1(head(as)), 8n);
+        return ["range", kv, kv];
+      })() : xaAirOptHDefProvenFact(op, as))));
       const fs1 = ((pf === null) ? fs : xaAirOptFactsAdd(fs, pf));
       if ((pairp(pf) && al_equal(head(pf), "range"))) {
         return xaAirOptFactsAdd(fs1, "fix");
@@ -3360,7 +3368,6 @@ function xaAirOptLlArgFacts(opnd, valtbl, blocks) {
   }
 }
 
-// local
 function xaAirOptLlFactsCoverP(need, have) {
   if ((need === null)) {
     return true;
@@ -3745,7 +3752,6 @@ function xaAirOptLlApply(fn, hit) {
 }
 
 /** Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget. */
-// local
 /** @param {bigint} rem @param {bigint} budget */
 function xaAirOptLlFnLoop(fn, cands, rem, budget) {
   const blocks = xaAirFnBlocks(fn);

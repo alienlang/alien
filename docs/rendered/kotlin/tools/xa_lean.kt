@@ -3,7 +3,7 @@
 // effects: sys-exec=6
 
 // Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private fun xalStCpus(): Long {
     if (!(xalExecutableP("/usr/bin/nproc") != null)) {
         return 1L

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 83 fns, 6 structs | 21 effectful]
+# [Alien pure view (python) | 86 fns, 6 structs | 21 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -157,25 +157,43 @@ def acr_raft_store__voters_has(vs: list[int], id: int) -> bool:
     else:
         return acr_raft_store__voters_has(tail(vs), id)
 
+# Reverse-prepend an i64 prefix onto tail in O(1) stack.
+# local
+def acr_raft_store__rev_i64_onto(pre: list[int], tail_2: list[int]) -> list[int]:
+    if (pre is None):
+        return tail_2
+    else:
+        return acr_raft_store__rev_i64_onto(tail(pre), cons(head(pre), tail_2))
+
+# Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+# local
+def acr_raft_store__voters_add_go(vs: list[int], id: int, pre: list[int]) -> list[int]:
+    if (vs is None):
+        return acr_raft_store__rev_i64_onto(pre, [id])
+    elif al_num_eq(head(vs), id):
+        return acr_raft_store__rev_i64_onto(pre, vs)
+    elif (id < head(vs)):
+        return acr_raft_store__rev_i64_onto(pre, cons(id, vs))
+    else:
+        return acr_raft_store__voters_add_go(tail(vs), id, cons(head(vs), pre))
+
 # Insert id into sorted voter list vs without duplicates.
 def acr_raft_store__voters_add(vs: list[int], id: int) -> list[int]:
+    return acr_raft_store__voters_add_go(vs, id, None)
+
+# Tail-recursive removal of id from voter list vs (O(1) stack).
+# local
+def acr_raft_store__voters_rem_go(vs: list[int], id: int, pre: list[int]) -> list[int]:
     if (vs is None):
-        return [id]
+        return reverse(pre)
     elif al_num_eq(head(vs), id):
-        return vs
-    elif (id < head(vs)):
-        return cons(id, vs)
+        return acr_raft_store__rev_i64_onto(pre, tail(vs))
     else:
-        return cons(head(vs), acr_raft_store__voters_add(tail(vs), id))
+        return acr_raft_store__voters_rem_go(tail(vs), id, cons(head(vs), pre))
 
 # Remove id from voter list vs.
 def acr_raft_store__voters_rem(vs: list[int], id: int) -> list[int]:
-    if (vs is None):
-        return None
-    elif al_num_eq(head(vs), id):
-        return tail(vs)
-    else:
-        return cons(head(vs), acr_raft_store__voters_rem(tail(vs), id))
+    return acr_raft_store__voters_rem_go(vs, id, None)
 
 # Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 # local

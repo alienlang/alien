@@ -3066,16 +3066,15 @@ pub fn xa_be_wasm_stub_peep_map(mc: Val) -> Val {
         } else {
             map_put(map_put(m1, sym("sh3n"), nth(0, sn)), sym("sh3e"), nth(0, se))
         };
-        if (t1n.is_none() ||
-            t1e.is_none() ||
-            t5n.is_none() ||
-            t5e.is_none() ||
-            t2n.is_none() ||
-            t2e.is_none()) {
-            m2
-        } else {
-            map_put(map_put(map_put(map_put(map_put(map_put(m2, sym("t1n"), nth(0, t1n)), sym("t1e"), nth(0, t1e)), sym("t5n"), nth(0, t5n)), sym("t5e"), nth(0, t5e)), sym("t2n"), nth(0, t2n)), sym("t2e"), nth(0, t2e))
-        }
+        xa_be_wasm_stub_peep_map_ext(
+            mc,
+            (if (t1n.is_none() ||
+                t1e.is_none() ||
+                t5n.is_none() ||
+                t5e.is_none() ||
+                t2n.is_none() ||
+                t2e.is_none()) { m2 } else { map_put(map_put(map_put(map_put(map_put(map_put(m2, sym("t1n"), nth(0, t1n)), sym("t1e"), nth(0, t1e)), sym("t5n"), nth(0, t5n)), sym("t5e"), nth(0, t5e)), sym("t2n"), nth(0, t2n)), sym("t2e"), nth(0, t2e)) })
+        )
     }
 }
 
@@ -3306,6 +3305,20 @@ fn xa_be_wasm_peep_stub_loop(xs: Val, stub_m: Val, outl_p: Val, cstk: Val, ldept
         if ((!ent.is_none()) && (al_eq(head(ent), sym("ld8")) || al_eq(head(ent), sym("ld32")))) {
             let m = xa_be_wasm_peep_stub_call(head(ul), ent, tail(ul), acc);
             xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+        } else if ((!ent.is_none()) && al_eq(head(ent), sym("rpair"))) {
+            let m = xa_be_wasm_peep_rslot_pair(ent, tail(ul), acc);
+            if (!m.is_none()) {
+                xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+            } else {
+                xa_be_wasm_peep_stub_loop(tail(ul), stub_m, outl_p, cstk, ldepth, xa_obj_wasm_call(head(ul), acc))
+            }
+        } else if ((!ent.is_none()) && al_eq(head(ent), sym("wpair"))) {
+            let m = xa_be_wasm_peep_wslot_pair(ent, tail(ul), acc);
+            if (!m.is_none()) {
+                xa_be_wasm_peep_stub_loop(head(m), stub_m, outl_p, cstk, ldepth, tail(m))
+            } else {
+                xa_be_wasm_peep_stub_loop(tail(ul), stub_m, outl_p, cstk, ldepth, xa_obj_wasm_call(head(ul), acc))
+            }
         } else if ((!ent.is_none()) && al_eq(head(ent), sym("pro")) && (!tail(ent).is_none())) {
             let sk = xa_obj_wasm_pp_skip_dbg(tail(ul), None);
             let r1 = head(sk);
@@ -3561,7 +3574,7 @@ fn xa_be_wasm_pcp_push(xs: Val, x: Val, stub_m: Val) -> Val {
                 (!stub_m.is_none()) &&
                 al_truthy(&({
                     let e = stub_m.get(nth(2, it));
-                    (pairp(e) && al_eq(head(e), sym("rslot")))
+                    (pairp(e) && (al_eq(head(e), sym("rslot")) || al_eq(head(e), sym("rpair"))))
                 }))) {
                 cons(tail(xs), vec![it])
             } else {
@@ -3801,7 +3814,7 @@ fn xa_be_wasm_pcp_sink_set(p_rev: Val, after: Val, np: Val, gcnt: Val, stub_m: V
 
 /// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
 // local
-fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, cstk: Val, acc: Val, chg: Val) -> Val {
     if xs.is_none() {
         cons(acc, chg)
     } else {
@@ -3812,15 +3825,18 @@ fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, acc: Val, c
                 let v = nth(2, x);
                 let m = (if (op == 34) { xa_be_wasm_pcp_tee_set_get(v, tail(xs), acc) } else { (if (op == 33) { xa_be_wasm_pcp_spg(tail(xs), v, np, gcnt, stub_m, acc) } else { (if (op == 32) { al_or(
                     xa_be_wasm_pcp_dup_get(v, tail(xs), acc),
-                    || xa_be_wasm_pcp_sink_set(vec![x], tail(xs), np, gcnt, stub_m, acc)
+                    || al_or(
+                        xa_be_wasm_pcp_sink_set(vec![x], tail(xs), np, gcnt, stub_m, acc),
+                        || xa_be_wasm_pcp_sink2(vec![x], tail(xs), np, gcnt, stub_m, acc)
+                    )
                 ) } else { None }) }) });
                 if (!m.is_none()) {
-                    xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, tail(m), true)
+                    xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
                 } else {
-                    xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cons(x, acc), chg)
+                    xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
                 }
             } else {
-                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cons(x, acc), chg)
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(x, acc), chg)
             }
         } else if ((x == 65) || (x == 66)) {
             let cp0 = xa_obj_wasm_pp_copy_imm(x, tail(xs), vec![x]);
@@ -3828,17 +3844,41 @@ fn xa_be_wasm_pcp_ext_pass(xs: Val, np: Val, gcnt: Val, stub_m: Val, acc: Val, c
                 (if (x == 66) { xa_be_wasm_pcp_i64ne0(tail(xs), acc) } else { None }),
                 || al_or(
                     xa_be_wasm_pcp_dup_const(x, tail(xs), acc),
-                    || xa_be_wasm_pcp_sink_set(tail(cp0), head(cp0), np, gcnt, stub_m, acc)
+                    || al_or(
+                        xa_be_wasm_pcp_sink_set(tail(cp0), head(cp0), np, gcnt, stub_m, acc),
+                        || xa_be_wasm_pcp_sink2(tail(cp0), head(cp0), np, gcnt, stub_m, acc)
+                    )
                 )
             );
             if (!m.is_none()) {
-                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, tail(m), true)
+                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
             } else {
-                xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, xa_be_wasm_pcp_emit_dbg(reverse(tail(cp0)), acc), chg)
+                xa_be_wasm_pcp_ext_pass(head(cp0), np, gcnt, stub_m, cstk, xa_be_wasm_pcp_emit_dbg(reverse(tail(cp0)), acc), chg)
+            }
+        } else if (x == 69) {
+            let m = xa_be_wasm_pcp_eqz(tail(xs), cstk, acc);
+            if (!m.is_none()) {
+                xa_be_wasm_pcp_ext_pass(head(m), np, gcnt, stub_m, cstk, tail(m), true)
+            } else {
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(69, acc), chg)
+            }
+        } else if (x == 167) {
+            let m = xa_be_wasm_peep_wrap_ext(tail(xs), acc);
+            if (!m.is_none()) {
+                xa_be_wasm_pcp_ext_pass(nth(0, m), np, gcnt, stub_m, cstk, nth(2, m), true)
+            } else {
+                xa_be_wasm_pcp_ext_pass(tail(xs), np, gcnt, stub_m, cstk, cons(167, acc), chg)
             }
         } else {
             let cp = xa_obj_wasm_pp_copy_imm(x, tail(xs), cons(x, acc));
-            xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, tail(cp), chg)
+            let cstk2 = (if (x == 2) { cons(
+                (if (pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) == 64)) { 0 } else { 2 }),
+                cstk
+            ) } else { (if (x == 3) { cons(
+                (if (pairp(tail(xs)) && (!pairp(head(tail(xs)))) && (head(tail(xs)) == 64)) { 1 } else { 2 }),
+                cstk
+            ) } else { (if ((x == 4) || (x == 6)) { cons(2, cstk) } else { (if ((x == 11) || (x == 24)) { (if pairp(cstk) { tail(cstk) } else { None }) } else { cstk }) }) }) });
+            xa_be_wasm_pcp_ext_pass(head(cp), np, gcnt, stub_m, cstk2, tail(cp), chg)
         }
     }
 }
@@ -3851,7 +3891,7 @@ fn xa_be_wasm_pcp_ext_fix(crev: Val, np: Val, stub_m: Val, fuel: Val) -> Val {
     } else {
         let fwd = reverse(crev);
         let gcnt = xa_be_wasm_pcp_gcnt(fwd, HashMap::new());
-        let r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, None, None);
+        let r = xa_be_wasm_pcp_ext_pass(fwd, np, gcnt, stub_m, None, None, None);
         if (!al_truthy(&(tail(r)))) {
             head(r)
         } else {

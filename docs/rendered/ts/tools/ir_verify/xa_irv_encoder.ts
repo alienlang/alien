@@ -1236,7 +1236,7 @@ function xavCheckCompactEncoding(comp: string, td: string): [boolean, string] {
 
 /** Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution. */
 // local
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 function xavRunCheckEncVsGasQuiet(comp: string, td: string): unknown {
   const objdump = xavResolveTool("objdump");
   const gas = xavResolveTool("as");
@@ -1361,7 +1361,7 @@ function xavCheckAvx2IntEncoding(comp: string, td: string): [boolean, string] {
 }
 
 /** Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools. */
-/** @caps (!fs !exec) */
+/** @caps (!fs !exec !try) */
 export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
   const [ok, msg] = xavCheckCompactEncoding(comp, td);
   if ((ok === null)) {
@@ -1387,7 +1387,7 @@ export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
 }
 
 /** Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity. */
-/** @caps (!io !fs !exec) */
+/** @caps (!io !fs !exec !try) */
 export function xavRunCheckEncoder(comp: string, td: string): unknown {
   const [ok, msg, skipMsg] = xavRunCheckEncoderQuiet(comp, td);
   if ((!(skipMsg === null))) {

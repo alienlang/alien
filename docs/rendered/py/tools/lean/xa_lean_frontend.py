@@ -266,19 +266,24 @@ def xal_format_ms(dt_ns):
     frac = (tenths % 10)
     return (str(whole) + "." + str(frac))
 
-# Checks via sys-stat that a path exists and is not a directory.
-# !caps: !fs-ro
+# Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO.
+# !caps: (!fs-ro !try)
 def xal_regular_file_p(path: str) -> bool:
-    st = sys_stat(path)
-    return (al_bool((not (st is None))) and al_bool((not al_truthy(nth(3, st)))))
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
+    return (al_bool((not (st is None))) and al_bool(al_num_eq((nth(2, st) & 61440), 32768)))
 
-# Checks that a path is a regular file with any POSIX execute permission bit (0o111) set.
-# !caps: !fs-ro
+# Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set.
+# !caps: (!fs-ro !try)
 def xal_executable_p(path: str) -> bool:
-    st = sys_stat(path)
+    sr = xa_try((lambda : sys_stat(path)))
+    st = (al_at(sr, 1) if (vecp(sr) and al_eq(al_at(sr, 0), sym("ok"))) else None)
     return (
         al_bool((not (st is None))) and
-        (al_bool((not al_truthy(nth(3, st)))) and al_bool((not al_num_eq((nth(2, st) & 73), 0))))
+        (
+            al_bool(al_num_eq((nth(2, st) & 61440), 32768)) and
+            al_bool((not al_num_eq((nth(2, st) & 73), 0)))
+        )
     )
 
 # Scans backwards to strip trailing ASCII space, tab, CR, and LF bytes from a string.

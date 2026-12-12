@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 25 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -278,6 +278,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_l1_l2_cases();
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_t2_rmv_cases();
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_bsx_fpx_cases();
 
 /// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
 /// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
@@ -4449,7 +4450,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Tier-2 x86-64 raw-mv indirect tail-jump (T05) and copied gs:[0] TC mv-count/mv-roots write negatives.
 // local
 [[nodiscard]] std::vector<AlVal> xav_pol_neg_t2_rmv_cases() {
-  return std::vector<AlVal>{
+  return al_append(al_list(
     al_list(
       "t2-neg-x64-raw-mv-tail-op60",
       nullptr,
@@ -4759,6 +4760,444 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+    )
+  ), xav_pol_neg_bsx_fpx_cases());
+}
+
+/// Negative regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_bsx_fpx_cases() {
+  const auto cal = al_list(
+    "xfn_bsxc_h",
+    int64_t{0},
+    int64_t{0},
+    true,
+    sexp(
+      sexp(int64_t{0}, "xfn_bsxc_h"),
+      sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+      sexp(int64_t{21})
+    )
+  );
+  return std::vector<AlVal>{
+    al_list(
+      "bsx-neg-clob-bsr-cmovne-rsi",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_n1",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_n1"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_h"),
+              sexp(int64_t{4}, int64_t{7}, int64_t{24}),
+              sexp(int64_t{4}, int64_t{11}, int64_t{127}),
+              sexp(int64_t{139}, int64_t{6}, int64_t{7}),
+              sexp(int64_t{76}, "ne", int64_t{6}, int64_t{11}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      ),
+      "xfn_bsxc_n1@12: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ),
+    al_list(
+      "bsx-neg-clob-bsr-dead-src",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_n2",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_n2"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_h"),
+              sexp(int64_t{4}, int64_t{11}, int64_t{127}),
+              sexp(int64_t{139}, int64_t{6}, int64_t{2}),
+              sexp(int64_t{76}, "e", int64_t{6}, int64_t{11}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      ),
+      "xfn_bsxc_n2@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ),
+    al_list(
+      "bsx-neg-clob-bsr-dead-cmov-src",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_n3",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_n3"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_h"),
+              sexp(int64_t{4}, int64_t{7}, int64_t{24}),
+              sexp(int64_t{139}, int64_t{6}, int64_t{7}),
+              sexp(int64_t{76}, "e", int64_t{6}, int64_t{1}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      ),
+      "xfn_bsxc_n3@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ),
+    al_list(
+      "bsx-neg-clob-bsr-self-src",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_n4",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_n4"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_h"),
+              sexp(int64_t{4}, int64_t{11}, int64_t{127}),
+              sexp(int64_t{139}, int64_t{6}, int64_t{6}),
+              sexp(int64_t{76}, "e", int64_t{6}, int64_t{11}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      ),
+      "xfn_bsxc_n4@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ),
+    al_list(
+      "fpx-neg-unguarded-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n1"),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n1@1: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-unguarded-fma3",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n2",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n2"),
+          sexp(int64_t{215}, int64_t{0}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n2@1: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-wrong-flag-fma-for-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n3",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n3"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_avx2_fma"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9201}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9201}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n3@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-wrong-flag-f16c-for-fma",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n4",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n4"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9202}),
+          sexp(int64_t{215}, int64_t{0}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{0}, int64_t{9202}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n4@4: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-inverted-branch-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n5",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n5"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "ne", int64_t{9203}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9203}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n5@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-clobbered-flags-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n6",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n6"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{11}, int64_t{2}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9204}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9204}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n6@5: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-join-bypass-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n7",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n7"),
+          sexp(int64_t{28}, int64_t{7}, int64_t{7}),
+          sexp(int64_t{5}, "e", int64_t{9205}),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9206}),
+          sexp(int64_t{0}, int64_t{9205}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9206}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n7@7: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-unreachable-f16c",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n8",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n8"),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21}),
+          sexp(int64_t{0}, int64_t{9207}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n8@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ),
+  };
+}
+
+/// Positive regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_pos_bsx_fpx_cases() {
+  const auto cal = al_list(
+    "xfn_bsxc_hp",
+    int64_t{0},
+    int64_t{0},
+    true,
+    sexp(
+      sexp(int64_t{0}, "xfn_bsxc_hp"),
+      sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+      sexp(int64_t{21})
+    )
+  );
+  return std::vector<AlVal>{
+    al_list(
+      "bsx-pos-clob-bsr-cmove-rsi-vec-ref",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_p1",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_p1"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_hp"),
+              sexp(int64_t{4}, int64_t{7}, int64_t{24}),
+              sexp(int64_t{4}, int64_t{11}, int64_t{127}),
+              sexp(int64_t{139}, int64_t{6}, int64_t{7}),
+              sexp(int64_t{76}, "e", int64_t{6}, int64_t{11}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      )
+    ),
+    al_list(
+      "bsx-pos-clob-bsf-cmove-rsi-vec-ref",
+      nullptr,
+      xav_pol_fns_dump(
+        al_list(
+          al_list(
+            "xfn_bsxc_p2",
+            int64_t{0},
+            int64_t{0},
+            true,
+            sexp(
+              sexp(int64_t{0}, "xfn_bsxc_p2"),
+              sexp(int64_t{18}, int64_t{5}),
+              sexp(int64_t{1}, int64_t{5}, int64_t{4}),
+              sexp(int64_t{20}, int64_t{0}),
+              sexp(int64_t{12}, int64_t{4}, int64_t{8}),
+              sexp(int64_t{9}, "xfn_bsxc_hp"),
+              sexp(int64_t{4}, int64_t{7}, int64_t{24}),
+              sexp(int64_t{4}, int64_t{11}, int64_t{127}),
+              sexp(int64_t{78}, int64_t{6}, int64_t{7}),
+              sexp(int64_t{76}, "e", int64_t{6}, int64_t{11}),
+              sexp(int64_t{34}, int64_t{6}, int64_t{3}),
+              sexp(int64_t{1}, int64_t{7}, int64_t{0}),
+              sexp(int64_t{9}, "rt_b_vec_ref"),
+              sexp(int64_t{1}, int64_t{4}, int64_t{5}),
+              sexp(int64_t{19}, int64_t{5}),
+              sexp(int64_t{21})
+            )
+          ),
+          cal
+        )
+      )
+    ),
+    al_list(
+      "fpx-pos-f16c-widen-guarded-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_p1",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_p1"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9101}),
+          sexp(int64_t{225}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9101}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "fpx-pos-f16c-narrow-guarded-je",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_p2",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_p2"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_f16c"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9102}),
+          sexp(int64_t{226}, int64_t{0}, int64_t{0}, int64_t{0}),
+          sexp(int64_t{0}, int64_t{9102}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
+    ),
+    al_list(
+      "fpx-pos-fma3-guarded-cmp0-jne",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_p3",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_p3"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_avx2_fma"),
+          sexp(int64_t{10}, int64_t{1}, int64_t{0}),
+          sexp(int64_t{5}, "ne", int64_t{9103}),
+          sexp(int64_t{7}, int64_t{9104}),
+          sexp(int64_t{0}, int64_t{9103}),
+          sexp(int64_t{215}, int64_t{0}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{0}, int64_t{9104}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      )
     ),
   };
 }
@@ -4769,7 +5208,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// `push rbp; mov rbp, rsp; call trap`, whose return address fills `[rbp-8]` (over a planted word too), still verify.
 // local
 [[nodiscard]] std::vector<AlVal> xav_pol_pos_s1_nhr_fphdr_cases() {
-  return std::vector<AlVal>{
+  return al_append(al_list(
     al_list(
       "s1-pos-fphdr-leaf-trap-frame",
       true,
@@ -5025,7 +5464,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         )
       )
-    ),
-  };
+    )
+  ), xav_pol_pos_bsx_fpx_cases());
 }
 

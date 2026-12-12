@@ -544,15 +544,9 @@ private func xaBeWasmScfgNeedLbls(_ blks1: Any?, _ succs1: Any?, _ inlif: Any?, 
         let tm = xaAirBlkTerm(xaAirVBlkAt(blks1, i))
         let minJ = ((tm != nil && String(xaAirTermOp(tm)) == "switch") ? i + 1 : i + 2)
         let il = inlif[i]
-        let skipJ = (il == nil ? nil : nth(1, il))
-        return xaBeWasmScfgNeedLbls(
-            blks1,
-            succs1,
-            inlif,
-            i + 1,
-            nr,
-            xaBeWasmScfgMarkVs(succs1[i], minJ, skipJ, m)
-        )
+        let is2 = (il != nil && pairp(il.1.1.1.1))
+        let m1 = (is2 != nil ? m : xaBeWasmScfgMarkVs(succs1[i], minJ, (il == nil ? nil : nth(1, il)), m))
+        return xaBeWasmScfgNeedLbls(blks1, succs1, inlif, (is2 != nil ? i + 3 : i + 1), nr, m1)
     }
 }
 
@@ -610,7 +604,22 @@ private func xaBeWasmScfgInlifScan(_ blks1: Any?, _ bidx1: Any?, _ preds1: Any?,
             ends[mid] == nil &&
             (xaBeWasmScfgInlifTmOkP(xaAirBlkTerm(xaAirVBlkAt(blks1, mid)), bidx1, mid, join)) != nil)
         if !(ok0 != nil) {
-            return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1, nr, inlif, skip)
+            let il2 = xaBeWasmScfgInlif2Try(blks1, bidx1, preds1, lend, ends, bi, nr)
+            if il2 != nil {
+                return xaBeWasmScfgInlifScan(
+                    blks1,
+                    bidx1,
+                    preds1,
+                    lend,
+                    ends,
+                    i + 3,
+                    nr,
+                    inlif.merging([bi: il2]) { _, new in new },
+                    (skip.merging([bi + 1: true]) { _, new in new }).merging([bi + 2: true]) { _, new in new }
+                )
+            } else {
+                return xaBeWasmScfgInlifScan(blks1, bidx1, preds1, lend, ends, i + 1, nr, inlif, skip)
+            }
         } else {
             let args = xaAirTermArgs(tm)
             let bt = nth(1, args)
@@ -677,42 +686,46 @@ private func xaBeWasmScfgEmitMidTerm(_ tm: Any?, _ mid: Any?, _ join: Any?, _ fx
     }
 }
 
-/// Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond (`select` when pure 1-param, else `if 64`).
+/// Emit block `bi` together with its inlined 1-arm or 2-arm diamond (`select` when pure 1-param, else `if 64`).
 func xaBeWasmScfgEmitInlif(_ blks: Any?, _ bi: Any?, _ il: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    let mid = nth(0, il)
-    let join = nth(1, il)
-    let ej = nth(2, il)
-    let invP = nth(3, il)
-    let b0 = xaAirVBlkAt(blks, bi)
-    let i0 = xaAirBlkInsts(b0)
-    let r0 = xaBeWasmEmitInsts(i0, 0, xaAirVNinsts(i0), bi, fx_2, mc, acc)
-    let bm = xaAirVBlkAt(blks, mid)
-    let c0 = nth(0, xaAirTermArgs(xaAirBlkTerm(b0)))
-    let sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.1, r0.0)
-    if sel != nil {
-        return sel
+    if pairp(il.1.1.1.1) {
+        return xaBeWasmScfgEmitInlif2(blks, bi, il, fx_2, mc, acc)
     } else {
-        let r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.1, r0.0)
-        let r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.1, r1.0)
-        let im = xaAirBlkInsts(bm)
-        let r3 = xaBeWasmEmitInsts(
-            im,
-            0,
-            xaAirVNinsts(im),
-            mid,
-            fx_2.merging(["cur-bi": mid]) { _, new in new },
-            r2.1,
-            xaObjWasmIf(64, r2.0)
-        )
-        let r4 = xaBeWasmScfgEmitMidTerm(
-            xaAirBlkTerm(bm),
-            mid,
-            join,
-            fx_2.merging(["cur-bi": mid]) { _, new in new },
-            r3.1,
-            r3.0
-        )
-        return (xaObjWasmEnd(r4.0), r4.1)
+        let mid = nth(0, il)
+        let join = nth(1, il)
+        let ej = nth(2, il)
+        let invP = nth(3, il)
+        let b0 = xaAirVBlkAt(blks, bi)
+        let i0 = xaAirBlkInsts(b0)
+        let r0 = xaBeWasmEmitInsts(i0, 0, xaAirVNinsts(i0), bi, fx_2, mc, acc)
+        let bm = xaAirVBlkAt(blks, mid)
+        let c0 = nth(0, xaAirTermArgs(xaAirBlkTerm(b0)))
+        let sel = xaBeWasmScfgTrySelect(bm, join, ej, c0, invP, fx_2, r0.1, r0.0)
+        if sel != nil {
+            return sel
+        } else {
+            let r1 = xaBeWasmEdgeCopy(ej, join, fx_2, r0.1, r0.0)
+            let r2 = xaBeWasmPushBrCond(c0, invP, fx_2, r1.1, r1.0)
+            let im = xaAirBlkInsts(bm)
+            let r3 = xaBeWasmEmitInsts(
+                im,
+                0,
+                xaAirVNinsts(im),
+                mid,
+                fx_2.merging(["cur-bi": mid]) { _, new in new },
+                r2.1,
+                xaObjWasmIf(64, r2.0)
+            )
+            let r4 = xaBeWasmScfgEmitMidTerm(
+                xaAirBlkTerm(bm),
+                mid,
+                join,
+                fx_2.merging(["cur-bi": mid]) { _, new in new },
+                r3.1,
+                r3.0
+            )
+            return (xaObjWasmEnd(r4.0), r4.1)
+        }
     }
 }
 
@@ -4059,6 +4072,8 @@ private func xaBeWasmP6PeepDedupSelftest() -> Any? {
         fatalError("p6 dedup M2 collapsed mutable data: " + formatSexp(al))
     } else if !(al["xstr_2"] == "xstr_1" && al["xbw_df64_1"] == "xbw_df64_0") {
         fatalError("p6 dedup M2 missed immutable dedup: " + formatSexp(al))
+    } else if !(xaBeWasmWave2Selftest() != nil) {
+        fatalError("wasm wave2 selftest failed")
     } else {
         return true
     }
@@ -4592,6 +4607,8 @@ private func xaBeWasmPeepBytes(_ xs: Any?, _ prevOp: Any?, _ cstk: Any?, _ acc: 
                 } else {
                     return xaBeWasmPeepI64Const(rest, acc)
                 }
+            } else if op == 167 {
+                return xaBeWasmPeepWrapExt(rest, acc)
             } else if (op == 172 || op == 173) {
                 let m0 = xaBeWasmPeepExtZ(rest, acc)
                 if m0 != nil {
@@ -4672,11 +4689,11 @@ private func xaBeWasmPeepBytes(_ xs: Any?, _ prevOp: Any?, _ cstk: Any?, _ acc: 
     }
 }
 
-/// Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
+/// Run sound post-lowering bytecode peepholes, common-suffix hoisting, and dead-void-block stripping on a resolved Wasm body.
 func xaBeWasmPeepOpt(_ body: Any?, _ np: Any?) -> Any? {
     let b0 = xaBeWasmPeepCopyFwd(body, np)
     let cnt = xaBeWasmPeepCount(b0, [:], [:], [:])
-    let b1 = xaBeWasmPeepDeadRw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil)
+    let b1 = xaBeWasmHoistBlkSuf(xaBeWasmPeepDeadRw(b0, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), nil))
     let b2 = xaBeWasmPeepBytes(b1, nil, nil, nil)
     return xaBeWasmPeepDeadBlocks(b2)
 }
@@ -5087,7 +5104,7 @@ private func xaBeWasmFinishOne(_ r: Any?, _ tidx: Any?, _ amap: Any?, _ thunks: 
     let cp = xaBeWasmColorLocalsMap(rw.0, np, nth(1, r), nth(3, r))
     let crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(cp.0), np, stubM)
     let cmap = cp.1
-    let lr = xaObjWasmPpRelocal(crev, np, nth(3, r))
+    let lr = xaBeWasmRelocalFreq(crev, np, nth(3, r))
     let nspec = (pairp(r.1.1.1.1.1) ? nth(5, r) : nil)
     let crev2 = (nspec == nil ? crev : xaBeWasmPatchNat(crev, np, xaObjWasmLen(lr.0), nspec))
     let lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, lr.1, np) : lr.1)

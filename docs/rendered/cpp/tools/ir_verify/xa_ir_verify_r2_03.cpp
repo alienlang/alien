@@ -1551,12 +1551,15 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         const auto s = xav_i3(ins);
         const auto db = xav_bitm(d);
         const auto sb = xav_bitm(s);
+        const auto bsx_p = xav_amir_bsx_cmove_p(ins, prev_ins);
+        const auto a0 = al_if(al_truthy(bsx_p), [&]() { return xav_i2(prev_ins); }, [&]() { return d; });
+        const auto a0b = xav_bitm(a0);
         const auto amask = al_at_c<3>(st);
         const auto aux = al_at_c<8>(st);
         const auto fpm = al_at_c<10>(st);
         const auto clr = (al_shl(db, int64_t{21}) | al_shl(db, int64_t{37}));
-        const auto set_a = al_if((xav_amir_adr_reg_p(d, amask, aux, fpm, cd) || xav_amir_adr_reg_p(s, amask, aux, fpm, cd)), [&]() { return al_shl(db, int64_t{21}); }, [&]() { return int64_t{0}; });
-        const auto set_p = al_if(((xav_cd_ptr60(cd) & (db | sb)) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_shl(db, int64_t{37}); });
+        const auto set_a = al_if((xav_amir_adr_reg_p(a0, amask, aux, fpm, cd) || xav_amir_adr_reg_p(s, amask, aux, fpm, cd)), [&]() { return al_shl(db, int64_t{21}); }, [&]() { return int64_t{0}; });
+        const auto set_p = al_if(((xav_cd_ptr60(cd) & (a0b | sb)) == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_shl(db, int64_t{37}); });
         return (al_if(((cd & clr) == int64_t{0}), [&]() { return cd; }, [&]() { return (cd & (clr ^ int64_t{-1})); }) | (set_a | set_p));
       }
       case int64_t{40}:

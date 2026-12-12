@@ -2259,7 +2259,7 @@ func xalT9cDesugar(forms any) XalRespair {
 
 // Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 // Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xalResolveLean(explicit any) any {
 	if (!(explicit == nil)) {
 		if alTruthy(xalExecutableP(explicit)) {
@@ -3702,7 +3702,7 @@ func xalStPreludeJob(tmpDir string, suffix string, imports []string, body string
 
 // Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
 // local
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 func xalStCheckPreludeResult(job any, ex any) bool {
 	rc := nth(0, ex)
 	out := nth(1, ex)
@@ -3724,7 +3724,7 @@ func xalStCheckPreludeResult(job any, ex any) bool {
 
 // Compile a prelude stage that is alone on the critical path.
 // local
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 func xalStRunPreludeJob(leanBin any, tmpDir any, job any, threads any, importP any) bool {
 	return xalStCheckPreludeResult(
 		job,
@@ -3766,7 +3766,7 @@ func xalStPreludeSiblingJobs(tmpDir string, parts []struct{ Head string; Tail st
 
 // Validate every sibling artifact before the aggregate module imports any of them.
 // local
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 func xalStPreludeSiblingsOkP(jobs any, results any) bool {
 	return ((jobs == nil) ||
 		alTruthy(func() any {

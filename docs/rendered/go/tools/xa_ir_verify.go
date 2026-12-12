@@ -648,7 +648,7 @@ func xavFileImportsP(lp string) bool {
 
 // Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 // binary, like every other default helper of this tool).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xavSiblingCli(comp string) *string {
 	i := xavLastSlash(comp, alWrap((alLen(comp) - 1)))
 	p1 := func() any {
@@ -672,7 +672,7 @@ func xavSiblingCli(comp string) *string {
 
 // Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 // repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xavLibDir(cfg XaiCfgMap) *string {
 	if (!(alGet(cfg, "lib-dir") == nil)) {
 		return alNarrow[*string](alGet(cfg, "lib-dir"))
@@ -680,7 +680,18 @@ func xavLibDir(cfg XaiCfgMap) *string {
 		sd := xavSelfDir()
 		i := func() any { if (sd == nil) { return -1 }; return xavLastSlash(sd, alWrap((alLen(sd) - 1))) }()
 		p := func() any { if (i > 0) { return alCat(alSub(sd, 0, i), "/lib") }; return "" }()
-		st := func() any { if (alLen(p) > 0) { return sysStat(p) }; return nil }()
+		sr := func() any {
+			if (alLen(p) > 0) {
+				return xaTry(
+					func() any {
+						return sysStat(p)
+					},
+				)
+			} else {
+				return nil
+			}
+		}()
+		st := func() any { if (vecp(sr) && alEq(alAt(sr, 0), alSym("ok"))) { return alAt(sr, 1) }; return nil }()
 		if ((!(st == nil)) && alTruthy(nth(3, st))) {
 			return p
 		} else {
@@ -901,15 +912,24 @@ func xavCtAddAnnots(cfg XaiCfgMap) struct{ Head bool; Tail any } {
 	} else if ((f == nil) || (!alTruthy(xavFileExistsP(f)))) {
 		return struct{ Head bool; Tail any }{Head: nil, Tail: "--ct-check-all requires an existing --file <aln>"}
 	} else {
-		specs, decl, orph := xavCtAnnots(xavSplitLines(readFile(f)), 0, 0, "", nil, nil, nil, 0)
-		if (orph < 0) {
-			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(alWrap((0 - orph))), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")}
-		} else if (orph > 0) {
-			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")}
-		} else if (specs == nil) {
-			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)}
+		rf := xaTry(
+			func() string {
+				return readFile(f)
+			},
+		)
+		if (!(vecp(rf) && alEq(alAt(rf, 0), alSym("ok")))) {
+			return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: cannot read ", f, ": ", alStr(func() any { if vecp(rf) { return alAt(rf, 1) }; return rf }()))}
 		} else {
-			return struct{ Head bool; Tail any }{Head: true, Tail: alPut(alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), specs)), "ct-declass", xavAppendFast(decl, alGet(cfg, "ct-declass")))}
+			specs, decl, orph := xavCtAnnots(xavSplitLines(alAt(rf, 1)), 0, 0, "", nil, nil, nil, 0)
+			if (orph < 0) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(alWrap((0 - orph))), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")}
+			} else if (orph > 0) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: ", f, ":", alStr(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")}
+			} else if (specs == nil) {
+				return struct{ Head bool; Tail any }{Head: nil, Tail: alCat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)}
+			} else {
+				return struct{ Head bool; Tail any }{Head: true, Tail: alPut(alPut(cfg, "ct-specs", xavAppendFast(alGet(cfg, "ct-specs"), specs)), "ct-declass", xavAppendFast(decl, alGet(cfg, "ct-declass")))}
+			}
 		}
 	}
 }
@@ -1011,6 +1031,10 @@ func xavRunElfMirMode(cfg XaiCfgMap, t0 any) int64 {
 		alTruthy(alGet(cfg, "ct-specs")) ||
 		alTruthy(alGet(cfg, "ct-all"))) {
 		return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode")
+	} else if (!alTruthy(xavFileExistsP(elf))) {
+		return xavErr(alCat("ELF file not found: ", elf))
+	} else if (!alTruthy(xavFileExistsP(mir))) {
+		return xavErr(alCat("MIR dump not found: ", mir))
 	} else if (!alTruthy(xavExecutableP(comp))) {
 		return xavErr(alCat("encoder compiler not executable: ", comp))
 	} else {
@@ -1033,13 +1057,24 @@ func xavRunElfMirMode(cfg XaiCfgMap, t0 any) int64 {
 // (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 // `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
 // local
-// !caps: (!io !fs-ro !exec)
+// !caps: (!io !fs-ro !exec !try)
 func xavRunX64EdgeTableMode(cfg XaiCfgMap, t0 any) int64 {
 	rows := xavX64LowerEdges()
 	err0 := xavX64LowerEdgesErr(rows)
 	img := alGet(cfg, "image")
 	uerr := func() any { if (alEqual(err0, "") && (img == nil)) { return xavFpreDecoderUnitTests() }; return "" }()
-	lay := func() any { if ((img == nil) || (!alTruthy(xavFileExistsP(img)))) { return nil }; return xavElfImageLayout(readFile(img)) }()
+	imgRf := func() any {
+		if ((img == nil) || (!alTruthy(xavFileExistsP(img)))) {
+			return nil
+		} else {
+			return xaTry(
+				func() string {
+					return readFile(img)
+				},
+			)
+		}
+	}()
+	lay := func() any { if (vecp(imgRf) && alEq(alAt(imgRf, 0), alSym("ok"))) { return xavElfImageLayout(alAt(imgRf, 1)) }; return nil }()
 	err := func() any {
 		if (!(alEqual(err0, ""))) {
 			return err0

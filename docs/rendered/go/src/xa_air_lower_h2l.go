@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5486,6 +5486,29 @@ func xaAirR2RefineEdge(pblk any, bname any, lenM any, defM any, st any) any {
 					return st
 				} else if (alTruthy(isT) && alEqual(cop, "l.ult") && alEq(xaAirVOpTag(nth(0, cas)), alSym("var"))) {
 					return xaAirR2AddUlt(xaAirVOpArg1(nth(0, cas)), nth(1, cas), lenM, defM, rm, um, wm)
+				} else if (alTruthy(isF) && alEqual(cop, "l.ult") && alEq(xaAirVOpTag(nth(0, cas)), alSym("var"))) {
+					vx := xaAirVOpArg1(nth(0, cas))
+					lim := nth(1, cas)
+					ivx := alGet(rm, vx)
+					lk := xaAirR2UltKey(lim, lenM)
+					if ((!(lk == nil)) && (!(ivx == nil)) && (!(alHead(ivx) == nil)) && (alHead(ivx) >= 0)) {
+						um1 := alPut(um, alCat("ge:", alCat(vx, alCat(":", lk))), true)
+						rm1 := func() any {
+							if alEq(xaAirVOpTag(lim), alSym("imm-i")) {
+								ni := xaAirR2IvInter(ivx, alCons(xaAirVOpArg1(lim), nil))
+								if (ni == nil) {
+									return rm
+								} else {
+									return alPut(rm, vx, ni)
+								}
+							} else {
+								return rm
+							}
+						}()
+						return []any{rm1, um1, wm}
+					} else {
+						return st
+					}
 				} else if (alEq(xaAirVOpTag(nth(0, cas)), alSym("var")) &&
 					alEq(xaAirVOpTag(nth(1, cas)), alSym("imm-i")) &&
 					alTruthy(xaAirS3FixnumP(xaAirVOpArg1(nth(1, cas)))) &&
@@ -5543,12 +5566,42 @@ func xaAirR2EvalCmp(op any, as any, rm any, um any, wm any, lenM any, defM any) 
 				if alHas(um, alCat(vx, ":", lk)) {
 					return 1
 				} else {
-					bo := xaAirR2BaseOff(vx, defM)
-					w := alGet(wm, alCat(alHead(bo), ":", lk))
-					if ((!(w == nil)) && (alHead(w) == 0) && (alTail(bo) >= 0) && (alTail(bo) <= alTail(w))) {
-						return 1
+					ai := alGet(defM, vx)
+					geFalse := alAnd(
+						(!(ai == nil)),
+						func() any {
+							return alAnd(
+								alEqual(alStr(xaAirInstOp(ai)), "l.add"),
+								func() any {
+									return alAnd(
+										(xaListLen(xaAirInstArgs(ai)) == 2),
+										func() any {
+											return func() any {
+												x0 := nth(0, xaAirInstArgs(ai))
+												x1 := nth(1, xaAirInstArgs(ai))
+												return ((alEqual(x1, b) &&
+														alEq(xaAirVOpTag(x0), alSym("var")) &&
+														alHas(um, alCat("ge:", alCat(xaAirVOpArg1(x0), alCat(":", lk))))) ||
+													(alEqual(x0, b) &&
+														alEq(xaAirVOpTag(x1), alSym("var")) &&
+														alHas(um, alCat("ge:", alCat(xaAirVOpArg1(x1), alCat(":", lk))))))
+											}()
+										},
+									)
+								},
+							)
+						},
+					)
+					if alTruthy(geFalse) {
+						return 0
 					} else {
-						return -1
+						bo := xaAirR2BaseOff(vx, defM)
+						w := alGet(wm, alCat(alHead(bo), ":", lk))
+						if ((!(w == nil)) && (alHead(w) == 0) && (alTail(bo) >= 0) && (alTail(bo) <= alTail(w))) {
+							return 1
+						} else {
+							return -1
+						}
 					}
 				}
 			} else {
@@ -6005,162 +6058,6 @@ func xaAirR2ChApply(blocks []any, b int64, nb int64, edits any, appM any, acc an
 			}
 		}()
 		return xaAirR2ChApply(blocks, alWrap((b + 1)), nb, edits, appM, alCons(b1, acc))
-	}
-}
-
-// SLP load-pairing helpers: non-trapping allowlist (register-only pure ops + same-base `f64` loads proven in-bounds via `(len-is L)`).
-func xaAirR2vF64LimScan(fs any, ln int64, hasK any) int64 {
-	if (fs == nil) {
-		if (alTruthy(hasK) && (ln > 0)) {
-			return alWrap((11 + alWrap((8 * ln))))
-		} else {
-			return -1
-		}
-	} else {
-		f := alHead(fs)
-		if (pairp(f) &&
-			alEqual(alStr(alHead(f)), "len-is") &&
-			pairp(alTail(f)) &&
-			numberp(alHead(alTail(f))) &&
-			alTruthy(xaAirS3FixnumP(alHead(alTail(f))))) {
-			return xaAirR2vF64LimScan(alTail(fs), alHead(alTail(f)), hasK)
-		} else if (pairp(f) &&
-			alEqual(alStr(alHead(f)), "kind") &&
-			pairp(alTail(f)) &&
-			alEqual(alStr(alHead(alTail(f))), "f64-vec")) {
-			return xaAirR2vF64LimScan(alTail(fs), ln, true)
-		} else {
-			return xaAirR2vF64LimScan(alTail(fs), ln, hasK)
-		}
-	}
-}
-
-// local
-func xaAirR2vNoStoreP(insts []any, i int64, end int64, base any, blim int64) any {
-	if (i >= end) {
-		return true
-	} else {
-		ins := alVecRef(insts, i)
-		op := alStr(xaAirInstOp(ins))
-		as := xaAirInstArgs(ins)
-		ok := alOr(
-			xaAirR2vRoPureP(op),
-			func() any {
-				return alAnd(
-					(blim > 0),
-					func() any {
-						return alAnd(
-							alEqual(op, "l.load"),
-							func() any {
-								return alAnd(
-									(xaListLen(as) == 3),
-									func() any {
-										return alAnd(
-											alEq(xaAirVOpTag(nth(0, as)), alSym("imm-type")),
-											func() any {
-												return alAnd(
-													alEqual(alStr(xaAirVOpArg1(nth(0, as))), "f64"),
-													func() any {
-														return alAnd(
-															alEq(xaAirVOpTag(nth(1, as)), alSym("var")),
-															func() any {
-																return alAnd(
-																	alEqual(xaAirVOpArg1(nth(1, as)), base),
-																	func() any {
-																		return alAnd(
-																			alEq(xaAirVOpTag(nth(2, as)), alSym("imm-i")),
-																			func() any {
-																				return alAnd(
-																					xaAirS3FixnumP(xaAirVOpArg1(nth(2, as))),
-																					func() any {
-																						return ((xaAirVOpArg1(nth(2, as)) >= 11) && (alWrap((xaAirVOpArg1(nth(2, as)) + 8)) <= blim))
-																					},
-																				)
-																			},
-																		)
-																	},
-																)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		if alTruthy(ok) {
-			return xaAirR2vNoStoreP(insts, alWrap((i + 1)), end, base, blim)
-		} else {
-			return nil
-		}
-	}
-}
-
-func xaAirR2vBuildLdMaps(ks any, wantLd any, posM any, insts any, vt any, p0M any, p1M any) any {
-	if (ks == nil) {
-		return alCons(p0M, p1M)
-	} else {
-		pr := alGet(wantLd, alHead(ks))
-		p0 := alHead(pr)
-		p1 := alTail(pr)
-		i0 := alGet(posM, p0)
-		i1 := alGet(posM, p1)
-		a0 := func() any { if (i0 == nil) { return nil }; return xaAirInstArgs(alVecRef(insts, i0)) }()
-		base := func() any { if (a0 == nil) { return "" }; return xaAirVOpArg1(nth(1, a0)) }()
-		d0 := func() any { if (a0 == nil) { return -1 }; return xaAirVOpArg1(nth(2, a0)) }()
-		blim0 := func() any { if (a0 == nil) { return -1 }; return xaAirR2vF64LimScan(xaAirVValFacts(base, vt), -1, nil) }()
-		blim := func() any { if ((blim0 > 0) && (d0 >= 11) && (alWrap((d0 + 16)) <= blim0)) { return blim0 }; return -1 }()
-		ok := alAnd(
-			(!(i0 == nil)),
-			func() any {
-				return alAnd(
-					(!(i1 == nil)),
-					func() any {
-						return alAnd(
-							(i0 < i1),
-							func() any {
-								return alAnd(
-									(!(alHas(p0M, p0))),
-									func() any {
-										return alAnd(
-											(!(alHas(p1M, p0))),
-											func() any {
-												return alAnd(
-													(!(alHas(p0M, p1))),
-													func() any {
-														return alAnd(
-															(!(alHas(p1M, p1))),
-															func() any {
-																return xaAirR2vNoStoreP(insts, alWrap((i0 + 1)), i1, base, blim)
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		return xaAirR2vBuildLdMaps(
-			alTail(ks),
-			wantLd,
-			posM,
-			insts,
-			vt,
-			func() any { if alTruthy(ok) { return alPut(p0M, p0, p1) }; return p0M }(),
-			func() any { if alTruthy(ok) { return alPut(p1M, p1, true) }; return p1M }(),
-		)
 	}
 }
 

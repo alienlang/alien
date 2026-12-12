@@ -3726,6 +3726,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return ((c0 & notw) | xav_bitm(xav_i1(ins)));
     }
+  } else if (al_truthy(xav_amir_bsx_cmove_p(ins, prev_ins))) {
+    if ((c0 & (xav_bitm(xav_i2(prev_ins)) | xav_bitm(xav_i3(ins)))) == int64_t{0}) {
+      return (c0 & notw);
+    } else {
+      return ((c0 & notw) | xav_bitm(xav_i2(ins)));
+    }
   } else if (op == int64_t{76}) {
     if ((c0 & (xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins)))) == int64_t{0}) {
       return c0;

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1215,14 +1215,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 225n:
         case 226n:
         {
-          return al_or(
-            xavCheckFpxInst(ins, fnName, idx, op, alen),
-            () => (
-              al_truthy(xavBoptsFpxP(bopts))
-                ? null
-                : (fnName + "@" + al_str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
-            )
-          );
+          return xavCheckFpxInst(ins, fnName, idx, op, alen);
         }
         case 217n:
         case 218n:
@@ -1765,6 +1758,455 @@ export function xavAmirCheckBoundsLoop<V>(insts: readonly unknown[], idx: bigint
     } else {
       return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP, bopts);
     }
+  }
+}
+
+/** True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof. */
+// local
+function xavAmirHasFpxOpP(insts: readonly unknown[]): boolean {
+  if ((insts === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = head(head(insts));
+    return (
+      al_bool((op === 215n)) ||
+      (al_bool((op === 216n)) || (al_bool((op === 225n)) || al_bool((op === 226n))))
+    );
+  })())) {
+    return true;
+  } else {
+    return xavAmirHasFpxOpP(tail(insts));
+  }
+}
+
+/** Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`. */
+// local
+function xavFpxRmGet(rm: bigint, r: bigint): bigint {
+  return ((rm >> (al_wrap((r << 1n)) & 63n)) & 3n);
+}
+
+/** Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`). */
+// local
+function xavFpxRmSet(rm: bigint, r: bigint, v: bigint): bigint {
+  const sh = al_wrap((r << 1n));
+  return ((rm & (al_wrap((3n << (sh & 63n))) ^ 4294967295n)) | al_wrap((v << (sh & 63n))));
+}
+
+/** Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`. */
+// local
+function xavFpxRmClrMask(rm: bigint, wmask: bigint, r: bigint): bigint {
+  if (((rm === 0n) || (wmask === 0n) || (r >= 16n))) {
+    return rm;
+  } else if (((wmask & 1n) === 0n)) {
+    return xavFpxRmClrMask(rm, (wmask >> 1n), al_wrap((r + 1n)));
+  } else {
+    return xavFpxRmClrMask(xavFpxRmSet(rm, r, 0n), (wmask >> 1n), al_wrap((r + 1n)));
+  }
+}
+
+/** Pointwise intersection of two packed feature-flag register maps `ra` and `rb`. */
+// local
+function xavFpxRmMeet(ra: bigint, rb: bigint, r: bigint, acc: bigint): bigint {
+  if (((ra === 0n) || (rb === 0n) || (r >= 16n))) {
+    return acc;
+  } else {
+    const va = xavFpxRmGet(ra, r);
+    const vb = xavFpxRmGet(rb, r);
+    return xavFpxRmMeet(ra, rb, al_wrap((r + 1n)), (((va > 0n) && (va === vb)) ? xavFpxRmSet(acc, r, va) : acc));
+  }
+}
+
+/** Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point. */
+// local
+function xavFpxSmMeet(a: ReadonlyMap<unknown, unknown>, b: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const va = (a.get(k) ?? null);
+    const vb = (b.get(k) ?? null);
+    return xavFpxSmMeet(a, b, tail(ks), (((!(va === null)) && al_equal(va, vb)) ? mapPut(acc, k, va) : acc));
+  }
+}
+
+/** Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`. */
+// local
+function xavFpxSmKill(sm: ReadonlyMap<unknown, unknown>, ks: readonly unknown[], wdisp: bigint, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const d = head(ks);
+    return xavFpxSmKill(sm, tail(ks), wdisp, (
+      ((d < al_wrap((wdisp + 8n))) && (al_wrap((d + 8n)) > wdisp))
+        ? acc
+        : mapPut(acc, d, (sm.get(d) ?? null))
+    ));
+  }
+}
+
+/** True when MIR opcode `op` never modifies EFLAGS on x86-64. */
+// local
+function xavFpxKeepFlagsP(op: bigint): boolean {
+  switch (op) {
+    case 0n:
+    case 1n:
+    case 2n:
+    case 3n:
+    case 4n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 17n:
+    case 18n:
+    case 19n:
+    case 79n:
+    case 80n:
+    case 142n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts). */
+// local
+function xavFpxKeepSmP(op: bigint): boolean {
+  switch (op) {
+    case 0n:
+    case 1n:
+    case 2n:
+    case 4n:
+    case 5n:
+    case 6n:
+    case 7n:
+    case 10n:
+    case 11n:
+    case 12n:
+    case 13n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 31n:
+    case 32n:
+    case 33n:
+    case 34n:
+    case 35n:
+    case 36n:
+    case 76n:
+    case 79n:
+    case 80n:
+    case 82n:
+    case 83n:
+    case 85n:
+    case 86n:
+    case 87n:
+    case 88n:
+    case 89n:
+    case 90n:
+    case 91n:
+    case 92n:
+    case 93n:
+    case 94n:
+    case 95n:
+    case 97n:
+    case 140n:
+    case 141n:
+    case 163n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`. */
+// local
+function xavAmirFpxStep(st: readonly unknown[], ins: readonly unknown[]): readonly unknown[] {
+  const op = head(ins);
+  const gm = al_at(st, 0n);
+  const rm = al_at(st, 1n);
+  const sm = al_at(st, 2n);
+  const cc = al_at(st, 3n);
+  switch (op) {
+    case 0n:
+    {
+      return st;
+    }
+    case 16n:
+    {
+      const d = xavI1(ins);
+      const lbl = xavI2(ins);
+      const fid = (al_equal(lbl, "rt_has_avx2_fma") ? 1n : (al_equal(lbl, "rt_has_f16c") ? 2n : 0n));
+      const sm1 = (((d === 4n) || (d === 5n)) ? new Map() : sm);
+      return [gm, xavFpxRmSet(rm, d, fid), sm1, cc];
+    }
+    case 1n:
+    {
+      const d = xavI1(ins);
+      const s = xavI2(ins);
+      const sm1 = (((d === 4n) || (d === 5n)) ? new Map() : sm);
+      return [gm, xavFpxRmSet(rm, d, xavFpxRmGet(rm, s)), sm1, cc];
+    }
+    case 3n:
+    {
+      const b = xavI1(ins);
+      const disp = xavI2(ins);
+      const s = xavI3(ins);
+      if (((b === 5n) && al_truthy(fixnump(disp)))) {
+        const v = xavFpxRmGet(rm, s);
+        const sm0 = ((al_len(sm) === 0n) ? sm : xavFpxSmKill(sm, mapKeys(sm), disp, new Map()));
+        return [gm, rm, ((v > 0n) ? mapPut(sm0, disp, v) : sm0), cc];
+      } else {
+        return [gm, rm, new Map(), cc];
+      }
+    }
+    case 2n:
+    {
+      const d = xavI1(ins);
+      const b = xavI2(ins);
+      const disp = xavI3(ins);
+      const v = (((b === 5n) && al_truthy(fixnump(disp))) ? al_map_get_or(sm, disp, 0n) : 0n);
+      const sm1 = (((d === 4n) || (d === 5n)) ? new Map() : sm);
+      return [gm, xavFpxRmSet(rm, d, v), sm1, cc];
+    }
+    case 28n:
+    {
+      const r1 = xavI1(ins);
+      const r2 = xavI2(ins);
+      return [gm, rm, sm, (al_equal(r1, r2) ? xavFpxRmGet(rm, r1) : 0n)];
+    }
+    case 10n:
+    {
+      return [gm, rm, sm, (al_equal(xavI2(ins), 0n) ? xavFpxRmGet(rm, xavI1(ins)) : 0n)];
+    }
+    case 9n:
+    case 59n:
+    {
+      return [gm, 0n, new Map(), 0n];
+    }
+    default:
+    {
+      const [_rm, wmask, _xr, _xw] = xavAmirRwMasks(ins);
+      const rm1 = xavFpxRmClrMask(rm, wmask, 0n);
+      const sm1 = ((((wmask & 48n) === 0n) && al_truthy(xavFpxKeepSmP(op))) ? sm : new Map());
+      const cc1 = (al_truthy(xavFpxKeepFlagsP(op)) ? cc : 0n);
+      return [gm, rm1, sm1, cc1];
+    }
+  }
+}
+
+/** Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`. */
+// local
+function xavAmirFpxProp(dst: bigint, st: readonly unknown[], states: readonly unknown[], wl: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
+  if (((dst < 0n) || (dst >= al_len(states)))) {
+    return cons(states, wl);
+  } else {
+    const cur = al_at(states, dst);
+    if ((cur === null)) {
+      return cons(vecSet(states, dst, st), cons(dst, wl));
+    } else {
+      const gm = (al_at(cur, 0n) & al_at(st, 0n));
+      const rm = xavFpxRmMeet(al_at(cur, 1n), al_at(st, 1n), 0n, 0n);
+      const sm = (
+        ((al_len(al_at(cur, 2n)) === 0n) || (al_len(al_at(st, 2n)) === 0n))
+          ? new Map()
+          : xavFpxSmMeet(al_at(cur, 2n), al_at(st, 2n), mapKeys(al_at(cur, 2n)), new Map())
+      );
+      const cc = ((al_at(cur, 3n) === al_at(st, 3n)) ? al_at(cur, 3n) : 0n);
+      const jn = [gm, rm, sm, cc];
+      if (al_equal(jn, cur)) {
+        return cons(states, wl);
+      } else {
+        return cons(vecSet(states, dst, jn), cons(dst, wl));
+      }
+    }
+  }
+}
+
+/** Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`. */
+// local
+function xavAmirFpxPropList(tgts: readonly unknown[], st: readonly unknown[], states: readonly unknown[], wl: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
+  if ((tgts === null)) {
+    return cons(states, wl);
+  } else {
+    const r = xavAmirFpxProp(head(tgts), st, states, wl);
+    return xavAmirFpxPropList(tail(tgts), st, r[0], r[1]);
+  }
+}
+
+/** Collect instruction indices of all jump-table targets listed in `jtbls`. */
+// local
+function xavAmirFpxJtblIdxs(jtbls: unknown, l2i: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(jtbls))) {
+    return acc;
+  } else {
+    const jt = head(jtbls);
+    return xavAmirFpxJtblIdxs(tail(jtbls), l2i, (pairp(jt) ? xavAmirFpxJtblLbls(tail(jt), l2i, acc) : acc));
+  }
+}
+
+/** Append resolved local indices for one jump table's target label list `lbls`. */
+// local
+function xavAmirFpxJtblLbls(lbls: unknown, l2i: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+  if ((!pairp(lbls))) {
+    return acc;
+  } else {
+    const k = xavLblKey(head(lbls));
+    return xavAmirFpxJtblLbls(tail(lbls), l2i, (l2i.has(k) ? cons((l2i.get(k) ?? null), acc) : acc));
+  }
+}
+
+/** Build label->index map `l2i` over instruction vector `iv[i..n)`. */
+// local
+function xavAmirFpxIndexLbls(iv: readonly unknown[], i: bigint, n: bigint, l2i: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((i >= n)) {
+    return l2i;
+  } else {
+    const ins = al_at(iv, i);
+    return xavAmirFpxIndexLbls(iv, al_wrap((i + 1n)), n, ((head(ins) === 0n) ? mapPut(l2i, xavLblKey(xavI1(ins)), i) : l2i));
+  }
+}
+
+/** Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers). */
+// local
+function xavAmirFpxExtraEntries(iv: readonly unknown[], i: bigint, n: bigint, l2i: ReadonlyMap<unknown, unknown>, acc: readonly unknown[]): readonly unknown[] {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_at(iv, i);
+    if ((head(ins) === 15n)) {
+      const k = xavLblKey(xavI2(ins));
+      return xavAmirFpxExtraEntries(iv, al_wrap((i + 1n)), n, l2i, (l2i.has(k) ? cons((l2i.get(k) ?? null), acc) : acc));
+    } else {
+      return xavAmirFpxExtraEntries(iv, al_wrap((i + 1n)), n, l2i, acc);
+    }
+  }
+}
+
+/** Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`. */
+// local
+function xavAmirFpxWl(wl: readonly unknown[], iv: readonly unknown[], n: bigint, l2i: ReadonlyMap<unknown, unknown>, jtIdxs: readonly unknown[], states: readonly unknown[]): readonly unknown[] {
+  if ((wl === null)) {
+    return states;
+  } else {
+    const i = head(wl);
+    const rem = tail(wl);
+    const st = al_at(states, i);
+    const ins = al_at(iv, i);
+    const op = head(ins);
+    const st1 = xavAmirFpxStep(st, ins);
+    const cc0 = al_at(st, 3n);
+    if ((op === 21n)) {
+      return xavAmirFpxWl(rem, iv, n, l2i, jtIdxs, states);
+    } else if ((op === 7n)) {
+      const k = xavLblKey(xavI1(ins));
+      const r = (l2i.has(k) ? xavAmirFpxProp((l2i.get(k) ?? null), st1, states, rem) : cons(states, rem));
+      return xavAmirFpxWl(r[1], iv, n, l2i, jtIdxs, r[0]);
+    } else if (((op === 8n) || (op === 60n))) {
+      const r = xavAmirFpxPropList(jtIdxs, st1, states, rem);
+      return xavAmirFpxWl(r[1], iv, n, l2i, jtIdxs, r[0]);
+    } else if (((op === 5n) || (op === 6n))) {
+      const ccs = xavI1(ins);
+      const k = xavLblKey(xavI2(ins));
+      const stT = (
+        (al_equal(ccs, "ne") && (cc0 > 0n))
+          ? [(al_at(st1, 0n) | cc0), al_at(st1, 1n), al_at(st1, 2n), 0n]
+          : st1
+      );
+      const stF = (
+        (al_equal(ccs, "e") && (cc0 > 0n))
+          ? [(al_at(st1, 0n) | cc0), al_at(st1, 1n), al_at(st1, 2n), 0n]
+          : st1
+      );
+      const r1 = xavAmirFpxProp(al_wrap((i + 1n)), stF, states, rem);
+      const r2 = (l2i.has(k) ? xavAmirFpxProp((l2i.get(k) ?? null), stT, r1[0], r1[1]) : r1);
+      return xavAmirFpxWl(r2[1], iv, n, l2i, jtIdxs, r2[0]);
+    } else if (((op === 9n) && al_truthy(xavTrapLabelP(xavI1(ins))))) {
+      return xavAmirFpxWl(rem, iv, n, l2i, jtIdxs, states);
+    } else {
+      const r = xavAmirFpxProp(al_wrap((i + 1n)), st1, states, rem);
+      return xavAmirFpxWl(r[1], iv, n, l2i, jtIdxs, r[0]);
+    }
+  }
+}
+
+/** Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard. */
+// local
+function xavAmirFpxCheckSites(iv: readonly unknown[], states: readonly unknown[], i: bigint, n: bigint, fnName: string): string | null {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = head(al_at(iv, i));
+    const need = (((op === 215n) || (op === 216n)) ? 1n : (((op === 225n) || (op === 226n)) ? 2n : 0n));
+    if ((need === 0n)) {
+      return xavAmirFpxCheckSites(iv, states, al_wrap((i + 1n)), n, fnName);
+    } else {
+      const st = al_at(states, i);
+      const gm = ((st === null) ? 0n : al_at(st, 0n));
+      if ((!((gm & need) === 0n))) {
+        return xavAmirFpxCheckSites(iv, states, al_wrap((i + 1n)), n, fnName);
+      } else {
+        return (fnName + "@" + al_str(i) + ": numeric SIMD opcode " + al_str(op) + " requires proven " + ((need === 1n) ? "rt_has_avx2_fma" : "rt_has_f16c") + " guard or byte-grounded CPU feature evidence");
+      }
+    }
+  }
+}
+
+/** Fill vector `v` from list `xs` starting at index `i`. */
+// local
+/** @unique v: (!vec any) */
+function xavAmirFpxL2v(xs: readonly unknown[], v: readonly unknown[], i: bigint): readonly unknown[] {
+  if ((xs === null)) {
+    return v;
+  } else {
+    return xavAmirFpxL2v(tail(xs), mapPut(v, i, head(xs)), al_wrap((i + 1n)));
+  }
+}
+
+/** Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active. */
+export function xavAmirFpxGuardErr(insts: readonly unknown[], fnName: string, jtbls: unknown): string | null {
+  if ((!al_truthy(xavAmirHasFpxOpP(insts)))) {
+    return null;
+  } else {
+    const n = xavListLen(insts);
+    const iv = xavAmirFpxL2v(insts, new Array(al_idx(n)).fill(null), 0n);
+    const l2i = xavAmirFpxIndexLbls(iv, 0n, n, new Map());
+    const jtIdxs = xavAmirFpxJtblIdxs(jtbls, l2i, null);
+    const seeds = cons(0n, xavAmirFpxExtraEntries(iv, 0n, n, l2i, null));
+    const r0 = xavAmirFpxPropList(seeds, [0n, 0n, new Map(), 0n], new Array(al_idx(n)).fill(null), null);
+    const states = xavAmirFpxWl(r0[1], iv, n, l2i, jtIdxs, r0[0]);
+    return xavAmirFpxCheckSites(iv, states, 0n, n, fnName);
   }
 }
 
@@ -5414,6 +5856,15 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
     } else {
       return (m0 | b);
     }
+  })() : (al_truthy(xavAmirBsxCmoveP(ins, prevIns)) ? (() => {
+    const b = xavBit(nth(2n, ins));
+    const s = nth(2n, prevIns);
+    const treg = nth(3n, ins);
+    if (((m0 & (xavBit(s) | xavBit(treg))) === 0n)) {
+      return (m0 & ((b ^ 65535n) & 65535n));
+    } else {
+      return (m0 | b);
+    }
   })() : ((op === 76n) ? (() => {
     const d = nth(2n, ins);
     const s = nth(3n, ins);
@@ -5422,7 +5873,7 @@ function xavAmirLlblStep(ins: readonly unknown[], prevIns: unknown, fpm: XaiFpMa
     } else {
       return m0;
     }
-  })() : ((!((rmask & m0) === 0n)) ? (m0 | wmask) : (m0 & ((wmask ^ 65535n) & 65535n))))))))))))));
+  })() : ((!((rmask & m0) === 0n)) ? (m0 | wmask) : (m0 & ((wmask ^ 65535n) & 65535n)))))))))))))));
   const e0 = al_map_get_or(fpm, 37n, 0n);
   const [e1, pm] = xavAmirElblStep(ins, prevIns, e0, rmask, wmask, l2b, codeLbls);
   const m2 = (m1 | pm);
@@ -5595,6 +6046,14 @@ function xavAmirElblStep(ins: readonly unknown[], prevIns: unknown, e0: bigint, 
     const b = xavBit(nth(1n, ins));
     const e1 = (e0 & notw);
     return [(((e0 & xavBit(nth(2n, ins))) === 0n) ? e1 : (e1 | b)), 0n];
+  } else if (al_truthy(xavAmirBsxCmoveP(ins, prevIns))) {
+    const b = xavBit(nth(2n, ins));
+    const s = nth(2n, prevIns);
+    const treg = nth(3n, ins);
+    const e1 = (e0 & notw);
+    const sE = al_bool((!((e0 & xavBit(s)) === 0n)));
+    const tE = al_bool((!((e0 & xavBit(treg)) === 0n)));
+    return [(al_truthy(tE) ? (e1 | b) : e1), (al_truthy(sE) ? b : 0n)];
   } else if ((op === 76n)) {
     const b = xavBit(nth(2n, ins));
     return [(((e0 & (b | xavBit(nth(3n, ins)))) === 0n) ? e0 : (e0 | b)), 0n];

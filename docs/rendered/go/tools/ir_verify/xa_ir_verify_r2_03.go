@@ -810,19 +810,22 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 		s := xavI3(ins)
 		db := xavBitm(d)
 		sb := xavBitm(s)
+		bsxP := xavAmirBsxCmoveP(ins, prevIns)
+		a0 := func() any { if alTruthy(bsxP) { return xavI2(prevIns) }; return d }()
+		a0b := xavBitm(a0)
 		amask := alAt(st, 3)
 		aux := alAt(st, 8)
 		fpm := alAt(st, 10)
 		clr := (alWrap(alShl(db, 21)) | alWrap(alShl(db, 37)))
 		setA := func() any {
-			if (alTruthy(xavAmirAdrRegP(d, amask, aux, fpm, cd)) ||
+			if (alTruthy(xavAmirAdrRegP(a0, amask, aux, fpm, cd)) ||
 				alTruthy(xavAmirAdrRegP(s, amask, aux, fpm, cd))) {
 				return alWrap(alShl(db, 21))
 			} else {
 				return 0
 			}
 		}()
-		setP := func() any { if ((xavCdPtr60(cd) & (db | sb)) == 0) { return 0 }; return alWrap(alShl(db, 37)) }()
+		setP := func() any { if ((xavCdPtr60(cd) & (a0b | sb)) == 0) { return 0 }; return alWrap(alShl(db, 37)) }()
 		return (func() any { if ((cd & clr) == 0) { return cd }; return (cd & (clr ^ -1)) }() | (setA | setP))
 	case 40, 42, 44, 120, 187, 246, 247:
 		rsp := alAt(st, 0)

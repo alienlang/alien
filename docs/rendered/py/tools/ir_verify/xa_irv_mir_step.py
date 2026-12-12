@@ -3372,7 +3372,7 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
         elif ((nth(3, fent) is None) and (not al_truthy(xav_amir_has_guard_p(insts, req_frame)))):
             return (fn_name + ": missing entry stack guard (gs:[504])")
         else:
-            return xav_amir_check_bounds_loop(
+            berr = xav_amir_check_bounds_loop(
                 insts,
                 0,
                 fn_name,
@@ -3382,6 +3382,12 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
                 strict_p,
                 bopts
             )
+            if (not (berr is None)):
+                return berr
+            elif al_truthy(xav_bopts_fpx_p(bopts)):
+                return None
+            else:
+                return xav_amir_fpx_guard_err(insts, fn_name, (nth(5, fent) if al_num_eq(flen, 6) else None))
 
 # Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 # maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 83 fns, 6 structs | 21 effectful]
+// [Alien pure view (cpp) | 86 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 
 #include <any>
@@ -706,28 +706,50 @@ struct StoreHandles;
   }
 }
 
+/// Reverse-prepend an i64 prefix onto tail in O(1) stack.
+// local
+[[nodiscard]] std::vector<int64_t> rev_i64_onto(std::vector<int64_t> pre, std::vector<int64_t> tail) {
+  if (al_list_empty(pre)) {
+    return tail;
+  } else {
+    return rev_i64_onto(al_tail(pre), al_cons(al_head(pre), tail));
+  }
+}
+
+/// Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack).
+// local
+[[nodiscard]] std::vector<int64_t> voters_add_go(std::vector<int64_t> vs, int64_t id, std::vector<int64_t> pre) {
+  if (al_list_empty(vs)) {
+    return rev_i64_onto(pre, std::vector<int64_t>{id});
+  } else if (al_head(vs) == id) {
+    return rev_i64_onto(pre, vs);
+  } else if (id < al_head(vs)) {
+    return rev_i64_onto(pre, al_cons(id, vs));
+  } else {
+    return voters_add_go(al_tail(vs), id, al_cons(al_head(vs), pre));
+  }
+}
+
 /// Insert id into sorted voter list vs without duplicates.
 [[nodiscard]] std::vector<int64_t> voters_add(std::vector<int64_t> vs, int64_t id) {
+  return voters_add_go(vs, id, {});
+}
+
+/// Tail-recursive removal of id from voter list vs (O(1) stack).
+// local
+[[nodiscard]] std::vector<int64_t> voters_rem_go(std::vector<int64_t> vs, int64_t id, std::vector<int64_t> pre) {
   if (al_list_empty(vs)) {
-    return std::vector<int64_t>{id};
+    return al_reverse(pre);
   } else if (al_head(vs) == id) {
-    return vs;
-  } else if (id < al_head(vs)) {
-    return al_cons(id, vs);
+    return rev_i64_onto(pre, al_tail(vs));
   } else {
-    return al_cons(al_head(vs), voters_add(al_tail(vs), id));
+    return voters_rem_go(al_tail(vs), id, al_cons(al_head(vs), pre));
   }
 }
 
 /// Remove id from voter list vs.
 [[nodiscard]] std::vector<int64_t> voters_rem(std::vector<int64_t> vs, int64_t id) {
-  if (al_list_empty(vs)) {
-    return {};
-  } else if (al_head(vs) == id) {
-    return al_tail(vs);
-  } else {
-    return al_cons(al_head(vs), voters_rem(al_tail(vs), id));
-  }
+  return voters_rem_go(vs, id, {});
 }
 
 /// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.

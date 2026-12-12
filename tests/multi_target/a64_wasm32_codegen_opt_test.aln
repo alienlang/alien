@@ -88,6 +88,69 @@
        "inst.exports._start();\n"
        "process.stdout.write(out.join(''));\n"))
 
+;; Pure JS boundary-trap test for Wasm32 `__wasm_memcpy` and `__wasm_memset` single-check guards.
+(def- mem-bounds-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "const raw = fs.readFileSync(process.argv[2]);\n"
+       "function uleb(b, p){ let r=0,s=0,x; do{ x=b[p++]; r|=(x&127)<<s; s+=7; }while(x&128); return [r>>>0, p]; }\n"
+       "function encU(v){ const o=[]; do{ let b=v&127; v>>>=7; if(v) b|=128; o.push(b); }while(v); return o; }\n"
+       "let p=8, mcIdx=-1, msIdx=-1, expStart=-1, expEnd=-1;\n"
+       "while(p<raw.length){\n"
+       "  const id=raw[p++]; let sz; [sz,p]=uleb(raw,p); const end=p+sz;\n"
+       "  if(id===7){ expStart=p; expEnd=end; }\n"
+       "  if(id===0){\n"
+       "    let nl,q; [nl,q]=uleb(raw,p); const nm=Buffer.from(raw.subarray(q,q+nl)).toString('utf8'); q+=nl;\n"
+       "    if(nm==='name'){\n"
+       "      while(q<end){\n"
+       "        const sid=raw[q++]; let ssz; [ssz,q]=uleb(raw,q); const send=q+ssz;\n"
+       "        if(sid===1){\n"
+       "          let cnt; [cnt,q]=uleb(raw,q);\n"
+       "          for(let i=0;i<cnt;i++){\n"
+       "            let idx,fl; [idx,q]=uleb(raw,q); [fl,q]=uleb(raw,q);\n"
+       "            const fn=Buffer.from(raw.subarray(q,q+fl)).toString('utf8'); q+=fl;\n"
+       "            if(fn==='__wasm_memcpy') mcIdx=idx;\n"
+       "            if(fn==='__wasm_memset') msIdx=idx;\n"
+       "          }\n"
+       "        }\n"
+       "        q=send;\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  p=end;\n"
+       "}\n"
+       "if(mcIdx<0||msIdx<0) throw new Error('missing memcpy/memset in name section: '+mcIdx+','+msIdx);\n"
+       "function mkExp(name, idx){ const nb=Buffer.from(name); return [...encU(nb.length),...nb,0,...encU(idx)]; }\n"
+       "let [ec,ep]=uleb(raw,expStart);\n"
+       "const newExpBody=Buffer.from([...encU(ec+2),...raw.subarray(ep,expEnd),...mkExp('__t_mc',mcIdx),...mkExp('__t_ms',msIdx)]);\n"
+       "const preEnd=expStart-1-encU(expEnd-expStart).length;\n"
+       "const patched=Buffer.concat([raw.subarray(0,preEnd),Buffer.from([7,...encU(newExpBody.length)]),newExpBody,raw.subarray(expEnd)]);\n"
+       "const wasi={ args_sizes_get(){return 0;}, args_get(){return 0;}, environ_sizes_get(){return 0;}, environ_get(){return 0;},\n"
+       "  fd_write(){return 0;}, fd_read(){return 8;}, fd_close(){return 0;}, fd_fdstat_get(){return 8;}, fd_seek(){return 0;},\n"
+       "  fd_prestat_get(){return 8;}, fd_prestat_dir_name(){return 8;}, clock_time_get(){return 0;}, random_get(){return 0;}, proc_exit(){} };\n"
+       "const inst=await WebAssembly.instantiate(await WebAssembly.compile(patched),{wasi_snapshot_preview1:wasi});\n"
+       "const mem=inst.exports.memory, mc=inst.exports.__t_mc, ms=inst.exports.__t_ms;\n"
+       "const lim=BigInt(mem.buffer.byteLength)-4096n, hi=lim+4096n;\n"
+       "const u8=new Uint8Array(mem.buffer);\n"
+       "function mustPass(lbl, fn){ try{ fn(); }catch(e){ throw new Error('PASS failed '+lbl+': '+e); } }\n"
+       "function mustTrap(lbl, fn){ let ok=false; try{ fn(); }catch(_){ ok=true; } if(!ok) throw new Error('TRAP missed '+lbl); }\n"
+       "mustPass('ms len=0', ()=>ms(0n, 90, 0n));\n"
+       "mustPass('ms len<0', ()=>ms(0n, 90, -5n));\n"
+       "mustPass('ms exact hi', ()=>{ ms(hi-16n, 0x5a, 16n); if(u8[Number(hi-1n)]!==0x5a) throw new Error('bad byte'); });\n"
+       "mustTrap('ms hi+1', ()=>ms(hi-16n, 0x5a, 17n));\n"
+       "mustTrap('ms guard 4095', ()=>ms(4095n, 0x5a, 1n));\n"
+       "mustTrap('ms wrap u64max', ()=>ms(0xffffffffffffffffn, 0x5a, 1n));\n"
+       "mustTrap('ms len>lim', ()=>ms(4096n, 0x5a, lim+1n));\n"
+       "mustPass('mc len=0', ()=>mc(0n, 0n, 0n));\n"
+       "mustPass('mc len<0', ()=>mc(0n, 0n, -1n));\n"
+       "mustPass('mc exact dst hi', ()=>{ u8[4096]=0x3c; mc(hi-8n, 4096n, 8n); if(u8[Number(hi-8n)]!==0x3c) throw new Error('bad copy'); });\n"
+       "mustTrap('mc dst hi+1', ()=>mc(hi-8n, 4096n, 9n));\n"
+       "mustPass('mc exact src hi', ()=>mc(4096n, hi-8n, 8n));\n"
+       "mustTrap('mc src hi+1', ()=>mc(4096n, hi-8n, 9n));\n"
+       "mustTrap('mc dst guard', ()=>mc(4095n, 4096n, 1n));\n"
+       "mustTrap('mc src guard', ()=>mc(4096n, 4095n, 1n));\n"
+       "mustTrap('mc len>lim', ()=>mc(4096n, 4096n, lim+1n));\n"
+       "console.log('MEM_BOUNDS_OK');\n"))
+
 ;; Shared parity workload exercising Wasm32 + AArch64 optimizations: u8/i32/i64/f64 indexed loads/stores,
 ;; negative indexing, bitmask multi-use masks, rotations, mul-add/sub, tag checks, strbuf pushes, and GC64K churn.
 (def- corpus-src () -> str
@@ -179,6 +242,23 @@
        "           (nacc (fxand (fx+ (fx* acc 31) (fxand top 65535)) 2147483647))\n"
        "           ((b1 !i64-vec) (if (fx<= nsz 0) buf (gpheap-dn-sb buf 0 0 nsz last))))\n"
        "      (sb-heap-pop b1 nsz nacc))))\n"
+       "(def- wave2-mix ((i i64) (n i64) (lo int) (hi int)) -> int\n"
+       "  (if (fx>= i n) (u64-xor lo hi)\n"
+       "    (let* ((a (u64 (fx+ (fx* i 131) 17)))\n"
+       "           (b (u64 (fx+ (fx* i 977) 3)))\n"
+       "           (p (u64* a b))\n"
+       "           (ph (u64-mulhi a b))\n"
+       "           (nlo (u64+ lo p))\n"
+       "           (c (if (u64< nlo lo) (u64 1) (u64 0)))\n"
+       "           (nhi (u64+ (u64+ hi ph) c))\n"
+       "           (d (if (not (fx< (fxshl i 2) 120)) (fx+ i 5) (fx- i 3))))\n"
+       "      (wave2-mix (fx+ i 1) n (u64-xor nlo (u64 d)) nhi))))\n"
+       ";; Left-operand shifted cmp pin: (len s) is re-tagged with lsl #3 before a branching compare (CC must swap).\n"
+       "(def- lenpin ((i i64) (n i64) (a i64) (b i64)) -> i64\n"
+       "  (if (fx>= i n) (fxand (fx+ a b) 1048575)\n"
+       "    (lenpin (fx+ i 1) n\n"
+       "      (if (fx>= (len (str a)) (fxor a 0)) 8 (i32-vec-ref (i32-vec-set (i32-vec-make 2 0) 0 (fxand (fx+ a i) 2147483647)) 0))\n"
+       "      (fxand (fx+ b a) 1048575))))\n"
        "(def run-all () -> i64 !io\n"
        "  (let* ((u8v (make-u8 256 0 (u8-vec-make 256 0)))\n"
        "         (s1 (scan-u8 u8v 0 256 0))\n"
@@ -191,7 +271,8 @@
        "         (s6 (ovf-check 1152921504606846970 100))\n"
        "         (bv (mk-big 13 0 (i64-vec-make 13 0)))\n"
        "         (s8 (sb-heap-pop (sb-heap-push (i64-vec-make 128 0) 0 100 42) 100 0))\n"
-       "         (s7 (+ (jt-loop 0 0) (+ (u64-and (csel-u64 0 20 1) (u64 1048575)) (+ (hoist-loop bv 0 (len bv) 0 1000000000) s8)))))\n"
+       "         (s7 (+ (jt-loop 0 0) (+ (u64-and (csel-u64 0 20 1) (u64 1048575))\n"
+       "                (+ (hoist-loop bv 0 (len bv) 0 1000000000) (+ s8 (+ (u64-and (wave2-mix 0 64 (u64 1) (u64 2)) (u64 1048575)) (fx+ (lenpin 0 33 64 15) (lenpin -4 20 1 2)))))))))\n"
        "    (print (cat \"OPT:\" (cat (str s1) (cat \":\" (cat (str s2) (cat \":\" (cat (str s3)\n"
        "           (cat \":\" (cat (str s4) (cat \":\" (cat (str s5) (cat \":\" (cat (str s6) (cat \":\" (str s7)))))))))))))))\n"
        "    0))\n"
@@ -260,12 +341,14 @@
 (def- run-suite ((alien str) (comp str) (irv str) (work str)) -> i64 (!io !fs !exec)
   (let* ((src (join-path work "corpus.aln"))
          (rjs (join-path work "run_wasi.mjs"))
+         (bjs (join-path work "mem_bounds.mjs"))
          (_w1 (write-file src (corpus-src)))
          (_w2 (write-file rjs (wasi-runner-js)))
+         (_w3 (write-file bjs (mem-bounds-js)))
          (node (find-js-rt "NODE" "node"))
          (bun (find-js-rt "BUN" "bun"))
          (qemu (find-qemu))
-         ;; 1. Compiler unit selftest for Track B positive & hostile-negative AArch64 IR cases
+         ;; 1. Compiler unit selftests for Track A & Track B positive + hostile-negative IR/bytecode cases
          (ut (sh/exec-cmd (list comp "--call" "xa-be-a64-opt-trackb-selftest") ""))
          (f-ut (ck (and (fx= (vec-ref ut 0) 0) (equal (s/trim (vec-ref ut 1)) "t"))
                    "xa-be-a64-opt-trackb-selftest (positive + hostile-negative IR)"
@@ -274,18 +357,24 @@
          (f-ux (ck (and (fx= (vec-ref ux 0) 0) (equal (s/trim (vec-ref ux 1)) "t"))
                    "xa-be-x64-lv-setcc-ztest-selftest (setp+cmove & ztest live-flags)"
                    (cat (vec-ref ux 1) (vec-ref ux 2))))
+         (uw (sh/exec-cmd (list comp "--call" "xa-be-wasm-wave2-selftest") ""))
+         (f-uw (ck (and (fx= (vec-ref uw 0) 0) (equal (s/trim (vec-ref uw 1)) "t"))
+                   "xa-be-wasm-wave2-selftest (positive + hostile-negative Wasm)"
+                   (cat (vec-ref uw 1) (vec-ref uw 2))))
          ;; 2. Native x86-64 -O1 == -O2 baseline
          (n1 (build-run-bin alien src (join-path work "nat_o1") (list "-O1") nil))
          (want (cdr n1))
          (f-n1 (ck (and (car n1) (string-eq-at want 0 "OPT:")) (cat "x86-64 -O1 baseline: " want) want))
          (n2 (build-run-bin alien src (join-path work "nat_o2") (list "-O2" "--verify-ir") nil))
          (f-n2 (ck (and (car n2) (equal (cdr n2) want)) "x86-64 -O2 --verify-ir == -O1" (cdr n2)))
-         ;; 3. Wasm32 -O2 --verify-ir on default, compact+strip, no-tail-call, embedded, GC64K (Node + Bun)
-         (fw1 (check-wasm-mode alien src (join-path work "w_o2.wasm") (list "-O2" "--verify-ir") rjs node bun want "wasm32 -O2"))
+         ;; 3. Wasm32 -O2 --verify-ir on default, compact+strip, no-tail-call+no-eh, embedded, GC64K (Node + Bun)
+         (w-o2 (join-path work "w_o2.wasm"))
+         (fw1 (check-wasm-mode alien src w-o2 (list "-O2" "--verify-ir") rjs node bun want "wasm32 -O2"))
          (fw2 (check-wasm-mode alien src (join-path work "w_cmp.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact")
                                rjs node bun want "wasm32 -O2 --wasm-strip --wasm-compact"))
-         (fw3 (check-wasm-mode alien src (join-path work "w_ntc.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--wasm-no-tail-call")
-                               rjs node bun want "wasm32 -O2 compact --wasm-no-tail-call"))
+         (fw3 (check-wasm-mode alien src (join-path work "w_ntc.wasm")
+                               (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--wasm-no-tail-call" "--wasm-no-eh")
+                               rjs node bun want "wasm32 -O2 compact --wasm-no-tail-call --wasm-no-eh"))
          (fw4 (check-wasm-mode alien src (join-path work "w_emb.wasm") (list "-O2" "--verify-ir" "--wasm-embedded")
                                rjs node bun want "wasm32 -O2 --wasm-embedded"))
          (fw5 (check-wasm-mode alien src (join-path work "w_gc64k.wasm") (list "-O2" "--verify-ir" "--wasm-strip" "--wasm-compact" "--gc-size" "65536")
@@ -293,6 +382,17 @@
          (fo1 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") nil "notc_mutual"))
          (fo2 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-embedded") nil "emb_mutual"))
          (fo3 (check-wasm-notc-ovf alien work rjs node (list "-O2" "--wasm-no-tail-call") t "notc_clo"))
+         ;; 3b. Live __wasm_memcpy/__wasm_memset exact memory-bounds pass/trap verification (Node + Bun)
+         (fb1 (if (null node) 0
+                (let ((r (sh/exec-cmd (list node bjs w-o2) "")))
+                  (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
+                      "node wasm32 __wasm_memcpy/__wasm_memset exact bounds & traps"
+                      (cat (vec-ref r 1) (vec-ref r 2))))))
+         (fb2 (if (null bun) 0
+                (let ((r (sh/exec-cmd (list bun bjs w-o2) "")))
+                  (ck (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "MEM_BOUNDS_OK"))
+                      "bun wasm32 __wasm_memcpy/__wasm_memset exact bounds & traps"
+                      (cat (vec-ref r 1) (vec-ref r 2))))))
          ;; 4. Wasm32 -O2 --verify-ir on stdlib unicode.aln (ptw_hd -5 offset regression guard)
          (uc (sh/exec-cmd (list alien "-O2" "--target" "wasm32-wasip1" "--verify-ir" "--caps" "none" "--lib-dir" "lib"
                                 "--file" "lib/unicode.aln" "--out-obj" (join-path work "unicode_lib.wasm")) ""))
@@ -314,7 +414,7 @@
          (f-irv (ck (fx= (vec-ref ir-v 0) 0)
                     "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)"
                     (cat (vec-ref ir-v 1) (vec-ref ir-v 2)))))
-    (fx+ f-ut (fx+ f-ux (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ f-uc (fx+ f-a64 f-irv))))))))))))))))
+    (fx+ f-ut (fx+ f-ux (fx+ f-uw (fx+ f-n1 (fx+ f-n2 (fx+ fw1 (fx+ fw2 (fx+ fw3 (fx+ fw4 (fx+ fw5 (fx+ fo1 (fx+ fo2 (fx+ fo3 (fx+ fb1 (fx+ fb2 (fx+ f-uc (fx+ f-a64 f-irv)))))))))))))))))))
 
 ;; Entrypoint creating an isolated workspace and running all Wasm32 + AArch64 codegen regression checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

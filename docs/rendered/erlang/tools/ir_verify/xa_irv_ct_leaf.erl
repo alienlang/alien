@@ -3724,29 +3724,41 @@ xcl_run_syms(S, Arch, Syms, Names, Req, Ok, Cnt) ->
     end.
 
 %% --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-% !caps: (!io !fs-ro)
+% !caps: (!io !fs-ro !try)
 % -spec xcl_run_elf(string(), any()) -> boolean().
 xcl_run_elf(Path, Want) ->
-    S = read_file(Path),
-    Pe = xcl_elf(S),
-    case is_list(Pe) of
+    Rf = al_try(fun() -> read_file(Path) end),
+    case (not ((is_tuple(Rf) andalso element(1, Rf) =:= al_vec) andalso (al_at(Rf, 0) =:= ok))) of
         true ->
-            print(("CT-LEAF FAIL " ++ Path ++ ": " ++ Pe)),
+            print(
+                ("CT-LEAF FAIL " ++ Path ++ ": read error: " ++ al_str(case (is_tuple(Rf) andalso element(1, Rf) =:= al_vec) of
+                    true -> al_at(Rf, 1);
+                    false -> Rf
+                end))
+            ),
             nil;
         false ->
-            Arch = al_at(Pe, 0),
-            Syms = al_at(Pe, 1),
-            R = case (Want =:= nil orelse Want =:= []) of
-                true -> xcl_run_syms(S, Arch, Syms, xcl_known_leaves(Arch), nil, true, 0);
-                false -> xcl_run_syms(S, Arch, Syms, Want, true, true, 0)
-            end,
-            print(
-                ("CT-LEAF SUMMARY " ++ Arch ++ " " ++ Path ++ ": " ++ al_str(al_cdr(R)) ++ " leaves audited, " ++ case al_truthy(al_car(R)) of
-                    true -> "all pass";
-                    false -> "FAIL"
-                end)
-            ),
-            case al_truthy(al_car(R)) of true -> (al_cdr(R) > 0); false -> nil end
+            S = al_at(Rf, 1),
+            Pe = xcl_elf(S),
+            case is_list(Pe) of
+                true ->
+                    print(("CT-LEAF FAIL " ++ Path ++ ": " ++ Pe)),
+                    nil;
+                false ->
+                    Arch = al_at(Pe, 0),
+                    Syms = al_at(Pe, 1),
+                    R = case (Want =:= nil orelse Want =:= []) of
+                        true -> xcl_run_syms(S, Arch, Syms, xcl_known_leaves(Arch), nil, true, 0);
+                        false -> xcl_run_syms(S, Arch, Syms, Want, true, true, 0)
+                    end,
+                    print(
+                        ("CT-LEAF SUMMARY " ++ Arch ++ " " ++ Path ++ ": " ++ al_str(al_cdr(R)) ++ " leaves audited, " ++ case al_truthy(al_car(R)) of
+                            true -> "all pass";
+                            false -> "FAIL"
+                        end)
+                    ),
+                    case al_truthy(al_car(R)) of true -> (al_cdr(R) > 0); false -> nil end
+            end
     end.
 
 %% --ct-leaf-hex <hex>: audit a raw instruction stream for arch under the policy of leaf name nm (default: pointer
@@ -3851,6 +3863,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

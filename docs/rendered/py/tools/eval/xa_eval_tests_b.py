@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 33 effectful]
+# effects: sys-exec=3
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -9,6 +10,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
@@ -24,8 +26,15 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Dispatches a single built-in self-test suite by short name across all 18 verification suites.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -3048,6 +3057,38 @@ def xae_parity_t7_types_vector_lengths_and_aliases():
         else None
     )
 
+# Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_parity_cli_eval_file_hardening() -> bool:
+    mk = sys_exec(["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX"], "")
+    raw_td = (nth(1, mk) if al_num_eq(nth(0, mk), 0) else "")
+    td = (
+        al_sub(raw_td, 0, al_wrap((al_len(raw_td) - 1)))
+        if ((al_len(raw_td) > 0) and al_num_eq(al_at(raw_td, al_wrap((al_len(raw_td) - 1))), 10))
+        else raw_td
+    )
+    if al_num_eq(al_len(td), 0):
+        return None
+    else:
+        fifo = (td + "/in.fifo")
+        la = (td + "/loop_a")
+        lb = (td + "/loop_b")
+        f64p = (td + "/f64_main.aln")
+        _ = write_file(f64p, "(def xa-cli-main () 1.5)\n")
+        _s = sys_exec(
+            ["/bin/sh", "-c", "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"", "_", fifo, la, lb],
+            ""
+        )
+        rc_fifo = xae_cli_eval_file(fifo, "main", None, None, None)
+        rc_loop = xae_cli_eval_file(la, "main", None, None, None)
+        rc_f64 = xae_cli_eval_file(f64p, "main", None, None, None)
+        _cl = sys_exec(["/bin/rm", "-rf", "--", td], "")
+        return (
+            al_bool(al_num_eq(rc_fifo, 1)) and
+            (al_bool(al_num_eq(rc_loop, 1)) and al_bool(al_num_eq(rc_f64, 0)))
+        )
+
 # Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 # typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -3063,38 +3104,42 @@ def xae_parity_t7_types():
                                     (
                                         (
                                             (
-                                                xae_parity_t7_types_vector_lengths_and_aliases()
-                                                if al_truthy(xae_parity_t7_types_effect_headers())
+                                                (
+                                                    xae_parity_t7_types_vector_lengths_and_aliases()
+                                                    if al_truthy(xae_parity_t7_types_effect_headers())
+                                                    else None
+                                                )
+                                                if al_truthy(xae_parity_t7_types_typed_rest())
                                                 else None
                                             )
-                                            if al_truthy(xae_parity_t7_types_typed_rest())
+                                            if al_truthy(xae_parity_t7_types_unions_and_pids())
                                             else None
                                         )
-                                        if al_truthy(xae_parity_t7_types_unions_and_pids())
+                                        if al_truthy(xae_parity_t7_types_wave8_review())
                                         else None
                                     )
-                                    if al_truthy(xae_parity_t7_types_wave8_review())
+                                    if al_truthy(xae_parity_t7_types_wave8_eval())
                                     else None
                                 )
-                                if al_truthy(xae_parity_t7_types_wave8_eval())
+                                if al_truthy(xae_parity_t7_types_raw_structs())
                                 else None
                             )
-                            if al_truthy(xae_parity_t7_types_raw_structs())
+                            if al_truthy(xae_parity_t7_types_typed_representation_guards())
                             else None
                         )
-                        if al_truthy(xae_parity_t7_types_typed_representation_guards())
+                        if al_truthy(xae_parity_t7_types_typed_return_regressions())
                         else None
                     )
-                    if al_truthy(xae_parity_t7_types_typed_return_regressions())
+                    if al_truthy(xae_parity_t7_types_typed_binders())
                     else None
                 )
-                if al_truthy(xae_parity_t7_types_typed_binders())
+                if al_truthy(xae_parity_t7_types_effects())
                 else None
             )
-            if al_truthy(xae_parity_t7_types_effects())
+            if al_truthy(xae_parity_t7_types_nullable_tuple_future())
             else None
         )
-        if al_truthy(xae_parity_t7_types_nullable_tuple_future())
+        if al_truthy(xae_parity_cli_eval_file_hardening())
         else None
     )
 

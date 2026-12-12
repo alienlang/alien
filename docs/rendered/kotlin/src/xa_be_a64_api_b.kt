@@ -3441,6 +3441,22 @@ private fun xaBeA64PostPeepLoop(xs: Any?, lblM: Any?, linM: Any?, flagM: Any?, c
                     acc
                 )
             }
+            run {
+                val em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+                em != null
+            } -> {
+                val em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+                return xaBeA64PostPeepLoop(
+                    em.second,
+                    lblM,
+                    linM,
+                    flagM,
+                    callUseM,
+                    singleRetP,
+                    rawMvP,
+                    xaRevPrepend(em.first, acc)
+                )
+            }
             else -> {
                 return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, Pair(ins, acc))
             }
@@ -3647,7 +3663,8 @@ private fun xaBeA64PostPeepEx(ir: Any?, callUseM: Any?, singleRetP: Any?, rawMvP
     if (ladrP != null) {
         return ir
     } else {
-        val ir0 = xaBeA64PpValCse(ir)
+        val ir0a = xaBeA64PpValCse(ir)
+        val ir0 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir0a, safeMin))
         val sp = run {
             if (ir0 == ir) {
                 sp0
@@ -3676,8 +3693,8 @@ private fun xaBeA64PostPeepEx(ir: Any?, callUseM: Any?, singleRetP: Any?, rawMvP
         val linM = xaBeA64PeepLiveSolve(revBlks, lblM, emptyMap(), 477626369L, callUseM, 8L)
         val flagM = nth(1L, xaBeA64PeepLabelInfoEx(ir0, emptyMap(), emptyMap(), emptyMap(), emptyMap(), emptyMap()))
         val ir1 = xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, null)
-        val ir2 = xaBeA64PpFwdFpReloads(ir1, safeMin)
-        val ir3 = xaBeA64PpRePair(ir2, fpOnly, safeMin)
+        val ir2 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir1, safeMin))
+        val ir3 = xaBeA64PpFoldDeadFpSt(xaBeA64PpRePair(ir2, fpOnly, safeMin), safeMin)
         val ir4 = xaBeA64RotRun(ir3)
         val sp2 = xaBeA64PeepSplitBlksEx(
             ir4,
@@ -3736,7 +3753,45 @@ private fun xaBeA64PostPeepEx(ir: Any?, callUseM: Any?, singleRetP: Any?, rawMvP
                 )
             }
         }
-        return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+        val ir6 = xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+        val sp4 = run {
+            if (ir6 == ir5) {
+                sp3
+            } else {
+                xaBeA64PeepSplitBlksEx(
+                    ir6,
+                    0L,
+                    null,
+                    null,
+                    null,
+                    0L,
+                    0L,
+                    477630463L,
+                    477626369L,
+                    callUseM,
+                    rawMvP,
+                    null,
+                    emptyMap(),
+                    null
+                )
+            }
+        }
+        val lm4 = if (ir6 == ir5) lm3 else nth(1L, sp4)
+        val li4 = run {
+            if (ir6 == ir5) {
+                li3
+            } else {
+                xaBeA64PeepLiveSolve(
+                    if (singleRetP != null) xaBeA64PpFixRetLive(nth(0L, sp4), null) else nth(0L, sp4),
+                    lm4,
+                    emptyMap(),
+                    477626369L,
+                    callUseM,
+                    8L
+                )
+            }
+        }
+        return xaBeA64PpHoistSegBase(ir6, lm4, li4, callUseM, singleRetP, rawMvP)
     }
 }
 

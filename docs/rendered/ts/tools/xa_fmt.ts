@@ -89,7 +89,7 @@ export function xafWriteAtomic(path: string, out: string): boolean {
   }
 }
 
-/** Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`. */
+/** Safely read a regular file under `xa-try`, rejecting stat errors, directories, FIFOs, and non-regular files. */
 /** @caps (!fs-ro !try) */
 export function xafReadSourceSafe(path: string): unknown {
   const stR = xaTry(
@@ -97,21 +97,27 @@ export function xafReadSourceSafe(path: string): unknown {
       return sysStat(path);
     })
   );
-  const st = ((vecp(stR) && al_eq(al_at(stR, 0n), sym("ok"))) ? al_at(stR, 1n) : null);
-  if ((st === null)) {
-    return [null, ("cannot read " + path + ": file not found")];
-  } else if (al_truthy(nth(3n, st))) {
-    return [null, ("cannot read " + path + ": is a directory")];
+  if ((!(vecp(stR) && al_eq(al_at(stR, 0n), sym("ok"))))) {
+    return [null, ("cannot stat " + path + ": " + al_str((vecp(stR) ? al_at(stR, 1n) : stR)))];
   } else {
-    const rd = xaTry(
-      (() => {
-        return readFile(path);
-      })
-    );
-    if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")))) {
-      return [true, al_at(rd, 1n)];
+    const st = al_at(stR, 1n);
+    if ((st === null)) {
+      return [null, ("cannot read " + path + ": file not found")];
+    } else if (al_truthy(nth(3n, st))) {
+      return [null, ("cannot read " + path + ": is a directory")];
+    } else if ((!((nth(2n, st) & 61440n) === 32768n))) {
+      return [null, ("cannot read " + path + ": not a regular file")];
     } else {
-      return [null, ("cannot read " + path + ": " + al_str((vecp(rd) ? al_at(rd, 1n) : rd)))];
+      const rd = xaTry(
+        (() => {
+          return readFile(path);
+        })
+      );
+      if ((vecp(rd) && al_eq(al_at(rd, 0n), sym("ok")))) {
+        return [true, al_at(rd, 1n)];
+      } else {
+        return [null, ("cannot read " + path + ": " + al_str((vecp(rd) ? al_at(rd, 1n) : rd)))];
+      }
     }
   }
 }

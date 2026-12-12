@@ -1,4 +1,5 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 32 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 33 effectful]
+% effects: sys-exec=3
 -module(alien_mod).
 -export([xae_run_suite_by_name/1, xae_parity_state_reuse/0, xae_parity_error_wording/0, xae_test_reserved_twins/0, xae_test_parity/0, xae_parity_wave2_typing/0, xae_parity_t7_types/0, xae_run_all_suites/3, xae_run_self_test/0]).
 
@@ -3046,33 +3047,70 @@ xae_parity_t7_types_vector_lengths_and_aliases() ->
         false -> nil
     end.
 
+%% Verifies xae-cli-eval-file rejects FIFO/ELOOP without hanging or trapping and handles f64 xa-cli-main returns cleanly.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_parity_cli_eval_file_hardening() -> boolean().
+xae_parity_cli_eval_file_hardening() ->
+    Mk = sys_exec(["/bin/sh", "-c", "umask 077 && exec /usr/bin/mktemp -d /tmp/xae_cli_st.XXXXXXXX"], ""),
+    RawTd = case (al_nth(0, Mk) =:= 0) of
+        true -> al_nth(1, Mk);
+        false -> ""
+    end,
+    Td = case ((al_len(RawTd) > 0) andalso (al_at(RawTd, al_wrap((al_len(RawTd) - 1))) =:= 10)) of
+        true -> al_sub(RawTd, 0, al_wrap((al_len(RawTd) - 1)));
+        false -> RawTd
+    end,
+    case (al_len(Td) =:= 0) of
+        true -> nil;
+        false ->
+            Fifo = (Td ++ "/in.fifo"),
+            La = (Td ++ "/loop_a"),
+            Lb = (Td ++ "/loop_b"),
+            F64p = (Td ++ "/f64_main.aln"),
+            _ = write_file(F64p, "(def xa-cli-main () 1.5)\n"),
+            _S = sys_exec(
+                ["/bin/sh", "-c", "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"", "_", Fifo, La, Lb],
+                ""
+            ),
+            RcFifo = xae_cli_eval_file(Fifo, "main", nil, nil, nil),
+            RcLoop = xae_cli_eval_file(La, "main", nil, nil, nil),
+            RcF64 = xae_cli_eval_file(F64p, "main", nil, nil, nil),
+            _Cl = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
+            ((RcFifo =:= 1) andalso (RcLoop =:= 1) andalso (RcF64 =:= 0))
+    end.
+
 %% Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
 %% typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_parity_t7_types() ->
-    case al_truthy(xae_parity_t7_types_nullable_tuple_future()) of
+    case al_truthy(xae_parity_cli_eval_file_hardening()) of
         true ->
-            case al_truthy(xae_parity_t7_types_effects()) of
+            case al_truthy(xae_parity_t7_types_nullable_tuple_future()) of
                 true ->
-                    case al_truthy(xae_parity_t7_types_typed_binders()) of
+                    case al_truthy(xae_parity_t7_types_effects()) of
                         true ->
-                            case al_truthy(xae_parity_t7_types_typed_return_regressions()) of
+                            case al_truthy(xae_parity_t7_types_typed_binders()) of
                                 true ->
-                                    case al_truthy(xae_parity_t7_types_typed_representation_guards()) of
+                                    case al_truthy(xae_parity_t7_types_typed_return_regressions()) of
                                         true ->
-                                            case al_truthy(xae_parity_t7_types_raw_structs()) of
+                                            case al_truthy(xae_parity_t7_types_typed_representation_guards()) of
                                                 true ->
-                                                    case al_truthy(xae_parity_t7_types_wave8_eval()) of
+                                                    case al_truthy(xae_parity_t7_types_raw_structs()) of
                                                         true ->
-                                                            case al_truthy(xae_parity_t7_types_wave8_review()) of
+                                                            case al_truthy(xae_parity_t7_types_wave8_eval()) of
                                                                 true ->
-                                                                    case al_truthy(xae_parity_t7_types_unions_and_pids()) of
+                                                                    case al_truthy(xae_parity_t7_types_wave8_review()) of
                                                                         true ->
-                                                                            case al_truthy(xae_parity_t7_types_typed_rest()) of
+                                                                            case al_truthy(xae_parity_t7_types_unions_and_pids()) of
                                                                                 true ->
-                                                                                    case al_truthy(xae_parity_t7_types_effect_headers()) of
+                                                                                    case al_truthy(xae_parity_t7_types_typed_rest()) of
                                                                                         true ->
-                                                                                            xae_parity_t7_types_vector_lengths_and_aliases();
+                                                                                            case al_truthy(xae_parity_t7_types_effect_headers()) of
+                                                                                                true ->
+                                                                                                    xae_parity_t7_types_vector_lengths_and_aliases();
+                                                                                                false -> nil
+                                                                                            end;
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil
@@ -3160,13 +3198,36 @@ al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
 al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

@@ -573,6 +573,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
 }
+template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_print_err(const AlVal&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
@@ -1207,23 +1208,30 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
-/// Return true if a filesystem path exists according to sys-stat.
-// effects: !fs-ro
+/// Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xav_file_exists_p(std::string path) {
-  return (!al_is_null(al_sys_stat(path)));
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
+  return ((!al_is_null(st)) && ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}));
 }
 
-/// Return true if path is an existing non-directory file with any execute bit set.
-// effects: !fs-ro
+/// Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+// effects: (!fs-ro !try)
 [[nodiscard]] bool xav_executable_p(std::string path) {
-  const auto st = al_sys_stat(path);
+  const auto sr = al_try([=]() -> AlVal {
+    return al_sys_stat(path);
+  });
+  const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
   return ((!al_is_null(st)) &&
-    (!(al_truthy(al_nth(int64_t{3}, st)))) &&
+    ((al_nth(int64_t{2}, st) & int64_t{61440}) == int64_t{32768}) &&
     (!((al_nth(int64_t{2}, st) & int64_t{73}) == int64_t{0})));
 }
 
 /// Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::optional<std::string> xav_resolve_tool(std::string name) {
   if (xav_executable_p(al_cat("/usr/bin/", name))) {
     return al_cat("/usr/bin/", name);

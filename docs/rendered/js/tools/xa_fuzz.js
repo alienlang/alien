@@ -240,19 +240,30 @@ function xafPathJoin(dir, name) {
   }
 }
 
-/** Check whether a path exists on disk via sys-stat. */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP). */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xafFileExistsP(path) {
-  return al_bool((!(sysStat(path) === null)));
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
 }
 
-/** Check that a path is a non-directory entry with at least one execute mode bit set. */
-/** @param {string} path @caps !fs-ro @returns {boolean} */
+/** Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors. */
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
 function xafExecutableP(path) {
-  const st = sysStat(path);
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
   return (
     al_bool((!(st === null))) &&
-    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+    (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 73n) === 0n))))
   );
 }
 
@@ -1335,7 +1346,7 @@ function xafCuratedCases() {
 }
 
 /** Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH. */
-/** @param {(string | null)} explicit @caps (!fs-ro !exec) @returns {(string | null)} */
+/** @param {(string | null)} explicit @caps (!fs-ro !exec !try) @returns {(string | null)} */
 function xafResolveLean(explicit) {
   if ((!(explicit === null))) {
     if (al_truthy(xafExecutableP(explicit))) {
@@ -1630,7 +1641,7 @@ function xafCompileLeanPrelude(leanBin, td) {
 
 /** Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written. */
 // local
-/** @param {string} leanTool @param {string} td @param {string} caseId @param {string} lp @caps (!fs !exec) @returns {(string | null)} */
+/** @param {string} leanTool @param {string} td @param {string} caseId @param {string} lp @caps (!fs !exec !try) @returns {(string | null)} */
 function xafLeanExtractCase(leanTool, td, caseId, lp) {
   if ((!al_truthy(xafExecutableP(leanTool)))) {
     return (caseId + " Lean oracle requested but alien-lean unavailable");
@@ -2028,7 +2039,7 @@ function xafVerifyIrCase(cfg, caseId, lp) {
 }
 
 /** Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts. */
-/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} expected @caps (!fs !exec) @returns {(string | null)} */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} expected @caps (!fs !exec !try) @returns {(string | null)} */
 function xafVerifyAirEvalCase(cfg, td, caseId, lp, expected) {
   const comp = (cfg.get("compiler") ?? null);
   const airBin = (cfg.get("air-eval") ?? null);
@@ -2159,7 +2170,7 @@ function xafMBuildRun3(cfg, td, caseId, lp, cO1, cO2) {
  * first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
  */
 // local
-/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} cO2 @param {string} want @param {string} optPfx @param {string} evalPfx @caps (!fs-ro !exec) @returns {(string | null)} */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} cO2 @param {string} want @param {string} optPfx @param {string} evalPfx @caps (!fs-ro !exec !try) @returns {(string | null)} */
 function xafMOptEvalCheck(cfg, td, caseId, lp, cO2, want, optPfx, evalPfx) {
   const comp = (cfg.get("compiler") ?? null);
   const evalBin = (cfg.get("eval") ?? null);
@@ -2208,7 +2219,7 @@ function xafMOptEvalCheck(cfg, td, caseId, lp, cO2, want, optPfx, evalPfx) {
 
 /** Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips). */
 // local
-/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} src @caps (!fs !exec) @returns {[(string | null), bigint]} */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} src @caps (!fs !exec !try) @returns {[(string | null), bigint]} */
 function xafVerifyAdvCaseEx(cfg, td, caseId, lp, src) {
   const expRes = xafAdvExpectedOutput(src);
   if ((head(expRes) === null)) {
@@ -2237,7 +2248,7 @@ function xafVerifyAdvCaseEx(cfg, td, caseId, lp, src) {
 }
 
 /** Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t). */
-/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} src @caps (!fs !exec) @returns {(string | null)} */
+/** @param {XafzCfg} cfg @param {string} td @param {string} caseId @param {string} lp @param {string} src @caps (!fs !exec !try) @returns {(string | null)} */
 function xafVerifyAdvCase(cfg, td, caseId, lp, src) {
   const [err, _sk] = xafVerifyAdvCaseEx(cfg, td, caseId, lp, src);
   return err;

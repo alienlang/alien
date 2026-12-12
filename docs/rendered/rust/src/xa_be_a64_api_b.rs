@@ -3156,6 +3156,12 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
         })) {
             let ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
             xa_be_a64_post_peep_loop(cons(head(ex), tail(ex)), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
+        } else if al_truthy(&({
+            let em = xa_be_a64_pp_ext_multi(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            (!em.is_none())
+        })) {
+            let em = xa_be_a64_pp_ext_multi(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            xa_be_a64_post_peep_loop(tail(em), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(head(em), acc))
         } else {
             xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc))
         }
@@ -3373,7 +3379,8 @@ fn xa_be_a64_post_peep_ex(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p:
     if al_truthy(&(ladr_p)) {
         ir
     } else {
-        let ir0 = xa_be_a64_pp_val_cse(ir);
+        let ir0a = xa_be_a64_pp_val_cse(ir);
+        let ir0 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir0a, safe_min));
         let sp = if al_eq(ir0, ir) {
             sp0
         } else {
@@ -3414,8 +3421,8 @@ fn xa_be_a64_post_peep_ex(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p:
             )
         );
         let ir1 = xa_be_a64_post_peep_loop(ir0, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None);
-        let ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min);
-        let ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min);
+        let ir2 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min));
+        let ir3 = xa_be_a64_pp_fold_dead_fp_st(xa_be_a64_pp_re_pair(ir2, fp_only, safe_min), safe_min);
         let ir4 = xa_be_a64_rot_run(ir3);
         let sp2 = xa_be_a64_peep_split_blks_ex(
             ir4,
@@ -3478,7 +3485,45 @@ fn xa_be_a64_post_peep_ex(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p:
                 8
             )
         };
-        xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p)
+        let ir6 = xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p);
+        let sp4 = if al_eq(ir6, ir5) {
+            sp3
+        } else {
+            xa_be_a64_peep_split_blks_ex(
+                ir6,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                HashMap::new(),
+                None
+            )
+        };
+        let lm4 = (if al_eq(ir6, ir5) { lm3 } else { nth(1, sp4) });
+        let li4 = if al_eq(ir6, ir5) {
+            li3
+        } else {
+            xa_be_a64_peep_live_solve(
+                if al_truthy(&(single_ret_p)) {
+                    xa_be_a64_pp_fix_ret_live(nth(0, sp4), None)
+                } else {
+                    nth(0, sp4)
+                },
+                lm4,
+                HashMap::new(),
+                477626369,
+                call_use_m,
+                8
+            )
+        };
+        xa_be_a64_pp_hoist_seg_base(ir6, lm4, li4, call_use_m, single_ret_p, raw_mv_p)
     }
 }
 

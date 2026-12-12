@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4227,6 +4227,24 @@ def xa_air_r2_refine_edge(pblk, bname, len_m, def_m, st):
                     return st
                 elif (al_truthy(is_t) and al_equal(cop, "l.ult") and al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var"))):
                     return xa_air_r2_add_ult(xa_air_v_op_arg1(nth(0, cas)), nth(1, cas), len_m, def_m, rm, um, wm)
+                elif (al_truthy(is_f) and al_equal(cop, "l.ult") and al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var"))):
+                    vx = xa_air_v_op_arg1(nth(0, cas))
+                    lim = nth(1, cas)
+                    ivx = rm.get(vx)
+                    lk = xa_air_r2_ult_key(lim, len_m)
+                    if ((not (lk is None)) and (not (ivx is None)) and (not (head(ivx) is None)) and (head(ivx) >= 0)):
+                        um1 = map_put(um, ("ge:" + (vx + (":" + lk))), True)
+                        rm1 = (
+                            (
+                                lambda ni:
+                                    (rm if (ni is None) else map_put(rm, vx, ni))
+                            )(xa_air_r2_iv_inter(ivx, cons(xa_air_v_op_arg1(lim), None)))
+                            if al_eq(xa_air_v_op_tag(lim), sym("imm-i"))
+                            else rm
+                        )
+                        return [rm1, um1, wm]
+                    else:
+                        return st
                 elif (al_eq(xa_air_v_op_tag(nth(0, cas)), sym("var")) and
                     al_eq(xa_air_v_op_tag(nth(1, cas)), sym("imm-i")) and
                     al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, cas)))) and
@@ -4266,12 +4284,47 @@ def xa_air_r2_eval_cmp(op, as_, rm, um, wm, len_m, def_m) -> int:
                 if ((vx + ":" + lk) in um):
                     return 1
                 else:
-                    bo = xa_air_r2_base_off(vx, def_m)
-                    w = wm.get((head(bo) + ":" + lk))
-                    if ((not (w is None)) and al_num_eq(head(w), 0) and (tail(bo) >= 0) and (tail(bo) <= tail(w))):
-                        return 1
+                    ai = def_m.get(vx)
+                    ge_false = (
+                        (
+                            (
+                                (
+                                    lambda x0, x1:
+                                        (
+                                            (
+                                                al_equal(x1, b) and
+                                                (
+                                                    al_eq(xa_air_v_op_tag(x0), sym("var")) and
+                                                    al_bool((("ge:" + (xa_air_v_op_arg1(x0) + (":" + lk))) in um))
+                                                )
+                                            ) or
+                                            (
+                                                al_equal(x0, b) and
+                                                (
+                                                    al_eq(xa_air_v_op_tag(x1), sym("var")) and
+                                                    al_bool((("ge:" + (xa_air_v_op_arg1(x1) + (":" + lk))) in um))
+                                                )
+                                            )
+                                        )
+                                )(nth(0, xa_air_inst_args(ai)), nth(1, xa_air_inst_args(ai)))
+                                if al_num_eq(xa_list_len(xa_air_inst_args(ai)), 2)
+                                else None
+                            )
+                            if al_equal(str(xa_air_inst_op(ai)), "l.add")
+                            else None
+                        )
+                        if (not (ai is None))
+                        else None
+                    )
+                    if al_truthy(ge_false):
+                        return 0
                     else:
-                        return -1
+                        bo = xa_air_r2_base_off(vx, def_m)
+                        w = wm.get((head(bo) + ":" + lk))
+                        if ((not (w is None)) and al_num_eq(head(w), 0) and (tail(bo) >= 0) and (tail(bo) <= tail(w))):
+                            return 1
+                        else:
+                            return -1
             else:
                 return -1
         elif (al_equal(op, "l.lt") or al_equal(op, "l.le") or al_equal(op, "l.gt") or al_equal(op, "l.ge")):
@@ -4608,128 +4661,4 @@ def xa_air_r2_ch_apply(blocks: list[Any], b: int, nb: int, edits, app_m, acc):
             )
         )
         return xa_air_r2_ch_apply(blocks, al_wrap((b + 1)), nb, edits, app_m, cons(b1, acc))
-
-# SLP load-pairing helpers: non-trapping allowlist (register-only pure ops + same-base `f64` loads proven in-bounds via `(len-is L)`).
-def xa_air_r2v_f64_lim_scan(fs, ln: int, has_k) -> int:
-    if (fs is None):
-        if (al_truthy(has_k) and (ln > 0)):
-            return al_wrap((11 + al_wrap((8 * ln))))
-        else:
-            return -1
-    else:
-        f = head(fs)
-        if (pairp(f) and
-            al_equal(str(head(f)), "len-is") and
-            pairp(tail(f)) and
-            numberp(head(tail(f))) and
-            al_truthy(xa_air_s3_fixnum_p(head(tail(f))))):
-            return xa_air_r2v_f64_lim_scan(tail(fs), head(tail(f)), has_k)
-        elif (pairp(f) and
-            al_equal(str(head(f)), "kind") and
-            pairp(tail(f)) and
-            al_equal(str(head(tail(f))), "f64-vec")):
-            return xa_air_r2v_f64_lim_scan(tail(fs), ln, True)
-        else:
-            return xa_air_r2v_f64_lim_scan(tail(fs), ln, has_k)
-
-# local
-def xa_air_r2v_no_store_p(insts: list[Any], i: int, end: int, base, blim: int):
-    if (i >= end):
-        return True
-    else:
-        ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        as_ = xa_air_inst_args(ins)
-        ok = al_or(
-            xa_air_r2v_ro_pure_p(op),
-            lambda: (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    (
-                                        (
-                                            (
-                                                (
-                                                    al_bool((xa_air_v_op_arg1(nth(2, as_)) >= 11)) and
-                                                    al_bool((al_wrap((xa_air_v_op_arg1(nth(2, as_)) + 8)) <= blim))
-                                                )
-                                                if al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(2, as_))))
-                                                else None
-                                            )
-                                            if al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i"))
-                                            else None
-                                        )
-                                        if al_equal(xa_air_v_op_arg1(nth(1, as_)), base)
-                                        else None
-                                    )
-                                    if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))
-                                    else None
-                                )
-                                if al_equal(str(xa_air_v_op_arg1(nth(0, as_))), "f64")
-                                else None
-                            )
-                            if al_eq(xa_air_v_op_tag(nth(0, as_)), sym("imm-type"))
-                            else None
-                        )
-                        if al_num_eq(xa_list_len(as_), 3)
-                        else None
-                    )
-                    if al_equal(op, "l.load")
-                    else None
-                )
-                if (blim > 0)
-                else None
-            )
-        )
-        if al_truthy(ok):
-            return xa_air_r2v_no_store_p(insts, al_wrap((i + 1)), end, base, blim)
-        else:
-            return None
-
-def xa_air_r2v_build_ld_maps(ks, want_ld, pos_m, insts, vt, p0_m, p1_m):
-    if (ks is None):
-        return cons(p0_m, p1_m)
-    else:
-        pr = want_ld.get(head(ks))
-        p0 = head(pr)
-        p1 = tail(pr)
-        i0 = pos_m.get(p0)
-        i1 = pos_m.get(p1)
-        a0 = (None if (i0 is None) else xa_air_inst_args(al_vec_ref(insts, i0)))
-        base = ("" if (a0 is None) else xa_air_v_op_arg1(nth(1, a0)))
-        d0 = (-1 if (a0 is None) else xa_air_v_op_arg1(nth(2, a0)))
-        blim0 = (-1 if (a0 is None) else xa_air_r2v_f64_lim_scan(xa_air_v_val_facts(base, vt), -1, None))
-        blim = (blim0 if ((blim0 > 0) and (d0 >= 11) and (al_wrap((d0 + 16)) <= blim0)) else -1)
-        ok = (
-            (
-                (
-                    (
-                        (
-                            (
-                                (
-                                    xa_air_r2v_no_store_p(insts, al_wrap((i0 + 1)), i1, base, blim)
-                                    if (not (p1 in p1_m))
-                                    else None
-                                )
-                                if (not (p1 in p0_m))
-                                else None
-                            )
-                            if (not (p0 in p1_m))
-                            else None
-                        )
-                        if (not (p0 in p0_m))
-                        else None
-                    )
-                    if (i0 < i1)
-                    else None
-                )
-                if (not (i1 is None))
-                else None
-            )
-            if (not (i0 is None))
-            else None
-        )
-        return xa_air_r2v_build_ld_maps(tail(ks), want_ld, pos_m, insts, vt, (map_put(p0_m, p0, p1) if al_truthy(ok) else p0_m), (map_put(p1_m, p1, True) if al_truthy(ok) else p1_m))
 

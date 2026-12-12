@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 6 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 6 structs | 0 effectful]
 -module(acr_h3_qpack).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_encode_str/5, qpack_decode_str/6, qpack_static_count/0, qpack_static_name/1, qpack_static_val/1, qpack_static_entry/1, qpack_static_find/3, qpack_entry_size/2, qpack_table_new/2, qpack_table_new_encoder/3, qpack_table_set_cap/2, qpack_table_insert/3, qpack_table_get_abs/2, qpack_table_find/4, qpack_encode_ric/2, qpack_decode_ric/3, qpack_enc_set_cap/1, qpack_enc_insert_name_ref/5, qpack_enc_insert_literal/4, qpack_enc_duplicate/1, qpack_enc_section_ack/1, qpack_enc_stream_cancel/1, qpack_enc_ic_inc/1, qpack_enc_stream_need/2, qpack_apply_encoder_stream/2, qpack_apply_decoder_stream/2, qpack_encode_field_section_static/1, qpack_decode_field_section_static/1, qpack_table_blocked_count/1, qpack_encode_section_stream/4, qpack_encode_section_dyn/3, qpack_decode_section_dyn/2]).
 
@@ -793,7 +793,19 @@ int_truncated_bounded_p(S, Off, N, MaxVal) ->
 int_truncated_p(S, Off, N) ->
     int_truncated_bounded_p(S, Off, N, qint_max()).
 
-%% True when a string literal starting at off is truncated and its declared length fits in max-len.
+%% Maximum wire bytes for a string literal of at most max-len decoded bytes.
+%% When the Huffman H bit (bit n) is set, RFC 7541 Appendix B codes use up to 30 bits/byte + 7 pad bits.
+% local
+% -spec str_wire_max(string(), integer(), integer(), integer()) -> integer().
+str_wire_max(S, Off, N, MaxLen) ->
+    case ((Off >= 0) andalso
+        (Off < al_len(S)) andalso
+        (not ((al_at(S, Off) band al_wrap((1 bsl (N band 63)))) =:= 0))) of
+        true -> al_wrap(al_div(al_wrap((al_wrap((MaxLen * 30)) + 7)), 8));
+        false -> MaxLen
+    end.
+
+%% True when a string literal starting at off is truncated and its declared wire length fits in str-wire-max.
 % local
 % -spec str_truncated_p(string(), integer(), integer(), integer()) -> boolean().
 str_truncated_p(S, Off, N, MaxLen) ->
@@ -801,12 +813,13 @@ str_truncated_p(S, Off, N, MaxLen) ->
         true -> nil;
         false -> case (Off >= al_len(S)) of
             true -> true;
-            false -> R = qpack_decode_int(S, Off, N),
+            false -> Wmax = str_wire_max(S, Off, N, MaxLen),
+            R = qpack_decode_int(S, Off, N),
             case (R =:= nil orelse R =:= []) of
-                true -> int_truncated_bounded_p(S, Off, N, MaxLen);
+                true -> int_truncated_bounded_p(S, Off, N, Wmax);
                 false ->
                     ((al_car(R) >= 0) andalso
-                        (al_car(R) =< MaxLen) andalso
+                        (al_car(R) =< Wmax) andalso
                         (al_car(R) > al_wrap((al_len(S) - al_cdr(R)))))
             end
         end
@@ -831,7 +844,7 @@ enc_ref_name(Tbl, IsSt, Idx) ->
     end.
 
 %% Minimum total buffer length needed for a string literal at off (plus tail following bytes),
-%% 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+%% 0 when all bytes are already present, or -1 if invalid/oversized for str-wire-max.
 % local
 % -spec str_need_bytes(string(), integer(), integer(), integer(), integer()) -> integer().
 str_need_bytes(S, Off, N, MaxLen, Tail) ->
@@ -840,17 +853,18 @@ str_need_bytes(S, Off, N, MaxLen, Tail) ->
         true -> -1;
         false -> case (Off >= Slen) of
             true -> al_wrap((Off + al_wrap((1 + Tail))));
-            false -> R = qpack_decode_int(S, Off, N),
+            false -> Wmax = str_wire_max(S, Off, N, MaxLen),
+            R = qpack_decode_int(S, Off, N),
             case (R =:= nil orelse R =:= []) of
                 true ->
-                    case al_truthy(int_truncated_bounded_p(S, Off, N, MaxLen)) of
+                    case al_truthy(int_truncated_bounded_p(S, Off, N, Wmax)) of
                         true -> al_wrap((Slen + 1));
                         false -> -1
                     end;
                 false ->
                     Dlen = al_car(R),
                     Start = al_cdr(R),
-                    case ((Dlen < 0) orelse (Dlen > MaxLen)) of
+                    case ((Dlen < 0) orelse (Dlen > Wmax)) of
                         true -> -1;
                         false ->
                             Need = al_wrap((al_wrap((Start + Dlen)) + Tail)),
@@ -1183,7 +1197,7 @@ dec_stream_loop(Tbl, Buf, Off) ->
                             false -> make_qpackstreamres(Tbl, "", 514)
                         end;
                         false -> case ((al_car(R_2) =< 0) orelse
-                            (al_wrap((qpacktable_known_received(Tbl) + al_car(R_2))) > qpacktable_insert_count(Tbl))) of
+                            (al_car(R_2) > al_wrap((qpacktable_insert_count(Tbl) - qpacktable_known_received(Tbl))))) of
                             true -> make_qpackstreamres(Tbl, "", 514);
                             false -> dec_stream_loop(
                                 qpacktable_with_known_received(Tbl, al_wrap((qpacktable_known_received(Tbl) + al_car(R_2)))),

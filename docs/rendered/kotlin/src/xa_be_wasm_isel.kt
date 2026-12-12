@@ -3279,14 +3279,19 @@ fun xaBeWasmStubPeepMap(mc: Any?): Any? {
         val sn = xaBeWasmFnInfo("__wasm_shl3_ovf", mc)
         val se = xaBeWasmFnInfo("__wasm_shl3_ok", mc)
         val m2 = if (sn == null || se == null) m1 else ((m1 + ("sh3n" to nth(0L, sn))) + ("sh3e" to nth(0L, se)))
-        when {
-            (t1n == null || t1e == null || t5n == null || t5e == null || t2n == null || t2e == null) -> {
-                return m2
+        return xaBeWasmStubPeepMapExt(
+            mc,
+            run {
+                when {
+                    (t1n == null || t1e == null || t5n == null || t5e == null || t2n == null || t2e == null) -> {
+                        m2
+                    }
+                    else -> {
+                        ((((((m2 + ("t1n" to nth(0L, t1n))) + ("t1e" to nth(0L, t1e))) + ("t5n" to nth(0L, t5n))) + ("t5e" to nth(0L, t5e))) + ("t2n" to nth(0L, t2n))) + ("t2e" to nth(0L, t2e)))
+                    }
+                }
             }
-            else -> {
-                return ((((((m2 + ("t1n" to nth(0L, t1n))) + ("t1e" to nth(0L, t1e))) + ("t5n" to nth(0L, t5n))) + ("t5e" to nth(0L, t5e))) + ("t2n" to nth(0L, t2n))) + ("t2e" to nth(0L, t2e)))
-            }
-        }
+        )
     }
 }
 
@@ -3544,6 +3549,22 @@ private fun xaBeWasmPeepStubLoop(xs: Any?, stubM: Any?, outlP: Any?, cstk: Any?,
                 (ent != null && (ent.first == "ld8" || ent.first == "ld32")) -> {
                     val m = xaBeWasmPeepStubCall(ul.first, ent, ul.second, acc)
                     return xaBeWasmPeepStubLoop(m.first, stubM, outlP, cstk, ldepth, m.second)
+                }
+                (ent != null && ent.first == "rpair") -> {
+                    val m = xaBeWasmPeepRslotPair(ent, ul.second, acc)
+                    if (m != null) {
+                        return xaBeWasmPeepStubLoop(m.first, stubM, outlP, cstk, ldepth, m.second)
+                    } else {
+                        return xaBeWasmPeepStubLoop(ul.second, stubM, outlP, cstk, ldepth, xaObjWasmCall(ul.first, acc))
+                    }
+                }
+                (ent != null && ent.first == "wpair") -> {
+                    val m = xaBeWasmPeepWslotPair(ent, ul.second, acc)
+                    if (m != null) {
+                        return xaBeWasmPeepStubLoop(m.first, stubM, outlP, cstk, ldepth, m.second)
+                    } else {
+                        return xaBeWasmPeepStubLoop(ul.second, stubM, outlP, cstk, ldepth, xaObjWasmCall(ul.first, acc))
+                    }
                 }
                 (ent != null && ent.first == "pro" && ent.second != null) -> {
                     val sk = xaObjWasmPpSkipDbg(ul.second, null)
@@ -3858,7 +3879,7 @@ private fun xaBeWasmPcpPush(xs: Any?, x: Any?, stubM: Any?): Any? {
                         stubM != null &&
                         run {
                             val e = stubM[nth(2L, it)]
-                            (pairp(e) && e.first == "rslot")
+                            (pairp(e) && (e.first == "rslot" || e.first == "rpair"))
                         }) -> {
                         return Pair(xs.second, listOf(it))
                     }
@@ -4098,7 +4119,7 @@ private fun xaBeWasmPcpSinkSet(pRev: Any?, after: Any?, np: Any?, gcnt: Any?, st
 }
 
 // Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
-private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, acc: Any?, chg: Any?): Any? {
+private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk: Any?, acc: Any?, chg: Any?): Any? {
     if (xs == null) {
         return Pair(acc, chg)
     } else {
@@ -4118,7 +4139,8 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, acc:
                             }
                             op == 32L -> {
                                 ((xaBeWasmPcpDupGet(v, xs.second, acc)) != null ||
-                                    (xaBeWasmPcpSinkSet(listOf(x), xs.second, np, gcnt, stubM, acc)) != null)
+                                    (xaBeWasmPcpSinkSet(listOf(x), xs.second, np, gcnt, stubM, acc)) != null ||
+                                    (xaBeWasmPcpSink2(listOf(x), xs.second, np, gcnt, stubM, acc)) != null)
                             }
                             else -> {
                                 null
@@ -4126,35 +4148,76 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, acc:
                         }
                     }
                     if (m != null) {
-                        return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, m.second, true)
+                        return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
                     } else {
-                        return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, Pair(x, acc), chg)
+                        return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(x, acc), chg)
                     }
                 } else {
-                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, Pair(x, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(x, acc), chg)
                 }
             }
             (x == 65L || x == 66L) -> {
                 val cp0 = xaObjWasmPpCopyImm(x, xs.second, listOf(x))
                 val m = ((if (x == 66L) xaBeWasmPcpI64ne0(xs.second, acc) else null) != null ||
                     (xaBeWasmPcpDupConst(x, xs.second, acc)) != null ||
-                    (xaBeWasmPcpSinkSet(cp0.second, cp0.first, np, gcnt, stubM, acc)) != null)
+                    (xaBeWasmPcpSinkSet(cp0.second, cp0.first, np, gcnt, stubM, acc)) != null ||
+                    (xaBeWasmPcpSink2(cp0.second, cp0.first, np, gcnt, stubM, acc)) != null)
                 if (m != null) {
-                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, m.second, true)
+                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
                 } else {
                     return xaBeWasmPcpExtPass(
                         cp0.first,
                         np,
                         gcnt,
                         stubM,
+                        cstk,
                         xaBeWasmPcpEmitDbg(reverse(cp0.second), acc),
                         chg
                     )
                 }
             }
+            x == 69L -> {
+                val m = xaBeWasmPcpEqz(xs.second, cstk, acc)
+                if (m != null) {
+                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
+                } else {
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(69L, acc), chg)
+                }
+            }
+            x == 167L -> {
+                val m = xaBeWasmPeepWrapExt(xs.second, acc)
+                if (m != null) {
+                    return xaBeWasmPcpExtPass(nth(0L, m), np, gcnt, stubM, cstk, nth(2L, m), true)
+                } else {
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(167L, acc), chg)
+                }
+            }
             else -> {
                 val cp = xaObjWasmPpCopyImm(x, xs.second, Pair(x, acc))
-                return xaBeWasmPcpExtPass(cp.first, np, gcnt, stubM, cp.second, chg)
+                val cstk2 = run {
+                    when {
+                        x == 2L -> {
+                            Pair(if (pairp(xs.second) && !pairp(cadr(xs)) && cadr(xs) == 64L) 0L else 2L, cstk)
+                        }
+                        x == 3L -> {
+                            Pair(if (pairp(xs.second) && !pairp(cadr(xs)) && cadr(xs) == 64L) 1L else 2L, cstk)
+                        }
+                        (x == 4L || x == 6L) -> {
+                            Pair(2L, cstk)
+                        }
+                        (x == 11L || x == 24L) -> {
+                            if (pairp(cstk)) {
+                                cstk.second
+                            } else {
+                                null
+                            }
+                        }
+                        else -> {
+                            cstk
+                        }
+                    }
+                }
+                return xaBeWasmPcpExtPass(cp.first, np, gcnt, stubM, cstk2, cp.second, chg)
             }
         }
     }
@@ -4167,7 +4230,7 @@ private fun xaBeWasmPcpExtFix(crev: Any?, np: Any?, stubM: Any?, fuel: Any?): An
     } else {
         val fwd = reverse(crev)
         val gcnt = xaBeWasmPcpGcnt(fwd, emptyMap())
-        val r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, null, null)
+        val r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, null, null, null)
         if (!(r.second != null)) {
             return r.first
         } else {

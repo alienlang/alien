@@ -5195,7 +5195,12 @@ func xaAirPtwReplaceB0(blocks any, i any, nb any, nb0 any, acc any) any {
 // local
 func xaAirPtwTwinAttrs(attrs any, acc any) any {
 	if (attrs == nil) {
-		return reverse(acc)
+		res := reverse(acc)
+		if alTruthy(xaAirVHasAttrP(res, "mod-local")) {
+			return res
+		} else {
+			return alCons("mod-local", res)
+		}
 	} else {
 		a := alHead(attrs)
 		if (alEqual(a, "entry") || alEqual(a, "ffi-export")) {

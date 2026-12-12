@@ -1,5 +1,5 @@
 // [Alien pure view (rust) | 22 fns, 0 structs | 5 effectful]
-// effects: sys-exec=5
+// effects: sys-exec=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -464,7 +464,7 @@ fn xal_as_exec_self(args: Vec<String>) -> Vec<Val> {
 
 /// Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 // local
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
     let src_path = concat(as_dir, "/cli_check.aln");
     let out_path = concat(as_dir, "/cli_check.lean");
@@ -548,6 +548,42 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
     let dir_ok = ((!(nth(0, ex_dir) == 0)) && (!(al_truthy(&(xal_str_contains_p(nth(2, ex_dir), "Backtrace"))))));
     let ex_dd = xal_as_exec_self(vec!["--file", pure_p, "--", "--bogus"]);
     let dd_ok = (!(nth(0, ex_dd) == 0));
+    let fifo_p = concat(as_dir, "/in.fifo");
+    let loop_a = concat(as_dir, "/eloop_a");
+    let loop_b = concat(as_dir, "/eloop_b");
+    let _mkfe = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+            "_",
+            fifo_p,
+            loop_a,
+            loop_b
+        ],
+        ""
+    );
+    let ex_fifo = xal_as_exec_self(vec!["--file", fifo_p]);
+    let ex_loop = xal_as_exec_self(vec!["--file", loop_a]);
+    let fe_ok = (
+        (!(nth(0, ex_fifo) == 0)) &&
+        (
+            (!(al_truthy(&(xal_str_contains_p(nth(2, ex_fifo), "Backtrace"))))) &&
+            (
+                (!(nth(0, ex_loop) == 0)) &&
+                (
+                    (!(al_truthy(&(xal_str_contains_p(nth(2, ex_loop), "Backtrace"))))) &&
+                    (
+                        (!al_truthy(&(xal_regular_file_p(fifo_p)))) &&
+                        (
+                            (!al_truthy(&(xal_regular_file_p(loop_a)))) &&
+                            ((!al_truthy(&(xal_executable_p(fifo_p)))) && (!al_truthy(&(xal_executable_p(loop_a)))))
+                        )
+                    )
+                )
+            )
+        )
+    );
     let ok = if al_truthy(&(gen_ok)) {
         if (nth(0, ex_ok) == 0) {
             if (!(nth(0, ex_bad) == 0)) {
@@ -560,7 +596,11 @@ fn xal_as_st_cli_check(as_dir: String, src: String) -> bool {
                                         if al_truthy(&(cali_ok)) {
                                             if al_truthy(&(cplain_ok)) {
                                                 if al_truthy(&(nr_ok)) {
-                                                    (if al_truthy(&(jb_ok)) { (if al_truthy(&(dir_ok)) { dd_ok } else { None }) } else { None })
+                                                    if al_truthy(&(jb_ok)) {
+                                                        (if al_truthy(&(dir_ok)) { (if al_truthy(&(dd_ok)) { fe_ok } else { None }) } else { None })
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }

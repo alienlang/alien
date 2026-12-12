@@ -3716,7 +3716,7 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP, bopts) {
     } else if (((nth(3n, fent) === null) && (!(al_truthy(xavAmirHasGuardP(insts, reqFrame)))))) {
       return (fnName + ": missing entry stack guard (gs:[504])");
     } else {
-      return xavAmirCheckBoundsLoop(
+      const berr = xavAmirCheckBoundsLoop(
         insts,
         0n,
         fnName,
@@ -3726,6 +3726,13 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP, bopts) {
         strictP,
         bopts
       );
+      if ((!(berr === null))) {
+        return berr;
+      } else if (al_truthy(xavBoptsFpxP(bopts))) {
+        return null;
+      } else {
+        return xavAmirFpxGuardErr(insts, fnName, ((flen === 6n) ? nth(5n, fent) : null));
+      }
     }
   }
 }

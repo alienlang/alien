@@ -693,12 +693,15 @@ private func xavAmirAdrCdStep(_ ins: [Any], _ prevIns: Any?, _ st: XaiAmirSt, _ 
         let s = xavI3(ins)
         let db = xavBitm(d)
         let sb = xavBitm(s)
+        let bsxP = xavAmirBsxCmoveP(ins, prevIns)
+        let a0 = (bsxP != nil ? xavI2(prevIns) : d)
+        let a0b = xavBitm(a0)
         let amask = st[3]
         let aux = st[8]
         let fpm = st[10]
         let clr = (db << 21) | (db << 37)
-        let setA = ((xavAmirAdrRegP(d, amask, aux, fpm, cd) || xavAmirAdrRegP(s, amask, aux, fpm, cd)) ? db << 21 : 0)
-        let setP = ((xavCdPtr60(cd) & (db | sb)) == 0 ? 0 : db << 37)
+        let setA = ((xavAmirAdrRegP(a0, amask, aux, fpm, cd) || xavAmirAdrRegP(s, amask, aux, fpm, cd)) ? db << 21 : 0)
+        let setP = ((xavCdPtr60(cd) & (a0b | sb)) == 0 ? 0 : db << 37)
         return (((cd & clr) == 0 ? cd : cd & (clr ^ -1))) | (setA | setP)
     case 40, 42, 44, 120, 187, 246, 247:
         let rsp = st[0]

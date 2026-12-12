@@ -4524,7 +4524,7 @@ func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSe
 		} else if ((nth(3, fent) == nil) && (!(alTruthy(xavAmirHasGuardP(insts, reqFrame))))) {
 			return alCat(fnName, ": missing entry stack guard (gs:[504])")
 		} else {
-			return xavAmirCheckBoundsLoop(
+			berr := xavAmirCheckBoundsLoop(
 				insts,
 				0,
 				fnName,
@@ -4534,6 +4534,17 @@ func xavAmirFnBoundsErr(fent any, ll any, fnEntries XaiStrSet, codeLbls XaiStrSe
 				strictP,
 				bopts,
 			)
+			if (!(berr == nil)) {
+				return berr
+			} else if alTruthy(xavBoptsFpxP(bopts)) {
+				return nil
+			} else {
+				return xavAmirFpxGuardErr(
+					insts,
+					fnName,
+					func() any { if (flen == 6) { return nth(5, fent) }; return nil }(),
+				)
+			}
 		}
 	}
 }

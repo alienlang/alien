@@ -2782,6 +2782,12 @@ def xa_be_a64_post_peep_loop(xs, lbl_m, lin_m, flag_m, call_use_m, single_ret_p,
         )(xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p))):
             ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)
             return xa_be_a64_post_peep_loop(cons(head(ex), tail(ex)), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
+        elif al_truthy((
+            lambda em:
+                al_bool((not (em is None)))
+        )(xa_be_a64_pp_ext_multi(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p))):
+            em = xa_be_a64_pp_ext_multi(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)
+            return xa_be_a64_post_peep_loop(tail(em), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(head(em), acc))
         else:
             return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc))
 
@@ -2975,7 +2981,8 @@ def xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, safe_min, fp_
     if al_truthy(ladr_p):
         return ir
     else:
-        ir0 = xa_be_a64_pp_val_cse(ir)
+        ir0a = xa_be_a64_pp_val_cse(ir)
+        ir0 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir0a, safe_min))
         sp = (
             sp0
             if al_eq(ir0, ir)
@@ -3002,8 +3009,8 @@ def xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, safe_min, fp_
         lin_m = xa_be_a64_peep_live_solve(rev_blks, lbl_m, {}, 477626369, call_use_m, 8)
         flag_m = nth(1, xa_be_a64_peep_label_info_ex(ir0, {}, {}, {}, {}, {}))
         ir1 = xa_be_a64_post_peep_loop(ir0, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None)
-        ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min)
-        ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min)
+        ir2 = xa_be_a64_pp_clean_rev_mov(xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min))
+        ir3 = xa_be_a64_pp_fold_dead_fp_st(xa_be_a64_pp_re_pair(ir2, fp_only, safe_min), safe_min)
         ir4 = xa_be_a64_rot_run(ir3)
         sp2 = xa_be_a64_peep_split_blks_ex(
             ir4,
@@ -3058,7 +3065,41 @@ def xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, safe_min, fp_
                 8
             )
         )
-        return xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p)
+        ir6 = xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p)
+        sp4 = (
+            sp3
+            if al_eq(ir6, ir5)
+            else xa_be_a64_peep_split_blks_ex(
+                ir6,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                {},
+                None
+            )
+        )
+        lm4 = (lm3 if al_eq(ir6, ir5) else nth(1, sp4))
+        li4 = (
+            li3
+            if al_eq(ir6, ir5)
+            else xa_be_a64_peep_live_solve(
+                (xa_be_a64_pp_fix_ret_live(nth(0, sp4), None) if al_truthy(single_ret_p) else nth(0, sp4)),
+                lm4,
+                {},
+                477626369,
+                call_use_m,
+                8
+            )
+        )
+        return xa_be_a64_pp_hoist_seg_base(ir6, lm4, li4, call_use_m, single_ret_p, raw_mv_p)
 
 # Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
 # local

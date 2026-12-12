@@ -4184,7 +4184,7 @@ private fun xavAmirFnBoundsErr(fent: Any?, ll: Any?, fnEntries: XaiStrSet, codeL
                 return fnName + ": missing entry stack guard (gs:[504])"
             }
             else -> {
-                return xavAmirCheckBoundsLoop(
+                val berr = xavAmirCheckBoundsLoop(
                     insts,
                     0L,
                     fnName,
@@ -4194,6 +4194,17 @@ private fun xavAmirFnBoundsErr(fent: Any?, ll: Any?, fnEntries: XaiStrSet, codeL
                     strictP,
                     bopts
                 )
+                when {
+                    berr != null -> {
+                        return berr
+                    }
+                    xavBoptsFpxP(bopts) != null -> {
+                        return null
+                    }
+                    else -> {
+                        return xavAmirFpxGuardErr(insts, fnName, if (flen == 6L) nth(5L, fent) else null)
+                    }
+                }
             }
         }
     }

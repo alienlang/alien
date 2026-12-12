@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 22 fns, 0 structs | 5 effectful]
-# effects: sys-exec=5
+# effects: sys-exec=6
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -448,7 +448,7 @@ def xal_as_exec_self(args: list[str]) -> list[Any]:
 
 # Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 # local
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
     src_path = (as_dir + "/cli_check.aln")
     out_path = (as_dir + "/cli_check.lean")
@@ -533,6 +533,45 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
     )
     ex_dd = xal_as_exec_self(["--file", pure_p, "--", "--bogus"])
     dd_ok = al_bool((not al_num_eq(nth(0, ex_dd), 0)))
+    fifo_p = (as_dir + "/in.fifo")
+    loop_a = (as_dir + "/eloop_a")
+    loop_b = (as_dir + "/eloop_b")
+    _mkfe = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+            "_",
+            fifo_p,
+            loop_a,
+            loop_b
+        ],
+        ""
+    )
+    ex_fifo = xal_as_exec_self(["--file", fifo_p])
+    ex_loop = xal_as_exec_self(["--file", loop_a])
+    fe_ok = (
+        al_bool((not al_num_eq(nth(0, ex_fifo), 0))) and
+        (
+            al_bool((not al_truthy(xal_str_contains_p(nth(2, ex_fifo), "Backtrace")))) and
+            (
+                al_bool((not al_num_eq(nth(0, ex_loop), 0))) and
+                (
+                    al_bool((not al_truthy(xal_str_contains_p(nth(2, ex_loop), "Backtrace")))) and
+                    (
+                        al_bool((not al_truthy(xal_regular_file_p(fifo_p)))) and
+                        (
+                            al_bool((not al_truthy(xal_regular_file_p(loop_a)))) and
+                            (
+                                al_bool((not al_truthy(xal_executable_p(fifo_p)))) and
+                                al_bool((not al_truthy(xal_executable_p(loop_a))))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
     ok = (
         (
             (
@@ -545,7 +584,11 @@ def xal_as_st_cli_check(as_dir: str, src: str) -> bool:
                                         (
                                             (
                                                 (
-                                                    ((dd_ok if al_truthy(dir_ok) else None) if al_truthy(jb_ok) else None)
+                                                    (
+                                                        ((fe_ok if al_truthy(dd_ok) else None) if al_truthy(dir_ok) else None)
+                                                        if al_truthy(jb_ok)
+                                                        else None
+                                                    )
                                                     if al_truthy(nr_ok)
                                                     else None
                                                 )

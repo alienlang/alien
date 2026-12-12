@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 83 fns, 6 structs | 21 effectful]
+// [Alien pure view (ts) | 86 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -120,28 +120,50 @@ export namespace acr_raft_store {
     }
   }
 
+  /** Reverse-prepend an i64 prefix onto tail in O(1) stack. */
+  // local
+  function revI64Onto(pre: readonly bigint[], tail_2: readonly bigint[]): readonly bigint[] {
+    if ((pre === null)) {
+      return tail_2;
+    } else {
+      return revI64Onto(tail(pre), cons(head(pre), tail_2));
+    }
+  }
+
+  /** Tail-recursive insertion of id into sorted voter list vs without duplicates (O(1) stack). */
+  // local
+  function votersAddGo(vs: readonly bigint[], id: bigint, pre: readonly bigint[]): readonly bigint[] {
+    if ((vs === null)) {
+      return revI64Onto(pre, [id]);
+    } else if ((head(vs) === id)) {
+      return revI64Onto(pre, vs);
+    } else if ((id < head(vs))) {
+      return revI64Onto(pre, cons(id, vs));
+    } else {
+      return votersAddGo(tail(vs), id, cons(head(vs), pre));
+    }
+  }
+
   /** Insert id into sorted voter list vs without duplicates. */
   export function votersAdd(vs: readonly bigint[], id: bigint): readonly bigint[] {
+    return votersAddGo(vs, id, null);
+  }
+
+  /** Tail-recursive removal of id from voter list vs (O(1) stack). */
+  // local
+  function votersRemGo(vs: readonly bigint[], id: bigint, pre: readonly bigint[]): readonly bigint[] {
     if ((vs === null)) {
-      return [id];
+      return reverse(pre);
     } else if ((head(vs) === id)) {
-      return vs;
-    } else if ((id < head(vs))) {
-      return cons(id, vs);
+      return revI64Onto(pre, tail(vs));
     } else {
-      return cons(head(vs), votersAdd(tail(vs), id));
+      return votersRemGo(tail(vs), id, cons(head(vs), pre));
     }
   }
 
   /** Remove id from voter list vs. */
   export function votersRem(vs: readonly bigint[], id: bigint): readonly bigint[] {
-    if ((vs === null)) {
-      return null;
-    } else if ((head(vs) === id)) {
-      return tail(vs);
-    } else {
-      return cons(head(vs), votersRem(tail(vs), id));
-    }
+    return votersRemGo(vs, id, null);
   }
 
   /** Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed. */

@@ -2211,7 +2211,7 @@ export function xalT9cDesugar(forms: unknown): XalRespair {
  * Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
  * Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
  */
-/** @caps (!fs-ro !exec) */
+/** @caps (!fs-ro !exec !try) */
 export function xalResolveLean(explicit: unknown): unknown {
   if ((!(explicit === null))) {
     if (al_truthy(xalExecutableP(explicit))) {
@@ -3920,7 +3920,7 @@ function xalStPreludeJob(tmpDir: string, suffix: string, imports: readonly strin
 
 /** Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it. */
 // local
-/** @caps (!io !fs-ro) */
+/** @caps (!io !fs-ro !try) */
 function xalStCheckPreludeResult(job: unknown, ex: unknown): boolean {
   const rc = nth(0n, ex);
   const out = nth(1n, ex);
@@ -3938,7 +3938,7 @@ function xalStCheckPreludeResult(job: unknown, ex: unknown): boolean {
 
 /** Compile a prelude stage that is alone on the critical path. */
 // local
-/** @caps (!io !fs-ro !exec) */
+/** @caps (!io !fs-ro !exec !try) */
 function xalStRunPreludeJob(leanBin: unknown, tmpDir: unknown, job: unknown, threads: unknown, importP: unknown): boolean {
   return xalStCheckPreludeResult(job, xalStRunLeanOpts(leanBin, tmpDir, head(tail(job)), threads, importP, nth(2n, job)));
 }
@@ -3968,7 +3968,7 @@ function xalStPreludeSiblingJobs(tmpDir: string, parts: readonly [string, string
 
 /** Validate every sibling artifact before the aggregate module imports any of them. */
 // local
-/** @caps (!io !fs-ro) */
+/** @caps (!io !fs-ro !try) */
 function xalStPreludeSiblingsOkP(jobs: unknown, results: unknown): boolean {
   return (
     (jobs === null)

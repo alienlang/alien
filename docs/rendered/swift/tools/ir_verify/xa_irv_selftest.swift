@@ -5445,7 +5445,7 @@ func xavCollectAirReg2mode(_ rmap: Any?, _ tag: String, _ af: Int64, _ mf: Int64
 }
 
 /// Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private func xavFindAlienCli(_ comp: String) -> String {
     let i = xavLastSlash(comp, Int64(comp.count) - 1)
     let cdir = ({
@@ -5469,7 +5469,7 @@ private func xavFindAlienCli(_ comp: String) -> String {
 }
 
 /// Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private func xavWriteGqlReg(_ comp: String, _ td: String) -> String {
     let outP = td + "/reg_gql.aln"
     let cli = xavFindAlienCli(comp)

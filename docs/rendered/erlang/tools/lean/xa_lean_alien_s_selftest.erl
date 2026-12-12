@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 22 fns, 0 structs | 5 effectful]
-% effects: sys-exec=5
+% effects: sys-exec=6
 -module(alien_mod).
 -export([xal_as_translate_str/2, xal_as_axioms_strict_p/3, xal_as_run_lean_strict/5, xal_st_run_alien_s/2]).
 
@@ -469,7 +469,7 @@ xal_as_exec_self(Args) ->
 
 %% Exercises the REAL CLI `--check` path (exact match exits 0, 1-byte tamper exits 1) and L7 CLI flag checks via subprocess.
 % local
-% !caps: (!io !fs !exec)
+% !caps: (!io !fs !exec !try)
 % -spec xal_as_st_cli_check(string(), string()) -> boolean().
 xal_as_st_cli_check(AsDir, Src) ->
     SrcPath = (AsDir ++ "/cli_check.aln"),
@@ -560,6 +560,31 @@ xal_as_st_cli_check(AsDir, Src) ->
         (not al_truthy(xal_str_contains_p(al_nth(2, ExDir), "Backtrace")))),
     ExDd = xal_as_exec_self(["--file", PureP, "--", "--bogus"]),
     DdOk = (not (al_nth(0, ExDd) =:= 0)),
+    FifoP = (AsDir ++ "/in.fifo"),
+    LoopA = (AsDir ++ "/eloop_a"),
+    LoopB = (AsDir ++ "/eloop_b"),
+    _Mkfe = sys_exec(
+        [
+            "/bin/sh",
+            "-c",
+            "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\"",
+            "_",
+            FifoP,
+            LoopA,
+            LoopB
+        ],
+        ""
+    ),
+    ExFifo = xal_as_exec_self(["--file", FifoP]),
+    ExLoop = xal_as_exec_self(["--file", LoopA]),
+    FeOk = ((not (al_nth(0, ExFifo) =:= 0)) andalso
+        (not al_truthy(xal_str_contains_p(al_nth(2, ExFifo), "Backtrace"))) andalso
+        (not (al_nth(0, ExLoop) =:= 0)) andalso
+        (not al_truthy(xal_str_contains_p(al_nth(2, ExLoop), "Backtrace"))) andalso
+        (not al_truthy(xal_regular_file_p(FifoP))) andalso
+        (not al_truthy(xal_regular_file_p(LoopA))) andalso
+        (not al_truthy(xal_executable_p(FifoP))) andalso
+        (not al_truthy(xal_executable_p(LoopA)))),
     Ok = case al_truthy(GenOk) of
         true ->
             case (al_nth(0, ExOk) =:= 0) of
@@ -586,7 +611,11 @@ xal_as_st_cli_check(AsDir, Src) ->
                                                                                                 true ->
                                                                                                     case al_truthy(JbOk) of
                                                                                                         true ->
-                                                                                                            case al_truthy(DirOk) of true -> DdOk; false -> nil end;
+                                                                                                            case al_truthy(DirOk) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(DdOk) of true -> FeOk; false -> nil end;
+                                                                                                                false -> nil
+                                                                                                            end;
                                                                                                         false -> nil
                                                                                                     end;
                                                                                                 false -> nil

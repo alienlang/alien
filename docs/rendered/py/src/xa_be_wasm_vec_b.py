@@ -231,7 +231,7 @@ def xa_be_wasm_push_cmp(op, args, invert_p, fx, mc, acc):
         )
         return cons(cons((o32 if al_num_eq(vt, 127) else o64), head(r)), tail(r))
 
-# Push a branch condition (optionally inverted), folding negated treed comparisons directly into inverted opcodes.
+# Push a branch condition (optionally inverted), folding negated treed comparisons and `l.not` directly.
 def xa_be_wasm_push_br_cond(cond_op, invert_p, fx, mc, acc):
     tr = (
         xa_be_wasm_tree_of(xa_air_v_op_arg1(cond_op), fx)
@@ -239,7 +239,10 @@ def xa_be_wasm_push_br_cond(cond_op, invert_p, fx, mc, acc):
         else None
     )
     top = ("" if (tr is None) else str(xa_air_inst_op(tr)))
-    if (al_equal(top, "l.eq") or
+    if (al_equal(top, "l.not") and
+        al_equal(xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(tr)))), "b1")):
+        return xa_be_wasm_push_br_cond(head(xa_air_inst_args(tr)), al_bool((not al_truthy(invert_p))), fx, mc, acc)
+    elif (al_equal(top, "l.eq") or
         al_equal(top, "l.ne") or
         al_equal(top, "l.lt") or
         al_equal(top, "l.le") or
@@ -508,7 +511,13 @@ def xa_be_wasm_diet_stub_specs():
         ["__wasm_w12", ["i64"], None, [126], None],
         ["__wasm_w13", ["i64"], None, [126], None],
         ["__wasm_w14", ["i64"], None, [126], None],
-        ["__wasm_w15", ["i64"], None, [126], None]
+        ["__wasm_w15", ["i64"], None, [126], None],
+        ["__wasm_r01", None, ["i64", "i64"], None, [126, 126]],
+        ["__wasm_r012", None, ["i64", "i64", "i64"], None, [126, 126, 126]],
+        ["__wasm_r23", None, ["i64", "i64"], None, [126, 126]],
+        ["__wasm_w01", ["i64", "i64"], None, [126, 126], None],
+        ["__wasm_w012", ["i64", "i64", "i64"], None, [126, 126, 126], None],
+        ["__wasm_w23", ["i64", "i64"], None, [126, 126], None]
     ]
 
 # Body of outlined shadow-stack root load `__wasm_r<k>` `() -> (i64)`: loads `[$g_tsb + 8*k]`.
@@ -617,6 +626,12 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         "__wasm_w13"(xa_be_wasm_wslot_body(13)),
         "__wasm_w14"(xa_be_wasm_wslot_body(14)),
         "__wasm_w15"(xa_be_wasm_wslot_body(15)),
+        "__wasm_r01"(xa_be_wasm_rslot2_body(0, 1)),
+        "__wasm_r012"(xa_be_wasm_rslot3_body(0, 1, 2)),
+        "__wasm_r23"(xa_be_wasm_rslot2_body(2, 3)),
+        "__wasm_w01"(xa_be_wasm_wslot2_body(0, 1)),
+        "__wasm_w012"(xa_be_wasm_wslot3_body(0, 1, 2)),
+        "__wasm_w23"(xa_be_wasm_wslot2_body(2, 3)),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(True, mc)),
         "__wasm_epi_ssp"(
@@ -730,7 +745,7 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         ),
         "__wasm_memcpy"(
             [
-                [127, 127],
+                [126],
                 xa_be_wasm_asm(
                     None,
                     lget(2),
@@ -741,30 +756,25 @@ def xa_be_wasm_diet_stub_body(nm, mc):
                     gget(xa_be_wasm_g_memlim()),
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(0),
-                    call_fn("__wasm_chk1", mc),
-                    lset(3),
+                    gget(xa_be_wasm_g_memlim()),
+                    lget(2),
+                    op(125),
+                    ltee(3),
                     lget(0),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
-                    gget(xa_be_wasm_g_memlim()),
-                    op(86),
+                    op(84),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(1),
-                    call_fn("__wasm_chk1", mc),
-                    lset(4),
                     lget(1),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
-                    gget(xa_be_wasm_g_memlim()),
-                    op(86),
-                    trap_if("rt_wasm_oob_trap", mc),
                     lget(3),
-                    lget(4),
+                    op(86),
+                    trap_if("rt_wasm_oob_trap", mc),
+                    lget(0),
+                    op(167),
+                    lget(1),
+                    op(167),
                     lget(2),
                     op(167),
                     mcopy(),
@@ -774,7 +784,7 @@ def xa_be_wasm_diet_stub_body(nm, mc):
         ),
         "__wasm_memset"(
             [
-                [127],
+                None,
                 xa_be_wasm_asm(
                     None,
                     lget(2),
@@ -786,17 +796,15 @@ def xa_be_wasm_diet_stub_body(nm, mc):
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
                     lget(0),
-                    call_fn("__wasm_chk1", mc),
-                    lset(3),
-                    lget(0),
                     i64(4096),
                     op(125),
-                    lget(2),
-                    op(124),
                     gget(xa_be_wasm_g_memlim()),
+                    lget(2),
+                    op(125),
                     op(86),
                     trap_if("rt_wasm_oob_trap", mc),
-                    lget(3),
+                    lget(0),
+                    op(167),
                     lget(1),
                     lget(2),
                     op(167),

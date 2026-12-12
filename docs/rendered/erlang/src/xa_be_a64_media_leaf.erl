@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_a64_r4_media_leaf_ir/2]).
+-export([xa_a64_r4_media_leaf_ir/2, xa_be_a64_swap_rel_cc/1, xa_be_a64_pp_fold_shift_cmp_l/9, xa_be_a64_pp_fold_mul_one/8, xa_be_a64_pp_fold_mov_memrx/9, xa_be_a64_pp_ext_rule_w2/8, xa_be_a64_pp_ext_multi/8, xa_be_a64_pp_clean_rev_mov/1, xa_be_a64_pp_gap1_load/3, xa_be_a64_pp_fold_dead_fp_st/2, xa_be_a64_cd_jsrc/4, xa_be_a64_cold_diam_info/7, xa_be_a64_cd_check_jumps/13, xa_be_a64_lh_check_entries/12, xa_be_a64_pp_hoist_seg_base/6, xa_be_a64_wave2_selftest/0]).
 
 %% Encode a 3-register ARMv8 instruction word `(base | rm<<16 | rn<<5 | rd)` as `(raw-u32 w)`.
 % local
@@ -507,11 +507,1907 @@ xa_a64_r4_media_leaf_ir(Fname, Lbl) ->
         end
     end.
 
+%% Swap an ARMv8 relational condition code for operand-reversed `cmp b, a` (`nil` for non-relational `mi`/`pl`/`vs`/`vc`).
+xa_be_a64_swap_rel_cc(Cc) ->
+    case ((Cc =:= "eq") orelse (Cc =:= "e")) of
+        true -> "eq";
+        false -> case (Cc =:= "ne") of
+            true -> "ne";
+            false -> case ((Cc =:= "lt") orelse (Cc =:= "l")) of
+                true -> "gt";
+                false -> case ((Cc =:= "gt") orelse (Cc =:= "g")) of
+                    true -> "lt";
+                    false -> case (Cc =:= "le") of
+                        true -> "ge";
+                        false -> case (Cc =:= "ge") of
+                            true -> "le";
+                            false -> case ((Cc =:= "lo") orelse (Cc =:= "cc") orelse (Cc =:= "b")) of
+                                true -> "hi";
+                                false -> case ((Cc =:= "hi") orelse (Cc =:= "a")) of
+                                    true -> "lo";
+                                    false -> case ((Cc =:= "ls") orelse (Cc =:= "be")) of
+                                        true -> "hs";
+                                        false -> case ((Cc =:= "hs") orelse (Cc =:= "cs") orelse (Cc =:= "ae")) of
+                                            true -> "ls";
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Fold `(ubfm/sbfm d rn ...) + (cmp-r d other) + <single rel-CC consumer>` -> `(cmp-r-{lsl|lsr|asr} other rn k) + <swapped consumer>`.
+xa_be_a64_pp_fold_shift_cmp_l(Ins, I1, Tail, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP) ->
+    case ((Tail =:= nil orelse Tail =:= []) orelse
+        (FlagM =:= nil orelse FlagM =:= []) orelse
+        (not (al_car(I1) =:= 'cmp-r'))) of
+        true -> nil;
+        false ->
+            D = al_nth(1, Ins),
+            Rn = al_nth(2, Ins),
+            Sk = xa_be_a64_peep_shift_kind(Ins),
+            case ((Sk =:= nil orelse Sk =:= []) orelse
+                (not (D < 31)) orelse
+                (not (Rn < 31)) orelse
+                (not (al_nth(1, I1) =:= D)) orelse
+                (al_nth(2, I1) =:= D) orelse
+                (not (al_nth(2, I1) < 31))) of
+                true -> nil;
+                false ->
+                    Other = al_nth(2, I1),
+                    I2 = al_car(Tail),
+                    Tail2 = al_cdr(Tail),
+                    Op2 = al_car(I2),
+                    Cop = case al_car(Sk) of
+                        lsl -> 'cmp-r-lsl';
+                        lsr -> 'cmp-r-lsr';
+                        _ -> 'cmp-r-asr'
+                    end,
+                    Ncmp = [Cop, Other, Rn, al_cdr(Sk)],
+                    case (Op2 =:= bcond) of
+                        true -> Scc = xa_be_a64_swap_rel_cc(al_nth(1, I2)),
+                        Tgt = al_nth(2, I2),
+                        case ((not (Scc =:= nil orelse Scc =:= [])) andalso
+                            al_truthy(xa_be_a64_peep_flags_dead_both_p(Tail2, Tgt, FlagM)) andalso
+                            al_truthy(xa_be_a64_pp_dead_at_lbl_p(D, Tgt, LblM, LinM)) andalso
+                            al_truthy(xa_be_a64_pp_dead_after_p(D, Tail2, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32))) of
+                            true -> al_cons([Ncmp, [bcond, Scc, Tgt]], Tail2);
+                            false -> nil
+                        end;
+                        false -> case (Op2 =:= cset) of
+                            true -> Scc_1 = xa_be_a64_swap_rel_cc(al_nth(2, I2)),
+                            case ((not (Scc_1 =:= nil orelse Scc_1 =:= [])) andalso
+                                al_truthy(xa_be_a64_peep_flags_dead_next_p(Tail2, FlagM, 16)) andalso
+                                ((al_nth(1, I2) =:= D) orelse
+                                    al_truthy(xa_be_a64_pp_dead_after_p(D, Tail2, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
+                                true -> al_cons([Ncmp, [cset, al_nth(1, I2), Scc_1]], Tail2);
+                                false -> nil
+                            end;
+                            false -> case ((Op2 =:= csel) orelse
+                                (Op2 =:= csinc) orelse
+                                (Op2 =:= csinv) orelse
+                                (Op2 =:= csneg) orelse
+                                (Op2 =:= 'fcsel-d')) of
+                                true -> Scc_2 = xa_be_a64_swap_rel_cc(al_nth(4, I2)),
+                                IsFp = (Op2 =:= 'fcsel-d'),
+                                ReadsD = ((not al_truthy(IsFp)) andalso ((al_nth(2, I2) =:= D) orelse (al_nth(3, I2) =:= D))),
+                                case ((not (Scc_2 =:= nil orelse Scc_2 =:= [])) andalso
+                                    (not al_truthy(ReadsD)) andalso
+                                    al_truthy(xa_be_a64_peep_flags_dead_next_p(Tail2, FlagM, 16)) andalso
+                                    (((not al_truthy(IsFp)) andalso (al_nth(1, I2) =:= D)) orelse
+                                        al_truthy(xa_be_a64_pp_dead_after_p(D, Tail2, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
+                                    true -> al_cons([Ncmp, [Op2, al_nth(1, I2), al_nth(2, I2), al_nth(3, I2), Scc_2]], Tail2);
+                                    false -> nil
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% True when `mid` is a pure non-flag, non-store, non-branch op safe to hoist across `(shift/mul d r1 [r2])`.
+% local
+xa_be_a64_pp_g1_sink_mid_p(Mid, D, R1, R2) ->
+    Op = al_car(Mid),
+    case al_truthy(case Op of
+        AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= 'mov-rr'; AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'add-i12'; AlCase_1 =:= 'sub-i12'; AlCase_1 =:= 'add-r'; AlCase_1 =:= 'sub-r'; AlCase_1 =:= 'and-r'; AlCase_1 =:= 'bic-r'; AlCase_1 =:= 'orr-r'; AlCase_1 =:= 'eor-r'; AlCase_1 =:= 'orn-r'; AlCase_1 =:= 'and-bm'; AlCase_1 =:= 'and-bm0'; AlCase_1 =:= 'orr-bm'; AlCase_1 =:= 'orr-bm0'; AlCase_1 =:= 'eor-bm'; AlCase_1 =:= 'eor-bm0'; AlCase_1 =:= ubfm; AlCase_1 =:= sbfm; AlCase_1 =:= 'neg-r'; AlCase_1 =:= 'mvn-r'; AlCase_1 =:= mul; AlCase_1 =:= lslv; AlCase_1 =:= lsrv; AlCase_1 =:= asrv; AlCase_1 =:= 'ror-i32'; AlCase_1 =:= 'ror-i64'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx' -> true;
+        _ -> nil
+    end) of
+        true ->
+            begin
+                Ud = xa_be_a64_peep_live_ud(Mid, 0, 0, nil),
+                case (Ud =:= 536870911) of
+                    true -> nil;
+                    false ->
+                        U = (Ud band 536870911),
+                        Df = (Ud bsr 29),
+                        (((U band al_wrap((1 bsl (D band 63)))) =:= 0) andalso
+                            ((Df band al_wrap((1 bsl (D band 63)))) =:= 0) andalso
+                            ((Df band al_wrap((1 bsl (R1 band 63)))) =:= 0) andalso
+                            ((R2 < 0) orelse ((Df band al_wrap((1 bsl (R2 band 63)))) =:= 0)))
+                end
+            end;
+        false -> nil
+    end.
+
+%% Fold `(mul d ma mb)` + `(add-r/sub-r ...)` into 1-insn `(madd/msub ...)` when `d` is overwritten or dead.
+xa_be_a64_pp_fold_mul_one(Ins, I1, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    case (not ((al_car(Ins) =:= mul) andalso
+        ((al_car(I1) =:= 'add-r') orelse (al_car(I1) =:= 'sub-r')) andalso
+        (al_nth(1, Ins) < 31) andalso
+        (al_nth(2, Ins) < 31) andalso
+        (al_nth(3, Ins) < 31) andalso
+        (al_nth(1, I1) < 31) andalso
+        (al_nth(2, I1) < 31) andalso
+        (al_nth(3, I1) < 31) andalso
+        ((al_nth(1, I1) =:= al_nth(1, Ins)) orelse
+            al_truthy(xa_be_a64_pp_dead_after_p(
+                al_nth(1, Ins),
+                Tail,
+                LblM,
+                LinM,
+                CallUseM,
+                SingleRetP,
+                SingleRetP,
+                RawMvP,
+                32
+            ))))) of
+        true -> nil;
+        false ->
+            D = al_nth(1, Ins),
+            Ma = al_nth(2, Ins),
+            Mb = al_nth(3, Ins),
+            Dst = al_nth(1, I1),
+            X = al_nth(2, I1),
+            Y = al_nth(3, I1),
+            case ((al_car(I1) =:= 'add-r') andalso (X =:= D) andalso (not (Y =:= D))) of
+                true -> al_cons([madd, Dst, Ma, Mb, Y], Tail);
+                false -> case ((al_car(I1) =:= 'add-r') andalso (Y =:= D) andalso (not (X =:= D))) of
+                    true -> al_cons([madd, Dst, Ma, Mb, X], Tail);
+                    false -> case ((al_car(I1) =:= 'sub-r') andalso (Y =:= D) andalso (not (X =:= D))) of
+                        true -> al_cons([msub, Dst, Ma, Mb, X], Tail);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Fold `(mov-rr r s)` into register-offset load OR store `(ldr/str-r* rt rn rm sb)` when `r` is overwritten or dead.
+xa_be_a64_pp_fold_mov_memrx(R, S, I1, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    Op1 = al_car(I1),
+    case al_truthy(case Op1 of
+        AlCase_1 when AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx' -> true;
+        _ -> nil
+    end) of
+        true -> Rt = al_nth(1, I1),
+        Rn = al_nth(2, I1),
+        Rm = al_nth(3, I1),
+        Sb = al_nth(4, I1),
+        case (((Rn =:= R) orelse (Rm =:= R)) andalso
+            ((Rt =:= R) orelse
+                al_truthy(xa_be_a64_pp_dead_after_p(R, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
+            true ->
+                al_cons([
+    Op1,
+    Rt,
+    case (Rn =:= R) of
+        true -> S;
+        false -> Rn
+    end,
+    case (Rm =:= R) of
+        true -> S;
+        false -> Rm
+    end,
+    Sb
+], Tail);
+            false -> nil
+        end;
+        false -> case al_truthy(case Op1 of
+            AlCase_2 when AlCase_2 =:= 'str-rx'; AlCase_2 =:= 'str-rw'; AlCase_2 =:= 'str-rh'; AlCase_2 =:= 'str-rb' -> true;
+            _ -> nil
+        end) of
+            true -> Rt_1 = al_nth(1, I1),
+            Rn_1 = al_nth(2, I1),
+            Rm_1 = al_nth(3, I1),
+            Sb_1 = al_nth(4, I1),
+            case (((Rt_1 =:= R) orelse (Rn_1 =:= R) orelse (Rm_1 =:= R)) andalso
+                al_truthy(xa_be_a64_pp_dead_after_p(R, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32))) of
+                true ->
+                    al_cons([
+    Op1,
+    case (Rt_1 =:= R) of
+        true -> S;
+        false -> Rt_1
+    end,
+    case (Rn_1 =:= R) of
+        true -> S;
+        false -> Rn_1
+    end,
+    case (Rm_1 =:= R) of
+        true -> S;
+        false -> Rm_1
+    end,
+    Sb_1
+], Tail);
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Single-instruction Wave-2 extensions for `xa-be-a64-pp-ext-rule`: single-bit `and-bm + cbz/cbnz -> tbz/tbnz`,
+%% all-width `movz 0 + str* -> str* xzr/wzr`, and `movz 0 + cmp-r/eor-bm`.
+xa_be_a64_pp_ext_rule_w2(Ins, I1, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    Op = al_car(Ins),
+    Op1 = al_car(I1),
+    case ((Op =:= 'and-bm') andalso
+        (al_nth(4, Ins) =:= 0) andalso
+        (al_nth(1, Ins) < 31) andalso
+        (al_nth(2, Ins) < 31) andalso
+        ((Op1 =:= cbz) orelse (Op1 =:= cbnz)) andalso
+        (al_nth(1, I1) =:= al_nth(1, Ins)) andalso
+        al_truthy(xa_be_a64_pp_dead_at_lbl_p(al_nth(1, Ins), al_nth(2, I1), LblM, LinM)) andalso
+        al_truthy(xa_be_a64_pp_dead_after_p(
+            al_nth(1, Ins),
+            Tail,
+            LblM,
+            LinM,
+            CallUseM,
+            SingleRetP,
+            SingleRetP,
+            RawMvP,
+            32
+        ))) of
+        true -> Bit = (al_wrap((64 - al_nth(3, Ins))) band 63),
+        al_cons([
+    case (Op1 =:= cbnz) of
+        true -> tbnz;
+        false -> tbz
+    end,
+    al_nth(2, Ins),
+    Bit,
+    al_nth(2, I1)
+], Tail);
+        false -> case ((Op =:= movz) andalso
+            (al_nth(2, Ins) =:= 0) andalso
+            (al_nth(3, Ins) =:= 0) andalso
+            (al_nth(1, Ins) < 29) andalso
+            al_truthy(case Op1 of
+                AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b' -> true;
+                _ -> nil
+            end) andalso
+            (al_nth(1, I1) =:= al_nth(1, Ins)) andalso
+            (not (al_nth(2, I1) =:= al_nth(1, Ins))) andalso
+            al_truthy(xa_be_a64_pp_dead_after_p(
+                al_nth(1, Ins),
+                Tail,
+                LblM,
+                LinM,
+                CallUseM,
+                SingleRetP,
+                SingleRetP,
+                RawMvP,
+                32
+            ))) of
+            true -> al_cons([Op1, 31, al_nth(2, I1), al_nth(3, I1)], Tail);
+            false -> case ((Op =:= movz) andalso
+                (al_nth(2, Ins) =:= 0) andalso
+                (al_nth(3, Ins) =:= 0) andalso
+                (al_nth(1, Ins) < 29) andalso
+                al_truthy(case Op1 of
+                    AlCase_2 when AlCase_2 =:= 'str-rx'; AlCase_2 =:= 'str-rw'; AlCase_2 =:= 'str-rh'; AlCase_2 =:= 'str-rb' -> true;
+                    _ -> nil
+                end) andalso
+                (al_nth(1, I1) =:= al_nth(1, Ins)) andalso
+                (not (al_nth(2, I1) =:= al_nth(1, Ins))) andalso
+                (not (al_nth(3, I1) =:= al_nth(1, Ins))) andalso
+                al_truthy(xa_be_a64_pp_dead_after_p(
+                    al_nth(1, Ins),
+                    Tail,
+                    LblM,
+                    LinM,
+                    CallUseM,
+                    SingleRetP,
+                    SingleRetP,
+                    RawMvP,
+                    32
+                ))) of
+                true -> al_cons([Op1, 31, al_nth(2, I1), al_nth(3, I1), al_nth(4, I1)], Tail);
+                false -> case ((Op =:= movz) andalso
+                    (al_nth(2, Ins) =:= 0) andalso
+                    (al_nth(3, Ins) =:= 0) andalso
+                    (al_nth(1, Ins) < 29) andalso
+                    (Op1 =:= 'cmp-r') andalso
+                    (al_nth(2, I1) =:= al_nth(1, Ins)) andalso
+                    (not (al_nth(1, I1) =:= al_nth(1, Ins))) andalso
+                    (al_nth(1, I1) < 31) andalso
+                    al_truthy(xa_be_a64_pp_dead_after_p(
+                        al_nth(1, Ins),
+                        Tail,
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        SingleRetP,
+                        RawMvP,
+                        32
+                    ))) of
+                    true -> al_cons(['cmp-i', al_nth(1, I1), 0], Tail);
+                    false -> case ((Op =:= movz) andalso
+                        (al_nth(2, Ins) =:= 0) andalso
+                        (al_nth(3, Ins) =:= 0) andalso
+                        (al_nth(1, Ins) < 29) andalso
+                        ((Op1 =:= 'eor-bm') orelse (Op1 =:= 'eor-bm0')) andalso
+                        (al_nth(2, I1) =:= al_nth(1, Ins)) andalso
+                        (al_nth(1, I1) < 29) andalso
+                        ((al_nth(1, I1) =:= al_nth(1, Ins)) orelse
+                            al_truthy(xa_be_a64_pp_dead_after_p(
+                                al_nth(1, Ins),
+                                Tail,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                SingleRetP,
+                                RawMvP,
+                                32
+                            )))) of
+                        true -> al_cons([
+    case (Op1 =:= 'eor-bm') of
+        true -> 'orr-bm';
+        false -> 'orr-bm0'
+    end,
+    al_nth(1, I1),
+    31,
+    al_nth(3, I1),
+    al_nth(4, I1)
+], Tail);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Fold `(cset c cc); <0..2 flag-preserving ops not touching c>; (add-r dst a b)` (where a or b == c) -> `<ops>; (csinc dst other other (inv cc))`.
+% local
+xa_be_a64_pp_fold_cset_add(C, Cc, Xs, Mids, Rem, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false ->
+            I0 = al_car(Xs),
+            Tail = al_cdr(Xs),
+            case ((al_car(I0) =:= 'add-r') andalso
+                (al_nth(1, I0) < 31) andalso
+                (al_nth(2, I0) < 31) andalso
+                (al_nth(3, I0) < 31) andalso
+                ((al_nth(2, I0) =:= C) orelse (al_nth(3, I0) =:= C))) of
+                true -> Dst = al_nth(1, I0),
+                A = al_nth(2, I0),
+                B = al_nth(3, I0),
+                Other = case ((B =:= C) andalso (not (A =:= C))) of
+                    true -> A;
+                    false -> case ((A =:= C) andalso (not (B =:= C))) of
+                        true -> B;
+                        false -> -1
+                    end
+                end,
+                case ((Other >= 0) andalso
+                    ((Dst =:= C) orelse
+                        al_truthy(xa_be_a64_pp_dead_after_p(C, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32)))) of
+                    true -> al_cons(xa_append_fast(lists:reverse(Mids), [[csinc, Dst, Other, Other, xa_be_a64_invert_cc(Cc)]]), Tail);
+                    false -> nil
+                end;
+                false -> case ((Rem > 0) andalso al_truthy(xa_be_a64_pp_g1_sink_mid_p(I0, C, C, -1))) of
+                    true -> xa_be_a64_pp_fold_cset_add(
+                        C,
+                        Cc,
+                        Tail,
+                        al_cons(I0, Mids),
+                        al_wrap((Rem - 1)),
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        RawMvP
+                    );
+                    false -> nil
+                end
+            end
+    end.
+
+%% Multi-instruction Wave-2 post-peephole fusions: left-operand shifted `cmp`, gap-1 `shift/mul/mov-rr`, and `cset..add -> csinc`.
+%% Returns `(out-xs . tail)` (strictly shorter than consumed input) or nil.
+xa_be_a64_pp_ext_multi(Ins, R1, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP) ->
+    case (R1 =:= nil orelse R1 =:= []) of
+        true -> nil;
+        false ->
+            Op = al_car(Ins),
+            I1 = al_car(R1),
+            Tail = al_cdr(R1),
+            case ((Op =:= cset) andalso (al_nth(1, Ins) < 29) andalso (xa_be_a64_cc_code(al_nth(2, Ins)) < 14)) of
+                true -> xa_be_a64_pp_fold_cset_add(
+                    al_nth(1, Ins),
+                    al_nth(2, Ins),
+                    R1,
+                    nil,
+                    2,
+                    LblM,
+                    LinM,
+                    CallUseM,
+                    SingleRetP,
+                    RawMvP
+                );
+                false -> case ((Op =:= ubfm) orelse (Op =:= sbfm)) of
+                    true -> Cl = xa_be_a64_pp_fold_shift_cmp_l(Ins, I1, Tail, LblM, LinM, FlagM, CallUseM, SingleRetP, RawMvP),
+                    case (not (Cl =:= nil orelse Cl =:= [])) of
+                        true -> Cl;
+                        false -> case ((is_list(Tail) andalso Tail =/= []) andalso
+                            (al_nth(1, Ins) < 29) andalso
+                            (al_nth(2, Ins) < 29) andalso
+                            (not al_null(xa_be_a64_peep_shift_kind(Ins))) andalso
+                            al_truthy(xa_be_a64_pp_g1_sink_mid_p(I1, al_nth(1, Ins), al_nth(2, Ins), -1))) of
+                            true -> F1 = xa_be_a64_pp_fold_shift_pub(
+                                Ins,
+                                al_car(Tail),
+                                al_cdr(Tail),
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP
+                            ),
+                            case (not (F1 =:= nil orelse F1 =:= [])) of
+                                true -> al_cons([I1, al_car(F1)], al_cdr(F1));
+                                false ->
+                                    F2 = xa_be_a64_pp_fold_shift_cmp_l(
+                                        Ins,
+                                        al_car(Tail),
+                                        al_cdr(Tail),
+                                        LblM,
+                                        LinM,
+                                        FlagM,
+                                        CallUseM,
+                                        SingleRetP,
+                                        RawMvP
+                                    ),
+                                    case (not (F2 =:= nil orelse F2 =:= [])) of
+                                        true -> al_cons(al_cons(I1, al_car(F2)), al_cdr(F2));
+                                        false -> nil
+                                    end
+                            end;
+                            false -> nil
+                        end
+                    end;
+                    false -> case ((Op =:= mul) andalso
+                        (is_list(Tail) andalso Tail =/= []) andalso
+                        (al_nth(1, Ins) < 29) andalso
+                        (al_nth(2, Ins) < 29) andalso
+                        (al_nth(3, Ins) < 29) andalso
+                        al_truthy(xa_be_a64_pp_g1_sink_mid_p(I1, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins)))) of
+                        true -> Fm = xa_be_a64_pp_fold_mul_one(Ins, al_car(Tail), al_cdr(Tail), LblM, LinM, CallUseM, SingleRetP, RawMvP),
+                        case (not (Fm =:= nil orelse Fm =:= [])) of
+                            true -> al_cons([I1, al_car(Fm)], al_cdr(Fm));
+                            false -> nil
+                        end;
+                        false -> case ((Op =:= 'mov-rr') andalso
+                            (is_list(Tail) andalso Tail =/= []) andalso
+                            (al_nth(1, Ins) < 29) andalso
+                            (al_nth(2, Ins) < 29) andalso
+                            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
+                            al_truthy(xa_be_a64_pp_g1_sink_mid_p(I1, al_nth(1, Ins), al_nth(2, Ins), -1))) of
+                            true -> Fm_1 = xa_be_a64_pp_fold_mov_memrx(
+                                al_nth(1, Ins),
+                                al_nth(2, Ins),
+                                al_car(Tail),
+                                al_cdr(Tail),
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP
+                            ),
+                            case (not (Fm_1 =:= nil orelse Fm_1 =:= [])) of
+                                true -> al_cons([I1, al_car(Fm_1)], al_cdr(Fm_1));
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Fast intra-block reverse/duplicate copy cleanup (`mov A, B; mov B, A` -> `mov A, B`, `mov A, A` -> drop).
+% local
+xa_be_a64_pp_clean_rev_mov_loop(Xs, PrevD, PrevS, Acc, Chg) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true ->
+            case al_truthy(Chg) of
+                true -> lists:reverse(Acc);
+                false -> nil
+            end;
+        false ->
+            Ins = al_car(Xs),
+            case ((al_car(Ins) =:= 'mov-rr') andalso (al_nth(1, Ins) < 31) andalso (al_nth(2, Ins) < 31)) of
+                true ->
+                    D = al_nth(1, Ins),
+                    S = al_nth(2, Ins),
+                    case (D =:= S) of
+                        true -> xa_be_a64_pp_clean_rev_mov_loop(al_cdr(Xs), PrevD, PrevS, Acc, true);
+                        false -> case ((PrevD >= 0) andalso
+                            (((D =:= PrevS) andalso (S =:= PrevD)) orelse ((D =:= PrevD) andalso (S =:= PrevS)))) of
+                            true -> xa_be_a64_pp_clean_rev_mov_loop(al_cdr(Xs), PrevD, PrevS, Acc, true);
+                            false -> xa_be_a64_pp_clean_rev_mov_loop(al_cdr(Xs), D, S, al_cons(Ins, Acc), Chg)
+                        end
+                    end;
+                false -> xa_be_a64_pp_clean_rev_mov_loop(al_cdr(Xs), -1, -1, al_cons(Ins, Acc), Chg)
+            end
+    end.
+
+%% Clean trivial redundant/reverse `mov-rr` pairs exposed by frame-reload forwarding (returns `xs` eq-identical if unchanged).
+xa_be_a64_pp_clean_rev_mov(Xs) ->
+    R = xa_be_a64_pp_clean_rev_mov_loop(Xs, -1, -1, nil, nil),
+    case (R =:= nil orelse R =:= []) of
+        true -> Xs;
+        false -> R
+    end.
+
+%% Gap-1 `ldp` load pairing: `(ldr/ldur r0 b o0); mid; (ldr/ldur r2 b o2)` -> `(ldp-off rlo rhi b q); mid`, or nil.
+xa_be_a64_pp_gap1_load(Xs, FpOnly, SafeMin) ->
+    case (not ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_cdr(Xs)) andalso
+        al_pairp(al_cdr(al_cdr(Xs))))) of
+        true -> nil;
+        false ->
+            I0 = al_nth(0, Xs),
+            I1 = al_nth(1, Xs),
+            I2 = al_nth(2, Xs),
+            Tail = al_cdr(al_cdr(al_cdr(Xs))),
+            M0 = xa_be_a64_peep_mem_info(I0),
+            M2 = xa_be_a64_peep_mem_info(I2),
+            case (not ((not (M0 =:= nil orelse M0 =:= [])) andalso
+                (not (M2 =:= nil orelse M2 =:= [])) andalso
+                (al_nth(0, M0) =:= x) andalso
+                (al_nth(0, M2) =:= x) andalso
+                al_truthy(al_nth(1, M0)) andalso
+                al_truthy(al_nth(1, M2)) andalso
+                (al_nth(3, M0) =:= al_nth(3, M2)))) of
+                true -> nil;
+                false ->
+                    R0 = al_nth(2, M0),
+                    R2 = al_nth(2, M2),
+                    B = al_nth(3, M0),
+                    O0 = al_nth(4, M0),
+                    O2 = al_nth(4, M2),
+                    Fwd = (O2 =:= al_wrap((O0 + 8))),
+                    Rev = ((not al_truthy(Fwd)) andalso (O0 =:= al_wrap((O2 + 8)))),
+                    Lo = case al_truthy(Fwd) of
+                        true -> O0;
+                        false -> O2
+                    end,
+                    OkAl = case (al_truthy(Fwd) orelse al_truthy(Rev)) of true -> ((Lo band 7) =:= 0); false -> nil end,
+                    Q = case al_truthy(OkAl) of
+                        true -> al_div(Lo, 8);
+                        false -> 999
+                    end,
+                    MidOk = case al_truthy(OkAl) of
+                        true ->
+                            case (Q >= -64) of
+                                true ->
+                                    case (Q =< 63) of
+                                        true ->
+                                            case ((not al_truthy(FpOnly)) orelse (B =:= 29)) of
+                                                true ->
+                                                    case (not (R0 =:= R2)) of
+                                                        true ->
+                                                            case (R0 < 29) of
+                                                                true ->
+                                                                    case (R2 < 29) of
+                                                                        true ->
+                                                                            case (not (B =:= 16)) of
+                                                                                true ->
+                                                                                    case (not (B =:= 17)) of
+                                                                                        true ->
+                                                                                            case (not (R0 =:= B)) of
+                                                                                                true ->
+                                                                                                    case (not (R2 =:= B)) of
+                                                                                                        true ->
+                                                                                                            case xa_be_a64_peep_pure_reg_mid_p(I1) of
+                                                                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                                                _ ->
+                                                                                                                    case (B =:= 29) of
+                                                                                                                        true ->
+                                                                                                                            case (Lo >= SafeMin) of
+                                                                                                                                true ->
+                                                                                                                                    case (Lo < -16) of
+                                                                                                                                        true ->
+                                                                                                                                            case al_truthy(case al_car(I1) of
+                                                                                                                                                AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-b' -> true;
+                                                                                                                                                _ -> nil
+                                                                                                                                            end) of
+                                                                                                                                                true ->
+                                                                                                                                                    ((al_nth(2, I1) < 29) andalso (not (al_nth(2, I1) =:= 16)) andalso (not (al_nth(2, I1) =:= 17)));
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    case (not al_truthy(MidOk)) of
+                        true -> nil;
+                        false ->
+                            Ud = xa_be_a64_peep_live_ud(I1, 0, 0, nil),
+                            case (Ud =:= 536870911) of
+                                true -> nil;
+                                false ->
+                                    U = (Ud band 536870911),
+                                    Df0 = (Ud bsr 29),
+                                    Df = case ((al_car(I1) =:= movk) andalso (al_nth(1, I1) < 29)) of
+                                        true -> (Df0 bor al_wrap((1 bsl (al_nth(1, I1) band 63))));
+                                        false -> Df0
+                                    end,
+                                    case (((U band al_wrap((1 bsl (R2 band 63)))) =:= 0) andalso
+                                        ((Df band al_wrap((1 bsl (R2 band 63)))) =:= 0) andalso
+                                        ((Df band al_wrap((1 bsl (B band 63)))) =:= 0)) of
+                                        true ->
+                                            Rlo = case al_truthy(Fwd) of
+                                                true -> R0;
+                                                false -> R2
+                                            end,
+                                            Rhi = case al_truthy(Fwd) of
+                                                true -> R2;
+                                                false -> R0
+                                            end,
+                                            [Tail | [['ldp-off', Rlo, Rhi, B, Q], I1]];
+                                        false -> nil
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Scan up to `rem` straight-line prologue ops for an overwriting `(stur-x/str-x rNew 29 o1|o2)` after `(stp-off rA rB 29 q)`.
+% local
+xa_be_a64_dfp_scan(Xs, O1, O2, Wmask, Seen, Rem, Prev) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Rem =< 0)) of
+        true -> nil;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso (al_nth(2, Ins) =:= 29)) of
+                true -> Rv = al_nth(1, Ins),
+                Off = al_nth(3, Ins),
+                case (((Off =:= O1) orelse (Off =:= O2)) andalso
+                    al_null(maps:get(Off, Seen, nil)) andalso
+                    (Rv < 29) andalso
+                    (not (Rv =:= 16)) andalso
+                    (not (Rv =:= 17)) andalso
+                    ((Wmask band al_wrap((1 bsl (Rv band 63)))) =:= 0)) of
+                    true -> [Off, Rv, xa_rev_prepend(Prev, al_cdr(Xs))];
+                    false -> xa_be_a64_dfp_scan(
+                        al_cdr(Xs),
+                        O1,
+                        O2,
+                        Wmask,
+                        al_put(Seen, Off, true),
+                        al_wrap((Rem - 1)),
+                        al_cons(Ins, Prev)
+                    )
+                end;
+                false -> case ((Op =:= 'stp-off') andalso (al_nth(3, Ins) =:= 29)) of
+                    true -> S1 = al_wrap((al_nth(4, Ins) * 8)),
+                    xa_be_a64_dfp_scan(
+                        al_cdr(Xs),
+                        O1,
+                        O2,
+                        Wmask,
+                        al_put(al_put(Seen, S1, true), al_wrap((S1 + 8)), true),
+                        al_wrap((Rem - 1)),
+                        al_cons(Ins, Prev)
+                    );
+                    false -> case ((Op =:= 'mov-rr') andalso (al_nth(1, Ins) < 29) andalso (al_nth(2, Ins) < 31)) of
+                        true -> xa_be_a64_dfp_scan(
+                            al_cdr(Xs),
+                            O1,
+                            O2,
+                            (Wmask bor al_wrap((1 bsl (al_nth(1, Ins) band 63)))),
+                            Seen,
+                            al_wrap((Rem - 1)),
+                            al_cons(Ins, Prev)
+                        );
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Fold dead prologue `nil`-slot stores strictly within the initial frame setup (after `stp-pre 29 30 31 -2; mov-rr 29 31`,
+%% stopping permanently at the first call/branch/label so post-call `[A-CSP]` GC-slot nil scrubs are NEVER altered).
+% local
+xa_be_a64_dfp_loop(Xs, SafeMin, Mode, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (Mode =:= 2) of
+            true -> xa_rev_prepend(Acc, Xs);
+            false -> Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case (Mode =:= 0) of
+                true -> case ((Op =:= 'stp-pre') andalso
+                    (al_nth(1, Ins) =:= 29) andalso
+                    (al_nth(2, Ins) =:= 30) andalso
+                    (al_nth(3, Ins) =:= 31) andalso
+                    al_pairp(al_cdr(Xs)) andalso
+                    (al_car(al_cdr(Xs)) =:= ['mov-rr', 29, 31])) of
+                    true -> xa_be_a64_dfp_loop(al_cdr(al_cdr(Xs)), SafeMin, 1, [al_car(al_cdr(Xs)) | al_cons(Ins, Acc)]);
+                    false -> xa_be_a64_dfp_loop(al_cdr(Xs), SafeMin, 0, al_cons(Ins, Acc))
+                end;
+                false -> case al_truthy(case Op of
+                    AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= bcond; AlCase_1 =:= 'bcond-far'; AlCase_1 =:= cbz; AlCase_1 =:= cbnz; AlCase_1 =:= tbz; AlCase_1 =:= tbnz; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= brk -> true;
+                    _ -> nil
+                end) of
+                    true -> xa_rev_prepend(Acc, Xs);
+                    false -> case ((Op =:= 'stp-off') andalso (al_nth(3, Ins) =:= 29)) of
+                        true -> Ra = al_nth(1, Ins),
+                        Rb = al_nth(2, Ins),
+                        Q = al_nth(4, Ins),
+                        O1 = al_wrap((Q * 8)),
+                        O2 = al_wrap((O1 + 8)),
+                        C1 = ((Ra =:= 16) andalso (O1 >= SafeMin) andalso (O1 < -16)),
+                        C2 = ((Rb =:= 16) andalso (O2 >= SafeMin) andalso (O2 < -16)),
+                        case (not (al_truthy(C1) orelse al_truthy(C2))) of
+                            true -> xa_be_a64_dfp_loop(al_cdr(Xs), SafeMin, 1, al_cons(Ins, Acc));
+                            false ->
+                                M = xa_be_a64_dfp_scan(
+                                    al_cdr(Xs),
+                                    case al_truthy(C1) of
+                                        true -> O1;
+                                        false -> 999999
+                                    end,
+                                    case al_truthy(C2) of
+                                        true -> O2;
+                                        false -> 999999
+                                    end,
+                                    0,
+                                    #{},
+                                    10,
+                                    nil
+                                ),
+                                case (M =:= nil orelse M =:= []) of
+                                    true -> xa_be_a64_dfp_loop(al_cdr(Xs), SafeMin, 1, al_cons(Ins, Acc));
+                                    false ->
+                                        Mo = al_nth(0, M),
+                                        Rv = al_nth(1, M),
+                                        Nins = [
+                                            'stp-off',
+                                            case (Mo =:= O1) of
+                                                true -> Rv;
+                                                false -> Ra
+                                            end,
+                                            case (Mo =:= O2) of
+                                                true -> Rv;
+                                                false -> Rb
+                                            end,
+                                            29,
+                                            Q
+                                        ],
+                                        xa_be_a64_dfp_loop(al_cons(Nins, al_nth(2, M)), SafeMin, 1, Acc)
+                                end
+                        end;
+                        false -> xa_be_a64_dfp_loop(al_cdr(Xs), SafeMin, 1, al_cons(Ins, Acc))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Run entry-prologue-only dead private frame-slot `nil`-store folding when `safe-min < -16` (preserves all post-call `[A-CSP]` scrubs).
+xa_be_a64_pp_fold_dead_fp_st(Xs, SafeMin) ->
+    case (SafeMin >= -16) of
+        true -> Xs;
+        false -> xa_be_a64_dfp_loop(Xs, SafeMin, 0, nil)
+    end.
+
+%% Build `lbl -> list-of-jump-indices` map across IR vector `v[0..n)`.
+xa_be_a64_cd_jsrc(V, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Tgt = xa_be_a64_lh_jmp_tgt(al_at(V, I)),
+            xa_be_a64_cd_jsrc(
+                V,
+                al_wrap((I + 1)),
+                N,
+                case (Tgt =:= nil orelse Tgt =:= []) of
+                    true -> M;
+                    false ->
+                        al_put(M, Tgt, al_cons(I, case maps:is_key(Tgt, M) of
+                    true -> maps:get(Tgt, M, nil);
+                    false -> nil
+                end))
+                end
+            )
+    end.
+
+%% True when instruction `ins` is a pure non-call, non-store op allowed inside a cold negative-index adjustment block.
+% local
+xa_be_a64_cd_op_ok_p(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 'add-r'; AlCase_1 =:= 'sub-r'; AlCase_1 =:= 'add-i'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= 'cmn-i'; AlCase_1 =:= 'mov-rr'; AlCase_1 =:= ubfm; AlCase_1 =:= sbfm; AlCase_1 =:= 'and-bm'; AlCase_1 =:= 'and-bm0'; AlCase_1 =:= 'orr-bm'; AlCase_1 =:= 'orr-bm0'; AlCase_1 =:= movz; AlCase_1 =:= movn -> true;
+        _ -> nil
+    end.
+
+%% True when instruction `ins` is an unconditional terminator preventing fallthrough into the following label.
+% local
+xa_be_a64_cd_uncond_p(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= ret; AlCase_1 =:= br; AlCase_1 =:= brk -> true;
+        _ -> nil
+    end.
+
+%% Walk backward from `k` (up to `rem` steps) to find the opening `(lbl clbl)` of a pure cold side-block, accumulating `(use . def)`.
+% local
+xa_be_a64_cd_scan_back(V, K, Rem, UM, DM) ->
+    case ((K < 0) orelse (Rem =< 0)) of
+        true -> nil;
+        false -> case (al_car(al_at(V, K)) =:= lbl) of
+            true -> case ((K > 0) andalso al_truthy(xa_be_a64_cd_uncond_p(al_at(V, al_wrap((K - 1)))))) of
+                true -> [al_car(al_cdr(al_at(V, K))), UM, DM];
+                false -> nil
+            end;
+            false -> case al_truthy(xa_be_a64_cd_op_ok_p(al_at(V, K))) of
+                true -> Ud = xa_be_a64_peep_live_ud(al_at(V, K), 0, 0, nil),
+                case (Ud =:= 536870911) of
+                    true -> nil;
+                    false ->
+                        xa_be_a64_cd_scan_back(
+                            V,
+                            al_wrap((K - 1)),
+                            al_wrap((Rem - 1)),
+                            (UM bor (Ud band 536870911)),
+                            (DM bor (Ud bsr 29))
+                        )
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Verify external jump `j` targeting `ret-pos` in `[in-s..in-e]` is a single-entry pure cold diamond entered strictly
+%% from `[in-s..src-hi]`. Returns `(list use-m def-m ft-tgt)` or nil.
+xa_be_a64_cold_diam_info(V, J, N, InS, SrcHi, Jcnt, Jsrc) ->
+    Jins = al_at(V, J),
+    Jud = xa_be_a64_peep_live_ud(Jins, 0, 0, nil),
+    Sb = case (Jud =:= 536870911) of
+        true -> nil;
+        false -> xa_be_a64_cd_scan_back(V, al_wrap((J - 1)), 8, (Jud band 536870911), (Jud bsr 29))
+    end,
+    case (Sb =:= nil orelse Sb =:= []) of
+        true -> nil;
+        false ->
+            Clbl = al_nth(0, Sb),
+            Srcs = case maps:is_key(Clbl, Jsrc) of
+                true -> maps:get(Clbl, Jsrc, nil);
+                false -> nil
+            end,
+            case (not (maps:is_key(Clbl, Jcnt) andalso
+                (maps:get(Clbl, Jcnt, nil) =:= 1) andalso
+                (is_list(Srcs) andalso Srcs =/= []) andalso
+                al_null(al_cdr(Srcs)) andalso
+                (al_car(Srcs) >= InS) andalso
+                (al_car(Srcs) =< SrcHi))) of
+                true -> nil;
+                false ->
+                    Jop = al_car(Jins),
+                    case (Jop =:= b) of
+                        true -> [al_nth(1, Sb), al_nth(2, Sb), nil];
+                        false -> case ((al_wrap((J + 1)) < N) andalso (al_car(al_at(V, al_wrap((J + 1)))) =:= b)) of
+                            true -> [al_nth(1, Sb), al_nth(2, Sb), al_car(al_cdr(al_at(V, al_wrap((J + 1)))))];
+                            false -> case ((al_wrap((J + 2)) < N) andalso
+                                (al_car(al_at(V, al_wrap((J + 1)))) =:= bl) andalso
+                                al_truthy(xa_be_a64_ab_trap_p(al_car(al_cdr(al_at(V, al_wrap((J + 1))))))) andalso
+                                (al_car(al_at(V, al_wrap((J + 2)))) =:= brk)) of
+                                true -> [al_nth(1, Sb), al_nth(2, Sb), nil];
+                                false -> nil
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Verify every jump in `js` targeting a label inside `[in-s..in-e]` is either internal or a valid pure cold diamond.
+%% Returns `(list extra-use extra-def extra-ex-m)` or nil.
+xa_be_a64_cd_check_jumps(V, Js, N, InS, InE, SrcHi, Jcnt, Jsrc, LblM, LinM, Eu, Ed, Ex) ->
+    case (Js =:= nil orelse Js =:= []) of
+        true -> [Eu, Ed, Ex];
+        false ->
+            J = al_car(Js),
+            case ((J >= InS) andalso (J =< InE)) of
+                true -> xa_be_a64_cd_check_jumps(V, al_cdr(Js), N, InS, InE, SrcHi, Jcnt, Jsrc, LblM, LinM, Eu, Ed, Ex);
+                false ->
+                    Ci = xa_be_a64_cold_diam_info(V, J, N, InS, SrcHi, Jcnt, Jsrc),
+                    case (Ci =:= nil orelse Ci =:= []) of
+                        true -> nil;
+                        false ->
+                            Et = al_nth(2, Ci),
+                            xa_be_a64_cd_check_jumps(
+                                V,
+                                al_cdr(Js),
+                                N,
+                                InS,
+                                InE,
+                                SrcHi,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                (Eu bor al_nth(0, Ci)),
+                                (Ed bor al_nth(1, Ci)),
+                                case (Et =:= nil orelse Et =:= []) of
+                                    true -> Ex;
+                                    false -> (Ex bor xa_be_a64_lh_live_at(Et, LblM, LinM))
+                                end
+                            )
+                    end
+            end
+    end.
+
+%% Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]` or valid pure cold diamonds.
+xa_be_a64_lh_check_entries(V, Llist, N, H, Be, Jcnt, Jsrc, LblM, LinM, Eu, Ed, Ex) ->
+    case (Llist =:= nil orelse Llist =:= []) of
+        true -> [Eu, Ed, Ex];
+        false ->
+            L = al_car(Llist),
+            Js = case maps:is_key(L, Jsrc) of
+                true -> maps:get(L, Jsrc, nil);
+                false -> nil
+            end,
+            R = xa_be_a64_cd_check_jumps(V, Js, N, H, Be, Be, Jcnt, Jsrc, LblM, LinM, Eu, Ed, Ex),
+            case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false ->
+                    xa_be_a64_lh_check_entries(
+                        V,
+                        al_cdr(Llist),
+                        N,
+                        H,
+                        Be,
+                        Jcnt,
+                        Jsrc,
+                        LblM,
+                        LinM,
+                        al_nth(0, R),
+                        al_nth(1, R),
+                        al_nth(2, R)
+                    )
+            end
+    end.
+
+%% True when instruction `ins` terminates a call-free segment (allows `lbl` when verified as a cold diamond).
+% local
+xa_be_a64_sb_barrier_p(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr; AlCase_1 =:= svc; AlCase_1 =:= b; AlCase_1 =:= 'b-far'; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= brk; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'ldp-post'; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-str-x' -> true;
+        _ -> nil
+    end.
+
+%% Compute OR of all `use|def` GPR masks and non-diamond conditional-branch target live-in masks across `v[i..end]`,
+%% including cold-diamond `use|def|exit` masks for any verified cold-diamond `(lbl ...)` inside `[i..end]`.
+% local
+xa_be_a64_sb_busy(V, I, End, N, SegS, Jcnt, Jsrc, LblM, LinM, Mask) ->
+    case (I > End) of
+        true -> Mask;
+        false ->
+            Ins = al_at(V, I),
+            case (al_car(Ins) =:= lbl) of
+                true ->
+                    L = al_car(al_cdr(Ins)),
+                    Js = case maps:is_key(L, Jsrc) of
+                        true -> maps:get(L, Jsrc, nil);
+                        false -> nil
+                    end,
+                    Ci = xa_be_a64_cd_check_jumps(V, Js, N, SegS, End, al_wrap((I - 1)), Jcnt, Jsrc, LblM, LinM, 0, 0, 0),
+                    case (Ci =:= nil orelse Ci =:= []) of
+                        true -> 536870911;
+                        false ->
+                            xa_be_a64_sb_busy(
+                                V,
+                                al_wrap((I + 1)),
+                                End,
+                                N,
+                                SegS,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                (Mask bor (al_nth(0, Ci) bor (al_nth(1, Ci) bor al_nth(2, Ci))))
+                            )
+                    end;
+                false ->
+                    Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
+                    case (Ud =:= 536870911) of
+                        true -> 536870911;
+                        false ->
+                            U = (Ud band 536870911),
+                            D0 = (Ud bsr 29),
+                            D = case ((al_car(Ins) =:= movk) andalso (al_nth(1, Ins) < 29)) of
+                                true -> (D0 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))));
+                                false -> D0
+                            end,
+                            Tgt = xa_be_a64_lh_jmp_tgt(Ins),
+                            Tm = case (Tgt =:= nil orelse Tgt =:= []) of
+                                true -> 0;
+                                false -> xa_be_a64_lh_live_at(Tgt, LblM, LinM)
+                            end,
+                            xa_be_a64_sb_busy(
+                                V,
+                                al_wrap((I + 1)),
+                                End,
+                                N,
+                                SegS,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                (Mask bor (U bor (D bor Tm)))
+                            )
+                    end
+            end
+    end.
+
+%% True when `base` is never written anywhere in `v[i..end]` or in any cold diamond re-entering `v[i..end]`.
+% local
+xa_be_a64_sb_base_inv_p(V, I, End, N, SegS, Jcnt, Jsrc, LblM, LinM, Base) ->
+    case (I > End) of
+        true -> true;
+        false ->
+            Ins = al_at(V, I),
+            case (al_car(Ins) =:= lbl) of
+                true ->
+                    L = al_car(al_cdr(Ins)),
+                    Js = case maps:is_key(L, Jsrc) of
+                        true -> maps:get(L, Jsrc, nil);
+                        false -> nil
+                    end,
+                    Ci = xa_be_a64_cd_check_jumps(V, Js, N, SegS, End, al_wrap((I - 1)), Jcnt, Jsrc, LblM, LinM, 0, 0, 0),
+                    case ((Ci =:= nil orelse Ci =:= []) orelse
+                        (not ((al_nth(1, Ci) band al_wrap((1 bsl (Base band 63)))) =:= 0))) of
+                        true -> nil;
+                        false -> xa_be_a64_sb_base_inv_p(V, al_wrap((I + 1)), End, N, SegS, Jcnt, Jsrc, LblM, LinM, Base)
+                    end;
+                false ->
+                    Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
+                    case (Ud =:= 536870911) of
+                        true -> nil;
+                        false ->
+                            D0 = (Ud bsr 29),
+                            D = case ((al_car(Ins) =:= movk) andalso (al_nth(1, Ins) < 29)) of
+                                true -> (D0 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))));
+                                false -> D0
+                            end,
+                            case (not ((D band al_wrap((1 bsl (Base band 63)))) =:= 0)) of
+                                true -> nil;
+                                false -> xa_be_a64_sb_base_inv_p(V, al_wrap((I + 1)), End, N, SegS, Jcnt, Jsrc, LblM, LinM, Base)
+                            end
+                    end
+            end
+    end.
+
+%% Flush active runs matching `def-m` (`def-m < 0` flushes all) into `done` when they have `>= 2` positions.
+% local
+xa_be_a64_sb_flush(Ks, DefM, Active, Done) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Active, Done);
+        false ->
+            K = al_car(Ks),
+            Ent = maps:get(K, Active, nil),
+            Base = al_car(Ent),
+            Ps = al_cdr(Ent),
+            Hit = ((DefM < 0) orelse (not ((DefM band al_wrap((1 bsl (Base band 63)))) =:= 0))),
+            case (not al_truthy(Hit)) of
+                true -> xa_be_a64_sb_flush(al_cdr(Ks), DefM, Active, Done);
+                false ->
+                    Done1 = case ((is_list(Ps) andalso Ps =/= []) andalso al_pairp(al_cdr(Ps))) of
+                        true -> al_cons(al_cons(Base, lists:reverse(Ps)), Done);
+                        false -> Done
+                    end,
+                    xa_be_a64_sb_flush(al_cdr(Ks), DefM, maps:remove(K, Active), Done1)
+            end
+    end.
+
+%% Scan segment `v[i..end]` collecting candidate `(op base disp)` runs `(base . asc-pos-list)`, breaking on base writes.
+% local
+xa_be_a64_sb_collect(V, I, End, N, LblM, LinM, CallUseM, SingleRetP, RawMvP, Active, Done) ->
+    case (I > End) of
+        true -> al_cdr(xa_be_a64_sb_flush(maps:keys(Active), -1, Active, Done));
+        false ->
+            Ins = al_at(V, I),
+            Op = al_car(Ins),
+            Ud = xa_be_a64_peep_live_ud(Ins, 0, 0, nil),
+            D0 = case (Ud =:= 536870911) of
+                true -> 536870911;
+                false -> (Ud bsr 29)
+            end,
+            D = case ((not (Ud =:= 536870911)) andalso (Op =:= movk) andalso (al_nth(1, Ins) < 29)) of
+                true -> (D0 bor al_wrap((1 bsl (al_nth(1, Ins) band 63))));
+                false -> D0
+            end,
+            Hit = case ((Op =:= 'add-i') orelse (Op =:= 'sub-i')) of
+                true ->
+                    case (al_nth(1, Ins) =:= 16) of
+                        true ->
+                            case (al_nth(2, Ins) < 29) of
+                                true ->
+                                    case (not (al_nth(2, Ins) =:= 16)) of
+                                        true ->
+                                            case (not (al_nth(2, Ins) =:= 17)) of
+                                                true ->
+                                                    case (I < End) of
+                                                        true ->
+                                                            begin
+                                                                Nx = al_at(V, al_wrap((I + 1))),
+                                                                case al_truthy(xa_be_a64_lh_regoff_op_p(al_car(Nx))) of
+                                                                    true ->
+                                                                        case (al_nth(2, Nx) =:= 16) of
+                                                                            true ->
+                                                                                case (not (al_nth(3, Nx) =:= 16)) of
+                                                                                    true ->
+                                                                                        case ((not al_truthy(xa_be_a64_lh_regoff_st_p(al_car(Nx)))) orelse (not (al_nth(1, Nx) =:= 16))) of
+                                                                                            true ->
+                                                                                                case case al_truthy(case al_car(Nx) of
+                                                                                                    AlCase_1 when AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx' -> true;
+                                                                                                    _ -> nil
+                                                                                                end) of
+                                                                                                    true ->
+                                                                                                        (al_nth(1, Nx) =:= 16);
+                                                                                                    false -> nil
+                                                                                                end of
+                                                                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                                    _ ->
+                                                                                                        begin
+                                                                                                            P2 = al_wrap((I + 2)),
+                                                                                                            E2 = case (al_wrap((P2 + 130)) < N) of
+                                                                                                                true -> al_wrap((P2 + 130));
+                                                                                                                false -> N
+                                                                                                            end,
+                                                                                                            xa_be_a64_pp_dead_after_p(
+                                                                                                                16,
+                                                                                                                xa_be_a64_lh_vec_tail(V, P2, E2, nil),
+                                                                                                                LblM,
+                                                                                                                LinM,
+                                                                                                                CallUseM,
+                                                                                                                SingleRetP,
+                                                                                                                SingleRetP,
+                                                                                                                RawMvP,
+                                                                                                                128
+                                                                                                            )
+                                                                                                        end
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case al_truthy(Hit) of
+                true ->
+                    Base = al_nth(2, Ins),
+                    Disp = al_nth(3, Ins),
+                    K = (case (Op =:= 'add-i') of
+    true -> "+";
+    false -> "-"
+end ++ (al_str(Base) ++ (":" ++ al_str(Disp)))),
+                    Prev = maps:get(K, Active, nil),
+                    Ps1 = al_cons(I, case (Prev =:= nil orelse Prev =:= []) of
+    true -> nil;
+    false -> al_cdr(Prev)
+end),
+                    Nx_1 = al_at(V, al_wrap((I + 1))),
+                    NxUd = xa_be_a64_peep_live_ud(Nx_1, 0, 0, nil),
+                    NxD = case (NxUd =:= 536870911) of
+                        true -> 536870911;
+                        false -> (NxUd bsr 29)
+                    end,
+                    A1 = al_put(Active, K, al_cons(Base, Ps1)),
+                    Fl = xa_be_a64_sb_flush(maps:keys(A1), NxD, A1, Done),
+                    xa_be_a64_sb_collect(
+                        V,
+                        al_wrap((I + 2)),
+                        End,
+                        N,
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        RawMvP,
+                        al_car(Fl),
+                        al_cdr(Fl)
+                    );
+                false ->
+                    Fl_1 = case (D =:= 0) of
+                        true -> al_cons(Active, Done);
+                        false -> xa_be_a64_sb_flush(maps:keys(Active), D, Active, Done)
+                    end,
+                    xa_be_a64_sb_collect(
+                        V,
+                        al_wrap((I + 1)),
+                        End,
+                        N,
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        RawMvP,
+                        al_car(Fl_1),
+                        al_cdr(Fl_1)
+                    )
+            end
+    end.
+
+%% Find first caller-saved GPR `r in [0..15]` not in `busy-m` and proven dead after non-empty `tail`.
+% local
+xa_be_a64_sb_find_free(R, BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    case ((R >= 16) orelse (Tail =:= nil orelse Tail =:= [])) of
+        true -> -1;
+        false -> case (((BusyM band al_wrap((1 bsl (R band 63)))) =:= 0) andalso
+            al_truthy(xa_be_a64_pp_dead_after_p(R, Tail, LblM, LinM, CallUseM, SingleRetP, SingleRetP, RawMvP, 32))) of
+            true -> R;
+            false -> xa_be_a64_sb_find_free(al_wrap((R + 1)), BusyM, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP)
+        end
+    end.
+
+%% Last element of a non-empty list `xs`.
+% local
+xa_be_a64_sb_last(Xs) ->
+    case al_null(al_cdr(Xs)) of
+        true -> al_car(Xs);
+        false -> xa_be_a64_sb_last(al_cdr(Xs))
+    end.
+
+%% Mark all subsequent run indices `ps` into `drop-m` pointing to hoisted reg `xt`.
+% local
+xa_be_a64_sb_mark_drops(Ps, Xt, DropM) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> DropM;
+        false -> xa_be_a64_sb_mark_drops(al_cdr(Ps), Xt, al_put(DropM, al_car(Ps), Xt))
+    end.
+
+%% Assign free caller-saved GPRs `x0..x15` to collected segment runs, returning `(list first-m drop-m seg-used)`.
+% local
+xa_be_a64_sb_assign(Runs, V, N, SegS, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, SegUsed, FirstM, DropM) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> [FirstM, DropM, SegUsed];
+        false ->
+            Run = al_car(Runs),
+            Base = al_car(Run),
+            Ps = al_cdr(Run),
+            P0 = al_car(Ps),
+            Pl = xa_be_a64_sb_last(Ps),
+            case (not al_truthy(xa_be_a64_sb_base_inv_p(V, P0, Pl, N, P0, Jcnt, Jsrc, LblM, LinM, Base))) of
+                true ->
+                    xa_be_a64_sb_assign(
+                        al_cdr(Runs),
+                        V,
+                        N,
+                        SegS,
+                        Jcnt,
+                        Jsrc,
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        RawMvP,
+                        SegUsed,
+                        FirstM,
+                        DropM
+                    );
+                false ->
+                    Busy = (SegUsed bor xa_be_a64_sb_busy(V, P0, al_wrap((Pl + 1)), N, P0, Jcnt, Jsrc, LblM, LinM, 0)),
+                    P2 = al_wrap((Pl + 2)),
+                    E2 = case (al_wrap((P2 + 36)) < N) of
+                        true -> al_wrap((P2 + 36));
+                        false -> N
+                    end,
+                    Tail = case (P2 < N) of
+                        true -> xa_be_a64_lh_vec_tail(V, P2, E2, nil);
+                        false -> nil
+                    end,
+                    Xt = xa_be_a64_sb_find_free(0, Busy, Tail, LblM, LinM, CallUseM, SingleRetP, RawMvP),
+                    case (Xt < 0) of
+                        true ->
+                            xa_be_a64_sb_assign(
+                                al_cdr(Runs),
+                                V,
+                                N,
+                                SegS,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                SegUsed,
+                                FirstM,
+                                DropM
+                            );
+                        false ->
+                            xa_be_a64_sb_assign(
+                                al_cdr(Runs),
+                                V,
+                                N,
+                                SegS,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                (SegUsed bor al_wrap((1 bsl (Xt band 63)))),
+                                al_put(FirstM, P0, Xt),
+                                xa_be_a64_sb_mark_drops(al_cdr(Ps), Xt, DropM)
+                            )
+                    end
+            end
+    end.
+
+%% Find end index of the maximal barrier-free segment starting at `seg-s`, crossing only unreferenced or cold-diamond labels.
+% local
+xa_be_a64_sb_seg_end(V, I, SegS, N, Jcnt, Jsrc, LblM, LinM) ->
+    case (I >= N) of
+        true -> al_wrap((I - 1));
+        false -> case al_truthy(xa_be_a64_sb_barrier_p(al_at(V, I))) of
+            true -> al_wrap((I - 1));
+            false -> case ((I > SegS) andalso (al_car(al_at(V, I)) =:= lbl)) of
+                true -> L = al_car(al_cdr(al_at(V, I))),
+                Js = case maps:is_key(L, Jsrc) of
+                    true -> maps:get(L, Jsrc, nil);
+                    false -> nil
+                end,
+                case ((Js =:= nil orelse Js =:= []) orelse
+                    (not al_null(xa_be_a64_cd_check_jumps(
+                        V,
+                        Js,
+                        N,
+                        SegS,
+                        al_wrap((I - 1)),
+                        al_wrap((I - 1)),
+                        Jcnt,
+                        Jsrc,
+                        LblM,
+                        LinM,
+                        0,
+                        0,
+                        0
+                    )))) of
+                    true -> xa_be_a64_sb_seg_end(V, al_wrap((I + 1)), SegS, N, Jcnt, Jsrc, LblM, LinM);
+                    false -> al_wrap((I - 1))
+                end;
+                false -> xa_be_a64_sb_seg_end(V, al_wrap((I + 1)), SegS, N, Jcnt, Jsrc, LblM, LinM)
+            end
+        end
+    end.
+
+%% Walk all call-free segments of `v[0..n)` (crossing verified cold negative-index diamonds) collecting `(first-m . drop-m)`.
+% local
+xa_be_a64_sb_walk(V, I, N, Jcnt, Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, FirstM, DropM) ->
+    case (I >= N) of
+        true -> al_cons(FirstM, DropM);
+        false -> case al_truthy(xa_be_a64_sb_barrier_p(al_at(V, I))) of
+            true -> xa_be_a64_sb_walk(
+                V,
+                al_wrap((I + 1)),
+                N,
+                Jcnt,
+                Jsrc,
+                LblM,
+                LinM,
+                CallUseM,
+                SingleRetP,
+                RawMvP,
+                FirstM,
+                DropM
+            );
+            false -> E = xa_be_a64_sb_seg_end(V, I, I, N, Jcnt, Jsrc, LblM, LinM),
+            case (al_wrap((E - I)) < 3) of
+                true ->
+                    xa_be_a64_sb_walk(
+                        V,
+                        al_wrap((E + 1)),
+                        N,
+                        Jcnt,
+                        Jsrc,
+                        LblM,
+                        LinM,
+                        CallUseM,
+                        SingleRetP,
+                        RawMvP,
+                        FirstM,
+                        DropM
+                    );
+                false ->
+                    Runs = xa_be_a64_sb_collect(V, I, E, N, LblM, LinM, CallUseM, SingleRetP, RawMvP, #{}, nil),
+                    case (Runs =:= nil orelse Runs =:= []) of
+                        true ->
+                            xa_be_a64_sb_walk(
+                                V,
+                                al_wrap((E + 1)),
+                                N,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                FirstM,
+                                DropM
+                            );
+                        false ->
+                            As = xa_be_a64_sb_assign(
+                                Runs,
+                                V,
+                                N,
+                                I,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                0,
+                                FirstM,
+                                DropM
+                            ),
+                            xa_be_a64_sb_walk(
+                                V,
+                                al_wrap((E + 1)),
+                                N,
+                                Jcnt,
+                                Jsrc,
+                                LblM,
+                                LinM,
+                                CallUseM,
+                                SingleRetP,
+                                RawMvP,
+                                al_nth(0, As),
+                                al_nth(1, As)
+                            )
+                    end
+            end
+        end
+    end.
+
+%% Emit rewritten IR from `v[0..n)` using `(first-m, drop-m)`.
+% local
+xa_be_a64_sb_emit(V, I, N, FirstM, DropM, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_at(V, I),
+            case (maps:is_key(I, FirstM) andalso (al_wrap((I + 1)) < N)) of
+                true -> Xt = maps:get(I, FirstM, nil),
+                Nx = al_at(V, al_wrap((I + 1))),
+                xa_be_a64_sb_emit(
+                    V,
+                    al_wrap((I + 2)),
+                    N,
+                    FirstM,
+                    DropM,
+                    [[al_car(Nx), al_nth(1, Nx), Xt, al_nth(3, Nx), al_nth(4, Nx)] | al_cons([al_car(Ins), Xt, al_nth(2, Ins), al_nth(3, Ins)], Acc)]
+                );
+                false -> case (maps:is_key(I, DropM) andalso (al_wrap((I + 1)) < N)) of
+                    true -> Xt_1 = maps:get(I, DropM, nil),
+                    Nx_1 = al_at(V, al_wrap((I + 1))),
+                    xa_be_a64_sb_emit(
+                        V,
+                        al_wrap((I + 2)),
+                        N,
+                        FirstM,
+                        DropM,
+                        al_cons([al_car(Nx_1), al_nth(1, Nx_1), Xt_1, al_nth(3, Nx_1), al_nth(4, Nx_1)], Acc)
+                    );
+                    false -> xa_be_a64_sb_emit(V, al_wrap((I + 1)), N, FirstM, DropM, al_cons(Ins, Acc))
+                end
+            end
+    end.
+
+%% Intra-segment call-free base-offset hoisting across verified cold negative-index diamonds (100% veneer-safe & GC-safe).
+xa_be_a64_pp_hoist_seg_base(Ir, LblM, LinM, CallUseM, SingleRetP, RawMvP) ->
+    V = xa_air_list_to_vec(Ir),
+    N = al_len(V),
+    case (N < 6) of
+        true -> Ir;
+        false ->
+            Ix = xa_be_a64_lh_index_pub(V, 0, N, #{}, #{}),
+            Jsrc = xa_be_a64_cd_jsrc(V, 0, N, #{}),
+            Rw = xa_be_a64_sb_walk(V, 0, N, al_cdr(Ix), Jsrc, LblM, LinM, CallUseM, SingleRetP, RawMvP, #{}, #{}),
+            case (al_len(al_car(Rw)) =:= 0) of
+                true -> Ir;
+                false -> xa_be_a64_sb_emit(V, 0, N, al_car(Rw), al_cdr(Rw), nil)
+            end
+    end.
+
+%% Selftest helper: run full `xa-be-a64-post-peep-ex` on synthetic IR with `safe-min = -128` and `fp-only = nil`.
+% local
+xa_be_a64_w2_pp(Ir) ->
+    xa_be_a64_post_peep_ex(Ir, nil, true, nil, -128, nil).
+
+%% Wave-2 Track B unit selftest part 1: left-shift cmp, gap-1 mul/mov/cset-add, tbz, zero-store, gap-1 ldp, rev-mov, prologue fold.
+% local
+xa_be_a64_wave2_selftest_a() ->
+    ScOk = xa_be_a64_w2_pp(
+        [
+            [ubfm, 3, 1, 60, 59],
+            ['cmp-r', 3, 2],
+            [bcond, "lt", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    ScMi = xa_be_a64_w2_pp(
+        [
+            [ubfm, 3, 1, 60, 59],
+            ['cmp-r', 3, 2],
+            [bcond, "mi", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    ScLv = xa_be_a64_w2_pp(
+        [
+            [ubfm, 3, 1, 60, 59],
+            ['cmp-r', 3, 2],
+            [bcond, "lt", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            ['mov-rr', 0, 3],
+            [ret]
+        ]
+    ),
+    ScCs = xa_be_a64_w2_pp([[ubfm, 3, 1, 60, 59], ['cmp-r', 3, 2], [csel, 0, 3, 2, "lt"], [ret]]),
+    MgOk = xa_be_a64_w2_pp([[mul, 3, 1, 2], ['ldr-x', 6, 7, 8], ['sub-r', 0, 6, 3], [ret]]),
+    MgHz = xa_be_a64_w2_pp([[mul, 3, 1, 2], ['ldr-x', 1, 7, 8], ['sub-r', 0, 6, 3], [ret]]),
+    MvOk = xa_be_a64_w2_pp([['mov-rr', 3, 4], [movz, 9, 5, 0], ['str-rx', 9, 3, 5, 0], [movz, 0, 0, 0], [ret]]),
+    CaOk = xa_be_a64_w2_pp(
+        [
+            ['adds-r', 0, 0, 9],
+            [cset, 9, "cs"],
+            ['add-r', 8, 8, 10],
+            ['add-r', 8, 8, 9],
+            ['add-r', 0, 0, 8],
+            [ret]
+        ]
+    ),
+    TbOk = xa_be_a64_w2_pp([['and-bm', 3, 1, 63, 0], [cbz, 3, 10], [movz, 0, 1, 0], [ret], [lbl, 10], [movz, 0, 2, 0], [ret]]),
+    TbLv = xa_be_a64_w2_pp([['and-bm', 3, 1, 63, 0], [cbz, 3, 10], [movz, 0, 1, 0], [ret], [lbl, 10], ['mov-rr', 0, 3], [ret]]),
+    ZsOk = xa_be_a64_w2_pp([[movz, 3, 0, 0], ['str-w', 3, 1, 4], [movz, 0, 0, 0], [ret]]),
+    ZsHz = xa_be_a64_w2_pp([[movz, 3, 0, 0], ['str-x', 3, 3, 8], [movz, 0, 0, 0], [ret]]),
+    GlOk = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movz, 5, 7, 0], ['ldr-x', 2, 3, 8], [ret]], nil, -128),
+    GlMk = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movk, 3, 1, 16], ['ldr-x', 2, 3, 8], [ret]], nil, -128),
+    GlEq = xa_be_a64_pp_re_pair([['ldr-x', 1, 3, 0], [movz, 5, 7, 0], ['ldr-x', 1, 3, 8], [ret]], nil, -128),
+    RmOk = xa_be_a64_pp_clean_rev_mov([['mov-rr', 1, 2], ['mov-rr', 2, 1], ['mov-rr', 3, 3], [ret]]),
+    DfOk = xa_be_a64_pp_fold_dead_fp_st(
+        [
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['stp-off', 16, 19, 29, -6],
+            ['stur-x', 0, 29, -48],
+            [ret]
+        ],
+        -128
+    ),
+    DfAc = xa_be_a64_pp_fold_dead_fp_st(
+        [
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            [bl, "rt_b_vec_ref"],
+            ['stp-off', 16, 2, 29, -4],
+            ['stur-x', 3, 29, -32],
+            [ret]
+        ],
+        -128
+    ),
+    case al_truthy(xa_be_a64_ir_has_op_p(ScOk, 'cmp-r-lsl')) of
+        true ->
+            case (not al_truthy(xa_be_a64_ir_has_op_p(ScMi, 'cmp-r-lsl'))) of
+                true ->
+                    case (not al_truthy(xa_be_a64_ir_has_op_p(ScLv, 'cmp-r-lsl'))) of
+                        true ->
+                            case (not al_truthy(xa_be_a64_ir_has_op_p(ScCs, 'cmp-r-lsl'))) of
+                                true ->
+                                    case al_truthy(xa_be_a64_ir_has_op_p(MgOk, msub)) of
+                                        true ->
+                                            case (not al_truthy(xa_be_a64_ir_has_op_p(MgHz, msub))) of
+                                                true ->
+                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(MvOk, ['str-rx', 9, 4, 5, 0])) of
+                                                        true ->
+                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(CaOk, [csinc, 8, 8, 8, "cc"])) of
+                                                                true ->
+                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(TbOk, [tbz, 1, 1, 10])) of
+                                                                        true ->
+                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(TbLv, tbz))) of
+                                                                                true ->
+                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(ZsOk, ['str-w', 31, 1, 4])) of
+                                                                                        true ->
+                                                                                            case (not al_truthy(xa_be_a64_ir_has_exact_op_p(ZsHz, ['str-x', 31, 3, 8]))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(GlOk, ['ldp-off', 1, 2, 3, 0])) of
+                                                                                                        true ->
+                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(GlMk, 'ldp-off'))) of
+                                                                                                                true ->
+                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(GlEq, 'ldp-off'))) of
+                                                                                                                        true ->
+                                                                                                                            case (RmOk =:= [['mov-rr', 1, 2], [ret]]) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(DfOk, ['stp-off', 0, 19, 29, -6])) of
+                                                                                                                                        true ->
+                                                                                                                                            xa_be_a64_ir_has_exact_op_p(DfAc, ['stp-off', 16, 2, 29, -4]);
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Wave-2 Track B unit selftest part 2: cold-diamond segment and loop base hoisting (positive + hostile-negative).
+% local
+xa_be_a64_wave2_selftest_b() ->
+    SbOk = xa_be_a64_w2_pp(
+        [
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 2, 16, 3, 0],
+            [cbz, 2, 20],
+            [lbl, 10],
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 4, 16, 5, 0],
+            ['add-r', 0, 2, 4],
+            [ret],
+            [lbl, 20],
+            ['add-r', 2, 2, 6],
+            [cbnz, 2, 10],
+            [b, 30],
+            [lbl, 30],
+            [movz, 0, 0, 0],
+            [ret]
+        ]
+    ),
+    SbSk = xa_be_a64_w2_pp(
+        [
+            [cbz, 1, 10],
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 2, 16, 3, 0],
+            [lbl, 10],
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 4, 16, 5, 0],
+            ['add-r', 0, 2, 4],
+            [ret]
+        ]
+    ),
+    SbWb = xa_be_a64_w2_pp(
+        [
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 2, 16, 3, 0],
+            [cbz, 2, 20],
+            [lbl, 10],
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 4, 16, 5, 0],
+            ['add-r', 0, 2, 4],
+            [ret],
+            [lbl, 20],
+            ['add-i', 0, 0, 8],
+            [b, 10]
+        ]
+    ),
+    SbFp = xa_be_a64_w2_pp(
+        [
+            ['add-i', 16, 0, 11],
+            ['ldr-rd', 16, 16, 3, 0],
+            ['add-i', 16, 0, 11],
+            ['ldr-rd', 17, 16, 5, 0],
+            ['mov-rr', 0, 16],
+            [ret]
+        ]
+    ),
+    LhCd = xa_be_a64_w2_pp(
+        [
+            [movz, 9, 0, 0],
+            [lbl, 1],
+            ['cmp-r', 9, 3],
+            [bcond, "cs", 20],
+            [lbl, 11],
+            ['add-i', 16, 0, 11],
+            ['ldr-rx', 2, 16, 9, 0],
+            ['add-r', 4, 4, 2],
+            ['add-i', 9, 9, 1],
+            ['cmp-i', 9, 100],
+            [bcond, "lt", 1],
+            ['mov-rr', 0, 4],
+            [ret],
+            [lbl, 20],
+            ['add-r', 9, 9, 3],
+            ['cmp-r', 9, 3],
+            [bcond, "lo", 11],
+            [bl, "rt_prim_oob"],
+            [brk, 0]
+        ]
+    ),
+    case (not al_truthy(xa_be_a64_ir_has_exact_op_p(SbOk, ['add-i', 16, 0, 11]))) of
+        true ->
+            case al_truthy(xa_be_a64_ir_has_exact_op_p(SbSk, ['add-i', 16, 0, 11])) of
+                true ->
+                    case al_truthy(xa_be_a64_ir_has_exact_op_p(SbWb, ['add-i', 16, 0, 11])) of
+                        true ->
+                            case al_truthy(xa_be_a64_ir_has_exact_op_p(SbFp, ['add-i', 16, 0, 11])) of
+                                true ->
+                                    (not al_truthy(xa_be_a64_ir_has_exact_op_p(LhCd, ['add-i', 16, 0, 11])));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Run both parts of the Wave-2 Track B AArch64 unit selftest.
+xa_be_a64_wave2_selftest() ->
+    case al_truthy(xa_be_a64_wave2_selftest_a()) of
+        true ->
+            xa_be_a64_wave2_selftest_b();
+        false -> nil
+    end.
+
 %% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

@@ -3067,6 +3067,14 @@ private func xaAirOptLlArgFacts(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?) ->
                     xaAirVOpTag(`as`.0) == "imm-i" &&
                     xaAirLFixnumFits(xaAirVOpArg1(`as`.0)) != nil) {
                     return ["range", xaAirVOpArg1(`as`.0), xaAirVOpArg1(`as`.0)]
+                } else if (op == "l.fix.word" &&
+                    pairp(`as`) &&
+                    xaAirVOpTag(`as`.0) == "imm-i" &&
+                    xaAirS3FixnumP(xaAirVOpArg1(`as`.0)) != nil &&
+                    (xaAirVOpArg1(`as`.0) & 7) == 0 &&
+                    (xaAirLFixnumFits(xaAirVOpArg1(`as`.0) / 8)) != nil) {
+                    let kv = xaAirVOpArg1(`as`.0) / 8
+                    return ["range", kv, kv]
                 } else {
                     return xaAirOptHDefProvenFact(op, `as`)
                 }
@@ -3085,7 +3093,7 @@ private func xaAirOptLlArgFacts(_ opnd: Any?, _ valtbl: Any?, _ blocks: Any?) ->
     }
 }
 
-private func xaAirOptLlFactsCoverP(_ need: Any?, _ have: Any?) -> Any? {
+func xaAirOptLlFactsCoverP(_ need: Any?, _ have: Any?) -> Any? {
     if need == nil {
         return true
     } else if (xaAirOptLicmFactsSubP([need.0], have)) != nil {
@@ -3452,7 +3460,7 @@ private func xaAirOptLlApply(_ fn: Any?, _ hit: Any?) -> Any? {
 }
 
 /// Inlines up to `rem` pure leaf-loop call sites into `fn` within the caller instruction budget.
-private func xaAirOptLlFnLoop(_ fn: Any?, _ cands: Any?, _ rem: Int64, _ budget: Int64) -> Any? {
+func xaAirOptLlFnLoop(_ fn: Any?, _ cands: Any?, _ rem: Int64, _ budget: Int64) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     if (rem <= 0 || budget <= 0 || nb > 190) {

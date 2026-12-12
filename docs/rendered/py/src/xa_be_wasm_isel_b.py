@@ -538,33 +538,42 @@ def xa_be_wasm_br_arm(bref, bi, d, fx, mc, acc):
     else:
         return xa_be_wasm_edge(bref, bi, d, fx, mc, acc)
 
-# Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+# Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 def xa_be_wasm_emit_br(args, bi, fx, mc, acc):
     c0 = nth(0, args)
     bt = nth(1, args)
     bf = nth(2, args)
-    tf = xa_be_wasm_fall_p(bt, bi, fx)
-    ff = xa_be_wasm_fall_p(bf, bi, fx)
-    if al_truthy(xa_be_wasm_brif_p(bt, bi, fx)):
-        r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
-        return xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
-    elif al_truthy(xa_be_wasm_brif_p(bf, bi, fx)):
-        r0 = xa_be_wasm_push_br_cond(c0, True, fx, mc, acc)
-        return xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
-    elif (al_truthy(ff) and (xa_air_v_op_arg2(bf) is None)):
-        r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
-        r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
-        return cons(xa_obj_wasm_end(head(r1)), tail(r1))
-    elif (al_truthy(tf) and (xa_air_v_op_arg2(bt) is None)):
-        r0 = xa_be_wasm_push_br_cond(c0, True, fx, mc, acc)
-        r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
-        return cons(xa_obj_wasm_end(head(r1)), tail(r1))
+    sel = xa_be_wasm_emit_br_select(c0, bt, bf, bi, fx, mc, acc)
+    if (not (sel is None)):
+        return sel
     else:
-        r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
-        r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
-        r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)))
-        a1 = xa_obj_wasm_end(head(r2))
-        return cons((a1 if (al_truthy(tf) or al_truthy(ff)) else xa_obj_wasm_unreachable(a1)), tail(r2))
+        tf = xa_be_wasm_fall_p(bt, bi, fx)
+        ff = xa_be_wasm_fall_p(bf, bi, fx)
+        bt_bi = xa_be_wasm_brif_p(bt, bi, fx)
+        bf_bi = xa_be_wasm_brif_p(bf, bi, fx)
+        if (al_truthy(bt_bi) and al_truthy(bf_bi) and al_truthy(xa_be_wasm_br_prefer_inv_p(c0, fx))):
+            r0 = xa_be_wasm_push_br_cond(c0, True, fx, mc, acc)
+            return xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
+        elif al_truthy(bt_bi):
+            r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
+            return xa_be_wasm_edge(bf, bi, 0, fx, tail(r0), xa_be_wasm_brif(bt, bi, 0, fx, head(r0)))
+        elif al_truthy(bf_bi):
+            r0 = xa_be_wasm_push_br_cond(c0, True, fx, mc, acc)
+            return xa_be_wasm_edge(bt, bi, 0, fx, tail(r0), xa_be_wasm_brif(bf, bi, 0, fx, head(r0)))
+        elif (al_truthy(ff) and (xa_air_v_op_arg2(bf) is None)):
+            r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
+            r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
+            return cons(xa_obj_wasm_end(head(r1)), tail(r1))
+        elif (al_truthy(tf) and (xa_air_v_op_arg2(bt) is None)):
+            r0 = xa_be_wasm_push_br_cond(c0, True, fx, mc, acc)
+            r1 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
+            return cons(xa_obj_wasm_end(head(r1)), tail(r1))
+        else:
+            r0 = xa_be_wasm_push_br_cond(c0, None, fx, mc, acc)
+            r1 = xa_be_wasm_br_arm(bt, bi, 1, fx, tail(r0), xa_obj_wasm_if(64, head(r0)))
+            r2 = xa_be_wasm_br_arm(bf, bi, 1, fx, tail(r1), xa_obj_wasm_else(head(r1)))
+            a1 = xa_obj_wasm_end(head(r2))
+            return cons((a1 if (al_truthy(tf) or al_truthy(ff)) else xa_obj_wasm_unreachable(a1)), tail(r2))
 
 # Lower `ret vals`: primary result, extra results into $mv globals, $mvn, frame pop, return.
 def xa_be_wasm_emit_ret(vals, fx, mc, acc):
@@ -3751,7 +3760,6 @@ def xa_be_wasm_edge_copy_topo(eargs, params, fx, mc, acc):
     return xa_be_wasm_topo_loop(xa_be_wasm_topo_filter(eargs, params, None), fx, mc, acc)
 
 # True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-# local
 def xa_be_wasm_inlif_all_skipped_p(insts, i, n, fx):
     if (i >= n):
         return True

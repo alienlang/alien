@@ -2521,6 +2521,12 @@ private func xavAmirClobDeadMask(_ ins: [Any], _ prevIns: Any?, _ c0: Int64, _ s
         } else {
             return (c0 & notw) | xavBitm(xavI1(ins))
         }
+    } else if (xavAmirBsxCmoveP(ins, prevIns)) != nil {
+        if (c0 & (xavBitm(xavI2(prevIns)) | xavBitm(xavI3(ins)))) == 0 {
+            return c0 & notw
+        } else {
+            return (c0 & notw) | xavBitm(xavI2(ins))
+        }
     } else if op == 76 {
         if (c0 & (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))) == 0 {
             return c0

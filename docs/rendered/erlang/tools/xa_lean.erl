@@ -5,7 +5,7 @@
 
 %% Count CPUs visible to this process, not the caller's OpenMP thread request. Fall back to serial if unknown.
 % local
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xal_st_cpus() -> integer().
 xal_st_cpus() ->
     case (not al_truthy(xal_executable_p("/usr/bin/nproc"))) of

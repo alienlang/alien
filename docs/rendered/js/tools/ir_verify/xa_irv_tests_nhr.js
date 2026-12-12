@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 23 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3513,260 +3513,657 @@ function xavPolNegL1L2Cases() {
 // local
 /** @returns {readonly unknown[]} */
 function xavPolNegT2RmvCases() {
-  return [
+  return append(
     [
-      "t2-neg-x64-raw-mv-tail-op60",
-      null,
       [
-        sym("xa-air-mir-dump-v2"),
-        "m4b",
+        "t2-neg-x64-raw-mv-tail-op60",
         null,
         [
-          sym("air-module"),
-          "m",
+          sym("xa-air-mir-dump-v2"),
+          "m4b",
+          null,
           [
-            sym("func"),
-            "f_bad_mv",
-            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
-            sym("->"),
-            [sym("val"), sym("val")],
-            [sym("attrs"), [sym("conv"), sym("raw-mv")]],
-            [sym("block"), sym("entry"), null, [sym("ret"), sym("x"), sym("y")]]
-          ],
-          [
-            sym("func"),
-            "sv",
-            [[sym("a"), sym("val")]],
-            sym("->"),
-            [sym("val")],
-            [sym("block"), sym("entry"), null, [sym("ret"), sym("a")]]
-          ],
-          [
-            sym("func"),
-            "caller",
-            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
-            sym("->"),
-            [sym("val")],
+            sym("air-module"),
+            "m",
             [
-              sym("block"),
-              sym("entry"),
+              sym("func"),
+              "f_bad_mv",
+              [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+              sym("->"),
+              [sym("val"), sym("val")],
+              [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+              [sym("block"), sym("entry"), null, [sym("ret"), sym("x"), sym("y")]]
+            ],
+            [
+              sym("func"),
+              "sv",
+              [[sym("a"), sym("val")]],
+              sym("->"),
+              [sym("val")],
+              [sym("block"), sym("entry"), null, [sym("ret"), sym("a")]]
+            ],
+            [
+              sym("func"),
+              "caller",
+              [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+              sym("->"),
+              [sym("val")],
+              [
+                sym("block"),
+                sym("entry"),
+                null,
+                [
+                  sym("="),
+                  [[sym("r0"), sym("val")], [sym("r1"), sym("val")]],
+                  [sym("call"), [sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                  [
+                    sym("attr"),
+                    sym("abi"),
+                    [[sym("raw-mv")], [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val"), sym("val")]]
+                  ]
+                ],
+                [sym("ret"), sym("r1")]
+              ]
+            ]
+          ],
+          [
+            [
+              "xfn_f_bad_mv",
+              0n,
+              0n,
+              0n,
+              [[0n, "xfn_f_bad_mv"], [4n, 10n, 7n], [15n, 11n, "xfn_sv"], [60n, 11n]],
               null,
               [
-                sym("="),
-                [[sym("r0"), sym("val")], [sym("r1"), sym("val")]],
-                [sym("call"), [sym("sym"), sym("f_bad_mv")], sym("a"), sym("b")],
+                sym("ev"),
+                1n,
+                [sym("air-fn"), "f_bad_mv"],
                 [
-                  sym("attr"),
-                  sym("abi"),
-                  [[sym("raw-mv")], [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val"), sym("val")]]
+                  sym("tier2-v1"),
+                  [
+                    sym("sig"),
+                    [sym("params"), sym("val"), sym("val")],
+                    [sym("rets"), sym("val"), sym("val")],
+                    [sym("raw-mv")]
+                  ],
+                  [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                  0n,
+                  0n,
+                  [sym("entry-copy"), 0n, 0n],
+                  [sym("calls")]
                 ]
+              ]
+            ],
+            [
+              "xfn_sv",
+              0n,
+              0n,
+              0n,
+              [[0n, "xfn_sv"], [1n, 0n, 7n], [21n]],
+              null,
+              [
+                sym("ev"),
+                1n,
+                [sym("air-fn"), "sv"],
+                [
+                  sym("tier2-v1"),
+                  [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                  [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                  0n,
+                  0n,
+                  [sym("entry-copy"), 0n, 0n],
+                  [sym("calls")]
+                ]
+              ]
+            ],
+            [
+              "xfn_caller",
+              0n,
+              0n,
+              0n,
+              [
+                [0n, "xfn_caller"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 0n],
+                [12n, 4n, 8n],
+                [9n, "xfn_f_bad_mv"],
+                [1n, 0n, 2n],
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n]
               ],
-              [sym("ret"), sym("r1")]
+              null,
+              [
+                sym("ev"),
+                1n,
+                [sym("air-fn"), "caller"],
+                [
+                  sym("tier2-v1"),
+                  [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
+                  [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
+                  0n,
+                  0n,
+                  [sym("entry-copy"), 0n, 0n],
+                  [sym("calls")]
+                ]
+              ]
             ]
           ]
         ],
+        "xfn_caller@9: call-clobbered register passed in rax to <return>"
+      ],
+      [
+        "t2-neg-x64-raw-mv-tc216-gs0-copy",
+        null,
+        [
+          sym("xa-air-mir-dump-v2"),
+          "m4b",
+          null,
+          [
+            sym("air-module"),
+            "m",
+            [
+              sym("func"),
+              "xfn_mv",
+              [[sym("a"), sym("val")]],
+              sym("->"),
+              [sym("val"), sym("val")],
+              [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+              [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
+            ]
+          ],
+          [
+            [
+              "xfn_mv",
+              0n,
+              16n,
+              true,
+              [
+                [0n, "xfn_mv"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 0n],
+                [12n, 4n, 16n],
+                [70n, 1n, 0n],
+                [3n, 1n, 216n, 0n],
+                [4n, 0n, 7n],
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n]
+              ],
+              null,
+              [
+                sym("ev"),
+                1n,
+                [
+                  sym("tier2-v1"),
+                  [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                  [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                  0n,
+                  0n,
+                  [sym("entry-copy"), 0n, 0n],
+                  [sym("calls")]
+                ]
+              ]
+            ]
+          ]
+        ],
+        "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+      ],
+      [
+        "t2-neg-x64-raw-mv-tc240-gs0-copy",
+        null,
+        [
+          sym("xa-air-mir-dump-v2"),
+          "m4b",
+          null,
+          [
+            sym("air-module"),
+            "m",
+            [
+              sym("func"),
+              "xfn_mv",
+              [[sym("a"), sym("val")]],
+              sym("->"),
+              [sym("val"), sym("val")],
+              [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
+              [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
+            ]
+          ],
+          [
+            [
+              "xfn_mv",
+              0n,
+              16n,
+              true,
+              [
+                [0n, "xfn_mv"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 0n],
+                [12n, 4n, 16n],
+                [70n, 1n, 0n],
+                [3n, 1n, 240n, 0n],
+                [4n, 0n, 7n],
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n]
+              ],
+              null,
+              [
+                sym("ev"),
+                1n,
+                [
+                  sym("tier2-v1"),
+                  [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                  [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
+                  0n,
+                  0n,
+                  [sym("entry-copy"), 0n, 0n],
+                  [sym("calls")]
+                ]
+              ]
+            ]
+          ]
+        ],
+        "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+      ]
+    ],
+    xavPolNegBsxFpxCases()
+  );
+}
+
+/** Negative regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards. */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegBsxFpxCases() {
+  const cal = ["xfn_bsxc_h", 0n, 0n, true, [[0n, "xfn_bsxc_h"], [4n, 0n, 7n], [21n]]];
+  return [
+    [
+      "bsx-neg-clob-bsr-cmovne-rsi",
+      null,
+      xavPolFnsDump(
         [
           [
-            "xfn_f_bad_mv",
+            "xfn_bsxc_n1",
             0n,
             0n,
-            0n,
-            [[0n, "xfn_f_bad_mv"], [4n, 10n, 7n], [15n, 11n, "xfn_sv"], [60n, 11n]],
-            null,
+            true,
             [
-              sym("ev"),
-              1n,
-              [sym("air-fn"), "f_bad_mv"],
-              [
-                sym("tier2-v1"),
-                [
-                  sym("sig"),
-                  [sym("params"), sym("val"), sym("val")],
-                  [sym("rets"), sym("val"), sym("val")],
-                  [sym("raw-mv")]
-                ],
-                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
-                0n,
-                0n,
-                [sym("entry-copy"), 0n, 0n],
-                [sym("calls")]
-              ]
-            ]
-          ],
-          [
-            "xfn_sv",
-            0n,
-            0n,
-            0n,
-            [[0n, "xfn_sv"], [1n, 0n, 7n], [21n]],
-            null,
-            [
-              sym("ev"),
-              1n,
-              [sym("air-fn"), "sv"],
-              [
-                sym("tier2-v1"),
-                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
-                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
-                0n,
-                0n,
-                [sym("entry-copy"), 0n, 0n],
-                [sym("calls")]
-              ]
-            ]
-          ],
-          [
-            "xfn_caller",
-            0n,
-            0n,
-            0n,
-            [
-              [0n, "xfn_caller"],
+              [0n, "xfn_bsxc_n1"],
               [18n, 5n],
               [1n, 5n, 4n],
               [20n, 0n],
               [12n, 4n, 8n],
-              [9n, "xfn_f_bad_mv"],
-              [1n, 0n, 2n],
+              [9n, "xfn_bsxc_h"],
+              [4n, 7n, 24n],
+              [4n, 11n, 127n],
+              [139n, 6n, 7n],
+              [76n, "ne", 6n, 11n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
               [1n, 4n, 5n],
               [19n, 5n],
               [21n]
-            ],
-            null,
-            [
-              sym("ev"),
-              1n,
-              [sym("air-fn"), "caller"],
-              [
-                sym("tier2-v1"),
-                [sym("sig"), [sym("params"), sym("val"), sym("val")], [sym("rets"), sym("val")], sym("legacy")],
-                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("val"), sym("gpr"), 1n]],
-                0n,
-                0n,
-                [sym("entry-copy"), 0n, 0n],
-                [sym("calls")]
-              ]
             ]
-          ]
+          ],
+          cal
         ]
-      ],
-      "xfn_caller@9: call-clobbered register passed in rax to <return>"
+      ),
+      "xfn_bsxc_n1@12: call-clobbered register passed in rsi to rt_b_vec_ref"
     ],
     [
-      "t2-neg-x64-raw-mv-tc216-gs0-copy",
+      "bsx-neg-clob-bsr-dead-src",
       null,
-      [
-        sym("xa-air-mir-dump-v2"),
-        "m4b",
-        null,
-        [
-          sym("air-module"),
-          "m",
-          [
-            sym("func"),
-            "xfn_mv",
-            [[sym("a"), sym("val")]],
-            sym("->"),
-            [sym("val"), sym("val")],
-            [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
-            [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
-          ]
-        ],
+      xavPolFnsDump(
         [
           [
-            "xfn_mv",
+            "xfn_bsxc_n2",
             0n,
-            16n,
+            0n,
             true,
             [
-              [0n, "xfn_mv"],
+              [0n, "xfn_bsxc_n2"],
               [18n, 5n],
               [1n, 5n, 4n],
               [20n, 0n],
-              [12n, 4n, 16n],
-              [70n, 1n, 0n],
-              [3n, 1n, 216n, 0n],
-              [4n, 0n, 7n],
+              [12n, 4n, 8n],
+              [9n, "xfn_bsxc_h"],
+              [4n, 11n, 127n],
+              [139n, 6n, 2n],
+              [76n, "e", 6n, 11n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
               [1n, 4n, 5n],
               [19n, 5n],
               [21n]
-            ],
-            null,
-            [
-              sym("ev"),
-              1n,
-              [
-                sym("tier2-v1"),
-                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
-                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
-                0n,
-                0n,
-                [sym("entry-copy"), 0n, 0n],
-                [sym("calls")]
-              ]
             ]
-          ]
+          ],
+          cal
         ]
-      ],
-      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+      ),
+      "xfn_bsxc_n2@11: call-clobbered register passed in rsi to rt_b_vec_ref"
     ],
     [
-      "t2-neg-x64-raw-mv-tc240-gs0-copy",
+      "bsx-neg-clob-bsr-dead-cmov-src",
       null,
-      [
-        sym("xa-air-mir-dump-v2"),
-        "m4b",
-        null,
-        [
-          sym("air-module"),
-          "m",
-          [
-            sym("func"),
-            "xfn_mv",
-            [[sym("a"), sym("val")]],
-            sym("->"),
-            [sym("val"), sym("val")],
-            [sym("attrs"), sym("noguard"), sym("closed-world"), sym("raw-mv")],
-            [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a"), sym("a")]]
-          ]
-        ],
+      xavPolFnsDump(
         [
           [
-            "xfn_mv",
+            "xfn_bsxc_n3",
             0n,
-            16n,
+            0n,
             true,
             [
-              [0n, "xfn_mv"],
+              [0n, "xfn_bsxc_n3"],
               [18n, 5n],
               [1n, 5n, 4n],
               [20n, 0n],
-              [12n, 4n, 16n],
-              [70n, 1n, 0n],
-              [3n, 1n, 240n, 0n],
-              [4n, 0n, 7n],
+              [12n, 4n, 8n],
+              [9n, "xfn_bsxc_h"],
+              [4n, 7n, 24n],
+              [139n, 6n, 7n],
+              [76n, "e", 6n, 1n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
               [1n, 4n, 5n],
               [19n, 5n],
               [21n]
-            ],
-            null,
-            [
-              sym("ev"),
-              1n,
-              [
-                sym("tier2-v1"),
-                [sym("sig"), [sym("params"), sym("val")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
-                [sym("layout"), [0n, sym("val"), sym("gpr"), 0n]],
-                0n,
-                0n,
-                [sym("entry-copy"), 0n, 0n],
-                [sym("calls")]
-              ]
             ]
-          ]
+          ],
+          cal
         ]
-      ],
-      "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
+      ),
+      "xfn_bsxc_n3@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ],
+    [
+      "bsx-neg-clob-bsr-self-src",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_bsxc_n4",
+            0n,
+            0n,
+            true,
+            [
+              [0n, "xfn_bsxc_n4"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [9n, "xfn_bsxc_h"],
+              [4n, 11n, 127n],
+              [139n, 6n, 6n],
+              [76n, "e", 6n, 11n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          cal
+        ]
+      ),
+      "xfn_bsxc_n4@11: call-clobbered register passed in rsi to rt_b_vec_ref"
+    ],
+    [
+      "fpx-neg-unguarded-f16c",
+      null,
+      xavPolDump("xfn_fpx_n1", 0n, [[0n, "xfn_fpx_n1"], [225n, 0n, 0n], [4n, 0n, 7n], [21n]]),
+      "xfn_fpx_n1@1: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-unguarded-fma3",
+      null,
+      xavPolDump("xfn_fpx_n2", 0n, [[0n, "xfn_fpx_n2"], [215n, 0n, 1n, 2n], [4n, 0n, 7n], [21n]]),
+      "xfn_fpx_n2@1: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-wrong-flag-fma-for-f16c",
+      null,
+      xavPolDump(
+        "xfn_fpx_n3",
+        0n,
+        [
+          [0n, "xfn_fpx_n3"],
+          [16n, 1n, "rt_has_avx2_fma"],
+          [28n, 1n, 1n],
+          [5n, "e", 9201n],
+          [225n, 0n, 0n],
+          [0n, 9201n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      ),
+      "xfn_fpx_n3@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-wrong-flag-f16c-for-fma",
+      null,
+      xavPolDump(
+        "xfn_fpx_n4",
+        0n,
+        [
+          [0n, "xfn_fpx_n4"],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [5n, "e", 9202n],
+          [215n, 0n, 1n, 2n],
+          [0n, 9202n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      ),
+      "xfn_fpx_n4@4: numeric SIMD opcode 215 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-inverted-branch-f16c",
+      null,
+      xavPolDump(
+        "xfn_fpx_n5",
+        0n,
+        [
+          [0n, "xfn_fpx_n5"],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [5n, "ne", 9203n],
+          [225n, 0n, 0n],
+          [0n, 9203n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      ),
+      "xfn_fpx_n5@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-clobbered-flags-f16c",
+      null,
+      xavPolDump(
+        "xfn_fpx_n6",
+        0n,
+        [
+          [0n, "xfn_fpx_n6"],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [11n, 2n, 1n],
+          [5n, "e", 9204n],
+          [225n, 0n, 0n],
+          [0n, 9204n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      ),
+      "xfn_fpx_n6@5: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-join-bypass-f16c",
+      null,
+      xavPolDump(
+        "xfn_fpx_n7",
+        0n,
+        [
+          [0n, "xfn_fpx_n7"],
+          [28n, 7n, 7n],
+          [5n, "e", 9205n],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [5n, "e", 9206n],
+          [0n, 9205n],
+          [225n, 0n, 0n],
+          [0n, 9206n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      ),
+      "xfn_fpx_n7@7: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-unreachable-f16c",
+      null,
+      xavPolDump(
+        "xfn_fpx_n8",
+        0n,
+        [[0n, "xfn_fpx_n8"], [4n, 0n, 7n], [21n], [0n, 9207n], [225n, 0n, 0n], [4n, 0n, 7n], [21n]]
+      ),
+      "xfn_fpx_n8@4: numeric SIMD opcode 225 requires proven rt_has_f16c guard or byte-grounded CPU feature evidence"
+    ]
+  ];
+}
+
+/** Positive regressions for bsf/bsr+cmove call-clobber hygiene and MIR-level FMA3/F16C (215/216/225/226) guards. */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolPosBsxFpxCases() {
+  const cal = ["xfn_bsxc_hp", 0n, 0n, true, [[0n, "xfn_bsxc_hp"], [4n, 0n, 7n], [21n]]];
+  return [
+    [
+      "bsx-pos-clob-bsr-cmove-rsi-vec-ref",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_bsxc_p1",
+            0n,
+            0n,
+            true,
+            [
+              [0n, "xfn_bsxc_p1"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [9n, "xfn_bsxc_hp"],
+              [4n, 7n, 24n],
+              [4n, 11n, 127n],
+              [139n, 6n, 7n],
+              [76n, "e", 6n, 11n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          cal
+        ]
+      )
+    ],
+    [
+      "bsx-pos-clob-bsf-cmove-rsi-vec-ref",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_bsxc_p2",
+            0n,
+            0n,
+            true,
+            [
+              [0n, "xfn_bsxc_p2"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [9n, "xfn_bsxc_hp"],
+              [4n, 7n, 24n],
+              [4n, 11n, 127n],
+              [78n, 6n, 7n],
+              [76n, "e", 6n, 11n],
+              [34n, 6n, 3n],
+              [1n, 7n, 0n],
+              [9n, "rt_b_vec_ref"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          cal
+        ]
+      )
+    ],
+    [
+      "fpx-pos-f16c-widen-guarded-je",
+      null,
+      xavPolDump(
+        "xfn_fpx_p1",
+        0n,
+        [
+          [0n, "xfn_fpx_p1"],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [5n, "e", 9101n],
+          [225n, 0n, 0n],
+          [0n, 9101n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      )
+    ],
+    [
+      "fpx-pos-f16c-narrow-guarded-je",
+      null,
+      xavPolDump(
+        "xfn_fpx_p2",
+        0n,
+        [
+          [0n, "xfn_fpx_p2"],
+          [16n, 1n, "rt_has_f16c"],
+          [28n, 1n, 1n],
+          [5n, "e", 9102n],
+          [226n, 0n, 0n, 0n],
+          [0n, 9102n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      )
+    ],
+    [
+      "fpx-pos-fma3-guarded-cmp0-jne",
+      null,
+      xavPolDump(
+        "xfn_fpx_p3",
+        0n,
+        [
+          [0n, "xfn_fpx_p3"],
+          [16n, 1n, "rt_has_avx2_fma"],
+          [10n, 1n, 0n],
+          [5n, "ne", 9103n],
+          [7n, 9104n],
+          [0n, 9103n],
+          [215n, 0n, 1n, 2n],
+          [0n, 9104n],
+          [4n, 0n, 7n],
+          [21n]
+        ]
+      )
     ]
   ];
 }
@@ -3780,256 +4177,259 @@ function xavPolNegT2RmvCases() {
 // local
 /** @returns {readonly unknown[]} */
 function xavPolPosS1NhrFphdrCases() {
-  return [
+  return append(
     [
-      "s1-pos-fphdr-leaf-trap-frame",
-      true,
-      xavPolDump(
-        "xfn_s1p34",
-        0n,
-        [
-          [0n, "xfn_s1p34"],
-          [13n, 7n, 7n],
-          [5n, "ne", 97n],
-          [1n, 0n, 7n],
-          [21n],
-          [0n, 97n],
-          [18n, 5n],
-          [1n, 5n, 4n],
-          [9n, "rt_err_not_num"],
-          [75n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-fphdr-trap-call-overwrites-planted-word",
-      true,
-      xavPolDump("xfn_s1p35", 0n, xavPolFphdrPlantInsts("xfn_s1p35", [[9n, "rt_err_type"], [75n]]))
-    ],
-    [
-      "s1-pos-nhr-cmp-saved-written-r12",
-      true,
-      xavPolDump(
-        "xfn_s1p29",
-        0n,
-        [
-          [0n, "xfn_s1p29"],
-          [18n, 5n],
-          [1n, 5n, 4n],
-          [20n, 1515870752n],
-          [12n, 4n, 8n],
-          [3n, 5n, -16n, 12n],
-          [1n, 12n, 7n],
-          [22n, 12n, 6n],
-          [28n, 12n, 12n],
-          [10n, 12n, 5n],
-          [13n, 12n, 1n],
-          [5n, "e", 93n],
-          [4n, 0n, 7n],
-          [0n, 93n],
-          [2n, 12n, 5n, -16n],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [19n, 5n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-gc-nursery-cmp-r12-r13",
-      true,
-      xavPolDump(
-        "xfn_s1p30",
-        1n,
-        [
-          [0n, "xfn_s1p30"],
-          [18n, 5n],
-          [1n, 5n, 4n],
-          [20n, 1n],
-          [12n, 4n, 8n],
-          [4n, 0n, 7n],
-          [3n, 5n, -16n, 0n],
-          [22n, 12n, 13n],
-          [28n, 13n, 13n],
-          [10n, 13n, 0n],
-          [13n, 12n, 7n],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [19n, 5n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-fphdr-trap-after-push-rbp",
-      true,
-      xavPolDump(
-        "xfn_s1p31",
-        0n,
-        [
-          [0n, "xfn_s1p31"],
-          [18n, 5n],
-          [13n, 7n, 7n],
-          [5n, "ne", "rt_err_type"],
-          [1n, 5n, 4n],
-          [20n, 0n],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [19n, 5n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-fphdr-trap-after-reframe-push-i",
-      true,
-      xavPolDump(
-        "xfn_s1p32",
-        0n,
-        [
-          [0n, "xfn_s1p32"],
-          [18n, 5n],
-          [1n, 5n, 4n],
-          [20n, 0n],
-          [1n, 4n, 5n],
-          [1n, 5n, 4n],
-          [20n, 0n],
-          [13n, 7n, 7n],
-          [5n, "ne", "rt_err_type"],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [19n, 5n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-fphdr-epilogue-join-pop-rbp",
-      true,
-      xavPolDump(
-        "xfn_s1p33",
-        0n,
-        [
-          [0n, "xfn_s1p33"],
-          [18n, 5n],
-          [13n, 7n, 7n],
-          [5n, "ne", 96n],
-          [1n, 5n, 4n],
-          [20n, 0n],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [0n, 96n],
-          [19n, 5n],
-          [4n, 0n, 7n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "l1-pos-x64-r12-batch-headroom",
-      true,
-      xavPolDump(
-        "xfn_l1p1",
-        0n,
-        [
-          [0n, "xfn_l1p1"],
-          [18n, 5n],
-          [1n, 5n, 4n],
-          [20n, 0n],
-          [12n, 4n, 8n],
-          [14n, 11n, 12n, 48n],
-          [22n, 11n, 13n],
-          [5n, "a", 9530n],
-          [1n, 0n, 12n],
-          [11n, 12n, 16n],
-          [0n, 9531n],
-          [1n, 0n, 12n],
-          [11n, 12n, 32n],
-          [4n, 0n, 7n],
-          [1n, 4n, 5n],
-          [19n, 5n],
-          [21n],
-          [0n, 9530n],
-          [4n, 7n, 48n],
-          [9n, "rt_alloc"],
-          [14n, 12n, 0n, 16n],
-          [7n, 9531n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-r387-compact-entry-sguard",
-      null,
-      xavPolDump(
-        "xfn_r387p1",
-        0n,
-        [
-          [0n, "xfn_r387p1"],
-          [70n, 11n, 504n],
-          [22n, 4n, 11n],
-          [5n, "be", "rt_sb_stack_err"],
-          [18n, 14n],
-          [18n, 15n],
-          [18n, 12n],
-          [18n, 13n],
-          [4n, 12n, 16n],
-          [4n, 13n, 8n],
-          [1n, 0n, 12n],
-          [19n, 13n],
-          [19n, 12n],
-          [19n, 15n],
-          [19n, 14n],
-          [21n]
-        ]
-      )
-    ],
-    [
-      "s1-pos-r387-framed-calls-compact-entry-sguard",
-      null,
-      xavPolFnsDump(
-        [
+      [
+        "s1-pos-fphdr-leaf-trap-frame",
+        true,
+        xavPolDump(
+          "xfn_s1p34",
+          0n,
           [
-            "xfn_r387p2_top",
-            0n,
-            80n,
-            true,
-            [
-              [0n, "xfn_r387p2_top"],
-              [18n, 5n],
-              [1n, 5n, 4n],
-              [20n, 1515870755n],
-              [12n, 4n, 24n],
-              [3n, 5n, -16n, 12n],
-              [3n, 5n, -24n, 13n],
-              [4n, 12n, 16n],
-              [9n, "xfn_r387p2_leaf"],
-              [2n, 12n, 5n, -16n],
-              [2n, 13n, 5n, -24n],
-              [1n, 4n, 5n],
-              [19n, 5n],
-              [21n]
-            ]
-          ],
+            [0n, "xfn_s1p34"],
+            [13n, 7n, 7n],
+            [5n, "ne", 97n],
+            [1n, 0n, 7n],
+            [21n],
+            [0n, 97n],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [9n, "rt_err_not_num"],
+            [75n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-fphdr-trap-call-overwrites-planted-word",
+        true,
+        xavPolDump("xfn_s1p35", 0n, xavPolFphdrPlantInsts("xfn_s1p35", [[9n, "rt_err_type"], [75n]]))
+      ],
+      [
+        "s1-pos-nhr-cmp-saved-written-r12",
+        true,
+        xavPolDump(
+          "xfn_s1p29",
+          0n,
           [
-            "xfn_r387p2_leaf",
-            0n,
-            80n,
-            true,
+            [0n, "xfn_s1p29"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1515870752n],
+            [12n, 4n, 8n],
+            [3n, 5n, -16n, 12n],
+            [1n, 12n, 7n],
+            [22n, 12n, 6n],
+            [28n, 12n, 12n],
+            [10n, 12n, 5n],
+            [13n, 12n, 1n],
+            [5n, "e", 93n],
+            [4n, 0n, 7n],
+            [0n, 93n],
+            [2n, 12n, 5n, -16n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-gc-nursery-cmp-r12-r13",
+        true,
+        xavPolDump(
+          "xfn_s1p30",
+          1n,
+          [
+            [0n, "xfn_s1p30"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 1n],
+            [12n, 4n, 8n],
+            [4n, 0n, 7n],
+            [3n, 5n, -16n, 0n],
+            [22n, 12n, 13n],
+            [28n, 13n, 13n],
+            [10n, 13n, 0n],
+            [13n, 12n, 7n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-fphdr-trap-after-push-rbp",
+        true,
+        xavPolDump(
+          "xfn_s1p31",
+          0n,
+          [
+            [0n, "xfn_s1p31"],
+            [18n, 5n],
+            [13n, 7n, 7n],
+            [5n, "ne", "rt_err_type"],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-fphdr-trap-after-reframe-push-i",
+        true,
+        xavPolDump(
+          "xfn_s1p32",
+          0n,
+          [
+            [0n, "xfn_s1p32"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [1n, 4n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [13n, 7n, 7n],
+            [5n, "ne", "rt_err_type"],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-fphdr-epilogue-join-pop-rbp",
+        true,
+        xavPolDump(
+          "xfn_s1p33",
+          0n,
+          [
+            [0n, "xfn_s1p33"],
+            [18n, 5n],
+            [13n, 7n, 7n],
+            [5n, "ne", 96n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [0n, 96n],
+            [19n, 5n],
+            [4n, 0n, 7n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "l1-pos-x64-r12-batch-headroom",
+        true,
+        xavPolDump(
+          "xfn_l1p1",
+          0n,
+          [
+            [0n, "xfn_l1p1"],
+            [18n, 5n],
+            [1n, 5n, 4n],
+            [20n, 0n],
+            [12n, 4n, 8n],
+            [14n, 11n, 12n, 48n],
+            [22n, 11n, 13n],
+            [5n, "a", 9530n],
+            [1n, 0n, 12n],
+            [11n, 12n, 16n],
+            [0n, 9531n],
+            [1n, 0n, 12n],
+            [11n, 12n, 32n],
+            [4n, 0n, 7n],
+            [1n, 4n, 5n],
+            [19n, 5n],
+            [21n],
+            [0n, 9530n],
+            [4n, 7n, 48n],
+            [9n, "rt_alloc"],
+            [14n, 12n, 0n, 16n],
+            [7n, 9531n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-r387-compact-entry-sguard",
+        null,
+        xavPolDump(
+          "xfn_r387p1",
+          0n,
+          [
+            [0n, "xfn_r387p1"],
+            [70n, 11n, 504n],
+            [22n, 4n, 11n],
+            [5n, "be", "rt_sb_stack_err"],
+            [18n, 14n],
+            [18n, 15n],
+            [18n, 12n],
+            [18n, 13n],
+            [4n, 12n, 16n],
+            [4n, 13n, 8n],
+            [1n, 0n, 12n],
+            [19n, 13n],
+            [19n, 12n],
+            [19n, 15n],
+            [19n, 14n],
+            [21n]
+          ]
+        )
+      ],
+      [
+        "s1-pos-r387-framed-calls-compact-entry-sguard",
+        null,
+        xavPolFnsDump(
+          [
             [
-              [0n, "xfn_r387p2_leaf"],
-              [70n, 11n, 504n],
-              [22n, 4n, 11n],
-              [5n, "be", "rt_sb_stack_err"],
-              [18n, 12n],
-              [4n, 12n, 16n],
-              [1n, 0n, 12n],
-              [19n, 12n],
-              [21n]
+              "xfn_r387p2_top",
+              0n,
+              80n,
+              true,
+              [
+                [0n, "xfn_r387p2_top"],
+                [18n, 5n],
+                [1n, 5n, 4n],
+                [20n, 1515870755n],
+                [12n, 4n, 24n],
+                [3n, 5n, -16n, 12n],
+                [3n, 5n, -24n, 13n],
+                [4n, 12n, 16n],
+                [9n, "xfn_r387p2_leaf"],
+                [2n, 12n, 5n, -16n],
+                [2n, 13n, 5n, -24n],
+                [1n, 4n, 5n],
+                [19n, 5n],
+                [21n]
+              ]
+            ],
+            [
+              "xfn_r387p2_leaf",
+              0n,
+              80n,
+              true,
+              [
+                [0n, "xfn_r387p2_leaf"],
+                [70n, 11n, 504n],
+                [22n, 4n, 11n],
+                [5n, "be", "rt_sb_stack_err"],
+                [18n, 12n],
+                [4n, 12n, 16n],
+                [1n, 0n, 12n],
+                [19n, 12n],
+                [21n]
+              ]
             ]
           ]
-        ]
-      )
-    ]
-  ];
+        )
+      ]
+    ],
+    xavPolPosBsxFpxCases()
+  );
 }
 

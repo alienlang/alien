@@ -150,19 +150,28 @@ xaf_path_join(Dir, Name) ->
         end
     end.
 
-%% Check whether a path exists on disk via sys-stat.
-% !caps: !fs-ro
+%% Check whether a path exists as a regular file via guarded sys-stat (failing closed on EACCES/ELOOP).
+% !caps: (!fs-ro !try)
 % -spec xaf_file_exists_p(string()) -> boolean().
 xaf_file_exists_p(Path) ->
-    (not al_null(sys_stat(Path))).
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
+    ((not (St =:= nil orelse St =:= [])) andalso ((al_nth(2, St) band 61440) =:= 32768)).
 
-%% Check that a path is a non-directory entry with at least one execute mode bit set.
-% !caps: !fs-ro
+%% Check that a path is a regular file (S_IFREG) with at least one execute mode bit set, failing closed on stat errors.
+% !caps: (!fs-ro !try)
 % -spec xaf_executable_p(string()) -> boolean().
 xaf_executable_p(Path) ->
-    St = sys_stat(Path),
+    Sr = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(Sr) andalso element(1, Sr) =:= al_vec) andalso (al_at(Sr, 0) =:= ok)) of
+        true -> al_at(Sr, 1);
+        false -> nil
+    end,
     ((not (St =:= nil orelse St =:= [])) andalso
-        (not al_truthy(al_nth(3, St))) andalso
+        ((al_nth(2, St) band 61440) =:= 32768) andalso
         (not ((al_nth(2, St) band 73) =:= 0))).
 
 %% Compute non-negative elapsed milliseconds since a monotonic nanosecond timestamp.
@@ -1227,7 +1236,7 @@ xaf_curated_cases() ->
     (xaf_curated_cases_core() ++ (xaf_curated_cases_jit() ++ xaf_curated_cases_wave2())).
 
 %% Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xaf_resolve_lean(string() | nil) -> string() | nil.
 xaf_resolve_lean(Explicit) ->
     case (not (Explicit =:= nil orelse Explicit =:= [])) of
@@ -1515,7 +1524,7 @@ xaf_compile_lean_prelude(LeanBin, Td) ->
 
 %% Extract one fuzz case to Lean 4 via alien-lean into td/<case-id>.lean, verifying a non-empty file was written.
 % local
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xaf_lean_extract_case(string(), string(), string(), string()) -> string() | nil.
 xaf_lean_extract_case(LeanTool, Td, CaseId, Lp) ->
     case (not al_truthy(xaf_executable_p(LeanTool))) of
@@ -1958,7 +1967,7 @@ xaf_verify_ir_case(Cfg, CaseId, Lp) ->
     Err.
 
 %% Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xaf_verify_air_eval_case(xafz_cfg(), string(), string(), string(), string()) -> string() | nil.
 xaf_verify_air_eval_case(Cfg, Td, CaseId, Lp, Expected) ->
     Comp = maps:get("compiler", Cfg, nil),
@@ -2088,7 +2097,7 @@ xaf_m_build_run3(Cfg, Td, CaseId, Lp, CO1, CO2) ->
 %% Cross-check a case against WANT through alien-opt + -O2 (C-O2) and then alien-eval, returning nil or the
 %% first diagnostic; OPT-PFX and EVAL-PFX label a mismatch (e.g. " OPT-O2 mismatch: O1=").
 % local
-% !caps: (!fs-ro !exec)
+% !caps: (!fs-ro !exec !try)
 % -spec xaf_m_opt_eval_check(xafz_cfg(), string(), string(), string(), string(), string(), string(), string()) -> string() | nil.
 xaf_m_opt_eval_check(Cfg, Td, CaseId, Lp, CO2, Want, OptPfx, EvalPfx) ->
     Comp = maps:get("compiler", Cfg, nil),
@@ -2138,7 +2147,7 @@ xaf_m_opt_eval_check(Cfg, Td, CaseId, Lp, CO2, Want, OptPfx, EvalPfx) ->
 
 %% Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
 % local
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xaf_verify_adv_case_ex(xafz_cfg(), string(), string(), string(), string()) -> {string() | nil, integer()}.
 xaf_verify_adv_case_ex(Cfg, Td, CaseId, Lp, Src) ->
     ExpRes = xaf_adv_expected_output(Src),
@@ -2177,7 +2186,7 @@ xaf_verify_adv_case_ex(Cfg, Td, CaseId, Lp, Src) ->
     end.
 
 %% Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-% !caps: (!fs !exec)
+% !caps: (!fs !exec !try)
 % -spec xaf_verify_adv_case(xafz_cfg(), string(), string(), string(), string()) -> string() | nil.
 xaf_verify_adv_case(Cfg, Td, CaseId, Lp, Src) ->
     {values, Err, _Sk} = xaf_verify_adv_case_ex(Cfg, Td, CaseId, Lp, Src),

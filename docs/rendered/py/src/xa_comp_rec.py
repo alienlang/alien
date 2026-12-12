@@ -3831,7 +3831,11 @@ def xa_air_ptw_replace_b0(blocks, i, nb, nb0, acc):
 # local
 def xa_air_ptw_twin_attrs(attrs, acc):
     if (attrs is None):
-        return reverse(acc)
+        res = reverse(acc)
+        if al_truthy(xa_air_v_has_attr_p(res, "mod-local")):
+            return res
+        else:
+            return cons("mod-local", res)
     else:
         a = head(attrs)
         if (al_equal(a, "entry") or al_equal(a, "ffi-export")):

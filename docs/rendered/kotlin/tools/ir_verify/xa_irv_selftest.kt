@@ -5715,7 +5715,7 @@ fun xavCollectAirReg2mode(rmap: Any?, tag: String, af: Long, mf: Long, mi: Long,
 }
 
 // Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private fun xavFindAlienCli(comp: String): String {
     val i = xavLastSlash(comp, comp.length - 1L)
     val cdir = run {
@@ -5747,7 +5747,7 @@ private fun xavFindAlienCli(comp: String): String {
 }
 
 // Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 private fun xavWriteGqlReg(comp: String, td: String): String {
     val outP = td + "/reg_gql.aln"
     val cli = xavFindAlienCli(comp)

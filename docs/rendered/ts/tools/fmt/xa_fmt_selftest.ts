@@ -1,5 +1,5 @@
 // [Alien pure view (ts) | 50 fns, 0 structs | 46 effectful]
-// effects: sys-exec=21
+// effects: sys-exec=24
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2061,14 +2061,68 @@ function xafStSpliceLiterals(): unknown {
 }
 
 /**
- * Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+ * Regression: directory/missing/FIFO/ELOOP/EACCES file reads fail cleanly without hanging or throwing a backtrace,
  * and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
  */
 // local
-/** @caps (!io !fs-ro !try) */
+/** @caps (!io !fs !exec !try) */
 function xafStIoErrors(): unknown {
   const [okDir, msgDir] = xafReadSourceSafe("/tmp");
   const [okMiss, msgMiss] = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln");
+  const tdEx = sysExec(
+    [
+      "/bin/sh",
+      "-c",
+      "PATH=/usr/bin:/bin; umask 077; d=$(mktemp -d \"${TMPDIR:-/tmp}/xaf_io_st.XXXXXX\") && printf %s \"$d\""
+    ],
+    ""
+  );
+  const td = ((nth(0n, tdEx) === 0n) ? nth(1n, tdEx) : "");
+  const fifoP = (td + "/p.fifo");
+  const loopA = (td + "/loop_a");
+  const loopB = (td + "/loop_b");
+  const nrP = (td + "/no_read.aln");
+  const _s1 = (
+    (al_len(td) > 0n)
+      ? sysExec(
+        [
+          "/bin/sh",
+          "-c",
+          "mkfifo \"$1\" && ln -s \"$3\" \"$2\" && ln -s \"$2\" \"$3\" && printf '(def f () 1)\\n' > \"$4\" && chmod 000 \"$4\"",
+          "_",
+          fifoP,
+          loopA,
+          loopB,
+          nrP
+        ],
+        ""
+      )
+      : [1n, "", ""]
+  );
+  const ioHardOk = (
+    (al_len(td) === 0n)
+      ? null
+      : (() => {
+        const [okFifo, msgFifo] = xafReadSourceSafe(fifoP);
+        const [okLoop, msgLoop] = xafReadSourceSafe(loopA);
+        const [okNr, _msgNr] = xafReadSourceSafe(nrP);
+        return (
+          al_bool((okFifo === null)) &&
+          (
+            al_bool((stringFind(msgFifo, "not a regular file", 0n) >= 0n)) &&
+            (
+              al_bool((okLoop === null)) &&
+              (al_bool((stringFind(msgLoop, "cannot stat", 0n) >= 0n)) && al_bool((okNr === null)))
+            )
+          )
+        );
+      })()
+  );
+  const _cl = (
+    (al_len(td) > 0n)
+      ? sysExec(["/bin/sh", "-c", "chmod 644 \"$1\" 2>/dev/null; rm -rf -- \"$2\"", "_", nrP, td], "")
+      : null
+  );
   const sp120k = xafStRepeat(12000n, "          ", null);
   const srcSp = ("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" + sp120k + "b))))\n");
   const srcCrlf = "(def f (a b)\r\n(if a\r\n1\r\n(if b\r\n(list\r\n\r\n1 2)\r\n3)))\r\n";
@@ -2083,14 +2137,18 @@ function xafStIoErrors(): unknown {
               ? (
                 (stringFind(msgMiss, "not found", 0n) >= 0n)
                   ? (
-                    al_truthy(okF)
+                    al_truthy(ioHardOk)
                       ? (
-                        (stringFind(fmtSp, "(let* ((a 1)", 0n) >= 0n)
+                        al_truthy(okF)
                           ? (
-                            al_truthy(okCr)
+                            (stringFind(fmtSp, "(let* ((a 1)", 0n) >= 0n)
                               ? (
-                                al_bool((stringFind(fmtCr, "(list\r\n\r\n", 0n) >= 0n)) &&
-                                al_bool((stringFind(fmtCr, " \r\n", 0n) < 0n))
+                                al_truthy(okCr)
+                                  ? (
+                                    al_bool((stringFind(fmtCr, "(list\r\n\r\n", 0n) >= 0n)) &&
+                                    al_bool((stringFind(fmtCr, " \r\n", 0n) < 0n))
+                                  )
+                                  : null
                               )
                               : null
                           )

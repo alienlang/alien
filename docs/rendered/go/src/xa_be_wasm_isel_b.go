@@ -758,33 +758,43 @@ func xaBeWasmBrArm(bref any, bi any, d any, fx any, mc any, acc any) any {
 	}
 }
 
-// Emit a top-level conditional terminator, folding negated treed comparisons directly into inverted opcodes.
+// Emit a top-level conditional terminator, folding same-target `select`, negated treed comparisons, and `br_if` polarity.
 func xaBeWasmEmitBr(args any, bi any, fx any, mc any, acc any) any {
 	c0 := nth(0, args)
 	bt := nth(1, args)
 	bf := nth(2, args)
-	tf := xaBeWasmFallP(bt, bi, fx)
-	ff := xaBeWasmFallP(bf, bi, fx)
-	if alTruthy(xaBeWasmBrifP(bt, bi, fx)) {
-		r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-		return xaBeWasmEdge(bf, bi, 0, fx, alTail(r0), xaBeWasmBrif(bt, bi, 0, fx, alHead(r0)))
-	} else if alTruthy(xaBeWasmBrifP(bf, bi, fx)) {
-		r0 := xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-		return xaBeWasmEdge(bt, bi, 0, fx, alTail(r0), xaBeWasmBrif(bf, bi, 0, fx, alHead(r0)))
-	} else if (alTruthy(ff) && (xaAirVOpArg2(bf) == nil)) {
-		r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-		r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
-		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
-	} else if (alTruthy(tf) && (xaAirVOpArg2(bt) == nil)) {
-		r0 := xaBeWasmPushBrCond(c0, true, fx, mc, acc)
-		r1 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
-		return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+	sel := xaBeWasmEmitBrSelect(c0, bt, bf, bi, fx, mc, acc)
+	if (!(sel == nil)) {
+		return sel
 	} else {
-		r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
-		r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
-		r2 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r1), xaObjWasmElse(alHead(r1)))
-		a1 := xaObjWasmEnd(alHead(r2))
-		return alCons(func() any { if (alTruthy(tf) || alTruthy(ff)) { return a1 }; return xaObjWasmUnreachable(a1) }(), alTail(r2))
+		tf := xaBeWasmFallP(bt, bi, fx)
+		ff := xaBeWasmFallP(bf, bi, fx)
+		btBi := xaBeWasmBrifP(bt, bi, fx)
+		bfBi := xaBeWasmBrifP(bf, bi, fx)
+		if (alTruthy(btBi) && alTruthy(bfBi) && alTruthy(xaBeWasmBrPreferInvP(c0, fx))) {
+			r0 := xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+			return xaBeWasmEdge(bt, bi, 0, fx, alTail(r0), xaBeWasmBrif(bf, bi, 0, fx, alHead(r0)))
+		} else if alTruthy(btBi) {
+			r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+			return xaBeWasmEdge(bf, bi, 0, fx, alTail(r0), xaBeWasmBrif(bt, bi, 0, fx, alHead(r0)))
+		} else if alTruthy(bfBi) {
+			r0 := xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+			return xaBeWasmEdge(bt, bi, 0, fx, alTail(r0), xaBeWasmBrif(bf, bi, 0, fx, alHead(r0)))
+		} else if (alTruthy(ff) && (xaAirVOpArg2(bf) == nil)) {
+			r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+			r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+			return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+		} else if (alTruthy(tf) && (xaAirVOpArg2(bt) == nil)) {
+			r0 := xaBeWasmPushBrCond(c0, true, fx, mc, acc)
+			r1 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+			return alCons(xaObjWasmEnd(alHead(r1)), alTail(r1))
+		} else {
+			r0 := xaBeWasmPushBrCond(c0, nil, fx, mc, acc)
+			r1 := xaBeWasmBrArm(bt, bi, 1, fx, alTail(r0), xaObjWasmIf(64, alHead(r0)))
+			r2 := xaBeWasmBrArm(bf, bi, 1, fx, alTail(r1), xaObjWasmElse(alHead(r1)))
+			a1 := xaObjWasmEnd(alHead(r2))
+			return alCons(func() any { if (alTruthy(tf) || alTruthy(ff)) { return a1 }; return xaObjWasmUnreachable(a1) }(), alTail(r2))
+		}
 	}
 }
 
@@ -4577,7 +4587,6 @@ func xaBeWasmEdgeCopyTopo(eargs any, params any, fx any, mc any, acc any) any {
 }
 
 // True when every instruction in `insts` is already skipped at emission (`kconst` or `tree`), so `mid` has 0 side effects.
-// local
 func xaBeWasmInlifAllSkippedP(insts any, i any, n any, fx any) any {
 	if (i >= n) {
 		return true

@@ -5973,7 +5973,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] AlVal xa_air_ptw_twin_attrs(auto attrs, auto acc) {
   if (al_is_null(attrs)) {
-    return al_reverse(acc);
+    const auto res = al_reverse(acc);
+    if (al_truthy(xa_air_v_has_attr_p(res, "mod-local"))) {
+      return res;
+    } else {
+      return al_cons("mod-local", res);
+    }
   } else {
     const auto a = al_head(attrs);
     if (al_equal(a, "entry") || al_equal(a, "ffi-export")) {

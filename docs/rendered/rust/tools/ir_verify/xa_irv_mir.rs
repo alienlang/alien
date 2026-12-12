@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 182 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1023,14 +1023,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     }
                 }
                 215 | 216 | 225 | 226 => {
-                    al_or(
-                        xav_check_fpx_inst(ins, fn_name, idx, op, alen),
-                        || if al_truthy(&(xav_bopts_fpx_p(bopts))) {
-                            None
-                        } else {
-                            concat(fn_name, "@", idx.to_string(), ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
-                        }
-                    )
+                    xav_check_fpx_inst(ins, fn_name, idx, op, alen)
                 }
                 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 => {
                     xav_check_fpx_inst(ins, fn_name, idx, op, alen)
@@ -1480,6 +1473,366 @@ pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String,
         } else {
             xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, bopts)
         }
+    }
+}
+
+/// True when `insts` contains any FMA3/F16C opcode (`215`, `216`, `225`, `226`) requiring CPU feature guard proof.
+// local
+fn xav_amir_has_fpx_op_p(insts: Vec<Val>) -> bool {
+    if insts.is_none() {
+        None
+    } else if al_truthy(&({
+        let op = head(head(insts));
+        ((op == 215) || ((op == 216) || ((op == 225) || (op == 226))))
+    })) {
+        true
+    } else {
+        xav_amir_has_fpx_op_p(tail(insts))
+    }
+}
+
+/// Read GPR `r`'s 2-bit feature-flag tag (`0` none, `1` `rt_has_avx2_fma`, `2` `rt_has_f16c`) from packed mask `rm`.
+// local
+fn xav_fpx_rm_get(rm: i64, r: i64) -> i64 {
+    ((rm >> (al_wrap((r << 1)) & 63)) & 3)
+}
+
+/// Set GPR `r`'s 2-bit feature-flag tag in packed mask `rm` to `v` (`0..2`).
+// local
+fn xav_fpx_rm_set(rm: i64, r: i64, v: i64) -> i64 {
+    let sh = al_wrap((r << 1));
+    ((rm & (al_wrap((3 << (sh & 63))) ^ 4294967295)) | al_wrap((v << (sh & 63))))
+}
+
+/// Clear every GPR in `wmask` from packed 32-bit feature-flag register map `rm`.
+// local
+fn xav_fpx_rm_clr_mask(rm: i64, wmask: i64, r: i64) -> i64 {
+    if ((rm == 0) || (wmask == 0) || (r >= 16)) {
+        rm
+    } else if ((wmask & 1) == 0) {
+        xav_fpx_rm_clr_mask(rm, (wmask >> 1), al_wrap((r + 1)))
+    } else {
+        xav_fpx_rm_clr_mask(xav_fpx_rm_set(rm, r, 0), (wmask >> 1), al_wrap((r + 1)))
+    }
+}
+
+/// Pointwise intersection of two packed feature-flag register maps `ra` and `rb`.
+// local
+fn xav_fpx_rm_meet(ra: i64, rb: i64, r: i64, acc: i64) -> i64 {
+    if ((ra == 0) || (rb == 0) || (r >= 16)) {
+        acc
+    } else {
+        let va = xav_fpx_rm_get(ra, r);
+        let vb = xav_fpx_rm_get(rb, r);
+        xav_fpx_rm_meet(ra, rb, al_wrap((r + 1)), (if ((va > 0) && (va == vb)) { xav_fpx_rm_set(acc, r, va) } else { acc }))
+    }
+}
+
+/// Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
+// local
+fn xav_fpx_sm_meet(a: HashMap<Val, Val>, b: HashMap<Val, Val>, ks: Vec<Val>, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let va = a.get(k);
+        let vb = b.get(k);
+        xav_fpx_sm_meet(a, b, tail(ks), (if ((!va.is_none()) && (va == vb)) { map_put(acc, k, va) } else { acc }))
+    }
+}
+
+/// Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
+// local
+fn xav_fpx_sm_kill(sm: HashMap<Val, Val>, ks: Vec<Val>, wdisp: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ks.is_none() {
+        acc
+    } else {
+        let d = head(ks);
+        xav_fpx_sm_kill(sm, tail(ks), wdisp, if ((d < al_wrap((wdisp + 8))) && (al_wrap((d + 8)) > wdisp)) {
+            acc
+        } else {
+            map_put(acc, d, sm.get(d))
+        })
+    }
+}
+
+/// True when MIR opcode `op` never modifies EFLAGS on x86-64.
+// local
+fn xav_fpx_keep_flags_p(op: i64) -> bool {
+    match op {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 14 | 15 | 16 | 17 | 18 | 19 | 79 | 80 | 142 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
+// local
+fn xav_fpx_keep_sm_p(op: i64) -> bool {
+    match op {
+        0 | 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 76 | 79 | 80 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94 | 95 | 97 | 140 | 141 | 163 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            true
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Sound abstract step of MIR feature-guard state `#(gm rm sm cc)` across one x86-64 MIR instruction `ins`.
+// local
+fn xav_amir_fpx_step(st: Vec<Val>, ins: Vec<Val>) -> Vec<Val> {
+    let op = head(ins);
+    let gm = al_at(st, 0);
+    let rm = al_at(st, 1);
+    let sm = al_at(st, 2);
+    let cc = al_at(st, 3);
+    match op {
+        0 => {
+            st
+        }
+        16 => {
+            let d = xav_i1(ins);
+            let lbl = xav_i2(ins);
+            let fid = (if (lbl == "rt_has_avx2_fma") { 1 } else { (if (lbl == "rt_has_f16c") { 2 } else { 0 }) });
+            let sm1 = (if ((d == 4) || (d == 5)) { HashMap::new() } else { sm });
+            vec![gm, xav_fpx_rm_set(rm, d, fid), sm1, cc]
+        }
+        1 => {
+            let d = xav_i1(ins);
+            let s = xav_i2(ins);
+            let sm1 = (if ((d == 4) || (d == 5)) { HashMap::new() } else { sm });
+            vec![gm, xav_fpx_rm_set(rm, d, xav_fpx_rm_get(rm, s)), sm1, cc]
+        }
+        3 => {
+            let b = xav_i1(ins);
+            let disp = xav_i2(ins);
+            let s = xav_i3(ins);
+            if ((b == 5) && al_truthy(&(fixnump(disp)))) {
+                let v = xav_fpx_rm_get(rm, s);
+                let sm0 = (if (sm.len() == 0) { sm } else { xav_fpx_sm_kill(sm, map_keys(sm), disp, HashMap::new()) });
+                vec![gm, rm, (if (v > 0) { map_put(sm0, disp, v) } else { sm0 }), cc]
+            } else {
+                vec![gm, rm, HashMap::new(), cc]
+            }
+        }
+        2 => {
+            let d = xav_i1(ins);
+            let b = xav_i2(ins);
+            let disp = xav_i3(ins);
+            let v = (if ((b == 5) && al_truthy(&(fixnump(disp)))) { al_map_get_or(sm, disp, 0) } else { 0 });
+            let sm1 = (if ((d == 4) || (d == 5)) { HashMap::new() } else { sm });
+            vec![gm, xav_fpx_rm_set(rm, d, v), sm1, cc]
+        }
+        28 => {
+            let r1 = xav_i1(ins);
+            let r2 = xav_i2(ins);
+            vec![gm, rm, sm, (if (r1 == r2) { xav_fpx_rm_get(rm, r1) } else { 0 })]
+        }
+        10 => {
+            vec![gm, rm, sm, (if (xav_i2(ins) == 0) { xav_fpx_rm_get(rm, xav_i1(ins)) } else { 0 })]
+        }
+        9 | 59 => {
+            vec![gm, 0, HashMap::new(), 0]
+        }
+        _ => {
+            let (_rm, wmask, _xr, _xw) = xav_amir_rw_masks(ins);
+            let rm1 = xav_fpx_rm_clr_mask(rm, wmask, 0);
+            let sm1 = (if (((wmask & 48) == 0) && al_truthy(&(xav_fpx_keep_sm_p(op)))) { sm } else { HashMap::new() });
+            let cc1 = (if al_truthy(&(xav_fpx_keep_flags_p(op))) { cc } else { 0 });
+            vec![gm, rm1, sm1, cc1]
+        }
+    }
+}
+
+/// Meet two MIR feature-guard states `#(gm rm sm cc)` and propagate to instruction index `dst`.
+// local
+fn xav_amir_fpx_prop(dst: i64, st: Vec<Val>, states: Vec<Val>, wl: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+    if ((dst < 0) || (dst >= states.len())) {
+        cons(states, wl)
+    } else {
+        let cur = al_at(states, dst);
+        if cur.is_none() {
+            cons(vec_set(states, dst, st), cons(dst, wl))
+        } else {
+            let gm = (al_at(cur, 0) & al_at(st, 0));
+            let rm = xav_fpx_rm_meet(al_at(cur, 1), al_at(st, 1), 0, 0);
+            let sm = if (((al_at(cur, 2)).len() == 0) || ((al_at(st, 2)).len() == 0)) {
+                HashMap::new()
+            } else {
+                xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2), map_keys(al_at(cur, 2)), HashMap::new())
+            };
+            let cc = (if (al_at(cur, 3) == al_at(st, 3)) { al_at(cur, 3) } else { 0 });
+            let jn = vec![gm, rm, sm, cc];
+            if (jn == cur) {
+                cons(states, wl)
+            } else {
+                cons(vec_set(states, dst, jn), cons(dst, wl))
+            }
+        }
+    }
+}
+
+/// Propagate `st` to every target index in `tgts`, returning `(states1 . wl1)`.
+// local
+fn xav_amir_fpx_prop_list(tgts: Vec<Val>, st: Vec<Val>, states: Vec<Val>, wl: Vec<Val>) -> (Vec<Val>, Vec<Val>) {
+    if tgts.is_none() {
+        cons(states, wl)
+    } else {
+        let r = xav_amir_fpx_prop(head(tgts), st, states, wl);
+        xav_amir_fpx_prop_list(tail(tgts), st, head(r), tail(r))
+    }
+}
+
+/// Collect instruction indices of all jump-table targets listed in `jtbls`.
+// local
+fn xav_amir_fpx_jtbl_idxs(jtbls: Val, l2i: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(jtbls)) {
+        acc
+    } else {
+        let jt = head(jtbls);
+        xav_amir_fpx_jtbl_idxs(tail(jtbls), l2i, (if pairp(jt) { xav_amir_fpx_jtbl_lbls(tail(jt), l2i, acc) } else { acc }))
+    }
+}
+
+/// Append resolved local indices for one jump table's target label list `lbls`.
+// local
+fn xav_amir_fpx_jtbl_lbls(lbls: Val, l2i: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(lbls)) {
+        acc
+    } else {
+        let k = xav_lbl_key(head(lbls));
+        xav_amir_fpx_jtbl_lbls(tail(lbls), l2i, (if l2i.contains_key(k) { cons(l2i.get(k), acc) } else { acc }))
+    }
+}
+
+/// Build label->index map `l2i` over instruction vector `iv[i..n)`.
+// local
+fn xav_amir_fpx_index_lbls(iv: Vec<Val>, i: i64, n: i64, l2i: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (i >= n) {
+        l2i
+    } else {
+        let ins = al_at(iv, i);
+        xav_amir_fpx_index_lbls(iv, al_wrap((i + 1)), n, (if (head(ins) == 0) { map_put(l2i, xav_lbl_key(xav_i1(ins)), i) } else { l2i }))
+    }
+}
+
+/// Collect local label indices whose address is taken via `(15 r lbl)` (conservative extra entries, e.g. catch handlers).
+// local
+fn xav_amir_fpx_extra_entries(iv: Vec<Val>, i: i64, n: i64, l2i: HashMap<Val, Val>, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_at(iv, i);
+        if (head(ins) == 15) {
+            let k = xav_lbl_key(xav_i2(ins));
+            xav_amir_fpx_extra_entries(iv, al_wrap((i + 1)), n, l2i, (if l2i.contains_key(k) { cons(l2i.get(k), acc) } else { acc }))
+        } else {
+            xav_amir_fpx_extra_entries(iv, al_wrap((i + 1)), n, l2i, acc)
+        }
+    }
+}
+
+/// Fixed-point forward MUST-analysis computing proven CPU-feature guard masks `(rt_has_avx2_fma=1, rt_has_f16c=2)`.
+// local
+fn xav_amir_fpx_wl(wl: Vec<Val>, iv: Vec<Val>, n: i64, l2i: HashMap<Val, Val>, jt_idxs: Vec<Val>, states: Vec<Val>) -> Vec<Val> {
+    if wl.is_none() {
+        states
+    } else {
+        let i = head(wl);
+        let rem = tail(wl);
+        let st = al_at(states, i);
+        let ins = al_at(iv, i);
+        let op = head(ins);
+        let st1 = xav_amir_fpx_step(st, ins);
+        let cc0 = al_at(st, 3);
+        if (op == 21) {
+            xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states)
+        } else if (op == 7) {
+            let k = xav_lbl_key(xav_i1(ins));
+            let r = if l2i.contains_key(k) {
+                xav_amir_fpx_prop(l2i.get(k), st1, states, rem)
+            } else {
+                cons(states, rem)
+            };
+            xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+        } else if ((op == 8) || (op == 60)) {
+            let r = xav_amir_fpx_prop_list(jt_idxs, st1, states, rem);
+            xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+        } else if ((op == 5) || (op == 6)) {
+            let ccs = xav_i1(ins);
+            let k = xav_lbl_key(xav_i2(ins));
+            let st_t = if ((ccs == "ne") && (cc0 > 0)) {
+                vec![(al_at(st1, 0) | cc0), al_at(st1, 1), al_at(st1, 2), 0]
+            } else {
+                st1
+            };
+            let st_f = if ((ccs == "e") && (cc0 > 0)) {
+                vec![(al_at(st1, 0) | cc0), al_at(st1, 1), al_at(st1, 2), 0]
+            } else {
+                st1
+            };
+            let r1 = xav_amir_fpx_prop(al_wrap((i + 1)), st_f, states, rem);
+            let r2 = (if l2i.contains_key(k) { xav_amir_fpx_prop(l2i.get(k), st_t, head(r1), tail(r1)) } else { r1 });
+            xav_amir_fpx_wl(tail(r2), iv, n, l2i, jt_idxs, head(r2))
+        } else if ((op == 9) && al_truthy(&(xav_trap_label_p(xav_i1(ins))))) {
+            xav_amir_fpx_wl(rem, iv, n, l2i, jt_idxs, states)
+        } else {
+            let r = xav_amir_fpx_prop(al_wrap((i + 1)), st1, states, rem);
+            xav_amir_fpx_wl(tail(r), iv, n, l2i, jt_idxs, head(r))
+        }
+    }
+}
+
+/// Scan `iv[i..n)` verifying that every `215/216` (FMA3) and `225/226` (F16C) instruction is dominated by its flag guard.
+// local
+fn xav_amir_fpx_check_sites(iv: Vec<Val>, states: Vec<Val>, i: i64, n: i64, fn_name: String) -> Option<String> {
+    if (i >= n) {
+        None
+    } else {
+        let op = head(al_at(iv, i));
+        let need = (if ((op == 215) || (op == 216)) { 1 } else { (if ((op == 225) || (op == 226)) { 2 } else { 0 }) });
+        if (need == 0) {
+            xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
+        } else {
+            let st = al_at(states, i);
+            let gm = (if st.is_none() { 0 } else { al_at(st, 0) });
+            if (!((gm & need) == 0)) {
+                xav_amir_fpx_check_sites(iv, states, al_wrap((i + 1)), n, fn_name)
+            } else {
+                concat(fn_name, "@", i.to_string(), ": numeric SIMD opcode ", op.to_string(), " requires proven ", (if (need == 1) { "rt_has_avx2_fma" } else { "rt_has_f16c" }), " guard or byte-grounded CPU feature evidence")
+            }
+        }
+    }
+}
+
+/// Fill vector `v` from list `xs` starting at index `i`.
+// local
+// !unique: v: (!vec any)
+fn xav_amir_fpx_l2v(xs: Vec<Val>, v: Vec<Val>, i: i64) -> Vec<Val> {
+    if xs.is_none() {
+        v
+    } else {
+        xav_amir_fpx_l2v(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
+    }
+}
+
+/// Verify MIR-level CPU feature guards for FMA3 (`215`/`216`) and F16C (`225`/`226`) ops when `--image` is not active.
+pub fn xav_amir_fpx_guard_err(insts: Vec<Val>, fn_name: String, jtbls: Val) -> Option<String> {
+    if (!al_truthy(&(xav_amir_has_fpx_op_p(insts)))) {
+        None
+    } else {
+        let n = xav_list_len(insts);
+        let iv = xav_amir_fpx_l2v(insts, vec![None; (n) as usize], 0);
+        let l2i = xav_amir_fpx_index_lbls(iv, 0, n, HashMap::new());
+        let jt_idxs = xav_amir_fpx_jtbl_idxs(jtbls, l2i, None);
+        let seeds = cons(0, xav_amir_fpx_extra_entries(iv, 0, n, l2i, None));
+        let r0 = xav_amir_fpx_prop_list(seeds, vec![0, 0, HashMap::new(), 0], vec![None; (n) as usize], None);
+        let states = xav_amir_fpx_wl(tail(r0), iv, n, l2i, jt_idxs, head(r0));
+        xav_amir_fpx_check_sites(iv, states, 0, n, fn_name)
     }
 }
 
@@ -4750,6 +5103,15 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         } else {
             (m0 | b)
         }
+    } } else { (if al_truthy(&(xav_amir_bsx_cmove_p(ins, prev_ins))) { {
+        let b = xav_bit(nth(2, ins));
+        let s = nth(2, prev_ins);
+        let treg = nth(3, ins);
+        if ((m0 & (xav_bit(s) | xav_bit(treg))) == 0) {
+            (m0 & ((b ^ 65535) & 65535))
+        } else {
+            (m0 | b)
+        }
     } } else { (if (op == 76) { {
         let d = nth(2, ins);
         let s = nth(3, ins);
@@ -4758,7 +5120,7 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         } else {
             m0
         }
-    } } else { (if (!((rmask & m0) == 0)) { (m0 | wmask) } else { (m0 & ((wmask ^ 65535) & 65535)) }) }) }) }) }) }) }) }) }) }) }) });
+    } } else { (if (!((rmask & m0) == 0)) { (m0 | wmask) } else { (m0 & ((wmask ^ 65535) & 65535)) }) }) }) }) }) }) }) }) }) }) }) }) });
     let e0 = al_map_get_or(fpm, 37, 0);
     let (e1, pm) = xav_amir_elbl_step(ins, prev_ins, e0, rmask, wmask, l2b, code_lbls);
     let m2 = (m1 | pm);
@@ -4917,6 +5279,14 @@ fn xav_amir_elbl_step(ins: Vec<Val>, prev_ins: Val, e0: i64, rmask: i64, wmask: 
         let b = xav_bit(nth(1, ins));
         let e1 = (e0 & notw);
         ((if ((e0 & xav_bit(nth(2, ins))) == 0) { e1 } else { (e1 | b) }), 0)
+    } else if al_truthy(&(xav_amir_bsx_cmove_p(ins, prev_ins))) {
+        let b = xav_bit(nth(2, ins));
+        let s = nth(2, prev_ins);
+        let treg = nth(3, ins);
+        let e1 = (e0 & notw);
+        let s_e = (!((e0 & xav_bit(s)) == 0));
+        let t_e = (!((e0 & xav_bit(treg)) == 0));
+        ((if al_truthy(&(t_e)) { (e1 | b) } else { e1 }), (if al_truthy(&(s_e)) { b } else { 0 }))
     } else if (op == 76) {
         let b = xav_bit(nth(2, ins));
         ((if ((e0 & (b | xav_bit(nth(3, ins)))) == 0) { e0 } else { (e0 | b) }), 0)

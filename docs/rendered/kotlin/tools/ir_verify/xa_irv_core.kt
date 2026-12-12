@@ -655,21 +655,24 @@ fun xavPathJoin(dir: String, name: String): String {
     }
 }
 
-// Return true if a filesystem path exists according to sys-stat.
-// !caps: !fs-ro
+// Return true if path exists and is a regular file (S_IFREG) under guarded sys-stat (failing closed on EACCES/ELOOP/FIFO).
+// !caps: (!fs-ro !try)
 fun xavFileExistsP(path: String): Boolean {
-    return sysStat(path) != null
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L)
 }
 
-// Return true if path is an existing non-directory file with any execute bit set.
-// !caps: !fs-ro
+// Return true if path is an existing regular file (S_IFREG) with any execute bit set, failing closed on stat errors.
+// !caps: (!fs-ro !try)
 fun xavExecutableP(path: String): Boolean {
-    val st = sysStat(path)
-    return (st != null && !((nth(3L, st)) != null) && !((nth(2L, st) and 73L) == 0L))
+    val sr = xaTry({ sysStat(path) })
+    val st = if (vecp(sr) && sr[0] == "ok") sr[1] else null
+    return (st != null && (nth(2L, st) and 61440L) == 32768L && !((nth(2L, st) and 73L) == 0L))
 }
 
 // Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 fun xavResolveTool(name: String): String? {
     when {
         xavExecutableP("/usr/bin/" + name) -> {

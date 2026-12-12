@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1147,7 +1147,8 @@ function xaBeX64CompileFnLegalized(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
       const locMap = xaAirRaResLocMap(raRes);
       const useCntM = xaBeX64CountFnUses(blks, nblks, vmap, al_len(xaAirRaMfnVregs(mfn)));
       const bjoinM = xaBeX64MapOrNil(xaBeX64BuildBoolJoins(blks, 0n, nblks, useCntM, new Map()));
-      const emitOrd = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
+      const emitOrd0 = xaBeX64PartitionColdOrderEx(xaAirRaResOrder(raRes), blks, bjoinM, null, null);
+      const emitOrd = xaBeX64R3LatchFallthrough(emitOrd0, blks, airLFn);
       const fr0 = xaBeX64FrWithScratch(xaBeX64BuildFrameOpts(airLFn, mfn, raRes, vrepM, sym("try-frameless")), target);
       const res0 = xaBeX64EmitFnBodySvTd(
         airLFn,
@@ -2472,5 +2473,193 @@ function xaBeX64R11DeadCfgP(xs, lblM, defs) {
 /** Build local label-to-tail lookup map for `xa-be-x64-r11-dead-cfg-p`. */
 function xaBeX64TcOvfLblTails(ir) {
   return xaBeX64LblTailMap(ir, new Map());
+}
+
+/**
+ * Reorder `emit-ord` so any hot tiny (<= 4 insts, 0-param, pred-cnt <= 2, non-cold) loop-latch target `F` of a
+ * hot `br` block `b` falls straight through after `b` (eliminates a taken jump on every fast-skip loop iteration).
+ */
+// local
+/** @param {readonly unknown[]} iv @param {bigint} i @param {bigint} n */
+function xaBeX64R3LatchInstsOk(iv, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const op = al_str(xaAirInstOp(al_vec_ref(iv, i)));
+    if ((al_equal(op, "l.add") ||
+      al_equal(op, "l.sub") ||
+      al_equal(op, "l.loadx") ||
+      al_equal(op, "l.storex") ||
+      al_equal(op, "l.trunc") ||
+      al_equal(op, "l.sext") ||
+      al_equal(op, "l.zext") ||
+      al_equal(op, "l.shl") ||
+      al_equal(op, "l.fix.word"))) {
+      return xaBeX64R3LatchInstsOk(iv, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
+// local
+function xaBeX64R3TinyLatchP(blk, blks, blkidx) {
+  const tm = xaAirBlkTerm(blk);
+  const at = xaAirBlkAttrs(blk);
+  const iv = xaAirBlkInsts(blk);
+  return (
+    (xaAirBlkParams(blk) === null)
+      ? (
+        (al_len(iv) <= 4n)
+          ? (
+            al_truthy(xaBeX64R3LatchInstsOk(iv, 0n, al_len(iv)))
+              ? (
+                (!(al_truthy(xaAirVHasAttrP(at, "cold"))))
+                  ? (
+                    (!(al_truthy(xaAirVHasAttrP(at, "handler"))))
+                      ? (
+                        (!(al_truthy(xaAirVHasAttrP(at, "loop-header"))))
+                          ? (
+                            (!(tm === null))
+                              ? (
+                                al_equal(al_str(xaAirTermOp(tm)), "jump")
+                                  ? (() => {
+                                    const as = xaAirTermArgs(tm);
+                                    const tid = (
+                                      (pairp(as) && al_eq(xaAirVOpTag(head(as)), sym("blk-ref")))
+                                        ? (blkidx.get(al_str(xaAirVOpArg1(head(as)))) ?? null)
+                                        : null
+                                    );
+                                    return ((!(tid === null)) ? xaAirVHasAttrP(xaAirBlkAttrs(al_vec_ref(blks, tid)), "loop-header") : null);
+                                  })()
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+// local
+/** @param {bigint} mv */
+function xaBeX64R3DropId(ord, mv, acc) {
+  if ((ord === null)) {
+    return reverse(acc);
+  } else if ((head(ord) === mv)) {
+    return xaBeX64R3DropId(tail(ord), mv, acc);
+  } else {
+    return xaBeX64R3DropId(tail(ord), mv, cons(head(ord), acc));
+  }
+}
+
+// local
+/** @param {bigint} aft @param {bigint} mv */
+function xaBeX64R3InsAfter(ord, aft, mv, acc) {
+  if ((ord === null)) {
+    return reverse(acc);
+  } else if ((head(ord) === aft)) {
+    return xaBeX64R3InsAfter(tail(ord), aft, mv, cons(mv, cons(head(ord), acc)));
+  } else {
+    return xaBeX64R3InsAfter(tail(ord), aft, mv, cons(head(ord), acc));
+  }
+}
+
+// local
+function xaBeX64R3LatchFind(ord, blks, blkidx, predCnt) {
+  if (((ord === null) || (tail(ord) === null))) {
+    return null;
+  } else {
+    const b = head(ord);
+    const nx = head(tail(ord));
+    const blk = al_vec_ref(blks, b);
+    const tm = xaAirBlkTerm(blk);
+    if (((tm === null) ||
+      (!(al_equal(al_str(xaAirTermOp(tm)), "br"))) ||
+      al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")))) {
+      return xaBeX64R3LatchFind(tail(ord), blks, blkidx, predCnt);
+    } else {
+      const tas = xaAirTermArgs(tm);
+      const tid = (
+        ((xaListLen(tas) >= 3n) && al_eq(xaAirVOpTag(nth(1n, tas)), sym("blk-ref")))
+          ? (blkidx.get(al_str(xaAirVOpArg1(nth(1n, tas)))) ?? null)
+          : null
+      );
+      const fid = (
+        ((xaListLen(tas) >= 3n) && al_eq(xaAirVOpTag(nth(2n, tas)), sym("blk-ref")))
+          ? (blkidx.get(al_str(xaAirVOpArg1(nth(2n, tas)))) ?? null)
+          : null
+      );
+      const ft = (
+        (!(fid === null))
+          ? (
+            (fid > 0n)
+              ? (
+                (!(fid === nx))
+                  ? (
+                    al_truthy((() => {
+                      const pc = (predCnt.get(fid) ?? null);
+                      return (al_bool((!(pc === null))) && al_bool((pc <= 2n)));
+                    })())
+                      ? xaBeX64R3TinyLatchP(al_vec_ref(blks, fid), blks, blkidx)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const tt = (
+        (!(tid === null))
+          ? (
+            (tid > 0n)
+              ? (
+                (!(tid === nx))
+                  ? (
+                    al_truthy((() => {
+                      const pc = (predCnt.get(tid) ?? null);
+                      return (al_bool((!(pc === null))) && al_bool((pc <= 2n)));
+                    })())
+                      ? xaBeX64R3TinyLatchP(al_vec_ref(blks, tid), blks, blkidx)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      if ((al_truthy(ft) && (!al_truthy(tt)))) {
+        return cons(b, fid);
+      } else if ((al_truthy(tt) && (!al_truthy(ft)))) {
+        return cons(b, tid);
+      } else {
+        return xaBeX64R3LatchFind(tail(ord), blks, blkidx, predCnt);
+      }
+    }
+  }
+}
+
+// local
+function xaBeX64R3LatchFallthrough(ord, blks, airFn) {
+  const bi = xaAirFnBlkidx(airFn);
+  const nb = al_len(blks);
+  const pc = ((nb < 4n) ? null : xaAirOptLDpPredCounts(blks, 0n, nb, bi, new Map()));
+  const hit = ((pc === null) ? null : xaBeX64R3LatchFind(ord, blks, bi, pc));
+  if ((hit === null)) {
+    return ord;
+  } else {
+    return xaBeX64R3InsAfter(xaBeX64R3DropId(ord, tail(hit), null), head(hit), tail(hit), null);
+  }
 }
 

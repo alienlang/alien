@@ -2765,23 +2765,33 @@ pub fn xcl_run_syms(s: String, arch: String, syms: Val, names: Val, req: bool, o
 }
 
 /// --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 pub fn xcl_run_elf(path: String, want: Val) -> bool {
-    let s = read_file(path);
-    let pe = xcl_elf(s);
-    if stringp(pe) {
-        print(concat("CT-LEAF FAIL ", path, ": ", pe));
+    let rf = xa_try(
+        (|| -> String {
+            read_file(path)
+        })
+    );
+    if (!(vecp(rf) && al_eq(al_at(rf, 0), sym("ok")))) {
+        print(concat("CT-LEAF FAIL ", path, ": read error: ", (if vecp(rf) { al_at(rf, 1) } else { rf }).to_string()));
         None
     } else {
-        let arch = al_at(pe, 0);
-        let syms = al_at(pe, 1);
-        let r = if want.is_none() {
-            xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), None, true, 0)
+        let s = al_at(rf, 1);
+        let pe = xcl_elf(s);
+        if stringp(pe) {
+            print(concat("CT-LEAF FAIL ", path, ": ", pe));
+            None
         } else {
-            xcl_run_syms(s, arch, syms, want, true, true, 0)
-        };
-        print(concat("CT-LEAF SUMMARY ", arch, " ", path, ": ", tail(r).to_string(), " leaves audited, ", (if al_truthy(&(head(r))) { "all pass" } else { "FAIL" })));
-        (if al_truthy(&(head(r))) { (tail(r) > 0) } else { None })
+            let arch = al_at(pe, 0);
+            let syms = al_at(pe, 1);
+            let r = if want.is_none() {
+                xcl_run_syms(s, arch, syms, xcl_known_leaves(arch), None, true, 0)
+            } else {
+                xcl_run_syms(s, arch, syms, want, true, true, 0)
+            };
+            print(concat("CT-LEAF SUMMARY ", arch, " ", path, ": ", tail(r).to_string(), " leaves audited, ", (if al_truthy(&(head(r))) { "all pass" } else { "FAIL" })));
+            (if al_truthy(&(head(r))) { (tail(r) > 0) } else { None })
+        }
     }
 }
 

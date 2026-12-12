@@ -3109,6 +3109,13 @@ private fun xavAmirClobDeadMask(ins: List<Any?>, prevIns: Any?, c0: Long, spill:
                 return (c0 and notw) or xavBitm(xavI1(ins))
             }
         }
+        (xavAmirBsxCmoveP(ins, prevIns)) != null -> {
+            if ((c0 and (xavBitm(xavI2(prevIns)) or xavBitm(xavI3(ins)))) == 0L) {
+                return c0 and notw
+            } else {
+                return (c0 and notw) or xavBitm(xavI2(ins))
+            }
+        }
         op == 76L -> {
             if ((c0 and (xavBitm(xavI2(ins)) or xavBitm(xavI3(ins)))) == 0L) {
                 return c0

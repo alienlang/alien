@@ -2768,7 +2768,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 
 /// Locates a trusted Lean 4 binary (explicit path, user-owned ~/.local|~/.elan dirs, PATH, or system bin).
 /// Fails closed (returns nil) when an explicit path is provided and does not exist or is not executable.
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xal_resolve_lean(auto explicit_) {
   if (!al_is_null(explicit_)) {
     if (al_truthy(xal_executable_p(explicit_))) {
@@ -4244,7 +4244,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 
 /// Demand a fresh .olean and reject all warnings and sorryAx before dependent files may import it.
 // local
-// effects: (!io !fs-ro)
+// effects: (!io !fs-ro !try)
 [[nodiscard]] bool xal_st_check_prelude_result(auto job, auto ex) {
   const auto rc = al_nth(int64_t{0}, ex);
   const auto out = al_nth(int64_t{1}, ex);
@@ -4266,7 +4266,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 
 /// Compile a prelude stage that is alone on the critical path.
 // local
-// effects: (!io !fs-ro !exec)
+// effects: (!io !fs-ro !exec !try)
 [[nodiscard]] bool xal_st_run_prelude_job(auto lean_bin, auto tmp_dir, auto job, auto threads, auto import_p) {
   return xal_st_check_prelude_result(
     job,
@@ -4320,7 +4320,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
 
 /// Validate every sibling artifact before the aggregate module imports any of them.
 // local
-// effects: (!io !fs-ro)
+// effects: (!io !fs-ro !try)
 [[nodiscard]] bool xal_st_prelude_siblings_ok_p(auto jobs, auto results) {
   return (al_is_null(jobs) ||
     al_truthy([&]() -> AlVal {

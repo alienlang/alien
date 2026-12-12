@@ -3458,19 +3458,25 @@ fun xclRunSyms(s: String, arch: String, syms: Any?, names: Any?, req: Boolean, o
 }
 
 // --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
-// !caps: (!io !fs-ro)
+// !caps: (!io !fs-ro !try)
 fun xclRunElf(path: String, want: Any?): Boolean {
-    val s = readFile(path)
-    val pe = xclElf(s)
-    if (stringp(pe)) {
-        println("CT-LEAF FAIL " + path + ": " + pe)
+    val rf = xaTry({ readFile(path) })
+    if (!(vecp(rf) && rf[0] == "ok")) {
+        println("CT-LEAF FAIL " + path + ": read error: " + (if (vecp(rf)) rf[1] else rf).toString())
         return null
     } else {
-        val arch = pe[0]
-        val syms = pe[1]
-        val r = if (want == null) xclRunSyms(s, arch, syms, xclKnownLeaves(arch), null, true, 0L) else xclRunSyms(s, arch, syms, want, true, true, 0L)
-        println("CT-LEAF SUMMARY " + arch + " " + path + ": " + r.second.toString() + " leaves audited, " + (if (r.first != null) "all pass" else "FAIL"))
-        return (r.first != null && r.second > 0L)
+        val s = rf[1]
+        val pe = xclElf(s)
+        if (stringp(pe)) {
+            println("CT-LEAF FAIL " + path + ": " + pe)
+            return null
+        } else {
+            val arch = pe[0]
+            val syms = pe[1]
+            val r = if (want == null) xclRunSyms(s, arch, syms, xclKnownLeaves(arch), null, true, 0L) else xclRunSyms(s, arch, syms, want, true, true, 0L)
+            println("CT-LEAF SUMMARY " + arch + " " + path + ": " + r.second.toString() + " leaves audited, " + (if (r.first != null) "all pass" else "FAIL"))
+            return (r.first != null && r.second > 0L)
+        }
     }
 }
 

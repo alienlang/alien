@@ -323,20 +323,30 @@ export function xalFormatMs(dtNs: unknown): unknown {
   return (al_str(whole) + "." + al_str(frac));
 }
 
-/** Checks via sys-stat that a path exists and is not a directory. */
-/** @caps !fs-ro */
+/** Checks via guarded sys-stat that a path exists and is a regular file (S_IFREG), failing closed on EACCES/ELOOP/FIFO. */
+/** @caps (!fs-ro !try) */
 export function xalRegularFileP(path: string): boolean {
-  const st = sysStat(path);
-  return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
+  return (al_bool((!(st === null))) && al_bool(((nth(2n, st) & 61440n) === 32768n)));
 }
 
-/** Checks that a path is a regular file with any POSIX execute permission bit (0o111) set. */
-/** @caps !fs-ro */
+/** Checks via guarded sys-stat that a path is a regular file (S_IFREG) with any POSIX execute permission bit (0o111) set. */
+/** @caps (!fs-ro !try) */
 export function xalExecutableP(path: string): boolean {
-  const st = sysStat(path);
+  const sr = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(sr) && al_eq(al_at(sr, 0n), sym("ok"))) ? al_at(sr, 1n) : null);
   return (
     al_bool((!(st === null))) &&
-    (al_bool((!(al_truthy(nth(3n, st))))) && al_bool((!((nth(2n, st) & 73n) === 0n))))
+    (al_bool(((nth(2n, st) & 61440n) === 32768n)) && al_bool((!((nth(2n, st) & 73n) === 0n))))
   );
 }
 

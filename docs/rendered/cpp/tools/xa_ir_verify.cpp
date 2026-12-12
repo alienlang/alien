@@ -947,7 +947,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
 /// binary, like every other default helper of this tool).
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::optional<std::string> xav_sibling_cli(std::string comp) {
   const auto i = xav_last_slash(comp, al_fx_sub(al_len(comp), int64_t{1}));
   const auto p1 = [&]() -> AlVal {
@@ -971,7 +971,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
 /// repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-// effects: (!fs-ro !exec)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] std::optional<std::string> xav_lib_dir(XaiCfgMap cfg) {
   if (!(al_is_null(al_get(cfg, "lib-dir")))) {
     return al_narrow<std::optional<std::string>>(al_get(cfg, "lib-dir"));
@@ -979,7 +979,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto sd = xav_self_dir();
     const auto i = al_if(al_is_null(sd), [&]() { return int64_t{-1}; }, [&]() { return xav_last_slash(sd, al_fx_sub(al_len(sd), int64_t{1})); });
     const auto p = al_if((i > int64_t{0}), [&]() { return al_cat(al_sub(sd, int64_t{0}, i), "/lib"); }, [&]() { return ""; });
-    const auto st = al_if((al_len(p) > int64_t{0}), [&]() { return al_sys_stat(p); }, [&]() { return nullptr; });
+    const auto sr = [&]() -> AlVal {
+      if (al_len(p) > int64_t{0}) {
+        return al_try([=]() -> AlVal {
+          return al_sys_stat(p);
+        });
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto st = al_if((al_is_vec(sr) && al_eq(al_at_c<0>(sr), al_sym("ok"))), [&]() { return al_at_c<1>(sr); }, [&]() { return nullptr; });
     if ((!al_is_null(st)) && al_truthy(al_nth(int64_t{3}, st))) {
       return p;
     } else {
@@ -1208,24 +1217,31 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else if (al_is_null(f) || (!al_truthy(xav_file_exists_p(f)))) {
     return std::pair<bool, AlVal>{nullptr, "--ct-check-all requires an existing --file <aln>"};
   } else {
-    const auto [specs, decl, orph] = xav_ct_annots(
-      xav_split_lines(al_read_file(f)),
-      int64_t{0},
-      int64_t{0},
-      "",
-      false,
-      nullptr,
-      nullptr,
-      int64_t{0}
-    );
-    if (orph < int64_t{0}) {
-      return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: ", f, ":", al_str(al_fx_sub(int64_t{0}, orph)), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")};
-    } else if (orph > int64_t{0}) {
-      return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: ", f, ":", al_str(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")};
-    } else if (al_is_null(specs)) {
-      return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)};
+    const auto rf = al_try([=]() -> std::string {
+      return al_read_file(f);
+    });
+    if (!(al_is_vec(rf) && al_eq(al_at_c<0>(rf), al_sym("ok")))) {
+      return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: cannot read ", f, ": ", al_str(al_if(al_is_vec(rf), [&]() { return al_at_c<1>(rf); }, [&]() { return rf; })))};
     } else {
-      return std::pair<bool, AlVal>{true, al_put(al_put(cfg, "ct-specs", xav_append_fast(al_get(cfg, "ct-specs"), specs)), "ct-declass", xav_append_fast(decl, al_get(cfg, "ct-declass")))};
+      const auto [specs, decl, orph] = xav_ct_annots(
+        xav_split_lines(al_at_c<1>(rf)),
+        int64_t{0},
+        int64_t{0},
+        "",
+        false,
+        nullptr,
+        nullptr,
+        int64_t{0}
+      );
+      if (orph < int64_t{0}) {
+        return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: ", f, ":", al_str(al_fx_sub(int64_t{0}, orph)), ": empty ';; ct-check:' annotation or a second ", "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")};
+      } else if (orph > int64_t{0}) {
+        return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: ", f, ":", al_str(orph), ": ct-check / ct-declassify annotation is not attached to a ", "(def name ...) or (def- name ...) header (the docblock must end directly above it)")};
+      } else if (al_is_null(specs)) {
+        return std::pair<bool, AlVal>{nullptr, al_cat("--ct-check-all: no ';; ct-check: <i,j,...>' docblock annotations in ", f)};
+      } else {
+        return std::pair<bool, AlVal>{true, al_put(al_put(cfg, "ct-specs", xav_append_fast(al_get(cfg, "ct-specs"), specs)), "ct-declass", xav_append_fast(decl, al_get(cfg, "ct-declass")))};
+      }
     }
   }
 }
@@ -1327,6 +1343,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_truthy(al_get(cfg, "ct-specs")) ||
     al_truthy(al_get(cfg, "ct-all"))) {
     return xav_err("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode");
+  } else if (!al_truthy(xav_file_exists_p(elf))) {
+    return xav_err(al_cat("ELF file not found: ", elf));
+  } else if (!al_truthy(xav_file_exists_p(mir))) {
+    return xav_err(al_cat("MIR dump not found: ", mir));
   } else if (!al_truthy(xav_executable_p(comp))) {
     return xav_err(al_cat("encoder compiler not executable: ", comp));
   } else {
@@ -1349,13 +1369,22 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 /// (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
 /// `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
 // local
-// effects: (!io !fs-ro !exec)
+// effects: (!io !fs-ro !exec !try)
 [[nodiscard]] int64_t xav_run_x64_edge_table_mode(XaiCfgMap cfg, auto t0) {
   const auto rows = xav_x64_lower_edges();
   const auto err0 = xav_x64_lower_edges_err(rows);
   const auto img = al_get(cfg, "image");
   const auto uerr = al_if((al_equal(err0, "") && al_is_null(img)), [&]() { return xav_fpre_decoder_unit_tests(); }, [&]() { return ""; });
-  const auto lay = al_if((al_is_null(img) || (!al_truthy(xav_file_exists_p(img)))), [&]() { return nullptr; }, [&]() { return xav_elf_image_layout(al_read_file(img)); });
+  const auto img_rf = [&]() -> AlVal {
+    if (al_is_null(img) || (!al_truthy(xav_file_exists_p(img)))) {
+      return nullptr;
+    } else {
+      return al_try([=]() -> std::string {
+        return al_read_file(img);
+      });
+    }
+  }();
+  const auto lay = al_if((al_is_vec(img_rf) && al_eq(al_at_c<0>(img_rf), al_sym("ok"))), [&]() { return xav_elf_image_layout(al_at_c<1>(img_rf)); }, [&]() { return nullptr; });
   const auto err = [&]() -> AlVal {
     if (!(al_equal(err0, ""))) {
       return err0;

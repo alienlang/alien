@@ -2982,6 +2982,21 @@ private func xaBeA64PostPeepLoop(_ xs: Any?, _ lblM: Any?, _ linM: Any?, _ flagM
         }()) {
             let ex = xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
             return xaBeA64PostPeepLoop((ex.0, ex.1), lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc)
+        } else if ({
+            let em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+            return em != nil
+        }()) {
+            let em = xaBeA64PpExtMulti(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP)
+            return xaBeA64PostPeepLoop(
+                em.1,
+                lblM,
+                linM,
+                flagM,
+                callUseM,
+                singleRetP,
+                rawMvP,
+                xaRevPrepend(em.0, acc)
+            )
         } else {
             return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, (ins, acc))
         }
@@ -3162,7 +3177,8 @@ private func xaBeA64PostPeepEx(_ ir: Any?, _ callUseM: Any?, _ singleRetP: Any?,
     if ladrP != nil {
         return ir
     } else {
-        let ir0 = xaBeA64PpValCse(ir)
+        let ir0a = xaBeA64PpValCse(ir)
+        let ir0 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir0a, safeMin))
         let sp = ({
             if ir0 == ir {
                 return sp0
@@ -3191,8 +3207,8 @@ private func xaBeA64PostPeepEx(_ ir: Any?, _ callUseM: Any?, _ singleRetP: Any?,
         let linM = xaBeA64PeepLiveSolve(revBlks, lblM, [:], 477626369, callUseM, 8)
         let flagM = nth(1, xaBeA64PeepLabelInfoEx(ir0, [:], [:], [:], [:], [:]))
         let ir1 = xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, nil)
-        let ir2 = xaBeA64PpFwdFpReloads(ir1, safeMin)
-        let ir3 = xaBeA64PpRePair(ir2, fpOnly, safeMin)
+        let ir2 = xaBeA64PpCleanRevMov(xaBeA64PpFwdFpReloads(ir1, safeMin))
+        let ir3 = xaBeA64PpFoldDeadFpSt(xaBeA64PpRePair(ir2, fpOnly, safeMin), safeMin)
         let ir4 = xaBeA64RotRun(ir3)
         let sp2 = xaBeA64PeepSplitBlksEx(
             ir4,
@@ -3251,7 +3267,45 @@ private func xaBeA64PostPeepEx(_ ir: Any?, _ callUseM: Any?, _ singleRetP: Any?,
                 )
             }
         }())
-        return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+        let ir6 = xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP)
+        let sp4 = ({
+            if ir6 == ir5 {
+                return sp3
+            } else {
+                return xaBeA64PeepSplitBlksEx(
+                    ir6,
+                    0,
+                    nil,
+                    nil,
+                    nil,
+                    0,
+                    0,
+                    477630463,
+                    477626369,
+                    callUseM,
+                    rawMvP,
+                    nil,
+                    [:],
+                    nil
+                )
+            }
+        }())
+        let lm4 = (ir6 == ir5 ? lm3 : nth(1, sp4))
+        let li4 = ({
+            if ir6 == ir5 {
+                return li3
+            } else {
+                return xaBeA64PeepLiveSolve(
+                    (singleRetP != nil ? xaBeA64PpFixRetLive(nth(0, sp4), nil) : nth(0, sp4)),
+                    lm4,
+                    [:],
+                    477626369,
+                    callUseM,
+                    8
+                )
+            }
+        }())
+        return xaBeA64PpHoistSegBase(ir6, lm4, li4, callUseM, singleRetP, rawMvP)
     }
 }
 
