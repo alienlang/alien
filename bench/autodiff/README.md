@@ -13,30 +13,31 @@ Each arm must match the same signed integer checksum for every timed run. The ch
 One pinned logical CPU on an x86-64 Linux host (five interleaved rounds, verified under Clang ASan+UBSan+LSan). C used GCC 15.2 `-O3 -march=native -ffp-contract=off`; Rust used `rustc 1.100.1 -O -C target-cpu=native`; the remaining arms used Go 1.27, Node 24, and Python 3.14 with NumPy.
 
 - **Reverse gradient:**
-  - **Alien `-O2` (ms):** 130.76
-  - **C (ms):** 8.40
-  - **Rust (ms):** 7.05
-  - **Go (ms):** 8.23
-  - **Node (ms):** 25.41
-  - **NumPy (ms):** 22.90
+  - **Alien `-O2` (ms):** 26.18 (reusable flat SoA Wengert tape `ad-tbuf-*`, 0 GC collections, 265 KiB total allocation)
+  - **C (ms):** 8.35
+  - **Rust (ms):** 7.00
+  - **Go (ms):** 7.85
+  - **Node (ms):** 23.42
+  - **NumPy (ms):** 22.56
   - **Checksum:** `-650304968720`
 - **Hyper-dual Hessian:**
-  - **Alien `-O2` (ms):** 1.97
-  - **C (ms):** 1.20
-  - **Rust (ms):** 1.46
-  - **Go (ms):** 1.72
-  - **Node (ms):** 45.27
-  - **NumPy (ms):** 53.23
+  - **Alien `-O2` (ms):** 1.14 (#1 overall; unboxed 4-f64 `ad-hessian-u`, 0 GC collections)
+  - **C (ms):** 1.19
+  - **Rust (ms):** 1.45
+  - **Go (ms):** 1.65
+  - **Node (ms):** 41.65
+  - **NumPy (ms):** 53.46
   - **Checksum:** `1158122900`
 - **LM fits:**
-  - **Alien `-O2` (ms):** 39.77
-  - **C (ms):** 9.45
-  - **Rust (ms):** 7.66
-  - **Go (ms):** 29.24
-  - **Node (ms):** 99.43
-  - **NumPy (ms):** 89.25
+  - **Alien `-O2` (ms):** 24.73 (vector-mode forward AD `ad-jet4-*`, beats Go/Node/NumPy)
+  - **C (ms):** 9.46
+  - **Rust (ms):** 7.60
+  - **Go (ms):** 29.17
+  - **Node (ms):** 101.86
+  - **NumPy (ms):** 90.34
   - **Checksum:** `40455000`
 
-Open Compiler Optimization Opportunities:
-- On Hessian, cross-module scalar replacement of aggregates (SRoA) on raw-f64 structs (`HyperDual`) and inlining `ad/hyper-*` across module boundaries would eliminate per-operation struct allocations and close the remaining gap to C.
-- On Gradient and Fit, Alien exercises its general-purpose persistent reverse tape (`ad-rev-grad`) and 4-pass forward-mode Jacobian (`nlsq-solve`) whereas the references specialize the Rosenbrock reverse loop and closed-form Jacobians; cross-module `f64` unboxing and non-optional `Tape` links (avoiding dynamic `(? Tape)` tag checks in `sweep-tail`) are open compiler optimization opportunities.
+## Open Compiler Optimization Opportunities (Active WIP)
+
+- **Reverse gradient (`26.18 ms` vs C `8.35 ms` / Rust `7.00 ms`):** Alien records and sweeps a general-purpose flat SoA Wengert tape (`lib/autodiff_rev.aln`) with zero GC collections while C/Rust/Go hand-specialize the Rosenbrock recurrence. Disassembly of `tbuf-sweep-loop` shows per-write bounds checks (`cmp/jae`) and `!f64-vec` writability checks (`test %r10`) plus store-to-load forwarding latency on adjacent node adjoints; loop bounds-check elimination on reverse-striding sweeps is Active WIP.
+- **LM fits (`24.73 ms` vs C `9.46 ms` / Rust `7.60 ms`):** Vector-mode forward AD (`ad-jet4-*`) computes all 4 Jacobian columns with one `exp` per point (~7.5 ms across 100 fits); the remaining ~17 ms is spent inside general-purpose `lib/nlsq*.aln` linear algebra allocations (21.8 MiB across 100 fits), which is Active WIP.
