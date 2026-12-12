@@ -388,15 +388,30 @@
         (cons (make-uipaint sid (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) nil) acc2)
         acc2)))
 
+  ;; Collect visible ancestor surfaces root-first for visible-clip, returning (ok . ancestors) in O(1) stack.
+  (def- collect-ancestors ((d ds/UiDisplay) (s ds/Surface) (steps i64)
+                           (acc (list ds/Surface))) -> (pair bool (list ds/Surface))
+    (cond
+      ((or (not (ds/surface-mapped s)) (ds/surface-minimized s) (fx> steps 8)) (cons nil nil))
+      ((fx= (ds/surface-parent-id s) 0) (cons t acc))
+      ((not (has (ds/uidisplay-surfaces d) (ds/surface-parent-id s))) (cons nil nil))
+      (t (let ((p (get (ds/uidisplay-surfaces d) (ds/surface-parent-id s))))
+           (collect-ancestors d p (fx+ steps 1) (cons p acc))))))
+
+  ;; Fold child-clip downward through root-first ancestor list ancs in O(1) stack.
+  (def- fold-ancestor-clip ((ancs (list ds/Surface)) (clip (vec i64))) -> (vec i64)
+    (if (null ancs)
+      clip
+      (fold-ancestor-clip (cdr ancs) (child-clip (car ancs) clip))))
+
   ;; The clip of surface s from screen-below-strip through ancestors, or nil when unmapped/minimized.
   (def- visible-clip ((d ds/UiDisplay) (s ds/Surface) (steps i64)) -> (? (vec i64))
-    (cond
-      ((or (not (ds/surface-mapped s)) (ds/surface-minimized s) (fx> steps 8)) nil)
-      ((fx= (ds/surface-parent-id s) 0)
-       (vec 0 (ds/uidisplay-strip-h d) (ds/uidisplay-screen-w d) (fx- (ds/uidisplay-screen-h d) (ds/uidisplay-strip-h d))))
-      ((not (has (ds/uidisplay-surfaces d) (ds/surface-parent-id s))) nil)
-      (t (let* ((p (get (ds/uidisplay-surfaces d) (ds/surface-parent-id s))) (pc (visible-clip d p (fx+ steps 1))))
-           (if (null pc) nil (child-clip p pc))))))
+    (let ((ar (collect-ancestors d s steps nil)))
+      (if (not (car ar))
+        nil
+        (fold-ancestor-clip (cdr ar)
+          (vec 0 (ds/uidisplay-strip-h d) (ds/uidisplay-screen-w d)
+               (fx- (ds/uidisplay-screen-h d) (ds/uidisplay-strip-h d)))))))
 
   ;; Painted rectangles of surfaces in ids (bottom-to-top) with geom_ep and routing/composition metadata.
   (def- scene-loop ((d ds/UiDisplay) (ids (list i64)) (acc (list UiPaint)) (eps (map i64 i64))
@@ -680,9 +695,15 @@
   (def os-display-ring-new ((depth i64)) -> UiSceneRing
     (make-uiscenering (ds/max-i 1 depth) nil))
 
+  ;; Tail-recursive accumulator behind take-snaps (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- take-snaps-loop ((ss (list UiSnapshot)) (n i64) (acc (list UiSnapshot))) -> (list UiSnapshot)
+    (if (or (null ss) (fx<= n 0))
+      (reverse acc)
+      (take-snaps-loop (cdr ss) (fx- n 1) (cons (car ss) acc))))
+
   ;; The first n snapshots of ss.
   (def- take-snaps ((ss (list UiSnapshot)) (n i64)) -> (list UiSnapshot)
-    (if (or (null ss) (fx<= n 0)) nil (cons (car ss) (take-snaps (cdr ss) (fx- n 1)))))
+    (take-snaps-loop ss n nil))
 
   ;; Record a presented snapshot: validates every snapshot (including the first) for positive evidence_id /
   ;; view_epoch and non-negative timestamps/sequences, enforces strictly increasing evidence_id and nondecreasing

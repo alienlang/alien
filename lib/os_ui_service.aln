@@ -169,25 +169,59 @@
                              (uiservicestate-dom-credits sv) (uiservicestate-host-counts sv)
                              (uiservicestate-host-window-ms sv) (uiservicestate-last-resp-id sv)))))
 
-  ;; Convert arbitrary value to JSON-compatible form.
-  (def- val-to-json ((x any)) -> any
+  ;; Explicit frame for O(1)-stack iterative JSON payload conversion.
+  (data UiJsonFrame
+    (UjfList (rem (list any)) (acc (list any)))
+    (UjfMap (src (map str any)) (ks (list str)) (key str) (acc (map str any))))
+
+  ;; Fill an affine !vec backward from reversed element list xs starting at idx.
+  (def- fill-rev-vec! ((xs (list any)) (idx i64) (out (!vec any))) -> (vec any)
+    (if (null xs)
+      out
+      (fill-rev-vec! (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+
+  ;; Build a forward vector from a non-empty reversed list in O(1) stack without apply.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (let ((n (len xs)))
+      (fill-rev-vec! xs (fx- n 1) (vec-make n (car xs)))))
+
+  ;; Strictly self-tail-recursive O(1)-stack value converter behind val-to-json (mode 0 = enter, 1 = reduce).
+  (def- val-to-json-iter ((mode i64) (cur any) (stk (list UiJsonFrame))) -> any
     (cond
-      ((null x) (json/json-null))
-      ((eq x t) (json/json-true))
-      ((mapp x) (map-to-json (map-keys x) x (map)))
-      ((pairp x) (apply vec (list-to-json x nil)))
-      ((vecp x) (apply vec (list-to-json (y/os-vec-list x) nil)))
-      (t x)))
+      ((fx= mode 0)
+       (cond
+         ((null cur) (val-to-json-iter 1 (json/json-null) stk))
+         ((eq cur t) (val-to-json-iter 1 (json/json-true) stk))
+         ((mapp cur)
+          (let ((ks (map-keys cur)))
+            (if (null ks)
+              (val-to-json-iter 1 (map) stk)
+              (val-to-json-iter 0 (get cur (car ks)) (cons (UjfMap cur (cdr ks) (car ks) (map)) stk)))))
+         ((pairp cur) (val-to-json-iter 0 (car cur) (cons (UjfList (cdr cur) nil) stk)))
+         ((vecp cur)
+          (let ((xs (y/os-vec-list cur)))
+            (if (null xs)
+              (val-to-json-iter 1 (vec) stk)
+              (val-to-json-iter 0 (car xs) (cons (UjfList (cdr xs) nil) stk)))))
+         (t (val-to-json-iter 1 cur stk))))
+      ((null stk) cur)
+      (t
+       (let ((rest (cdr stk)))
+         (match (car stk)
+           ((UjfList rem acc)
+            (let ((acc1 (cons cur acc)))
+              (if (null rem)
+                (val-to-json-iter 1 (rev-list-to-vec acc1) rest)
+                (val-to-json-iter 0 (car rem) (cons (UjfList (cdr rem) acc1) rest)))))
+           ((UjfMap src ks k acc)
+            (let ((acc1 (put acc k cur)))
+              (if (null ks)
+                (val-to-json-iter 1 acc1 rest)
+                (val-to-json-iter 0 (get src (car ks)) (cons (UjfMap src (cdr ks) (car ks) acc1) rest))))))))))
 
-  ;; Convert list elements for JSON encoding.
-  (def- list-to-json ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs) (reverse acc) (list-to-json (cdr xs) (cons (val-to-json (car xs)) acc))))
-
-  ;; Convert map values for JSON encoding.
-  (def- map-to-json ((ks (list str)) (m (map str any)) (acc (map str any))) -> (map str any)
-    (if (null ks) acc
-      (let ((k (car ks)))
-        (map-to-json (cdr ks) m (put acc k (val-to-json (get m k)))))))
+  ;; Convert arbitrary value to JSON-compatible form in O(1) stack.
+  (def- val-to-json ((x any)) -> any
+    (val-to-json-iter 0 x nil))
 
   ;; Build JSON string for a response envelope.
   (def- encode-resp ((req-id i64) (status str) (committed bool) (payload any)) -> str
