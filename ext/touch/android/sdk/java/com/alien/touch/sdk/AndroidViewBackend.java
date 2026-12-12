@@ -575,6 +575,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
     private void applyChromeRole(long nodeId, NodeRecord rec, String role) {
         boolean wasTinted = AndroidViewTypes.isTintedChromeRole(rec.chromeRole);
+        boolean wasRounded = "chrome:card".equals(rec.chromeRole)
+            || "chrome:glass_pill".equals(rec.chromeRole);
         boolean nowTinted = AndroidViewTypes.isTintedChromeRole(role);
         if (nowTinted) {
             tintedChromeNodes.add(nodeId);
@@ -585,7 +587,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 AndroidViewChromeStyle.clearM3ChildTints(rec.view);
             }
         }
-        if (AndroidViewChromeStyle.applyChromeRole(rec, role, isDarkSurface, density, themeSyncCallback)) {
+        if (AndroidViewChromeStyle.applyChromeRole(rec, role, isDarkSurface, density, themeSyncCallback)
+                || wasRounded) {
             markBackgroundDirty(nodeId, rec);
         }
     }
@@ -2029,11 +2032,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 if (text.startsWith("chrome:")) {
                     applyChromeRole(id, rec, text);
                 } else {
+                    boolean wasRoundedRole = "chrome:card".equals(rec.chromeRole)
+                        || "chrome:glass_pill".equals(rec.chromeRole);
                     if (AndroidViewTypes.isTintedChromeRole(rec.chromeRole)) {
                         AndroidViewChromeStyle.clearM3ChildTints(rec.view);
                     }
                     rec.chromeRole = null;
                     tintedChromeNodes.remove(id);
+                    if (wasRoundedRole) {
+                        markBackgroundDirty(id, rec);
+                    }
                     if (profile == AmProtocol.PROFILE_WAVE3_V1) {
                         AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
                     } else if (("progress".equalsIgnoreCase(text) || "progressbar".equalsIgnoreCase(text))
