@@ -266,6 +266,46 @@
        "    (bind (a b c) (mv-catch-caller (lambda () (error \"boom\"))) (print (list 'mv2 a b c)))))\n"
        "(run-all)\n"))
 
+;; Regression corpus covering R3 dom-sinking GC-safety, AArch64 var-results MV epilogue split, dead MV anchor separation,
+;; `rt_alloc_clo` arity movz preservation, static-closure `adr-lbl-add`, `orr-bm0` / `tst-bm`+`csel` / TC-store GC proofs.
+(def- corpus-r693-regress () -> str
+  (cat "(def r693-churn (n acc)\n"
+       "  (if (<= n 0) acc (r693-churn (- n 1) (cons n acc))))\n"
+       "(def r693-r3-sink-eq (x y n k)\n"
+       "  (let ((same (eq x y)))\n"
+       "    (if (or (< k 0) (> k 100) (< (car (r693-churn n (cons 1 nil))) 0))\n"
+       "      -1\n"
+       "      (if same (car x) 99999))))\n"
+       "(def r693-var-mv (k x)\n"
+       "  (cond\n"
+       "    ((= k 0) (i64-vec-sum (i64-vec-make 16 x)))\n"
+       "    ((= k 1) (values x (+ x 1)))\n"
+       "    ((= k 2) (values x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5)))\n"
+       "    (t (i64-vec-sum (i64-vec-make 8 (+ x 1))))))\n"
+       "(def r693-dead-mv-mid (f x)\n"
+       "  (bind (a _dead c) (funcall f x) (+ a c)))\n"
+       "(def r693-clo-arity (s a b)\n"
+       "  (if (= (len s) 2)\n"
+       "    (let ((f (lambda (u v) (+ u v a b))))\n"
+       "      (funcall f 10 20))\n"
+       "    -1))\n"
+       "(def r693-static-clo-tail (x)\n"
+       "  (let ((f (lambda (u) (+ u 7))))\n"
+       "    (funcall f x)))\n"
+       "(def r693-extra-arg-fix (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9)\n"
+       "  (let ((s (str a8)))\n"
+       "    (+ a7 a9 (len s))))\n"
+       "(def r693-run () !io\n"
+       "  (let ((p (cons 42 7)))\n"
+       "    (print (list 'r693-sink (r693-r3-sink-eq p p 300 5) (r693-r3-sink-eq p (cons 42 7) 300 5)))\n"
+       "    (print (list 'r693-mv0 (r693-var-mv 0 3) (r693-var-mv 3 3)))\n"
+       "    (bind (a b) (r693-var-mv 1 10) (print (list 'r693-mv2 a b)))\n"
+       "    (bind (a b c d e f) (r693-var-mv 2 1) (print (list 'r693-mv6 a b c d e f)))\n"
+       "    (print (list 'r693-deadmv (r693-dead-mv-mid mv-helper 10)))\n"
+       "    (print (list 'r693-clo (r693-clo-arity \"ok\" 3 4) (r693-static-clo-tail 35)))\n"
+       "    (print (list 'r693-extra (r693-extra-arg-fix 0 1 2 3 4 5 6 7 8 9)))))\n"
+       "(r693-run)\n"))
+
 ;; Build `n` distinct let-bound arithmetic steps to pad a branch body beyond 32 KiB for out-of-range tbz/tbnz testing.
 (def- gen-pad-steps ((i i64) (n i64) (acc (list str))) -> str
   (if (fx>= i n)
@@ -546,7 +586,7 @@
          (qemu (sh/find-qemu-aarch64))
          (od (find-a64-objdump))
          (src (join-path work "a64_scalar_corpus.aln"))
-         (_w (write-file src (cat (corpus-tags-ccmp) (cat (corpus-alu-csel) (corpus-mem-epi)))))
+         (_w (write-file src (cat (corpus-tags-ccmp) (cat (corpus-alu-csel) (cat (corpus-mem-epi) (corpus-r693-regress))))))
          (rx1 (build-run alien src (join-path work "x64_o1") (list "-O1") nil))
          (base (cdr rx1))
          (f0 (ck (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
