@@ -1,5 +1,5 @@
 # [Alien pure view (python) | 77 fns, 0 structs | 40 effectful]
-# effects: sys-exec=35
+# effects: sys-exec=36
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -456,10 +456,14 @@ def xat_sec_toolchain_a11(cli_bin, td):
     script = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " + "printf '(def h () 42)\\n' | \"$cli\" --file /dev/stdin --run h 2>&1 | tail -n 1; " + "mkfifo ff && { /usr/bin/timeout 20 /bin/sh -c 'printf \"(def h () 44)\\n\" > ff' </dev/null >/dev/null 2>&1 & }; \"$cli\" --file ff --run h 2>&1 | tail -n 1; " + "printf 'abcdef' | \"$cli\" --file s.aln --file-arg /dev/stdin --run s 2>&1 | tail -n 1; " + "\"$cli\" --file . --run h 2>&1 | tail -n 1; " + "\"$cli\" --file /nonexistent-a11 --run h 2>&1 | tail -n 1; " + "\"$cli\" --file /dev/zero --run h 2>&1 | tail -n 1")
     r = sys_exec(["/bin/sh", "-c", script, "_", cli_bin, d], "")
     out = head(tail(r))
-    if al_equal(out, ("42\n44\n6\n" + "xa_cli: error: input file not found: .\n" + "xa_cli: error: input file not found: /nonexistent-a11\n" + "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n")):
-        return None
-    else:
+    eacces_sh = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " + "printf '(def main () 1)\\n' > u.aln && chmod 000 u.aln && " + "printf '(import um)\\n(def main () (um/f))\\n' > imp.aln && " + "printf '(module um (export f) (def f () 1))\\n' > um.aln && chmod 000 um.aln && " + "printf 'u.aln\\n' > ok.man && printf 's.aln\\n' > u.man && chmod 000 u.man && " + "trap 'chmod 600 u.aln um.aln u.man 2>/dev/null || true' EXIT; " + "for cmd in " + "  \"--json --file u.aln --bin o1\" " + "  \"--json --file imp.aln --bin o2\" " + "  \"--json --aln-manifest u.man --bin o3\" " + "  \"--json --aln-manifest ok.man --bin o4\" " + "  \"--json --jit-aln u.aln --sandbox\" " + "  \"--json --compile-daemon --daemon-input u.aln\"; do " + "  res=$($cli $cmd 2>&1); rc=$?; " + "  [ \"$rc\" -eq 1 ] || { echo \"BAD_RC:$cmd:$rc:$res\"; exit 1; }; " + "  printf '%s' \"$res\" | grep -q '\"ok\":false' || { echo \"NO_JSON:$cmd:$res\"; exit 1; }; " + "  printf '%s' \"$res\" | grep -q 'Backtrace:' && { echo \"BT:$cmd:$res\"; exit 1; }; " + "done; echo EACCES_OK")
+    re = sys_exec(["/bin/sh", "-c", eacces_sh, "_", cli_bin, d], "")
+    if (not al_equal(out, ("42\n44\n6\n" + "xa_cli: error: input file not found: .\n" + "xa_cli: error: input file not found: /nonexistent-a11\n" + "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n"))):
         return ("SecA11 non-regular inputs: " + xat_trunc(out, 400))
+    elif (not (al_num_eq(head(re), 0) and al_equal(head(tail(re)), "EACCES_OK\n"))):
+        return ("SecA11 unreadable EACCES --json guard: " + xat_trunc((head(tail(re)) + nth(2, re)), 400))
+    else:
+        return None
 
 # A12: --eval-fast reports parse errors as parse errors (daemon is private to td).
 # !caps: (!fs !exec)

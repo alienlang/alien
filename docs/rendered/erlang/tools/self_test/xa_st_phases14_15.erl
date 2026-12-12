@@ -1,5 +1,5 @@
 % [Alien pure view (erlang) | 77 fns, 0 structs | 40 effectful]
-% effects: sys-exec=35
+% effects: sys-exec=36
 -module(alien_mod).
 -export([xat_sec_sandbox_run/2, xat_run_phase13_core/2, xat_run_phase13/2, xat_sec_toolchain_planted/2, xat_sec_toolchain_a1/2, xat_sec_toolchain_a2/3, xat_sec_toolchain_a3/2, xat_sec_toolchain_a4/2, xat_sec_toolchain_a5/1, xat_sec_toolchain_a6/3, xat_sec_toolchain_a7/2, xat_sec_toolchain_a8/2, xat_sec_toolchain_a9/2, xat_sec_toolchain_a10/2, xat_sec_toolchain_a11/2, xat_sec_toolchain_a12/2, xat_sec_toolchain_a13/2, xat_sec_toolchain_a14/3, xat_pg_fixtures_script/0, xat_sec_pg_fixtures/3, xat_sec_toolchain_a15/4, xat_sec_toolchain_a16/5, xat_run_sec_toolchain/2, xat_parity_bins/7, xat_p14_check_parity/8, xat_p14a_src/0, xat_p14b_src/0, xat_p14c_axpy_src/0, xat_p14c_unroll_src/0, xat_p14c_pmap_src/0, xat_p14_axpy_exp/0, xat_p14_unroll_exp/0, xat_p14_pmap_round_exp_loop/3, xat_p14_pmap_exp/0, xat_p14b_exp/0, xat_p14d_export_fbip_src/0, xat_p14d_tco_leaf_f64_src/0, xat_p14d_pmap_try_src/0, xat_find_mini_alien/1, xat_p14d_mini_audit_run/4, xat_check_p14d_mini_alien/2, xat_p14d_r2_src/0, xat_p14d_r3_shad_typ_src/0, xat_p14d_r3_shad_fx_src/0, xat_p14d_r4_o2_src/0, xat_p14d_r5_s23_src/0, xat_check_p14d_r2/2, xat_p14e_src/0, xat_p14e_exp/0, xat_check_p14e/2, xat_run_phase14/2, xat_p15_tier1_src/0, xat_p15_tier2_src/0, xat_run_p15b_aot/2, xat_p15_repeat_chunk/3, xat_check_p15_seccomp_kernel/2, xat_run_p15d_cli/3, xat_p15u_err_p_src/0, xat_p15u_case_src/4, xat_p15u_names/0, xat_p15u_src/0, xat_p15u_checks/3, xat_p15u_names_loop/4, xat_p15u_mod_src/0, xat_run_p15e_uniq/2, xat_p15_iso_64m_src/0, xat_check_p15_peep_f3/1, xat_p15_f1_src/0, xat_check_p15_f1/2, xat_run_phase15/2, xat_check_cli_rejects_loop/4]).
 
@@ -481,9 +481,14 @@ xat_sec_toolchain_a11(CliBin, Td) ->
     Script = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " ++ "printf '(def h () 42)\\n' | \"$cli\" --file /dev/stdin --run h 2>&1 | tail -n 1; " ++ "mkfifo ff && { /usr/bin/timeout 20 /bin/sh -c 'printf \"(def h () 44)\\n\" > ff' </dev/null >/dev/null 2>&1 & }; \"$cli\" --file ff --run h 2>&1 | tail -n 1; " ++ "printf 'abcdef' | \"$cli\" --file s.aln --file-arg /dev/stdin --run s 2>&1 | tail -n 1; " ++ "\"$cli\" --file . --run h 2>&1 | tail -n 1; " ++ "\"$cli\" --file /nonexistent-a11 --run h 2>&1 | tail -n 1; " ++ "\"$cli\" --file /dev/zero --run h 2>&1 | tail -n 1"),
     R = sys_exec(["/bin/sh", "-c", Script, "_", CliBin, D], ""),
     Out = al_car(al_cdr(R)),
-    case (Out =:= ("42\n44\n6\n" ++ "xa_cli: error: input file not found: .\n" ++ "xa_cli: error: input file not found: /nonexistent-a11\n" ++ "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n")) of
-        true -> nil;
-        false -> ("SecA11 non-regular inputs: " ++ xat_trunc(Out, 400))
+    EaccesSh = ("cli=$(readlink -f \"$1\") && cd \"$2\" && " ++ "printf '(def main () 1)\\n' > u.aln && chmod 000 u.aln && " ++ "printf '(import um)\\n(def main () (um/f))\\n' > imp.aln && " ++ "printf '(module um (export f) (def f () 1))\\n' > um.aln && chmod 000 um.aln && " ++ "printf 'u.aln\\n' > ok.man && printf 's.aln\\n' > u.man && chmod 000 u.man && " ++ "trap 'chmod 600 u.aln um.aln u.man 2>/dev/null || true' EXIT; " ++ "for cmd in " ++ "  \"--json --file u.aln --bin o1\" " ++ "  \"--json --file imp.aln --bin o2\" " ++ "  \"--json --aln-manifest u.man --bin o3\" " ++ "  \"--json --aln-manifest ok.man --bin o4\" " ++ "  \"--json --jit-aln u.aln --sandbox\" " ++ "  \"--json --compile-daemon --daemon-input u.aln\"; do " ++ "  res=$($cli $cmd 2>&1); rc=$?; " ++ "  [ \"$rc\" -eq 1 ] || { echo \"BAD_RC:$cmd:$rc:$res\"; exit 1; }; " ++ "  printf '%s' \"$res\" | grep -q '\"ok\":false' || { echo \"NO_JSON:$cmd:$res\"; exit 1; }; " ++ "  printf '%s' \"$res\" | grep -q 'Backtrace:' && { echo \"BT:$cmd:$res\"; exit 1; }; " ++ "done; echo EACCES_OK"),
+    Re = sys_exec(["/bin/sh", "-c", EaccesSh, "_", CliBin, D], ""),
+    case (not (Out =:= ("42\n44\n6\n" ++ "xa_cli: error: input file not found: .\n" ++ "xa_cli: error: input file not found: /nonexistent-a11\n" ++ "xa_cli: error: input /dev/zero exceeds 16777216 byte limit\n"))) of
+        true -> ("SecA11 non-regular inputs: " ++ xat_trunc(Out, 400));
+        false -> case (not ((al_car(Re) =:= 0) andalso (al_car(al_cdr(Re)) =:= "EACCES_OK\n"))) of
+            true -> ("SecA11 unreadable EACCES --json guard: " ++ xat_trunc((al_car(al_cdr(Re)) ++ al_nth(2, Re)), 400));
+            false -> nil
+        end
     end.
 
 %% A12: --eval-fast reports parse errors as parse errors (daemon is private to td).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4459,24 +4459,22 @@ def xa_be_x64_lv_sink_setcc_cold(ir_list, cold_first, lbl_to_bid, live_in_m):
             if al_num_eq(al_len(km0), 0):
                 return ir_list
             else:
-                km = (
+                return xa_be_x64_ssc_rw(ir_list, (
                     km0
                     if ((lbl_to_bid is None) or (live_in_m is None))
                     else xa_be_x64_ssc_annotate(ir_list, km0, lbl_to_bid, live_in_m)
-                )
-                return xa_be_x64_ssc_rw(ir_list, km, None)
+                ), None)
 
 # Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
 # when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
 # local
 def xa_be_x64_lv_ztest_ok_p(x, r_bit):
-    op = head(x)
     return (
         (
             lambda rw:
                 (al_bool((rw >= 0)) and al_bool(al_num_eq((rw & r_bit), 0)))
         )(xa_be_x64_lv_emg_rw_mask(x, 1))
-        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 14) or al_equal(__xar_k, 27) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) else None))(op))
+        if al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 1) or al_equal(__xar_k, 2) or al_equal(__xar_k, 3) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 14) or al_equal(__xar_k, 27) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) else None))(head(x)))
         else None
     )
 
@@ -4496,8 +4494,12 @@ def xa_be_x64_lv_ztest_scan(r, r_bit, xs, ls, steps: int, mid_rev, lbl_to_bid, l
                 (al_equal(nth(1, x1), "e") and
                     al_truthy(xa_be_x64_lv_tgt_fl_dead_p(nth(2, x1), lbl_to_bid, live_in_m)))) and
             al_num_eq((l1 & 65536), 0)):
-            rep = (mid_rev if al_equal(nth(1, x1), "ne") else cons([7, nth(2, x1)], mid_rev))
-            return [rep, l1, tail(tail(xs)), tail(tail(ls))]
+            return [
+                (mid_rev if al_equal(nth(1, x1), "ne") else cons([7, nth(2, x1)], mid_rev)),
+                l1,
+                tail(tail(xs)),
+                tail(tail(ls))
+            ]
         elif (steps <= 0):
             return None
         elif al_truthy(xa_be_x64_lv_ztest_ok_p(x, r_bit)):
@@ -4579,7 +4581,6 @@ def xa_be_x64_lv_rw_extra(ins, op, rem, o0, o0_op, l0, out, out_lives, lbl_to_bi
 
 # Scan function `xs` once: returns nil if indirect `jmp-r` (60) exists, else `(cons t slot-ok-p)` where `slot-ok-p`
 # proves every frame access below `gc-lo` is an aligned 8-byte `(2/3/142)` slot access with zero `rbp` address escapes.
-# local
 def xa_be_x64_lr_fn_ok(xs, gc_lo, safe_min, slot_ok):
     if (xs is None):
         return cons(True, slot_ok)
@@ -4591,10 +4592,13 @@ def xa_be_x64_lr_fn_ok(xs, gc_lo, safe_min, slot_ok):
         elif (not al_truthy(slot_ok)):
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         elif ((al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 142)) and
-            al_num_eq((nth(2, ins) if al_num_eq(op, 2) else nth(1, ins)), 5)):
+            al_num_eq((nth(2, ins) if al_num_eq(op, 2) else nth(1, ins)), 5) and
+            (not (al_num_eq(op, 3) and al_num_eq(nth(3, ins), 5)))):
             off = (nth(3, ins) if al_num_eq(op, 2) else nth(2, ins))
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, (al_bool((off >= gc_lo)) or (al_bool((off >= safe_min)) and al_bool(al_num_eq((off & 7), 0)))))
         elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 54) or al_equal(__xar_k, 55) or al_equal(__xar_k, 243) or al_equal(__xar_k, 244) else None))(op)) or
+            (al_num_eq(op, 1) and (not al_num_eq(nth(1, ins), 4)) and al_num_eq(nth(2, ins), 5)) or
+            (al_num_eq(op, 3) and al_num_eq(nth(3, ins), 5)) or
             (al_num_eq(op, 14) and al_num_eq(nth(2, ins), 5) and (nth(3, ins) < gc_lo)) or
             (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 40) or al_equal(__xar_k, 42) or al_equal(__xar_k, 44) or al_equal(__xar_k, 120) or al_equal(__xar_k, 148) or al_equal(__xar_k, 187) or al_equal(__xar_k, 196) or al_equal(__xar_k, 197) or al_equal(__xar_k, 210) or al_equal(__xar_k, 246) or al_equal(__xar_k, 247) else None))(op)) and
                 (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5))) or
@@ -4607,6 +4611,31 @@ def xa_be_x64_lr_fn_ok(xs, gc_lo, safe_min, slot_ok):
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, None)
         else:
             return xa_be_x64_lr_fn_ok(tail(xs), gc_lo, safe_min, slot_ok)
+
+# True when raw frame slot `[rbp+off]` is never loaded (`op 2`) outside single-block loop `(0 lh)..(5/6 "l" lh)`.
+def xa_be_x64_st_slot_out_ok(xs, lh, off, st: int):
+    if (xs is None):
+        return al_bool(al_num_eq(st, 2))
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) and al_equal(nth(1, ins), lh)):
+            if al_num_eq(st, 0):
+                return xa_be_x64_st_slot_out_ok(tail(xs), lh, off, 1)
+            else:
+                return None
+        elif (al_num_eq(st, 1) and
+            (al_num_eq(op, 5) or al_num_eq(op, 6)) and
+            al_equal(nth(1, ins), "l") and
+            al_equal(nth(2, ins), lh)):
+            return xa_be_x64_st_slot_out_ok(tail(xs), lh, off, 2)
+        elif ((not al_num_eq(st, 1)) and
+            al_num_eq(op, 2) and
+            al_num_eq(nth(2, ins), 5) and
+            al_num_eq(nth(3, ins), off)):
+            return None
+        else:
+            return xa_be_x64_st_slot_out_ok(tail(xs), lh, off, st)
 
 # True when GPR `r` is neither `rsp` (4) nor `rbp` (5).
 # local

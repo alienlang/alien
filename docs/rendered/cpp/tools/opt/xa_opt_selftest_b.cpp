@@ -1,5 +1,5 @@
 // [Alien pure view (cpp) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=17, spawn=2
+// effects: sys-exec=20, spawn=2
 
 #include <any>
 #include <cstddef>
@@ -8205,16 +8205,29 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     [&]() -> AlVal {
       const auto sym_tgt = al_cat(tmp_dir, "/opt_sym_tgt.txt");
       const auto sym_out = al_cat(tmp_dir, "/opt_sym.out");
+      const auto el_a = al_cat(tmp_dir, "/opt_eloop_a.aln");
+      const auto el_b = al_cat(tmp_dir, "/opt_eloop_b.aln");
+      const auto ff = al_cat(tmp_dir, "/opt_fifo.aln");
       [[maybe_unused]] const auto _w = al_write_file(sym_tgt, "KEEP");
       [[maybe_unused]] const auto _l = al_sys_exec(al_list("/bin/ln", "-s", sym_tgt, sym_out), "");
+      [[maybe_unused]] const auto _la = al_sys_exec(al_list("/bin/ln", "-s", el_b, el_a), "");
+      [[maybe_unused]] const auto _lb = al_sys_exec(al_list("/bin/ln", "-s", el_a, el_b), "");
+      const auto mkf = al_sys_exec(al_list("/usr/bin/mkfifo", ff), "");
       const auto e_sym = xao_validate_out_path("--out", sym_out);
       const auto e_dir = xao_validate_out_path("--out", tmp_dir);
       const auto e_ok = xao_validate_out_path("--out", al_cat(tmp_dir, "/opt_ok.aln"));
+      const auto p_dd_bad = xao_parse_args_loop(al_list("--file", sym_tgt, "--", "--bogus"), xao_default_opts());
+      const auto p_dd_ok = xao_parse_args_loop(al_list("--file", sym_tgt, "--"), xao_default_opts());
       const auto out_ok = ((!al_is_null(e_sym)) &&
         (!al_is_null(e_dir)) &&
         al_is_null(e_ok) &&
+        (!al_truthy(xao_mod_file_p(el_a))) &&
+        (!al_truthy(xao_mod_file_p("/dev/null"))) &&
+        ((!(al_head(mkf) == int64_t{0})) || (!al_truthy(xao_mod_file_p(ff)))) &&
+        al_is_null(al_head(p_dd_bad)) &&
+        (!al_is_null(al_head(p_dd_ok))) &&
         al_equal(al_read_file(sym_tgt), "KEEP"));
-      (void)(al_print(al_cat("  [", (al_truthy(out_ok) ? "PASS" : "FAIL"), "] cli-out-symlink-and-dir-guard")));
+      (void)(al_print(al_cat("  [", (al_truthy(out_ok) ? "PASS" : "FAIL"), "] cli-out-symlink-eloop-fifo-and-dashdash-guard")));
       return out_ok;
     }(),
     xao_st_finish_lean_chain(chain, certs)

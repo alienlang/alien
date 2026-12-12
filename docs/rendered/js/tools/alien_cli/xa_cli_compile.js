@@ -1308,7 +1308,14 @@ function xacDebugParts(opts, compiler) {
   const entry = xacCallerPath(cwd, al_or(xacOrigLabel(opts, "file"), () => (al_truthy(man) ? man : "")));
   const prog = (
     al_truthy(man)
-      ? xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0n, xacDirname(man), null), null)
+      ? (() => {
+        const mr = xacTryReadFile(man);
+        if (al_truthy(head(mr))) {
+          return xacAbsPaths(cwd, xacManifestDupPaths(tail(mr), 0n, xacDirname(man), null), null);
+        } else {
+          return null;
+        }
+      })()
       : cons(entry, xacDebugImportPaths(opts, cwd, entry))
   );
   const rt = xacDebugRtSources(cwd, compiler, al_bool((!((opts.get("acr") ?? null) === null))));

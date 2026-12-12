@@ -1247,7 +1247,14 @@ pub fn xac_debug_parts(opts: XacOpts, compiler: String) -> Vec<Val> {
     let man = opts.get("manifest");
     let entry = xac_caller_path(cwd, al_or(xac_orig_label(opts, "file"), || (if al_truthy(&(man)) { man } else { "" })));
     let prog = if al_truthy(&(man)) {
-        xac_abs_paths(cwd, xac_manifest_dup_paths(read_file(man), 0, xac_dirname(man), None), None)
+        {
+            let mr = xac_try_read_file(man);
+            if al_truthy(&(head(mr))) {
+                xac_abs_paths(cwd, xac_manifest_dup_paths(tail(mr), 0, xac_dirname(man), None), None)
+            } else {
+                None
+            }
+        }
     } else {
         cons(entry, xac_debug_import_paths(opts, cwd, entry))
     };

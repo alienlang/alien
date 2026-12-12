@@ -549,13 +549,13 @@ def xar_fmt_compact_flat_loop(stk, out):
         elif al_eq(item, True):
             return xar_fmt_compact_flat_loop(rem, cons("t", out))
         elif symbolp(item):
-            return xar_fmt_compact_flat_loop(rem, cons(str(item), out))
+            return xar_fmt_compact_flat_loop(rem, cons(format_sexp(item), out))
         elif numberp(item):
             return xar_fmt_compact_flat_loop(rem, cons(str(item), out))
         elif f64p(item):
             return xar_fmt_compact_flat_loop(rem, cons(str(item), out))
         elif stringp(item):
-            return xar_fmt_compact_flat_loop(rem, cons(xar_escape_str(item), out))
+            return xar_fmt_compact_flat_loop(rem, cons(format_sexp(item), out))
         elif vecp(item):
             relems = reverse(xar_vec_to_list(item))
             s1 = cons(cons(0, ")"), rem)

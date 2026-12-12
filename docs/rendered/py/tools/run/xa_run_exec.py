@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 73 fns, 0 structs | 58 effectful]
+# [Alien pure view (python) | 75 fns, 0 structs | 58 effectful]
 # effects: sys-exec=28
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1043,6 +1043,28 @@ def xar_take_caps(rest, opts):
                 ("invalid --caps value: " + head(rest) + " (valid: none, all, or a comma-separated list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try)")
             )
 
+# Accumulate ASCII decimal digits in [0, 4294967296] without 61-bit fixnum wraparound or BigInt allocation.
+# local
+def xar_gc_size_loop(s: str, i: int, n: int, acc: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            d = al_wrap((c - 48))
+            if ((acc > 429496729) or (al_num_eq(acc, 429496729) and (d > 6))):
+                return None
+            else:
+                return xar_gc_size_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+        else:
+            return None
+
+# Return true when `s` is a non-empty unsigned decimal integer in 0..4294967296 (matching alien-runner and alien).
+# local
+def xar_gc_size_ok_p(s: str) -> bool:
+    n = al_len(s)
+    return (xar_gc_size_loop(s, 0, n, 0) if (n > 0) else None)
+
 # Parse alien-run options up to '--' or the first positional <script.aln>, forwarding all subsequent args verbatim.
 def xar_parse_args_loop(args: XarStrlist, opts: XarOpts) -> XarResult:
     if (args is None):
@@ -1088,8 +1110,8 @@ def xar_parse_args_loop(args: XarStrlist, opts: XarOpts) -> XarResult:
         elif (al_equal(a, "--gc-size") or al_equal(a, "--gc-thresh")):
             if (rest is None):
                 return cons(None, ("missing value for " + a))
-            elif (not al_truthy(xar_uint_str_p(head(rest)))):
-                return cons(None, ("invalid integer for " + a + ": " + head(rest)))
+            elif (not al_truthy(xar_gc_size_ok_p(head(rest)))):
+                return cons(None, ("invalid integer for " + a + " (expected 0..4294967296): " + head(rest)))
             else:
                 return xar_parse_args_loop(tail(rest), map_put(opts, "gc-size", head(rest)))
         elif al_truthy(xar_starts_with_dash_p(a)):
@@ -1878,16 +1900,31 @@ def xar_st_run_core_checks(base: XarStrlist, raw_base: XarStrlist, work: str, li
         else [1, "", "", 0]
     )
     bad7 = xar_m_st_run(base, "--build-only", "--no-cache", args_script)
+    gc_ok = (
+        (
+            (
+                al_bool((head(xar_parse_args_loop(["--gc-size", "4294967297", args_script], xar_default_opts())) is None)) and
+                (
+                    al_bool((head(xar_parse_args_loop(["--gc-size", "2305843009213693953", args_script], xar_default_opts())) is None)) and
+                    al_bool((head(xar_parse_args_loop(["--gc-thresh", "999999999999999999999999", args_script], xar_default_opts())) is None))
+                )
+            )
+            if al_truthy(head(xar_parse_args_loop(["--gc-size", "0", args_script], xar_default_opts())))
+            else None
+        )
+        if al_truthy(head(xar_parse_args_loop(["--gc-size", "4294967296", args_script], xar_default_opts())))
+        else None
+    )
     ok7 = (
         (
-            al_bool(al_num_eq(al_vec_get_or(bad7, 0, 0), 2))
+            (gc_ok if al_num_eq(al_vec_get_or(bad7, 0, 0), 2) else None)
             if al_truthy(xar_m_ok_out(d7, "(\"direct\" \"--ok\")\n"))
             else None
         )
         if al_truthy(xar_m_rc0(b7))
         else None
     )
-    st7 = xar_st_record(ok7, "--build-only direct exec + --no-cache conflict (rc=2)", (
+    st7 = xar_st_record(ok7, "--build-only direct exec, --no-cache conflict & --gc-size 0..4294967296 bound", (
         "verified"
         if al_truthy(ok7)
         else ("rc=" + xar_m_rc_str(b7) + "/" + xar_m_rc_str(d7) + "/" + xar_m_rc_str(bad7))

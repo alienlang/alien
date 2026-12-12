@@ -2834,8 +2834,9 @@ private fun xacResolveDfsPrepped(stack: List<Any?>, visiting: XacStrset, active:
                     return xacLetErrWith(
                         e(Pair(null, e)),
                         (mpath(xacFindModFilePrepped(mname, entryR, libR, entryDir, libDir)))(),
-                        run {
-                            val mtxt = readFile(mpath)
+                        xacLetOkWith(
+                            e(Pair(null, "Module error: " + e)),
+                            mtxt(xacTryReadFile(mpath))(),
                             xacLetOk(
                                 (info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
                                 run {
@@ -2870,7 +2871,7 @@ private fun xacResolveDfsPrepped(stack: List<Any?>, visiting: XacStrset, active:
                                     }
                                 }
                             )
-                        }
+                        )
                     )
                 }
             }
@@ -2942,57 +2943,62 @@ private fun xacResolveEntryDepsInfoMc(opts: XacOpts, entryPath: String, libOk: B
         if (mcRes.first == "err") {
             return mcRes
         } else {
-            val src = readFile(entryPath)
-            val mcCtx = if (mcRes.first == "ok") mcRes.second else null
-            if (!xacSrcMayHaveImportCodeP(src)) {
-                return Pair("direct", Pair(entryPath, src))
-            } else {
-                return xacLetOkWith(
-                    e(Pair("err", e)),
-                    (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
-                    run {
-                        val inlines = info[0]
-                        val imps = info[1]
-                        val extImps = xacFilterExtImportsLoop(imps, inlines, null)
-                        if (extImps == null) {
-                            Pair("direct", Pair(entryPath, src))
-                        } else {
-                            val entryDir = xacDirname(entryPath)
-                            val libDir = opts["lib-dir"]
-                            val entryR = xacPrepModRoot(entryDir)
-                            val libR = xacPrepModRoot(libDir)
-                            val initSt = xacPushVisitFrames(reverse(extImps), 1L, null)
-                            xacLetOkWith(
-                                e(Pair("err", e)),
-                                (mods(
-                                    xacResolveDfsPrepped(
-                                        initSt,
-                                        emptyMap(),
-                                        null,
-                                        emptyMap(),
-                                        0L,
-                                        null,
-                                        entryDir,
-                                        libDir,
-                                        entryR,
-                                        libR,
-                                        mcCtx
+            return xacLetOkWith(
+                e(Pair("err", e)),
+                src(xacTryReadFile(entryPath))(),
+                run {
+                    val mcCtx = if (mcRes.first == "ok") mcRes.second else null
+                    if (!xacSrcMayHaveImportCodeP(src)) {
+                        Pair("direct", Pair(entryPath, src))
+                    } else {
+                        xacLetOkWith(
+                            e(Pair("err", e)),
+                            (info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+                            run {
+                                val inlines = info[0]
+                                val imps = info[1]
+                                val extImps = xacFilterExtImportsLoop(imps, inlines, null)
+                                if (extImps == null) {
+                                    Pair("direct", Pair(entryPath, src))
+                                } else {
+                                    val entryDir = xacDirname(entryPath)
+                                    val libDir = opts["lib-dir"]
+                                    val entryR = xacPrepModRoot(entryDir)
+                                    val libR = xacPrepModRoot(libDir)
+                                    val initSt = xacPushVisitFrames(reverse(extImps), 1L, null)
+                                    xacLetOkWith(
+                                        e(Pair("err", e)),
+                                        (mods(
+                                            xacResolveDfsPrepped(
+                                                initSt,
+                                                emptyMap(),
+                                                null,
+                                                emptyMap(),
+                                                0L,
+                                                null,
+                                                entryDir,
+                                                libDir,
+                                                entryR,
+                                                libR,
+                                                mcCtx
+                                            )
+                                        ))(),
+                                        run {
+                                            val pairs = xacDepSourcePairs(mods, null)
+                                            if (xacModuleOutputAliasP(opts["bin"], pairs) ||
+                                                (opts["expand-macros"] != null && xacModuleOutputAliasP(opts["lean-out"], pairs))) {
+                                                Pair("err", "output aliases an imported source")
+                                            } else {
+                                                Pair("mods", append(mods, listOf(listOf(Pair(entryPath, src), null, null, null, vecGetOr(info, 3L, null)))))
+                                            }
+                                        }
                                     )
-                                ))(),
-                                run {
-                                    val pairs = xacDepSourcePairs(mods, null)
-                                    if (xacModuleOutputAliasP(opts["bin"], pairs) ||
-                                        (opts["expand-macros"] != null && xacModuleOutputAliasP(opts["lean-out"], pairs))) {
-                                        Pair("err", "output aliases an imported source")
-                                    } else {
-                                        Pair("mods", append(mods, listOf(listOf(Pair(entryPath, src), null, null, null, vecGetOr(info, 3L, null)))))
-                                    }
                                 }
-                            )
-                        }
+                            }
+                        )
                     }
-                )
-            }
+                }
+            )
         }
     }
 }

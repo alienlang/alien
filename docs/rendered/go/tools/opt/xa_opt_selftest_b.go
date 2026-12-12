@@ -1,5 +1,5 @@
 // [Alien pure view (go) | 57 fns, 0 structs | 53 effectful]
-// effects: sys-exec=17, spawn=2
+// effects: sys-exec=20, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -7238,13 +7238,29 @@ func xaoRunSelfTestIn(tmpDir any) any {
 		func() any {
 			symTgt := alCat(tmpDir, "/opt_sym_tgt.txt")
 			symOut := alCat(tmpDir, "/opt_sym.out")
+			elA := alCat(tmpDir, "/opt_eloop_a.aln")
+			elB := alCat(tmpDir, "/opt_eloop_b.aln")
+			ff := alCat(tmpDir, "/opt_fifo.aln")
 			_w := writeFile(symTgt, "KEEP")
 			_l := sysExec([]any{"/bin/ln", "-s", symTgt, symOut}, "")
+			_la := sysExec([]any{"/bin/ln", "-s", elB, elA}, "")
+			_lb := sysExec([]any{"/bin/ln", "-s", elA, elB}, "")
+			mkf := sysExec([]any{"/usr/bin/mkfifo", ff}, "")
 			eSym := xaoValidateOutPath("--out", symOut)
 			eDir := xaoValidateOutPath("--out", tmpDir)
 			eOk := xaoValidateOutPath("--out", alCat(tmpDir, "/opt_ok.aln"))
-			outOk := ((!(eSym == nil)) && (!(eDir == nil)) && (eOk == nil) && alEqual(readFile(symTgt), "KEEP"))
-			print(alCat("  [", func() any { if alTruthy(outOk) { return "PASS" }; return "FAIL" }(), "] cli-out-symlink-and-dir-guard"))
+			pDdBad := xaoParseArgsLoop([]any{"--file", symTgt, "--", "--bogus"}, xaoDefaultOpts())
+			pDdOk := xaoParseArgsLoop([]any{"--file", symTgt, "--"}, xaoDefaultOpts())
+			outOk := ((!(eSym == nil)) &&
+				(!(eDir == nil)) &&
+				(eOk == nil) &&
+				(!alTruthy(xaoModFileP(elA))) &&
+				(!alTruthy(xaoModFileP("/dev/null"))) &&
+				((!(alHead(mkf) == 0)) || (!alTruthy(xaoModFileP(ff)))) &&
+				(alHead(pDdBad) == nil) &&
+				(!(alHead(pDdOk) == nil)) &&
+				alEqual(readFile(symTgt), "KEEP"))
+			print(alCat("  [", func() any { if alTruthy(outOk) { return "PASS" }; return "FAIL" }(), "] cli-out-symlink-eloop-fifo-and-dashdash-guard"))
 			return outOk
 		}(),
 		xaoStFinishLeanChain(chain, certs),

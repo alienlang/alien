@@ -1666,27 +1666,17 @@
 
 ;; Emit a first-class 64-bit scalar GPR binop (`xor`/`add`/`sub`/`or`/`and`/`mul`) on `(d, s)`.
 (def xa-be-x64-avx-sc-bin (op d s)
-  (case op
-    (xor (list 27 d s))
-    (add (list 23 d s))
-    (sub (list 24 d s))
-    (or (list 25 d s))
-    (and (list 26 d s))
-    (else (list 37 d s))))
+  (case op (xor (list 27 d s)) (add (list 23 d s)) (sub (list 24 d s)) (or (list 25 d s)) (and (list 26 d s)) (else (list 37 d s))))
 
 ;; Broadcast 64-bit GPR `r` into all four 64-bit lanes of `ymm_y` (`vmovq xmm_y, r; vpbroadcastq ymm_y, xmm_y`).
-(def xa-be-x64-avx-v256-bcast (y r acc)
-  (cons (list 256 y y) (cons (list 259 y r) acc)))
+(def xa-be-x64-avx-v256-bcast (y r acc) (cons (list 256 y y) (cons (list 259 y r) acc)))
 
 ;; Broadcast 64-bit immediate `k` into all four 64-bit lanes of `ymm_y` via scratch GPR `tmp`.
-(def xa-be-x64-avx-v256-bcast-imm (y k tmp acc)
-  (xa-be-x64-avx-v256-bcast y tmp (cons (list 4 tmp k) acc)))
+(def xa-be-x64-avx-v256-bcast-imm (y k tmp acc) (xa-be-x64-avx-v256-bcast y tmp (cons (list 4 tmp k) acc)))
 
 ;; Insert integer `x` into ascending list `xs` (length <= 12).
 (def- xa-be-x64-avx-ins-int ((x i64) xs rev-pfx)
-  (if (or (null xs) (fx<= x (car xs)))
-    (xa-rev-prepend rev-pfx (cons x xs))
-    (xa-be-x64-avx-ins-int x (cdr xs) (cons (car xs) rev-pfx))))
+  (if (or (null xs) (fx<= x (car xs))) (xa-rev-prepend rev-pfx (cons x xs)) (xa-be-x64-avx-ins-int x (cdr xs) (cons (car xs) rev-pfx))))
 
 ;; Sort a short integer list `xs` into ascending order.
 (def- xa-be-x64-avx-sort-ints (xs acc)
@@ -1694,49 +1684,36 @@
 
 ;; True when two affine tuples `a` and `b` represent the same multiset sum `(base, pos, neg, imm)`.
 (def- xa-be-x64-avx-aff-eq-p (a b)
-  (and (equal (nth 0 a) (nth 0 b))
-       (equal (nth 3 a) (nth 3 b))
+  (and (equal (nth 0 a) (nth 0 b)) (equal (nth 3 a) (nth 3 b))
        (equal (xa-be-x64-avx-sort-ints (nth 1 a) nil) (xa-be-x64-avx-sort-ints (nth 1 b) nil))
        (equal (xa-be-x64-avx-sort-ints (nth 2 a) nil) (xa-be-x64-avx-sort-ints (nth 2 b) nil))))
 
 ;; Halve a sorted register multiset `rs` when every element occurs in adjacent pairs, else `(cons nil nil)`.
 (def- xa-be-x64-avx-half-rs (rs acc)
-  (cond
-    ((null rs) (cons t (reverse acc)))
-    ((or (null (cdr rs)) (not (fx= (car rs) (cadr rs)))) (cons nil nil))
-    (t (xa-be-x64-avx-half-rs (cdr (cdr rs)) (cons (car rs) acc)))))
+  (cond ((null rs) (cons t (reverse acc)))
+        ((or (null (cdr rs)) (not (fx= (car rs) (cadr rs)))) (cons nil nil))
+        (t (xa-be-x64-avx-half-rs (cdr (cdr rs)) (cons (car rs) acc)))))
 
 ;; Compute `D / 2` for an invariant affine tuple `d = (nil pos neg imm)`, or nil if not structurally even.
 (def xa-be-x64-avx-aff-half (d)
-  (if (or (null d) (not (null (nth 0 d))) (not (fx= (fxand (nth 3 d) 1) 0)))
-    nil
+  (if (or (null d) (not (null (nth 0 d))) (not (fx= (fxand (nth 3 d) 1) 0))) nil
     (let* ((hp (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 1 d) nil) nil))
            (hn (if (car hp) (xa-be-x64-avx-half-rs (xa-be-x64-avx-sort-ints (nth 2 d) nil) nil) (cons nil nil))))
       (if (car hn)
-        (let* ((im (nth 3 d)) (him (if (fx< im 0) (fx- 0 (fxshr (fx- 0 im) 1)) (fxshr im 1))))
-          (list nil (cdr hp) (cdr hn) him))
+        (let* ((im (nth 3 d)) (him (if (fx< im 0) (fx- 0 (fxshr (fx- 0 im) 1)) (fxshr im 1)))) (list nil (cdr hp) (cdr hn) him))
         nil))))
 
 ;; Return `step2 = D / 2` when `(o0, o1, o2, o3, D)` satisfies `o2 = o0+step2`, `o3 = o1+step2`, `D = 2*step2`, else nil.
 (def xa-be-x64-avx-step2 (o0 o1 o2 o3 d)
   (let ((h (xa-be-x64-avx-aff-half d)))
-    (if (null h)
-      nil
-      (let ((c2 (xa-be-x64-avx-aff-comb o0 h 1))
-            (c3 (xa-be-x64-avx-aff-comb o1 h 1)))
-        (if (and (not (null c2)) (not (null c3))
-                 (xa-be-x64-avx-aff-eq-p c2 o2)
-                 (xa-be-x64-avx-aff-eq-p c3 o3))
-          h
-          nil)))))
+    (if (null h) nil
+      (let ((c2 (xa-be-x64-avx-aff-comb o0 h 1)) (c3 (xa-be-x64-avx-aff-comb o1 h 1)))
+        (if (and (not (null c2)) (not (null c3)) (xa-be-x64-avx-aff-eq-p c2 o2) (xa-be-x64-avx-aff-eq-p c3 o3)) h nil)))))
 
 ;; Scale 4-lane `ymm_y` (`y >= 2`) by small positive factor `k` (`1`, `2`, `3`, or `4`) using `vpaddq` and scratch `ymm0`.
 (def xa-be-x64-avx-scale-y (y (k i64) acc)
-  (case k
-    (2 (cons (list 172 y y y) acc))
-    (3 (cons (list 172 y y 0) (cons (list 172 0 y y) acc)))
-    (4 (cons (list 172 y y y) (cons (list 172 y y y) acc)))
-    (else acc)))
+  (case k (2 (cons (list 172 y y y) acc)) (3 (cons (list 172 y y 0) (cons (list 172 0 y y) acc)))
+        (4 (cons (list 172 y y y) (cons (list 172 y y y) acc))) (else acc)))
 
 ;; Prescan `xs`: fail closed on any XMM/YMM op, indirect jump (60), or data label (47); require a backward local jcc.
 (def- xa-be-x64-avx-fn-prescan (xs seen has-back)
@@ -2673,7 +2650,7 @@
                                   (not (fx= (fxand fwm inv-rm) 0)))
                             nil
                             (list kind cnt lim idx-r step base disp (xa-air-list-to-vec (reverse nodes-rev))
-                                  inv-consts k-out (get env k-out) fold lane-wm (nth 1 lrw) inv-rm)))))))))))))))
+                                  inv-consts k-out (get env k-out) fold lane-wm (nth 1 lrw) inv-rm dst lane0)))))))))))))))
 
 ;; Validate arity, register bounds, and imm8/lane bounds for 256-bit AVX2 integer & VEX.128 vmovq MIR opcodes 249..260.
 (def xa-be-x64-chk-avx2-int-ok (op ins)
@@ -2761,9 +2738,13 @@
          (xa-be-x64-st-slot-dead-p (cdr xs) off (fx- fuel 1)))
         (t nil)))))
 
-;; Verify all scratch slots in `ws` are proven dead in `after`.
-(def- xa-be-x64-st-slots-dead-p (ws after)
-  (cond ((null ws) t) ((xa-be-x64-st-slot-dead-p after (car ws) 12) (xa-be-x64-st-slots-dead-p (cdr ws) after)) (t nil)))
+;; Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
+(def- xa-be-x64-st-slots-dead-p (ws after ir-all lh (raw-hi i64))
+  (cond ((null ws) t)
+        ((or (xa-be-x64-st-slot-dead-p after (car ws) 12)
+             (and (fx< raw-hi 0) (fx< (car ws) raw-hi) (xa-be-x64-st-slot-out-ok ir-all lh (car ws) 0)))
+         (xa-be-x64-st-slots-dead-p (cdr ws) after ir-all lh raw-hi))
+        (t nil)))
 
 ;; Copy length-`n` vector `v` into a fresh `vec`.
 (def- xa-be-x64-avx-copy-vec (v i n acc)
@@ -2961,8 +2942,9 @@
              (list 'hyb (nth 0 pr) (nth 1 pr) (nth 2 pr) (nth 1 ex))))))
       (t nil))))
 
-;; Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-(def xa-be-x64-st-analyze (orig-rev after-jcc acc entry-live exit-live (ref-cnt i64))
+;; Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+;; optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+(def xa-be-x64-st-analyze-x (orig-rev after-jcc acc entry-live exit-live (ref-cnt i64) ir-all lh (raw-hi i64))
   (let ((lm (if (and (fx= ref-cnt 1) (fx= (fxand entry-live 65536) 0) (fx= (fxand exit-live 65536) 0))
               (xa-be-x64-st-match-latch orig-rev acc) nil)))
     (if (null lm) nil
@@ -2984,7 +2966,8 @@
                     (and (eq kind 'jl-m) (not (fx= (fxand um (fxshl 1 lim-r)) 0)))
                     (not (xa-be-x64-i32-fits (car (car lds))))
                     (and (fx= nl 8) (not (xa-be-x64-i32-fits (+ (car (car lds)) 32))))
-                    (not (xa-be-x64-st-slots-dead-p (vec-ref s 9) after-jcc)) (and (eq kind 'jl-m) (has (vec-ref s 8) (car lim)))) nil
+                    (not (xa-be-x64-st-slots-dead-p (vec-ref s 9) after-jcc ir-all lh raw-hi))
+                    (and (eq kind 'jl-m) (has (vec-ref s 8) (car lim)))) nil
               (let ((vs (xa-be-x64-st-order-accs 0 st-m (if (fx= nl 8) menv env) (xa-be-x64-st-masks nodes 0 nn nil) (vec -1 -1 -1 -1))))
                 (if (null vs) nil
                   (let* ((ef (if (fx= nl 8) menv env)) (bad-rm (fxor dm skip-m))
@@ -2996,3 +2979,7 @@
                          (mode (if (and (not (null u1)) (equal u0 u1)) (xa-be-x64-st-pick-mode u0) nil)))
                     (if (null mode) nil
                       (list kind cnt lim idx-r copy-r want-st tgd (if (fx= nl 8) 2 1) base (car (car lds)) vs mode (xa-be-x64-avx-inv-reg-mask (nth 1 u0) 0)))))))))))))
+
+;; 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+(def xa-be-x64-st-analyze (orig-rev after-jcc acc entry-live exit-live (ref-cnt i64))
+  (xa-be-x64-st-analyze-x orig-rev after-jcc acc entry-live exit-live ref-cnt nil nil 0))

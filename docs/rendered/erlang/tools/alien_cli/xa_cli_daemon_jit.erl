@@ -302,53 +302,60 @@ xac_do_daemon(Opts, SelfDir, T0) ->
                 (not al_truthy(xac_regular_file_p(DinPath)))) of
                 true -> xac_err_opts(Opts, "compile-daemon", ("daemon input file not found: " ++ DinPath), 1, T0);
                 false ->
-                    InStr = case (DinPath =:= nil orelse DinPath =:= []) of
-                        true -> "";
-                        false -> read_file(DinPath)
-                    end,
-                    R0 = ["--compile-daemon", compiler],
-                    R1 = xac_push_opt_flag(R0, "--gc-stats", maps:get("gc-stats", Opts, nil)),
-                    GcszS = maps:get("gc-size", Opts, nil),
-                    R2 = case al_truthy(xac_pos_uint_str(GcszS)) of
-                        true -> xac_push_opt_kv(R1, "--gc-size", GcszS);
-                        false -> R1
-                    end,
-                    R3 = xac_push_opt_flag(R2, "--no-typecheck", maps:get("no-typecheck", Opts, nil)),
-                    R4 = xac_push_opt_flag(R3, "--strict-types", maps:get("strict-types", Opts, nil)),
-                    Cmd = lists:reverse(R4),
-                    Ex = sys_exec(Cmd, InStr),
-                    Rc = al_nth(0, Ex),
-                    Out = al_nth(1, Ex),
-                    Err = al_nth(2, Ex),
-                    Nrc = xac_norm_rc(Rc),
-                    case al_truthy(maps:get("json", Opts, nil)) of
-                        true ->
-                            case (Rc =:= 0) of
-                                true ->
-                                    print(
-                                        bytes_concat(
-                                            [
-                                                "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
-                                                xac_json_str(Out),
-                                                ",\"stderr\":",
-                                                xac_json_str(Err),
-                                                ",\"rc\":0,\"ms\":",
-                                                xac_format_ms((sys_time_ns() - T0)),
-                                                "}"
-                                            ]
-                                        )
-                                    ),
-                                    0;
-                                false -> xac_emit_json_err("compile-daemon", xac_pick_err_msg(Out, Err, "compile-daemon failed"), Nrc, T0)
-                            end;
-                        false ->
-                            xac_forward_io(Out, Err),
-                            case ((DinPath =:= nil orelse DinPath =:= []) andalso (Rc =:= 0) andalso (al_len(Out) =:= 0)) of
-                                true -> xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
-                                false -> nil
+                    xac_let_ok_with(
+                        e(xac_err_opts(Opts, "compile-daemon", e, 1, T0)),
+                        (in_str(
+                            case (DinPath =:= nil orelse DinPath =:= []) of
+                                true -> al_cons(true, "");
+                                false -> xac_try_read_file(DinPath)
+                            end
+                        ))(),
+                        begin
+                            R0 = ["--compile-daemon", compiler],
+                            R1 = xac_push_opt_flag(R0, "--gc-stats", maps:get("gc-stats", Opts, nil)),
+                            GcszS = maps:get("gc-size", Opts, nil),
+                            R2 = case al_truthy(xac_pos_uint_str(GcszS)) of
+                                true -> xac_push_opt_kv(R1, "--gc-size", GcszS);
+                                false -> R1
                             end,
-                            Nrc
-                    end
+                            R3 = xac_push_opt_flag(R2, "--no-typecheck", maps:get("no-typecheck", Opts, nil)),
+                            R4 = xac_push_opt_flag(R3, "--strict-types", maps:get("strict-types", Opts, nil)),
+                            Cmd = lists:reverse(R4),
+                            Ex = sys_exec(Cmd, 'in-str'),
+                            Rc = al_nth(0, Ex),
+                            Out = al_nth(1, Ex),
+                            Err = al_nth(2, Ex),
+                            Nrc = xac_norm_rc(Rc),
+                            case al_truthy(maps:get("json", Opts, nil)) of
+                                true ->
+                                    case (Rc =:= 0) of
+                                        true ->
+                                            print(
+                                                bytes_concat(
+                                                    [
+                                                        "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":",
+                                                        xac_json_str(Out),
+                                                        ",\"stderr\":",
+                                                        xac_json_str(Err),
+                                                        ",\"rc\":0,\"ms\":",
+                                                        xac_format_ms((sys_time_ns() - T0)),
+                                                        "}"
+                                                    ]
+                                                )
+                                            ),
+                                            0;
+                                        false -> xac_emit_json_err("compile-daemon", xac_pick_err_msg(Out, Err, "compile-daemon failed"), Nrc, T0)
+                                    end;
+                                false ->
+                                    xac_forward_io(Out, Err),
+                                    case ((DinPath =:= nil orelse DinPath =:= []) andalso (Rc =:= 0) andalso (al_len(Out) =:= 0)) of
+                                        true -> xac_write_stderr("Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n");
+                                        false -> nil
+                                    end,
+                                    Nrc
+                            end
+                        end
+                    )
             end
         end
     ).
@@ -1672,38 +1679,38 @@ xac_do_jit_sandboxed(Opts, SelfDir, SafeJit, T0) ->
                                         );
                                         false -> xac_let_ok_with(
                                             e(xac_err_opts(Opts, "jit", e, 1, T0)),
-                                            (args_src(xac_validate_args(ArgsRaw)))(runner(xac_jit_resolve_runner(Opts, SelfDir))),
-                                            begin
-                                                Src = read_file(JitPath),
-                                                FargData = case (Farg =:= nil orelse Farg =:= []) of
-                                                    true -> nil;
-                                                    false -> read_file(Farg)
-                                                end,
-                                                LfargData = case (Lfarg =:= nil orelse Lfarg =:= []) of
-                                                    true -> nil;
-                                                    false -> read_file(Lfarg)
-                                                end,
-                                                case (al_len(Src) > 1048576) of
-                                                    true -> xac_err_opts(Opts, "jit", ("JIT input file exceeds 1048576 byte limit: " ++ JitPath), 1, T0);
-                                                    false -> case ((not (FargData =:= nil orelse FargData =:= [])) andalso (al_len(FargData) > 1048576)) of
-                                                        true -> xac_err_opts(Opts, "jit", ("--file-arg exceeds 1048576 byte limit: " ++ Farg), 1, T0);
-                                                        false -> case ((not (LfargData =:= nil orelse LfargData =:= [])) andalso (al_len(LfargData) > 1048576)) of
-                                                            true -> xac_err_opts(Opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " ++ Lfarg), 1, T0);
-                                                            false -> xac_sjit_run_driver(
-                                                                Opts,
-                                                                al_car(runner),
-                                                                al_cdr(runner),
-                                                                JitPath,
-                                                                [Src, 'args-src', FargData, LfargData],
-                                                                FnName,
-                                                                CapsStr,
-                                                                MaxBytes,
-                                                                MaxSteps,
-                                                                TimeoutMs,
-                                                                SafeJit,
-                                                                T0
-                                                            )
-                                                        end
+                                            (args_src(xac_validate_args(ArgsRaw)))(runner(xac_jit_resolve_runner(Opts, SelfDir)), src(xac_try_read_file(JitPath)), farg_data(
+                                                case (Farg =:= nil orelse Farg =:= []) of
+                                                    true -> [true];
+                                                    false -> xac_try_read_file(Farg)
+                                                end
+                                            ), lfarg_data(
+                                                case (Lfarg =:= nil orelse Lfarg =:= []) of
+                                                    true -> [true];
+                                                    false -> xac_try_read_file(Lfarg)
+                                                end
+                                            )),
+                                            case (al_len(src) > 1048576) of
+                                                true -> xac_err_opts(Opts, "jit", ("JIT input file exceeds 1048576 byte limit: " ++ JitPath), 1, T0);
+                                                false -> case ((not ('farg-data' =:= nil orelse 'farg-data' =:= [])) andalso (al_len('farg-data') > 1048576)) of
+                                                    true -> xac_err_opts(Opts, "jit", ("--file-arg exceeds 1048576 byte limit: " ++ Farg), 1, T0);
+                                                    false -> case ((not ('lfarg-data' =:= nil orelse 'lfarg-data' =:= [])) andalso
+                                                        (al_len('lfarg-data') > 1048576)) of
+                                                        true -> xac_err_opts(Opts, "jit", ("--aln-file-arg exceeds 1048576 byte limit: " ++ Lfarg), 1, T0);
+                                                        false -> xac_sjit_run_driver(
+                                                            Opts,
+                                                            al_car(runner),
+                                                            al_cdr(runner),
+                                                            JitPath,
+                                                            [src, 'args-src', 'farg-data', 'lfarg-data'],
+                                                            FnName,
+                                                            CapsStr,
+                                                            MaxBytes,
+                                                            MaxSteps,
+                                                            TimeoutMs,
+                                                            SafeJit,
+                                                            T0
+                                                        )
                                                     end
                                                 end
                                             end

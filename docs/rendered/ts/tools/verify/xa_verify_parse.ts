@@ -293,11 +293,23 @@ export function xanCeilDiv(a: unknown, d: unknown): unknown {
   }
 }
 
-/** Return true if a filesystem path exists and is not a directory according to sys-stat. */
-/** @caps !fs-ro */
+/** Return true if a filesystem path exists and is a regular file (S_IFREG), failing closed on stat errors (ELOOP/EACCES). */
+/** @caps (!fs-ro !try) */
 export function xanRegularFileP(path: string): boolean {
-  const st = sysStat(path);
-  return (al_bool((!(st === null))) && al_bool((!(al_truthy(nth(3n, st))))));
+  const r = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  if ((!(vecp(r) && al_eq(al_at(r, 0n), sym("ok"))))) {
+    return null;
+  } else {
+    const st = al_at(r, 1n);
+    return (
+      al_bool((!(st === null))) &&
+      (al_bool((!(al_truthy(nth(3n, st))))) && al_bool(((nth(2n, st) & 61440n) === 32768n)))
+    );
+  }
 }
 
 /** Format a nanosecond duration as milliseconds with one decimal place. */

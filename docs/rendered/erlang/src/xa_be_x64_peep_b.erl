@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 176 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2, xa_be_x64_avx_v256_bin/4, xa_be_x64_avx_sc_bin/3, xa_be_x64_avx_v256_bcast/3, xa_be_x64_avx_v256_bcast_imm/4, xa_be_x64_avx_aff_half/1, xa_be_x64_avx_step2/5, xa_be_x64_avx_scale_y/3, xa_be_x64_avx_fn_ok_p/4, xa_be_x64_avx_match_latch/2, xa_be_x64_avx_aff_comb/3, xa_be_x64_avx_analyze/2, xa_be_x64_lf_count_refs/3, xa_be_x64_lf_analyze/5, xa_be_x64_chk_avx2_int_ok/2, xa_be_x64_st_analyze/6]).
+-export([xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9, xa_be_x64_peep_cold_clobs/3, xa_be_x64_peep_kill_mask/3, xa_be_x64_trap_call_only_p/1, xa_be_x64_peep_keep_call_trap/2, xa_be_x64_avx_v256_bin/4, xa_be_x64_avx_sc_bin/3, xa_be_x64_avx_v256_bcast/3, xa_be_x64_avx_v256_bcast_imm/4, xa_be_x64_avx_aff_half/1, xa_be_x64_avx_step2/5, xa_be_x64_avx_scale_y/3, xa_be_x64_avx_fn_ok_p/4, xa_be_x64_avx_match_latch/2, xa_be_x64_avx_aff_comb/3, xa_be_x64_avx_analyze/2, xa_be_x64_lf_count_refs/3, xa_be_x64_lf_analyze/5, xa_be_x64_chk_avx2_int_ok/2, xa_be_x64_st_analyze_x/9, xa_be_x64_st_analyze/6]).
 
 %% `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 xa_be_x64_peep_arm_11_12(Ins, Op, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, ConstM, LastFlags, BackM, EdgeCm, Acc) ->
@@ -5914,7 +5914,9 @@ end) bxor -1)),
                                                                 Fold,
                                                                 LaneWm,
                                                                 al_nth(1, Lrw),
-                                                                InvRm
+                                                                InvRm,
+                                                                Dst,
+                                                                Lane0
                                                             ]
                                                     end
                                             end
@@ -6134,13 +6136,17 @@ xa_be_x64_st_slot_dead_p(Xs, Off, Fuel) ->
             end
     end.
 
-%% Verify all scratch slots in `ws` are proven dead in `after`.
+%% Verify all scratch slots in `ws` are overwritten in `after` or strictly dead raw spills outside loop `lh`.
 % local
-xa_be_x64_st_slots_dead_p(Ws, After) ->
+% -spec xa_be_x64_st_slots_dead_p(any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_st_slots_dead_p(Ws, After, IrAll, Lh, RawHi) ->
     case (Ws =:= nil orelse Ws =:= []) of
         true -> true;
-        false -> case al_truthy(xa_be_x64_st_slot_dead_p(After, al_car(Ws), 12)) of
-            true -> xa_be_x64_st_slots_dead_p(al_cdr(Ws), After);
+        false -> case (al_truthy(xa_be_x64_st_slot_dead_p(After, al_car(Ws), 12)) orelse
+            ((RawHi < 0) andalso
+                (al_car(Ws) < RawHi) andalso
+                al_truthy(xa_be_x64_st_slot_out_ok(IrAll, Lh, al_car(Ws), 0)))) of
+            true -> xa_be_x64_st_slots_dead_p(al_cdr(Ws), After, IrAll, Lh, RawHi);
             false -> nil
         end
     end.
@@ -6874,9 +6880,10 @@ xa_be_x64_st_pick_mode(U0) ->
         end
     end.
 
-%% Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H); returns plan or nil.
-% -spec xa_be_x64_st_analyze(any(), any(), any(), any(), any(), integer()) -> any().
-xa_be_x64_st_analyze(OrigRev, AfterJcc, Acc, EntryLive, ExitLive, RefCnt) ->
+%% Analyze a single-block counted loop for Mode 5 (4-lane parallel stripe 256-bit AVX2, Pure 5P or Hybrid 5H),
+%% optionally proving raw intra-loop scratch slots (`< raw-hi`) dead across `ir-all`; returns plan or nil.
+% -spec xa_be_x64_st_analyze_x(any(), any(), any(), any(), any(), integer(), any(), any(), integer()) -> any().
+xa_be_x64_st_analyze_x(OrigRev, AfterJcc, Acc, EntryLive, ExitLive, RefCnt, IrAll, Lh, RawHi) ->
     Lm = case ((RefCnt =:= 1) andalso ((EntryLive band 65536) =:= 0) andalso ((ExitLive band 65536) =:= 0)) of
         true -> xa_be_x64_st_match_latch(OrigRev, Acc);
         false -> nil
@@ -6939,7 +6946,7 @@ end)))),
                         ((Kind =:= 'jl-m') andalso (not ((Um band al_wrap((1 bsl (LimR band 63)))) =:= 0))) orelse
                         (not al_truthy(xa_be_x64_i32_fits(al_car(al_car(Lds))))) orelse
                         ((Nl =:= 8) andalso (not al_truthy(xa_be_x64_i32_fits((al_car(al_car(Lds)) + 32))))) orelse
-                        (not al_truthy(xa_be_x64_st_slots_dead_p(al_at(S, 9), AfterJcc))) orelse
+                        (not al_truthy(xa_be_x64_st_slots_dead_p(al_at(S, 9), AfterJcc, IrAll, Lh, RawHi))) orelse
                         ((Kind =:= 'jl-m') andalso maps:is_key(al_car(Lim), al_at(S, 8)))) of
                         true -> nil;
                         false ->
@@ -7027,6 +7034,11 @@ end)))),
                     end
             end
     end.
+
+%% 6-argument Mode 5 analyzer entrypoint (straight-line dead-slot check only).
+% -spec xa_be_x64_st_analyze(any(), any(), any(), any(), any(), integer()) -> any().
+xa_be_x64_st_analyze(OrigRev, AfterJcc, Acc, EntryLive, ExitLive, RefCnt) ->
+    xa_be_x64_st_analyze_x(OrigRev, AfterJcc, Acc, EntryLive, ExitLive, RefCnt, nil, nil, 0).
 
 %% Alien semantics helpers
 

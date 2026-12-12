@@ -1179,7 +1179,18 @@ fun xacDebugParts(opts: XacOpts, compiler: String): List<Any?> {
     val cwd = (xacCurrentDir() != null || "/" != null)
     val man = opts["manifest"]
     val entry = xacCallerPath(cwd, ((xacOrigLabel(opts, "file")) != null || man != null || "" != null))
-    val prog = if (man != null) xacAbsPaths(cwd, xacManifestDupPaths(readFile(man), 0L, xacDirname(man), null), null) else Pair(entry, xacDebugImportPaths(opts, cwd, entry))
+    val prog = run {
+        if (man != null) {
+            val mr = xacTryReadFile(man)
+            if (mr.first != null) {
+                xacAbsPaths(cwd, xacManifestDupPaths(mr.second, 0L, xacDirname(man), null), null)
+            } else {
+                null
+            }
+        } else {
+            Pair(entry, xacDebugImportPaths(opts, cwd, entry))
+        }
+    }
     val rt = xacDebugRtSources(cwd, compiler, opts["acr"] != null)
     return listOf(cwd, prog, rt.second, xacDebugMaps(opts["debug-prefix-map-rev"], null), rt.first)
 }
