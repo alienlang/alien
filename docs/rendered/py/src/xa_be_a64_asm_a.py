@@ -2181,6 +2181,8 @@ def xa_be_a64_peep_pair_at(xs, fp_only, x16_ok, x17_ok):
                 return cons(r2, [p])
             elif ((not al_truthy(fp_only)) and al_truthy(xa_be_a64_peep_pair_copy16(xs, x16_ok, x17_ok))):
                 return xa_be_a64_peep_pair_copy16(xs, x16_ok, x17_ok)
+            elif ((not al_truthy(fp_only)) and al_truthy(xa_be_a64_pair_gap1_store(xs, x17_ok))):
+                return xa_be_a64_pair_gap1_store(xs, x17_ok)
             elif (pairp(r2) and al_truthy(xa_be_a64_peep_mid_cand_p(m0, i1))):
                 return al_or(
                     xa_be_a64_peep_pair_over_one(i0, m0, r1),

@@ -1805,6 +1805,7 @@
       (xrt-cmd-job "a64-neon-autovec" "" (xrt-aln-script repo "tests/multi_target/a64_neon_autovec_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-scalar-codegen" "" (xrt-aln-script repo "tests/multi_target/a64_scalar_codegen_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/a64_wasm32_codegen_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "r1-u8-vec-word-copy-fill" "" (xrt-aln-script repo "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln" nil) env wd 180)
       (xrt-cmd-job "gc-los-nonmoving" "" (xrt-aln-script repo "tests/multi_target/gc_los_nonmoving_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-hamt-str-perf" "" (xrt-aln-script repo "tests/multi_target/rt_hamt_str_perf_test.aln" nil) env wd 180)

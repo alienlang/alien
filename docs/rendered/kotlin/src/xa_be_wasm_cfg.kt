@@ -4891,12 +4891,7 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
                         xaBeWasmPeepFeqEqz(op, rest, acc)
                     }
                     op == 4L -> {
-                        val m0 = xaBeWasmPeepIfBr(rest, acc)
-                        if (m0 == null) {
-                            null
-                        } else {
-                            listOf(m0.first, null, m0.second)
-                        }
+                        xaBeWasmPeepIfBr(rest, prevOp, acc)
                     }
                     op == 13L -> {
                         val m0 = xaBeWasmPeepBrif0Br(rest, cstk, prevOp, acc)
@@ -4932,8 +4927,9 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
                     val after = (xaObjWasmPpCopyImm(op, rest, null)).first
                     val sk = xaObjWasmPpSkipDbg(after, acc)
                     val r = sk.first
-                    if (pairp(r) && !pairp(r.first) && r.first == 26L) {
-                        return xaBeWasmPeepBytes(r.second, null, cstk, sk.second)
+                    val pd = if (pairp(r) && !pairp(r.first) && r.first == 26L) Pair(r.second, sk.second) else xaBeWasmPeepPushDrop(after, acc)
+                    if (pd != null) {
+                        return xaBeWasmPeepBytes(pd.first, null, cstk, pd.second)
                     } else {
                         val cp = xaObjWasmPpCopyImm(op, rest, Pair(op, acc))
                         return xaBeWasmPeepBytes(cp.first, null, cstk, cp.second)
@@ -4973,8 +4969,9 @@ private fun xaBeWasmPeepBytes(xs: Any?, prevOp: Any?, cstk: Any?, acc: Any?): An
 
 // Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 fun xaBeWasmPeepOpt(body: Any?, np: Any?): Any? {
-    val cnt = xaBeWasmPeepCount(body, emptyMap(), emptyMap(), emptyMap())
-    val b1 = xaBeWasmPeepDeadRw(body, np, nth(0L, cnt), nth(1L, cnt), nth(2L, cnt), null)
+    val b0 = xaBeWasmPeepCopyFwd(body, np)
+    val cnt = xaBeWasmPeepCount(b0, emptyMap(), emptyMap(), emptyMap())
+    val b1 = xaBeWasmPeepDeadRw(b0, np, nth(0L, cnt), nth(1L, cnt), nth(2L, cnt), null)
     val b2 = xaBeWasmPeepBytes(b1, null, null, null)
     return xaBeWasmPeepDeadBlocks(b2)
 }
@@ -5429,14 +5426,15 @@ private fun xaBeWasmClrComposeLmap(ks: Any?, cmap: Any?, lmap: Any?, np: Any?): 
     }
 }
 
-// Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
-private fun xaBeWasmFinishOne(r: Any?, tidx: Any?, amap: Any?, thunks: Any?, trapFn: Any?): Any? {
+// Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
+private fun xaBeWasmFinishOne(r: Any?, tidx: Any?, amap: Any?, thunks: Any?, trapFn: Any?, stubM: Any?): Any? {
     val np = xaObjWasmLen(nth(1L, r))
-    val res0 = xaBeWasmResolveBody(nth(4L, r), amap, thunks, null)
-    val res1 = xaBeWasmPeepOpt(res0, np)
+    val res0 = xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4L, r), amap, thunks, null), np)
+    val fnm = nth(0L, r)
+    val res1 = if (stringp(fnm) && (stringEqAt(fnm, 0L, "__wasm_")) != null) res0 else xaBeWasmPeepStubLoads(res0, stubM, !(stringp(fnm) && (stringEqAt(fnm, 0L, "rt_")) != null))
     val rw = xaObjWasmPpBodyRw(res1, np, nth(3L, r), nth(2L, r), trapFn)
     val cp = xaBeWasmColorLocalsMap(rw.first, np, nth(1L, r), nth(3L, r))
-    val crev = xaBeWasmPostColorPeep(cp.first)
+    val crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(cp.first), np, stubM)
     val cmap = cp.second
     val lr = xaObjWasmPpRelocal(crev, np, nth(3L, r))
     val nspec = if (pairp(r.second.second.second.second.second)) nth(5L, r) else null
@@ -5482,7 +5480,7 @@ private fun xaBeWasmFinishPrep(recs: Any?, idx: Any?, thunkBase: Any?, liveSeen:
 }
 
 // Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-private fun xaBeWasmFinishLoop(items: Any?, amap: Any?, thunks: Any?, trapFn: Any?, acc: Any?): Any? {
+private fun xaBeWasmFinishLoop(items: Any?, amap: Any?, thunks: Any?, trapFn: Any?, stubM: Any?, acc: Any?): Any? {
     if (items == null) {
         return reverse(acc)
     } else {
@@ -5492,7 +5490,8 @@ private fun xaBeWasmFinishLoop(items: Any?, amap: Any?, thunks: Any?, trapFn: An
             amap,
             thunks,
             trapFn,
-            Pair(Pair(nth(0L, it), xaBeWasmFinishOne(nth(2L, it), nth(1L, it), amap, thunks, trapFn)), acc)
+            stubM,
+            Pair(Pair(nth(0L, it), xaBeWasmFinishOne(nth(2L, it), nth(1L, it), amap, thunks, trapFn, stubM)), acc)
         )
     }
 }
@@ -5500,7 +5499,7 @@ private fun xaBeWasmFinishLoop(items: Any?, amap: Any?, thunks: Any?, trapFn: An
 // `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 fun xaBeWasmFinishChunk(task: Any?): Any? {
     val sh = task.second
-    return xaBeWasmFinishLoop(task.first, nth(0L, sh), nth(1L, sh), nth(2L, sh), null)
+    return xaBeWasmFinishLoop(task.first, nth(0L, sh), nth(1L, sh), nth(2L, sh), nth(3L, sh), null)
 }
 
 // Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
@@ -5525,7 +5524,9 @@ private fun xaBeWasmFinishAssemble(pos: Any?, total: Any?, livePairs: Any?, acc:
 
 // Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 fun xaBeWasmFinishFuncsLivePar(recs: Any?, idx: Any?, thunkBase: Any?, liveSeen: Any?, amap: Any?, mc: Any?): Any? {
-    val prep = xaBeWasmFinishPrep(recs, idx, thunkBase, liveSeen, mc, 0L, null, 0L, null)
+    val stubM = xaBeWasmStubPeepMap(mc)
+    val seen2 = xaBeWasmStubPeepLive(stubM, liveSeen)
+    val prep = xaBeWasmFinishPrep(recs, idx, thunkBase, seen2, mc, 0L, null, 0L, null)
     val mc2 = nth(0L, prep)
     val names = nth(1L, prep)
     val witems = nth(2L, prep)
@@ -5536,10 +5537,10 @@ fun xaBeWasmFinishFuncsLivePar(recs: Any?, idx: Any?, thunkBase: Any?, liveSeen:
     val nw = xaBeWasmChooseWorkers(liveCnt, mc2)
     val livePairs = run {
         if (liveCnt < 16L || nw <= 1L) {
-            xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, null), amap, thunks, trapFn, null)
+            xaBeWasmFinishLoop(xaBeWasmStripWeights(witems, null), amap, thunks, trapFn, stubM, null)
         } else {
             val buckets = xaAirOptParLptBuckets(witems, nw)
-            val tasks = xaAirOptParMkTasks(buckets, listOf(amap, thunks, trapFn), null)
+            val tasks = xaAirOptParMkTasks(buckets, listOf(amap, thunks, trapFn, stubM), null)
             val resVec = pmapVec(xaBeWasmFinishChunk, tasks)
             xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0L, resVec.size, null))
         }

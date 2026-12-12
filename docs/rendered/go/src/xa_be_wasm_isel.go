@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -129,6 +130,13 @@ func alPut(m any, k, v any) any {
 		return out
 	}
 	return m
+}
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
 }
 
 // Local index of an SSA value in the current function (error when unknown).
@@ -1273,7 +1281,7 @@ func xaBeWasmEmitCall(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		info := nth(3, cr)
 		a1 := func() any {
 			if (!(dsk == nil)) {
-				return xaObjWasmMem(55, 3, alWrap((8 * dsk)), xaBeWasmConv(nth(2, cr), 126, nth(0, cr)))
+				return xaBeWasmSetPre(xaAirVDstName(alHead(ds)), dsk, nth(2, cr), fx, nth(0, cr))
 			} else if alTruthy(nth(4, info)) {
 				p := xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, nil)
 				return xaBeWasmNativePad(
@@ -1340,7 +1348,7 @@ func xaBeWasmEmitCallClo(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		xaBeWasmSlotPre(dsk, fx, alHead(r1)),
 	)
 	a3 := xaBeWasmClearStage(xaListLen(cargs), fx, xaObjWasmCallIndirect(xaBeWasmCloType(), alHead(r2)))
-	a4 := func() any { if (!(dsk == nil)) { return xaObjWasmMem(55, 3, alWrap((8 * dsk)), a3) }; return xaBeWasmRecv(ds, 126, nil, fx, a3) }()
+	a4 := func() any { if (!(dsk == nil)) { return xaBeWasmSetPre(xaAirVDstName(alHead(ds)), dsk, 126, fx, a3) }; return xaBeWasmRecv(ds, 126, nil, fx, a3) }()
 	return alCons(xaBeWasmReloadAt(bi, ii, xs, fx, a4), alTail(r2))
 }
 
@@ -2875,5 +2883,1248 @@ func xaBeWasmHostEnter(fx any, mc any, acc any) any {
 		i32(0),
 		gset(xaBeWasmGAct()),
 	)
+}
+
+// Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.
+func xaBeWasmWslotId(sk any, fx any) any {
+	if (sk == nil) {
+		return nil
+	} else {
+		wm := alGet(fx, "wslot-m")
+		ilb := alGet(fx, "in-loop-blks")
+		bi := alGet(fx, "cur-bi")
+		if ((wm == nil) || ((!(ilb == nil)) && (!(bi == nil)) && (!(alGet(ilb, bi) == nil)))) {
+			return nil
+		} else {
+			return alGet(wm, sk)
+		}
+	}
+}
+
+// Single-level biased-memarg load stub `(base: i64) -> i64` at constant offset `off` for width `nb`.
+func xaBeWasmLdKBody(off any, nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			i64((off - 4096)),
+			op(124),
+			ltee(1),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(1),
+			op(167),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg load stub `(base: i64, off: i64) -> i64` for width `nb`.
+func xaBeWasmLdOBody(nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			lget(1),
+			op(124),
+			i64(4096),
+			op(125),
+			ltee(2),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(2),
+			op(167),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg store stub `(base: i64, val: i64) -> ()` at constant offset `off` for width `nb`.
+func xaBeWasmStKBody(off any, nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			i64((off - 4096)),
+			op(124),
+			ltee(2),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(2),
+			op(167),
+			lget(1),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg store stub `(base: i64, off: i64, val: i64) -> ()` for width `nb`.
+func xaBeWasmStOBody(nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			lget(1),
+			op(124),
+			i64(4096),
+			op(125),
+			ltee(3),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(3),
+			op(167),
+			lget(2),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg indexed load stub `(base: i64, idx: i64) -> i64` with shift `sh` and offset `off`.
+func xaBeWasmLdxKBody(sh any, off any, nb any, memop any, al any, mc any) any {
+	idxA := func() any { if (sh == 0) { return xaBeWasmAsm(nil, lget(0), lget(1), op(124)) }; return xaBeWasmAsm(nil, lget(0), lget(1), i64(sh), op(134), op(124)) }()
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			idxA,
+			i64((off - 4096)),
+			op(124),
+			ltee(2),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(2),
+			op(167),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg indexed store stub `(base: i64, idx: i64, val: i64) -> ()` with shift `sh` and offset `off`.
+func xaBeWasmStxKBody(sh any, off any, nb any, memop any, al any, mc any) any {
+	idxA := func() any { if (sh == 0) { return xaBeWasmAsm(nil, lget(0), lget(1), op(124)) }; return xaBeWasmAsm(nil, lget(0), lget(1), i64(sh), op(134), op(124)) }()
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			idxA,
+			i64((off - 4096)),
+			op(124),
+			ltee(3),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(3),
+			op(167),
+			lget(2),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg indexed load stub `(base: i64, idx: i64, off: i64) -> i64` with shift `sh`.
+func xaBeWasmLdxOBody(sh any, nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			lget(1),
+			i64(sh),
+			op(134),
+			op(124),
+			lget(2),
+			op(124),
+			i64(4096),
+			op(125),
+			ltee(3),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(3),
+			op(167),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Single-level biased-memarg indexed store stub `(base: i64, idx: i64, off: i64, val: i64) -> ()` with shift `sh`.
+func xaBeWasmStxOBody(sh any, nb any, memop any, al any, mc any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(
+			nil,
+			lget(0),
+			lget(1),
+			i64(sh),
+			op(134),
+			op(124),
+			lget(2),
+			op(124),
+			i64(4096),
+			op(125),
+			ltee(4),
+			gget(xaBeWasmGLim(nb)),
+			op(86),
+			trapIf("rt_wasm_oob_trap", mc),
+			lget(4),
+			op(167),
+			lget(3),
+			mem(memop, al, 4096),
+		),
+	}
+}
+
+// Resolve a specialized fixed-offset indexed load stub info for `(mty, scale, const-off)`, or nil.
+func xaBeWasmLdxSpecStub(mty any, sk any, ok any, mc any) any {
+	if (ok == nil) {
+		return nil
+	} else if ((sk == 4) && alEqual(mty, "i32") && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_ld32_x4_11", mc)
+	} else if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8) && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_ld64_x8_11", mc)
+	} else if ((sk == 1) && alEqual(mty, "i8") && (ok == 14)) {
+		return xaBeWasmFnInfo("__wasm_ld8_x1_14", mc)
+	} else if ((sk == 1) && alEqual(mty, "i8") && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_ld8_x1_11", mc)
+	} else {
+		return nil
+	}
+}
+
+// Resolve a general indexed load stub info for `(mty, scale)`, or nil.
+func xaBeWasmLdxGenStub(mty any, sk any, mc any) any {
+	if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8)) {
+		return xaBeWasmFnInfo("__wasm_ld64_x8", mc)
+	} else if ((sk == 4) && alEqual(mty, "i32")) {
+		return xaBeWasmFnInfo("__wasm_ld32_x4", mc)
+	} else {
+		return nil
+	}
+}
+
+// Resolve a specialized fixed-offset indexed store stub info for `(mty, scale, const-off)`, or nil.
+func xaBeWasmStxSpecStub(mty any, sk any, ok any, mc any) any {
+	if (ok == nil) {
+		return nil
+	} else if ((sk == 4) && alEqual(mty, "i32") && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_st32_x4_11", mc)
+	} else if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8) && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_st64_x8_11", mc)
+	} else if ((sk == 1) && alEqual(mty, "i8") && (ok == 11)) {
+		return xaBeWasmFnInfo("__wasm_st8_x1_11", mc)
+	} else if ((sk == 1) && alEqual(mty, "i8") && (ok == 19)) {
+		return xaBeWasmFnInfo("__wasm_st8_x1_19", mc)
+	} else {
+		return nil
+	}
+}
+
+// Resolve a general indexed store stub info for `(mty, scale)`, or nil.
+func xaBeWasmStxGenStub(mty any, sk any, mc any) any {
+	if ((sk == 8) && (xaBeWasmMemVt(mty) == 126) && (xaBeWasmMemWidth(mty) == 8)) {
+		return xaBeWasmFnInfo("__wasm_st64_x8", mc)
+	} else if ((sk == 4) && alEqual(mty, "i32")) {
+		return xaBeWasmFnInfo("__wasm_st32_x4", mc)
+	} else {
+		return nil
+	}
+}
+
+// Record a named stub entry `(tag . aux)` into `m` when `nm` is registered in `mc`.
+// local
+func xaBeWasmSpPut(nm any, tag any, auxNm any, mc any, m any) any {
+	i0 := xaBeWasmFnInfo(nm, mc)
+	if (i0 == nil) {
+		return m
+	} else {
+		aux := func() any {
+			if (auxNm == nil) {
+				return nil
+			} else {
+				ia := xaBeWasmFnInfo(auxNm, mc)
+				if (ia == nil) {
+					return nil
+				} else {
+					return nth(0, ia)
+				}
+			}
+		}()
+		return alPut(m, nth(0, i0), alCons(tag, aux))
+	}
+}
+
+// Populate `__wasm_r0..15` rslot entries into stub-peephole map `m`.
+// local
+func xaBeWasmSpRslots(k any, mc any, m any) any {
+	if (k >= 16) {
+		return m
+	} else {
+		return xaBeWasmSpRslots(
+			alWrap((k + 1)),
+			mc,
+			xaBeWasmSpPut(alCat("__wasm_r", alStr(k)), alSym("rslot"), nil, mc, m),
+		)
+	}
+}
+
+// Pure leaf body for multi-value fixnum-tag + overflow check `(x: i64) -> (cmp_i32, x << 3)` (`cmp` = 82 ne or 81 eq).
+func xaBeWasmShl3ChkBody(cmp any) any {
+	return []any{
+		[]any{126},
+		xaBeWasmAsm(nil, lget(0), i64(3), op(134), ltee(1), i64(3), op(135), lget(0), op(cmp), lget(1)),
+	}
+}
+
+// Pure leaf body for outlined tag check `(x & 7) <cmp> k` (`cmp` = 81 eq or 82 ne).
+func xaBeWasmTagChkBody(k any, cmp any) any {
+	return []any{nil, xaBeWasmAsm(nil, lget(0), i64(7), op(131), i64(k), op(cmp))}
+}
+
+// Outlined tagged-vector writability wrapper `(v: i64) -> i64`: calls `rt_w1d_vec_writable(v - 5)`.
+func xaBeWasmVecWrBody(mc any) any {
+	wi := xaBeWasmFnInfo("rt_w1d_vec_writable", mc)
+	if (wi == nil) {
+		return []any{nil, xaObjWasmUnreachable(nil)}
+	} else {
+		return []any{nil, xaBeWasmAsm(nil, lget(0), i64(5), op(125), rcall(nth(0, wi), mc))}
+	}
+}
+
+// Mark every peephole-synthesizable target stub in `stub-m` live in `live-seen` so `finish-prep` builds its body
+// (any stub remaining uncalled after rewriting is still dropped by `xa-obj-wasm-pp-shake` / `xa-be-wasm-shake-compact`).
+// local
+func xaBeWasmSpLiveLoop(ks any, stubM any, seen any) any {
+	if (ks == nil) {
+		return seen
+	} else {
+		k := alHead(ks)
+		v := alGet(stubM, k)
+		seen1 := func() any {
+			if numberp(v) {
+				return alPut(seen, v, true)
+			} else if (pairp(v) && numberp(alTail(v))) {
+				return alPut(seen, alTail(v), true)
+			} else {
+				return seen
+			}
+		}()
+		return xaBeWasmSpLiveLoop(alTail(ks), stubM, seen1)
+	}
+}
+
+// Return `live-seen` augmented with peephole target stubs present in `stub-m`.
+func xaBeWasmStubPeepLive(stubM any, liveSeen any) any {
+	if ((stubM == nil) || (alLen(stubM) == 0)) {
+		return liveSeen
+	} else {
+		return xaBeWasmSpLiveLoop(mapKeys(stubM), stubM, liveSeen)
+	}
+}
+
+// Build module-level stub index map for pre-pp narrow-load, void-pro, compact tag-check, and post-coloring rslot passes.
+func xaBeWasmStubPeepMap(mc any) any {
+	m0 := func() any {
+		__th_1 := map[any]any{}
+		__th_2 := xaBeWasmSpPut("__wasm_ld8", alSym("ld8"), "__wasm_ld8u", mc, __th_1)
+		__th_3 := xaBeWasmSpPut("__wasm_ld8_o", alSym("ld8"), "__wasm_ld8u_o", mc, __th_2)
+		__th_4 := xaBeWasmSpPut("__wasm_ld8_x1_14", alSym("ld8"), "__wasm_ld8u_x1_14", mc, __th_3)
+		__th_5 := xaBeWasmSpPut("__wasm_ld8_x1_11", alSym("ld8"), "__wasm_ld8u_x1_11", mc, __th_4)
+		__th_6 := xaBeWasmSpPut("__wasm_ld32", alSym("ld32"), nil, mc, __th_5)
+		__th_7 := xaBeWasmSpPut("__wasm_ld32_o", alSym("ld32"), nil, mc, __th_6)
+		__th_8 := xaBeWasmSpPut("__wasm_ld32_x4", alSym("ld32"), nil, mc, __th_7)
+		__th_9 := xaBeWasmSpPut("__wasm_ld32_x4_11", alSym("ld32"), nil, mc, __th_8)
+		__th_10 := xaBeWasmSpPut("__wasm_pro", alSym("pro"), "__wasm_pro_v", mc, __th_9)
+		__th_11 := xaBeWasmSpPut("__wasm_pro_ng", alSym("pro"), "__wasm_pro_v_ng", mc, __th_10)
+		return xaBeWasmSpRslots(0, mc, __th_11)
+	}()
+	if (!(alTruthy(xaBeWasmO(mc, "compact")))) {
+		return m0
+	} else {
+		wi := xaBeWasmFnInfo("rt_w1d_vec_writable", mc)
+		vw := xaBeWasmFnInfo("__wasm_vec_wr", mc)
+		m1 := func() any { if ((!(wi == nil)) && (!(vw == nil))) { return alPut(m0, alSym("vec-wr"), alCons(nth(0, wi), nth(0, vw))) }; return m0 }()
+		t1n := xaBeWasmFnInfo("__wasm_tag1_ne", mc)
+		t1e := xaBeWasmFnInfo("__wasm_tag1_eq", mc)
+		t5n := xaBeWasmFnInfo("__wasm_tag5_ne", mc)
+		t5e := xaBeWasmFnInfo("__wasm_tag5_eq", mc)
+		t2n := xaBeWasmFnInfo("__wasm_tag2_ne", mc)
+		t2e := xaBeWasmFnInfo("__wasm_tag2_eq", mc)
+		sn := xaBeWasmFnInfo("__wasm_shl3_ovf", mc)
+		se := xaBeWasmFnInfo("__wasm_shl3_ok", mc)
+		m2 := func() any { if ((sn == nil) || (se == nil)) { return m1 }; return alPut(alPut(m1, alSym("sh3n"), nth(0, sn)), alSym("sh3e"), nth(0, se)) }()
+		if ((t1n == nil) || (t1e == nil) || (t5n == nil) || (t5e == nil) || (t2n == nil) || (t2e == nil)) {
+			return m2
+		} else {
+			return alPut(alPut(alPut(alPut(alPut(alPut(m2, alSym("t1n"), nth(0, t1n)), alSym("t1e"), nth(0, t1e)), alSym("t5n"), nth(0, t5n)), alSym("t5e"), nth(0, t5e)), alSym("t2n"), nth(0, t2n)), alSym("t2e"), nth(0, t2e))
+		}
+	}
+}
+
+// Fold `call __wasm_ld8*` + `i64.const 255; i64.and` -> `call __wasm_ld8u*`, drop redundant `extend{8,32}_s`, and unscale.
+// local
+func xaBeWasmPeepStubCall(fi any, ent any, rest any, acc any) any {
+	tag := alHead(ent)
+	sk1 := xaObjWasmPpSkipDbg(rest, nil)
+	r1 := alHead(sk1)
+	d1 := alTail(sk1)
+	hit := func() any {
+		if (alEq(tag, alSym("ld8")) &&
+			(!(alTail(ent) == nil)) &&
+			pairp(r1) &&
+			(!pairp(alHead(r1))) &&
+			(alHead(r1) == 66)) {
+			sl := xaBeWasmPeepSleb(alTail(r1), 0, 1)
+			sk2 := func() any { if alEqual(alHead(sl), 255) { return xaObjWasmPpSkipDbg(alTail(sl), d1) }; return nil }()
+			r2 := func() any { if (sk2 == nil) { return nil }; return alHead(sk2) }()
+			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 131)) {
+				return []any{alTail(ent), alTail(r2), alTail(sk2)}
+			} else {
+				return nil
+			}
+		} else if (alEq(tag, alSym("ld8")) && pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 194)) {
+			return []any{fi, alTail(r1), d1}
+		} else if (alEq(tag, alSym("ld32")) && pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 196)) {
+			return []any{fi, alTail(r1), d1}
+		} else {
+			return nil
+		}
+	}()
+	nfi := func() any { if (hit == nil) { return fi }; return nth(0, hit) }()
+	after := func() any { if (hit == nil) { return rest }; return nth(1, hit) }()
+	a1 := func() any { if (hit == nil) { return xaObjWasmCall(nfi, acc) }; return xaObjWasmPpRevcat(reverse(nth(2, hit)), xaObjWasmCall(nfi, acc)) }()
+	un := xaBeWasmPeepNarrowUnscale(after, a1)
+	if (!(un == nil)) {
+		return alCons(nth(0, un), nth(2, un))
+	} else {
+		return alCons(after, a1)
+	}
+}
+
+// Match compact `i64.const 7; i64.and; i64.const K; i64.{eq,ne}` (+ optional `i32.eqz`) -> `call __wasm_tagK_{eq,ne}`.
+// local
+func xaBeWasmPeepTagChk(rest any, stubM any, acc any) any {
+	if ((alGet(stubM, alSym("t1n")) == nil) ||
+		(!(pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 7)))) {
+		return nil
+	} else {
+		sk1 := xaObjWasmPpSkipDbg(alTail(rest), nil)
+		r1 := alHead(sk1)
+		if (!(pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 131))) {
+			return nil
+		} else {
+			sk2 := xaObjWasmPpSkipDbg(alTail(r1), alTail(sk1))
+			r2 := alHead(sk2)
+			if (!(pairp(r2) &&
+				(!pairp(alHead(r2))) &&
+				(alHead(r2) == 66) &&
+				pairp(alTail(r2)) &&
+				(!pairp(alHead(alTail(r2)))))) {
+				return nil
+			} else {
+				k := alHead(alTail(r2))
+				sk3 := xaObjWasmPpSkipDbg(alTail(alTail(r2)), alTail(sk2))
+				r3 := alHead(sk3)
+				if (!(((k == 1) || (k == 2) || (k == 5)) &&
+					pairp(r3) &&
+					(!pairp(alHead(r3))) &&
+					((alHead(r3) == 81) || (alHead(r3) == 82)))) {
+					return nil
+				} else {
+					op3 := alHead(r3)
+					sk4 := xaObjWasmPpSkipDbg(alTail(r3), alTail(sk3))
+					r4 := alHead(sk4)
+					inv := (pairp(r4) && (!pairp(alHead(r4))) && (alHead(r4) == 69))
+					eqp := func() any { if alTruthy(inv) { return (op3 == 82) }; return (op3 == 81) }()
+					key := func() any {
+						if (k == 1) {
+							if alTruthy(eqp) {
+								return alSym("t1e")
+							} else {
+								return alSym("t1n")
+							}
+						} else if (k == 5) {
+							if alTruthy(eqp) {
+								return alSym("t5e")
+							} else {
+								return alSym("t5n")
+							}
+						} else {
+							if alTruthy(eqp) {
+								return alSym("t2e")
+							} else {
+								return alSym("t2n")
+							}
+						}
+					}()
+					fi := alGet(stubM, key)
+					after := func() any { if alTruthy(inv) { return alTail(r4) }; return alTail(r3) }()
+					dbgs := func() any { if alTruthy(inv) { return alTail(sk4) }; return alTail(sk3) }()
+					return alCons(after, xaObjWasmCall(fi, xaObjWasmPpRevcat(reverse(dbgs), acc)))
+				}
+			}
+		}
+	}
+}
+
+// Match compact `i64.const 5; i64.sub; call rt_w1d_vec_writable` -> `call __wasm_vec_wr`.
+// local
+func xaBeWasmPeepVecWr(rest any, stubM any, acc any) any {
+	vw := alGet(stubM, alSym("vec-wr"))
+	if ((vw == nil) || (!(pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 5)))) {
+		return nil
+	} else {
+		sk1 := xaObjWasmPpSkipDbg(alTail(rest), nil)
+		r1 := alHead(sk1)
+		if (!(pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 125))) {
+			return nil
+		} else {
+			sk2 := xaObjWasmPpSkipDbg(alTail(r1), alTail(sk1))
+			r2 := alHead(sk2)
+			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 16)) {
+				ul := xaObjWasmPpUleb(alTail(r2), 0, 1)
+				if (alHead(ul) == alHead(vw)) {
+					return alCons(alTail(ul), xaObjWasmCall(alTail(vw), xaObjWasmPpRevcat(reverse(alTail(sk2)), acc)))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Match either `local.tee v` (`34 v`) or `local.set v; local.get v` (`33 v; 32 v`) at head of `xs`: `(list v rest dbgs)` or nil.
+// local
+func xaBeWasmMatchTee(xs any) any {
+	if ((xs == nil) || pairp(alHead(xs))) {
+		return nil
+	} else if (alHead(xs) == 34) {
+		u := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		return []any{alHead(u), alTail(u), nil}
+	} else if (alHead(xs) == 33) {
+		u1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		sk := xaObjWasmPpSkipDbg(alTail(u1), nil)
+		r1 := alHead(sk)
+		if (pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 32)) {
+			u2 := xaObjWasmPpUleb(alTail(r1), 0, 1)
+			if (alHead(u2) == alHead(u1)) {
+				return []any{alHead(u1), alTail(u2), alTail(sk)}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Match compact `tee A; i64.const 3; i64.shl; tee B; i64.const 3; i64.shr_s; lget A; i64.{eq,ne}` (+ optional `i32.eqz`)
+// -> `ltee A; call __wasm_shl3_{ok,ovf}; lset B` (`A` becomes dead and dropped by `pp-body-rw` when 1-use).
+// local
+func xaBeWasmPeepShl3Chk(a any, rest any, d0 any, stubM any, acc any) any {
+	if (alGet(stubM, alSym("sh3n")) == nil) {
+		return nil
+	} else {
+		sk1 := xaObjWasmPpSkipDbg(rest, d0)
+		r1 := alHead(sk1)
+		if (!(pairp(r1) &&
+			(!pairp(alHead(r1))) &&
+			(alHead(r1) == 66) &&
+			pairp(alTail(r1)) &&
+			(!pairp(alHead(alTail(r1)))) &&
+			(alHead(alTail(r1)) == 3))) {
+			return nil
+		} else {
+			sk2 := xaObjWasmPpSkipDbg(alTail(alTail(r1)), alTail(sk1))
+			r2 := alHead(sk2)
+			if (!(pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 134))) {
+				return nil
+			} else {
+				sk3 := xaObjWasmPpSkipDbg(alTail(r2), alTail(sk2))
+				tb := xaBeWasmMatchTee(alHead(sk3))
+				if ((tb == nil) || (nth(0, tb) == a)) {
+					return nil
+				} else {
+					b := nth(0, tb)
+					sk4 := xaObjWasmPpSkipDbg(nth(1, tb), xaAppendFast(nth(2, tb), alTail(sk3)))
+					r4 := alHead(sk4)
+					if (!(pairp(r4) &&
+						(!pairp(alHead(r4))) &&
+						(alHead(r4) == 66) &&
+						pairp(alTail(r4)) &&
+						(!pairp(alHead(alTail(r4)))) &&
+						(alHead(alTail(r4)) == 3))) {
+						return nil
+					} else {
+						sk5 := xaObjWasmPpSkipDbg(alTail(alTail(r4)), alTail(sk4))
+						r5 := alHead(sk5)
+						if (!(pairp(r5) && (!pairp(alHead(r5))) && (alHead(r5) == 135))) {
+							return nil
+						} else {
+							sk6 := xaObjWasmPpSkipDbg(alTail(r5), alTail(sk5))
+							r6 := alHead(sk6)
+							if (!(pairp(r6) && (!pairp(alHead(r6))) && (alHead(r6) == 32))) {
+								return nil
+							} else {
+								ua := xaObjWasmPpUleb(alTail(r6), 0, 1)
+								sk7 := func() any { if (alHead(ua) == a) { return xaObjWasmPpSkipDbg(alTail(ua), alTail(sk6)) }; return nil }()
+								r7 := func() any { if (sk7 == nil) { return nil }; return alHead(sk7) }()
+								if (pairp(r7) && (!pairp(alHead(r7))) && ((alHead(r7) == 81) || (alHead(r7) == 82))) {
+									op7 := alHead(r7)
+									sk8 := xaObjWasmPpSkipDbg(alTail(r7), alTail(sk7))
+									r8 := alHead(sk8)
+									inv := (pairp(r8) && (!pairp(alHead(r8))) && (alHead(r8) == 69))
+									eqp := func() any { if alTruthy(inv) { return (op7 == 82) }; return (op7 == 81) }()
+									fi := alGet(stubM, func() any { if alTruthy(eqp) { return alSym("sh3e") }; return alSym("sh3n") }())
+									dbgs := func() any { if alTruthy(inv) { return alTail(sk8) }; return alTail(sk7) }()
+									__th_1 := acc
+									__th_2 := xaObjWasmLocalTee(a, __th_1)
+									__th_3 := xaObjWasmPpRevcat(reverse(dbgs), __th_2)
+									__th_4 := xaObjWasmCall(fi, __th_3)
+									__th_5 := xaObjWasmLocalSet(b, __th_4)
+									return alCons(func() any { if alTruthy(inv) { return alTail(r8) }; return alTail(r7) }(), __th_5)
+								} else {
+									return nil
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Pre-pp pass rewriting compact signed-load, void-prologue, tag-check (outside loops/rt), shl3-ovf, and vec-writable stubs.
+// local
+func xaBeWasmPeepStubLoop(xs any, stubM any, outlP any, cstk any, ldepth any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if pairp(alHead(xs)) {
+		return xaBeWasmPeepStubLoop(alTail(xs), stubM, outlP, cstk, ldepth, alCons(alHead(xs), acc))
+	} else if (alHead(xs) == 16) {
+		ul := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		ent := alGet(stubM, alHead(ul))
+		if ((!(ent == nil)) && (alEq(alHead(ent), alSym("ld8")) || alEq(alHead(ent), alSym("ld32")))) {
+			m := xaBeWasmPeepStubCall(alHead(ul), ent, alTail(ul), acc)
+			return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+		} else if ((!(ent == nil)) && alEq(alHead(ent), alSym("pro")) && (!(alTail(ent) == nil))) {
+			sk := xaObjWasmPpSkipDbg(alTail(ul), nil)
+			r1 := alHead(sk)
+			if (pairp(r1) && (!pairp(alHead(r1))) && (alHead(r1) == 26)) {
+				return xaBeWasmPeepStubLoop(
+					alTail(r1),
+					stubM,
+					outlP,
+					cstk,
+					ldepth,
+					xaObjWasmPpRevcat(reverse(alTail(sk)), xaObjWasmCall(alTail(ent), acc)),
+				)
+			} else {
+				return xaBeWasmPeepStubLoop(alTail(ul), stubM, outlP, cstk, ldepth, xaObjWasmCall(alHead(ul), acc))
+			}
+		} else {
+			cp := xaObjWasmPpCopyImm(16, alTail(xs), alCons(16, acc))
+			return xaBeWasmPeepStubLoop(alHead(cp), stubM, outlP, cstk, ldepth, alTail(cp))
+		}
+	} else if ((alHead(xs) == 33) || (alHead(xs) == 34)) {
+		ta := func() any { if (alTruthy(outlP) && (ldepth == 0)) { return xaBeWasmMatchTee(xs) }; return nil }()
+		m := func() any { if (ta == nil) { return nil }; return xaBeWasmPeepShl3Chk(nth(0, ta), nth(1, ta), nth(2, ta), stubM, acc) }()
+		if (!(m == nil)) {
+			return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+		} else {
+			cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), alCons(alHead(xs), acc))
+			return xaBeWasmPeepStubLoop(alHead(cp), stubM, outlP, cstk, ldepth, alTail(cp))
+		}
+	} else if (alHead(xs) == 66) {
+		m := alOr(
+			func() any { if (alTruthy(outlP) && (ldepth == 0)) { return xaBeWasmPeepTagChk(alTail(xs), stubM, acc) }; return nil }(),
+			func() any {
+				return xaBeWasmPeepVecWr(alTail(xs), stubM, acc)
+			},
+		)
+		if (!(m == nil)) {
+			return xaBeWasmPeepStubLoop(alHead(m), stubM, outlP, cstk, ldepth, alTail(m))
+		} else {
+			cp := xaObjWasmPpCopyImm(66, alTail(xs), alCons(66, acc))
+			return xaBeWasmPeepStubLoop(alHead(cp), stubM, outlP, cstk, ldepth, alTail(cp))
+		}
+	} else {
+		op := alHead(xs)
+		cp := xaObjWasmPpCopyImm(op, alTail(xs), alCons(op, acc))
+		cstk2 := func() any {
+			if (op == 3) {
+				return alCons(true, cstk)
+			} else if ((op == 2) || (op == 4) || (op == 6)) {
+				return alCons(nil, cstk)
+			} else if ((op == 11) || (op == 24)) {
+				if pairp(cstk) {
+					return alTail(cstk)
+				} else {
+					return nil
+				}
+			} else {
+				return cstk
+			}
+		}()
+		ld2 := func() any {
+			if (op == 3) {
+				return alWrap((ldepth + 1))
+			} else if (((op == 11) || (op == 24)) && pairp(cstk) && alTruthy(alHead(cstk))) {
+				return alWrap((ldepth - 1))
+			} else {
+				return ldepth
+			}
+		}()
+		return xaBeWasmPeepStubLoop(alHead(cp), stubM, outlP, cstk2, ld2, alTail(cp))
+	}
+}
+
+// Run compact narrow-load / void-pro / tag-check / shl3 stub peephole on resolved forward body `xs`.
+func xaBeWasmPeepStubLoads(xs any, stubM any, outlP any) any {
+	if ((stubM == nil) || (alLen(stubM) == 0)) {
+		return xs
+	} else {
+		return xaBeWasmPeepStubLoop(xs, stubM, outlP, nil, 0, nil)
+	}
+}
+
+// Drop pure-push + non-trapping unary op + `drop` (preserving `(dbg src)` markers), or return nil.
+func xaBeWasmPeepPushDrop(after any, acc any) any {
+	sk1 := xaObjWasmPpSkipDbg(after, acc)
+	r1 := alHead(sk1)
+	if (!(pairp(r1) &&
+		(!pairp(alHead(r1))) &&
+		alTruthy(func() any {
+			u := alHead(r1)
+			return ((u == 69) ||
+				(u == 80) ||
+				(u == 167) ||
+				(u == 172) ||
+				(u == 173) ||
+				(u == 194) ||
+				(u == 195) ||
+				(u == 196))
+		}()))) {
+		return nil
+	} else {
+		sk2 := xaObjWasmPpSkipDbg(alTail(r1), alTail(sk1))
+		r2 := alHead(sk2)
+		if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 26)) {
+			return alCons(alTail(r2), alTail(sk2))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scan entry prefix (walking through leading unconditional `block <bt>` openers) for immutable-param copies.
+// local
+func xaBeWasmCfEntryImm(xs any, np any, sc any, tc any, seen any, imm any) any {
+	if (xs == nil) {
+		return imm
+	} else if pairp(alHead(xs)) {
+		if alEq(alHead(alHead(xs)), alSym("dbg")) {
+			return xaBeWasmCfEntryImm(alTail(xs), np, sc, tc, seen, imm)
+		} else {
+			return imm
+		}
+	} else if (alHead(xs) == 2) {
+		cp := xaObjWasmPpCopyImm(2, alTail(xs), nil)
+		return xaBeWasmCfEntryImm(alHead(cp), np, sc, tc, seen, imm)
+	} else if alTruthy(xaObjWasmPpCopyBarrierP(alHead(xs))) {
+		return imm
+	} else if (alHead(xs) == 32) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		v := alHead(r1)
+		sk := xaObjWasmPpSkipDbg(alTail(r1), nil)
+		r2 := alHead(sk)
+		if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 33)) {
+			d1 := xaObjWasmPpUleb(alTail(r2), 0, 1)
+			d := alHead(d1)
+			u0 := alGet(imm, v)
+			u := func() any { if (u0 == nil) { return v }; return u0 }()
+			if ((d >= np) &&
+				(!(d == u)) &&
+				alEqual(alGet(sc, d), 1) &&
+				(alGet(tc, d) == nil) &&
+				(alGet(seen, d) == nil) &&
+				(alGet(sc, u) == nil) &&
+				(alGet(tc, u) == nil)) {
+				return xaBeWasmCfEntryImm(alTail(d1), np, sc, tc, alPut(seen, v, true), alPut(imm, d, u))
+			} else {
+				return xaBeWasmCfEntryImm(alTail(d1), np, sc, tc, alPut(seen, v, true), imm)
+			}
+		} else {
+			return xaBeWasmCfEntryImm(alTail(r1), np, sc, tc, alPut(seen, v, true), imm)
+		}
+	} else {
+		cp := xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)
+		return xaBeWasmCfEntryImm(alHead(cp), np, sc, tc, seen, imm)
+	}
+}
+
+// Invalidate all straight-line copy entries whose key or source equals written local `w`.
+// local
+func xaBeWasmCfKill(ks any, w any, av any) any {
+	if (ks == nil) {
+		return av
+	} else if ((alHead(ks) == w) || (alGet(av, alHead(ks)) == w)) {
+		return xaBeWasmCfKill(alTail(ks), w, alDel(av, alHead(ks)))
+	} else {
+		return xaBeWasmCfKill(alTail(ks), w, av)
+	}
+}
+
+// Forward straight-line local copies (including across `call`) and entry-prefix immutable-parameter aliases.
+// local
+func xaBeWasmCfRw(xs any, imm any, av any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if pairp(alHead(xs)) {
+		return xaBeWasmCfRw(alTail(xs), imm, av, alCons(alHead(xs), acc))
+	} else if (alHead(xs) == 32) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		v := alHead(r1)
+		u0 := func() any {
+			h := alGet(imm, v)
+			if (h == nil) {
+				return v
+			} else {
+				return h
+			}
+		}()
+		u := func() any {
+			h := alGet(av, u0)
+			if (h == nil) {
+				return u0
+			} else {
+				return h
+			}
+		}()
+		sk := xaObjWasmPpSkipDbg(alTail(r1), nil)
+		r2 := alHead(sk)
+		if (pairp(r2) && (!pairp(alHead(r2))) && ((alHead(r2) == 33) || (alHead(r2) == 34))) {
+			op2 := alHead(r2)
+			d1 := xaObjWasmPpUleb(alTail(r2), 0, 1)
+			d := alHead(d1)
+			da := xaBeWasmPcpEmitDbg(reverse(alTail(sk)), acc)
+			if (d == u) {
+				return xaBeWasmCfRw(
+					alTail(d1),
+					imm,
+					av,
+					func() any { if (op2 == 33) { return da }; return xaObjWasmLocalGet(u, da) }(),
+				)
+			} else {
+				av1 := alPut(xaBeWasmCfKill(mapKeys(av), d, av), d, u)
+				a1 := xaObjWasmOpU(op2, d, xaBeWasmPcpEmitDbg(reverse(alTail(sk)), xaObjWasmLocalGet(u, acc)))
+				return xaBeWasmCfRw(alTail(d1), imm, av1, a1)
+			}
+		} else {
+			return xaBeWasmCfRw(alTail(r1), imm, av, xaObjWasmLocalGet(u, acc))
+		}
+	} else if ((alHead(xs) == 33) || (alHead(xs) == 34)) {
+		r1 := xaObjWasmPpUleb(alTail(xs), 0, 1)
+		av1 := xaBeWasmCfKill(mapKeys(av), alHead(r1), av)
+		return xaBeWasmCfRw(alTail(r1), imm, av1, xaObjWasmOpU(alHead(xs), alHead(r1), acc))
+	} else {
+		op := alHead(xs)
+		cp := xaObjWasmPpCopyImm(op, alTail(xs), alCons(op, acc))
+		av1 := func() any { if alTruthy(xaObjWasmPpCopyBarrierP(op)) { return map[any]any{} }; return av }()
+		return xaBeWasmCfRw(alHead(cp), imm, av1, alTail(cp))
+	}
+}
+
+// Entry-prefix immutable-param copy propagation and straight-line basic-block copy forwarding (pre-pp).
+func xaBeWasmPeepCopyFwd(xs any, np any) any {
+	cnt := xaBeWasmPeepCount(xs, map[any]any{}, map[any]any{}, map[any]any{})
+	imm := xaBeWasmCfEntryImm(xs, np, nth(1, cnt), nth(2, cnt), map[any]any{}, map[any]any{})
+	return xaBeWasmCfRw(xs, imm, map[any]any{}, nil)
+}
+
+// Swapped-operand equivalent for integer commutative/flippable binops and NaN-exact float comparisons, or -1.
+// local
+func xaBeWasmPcpSwapOp(op any) any {
+	i := xaObjWasmPpSwapBinop(op)
+	if (i >= 0) {
+		return i
+	} else if ((op == 91) || (op == 92) || (op == 97) || (op == 98)) {
+		return op
+	} else if ((op == 93) || (op == 95) || (op == 99) || (op == 101)) {
+		return alWrap((op + 1))
+	} else if ((op == 94) || (op == 96) || (op == 100) || (op == 102)) {
+		return alWrap((op - 1))
+	} else {
+		return -1
+	}
+}
+
+// Count `(loc 32 v)` reads across post-coloring forward stream `xs`.
+// local
+func xaBeWasmPcpGcnt(xs any, m any) any {
+	if (xs == nil) {
+		return m
+	} else if pairp(alHead(xs)) {
+		x := alHead(xs)
+		return xaBeWasmPcpGcnt(
+			alTail(xs),
+			func() any { if (alEq(alHead(x), alSym("loc")) && (nth(1, x) == 32)) { return xaObjWasmPpInc(m, nth(2, x)) }; return m }(),
+		)
+	} else {
+		return xaBeWasmPcpGcnt(alHead(xaObjWasmPpCopyImm(alHead(xs), alTail(xs), nil)), m)
+	}
+}
+
+// Match one non-writing, non-branching +1 stack push in post-coloring stream `xs` (not reading `x`): `(rest . rev)`.
+// local
+func xaBeWasmPcpPush(xs any, x any, stubM any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		it := alHead(xs)
+		if pairp(it) {
+			if (alEq(alHead(it), alSym("loc")) && (nth(1, it) == 32) && (!(nth(2, it) == x))) {
+				return alCons(alTail(xs), []any{it})
+			} else if (alEq(alHead(it), alSym("call")) &&
+				(nth(1, it) == 16) &&
+				(!(stubM == nil)) &&
+				alTruthy(func() any {
+					e := alGet(stubM, nth(2, it))
+					return (pairp(e) && alEq(alHead(e), alSym("rslot")))
+				}())) {
+				return alCons(alTail(xs), []any{it})
+			} else {
+				return nil
+			}
+		} else if (it == 65) {
+			cp := xaObjWasmPpCopyImm(65, alTail(xs), []any{65})
+			nx := xaBeWasmPcpNext(alHead(cp), nil)
+			if ((!(nx == nil)) &&
+				(!pairp(alHead(alHead(nx)))) &&
+				(alHead(alHead(nx)) >= 40) &&
+				(alHead(alHead(nx)) <= 53)) {
+				lop := alHead(alHead(nx))
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx)), alTail(cp))
+				cp2 := xaObjWasmPpCopyImm(lop, alTail(alHead(nx)), alCons(lop, a1))
+				return alCons(alHead(cp2), alTail(cp2))
+			} else {
+				return alCons(alHead(cp), alTail(cp))
+			}
+		} else if ((it == 66) || (it == 67) || (it == 68) || (it == 35)) {
+			cp := xaObjWasmPpCopyImm(it, alTail(xs), []any{it})
+			return alCons(alHead(cp), alTail(cp))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Match `(loc 33 x); <push>; (loc 32 x); <swap-op>` in post-coloring stream: drop `set` when 1-use, else `tee`.
+// local
+func xaBeWasmPcpSpg(rest any, x any, np any, gcnt any, stubM any, acc any) any {
+	nx1 := xaBeWasmPcpNext(rest, nil)
+	if (nx1 == nil) {
+		return nil
+	} else {
+		p := xaBeWasmPcpPush(alHead(nx1), x, stubM)
+		if (p == nil) {
+			return nil
+		} else {
+			nx2 := xaBeWasmPcpNext(alHead(p), nil)
+			if (!((!(nx2 == nil)) &&
+				pairp(alHead(alHead(nx2))) &&
+				alEq(alHead(alHead(alHead(nx2))), alSym("loc")) &&
+				(nth(1, alHead(alHead(nx2))) == 32) &&
+				(nth(2, alHead(alHead(nx2))) == x))) {
+				return nil
+			} else {
+				nx3 := xaBeWasmPcpNext(alTail(alHead(nx2)), nil)
+				if (!((!(nx3 == nil)) && (!pairp(alHead(alHead(nx3)))))) {
+					return nil
+				} else {
+					sw := xaBeWasmPcpSwapOp(alHead(alHead(nx3)))
+					if (sw < 0) {
+						return nil
+					} else {
+						a0 := func() any { if ((x >= np) && alEqual(alGet(gcnt, x), 1)) { return acc }; return alCons([]any{alSym("loc"), 34, x}, acc) }()
+						a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), a0)
+						a2 := xaBeWasmPcpEmitDbg(reverse(alTail(p)), a1)
+						a3 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), a2)
+						a4 := xaBeWasmPcpEmitDbg(reverse(alTail(nx3)), a3)
+						return alCons(alTail(alHead(nx3)), alCons(sw, a4))
+					}
+				}
+			}
+		}
+	}
+}
+
+// Match `(const K); (loc 33 A); (const K); (loc 33 B)` -> `(const K); (loc 34 A); (loc 33 B)`.
+// local
+func xaBeWasmPcpDupConst(op any, rest any, acc any) any {
+	cp1 := xaObjWasmPpCopyImm(op, rest, []any{op})
+	nx1 := xaBeWasmPcpNext(alHead(cp1), nil)
+	if (!((!(nx1 == nil)) &&
+		pairp(alHead(alHead(nx1))) &&
+		alEq(alHead(alHead(alHead(nx1))), alSym("loc")) &&
+		(nth(1, alHead(alHead(nx1))) == 33))) {
+		return nil
+	} else {
+		a := nth(2, alHead(alHead(nx1)))
+		nx2 := xaBeWasmPcpNext(alTail(alHead(nx1)), nil)
+		if (!((!(nx2 == nil)) && (!pairp(alHead(alHead(nx2)))) && (alHead(alHead(nx2)) == op))) {
+			return nil
+		} else {
+			cp2 := xaObjWasmPpCopyImm(op, alTail(alHead(nx2)), []any{op})
+			nx3 := func() any { if alEqual(alTail(cp1), alTail(cp2)) { return xaBeWasmPcpNext(alHead(cp2), nil) }; return nil }()
+			if ((!(nx3 == nil)) &&
+				pairp(alHead(alHead(nx3))) &&
+				alEq(alHead(alHead(alHead(nx3))), alSym("loc")) &&
+				(nth(1, alHead(alHead(nx3))) == 33)) {
+				b := nth(2, alHead(alHead(nx3)))
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(cp1)), acc)
+				a2 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), a1)
+				a3 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), alCons([]any{alSym("loc"), 34, a}, a2))
+				a4 := xaBeWasmPcpEmitDbg(reverse(alTail(nx3)), a3)
+				return alCons(alTail(alHead(nx3)), alCons([]any{alSym("loc"), 33, b}, a4))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Match `(loc 34 A); (loc 33 B); (loc 32 A|B)` -> `(loc 34 B); (loc 34 A)` or `(loc 34 A); (loc 34 B)`.
+// local
+func xaBeWasmPcpTeeSetGet(a any, rest any, acc any) any {
+	nx1 := xaBeWasmPcpNext(rest, nil)
+	if (!((!(nx1 == nil)) &&
+		pairp(alHead(alHead(nx1))) &&
+		alEq(alHead(alHead(alHead(nx1))), alSym("loc")) &&
+		(nth(1, alHead(alHead(nx1))) == 33))) {
+		return nil
+	} else {
+		b := nth(2, alHead(alHead(nx1)))
+		nx2 := xaBeWasmPcpNext(alTail(alHead(nx1)), nil)
+		if (!((!(nx2 == nil)) &&
+			pairp(alHead(alHead(nx2))) &&
+			alEq(alHead(alHead(alHead(nx2))), alSym("loc")) &&
+			(nth(1, alHead(alHead(nx2))) == 32))) {
+			return nil
+		} else {
+			c := nth(2, alHead(alHead(nx2)))
+			if ((c == a) && (!(a == b))) {
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), alCons([]any{alSym("loc"), 34, b}, acc))
+				a2 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), alCons([]any{alSym("loc"), 34, a}, a1))
+				return alCons(alTail(alHead(nx2)), a2)
+			} else if (c == b) {
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), alCons([]any{alSym("loc"), 34, a}, acc))
+				a2 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), alCons([]any{alSym("loc"), 34, b}, a1))
+				return alCons(alTail(alHead(nx2)), a2)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Match `(loc 32 S); (loc 33 A); (loc 32 S); (loc 33 B)` (`A != S`) -> `(loc 32 S); (loc 34 A); (loc 33 B)`.
+// local
+func xaBeWasmPcpDupGet(s any, rest any, acc any) any {
+	nx1 := xaBeWasmPcpNext(rest, nil)
+	if (!((!(nx1 == nil)) &&
+		pairp(alHead(alHead(nx1))) &&
+		alEq(alHead(alHead(alHead(nx1))), alSym("loc")) &&
+		(nth(1, alHead(alHead(nx1))) == 33) &&
+		(!(nth(2, alHead(alHead(nx1))) == s)))) {
+		return nil
+	} else {
+		a := nth(2, alHead(alHead(nx1)))
+		nx2 := xaBeWasmPcpNext(alTail(alHead(nx1)), nil)
+		if (!((!(nx2 == nil)) &&
+			pairp(alHead(alHead(nx2))) &&
+			alEq(alHead(alHead(alHead(nx2))), alSym("loc")) &&
+			(nth(1, alHead(alHead(nx2))) == 32) &&
+			(nth(2, alHead(alHead(nx2))) == s))) {
+			return nil
+		} else {
+			nx3 := xaBeWasmPcpNext(alTail(alHead(nx2)), nil)
+			if ((!(nx3 == nil)) &&
+				pairp(alHead(alHead(nx3))) &&
+				alEq(alHead(alHead(alHead(nx3))), alSym("loc")) &&
+				(nth(1, alHead(alHead(nx3))) == 33)) {
+				b := nth(2, alHead(alHead(nx3)))
+				a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), alCons([]any{alSym("loc"), 32, s}, acc))
+				a2 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), alCons([]any{alSym("loc"), 34, a}, a1))
+				a3 := xaBeWasmPcpEmitDbg(reverse(alTail(nx3)), a2)
+				return alCons(alTail(alHead(nx3)), alCons([]any{alSym("loc"), 33, b}, a3))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Match surviving `i64.const 0; i64.ne` (`66 0 82`) -> `i64.eqz; i32.eqz` (or `i64.eqz` when followed by `i32.eqz`).
+// local
+func xaBeWasmPcpI64ne0(rest any, acc any) any {
+	if (!(pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 0))) {
+		return nil
+	} else {
+		nx1 := xaBeWasmPcpNext(alTail(rest), nil)
+		if (!((!(nx1 == nil)) && (!pairp(alHead(alHead(nx1)))) && (alHead(alHead(nx1)) == 82))) {
+			return nil
+		} else {
+			a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), alCons(80, acc))
+			nx2 := xaBeWasmPcpNext(alTail(alHead(nx1)), nil)
+			if ((!(nx2 == nil)) && (!pairp(alHead(alHead(nx2)))) && (alHead(alHead(nx2)) == 69)) {
+				return alCons(alTail(alHead(nx2)), xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), a1))
+			} else {
+				return alCons(alTail(alHead(nx1)), alCons(69, a1))
+			}
+		}
+	}
+}
+
+// Match 0-arity pure producer `p-rev` followed by `(loc 33 X); <push Y>; (loc 32 X)` (`X >= np`, 1-use) -> `<push Y>; p-rev`.
+// local
+func xaBeWasmPcpSinkSet(pRev any, after any, np any, gcnt any, stubM any, acc any) any {
+	nx1 := xaBeWasmPcpNext(after, nil)
+	if (!((!(nx1 == nil)) &&
+		pairp(alHead(alHead(nx1))) &&
+		alEq(alHead(alHead(alHead(nx1))), alSym("loc")) &&
+		(nth(1, alHead(alHead(nx1))) == 33))) {
+		return nil
+	} else {
+		x := nth(2, alHead(alHead(nx1)))
+		if (!((x >= np) && alEqual(alGet(gcnt, x), 1))) {
+			return nil
+		} else {
+			nx2 := xaBeWasmPcpNext(alTail(alHead(nx1)), nil)
+			if (nx2 == nil) {
+				return nil
+			} else {
+				py := xaBeWasmPcpPush(alHead(nx2), x, stubM)
+				if (py == nil) {
+					return nil
+				} else {
+					nx3 := xaBeWasmPcpNext(alHead(py), nil)
+					if ((!(nx3 == nil)) &&
+						pairp(alHead(alHead(nx3))) &&
+						alEq(alHead(alHead(alHead(nx3))), alSym("loc")) &&
+						(nth(1, alHead(alHead(nx3))) == 32) &&
+						(nth(2, alHead(alHead(nx3))) == x)) {
+						a1 := xaBeWasmPcpEmitDbg(reverse(alTail(nx1)), acc)
+						a2 := xaBeWasmPcpEmitDbg(reverse(alTail(nx2)), a1)
+						a3 := xaBeWasmPcpEmitDbg(reverse(alTail(py)), a2)
+						a4 := xaBeWasmPcpEmitDbg(reverse(alTail(nx3)), a3)
+						return alCons(alTail(alHead(nx3)), xaBeWasmPcpEmitDbg(reverse(pRev), a4))
+					} else {
+						return nil
+					}
+				}
+			}
+		}
+	}
+}
+
+// Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
+// local
+func xaBeWasmPcpExtPass(xs any, np any, gcnt any, stubM any, acc any, chg any) any {
+	if (xs == nil) {
+		return alCons(acc, chg)
+	} else {
+		x := alHead(xs)
+		if pairp(x) {
+			if alEq(alHead(x), alSym("loc")) {
+				op := nth(1, x)
+				v := nth(2, x)
+				m := func() any {
+					if (op == 34) {
+						return xaBeWasmPcpTeeSetGet(v, alTail(xs), acc)
+					} else if (op == 33) {
+						return xaBeWasmPcpSpg(alTail(xs), v, np, gcnt, stubM, acc)
+					} else if (op == 32) {
+						return alOr(
+							xaBeWasmPcpDupGet(v, alTail(xs), acc),
+							func() any {
+								return xaBeWasmPcpSinkSet([]any{x}, alTail(xs), np, gcnt, stubM, acc)
+							},
+						)
+					} else {
+						return nil
+					}
+				}()
+				if (!(m == nil)) {
+					return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, alTail(m), true)
+				} else {
+					return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, alCons(x, acc), chg)
+				}
+			} else {
+				return xaBeWasmPcpExtPass(alTail(xs), np, gcnt, stubM, alCons(x, acc), chg)
+			}
+		} else if ((x == 65) || (x == 66)) {
+			cp0 := xaObjWasmPpCopyImm(x, alTail(xs), []any{x})
+			m := alOr(
+				func() any { if (x == 66) { return xaBeWasmPcpI64ne0(alTail(xs), acc) }; return nil }(),
+				func() any {
+					return alOr(
+						xaBeWasmPcpDupConst(x, alTail(xs), acc),
+						func() any {
+							return xaBeWasmPcpSinkSet(alTail(cp0), alHead(cp0), np, gcnt, stubM, acc)
+						},
+					)
+				},
+			)
+			if (!(m == nil)) {
+				return xaBeWasmPcpExtPass(alHead(m), np, gcnt, stubM, alTail(m), true)
+			} else {
+				return xaBeWasmPcpExtPass(
+					alHead(cp0),
+					np,
+					gcnt,
+					stubM,
+					xaBeWasmPcpEmitDbg(reverse(alTail(cp0)), acc),
+					chg,
+				)
+			}
+		} else {
+			cp := xaObjWasmPpCopyImm(x, alTail(xs), alCons(x, acc))
+			return xaBeWasmPcpExtPass(alHead(cp), np, gcnt, stubM, alTail(cp), chg)
+		}
+	}
+}
+
+// Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
+// local
+func xaBeWasmPcpExtFix(crev any, np any, stubM any, fuel any) any {
+	if (fuel <= 0) {
+		return crev
+	} else {
+		fwd := reverse(crev)
+		gcnt := xaBeWasmPcpGcnt(fwd, map[any]any{})
+		r := xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, nil, nil)
+		if (!alTruthy(alTail(r))) {
+			return alHead(r)
+		} else {
+			return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(alHead(r)), np, stubM, alWrap((fuel - 1)))
+		}
+	}
+}
+
+// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
+func xaBeWasmPcpExt(crev any, np any, stubM any) any {
+	return xaBeWasmPcpExtFix(crev, np, stubM, 4)
 }
 

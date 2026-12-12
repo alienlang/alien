@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3324,6 +3324,10 @@ export function xaBeA64PpDeadAfterP(r: unknown, xs: unknown, lblM: unknown, linM
       {
         return true;
       }
+      case sym("br"):
+      {
+        return null;
+      }
       case sym("b"):
       case sym("b-far"):
       {
@@ -3640,6 +3644,40 @@ function xaBeA64PostPeepLoop(xs: unknown, lblM: unknown, linM: unknown, flagM: u
       (!(xaBeA64PpFoldAndCmp0(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP) === null)))) {
       const rw = xaBeA64PpFoldAndCmp0(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
       return xaBeA64PostPeepLoop(tail(rw), lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(head(rw), acc));
+    } else if ((al_truthy((() => {
+        switch (op) {
+          case sym("orr-bm"):
+          case sym("orr-bm0"):
+          case sym("movz"):
+          case sym("movn"):
+          case sym("add-i"):
+          case sym("sub-i"):
+          case sym("sbfm"):
+          case sym("ubfm"):
+          {
+            return true;
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()) &&
+      (nth(1n, ins) < 29n) &&
+      al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), r1, lblM, linM, callUseM, singleRetP, singleRetP, rawMvP, 160n)))) {
+      return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc);
+    } else if (al_truthy((() => {
+      const cg = xaBeA64PpTryCsetGap(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return al_bool((!(cg === null)));
+    })())) {
+      const cg = xaBeA64PpTryCsetGap(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return xaBeA64PostPeepLoop(tail(cg), lblM, linM, flagM, callUseM, singleRetP, rawMvP, xaRevPrepend(head(cg), acc));
+    } else if (al_truthy((() => {
+      const ex = xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return al_bool((!(ex === null)));
+    })())) {
+      const ex = xaBeA64PpExtRule(ins, r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP);
+      return xaBeA64PostPeepLoop(cons(head(ex), tail(ex)), lblM, linM, flagM, callUseM, singleRetP, rawMvP, acc);
     } else {
       return xaBeA64PostPeepLoop(r1, lblM, linM, flagM, callUseM, singleRetP, rawMvP, cons(ins, acc));
     }
@@ -3894,10 +3932,13 @@ function xaBeA64PpFixRetLive(rblks: unknown, acc: unknown): unknown {
   }
 }
 
-/** Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation). */
+/**
+ * Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+ * `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
+ */
 // local
-function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown): unknown {
-  const sp = xaBeA64PeepSplitBlksEx(
+function xaBeA64PostPeepEx(ir: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown, safeMin: unknown, fpOnly: unknown): unknown {
+  const sp0 = xaBeA64PeepSplitBlksEx(
     ir,
     0n,
     null,
@@ -3913,30 +3954,101 @@ function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown, ra
     new Map(),
     null
   );
-  const revBlks0 = nth(0n, sp);
-  const revBlks = (al_truthy(singleRetP) ? xaBeA64PpFixRetLive(revBlks0, null) : revBlks0);
-  const lblM = nth(1n, sp);
-  const ladrP = nth(2n, sp);
-  const linM = (
-    al_truthy(ladrP)
-      ? new Map()
-      : xaBeA64PeepLiveSolve(revBlks, lblM, new Map(), 477626369n, callUseM, 8n)
-  );
-  const flagM = (
-    al_truthy(ladrP)
-      ? null
-      : nth(1n, xaBeA64PeepLabelInfoEx(ir, new Map(), new Map(), new Map(), new Map(), new Map()))
-  );
-  const ir1 = (
-    al_truthy(ladrP)
-      ? ir
-      : xaBeA64PostPeepLoop(ir, lblM, linM, flagM, callUseM, singleRetP, rawMvP, null)
-  );
+  const ladrP = nth(2n, sp0);
   if (al_truthy(ladrP)) {
-    return ir1;
+    return ir;
   } else {
-    return xaBeA64RotRun(ir1);
+    const ir0 = xaBeA64PpValCse(ir);
+    const sp = (
+      al_eq(ir0, ir)
+        ? sp0
+        : xaBeA64PeepSplitBlksEx(
+          ir0,
+          0n,
+          null,
+          null,
+          null,
+          0n,
+          0n,
+          477630463n,
+          477626369n,
+          callUseM,
+          rawMvP,
+          null,
+          new Map(),
+          null
+        )
+    );
+    const revBlks0 = nth(0n, sp);
+    const revBlks = (al_truthy(singleRetP) ? xaBeA64PpFixRetLive(revBlks0, null) : revBlks0);
+    const lblM = nth(1n, sp);
+    const linM = xaBeA64PeepLiveSolve(revBlks, lblM, new Map(), 477626369n, callUseM, 8n);
+    const flagM = nth(1n, xaBeA64PeepLabelInfoEx(ir0, new Map(), new Map(), new Map(), new Map(), new Map()));
+    const ir1 = xaBeA64PostPeepLoop(ir0, lblM, linM, flagM, callUseM, singleRetP, rawMvP, null);
+    const ir2 = xaBeA64PpFwdFpReloads(ir1, safeMin);
+    const ir3 = xaBeA64PpRePair(ir2, fpOnly, safeMin);
+    const ir4 = xaBeA64RotRun(ir3);
+    const sp2 = xaBeA64PeepSplitBlksEx(
+      ir4,
+      0n,
+      null,
+      null,
+      null,
+      0n,
+      0n,
+      477630463n,
+      477626369n,
+      callUseM,
+      rawMvP,
+      null,
+      new Map(),
+      null
+    );
+    const rb2 = (al_truthy(singleRetP) ? xaBeA64PpFixRetLive(nth(0n, sp2), null) : nth(0n, sp2));
+    const lm2 = nth(1n, sp2);
+    const li2 = xaBeA64PeepLiveSolve(rb2, lm2, new Map(), 477626369n, callUseM, 8n);
+    const ir5 = xaBeA64PpHoistBaseOff(ir4, lm2, li2, callUseM, singleRetP, rawMvP);
+    const sp3 = (
+      al_eq(ir5, ir4)
+        ? sp2
+        : xaBeA64PeepSplitBlksEx(
+          ir5,
+          0n,
+          null,
+          null,
+          null,
+          0n,
+          0n,
+          477630463n,
+          477626369n,
+          callUseM,
+          rawMvP,
+          null,
+          new Map(),
+          null
+        )
+    );
+    const lm3 = (al_eq(ir5, ir4) ? lm2 : nth(1n, sp3));
+    const li3 = (
+      al_eq(ir5, ir4)
+        ? li2
+        : xaBeA64PeepLiveSolve(
+          (al_truthy(singleRetP) ? xaBeA64PpFixRetLive(nth(0n, sp3), null) : nth(0n, sp3)),
+          lm3,
+          new Map(),
+          477626369n,
+          callUseM,
+          8n
+        )
+    );
+    return xaBeA64PpHoistArgBase(ir5, lm3, li3, callUseM, singleRetP, rawMvP);
   }
+}
+
+/** Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`. */
+// local
+function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown, rawMvP: unknown): unknown {
+  return xaBeA64PostPeepEx(ir, callUseM, singleRetP, rawMvP, 0n, null);
 }
 
 /** Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape. */
@@ -4346,7 +4458,10 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const irPp = (
       al_truthy(isrP)
         ? irRelo
-        : xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn)
+        : xaBeA64StripSvNomv(
+          xaBeA64PostPeepEx(irRelo, callUseM, singleRetP, rawMvP, safeSlotMin, (al_truthy(hasVol) ? hasVol : isrP)),
+          airLFn
+        )
     );
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);

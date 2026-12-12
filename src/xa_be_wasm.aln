@@ -1207,8 +1207,10 @@
         (list "__wasm_chk8" (list "i64") (list "i32") (list 126) (list 127))
         (list "__wasm_chk16" (list "i64") (list "i32") (list 126) (list 127))
         (list "__wasm_chk16_off" (list "i64" "i64") (list "i32") (list 126 126) (list 127))
-        (list "__wasm_pro" (list "i32" "i32" "i32") (list "i32") (list 127 127 127) (list 127))
-        (list "__wasm_pro_ng" (list "i32" "i32" "i32") (list "i32") (list 127 127 127) (list 127))
+        (list "__wasm_pro" (list "i32" "i32") (list "i32") (list 127 127) (list 127))
+        (list "__wasm_pro_ng" (list "i32" "i32") (list "i32") (list 127 127) (list 127))
+        (list "__wasm_pro_v" (list "i32" "i32") nil (list 127 127) nil)
+        (list "__wasm_pro_v_ng" (list "i32" "i32") nil (list 127 127) nil)
         (list "__wasm_pro0" nil nil nil nil)
         (list "__wasm_pro0_ng" nil nil nil nil)
         (list "__wasm_epi" nil nil nil nil)
@@ -1427,23 +1429,24 @@
       (gget (xa-be-wasm-g-lim 8)) (op 86) (trap-if "rt_wasm_oob_trap" mc)
       (lget 2) (op 167) (lget 1) (mem 55 3 4096))))
 
-;; Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
-(def xa-be-wasm-pro-body (ng mc)
-  (let ((lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
-        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
-    (list (list 126 127 127 127)
-      (xa-be-wasm-asm nil
-        (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 125) (ltee 3)
-        (i64 lim) (op 83) (trap-if err mc)
-        (lget 3) (op 167) (lget 1) (op 106) (ltee 4)
-        (lget 2) (i32 3) (op 116) (ltee 5) (op 106) (ltee 6)
-        (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
-        (lget 6) (lget 2) (op 173) (mem 55 3 0)
-        (xa-be-wasm-pro-zero-slots 4 2 5)
-        (lget 6) (i32 8) (op 106) (op 173) (gset (xa-be-wasm-g-fp))
-        (lget 3) (gset (xa-be-wasm-g-ssp))
-        (xa-be-wasm-set-tsb-opt 4 mc)
-        (lget 4)))))
+;; Body of an outlined shadow-stack frame prologue `(rb: i32, n: i32) -> i32` (or void when `void-p`) computing `tot = rb + 8*(n+2)`.
+(def xa-be-wasm-pro-body (ng void-p mc)
+  (let* ((lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
+         (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err"))
+         (core (xa-be-wasm-asm nil
+                 (gget (xa-be-wasm-g-ssp))
+                 (lget 1) (i32 3) (op 116) (ltee 4) (lget 0) (op 106) (i32 16) (op 106)
+                 (op 173) (op 125) (ltee 2)
+                 (i64 lim) (op 83) (trap-if err mc)
+                 (lget 2) (op 167) (lget 0) (op 106) (ltee 3)
+                 (lget 4) (op 106) (ltee 5)
+                 (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
+                 (lget 5) (lget 1) (op 173) (mem 55 3 0)
+                 (xa-be-wasm-pro-zero-slots 3 1 4)
+                 (lget 5) (i32 8) (op 106) (op 173) (gset (xa-be-wasm-g-fp))
+                 (lget 2) (gset (xa-be-wasm-g-ssp))
+                 (xa-be-wasm-set-tsb-opt 3 mc))))
+    (list (list 126 127 127 127) (if void-p core (xa-obj-wasm-local-get 3 core)))))
 
 ;; Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
 (def xa-be-wasm-pro0-body (ng mc)
@@ -1463,7 +1466,7 @@
 (def xa-be-wasm-compact-stub-body (nm mc)
   (xa-be-wasm-str-case nm
     ("__wasm_ld64" (xa-be-wasm-ld64-k-body 0 mc))
-    ("__wasm_ld64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (rcall (xa-be-wasm-fidx "__wasm_ld64" mc) mc))))
+    ("__wasm_ld64_o" (xa-be-wasm-ld-o-body 8 41 3 mc))
     ("__wasm_ld64_m5" (xa-be-wasm-ld64-k-body -5 mc))
     ("__wasm_ld64_3" (xa-be-wasm-ld64-k-body 3 mc))
     ("__wasm_ld64_6" (xa-be-wasm-ld64-k-body 6 mc))
@@ -1476,20 +1479,12 @@
     ("__wasm_ld64_19" (xa-be-wasm-ld64-k-body 19 mc))
     ("__wasm_ld64_24" (xa-be-wasm-ld64-k-body 24 mc))
     ("__wasm_ld64_27" (xa-be-wasm-ld64-k-body 27 mc))
-    ("__wasm_ld8"
-     (list nil
-       (xa-be-wasm-asm nil (lget 0) (call-fn "__wasm_chk1" mc) (mem 48 0 0))))
-    ("__wasm_ld8_o"
-     (list nil
-       (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (call-fn "__wasm_chk1" mc) (mem 48 0 0))))
-    ("__wasm_st8"
-     (list nil
-       (xa-be-wasm-asm nil (lget 0) (call-fn "__wasm_chk1" mc) (lget 1) (mem 60 0 0))))
-    ("__wasm_st8_o"
-     (list nil
-       (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (call-fn "__wasm_chk1" mc) (lget 2) (mem 60 0 0))))
+    ("__wasm_ld8" (xa-be-wasm-ld-k-body 0 1 48 0 mc))
+    ("__wasm_ld8_o" (xa-be-wasm-ld-o-body 1 48 0 mc))
+    ("__wasm_st8" (xa-be-wasm-st-k-body 0 1 60 0 mc))
+    ("__wasm_st8_o" (xa-be-wasm-st-o-body 1 60 0 mc))
     ("__wasm_st64" (xa-be-wasm-st64-k-body 0 mc))
-    ("__wasm_st64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (lget 2) (rcall (xa-be-wasm-fidx "__wasm_st64" mc) mc))))
+    ("__wasm_st64_o" (xa-be-wasm-st-o-body 8 55 3 mc))
     ("__wasm_st64_8" (xa-be-wasm-st64-k-body 8 mc))
     ("__wasm_st64_16" (xa-be-wasm-st64-k-body 16 mc))
     ("__wasm_st64_24" (xa-be-wasm-st64-k-body 24 mc))
@@ -1502,8 +1497,10 @@
     ("__wasm_chk16_off"
      (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 125)
        (gget (xa-be-wasm-g-lim 16)) (op 86) (trap-if "rt_wasm_oob_trap" mc) (lget 0) (op 167))))
-    ("__wasm_pro" (xa-be-wasm-pro-body nil mc))
-    ("__wasm_pro_ng" (xa-be-wasm-pro-body t mc))
+    ("__wasm_pro" (xa-be-wasm-pro-body nil nil mc))
+    ("__wasm_pro_ng" (xa-be-wasm-pro-body t nil mc))
+    ("__wasm_pro_v" (xa-be-wasm-pro-body nil t mc))
+    ("__wasm_pro_v_ng" (xa-be-wasm-pro-body t t mc))
     ("__wasm_pro0" (xa-be-wasm-pro0-body nil mc))
     ("__wasm_pro0_ng" (xa-be-wasm-pro0-body t mc))
     ("__wasm_epi"

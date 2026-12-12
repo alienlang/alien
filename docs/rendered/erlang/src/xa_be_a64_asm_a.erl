@@ -2377,33 +2377,36 @@ xa_be_a64_peep_pair_at(Xs, FpOnly, X16Ok, X17Ok) ->
                         true -> [R2 | [P]];
                         false -> case ((not al_truthy(FpOnly)) andalso al_truthy(xa_be_a64_peep_pair_copy16(Xs, X16Ok, X17Ok))) of
                             true -> xa_be_a64_peep_pair_copy16(Xs, X16Ok, X17Ok);
-                            false -> case ((is_list(R2) andalso R2 =/= []) andalso al_truthy(xa_be_a64_peep_mid_cand_p(M0, I1))) of
-                                true -> case xa_be_a64_peep_pair_over_one(I0, M0, R1) of
-                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                    _ ->
-                                        case al_pairp(al_cdr(R2)) of
-                                            true ->
-                                                case al_truthy(xa_be_a64_peep_mid_cand_p(M0, al_car(R2))) of
-                                                    true ->
-                                                        case xa_be_a64_peep_pair_over_two(I0, M0, I1, R2) of
-                                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                                            _ ->
-                                                                case al_pairp(al_cdr(al_cdr(R2))) of
-                                                                    true ->
-                                                                        case al_truthy(xa_be_a64_peep_mid_cand_p(M0, al_car(al_cdr(R2)))) of
-                                                                            true ->
-                                                                                xa_be_a64_peep_pair_over_three(I0, M0, I1, al_car(R2), al_cdr(R2));
-                                                                            false -> nil
-                                                                        end;
-                                                                    false -> nil
-                                                                end
-                                                        end;
-                                                    false -> nil
-                                                end;
-                                            false -> nil
-                                        end
-                                end;
-                                false -> nil
+                            false -> case ((not al_truthy(FpOnly)) andalso al_truthy(xa_be_a64_pair_gap1_store(Xs, X17Ok))) of
+                                true -> xa_be_a64_pair_gap1_store(Xs, X17Ok);
+                                false -> case ((is_list(R2) andalso R2 =/= []) andalso al_truthy(xa_be_a64_peep_mid_cand_p(M0, I1))) of
+                                    true -> case xa_be_a64_peep_pair_over_one(I0, M0, R1) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            case al_pairp(al_cdr(R2)) of
+                                                true ->
+                                                    case al_truthy(xa_be_a64_peep_mid_cand_p(M0, al_car(R2))) of
+                                                        true ->
+                                                            case xa_be_a64_peep_pair_over_two(I0, M0, I1, R2) of
+                                                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                _ ->
+                                                                    case al_pairp(al_cdr(al_cdr(R2))) of
+                                                                        true ->
+                                                                            case al_truthy(xa_be_a64_peep_mid_cand_p(M0, al_car(al_cdr(R2)))) of
+                                                                                true ->
+                                                                                    xa_be_a64_peep_pair_over_three(I0, M0, I1, al_car(R2), al_cdr(R2));
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end
+                                    end;
+                                    false -> nil
+                                end
                             end
                         end
                     end

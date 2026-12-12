@@ -5768,19 +5768,25 @@ pub fn xa_be_wasm_slot_of(name: Val, fx: Val) -> Val {
     }
 }
 
-/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 pub fn xa_be_wasm_slot_pre(sk: Val, fx: Val, acc: Val) -> Val {
-    if sk.is_none() {
+    if (sk.is_none() || (!((xa_be_wasm_wslot_id(sk, fx)).is_none()))) {
         acc
     } else {
         xa_obj_wasm_local_get(fx.get("tsb"), acc)
     }
 }
 
-/// Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+/// Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 pub fn xa_be_wasm_set_pre(name: Val, sk: Val, from: Val, fx: Val, acc: Val) -> Val {
     if (!sk.is_none()) {
-        xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), xa_be_wasm_conv(from, 126, acc))
+        let wf = xa_be_wasm_wslot_id(sk, fx);
+        let a1 = xa_be_wasm_conv(from, 126, acc);
+        if (!wf.is_none()) {
+            xa_obj_wasm_call(wf, a1)
+        } else {
+            xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), a1)
+        }
     } else {
         xa_obj_wasm_local_set(
             xa_be_wasm_loc(name, fx),
@@ -5792,7 +5798,10 @@ pub fn xa_be_wasm_set_pre(name: Val, sk: Val, from: Val, fx: Val, acc: Val) -> V
 /// Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 pub fn xa_be_wasm_set_from_local(name: Val, src_loc: Val, fx: Val, acc: Val) -> Val {
     let sk = xa_be_wasm_slot_of(name, fx);
-    if (!sk.is_none()) {
+    let wf = xa_be_wasm_wslot_id(sk, fx);
+    if (!wf.is_none()) {
+        xa_obj_wasm_call(wf, xa_obj_wasm_local_get(src_loc, acc))
+    } else if (!sk.is_none()) {
         xa_obj_wasm_mem(
             55,
             3,
@@ -6076,8 +6085,9 @@ pub fn xa_be_wasm_peep_ext_z(rest: Val, acc: Val) -> Val {
     }
 }
 
-/// Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-pub fn xa_be_wasm_peep_if_br(rest: Val, acc: Val) -> Val {
+/// Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+/// else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+pub fn xa_be_wasm_peep_if_br(rest: Val, prev_op: Val, acc: Val) -> Val {
     if (!(pairp(rest) && (!pairp(head(rest))) && (head(rest) == 64))) {
         None
     } else {
@@ -6092,9 +6102,11 @@ pub fn xa_be_wasm_peep_if_br(rest: Val, acc: Val) -> Val {
             let r2 = head(sk2);
             if (pairp(r2) && (!pairp(head(r2))) && (head(r2) == 11)) {
                 if (lvl == 0) {
-                    cons(tail(r2), cons(26, tail(sk2)))
+                    vec![tail(r2), None, cons(26, tail(sk2))]
+                } else if (lvl == 1) {
+                    vec![cons(13, cons(0, tail(r2))), prev_op, tail(sk2)]
                 } else {
-                    cons(tail(r2), xa_obj_wasm_br_if(al_wrap((lvl - 1)), tail(sk2)))
+                    vec![tail(r2), None, xa_obj_wasm_br_if(al_wrap((lvl - 1)), tail(sk2))]
                 }
             } else {
                 None

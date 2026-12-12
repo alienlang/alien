@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2867,6 +2867,8 @@ pub fn xa_be_a64_pp_dead_after_p(r: Val, xs: Val, lbl_m: Val, lin_m: Val, call_u
             }
         } else if __xar_case_k == sym("brk") {
             true
+        } else if __xar_case_k == sym("br") {
+            None
         } else if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") {
             xa_be_a64_pp_dead_at_lbl_p(r, head(tail(ins)), lbl_m, lin_m)
         } else if __xar_case_k == sym("lbl") {
@@ -3131,6 +3133,29 @@ fn xa_be_a64_post_peep_loop(xs: Val, lbl_m: Val, lin_m: Val, flag_m: Val, call_u
             (!((xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)).is_none()))) {
             let rw = xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
             xa_be_a64_post_peep_loop(tail(rw), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(head(rw), acc))
+        } else if (al_truthy(&({
+                let __xar_case_k = op;
+                if __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("movz") || __xar_case_k == sym("movn") || __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("sbfm") || __xar_case_k == sym("ubfm") {
+                    true
+                } else {
+                    None
+                }
+            })) &&
+            (nth(1, ins) < 29) &&
+            al_truthy(&(xa_be_a64_pp_dead_after_p(nth(1, ins), r1, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 160)))) {
+            xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
+        } else if al_truthy(&({
+            let cg = xa_be_a64_pp_try_cset_gap(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            (!cg.is_none())
+        })) {
+            let cg = xa_be_a64_pp_try_cset_gap(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            xa_be_a64_post_peep_loop(tail(cg), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(head(cg), acc))
+        } else if al_truthy(&({
+            let ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            (!ex.is_none())
+        })) {
+            let ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p);
+            xa_be_a64_post_peep_loop(cons(head(ex), tail(ex)), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
         } else {
             xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc))
         }
@@ -3324,10 +3349,11 @@ fn xa_be_a64_pp_fix_ret_live(rblks: Val, acc: Val) -> Val {
     }
 }
 
-/// Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+/// Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+/// `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
 // local
-fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val) -> Val {
-    let sp = xa_be_a64_peep_split_blks_ex(
+fn xa_be_a64_post_peep_ex(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val, safe_min: Val, fp_only: Val) -> Val {
+    let sp0 = xa_be_a64_peep_split_blks_ex(
         ir,
         0,
         None,
@@ -3343,44 +3369,123 @@ fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Va
         HashMap::new(),
         None
     );
-    let rev_blks0 = nth(0, sp);
-    let rev_blks = if al_truthy(&(single_ret_p)) {
-        xa_be_a64_pp_fix_ret_live(rev_blks0, None)
+    let ladr_p = nth(2, sp0);
+    if al_truthy(&(ladr_p)) {
+        ir
     } else {
-        rev_blks0
-    };
-    let lbl_m = nth(1, sp);
-    let ladr_p = nth(2, sp);
-    let lin_m = if al_truthy(&(ladr_p)) {
-        HashMap::new()
-    } else {
-        xa_be_a64_peep_live_solve(rev_blks, lbl_m, HashMap::new(), 477626369, call_use_m, 8)
-    };
-    let flag_m = if al_truthy(&(ladr_p)) {
-        None
-    } else {
-        nth(
+        let ir0 = xa_be_a64_pp_val_cse(ir);
+        let sp = if al_eq(ir0, ir) {
+            sp0
+        } else {
+            xa_be_a64_peep_split_blks_ex(
+                ir0,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                HashMap::new(),
+                None
+            )
+        };
+        let rev_blks0 = nth(0, sp);
+        let rev_blks = if al_truthy(&(single_ret_p)) {
+            xa_be_a64_pp_fix_ret_live(rev_blks0, None)
+        } else {
+            rev_blks0
+        };
+        let lbl_m = nth(1, sp);
+        let lin_m = xa_be_a64_peep_live_solve(rev_blks, lbl_m, HashMap::new(), 477626369, call_use_m, 8);
+        let flag_m = nth(
             1,
             xa_be_a64_peep_label_info_ex(
-                ir,
+                ir0,
                 HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
                 HashMap::new(),
                 HashMap::new()
             )
-        )
-    };
-    let ir1 = if al_truthy(&(ladr_p)) {
-        ir
-    } else {
-        xa_be_a64_post_peep_loop(ir, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None)
-    };
-    if al_truthy(&(ladr_p)) {
-        ir1
-    } else {
-        xa_be_a64_rot_run(ir1)
+        );
+        let ir1 = xa_be_a64_post_peep_loop(ir0, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None);
+        let ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min);
+        let ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min);
+        let ir4 = xa_be_a64_rot_run(ir3);
+        let sp2 = xa_be_a64_peep_split_blks_ex(
+            ir4,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            call_use_m,
+            raw_mv_p,
+            None,
+            HashMap::new(),
+            None
+        );
+        let rb2 = if al_truthy(&(single_ret_p)) {
+            xa_be_a64_pp_fix_ret_live(nth(0, sp2), None)
+        } else {
+            nth(0, sp2)
+        };
+        let lm2 = nth(1, sp2);
+        let li2 = xa_be_a64_peep_live_solve(rb2, lm2, HashMap::new(), 477626369, call_use_m, 8);
+        let ir5 = xa_be_a64_pp_hoist_base_off(ir4, lm2, li2, call_use_m, single_ret_p, raw_mv_p);
+        let sp3 = if al_eq(ir5, ir4) {
+            sp2
+        } else {
+            xa_be_a64_peep_split_blks_ex(
+                ir5,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                HashMap::new(),
+                None
+            )
+        };
+        let lm3 = (if al_eq(ir5, ir4) { lm2 } else { nth(1, sp3) });
+        let li3 = if al_eq(ir5, ir4) {
+            li2
+        } else {
+            xa_be_a64_peep_live_solve(
+                if al_truthy(&(single_ret_p)) {
+                    xa_be_a64_pp_fix_ret_live(nth(0, sp3), None)
+                } else {
+                    nth(0, sp3)
+                },
+                lm3,
+                HashMap::new(),
+                477626369,
+                call_use_m,
+                8
+            )
+        };
+        xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p)
     }
+}
+
+/// Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
+// local
+fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val, raw_mv_p: Val) -> Val {
+    xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, 0, None)
 }
 
 /// Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
@@ -3851,7 +3956,10 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let ir_pp = if al_truthy(&(isr_p)) {
             ir_relo
         } else {
-            xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p), air_l_fn)
+            xa_be_a64_strip_sv_nomv(
+                xa_be_a64_post_peep_ex(ir_relo, call_use_m, single_ret_p, raw_mv_p, safe_slot_min, (if al_truthy(&(has_vol)) { has_vol } else { isr_p })),
+                air_l_fn
+            )
         };
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);

@@ -6291,19 +6291,25 @@ func xaBeWasmSlotOf(name any, fx_2 any) any {
 	}
 }
 
-// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 func xaBeWasmSlotPre(sk any, fx_2 any, acc any) any {
-	if (sk == nil) {
+	if ((sk == nil) || (!(xaBeWasmWslotId(sk, fx_2) == nil))) {
 		return acc
 	} else {
 		return xaObjWasmLocalGet(alGet(fx_2, "tsb"), acc)
 	}
 }
 
-// Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+// Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 func xaBeWasmSetPre(name any, sk any, from any, fx_2 any, acc any) any {
 	if (!(sk == nil)) {
-		return xaObjWasmMem(55, 3, alWrap((8 * sk)), xaBeWasmConv(from, 126, acc))
+		wf := xaBeWasmWslotId(sk, fx_2)
+		a1 := xaBeWasmConv(from, 126, acc)
+		if (!(wf == nil)) {
+			return xaObjWasmCall(wf, a1)
+		} else {
+			return xaObjWasmMem(55, 3, alWrap((8 * sk)), a1)
+		}
 	} else {
 		return xaObjWasmLocalSet(xaBeWasmLoc(name, fx_2), xaBeWasmConv(from, xaBeWasmLvt(name, fx_2), acc))
 	}
@@ -6312,7 +6318,10 @@ func xaBeWasmSetPre(name any, sk any, from any, fx_2 any, acc any) any {
 // Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 func xaBeWasmSetFromLocal(name any, srcLoc any, fx_2 any, acc any) any {
 	sk := xaBeWasmSlotOf(name, fx_2)
-	if (!(sk == nil)) {
+	wf := xaBeWasmWslotId(sk, fx_2)
+	if (!(wf == nil)) {
+		return xaObjWasmCall(wf, xaObjWasmLocalGet(srcLoc, acc))
+	} else if (!(sk == nil)) {
 		return xaObjWasmMem(
 			55,
 			3,
@@ -6626,8 +6635,9 @@ func xaBeWasmPeepExtZ(rest any, acc any) any {
 	}
 }
 
-// Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-func xaBeWasmPeepIfBr(rest any, acc any) any {
+// Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+// else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+func xaBeWasmPeepIfBr(rest any, prevOp any, acc any) any {
 	if (!(pairp(rest) && (!pairp(alHead(rest))) && (alHead(rest) == 64))) {
 		return nil
 	} else {
@@ -6642,9 +6652,11 @@ func xaBeWasmPeepIfBr(rest any, acc any) any {
 			r2 := alHead(sk2)
 			if (pairp(r2) && (!pairp(alHead(r2))) && (alHead(r2) == 11)) {
 				if (lvl == 0) {
-					return alCons(alTail(r2), alCons(26, alTail(sk2)))
+					return []any{alTail(r2), nil, alCons(26, alTail(sk2))}
+				} else if (lvl == 1) {
+					return []any{alCons(13, alCons(0, alTail(r2))), prevOp, alTail(sk2)}
 				} else {
-					return alCons(alTail(r2), xaObjWasmBrIf(alWrap((lvl - 1)), alTail(sk2)))
+					return []any{alTail(r2), nil, xaObjWasmBrIf(alWrap((lvl - 1)), alTail(sk2))}
 				}
 			} else {
 				return nil

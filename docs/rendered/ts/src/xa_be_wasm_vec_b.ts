@@ -455,8 +455,29 @@ export function xaBeWasmDietStubSpecs(): unknown {
     ["__wasm_st32_o", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
     ["__wasm_ld64_x8", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
     ["__wasm_st64_x8", ["i64", "i64", "i64", "i64"], null, [126n, 126n, 126n, 126n], null],
+    ["__wasm_ld64_x8_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_st64_x8_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
     ["__wasm_ld32_x4", ["i64", "i64", "i64"], ["i64"], [126n, 126n, 126n], [126n]],
     ["__wasm_st32_x4", ["i64", "i64", "i64", "i64"], null, [126n, 126n, 126n, 126n], null],
+    ["__wasm_ld32_x4_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_st32_x4_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
+    ["__wasm_ld8u", ["i64"], ["i64"], [126n], [126n]],
+    ["__wasm_ld8u_o", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_ld8_x1_14", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_ld8u_x1_14", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_ld8_x1_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_ld8u_x1_11", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
+    ["__wasm_st8_x1_11", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
+    ["__wasm_st8_x1_19", ["i64", "i64", "i64"], null, [126n, 126n, 126n], null],
+    ["__wasm_tag1_ne", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_tag1_eq", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_tag5_ne", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_tag5_eq", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_tag2_ne", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_tag2_eq", ["i64"], ["i32"], [126n], [127n]],
+    ["__wasm_vec_wr", ["i64"], ["i64"], [126n], [126n]],
+    ["__wasm_shl3_ovf", ["i64"], ["i32", "i64"], [126n], [127n, 126n]],
+    ["__wasm_shl3_ok", ["i64"], ["i32", "i64"], [126n], [127n, 126n]],
     ["__wasm_sdiv", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
     ["__wasm_udiv", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
     ["__wasm_srem", ["i64", "i64"], ["i64"], [126n, 126n], [126n]],
@@ -500,7 +521,11 @@ export function xaBeWasmDietStubSpecs(): unknown {
     ["__wasm_w8", ["i64"], null, [126n], null],
     ["__wasm_w9", ["i64"], null, [126n], null],
     ["__wasm_w10", ["i64"], null, [126n], null],
-    ["__wasm_w11", ["i64"], null, [126n], null]
+    ["__wasm_w11", ["i64"], null, [126n], null],
+    ["__wasm_w12", ["i64"], null, [126n], null],
+    ["__wasm_w13", ["i64"], null, [126n], null],
+    ["__wasm_w14", ["i64"], null, [126n], null],
+    ["__wasm_w15", ["i64"], null, [126n], null]
   ];
 }
 
@@ -612,95 +637,45 @@ export function xaBeWasmDietStubBody(nm: unknown, mc: unknown): unknown {
     "__wasm_w9"(xaBeWasmWslotBody(9n)),
     "__wasm_w10"(xaBeWasmWslotBody(10n)),
     "__wasm_w11"(xaBeWasmWslotBody(11n)),
+    "__wasm_w12"(xaBeWasmWslotBody(12n)),
+    "__wasm_w13"(xaBeWasmWslotBody(13n)),
+    "__wasm_w14"(xaBeWasmWslotBody(14n)),
+    "__wasm_w15"(xaBeWasmWslotBody(15n)),
     "__wasm_pro_nat"(xaBeWasmProNatBody(null, mc)),
     "__wasm_pro_nat_ng"(xaBeWasmProNatBody(true, mc)),
     "__wasm_epi_ssp"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(124n), gset(xaBeWasmGSsp()))]),
     "__wasm_pro_ssp384"(xaBeWasmProSsp384Body(null, mc)),
     "__wasm_pro_ssp384_ng"(xaBeWasmProSsp384Body(true, mc)),
     "__wasm_epi_ssp384"([null, xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(384n), op(124n), gset(xaBeWasmGSsp()))]),
-    "__wasm_ld32"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk4", mc), mem(52n, 2n, 0n))]),
-    "__wasm_ld32_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk4", mc), mem(52n, 2n, 0n))]),
-    "__wasm_st32"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk4", mc), lget(1n), mem(62n, 2n, 0n))]),
-    "__wasm_st32_o"(
-      [
-        null,
-        xaBeWasmAsm(
-          null,
-          lget(0n),
-          lget(1n),
-          op(124n),
-          callFn("__wasm_chk4", mc),
-          lget(2n),
-          mem(62n, 2n, 0n)
-        )
-      ]
-    ),
-    "__wasm_ld64_x8"(
-      [
-        null,
-        xaBeWasmAsm(
-          null,
-          lget(0n),
-          lget(1n),
-          i64(3n),
-          op(134n),
-          op(124n),
-          lget(2n),
-          op(124n),
-          rcall(xaBeWasmFidx("__wasm_ld64", mc), mc)
-        )
-      ]
-    ),
-    "__wasm_st64_x8"(
-      [
-        null,
-        xaBeWasmAsm(
-          null,
-          lget(0n),
-          lget(1n),
-          i64(3n),
-          op(134n),
-          op(124n),
-          lget(2n),
-          op(124n),
-          lget(3n),
-          rcall(xaBeWasmFidx("__wasm_st64", mc), mc)
-        )
-      ]
-    ),
-    "__wasm_ld32_x4"(
-      [
-        null,
-        xaBeWasmAsm(
-          null,
-          lget(0n),
-          lget(1n),
-          i64(2n),
-          op(134n),
-          op(124n),
-          lget(2n),
-          op(124n),
-          rcall(xaBeWasmFidx("__wasm_ld32", mc), mc)
-        )
-      ]
-    ),
-    "__wasm_st32_x4"(
-      [
-        null,
-        xaBeWasmAsm(
-          null,
-          lget(0n),
-          lget(1n),
-          i64(2n),
-          op(134n),
-          op(124n),
-          lget(2n),
-          op(124n),
-          lget(3n),
-          rcall(xaBeWasmFidx("__wasm_st32", mc), mc)
-        )
-      ]
-    ),
+    "__wasm_ld32"(xaBeWasmLdKBody(0n, 4n, 52n, 2n, mc)),
+    "__wasm_ld32_o"(xaBeWasmLdOBody(4n, 52n, 2n, mc)),
+    "__wasm_st32"(xaBeWasmStKBody(0n, 4n, 62n, 2n, mc)),
+    "__wasm_st32_o"(xaBeWasmStOBody(4n, 62n, 2n, mc)),
+    "__wasm_ld64_x8"(xaBeWasmLdxOBody(3n, 8n, 41n, 3n, mc)),
+    "__wasm_st64_x8"(xaBeWasmStxOBody(3n, 8n, 55n, 3n, mc)),
+    "__wasm_ld64_x8_11"(xaBeWasmLdxKBody(3n, 11n, 8n, 41n, 3n, mc)),
+    "__wasm_st64_x8_11"(xaBeWasmStxKBody(3n, 11n, 8n, 55n, 3n, mc)),
+    "__wasm_ld32_x4"(xaBeWasmLdxOBody(2n, 4n, 52n, 2n, mc)),
+    "__wasm_st32_x4"(xaBeWasmStxOBody(2n, 4n, 62n, 2n, mc)),
+    "__wasm_ld32_x4_11"(xaBeWasmLdxKBody(2n, 11n, 4n, 52n, 2n, mc)),
+    "__wasm_st32_x4_11"(xaBeWasmStxKBody(2n, 11n, 4n, 62n, 2n, mc)),
+    "__wasm_ld8u"(xaBeWasmLdKBody(0n, 1n, 49n, 0n, mc)),
+    "__wasm_ld8u_o"(xaBeWasmLdOBody(1n, 49n, 0n, mc)),
+    "__wasm_ld8_x1_14"(xaBeWasmLdxKBody(0n, 14n, 1n, 48n, 0n, mc)),
+    "__wasm_ld8u_x1_14"(xaBeWasmLdxKBody(0n, 14n, 1n, 49n, 0n, mc)),
+    "__wasm_ld8_x1_11"(xaBeWasmLdxKBody(0n, 11n, 1n, 48n, 0n, mc)),
+    "__wasm_ld8u_x1_11"(xaBeWasmLdxKBody(0n, 11n, 1n, 49n, 0n, mc)),
+    "__wasm_st8_x1_11"(xaBeWasmStxKBody(0n, 11n, 1n, 60n, 0n, mc)),
+    "__wasm_st8_x1_19"(xaBeWasmStxKBody(0n, 19n, 1n, 60n, 0n, mc)),
+    "__wasm_tag1_ne"(xaBeWasmTagChkBody(1n, 82n)),
+    "__wasm_tag1_eq"(xaBeWasmTagChkBody(1n, 81n)),
+    "__wasm_tag5_ne"(xaBeWasmTagChkBody(5n, 82n)),
+    "__wasm_tag5_eq"(xaBeWasmTagChkBody(5n, 81n)),
+    "__wasm_tag2_ne"(xaBeWasmTagChkBody(2n, 82n)),
+    "__wasm_tag2_eq"(xaBeWasmTagChkBody(2n, 81n)),
+    "__wasm_vec_wr"(xaBeWasmVecWrBody(mc)),
+    "__wasm_shl3_ovf"(xaBeWasmShl3ChkBody(82n)),
+    "__wasm_shl3_ok"(xaBeWasmShl3ChkBody(81n)),
     "__wasm_udiv"(
       [
         null,
@@ -951,7 +926,7 @@ export function xaBeWasmDivremDiet(ins: unknown, kind: unknown, fx: unknown, mc:
   }
 }
 
-/** Compact `l.loadx` lowering using outlined `__wasm_ld64_x8` / `__wasm_ld32_x4` when scale matches 8 / 4. */
+/** Compact `l.loadx` lowering using outlined single-level indexed stubs (`_11`/`_14` fixed-offset and general). */
 export function xaBeWasmEmitLoadxDiet(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const ty = xaBeWasmImmType(args);
@@ -964,30 +939,27 @@ export function xaBeWasmEmitLoadxDiet(ins: unknown, fx: unknown, mc: unknown, ac
   const scale = nth(2n, rest);
   const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
   const sk = (al_eq(xaAirVOpTag(scale), sym("imm-i")) ? xaAirVOpArg1(scale) : 0n);
-  const x8Info = (
-    ((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))
-      ? xaBeWasmFnInfo("__wasm_ld64_x8", mc)
-      : null
-  );
-  const x4Info = (((sk === 4n) && al_equal(mty, "i32")) ? xaBeWasmFnInfo("__wasm_ld32_x4", mc) : null);
-  const stub = ((!(x8Info === null)) ? x8Info : x4Info);
-  if ((!(stub === null))) {
+  const ok = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaAirVOpArg1(off) : null);
+  const spec = xaBeWasmLdxSpecStub(mty, sk, ok, mc);
+  const stub = ((!(spec === null)) ? null : xaBeWasmLdxGenStub(mty, sk, mc));
+  if ((!(spec === null))) {
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, a0);
+    const r1 = xaBeWasmOp(nth(1n, rest), 126n, null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmSetPre(dn, dsk, 126n, fx, xaObjWasmCall(nth(0n, spec), head(r1))), tail(r1));
+  } else if ((!(stub === null))) {
     const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, a0);
     const r1 = xaBeWasmOp(nth(1n, rest), 126n, null, fx, tail(r0), head(r0));
     const r2 = xaBeWasmOp(off, 126n, null, fx, tail(r1), head(r1));
     return cons(xaBeWasmSetPre(dn, dsk, 126n, fx, xaObjWasmCall(nth(0n, stub), head(r2))), tail(r2));
+  } else if ((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null))) {
+    const r = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
+    return cons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
   } else {
-    const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
-    if (al_truthy(chkP)) {
-      const r = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
-      return cons(xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTy(mty, head(r))), tail(r));
-    } else {
-      const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
-      return cons(
-        xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
-        tail(r)
-      );
-    }
+    const r = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, a0);
+    return cons(
+      xaBeWasmSetPre(dn, dsk, xaBeWasmMemVt(mty), fx, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
+      tail(r)
+    );
   }
 }
 
@@ -1089,7 +1061,7 @@ export function xaBeWasmFcmpDiet(ins: unknown, fx: unknown, mc: unknown, acc: un
   }
 }
 
-/** Compact `l.storex` lowering using outlined `__wasm_st64_x8` / `__wasm_st32_x4` when scale matches 8 / 4. */
+/** Compact `l.storex` lowering using outlined single-level indexed stubs (`_11`/`_19` fixed-offset and general). */
 export function xaBeWasmEmitStorexDiet(ins: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const ty = xaBeWasmImmType(args);
@@ -1100,30 +1072,28 @@ export function xaBeWasmEmitStorexDiet(ins: unknown, fx: unknown, mc: unknown, a
   const off = ((n >= 5n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
   const mty = ((ty === null) ? xaBeWasmOpty(vop, fx) : ty);
   const sk = (al_eq(xaAirVOpTag(scale), sym("imm-i")) ? xaAirVOpArg1(scale) : 0n);
-  const x8Info = (
-    ((sk === 8n) && (xaBeWasmMemVt(mty) === 126n) && (xaBeWasmMemWidth(mty) === 8n))
-      ? xaBeWasmFnInfo("__wasm_st64_x8", mc)
-      : null
-  );
-  const x4Info = (((sk === 4n) && al_equal(mty, "i32")) ? xaBeWasmFnInfo("__wasm_st32_x4", mc) : null);
-  const stub = ((!(x8Info === null)) ? x8Info : x4Info);
-  if ((!(stub === null))) {
+  const ok = (al_eq(xaAirVOpTag(off), sym("imm-i")) ? xaAirVOpArg1(off) : null);
+  const spec = xaBeWasmStxSpecStub(mty, sk, ok, mc);
+  const stub = ((!(spec === null)) ? null : xaBeWasmStxGenStub(mty, sk, mc));
+  if ((!(spec === null))) {
+    const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
+    const r1 = xaBeWasmOp(nth(1n, rest), 126n, null, fx, tail(r0), head(r0));
+    const r2 = xaBeWasmOp(vop, 126n, null, fx, tail(r1), head(r1));
+    return cons(xaObjWasmCall(nth(0n, spec), head(r2)), tail(r2));
+  } else if ((!(stub === null))) {
     const r0 = xaBeWasmOp(nth(0n, rest), 126n, null, fx, mc, acc);
     const r1 = xaBeWasmOp(nth(1n, rest), 126n, null, fx, tail(r0), head(r0));
     const r2 = xaBeWasmOp(off, 126n, null, fx, tail(r1), head(r1));
     const r3 = xaBeWasmOp(vop, 126n, null, fx, tail(r2), head(r2));
     return cons(xaObjWasmCall(nth(0n, stub), head(r3)), tail(r3));
+  } else if ((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null))) {
+    const r0 = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTy(mty, head(r1)), tail(r1));
   } else {
-    const chkP = al_bool((!(xaBeWasmFnInfo("__wasm_chk8", mc) === null)));
-    if (al_truthy(chkP)) {
-      const r0 = xaBeWasmAddrx(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
-      const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
-      return cons(xaBeWasmStoreTy(mty, head(r1)), tail(r1));
-    } else {
-      const r0 = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
-      const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
-      return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
-    }
+    const r0 = xaBeWasmAddrxB(nth(0n, rest), nth(1n, rest), scale, off, xaBeWasmMemWidth(mty), fx, mc, acc);
+    const r1 = xaBeWasmOp(vop, xaBeWasmMemVt(mty), null, fx, tail(r0), head(r0));
+    return cons(xaBeWasmStoreTyO(mty, xaBeWasmMoff(off), head(r1)), tail(r1));
   }
 }
 

@@ -5240,24 +5240,20 @@ xa_be_wasm_peep_bytes(Xs, PrevOp, Cstk, Acc) ->
                                                     false -> case ((Op =:= 91) orelse (Op =:= 92) orelse (Op =:= 97) orelse (Op =:= 98)) of
                                                         true -> xa_be_wasm_peep_feq_eqz(Op, Rest, Acc);
                                                         false -> case (Op =:= 4) of
-                                                            true -> M0_4 = xa_be_wasm_peep_if_br(Rest, Acc),
-                                                            case (M0_4 =:= nil orelse M0_4 =:= []) of
-                                                                true -> nil;
-                                                                false -> [al_car(M0_4), nil, al_cdr(M0_4)]
-                                                            end;
+                                                            true -> xa_be_wasm_peep_if_br(Rest, PrevOp, Acc);
                                                             false -> case (Op =:= 13) of
-                                                                true -> M0_5 = xa_be_wasm_peep_brif0_br(Rest, Cstk, PrevOp, Acc),
-                                                                case (M0_5 =:= nil orelse M0_5 =:= []) of
+                                                                true -> M0_4 = xa_be_wasm_peep_brif0_br(Rest, Cstk, PrevOp, Acc),
+                                                                case (M0_4 =:= nil orelse M0_4 =:= []) of
                                                                     true -> nil;
-                                                                    false -> [al_car(M0_5), nil, al_cdr(M0_5)]
+                                                                    false -> [al_car(M0_4), nil, al_cdr(M0_4)]
                                                                 end;
                                                                 false -> case (Op =:= 69) of
-                                                                    true -> M0_6 = case al_truthy(xa_be_wasm_peep_bool_p(PrevOp)) of
+                                                                    true -> M0_5 = case al_truthy(xa_be_wasm_peep_bool_p(PrevOp)) of
                                                                         true -> xa_be_wasm_peep_eqz_bool(Rest, Acc);
                                                                         false -> nil
                                                                     end,
-                                                                    case (not (M0_6 =:= nil orelse M0_6 =:= [])) of
-                                                                        true -> M0_6;
+                                                                    case (not (M0_5 =:= nil orelse M0_5 =:= [])) of
+                                                                        true -> M0_5;
                                                                         false ->
                                                                             M1_1 = xa_be_wasm_peep_eqz2(Rest, Acc),
                                                                             case (not (M1_1 =:= nil orelse M1_1 =:= [])) of
@@ -5284,8 +5280,12 @@ xa_be_wasm_peep_bytes(Xs, PrevOp, Cstk, Acc) ->
                             true -> After = al_car(xa_obj_wasm_pp_copy_imm(Op, Rest, nil)),
                             Sk = xa_obj_wasm_pp_skip_dbg(After, Acc),
                             R = al_car(Sk),
-                            case ((is_list(R) andalso R =/= []) andalso (not al_pairp(al_car(R))) andalso (al_car(R) =:= 26)) of
-                                true -> xa_be_wasm_peep_bytes(al_cdr(R), nil, Cstk, al_cdr(Sk));
+                            Pd = case ((is_list(R) andalso R =/= []) andalso (not al_pairp(al_car(R))) andalso (al_car(R) =:= 26)) of
+                                true -> al_cons(al_cdr(R), al_cdr(Sk));
+                                false -> xa_be_wasm_peep_push_drop(After, Acc)
+                            end,
+                            case (not (Pd =:= nil orelse Pd =:= [])) of
+                                true -> xa_be_wasm_peep_bytes(al_car(Pd), nil, Cstk, al_cdr(Pd));
                                 false ->
                                     Cp = xa_obj_wasm_pp_copy_imm(Op, Rest, al_cons(Op, Acc)),
                                     xa_be_wasm_peep_bytes(al_car(Cp), nil, Cstk, al_cdr(Cp))
@@ -5322,8 +5322,9 @@ end, Cstk);
 
 %% Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 xa_be_wasm_peep_opt(Body, Np) ->
-    Cnt = xa_be_wasm_peep_count(Body, #{}, #{}, #{}),
-    B1 = xa_be_wasm_peep_dead_rw(Body, Np, al_nth(0, Cnt), al_nth(1, Cnt), al_nth(2, Cnt), nil),
+    B0 = xa_be_wasm_peep_copy_fwd(Body, Np),
+    Cnt = xa_be_wasm_peep_count(B0, #{}, #{}, #{}),
+    B1 = xa_be_wasm_peep_dead_rw(B0, Np, al_nth(0, Cnt), al_nth(1, Cnt), al_nth(2, Cnt), nil),
     B2 = xa_be_wasm_peep_bytes(B1, nil, nil, nil),
     xa_be_wasm_peep_dead_blocks(B2).
 
@@ -5816,15 +5817,24 @@ xa_be_wasm_clr_compose_lmap(Ks, Cmap, Lmap, Np) ->
             )
     end.
 
-%% Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
+%% Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 % local
-xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn) ->
+xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn, StubM) ->
     Np = xa_obj_wasm_len(al_nth(1, R)),
-    Res0 = xa_be_wasm_resolve_body(al_nth(4, R), Amap, Thunks, nil),
-    Res1 = xa_be_wasm_peep_opt(Res0, Np),
+    Res0 = xa_be_wasm_peep_opt(xa_be_wasm_resolve_body(al_nth(4, R), Amap, Thunks, nil), Np),
+    Fnm = al_nth(0, R),
+    Res1 = case (is_list(Fnm) andalso al_truthy(string_eq_at(Fnm, 0, "__wasm_"))) of
+        true -> Res0;
+        false ->
+            xa_be_wasm_peep_stub_loads(
+                Res0,
+                StubM,
+                (not (is_list(Fnm) andalso al_truthy(string_eq_at(Fnm, 0, "rt_"))))
+            )
+    end,
     Rw = xa_obj_wasm_pp_body_rw(Res1, Np, al_nth(3, R), al_nth(2, R), TrapFn),
     Cp = xa_be_wasm_color_locals_map(al_car(Rw), Np, al_nth(1, R), al_nth(3, R)),
-    Crev = xa_be_wasm_post_color_peep(al_car(Cp)),
+    Crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(al_car(Cp)), Np, StubM),
     Cmap = al_cdr(Cp),
     Lr = xa_obj_wasm_pp_relocal(Crev, Np, al_nth(3, R)),
     Nspec = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(R)))))) of
@@ -5880,7 +5890,7 @@ xa_be_wasm_finish_prep(Recs, Idx, ThunkBase, LiveSeen, Mc, Pos, Witems, LiveCnt,
 
 %% Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 % local
-xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, Acc) ->
+xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, StubM, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -5890,14 +5900,22 @@ xa_be_wasm_finish_loop(Items, Amap, Thunks, TrapFn, Acc) ->
                 Amap,
                 Thunks,
                 TrapFn,
-                al_cons(al_cons(al_nth(0, It), xa_be_wasm_finish_one(al_nth(2, It), al_nth(1, It), Amap, Thunks, TrapFn)), Acc)
+                StubM,
+                al_cons(al_cons(al_nth(0, It), xa_be_wasm_finish_one(al_nth(2, It), al_nth(1, It), Amap, Thunks, TrapFn, StubM)), Acc)
             )
     end.
 
 %% `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 xa_be_wasm_finish_chunk(Task) ->
     Sh = al_cdr(Task),
-    xa_be_wasm_finish_loop(al_car(Task), al_nth(0, Sh), al_nth(1, Sh), al_nth(2, Sh), nil).
+    xa_be_wasm_finish_loop(
+        al_car(Task),
+        al_nth(0, Sh),
+        al_nth(1, Sh),
+        al_nth(2, Sh),
+        al_nth(3, Sh),
+        nil
+    ).
 
 %% Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
 % local
@@ -5922,7 +5940,9 @@ xa_be_wasm_finish_assemble(Pos, Total, LivePairs, Acc) ->
 
 %% Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 xa_be_wasm_finish_funcs_live_par(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc) ->
-    Prep = xa_be_wasm_finish_prep(Recs, Idx, ThunkBase, LiveSeen, Mc, 0, nil, 0, nil),
+    StubM = xa_be_wasm_stub_peep_map(Mc),
+    Seen2 = xa_be_wasm_stub_peep_live(StubM, LiveSeen),
+    Prep = xa_be_wasm_finish_prep(Recs, Idx, ThunkBase, Seen2, Mc, 0, nil, 0, nil),
     Mc2 = al_nth(0, Prep),
     Names = al_nth(1, Prep),
     Witems = al_nth(2, Prep),
@@ -5932,10 +5952,10 @@ xa_be_wasm_finish_funcs_live_par(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc) ->
     TrapFn = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc2),
     Nw = xa_be_wasm_choose_workers(LiveCnt, Mc2),
     LivePairs = case ((LiveCnt < 16) orelse (Nw =< 1)) of
-        true -> xa_be_wasm_finish_loop(xa_be_wasm_strip_weights(Witems, nil), Amap, Thunks, TrapFn, nil);
+        true -> xa_be_wasm_finish_loop(xa_be_wasm_strip_weights(Witems, nil), Amap, Thunks, TrapFn, StubM, nil);
         false ->
             Buckets = xa_air_opt_par_lpt_buckets(Witems, Nw),
-            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn], nil),
+            Tasks = xa_air_opt_par_mk_tasks(Buckets, [Amap, Thunks, TrapFn, StubM], nil),
             ResVec = pmap_vec(fun xa_be_wasm_finish_chunk/1, Tasks),
             xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(ResVec, 0, al_len(ResVec), nil))
     end,

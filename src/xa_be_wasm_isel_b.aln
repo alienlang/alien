@@ -227,7 +227,7 @@
            (call (nth 0 (xa-be-wasm-fn-info (if ng "__wasm_pro_nat_ng" "__wasm_pro_nat") mc)))))
         (out-p
          (let* ((pinfo (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc))
-                (a0 (xa-be-wasm-asm acc (i32 tot) (i32 rb) (i32 n) (call (nth 0 pinfo)))))
+                (a0 (xa-be-wasm-asm acc (i32 rb) (i32 n) (call (nth 0 pinfo)))))
            (if (and (fx> rb 0) (fx> (map-len (get fx "alloca")) 0))
              (xa-be-wasm-asm a0 (ltee (get fx "tsb")) (i32 rb) (op 107) (lset (get fx "tlow")))
              (xa-obj-wasm-local-set (get fx "tsb") a0))))
@@ -1090,7 +1090,7 @@
          (trees (if (and cold-wrap (fx> (map-len srm) 0)) (xa-be-wasm-build-trees blks nb kc srm1 (car sl)) trees0))
          (framed (if cold-wrap nil (or (fx> (fx+ k s) 0) (fx> r 0) (nth 3 scan) (fx> nat 0))))
          (ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
-         (ssp-only (and framed (not rt-p) (not has-hnd) (not (nth 3 scan)) (fx= (fx+ k s) 0) (fx= r 0) (fx> nat 0)
+         (ssp-only (and framed (not has-hnd) (not (nth 3 scan)) (fx= (fx+ k s) 0) (fx= r 0) (fx> nat 0)
                         (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_nat_ng" "__wasm_pro_nat") mc)))
                         (not (null (xa-be-wasm-fn-info "__wasm_epi" mc)))
                         (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
@@ -1145,7 +1145,7 @@
                                             (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
                                             (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
                                             (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro0_ng" "__wasm_pro0") mc))))
-                                     (xa-be-wasm-slot-fidx-map "__wasm_w" 0 12 mc (map)) nil))))))
+                                     (xa-be-wasm-slot-fidx-map "__wasm_w" 0 16 mc (map)) nil))))))
 
 ;; Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 (def xa-be-wasm-emit-blk (b bi fx mc acc)
@@ -2055,12 +2055,12 @@
                       (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))
       (xa-be-wasm-stamp-imm-fns (cdr fns) imm-fns empty-ng (cons fn1 acc)))))
 
-;; Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+;; Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 ;; using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 (def xa-be-wasm-sync-tsb-from-fp (tmp acc)
   (xa-be-wasm-asm acc
     (gget (xa-be-wasm-g-fp)) (op 167) (ltee tmp) (if 64)
-      (lget tmp) (i32 8) (op 107) (lget tmp) (i32 8) (op 107) (mem 41 3 0) (op 167) (i32 3) (op 116) (op 107)
+      (lget tmp) (i32 8) (op 107) (ltee tmp) (lget tmp) (mem 40 2 0) (i32 3) (op 116) (op 107)
       (gset (xa-be-wasm-g-tsb))
     (else) (i32 0) (gset (xa-be-wasm-g-tsb)) (end)))
 
@@ -2254,10 +2254,10 @@
                    nil)))
          (list 'ssp nat 0 0 pf ef nil)))
       ((xa-be-wasm-o mc "compact")
-       (let ((n (get fx "N"))
-             (rb0 (get fx "rb-alloca"))
-             (pf (nth 0 (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc))))
-         (list 'pro nat (fx+ (fx* 8 (fx+ n 2)) rb0) rb0 pf nil (fx> (map-len (get fx "alloca")) 0))))
+       (let ((rb0 (get fx "rb-alloca"))
+             (pf (nth 0 (xa-be-wasm-fn-info (if ng "__wasm_pro_ng" "__wasm_pro") mc)))
+             (pvi (xa-be-wasm-fn-info (if ng "__wasm_pro_v_ng" "__wasm_pro_v") mc)))
+         (list 'pro nat 0 rb0 pf (if (null pvi) nil (nth 0 pvi)) (fx> (map-len (get fx "alloca")) 0))))
       (t nil))))
 
 ;; Skip `(dbg src)` markers from forward stream `xs`, prepending them onto `acc`: `(rest . acc)`.
@@ -2327,42 +2327,40 @@
     (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
          (xa-be-wasm-pn-ssp (car cp) old new pf ef pcnt (cdr cp))))))
 
-;; Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
-(def- xa-be-wasm-pn-pro (xs old-tot old-rb new-tot new-rb pf has-al acc)
+;; Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
+(def- xa-be-wasm-pn-pro (xs old-rb new-rb pf pfv has-al acc)
   (cond
     ((null xs) nil)
-    ((pairp (car xs)) (xa-be-wasm-pn-pro (cdr xs) old-tot old-rb new-tot new-rb pf has-al (cons (car xs) acc)))
+    ((pairp (car xs)) (xa-be-wasm-pn-pro (cdr xs) old-rb new-rb pf pfv has-al (cons (car xs) acc)))
     ((fx= (car xs) 65)
-     (let ((m1 (xa-be-wasm-pn-i32 xs old-tot nil)))
-       (if (null m1)
+     (let ((m2 (xa-be-wasm-pn-i32 xs old-rb nil)))
+       (if (null m2)
          (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
-           (xa-be-wasm-pn-pro (car cp) old-tot old-rb new-tot new-rb pf has-al (cdr cp)))
-         (let ((m2 (xa-be-wasm-pn-i32 (car m1) old-rb nil)))
-           (if (null m2)
+           (xa-be-wasm-pn-pro (car cp) old-rb new-rb pf pfv has-al (cdr cp)))
+         (let* ((sk3 (xa-be-wasm-pn-dbg (car m2) nil))
+                (r3 (car sk3))
+                (sl3 (if (and (pairp r3) (not (pairp (car r3))) (fx= (car r3) 65))
+                       (xa-be-wasm-peep-sleb (cdr r3) 0 1) nil))
+                (m4a (if (null sl3) nil (xa-be-wasm-pn-call (cdr sl3) pf nil)))
+                (m4b (if (or (not (null m4a)) (null sl3) (null pfv)) nil (xa-be-wasm-pn-call (cdr sl3) pfv nil)))
+                (m4 (if (not (null m4a)) m4a m4b))
+                (cf (if (not (null m4a)) pf pfv)))
+           (if (null m4)
              (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
-               (xa-be-wasm-pn-pro (car cp) old-tot old-rb new-tot new-rb pf has-al (cdr cp)))
-             (let* ((sk3 (xa-be-wasm-pn-dbg (car m2) nil))
-                    (r3 (car sk3))
-                    (sl3 (if (and (pairp r3) (not (pairp (car r3))) (fx= (car r3) 65))
-                           (xa-be-wasm-peep-sleb (cdr r3) 0 1) nil))
-                    (m4 (if (null sl3) nil (xa-be-wasm-pn-call (cdr sl3) pf nil))))
-               (if (null m4)
-                 (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
-                   (xa-be-wasm-pn-pro (car cp) old-tot old-rb new-tot new-rb pf has-al (cdr cp)))
-                 (let* ((a1 (xa-obj-wasm-i32-const new-tot (xa-be-wasm-pcp-emit-dbg (reverse (cdr m1)) acc)))
-                        (a2 (xa-obj-wasm-i32-const new-rb (xa-be-wasm-pcp-emit-dbg (reverse (cdr m2)) a1)))
-                        (a3 (xa-obj-wasm-i32-const (car sl3) (xa-be-wasm-pcp-emit-dbg (reverse (cdr sk3)) a2)))
-                        (a4 (cons (list 'call 16 pf) (xa-be-wasm-pcp-emit-dbg (reverse (cdr m4)) a3))))
-                   (if (not has-al)
-                     (xa-rev-prepend (car m4) a4)
-                     (let* ((sk5 (xa-be-wasm-pn-dbg (car m4) a4))
-                            (r5 (car sk5)))
-                       (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'loc) (fx= (nth 1 (car r5)) 34))
-                         (let ((m6 (xa-be-wasm-pn-i32 (cdr r5) old-rb (cons (car r5) (cdr sk5)))))
-                           (if (null m6) nil (xa-rev-prepend (car m6) (xa-obj-wasm-i32-const new-rb (cdr m6)))))
-                         nil)))))))))))
+               (xa-be-wasm-pn-pro (car cp) old-rb new-rb pf pfv has-al (cdr cp)))
+             (let* ((a2 (xa-obj-wasm-i32-const new-rb (xa-be-wasm-pcp-emit-dbg (reverse (cdr m2)) acc)))
+                    (a3 (xa-obj-wasm-i32-const (car sl3) (xa-be-wasm-pcp-emit-dbg (reverse (cdr sk3)) a2)))
+                    (a4 (cons (list 'call 16 cf) (xa-be-wasm-pcp-emit-dbg (reverse (cdr m4)) a3))))
+               (if (not has-al)
+                 (xa-rev-prepend (car m4) a4)
+                 (let* ((sk5 (xa-be-wasm-pn-dbg (car m4) a4))
+                        (r5 (car sk5)))
+                   (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'loc) (fx= (nth 1 (car r5)) 34))
+                     (let ((m6 (xa-be-wasm-pn-i32 (cdr r5) old-rb (cons (car r5) (cdr sk5)))))
+                       (if (null m6) nil (xa-rev-prepend (car m6) (xa-obj-wasm-i32-const new-rb (cdr m6)))))
+                     nil)))))))))
     (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
-         (xa-be-wasm-pn-pro (car cp) old-tot old-rb new-tot new-rb pf has-al (cdr cp))))))
+         (xa-be-wasm-pn-pro (car cp) old-rb new-rb pf pfv has-al (cdr cp))))))
 
 ;; Refine `nat` frame reservation in post-coloring reversed body `crev` using exact emitted Wasm var count `3*np + nloc`.
 (def xa-be-wasm-patch-nat (crev np nloc spec)
@@ -2376,8 +2374,8 @@
         (let ((patched
                 (if (eq kind 'ssp)
                   (xa-be-wasm-pn-ssp (reverse crev) old-nat exact-nat (nth 4 spec) (nth 5 spec) 0 nil)
-                  (xa-be-wasm-pn-pro (reverse crev) (fx+ (nth 2 spec) old-nat) (fx+ (nth 3 spec) old-nat)
-                    (fx+ (nth 2 spec) exact-nat) (fx+ (nth 3 spec) exact-nat) (nth 4 spec) (nth 6 spec) nil))))
+                  (xa-be-wasm-pn-pro (reverse crev) (fx+ (nth 3 spec) old-nat)
+                    (fx+ (nth 3 spec) exact-nat) (nth 4 spec) (nth 5 spec) (nth 6 spec) nil))))
           (if (null patched) crev patched))))))
 
 ;; Filter out trivial self-moves `(var p) -> p`, returning `(arg . param)` pairs in reverse order so newest args peel first.

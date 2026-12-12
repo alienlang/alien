@@ -401,7 +401,7 @@ export function xaBeWasmPro(fx: unknown, mc: unknown, acc: unknown): unknown {
       );
     } else if (al_truthy(outP)) {
       const pinfo = xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc);
-      const a0 = xaBeWasmAsm(acc, i32(tot), i32(rb), i32(n), call(nth(0n, pinfo)));
+      const a0 = xaBeWasmAsm(acc, i32(rb), i32(n), call(nth(0n, pinfo)));
       if (((rb > 0n) && (al_len((fx.get("alloca") ?? null)) > 0n))) {
         return xaBeWasmAsm(a0, ltee((fx.get("tsb") ?? null)), i32(rb), op(107n), lset((fx.get("tlow") ?? null)));
       } else {
@@ -1879,27 +1879,24 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const sspOnly = (
     al_truthy(framed)
       ? (
-        al_bool((!al_truthy(rtP))) &&
+        al_bool((!al_truthy(hasHnd))) &&
         (
-          al_bool((!al_truthy(hasHnd))) &&
+          al_bool((!(al_truthy(nth(3n, scan))))) &&
           (
-            al_bool((!(al_truthy(nth(3n, scan))))) &&
+            al_bool((al_wrap((k + s)) === 0n)) &&
             (
-              al_bool((al_wrap((k + s)) === 0n)) &&
+              al_bool((r === 0n)) &&
               (
-                al_bool((r === 0n)) &&
+                al_bool((nat > 0n)) &&
                 (
-                  al_bool((nat > 0n)) &&
+                  al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_nat_ng" : "__wasm_pro_nat"), mc) === null))) &&
                   (
-                    al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_nat_ng" : "__wasm_pro_nat"), mc) === null))) &&
+                    al_bool((!(xaBeWasmFnInfo("__wasm_epi", mc) === null))) &&
                     (
-                      al_bool((!(xaBeWasmFnInfo("__wasm_epi", mc) === null))) &&
+                      al_bool((!(xaBeWasmFnInfo("__wasm_epi1", mc) === null))) &&
                       (
-                        al_bool((!(xaBeWasmFnInfo("__wasm_epi1", mc) === null))) &&
-                        (
-                          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null))) &&
-                          al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))
-                        )
+                        al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null))) &&
+                        al_bool((!(xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))
                       )
                     )
                   )
@@ -2025,7 +2022,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
         (!(xaBeWasmFnInfo("__wasm_epi1", mc) === null)) &&
         (!(xaBeWasmFnInfo((al_truthy(ng_2) ? "__wasm_pro_ng" : "__wasm_pro"), mc) === null)) &&
         (!(xaBeWasmFnInfo((al_truthy(ng_2) ? "__wasm_pro0_ng" : "__wasm_pro0"), mc) === null)))) {
-        return xaBeWasmSlotFidxMap("__wasm_w", 0n, 12n, mc, new Map());
+        return xaBeWasmSlotFidxMap("__wasm_w", 0n, 16n, mc, new Map());
       } else {
         return null;
       }
@@ -3550,7 +3547,7 @@ export function xaBeWasmStampImmFns(fns: unknown, immFns: unknown, emptyNg: unkn
 }
 
 /**
- * Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+ * Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
  * using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
  */
 export function xaBeWasmSyncTsbFromFp(tmp: unknown, acc: unknown): unknown {
@@ -3563,11 +3560,9 @@ export function xaBeWasmSyncTsbFromFp(tmp: unknown, acc: unknown): unknown {
     lget(tmp),
     i32(8n),
     op(107n),
+    ltee(tmp),
     lget(tmp),
-    i32(8n),
-    op(107n),
-    mem(41n, 3n, 0n),
-    op(167n),
+    mem(40n, 2n, 0n),
     i32(3n),
     op(116n),
     op(107n),
@@ -3909,16 +3904,16 @@ export function xaBeWasmNatPatchSpec(fx: unknown, mc: unknown): unknown {
     );
     return [sym("ssp"), nat, 0n, 0n, pf, ef, null];
   } else if (al_truthy(xaBeWasmO(mc, "compact"))) {
-    const n = (fx.get("N") ?? null);
     const rb0 = (fx.get("rb-alloca") ?? null);
     const pf = nth(0n, xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_ng" : "__wasm_pro"), mc));
+    const pvi = xaBeWasmFnInfo((al_truthy(ng) ? "__wasm_pro_v_ng" : "__wasm_pro_v"), mc);
     return [
       sym("pro"),
       nat,
-      al_wrap((al_wrap((8n * al_wrap((n + 2n)))) + rb0)),
+      0n,
       rb0,
       pf,
-      null,
+      ((pvi === null) ? null : nth(0n, pvi)),
       al_bool((al_len((fx.get("alloca") ?? null)) > 0n))
     ];
   } else {
@@ -4039,65 +4034,65 @@ function xaBeWasmPnSsp(xs: unknown, old: unknown, new_: unknown, pf: unknown, ef
   }
 }
 
-/** Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`). */
+/** Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`). */
 // local
-function xaBeWasmPnPro(xs: unknown, oldTot: unknown, oldRb: unknown, newTot: unknown, newRb: unknown, pf: unknown, hasAl: unknown, acc: unknown): unknown {
+function xaBeWasmPnPro(xs: unknown, oldRb: unknown, newRb: unknown, pf: unknown, pfv: unknown, hasAl: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else if (pairp(head(xs))) {
-    return xaBeWasmPnPro(tail(xs), oldTot, oldRb, newTot, newRb, pf, hasAl, cons(head(xs), acc));
+    return xaBeWasmPnPro(tail(xs), oldRb, newRb, pf, pfv, hasAl, cons(head(xs), acc));
   } else if ((head(xs) === 65n)) {
-    const m1 = xaBeWasmPnI32(xs, oldTot, null);
-    if ((m1 === null)) {
+    const m2 = xaBeWasmPnI32(xs, oldRb, null);
+    if ((m2 === null)) {
       const cp = xaObjWasmPpCopyImm(65n, tail(xs), cons(65n, acc));
-      return xaBeWasmPnPro(head(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, tail(cp));
+      return xaBeWasmPnPro(head(cp), oldRb, newRb, pf, pfv, hasAl, tail(cp));
     } else {
-      const m2 = xaBeWasmPnI32(head(m1), oldRb, null);
-      if ((m2 === null)) {
+      const sk3 = xaBeWasmPnDbg(head(m2), null);
+      const r3 = head(sk3);
+      const sl3 = (
+        (pairp(r3) && (!pairp(head(r3))) && (head(r3) === 65n))
+          ? xaBeWasmPeepSleb(tail(r3), 0n, 1n)
+          : null
+      );
+      const m4a = ((sl3 === null) ? null : xaBeWasmPnCall(tail(sl3), pf, null));
+      const m4b = (
+        ((!(m4a === null)) || (sl3 === null) || (pfv === null))
+          ? null
+          : xaBeWasmPnCall(tail(sl3), pfv, null)
+      );
+      const m4 = ((!(m4a === null)) ? m4a : m4b);
+      const cf = ((!(m4a === null)) ? pf : pfv);
+      if ((m4 === null)) {
         const cp = xaObjWasmPpCopyImm(65n, tail(xs), cons(65n, acc));
-        return xaBeWasmPnPro(head(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, tail(cp));
+        return xaBeWasmPnPro(head(cp), oldRb, newRb, pf, pfv, hasAl, tail(cp));
       } else {
-        const sk3 = xaBeWasmPnDbg(head(m2), null);
-        const r3 = head(sk3);
-        const sl3 = (
-          (pairp(r3) && (!pairp(head(r3))) && (head(r3) === 65n))
-            ? xaBeWasmPeepSleb(tail(r3), 0n, 1n)
-            : null
-        );
-        const m4 = ((sl3 === null) ? null : xaBeWasmPnCall(tail(sl3), pf, null));
-        if ((m4 === null)) {
-          const cp = xaObjWasmPpCopyImm(65n, tail(xs), cons(65n, acc));
-          return xaBeWasmPnPro(head(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, tail(cp));
+        const a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(tail(m2)), acc));
+        const a3 = xaObjWasmI32Const(head(sl3), xaBeWasmPcpEmitDbg(reverse(tail(sk3)), a2));
+        const a4 = cons([sym("call"), 16n, cf], xaBeWasmPcpEmitDbg(reverse(tail(m4)), a3));
+        if ((!al_truthy(hasAl))) {
+          return xaRevPrepend(head(m4), a4);
         } else {
-          const a1 = xaObjWasmI32Const(newTot, xaBeWasmPcpEmitDbg(reverse(tail(m1)), acc));
-          const a2 = xaObjWasmI32Const(newRb, xaBeWasmPcpEmitDbg(reverse(tail(m2)), a1));
-          const a3 = xaObjWasmI32Const(head(sl3), xaBeWasmPcpEmitDbg(reverse(tail(sk3)), a2));
-          const a4 = cons([sym("call"), 16n, pf], xaBeWasmPcpEmitDbg(reverse(tail(m4)), a3));
-          if ((!al_truthy(hasAl))) {
-            return xaRevPrepend(head(m4), a4);
-          } else {
-            const sk5 = xaBeWasmPnDbg(head(m4), a4);
-            const r5 = head(sk5);
-            if ((pairp(r5) &&
-              pairp(head(r5)) &&
-              al_eq(head(head(r5)), sym("loc")) &&
-              (nth(1n, head(r5)) === 34n))) {
-              const m6 = xaBeWasmPnI32(tail(r5), oldRb, cons(head(r5), tail(sk5)));
-              if ((m6 === null)) {
-                return null;
-              } else {
-                return xaRevPrepend(head(m6), xaObjWasmI32Const(newRb, tail(m6)));
-              }
-            } else {
+          const sk5 = xaBeWasmPnDbg(head(m4), a4);
+          const r5 = head(sk5);
+          if ((pairp(r5) &&
+            pairp(head(r5)) &&
+            al_eq(head(head(r5)), sym("loc")) &&
+            (nth(1n, head(r5)) === 34n))) {
+            const m6 = xaBeWasmPnI32(tail(r5), oldRb, cons(head(r5), tail(sk5)));
+            if ((m6 === null)) {
               return null;
+            } else {
+              return xaRevPrepend(head(m6), xaObjWasmI32Const(newRb, tail(m6)));
             }
+          } else {
+            return null;
           }
         }
       }
     }
   } else {
     const cp = xaObjWasmPpCopyImm(head(xs), tail(xs), cons(head(xs), acc));
-    return xaBeWasmPnPro(head(cp), oldTot, oldRb, newTot, newRb, pf, hasAl, tail(cp));
+    return xaBeWasmPnPro(head(cp), oldRb, newRb, pf, pfv, hasAl, tail(cp));
   }
 }
 
@@ -4115,7 +4110,7 @@ export function xaBeWasmPatchNat(crev: unknown, np: unknown, nloc: unknown, spec
       const patched = (
         al_eq(kind, sym("ssp"))
           ? xaBeWasmPnSsp(reverse(crev), oldNat, exactNat, nth(4n, spec), nth(5n, spec), 0n, null)
-          : xaBeWasmPnPro(reverse(crev), al_wrap((nth(2n, spec) + oldNat)), al_wrap((nth(3n, spec) + oldNat)), al_wrap((nth(2n, spec) + exactNat)), al_wrap((nth(3n, spec) + exactNat)), nth(4n, spec), nth(6n, spec), null)
+          : xaBeWasmPnPro(reverse(crev), al_wrap((nth(3n, spec) + oldNat)), al_wrap((nth(3n, spec) + exactNat)), nth(4n, spec), nth(5n, spec), nth(6n, spec), null)
       );
       if ((patched === null)) {
         return crev;

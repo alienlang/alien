@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2506,6 +2506,8 @@ def xa_be_a64_pp_dead_after_p(r, xs, lbl_m, lin_m, call_use_m, single_ret_p, ori
                 return al_bool((r > 7))
         elif al_equal(__xar_case_k, sym("brk")):
             return True
+        elif al_equal(__xar_case_k, sym("br")):
+            return None
         elif al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("b-far")):
             return xa_be_a64_pp_dead_at_lbl_p(r, head(tail(ins)), lbl_m, lin_m)
         elif al_equal(__xar_case_k, sym("lbl")):
@@ -2764,6 +2766,22 @@ def xa_be_a64_post_peep_loop(xs, lbl_m, lin_m, flag_m, call_use_m, single_ret_p,
             (not (xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p) is None))):
             rw = xa_be_a64_pp_fold_and_cmp0(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)
             return xa_be_a64_post_peep_loop(tail(rw), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(head(rw), acc))
+        elif (al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("orr-bm")) or al_equal(__xar_k, sym("orr-bm0")) or al_equal(__xar_k, sym("movz")) or al_equal(__xar_k, sym("movn")) or al_equal(__xar_k, sym("add-i")) or al_equal(__xar_k, sym("sub-i")) or al_equal(__xar_k, sym("sbfm")) or al_equal(__xar_k, sym("ubfm")) else None))(op)) and
+            (nth(1, ins) < 29) and
+            al_truthy(xa_be_a64_pp_dead_after_p(nth(1, ins), r1, lbl_m, lin_m, call_use_m, single_ret_p, single_ret_p, raw_mv_p, 160))):
+            return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
+        elif al_truthy((
+            lambda cg:
+                al_bool((not (cg is None)))
+        )(xa_be_a64_pp_try_cset_gap(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p))):
+            cg = xa_be_a64_pp_try_cset_gap(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)
+            return xa_be_a64_post_peep_loop(tail(cg), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, xa_rev_prepend(head(cg), acc))
+        elif al_truthy((
+            lambda ex:
+                al_bool((not (ex is None)))
+        )(xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p))):
+            ex = xa_be_a64_pp_ext_rule(ins, r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p)
+            return xa_be_a64_post_peep_loop(cons(head(ex), tail(ex)), lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, acc)
         else:
             return xa_be_a64_post_peep_loop(r1, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, cons(ins, acc))
 
@@ -2933,10 +2951,11 @@ def xa_be_a64_pp_fix_ret_live(rblks, acc):
             acc
         ))
 
-# Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`, `and+cmp0`, and loop rotation).
+# Run AArch64 post-peepholes (`val-cse`, `bic-r`, narrow-store `sbfm`/`ubfm`/`movz 0` elision, `subs-i`, `cset+cmp0+csel`,
+# `and+cmp0`, CFG bitmask/shift/madd/tbz/retarget extensions, fp reload forwarding, adjacent re-pairing, rotation, and loop base hoist).
 # local
-def xa_be_a64_post_peep(ir, call_use_m, single_ret_p, raw_mv_p):
-    sp = xa_be_a64_peep_split_blks_ex(
+def xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, safe_min, fp_only):
+    sp0 = xa_be_a64_peep_split_blks_ex(
         ir,
         0,
         None,
@@ -2952,25 +2971,99 @@ def xa_be_a64_post_peep(ir, call_use_m, single_ret_p, raw_mv_p):
         {},
         None
     )
-    rev_blks0 = nth(0, sp)
-    rev_blks = (xa_be_a64_pp_fix_ret_live(rev_blks0, None) if al_truthy(single_ret_p) else rev_blks0)
-    lbl_m = nth(1, sp)
-    ladr_p = nth(2, sp)
-    lin_m = (
-        {}
-        if al_truthy(ladr_p)
-        else xa_be_a64_peep_live_solve(rev_blks, lbl_m, {}, 477626369, call_use_m, 8)
-    )
-    flag_m = (None if al_truthy(ladr_p) else nth(1, xa_be_a64_peep_label_info_ex(ir, {}, {}, {}, {}, {})))
-    ir1 = (
-        ir
-        if al_truthy(ladr_p)
-        else xa_be_a64_post_peep_loop(ir, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None)
-    )
+    ladr_p = nth(2, sp0)
     if al_truthy(ladr_p):
-        return ir1
+        return ir
     else:
-        return xa_be_a64_rot_run(ir1)
+        ir0 = xa_be_a64_pp_val_cse(ir)
+        sp = (
+            sp0
+            if al_eq(ir0, ir)
+            else xa_be_a64_peep_split_blks_ex(
+                ir0,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                {},
+                None
+            )
+        )
+        rev_blks0 = nth(0, sp)
+        rev_blks = (xa_be_a64_pp_fix_ret_live(rev_blks0, None) if al_truthy(single_ret_p) else rev_blks0)
+        lbl_m = nth(1, sp)
+        lin_m = xa_be_a64_peep_live_solve(rev_blks, lbl_m, {}, 477626369, call_use_m, 8)
+        flag_m = nth(1, xa_be_a64_peep_label_info_ex(ir0, {}, {}, {}, {}, {}))
+        ir1 = xa_be_a64_post_peep_loop(ir0, lbl_m, lin_m, flag_m, call_use_m, single_ret_p, raw_mv_p, None)
+        ir2 = xa_be_a64_pp_fwd_fp_reloads(ir1, safe_min)
+        ir3 = xa_be_a64_pp_re_pair(ir2, fp_only, safe_min)
+        ir4 = xa_be_a64_rot_run(ir3)
+        sp2 = xa_be_a64_peep_split_blks_ex(
+            ir4,
+            0,
+            None,
+            None,
+            None,
+            0,
+            0,
+            477630463,
+            477626369,
+            call_use_m,
+            raw_mv_p,
+            None,
+            {},
+            None
+        )
+        rb2 = (xa_be_a64_pp_fix_ret_live(nth(0, sp2), None) if al_truthy(single_ret_p) else nth(0, sp2))
+        lm2 = nth(1, sp2)
+        li2 = xa_be_a64_peep_live_solve(rb2, lm2, {}, 477626369, call_use_m, 8)
+        ir5 = xa_be_a64_pp_hoist_base_off(ir4, lm2, li2, call_use_m, single_ret_p, raw_mv_p)
+        sp3 = (
+            sp2
+            if al_eq(ir5, ir4)
+            else xa_be_a64_peep_split_blks_ex(
+                ir5,
+                0,
+                None,
+                None,
+                None,
+                0,
+                0,
+                477630463,
+                477626369,
+                call_use_m,
+                raw_mv_p,
+                None,
+                {},
+                None
+            )
+        )
+        lm3 = (lm2 if al_eq(ir5, ir4) else nth(1, sp3))
+        li3 = (
+            li2
+            if al_eq(ir5, ir4)
+            else xa_be_a64_peep_live_solve(
+                (xa_be_a64_pp_fix_ret_live(nth(0, sp3), None) if al_truthy(single_ret_p) else nth(0, sp3)),
+                lm3,
+                {},
+                477626369,
+                call_use_m,
+                8
+            )
+        )
+        return xa_be_a64_pp_hoist_arg_base(ir5, lm3, li3, call_use_m, single_ret_p, raw_mv_p)
+
+# Selftest-compatible 4-arg wrapper for `xa-be-a64-post-peep-ex`.
+# local
+def xa_be_a64_post_peep(ir, call_use_m, single_ret_p, raw_mv_p):
+    return xa_be_a64_post_peep_ex(ir, call_use_m, single_ret_p, raw_mv_p, 0, None)
 
 # Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
 # local
@@ -3372,7 +3465,10 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         ir_pp = (
             ir_relo
             if al_truthy(isr_p)
-            else xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p), air_l_fn)
+            else xa_be_a64_strip_sv_nomv(
+                xa_be_a64_post_peep_ex(ir_relo, call_use_m, single_ret_p, raw_mv_p, safe_slot_min, (has_vol if al_truthy(has_vol) else isr_p)),
+                air_l_fn
+            )
         )
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)

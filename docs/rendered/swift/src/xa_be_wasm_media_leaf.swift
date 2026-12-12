@@ -4647,19 +4647,25 @@ func xaBeWasmSlotOf(_ name: Any?, _ fx_2: Any?) -> Any? {
     }
 }
 
-/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk`.
+/// Pre-push `local.get $tsb` ahead of a single-value producer targeting slot-resident slot `sk` (omitted for `__wasm_w<k>`).
 func xaBeWasmSlotPre(_ sk: Any?, _ fx_2: Any?, _ acc: Any?) -> Any? {
-    if sk == nil {
+    if (sk == nil || (xaBeWasmWslotId(sk, fx_2)) != nil) {
         return acc
     } else {
         return xaObjWasmLocalGet(fx_2["tsb"], acc)
     }
 }
 
-/// Store the top-of-stack value (valtype `from`) directly into pre-pushed slot `sk` or into its Wasm local.
+/// Store the top-of-stack value (valtype `from`) directly into slot `sk` (`__wasm_w<k>` or pre-pushed `$tsb`) or its local.
 func xaBeWasmSetPre(_ name: Any?, _ sk: Any?, _ from: Any?, _ fx_2: Any?, _ acc: Any?) -> Any? {
     if sk != nil {
-        return xaObjWasmMem(55, 3, 8 * sk, xaBeWasmConv(from, 126, acc))
+        let wf = xaBeWasmWslotId(sk, fx_2)
+        let a1 = xaBeWasmConv(from, 126, acc)
+        if wf != nil {
+            return xaObjWasmCall(wf, a1)
+        } else {
+            return xaObjWasmMem(55, 3, 8 * sk, a1)
+        }
     } else {
         return xaObjWasmLocalSet(xaBeWasmLoc(name, fx_2), xaBeWasmConv(from, xaBeWasmLvt(name, fx_2), acc))
     }
@@ -4668,7 +4674,10 @@ func xaBeWasmSetPre(_ name: Any?, _ sk: Any?, _ from: Any?, _ fx_2: Any?, _ acc:
 /// Store i64 value already held in Wasm local `src-loc` into destination `name` (direct slot store when slot-resident).
 func xaBeWasmSetFromLocal(_ name: Any?, _ srcLoc: Any?, _ fx_2: Any?, _ acc: Any?) -> Any? {
     let sk = xaBeWasmSlotOf(name, fx_2)
-    if sk != nil {
+    let wf = xaBeWasmWslotId(sk, fx_2)
+    if wf != nil {
+        return xaObjWasmCall(wf, xaObjWasmLocalGet(srcLoc, acc))
+    } else if sk != nil {
         return xaObjWasmMem(55, 3, 8 * sk, xaObjWasmLocalGet(srcLoc, xaObjWasmLocalGet(fx_2["tsb"], acc)))
     } else {
         return xaObjWasmLocalSet(
@@ -4931,8 +4940,9 @@ func xaBeWasmPeepExtZ(_ rest: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Match `if 64; br L; end` -> `br_if (L - 1)` when `L >= 1` or `drop` when `L == 0`, preserving `(dbg src)` markers.
-func xaBeWasmPeepIfBr(_ rest: Any?, _ acc: Any?) -> Any? {
+/// Match `if 64; br L; end` -> splice `br_if 0` back onto input when `L == 1` (enabling `brif0-br` fusion),
+/// else `br_if (L - 1)` when `L >= 2` or `drop` when `L == 0`, preserving `(dbg src)` markers.
+func xaBeWasmPeepIfBr(_ rest: Any?, _ prevOp: Any?, _ acc: Any?) -> Any? {
     if !(pairp(rest) && !pairp(rest.0) && rest.0 == 64) {
         return nil
     } else {
@@ -4947,9 +4957,11 @@ func xaBeWasmPeepIfBr(_ rest: Any?, _ acc: Any?) -> Any? {
             let r2 = sk2.0
             if (pairp(r2) && !pairp(r2.0) && r2.0 == 11) {
                 if lvl == 0 {
-                    return (r2.1, (26, sk2.1))
+                    return [r2.1, nil, (26, sk2.1)]
+                } else if lvl == 1 {
+                    return [(13, (0, r2.1)), prevOp, sk2.1]
                 } else {
-                    return (r2.1, xaObjWasmBrIf(lvl - 1, sk2.1))
+                    return [r2.1, nil, xaObjWasmBrIf(lvl - 1, sk2.1)]
                 }
             } else {
                 return nil

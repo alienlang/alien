@@ -2629,9 +2629,7 @@
                   (xa-be-wasm-peep-ext-dup op rest acc))
                  ((or (fx= op 91) (fx= op 92) (fx= op 97) (fx= op 98))
                   (xa-be-wasm-peep-feq-eqz op rest acc))
-                 ((fx= op 4)
-                  (let ((m0 (xa-be-wasm-peep-if-br rest acc)))
-                    (if (null m0) nil (list (car m0) nil (cdr m0)))))
+                 ((fx= op 4) (xa-be-wasm-peep-if-br rest prev-op acc))
                  ((fx= op 13)
                   (let ((m0 (xa-be-wasm-peep-brif0-br rest cstk prev-op acc)))
                     (if (null m0) nil (list (car m0) nil (cdr m0)))))
@@ -2648,9 +2646,12 @@
          ((xa-be-wasm-peep-pure-push-p op)
           (let* ((after (car (xa-obj-wasm-pp-copy-imm op rest nil)))
                  (sk (xa-obj-wasm-pp-skip-dbg after acc))
-                 (r (car sk)))
-            (if (and (pairp r) (not (pairp (car r))) (fx= (car r) 26))
-              (xa-be-wasm-peep-bytes (cdr r) nil cstk (cdr sk))
+                 (r (car sk))
+                 (pd (if (and (pairp r) (not (pairp (car r))) (fx= (car r) 26))
+                       (cons (cdr r) (cdr sk))
+                       (xa-be-wasm-peep-push-drop after acc))))
+            (if (not (null pd))
+              (xa-be-wasm-peep-bytes (car pd) nil cstk (cdr pd))
               (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
                 (xa-be-wasm-peep-bytes (car cp) nil cstk (cdr cp))))))
          (t
@@ -2665,8 +2666,9 @@
 
 ;; Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 (def xa-be-wasm-peep-opt (body np)
-  (let* ((cnt (xa-be-wasm-peep-count body (map) (map) (map)))
-         (b1 (xa-be-wasm-peep-dead-rw body np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil))
+  (let* ((b0 (xa-be-wasm-peep-copy-fwd body np))
+         (cnt (xa-be-wasm-peep-count b0 (map) (map) (map)))
+         (b1 (xa-be-wasm-peep-dead-rw b0 np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil))
          (b2 (xa-be-wasm-peep-bytes b1 nil nil nil)))
     (xa-be-wasm-peep-dead-blocks b2)))
 
@@ -2907,14 +2909,16 @@
            (f (cond ((null c) nil) ((fx< c np) c) (t (get lmap c)))))
       (xa-be-wasm-clr-compose-lmap (cdr ks) cmap (if (null f) lmap (put lmap k f)) np))))
 
-;; Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
-(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn)
+;; Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
+(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn stub-m)
   (let* ((np (xa-obj-wasm-len (nth 1 r)))
-         (res0 (xa-be-wasm-resolve-body (nth 4 r) amap thunks nil))
-         (res1 (xa-be-wasm-peep-opt res0 np))
+         (res0 (xa-be-wasm-peep-opt (xa-be-wasm-resolve-body (nth 4 r) amap thunks nil) np))
+         (fnm (nth 0 r))
+         (res1 (if (and (stringp fnm) (string-eq-at fnm 0 "__wasm_")) res0
+                 (xa-be-wasm-peep-stub-loads res0 stub-m (not (and (stringp fnm) (string-eq-at fnm 0 "rt_"))))))
          (rw (xa-obj-wasm-pp-body-rw res1 np (nth 3 r) (nth 2 r) trap-fn))
          (cp (xa-be-wasm-color-locals-map (car rw) np (nth 1 r) (nth 3 r)))
-         (crev (xa-be-wasm-post-color-peep (car cp)))
+         (crev (xa-be-wasm-pcp-ext (xa-be-wasm-post-color-peep (car cp)) np stub-m))
          (cmap (cdr cp))
          (lr (xa-obj-wasm-pp-relocal crev np (nth 3 r)))
          (nspec (if (pairp (cdr (cdr (cdr (cdr (cdr r)))))) (nth 5 r) nil))
@@ -2936,17 +2940,17 @@
             (cons (cons w (list pos (car tr) r)) witems) (fx+ live-cnt 1) (cons (nth 0 r) names)))))))
 
 ;; Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
-(def- xa-be-wasm-finish-loop (items amap thunks trap-fn acc)
+(def- xa-be-wasm-finish-loop (items amap thunks trap-fn stub-m acc)
   (if (null items)
     (reverse acc)
     (let ((it (car items)))
-      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn
-        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn)) acc)))))
+      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn stub-m
+        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn stub-m)) acc)))))
 
 ;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 (def xa-be-wasm-finish-chunk (task)
   (let ((sh (cdr task)))
-    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) nil)))
+    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) nil)))
 
 ;; Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
 (def- xa-be-wasm-finish-assemble (pos total live-pairs acc)
@@ -2959,7 +2963,9 @@
 
 ;; Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 (def xa-be-wasm-finish-funcs-live-par (recs idx thunk-base live-seen amap mc)
-  (let* ((prep (xa-be-wasm-finish-prep recs idx thunk-base live-seen mc 0 nil 0 nil))
+  (let* ((stub-m (xa-be-wasm-stub-peep-map mc))
+         (seen2 (xa-be-wasm-stub-peep-live stub-m live-seen))
+         (prep (xa-be-wasm-finish-prep recs idx thunk-base seen2 mc 0 nil 0 nil))
          (mc2 (nth 0 prep))
          (names (nth 1 prep))
          (witems (nth 2 prep))
@@ -2970,9 +2976,9 @@
          (nw (xa-be-wasm-choose-workers live-cnt mc2))
          (live-pairs
            (if (or (fx< live-cnt 16) (fx<= nw 1))
-             (xa-be-wasm-finish-loop (xa-be-wasm-strip-weights witems nil) amap thunks trap-fn nil)
+             (xa-be-wasm-finish-loop (xa-be-wasm-strip-weights witems nil) amap thunks trap-fn stub-m nil)
              (let* ((buckets (xa-air-opt-par-lpt-buckets witems nw))
-                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn) nil))
+                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn stub-m) nil))
                     (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
                (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
     (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))

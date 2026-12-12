@@ -363,7 +363,7 @@ def xa_be_wasm_pro(fx, mc, acc):
             )
         elif al_truthy(out_p):
             pinfo = xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc)
-            a0 = xa_be_wasm_asm(acc, i32(tot), i32(rb), i32(n), call(nth(0, pinfo)))
+            a0 = xa_be_wasm_asm(acc, i32(rb), i32(n), call(nth(0, pinfo)))
             if ((rb > 0) and (al_len(fx.get("alloca")) > 0)):
                 return xa_be_wasm_asm(a0, ltee(fx.get("tsb")), i32(rb), op(107), lset(fx.get("tlow")))
             else:
@@ -1675,27 +1675,24 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
     ng = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "noguard")
     ssp_only = (
         (
-            al_bool((not al_truthy(rt_p))) and
+            al_bool((not al_truthy(has_hnd))) and
             (
-                al_bool((not al_truthy(has_hnd))) and
+                al_bool((not al_truthy(nth(3, scan)))) and
                 (
-                    al_bool((not al_truthy(nth(3, scan)))) and
+                    al_bool(al_num_eq(al_wrap((k + s)), 0)) and
                     (
-                        al_bool(al_num_eq(al_wrap((k + s)), 0)) and
+                        al_bool(al_num_eq(r, 0)) and
                         (
-                            al_bool(al_num_eq(r, 0)) and
+                            al_bool((nat > 0)) and
                             (
-                                al_bool((nat > 0)) and
+                                al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_nat_ng" if al_truthy(ng) else "__wasm_pro_nat"), mc) is None))) and
                                 (
-                                    al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_nat_ng" if al_truthy(ng) else "__wasm_pro_nat"), mc) is None))) and
+                                    al_bool((not (xa_be_wasm_fn_info("__wasm_epi", mc) is None))) and
                                     (
-                                        al_bool((not (xa_be_wasm_fn_info("__wasm_epi", mc) is None))) and
+                                        al_bool((not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None))) and
                                         (
-                                            al_bool((not (xa_be_wasm_fn_info("__wasm_epi1", mc) is None))) and
-                                            (
-                                                al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc) is None))) and
-                                                al_bool((not (xa_be_wasm_fn_info(("__wasm_pro0_ng" if al_truthy(ng) else "__wasm_pro0"), mc) is None)))
-                                            )
+                                            al_bool((not (xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc) is None))) and
+                                            al_bool((not (xa_be_wasm_fn_info(("__wasm_pro0_ng" if al_truthy(ng) else "__wasm_pro0"), mc) is None)))
                                         )
                                     )
                                 )
@@ -1816,7 +1813,7 @@ def xa_be_wasm_mk_fx(fn, dm, flm, rt_p, mc):
         (
             lambda ng_2:
                 (
-                    xa_be_wasm_slot_fidx_map("__wasm_w", 0, 12, mc, {})
+                    xa_be_wasm_slot_fidx_map("__wasm_w", 0, 16, mc, {})
                     if (al_truthy(framed) and
                         (not al_truthy(has_hnd)) and
                         al_truthy(xa_be_wasm_o(mc, "compact")) and
@@ -3156,7 +3153,7 @@ def xa_be_wasm_stamp_imm_fns(fns, imm_fns, empty_ng, acc):
         )
         return xa_be_wasm_stamp_imm_fns(tail(fns), imm_fns, empty_ng, cons(fn1, acc))
 
-# Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i64(fp - 8)`),
+# Recompute cached `$g_tsb` from restored `$fp` (0 when `$fp == 0`, else `(fp - 8) - 8 * load_i32(fp - 8)`),
 # using i32 scratch local `tmp` so unwind/host-return/reset paths never leave `$g_tsb` pointing at an unwound frame.
 def xa_be_wasm_sync_tsb_from_fp(tmp, acc):
     return xa_be_wasm_asm(
@@ -3168,11 +3165,9 @@ def xa_be_wasm_sync_tsb_from_fp(tmp, acc):
         lget(tmp),
         i32(8),
         op(107),
+        ltee(tmp),
         lget(tmp),
-        i32(8),
-        op(107),
-        mem(41, 3, 0),
-        op(167),
+        mem(40, 2, 0),
         i32(3),
         op(116),
         op(107),
@@ -3460,16 +3455,16 @@ def xa_be_wasm_nat_patch_spec(fx, mc):
         )
         return [sym("ssp"), nat, 0, 0, pf, ef, None]
     elif al_truthy(xa_be_wasm_o(mc, "compact")):
-        n = fx.get("N")
         rb0 = fx.get("rb-alloca")
         pf = nth(0, xa_be_wasm_fn_info(("__wasm_pro_ng" if al_truthy(ng) else "__wasm_pro"), mc))
+        pvi = xa_be_wasm_fn_info(("__wasm_pro_v_ng" if al_truthy(ng) else "__wasm_pro_v"), mc)
         return [
             sym("pro"),
             nat,
-            al_wrap((al_wrap((8 * al_wrap((n + 2)))) + rb0)),
+            0,
             rb0,
             pf,
-            None,
+            (None if (pvi is None) else nth(0, pvi)),
             al_bool((al_len(fx.get("alloca")) > 0))
         ]
     else:
@@ -3580,59 +3575,60 @@ def xa_be_wasm_pn_ssp(xs, old, new, pf, ef, pcnt, acc):
         cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
         return xa_be_wasm_pn_ssp(head(cp), old, new, pf, ef, pcnt, tail(cp))
 
-# Patch `'pro` prologue `i32.const old-tot; i32.const old-rb; i32.const n; call pro` (+ alloca sub if `has-al`).
+# Patch `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca sub if `has-al`).
 # local
-def xa_be_wasm_pn_pro(xs, old_tot, old_rb, new_tot, new_rb, pf, has_al, acc):
+def xa_be_wasm_pn_pro(xs, old_rb, new_rb, pf, pfv, has_al, acc):
     if (xs is None):
         return None
     elif pairp(head(xs)):
-        return xa_be_wasm_pn_pro(tail(xs), old_tot, old_rb, new_tot, new_rb, pf, has_al, cons(head(xs), acc))
+        return xa_be_wasm_pn_pro(tail(xs), old_rb, new_rb, pf, pfv, has_al, cons(head(xs), acc))
     elif al_num_eq(head(xs), 65):
-        m1 = xa_be_wasm_pn_i32(xs, old_tot, None)
-        if (m1 is None):
+        m2 = xa_be_wasm_pn_i32(xs, old_rb, None)
+        if (m2 is None):
             cp = xa_obj_wasm_pp_copy_imm(65, tail(xs), cons(65, acc))
-            return xa_be_wasm_pn_pro(head(cp), old_tot, old_rb, new_tot, new_rb, pf, has_al, tail(cp))
+            return xa_be_wasm_pn_pro(head(cp), old_rb, new_rb, pf, pfv, has_al, tail(cp))
         else:
-            m2 = xa_be_wasm_pn_i32(head(m1), old_rb, None)
-            if (m2 is None):
+            sk3 = xa_be_wasm_pn_dbg(head(m2), None)
+            r3 = head(sk3)
+            sl3 = (
+                xa_be_wasm_peep_sleb(tail(r3), 0, 1)
+                if (pairp(r3) and (not pairp(head(r3))) and al_num_eq(head(r3), 65))
+                else None
+            )
+            m4a = (None if (sl3 is None) else xa_be_wasm_pn_call(tail(sl3), pf, None))
+            m4b = (
+                None
+                if ((not (m4a is None)) or (sl3 is None) or (pfv is None))
+                else xa_be_wasm_pn_call(tail(sl3), pfv, None)
+            )
+            m4 = (m4a if (not (m4a is None)) else m4b)
+            cf = (pf if (not (m4a is None)) else pfv)
+            if (m4 is None):
                 cp = xa_obj_wasm_pp_copy_imm(65, tail(xs), cons(65, acc))
-                return xa_be_wasm_pn_pro(head(cp), old_tot, old_rb, new_tot, new_rb, pf, has_al, tail(cp))
+                return xa_be_wasm_pn_pro(head(cp), old_rb, new_rb, pf, pfv, has_al, tail(cp))
             else:
-                sk3 = xa_be_wasm_pn_dbg(head(m2), None)
-                r3 = head(sk3)
-                sl3 = (
-                    xa_be_wasm_peep_sleb(tail(r3), 0, 1)
-                    if (pairp(r3) and (not pairp(head(r3))) and al_num_eq(head(r3), 65))
-                    else None
-                )
-                m4 = (None if (sl3 is None) else xa_be_wasm_pn_call(tail(sl3), pf, None))
-                if (m4 is None):
-                    cp = xa_obj_wasm_pp_copy_imm(65, tail(xs), cons(65, acc))
-                    return xa_be_wasm_pn_pro(head(cp), old_tot, old_rb, new_tot, new_rb, pf, has_al, tail(cp))
+                a2 = xa_obj_wasm_i32_const(new_rb, xa_be_wasm_pcp_emit_dbg(reverse(tail(m2)), acc))
+                a3 = xa_obj_wasm_i32_const(head(sl3), xa_be_wasm_pcp_emit_dbg(reverse(tail(sk3)), a2))
+                a4 = cons([sym("call"), 16, cf], xa_be_wasm_pcp_emit_dbg(reverse(tail(m4)), a3))
+                if (not al_truthy(has_al)):
+                    return xa_rev_prepend(head(m4), a4)
                 else:
-                    a1 = xa_obj_wasm_i32_const(new_tot, xa_be_wasm_pcp_emit_dbg(reverse(tail(m1)), acc))
-                    a2 = xa_obj_wasm_i32_const(new_rb, xa_be_wasm_pcp_emit_dbg(reverse(tail(m2)), a1))
-                    a3 = xa_obj_wasm_i32_const(head(sl3), xa_be_wasm_pcp_emit_dbg(reverse(tail(sk3)), a2))
-                    a4 = cons([sym("call"), 16, pf], xa_be_wasm_pcp_emit_dbg(reverse(tail(m4)), a3))
-                    if (not al_truthy(has_al)):
-                        return xa_rev_prepend(head(m4), a4)
-                    else:
-                        sk5 = xa_be_wasm_pn_dbg(head(m4), a4)
-                        r5 = head(sk5)
-                        if (pairp(r5) and
-                            pairp(head(r5)) and
-                            al_eq(head(head(r5)), sym("loc")) and
-                            al_num_eq(nth(1, head(r5)), 34)):
-                            m6 = xa_be_wasm_pn_i32(tail(r5), old_rb, cons(head(r5), tail(sk5)))
-                            if (m6 is None):
-                                return None
-                            else:
-                                return xa_rev_prepend(head(m6), xa_obj_wasm_i32_const(new_rb, tail(m6)))
-                        else:
+                    sk5 = xa_be_wasm_pn_dbg(head(m4), a4)
+                    r5 = head(sk5)
+                    if (pairp(r5) and
+                        pairp(head(r5)) and
+                        al_eq(head(head(r5)), sym("loc")) and
+                        al_num_eq(nth(1, head(r5)), 34)):
+                        m6 = xa_be_wasm_pn_i32(tail(r5), old_rb, cons(head(r5), tail(sk5)))
+                        if (m6 is None):
                             return None
+                        else:
+                            return xa_rev_prepend(head(m6), xa_obj_wasm_i32_const(new_rb, tail(m6)))
+                    else:
+                        return None
     else:
         cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc))
-        return xa_be_wasm_pn_pro(head(cp), old_tot, old_rb, new_tot, new_rb, pf, has_al, tail(cp))
+        return xa_be_wasm_pn_pro(head(cp), old_rb, new_rb, pf, pfv, has_al, tail(cp))
 
 # Refine `nat` frame reservation in post-coloring reversed body `crev` using exact emitted Wasm var count `3*np + nloc`.
 def xa_be_wasm_patch_nat(crev, np, nloc, spec):
@@ -3648,7 +3644,7 @@ def xa_be_wasm_patch_nat(crev, np, nloc, spec):
             patched = (
                 xa_be_wasm_pn_ssp(reverse(crev), old_nat, exact_nat, nth(4, spec), nth(5, spec), 0, None)
                 if al_eq(kind, sym("ssp"))
-                else xa_be_wasm_pn_pro(reverse(crev), al_wrap((nth(2, spec) + old_nat)), al_wrap((nth(3, spec) + old_nat)), al_wrap((nth(2, spec) + exact_nat)), al_wrap((nth(3, spec) + exact_nat)), nth(4, spec), nth(6, spec), None)
+                else xa_be_wasm_pn_pro(reverse(crev), al_wrap((nth(3, spec) + old_nat)), al_wrap((nth(3, spec) + exact_nat)), nth(4, spec), nth(5, spec), nth(6, spec), None)
             )
             if (patched is None):
                 return crev
