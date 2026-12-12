@@ -1634,14 +1634,15 @@
   ;; Fills a freshly allocated unique vector in forward order from a validated CBOR item list.
   (def- (to-json-vec a) ((xs (list CborVal)) (dst (!vec a)) (idx i64)) -> (values (vec a) i64)
     (if (null xs) (values (let ((done dst)) done) 0)
-      (bind ((v a) (err i64)) (to-json (car xs))
-        (if (fx< err 0) (values #() err) (to-json-vec (cdr xs) (put dst idx v) (fx+ idx 1))))))
+      (bind (v (err i64)) (to-json (car xs))
+        (if (fx< err 0) (values #() err) (to-json-vec (cdr xs) (put dst idx (narrow v)) (fx+ idx 1))))))
   ;; Builds a flat JSON vector of known length n without intermediate lists or apply vec.
   (def- (json-items a) ((xs (list CborVal)) (n i64)) -> (values (vec a) i64)
     (if (or (fx= n 0) (null xs)) (values #() 0)
-      (bind ((v0 a) (err i64)) (to-json (car xs))
-        (cond ((fx< err 0) (values #() err)) ((null (cdr xs)) (values (vec v0) 0))
-              (t (to-json-vec (cdr xs) (vec-make n v0) 1))))))
+      (bind (v0 (err i64)) (to-json (car xs))
+        (let (((v0t a) (narrow v0)))
+          (cond ((fx< err 0) (values #() err)) ((null (cdr xs)) (values (vec v0t) 0))
+                (t (to-json-vec (cdr xs) (vec-make n v0t) 1)))))))
   ;; Rejects non-text or duplicate keys rather than silently coalescing them.
   (def- (json-entries a) ((es (list (pair CborVal CborVal))) (out (map str a))) -> (values (map str a) i64)
     (if (null es) (values out 0)
@@ -1649,8 +1650,8 @@
         (match (car e)
           ((CText _ s)
            (if (has out s) (values out -28)
-             (bind ((v a) (err i64)) (to-json (cdr e))
-               (if (fx< err 0) (values out err) (json-entries (cdr es) (put out s v))))))
+             (bind (v (err i64)) (to-json (cdr e))
+               (if (fx< err 0) (values out err) (json-entries (cdr es) (put out s (narrow v)))))))
           (_ (values out -29))))))
   ;; Translates the lossless JSON subset after checking the CBOR value and its budgets.
   (def- (to-json a) ((v CborVal)) -> (values a i64)
@@ -1660,8 +1661,8 @@
       ((CFloat _ f _) (if (finite? f) (values (narrow f) 0) (values (narrow nil) -30)))
       ((CBool _ b) (values (narrow (if b (json/json-true) (json/json-false))) 0))
       ((CNull _) (values (narrow (json/json-null)) 0))
-      ((CArray _ xs n _ _) (bind ((arr (vec a)) (err i64)) (json-items xs n) (values (narrow arr) err)))
-      ((CMap _ es _ _ _) (bind ((obj (map str a)) (err i64)) (json-entries es (map)) (values (narrow obj) err)))
+      ((CArray _ xs n _ _) (bind (arr (err i64)) (json-items xs n) (values (narrow arr) err)))
+      ((CMap _ es _ _ _) (bind (obj (err i64)) (json-entries es (map)) (values (narrow obj) err)))
       ((CTag _ _ _ _ _ _) (match (cbor-bignum-value v) ((res/Some x) (values x 0)) (_ (values (narrow nil) -31))))
       (_ (values (narrow nil) -32))))
   ;; Preflights the total magnitude work before converting any BigNum; returns negative code on error.
@@ -1688,7 +1689,7 @@
       (if (fx< rem 0) (res/Err (err-msg rem))
         (let ((mg (if (fx= (fxand fl 4) 0) 0 (check-json-mags x 65536))))
           (if (fx< mg 0) (res/Err (err-msg mg))
-            (bind ((out b) (err i64)) (to-json x) (if (fx< err 0) (res/Err (err-msg err)) (res/Ok out))))))))
+            (bind (out (err i64)) (to-json x) (if (fx< err 0) (res/Err (err-msg err)) (res/Ok (narrow out)))))))))
   ;; Error return helper for JSON-to-CBOR conversion carrying the lazy BigNum power table slot.
   (def- (bad-fj a) ((code i64)) -> (values CborVal i64 i64 i64 (? (vec a))) (values (CNull 'cbor-record) code 0 0 nil))
   ;; Converts vectors under shared wire, item, magnitude, and lazy BigNum power-table budgets.
