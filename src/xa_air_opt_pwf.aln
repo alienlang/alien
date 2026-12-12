@@ -1019,7 +1019,7 @@
                           (b1 (xa-air-fn-blocks fn1)) (fn2 (xa-air-pwf-run fn1 b1 (vec-len b1) ro-fns)))
                      (if (eq fn2 fn1) fn fn2)))))
          (nm (str (xa-air-fn-name res))))
-    (if (and (xa-air-opt-loop-enabled-p res) (equal nm (xa-air-opt-kd-base-nm nm)))
+    (if (and (xa-air-opt-loop-enabled-p res) (equal nm (xa-air-opt-kd-pwf-owner res nm)))
       (xa-air-opt-l-shl-factor-fn res) res)))
 
 (def xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))
@@ -2724,15 +2724,18 @@
          (hr (xa-air-ipa-hrel-mod fns data)))
     (if (null hr) sr (cons (put (car sr) '__hrel_ipa__ hr) (cdr sr)))))
 
-;; Strip trailing `"__pwf"` suffix from a PTW twin function name to match its base function's closed-world IPA key.
-(def- xa-air-opt-kd-base-nm (nm)
+;; Return base function name only when `fn` is a compiler-generated `<base>__pwf` PTW twin (verified via `ipa-owner`), else `nm`.
+(def- xa-air-opt-kd-pwf-owner (fn nm)
   (let ((n (len nm)))
-    (if (and (fx> n 5) (string-eq-at nm (fx- n 5) "__pwf")) (substring nm 0 (fx- n 5)) nm)))
+    (if (and (fx> n 5) (string-eq-at nm (fx- n 5) "__pwf"))
+      (let ((base (substring nm 0 (fx- n 5))))
+        (if (equal (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-owner") (cons t base)) base nm))
+      nm)))
 
 ;; Apply `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp and AIR-H relational/range seeds if present) to one AIR-L function `fn`.
 (def xa-air-opt-kd-apply-one (fn kd-ctx)
   (if (null kd-ctx) fn
-    (let* ((nm (str (xa-air-fn-name fn))) (bnm (xa-air-opt-kd-base-nm nm))
+    (let* ((nm (str (xa-air-fn-name fn))) (bnm (xa-air-opt-kd-pwf-owner fn nm))
            (ok-esc (and (not (has (car kd-ctx) nm)) (not (has (car kd-ctx) bnm))))
            (ok-ml (and ok-esc (xa-air-opt-kd-mod-local-ok-p fn)))
            (fn1 (if (or (not ok-ml) (fx= (map-len (cdr kd-ctx)) 0) (not (has (cdr kd-ctx) nm))) fn
@@ -2741,7 +2744,7 @@
                       (let ((f0 (xa-air-opt-kd-fn-seeded fn tup)))
                         (if (eq f0 fn) fn (xa-air-opt-kd-stamp-fix-fn f0 tup)))
                       fn))))
-           (hr (if (and ok-esc (or ok-ml (not (equal nm bnm)))) (get (car kd-ctx) '__hrel_ipa__) nil)))
+           (hr (if ok-ml (get (car kd-ctx) '__hrel_ipa__) nil)))
       (if (null hr) fn1 (xa-air-ipa-hrel-apply-one fn1 bnm hr)))))
 
 ;; Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
