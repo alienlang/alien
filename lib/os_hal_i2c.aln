@@ -120,13 +120,14 @@
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct I2cRegSpec (off i64) (width i64) (rw i64) (readback bool))
 
-  ;; Ceiling integer division for positive a, b.
+  ;; Overflow-free ceiling integer division for non-negative a and positive b.
   (def- ceil-div ((a i64) (b i64)) -> i64
-    (fx/ (fx+ a (fx- b 1)) b))
+    (if (or (fx<= a 0) (fx<= b 0)) 0 (fx+ (fx/ (fx- a 1) b) 1)))
 
   ;; Compute DesignWare SCL (vec hcnt lcnt) respecting tLOW minima and DW internal overhead; (vec 0 0) if invalid.
   (def i2c-dw-counts ((clk i64) (bus i64)) -> (vec i64)
-    (if (or (fx<= clk 0) (not (or (fx= bus (I2C-SPEED-STD)) (fx= bus (I2C-SPEED-FAST)))))
+    (if (or (fx<= clk 0) (not (or (fx= bus (I2C-SPEED-STD)) (fx= bus (I2C-SPEED-FAST))))
+            (fx> clk (fx* bus 131080)))
       (vec 0 0)
       (let* ((tlow-num (if (fx= bus (I2C-SPEED-FAST)) 13 47))
              (lcnt (fx- (ceil-div (fx* clk tlow-num) 10000000) 1))

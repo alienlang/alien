@@ -85,10 +85,15 @@
   (def ej-le ((x i64) (n i64)) -> str
     (sub (bytes-u64 x) 0 n))
 
-  ;; Decode at most seven little-endian bytes after the caller checks bounds.
+  ;; Tail-recursive loop decoding n little-endian bytes from s[off..off+n) (O(1) stack).
+  (def- ej-uint-loop ((s str) (off i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (ej-uint-loop s off (fx+ i 1) n (fxor acc (fxshl (byte s (fx+ off i)) (fxshl i 3))))))
+
+  ;; Decode 0..7 little-endian bytes from s at off (0 on invalid width or out-of-bounds range).
   (def ej-uint ((s str) (off i64) (n i64)) -> i64
-    (if (fx= n 0) 0
-      (fxor (byte s off) (fxshl (ej-uint s (fx+ off 1) (fx- n 1)) 8))))
+    (if (or (fx<= n 0) (fx> n 7) (fx< off 0) (fx> off (len s)) (fx> n (fx- (len s) off)))
+      0
+      (ej-uint-loop s off 0 n 0)))
 
   ;; Validate bounded products before computing lane addresses and snapshot limits.
   (def ej-geometry-ok-p ((g EjGeometry)) -> bool
@@ -700,9 +705,15 @@
     (let* ((xs (append (ejreplay-torn r) (ejreplay-open r))) (n (ejgeometry-units (ejreplay-geometry r))))
       (if (null (filter-block xs b)) (list (cons nil (cons 0 n))) (unit-runs xs b 1 n 0 (in-ext-p xs b 0) nil))))
 
+  ;; Tail-recursive filter collecting extents of block b (O(1) stack).
+  (def- filter-block-loop ((xs (list EjExtent)) (b i64) (acc (list EjExtent))) -> (list EjExtent)
+    (cond ((null xs) (reverse acc))
+          ((fx= (ejextent-block (car xs)) b) (filter-block-loop (cdr xs) b (cons (car xs) acc)))
+          (t (filter-block-loop (cdr xs) b acc))))
+
   ;; Extents of block b only.
   (def- filter-block ((xs (list EjExtent)) (b i64)) -> (list EjExtent)
-    (cond ((null xs) nil) ((fx= (ejextent-block (car xs)) b) (cons (car xs) (filter-block (cdr xs) b))) (t (filter-block (cdr xs) b))))
+    (filter-block-loop xs b nil))
 
   ;; True iff every logical block is FRESH with zero torn, open or pending extents (genesis precondition).
   (def ej-all-fresh-p ((r EjReplay) (i i64)) -> bool
@@ -719,13 +730,19 @@
   (def ej-used-len ((s str) (lo i64) (i i64)) -> i64
     (cond ((fx<= i lo) lo) ((not (fx= (byte s (fx- i 1)) 255)) i) (t (ej-used-len s lo (fx- i 1)))))
 
-  ;; Round x up to a multiple of q, capped at lim.
+  ;; Round x up to a multiple of q, capped at lim (overflow-safe & guards q <= 0).
   (def ej-round-up ((x i64) (q i64) (lim i64)) -> i64
-    (let ((r (fx* q (fx/ (fx+ x (fx- q 1)) q)))) (if (fx> r lim) lim r)))
+    (cond ((fx<= q 0) (if (fx> x lim) lim x))
+          ((fx<= x 0) (if (fx> 0 lim) lim 0))
+          (t (let ((k (fx+ (fx/ (fx- x 1) q) 1)))
+               (if (fx> k (fx/ lim q)) lim (fx* q k))))))
 
-  ;; Pad s with 0xFF to a whole number of q-byte program units.
+  ;; Pad s with 0xFF to a whole number of q-byte program units (no-op if q <= 0).
   (def ej-pad-to ((s str) (q i64)) -> str
-    (cat s (ej-fill-byte 255 (fx- (fx* q (fx/ (fx+ (len s) (fx- q 1)) q)) (len s)))))
+    (let ((n (len s)))
+      (if (or (fx<= q 0) (fx= n 0))
+        s
+        (let ((rem (fxmod n q))) (if (fx= rem 0) s (cat s (ej-fill-byte 255 (fx- q rem))))))))
 
   ;; Expose packed block state (state + 4 * cert_from) for bounded callers.
   (def ej-block-state ((r EjReplay) (b i64)) -> i64 (block-state r b))
@@ -759,23 +776,39 @@
            (lo (fx+ (at (ejreplay-base r) (fx- n 1)) 1)))
       (if (fx>= lo phys) nil (spares-loop r lo phys nil))))
 
+  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
+  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion of integer x into sorted unique list xs (O(1) stack).
+  (def- ins-i64-loop ((x i64) (xs (list i64)) (pre (list i64))) -> (list i64)
+    (cond ((null xs) (rev-app-i64 pre (list x)))
+          ((fx= x (car xs)) (rev-app-i64 pre xs))
+          ((fx< x (car xs)) (rev-app-i64 pre (cons x xs)))
+          (t (ins-i64-loop x (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert one integer into a sorted list without duplicates.
   (def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
-    (cond ((null xs) (list x))
-          ((fx= x (car xs)) xs)
-          ((fx< x (car xs)) (cons x xs))
-          (t (cons (car xs) (ins-i64 x (cdr xs))))))
+    (ins-i64-loop x xs nil))
 
   ;; Sort a bounded list of integer keys in ascending order.
   (def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
 
+  ;; Reverse-prepend EjExtent list rev onto tail in O(1) stack.
+  (def- rev-app-ext ((rev (list EjExtent)) (tail (list EjExtent))) -> (list EjExtent)
+    (if (null rev) tail (rev-app-ext (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive insertion of extent x into sorted unique list xs (O(1) stack).
+  (def- ins-ext-loop ((x EjExtent) (xs (list EjExtent)) (pre (list EjExtent))) -> (list EjExtent)
+    (cond ((null xs) (rev-app-ext pre (list x)))
+          ((equal x (car xs)) (rev-app-ext pre xs))
+          ((extent-lt x (car xs)) (rev-app-ext pre (cons x xs)))
+          (t (ins-ext-loop x (cdr xs) (cons (car xs) pre)))))
+
   ;; Insert one extent into canonical logical/offset order without duplicates.
   (def- ins-ext ((x EjExtent) (xs (list EjExtent))) -> (list EjExtent)
-    (cond ((null xs) (list x))
-          ((equal x (car xs)) xs)
-          ((extent-lt x (car xs)) (cons x xs))
-          (t (cons (car xs) (ins-ext x (cdr xs))))))
+    (ins-ext-loop x xs nil))
 
   ;; Sort torn extents canonically before snapshot encoding.
   (def- sort-exts ((xs (list EjExtent)) (acc (list EjExtent))) -> (list EjExtent)
@@ -1020,7 +1053,7 @@
     (let* ((eb (ej-block-bytes g)) (lb (fx* (fx/ (ejgeometry-segment-blocks g) 2) eb))
            (rel (fx- off (ejgeometry-pool-off g))) (idx (fx/ rel lb)) (pos (fxmod rel lb))
            (buf (get-or lanes idx "")))
-      (cond ((or (fx< rel 0) (fx> (fx+ pos n) lb)) (res/Err "ERR_IO"))
+      (cond ((or (fx< rel 0) (fx< n 0) (fx> n (fx- lb pos))) (res/Err "ERR_IO"))
             ((fx>= pos (len buf)) (res/Ok (ej-fill-byte 255 n)))
             (t (let* ((e0 (fx+ pos n)) (e1 (if (fx< e0 (len buf)) e0 (len buf))))
                  (res/Ok (cat (sub buf pos e1) (ej-fill-byte 255 (fx- e0 e1)))))))))
@@ -1262,36 +1295,39 @@
           ((fx<> (car xs) prev) (car xs))
           (t (first-failed-cand (cdr xs) prev))))
 
-  ;; Rotate into cand: erase lane A then lane B, then snapshot, START, CONFIRM, ACTIVE and LIVE per lane.
+  ;; Rotate into a non-worn candidate segment cand: erase lane A then B, then snapshot + handshake + commit.
   (def- rotate-into-seg ((e EjExec) (cand i64) (phase-out i64) (prior-df (map i64 bool)) (prior-new (list i64)) (ret (list i64)))
       -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((g (ejexec-geometry e)) (st (ejgeometry-stride g)) (k0 (fx* cand 2))
            (s0 (if (fx> (ejexec-seq e) (ejexec-high-water e)) (ejexec-seq e) (fx+ (ejexec-high-water e) 1)))
-           (ec (get-or (ejexec-seg-erase-counts e) cand 0)) (slim (eff-seg-wear-limit e)))
-      (if (or (and (fx> slim 0) (fx>= ec slim)) (fault-hit-p e "retire-seg" cand))
-        (rotate-loop (ej-exec-record-dev-fail (bump-step e) cand t) phase-out prior-df prior-new (cons cand ret))
-        (let ((e1 (bump-step (ejexec-with-seg-erase-counts (ejexec-with-pool-lanes e (put (ejexec-pool-lanes e) k0 ""))
-                               (put (ejexec-seg-erase-counts e) cand (fx+ ec 1))))))
-          (if (fault-hit-p e "rotate-after-erase" cand) (io-fail e1 nil t)
-            (let* ((e2 (bump-step (ejexec-with-pool-lanes e1 (put (ejexec-pool-lanes e1) (fx+ k0 1) ""))))
-                   (all-ret (append prior-new ret))
-                   (f-hdr (if (not (null ret)) (car ret) (first-failed-cand prior-new (ejexec-seg e))))
-                   (sr (ej-encode-snapshot-phase (with-retired (ejexec-replay e) all-ret) s0 cand f-hdr phase-out)))
-              (if (res/err-p sr) (io-fail e2 nil t)
-                (let ((hs (handshake-loop (ejexec-with-high-water e2 (fx+ s0 4)) cand
-                            (handshake-imgs st cand s0 1 (list (pad-stride (res/ok-val sr) st))) 0)))
-                  (if (res/err-p (cdr hs)) hs (rotate-commit (car hs) cand s0 prior-df ret))))))))))
+           (ec (get-or (ejexec-seg-erase-counts e) cand 0))
+           (e1 (bump-step (ejexec-with-seg-erase-counts (ejexec-with-pool-lanes e (put (ejexec-pool-lanes e) k0 ""))
+                            (put (ejexec-seg-erase-counts e) cand (fx+ ec 1))))))
+      (if (fault-hit-p e "rotate-after-erase" cand) (io-fail e1 nil t)
+        (let* ((e2 (bump-step (ejexec-with-pool-lanes e1 (put (ejexec-pool-lanes e1) (fx+ k0 1) ""))))
+               (all-ret (append prior-new ret))
+               (f-hdr (if (not (null ret)) (car ret) (first-failed-cand prior-new (ejexec-seg e))))
+               (sr (ej-encode-snapshot-phase (with-retired (ejexec-replay e) all-ret) s0 cand f-hdr phase-out)))
+          (if (res/err-p sr) (io-fail e2 nil t)
+            (let ((hs (handshake-loop (ejexec-with-high-water e2 (fx+ s0 4)) cand
+                        (handshake-imgs st cand s0 1 (list (pad-stride (res/ok-val sr) st))) 0)))
+              (if (res/err-p (cdr hs)) hs (rotate-commit (car hs) cand s0 prior-df ret))))))))
 
-  ;; Prepare one eligible target outside P, prior device_failed_segs, and step12 candidate-retired list, enforcing the 4-segment floor.
+  ;; Strictly self-tail-recursive loop preparing one eligible rotation target outside P, prior device_failed_segs,
+  ;; and worn/retired segments, enforcing the 4-segment floor in O(1) stack.
   (def- rotate-loop ((e EjExec) (phase-out i64) (prior-df (map i64 bool)) (prior-new (list i64)) (ret (list i64)))
       -> (pair EjExec (res/Result bool EjOpErr))
     (let* ((r (ejexec-replay e)) (sm (lanes-summary (ejexec-geometry e) (ejexec-pool-lanes e))))
       (if (res/err-p sm) (exec-err e 5 (res/err-err sm) (ht/DevErrClean (res/err-err sm) 0) nil nil t)
         (let* ((all-ret (append prior-new ret))
                (cand (next-candidate-seg r (ejexec-seg e) 1 (inventory all-ret (protected-set (res/ok-val sm) (ejexec-seg e))))))
-          (if (or (fx< (fx- (ej-healthy-segments r) (len all-ret)) 4) (fx< cand 0))
-            (exec-err e 3 "ERR_FLASH_WEAR" (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil)
-            (rotate-into-seg e cand phase-out prior-df prior-new ret))))))
+          (cond
+            ((or (fx< (fx- (ej-healthy-segments r) (len all-ret)) 4) (fx< cand 0))
+             (exec-err e 3 "ERR_FLASH_WEAR" (ht/DevErrClean "ERR_LIMIT" 0) nil nil nil))
+            ((or (let ((slim (eff-seg-wear-limit e))) (and (fx> slim 0) (fx>= (get-or (ejexec-seg-erase-counts e) cand 0) slim)))
+                 (fault-hit-p e "retire-seg" cand))
+             (rotate-loop (ej-exec-record-dev-fail (bump-step e) cand t) phase-out prior-df prior-new (cons cand ret)))
+            (t (rotate-into-seg e cand phase-out prior-df prior-new ret)))))))
 
   ;; Rotate to a fresh writer-live segment. Ok nil: T is live but hygiene left fewer than four segments,
   ;; so the caller may finish only a reserved pending recovery erase and must then stay read-only.
@@ -1418,7 +1454,56 @@
           (pick-cool-spare (cdr spares) ec lim p c)
           (pick-cool-spare (cdr spares) ec lim best bc)))))
 
-  ;; Shared bounded spare-retry erase execution (up to 4 attempts); skips already grown-bad mappings.
+  ;; Handle failed post-erase verify: returns (values retry? next-e res) so erase-attempt stays strictly self-tail-recursive.
+  (def- erase-verify-failed ((e EjExec) (tgt-p i64)) -> (values bool EjExec (res/Result EjEraseInfo EjOpErr))
+    (let* ((r1 (ejexec-replay e)) (g (ejexec-geometry e))
+           (already-bad (or (has (ejreplay-grown r1) tgt-p) (has (ejreplay-factory r1) tgt-p)))
+           (bad-full (fx>= (fx+ (len (map-keys (ejreplay-factory r1))) (len (map-keys (ejreplay-grown r1))))
+                           (fx- (ejgeometry-physical g) (ejgeometry-blocks g)))))
+      (if (or (ejexec-nor-mode e) (and (not already-bad) bad-full))
+        (let ((rf (exec-fail e 3 "ERR_FLASH_WEAR" (ht/DevErrIndeterminate "ERR_LIMIT" 0) t nil nil)))
+          (values nil (car rf) (cdr rf)))
+        (let ((rb (if already-bad (cons e (res/Ok t)) (append-direct e 6 tgt-p 0 0 t))))
+          (if (res/err-p (cdr rb))
+            (values nil (car rb) (res/Err (res/err-err (cdr rb))))
+            (values t (car rb) (res/Ok (make-ejeraseinfo nil nil 0 0))))))))
+
+  ;; Execute physical erase, verify a clean blank readback, then append DONE; returns (values retry? next-e res).
+  (def- erase-phys-step ((e EjExec) (blk i64) (old-p i64) (tgt-p i64))
+      -> (values bool EjExec (res/Result EjEraseInfo EjOpErr))
+    (let* ((g (ejexec-geometry e)) (eb (ej-block-bytes g)) (sb (ejexec-store-blocks e)))
+      (cond
+        ((not (ej-admit-op 3 g (fx* tgt-p eb) eb (ejexec-ppage e) nil nil nil nil))
+         (let ((rf (exec-fail e 5 "ERR_ARG" (ht/DevErrIndeterminate "ERR_ARG" 0) t nil nil))) (values nil (car rf) (cdr rf))))
+        ((let ((ps (map-keys (ejreplay-pending (ejexec-replay e)))))
+           (not (and (not (null ps)) (null (cdr ps)) (ej-key-op4-ok-p blk (car ps) t))))
+         (let ((rf (exec-fail e 5 "ERR_KIND" (ht/DevErrClean "ERR_KIND" 0) nil nil nil))) (values nil (car rf) (cdr rf))))
+        ((fault-hit-p e "erase-mid-e1-untouched" blk)
+         (let ((rf (io-fail (bump-step e) t nil))) (values nil (car rf) (cdr rf))))
+        ((fault-hit-p e "erase-mid-e1-erased" blk)
+         (let ((rf (io-fail (bump-step (ejexec-with-store-blocks e (del sb tgt-p))) t nil))) (values nil (car rf) (cdr rf))))
+        ((fault-hit-p e "erase-mid-fault" blk)
+         (let ((rf (io-fail (bump-step (ejexec-with-store-blocks e (put sb tgt-p (ej-fill-byte 0 eb)))) t nil)))
+           (values nil (car rf) (cdr rf))))
+        (t (let* ((ec1 (put (ejexec-erase-counts e) tgt-p (fx+ (get-or (ejexec-erase-counts e) tgt-p 0) 1)))
+                  (e1 (bump-step (ejexec-with-erase-counts (ejexec-with-store-blocks e (del sb tgt-p)) ec1))))
+             (cond
+               ((fault-hit-p e1 "erase-after-data" blk)
+                (let ((rf (io-fail e1 t nil))) (values nil (car rf) (cdr rf))))
+               ((or (fault-hit-p e1 "erase-verify-fail" blk) (not (fx= (probe-val e1 "ecc" blk) 0)))
+                (erase-verify-failed e1 tgt-p))
+               (t (let* ((mg (if (fx< blk 4) (fx+ (ej-meta-gen (ejexec-replay e1) blk) 1) 0))
+                         (rd (append-direct e1 4 blk tgt-p mg t)))
+                    (if (res/err-p (cdr rd))
+                      (values nil (car rd) (res/Err (res/err-err (cdr rd))))
+                      (let* ((e2 (car rd)) (remapped (fx<> tgt-p old-p))
+                             (rm (if remapped (fx+ (ejexec-remaps e2) 1) (ejexec-remaps e2)))
+                             (r2 (ejexec-replay e2))
+                             (phys-ok (and (not remapped) (not (has (ejreplay-retained r2) blk)) (not (ejreplay-history r2))))
+                             (e3 (ejexec-with-op-count (ejexec-with-remaps e2 rm) (fx+ (ejexec-op-count e2) 1))))
+                        (values nil e3 (res/Ok (make-ejeraseinfo remapped phys-ok old-p tgt-p)))))))))))))
+
+  ;; Strictly self-tail-recursive bounded spare-retry erase execution (up to 4 attempts) in O(1) stack.
   (def- erase-attempt ((e EjExec) (blk i64) (old-p i64) (attempts i64))
       -> (pair EjExec (res/Result EjEraseInfo EjOpErr))
     (if (fx<= attempts 0) (exec-fail e 3 "ERR_FLASH_WEAR" (ht/DevErrIndeterminate "ERR_LIMIT" 0) t nil nil)
@@ -1433,51 +1518,9 @@
           (let ((rb (if (and cur-worn (not cur-bad) (not (has (ejreplay-factory r) cur-p)))
                       (append-direct e 6 cur-p 0 0 t) (cons e (res/Ok t)))))
             (if (res/err-p (cdr rb)) (cons (car rb) (res/Err (res/err-err (cdr rb))))
-              (erase-phys-step (car rb) blk old-p tgt-p attempts)))))))
-
-  ;; A failed post-erase verification: NOR or full NAND bad-block inventory reports wear; otherwise NAND records BAD and retries.
-  (def- erase-verify-failed ((e EjExec) (blk i64) (old-p i64) (tgt-p i64) (attempts i64))
-      -> (pair EjExec (res/Result EjEraseInfo EjOpErr))
-    (let* ((r1 (ejexec-replay e)) (g (ejexec-geometry e))
-           (already-bad (or (has (ejreplay-grown r1) tgt-p) (has (ejreplay-factory r1) tgt-p)))
-           (bad-full (fx>= (fx+ (len (map-keys (ejreplay-factory r1))) (len (map-keys (ejreplay-grown r1))))
-                           (fx- (ejgeometry-physical g) (ejgeometry-blocks g)))))
-      (if (or (ejexec-nor-mode e) (and (not already-bad) bad-full))
-        (exec-fail e 3 "ERR_FLASH_WEAR" (ht/DevErrIndeterminate "ERR_LIMIT" 0) t nil nil)
-        (let ((rb (if already-bad (cons e (res/Ok t)) (append-direct e 6 tgt-p 0 0 t))))
-          (if (res/err-p (cdr rb)) (cons (car rb) (res/Err (res/err-err (cdr rb))))
-            (erase-attempt (car rb) blk old-p (fx- attempts 1)))))))
-
-  ;; Execute physical erase, verify a clean blank readback, then append DONE for target physical block tgt-p.
-  (def- erase-phys-step ((e EjExec) (blk i64) (old-p i64) (tgt-p i64) (attempts i64))
-      -> (pair EjExec (res/Result EjEraseInfo EjOpErr))
-    (let* ((g (ejexec-geometry e)) (eb (ej-block-bytes g)) (sb (ejexec-store-blocks e)))
-      (cond
-        ((not (ej-admit-op 3 g (fx* tgt-p eb) eb (ejexec-ppage e) nil nil nil nil))
-         (exec-fail e 5 "ERR_ARG" (ht/DevErrIndeterminate "ERR_ARG" 0) t nil nil))
-        ((let ((ps (map-keys (ejreplay-pending (ejexec-replay e)))))
-           (not (and (not (null ps)) (null (cdr ps)) (ej-key-op4-ok-p blk (car ps) t))))
-         (exec-fail e 5 "ERR_KIND" (ht/DevErrClean "ERR_KIND" 0) nil nil nil))
-        ((fault-hit-p e "erase-mid-e1-untouched" blk) (io-fail (bump-step e) t nil))
-        ((fault-hit-p e "erase-mid-e1-erased" blk) (io-fail (bump-step (ejexec-with-store-blocks e (del sb tgt-p))) t nil))
-        ((fault-hit-p e "erase-mid-fault" blk)
-         (io-fail (bump-step (ejexec-with-store-blocks e (put sb tgt-p (ej-fill-byte 0 eb)))) t nil))
-        (t (let* ((ec1 (put (ejexec-erase-counts e) tgt-p (fx+ (get-or (ejexec-erase-counts e) tgt-p 0) 1)))
-                  (e1 (bump-step (ejexec-with-erase-counts (ejexec-with-store-blocks e (del sb tgt-p)) ec1))))
-             (cond
-               ((fault-hit-p e1 "erase-after-data" blk) (io-fail e1 t nil))
-               ((or (fault-hit-p e1 "erase-verify-fail" blk) (not (fx= (probe-val e1 "ecc" blk) 0)))
-                (erase-verify-failed e1 blk old-p tgt-p attempts))
-               (t (let* ((mg (if (fx< blk 4) (fx+ (ej-meta-gen (ejexec-replay e1) blk) 1) 0))
-                         (rd (append-direct e1 4 blk tgt-p mg t)))
-                    (if (res/err-p (cdr rd)) (cons (car rd) (res/Err (res/err-err (cdr rd))))
-                      (let* ((e2 (car rd)) (remapped (fx<> tgt-p old-p))
-                             (rm (if remapped (fx+ (ejexec-remaps e2) 1) (ejexec-remaps e2)))
-                             (r2 (ejexec-replay e2))
-                             (phys-ok (and (not remapped) (not (has (ejreplay-retained r2) blk))
-                                           (not (ejreplay-history r2))))
-                             (e3 (ejexec-with-op-count (ejexec-with-remaps e2 rm) (fx+ (ejexec-op-count e2) 1))))
-                        (cons e3 (res/Ok (make-ejeraseinfo remapped phys-ok old-p tgt-p)))))))))))))
+              (bind ((retry bool) (ne EjExec) (out (res/Result EjEraseInfo EjOpErr)))
+                    (erase-phys-step (car rb) blk old-p tgt-p)
+                (if retry (erase-attempt ne blk old-p (fx- attempts 1)) (cons ne out)))))))))
 
   ;; Shared erase state machine for both normal erase (already-pending=nil) and recovery (already-pending=t).
   ;; The latch and hardware veto are checked at issue; worst-case lane records are reserved before INTENT.

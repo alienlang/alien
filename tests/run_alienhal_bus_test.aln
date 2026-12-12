@@ -1516,6 +1516,11 @@
          (r-post (sim/sim-run spi/spi-step (spi/spi-xfer-begin port "AB" nil) (sim/sim-with-fault-at (sim/sim-spi-loopback 3 0 0) 5) 64)))
     (list (ck "280 fuzz trials valid + exact fault tags + >=8 distinct cuts + all 10 controller variants cut"
               (and (fx= passed 280) (fx>= (popcnt16 cuts 0) 8) (fx= vm 1023)))
+          (ck "I2C/SPI 61-bit overflow seals: i2c-bcm-div, i2c-dw-counts, spi-wire-us"
+              (let ((mx 1152921504606846975))
+                (and (fx= (i2c/i2c-bcm-div mx mx) 2)
+                     (fx= (at (i2c/i2c-dw-counts 1000000000000000000 (i2c/I2C-SPEED-STD)) 0) 0)
+                     (fx= (spi/spi-wire-us 1000000 2 150000000000) 2400000000000))))
           (ck "fuzz oracle rejects swapped retry-safety tags (1 vs 3) on reached SPI pre-wire & post-wire cuts"
               (and (fuzz-flt-ok-p r-pre 4 1) (not (fuzz-flt-ok-p r-pre 4 3))
                    (fuzz-flt-ok-p r-post 5 3) (not (fuzz-flt-ok-p r-post 5 1)))))))
