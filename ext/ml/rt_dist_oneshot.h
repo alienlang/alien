@@ -1248,12 +1248,19 @@ static bool rt_os_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t,
 static bool rt_os_open(RtOsChan *c, uint32_t t, const RtOsRec *all, int rank) {
     if (t == RT_OS_T_HOST) {
         if (rank != 0) {
-            if (all[0].shm_name[0] != '/' || memchr(all[0].shm_name, '\0', sizeof(all[0].shm_name)) == NULL) return false;
+            if (all[0].shm_name[0] != '/' || all[0].shm_name[1] == '\0' ||
+                memchr(all[0].shm_name, '\0', sizeof(all[0].shm_name)) == NULL ||
+                strchr(all[0].shm_name + 1, '/') != NULL) return false;
             snprintf(c->shm_name, sizeof(c->shm_name), "%s", all[0].shm_name);
-            int fd = shm_open(c->shm_name, O_RDWR, 0600);
+            int sflags = O_RDWR;
+#ifdef O_NOFOLLOW
+            sflags |= O_NOFOLLOW;
+#endif
+            int fd = shm_open(c->shm_name, sflags, 0600);
             if (fd < 0) return false;
             struct stat sb;
-            bool ok = fstat(fd, &sb) == 0 && (size_t)sb.st_size == c->shm_bytes;
+            bool ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() &&
+                      (sb.st_mode & 0077) == 0 && sb.st_size >= 0 && (size_t)sb.st_size == c->shm_bytes;
             if (ok) {
                 void *m = mmap(NULL, c->shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (m == MAP_FAILED) ok = false;
