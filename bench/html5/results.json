@@ -4,45 +4,150 @@
   "document_bytes": 2082022,
   "rounds": 3,
   "suite": "html5",
-  "tools": {
+  "tool_versions": {
     "alien": "-O2 --strict-types",
-    "c": "gcc 15.2.1 -O3",
-    "go": "go1.27.3",
+    "c": "gcc (GCC) 15.2.1 20260123 (Red Hat 15.2.1-7)",
+    "go": "go version go1.27.3 (Red Hat 1.27.3-1.el9) linux/amd64",
     "node": "v24.19.0",
     "python": "Python 3.14.10"
   },
-  "uptime_after": "23:40:19 up 2 days, 12:33,  0 users,  load average: 19.36, 24.38, 23.29",
-  "uptime_before": "23:39:26 up 2 days, 12:32,  0 users,  load average: 21.63, 25.60, 23.60",
+  "uptime_after": "01:04:13 up 2 days, 13:57,  0 users,  load average: 12.41, 13.30, 14.17",
+  "uptime_before": "01:03:19 up 2 days, 13:56,  0 users,  load average: 11.51, 13.55, 14.31",
   "workloads": {
     "parse": {
-      "arms_ms": {
-        "alien": 37.2,
-        "c": 6.2,
-        "go": 14.9,
-        "node": 53.3,
-        "python": 483.1
+      "arms": {
+        "alien": {
+          "median_ms": 36.55,
+          "samples_ms": [
+            36.55,
+            40.428,
+            36.479
+          ]
+        },
+        "c": {
+          "median_ms": 6.207,
+          "samples_ms": [
+            6.207,
+            6.288,
+            6.154
+          ]
+        },
+        "go": {
+          "median_ms": 16.372,
+          "samples_ms": [
+            16.4,
+            16.202,
+            16.372
+          ]
+        },
+        "node": {
+          "median_ms": 53.743,
+          "samples_ms": [
+            53.743,
+            54.504,
+            51.969
+          ]
+        },
+        "python": {
+          "median_ms": 488.59,
+          "samples_ms": [
+            487.424,
+            498.204,
+            488.59
+          ]
+        }
       },
       "label": "Parse (2 MiB HTML5 document)",
       "sha256": "20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2"
     },
     "query": {
-      "arms_ms": {
-        "alien": 96.3,
-        "c": 90.7,
-        "go": 181.4,
-        "node": 263.6,
-        "python": 4723.4
+      "arms": {
+        "alien": {
+          "median_ms": 137.62,
+          "samples_ms": [
+            142.612,
+            133.281,
+            137.62
+          ]
+        },
+        "c": {
+          "median_ms": 100.206,
+          "samples_ms": [
+            100.206,
+            97.472,
+            100.603
+          ]
+        },
+        "go": {
+          "median_ms": 211.421,
+          "samples_ms": [
+            188.11,
+            216.489,
+            211.421
+          ]
+        },
+        "node": {
+          "median_ms": 313.878,
+          "samples_ms": [
+            313.878,
+            317.567,
+            282.987
+          ]
+        },
+        "python": {
+          "median_ms": 4635.16,
+          "samples_ms": [
+            4566.364,
+            4636.852,
+            4635.16
+          ]
+        }
       },
       "label": "200 querySelectorAll queries",
       "sha256": "ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1"
     },
     "sanitize": {
-      "arms_ms": {
-        "alien": 43.6,
-        "c": 14.1,
-        "go": 22.0,
-        "node": 113.9,
-        "python": 567.8
+      "arms": {
+        "alien": {
+          "median_ms": 43.722,
+          "samples_ms": [
+            43.722,
+            44.186,
+            43.487
+          ]
+        },
+        "c": {
+          "median_ms": 14.146,
+          "samples_ms": [
+            14.454,
+            14.146,
+            14.0
+          ]
+        },
+        "go": {
+          "median_ms": 23.771,
+          "samples_ms": [
+            23.771,
+            23.689,
+            23.802
+          ]
+        },
+        "node": {
+          "median_ms": 114.658,
+          "samples_ms": [
+            112.078,
+            114.658,
+            114.709
+          ]
+        },
+        "python": {
+          "median_ms": 567.15,
+          "samples_ms": [
+            569.14,
+            560.914,
+            567.15
+          ]
+        }
       },
       "label": "Allowlist sanitize + serialize",
       "sha256": "6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8"
