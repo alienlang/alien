@@ -404,6 +404,11 @@ static void check_invalid(void) {
     c.n_uhm_seqs = 65536;
     c.uhm_max_len = UINT32_MAX;
     CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
+    /* Layout overflow near PTRDIFF_MAX must fail cleanly without unsigned underflow. */
+    c = config(RT_DW_CPU, 0, RT_FFI_I64);
+    c.batch_size = UINT32_MAX;
+    c.d_dense = UINT32_MAX;
+    CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
     src.close(src.ctx);
     /* Zero-optional-dimension config with minimal 124-byte frame (1 leading sparse offset). */
     rt_dw_stream_config_t zc = {.batch_size = 2, .backend = RT_DW_CPU, .sparse_offset_dtype = RT_FFI_I32,

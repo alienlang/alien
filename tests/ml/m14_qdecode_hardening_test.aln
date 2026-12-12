@@ -336,6 +336,33 @@
     (print "[PASS] PLAN_DECODE_GREEDY: non-[probe, logits] plans refused without leaks, final-slot status 0, INT32 bounds")
     t))
 
+;; Verifies CKPT_ASYNC_ADD and CKPT_LOAD_SLICE refuse read-only TBE_MMAP_OPEN slots cleanly.
+(def- ckpt-mmap-guard-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mm-path (sh/path-join dir "ro-mm.f32"))
+         (ckpt-path (sh/path-join dir "shard0.ckpt"))
+         (_w (bytes-write-file (f32-zeros 16) mm-path 420))
+         (mm-h (ok! "tbe mmap open" (rt/rt-rpc sess (cat "TBE_MMAP_OPEN " mm-path " f32 16 0"))))
+         (src-h (ok! "upload src" (rt/rt-upload-f32 sess (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0)))))
+         (dst-h (ok! "upload dst" (rt/rt-upload-f32 sess (f32-vec-from-list (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
+         (jid (ok! "ckpt begin" (rt/rt-rpc sess (cat "CKPT_ASYNC_BEGIN " ckpt-path " 1 0 1 1 0"))))
+         (r-add (rt/rt-rpc sess (cat "CKPT_ASYNC_ADD " jid " bad_mm " mm-h)))
+         (_1 (check (cat "CKPT_ASYNC_ADD refuses mmap slot, got " (format-sexp r-add))
+                    (and (eq (car r-add) 'err) (strx/contains (str (cdr r-add)) "ERR_INVALID_ARG"))))
+         (_2 (ok! "ckpt add regular" (rt/rt-rpc sess (cat "CKPT_ASYNC_ADD " jid " w " (str src-h)))))
+         (_3 (ok! "ckpt commit" (rt/rt-rpc sess (cat "CKPT_ASYNC_COMMIT " jid))))
+         (open-pay (ok! "ckpt open" (rt/rt-rpc sess (cat "CKPT_LOAD_OPEN " ckpt-path))))
+         (lid (car (strx/split-ws open-pay)))
+         (r-load (rt/rt-rpc sess (cat "CKPT_LOAD_SLICE " lid " w " mm-h)))
+         (_4 (check (cat "CKPT_LOAD_SLICE refuses mmap slot, got " (format-sexp r-load))
+                    (and (eq (car r-load) 'err) (strx/contains (str (cdr r-load)) "ERR_INVALID_ARG"))))
+         (_5 (ok! "ckpt load regular" (rt/rt-rpc sess (cat "CKPT_LOAD_SLICE " lid " w " (str dst-h)))))
+         (_6 (ok! "ckpt close" (rt/rt-rpc sess (cat "CKPT_LOAD_CLOSE " lid))))
+         (_f1 (ok! "free mm" (rt/rt-rpc sess (cat "FREE " mm-h))))
+         (_f2 (rt/rt-free sess src-h))
+         (_f3 (rt/rt-free sess dst-h)))
+    (print "[PASS] CKPT_ASYNC_ADD / CKPT_LOAD_SLICE: read-only TBE_MMAP_OPEN slots refused cleanly without SIGSEGV/SIGBUS")
+    t))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -348,6 +375,7 @@
          (sess (ok! "rt-start" (rt/rt-start (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)) "cpu")))
          (_l (loader-cases! sess dir))
          (_d (greedy-cases! sess))
+         (_m (ckpt-mmap-guard-cases! sess dir))
          (left (active sess))
          (_s (ok! "rt-stop" (rt/rt-stop sess))))
     (check (cat "no leaked daemon handles (active_handles=" left ")") (equal left "0"))
