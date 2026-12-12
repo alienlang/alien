@@ -216,6 +216,19 @@
      (fuzz-loop s0 d0 t0 lim tight (fx+ i 1) n-trials (fxmod (fx* seed 48271) 2147483647)))
     (t (cat "QUANTUM_EDGE_FAIL trial=" (str i) " seed=" (str seed)))))
 
+;; Builds a vector of n Z-basis measurements to verify O(1) stack depth on Wasm32 --wasm-no-tail-call.
+(def- build-meas-ops ((v (!vec st/QCliffordOp)) (i i64) (n i64)) -> (vec st/QCliffordOp)
+  (if (fx>= i n) v
+    (build-meas-ops (put v i (st/qstab-op-meas-z (fxand i 3))) (fx+ i 1) n)))
+
+;; Verifies 5,000 consecutive stabilizer measurements run in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- check-qstab-wasm-stack ((lim sv/QuantumLimits)) -> bool
+  (let* ((t4 (must (st/qstab-zero 4 lim)))
+         (ops (build-meas-ops (vec-make 5000 (st/qstab-op-h 0)) 0 5000)))
+    (match (st/qstab-run-circuit t4 ops 42)
+      ((r/Ok out) (fx= (len (st/qstabcircuitresult-outcomes out)) 5000))
+      ((r/Err _) nil))))
+
 ;; Entry helper running forged-struct checks plus n-trials randomized hostile/wide-int trials.
 (def- run-edge ((n-trials i64)) -> str
   (let* ((lim (sv/quantum-default-limits))
@@ -223,9 +236,10 @@
          (s0 (must (sv/qsv-zero 3 lim)))
          (d0 (must (dm/qdm-zero 2 lim)))
          (t0 (must (st/qstab-zero 3 lim))))
-    (if (not (check-forged-structs s0 d0 t0 lim))
-      "QUANTUM_EDGE_FAIL forged-structs"
-      (fuzz-loop s0 d0 t0 lim tight 0 n-trials 20261206))))
+    (cond
+      ((not (check-forged-structs s0 d0 t0 lim)) "QUANTUM_EDGE_FAIL forged-structs")
+      ((not (check-qstab-wasm-stack lim)) "QUANTUM_EDGE_FAIL qstab-wasm-stack")
+      (t (fuzz-loop s0 d0 t0 lim tight 0 n-trials 20261206)))))
 
 ;; Quick 3,000-trial smoke entrypoint for AArch64 QEMU verification.
 (def smoke () -> str (run-edge 3000))

@@ -232,9 +232,26 @@
     (check (and (equal (f64->bits (at run-res 2)) (f64->bits tot))
                 (equal (at f3 0) (at run-res 0)))
       "nfilt-pf-run diverged from stepped nfilt-pf-step")))
+;; Verifies SR-UKF col-norm/hh-qr/rank-pivots survive extreme subnormal covariances without false singularity or NaN,
+;; and that 300-step x 512-particle flat nfilt-pf-run stays O(1) stack on Wasm32 --wasm-no-tail-call.
+(def srukf-subnormal-and-pf-wasm-stack-test () -> bool
+  (let* ((l (g/nfilt-default-limits))
+         (tiny 5.0e-324)
+         (pt (f64-vec-from-list (list tiny 0.0 0.0 tiny)))
+         (st (ok (g/nfilt-state (f64-vec-from-list (list 0.0 0.0)) pt l)))
+         (sig (ok (g/nfilt-sigma 1.0 2.0 0.0)))
+         (sr-ok (r/ok-p (g/nfilt-srukf-step st (f64-vec-from-list (list 0.0 0.0)) pt pt
+                          identity-f identity-f g/nfilt-subtract g/nfilt-subtract sig l)))
+         (cov4 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0)))
+         (st4 (ok (g/nfilt-state (f64-vec-make 4 0.0) cov4 l)))
+         (pf0 (ok (p/nfilt-pf-gaussian 512 st4 42 l)))
+         (po (ok (p/nfilt-pf-options 0 0.5 0.0)))
+         (pf-ok (r/ok-p (p/nfilt-pf-run pf0 (f64-vec-make 300 0.0) 1 stay low po l))))
+    (and (check sr-ok "SR-UKF failed on subnormal covariance scale")
+         (check pf-ok "nfilt-pf-run 300x512 failed O(1)-stack Wasm32 regression"))))
 ;; Emits a marker only after all error and positive-control cases succeed.
 (def main () -> str
   (let* ((a (fixture)) (n (fuzz 0 a)) (s (stress a)) (c (sparse-control a)) (o (offset-control a)) (im (imm-recovery a)))
     (if (and s c o im (qr-overflow-test) (zero-ancestor-test) (quantile-endpoint-test)
-             (ekf-prepare-and-imm-budget-test) (pf-run-step-parity-test))
+             (ekf-prepare-and-imm-budget-test) (pf-run-step-parity-test) (srukf-subnormal-and-pf-wasm-stack-test))
       (cat "NFILT_EDGE_OK trials=" (str n) " raises=0 invalid_ok=0 PF_N=50000 ALL_TESTS_PASSED") "failed")))
