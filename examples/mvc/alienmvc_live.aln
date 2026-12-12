@@ -95,10 +95,10 @@
 (def- has-id ((xs (list Item)) (id i64)) -> bool (and (not (null xs)) (or (fx= (item-id (car xs)) id) (has-id (cdr xs) id))))
 
 ;; Write ops turning old items into new ones: inserts for unsaved items, updates for changed ones, deletes.
-(def- todo-ops ((owner i64) (old (list Item)) (new (list Item)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
-  (if (null new) (append (reverse acc) (deletes old new nil))
+(def- todo-ops ((owner i64) (old (list Item)) (all-new (list Item)) (new (list Item)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+  (if (null new) (append (reverse acc) (deletes old all-new nil))
     (let* ((i (car new)) (row (todo->dbrow (make-todo (item-id i) owner (item-title i) (if (item-done i) 1 0) 1))))
-      (todo-ops owner old (cdr new)
+      (todo-ops owner old all-new (cdr new)
         (if (and (fx> (item-id i) 0) (not (null (member i old)))) acc
           (cons (mdl/OpPutRow (todo-table-id) row (if (fx= (item-id i) 0) (todo-table-id) 0)) acc))))))
 
@@ -115,7 +115,7 @@
 
 ;; :commit (atomic): one repository write batch; a new item's database id comes back in the returned state.
 (def- todo-commit ((svc app/MvcServices) (ctx mvc/MvcCtx) (old TodoState) (new TodoState)) -> (res/Result TodoState str) (!io !actors)
-  (let ((ops (todo-ops (todostate-owner new) (todostate-items old) (todostate-items new) nil)))
+  (let ((ops (todo-ops (todostate-owner new) (todostate-items old) (todostate-items new) (todostate-items new) nil)))
     (if (null ops) (res/Ok new)
       (match (mdl/repo-write-batch-sync (app/mvcservices-repo svc) nil ops)
         ((res/Err e) (res/Err (core/repo-err-msg e)))
@@ -171,10 +171,15 @@
 
 ;; Demo login: the uid comes from the form (a real app verifies a credential first); its epoch row is initialized.
 (def- login ((d AppDeps) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors)
-  (let* ((s (mvc/mvcctx-session ctx)) (uid (or (wt/parse-nonneg-i64-strict (or (car (core/rawparams-get-list (mvc/mvcctx-body-params ctx) "uid")) "")) 0))
-         (_r (mdl/repo-set-user-role! (app/mvcservices-repo (appdeps-svc d)) uid "member")))
-    (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/")) (mvc/make-sessiondata (mvc/sessiondata-sid s) uid 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
-      (mvc/FlashNone))))
+  (let* ((s (mvc/mvcctx-session ctx))
+         (uids (core/rawparams-get-list (mvc/mvcctx-body-params ctx) "uid"))
+         (uid (wt/parse-nonneg-i64-strict (if (null uids) "" (car uids)))))
+    (if (or (null uid) (fx<= uid 0))
+      (ctl/render-status 400 "valid uid required")
+      (let ((_r (mdl/repo-set-user-role! (app/mvcservices-repo (appdeps-svc d)) uid "member")))
+        (mvc/make-mvcresp (mvc/mvcresp-web (ctl/redirect-to "/"))
+          (mvc/make-sessiondata (mvc/sessiondata-sid s) uid 1 (mvc/sessiondata-abs-exp s) (mvc/FlashNone) nil)
+          (mvc/FlashNone))))))
 
 ;; The app's routes: home, login and the scoped live mount (four rows under /app).
 (rt/defroutes app-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
@@ -290,13 +295,22 @@
 
 ;; A second tab of the same session, a reload resuming at ev, a burst over the GCRA and revocation of the sid.
 (def- check-tabs ((la live/LiveApp) (c http/MvcHttpClient) (base str) (inst str)) -> bool (!io !actors !try)
-  (let* ((reload (http/http-request c "GET" "/app/todo" nil "")) (rcfg (live-cfg-of (http/httpreply-body reload)))
+  (let* ((h (live/liveapp-handle la)) (port (app/mvc-app-port h))
+         (reload (http/http-request c "GET" "/app/todo" nil "")) (rcfg (live-cfg-of (http/httpreply-body reload)))
          (tab2 (event (http/httpreply-client reload) base inst "5555555555555555" 2 "add" (list (cons "title" "bread"))))
          (tab1 (event c base inst "6666666666666666" 3 "toggle" (list (cons "id" "1"))))
-         (other (logged-in (app/mvc-app-port (live/liveapp-handle la)) 78))
+         (count-after-toggle (todo-count h 77))
+         (tab-rm (event c base inst "7777777777777777" 4 "remove" (list (cons "id" "2"))))
+         (count-after-remove (todo-count h 77))
+         (c-bad (http/httpreply-client (http/http-request (http/http-client port) "GET" "/" nil "")))
+         (bad-login (http/http-post-form c-bad "/login" nil))
+         (other (logged-in port 78))
          (hits (burst c base inst 60 0)))
     (chk "a reload resumes at the current ev on the same incarnation" (and (equal (get-or rcfg "inst" "") inst) (equal (get-or rcfg "ev" "") "1")))
     (chk "two tabs interleave events without lockout" (and (fx= (http/httpreply-status tab2) 200) (fx= (http/httpreply-status tab1) 200)))
+    (chk "add and toggle preserve both persisted todos in repository" (fx= count-after-toggle 2))
+    (chk "remove deletes only the removed todo from repository" (and (fx= (http/httpreply-status tab-rm) 200) (fx= count-after-remove 1)))
+    (chk "login without uid rejects fail-closed with 400" (fx= (http/httpreply-status bad-login) 400))
     (chk "a second user mounts independently" (and (fx= (http/httpreply-status other) 200) (not (equal (get-or (live-cfg-of (http/httpreply-body other)) "inst" "") inst))))
     (chk "429 under a burst" (fx> hits 0))
     t))

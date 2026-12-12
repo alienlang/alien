@@ -47,8 +47,9 @@
 ;; Returns CLI option value following flag name, or defv.
 (def- cli-opt ((args (list str)) (name str) (defv str)) -> str
   (cond
-    ((or (null args) (null (cdr args))) defv)
-    ((equal (car args) name) (car (cdr args)))
+    ((null args) defv)
+    ((equal (car args) name)
+     (if (null (cdr args)) (error (cat name " requires a value")) (car (cdr args))))
     (t (cli-opt (cdr args) name defv))))
 
 ;; Finds Python interpreter preferring ALIEN_PYTHON_BIN, then /usr/bin/python3, then PATH python3.
@@ -220,7 +221,8 @@
 ;; Return portable compiler version line before any trailing parenthetical.
 (def- clean-san-ver ((cc str)) -> str !exec
   (let* ((r (sh/exec-cmd (list cc "--version") ""))
-         (line (if (fx= (at r 0) 0) (car (s/split-lines (s/trim (at r 1)))) ""))
+         (ls (if (fx= (at r 0) 0) (s/split-lines (s/trim (at r 1))) nil))
+         (line (if (null ls) "" (car ls)))
          (p (string-find line " (" 0)))
     (if (fx< p 0) (s/trim line) (s/trim (sub line 0 p)))))
 
