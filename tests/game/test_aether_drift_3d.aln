@@ -114,6 +114,19 @@
                                     (bad (strbuf-to-str sb)))
                                (cond
                                  ((not (gcore/ag-bytes-eq? after-orig after-rest)) 8)
-                                 (t (match (ad/ad-restore bad)
-                                      ((r/Err rc) (if (fx= rc -7) 0 9))
-                                      ((r/Ok _) 10)))))))))))))))))))))
+                                 (t
+                                  ;; Regression: huge finite restored zsc (1e100) must render cleanly without f64->int trap.
+                                  (let* ((b0 (gcore/ag-agst-body snap1))
+                                         ((sbz !strbuf) (strbuf-new (len b0)))
+                                         ((sbz !strbuf) (strbuf-push-str! sbz (sub b0 0 116)))
+                                         ((sbz !strbuf) (strbuf-push-f64! sbz 1.0e100))
+                                         ((sbz !strbuf) (strbuf-push-str! sbz (sub b0 124 (len b0))))
+                                         (hz (gcore/ag-encode-agst (ad/ad-schema-hash) 0 0 0 0 0 0 (ad/ad-fixed-dt-us) 0 ""
+                                                                   (strbuf-to-str sbz)))
+                                         (z-ok (match (ad/ad-restore hz)
+                                                 ((r/Ok stz) (fx> (len (ad/ad-render stz)) 0))
+                                                 ((r/Err _) nil))))
+                                    (if (not z-ok) 24
+                                      (match (ad/ad-restore bad)
+                                        ((r/Err rc) (if (fx= rc -7) 0 9))
+                                        ((r/Ok _) 10)))))))))))))))))))))))
