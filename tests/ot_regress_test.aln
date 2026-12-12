@@ -92,8 +92,24 @@
       ((r/Err _) nil)
       ((r/Ok x) (and (= (e/OtEmd-pivots x) 0) (f64< (num/abs (f64- (e/OtEmd-cost x) 1.0)) 1.0e-12))))))
 
+;; Subnormal 2D barycenter normalization (1/s -> +Inf) and 64x64 batched bary-fast O(1) Wasm32 stack.
+(def bary-subnormal-and-fast () -> bool
+  (let* ((a0 (f64-vec-set (f64-vec-make 16 0.0) 0 1.0))
+         (a1 (f64-vec-set (f64-vec-make 16 0.0) 2 1.0))
+         (ws (f64-vec-from-list (list 0.5 0.5)))
+         (sub-ok (match (s/ot-barycenter-2d (vec a0 a1) ws 4 4 3 (f64/ 1.0 720.0) 1 (e/ot-default-limits))
+                   ((r/Ok v) (e/ot-unit? (e/ot-mass v)))
+                   ((r/Err _) nil)))
+         (n (fx* 64 64))
+         (b0 (f64-vec-set (f64-vec-make n 0.0) (fx+ (fx* 20 64) 20) 1.0))
+         (b1 (f64-vec-set (f64-vec-make n 0.0) (fx+ (fx* 40 64) 40) 1.0))
+         (fast-ok (match (s/ot-barycenter-2d (vec b0 b1) ws 64 64 63 20.0 10 (e/ot-default-limits))
+                    ((r/Ok v) (e/ot-unit? (e/ot-mass v)))
+                    ((r/Err _) nil))))
+    (and sub-ok fast-ok)))
+
 ;; Records every individual status, including when the entire suite is fed the unfixed library.
 (def main () -> str
   (let ((checks (list (h1-tiny) (h1-rank) (and (h1-large) (m1-wide-support))
-                  (h2-tiny) (h2-standard) (m3-conditioned) (m3-scale))))
+                  (h2-tiny) (h2-standard) (m3-conditioned) (and (m3-scale) (bary-subnormal-and-fast)))))
     (cat (str checks) (if (equal checks (list t t t t t t t)) " OT_REVIEW_OK ALL_TESTS_PASSED" " OT_REVIEW_FAILED"))))

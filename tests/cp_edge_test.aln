@@ -186,6 +186,36 @@
       (match (cp/cp-solve-all alias)
         ((cp/CpAll (cons x nil)) (equal x (packed (list 1)))) (_ nil)))))
 
+;; Appends n variables with inclusive domain [0, hi] to model m.
+(def- add-fc-vars ((m cp/CpModel) (i i64) (n i64) (hi i64)) -> cp/CpModel
+  (if (fx>= i n) m (add-fc-vars (cp/cp-int-var m 0 hi) (fx+ i 1) n hi)))
+
+;; Adds neq + distance-neq(1, 2) for all pairs (i < j) to stress fc-prop trail capacity when use-keep is false.
+(def- add-fc-triple-pairs ((m cp/CpModel) (i i64) (j i64) (n i64)) -> cp/CpModel
+  (cond
+    ((fx>= i n) m)
+    ((fx>= j n) (add-fc-triple-pairs m (fx+ i 1) (fx+ i 2) n))
+    (t (let* ((m (cp/cp-add-neq m i j))
+              (m (cp/cp-add-distance-neq m i j 1))
+              (m (cp/cp-add-distance-neq m i j 2)))
+         (add-fc-triple-pairs m i (fx+ j 1) n)))))
+
+;; Adds N-Queens neq + diagonal distance-neq constraints for all pairs (i < j).
+(def- add-queens-pairs ((m cp/CpModel) (i i64) (j i64) (n i64)) -> cp/CpModel
+  (cond
+    ((fx>= i n) m)
+    ((fx>= j n) (add-queens-pairs m (fx+ i 1) (fx+ i 2) n))
+    (t (add-queens-pairs (cp/cp-add-distance-neq (cp/cp-add-neq m i j) i j (fx- j i)) i (fx+ j 1) n))))
+
+;; Verifies fc-prop trail sizing when use-keep=nil, n=60/span=60 mask, and 9-queens O(1) Wasm32 stack.
+(def fc-trail-and-stack-test () -> bool
+  (let* ((lim1 (cp/make-cplimits 64 4096 65536 10000 1000000 1))
+         (m1 (add-fc-triple-pairs (add-fc-vars (cp/cp-model lim1) 0 18 54) 0 1 18))
+         (ok1 (match (cp/cp-solve-all m1) ((cp/CpLimit 'solutions (cons _ nil)) t) (_ nil)))
+         (m2 (add-queens-pairs (add-fc-vars (cp/cp-model (cp/cp-default-limits)) 0 9 8) 0 1 9))
+         (ok2 (match (cp/cp-solve-all m2) ((cp/CpAll xs) (fx= (length xs) 352)) (_ nil))))
+    (and ok1 ok2)))
+
 ;; No try/catch hides an exception: any unintended raise terminates the test process.
 (def main () -> str
   (let ((n (campaign (cp/cp-model (cp/cp-default-limits)) 0 2027)))
@@ -200,4 +230,5 @@
       ((not (matching-test)) "CP_EDGE_FAIL exact matching literals")
       ((not (wide-table-test)) "CP_EDGE_FAIL wide Table literals")
       ((not (wide-element-test)) "CP_EDGE_FAIL wide Element literals")
+      ((not (fc-trail-and-stack-test)) "CP_EDGE_FAIL fc trail/stack")
       (t "CP_EDGE_OK trials=50000 checks=9 matching=256"))))
