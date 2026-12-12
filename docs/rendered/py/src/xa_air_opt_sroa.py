@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 313 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 314 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5050,7 +5050,7 @@ def xa_air_uiv2_iv_gc_p(iv: list[Any], i: int, n: int):
                 lambda: (
                     pairp(as_) and
                     (
-                        al_eq(xa_air_v_op_tag(head(as_)), sym("sym")) and
+                        al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
                         al_equal(str(xa_air_v_op_arg1(head(as_))), "rt_w1d_vec_writable")
                     )
                 )
@@ -5062,6 +5062,19 @@ def xa_air_uiv2_iv_gc_p(iv: list[Any], i: int, n: int):
             return True
         else:
             return xa_air_uiv2_iv_gc_p(iv, al_wrap((i + 1)), n)
+
+# Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
+# local
+def xa_air_uiv2_pick_fix(bps, h: int, bn, body_set, all_ks, blocks, nb: int, valtbl, frefs, cm, only_pos: int):
+    if al_num_eq(al_len(cm), 0):
+        return None
+    else:
+        sel = xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, nb, valtbl, frefs, cm, None), only_pos)
+        cm1 = xa_air_uiv2_sel_pos_set(sel, {})
+        if ((sel is None) or al_num_eq(al_len(cm1), al_len(cm))):
+            return sel
+        else:
+            return xa_air_uiv2_pick_fix(bps, h, bn, body_set, all_ks, blocks, nb, valtbl, frefs, cm1, only_pos)
 
 # Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
 # local
@@ -5118,17 +5131,7 @@ def xa_air_uiv2_try_rpo(fn, rpo, all_ks, blocks: list[Any], preds_m, idom, be_m,
             body_ks = map_keys(body_set)
             hot_gc = xa_air_uiv2_body_hot_gc_p(body_ks, blocks)
             cm0 = ({} if al_truthy(hot_gc) else (map_put({}, only_pos, True) if (only_pos >= 0) else xa_air_uiv2_cand_pos(bps, 0, frefs, valtbl, {})))
-            sel0 = (
-                None
-                if al_num_eq(al_len(cm0), 0)
-                else xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, al_len(blocks), valtbl, frefs, cm0, None), only_pos)
-            )
-            cm1 = xa_air_uiv2_sel_pos_set(sel0, {})
-            sel = (
-                None
-                if (sel0 is None)
-                else xa_air_uiv2_filter_pos(xa_air_uiv2_pick_params(bps, 0, h, bn, body_set, all_ks, blocks, al_len(blocks), valtbl, frefs, cm1, None), only_pos)
-            )
+            sel = xa_air_uiv2_pick_fix(bps, h, bn, body_set, all_ks, blocks, al_len(blocks), valtbl, frefs, cm0, only_pos)
             if (sel is None):
                 return xa_air_uiv2_try_rpo(fn, tail(rpo), all_ks, blocks, preds_m, idom, be_m, valtbl, frefs, inst_tgts, only_pos, f60_m)
             else:

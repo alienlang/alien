@@ -5262,14 +5262,16 @@ private func xaAirIpaHrelInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ valtbl: 
                 }
             } else if (op == "h.fx.sub" && pairp(args) && pairp(args.1) && xaAirVOpTag(nth(0, args)) == "var") {
                 let lb = st["lbv:" + xaAirVOpArg1(nth(0, args))]
+                let ra = xaAirIpaLrValRng(nth(0, args), vrm)
                 let rb = xaAirIpaLrValRng(nth(1, args), vrm)
-                if (pairp(lb) &&
-                    pairp(rb) &&
-                    rb.0 != nil &&
-                    rb.0 == rb.1 &&
-                    (lb.1 + rb.0) >= 0 &&
-                    (lb.1 + rb.0) <= 64) {
-                    return st.merging(["lbv:" + d0: (lb.0, lb.1 + rb.0)]) { _, new in new }
+                let k = ((pairp(rb) && rb.0 != nil && rb.0 == rb.1) ? rb.0 : nil)
+                let noWrap = (k != nil &&
+                    pairp(ra) &&
+                    ra.0 != nil &&
+                    (ra.0 - k) >= -1152921504606846976 &&
+                    (k >= 0 || (ra.1 != nil && (ra.1 - k) <= 1152921504606846975)))
+                if (pairp(lb) && noWrap != nil && (lb.1 + k) >= 0 && (lb.1 + k) <= 64) {
+                    return st.merging(["lbv:" + d0: (lb.0, lb.1 + k)]) { _, new in new }
                 } else {
                     return st
                 }

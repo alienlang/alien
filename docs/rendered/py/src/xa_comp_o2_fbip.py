@@ -2576,7 +2576,7 @@ def xa_air_r1_push_pinned(v: list[Any], i: int, n: int, acc):
         return xa_air_r1_push_pinned(v, al_wrap((i + 1)), n, cons(al_vec_ref(v, i), acc))
 
 # local
-def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int, cold_m, um, vt, taken, sink_m, csub_m, kept, chg):
+def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, kept, chg):
     if (i < 0):
         return [xa_air_list_to_vec(kept), taken, sink_m, csub_m, chg]
     else:
@@ -2588,8 +2588,12 @@ def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int,
         can = (
             (
                 (
-                    xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
-                    if al_truthy(xa_air_r1_pure_sink_op_p(op))
+                    (
+                        xa_air_r1_no_val_args_p(xa_air_inst_args(ins), vt)
+                        if al_truthy(xa_air_r1_pure_sink_op_p(op))
+                        else None
+                    )
+                    if (not (b in csub_m))
                     else None
                 )
                 if (not al_eq(tgts, sym("many")))
@@ -2602,9 +2606,10 @@ def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int,
             (tail(tgts) is None) and
             (not al_num_eq(head(tgts), b)) and
             (head(tgts) in cold_m) and
+            (not (head(tgts) in csub_m)) and
             (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn)))):
             t0 = head(tgts)
-            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, kept, True)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, map_put(sink_m, t0, cons(ins, sink_m.get(t0))), csub_m, sunk_from, kept, True)
         elif (al_truthy(can) and
             pairp(tail(tgts)) and
             (tail(tail(tgts)) is None) and
@@ -2612,6 +2617,12 @@ def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int,
             (not al_num_eq(head(tail(tgts)), b)) and
             (head(tgts) in cold_m) and
             (head(tail(tgts)) in cold_m) and
+            (not (head(tgts) in sunk_from)) and
+            (not (head(tail(tgts)) in sunk_from)) and
+            (not (head(tgts) in sink_m)) and
+            (not (head(tail(tgts)) in sink_m)) and
+            (not (head(tgts) in csub_m)) and
+            (not (head(tail(tgts)) in csub_m)) and
             (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tgts), dn))) and
             (not al_truthy(xa_air_r1_blk_pinned_uses_p(blocks, head(tail(tgts)), dn)))):
             t0 = head(tgts)
@@ -2629,9 +2640,9 @@ def xa_air_r1_sink_scan_blk(blocks: list[Any], insts: list[Any], i: int, b: int,
             sm1 = map_put(sink_m, t0, cons(ins, sink_m.get(t0)))
             sm2 = map_put(sm1, t1, cons(ins2, sm1.get(t1)))
             cs1 = map_put(csub_m, t1, map_put((csub_m.get(t1) if (t1 in csub_m) else {}), dn, [sym("var"), dn2]))
-            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, True), sm2, cs1, kept, True)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, map_put(taken, dn2, True), sm2, cs1, sunk_from, kept, True)
         else:
-            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, cons(ins, kept), chg)
+            return xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((i - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, cons(ins, kept), chg)
 
 # local
 def xa_air_r1_cold_set(blocks: list[Any], b: int, nb: int, m):
@@ -2642,15 +2653,17 @@ def xa_air_r1_cold_set(blocks: list[Any], b: int, nb: int, m):
         return xa_air_r1_cold_set(blocks, al_wrap((b + 1)), nb, (map_put(m, b, True) if al_truthy(is_c) else m))
 
 # local
-def xa_air_r1_sink_blks(blocks: list[Any], b: int, nb: int, cold_m, um, vt, taken, sink_m, csub_m, edits, chg):
-    if (b >= nb):
+def xa_air_r1_sink_blks(blocks: list[Any], rrpo, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, edits, chg):
+    if (rrpo is None):
         return [edits, sink_m, csub_m, chg]
-    elif (b in cold_m):
-        return xa_air_r1_sink_blks(blocks, al_wrap((b + 1)), nb, cold_m, um, vt, taken, sink_m, csub_m, edits, chg)
+    elif (head(rrpo) in cold_m):
+        return xa_air_r1_sink_blks(blocks, tail(rrpo), cold_m, um, vt, taken, sink_m, csub_m, sunk_from, edits, chg)
     else:
+        b = head(rrpo)
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((al_len(insts) - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, None, None)
+        r = xa_air_r1_sink_scan_blk(blocks, insts, al_wrap((al_len(insts) - 1)), b, cold_m, um, vt, taken, sink_m, csub_m, sunk_from, None, None)
+        bchg = nth(4, r)
         ed1 = (
             map_put(edits, b, xa_air_mk_blk(
                 b,
@@ -2660,10 +2673,10 @@ def xa_air_r1_sink_blks(blocks: list[Any], b: int, nb: int, cold_m, um, vt, take
                 xa_air_blk_term(blk),
                 xa_air_blk_attrs(blk)
             ))
-            if al_truthy(nth(4, r))
+            if al_truthy(bchg)
             else edits
         )
-        return xa_air_r1_sink_blks(blocks, al_wrap((b + 1)), nb, cold_m, um, vt, nth(1, r), nth(2, r), nth(3, r), ed1, (chg if al_truthy(chg) else nth(4, r)))
+        return xa_air_r1_sink_blks(blocks, tail(rrpo), cold_m, um, vt, nth(1, r), nth(2, r), nth(3, r), (map_put(sunk_from, b, True) if al_truthy(bchg) else sunk_from), ed1, (chg if al_truthy(chg) else bchg))
 
 # Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 def xa_air_r1_prepend_vec(xs, v: list[Any], i: int, n: int, acc):
@@ -2729,15 +2742,20 @@ def xa_air_opt_r1_sink_once(fn):
     if al_num_eq(al_len(cold_m), 0):
         return fn
     else:
-        um = xa_air_r1_uses_blks(blocks, 0, nb, {})
-        r = xa_air_r1_sink_blks(blocks, 0, nb, cold_m, um, vt, {}, {}, {}, {}, None)
-        if (not al_truthy(nth(3, r))):
+        pri = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
+        rpo = nth(1, pri)
+        if (not al_num_eq(xa_list_len(rpo), nb)):
             return fn
         else:
-            return xa_air_opt_rebuild_fn(
-                fn,
-                xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
-            )
+            um = xa_air_r1_uses_blks(blocks, 0, nb, {})
+            r = xa_air_r1_sink_blks(blocks, reverse(rpo), cold_m, um, vt, {}, {}, {}, {}, {}, None)
+            if (not al_truthy(nth(3, r))):
+                return fn
+            else:
+                return xa_air_opt_rebuild_fn(
+                    fn,
+                    xa_air_r1_sink_apply(blocks, 0, nb, nth(0, r), nth(1, r), nth(2, r), None)
+                )
 
 def xa_air_opt_r1_sink_cold_fn(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):

@@ -4936,7 +4936,7 @@ def xa_air_opt_sf_w60_p(w, blocks, valtbl):
 
 # True when `val (fix)` var `q` is provably in `[-2^58, 2^58 - 1]` (via `(range)` fact or join of `l.fix.word(w60)` edges).
 # local
-def xa_air_opt_sf_vfix60_p(q, blocks, nb, valtbl):
+def xa_air_opt_sf_vfix60_p(q, blocks, nb, valtbl, inst_tgts):
     rg = xa_air_opt_kb_param_rng(xa_air_v_val_facts(q, valtbl))
     if (pairp(rg) and (head(rg) >= -288230376151711744) and (tail(rg) <= 288230376151711743)):
         return True
@@ -4962,8 +4962,10 @@ def xa_air_opt_sf_vfix60_p(q, blocks, nb, valtbl):
             )
         elif (nth(0, st) > 0):
             blk = al_vec_ref(blocks, nth(0, st))
-            pos = xa_air_opt_sf_param_pos(xa_air_blk_params(blk), q, 0)
-            eds = (xa_air_uiv2_edges(blocks, 0, nb, str(xa_air_blk_name(blk)), pos, None) if (pos >= 0) else None)
+            bn = str(xa_air_blk_name(blk))
+            bad = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), lambda: al_bool((bn in inst_tgts)))
+            pos = (-1 if al_truthy(bad) else xa_air_opt_sf_param_pos(xa_air_blk_params(blk), q, 0))
+            eds = (xa_air_uiv2_edges(blocks, 0, nb, bn, pos, None) if (pos >= 0) else None)
             return (xa_air_opt_sf_vfix60_eds_ok(eds, q, blocks, valtbl) if pairp(eds) else None)
         else:
             return None
@@ -5026,25 +5028,25 @@ def xa_air_opt_sf_vfix60_eds_ok(eds, q, blocks, valtbl):
 
 # Check whether every incoming edge arg to `(bn, pos)` (ignoring self-id `pn`) is `fit61` (`mode=0`) or `fit60` (`mode=1`).
 # local
-def xa_air_opt_sf_bp_fit_p(bn, pos: int, pn, blocks: list[Any], nb: int, valtbl, mode: int):
+def xa_air_opt_sf_bp_fit_p(bn, pos: int, pn, blocks: list[Any], nb: int, valtbl, inst_tgts, mode: int):
     eds = xa_air_uiv2_edges(blocks, 0, nb, bn, pos, None)
-    return (xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb, valtbl, mode) if pairp(eds) else None)
+    return (xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb, valtbl, inst_tgts, mode) if pairp(eds) else None)
 
 # Verifies every non-self incoming edge of an `i64` block param satisfies `fit61` (`mode=0`) or `fit60` (`mode=1`).
 # local
-def xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb: int, valtbl, mode: int):
+def xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb: int, valtbl, inst_tgts, mode: int):
     if (eds is None):
         return True
     else:
         a = tail(head(eds))
         tg = xa_air_v_op_tag(a)
         if (al_eq(tg, sym("var")) and al_equal(xa_air_v_op_arg1(a), pn)):
-            return xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode)
+            return xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
         elif al_eq(tg, sym("imm-i")):
             k = xa_air_v_op_arg1(a)
             return (
                 (
-                    xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode)
+                    xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
                     if al_truthy((
                         (al_bool((k >= -1152921504606846976)) and al_bool((k <= 1152921504606846975)))
                         if al_num_eq(mode, 0)
@@ -5086,7 +5088,7 @@ def xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb: int, valtbl, mode: int):
                                                                                     lambda: (
                                                                                         (
                                                                                             (
-                                                                                                xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(head(a2)), blocks, nb, valtbl)
+                                                                                                xa_air_opt_sf_vfix60_p(xa_air_v_op_arg1(head(a2)), blocks, nb, valtbl, inst_tgts)
                                                                                                 if al_eq(xa_air_v_op_tag(head(a2)), sym("var"))
                                                                                                 else None
                                                                                             )
@@ -5130,22 +5132,34 @@ def xa_air_opt_sf_bp_eds_ok(eds, pn, blocks, nb: int, valtbl, mode: int):
                 pairp(as_) and
                 pairp(tail(as_)) and
                 al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))) else None)))
-            return (xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, mode) if al_truthy(ok) else None)
+            return (
+                xa_air_opt_sf_bp_eds_ok(tail(eds), pn, blocks, nb, valtbl, inst_tgts, mode)
+                if al_truthy(ok)
+                else None
+            )
         else:
             return None
 
 # Seed `fit61-m` and `fit60-m` for `i64` block params of block `blk`.
 # local
-def xa_air_opt_sf_seed_bps(bn, bps, j: int, blocks, nb, valtbl, f61, f60):
+def xa_air_opt_sf_seed_bps(bn, bps, j: int, blocks, nb, valtbl, inst_tgts, f61, f60):
     if (bps is None):
         return cons(f61, f60)
     else:
         p = head(bps)
         pn = xa_air_v_param_name(p)
         pty = str(xa_air_v_param_type(p))
-        ok61 = (xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, 0) if al_equal(pty, "i64") else None)
-        ok60 = (xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, 1) if al_truthy(ok61) else None)
-        return xa_air_opt_sf_seed_bps(bn, tail(bps), al_wrap((j + 1)), blocks, nb, valtbl, (map_put(f61, pn, True) if al_truthy(ok61) else f61), (map_put(f60, pn, True) if al_truthy(ok60) else f60))
+        ok61 = (
+            xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, inst_tgts, 0)
+            if al_equal(pty, "i64")
+            else None
+        )
+        ok60 = (
+            xa_air_opt_sf_bp_fit_p(bn, j, pn, blocks, nb, valtbl, inst_tgts, 1)
+            if al_truthy(ok61)
+            else None
+        )
+        return xa_air_opt_sf_seed_bps(bn, tail(bps), al_wrap((j + 1)), blocks, nb, valtbl, inst_tgts, (map_put(f61, pn, True) if al_truthy(ok61) else f61), (map_put(f60, pn, True) if al_truthy(ok60) else f60))
 
 # Factors `(l.shl _ k)` through `l.or`/`l.and`/`l.xor`/`l.add`/`l.sub`, cancels `(l.sar (l.shl fit61 3) 3)`, and untags `shl3` cmps.
 # local
@@ -5242,10 +5256,7 @@ def xa_air_opt_sf_insts(insts: list[Any], i: int, n: int, valtbl, uses_m, sar3_m
                 y_op = ([sym("imm-i"), nth(2, m)] if al_eq(mk, sym("imm-r")) else nth(2, m))
                 k = nth(3, m)
                 fp2 = xa_air_opt_sf_track_fit61(tv, op, [x_op, y_op], valtbl, fit1, fit01, lt_m, ge0_m)
-                need_f61 = (
-                    al_bool((not al_eq(mk, sym("both")))) and
-                    (al_bool(al_num_eq(k, 3)) and (al_equal(op, "l.add") or al_equal(op, "l.sub")))
-                )
+                need_f61 = (al_bool(al_num_eq(k, 3)) and (al_equal(op, "l.add") or al_equal(op, "l.sub")))
                 if (al_truthy(need_f61) and (not (tv in head(fp2)))):
                     return xa_air_opt_sf_insts(insts, al_wrap((i + 1)), n, valtbl, uses_m, sar3_m, shl0, fit1, fit01, lt_m, ge0_m, cm_m, len1, ak1, subst, tid, kacc, schg)
                 else:
@@ -5372,7 +5383,7 @@ def xa_air_opt_sf_edge_lt(ci, pol, lt_m, ge0_m, f61, len_m, ak_m):
 
 # Dominator-tree RPO walk applying cross-block shift factoring and collecting edits + deferred substitutions.
 # local
-def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, st_em, edge_m, subst, tid: int, edits):
+def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, inst_tgts, st_em, edge_m, subst, tid: int, edits):
     if (rpo is None):
         return [edits, subst]
     else:
@@ -5380,7 +5391,8 @@ def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, us
         blk = al_vec_ref(blocks, b)
         iv = xa_air_blk_insts(blk)
         nb = al_len(blocks)
-        hnd = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")
+        bn = str(xa_air_blk_name(blk))
+        hnd = al_or(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"), lambda: al_bool((bn in inst_tgts)))
         d = (idom.get(b) if ((b > 0) and (not al_truthy(hnd))) else None)
         inh = (None if al_truthy(hnd) else (edge_m.get(b) if (b in edge_m) else (st_em.get(d) if (not (d is None)) else None)))
         shl_ok = (nomv if al_truthy(nomv) else al_equal(pred_cnt.get(b), 1))
@@ -5392,7 +5404,7 @@ def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, us
         len0 = (nth(5, inh) if pairp(inh) else {})
         ak0 = (nth(6, inh) if pairp(inh) else {})
         bf = (
-            xa_air_opt_sf_seed_bps(str(xa_air_blk_name(blk)), xa_air_blk_params(blk), 0, blocks, nb, valtbl, f61a, f60a)
+            xa_air_opt_sf_seed_bps(bn, xa_air_blk_params(blk), 0, blocks, nb, valtbl, inst_tgts, f61a, f60a)
             if ((b > 0) and (not al_truthy(hnd)) and pairp(xa_air_blk_params(blk)))
             else cons(f61a, f60a)
         )
@@ -5505,7 +5517,7 @@ def xa_air_opt_sf_rpo(rpo, blocks: list[Any], blkidx, idom, pred_cnt, valtbl, us
                 al_eq(xa_air_v_op_tag(nth(0, xa_air_term_args(ntm))), sym("var")))
             else edge_m
         )
-        return xa_air_opt_sf_rpo(tail(rpo), blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, map_put(st_em, b, ex), em1, nsubst, nth(2, r), ned)
+        return xa_air_opt_sf_rpo(tail(rpo), blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, inst_tgts, map_put(st_em, b, ex), em1, nsubst, nth(2, r), ned)
 
 # Core cross-block shift-factoring pass with explicit `f60-seed` map (proven `[-2^58, 2^58 - 1]` unboxed params).
 def xa_air_opt_l_shl_factor_core_ex(fn, f60_seed):
@@ -5525,7 +5537,8 @@ def xa_air_opt_l_shl_factor_core_ex(fn, f60_seed):
         pred_cnt = xa_air_opt_l_dp_pred_counts(blocks, 0, nb, blkidx, {})
         uses_m = xa_air_opt_count_uses_blks(blocks, 0, nb, {})
         sar3_m = xa_air_opt_sf_sar3_uses(reverse(rpo), blocks, {})
-        r = xa_air_opt_sf_rpo(rpo, blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, {}, {}, {}, 0, {})
+        it = xa_air_dbp_inst_tgts_blks(blocks, 0, nb, {})
+        r = xa_air_opt_sf_rpo(rpo, blocks, blkidx, idom, pred_cnt, valtbl, uses_m, sar3_m, f60_seed, nomv, it, {}, {}, {}, 0, {})
         ed = nth(0, r)
         sub = nth(1, r)
         if al_num_eq(al_len(ed), 0):
