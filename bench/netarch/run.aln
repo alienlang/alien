@@ -173,6 +173,46 @@
 (def- suite ((ws (list Work)) (as (list Arm)) (dir str) (timer str) (cpu str) (n i64)) -> (list any) (!io !fs-ro !exec)
   (if (null ws) nil (cons (one-work as (car ws) dir timer cpu n) (suite (cdr ws) as dir timer cpu n))))
 
+;; Strip build or URL suffixes from a compiler version banner.
+(def- clean-ver ((ln str)) -> str
+  (let* ((p0 (string-find ln "(" 0))
+         (s0 (if (and (fx>= p0 0) (or (fx>= (string-find ln "://" p0) 0) (fx>= (string-find ln "/" p0) 0)))
+               (s/trim (sub ln 0 p0)) ln))
+         (i (string-find s0 "+" 0)))
+    (if (fx>= i 0) (s/trim (sub s0 0 i)) s0)))
+
+;; Verify the C ASan+UBSan+LSan binary on every workload in the suite.
+(def- sanitize-works ((ws (list Work)) (bin str) (dir str) (cpu str)) -> bool (!fs-ro !exec)
+  (if (null ws) t
+    (let* ((w (car ws)) (nm (work-name w)) (input (cat dir "/" (work-fixture w) ".bin"))
+           (p (cat dir "/verify.san." nm))
+           (cmd (pinned cpu (list "/usr/bin/env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1"
+                                  "UBSAN_OPTIONS=halt_on_error=1" bin nm input p) nil)))
+      (checked cmd (cat "c-san/" nm " verify"))
+      (if (equal (work-out-hash w) (s/bytes-to-hex (sha256 (read-file p))))
+        (sanitize-works (cdr ws) bin dir cpu)
+        (error (cat "c-san/" nm " output SHA-256 mismatch"))))))
+
+;; Build and run the C arm under ASan+UBSan+LSan (honors ALIEN_SANITIZER_CC / ALIEN_SAN_CC, default clang).
+(def- sanitizers ((src str) (dir str) (cpu str)) -> str (!io !fs-ro !exec)
+  (let* ((env0 (sh/getenv-or "ALIEN_SANITIZER_CC" ""))
+         (env1 (if (not (equal env0 "")) env0 (sh/getenv-or "ALIEN_SAN_CC" "clang")))
+         (cc (locate env1)) (bin (cat dir "/c-asan-ubsan")))
+    (if (equal cc "")
+      (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer compiler not found") "[SKIP] sanitizer compiler not found")
+      (let* ((base (list cc "-std=c11" "-O1" "-g" "-fno-omit-frame-pointer" "-fsanitize=address,undefined"
+                         "-fno-sanitize-recover=all" "-no-pie" "-Wall" "-Wextra" "-Werror"
+                         "-o" bin (cat src "/baseline.c") "-lresolv" "-lcrypto"))
+             (r0 (sh/exec-cmd (append base (list "-larchive")) ""))
+             (r (if (= (at r0 0) 0) r0 (sh/exec-cmd (append base (list "-l:libarchive.so.13")) ""))))
+        (if (not (= (at r 0) 0))
+          (progn (print "[SKIP] C ASan+UBSan+LSan: sanitizer runtimes unavailable for system libcrypto/libarchive")
+                 "[SKIP] sanitizer runtimes unavailable for system libcrypto/libarchive")
+          (let ((ver (clean-ver (version cc "--version"))))
+            (sanitize-works (workloads) bin dir cpu)
+            (print (cat "[OK] C arm ASan+UBSan+LSan clean (" ver ")"))
+            (cat "clean (" ver ")")))))))
+
 ;; Generate in a fresh child directory before timing, so concurrent runs never overwrite another run.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((args (cdr (sys-argv))) (cpu (car args)) (base (cadr args))
@@ -188,9 +228,11 @@
       (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
       (checked (list runner "-O2" "--strict-types" "--caps" "fs,io" (cat src "/fixtures.aln") dir (cat src "/chain.pem"))
                "fixture generation")
-      (let* ((as (arms root src dir before)) (start (stdout (checked (list uptime) "uptime")))
+      (let* ((as (arms root src dir before)) (san (sanitizers src dir cpu))
+             (start (stdout (checked (list uptime) "uptime")))
              (body (suite (workloads) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))
-             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n "workloads" (apply vec body)))
+             (result (map "cpu" cpu "uptime_start" start "uptime_end" end "reps" n
+                          "c_asan_ubsan_lsan" san "workloads" (apply vec body)))
              (out (cat dir "/results.json")))
         (write-file out (cat (json/encode-pretty result) "\n"))
         (print (cat "[OK] Wrote " out))
