@@ -5,7 +5,7 @@
 ;;; integer/float scanners, single-strbuf string/key decoders, and string escaping helpers.
 
 (module toml_lex
-  (export digit? hex-val ws-byte? bare-key-byte? term-byte?
+  (export digit? hex-val ws-byte? bare-key-byte? term-byte? bare-lut
           utf8-valid? validate-doc-bytes
           skip-ws skip-comment-body skip-array-ws
           valid-date? valid-time? pad-zero format-nanos
@@ -15,14 +15,14 @@
           join-chunks
           parse-basic-str parse-ml-basic-str parse-literal-str parse-ml-literal-str
           scan-bare-key parse-simple-key parse-key
-          escape-str-into bare-key? format-f64 f64-toml-eq?)
+          escape-str-into push-basic-str-sb bare-key? format-f64 f64-toml-eq?)
 
   (import result :as res)
   (import json_scan :as jscan)
 
-  ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
-  (defmacro swar4 (b)
-    (* b 16843009))
+  ;; Broadcasts an 8-bit byte constant across all seven lanes of a 56-bit fixnum SWAR mask (zero BigInt).
+  (defmacro swar7 (b)
+    (* b 282578800148737))
 
   ;; Builds a 256-byte RO-data table: 1 for TOML bare key bytes [A-Za-z0-9_-], 0 otherwise.
   (defmacro make-bare-lut ()
@@ -58,8 +58,8 @@
                     (self self (+ i 1) (cons (bytes-byte v) acc)))))))
       (go go 0 nil)))
 
-  ;; Static 256-byte TOML bare-key lookup table.
-  (def- bare-lut () -> str (make-bare-lut))
+  ;; Static 256-byte TOML bare-key lookup table (shared with toml.aln).
+  (def bare-lut () -> str (make-bare-lut))
 
   ;; Static 256-byte TOML terminator lookup table.
   (def- term-lut () -> str (make-term-lut))
@@ -165,15 +165,23 @@
       (skip-ws-loop s (fx+ i 1) n)
       i))
 
-  ;; Checks s[i..end) for disallowed TOML control bytes (< 32 except tab 9, or DEL 127) using 4-byte SWAR.
+  ;; Checks s[i..end) for disallowed TOML control bytes (< 32 except tab 9, or DEL 127) via borrow-free SWAR7 + ctz.
   (def- has-bad-ctrl? ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) nil)
-      ((fx<= (fx+ i 4) end)
-       (let ((w (bytes-u32-at s i)))
-         (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
-           (has-bad-ctrl? s (fx+ i 4) end)
-           (or (has-bad-ctrl-step? s i (fx+ i 4)) (has-bad-ctrl? s (fx+ i 4) end)))))
+      ((fx<= (fx+ i 7) end)
+       (let* ((w (bytes-u56-at s i))
+              (t0 (fx+ w (swar7 96)))
+              (t1 (fx+ (fxxor w (swar7 127)) (swar7 127)))
+              (m (fxand (fxor w (fxxor (fxand t0 t1) -1)) (swar7 128))))
+         (if (fx= m 0)
+           (has-bad-ctrl? s (fx+ i 7) end)
+           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
+                  (b (byte s hit)))
+             (cond
+               ((fx>= b 128) (has-bad-ctrl? s (skip-hi-bytes s (fx+ hit 1) end) end))
+               ((fx= b 9) (has-bad-ctrl? s (fx+ hit 1) end))
+               (t t))))))
       (t (has-bad-ctrl-step? s i end))))
 
   ;; Scalar check over [i, lim) for has-bad-ctrl?, allowing tab (9) and valid UTF-8 >= 128.
@@ -317,10 +325,9 @@
     (let ((v (byte (hex-lut) b)))
       (if (fx< v base) v -1)))
 
-  ;; Fast single-pass fixnum scanner for 0x/0o/0b integers (shift 4/3/1, max-digs 14/18/56).
-  ;; Returns (values end-pos acc-or-neg1-if-wide err-or-empty).
-  (def scan-radix-fast ((s str) (i i64) (n i64) (shift i64) (base i64) (max-d i64)
-                        (acc i64) (digs i64) (prev-us bool)) -> (values i64 i64 str)
+  ;; Inner loop for scan-radix-fast with hoisted hex-lut reference (zero per-digit LUT reloads).
+  (def- scan-radix-loop ((s str) (i i64) (n i64) (shift i64) (base i64) (max-d i64)
+                          (acc i64) (digs i64) (prev-us bool) (lut str)) -> (values i64 i64 str)
     (if (fx>= i n)
       (cond
         ((fx= digs 0) (values 0 0 "toml: missing digits in integer"))
@@ -330,8 +337,8 @@
         (if (fx= b 95)
           (if (or (fx= digs 0) prev-us)
             (values 0 0 "toml: invalid underscore placement in integer")
-            (scan-radix-fast s (fx+ i 1) n shift base max-d acc digs t))
-          (let ((d (byte (hex-lut) b)))
+            (scan-radix-loop s (fx+ i 1) n shift base max-d acc digs t lut))
+          (let ((d (byte lut b)))
             (cond
               ((fx>= d base)
                (cond
@@ -339,7 +346,13 @@
                  (prev-us (values 0 0 "toml: trailing underscore in integer"))
                  (t (values i acc ""))))
               ((fx>= digs max-d) (values i -1 ""))
-              (t (scan-radix-fast s (fx+ i 1) n shift base max-d (fxor (fxshl acc shift) d) (fx+ digs 1) nil))))))))
+              (t (scan-radix-loop s (fx+ i 1) n shift base max-d (fxor (fxshl acc shift) d) (fx+ digs 1) nil lut))))))))
+
+  ;; Fast single-pass fixnum scanner for 0x/0o/0b integers (shift 4/3/1, max-digs 14/18/56).
+  ;; Returns (values end-pos acc-or-neg1-if-wide err-or-empty).
+  (def scan-radix-fast ((s str) (i i64) (n i64) (shift i64) (base i64) (max-d i64)
+                        (acc i64) (digs i64) (prev-us bool)) -> (values i64 i64 str)
+    (scan-radix-loop s i n shift base max-d acc digs prev-us (hex-lut)))
 
   ;; Accumulates base-B digits with strict single-underscore-between-digits rules and signed 64-bit range checks.
   (def scan-int-radix-loop ((s str) (i i64) (n i64) (base i64) (neg bool)
@@ -698,18 +711,24 @@
          (values nil "toml: invalid control character in literal string" 0))
         (t (values t (sub s start q) (fx+ q 1))))))
 
-  ;; Checks s[i..end) for multiline literal disallowed control bytes (< 32 except tab 9 and LF 10, or DEL 127).
+  ;; Checks s[i..end) for multiline literal disallowed control bytes (< 32 except tab 9 and LF 10, or DEL 127) via SWAR7.
   ;; Stops on CR (13) or invalid control, returning the first stop offset or end if clean.
   (def- scan-ml-lit-ctrl ((s str) (i i64) (end i64)) -> i64
     (cond
       ((fx>= i end) end)
-      ((fx<= (fx+ i 4) end)
-       (let ((w (bytes-u32-at s i)))
-         (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
-           (scan-ml-lit-ctrl s (fx+ i 4) end)
-           (let* ((lim (fx+ i 4))
-                  (hit (scan-ml-lit-ctrl-step s i lim)))
-             (if (fx< hit lim) hit (scan-ml-lit-ctrl s lim end))))))
+      ((fx<= (fx+ i 7) end)
+       (let* ((w (bytes-u56-at s i))
+              (t0 (fx+ w (swar7 96)))
+              (t1 (fx+ (fxxor w (swar7 127)) (swar7 127)))
+              (m (fxand (fxor w (fxxor (fxand t0 t1) -1)) (swar7 128))))
+         (if (fx= m 0)
+           (scan-ml-lit-ctrl s (fx+ i 7) end)
+           (let* ((hit (fx+ i (fxshr (i64-ctz m) 3)))
+                  (b (byte s hit)))
+             (cond
+               ((fx>= b 128) (scan-ml-lit-ctrl s (skip-hi-bytes s (fx+ hit 1) end) end))
+               ((or (fx= b 9) (fx= b 10)) (scan-ml-lit-ctrl s (fx+ hit 1) end))
+               (t hit))))))
       (t (scan-ml-lit-ctrl-step s i end))))
 
   ;; Scalar step for scan-ml-lit-ctrl over [i, lim); skips tab (9), LF (10), and validated UTF-8 >= 128.
@@ -776,10 +795,24 @@
   (def scan-bare-key ((s str) (i i64) (n i64)) -> i64
     (scan-bare-key-lut s i n (bare-lut)))
 
-  ;; Inner loop scanning bare-key bytes via cached lut reference.
+  ;; Inner loop scanning bare-key bytes via 7-byte borrow-free SWAR7 [A-Za-z] fast skip + LUT fallback.
   (def- scan-bare-key-lut ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 7) n)
+      (let* ((w (bytes-u56-at s i))
+             (lo (fxor w (swar7 32)))
+             (m (fxand (fxor w (fxor (fxxor (fx+ lo (swar7 31)) -1) (fx+ lo (swar7 5)))) (swar7 128))))
+        (if (fx= m 0)
+          (scan-bare-key-lut s (fx+ i 7) n lut)
+          (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
+            (if (not (fx= (byte lut (byte s hit)) 0))
+              (scan-bare-key-tail s (fx+ hit 1) n lut)
+              hit))))
+      (scan-bare-key-tail s i n lut)))
+
+  ;; Scalar tail for bare-key bytes (< 7 bytes remaining).
+  (def- scan-bare-key-tail ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0)))
-      (scan-bare-key-lut s (fx+ i 1) n lut)
+      (scan-bare-key-tail s (fx+ i 1) n lut)
       i))
 
   ;; Parses one simple key segment (bare, basic-quoted, or literal-quoted), rejecting multiline strings.
@@ -876,14 +909,65 @@
                             ((sb4 !strbuf) (strbuf-push-byte! sb3 (hex-upper (fxand b 15)))))
                        (escape-str-loop-sb s (fx+ j 1) n budget sb4))))))))))))
 
-  ;; Returns t when every byte in s[i .. n) is a valid bare-key byte.
-  (def- all-bare-key-loop ((s str) (i i64) (n i64) (lut str)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (byte lut (byte s i)) 0)) (all-bare-key-loop s (fx+ i 1) n lut))
-      (t nil)))
+  ;; Advances past contiguous non-ASCII bytes (>= 128) after UTF-8 has already been validated.
+  (def- skip-hi-bytes ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 128))
+      (skip-hi-bytes s (fx+ i 1) n)
+      i))
+
+  ;; Finds next byte in s[i..n) needing TOML basic-string escaping (", \, < 32, or DEL 127) assuming valid UTF-8.
+  (def- scan-esc-valid ((s str) (i i64) (n i64)) -> i64
+    (let* ((j (bytes-find-json-special s i n))
+           (d (if (fx> j i) (bytes-find-byte-in s i j 127) -1)))
+      (cond
+        ((fx>= d 0) d)
+        ((and (fx< j n) (fx>= (byte s j) 128))
+         (scan-esc-valid s (skip-hi-bytes s (fx+ j 1) n) n))
+        (t j))))
+
+  ;; Escapes validated UTF-8 s[i..n) directly into sb via inline word stores, clearing sb on max-out overflow.
+  (def- esc-loop-sb ((s str) (i i64) (n i64) (max-out i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx>= (strbuf-len sb) max-out) (strbuf-clear! sb) (strbuf-push-byte! sb 34))
+      (let* ((j (scan-esc-valid s i n))
+             (seg (fx- j i)))
+        (if (fx>= j n)
+          (if (fx> (fx+ (fx+ (strbuf-len sb) seg) 1) max-out)
+            (strbuf-clear! sb)
+            (strbuf-push-byte! (if (fx> seg 0) (strbuf-push-slice! sb s i n) sb) 34))
+          (let ((b (byte s j)))
+            (cond
+              ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))
+               (if (fx> (fx+ (fx+ (strbuf-len sb) seg) 3) max-out)
+                 (strbuf-clear! sb)
+                 (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
+                        (w (case b (34 8796) (92 23644) (8 25180) (9 29788) (10 28252) (12 26204) (else 29276))))
+                   (esc-loop-sb s (fx+ j 1) n max-out (strbuf-push-u16! sb1 w)))))
+              ((fx> (fx+ (fx+ (strbuf-len sb) seg) 7) max-out)
+               (strbuf-clear! sb))
+              (t
+               (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
+                      ((sb2 !strbuf) (strbuf-push-str! sb1 "\\u00"))
+                      (hi (fxshr b 4))
+                      (lo (fxand b 15))
+                      (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 55 hi)))
+                      (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 55 lo))))
+                 (esc-loop-sb s (fx+ j 1) n max-out (strbuf-push-u16! sb2 (fxor h0 (fxshl h1 8))))))))))))
+
+  ;; Escapes s directly into sb as a TOML basic string "..." without intermediate allocation; clears sb on error.
+  (def push-basic-str-sb ((sb !strbuf) (max-out i64) (s str)) -> !strbuf
+    (let ((n (len s)))
+      (if (fx> (fx+ (strbuf-len sb) (fx+ n 2)) max-out)
+        (strbuf-clear! sb)
+        (let* ((j (bytes-find-json-special s 0 n))
+               (d (if (fx> j 0) (bytes-find-byte-in s 0 j 127) -1)))
+          (cond
+            ((and (fx< d 0) (fx>= j n))
+             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
+            ((not (utf8-valid? s)) (strbuf-clear! sb))
+            (t (esc-loop-sb s 0 n max-out (strbuf-push-byte! sb 34))))))))
 
   ;; Returns t when k can be emitted unquoted as a TOML bare key.
   (def bare-key? ((k str)) -> bool
     (let ((n (len k)))
-      (and (fx> n 0) (all-bare-key-loop k 0 n (bare-lut))))))
+      (and (fx> n 0) (fx= (scan-bare-key-lut k 0 n (bare-lut)) n)))))
