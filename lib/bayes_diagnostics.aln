@@ -1,6 +1,6 @@
 ;;; Vehtari et al. (2021) rank-normalized split R-hat and bulk/tail ESS.
 (module bayes_diagnostics
-  (import bayes_core :as b)
+  (import bayes_limits :as b)
   (import mcmc_diagnostics :as base)
   (import prob_limits :as p)
   (import stats_dist :as dist)
