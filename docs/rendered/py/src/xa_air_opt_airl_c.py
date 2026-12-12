@@ -3216,7 +3216,10 @@ def xa_air_opt_l_c3_selftest():
             )
         )
     )
-    return xa_air_opt_licm_st_fails([xa_air_opt_licm_st_check(ok, "c3-sl-fix-imm-loop-guards")], None)
+    return append(
+        xa_air_opt_licm_st_fails([xa_air_opt_licm_st_check(ok, "c3-sl-fix-imm-loop-guards")], None),
+        xa_air_opt_r2_selftest()
+    )
 
 # True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow.
 # local

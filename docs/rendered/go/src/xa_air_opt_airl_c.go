@@ -4257,7 +4257,10 @@ func xaAirOptLC3Selftest() any {
 		(xaAirOptStCountCallee(fc, "h_fix") == 1) &&
 		(xaAirOptStCountCallee(fc, "id_i") == 1) &&
 		(xaAirOptStCountCallee(fc, "lp_fix") == 1))
-	return xaAirOptLicmStFails([]any{xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")}, nil)
+	return append(
+		xaAirOptLicmStFails([]any{xaAirOptLicmStCheck(ok, "c3-sl-fix-imm-loop-guards")}, nil),
+		xaAirOptR2Selftest(),
+	)
 }
 
 // True when `v` is a non-negative 60-bit fixnum safe for `fxand`/`fxor` (bitwise OR) without sign/bignum overflow.

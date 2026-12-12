@@ -653,23 +653,27 @@ pub fn xa_air_sroa_cv_of(op: Val, cv: Val) -> Val {
     }
 }
 
-/// 2^k for 0 <= k < 62.
-pub fn xa_air_sroa_pow2(k: i64, acc: i64) -> Val {
+/// Exact 2^k for k >= 0 (uses BigInt `*` so shifts >= 60 never wrap 61-bit fixnums).
+pub fn xa_air_sroa_pow2(k: i64, acc: Val) -> Val {
     if (k <= 0) {
         acc
     } else {
-        xa_air_sroa_pow2(al_wrap((k - 1)), al_wrap((acc * 2)))
+        xa_air_sroa_pow2(al_wrap((k - 1)), (acc * 2))
     }
 }
 
-/// Folds an `l.shr` / `l.and` of a non-negative known i64 by a small immediate, or nil.
+/// Folds an `l.shr` / `l.and` of a non-negative known 61-bit i64 fixnum by an immediate shift/mask, or nil.
 pub fn xa_air_sroa_fold_i64(op: Val, args: Val, ci: Val) -> Val {
     let a = xa_air_sroa_ci_of(nth(0, args), ci);
     let k = xa_air_sroa_imm_int(nth(1, args));
     if (a.is_none() || k.is_none() || (a < 0) || (k < 0)) {
         None
-    } else if ((op == "l.shr") && (k < 62)) {
-        al_wrap(al_div(a, xa_air_sroa_pow2(k, 1)))
+    } else if ((op == "l.shr") && (k < 64)) {
+        if (k >= 60) {
+            0
+        } else {
+            (a >> (k & 63))
+        }
     } else if (op == "l.and") {
         (a & k)
     } else {
