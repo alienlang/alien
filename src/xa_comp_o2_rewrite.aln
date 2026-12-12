@@ -2375,18 +2375,19 @@
         (xa-air-r1-sbr-user-moves-p insts (fx+ i 1) n tb dset lm vt)))))
 
 ;; Also allow cloning `(l.shl x (i 3))` out of loop-header `B` when used solely in 2 strictly-dominated non-header blocks.
-(def- xa-air-r1-sbr-scan ((blocks vec) (insts vec) (i i64) (b i64) lm um idom lh-m vt (nb i64) taken sink-m csub-m sunk-from kept chg)
+(def- xa-air-r1-sbr-scan ((blocks vec) (insts vec) (i i64) (b i64) lm um idom lh-m vt raw-m (nb i64) taken sink-m csub-m sunk-from kept chg)
   (if (fx< i 0) (list (xa-air-list-to-vec kept) taken sink-m csub-m chg)
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins)))
            (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
            (lca (if (null dn) nil (get lm dn)))
            (can (and (not (null dn)) (not (has csub-m b)) (xa-air-r1-pure-sink-op-p op)
-                     (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt))))
+                     (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt)
+                     (not (xa-air-r3sd-ops-in-p (xa-air-inst-args ins) raw-m)))))
       (cond
         ((and can (not (null lca)) (not (fx= lca b)) (not (has csub-m lca)) (xa-air-r1-dom-p b lca idom nb)
               (xa-air-r1-no-lh-path-p lca b idom lh-m nb)
               (not (xa-air-r1-blk-pinned-uses-p blocks lca dn)))
-         (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt nb taken (put sink-m lca (cons ins (get sink-m lca))) csub-m sunk-from kept t))
+         (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt raw-m nb taken (put sink-m lca (cons ins (get sink-m lca))) csub-m sunk-from kept t))
         ((and can (has lh-m b) (equal op "l.shl")
               (let ((us (get um dn)))
                 (and (pairp us) (not (eq us 'many)) (pairp (cdr us)) (null (cdr (cdr us)))
@@ -2407,18 +2408,18 @@
                 (sm1 (put sink-m t0 (cons ins (get sink-m t0))))
                 (sm2 (put sm1 t1 (cons ins2 (get sm1 t1))))
                 (cs1 (put csub-m t1 (put (if (has csub-m t1) (get csub-m t1) (map)) dn (list 'var dn2)))))
-           (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt nb (put taken dn2 t) sm2 cs1 sunk-from kept t)))
-        (t (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt nb taken sink-m csub-m sunk-from (cons ins kept) chg))))))
+           (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt raw-m nb (put taken dn2 t) sm2 cs1 sunk-from kept t)))
+        (t (xa-air-r1-sbr-scan blocks insts (fx- i 1) b lm um idom lh-m vt raw-m nb taken sink-m csub-m sunk-from (cons ins kept) chg))))))
 
-(def- xa-air-r1-sbr-blks ((blocks vec) rrpo (nb i64) lm um idom lh-m vt taken sink-m csub-m sunk-from edits chg)
+(def- xa-air-r1-sbr-blks ((blocks vec) rrpo (nb i64) lm um idom lh-m vt raw-m taken sink-m csub-m sunk-from edits chg)
   (if (null rrpo) (list edits sink-m csub-m chg)
     (let* ((b (car rrpo)) (blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-           (r (xa-air-r1-sbr-scan blocks insts (fx- (vec-len insts) 1) b lm um idom lh-m vt nb taken sink-m csub-m sunk-from nil nil))
+           (r (xa-air-r1-sbr-scan blocks insts (fx- (vec-len insts) 1) b lm um idom lh-m vt raw-m nb taken sink-m csub-m sunk-from nil nil))
            (bchg (nth 4 r))
            (ed1 (if bchg
                   (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
                   edits)))
-      (xa-air-r1-sbr-blks blocks (cdr rrpo) nb lm um idom lh-m vt (nth 1 r) (nth 2 r) (nth 3 r)
+      (xa-air-r1-sbr-blks blocks (cdr rrpo) nb lm um idom lh-m vt raw-m (nth 1 r) (nth 2 r) (nth 3 r)
         (if bchg (put sunk-from b t) sunk-from) ed1 (or chg bchg)))))
 
 (def- xa-air-opt-r1-sink-br-once (fn)
@@ -2429,7 +2430,8 @@
           (let* ((lh-m (xa-air-r1-lh-set blocks 0 nb (map)))
                  (lm (xa-air-r1-lca-blks blocks 0 nb (map) idom))
                  (um (xa-air-r1-uses-blks blocks 0 nb (map)))
-                 (r (xa-air-r1-sbr-blks blocks (reverse rpo) nb lm um idom lh-m vt (map) (map) (map) (map) (map) nil)))
+                 (raw-m (xa-air-r3sd-raw-blks rpo blocks vt (map)))
+                 (r (xa-air-r1-sbr-blks blocks (reverse rpo) nb lm um idom lh-m vt raw-m (map) (map) (map) (map) (map) nil)))
             (if (not (nth 3 r)) fn
               (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
 
