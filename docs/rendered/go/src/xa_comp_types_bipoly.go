@@ -3672,6 +3672,9 @@ func xaGtypBindMvletSlots(vars any, ts any, env any, state any, dyn any) any {
 			if ((declt == nil) || alEqual(st, "__err__")) {
 				return xaGtypBindMvletSlots(alTail(vars), rts, xaGtypEnvPut(nm, declt, env), state, dyn)
 			} else {
+				dst := xaGtypDeref(st, alHead(dyn))
+				_sa := func() any { if (alTruthy(alVecRef(state, 10)) && (dst == nil) && (xaGtypEaP(declt) == nil)) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": bind variable ", alCat(nm, alCat(" expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), ", got any"))))))) }() }; return true }()
+				_pe := xaGtypStrictPidChkErasure(alCat("bind ", nm), []any{st}, []any{declt}, state, dyn)
 				_bc := xaGtrecChkBinderCast(st, declt, alHead(dyn), "bind binder")
 				_nt := xaNtGchkRefined(st, declt, state, dyn)
 				ur := xaGtypUnifyOne(st, declt, dyn)
@@ -3706,7 +3709,8 @@ func xaGtypBindMvletSlots(vars any, ts any, env any, state any, dyn any) any {
 
 // Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 // any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+// `--strict-types`, no typed binder accepts an `any` producer.
 func xaGtypBindMvletAny(vars any, prod any, env any, state any, dyn any) any {
 	if (vars == nil) {
 		return alCons(env, dyn)
@@ -3720,10 +3724,28 @@ func xaGtypBindMvletAny(vars any, prod any, env any, state any, dyn any) any {
 			declt := xaGtypRawEval(rawt, alVecRef(state, 7), st0, nil)
 			_rc := func() any { if alEqual(prod, "__err__") { return true }; return xaGtrecChkBinderCast(nil, declt, alHead(dyn), "bind binder") }()
 			_nt := func() any { if alEqual(prod, "__err__") { return true }; return xaNtGchkRefined(nil, declt, state, dyn) }()
-			_c := func() any { if ((!(alEqual(prod, "__err__"))) && alTruthy(xaGtypEffCastBadP(declt, alHead(dyn)))) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": bind/mv-let binder ", alCat(nm, alCat(" expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), ", got any"))))))) }() }; return true }()
+			_c := func() any {
+				if ((!(alEqual(prod, "__err__"))) &&
+					(alTruthy(xaGtypEffCastBadP(declt, alHead(dyn))) ||
+						(alTruthy(alVecRef(state, 10)) && (!(declt == nil)) && (xaGtypEaP(declt) == nil)))) {
+					panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": bind/mv-let binder ", alCat(nm, alCat(" expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), ", got any")))))))
+				} else {
+					return true
+				}
+			}()
 			return xaGtypBindMvletAny(alTail(vars), prod, xaGtypEnvPut(nm, declt, env), state, dyn)
 		} else {
-			return xaGtypBindMvletAny(alTail(vars), prod, xaGtypEnvPut(nm, nil, env), state, dyn)
+			return xaGtypBindMvletAny(
+				alTail(vars),
+				prod,
+				xaGtypEnvPut(
+					nm,
+					func() any { if (alTruthy(alVecRef(state, 10)) && (prod == nil) && (xaGtypCurfnUntypedP(state) == nil)) { return "__unk__" }; return nil }(),
+					env,
+				),
+				state,
+				dyn,
+			)
 		}
 	}
 }

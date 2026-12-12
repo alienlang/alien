@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -452,6 +452,8 @@ func xaRefFvBinderHeadP(s any) any {
 		"par-let",
 		"bind",
 		"mv-let",
+		"if-some",
+		"when-some",
 		"case",
 		"match",
 		"recv-match",
@@ -691,6 +693,19 @@ func xaRefFvPushBinder(e any, sc any, tn any, rem any) any {
 			true,
 			tn,
 			xaRefFvPushInitsSeq(bs, sc, xaRefFvPushBody(alTail(alTail(e)), nsc, rem)),
+		)
+	} else if (alEqual(hs, "if-some") || alEqual(hs, "when-some")) {
+		sbs := func() any { if (pairp(bs) && symbolp(alHead(bs))) { return []any{bs} }; return bs }()
+		snsc := xaRefFvAddNames(sbs, sc)
+		rest := alTail(alTail(e))
+		thenEs := func() any { if alEqual(hs, "if-some") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-some") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaRefFvPushBndSpecs(
+			sbs,
+			sc,
+			true,
+			tn,
+			xaRefFvPushInitsSeq(sbs, sc, xaRefFvPushBody(thenEs, snsc, xaRefFvPushBody(elseEs, sc, rem))),
 		)
 	} else if (alEqual(hs, "bind") || alEqual(hs, "mv-let")) {
 		return xaRefFvPushVarSpecs(
@@ -1452,6 +1467,13 @@ func xaRefHyChkNode(x any, hs any, env any, rtab any, tn any) any {
 		return xaRefHyChkLetBnds(xaNthSafe(1, x), hs, alHead(env), rtab, tn, alTail(env))
 	} else if alEqual(hs, "let*") {
 		return xaRefHyChkSeqBnds(xaNthSafe(1, x), alHead(env), rtab, tn, alTail(env))
+	} else if alTruthy(xaStrIn(hs, "if-some", "when-some")) {
+		bs := xaNthSafe(1, x)
+		if (pairp(bs) && pairp(alHead(bs))) {
+			return xaRefHyChkSeqBnds(bs, alHead(env), rtab, tn, alTail(env))
+		} else {
+			return true
+		}
 	} else if alTruthy(xaStrIn(hs, "bind", "mv-let")) {
 		return xaRefHyChkVars(
 			xaNthSafe(1, x),
@@ -1469,8 +1491,8 @@ func xaRefHyChkNode(x any, hs any, env any, rtab any, tn any) any {
 // Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 // with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 // parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-// binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-// inside a generic record alias's field spec nothing else did until a use expanded it.
+// / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+// (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 func xaRefTpChkNode(x any, hs any, tps any, rtab any, tn any) any {
 	if (alEqual(hs, "lambda") && alTruthy(xaRefLamFormP(x))) {
 		sig := xaSplitDefunSig(alTail(alTail(x)))
@@ -1487,6 +1509,13 @@ func xaRefTpChkNode(x any, hs any, tps any, rtab any, tn any) any {
 		)
 	} else if alTruthy(xaStrIn(hs, "let", "let*", "par-let")) {
 		return xaRefTpChkBnds(xaNthSafe(1, x), tps, rtab, tn)
+	} else if alTruthy(xaStrIn(hs, "if-some", "when-some")) {
+		bs := xaNthSafe(1, x)
+		if (pairp(bs) && pairp(alHead(bs))) {
+			return xaRefTpChkBnds(bs, tps, rtab, tn)
+		} else {
+			return true
+		}
 	} else if alTruthy(xaStrIn(hs, "bind", "mv-let")) {
 		return xaRefTpChkSpecs(xaNthSafe(1, x), tps, rtab, tn)
 	} else {
@@ -1773,6 +1802,19 @@ func xaRefHyPush(x any, hs any, env any, tn any, stk any) any {
 			true,
 			tn,
 			xaRefHyPushSeq(xaNthSafe(1, x), env, xaRefTail(2, x), stk),
+		)
+	} else if alTruthy(xaStrIn(hs, "if-some", "when-some")) {
+		bs0 := xaNthSafe(1, x)
+		sbs := func() any { if (pairp(bs0) && symbolp(alHead(bs0))) { return []any{bs0} }; return bs0 }()
+		rest := xaRefTail(2, x)
+		thenEs := func() any { if alEqual(hs, "if-some") { return func() any { if pairp(rest) { return []any{alHead(rest)} }; return nil }() }; return rest }()
+		elseEs := func() any { if (alEqual(hs, "if-some") && pairp(rest)) { return alTail(rest) }; return nil }()
+		return xaRefHyPushBndSpecs(
+			sbs,
+			env,
+			true,
+			tn,
+			xaRefHyPushSeq(sbs, env, thenEs, xaRefHyPushList(elseEs, env, stk)),
 		)
 	} else if alEqual(hs, "lambda") {
 		return xaRefHyPushLam(x, env, tn, stk)
@@ -3020,8 +3062,77 @@ func xaRefRwBindForm(node any, hn any, rtab any, tnames any, tps any) any {
 	}
 }
 
-// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-// own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+// Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+// still short-circuits to `else` and later initializers never see an unvalidated value.
+func xaRefRwSomeBnds(bnds any, who any, rtab any, tnames any, tps any, bacc any, chg any) any {
+	if (pairp(bnds) == nil) {
+		return alCons(reverse(bacc), chg)
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) &&
+			alTruthy(xaProperListP(b)) &&
+			alEqual(xaListLen(b), 2) &&
+			pairp(alHead(b)) &&
+			alTruthy(xaProperListP(alHead(b))) &&
+			alEqual(xaListLen(alHead(b)), 2) &&
+			symbolp(alHead(alHead(b))) &&
+			(!(alHead(alHead(b)) == nil))) {
+			nm := alHead(alHead(b))
+			r := xaRefTypePred(nth(1, alHead(b)), nm, rtab, tnames, tps, who)
+			if (r == nil) {
+				return xaRefRwSomeBnds(alTail(bnds), who, rtab, tnames, tps, alCons(b, bacc), chg)
+			} else {
+				wrapped := []any{
+					alSym("let"),
+					[]any{[]any{alSym("__xa_sv"), nth(1, b)}},
+					[]any{
+						alSym("if"),
+						[]any{alSym("__xa_b_null"), alSym("__xa_sv")},
+						nil,
+						[]any{
+							alSym("let"),
+							[]any{[]any{[]any{nm, alHead(r)}, alSym("__xa_sv")}},
+							xaRefMkAssert(alTail(r), who, nm),
+							nm,
+						},
+					},
+				}
+				return xaRefRwSomeBnds(
+					alTail(bnds),
+					who,
+					rtab,
+					tnames,
+					tps,
+					alCons([]any{[]any{nm, alHead(r)}, wrapped}, bacc),
+					true,
+				)
+			}
+		} else {
+			return xaRefRwSomeBnds(alTail(bnds), who, rtab, tnames, tps, alCons(b, bacc), chg)
+		}
+	}
+}
+
+// Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+func xaRefRwSomeForm(node any, hn any, rtab any, tnames any, tps any) any {
+	if ((xaProperListP(node) == nil) ||
+		(xaListLen(node) < 3) ||
+		(pairp(nth(1, node)) == nil) ||
+		(xaProperListP(nth(1, node)) == nil) ||
+		(pairp(alHead(nth(1, node))) == nil)) {
+		return node
+	} else {
+		r := xaRefRwSomeBnds(nth(1, node), hn, rtab, tnames, tps, nil, nil)
+		if (alTail(r) == nil) {
+			return node
+		} else {
+			return alCons(alHead(node), alCons(alHead(r), alTail(alTail(node))))
+		}
+	}
+}
+
+// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+// after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 // parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 func xaRefLamFix(node any, rtab any, tnames any, tps any) any {
 	if alTruthy(xaRefLamFormP(node)) {
@@ -3030,6 +3141,8 @@ func xaRefLamFix(node any, rtab any, tnames any, tps any) any {
 		hn := xaRefLow(alHead(node))
 		if alTruthy(xaStrIn(hn, "let", "let*", "par-let")) {
 			return xaRefRwLetForm(node, hn, rtab, tnames, tps)
+		} else if alTruthy(xaStrIn(hn, "if-some", "when-some")) {
+			return xaRefRwSomeForm(node, hn, rtab, tnames, tps)
 		} else if alTruthy(xaStrIn(hn, "bind", "mv-let")) {
 			return xaRefRwBindForm(node, hn, rtab, tnames, tps)
 		} else {
@@ -3420,7 +3533,7 @@ func xaRefHasUpperP(s any, i any, n any) any {
 }
 
 // Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 func xaRefLamHeadKind(c any) any {
 	if ((c == nil) || (!symbolp(c))) {
 		return 0
@@ -3432,6 +3545,8 @@ func xaRefLamHeadKind(c any) any {
 		return 3
 	} else if (alEq(c, alSym("bind")) || alEq(c, alSym("mv-let"))) {
 		return 4
+	} else if (alEq(c, alSym("if-some")) || alEq(c, alSym("when-some"))) {
+		return 5
 	} else {
 		s := alStr(c)
 		n := alLen(s)
@@ -3445,6 +3560,8 @@ func xaRefLamHeadKind(c any) any {
 				return 3
 			} else if alTruthy(xaStrIn(hs, "bind", "mv-let")) {
 				return 4
+			} else if alTruthy(xaStrIn(hs, "if-some", "when-some")) {
+				return 5
 			} else {
 				return 0
 			}
@@ -3522,6 +3639,18 @@ func xaRefNodeRefinedP(x any, hk any) any {
 			pairp(alTail(alTail(x))),
 			func() any {
 				return alAnd(pairp(alTail(alTail(alTail(x)))), func() any { return xaRefBindersRefinedP(nth(1, x)) })
+			},
+		)
+	} else if (hk == 5) {
+		return alAnd(
+			pairp(alTail(alTail(x))),
+			func() any {
+				return alAnd(
+					pairp(nth(1, x)),
+					func() any {
+						return alAnd(pairp(alHead(nth(1, x))), func() any { return xaRefBndsRefinedP(nth(1, x)) })
+					},
+				)
 			},
 		)
 	} else {

@@ -4784,6 +4784,21 @@ inline std::string al_string_downcase(std::string s) {
           dyn
         );
       } else {
+        const auto dst = xa_gtyp_deref(st, al_head(dyn));
+        [[maybe_unused]] const auto _sa = [&]() -> AlVal {
+          if (al_truthy(al_at_c<10>(state)) && al_is_null(dst) && al_is_null(xa_gtyp_ea_p(declt))) {
+            throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": bind variable ", al_cat(nm, al_cat(" expected ", al_cat(xa_gtyp_fmt_eval(declt, al_head(dyn), nullptr), ", got any"))))))));
+          } else {
+            return true;
+          }
+        }();
+        [[maybe_unused]] const auto _pe = xa_gtyp_strict_pid_chk_erasure(
+          al_cat("bind ", nm),
+          al_list(st),
+          al_list(declt),
+          state,
+          dyn
+        );
         [[maybe_unused]] const auto _bc = xa_gtrec_chk_binder_cast(st, declt, al_head(dyn), "bind binder");
         [[maybe_unused]] const auto _nt = xa_nt_gchk_refined(st, declt, state, dyn);
         const auto ur = xa_gtyp_unify_one(st, declt, dyn);
@@ -4818,7 +4833,8 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 /// any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-/// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+/// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+/// `--strict-types`, no typed binder accepts an `any` producer.
 [[nodiscard]] AlVal xa_gtyp_bind_mvlet_any(auto vars, auto prod, auto env, auto state, auto dyn) {
   if (al_is_null(vars)) {
     return al_cons(env, dyn);
@@ -4833,7 +4849,9 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _rc = al_if(al_equal(prod, "__err__"), [&]() { return true; }, [&]() { return xa_gtrec_chk_binder_cast(nullptr, declt, al_head(dyn), "bind binder"); });
       [[maybe_unused]] const auto _nt = al_if(al_equal(prod, "__err__"), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(nullptr, declt, state, dyn); });
       [[maybe_unused]] const auto _c = [&]() -> AlVal {
-        if ((!(al_equal(prod, "__err__"))) && al_truthy(xa_gtyp_eff_cast_bad_p(declt, al_head(dyn)))) {
+        if ((!(al_equal(prod, "__err__"))) &&
+          (al_truthy(xa_gtyp_eff_cast_bad_p(declt, al_head(dyn))) ||
+            (al_truthy(al_at_c<10>(state)) && (!al_is_null(declt)) && al_is_null(xa_gtyp_ea_p(declt))))) {
           throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": bind/mv-let binder ", al_cat(nm, al_cat(" expected ", al_cat(xa_gtyp_fmt_eval(declt, al_head(dyn), nullptr), ", got any"))))))));
         } else {
           return true;
@@ -4844,7 +4862,19 @@ inline std::string al_string_downcase(std::string s) {
       return xa_gtyp_bind_mvlet_any(
         al_tail(vars),
         prod,
-        xa_gtyp_env_put(nm, nullptr, env),
+        xa_gtyp_env_put(
+          nm,
+          [&]() -> AlVal {
+            if (al_truthy(al_at_c<10>(state)) &&
+              al_is_null(prod) &&
+              al_is_null(xa_gtyp_curfn_untyped_p(state))) {
+              return "__unk__";
+            } else {
+              return nullptr;
+            }
+          }(),
+          env
+        ),
         state,
         dyn
       );

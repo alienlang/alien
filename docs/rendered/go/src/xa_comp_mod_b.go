@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 11 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 11 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1744,6 +1744,82 @@ func xaUmacFmrClr(rcls any, sc any, mode any, wk any) any {
 	}
 }
 
+// Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+// local
+func xaUmacFmrSbn(bs any, osc any, nsc any, racc any, nb any, rest any, isif any, lenx any, wk any) any {
+	if (bs == nil) {
+		return xaRevPrepend(
+			racc,
+			alCons([]any{2, nb, nil}, func() any { if (alTruthy(isif) && pairp(rest)) { return alCons([]any{0, alHead(rest), nsc}, xaUmacFmrXs(alTail(rest), osc, alCons([]any{2, lenx, nil}, wk))) }; return xaUmacFmrXs(rest, nsc, alCons([]any{2, lenx, nil}, wk)) }()),
+		)
+	} else {
+		b := alHead(bs)
+		if (pairp(b) && (xaUmacFwLen(b, 0) == 2)) {
+			return xaUmacFmrSbn(
+				alTail(bs),
+				osc,
+				xaUmacFwBindOne(alHead(b), nsc),
+				alCons([]any{2, 2, nil}, alCons([]any{0, nth(1, b), nsc}, alCons([]any{1, alHead(b)}, racc))),
+				alWrap((nb + 1)),
+				rest,
+				isif,
+				lenx,
+				wk,
+			)
+		} else {
+			return xaUmacFmrSbn(
+				alTail(bs),
+				osc,
+				xaUmacFwBindOne(b, nsc),
+				alCons([]any{1, b}, racc),
+				alWrap((nb + 1)),
+				rest,
+				isif,
+				lenx,
+				wk,
+			)
+		}
+	}
+}
+
+// Queue `if-some`/`when-some` onto the module-output resolution stack.
+// local
+func xaUmacFmrSome(x any, isif any, sc any, wk any) any {
+	lx := xaUmacFwLen(x, 0)
+	if ((lx < 3) || (pairp(nth(1, x)) == nil)) {
+		return alCons([]any{1, x}, wk)
+	} else {
+		sp := nth(1, x)
+		rest := alTail(alTail(x))
+		if (symbolp(alHead(sp)) && (xaUmacFwLen(sp, 0) == 2)) {
+			bsc := xaUmacFwBindOne(alHead(sp), sc)
+			return alCons([]any{1, alHead(x)}, alCons([]any{1, alHead(sp)}, alCons([]any{0, nth(1, sp), sc}, alCons([]any{2, 2, nil}, func() any { if (alTruthy(isif) && pairp(rest)) { return alCons([]any{0, alHead(rest), bsc}, xaUmacFmrXs(alTail(rest), sc, alCons([]any{2, lx, nil}, wk))) }; return xaUmacFmrXs(rest, bsc, alCons([]any{2, lx, nil}, wk)) }()))))
+		} else if (xaUmacFwLen(sp, 0) >= 0) {
+			return xaUmacFmrSbn(sp, sc, sc, []any{[]any{1, alHead(x)}}, 0, rest, isif, lx, wk)
+		} else {
+			return alCons([]any{1, x}, wk)
+		}
+	}
+}
+
+// Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+// local
+func xaUmacFmrIfm(x any, isif any, sc any, wk any) any {
+	lx := xaUmacFwLen(x, 0)
+	if (lx < 4) {
+		return alCons([]any{1, x}, wk)
+	} else {
+		pat := nth(1, x)
+		psc := xaUmacFwPatLex(nth(1, x), sc)
+		rest := alTail(alTail(alTail(x)))
+		if (psc == nil) {
+			return nil
+		} else {
+			return alCons([]any{1, alHead(x)}, alCons([]any{1, pat}, alCons([]any{0, nth(2, x), sc}, func() any { if (alTruthy(isif) && pairp(rest)) { return alCons([]any{0, alHead(rest), psc}, xaUmacFmrXs(alTail(rest), sc, alCons([]any{2, lx, nil}, wk))) }; return xaUmacFmrXs(rest, psc, alCons([]any{2, lx, nil}, wk)) }())))
+		}
+	}
+}
+
 // Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 // local
 func xaUmacFmrForm(x any, hn any, sc any, wk any) any {
@@ -1809,6 +1885,10 @@ func xaUmacFmrForm(x any, hn any, sc any, wk any) any {
 		} else {
 			return alCons([]any{1, x}, wk)
 		}
+	} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+		return xaUmacFmrSome(x, alEqual(hn, "if-some"), sc, wk)
+	} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+		return xaUmacFmrIfm(x, alEqual(hn, "if-match"), sc, wk)
 	} else if (alEqual(hn, "def") ||
 		alEqual(hn, "defun") ||
 		alEqual(hn, "def-") ||

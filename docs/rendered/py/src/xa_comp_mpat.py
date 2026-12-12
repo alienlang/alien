@@ -2224,7 +2224,7 @@ def xa_mpat_binding_form(hn, args, gid):
         else:
             return xa_mpat_if_some("if-some", head(args), nth(1, args), (nth(2, args) if al_equal(n, 3) else None), gid)
     elif al_equal(hn, "when-some"):
-        if (n < 1):
+        if (n < 2):
             raise RuntimeError("when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
         else:
             return xa_mpat_if_some("when-some", head(args), xa_mac_mk_progn(tail(args)), None, gid)
@@ -2242,7 +2242,7 @@ def xa_mpat_binding_form(hn, args, gid):
                 gid
             )
     else:
-        if (n < 2):
+        if (n < 3):
             raise RuntimeError("when-match: expected (when-match pattern expr body ...)")
         else:
             return cons(
