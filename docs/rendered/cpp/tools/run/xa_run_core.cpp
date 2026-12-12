@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 168 fns, 0 structs | 49 effectful]
+// [Alien pure view (cpp) | 174 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7, io=6
 
 #include <any>
@@ -2262,7 +2262,20 @@ template <typename A = AlVal>
   }
 }
 
-/// Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
+/// Return true when `p` is an absolute path without `/.`, `/..`, or `//` components (already canonical if symlink-free).
+// local
+[[nodiscard]] bool xar_abs_clean_p(std::string p) {
+  return (xar_abs_path_p(p) &&
+    (al_string_find(p, "//", int64_t{0}) < int64_t{0}) &&
+    (al_string_find(p, "/./", int64_t{0}) < int64_t{0}) &&
+    (al_string_find(p, "/../", int64_t{0}) < int64_t{0}) &&
+    (!((al_len(p) >= int64_t{2}) &&
+      al_equal(al_sub(p, al_fx_sub(al_len(p), int64_t{2}), al_len(p)), "/."))) &&
+    (!((al_len(p) >= int64_t{3}) &&
+      al_equal(al_sub(p, al_fx_sub(al_len(p), int64_t{3}), al_len(p)), "/.."))));
+}
+
+/// Return the first regular, executable path from a candidate list, skipping `xar-realpath` when already canonical under `self-dir`.
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xar_probe_exec(XarStrList paths, AlVal mnts) {
   if (al_list_empty(paths)) {
@@ -2270,11 +2283,15 @@ template <typename A = AlVal>
   } else {
     const auto p = al_head(paths);
     if ((!al_is_null(p)) && (al_len(p) > int64_t{0}) && xar_exec_ok_p(p, mnts)) {
-      const auto rp = xar_realpath(p);
-      if (!al_is_null(rp)) {
-        return rp;
-      } else {
+      if (xar_abs_clean_p(p) && al_truthy(xar_reg_stat_p(xar_try_lstat(p)))) {
         return p;
+      } else {
+        const auto rp = xar_realpath(p);
+        if (!al_is_null(rp)) {
+          return rp;
+        } else {
+          return p;
+        }
       }
     } else {
       return xar_probe_exec(al_tail(paths), mnts);
@@ -2771,11 +2788,14 @@ template <typename A = AlVal>
   }
 }
 
-/// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+/// Pre-validate a module search root once (control chars, symlink-free prefix, and directory check) for repeated DFS lookups.
+// local
 // effects: (!fs-ro !try)
-[[nodiscard]] XarTagResult xar_probe_one_mod_root(AlVal root, XarStrList segs) {
+[[nodiscard]] XarTagResult xar_prep_mod_root(AlVal root) {
   if (al_is_null(root) || (al_len(root) == int64_t{0})) {
     return XarTagResult{al_sym("missing"), nullptr};
+  } else if (xar_has_bad_ctrl_p(root)) {
+    return XarTagResult{al_sym("sec"), al_cat("Security error: invalid search root: ", root)};
   } else {
     const auto clean = xar_strip_trailing_slashes(root, al_len(root));
     const auto shit = xar_mod_path_symlink_hit(clean);
@@ -2786,49 +2806,80 @@ template <typename A = AlVal>
       if (!al_truthy(xar_dir_stat_p(st))) {
         return XarTagResult{al_sym("missing"), nullptr};
       } else {
-        return xar_probe_mod_segs_loop(clean, segs);
+        return XarTagResult{al_sym("ok"), clean};
       }
     }
   }
 }
 
+/// Probe a module under an already-validated search root descriptor without repeating ancestor lstat walks.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] XarTagResult xar_probe_prepped_root(XarTagResult prep, XarStrList segs) {
+  if (al_eq(al_head(prep), al_sym("ok"))) {
+    return xar_probe_mod_segs_loop(al_tail(prep), segs);
+  } else {
+    return prep;
+  }
+}
+
+/// Locate an imported module file using pre-validated entry-dir and lib-dir descriptors.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] XarTagResult xar_find_mod_file_prepped(std::string mod_name, XarTagResult entry_r, XarTagResult lib_r, std::string entry_dir, AlVal lib_dir) {
+  if (!xar_valid_mod_name_p(mod_name)) {
+    return XarTagResult{al_sym("err"), al_cat("Security error: invalid module name: ", mod_name)};
+  } else {
+    const auto segs = xar_split_mod_segs(mod_name);
+    const auto r1 = xar_probe_prepped_root(entry_r, segs);
+    if (al_eq(al_head(r1), al_sym("ok"))) {
+      return r1;
+    } else if (al_eq(al_head(r1), al_sym("sec"))) {
+      return XarTagResult{al_sym("err"), al_tail(r1)};
+    } else if (!al_is_null(lib_dir)) {
+      const auto r2 = xar_probe_prepped_root(lib_r, segs);
+      if (al_eq(al_head(r2), al_sym("ok"))) {
+        return r2;
+      } else if (al_eq(al_head(r2), al_sym("sec"))) {
+        return XarTagResult{al_sym("err"), al_tail(r2)};
+      } else {
+        return XarTagResult{al_sym("err"), al_cat("Module error: module '", mod_name, "' not found in ", entry_dir, " or ", lib_dir)};
+      }
+    } else {
+      return XarTagResult{al_sym("err"), al_cat("Module error: module '", mod_name, "' not found in ", entry_dir)};
+    }
+  }
+}
+
+/// Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+// effects: (!fs-ro !try)
+[[nodiscard]] XarTagResult xar_probe_one_mod_root(AlVal root, XarStrList segs) {
+  return xar_probe_prepped_root(xar_prep_mod_root(root), segs);
+}
+
 /// Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
 // effects: (!fs-ro !try)
 [[nodiscard]] XarTagResult xar_probe_mod_roots(std::string entry_dir, AlVal lib_dir, XarStrList segs) {
-  if (xar_has_bad_ctrl_p(entry_dir)) {
-    return XarTagResult{al_sym("sec"), al_cat("Security error: invalid search root: ", entry_dir)};
-  } else if ((!al_is_null(lib_dir)) && xar_has_bad_ctrl_p(lib_dir)) {
-    return XarTagResult{al_sym("sec"), al_cat("Security error: invalid search root: ", lib_dir)};
+  const auto r1 = xar_probe_one_mod_root(entry_dir, segs);
+  if (!(al_eq(al_head(r1), al_sym("missing")))) {
+    return r1;
+  } else if (!al_is_null(lib_dir)) {
+    return xar_probe_one_mod_root(lib_dir, segs);
   } else {
-    const auto r1 = xar_probe_one_mod_root(entry_dir, segs);
-    if (!(al_eq(al_head(r1), al_sym("missing")))) {
-      return r1;
-    } else if (!al_is_null(lib_dir)) {
-      return xar_probe_one_mod_root(lib_dir, segs);
-    } else {
-      return XarTagResult{al_sym("missing"), nullptr};
-    }
+    return XarTagResult{al_sym("missing"), nullptr};
   }
 }
 
 /// Locate an imported module file by probing the script's directory first and --lib-dir second.
 // effects: (!fs-ro !try)
 [[nodiscard]] XarTagResult xar_find_mod_file(std::string mod_name, std::string entry_dir, AlVal lib_dir) {
-  if (!xar_valid_mod_name_p(mod_name)) {
-    return XarTagResult{al_sym("err"), al_cat("Security error: invalid module name: ", mod_name)};
-  } else {
-    const auto segs = xar_split_mod_segs(mod_name);
-    const auto r = xar_probe_mod_roots(entry_dir, lib_dir, segs);
-    if (al_eq(al_head(r), al_sym("ok"))) {
-      return r;
-    } else if (al_eq(al_head(r), al_sym("sec"))) {
-      return XarTagResult{al_sym("err"), al_tail(r)};
-    } else if (!al_is_null(lib_dir)) {
-      return XarTagResult{al_sym("err"), al_cat("Module error: module '", mod_name, "' not found in ", entry_dir, " or ", lib_dir)};
-    } else {
-      return XarTagResult{al_sym("err"), al_cat("Module error: module '", mod_name, "' not found in ", entry_dir)};
-    }
-  }
+  return xar_find_mod_file_prepped(
+    mod_name,
+    xar_prep_mod_root(entry_dir),
+    xar_prep_mod_root(lib_dir),
+    entry_dir,
+    lib_dir
+  );
 }
 
 /// Format a non-symbol (import ...) argument for error diagnostics.
@@ -3453,9 +3504,10 @@ template <typename A = AlVal>
   }
 }
 
-/// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+/// Iteratively resolve transitive external (import ...) dependencies using pre-validated search roots.
+// local
 // effects: (!fs-ro !try)
-[[nodiscard]] XarResult xar_resolve_dfs_loop(std::vector<AlVal> stack, XarStrSet visiting, XarStrList active, XarStrSet visited, int64_t cnt, std::vector<XarVecRes> ordered_rev, std::string entry_dir, AlVal lib_dir) {
+[[nodiscard]] XarResult xar_resolve_dfs_prepped(std::vector<AlVal> stack, XarStrSet visiting, XarStrList active, XarStrSet visited, int64_t cnt, std::vector<XarVecRes> ordered_rev, std::string entry_dir, AlVal lib_dir, XarTagResult entry_r, XarTagResult lib_r) {
   if (al_list_empty(stack)) {
     return XarResult{true, al_reverse(ordered_rev)};
   } else {
@@ -3466,7 +3518,7 @@ template <typename A = AlVal>
     if (al_eq(tag, al_sym("finish"))) {
       const auto mpath = al_nth(int64_t{2}, fr);
       const auto mtxt = al_nth(int64_t{3}, fr);
-      return xar_resolve_dfs_loop(
+      return xar_resolve_dfs_prepped(
         rem,
         al_del(visiting, mname),
         al_tail(active),
@@ -3474,12 +3526,14 @@ template <typename A = AlVal>
         cnt,
         al_cons(std::vector<AlVal>{mname, mpath, mtxt}, ordered_rev),
         entry_dir,
-        lib_dir
+        lib_dir,
+        entry_r,
+        lib_r
       );
     } else {
       const auto depth = al_nth(int64_t{2}, fr);
       if (al_has(visited, mname)) {
-        return xar_resolve_dfs_loop(
+        return xar_resolve_dfs_prepped(
           rem,
           visiting,
           active,
@@ -3487,7 +3541,9 @@ template <typename A = AlVal>
           cnt,
           ordered_rev,
           entry_dir,
-          lib_dir
+          lib_dir,
+          entry_r,
+          lib_r
         );
       } else if (al_has(visiting, mname)) {
         return XarResult{nullptr, al_cat("Module error: circular import detected: ", xar_format_cycle_loop(active, mname, XarStrList{mname}))};
@@ -3498,7 +3554,7 @@ template <typename A = AlVal>
       } else {
         return xar_let_err_with(
           e(al_cons(nullptr, e)),
-          (mpath(xar_find_mod_file(mname, entry_dir, lib_dir)))(),
+          (mpath(xar_find_mod_file_prepped(mname, entry_r, lib_r, entry_dir, lib_dir)))(),
           xar_let_ok(
             mtxt(xar_try_read_file(mpath))(info(xar_scan_file_imports(mpath, mtxt))),
             [&]() -> AlVal {
@@ -3512,7 +3568,7 @@ template <typename A = AlVal>
                 const auto ext_imps = xar_filter_ext_imports_loop(imps, inlines, {});
                 const auto st1 = al_cons(al_list(al_sym("finish"), mname, mpath, mtxt), rem);
                 const auto st2 = xar_push_visit_frames(al_reverse(ext_imps), al_fx_add(depth, int64_t{1}), st1);
-                return xar_resolve_dfs_loop(
+                return xar_resolve_dfs_prepped(
                   st2,
                   al_put(visiting, mname, true),
                   al_cons(mname, active),
@@ -3520,7 +3576,9 @@ template <typename A = AlVal>
                   al_fx_add(cnt, int64_t{1}),
                   ordered_rev,
                   entry_dir,
-                  lib_dir
+                  lib_dir,
+                  entry_r,
+                  lib_r
                 );
               }
             }()
@@ -3529,6 +3587,23 @@ template <typename A = AlVal>
       }
     }
   }
+}
+
+/// Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+// effects: (!fs-ro !try)
+[[nodiscard]] XarResult xar_resolve_dfs_loop(std::vector<AlVal> stack, XarStrSet visiting, XarStrList active, XarStrSet visited, int64_t cnt, std::vector<XarVecRes> ordered_rev, std::string entry_dir, AlVal lib_dir) {
+  return xar_resolve_dfs_prepped(
+    stack,
+    visiting,
+    active,
+    visited,
+    cnt,
+    ordered_rev,
+    entry_dir,
+    lib_dir,
+    xar_prep_mod_root(entry_dir),
+    xar_prep_mod_root(lib_dir)
+  );
 }
 
 /// Read the script source and resolve all transitive imported modules into (t . #(src mods)).
@@ -3826,9 +3901,15 @@ template <typename A = AlVal>
   return al_bytes_concat(al_reverse(xar_key_push_mods_rev(mods, acc0)));
 }
 
-/// Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+/// Pre-hash the shared `"script:<len>:<src>\n" + mods` payload once into a 64-hex SHA-256 digest so hint and real keys never hash sources twice.
 // local
-[[nodiscard]] std::string xar_compute_hint_key_blob(XarOpts opts, std::string rp1, AlVal st1, std::string rp2, AlVal st2, std::string body_blob) {
+[[nodiscard]] std::string xar_build_key_body_sha(std::string src, std::vector<XarVecRes> mods) {
+  return xar_sha256_hex(xar_build_key_body_blob(src, mods));
+}
+
+/// Compute an untrusted zero-fork speculative hint key reusing a precomputed 64-hex `body-sha`.
+// local
+[[nodiscard]] std::string xar_compute_hint_key_sha(XarOpts opts, std::string rp1, AlVal st1, std::string rp2, AlVal st2, std::string body_sha) {
   const auto fast_fp = al_cat(rp1, ":", al_str(al_nth(int64_t{0}, st1)), ":", al_str(al_nth(int64_t{1}, st1)), ":", al_str(al_nth(int64_t{2}, st1)), "\n", rp2, ":", al_str(al_nth(int64_t{0}, st2)), ":", al_str(al_nth(int64_t{1}, st2)), ":", al_str(al_nth(int64_t{2}, st2)));
   const auto tier = (al_truthy(al_map_get_or(opts, "o2", nullptr)) ? "O2" : "O1");
   const auto tc = [&]() -> AlVal {
@@ -3846,7 +3927,7 @@ template <typename A = AlVal>
   const auto fast_k = (al_truthy(al_map_get_or(opts, "fast", nullptr)) ? "1" : "0");
   const auto shake_k = (al_truthy(al_map_get_or(opts, "shake", nullptr)) ? "1" : "0");
   const auto parts = al_list(
-    "alien-run-hint-v1\n",
+    "alien-run-hint-v2\n",
     "tier:",
     al_str(al_len(tier)),
     ":",
@@ -3882,20 +3963,21 @@ template <typename A = AlVal>
     ":",
     fast_fp,
     "\n",
-    body_blob
+    "body:",
+    body_sha,
+    "\n"
   );
   return xar_sha256_hex(al_bytes_concat(parts));
 }
 
 /// Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
 [[nodiscard]] std::string xar_compute_hint_key(XarOpts opts, std::string rp1, AlVal st1, std::string rp2, AlVal st2, std::string src, std::vector<XarVecRes> mods) {
-  return xar_compute_hint_key_blob(opts, rp1, st1, rp2, st2, xar_build_key_body_blob(src, mods));
+  return xar_compute_hint_key_sha(opts, rp1, st1, rp2, st2, xar_build_key_body_sha(src, mods));
 }
 
-/// Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
-/// entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
+/// Compute the alien-run-v4 SHA-256 hex cache key reusing a precomputed 64-hex `body-sha` (eliminating duplicate source hashing on warm hits).
 // local
-[[nodiscard]] std::string xar_compute_cache_key_blob(XarOpts opts, std::string tool_fp, std::string body_blob) {
+[[nodiscard]] std::string xar_compute_cache_key_sha(XarOpts opts, std::string tool_fp, std::string body_sha) {
   const auto tier = (al_truthy(al_map_get_or(opts, "o2", nullptr)) ? "O2" : "O1");
   const auto tc = [&]() -> AlVal {
     if (al_truthy(al_map_get_or(opts, "no-typecheck", nullptr))) {
@@ -3912,7 +3994,7 @@ template <typename A = AlVal>
   const auto fast_k = (al_truthy(al_map_get_or(opts, "fast", nullptr)) ? "1" : "0");
   const auto shake_k = (al_truthy(al_map_get_or(opts, "shake", nullptr)) ? "1" : "0");
   const auto parts = al_list(
-    "alien-run-v3\n",
+    "alien-run-v4\n",
     "tier:",
     al_str(al_len(tier)),
     ":",
@@ -3948,13 +4030,15 @@ template <typename A = AlVal>
     ":",
     tool_fp,
     "\n",
-    body_blob
+    "body:",
+    body_sha,
+    "\n"
   );
   return xar_sha256_hex(al_bytes_concat(parts));
 }
 
-/// Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+/// Compute the alien-run-v4 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 [[nodiscard]] std::string xar_compute_cache_key(XarOpts opts, std::string tool_fp, std::string src, std::vector<XarVecRes> mods) {
-  return xar_compute_cache_key_blob(opts, tool_fp, xar_build_key_body_blob(src, mods));
+  return xar_compute_cache_key_sha(opts, tool_fp, xar_build_key_body_sha(src, mods));
 }
 

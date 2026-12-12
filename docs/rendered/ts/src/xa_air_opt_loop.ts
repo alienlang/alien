@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 256 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 257 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2221,7 +2221,7 @@ function xaAirOptLoopLowMtP(cks: unknown, wf: unknown, lp: unknown, iv: unknown,
 /**
  * BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
  * `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
- * constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `div-ok`),
+ * constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `trap-ok`),
  * else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
  * guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
  * Returns nil when a term cannot be materialized.
@@ -2230,7 +2230,7 @@ export function xaAirOptLoopBceCond(cks: unknown, fcks: unknown, wf: unknown, lp
   return xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, null);
 }
 
-export function xaAirOptLoopBceCondEx(cks: unknown, fcks: unknown, wf: unknown, lp: unknown, iv: unknown, fx: unknown, dk: unknown, divOk: unknown): unknown {
+export function xaAirOptLoopBceCondEx(cks: unknown, fcks: unknown, wf: unknown, lp: unknown, iv: unknown, fx: unknown, dk: unknown, trapOk: unknown): unknown {
   const am = al_vec_ref(dk, 2n);
   const pval = al_vec_ref(iv, 2n);
   const c = al_vec_ref(iv, 5n);
@@ -2277,7 +2277,7 @@ export function xaAirOptLoopBceCondEx(cks: unknown, fcks: unknown, wf: unknown, 
     const np2 = (
       (!al_truthy(t0S8))
         ? (
-          al_truthy(divOk)
+          al_truthy(trapOk)
             ? (al_bool((!al_truthy(p2))) && al_bool((c > (al_truthy(pval) ? 8n : 1n))))
             : null
         )
@@ -2753,8 +2753,8 @@ export function xaAirOptLoopBceN(fn: unknown, fx: unknown, lp: unknown, iv: unkn
       const wf = xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks);
       const dk = xaAirOptLoopDisp(lp, fx, tail(lc));
       const eff = xaAirFnEffects(fn);
-      const divOk = (numberp(eff) && al_bool((!((eff & 64n) === 0n))));
-      const cr = xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, divOk);
+      const trapOk = (numberp(eff) && al_bool((!((eff & 32n) === 0n))));
+      const cr = xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, trapOk);
       if ((cr === null)) {
         return null;
       } else {
@@ -2958,16 +2958,20 @@ function xaAirOptLoopIvSarRwInsts(insts: readonly unknown[], i: bigint, n: bigin
   }
 }
 
+/**
+ * Rewrite `(l.sar ... 3)` only in cloned blocks strictly dominated by the loop guard's continuing arm (`ok-blks`),
+ * never in `fh`, pre-guard spine blocks, or loop-termination exit blocks where `iv >= lim` can wrap `iv + 8*K`.
+ */
 // local
-function xaAirOptLoopIvSarRwBlks(blks: unknown, fh: unknown, ivx: unknown, sar0: unknown, bitsM: unknown, addM: unknown, acc: unknown, chg: unknown): unknown {
+function xaAirOptLoopIvSarRwBlks(blks: unknown, fh: unknown, okBlks: unknown, ivx: unknown, sar0: unknown, bitsM: unknown, addM: unknown, acc: unknown, chg: unknown): unknown {
   if ((blks === null)) {
     return cons(reverse(acc), chg);
   } else {
     const blk = head(blks);
     const bn = xaAirBlkName(blk);
     const insts = xaAirBlkInsts(blk);
-    if (al_equal(bn, fh)) {
-      return xaAirOptLoopIvSarRwBlks(tail(blks), fh, ivx, sar0, bitsM, addM, cons(blk, acc), chg);
+    if ((al_equal(bn, fh) || (!okBlks.has(bn)))) {
+      return xaAirOptLoopIvSarRwBlks(tail(blks), fh, okBlks, ivx, sar0, bitsM, addM, cons(blk, acc), chg);
     } else {
       const r = xaAirOptLoopIvSarRwInsts(insts, 0n, al_len(insts), ivx, sar0, bitsM, addM, null, null);
       const nblk = (
@@ -2975,8 +2979,24 @@ function xaAirOptLoopIvSarRwBlks(blks: unknown, fh: unknown, ivx: unknown, sar0:
           ? xaAirMkBlk(xaAirBlkId(blk), bn, xaAirBlkParams(blk), head(r), xaAirBlkTerm(blk), xaAirBlkAttrs(blk))
           : blk
       );
-      return xaAirOptLoopIvSarRwBlks(tail(blks), fh, ivx, sar0, bitsM, addM, cons(nblk, acc), (al_truthy(chg) ? chg : tail(r)));
+      return xaAirOptLoopIvSarRwBlks(tail(blks), fh, okBlks, ivx, sar0, bitsM, addM, cons(nblk, acc), (al_truthy(chg) ? chg : tail(r)));
     }
+  }
+}
+
+/** Cloned block names whose original block in `rids` is dominated by the loop guard's continuing arm `ti`. */
+// local
+function xaAirOptLoopIvSarOkBlks(rids: unknown, ti: unknown, blocks: unknown, idom: unknown, bmap: unknown, acc: unknown): unknown {
+  if ((rids === null)) {
+    return acc;
+  } else {
+    const b = head(rids);
+    const cn = (
+      al_truthy(xaAirVDomP(ti, b, idom))
+        ? (bmap.get(xaAirBlkName(al_vec_ref(blocks, b))) ?? null)
+        : null
+    );
+    return xaAirOptLoopIvSarOkBlks(tail(rids), ti, blocks, idom, bmap, ((cn === null) ? acc : mapPut(acc, cn, true)));
   }
 }
 
@@ -3034,11 +3054,12 @@ function xaAirOptLoopFindIvx(insts: readonly unknown[], i: bigint, n: bigint, iv
 }
 
 // local
-function xaAirOptLoopFoldIvSar(cblks: unknown, fh: unknown, iv: unknown, fn: unknown, fx: unknown, taken: unknown): unknown {
+function xaAirOptLoopFoldIvSar(cblks: unknown, fh: unknown, iv: unknown, fn: unknown, fx: unknown, rids: unknown, bmap: unknown, taken: unknown): unknown {
   const pval = al_vec_ref(iv, 2n);
   const c = al_vec_ref(iv, 5n);
   const pidx = al_vec_ref(iv, 0n);
-  const fblk = ((al_truthy(pval) && (c > 8n)) ? xaAirOptLoopFindBlk(cblks, fh) : null);
+  const ti = ((al_vec_ref(fx, 1n)).get(nth(1n, al_vec_ref(iv, 6n))) ?? null);
+  const fblk = ((al_truthy(pval) && (c > 8n) && numberp(ti)) ? xaAirOptLoopFindBlk(cblks, fh) : null);
   const fps = ((fblk === null) ? null : xaAirBlkParams(fblk));
   const ivp = ((pairp(fps) && (pidx >= 0n) && (pidx < xaListLen(fps))) ? xaAirVDstName(nth(pidx, fps)) : null);
   const ivx = (
@@ -3052,14 +3073,19 @@ function xaAirOptLoopFoldIvSar(cblks: unknown, fh: unknown, iv: unknown, fn: unk
   if (((ivp === null) || (ivx === null))) {
     return cblks;
   } else {
-    const col = xaAirOptLoopIvSarCollect(cblks, ivp, ivx, c, mapPut(new Map(), ivx, true), new Map());
-    const bitsM = head(col);
-    const addM = tail(col);
-    if ((al_len(addM) === 0n)) {
+    const okBlks = xaAirOptLoopIvSarOkBlks(rids, ti, al_vec_ref(fx, 0n), al_vec_ref(fx, 5n), bmap, new Map());
+    const col = (
+      (al_len(okBlks) === 0n)
+        ? null
+        : xaAirOptLoopIvSarCollect(cblks, ivp, ivx, c, mapPut(new Map(), ivx, true), new Map())
+    );
+    const bitsM = ((col === null) ? null : head(col));
+    const addM = ((col === null) ? null : tail(col));
+    if (((addM === null) || (al_len(addM) === 0n))) {
       return cblks;
     } else {
       const sar0 = xaAirOptLoopFreshBlk("lv_s", "", 0n, xaAirFnValtbl(fn), taken);
-      const rw = xaAirOptLoopIvSarRwBlks(cblks, fh, ivx, sar0, bitsM, addM, null, null);
+      const rw = xaAirOptLoopIvSarRwBlks(cblks, fh, okBlks, ivx, sar0, bitsM, addM, null, null);
       if (al_truthy(tail(rw))) {
         return xaAirOptLoopIvSarInsHdr(head(rw), fh, ivx, sar0, null);
       } else {
@@ -3089,7 +3115,7 @@ export function xaAirOptLoopBceApply(fn: unknown, fx: unknown, lp: unknown, iv: 
       ? cb2
       : xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0n, wf), cb2, blocks, bmap, nth(3n, wf)), fh)
   );
-  const cb3 = xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, al_vec_ref(cl, 3n));
+  const cb3 = xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, rids, bmap, al_vec_ref(cl, 3n));
   const dps = xaAirOptLoopParamVars(al_vec_ref(dk, 1n), null);
   const sp = xaAirOptLoopSplit(reverse(al_vec_ref(ms, 0n)), al_vec_ref(cr, 2n), null);
   const tn = xaAirOptLoopFreshBlk(al_vec_ref(dk, 0n), "_t", 0n, al_vec_ref(fx, 1n), al_vec_ref(cl, 3n));

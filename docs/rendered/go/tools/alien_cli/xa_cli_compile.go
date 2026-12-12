@@ -997,17 +997,23 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 					return xacErrOpts(opts, "compile", "output aliases the XAO linker", 1, t0)
 				} else {
 					manOpt := alGet(opts, "manifest")
+					mtxt := func() any {
+						if (manOpt == nil) {
+							xfiles := alGet(opts, "xao-files")
+							if (xfiles == nil) {
+								return alCat(alGet(opts, "file"), "\n")
+							} else {
+								return alCat(stringJoin(xfiles, "\n"), "\n")
+							}
+						} else {
+							return nil
+						}
+					}()
 					return xacLetOkWith(
 						e(xacErrOpts(opts, "compile", e, 1, t0)),
-						(tmpDir(func() any { if (manOpt == nil) { return xacMktempDir("xa_cli_man") }; return alCons(true, nil) }()))(),
+						(manStage(func() any { if (manOpt == nil) { return xacStageSource(mtxt) }; return alCons(true, nil) }()))(),
 						func() any {
-							tmpMan := func() any { if (manOpt == nil) { return xacPathJoin(tmpDir, "tmp.manifest") }; return nil }()
-							manPath := func() any { if (manOpt == nil) { return tmpMan }; return manOpt }()
-							if (!(tmpMan == nil)) {
-								xfiles := alGet(opts, "xao-files")
-								mtxt := func() any { if (xfiles == nil) { return alCat(alGet(opts, "file"), "\n") }; return alCat(stringJoin(xfiles, "\n"), "\n") }()
-								writeFile(tmpMan, mtxt)
-							}
+							manPath := func() any { if (manOpt == nil) { return alTail(manStage) }; return manOpt }()
 							workersS := alGet(opts, "workers")
 							r0 := reverse(
 								[]any{
@@ -1051,7 +1057,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							rc := nth(0, ex)
 							out := nth(1, ex)
 							err := nth(2, ex)
-							xacRmTempDir(tmpDir)
+							xacCleanupSourceStage(manStage)
 							if ((!(rc == 0)) &&
 								alTruthy(xacElfExeTargetP(opts)) &&
 								alTruthy(alGet(opts, "xao-nan-fallback")) &&

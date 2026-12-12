@@ -3225,7 +3225,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             )
           ),
           int64_t{15},
-          int64_t{63}
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(
+                al_sym("=="),
+                sexp(
+                  al_sym("load-acq"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("w")),
+                  int64_t{80}
+                ),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("=="),
+                sexp(
+                  al_sym("load-acq"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
+                  int64_t{0}
+                ),
+                int64_t{0}
+              )
+            ),
+            int64_t{127},
+            int64_t{63}
+          )
         )
       )
     ),
@@ -3278,6 +3305,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                     al_sym("i64"),
                     sexp(al_sym("i64->ptr"), al_sym("w")),
                     int64_t{80}
+                  ),
+                  int64_t{0}
+                ),
+                sexp(
+                  al_sym("=="),
+                  sexp(
+                    al_sym("load-acq"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{130304})),
+                    int64_t{0}
                   ),
                   int64_t{0}
                 ),
@@ -7725,14 +7762,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // local
 [[nodiscard]] AlVal xa_acr_c_check_dekker_peer_wake() {
   const auto rforms = xa_acr_man_rt_forms(xa_acr_rt_manifest());
-  const auto sp = xa_acr_c_find_routine(rforms, "rt_acr_spawn");
+  const auto sp = xa_acr_c_find_routine(rforms, "rt_acr_spawn_enqueue");
   const auto dl = xa_acr_c_find_routine(rforms, "rt_acr_deliver_msg");
   const auto ql_pat = sexp(al_sym("<="), al_sym("ql"), int64_t{2});
   if (!((!al_is_null(sp)) &&
     (!al_is_null(dl)) &&
     al_truthy(xa_acr_c_form_has_sub_p(al_list(sp), ql_pat)) &&
     al_truthy(xa_acr_c_form_has_sub_p(al_list(dl), ql_pat)))) {
-    throw std::runtime_error(al_str("acr-selftest: rt_acr_spawn or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate"));
+    throw std::runtime_error(al_str("acr-selftest: rt_acr_spawn_enqueue or rt_acr_deliver_msg missing (<= ql 2) Dekker/napping-peer wake gate"));
   } else {
     return true;
   }

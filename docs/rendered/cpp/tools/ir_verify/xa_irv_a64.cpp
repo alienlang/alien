@@ -527,6 +527,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] std::string xav_a64_chk_inst_g2(std::vector<AlVal> ins, std::string fn_name, int64_t idx, auto op, int64_t n);
 [[nodiscard]] bool xav_a64_local_lbl_p(auto lbl);
 [[nodiscard]] int64_t xav_a64_skip_lbl_idx(std::vector<AlVal> imap, int64_t i, int64_t n);
+[[nodiscard]] bool xav_a64_clo_lbl_p(auto lbl);
 [[nodiscard]] int64_t xav_a64_env_entry_mark();
 [[nodiscard]] int64_t xav_a64_code_addr_mark(auto lbl, XaiStrSet fn_entries, bool strict_p);
 [[nodiscard]] bool xav_a64_fp_to_gpr_op_p(auto op);
@@ -1306,8 +1307,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else if (al_truthy(xav_amir_rt_reserved_lbl_p(lbl)) || al_truthy(xav_amir_rt_tramp_code_lbl_p(lbl))) {
     return al_cat(fn_name, "@", al_str(idx), ": forbidden adr-lbl of runtime or trampoline label: ", lbl);
   } else if (al_truthy(xav_str_starts_with_p(lbl, "rt_")) &&
-    (!(al_truthy(xav_str_starts_with_p(lbl, "rt_clo_")))) &&
-    (!(al_truthy(xav_str_starts_with_p(lbl, "rt_acr_clo_")))) &&
+    (!xav_a64_clo_lbl_p(lbl)) &&
     ((!al_truthy(xav_amir_rt_callable_p(lbl))) || (xav_amir_vec_scratch_size(lbl) > int64_t{0}))) {
     return al_cat(fn_name, "@", al_str(idx), ": forbidden adr-lbl of runtime data or internal label: ", lbl);
   } else if (strict_p && (!al_truthy(xav_amir_clo_strict_unpriv_p(lbl)))) {
@@ -3116,12 +3116,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
-/// object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
+/// True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
+/// `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
+/// whose tagged address `+ 4` is a real closure value.
 // local
 [[nodiscard]] bool xav_a64_clo_lbl_p(auto lbl) {
   return (al_is_str(lbl) &&
-    (al_truthy(xav_str_starts_with_p(lbl, "rt_clo_")) ||
+    ((al_truthy(xav_str_starts_with_p(lbl, "rt_clo_")) &&
+        (!(al_equal(lbl, "rt_clo_name"))) &&
+        (!(al_equal(lbl, "rt_clo_name_in_table")))) ||
       al_truthy(xav_str_starts_with_p(lbl, "rt_acr_clo_")) ||
       al_truthy(xav_sclo_lbl_p(lbl))));
 }

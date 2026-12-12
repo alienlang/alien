@@ -94,9 +94,15 @@
                           (call "rt_acr_reactor_default_shard" fd)
                           (+ base (shl (- want 1) 7)))))
           ;; A new multishot on the destination samples readiness again. Preserve the
-          ;; two-wait hysteresis used by epoll, except for native main leaving a sole worker.
-          (if (and (!= wt 0) (!= want 0) (== (and cell 16711680) 0))
-            (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0)))
+          ;; two-wait hysteresis used by epoll, except for native main leaving a sole worker,
+          ;; and never pull a worker-homed io_uring fd onto a busier shard.
+          (if (and (!= wt 0) (!= want 0))
+            (progn
+              (if (== (and cell 16711680) 0)
+                (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0)))
+              (if (and (!= (load i64 (i64->ptr sp) 64) 0)
+                       (> (load-acq i64 (i64->ptr nsb) 32) (+ (load i64 (i64->ptr sp) 32) 1)))
+                (ret 0))))
           (if (and (!= wt 0) (!= (call "rt_acr_uring_forget_locked" sp fd) 0)) (ret 3))
           ;; Sticky bit 5 makes the final close drain every ring while this one may still pin the file, also once a
           ;; kill or a terminal CQE forgot the watch. Change the epoch: a drain token must not skip sampling readiness.
@@ -110,6 +116,7 @@
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
               (if (or (== want 0) (<= nws 1) (!= local_p 0))
                 (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want)) (ret 1)))
+              (if (!= (load i64 (i64->ptr sp) 64) 0) (ret 0))
               (store-rel i64 (i64->ptr hp) 0
                 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
               (ret 2)))
@@ -510,6 +517,7 @@
           (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
         (portable
           (if (<= ns 0) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 ns 0 8))
+          (if (>= ns 10000000) (tailcall "rt_acr_sys_epoll_pwait" epfd buf 64 (sdiv (+ ns 999999) 1000000) 0 8))
           (let ((disabled i64 (sym-addr "acr_reactor_no_pwait2")))
             (if (== (load-acq i64 (i64->ptr disabled) 0) 0)
               (let ((sec i64 (if (>= ns 1000000000) 1 0)))
@@ -607,18 +615,26 @@
                    ;; arms them within <= 12 ms of the first deferred park (owner sched TC +127512), on a blocking
                    ;; idle timeout, or with any heap expiry; a steal-poller of a stalled owner arms them at once.
                    (def_rel i64 (if (!= (and (load-acq i64 (i64->ptr sh) 80) 2) 0) 1 0))
-                   (now i64 (if (or (!= ndl 0) (!= def_rel 0) (and (!= blocking 0) (> timer_dl 0)))
-                              (call "rt_acr_now_ns") 0))
+                   (need_clk i64 (if (or (!= ndl 0)
+                                         (and (!= blocking 0) (or (> timer_dl 0) (!= def_rel 0)))
+                                         (and (!= def_rel 0) (== is_own 0))) 1 0))
+                   (now i64 0)
                    (arm_now i64 0)
                    (ns i64 0)
                    (do_wait i64 1))
+              (if (and (== need_clk 0) (!= def_rel 0) (!= is_own 0))
+                (let ((pc_d i64 (+ (load i64 (i64->ptr (+ stc 128104)) 0) 1)))
+                  (store i64 (i64->ptr (+ stc 128104)) 0 pc_d)
+                  (if (or (== (and pc_d 3) 0) (<= (load i64 (i64->ptr (+ stc 127512)) 0) 1))
+                    (set! need_clk 1))))
+              (if (!= need_clk 0) (set! now (call "rt_acr_now_ns")))
               (if (!= is_own 0)
                 (progn
                   (if (and (> now 0) (> now (load i64 (i64->ptr (+ stc 126464)) 0)))
                     (store i64 (i64->ptr (+ stc 126464)) 0 now))
                   (if (== def_rel 0)
                     (store i64 (i64->ptr (+ stc 127512)) 0 0)
-                    (if (== blocking 0)
+                    (if (!= need_clk 0)
                       (let ((t0 i64 (load i64 (i64->ptr (+ stc 127512)) 0)))
                         (if (<= t0 1)
                           (if (> now 0) (store i64 (i64->ptr (+ stc 127512)) 0 now))
@@ -1807,7 +1823,7 @@
 
 ;; Return the dedicated worker-local ET deferred EPOLLIN fast path for rt_acr_tcp_read_pinned.
 (def- xa-acr-reactor-wait-park-fast-routines ()
-  '(
+  `(
     ;; Single-call local worker ET deferred EPOLLIN wait path (tmo_ms >= 50, fd < 1048576, caller holds pins[wid] = th).
     ;; Eliminates lock_route, tcp_fd_live_p, epoll_link_locked, and publish_wait call overhead when fd is already
     ;; ET-registered on cw's own epoll shard; falls back via tailcall to rt_acr_reactor_wait_park otherwise.
@@ -1898,7 +1914,7 @@
                     (store-rel i64 (i64->ptr sb) 80 (or sbf 2)))))
               (store-rel i64 (i64->ptr sb) 0 0)
               (if (!= ps_u 0) (store-rel i64 (i64->ptr ps_u) 0 0))
-              (call-void "rt_acr_park_wait_io" act)
+              ,(xa-acr-links-io-fast-handoff-form 127)
               (while (== (load-acq i64 (i64->ptr w) 56) 0)
                 (call-void "rt_acr_park_wait_io" act))
               (store i64 (i64->ptr relp) 0 (if (== (load i64 (i64->ptr w) 144) 0) (load i64 (i64->ptr w) 32) 0))

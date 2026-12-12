@@ -823,8 +823,7 @@ def xav_a64_adr_policy_err(lbl, fn_entries: XaiStrSet, local_lbls: XaiStrSet, st
     elif (al_truthy(xav_amir_rt_reserved_lbl_p(lbl)) or al_truthy(xav_amir_rt_tramp_code_lbl_p(lbl))):
         return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of runtime or trampoline label: " + lbl)
     elif (al_truthy(xav_str_starts_with_p(lbl, "rt_")) and
-        (not al_truthy(xav_str_starts_with_p(lbl, "rt_clo_"))) and
-        (not al_truthy(xav_str_starts_with_p(lbl, "rt_acr_clo_"))) and
+        (not al_truthy(xav_a64_clo_lbl_p(lbl))) and
         ((not al_truthy(xav_amir_rt_callable_p(lbl))) or (xav_amir_vec_scratch_size(lbl) > 0))):
         return (fn_name + "@" + str(idx) + ": forbidden adr-lbl of runtime data or internal label: " + lbl)
     elif (al_truthy(strict_p) and (not al_truthy(xav_amir_clo_strict_unpriv_p(lbl)))):
@@ -2455,13 +2454,21 @@ def xav_a64_step_hp_pre(ins: list[Any], hp_pre: XaiIntIntMap, consts: XaiIntIntM
     else:
         return xav_a64_hp_pre_step(ins, hp_pre, consts, ubnds, um, wmask)
 
-# True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
-# object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
+# True when `lbl` names a static closure object (`rt_clo_*` excluding code routines `rt_clo_name` and
+# `rt_clo_name_in_table`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an object prefix, xav-sclo-lbl-p),
+# whose tagged address `+ 4` is a real closure value.
 # local
 def xav_a64_clo_lbl_p(lbl) -> bool:
     return (
         al_or(
-            xav_str_starts_with_p(lbl, "rt_clo_"),
+            (
+                (
+                    al_bool((not al_equal(lbl, "rt_clo_name"))) and
+                    al_bool((not al_equal(lbl, "rt_clo_name_in_table")))
+                )
+                if al_truthy(xav_str_starts_with_p(lbl, "rt_clo_"))
+                else None
+            ),
             lambda: al_or(xav_str_starts_with_p(lbl, "rt_acr_clo_"), lambda: xav_sclo_lbl_p(lbl))
         )
         if stringp(lbl)
