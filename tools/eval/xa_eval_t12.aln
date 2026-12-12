@@ -1111,7 +1111,7 @@
 ;; `xa-ref-fv-binder-head-p` in `src/xa_comp_refine.aln`.
 (def xae-t12-fv-binder-head-p ((s str)) -> bool
   (or (equal s "let") (equal s "let*") (equal s "lambda") (equal s "par-let") (equal s "bind") (equal s "mv-let")
-      (equal s "case") (equal s "match") (equal s "recv-match") (equal s "cond")))
+      (equal s "if-some") (equal s "when-some") (equal s "case") (equal s "match") (equal s "recv-match") (equal s "cond")))
 
 ;; Heads whose sub-expression the scan skips: `quote` and a vector literal, whose data are not expressions (a `quasiquote`
 ;; template is data too, but its holes are code: `xae-t12-qq-code`). Every other form has all of its arguments scanned,
@@ -1474,6 +1474,15 @@
       ((equal hs "let*")
        (xae-t12-fv-push-bnd-specs bs sc t smap
          (xae-t12-fv-push-inits-seq bs sc (xae-t12-fv-push-body (cddr e) nsc rem))))
+      ((or (equal hs "if-some") (equal hs "when-some"))
+       (let* ((sbs (if (and (pairp bs) (symbolp (car bs))) (list bs) bs))
+              (snsc (xae-t12-fv-add-names sbs sc))
+              (rest (cddr e))
+              (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+         (xae-t12-fv-push-bnd-specs sbs sc t smap
+           (xae-t12-fv-push-inits-seq sbs sc
+             (xae-t12-fv-push-body then-es snsc (xae-t12-fv-push-body else-es sc rem))))))
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xae-t12-fv-push-var-specs bs nsc smap
          (cons (cons (if (pairp (cddr e)) (car (cddr e)) nil) sc)
@@ -2287,6 +2296,14 @@
     ((equal hs "let*")
      (xae-t12-sc-push-bnd-specs (xae-t12-nth-or 1 x) env t
        (xae-t12-sc-push-seq (xae-t12-nth-or 1 x) env (xae-t12-tail 2 x) stk) smap))
+    ((or (equal hs "if-some") (equal hs "when-some"))
+     (let* ((bs0 (xae-t12-nth-or 1 x))
+            (sbs (if (and (pairp bs0) (symbolp (car bs0))) (list bs0) bs0))
+            (rest (xae-t12-tail 2 x))
+            (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+       (xae-t12-sc-push-bnd-specs sbs env t
+         (xae-t12-sc-push-seq sbs env then-es (xae-t12-sc-push-list else-es env stk)) smap)))
     ((equal hs "lambda") (xae-t12-sc-push-lam (xae-t12-nth-or 1 x) (xae-t12-tail 2 x) env stk smap))
     ((or (equal hs "bind") (equal hs "mv-let"))
      (let ((benv (xae-t12-sc-env-add (xae-t12-nth-or 1 x) env)))
@@ -2527,6 +2544,9 @@
              t))))
       ((or (equal hs "let") (equal hs "par-let")) (xae-t12-sc-chk-let (xae-t12-nth-or 1 x) hs (car env) smap tps))
       ((equal hs "let*") (xae-t12-sc-chk-seq (xae-t12-nth-or 1 x) (car env) smap tps))
+      ((or (equal hs "if-some") (equal hs "when-some"))
+       (let ((bs (xae-t12-nth-or 1 x)))
+         (if (and (pairp bs) (pairp (car bs))) (xae-t12-sc-chk-seq bs (car env) smap tps) t)))
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xae-t12-sc-chk-vars (xae-t12-nth-or 1 x) hs (xae-t12-fv-add-names (xae-t12-nth-or 1 x) (car env)) smap tps))
       (t t))))
