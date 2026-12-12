@@ -2879,8 +2879,7 @@ private func xaAirPtwXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ st: Any?, 
                     return xaAirPtwXferInsts(insts, i + 1, n, st1, cands, roFns, retp)
                 }
             } else if (roFns.index(forKey: cn) != nil) {
-                let st1 = (dst == nil ? st : xaAirPwfKill(st, dst))
-                return xaAirPtwXferInsts(insts, i + 1, n, st1, cands, roFns, retp)
+                return xaAirPtwXferInsts(insts, i + 1, n, xaAirPtwKillDsts(xaAirInstDsts(ins), st), cands, roFns, retp)
             } else {
                 return (nil, st)
             }
@@ -4565,8 +4564,12 @@ private func xaAirOptLPwfReopt(_ fn: Any?) -> Any? {
     if (nl > 5 && substring(nm, nl - 5, nl) == "__pwf" && xaAirOptLoopEnabledP(fn) != nil) {
         let f0 = xaAirOptLFnCore(xaAirOptBrSelectFn(fn))
         let f1 = xaAirOptLicmFn(f0)
-        let f2 = xaAirOptBwFn(xaAirOptLoopFn(f1))
-        return xaAirOptLO2Post(xaAirOptBrSelectFn(f2))
+        let f1b = (f1 == f0 ? f1 : xaAirOptLicmFn(xaAirOptLFnCore(f1)))
+        let f2 = xaAirOptBwFn(xaAirOptLoopFn(f1b))
+        let f3 = xaAirOptBrSelectFn(f2)
+        let f4a = ((f2 == f1b && f3 == f2) ? f3 : xaAirOptLFnCore(f3))
+        let f4 = (f4a == f3 ? f3 : xaAirOptLicmFn(xaAirOptLFnCore(f4a)))
+        return xaAirOptLO2Post(f4)
     } else {
         return fn
     }
@@ -4703,7 +4706,7 @@ func xaAirOptLoopShortTripP(_ lim: Any?, _ iv: Any?, _ fx_2: Any?, _ c: Int64, _
 /// Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 func xaAirPtwModPass(_ fns: Any?, _ modData: Any?) -> Any? {
     let allNames = xaAirPtwAllNames(fns, [:])
-    let roFns = xaAirPwfRoFns(fns, [:])
+    let roFns = xaAirPtwCollectLeafs(fns, xaAirPwfRoFns(fns, [:]))
     let c0 = xaAirPtwCollect(fns, allNames, [:])
     if Int64(c0.count) == 0 {
         return fns

@@ -1807,7 +1807,7 @@ func xaObjX64EmitBundleWithTmpl(codeInsts any, dataInsts any, bssSize any, globa
 	ndata := xaNormInsts(dataInsts)
 	cp1 := xaObjX64Pass1(ncode, 0, map[any]any{}, nil)
 	textSz0 := nth(0, cp1)
-	rtPad := xaAlign16Pad(textSz0)
+	rtPad := xaAlign32Pad(textSz0)
 	rtBase := alWrap((textSz0 + rtPad))
 	textSz := alWrap((rtBase + rtPos))
 	shifted := xaObjX64ShiftSdefs(reverse(rtSdefs), rtBase, nth(1, cp1), nil)

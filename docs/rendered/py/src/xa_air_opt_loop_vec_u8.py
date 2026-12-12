@@ -676,7 +676,7 @@ def xa_air_opt_l_idx_fold_storex(ins, args, add_m):
 
 # Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 # local
-def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, acc, chg):
+def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, sar3_m, bsar_m, acc, chg):
     if (i >= n):
         return cons((xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), chg)
     else:
@@ -685,13 +685,29 @@ def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, acc,
         args = xa_air_inst_args(ins)
         attrs = xa_air_inst_attrs(ins)
         dsts = xa_air_inst_dsts(ins)
-        rw = (None if al_num_eq(al_len(add_m), 0) else (xa_air_opt_l_idx_fold_loadx(ins, args, add_m) if al_equal(op, "l.loadx") else (xa_air_opt_l_idx_fold_storex(ins, args, add_m) if al_equal(op, "l.storex") else None)))
+        rw0 = (None if al_num_eq(al_len(add_m), 0) else (xa_air_opt_l_idx_fold_loadx(ins, args, add_m) if al_equal(op, "l.loadx") else (xa_air_opt_l_idx_fold_storex(ins, args, add_m) if al_equal(op, "l.storex") else None)))
+        sr = (
+            xa_air_opt_l_idx_fold_sar3(ins, op, args, sar3_m, bsar_m)
+            if ((rw0 is None) and
+                (al_len(sar3_m) > 0) and
+                (al_equal(op, "l.loadx") or al_equal(op, "l.storex")))
+            else cons(None, bsar_m)
+        )
+        rw = (head(sr) if (rw0 is None) else rw0)
+        bsar1 = tail(sr)
         ins1 = (ins if (rw is None) else rw)
         chg1 = (chg if al_truthy(chg) else al_bool((not (rw is None))))
         nacc = (cons(ins1, acc) if al_truthy(chg) else (cons(ins1, xa_air_opt_gvn_prefix(insts, 0, i, None)) if (not (rw is None)) else None))
-        nadd = ({} if (al_equal(op, "h.arena.exit") or
-            (al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) and
-                (not al_truthy(xa_air_opt_gvn_store_only_p(op, attrs))))) else ((
+        is_bar = (
+            True
+            if al_equal(op, "h.arena.exit")
+            else (
+                al_bool((not al_truthy(xa_air_opt_gvn_store_only_p(op, attrs))))
+                if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs))
+                else None
+            )
+        )
+        nadd = ({} if al_truthy(is_bar) else ((
             lambda e:
                 (add_m if (e is None) else map_put(add_m, xa_air_v_dst_name(head(dsts)), e))
         )(xa_air_opt_l_idx_add_entry(op, args, add_m, valtbl)) if ((al_equal(op, "l.add") or al_equal(op, "l.sub")) and
@@ -714,9 +730,17 @@ def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, acc,
                         (al_bool((not f64p(k))) and (al_bool(al_num_eq(k, 2)) or al_bool(al_num_eq(k, 3))))
                     )
             )(xa_air_v_op_arg1(nth(1, args))))) else add_m)))
-        return xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nacc, chg1)
+        nsar3 = ({} if al_truthy(is_bar) else ((
+            lambda se:
+                (sar3_m if (se is None) else map_put(sar3_m, xa_air_v_dst_name(head(dsts)), se))
+        )(xa_air_opt_l_idx_sar3_entry(args, add_m, valtbl)) if (al_equal(op, "l.sar") and
+            pairp(dsts) and
+            (tail(dsts) is None) and
+            al_equal(xa_air_v_dst_type(head(dsts)), "i64")) else sar3_m))
+        nbsar = ({} if al_truthy(is_bar) else bsar1)
+        return xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
 
-# Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`.
+# Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 # local
 def xa_air_opt_l_idx_blks(blocks: list[Any], b: int, nb: int, valtbl, acc, chg):
     if (b >= nb):
@@ -724,20 +748,22 @@ def xa_air_opt_l_idx_blks(blocks: list[Any], b: int, nb: int, valtbl, acc, chg):
     else:
         blk = al_vec_ref(blocks, b)
         insts = xa_air_blk_insts(blk)
-        r = xa_air_opt_l_idx_insts(insts, 0, al_len(insts), valtbl, {}, None, None)
+        r0 = xa_air_opt_l_idx_insts(insts, 0, al_len(insts), valtbl, {}, {}, {}, None, None)
+        r1 = xa_air_opt_l_sink_cmp_sel(head(r0), 0, al_len(head(r0)), None, None)
+        bchg = al_or(tail(r0), lambda: tail(r1))
         nblk = (
             xa_air_mk_blk(
                 xa_air_blk_id(blk),
                 xa_air_blk_name(blk),
                 xa_air_blk_params(blk),
-                head(r),
+                head(r1),
                 xa_air_blk_term(blk),
                 xa_air_blk_attrs(blk)
             )
-            if al_truthy(tail(r))
+            if al_truthy(bchg)
             else blk
         )
-        return xa_air_opt_l_idx_blks(blocks, al_wrap((b + 1)), nb, valtbl, cons(nblk, acc), (chg if al_truthy(chg) else tail(r)))
+        return xa_air_opt_l_idx_blks(blocks, al_wrap((b + 1)), nb, valtbl, cons(nblk, acc), (chg if al_truthy(chg) else bchg))
 
 # Post-loop `-O2` pass folding intra-block `(l.add x k)` offsets directly into `l.loadx`/`l.storex` displacements.
 def xa_air_opt_l_idx_disp_fn(fn):

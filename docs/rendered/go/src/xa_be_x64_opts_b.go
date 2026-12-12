@@ -5352,7 +5352,7 @@ func xaBeX64PpRawLoop(xs any, ltM any, align32P any, singleRetP any, acc any) an
 			}()) &&
 			pairp(r1) &&
 			(alHead(alHead(r1)) == 0) &&
-			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 18))) {
+			alTruthy(xaBeX64PpTightLoopP(nth(1, alHead(r1)), alTail(r1), 42))) {
 			return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, alCons([]any{191}, acc))
 		} else if ((op == 3) &&
 			(nth(1, ins) == 5) &&

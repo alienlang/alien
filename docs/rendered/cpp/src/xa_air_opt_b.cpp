@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6191,11 +6191,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// True for a static data-section string constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
+/// True when an AIR fact list proves a static vector lookup-table kind (`vec` or packed typed vector).
+// local
+[[nodiscard]] AlVal xa_air_opt_licm_vec_kind_p(auto facts) {
+  if (al_is_null(facts)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(facts)) &&
+    al_equal(al_head(al_head(facts)), "kind") &&
+    al_is_pair(al_tail(al_head(facts))) &&
+    al_equal(al_nth(int64_t{1}, al_head(facts)), "vec")) {
+    return true;
+  } else {
+    return xa_air_opt_licm_vec_kind_p(al_tail(facts));
+  }
+}
+
+/// True for a static data-section string or vector LUT constant `(h.const (data sym))` (2 insns on x86-64, 3 on AArch64);
 /// never matches boxed `f64` data constants so branchless `fabs` and cold-path box-sinking patterns stay intact.
 [[nodiscard]] AlVal xa_air_opt_licm_dconst_p(auto ins) {
   const auto dsts = xa_air_inst_dsts(ins);
   const auto args = xa_air_inst_args(ins);
+  const auto facts = xa_air_inst_facts(ins);
   return al_and(
     al_is_pair(dsts),
     [&]() -> AlVal {
@@ -6214,7 +6230,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       return al_and(
                         al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-data")),
                         [&]() -> AlVal {
-                          return xa_air_opt_licm_str_kind_p(xa_air_inst_facts(ins));
+                          return al_or(
+                            xa_air_opt_licm_str_kind_p(facts),
+                            [&]() -> AlVal {
+                              return al_or(
+                                xa_air_opt_licm_vec_kind_p(facts),
+                                [&]() -> AlVal {
+                                  return xa_air_opt_licm_pvec_kind_p(facts);
+                                }
+                              );
+                            }
+                          );
                         }
                       );
                     }

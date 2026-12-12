@@ -3210,7 +3210,7 @@ func xaAirM4bParFusedChunk(task any) any {
 		bclos := func() any { if alTruthy(jit0) { return nil }; return reverse(alTail(b3)) }()
 		jitF := alOr(jit0, func() any { return xaAirM4bAnyFullRuntimeRefP(bclos) })
 		cpos0 := alHead(csst)
-		cpad := xaAlign16Pad(cpos0)
+		cpad := xaAlign32Pad(cpos0)
 		cpos := alWrap((cpos0 + cpad))
 		cacc := xaPushNops(cpad, nth(2, csst))
 		packed := xaParPackCacc(cacc, 0, nil, nil)

@@ -2658,7 +2658,7 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 	am := alVecRef(dk, 2)
 	pval := alVecRef(iv, 2)
 	c := alVecRef(iv, 5)
-	b0 := xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
+	b0 := xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
 	ml := xaAirOptLoopMat(alVecRef(iv, 4), lp, fx, am, alTail(b0), 0)
 	mt := func() any {
 		if (xaListLen(cks) >= 4) {
@@ -2714,12 +2714,23 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 			}
 		}()
 		s3 := func() any { if (alHead(dv) == nil) { return alTail(dv) }; return xaAirOptLoopGood("l.eq", alHead(dv), []any{alSym("imm-i"), 0}, alTail(dv), fx) }()
-		lm1 := xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx)
-		p2 := ((c > 1) && ((c & alWrap((c - 1))) == 0))
-		np2 := alAnd(
-			divOk,
+		t0S8 := alAnd(
+			pval,
 			func() any {
-				return ((!alTruthy(p2)) && (c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
+				return ((c == 8) && alEqual(alVecRef(iv, 4), "lt") && alEqual(alHead(b0), []any{alSym("imm-i"), 0}))
+			},
+		)
+		lm1 := func() any { if alTruthy(t0S8) { return nil }; return xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx) }()
+		p2 := ((!alTruthy(t0S8)) && (c > 1) && ((c & alWrap((c - 1))) == 0))
+		np2 := alAnd(
+			(!alTruthy(t0S8)),
+			func() any {
+				return alAnd(
+					divOk,
+					func() any {
+						return ((!alTruthy(p2)) && (c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
+					},
+				)
 			},
 		)
 		rd := func() any { if (alTruthy(p2) || alTruthy(np2)) { return xaAirOptLoopSemit(alTail(lm1), "lv_rd", "i64", "l.sub", []any{alHead(lm1), alHead(b0)}, fx) }; return lm1 }()
@@ -2747,7 +2758,9 @@ func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk
 			}
 		}()
 		xhi := func() any {
-			if (alTruthy(p2) || alTruthy(np2)) {
+			if alTruthy(t0S8) {
+				return xaAirOptLoopSemit(s3, "lv_xh", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 8}}, fx)
+			} else if (alTruthy(p2) || alTruthy(np2)) {
 				return xaAirOptLoopSemit(alTail(rm), "lv_xh", "i64", "l.sub", []any{alHead(lm1), alHead(rm)}, fx)
 			} else if alTruthy(pval) {
 				return xaAirOptLoopSemit(
@@ -4675,7 +4688,7 @@ func xaAirOptLoopLsr(fn any, fx any, lp any, iv any) any {
 		return nil
 	} else {
 		dk := xaAirOptLoopDisp(lp, fx, map[any]any{})
-		b0 := xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
+		b0 := xaAirOptLoopB0Lp(lp, iv, dk, xaAirOptLoopMs(alVecRef(dk, 3)), fx)
 		ir := xaAirOptLoopSrInits(cands, alHead(b0), lp, iv, fx, alVecRef(dk, 2), alTail(b0), nil)
 		return xaAirOptLoopLsrApply(fn, fx, lp, cands, dk, ir)
 	}

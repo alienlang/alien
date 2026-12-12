@@ -1105,8 +1105,8 @@ function xaR4xVptestYy(acc: unknown, a: unknown, b: unknown): unknown {
 
 /**
  * Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
- * Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
- * final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+ * Zero-peel fast entry when `a` is 32B-aligned and `n >= 256` with exact-multiple early exit; otherwise checks head 32B,
+ * aligns `a` to 32B, streams 256B/iter memory-fused 8x `vpxor` + `vptest`, then straight-line 128B/64B/32B + final 32B tail.
  */
 // local
 function xaR4xEqBytesAvxValIr(): unknown {
@@ -1114,32 +1114,14 @@ function xaR4xEqBytesAvxValIr(): unknown {
     null,
     align16(),
     label("rt_w1x_eq_bytes_avx_val"),
-    movRr(8n, 7n),
-    addRr(8n, 2n),
-    subRi(8n, 32n),
-    movRr(9n, 6n),
-    addRr(9n, 2n),
-    subRi(9n, 32n),
-    vmovdquYm(1n, 7n, 0n)
-  );
-  const a1 = xaAsm(
-    xaR4xVptestYy(xaCrcxVpxorYm(a0, 1n, 1n, 6n, 0n), 1n, 1n),
-    jcc("ne", 5n),
-    movRr(1n, 7n),
-    andRi(1n, 31n),
-    movRi(10n, 32n),
-    subRr(10n, 1n),
-    addRr(7n, 10n),
-    addRr(6n, 10n),
-    subRr(2n, 10n),
+    testRi(7n, 31n),
+    jcc("ne", 9n),
     cmpRi(2n, 256n),
-    jcc("b", 3n),
+    jcc("b", 9n),
     addRi(7n, 128n),
-    addRi(6n, 128n),
-    align16(),
-    label(1n),
-    vmovdquYm(1n, 7n, -128n)
+    addRi(6n, 128n)
   );
+  const a1 = xaAsm(cons([191n], a0), label(1n), vmovdquYm(1n, 7n, -128n));
   const a2 = xaAsm(xaCrcxVpxorYm(a1, 1n, 1n, 6n, -128n), vmovdquYm(2n, 7n, -96n));
   const a3 = xaAsm(xaCrcxVpxorYm(a2, 2n, 2n, 6n, -96n), vporYyy(1n, 1n, 2n), vmovdquYm(2n, 7n, -64n));
   const a4 = xaAsm(xaCrcxVpxorYm(a3, 2n, 2n, 6n, -64n), vmovdquYm(3n, 7n, -32n));
@@ -1152,7 +1134,7 @@ function xaR4xEqBytesAvxValIr(): unknown {
   const a6 = xaAsm(xaCrcxVpxorYm(a5, 2n, 2n, 6n, 0n), vmovdquYm(3n, 7n, 32n));
   const a7 = xaAsm(xaCrcxVpxorYm(a6, 3n, 3n, 6n, 32n), vporYyy(2n, 2n, 3n), vmovdquYm(3n, 7n, 64n));
   const a8 = xaAsm(xaCrcxVpxorYm(a7, 3n, 3n, 6n, 64n), vmovdquYm(4n, 7n, 96n));
-  const a9 = xaAsm(
+  const a9a = xaAsm(
     xaR4xVptestYy(xaAsm(
       xaCrcxVpxorYm(a8, 4n, 4n, 6n, 96n),
       vporYyy(3n, 3n, 4n),
@@ -1165,20 +1147,70 @@ function xaR4xEqBytesAvxValIr(): unknown {
     subRi(2n, 256n),
     cmpRi(2n, 256n),
     jcc("ae", 1n),
+    testRr(2n, 2n),
+    jcc("e", 6n),
     subRi(7n, 128n),
     subRi(6n, 128n),
+    jmp(3n),
+    label(9n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a9 = xaAsm(
+    xaR4xVptestYy(xaCrcxVpxorYm(a9a, 1n, 1n, 6n, 0n), 1n, 1n),
+    jcc("ne", 5n),
+    movRr(1n, 7n),
+    andRi(1n, 31n),
+    movRi(10n, 32n),
+    subRr(10n, 1n),
+    addRr(7n, 10n),
+    addRr(6n, 10n),
+    subRr(2n, 10n),
+    cmpRi(2n, 256n),
+    jcc("b", 3n),
+    addRi(7n, 128n),
+    addRi(6n, 128n),
+    jmp(1n),
     label(3n),
+    movRr(8n, 7n),
+    addRr(8n, 2n),
+    subRi(8n, 32n),
+    movRr(9n, 6n),
+    addRr(9n, 2n),
+    subRi(9n, 32n),
+    cmpRi(2n, 128n),
+    jcc("b", 7n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a10 = xaAsm(xaCrcxVpxorYm(a9, 1n, 1n, 6n, 0n), vmovdquYm(2n, 7n, 32n));
+  const a11 = xaAsm(xaCrcxVpxorYm(a10, 2n, 2n, 6n, 32n), vporYyy(1n, 1n, 2n), vmovdquYm(2n, 7n, 64n));
+  const a12 = xaAsm(xaCrcxVpxorYm(a11, 2n, 2n, 6n, 64n), vmovdquYm(3n, 7n, 96n));
+  const a13 = xaAsm(
+    xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a12, 3n, 3n, 6n, 96n), vporYyy(2n, 2n, 3n), vporYyy(1n, 1n, 2n)), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 128n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    label(7n),
+    cmpRi(2n, 64n),
+    jcc("b", 8n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a14 = xaAsm(xaCrcxVpxorYm(a13, 1n, 1n, 6n, 0n), vmovdquYm(2n, 7n, 32n));
+  const a15 = xaAsm(
+    xaR4xVptestYy(xaAsm(xaCrcxVpxorYm(a14, 2n, 2n, 6n, 32n), vporYyy(1n, 1n, 2n)), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 64n),
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    label(8n),
     cmpRi(2n, 32n),
     jcc("b", 4n),
     vmovdquYm(1n, 7n, 0n)
   );
   const aa = xaAsm(
-    xaR4xVptestYy(xaCrcxVpxorYm(a9, 1n, 1n, 6n, 0n), 1n, 1n),
+    xaR4xVptestYy(xaCrcxVpxorYm(a15, 1n, 1n, 6n, 0n), 1n, 1n),
     jcc("ne", 5n),
-    addRi(7n, 32n),
-    addRi(6n, 32n),
     subRi(2n, 32n),
-    jmp(3n),
     label(4n),
     testRr(2n, 2n),
     jcc("e", 6n),

@@ -1032,7 +1032,7 @@ func xaAirOptLIdxFoldStorex(ins any, args any, addM any) any {
 
 // Rewrites one block's indexed loads and stores without crossing any safepoint barrier.
 // local
-func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, acc any, chg any) any {
+func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, sar3M any, bsarM any, acc any, chg any) any {
 	if (i >= n) {
 		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(), chg)
 	} else {
@@ -1041,7 +1041,7 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, acc 
 		args := xaAirInstArgs(ins)
 		attrs := xaAirInstAttrs(ins)
 		dsts := xaAirInstDsts(ins)
-		rw := func() any {
+		rw0 := func() any {
 			if (alLen(addM) == 0) {
 				return nil
 			} else if alEqual(op, "l.loadx") {
@@ -1052,6 +1052,9 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, acc 
 				return nil
 			}
 		}()
+		sr := func() any { if ((rw0 == nil) && (alLen(sar3M) > 0) && (alEqual(op, "l.loadx") || alEqual(op, "l.storex"))) { return xaAirOptLIdxFoldSar3(ins, op, args, sar3M, bsarM) }; return alCons(nil, bsarM) }()
+		rw := func() any { if (rw0 == nil) { return alHead(sr) }; return rw0 }()
+		bsar1 := alTail(sr)
 		ins1 := func() any { if (rw == nil) { return ins }; return rw }()
 		chg1 := alOr(chg, func() any { return (!(rw == nil)) })
 		nacc := func() any {
@@ -1063,9 +1066,19 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, acc 
 				return nil
 			}
 		}()
+		isBar := alOr(
+			alEqual(op, "h.arena.exit"),
+			func() any {
+				return alAnd(
+					xaAirOptGvnBarrierP(op, attrs),
+					func() any {
+						return (!(alTruthy(xaAirOptGvnStoreOnlyP(op, attrs))))
+					},
+				)
+			},
+		)
 		nadd := func() any {
-			if (alEqual(op, "h.arena.exit") ||
-				(alTruthy(xaAirOptGvnBarrierP(op, attrs)) && (!(alTruthy(xaAirOptGvnStoreOnlyP(op, attrs)))))) {
+			if alTruthy(isBar) {
 				return map[any]any{}
 			} else if ((alEqual(op, "l.add") || alEqual(op, "l.sub")) &&
 				pairp(dsts) &&
@@ -1096,11 +1109,29 @@ func xaAirOptLIdxInsts(insts []any, i int64, n int64, valtbl any, addM any, acc 
 				return addM
 			}
 		}()
-		return xaAirOptLIdxInsts(insts, alWrap((i + 1)), n, valtbl, nadd, nacc, chg1)
+		nsar3 := func() any {
+			if alTruthy(isBar) {
+				return map[any]any{}
+			} else if (alEqual(op, "l.sar") &&
+				pairp(dsts) &&
+				(alTail(dsts) == nil) &&
+				alEqual(xaAirVDstType(alHead(dsts)), "i64")) {
+				se := xaAirOptLIdxSar3Entry(args, addM, valtbl)
+				if (se == nil) {
+					return sar3M
+				} else {
+					return alPut(sar3M, xaAirVDstName(alHead(dsts)), se)
+				}
+			} else {
+				return sar3M
+			}
+		}()
+		nbsar := func() any { if alTruthy(isBar) { return map[any]any{} }; return bsar1 }()
+		return xaAirOptLIdxInsts(insts, alWrap((i + 1)), n, valtbl, nadd, nsar3, nbsar, nacc, chg1)
 	}
 }
 
-// Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`.
+// Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 // local
 func xaAirOptLIdxBlks(blocks []any, b int64, nb int64, valtbl any, acc any, chg any) any {
 	if (b >= nb) {
@@ -1108,14 +1139,26 @@ func xaAirOptLIdxBlks(blocks []any, b int64, nb int64, valtbl any, acc any, chg 
 	} else {
 		blk := alVecRef(blocks, b)
 		insts := xaAirBlkInsts(blk)
-		r := xaAirOptLIdxInsts(insts, 0, alLen(insts), valtbl, map[any]any{}, nil, nil)
+		r0 := xaAirOptLIdxInsts(
+			insts,
+			0,
+			alLen(insts),
+			valtbl,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
+			nil,
+		)
+		r1 := xaAirOptLSinkCmpSel(alHead(r0), 0, alLen(alHead(r0)), nil, nil)
+		bchg := alOr(alTail(r0), func() any { return alTail(r1) })
 		nblk := func() any {
-			if alTruthy(alTail(r)) {
+			if alTruthy(bchg) {
 				return xaAirMkBlk(
 					xaAirBlkId(blk),
 					xaAirBlkName(blk),
 					xaAirBlkParams(blk),
-					alHead(r),
+					alHead(r1),
 					xaAirBlkTerm(blk),
 					xaAirBlkAttrs(blk),
 				)
@@ -1129,7 +1172,7 @@ func xaAirOptLIdxBlks(blocks []any, b int64, nb int64, valtbl any, acc any, chg 
 			nb,
 			valtbl,
 			alCons(nblk, acc),
-			alOr(chg, func() any { return alTail(r) }),
+			alOr(chg, func() any { return bchg }),
 		)
 	}
 }
