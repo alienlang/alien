@@ -4545,10 +4545,30 @@ pub fn xa_air_opt_loop_try(kind: Val, hdrs: Val, fn_: Val, fx: Val, done: Val) -
         None
     } else {
         let h = head(hdrs);
-        let key = concat(kind.to_string(), concat(":", xa_air_blk_name(al_vec_ref(fx[0], h))));
+        let hn = xa_air_blk_name(al_vec_ref(fx[0], h));
+        let bi = fx[1];
+        let key = concat(kind.to_string(), concat(":", hn));
         let bce = (al_eq(kind, sym("bce")) || al_eq(kind, sym("mbce")));
+        let skip = if done.contains_key(key) {
+            true
+        } else {
+            al_or(
+                if al_truthy(&(bce)) {
+                    (
+                        bi.contains_key(concat(hn, "_lf0")) ||
+                        (bi.contains_key(concat(hn, "_lvd0")) || bi.contains_key(concat(hn, "_lve0")))
+                    )
+                } else {
+                    None
+                },
+                || (
+                    al_eq(kind, sym("unroll")) &&
+                    (bi.contains_key(concat(hn, "_lu0")) || bi.contains_key(concat(hn, "_lvd0")))
+                )
+            )
+        };
         let ls = fx[6].get(h);
-        let lp = if done.contains_key(key) {
+        let lp = if al_truthy(&(skip)) {
             None
         } else {
             xa_air_opt_loop_rec_n(h, fx, (if al_truthy(&(bce)) { 128 } else { 24 }))
@@ -4558,8 +4578,8 @@ pub fn xa_air_opt_loop_try(kind: Val, hdrs: Val, fn_: Val, fx: Val, done: Val) -
         } else {
             xa_air_opt_loop_iv_x(lp, fx, (if al_truthy(&(bce)) { 2 } else { (if al_eq(kind, sym("lsr")) { 1 } else { 0 }) }))
         };
-        if done.contains_key(key) {
-            xa_air_opt_loop_try(kind, tail(hdrs), fn_, fx, done)
+        if al_truthy(&(skip)) {
+            xa_air_opt_loop_try(kind, tail(hdrs), fn_, fx, map_put(done, key, true))
         } else if (al_eq(kind, sym("mbce")) && lp.is_none() && pairp(tail(ls)) && (xa_list_len(ls) <= 4)) {
             if (h == 0) {
                 vec![xa_air_opt_loop_canon_entry(fn_, fx), done, None]

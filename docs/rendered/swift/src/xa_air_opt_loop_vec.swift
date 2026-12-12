@@ -4331,11 +4331,17 @@ func xaAirOptLvTryHdrs(_ hdrs: Any?, _ fn: Any?, _ fx: Any?, _ done: Any?) -> An
     } else {
         let h = hdrs.0
         let hn = xaAirBlkName(fx[0][h])
+        let bi = fx[1]
         let key = "vec:" + hn
-        let lp = ((done.index(forKey: key) != nil) ? nil : xaAirOptLoopRec(h, fx))
+        let skip = ((done.index(forKey: key) != nil) ||
+            (bi.index(forKey: hn + "_lf0") != nil) ||
+            (bi.index(forKey: hn + "_lvd0") != nil) ||
+            (bi.index(forKey: hn + "_lve0") != nil) ||
+            (bi.index(forKey: hn + "_vec0") != nil))
+        let lp = (skip != nil ? nil : xaAirOptLoopRec(h, fx))
         let iv = (lp == nil ? nil : xaAirOptLoopIv(lp, fx))
-        if (done.index(forKey: key) != nil) {
-            return xaAirOptLvTryHdrs(hdrs.1, fn, fx, done)
+        if skip != nil {
+            return xaAirOptLvTryHdrs(hdrs.1, fn, fx, done.merging([key: true]) { _, new in new })
         } else if (iv == nil && lp != nil) {
             return xaAirOptLvTryHdrs(hdrs.1, fn, fx, done.merging([key: true]) { _, new in new })
         } else if (lp != nil && lp[4] == "entry") {
