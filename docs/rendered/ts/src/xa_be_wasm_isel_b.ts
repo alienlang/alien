@@ -3691,7 +3691,7 @@ function xaBeWasmMvnFnIds(fns: unknown, m: unknown): unknown {
   }
 }
 
-/** Seed any operand whose symbol/label resolves to a function in `l2n`. */
+/** Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`). */
 // local
 function xaBeWasmMvnSeedOps(ops: unknown, l2n: unknown, seeds: unknown): unknown {
   if ((ops === null)) {
@@ -3699,13 +3699,21 @@ function xaBeWasmMvnSeedOps(ops: unknown, l2n: unknown, seeds: unknown): unknown
   } else {
     const o = head(ops);
     const tg = xaAirVOpTag(o);
-    const a1 = (
-      (al_eq(tg, sym("sym")) || al_eq(tg, sym("lbl")) || al_eq(tg, sym("imm-s")))
-        ? xaAirVOpArg1(o)
-        : null
-    );
-    const hit = (((!(a1 === null)) && (stringp(a1) || symbolp(a1))) ? (l2n.get(al_str(a1)) ?? null) : null);
-    return xaBeWasmMvnSeedOps(tail(ops), l2n, ((hit === null) ? seeds : mapPut(seeds, hit, true)));
+    if ((al_eq(tg, sym("imm-sym")) ||
+      al_eq(tg, sym("imm-str")) ||
+      al_eq(tg, sym("sym")) ||
+      al_eq(tg, sym("lbl")) ||
+      al_eq(tg, sym("imm-s")))) {
+      const a1 = xaAirVOpArg1(o);
+      const hit = (((!(a1 === null)) && (stringp(a1) || symbolp(a1))) ? (l2n.get(al_str(a1)) ?? null) : null);
+      return xaBeWasmMvnSeedOps(tail(ops), l2n, ((hit === null) ? seeds : mapPut(seeds, hit, true)));
+    } else if (al_eq(tg, sym("blk-ref"))) {
+      return xaBeWasmMvnSeedOps(xaAppendFast(xaAirVOpArg2(o), tail(ops)), l2n, seeds);
+    } else if (al_eq(tg, sym("sw-arm"))) {
+      return xaBeWasmMvnSeedOps(cons(xaAirVOpArg2(o), tail(ops)), l2n, seeds);
+    } else {
+      return xaBeWasmMvnSeedOps(tail(ops), l2n, seeds);
+    }
   }
 }
 
@@ -3721,14 +3729,15 @@ function xaBeWasmMvnScanInsts(insts: unknown, i: unknown, n: unknown, l2n: unkno
     const s1 = (al_equal(op, "h.clo.new") ? (() => {
       const cn = xaAirVCalleeName(args);
       const hit = (stringp(cn) ? (l2n.get(cn) ?? null) : null);
+      const s0 = xaBeWasmMvnSeedOps(tail(args), l2n, seeds);
       if ((hit === null)) {
         if (stringp(cn)) {
-          return mapPut(seeds, cn, true);
+          return mapPut(s0, cn, true);
         } else {
-          return seeds;
+          return s0;
         }
       } else {
-        return mapPut(seeds, hit, true);
+        return mapPut(s0, hit, true);
       }
     })() : ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) ? (() => {
       const ds = xaAirInstDsts(ins);
@@ -3766,7 +3775,19 @@ function xaBeWasmMvnScanBlks(nm: unknown, blks: unknown, i: unknown, n: unknown,
     const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
     if ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt"))) {
       const targs = xaAirTermArgs(tm);
-      const cal = xaAirVCalleeName(targs);
+      const cal0 = xaAirVCalleeName(targs);
+      const cal = (
+        stringp(cal0)
+          ? (() => {
+            const h = (l2n.get(cal0) ?? null);
+            if ((h === null)) {
+              return cal0;
+            } else {
+              return h;
+            }
+          })()
+          : null
+      );
       const s2 = xaBeWasmMvnSeedOps(tail(targs), l2n, s1);
       const ta2 = (stringp(cal) ? mapPut(tadj, nm, cons(cal, (tadj.get(nm) ?? null))) : tadj);
       return xaBeWasmMvnScanBlks(nm, blks, al_wrap((i + 1n)), n, l2n, s2, ta2);
@@ -3777,7 +3798,7 @@ function xaBeWasmMvnScanBlks(nm: unknown, blks: unknown, i: unknown, n: unknown,
   }
 }
 
-/** Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges. */
+/** Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges. */
 // local
 function xaBeWasmMvnScanFns(fns: unknown, l2n: unknown, seeds: unknown, tadj: unknown): unknown {
   if ((fns === null)) {
@@ -3785,7 +3806,11 @@ function xaBeWasmMvnScanFns(fns: unknown, l2n: unknown, seeds: unknown, tadj: un
   } else {
     const f = head(fns);
     const nm = xaAirFnName(f);
-    const s0 = (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")) ? mapPut(seeds, nm, true) : seeds);
+    const s0 = (
+      (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")) || pairp(tail(xaAirFnRets(f))))
+        ? mapPut(seeds, nm, true)
+        : seeds
+    );
     const blks = xaAirFnBlocks(f);
     const r = xaBeWasmMvnScanBlks(nm, blks, 0n, xaAirVNblks(blks), l2n, s0, tadj);
     return xaBeWasmMvnScanFns(tail(fns), l2n, head(r), tail(r));

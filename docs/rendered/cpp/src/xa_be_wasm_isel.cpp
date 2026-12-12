@@ -1714,13 +1714,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
           xa_be_wasm_native_recv(al_head(p), fx, al_nth(int64_t{0}, cr))
         );
       } else {
-        return xa_be_wasm_recv(
-          ds,
-          al_nth(int64_t{2}, cr),
-          xa_be_wasm_info_nres(info),
-          fx,
-          al_nth(int64_t{0}, cr)
-        );
+        return xa_be_wasm_recv(ds, al_nth(int64_t{2}, cr), nullptr, fx, al_nth(int64_t{0}, cr));
       }
     }();
     return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a1), al_nth(int64_t{1}, cr));

@@ -3675,16 +3675,29 @@ private fun xaBeWasmMvnFnIds(fns: Any?, m: Any?): Any? {
     }
 }
 
-// Seed any operand whose symbol/label resolves to a function in `l2n`.
+// Seed any operand whose symbol/label resolves to a function in `l2n` (recursing into `blk-ref`/`sw-arm`).
 private fun xaBeWasmMvnSeedOps(ops: Any?, l2n: Any?, seeds: Any?): Any? {
     if (ops == null) {
         return seeds
     } else {
         val o = ops.first
         val tg = xaAirVOpTag(o)
-        val a1 = if (tg == "sym" || tg == "lbl" || tg == "imm-s") xaAirVOpArg1(o) else null
-        val hit = if (a1 != null && (stringp(a1) || symbolp(a1))) l2n[a1.toString()] else null
-        return xaBeWasmMvnSeedOps(ops.second, l2n, if (hit == null) seeds else (seeds + (hit to true)))
+        when {
+            (tg == "imm-sym" || tg == "imm-str" || tg == "sym" || tg == "lbl" || tg == "imm-s") -> {
+                val a1 = xaAirVOpArg1(o)
+                val hit = if (a1 != null && (stringp(a1) || symbolp(a1))) l2n[a1.toString()] else null
+                return xaBeWasmMvnSeedOps(ops.second, l2n, if (hit == null) seeds else (seeds + (hit to true)))
+            }
+            tg == "blk-ref" -> {
+                return xaBeWasmMvnSeedOps(xaAppendFast(xaAirVOpArg2(o), ops.second), l2n, seeds)
+            }
+            tg == "sw-arm" -> {
+                return xaBeWasmMvnSeedOps(Pair(xaAirVOpArg2(o), ops.second), l2n, seeds)
+            }
+            else -> {
+                return xaBeWasmMvnSeedOps(ops.second, l2n, seeds)
+            }
+        }
     }
 }
 
@@ -3701,14 +3714,15 @@ private fun xaBeWasmMvnScanInsts(insts: Any?, i: Any?, n: Any?, l2n: Any?, seeds
                 op == "h.clo.new" -> {
                     val cn = xaAirVCalleeName(args)
                     val hit = if (stringp(cn)) l2n[cn] else null
+                    val s0 = xaBeWasmMvnSeedOps(args.second, l2n, seeds)
                     if (hit == null) {
                         if (stringp(cn)) {
-                            (seeds + (cn to true))
+                            (s0 + (cn to true))
                         } else {
-                            seeds
+                            s0
                         }
                     } else {
-                        (seeds + (hit to true))
+                        (s0 + (hit to true))
                     }
                 }
                 (op == "call" || op == "call.u" || op == "call.rt") -> {
@@ -3751,7 +3765,19 @@ private fun xaBeWasmMvnScanBlks(nm: Any?, blks: Any?, i: Any?, n: Any?, l2n: Any
         val top = if (tm == null) "" else xaAirTermOp(tm).toString()
         if (top == "tailcall" || top == "tailcall.u" || top == "tailcall.rt") {
             val targs = xaAirTermArgs(tm)
-            val cal = xaAirVCalleeName(targs)
+            val cal0 = xaAirVCalleeName(targs)
+            val cal = run {
+                if (stringp(cal0)) {
+                    val h = l2n[cal0]
+                    if (h == null) {
+                        cal0
+                    } else {
+                        h
+                    }
+                } else {
+                    null
+                }
+            }
             val s2 = xaBeWasmMvnSeedOps(targs.second, l2n, s1)
             val ta2 = if (stringp(cal)) (tadj + (nm to Pair(cal, tadj[nm]))) else tadj
             return xaBeWasmMvnScanBlks(nm, blks, i + 1L, n, l2n, s2, ta2)
@@ -3762,14 +3788,14 @@ private fun xaBeWasmMvnScanBlks(nm: Any?, blks: Any?, i: Any?, n: Any?, l2n: Any
     }
 }
 
-// Scan all functions in `fns` for `var-results`, closure address-taken seeds, and forward tail-call edges.
+// Scan all functions in `fns` for `var-results`/multi-result, closure address-taken seeds, and forward tail-call edges.
 private fun xaBeWasmMvnScanFns(fns: Any?, l2n: Any?, seeds: Any?, tadj: Any?): Any? {
     if (fns == null) {
         return Pair(seeds, tadj)
     } else {
         val f = fns.first
         val nm = xaAirFnName(f)
-        val s0 = if (xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") != null) (seeds + (nm to true)) else seeds
+        val s0 = if (xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") != null || pairp(xaAirFnRets(f).second)) (seeds + (nm to true)) else seeds
         val blks = xaAirFnBlocks(f)
         val r = xaBeWasmMvnScanBlks(nm, blks, 0L, xaAirVNblks(blks), l2n, s0, tadj)
         return xaBeWasmMvnScanFns(fns.second, l2n, r.first, r.second)
