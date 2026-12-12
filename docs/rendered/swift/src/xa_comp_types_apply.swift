@@ -1897,18 +1897,19 @@ func xaGtypEvalDiscardArgs(_ args: Any?, _ env: Any?, _ kstk: Any?, _ state: Any
     }
 }
 
-/// Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
-/// `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
-/// unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
-/// trusting a pure callback never leaves through it.
+/// Types `(catch-return body...)` and `(return-val e)` (`hn`): in gradual mode both return `any`, while under
+/// `--strict-types` `return-val` returns bottom `"__err__"` (never returns normally) and `catch-return` returns opaque
+/// `"__unk__"` so a dynamic `return-val` cannot forge a nominal, typed pid, or scalar return. The escaped value is
+/// always checked as an `any` argument (`xa-gtyp-chk-any-args`).
 func xaGtypEvalEscape(_ hn: Any?, _ args: Any?, _ env: Any?, _ kstk: Any?, _ state: Any?, _ dyn: Any?) -> Any? {
+    let ret = (state[10] != nil ? (hn == "return-val" ? "__err__" : "__unk__") : nil)
     if args == nil {
-        return xaGtypCont(nil, env, kstk, state, dyn)
+        return xaGtypCont(ret, env, kstk, state, dyn)
     } else {
         return xaGtypEval(
             args.0,
             env,
-            ([4, xaGtypPushPairsEnv(args.1, env), true, [12, nil, env, hn]], kstk),
+            ([4, xaGtypPushPairsEnv(args.1, env), true, [12, ret, env, hn]], kstk),
             state,
             dyn
         )

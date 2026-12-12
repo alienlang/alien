@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1582,11 +1582,7 @@ pub fn xa_mod_rw_some_ents(bs: Val, lex: Val, env: Val, acc: Val) -> Val {
         let b = head(bs);
         let lhs = (if pairp(b) { head(b) } else { None });
         let x = (if pairp(lhs) { head(lhs) } else { lhs });
-        let nlhs = if (pairp(lhs) && pairp(tail(lhs))) {
-            vec![head(lhs), xa_mod_rw_type(nth(1, lhs), xa_nth_safe(11, env), env)]
-        } else {
-            lhs
-        };
+        let nlhs = xa_mod_rw_bnd_pair(b, lex, None, env);
         let nb = (if pairp(b) { cons(nlhs, xa_mod_rw_exprs(tail(b), lex, env)) } else { b });
         xa_mod_rw_some_ents(tail(bs), if (symbolp(x) && (!x.is_none())) {
             xa_avl_put(string_downcase(x.to_string()), true, lex)
@@ -3011,6 +3007,85 @@ pub fn xa_mtp_call_head(s: Val, sc: Val, env: Val) -> Val {
     }
 }
 
+/// Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+pub fn xa_mtp_some_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+    if pairp(tail(f)).is_none() {
+        xa_mtp_opaque(f, mlex, env)
+    } else {
+        let spec = nth(1, f);
+        let rest = tail(tail(f));
+        if al_truthy(&(xa_mtp_hole_p(spec))) {
+            cons(head(f), cons(xa_mtp_hole(spec, mlex, env), xa_mtp_list(rest, sc, mlex, env, tpset)))
+        } else if (pairp(spec) &&
+            (symbolp(head(spec)) || al_truthy(&(xa_mtp_hole_p(head(spec))))) &&
+            al_truthy(&(xa_proper_list_p(spec))) &&
+            (xa_list_len(spec) == 2)) {
+            let br = xa_mtp_bnds_loop(vec![spec], sc, true, sc, mlex, env, tpset, None);
+            let nspec = head(head(br));
+            let bsc = tail(br);
+            if (al_truthy(&(is_if)) && pairp(rest)) {
+                cons(
+                    head(f),
+                    cons(
+                        nspec,
+                        cons(xa_mtp_sub(head(rest), bsc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            } else {
+                cons(head(f), cons(nspec, xa_mtp_list(rest, bsc, mlex, env, tpset)))
+            }
+        } else if (pairp(spec) && al_truthy(&(xa_mtp_bnds_ok(spec)))) {
+            let br = xa_mtp_bnds_loop(spec, sc, true, sc, mlex, env, tpset, None);
+            let bsc = tail(br);
+            if (al_truthy(&(is_if)) && pairp(rest)) {
+                cons(
+                    head(f),
+                    cons(
+                        head(br),
+                        cons(xa_mtp_sub(head(rest), bsc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            } else {
+                cons(head(f), cons(head(br), xa_mtp_list(rest, bsc, mlex, env, tpset)))
+            }
+        } else {
+            xa_mtp_opaque(f, mlex, env)
+        }
+    }
+}
+
+/// Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+pub fn xa_mtp_ifmatch_form(f: Val, is_if: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
+    if (pairp(tail(f)).is_none() || pairp(tail(tail(f))).is_none()) {
+        xa_mtp_opaque(f, mlex, env)
+    } else {
+        let pat = nth(1, f);
+        let nscrut = xa_mtp_sub(nth(2, f), sc, mlex, env, tpset);
+        let rest = tail(tail(tail(f)));
+        let pr = if al_truthy(&(xa_mtp_pat_has_hole(vec![pat]))) {
+            cons(xa_mtp_opaque(pat, mlex, env), xa_mtp_pat_syms(vec![pat], sc))
+        } else {
+            xa_mod_pat_eval(pat, None, env, sc, None)
+        };
+        let npat = head(pr);
+        let psc = tail(pr);
+        if (al_truthy(&(is_if)) && pairp(rest)) {
+            cons(
+                head(f),
+                cons(
+                    npat,
+                    cons(
+                        nscrut,
+                        cons(xa_mtp_sub(head(rest), psc, mlex, env, tpset), xa_mtp_list(tail(rest), sc, mlex, env, tpset))
+                    )
+                )
+            )
+        } else {
+            cons(head(f), cons(npat, cons(nscrut, xa_mtp_list(rest, psc, mlex, env, tpset))))
+        }
+    }
+}
+
 /// Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 /// type annotations and leaving binders, quotes, and decls intact.
 pub fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
@@ -3047,6 +3122,10 @@ pub fn xa_mtp_expr_tp(f: Val, sc: Val, mlex: Val, env: Val, tpset: Val) -> Val {
             xa_mtp_lambda(f, sc, mlex, env, tpset)
         } else if ((hn == "bind") || (hn == "mv-let")) {
             xa_mtp_bind_form(f, sc, mlex, env, tpset)
+        } else if ((hn == "if-some") || (hn == "when-some")) {
+            xa_mtp_some_form(f, (hn == "if-some"), sc, mlex, env, tpset)
+        } else if ((hn == "if-match") || (hn == "when-match")) {
+            xa_mtp_ifmatch_form(f, (hn == "if-match"), sc, mlex, env, tpset)
         } else if ((hn == "def") ||
             (hn == "defun") ||
             (hn == "def-") ||

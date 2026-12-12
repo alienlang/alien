@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 127 fns, 0 structs | 11 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1267,6 +1267,89 @@ def xa_umac_fmr_clr(rcls, sc, mode, wk):
             else:
                 return xa_umac_fmr_clr(tail(rcls), sc, mode, cons([1, head(cl)], xa_umac_fmr_xs(tail(cl), nsc, cons([2, xa_umac_fw_len(cl, 0), None], wk))))
 
+# Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+# local
+def xa_umac_fmr_sbn(bs, osc, nsc, racc, nb, rest, isif, lenx, wk):
+    if (bs is None):
+        return xa_rev_prepend(
+            racc,
+            cons(
+                [2, nb, None],
+                (
+                    cons([0, head(rest), nsc], xa_umac_fmr_xs(tail(rest), osc, cons([2, lenx, None], wk)))
+                    if (al_truthy(isif) and pairp(rest))
+                    else xa_umac_fmr_xs(rest, nsc, cons([2, lenx, None], wk))
+                )
+            )
+        )
+    else:
+        b = head(bs)
+        if (pairp(b) and al_num_eq(xa_umac_fw_len(b, 0), 2)):
+            return xa_umac_fmr_sbn(tail(bs), osc, xa_umac_fw_bind_one(head(b), nsc), cons([2, 2, None], cons([0, nth(1, b), nsc], cons([1, head(b)], racc))), al_wrap((nb + 1)), rest, isif, lenx, wk)
+        else:
+            return xa_umac_fmr_sbn(tail(bs), osc, xa_umac_fw_bind_one(b, nsc), cons([1, b], racc), al_wrap((nb + 1)), rest, isif, lenx, wk)
+
+# Queue `if-some`/`when-some` onto the module-output resolution stack.
+# local
+def xa_umac_fmr_some(x, isif, sc, wk):
+    lx = xa_umac_fw_len(x, 0)
+    if ((lx < 3) or (pairp(nth(1, x)) is None)):
+        return cons([1, x], wk)
+    else:
+        sp = nth(1, x)
+        rest = tail(tail(x))
+        if (symbolp(head(sp)) and al_num_eq(xa_umac_fw_len(sp, 0), 2)):
+            bsc = xa_umac_fw_bind_one(head(sp), sc)
+            return cons(
+                [1, head(x)],
+                cons(
+                    [1, head(sp)],
+                    cons(
+                        [0, nth(1, sp), sc],
+                        cons(
+                            [2, 2, None],
+                            (
+                                cons([0, head(rest), bsc], xa_umac_fmr_xs(tail(rest), sc, cons([2, lx, None], wk)))
+                                if (al_truthy(isif) and pairp(rest))
+                                else xa_umac_fmr_xs(rest, bsc, cons([2, lx, None], wk))
+                            )
+                        )
+                    )
+                )
+            )
+        elif (xa_umac_fw_len(sp, 0) >= 0):
+            return xa_umac_fmr_sbn(sp, sc, sc, [[1, head(x)]], 0, rest, isif, lx, wk)
+        else:
+            return cons([1, x], wk)
+
+# Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+# local
+def xa_umac_fmr_ifm(x, isif, sc, wk):
+    lx = xa_umac_fw_len(x, 0)
+    if (lx < 4):
+        return cons([1, x], wk)
+    else:
+        pat = nth(1, x)
+        psc = xa_umac_fw_pat_lex(nth(1, x), sc)
+        rest = tail(tail(tail(x)))
+        if (psc is None):
+            return None
+        else:
+            return cons(
+                [1, head(x)],
+                cons(
+                    [1, pat],
+                    cons(
+                        [0, nth(2, x), sc],
+                        (
+                            cons([0, head(rest), psc], xa_umac_fmr_xs(tail(rest), sc, cons([2, lx, None], wk)))
+                            if (al_truthy(isif) and pairp(rest))
+                            else xa_umac_fmr_xs(rest, psc, cons([2, lx, None], wk))
+                        )
+                    )
+                )
+            )
+
 # Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 # local
 def xa_umac_fmr_form(x, hn, sc, wk):
@@ -1336,6 +1419,10 @@ def xa_umac_fmr_form(x, hn, sc, wk):
             )
         else:
             return cons([1, x], wk)
+    elif (al_equal(hn, "if-some") or al_equal(hn, "when-some")):
+        return xa_umac_fmr_some(x, al_equal(hn, "if-some"), sc, wk)
+    elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
+        return xa_umac_fmr_ifm(x, al_equal(hn, "if-match"), sc, wk)
     elif (al_equal(hn, "def") or
         al_equal(hn, "defun") or
         al_equal(hn, "def-") or

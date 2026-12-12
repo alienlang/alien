@@ -1928,18 +1928,23 @@ pub fn xa_gtyp_eval_discard_args(args: Val, env: Val, kstk: Val, state: Val, dyn
     }
 }
 
-/// Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
-/// `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
-/// unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
-/// trusting a pure callback never leaves through it.
+/// Types `(catch-return body...)` and `(return-val e)` (`hn`): in gradual mode both return `any`, while under
+/// `--strict-types` `return-val` returns bottom `"__err__"` (never returns normally) and `catch-return` returns opaque
+/// `"__unk__"` so a dynamic `return-val` cannot forge a nominal, typed pid, or scalar return. The escaped value is
+/// always checked as an `any` argument (`xa-gtyp-chk-any-args`).
 pub fn xa_gtyp_eval_escape(hn: Val, args: Val, env: Val, kstk: Val, state: Val, dyn_: Val) -> Val {
+    let ret = if al_truthy(&(state[10])) {
+        (if (hn == "return-val") { "__err__" } else { "__unk__" })
+    } else {
+        None
+    };
     if args.is_none() {
-        xa_gtyp_cont(None, env, kstk, state, dyn_)
+        xa_gtyp_cont(ret, env, kstk, state, dyn_)
     } else {
         xa_gtyp_eval(
             head(args),
             env,
-            cons(vec![4, xa_gtyp_push_pairs_env(tail(args), env), true, vec![12, None, env, hn]], kstk),
+            cons(vec![4, xa_gtyp_push_pairs_env(tail(args), env), true, vec![12, ret, env, hn]], kstk),
             state,
             dyn_
         )

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 249 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -358,6 +358,8 @@ function xaRefFvBinderHeadP(s) {
     "par-let",
     "bind",
     "mv-let",
+    "if-some",
+    "when-some",
     "case",
     "match",
     "recv-match",
@@ -591,6 +593,13 @@ function xaRefFvPushBinder(e, sc, tn, rem) {
     return xaRefFvPushBndSpecs(bs, sc, null, tn, xaRefFvPushInits(bs, sc, xaRefFvPushBody(tail(tail(e)), nsc, rem)));
   } else if (al_equal(hs, "let*")) {
     return xaRefFvPushBndSpecs(bs, sc, true, tn, xaRefFvPushInitsSeq(bs, sc, xaRefFvPushBody(tail(tail(e)), nsc, rem)));
+  } else if ((al_equal(hs, "if-some") || al_equal(hs, "when-some"))) {
+    const sbs = ((pairp(bs) && symbolp(head(bs))) ? [bs] : bs);
+    const snsc = xaRefFvAddNames(sbs, sc);
+    const rest = tail(tail(e));
+    const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
+    return xaRefFvPushBndSpecs(sbs, sc, true, tn, xaRefFvPushInitsSeq(sbs, sc, xaRefFvPushBody(thenEs, snsc, xaRefFvPushBody(elseEs, sc, rem))));
   } else if ((al_equal(hs, "bind") || al_equal(hs, "mv-let"))) {
     return xaRefFvPushVarSpecs(bs, nsc, tn, cons(cons(xaNthSafe(2n, e), sc), xaRefFvPushBody(tail(tail(tail(e))), nsc, rem)));
   } else if (al_equal(hs, "cond")) {
@@ -1309,6 +1318,13 @@ function xaRefHyChkNode(x, hs, env, rtab, tn) {
     return xaRefHyChkLetBnds(xaNthSafe(1n, x), hs, head(env), rtab, tn, tail(env));
   } else if (al_equal(hs, "let*")) {
     return xaRefHyChkSeqBnds(xaNthSafe(1n, x), head(env), rtab, tn, tail(env));
+  } else if (al_truthy(xaStrIn(hs, "if-some", "when-some"))) {
+    const bs = xaNthSafe(1n, x);
+    if ((pairp(bs) && pairp(head(bs)))) {
+      return xaRefHyChkSeqBnds(bs, head(env), rtab, tn, tail(env));
+    } else {
+      return true;
+    }
   } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
     return xaRefHyChkVars(xaNthSafe(1n, x), hs, xaRefFvAddNames(xaNthSafe(1n, x), head(env)), rtab, tn, tail(env));
   } else {
@@ -1320,8 +1336,8 @@ function xaRefHyChkNode(x, hs, env, rtab, tn) {
  * Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
  * with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
  * parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
- * binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
- * inside a generic record alias's field spec nothing else did until a use expanded it.
+ * / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+ * (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
  */
 function xaRefTpChkNode(x, hs, tps, rtab, tn) {
   if ((al_equal(hs, "lambda") && al_truthy(xaRefLamFormP(x)))) {
@@ -1337,6 +1353,13 @@ function xaRefTpChkNode(x, hs, tps, rtab, tn) {
     );
   } else if (al_truthy(xaStrIn(hs, "let", "let*", "par-let"))) {
     return xaRefTpChkBnds(xaNthSafe(1n, x), tps, rtab, tn);
+  } else if (al_truthy(xaStrIn(hs, "if-some", "when-some"))) {
+    const bs = xaNthSafe(1n, x);
+    if ((pairp(bs) && pairp(head(bs)))) {
+      return xaRefTpChkBnds(bs, tps, rtab, tn);
+    } else {
+      return true;
+    }
   } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
     return xaRefTpChkSpecs(xaNthSafe(1n, x), tps, rtab, tn);
   } else {
@@ -1596,6 +1619,13 @@ function xaRefHyPush(x, hs, env, tn, stk) {
     return xaRefHyPushBndSpecs(xaNthSafe(1n, x), env, null, tn, xaRefHyPushInits(xaNthSafe(1n, x), env, xaRefHyPushList(xaRefTail(2n, x), xaRefHyEnvAdd(xaNthSafe(1n, x), env), stk)));
   } else if (al_equal(hs, "let*")) {
     return xaRefHyPushBndSpecs(xaNthSafe(1n, x), env, true, tn, xaRefHyPushSeq(xaNthSafe(1n, x), env, xaRefTail(2n, x), stk));
+  } else if (al_truthy(xaStrIn(hs, "if-some", "when-some"))) {
+    const bs0 = xaNthSafe(1n, x);
+    const sbs = ((pairp(bs0) && symbolp(head(bs0))) ? [bs0] : bs0);
+    const rest = xaRefTail(2n, x);
+    const thenEs = (al_equal(hs, "if-some") ? (pairp(rest) ? [head(rest)] : null) : rest);
+    const elseEs = ((al_equal(hs, "if-some") && pairp(rest)) ? tail(rest) : null);
+    return xaRefHyPushBndSpecs(sbs, env, true, tn, xaRefHyPushSeq(sbs, env, thenEs, xaRefHyPushList(elseEs, env, stk)));
   } else if (al_equal(hs, "lambda")) {
     return xaRefHyPushLam(x, env, tn, stk);
   } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
@@ -2761,8 +2791,66 @@ function xaRefRwBindForm(node, hn, rtab, tnames, tps) {
 }
 
 /**
- * Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
- * own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+ * Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+ * still short-circuits to `else` and later initializers never see an unvalidated value.
+ */
+function xaRefRwSomeBnds(bnds, who, rtab, tnames, tps, bacc, chg) {
+  if ((pairp(bnds) === null)) {
+    return cons(reverse(bacc), chg);
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) &&
+      al_truthy(xaProperListP(b)) &&
+      al_equal(xaListLen(b), 2n) &&
+      pairp(head(b)) &&
+      al_truthy(xaProperListP(head(b))) &&
+      al_equal(xaListLen(head(b)), 2n) &&
+      symbolp(head(head(b))) &&
+      (!(head(head(b)) === null)))) {
+      const nm = head(head(b));
+      const r = xaRefTypePred(nth(1n, head(b)), nm, rtab, tnames, tps, who);
+      if ((r === null)) {
+        return xaRefRwSomeBnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg);
+      } else {
+        const wrapped = [
+          sym("let"),
+          [[sym("__xa_sv"), nth(1n, b)]],
+          [
+            sym("if"),
+            [sym("__xa_b_null"), sym("__xa_sv")],
+            null,
+            [sym("let"), [[[nm, head(r)], sym("__xa_sv")]], xaRefMkAssert(tail(r), who, nm), nm]
+          ]
+        ];
+        return xaRefRwSomeBnds(tail(bnds), who, rtab, tnames, tps, cons([[nm, head(r)], wrapped], bacc), true);
+      }
+    } else {
+      return xaRefRwSomeBnds(tail(bnds), who, rtab, tnames, tps, cons(b, bacc), chg);
+    }
+  }
+}
+
+/** Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim. */
+function xaRefRwSomeForm(node, hn, rtab, tnames, tps) {
+  if (((xaProperListP(node) === null) ||
+    (xaListLen(node) < 3n) ||
+    (pairp(nth(1n, node)) === null) ||
+    (xaProperListP(nth(1n, node)) === null) ||
+    (pairp(head(nth(1n, node))) === null))) {
+    return node;
+  } else {
+    const r = xaRefRwSomeBnds(nth(1n, node), hn, rtab, tnames, tps, null, null);
+    if ((tail(r) === null)) {
+      return node;
+    } else {
+      return cons(head(node), cons(head(r), tail(tail(node))));
+    }
+  }
+}
+
+/**
+ * Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+ * after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
  * parameters in scope, which a binder's type names as the parameter, never as a refined alias.
  */
 function xaRefLamFix(node, rtab, tnames, tps) {
@@ -2772,6 +2860,8 @@ function xaRefLamFix(node, rtab, tnames, tps) {
     const hn = xaRefLow(head(node));
     if (al_truthy(xaStrIn(hn, "let", "let*", "par-let"))) {
       return xaRefRwLetForm(node, hn, rtab, tnames, tps);
+    } else if (al_truthy(xaStrIn(hn, "if-some", "when-some"))) {
+      return xaRefRwSomeForm(node, hn, rtab, tnames, tps);
     } else if (al_truthy(xaStrIn(hn, "bind", "mv-let"))) {
       return xaRefRwBindForm(node, hn, rtab, tnames, tps);
     } else {
@@ -3138,7 +3228,7 @@ function xaRefHasUpperP(s, i, n) {
 
 /**
  * Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
- * 1 quote/quasiquote, 2 lambda, 3 let/let* /par-let, 4 bind/mv-let, 0 other.
+ * 1 quote/quasiquote, 2 lambda, 3 let/let* /par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
  */
 function xaRefLamHeadKind(c) {
   if (((c === null) || (!symbolp(c)))) {
@@ -3151,6 +3241,8 @@ function xaRefLamHeadKind(c) {
     return 3n;
   } else if ((al_eq(c, sym("bind")) || al_eq(c, sym("mv-let")))) {
     return 4n;
+  } else if ((al_eq(c, sym("if-some")) || al_eq(c, sym("when-some")))) {
+    return 5n;
   } else {
     const s = al_str(c);
     const n = al_len(s);
@@ -3164,6 +3256,8 @@ function xaRefLamHeadKind(c) {
         return 3n;
       } else if (al_truthy(xaStrIn(hs, "bind", "mv-let"))) {
         return 4n;
+      } else if (al_truthy(xaStrIn(hs, "if-some", "when-some"))) {
+        return 5n;
       } else {
         return 0n;
       }
@@ -3244,6 +3338,12 @@ function xaRefNodeRefinedP(x, hk) {
     return (
       pairp(tail(tail(x)))
         ? (pairp(tail(tail(tail(x)))) ? xaRefBindersRefinedP(nth(1n, x)) : null)
+        : null
+    );
+  } else if ((hk === 5n)) {
+    return (
+      pairp(tail(tail(x)))
+        ? (pairp(nth(1n, x)) ? (pairp(head(nth(1n, x))) ? xaRefBndsRefinedP(nth(1n, x)) : null) : null)
         : null
     );
   } else {

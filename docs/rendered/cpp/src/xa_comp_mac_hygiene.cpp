@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -419,6 +419,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_mod_rw_some_ents(auto bs, auto lex, auto env, auto acc);
 [[nodiscard]] AlVal xa_mod_pat_list(auto xs, auto env, auto pvars, auto kstk);
 [[nodiscard]] AlVal xa_mod_pat_cont(auto val, auto pvars, auto env, auto kstk);
+[[nodiscard]] AlVal xa_mod_rw_bnd_pair(auto b, auto lex, auto tpset, auto env);
 [[nodiscard]] AlVal xa_mfl_expr(auto e, auto fl, auto fv, auto acc);
 [[nodiscard]] AlVal xa_mtp_hole_p(auto x);
 [[nodiscard]] AlVal xa_mtp_hole(auto x, auto mlex, auto env);
@@ -2456,16 +2457,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto b = al_head(bs);
     const auto lhs = al_if(al_is_pair(b), [&]() { return al_head(b); }, [&]() { return nullptr; });
     const auto x = al_if(al_is_pair(lhs), [&]() { return al_head(lhs); }, [&]() { return lhs; });
-    const auto nlhs = [&]() -> AlVal {
-      if (al_is_pair(lhs) && al_is_pair(al_tail(lhs))) {
-        return al_list(
-          al_head(lhs),
-          xa_mod_rw_type(al_nth(int64_t{1}, lhs), xa_nth_safe(int64_t{11}, env), env)
-        );
-      } else {
-        return lhs;
-      }
-    }();
+    const auto nlhs = xa_mod_rw_bnd_pair(b, lex, nullptr, env);
     const auto nb = al_if(al_is_pair(b), [&]() { return al_cons(nlhs, xa_mod_rw_exprs(al_tail(b), lex, env)); }, [&]() { return b; });
     return xa_mod_rw_some_ents(
       al_tail(bs),
@@ -4057,6 +4049,60 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+[[nodiscard]] AlVal xa_mtp_some_form(auto f, auto is_if, auto sc, auto mlex, auto env, auto tpset) {
+  if (al_is_null(al_is_pair(al_tail(f)))) {
+    return xa_mtp_opaque(f, mlex, env);
+  } else {
+    const auto spec = al_nth(int64_t{1}, f);
+    const auto rest = al_tail(al_tail(f));
+    if (al_truthy(xa_mtp_hole_p(spec))) {
+      return al_cons(al_head(f), al_cons(xa_mtp_hole(spec, mlex, env), xa_mtp_list(rest, sc, mlex, env, tpset)));
+    } else if (al_is_pair(spec) &&
+      (al_is_sym(al_head(spec)) || al_truthy(xa_mtp_hole_p(al_head(spec)))) &&
+      al_truthy(xa_proper_list_p(spec)) &&
+      al_equal(xa_list_len(spec), int64_t{2})) {
+      const auto br = xa_mtp_bnds_loop(al_list(spec), sc, true, sc, mlex, env, tpset, nullptr);
+      const auto nspec = al_head(al_head(br));
+      const auto bsc = al_tail(br);
+      if (al_truthy(is_if) && al_is_pair(rest)) {
+        return al_cons(al_head(f), al_cons(nspec, al_cons(xa_mtp_sub(al_head(rest), bsc, mlex, env, tpset), xa_mtp_list(al_tail(rest), sc, mlex, env, tpset))));
+      } else {
+        return al_cons(al_head(f), al_cons(nspec, xa_mtp_list(rest, bsc, mlex, env, tpset)));
+      }
+    } else if (al_is_pair(spec) && al_truthy(xa_mtp_bnds_ok(spec))) {
+      const auto br = xa_mtp_bnds_loop(spec, sc, true, sc, mlex, env, tpset, nullptr);
+      const auto bsc = al_tail(br);
+      if (al_truthy(is_if) && al_is_pair(rest)) {
+        return al_cons(al_head(f), al_cons(al_head(br), al_cons(xa_mtp_sub(al_head(rest), bsc, mlex, env, tpset), xa_mtp_list(al_tail(rest), sc, mlex, env, tpset))));
+      } else {
+        return al_cons(al_head(f), al_cons(al_head(br), xa_mtp_list(rest, bsc, mlex, env, tpset)));
+      }
+    } else {
+      return xa_mtp_opaque(f, mlex, env);
+    }
+  }
+}
+
+/// Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+[[nodiscard]] AlVal xa_mtp_ifmatch_form(auto f, auto is_if, auto sc, auto mlex, auto env, auto tpset) {
+  if (al_is_null(al_is_pair(al_tail(f))) || al_is_null(al_is_pair(al_tail(al_tail(f))))) {
+    return xa_mtp_opaque(f, mlex, env);
+  } else {
+    const auto pat = al_nth(int64_t{1}, f);
+    const auto nscrut = xa_mtp_sub(al_nth(int64_t{2}, f), sc, mlex, env, tpset);
+    const auto rest = al_tail(al_tail(al_tail(f)));
+    const auto pr = al_if(al_truthy(xa_mtp_pat_has_hole(al_list(pat))), [&]() { return al_cons(xa_mtp_opaque(pat, mlex, env), xa_mtp_pat_syms(al_list(pat), sc)); }, [&]() { return xa_mod_pat_eval(pat, nullptr, env, sc, nullptr); });
+    const auto npat = al_head(pr);
+    const auto psc = al_tail(pr);
+    if (al_truthy(is_if) && al_is_pair(rest)) {
+      return al_cons(al_head(f), al_cons(npat, al_cons(nscrut, al_cons(xa_mtp_sub(al_head(rest), psc, mlex, env, tpset), xa_mtp_list(al_tail(rest), sc, mlex, env, tpset)))));
+    } else {
+      return al_cons(al_head(f), al_cons(npat, al_cons(nscrut, xa_mtp_list(rest, psc, mlex, env, tpset))));
+    }
+  }
+}
+
 /// Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 /// type annotations and leaving binders, quotes, and decls intact.
 [[nodiscard]] AlVal xa_mtp_expr_tp(auto f, auto sc, auto mlex, auto env, auto tpset) {
@@ -4093,6 +4139,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       return xa_mtp_lambda(f, sc, mlex, env, tpset);
     } else if (al_equal(hn, "bind") || al_equal(hn, "mv-let")) {
       return xa_mtp_bind_form(f, sc, mlex, env, tpset);
+    } else if (al_equal(hn, "if-some") || al_equal(hn, "when-some")) {
+      return xa_mtp_some_form(f, al_equal(hn, "if-some"), sc, mlex, env, tpset);
+    } else if (al_equal(hn, "if-match") || al_equal(hn, "when-match")) {
+      return xa_mtp_ifmatch_form(f, al_equal(hn, "if-match"), sc, mlex, env, tpset);
     } else if (al_equal(hn, "def") ||
       al_equal(hn, "defun") ||
       al_equal(hn, "def-") ||

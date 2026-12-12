@@ -320734,7 +320734,7 @@ RH U2 ^ !RH0 xA8w
          ((> n 3) (error "if-some: expected at most 1 else expression"))
          (t (xa-mpat-if-some "if-some" (car args) (nth 1 args) (if (equal n 3) (nth 2 args) nil) gid))))
       ((equal hn "when-some")
-       (if (< n 1)
+       (if (< n 2)
          (error "when-some: expected (var expr) or ((var expr) ...) with valid variable symbols")
          (xa-mpat-if-some "when-some" (car args) (xa-mac-mk-progn (cdr args)) nil gid)))
       ((equal hn "if-match")
@@ -320744,7 +320744,7 @@ RH U2 ^ !RH0 xA8w
                  (list '__xa_msyn (if (equal n 4) (nth 3 args) nil)))
            gid)))
       (t
-       (if (< n 2)
+       (if (< n 3)
          (error "when-match: expected (when-match pattern expr body ...)")
          (cons (list 'match (nth 1 args) (list (car args) (xa-mac-mk-progn (cdr (cdr args)))) (list '__xa_msyn nil))
            gid))))))
@@ -325350,7 +325350,7 @@ RH U2 ^ !RH0 xA8w
     (let* ((b (car bs))
            (lhs (if (pairp b) (car b) nil))
            (x (if (pairp lhs) (car lhs) lhs))
-           (nlhs (if (and (pairp lhs) (pairp (cdr lhs))) (list (car lhs) (xa-mod-rw-type (nth 1 lhs) (xa-nth-safe 11 env) env)) lhs))
+           (nlhs (xa-mod-rw-bnd-pair b lex nil env))
            (nb (if (pairp b) (cons nlhs (xa-mod-rw-exprs (cdr b) lex env)) b)))
       (xa-mod-rw-some-ents (cdr bs) (if (and (symbolp x) (not (null x))) (xa-avl-put (string-downcase (str x)) t lex) lex) env
         (cons nb acc)))))
@@ -326218,6 +326218,50 @@ RH U2 ^ !RH0 xA8w
           r))
       r)))
 
+;; Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
+(def xa-mtp-some-form (f is-if sc mlex env tpset)
+  (if (null (pairp (cdr f)))
+    (xa-mtp-opaque f mlex env)
+    (let ((spec (nth 1 f))
+          (rest (cdr (cdr f))))
+      (cond
+        ((xa-mtp-hole-p spec)
+         (cons (car f) (cons (xa-mtp-hole spec mlex env) (xa-mtp-list rest sc mlex env tpset))))
+        ((and (pairp spec) (or (symbolp (car spec)) (xa-mtp-hole-p (car spec)))
+              (xa-proper-list-p spec) (equal (xa-list-len spec) 2))
+         (let* ((br (xa-mtp-bnds-loop (list spec) sc t sc mlex env tpset nil))
+                (nspec (car (car br)))
+                (bsc (cdr br)))
+           (if (and is-if (pairp rest))
+             (cons (car f) (cons nspec (cons (xa-mtp-sub (car rest) bsc mlex env tpset)
+                                         (xa-mtp-list (cdr rest) sc mlex env tpset))))
+             (cons (car f) (cons nspec (xa-mtp-list rest bsc mlex env tpset))))))
+        ((and (pairp spec) (xa-mtp-bnds-ok spec))
+         (let* ((br (xa-mtp-bnds-loop spec sc t sc mlex env tpset nil))
+                (bsc (cdr br)))
+           (if (and is-if (pairp rest))
+             (cons (car f) (cons (car br) (cons (xa-mtp-sub (car rest) bsc mlex env tpset)
+                                            (xa-mtp-list (cdr rest) sc mlex env tpset))))
+             (cons (car f) (cons (car br) (xa-mtp-list rest bsc mlex env tpset))))))
+        (t (xa-mtp-opaque f mlex env))))))
+
+;; Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
+(def xa-mtp-ifmatch-form (f is-if sc mlex env tpset)
+  (if (or (null (pairp (cdr f))) (null (pairp (cdr (cdr f)))))
+    (xa-mtp-opaque f mlex env)
+    (let* ((pat (nth 1 f))
+           (nscrut (xa-mtp-sub (nth 2 f) sc mlex env tpset))
+           (rest (cdr (cdr (cdr f))))
+           (pr (if (xa-mtp-pat-has-hole (list pat))
+                 (cons (xa-mtp-opaque pat mlex env) (xa-mtp-pat-syms (list pat) sc))
+                 (xa-mod-pat-eval pat nil env sc nil)))
+           (npat (car pr))
+           (psc (cdr pr)))
+      (if (and is-if (pairp rest))
+        (cons (car f) (cons npat (cons nscrut (cons (xa-mtp-sub (car rest) psc mlex env tpset)
+                                                (xa-mtp-list (cdr rest) sc mlex env tpset)))))
+        (cons (car f) (cons npat (cons nscrut (xa-mtp-list rest psc mlex env tpset))))))))
+
 ;; Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 ;; type annotations and leaving binders, quotes, and decls intact.
 (def xa-mtp-expr-tp (f sc mlex env tpset)
@@ -326240,6 +326284,8 @@ RH U2 ^ !RH0 xA8w
          ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xa-mtp-let f sc mlex env tpset))
          ((equal hn "lambda") (xa-mtp-lambda f sc mlex env tpset))
          ((or (equal hn "bind") (equal hn "mv-let")) (xa-mtp-bind-form f sc mlex env tpset))
+         ((or (equal hn "if-some") (equal hn "when-some")) (xa-mtp-some-form f (equal hn "if-some") sc mlex env tpset))
+         ((or (equal hn "if-match") (equal hn "when-match")) (xa-mtp-ifmatch-form f (equal hn "if-match") sc mlex env tpset))
          ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
           (xa-mtp-def f sc mlex env tpset))
          ((equal hn "cond")
@@ -355124,7 +355170,16 @@ RH U2 ^ !RH0 xA8w
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil)))
           (if (or (null declt) (equal st "__err__"))
             (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
-            (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+            (let* ((dst (xa-gtyp-deref st (car dyn)))
+                   (_sa (if (and (vec-ref state 10) (null dst) (null (xa-gtyp-ea-p declt)))
+                          (error
+                            (cat "Type error in "
+                              (cat (vec-ref state 0)
+                                (cat ": bind variable "
+                                  (cat nm (cat " expected " (cat (xa-gtyp-fmt-eval declt (car dyn) nil) ", got any")))))))
+                          t))
+                   (_pe (xa-gtyp-strict-pid-chk-erasure (cat "bind " nm) (list st) (list declt) state dyn))
+                   (_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
                    (_nt (xa-nt-gchk-refined st declt state dyn))
                    (ur (xa-gtyp-unify-one st declt dyn)))
               (if (car ur)
@@ -355144,7 +355199,8 @@ RH U2 ^ !RH0 xA8w
 
 ;; Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
 ;; any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
-;; annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+;; annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type; under
+;; `--strict-types`, no typed binder accepts an `any` producer.
 (def xa-gtyp-bind-mvlet-any (vars prod env state dyn)
   (if (null vars)
     (cons env dyn)
@@ -355157,7 +355213,9 @@ RH U2 ^ !RH0 xA8w
                (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
                (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
                (_nt (if (equal prod "__err__") t (xa-nt-gchk-refined nil declt state dyn)))
-               (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
+               (_c (if (and (not (equal prod "__err__"))
+                            (or (xa-gtyp-eff-cast-bad-p declt (car dyn))
+                                (and (vec-ref state 10) (not (null declt)) (null (xa-gtyp-ea-p declt)))))
                      (error
                        (cat "Type error in "
                          (cat (vec-ref state 0)
@@ -355165,7 +355223,11 @@ RH U2 ^ !RH0 xA8w
                              (cat nm (cat " expected " (cat (xa-gtyp-fmt-eval declt (car dyn) nil) ", got any")))))))
                      t)))
           (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm declt env) state dyn))
-        (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm nil env) state dyn)))))
+        (xa-gtyp-bind-mvlet-any (cdr vars) prod
+          (xa-gtyp-env-put nm
+            (if (and (vec-ref state 10) (null prod) (null (xa-gtyp-curfn-untyped-p state))) "__unk__" nil)
+            env)
+          state dyn)))))
 
 ;; Type-checks `mv-let`/`bind` binders against producer type `pt`, enforcing slot arity on typed `bind`, declared
 ;; `-> (values ...)`, and `--strict-types` while keeping legacy untyped nil-padding semantics intact.
@@ -357095,14 +357157,15 @@ RH U2 ^ !RH0 xA8w
     (xa-gtyp-cont nil env kstk state dyn)
     (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
 
-;; Types `(catch-return body...)` and `(return-val e)` (`hn`) as `any`: `return-val` unwinds to the dynamically nearest
-;; `catch-return`, even one in a caller, so the value either hands over (the last body form, `e`) escapes into an
-;; unknown result and is checked as an `any` argument (`xa-gtyp-chk-any-args`): a function taking a refined newtype or
-;; trusting a pure callback never leaves through it.
+;; Types `(catch-return body...)` and `(return-val e)` (`hn`): in gradual mode both return `any`, while under
+;; `--strict-types` `return-val` returns bottom `"__err__"` (never returns normally) and `catch-return` returns opaque
+;; `"__unk__"` so a dynamic `return-val` cannot forge a nominal, typed pid, or scalar return. The escaped value is
+;; always checked as an `any` argument (`xa-gtyp-chk-any-args`).
 (def xa-gtyp-eval-escape (hn args env kstk state dyn)
-  (if (null args)
-    (xa-gtyp-cont nil env kstk state dyn)
-    (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 nil env hn)) kstk) state dyn)))
+  (let ((ret (if (vec-ref state 10) (if (equal hn "return-val") "__err__" "__unk__") nil)))
+    (if (null args)
+      (xa-gtyp-cont ret env kstk state dyn)
+      (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t (vec 12 ret env hn)) kstk) state dyn))))
 
 ;; `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
 ;; emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
@@ -360595,6 +360658,8 @@ RH U2 ^ !RH0 xA8w
                (t (list fps nil dyn nil)))))
           ((and (> npre 0) (<= npre want))
            (list (xa-append-fast pvals (xa-gtyp-drop-n npre fps)) nil dyn nil))
+          ((and sp (> npre want))
+           (list pvals porig dyn t))
           (t (list fps nil dyn nil)))))))
 
 ;; True when `(apply f ...)` has no prefix arguments and a spread tail statically known to be empty (`nil`, `'()`,
@@ -360617,7 +360682,8 @@ RH U2 ^ !RH0 xA8w
 ;; Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
 ;; `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
 ;; obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
-;; `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
+;; `--strict-types`, reconstructs positional arg types under `--strict-types` (when typed pids participate or the
+;; callee parameters are concrete), and checks claims/effects.
 (def xa-gtyp-eval-apply-like (hn args_orig arg_vals env state dyn)
   (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn))))
     (cond
@@ -360656,10 +360722,15 @@ RH U2 ^ !RH0 xA8w
              (cat ": cannot "
                (cat hn " untyped callable to typed (pid ...) argument under --strict-types"))))))
       ((and (pairp ft0) (equal (car ft0) "fn"))
-       (let* ((strict-pid-args (and (vec-ref state 10) (xa-gtyp-any-typed-pid-p (cdr arg_vals) (car dyn))))
+       (let* ((sp (vec-ref state 10))
+              (strict-pid-args (and sp (xa-gtyp-any-typed-pid-p (cdr arg_vals) (car dyn))))
               (strict-pid (or strict-pid-args
-                              (and (vec-ref state 10) (xa-gtyp-any-typed-pid-p (nth 1 ft0) (car dyn)))
-                              (and (vec-ref state 10) (xa-gtyp-type-has-tp-p (list "values" (nth 1 ft0)) (car dyn)))))
+                              (and sp (xa-gtyp-any-typed-pid-p (nth 1 ft0) (car dyn)))
+                              (and sp (xa-gtyp-type-has-tp-p (list "values" (nth 1 ft0)) (car dyn)))))
+              (has-vn (xa-vlu-type-has-vn-p ft0 (car dyn)))
+              (is-rest (and (pairp args_orig) (symbolp (car args_orig)) (not (null (car args_orig)))
+                            (not (null (xa-sb-get (cat " ?rest:" (str (car args_orig))) (vec-ref state 3))))))
+              (strict-mono (and sp (null has-vn) (null is-rest) (null (xa-gtyp-has-uv-ge-p (nth 1 ft0) 0 (car dyn)))))
               (_pe (if (and strict-pid-args
                             (xa-gtyp-type-has-bare-pid-p (list "values" (nth 1 ft0)) (car dyn)))
                      (error
@@ -360679,7 +360750,7 @@ RH U2 ^ !RH0 xA8w
                      (if (nth 3 ap)
                        (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
                        (let* ((tl (xa-gtyp-deref (cdr (xa-gtyp-split-last (cdr arg_vals) nil)) (car dyn)))
-                              (_rt (if (and (vec-ref state 10) (pairp tl) (equal (car tl) "tp"))
+                              (_rt (if (and sp (pairp tl) (equal (car tl) "tp"))
                                      (error
                                        (cat "Type error in "
                                          (cat (vec-ref state 0)
@@ -360690,8 +360761,14 @@ RH U2 ^ !RH0 xA8w
                                      t))
                               (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
-                  ((xa-vlu-type-has-vn-p ft0 (car dyn))
+                  (has-vn
                    (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
+                  (strict-mono
+                   (let ((ap (xa-gtyp-apply-args ft0 (cdr arg_vals) rem-orig env state dyn)))
+                     (if (nth 3 ap)
+                       (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state (nth 2 ap))
+                       (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
+                         (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
                   (t
                    (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state dyn)))
                      (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1))))))
@@ -380553,7 +380630,7 @@ RH U2 ^ !RH0 xA8w
 ;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
 ;; their expression positions are scanned (a `case` key and a `match` pattern are data, never references).
 (def xa-ref-fv-binder-head-p (s)
-  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "case" "match" "recv-match" "cond"))
+  (xa-str-in s "let" "let*" "lambda" "par-let" "bind" "mv-let" "if-some" "when-some" "case" "match" "recv-match" "cond"))
 
 ;; Heads whose sub-expression the free-variable scan skips: `quote` and a vector literal, whose data are not
 ;; expressions at all (a `quasiquote` template is data too, but its holes are code: `xa-ref-qq-code`). Every other form,
@@ -380700,6 +380777,15 @@ RH U2 ^ !RH0 xA8w
       ((equal hs "let*")
        (xa-ref-fv-push-bnd-specs bs sc t tn
          (xa-ref-fv-push-inits-seq bs sc (xa-ref-fv-push-body (cdr (cdr e)) nsc rem))))
+      ((or (equal hs "if-some") (equal hs "when-some"))
+       (let* ((sbs (if (and (pairp bs) (symbolp (car bs))) (list bs) bs))
+              (snsc (xa-ref-fv-add-names sbs sc))
+              (rest (cdr (cdr e)))
+              (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+              (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+         (xa-ref-fv-push-bnd-specs sbs sc t tn
+           (xa-ref-fv-push-inits-seq sbs sc
+             (xa-ref-fv-push-body then-es snsc (xa-ref-fv-push-body else-es sc rem))))))
       ;; `(bind (vars) producer body...)`: the producer sees the outer scope, the body the binders as well.
       ((or (equal hs "bind") (equal hs "mv-let"))
        (xa-ref-fv-push-var-specs bs nsc tn
@@ -381161,6 +381247,11 @@ RH U2 ^ !RH0 xA8w
        (xa-ref-hy-chk-lam x (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
       ((xa-str-in hs "let" "par-let") (xa-ref-hy-chk-let-bnds (xa-nth-safe 1 x) hs (car env) rtab tn (cdr env)))
       ((equal hs "let*") (xa-ref-hy-chk-seq-bnds (xa-nth-safe 1 x) (car env) rtab tn (cdr env)))
+      ((xa-str-in hs "if-some" "when-some")
+       (let ((bs (xa-nth-safe 1 x)))
+         (if (and (pairp bs) (pairp (car bs)))
+           (xa-ref-hy-chk-seq-bnds bs (car env) rtab tn (cdr env))
+           t)))
       ((xa-str-in hs "bind" "mv-let")
        (xa-ref-hy-chk-vars (xa-nth-safe 1 x) hs (xa-ref-fv-add-names (xa-nth-safe 1 x) (car env)) rtab tn (cdr env)))
       (t t))))
@@ -381168,8 +381259,8 @@ RH U2 ^ !RH0 xA8w
 ;; Rejects a typed binder or `lambda` signature whose refinement spec binds a name of the generic type parameters `tps`,
 ;; with the arity diagnostic of the type application the compiler reads it as (`xa-ref-spec-kind`): a `lambda`'s
 ;; parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
-;; binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check (`xae-t12-sc-chk-node`), and
-;; inside a generic record alias's field spec nothing else did until a use expanded it.
+;; / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
+;; (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
 (def xa-ref-tp-chk-node (x hs tps rtab tn)
   (cond
     ((and (equal hs "lambda") (xa-ref-lam-form-p x))
@@ -381177,6 +381268,9 @@ RH U2 ^ !RH0 xA8w
        (and (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn)
          (or (null (nth 0 sig)) (xa-ref-tp-chk-type (xa-ref-tp-ret-head (nth 1 sig) tn tps) tps rtab tn)))))
     ((xa-str-in hs "let" "let*" "par-let") (xa-ref-tp-chk-bnds (xa-nth-safe 1 x) tps rtab tn))
+    ((xa-str-in hs "if-some" "when-some")
+     (let ((bs (xa-nth-safe 1 x)))
+       (if (and (pairp bs) (pairp (car bs))) (xa-ref-tp-chk-bnds bs tps rtab tn) t)))
     ((xa-str-in hs "bind" "mv-let") (xa-ref-tp-chk-specs (xa-nth-safe 1 x) tps rtab tn))
     (t t)))
 
@@ -381322,6 +381416,14 @@ RH U2 ^ !RH0 xA8w
     ((equal hs "let*")
      (xa-ref-hy-push-bnd-specs (xa-nth-safe 1 x) env t tn
        (xa-ref-hy-push-seq (xa-nth-safe 1 x) env (xa-ref-tail 2 x) stk)))
+    ((xa-str-in hs "if-some" "when-some")
+     (let* ((bs0 (xa-nth-safe 1 x))
+            (sbs (if (and (pairp bs0) (symbolp (car bs0))) (list bs0) bs0))
+            (rest (xa-ref-tail 2 x))
+            (then-es (if (equal hs "if-some") (if (pairp rest) (list (car rest)) nil) rest))
+            (else-es (if (and (equal hs "if-some") (pairp rest)) (cdr rest) nil)))
+       (xa-ref-hy-push-bnd-specs sbs env t tn
+         (xa-ref-hy-push-seq sbs env then-es (xa-ref-hy-push-list else-es env stk)))))
     ((equal hs "lambda") (xa-ref-hy-push-lam x env tn stk))
     ((xa-str-in hs "bind" "mv-let")
      (let ((benv (xa-ref-hy-env-add (xa-nth-safe 1 x) env)))
@@ -382035,8 +382137,42 @@ RH U2 ^ !RH0 xA8w
         node
         (cons (car node) (cons (car r) (cons (nth 2 node) (xa-append-fast (cdr r) (cdr (cdr (cdr node)))))))))))
 
-;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`bind`/`mv-let`, after its
-;; own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
+;; Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
+;; still short-circuits to `else` and later initializers never see an unvalidated value.
+(def xa-ref-rw-some-bnds (bnds who rtab tnames tps bacc chg)
+  (if (null (pairp bnds))
+    (cons (reverse bacc) chg)
+    (let ((b (car bnds)))
+      (if (and (pairp b) (xa-proper-list-p b) (equal (xa-list-len b) 2)
+               (pairp (car b)) (xa-proper-list-p (car b)) (equal (xa-list-len (car b)) 2)
+               (symbolp (car (car b))) (not (null (car (car b)))))
+        (let* ((nm (car (car b)))
+               (r (xa-ref-type-pred (nth 1 (car b)) nm rtab tnames tps who)))
+          (if (null r)
+            (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps (cons b bacc) chg)
+            (let ((wrapped
+                    (list 'let (list (list '__xa_sv (nth 1 b)))
+                      (list 'if (list '__xa_b_null '__xa_sv)
+                        nil
+                        (list 'let (list (list (list nm (car r)) '__xa_sv))
+                          (xa-ref-mk-assert (cdr r) who nm)
+                          nm)))))
+              (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps
+                (cons (list (list nm (car r)) wrapped) bacc) t))))
+        (xa-ref-rw-some-bnds (cdr bnds) who rtab tnames tps (cons b bacc) chg)))))
+
+;; Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+(def xa-ref-rw-some-form (node hn rtab tnames tps)
+  (if (or (null (xa-proper-list-p node)) (< (xa-list-len node) 3)
+          (null (pairp (nth 1 node))) (null (xa-proper-list-p (nth 1 node))) (null (pairp (car (nth 1 node)))))
+    node
+    (let ((r (xa-ref-rw-some-bnds (nth 1 node) hn rtab tnames tps nil nil)))
+      (if (null (cdr r))
+        node
+        (cons (car node) (cons (car r) (cdr (cdr node))))))))
+
+;; Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
+;; after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 ;; parameters in scope, which a binder's type names as the parameter, never as a refined alias.
 (def xa-ref-lam-fix (node rtab tnames tps)
   (cond
@@ -382045,6 +382181,7 @@ RH U2 ^ !RH0 xA8w
      (let ((hn (xa-ref-low (car node))))
        (cond
          ((xa-str-in hn "let" "let*" "par-let") (xa-ref-rw-let-form node hn rtab tnames tps))
+         ((xa-str-in hn "if-some" "when-some") (xa-ref-rw-some-form node hn rtab tnames tps))
          ((xa-str-in hn "bind" "mv-let") (xa-ref-rw-bind-form node hn rtab tnames tps))
          (t node))))
     (t node)))
@@ -382262,7 +382399,7 @@ RH U2 ^ !RH0 xA8w
     (t (xa-ref-has-upper-p s (fx+ i 1) n))))
 
 ;; Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
-;; 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+;; 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
 (def xa-ref-lam-head-kind (c)
   (cond
     ((or (null c) (not (symbolp c))) 0)
@@ -382270,6 +382407,7 @@ RH U2 ^ !RH0 xA8w
     ((eq c 'lambda) 2)
     ((or (eq c 'let) (eq c 'let*) (eq c 'par-let)) 3)
     ((or (eq c 'bind) (eq c 'mv-let)) 4)
+    ((or (eq c 'if-some) (eq c 'when-some)) 5)
     (t
      (let* ((s (str c))
             (n (len s)))
@@ -382280,6 +382418,7 @@ RH U2 ^ !RH0 xA8w
              ((equal hs "lambda") 2)
              ((xa-str-in hs "let" "let*" "par-let") 3)
              ((xa-str-in hs "bind" "mv-let") 4)
+             ((xa-str-in hs "if-some" "when-some") 5)
              (t 0)))
          0)))))
 
@@ -382327,6 +382466,7 @@ RH U2 ^ !RH0 xA8w
        (or (xa-ref-lam-binders-need-p (nth 1 x)) (xa-ref-ret-refined-p (cdr (cdr x))))))
     ((fx= hk 3) (and (pairp (cdr (cdr x))) (xa-ref-bnds-refined-p (nth 1 x))))
     ((fx= hk 4) (and (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x)))) (xa-ref-binders-refined-p (nth 1 x))))
+    ((fx= hk 5) (and (pairp (cdr (cdr x))) (pairp (nth 1 x)) (pairp (car (nth 1 x))) (xa-ref-bnds-refined-p (nth 1 x))))
     (t nil)))
 
 ;; True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
@@ -393207,6 +393347,53 @@ RH U2 ^ !RH0 xA8w
              (xa-umac-fmr-clr (cdr rcls) sc mode
                (cons (list 1 (car cl)) (xa-umac-fmr-xs (cdr cl) nsc (cons (list 2 (xa-umac-fw-len cl 0) nil) wk)))))))))))
 
+;; Queue `if-some`/`when-some` sequential bindings and branches for module-output resolution.
+(def- xa-umac-fmr-sbn (bs osc nsc racc nb rest isif lenx wk)
+  (if (null bs)
+    (xa-rev-prepend racc
+      (cons (list 2 nb nil)
+        (if (and isif (pairp rest))
+          (cons (list 0 (car rest) nsc) (xa-umac-fmr-xs (cdr rest) osc (cons (list 2 lenx nil) wk)))
+          (xa-umac-fmr-xs rest nsc (cons (list 2 lenx nil) wk)))))
+    (let ((b (car bs)))
+      (if (and (pairp b) (fx= (xa-umac-fw-len b 0) 2))
+        (xa-umac-fmr-sbn (cdr bs) osc (xa-umac-fw-bind-one (car b) nsc)
+          (cons (list 2 2 nil) (cons (list 0 (nth 1 b) nsc) (cons (list 1 (car b)) racc)))
+          (fx+ nb 1) rest isif lenx wk)
+        (xa-umac-fmr-sbn (cdr bs) osc (xa-umac-fw-bind-one b nsc)
+          (cons (list 1 b) racc) (fx+ nb 1) rest isif lenx wk)))))
+
+;; Queue `if-some`/`when-some` onto the module-output resolution stack.
+(def- xa-umac-fmr-some (x isif sc wk)
+  (let ((lx (xa-umac-fw-len x 0)))
+    (if (or (fx< lx 3) (null (pairp (nth 1 x))))
+      (cons (list 1 x) wk)
+      (let ((sp (nth 1 x)) (rest (cdr (cdr x))))
+        (cond
+          ((and (symbolp (car sp)) (fx= (xa-umac-fw-len sp 0) 2))
+           (let ((bsc (xa-umac-fw-bind-one (car sp) sc)))
+             (cons (list 1 (car x)) (cons (list 1 (car sp)) (cons (list 0 (nth 1 sp) sc)
+               (cons (list 2 2 nil)
+                 (if (and isif (pairp rest))
+                   (cons (list 0 (car rest) bsc) (xa-umac-fmr-xs (cdr rest) sc (cons (list 2 lx nil) wk)))
+                   (xa-umac-fmr-xs rest bsc (cons (list 2 lx nil) wk)))))))))
+          ((fx>= (xa-umac-fw-len sp 0) 0)
+           (xa-umac-fmr-sbn sp sc sc (list (list 1 (car x))) 0 rest isif lx wk))
+          (t (cons (list 1 x) wk)))))))
+
+;; Queue `if-match`/`when-match` onto the module-output resolution stack; returns `nil` on `record` patterns.
+(def- xa-umac-fmr-ifm (x isif sc wk)
+  (let ((lx (xa-umac-fw-len x 0)))
+    (if (fx< lx 4)
+      (cons (list 1 x) wk)
+      (let ((pat (nth 1 x)) (psc (xa-umac-fw-pat-lex (nth 1 x) sc)) (rest (cdr (cdr (cdr x)))))
+        (if (null psc)
+          nil
+          (cons (list 1 (car x)) (cons (list 1 pat) (cons (list 0 (nth 2 x) sc)
+            (if (and isif (pairp rest))
+              (cons (list 0 (car rest) psc) (xa-umac-fmr-xs (cdr rest) sc (cons (list 2 lx nil) wk)))
+              (xa-umac-fmr-xs rest psc (cons (list 2 lx nil) wk)))))))))))
+
 ;; Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
 (def- xa-umac-fmr-form (x hn sc wk)
   (cond
@@ -393234,6 +393421,8 @@ RH U2 ^ !RH0 xA8w
        (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (cons (list 0 (nth 2 x) sc)
          (xa-umac-fmr-xs (cdr (cdr (cdr x))) (xa-umac-fw-bind-ps (nth 1 x) sc) (cons (list 2 (xa-umac-fw-len x 0) nil) wk)))))
        (cons (list 1 x) wk)))
+    ((or (equal hn "if-some") (equal hn "when-some")) (xa-umac-fmr-some x (equal hn "if-some") sc wk))
+    ((or (equal hn "if-match") (equal hn "when-match")) (xa-umac-fmr-ifm x (equal hn "if-match") sc wk))
     ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")) nil)
     ((equal hn "cond")
      (let ((w1 (xa-umac-fmr-clr (reverse (cdr x)) sc 0 (cons (list 2 (xa-umac-fw-len x 0) nil) wk))))
@@ -400417,7 +400606,10 @@ RH U2 ^ !RH0 xA8w
       (cons "(def __xam_mr_aft_p (pat) (and (pairp pat) (symbolp (car pat)) (not (null (car pat))) (equal (string-downcase (str (car pat))) \":after\") (pairp (cdr pat))))\n")
       (cons "(def __xam_mr_cl (cl sc mode wk) (cond ((fx< (__xam_len cl 0) 1) (cons (list 1 cl) wk)) ((fx= mode 0) (cons (list 5 cl sc) wk)) ((fx= mode 1) (cons (list 1 (car cl)) (__xam_mr_xs (cdr cl) sc (cons (list 2 (__xam_len cl 0) nil) wk)))) ((and (fx= mode 3) (__xam_mr_aft_p (car cl))) (cons (list 1 (car (car cl))) (cons (list 0 (nth 1 (car cl)) sc) (cons (list 1 (cdr (cdr (car cl)))) (cons (list 4) (cons (list 4) (__xam_mr_xs (cdr cl) sc (cons (list 2 (__xam_len cl 0) nil) wk)))))))) (t (cons (list 1 (car cl)) (__xam_mr_xs (cdr cl) (__xam_pat_lex (car cl) sc) (cons (list 2 (__xam_len cl 0) nil) wk))))))\n")
       (cons "(def __xam_mr_clr (rcls sc mode wk) (if (null rcls) wk (__xam_mr_clr (cdr rcls) sc mode (__xam_mr_cl (car rcls) sc mode wk))))\n")
-      (cons "(def __xam_mr_form (x hn sc wk) (cond ((__xam_mr_opq hn) (cons (list 1 x) wk)) ((equal hn \"quasiquote\") (if (fx= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 3 (nth 1 x) 0 sc) (cons (list 2 2 nil) wk))) (cons (list 1 x) wk))) ((or (equal hn \"let\") (equal hn \"let*\") (equal hn \"par-let\")) (__xam_mr_let x (equal hn \"let*\") sc wk)) ((equal hn \"lambda\") (__xam_mr_lam x sc wk)) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (fx>= (__xam_len x 0) 3) (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (cons (list 0 (nth 2 x) sc) (__xam_mr_xs (cdr (cdr (cdr x))) (__xam_bind_ps (nth 1 x) sc) (cons (list 2 (__xam_len x 0) nil) wk))))) (cons (list 1 x) wk))) ((or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (__xam_mr_def x sc wk)) ((equal hn \"cond\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 0 (cons (list 2 (__xam_len x 0) nil) wk)))) ((or (equal hn \"case\") (equal hn \"match\")) (if (fx>= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 0 (nth 1 x) sc) (__xam_mr_clr (reverse (cdr (cdr x))) sc (if (equal hn \"case\") 1 2) (cons (list 2 (__xam_len x 0) nil) wk)))) (cons (list 1 x) wk))) ((equal hn \"recv-match\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 3 (cons (list 2 (__xam_len x 0) nil) wk)))) ((__xam_mr_spf hn) (cons (list 6 x sc) wk)) (t (cons (list 5 x sc) wk))))\n")
+      (cons "(def __xam_mr_sbn (bs osc nsc racc nb rest isif lenx wk) (if (null bs) (__xam_mr_revon racc (cons (list 2 nb nil) (if (and isif (pairp rest)) (cons (list 0 (car rest) nsc) (__xam_mr_xs (cdr rest) osc (cons (list 2 lenx nil) wk))) (__xam_mr_xs rest nsc (cons (list 2 lenx nil) wk))))) (let ((b (car bs))) (if (and (pairp b) (fx= (__xam_len b 0) 2)) (__xam_mr_sbn (cdr bs) osc (__xam_bind_one (car b) nsc) (cons (list 2 2 nil) (cons (list 0 (nth 1 b) nsc) (cons (list 1 (car b)) racc))) (fx+ nb 1) rest isif lenx wk) (__xam_mr_sbn (cdr bs) osc (__xam_bind_one b nsc) (cons (list 1 b) racc) (fx+ nb 1) rest isif lenx wk)))))\n")
+      (cons "(def __xam_mr_some (x isif sc wk) (let ((lx (__xam_len x 0))) (if (or (fx< lx 3) (null (pairp (nth 1 x)))) (cons (list 1 x) wk) (let ((sp (nth 1 x)) (rest (cdr (cdr x)))) (cond ((and (symbolp (car sp)) (fx= (__xam_len sp 0) 2)) (let ((bsc (__xam_bind_one (car sp) sc))) (cons (list 1 (car x)) (cons (list 1 (car sp)) (cons (list 0 (nth 1 sp) sc) (cons (list 2 2 nil) (if (and isif (pairp rest)) (cons (list 0 (car rest) bsc) (__xam_mr_xs (cdr rest) sc (cons (list 2 lx nil) wk))) (__xam_mr_xs rest bsc (cons (list 2 lx nil) wk))))))))) ((fx>= (__xam_len sp 0) 0) (__xam_mr_sbn sp sc sc (list (list 1 (car x))) 0 rest isif lx wk)) (t (cons (list 1 x) wk)))))))\n")
+      (cons "(def __xam_mr_ifm (x isif sc wk) (let ((lx (__xam_len x 0))) (if (fx< lx 4) (cons (list 1 x) wk) (let* ((pat (nth 1 x)) (psc (__xam_pat_lex pat sc)) (rest (cdr (cdr (cdr x))))) (cons (list 1 (car x)) (cons (list 1 pat) (cons (list 0 (nth 2 x) sc) (if (and isif (pairp rest)) (cons (list 0 (car rest) psc) (__xam_mr_xs (cdr rest) sc (cons (list 2 lx nil) wk))) (__xam_mr_xs rest psc (cons (list 2 lx nil) wk))))))))))\n")
+      (cons "(def __xam_mr_form (x hn sc wk) (cond ((__xam_mr_opq hn) (cons (list 1 x) wk)) ((equal hn \"quasiquote\") (if (fx= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 3 (nth 1 x) 0 sc) (cons (list 2 2 nil) wk))) (cons (list 1 x) wk))) ((or (equal hn \"let\") (equal hn \"let*\") (equal hn \"par-let\")) (__xam_mr_let x (equal hn \"let*\") sc wk)) ((equal hn \"lambda\") (__xam_mr_lam x sc wk)) ((or (equal hn \"bind\") (equal hn \"mv-let\")) (if (fx>= (__xam_len x 0) 3) (cons (list 1 (car x)) (cons (list 1 (nth 1 x)) (cons (list 0 (nth 2 x) sc) (__xam_mr_xs (cdr (cdr (cdr x))) (__xam_bind_ps (nth 1 x) sc) (cons (list 2 (__xam_len x 0) nil) wk))))) (cons (list 1 x) wk))) ((or (equal hn \"if-some\") (equal hn \"when-some\")) (__xam_mr_some x (equal hn \"if-some\") sc wk)) ((or (equal hn \"if-match\") (equal hn \"when-match\")) (__xam_mr_ifm x (equal hn \"if-match\") sc wk)) ((or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (__xam_mr_def x sc wk)) ((equal hn \"cond\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 0 (cons (list 2 (__xam_len x 0) nil) wk)))) ((or (equal hn \"case\") (equal hn \"match\")) (if (fx>= (__xam_len x 0) 2) (cons (list 1 (car x)) (cons (list 0 (nth 1 x) sc) (__xam_mr_clr (reverse (cdr (cdr x))) sc (if (equal hn \"case\") 1 2) (cons (list 2 (__xam_len x 0) nil) wk)))) (cons (list 1 x) wk))) ((equal hn \"recv-match\") (cons (list 1 (car x)) (__xam_mr_clr (reverse (cdr x)) sc 3 (cons (list 2 (__xam_len x 0) nil) wk)))) ((__xam_mr_spf hn) (cons (list 6 x sc) wk)) (t (cons (list 5 x sc) wk))))\n")
       (cons "(def __xam_mr_ex (x sc m wk) (cond ((symbolp x) (cons (list 1 (__xam_mr_sym x sc m)) wk)) ((or (null (pairp x)) (fx< (__xam_len x 0) 0)) (cons (list 1 x) wk)) ((or (null (car x)) (null (symbolp (car x)))) (cons (list 5 x sc) wk)) (t (__xam_mr_form x (string-downcase (str (car x))) sc wk))))\n")
       (cons "(def __xam_mr_qq (q d sc wk) (if (null (pairp q)) (cons (list 1 q) wk) (let* ((hd (car q)) (hn (if (and (symbolp hd) (not (null hd))) (string-downcase (str hd)) \"\")) (one (and (pairp (cdr q)) (null (cdr (cdr q)))))) (cond ((and one (or (equal hn \"unquote\") (equal hn \"unquote-splicing\"))) (cons (list 1 hd) (cons (if (fx= d 0) (list 0 (nth 1 q) sc) (list 3 (nth 1 q) (fx- d 1) sc)) (cons (list 2 2 nil) wk)))) ((and one (equal hn \"quasiquote\")) (cons (list 1 hd) (cons (list 3 (nth 1 q) (fx+ d 1) sc) (cons (list 2 2 nil) wk)))) (t (cons (list 3 hd d sc) (cons (list 3 (cdr q) d sc) (cons (list 4) wk))))))))\n")
       (cons "(def __xam_mr_run (wk vs m) (if (null wk) (car vs) (let* ((it (car wk)) (rem (cdr wk)) (k (car it))) (cond ((fx= k 0) (__xam_mr_run (__xam_mr_ex (nth 1 it) (nth 2 it) m rem) vs m)) ((fx= k 1) (__xam_mr_run rem (cons (nth 1 it) vs) m)) ((fx= k 2) (__xam_mr_run rem (__xam_mr_pop (nth 1 it) vs (nth 2 it)) m)) ((fx= k 3) (__xam_mr_run (__xam_mr_qq (nth 1 it) (nth 2 it) (nth 3 it) rem) vs m)) ((fx= k 4) (__xam_mr_run rem (cons (cons (car (cdr vs)) (car vs)) (cdr (cdr vs))) m)) ((fx= k 5) (__xam_mr_run (__xam_mr_xs (nth 1 it) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem)) vs m)) (t (__xam_mr_run (cons (list 1 (car (nth 1 it))) (__xam_mr_xs (cdr (nth 1 it)) (nth 2 it) (cons (list 2 (__xam_len (nth 1 it) 0) nil) rem))) vs m))))))\n")
