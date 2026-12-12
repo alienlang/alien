@@ -382,6 +382,10 @@
                         "(27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) (27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) "
                         "(27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) (27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) "
                         "nil nil 0 960 1)")) ""))
+         (st-sb "(((5 \"l\" 9) (10 1 4096) (11 1 32) (3 5 -32 11) (27 9 12) (183 9 45) (23 9 11) (187 11 3 1 24) (27 8 12) (183 8 45) (23 8 11) (187 11 3 1 16) (27 7 12) (183 7 45) (23 7 11) (187 11 3 1 8) (27 6 12) (183 6 45) (23 6 11) (187 11 3 1 0)) ")
+         (st-sal (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args" (cat st-sb "((14 10 5 -32) (2 0 10 0) (3 5 -32 1)) nil 0 960 1)")) ""))
+         (st-sov (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args" (cat st-sb "((2 0 5 -28) (3 5 -32 1)) nil 0 960 1)")) ""))
+         (st-sok (sh/exec-cmd (list comp "--call" "xa-be-x64-st-analyze" "--args" (cat st-sb "((2 0 5 -40) (3 5 -32 1)) nil 0 960 1)")) ""))
          (lr-st (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-selftest" "--args" "()") ""))
          (so-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-st-slot-out-ok" "--args"
                   "(((0 9) (3 5 -80 11) (2 2 5 -80) (5 \"l\" 9) (7 10)) 9 -80 0)") ""))
@@ -425,28 +429,33 @@
                                                 (fx= (at st-jlm 0) 0) (s/contains (at st-jlm 1) "(6 7 8 9) (pure "))
                                            "IR-unit: Mode 5 st-analyze rejects a jl-m body that rewrites the limit slot (control accepted)"
                                            (cat (at st-limw 1) (cat " / " (at st-jlm 1))))
-                                       (fx+ (ck (and (fx= (at lr-st 0) 0) (equal (s/trim (at lr-st 1)) "(t t t)"))
-                                                "IR-unit: loop rotation keeps a header store whose slot the header loads; exit-only store still sinks"
+                                       (fx+ (ck (and (fx= (at lr-st 0) 0) (equal (s/trim (at lr-st 1)) "(t t t t t)"))
+                                                "IR-unit: loop rotation keeps header-loaded slots, sinks exit-only stores, and fails closed on mov/lea rbp escapes"
                                                 (at lr-st 1))
-                                            (fx+ (ck (and (fx= (at st-xdep 0) 0) (equal (s/trim (at st-xdep 1)) "nil")
-                                                          (fx= (at st-gap 0) 0) (equal (s/trim (at st-gap 1)) "nil"))
-                                                     "IR-unit: Mode 5 st-analyze rejects cross-lane dependency and non-contiguous stride"
-                                                     (cat (at st-xdep 1) (cat " / " (at st-gap 1))))
-                                                 (fx+ (ck (and (fx= (at so-ok 0) 0) (equal (s/trim (at so-ok 1)) "t")
-                                                               (fx= (at so-aft 0) 0) (equal (s/trim (at so-aft 1)) "nil")
-                                                               (fx= (at so-pre 0) 0) (equal (s/trim (at so-pre 1)) "nil")
-                                                               (fx= (at so-inc 0) 0) (equal (s/trim (at so-inc 1)) "nil"))
-                                                          "IR-unit: Mode 5 st-slot-out-ok accepts loop-private raw spill and rejects outside loads/incomplete"
-                                                          (cat (at so-ok 1) (cat "/" (cat (at so-aft 1) (cat "/" (at so-pre 1))))))
-                                                      (fx+ (ck (and (fx= (at st-raw-ok 0) 0) (s/contains (at st-raw-ok 1) "(6 7 8 9) (pure ")
-                                                                    (fx= (at st-raw-gc 0) 0) (equal (s/trim (at st-raw-gc 1)) "nil")
-                                                                    (fx= (at st-raw-rd 0) 0) (equal (s/trim (at st-raw-rd 1)) "nil"))
-                                                               "IR-unit: Mode 5 st-analyze-x accepts dead raw spill < raw-hi, rejects >= raw-hi or outside load"
-                                                               (cat (at st-raw-ok 1) (cat "/" (cat (at st-raw-gc 1) (cat "/" (at st-raw-rd 1))))))
-                                                           (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
-                                                                    (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
-                                                               "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
-                                                               (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0))))))))))))))))))
+                                            (fx+ (ck (and (fx= (at st-sal 0) 0) (equal (s/trim (at st-sal 1)) "nil")
+                                                          (fx= (at st-sov 0) 0) (equal (s/trim (at st-sov 1)) "nil")
+                                                          (fx= (at st-sok 0) 0) (s/contains (at st-sok 1) "(6 7 8 9) (pure "))
+                                                     "IR-unit: Mode 5 st-slot-dead-p rejects rbp-alias and overlapping loads before overwrite (disjoint control accepted)"
+                                                     (cat (at st-sal 1) (cat " / " (cat (at st-sov 1) (cat " / " (at st-sok 1))))))
+                                                 (fx+ (ck (and (fx= (at st-xdep 0) 0) (equal (s/trim (at st-xdep 1)) "nil")
+                                                               (fx= (at st-gap 0) 0) (equal (s/trim (at st-gap 1)) "nil"))
+                                                          "IR-unit: Mode 5 st-analyze rejects cross-lane dependency and non-contiguous stride"
+                                                          (cat (at st-xdep 1) (cat " / " (at st-gap 1))))
+                                                      (fx+ (ck (and (fx= (at so-ok 0) 0) (equal (s/trim (at so-ok 1)) "t")
+                                                                    (fx= (at so-aft 0) 0) (equal (s/trim (at so-aft 1)) "nil")
+                                                                    (fx= (at so-pre 0) 0) (equal (s/trim (at so-pre 1)) "nil")
+                                                                    (fx= (at so-inc 0) 0) (equal (s/trim (at so-inc 1)) "nil"))
+                                                               "IR-unit: Mode 5 st-slot-out-ok accepts loop-private raw spill and rejects outside loads/incomplete"
+                                                               (cat (at so-ok 1) (cat "/" (cat (at so-aft 1) (cat "/" (at so-pre 1))))))
+                                                           (fx+ (ck (and (fx= (at st-raw-ok 0) 0) (s/contains (at st-raw-ok 1) "(6 7 8 9) (pure ")
+                                                                         (fx= (at st-raw-gc 0) 0) (equal (s/trim (at st-raw-gc 1)) "nil")
+                                                                         (fx= (at st-raw-rd 0) 0) (equal (s/trim (at st-raw-rd 1)) "nil"))
+                                                                    "IR-unit: Mode 5 st-analyze-x accepts dead raw spill < raw-hi, rejects >= raw-hi or outside load"
+                                                                    (cat (at st-raw-ok 1) (cat "/" (cat (at st-raw-gc 1) (cat "/" (at st-raw-rd 1))))))
+                                                                (ck (and (not (fx= (at g-reg 0) 0)) (not (fx= (at g-i257 0) 0)) (not (fx= (at g-i258 0) 0))
+                                                                         (not (fx= (at e-reg 0) 0)) (not (fx= (at e-i257 0) 0)) (not (fx= (at e-i258 0) 0)))
+                                                                    "IR-unit: GAS and direct encoder both fail closed on reg=16, vinserti128 imm=2, vextracti128 imm=255"
+                                                                    (cat (str (at g-reg 0)) (cat "/" (str (at e-reg 0)))))))))))))))))))
 
 ;; Direct compiler IR unit tests for all 6 latch kinds (`js`/`jl-r`/`jl-m`/`jl-i`/`jg`/`jne1`), negative rejections, & `%r10` mask.
 (def- check-ir-units ((comp str)) -> i64 (!io !exec)

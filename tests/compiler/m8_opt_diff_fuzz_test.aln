@@ -558,7 +558,33 @@
     "    (print (cat \"R1REF:\" (str r1) \":\" (str r2) \":\" o1 \":\" o2 \":\" (str r3)))\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 15 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Suite 16: PTW-twinned u8-vec copy loop with uiv2 + r1-sbr clone/sink SSA dominance pin (`copy-fwd-u32__pwf` shape).
+(def- suite-r1-sbr-pwf-src () -> str
+  (cat
+    "(def- copy-fwd-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec\n"
+    "  (cond\n"
+    "    ((fx>= left 4) (copy-fwd-u32 (u8-vec-set-u32 ring dst (u8-vec-u32-at ring src)) (fx+ src 4) (fx+ dst 4) (fx- left 4)))\n"
+    "    ((fx>= left 2)\n"
+    "     (let (((r0 !u8-vec) (u8-vec-set-u16 ring dst (u8-vec-u16-at ring src))))\n"
+    "       (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))\n"
+    "    ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))\n"
+    "    (t ring)))\n"
+    "(def- seed-ring ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (seed-ring (u8-vec-set v i (fxand (fx+ (fx* i 17) 3) 255)) (fx+ i 1) n)))\n"
+    "(def- sum-ring ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (sum-ring v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))\n"
+    "(def- run-ring ((ring !u8-vec) (src i64) (dst i64) (k i64)) -> !u8-vec\n"
+    "  (copy-fwd-u32 ring src dst k))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* (((v0 !u8-vec) (seed-ring (u8-vec-make 64 0) 0 16))\n"
+    "         ((v1 !u8-vec) (run-ring v0 0 16 15))\n"
+    "         ((v2 !u8-vec) (run-ring v1 4 32 11))\n"
+    "         ((v3 !u8-vec) (run-ring v2 1 48 3))\n"
+    "         (v4 (run-ring v3 2 52 1)))\n"
+    "    (print (cat \"SBRPWF:\" (str (sum-ring v4 0 64 0)) \":\" (str (u8-vec-ref v4 50))))\n"
+    "    0))\n"))
+
+;; Entry point: verify headroom splits and run all 16 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -583,8 +609,9 @@
              (fu (run-diff-suite alien tdir "u64_div_arena" (suite-u64-arena-src) "U64AR:14:2:1844674407370955161:5" t qemu node))
              (fc2 (run-diff-suite alien tdir "clo_remslot" (suite-clo-remslot-src) "360" t qemu node))
              (fr (run-diff-suite alien tdir "r1_refine_uiv" (suite-r1-refine-uiv-src) "R1REF:151:89:000755:0007777:712024" t qemu node))
+             (fs (run-diff-suite alien tdir "r1_sbr_pwf_dom" (suite-r1-sbr-pwf-src) "SBRPWF:5526:54" t qemu node))
              (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd))))
-                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 fr))))))))))))
+                         (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk (fx+ fw (fx+ fu (fx+ fc2 (fx+ fr fs)))))))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
