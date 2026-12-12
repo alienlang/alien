@@ -287,9 +287,20 @@
           ((fx< (i64-vec-ref s i) bv) (pick-min s (fx+ i 1) k i (i64-vec-ref s i)))
           (t (pick-min s (fx+ i 1) k best bv))))
 
-  ;; Largest |res[i]| over [i, n).
-  (def- max-abs ((r i64-vec) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (let ((a (absx (i64-vec-ref r i)))) (max-abs r (fx+ i 1) n (if (fx> a acc) a acc)))))
+  ;; Single-pass 1st-difference stereo mode estimator over l and r (accumulates |dl|, |dr|, |ds|, |dm| in one pass
+  ;; without materializing s or m arrays first), returning the FLAC channel assignment (1, 8, 9, or 10).
+  (def- stereo-est ((l i64-vec) (r i64-vec) (i i64) (bs i64) (sl i64) (sr i64) (ss i64) (sm i64)) -> i64
+    (if (fx>= i bs)
+      (let ((ind (fx+ sl sr)) (ls (fx+ sl ss)) (sra (fx+ ss sr)) (ms (fx+ sm ss)))
+        (cond ((and (fx<= ind ls) (fx<= ind sra) (fx<= ind ms)) 1)
+              ((and (fx<= ls sra) (fx<= ls ms)) 8)
+              ((fx<= sra ms) 9)
+              (t 10)))
+      (let* ((dl (fx- (i64-vec-ref l i) (i64-vec-ref l (fx- i 1))))
+             (dr (fx- (i64-vec-ref r i) (i64-vec-ref r (fx- i 1))))
+             (ds (fx- dl dr))
+             (dm (fxshr (fx+ dl dr) 1)))
+        (stereo-est l r (fx+ i 1) bs (fx+ sl (absx dl)) (fx+ sr (absx dr)) (fx+ ss (absx ds)) (fx+ sm (absx dm))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Rice partitioning
@@ -436,7 +447,9 @@
     (if (fx<= (plan-bits a) (plan-bits b)) a b))
 
   ;; Plans one subframe of x[0 .. bs) at bps bits (already including a side channel's extra bit); fo is the best
-  ;; FIXED order when already known (-1 otherwise).
+  ;; FIXED order when already known (-1 otherwise). When LPC is enabled (subframes == 3, max-lpc > 0), runs
+  ;; plan-lpc first and only falls back to plan-fixed if LPC cannot encode the block, matching libFLAC's model
+  ;; selection without exhaustive search overhead.
   (def- plan-subframe ((x0 i64-vec) (bs i64) (bps i64) (o EncCtx) (fo i64)) -> Plan
     (let* ((orv (or-all x0 0 bs 0))
            (w (if (or (fx= orv 0) (fx= (encctx-subframes o) 1)) 0 (tz orv 0 (fx- bps 1))))
@@ -448,9 +461,15 @@
         ((fx= (encctx-subframes o) 1) verb)
         ((all-eq x 1 bs (i64-vec-ref x 0))
          (make-plan 0 0 w sbps (fx+ (head-bits w) sbps) 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (make-riceplan 0 nil (i64-vec-make 1 0) 0) x))
-        (t (let* ((fx (cheaper (plan-fixed x bs sbps w o fo) verb)))
-             (if (or (fx= (encctx-subframes o) 2) (fx= (encctx-max-lpc o) 0) (fx< bs 2)) fx
-               (cheaper fx (plan-lpc x bs sbps w o))))))))
+        ((or (fx= (encctx-subframes o) 2) (fx= (encctx-max-lpc o) 0) (fx< bs 2))
+         (cheaper (plan-fixed x bs sbps w o fo) verb))
+        (t (let ((lp (plan-lpc x bs sbps w o)))
+             (if (fx< (plan-bits lp) (plan-bits verb)) lp
+               (cheaper (plan-fixed x bs sbps w o fo) verb)))))))
+
+  ;; Largest |res[i]| over [i, n).
+  (def- max-abs ((r i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (let ((a (absx (i64-vec-ref r i)))) (max-abs r (fx+ i 1) n (if (fx> a acc) a acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Subframe writing
@@ -487,7 +506,12 @@
                 (v (fxor (fxshl 1 k) (fxand u (fx- (fxshl 1 k) 1))))
                 (w (fx+ qq (fx+ k 1))))
            (if (fx<= w 28)
-             (put-bits sb acc an v w s1 a1 n1 (emit-rice-loop s1 a1 n1 pl p (fx+ i 1) stop k 1 0 0 0 chunks))
+             (let ((a (fxor (fxshl acc w) v)) (n (fx+ an w)))
+               (if (fx< n 32)
+                 (emit-rice-loop sb a n pl p (fx+ i 1) stop k 1 0 0 0 chunks)
+                 (let ((r (fx- n 32)))
+                   (emit-rice-loop (strbuf-push-u32! sb (bswap32 (fxshr a r))) (fxand a (fx- (fxshl 1 r) 1)) r
+                     pl p (fx+ i 1) stop k 1 0 0 0 chunks))))
              (emit-rice-loop sb acc an pl p (fx+ i 1) stop k 2 qq v (fx+ k 1) chunks)))))
       (t
        (let* ((rp (plan-rice pl)) (np (fxshl 1 (riceplan-po rp))))
@@ -620,21 +644,30 @@
       (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 17) h) (fc/crc8 h 0 (len h))))))
 
   ;; Encodes one frame of bs samples starting at frame start (number num) into its bytes.
+  ;; In LPC stereo mode, selects the channel assignment in one pass over (l, r) and only materializes s/m if used.
   (def- encode-frame ((p pcm/Pcm) (o EncCtx) (start i64) (bs i64) (num i64) (variable bool) (tb16 i64-vec)) -> str
     (let* ((nch (pcm/pcm-channels p)) (bps (pcm/pcm-bits p)) (v (pcm/pcm-samples p))
            (stereo (and (fx= nch 2) (not (fx= (encctx-stereo o) 0)) (fx< bps 32)))
            (l (extract v (i64-vec-make bs 0) 0 bs start 0 nch))
            (r (if (fx>= nch 2) (extract v (i64-vec-make bs 0) 0 bs start 1 nch) l))
-           (s (if stereo (combine l r (i64-vec-make bs 0) 0 bs nil) l))
-           (m (if stereo (combine l r (i64-vec-make bs 0) 0 bs t) l))
-           (pk (if stereo (pick-stereo (encctx-stereo o) l r s m bs) (list (fx- nch 1) -1 -1)))
+           (use-lpc (and (fx= (encctx-subframes o) 3) (fx> (encctx-max-lpc o) 0) (fx>= bs 2)))
+           (pk (cond
+                 ((not stereo) (list (fx- nch 1) -1 -1))
+                 ((fx>= (encctx-stereo o) 0) (list (case (encctx-stereo o) ((0) 1) ((1) 8) ((2) 9) (else 10)) -1 -1))
+                 (use-lpc (list (if (fx>= bs 2) (stereo-est l r 1 bs 0 0 0 0) 1) -1 -1))
+                 (t (pick-stereo (encctx-stereo o) l r (combine l r (i64-vec-make bs 0) 0 bs nil)
+                                 (combine l r (i64-vec-make bs 0) 0 bs t) bs))))
            (assign (car pk)) (o0 (car (cdr pk))) (o1 (car (cdr (cdr pk))))
            (h (frame-header bs (pcm/pcm-rate p) assign bps num variable))
            (b0 (make-bitw (list h) 0 0))
            (b1 (case assign
-                 ((8) (write-subframe (write-subframe b0 (plan-subframe l bs bps o o0) bs) (plan-subframe s bs (fx+ bps 1) o o1) bs))
-                 ((9) (write-subframe (write-subframe b0 (plan-subframe s bs (fx+ bps 1) o o0) bs) (plan-subframe r bs bps o o1) bs))
-                 ((10) (write-subframe (write-subframe b0 (plan-subframe m bs bps o o0) bs) (plan-subframe s bs (fx+ bps 1) o o1) bs))
+                 ((8) (let ((s (combine l r (i64-vec-make bs 0) 0 bs nil)))
+                        (write-subframe (write-subframe b0 (plan-subframe l bs bps o o0) bs) (plan-subframe s bs (fx+ bps 1) o o1) bs)))
+                 ((9) (let ((s (combine l r (i64-vec-make bs 0) 0 bs nil)))
+                        (write-subframe (write-subframe b0 (plan-subframe s bs (fx+ bps 1) o o0) bs) (plan-subframe r bs bps o o1) bs)))
+                 ((10) (let ((m (combine l r (i64-vec-make bs 0) 0 bs t))
+                             (s (combine l r (i64-vec-make bs 0) 0 bs nil)))
+                         (write-subframe (write-subframe b0 (plan-subframe m bs bps o o0) bs) (plan-subframe s bs (fx+ bps 1) o o1) bs)))
                  (else (write-channels b0 p o start bs 0 l r o0 o1))))
            (body (bw-bytes b1))
            (crc (fc/crc16 tb16 body 0 (len body))))

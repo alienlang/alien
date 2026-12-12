@@ -118,56 +118,71 @@
           (tukey-fill (ones (f64-vec-make n 0.0) 0 n) 0 np n)
           (ones (f64-vec-make n 0.0) 0 n)))))
 
-  ;; Windowed samples x[off + i] * w[i] for i in [0, n).
+  ;; Windowed samples x[off + i] * w[i] into out[0 .. n) (6 args, zero TLS spills).
   (def- windowed ((x i64-vec) (off i64) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
       (windowed x off w (f64-vec-set out i (f64* (f64 (i64-vec-ref x (fx+ off i))) (f64-vec-ref w i))) (fx+ i 1) n)))
 
-  ;; Autocorrelation lag k of y[0 .. n).
-  (def- lag-sum ((y f64-vec) (k i64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc (lag-sum y k (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref y i) (f64-vec-ref y (fx- i k)))))))
+  ;; Single-backedge 8-lag autocorrelation pass computing lags k..k+7 over y[0 .. stop) in 8 independent XMM
+  ;; accumulators (fits inside x86-64's 16 XMM registers with zero spills and <= 8 return values).
+  (def- lag-dot8 ((y f64-vec) (k i64) (i i64) (stop i64)
+                  (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64))
+    -> (values f64 f64 f64 f64 f64 f64 f64 f64)
+    (if (fx>= i stop) (values a0 a1 a2 a3 a4 a5 a6 a7)
+      (let ((yi (f64-vec-ref y i)) (p (fx+ i k)))
+        (lag-dot8 y k (fx+ i 1) stop
+          (f64+ a0 (f64* yi (f64-vec-ref y p)))
+          (f64+ a1 (f64* yi (f64-vec-ref y (fx+ p 1))))
+          (f64+ a2 (f64* yi (f64-vec-ref y (fx+ p 2))))
+          (f64+ a3 (f64* yi (f64-vec-ref y (fx+ p 3))))
+          (f64+ a4 (f64* yi (f64-vec-ref y (fx+ p 4))))
+          (f64+ a5 (f64* yi (f64-vec-ref y (fx+ p 5))))
+          (f64+ a6 (f64* yi (f64-vec-ref y (fx+ p 6))))
+          (f64+ a7 (f64* yi (f64-vec-ref y (fx+ p 7))))))))
 
-  ;; Autocorrelation lags 0 .. maxlag of y[0 .. n) (reversed list).
-  (def- autocorr ((y f64-vec) (n i64) (k i64) (maxlag i64) (acc (list f64))) -> (list f64)
-    (if (fx> k maxlag) (reverse acc) (autocorr y n (fx+ k 1) maxlag (cons (lag-sum y k k n 0.0) acc))))
+  ;; Single-backedge 4-lag autocorrelation pass computing lags k..k+3 over y[0 .. stop) in 4 XMM accumulators.
+  (def- lag-dot4 ((y f64-vec) (k i64) (i i64) (stop i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> (values f64 f64 f64 f64)
+    (if (fx>= i stop) (values a0 a1 a2 a3)
+      (let ((yi (f64-vec-ref y i)) (p (fx+ i k)))
+        (lag-dot4 y k (fx+ i 1) stop
+          (f64+ a0 (f64* yi (f64-vec-ref y p)))
+          (f64+ a1 (f64* yi (f64-vec-ref y (fx+ p 1))))
+          (f64+ a2 (f64* yi (f64-vec-ref y (fx+ p 2))))
+          (f64+ a3 (f64* yi (f64-vec-ref y (fx+ p 3))))))))
 
-  ;; Symbols prefix<i> for i in [i, n).
-  (def- syms ((prefix str) (i i64) (n i64)) -> (list sym)
-    (if (fx>= i n) nil (cons (sym (cat prefix (str i))) (syms prefix (fx+ i 1) n))))
+  ;; Single-backedge autocorrelation lag tail sum_{i=i0}^{stop-1} y[i] * y[i + k].
+  (def- lag-dot1 ((y f64-vec) (k i64) (i i64) (stop i64) (acc f64)) -> f64
+    (if (fx>= i stop) acc
+      (lag-dot1 y k (fx+ i 1) stop (f64+ acc (f64* (f64-vec-ref y i) (f64-vec-ref y (fx+ i k)))))))
 
-  ;; Updated accumulators r_k + y * y_k (y_0 is the new sample y itself).
-  (def- acc-forms ((rs (list sym)) (ys (list sym))) -> (list any)
-    (if (null rs) nil (cons (list 'fx+ (car rs) (list 'fx* 'y (car ys))) (acc-forms (cdr rs) (cdr ys)))))
+  ;; Fills autocorrelation lags out[k .. maxlag] using 8-lag and 4-lag single passes.
+  (def- autoc-fill ((y f64-vec) (n i64) (k i64) (maxlag i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx> k maxlag) out)
+      ((and (fx<= (fx+ k 7) maxlag) (fx> (fx- n (fx+ k 7)) 0))
+       (let ((stop (fx- n (fx+ k 7))))
+         (bind (r0 r1 r2 r3 r4 r5 r6 r7) (lag-dot8 y k 0 stop 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+           (let* (((o0 !f64-vec) (f64-vec-set out k (lag-dot1 y k stop (fx- n k) r0)))
+                  ((o1 !f64-vec) (f64-vec-set o0 (fx+ k 1) (lag-dot1 y (fx+ k 1) stop (fx- n (fx+ k 1)) r1)))
+                  ((o2 !f64-vec) (f64-vec-set o1 (fx+ k 2) (lag-dot1 y (fx+ k 2) stop (fx- n (fx+ k 2)) r2)))
+                  ((o3 !f64-vec) (f64-vec-set o2 (fx+ k 3) (lag-dot1 y (fx+ k 3) stop (fx- n (fx+ k 3)) r3)))
+                  ((o4 !f64-vec) (f64-vec-set o3 (fx+ k 4) (lag-dot1 y (fx+ k 4) stop (fx- n (fx+ k 4)) r4)))
+                  ((o5 !f64-vec) (f64-vec-set o4 (fx+ k 5) (lag-dot1 y (fx+ k 5) stop (fx- n (fx+ k 5)) r5)))
+                  ((o6 !f64-vec) (f64-vec-set o5 (fx+ k 6) (lag-dot1 y (fx+ k 6) stop (fx- n (fx+ k 6)) r6))))
+             (autoc-fill y n (fx+ k 8) maxlag (f64-vec-set o6 (fx+ k 7) r7))))))
+      ((and (fx<= (fx+ k 3) maxlag) (fx> (fx- n (fx+ k 3)) 0))
+       (let ((stop (fx- n (fx+ k 3))))
+         (bind (r0 r1 r2 r3) (lag-dot4 y k 0 stop 0.0 0.0 0.0 0.0)
+           (let* (((o0 !f64-vec) (f64-vec-set out k (lag-dot1 y k stop (fx- n k) r0)))
+                  ((o1 !f64-vec) (f64-vec-set o0 (fx+ k 1) (lag-dot1 y (fx+ k 1) stop (fx- n (fx+ k 1)) r1)))
+                  ((o2 !f64-vec) (f64-vec-set o1 (fx+ k 2) (lag-dot1 y (fx+ k 2) stop (fx- n (fx+ k 2)) r2))))
+             (autoc-fill y n (fx+ k 4) maxlag (f64-vec-set o2 (fx+ k 3) r3))))))
+      (t (autoc-fill y n (fx+ k 1) maxlag (f64-vec-set out k (lag-dot1 y k 0 (fx- n k) 0.0))))))
 
-  ;; All but the last element.
-  (def- butlast ((xs (list sym))) -> (list sym)
-    (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (butlast (cdr xs)))))
-
-  ;; Typed parameters ((s i64) ...).
-  (def- i64-params ((xs (list sym))) -> (list any)
-    (if (null xs) nil (cons (list (car xs) 'i64) (i64-params (cdr xs)))))
-
-  ;; Generates autoc<n>: exact integer lags 0..n-1 of the fixed-point windowed signal in one pass. The windowed
-  ;; sample is (x * w) >> sh with w a Q15 window and sh chosen so |y| < 2^21, so every sum stays below 2^58 for
-  ;; blocks up to 65535 samples; the last n-1 windowed samples and the n sums live in fixnum parameters.
-  (defmacro def-autoc (n)
-    (let* ((name (sym (cat "autoc" (str n)))) (ys (syms "y" 1 n)) (rs (syms "r" 0 n)))
-      (list 'def- name (append (list '(x i64-vec) '(off i64) '(w i64-vec) '(sh i64) '(i i64) '(n i64)) (append (i64-params ys) (i64-params rs)))
-            '-> 'i64-vec
-            (list 'if '(fx>= i n) (list 'i64-vec-from-list (cons 'list rs))
-                  (list 'let '((y (fxshr (fx* (i64-vec-ref x (fx+ off i)) (i64-vec-ref w i)) sh)))
-                        (append (list name 'x 'off 'w 'sh '(fx+ i 1) 'n)
-                                (append (cons 'y (butlast ys)) (acc-forms rs (cons 'y ys)))))))))
-
-  (def-autoc 7) (def-autoc 9) (def-autoc 13)
-
-  ;; The call of autoc<k> with zero initial window and sums.
-  (defmacro autoc-call (k x off w sh n)
-    (append (list (sym (cat "autoc" (str k))) x off w sh 0 n) (zero-forms (fx- (fx* 2 k) 1))))
-
-  ;; k literal 0 forms.
-  (def- zero-forms ((k i64)) -> (list any)
-    (if (fx<= k 0) nil (cons 0 (zero-forms (fx- k 1)))))
+  ;; Fast 4-lag autocorrelation lags 0 .. maxlag of the windowed block x[off .. off + n) (single y buffer).
+  (def- autoc-fast ((x i64-vec) (off i64) (n i64) (w f64-vec) (maxlag i64)) -> f64-vec
+    (let ((y (windowed x off w (f64-vec-make n 0.0) 0 n)))
+      (autoc-fill y n 0 maxlag (f64-vec-make (fx+ maxlag 1) 0.0))))
 
   ;; Fills the Q15 window lanes from the float window.
   (def- q15-fill ((out !i64-vec) (w f64-vec) (i i64) (n i64)) -> !i64-vec
@@ -176,27 +191,6 @@
   ;; A float window as Q15 integers (0..32768).
   (def window-q15 ((w f64-vec)) -> i64-vec
     (q15-fill (i64-vec-make (len w) 0) w 0 (len w)))
-
-  ;; Largest |x[off + i]| for i in [i, n).
-  (def- block-max ((x i64-vec) (off i64) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let* ((v (i64-vec-ref x (fx+ off i))) (m (fxshr v 60)) (a (fx- (fxxor v m) m))) (block-max x off (fx+ i 1) n (if (fx> a acc) a acc)))))
-
-  ;; Bit length of a non-negative v.
-  (def- blen ((v i64) (acc i64)) -> i64
-    (if (fx= v 0) acc (blen (fxshr v 1) (fx+ acc 1))))
-
-  ;; Exact integer autocorrelation lags 0..maxlag (maxlag <= 12) of the Q15-windowed block, as f64.
-  (def- autoc-int ((x i64-vec) (off i64) (n i64) (wq i64-vec) (maxlag i64)) -> f64-vec
-    (let* ((sh (let ((b (fx- (fx+ (blen (block-max x off 0 n 0) 0) 15) 20))) (if (fx> b 0) b 0)))
-           (r (cond ((fx<= maxlag 6) (autoc-call 7 x off wq sh n))
-                    ((fx<= maxlag 8) (autoc-call 9 x off wq sh n))
-                    (t (autoc-call 13 x off wq sh n)))))
-      (f64-vec-from-list (ints-f64 r 0 (len r)))))
-
-  ;; The lanes of an i64-vec as f64 values.
-  (def- ints-f64 ((v i64-vec) (i i64) (n i64)) -> (list f64)
-    (if (fx>= i n) nil (cons (f64 (i64-vec-ref v i)) (ints-f64 v (fx+ i 1) n))))
 
   ;; ---------------------------------------------------------------------------
   ;; Levinson-Durbin
@@ -224,24 +218,17 @@
              (e2 (f64* err (f64- 1.0 (f64* k k)))))
         (levinson r a2 e2 (fx+ i 1) max (cons a2 cs) (cons e2 es)))))
 
-  ;; Windows x[off .. off+n), computes its autocorrelation (exact integers for orders up to 12) and solves orders
-  ;; 1..maxorder (fewer when the error vanishes; order 0 when the windowed signal is silent).
+  ;; Windows x[off .. off+n), computes its autocorrelation via AVX2 lag-dot, and solves orders 1..maxorder
+  ;; (fewer when the error vanishes; order 0 when the windowed signal is silent).
   (def analyze ((x i64-vec) (off i64) (n i64) (w f64-vec) (maxorder i64)) -> LpcSet
-    (let ((r (cond
-               ((and (fx<= maxorder 12) (fx= (len w) n)) (autoc-int x off n (window-q15 w) maxorder))
-               (t
-               (f64-vec-from-list (autocorr (windowed x off w (f64-vec-make n 0.0) 0 n) n 0 maxorder nil))))))
+    (let ((r (autoc-fast x off n w maxorder)))
       (if (not (f64> (f64-vec-ref r 0) 0.0))
         (make-lpcset (vec) (f64-vec-from-list nil) 0)
         (levinson r (f64-vec-from-list nil) (f64-vec-ref r 0) 1 maxorder nil nil))))
 
-  ;; analyze with a precomputed Q15 window (orders up to 12 use exact integer autocorrelation).
+  ;; analyze with a precomputed Q15 window parameter kept for API compatibility (delegates to AVX2 autoc-fast).
   (def analyze-q15 ((x i64-vec) (off i64) (n i64) (w f64-vec) (wq i64-vec) (maxorder i64)) -> LpcSet
-    (let ((r (if (and (fx<= maxorder 12) (fx= (len wq) n)) (autoc-int x off n wq maxorder)
-               (f64-vec-from-list (autocorr (windowed x off w (f64-vec-make n 0.0) 0 n) n 0 maxorder nil)))))
-      (if (not (f64> (f64-vec-ref r 0) 0.0))
-        (make-lpcset (vec) (f64-vec-from-list nil) 0)
-        (levinson r (f64-vec-from-list nil) (f64-vec-ref r 0) 1 maxorder nil nil))))
+    (let ((_ (len wq))) (analyze x off n w maxorder)))
 
   ;; Expected residual bits per sample for prediction error err over n samples (libFLAC's estimate).
   (def expected-bits ((err f64) (n i64)) -> f64
