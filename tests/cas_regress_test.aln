@@ -279,6 +279,17 @@
           (cons "rat-from-str rejects 65-digit numerator under max-digits 64" (match (q/rat-from-str rl64 (cat (rep "9" 65) "/1")) ((r/Ok _v) nil) ((r/Err _e) t)))
           (cons "rat-from-str rejects 64-digit*10^64 under max-digits 64" (match (q/rat-from-str rl64 (cat (rep "9" 64) "e+64")) ((r/Ok _v) nil) ((r/Err _e) t)))
           (cons "rat-from-str accepts 64-digit int and 1e63 under max-digits 64" (and (r/ok-p (q/rat-from-str rl64 (rep "9" 64))) (r/ok-p (q/rat-from-str rl64 "1e63"))))
+          (cons "rat-from-dec rejects 65-digit coef under max-digits 64"
+                (match (d/dec-parse-exact dl (rep "9" 65))
+                  ((r/Ok v) (match (q/rat-from-dec rl64 v) ((r/Ok _r) nil) ((r/Err e) (fx>= (string-find e "too many digits" 0) 0))))
+                  ((r/Err _e) nil)))
+          (cons "rat-from-dec rejects 40d*10^30 (>64 digits) under max-digits 64"
+                (match (d/dec-parse-exact dl (cat (rep "9" 40) "E+30"))
+                  ((r/Ok v) (match (q/rat-from-dec rl64 v) ((r/Ok _r) nil) ((r/Err e) (fx>= (string-find e "exponent too large" 0) 0))))
+                  ((r/Err _e) nil)))
+          (cons "rat-from-dec accepts 64d and 34d*10^30 under max-digits 64"
+                (and (match (d/dec-parse-exact dl (rep "9" 64)) ((r/Ok v) (r/ok-p (q/rat-from-dec rl64 v))) ((r/Err _e) nil))
+                     (match (d/dec-parse-exact dl (cat (rep "9" 34) "E+30")) ((r/Ok v) (r/ok-p (q/rat-from-dec rl64 v))) ((r/Err _e) nil))))
           (cons "tail-recursive nbits handles 50000-digit rat-pow" (match r50k ((r/Ok v) (r/ok-p (q/rat-pow rl60k v 1))) ((r/Err _e) nil))))))
 
 ;; ---------------------------------------------------------------------------
