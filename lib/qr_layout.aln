@@ -169,12 +169,19 @@
            ((s3 !u8-vec) (stamp s2 n 3 (fx- n 4) 4 -4 -4)))
       (metadata (if (fx= v 1) s3 (align s3 n a step 0 0)) n v (qr-version-word v) 0)))
 
-  ;; Traverses one vertical two-column strip (p and p-1) stepping p by dy (-n up, +n down), then tail-calls route-cols.
+  ;; Traverses all two-column serpentine strips in one strictly self-tail-recursive loop (O(1) stack on Wasm32).
   ;; nr packs n | (right << 9) | (up << 18) so route-strip stays within 7 GPRs with out at param 0 for PWF.
   (def- route-strip ((out !i32-vec) (s u8-vec) (p i64) (dy i64) (left i64) (i i64) (nr i64)) -> i32-vec
     (if (fx<= left 0)
-      (let ((n (fxand nr 511)) (right (fxand (fxshr nr 9) 511)) (up (fx= (fxshr nr 18) 1)))
-        (route-cols out s n (if (fx= right 8) 5 (fx- right 2)) (not up) i))
+      (let* ((n (fxand nr 511))
+             (right0 (fxand (fxshr nr 9) 511))
+             (right (if (fx= right0 8) 5 (fx- right0 2))))
+        (if (fx<= right 0) out
+          (let* ((up (not (fx= (fxshr nr 18) 1)))
+                 (p0 (if up (fx+ (fx* (fx- n 1) n) right) right))
+                 (dy0 (if up (fx- 0 n) n))
+                 (nr1 (fx+ n (fx+ (fxshl right 9) (if up 262144 0)))))
+            (route-strip out s p0 dy0 n i nr1))))
       (let* ((w0 (fx= (u8-vec-ref s p) 0))
              ((o1 !i32-vec) (if w0 (i32-vec-set out i p) out))
              (i1 (if w0 (fx+ i 1) i))
@@ -182,7 +189,7 @@
              (w1 (fx= (u8-vec-ref s p1) 0)))
         (route-strip (if w1 (i32-vec-set o1 i1 p1) o1) s (fx+ p dy) dy (fx- left 1) (if w1 (fx+ i1 1) i1) nr))))
 
-  ;; Follows the two-column serpentine route, bypassing the vertical timing lane (out param 0 for PWF).
+  ;; Enters the two-column serpentine route at the rightmost column pair, bypassing the vertical timing lane.
   (def- route-cols ((out !i32-vec) (s u8-vec) (n i64) (right i64) (up bool) (i i64)) -> i32-vec
     (if (fx<= right 0) out
       (let ((p0 (if up (fx+ (fx* (fx- n 1) n) right) right))

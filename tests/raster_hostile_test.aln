@@ -649,13 +649,24 @@
     (cat "<svg width=\"8\" height=\"8\">" (strbuf-to-str open) "<rect width=\"4\" height=\"4\" fill=\"#ff0000\"/>" (strbuf-to-str close) "</svg>")
     (mk-deep-svg (fx- n 1) (strbuf-push-str! open "<g>") (strbuf-push-str! close "</g>"))))
 
-;; Verifies O(1)-stack SVG tree rendering at depth 250 under max-depth 256 (Wasm32 --wasm-no-tail-call).
+;; Builds a depth-n nested <tspan> text SVG document to exercise O(1)-stack collect-text-work.
+(def- mk-deep-tspan-svg ((n i64) (open !strbuf) (close !strbuf)) -> str
+  (if (fx<= n 0)
+    (cat "<svg width=\"8\" height=\"8\"><text x=\"0\" y=\"8\">" (strbuf-to-str open) "A" (strbuf-to-str close) "</text></svg>")
+    (mk-deep-tspan-svg (fx- n 1) (strbuf-push-str! open "<tspan>") (strbuf-push-str! close "</tspan>"))))
+
+;; Verifies O(1)-stack SVG tree & nested <tspan> rendering at depth 250 under max-depth 256 (Wasm32 --wasm-no-tail-call).
 (def test-svg-deep-o1-stack () -> bool (!io !try)
   (let* ((lim (svg/svg-limits 16777216 256 100000 64 64 4096 1000 1000 64))
-         (src (mk-deep-svg 250 (strbuf-new 1000) (strbuf-new 1200))))
-    (no-raise! "depth-250 nested <g> SVG renders cleanly in O(1) stack"
-      (lambda () -> bool
-        (match (svg/svg-render-opts src 8 8 lim nil) ((res/Ok _) t) ((res/Err _) nil))))))
+         (src (mk-deep-svg 250 (strbuf-new 1000) (strbuf-new 1200)))
+         (tsrc (mk-deep-tspan-svg 250 (strbuf-new 2000) (strbuf-new 2200))))
+    (and
+      (no-raise! "depth-250 nested <g> SVG renders cleanly in O(1) stack"
+        (lambda () -> bool
+          (match (svg/svg-render-opts src 8 8 lim nil) ((res/Ok _) t) ((res/Err _) nil))))
+      (no-raise! "depth-250 nested <tspan> SVG renders cleanly in O(1) stack"
+        (lambda () -> bool
+          (match (svg/svg-render-opts tsrc 8 8 lim nil) ((res/Ok _) t) ((res/Err _) nil)))))))
 
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)

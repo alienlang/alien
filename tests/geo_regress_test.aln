@@ -387,6 +387,26 @@
                   (want ear-ok "6000-vertex bow-tie earcut split O(1) stack")
                   (want rt-ok "40000-box fanout-2 STR R-tree bulk load O(1) stack")))))
 
+;; Fills n deterministic boxes into flat 4*n f64-vec for multi-slice STR O(1)-stack testing.
+(def- fill-str-grid-boxes ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((o (fx* i 4))
+           (x (f64 (fxmod (fx* i 97) 500)))
+           (y (f64 (fxmod (fx* i 53) 500))))
+      (fill-str-grid-boxes
+        (put (put (put (put out o x) (fx+ o 1) y) (fx+ o 2) (f64+ x 1.0)) (fx+ o 3) (f64+ y 1.0))
+        (fx+ i 1) n))))
+
+;; Exercises O(1)-stack flattened rtree STR bulk-loader across many vertical slices (fanout=4, 1024 boxes).
+(def- check-rtree-str-stack () -> str
+  (let* ((boxes (fill-str-grid-boxes (f64-vec-make 4096 0.0) 0 1024))
+         (lim (rt/make-rtreelimits 100000 4)))
+    (match (rt/rtree-build-opts boxes 4 lim)
+      ((r/Err e) (cat "rtree STR build failed: " e))
+      ((r/Ok tr)
+       (let ((hits (rt/rtree-count-bbox tr 0.0 0.0 501.0 501.0)))
+         (if (fx= hits 1024) "" (cat "rtree STR hit count mismatch: " (str hits))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -399,12 +419,13 @@
                                       ((equal name "m1") (check-m1)) ((equal name "m2") (check-m2)) ((equal name "m3") (check-m3))
                                       ((equal name "l2") (check-l2)) ((equal name "l3") (check-l3))
                                       ((equal name "rtree-hard") (check-rtree-hard))
+                                      ((equal name "rtree-str-stack") (check-rtree-str-stack))
                                       ((equal name "wasm-stack") (check-wasm-stack)) (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
 ;; Every check name.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "wasm-stack"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "rtree-str-stack" "wasm-stack"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)
