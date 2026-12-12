@@ -2818,13 +2818,16 @@
     (xa-w13-st-cflags-checks (if ok bad (cons 'hook-plumbing bad)))))
 
 ;; Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
-;; strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+;; strict-drop or ACR preemption slots) drops slot 10 (`acr-preempt`) or slot 11 (`fp-contract=fast`), or grows a default flag list, onto `bad`.
 (def xa-w13-st-cflags-checks (bad)
   (let* ((fk "fp-contract=fast")
          (cf (xa-xao-cflags-put11 nil 0 fk nil))
          (mf (xa-cmod-set-cflags (xa-cmod-new) cf))
+         (ma (xa-cmod-with-acr-preempt (xa-cmod-new)))
          (ok (and (equal (xa-cmod-fp-contract-key (xa-scan-record-declared-retcnt "f" t 'f64 mf)) fk)
                   (equal (xa-cmod-fp-contract-key (xa-scan-record-pending-contract "f" (list nil nil) mf)) fk)
+                  (xa-cmod-acr-preempt-p (xa-scan-record-declared-retcnt "f" t 'f64 ma))
+                  (xa-cmod-acr-preempt-p (xa-scan-record-pending-contract "f" (list nil nil) ma))
                   (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf t nil))) fk)
                   (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf nil t))) fk)
                   (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-mt cf (list nil)))) fk)
