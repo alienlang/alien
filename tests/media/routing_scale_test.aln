@@ -47,7 +47,7 @@
          (z64 (z/zlib-compress-level (zero-str 67108864) 1))
          (r-at (pz/zlib-inflate-png-slices z64 (list (cons 0 (len z64))) (len z64) 67108864))
          (ok1 (match r-at
-                ((res/Ok v) (match v ((pz/PngInfStr s) (fx= (len s) 67108864)) ((pz/PngInfChunks _ _) nil)))
+                ((res/Ok v) (match v ((pz/PngInfStr s) (fx= (len s) 67108864)) ((pz/PngInfU8 _ n) (fx= n 67108864)) ((pz/PngInfChunks _ _) nil)))
                 ((res/Err _) nil)))
          (r-err (pz/zlib-inflate-png-slices z64 (list (cons 0 (len z64))) (len z64) 67108865))
          (ok2 (match r-err
@@ -68,6 +68,7 @@
          (ok3 (match r-over
                 ((res/Ok v) (match v
                               ((pz/PngInfStr _) nil)
+                              ((pz/PngInfU8 _ _) nil)
                               ((pz/PngInfChunks olen ch)
                                (and (fx= olen 67108865) (fx= (vec-len ch) 2049) (fx= (u8-vec-len (vec-ref ch 2048)) 1)))))
                 ((res/Err _) nil)))

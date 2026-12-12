@@ -131,10 +131,11 @@
     (fast-layout bool)
     (orientation i64))
 
-  ;; Internal output of marker-loop-prog.
+  ;; Internal output of marker-loop-prog (rgb-fast non-empty when direct R5 4:2:0 decoder bypassed full planes).
   (struct ProgLoopOut
     (st JpegSt)
-    (rem-work i64))
+    (rem-work i64)
+    (rgb-fast u8-vec))
 
   ;; Default JPEG options: default ImageLimits (16384x16384, 256 MP, 1 GiB) and orientation reporting without rotation.
   (def jpeg-default-opts () -> JpegOpts
@@ -591,29 +592,64 @@
     (let ((v (vec-ref np ci)))
       (if (or in-scan (fx> (i32-vec-len v) 0)) v (vec-ref old-p ci))))
 
-  ;; Dispatches a baseline multi-component (ns>1) scan, touching only components in the scan (zero clone of untouched planes).
+  ;; Returns true when a baseline multi-component scan is standard 3-comp 4:2:0 YCbCr eligible for direct R5 flt=16.
+  (def- fast-420-r5-ok? ((st JpegSt) (ctx jscan/ScanCtx)) -> bool
+    (and (fx= (jpegst-scan-count st) 1)
+         (not (jpegst-progressive st))
+         (fx= (jpegst-dri st) 0)
+         (fx= (jpegst-ncomp st) 3)
+         (fx= (jscan/scanctx-ns ctx) 3)
+         (fx= (i64-vec-ref (jscan/scanctx-sc-idx ctx) 0) 0)
+         (fx= (i64-vec-ref (jscan/scanctx-sc-idx ctx) 1) 1)
+         (fx= (i64-vec-ref (jscan/scanctx-sc-idx ctx) 2) 2)
+         (fx= (i64-vec-ref (jpegst-comp-h st) 0) 2) (fx= (i64-vec-ref (jpegst-comp-v st) 0) 2)
+         (fx= (i64-vec-ref (jpegst-comp-h st) 1) 1) (fx= (i64-vec-ref (jpegst-comp-v st) 1) 1)
+         (fx= (i64-vec-ref (jpegst-comp-h st) 2) 1) (fx= (i64-vec-ref (jpegst-comp-v st) 2) 1)
+         (fx= (i64-vec-ref (jscan/scanctx-sc-td ctx) 1) (i64-vec-ref (jscan/scanctx-sc-td ctx) 2))
+         (fx= (i64-vec-ref (jscan/scanctx-sc-ta ctx) 1) (i64-vec-ref (jscan/scanctx-sc-ta ctx) 2))
+         (fx= (i64-vec-ref (jpegst-comp-qt st) 1) (i64-vec-ref (jpegst-comp-qt st) 2))
+         (eq (resolve-colorspace-fields 3 (jpegst-comp-id st) (jpegst-saw-jfif st)
+                                        (jpegst-saw-adobe st) (jpegst-adobe-transform st)) 'ycbcr)))
+
+  ;; Dispatches a baseline multi-component (ns>1) scan, using direct R5 flt=16+10 streaming on standard 4:2:0 YCbCr.
   (def- dispatch-base-multi ((data str) (n i64) (end i64) (st1 JpegSt) (lim img/ImageLimits) (rem-work i64)
                              (ctx jscan/ScanCtx) (c0 !i32-vec) (c1 !i32-vec)
                              (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result ProgLoopOut str)
-    (let* ((sc-idx (jscan/scanctx-sc-idx ctx))
-           (ns (jscan/scanctx-ns ctx))
-           (t0 (comp-in-scan? sc-idx ns 0 0)) (t1 (comp-in-scan? sc-idx ns 1 0))
-           (t2 (comp-in-scan? sc-idx ns 2 0)) (t3 (comp-in-scan? sc-idx ns 3 0))
-           (old-p (jpegst-planes st1))
-           ((b0 !i32-vec) (prep-multi-buf st1 0 t0 c0))
-           ((b1 !i32-vec) (prep-multi-buf st1 1 t1 c1))
-           ((b2 !i32-vec) (prep-multi-buf st1 2 t2 c2))
-           ((b3 !i32-vec) (prep-multi-buf st1 3 t3 c3)))
-      (match (jscan/decode-baseline-scan ctx end b0 b1 b2 b3)
-        ((res/Err e) (res/Err e))
-        ((res/Ok r)
-         (let* ((np (jscan/basescanout-planes r))
-                (st2 (jpegst-with-planes st1 (vec (merge-multi-plane np old-p 0 t0)
-                                                  (merge-multi-plane np old-p 1 t1)
-                                                  (merge-multi-plane np old-p 2 t2)
-                                                  (merge-multi-plane np old-p 3 t3)))))
-           (marker-loop data n (jscan/basescanout-pos r) (jscan/basescanout-marker r) st2 lim nil rem-work
-                        (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))))))
+    (let ((fast-r
+            (if (and (fx< rem-work 0) (fast-420-r5-ok? st1 ctx))
+              (let* ((td0 (i64-vec-ref (jscan/scanctx-sc-td ctx) 0))
+                     (ta0 (i64-vec-ref (jscan/scanctx-sc-ta ctx) 0))
+                     (td1 (i64-vec-ref (jscan/scanctx-sc-td ctx) 1))
+                     (ta1 (i64-vec-ref (jscan/scanctx-sc-ta ctx) 1))
+                     (q0 (vec-ref (jpegst-qts st1) (i64-vec-ref (jpegst-comp-qt st1) 0)))
+                     (q1 (vec-ref (jpegst-qts st1) (i64-vec-ref (jpegst-comp-qt st1) 1))))
+                (jcol/decode-420-r5-direct data end n (jpegst-w st1) (jpegst-h st1)
+                                           (vec-ref (jpegst-dc-tabs st1) td0) (vec-ref (jpegst-ac-tabs st1) ta0)
+                                           (vec-ref (jpegst-dc-tabs st1) td1) (vec-ref (jpegst-ac-tabs st1) ta1)
+                                           q0 q1))
+              (res/Err ""))))
+      (match fast-r
+        ((res/Ok rgb) (res/Ok (make-progloopout st1 rem-work rgb)))
+        ((res/Err _)
+         (let* ((sc-idx (jscan/scanctx-sc-idx ctx))
+                (ns (jscan/scanctx-ns ctx))
+                (t0 (comp-in-scan? sc-idx ns 0 0)) (t1 (comp-in-scan? sc-idx ns 1 0))
+                (t2 (comp-in-scan? sc-idx ns 2 0)) (t3 (comp-in-scan? sc-idx ns 3 0))
+                (old-p (jpegst-planes st1))
+                ((b0 !i32-vec) (prep-multi-buf st1 0 t0 c0))
+                ((b1 !i32-vec) (prep-multi-buf st1 1 t1 c1))
+                ((b2 !i32-vec) (prep-multi-buf st1 2 t2 c2))
+                ((b3 !i32-vec) (prep-multi-buf st1 3 t3 c3)))
+           (match (jscan/decode-baseline-scan ctx end b0 b1 b2 b3)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r)
+              (let* ((np (jscan/basescanout-planes r))
+                     (st2 (jpegst-with-planes st1 (vec (merge-multi-plane np old-p 0 t0)
+                                                       (merge-multi-plane np old-p 1 t1)
+                                                       (merge-multi-plane np old-p 2 t2)
+                                                       (merge-multi-plane np old-p 3 t3)))))
+                (marker-loop data n (jscan/basescanout-pos r) (jscan/basescanout-marker r) st2 lim nil rem-work
+                             (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))))))))))
 
   ;; Dispatches a validated SOS scan (baseline 1-comp/multi, progressive flat-DC, or 16-bit in-place progressive AC).
   (def- dispatch-sos ((data str) (n i64) (end i64) (st JpegSt) (lim img/ImageLimits) (prog-only bool) (rem-work i64)
@@ -831,7 +867,8 @@
                        (jpegst-with-coefs st (vec (freeze-i32 c0) (freeze-i32 c1) (freeze-i32 c2) (freeze-i32 c3)))
                        (jpegst-with-planes st (vec (finalize-base-plane st 0 c0) (finalize-base-plane st 1 c1)
                                                    (finalize-base-plane st 2 c2) (finalize-base-plane st 3 c3))))
-                     rw0))
+                     rw0
+                     (u8-vec-make 0 0)))
            (res/Err "jpeg: EOI before any image scan")))
         ((fx= mk 216) (res/Err "jpeg: unexpected duplicate SOI marker"))
         ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
@@ -960,8 +997,8 @@
              ((g4 !i64-vec) (i64-vec-set g3 (fx+ b 3) hs)))
         (build-geom st (fx+ i 1) (i64-vec-set g4 (fx+ b 4) vs)))))
 
-  ;; Assembles the final Image from decoded baseline planes or fused streaming progressive IDCT->color.
-  (def- build-image-from-st ((st JpegSt) (opts JpegOpts)) -> (res/Result JpegDecoded str)
+  ;; Assembles the final Image from direct R5 RGB24 fast path, decoded baseline planes, or streaming progressive IDCT->color.
+  (def- build-image-from-st ((st JpegSt) (opts JpegOpts) (rgb-fast u8-vec)) -> (res/Result JpegDecoded str)
     (let* ((w (jpegst-w st))
            (h (jpegst-h st))
            (nf (jpegst-ncomp st))
@@ -970,15 +1007,17 @@
            (img-cs (cond ((fx= nf 1) 'gray) ((fx= nf 3) 'rgb) (t 'cmyk)))
            (geom (build-geom st 0 (i64-vec-make 20 1)))
            (sto-res
-             (if (jpegst-progressive st)
-               (let ((eq (i64-vec-make 0 0)))
-                 (match (resolve-prog-qts st 0 (vec eq eq eq eq))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok qts)
-                    (res/Ok (jscan/assemble-prog-image w h nf cs (jpegst-coefs st) qts
-                                                       (jpegst-comp-bw st) (jpegst-comp-bh st)
-                                                       (jpegst-comp-v st) (jpegst-max-v st) geom)))))
-               (res/Ok (jcol/assemble-jpeg-image w h nf cs (jpegst-planes st) geom)))))
+             (cond
+               ((fx> (u8-vec-len rgb-fast) 0) (res/Ok (vec rgb-fast (vec) 0)))
+               ((jpegst-progressive st)
+                (let ((eq (i64-vec-make 0 0)))
+                  (match (resolve-prog-qts st 0 (vec eq eq eq eq))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok qts)
+                     (res/Ok (jscan/assemble-prog-image w h nf cs (jpegst-coefs st) qts
+                                                        (jpegst-comp-bw st) (jpegst-comp-bh st)
+                                                        (jpegst-comp-v st) (jpegst-max-v st) geom))))))
+               (t (res/Ok (jcol/assemble-jpeg-image w h nf cs (jpegst-planes st) geom))))))
       (match sto-res
         ((res/Err e) (res/Err e))
         ((res/Ok sto)
@@ -1163,7 +1202,7 @@
         (match (marker-loop data n 2 0 (init-st) (jpegopts-limits opts) nil -1
                             (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
           ((res/Err e) (res/Err e))
-          ((res/Ok out) (build-image-from-st (progloopout-st out) opts))))))
+          ((res/Ok out) (build-image-from-st (progloopout-st out) opts (progloopout-rgb-fast out)))))))
 
   ;; Decodes JPEG bytes under default options (16384x16384, 256 MP, 1 GiB, EXIF orientation reported only).
   (def jpeg-decode ((data str)) -> (res/Result JpegDecoded str)
@@ -1186,7 +1225,7 @@
                                (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
              ((res/Err e) (res/Err e))
              ((res/Ok out)
-              (match (build-image-from-st (progloopout-st out) opts)
+              (match (build-image-from-st (progloopout-st out) opts (progloopout-rgb-fast out))
                 ((res/Err e) (res/Err e))
                 ((res/Ok d) (res/Ok (cons (jpegdecoded-image d) (progloopout-rem-work out)))))))))))
 

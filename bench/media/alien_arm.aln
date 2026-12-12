@@ -181,6 +181,7 @@
 (def- reconstruct-stage ((sp pf/PngSpec) (inf pz/PngInflated)) -> (tuple u8-vec (vec u8-vec) i64)
   (match inf
     ((pz/PngInfStr raw) (ok (pf/png-decode-pixels-str sp raw)))
+    ((pz/PngInfU8 raw n) (ok (pf/png-decode-pixels-u8 sp raw n)))
     ((pz/PngInfChunks _ chunks) (ok (pf/png-decode-pixels sp chunks)))))
 
 ;; Times reps inflations of the IDAT stream walked by wk, checking the expected byte count.
@@ -188,7 +189,7 @@
   (if (fx= reps 0)
     acc
     (let* ((t0 (sys-time-ns)) (inf (inflate-stage d wk expected)) (t1 (sys-time-ns)))
-      (t-inflate d wk expected (fx- reps 1) (cons (fx- t1 t0) (match inf ((pz/PngInfStr _) acc) ((pz/PngInfChunks _ _) acc)))))))
+      (t-inflate d wk expected (fx- reps 1) (cons (fx- t1 t0) (match inf ((pz/PngInfStr _) acc) ((pz/PngInfU8 _ _) acc) ((pz/PngInfChunks _ _) acc)))))))
 
 ;; Times reps filter reconstructions of an inflated stream.
 (def- t-reconstruct ((sp pf/PngSpec) (inf pz/PngInflated) (reps i64) (acc (list i64))) -> (list i64) !io
