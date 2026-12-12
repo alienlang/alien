@@ -27,13 +27,14 @@
   (let ((x (s/parse-pos-int v)))
     (if (and (numberp x) (fx>= x lo) (fx<= x hi)) x (error (cat flag " requires an integer from " (str lo) " to " (str hi))))))
 
-;; Parses --out, --only, --rounds, --reps, --cpu and --par-cpus.
+;; Parses --out, --out-json, --only, --rounds, --reps, --cpu and --par-cpus.
 (def- parse-opts ((args (list str)) (o Options)) -> Options
   (let ((v (if (pairp (cdr args)) (cadr args) "")))
     (cond
       ((null args) o)
       ((null (cdr args)) (error "missing option value"))
-      ((equal (car args) "--out") (parse-opts (cddr args) (make-options v (options-only o) (options-rounds o) (options-reps o) (options-cpu o) (options-par-cpus o))))
+      ((or (equal (car args) "--out") (equal (car args) "--out-json"))
+       (parse-opts (cddr args) (make-options v (options-only o) (options-rounds o) (options-reps o) (options-cpu o) (options-par-cpus o))))
       ((and (equal (car args) "--only") (known-p (s/split-char v 44)))
        (parse-opts (cddr args) (make-options (options-out o) v (options-rounds o) (options-reps o) (options-cpu o) (options-par-cpus o))))
       ((equal (car args) "--rounds")
@@ -55,20 +56,43 @@
     (if (sh/exec-p tool) tool "")
     (let ((p (sh/which tool))) (if (stringp p) p ""))))
 
-;; First line of a tool's version output.
+;; Strips any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; First line of a tool's version output, sanitized for portable provenance.
 (def- probe-version ((bin str) (args (list str))) -> str !exec
-  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+  (clean-ver (car (s/split-char (checked (cons bin args) "version probe") 10))))
+
+;; Resolves the C compiler from ALIEN_CC, ALIEN_GCC, or PATH.
+(def- resolve-cc () -> str (!fs-ro !exec)
+  (let ((c1 (sh/getenv-or "ALIEN_CC" "")) (c2 (sh/getenv-or "ALIEN_GCC" "")))
+    (cond
+      ((and (fx> (len c1) 0) (not (equal (locate c1) ""))) (locate c1))
+      ((and (fx> (len c2) 0) (not (equal (locate c2) ""))) (locate c2))
+      (t (locate "gcc")))))
+
+;; Resolves Python from ALIEN_PYTHON_BIN, PATH, or /usr/bin/python3.
+(def- resolve-python () -> str (!fs-ro !exec)
+  (let ((p1 (sh/getenv-or "ALIEN_PYTHON_BIN" "")) (p2 (locate "python3")))
+    (cond
+      ((and (fx> (len p1) 0) (not (equal (locate p1) ""))) (locate p1))
+      ((not (equal p2 "")) p2)
+      (t (locate "/usr/bin/python3")))))
 
 ;; Builds the wait4 timing adapter.
 (def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
-  (let ((cc (locate "gcc")) (out (cat dir "/timer")))
+  (let ((cc (resolve-cc)) (out (cat dir "/timer")))
     (if (equal cc "") (error "gcc is required to build timer.c")
       (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build") out))))
 
 ;; A compiled comparator: C -O3, Rust -O (edition 2021) or Go (stdlib, offline), or a skipped arm when the
 ;; toolchain is missing.
 (def- compiled-arm ((name str) (tool str) (src-file str) (dir str)) -> Arm (!fs-ro !exec)
-  (let ((bin (locate tool)) (out (cat dir "/" name)))
+  (let ((bin (if (equal name "c") (resolve-cc) (locate tool))) (out (cat dir "/" name)))
     (if (equal bin "") (make-arm name nil (all-workloads) (cat tool " not found") "" 1 nil)
       (progn
         (checked (cond
@@ -81,7 +105,7 @@
 
 ;; An interpreted comparator (Node, or Python whose kernels run reps / div times).
 (def- interp-arm ((name str) (bin str) (flags (list str)) (src-file str) (div i64)) -> Arm (!fs-ro !exec)
-  (if (equal (locate bin) "") (make-arm name nil (all-workloads) (cat bin " not found") "" div nil)
+  (if (or (equal bin "") (equal (locate bin) "")) (make-arm name nil (all-workloads) (cat name " not found") "" div nil)
     (make-arm name (append (list bin) flags (list src-file)) (all-workloads) "" (probe-version bin (list "--version")) div nil)))
 
 ;; Builds the Alien driver fresh (never a cached script binary, so library edits are always measured) and every
@@ -90,14 +114,16 @@
   (let* ((drv (cat dir "/alien-driver"))
          (_b (checked (list (cat root "/build/alien") "-O2" "--lib-dir" (cat root "/lib") "--file" (cat src "/driver.aln") "--bin" drv)
                       "Alien driver build"))
-         (argv (list drv "--call" "xa-cli-main" "--")))
+         (argv (list drv "--call" "xa-cli-main" "--"))
+         (node-bin (let ((p (locate "node"))) (if (equal p "") "/usr/bin/node" p)))
+         (py-bin (resolve-python)))
     (list (make-arm "alien" argv (all-workloads) "" "-O2" 1 nil)
           (make-arm "alien-par" argv (list "query") "" "-O2 pmap-vec" 1 t)
           (compiled-arm "c" "gcc" (cat src "/tsdb_c.c") dir)
           (compiled-arm "rust" "rustc" (cat src "/tsdb_rs.rs") dir)
           (compiled-arm "go" "go" (cat src "/tsdb_go.go") dir)
-          (interp-arm "node" "/usr/bin/node" nil (cat src "/tsdb_js.js") 1)
-          (interp-arm "python" "/usr/bin/python3" (list "-I") (cat src "/tsdb_py.py") 5))))
+          (interp-arm "node" node-bin nil (cat src "/tsdb_js.js") 1)
+          (interp-arm "python" py-bin (list "-I") (cat src "/tsdb_py.py") 5))))
 
 ;; The command for arm a on workload w with k kernel repetitions (and a verification output path when given),
 ;; pinned to its CPU list under a clean locale, single-threaded Go and a timeout.
@@ -171,7 +197,9 @@
                 (s/pad-left (str (fx/ rss 1024)) 5 " ") " MiB  vs C " (fmt-ratio kern base-kern) "x"
                 (if (equal w "query") "" (cat "  " mbps " MB/s"))
                 (if (equal w "compress") (cat "  ratio " (fmt-ratio 16000000 bytes) "x, " (fmt-ratio bytes 1000000) " B/sample") "")))
-    (map "arm" (arm-name a) "version" (arm-version a) "runs" (len xs) "kernel_ns_median" kern "kernel_ns_best" kmin
+    (map "arm" (arm-name a) "version" (arm-version a) "runs" (len xs)
+         "kernel_ns_samples" (apply vec (vals sample-kernel-ns xs nil))
+         "kernel_ns_median" kern "kernel_ns_best" kmin
          "wall_ns_median" wall "cpu_us_median" cpu "max_rss_kib_median" rss "output_bytes" bytes "output_sha256" sha)))
 
 ;; The C arm's median kernel time (0 when C did not run).
@@ -215,11 +243,41 @@
 (def- proc-field ((lines (list str)) (key str)) -> str
   (cond ((null lines) "unknown") ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58)))) (t (proc-field (cdr lines) key))))
 
+;; Collects portable tool version map from built arms.
+(def- tool-versions ((as (list Arm)) (acc (map str str))) -> (map str str)
+  (if (null as) acc
+    (let ((a (car as)))
+      (tool-versions (cdr as) (if (equal (arm-version a) "") acc (put acc (arm-name a) (arm-version a)))))))
+
+;; Runs the C baseline under ASan+UBSan+LSan when a sanitizer-capable compiler is available.
+(def- probe-c-san ((src str) (dir str)) -> str (!fs !exec)
+  (let* ((c1 (sh/getenv-or "ALIEN_SANITIZER_CC" ""))
+         (cc (cond ((and (fx> (len c1) 0) (not (equal (locate c1) ""))) (locate c1))
+                   ((not (equal (locate "clang") "")) (locate "clang"))
+                   (t (resolve-cc))))
+         (bin (cat dir "/tsdb_c_san")))
+    (if (equal cc "")
+      "skip: no sanitizer compiler"
+      (let ((b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                  "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                  "-o" bin (cat src "/tsdb_c.c") "-lm") "")))
+        (if (not (fx= (at b 0) 0))
+          "skip: compiler lacks sanitizer runtime"
+          (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1")))
+                 (r1 (sh/exec-env env (list bin "compress" dir "1") ""))
+                 (r2 (sh/exec-env env (list bin "decompress" dir "1") ""))
+                 (r3 (sh/exec-env env (list bin "query" dir "1") "")))
+            (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))
+              "CLEAN (compress+decompress+query, exit 0)"
+              "FAILED")))))))
+
 ;; Generates the fixtures, builds and verifies every arm, runs the rounds and writes results atomically.
 (def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((timer (build-timer src dir))
          (as (build-arms root src dir))
          (_f (print (checked (list (cat root "/build/alien-run") "-O2" (cat src "/fixtures.aln") dir) "fixture generation")))
+         (san (probe-c-san src dir))
+         (_s (print (cat "[INFO] C sanitizer (ASan+UBSan+LSan): " san)))
          (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
          (up (locate "uptime")) (up-start (if (equal up "") "unknown" (checked (list up) "uptime")))
          (_u (print (cat "[INFO] cpu=" (options-cpu o) " par-cpus=" (options-par-cpus o) " rounds=" (str (options-rounds o))
@@ -228,10 +286,12 @@
          (up-end (if (equal up "") "unknown" (checked (list up) "uptime"))))
     (print (cat "[INFO] uptime at end: " up-end))
     (if (not (sh/write-atomic (options-out o)
-                              (cat (json/encode-pretty (map "schema" 1 "timing_method" "wait4 + in-process best kernel" "cpu"
+                              (cat (json/encode-pretty (map "schema" 1 "suite" "tsdb"
+                                                            "timing_method" "wait4 + in-process best kernel" "cpu"
                                                             (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
                                                             "cpu_pin" (options-cpu o) "par_cpus" (options-par-cpus o) "rounds" (options-rounds o)
                                                             "reps" (options-reps o) "uptime_start" up-start "uptime_end" up-end
+                                                            "c_sanitizer" san "tool_versions" (tool-versions as (map))
                                                             "workloads" (apply vec results)))
                                    "\n")
                               nil))
@@ -243,10 +303,11 @@
   (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
          (root (sh/dirname (sh/dirname src)))
          (n (sh/nproc))
-         (o (parse-opts (cdr (sys-argv)) (make-options (cat src "/results.json") "" 9 5 (if (fx> n 1) "1" "0")
+         (def-out (let ((e (sh/getenv-or "ALIEN_OUT_JSON" ""))) (if (fx> (len e) 0) e (cat src "/results.json"))))
+         (o (parse-opts (cdr (sys-argv)) (make-options def-out "" 9 5 (if (fx> n 1) "1" "0")
                                                       (cat (if (fx> n 1) "1" "0") "-" (str (if (fx> n 8) 8 (fx- n 1))))))))
     (cond
       ((equal (locate "/usr/bin/taskset") "") (progn (print "[SKIP] tsdb bench: /usr/bin/taskset not found") 77))
       ((equal (locate "/usr/bin/timeout") "") (progn (print "[SKIP] tsdb bench: /usr/bin/timeout not found") 77))
-      ((equal (locate "gcc") "") (progn (print "[SKIP] tsdb bench: gcc not found (needed for the wait4 timer)") 77))
+      ((equal (resolve-cc) "") (progn (print "[SKIP] tsdb bench: gcc not found (needed for the wait4 timer)") 77))
       (t (sh/with-temp-dir "alien-bench-tsdb" (lambda (dir) (run-suite o root src dir)))))))

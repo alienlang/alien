@@ -2,25 +2,28 @@
 ;;; Pinned, interleaved checksum and sketch comparison. Offline after dependencies are prepared.
 (import bench :as bench)
 (import sh :as sh)
+(import sjson :as json)
 (import str :as s)
 
 (struct Arm (name str) (argv (list str)) (xxh bool) (alien bool))
-(struct Opt (cpu str) (reps i64) (against str))
+(struct Opt (cpu str) (reps i64) (against str) (out-json str))
 
-;; Parse the three controlled benchmark inputs without treating unexpected arguments as defaults.
+;; Parse controlled benchmark options without treating unexpected arguments as defaults.
 (def- options ((args (list str)) (o Opt)) -> Opt
   (cond
     ((null args) o)
-    ((null (cdr args)) (error "expected --cpu N, --reps N, or --against DRIVER"))
+    ((null (cdr args)) (error "expected --cpu N, --reps N, --against DRIVER, or --out-json FILE"))
     ((equal (car args) "--cpu")
-     (if (numberp (s/parse-uint (cadr args))) (options (cddr args) (make-opt (cadr args) (opt-reps o) (opt-against o)))
+     (if (numberp (s/parse-uint (cadr args))) (options (cddr args) (make-opt (cadr args) (opt-reps o) (opt-against o) (opt-out-json o)))
        (error "--cpu must name one logical CPU")))
     ((equal (car args) "--reps")
      (let ((n (s/parse-pos-int (cadr args))))
        (if (and (numberp n) (fx>= n 3) (fx<= n 51))
-           (options (cddr args) (make-opt (opt-cpu o) n (opt-against o)))
+           (options (cddr args) (make-opt (opt-cpu o) n (opt-against o) (opt-out-json o)))
            (error "--reps must be 3..51"))))
-    ((equal (car args) "--against") (options (cddr args) (make-opt (opt-cpu o) (opt-reps o) (cadr args))))
+    ((equal (car args) "--against") (options (cddr args) (make-opt (opt-cpu o) (opt-reps o) (cadr args) (opt-out-json o))))
+    ((or (equal (car args) "--out-json") (equal (car args) "--out"))
+     (options (cddr args) (make-opt (opt-cpu o) (opt-reps o) (opt-against o) (cadr args))))
     (t (error "unknown hash/sketch option"))))
 
 ;; Fail closed on a nonzero build or sample exit.
@@ -31,6 +34,41 @@
 ;; Use absolute tool paths so all child processes use the preflighted binaries.
 (def- tool ((name str)) -> str (!fs-ro !exec)
   (let ((p (sh/which name))) (if (null p) "" p)))
+
+;; Resolve C compiler from ALIEN_CC, ALIEN_GCC, or PATH.
+(def- resolve-cc () -> str (!fs-ro !exec)
+  (let ((c1 (sh/getenv-or "ALIEN_CC" "")) (c2 (sh/getenv-or "ALIEN_GCC" "")))
+    (cond
+      ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+      ((and (fx> (len c2) 0) (sh/exec-p c2)) c2)
+      (t (tool "cc")))))
+
+;; Resolve Python interpreter from ALIEN_PYTHON_BIN, PATH, or /usr/bin/python3.
+(def- resolve-python () -> str (!fs-ro !exec)
+  (let ((p1 (sh/getenv-or "ALIEN_PYTHON_BIN" "")) (p2 (tool "python3")))
+    (cond
+      ((and (fx> (len p1) 0) (sh/exec-p p1)) p1)
+      ((fx> (len p2) 0) p2)
+      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+      (t ""))))
+
+;; Strip any "+tag" local build suffix from a version string for portable JSON provenance.
+(def- clean-ver ((v str)) -> str
+  (let ((p (string-find v "+" 0)))
+    (if (fx< p 0) v
+      (let ((sp (bytes-find-byte v p 32)))
+        (if (fx< sp 0) (sub v 0 p) (cat (sub v 0 p) (sub v sp (len v))))))))
+
+;; Probe first line of a tool's version output, returning "unknown" on failure.
+(def- probe-ver ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (clean-ver (car (s/split-char (s/trim (at r 1)) 10))) "unknown")))
+
+;; Find a /proc/cpuinfo field value.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+        (t (proc-field (cdr lines) key))))
 
 ;; Build the independent reference using the pinned header, without fetching dependencies.
 (def- build-c ((src str) (dir str) (cc str) (include-dir str)) -> Arm !exec
@@ -55,8 +93,9 @@
 
 ;; Keep sketches and SHA available when an interpreted arm lacks its optional XXH package.
 (def- interpreted ((kind str) (src str)) -> (list Arm) (!io !fs-ro !exec)
-  (let* ((node? (equal kind "Node")) (p (if node? "/usr/bin/node" "/usr/bin/python3")))
-    (if (not (sh/exec-p p)) (progn (print (cat "[SKIP] " kind ": " p " not found")) nil)
+  (let* ((node? (equal kind "Node"))
+         (p (if node? (let ((np (tool "node"))) (if (fx> (len np) 0) np "/usr/bin/node")) (resolve-python))))
+    (if (or (equal p "") (not (sh/exec-p p))) (progn (print (cat "[SKIP] " kind ": interpreter not found")) nil)
         (let* ((cmd (if node?
                         (list p "-e" "const p=require('node:path').resolve(process.env.HASH_SKETCH_NODE_MODULE||'node_modules/xxhash-wasm'); if(require(p+'/package.json').version!=='1.1.0')process.exit(1);require(p)")
                         (list p "-c" "import xxhash; assert xxhash.VERSION == '3.5.0'")))
@@ -101,36 +140,78 @@
         ((s/starts-with (car words) "ALLOC_BYTES=") (s/parse-uint (sub (car words) 12 (len (car words)))))
         (t (alloc-stat (cdr words)))))
 
-;; Print median kernel milliseconds, plus total Alien allocation including verification serialization.
+;; Print median kernel milliseconds plus Alien allocation, returning JSON arm maps.
 (def- rows ((arms (list Arm)) (prefix (list str)) (work str) (input str) (out str) (digest str)
-            (times (map str (list i64)))) -> i64 (!io !fs-ro !exec)
-  (if (null arms) 0
-    (let* ((a (car arms)) (name (arm-name a)) (ns (bench/median-i64 (get times name)))
-           (extra (if (arm-alien a)
-                      (let ((r (sh/exec-cmd (append (list "/usr/bin/env" "ALIEN_GC_STATS=1")
-                                                    (argv prefix a work input out)) "")))
-                        (if (and (fx= (at r 0) 0) (equal (sha256 (read-file out)) digest))
-                            (cat " ALLOC_BYTES=" (str (alloc-stat (s/split-ws (at r 2)))))
-                            (error "allocation sample failed")))
-                      "")))
-      (print (cat name " " (str (f64/ (f64 ns) 1000000.0)) " ms" extra))
-      (rows (cdr arms) prefix work input out digest times))))
+            (times (map str (list i64))) (acc (list any))) -> (list any) (!io !fs-ro !exec)
+  (if (null arms) (reverse acc)
+    (let* ((a (car arms)) (name (arm-name a)) (xs (get times name)) (ns (bench/median-i64 xs))
+           (ab (if (arm-alien a)
+                 (let ((r (sh/exec-cmd (append (list "/usr/bin/env" "ALIEN_GC_STATS=1")
+                                               (argv prefix a work input out)) "")))
+                   (if (and (fx= (at r 0) 0) (equal (sha256 (read-file out)) digest))
+                     (alloc-stat (s/split-ws (at r 2)))
+                     (error "allocation sample failed")))
+                 -1))
+           (extra (if (fx>= ab 0) (cat " ALLOC_BYTES=" (str ab)) ""))
+           (ms (f64/ (f64 ns) 1000000.0))
+           (m0 (map "arm" (if (equal name "Alien after") "alien" name)
+                    "samples_ns" (apply vec (reverse xs))
+                    "median_ns" ns "median_ms" ms))
+           (m1 (if (fx>= ab 0) (put m0 "alloc_bytes" ab) m0)))
+      (print (cat name " " (str ms) " ms" extra))
+      (rows (cdr arms) prefix work input out digest times (cons m1 acc)))))
 
 ;; Warm each worker once and verify every result against the C reference before sampling.
-(def- workloads ((keys (list str)) (arms (list Arm)) (c Arm) (prefix (list str)) (dir str) (n i64)) -> i64 (!io !fs-ro !exec)
-  (if (null keys) 0
+(def- workloads ((keys (list str)) (arms (list Arm)) (c Arm) (prefix (list str)) (dir str) (n i64) (acc (list any)))
+  -> (list any) (!io !fs-ro !exec)
+  (if (null keys) (reverse acc)
     (let* ((w (car keys)) (input (cat dir "/10m")) (out (cat dir "/output"))
            (as (eligible arms (s/starts-with w "xxh")))
            (_ (checked (argv prefix c w input out) "reference preflight"))
            (digest (sha256 (read-file out)))
-           (_ (print (cat "[RUN] " w " SHA-256=" (s/bytes-to-hex digest))))
+           (dhex (s/bytes-to-hex digest))
+           (_ (print (cat "[RUN] " w " SHA-256=" dhex)))
            (_ (round as prefix w input out digest (map)))
-           (times (rounds as prefix w input out digest n (map))))
-      (rows as prefix w input out digest times)
-      (workloads (cdr keys) arms c prefix dir n))))
+           (times (rounds as prefix w input out digest n (map)))
+           (arm-rows (rows as prefix w input out digest times nil)))
+      (workloads (cdr keys) arms c prefix dir n
+                 (cons (map "workload" w "sha256" dhex "arms" (apply vec arm-rows)) acc)))))
+
+;; Run the C reference under ASan+UBSan+LSan when a sanitizer-capable compiler is available.
+(def- probe-c-san ((src str) (dir str) (include-dir str) (cc str)) -> str (!fs !exec)
+  (let* ((c1 (sh/getenv-or "ALIEN_SANITIZER_CC" ""))
+         (scc (cond ((and (fx> (len c1) 0) (sh/exec-p c1)) c1)
+                    ((fx> (len (tool "clang")) 0) (tool "clang"))
+                    (t cc)))
+         (bin (cat dir "/c_san")))
+    (if (equal scc "")
+      "skip: no sanitizer compiler"
+      (let ((b (sh/exec-cmd (list scc "-std=c11" "-O1" "-g"
+                                  "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                  (cat "-I" include-dir) "-isystem" "/usr/include"
+                                  (cat src "/oracle.c") "-L/usr/lib64" "-lcrypto" "-o" bin) "")))
+        (if (not (fx= (at b 0) 0))
+          "skip: compiler lacks sanitizer runtime"
+          (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "halt_on_error=1")))
+                 (r1 (sh/exec-env env (list bin "hll" (cat dir "/10m") (cat dir "/san.out")) ""))
+                 (r2 (sh/exec-env env (list bin "xxh64" (cat dir "/10m") (cat dir "/san.out")) "")))
+            (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)) "CLEAN (oracle.c hll+xxh64, exit 0)" "FAILED")))))))
+
+;; Collect portable tool versions for the active arms.
+(def- collect-versions ((cc str)) -> (map str str) (!fs-ro !exec)
+  (let* ((m0 (map "alien" "-O2" "c" (probe-ver (list cc "--version"))))
+         (rc (tool "rustc"))
+         (m1 (if (fx> (len rc) 0) (put m0 "rust" (probe-ver (list rc "--version"))) m0))
+         (gb (tool "go"))
+         (m2 (if (fx> (len gb) 0) (put m1 "go" (probe-ver (list gb "version"))) m1))
+         (nb (let ((np (tool "node"))) (if (fx> (len np) 0) np "/usr/bin/node")))
+         (m3 (if (sh/exec-p nb) (put m2 "node" (probe-ver (list nb "--version"))) m2))
+         (pb (resolve-python))
+         (m4 (if (fx> (len pb) 0) (put m3 "python" (probe-ver (list pb "--version"))) m3)))
+    m4))
 
 ;; Prepare fixtures and arms before pinning each individual measurement to the chosen CPU.
-(def- execute ((o Opt) (src str) (root str) (dir str) (cc str) (include-dir str) (taskset str)) -> i64 (!io !fs-ro !fs !exec)
+(def- execute ((o Opt) (src str) (root str) (dir str) (cc str) (include-dir str) (taskset str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((c (build-c src dir cc include-dir))
          (p (checked (list (cat root "/build/alien-run") "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
          (before
@@ -147,9 +228,25 @@
          (input (read-file (cat dir "/input"))))
     (if (not (equal (s/bytes-to-hex (sha256 input)) "5258123e4c362f44c207e19b59890cee560d8e7a5e6d0527bb4462a272043600"))
         (error "fixture SHA-256 mismatch")
-        (progn (write-file (cat dir "/10m") (cat input input input input input))
-               (print (cat "CPU " (opt-cpu o) "; " (str (opt-reps o)) " timed samples per arm"))
-               (workloads (list "xxh32" "xxh64" "sha256" "bloom" "cms" "hll") as c prefix dir (opt-reps o))))))
+        (let* ((_w (write-file (cat dir "/10m") (cat input input input input input)))
+               (san (probe-c-san src dir include-dir cc))
+               (lb (s/trim (read-file "/proc/loadavg")))
+               (_p (print (cat "CPU " (opt-cpu o) "; " (str (opt-reps o)) " timed samples per arm; c_san=" san)))
+               (wrows (workloads (list "xxh32" "xxh64" "sha256" "bloom" "cms" "hll") as c prefix dir (opt-reps o) nil))
+               (la (s/trim (read-file "/proc/loadavg"))))
+          (if (fx> (len (opt-out-json o)) 0)
+            (let ((doc (map "schema" 1 "suite" "hash_sketch"
+                            "timing_method" "in-process monotonic ns (1 warmup + rotated interleaved rounds)"
+                            "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                            "cpu_pin" (opt-cpu o) "reps" (opt-reps o)
+                            "load_before" lb "load_after" la
+                            "c_sanitizer" san "tool_versions" (collect-versions cc)
+                            "workloads" (apply vec wrows))))
+              (if (not (sh/write-atomic (opt-out-json o) (cat (json/encode-pretty doc) "\n") nil))
+                (error (cat "failed to write " (opt-out-json o)))
+                (print (cat "[OK] wrote " (opt-out-json o)))))
+            nil)
+          0))))
 
 ;; Choose the first allowed logical CPU if the caller does not specify one.
 (def- default-cpu () -> str !fs-ro
@@ -161,9 +258,9 @@
 ;; Locate the benchmark sources and reject absent or changed reference dependencies before any timing.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (root (sh/dirname (sh/dirname src)))
-         (o (options (cdr (sys-argv)) (make-opt (default-cpu) 7 "")))
+         (o (options (cdr (sys-argv)) (make-opt (default-cpu) 7 "" (sh/getenv-or "ALIEN_OUT_JSON" ""))))
          (inc (sh/getenv-or "HASH_SKETCH_XXHASH_DIR" "/usr/include")) (hdr (cat inc "/xxhash.h"))
-         (cc (tool "cc")) (taskset (tool "taskset")))
+         (cc (resolve-cc)) (taskset (tool "taskset")))
     (cond
       ((or (equal cc "") (equal taskset "") (not (sh/exec-p "/usr/bin/timeout")))
        (print "[SKIP] hash_sketch: cc, taskset and timeout are required") 77)
