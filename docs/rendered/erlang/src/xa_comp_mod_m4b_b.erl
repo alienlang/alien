@@ -3736,10 +3736,14 @@ xa_air_pwf_ptw_apply_cargs(Fns, Esc, Cam, Acc) ->
             end,
             Ok = case (Nb >= 1) of
                 true ->
-                    case al_truthy(xa_air_pwf_ptw_no_self_call_p(Blks, 0, Nb, Nm)) of
+                    case (not al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "h-final"))) of
                         true ->
-                            ((not maps:is_key("ptwc_pre0", xa_air_fn_blkidx(Fn))) andalso
-                                (not al_truthy(xa_air_pwf_ptw_has_ptwc_p(maps:keys(xa_air_fn_valtbl(Fn))))));
+                            case al_truthy(xa_air_pwf_ptw_no_self_call_p(Blks, 0, Nb, Nm)) of
+                                true ->
+                                    ((not maps:is_key("ptwc_pre0", xa_air_fn_blkidx(Fn))) andalso
+                                        (not al_truthy(xa_air_pwf_ptw_has_ptwc_p(maps:keys(xa_air_fn_valtbl(Fn))))));
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
