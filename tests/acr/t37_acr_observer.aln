@@ -135,11 +135,10 @@
             (cons -1 ""))
           (cons fd (sub resp (fx+ sep 4) (len resp))))))))
 
-;; Deliver a synthetic runtime (:DOWN ref pid reason) notice to an actor handle in strict-types tests.
-(def- (send-raw-down m u) ((dst (pid m)) (ref i64) (dead (pid u)) (reason sym)) -> bool !actors
-  (let ((erased (let ((k 1)) (vec-ref (vec 0 dst) k))))
-    (send erased (list ':DOWN ref dead reason))
-    t))
+;; Deliver a synthetic DOWN notice to the observer engine in strict-types tests without unsafe pid casts.
+(def- (send-raw-down u) ((dst (pid obs/ObsCmd)) (dead (pid u)) (reason sym)) -> bool !actors
+  (send dst (obs/ObsTargetDown (str dead) reason))
+  t)
 
 ;; Deliver a synthetic stale ObsReply directly to a caller's own mailbox in strict-types tests.
 (def- send-stale-reply ((rep obs/ObsReply)) -> bool !actors
@@ -563,8 +562,8 @@
       (assert-ok "sup-tree-empty" (fx= (len (obs/observer-tree o)) 0))
       (send sp 'stop)
       (recv-match ((list 'sup-stopped p) :when (equal p sp) 'ok) ((:after 5000) 'timeout))
-      ;; Deliver remote-format (:DOWN ref pid reason) directly to engine.
-      (send-raw-down eng 99 w-rem 'noconnection)
+      ;; Deliver synthetic remote-disconnect DOWN notice directly to engine.
+      (send-raw-down eng w-rem 'noconnection)
       (let ((drem (require-some "remote-down-dead" (wait-proc-dead o w-rem 100))))
         (assert-ok "remote-down-status-dead" (eq (obs/obsprocess-status drem) 'dead))
         (assert-ok "remote-down-reason" (equal (obs/obsprocess-exit-reason drem) "noconnection")))

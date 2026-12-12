@@ -317,16 +317,16 @@
                out-buf out-cap)))
 
 ;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]` (chunked zero-copy out).
+;; Runs outside with-arena so large old-gen !u8-vec pixel buffers stay FBIP-writable in-place under the 64 MiB cap.
 (def browser-imgdec-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64)
                                        (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 1) (fx> in-len (max-img-bytes)) (fx< max-dim 1) (fx> max-dim 2048)
          (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
     (t
-     (with-arena
-       (match (wic/web-decode-image-entry (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
-         ((res/Err _) -1)
-         ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap)))))))
+     (match (wic/web-decode-image-entry (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
+       ((res/Err _) -1)
+       ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap))))))
 
 ;; Decode `data:image/*` URI (<= 256 KiB) into packed RGBA (<= 2048x2048, chunked zero-copy out).
 (def browser-imgdec-decode-data-uri-rgba ((uri-ptr any) (uri-len i64)
@@ -334,10 +334,9 @@
   (cond
     ((or (fx< uri-len 11) (fx> uri-len 262144) (fx< out-cap 0) (ffi-ptr-null? uri-ptr)) -1)
     (t
-     (with-arena
-       (match (wic/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
-         ((res/Err _) -1)
-         ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap)))))))
+     (match (wic/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
+       ((res/Err _) -1)
+       ((res/Ok bm) (write-packed-bm! bm out-ptr out-cap))))))
 
 ;; Extract inline `data:image/*` and `<svg>` items from raw HTML without linking html5* into the 64 MiB sandbox.
 (def browser-imgdec-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
@@ -347,29 +346,27 @@
          (and (fx> html-len 0) (ffi-ptr-null? html-ptr))) -1)
     ((fx= html-len 0) (write-out "[]" out-ptr out-cap))
     (t
-     (with-arena
-       (let* ((raw (ffi-read-str html-ptr html-len))
-              (cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
-         (write-out (scan-inline-go raw (bytes-ascii-downcase raw) 0 (len raw) cap 0 0 0 t
-                      (strbuf-push-byte! (strbuf-new 64) 91))
-                    out-ptr out-cap))))))
+     (let* ((raw (ffi-read-str html-ptr html-len))
+            (cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
+       (write-out (scan-inline-go raw (bytes-ascii-downcase raw) 0 (len raw) cap 0 0 0 t
+                    (strbuf-push-byte! (strbuf-new 64) 91))
+                  out-ptr out-cap)))))
 
 ;; Inspect bounded animated GIF frame stream metadata (<= 2048x2048, <= 16 MiB aggregate RGBA, <= 128 frames).
 (def browser-imgdec-gif-info-json ((in-ptr any) (in-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 14) (fx> in-len (max-img-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
     (t
-     (with-arena
-       (let ((raw (ffi-read-str in-ptr in-len)))
-         (match (gif/gif-decode-frames-opts raw (imgdec-gif-limits))
-           ((res/Err _) (write-out "{\"ok\":false,\"error\":\"invalid gif\"}" out-ptr out-cap))
-           ((res/Ok g)
-            (let* ((fs (gif/gifanimation-frames g))
-                   (nf (len fs))
-                   (w (if (fx> nf 0) (gif/gifframe-width (at fs 0)) 0))
-                   (h (if (fx> nf 0) (gif/gifframe-height (at fs 0)) 0)))
-              (write-out (cat "{\"ok\":true,\"width\":" (lim/lim-i64->str w) ",\"height\":" (lim/lim-i64->str h)
-                              ",\"frames\":" (lim/lim-i64->str nf) "}") out-ptr out-cap)))))))))
+     (let ((raw (ffi-read-str in-ptr in-len)))
+       (match (gif/gif-decode-frames-opts raw (imgdec-gif-limits))
+         ((res/Err _) (write-out "{\"ok\":false,\"error\":\"invalid gif\"}" out-ptr out-cap))
+         ((res/Ok g)
+          (let* ((fs (gif/gifanimation-frames g))
+                 (nf (len fs))
+                 (w (if (fx> nf 0) (gif/gifframe-width (at fs 0)) 0))
+                 (h (if (fx> nf 0) (gif/gifframe-height (at fs 0)) 0)))
+            (write-out (cat "{\"ok\":true,\"width\":" (lim/lim-i64->str w) ",\"height\":" (lim/lim-i64->str h)
+                            ",\"frames\":" (lim/lim-i64->str nf) "}") out-ptr out-cap))))))))
 
 (export-c "browser_imgdec_status_json" browser-imgdec-status-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)

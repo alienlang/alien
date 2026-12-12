@@ -10,7 +10,7 @@
   (export
     Observer ObsOpts ObsProcess ObsEvent ObsSummary ObsSupNode ObsInternals
     ObsCmd ObsReply WsSubCmd
-    ObsWsAttach ObsWsDetach ObsShutdown ObsAck ObsIdReply
+    ObsWsAttach ObsWsDetach ObsShutdown ObsTargetDown ObsAck ObsIdReply
     make-obsopts
     obsopts-event-cap obsopts-allow-kill obsopts-node-name obsopts-ws-enabled obsopts-read-timeout-ms
     observer-default-opts
@@ -51,18 +51,23 @@
     (ws-enabled bool)
     (read-timeout-ms i64))
 
-  ;; Opaque message marker for user-registered actors: the observer only monitors
-  ;; and optionally sends exit signals to observed handles, never mailbox messages.
-  (data ObsTargetMsg
-    (ObsTargetOpaque))
+  ;; Canonical string identity "#<pid:<node>.<local>>" for observed actors and supervisors.
+  (type ObsPidKey str)
 
-  ;; Typed actor handle stored for observed actors and supervisors.
-  (type ObsTargetPid (pid ObsTargetMsg))
+  ;; Control messages sent from the observer engine to a typed per-target watch/kill proxy actor.
+  (data ObsProxyCmd
+    (ObsProxyArm (engine (pid ObsCmd)))
+    (ObsProxyKill)
+    (ObsProxyStop))
+
+  ;; One-shot readiness ack sent by a newly spawned proxy once its monitor on target is installed.
+  (data ObsProxyAck
+    (ObsProxyReady (proxy (pid ObsProxyCmd))))
 
   ;; Snapshot record for a tracked actor in the observer registry.
   (struct ObsProcess
     (id i64)
-    (pid ObsTargetPid)
+    (pid ObsPidKey)
     (name str)
     (status sym)
     (role str)
@@ -101,7 +106,7 @@
   ;; Tracked supervisor node in the application topology tree.
   (struct ObsSupNode
     (id i64)
-    (pid ObsTargetPid)
+    (pid ObsPidKey)
     (name str)
     (strategy str)
     (parent-id i64)
@@ -140,7 +145,7 @@
   ;; Result of evicting or compacting dead process records from the bounded dead-actor FIFO queue.
   (struct DeadQueue
     (procs (map i64 ObsProcess))
-    (p2id (map ObsTargetPid i64))
+    (p2id (map ObsPidKey i64))
     (head (list i64))
     (tail (list i64))
     (count i64)
@@ -149,7 +154,7 @@
   ;; Result of evicting or compacting dead supervisor records from the bounded supervisor FIFO queue.
   (struct SupDeadQueue
     (sups (map i64 ObsSupNode))
-    (sp2id (map ObsTargetPid i64))
+    (sp2id (map ObsPidKey i64))
     (head (list i64))
     (tail (list i64))
     (count i64)
@@ -164,15 +169,15 @@
     (next-id i64)
     (next-sup-id i64)
     (procs (map i64 ObsProcess))
-    (pid-to-id (map ObsTargetPid i64))
-    (monitored (map ObsTargetPid i64))
+    (pid-to-id (map ObsPidKey i64))
+    (monitored (map ObsPidKey (pid ObsProxyCmd)))
     (dead-head (list i64))
     (dead-tail (list i64))
     (dead-count i64)
     (dead-q-len i64)
     (max-dead i64)
     (sups (map i64 ObsSupNode))
-    (sup-pid-to-id (map ObsTargetPid i64))
+    (sup-pid-to-id (map ObsPidKey i64))
     (sup-dead-head (list i64))
     (sup-dead-tail (list i64))
     (sup-dead-count i64)
@@ -181,7 +186,7 @@
     (ring EventRing)
     (total-messages i64)
     (crashes i64)
-    (ws-subs (map (pid WsSubCmd) i64)))
+    (ws-subs (map ObsPidKey (pair (pid WsSubCmd) i64))))
 
   ;; Messages sent from the observer engine to a per-client WebSocket pusher actor.
   (data WsSubCmd
@@ -193,17 +198,18 @@
   (data ObsCmd
     (ObsSetHttpPort (reply-to (pid ObsReply)) (ref i64) (port i64))
     (ObsGetHttpPort (reply-to (pid ObsReply)) (ref i64))
-    (ObsReg (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid) (name str) (role str) (tags (list str)))
-    (ObsUnreg (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid))
-    (ObsMetric (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid) (msg-delta i64) (latency-us i64))
+    (ObsReg (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey) (proxy (pid ObsProxyCmd))
+            (name str) (role str) (tags (list str)))
+    (ObsUnreg (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey))
+    (ObsMetric (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey) (msg-delta i64) (latency-us i64))
     (ObsRecordEvent (reply-to (pid ObsReply)) (ref i64) (kind str) (pid-id i64) (name str) (detail str) (latency-us i64))
     (ObsGetProcesses (reply-to (pid ObsReply)) (ref i64))
-    (ObsGetProcessInfo (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid))
+    (ObsGetProcessInfo (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey))
     (ObsGetSummary (reply-to (pid ObsReply)) (ref i64))
     (ObsGetInternals (reply-to (pid ObsReply)) (ref i64))
-    (ObsRegSup (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsTargetPid) (name str) (strategy str)
+    (ObsRegSup (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsPidKey) (proxy (pid ObsProxyCmd)) (name str) (strategy str)
                (parent-id i64) (children (list i64)) (restarts i64) (health str))
-    (ObsUnregSup (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsTargetPid))
+    (ObsUnregSup (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsPidKey))
     (ObsRecordRestart (reply-to (pid ObsReply)) (ref i64) (sup-id i64) (detail str))
     (ObsGetTree (reply-to (pid ObsReply)) (ref i64))
     (ObsGetEvents (reply-to (pid ObsReply)) (ref i64))
@@ -219,6 +225,7 @@
     (ObsShutdown (reply-to (pid ObsReply)) (ref i64))
     (ObsEngineUp (engine (pid ObsCmd)))
     (ObsPushHttpPort (port i64))
+    (ObsTargetDown (target ObsPidKey) (reason sym))
     (ObsGetEngine (reply-to (pid ObsReply)) (ref i64))
     (ObsRouterStop (reply-to (pid ObsReply)) (ref i64)))
 
@@ -281,9 +288,8 @@
       (bytes-to-hex raw)))
 
   ;; Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
-  (def- parse-pid-parts ((p ObsTargetPid)) -> (pair i64 i64)
-    (let* ((s (str p))
-           (n (len s)))
+  (def- parse-pid-parts ((s ObsPidKey)) -> (pair i64 i64)
+    (let ((n (len s)))
       (if (or (fx< n 10)
               (not (equal (sub s 0 6) "#<pid:"))
               (not (fx= (byte s (fx- n 1)) 62)))
@@ -357,7 +363,7 @@
            (filter-live-dead-ids procs (cdr xs) acc cnt))))))
 
   ;; Compact dead-queue FIFO lists when stale unregistered IDs exceed 2 * max-dead or dead-count reaches 0.
-  (def- compact-dead-queue ((procs (map i64 ObsProcess)) (p2id (map ObsTargetPid i64))
+  (def- compact-dead-queue ((procs (map i64 ObsProcess)) (p2id (map ObsPidKey i64))
                             (head (list i64)) (tail (list i64)) (cnt i64) (q-len i64)
                             (max-dead i64)) -> DeadQueue
     (cond
@@ -371,7 +377,7 @@
          (make-deadqueue procs p2id (car kept) nil (cdr kept) (cdr kept))))))
 
   ;; Evict oldest dead process records from the FIFO dead queue until dead-count <= max-dead, then compact.
-  (def- evict-dead-loop ((procs (map i64 ObsProcess)) (p2id (map ObsTargetPid i64))
+  (def- evict-dead-loop ((procs (map i64 ObsProcess)) (p2id (map ObsPidKey i64))
                          (head (list i64)) (tail (list i64)) (cnt i64) (q-len i64)
                          (max-dead i64)) -> DeadQueue
     (cond
@@ -404,7 +410,7 @@
            (filter-live-dead-sup-ids sups (cdr xs) acc cnt))))))
 
   ;; Compact dead-supervisor FIFO lists when stale unregistered IDs exceed 2 * max-dead-sups or count reaches 0.
-  (def- compact-dead-sup-queue ((sups (map i64 ObsSupNode)) (sp2id (map ObsTargetPid i64))
+  (def- compact-dead-sup-queue ((sups (map i64 ObsSupNode)) (sp2id (map ObsPidKey i64))
                                 (head (list i64)) (tail (list i64)) (cnt i64) (q-len i64)
                                 (max-dead i64)) -> SupDeadQueue
     (cond
@@ -418,7 +424,7 @@
          (make-supdeadqueue sups sp2id (car kept) nil (cdr kept) (cdr kept))))))
 
   ;; Evict oldest dead supervisor records from the FIFO dead queue until sup-dead-count <= max-dead-sups.
-  (def- evict-dead-sups-loop ((sups (map i64 ObsSupNode)) (sp2id (map ObsTargetPid i64))
+  (def- evict-dead-sups-loop ((sups (map i64 ObsSupNode)) (sp2id (map ObsPidKey i64))
                               (head (list i64)) (tail (list i64)) (cnt i64) (q-len i64)
                               (max-dead i64)) -> SupDeadQueue
     (cond
@@ -694,19 +700,23 @@
       (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Non-blocking bounded broadcast to WS subscribers: drops past 64 in-flight and auto-detaches failed sends.
-  (def- ws-broadcast-loop ((keys (list (pid WsSubCmd))) (subs (map (pid WsSubCmd) i64))
-                           (payload str)) -> (map (pid WsSubCmd) i64) (!actors !try)
+  (def- ws-broadcast-loop ((keys (list ObsPidKey)) (subs (map ObsPidKey (pair (pid WsSubCmd) i64)))
+                           (payload str)) -> (map ObsPidKey (pair (pid WsSubCmd) i64)) (!actors !try)
     (if (null keys)
       subs
-      (let* ((sub (car keys))
-             (inflight (get-or subs sub 0)))
-        (cond
-          ((fx>= inflight 64)
-           (ws-broadcast-loop (cdr keys) subs payload))
-          ((try-send-ws sub (WsPushJson payload))
-           (ws-broadcast-loop (cdr keys) (put subs sub (fx+ inflight 1)) payload))
-          (t
-           (ws-broadcast-loop (cdr keys) (del subs sub) payload))))))
+      (let ((k (car keys)))
+        (if (not (has subs k))
+          (ws-broadcast-loop (cdr keys) subs payload)
+          (let* ((ent (get subs k))
+                 (sub (car ent))
+                 (inflight (cdr ent)))
+            (cond
+              ((fx>= inflight 64)
+               (ws-broadcast-loop (cdr keys) subs payload))
+              ((try-send-ws sub (WsPushJson payload))
+               (ws-broadcast-loop (cdr keys) (put subs k (cons sub (fx+ inflight 1))) payload))
+              (t
+               (ws-broadcast-loop (cdr keys) (del subs k) payload))))))))
 
   ;; Broadcast a newly recorded event to all WS clients, returning the updated subscriber map.
   (def- broadcast-event ((st ObsState) (ev ObsEvent)) -> ObsState (!actors !try)
@@ -718,26 +728,70 @@
           (obsstate-with-ws-subs st subs1)))))
 
   ;; Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
-  (def- ws-stop-all-loop ((subs (list (pid WsSubCmd)))) -> bool (!actors !try)
-    (if (null subs)
+  (def- ws-stop-all-loop ((keys (list ObsPidKey)) (subs (map ObsPidKey (pair (pid WsSubCmd) i64)))) -> bool (!actors !try)
+    (if (null keys)
       t
       (progn
-        (try-send-ws (car subs) (WsSubStop))
-        (ws-stop-all-loop (cdr subs)))))
+        (if (has subs (car keys)) (try-send-ws (car (get subs (car keys))) (WsSubStop)) nil)
+        (ws-stop-all-loop (cdr keys) subs))))
 
   ;; ---------------------------------------------------------------------------
   ;; Observer Engine Actor (Tail-Recursive recv-match TCO Loop)
   ;; ---------------------------------------------------------------------------
 
-  ;; Erase a caller's actor protocol parameter into ObsTargetPid for monitor-only storage.
-  (def- (as-target-pid m) ((p (pid m))) -> ObsTargetPid
-    (let ((k 1))
-      (vec-ref (vec 0 p) k)))
+  ;; Safely send a control message to a per-target watch/kill proxy actor without crashing the engine.
+  (def- try-send-proxy ((px (pid ObsProxyCmd)) (cmd ObsProxyCmd)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send px cmd) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
 
-  ;; Reinterpret an observed handle as a WsSubCmd key solely for map membership cleanup on DOWN.
-  (def- as-ws-sub-key ((p ObsTargetPid)) -> (pid WsSubCmd)
-    (let ((k 1))
-      (vec-ref (vec 0 p) k)))
+  ;; Active typed watcher/kill proxy loop: relays target DOWN/exit notices to engine and 'kill on request.
+  (def- (obs-proxy-armed m) ((target (pid m)) (engine (pid ObsCmd)) (key ObsPidKey) (mref i64)) -> sym !actors
+    (recv-match
+      ((ObsProxyKill)
+       (sup/exit-actor target 'kill)
+       (obs-proxy-armed target engine key mref))
+      ((ObsProxyStop)
+       (if (fx> mref 0) (__acr_rt_demonitor mref) nil)
+       'stopped)
+      ((list 'down p reason) :when (and (equal p target) (symbolp reason))
+       (send engine (ObsTargetDown key reason))
+       'target-down)
+      ((list 'exit p reason) :when (and (equal p target) (symbolp reason))
+       (send engine (ObsTargetDown key reason))
+       'target-down)
+      ((list ':DOWN _ref p reason) :when (and (equal p target) (symbolp reason))
+       (send engine (ObsTargetDown key reason))
+       'target-down)
+      ((list 'down p _) :when (equal p engine)
+       (if (fx> mref 0) (__acr_rt_demonitor mref) nil)
+       'engine-down)))
+
+  ;; Spawn a typed watcher/kill proxy for caller actor target: installs (monitor target) synchronously before
+  ;; returning (preventing 'noproc races on fast exits), then waits selectively for ObsProxyArm/ObsProxyStop so
+  ;; any early 'down notice stays queued in the proxy until the engine commits registration.
+  (def- (spawn-target-proxy m) ((target (pid m)) (router (pid ObsCmd)) (key ObsPidKey)) -> (pid ObsProxyCmd) !actors
+    (let* (((caller (pid ObsProxyAck)) (self))
+           ((px (pid ObsProxyCmd))
+            (spawn
+              (lambda () -> sym
+                (let ((mr (monitor target)))
+                  (monitor router)
+                  (send caller (ObsProxyReady (self)))
+                  (let ((mref (if (numberp mr) (fx+ mr 0) 0)))
+                    (recv-match
+                      ((ObsProxyArm engine)
+                       (monitor engine)
+                       (obs-proxy-armed target engine key mref))
+                      ((ObsProxyStop)
+                       (if (fx> mref 0) (__acr_rt_demonitor mref) nil)
+                       'stopped)
+                      ((list 'down p _) :when (equal p router)
+                       (if (fx> mref 0) (__acr_rt_demonitor mref) nil)
+                       'router-down)))))
+              nil)))
+      (recv-match
+        ((ObsProxyReady p) :when (equal p px) px)
+        ((:after 5000) px))))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -746,66 +800,56 @@
       (if (pidp _s) (fx>= ref 0) nil)))
 
   ;; Return t iff target belongs to a remote cluster node rather than my-node.
-  (def- is-remote-pid-p ((target ObsTargetPid) (my-node i64)) -> bool
+  (def- is-remote-pid-p ((target ObsPidKey) (my-node i64)) -> bool
     (let* ((parts (parse-pid-parts target))
            (dst-node (car parts)))
       (and (fx> dst-node 0) (not (fx= dst-node my-node)))))
 
   ;; Return t iff target is still referenced by processes, supervisors, or active WS subscribers.
-  (def- target-still-tracked-p ((st ObsState) (target ObsTargetPid)) -> bool
+  (def- target-still-tracked-p ((st ObsState) (target ObsPidKey)) -> bool
     (or (has (obsstate-pid-to-id st) target)
         (has (obsstate-sup-pid-to-id st) target)
-        (has (obsstate-ws-subs st) (as-ws-sub-key target))))
+        (has (obsstate-ws-subs st) target)))
 
-  ;; Install at most one active watch for target: local monitor (ref 0) or remote monitor (ref > 0). A local
-  ;; target is monitored, never linked, so an engine crash or kill cannot cascade into the observed actors;
-  ;; a retained uncancellable local monitor (ref -1, see unwatch-target) is re-armed instead of stacked.
-  (def- ensure-monitored ((mon (map ObsTargetPid i64)) (target ObsTargetPid) (my-node i64)) -> (map ObsTargetPid i64) !actors
-    (cond
-      ((has mon target) (if (fx< (get mon target) 0) (put mon target 0) mon))
-      ((is-remote-pid-p target my-node)
-       (let ((mref (monitor target)))
-         (put mon target (if (numberp mref) (fx+ mref 0) 0))))
-      (t
-       (progn
-         (monitor target)
-         (put mon target 0)))))
+  ;; Install at most one active watch proxy for target; duplicate proxies are stopped immediately without monitoring.
+  (def- ensure-monitored ((mon (map ObsPidKey (pid ObsProxyCmd))) (target ObsPidKey) (proxy (pid ObsProxyCmd))
+                          (engine (pid ObsCmd))) -> (map ObsPidKey (pid ObsProxyCmd)) (!actors !try)
+    (if (has mon target)
+      (progn
+        (try-send-proxy proxy (ObsProxyStop))
+        mon)
+      (progn
+        (try-send-proxy proxy (ObsProxyArm engine))
+        (put mon target proxy))))
 
-  ;; Release the watch on target: demonitor and forget a remote ref; a local monitor cannot be cancelled, so
-  ;; it stays retained as ref -1 (not counted as active) until its 'down or a re-registration reuses it.
-  (def- unwatch-target ((mon (map ObsTargetPid i64)) (target ObsTargetPid))
-                       -> (map ObsTargetPid i64) !actors
-    (cond
-      ((not (has mon target)) mon)
-      ((fx<= (get mon target) 0) (put mon target -1))
-      (t (progn (__acr_rt_demonitor (get mon target)) (del mon target)))))
+  ;; Release the watch proxy for target cleanly (stops the proxy and removes its map entry).
+  (def- unwatch-target ((mon (map ObsPidKey (pid ObsProxyCmd))) (target ObsPidKey))
+                       -> (map ObsPidKey (pid ObsProxyCmd)) (!actors !try)
+    (if (not (has mon target))
+      mon
+      (progn
+        (try-send-proxy (get mon target) (ObsProxyStop))
+        (del mon target))))
 
-  ;; Cancel all remote monitors on observer engine shutdown (local monitors end with the engine itself).
-  (def- unwatch-all-loop ((ks (list ObsTargetPid)) (mon (map ObsTargetPid i64))) -> bool !actors
+  ;; Stop all active watch proxies on observer engine shutdown.
+  (def- unwatch-all-loop ((ks (list ObsPidKey)) (mon (map ObsPidKey (pid ObsProxyCmd)))) -> bool (!actors !try)
     (if (null ks)
       t
       (progn
-        (if (and (has mon (car ks)) (fx> (get mon (car ks)) 0)) (__acr_rt_demonitor (get mon (car ks))) nil)
+        (if (has mon (car ks)) (try-send-proxy (get mon (car ks)) (ObsProxyStop)) nil)
         (unwatch-all-loop (cdr ks) mon))))
 
-  ;; Count active watches (ref >= 0), excluding retained released local monitors (ref -1).
-  (def- active-watch-count ((ks (list ObsTargetPid)) (mon (map ObsTargetPid i64)) (acc i64)) -> i64
-    (if (null ks)
-      acc
-      (active-watch-count (cdr ks) mon (if (fx>= (get mon (car ks)) 0) (fx+ acc 1) acc))))
-
-  ;; Handle a local (exit/down p reason) or remote (:DOWN ref p reason) notice for actors, supervisors, or WS subs.
-  (def- handle-down-notice ((st ObsState) (dead-pid ObsTargetPid) (reason sym)) -> ObsState (!io !actors !try)
+  ;; Handle a local/proxy/remote DOWN or exit notice for actors, supervisors, or WS subs.
+  (def- handle-down-notice ((st ObsState) (dead-pid ObsPidKey) (reason sym)) -> ObsState (!io !actors !try)
     (let* ((now-ms (elapsed-ms (obsstate-start-ns st)))
            (rstr (reason-to-str reason))
            (is-crash (and (not (eq reason 'normal)) (not (eq reason 'shutdown))))
-           ;; Clear runtime watch & tracking once DOWN/exit fires.
+           ;; Clear runtime watch proxy & tracking once DOWN/exit fires.
            (mon0 (obsstate-monitored st))
-           (mon1 (if (has mon0 dead-pid) (del mon0 dead-pid) mon0))
+           (mon1 (unwatch-target mon0 dead-pid))
            ;; Drop dead WebSocket subscriber if dead-pid is one.
            (subs0 (obsstate-ws-subs st))
-           (sub-key (as-ws-sub-key dead-pid))
-           (subs1 (if (has subs0 sub-key) (del subs0 sub-key) subs0))
+           (subs1 (if (has subs0 dead-pid) (del subs0 dead-pid) subs0))
            (st0 (obsstate-with-monitored (obsstate-with-ws-subs st subs1) mon1))
            ;; Update tracked actor record if dead-pid is registered and currently alive.
            (p2id (obsstate-pid-to-id st0))
@@ -891,7 +935,7 @@
         st1)))
 
   ;; Handle ObsReg: assign/update process entry, deduplicate watches, preserve dead status on re-reg.
-  (def- handle-reg ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid)
+  (def- handle-reg ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey) (proxy (pid ObsProxyCmd))
                     (name str) (role str) (tags (list str))) -> ObsState (!io !actors !try)
     (let* ((now-ms (elapsed-ms (obsstate-start-ns st)))
            (p2id (obsstate-pid-to-id st))
@@ -909,8 +953,8 @@
                  (obsprocess-exit-reason old-p))
                (make-obsprocess id target name 'alive role tags 0 0 now-ms 0 "")))
            (mon1 (if was-dead
-                   (obsstate-monitored st)
-                   (ensure-monitored (obsstate-monitored st) target (obsstate-my-node st))))
+                   (progn (try-send-proxy proxy (ObsProxyStop)) (obsstate-monitored st))
+                   (ensure-monitored (obsstate-monitored st) target proxy (self))))
            (pr (ring-push (obsstate-ring st) now-ms "register" id name role 0))
            (st1 (make-obsstate
                   (obsstate-start-ns st) (obsstate-opts st)
@@ -933,7 +977,7 @@
       next-st))
 
   ;; Handle ObsUnreg: remove target from registry, compact dead queue, and release runtime watch if unused.
-  (def- handle-unreg ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid)) -> ObsState (!io !actors !try)
+  (def- handle-unreg ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey)) -> ObsState (!io !actors !try)
     (let ((p2id (obsstate-pid-to-id st)))
       (if (not (has p2id target))
         (progn
@@ -955,7 +999,7 @@
                      (obsstate-dead-head st) (obsstate-dead-tail st)
                      dc1 (obsstate-dead-q-len st) (obsstate-max-dead st)))
                (still-tracked (or (has (obsstate-sup-pid-to-id st) target)
-                                  (has (obsstate-ws-subs st) (as-ws-sub-key target))))
+                                  (has (obsstate-ws-subs st) target)))
                (mon1 (if still-tracked
                        (obsstate-monitored st)
                        (unwatch-target (obsstate-monitored st) target)))
@@ -979,7 +1023,7 @@
           next-st))))
 
   ;; Handle ObsMetric: update message count and latency sample for target actor and global counter.
-  (def- handle-metric ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsTargetPid)
+  (def- handle-metric ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey)
                        (msg-delta i64) (latency-us i64)) -> ObsState (!io !actors !try)
     (let ((p2id (obsstate-pid-to-id st)))
       (if (not (has p2id target))
@@ -1018,8 +1062,8 @@
       next-st))
 
   ;; Handle ObsRegSup: register or update a supervisor node, deduplicate watches, preserve dead status on re-reg.
-  (def- handle-reg-sup ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsTargetPid) (name str)
-                        (strategy str) (parent-id i64) (children (list i64))
+  (def- handle-reg-sup ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (sup-pid ObsPidKey) (proxy (pid ObsProxyCmd))
+                        (name str) (strategy str) (parent-id i64) (children (list i64))
                         (restarts i64) (health str)) -> ObsState (!io !actors !try)
     (let* ((now-ms (elapsed-ms (obsstate-start-ns st)))
            (sp2id (obsstate-sup-pid-to-id st))
@@ -1032,8 +1076,8 @@
            (node (make-obssupnode sid sup-pid name strategy parent-id children restarts
                    (if was-dead "dead" health)))
            (mon1 (if was-dead
-                   (obsstate-monitored st)
-                   (ensure-monitored (obsstate-monitored st) sup-pid (obsstate-my-node st))))
+                   (progn (try-send-proxy proxy (ObsProxyStop)) (obsstate-monitored st))
+                   (ensure-monitored (obsstate-monitored st) sup-pid proxy (self))))
            (pr (ring-push (obsstate-ring st) now-ms "supervisor" sid name strategy 0))
            (st1 (make-obsstate
                   (obsstate-start-ns st) (obsstate-opts st)
@@ -1056,7 +1100,7 @@
 
   ;; Handle ObsUnregSup: remove a supervisor node, compact dead-sup queue, and release runtime watch if unused.
   (def- handle-unreg-sup ((st ObsState) (reply-to (pid ObsReply)) (ref i64)
-                          (sup-pid ObsTargetPid)) -> ObsState (!io !actors !try)
+                          (sup-pid ObsPidKey)) -> ObsState (!io !actors !try)
     (let ((sp2id (obsstate-sup-pid-to-id st)))
       (if (not (has sp2id sup-pid))
         (progn
@@ -1078,7 +1122,7 @@
                       (obsstate-sup-dead-head st) (obsstate-sup-dead-tail st)
                       sdc1 (obsstate-sup-dead-q-len st) (obsstate-max-dead-sups st)))
                (still-tracked (or (has (obsstate-pid-to-id st) sup-pid)
-                                  (has (obsstate-ws-subs st) (as-ws-sub-key sup-pid))))
+                                  (has (obsstate-ws-subs st) sup-pid)))
                (mon1 (if still-tracked
                        (obsstate-monitored st)
                        (unwatch-target (obsstate-monitored st) sup-pid)))
@@ -1150,12 +1194,13 @@
            ((fx= dst-local 1)
             (try-send-reply reply-to (ObsKillReply ref 403 "{\"ok\":false,\"error\":\"cannot_kill_main\"}"))
             st)
-           ((equal target (as-target-pid (self)))
+           ((equal target (str (self)))
             (try-send-reply reply-to (ObsKillReply ref 403 "{\"ok\":false,\"error\":\"cannot_kill_observer\"}"))
             st)
            (t
             (let* ((now-ms (elapsed-ms (obsstate-start-ns st)))
-                   (_k (sup/exit-actor target 'kill))
+                   (mon (obsstate-monitored st))
+                   (_k (if (has mon target) (try-send-proxy (get mon target) (ObsProxyKill)) nil))
                    (pr (ring-push (obsstate-ring st) now-ms "kill" id (obsprocess-name p) "api_kill" 0))
                    (next-st (broadcast-event (obsstate-with-ring st (car pr)) (cdr pr))))
               (try-send-reply reply-to
@@ -1169,24 +1214,26 @@
     (recv-match
       ((list 'down p reason)
        (if (and (pidp p) (symbolp reason))
-         (obs-engine-loop (handle-down-notice st p reason))
+         (obs-engine-loop (handle-down-notice st (str p) reason))
          (obs-engine-loop st)))
       ((list 'exit p reason)
        (if (and (pidp p) (symbolp reason))
-         (obs-engine-loop (handle-down-notice st p reason))
+         (obs-engine-loop (handle-down-notice st (str p) reason))
          (obs-engine-loop st)))
       ((list ':DOWN _ref p reason)
        (if (and (pidp p) (symbolp reason))
-         (obs-engine-loop (handle-down-notice st p reason))
+         (obs-engine-loop (handle-down-notice st (str p) reason))
          (obs-engine-loop st)))
+      ((ObsTargetDown target reason)
+       (obs-engine-loop (handle-down-notice st target reason)))
       ((ObsSetHttpPort reply-to ref port)
        (try-send-reply reply-to (ObsAck ref t))
        (obs-engine-loop (obsstate-with-http-port st port)))
       ((ObsGetHttpPort reply-to ref)
        (try-send-reply reply-to (ObsIdReply ref (obsstate-http-port st)))
        (obs-engine-loop st))
-      ((ObsReg reply-to ref target name role tags)
-       (obs-engine-loop (handle-reg st reply-to ref target name role tags)))
+      ((ObsReg reply-to ref target proxy name role tags)
+       (obs-engine-loop (handle-reg st reply-to ref target proxy name role tags)))
       ((ObsUnreg reply-to ref target)
        (obs-engine-loop (handle-unreg st reply-to ref target)))
       ((ObsMetric reply-to ref target msg-delta latency-us)
@@ -1216,10 +1263,10 @@
              (obsstate-dead-q-len st)
              (obsstate-sup-dead-count st)
              (obsstate-sup-dead-q-len st)
-             (active-watch-count (map-keys (obsstate-monitored st)) (obsstate-monitored st) 0))))
+             (len (obsstate-monitored st)))))
        (obs-engine-loop st))
-      ((ObsRegSup reply-to ref sup-pid name strategy parent-id children restarts health)
-       (obs-engine-loop (handle-reg-sup st reply-to ref sup-pid name strategy parent-id children restarts health)))
+      ((ObsRegSup reply-to ref sup-pid proxy name strategy parent-id children restarts health)
+       (obs-engine-loop (handle-reg-sup st reply-to ref sup-pid proxy name strategy parent-id children restarts health)))
       ((ObsUnregSup reply-to ref sup-pid)
        (obs-engine-loop (handle-unreg-sup st reply-to ref sup-pid)))
       ((ObsRecordRestart reply-to ref sup-id detail)
@@ -1256,28 +1303,31 @@
        (obs-engine-loop (handle-kill-by-id st reply-to ref id origin)))
       ((ObsWsAttach reply-to ref sub)
        (let* ((subs0 (obsstate-ws-subs st))
-              (already (has subs0 sub))
+              (sk (str sub))
+              (already (has subs0 sk))
               (mon1 (if already
                       (obsstate-monitored st)
-                      (ensure-monitored (obsstate-monitored st) (as-target-pid sub) (obsstate-my-node st))))
-              (subs1 (if already subs0 (put subs0 sub 0)))
+                      (ensure-monitored (obsstate-monitored st) sk (spawn-target-proxy sub (self) sk) (self))))
+              (subs1 (if already subs0 (put subs0 sk (cons sub 0))))
               (next-st (obsstate-with-monitored (obsstate-with-ws-subs st subs1) mon1)))
          (try-send-reply reply-to (ObsAck ref t))
          (obs-engine-loop next-st)))
       ((ObsWsAck sub)
-       (let ((subs0 (obsstate-ws-subs st)))
-         (if (has subs0 sub)
-           (let ((n (get subs0 sub)))
-             (obs-engine-loop (obsstate-with-ws-subs st (put subs0 sub (if (fx> n 0) (fx- n 1) 0)))))
+       (let* ((subs0 (obsstate-ws-subs st))
+              (sk (str sub)))
+         (if (has subs0 sk)
+           (let* ((ent (get subs0 sk))
+                  (n (cdr ent)))
+             (obs-engine-loop (obsstate-with-ws-subs st (put subs0 sk (cons (car ent) (if (fx> n 0) (fx- n 1) 0))))))
            (obs-engine-loop st))))
       ((ObsWsDetach sub)
        (let* ((subs0 (obsstate-ws-subs st))
-              (subs1 (if (has subs0 sub) (del subs0 sub) subs0))
+              (sk (str sub))
+              (subs1 (if (has subs0 sk) (del subs0 sk) subs0))
               (st1 (obsstate-with-ws-subs st subs1))
-              (tpid (as-target-pid sub))
-              (mon1 (if (target-still-tracked-p st1 tpid)
+              (mon1 (if (target-still-tracked-p st1 sk)
                       (obsstate-monitored st1)
-                      (unwatch-target (obsstate-monitored st1) tpid))))
+                      (unwatch-target (obsstate-monitored st1) sk))))
          (obs-engine-loop (obsstate-with-monitored st1 mon1))))
       ((ObsPushHttpPort port) (obs-engine-loop (obsstate-with-http-port st port)))
       ((ObsGetEngine reply-to ref)
@@ -1288,7 +1338,7 @@
        (obs-engine-loop st))
       ((ObsEngineUp _) (obs-engine-loop st))
       ((ObsShutdown reply-to ref)
-       (ws-stop-all-loop (map-keys (obsstate-ws-subs st)))
+       (ws-stop-all-loop (map-keys (obsstate-ws-subs st)) (obsstate-ws-subs st))
        (unwatch-all-loop (map-keys (obsstate-monitored st)) (obsstate-monitored st))
        (try-send-reply reply-to (ObsAck ref t))
        'shutdown)))
@@ -1297,7 +1347,7 @@
   ;; itself to the router on every (re)start, so only the router ever sees restart handshakes.
   (def- obs-engine-entry ((router (pid ObsCmd)) (start-ns i64) (opts ObsOpts)) -> sym (!io !actors !try)
     (let* ((_trap (sup/trap-exit t))
-           (parts (parse-pid-parts (as-target-pid (self))))
+           (parts (parse-pid-parts (str (self))))
            (my-node (if (fx>= (car parts) 0) (car parts) 0)))
       (send router (ObsEngineUp (self)))
       (obs-engine-loop
@@ -1312,14 +1362,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Stable Engine Router (Crash-Free Forwarder Owning the Engine Supervisor)
   ;; ---------------------------------------------------------------------------
-
-  ;; Forward one client command to the live engine. List-shaped messages (stale DOWN notices for an old
-  ;; engine, supervisor notices) are dropped so only ObsCmd values ever reach the engine mailbox.
-  (def- (router-forward m) ((engine (pid ObsCmd)) (msg m)) -> bool !actors
-    (let ((erased (let ((k__ 1)) (vec-ref (vec 0 msg) k__))))
-      (if (pairp erased)
-        nil
-        (progn (send engine erased) t))))
 
   ;; Stop the engine supervisor (killing any live engine), acknowledge the caller, and end the router.
   (def- router-stop ((eng-sup (pid sup/SupCtl)) (reply-to (pid ObsReply)) (ref i64)) -> sym (!io !actors !try)
@@ -1349,7 +1391,7 @@
       ((list 'child-restarted _ _ _ _) (router-wait eng-sup port))))
 
   ;; Live engine: answer router-level requests, track the bound HTTP port, fall back to waiting when the
-  ;; engine dies, and forward every other command (replies flow straight from the engine to the caller).
+  ;; engine dies, and forward every client ObsCmd with full static type safety (replies flow straight to caller).
   (def- router-loop ((eng-sup (pid sup/SupCtl)) (port i64) (engine (pid ObsCmd))) -> sym (!io !actors !try)
     (recv-match
       ((ObsEngineUp p) (router-adopt eng-sup port p))
@@ -1362,9 +1404,36 @@
        (router-loop eng-sup p engine))
       ((list 'down p _) :when (equal p engine) (router-wait eng-sup port))
       ((list 'sup-max-restarts _ _ _) 'engine-gone)
-      (msg
-       (router-forward engine msg)
-       (router-loop eng-sup port engine))))
+      ((list 'down _ _) (router-loop eng-sup port engine))
+      ((list 'sup-ready _ _) (router-loop eng-sup port engine))
+      ((list 'child-done _ _) (router-loop eng-sup port engine))
+      ((list 'child-restarted _ _ _ _) (router-loop eng-sup port engine))
+      ((ObsGetHttpPort rt r) (try-send-engine engine (ObsGetHttpPort rt r)) (router-loop eng-sup port engine))
+      ((ObsReg rt r pk px nm ro tg) (try-send-engine engine (ObsReg rt r pk px nm ro tg)) (router-loop eng-sup port engine))
+      ((ObsUnreg rt r pk) (try-send-engine engine (ObsUnreg rt r pk)) (router-loop eng-sup port engine))
+      ((ObsMetric rt r pk d l) (try-send-engine engine (ObsMetric rt r pk d l)) (router-loop eng-sup port engine))
+      ((ObsRecordEvent rt r k pid nm det l) (try-send-engine engine (ObsRecordEvent rt r k pid nm det l)) (router-loop eng-sup port engine))
+      ((ObsGetProcesses rt r) (try-send-engine engine (ObsGetProcesses rt r)) (router-loop eng-sup port engine))
+      ((ObsGetProcessInfo rt r pk) (try-send-engine engine (ObsGetProcessInfo rt r pk)) (router-loop eng-sup port engine))
+      ((ObsGetSummary rt r) (try-send-engine engine (ObsGetSummary rt r)) (router-loop eng-sup port engine))
+      ((ObsGetInternals rt r) (try-send-engine engine (ObsGetInternals rt r)) (router-loop eng-sup port engine))
+      ((ObsRegSup rt r pk px nm st pid ch rs hl) (try-send-engine engine (ObsRegSup rt r pk px nm st pid ch rs hl)) (router-loop eng-sup port engine))
+      ((ObsUnregSup rt r pk) (try-send-engine engine (ObsUnregSup rt r pk)) (router-loop eng-sup port engine))
+      ((ObsRecordRestart rt r sid det) (try-send-engine engine (ObsRecordRestart rt r sid det)) (router-loop eng-sup port engine))
+      ((ObsGetTree rt r) (try-send-engine engine (ObsGetTree rt r)) (router-loop eng-sup port engine))
+      ((ObsGetEvents rt r) (try-send-engine engine (ObsGetEvents rt r)) (router-loop eng-sup port engine))
+      ((ObsGetSnapshotJson rt r) (try-send-engine engine (ObsGetSnapshotJson rt r)) (router-loop eng-sup port engine))
+      ((ObsGetSummaryJson rt r) (try-send-engine engine (ObsGetSummaryJson rt r)) (router-loop eng-sup port engine))
+      ((ObsGetProcessesJson rt r) (try-send-engine engine (ObsGetProcessesJson rt r)) (router-loop eng-sup port engine))
+      ((ObsGetTreeJson rt r) (try-send-engine engine (ObsGetTreeJson rt r)) (router-loop eng-sup port engine))
+      ((ObsGetEventsJson rt r) (try-send-engine engine (ObsGetEventsJson rt r)) (router-loop eng-sup port engine))
+      ((ObsKillById rt r id orig) (try-send-engine engine (ObsKillById rt r id orig)) (router-loop eng-sup port engine))
+      ((ObsWsAttach rt r sub) (try-send-engine engine (ObsWsAttach rt r sub)) (router-loop eng-sup port engine))
+      ((ObsWsAck sub) (try-send-engine engine (ObsWsAck sub)) (router-loop eng-sup port engine))
+      ((ObsWsDetach sub) (try-send-engine engine (ObsWsDetach sub)) (router-loop eng-sup port engine))
+      ((ObsShutdown rt r) (try-send-engine engine (ObsShutdown rt r)) (router-loop eng-sup port engine))
+      ((ObsPushHttpPort p) (try-send-engine engine (ObsPushHttpPort p)) (router-loop eng-sup port engine))
+      ((ObsTargetDown pk why) (try-send-engine engine (ObsTargetDown pk why)) (router-loop eng-sup port engine))))
 
   ;; Router actor entry: owns the engine supervisor, so its ready/restart notices and every engine restart
   ;; announcement reach only the router and never the mailbox of the actor that started the observer.
@@ -1824,16 +1893,19 @@
   ;; Returns the assigned stable integer process ID.
   (def (observer-register m) ((o Observer) (target (pid m)) (name str) (role str) (tags (list str)))
                              -> i64 (!io !actors)
-    (obs-call (observer-router o) ObsReg ((as-target-pid target) name role tags) ObsIdReply 0))
+    (let* ((router (observer-router o))
+           (key (str target))
+           (proxy (spawn-target-proxy target router key)))
+      (obs-call router ObsReg (key proxy name role tags) ObsIdReply 0)))
 
   ;; Remove actor target from the observer registry and log an unregister event.
   (def (observer-unregister m) ((o Observer) (target (pid m))) -> bool (!io !actors)
-    (obs-call (observer-router o) ObsUnreg ((as-target-pid target)) ObsAck nil))
+    (obs-call (observer-router o) ObsUnreg ((str target)) ObsAck nil))
 
   ;; Record message count delta and optional latency sample (microseconds) for target actor.
   (def (observer-record-metric m) ((o Observer) (target (pid m)) (msg-delta i64) (latency-us i64))
                                   -> bool (!io !actors)
-    (obs-call (observer-router o) ObsMetric ((as-target-pid target) msg-delta latency-us) ObsAck nil))
+    (obs-call (observer-router o) ObsMetric ((str target) msg-delta latency-us) ObsAck nil))
 
   ;; Append a custom trace or latency event to the bounded ring buffer, returning its sequence number.
   (def observer-record-event ((o Observer) (kind str) (pid-id i64) (name str)
@@ -1846,7 +1918,7 @@
 
   ;; Return the tracked ObsProcess record for target actor, or nil if not registered.
   (def (observer-process-info m) ((o Observer) (target (pid m))) -> (? ObsProcess) (!io !actors)
-    (obs-call (observer-router o) ObsGetProcessInfo ((as-target-pid target)) ObsProcInfoReply nil))
+    (obs-call (observer-router o) ObsGetProcessInfo ((str target)) ObsProcInfoReply nil))
 
   ;; Return aggregate live/dead/crash/throughput/ring-buffer summary metrics.
   (def observer-summary ((o Observer)) -> ObsSummary (!io !actors)
@@ -1861,11 +1933,14 @@
   (def (observer-register-supervisor m) ((o Observer) (sup-pid (pid m)) (name str) (strategy str)
                                          (parent-id i64) (children (list i64))
                                          (restarts i64) (health str)) -> i64 (!io !actors)
-    (obs-call (observer-router o) ObsRegSup ((as-target-pid sup-pid) name strategy parent-id children restarts health) ObsIdReply 0))
+    (let* ((router (observer-router o))
+           (key (str sup-pid))
+           (proxy (spawn-target-proxy sup-pid router key)))
+      (obs-call router ObsRegSup (key proxy name strategy parent-id children restarts health) ObsIdReply 0)))
 
   ;; Remove supervisor node sup-pid from the observer topology registry.
   (def (observer-unregister-supervisor m) ((o Observer) (sup-pid (pid m))) -> bool (!io !actors)
-    (obs-call (observer-router o) ObsUnregSup ((as-target-pid sup-pid)) ObsAck nil))
+    (obs-call (observer-router o) ObsUnregSup ((str sup-pid)) ObsAck nil))
 
   ;; Increment the restart counter of supervisor sup-id and record a restart event in the ring buffer.
   (def observer-record-restart ((o Observer) (sup-id i64) (detail str)) -> bool (!io !actors)
