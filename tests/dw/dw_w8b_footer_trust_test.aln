@@ -36,7 +36,7 @@
 (def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
 
 ;; 4-byte little-endian PLAIN encoding of a small non-negative int32 v.
-(def- le4 ((v i64)) -> str (bytes-from-tvec (u8-vec-set (u8-vec-make 4 0) 0 v) 0 4))
+(def- le4 ((v i64)) -> str (bytes-from-tvec (i32-vec-set (i32-vec-make 1 0) 0 v) 0 1))
 
 ;; 8-byte little-endian PLAIN encoding of a small non-negative int64 v.
 (def- le8 ((v i64)) -> str (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 0 v) 0 8))
@@ -769,8 +769,33 @@
                      (null (pff/dw-pq-fast-stream-glob-sum-rg 3 5 15 p2-f64 chf mis-rf ch32-3))))
          (c14 (check "MP-HOSTILE-7: lockstep Q1 rejects page-2 lying-footer out-of-range key"
                      (null (pff/dw-pq-fast-stream-q1-rg 3 0 2 0 2 0 100 lie-g0 ch32-3 rg1 ch32-3 rq ch32-3
-                                                        p2-f64 chf rd chf rt chf nil nil)))))
-    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14))))
+                                                        p2-f64 chf rd chf rt chf nil nil))))
+         ;; 4. Zero-copy raw Q1/Q6 sign-extension, negative lying key, and half-RG page partitioning
+         (neg-g0 (mk-2p-i32 0 -1 0))
+         (neg-q (mk-2p-i32 -5 30 -10))
+         (s-q1-neg (pff/dw-pq-fast-stream-q1-rg 3 0 2 0 2 0 100 rg0 ch32-3 rg1 ch32-3 neg-q ch32-3 p2-f64 chf rd chf rt chf nil nil))
+         (s-q6-p0 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf neg-q ch32-3 p2-f64 chf rf ch32-3 0 1))
+         (s-q6-p1 (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf neg-q ch32-3 p2-f64 chf rf ch32-3 1 2))
+         (s-q6-neg (pff/dw-pq-fast-stream-glob-q6-rg 3 5 30 0.05 0.07 24 rd chf neg-q ch32-3 p2-f64 chf rf ch32-3))
+         (c15 (check "MP-8: count-plain-pages returns 2 on valid 2-page chunk and 0 on hostile"
+                     (and (fx= (pff/dw-pq-fast-count-plain-pages rd chf 5 8 3) 2)
+                          (fx= (pff/dw-pq-fast-count-plain-pages bad-ovf ch32-3 1 4 3) 0)
+                          (fx= (pff/dw-pq-fast-count-plain-pages bad-trl ch32 1 4 5) 0))))
+         (c16 (check "MP-9: Q6 half-RG partition [0,1)+[1,2) exact parity with negative i32 qty"
+                     (and (not (null s-q6-p0)) (not (null s-q6-p1)) (not (null s-q6-neg))
+                          (f64= (f64+ (car s-q6-p0) (car s-q6-p1)) (car s-q6-neg))
+                          (fx= (fx+ (cdr s-q6-p0) (cdr s-q6-p1)) (cdr s-q6-neg))
+                          (fx= (cdr s-q6-neg) 1))))
+         (c17 (check "MP-10: raw Q1 sign-extends negative i32 qty and rejects negative lying key"
+                     (and (not (null s-q1-neg))
+                          (fx= (i64-vec-ref (car s-q1-neg) 3) -15)
+                          (fx= (i64-vec-ref (car s-q1-neg) 5) 30)
+                          (null (pff/dw-pq-fast-stream-q1-rg 3 0 2 0 2 0 100 neg-g0 ch32-3 rg1 ch32-3 rq ch32-3
+                                                             p2-f64 chf rd chf rt chf nil nil)))))
+         (c18 (check "MP-11: Q6 half-RG partition rejects mismatched/corrupt skipped half"
+                     (and (null (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf mis-rf ch32-3 0 1))
+                          (null (pff/dw-pq-fast-stream-glob-q6-rg-part 3 5 30 0.05 0.07 24 rd chf rq ch32-3 p2-f64 chf mis-rf ch32-3 1 2))))))
+    (all-ok (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18))))
 
 ;; Run every footer-trust regression in a private temporary directory.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
