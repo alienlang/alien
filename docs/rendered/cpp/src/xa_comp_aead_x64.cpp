@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 279 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 283 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -363,6 +363,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 [[nodiscard]] AlVal xa_aead_zround(auto acc, auto r, auto nr);
 [[nodiscard]] AlVal xa_aead_zwipe_frame(auto acc, auto off, auto n);
+[[nodiscard]] AlVal xa_aead_cc8_ld(auto acc);
+[[nodiscard]] AlVal xa_aead_cc8_fin(auto acc, auto ks);
+[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc, auto p);
+[[nodiscard]] AlVal xa_aead_cc8_io(auto acc);
 
 /// Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
 // local
@@ -4151,6 +4155,57 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
 // local
 [[nodiscard]] AlVal xa_aead_cc8_batch(auto acc, auto p, auto poly, auto ks, auto fast) {
+  const auto a4 = xa_aead_cc8_dround(
+    xa_asm(
+      xa_aead_stq(
+        xa_asm(xa_aead_cc8_ld(acc), mov_ri(int64_t{0}, int64_t{10})),
+        int64_t{4},
+        int64_t{960},
+        int64_t{0}
+      ),
+      label(al_cat(p, "_rnd"))
+    ),
+    poly,
+    fast
+  );
+  const auto a5 = xa_aead_stq(
+    xa_asm(
+      xa_aead_ldq(
+        al_if(al_truthy(poly), [&]() { return xa_asm(a4, add_ri(int64_t{1}, int64_t{48})); }, [&]() { return a4; }),
+        int64_t{0},
+        int64_t{4},
+        int64_t{960}
+      ),
+      sub_ri(int64_t{0}, int64_t{1})
+    ),
+    int64_t{4},
+    int64_t{960},
+    int64_t{0}
+  );
+  const auto a6 = xa_asm(a5, jcc("ne", al_cat(p, "_rnd")));
+  return xa_aead_cc8_fin(
+    [&]() -> AlVal {
+      if (al_truthy(poly)) {
+        return xa_asm(
+          xa_aead_poly_blk(
+            xa_aead_poly_blk(a6, int64_t{1}, int64_t{0}, fast),
+            int64_t{1},
+            int64_t{16},
+            fast
+          ),
+          add_ri(int64_t{1}, int64_t{32})
+        );
+      } else {
+        return a6;
+      }
+    }(),
+    ks
+  );
+}
+
+/// Emit the batch state load (rows 0..2 shared, row 3 per group) into ymm0..15.
+// local
+[[nodiscard]] AlVal xa_aead_cc8_ld(auto acc) {
   const auto a0 = xa_aead_yld(
     xa_aead_yld(
       xa_aead_yld(
@@ -4199,7 +4254,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{4},
     int64_t{160}
   );
-  const auto a3 = xa_aead_yld(
+  return xa_aead_yld(
     xa_aead_yld(
       xa_aead_yld(
         xa_aead_yld(a2, int64_t{12}, int64_t{4}, int64_t{0}),
@@ -4215,53 +4270,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{4},
     int64_t{192}
   );
-  const auto a4 = xa_aead_cc8_dround(
-    xa_asm(
-      xa_aead_stq(
-        xa_asm(a3, mov_ri(int64_t{0}, int64_t{10})),
-        int64_t{4},
-        int64_t{960},
-        int64_t{0}
-      ),
-      label(al_cat(p, "_rnd"))
-    ),
-    poly,
-    fast
-  );
-  const auto a5 = xa_aead_stq(
-    xa_asm(
-      xa_aead_ldq(
-        al_if(al_truthy(poly), [&]() { return xa_asm(a4, add_ri(int64_t{1}, int64_t{48})); }, [&]() { return a4; }),
-        int64_t{0},
-        int64_t{4},
-        int64_t{960}
-      ),
-      sub_ri(int64_t{0}, int64_t{1})
-    ),
-    int64_t{4},
-    int64_t{960},
-    int64_t{0}
-  );
-  const auto a6 = xa_asm(a5, jcc("ne", al_cat(p, "_rnd")));
-  const auto a7 = [&]() -> AlVal {
-    if (al_truthy(poly)) {
-      return xa_asm(
-        xa_aead_poly_blk(
-          xa_aead_poly_blk(a6, int64_t{1}, int64_t{0}, fast),
-          int64_t{1},
-          int64_t{16},
-          fast
-        ),
-        add_ri(int64_t{1}, int64_t{32})
-      );
-    } else {
-      return a6;
-    }
-  }();
+}
+
+/// Emit the feed-forward and output of all 4 groups (per `ks`) and step the counters by 8 blocks.
+// local
+[[nodiscard]] AlVal xa_aead_cc8_fin(auto acc, auto ks) {
   const auto a8 = xa_aead_cc8_out(
     xa_aead_cc8_out(
       xa_aead_cc8_out(
-        xa_aead_yst(a7, int64_t{4}, int64_t{320}, int64_t{15}),
+        xa_aead_yst(acc, int64_t{4}, int64_t{320}, int64_t{15}),
         int64_t{0},
         int64_t{15},
         ks
@@ -4274,25 +4291,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     int64_t{15},
     ks
   );
-  const auto a9 = xa_aead_cc8_out(
-    xa_aead_yld(a8, int64_t{15}, int64_t{4}, int64_t{320}),
-    int64_t{3},
-    int64_t{0},
-    ks
+  return xa_aead_cc8_step_ctrs(
+    xa_aead_cc8_out(
+      xa_aead_yld(a8, int64_t{15}, int64_t{4}, int64_t{320}),
+      int64_t{3},
+      int64_t{0},
+      ks
+    ),
+    int64_t{96}
   );
-  return xa_aead_cc8_step_ctrs(a9, int64_t{96});
 }
 
-/// Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+/// Emit the Poly1305 key setup from the OTK r || s at `[rsp + off]`: clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
 /// pad s at `[rsp + 936..951]`, and h = 0.
 // local
-[[nodiscard]] AlVal xa_aead_cc8_poly_key(auto acc) {
-  const auto a0 = xa_aead_ldq(
-    xa_aead_ldq(acc, int64_t{0}, int64_t{7}, int64_t{72}),
-    int64_t{11},
-    int64_t{0},
-    int64_t{0}
-  );
+[[nodiscard]] AlVal xa_aead_cc8_poly_key(auto acc, auto off) {
+  const auto a0 = xa_aead_ldq(acc, int64_t{11}, int64_t{4}, off);
   const auto a1 = xa_aead_ldq(
     xa_asm(
       a0,
@@ -4300,8 +4314,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       and_rr(int64_t{11}, int64_t{8})
     ),
     int64_t{9},
-    int64_t{0},
-    int64_t{8}
+    int64_t{4},
+    (off + int64_t{8})
   );
   const auto a2 = xa_aead_stq(
     xa_asm(
@@ -4327,14 +4341,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a4 = xa_aead_stq(
     xa_aead_ldq(
       xa_aead_stq(
-        xa_aead_ldq(a3, int64_t{8}, int64_t{0}, int64_t{16}),
+        xa_aead_ldq(a3, int64_t{8}, int64_t{4}, (off + int64_t{16})),
         int64_t{4},
         int64_t{936},
         int64_t{8}
       ),
       int64_t{8},
-      int64_t{0},
-      int64_t{24}
+      int64_t{4},
+      (off + int64_t{24})
     ),
     int64_t{4},
     int64_t{944},
@@ -4348,7 +4362,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h.
+/// Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks; then in_len <= 448 branches to
+/// `.Lcc_small`, in_len >= 512 to `.Lcc_vg` (block 0 stitched into batch 0; an open goes on to `.Lcc_mb`), and 449..511
+/// falls through (`.Lcc_mb`).
 // local
 [[nodiscard]] AlVal xa_aead_cc8_setup(auto acc) {
   const auto a0 = xa_aead_stq(
@@ -4358,7 +4374,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       push(int64_t{3}),
       push(int64_t{5}),
       push(int64_t{14}),
-      sub_ri(int64_t{4}, int64_t{992})
+      sub_ri(int64_t{4}, int64_t{2272})
     ),
     int64_t{4},
     int64_t{912},
@@ -4496,39 +4512,96 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{235736079}
     )
   );
-  return xa_aead_cc8_poly_key(
-    xa_aead_store_u32s(
-      a10,
+  return xa_asm(
+    xa_aead_ldq(
+      xa_aead_store_u32s(
+        a10,
+        int64_t{0},
+        int64_t{288},
+        sexp(
+          int64_t{8},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0},
+          int64_t{8},
+          int64_t{0},
+          int64_t{0},
+          int64_t{0}
+        )
+      ),
+      int64_t{8},
+      int64_t{7},
+      int64_t{40}
+    ),
+    cmp_ri(int64_t{8}, int64_t{448}),
+    jcc("be", ".Lcc_small"),
+    cmp_ri(int64_t{8}, int64_t{512}),
+    jcc("ae", ".Lcc_vg")
+  );
+}
+
+/// in_len <= 448: block 7's counter 8 -> 0, so one keystream batch gives blocks 1..7 at `[rsp + 384..831]` and block 0
+/// (the OTK) at `[rsp + 832]`; then the AAD pass and the shared tail XOR (zero scalar block-0 call).
+// local
+[[nodiscard]] AlVal xa_aead_cc8_small(auto acc) {
+  const auto a0 = xa_aead_cc8_batch(
+    xa_asm(
+      acc,
+      label(".Lcc_small"),
+      mov_ri(int64_t{0}, int64_t{0}),
+      mov_mr32(int64_t{4}, int64_t{208}, int64_t{0})
+    ),
+    ".Lcc_bs",
+    nullptr,
+    true,
+    nullptr
+  );
+  return xa_asm(
+    xa_aead_ldq(
+      xa_aead_cc8_aad(xa_aead_cc8_poly_key(a0, int64_t{832}), ".Lcc_saad"),
       int64_t{0},
-      int64_t{288},
-      sexp(
-        int64_t{8},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{8},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0}
-      )
+      int64_t{4},
+      int64_t{952}
+    ),
+    cmp_ri(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lcc_hrest"),
+    jmp(".Lcc_tgo")
+  );
+}
+
+/// Emit the AAD pass (label prefix `p`) and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open,
+/// out for seal), remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+// local
+[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc, auto p) {
+  return xa_aead_cc8_io(
+    xa_aead_poly_buf(
+      xa_aead_ldq(
+        xa_aead_ldq(
+          xa_aead_ldq(acc, int64_t{7}, int64_t{4}, int64_t{912}),
+          int64_t{1},
+          int64_t{7},
+          int64_t{16}
+        ),
+        int64_t{6},
+        int64_t{7},
+        int64_t{24}
+      ),
+      p
     )
   );
 }
 
-/// Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
-/// remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+/// Emit the CTR state only (rsi, rdi, rcx, `[rsp + 952]`, `[rsp + 968]` as above).
 // local
-[[nodiscard]] AlVal xa_aead_cc8_aad(auto acc) {
-  const auto a0 = xa_aead_ldq(
-    xa_aead_ldq(acc, int64_t{1}, int64_t{7}, int64_t{16}),
-    int64_t{6},
-    int64_t{7},
-    int64_t{24}
-  );
-  const auto a1 = xa_aead_ldq(xa_aead_poly_buf(a0, ".Lcc_aad"), int64_t{0}, int64_t{4}, int64_t{912});
+[[nodiscard]] AlVal xa_aead_cc8_io(auto acc) {
   const auto a2 = xa_aead_ldq(
     xa_aead_ldq(
-      xa_aead_ldq(a1, int64_t{6}, int64_t{0}, int64_t{32}),
+      xa_aead_ldq(
+        xa_aead_ldq(acc, int64_t{0}, int64_t{4}, int64_t{912}),
+        int64_t{6},
+        int64_t{0},
+        int64_t{32}
+      ),
       int64_t{7},
       int64_t{0},
       int64_t{48}
@@ -4573,18 +4646,17 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
-/// that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+/// Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2), entered after the stitched first batch
+/// (`.Lcc_vg`): each batch hashes the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
 // local
 [[nodiscard]] AlVal xa_aead_cc8_bulk(auto acc, auto p, auto fast) {
-  const auto a0 = xa_asm(
-    xa_aead_ldq(acc, int64_t{0}, int64_t{4}, int64_t{952}),
-    cmp_ri(int64_t{0}, int64_t{512}),
-    jcc("b", ".Lcc_tail")
-  );
-  const auto a1 = xa_aead_cc8_advance(xa_aead_cc8_batch(a0, al_cat(p, "_b0"), nullptr, nullptr, fast));
   const auto a2 = xa_asm(
-    xa_aead_ldq(xa_asm(a1, label(al_cat(p, "_loop"))), int64_t{0}, int64_t{4}, int64_t{952}),
+    xa_aead_ldq(
+      xa_asm(acc, label(al_cat(p, "_loop"))),
+      int64_t{0},
+      int64_t{4},
+      int64_t{952}
+    ),
     cmp_ri(int64_t{0}, int64_t{512}),
     jcc("b", ".Lcc_tail")
   );
@@ -4603,42 +4675,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{0}, int64_t{0}),
     jcc("e", ".Lcc_hrest")
   );
-  const auto a1 = xa_asm(
-    xa_aead_ldq(
-      xa_aead_cc8_batch(a0, ".Lcc_bt", nullptr, true, nullptr),
-      int64_t{0},
-      int64_t{4},
-      int64_t{952}
-    ),
-    mov_rr(int64_t{9}, int64_t{4}),
-    add_ri(int64_t{9}, int64_t{384}),
-    label(".Lcc_t8"),
-    cmp_ri(int64_t{0}, int64_t{8}),
-    jcc("b", ".Lcc_t1"),
-    mov_rm(int64_t{10}, int64_t{6}, int64_t{0})
-  );
-  const auto a2 = xa_asm(
-    xa_aead_xorq_m(a1, int64_t{10}, int64_t{9}, int64_t{0}),
-    mov_mr(int64_t{7}, int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{8}),
-    add_ri(int64_t{7}, int64_t{8}),
-    add_ri(int64_t{9}, int64_t{8}),
-    sub_ri(int64_t{0}, int64_t{8}),
-    jmp(".Lcc_t8"),
-    label(".Lcc_t1"),
-    cmp_ri(int64_t{0}, int64_t{0}),
-    jcc("e", ".Lcc_hrest"),
-    label(".Lcc_t1l"),
-    movzx_rm8(int64_t{10}, int64_t{6}, int64_t{0}),
-    movzx_rm8(int64_t{2}, int64_t{9}, int64_t{0}),
-    xor_rr(int64_t{10}, int64_t{2}),
-    mov_mr8(int64_t{7}, int64_t{0}, int64_t{10}),
-    add_ri(int64_t{6}, int64_t{1}),
-    add_ri(int64_t{7}, int64_t{1}),
-    add_ri(int64_t{9}, int64_t{1}),
-    sub_ri(int64_t{0}, int64_t{1}),
-    jcc("ne", ".Lcc_t1l"),
-    label(".Lcc_hrest")
+  const auto a2 = xa_simd_ks_tail(
+    xa_aead_cc8_batch(a0, ".Lcc_bt", nullptr, true, nullptr),
+    ".Lcc_txor",
+    int64_t{952},
+    int64_t{384},
+    ".Lcc_hrest"
   );
   const auto a3 = xa_aead_ldq(
     xa_aead_addq_m(
@@ -4681,8 +4723,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
-/// wipe, `vzeroall`, scratch GPR clears and the epilogue.
+/// Emit the final reduction, tag store (seal) or constant-time compare (open: a match decrypts at `.Lcc_dec` and comes
+/// back with r8 = 1, a mismatch returns 0 with the output untouched), frame wipe, `vzeroall`, GPR clears, epilogue.
 // local
 [[nodiscard]] AlVal xa_aead_cc8_final(auto acc) {
   const auto a0 = xa_aead_adc_ri8(
@@ -4741,26 +4783,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       int64_t{2},
       int64_t{8}
     ),
-    mov_ri(int64_t{8}, int64_t{1}),
+    xor_rr(int64_t{8}, int64_t{8}),
     or_rr(int64_t{14}, int64_t{3}),
-    jcc("e", ".Lcc_exit")
-  );
-  const auto a6 = xa_asm(
-    xa_aead_ldq(
-      xa_aead_ldq(a5, int64_t{1}, int64_t{0}, int64_t{40}),
-      int64_t{7},
-      int64_t{0},
-      int64_t{48}
-    ),
-    xor_rr(int64_t{0}, int64_t{0})
+    jcc("e", ".Lcc_dec")
   );
   const auto a7 = xa_aead_wipe_frame(
-    xa_asm(
-      xa_aead_emit_bytes(a6, sexp(int64_t{243}, int64_t{170})),
-      xor_rr(int64_t{8}, int64_t{8}),
-      label(".Lcc_exit"),
-      vpxor_yyy(int64_t{0}, int64_t{0}, int64_t{0})
-    ),
+    xa_asm(a5, label(".Lcc_exit"), vpxor_yyy(int64_t{0}, int64_t{0}, int64_t{0})),
     int64_t{0},
     int64_t{31}
   );
@@ -4772,7 +4800,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xor_rr(int64_t{9}, int64_t{9}),
     xor_rr(int64_t{8}, int64_t{8}),
     xor_rr(int64_t{2}, int64_t{2}),
-    add_ri(int64_t{4}, int64_t{992}),
+    xor_rr(int64_t{1}, int64_t{1}),
+    xor_rr(int64_t{6}, int64_t{6}),
+    xor_rr(int64_t{7}, int64_t{7}),
+    add_ri(int64_t{4}, int64_t{2272}),
     pop(int64_t{14}),
     pop(int64_t{5}),
     pop(int64_t{3}),
@@ -4783,32 +4814,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
 // local
 [[nodiscard]] AlVal xa_rt_aead_chacha20_onto(auto acc) {
-  const auto a0 = xa_aead_ldq(
-    xa_aead_cc8_aad(xa_aead_cc8_setup(acc)),
-    int64_t{0},
-    int64_t{4},
-    int64_t{912}
-  );
-  return xa_aead_cc8_final(
-    xa_aead_cc8_tail(
-      xa_aead_cc8_bulk(
-        xa_asm(
-          xa_aead_cc8_bulk(
-            xa_asm(
-              xa_aead_ldq(a0, int64_t{0}, int64_t{0}, int64_t{80}),
-              test_ri(int64_t{0}, int64_t{16}),
-              jcc("e", ".Lcc_avx2")
-            ),
-            ".Lcz",
-            true
-          ),
-          label(".Lcc_avx2")
-        ),
-        ".Lcc",
-        nullptr
-      )
-    )
-  );
+  const auto a0 = xa_simd_cc8_mid(xa_aead_cc8_setup(acc));
+  return xa_simd_cc8_dec(xa_simd_cc8_vg(xa_aead_cc8_small(xa_aead_cc8_final(xa_aead_cc8_tail(xa_aead_cc8_bulk(xa_aead_cc8_bulk(a0, ".Lcz", true), ".Lcc", nullptr))))));
 }
 
 /// Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).

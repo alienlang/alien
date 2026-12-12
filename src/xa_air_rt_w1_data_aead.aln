@@ -734,25 +734,24 @@
 (def- xa-air-rt-w1d-aead-cc-builtins ()
   '(
     ;; Run the fused ChaCha20-Poly1305 hardware leaf on the 88-byte ctx {key, nonce, aad, aad_len, in, in_len, out,
-    ;; tag, is_decrypt, otk, hw_flags} whose first 4 words the caller filled: returns 1, or 0 on an open tag mismatch
-    ;; (the leaf wipes the output). Dispatch uses bit 2 on x86-64 or bit 6 on AArch64.
-    (routine "rt_w1d_cc_aead_hw" ((ctx ptr) (inp i64) (ilen i64) (outp i64) (isdec i64) (otk ptr)) -> (i64)
+    ;; tag, is_decrypt, 0, hw_flags} (first 4 words filled by the caller): 1, or 0 on an open tag mismatch (open writes
+    ;; nothing before its tag verifies, so a mismatch leaves the output untouched and in == out is safe). Leaves derive
+    ;; and scrub block 0 (the Poly1305 OTK) themselves. Bit 4 (AVX-512) takes the ZMM leaf above 512 B (its single
+    ;; 16-block batch loses to the 8-block AVX2 leaf below that); else bit 2 on x86-64 or bit 6 on AArch64.
+    (routine "rt_w1d_cc_aead_hw" ((ctx ptr) (inp i64) (ilen i64) (outp i64) (isdec i64)) -> (i64)
       (attrs noguard)
       (store i64 ctx 32 inp)
       (store i64 ctx 40 ilen)
       (store i64 ctx 48 outp)
       (store i64 ctx 56 (if (== isdec 0) (+ outp ilen) (+ inp ilen)))
       (store i64 ctx 64 isdec)
-      (store i64 ctx 72 (ptr->i64 otk))
-      (let ((fl i64 (call "rt_w1d_aead_hw_flags"))
-            (rc i64 -1))
+      (store i64 ctx 72 0)
+      (let ((fl i64 (call "rt_w1d_aead_hw_flags")) (rc i64 -1))
         (store i64 ctx 80 fl)
-        (if (!= (and fl 16) 0)
+        (if (and (!= (and fl 16) 0) (> ilen 512))
           (set! rc (call "rt_aead_chacha20_avx512" (ptr->i64 ctx))))
         (if (< rc 0)
           (set! rc (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))))
-        (store i64 otk 0 0) (store i64 otk 8 0) (store i64 otk 16 0) (store i64 otk 24 0)
-        (store i64 otk 32 0) (store i64 otk 40 0) (store i64 otk 48 0) (store i64 otk 56 0)
         (ret rc)))
 
     ;; Fill the first 4 words of an AEAD ctx with the key, nonce and AAD pointers and the AAD length.
@@ -785,11 +784,11 @@
                  (pp i64 (+ (- (val->i64 pt) 2) 16))
                  (op i64 (+ (- (val->i64 out) 2) 16))
                  (otk ptr (alloca 64)))
-            (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
             (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
               (let ((ctx ptr (alloca 88)))
                 (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
-                (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0 otk) 1) (ret out) (ret (nil)))))
+                (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0) 1) (ret out) (ret (nil)))))
+            (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
             (if (> plen 0)
               (call-void "rt_w1d_chacha20_xor_sw" kp np 1 pp plen op))
             (call-void "rt_w1d_poly1305_aead" otk ap alen op plen (+ op plen))
@@ -820,11 +819,11 @@
                    (op i64 (+ (- (val->i64 out) 2) 16))
                    (otk ptr (alloca 64))
                    (tag ptr (alloca 16)))
-              (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
               (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
                 (let ((ctx ptr (alloca 88)))
                   (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
-                  (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1 otk) 1) (ret out) (ret (nil)))))
+                  (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1) 1) (ret out) (ret (nil)))))
+              (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
               (call-void "rt_w1d_poly1305_aead" otk ap alen cp clen (ptr->i64 tag))
               (call-void "rt_w1d_aead_zero_buf" otk 64)
               (if (!= (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) (+ cp clen)) 1)

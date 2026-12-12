@@ -2434,8 +2434,7 @@ function xaAirRtW1dAeadCcBuiltins() {
         [sym("inp"), sym("i64")],
         [sym("ilen"), sym("i64")],
         [sym("outp"), sym("i64")],
-        [sym("isdec"), sym("i64")],
-        [sym("otk"), sym("ptr")]
+        [sym("isdec"), sym("i64")]
       ],
       sym("->"),
       [sym("i64")],
@@ -2456,14 +2455,14 @@ function xaAirRtW1dAeadCcBuiltins() {
         ]
       ],
       [sym("store"), sym("i64"), sym("ctx"), 64n, sym("isdec")],
-      [sym("store"), sym("i64"), sym("ctx"), 72n, [sym("ptr->i64"), sym("otk")]],
+      [sym("store"), sym("i64"), sym("ctx"), 72n, 0n],
       [
         sym("let"),
         [[sym("fl"), sym("i64"), [sym("call"), "rt_w1d_aead_hw_flags"]], [sym("rc"), sym("i64"), -1n]],
         [sym("store"), sym("i64"), sym("ctx"), 80n, sym("fl")],
         [
           sym("if"),
-          [sym("!="), [sym("and"), sym("fl"), 16n], 0n],
+          [sym("and"), [sym("!="), [sym("and"), sym("fl"), 16n], 0n], [sym(">"), sym("ilen"), 512n]],
           [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx512", [sym("ptr->i64"), sym("ctx")]]]
         ],
         [
@@ -2471,14 +2470,6 @@ function xaAirRtW1dAeadCcBuiltins() {
           [sym("<"), sym("rc"), 0n],
           [sym("set!"), sym("rc"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
         ],
-        [sym("store"), sym("i64"), sym("otk"), 0n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 8n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 16n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 24n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 32n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 40n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 48n, 0n],
-        [sym("store"), sym("i64"), sym("otk"), 56n, 0n],
         [sym("ret"), sym("rc")]
       ]
     ],
@@ -2597,7 +2588,6 @@ function xaAirRtW1dAeadCcBuiltins() {
               [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]],
               [sym("otk"), sym("ptr"), [sym("alloca"), 64n]]
             ],
-            [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
             [
               sym("if"),
               [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68n], 0n],
@@ -2609,7 +2599,7 @@ function xaAirRtW1dAeadCcBuiltins() {
                   sym("if"),
                   [
                     sym("=="),
-                    [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0n, sym("otk")],
+                    [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("pp"), sym("plen"), sym("op"), 0n],
                     1n
                   ],
                   [sym("ret"), sym("out")],
@@ -2617,6 +2607,7 @@ function xaAirRtW1dAeadCcBuiltins() {
                 ]
               ]
             ],
+            [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
             [
               sym("if"),
               [sym(">"), sym("plen"), 0n],
@@ -2741,7 +2732,6 @@ function xaAirRtW1dAeadCcBuiltins() {
                 [sym("otk"), sym("ptr"), [sym("alloca"), 64n]],
                 [sym("tag"), sym("ptr"), [sym("alloca"), 16n]]
               ],
-              [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
               [
                 sym("if"),
                 [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68n], 0n],
@@ -2753,7 +2743,7 @@ function xaAirRtW1dAeadCcBuiltins() {
                     sym("if"),
                     [
                       sym("=="),
-                      [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1n, sym("otk")],
+                      [sym("call"), "rt_w1d_cc_aead_hw", sym("ctx"), sym("cp"), sym("clen"), sym("op"), 1n],
                       1n
                     ],
                     [sym("ret"), sym("out")],
@@ -2761,6 +2751,7 @@ function xaAirRtW1dAeadCcBuiltins() {
                   ]
                 ]
               ],
+              [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0n, sym("otk")],
               [
                 sym("call-void"),
                 "rt_w1d_poly1305_aead",
