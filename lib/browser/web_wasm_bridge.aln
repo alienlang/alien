@@ -584,8 +584,9 @@
           ((fx= (fxand dq 1) 0) (fxshr dq 1)) (t dq)))
 
   (def wb-strip-rows ((pw i64) (u i64)) -> i64
-    (let ((r (fx/ 262144 (if (fx< pw 1) 1 pw))))
-      (if (fx< r u) u (fx* (fx/ r u) u))))
+    (let ((u1 (if (fx< u 1) 1 u))
+          (r (fx/ 262144 (if (fx< pw 1) 1 pw))))
+      (if (fx< r u1) u1 (fx* (fx/ r u1) u1))))
 
   (def wb-boxes-have-shadow? ((bs (vec we/WebBox)) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil)
