@@ -967,82 +967,107 @@
             (c# (f64+ (f64-vec-ref ,pr b42#) ,ch)))
        (f64-vec-set (f64-vec-set (f64-vec-set ,pr ,b4 e#) b41# d#) b42# c#)))
 
-  ;; Zero-copy small-domain (sp <= 8) zero-based unfiltered Q1 inner loop reading directly from inflated page strings!
-  ;; Eliminates ALL 6 bytes-to-*-vec allocations/copies (209 MB on 6M rows) AND validates lying footers inline via unsigned >=.
-  (def- q1s-z0-s8-raw-lp ((st Q1StreamPos) (bg0 str) (og0 i64) (bg1 str) (og1 i64) (bq str) (oq i64)
-                          (be str) (oe i64) (bd str) (od i64) (bt str) (ot i64)
-                          (sp0 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec) (pr !f64-vec)) -> (? (pair i64-vec f64-vec))
+  ;; Zero-copy small-domain (sp <= 8) zero-based unfiltered Q1 count/qty loop reading directly from inflated page strings.
+  ;; Returns empty !i64-vec on any out-of-range group key (lying footer), keeping q1s-next-page strictly self-tail-recursive.
+  (def- q1s-z0-s8-raw-cs-lp ((bg0 str) (og0 i64) (bg1 str) (og1 i64) (bq str) (oq i64)
+                             (sp0 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec)) -> !i64-vec
     (if (fx>= i n)
-      (q1s-next-page st cs pr)
+      cs
       (let* ((o4 (fxshl i 2))
              (g0 (bytes-u32-at bg0 (fx+ og0 o4)))
              (g1 (bytes-u32-at bg1 (fx+ og1 o4))))
         (if (or (fx>= g0 sp0) (fx>= g1 sp1))
-          nil
-          (let* ((o8 (fxshl i 3))
-                 (sl (fxand (fx+ (fx* g0 sp1) g1) 7))
-                 (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
+          (i64-vec-make 0 0)
+          (let* ((sl (fxand (fx+ (fx* g0 sp1) g1) 7))
                  (qu (bytes-u32-at bq (fx+ oq o4)))
-                 (qv (if (fx< qu 2147483648) qu (fx- qu 4294967296)))
-                 (ep (bytes-f64-at be (fx+ oe o8)))
-                 (dp (f64* ep (f64- 1.0 (bytes-f64-at bd (fx+ od o8)))))
-                 (ch (f64* dp (f64+ 1.0 (bytes-f64-at bt (fx+ ot o8))))))
-            (q1s-z0-s8-raw-lp st bg0 og0 bg1 og1 bq oq be oe bd od bt ot sp0 sp1 (fx+ i 1) n
-                              (q1s-add-cs cs b2 qv)
-                              (q1s-add-pr pr b4 ep dp ch)))))))
+                 (qv (if (fx< qu 2147483648) qu (fx- qu 4294967296))))
+            (q1s-z0-s8-raw-cs-lp bg0 og0 bg1 og1 bq oq sp0 sp1 (fx+ i 1) n
+                                 (q1s-add-cs cs (fxshl sl 1) qv)))))))
 
-  ;; Zero-based unfiltered Q1 inner loop over L2-hot page vectors (100% BCE-elided, bit-exact, zero spills).
-  (def- q1s-z0-vec-lp ((st Q1StreamPos) (vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
-                       (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                       (sp1 i64) (i i64) (n i64) (cs !i64-vec) (pr !f64-vec)) -> (? (pair i64-vec f64-vec))
+  ;; Zero-copy small-domain (sp <= 8) zero-based unfiltered Q1 price/disc/tax loop reading directly from inflated page strings.
+  (def- q1s-z0-s8-raw-pr-lp ((bg0 str) (og0 i64) (bg1 str) (og1 i64)
+                             (be str) (oe i64) (bd str) (od i64) (bt str) (ot i64)
+                             (sp1 i64) (i i64) (n i64) (pr !f64-vec)) -> !f64-vec
     (if (fx>= i n)
-      (q1s-next-page st cs pr)
+      pr
+      (let* ((o4 (fxshl i 2)) (o8 (fxshl i 3))
+             (g0 (bytes-u32-at bg0 (fx+ og0 o4)))
+             (g1 (bytes-u32-at bg1 (fx+ og1 o4)))
+             (sl (fxand (fx+ (fx* g0 sp1) g1) 7))
+             (ep (bytes-f64-at be (fx+ oe o8)))
+             (dp (f64* ep (f64- 1.0 (bytes-f64-at bd (fx+ od o8)))))
+             (ch (f64* dp (f64+ 1.0 (bytes-f64-at bt (fx+ ot o8))))))
+        (q1s-z0-s8-raw-pr-lp bg0 og0 bg1 og1 be oe bd od bt ot sp1 (fx+ i 1) n
+                             (q1s-add-pr pr (fxshl sl 2) ep dp ch)))))
+
+  ;; Zero-based unfiltered Q1 count/qty loop over L2-hot page vectors (100% BCE-elided, bit-exact).
+  (def- q1s-z0-cs-lp ((vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
+                      (sp1 i64) (i i64) (n i64) (cs !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      cs
+      (let ((sl (fx+ (fx* (i32-vec-ref vg0 i) sp1) (i32-vec-ref vg1 i))))
+        (q1s-z0-cs-lp vg0 vg1 vq sp1 (fx+ i 1) n (q1s-add-cs cs (fxshl sl 1) (i32-vec-ref vq i))))))
+
+  ;; Zero-based unfiltered Q1 price/disc/tax loop over L2-hot page vectors (100% BCE-elided, bit-exact).
+  (def- q1s-z0-pr-lp ((vg0 i32-vec) (vg1 i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                      (sp1 i64) (i i64) (n i64) (pr !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      pr
       (let* ((sl (fx+ (fx* (i32-vec-ref vg0 i) sp1) (i32-vec-ref vg1 i)))
-             (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
              (ep (f64-vec-ref ve i))
              (dp (f64* ep (f64- 1.0 (f64-vec-ref vd i))))
              (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-        (q1s-z0-vec-lp st vg0 vg1 vq ve vd vt sp1 (fx+ i 1) n
-                       (q1s-add-cs cs b2 (i32-vec-ref vq i))
-                       (q1s-add-pr pr b4 ep dp ch)))))
+        (q1s-z0-pr-lp vg0 vg1 ve vd vt sp1 (fx+ i 1) n (q1s-add-pr pr (fxshl sl 2) ep dp ch)))))
 
-  ;; General-offset unfiltered Q1 inner loop over L2-hot page vectors (100% BCE-elided, bit-exact).
-  (def- q1s-gen-vec-lp ((st Q1StreamPos) (vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
-                        (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                        (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec) (pr !f64-vec))
-                       -> (? (pair i64-vec f64-vec))
+  ;; General-offset unfiltered Q1 count/qty loop over L2-hot page vectors (100% BCE-elided, bit-exact).
+  (def- q1s-gen-cs-lp ((vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
+                       (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec)) -> !i64-vec
     (if (fx>= i n)
-      (q1s-next-page st cs pr)
+      cs
+      (let ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1))))
+        (q1s-gen-cs-lp vg0 vg1 vq lo0 lo1 sp1 (fx+ i 1) n (q1s-add-cs cs (fxshl sl 1) (i32-vec-ref vq i))))))
+
+  ;; General-offset unfiltered Q1 price/disc/tax loop over L2-hot page vectors (100% BCE-elided, bit-exact).
+  (def- q1s-gen-pr-lp ((vg0 i32-vec) (vg1 i32-vec) (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                       (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (pr !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      pr
       (let* ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1)))
-             (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
              (ep (f64-vec-ref ve i))
              (dp (f64* ep (f64- 1.0 (f64-vec-ref vd i))))
              (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-        (q1s-gen-vec-lp st vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n
-                        (q1s-add-cs cs b2 (i32-vec-ref vq i))
-                        (q1s-add-pr pr b4 ep dp ch)))))
+        (q1s-gen-pr-lp vg0 vg1 ve vd vt lo0 lo1 sp1 (fx+ i 1) n (q1s-add-pr pr (fxshl sl 2) ep dp ch)))))
 
-  ;; Filtered Q1 inner loop over L2-hot page vectors (boundary RG partial page, 100% BCE-elided).
-  (def- q1s-filt-vec-lp ((st Q1StreamPos) (vf i32-vec) (flo i64) (fhi i64)
-                         (vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
-                         (ve f64-vec) (vd f64-vec) (vt f64-vec)
-                         (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec) (pr !f64-vec))
-                        -> (? (pair i64-vec f64-vec))
+  ;; Filtered Q1 count/qty loop over L2-hot page vectors (boundary RG partial page, 100% BCE-elided).
+  (def- q1s-filt-cs-lp ((vf i32-vec) (flo i64) (fhi i64) (vg0 i32-vec) (vg1 i32-vec) (vq i32-vec)
+                        (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (cs !i64-vec)) -> !i64-vec
     (if (fx>= i n)
-      (q1s-next-page st cs pr)
+      cs
       (let ((fv (i32-vec-ref vf i)))
         (if (or (fx< fv flo) (fx> fv fhi))
-          (q1s-filt-vec-lp st vf flo fhi vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n cs pr)
+          (q1s-filt-cs-lp vf flo fhi vg0 vg1 vq lo0 lo1 sp1 (fx+ i 1) n cs)
+          (let ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1))))
+            (q1s-filt-cs-lp vf flo fhi vg0 vg1 vq lo0 lo1 sp1 (fx+ i 1) n
+                            (q1s-add-cs cs (fxshl sl 1) (i32-vec-ref vq i))))))))
+
+  ;; Filtered Q1 price/disc/tax loop over L2-hot page vectors (boundary RG partial page, 100% BCE-elided).
+  (def- q1s-filt-pr-lp ((vf i32-vec) (flo i64) (fhi i64) (vg0 i32-vec) (vg1 i32-vec)
+                        (ve f64-vec) (vd f64-vec) (vt f64-vec)
+                        (lo0 i64) (lo1 i64) (sp1 i64) (i i64) (n i64) (pr !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      pr
+      (let ((fv (i32-vec-ref vf i)))
+        (if (or (fx< fv flo) (fx> fv fhi))
+          (q1s-filt-pr-lp vf flo fhi vg0 vg1 ve vd vt lo0 lo1 sp1 (fx+ i 1) n pr)
           (let* ((sl (fx+ (fx* (fx- (i32-vec-ref vg0 i) lo0) sp1) (fx- (i32-vec-ref vg1 i) lo1)))
-                 (b2 (fxshl sl 1)) (b4 (fxshl sl 2))
                  (ep (f64-vec-ref ve i))
                  (dp (f64* ep (f64- 1.0 (f64-vec-ref vd i))))
                  (ch (f64* dp (f64+ 1.0 (f64-vec-ref vt i)))))
-            (q1s-filt-vec-lp st vf flo fhi vg0 vg1 vq ve vd vt lo0 lo1 sp1 (fx+ i 1) n
-                             (q1s-add-cs cs b2 (i32-vec-ref vq i))
-                             (q1s-add-pr pr b4 ep dp ch)))))))
+            (q1s-filt-pr-lp vf flo fhi vg0 vg1 ve vd vt lo0 lo1 sp1 (fx+ i 1) n
+                            (q1s-add-pr pr (fxshl sl 2) ep dp ch)))))))
 
   ;; Inflate one lockstep page across all 6 (or 7) Q1 columns, bulk-convert to L2-hot vecs, and dispatch.
+  ;; Strictly self-tail-recursive across pages so Wasm32 --wasm-no-tail-call uses O(1) stack regardless of page count.
   (def- q1s-next-page ((st Q1StreamPos) (cs !i64-vec) (pr !f64-vec)) -> (? (pair i64-vec f64-vec))
     (let* ((cfg (q1streampos-cfg st))
            (rows (q1streamcfg-rows cfg))
@@ -1102,11 +1127,15 @@
                                   (cond
                                     ((or (fx< npt 0) (null bt) (not (fx= nvt nv0))) nil)
                                     (fast-raw
-                                     (let ((st2 (make-q1streampos cfg (fx+ got nv0) np0 np1 npq npe npd npt 0
-                                                                  (fx+ (q1streampos-c0 st) rw0) (fx+ (q1streampos-c1 st) rw1)
-                                                                  (fx+ (q1streampos-cq st) rwq) (fx+ (q1streampos-ce st) rwe)
-                                                                  (fx+ (q1streampos-cd st) rwd) (fx+ (q1streampos-ct st) rwt) 0)))
-                                       (q1s-z0-s8-raw-lp st2 bg0 og0 bg1 og1 bq oq be oe bd od bt ot sp0 sp1 0 nv0 cs pr)))
+                                     (let* ((st2 (make-q1streampos cfg (fx+ got nv0) np0 np1 npq npe npd npt 0
+                                                                   (fx+ (q1streampos-c0 st) rw0) (fx+ (q1streampos-c1 st) rw1)
+                                                                   (fx+ (q1streampos-cq st) rwq) (fx+ (q1streampos-ce st) rwe)
+                                                                   (fx+ (q1streampos-cd st) rwd) (fx+ (q1streampos-ct st) rwt) 0))
+                                            ((cs2 !i64-vec) (q1s-z0-s8-raw-cs-lp bg0 og0 bg1 og1 bq oq sp0 sp1 0 nv0 cs)))
+                                       (if (fx= (len cs2) 0)
+                                         nil
+                                         (q1s-next-page st2 cs2
+                                                        (q1s-z0-s8-raw-pr-lp bg0 og0 bg1 og1 be oe bd od bt ot sp1 0 nv0 pr)))))
                                     (t
                                      (let ((vg0 (bytes-to-i32-vec bg0 og0 nv0))
                                            (vg1 (bytes-to-i32-vec bg1 og1 nv0)))
@@ -1115,15 +1144,17 @@
                                                     (i32v-in-rng-p vg1 nv0 lo1 (fx- (fx+ lo1 sp1) 1))))
                                           nil)
                                          ((or (null rf) (null cf))
-                                          (let ((st2 (make-q1streampos cfg (fx+ got nv0) np0 np1 npq npe npd npt 0
-                                                                       (fx+ (q1streampos-c0 st) rw0) (fx+ (q1streampos-c1 st) rw1)
-                                                                       (fx+ (q1streampos-cq st) rwq) (fx+ (q1streampos-ce st) rwe)
-                                                                       (fx+ (q1streampos-cd st) rwd) (fx+ (q1streampos-ct st) rwt) 0))
-                                                (vq (bytes-to-i32-vec bq oq nv0)) (ve (bytes-to-f64-vec be oe nv0))
-                                                (vd (bytes-to-f64-vec bd od nv0)) (vt (bytes-to-f64-vec bt ot nv0)))
+                                          (let* ((st2 (make-q1streampos cfg (fx+ got nv0) np0 np1 npq npe npd npt 0
+                                                                        (fx+ (q1streampos-c0 st) rw0) (fx+ (q1streampos-c1 st) rw1)
+                                                                        (fx+ (q1streampos-cq st) rwq) (fx+ (q1streampos-ce st) rwe)
+                                                                        (fx+ (q1streampos-cd st) rwd) (fx+ (q1streampos-ct st) rwt) 0))
+                                                 (vq (bytes-to-i32-vec bq oq nv0)) (ve (bytes-to-f64-vec be oe nv0))
+                                                 (vd (bytes-to-f64-vec bd od nv0)) (vt (bytes-to-f64-vec bt ot nv0)))
                                             (if (and (fx= lo0 0) (fx= lo1 0))
-                                              (q1s-z0-vec-lp st2 vg0 vg1 vq ve vd vt sp1 0 nv0 cs pr)
-                                              (q1s-gen-vec-lp st2 vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 nv0 cs pr))))
+                                              (q1s-next-page st2 (q1s-z0-cs-lp vg0 vg1 vq sp1 0 nv0 cs)
+                                                             (q1s-z0-pr-lp vg0 vg1 ve vd vt sp1 0 nv0 pr))
+                                              (q1s-next-page st2 (q1s-gen-cs-lp vg0 vg1 vq lo0 lo1 sp1 0 nv0 cs)
+                                                             (q1s-gen-pr-lp vg0 vg1 ve vd vt lo0 lo1 sp1 0 nv0 pr)))))
                                          (t
                                           (bind ((npf i64) (nvf i64) (rwf i64) (bf (? str)) (of i64) (_f i64))
                                             (inflate-one-plain-page rf (q1streampos-pf st) (len rf)
@@ -1143,18 +1174,25 @@
                                                     (cond
                                                       ((fx= fst 2)
                                                        (if (and (fx= lo0 0) (fx= lo1 0))
-                                                         (q1s-z0-vec-lp st2 vg0 vg1 vq ve vd vt sp1 0 nv0 cs pr)
-                                                         (q1s-gen-vec-lp st2 vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 nv0 cs pr)))
+                                                         (q1s-next-page st2 (q1s-z0-cs-lp vg0 vg1 vq sp1 0 nv0 cs)
+                                                                        (q1s-z0-pr-lp vg0 vg1 ve vd vt sp1 0 nv0 pr))
+                                                         (q1s-next-page st2 (q1s-gen-cs-lp vg0 vg1 vq lo0 lo1 sp1 0 nv0 cs)
+                                                                        (q1s-gen-pr-lp vg0 vg1 ve vd vt lo0 lo1 sp1 0 nv0 pr))))
                                                       (t
-                                                       (q1s-filt-vec-lp st2 vf (q1streamcfg-flo cfg) (q1streamcfg-fhi cfg)
-                                                                        vg0 vg1 vq ve vd vt lo0 lo1 sp1 0 nv0 cs pr)))))))))))))))))))))))))))))
+                                                       (q1s-next-page st2
+                                                         (q1s-filt-cs-lp vf (q1streamcfg-flo cfg) (q1streamcfg-fhi cfg)
+                                                                         vg0 vg1 vq lo0 lo1 sp1 0 nv0 cs)
+                                                         (q1s-filt-pr-lp vf (q1streamcfg-flo cfg) (q1streamcfg-fhi cfg)
+                                                                         vg0 vg1 ve vd vt lo0 lo1 sp1 0 nv0 pr))))))))))))))))))))))))))))))
 
   ;; Zero-copy lockstep page-streaming Q1 RG evaluator (PQ4): returns `(cs . prices)` or nil on any mismatch/violation.
   (def dw-pq-fast-stream-q1-rg ((rows i64) (lo0 i64) (sp0 i64) (lo1 i64) (sp1 i64) (flo i64) (fhi i64)
                                 (rg0 str) (cg0 m/Chunk) (rg1 str) (cg1 m/Chunk) (rq str) (cq m/Chunk)
                                 (re str) (ce m/Chunk) (rd str) (cd m/Chunk) (rt str) (ct m/Chunk)
                                 (rf (? str)) (cf (? m/Chunk))) -> (? (pair i64-vec f64-vec))
-    (if (not (and (fast-col-ok-p cg0 1 4 rows) (fast-col-ok-p cg1 1 4 rows) (fast-col-ok-p cq 1 4 rows)
+    (if (not (and (fx>= sp0 1) (fx<= sp0 4096) (fx>= sp1 1) (fx<= sp1 4096) (fx<= (fx* sp0 sp1) 4096)
+                  (fx>= lo0 -2147483648) (fx<= lo0 2147483647) (fx>= lo1 -2147483648) (fx<= lo1 2147483647)
+                  (fast-col-ok-p cg0 1 4 rows) (fast-col-ok-p cg1 1 4 rows) (fast-col-ok-p cq 1 4 rows)
                   (fast-col-ok-p ce 5 8 rows) (fast-col-ok-p cd 5 8 rows) (fast-col-ok-p ct 5 8 rows)
                   (or (null rf) (and (not (null cf)) (fast-col-ok-p cf 1 4 rows)))))
       nil
@@ -1395,7 +1433,8 @@
   (def dw-pq-fast-stream-glob-q6-rg-part ((rows i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (qhi i64)
                                           (rd str) (cd m/Chunk) (rq str) (cq m/Chunk) (re str) (ce m/Chunk)
                                           (rf (? str)) (cf (? m/Chunk)) (pg-lo i64) (pg-hi i64)) -> (? (pair f64 i64))
-    (if (not (and (fast-col-ok-p cd 5 8 rows) (fast-col-ok-p cq 1 4 rows) (fast-col-ok-p ce 5 8 rows)
+    (if (not (and (fx>= pg-lo 0) (fx>= pg-hi pg-lo)
+                  (fast-col-ok-p cd 5 8 rows) (fast-col-ok-p cq 1 4 rows) (fast-col-ok-p ce 5 8 rows)
                   (or (null rf) (and (not (null cf)) (fast-col-ok-p cf 1 4 rows)))))
       nil
       (stream-glob-q6-lp rows 0 lo0 hi0 dlo dhi qhi rd cd 0 0 rq cq 0 0 re ce 0 0 rf cf 0 0 0 pg-lo pg-hi 0.0 0)))

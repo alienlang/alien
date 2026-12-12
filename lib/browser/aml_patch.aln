@@ -98,13 +98,14 @@
     (gen i64)
     (dirty-roots (list i64)))
 
-  ;; Scoped patch admission context carrying granted capabilities and resolved origin allowlists.
+  ;; Scoped patch admission context carrying granted capabilities, document origin, and resolved origin allowlists.
   (struct PatchCtx
     (n-styles i64)
     (n-ep i64)
     (n-exprs i64)
     (has-actn bool)
     (granted-caps i64)
+    (doc-origin u/Origin)
     (img-origins (list str))
     (embed-origins (list str))
     (upol u/UrlPolicy)
@@ -481,10 +482,12 @@
     (count-nodes-list (ast/amlnode-children nd) 1))
 
   ;; Unified payload validator called on EVERY PSetText, PInsertChild, AND PReplaceSubtree!
-  ;; Enforces max_string_bytes, SVG external-ref/script sanitization, and sec_url + origin allowlist on LINK/IMG/EMBED!
+  ;; Enforces max_string_bytes, SVG external-ref/script sanitization, remote->aml: link blocking,
+  ;; mixed-content subresource checks, and sec_url + origin allowlist on LINK/IMG/EMBED!
   (def- validate-node-payload ((k i64) (txt str) (ctx PatchCtx)) -> (res/Result bool str)
     (let ((max-sb (lim/browserlimits-max-string-bytes (patchctx-lims ctx)))
           (upol (patchctx-upol ctx))
+          (top (patchctx-doc-origin ctx))
           (cm (patchctx-granted-caps ctx)))
       (cond
         ((or (fx> (len txt) max-sb) (str-has-nul? txt 0 (len txt)) (not (uc/utf8-valid? txt)))
@@ -494,7 +497,11 @@
         ((and (fx= k (ast/NK-LINK)) (fx> (len txt) 0))
          (match (u/sec-url-parse txt upol)
            ((res/Err e) (res/Err (cat "ERR_PATCH_URL: blocked unsafe NK-LINK URL: " e)))
-           ((res/Ok _) (res/Ok t))))
+           ((res/Ok su)
+            (if (and (fx= (u/safeurl-scheme-id su) (vs/SCHEME-AML))
+                     (not (fx= (u/origin-scheme-id top) (vs/SCHEME-AML))))
+              (res/Err "ERR_PATCH_SCHEME: remote link to aml: blocked")
+              (res/Ok t)))))
         ((fx= k (ast/NK-IMG))
          (cond
            ((fx= (fxand cm (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-NET-SAME-ORIGIN))) 0)
@@ -504,9 +511,12 @@
             (match (u/sec-url-parse txt upol)
               ((res/Err e) (res/Err (cat "ERR_PATCH_URL: blocked unsafe NK-IMG URL: " e)))
               ((res/Ok su)
-               (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-img-origins ctx))
-                 (res/Ok t)
-                 (res/Err "ERR_PATCH_ALLOWLIST: NK-IMG origin not in granted img_origins allowlist")))))))
+               (match (u/sec-url-check-subresource top su upol)
+                 ((res/Err e) (res/Err (cat "ERR_PATCH_SUBRES: " e)))
+                 ((res/Ok _)
+                  (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-img-origins ctx))
+                    (res/Ok t)
+                    (res/Err "ERR_PATCH_ALLOWLIST: NK-IMG origin not in granted img_origins allowlist")))))))))
         ((fx= k (ast/NK-EMBED))
          (cond
            ((fx= (fxand cm (lim/CAP-EMBED)) 0)
@@ -516,9 +526,12 @@
             (match (u/sec-url-parse txt upol)
               ((res/Err e) (res/Err (cat "ERR_PATCH_URL: blocked unsafe NK-EMBED URL: " e)))
               ((res/Ok su)
-               (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-embed-origins ctx))
-                 (res/Ok t)
-                 (res/Err "ERR_PATCH_ALLOWLIST: NK-EMBED origin not in granted embed_origins allowlist")))))))
+               (match (u/sec-url-check-subresource top su upol)
+                 ((res/Err e) (res/Err (cat "ERR_PATCH_SUBRES: " e)))
+                 ((res/Ok _)
+                  (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-embed-origins ctx))
+                    (res/Ok t)
+                    (res/Err "ERR_PATCH_ALLOWLIST: NK-EMBED origin not in granted embed_origins allowlist")))))))))
         (t (res/Ok t)))))
 
   ;; Validate an inserted/replaced AmlNode subtree recursively against granted caps, styles, expr/embed tables & limits!
@@ -559,51 +572,86 @@
       (let ((c (nth-child (ast/amlnode-children nd) (car path))))
         (if (null c) nil (node-at-path c (cdr path))))))
 
-  (def- map-child-at ((cs (list ast/AmlNode)) (idx i64) (rest (list i64))
-                      (f (fn (ast/AmlNode (list i64)) (res/Result ast/AmlNode str))))
+  ;; Reverse-append prefix onto tail in O(|rev|) time and O(1) stack.
+  (def- rev-append-nodes ((rev (list ast/AmlNode)) (tail (list ast/AmlNode))) -> (list ast/AmlNode)
+    (if (null rev) tail (rev-append-nodes (cdr rev) (cons (car rev) tail))))
+
+  ;; Tail-recursive sibling insertion at idx (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- insert-child-at-go ((cs (list ast/AmlNode)) (idx i64) (ins ast/AmlNode) (rev (list ast/AmlNode)))
       -> (res/Result (list ast/AmlNode) str)
     (cond
-      ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH: child index out of bounds"))
-      ((fx= idx 0)
-       (match (f (car cs) rest)
-         ((res/Err e) (res/Err e))
-         ((res/Ok n1) (res/Ok (cons n1 (cdr cs))))))
-      (t
-       (match (map-child-at (cdr cs) (fx- idx 1) rest f)
-         ((res/Err e) (res/Err e))
-         ((res/Ok tl) (res/Ok (cons (car cs) tl)))))))
+      ((fx< idx 0) (res/Err "ERR_PATCH_PATH: negative insert index"))
+      ((fx= idx 0) (res/Ok (rev-append-nodes rev (cons ins cs))))
+      ((null cs) (res/Err "ERR_PATCH_PATH: insert index exceeds child count"))
+      (t (insert-child-at-go (cdr cs) (fx- idx 1) ins (cons (car cs) rev)))))
 
   (def- insert-child-at ((cs (list ast/AmlNode)) (idx i64) (ins ast/AmlNode)) -> (res/Result (list ast/AmlNode) str)
-    (cond
-      ((fx< idx 0) (res/Err "ERR_PATCH_PATH: negative insert index"))
-      ((fx= idx 0) (res/Ok (cons ins cs)))
-      ((null cs) (res/Err "ERR_PATCH_PATH: insert index exceeds child count"))
-      (t
-       (match (insert-child-at (cdr cs) (fx- idx 1) ins)
-         ((res/Err e) (res/Err e))
-         ((res/Ok tl) (res/Ok (cons (car cs) tl)))))))
+    (insert-child-at-go cs idx ins nil))
 
-  (def- remove-child-at ((cs (list ast/AmlNode)) (idx i64)) -> (res/Result (list ast/AmlNode) str)
+  ;; Tail-recursive sibling removal at idx (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- remove-child-at-go ((cs (list ast/AmlNode)) (idx i64) (rev (list ast/AmlNode)))
+      -> (res/Result (list ast/AmlNode) str)
     (cond
       ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH: remove index out of bounds"))
-      ((fx= idx 0) (res/Ok (cdr cs)))
-      (t
-       (match (remove-child-at (cdr cs) (fx- idx 1))
-         ((res/Err e) (res/Err e))
-         ((res/Ok tl) (res/Ok (cons (car cs) tl)))))))
+      ((fx= idx 0) (res/Ok (rev-append-nodes rev (cdr cs))))
+      (t (remove-child-at-go (cdr cs) (fx- idx 1) (cons (car cs) rev)))))
+
+  (def- remove-child-at ((cs (list ast/AmlNode)) (idx i64)) -> (res/Result (list ast/AmlNode) str)
+    (remove-child-at-go cs idx nil))
 
   (def- node-with-children ((nd ast/AmlNode) (cs (list ast/AmlNode))) -> ast/AmlNode
     (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd) (ast/amlnode-style-id nd)
       (ast/amlnode-action-id nd) (ast/amlnode-text nd) (ast/amlnode-aux-a nd)
       (ast/amlnode-aux-b nd) (ast/amlnode-props nd) cs))
 
-  (def- update-at-path ((nd ast/AmlNode) (path (list i64))
-                        (leaf-fn (fn (ast/AmlNode) (res/Result ast/AmlNode str))))
+  ;; First-order leaf transform for DOM patch ops (zero closures, zero !dyn).
+  (def- apply-leaf-op ((nd ast/AmlNode) (op AmlPatchOp) (ctx PatchCtx)) -> (res/Result ast/AmlNode str)
+    (match op
+      ((PSetText _ txt)
+       (match (validate-node-payload (ast/amlnode-kind nd) txt ctx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd)
+                    (ast/amlnode-style-id nd) (ast/amlnode-action-id nd) txt
+                    (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
+                    (ast/amlnode-props nd) (ast/amlnode-children nd))))))
+      ((PSetStyle _ sid)
+       (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd) sid
+                 (ast/amlnode-action-id nd) (ast/amlnode-text nd)
+                 (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
+                 (ast/amlnode-props nd) (ast/amlnode-children nd))))
+      ((PSetFlag _ flg)
+       (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) flg (ast/amlnode-style-id nd)
+                 (ast/amlnode-action-id nd) (ast/amlnode-text nd)
+                 (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
+                 (ast/amlnode-props nd) (ast/amlnode-children nd))))
+      ((PInsertChild _ idx ins)
+       (match (insert-child-at (ast/amlnode-children nd) idx ins)
+         ((res/Err e) (res/Err e))
+         ((res/Ok cs1) (res/Ok (node-with-children nd cs1)))))
+      ((PRemoveChild _ idx)
+       (match (remove-child-at (ast/amlnode-children nd) idx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok cs1) (res/Ok (node-with-children nd cs1)))))
+      ((PReplaceSubtree _ ins) (res/Ok ins))
+      (_ (res/Err "ERR_PATCH_OP: non-DOM op"))))
+
+  ;; Tail-recursive sibling descent at idx (O(1) stack on Wasm32 --wasm-no-tail-call, zero closures).
+  (def- update-child-at-go ((cs (list ast/AmlNode)) (idx i64) (rest (list i64)) (op AmlPatchOp) (ctx PatchCtx)
+                            (rev (list ast/AmlNode))) -> (res/Result (list ast/AmlNode) str)
+    (cond
+      ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH: child index out of bounds"))
+      ((fx= idx 0)
+       (match (update-at-path (car cs) rest op ctx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok n1) (res/Ok (rev-append-nodes rev (cons n1 (cdr cs)))))))
+      (t (update-child-at-go (cdr cs) (fx- idx 1) rest op ctx (cons (car cs) rev)))))
+
+  (def- update-at-path ((nd ast/AmlNode) (path (list i64)) (op AmlPatchOp) (ctx PatchCtx))
       -> (res/Result ast/AmlNode str)
     (if (null path)
-      (leaf-fn nd)
-      (match (map-child-at (ast/amlnode-children nd) (car path) (cdr path)
-               (lambda ((c ast/AmlNode) (r (list i64))) (update-at-path c r leaf-fn)))
+      (apply-leaf-op nd op ctx)
+      (match (update-child-at-go (ast/amlnode-children nd) (car path) (cdr path) op ctx nil)
         ((res/Err e) (res/Err e))
         ((res/Ok cs1) (res/Ok (node-with-children nd cs1))))))
 
@@ -630,38 +678,20 @@
       -> (res/Result (tuple ast/AmlNode (? vm/VmState) i64 (list i64)) str)
     (let ((lims (patchctx-lims ctx)))
       (match op
-        ((PSetText path txt)
-         (match (update-at-path root path
-                  (lambda ((nd ast/AmlNode))
-                    (match (validate-node-payload (ast/amlnode-kind nd) txt ctx)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok _)
-                       (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd)
-                                 (ast/amlnode-style-id nd) (ast/amlnode-action-id nd) txt
-                                 (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                                 (ast/amlnode-props nd) (ast/amlnode-children nd)))))))
+        ((PSetText path _txt)
+         (match (update-at-path root path op ctx)
            ((res/Err e) (res/Err e))
            ((res/Ok r1) (res/Ok (vec r1 vst cur-nodes (add-dirty-root dirty path))))))
         ((PSetStyle path sid)
          (if (or (fx< sid 0) (fx>= sid (patchctx-n-styles ctx)))
            (res/Err "ERR_PATCH_STYLE: style_id out of bounds")
-           (match (update-at-path root path
-                    (lambda ((nd ast/AmlNode))
-                      (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) (ast/amlnode-flags nd) sid
-                                (ast/amlnode-action-id nd) (ast/amlnode-text nd)
-                                (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                                (ast/amlnode-props nd) (ast/amlnode-children nd)))))
+           (match (update-at-path root path op ctx)
              ((res/Err e) (res/Err e))
              ((res/Ok r1) (res/Ok (vec r1 vst cur-nodes (add-dirty-root dirty path)))))))
         ((PSetFlag path flg)
          (if (not (fx= (fxand flg (fx- -1 7)) 0))
            (res/Err "ERR_PATCH_FLAG: invalid node flag bits")
-           (match (update-at-path root path
-                    (lambda ((nd ast/AmlNode))
-                      (res/Ok (ast/make-amlnode (ast/amlnode-kind nd) flg (ast/amlnode-style-id nd)
-                                (ast/amlnode-action-id nd) (ast/amlnode-text nd)
-                                (ast/amlnode-aux-a nd) (ast/amlnode-aux-b nd)
-                                (ast/amlnode-props nd) (ast/amlnode-children nd)))))
+           (match (update-at-path root path op ctx)
              ((res/Err e) (res/Err e))
              ((res/Ok r1) (res/Ok (vec r1 vst cur-nodes (add-dirty-root dirty path)))))))
         ((PSetState fidx nv)
@@ -681,29 +711,21 @@
                (t
                 (let ((vst1 (vm/make-vmstate (vec-set-vmval fs fidx nv 0 (len fs) nil) (vm/vmstate-cum-fuel vst))))
                   (res/Ok (vec root vst1 cur-nodes (cons -1 dirty)))))))))
-        ((PInsertChild path idx ins)
+        ((PInsertChild path _idx ins)
          (match (validate-patch-node ins (fx+ (len path) 2) ctx)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
             (let ((add-n (count-node ins)))
               (if (fx> (fx+ cur-nodes add-n) (lim/browserlimits-max-nodes lims))
                 (res/Err "ERR_PATCH_LIMIT: total nodes would exceed max_nodes")
-                (match (update-at-path root path
-                         (lambda ((nd ast/AmlNode))
-                           (match (insert-child-at (ast/amlnode-children nd) idx ins)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok cs1) (res/Ok (node-with-children nd cs1))))))
+                (match (update-at-path root path op ctx)
                   ((res/Err e) (res/Err e))
                   ((res/Ok r1) (res/Ok (vec r1 vst (fx+ cur-nodes add-n) (add-dirty-root dirty path))))))))))
         ((PRemoveChild path idx)
          (let* ((par (node-at-path root path))
                 (rem-nd (if (null par) nil (nth-child (ast/amlnode-children par) idx)))
                 (rem-n (if (or (null rem-nd) (fx< cur-nodes 0)) 0 (count-node rem-nd))))
-           (match (update-at-path root path
-                    (lambda ((nd ast/AmlNode))
-                      (match (remove-child-at (ast/amlnode-children nd) idx)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok cs1) (res/Ok (node-with-children nd cs1))))))
+           (match (update-at-path root path op ctx)
              ((res/Err e) (res/Err e))
              ((res/Ok r1) (res/Ok (vec r1 vst (fx- cur-nodes rem-n) (add-dirty-root dirty path)))))))
         ((PReplaceSubtree path ins)
@@ -718,7 +740,7 @@
                      (next-n (fx+ (fx- cur-nodes old-n) new-n)))
                 (if (or (null old-nd) (fx> next-n (lim/browserlimits-max-nodes lims)))
                   (res/Err "ERR_PATCH_LIMIT: path missing or total nodes would exceed max_nodes")
-                  (match (update-at-path root path (lambda ((_old ast/AmlNode)) (res/Ok ins)))
+                  (match (update-at-path root path op ctx)
                     ((res/Err e) (res/Err e))
                     ((res/Ok r1) (res/Ok (vec r1 vst next-n (add-dirty-root dirty path))))))))))))))
 
@@ -771,7 +793,7 @@
                 (actn (ast/amldoc-actn doc))
                 (ctx (make-patchctx (len (ast/amldoc-styles doc)) (len (ast/capmanifest-embed-policies caps))
                        (if (null actn) 0 (len (ast/amlactn-exprs actn))) (not (null actn))
-                       eff-cm img-res emb-res upol lims))
+                       eff-cm doc-origin img-res emb-res upol lims))
                 (init-n -1))
            (match (apply-ops-loop ops (ast/amldoc-root doc) vst init-n ctx nil)
              ((res/Err e) (res/Err e))
