@@ -279,41 +279,26 @@
   ;; Extracts the rounded fixnum integer from a 1.5*2^52-shifted double for Cody-Waite range reduction.
   (defmacro shifted-int (s) `(let ((k# (f64->int ,s))) (if (fixnump k#) (fx- k# 6755399441055744) 0)))
 
-  ;; Stage 1 of SIMD Box-Muller: 4x-unrolled native u64 SplitMix64 loop writing 2m reflected uniforms
-  ;; into midb[0..2m-1], keeping state in one raw u64 register across 4 words (75% less limb-splitting/loop overhead).
-  (def- bm-rng! ((h i64) (l i64) (j i64) (m2 i64) (midb !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) m2)
-       (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
-              (z2 (u64+ z1 11400714819323198485))
-              (z3 (u64+ z2 11400714819323198485))
-              (z4 (u64+ z3 11400714819323198485))
-              (h4 (fix-slot (u64-shr z4 32))) (l4 (fix-slot (u64-and z4 4294967295)))
-              (u0 (bits-unif-m (sm-mix60-u64 z1))) (u1 (bits-unif-m (sm-mix60-u64 z2)))
-              (u2 (bits-unif-m (sm-mix60-u64 z3))) (u3 (bits-unif-m (sm-mix60-u64 z4)))
-              ((m1 !f64-vec) (f64-vec-set (f64-vec-set midb j u0) (fx+ j 1) u1))
-              ((m2v !f64-vec) (f64-vec-set (f64-vec-set m1 (fx+ j 2) u2) (fx+ j 3) u3)))
-         (bm-rng! h4 l4 (fx+ j 4) m2 m2v)))
-      ((fx< j m2)
-       (let* ((z1 (u64+ (hl-u64 h l) 11400714819323198485))
-              (h1 (fix-slot (u64-shr z1 32))) (l1 (fix-slot (u64-and z1 4294967295)))
-              (u (bits-unif-m (sm-mix60-u64 z1))))
-         (bm-rng! h1 l1 (fx+ j 1) m2 (f64-vec-set midb j u))))
-      (t (f64-vec-set (f64-vec-set midb 512 (f64 h)) 513 (f64 l)))))
-  ;; Stage 2 of SIMD Box-Muller: deinterleaves u1 = midb[2j] and u2 = midb[2j+1], reducing u1 via log-tab into
-  ;; inb[0]=u1, inb[256]=u2, inb[512]=z, inb[768]=invc, inb[1024]=t1, inb[1280]=lo1.
-  (def- bm-log-prep! ((midb &f64-vec) (inb !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m) inb
-      (let* ((ltab (log-tab)) (j2 (fx+ j j)) (u1 (f64-vec-ref midb j2)) (u2 (f64-vec-ref midb (fx+ j2 1)))
+  ;; Fused Stage 1+2 of Box-Muller: keeps SplitMix64 state in two unboxed i64 limbs (zero heap boxing) and writes
+  ;; inb[0]=u1, inb[256]=u2, inb[512]=z, inb[768]=invc, inb[1024]=t1, inb[1280]=lo1; final (h, l) at inb[2304..2305].
+  (def- bm-rng-prep! ((h i64) (l i64) (j i64) (m i64) (inb !f64-vec)) -> !f64-vec
+    (if (fx>= j m)
+      (f64-vec-set (f64-vec-set inb 2304 (f64 h)) 2305 (f64 l))
+      (let* ((ltab (log-tab))
+             (z1 (u64+ (hl-u64 h l) 11400714819323198485))
+             (z2 (u64+ z1 11400714819323198485))
+             (h2 (fix-slot (u64-shr z2 32))) (l2 (fix-slot (u64-and z2 4294967295)))
+             (u1 (bits-unif-m (sm-mix60-u64 z1)))
+             (u2 (bits-unif-m (sm-mix60-u64 z2)))
              (b1 (f64->bits (f64* u1 3.785766995733679e-270))) (b1f (if (fixnump b1) b1 0))
              (tmp (fx- b1f 573646002536316928)) (k (fxshr tmp 52)) (o (fxshl (fxand (fxshr tmp 45) 127) 5))
-             (z1 (bits->f64 (fx- b1f (fxshl k 52)))) (kd (f64 k))
+             (zf (bits->f64 (fx- b1f (fxshl k 52)))) (kd (f64 k))
              (invc (bytes-f64-at ltab o))
              (t1 (f64+ (f64* kd 0.6931471805598903) (bytes-f64-at ltab (fx+ o 8))))
              (l1v (f64+ (f64* kd 5.497923018708371e-14) (bytes-f64-at ltab (fx+ o 16))))
              ((i0 !f64-vec) (f64-vec-set (f64-vec-set inb j u1) (fx+ j 256) u2))
-             ((i1 !f64-vec) (f64-vec-set (f64-vec-set i0 (fx+ j 512) z1) (fx+ j 768) invc)))
-        (bm-log-prep! midb (f64-vec-set (f64-vec-set i1 (fx+ j 1024) t1) (fx+ j 1280) l1v) (fx+ j 1) m))))
+             ((i1 !f64-vec) (f64-vec-set (f64-vec-set i0 (fx+ j 512) zf) (fx+ j 768) invc)))
+        (bm-rng-prep! h2 l2 (fx+ j 1) m (f64-vec-set (f64-vec-set i1 (fx+ j 1024) t1) (fx+ j 1280) l1v)))))
   ;; Stage 3a: SIMD scale x = 2*pi*u2 into midb[512+j] and kd = round(x*2/pi) into outb[512+j] (#641 2-vec SIMD).
   (def- simd-cos-x! ((inb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) midb
@@ -729,8 +714,8 @@
     (if (null bank)
       (let ((dummy (f64-vec-make 0 0.0))
             (rc (make-RunCfg ys m n d (uniform-log n) f ll o)))
-        (flat-run-step rc 0 xs lws (vec-make n dummy) (f64-vec-make n 0.0) (f64-vec-make (fx* 2 n) 0.0)
-          (f64-vec-make n 0.0) (i64-vec-make n 0) (f64-vec-make n 0.0)
+        (flat-run-step rc 0 xs lws (vec-make n dummy) (f64-vec-make n 0.0) (f64-vec-make (fx+ (fx* 2 n) 2) 0.0)
+          (f64-vec-make n 0.0) (i64-vec-make (fx+ n 1) 0) (f64-vec-make (fx+ n 2) 0.0)
           (f64-vec-make 2308 0.0) (f64-vec-make 768 0.0) (f64-vec-make 768 0.0)
           0 tick h l 0 0 0 0.0 0.0 0.0 0.0 dummy 0.0 nil nil))
       (unpack-bank! (cdr bank) (fx+ i 1) (put xs i (car (car bank))) (f64-vec-set lws i (cdr (car bank)))
@@ -823,8 +808,62 @@
       (let (((r (tuple i64 f64 f64)) (vec k edge corr))) r)
       (let* ((k1 (fx+ k 1)) (inc (f64- (f64-vec-ref pw k1) corr)) (next (f64+ edge inc)))
         (advance-cdf pw k1 cnt next (f64- (f64- next edge) inc) u))))
+  ;; Compact register-resident chunk transition loop (writes xs2[i0..end-1]; stores empty vector on bad output).
+  (def- evolve-chunk-x! ((f NfiltTransition) (d i64) (xs (&vec f64-vec)) (xs2 (!vec f64-vec)) (outb &f64-vec)
+                         (tick i64) (idx i64) (end i64) (off i64)) -> (!vec f64-vec)
+    (if (fx>= idx end) xs2
+      (let* ((z (if (fx= d 4)
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 (f64-vec-ref outb off))
+                                 1 (f64-vec-ref outb (fx+ off 1))) 2 (f64-vec-ref outb (fx+ off 2)))
+                    3 (f64-vec-ref outb (fx+ off 3)))
+                  (sub! outb off 0 (f64-vec-make d 0.0))))
+             (x (funcall f tick (at xs idx) z))
+             (ok (and (fx= (len x) d)
+                   (if (fx= d 4)
+                     (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (c (f64-vec-ref x 2)) (e (f64-vec-ref x 3)))
+                       (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- e e))) 0.0))
+                     (fin-from? x 0 d)))))
+        (if ok
+          (evolve-chunk-x! f d xs (put xs2 idx x) outb tick (fx+ idx 1) end (fx+ off d))
+          (put xs2 idx (f64-vec-make 0 0.0))))))
+  ;; Compact register-resident chunk likelihood loop: writes lanes[2*idx..2*idx+1] and metadata at lanes[2n..2n+1].
+  ;; Metadata lanes[2n]=peak, lanes[2n+1]=0.0 (ok) | 1.0 (bad transition) | 2.0 (bad log-likelihood).
+  (def- evolve-chunk-obs! ((observe NfiltLogLike) (xs2 (&vec f64-vec)) (lws &f64-vec) (lanes !f64-vec)
+                           (y f64-vec) (tick i64) (idx i64) (end i64) (n2 i64) (peak f64)) -> !f64-vec
+    (if (fx>= idx end) (f64-vec-set (f64-vec-set lanes n2 peak) (fx+ n2 1) 0.0)
+      (let ((x (at xs2 idx)))
+        (if (fx= (len x) 0) (f64-vec-set lanes (fx+ n2 1) 1.0)
+          (let ((ell (funcall observe tick x y)) (lw (f64-vec-ref lws idx)))
+            (if (logmass? ell)
+              (let ((li (fxshl idx 1)))
+                (evolve-chunk-obs! observe xs2 lws (f64-vec-set (f64-vec-set lanes li lw) (fx+ li 1) ell)
+                  y tick (fx+ idx 1) end n2 (if (and (fin? lw) (f64> ell peak)) ell peak)))
+              (f64-vec-set lanes (fx+ n2 1) 2.0)))))))
+  ;; Compact positive-weight index compaction writing pidx[0..cnt-1] and storing cnt at pidx[n].
+  (def- compact-idx! ((ws &f64-vec) (i i64) (n i64) (cnt i64) (pidx !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= i n) (i64-vec-set pidx n cnt))
+      ((f64= (f64-vec-ref ws i) 0.0) (compact-idx! ws (fx+ i 1) n cnt pidx))
+      (t (compact-idx! ws (fx+ i 1) n (fx+ cnt 1) (i64-vec-set pidx cnt i)))))
+  ;; Compact positive-weight copy + exact Kahan total into pw[0..cnt-1], storing total mass at pw[n].
+  (def- compact-pw! ((ws &f64-vec) (pidx &i64-vec) (k i64) (cnt i64) (n i64) (pw !f64-vec) (sum f64) (corr f64)) -> !f64-vec
+    (if (fx>= k cnt) (f64-vec-set pw n sum)
+      (let* ((w (f64-vec-ref ws (i64-vec-ref pidx k))) (inc (f64- w corr)) (next (f64+ sum inc)))
+        (compact-pw! ws pidx (fx+ k 1) cnt n (f64-vec-set pw k w) next (f64- (f64- next sum) inc)))))
+  ;; Fills lws[i..n-1] with constant uniform log-weight lw-u (single-latch auto-vectorizable loop).
+  (def- fill-lws! ((lws !f64-vec) (i i64) (n i64) (v f64)) -> !f64-vec
+    (if (fx>= i n) lws (fill-lws! (f64-vec-set lws i v) (fx+ i 1) n v)))
+  ;; Compact register-resident systematic zero-bandwidth resampling loop writing xs[0..n-1].
+  (def- resample-sys0! ((xs2 (&vec f64-vec)) (pidx &i64-vec) (pw &f64-vec) (xs (!vec f64-vec))
+                        (i i64) (n i64) (k i64) (cnt i64) (mass f64) (off f64) (edge f64) (corr f64)) -> (!vec f64-vec)
+    (if (fx>= i n) xs
+      (let ((u (f64* mass (f64/ (f64+ (f64 i) off) (f64 n)))))
+        (if (or (fx>= (fx+ k 1) cnt) (f64< u edge))
+          (resample-sys0! xs2 pidx pw (put xs i (at xs2 (i64-vec-ref pidx k))) (fx+ i 1) n k cnt mass off edge corr)
+          (let* ((k1 (fx+ k 1)) (inc (f64- (f64-vec-ref pw k1) corr)) (next (f64+ edge inc)))
+            (resample-sys0! xs2 pidx pw xs i n k1 cnt mass off next (f64- (f64- next edge) inc)))))))
   ;; Unified strictly self-tail-recursive flat-bank zero-GC particle filter driver (O(1) Wasm32 --wasm-no-tail-call stack).
-  ;; Phases: 0=step-init, 1=evolve-chunk-setup, 2=evolve-chunk-item, 3=exp+summarize, 4=compact-pos, 5=resample-sys0, 6=resample-gen.
+  ;; Phases: 0=step-init, 1=evolve-chunk, 3=exp+summarize, 4=compact-pos+resample, 6=resample-gen.
   (def- flat-run-step ((rc RunCfg) (phase i64) (xs (!vec f64-vec)) (lws !f64-vec) (xs2 (!vec f64-vec)) (lws2 !f64-vec)
                        (lanes !f64-vec) (ws !f64-vec) (pidx !i64-vec) (pw !f64-vec)
                        (inb !f64-vec) (midb !f64-vec) (outb !f64-vec)
@@ -864,10 +903,9 @@
                          ws pidx pw inb midb outb yi tick (pfrng-hi s1) (pfrng-lo s1) (fx+ i0 1) 0 0
                          (if (and (fin? lw) (f64> ell f0)) ell f0) 0.0 0.0 0.0 y sum trace nil)
                        (r/Err "nfilt-pf: invalid observation log likelihood")))))
-               (let* (((mid0 !f64-vec) (bm-rng! h l 0 (fx* 2 nd) midb))
-                      (h2 (fix-slot (f64->int (f64-vec-ref mid0 512)))) (l2 (fix-slot (f64->int (f64-vec-ref mid0 513))))
-                      ((inb1 !f64-vec) (bm-log-prep! mid0 inb 0 nd))
-                      ((mid1 !f64-vec) (simd-log-rlo! inb1 (simd-log-rhi! inb1 mid0 0 nd) 0 nd))
+               (let* (((inb1 !f64-vec) (bm-rng-prep! h l 0 nd inb))
+                      (h2 (fix-slot (f64->int (f64-vec-ref inb1 2304)))) (l2 (fix-slot (f64->int (f64-vec-ref inb1 2305))))
+                      ((mid1 !f64-vec) (simd-log-rlo! inb1 (simd-log-rhi! inb1 midb 0 nd) 0 nd))
                       ((out1 !f64-vec) (simd-log-lo! inb1 mid1 (simd-log-hi0! inb1 mid1 (simd-log-p! mid1 outb 0 nd) 0 nd) 0 nd))
                       ((inb2 !f64-vec) (simd-bm-rad! out1 inb1 0 nd))
                       ((mid2 !f64-vec) (simd-cos-x! inb2 mid1 0 nd))
@@ -878,22 +916,17 @@
                       ((inb4 !f64-vec) (simd-sin-f! mid3 out3 inb3 0 nd))
                       ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 (simd-cos-q! mid3 out3 0 nd) 0 nd))
                       (bad0 (cos-ok-scan mid3 out5 0 nd))
-                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! inb4 mid3 out5 bad0 nd) out5)))
-                 (flat-run-step rc 2 xs lws xs2 lws2 lanes ws pidx pw inb4 mid3 out6
-                   yi tick h2 l2 i0 0 nc f0 0.0 0.0 0.0 y sum trace nil))))))
-        ((2)
-         (if (fx>= k0 cnt)
-           (flat-run-step rc 1 xs lws xs2 lws2 lanes ws pidx pw inb midb outb
-             yi tick h l (fx+ i0 cnt) 0 0 f0 0.0 0.0 0.0 y sum trace nil)
-           (let* ((idx (fx+ i0 k0)) (x (funcall f tick (at xs idx) (slice-norm outb (fx* k0 d) d))))
-             (if (not (and (fx= (len x) d) (fin-vec? x))) (r/Err "nfilt-pf: invalid transition output")
-               (let ((ell (funcall observe tick x y)) (lw (f64-vec-ref lws idx)))
-                 (if (logmass? ell)
-                   (flat-run-step rc 2 xs lws (put xs2 idx x) lws2
-                     (f64-vec-set (f64-vec-set lanes (fx* 2 idx) lw) (fx+ (fx* 2 idx) 1) ell)
-                     ws pidx pw inb midb outb yi tick h l i0 (fx+ k0 1) cnt
-                     (if (and (fin? lw) (f64> ell f0)) ell f0) 0.0 0.0 0.0 y sum trace nil)
-                   (r/Err "nfilt-pf: invalid observation log likelihood")))))))
+                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! inb4 mid3 out5 bad0 nd) out5))
+                      (end-i (fx+ i0 nc)) (n2 (fxshl n 1))
+                      ((xs2b (!vec f64-vec)) (evolve-chunk-x! f d xs xs2 out6 tick i0 end-i 0))
+                      ((lanesb !f64-vec) (evolve-chunk-obs! observe xs2b lws lanes y tick i0 end-i n2 f0))
+                      (peak2 (f64-vec-ref lanesb n2))
+                      (errc (f64-vec-ref lanesb (fx+ n2 1))))
+                 (cond
+                   ((f64= errc 1.0) (r/Err "nfilt-pf: invalid transition output"))
+                   ((f64= errc 2.0) (r/Err "nfilt-pf: invalid observation log likelihood"))
+                   (t (flat-run-step rc 1 xs lws xs2b lws2 lanesb ws pidx pw inb4 mid3 out6
+                        yi tick h2 l2 end-i 0 0 peak2 0.0 0.0 0.0 y sum trace nil))))))))
         ((3)
          (if (fx< i0 n)
            (let* ((left (fx- n i0)) (ch (if (fx>= left 256) 256 left))
@@ -926,35 +959,21 @@
                             (flat-run-step rc 4 xs lws xs2 lws2b lanes wsn pidx pw inb midb outb
                               nyi tick h l 0 0 0 0.0 0.0 0.0 0.0 y next-sum ntrace cfg)))))))))))
         ((4)
-          (cond
-            ((fx< i0 n)
-             (let ((w (f64-vec-ref ws i0)))
-               (if (f64= w 0.0)
-                 (flat-run-step rc 4 xs lws xs2 lws2 lanes ws pidx pw inb midb outb
-                   yi tick h l (fx+ i0 1) 0 cnt f0 f1 0.0 0.0 y sum trace aux)
-                 (let* ((inc (f64- w f1)) (next (f64+ f0 inc)))
-                   (flat-run-step rc 4 xs lws xs2 lws2 lanes ws (i64-vec-set pidx cnt i0) (f64-vec-set pw cnt w)
-                     inb midb outb yi tick h l (fx+ i0 1) 0 (fx+ cnt 1) next (f64- (f64- next f0) inc) 0.0 0.0 y sum trace aux)))))
-            ((fx= cnt 0) (r/Err "nfilt-pf: no positive-weight ancestors"))
-            (t
-             (let* ((cfg (if (null aux) (error "nfilt-pf: missing resample cfg") aux))
-                    (method (at cfg 0)) (bw (at cfg 2)) (edge0 (f64-vec-ref pw 0))
+         (let* (((pidx1 !i64-vec) (compact-idx! ws 0 n 0 pidx))
+                (cnt1 (i64-vec-ref pidx1 n)))
+           (if (fx= cnt1 0) (r/Err "nfilt-pf: no positive-weight ancestors")
+             (let* (((pw1 !f64-vec) (compact-pw! ws pidx1 0 cnt1 n pw 0.0 0.0))
+                    (mass1 (f64-vec-ref pw1 n))
+                    (cfg (if (null aux) (error "nfilt-pf: missing resample cfg") aux))
+                    (method (at cfg 0)) (bw (at cfg 2)) (edge0 (f64-vec-ref pw1 0))
                     (s0 (make-pfrng h l)) (s1 (if (fx= method 0) (rng-next s0) s0)))
-               (flat-run-step rc (if (and (fx= method 0) (f64= bw 0.0)) 5 6) xs lws xs2 lws2 lanes ws pidx pw
-                 inb midb outb yi tick (pfrng-hi s1) (pfrng-lo s1) 0 0 cnt f0 (unit s0) edge0 0.0
-                 y sum trace cfg)))))
-        ((5)
-         (if (fx>= i0 n)
-           (flat-run-step rc 0 xs lws xs2 lws2 lanes ws pidx pw inb midb outb
-             yi tick h l 0 0 0 0.0 0.0 0.0 0.0 y sum trace nil)
-           (let ((u (f64* f0 (f64/ (f64+ (f64 i0) f1) (f64 n)))))
-             (if (or (fx>= (fx+ k0 1) cnt) (f64< u f2))
-               (let ((src (at xs2 (i64-vec-ref pidx k0))))
-                 (flat-run-step rc 5 (put xs i0 src) (f64-vec-set lws i0 (runcfg-lw-u rc))
-                   xs2 lws2 lanes ws pidx pw inb midb outb yi tick h l (fx+ i0 1) k0 cnt f0 f1 f2 f3 y sum trace aux))
-               (let* ((k1 (fx+ k0 1)) (inc (f64- (f64-vec-ref pw k1) f3)) (next (f64+ f2 inc)))
-                 (flat-run-step rc 5 xs lws xs2 lws2 lanes ws pidx pw inb midb outb
-                   yi tick h l i0 k1 cnt f0 f1 next (f64- (f64- next f2) inc) y sum trace aux))))))
+               (if (and (fx= method 0) (f64= bw 0.0))
+                 (let* (((xs1 (!vec f64-vec)) (resample-sys0! xs2 pidx1 pw1 xs 0 n 0 cnt1 mass1 (unit s0) edge0 0.0))
+                        ((lws1 !f64-vec) (fill-lws! lws 0 n (runcfg-lw-u rc))))
+                   (flat-run-step rc 0 xs1 lws1 xs2 lws2 lanes ws pidx1 pw1 inb midb outb
+                     yi tick (pfrng-hi s1) (pfrng-lo s1) 0 0 0 0.0 0.0 0.0 0.0 y sum trace nil))
+                 (flat-run-step rc 6 xs lws xs2 lws2 lanes ws pidx1 pw1 inb midb outb
+                   yi tick (pfrng-hi s1) (pfrng-lo s1) 0 0 cnt1 mass1 (unit s0) edge0 0.0 y sum trace cfg))))))
         (else
          (if (fx>= i0 n)
            (flat-run-step rc 0 xs lws xs2 lws2 lanes ws pidx pw inb midb outb
