@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 139 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1616,10 +1616,315 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
-/// first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+/// Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
+[[nodiscard]] AlVal xa_be_x64_r1w_fix_params(auto params, auto acc) {
+  if (al_is_null(params)) {
+    return acc;
+  } else {
+    const auto p = al_head(params);
+    const auto nm = xa_air_v_param_name(p);
+    const auto ty = al_str(xa_air_v_param_type(p));
+    return xa_be_x64_r1w_fix_params(
+      al_tail(params),
+      al_if(al_equal(ty, "val"), [&]() { return al_put(acc, nm, true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Remove every key in list `ks` from map `m`.
+[[nodiscard]] AlVal xa_be_x64_r1w_del_all(auto ks, auto m) {
+  if (al_is_null(ks)) {
+    return m;
+  } else {
+    return xa_be_x64_r1w_del_all(al_tail(ks), al_del(m, al_head(ks)));
+  }
+}
+
+/// Scan entry block `insts[i..n)` dropping param(s) `p` from `pm` only when `(l.val.bits p)` (optionally combined by
+/// `l.or`) -> `(l.and b (i 7))` -> `(l.eq m (i 0))` completes with no intervening `l.select` or call (which would split
+/// the MIR block and break single-block tag-guard witnesses in alien-ir-verify).
+[[nodiscard]] AlVal xa_be_x64_r1w_entry_chk(auto insts, auto i, auto n, auto pm, auto bits_m, auto mask_m) {
+  if (i >= n) {
+    return pm;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto as = xa_air_inst_args(ins);
+    if (al_equal(op, "l.select") || al_truthy(xa_air_l_r1w_call_ins_p(ins))) {
+      return xa_be_x64_r1w_entry_chk(insts, al_fx_add(i, int64_t{1}), n, pm, bits_m, AlMap{});
+    } else if (al_equal(op, "l.val.bits") &&
+      al_is_pair(ds) &&
+      al_is_pair(as) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+      al_has(pm, xa_air_v_op_arg1(al_head(as)))) {
+      return xa_be_x64_r1w_entry_chk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        pm,
+        al_put(bits_m, xa_air_v_dst_name(al_head(ds)), al_list(xa_air_v_op_arg1(al_head(as)))),
+        mask_m
+      );
+    } else if (al_equal(op, "l.or") && al_is_pair(ds) && al_is_pair(as) && al_is_pair(al_tail(as))) {
+      const auto a0 = al_head(as);
+      const auto a1 = al_head(al_tail(as));
+      const auto p0 = al_if((al_eq(xa_air_v_op_tag(a0), al_sym("var")) && al_has(bits_m, xa_air_v_op_arg1(a0))), [&]() { return al_get(bits_m, xa_air_v_op_arg1(a0)); }, [&]() { return nullptr; });
+      const auto p1 = al_if((al_eq(xa_air_v_op_tag(a1), al_sym("var")) && al_has(bits_m, xa_air_v_op_arg1(a1))), [&]() { return al_get(bits_m, xa_air_v_op_arg1(a1)); }, [&]() { return nullptr; });
+      const auto ps = [&]() -> AlVal {
+        if (al_is_null(p0)) {
+          return p1;
+        } else if (al_is_null(p1)) {
+          return p0;
+        } else {
+          return xa_append_fast(p0, p1);
+        }
+      }();
+      return xa_be_x64_r1w_entry_chk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        pm,
+        al_if(al_is_null(ps), [&]() { return bits_m; }, [&]() { return al_put(bits_m, xa_air_v_dst_name(al_head(ds)), ps); }),
+        mask_m
+      );
+    } else if (al_equal(op, "l.and") &&
+      al_is_pair(ds) &&
+      al_is_pair(as) &&
+      al_is_pair(al_tail(as)) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+      al_has(bits_m, xa_air_v_op_arg1(al_head(as))) &&
+      al_eq(xa_air_v_op_tag(al_head(al_tail(as))), al_sym("imm-i")) &&
+      al_equal(xa_air_v_op_arg1(al_head(al_tail(as))), int64_t{7})) {
+      return xa_be_x64_r1w_entry_chk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        pm,
+        bits_m,
+        al_put(mask_m, xa_air_v_dst_name(al_head(ds)), al_get(bits_m, xa_air_v_op_arg1(al_head(as))))
+      );
+    } else if (al_equal(op, "l.eq") &&
+      al_is_pair(as) &&
+      al_is_pair(al_tail(as)) &&
+      al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+      al_has(mask_m, xa_air_v_op_arg1(al_head(as))) &&
+      al_eq(xa_air_v_op_tag(al_head(al_tail(as))), al_sym("imm-i")) &&
+      al_equal(xa_air_v_op_arg1(al_head(al_tail(as))), int64_t{0})) {
+      return xa_be_x64_r1w_entry_chk(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        xa_be_x64_r1w_del_all(al_get(mask_m, xa_air_v_op_arg1(al_head(as))), pm),
+        bits_m,
+        mask_m
+      );
+    } else {
+      return xa_be_x64_r1w_entry_chk(insts, al_fx_add(i, int64_t{1}), n, pm, bits_m, mask_m);
+    }
+  }
+}
+
+/// Scan `blocks[b..nb)` for bit 1 = any call/alloc/wb (`xa-air-l-r1w-calls-p`), bit 2 = any `tag0` `l.fix.word`.
+[[nodiscard]] AlVal xa_be_x64_r1w_pneed_insts(auto insts, auto i, auto n, auto mask) {
+  if ((i >= n) || (mask == int64_t{3})) {
+    return mask;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto m1 = al_if(al_truthy(xa_air_l_r1w_call_ins_p(ins)), [&]() { return (mask | int64_t{1}); }, [&]() { return mask; });
+    const auto m2 = [&]() -> AlVal {
+      if (al_equal(op, "l.fix.word") &&
+        al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), "tag0"))) {
+        return (m1 | int64_t{2});
+      } else {
+        return m1;
+      }
+    }();
+    return xa_be_x64_r1w_pneed_insts(insts, al_fx_add(i, int64_t{1}), n, m2);
+  }
+}
+
+/// True when `blocks[b..nb)` contains both a call/alloc safepoint and a `tag0` `l.fix.word`.
+[[nodiscard]] AlVal xa_be_x64_r1w_pneed_p(auto blocks, auto b, auto nb, auto mask) {
+  if (mask == int64_t{3}) {
+    return true;
+  } else if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_be_x64_r1w_pneed_p(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      xa_be_x64_r1w_pneed_insts(insts, int64_t{0}, al_len(insts), mask)
+    );
+  }
+}
+
+/// Propagate unguarded-fixnum-param taint through `l.val.bits` and `i64` ops in `insts[j..n)` into `tm`.
+[[nodiscard]] AlVal xa_be_x64_r1w_pt_insts(auto insts, auto j, auto n, auto vtm, auto tm) {
+  if (j >= n) {
+    return tm;
+  } else {
+    const auto ins = al_vec_ref(insts, j);
+    const auto ds = xa_air_inst_dsts(ins);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto as = xa_air_inst_args(ins);
+    const auto taint_p = al_and(
+      al_is_pair(ds),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(al_str(xa_air_v_dst_type(al_head(ds))), "i64"),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              if (al_equal(op, "l.val.bits")) {
+                return (al_is_pair(as) &&
+                  al_eq(xa_air_v_op_tag(al_head(as)), al_sym("var")) &&
+                  al_has(vtm, xa_air_v_op_arg1(al_head(as))));
+              } else if (al_truthy(xa_air_l_r1w_clears_p(ins))) {
+                return nullptr;
+              } else if (al_string_eq_at(op, int64_t{0}, "l.")) {
+                return xa_air_l_r1w_any_tainted_p(as, tm);
+              } else {
+                return nullptr;
+              }
+            }();
+          }
+        );
+      }
+    );
+    return xa_be_x64_r1w_pt_insts(
+      insts,
+      al_fx_add(j, int64_t{1}),
+      n,
+      vtm,
+      al_if(al_truthy(taint_p), [&]() { return al_put(tm, xa_air_v_dst_name(al_head(ds)), true); }, [&]() { return tm; })
+    );
+  }
+}
+
+/// Propagate `val` and `i64` param taint along one edge `(params, vals)`.
+[[nodiscard]] AlVal xa_be_x64_r1w_pt_params(auto params, auto vals, auto vtm, auto tm) {
+  if (al_is_null(params) || al_is_null(vals)) {
+    return al_cons(vtm, tm);
+  } else {
+    const auto p = al_head(params);
+    const auto ty = al_str(xa_air_v_param_type(p));
+    const auto nm = xa_air_v_param_name(p);
+    const auto v = al_head(vals);
+    return xa_be_x64_r1w_pt_params(
+      al_tail(params),
+      al_tail(vals),
+      al_if((al_equal(ty, "val") && al_truthy(xa_air_l_r1w_tainted_op_p(v, vtm))), [&]() { return al_put(vtm, nm, true); }, [&]() { return vtm; }),
+      al_if((al_equal(ty, "i64") && al_truthy(xa_air_l_r1w_tainted_op_p(v, tm))), [&]() { return al_put(tm, nm, true); }, [&]() { return tm; })
+    );
+  }
+}
+
+/// Propagate `(vtm . tm)` across all outgoing terminator edges `args` of a block.
+[[nodiscard]] AlVal xa_be_x64_r1w_pt_edges(auto args, auto fn, auto vtm, auto tm) {
+  if (al_is_null(args)) {
+    return al_cons(vtm, tm);
+  } else {
+    const auto a = al_head(args);
+    const auto br = [&]() -> AlVal {
+      if (al_eq(xa_air_v_op_tag(a), al_sym("blk-ref"))) {
+        return a;
+      } else if (al_eq(xa_air_v_op_tag(a), al_sym("sw-arm"))) {
+        return al_nth(int64_t{2}, a);
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto bi = al_if(al_is_null(br), [&]() { return nullptr; }, [&]() { return al_get(xa_air_fn_blkidx(fn), xa_air_v_op_arg1(br)); });
+    if (al_is_int(bi)) {
+      const auto r = xa_be_x64_r1w_pt_params(
+        xa_air_blk_params(al_vec_ref(xa_air_fn_blocks(fn), bi)),
+        al_nth(int64_t{2}, br),
+        vtm,
+        tm
+      );
+      return xa_be_x64_r1w_pt_edges(al_tail(args), fn, al_head(r), al_tail(r));
+    } else {
+      return xa_be_x64_r1w_pt_edges(al_tail(args), fn, vtm, tm);
+    }
+  }
+}
+
+/// One pass of unguarded-fixnum-param taint over `blocks[b..nb)`.
+[[nodiscard]] AlVal xa_be_x64_r1w_pt_blks(auto blocks, auto b, auto nb, auto fn, auto vtm, auto tm) {
+  if (b >= nb) {
+    return al_cons(vtm, tm);
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto insts = xa_air_blk_insts(blk);
+    const auto tm1 = xa_be_x64_r1w_pt_insts(insts, int64_t{0}, al_len(insts), vtm, tm);
+    const auto term = xa_air_blk_term(blk);
+    if (!al_is_null(term)) {
+      const auto r = xa_be_x64_r1w_pt_edges(xa_air_term_args(term), fn, vtm, tm1);
+      return xa_be_x64_r1w_pt_blks(blocks, al_fx_add(b, int64_t{1}), nb, fn, al_head(r), al_tail(r));
+    } else {
+      return xa_be_x64_r1w_pt_blks(blocks, al_fx_add(b, int64_t{1}), nb, fn, vtm, tm1);
+    }
+  }
+}
+
+/// Fixpoint of unguarded-fixnum-param taint returning the tainted `i64` map.
+[[nodiscard]] AlVal xa_be_x64_r1w_pt_fix(auto blocks, auto nb, auto fn, auto vtm, auto tm) {
+  const auto r = xa_be_x64_r1w_pt_blks(blocks, int64_t{0}, nb, fn, vtm, tm);
+  if ((al_len(al_head(r)) == al_len(vtm)) && (al_len(al_tail(r)) == al_len(tm))) {
+    return al_tail(r);
+  } else {
+    return xa_be_x64_r1w_pt_fix(blocks, nb, fn, al_head(r), al_tail(r));
+  }
+}
+
+/// Legalize `l.fix.word (attr tag0 t)` derived via `i64` arithmetic from an unguarded closed-world `(fix)` function
+/// parameter in a function with calls/allocs: strip `tag0` so x86-64 emits `and -8` as a local R1 fixnum witness.
+[[nodiscard]] AlVal xa_be_x64_r1w_param_fn(auto fn) {
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = xa_air_v_nblks(blocks);
+  if ((nb == int64_t{0}) ||
+    (!(al_truthy(xa_be_x64_r1w_pneed_p(blocks, int64_t{0}, nb, int64_t{0}))))) {
+    return fn;
+  } else {
+    const auto pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(fn), AlMap{});
+    if (al_len(pm0) == int64_t{0}) {
+      return fn;
+    } else {
+      const auto einsts = xa_air_blk_insts(al_at_c<0>(blocks));
+      const auto vtm0 = xa_be_x64_r1w_entry_chk(einsts, int64_t{0}, al_len(einsts), pm0, AlMap{}, AlMap{});
+      if (al_len(vtm0) == int64_t{0}) {
+        return fn;
+      } else {
+        const auto tm = xa_be_x64_r1w_pt_fix(blocks, nb, fn, vtm0, AlMap{});
+        const auto nbs = al_if((al_len(tm) == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_l_r1w_blks(blocks, int64_t{0}, nb, tm, nullptr, nullptr); });
+        if (al_is_null(nbs)) {
+          return fn;
+        } else {
+          return xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_fn_params(fn),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            nbs,
+            xa_air_fn_valtbl(fn),
+            xa_air_fn_valord(fn),
+            xa_air_fn_blkidx(fn),
+            xa_air_fn_attrs(fn)
+          );
+        }
+      }
+    }
+  }
+}
+
+/// xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product and unguarded-fix-param tags are legalized
+/// for GC-root rule R1 first, then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
 [[nodiscard]] AlVal xa_be_x64_ra_remat_core(auto air_fn00, auto fast_ra_p, auto check_p, auto target, auto nogc_fns, auto ipra_m) {
-  const auto air_fn0 = xa_be_x64_vsib_fold_fn(xa_air_l_r1w_fn(air_fn00));
+  const auto air_fn0 = xa_be_x64_vsib_fold_fn(xa_be_x64_r1w_param_fn(xa_air_l_r1w_fn(air_fn00)));
   const auto air_fn = al_if(al_truthy(fast_ra_p), [&]() { return air_fn0; }, [&]() { return xa_air_ra_remat_presplit(air_fn0, target); });
   const auto mir0 = xa_be_x64_ipra_apply(xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns), air_fn, ipra_m);
   const auto ra0 = al_if(al_truthy(fast_ra_p), [&]() { return xa_air_ra_allocate_fast_opts(al_nth(int64_t{0}, mir0), target, check_p); }, [&]() { return xa_air_ra_allocate_opts(al_nth(int64_t{0}, mir0), target, check_p); });

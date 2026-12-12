@@ -2902,7 +2902,30 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 	case 71:
 		off := alHead(alTail(ins))
 		r := nth(2, ins)
-		if ((off == 224) && (!(constM == nil)) && alEqual(xaBeX64PeepAlGet(r, constM), 0)) {
+		if ((off == 216) &&
+			(r == 11) &&
+			(!(constM == nil)) &&
+			(!(pairp(acc) && (alHead(alHead(acc)) == 4) && alEqual(alHead(alTail(alHead(acc))), 11))) &&
+			alTruthy(func() any {
+				kv := xaBeX64PeepAlGet(11, constM)
+				return (numberp(kv) && (!f64p(kv)) && (kv >= 2) && (kv <= 8))
+			}())) {
+			kv := xaBeX64PeepAlGet(11, constM)
+			return xaBeX64PeepRunEx(
+				r1,
+				refM,
+				safeSlotMin,
+				hasJtblP,
+				copyM,
+				andM,
+				slotM,
+				constM,
+				lastFlags,
+				backM,
+				edgeCm,
+				alCons([]any{150, 216, kv}, acc),
+			)
+		} else if ((off == 224) && (!(constM == nil)) && alEqual(xaBeX64PeepAlGet(r, constM), 0)) {
 			km1 := func() any { if (!(xaBeX64PeepAlGet(-1, constM) == nil)) { return constM }; return alCons(alCons(-1, true), constM) }()
 			return xaBeX64PeepRunEx(
 				r1,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3003,10 +3003,23 @@ fn xav_fx_slot_skip_p(ins: Vec<Val>, tr: i64) -> bool {
     }
 }
 
-/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
-/// instructions that write neither `tr` nor `rbp`.
+/// True when integer `x` appears in integer list `xs`.
 // local
-fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64) -> Val {
+fn xav_fx_slot_memq(x: i64, xs: XaiIntList) -> bool {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == x) {
+        true
+    } else {
+        xav_fx_slot_memq(x, tail(xs))
+    }
+}
+
+/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+/// instructions that write neither `tr` nor `rbp` and aligned 8-byte rbp stores to other slots (recording every
+/// overwritten slot in `killed` so a later store to `off` always blocks refining `off`).
+// local
+fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64, killed: XaiIntList) -> Val {
     if (j < s) {
         None
     } else {
@@ -3014,22 +3027,34 @@ fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64) -> Val {
         let op = head(ins);
         if ((op == 2) && (nth(1, ins) == tr) && (nth(2, ins) == 5)) {
             let off = nth(3, ins);
-            if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+            if (numberp(off) &&
+                ((off & 7) == 0) &&
+                (off <= -16) &&
+                (!(al_truthy(&(xav_fx_slot_memq(off, killed)))))) {
                 off
             } else {
                 None
             }
-        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == tr)) {
+        } else if ((op == 3) && (nth(1, ins) == 5)) {
+            let off = nth(2, ins);
+            if (!(numberp(off) && ((off & 7) == 0) && (off <= -16))) {
+                None
+            } else if ((nth(3, ins) == tr) && (!(al_truthy(&(xav_fx_slot_memq(off, killed)))))) {
+                off
+            } else {
+                xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, cons(off, killed))
+            }
+        } else if ((op == 142) && (nth(1, ins) == 5)) {
             let off = nth(2, ins);
             if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
-                off
+                xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, cons(off, killed))
             } else {
                 None
             }
         } else if ((op == 1) && (nth(1, ins) == tr) && numberp(nth(2, ins)) && (!(nth(2, ins) == 5))) {
-            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins))
+            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins), killed)
         } else if al_truthy(&(xav_fx_slot_skip_p(ins, tr))) {
-            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr)
+            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr, killed)
         } else {
             None
         }
@@ -3038,8 +3063,7 @@ fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64) -> Val {
 
 /// Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
 /// returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
-// local
-fn xav_fx_guard_pre_jcc(imap: XaiInstVec, s: i64, i0: i64) -> (i64, i64) {
+pub fn xav_fx_guard_pre_jcc(imap: XaiInstVec, s: i64, i0: i64) -> (i64, i64) {
     let k1 = al_wrap((i0 - 1));
     if (al_wrap((i0 - 3)) >= s) {
         let a = al_at(imap, k1);
@@ -3059,11 +3083,11 @@ fn xav_fx_guard_pre_jcc(imap: XaiInstVec, s: i64, i0: i64) -> (i64, i64) {
     }
 }
 
-/// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
-/// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
-/// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
-/// value, so raw or uninitialized words stay raw). Nil otherwise.
-pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
+/// List of 0..2 rbp offsets of frame slots that a fixnum guard tests after reloading or spilling them, `(2 tr 5 off)
+/// ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) ...` (and both operands of a fused
+/// `(25 tr r2) (13 tr 7)` check, since `(a | b) & 7 == 0` iff `a & 7 == 0` and `b & 7 == 0`) ending block `[s, e)`:
+/// on the guard's ZF=1 edge each slot holds a proven fixnum (applied only to slots already holding tagged values).
+pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> XaiIntList {
     let i0 = al_wrap((e - 1));
     if (al_wrap((i0 - 2)) < s) {
         None
@@ -3080,16 +3104,28 @@ pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
                 let prev = al_at(imap, al_wrap((k - 1)));
                 if ((head(prev) == 25) && (nth(1, prev) == tr) && (al_wrap((k - 2)) >= s)) {
                     let r2 = nth(2, prev);
-                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr);
-                    if (!s1.is_none()) {
-                        s1
-                    } else if (numberp(r2) && (!(r2 == 5))) {
-                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2)
+                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr, None);
+                    let s2 = if (numberp(r2) && (!(r2 == 5)) && (!(r2 == tr))) {
+                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2, None)
+                    } else {
+                        None
+                    };
+                    if ((!s1.is_none()) && (!s2.is_none()) && (!(s1 == s2))) {
+                        vec![s1, s2]
+                    } else if (!s1.is_none()) {
+                        vec![s1]
+                    } else if (!s2.is_none()) {
+                        vec![s2]
                     } else {
                         None
                     }
                 } else {
-                    xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr, None);
+                    if s1.is_none() {
+                        None
+                    } else {
+                        vec![s1]
+                    }
                 }
             }
         }

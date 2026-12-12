@@ -2088,7 +2088,17 @@ pub fn xa_be_x64_peep_run_ex_tail_b(ins: Val, op: Val, r1: Val, ref_m: Val, safe
         71 => {
             let off = head(tail(ins));
             let r = nth(2, ins);
-            if ((off == 224) && (!const_m.is_none()) && (xa_be_x64_peep_al_get(r, const_m) == 0)) {
+            if ((off == 216) &&
+                (r == 11) &&
+                (!const_m.is_none()) &&
+                (!(pairp(acc) && (head(head(acc)) == 4) && (head(tail(head(acc))) == 11))) &&
+                al_truthy(&({
+                    let kv = xa_be_x64_peep_al_get(11, const_m);
+                    (numberp(kv) && ((!f64p(kv)) && ((kv >= 2) && (kv <= 8))))
+                }))) {
+                let kv = xa_be_x64_peep_al_get(11, const_m);
+                xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(vec![150, 216, kv], acc))
+            } else if ((off == 224) && (!const_m.is_none()) && (xa_be_x64_peep_al_get(r, const_m) == 0)) {
                 let km1 = if (!((xa_be_x64_peep_al_get(-1, const_m)).is_none())) {
                     const_m
                 } else {
