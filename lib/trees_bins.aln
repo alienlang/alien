@@ -52,23 +52,27 @@
   (defmacro qrank (j rows)
     `(fx/ (fx- (fx* ,j ,rows) 1) 256))
 
-  ;; Merges adjacent runs into dst for the O(N log N) fallback if Hoare hits its budget.
-  (def- merge-run ((dst !f64-vec) (src !f64-vec) (size i64) (run i64)
-                   (a i64) (mid i64) (b i64) (end i64) (i i64)) -> !f64-vec
-    (cond ((and (fx= i end) (fx= end size)) (sort-pass dst src size (fx* run 2) 0))
-      ((fx= i end) (sort-pass src dst size run end))
+  ;; Strictly self-tail-recursive bottom-up merge sort fallback (O(1) Wasm32 stack, O(N log N) worst case).
+  (def- sort-merge ((dst !f64-vec) (src !f64-vec) (size i64) (run i64)
+                    (a i64) (mid i64) (b i64) (end i64) (i i64)) -> !f64-vec
+    (cond
+      ((fx>= run size) src)
+      ((fx= i end)
+       (if (fx= end size)
+         (let* ((run2 (fxshl run 1))
+                (mid2 (if (fx< run2 size) run2 size))
+                (e2 (fxshl run2 1))
+                (end2 (if (fx< e2 size) e2 size)))
+           (sort-merge src dst size run2 0 mid2 mid2 end2 0))
+         (let* ((m (fx+ end run)) (e (fx+ m run))
+                (mid2 (if (fx< m size) m size))
+                (end2 (if (fx< e size) e size)))
+           (sort-merge dst src size run end mid2 mid2 end2 end))))
       ((and (fx< a mid) (or (fx= b end) (not (f64> (f64-vec-ref src a) (f64-vec-ref src b)))))
        (let ((value (f64-vec-ref src a)))
-         (merge-run (f64-vec-set dst i value) src size run (fx+ a 1) mid b end (fx+ i 1))))
+         (sort-merge (f64-vec-set dst i value) src size run (fx+ a 1) mid b end (fx+ i 1))))
       (t (let ((value (f64-vec-ref src b)))
-           (merge-run (f64-vec-set dst i value) src size run a mid (fx+ b 1) end (fx+ i 1))))))
-
-  ;; Bottom-up merge sort fallback guaranteeing O(N log N) worst-case time on adversarial inputs.
-  (def- sort-pass ((src !f64-vec) (dst !f64-vec) (size i64) (run i64) (i i64)) -> !f64-vec
-    (if (fx>= run size) src
-      (let* ((m (fx+ i run)) (e (fx+ m run))
-             (mid (if (fx< m size) m size)) (end (if (fx< e size) e size)))
-        (merge-run dst src size run i mid mid end i))))
+           (sort-merge (f64-vec-set dst i value) src size run a mid (fx+ b 1) end (fx+ i 1))))))
 
   ;; Zero-TLS-spill 3-GPR inner two-way Hoare scan (v, i, j + pivot XMM): partitions <=pivot left and >=pivot right
   ;; without carrying lo/hi/qlo/qhi/rows/budget across the hot loop; writes split cursor i into tail slot v[len(v)-1].
@@ -86,7 +90,8 @@
   ;; Copies [lo, lo+sz) from v into tmp, merge-sorts tmp in O(sz log sz), and writes the result back to v.
   (def- sort-slice ((tmp !f64-vec) (v !f64-vec) (lo i64) (i i64) (sz i64)) -> !f64-vec
     (if (fx= i sz)
-      (copy-back v (sort-pass tmp (f64-vec-make sz 0.0) sz 1 0) lo 0 sz)
+      (let ((mid (if (fx< 1 sz) 1 sz)) (end (if (fx< 2 sz) 2 sz)))
+        (copy-back v (sort-merge (f64-vec-make sz 0.0) tmp sz 1 0 mid mid end 0) lo 0 sz))
       (let ((val (f64-vec-ref v (fx+ lo i))))
         (sort-slice (f64-vec-set tmp i val) v lo (fx+ i 1) sz))))
 

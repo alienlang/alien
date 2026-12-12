@@ -165,6 +165,34 @@
            ((v5 !f64-vec) (f64-vec-set v4 (fx+ base 4) (f64 (fx+ (fxmod (fx* row 3) 7) 1)))))
       (fill-dyn-svd (f64-vec-set v5 (fx+ base 5) (f64 (fx+ (fxmod (fx* row 5) 11) 1))) (fx+ row 1)))))
 
+;; Verifies Householder QR subnormal-tail scaling (6x5 with 1e-161 tail) and Jacobi sig threshold underflow guard (4x4 at 1e-60).
+(def- svd-subnormal-and-sig? () -> bool
+  (let* (((a !f64-vec) (f64-vec-make 30 0.0))
+         ((a1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set a 0 1.0) 1 1.0) 11 1.0e-161))
+         (a2 (f64-vec-set (f64-vec-set (f64-vec-set a1 7 1.0) 13 1.0) 19 1.0))
+         (ok-qr (match (d/sysid-svd-lean a2 6 5 4194304)
+                  ((r/Err _) nil)
+                  ((r/Ok sv)
+                   (let* ((u (at sv 0)) (s (at sv 1)) (vt (at sv 2))
+                          (us (d/sysid-tabulate 30 4194304
+                                (lambda ((i i64)) -> f64 (f64* (f64-vec-ref u i) (f64-vec-ref s (fxmod i 5))))))
+                          (err (c/mat-max-abs (c/mat-sub (c/mat-mul us vt 6 5 5) a2))))
+                     (and (f64< err 1.0e-13)
+                          (f64< (c/ctrl-abs (f64- (f64-vec-ref s 3) 1.0)) 1.0e-13))))))
+         (e60 1.0e-60) (e74 1.0e-74) (e88 1.0e-88)
+         (b (fv e60 e60 0.0 0.0  0.0 e74 e88 0.0  0.0 0.0 e74 0.0  0.0 0.0 e60 e60))
+         (ok-sig (match (d/sysid-svd-lean b 4 4 4194304)
+                   ((r/Err _) nil)
+                   ((r/Ok sv)
+                    (let* ((u (at sv 0)) (s (at sv 1))
+                           (dot23 (f64+ (f64+ (f64* (f64-vec-ref u 2) (f64-vec-ref u 3))
+                                              (f64* (f64-vec-ref u 6) (f64-vec-ref u 7)))
+                                        (f64+ (f64* (f64-vec-ref u 10) (f64-vec-ref u 11))
+                                              (f64* (f64-vec-ref u 14) (f64-vec-ref u 15))))))
+                      (and (f64< (c/ctrl-abs dot23) 1.0e-15)
+                           (f64> (f64-vec-ref s 2) (f64-vec-ref s 3))))))))
+    (and ok-qr ok-sig)))
+
 ;; Verifies sysid-svd-lean handles rows >= 65536 without dims carry OOB and preserves 1e-200 singular values.
 (def- svd-lean-regress? () -> bool
   (let* ((tall (fill-tall-svd (f64-vec-make 140000 0.0) 0 140000))
@@ -175,7 +203,7 @@
          (ok-dyn (match (d/sysid-svd-lean dyn 10 6 4194304)
                    ((r/Ok sv) (f64> (f64-vec-ref (at sv 1) 5) 1.0e-200))
                    ((r/Err _) nil))))
-    (and ok-tall ok-dyn)))
+    (and ok-tall ok-dyn (svd-subnormal-and-sig?))))
 
 ;; A successful transcript proves all hostile calls returned without a runtime raise.
 (def main () -> str
