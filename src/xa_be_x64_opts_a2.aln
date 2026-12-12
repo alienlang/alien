@@ -2332,10 +2332,10 @@
          (if (pairp t4) (list xop (nth 1 o0) (nth 2 o0) src (car t4)) (list xop (nth 1 o0) (nth 2 o0) src))))
       (t nil))))
 
-;; Drop `(145 w dst src)` (`movsx` with `dst != src`) right before a narrow store consuming `dst` when `dst` dies.
+;; Drop `(145 w dst src)` (`movsx`, including `dst == src`) right before a narrow store consuming `dst` when `dst` dies.
 (def xa-be-x64-lv-fold-sext-store (ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((w (nth 1 ins)) (dst (nth 2 ins)) (src (nth 3 ins)))
-    (if (and (or (fx= w 8) (fx= w 16) (fx= w 32)) (not (fx= dst src))
+    (if (and (or (fx= w 8) (fx= w 16) (fx= w 32))
              (not (fx= dst 4)) (not (fx= dst 5)) (not (fx= src 4)) (not (fx= src 5))
              (fx= (fxand l0 (fxshl 1 dst)) 0))
       (let ((nins (xa-be-x64-lv-sext-store-sub w dst src o0)))
@@ -2710,8 +2710,46 @@
                         (xa-be-x64-ssc-annotate ir-list km0 lbl-to-bid live-in-m))))
               (xa-be-x64-ssc-rw ir-list km nil))))))))
 
+;; Scan up to `steps` non-flag-reading ops past a zeroed reg `r` (`mov r, 0` / `xor r, r`) for `(28 r r); (5 "e"/"ne" L)`
+;; when `r` is unmodified in between and flags die after the branch. Returns `(list rev-mid post-live tail-out tail-lives)`.
+(def- xa-be-x64-lv-ztest-ok-p (x r-bit)
+  (let ((op (car x)))
+    (and (case op ((1 2 3 4 11 12 14 27 34 35 36) t) (else nil))
+         (let ((rw (xa-be-x64-lv-emg-rw-mask x 1)))
+           (and (fx>= rw 0) (fx= (fxand rw r-bit) 0))))))
+
+(def- xa-be-x64-lv-ztest-scan (r r-bit xs ls (steps i64) mid-rev)
+  (if (or (null xs) (null (cdr xs))) nil
+    (let ((x (car xs)) (x1 (cadr xs)) (l1 (cadr ls)))
+      (cond
+        ((and (fx= (car x) 28) (fx= (nth 1 x) r) (fx= (nth 2 x) r)
+              (or (fx= (car x1) 5) (fx= (car x1) 6))
+              (or (equal (nth 1 x1) "ne") (equal (nth 1 x1) "e"))
+              (fx= (fxand l1 65536) 0))
+         (let ((rep (if (equal (nth 1 x1) "ne") mid-rev (cons (list 7 (nth 2 x1)) mid-rev))))
+           (list rep l1 (cdr (cdr xs)) (cdr (cdr ls)))))
+        ((fx<= steps 0) nil)
+        ((xa-be-x64-lv-ztest-ok-p x r-bit)
+         (xa-be-x64-lv-ztest-scan r r-bit (cdr xs) (cdr ls) (fx- steps 1) (cons x mid-rev)))
+        (t nil)))))
+
+(def- xa-be-x64-lv-fold-zero-test (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+  (let ((r (nth 1 ins)))
+    (if (or (fx= r 4) (fx= r 5)) nil
+      (let ((hit (xa-be-x64-lv-ztest-scan r (fxshl 1 r) out out-lives 6 nil)))
+        (if (null hit) nil
+          (let* ((res (xa-be-x64-lv-prepend-rewritten (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit)
+                        lbl-to-bid live-in-m call-arity-m ret-mask))
+                 (nlive (nth 0 res)) (nout (nth 1 res)) (nlives (nth 2 res))
+                 (r-live (not (fx= (fxand nlive (fxshl 1 r)) 0)))
+                 (drop-ok (and (not r-live) (or (fx= (car ins) 4) (fx= (fxand nlive 65536) 0)))))
+            (if (not drop-ok)
+              (let ((nl2 (xa-be-x64-lv-step ins nlive lbl-to-bid live-in-m call-arity-m ret-mask)))
+                (list rem nl2 (cons ins nout) (cons nlive nlives)))
+              (list rem nlive nout nlives))))))))
+
 ;; Dispatch extra per-opcode backward liveness folds (emergency-scratch elimination, block-local raw slot promotion,
-;; imm ALU/store, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
+;; imm ALU/store, zero-reg test-branch fold, narrow unscaling, distributive `shl`, and dead `movsx` before narrow store).
 (def xa-be-x64-lv-rw-extra (ins op rem o0 o0-op l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask local-slot-m)
   (case op
     (3
@@ -2720,7 +2758,14 @@
          (list rem (nth 0 e) (nth 1 e) (nth 2 e))
          (let ((p (xa-be-x64-lv-prom-local-slot ins out out-lives local-slot-m lbl-to-bid live-in-m call-arity-m ret-mask)))
            (if (null p) nil (list rem (nth 0 p) (nth 1 p) (nth 2 p)))))))
-    (4 (xa-be-x64-lv-fold-imm-alu ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
+    (4
+     (let ((zt (if (equal (nth 2 ins) 0)
+                 (xa-be-x64-lv-fold-zero-test ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask) nil)))
+       (if (not (null zt)) zt
+         (xa-be-x64-lv-fold-imm-alu ins rem o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))))
+    ((27 163)
+     (if (fx= (nth 1 ins) (nth 2 ins))
+       (xa-be-x64-lv-fold-zero-test ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask) nil))
     ((38 40 42 120 135 245 246 247)
      (xa-be-x64-lv-unscale-narrow ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
     (34 (xa-be-x64-lv-fold-shl-dist ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
