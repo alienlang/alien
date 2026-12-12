@@ -420,6 +420,17 @@ async function splitMediaDecodeAndPaintE2e() {
       W.callRawBytes("browser_render_web_rgba", [...u, ...h, 128n, 128n, 16n, 0n, 0n], W.frame, fbCap, fbCap));
     assert.ok(deepPx && deepPx.length === fbCap, "64-deep nested DOM must render cleanly under --wasm-no-tail-call");
 
+    // Regression: tail-recursive findings-to-json in media.wasm and full.wasm must serialize many security findings in O(1) Wasm32 stack.
+    const manyImgs = Array.from({ length: 80 }, (_, k) => `(img :src "http://127.0.0.1/${k}.png")`).join(" ");
+    const manyFindingsAml = `(aml 1 (head (title "ManyFindings") (caps none)) (view (page ${manyImgs})))`;
+    const F = new AlienWasm(fullCand.inst.exports);
+    for (const [label, inst] of [["media.wasm", M], ["full.wasm", F]]) {
+      const auditTxt = inst.withStrings([manyFindingsAml], (s) =>
+        inst.callJson("browser_audit_aml_json", [...s], 65536));
+      assert.ok(auditTxt && auditTxt.ok === false && Array.isArray(auditTxt.findings) && auditTxt.findings.length >= 80,
+        `${label} browser_audit_aml_json must serialize >=80 findings cleanly under --wasm-no-tail-call`);
+    }
+
     // Verify production inline-media classifier routes iseq:<idx> raw <svg> as non-data-URI and idata:/data: as data URI.
     assert.equal(isInlineMediaDataUri({ key: "iseq:0", kind: "svg", payload: redSvg }), false);
     assert.equal(isInlineMediaDataUri({ key: "iseq:1", payload: redSvg }), false);
