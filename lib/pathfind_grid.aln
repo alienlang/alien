@@ -754,18 +754,21 @@
            (astar-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap stamp buf (vec-set out qi (trivial-path (fx- sx 1) (fx- sy 1)))))
           (t
            (let* ((lo (fxshl stamp 25)) (hi (fxshl (fx+ stamp 1) 25)) (so (fxshl sp 1))
-                  (f0 (grid-h 0 sx sy gx gy))
-                  ((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf so 0) (fx+ so 1) lo) (fx+ ms 1) 0) h0 1) (fx+ h0 1) (fxor (fxshl f0 22) sp)))
-                  ((b2 !i64-vec) (astar-one-i64 pad s inv-s gx gy gp cc max-exp ms h0 hcap lo hi 0 b1))
-                  (exp (i64-vec-ref b2 ms)) (st (i64-vec-ref b2 (fx+ ms 1))))
-             (cond
-               ((fx= st 1) (res/Err "pathfind: max-expansions limit exceeded"))
-               ((fx= st 2)
-                (astar-loop (make-gridqcfg pad s pn 0 0 0 0 t cc nil max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
-                  t (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
-               (t (let ((path (if (fx= st 0) (recon-path-i64 s pn gp nil b2 exp) (no-path exp))))
-                    (astar-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap (fx+ stamp 2) b2
-                      (vec-set out qi path)))))))))))
+                  (f0 (grid-h 0 sx sy gx gy)))
+             (if (fx>= f0 274877906944)
+               (astar-loop (make-gridqcfg pad s pn 0 0 0 0 t cc nil max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
+                 t (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out)
+               (let* (((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf so 0) (fx+ so 1) lo) (fx+ ms 1) 0) h0 1) (fx+ h0 1) (fxor (fxshl f0 22) sp)))
+                      ((b2 !i64-vec) (astar-one-i64 pad s inv-s gx gy gp cc max-exp ms h0 hcap lo hi 0 b1))
+                      (exp (i64-vec-ref b2 ms)) (st (i64-vec-ref b2 (fx+ ms 1))))
+                 (cond
+                   ((fx= st 1) (res/Err "pathfind: max-expansions limit exceeded"))
+                   ((fx= st 2)
+                    (astar-loop (make-gridqcfg pad s pn 0 0 0 0 t cc nil max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
+                      t (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
+                   (t (let ((path (if (fx= st 0) (recon-path-i64 s pn gp nil b2 exp) (no-path exp))))
+                        (astar-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap (fx+ stamp 2) b2
+                          (vec-set out qi path)))))))))))))
 
   ;; Runs a batch of A* queries reusing one generation-stamped workspace and heap with zero per-query allocations.
   (def grid-astar-batch ((g GridMap) (sxs i32-vec) (sys i32-vec) (gxs i32-vec) (gys i32-vec)
@@ -1165,19 +1168,22 @@
            (jps-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap stamp buf (vec-set out qi (trivial-path (fx- sx 1) (fx- sy 1)))))
           (t
            (let* ((lo (fxshl stamp 25)) (hi (fxshl (fx+ stamp 1) 25)) (so (fxshl sp 1))
-                  (f0 (grid-h 0 sx sy gx gy))
-                  ((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf so 0) (fx+ so 1) lo) (fx+ ms 1) 0) h0 1)
-                                   (fx+ h0 1) (fxor (fxshl f0 22) sp)))
-                  ((b2 !i64-vec) (jps-one-i64 pad s inv-s gx gy gp cc max-exp ms h0 hcap lo hi 0 b1))
-                  (exp (i64-vec-ref b2 ms)) (st (i64-vec-ref b2 (fx+ ms 1))))
-             (cond
-               ((fx= st 1) (res/Err "pathfind: max-expansions limit exceeded"))
-               ((fx= st 2)
-                (jps-loop (make-gridqcfg pad s pn 0 0 0 0 t cc t max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
-                  0 0 0.0 -2 0 (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
-               (t (let ((path (if (fx= st 0) (recon-path-i64 s pn gp t b2 exp) (no-path exp))))
-                    (jps-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap (fx+ stamp 2) b2
-                      (vec-set out qi path)))))))))))
+                  (f0 (grid-h 0 sx sy gx gy)))
+             (if (fx>= f0 274877906944)
+               (jps-loop (make-gridqcfg pad s pn 0 0 0 0 t cc t max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
+                 0 0 0.0 -2 0 (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out)
+               (let* (((b1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set buf so 0) (fx+ so 1) lo) (fx+ ms 1) 0) h0 1)
+                                       (fx+ h0 1) (fxor (fxshl f0 22) sp)))
+                      ((b2 !i64-vec) (jps-one-i64 pad s inv-s gx gy gp cc max-exp ms h0 hcap lo hi 0 b1))
+                      (exp (i64-vec-ref b2 ms)) (st (i64-vec-ref b2 (fx+ ms 1))))
+                 (cond
+                   ((fx= st 1) (res/Err "pathfind: max-expansions limit exceeded"))
+                   ((fx= st 2)
+                    (jps-loop (make-gridqcfg pad s pn 0 0 0 0 t cc t max-exp (make-batchctx sxs sys gxs gys q) qi (fx+ stamp 2))
+                      0 0 0.0 -2 0 (fx+ stamp 2) 0 (f64-vec-make (fxshl pn 1) 0.0) (gheap-new) out))
+                   (t (let ((path (if (fx= st 0) (recon-path-i64 s pn gp t b2 exp) (no-path exp))))
+                        (jps-fast-batch pad s inv-s pn cc max-exp sxs sys gxs gys q (fx+ qi 1) ms h0 hcap (fx+ stamp 2) b2
+                          (vec-set out qi path)))))))))))))
 
   ;; Runs a batch of JPS queries reusing one generation-stamped workspace and heap with zero per-query allocations.
   (def grid-jps-batch ((g GridMap) (sxs i32-vec) (sys i32-vec) (gxs i32-vec) (gys i32-vec)
