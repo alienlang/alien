@@ -199,24 +199,27 @@
              (w (f64sqrt (f64-vec-ref d a))))
         (edges d nn n k (fx+ p 1) (f64-vec-set (f64-vec-set out a w) b w)))))
 
-  ;; Relaxes all edges from the extracted vertex before the next heap pop.
-  (def- relax ((w f64-vec) (n i64) (v i64) (distance f64) (j i64) (size i64) (h !i32-vec) (d !f64-vec))
+  ;; Strictly self-tail-recursive binary-heap Dijkstra (j < 0 pops min, j >= 0 relaxes edges; O(1) Wasm32 stack).
+  (def- dijkstra-go ((w f64-vec) (n i64) (v i64) (distance f64) (j i64) (size i64) (h !i32-vec) (d !f64-vec))
     -> (r/Result f64-vec str)
-    (if (fx= j n) (dijkstra w n size h d)
-      (let* ((pos (i32-vec-ref h (fx+ n j))) (wj (f64-vec-ref w (fx+ (fx* v n) j))) (alt (f64+ distance wj)))
-        (if (and (fx>= pos 0) (not (f64< wj 0.0)) (f64< alt (f64-vec-ref d j)))
-          (let* (((next-d !f64-vec) (f64-vec-set d j alt))
-                 ((next-h !i32-vec) (sift-up h next-d n 0 pos j)))
-            (relax w n v distance (fx+ j 1) size next-h next-d))
-          (relax w n v distance (fx+ j 1) size h d)))))
+    (cond
+      ((fx< j 0)
+       (let* ((nv (i32-vec-ref h 0)) (dist (f64-vec-ref d nv)) (s (fx- size 1)) (last (i32-vec-ref h s)))
+         (cond ((f64= dist 1e200) (r/Err "manifold: disconnected neighbor graph"))
+               ((fx= s 0) (r/Ok d))
+               (t (let (((hh !i32-vec) (i32-vec-set (sift-down h d n 0 s 0 last) (fx+ n nv) -1)))
+                    (dijkstra-go w n nv dist 0 s hh d))))))
+      ((fx= j n) (dijkstra-go w n 0 0.0 -1 size h d))
+      (t (let* ((pos (i32-vec-ref h (fx+ n j))) (wj (f64-vec-ref w (fx+ (fx* v n) j))) (alt (f64+ distance wj)))
+           (if (and (fx>= pos 0) (not (f64< wj 0.0)) (f64< alt (f64-vec-ref d j)))
+             (let* (((next-d !f64-vec) (f64-vec-set d j alt))
+                    ((next-h !i32-vec) (sift-up h next-d n 0 pos j)))
+               (dijkstra-go w n v distance (fx+ j 1) size next-h next-d))
+             (dijkstra-go w n v distance (fx+ j 1) size h d))))))
 
   ;; Runs binary-heap Dijkstra; an unreached minimum certifies disconnection.
   (def- dijkstra ((w f64-vec) (n i64) (size i64) (h !i32-vec) (d !f64-vec)) -> (r/Result f64-vec str)
-    (let* ((v (i32-vec-ref h 0)) (dist (f64-vec-ref d v)) (s (fx- size 1)) (last (i32-vec-ref h s)))
-      (cond ((f64= dist 1e200) (r/Err "manifold: disconnected neighbor graph"))
-            ((fx= s 0) (r/Ok d))
-            (t (let (((hh !i32-vec) (i32-vec-set (sift-down h d n 0 s 0 last) (fx+ n v) -1)))
-                 (relax w n v dist 0 s hh d))))))
+    (dijkstra-go w n 0 0.0 -1 size h d))
 
   ;; Copies a source row into the rectangular result.
   (def- copy-row ((src f64-vec) (off i64) (j i64) (out !f64-vec)) -> !f64-vec
@@ -388,24 +391,6 @@
       (let ((qj (f64-vec-ref qrow j)) (rj (f64-vec-ref rrow j)) (tj (f64-vec-ref target (fx+ row j))))
         (scale2-sum-acc qrow rrow target row (fx+ j 1) n (f64+ fit qj) (f64+ cross (f64* rj tj))))))
 
-  ;; Computes the planar optimal stress scale using vectorized fill-q2 and #608 sqrt-row, then scales zx/zy and calls stresses2.
-  (def- stress-scale2-go ((w SmacofWork) (tpos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
-                          (zx !f64-vec) (zy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
-                          (jstep i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec)
-                          (i i64) (fit f64) (cross f64)) -> (r/Result (vec f64-vec) str)
-    (let ((n (smacofwork-n w)) (target (smacofwork-target w)))
-      (if (fx>= (fx+ i 1) n)
-        (let* ((s (if (f64> fit 0.0) (f64/ cross fit) 0.0))
-               ((nx !f64-vec) (scale-lanes-n s 0 n zx))
-               ((ny !f64-vec) (scale-lanes-n s 0 n zy)))
-          (stresses2-go w tpos xx xy dc nx ny dn qrow rrow jstep raw norm rh nh 0 0 0.0 0.0 t))
-        (let* ((j0 (fx+ i 1))
-               ((q1 !f64-vec) (fill-q2 zx zy (f64-vec-ref zx i) (f64-vec-ref zy i) j0 n qrow))
-               ((r1 !f64-vec) (sqrt-row q1 j0 n rrow))
-               ((r2 !f64-vec) (scale2-sum-acc q1 r1 target (fx* i n) j0 n fit cross))
-               (f1 (f64-vec-ref r2 0)) (c1 (f64-vec-ref r2 1)))
-          (stress-scale2-go w tpos xx xy dc zx zy dn q1 r2 jstep raw norm rh nh (fx+ i 1) f1 c1)))))
-
   ;; Accumulates raw stress, squared-distance denominator, and NaN-safe branchless minsd positivity check into rrow[0..2].
   (def- stress2-sum-acc ((qrow &f64-vec) (dn &f64-vec) (target f64-vec) (row i64) (koff i64) (j i64) (n i64)
                          (raw f64) (fit f64) (rmin f64) (rrow !f64-vec)) -> !f64-vec
@@ -413,27 +398,6 @@
       (let* ((r (f64-vec-ref dn (fx+ koff j))) (e (f64- r (f64-vec-ref target (fx+ row j)))))
         (stress2-sum-acc qrow dn target row koff (fx+ j 1) n
           (f64+ raw (f64* e e)) (f64+ fit (f64-vec-ref qrow j)) (if (f64> r rmin) rmin r) rrow))))
-
-  ;; Planar stresses using vectorized fill-q2 and #608 sqrt-row-off, then tail-calling smacof-loop2.
-  (def- stresses2-go ((w SmacofWork) (tpos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
-                      (nx !f64-vec) (ny !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
-                      (jstep i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec)
-                      (i i64) (k i64) (sr f64) (sf f64) (pos bool)) -> (r/Result (vec f64-vec) str)
-    (let ((n (smacofwork-n w)) (target (smacofwork-target w)))
-      (if (fx>= (fx+ i 1) n)
-        (let (((ds !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dn k sr) (fx+ k 1) sf) (fx+ k 2) (if pos 1.0 0.0))))
-          (if (f64> sf 0.0)
-            (let ((v (f64sqrt (f64/ sr sf))))
-              (if (and (num/finite? v) (not (f64> v norm)) (not (f64> sr raw)))
-                (smacof-loop2 w tpos nx ny ds xx xy dc qrow rrow jstep sr v rh nh)
-                (smacof-loop2 w tpos xx xy dc nx ny ds qrow rrow jstep raw norm rh nh)))
-            (smacof-loop2 w tpos xx xy dc nx ny ds qrow rrow jstep raw norm rh nh)))
-        (let* ((j0 (fx+ i 1)) (koff (fx- k j0))
-               ((q1 !f64-vec) (fill-q2 nx ny (f64-vec-ref nx i) (f64-vec-ref ny i) j0 n qrow))
-               ((d1 !f64-vec) (sqrt-row-off q1 koff j0 n dn))
-               ((r1 !f64-vec) (stress2-sum-acc q1 d1 target (fx* i n) koff j0 n sr sf (if pos 1.0 0.0) rrow))
-               (sr1 (f64-vec-ref r1 0)) (sf1 (f64-vec-ref r1 1)) (p1 (f64= (f64-vec-ref r1 2) 1.0)))
-          (stresses2-go w tpos xx xy dc nx ny d1 q1 r1 jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) sr1 sf1 p1)))))
 
   ;; Computes target[row + j] * ((xa - xc[j]) / dist[koff + j]) into urow[j] (triggers #608 SLP v.div / divpd).
   (def- guttman-div-row ((target f64-vec) (dist &f64-vec) (xc &f64-vec) (row i64) (koff i64) (xa f64)
@@ -463,46 +427,6 @@
                  (o1 (f64- (f64-vec-ref out j) u)))
             (guttman-safe-c xc target dist i row koff xa (fx+ j 1) n (f64+ ga u) (f64-vec-set out j o1)))))))
 
-  ;; Forms the x-coordinate of the Guttman transform into yx using qrow, then hands off to majorize-y.
-  (def- majorize-x ((w SmacofWork) (tpos bool) (all-pos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
-                    (yx !f64-vec) (yy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
-                    (jstep i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec) (i i64) (k i64))
-      -> (r/Result (vec f64-vec) str)
-    (let ((n (smacofwork-n w)) (target (smacofwork-target w)))
-      (if (fx>= (fx+ i 1) n)
-        (majorize-y w tpos all-pos xx xy dc (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yx) (zero-fill-n 0 n yy)
-                    dn qrow rrow jstep raw norm rh nh 0 0)
-        (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (xa (f64-vec-ref xx i)) (ga (f64-vec-ref yx i)))
-          (if all-pos
-            (let* (((u1 !f64-vec) (guttman-div-row target dc xx row koff xa j0 n qrow))
-                   ((o1 !f64-vec) (sub-row u1 j0 n yx))
-                   (g1 (sum-row u1 j0 n ga)))
-              (majorize-x w tpos all-pos xx xy dc (f64-vec-set o1 i g1) yy dn u1 rrow
-                          jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0))))
-            (let (((o1 !f64-vec) (guttman-safe-c xx target dc i row koff xa j0 n ga yx)))
-              (majorize-x w tpos all-pos xx xy dc o1 yy dn qrow rrow
-                          jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)))))))))
-
-  ;; Forms the y-coordinate of the Guttman transform into yy using qrow, then hands off to stress-scale2-go.
-  (def- majorize-y ((w SmacofWork) (tpos bool) (all-pos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
-                    (zx !f64-vec) (yy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
-                    (jstep i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec) (i i64) (k i64))
-      -> (r/Result (vec f64-vec) str)
-    (let ((n (smacofwork-n w)) (target (smacofwork-target w)))
-      (if (fx>= (fx+ i 1) n)
-        (stress-scale2-go w tpos xx xy dc zx (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yy)
-                          dn qrow rrow jstep raw norm rh nh 0 0.0 0.0)
-        (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (ya (f64-vec-ref xy i)) (ga (f64-vec-ref yy i)))
-          (if all-pos
-            (let* (((u1 !f64-vec) (guttman-div-row target dc xy row koff ya j0 n qrow))
-                   ((o1 !f64-vec) (sub-row u1 j0 n yy))
-                   (g1 (sum-row u1 j0 n ga)))
-              (majorize-y w tpos all-pos xx xy dc zx (f64-vec-set o1 i g1) dn u1 rrow
-                          jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0))))
-            (let (((o1 !f64-vec) (guttman-safe-c xy target dc i row koff ya j0 n ga yy)))
-              (majorize-y w tpos all-pos xx xy dc zx o1 dn qrow rrow
-                          jstep raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)))))))))
-
   ;; Scales every lane in place with the same rounded products as f64-vec-scale (vectorizable 2-wide mulpd).
   (def- scale-lanes-n ((s f64) (p i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= p n) out (let ((v (f64* (f64-vec-ref out p) s))) (scale-lanes-n s (fx+ p 1) n (f64-vec-set out p v)))))
@@ -511,19 +435,83 @@
   (def- zero-fill-n ((p i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= p n) out (zero-fill-n (fx+ p 1) n (f64-vec-set out p 0.0))))
 
-  ;; Planar SMACOF loop using SoA coordinates (xx, xy), #608 sqrtpd/divpd pair kernels, and zero per-step allocation.
+  ;; Unified strictly self-tail-recursive planar SMACOF driver (phase: 0=record, 1=maj-x, 2=maj-y, 3=scale, 4=stress; O(1) stack).
+  (def- smacof2-go ((w SmacofWork) (tpos bool) (all-pos bool) (phase i64)
+                    (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
+                    (yx !f64-vec) (yy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
+                    (step i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec)
+                    (i i64) (k i64) (a0 f64) (a1 f64) (pos bool)) -> (r/Result (vec f64-vec) str)
+    (let ((n (smacofwork-n w)) (target (smacofwork-target w)) (scale (smacofwork-scale w)))
+      (cond
+        ((fx= phase 0)
+         (let* (((rr !f64-vec) (f64-vec-set rh step (f64* scale (f64* scale raw))))
+                ((nn !f64-vec) (f64-vec-set nh step norm))
+                (j (fx+ step 1)))
+           (if (fx>= j (len rr))
+             (r/Ok (vec (join-xy-scaled xx xy scale 0 n (f64-vec-make (fx* n 2) 0.0)) rr nn))
+             (let* ((np (fx/ (fx* n (fx- n 1)) 2))
+                    (ap (and tpos (f64= (f64-vec-ref dc (fx+ np 2)) 1.0))))
+               (smacof2-go w tpos ap 1 xx xy dc (zero-fill-n 0 n yx) yy dn qrow rrow j raw norm rr nn 0 0 0.0 0.0 t)))))
+        ((fx= phase 1)
+         (if (fx>= (fx+ i 1) n)
+           (smacof2-go w tpos all-pos 2 xx xy dc (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yx) (zero-fill-n 0 n yy)
+                       dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)
+           (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (xa (f64-vec-ref xx i)) (ga (f64-vec-ref yx i)))
+             (if all-pos
+               (let* (((u1 !f64-vec) (guttman-div-row target dc xx row koff xa j0 n qrow))
+                      ((o1 !f64-vec) (sub-row u1 j0 n yx)) (g1 (sum-row u1 j0 n ga)))
+                 (smacof2-go w tpos all-pos 1 xx xy dc (f64-vec-set o1 i g1) yy dn u1 rrow
+                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))
+               (let (((o1 !f64-vec) (guttman-safe-c xx target dc i row koff xa j0 n ga yx)))
+                 (smacof2-go w tpos all-pos 1 xx xy dc o1 yy dn qrow rrow
+                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))))))
+        ((fx= phase 2)
+         (if (fx>= (fx+ i 1) n)
+           (smacof2-go w tpos all-pos 3 xx xy dc yx (scale-lanes-n (f64/ 1.0 (f64 n)) 0 n yy)
+                       dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)
+           (let* ((j0 (fx+ i 1)) (row (fx* i n)) (koff (fx- k j0)) (ya (f64-vec-ref xy i)) (ga (f64-vec-ref yy i)))
+             (if all-pos
+               (let* (((u1 !f64-vec) (guttman-div-row target dc xy row koff ya j0 n qrow))
+                      ((o1 !f64-vec) (sub-row u1 j0 n yy)) (g1 (sum-row u1 j0 n ga)))
+                 (smacof2-go w tpos all-pos 2 xx xy dc yx (f64-vec-set o1 i g1) dn u1 rrow
+                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))
+               (let (((o1 !f64-vec) (guttman-safe-c xy target dc i row koff ya j0 n ga yy)))
+                 (smacof2-go w tpos all-pos 2 xx xy dc yx o1 dn qrow rrow
+                             step raw norm rh nh (fx+ i 1) (fx+ k (fx- n j0)) 0.0 0.0 t))))))
+        ((fx= phase 3)
+         (if (fx>= (fx+ i 1) n)
+           (let* ((s (if (f64> a0 0.0) (f64/ a1 a0) 0.0))
+                  ((nx !f64-vec) (scale-lanes-n s 0 n yx))
+                  ((ny !f64-vec) (scale-lanes-n s 0 n yy)))
+             (smacof2-go w tpos all-pos 4 xx xy dc nx ny dn qrow rrow step raw norm rh nh 0 0 0.0 0.0 t))
+           (let* ((j0 (fx+ i 1))
+                  ((q1 !f64-vec) (fill-q2 yx yy (f64-vec-ref yx i) (f64-vec-ref yy i) j0 n qrow))
+                  ((r1 !f64-vec) (sqrt-row q1 j0 n rrow))
+                  ((r2 !f64-vec) (scale2-sum-acc q1 r1 target (fx* i n) j0 n a0 a1))
+                  (f1 (f64-vec-ref r2 0)) (c1 (f64-vec-ref r2 1)))
+             (smacof2-go w tpos all-pos 3 xx xy dc yx yy dn q1 r2 step raw norm rh nh (fx+ i 1) 0 f1 c1 t))))
+        (t
+         (if (fx>= (fx+ i 1) n)
+           (let (((ds !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dn k a0) (fx+ k 1) a1) (fx+ k 2) (if pos 1.0 0.0))))
+             (if (f64> a1 0.0)
+               (let ((v (f64sqrt (f64/ a0 a1))))
+                 (if (and (num/finite? v) (not (f64> v norm)) (not (f64> a0 raw)))
+                   (smacof2-go w tpos nil 0 yx yy ds xx xy dc qrow rrow step a0 v rh nh 0 0 0.0 0.0 t)
+                   (smacof2-go w tpos nil 0 xx xy dc yx yy ds qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)))
+               (smacof2-go w tpos nil 0 xx xy dc yx yy ds qrow rrow step raw norm rh nh 0 0 0.0 0.0 t)))
+           (let* ((j0 (fx+ i 1)) (koff (fx- k j0))
+                  ((q1 !f64-vec) (fill-q2 yx yy (f64-vec-ref yx i) (f64-vec-ref yy i) j0 n qrow))
+                  ((d1 !f64-vec) (sqrt-row-off q1 koff j0 n dn))
+                  ((r1 !f64-vec) (stress2-sum-acc q1 d1 target (fx* i n) koff j0 n a0 a1 (if pos 1.0 0.0) rrow))
+                  (sr1 (f64-vec-ref r1 0)) (sf1 (f64-vec-ref r1 1)) (p1 (f64= (f64-vec-ref r1 2) 1.0)))
+             (smacof2-go w tpos all-pos 4 xx xy dc yx yy d1 q1 r1 step raw norm rh nh
+                         (fx+ i 1) (fx+ k (fx- n j0)) sr1 sf1 p1)))))))
+
+  ;; Entry wrapper launching the O(1)-stack planar SMACOF driver.
   (def- smacof-loop2 ((w SmacofWork) (tpos bool) (xx !f64-vec) (xy !f64-vec) (dc !f64-vec)
                       (yx !f64-vec) (yy !f64-vec) (dn !f64-vec) (qrow !f64-vec) (rrow !f64-vec)
                       (i i64) (raw f64) (norm f64) (rh !f64-vec) (nh !f64-vec)) -> (r/Result (vec f64-vec) str)
-    (let* ((scale (smacofwork-scale w)) (n (smacofwork-n w))
-           ((rr !f64-vec) (f64-vec-set rh i (f64* scale (f64* scale raw))))
-           ((nn !f64-vec) (f64-vec-set nh i norm))
-           (j (fx+ i 1)))
-      (if (fx>= j (len rr))
-        (r/Ok (vec (join-xy-scaled xx xy scale 0 n (f64-vec-make (fx* n 2) 0.0)) rr nn))
-        (let* ((np (fx/ (fx* n (fx- n 1)) 2))
-               (all-pos (and tpos (f64= (f64-vec-ref dc (fx+ np 2)) 1.0))))
-          (majorize-x w tpos all-pos xx xy dc (zero-fill-n 0 n yx) yy dn qrow rrow j raw norm rr nn 0 0)))))
+    (smacof2-go w tpos nil 0 xx xy dc yx yy dn qrow rrow i raw norm rh nh 0 0 0.0 0.0 t))
 
   ;; Checks whether every lane in dc[i..end) is strictly positive (used to initialize dpos for smacof-loop2).
   (def- all-pos-lanes? ((dc &f64-vec) (i i64) (end i64)) -> bool
