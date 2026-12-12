@@ -33,6 +33,7 @@
     WorkerCfg make-workercfg workercfg-p workercfg-rt-bin workercfg-backend
     workercfg-threads-per-worker workercfg-engine workercfg-shm-mode
     workercfg-rpc-timeout-ms workercfg-max-batch workercfg-restart-p
+    workercfg-bundle-root workercfg-startup-bundle
     WState make-wstate wstate-p wstate-sess wstate-mdl wstate-staged
     wstate-dir wstate-stopped
     live-sess-p dead-sess worker-actor-loop reply-batch-unavailable-loop
@@ -674,7 +675,9 @@
     (shm-mode str)
     (rpc-timeout-ms i64)
     (max-batch i64)
-    (restart-p bool))
+    (restart-p bool)
+    (bundle-root str)
+    (startup-bundle str))
 
   ;; Mutable-by-replacement worker actor state: live session, active / staged models, active bundle dir.
   (struct WState
@@ -729,6 +732,15 @@
   (def- scale-splits ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
     (if (null xs) (reverse acc) (scale-splits (cdr xs) k (cons (fx* (car xs) k) acc))))
 
+  ;; Returns the open-time confinement root for reloading bundle-dir: the canonicalized startup bundle
+  ;; when recovering or syncing the operator-selected startup directory, otherwise the HTTP reload root.
+  (def- reload-auth-root ((wcfg WorkerCfg) (bundle-dir str)) -> str
+    (let ((sdir (workercfg-startup-bundle wcfg))
+          (broot (workercfg-bundle-root wcfg)))
+      (if (and (fx> (len sdir) 0) (equal bundle-dir sdir))
+        sdir
+        broot)))
+
   ;; Kills and reaps the old daemon, then starts a fresh one and reloads bundle-dir onto it.
   ;; Returns (ok . (sess . mdl)) or (err . msg); a failed start never leaves a live or half-reaped daemon.
   (def- restart-worker-daemon! ((wcfg WorkerCfg) (old-sess RtSess) (bundle-dir str) (coord pid) (wid i64))
@@ -741,7 +753,8 @@
         rs0
         (let* ((new-sess (cdr rs0))
                (_p (publish-daemon! coord wid new-sess))
-               (rm (sq/load-model-bundle-with! (sess-link new-sess) bundle-dir (workercfg-engine wcfg))))
+               (rm (sq/load-model-bundle-confined! (sess-link new-sess) bundle-dir (workercfg-engine wcfg)
+                                                   (reload-auth-root wcfg bundle-dir))))
           (if (eq (car rm) 'err)
             (progn
               (if (sq/link-fatal-err-p (str (cdr rm))) (rts-abort! new-sess) (rts-stop! new-sess))
@@ -889,30 +902,35 @@
   ;; Stages a reload beside the live model; a terminal fault restarts (restart mode) or retires the link.
   (def- worker-stage! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
     -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
-    (let ((sess (wstate-sess st)))
-      (if (not (live-sess-p sess))
-        (progn
-          (send coord (list 'stage-err wid txn-id "rts-link: worker daemon offline during reload"))
-          st)
-        (let ((rl (sq/load-model-bundle-with! (sess-link sess) new-dir (workercfg-engine wcfg))))
-          (if (eq (car rl) 'err)
-            (let ((emsg (str (cdr rl))))
-              (cond
-                ((sq/link-fatal-err-p emsg)
-                 (send coord (list 'stage-err wid txn-id emsg))
-                 (worker-fault! wid coord wcfg st emsg))
-                ((rts-ping-ok! sess)
-                 (send coord (list 'stage-err wid txn-id emsg))
-                 st)
-                (t
-                 (send coord (list 'stage-err wid txn-id (cat "rts-link: " emsg)))
-                 (worker-fault! wid coord wcfg st emsg))))
-            (let ((smdl (cdr rl)))
-              (free-opt-model! sess (wstate-staged st))
-              (send coord (list 'stage-ok wid txn-id (sq/servemodel-version smdl) (sq/servemodel-schema smdl)
-                                (sq/servemodel-fp32-bytes smdl) (sq/servemodel-active-bytes smdl)
-                                (sq/servemodel-digest smdl)))
-              (wstate-with-staged st smdl)))))))
+    (let ((sess (wstate-sess st))
+          (broot (workercfg-bundle-root wcfg)))
+      (cond
+        ((not (live-sess-p sess))
+         (send coord (list 'stage-err wid txn-id "rts-link: worker daemon offline during reload"))
+         st)
+        ((fx= (len broot) 0)
+         (send coord (list 'stage-err wid txn-id "bundle-root not configured"))
+         st)
+        (t
+         (let ((rl (sq/load-model-bundle-confined! (sess-link sess) new-dir (workercfg-engine wcfg) broot)))
+           (if (eq (car rl) 'err)
+             (let ((emsg (str (cdr rl))))
+               (cond
+                 ((sq/link-fatal-err-p emsg)
+                  (send coord (list 'stage-err wid txn-id emsg))
+                  (worker-fault! wid coord wcfg st emsg))
+                 ((rts-ping-ok! sess)
+                  (send coord (list 'stage-err wid txn-id emsg))
+                  st)
+                 (t
+                  (send coord (list 'stage-err wid txn-id (cat "rts-link: " emsg)))
+                  (worker-fault! wid coord wcfg st emsg))))
+             (let ((smdl (cdr rl)))
+               (free-opt-model! sess (wstate-staged st))
+               (send coord (list 'stage-ok wid txn-id (sq/servemodel-version smdl) (sq/servemodel-schema smdl)
+                                 (sq/servemodel-fp32-bytes smdl) (sq/servemodel-active-bytes smdl)
+                                 (sq/servemodel-digest smdl)))
+               (wstate-with-staged st smdl))))))))
 
   ;; Commits a staged reload: frees the old model, proves the session still owns the staged one, and reports.
   (def- worker-commit! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
@@ -946,7 +964,8 @@
          (send-recovered! coord wid sess mdl target-dir)
          st)
         ((live-sess-p sess)
-         (let ((rl (sq/load-model-bundle-with! (sess-link sess) target-dir (workercfg-engine wcfg))))
+         (let ((rl (sq/load-model-bundle-confined! (sess-link sess) target-dir (workercfg-engine wcfg)
+                                                   (reload-auth-root wcfg target-dir))))
            (if (eq (car rl) 'ok)
              (let ((nm (cdr rl)))
                (free-opt-model! sess (wstate-staged st))
@@ -1170,6 +1189,9 @@
       (list "health-interval-ms" 'int nil -1 "Idle worker health ping interval in ms (0 disables; -1 = 2000 in restart mode, else 0)")
       (list "ann-index" 'str nil "" "ANN index file enabling POST /v1/recommend (overrides the manifest 'recommend' block)")
       (list "recommend-candidate-feature" 'int nil -1 "Ranker sparse feature receiving candidate IDs (-1 = manifest/default)")
+      (list "enable-admin" 'flag nil nil "Enable POST /v1/reload and POST /v1/shutdown admin routes (disabled by default)")
+      (list "admin-token" 'str nil "" "Bearer token for admin routes (or ALIEN_RECSYS_ADMIN_TOKEN; implies --enable-admin)")
+      (list "bundle-root" 'str nil "" "Directory confining POST /v1/reload bundle paths (defaults to parent of --bundle)")
       (list "port-file" 'str nil "" "Optional file path where bound TCP port is written")))
 
   ;; Parses CLI arguments against specs, returning (ok . opts-map) or (err . msg).
@@ -1180,19 +1202,41 @@
   (def format-cli-usage ((prog str) (desc str) (specs (list any))) -> str
     (rsu/format-cli-usage prog desc specs))
 
-  ;; Atomically writes the bound TCP port to port-file when requested, returning (ok . t) or (err . msg).
-  (def write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !try)
-    (if (fx= (len path) 0)
-      (cons 'ok t)
-      (let ((tr (xa-try
-                  (lambda ()
-                    (let ((tmp (cat path ".tmp")))
-                      (write-file tmp (str port))
-                      (sys-rename tmp path)
-                      t)))))
-        (if (eq (at tr 0) 'ok)
-          (cons 'ok t)
-          (cons 'err (cat "failed to write port-file " path ": " (str (at tr 1))))))))
+  ;; Writes all bytes of data to open fd starting at off via fd-pwrite.
+  (def- pwrite-all! ((fd i64) (data str) (off i64)) -> bool !fs
+    (let ((n (len data)))
+      (if (fx>= off n)
+        t
+        (let ((w (fd-pwrite fd (if (fx= off 0) data (sub data off n)) off)))
+          (if (or (not (fixnump w)) (fx<= w 0))
+            nil
+            (pwrite-all! fd data (fx+ off w)))))))
+
+  ;; Atomically writes the bound TCP port to port-file via an exclusive O_EXCL|O_NOFOLLOW sibling temp file,
+  ;; verifying sys-rename succeeds and unlinking the temp file on any failure.
+  (def write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !fs-ro !try)
+    (cond
+      ((fx= (len path) 0) (cons 'ok t))
+      ((or (sh/symlink-p path) (sh/dir-p path))
+       (cons 'err (cat "failed to write port-file " path ": destination is a directory or symlink")))
+      (t
+       (let* ((parent (sh/dirname path))
+              (tmp (sh/path-join parent (cat ".port.tmp." (sh/rand-hex 8))))
+              (fd (fd-open tmp 77 420)))
+         (if (fx< fd 0)
+           (cons 'err (cat "failed to create temp port-file for " path " (errno=" (str (fx- 0 fd)) ")"))
+           (let ((wr (xa-try (lambda () (pwrite-all! fd (str port) 0)))))
+             (fd-close fd)
+             (if (or (not (eq (at wr 0) 'ok)) (not (at wr 1)))
+               (progn
+                 (xa-try (lambda () (sys-unlink tmp)))
+                 (cons 'err (cat "failed to write temp port-file for " path)))
+               (let ((rr (xa-try (lambda () (and (not (sh/symlink-p path)) (sys-rename tmp path))))))
+                 (if (and (eq (at rr 0) 'ok) (at rr 1))
+                   (cons 'ok t)
+                   (progn
+                     (xa-try (lambda () (sys-unlink tmp)))
+                     (cons 'err (cat "failed to rename port-file into place: " path))))))))))))
 
   ;; Normalizes an executable path so the sh exec launcher invokes the exact file rather than searching PATH.
   (def- normalize-exec-path ((p str)) -> str (!fs-ro !exec)
@@ -1356,17 +1400,17 @@
          (not (strx/contains p "\\"))
          (not (has-dotdot-seg-p (strx/split-char p 47)))))
 
-  ;; Reads the bundle manifest "recommend" block (if any) for the /v1/recommend stage.
-  (def- manifest-recommend-block! ((bundle-dir str)) -> any (!fs-ro !try)
-    (let ((mr (sq/read-regular-file-checked! (sh/path-join bundle-dir "manifest.json") "manifest.json" 16777216)))
+  ;; Reads the bundle manifest "recommend" block (if any) via confined non-symlink FD read.
+  (def- manifest-recommend-block! ((bundle-dir str)) -> any (!fs !fs-ro !try)
+    (let ((mr (sh/read-confined-file! bundle-dir "manifest.json" 16777216)))
       (if (eq (car mr) 'err)
         nil
         (let ((jr (sjson/decode (cdr mr))))
           (if (and (eq (car jr) 'ok) (mapp (cdr jr))) (map-get-or (cdr jr) "recommend" nil) nil)))))
 
   ;; Resolves the optional recommend configuration: (ok . nil) when disabled, (ok . RecommendCfg), or (err . msg).
-  ;; A relative manifest ann_index path is resolved against the bundle directory and rejects path traversal.
-  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64)) -> (pair sym any) (!fs-ro !exec !try)
+  ;; A relative manifest ann_index path is strictly confined beneath bundle-dir with zero symlinks permitted.
+  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64)) -> (pair sym any) (!fs !fs-ro !exec !try)
     (let ((blk (manifest-recommend-block! bundle-dir)))
       (if (and (null blk) (fx= (len ann-cli) 0))
         (cons 'ok nil)
@@ -1379,8 +1423,15 @@
             rc
             (let* ((cfg (cdr rc))
                    (p (rs/recommendcfg-ann-index cfg)))
-              (if (and (fx= (len ann-cli) 0) (not (safe-manifest-rel-path-p p)))
-                (cons 'err "recommend.ann_index in manifest must be a safe relative path without '..'")
+              (if (fx= (len ann-cli) 0)
+                (if (not (safe-manifest-rel-path-p p))
+                  (cons 'err "recommend.ann_index in manifest must be a safe relative path without '..'")
+                  (let ((cr (sh/resolve-no-symlink-child bundle-dir p)))
+                    (if (eq (car cr) 'err)
+                      (cons 'err (cat "recommend.ann_index rejected: " (str (cdr cr))))
+                      (cons 'ok (rs/make-recommendcfg (cdr cr) (rs/recommendcfg-cand-slot cfg)
+                                                      (rs/recommendcfg-k-max cfg) (rs/recommendcfg-spec cfg)
+                                                      (rs/recommendcfg-fp-sparse-slots cfg))))))
                 (let ((abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
                   (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg)
                                                   (rs/recommendcfg-k-max cfg) (rs/recommendcfg-spec cfg)

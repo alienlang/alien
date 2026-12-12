@@ -539,7 +539,7 @@
          (ph (proc-spawn (list srv-wrap "--port" "0" "--port-file" port-file "--bundle" v1-dir
                                "--rt-bin" rt-wrap "--max-batch" "8" "--max-wait-ms" "2"
                                "--max-queue" "64" "--rpc-timeout-ms" rpc-ms
-                               "--reload-timeout-ms" reload-ms "--backend" "cpu"))))
+                               "--reload-timeout-ms" reload-ms "--backend" "cpu" "--enable-admin"))))
     (cons ph (wait-for-port-file! port-file 300))))
 
 ;; Gate 15 (LOW-2): with the daemon paused, an in-flight and a queued reload both time out (504) and are fenced:
@@ -637,7 +637,49 @@
     (if (and stop-srv (sh/file-p srv-pf)) (sh-run! (cat "kill -KILL $(cat '" srv-pf "') 2>/dev/null")) 0)
     t))
 
-;; Runs Gates 15-17 against two fault servers whose daemon PIDs are captured via exec wrappers.
+;; Gate 18: when --bundle is outside --bundle-root and --daemon-recovery restart is active, killing the worker
+;; daemon recovers /readyz to 200 on the startup bundle while POST /v1/reload targeting --bundle still returns 403.
+(def- gate-restart-outside-bundle-root! ((probe-bin str) (srv-bin str) (rt-bin str) (tmpdir str)
+                                         (v1-dir str) (body0 str) (ref0-v1 (pair f64 f64)))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((other-root (sh/path-join tmpdir "reload_only_root"))
+         (_mk (sh/mkdir-p other-root))
+         (rt-pf (sh/path-join tmpdir "fc_rt.pid"))
+         (rt-wrap (write-pid-wrapper! (sh/path-join tmpdir "fc_rt.sh") rt-pf rt-bin))
+         (srv-wrap (write-pid-wrapper! (sh/path-join tmpdir "fc_srv.sh") (sh/path-join tmpdir "fc_srv.pid") srv-bin))
+         (port-file (sh/path-join tmpdir "fc.port"))
+         (ph (proc-spawn (list srv-wrap "--port" "0" "--port-file" port-file "--bundle" v1-dir
+                               "--bundle-root" other-root "--rt-bin" rt-wrap "--daemon-recovery" "restart"
+                               "--health-interval-ms" "200" "--backend" "cpu" "--enable-admin")))
+         (port-c (wait-for-port-file! port-file 300))
+         (res-c
+           (xa-try
+             (lambda ()
+               (let ((rz0 (wait-ready! probe-bin port-c 50))
+                     (rt-pid (wait-for-pid-file! rt-pf 300)))
+                 (assert-eq "restart-outside-root initial version" 1 (get rz0 "version"))
+                 (assert-eq "SIGKILL restart daemon" 0 (sh-run! (cat "kill -KILL " rt-pid)))
+                 (sleep-s! "0.2")
+                 (let ((rz1 (wait-ready! probe-bin port-c 50)))
+                   (assert-eq "restart-outside-root recovered version" 1 (get rz1 "version"))
+                   (assert-eq "restart-outside-root recovered handles" 12 (get rz1 "active_handles")))
+                 (assert-predict-parity! "restart-outside-root predict" probe-bin port-c body0 1 ref0-v1)
+                 (let ((rl (http-request! probe-bin port-c "POST" "/v1/reload"
+                                          (cat "{\"bundle_dir\":\"" v1-dir "\"}"))))
+                   (assert-eq "reload targeting startup bundle outside --bundle-root -> 403" 403 (car rl)))))))
+         (_cl (fault-cleanup! tmpdir "fc" nil))
+         (sd (xa-try (lambda () (http-request! probe-bin port-c "POST" "/v1/shutdown" ""))))
+         (_k (if (and (vecp sd) (eq (at sd 0) 'ok)) nil (fault-cleanup! tmpdir "fc" t)))
+         (wrc (proc-wait ph)))
+    (if (not (eq (at res-c 0) 'ok))
+      (error (str (at res-c 1)))
+      (progn
+        (assert-eq "restart-outside-root shutdown status" 200 (car (at sd 1)))
+        (assert-eq "restart-outside-root clean exit 0" 0 wrc)
+        (print "  [OK] Gate 18: Killed daemon recovers startup --bundle outside --bundle-root (200), while POST /v1/reload -> 403")
+        t))))
+
+;; Runs Gates 15-18 against fault servers whose daemon PIDs are captured via exec wrappers.
 (def- test-runtime-faults! ((probe-bin str) (srv-bin str) (rt-bin str) (tmpdir str) (v1-dir str) (v2-dir str)
                             (body0 str) (ref0-v1 (pair f64 f64))) -> bool (!io !fs !fs-ro !exec !try)
   (assert-true "sh available for fault injection" (sh/file-p "/bin/sh"))
@@ -677,6 +719,7 @@
         (assert-eq "dead-daemon shutdown status" 200 (car (at sd 1)))
         (assert-eq "dead-daemon server exits 2 (unverifiable teardown, no hang)" 2 wrc)
         (print "  [OK] Gate 17b: Dead-daemon shutdown exited promptly with code 2 (honest unverifiable teardown)"))))
+  (gate-restart-outside-bundle-root! probe-bin srv-bin rt-bin tmpdir v1-dir body0 ref0-v1)
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -765,7 +808,8 @@
                                             "--max-batch" "8"
                                             "--max-wait-ms" "5"
                                             "--max-queue" "128"
-                                            "--backend" "cpu")))
+                                            "--backend" "cpu"
+                                            "--enable-admin")))
                                 (port (wait-for-port-file! port-file 200))
                                 (srv-res
                                   (xa-try
@@ -933,7 +977,8 @@
                                              "--max-batch" "8"
                                              "--max-wait-ms" "0"
                                              "--max-queue" "2"
-                                             "--backend" "cpu")))
+                                             "--backend" "cpu"
+                                             "--enable-admin")))
                                 (port2 (wait-for-port-file! pf2 200))
                                 (b4-item (cat "{\"items\":["
                                               "{\"dense\":[0.1,0.2,0.3,0.4],\"sparse\":[[0,1],[2],[3]]},"
