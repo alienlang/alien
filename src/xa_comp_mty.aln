@@ -428,6 +428,7 @@
     ((equal cls "ANY") nil)
     ((null (xa-mty-tm-may-p tm m cls cx)) nil)
     ((equal cls "R") (xa-mty-sub-p m tm cx))
+    ((and (equal cls "SYM") (xa-sym-lit-p tm)) nil)
     ((and (equal cls "VEC") (not (null (xa-mty-nom tm)))) nil)
     ((and (equal cls "MAP") (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) nil)
     (t (or (and ex (null (xa-mty-nt-member-p m (nth 1 cx)))) (xa-mty-sub-p m tm cx)))))
