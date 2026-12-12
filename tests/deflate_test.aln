@@ -1209,6 +1209,13 @@
       (check "zlib-range output cap"
         (err-is (z/zlib-decompress-range framed s0 e0 (fx- (len msg) 1)) "deflate: output exceeds limit")))))
 
+;; Regression: 4,000 tiny 1-byte stored blocks inflate in O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- t-o1-stack ((tl Tally)) -> Tally
+  (let* ((blk (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 254) (bytes-byte 255) "a"))
+         (fin (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+         (raw (cat (rep blk 4000) fin)))
+    (check "4000 stored blocks O(1) stack" (ok-is (z/deflate-decompress raw) (rep "a" 4000)) tl)))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -1228,7 +1235,8 @@
               (t-w4b-a)
               (t-zfilt-zrun)
               (t-sparse-fast)
-              (t-zlib-range))))
+              (t-zlib-range)
+              (t-o1-stack))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
